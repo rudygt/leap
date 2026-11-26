@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -43,6 +44,61 @@ def run(argv, cwd, env, timeout, log, reply=None):
                 seconds=round(time.monotonic() - start, 3), log=str(log))
 
 
+def lake_source_hash(source):
+    """Lake.Hash.ofText on UTF-8 source, for the little-endian 4.37-rc1 toolchain."""
+    data = source.replace(b'\r\n', b'\n')
+    # Lean's runtime/hash.cpp uses MurmurHash64A; lean_string_hash seeds it with 11.
+    mask = (1 << 64) - 1
+    m = 0xc6a4a7935bd1e995
+    h = 11 ^ ((len(data) * m) & mask)
+    whole = len(data) - len(data) % 8
+    for word, in struct.iter_unpack('<Q', memoryview(data)[:whole]):
+        word = (word * m) & mask
+        word = ((word ^ (word >> 47)) * m) & mask
+        h = ((h ^ word) * m) & mask
+    if whole < len(data):
+        h = ((h ^ int.from_bytes(data[whole:], 'little')) * m) & mask
+    h = ((h ^ (h >> 47)) * m) & mask
+    h ^= h >> 47
+    # Lake.Hash.ofHashable mixes Hash.nil (1723) with String.hash using lean_uint64_mix_hash.
+    h = (h * m) & mask
+    h = h ^ (h >> 47) ^ m
+    return f'{((1723 ^ h) * m) & mask:016x}'
+
+
+def checkpoint_artifacts(result, outputs, project):
+    """Match the file set returned by Beam to Lake's ModuleOutputDescrs."""
+    public = project / result['olean']
+    parts = [('olean', '.olean')]
+    for name, extension in [('olean_server', '.olean.server'), ('olean_private', '.olean.private')]:
+        if result.get(name) is not None:
+            parts.append((name, extension))
+    if type(outputs['m']) is not bool or (not outputs['m'] and len(parts) != 1):
+        raise ValueError('invalid olean parts for checkpoint module mode')
+    descriptors = outputs['o']
+    if (not isinstance(descriptors, list) or len(parts) != len(descriptors)
+            or any(not desc.endswith(ext) for (_, ext), desc in zip(parts, descriptors))):
+        raise ValueError('checkpoint olean parts differ from the Lake trace')
+    files = parts + [('ilean', '.ilean'), ('trace', '.trace')]
+    if not outputs['i'].endswith('.ilean'):
+        raise ValueError('missing ilean descriptor in Lake trace')
+    for name, key, ext in [('ir', 'r', '.ir'), ('ir_sig', 'rs', '.ir.sig'), ('c', 'c', '.c')]:
+        if result.get(name) is not None or key in outputs:
+            if result.get(name) is None or not outputs.get(key, '').endswith(ext):
+                raise ValueError(f'checkpoint {name} differs from the Lake trace')
+            files.append((name, ext))
+    paths = {}
+    for name, ext in files:
+        path = project / result[name]
+        expected = public.with_suffix(ext)
+        # C lives in the configured IR directory. The other parts share the olean directory.
+        if (not path.is_file() or path.stat().st_size == 0
+                or (path.name != expected.name if name == 'c' else not path.samefile(expected))):
+            raise ValueError(f'invalid checkpoint artifact: {path}')
+        paths[name] = str(path)
+    return paths
+
+
 def check_beam_save(attempt, reply, project, source, before):
     """Only accept a completed checkpoint for this source. Beam checks Lake's dependency trace."""
     attempt['reply'] = str(reply)
@@ -64,18 +120,16 @@ def check_beam_save(attempt, reply, project, source, before):
                 or result['path'] != str(source) or sync['path'] != str(source)
                 or sync['version'] != result['version'] or sync['readiness']['save_ready'] is not True):
             raise ValueError('checkpoint does not match the requested project, source, or save readiness')
-        artifacts = {ext: Path(result[ext]) for ext in ('olean', 'ilean', 'trace')}
-        for ext, path in artifacts.items():
-            if (not path.is_absolute() or path != artifacts['olean'].with_suffix('.' + ext)
-                    or not path.is_file() or path.stat().st_size == 0):
-                raise ValueError(f'invalid checkpoint artifact: {path}')
-        trace = json.loads(artifacts['trace'].read_bytes())
+        trace = json.loads((project / result['trace']).read_bytes())
         input_file = project / source
-        if ([str(input_file), result['source_hash']] not in trace['inputs']
-                or hashlib.sha256(input_file.read_bytes()).digest() != before):
+        current = input_file.read_bytes()
+        source_hash = lake_source_hash(current)
+        if (hashlib.sha256(current).digest() != before or result['source_hash'] != source_hash
+                or not any(value == source_hash and (project / name).resolve() == input_file
+                           for name, value in trace['inputs'])):
             raise ValueError('source changed during save or does not match the checkpoint trace')
-        attempt['artifacts'] = {ext: str(path) for ext, path in artifacts.items()}
-    except (OSError, ValueError, TypeError, KeyError) as error:
+        attempt['artifacts'] = checkpoint_artifacts(result, trace['outputs'], project)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         attempt.update(status='checkpoint-error', reason=str(error))
 
 

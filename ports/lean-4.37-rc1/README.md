@@ -34,6 +34,8 @@ A successful report names the producing backend, `beam` or `stock`. An absent se
 
 In the 4.37rc1 smoke project, stock Lake accepted the worker's edited artifacts and both paths rejected an incompatible import change. On a larger Better Codes module with its own 4.36 pin, the saved proof declarations matched stock and the serialized linter log differed. [Apple Silicon edit measurements and reproduction](../../bench/edit-loop/better-codes.md)
 
+We also edited `Set.inter_comm` and added a theorem in a disposable copy of Mathlib's `Mathlib/Data/Set/Basic.lean` at `31ce06ea` on 4.37rc1. Beam saved the module in 1.39 s and focused stock Lake built it in 1.78 s. The public and server `.olean` parts, `.ilean`, `.ir` and `.ir.sig` matched stock. The private `.olean` differed across backends. A fresh downstream `import all` saw the edited proofs in both builds, and stock `leanchecker Mathlib.Data.Set.Basic` accepted each. These are single-run measurements with warm imports.
+
 ## Metal experiment
 
 The optional Metal shader hashes pairs of artifact digests. The CPU implementation supplies the reference. Run the same fingerprint on a built artifact tree with either backend.

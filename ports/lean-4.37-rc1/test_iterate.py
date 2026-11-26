@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from iterate import TOOLCHAIN, check_beam_save
+from iterate import TOOLCHAIN, check_beam_save, checkpoint_artifacts, lake_source_hash
 
 RUNNER = Path(__file__).with_name('iterate.py')
 
@@ -129,9 +129,11 @@ sys.exit(0 if sys.argv[3:] == ['lake', 'build', './A.lean:olean'] else 1)
         paths = {ext: self.root / ('A.' + ext) for ext in ('olean', 'ilean', 'trace')}
         paths['olean'].write_bytes(b'olean')
         paths['ilean'].write_bytes(b'ilean')
-        paths['trace'].write_text(json.dumps({'inputs': [[str(self.root / source), 'abc']]}))
+        saved_hash = '515c8e6ea25e29af'
+        paths['trace'].write_text(json.dumps({'inputs': [[str(source), saved_hash]],
+            'outputs': {'m': False, 'o': ['abc.olean'], 'i': 'def.ilean'}}))
         result = {**{ext: str(path) for ext, path in paths.items()}, 'workspace': {'root': str(self.root)},
-                  'source_hash': 'abc', 'path': str(source), 'version': 1,
+                  'source_hash': saved_hash, 'path': str(source), 'version': 1,
                   'sync': {'path': str(source), 'version': 1, 'readiness': {'save_ready': True}}}
         reply = self.root / 'beam.json'
         def check():
@@ -145,6 +147,44 @@ sys.exit(0 if sys.argv[3:] == ['lake', 'build', './A.lean:olean'] else 1)
         result['path'] = str(source)
         paths['olean'].write_bytes(b'')
         self.assertEqual(check(), 'checkpoint-error')
+        paths['olean'].write_bytes(b'olean')
+        # Both checkpoint records still match each other, while the new file is stable throughout the save.
+        (self.root / source).write_text('example : True := by trivial\n')
+        before = hashlib.sha256((self.root / source).read_bytes()).digest()
+        self.assertEqual(check(), 'checkpoint-error')
+
+    def test_module_checkpoint_requires_its_private_part(self):
+        lib = self.root / 'custom-lib'
+        lib.mkdir()
+        (self.root / 'alias').symlink_to(lib, target_is_directory=True)
+        ir = self.root / 'custom-ir'
+        ir.mkdir()
+        files = {'olean': 'A.olean', 'olean_server': 'A.olean.server', 'olean_private': 'A.olean.private',
+                 'ilean': 'A.ilean', 'trace': 'A.trace', 'ir': 'A.ir', 'ir_sig': 'A.ir.sig'}
+        for filename in files.values():
+            (lib / filename).write_bytes(b'output')
+        (ir / 'A.c').write_bytes(b'c')
+        result = {k: str(lib / v) for k, v in files.items()}
+        result.update(olean='alias/A.olean', c='custom-ir/A.c')
+        outputs = {'m': True, 'o': ['0.olean', '1.olean.server', '2.olean.private'], 'i': '3.ilean',
+                   'r': '4.ir', 'rs': '5.ir.sig', 'c': '6.c'}
+        self.assertEqual(set(checkpoint_artifacts(result, outputs, self.root)), set(result))
+        del result['olean_private']
+        with self.assertRaisesRegex(ValueError, 'olean parts'):
+            checkpoint_artifacts(result, outputs, self.root)
+        result['olean_private'] = str(lib / files['olean_private'])
+        (lib / files['olean_private']).unlink()
+        with self.assertRaisesRegex(ValueError, 'invalid checkpoint artifact'):
+            checkpoint_artifacts(result, outputs, self.root)
+
+    def test_pinned_lake_source_hash(self):
+        # From (Lake.Hash.ofText s).hex on leanprover/lean4:v4.37.0-rc1.
+        vectors = {'': '21c42906adea99f5', 'a': '6ccb214a796350f7', 'abcdefgh': '4a88fc15a029668c',
+                   '1234567890123456': '41450ec6195fc564', 'a\rb': '5100323bced7701d',
+                   '∃ x, x = x\r\n': '48ad232b0ce45695', '∃ x, x = x\n': '48ad232b0ce45695'}
+        for source, expected in vectors.items():
+            with self.subTest(source=source):
+                self.assertEqual(lake_source_hash(source.encode('utf-8')), expected)
 
 
 if __name__ == '__main__':
