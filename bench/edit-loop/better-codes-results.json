@@ -971,5 +971,60 @@
     "edited_matches_stock": true,
     "invalid_preserved_artifacts": true,
     "owner_stopped": true
+  },
+  "full_beam_build": {
+    "target": "ProximityPrize.SubmissionBinaryLower.Solution:olean",
+    "beam_commit": "10c7238efd7915bba2a7cca951c32b8485b8fa2e",
+    "beam_version": "0.2.0",
+    "local_oleans_at_start": 0,
+    "dependency_cache": "External artifacts from the completed stock build",
+    "local_modules": 492,
+    "local_import_edges": 1301,
+    "lean_num_threads": 4,
+    "max_active_modules": 4,
+    "beam_owners": 1,
+    "per_module_actions": [
+      "sync",
+      "close-save"
+    ],
+    "owner_startup_s": 6.2,
+    "checkpoint_wall_s_including_startup": 7914.541,
+    "lake_no_build_s": 4.647,
+    "lake_no_build_exit": 0,
+    "lake_no_build_jobs": 9751,
+    "elapsed_s_including_shutdown_and_freshness": 7920.088,
+    "stock_reference_s_estimated_from_log": 5885.48,
+    "stock_external_modules_rebuilt": 88,
+    "module_timings_csv": "better-codes-full-build.csv",
+    "artifact_comparison": {
+      "graph_modules": 492,
+      "stock_constants": 43188,
+      "beam_constants": 43188,
+      "stock_theorems": 31642,
+      "imports_equal_modules": 492,
+      "ordered_names_equal_modules": 492,
+      "extra_const_names_equal_modules": 492,
+      "changed_or_missing_constants": 0,
+      "unexpected_constants": 0,
+      "olean_bytes_equal_modules": 132,
+      "ilean_bytes_equal_modules": 492,
+      "modules_with_extension_count_difference": 120,
+      "extension_count_difference_module_counts": {
+        "Lean.Linter.lintLogExt": 120
+      },
+      "root_axioms_equal": true
+    },
+    "root": {
+      "axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "centibits": 6402,
+      "claim": "ProximityPrize.Benchmark.Binary.ProtocolClaim",
+      "radius_denominator": 268435456,
+      "radius_numerator": 78643482,
+      "theorem": "ProximityPrize.Benchmark.Binary.candidate"
+    }
   }
 }

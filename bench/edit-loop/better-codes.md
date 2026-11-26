@@ -12,6 +12,41 @@ Once warm, a focused stock Lake build of this same target took a median 4.56 s w
 
 On that exact top-level edit, the warm Beam diagnostics took 0.30 s. In a separate trial starting from the original worker document, saving the edit and its artifacts in one command took 9.52 s. The edited `.olean` and `.ilean` matched an independent stock build byte for byte. That stock build took 12.26 s in the private copy, compared with the 9.06 s stock median above. The sample establishes fast diagnostics on this leaf and leaves the artifact build advantage inconclusive. Lake accepted the checkpoint as current in 4.80 s. The invalid edit produced one diagnostic in 0.33 s and the failed save preserved the prior output files.
 
+## Full build through Beam
+
+Beam built the complete, unmodified candidate on the M4 Pro in **2 h 11 min 55 s**, including worker startup. The stock Lake run took approximately **1 h 38 min 5 s**. Beam took about 33 min 49 s longer (34%) in these runs. Stock rebuilt 88 ArkLib modules along with the local package and shared the machine with other trials. Beam had the resulting external artifacts available from the start. Each method ran once.
+
+| Full candidate build or check | Wall time |
+|---|---:|
+| Stock Lake source build | 1 h 38 min 5 s |
+| Beam source build, through the last checkpoint | 2 h 11 min 55 s |
+| Stock Lake freshness check after the Beam build | 4.65 s |
+
+All 492 modules produced checkpoints. Lake reported all 9,751 jobs up to date. Stock Lean compared all 43,188 declarations, including 31,642 theorems, across the two builds. Every declaration type and available body matched. Both final theorems had the same score, radius and three axioms. All 492 `.ilean` files and 132 `.olean` files were byte-identical. In 120 modules the saved linter-log entry count differed. A further 240 modules had different bytes with equal entry counts for every extension. In one of those, `B6402CellBounds`, all 17 differing bytes came from a generated name changing from `_uniq.2108` to `_uniq.2109` and the cached hashes of that name and its child. The remaining binary differences have not been individually classified.
+
+The original import graph periodically allowed only one file to run. For example, `Live6402_156` took 73.56 s to sync and another 5.90 s to checkpoint, with stock Lake reporting 67 s for the same module. For a new checkout on this workload, stock Lake was the faster build. For repeated changes in an open file, Beam's warm diagnostics remain much quicker. The CSV gives timings in checkpoint completion order. Its last timing column includes any wait for the single owner's save lock. [Per-module timings and binary comparisons](better-codes-full-build.csv) · [Overall measurements](better-codes-results.json)
+
+The candidate's import graph contains 492 local modules, including four benchmark modules, and 1,301 direct local import edges. A three-module control showed that calling `lean-beam close-save` on the top file of an empty build lets Lake compile the missing imports. To measure Beam across the full graph, we started with an empty root-package build directory and kept the pinned third-party package artifacts from the completed stock run.
+
+The driver opens one Beam owner and elaborates up to four files at a time. A file becomes eligible once Beam has saved and checked each local import. For each file, it runs `sync`, checks for errors, confirms that an `.olean` has yet to appear, and calls `close-save` on the same document version. Every checkpoint must have the expected source hash and artifact set. The owner serializes saves while other files can continue elaborating. A separate stock `lake --no-build build` checks whether Lake accepts the completed candidate as current. [Beam's checkpoint concurrency contract](https://github.com/leanprover/lean-beam/blob/10c7238efd7915bba2a7cca951c32b8485b8fa2e/docs/SYNC_AND_DIAGNOSTICS.md#L150-L157)
+
+To repeat the full build, give the driver a clean private checkout at the submission revision with built dependencies under `.lake/packages` and an empty root build. Supply a new log directory outside the checkout. The driver writes each module's diagnostics and save result there, along with the overall wall time. For the measured run we supplied the earlier stock build log via `--stock-log` to prioritize long dependency chains. The driver can also schedule by import depth alone.
+
+```sh
+python3 bench/edit-loop/better-codes-full-beam.py \
+  --workspace /path/to/disposable-proximity-prize \
+  --target ProximityPrize.SubmissionBinaryLower.Solution \
+  --log-dir /tmp/better-codes-beam-run
+```
+
+To compare the contents of a module with its independently compiled stock version, pass the two build directories and one or more module names to the comparator. It reads both artifacts with the submission's own Lean release and checks the declaration information, types and available bodies. It also reports differences in the number of entries saved by each environment extension.
+
+```sh
+elan run leanprover/lean4:v4.36.0 lean --run bench/edit-loop/CompareBeamModules.lean \
+  /path/to/stock/.lake/build/lib/lean /path/to/beam/.lake/build/lib/lean \
+  ProximityPrize.SubmissionBinaryLower.Solution
+```
+
 ## Same-file edits
 
 The arithmetic case changes the last tactic in `P64C7ProfileArithmetic.profile_algebra` to `exact id (by nlinarith only […])`. The original and edited modules have different `.olean` hashes. Imports were built ahead of time. Each timing includes starting the CLI process. The Beam measurements reuse a live worker from the pinned Lean installation. The Mac was also building the rest of the submission. [Individual timings and artifact hashes](better-codes-results.json)
