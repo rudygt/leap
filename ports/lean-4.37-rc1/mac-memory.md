@@ -49,3 +49,7 @@ A soft budget can control concurrency and retained caches; it cannot guarantee t
 5. Apply external memory pressure while building. Verify that admission shrinks and recovers without corruption, false success or deadlock. Measure sampler overhead separately.
 
 Keep the unvalidated native backend and independent checker adapters disabled until these gates pass.
+
+## Metal
+
+The requested optional GPU path is specified in [Metal acceleration](metal.md). GPU buffers and in-flight work share the same memory budget with CPU workers and caches. Begin with measured batch operations and a complete CPU fallback; general elaboration/kernel acceleration remains a separate research question.
