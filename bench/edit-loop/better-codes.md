@@ -1,0 +1,60 @@
+# Editing the 64.02-bit Better Codes submission on an M4 Pro
+
+We measured the interval from changing a proof to seeing diagnostics and to producing an artifact another module can import. The workload is BitWonka's [binary lower submission](https://github.com/proximity-prize/proximity-prize/commit/b5305f3129ed90875c37d00f13c4e3bde6b3f581). The checkout pins stock Lean 4.36.0 (`611c117b`), ArkLib `151fd294` and Mathlib `fc4f59e5`. The [public verification run](https://github.com/proximity-prize/proximity-prize/actions/runs/45833759678) is separate from these local build measurements.
+
+## Same-file edits
+
+The arithmetic case changes the last tactic in `P64C7ProfileArithmetic.profile_algebra` to `exact id (by nlinarith only […])`. The original and edited modules have different `.olean` hashes. Imports were built ahead of time. Each timing includes starting the CLI process. The Beam measurements reuse a live worker from the pinned Lean installation. The Mac was also building the rest of the submission. [Individual timings and artifact hashes](better-codes-results.json)
+
+| Operation on the edited arithmetic proof | Wall time | What finished |
+|---|---:|---|
+| `lean-beam sync` | 0.31–0.32 s, 3 edits | Diagnostics for the new document version |
+| `lean-beam save` | 8.06–8.09 s, 2 edits | New `.olean` and `.ilean`, both byte-identical to stock |
+| `lake build +ProximityPrize.SubmissionBinaryLower.P64C7ProfileArithmetic:olean` | 11.73–12.16 s, 2 edits | Stock module build |
+| `lake --no-build build` on the edited module immediately after the Beam save | 6.38–6.59 s, 2 checks | Lake accepted the saved artifacts as current |
+
+Replacing the proof with `exact True.intro` produced a type mismatch at line 81 in 0.35 s. Beam's `sync` command can exit zero when it successfully *delivers* an error. Read `result.readiness.save_ready` and the error count before accepting an edit. The `save` command failed on the same bad edit and a corrected proof subsequently saved successfully.
+
+In the 4,510-line `B6401QuotInterp` module, changing the final `nlinarith` proof took 2.76 s to diagnose in the warm worker and a further 11.05 s to save. A stock rebuild of the edited source took 69.01 s. Lake accepted the checkpoint as current. The `.ilean` files matched byte for byte. The `.olean` files differed. Reading both with the pinned Lean release gave the same imports, declaration names and all 483 `ConstantInfo` records, including theorem types and proof bodies. Stock serialized a `Lean.Linter.lintLogExt` entry that the worker omitted. Checkpoint timing therefore describes a developer build with a measurable difference in saved linter data.
+
+A dependency-change control altered an imported definition's type from `Nat` to `String` while its consumer was open. Beam refused the stale checkpoint and preserved the existing artifact. A focused Lake build and a refreshed worker both reported the expected type error in the consumer.
+
+## Reusing earlier builds
+
+A second experiment on the arithmetic module alternated two proof versions in a private copy of the checkout. With Lake's local artifact cache enabled for the root package, restoring three previously seen versions took 7.15, 6.22 and 6.18 s. Rebuilding the corresponding versions with the cache disabled took 19.55, 13.91 and 12.72 s. The cache produced the original `.olean` bytes for each version. Recording the initial state took 6.34 s. Compiling a previously unseen edit still took 16.65 s. The cache occupied 40.16 MiB after recording both versions. Even a successful restore scheduled 8,889 Lake jobs.
+
+A compiler snapshot also helped a new proof edit near the end of `P64SubstitutionVanish`. With the same Lake-generated module setup and one compiler worker, ordinary compilation took a median 4.54 s and loading the original snapshot took 3.47 s over four builds per route. Both routes produced the same edited `.olean` in every run and rejected the bad proof at line 283. Snapshot creation added 2.89 s and used 148.6 MiB. The snapshot-generated `.ilean` lost the enclosing declaration name on 222 of 398 source usage ranges. The experiment confines these outputs to a temporary directory.
+
+## Reproduce
+
+Run in a checkout of the pinned submission. The repository's default Lake target covers the public contracts. The submitted candidate has its own module target.
+
+```sh
+lake build +ProximityPrize.SubmissionBinaryLower.Solution:olean
+```
+
+For repeated edits to one proof, start the included worker in a terminal. Keep it alive while editing.
+
+```sh
+elan run leanprover/lean4:v4.36.0 lean-beam --root . serve
+```
+
+From the same checkout, save the source file in your editor and run either command according to the result you need. Use `refresh` when reopening after an imported source changes. An edit to a dependency also warrants a final Lake build of the candidate to update its downstream modules.
+
+```sh
+file=ProximityPrize/SubmissionBinaryLower/P64C7ProfileArithmetic.lean
+elan run leanprover/lean4:v4.36.0 lean-beam --root . sync "$file"
+elan run leanprover/lean4:v4.36.0 lean-beam --root . save "$file"
+```
+
+To repeat the private compiler snapshot experiment from the Leap repository, point the script at the prebuilt checkout.
+
+```sh
+python3 bench/edit-loop/better-codes-snapshot.py /path/to/proximity-prize
+```
+
+The Beam benchmark edits the arithmetic proof in a disposable prebuilt copy and compares the resulting files with stock Lake. It also checks rejection and recovery.
+
+```sh
+python3 bench/edit-loop/better-codes-beam.py --disposable-checkout /path/to/disposable-proximity-prize
+```

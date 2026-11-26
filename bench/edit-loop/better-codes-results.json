@@ -1,0 +1,319 @@
+{
+  "submission_revision": "b5305f3129ed90875c37d00f13c4e3bde6b3f581",
+  "lean_commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+  "host": "M4 Pro, arm64 macOS",
+  "unit": "wall seconds",
+  "P64C7ProfileArithmetic": {
+    "sync_and_stock": [
+      {
+        "kind": "sync",
+        "edit": "edited",
+        "seconds": 0.3167,
+        "code": 0
+      },
+      {
+        "kind": "sync",
+        "edit": "original",
+        "seconds": 0.3139,
+        "code": 0
+      },
+      {
+        "kind": "sync",
+        "edit": "edited",
+        "seconds": 0.3135,
+        "code": 0
+      },
+      {
+        "kind": "sync",
+        "edit": "invalid",
+        "seconds": 0.347,
+        "code": 0
+      },
+      {
+        "kind": "sync",
+        "edit": "original",
+        "seconds": 0.3195,
+        "code": 0
+      },
+      {
+        "kind": "sync",
+        "edit": "edited",
+        "seconds": 0.3235,
+        "code": 0
+      },
+      {
+        "kind": "sync",
+        "edit": "original",
+        "seconds": 0.3236,
+        "code": 0
+      },
+      {
+        "kind": "lake",
+        "edit": "edited",
+        "seconds": 11.7289,
+        "code": 0
+      },
+      {
+        "kind": "lake",
+        "edit": "original",
+        "seconds": 11.9523,
+        "code": 0
+      },
+      {
+        "kind": "lake",
+        "edit": "edited",
+        "seconds": 12.1635,
+        "code": 0
+      },
+      {
+        "kind": "lake",
+        "edit": "original",
+        "seconds": 11.7601,
+        "code": 0
+      }
+    ],
+    "checkpoint_and_freshness": [
+      {
+        "command": "save",
+        "variant": "original",
+        "wall": 11.2043,
+        "code": 0
+      },
+      {
+        "command": "save",
+        "variant": "edited",
+        "wall": 8.0638,
+        "code": 0
+      },
+      {
+        "command": "lake-fresh",
+        "variant": "edited",
+        "wall": 6.3778,
+        "code": 0
+      },
+      {
+        "command": "save",
+        "variant": "original",
+        "wall": 8.8236,
+        "code": 0
+      },
+      {
+        "command": "save",
+        "variant": "invalid",
+        "wall": 10.0762,
+        "code": 1
+      },
+      {
+        "command": "save",
+        "variant": "edited",
+        "wall": 8.0895,
+        "code": 0
+      },
+      {
+        "command": "lake-fresh",
+        "variant": "edited",
+        "wall": 6.5922,
+        "code": 0
+      },
+      {
+        "command": "save",
+        "variant": "original",
+        "wall": 8.0749,
+        "code": 0
+      }
+    ],
+    "edited_olean_sha256": "072cc16c801c710caa951a22359df60c564fffb2233c641dd3b3e3c521ba6a65",
+    "edited_ilean_sha256": "7c6c29e6a3cd98215d33be79e20c548b4ad20a858270a22fad6d43593e1f2a92",
+    "invalid_save_preserved_artifacts": true,
+    "cache_trial": [
+      {
+        "label": "uncached-warm-A",
+        "wall_s": 11.6,
+        "trace_synthetic": false,
+        "cache_bytes": 0
+      },
+      {
+        "label": "uncached-B1",
+        "wall_s": 25.205,
+        "trace_synthetic": false,
+        "cache_bytes": 0
+      },
+      {
+        "label": "uncached-A1",
+        "wall_s": 19.547,
+        "trace_synthetic": false,
+        "cache_bytes": 0
+      },
+      {
+        "label": "uncached-B2",
+        "wall_s": 13.911,
+        "trace_synthetic": false,
+        "cache_bytes": 0
+      },
+      {
+        "label": "uncached-A2",
+        "wall_s": 12.722,
+        "trace_synthetic": false,
+        "cache_bytes": 0
+      },
+      {
+        "label": "cache-record-A",
+        "wall_s": 6.342,
+        "trace_synthetic": false,
+        "cache_bytes": 41479960
+      },
+      {
+        "label": "cached-B1",
+        "wall_s": 16.649,
+        "trace_synthetic": false,
+        "cache_bytes": 42114599
+      },
+      {
+        "label": "cached-A1",
+        "wall_s": 7.153,
+        "trace_synthetic": true,
+        "cache_bytes": 42114599
+      },
+      {
+        "label": "cached-B2",
+        "wall_s": 6.217,
+        "trace_synthetic": true,
+        "cache_bytes": 42114599
+      },
+      {
+        "label": "cached-A2",
+        "wall_s": 6.183,
+        "trace_synthetic": true,
+        "cache_bytes": 42114599
+      }
+    ]
+  },
+  "B6401QuotInterp": {
+    "runs": [
+      {
+        "kind": "sync",
+        "source": "edited",
+        "seconds": 2.7576,
+        "hashes": {
+          ".olean": "e72a9f032b902509e9948cb93c5387872493839f9fae970b59ac0d16f614af3f",
+          ".ilean": "86e14ed9d8f490cb082d86b71acf944b5e9ecb08b21385882d1b5ebd3d49778a"
+        }
+      },
+      {
+        "kind": "save",
+        "source": "edited",
+        "seconds": 11.0466,
+        "hashes": {
+          ".olean": "a7f0db9313c62b539213729d82b9bf5f5c914bb60d2c79412bebdc73b0b531a4",
+          ".ilean": "0a4d7f5fc678b333f941129b62be99a1949baf1477e571a45a9ec81097ef8abd"
+        }
+      },
+      {
+        "kind": "lake-fresh",
+        "source": "edited",
+        "seconds": 6.2148,
+        "hashes": {
+          ".olean": "a7f0db9313c62b539213729d82b9bf5f5c914bb60d2c79412bebdc73b0b531a4",
+          ".ilean": "0a4d7f5fc678b333f941129b62be99a1949baf1477e571a45a9ec81097ef8abd"
+        }
+      },
+      {
+        "kind": "lake",
+        "source": "original",
+        "seconds": 68.1294,
+        "hashes": {
+          ".olean": "43529f9ef5a8569debd673913cbf4e5b0aaf098412e464f20f48086701ec362f",
+          ".ilean": "86e14ed9d8f490cb082d86b71acf944b5e9ecb08b21385882d1b5ebd3d49778a"
+        }
+      },
+      {
+        "kind": "lake",
+        "source": "edited",
+        "seconds": 69.0091,
+        "hashes": {
+          ".olean": "e774babc5915386bede8dc877e678641387299de240f3e4c1d614405a4c78360",
+          ".ilean": "0a4d7f5fc678b333f941129b62be99a1949baf1477e571a45a9ec81097ef8abd"
+        }
+      }
+    ],
+    "comparison": [
+      "constant counts 483 / 483",
+      "ordered names equal true",
+      "imports equal true",
+      "extra names equal true",
+      "constant differences by name 0",
+      "extension counts equal false",
+      "Lean.Linter.lintLogExt only in first"
+    ]
+  },
+  "P64SubstitutionVanish": {
+    "initial_runs": [
+      {
+        "name": "baseline",
+        "seconds": 4.433,
+        "code": 0
+      },
+      {
+        "name": "save",
+        "seconds": 7.3208,
+        "code": 0
+      },
+      {
+        "name": "edit-load",
+        "seconds": 3.6547,
+        "code": 0
+      },
+      {
+        "name": "edit-plain",
+        "seconds": 4.5916,
+        "code": 0
+      },
+      {
+        "name": "invalid-load",
+        "seconds": 3.2442,
+        "code": 1
+      },
+      {
+        "name": "invalid-plain",
+        "seconds": 4.3924,
+        "code": 1
+      },
+      {
+        "name": "repaired-plain",
+        "seconds": 4.6323,
+        "code": 0
+      },
+      {
+        "name": "repaired-load",
+        "seconds": 4.9582,
+        "code": 0
+      }
+    ],
+    "snapshot_bytes": {
+      "saved.snap": 151950759,
+      "saved.snap.deps": 3862235
+    },
+    "repeats": [
+      {
+        "route": "plain",
+        "seconds": 4.4095,
+        "olean_sha256": "ea7766b791ea904e8ec93f3f666459ace7e3498c5ac6f4906d31b100ec53bffa"
+      },
+      {
+        "route": "load",
+        "seconds": 3.2266,
+        "olean_sha256": "ea7766b791ea904e8ec93f3f666459ace7e3498c5ac6f4906d31b100ec53bffa"
+      },
+      {
+        "route": "load",
+        "seconds": 3.285,
+        "olean_sha256": "ea7766b791ea904e8ec93f3f666459ace7e3498c5ac6f4906d31b100ec53bffa"
+      },
+      {
+        "route": "plain",
+        "seconds": 4.4852,
+        "olean_sha256": "ea7766b791ea904e8ec93f3f666459ace7e3498c5ac6f4906d31b100ec53bffa"
+      }
+    ]
+  }
+}

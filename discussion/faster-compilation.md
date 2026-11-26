@@ -24,3 +24,7 @@ Measured result: [edit loop](../bench/edit-loop.md), CompPoly `fd569e6` on Lean 
 Hypothesis: the largest lever is finer early cutoff, not a faster elaborator or kernel. Short term in projects, removing `import all`; in the toolchain, declaration-level cutoff that rebuilds an importer only when a constant or environment-extension entry it consulted changed.
 
 Next experiment: in the private clone, replace the `import all` of `Univariate.Raw.Proofs` and its chain by exposure and rerun the hub-proof edit; then instrument one module's elaboration to log the constants and extension entries it consults, and count how many of the 262 importers consult anything the hub-statement edit changes.
+
+## 2026-11-26 — Better Codes on Apple Silicon
+
+On the binary 64.02-bit submission, a warm stock Lean worker reported a changed arithmetic proof in 0.32 s and wrote Lake-compatible `.olean` and `.ilean` files in 8.1 s. A normal focused rebuild took 11.7–12.2 s. Even checking that the saved outputs were current took Lake over six seconds. The next build experiment should time the dependency graph traversal separately and test whether a long-lived build worker can reuse it across proof edits while detecting changed imports. [Workload, controls and reproduction](../bench/edit-loop/better-codes.md)

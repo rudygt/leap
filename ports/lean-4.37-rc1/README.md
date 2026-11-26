@@ -13,6 +13,27 @@ python3 ports/lean-4.37-rc1/iterate.py build \
 
 The runner samples available memory at the start of each backend attempt and limits worker concurrency. Use `doctor` in place of `build` to inspect the plan. The report includes the sample and the worker settings that were passed to the backend. On macOS Leap currently uses one exec-based file-build lane. Stock Lake uses the selected thread count. Each module has its own working set, so the budget is a scheduling estimate. See [the RAM experiment](mac-memory.md).
 
+### Build the file you are editing
+
+From a project pinned to 4.37.0-rc1, use `build --file Foo/Bar.lean` for a focused Lake build. For repeated edits, the bundled Lean Beam worker can keep the file's elaboration state in memory and save new module artifacts. Start it in one terminal, using an absolute session directory.
+
+```sh
+session="$PWD/.leap-port/beam-session"
+mkdir -p "$session"
+elan run leanprover/lean4:v4.37.0-rc1 lean-beam --root . --session-dir "$session" serve
+```
+
+From another terminal in the same checkout, run this after saving your edit. Substitute the path to the port's runner and the project-relative source file.
+
+```sh
+python3 /path/to/leap/ports/lean-4.37-rc1/iterate.py build \
+  --project . --file Foo/Bar.lean --beam-session "$PWD/.leap-port/beam-session"
+```
+
+A successful report names the producing backend, `beam` or `stock`. An absent session falls back to the focused Lake build. A bad proof fails the request. If an import changes and Beam reports a stale dependency trace, follow the diagnostic to save the stale dependencies in Beam, or stop the session before updating them with Lake. Resource settings for a live worker are established when it starts. Build the downstream target with Lake when you need the entire project up to date.
+
+In the 4.37rc1 smoke project, stock Lake accepted the worker's edited artifacts and both paths rejected an incompatible import change. On a larger Better Codes module with its own 4.36 pin, the saved proof declarations matched stock and the serialized linter log differed. [Apple Silicon edit measurements and reproduction](../../bench/edit-loop/better-codes.md)
+
 ## Metal experiment
 
 The optional Metal shader hashes pairs of artifact digests. The CPU implementation supplies the reference. Run the same fingerprint on a built artifact tree with either backend.
