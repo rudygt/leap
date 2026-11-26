@@ -14,7 +14,7 @@ case $P in
   *) paths=$S/verif-elab/$P-env/lean-path.txt imports=$S/verif-elab/$P/imports.txt;;
 esac
 export LEAP_LEAN_PATH=$(cat "$paths"):$tree/elab/lean-meta/.lake/build/lib/lean
-export PATH=$HOME/.elan/toolchains/leanprover--lean4---v4.35.0/bin:$PATH
+export PATH="$(cd "$tree/elab/lean-meta" && elan which lean | xargs dirname):$PATH"
 export LEAP_NATIVE=profile LEAP_NATIVE_HOT_OUT=$tree/elab/lean-native/hot.txt
 bin=$tree/elab/target/release/leap-elab
 rm -rf "$work/run" "$work/build"

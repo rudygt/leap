@@ -11,7 +11,10 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::io::Write;
 
-const HEADER: usize = 88;
+// v4 stores the data length after the fixed 88-byte header, followed by the root slot.
+const HEADER: usize = 96;
+const LEAN_VERSION: &[u8] = b"4.37.0-rc1";
+const LEAN_GITHASH: &[u8] = b"0b77e12952ad39077d80d8bd6b66d601f225c321";
 
 /// A mapped region; it lives as long as the process.
 #[derive(Clone, Copy, Debug)]
@@ -68,11 +71,24 @@ fn map_file(path: &std::path::Path, f: &File, offset: usize, size: usize, finger
     }
     let mut hdr = [0u8; HEADER + 8];
     f.read_exact_at(&mut hdr, offset as u64)?;
-    if &hdr[0..5] != b"olean" || hdr[5] != 2 {
-        return Err(Error::Format(format!("{}: not a version 2 olean image", path.display())));
+    let fail = |message: &str| Error::Format(format!("{}: {message}", path.display()));
+    if &hdr[0..5] != b"olean" || hdr[5] != 4 || hdr[6] != 1 {
+        return Err(fail("expected a version 4 GMP olean image"));
     }
-    if &hdr[7..13] != b"4.35.0" {
-        return Err(Error::Format(format!("{}: not written by Lean 4.35.0", path.display())));
+    if hdr[7..40].split(|b| *b == 0).next() != Some(LEAN_VERSION)
+        || &hdr[40..80] != LEAN_GITHASH {
+        return Err(fail("not written by the pinned Lean 4.37.0-rc1 build"));
+    }
+    let data_size = usize::from_le_bytes(hdr[88..96].try_into().unwrap());
+    let data_end = HEADER.checked_add(data_size).filter(|end| data_size >= 8 && *end <= size)
+        .ok_or_else(|| fail("invalid data section length"))?;
+    if size - data_end < 8 { return Err(fail("missing closure trailer")); }
+    let mut trailer = [0u8; 8];
+    f.read_exact_at(&mut trailer, offset as u64 + data_end as u64)?;
+    // Supporting native closures requires resolving library IDs and relocating function pointers.
+    // Refuse them even when mmap lands at the requested address; the stock backend can handle them.
+    if trailer != [0; 8] {
+        return Err(fail("native closure/library relocation is not supported by this port yet"));
     }
     let base = usize::from_le_bytes(hdr[80..88].try_into().unwrap());
     let fd = f.as_raw_fd();
@@ -95,7 +111,7 @@ fn map_file(path: &std::path::Path, f: &File, offset: usize, size: usize, finger
         // image parts (including relocation dependencies) out of the resident set.
         r.root = usize::from_le_bytes(hdr[HEADER..].try_into().unwrap()) as O;
     } else {
-        r.root = unsafe { relocate(&r, deps) }.map_err(|e| Error::Format(format!("{}: {e}", path.display())))?;
+        r.root = unsafe { relocate(&r, deps, data_end) }.map_err(|e| Error::Format(format!("{}: {e}", path.display())))?;
     }
     Ok(r)
 }
@@ -135,11 +151,11 @@ fn fix(p: O, own: &Region, deps: &[Region]) -> Result<O, String> {
 }
 
 /// The walk of `region_reader::read`: objects follow the root slot back to back, 8-byte aligned.
-unsafe fn relocate(r: &Region, deps: &[Region]) -> Result<O, String> {
+unsafe fn relocate(r: &Region, deps: &[Region], data_end: usize) -> Result<O, String> {
     unsafe {
         let root = fix(*((r.begin + HEADER) as *const usize) as O, r, deps)?;
         let mut next = r.begin + HEADER + 8;
-        let end = r.begin + r.size;
+        let end = r.begin + data_end;
         while next < end {
             let o = next as O;
             let t = tag(o);
@@ -324,8 +340,11 @@ impl Compactor {
         };
         let mut out = vec![0u8; end];
         out[..5].copy_from_slice(b"olean");
-        out[5] = 2;
-        out[7..13].copy_from_slice(b"4.35.0");
+        out[5] = 4;
+        out[6] = 1;
+        out[7..7 + LEAN_VERSION.len()].copy_from_slice(LEAN_VERSION);
+        out[40..80].copy_from_slice(LEAN_GITHASH);
+        out[88..96].copy_from_slice(&((end - HEADER) as u64).to_le_bytes());
         out[80..88].copy_from_slice(&part_base.to_le_bytes());
         out[HEADER..HEADER + 8].copy_from_slice(&ptr(root).to_le_bytes());
         let put = |out: &mut Vec<u8>, off: usize, v: u64| out[off..off + 8].copy_from_slice(&v.to_le_bytes());
@@ -401,7 +420,9 @@ impl Compactor {
             self.at.entry(x).or_insert(part_base + off);
         }
         self.replacements.extend(replaced.into_values());
-        self.size = start + end;
+        // Empty closure offsets and library tables: eight bytes in the stock v4 framing.
+        out.extend_from_slice(&[0; 8]);
+        self.size = start + out.len();
         Ok(Compacted { bytes: out, immutable })
     }
 }
@@ -461,19 +482,48 @@ mod tests {
     }
 
     #[test]
+    fn port_refuses_other_builds_and_native_closure_images() {
+        let dir = std::env::temp_dir().join(format!("leap-region-port-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("incompatible.olean");
+        let image = compact(bx(0), 0x5a5a_0000_0000, &mut |o| Ok(o)).unwrap();
+        // Reject the old format, another version/build, another bignum encoding, and closures
+        // before mmap, even if the file's requested address would be available.
+        for (at, value, reason) in [
+            (5, 2, "version 4"),
+            (7, b'5', "pinned Lean"),
+            (40, b'f', "pinned Lean"),
+            (6, 0, "GMP"),
+            (image.bytes.len() - 8, 1, "native closure"),
+        ] {
+            let mut bytes = image.bytes.clone();
+            bytes[at] = value;
+            std::fs::write(&path, bytes).unwrap();
+            let error = read(&path, &[]).unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+        }
+        std::fs::write(&path, &image.bytes[..image.bytes.len() - 1]).unwrap();
+        assert!(read(&path, &[]).unwrap_err().to_string().contains("missing closure trailer"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn image_identity_tracks_replaced_files_and_region_dependencies() {
         let dir = std::env::temp_dir().join(format!("leap-region-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("fixture.olean");
-        let mut bytes = vec![0; HEADER + 8];
+        let mut bytes = vec![0; HEADER + 16];
         bytes[..5].copy_from_slice(b"olean");
-        bytes[5] = 2;
-        bytes[7..13].copy_from_slice(b"4.35.0");
-        bytes[HEADER..].copy_from_slice(&1usize.to_le_bytes());
+        bytes[5] = 4;
+        bytes[6] = 1;
+        bytes[7..7 + LEAN_VERSION.len()].copy_from_slice(LEAN_VERSION);
+        bytes[40..80].copy_from_slice(LEAN_GITHASH);
+        bytes[88..96].copy_from_slice(&8usize.to_le_bytes());
+        bytes[HEADER..HEADER + 8].copy_from_slice(&1usize.to_le_bytes());
         std::fs::write(&path, &bytes).unwrap();
         let time = path.metadata().unwrap().modified().unwrap();
         let old = read(&path, &[]).unwrap();
-        bytes[15] = 1;
+        bytes[HEADER] = 3;
         let replacement = dir.join("replacement");
         std::fs::write(&replacement, bytes).unwrap();
         File::options().write(true).open(&replacement).unwrap().set_modified(time).unwrap();

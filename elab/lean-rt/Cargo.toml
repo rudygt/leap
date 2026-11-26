@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
-description = "Lean 4.35's runtime object model, .olean/.ir reader and IR interpreter, part of leap"
+description = "Lean 4.37.0-rc1's runtime object model, .olean/.ir reader and IR interpreter, part of leap"
 
 [dependencies]
 libc = "0.2"

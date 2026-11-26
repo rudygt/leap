@@ -9,8 +9,8 @@ use std::{cell::OnceCell, io::{self, Write}, path::{Path, PathBuf}};
 
 const MAGIC: &[u8; 8] = b"leapmod\0";
 /// The layout of the container and of every section's encoding.
-const VERSION: u32 = 1;
-const LEAN: &[u8; 8] = b"4.35.0\0\0";
+const VERSION: u32 = 2;
+const LEAN: &[u8; 16] = b"4.37.0-rc1\0\0\0\0\0\0";
 const ALIGN: usize = 64;
 const PAGE: usize = 4096;
 
@@ -282,7 +282,7 @@ impl Artifact {
         if version != VERSION { return Err(format!("artifact format {version}, not {VERSION}")); }
         let header_len = r.u32()? as usize;
         r.b = b.get(..header_len).ok_or("artifact header length exceeds file")?;
-        if r.take(8)? != LEAN { return Err("an artifact of another Lean version".into()); }
+        if r.take(LEAN.len())? != LEAN { return Err("an artifact of another Lean version".into()); }
         let origin = match r.take(8)?[0] {
             0 => Origin::Built,
             1 => Origin::StandIn,

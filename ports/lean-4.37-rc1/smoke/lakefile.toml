@@ -1,0 +1,9 @@
+name = "LeapPortSmoke"
+version = "0.1.0"
+defaultTargets = ["PortSmoke"]
+
+[leanOptions]
+autoImplicit = false
+
+[[lean_lib]]
+name = "PortSmoke"

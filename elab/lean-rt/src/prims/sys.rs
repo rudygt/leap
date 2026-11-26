@@ -170,10 +170,10 @@ macro_rules! konst {
     };
 }
 konst!(
-    /// Lean 4.35.0's version.
+    /// Lean 4.37.0-rc1's version.
     version_major, 4
 );
-konst!(version_minor, 35);
+konst!(version_minor, 37);
 konst!(
     /// The patch version, and the defaults of a Lean built without memory or heartbeat limits.
     zero_nat, 0
@@ -314,7 +314,12 @@ crate::prim! {
 }
 crate::prim! {
     pub(crate) fn githash(rt, _u: Obj) -> Obj {
-        o(mk_string("eb6cafb7290e8bd5f2937522d8d804f58f02bafc"))
+        o(mk_string("0b77e12952ad39077d80d8bd6b66d601f225c321"))
+    }
+}
+crate::prim! {
+    pub(crate) fn version_special_desc(rt, _u: Obj) -> Obj {
+        o(mk_string("rc1"))
     }
 }
 crate::prim! {
@@ -394,7 +399,7 @@ crate::prim! {
     }
 }
 
-// `Lean.Shell` and `System.Platform`: stock's build (Lean 4.35.0, release, x86-64 Linux, multi-threaded).
+// `Lean.Shell` and `System.Platform`: stock's build (Lean 4.37.0-rc1, release, x86-64 Linux, multi-threaded).
 crate::prim! {
     pub(crate) fn konst_true(rt, _u: Obj) -> bool {
         Ok(true)
