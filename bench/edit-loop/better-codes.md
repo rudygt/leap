@@ -2,6 +2,16 @@
 
 We measured the interval from changing a proof to seeing diagnostics and to producing an artifact another module can import. The workload is BitWonka's [binary lower submission](https://github.com/proximity-prize/proximity-prize/commit/b5305f3129ed90875c37d00f13c4e3bde6b3f581). The checkout pins stock Lean 4.36.0 (`611c117b`), ArkLib `151fd294` and Mathlib `fc4f59e5`. The [public verification run](https://github.com/proximity-prize/proximity-prize/actions/runs/45833759678) is separate from these local build measurements.
 
+## The published candidate
+
+Stock Lake built the unmodified `ProximityPrize.SubmissionBinaryLower.Solution:olean` target in about 98 min 5 s on the Mac with `LEAN_NUM_THREADS=4`. The submission itself started without build artifacts. Dependencies used a warm cache and Lake rebuilt stale inputs. All 488 submission modules built. Lake counted 9,751 jobs across the dependency graph, including up-to-date jobs. The initial wall time is taken from the creation and final write of the build log. Other experiments shared the machine during this run.
+
+The candidate proved `ProtocolClaim 6402 78643482 268435456`. Its axiom report contained exactly `propext`, `Classical.choice` and `Quot.sound`, the three allowed by the binary-lower benchmark.
+
+Once warm, a focused stock Lake build of this same target took a median 4.56 s with no changes (three runs). Wrapping `Binary6402Dispatch.every_1 i` in `id` changed the final proof body and took a median 9.06 s to rebuild (two runs). A reference to an unknown constant failed in 9.17 s. Restoring the published proof took 9.29 s and left the checkout clean.
+
+On that exact top-level edit, the warm Beam diagnostics took 0.30 s. In a separate trial starting from the original worker document, saving the edit and its artifacts in one command took 9.52 s. The edited `.olean` and `.ilean` matched an independent stock build byte for byte. That stock build took 12.26 s in the private copy, compared with the 9.06 s stock median above. The sample establishes fast diagnostics on this leaf and leaves the artifact build advantage inconclusive. Lake accepted the checkpoint as current in 4.80 s. The invalid edit produced one diagnostic in 0.33 s and the failed save preserved the prior output files.
+
 ## Same-file edits
 
 The arithmetic case changes the last tactic in `P64C7ProfileArithmetic.profile_algebra` to `exact id (by nlinarith only […])`. The original and edited modules have different `.olean` hashes. Imports were built ahead of time. Each timing includes starting the CLI process. The Beam measurements reuse a live worker from the pinned Lean installation. The Mac was also building the rest of the submission. [Individual timings and artifact hashes](better-codes-results.json)
@@ -39,6 +49,8 @@ With both graphs warm, we changed a proof body in module 0 and built the consume
 | Each imports the common definitions directly | 20.53 s | 20.63 s | 0 and consumer |
 
 The chained build recompiled all three intermediate modules even though their `.olean` bytes remained unchanged. Removing three imports saved 59–62% on these two edits. Keeping imports explicit at the consumer is essential because the consumer uses proofs from all four modules.
+
+We also built all 49 moment modules from scratch with warm dependencies. On the original serial graph, Lake's reported module times summed to 32 min 46 s. On the changed graph, explicit batches of at most four modules took 12 min 8 s combined, including the repeated Lake invocations. The aggregator and the first real consumer, `KernelPriceTarget0`, took a further 29 s. The samples ran under different concurrent machine loads. For all 49 modules and that consumer, stock Lean compared 2,432 declaration records, including 2,360 theorem constants. Every type and available proof or definition body matched the original. The test of the patched graph ends at the first consumer.
 
 For the full corpus, the patch generator removes the 48 predecessor imports and changes the first downstream consumer, `KernelPriceTarget0`, to import all 49 via a new `KernelMomentAll` module. It checks the pinned revision and prints a diff. To try it on a disposable checkout, run from the Leap repository.
 
