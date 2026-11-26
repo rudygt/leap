@@ -186,6 +186,92 @@
         "trace_synthetic": true,
         "cache_bytes": 42114599
       }
+    ],
+    "lake_no_build_threads": [
+      {
+        "pass": 1,
+        "threads": 1,
+        "wall_s": 12.235,
+        "user_s": 1.283,
+        "system_s": 7.449
+      },
+      {
+        "pass": 1,
+        "threads": 2,
+        "wall_s": 6.556,
+        "user_s": 1.338,
+        "system_s": 6.555
+      },
+      {
+        "pass": 1,
+        "threads": 4,
+        "wall_s": 6.389,
+        "user_s": 1.546,
+        "system_s": 7.118
+      },
+      {
+        "pass": 1,
+        "threads": 8,
+        "wall_s": 7.825,
+        "user_s": 1.655,
+        "system_s": 9.631
+      },
+      {
+        "pass": 2,
+        "threads": 8,
+        "wall_s": 7.246,
+        "user_s": 1.386,
+        "system_s": 7.656
+      },
+      {
+        "pass": 2,
+        "threads": 4,
+        "wall_s": 6.469,
+        "user_s": 1.38,
+        "system_s": 7.181
+      },
+      {
+        "pass": 2,
+        "threads": 2,
+        "wall_s": 6.554,
+        "user_s": 1.347,
+        "system_s": 6.594
+      },
+      {
+        "pass": 2,
+        "threads": 1,
+        "wall_s": 7.333,
+        "user_s": 1.232,
+        "system_s": 6.388
+      },
+      {
+        "pass": 3,
+        "threads": 4,
+        "wall_s": 6.376,
+        "user_s": 1.385,
+        "system_s": 6.876
+      },
+      {
+        "pass": 3,
+        "threads": 1,
+        "wall_s": 7.374,
+        "user_s": 1.214,
+        "system_s": 6.421
+      },
+      {
+        "pass": 3,
+        "threads": 8,
+        "wall_s": 6.186,
+        "user_s": 1.36,
+        "system_s": 6.994
+      },
+      {
+        "pass": 3,
+        "threads": 2,
+        "wall_s": 6.537,
+        "user_s": 1.34,
+        "system_s": 6.608
+      }
     ]
   },
   "B6401QuotInterp": {
@@ -313,6 +399,308 @@
         "route": "plain",
         "seconds": 4.4852,
         "olean_sha256": "ea7766b791ea904e8ec93f3f666459ace7e3498c5ac6f4906d31b100ec53bffa"
+      }
+    ]
+  },
+  "KernelMoment0\u20133": {
+    "module_root": "ProximityPrize.SubmissionBinaryLower.KernelMomentImportExperiment",
+    "source_edits": [
+      "by exact id (by decide +kernel)",
+      "by exact id (id (by decide +kernel))"
+    ],
+    "runs": [
+      {
+        "graph": "serial",
+        "stage": "warm",
+        "trial": 0,
+        "elapsed": 8.9398,
+        "exit": 0,
+        "built": [
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMomentImportExperiment",
+            "4.5s"
+          ]
+        ],
+        "changed_oleans": [
+          "KernelMomentImportExperiment"
+        ]
+      },
+      {
+        "graph": "flat",
+        "stage": "warm",
+        "trial": 0,
+        "elapsed": 21.079,
+        "exit": 0,
+        "built": [
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMoment1",
+            "9.9s"
+          ],
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMoment2",
+            "11s"
+          ],
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMoment3",
+            "11s"
+          ],
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMomentImportExperiment",
+            "4.9s"
+          ]
+        ],
+        "changed_oleans": [
+          "KernelMoment1",
+          "KernelMoment2",
+          "KernelMoment3",
+          "KernelMomentImportExperiment"
+        ]
+      },
+      {
+        "graph": "serial",
+        "stage": "edit",
+        "trial": 1,
+        "elapsed": 50.0629,
+        "exit": 0,
+        "built": [
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMoment0",
+            "8.6s"
+          ],
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMoment1",
+            "9.1s"
+          ],
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMoment2",
+            "10s"
+          ],
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMoment3",
+            "11s"
+          ],
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMomentImportExperiment",
+            "5.2s"
+          ]
+        ],
+        "changed_oleans": [
+          "KernelMoment0"
+        ]
+      },
+      {
+        "graph": "serial",
+        "stage": "repair",
+        "trial": 1,
+        "elapsed": 55.7562,
+        "exit": 0,
+        "built": [
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMoment0",
+            "11s"
+          ],
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMoment1",
+            "9.9s"
+          ],
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMoment2",
+            "11s"
+          ],
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMoment3",
+            "12s"
+          ],
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMomentImportExperiment",
+            "5.5s"
+          ]
+        ],
+        "changed_oleans": [
+          "KernelMoment0"
+        ]
+      },
+      {
+        "graph": "flat",
+        "stage": "edit",
+        "trial": 1,
+        "elapsed": 20.5257,
+        "exit": 0,
+        "built": [
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMoment0",
+            "9.4s"
+          ],
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMomentImportExperiment",
+            "5.6s"
+          ]
+        ],
+        "changed_oleans": [
+          "KernelMoment0"
+        ]
+      },
+      {
+        "graph": "flat",
+        "stage": "repair",
+        "trial": 1,
+        "elapsed": 20.5646,
+        "exit": 0,
+        "built": [
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMoment0",
+            "9.4s"
+          ],
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMomentImportExperiment",
+            "5.6s"
+          ]
+        ],
+        "changed_oleans": [
+          "KernelMoment0"
+        ]
+      },
+      {
+        "graph": "flat",
+        "stage": "edit",
+        "trial": 2,
+        "elapsed": 20.6247,
+        "exit": 0,
+        "built": [
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMoment0",
+            "9.4s"
+          ],
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMomentImportExperiment",
+            "5.6s"
+          ]
+        ],
+        "changed_oleans": [
+          "KernelMoment0"
+        ]
+      },
+      {
+        "graph": "flat",
+        "stage": "repair",
+        "trial": 2,
+        "elapsed": 20.5669,
+        "exit": 0,
+        "built": [
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMoment0",
+            "9.3s"
+          ],
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMomentImportExperiment",
+            "5.5s"
+          ]
+        ],
+        "changed_oleans": [
+          "KernelMoment0"
+        ]
+      },
+      {
+        "graph": "serial",
+        "stage": "edit",
+        "trial": 2,
+        "elapsed": 54.746,
+        "exit": 0,
+        "built": [
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMoment0",
+            "9.4s"
+          ],
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMoment1",
+            "10s"
+          ],
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMoment2",
+            "11s"
+          ],
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMoment3",
+            "12s"
+          ],
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMomentImportExperiment",
+            "5.6s"
+          ]
+        ],
+        "changed_oleans": [
+          "KernelMoment0"
+        ]
+      },
+      {
+        "graph": "serial",
+        "stage": "repair",
+        "trial": 2,
+        "elapsed": 52.2991,
+        "exit": 0,
+        "built": [
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMoment0",
+            "9.0s"
+          ],
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMoment1",
+            "9.6s"
+          ],
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMoment2",
+            "11s"
+          ],
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMoment3",
+            "11s"
+          ],
+          [
+            "ProximityPrize.SubmissionBinaryLower.KernelMomentImportExperiment",
+            "5.4s"
+          ]
+        ],
+        "changed_oleans": [
+          "KernelMoment0"
+        ]
+      }
+    ]
+  },
+  "KernelMoment34": {
+    "changed_proof": "first by decide +kernel wrapped in id",
+    "samples": [
+      {
+        "threads": 4,
+        "wall_s": 58.353,
+        "user_s": 53.35,
+        "system_s": 5.177,
+        "artifact_sha256": {
+          "olean": "11e9574d95e93baf06804a1e33a32ed37149d5b04d2a217613f177a2d32ab968",
+          "ilean": "6ed51f56ae03b83ccebf0c43e0e385938115accda456e394f87271e505684fd7",
+          "c": "fb4494df42bfdf5751c4e8cdfc599b20ee3f3b5fe1d57093046cf0e6a367aa57"
+        }
+      },
+      {
+        "threads": 1,
+        "wall_s": 58.191,
+        "user_s": 53.034,
+        "system_s": 5.233,
+        "artifact_sha256": {
+          "olean": "11e9574d95e93baf06804a1e33a32ed37149d5b04d2a217613f177a2d32ab968",
+          "ilean": "6ed51f56ae03b83ccebf0c43e0e385938115accda456e394f87271e505684fd7",
+          "c": "fb4494df42bfdf5751c4e8cdfc599b20ee3f3b5fe1d57093046cf0e6a367aa57"
+        }
+      },
+      {
+        "threads": 8,
+        "wall_s": 58.797,
+        "user_s": 53.715,
+        "system_s": 5.287,
+        "artifact_sha256": {
+          "olean": "11e9574d95e93baf06804a1e33a32ed37149d5b04d2a217613f177a2d32ab968",
+          "ilean": "6ed51f56ae03b83ccebf0c43e0e385938115accda456e394f87271e505684fd7",
+          "c": "fb4494df42bfdf5751c4e8cdfc599b20ee3f3b5fe1d57093046cf0e6a367aa57"
+        }
       }
     ]
   }

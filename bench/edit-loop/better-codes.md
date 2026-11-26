@@ -23,7 +23,32 @@ A dependency-change control altered an imported definition's type from `Nat` to 
 
 A second experiment on the arithmetic module alternated two proof versions in a private copy of the checkout. With Lake's local artifact cache enabled for the root package, restoring three previously seen versions took 7.15, 6.22 and 6.18 s. Rebuilding the corresponding versions with the cache disabled took 19.55, 13.91 and 12.72 s. The cache produced the original `.olean` bytes for each version. Recording the initial state took 6.34 s. Compiling a previously unseen edit still took 16.65 s. The cache occupied 40.16 MiB after recording both versions. Even a successful restore scheduled 8,889 Lake jobs.
 
+We repeated the up-to-date check on that graph with 1, 2, 4 and 8 threads, three times per setting in varying order. Median wall times were 7.37, 6.55, 6.39 and 7.25 s. At four threads the process tree used a median of 7.12 s of system CPU. Increasing parallelism to eight workers added overhead in this test.
+
 A compiler snapshot also helped a new proof edit near the end of `P64SubstitutionVanish`. With the same Lake-generated module setup and one compiler worker, ordinary compilation took a median 4.54 s and loading the original snapshot took 3.47 s over four builds per route. Both routes produced the same edited `.olean` in every run and rejected the bad proof at line 283. Snapshot creation added 2.89 s and used 148.6 MiB. The snapshot-generated `.ilean` lost the enclosing declaration name on 222 of 398 source usage ranges. The experiment confines these outputs to a temporary directory.
+
+## Preventing unnecessary downstream builds
+
+The submission puts 1,131 `by decide +kernel` proofs in 49 numbered `KernelMoment` files. Each file imports the common definitions in `B6402DimensionBudget`. Each file after the first also imports the preceding numbered file. We tested that second import in a disposable copy using modules 0 through 3 and an identical consumer that explicitly imports all four and uses their theorems `g0`, `g24`, `g48` and `g72`.
+
+With both graphs warm, we changed a proof body in module 0 and built the consumer with stock Lake. On the second trial we used a different proof edit and reversed the order of the two graphs. Both edits changed module 0's `.olean`.
+
+| Imports in modules 1–3 | First edit | Second edit | Modules rebuilt |
+|---|---:|---:|---|
+| Each also imports its predecessor | 50.06 s | 54.75 s | 0, 1, 2, 3 and consumer |
+| Each imports the common definitions directly | 20.53 s | 20.63 s | 0 and consumer |
+
+The chained build recompiled all three intermediate modules even though their `.olean` bytes remained unchanged. Removing three imports saved 59–62% on these two edits. Keeping imports explicit at the consumer is essential because the consumer uses proofs from all four modules.
+
+For the full corpus, the patch generator removes the 48 predecessor imports and changes the first downstream consumer, `KernelPriceTarget0`, to import all 49 via a new `KernelMomentAll` module. It checks the pinned revision and prints a diff. To try it on a disposable checkout, run from the Leap repository.
+
+```sh
+python3 bench/edit-loop/better-codes-moment-patch.py /path/to/disposable-proximity-prize > /tmp/moments.patch
+git -C /path/to/disposable-proximity-prize apply --check /tmp/moments.patch
+git -C /path/to/disposable-proximity-prize apply /tmp/moments.patch
+```
+
+Parallelizing a single moment file showed little benefit. Compiling the same changed `KernelMoment34` source with one, four and eight threads took 58.19, 58.35 and 58.80 s. Each build used roughly one core and produced identical `.olean`, `.ilean` and C files. These direct invocations reused the same Lake-generated setup and exclude Lake's own dependency checks.
 
 ## Reproduce
 
