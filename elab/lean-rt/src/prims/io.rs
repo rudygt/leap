@@ -54,6 +54,7 @@ fn file_handle(fp: *mut libc::FILE) -> Handle {
 }
 
 unsafe extern "C" {
+    #[cfg_attr(target_os = "macos", link_name = "__stdinp")]
     static mut stdin: *mut libc::FILE;
 }
 
@@ -108,6 +109,10 @@ pub struct Counter {
     own_start: u64,
 }
 
+#[cfg(target_os = "macos")]
+fn perf_open(_: bool) -> i32 { -1 }
+
+#[cfg(not(target_os = "macos"))]
 fn perf_open(inherit: bool) -> i32 {
     let mut attr = [0u8; 128];
     attr[4..8].copy_from_slice(&128u32.to_ne_bytes());
@@ -639,7 +644,7 @@ crate::prim! {
     /// `IO.Prim.setAccessRights (path : @&) (mode : UInt32)`.
     pub(crate) fn chmod(rt, path: Ref, mode: u32, _w: Erased) -> Obj {
         let p = c_str!(path);
-        status(unsafe { libc::chmod(p.as_ptr(), mode) }, Some(path))
+        status(unsafe { libc::chmod(p.as_ptr(), mode as libc::mode_t) }, Some(path))
     }
 }
 crate::prim! {
@@ -800,10 +805,19 @@ crate::prim! {
     /// `IO.FS.createTempFile`: a new file, open for reading and writing, and its path.
     pub(crate) fn create_temp_file(rt, _w: Erased) -> Obj {
         let t = temp_template().into_raw();
+        #[cfg(not(target_os = "macos"))]
         let fd = unsafe { libc::mkostemp(t, libc::O_CLOEXEC) };
+        #[cfg(target_os = "macos")]
+        let fd = unsafe { libc::mkstemp(t) };
         let t = unsafe { CString::from_raw(t) };
         if fd < 0 {
             let e = errno();
+            return fail(uv_error(-e, e, None));
+        }
+        #[cfg(target_os = "macos")]
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            let e = errno();
+            unsafe { libc::close(fd); libc::unlink(t.as_ptr()); }
             return fail(uv_error(-e, e, None));
         }
         let fp = unsafe { libc::fdopen(fd, c"r+".as_ptr()) };
@@ -950,8 +964,9 @@ fn exec_candidates(program: &CString, env: &[CString]) -> Vec<CString> {
 }
 /// A pipe whose ends close on `exec`.
 fn pipe() -> Result<[i32; 2], i32> {
-    let mut fds = [0i32; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == -1 { Err(errno()) } else { Ok(fds) }
+    use std::os::fd::IntoRawFd;
+    let (read, write) = std::io::pipe().map_err(|err| err.raw_os_error().unwrap_or(libc::EIO))?;
+    Ok([read.into_raw_fd(), write.into_raw_fd()])
 }
 /// Write `parts` to the standard error of a forked child, which must not allocate.
 unsafe fn child_message(parts: &[&[u8]]) {

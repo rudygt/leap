@@ -26,6 +26,7 @@ mod gate;
 mod record;
 mod run;
 mod stack;
+mod worker_lifetime;
 mod syntax;
 mod term;
 
@@ -39,6 +40,10 @@ fn main() {
 fn command() {
     let args: Vec<String> = std::env::args().collect();
     let command = args.get(1).map(String::as_str);
+    #[cfg(target_os = "macos")]
+    if matches!(command, Some("build-worker" | "kernel-worker")) {
+        worker_lifetime::watch_parent();
+    }
     if matches!(command, Some("build" | "build-worker" | "kernel-worker")) {
         unsafe extern "C" { fn leap_configure_build_allocator(); }
         unsafe { leap_configure_build_allocator(); }

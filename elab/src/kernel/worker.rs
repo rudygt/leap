@@ -190,16 +190,9 @@ pub enum BuildKernel {
 
 impl BuildKernel {
     pub fn start() -> Result<Self, String> {
-        use std::os::unix::process::CommandExt;
-        let parent = unsafe { libc::getpid() };
         let mut command = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
         command.arg("kernel-worker").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
-        // The child stays in the caller's cgroup and cannot outlive the thread that owns its pipe.
-        unsafe { command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 { return Err(std::io::Error::last_os_error()) }
-            if libc::getppid() != parent { libc::_exit(1); }
-            Ok(())
-        }); }
+        crate::worker_lifetime::configure(&mut command);
         let mut child = command.spawn().map_err(|e| format!("start kernel worker: {e}"))?;
         let mut worker = Worker {
             output: BufReader::new(child.stdout.take().expect("piped stdout")),

@@ -8,7 +8,15 @@ fn main() {
     let elan_home = std::env::var_os("ELAN_HOME").map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(home).join(".elan"));
     let name = toolchain.replace('/', "--").replace(':', "---");
-    let lib = elan_home.join("toolchains").join(name).join("lib/libuv.a");
+    let root = elan_home.join("toolchains").join(name);
+    let header = root.join("include/lean/version.h");
+    let version_h = std::fs::read_to_string(&header).expect("the pinned toolchain's version.h");
+    let prefix = "#define LEAN_PLATFORM_TARGET \"";
+    let target = version_h.lines().find_map(|l| l.strip_prefix(prefix)?.strip_suffix('"'))
+        .expect("LEAN_PLATFORM_TARGET in version.h");
+    println!("cargo:rustc-env=LEAP_PLATFORM_TARGET={target}");
+    println!("cargo:rerun-if-changed={}", header.display());
+    let lib = root.join("lib/libuv.a");
     println!("cargo:rerun-if-env-changed=ELAN_HOME");
     println!("cargo:rerun-if-changed=../lean-meta/lean-toolchain");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());

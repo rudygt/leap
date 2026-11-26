@@ -85,12 +85,16 @@ pub(crate) fn to_sockaddr(a: O) -> sockaddr_storage {
         if tag(a) == 0 {
             let c = &mut out as *mut _ as *mut sockaddr_in;
             (*c).sin_addr = ipv4_to_in_addr(ip);
-            (*c).sin_family = AF_INET as u16;
+            (*c).sin_family = AF_INET as libc::sa_family_t;
+            #[cfg(target_os = "macos")]
+            { (*c).sin_len = std::mem::size_of::<sockaddr_in>() as u8; }
             (*c).sin_port = port.to_be();
         } else {
             let c = &mut out as *mut _ as *mut sockaddr_in6;
             (*c).sin6_addr = ipv6_to_in6_addr(ip);
-            (*c).sin6_family = AF_INET6 as u16;
+            (*c).sin6_family = AF_INET6 as libc::sa_family_t;
+            #[cfg(target_os = "macos")]
+            { (*c).sin6_len = std::mem::size_of::<sockaddr_in6>() as u8; }
             (*c).sin6_port = port.to_be();
         }
     }

@@ -43,6 +43,7 @@ struct Process {
     shared_vm_with: Option<u32>,
 }
 
+#[cfg(target_os = "linux")]
 fn process(pid: u32, parent: Option<u32>, file_pss: &mut FilePss) -> io::Result<Process> {
     let path = PathBuf::from(format!("/proc/{pid}"));
     let stat = fs::read_to_string(path.join("stat"))?;
@@ -86,6 +87,13 @@ fn process(pid: u32, parent: Option<u32>, file_pss: &mut FilePss) -> io::Result<
     Ok(row)
 }
 
+#[cfg(target_os = "macos")]
+fn capture(_: u32, _: &mut FilePss) -> (Memory, Vec<Process>) {
+    // macOS does not expose Linux proportional set size.
+    (Memory::default(), Vec::new())
+}
+
+#[cfg(target_os = "linux")]
 fn capture(root: u32, file_pss: &mut FilePss) -> (Memory, Vec<Process>) {
     let mut seen = BTreeSet::from([root]);
     let mut todo = vec![(root, None)];
@@ -261,7 +269,7 @@ pub(crate) fn measure_command(out: &Path, args: &[String]) -> io::Result<i32> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::ffi::c_void;

@@ -277,6 +277,7 @@ pub enum SynthKind {
 /// The lexical context of a term or tactic resumed by synthetic metavariable synthesis.
 #[derive(Debug)]
 pub struct SavedTermContext {
+    check_deprecated: DeprecationCheck,
     err_to_sorry: bool,
     opens: std::rc::Rc<Vec<OpenDecl>>,
     scope_options: lean_meta::ScopeOptions,
@@ -285,6 +286,22 @@ pub struct SavedTermContext {
     options: crate::meta::Opts,
     decl_name: Name,
     level_names: Vec<Name>,
+}
+
+/// Constructor tags of Lean 4.37's Core.DeprecationCheck.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum DeprecationCheck { All, UserWritten, None }
+
+impl DeprecationCheck {
+    fn from_tag(tag: u8) -> Self {
+        match tag {
+            0 => Self::All,
+            1 => Self::UserWritten,
+            2 => Self::None,
+            _ => panic!("invalid Core.DeprecationCheck tag {tag}"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -413,7 +430,7 @@ pub struct Elab<C: Core> {
     mvar_errors: mvar_errors::MVarErrors,
     pub may_postpone: bool,
     pub(super) err_to_sorry: bool,
-    pub(super) check_deprecated: bool,
+    pub(super) check_deprecated: DeprecationCheck,
     pub(super) tactic_recover: bool,
     /// Elaborate recursor applications using the expected motive (Lean's `heedElabAsElim`).
     pub heed_elab_as_elim: bool,
@@ -667,7 +684,7 @@ impl<C: Core> Elab<C> {
 
     pub(super) fn with_deprecation_context<T>(&mut self, deprecated: bool, f: impl FnOnce(&mut Self) -> T) -> T {
         let check = self.check_deprecated;
-        self.check_deprecated &= !deprecated;
+        if deprecated { self.check_deprecated = DeprecationCheck::None; }
         let result = f(self);
         self.check_deprecated = check;
         result
@@ -776,7 +793,7 @@ impl<C: Core> Elab<C> {
             mvar_errors: Default::default(),
             may_postpone: true,
             err_to_sorry: true,
-            check_deprecated: true,
+            check_deprecated: DeprecationCheck::All,
             tactic_recover: true,
             heed_elab_as_elim: true,
             run_tactics: false,
@@ -1822,6 +1839,7 @@ impl<C: Core> Elab<C> {
 
     fn save_term_context(&self) -> SavedTermContext {
         SavedTermContext {
+            check_deprecated: self.check_deprecated,
             err_to_sorry: self.err_to_sorry,
             opens: self.scope.opens.clone(),
             scope_options: self.scope.options.clone(),
@@ -1834,6 +1852,7 @@ impl<C: Core> Elab<C> {
     }
 
     fn with_saved_term_context<T>(&mut self, context: &SavedTermContext, lctx: Ctx, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let previous_check = std::mem::replace(&mut self.check_deprecated, context.check_deprecated);
         let outer = self.m.lctx();
         self.m.set_lctx(lctx);
         let opens = std::mem::replace(&mut self.scope.opens, context.opens.clone());
@@ -1851,6 +1870,7 @@ impl<C: Core> Elab<C> {
         *self.m.opts_mut() = options;
         self.scope.options = scope_options;
         self.scope.opens = opens;
+        self.check_deprecated = previous_check;
         self.m.set_lctx(outer);
         r
     }

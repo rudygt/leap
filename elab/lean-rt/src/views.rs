@@ -1335,37 +1335,40 @@ pub enum CoreState {}
 impl<'a> Ref<'a, CoreState> {
     /// `env : Lean.Environment`
     #[inline(always)]
-    pub fn env(self) -> Ref<'a, Any> { unsafe { self.obj_field(0, 9, 0) } }
+    pub fn env(self) -> Ref<'a, Any> { unsafe { self.obj_field(0, 10, 0) } }
     /// `next_macro_scope : Lean.MacroScope`
     #[inline(always)]
-    pub fn next_macro_scope(self) -> Ref<'a, Nat> { unsafe { self.obj_field(0, 9, 1) } }
+    pub fn next_macro_scope(self) -> Ref<'a, Nat> { unsafe { self.obj_field(0, 10, 1) } }
     /// `ngen : Lean.NameGenerator`
     #[inline(always)]
-    pub fn ngen(self) -> Ref<'a, NameGenerator> { unsafe { self.obj_field(0, 9, 2) } }
+    pub fn ngen(self) -> Ref<'a, NameGenerator> { unsafe { self.obj_field(0, 10, 2) } }
     /// `aux_decl_n_gen : Lean.DeclNameGenerator`
     #[inline(always)]
-    pub fn aux_decl_n_gen(self) -> Ref<'a, Any> { unsafe { self.obj_field(0, 9, 3) } }
+    pub fn aux_decl_n_gen(self) -> Ref<'a, Any> { unsafe { self.obj_field(0, 10, 3) } }
     /// `trace_state : Lean.TraceState`
     #[inline(always)]
-    pub fn trace_state(self) -> Ref<'a, Any> { unsafe { self.obj_field(0, 9, 4) } }
+    pub fn trace_state(self) -> Ref<'a, Any> { unsafe { self.obj_field(0, 10, 4) } }
     /// `cache : Lean.Core.Cache`
     #[inline(always)]
-    pub fn cache(self) -> Ref<'a, CoreCache> { unsafe { self.obj_field(0, 9, 5) } }
+    pub fn cache(self) -> Ref<'a, CoreCache> { unsafe { self.obj_field(0, 10, 5) } }
+    /// `recorded_deps : Lean.RecordedDeps`
+    #[inline(always)]
+    pub fn recorded_deps(self) -> Ref<'a, Any> { unsafe { self.obj_field(0, 10, 6) } }
     /// `messages : Lean.MessageLog`
     #[inline(always)]
-    pub fn messages(self) -> Ref<'a, Any> { unsafe { self.obj_field(0, 9, 6) } }
+    pub fn messages(self) -> Ref<'a, Any> { unsafe { self.obj_field(0, 10, 7) } }
     /// `info_state : Lean.Elab.InfoState`
     #[inline(always)]
-    pub fn info_state(self) -> Ref<'a, Any> { unsafe { self.obj_field(0, 9, 7) } }
+    pub fn info_state(self) -> Ref<'a, Any> { unsafe { self.obj_field(0, 10, 8) } }
     /// `snapshot_tasks : Array (Lean.Language.SnapshotTask Lean.Language.SnapshotTree)`
     #[inline(always)]
-    pub fn snapshot_tasks(self) -> Ref<'a, Array<Any>> { unsafe { self.obj_field(0, 9, 8) } }
+    pub fn snapshot_tasks(self) -> Ref<'a, Array<Any>> { unsafe { self.obj_field(0, 10, 9) } }
 }
 
 impl Obj<CoreState> {
     /// `Lean.Core.State.mk`
-    pub fn new(env: Obj<Any>, next_macro_scope: Obj<Nat>, ngen: Obj<NameGenerator>, aux_decl_n_gen: Obj<Any>, trace_state: Obj<Any>, cache: Obj<CoreCache>, messages: Obj<Any>, info_state: Obj<Any>, snapshot_tasks: Obj<Array<Any>>) -> Self {
-        let mut o = Obj::ctor::<9>(0, [env.erase(), next_macro_scope.erase(), ngen.erase(), aux_decl_n_gen.erase(), trace_state.erase(), cache.erase(), messages.erase(), info_state.erase(), snapshot_tasks.erase()], 0);
+    pub fn new(env: Obj<Any>, next_macro_scope: Obj<Nat>, ngen: Obj<NameGenerator>, aux_decl_n_gen: Obj<Any>, trace_state: Obj<Any>, cache: Obj<CoreCache>, recorded_deps: Obj<Any>, messages: Obj<Any>, info_state: Obj<Any>, snapshot_tasks: Obj<Array<Any>>) -> Self {
+        let mut o = Obj::ctor::<10>(0, [env.erase(), next_macro_scope.erase(), ngen.erase(), aux_decl_n_gen.erase(), trace_state.erase(), cache.erase(), recorded_deps.erase(), messages.erase(), info_state.erase(), snapshot_tasks.erase()], 0);
         unsafe { o.cast() }
     }
 }
@@ -1409,21 +1412,26 @@ impl CoreStateMut {
     pub fn take_cache(&mut self) -> Obj<CoreCache> { unsafe { self.0.take_field(5).cast() } }
     #[inline(always)]
     pub fn set_cache(&mut self, v: Obj<CoreCache>) { unsafe { self.0.set_field(5, v.erase()) } }
+    /// `recorded_deps : Lean.RecordedDeps`, a boxed 0 left in its place.
+    #[inline(always)]
+    pub fn take_recorded_deps(&mut self) -> Obj<Any> { unsafe { self.0.take_field(6).cast() } }
+    #[inline(always)]
+    pub fn set_recorded_deps(&mut self, v: Obj<Any>) { unsafe { self.0.set_field(6, v.erase()) } }
     /// `messages : Lean.MessageLog`, a boxed 0 left in its place.
     #[inline(always)]
-    pub fn take_messages(&mut self) -> Obj<Any> { unsafe { self.0.take_field(6).cast() } }
+    pub fn take_messages(&mut self) -> Obj<Any> { unsafe { self.0.take_field(7).cast() } }
     #[inline(always)]
-    pub fn set_messages(&mut self, v: Obj<Any>) { unsafe { self.0.set_field(6, v.erase()) } }
+    pub fn set_messages(&mut self, v: Obj<Any>) { unsafe { self.0.set_field(7, v.erase()) } }
     /// `info_state : Lean.Elab.InfoState`, a boxed 0 left in its place.
     #[inline(always)]
-    pub fn take_info_state(&mut self) -> Obj<Any> { unsafe { self.0.take_field(7).cast() } }
+    pub fn take_info_state(&mut self) -> Obj<Any> { unsafe { self.0.take_field(8).cast() } }
     #[inline(always)]
-    pub fn set_info_state(&mut self, v: Obj<Any>) { unsafe { self.0.set_field(7, v.erase()) } }
+    pub fn set_info_state(&mut self, v: Obj<Any>) { unsafe { self.0.set_field(8, v.erase()) } }
     /// `snapshot_tasks : Array (Lean.Language.SnapshotTask Lean.Language.SnapshotTree)`, a boxed 0 left in its place.
     #[inline(always)]
-    pub fn take_snapshot_tasks(&mut self) -> Obj<Array<Any>> { unsafe { self.0.take_field(8).cast() } }
+    pub fn take_snapshot_tasks(&mut self) -> Obj<Array<Any>> { unsafe { self.0.take_field(9).cast() } }
     #[inline(always)]
-    pub fn set_snapshot_tasks(&mut self, v: Obj<Array<Any>>) { unsafe { self.0.set_field(8, v.erase()) } }
+    pub fn set_snapshot_tasks(&mut self, v: Obj<Array<Any>>) { unsafe { self.0.set_field(9, v.erase()) } }
 }
 
 impl Obj<CoreState> {
@@ -3279,20 +3287,28 @@ impl<'a> Ref<'a, CoreContext> {
     /// `ref_ : Lean.Syntax`
     #[inline(always)]
     pub fn ref_(self) -> Ref<'a, Any> { unsafe { self.obj_field(0, 3, 2) } }
-    /// `diag : Bool`
+    /// `option_flags : Lean.OptionFlags`
     #[inline(always)]
-    pub fn diag(self) -> bool { unsafe { self.scalar_at(0, 3, 3, 0) } }
+    pub fn option_flags(self) -> u16 { unsafe { self.scalar_at(0, 3, 3, 0) } }
     /// `suppress_elab_errors : Bool`
     #[inline(always)]
-    pub fn suppress_elab_errors(self) -> bool { unsafe { self.scalar_at(0, 3, 3, 1) } }
+    pub fn suppress_elab_errors(self) -> bool { unsafe { self.scalar_at(0, 3, 3, 2) } }
+    /// `check_deprecated : Lean.Core.DeprecationCheck`
+    #[inline(always)]
+    pub fn check_deprecated(self) -> u8 { unsafe { self.scalar_at(0, 3, 3, 3) } }
+    /// `is_recording_deps : Bool`
+    #[inline(always)]
+    pub fn is_recording_deps(self) -> bool { unsafe { self.scalar_at(0, 3, 3, 4) } }
 }
 
 impl Obj<CoreContext> {
     /// `Lean.Core.Context.mk`
-    pub fn new(to_cold: Obj<CoreColdContext>, curr_rec_depth: Obj<Nat>, ref_: Obj<Any>, diag: bool, suppress_elab_errors: bool) -> Self {
-        let mut o = Obj::ctor::<3>(0, [to_cold.erase(), curr_rec_depth.erase(), ref_.erase()], 2);
-        o.set_scalar_field(3, 0, diag);
-        o.set_scalar_field(3, 1, suppress_elab_errors);
+    pub fn new(to_cold: Obj<CoreColdContext>, curr_rec_depth: Obj<Nat>, ref_: Obj<Any>, option_flags: u16, suppress_elab_errors: bool, check_deprecated: u8, is_recording_deps: bool) -> Self {
+        let mut o = Obj::ctor::<3>(0, [to_cold.erase(), curr_rec_depth.erase(), ref_.erase()], 5);
+        o.set_scalar_field(3, 0, option_flags);
+        o.set_scalar_field(3, 2, suppress_elab_errors);
+        o.set_scalar_field(3, 3, check_deprecated);
+        o.set_scalar_field(3, 4, is_recording_deps);
         unsafe { o.cast() }
     }
 }
@@ -3322,9 +3338,13 @@ impl CoreContextMut {
     #[inline(always)]
     pub fn set_ref(&mut self, v: Obj<Any>) { unsafe { self.0.set_field(2, v.erase()) } }
     #[inline(always)]
-    pub fn set_diag(&mut self, v: bool) { unsafe { self.0.set_scalar_at(3, 0, v) } }
+    pub fn set_option_flags(&mut self, v: u16) { unsafe { self.0.set_scalar_at(3, 0, v) } }
     #[inline(always)]
-    pub fn set_suppress_elab_errors(&mut self, v: bool) { unsafe { self.0.set_scalar_at(3, 1, v) } }
+    pub fn set_suppress_elab_errors(&mut self, v: bool) { unsafe { self.0.set_scalar_at(3, 2, v) } }
+    #[inline(always)]
+    pub fn set_check_deprecated(&mut self, v: u8) { unsafe { self.0.set_scalar_at(3, 3, v) } }
+    #[inline(always)]
+    pub fn set_is_recording_deps(&mut self, v: bool) { unsafe { self.0.set_scalar_at(3, 4, v) } }
 }
 
 impl Obj<CoreContext> {
@@ -4245,7 +4265,7 @@ pub const LAYOUTS: &[Layout] = &[
     Layout { name: "Lean.ConstantInfo.inductInfo", cidx: 5, size: 1, usize: 0, ssize: 0 },
     Layout { name: "Lean.ConstantInfo.ctorInfo", cidx: 6, size: 1, usize: 0, ssize: 0 },
     Layout { name: "Lean.ConstantInfo.recInfo", cidx: 7, size: 1, usize: 0, ssize: 0 },
-    Layout { name: "Lean.Core.State.mk", cidx: 0, size: 9, usize: 0, ssize: 0 },
+    Layout { name: "Lean.Core.State.mk", cidx: 0, size: 10, usize: 0, ssize: 0 },
     Layout { name: "Lean.Core.Cache.mk", cidx: 0, size: 2, usize: 0, ssize: 0 },
     Layout { name: "Lean.PersistentHashMap.Node.entries", cidx: 0, size: 1, usize: 0, ssize: 0 },
     Layout { name: "Lean.PersistentHashMap.Node.collision", cidx: 1, size: 2, usize: 0, ssize: 0 },
@@ -4280,7 +4300,7 @@ pub const LAYOUTS: &[Layout] = &[
     Layout { name: "Lean.RecursorVal.mk", cidx: 0, size: 7, usize: 0, ssize: 2 },
     Layout { name: "Lean.Meta.Context.mk", cidx: 0, size: 7, usize: 0, ssize: 4 },
     Layout { name: "Lean.Meta.State.mk", cidx: 0, size: 5, usize: 0, ssize: 0 },
-    Layout { name: "Lean.Core.Context.mk", cidx: 0, size: 3, usize: 0, ssize: 2 },
+    Layout { name: "Lean.Core.Context.mk", cidx: 0, size: 3, usize: 0, ssize: 5 },
     Layout { name: "Lean.Core.Context.Cold.mk", cidx: 0, size: 12, usize: 0, ssize: 0 },
     Layout { name: "Lean.TransformStep.done", cidx: 0, size: 1, usize: 0, ssize: 0 },
     Layout { name: "Lean.TransformStep.visit", cidx: 1, size: 1, usize: 0, ssize: 0 },

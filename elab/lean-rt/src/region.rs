@@ -94,7 +94,11 @@ fn map_file(path: &std::path::Path, f: &File, offset: usize, size: usize, finger
     let fd = f.as_raw_fd();
     let prot = libc::PROT_READ | libc::PROT_WRITE;
     let at = offset as libc::off_t;
-    let mut begin = unsafe { libc::mmap(base as *mut libc::c_void, size, prot, libc::MAP_PRIVATE | libc::MAP_FIXED_NOREPLACE, fd, at) };
+    #[cfg(target_os = "linux")]
+    let flags = libc::MAP_PRIVATE | libc::MAP_FIXED_NOREPLACE;
+    #[cfg(target_os = "macos")]
+    let flags = libc::MAP_PRIVATE; // The address is a hint and cannot overwrite an existing mapping.
+    let mut begin = unsafe { libc::mmap(base as *mut libc::c_void, size, prot, flags, fd, at) };
     if begin == libc::MAP_FAILED || begin as usize != base {
         if begin != libc::MAP_FAILED {
             unsafe { libc::munmap(begin, size) };
@@ -564,11 +568,12 @@ mod tests {
         dec(cell);
         assert!(!replacement.immutable);
         // The region at a page boundary inside a larger file, as module artifacts hold it.
-        let mut file = vec![9u8; 8192];
+        let offset = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let mut file = vec![9u8; offset];
         file.extend_from_slice(&entries.bytes);
         std::fs::write(&path, &file).unwrap();
         let content = *blake3::hash(&entries.bytes).as_bytes();
-        let r = map_section(&path, &File::open(&path).unwrap(), 8192, entries.bytes.len(), &content).unwrap();
+        let r = map_section(&path, &File::open(&path).unwrap(), offset, entries.bytes.len(), &content).unwrap();
         unsafe {
             let a = ctor_get(r.root, 0);
             assert_eq!(array_size(a), 4);

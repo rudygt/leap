@@ -1060,10 +1060,17 @@ impl Exprs {
         let mut name = std::ffi::CString::new(dir.join(".leap-terms-XXXXXX").as_os_str().as_bytes())?
             .into_bytes_with_nul();
         // SAFETY: mkostemp replaces the six Xs in this writable, NUL-terminated name.
+        #[cfg(target_os = "macos")]
+        let fd = unsafe { libc::mkstemp(name.as_mut_ptr().cast()) };
+        #[cfg(target_os = "linux")]
         let fd = unsafe { libc::mkostemp(name.as_mut_ptr().cast(), libc::O_CLOEXEC) };
         if fd < 0 { return Err(std::io::Error::last_os_error()); }
         let file = unsafe { std::fs::File::from_raw_fd(fd) };
         std::fs::remove_file(std::ffi::OsStr::from_bytes(&name[..name.len() - 1]))?;
+        #[cfg(target_os = "macos")]
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
         file.set_len((properties + self.properties.persisted_capacity_bytes()) as u64)?;
         self.nodes.map_persisted(&file, 0)?;
         self.properties.map_persisted(&file, properties)?;

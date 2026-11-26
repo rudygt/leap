@@ -167,6 +167,7 @@ def ctorOf (known : Known) (tps : Array Nat) (ctor : Name) : MetaM VCtor := do
       | .object i _ => fields := fields.push (.obj name lean (← tyMarker known params decl.type) i)
       | .usize i => fields := fields.push (.usize name lean i)
       | .scalar sz off _ => fields := fields.push (.scalar name lean (scalarType sz decl.type) off)
+      | .spilled .. => throwError "generating a Rust view of spilled field {name} in {ctor} is unsupported"
       | .erased | .void => pure ()
     let variant := match ctor with
       | .str _ s => camel (snake s)

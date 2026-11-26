@@ -178,7 +178,7 @@ mod tests {
         let traces = Obj::<lean::HashMapRaw<lean::Name, Any>>::new(Obj::small(0), Obj::array_of(std::iter::once(Obj::<lean::AssocList<lean::Name, Any>>::nil())));
         let cold = Obj::<lean::CoreColdContext>::new(Obj::<Str>::string_of(""), z(), z(), Obj::small(limit), anonymous(), Obj::list_of(std::iter::empty()),
             Obj::small(0), Obj::small(0), anonymous(), Obj::small(0), Obj::<Opt<Any>>::none(), traces);
-        Obj::<lean::CoreContext>::new(cold, Obj::small(0), z(), false, false)
+        Obj::<lean::CoreContext>::new(cold, Obj::small(0), z(), 0xff, false, 0, false)
     }
 
     #[test]
@@ -198,7 +198,7 @@ mod tests {
                 Obj::<lean::PhmNode<lean::Name, V>>::entries(Obj::array_of((0..32).map(|_| Obj::<lean::PhmEntry<lean::Name, V, lean::PhmNode<lean::Name, V>>>::null())))
             }
             let caches = Obj::<lean::CoreCache>::new(empty(), empty());
-            let state = rt.new_ref(Obj::<lean::CoreState>::new(z(), Obj::small(0), Obj::<lean::NameGenerator>::new(Obj::<lean::Name>::of_str("_uniq"), Obj::small(1)), z(), z(), caches, z(), z(), Obj::<Array<Any>>::array_of(std::iter::empty())));
+            let state = rt.new_ref(Obj::<lean::CoreState>::new(z(), Obj::small(0), Obj::<lean::NameGenerator>::new(Obj::<lean::Name>::of_str("_uniq"), Obj::small(1)), z(), z(), caches, z(), z(), z(), Obj::<Array<Any>>::array_of(std::iter::empty())));
             let name = Obj::<lean::Name>::of_str("u");
             let param = constructors::mk_level_param(name.clone());
             let succ = constructors::mk_level_succ(rt, param.clone()).unwrap();

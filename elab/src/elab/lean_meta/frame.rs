@@ -121,8 +121,8 @@ fn spec_with<C: Core>(rt: &mut Rt<H<C>>, input: FrameIn, mctx_of: fn(&mut Rt<H<C
     let section = lean_rt::prims::array::mk_array(&section);
     let var_arrays = section_variables(rt).map(|a| a as u64);
     let e = rt.elab();
-    let flags = [e.may_postpone, e.err_to_sorry, e.heed_elab_as_elim, e.save_rec_app_syntax, e.in_pattern, e.scope.noncomputable, e.scope.meta, e.scope.public, e.scope.expose, e.exporting(), e.check_deprecated,
-        e.ignore_tc_failures, e.holes_as_synthetic_opaque];
+    let flags = [e.may_postpone, e.err_to_sorry, e.heed_elab_as_elim, e.save_rec_app_syntax, e.in_pattern, e.scope.noncomputable, e.scope.meta, e.scope.public, e.scope.expose, e.exporting()];
+    let modes = [e.check_deprecated as u64, e.ignore_tc_failures as u64, e.holes_as_synthetic_opaque as u64];
     let env = super::env::environment(rt, module_n)?;
     let mut args = vec![env.argument(rt, f, 0), opts, super::trace_classes() as u64, main_module as u64, ns as u64,
         opens as u64, bx(curr) as u64, bx(next) as u64, prefix as u64, input.ref_stx as u64, lctx as u64, insts as u64, mctx as u64,
@@ -151,6 +151,7 @@ fn spec_with<C: Core>(rt: &mut Rt<H<C>>, input: FrameIn, mctx_of: fn(&mut Rt<H<C
     let reference = unsafe { Ref::from_raw(input.ref_stx) };
     args.push(super::postponed::encode(rt, &postponed, reference, unsafe { Ref::from_raw(bx(0)) }).into_raw() as u64);
     args.extend(flags.iter().map(|&b| b as u64));
+    args.extend(modes);
     Ok(rt.call(f, &args)? as O)
 }
 

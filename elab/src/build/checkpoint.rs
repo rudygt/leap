@@ -269,8 +269,22 @@ pub(super) struct Lane {
 }
 
 /// An inotify watch on the checkpoint directory for created claims and published modules.
+#[cfg(target_os = "linux")]
 struct Watch(std::os::fd::OwnedFd);
 
+#[cfg(target_os = "macos")]
+struct Watch;
+
+#[cfg(target_os = "macos")]
+impl Watch {
+    fn new(_: &Path) -> Self { Self }
+    fn drain(&self) {}
+    fn wait(&self, timeout: Option<Duration>) {
+        std::thread::sleep(timeout.unwrap_or(ADMISSION_POLL).min(ADMISSION_POLL));
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl Watch {
     fn new(dir: &Path) -> Self {
         use std::os::{fd::FromRawFd, unix::ffi::OsStrExt};

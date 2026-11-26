@@ -1772,9 +1772,10 @@ pub(super) fn throw_action<C: Core>(rt: &mut Rt<H<C>>, text: &str, msg: &crate::
         }
         Msg::Throw { lean, args } => {
             let mut fixed: Vec<_> = lean.name_args().into_iter().map(|n| State(super::syntax::lean_name(&mut rt.host, n))).collect();
-            if let crate::meta::LeanThrow::ApplyUnification { subject, conclusion } = lean {
+            if let crate::meta::LeanThrow::ApplyUnification { subject, conclusion, approx } = lean {
                 fixed.push(State(bx(*subject as usize)));
                 fixed.push(State(bx(usize::from(*conclusion))));
+                fixed.push(State(bx(usize::from(*approx))));
             } else if let crate::meta::LeanThrow::ApplyArity(n) | crate::meta::LeanThrow::ApplyNMismatch(n) = lean {
                 fixed.push(State(bx(*n)));
             } else if let crate::meta::LeanThrow::CalcEndpoint { right } = lean {

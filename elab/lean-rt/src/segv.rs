@@ -39,6 +39,8 @@ pub(crate) fn install(rt: *const (), names: fn(*const ()) -> String) {
         action.sa_sigaction = handler as usize;
         action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
         libc::sigemptyset(&mut action.sa_mask);
+        #[cfg(target_os = "macos")]
+        assert_eq!(libc::sigaction(libc::SIGBUS, &action, std::ptr::null_mut()), 0, "installing the SIGBUS handler");
         assert_eq!(libc::sigaction(libc::SIGSEGV, &action, std::ptr::null_mut()), 0, "installing the SIGSEGV handler");
     });
     if FRAMES.get().1.is_none() {
@@ -56,6 +58,7 @@ pub(crate) fn install(rt: *const (), names: fn(*const ()) -> String) {
 
 /// The guard below the calling thread's own stack: the pages below its lowest address and above it, as far as the
 /// thread's guard size reaches (at least a page), since whether the guard is inside the reported stack varies.
+#[cfg(target_os = "linux")]
 fn thread_guard() -> (usize, usize) {
     unsafe {
         let mut attr: libc::pthread_attr_t = std::mem::zeroed();
@@ -66,6 +69,16 @@ fn thread_guard() -> (usize, usize) {
         libc::pthread_attr_destroy(&mut attr);
         let guard = guard.max(libc::sysconf(libc::_SC_PAGESIZE) as usize);
         (low as usize - guard, low as usize + guard)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn thread_guard() -> (usize, usize) {
+    unsafe {
+        let thread = libc::pthread_self();
+        let low = libc::pthread_get_stackaddr_np(thread) as usize - libc::pthread_get_stacksize_np(thread);
+        let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+        (low.saturating_sub(page), low + page)
     }
 }
 
@@ -101,17 +114,30 @@ fn write_stderr(bytes: &[u8]) {
     unsafe { libc::write(libc::STDERR_FILENO, bytes.as_ptr() as *const c_void, bytes.len()) };
 }
 
-extern "C" fn handler(_: libc::c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
+extern "C" fn handler(signal: libc::c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
     use std::fmt::Write as _;
     let (code, addr) = unsafe { ((*info).si_code, (*info).si_addr() as usize) };
-    // A positive code is a fault the kernel raised; a signal another process sent has none.
-    if code > 0 {
+    #[cfg(target_os = "linux")]
+    let fault = code > 0;
+    // Darwin can supply SEGV_ACCERR even for kill(). The saved exception class
+    // distinguishes instruction/data aborts and alignment faults from signal delivery.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let fault = matches!(unsafe { (*(*(context as *const libc::ucontext_t)).uc_mcontext).__es.__esr >> 26 },
+        0x20..=0x22 | 0x24..=0x26);
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    let fault = unsafe { (*(*(context as *const libc::ucontext_t)).uc_mcontext).__es.__trapno == 14 };
+    if fault {
         let (low, high) = GUARD.get();
         let overflow = low <= addr && addr < high;
         if overflow { write_stderr(b"\nStack overflow detected. Aborting.\n"); }
         let mut line = Line::new();
         let _ = write!(line, "[segv] fault at {addr:#x} (si_code {code})");
         line.write();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let ip = unsafe { (*(*(context as *const libc::ucontext_t)).uc_mcontext).__ss.__pc as usize };
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        let ip = unsafe { (*(*(context as *const libc::ucontext_t)).uc_mcontext).__ss.__rip as usize };
+        #[cfg(target_os = "linux")]
         let ip = unsafe { (*(context as *const libc::ucontext_t)).uc_mcontext.gregs[libc::REG_RIP as usize] as usize };
         let mut found: libc::Dl_info = unsafe { std::mem::zeroed() };
         let mut line = Line::new();
@@ -128,7 +154,7 @@ extern "C" fn handler(_: libc::c_int, info: *mut libc::siginfo_t, context: *mut 
         if overflow { unsafe { libc::abort() }; }
     }
     unsafe {
-        libc::signal(libc::SIGSEGV, libc::SIG_DFL);
-        libc::raise(libc::SIGSEGV);
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
     }
 }

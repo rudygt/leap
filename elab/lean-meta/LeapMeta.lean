@@ -891,7 +891,7 @@ structure FrameSpec where
   /-- The active reader limit, if the caller inherited a Lean reader. -/
   maxRecDepth? : Option Nat
   postponed : Array Meta.PostponedEntry
-  checkDeprecated : Bool
+  checkDeprecated : Core.DeprecationCheck
   ignoreTCFailures : Bool
   holesAsSyntheticOpaque : Bool
 
@@ -937,8 +937,8 @@ def mkFrameSpec (env : Environment) (opts : Options) (traces : List Name) (mainM
     (macroStack : MacroStack) (fixedTermElabs : Array Term.FixedTermElabRef) (scopeHeader : String) (includedVars omittedVars : List Name)
     (outerScopes : List Command.Scope) (recDepth : Nat) (maxRecDepth? : Option Nat)
     (postponed : Array Meta.PostponedEntry)
-    (mayPostpone errToSorry heedElabAsElim saveRecAppSyntax inPattern isNoncomputableSection isMetaSection isPublic expose isExporting checkDeprecated
-      ignoreTCFailures holesAsSyntheticOpaque : Bool) : FrameSpec :=
+    (mayPostpone errToSorry heedElabAsElim saveRecAppSyntax inPattern isNoncomputableSection isMetaSection isPublic expose isExporting : Bool)
+    (checkDeprecated : Core.DeprecationCheck) (ignoreTCFailures holesAsSyntheticOpaque : Bool) : FrameSpec :=
   { env := env.setExporting isExporting, opts, traces, mainModule, currNamespace, openDecls, currMacroScope, nextMacroScope, namePrefix, ref, lctx, localInstances,
     mctx, configKey, declName?, levelNames, autoBoundVars?, sectionFVars, mayPostpone, errToSorry, heedElabAsElim, saveRecAppSyntax, inPattern,
     isNoncomputableSection, isMetaSection, isPublic, expose, varDecls, varUIds, macroStack, fixedTermElabs, scopeHeader, includedVars, omittedVars, outerScopes, recDepth, maxRecDepth?, postponed, checkDeprecated,
@@ -984,7 +984,7 @@ def FrameSpec.coreContext (s : FrameSpec) : IO Core.Context := do
     fileName, fileMap, options := fo.options, currNamespace := s.currNamespace, openDecls := s.openDecls,
     maxRecDepth := s.maxRecDepth?.getD fo.maxRecDepth, currRecDepth := s.recDepth, ref := s.ref, maxHeartbeats := fo.maxHeartbeats,
     initHeartbeats, quotContext := s.mainModule, currMacroScope := s.currMacroScope,
-    diag := diagnostics.get fo.options,
+    checkDeprecated := s.checkDeprecated,
     suppressElabErrors := ← suppressElabErrors }
   return ctx
 
@@ -1016,7 +1016,7 @@ def FrameSpec.termContext (s : FrameSpec) : Term.Context :=
   { declName? := s.declName?, macroStack := s.macroStack, fixedTermElabs := s.fixedTermElabs,
     mayPostpone := s.mayPostpone, errToSorry := s.errToSorry,
     heedElabAsElim := s.heedElabAsElim, saveRecAppSyntax := s.saveRecAppSyntax, inPattern := s.inPattern, implicitLambda := !s.inPattern, isNoncomputableSection := s.isNoncomputableSection,
-    isMetaSection := s.isMetaSection, sectionVars, sectionFVars, checkDeprecated := s.checkDeprecated,
+    isMetaSection := s.isMetaSection, sectionVars, sectionFVars,
     ignoreTCFailures := s.ignoreTCFailures, holesAsSyntheticOpaque := s.holesAsSyntheticOpaque
     autoBoundImplicitContext := s.autoBoundVars?.map fun xs =>
       { autoImplicitEnabled := autoImplicit.get s.opts, boundVariables := xs.toPArray' } }
@@ -1434,12 +1434,12 @@ def throwResolveLVal (fieldRef fullRef : Syntax) (e eType field levels suffix : 
     | _ => .fieldIdx fieldRef 0 us
   discard <| (Term.resolveLValAux e eType lval).run'
 
-def throwApplyUnification (subject : Nat) (hasConclusion : Bool) (goal term type conclusion target : Expr) : MetaM Unit := do
+def throwApplyUnification (subject : Nat) (hasConclusion approx : Bool) (goal term type conclusion target : Expr) : MetaM Unit := do
   let term? : Option MessageData := match subject with
     | 0 => none
     | 1 => some m!"`{term}`"
     | _ => some m!"'{.ofConstName term.constName!}'"
-  Lean.Meta.throwApplyError goal.mvarId! type (if hasConclusion then some conclusion else none) target term?
+  Lean.Meta.throwApplyError goal.mvarId! type (if hasConclusion then some conclusion else none) target term? approx
 
 def throwReflAssigned (goal : Expr) : MetaM Unit := goal.mvarId!.checkNotAssigned `refl
 
@@ -1666,9 +1666,9 @@ def checkTermDeprecation (s : FrameSpec) (name : Name) (component : Option (Nat 
   let ref := match component with
     | none => s.ref
     | some (i, nFields) => (s.ref.identComponents nFields)[i]?.getD s.ref
-  withRef ref <| Term.checkDeprecatedCore name allowSuggestion
+  withRef ref <| Term.checkDeprecatedCore name (if allowSuggestion then .ident else .none)
 
-def termChecksDeprecation (ctx : Term.Context) : Bool :=
+def savedDeprecationMode (ctx : Term.SavedContext) : Core.DeprecationCheck :=
   ctx.checkDeprecated
 
 def isDeprecatedSyntax (env : Environment) (kind : SyntaxNodeKind) : Bool :=
@@ -1677,8 +1677,7 @@ def isDeprecatedSyntax (env : Environment) (kind : SyntaxNodeKind) : Bool :=
 def checkTacticSyntaxDeprecation (s : FrameSpec) : IO (Out Unit) :=
   runFrame s do
     let ctx ← readThe Term.Context
-    if ctx.checkDeprecated then
-      checkDeprecatedSyntax s.ref ctx.macroStack
+    checkDeprecatedSyntax s.ref ctx.macroStack
 
 /-- A tactic handler returns the goal list at the point where it succeeded or threw. -/
 inductive TacticResult where
@@ -1948,7 +1947,7 @@ their priorities: Lean code's new ones, local ones (`classical`: `pushScope`, th
 def addedInstances (env₀ env : Environment) : Array (Name × Nat) :=
   match (Meta.instanceExtension.ext.getState env).stateStack, (Meta.instanceExtension.ext.getState env₀).stateStack with
   | top :: _, top₀ :: _ =>
-    top.state.instanceNames.foldl (init := #[]) fun acc n e =>
+    top.state.instanceNames.fold (init := #[]) fun acc n e =>
       if !top₀.state.instanceNames.contains n then acc.push (n, e.priority) else acc
   | _, _ => #[]
 
@@ -2197,8 +2196,8 @@ private unsafe def instanceLeafChanges (keys : Array DiscrTree.Key)
   if let (some before, some after) := (before, after) then
     if ptrAddrUnsafe before == ptrAddrUnsafe after then return changes
   let empty : DiscrTree.Trie InstanceEntry := .node #[] #[]
-  let .node oldValues oldChildren := before.getD empty
-  let .node values children := after.getD empty
+  let (oldValues, oldChildren) := (before.getD empty).asNode
+  let (values, children) := (after.getD empty).asNode
   let mut changes := changes
   if (!oldValues.isEmpty || !values.isEmpty) && ptrAddrUnsafe oldValues != ptrAddrUnsafe values then
     changes := changes.push (keys.map keyToString, values.filterMap fun entry => do
@@ -2384,7 +2383,7 @@ def importedConstantMap (moduleData : Array ModuleData) : Std.HashMap Name Const
       | (cinfoPrev?, map') =>
         map := map'
         if let some cinfoPrev := cinfoPrev? then
-          if Lean.subsumesInfo map cinfo cinfoPrev then
+          if Lean.subsumesInfo (map[·]?) cinfo cinfoPrev then
             map := map.insert cname cinfo
   return map
 
@@ -3345,19 +3344,18 @@ unsafe def unificationHintScopeViews (env₀ env : Environment) : Array (Nat × 
   return views
 
 /-- The theorems of the subtrie `t` whose origins `names₀` lacks, in `Trie.foldValuesM`'s order. -/
-partial def simpTrieValues (names₀ : PHashSet Origin) (t : DiscrTree.Trie SimpTheorem) (out : Array SimpTheorem) :
+partial def simpTrieValues (names₀ : SimpLemmaNames) (t : DiscrTree.Trie SimpTheorem) (out : Array SimpTheorem) :
     Array SimpTheorem :=
-  match t with
-  | .node vs cs =>
-    let out := vs.foldl (fun out v => if names₀.contains v.origin then out else out.push v) out
-    cs.foldl (fun out (_, c) => simpTrieValues names₀ c out) out
+  let (vs, cs) := t.asNode
+  let out := vs.foldl (fun out v => if names₀.contains v.origin then out else out.push v) out
+  cs.foldl (fun out (_, c) => simpTrieValues names₀ c out) out
 
 /-- `simpTrieValues names₀ t`, visiting only the subtries `t` does not share with `t₀`, whose theorems `names₀` holds. -/
-unsafe def simpTrieAdded (names₀ : PHashSet Origin) (t₀ t : DiscrTree.Trie SimpTheorem) (out : Array SimpTheorem) :
+unsafe def simpTrieAdded (names₀ : SimpLemmaNames) (t₀ t : DiscrTree.Trie SimpTheorem) (out : Array SimpTheorem) :
     Array SimpTheorem :=
   if ptrAddrUnsafe t₀ == ptrAddrUnsafe t then out else
-  match t₀, t with
-  | .node _ cs₀, .node vs cs =>
+    let cs₀ := t₀.nodeChildren
+    let (vs, cs) := t.asNode
     let out := vs.foldl (fun out v => if names₀.contains v.origin then out else out.push v) out
     cs.foldl (init := out) fun out (k, c) =>
       match cs₀.binSearch (k, default) (fun a b => a.1 < b.1) with
@@ -3366,7 +3364,7 @@ unsafe def simpTrieAdded (names₀ : PHashSet Origin) (t₀ t : DiscrTree.Trie S
 
 /-- `simpTrieValues names₀` of each root trie of `n`, the root node of a discrimination tree whose earlier version has
 root tries `root₀` (sharing `n₀`'s nodes), visiting only the nodes `n` does not share with `n₀`, in `foldlM`'s order. -/
-unsafe def simpRootAdded (names₀ : PHashSet Origin) (root₀ : PersistentHashMap DiscrTree.Key (DiscrTree.Trie SimpTheorem))
+unsafe def simpRootAdded (names₀ : SimpLemmaNames) (root₀ : PersistentHashMap DiscrTree.Key (DiscrTree.Trie SimpTheorem))
     (n₀ n : PersistentHashMap.Node DiscrTree.Key (DiscrTree.Trie SimpTheorem)) (out : Array SimpTheorem) : Array SimpTheorem :=
   let trie (out : Array SimpTheorem) (k : DiscrTree.Key) (t : DiscrTree.Trie SimpTheorem) :=
     match root₀.find? k with
@@ -3392,7 +3390,7 @@ unsafe def simpRootAdded (names₀ : PHashSet Origin) (root₀ : PersistentHashM
 
 /-- The theorems of the discrimination tree `d` whose origins `names₀` lacks, given its earlier version `d₀`, whose
 theorems `names₀` holds: `d.values` filtered, visiting only what `d` does not share with `d₀`. -/
-unsafe def simpTreeAdded (names₀ : PHashSet Origin) (d₀ d : DiscrTree SimpTheorem) (out : Array SimpTheorem) : Array SimpTheorem :=
+unsafe def simpTreeAdded (names₀ : SimpLemmaNames) (d₀ d : DiscrTree SimpTheorem) (out : Array SimpTheorem) : Array SimpTheorem :=
   simpRootAdded names₀ d₀.root d₀.root.root d.root.root out
 
 /-- What the environment `env` of Lean code has beyond the module's `env₀` that the native elaborator takes up for a
@@ -3768,13 +3766,21 @@ def compileRecoveryCommand (inlines : Array (Name × Nat × Bool)) (impls : Arra
     try compileDeclarations inlines impls groups
     catch _ => throwUnsupportedSyntax
 
+/-- Parser registrations sent by the Rust driver. Lean computes the parser's first tokens and
+leading flag from the declaration when installing it. -/
+inductive ParserRegistration where
+  | token (val : String)
+  | kind (val : SyntaxNodeKind)
+  | category (catName declName : Name) (behavior : Parser.LeadingIdentBehavior)
+  | parser (catName declName : Name) (prio : Nat)
+
 /-- Lean's parser extension takes up the entries a command of the native elaborator registered (`scope`: 0 global, 1
 scoped to `ns`, 2 local), as `addSyntaxNodeKind`, `addToken`, `registerParserCategory` and the parser attributes add them;
 a parser is made of its declaration (`mkParserOfConstant`), its tokens and node kinds taken up before it as
 `ParserAttribute.add` adds them (`collectTokens`, of the parser's scope; `collectKinds`, global). A parser attribute
 hook's error is the declaration command's, logged when `logHooks`, its parser kept (`ParserAttribute.add` adds the
 parser before it runs the hooks). -/
-def parserEntriesCore (logHooks : Bool) (entries : Array (Nat × Name × Parser.ParserExtension.OLeanEntry)) :
+def parserEntriesCore (logHooks : Bool) (entries : Array (Nat × Name × ParserRegistration)) :
     Command.CommandElabM Unit := do
   let add (scope : Nat) (ns : Name) (entry : Parser.ParserExtension.Entry) : Command.CommandElabM Unit :=
     modifyEnv fun env => match scope with
@@ -3799,12 +3805,12 @@ def parserEntriesCore (logHooks : Bool) (entries : Array (Nat × Name × Parser.
       catch ex =>
         if logHooks then logException ex
 
-def parserEntriesCommand (entries : Array (Nat × Name × Parser.ParserExtension.OLeanEntry)) : Command.CommandElab :=
+def parserEntriesCommand (entries : Array (Nat × Name × ParserRegistration)) : Command.CommandElab :=
   fun _ => parserEntriesCore true entries
 
 /-- `parserEntriesCommand` again in the state of the Lean code that ran the command, whose hook errors were logged
 the first time. -/
-def forwardedParserEntriesCommand (entries : Array (Nat × Name × Parser.ParserExtension.OLeanEntry)) :
+def forwardedParserEntriesCommand (entries : Array (Nat × Name × ParserRegistration)) :
     Command.CommandElab :=
   fun _ => parserEntriesCore false entries
 
@@ -4033,7 +4039,7 @@ def freezeInfo (m : Option MetavarContext) : Elab.Info → Elab.Info
   | .ofDelabTermInfo i => .ofDelabTermInfo { i with
       toTermInfo := freezeTermInfo m i.toTermInfo, mkDocString? := freezeObject i.mkDocString? }
   | i@(.ofCommandInfo _) | i@(.ofOptionInfo _) | i@(.ofErrorNameInfo _) | i@(.ofFieldRedeclInfo _)
-  | i@(.ofChoiceInfo _) | i@(.ofDocInfo _) | i@(.ofDocElabInfo _) => i
+  | i@(.ofChoiceInfo _) | i@(.ofChoiceResolutionInfo _) | i@(.ofDocInfo _) | i@(.ofDocElabInfo _) => i
 
 def freezePartialContext (m : Option MetavarContext) : Elab.PartialContextInfo → Elab.PartialContextInfo
   | .commandCtx c => .commandCtx { c with mctx := frozenMCtx c.mctx }
@@ -4065,7 +4071,6 @@ initialize allLintersRef : IO.Ref (Array Command.Linter) ← IO.mkRef #[]
 def lintOpenNamespace : Command.CommandElab := fun stx => do
   Linter.checkAmbiguousOpen ⟨stx[0]⟩ (stx[1].getArgs.toList.map Syntax.getId)
 
-private initialize frontendLintCommands : IO.Ref (Array Syntax) ← IO.mkRef #[]
 private initialize frontendLinterStates : IO.Ref (Option (Task (Array Command.LinterState))) ← IO.mkRef none
 
 /-- Run the file frontend's linters with the completed command's messages and info trees, as `elabCommandTopLevel`
@@ -4075,8 +4080,6 @@ command's tree; otherwise in place. -/
 def runFrontendLinters (s : FrameSpec) (stx : Syntax) (trees : Array InfoTree) :
     IO (Option (Environment × Nat × Array InfoTree × Option (List Command.Scope))) := do
   let result ← runCommand s (fun stx => do
-    if !Parser.isTerminalCommand stx then
-      frontendLintCommands.modify (·.push stx)
     let old ← getInfoState
     modifyInfoState fun i => { i with trees := trees.toPArray' }
     let linted ← getInfoState
@@ -4085,7 +4088,7 @@ def runFrontendLinters (s : FrameSpec) (stx : Syntax) (trees : Array InfoTree) :
       let prev ← frontendLinterStates.get
       modify fun st => { st with prevLinterStates := prev }
       try
-        Command.runLintersAsync stx (← frontendLintCommands.get)
+        Command.runLintersAsync stx
         Command.runStatefulLintersAsync stx
         getInfoState
       finally
@@ -4104,7 +4107,6 @@ def runFrontendLinters (s : FrameSpec) (stx : Syntax) (trees : Array InfoTree) :
 /-- Lean's linters for elaborating a module whose environment is `env`, as a `lean` process elaborating it has
 them: Lean's own (builtin) ones and those its imports declare. -/
 def scopeLinters (env : Environment) : IO Unit := do
-  frontendLintCommands.set #[]
   frontendLinterStates.set none
   let all ← allLintersRef.get
   let all := all ++ (← Command.lintersRef.get).filter fun l => !all.any (·.name == l.name)

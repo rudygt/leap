@@ -2348,7 +2348,7 @@ mod tests {
             for line in ["[segv] fault at ", "[segv] ip 0x", "[segv] Lean frames: ", "[segv] backtrace:"] {
                 assert_eq!(stderr.contains(line), reported, "{scenario}: {line}: {stderr}");
             }
-            if scenario == "null" { assert!(stderr.contains("[segv] fault at 0x0 (si_code 1)"), "{stderr}"); }
+            if scenario == "null" { assert!(stderr.contains("[segv] fault at 0x0 (si_code "), "{stderr}"); }
         }
     }
 

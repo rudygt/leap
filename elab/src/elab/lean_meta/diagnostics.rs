@@ -87,7 +87,7 @@ pub(super) fn collect<C: Core>(rt: &mut Rt<MetaHost<C>>, reduction: O) -> lean_r
 impl<C: Core> Elab<C> {
     /// Check only the resolution being elaborated, so speculative application branches own their messages.
     pub(in crate::elab) fn check_term_deprecation(&mut self, reference: &Stx, e: Expr, component: Option<IdentComponent>, allow_suggestion: bool) -> R<()> {
-        if !self.check_deprecated { return Ok(()); }
+        if self.check_deprecated == crate::elab::DeprecationCheck::None { return Ok(()); }
         let Some(name) = self.m.st_ref().head_const(e) else { return Ok(()); };
         let (module, lctx) = (self.module, self.m.lctx());
         let reference = if reference.is_missing() { self.get_ref().clone() } else { reference.clone() };

@@ -243,7 +243,7 @@ pub enum LeanThrow {
     TypeMismatch(Name),
     /// `decide`'s error on the goal given, whose proposition did not reduce to `true`.
     DecideFailed,
-    ApplyUnification { subject: ApplySubject, conclusion: bool },
+    ApplyUnification { subject: ApplySubject, conclusion: bool, approx: bool },
     ApplyArity(usize),
     ApplyNMismatch(usize),
     ApplyAssigned,

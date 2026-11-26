@@ -44,6 +44,10 @@ enum Event { Instructions, Cycles }
 
 fn open(scope: Scope) -> i32 { open_event(scope, Event::Instructions) }
 
+#[cfg(target_os = "macos")]
+fn open_event(_: Scope, _: Event) -> i32 { -1 }
+
+#[cfg(target_os = "linux")]
 fn open_event(scope: Scope, event: Event) -> i32 {
     // `struct perf_event_attr` (PERF_ATTR_SIZE_VER7): type, size, config, read_format (the time enabled and the time
     // running), and the flag bits `exclude_kernel`, `exclude_hv`, `inherit` and `inherit_thread`.
@@ -194,7 +198,7 @@ fn read(fd: i32) -> u64 {
     // disables cancellation on every counter read once the process has created a thread.
     // SAFETY: SYS_read writes at most 24 bytes into `v`. The x86-64 instruction clobbers rcx/r11;
     // memory remains observable to the compiler because the kernel writes through the buffer pointer.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     let n: i64 = unsafe {
         let n;
         std::arch::asm!("syscall", inlateout("rax") libc::SYS_read => n,
@@ -202,14 +206,14 @@ fn read(fd: i32) -> u64 {
             lateout("rcx") _, lateout("r11") _, options(nostack));
         n
     };
-    #[cfg(not(target_arch = "x86_64"))]
-    let n = unsafe { libc::syscall(libc::SYS_read, fd, v.as_mut_ptr(), 24usize) };
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    let n = unsafe { libc::read(fd, v.as_mut_ptr().cast(), 24) };
     if n != 24 { return 0; }
     if v[2] < v[1] { MULTIPLEXED.store(true, std::sync::atomic::Ordering::Relaxed); }
     v[0]
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

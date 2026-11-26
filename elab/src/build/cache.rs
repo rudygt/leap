@@ -159,10 +159,15 @@ const MAKER_MEMORY: u64 = 8 << 30;
 /// A slot for making a set (`.make-N`), of one per MAKER_MEMORY of the machine's memory: sets of different keys are made
 /// at the same time as far as memory allows, and one at a time on a machine of less than twice that.
 fn maker_slot(root: &Path) -> io::Result<File> {
-    let meminfo = fs::read_to_string("/proc/meminfo")?;
-    let total: u64 = meminfo.lines().find_map(|l| l.strip_prefix("MemTotal:"))
-        .and_then(|v| v.split_whitespace().next()?.parse().ok()).expect("MemTotal");
-    let slots = ((total << 10) / MAKER_MEMORY).max(1);
+    #[cfg(target_os = "macos")]
+    let slots = 1; // One simultaneous dependency snapshot until its Mac footprint has been measured.
+    #[cfg(target_os = "linux")]
+    let slots = {
+        let meminfo = fs::read_to_string("/proc/meminfo")?;
+        let total: u64 = meminfo.lines().find_map(|l| l.strip_prefix("MemTotal:"))
+            .and_then(|v| v.split_whitespace().next()?.parse().ok()).expect("MemTotal");
+        ((total << 10) / MAKER_MEMORY).max(1)
+    };
     loop {
         for slot in 0..slots {
             let file = open_lock(&root.join(format!(".make-{slot}")))?;

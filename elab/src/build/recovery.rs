@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::process::ExitStatus;
@@ -121,6 +121,7 @@ fn wait_for_worker(worker: &mut Command, active: &Path) -> std::io::Result<(Exit
 }
 
 /// The CPU time (user and system) of process `pid` and its descendants.
+#[cfg(target_os = "linux")]
 fn tree_cpu(pid: u32) -> Duration {
     let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as u64;
     let mut total = 0u64;
@@ -143,6 +144,34 @@ fn tree_cpu(pid: u32) -> Duration {
     Duration::from_millis(total * 1000 / ticks)
 }
 
+#[cfg(target_os = "macos")]
+fn tree_cpu(pid: u32) -> Duration {
+    let mut todo = vec![pid as libc::pid_t];
+    let mut seen = std::collections::BTreeSet::new();
+    let mut ticks = 0u128;
+    let mut children = vec![0i32; 32];
+    while let Some(pid) = todo.pop() {
+        if !seen.insert(pid) { continue; }
+        let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v0>::uninit();
+        if unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V0, usage.as_mut_ptr().cast()) } == 0 {
+            let usage = unsafe { usage.assume_init() };
+            ticks += u128::from(usage.ri_user_time) + u128::from(usage.ri_system_time);
+        }
+        loop {
+            let bytes = std::mem::size_of_val(children.as_slice()) as i32;
+            let n = unsafe { libc::proc_listchildpids(pid, children.as_mut_ptr().cast(), bytes) }.max(0) as usize;
+            if n < children.len() {
+                todo.extend_from_slice(&children[..n]);
+                break;
+            }
+            children.resize(children.len() * 2, 0);
+        }
+    }
+    let mut scale = libc::mach_timebase_info { numer: 0, denom: 0 };
+    if unsafe { libc::mach_timebase_info(&mut scale) } != 0 { return Duration::ZERO; }
+    Duration::from_nanos((ticks * u128::from(scale.numer) / u128::from(scale.denom)).min(u64::MAX as u128) as u64)
+}
+
 fn oom_kills() -> Option<u64> {
     fs::read_to_string("/proc/vmstat").ok()?.lines()
         .find_map(|line| line.strip_prefix("oom_kill ")?.parse().ok())
@@ -154,15 +183,7 @@ fn run(args: &[String], out: &Path, work: &Path) -> std::io::Result<i32> {
     let panic_file = work.join("panic.txt");
     let mut worker = Command::new(std::env::current_exe()?);
     worker.arg("build-worker").args(args).env(RECOVERY, work);
-    let parent = std::process::id() as libc::pid_t;
-    // The worker owns a live kernel process, so it must stop when its supervisor dies.
-    unsafe { worker.pre_exec(move || {
-        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if libc::getppid() != parent { libc::_exit(1); }
-        Ok(())
-    }); }
+    crate::worker_lifetime::configure(&mut worker);
     let striped = std::env::var_os("LEAP_BUILD_STRIPE").is_some();
     loop {
         remove_if_present(&active_file)?;
@@ -280,6 +301,12 @@ pub(super) fn in_lane() -> bool { IN_LANE.load(std::sync::atomic::Ordering::Rela
 /// Fork the lanes from this process, which holds the loaded dependencies they share, and supervise them: a lane that
 /// faults in a module is forked afresh to replay without it. The parent stays single-threaded and samples the memory
 /// of the whole build into OUT. `startup` is the shared load's instructions and cycles, the build's first unit.
+#[cfg(target_os = "macos")]
+pub(super) fn fork_lanes(_: &Lanes, _: &Path, _: (u64, u64)) -> Fork {
+    unreachable!("Mac file builds use a single exec worker")
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64)) -> Fork {
     // fork() copies only the calling thread, so no other may run: the process's main thread waits for this one (the
     // stack thread, `crate::stack::run`) to end and holds no lock meanwhile, and the event loop of Lean's tasks,
@@ -445,6 +472,12 @@ mod lanes {
 
     /// How many lanes build: `LEAP_BUILD_LANES` when set, otherwise as many as the cores, the available memory and the
     /// modules to build allow, up to [`MAX_LANES`].
+    // Forking a live multithreaded Darwin process and continuing to elaborate is unsupported.
+    // Use the exec-based worker until independent exec lanes can share checkpoints on macOS.
+    #[cfg(target_os = "macos")]
+    pub(super) fn count(_: &[String]) -> usize { 1 }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn count(args: &[String]) -> usize {
         if let Ok(lanes) = std::env::var("LEAP_BUILD_LANES") {
             return lanes.parse().expect("LEAP_BUILD_LANES: a number of lanes");

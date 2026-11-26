@@ -2433,8 +2433,10 @@ enum NativeMode { On, Off, Profile }
 
 fn native_mode() -> NativeMode {
     match std::env::var("LEAP_NATIVE").as_deref() {
+        Err(_) if cfg!(target_os = "macos") => NativeMode::Off,
         Err(_) => NativeMode::On,
         Ok("off") => NativeMode::Off,
+        Ok("profile") if cfg!(target_os = "macos") => panic!("native code profiling requires the Linux x86-64 backend"),
         Ok("profile") => {
             assert!(std::env::var_os("LEAP_NATIVE_HOT_OUT").is_some(), "LEAP_NATIVE=profile writes the functions that ran to LEAP_NATIVE_HOT_OUT, which is unset");
             NativeMode::Profile
@@ -2521,6 +2523,7 @@ fn toolchain_library_path(path: &str, hashes: &mut lean_rt::native::HashCache, p
 /// (`toolchain_library`), each function marking that it ran with `profile` (`LEAP_NATIVE=profile`), unless it exists;
 /// one process at a time. Then removes the other libraries next to it unused for an hour.
 pub fn native_env(args: &[String]) {
+    assert!(!cfg!(target_os = "macos"), "native-env currently targets x86-64 Linux; macOS uses the IR interpreter");
     let profile = match args {
         [] => false,
         [p] if p == "profile" => true,
@@ -3234,7 +3237,7 @@ impl<C: Core> Elab<C> {
             o
         };
         let arr: Vec<O> = entries.iter().map(|(e, scope)| {
-            // `ParserExtension.OLeanEntry`: token, kind, category (with its behavior), parser.
+            // `Leap.ParserRegistration`: token, kind, category (with its behavior), parser.
             let entry = match e {
                 Entry::Token(t) => obj(0, &[mk_string(t)], 0),
                 Entry::Kind(k) => obj(1, &[syntax::lean_name(h, *k)], 0),

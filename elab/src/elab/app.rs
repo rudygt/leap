@@ -125,7 +125,7 @@ pub(crate) struct TaskTerm {
     mvar_errors: super::mvar_errors::MVarErrors,
     may_postpone: bool,
     err_to_sorry: bool,
-    check_deprecated: bool,
+    check_deprecated: super::DeprecationCheck,
     tactic_recover: bool,
     heed_elab_as_elim: bool,
     depth: usize,

@@ -12,7 +12,8 @@ const MAGIC: &[u8; 8] = b"leapmod\0";
 const VERSION: u32 = 2;
 const LEAN: &[u8; 16] = b"4.37.0-rc1\0\0\0\0\0\0";
 const ALIGN: usize = 64;
-const PAGE: usize = 4096;
+// A 16 KiB offset is mappable on Apple Silicon and the Linux workers.
+const PAGE: usize = 16384;
 
 pub type Hash = [u8; 32];
 
@@ -22,6 +23,10 @@ pub fn toolchain() -> Hash {
     let mut h = blake3::Hasher::new();
     h.update(b"leap module artifacts");
     h.update(LEAN);
+    // The pinned toolchain's platform-specific environment and IR travel in these artifacts.
+    h.update(std::env::consts::OS.as_bytes());
+    h.update(&[0]);
+    h.update(std::env::consts::ARCH.as_bytes());
     h.update(&VERSION.to_le_bytes());
     // The fingerprint of the sources that define the sections' formats (build.rs).
     h.update(env!("LEAP_ARTIFACT_FORMAT").as_bytes());

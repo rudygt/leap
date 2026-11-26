@@ -1490,7 +1490,7 @@ impl<C: Core> Elab<C> {
         let Some((ms, bis)) = found else {
             let conclusion = if start == 0 { ety } else { self.meta_telescope(ety, start)?.2 };
             let goal = self.m.st().mvar(g);
-            let diagnostic = crate::meta::LeanThrow::ApplyUnification { subject, conclusion: start != 0 };
+            let diagnostic = crate::meta::LeanThrow::ApplyUnification { subject, conclusion: start != 0, approx: cfg.approx };
             let text = "apply: could not unify the conclusion with the target".into();
             return Err(self.tactic_error(diagnostic, vec![goal, e, ety, conclusion, target], text));
         };

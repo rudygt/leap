@@ -70,6 +70,8 @@ pub(super) fn saved<C: Core>(rt: &mut Rt<MetaHost<C>>, ctx: O) -> R<Rc<SavedTerm
         result.opens = Rc::new(open_decls(&mut rt.host, ctor_get(ctx, 2)));
         result.reader = TermReader::from_lean(ctor_get(ctx, 3), ctor_get(ctx, 5));
         result.level_names = frame::decode_levels(rt, ctor_get(ctx, 4));
+        let mode = super::fun(rt, "Leap.savedDeprecationMode");
+        result.check_deprecated = crate::elab::DeprecationCheck::from_tag(rt.call_borrowing(mode, &[ctx as u64])? as u8);
         result.err_to_sorry = *ctor_scalar(ctx, ctor_num_objs(ctx), 0) != 0;
         Ok(Rc::new(result))
     }
@@ -86,8 +88,8 @@ pub(super) fn with_caller<C: Core, T>(rt: &mut Rt<MetaHost<C>>, term: O, core: O
         (decl_name(&mut rt.host, ctor_get(fields.0, 0)), open_decls(&mut rt.host, ctor_get(pair, 0)),
             TermReader::from_lean(ctor_get(rest, 0), ctor_get(fixed_and_flags, 0)), unbx(ctor_get(fixed_and_flags, 1)))
     };
-    let check = super::fun(rt, "Leap.termChecksDeprecation");
-    let check = rt.call_borrowing(check, &[term as u64])? != 0;
+    let core_ctx = unsafe { Ref::from_raw(core).cast::<lean_rt::views::CoreContext>() };
+    let check = crate::elab::DeprecationCheck::from_tag(core_ctx.check_deprecated());
     // `Term.Context.sectionFVars`: a quotation's identifier pre-resolved to a section variable's unique name captures
     // the caller's local for it (`resolveName`).
     let section = super::fun(rt, "Leap.termSectionFVars");

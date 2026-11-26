@@ -178,6 +178,12 @@ konst!(
     /// The patch version, and the defaults of a Lean built without memory or heartbeat limits.
     zero_nat, 0
 );
+crate::prim! {
+    pub(crate) fn platform_linux(rt, _u: Obj) -> bool { Ok(cfg!(target_os = "linux")) }
+}
+crate::prim! {
+    pub(crate) fn platform_osx(rt, _u: Obj) -> bool { Ok(cfg!(target_os = "macos")) }
+}
 konst!(closure_max_args, 16);
 konst!(max_ctor_fields, 256);
 konst!(max_ctor_scalars_size, 1024);
@@ -482,7 +488,7 @@ macro_rules! konst_str {
 }
 konst_str!(
     /// `System.Platform.getTarget`.
-    platform_target, "x86_64-unknown-linux-gnu"
+    platform_target, env!("LEAP_PLATFORM_TARGET")
 );
 konst_str!(
     /// `Lean.Internal.getBuildType`.
