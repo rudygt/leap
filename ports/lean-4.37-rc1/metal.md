@@ -1,6 +1,6 @@
 # Optional Metal acceleration for the Mac port
 
-Requested addition to the [Mac and elastic-memory design](mac-memory.md). Status: design only; no Metal backend, shader or GPU performance result is implemented by this document.
+The Mac port includes an experimental Metal compute shader for batched SHA-256 and a command to fingerprint an artifact directory. On the M4 Pro, parallel CommonCrypto was faster at every measured size, so the edit loop uses CPU by default. The commands and timings are in the [probe README](metal-probe/README.md). The sections below describe how to evaluate further operations.
 
 ## Scope and first experiments
 

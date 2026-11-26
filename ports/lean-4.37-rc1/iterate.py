@@ -15,6 +15,8 @@ import sys
 import time
 import uuid
 
+from memory_budget import backend_env, memory_sample, parse_budget, worker_plan
+
 TOOLCHAIN = 'leanprover/lean4:v4.37.0-rc1'
 
 
@@ -50,7 +52,13 @@ def main():
     parser.add_argument('--export-manifest', type=Path)
     parser.add_argument('--out', type=Path)
     parser.add_argument('--timeout', type=float, default=300)
+    parser.add_argument('--memory-budget', type=parse_budget, default='auto', metavar='auto|SIZE',
+                        help='soft budget for sizing worker pools, e.g. 8GiB or 512MiB (default: auto)')
+    parser.add_argument('--max-jobs', type=int, default=8,
+                        help='upper bound on the worker setting for a backend (default: 8)')
     args = parser.parse_args()
+    if args.max_jobs < 1:
+        parser.error('--max-jobs must be positive')
     if args.timeout <= 0:
         parser.error('--timeout must be positive')
     project = args.project.resolve()
@@ -62,9 +70,10 @@ def main():
     commands = config.get(args.mode, {})
     if args.mode == 'doctor':
         print(json.dumps({'toolchain': TOOLCHAIN, 'project': str(project),
+                          'memory': worker_plan(args.memory_budget, args.max_jobs, memory_sample()),
                           'build': config.get('build', {}),
                           'verify': config.get('verify', {}),
-                          'note': 'Configuration only; readiness requires remote validation.'}, indent=2))
+                          'note': 'Configured adapters and current memory sample.'}, indent=2))
         return 0
     digest = None
     export = args.export_path.resolve() if args.export_path else None
@@ -108,7 +117,10 @@ def main():
             if not isinstance(command, list) or not command or not all(isinstance(a, str) for a in command):
                 raise ValueError(f'{backend}: expected a nonempty argv array')
             argv = [a.format_map(values) for a in command]
-            attempt = run(argv, project, env, args.timeout, work / f'{backend}.log')
+            plan = worker_plan(args.memory_budget, args.max_jobs, memory_sample())
+            settings = backend_env(plan, args.mode, backend, env)
+            attempt = run(argv, project, {**env, **settings}, args.timeout, work / f'{backend}.log')
+            attempt['memory'] = {**plan, 'environment': settings}
             attempt['backend'] = backend
             attempts.append(attempt)
             code = attempt['code']

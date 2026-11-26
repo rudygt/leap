@@ -1,6 +1,6 @@
 # Apple Silicon development with an elastic memory budget
 
-Requested direction: make the 4.37rc1 branch useful for local Mac iteration, with RAM controlling parallelism and retained caches. This is a design, not implemented Mac support or measured performance. The user has redirected the port toward Mac development; do not let the earlier Boat-only workflow become an architectural dependency.
+The 4.37rc1 iteration runner now samples available memory and sizes workers before each backend attempt. It supports `--memory-budget auto|8GiB` and `--max-jobs N`. Live resizing within a backend and cross-process cache eviction are further work. [Run the local edit loop](README.md).
 
 ## Existing mechanisms to preserve
 
@@ -16,7 +16,7 @@ Start with stock Lean's native Apple Silicon toolchain and a functioning Leap in
 
 ## One memory budget
 
-Proposed user interface, not implemented:
+The runner accepts these options.
 
 ```text
 --memory-budget auto

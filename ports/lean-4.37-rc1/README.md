@@ -1,6 +1,28 @@
-# Lean 4.37.0-rc1 iteration port (work in progress)
+# Lean 4.37.0-rc1 on Apple Silicon
 
-This branch ports Leap from 4.35 to `leanprover/lean4:v4.37.0-rc1`, targeting Mathlib and the current GRH development. It starts from Leap main `3a52be9dd2170969b759fa287bd76c2918c9eed7`. Keep it separate from the ongoing 4.35 work: this is **not yet a validated 4.37 Leap build**.
+The branch pins the arm64 stock toolchain at commit `0b77e12952ad39077d80d8bd6b66d601f225c321`. Stock Lake builds the smoke project locally, and the arm64 Leap kernel replays its exported proofs. LeapMeta compiles with 4.37 and the native Rust elaborator links. Building a Mathlib source module throughout with Leap still needs validation.
+
+## Run the local edit loop
+
+From the port worktree, use an exact-version project checkout and the usual Lake dependency cache.
+
+```sh
+python3 ports/lean-4.37-rc1/iterate.py build \
+  --project ports/lean-4.37-rc1/smoke --memory-budget 8GiB --max-jobs 4
+```
+
+The runner samples available memory at the start of each backend attempt and limits worker concurrency. Use `doctor` in place of `build` to inspect the plan. The report includes the sample and the worker settings that were passed to the backend. On macOS Leap currently uses one exec-based file-build lane. Stock Lake uses the selected thread count. Each module has its own working set, so the budget is a scheduling estimate. See [the RAM experiment](mac-memory.md).
+
+## Metal experiment
+
+The optional Metal shader hashes pairs of artifact digests. The CPU implementation supplies the reference. Run the same fingerprint on a built artifact tree with either backend.
+
+```sh
+python3 ports/lean-4.37-rc1/artifact_root.py path/to/lib/lean --backend cpu
+python3 ports/lean-4.37-rc1/artifact_root.py path/to/lib/lean --backend metal --budget-mib 8
+```
+
+CPU remains the default. On an M4 Pro the two backends produced the same root for 114 `Init/Data/Array` artifacts. In a cached-helper run the complete Metal command took 78 ms. The same experiment took 27 ms on CPU. The probe also measures the batched operation by itself. See [measurements and reproduction commands](metal-probe/README.md).
 
 ## What is implemented
 
@@ -10,11 +32,11 @@ This branch ports Leap from 4.35 to `leanprover/lean4:v4.37.0-rc1`, targeting Ma
 - Separated Leap module artifacts using format version 2 and the full release-candidate identity. The build fingerprint includes `lean-toolchain`.
 - Added `iterate.py`, which records each attempted backend, command, exit code, duration and log in a fresh JSON report. Backend results are never cached by this wrapper. Lake retains normal incremental builds; Leap adapters have a separate persistent output path.
 
-Upstream format reference: [Lean 4.37.0-rc1 module.cpp](https://github.com/leanprover/lean4/blob/v4.37.0-rc1/src/library/module.cpp). The runtime object layouts, Expr hashing, compiler IR, new externs and LeanMeta API compatibility still need build/runtime validation. Reading the new framing does not establish compatibility with the objects inside it.
+Upstream format reference: [Lean 4.37.0-rc1 module.cpp](https://github.com/leanprover/lean4/blob/v4.37.0-rc1/src/library/module.cpp). The runtime loaded the 704-module IR import closure of `Lean.Elab.Term` on macOS. Further coverage is needed for changes to runtime object layouts, expression hashing, externs, and module-level elaboration.
 
 ## Fast iteration and fallback
 
-Run these commands **on the designated worker VM**, following `AGENTS.md` and that worker's `WORKER-RULES.md`. Host Lean/Rust compilation is prohibited by the repository rules.
+For a larger project, select a Lake target and allow enough time for cold dependencies.
 
 ```sh
 python3 ports/lean-4.37-rc1/iterate.py build \
@@ -39,7 +61,7 @@ Use `--config config.json` with this shape (start with `config.example.json`, wh
 }
 ```
 
-These are adapter interfaces, **not existing working con-ron/nanoda integrations**. Commands are argv arrays, not shell strings. Available substitutions: `{project}`, `{target}`, `{out}`, `{export}`, `{toolchain}`. Environment variables `LEAP_PORT_OUT` and `LEAP_PORT_TOOLCHAIN` carry the same output directory and pin. The adapter must use compatible binaries and put Leap outputs under `{out}`, separate from `.lake/build`. The wrapper does not convert Leap artifacts into stock `.olean` files. An adapter must only exit successfully when its requested target is completely built, with honest stand-in reporting; it cannot treat a successful process exit with failed module statuses as success. Existing Leap `build` needs a dependency set, stock exports, meta exports and parser exports; those must be regenerated for 4.37 before enabling it.
+The example shows the adapter interface. See [the export smoke test](export-smoke.md) for tested commands and inputs. Commands are argv arrays, not shell strings. Available substitutions: `{project}`, `{target}`, `{out}`, `{export}`, `{toolchain}`. Environment variables `LEAP_PORT_OUT` and `LEAP_PORT_TOOLCHAIN` carry the same output directory and pin. The adapter must use compatible binaries and put Leap outputs under `{out}`, separate from `.lake/build`. The wrapper does not convert Leap artifacts into stock `.olean` files. An adapter must only exit successfully when its requested target is completely built, with honest stand-in reporting; it cannot treat a successful process exit with failed module statuses as success. Existing Leap `build` needs a dependency set, stock exports, meta exports and parser exports; those must be regenerated for 4.37 before enabling it.
 
 The wrapper itself has no source-result cache, so a failed/stale Leap attempt cannot suppress the next stock build. Each attempt starts a new process group; timeout/interruption kills and reaps the group. Default timeout is 300 seconds per backend; use a higher limit for large targets.
 
@@ -67,26 +89,23 @@ Adapter exit contract:
 
 Most checkers do not natively implement these exit codes. Wrap them explicitly; a rejection must never be relabeled as unsupported. No configured checker means failure, not acceptance. A zero exit from a user-supplied adapter is trusted by this runner, so adapters must be reviewed and version-pinned. A 4.35 con-ron or nanoda binary is not a validated 4.37 checker.
 
-## Validation still needed
+## Reproduce the builds
 
-The wrapper's eight fixture tests pass locally without compiling or executing Lean. Shell syntax checks pass. The Rust/Lean changes have **not been compiled**: the required worker environment is unavailable on the current Mac.
-
-On the assigned worker, with the pinned toolchain installed:
+The following commands build the port on an Apple Silicon development machine with the pinned arm64 toolchain installed.
 
 ```sh
-LEAP_PORT_REMOTE=1 bash ports/lean-4.37-rc1/validate-remote.sh
-```
-
-This uses the existing incremental release profile (256 codegen units), a version-specific Cargo directory, builds LeapMeta and native code, runs region/artifact tests and a stock smoke project. It does not yet establish Leap elaboration correctness. Then:
-
-1. Fix compile/API errors; validate region round trips against stock 4.37, both mapped and relocated. Add native closure relocation or retain the explicit fallback.
-2. Regenerate the smoke project's Leap inputs; compare Leap declarations, IR and module statuses against stock. Exercise stock stand-ins and downstream imports.
-3. Pin/build 4.37-compatible con-ron and nanoda adapters. Run accepted and must-reject corpora, including quotients, primitive reductions, and version mismatch cases.
-4. Run a few fresh Mathlib modules, then one GRH target and its closure. Measure cold setup separately from warm edits and report fallback counts alongside time.
-5. Expand to a full stock GRH baseline and a mixed Leap build only after the small tests pass. A successful mixed build is not a full Leap source rebuild.
-
-Run wrapper tests (no Lean execution) with:
-
-```sh
+export CARGO_TARGET_DIR="$PWD/.port-build/mac"
+cargo build --locked --manifest-path elab/Cargo.toml
+cargo build --release --locked --manifest-path kernel/Cargo.toml
+(cd elab/lean-meta && lake build)
 python3 -m unittest discover -s ports/lean-4.37-rc1 -p 'test_*.py'
 ```
+
+Run the Mac runtime and proof smoke tests from the worktree root.
+
+```sh
+bash ports/lean-4.37-rc1/validate-mac-runtime.sh
+python3 ports/lean-4.37-rc1/export-smoke.py --kernel .port-build/mac/release/leap-kernel
+```
+
+The runtime test executes stock-compiled Lean IR with Leap. The [proof smoke](export-smoke.md) exercises Leap, con-ron and nanoda on the same export, including a corrupted proof and an unavailable Leap executable. The existing Linux worker route is `validate-remote.sh`. Keep caches for each OS and toolchain separate. The Mac source backend still needs regenerated file-build inputs, comparison to stock on real project modules, and measurements of warm Mathlib edits.

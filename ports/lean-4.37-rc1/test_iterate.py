@@ -46,6 +46,14 @@ class FallbackTests(unittest.TestCase):
         self.assertEqual(report['attempts'][0]['code'], 7)
         self.assertTrue(Path(report['attempts'][0]['log']).exists())
 
+    def test_stock_attempt_receives_budgeted_threads(self):
+        command = [sys.executable, '-c', 'import os; print(os.environ["LEAN_NUM_THREADS"])']
+        result, report = self.invoke('build', {'stock': command}, ['--memory-budget', '512MiB'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        stock = report['attempts'][-1]
+        self.assertEqual(stock['memory']['workers'], 1)
+        self.assertEqual(Path(stock['log']).read_text().strip(), '1')
+
     def test_check_rejection_never_falls_back(self):
         result, report = self.invoke('verify', {'leap': self.command(1), 'nanoda': self.command(0)})
         self.assertEqual(result.returncode, 1)
