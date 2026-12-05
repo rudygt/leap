@@ -38,6 +38,7 @@ fn main() {
     iterators();
     small_vecs();
     remaining_items();
+    contract_relations();
     texts();
     collections();
     adapters();
@@ -2386,4 +2387,40 @@ fn decided(name: &str, expression: String) {
 /// A `str` as its explicit UTF-8 bytes, for checks proved by `simp`, which cannot evaluate a string literal's bytes.
 fn sbytes(x: &str) -> String {
     format!("(Slice.from ({} : List U8) (by scalar_tac) : Str)", bytes(x.as_bytes()))
+}
+
+/// The relations of the capacity and order contract rows, asserted of the stamped std over map histories
+/// (insertions, removals, clears, reserves, shrinks, clones): `capacity() >= len()`, and every traversal yields
+/// each entry exactly once. They credit no direct row; a violation stops the gate.
+fn contract_relations() {
+    let check = |m: &HashMap<u32, u32, FxBuildHasher>, contents: &std::collections::BTreeMap<u32, u32>| {
+        assert!(m.capacity() >= m.len(), "capacity below length");
+        let mut seen: Vec<(u32, u32)> = m.iter().map(|(k, v)| (*k, *v)).collect();
+        assert_eq!(seen.len(), m.len(), "traversal length");
+        seen.sort();
+        assert_eq!(seen, contents.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(), "traversal is not a permutation");
+        let mut by_ref: Vec<(u32, u32)> = m.into_iter().map(|(k, v)| (*k, *v)).collect();
+        by_ref.sort();
+        assert_eq!(by_ref, seen, "&HashMap into_iter is not a permutation");
+        let set: HashSet<u32, FxBuildHasher> = m.keys().copied().collect();
+        assert!(set.capacity() >= set.len());
+        let mut keys: Vec<u32> = set.clone().into_iter().collect();
+        keys.sort();
+        assert_eq!(keys, contents.keys().copied().collect::<Vec<_>>(), "HashSet into_iter is not a permutation");
+    };
+    let mut m: HashMap<u32, u32, FxBuildHasher> = HashMap::default();
+    let mut contents = std::collections::BTreeMap::new();
+    check(&m, &contents);
+    let mut x = 7u32;
+    for step in 0..4000u32 {
+        x = x.wrapping_mul(1103515245).wrapping_add(12345);
+        let k = x % 600;
+        match step % 11 {
+            0..=5 => { m.insert(k, step); contents.insert(k, step); }
+            6..=8 => { m.remove(&k); contents.remove(&k); }
+            9 => if step % 3 == 0 { m.reserve((x % 300) as usize) } else { m.shrink_to_fit() },
+            _ => if step % 400 == 10 { m.clear(); contents.clear(); } else { m = m.clone(); },
+        }
+        check(&m, &contents);
+    }
 }
