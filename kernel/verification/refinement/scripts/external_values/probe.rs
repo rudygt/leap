@@ -36,6 +36,7 @@ fn main() {
     texts_and_vecs();
     tuples_and_numbers();
     iterators();
+    small_vecs();
     texts();
     collections();
     adapters();
@@ -2300,5 +2301,41 @@ fn iterators() {
             guard(name, format!("returns (do let it ← {build}; pull ({next}) {} it) (fun (xs, _) => xs == {})", got.len(), opts32(&got)));
             if died { guard(name, format!("panics (do let it ← {build}; pull ({next}) {} it)", got.len() + 1)); }
         }
+    }
+}
+
+fn sv32(xs: &[u32]) -> String {
+    format!("(⟨{}⟩ : smallvec.SmallVec (Array U32 4#usize) U32)", vec32(xs))
+}
+
+/// SmallVec<[u32; 4]> (smallvec 1.16.4, locked), inline and spilled.
+fn small_vecs() {
+    for xs in [&[][..], &[3u32][..], &[1, 2, 3, 4][..], &[1, 2, 3, 4, 5, 6][..]] {
+        let v: SmallVec<[u32; 4]> = SmallVec::from_slice(xs);
+        let lv = sv32(xs);
+        let name = "smallvec.SmallVec.from_slice";
+        guard(name, format!("returns ({name} smallArray core.marker.CopyU32 (Slice.from ({} : List U32) (by scalar_tac))) (fun v => v.data.val == {})", words(xs), words(&v)));
+        let name = "smallvec.SmallVec.len";
+        guard(name, format!("returns ({name} smallArray {lv}) (· == {}#usize)", v.len()));
+        let name = "smallvec.SmallVec.is_empty";
+        guard(name, format!("returns ({name} smallArray {lv}) (· == {})", v.is_empty()));
+        let name = "smallvec.SmallVec.Insts.CoreOpsDerefDerefSlice.deref";
+        guard(name, format!("returns ({name} smallArray {lv}) (fun s => s.val == {})", words(std::ops::Deref::deref(&v))));
+        let mut pushed = v.clone();
+        pushed.push(77);
+        let name = "smallvec.SmallVec.push";
+        guard(name, format!("returns ({name} smallArray {lv} 77#u32) (fun v => v.data.val == {})", words(&pushed)));
+        for ys in [&[][..], &[8u32, 9][..], &[1, 1, 1, 1, 1][..]] {
+            let mut e = v.clone();
+            e.extend_from_slice(ys);
+            let name = "smallvec.SmallVec.extend_from_slice";
+            guard(name, format!("returns ({name} smallArray core.marker.CopyU32 {lv} (Slice.from ({} : List U32) (by scalar_tac))) (fun v => v.data.val == {})", words(ys), words(&e)));
+        }
+        let name = "smallvec.SmallVec.Insts.CoreIterTraitsCollectIntoIteratorClause0_ItemIntoIter.into_iter";
+        let it = v.clone().into_iter();
+        guard(name, format!("returns ({name} smallArray {lv}) (fun it => it.remaining == {})", words(it.as_slice())));
+        let name = "SharedASmallVec.Insts.CoreIterTraitsCollectIntoIteratorSharedAClause0_ItemIter.into_iter";
+        let it = (&v).into_iter();
+        guard(name, format!("returns ({name} smallArray {lv}) (fun it => it.slice.val.drop it.i == {})", words(it.as_slice())));
     }
 }
