@@ -1,17 +1,19 @@
 """The helper class: linked model definitions related to directly compared declarations through their callers.
 
 A helper is an inventory definition that is neither a template name (a declaration the generated kernel links to)
-nor a generated field projection. A helper is covered when it has a caller in the linked inventory and every caller
-is compared directly or is itself a covered helper. A template-named definition covers others only by being compared
-directly: the generated kernel calls it with arguments that are not in the inventory's caller lists. Every caller
-edge of every covered helper is witnessed in Lean, by the callee's occurrence in the caller's unfolding equation (or
-in that of an auxiliary declared under the caller's name). These are static relations between definitions; which of
-a helper's branches the direct cases evaluate is not established here.
+nor a generated field projection. A helper is covered when every caller in the linked inventory is compared
+directly, is itself a covered helper or is a comparison fixture, and at least one caller is direct or covered. A
+template-named definition covers others only by being compared directly: the generated kernel calls it with
+arguments that are not in the inventory's caller lists. Every caller edge of every covered helper is witnessed in
+Lean, by the callee's occurrence in the caller's unfolding equation (or in that of an auxiliary declared under the
+caller's name). These are static relations between definitions; which of a helper's branches the direct cases
+evaluate is not established here.
 
 Helpers that are not covered are classed: an exception below by its reason, a comparison fixture, or unreferenced
 (no template-named or directly compared definition reaches it through the caller graph, so nothing the kernel or a
 comparison runs can call it). A comparison fixture is a constructor of comparison inputs (`coverage.FIXTURES`), or a
-helper only fixtures call. Any other uncovered helper fails the gate. Projections are reported on their own line.
+helper only fixtures call; a fixture caller neither blocks nor covers a helper. Any other uncovered helper fails the
+gate. Projections are reported on their own line.
 """
 from collections import defaultdict
 import csv
@@ -61,10 +63,13 @@ run_cmd liftTermElabM do
 '''
 
 
-def covered_set(candidates, direct, callers):
+def covered_set(candidates, direct, callers, passive=frozenset()):
+    """The candidates whose every caller is direct, covered or passive, with at least one direct or covered caller."""
     covered = set()
     while True:
-        new = {n for n in candidates - covered if callers[n] and all(c in direct or c in covered for c in callers[n])}
+        new = {n for n in candidates - covered
+               if any(c in direct or c in covered for c in callers[n])
+               and all(c in direct or c in covered or c in passive for c in callers[n])}
         if not new:
             return covered
         covered |= new
@@ -82,10 +87,11 @@ def check(output, inventory, verified, templates):
     projections = {n for n, row in inventory.items() if row["projection"]}
     helpers = set(inventory) - set(templates) - projections
     direct = verified & set(inventory)
-    covered = covered_set(helpers - direct, direct, callers)
-    # Comparison fixtures, and the helpers only they call.
-    fixtures = covered_set(helpers - direct, {dep for deps in FIXTURES.values() for dep in deps}, callers)
-    fixtures |= {dep for deps in FIXTURES.values() for dep in deps}
+    # Comparison fixtures build the inputs of direct comparisons: as callers they neither block nor cover a helper.
+    fixtures = {dep for deps in FIXTURES.values() for dep in deps} & helpers
+    covered = covered_set(helpers - direct - fixtures, direct, callers, fixtures)
+    # Helpers only fixtures call belong to them.
+    fixtures |= covered_set(helpers - direct - covered, fixtures, callers)
     reached, queue = set(), [n for n in inventory if n in templates or n in direct]
     while queue:
         n = queue.pop()
@@ -118,9 +124,9 @@ def check(output, inventory, verified, templates):
     if stale := sorted(set(EXCEPTIONS) - helpers | (set(EXCEPTIONS) & (covered | direct))):
         errors.append(f"helper exceptions that are not uncovered helpers: {stale}")
     caller, helper = DROP_CONTROL
-    if helper not in covered or helper in covered_set(helpers - (direct - {caller}), direct - {caller}, callers):
+    if helper not in covered or helper in covered_set(helpers - (direct - {caller}) - fixtures, direct - {caller}, callers, fixtures):
         errors.append(f"the drop control did not reject: {helper} without the direct case {caller}")
-    projected = covered_set(projections - direct, direct | covered, callers)
+    projected = covered_set(projections - direct, direct | covered, callers, fixtures)
     edges = sorted((c, n) for n in covered for c in callers[n])
     with (output / "helper-edges.tsv").open("w") as stream:
         stream.writelines(f"{c}\t{n}\n" for c, n in edges)
