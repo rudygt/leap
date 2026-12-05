@@ -34,7 +34,7 @@ theorem NativeMatch.of_equal_cells {t t' : term.Terms} {ev ctx n}
   h.grow (fun _ _ hx => hn ▸ hx) (fun _ _ hx => hl ▸ hx)
     (.refl _) (.refl _) (fun _ _ _ p => p) (fun _ d hd => ⟨d, hd, RowKept.refl d⟩)
 
-private theorem authorization_cells (vf : VerifierFrame) {t ev ctx rows kn vs n b t' vs'}
+theorem authorization_cells (vf : VerifierFrame) {t ev ctx rows kn vs n b t' vs'}
     (hs : StoreOK t.u.levels t.scope) (hl : LevelArenaWF t.u.levels) (hi : InstOK t)
     (he : EnvOK t ev ctx rows) (hk : nbe.Known.new ev ctx = ok kn)
     (hr : KnownResolutions ev ctx kn) (hc : DeclsClosed t ev) (hv : VerdictsOK t ev ctx vs)
