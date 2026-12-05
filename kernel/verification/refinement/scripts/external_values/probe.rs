@@ -25,6 +25,7 @@ fn main() {
     numbers();
     big_uint_arithmetic();
     options();
+    lazy_adapters();
     texts();
     collections();
     adapters();
@@ -1270,4 +1271,124 @@ fn options() {
     let name = "core.option.Option.Some.Insts.CoreOpsFunctionFnOnceTupleTOption.call_once";
     let some: fn(u32) -> Option<u32> = Some;
     guard(name, format!("returns ({name} () 3#u32) (· == {})", opt32(some(3))));
+}
+
+/// A source that replays a script of `next` results: not fused.
+struct Script(std::collections::VecDeque<Option<u32>>);
+impl Iterator for Script {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        self.0.pop_front().unwrap_or(None)
+    }
+}
+
+fn script_lean(xs: &[Option<u32>]) -> String {
+    format!("[{}]", xs.iter().map(|x| match x { Some(v) => format!("some {v}#u32"), None => "none".into() }).collect::<Vec<_>>().join(", "))
+}
+
+fn opts32(xs: &[Option<u32>]) -> String {
+    format!("({} : List (Option U32))", script_lean(xs))
+}
+
+/// `k` calls of `next` on `it`, the results before a panic, and whether one panicked.
+fn pull_rust<I: Iterator<Item = u32>>(mut it: I, k: usize) -> (Vec<Option<u32>>, bool) {
+    let mut out = Vec::new();
+    for _ in 0..k {
+        match panicked(|| it.next()) {
+            Some(x) => out.push(x),
+            None => return (out, true),
+        }
+    }
+    (out, false)
+}
+
+/// The lazy adapters through consumption: the sequence of `next` results, the callback's operands in order, a failing
+/// callback (the call at which consumption panics), and sources that are not fused.
+fn lazy_adapters() {
+    let scripts: [&[Option<u32>]; 5] = [
+        &[],
+        &[Some(1), Some(2), Some(3)],
+        &[Some(1), None, Some(3), Some(9), Some(2)],
+        &[None, Some(4), None, None, Some(1)],
+        &[Some(6), None, Some(2)],
+    ];
+    for script in scripts {
+        let k = script.len() + 2;
+        let src = opts32(script);
+        let q = |xs: &[Option<u32>]| Script(xs.iter().copied().collect());
+        // take_while (x < 5): the next results and the predicate's operands; then a predicate failing at each operand.
+        for bad in [None, Some(3u32), Some(9)] {
+            let seen = std::cell::RefCell::new(Vec::new());
+            let (got, died) = pull_rust(q(script).take_while(|x| { if Some(*x) == bad { panic!() } seen.borrow_mut().push(*x); *x < 5 }), k);
+            let b = bad.unwrap_or(u32::MAX);
+            let name = "core.iter.adapters.take_while.TakeWhile.Insts.CoreIterTraitsIteratorIterator.next";
+            let build = format!("core.iter.traits.iterator.Iterator.take_while.default scripted (tracedLess 5#u32 {b}#u32) {src} []");
+            let next = format!("{name} scripted (tracedLess 5#u32 {b}#u32)");
+            if died {
+                guard(name, format!("panics (do let it ← {build}; pull ({next}) {} it)", got.len() + 1));
+            }
+            guard(name, format!("returns (do let it ← {build}; pull ({next}) {} it) (fun (xs, it) => xs == {} && (died || it.predicate == {}))",
+                got.len(), opts32(&got), words(&seen.borrow())).replace("died", &died.to_string()));
+            guard("core.iter.traits.iterator.Iterator.take_while.default",
+                format!("returns ({build}) (fun it => it.iter == {src} && !it.flag && it.predicate == ([] : List U32))"));
+        }
+        // filter (x < 5)
+        for bad in [None, Some(3u32), Some(9)] {
+            let seen = std::cell::RefCell::new(Vec::new());
+            let (got, died) = pull_rust(q(script).filter(|x| { if Some(*x) == bad { panic!() } seen.borrow_mut().push(*x); *x < 5 }), k);
+            let b = bad.unwrap_or(u32::MAX);
+            let name = "core.iter.adapters.filter.Filter.Insts.CoreIterTraitsIteratorIterator.next";
+            let build = format!("core.iter.traits.iterator.Iterator.filter.default scripted (tracedLess 5#u32 {b}#u32) {src} []");
+            let next = format!("{name} scripted (tracedLess 5#u32 {b}#u32)");
+            if died {
+                guard(name, format!("panics (do let it ← {build}; pull ({next}) {} it)", got.len() + 1));
+            }
+            guard(name, format!("returns (do let it ← {build}; pull ({next}) {} it) (fun (xs, it) => xs == {} && ({died} || it.predicate == {}))",
+                got.len(), opts32(&got), words(&seen.borrow())));
+            guard("core.iter.traits.iterator.Iterator.filter.default",
+                format!("returns ({build}) (fun it => it.iter == {src} && it.predicate == ([] : List U32))"));
+        }
+        // map (x + 100)
+        for bad in [None, Some(3u32), Some(9)] {
+            let seen = std::cell::RefCell::new(Vec::new());
+            let (got, died) = pull_rust(q(script).map(|x| { if Some(x) == bad { panic!() } seen.borrow_mut().push(x); x + 100 }), k);
+            let b = bad.unwrap_or(u32::MAX);
+            let name = "core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.next";
+            let build = format!("core.iter.traits.iterator.Iterator.map.default scripted (tracedShift {b}#u32) {src} []");
+            let next = format!("{name} scripted (tracedShift {b}#u32)");
+            if died {
+                guard(name, format!("panics (do let it ← {build}; pull ({next}) {} it)", got.len() + 1));
+            }
+            guard(name, format!("returns (do let it ← {build}; pull ({next}) {} it) (fun (xs, it) => xs == {} && ({died} || it.f == {}))",
+                got.len(), opts32(&got), words(&seen.borrow())));
+            guard("core.iter.traits.iterator.Iterator.map.default",
+                format!("returns ({build}) (fun it => it.iter == {src} && it.f == ([] : List U32))"));
+        }
+        // chain with each script as the second part: eager into_iter, then lazy consumption across both parts.
+        for second in scripts {
+            let k = script.len() + second.len() + 2;
+            let (got, _) = pull_rust(q(script).chain(q(second)), k);
+            let name = "core.iter.adapters.chain.Chain.Insts.CoreIterTraitsIteratorIterator.next";
+            let build = format!("core.iter.traits.iterator.Iterator.chain.default scripted scriptInto {src} {}", opts32(second));
+            guard(name, format!("returns (do let it ← {build}; pull ({name} scripted scripted) {k} it) (fun (xs, _) => xs == {})", opts32(&got)));
+            guard("core.iter.traits.iterator.Iterator.chain.default",
+                format!("returns ({build}) (fun it => it.first == some {src} && it.second == {})", opts32(second)));
+        }
+        // chain converts its argument when it is built, before any `next`.
+        struct Converting(Vec<Option<u32>>);
+        impl IntoIterator for Converting {
+            type Item = u32;
+            type IntoIter = Script;
+            fn into_iter(self) -> Script {
+                panic!("converted")
+            }
+        }
+        let converted_eagerly = panicked(|| { let _ = q(script).chain(Converting(vec![])); }).is_none();
+        let build = format!("core.iter.traits.iterator.Iterator.chain.default scripted scriptIntoRefused {src} ([] : List (Option U32))");
+        if converted_eagerly {
+            guard("core.iter.traits.iterator.Iterator.chain.default", format!("panics ({build})"));
+        } else {
+            guard("core.iter.traits.iterator.Iterator.chain.default", format!("returns ({build}) (fun _ => true)"));
+        }
+    }
 }
