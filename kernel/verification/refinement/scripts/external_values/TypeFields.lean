@@ -4,8 +4,10 @@ import LeapRefinement.Models.Host
 /-!
 # Fields of the linked state types, through the operations that observe them
 
-A field of a model state type has no Rust counterpart to compare. Each statement below names the directly compared
-operation that observes it and says what that operation reads, so that comparing the operation compares the field:
+A field of a model state type has no Rust counterpart to compare. Each statement below relates a field to a directly
+compared operation that observes it, under the statement's premises. An observer relation says what the operation
+reads; it does not make one observation identify the field (`finish` does not distinguish every `writes` transcript,
+and `get` at one key does not identify a whole owner base):
 
 * The `remaining` sequence of an owning iterator (`Drain`, array and `SmallVec` `IntoIter`, `HashMap` `Iter`,
   `HashSet` `IntoIter`) is exactly what successive `next` calls yield. For the two hash iterators the initial
