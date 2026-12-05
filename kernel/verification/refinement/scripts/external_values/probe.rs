@@ -30,6 +30,7 @@ fn main() {
     big_uint_arithmetic();
     options();
     lazy_adapters();
+    hash_maps();
     texts();
     collections();
     adapters();
@@ -1529,5 +1530,146 @@ fn lazy_adapters() {
         } else {
             guard("core.iter.traits.iterator.Iterator.chain.default", format!("returns ({build}) (fun _ => true)"));
         }
+    }
+}
+
+/// A Lean `HashMap U32 U32 Unit Unit` with these entries, in this order.
+fn map32(entries: &[(u32, u32)]) -> String {
+    format!("(⟨⟨[{}], by decide⟩, by scalar_tac⟩ : std.collections.hash.map.HashMap U32 U32 Unit Unit)",
+        entries.iter().map(|(k, v)| format!("({k}#u32, {v}#u32)")).collect::<Vec<_>>().join(", "))
+}
+
+fn set32(keys: &[u32]) -> String {
+    format!("(⟨⟨⟨[{}], by decide⟩, by scalar_tac⟩⟩ : std.collections.hash.set.HashSet U32 Unit Unit)",
+        keys.iter().map(|k| format!("({k}#u32, ())")).collect::<Vec<_>>().join(", "))
+}
+
+/// The Lean test that map `m` holds exactly the Rust map's entries.
+fn same_entries(m: &str, rust: &HashMap<u32, u32, FxBuildHasher>) -> String {
+    let mut kv: Vec<_> = rust.iter().map(|(k, v)| (*k, *v)).collect();
+    kv.sort();
+    let each = kv.iter().map(|(k, v)| format!("{m}.contents.entries.lookup {k}#u32 == some {v}#u32")).collect::<Vec<_>>();
+    format!("{m}.contents.entries.length == {} && {}", kv.len(), if each.is_empty() { "true".into() } else { each.join(" && ") })
+}
+
+/// An equation over every hash and hasher-builder instance: the models never consult them.
+fn over_hashes(name: &str, k: &str, claim: String, unfold: &str) {
+    println!("{name}\texample (hash : core.hash.Hash {k}) (builder : core.hash.BuildHasher Unit Unit) : {claim} = true := by simp +decide [{name}, {unfold}KernelModel.FiniteMap.search, borrowSelf, eqById, returns, panics, bind_ok, List.lookup, show 4 ≤ Usize.max by scalar_tac, show 3 ≤ Usize.max by scalar_tac, show 2 < Usize.max by scalar_tac, show 3 < Usize.max by scalar_tac]");
+}
+
+fn hash_maps() {
+    let entries = [(2u32, 4u32), (7, 14), (11, 22)];
+    let m0: HashMap<u32, u32, FxBuildHasher> = entries.iter().copied().collect();
+    let lm = map32(&entries);
+    let empty: HashMap<u32, u32, FxBuildHasher> = HashMap::default();
+    for (m, l) in [(&m0, lm.clone()), (&empty, map32(&[]))] {
+        let name = "std.collections.hash.map.HashMap.len";
+        guard(name, format!("returns ({name} {l}) (· == {}#usize)", m.len()));
+        let name = "std.collections.hash.map.HashMap.is_empty";
+        guard(name, format!("returns ({name} {l}) (· == {})", m.is_empty()));
+    }
+    for k in [2u32, 7, 9] {
+        let name = "std.collections.hash.map.HashMap.get";
+        over_hashes(name, "U32", format!("returns ({name} core.cmp.EqU32 hash builder borrowSelf hash core.cmp.EqU32 {lm} {k}#u32) (· == {})",
+            opt32(m0.get(&k).copied())), "");
+        let name = "std.collections.hash.map.HashMap.contains_key";
+        over_hashes(name, "U32", format!("returns ({name} core.cmp.EqU32 hash builder borrowSelf hash core.cmp.EqU32 {lm} {k}#u32) (· == {})",
+            m0.contains_key(&k)), "");
+        let name = "std.collections.hash.map.HashMap.Insts.CoreOpsIndexIndexShared0QV.index";
+        let indexed = panicked(|| m0[&k]);
+        let call = format!("{name} core.cmp.EqU32 hash borrowSelf core.cmp.EqU32 hash builder {lm} {k}#u32");
+        match indexed {
+            Some(v) => over_hashes(name, "U32", format!("returns ({call}) (· == {v}#u32)"), "std.collections.hash.map.HashMap.get, "),
+            None => over_hashes(name, "U32", format!("panics ({call})"), "std.collections.hash.map.HashMap.get, "),
+        }
+        let mut removed = m0.clone();
+        let old = removed.remove(&k);
+        let name = "std.collections.hash.map.HashMap.remove";
+        over_hashes(name, "U32", format!("returns ({name} core.cmp.EqU32 hash builder borrowSelf hash core.cmp.EqU32 {lm} {k}#u32) (fun (old, m) => old == {} && {})",
+            opt32(old), same_entries("m", &removed)), "KernelModel.FiniteMap.erase, ");
+        let mut inserted = m0.clone();
+        let old = inserted.insert(k, 99);
+        let name = "std.collections.hash.map.HashMap.insert";
+        over_hashes(name, "U32", format!("returns ({name} core.cmp.EqU32 hash builder {lm} {k}#u32 99#u32) (fun (old, m) => old == {} && {})",
+            opt32(old), same_entries("m", &inserted)), "KernelModel.FiniteMap.put, KernelModel.FiniteMap.erase, KernelModel.withContents, ");
+        // Entry: or_insert's value; an occupied entry's value; a vacant entry's key and inserted value.
+        let mut copy = m0.clone();
+        let v = *copy.entry(k).or_insert(5);
+        let name = "std.collections.hash.map.Entry.or_insert";
+        over_hashes(name, "U32", format!("returns (do let (e, _) ← std.collections.hash.map.HashMap.entry core.cmp.EqU32 hash builder {lm} {k}#u32; {name} e 5#u32) (fun (v, _) => v == {v}#u32)"),
+            "std.collections.hash.map.HashMap.entry, ");
+        let mut copy = m0.clone();
+        match copy.entry(k) {
+            std::collections::hash_map::Entry::Occupied(o) => {
+                let name = "std.collections.hash.map.OccupiedEntry.get";
+                over_hashes(name, "U32", format!("returns (do let (e, _) ← std.collections.hash.map.HashMap.entry core.cmp.EqU32 hash builder {lm} {k}#u32; match e with | .Occupied o => {name} o | .Vacant _ => fail .panic) (· == {}#u32)", o.get()),
+                    "std.collections.hash.map.HashMap.entry, ");
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let key = *e.key();
+                let name = "std.collections.hash.map.VacantEntry.key";
+                over_hashes(name, "U32", format!("returns (do let (e, _) ← std.collections.hash.map.HashMap.entry core.cmp.EqU32 hash builder {lm} {k}#u32; match e with | .Vacant o => {name} o | .Occupied _ => fail .panic) (· == {key}#u32)"),
+                    "std.collections.hash.map.HashMap.entry, ");
+                let v = *e.insert(31);
+                let name = "std.collections.hash.map.VacantEntry.insert";
+                over_hashes(name, "U32", format!("returns (do let (e, _) ← std.collections.hash.map.HashMap.entry core.cmp.EqU32 hash builder {lm} {k}#u32; match e with | .Vacant o => {name} o 31#u32 | .Occupied _ => fail .panic) (fun (v, _) => v == {v}#u32)"),
+                    "std.collections.hash.map.HashMap.entry, ");
+            }
+        }
+    }
+    // insert keeps the stored key: `Tagged` keys equal by `id` alone.
+    #[derive(Clone, Copy, Debug, Eq)]
+    struct Tagged(u32, u32);
+    impl PartialEq for Tagged {
+        fn eq(&self, o: &Self) -> bool { self.0 == o.0 }
+    }
+    impl std::hash::Hash for Tagged {
+        fn hash<H: Hasher>(&self, h: &mut H) { self.0.hash(h) }
+    }
+    let tagged = [(Tagged(2, 0), 4u32), (Tagged(7, 0), 14), (Tagged(11, 0), 22)];
+    let lt = format!("(⟨⟨[{}], by decide⟩, by scalar_tac⟩ : std.collections.hash.map.HashMap (U32 × U32) U32 Unit Unit)",
+        tagged.iter().map(|(k, v)| format!("(({}#u32, {}#u32), {v}#u32)", k.0, k.1)).collect::<Vec<_>>().join(", "));
+    for k in [Tagged(7, 1), Tagged(9, 1)] {
+        let mut m: HashMap<Tagged, u32, FxBuildHasher> = tagged.iter().copied().collect();
+        let old = m.insert(k, 99);
+        let mut stored: Vec<_> = m.iter().map(|(k, v)| (k.0, k.1, *v)).collect();
+        stored.sort();
+        let name = "std.collections.hash.map.HashMap.insert";
+        let checks = stored.iter().map(|(i, t, v)| format!("m.contents.entries.lookup ({i}#u32, {t}#u32) == some {v}#u32")).collect::<Vec<_>>().join(" && ");
+        over_hashes(name, "(U32 × U32)", format!("returns ({name} eqById hash builder {lt} ({}#u32, {}#u32) 99#u32) (fun (old, m) => old == {} && m.contents.entries.length == {} && {checks})",
+            k.0, k.1, opt32(old), stored.len()), "KernelModel.FiniteMap.put, KernelModel.FiniteMap.erase, KernelModel.withContents, ");
+    }
+    // HashSet
+    let keys = [2u32, 7, 11];
+    let s0: HashSet<u32, FxBuildHasher> = keys.iter().copied().collect();
+    let ls = set32(&keys);
+    let name = "std.collections.hash.set.HashSet.len";
+    guard(name, format!("returns ({name} {ls}) (· == {}#usize)", s0.len()));
+    let name = "std.collections.hash.set.HashSet.Insts.CoreCloneClone.clone";
+    let cloned = s0.clone();
+    let mut ck: Vec<_> = cloned.iter().copied().collect();
+    ck.sort();
+    // The set clone runs the map clone model, which is noncomputable: prove the reply from its spec.
+    println!("{name}\texample : returns ({name} core.clone.CloneU32 cloneUnit cloneUnit {ls}) (fun s => s.map.contents.entries.length == {} && {}) = true := by obtain ⟨out, step, eq, _⟩ := Leap.Refinement.Models.hashMap_clone_spec core.clone.CloneU32 {{ clone := fun x => ok x, clone_from := fun _ source => ok source }} cloneUnit cloneUnit (fun _ => rfl) (fun _ => rfl) ({ls}).map; simp [{name}, step, returns, bind_ok]; simp +decide [eq, List.lookup]",
+        ck.len(), ck.iter().map(|k| format!("(s.map.contents.entries.lookup {k}#u32).isSome")).collect::<Vec<_>>().join(" && "));
+    for k in [2u32, 7, 9] {
+        let name = "std.collections.hash.set.HashSet.contains";
+        over_hashes(name, "U32", format!("returns ({name} core.cmp.EqU32 hash builder borrowSelf hash core.cmp.EqU32 {ls} {k}#u32) (· == {})", s0.contains(&k)), "");
+        let mut s = s0.clone();
+        let fresh = s.insert(k);
+        let mut sk: Vec<_> = s.iter().copied().collect();
+        sk.sort();
+        let name = "std.collections.hash.set.HashSet.insert";
+        over_hashes(name, "U32", format!("returns ({name} core.cmp.EqU32 hash builder {ls} {k}#u32) (fun (fresh, s) => fresh == {fresh} && s.map.contents.entries.length == {} && {})",
+            sk.len(), sk.iter().map(|k| format!("(s.map.contents.entries.lookup {k}#u32).isSome")).collect::<Vec<_>>().join(" && ")),
+            "std.collections.hash.map.HashMap.insert, KernelModel.FiniteMap.put, KernelModel.FiniteMap.erase, KernelModel.withContents, ");
+        let mut s = s0.clone();
+        let had = s.remove(&k);
+        let mut sk: Vec<_> = s.iter().copied().collect();
+        sk.sort();
+        let name = "std.collections.hash.set.HashSet.remove";
+        over_hashes(name, "U32", format!("returns ({name} core.cmp.EqU32 hash builder borrowSelf hash core.cmp.EqU32 {ls} {k}#u32) (fun (had, s) => had == {had} && s.map.contents.entries.length == {} && {})",
+            sk.len(), sk.iter().map(|k| format!("(s.map.contents.entries.lookup {k}#u32).isSome")).collect::<Vec<_>>().join(" && ")),
+            "std.collections.hash.map.HashMap.remove, KernelModel.FiniteMap.erase, ");
     }
 }

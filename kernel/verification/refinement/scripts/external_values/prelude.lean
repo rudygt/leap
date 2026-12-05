@@ -130,3 +130,10 @@ private def tracedLess (n bad : U32) : core.ops.function.FnMut (List U32) U32 Bo
 private def tracedShift (bad : U32) : core.ops.function.FnMut (List U32) U32 U32 where
   call_mut := fun seen x => if x == bad then fail .panic else do let y ← x + 100#u32; ok (y, seen ++ [x])
   FnOnceInst := ⟨fun _ x => if x == bad then fail .panic else x + 100#u32⟩
+
+/-- `Borrow<K, K>` for a key borrowed as itself, as `HashMap::get(&k)` dispatches it. -/
+private def borrowSelf {K : Type} : core.borrow.Borrow K K := ⟨fun k => ok k⟩
+
+/-- The Rust key `Tagged(id, tag)` whose `PartialEq` (both `eq` and `ne`) and `Hash` read `id` only. -/
+private def eqById : core.cmp.Eq (U32 × U32) where
+  partialEqInst := { eq := fun a b => ok (a.1 == b.1), ne := fun a b => ok (a.1 != b.1) }
