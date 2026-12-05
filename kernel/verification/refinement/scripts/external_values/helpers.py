@@ -105,7 +105,7 @@ def check(output, inventory, verified, templates, image):
         writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
         writer.writerow(("helper", "class", "callers", "blocking_callers", "reason"))
         for h in sorted(helpers):
-            blocking = sorted(c for c in callers[h] if c not in direct and c not in covered)
+            blocking = sorted(c for c in callers[h] if c not in direct and c not in covered and c not in fixtures)
             reason = ""
             if h in direct:
                 kind = "direct"
