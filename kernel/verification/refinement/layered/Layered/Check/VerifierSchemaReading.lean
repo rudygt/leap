@@ -43,6 +43,9 @@ theorem holds_closed_telescope {v out : native.Verifier} {ctx : Slice (U32 × U3
     (call : native.Verifier.holds v ctx ty lhs rhs = Result.ok (some (), out)) :
     ∃ G' pi l r, VerifierState rows G' Δ out.en ∧
       WorldExtends (natFree (engineWorld v.en)) (natFree (engineWorld out.en)) ∧
+      RawTermDenotes (arenaCell out.en.t.scope.nodes) pi (verifierTelescope .pi domain ctx.val rp) ∧
+      RawTermDenotes (arenaCell out.en.t.scope.nodes) l (verifierTelescope .lam domain ctx.val rl) ∧
+      RawTermDenotes (arenaCell out.en.t.scope.nodes) r (verifierTelescope .lam domain ctx.val rr) ∧
       ∀ (L : LogicalWorld) (g : GenContextC), Δ.unsafe_ = false → L.ps = Δ.params → L.unsafe_ = false →
         WorldAgreesC (natFree (engineWorld out.en)) g (fun c =>
           CTermNames (engineWorld out.en).node pi c ∨ CTermNames (engineWorld out.en).node l c ∨
@@ -55,7 +58,7 @@ theorem holds_closed_telescope {v out : native.Verifier} {ctx : Slice (U32 × U3
           (∃ u, L.E[.nil] ⊢ Γ.pi T : .sort u) ∧ (L.E[.nil] ⊢ Γ.lam a ≡ Γ.lam b : Γ.pi T) := by
   obtain ⟨G', pi, l, r, next, ext, growth, _, cert, pp, pl, pr⟩ :=
     holds_telescope_certificate state domain tp tl tr domains call
-  refine ⟨G', pi, l, r, next, ext, ?_⟩
+  refine ⟨G', pi, l, r, next, ext, pp, pl, pr, ?_⟩
   intro L g safe params lsafe agrees clos m Γ Ξ T a b binders hT ha hb
   have move {e raw} (rd : RawTermDenotes (arenaCell out.en.t.scope.nodes) e raw) :
       RawTermDenotes L.nodes e raw := read_at_agreeing_nodes agrees.nodesAgree rd
