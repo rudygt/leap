@@ -201,3 +201,11 @@ private def dequeDE : core.iter.traits.double_ended.DoubleEndedIterator (List U3
 private def pairLess (n bad : U32) : core.ops.function.FnMut (List (U32 × U32)) (U32 × U32) Bool where
   call_mut := fun seen p => if p.1 == bad then fail .panic else ok (decide (p.1.val + p.2.val < n.val), seen ++ [p])
   FnOnceInst := ⟨fun _ p => if p.1 == bad then fail .panic else ok (decide (p.1.val + p.2.val < n.val))⟩
+
+/-- A callback that ignores its value and answers by its own call count `i`: `(i == k) != negate`, panicking at
+call `bad`. -/
+private def callHit (k bad : Usize) (negate : Bool) : core.ops.function.FnMut Usize json.Value Bool where
+  call_mut := fun i _ => if i == bad then fail .panic else do
+    let j ← i + 1#usize
+    ok ((i == k) != negate, j)
+  FnOnceInst := ⟨fun i _ => if i == bad then fail .panic else ok ((i == k) != negate)⟩

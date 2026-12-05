@@ -45,6 +45,7 @@ fn main() {
     contract_relations();
     iterator_members();
     iterator_members_b();
+    json_members();
     texts();
     collections();
     adapters();
@@ -2520,6 +2521,10 @@ fn iterator_members() {
             let name = "core.iter.adapters.filter.Filter.Insts.CoreIterTraitsIteratorIterator.sum";
             let call = format!("{name} scriptedU (tracedLessU 5#usize {}) Usize.Insts.CoreIterTraitsAccumSumUsize ⟨{}, []⟩", usz(bad), optsu(script));
             match r { Some(v) => guard(name, format!("returns ({call}) (· == {v}#usize)")), None => guard(name, format!("panics ({call})")) }
+            let r = panicked(|| qu(script).take_while(|x| { if *x == bad { panic!() } *x < 4 }).sum::<usize>());
+            let name = "core.iter.adapters.take_while.TakeWhile.Insts.CoreIterTraitsIteratorIterator.sum";
+            let call = format!("{name} scriptedU (tracedLessU 4#usize {}) Usize.Insts.CoreIterTraitsAccumSumUsize ⟨{}, false, []⟩", usz(bad), optsu(script));
+            match r { Some(v) => guard(name, format!("returns ({call}) (· == {v}#usize)")), None => guard(name, format!("panics ({call})")) }
         }
         for second in uscripts {
             let v = qu(script).chain(qu(second)).sum::<usize>();
@@ -2653,6 +2658,57 @@ fn iterator_members_b() {
             }
             let name = "core.iter.adapters.zip.Zip.Insts.CoreIterTraitsIteratorIteratorPair.count";
             guard(name, format!("returns (do let it ← {build}; {name} scripted scripted it) (· == {}#usize)", q(a).zip(q(b)).count()));
+        }
+    }
+}
+
+/// `json::Elements` all/any/find/position against the fixture of the `count` row: an array of `n` elements whose
+/// links are `0..n`. The callback ignores its value and answers by its own call count (Rust's `Value` has no public
+/// identity), so both sides run the same callback. A found element is identified by position: in Rust its number,
+/// which is its position plus one, and in Lean its link, which is its position.
+fn json_members() {
+    for n in [0u32, 1, 3] {
+        let text = format!("[{}]", (1..=n).map(|i| i.to_string()).collect::<Vec<_>>().join(","));
+        let links = (0..n).map(|i| format!("{i}#u32")).collect::<Vec<_>>().join(", ");
+        let fixture = format!("(⟨⟨toStr \"{text}\", ⟨alloc.vec.Vec.new _, alloc.vec.Vec.from [{links}] (by scalar_tac), alloc.vec.Vec.new _⟩, {n}#u32⟩, 0#usize, {n}#usize⟩ : json.Elements)");
+        let count = "json.Elements.Insts.CoreIterTraitsIteratorIteratorValue.count";
+        for (k, bad) in [(0usize, usize::MAX), (1, usize::MAX), (5, usize::MAX), (1, 0), (2, 1)] {
+            for member in ["all", "any", "find", "position"] {
+                let name = format!("json.Elements.Insts.CoreIterTraitsIteratorIteratorValue.{member}");
+                let mut doc = json::Document::default();
+                let mut it = doc.parse(&text).unwrap().elements().unwrap();
+                let mut calls = 0usize;
+                let mut hit = |negate: bool| {
+                    if calls == bad {
+                        panic!()
+                    }
+                    let h = (calls == k) != negate;
+                    calls += 1;
+                    h
+                };
+                let r = panicked(|| match member {
+                    "all" => it.all(|_| hit(true)).to_string(),
+                    "any" => it.any(|_| hit(false)).to_string(),
+                    "find" => match it.find(|_| hit(false)) {
+                        Some(v) => {
+                            assert_eq!(v.as_u64().unwrap(), k as u64 + 1);
+                            format!("some {k}#u32")
+                        }
+                        None => "none".into(),
+                    },
+                    _ => option(it.position(|_| hit(false)), |p| format!("{p}#usize")).replace("none", "(none : Option Usize)"),
+                });
+                let negate = member == "all";
+                let call = format!("{name} (callHit {} {} {negate}) {fixture} 0#usize", usz(k), usz(bad));
+                match r {
+                    Some(v) => {
+                        let rest = it.count();
+                        let test = if member == "find" { format!("r.map (·.index) == {}", if v == "none" { "(none : Option U32)".into() } else { format!("({v})") }) } else { format!("r == {v}") };
+                        guard(&name, format!("returns (do let (r, it) ← {call}; let n ← {count} it; ok (r, n)) (fun (r, n) => {test} && n == {rest}#usize)"));
+                    }
+                    None => guard(&name, format!("panics ({call})")),
+                }
+            }
         }
     }
 }
