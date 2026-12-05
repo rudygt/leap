@@ -4,20 +4,23 @@ import LeapRefinement.Models.Host
 /-!
 # Helper relations of the value gate
 
-A linked helper is not compared directly. It counts as covered when every caller of it in the linked inventory
-(`model-inventory.jsonl`'s dependencies) is compared directly or is itself a covered helper, and when this file
-relates the caller to it:
+The gate (`external_values/helpers.py`) computes the helper class from the linked inventory: a model-internal helper
+is covered when every caller of it is compared directly or is itself covered, recursing through intermediate
+definitions, and every such caller edge is witnessed by the callee's occurrence in the caller's unfolding equation
+(`HelperEdges.lean` in the gate's output). Those are static relations between definitions; which branches of a helper
+the direct cases evaluate is not established by them.
+
+This file states the wrapper relations readably and the one relation by specification:
 
 * `rel_*`: the caller unfolds to the helper applied (`∀ args, op args = helper …`, by `rfl`). A helper passed as an
   argument of the applied helper (an iterator instance such as `StdModel.drainIterator` in `StdModel.all …`) is
   related by the same statement.
-* The checked table: the helper occurs inside the caller's unfolding equation, or in that of a recursive caller's
-  auxiliary definition.
+* `lookup_by_get`: `FiniteMap.lookup`, which no linked model calls, is what the directly compared `HashMap.get`
+  returns under the specification's hypotheses.
 
-A helper reached only this way is exercised at the arguments its callers pass. An accumulator or loop helper
-(`countLoop`, `sumLoop`, `minLoop`, `positionLoop`, `extendLoop`, `partitionPointLoop`, `insertionSortByKeyGo`,
-`binarySearchAux`) is exercised only at states reachable from its caller's start. These are a separate class from
-direct comparisons and are never counted as direct.
+Accumulator and loop helpers (`countLoop`, `sumLoop`, `minLoop`, `positionLoop`, `extendLoop`, `partitionPointLoop`,
+`insertionSortByKeyGo`, `binarySearchAux`) are related only at the arguments their callers pass, which start them at
+their callers' initial states. Helpers are a separate class from direct comparisons and are never counted as direct.
 -/
 
 universe u_1 u_2 u_3 u_4 u_5
@@ -214,102 +217,6 @@ theorem rel_61 : ∀ {I : Type u_1} (iteratorIteratorIUsizeInst : Aeneas.Std.cor
 
 /-- `core.iter.adapters.take_while.TakeWhile.Insts.CoreIterTraitsIteratorIterator.next` is `StdModel.takeWhileNext` applied. -/
 theorem rel_62 : ∀ {I : Type u_1} {P : Type u_2} {Clause0_Item : Type u_3} (traitsiteratorIteratorInst : Aeneas.Std.core.iter.traits.iterator.Iterator I Clause0_Item) (opsfunctionFnMutPTupleShared0Clause0_ItemBoolInst : Aeneas.Std.core.ops.function.FnMut P Clause0_Item Bool), core.iter.adapters.take_while.TakeWhile.Insts.CoreIterTraitsIteratorIterator.next traitsiteratorIteratorInst opsfunctionFnMutPTupleShared0Clause0_ItemBoolInst = StdModel.takeWhileNext traitsiteratorIteratorInst opsfunctionFnMutPTupleShared0Clause0_ItemBoolInst := by intros; rfl
-
-/-! ## Helpers inside a caller's body
-
-For each pair below the helper occurs in the caller's unfolding equation (`Lean.Meta.getUnfoldEqnFor?`), or, for a
-recursive caller, in that of one of the auxiliary definitions its equation reaches (its `match_`, `go` or loop
-definitions). The caller is compared directly or is itself a covered helper; the check fails if a pair does not hold.
--/
-
-open Lean Meta Elab Command in
-/-- `h` occurs in the unfolding equation of `c` or of a declaration named under `c` that it reaches. -/
-partial def mentionsHelper (c h : Name) (fuel : Nat := 4) : MetaM Bool := do
-  let some eq ← getUnfoldEqnFor? c (nonRec := true) | return false
-  let ty ← inferType (mkConst eq ((← getConstInfo c).levelParams.map mkLevelParam))
-  if ty.containsConst (· == h) then return true
-  if fuel == 0 then return false
-  for aux in ty.getUsedConstants do
-    if c.isPrefixOf aux && aux != c && (← mentionsHelper aux h (fuel - 1)) then return true
-  return false
-
-open Lean Meta Elab Command in
-run_cmd liftTermElabM do
-  let pairs : List (Name × Name) := [
-    (`std.collections.hash.map.HashMap.clear, `KernelModel.FiniteMap.empty),
-    (`std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default, `KernelModel.FiniteMap.empty),
-    (`KernelModel.FiniteMap.put, `KernelModel.FiniteMap.erase),
-    (`std.collections.hash.map.HashMap.remove, `KernelModel.FiniteMap.erase),
-    (`std.collections.hash.map.HashMap.entry, `KernelModel.FiniteMap.put),
-    (`std.collections.hash.map.HashMap.insert, `KernelModel.FiniteMap.put),
-    (`std.collections.hash.map.HashMap.contains_key, `KernelModel.FiniteMap.search),
-    (`std.collections.hash.map.HashMap.entry, `KernelModel.FiniteMap.search),
-    (`std.collections.hash.map.HashMap.get, `KernelModel.FiniteMap.search),
-    (`std.collections.hash.map.HashMap.insert, `KernelModel.FiniteMap.search),
-    (`std.collections.hash.map.HashMap.remove, `KernelModel.FiniteMap.search),
-    (`std.collections.hash.set.HashSet.contains, `KernelModel.FiniteMap.search),
-    (`KernelModel.Fx.hashBytes, `KernelModel.Fx.bulk),
-    (`KernelModel.Fx.write, `KernelModel.Fx.hashBytes),
-    (`KernelModel.Fx.bulk, `KernelModel.Fx.littleEndian),
-    (`KernelModel.Fx.hashBytes, `KernelModel.Fx.littleEndian),
-    (`KernelModel.Fx.bulk, `KernelModel.Fx.multiplyMix),
-    (`KernelModel.Fx.hashBytes, `KernelModel.Fx.multiplyMix),
-    (`limits.CancelToken.poll, `KernelModel.PollToken.poll),
-    (`std.collections.hash.map.HashMap.Insts.CoreCloneClone.clone, `KernelModel.cloneEntries),
-    (`std.collections.hash.map.HashMap.Insts.CoreCloneClone.clone, `KernelModel.clonedContents),
-    (`rustc_hash.FxHasher.Insts.CoreHashHasher.finish, `KernelModel.fxFinish),
-    (`std.collections.hash.map.HashMap.entry, `KernelModel.updateValue),
-    (`std.collections.hash.map.HashMap.insert, `KernelModel.withContents),
-    (`core.str.iter.Bytes.Insts.CoreIterTraitsIteratorIteratorU8.all, `StdModel.all),
-    (`core.array.iter.IntoIter.Insts.CoreIterTraitsIteratorIterator.next, `StdModel.arrayIterator),
-    (`core.array.iter.IntoIter.Insts.CoreIterTraitsIteratorIterator.sum, `StdModel.arrayIterator),
-    (`StdModel.arrayIterator, `StdModel.arrayNext),
-    (`core.slice.Slice.binary_search, `StdModel.binarySearchAux),
-    (`core.iter.adapters.chain.Chain.Insts.CoreIterTraitsIteratorIterator.next, `StdModel.chainIterator),
-    (`core.iter.adapters.chain.Chain.Insts.CoreIterTraitsIteratorIterator.sum, `StdModel.chainIterator),
-    (`StdModel.chainIterator, `StdModel.chainNext),
-    (`BoxSlice.Insts.CoreConvertFromShared0Slice.from, `StdModel.cloneList),
-    (`StdModel.cloneIntoList, `StdModel.cloneList),
-    (`alloc.vec.Vec.extend_from_within, `StdModel.cloneList),
-    (`Str.Insts.CoreCmpOrd.cmp, `StdModel.cmpByteList),
-    (`Str.Insts.CoreCmpPartialOrdStr.partial_cmp, `StdModel.cmpByteList),
-    (`core.num.U64.count_ones, `StdModel.countOnes),
-    (`alloc.vec.drain.Drain.Insts.CoreIterTraitsIteratorIterator.next, `StdModel.drainIterator),
-    (`alloc.vec.drain.Drain.Insts.CoreIterTraitsIteratorIterator.sum, `StdModel.drainIterator),
-    (`StdModel.drainIterator, `StdModel.drainNext),
-    (`BoxSlice.Insts.CoreIterTraitsCollectFromIterator.from_iter, `StdModel.extendLoop),
-    (`alloc.vec.Vec.Insts.CoreIterTraitsCollectExtend.extend, `StdModel.extendLoop),
-    (`alloc.vec.Vec.Insts.CoreIterTraitsCollectExtendSharedAT.extend, `StdModel.extendLoop),
-    (`core.iter.adapters.filter.Filter.Insts.CoreIterTraitsIteratorIterator.next, `StdModel.filterIterator),
-    (`core.iter.adapters.filter.Filter.Insts.CoreIterTraitsIteratorIterator.sum, `StdModel.filterIterator),
-    (`StdModel.filterIterator, `StdModel.filterNext),
-    (`StdModel.insertionSortByKeyGo, `StdModel.insertByKey),
-    (`alloc.slice.Slice.sort_by_key, `StdModel.insertionSortByKey),
-    (`core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.next, `StdModel.mapIterator),
-    (`core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.sum, `StdModel.mapIterator),
-    (`alloc.slice.Slice.sort_by_key, `StdModel.mapKeys),
-    (`core.array.Array.map, `StdModel.mapList),
-    (`StdModel.mapIterator, `StdModel.mapNext),
-    (`core.iter.traits.iterator.Iterator.min.default, `StdModel.minLoop),
-    (`core.slice.Slice.partition_point, `StdModel.partitionPointLoop),
-    (`Shared0Slice.Insts.CoreCmpPartialEqArray.ne, `StdModel.sliceEq),
-    (`alloc.vec.Vec.Insts.CoreCmpPartialEqShared0Slice.ne, `StdModel.sliceEq),
-    (`StdModel.strGetMut, `StdModel.strGet),
-    (`StdModel.strIndexMut, `StdModel.strGet),
-    (`core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexStrStr.index, `StdModel.strGet),
-    (`core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr.index, `StdModel.strGet),
-    (`alloc.string.String.Insts.CoreConvertFromCowAStrString.from, `StdModel.stringOfStr),
-    (`alloc.string.String.push_str, `StdModel.stringOfStr),
-    (`core.str.iter.Chars.Insts.CoreIterTraitsDouble_endedDoubleEndedIteratorChar.next_back, `StdModel.stringOfStr),
-    (`StdModel.takeWhileIterator, `StdModel.takeWhileNext),
-    (`core.num.U64.trailing_zeros, `StdModel.trailingZeros),
-    (`core.num.Usize.trailing_zeros, `StdModel.trailingZeros)]
-  let missing ← pairs.filterM fun (c, h) => return !(← mentionsHelper c h)
-  unless missing.isEmpty do throwError m!"helpers not in their callers' equations: {missing}"
-  -- Rejecting control: a helper that a caller does not use is not found in its equation.
-  if ← mentionsHelper `std.collections.hash.map.HashMap.clear `StdModel.all then
-    throwError "the equation check accepted an unused helper"
-  logInfo m!"{pairs.length} caller–helper pairs checked in the callers' equations"
 
 /-! ## `FiniteMap.lookup`, by specification
 

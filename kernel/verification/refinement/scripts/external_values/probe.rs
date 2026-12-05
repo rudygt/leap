@@ -2665,7 +2665,7 @@ fn iterator_members_b() {
 /// `json::Elements` all/any/find/position against the fixture of the `count` row: an array of `n` elements whose
 /// links are `0..n`. The callback ignores its value and answers by its own call count (Rust's `Value` has no public
 /// identity), so both sides run the same callback. A found element is identified by position: in Rust its number,
-/// which is its position plus one, and in Lean its link, which is its position.
+/// which is its position plus one (asserted outside the operation), and in Lean its link, which is its position.
 fn json_members() {
     for n in [0u32, 1, 3] {
         let text = format!("[{}]", (1..=n).map(|i| i.to_string()).collect::<Vec<_>>().join(","));
@@ -2678,6 +2678,8 @@ fn json_members() {
                 let mut doc = json::Document::default();
                 let mut it = doc.parse(&text).unwrap().elements().unwrap();
                 let mut calls = 0usize;
+                // The found element's number, checked outside the operation so that a fixture failure stops the probe.
+                let mut found = None;
                 let mut hit = |negate: bool| {
                     if calls == bad {
                         panic!()
@@ -2691,13 +2693,16 @@ fn json_members() {
                     "any" => it.any(|_| hit(false)).to_string(),
                     "find" => match it.find(|_| hit(false)) {
                         Some(v) => {
-                            assert_eq!(v.as_u64().unwrap(), k as u64 + 1);
+                            found = Some(v.as_u64().ok());
                             format!("some {k}#u32")
                         }
                         None => "none".into(),
                     },
                     _ => option(it.position(|_| hit(false)), |p| format!("{p}#usize")).replace("none", "(none : Option Usize)"),
                 });
+                if let Some(number) = found {
+                    assert_eq!(number, Some(k as u64 + 1));
+                }
                 let negate = member == "all";
                 let call = format!("{name} (callHit {} {} {negate}) {fixture} 0#usize", usz(k), usz(bad));
                 match r {
