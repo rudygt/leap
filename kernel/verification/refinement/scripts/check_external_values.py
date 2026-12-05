@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 
-from external_values import controls, coverage, reserve_classes
+from external_values import controls, coverage, helpers, reserve_classes
 from external_values.stamped import build_stamp, stamped_kernel
 
 from check_external_templates import GEN, ROOT, linked_declarations, parse_template_decls, split_binders_and_type
@@ -124,7 +124,7 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     stamp = build_stamp()
     subprocess.run(["lake", "build", "Kernel.FunsExternal", "LeapRefinement.Models.Host"], cwd=ROOT, check=True)
-    for lemma in ("ReserveBounds.lean", "TakeWhileSite.lean", "CapacitySites.lean", "OrderSites.lean", "RecursorCountSite.lean"):
+    for lemma in ("ReserveBounds.lean", "TakeWhileSite.lean", "CapacitySites.lean", "OrderSites.lean", "RecursorCountSite.lean", "HelperRelations.lean", "TypeFields.lean"):
         subprocess.run(["lake", "env", "lean", str(Path(__file__).parent / "external_values" / lemma)],
                        cwd=ROOT, check=True)
     inventory, sources, manual = coverage.get_inventory(output)
@@ -158,6 +158,7 @@ def main():
     if verified != names:
         errors.append(f"Rust/linked equations failed: {output / 'equations.log'}")
     missing, outstanding = coverage.write_coverage(output, verified, relations, inventory, sources, manual, required)
+    errors.extend(helpers.check(output, inventory, verified))
     classified = {}
     for name, equation in records:
         if name in verified:
