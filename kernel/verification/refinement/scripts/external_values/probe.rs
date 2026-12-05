@@ -1,4 +1,4 @@
-#![feature(fn_traits, try_reserve_kind, hint_must_use, slice_index_methods)]
+#![feature(fn_traits, try_reserve_kind, hint_must_use, slice_index_methods, temporary_niche_types)]
 #![allow(dead_code, unused_imports, deprecated)]
 // This example is compiled beside the stamped kernel source and its locked dependencies.
 include!("../src/modules.rs");
@@ -46,6 +46,8 @@ fn main() {
     iterator_members();
     iterator_members_b();
     json_members();
+    boundary_inputs();
+    zip_builders();
     texts();
     collections();
     adapters();
@@ -2761,6 +2763,99 @@ fn json_members() {
                     }
                     None => guard(&name, format!("panics ({call})")),
                 }
+            }
+        }
+    }
+}
+
+/// The values the delegating models hand to their boundaries: `NonZeroUsizeInner::clone` (called through its impl),
+/// and the canonical decimal digits BigUint's `Display` passes to `Formatter::pad_integral` (`to_str_radix(10)`).
+fn boundary_inputs() {
+    for n in [1usize, 7, 1 << 31, u32::MAX as usize] {
+        let x = core::num::niche_types::NonZeroUsizeInner::new(n).unwrap();
+        let y = <core::num::niche_types::NonZeroUsizeInner as Clone>::clone(&x);
+        let name = "core.num.niche_types.NonZeroUsizeInner.Insts.CoreCloneClone.clone";
+        guard(name, format!("returns ({name} ⟨{}, by decide⟩) (·.val == {})", usz(n), usz(y.as_inner())));
+    }
+    for digits in ["0", "7", "18446744073709551616", "340282366920938463463374607431768211457"] {
+        let a: BigUint = digits.parse().unwrap();
+        let name = "num_bigint.biguint.BigUint.decimal";
+        guard(name, format!("num_bigint.biguint.BigUint.decimal ⟨{digits}⟩ == \"{}\"", a.to_str_radix(10)));
+    }
+}
+
+/// The Rust source `ScriptPairs`: a non-fused script of pairs.
+struct ScriptPairs(std::collections::VecDeque<Option<(u32, u32)>>);
+impl Iterator for ScriptPairs {
+    type Item = (u32, u32);
+    fn next(&mut self) -> Option<(u32, u32)> {
+        self.0.pop_front().unwrap_or(None)
+    }
+}
+
+fn pair_list(xs: &[(u32, u32)]) -> String {
+    format!("([{}] : List (U32 × U32))", xs.iter().map(|(a, b)| format!("({a}#u32, {b}#u32)")).collect::<Vec<_>>().join(", "))
+}
+
+/// The results of `k` pulls of `it` (stopping at a panic), the callback's operands after them, and whether a pull
+/// panicked.
+fn pull_any<T, I: Iterator<Item = T>>(mut it: I, k: usize, snap: impl Fn() -> Vec<(u32, u32)>) -> (Vec<Option<T>>, Vec<(u32, u32)>, bool) {
+    let mut out = Vec::new();
+    let mut trace = snap();
+    for _ in 0..k {
+        match panicked(|| it.next()) {
+            Some(x) => {
+                out.push(x);
+                trace = snap();
+            }
+            None => return (out, trace, true),
+        }
+    }
+    (out, trace, false)
+}
+
+/// Zip's `map`, `filter`, `take_while` and `chain` builders through consumption: the adapter each builds, pulled
+/// with its `next` over the zip, with the callback's operands in order and a callback failing at a position.
+fn zip_builders() {
+    let scripts: [&[Option<u32>]; 3] = [&[], &[Some(1), Some(2), Some(3)], &[Some(4), None, Some(6), Some(1)]];
+    let q = |xs: &[Option<u32>]| Script(xs.iter().copied().collect());
+    let zip = "core.iter.adapters.zip.Zip.Insts.CoreIterTraitsIteratorIteratorPair";
+    let zi = "(StdModel.zipIterator scripted scripted)";
+    for a in scripts {
+        for b in scripts {
+            let build = format!("core.iter.traits.iterator.Iterator.zip.trait_default scripted scriptInto {} {}", opts32(a), opts32(b));
+            let k = a.len().max(b.len()) + 2;
+            for (n, bad) in [(6u32, u32::MAX), (6, 2), (6, 4)] {
+                let seen = std::cell::RefCell::new(Vec::new());
+                let (got, trace, died) = pull_any(q(a).zip(q(b)).map(|(x, y)| { if x == bad { panic!() } seen.borrow_mut().push((x, y)); x + y }), k, || seen.borrow().clone());
+                let name = format!("{zip}.map");
+                let built = format!("do let z ← {build}; let it ← {name} scripted scripted (pairAdd {bad}#u32) z []");
+                let next = format!("core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.next {zi} (pairAdd {bad}#u32)");
+                guard(&name, format!("returns ({built}; pull ({next}) {} it) (fun (xs, it) => xs == {} && it.f == {})", got.len(), opts32(&got), pair_list(&trace)));
+                if died { guard(&name, format!("panics ({built}; pull ({next}) {} it)", got.len() + 1)); }
+                for member in ["filter", "take_while"] {
+                    let seen = std::cell::RefCell::new(Vec::new());
+                    let pred = |p: &(u32, u32)| { if p.0 == bad { panic!() } seen.borrow_mut().push(*p); p.0 + p.1 < n };
+                    let (got, trace, died) = if member == "filter" {
+                        pull_any(q(a).zip(q(b)).filter(pred), k, || seen.borrow().clone())
+                    } else {
+                        pull_any(q(a).zip(q(b)).take_while(pred), k, || seen.borrow().clone())
+                    };
+                    let name = format!("{zip}.{member}");
+                    let adapter = if member == "filter" { "core.iter.adapters.filter.Filter" } else { "core.iter.adapters.take_while.TakeWhile" };
+                    let built = format!("do let z ← {build}; let it ← {name} scripted scripted (pairLess {n}#u32 {bad}#u32) z []");
+                    let next = format!("{adapter}.Insts.CoreIterTraitsIteratorIterator.next {zi} (pairLess {n}#u32 {bad}#u32)");
+                    guard(&name, format!("returns ({built}; pull ({next}) {} it) (fun (xs, it) => xs == {} && it.predicate == {})", got.len(), pairs32(&got), pair_list(&trace)));
+                    if died { guard(&name, format!("panics ({built}; pull ({next}) {} it)", got.len() + 1)); }
+                }
+            }
+            for other in [&[][..], &[Some((7u32, 8u32)), None, Some((9, 10))][..]] {
+                let (got, _, _) = pull_any(q(a).zip(q(b)).chain(ScriptPairs(other.iter().copied().collect())), k + other.len(), Vec::new);
+                let name = format!("{zip}.chain");
+                let lother = format!("([{}] : List (Option (U32 × U32)))", other.iter().map(|x| match x { Some((c, d)) => format!("some ({c}#u32, {d}#u32)"), None => "none".into() }).collect::<Vec<_>>().join(", "));
+                let built = format!("do let z ← {build}; let it ← {name} scripted scripted scriptPairsInto z {lother}");
+                let next = format!("core.iter.adapters.chain.Chain.Insts.CoreIterTraitsIteratorIterator.next {zi} scriptedPairs");
+                guard(&name, format!("returns ({built}; pull ({next}) {} it) (fun (xs, _) => xs == {})", got.len(), pairs32(&got)));
             }
         }
     }
