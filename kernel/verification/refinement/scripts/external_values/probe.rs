@@ -37,6 +37,7 @@ fn main() {
     tuples_and_numbers();
     iterators();
     small_vecs();
+    remaining_items();
     texts();
     collections();
     adapters();
@@ -2338,4 +2339,51 @@ fn small_vecs() {
         let it = (&v).into_iter();
         guard(name, format!("returns ({name} smallArray {lv}) (fun it => it.slice.val.drop it.i == {})", words(it.as_slice())));
     }
+}
+
+fn remaining_items() {
+    // Box<T>: Borrow<T>
+    let b = Box::new(7u32);
+    let name = "Box.Insts.CoreBorrowBorrow.borrow";
+    guard(name, format!("returns ({name} Unit 7#u32) (· == {}#u32)", *std::borrow::Borrow::<u32>::borrow(&b)));
+    // str: Index through SliceIndex<str> for Range and RangeFrom, at every boundary.
+    for a in ["", "héllo", "z€y"] {
+        let la = sbytes(a);
+        for start in 0..=a.len() + 1 {
+            let name = "Str.Insts.CoreOpsIndexIndex.index";
+            let call = format!("{name} core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexStrStr {la} {{ start := {start}#usize }}");
+            match panicked(|| <str as std::ops::Index<std::ops::RangeFrom<usize>>>::index(a, start..)) {
+                Some(v) => decided(name, format!("returns ({call}) (· == {})", sbytes(v))),
+                None => decided(name, format!("panics ({call})")),
+            }
+            for end in 0..=a.len() + 1 {
+                let call = format!("{name} core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr {la} {{ start := {start}#usize, «end» := {end}#usize }}");
+                match panicked(|| <str as std::ops::Index<std::ops::Range<usize>>>::index(a, start..end)) {
+                    Some(v) => decided(name, format!("returns ({call}) (· == {})", sbytes(v))),
+                    None => decided(name, format!("panics ({call})")),
+                }
+            }
+        }
+    }
+    // Arc::make_mut: the value it lends, and the Arc after writing through it, shared or not.
+    for shared in [false, true] {
+        let mut a = std::sync::Arc::new(5u32);
+        let other = a.clone();
+        if !shared { drop(other); }
+        let seen = *std::sync::Arc::make_mut(&mut a);
+        *std::sync::Arc::make_mut(&mut a) = 9;
+        let name = "alloc.sync.Arc.make_mut";
+        // The CloneToUninit dictionary is noncomputable and the model never calls it: prove the reply.
+        println!("{name}\texample : returns ({name} (core.clone.CloneToUninit.Blanket core.clone.CloneU32) alloc.alloc.Global.Insts.CoreAllocAllocatorClone (alloc.sync.Arc.new 5#u32)) (fun (v, back) => v == {seen}#u32 && back 9#u32 == alloc.sync.Arc.new {}#u32) = true := by simp +decide [{name}, alloc.sync.Arc.new, returns]", *a);
+    }
+}
+
+/// A check of a model whose dictionary is noncomputable: decided by kernel reduction instead of compiled code.
+fn decided(name: &str, expression: String) {
+    println!("{name}\texample : ({expression}) = true := by simp +decide [Str.Insts.CoreOpsIndexIndex.index, core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexStrStr, core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr, core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexStrStr.index, core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr.index, StdModel.strGet, StdModel.charBoundary, returns, panics]");
+}
+
+/// A `str` as its explicit UTF-8 bytes, for checks proved by `simp`, which cannot evaluate a string literal's bytes.
+fn sbytes(x: &str) -> String {
+    format!("(Slice.from ({} : List U8) (by scalar_tac) : Str)", bytes(x.as_bytes()))
 }
