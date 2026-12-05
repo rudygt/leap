@@ -1602,10 +1602,12 @@ fn hash_maps() {
             opt32(old), same_entries("m", &inserted)), "KernelModel.FiniteMap.put, KernelModel.FiniteMap.erase, KernelModel.withContents, ");
         // Entry: or_insert's value; an occupied entry's value; a vacant entry's key and inserted value.
         let mut copy = m0.clone();
-        let v = *copy.entry(k).or_insert(5);
+        let slot = copy.entry(k).or_insert(5);
+        let v = *slot;
+        *slot = 9;
         let name = "std.collections.hash.map.Entry.or_insert";
-        over_hashes(name, "U32", format!("returns (do let (e, _) ← std.collections.hash.map.HashMap.entry core.cmp.EqU32 hash builder {lm} {k}#u32; {name} e 5#u32) (fun (v, _) => v == {v}#u32)"),
-            "std.collections.hash.map.HashMap.entry, ");
+        over_hashes(name, "U32", format!("returns (do let (e, toMap) ← std.collections.hash.map.HashMap.entry core.cmp.EqU32 hash builder {lm} {k}#u32; let (v, back) ← {name} e 5#u32; ok (v, toMap (back 9#u32))) (fun (v, m) => v == {v}#u32 && {})", same_entries("m", &copy)),
+            "std.collections.hash.map.HashMap.entry, KernelModel.updateValue, KernelModel.FiniteMap.put, KernelModel.FiniteMap.erase, ");
         let mut copy = m0.clone();
         match copy.entry(k) {
             std::collections::hash_map::Entry::Occupied(o) => {
@@ -1618,10 +1620,12 @@ fn hash_maps() {
                 let name = "std.collections.hash.map.VacantEntry.key";
                 over_hashes(name, "U32", format!("returns (do let (e, _) ← std.collections.hash.map.HashMap.entry core.cmp.EqU32 hash builder {lm} {k}#u32; match e with | .Vacant o => {name} o | .Occupied _ => fail .panic) (· == {key}#u32)"),
                     "std.collections.hash.map.HashMap.entry, ");
-                let v = *e.insert(31);
+                let slot = e.insert(31);
+                let v = *slot;
+                *slot = 32;
                 let name = "std.collections.hash.map.VacantEntry.insert";
-                over_hashes(name, "U32", format!("returns (do let (e, _) ← std.collections.hash.map.HashMap.entry core.cmp.EqU32 hash builder {lm} {k}#u32; match e with | .Vacant o => {name} o 31#u32 | .Occupied _ => fail .panic) (fun (v, _) => v == {v}#u32)"),
-                    "std.collections.hash.map.HashMap.entry, ");
+                over_hashes(name, "U32", format!("returns (do let (e, toMap) ← std.collections.hash.map.HashMap.entry core.cmp.EqU32 hash builder {lm} {k}#u32; match e with | .Vacant o => (do let (v, back) ← {name} o 31#u32; ok (v, toMap (.Vacant (back 32#u32)))) | .Occupied _ => fail .panic) (fun (v, m) => v == {v}#u32 && {})", same_entries("m", &copy)),
+                    "std.collections.hash.map.HashMap.entry, KernelModel.FiniteMap.put, KernelModel.FiniteMap.erase, ");
             }
         }
     }
@@ -1925,13 +1929,14 @@ fn texts_and_vecs() {
                 None => guard(name, format!("panics ({name} {{ start := {start}#usize }} {la})")),
             }
             let mut m = a.to_string();
-            let got = std::slice::SliceIndex::<str>::get_mut(start.., m.as_mut_str()).map(|x| x.to_string());
+            let got = std::slice::SliceIndex::<str>::get_mut(start.., m.as_mut_str()).map(|x| { let seen = x.to_string(); x.make_ascii_uppercase(); (seen, x.to_string()) });
             let name = "core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexStrStr.get_mut";
-            guard(name, format!("returns ({name} {{ start := {start}#usize }} {la}) (fun (v, _) => v == {})", ostr(got.as_deref())));
+            let (seen, written) = match &got { Some((s, w)) => (Some(s.as_str()), ostr(Some(w))), None => (None, "none".into()) };
+            guard(name, format!("returns ({name} {{ start := {start}#usize }} {la}) (fun (v, back) => v == {} && back {written} == {})", ostr(seen), lstr(&m)));
             let name = "core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexStrStr.index_mut";
             let mut m = a.to_string();
-            match panicked(move || std::slice::SliceIndex::<str>::index_mut(start.., m.as_mut_str()).to_string()) {
-                Some(v) => guard(name, format!("returns ({name} {{ start := {start}#usize }} {la}) (fun (v, _) => v == {})", lstr(&v))),
+            match panicked(move || { let x = std::slice::SliceIndex::<str>::index_mut(start.., m.as_mut_str()); let seen = x.to_string(); x.make_ascii_uppercase(); let w = x.to_string(); (seen, w, m) }) {
+                Some((v, w, whole)) => guard(name, format!("returns ({name} {{ start := {start}#usize }} {la}) (fun (v, back) => v == {} && back {} == {})", lstr(&v), lstr(&w), lstr(&whole))),
                 None => guard(name, format!("panics ({name} {{ start := {start}#usize }} {la})")),
             }
             for end in 0..=a.len() + 1 {
@@ -1944,13 +1949,14 @@ fn texts_and_vecs() {
                     None => guard(name, format!("panics ({name} {r} {la})")),
                 }
                 let mut m = a.to_string();
-                let got = std::slice::SliceIndex::<str>::get_mut(start..end, m.as_mut_str()).map(|x| x.to_string());
+                let got = std::slice::SliceIndex::<str>::get_mut(start..end, m.as_mut_str()).map(|x| { let seen = x.to_string(); x.make_ascii_uppercase(); (seen, x.to_string()) });
                 let name = "core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr.get_mut";
-                guard(name, format!("returns ({name} {r} {la}) (fun (v, _) => v == {})", ostr(got.as_deref())));
+                let (seen, written) = match &got { Some((s, w)) => (Some(s.as_str()), ostr(Some(w))), None => (None, "none".into()) };
+                guard(name, format!("returns ({name} {r} {la}) (fun (v, back) => v == {} && back {written} == {})", ostr(seen), lstr(&m)));
                 let name = "core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr.index_mut";
                 let mut m = a.to_string();
-                match panicked(move || std::slice::SliceIndex::<str>::index_mut(start..end, m.as_mut_str()).to_string()) {
-                    Some(v) => guard(name, format!("returns ({name} {r} {la}) (fun (v, _) => v == {})", lstr(&v))),
+                match panicked(move || { let x = std::slice::SliceIndex::<str>::index_mut(start..end, m.as_mut_str()); let seen = x.to_string(); x.make_ascii_uppercase(); let w = x.to_string(); (seen, w, m) }) {
+                    Some((v, w, whole)) => guard(name, format!("returns ({name} {r} {la}) (fun (v, back) => v == {} && back {} == {})", lstr(&v), lstr(&w), lstr(&whole))),
                     None => guard(name, format!("panics ({name} {r} {la})")),
                 }
             }
