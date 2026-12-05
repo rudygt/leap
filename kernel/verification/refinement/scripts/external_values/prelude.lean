@@ -214,3 +214,28 @@ private def callHit (k bad : Usize) (negate : Bool) : core.ops.function.FnMut Us
 private def dequeDEU : core.iter.traits.double_ended.DoubleEndedIterator (List Usize) Usize where
   iteratorInst := { next := fun s => match s with | [] => ok (none, []) | x :: r => ok (some x, r) }
   next_back := fun s => match s.getLast? with | none => ok (none, []) | some x => ok (some x, s.dropLast)
+
+/-- The items an iterator yields, in order, within `fuel` steps. -/
+private def collectN {I T : Type} (it : core.iter.traits.iterator.Iterator I T) : Nat → I → List T → Result (List T)
+  | 0, _, _ => fail .panic
+  | fuel + 1, s, acc => do
+    let (x, s) ← it.next s
+    match x with
+    | none => ok acc.reverse
+    | some x => collectN it fuel s (x :: acc)
+
+/-- The probe-local `Collected`: `Sum<(u32, u32)>` collecting the items in order with a `for` loop. -/
+private def collectedSum : core.iter.traits.accum.Sum (List (U32 × U32)) (U32 × U32) where
+  sum := fun it s => collectN it 64 s []
+
+/-- The probe-local `Counted`: `Sum<json::Value>` counting the items with a `for` loop. -/
+private def countN {I T : Type} (it : core.iter.traits.iterator.Iterator I T) : Nat → I → Usize → Result Usize
+  | 0, _, _ => fail .panic
+  | fuel + 1, s, n => do
+    let (x, s) ← it.next s
+    match x with
+    | none => ok n
+    | some _ => do let n ← n + 1#usize; countN it fuel s n
+
+private def countedSum : core.iter.traits.accum.Sum Usize json.Value where
+  sum := fun it s => countN it 64 s 0#usize

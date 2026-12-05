@@ -2534,6 +2534,29 @@ fn iterator_members() {
     }
 }
 
+/// Probe-local `Sum` targets: `Collected` keeps the pairs in order, `Counted` counts JSON values. Both consume the
+/// iterator with a `for` loop, that is with `next` alone.
+struct Collected(Vec<(u32, u32)>);
+impl std::iter::Sum<(u32, u32)> for Collected {
+    fn sum<I: Iterator<Item = (u32, u32)>>(it: I) -> Self {
+        let mut v = Vec::new();
+        for x in it {
+            v.push(x);
+        }
+        Collected(v)
+    }
+}
+struct Counted(usize);
+impl<'a> std::iter::Sum<json::Value<'a>> for Counted {
+    fn sum<I: Iterator<Item = json::Value<'a>>>(it: I) -> Self {
+        let mut n = 0;
+        for _ in it {
+            n += 1;
+        }
+        Counted(n)
+    }
+}
+
 /// The Rust source `DequeU`: `Deque` over usize, for `Rev::sum`.
 struct DequeU(std::collections::VecDeque<usize>);
 impl Iterator for DequeU {
@@ -2673,6 +2696,10 @@ fn iterator_members_b() {
                     }
                 }
             }
+            let name = "core.iter.adapters.zip.Zip.Insts.CoreIterTraitsIteratorIteratorPair.sum";
+            let Collected(pairs) = q(a).zip(q(b)).sum();
+            let pairs: Vec<Option<(u32, u32)>> = pairs.into_iter().map(Some).collect();
+            guard(name, format!("returns (do let it ← {build}; {name} scripted scripted collectedSum it) (fun xs => xs.map some == {})", pairs32(&pairs)));
             let name = "core.iter.adapters.zip.Zip.Insts.CoreIterTraitsIteratorIteratorPair.count";
             guard(name, format!("returns (do let it ← {build}; {name} scripted scripted it) (· == {}#usize)", q(a).zip(q(b)).count()));
         }
@@ -2689,6 +2716,10 @@ fn json_members() {
         let links = (0..n).map(|i| format!("{i}#u32")).collect::<Vec<_>>().join(", ");
         let fixture = format!("(⟨⟨toStr \"{text}\", ⟨alloc.vec.Vec.new _, alloc.vec.Vec.from [{links}] (by scalar_tac), alloc.vec.Vec.new _⟩, {n}#u32⟩, 0#usize, {n}#usize⟩ : json.Elements)");
         let count = "json.Elements.Insts.CoreIterTraitsIteratorIteratorValue.count";
+        let name = "json.Elements.Insts.CoreIterTraitsIteratorIteratorValue.sum";
+        let mut doc = json::Document::default();
+        let Counted(total) = doc.parse(&text).unwrap().elements().unwrap().sum();
+        guard(name, format!("returns ({name} countedSum {fixture}) (· == {total}#usize)"));
         for (k, bad) in [(0usize, usize::MAX), (1, usize::MAX), (5, usize::MAX), (1, 0), (2, 1)] {
             for member in ["all", "any", "find", "position"] {
                 let name = format!("json.Elements.Insts.CoreIterTraitsIteratorIteratorValue.{member}");

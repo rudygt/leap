@@ -88,7 +88,7 @@ def main():
     missing, outstanding = coverage.write_coverage(output, [*records, (row, "")], inventory, sources, manual, required)
     asserted = {name for name, equation in records if equation.endswith(" /- asserted Rust property -/")}
     print(f"{len(asserted)} directly compared declarations have a literal expected value backed by a Rust property check.")
-    errors = helpers.check(output, inventory, names)
+    errors = []
     if missing or (required - names):
         errors.append("missing Rust comparisons for values or literal bodies: " + ", ".join(sorted(set(missing) | (required - names))))
     if outstanding:
@@ -117,6 +117,9 @@ def main():
             writer.writerow((index, name, status, eq))
     if result.returncode:
         errors.append(f"Rust/linked equations failed: {output / 'equations.log'}")
+    verified = set() if result.returncode and interrupted else {
+        name for index, (name, _) in enumerate(records, first) if index not in diagnostics}
+    errors += helpers.check(output, inventory, verified, {name for name, _ in decls})
     print(f"Rust comparison elaboration exit={result.returncode} across {len(records)} equations", flush=True)
     if errors:
         sys.exit("\n".join(errors))
