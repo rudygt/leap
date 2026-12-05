@@ -44,6 +44,9 @@ theorem restrictTable_litN {ℓ : Nat} (zero : kept `Nat.zero) (succ : kept `Nat
   | zero => simp [litN, restrictTable_litC, zero]
   | succ k ih => simp [litN, restrictTable_litC, succ, ih]
 
+theorem verifier_known_spellings :
+    (fixedSpellings.take knownTexts.length).map (fun n => n.toString false) = knownTexts := by decide +kernel
+
 /-- The observer retains the consumer slots for the fourteen names queried by Known. -/
 def verifierObserver (g : GenContextC) : GenContextC where
   resolve sp := if sp ∈ fixedSpellings.take knownTexts.length then g.resolve sp else none
