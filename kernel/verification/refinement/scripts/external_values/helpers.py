@@ -11,7 +11,7 @@ from collections import defaultdict
 import csv
 import subprocess
 
-from check_external_templates import ROOT
+from check_external_templates import GEN, ROOT
 
 PREFIXES = ("StdModel.", "KernelModel.")
 # Helpers outside the class, by reason. Any other uncovered helper fails the gate.
@@ -25,6 +25,12 @@ EXCEPTIONS = {
     "KernelModel.setOrderVal": ("contract row", "OrderSites: every permutation"),
     "StdModel.count": ("blocked by an opaque", "Chars::count's source next, core.str.iter.IteratorChars.next, is an Aeneas Std opaque"),
     "StdModel.countLoop": ("blocked by an opaque", "Chars::count's source next, core.str.iter.IteratorChars.next, is an Aeneas Std opaque"),
+}
+# Callers that no program can invoke: their trait bound has no implementation in the pinned std or the kernel, and
+# the generated kernel does not call them. They do not block their callees and are checked absent from Funs.
+UNCALLABLE = {
+    "json.Elements.Insts.CoreIterTraitsIteratorIteratorValue.sum": "needs Sum<json::Value>, which nothing implements",
+    "core.iter.adapters.zip.Zip.Insts.CoreIterTraitsIteratorIteratorPair.sum": "needs Sum<(A, B)>, which std does not implement",
 }
 # Removing this direct case must leave this helper uncovered: the recursion through an intermediate is load-bearing.
 DROP_CONTROL = ("core.iter.adapters.take_while.TakeWhile.Insts.CoreIterTraitsIteratorIterator.sum", "StdModel.takeWhileNext")
@@ -72,10 +78,14 @@ def check(output, inventory, direct):
         for dep in row["deps"]:
             if dep != name and dep in inventory:
                 callers[dep].add(name)
+    funs = (GEN / "Funs.lean").read_text()
+    errors = [f"an uncallable caller is called by the generated kernel: {n}" for n in UNCALLABLE if n in funs]
+    errors += [f"unknown uncallable caller {n}" for n in UNCALLABLE if n not in inventory]
+    direct = direct | (set(UNCALLABLE) & set(inventory))
     covered = covered_set(inventory, direct, callers)
     helpers = sorted(n for n, row in inventory.items()
                      if n.startswith(PREFIXES) and not row["projection"] and n not in direct)
-    errors, uncovered = [], []
+    uncovered = []
     counts = defaultdict(int)
     with (output / "helper-coverage.tsv").open("w") as stream:
         writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
@@ -96,7 +106,7 @@ def check(output, inventory, direct):
     caller, helper = DROP_CONTROL
     if helper not in covered or helper in covered_set(inventory, direct - {caller}, callers):
         errors.append(f"the drop control did not reject: {helper} without the direct case {caller}")
-    edges = sorted((c, n) for n in covered for c in callers[n])
+    edges = sorted((c, n) for n in covered for c in callers[n] if c not in UNCALLABLE)
     with (output / "helper-edges.tsv").open("w") as stream:
         stream.writelines(f"{c}\t{n}\n" for c, n in edges)
     lean = output / "HelperEdges.lean"
@@ -107,7 +117,8 @@ def check(output, inventory, direct):
     if proc.returncode:
         errors.append(f"helper edge check failed: {output / 'helper-edges.log'}")
     print(f"{len(helpers)} helpers: " + ", ".join(f"{n} {k}" for k, n in sorted(counts.items()))
-          + f"; {len(edges)} caller edges witnessed in Lean (exit {proc.returncode}); drop control: {caller} → {helper}")
+          + f"; {len(edges)} caller edges witnessed in Lean (exit {proc.returncode}); drop control: {caller} → {helper};"
+          + f" {len(UNCALLABLE)} uncallable callers absent from the generated kernel")
     if uncovered:
         errors.append(f"helpers without a covering caller relation: {', '.join(uncovered)}")
     return errors

@@ -209,3 +209,8 @@ private def callHit (k bad : Usize) (negate : Bool) : core.ops.function.FnMut Us
     let j ← i + 1#usize
     ok ((i == k) != negate, j)
   FnOnceInst := ⟨fun i _ => if i == bad then fail .panic else ok ((i == k) != negate)⟩
+
+/-- The Rust source `DequeU`: `Deque` over usize. -/
+private def dequeDEU : core.iter.traits.double_ended.DoubleEndedIterator (List Usize) Usize where
+  iteratorInst := { next := fun s => match s with | [] => ok (none, []) | x :: r => ok (some x, r) }
+  next_back := fun s => match s.getLast? with | none => ok (none, []) | some x => ok (some x, s.dropLast)

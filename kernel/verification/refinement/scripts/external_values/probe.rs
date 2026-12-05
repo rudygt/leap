@@ -2534,6 +2534,16 @@ fn iterator_members() {
     }
 }
 
+/// The Rust source `DequeU`: `Deque` over usize, for `Rev::sum`.
+struct DequeU(std::collections::VecDeque<usize>);
+impl Iterator for DequeU {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> { self.0.pop_front() }
+}
+impl DoubleEndedIterator for DequeU {
+    fn next_back(&mut self) -> Option<usize> { self.0.pop_back() }
+}
+
 /// The Rust source `Deque`: double-ended, `next` pops the front and `next_back` the back.
 struct Deque(std::collections::VecDeque<u32>);
 impl Iterator for Deque {
@@ -2606,6 +2616,13 @@ fn iterator_members_b() {
         with_gap.push(Some(77));
         let b: Box<[u32]> = Script(with_gap.iter().copied().collect()).collect();
         guard(name, format!("returns ({name} scriptInto {}) (fun s => s.val == {})", opts32(&with_gap), words(&b)));
+    }
+    // Rev::sum over a usize source
+    for xs in [&[][..], &[1usize, 2, 3][..], &[usize::MAX, 1][..]] {
+        let name = "core.iter.adapters.rev.Rev.Insts.CoreIterTraitsIteratorIterator.sum";
+        let v = DequeU(xs.iter().copied().collect()).rev().sum::<usize>();
+        let src = format!("[{}]", xs.iter().map(|x| usz(*x)).collect::<Vec<_>>().join(", "));
+        guard(name, format!("returns ({name} dequeDEU Usize.Insts.CoreIterTraitsAccumSumUsize (⟨{src}⟩ : core.iter.adapters.rev.Rev (List Usize))) (· == {})", usz(v)));
     }
     // Range<u32>::count
     for (a, b) in [(0u32, 0u32), (2, 7), (7, 2), (u32::MAX - 1, u32::MAX)] {
