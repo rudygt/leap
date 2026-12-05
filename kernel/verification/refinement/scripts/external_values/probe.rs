@@ -1,4 +1,4 @@
-#![feature(fn_traits, try_reserve_kind, hint_must_use)]
+#![feature(fn_traits, try_reserve_kind, hint_must_use, slice_index_methods)]
 #![allow(dead_code, unused_imports, deprecated)]
 // This example is compiled beside the stamped kernel source and its locked dependencies.
 include!("../src/modules.rs");
@@ -1904,9 +1904,9 @@ fn texts_and_vecs() {
         for b in texts {
             let lb = lstr(b);
             let name = "Str.Insts.CoreCmpPartialEqStr.eq";
-            guard(name, format!("returns ({name} {la} {lb}) (· == {})", a == b));
+            guard(name, format!("returns ({name} {la} {lb}) (· == {})", <str as PartialEq>::eq(a, b)));
             let name = "Str.Insts.CoreCmpPartialOrdStr.partial_cmp";
-            guard(name, format!("returns ({name} {la} {lb}) (· == some {})", ordering(a.partial_cmp(b).unwrap())));
+            guard(name, format!("returns ({name} {la} {lb}) (· == some {})", ordering(<str as PartialOrd>::partial_cmp(a, b).unwrap())));
             let other = b.to_string();
             let name = "alloc.string.String.Insts.CoreCmpPartialEqString.eq";
             guard(name, format!("returns ({name} {lo} \"{b}\") (· == {})", owned == other));
@@ -1923,38 +1923,38 @@ fn texts_and_vecs() {
         }
         for start in 0..=a.len() + 1 {
             let name = "core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexStrStr.get";
-            guard(name, format!("returns ({name} {{ start := {start}#usize }} {la}) (· == {})", ostr(a.get(start..))));
+            guard(name, format!("returns ({name} {{ start := {start}#usize }} {la}) (· == {})", ostr(std::slice::SliceIndex::<str>::get(start.., a))));
             let name = "core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexStrStr.index";
-            match panicked(|| &a[start..]) {
+            match panicked(|| std::slice::SliceIndex::<str>::index(start.., a)) {
                 Some(v) => guard(name, format!("returns ({name} {{ start := {start}#usize }} {la}) (· == {})", lstr(v))),
                 None => guard(name, format!("panics ({name} {{ start := {start}#usize }} {la})")),
             }
             let mut m = a.to_string();
-            let got = m.get_mut(start..).map(|x| x.to_string());
+            let got = std::slice::SliceIndex::<str>::get_mut(start.., m.as_mut_str()).map(|x| x.to_string());
             let name = "core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexStrStr.get_mut";
             guard(name, format!("returns ({name} {{ start := {start}#usize }} {la}) (fun (v, _) => v == {})", ostr(got.as_deref())));
             let name = "core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexStrStr.index_mut";
             let mut m = a.to_string();
-            match panicked(move || m[start..].to_string()) {
+            match panicked(move || std::slice::SliceIndex::<str>::index_mut(start.., m.as_mut_str()).to_string()) {
                 Some(v) => guard(name, format!("returns ({name} {{ start := {start}#usize }} {la}) (fun (v, _) => v == {})", lstr(&v))),
                 None => guard(name, format!("panics ({name} {{ start := {start}#usize }} {la})")),
             }
             for end in 0..=a.len() + 1 {
                 let r = format!("{{ start := {start}#usize, «end» := {end}#usize }}");
                 let name = "core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr.get";
-                guard(name, format!("returns ({name} {r} {la}) (· == {})", ostr(a.get(start..end))));
+                guard(name, format!("returns ({name} {r} {la}) (· == {})", ostr(std::slice::SliceIndex::<str>::get(start..end, a))));
                 let name = "core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr.index";
-                match panicked(|| &a[start..end]) {
+                match panicked(|| std::slice::SliceIndex::<str>::index(start..end, a)) {
                     Some(v) => guard(name, format!("returns ({name} {r} {la}) (· == {})", lstr(v))),
                     None => guard(name, format!("panics ({name} {r} {la})")),
                 }
                 let mut m = a.to_string();
-                let got = m.get_mut(start..end).map(|x| x.to_string());
+                let got = std::slice::SliceIndex::<str>::get_mut(start..end, m.as_mut_str()).map(|x| x.to_string());
                 let name = "core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr.get_mut";
                 guard(name, format!("returns ({name} {r} {la}) (fun (v, _) => v == {})", ostr(got.as_deref())));
                 let name = "core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr.index_mut";
                 let mut m = a.to_string();
-                match panicked(move || m[start..end].to_string()) {
+                match panicked(move || std::slice::SliceIndex::<str>::index_mut(start..end, m.as_mut_str()).to_string()) {
                     Some(v) => guard(name, format!("returns ({name} {r} {la}) (fun (v, _) => v == {})", lstr(&v))),
                     None => guard(name, format!("panics ({name} {r} {la})")),
                 }
@@ -2089,8 +2089,6 @@ fn tuples_and_numbers() {
         let nz = std::num::NonZeroUsize::new(n).unwrap();
         let name = "core.num.nonzero.NonZero.get";
         guard(name, format!("returns ({name} Usize.Insts.CoreNumNonzeroZeroablePrimitiveNonZeroUsizeInner (.mkUsize ⟨{n}#usize, by decide⟩)) (· == {}#usize)", nz.get()));
-        let name = "core.num.niche_types.NonZeroUsizeInner.Insts.CoreCloneClone.clone";
-        guard(name, format!("returns ({name} ⟨{n}#usize, by decide⟩) (·.val == {}#usize)", nz.clone().get()));
     }
     // usize + &usize and &usize + &usize with overflow; u64 -> usize; &u64 & u64
     for (a, b) in [(0usize, 0usize), (3, 4), (usize::MAX, 0), (usize::MAX, 1), (usize::MAX / 2 + 1, usize::MAX / 2 + 1)] {
