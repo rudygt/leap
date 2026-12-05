@@ -62,3 +62,14 @@ private def narrow : num_traits.cast.ToPrimitive U64 where
   to_u64 := fun n => ok (some n)
   to_i64 := fun _ => ok none
   to_u32 := fun _ => ok none
+
+private def probingOrd : core.cmp.Ord U32 :=
+  { core.cmp.OrdU32 with
+    cmp := fun _ _ => fail .panic
+    min := core.cmp.Ord.min_body (fun item best => ok (decide (item.val < best.val))) }
+
+private def overrideMin : core.cmp.Ord U32 :=
+  { core.cmp.OrdU32 with
+    min := fun best item =>
+      if best.val = 3 ∧ item.val = 5 then fail .panic
+      else ok (if item.val < best.val then item else best) }

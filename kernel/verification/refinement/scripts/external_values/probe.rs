@@ -28,6 +28,7 @@ fn main() {
     adapters();
     sequences();
     comparator_short_circuit();
+    iterator_minimum();
     packed();
     let unit: () = Default::default();
     check(
@@ -1060,5 +1061,52 @@ fn adapters() {
         println!(
             "{name}\texample (abi : core.mem.size_of U32 = ok {size}#usize) (arch : System.Platform.numBits = 64) : {name} smallArray (UScalar.mk (BitVec.ofNat _ {t})) = {reply} := by simp only [{name}, abi, bind_ok, Usize.max, Usize.numBits, UScalarTy.numBits, UScalar.val, BitVec.toNat_ofNat, arch, show ({size}#usize).bv.toNat = {size} from rfl] <;> norm_num"
         );
+    }
+}
+
+fn iterator_minimum() {
+    use std::cmp::Ordering;
+
+    #[derive(PartialEq, Eq)]
+    struct DefaultMin(u32);
+    impl PartialOrd for DefaultMin {
+        fn partial_cmp(&self, rhs: &Self) -> Option<Ordering> { Some(self.cmp(rhs)) }
+        fn lt(&self, rhs: &Self) -> bool { self.0 < rhs.0 }
+    }
+    impl Ord for DefaultMin {
+        fn cmp(&self, _: &Self) -> Ordering { panic!("unexpected cmp") }
+    }
+
+    #[derive(PartialEq, Eq, PartialOrd)]
+    struct OverrideMin(u32);
+    impl Ord for OverrideMin {
+        fn cmp(&self, rhs: &Self) -> Ordering { self.0.cmp(&rhs.0) }
+        fn min(self, rhs: Self) -> Self {
+            assert_ne!((self.0, rhs.0), (3, 5), "observed min override");
+            if rhs < self { rhs } else { self }
+        }
+    }
+
+    let name = "core.iter.traits.iterator.Iterator.min.default";
+    for xs in [&[][..], &[8][..], &[8, 3, 3, 5][..], &[3, 3, 8][..], &[u32::MAX, 0, 1][..]] {
+        let data = words(xs);
+        let slice = format!("(Slice.from ({data} : List U32) (by scalar_tac))");
+        let answer = option(xs.iter().min(), |n| format!("{n}#u32"));
+        guard(name, format!("(core.slice.Slice.iter {slice} >>= {name} (core.iter.traits.iterator.IteratorSliceIter U32) (Shared0A.Insts.CoreCmpOrd core.cmp.OrdU32)).reducesTo {answer}"));
+        let array = format!("(StdModel.arrayIterator U32 {}#usize)", xs.len());
+        let reply = option(xs.iter().copied().map(DefaultMin).min(), |x| format!("{}#u32", x.0));
+        guard(name, format!("({name} {array} probingOrd ⟨{data}⟩).reducesTo {reply}"));
+        let call = format!("({name} {array} overrideMin ⟨{data}⟩)");
+        match std::panic::catch_unwind(|| xs.iter().copied().map(OverrideMin).min()) {
+            Ok(result) => {
+                let reply = option(result, |x| format!("{}#u32", x.0));
+                guard(name, format!("{call}.reducesTo {reply}"));
+            }
+            Err(payload) => {
+                let message = payload.downcast_ref::<String>().expect("unexpected minimum panic");
+                assert!(message.contains("observed min override"));
+                guard(name, format!("panics {call}"));
+            }
+        }
     }
 }

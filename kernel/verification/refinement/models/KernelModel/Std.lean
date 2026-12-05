@@ -2988,16 +2988,15 @@ def Shared0A.Insts.CoreCmpOrd.cmp {A : Type _} (ord : core.cmp.Ord A) :
 
 namespace StdModel
 
-/-- Consume the iterator left to right, retaining the first minimum on ties.
-Each comparison receives the retained value before the next yielded value. -/
+/-- Reduce the remaining items using the supplied `Ord::min` method. -/
 def minLoop {I T : Type _} (it : core.iter.traits.iterator.Iterator I T)
     (ord : core.cmp.Ord T) (self : I) (best : T) : Result T := do
   let (item, self) ← it.next self
   match item with
   | none => ok best
   | some item =>
-    let order ← ord.cmp best item
-    minLoop it ord self (if order = .gt then item else best)
+    let best ← ord.min best item
+    minLoop it ord self best
 partial_fixpoint
 
 end StdModel

@@ -222,6 +222,12 @@ theorem iterToList_spec {I T : Type} {it : core.iter.traits.iterator.Iterator I 
     rw [ih _ _ _ h, hrest]
     simp
 
+private theorem sharedU32_min (best item : U32) :
+    core.cmp.Ord.min.default (core.cmp.impls.PartialOrdShared.lt core.cmp.PartialOrdU32) best item =
+      ok (if item.val < best.val then item else best) := by
+  change (do let b ← ok (decide (item.val < best.val)); if b then ok item else ok best) = _
+  by_cases h : item.val < best.val <;> simp [h]
+
 /-- The minimum of a `U32` iterator is at most the starting candidate and every remaining element. -/
 theorem minLoop_le {I : Type} {it : core.iter.traits.iterator.Iterator I U32} {rest : I → List U32}
     (hit : NextPops it.next rest) :
@@ -244,25 +250,64 @@ theorem minLoop_le {I : Type} {it : core.iter.traits.iterator.Iterator I U32} {r
     subst ho
     simp only [List.tail_cons] at hrest
     dsimp only at h
-    simp only [Shared0A.Insts.CoreCmpOrd.cmp, liftFun2, bind_ok] at h
+    simp only [sharedU32_min, bind_ok] at h
     obtain ⟨h1, h2⟩ := ih _ _ _ h
     rw [hrest] at h2
-    by_cases hc : compare best.val y.val = .gt
-    · simp only [hc, ↓reduceIte] at h1
-      have : y.val < best.val := Nat.compare_eq_gt.mp hc
+    by_cases hc : y.val < best.val <;> simp only [hc, ↓reduceIte] at h1
+    all_goals
       refine ⟨by omega, fun z hz => ?_⟩
-      rcases List.mem_cons.mp hz with rfl | hz
-      · exact h1
-      · exact h2 z hz
-    · simp only [hc, ↓reduceIte] at h1
-      have : best.val ≤ y.val := by
-        rcases Nat.lt_trichotomy best.val y.val with h | h | h
-        · omega
-        · omega
-        · exact absurd (Nat.compare_eq_gt.mpr h) hc
-      refine ⟨h1, fun z hz => ?_⟩
       rcases List.mem_cons.mp hz with rfl | hz
       · omega
       · exact h2 z hz
+
+private theorem sliceNext_total (it : core.slice.iter.Iter U32) :
+    ∃ (value : Option U32) (rest : core.slice.iter.Iter U32),
+      core.slice.iter.IteratorSliceIter.next it = ok (value, rest) := by
+  unfold core.slice.iter.IteratorSliceIter.next
+  split <;> exact ⟨_, _, rfl⟩
+
+private theorem minLoop_slice_fold (xs : List U32) (it : core.slice.iter.Iter U32)
+    (hxs : sliceRest it = xs) (best : U32) :
+    StdModel.minLoop (core.iter.traits.iterator.IteratorSliceIter U32)
+        (Shared0A.Insts.CoreCmpOrd core.cmp.OrdU32) it best =
+      ok (xs.foldl (fun a b => if b.val < a.val then b else a) best) := by
+  induction xs generalizing it best with
+  | nil =>
+    obtain ⟨o, it', hn⟩ := sliceNext_total it
+    obtain ⟨ho, _⟩ := slice_next_rest hn
+    rw [hxs] at ho
+    subst o
+    rw [StdModel.minLoop]
+    simp [hn, core.iter.traits.iterator.IteratorSliceIter, bind_ok]
+  | cons x xs ih =>
+    obtain ⟨o, it', hn⟩ := sliceNext_total it
+    obtain ⟨ho, ht⟩ := slice_next_rest hn
+    rw [hxs] at ho ht
+    subst o
+    rw [StdModel.minLoop]
+    simpa [hn, core.iter.traits.iterator.IteratorSliceIter, sharedU32_min, bind_ok] using
+      ih it' ht (if x.val < best.val then x else best)
+
+/-- The shared `u32` slice call in `inductive::independent` folds in slice order.
+The first element initializes the minimum, and an equal element retains its predecessor. -/
+theorem sharedU32_slice_min (it : core.slice.iter.Iter U32) :
+    core.iter.traits.iterator.Iterator.min.default (core.iter.traits.iterator.IteratorSliceIter U32)
+        (Shared0A.Insts.CoreCmpOrd core.cmp.OrdU32) it =
+      ok (match sliceRest it with
+        | [] => none
+        | x :: xs => some (xs.foldl (fun a b => if b.val < a.val then b else a) x)) := by
+  obtain ⟨o, it', hn⟩ := sliceNext_total it
+  obtain ⟨ho, ht⟩ := slice_next_rest hn
+  cases hs : sliceRest it with
+  | nil =>
+    rw [hs] at ho
+    subst o
+    simp [core.iter.traits.iterator.Iterator.min.default, core.iter.traits.iterator.IteratorSliceIter, hn, bind_ok]
+  | cons x xs =>
+    rw [hs] at ho ht
+    subst o
+    have h := minLoop_slice_fold xs it' ht x
+    simp [core.iter.traits.iterator.Iterator.min.default, core.iter.traits.iterator.IteratorSliceIter, hn, bind_ok] at h ⊢
+    rw [h, bind_ok]
 
 end Layered.Check
