@@ -10,7 +10,8 @@ a helper's branches the direct cases evaluate is not established here.
 
 Helpers that are not covered are classed: an exception below by its reason, a comparison fixture, or unreferenced
 (no template-named or directly compared definition reaches it through the caller graph, so nothing the kernel or a
-comparison runs can call it). Any other uncovered helper fails the gate. Projections are reported on their own line.
+comparison runs can call it). A comparison fixture is a constructor of comparison inputs (`coverage.FIXTURES`), or a
+helper only fixtures call. Any other uncovered helper fails the gate. Projections are reported on their own line.
 """
 from collections import defaultdict
 import csv
@@ -82,7 +83,9 @@ def check(output, inventory, verified, templates):
     helpers = set(inventory) - set(templates) - projections
     direct = verified & set(inventory)
     covered = covered_set(helpers - direct, direct, callers)
-    fixtures = {dep for deps in FIXTURES.values() for dep in deps}
+    # Comparison fixtures, and the helpers only they call.
+    fixtures = covered_set(helpers - direct, {dep for deps in FIXTURES.values() for dep in deps}, callers)
+    fixtures |= {dep for deps in FIXTURES.values() for dep in deps}
     reached, queue = set(), [n for n in inventory if n in templates or n in direct]
     while queue:
         n = queue.pop()
