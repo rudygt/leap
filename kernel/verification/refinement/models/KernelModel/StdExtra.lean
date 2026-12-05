@@ -191,7 +191,8 @@ def takeWhileNext {I P T : Type _} (it : Iterator I T) (p : core.ops.function.Fn
   else
     let (item, iter) ← it.next self.iter
     match item with
-    | none => .ok (none, { self with iter, flag := true })
+    -- An exhausted source ends this call only: as in `self.iter.next()?`, the flag is set by the predicate alone.
+    | none => .ok (none, { self with iter })
     | some x =>
       let (keep, predicate) ← p.call_mut self.predicate x
       if keep then .ok (some x, ⟨iter, false, predicate⟩)
@@ -617,21 +618,25 @@ def cmpByteList : List Std.U8 → List Std.U8 → Ordering
     else if b.val < a.val then .gt
     else cmpByteList xs ys
 
-def binarySearchAux {T : Type _} (cmp : T → T → Result Ordering)
-    (xs : List T) (target : T) : Nat → Nat → Nat → Result (core.result.Result Nat Nat)
-  | 0, lo, _ => ok (.Err lo)
-  | fuel + 1, lo, hi =>
-    if lo ≥ hi then ok (.Err lo)
-    else
-      let mid := lo + (hi - lo) / 2
-      match xs[mid]? with
-      | none => ok (.Err lo)
-      | some v => do
-        let ord ← cmp v target
-        match ord with
-        | .eq => ok (.Ok mid)
-        | .lt => binarySearchAux cmp xs target fuel (mid + 1) hi
-        | .gt => binarySearchAux cmp xs target fuel lo mid
+/-- Rust slice search compares each midpoint, including equal midpoints, then compares the final base. -/
+def binarySearchAux {T : Type _} (cmp : T → T → Result Ordering) (xs : List T)
+    (target : T) (base size : Nat) (bound : base + size ≤ xs.length) :
+    Result (core.result.Result Nat Nat) :=
+  if empty : size = 0 then ok (.Err base)
+  else if more : 1 < size then do
+    let half := size / 2
+    let mid := base + half
+    let ord ← cmp (xs[mid]'(by dsimp [mid, half]; omega)) target
+    let next := if ord == .gt then base else mid
+    binarySearchAux cmp xs target next (size - half) (by dsimp [next, mid, half]; split <;> omega)
+  else do
+    let ord ← cmp (xs[base]'(by omega)) target
+    match ord with
+    | .eq => ok (.Ok base)
+    | .lt => ok (.Err (base + 1))
+    | .gt => ok (.Err base)
+termination_by size
+decreasing_by omega
 
 def insertByKey {T K : Type _} (cmpK : K → K → Result Ordering)
     (item : T × K) : List (T × K) → Result (List (T × K))
@@ -730,7 +735,7 @@ def core.slice.Slice.binary_search
   {T : Type _} (cmpOrdInst : core.cmp.Ord T) :
   Slice T → T → Result (core.result.Result Std.Usize Std.Usize) :=
   fun s target => do
-    let r ← StdModel.binarySearchAux cmpOrdInst.cmp s.val target (s.val.length + 1) 0 s.val.length
+    let r ← StdModel.binarySearchAux cmpOrdInst.cmp s.val target 0 s.val.length (by simp)
     match r with
     | .Ok idx =>
       if h : idx < 2 ^ UScalarTy.Usize.numBits then

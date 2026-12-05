@@ -610,8 +610,8 @@ def std.collections.hash.map.HashMap.reserve
     let sz ← core.mem.size_of (K × V)
     let needed := m.contents.entries.length + additional.val
     let isizeMax := Usize.max / 2
-    -- hashbrown 0.17.1 panics with capacity overflow if `len + additional` overflows `usize`,
-    -- or if the backing table layout (`buckets * (size_of::<(K, V)>() + 1) + 16`) exceeds `isize::MAX`.
+    -- Every live entry needs its payload and one control byte in a valid table.
+    -- Bucket rounding and alignment can make the concrete layout larger.
     if needed ≤ isizeMax ∧ needed * (sz.val + 1) ≤ isizeMax then
       ok m
     else

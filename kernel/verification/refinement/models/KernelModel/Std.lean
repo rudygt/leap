@@ -397,31 +397,37 @@ def core.mem.take
 /-- [core::ops::arith::{impl core::ops::arith::Add<&'_0 usize, usize> for &'_1 usize}::add]:
     Source: '/rustc/library/core/src/internal_macros.rs', lines 49:12-49:68; this code is generated from a macro invocation at: '/rustc/library/core/src/ops/arith.rs', lines 113:0-113:82
     Name pattern: [core::ops::arith::{core::ops::arith::Add<&'1 usize, &'0 usize, usize>}::add]
-    Visibility: public -/
+    Visibility: public
+    `#[rustc_inherit_overflow_checks]` (ops/arith.rs): with the kernel's and the extraction's
+    `-Coverflow-checks=no` the addition wraps. -/
 @[rust_fun
   "core::ops::arith::{core::ops::arith::Add<&'1 usize, &'0 usize, usize>}::add"]
 def Shared1Usize.Insts.CoreOpsArithAddShared0UsizeUsize.add
   : Std.Usize → Std.Usize → Result Std.Usize :=
-  fun x y => x + y
+  fun x y => ok (Usize.wrapping_add x y)
 
 /-- [core::ops::arith::{impl core::ops::arith::Add<&'_0 usize, usize> for usize}::add]:
     Source: '/rustc/library/core/src/internal_macros.rs', lines 38:12-38:68; this code is generated from a macro invocation at: '/rustc/library/core/src/ops/arith.rs', lines 113:0-113:82
     Name pattern: [core::ops::arith::{core::ops::arith::Add<usize, &'0 usize, usize>}::add]
-    Visibility: public -/
+    Visibility: public
+    `#[rustc_inherit_overflow_checks]` (ops/arith.rs): with the kernel's and the extraction's
+    `-Coverflow-checks=no` the addition wraps. -/
 @[rust_fun
   "core::ops::arith::{core::ops::arith::Add<usize, &'0 usize, usize>}::add"]
 def Usize.Insts.CoreOpsArithAddShared0UsizeUsize.add
   : Std.Usize → Std.Usize → Result Std.Usize :=
-  fun x y => x + y
+  fun x y => ok (Usize.wrapping_add x y)
 
 /-- [core::ops::bit::{impl core::ops::bit::Shl<&'_0 u32, u64> for u64}::shl]:
     Source: '/rustc/library/core/src/internal_macros.rs', lines 38:12-38:68; this code is generated from a macro invocation at: '/rustc/library/core/src/ops/bit.rs', lines 518:0-518:69
     Name pattern: [core::ops::bit::{core::ops::bit::Shl<u64, &'0 u32, u64>}::shl]
-    Visibility: public -/
+    Visibility: public
+    `#[rustc_inherit_overflow_checks]` (ops/bit.rs): with `-Coverflow-checks=no` the primitive `<<`
+    takes its amount modulo 64, as `wrapping_shl` (num/uint_macros.rs) does. -/
 @[rust_fun "core::ops::bit::{core::ops::bit::Shl<u64, &'0 u32, u64>}::shl"]
 def U64.Insts.CoreOpsBitShlShared0U32U64.shl
   : Std.U64 → Std.U32 → Result Std.U64 :=
-  fun x n => x <<< n
+  fun x n => ok (U64.wrapping_shl x n)
 
 /-- [core::ops::range::{core::ops::range::Range<Idx>}::contains]:
     Source: '/rustc/library/core/src/ops/range.rs', lines 127:4-130:44
@@ -2988,16 +2994,15 @@ def Shared0A.Insts.CoreCmpOrd.cmp {A : Type _} (ord : core.cmp.Ord A) :
 
 namespace StdModel
 
-/-- Consume the iterator left to right, retaining the first minimum on ties.
-Each comparison receives the retained value before the next yielded value. -/
+/-- Reduce the remaining items using the supplied `Ord::min` method. -/
 def minLoop {I T : Type _} (it : core.iter.traits.iterator.Iterator I T)
     (ord : core.cmp.Ord T) (self : I) (best : T) : Result T := do
   let (item, self) ← it.next self
   match item with
   | none => ok best
   | some item =>
-    let order ← ord.cmp best item
-    minLoop it ord self (if order = .gt then item else best)
+    let best ← ord.min best item
+    minLoop it ord self best
 partial_fixpoint
 
 end StdModel
