@@ -130,3 +130,55 @@ private def tracedLess (n bad : U32) : core.ops.function.FnMut (List U32) U32 Bo
 private def tracedShift (bad : U32) : core.ops.function.FnMut (List U32) U32 U32 where
   call_mut := fun seen x => if x == bad then fail .panic else do let y ← x + 100#u32; ok (y, seen ++ [x])
   FnOnceInst := ⟨fun _ x => if x == bad then fail .panic else x + 100#u32⟩
+
+/-- `Borrow<K, K>` for a key borrowed as itself, as `HashMap::get(&k)` dispatches it. -/
+private def borrowSelf {K : Type} : core.borrow.Borrow K K := ⟨fun k => ok k⟩
+
+/-- The Rust key `Tagged(id, tag)` whose `PartialEq` (both `eq` and `ne`) and `Hash` read `id` only. -/
+private def eqById : core.cmp.Eq (U32 × U32) where
+  partialEqInst := { eq := fun a b => ok (a.1 == b.1), ne := fun a b => ok (a.1 != b.1) }
+
+/-- The Rust hasher `Rec`: `write` appends its bytes as one record, `finish` is the number of records. -/
+private def recHasher : core.hash.Hasher (List (List U8)) where
+  finish := fun s => if h : s.length < 2 ^ UScalarTy.U64.numBits then ok (U64.ofNatCore s.length h) else fail .integerOverflow
+  write := fun s bytes => ok (s ++ [bytes.val])
+
+/-- The Rust `Hash` of `TagA(x: u8)`: one write of `[x]`. -/
+private def tagA : core.hash.Hash U8 := ⟨fun h x s => h.write s (Slice.from [x] (by scalar_tac))⟩
+
+/-- The Rust `Hash` of `TagB(x: u8)`: one write of `[x, 170]`. -/
+private def tagB : core.hash.Hash U8 := ⟨fun h x s => h.write s (Slice.from [x, 170#u8] (by scalar_tac))⟩
+
+/-- An arithmetic overflow: the extraction's encoding of Rust's overflow-check panic. -/
+private def overflows (r : Result α) : Bool :=
+  match r.match with | .vis (.fail .integerOverflow) _ => true | _ => false
+
+/-- `u32`'s `Default`: zero. -/
+private def defaultU32 : core.default.Default U32 := ⟨ok 0#u32⟩
+
+/-- The Rust element `Probe(x: u32)`, whose `eq` and `ne` compare `x` and panic when either side is `bad`. -/
+private def eqFailingAt (bad : U32) : core.cmp.PartialEq U32 U32 where
+  eq := fun a b => if a == bad || b == bad then fail .panic else ok (a == b)
+  ne := fun a b => if a == bad || b == bad then fail .panic else ok (a != b)
+
+/-- The Rust element `Probe(x)`'s `PartialOrd`: `partial_cmp` compares `x` and panics when either side is
+`bad`; `lt`, `le`, `gt` and `ge` are the trait defaults over it, as in Rust. -/
+private def ordFailingAt (bad : U32) : core.cmp.PartialOrd U32 U32 where
+  partialEqInst := eqFailingAt bad
+  partial_cmp := fun a b =>
+    if a == bad || b == bad then fail .panic
+    else ok (some (if a.val < b.val then .lt else if a.val = b.val then .eq else .gt))
+
+/-- The Rust `impl From<u8> for Wrap`: `Wrap(x as u32 + 1000)`. -/
+private def fromWrap : core.convert.From U32 U8 := ⟨fun x => ok (U32.ofNatCore (x.val + 1000) (by scalar_tac))⟩
+
+/-- `x as usize + 1`, recording each operand in the callback's state; panics on the operand `bad`. -/
+private def tracedWiden (bad : U32) : core.ops.function.FnMut (List U32) U32 Usize where
+  call_mut := fun seen x =>
+    if x == bad then fail .panic
+    else if h : x.val + 1 < 2 ^ UScalarTy.Usize.numBits then ok (Usize.ofNatCore (x.val + 1) h, seen ++ [x])
+    else fail .integerOverflow
+  FnOnceInst := ⟨fun _ x =>
+    if x == bad then fail .panic
+    else if h : x.val + 1 < 2 ^ UScalarTy.Usize.numBits then ok (Usize.ofNatCore (x.val + 1) h)
+    else fail .integerOverflow⟩

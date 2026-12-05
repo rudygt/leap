@@ -1,4 +1,4 @@
-#![feature(fn_traits, try_reserve_kind)]
+#![feature(fn_traits, try_reserve_kind, hint_must_use)]
 #![allow(dead_code, unused_imports, deprecated)]
 // This example is compiled beside the stamped kernel source and its locked dependencies.
 include!("../src/modules.rs");
@@ -30,6 +30,14 @@ fn main() {
     big_uint_arithmetic();
     options();
     lazy_adapters();
+    hash_maps();
+    composite_hashes();
+    basics();
+    texts_and_vecs();
+    tuples_and_numbers();
+    iterators();
+    small_vecs();
+    remaining_items();
     texts();
     collections();
     adapters();
@@ -1535,4 +1543,852 @@ fn lazy_adapters() {
             guard("core.iter.traits.iterator.Iterator.chain.default", format!("returns ({build}) (fun _ => true)"));
         }
     }
+}
+
+/// A Lean `HashMap U32 U32 Unit Unit` with these entries, in this order.
+fn map32(entries: &[(u32, u32)]) -> String {
+    format!("(⟨⟨[{}], by decide⟩, by scalar_tac⟩ : std.collections.hash.map.HashMap U32 U32 Unit Unit)",
+        entries.iter().map(|(k, v)| format!("({k}#u32, {v}#u32)")).collect::<Vec<_>>().join(", "))
+}
+
+fn set32(keys: &[u32]) -> String {
+    format!("(⟨⟨⟨[{}], by decide⟩, by scalar_tac⟩⟩ : std.collections.hash.set.HashSet U32 Unit Unit)",
+        keys.iter().map(|k| format!("({k}#u32, ())")).collect::<Vec<_>>().join(", "))
+}
+
+/// The Lean test that map `m` holds exactly the Rust map's entries.
+fn same_entries(m: &str, rust: &HashMap<u32, u32, FxBuildHasher>) -> String {
+    let mut kv: Vec<_> = rust.iter().map(|(k, v)| (*k, *v)).collect();
+    kv.sort();
+    let each = kv.iter().map(|(k, v)| format!("{m}.contents.entries.lookup {k}#u32 == some {v}#u32")).collect::<Vec<_>>();
+    format!("{m}.contents.entries.length == {} && {}", kv.len(), if each.is_empty() { "true".into() } else { each.join(" && ") })
+}
+
+/// An equation over every hash and hasher-builder instance: the models never consult them.
+fn over_hashes(name: &str, k: &str, claim: String, unfold: &str) {
+    println!("{name}\texample (hash : core.hash.Hash {k}) (builder : core.hash.BuildHasher Unit Unit) : {claim} = true := by simp +decide [{name}, {unfold}KernelModel.FiniteMap.search, borrowSelf, eqById, returns, panics, bind_ok, List.lookup, show 4 ≤ Usize.max by scalar_tac, show 3 ≤ Usize.max by scalar_tac, show 2 < Usize.max by scalar_tac, show 3 < Usize.max by scalar_tac]");
+}
+
+fn hash_maps() {
+    let entries = [(2u32, 4u32), (7, 14), (11, 22)];
+    let m0: HashMap<u32, u32, FxBuildHasher> = entries.iter().copied().collect();
+    let lm = map32(&entries);
+    let empty: HashMap<u32, u32, FxBuildHasher> = HashMap::default();
+    for (m, l) in [(&m0, lm.clone()), (&empty, map32(&[]))] {
+        let name = "std.collections.hash.map.HashMap.len";
+        guard(name, format!("returns ({name} {l}) (· == {}#usize)", m.len()));
+        let name = "std.collections.hash.map.HashMap.is_empty";
+        guard(name, format!("returns ({name} {l}) (· == {})", m.is_empty()));
+    }
+    for k in [2u32, 7, 9] {
+        let name = "std.collections.hash.map.HashMap.get";
+        over_hashes(name, "U32", format!("returns ({name} core.cmp.EqU32 hash builder borrowSelf hash core.cmp.EqU32 {lm} {k}#u32) (· == {})",
+            opt32(m0.get(&k).copied())), "");
+        let name = "std.collections.hash.map.HashMap.contains_key";
+        over_hashes(name, "U32", format!("returns ({name} core.cmp.EqU32 hash builder borrowSelf hash core.cmp.EqU32 {lm} {k}#u32) (· == {})",
+            m0.contains_key(&k)), "");
+        let name = "std.collections.hash.map.HashMap.Insts.CoreOpsIndexIndexShared0QV.index";
+        let indexed = panicked(|| m0[&k]);
+        let call = format!("{name} core.cmp.EqU32 hash borrowSelf core.cmp.EqU32 hash builder {lm} {k}#u32");
+        match indexed {
+            Some(v) => over_hashes(name, "U32", format!("returns ({call}) (· == {v}#u32)"), "std.collections.hash.map.HashMap.get, "),
+            None => over_hashes(name, "U32", format!("panics ({call})"), "std.collections.hash.map.HashMap.get, "),
+        }
+        let mut removed = m0.clone();
+        let old = removed.remove(&k);
+        let name = "std.collections.hash.map.HashMap.remove";
+        over_hashes(name, "U32", format!("returns ({name} core.cmp.EqU32 hash builder borrowSelf hash core.cmp.EqU32 {lm} {k}#u32) (fun (old, m) => old == {} && {})",
+            opt32(old), same_entries("m", &removed)), "KernelModel.FiniteMap.erase, ");
+        let mut inserted = m0.clone();
+        let old = inserted.insert(k, 99);
+        let name = "std.collections.hash.map.HashMap.insert";
+        over_hashes(name, "U32", format!("returns ({name} core.cmp.EqU32 hash builder {lm} {k}#u32 99#u32) (fun (old, m) => old == {} && {})",
+            opt32(old), same_entries("m", &inserted)), "KernelModel.FiniteMap.put, KernelModel.FiniteMap.erase, KernelModel.withContents, ");
+        // Entry: or_insert's value; an occupied entry's value; a vacant entry's key and inserted value.
+        let mut copy = m0.clone();
+        let v = *copy.entry(k).or_insert(5);
+        let name = "std.collections.hash.map.Entry.or_insert";
+        over_hashes(name, "U32", format!("returns (do let (e, _) ← std.collections.hash.map.HashMap.entry core.cmp.EqU32 hash builder {lm} {k}#u32; {name} e 5#u32) (fun (v, _) => v == {v}#u32)"),
+            "std.collections.hash.map.HashMap.entry, ");
+        let mut copy = m0.clone();
+        match copy.entry(k) {
+            std::collections::hash_map::Entry::Occupied(o) => {
+                let name = "std.collections.hash.map.OccupiedEntry.get";
+                over_hashes(name, "U32", format!("returns (do let (e, _) ← std.collections.hash.map.HashMap.entry core.cmp.EqU32 hash builder {lm} {k}#u32; match e with | .Occupied o => {name} o | .Vacant _ => fail .panic) (· == {}#u32)", o.get()),
+                    "std.collections.hash.map.HashMap.entry, ");
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let key = *e.key();
+                let name = "std.collections.hash.map.VacantEntry.key";
+                over_hashes(name, "U32", format!("returns (do let (e, _) ← std.collections.hash.map.HashMap.entry core.cmp.EqU32 hash builder {lm} {k}#u32; match e with | .Vacant o => {name} o | .Occupied _ => fail .panic) (· == {key}#u32)"),
+                    "std.collections.hash.map.HashMap.entry, ");
+                let v = *e.insert(31);
+                let name = "std.collections.hash.map.VacantEntry.insert";
+                over_hashes(name, "U32", format!("returns (do let (e, _) ← std.collections.hash.map.HashMap.entry core.cmp.EqU32 hash builder {lm} {k}#u32; match e with | .Vacant o => {name} o 31#u32 | .Occupied _ => fail .panic) (fun (v, _) => v == {v}#u32)"),
+                    "std.collections.hash.map.HashMap.entry, ");
+            }
+        }
+    }
+    // insert keeps the stored key: `Tagged` keys equal by `id` alone.
+    #[derive(Clone, Copy, Debug, Eq)]
+    struct Tagged(u32, u32);
+    impl PartialEq for Tagged {
+        fn eq(&self, o: &Self) -> bool { self.0 == o.0 }
+    }
+    impl std::hash::Hash for Tagged {
+        fn hash<H: Hasher>(&self, h: &mut H) { self.0.hash(h) }
+    }
+    let tagged = [(Tagged(2, 0), 4u32), (Tagged(7, 0), 14), (Tagged(11, 0), 22)];
+    let lt = format!("(⟨⟨[{}], by decide⟩, by scalar_tac⟩ : std.collections.hash.map.HashMap (U32 × U32) U32 Unit Unit)",
+        tagged.iter().map(|(k, v)| format!("(({}#u32, {}#u32), {v}#u32)", k.0, k.1)).collect::<Vec<_>>().join(", "));
+    for k in [Tagged(7, 1), Tagged(9, 1)] {
+        let mut m: HashMap<Tagged, u32, FxBuildHasher> = tagged.iter().copied().collect();
+        let old = m.insert(k, 99);
+        let mut stored: Vec<_> = m.iter().map(|(k, v)| (k.0, k.1, *v)).collect();
+        stored.sort();
+        let name = "std.collections.hash.map.HashMap.insert";
+        let checks = stored.iter().map(|(i, t, v)| format!("m.contents.entries.lookup ({i}#u32, {t}#u32) == some {v}#u32")).collect::<Vec<_>>().join(" && ");
+        over_hashes(name, "(U32 × U32)", format!("returns ({name} eqById hash builder {lt} ({}#u32, {}#u32) 99#u32) (fun (old, m) => old == {} && m.contents.entries.length == {} && {checks})",
+            k.0, k.1, opt32(old), stored.len()), "KernelModel.FiniteMap.put, KernelModel.FiniteMap.erase, KernelModel.withContents, ");
+    }
+    // HashSet
+    let keys = [2u32, 7, 11];
+    let s0: HashSet<u32, FxBuildHasher> = keys.iter().copied().collect();
+    let ls = set32(&keys);
+    let name = "std.collections.hash.set.HashSet.len";
+    guard(name, format!("returns ({name} {ls}) (· == {}#usize)", s0.len()));
+    let name = "std.collections.hash.set.HashSet.Insts.CoreCloneClone.clone";
+    let cloned = s0.clone();
+    let mut ck: Vec<_> = cloned.iter().copied().collect();
+    ck.sort();
+    // The set clone runs the map clone model, which is noncomputable: prove the reply from its spec.
+    println!("{name}\texample : returns ({name} core.clone.CloneU32 cloneUnit cloneUnit {ls}) (fun s => s.map.contents.entries.length == {} && {}) = true := by obtain ⟨out, step, eq, _⟩ := Leap.Refinement.Models.hashMap_clone_spec core.clone.CloneU32 {{ clone := fun x => ok x, clone_from := fun _ source => ok source }} cloneUnit cloneUnit (fun _ => rfl) (fun _ => rfl) ({ls}).map; simp [{name}, step, returns, bind_ok]; simp +decide [eq, List.lookup]",
+        ck.len(), ck.iter().map(|k| format!("(s.map.contents.entries.lookup {k}#u32).isSome")).collect::<Vec<_>>().join(" && "));
+    for k in [2u32, 7, 9] {
+        let name = "std.collections.hash.set.HashSet.contains";
+        over_hashes(name, "U32", format!("returns ({name} core.cmp.EqU32 hash builder borrowSelf hash core.cmp.EqU32 {ls} {k}#u32) (· == {})", s0.contains(&k)), "");
+        let mut s = s0.clone();
+        let fresh = s.insert(k);
+        let mut sk: Vec<_> = s.iter().copied().collect();
+        sk.sort();
+        let name = "std.collections.hash.set.HashSet.insert";
+        over_hashes(name, "U32", format!("returns ({name} core.cmp.EqU32 hash builder {ls} {k}#u32) (fun (fresh, s) => fresh == {fresh} && s.map.contents.entries.length == {} && {})",
+            sk.len(), sk.iter().map(|k| format!("(s.map.contents.entries.lookup {k}#u32).isSome")).collect::<Vec<_>>().join(" && ")),
+            "std.collections.hash.map.HashMap.insert, KernelModel.FiniteMap.put, KernelModel.FiniteMap.erase, KernelModel.withContents, ");
+        let mut s = s0.clone();
+        let had = s.remove(&k);
+        let mut sk: Vec<_> = s.iter().copied().collect();
+        sk.sort();
+        let name = "std.collections.hash.set.HashSet.remove";
+        over_hashes(name, "U32", format!("returns ({name} core.cmp.EqU32 hash builder borrowSelf hash core.cmp.EqU32 {ls} {k}#u32) (fun (had, s) => had == {had} && s.map.contents.entries.length == {} && {})",
+            sk.len(), sk.iter().map(|k| format!("(s.map.contents.entries.lookup {k}#u32).isSome")).collect::<Vec<_>>().join(" && ")),
+            "std.collections.hash.map.HashMap.remove, KernelModel.FiniteMap.erase, ");
+    }
+}
+
+/// The recording hasher: each `write` is one record; `finish` is the number of records.
+#[derive(Default)]
+struct Rec(Vec<Vec<u8>>);
+impl Hasher for Rec {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.push(bytes.to_vec());
+    }
+    fn finish(&self) -> u64 {
+        self.0.len() as u64
+    }
+}
+#[derive(Clone, Copy)]
+struct TagA(u8);
+impl std::hash::Hash for TagA {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        h.write(&[self.0]);
+    }
+}
+#[derive(Clone, Copy)]
+struct TagB(u8);
+impl std::hash::Hash for TagB {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        h.write(&[self.0, 170]);
+    }
+}
+
+fn records(r: &Rec) -> String {
+    format!("([{}] : List (List U8))", r.0.iter().map(|w| bytes(w)).collect::<Vec<_>>().join(", "))
+}
+
+/// The composite `Hash::hash` delegations through the recording hasher, with component impls that differ, so a
+/// swapped, dropped or repeated component shows; the hasher state starts with one earlier record.
+fn composite_hashes() {
+    use std::hash::Hash;
+    let start = || { let mut r = Rec::default(); r.write(&[9]); r };
+    let lstart = "([[9#u8]] : List (List U8))";
+    for (a, b, c, d) in [(1u8, 2u8, 3u8, 4u8), (0, 255, 7, 7)] {
+        let mut r = start();
+        (TagA(a), TagB(b)).hash(&mut r);
+        let name = "Pair.Insts.CoreHashHash.hash";
+        guard(name, format!("returns ({name} tagA tagB recHasher ({a}#u8, {b}#u8) {lstart}) (· == {})", records(&r)));
+        let mut r = start();
+        (TagA(a), TagB(b), TagA(c)).hash(&mut r);
+        let name = "TupleTBC.Insts.CoreHashHash.hash";
+        guard(name, format!("returns ({name} tagA tagB tagA recHasher ({a}#u8, {b}#u8, {c}#u8) {lstart}) (· == {})", records(&r)));
+        let mut r = start();
+        (TagB(a), TagA(b), TagB(c), TagA(d)).hash(&mut r);
+        let name = "TupleTBCD.Insts.CoreHashHash.hash";
+        guard(name, format!("returns ({name} tagB tagA tagB tagA recHasher ({a}#u8, {b}#u8, {c}#u8, {d}#u8) {lstart}) (· == {})", records(&r)));
+        let mut r = start();
+        Box::new(TagB(a)).hash(&mut r);
+        let name = "Box.Insts.CoreHashHash.hash";
+        guard(name, format!("returns ({name} Unit tagB recHasher {a}#u8 {lstart}) (· == {})", records(&r)));
+        let mut r = start();
+        std::sync::Arc::new(TagB(a)).hash(&mut r);
+        let name = "alloc.sync.Arc.Insts.CoreHashHash.hash";
+        guard(name, format!("returns ({name} Unit tagB recHasher (alloc.sync.Arc.new {a}#u8) {lstart}) (· == {})", records(&r)));
+    }
+    let name = "rustc_hash.FxBuildHasher.Insts.CoreCloneClone.clone";
+    let FxBuildHasher = FxBuildHasher.clone();
+    guard(name, format!("returns ({name} ()) (· == ())"));
+}
+
+fn res32(r: Result<u32, u32>) -> String {
+    match r {
+        Ok(v) => format!("(core.result.Result.Ok {v}#u32 : core.result.Result U32 U32)"),
+        Err(e) => format!("(core.result.Result.Err {e}#u32 : core.result.Result U32 U32)"),
+    }
+}
+
+/// The Rust element whose `PartialEq` panics on the operand `bad`, mirrored by `eqFailingAt`.
+#[derive(Clone, Copy, Debug)]
+struct Probe(u32, u32);
+impl PartialEq for Probe {
+    fn eq(&self, o: &Self) -> bool {
+        if self.0 == self.1 || o.0 == o.1 { panic!("bad") }
+        self.0 == o.0
+    }
+}
+impl PartialOrd for Probe {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        if self.0 == self.1 || o.0 == o.1 { panic!("bad") }
+        self.0.partial_cmp(&o.0)
+    }
+}
+
+fn basics() {
+    // Result
+    for r in [Ok(3u32), Err(8u32)] {
+        let lr = res32(r);
+        let name = "core.result.Result.ok";
+        guard(name, format!("returns ({name} {lr}) (· == {})", opt32(r.ok())));
+        let name = "core.result.Result.err";
+        guard(name, format!("returns ({name} {lr}) (· == {})", opt32(r.err())));
+        let name = "core.result.Result.is_err";
+        guard(name, format!("returns ({name} {lr}) (· == {})", r.is_err()));
+        let name = "core.result.Result.as_ref";
+        let back = match r.as_ref() { Ok(v) => Ok(*v), Err(e) => Err(*e) };
+        guard(name, format!("returns ({name} {lr}) (fun r => match r, {} with | .Ok a, .Ok b => a == b | .Err a, .Err b => a == b | _, _ => false)", res32(back)));
+        for other in [Ok(5u32), Err(6u32)] {
+            let name = "core.result.Result.or";
+            let got = r.or(other);
+            guard(name, format!("returns ({name} {lr} {}) (fun r => match r, {} with | .Ok a, .Ok b => a == b | .Err a, .Err b => a == b | _, _ => false)", res32(other), res32(got)));
+        }
+        let mut called = false;
+        let got = r.is_ok_and(|x| { called = true; x > 2 });
+        with_callback("core.result.Result.is_ok_and", &format!("core.result.Result.is_ok_and CALLBACK {lr} ()"),
+            "(callOnce fun (x : U32) => ok (decide (x.val > 2)))", ("U32", "Bool"), called, &format!("· == {got}"));
+        let mut called = false;
+        let got = r.map(|x| { called = true; x + 1 });
+        with_callback("core.result.Result.map", &format!("core.result.Result.map CALLBACK {lr} ()"),
+            "(callOnce fun (x : U32) => x + 1#u32)", ("U32", "U32"), called,
+            &format!("fun r => match r, {} with | .Ok a, .Ok b => a == b | .Err a, .Err b => a == b | _, _ => false", res32(got)));
+    }
+    for b in [true, false] {
+        let name = "core.bool.Bool.then_some";
+        guard(name, format!("returns ({name} {b} 4#u32) (· == {})", opt32(b.then_some(4))));
+    }
+    let name = "core.borrow.Borrow.Blanket.borrow";
+    let x = 7u32;
+    let borrowed: &u32 = std::borrow::Borrow::<u32>::borrow(&x);
+    guard(name, format!("returns ({name} 7#u32) (· == {}#u32)", borrowed));
+    let name = "core.hint.must_use";
+    guard(name, format!("returns ({name} 5#u32) (· == {}#u32)", core::hint::must_use(5u32)));
+    // u64 << &u32 (overflow checks on, as the extraction assumes): a shift of 64 or more panics.
+    for (x, n) in [(1u64, 0u32), (1, 1), (3, 31), (1, 63), (5, 64), (1, 100), (u64::MAX, 4)] {
+        let name = "U64.Insts.CoreOpsBitShlShared0U32U64.shl";
+        match panicked(|| x << &n) {
+            Some(v) => guard(name, format!("returns ({name} {x}#u64 {n}#u32) (· == {v}#u64)")),
+            None => guard(name, format!("overflows ({name} {x}#u64 {n}#u32)")),
+        }
+    }
+    // mem::take with u32's Default; mem::drop
+    let mut slot = 9u32;
+    let taken = std::mem::take(&mut slot);
+    let name = "core.mem.take";
+    guard(name, format!("returns ({name} defaultU32 9#u32) (fun (old, now) => old == {taken}#u32 && now == {slot}#u32)"));
+    let name = "core.mem.drop";
+    std::mem::drop(4u32);
+    guard(name, format!("returns ({name} 4#u32) (· == ())"));
+    // slices
+    for xs in [&[][..], &[5u32][..], &[2, 9, 4][..]] {
+        let ls = format!("(Slice.from {} (by scalar_tac))", words(xs));
+        let name = "core.slice.Slice.first";
+        guard(name, format!("returns ({name} {ls}) (· == {})", opt32(xs.first().copied())));
+        let name = "core.slice.Slice.last";
+        guard(name, format!("returns ({name} {ls}) (· == {})", opt32(xs.last().copied())));
+    }
+    // starts_with over an element whose `eq` panics on one operand: the comparisons Rust makes, in order.
+    let hay = [3u32, 8, 1, 6];
+    for pre in [&[][..], &[3u32][..], &[3, 8][..], &[3, 9][..], &[3, 8, 1, 6, 2][..], &[4, 8][..]] {
+        for bad in [u32::MAX, 8, 1] {
+            let h: Vec<Probe> = hay.iter().map(|x| Probe(*x, bad)).collect();
+            let p: Vec<Probe> = pre.iter().map(|x| Probe(*x, bad)).collect();
+            let name = "core.slice.Slice.starts_with";
+            let call = format!("{name} (eqFailingAt {bad}#u32) (Slice.from {} (by scalar_tac)) (Slice.from {} (by scalar_tac))", words(&hay), words(pre));
+            match panicked(|| h.starts_with(&p)) {
+                Some(v) => guard(name, format!("returns ({call}) (· == {v})")),
+                None => guard(name, format!("panics ({call})")),
+            }
+        }
+    }
+}
+
+fn lstr(x: &str) -> String {
+    assert!(!x.contains('"') && !x.contains('\\'));
+    format!("(toStr \"{x}\")")
+}
+
+fn ostr(x: Option<&str>) -> String {
+    match x {
+        Some(v) => format!("(some {})", lstr(v)),
+        None => "(none : Option Str)".into(),
+    }
+}
+
+fn vec32(xs: &[u32]) -> String {
+    format!("(alloc.vec.Vec.from ({} : List U32) (by scalar_tac))", words(xs))
+}
+
+fn texts_and_vecs() {
+    // str: bytes, length, equality, order, and range indexing at every boundary, char boundaries included.
+    let texts = ["", "ab", "héllo", "z€y", "abc"];
+    for a in texts {
+        let la = lstr(a);
+        let name = "core.str.Str.as_bytes";
+        guard(name, format!("returns ({name} {la}) (fun b => b.val == {})", bytes(a.as_bytes())));
+        let name = "core.str.Str.len";
+        guard(name, format!("returns ({name} {la}) (· == {}#usize)", a.len()));
+        let name = "Str.Insts.AllocBorrowToOwnedString.to_owned";
+        guard(name, format!("returns ({name} {la}) (· == \"{}\")", a.to_owned()));
+        let name = "alloc.string.String.Insts.CoreConvertFromShared0Str.from";
+        guard(name, format!("returns ({name} {la}) (· == \"{}\")", String::from(a)));
+        let name = "alloc.sync.ArcStr.Insts.CoreConvertFromShared0Str.from";
+        let arc: std::sync::Arc<str> = std::sync::Arc::from(a);
+        guard(name, format!("returns ({name} {la}) (· == {})", lstr(&arc)));
+        let owned = a.to_string();
+        let lo = format!("\"{a}\"");
+        for (name, v) in [
+            ("alloc.string.String.as_str", owned.as_str()),
+            ("alloc.string.String.Insts.CoreOpsDerefDerefStr.deref", std::ops::Deref::deref(&owned)),
+            ("alloc.string.String.Insts.CoreBorrowBorrowStr.borrow", std::borrow::Borrow::<str>::borrow(&owned)),
+        ] {
+            guard(name, format!("returns ({name} {lo}) (· == {})", lstr(v)));
+        }
+        let name = "alloc.string.String.Insts.CoreCloneClone.clone";
+        guard(name, format!("returns ({name} {lo}) (· == \"{}\")", owned.clone()));
+        let name = "alloc.sync.ArcStr.Insts.CoreConvertFromString.from";
+        let arc: std::sync::Arc<str> = std::sync::Arc::from(owned.clone());
+        guard(name, format!("returns ({name} {lo}) (· == {})", lstr(&arc)));
+        let mut pushed = owned.clone();
+        pushed.push('é');
+        let name = "alloc.string.String.push";
+        guard(name, format!("returns ({name} {lo} 'é') (· == \"{pushed}\")"));
+        for b in texts {
+            let lb = lstr(b);
+            let name = "Str.Insts.CoreCmpPartialEqStr.eq";
+            guard(name, format!("returns ({name} {la} {lb}) (· == {})", a == b));
+            let name = "Str.Insts.CoreCmpPartialOrdStr.partial_cmp";
+            guard(name, format!("returns ({name} {la} {lb}) (· == some {})", ordering(a.partial_cmp(b).unwrap())));
+            let other = b.to_string();
+            let name = "alloc.string.String.Insts.CoreCmpPartialEqString.eq";
+            guard(name, format!("returns ({name} {lo} \"{b}\") (· == {})", owned == other));
+            let name = "alloc.string.String.Insts.CoreCmpPartialEqStr.eq";
+            guard(name, format!("returns ({name} {lo} {lb}) (· == {})", <String as PartialEq<str>>::eq(&owned, b)));
+            let name = "alloc.string.String.Insts.CoreCmpPartialEqShared0Str.eq";
+            guard(name, format!("returns ({name} {lo} {lb}) (· == {})", <String as PartialEq<&str>>::eq(&owned, &b)));
+            let name = "Shared0Str.Insts.CoreCmpPartialEqString.eq";
+            guard(name, format!("returns ({name} {lb} {lo}) (· == {})", <&str as PartialEq<String>>::eq(&b, &owned)));
+            let mut joined = owned.clone();
+            joined.push_str(b);
+            let name = "alloc.string.String.push_str";
+            guard(name, format!("returns ({name} {lo} {lb}) (· == \"{joined}\")"));
+        }
+        for start in 0..=a.len() + 1 {
+            let name = "core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexStrStr.get";
+            guard(name, format!("returns ({name} {{ start := {start}#usize }} {la}) (· == {})", ostr(a.get(start..))));
+            let name = "core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexStrStr.index";
+            match panicked(|| &a[start..]) {
+                Some(v) => guard(name, format!("returns ({name} {{ start := {start}#usize }} {la}) (· == {})", lstr(v))),
+                None => guard(name, format!("panics ({name} {{ start := {start}#usize }} {la})")),
+            }
+            let mut m = a.to_string();
+            let got = m.get_mut(start..).map(|x| x.to_string());
+            let name = "core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexStrStr.get_mut";
+            guard(name, format!("returns ({name} {{ start := {start}#usize }} {la}) (fun (v, _) => v == {})", ostr(got.as_deref())));
+            let name = "core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexStrStr.index_mut";
+            let mut m = a.to_string();
+            match panicked(move || m[start..].to_string()) {
+                Some(v) => guard(name, format!("returns ({name} {{ start := {start}#usize }} {la}) (fun (v, _) => v == {})", lstr(&v))),
+                None => guard(name, format!("panics ({name} {{ start := {start}#usize }} {la})")),
+            }
+            for end in 0..=a.len() + 1 {
+                let r = format!("{{ start := {start}#usize, «end» := {end}#usize }}");
+                let name = "core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr.get";
+                guard(name, format!("returns ({name} {r} {la}) (· == {})", ostr(a.get(start..end))));
+                let name = "core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr.index";
+                match panicked(|| &a[start..end]) {
+                    Some(v) => guard(name, format!("returns ({name} {r} {la}) (· == {})", lstr(v))),
+                    None => guard(name, format!("panics ({name} {r} {la})")),
+                }
+                let mut m = a.to_string();
+                let got = m.get_mut(start..end).map(|x| x.to_string());
+                let name = "core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr.get_mut";
+                guard(name, format!("returns ({name} {r} {la}) (fun (v, _) => v == {})", ostr(got.as_deref())));
+                let name = "core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr.index_mut";
+                let mut m = a.to_string();
+                match panicked(move || m[start..end].to_string()) {
+                    Some(v) => guard(name, format!("returns ({name} {r} {la}) (fun (v, _) => v == {})", lstr(&v))),
+                    None => guard(name, format!("panics ({name} {r} {la})")),
+                }
+            }
+        }
+    }
+    // Vec
+    for xs in [&[][..], &[4u32][..], &[2, 9, 4, 7][..]] {
+        let v = xs.to_vec();
+        let lv = vec32(xs);
+        let name = "alloc.vec.Vec.as_slice";
+        guard(name, format!("returns ({name} Unit {lv}) (fun s => s.val == {})", words(v.as_slice())));
+        let name = "alloc.vec.Vec.is_empty";
+        guard(name, format!("returns ({name} Unit {lv}) (· == {})", v.is_empty()));
+        let mut c = v.clone();
+        c.clear();
+        let name = "alloc.vec.Vec.clear";
+        guard(name, format!("returns ({name} Unit {lv}) (fun v => v.val == {})", words(&c)));
+        let mut m = v.clone();
+        let seen = m.as_mut_slice().to_vec();
+        if let Some(x) = m.as_mut_slice().first_mut() { *x = 99; }
+        let name = "alloc.vec.Vec.as_mut_slice";
+        let written = format!("(Slice.from {} (by scalar_tac))", words(&{ let mut w = seen.clone(); if let Some(x) = w.first_mut() { *x = 99; } w }));
+        guard(name, format!("returns ({name} Unit {lv}) (fun (s, back) => s.val == {} && (back {written}).val == {})", words(&seen), words(&m)));
+        for n in 0..=xs.len() + 1 {
+            let mut t = v.clone();
+            t.truncate(n);
+            let name = "alloc.vec.Vec.truncate";
+            guard(name, format!("returns ({name} Unit {lv} {n}#usize) (fun v => v.val == {})", words(&t)));
+            let name = "alloc.vec.Vec.split_off";
+            let mut head = v.clone();
+            match panicked(move || { let tail = head.split_off(n); (tail, head) }) {
+                Some((tail, head)) => guard(name, format!("returns ({name} cloneUnit {lv} {n}#usize) (fun (tail, head) => tail.val == {} && head.val == {})", words(&tail), words(&head))),
+                None => guard(name, format!("panics ({name} cloneUnit {lv} {n}#usize)")),
+            }
+        }
+        for ys in [&[][..], &[5u32, 6][..]] {
+            let mut a = v.clone();
+            let mut b = ys.to_vec();
+            a.append(&mut b);
+            let name = "alloc.vec.Vec.append";
+            guard(name, format!("returns ({name} Unit {lv} {}) (fun (a, b) => a.val == {} && b.val == {})", vec32(ys), words(&a), words(&b)));
+        }
+        // extend from a source that is not fused: Rust stops at the first `None`.
+        for script in [&[][..], &[Some(1u32), Some(2)][..], &[Some(1), None, Some(3)][..]] {
+            let mut e = v.clone();
+            e.extend(Script(script.iter().copied().collect()));
+            let name = "alloc.vec.Vec.Insts.CoreIterTraitsCollectExtend.extend";
+            guard(name, format!("returns ({name} Unit scriptInto {lv} {}) (fun v => v.val == {})", opts32(script), words(&e)));
+        }
+    }
+    // Vec != slice, through an element whose eq panics on one operand.
+    let base = [3u32, 8, 1];
+    for other in [&[3u32, 8, 1][..], &[3, 8][..], &[3, 9, 1][..], &[4, 8, 1][..]] {
+        for bad in [u32::MAX, 8, 1] {
+            let v: Vec<Probe> = base.iter().map(|x| Probe(*x, bad)).collect();
+            let o: Vec<Probe> = other.iter().map(|x| Probe(*x, bad)).collect();
+            let name = "alloc.vec.Vec.Insts.CoreCmpPartialEqShared0Slice.ne";
+            let call = format!("{name} Unit (eqFailingAt {bad}#u32) {} (Slice.from {} (by scalar_tac))", vec32(&base), words(other));
+            match panicked(|| <Vec<Probe> as PartialEq<&[Probe]>>::ne(&v, &o.as_slice())) {
+                Some(r) => guard(name, format!("returns ({call}) (· == {r})")),
+                None => guard(name, format!("panics ({call})")),
+            }
+        }
+    }
+}
+
+fn bound32(b: std::ops::Bound<&u32>) -> &'static str {
+    match b {
+        std::ops::Bound::Included(_) => "Included",
+        std::ops::Bound::Excluded(_) => "Excluded",
+        std::ops::Bound::Unbounded => "Unbounded",
+    }
+}
+
+fn tuples_and_numbers() {
+    let p = |x: u32, bad: u32| Probe(x, bad);
+    // Pairs, triples, quadruples and quintuples through components that panic on one operand: the component
+    // comparisons Rust makes, in order, and their short-circuits.
+    let vals = [[1u32, 2, 3, 4, 5], [1, 2, 3, 4, 6], [1, 9, 3, 4, 5], [7, 2, 3, 4, 5]];
+    for a in vals {
+        for b in vals {
+            for bad in [u32::MAX, 1, 2, 3, 9] {
+                let q = |v: [u32; 5]| v.map(|x| p(x, bad));
+                let (x, y) = (q(a), q(b));
+                let eqs = |n: usize| (0..n).map(|_| format!("(eqFailingAt {bad}#u32)")).collect::<Vec<_>>().join(" ");
+                let ords = |n: usize| (0..n).map(|_| format!("(ordFailingAt {bad}#u32)")).collect::<Vec<_>>().join(" ");
+                let tup = |v: [u32; 5], n: usize| format!("({})", v[..n].iter().map(|x| format!("{x}#u32")).collect::<Vec<_>>().join(", "));
+                let mut emit = |name: &str, insts: String, n: usize, r: Option<bool>| {
+                    let call = format!("{name} {insts} {} {}", tup(a, n), tup(b, n));
+                    match r {
+                        Some(v) => guard(name, format!("returns ({call}) (· == {v})")),
+                        None => guard(name, format!("panics ({call})")),
+                    }
+                };
+                emit("Pair.Insts.CoreCmpPartialEqPair.eq", eqs(2), 2, panicked(|| (x[0], x[1]) == (y[0], y[1])));
+                emit("Pair.Insts.CoreCmpPartialEqPair.ne", eqs(2), 2, panicked(|| (x[0], x[1]) != (y[0], y[1])));
+                emit("Pair.Insts.CoreCmpPartialOrdPair.gt", ords(2), 2, panicked(|| (x[0], x[1]) > (y[0], y[1])));
+                emit("TupleVUT.Insts.CoreCmpPartialEqTupleVUT.eq", eqs(3), 3, panicked(|| (x[0], x[1], x[2]) == (y[0], y[1], y[2])));
+                emit("TupleVUT.Insts.CoreCmpPartialEqTupleVUT.ne", eqs(3), 3, panicked(|| (x[0], x[1], x[2]) != (y[0], y[1], y[2])));
+                emit("TupleWVUT.Insts.CoreCmpPartialEqTupleWVUT.eq", eqs(4), 4, panicked(|| (x[0], x[1], x[2], x[3]) == (y[0], y[1], y[2], y[3])));
+                emit("TupleWVUT.Insts.CoreCmpPartialEqTupleWVUT.ne", eqs(4), 4, panicked(|| (x[0], x[1], x[2], x[3]) != (y[0], y[1], y[2], y[3])));
+                emit("TupleXWVUT.Insts.CoreCmpPartialEqTupleXWVUT.ne", eqs(5), 5, panicked(|| (x[0], x[1], x[2], x[3], x[4]) != (y[0], y[1], y[2], y[3], y[4])));
+            }
+        }
+    }
+    // Ord for references delegates to the referent's.
+    for (a, b) in [(1u32, 2u32), (2, 2), (3, 2)] {
+        let name = "Shared0A.Insts.CoreCmpOrd.cmp";
+        guard(name, format!("returns ({name} core.cmp.OrdU32 {a}#u32 {b}#u32) (· == {})", ordering(Ord::cmp(&&a, &&b))));
+    }
+    // Range bounds
+    let r = 2u32..5;
+    let name = "core.ops.range.Range.Insts.CoreOpsRangeRangeBounds.start_bound";
+    let sb = std::ops::RangeBounds::start_bound(&r);
+    guard(name, format!("returns ({name} {{ start := 2#u32, «end» := 5#u32 }}) (fun b => match b with | .{} v => v == 2#u32 | _ => false)", bound32(sb)));
+    let name = "core.ops.range.Range.Insts.CoreOpsRangeRangeBounds.end_bound";
+    let eb = std::ops::RangeBounds::end_bound(&r);
+    guard(name, format!("returns ({name} {{ start := 2#u32, «end» := 5#u32 }}) (fun b => match b with | .{} v => v == 5#u32 | _ => false)", bound32(eb)));
+    let rf = 2u32..;
+    let name = "core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds.start_bound";
+    guard(name, format!("returns ({name} {{ start := 2#u32 }}) (fun b => match b with | .{} v => v == 2#u32 | _ => false)", bound32(std::ops::RangeBounds::start_bound(&rf))));
+    let name = "core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds.end_bound";
+    guard(name, format!("returns ({name} {{ start := 2#u32 }}) (fun | .{} => true | _ => false)", bound32(std::ops::RangeBounds::end_bound(&rf))));
+    let full = ..;
+    let name = "core.ops.range.RangeFull.Insts.CoreOpsRangeRangeBounds.start_bound";
+    guard(name, format!("returns ({name} U32 ()) (fun | .{} => true | _ => false)", bound32(<std::ops::RangeFull as std::ops::RangeBounds<u32>>::start_bound(&full))));
+    let name = "core.ops.range.RangeFull.Insts.CoreOpsRangeRangeBounds.end_bound";
+    guard(name, format!("returns ({name} U32 ()) (fun | .{} => true | _ => false)", bound32(<std::ops::RangeFull as std::ops::RangeBounds<u32>>::end_bound(&full))));
+    // NonZero<usize>
+    for n in [1usize, 7, 1 << 31] {
+        let nz = std::num::NonZeroUsize::new(n).unwrap();
+        let name = "core.num.nonzero.NonZero.get";
+        guard(name, format!("returns ({name} Usize.Insts.CoreNumNonzeroZeroablePrimitiveNonZeroUsizeInner (.mkUsize ⟨{n}#usize, by decide⟩)) (· == {}#usize)", nz.get()));
+        let name = "core.num.niche_types.NonZeroUsizeInner.Insts.CoreCloneClone.clone";
+        guard(name, format!("returns ({name} ⟨{n}#usize, by decide⟩) (·.val == {}#usize)", nz.clone().get()));
+    }
+    // usize + &usize and &usize + &usize with overflow; u64 -> usize; &u64 & u64
+    for (a, b) in [(0usize, 0usize), (3, 4), (usize::MAX, 0), (usize::MAX, 1), (usize::MAX / 2 + 1, usize::MAX / 2 + 1)] {
+        let name = "Usize.Insts.CoreOpsArithAddShared0UsizeUsize.add";
+        match panicked(|| a + &b) {
+            Some(v) => guard(name, format!("returns ({name} {} {}) (· == {})", usz(a), usz(b), usz(v))),
+            None => guard(name, format!("overflows ({name} {} {})", usz(a), usz(b))),
+        }
+        let name = "Shared1Usize.Insts.CoreOpsArithAddShared0UsizeUsize.add";
+        match panicked(|| &a + &b) {
+            Some(v) => guard(name, format!("returns ({name} {} {}) (· == {})", usz(a), usz(b), usz(v))),
+            None => guard(name, format!("overflows ({name} {} {})", usz(a), usz(b))),
+        }
+    }
+    for x in [0u64, 5, u64::MAX] {
+        let name = "Usize.Insts.CoreConvertTryFromU64TryFromIntError.try_from";
+        let got = <usize as TryFrom<u64>>::try_from(x);
+        let test = match got {
+            Ok(v) => format!("fun r => match r with | .Ok v => v == {} | .Err _ => false", usz(v)),
+            Err(_) => "fun r => match r with | .Err _ => true | .Ok _ => false".into(),
+        };
+        guard(name, format!("returns ({name} {x}#u64) ({test})"));
+        for y in [0u64, 0xff00, u64::MAX] {
+            let name = "Shared0U64.Insts.CoreOpsBitBitAndU64U64.bitand";
+            guard(name, format!("returns ({name} {x}#u64 {y}#u64) (· == {}#u64)", &x & y));
+        }
+    }
+    // AsRef::as_ref of Arc and Into::into, each as the function item's FnOnce instance.
+    fn call_once<A, R, F: FnOnce(A) -> R>(f: F, a: A) -> R {
+        f(a)
+    }
+    let arc = std::sync::Arc::new(42u32);
+    let name = "alloc.sync.AsRefArcT.as_ref.Insts.CoreOpsFunctionFnOnceTupleShared0ArcShared0T.call_once";
+    guard(name, format!("returns ({name} Unit () (alloc.sync.Arc.new 42#u32)) (· == {}#u32)",
+        call_once(<std::sync::Arc<u32> as AsRef<u32>>::as_ref, &arc)));
+    struct Wrap(u32);
+    impl From<u8> for Wrap {
+        fn from(x: u8) -> Wrap { Wrap(x as u32 + 1000) }
+    }
+    for x in [0u8, 7, 255] {
+        let name = "core.convert.Into.into.Insts.CoreOpsFunctionFnOnceTupleTU.call_once";
+        let w: Wrap = call_once(<u8 as Into<Wrap>>::into, x);
+        guard(name, format!("returns ({name} fromWrap () {x}#u8) (· == {}#u32)", w.0));
+    }
+    // &[T] != [U; N] through the failing element
+    let base = [3u32, 8, 1];
+    for other in [[3u32, 8, 1], [3, 9, 1], [4, 8, 1]] {
+        for bad in [u32::MAX, 8, 1] {
+            let s: Vec<Probe> = base.iter().map(|x| Probe(*x, bad)).collect();
+            let o: [Probe; 3] = other.map(|x| Probe(x, bad));
+            let name = "Shared0Slice.Insts.CoreCmpPartialEqArray.ne";
+            let call = format!("{name} (eqFailingAt {bad}#u32) (Slice.from {} (by scalar_tac)) (Array.from {} (by decide) : Array U32 3#usize)", words(&base), words(&other));
+            match panicked(|| <&[Probe] as PartialEq<[Probe; 3]>>::ne(&s.as_slice(), &o)) {
+                Some(r) => guard(name, format!("returns ({call}) (· == {r})")),
+                None => guard(name, format!("panics ({call})")),
+            }
+        }
+    }
+}
+
+/// A `usize` literal; values of 2^32 and above are given at the pinned 64-bit width, as the gate does.
+fn usz(n: usize) -> String {
+    if n < 1 << 32 { format!("{n}#usize") } else { format!("(UScalar.mk (BitVec.ofNat _ {n}) : Usize)") }
+}
+
+fn iterators() {
+    let lists: [&[u32]; 4] = [&[], &[1, 2], &[1, 6, 2, 9], &[7, 8]];
+    for xs in lists {
+        let ls = format!("(Slice.from ({} : List U32) (by scalar_tac))", words(xs));
+        for (n, bad) in [(5u32, u32::MAX), (5, 6), (8, 2)] {
+            let name = "core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.any";
+            let mut it = xs.iter();
+            let r = panicked(|| { let v = it.any(|x| { if *x == bad { panic!() } *x < n }); (v, it.as_slice().to_vec()) });
+            let call = format!("do let it ← core.slice.Slice.iter {ls}; {name} (tracedLess {n}#u32 {bad}#u32) it []");
+            match r {
+                Some((v, rest)) => guard(name, format!("returns ({call}) (fun (v, it) => v == {v} && it.slice.val.drop it.i == {})", words(&rest))),
+                None => guard(name, format!("panics ({call})")),
+            }
+            let mut it = xs.iter();
+            let r = panicked(|| { let v = it.all(|x| { if *x == bad { panic!() } *x < n }); (v, it.as_slice().to_vec()) });
+            let name = "core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.all";
+            let call = format!("do let it ← core.slice.Slice.iter {ls}; {name} (tracedLess {n}#u32 {bad}#u32) it []");
+            match r {
+                Some((v, rest)) => guard(name, format!("returns ({call}) (fun (v, it) => v == {v} && it.slice.val.drop it.i == {})", words(&rest))),
+                None => guard(name, format!("panics ({call})")),
+            }
+            let mut it = xs.iter();
+            let r = panicked(|| { let v = it.find(|x| { if **x == bad { panic!() } **x < n }).copied(); (v, it.as_slice().to_vec()) });
+            let name = "core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.find";
+            let call = format!("do let it ← core.slice.Slice.iter {ls}; {name} (tracedLess {n}#u32 {bad}#u32) it []");
+            match r {
+                Some((v, rest)) => guard(name, format!("returns ({call}) (fun (v, it) => v == {} && it.slice.val.drop it.i == {})", opt32(v), words(&rest))),
+                None => guard(name, format!("panics ({call})")),
+            }
+            let mut it = xs.iter();
+            let r = panicked(|| { let v = it.position(|x| { if *x == bad { panic!() } *x < n }); (v, it.as_slice().to_vec()) });
+            let name = "core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.position";
+            let call = format!("do let it ← core.slice.Slice.iter {ls}; {name} (tracedLess {n}#u32 {bad}#u32) it []");
+            match r {
+                Some((v, rest)) => guard(name, format!("returns ({call}) (fun (v, it) => v == {} && it.slice.val.drop it.i == {})",
+                    option(v, |p| format!("{p}#usize")).replace("none", "(none : Option Usize)"), words(&rest))),
+                None => guard(name, format!("panics ({call})")),
+            }
+        }
+        // &Vec and &mut Vec into_iter
+        let v = xs.to_vec();
+        let name = "SharedAVec.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter";
+        let it = (&v).into_iter();
+        guard(name, format!("returns ({name} Unit {}) (fun it => it.slice.val.drop it.i == {})", vec32(xs), words(it.as_slice())));
+        let name = "MutAVec.Insts.CoreIterTraitsCollectIntoIteratorMutATIterMut.into_iter";
+        // The borrow's write-back, with nothing written through it, gives back the vector.
+        let mut w = v.clone();
+        let _ = (&mut w).into_iter();
+        guard(name, format!("returns (do let (it, back) ← {name} Unit {}; ok (back it)) (fun v => v.val == {})", vec32(xs), words(&w)));
+    }
+    // arrays: into_iter, then all and next
+    for a in [[1u32, 2, 3], [4, 9, 1]] {
+        let la = format!("(Array.from {} (by decide) : Array U32 3#usize)", words(&a));
+        let name = "Array.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter";
+        let it = a.into_iter();
+        guard(name, format!("returns ({name} {la}) (fun it => it.remaining == {})", words(it.as_slice())));
+        for (n, bad) in [(5u32, u32::MAX), (5, 9), (2, 3)] {
+            let mut it = a.into_iter();
+            let r = panicked(|| { let v = it.all(|x| { if x == bad { panic!() } x < n }); (v, it.as_slice().to_vec()) });
+            let name = "core.array.iter.IntoIter.Insts.CoreIterTraitsIteratorIterator.all";
+            let call = format!("do let it ← Array.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter {la}; {name} (tracedLess {n}#u32 {bad}#u32) it []");
+            match r {
+                Some((v, rest)) => guard(name, format!("returns ({call}) (fun (v, it) => v == {v} && it.remaining == {})", words(&rest))),
+                None => guard(name, format!("panics ({call})")),
+            }
+        }
+        let mut it = a.into_iter();
+        let got: Vec<Option<u32>> = (0..5).map(|_| it.next()).collect();
+        let name = "core.array.iter.IntoIter.Insts.CoreIterTraitsIteratorIterator.next";
+        guard(name, format!("returns (do let it ← Array.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter {la}; pull ({name}) 5 it) (fun (xs, _) => xs == {})", opts32(&got)));
+    }
+    // Drain
+    for (lo, hi) in [(0usize, 0usize), (1, 3), (0, 4)] {
+        let mut v = vec![5u32, 6, 7, 8];
+        let mut d = v.drain(lo..hi);
+        let got: Vec<Option<u32>> = (0..6).map(|_| d.next()).collect();
+        let drained: Vec<u32> = vec![5u32, 6, 7, 8][lo..hi].to_vec();
+        let name = "alloc.vec.drain.Drain.Insts.CoreIterTraitsIteratorIterator.next";
+        guard(name, format!("returns (pull ({name} (A := Unit)) 6 ⟨{}⟩) (fun (xs, _) => xs == {})", words(&drained), opts32(&got)));
+    }
+    // Chars::next_back over multibyte text
+    for t in ["", "ab", "héllo", "z€y"] {
+        let mut c = t.chars();
+        let got: Vec<String> = (0..t.chars().count() + 2).map(|_| match c.next_back() { Some(ch) => format!("some '{ch}'"), None => "none".into() }).collect();
+        let name = "core.str.iter.Chars.Insts.CoreIterTraitsDouble_endedDoubleEndedIteratorChar.next_back";
+        guard(name, format!("returns (do let c ← core.str.Str.chars {}; pull {name} {} c) (fun (xs, _) => xs == ([{}] : List (Option Char)))", lstr(t), got.len(), got.join(", ")));
+    }
+    // Adapter methods, credited through consumption: Map::sum/chain/filter, Chain::chain/map, Filter::count,
+    // TakeWhile::map, over scripted sources (not fused) with callbacks failing at a position.
+    let scripts: [&[Option<u32>]; 3] = [&[], &[Some(1), Some(2), Some(3)], &[Some(1), None, Some(3), Some(9)]];
+    let q = |xs: &[Option<u32>]| Script(xs.iter().copied().collect());
+    for script in scripts {
+        let src = opts32(script);
+        for bad in [u32::MAX, 3] {
+            // Map::sum
+            let r = panicked(|| q(script).map(|x| { if x == bad { panic!() } x as usize + 1 }).sum::<usize>());
+            let name = "core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.sum";
+            let call = format!("{name} scripted (tracedWiden {bad}#u32) Usize.Insts.CoreIterTraitsAccumSumUsize ⟨{src}, []⟩");
+            match r {
+                Some(v) => guard(name, format!("returns ({call}) (· == {v}#usize)")),
+                None => guard(name, format!("panics ({call})")),
+            }
+            // Filter::count
+            let seen = std::cell::RefCell::new(Vec::new());
+            let r = panicked(|| q(script).filter(|x| { if *x == bad { panic!() } seen.borrow_mut().push(*x); *x < 5 }).count());
+            let name = "core.iter.adapters.filter.Filter.Insts.CoreIterTraitsIteratorIterator.count";
+            let call = format!("{name} scripted (tracedLess 5#u32 {bad}#u32) ⟨{src}, []⟩");
+            match r {
+                Some(v) => guard(name, format!("returns ({call}) (· == {v}#usize)")),
+                None => guard(name, format!("panics ({call})")),
+            }
+            // TakeWhile::map, consumed
+            let (got, _, died) = pull_rust(q(script).take_while(|x| { if *x == bad { panic!() } *x < 5 }).map(|x| x + 100), 6, Vec::new);
+            let name = "core.iter.adapters.take_while.TakeWhile.Insts.CoreIterTraitsIteratorIterator.map";
+            let build = format!("do let tw ← core.iter.traits.iterator.Iterator.take_while.default scripted (tracedLess 5#u32 {bad}#u32) {src} []; {name} scripted (tracedLess 5#u32 {bad}#u32) (tracedShift {bad}#u32) tw []");
+            let next = format!("core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.next (core.iter.adapters.take_while.TakeWhile.Insts.CoreIterTraitsIteratorIterator scripted (tracedLess 5#u32 {bad}#u32)) (tracedShift {bad}#u32)");
+            guard(name, format!("returns (do let it ← ({build}); pull ({next}) {} it) (fun (xs, _) => xs == {})", got.len(), opts32(&got)));
+            if died { guard(name, format!("panics (do let it ← ({build}); pull ({next}) {} it)", got.len() + 1)); }
+            for second in scripts {
+                let k = script.len() + second.len() + 2;
+                // Map::chain, consumed
+                let (got, _, died) = pull_rust(q(script).map(|x| { if x == bad { panic!() } x + 100 }).chain(q(second)), k, Vec::new);
+                let name = "core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.chain";
+                let mapsh = format!("(core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator scripted (tracedShift {bad}#u32))");
+                let build = format!("{name} scripted (tracedShift {bad}#u32) scriptInto ⟨{src}, []⟩ {}", opts32(second));
+                let next = format!("core.iter.adapters.chain.Chain.Insts.CoreIterTraitsIteratorIterator.next {mapsh} scripted");
+                guard(name, format!("returns (do let it ← {build}; pull ({next}) {} it) (fun (xs, _) => xs == {})", got.len(), opts32(&got)));
+                if died { guard(name, format!("panics (do let it ← {build}; pull ({next}) {} it)", got.len() + 1)); }
+                // Chain::chain, consumed
+                let (got, _, _) = pull_rust(q(script).chain(q(second)).chain(q(script)), k + script.len(), Vec::new);
+                let name = "core.iter.adapters.chain.Chain.Insts.CoreIterTraitsIteratorIterator.chain";
+                let chain1 = "(core.iter.adapters.chain.Chain.Insts.CoreIterTraitsIteratorIterator scripted scripted)";
+                let build = format!("do let c ← core.iter.traits.iterator.Iterator.chain.default scripted scriptInto {src} {}; {name} scripted scripted scriptInto c {src}", opts32(second));
+                let next = format!("core.iter.adapters.chain.Chain.Insts.CoreIterTraitsIteratorIterator.next {chain1} scripted");
+                guard(name, format!("returns (do let it ← ({build}); pull ({next}) {} it) (fun (xs, _) => xs == {})", got.len(), opts32(&got)));
+                // Chain::map, consumed
+                let (got, _, died) = pull_rust(q(script).chain(q(second)).map(|x| { if x == bad { panic!() } x + 100 }), k, Vec::new);
+                let name = "core.iter.adapters.chain.Chain.Insts.CoreIterTraitsIteratorIterator.map";
+                let build = format!("do let c ← core.iter.traits.iterator.Iterator.chain.default scripted scriptInto {src} {}; {name} scripted scripted (tracedShift {bad}#u32) c []", opts32(second));
+                let next = format!("core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.next {chain1} (tracedShift {bad}#u32)");
+                guard(name, format!("returns (do let it ← ({build}); pull ({next}) {} it) (fun (xs, _) => xs == {})", got.len(), opts32(&got)));
+                if died { guard(name, format!("panics (do let it ← ({build}); pull ({next}) {} it)", got.len() + 1)); }
+            }
+            // Map::filter, consumed
+            let (got, _, died) = pull_rust(q(script).map(|x| { if x == bad { panic!() } x + 100 }).filter(|y| *y < 105), 6, Vec::new);
+            let name = "core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.filter";
+            let mapsh = format!("(core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator scripted (tracedShift {bad}#u32))");
+            let build = format!("{name} scripted (tracedShift {bad}#u32) (tracedLess 105#u32 {}#u32) ⟨{src}, []⟩ []", u32::MAX);
+            let next = format!("core.iter.adapters.filter.Filter.Insts.CoreIterTraitsIteratorIterator.next {mapsh} (tracedLess 105#u32 {}#u32)", u32::MAX);
+            guard(name, format!("returns (do let it ← {build}; pull ({next}) {} it) (fun (xs, _) => xs == {})", got.len(), opts32(&got)));
+            if died { guard(name, format!("panics (do let it ← {build}; pull ({next}) {} it)", got.len() + 1)); }
+        }
+    }
+}
+
+fn sv32(xs: &[u32]) -> String {
+    format!("(⟨{}⟩ : smallvec.SmallVec (Array U32 4#usize) U32)", vec32(xs))
+}
+
+/// SmallVec<[u32; 4]> (smallvec 1.16.4, locked), inline and spilled.
+fn small_vecs() {
+    for xs in [&[][..], &[3u32][..], &[1, 2, 3, 4][..], &[1, 2, 3, 4, 5, 6][..]] {
+        let v: SmallVec<[u32; 4]> = SmallVec::from_slice(xs);
+        let lv = sv32(xs);
+        let name = "smallvec.SmallVec.from_slice";
+        guard(name, format!("returns ({name} smallArray core.marker.CopyU32 (Slice.from ({} : List U32) (by scalar_tac))) (fun v => v.data.val == {})", words(xs), words(&v)));
+        let name = "smallvec.SmallVec.len";
+        guard(name, format!("returns ({name} smallArray {lv}) (· == {}#usize)", v.len()));
+        let name = "smallvec.SmallVec.is_empty";
+        guard(name, format!("returns ({name} smallArray {lv}) (· == {})", v.is_empty()));
+        let name = "smallvec.SmallVec.Insts.CoreOpsDerefDerefSlice.deref";
+        guard(name, format!("returns ({name} smallArray {lv}) (fun s => s.val == {})", words(std::ops::Deref::deref(&v))));
+        let mut pushed = v.clone();
+        pushed.push(77);
+        let name = "smallvec.SmallVec.push";
+        guard(name, format!("returns ({name} smallArray {lv} 77#u32) (fun v => v.data.val == {})", words(&pushed)));
+        for ys in [&[][..], &[8u32, 9][..], &[1, 1, 1, 1, 1][..]] {
+            let mut e = v.clone();
+            e.extend_from_slice(ys);
+            let name = "smallvec.SmallVec.extend_from_slice";
+            guard(name, format!("returns ({name} smallArray core.marker.CopyU32 {lv} (Slice.from ({} : List U32) (by scalar_tac))) (fun v => v.data.val == {})", words(ys), words(&e)));
+        }
+        let name = "smallvec.SmallVec.Insts.CoreIterTraitsCollectIntoIteratorClause0_ItemIntoIter.into_iter";
+        let it = v.clone().into_iter();
+        guard(name, format!("returns ({name} smallArray {lv}) (fun it => it.remaining == {})", words(it.as_slice())));
+        let name = "SharedASmallVec.Insts.CoreIterTraitsCollectIntoIteratorSharedAClause0_ItemIter.into_iter";
+        let it = (&v).into_iter();
+        guard(name, format!("returns ({name} smallArray {lv}) (fun it => it.slice.val.drop it.i == {})", words(it.as_slice())));
+    }
+}
+
+fn remaining_items() {
+    // Box<T>: Borrow<T>
+    let b = Box::new(7u32);
+    let name = "Box.Insts.CoreBorrowBorrow.borrow";
+    guard(name, format!("returns ({name} Unit 7#u32) (· == {}#u32)", *std::borrow::Borrow::<u32>::borrow(&b)));
+    // str: Index through SliceIndex<str> for Range and RangeFrom, at every boundary.
+    for a in ["", "héllo", "z€y"] {
+        let la = sbytes(a);
+        for start in 0..=a.len() + 1 {
+            let name = "Str.Insts.CoreOpsIndexIndex.index";
+            let call = format!("{name} core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexStrStr {la} {{ start := {start}#usize }}");
+            match panicked(|| <str as std::ops::Index<std::ops::RangeFrom<usize>>>::index(a, start..)) {
+                Some(v) => decided(name, format!("returns ({call}) (· == {})", sbytes(v))),
+                None => decided(name, format!("panics ({call})")),
+            }
+            for end in 0..=a.len() + 1 {
+                let call = format!("{name} core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr {la} {{ start := {start}#usize, «end» := {end}#usize }}");
+                match panicked(|| <str as std::ops::Index<std::ops::Range<usize>>>::index(a, start..end)) {
+                    Some(v) => decided(name, format!("returns ({call}) (· == {})", sbytes(v))),
+                    None => decided(name, format!("panics ({call})")),
+                }
+            }
+        }
+    }
+    // Arc::make_mut: the value it lends, and the Arc after writing through it, shared or not.
+    for shared in [false, true] {
+        let mut a = std::sync::Arc::new(5u32);
+        let other = a.clone();
+        if !shared { drop(other); }
+        let seen = *std::sync::Arc::make_mut(&mut a);
+        *std::sync::Arc::make_mut(&mut a) = 9;
+        let name = "alloc.sync.Arc.make_mut";
+        // The CloneToUninit dictionary is noncomputable and the model never calls it: prove the reply.
+        println!("{name}\texample : returns ({name} (core.clone.CloneToUninit.Blanket core.clone.CloneU32) alloc.alloc.Global.Insts.CoreAllocAllocatorClone (alloc.sync.Arc.new 5#u32)) (fun (v, back) => v == {seen}#u32 && back 9#u32 == alloc.sync.Arc.new {}#u32) = true := by simp +decide [{name}, alloc.sync.Arc.new, returns]", *a);
+    }
+}
+
+/// A check of a model whose dictionary is noncomputable: decided by kernel reduction instead of compiled code.
+fn decided(name: &str, expression: String) {
+    println!("{name}\texample : ({expression}) = true := by simp +decide [Str.Insts.CoreOpsIndexIndex.index, core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexStrStr, core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr, core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexStrStr.index, core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr.index, StdModel.strGet, StdModel.charBoundary, returns, panics]");
+}
+
+/// A `str` as its explicit UTF-8 bytes, for checks proved by `simp`, which cannot evaluate a string literal's bytes.
+fn sbytes(x: &str) -> String {
+    format!("(Slice.from ({} : List U8) (by scalar_tac) : Str)", bytes(x.as_bytes()))
 }
