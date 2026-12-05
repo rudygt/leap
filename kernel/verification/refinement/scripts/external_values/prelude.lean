@@ -1,0 +1,64 @@
+import Kernel.FunsExternal
+import LeapRefinement.Models.Host
+open Aeneas Aeneas.Std Result Kernel
+
+set_option maxRecDepth 8192
+set_option maxHeartbeats 2000000
+
+#guard System.Platform.numBits == 64
+
+private def returns (r : Result α) (test : α → Bool) : Bool :=
+  match r.match with | .ok x => test x | _ => false
+
+private def panics (r : Result α) : Bool :=
+  match r.match with | .vis (.fail .panic) _ => true | _ => false
+
+private def packedRows :=
+  storage.packed.MappedArtifactRows.from_owned
+    (Slice.from [99#u32, 1#u32] (by scalar_tac)) (Slice.from [1#u32, 7#u32] (by scalar_tac))
+    (Slice.from [true, false] (by scalar_tac)) (Slice.from [3#u32, 11#u32] (by scalar_tac))
+    (Slice.from [7#u32] (by scalar_tac)) (Slice.from [42#u32] (by scalar_tac))
+    (Slice.from [(Array.from (List.replicate 32 19#u8) (by decide), 12#u32)] (by scalar_tac))
+    2#usize 3#usize 5#usize
+
+private def ownerRows :=
+  let slots := storage.packed.DenseIndex.ofBytes
+    (Slice.from [0#u8, 0#u8, 0#u8, 0#u8, 1#u8, 0#u8, 0#u8, 0#u8, 2#u8, 0#u8, 0#u8, 0#u8] (by scalar_tac)) 0
+  storage.packed.MappedOwnerBase.ofByteRange slots
+    (Slice.from [53#u8, 0#u8, 0#u8, 0#u8, 19#u8, 0#u8, 0#u8, 0#u8] (by scalar_tac)) 0 0#usize 8#usize 1#usize
+
+private def spanBounds : core.ops.range.RangeBounds (Usize × Usize) Usize :=
+  ⟨fun (a, _) => ok (.Included a), fun (_, b) => ok (.Excluded b)⟩
+
+private def smallArray : smallvec.Array (Array U32 4#usize) U32 := ⟨ok 4#usize⟩
+
+private def lessThan (n : U32) : core.ops.function.FnMut Unit U32 Bool where
+  call_mut := fun u x => ok (decide (x.val < n.val), u)
+  FnOnceInst := ⟨fun _ x => ok (decide (x.val < n.val))⟩
+
+private def fallibleOrd (first second : U32) : core.cmp.Ord U32 :=
+  { core.cmp.OrdU32 with cmp := fun a b =>
+      if a == first then fail .assertionFailure
+      else if a == second then fail .panic
+      else core.cmp.OrdU32.cmp a b }
+
+private def emptyMap32 : std.collections.hash.map.HashMap U32 U32 Unit Unit :=
+  ⟨KernelModel.FiniteMap.empty, by simp [KernelModel.FiniteMap.empty]⟩
+
+private def cloneUnit : core.clone.Clone Unit where
+  clone := fun _ => ok ()
+  clone_from := fun _ _ => ok ()
+
+private def tens : core.ops.function.FnMut Unit U32 U32 where
+  call_mut := fun u n => ok (U32.ofNatCore (n.val / 10) (by scalar_tac), u)
+  FnOnceInst := ⟨fun _ n => ok (U32.ofNatCore (n.val / 10) (by scalar_tac))⟩
+
+private def vecOne := alloc.vec.Vec.from [5#u32] (by scalar_tac)
+
+private def fixtureMap32 : std.collections.hash.map.HashMap U32 U32 Unit Unit :=
+  ⟨⟨[(2#u32,4#u32),(7#u32,14#u32),(11#u32,22#u32)], by decide⟩, by scalar_tac⟩
+
+private def narrow : num_traits.cast.ToPrimitive U64 where
+  to_u64 := fun n => ok (some n)
+  to_i64 := fun _ => ok none
+  to_u32 := fun _ => ok none

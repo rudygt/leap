@@ -1,0 +1,1064 @@
+#![feature(try_reserve_kind)]
+#![allow(dead_code, unused_imports, deprecated)]
+// This example is compiled beside the stamped kernel source and its locked dependencies.
+include!("../src/modules.rs");
+
+use num_bigint::BigUint;
+use num_traits::{One, Zero};
+use rustc_hash::{FxBuildHasher, FxHasher};
+use smallvec::{Array as SmallArray, SmallVec};
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
+
+fn check(name: &str, applied: &str, result: impl std::fmt::Display) {
+    println!("{name}\t{name}{applied} = {result}");
+}
+
+fn main() {
+    assert!(cfg!(all(
+        target_arch = "x86_64",
+        target_endian = "little",
+        target_pointer_width = "64"
+    )));
+
+    check_kernel_constants();
+    numbers();
+    texts();
+    collections();
+    adapters();
+    sequences();
+    comparator_short_circuit();
+    packed();
+    let unit: () = Default::default();
+    check(
+        "Tuple.Insts.CoreDefaultDefault.default",
+        "",
+        format!("ok {unit:?}"),
+    );
+    let opt: Option<u32> = Default::default();
+    check(
+        "core.option.Option.Insts.CoreDefaultDefault.default",
+        " U32",
+        if opt.is_some() {
+            "ok (some 0#u32)"
+        } else {
+            "ok none"
+        },
+    );
+    let text = String::new();
+    check("alloc.string.String.new", "", format!("ok {text:?}"));
+    let vec: Vec<u8> = Default::default();
+    check(
+        "alloc.vec.Vec.Insts.CoreDefaultDefault.default",
+        " U8",
+        "ok (alloc.vec.Vec.new U8)",
+    );
+    assert!(vec.is_empty());
+    let mut never = limits::CancelToken::never();
+    assert!(!never.poll() && !never.poll());
+    check(
+        "limits.CancelToken.never",
+        "",
+        "ok KernelModel.PollToken.never",
+    );
+    for (name, value) in [("Zero.zero", BigUint::zero()), ("One.one", BigUint::one())] {
+        check(
+            &format!("num_bigint.biguint.BigUint.Insts.Num_traitsIdentities{name}"),
+            "",
+            format!("ok ⟨{value}⟩"),
+        );
+    }
+    let builder: FxBuildHasher = Default::default();
+    let FxBuildHasher = builder;
+    check(
+        "rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault.default",
+        "",
+        "ok ()",
+    );
+    let pair: (bool, u32) = Default::default();
+    check(
+        "Pair.Insts.CoreDefaultDefault.default",
+        " ⟨ok false⟩ ⟨ok 0#u32⟩",
+        format!("ok ({}, {}#u32)", pair.0, pair.1),
+    );
+    let triple: (u8, bool, u32) = Default::default();
+    check(
+        "TupleVUT.Insts.CoreDefaultDefault.default",
+        " ⟨ok 0#u8⟩ ⟨ok false⟩ ⟨ok 0#u32⟩",
+        format!("ok ({}#u8, {}, {}#u32)", triple.0, triple.1, triple.2),
+    );
+    let map: HashMap<u8, u32, FxBuildHasher> = Default::default();
+    let set: HashSet<u8, FxBuildHasher> = Default::default();
+    assert!(map.is_empty() && set.is_empty());
+    check(
+        "std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default",
+        " U8 U32 (S := Unit) ⟨ok ()⟩",
+        "ok ⟨⟨[], by simp⟩, by simp⟩",
+    );
+    check(
+        "std.collections.hash.set.HashSetTSGlobal.Insts.CoreDefaultDefault.default",
+        " U8 (S := Unit) ⟨ok ()⟩",
+        "ok ⟨⟨⟨[], by simp⟩, by simp⟩⟩",
+    );
+    let small: SmallVec<[u32; 4]> = SmallVec::new();
+    assert!(small.is_empty());
+    check(
+        "smallvec.SmallVec.new",
+        " (A := Array U32 4#usize) (Clause0_Item := U32) ⟨ok 4#usize⟩",
+        "ok ⟨alloc.vec.Vec.new _⟩",
+    );
+    for (width, actual) in [
+        (4, <[u32; 4] as SmallArray>::size()),
+        (8, <[u32; 8] as SmallArray>::size()),
+        (16, <[u32; 16] as SmallArray>::size()),
+    ] {
+        check(
+            &format!("ArrayT{width}.Insts.SmallvecArray.size"),
+            " U32",
+            format!("ok {actual}#usize"),
+        );
+    }
+    for x in 0u8..=255 {
+        check(
+            "core.num.U8.is_ascii_digit",
+            &format!(" {x}#u8"),
+            format!("ok {}", x.is_ascii_digit()),
+        );
+    }
+    for n in [
+        0u64,
+        1,
+        2,
+        3,
+        7,
+        8,
+        63,
+        64,
+        1 << 32,
+        1 << 63,
+        u64::MAX - 1,
+        u64::MAX,
+    ] {
+        check(
+            "core.num.U64.trailing_zeros",
+            &format!(" {n}#u64"),
+            format!("ok {}#u32", n.trailing_zeros()),
+        );
+        check(
+            "core.num.U64.count_ones",
+            &format!(" {n}#u64"),
+            format!("ok {}#u32", n.count_ones()),
+        );
+        let z = usize::try_from(n).expect("the kernel image targets x86-64");
+        check(
+            "core.num.Usize.trailing_zeros",
+            &format!(" {z}#usize"),
+            format!("ok {}#u32", z.trailing_zeros()),
+        );
+        let pow = z
+            .checked_next_power_of_two()
+            .map(|p| format!("(some {p}#usize)"))
+            .unwrap_or_else(|| "none".into());
+        check(
+            "core.num.Usize.checked_next_power_of_two",
+            &format!(" {z}#usize"),
+            format!("ok {pow}"),
+        );
+        for k in [1u64, 2, 3, 1 << 63, u64::MAX] {
+            check(
+                "core.num.U64.div_ceil",
+                &format!(" {n}#u64 {k}#u64"),
+                format!("ok {}#u64", n.div_ceil(k)),
+            );
+        }
+    }
+    for a in [0u32, 1, 2, 65535, 65536, u32::MAX] {
+        for b in [0u32, 1, 2, 65535, 65536, u32::MAX] {
+            check(
+                "core.num.U32.saturating_mul",
+                &format!(" {a}#u32 {b}#u32"),
+                format!("ok {}#u32", a.saturating_mul(b)),
+            );
+        }
+    }
+    for len in [0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33] {
+        let v: Vec<u8> = (0..len).map(|i| (i * 13 + 19) as u8).collect();
+        let mut h: FxHasher = builder.build_hasher();
+        h.write(&v);
+        let lean = v
+            .iter()
+            .map(|b| format!("{b}#u8"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let name = "rustc_hash.FxHasher.Insts.CoreHashHasher.write";
+        guard(
+            name,
+            format!(
+                "returns ({name} ⟨[]⟩ (Slice.from [{lean}] (by scalar_tac))) (fun h => KernelModel.fxFinish h.writes == {}#u64)",
+                h.finish()
+            ),
+        );
+        check(
+            "rustc_hash.FxHasher.Insts.CoreHashHasher.finish",
+            &format!(" ⟨[[{lean}]]⟩"),
+            format!("ok {}#u64", h.finish()),
+        );
+    }
+}
+
+fn guard(name: &str, expression: String) {
+    println!("{name}\t#guard {expression}");
+}
+
+fn option<T>(x: Option<T>, show: impl FnOnce(T) -> String) -> String {
+    x.map(|v| format!("(some {})", show(v)))
+        .unwrap_or_else(|| "none".into())
+}
+
+fn bytes(xs: &[u8]) -> String {
+    format!(
+        "[{}]",
+        xs.iter()
+            .map(|x| format!("{x}#u8"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+fn numbers() {
+    for n in [0u128, 1, 2, 31, 32, 63, 64, u64::MAX as u128, u128::MAX] {
+        let a = BigUint::from(n);
+        let prefix = "num_bigint.biguint.BigUint";
+        for (f, result) in [
+            ("Insts.Num_traitsIdentitiesZero.is_zero", a.is_zero()),
+            ("Insts.Num_traitsIdentitiesOne.is_one", a.is_one()),
+        ] {
+            check(
+                &format!("{prefix}.{f}"),
+                &format!(" ⟨{n}⟩"),
+                format!("ok {result}"),
+            );
+        }
+        let name = format!("{prefix}.bits");
+        guard(&name, format!("({name} ⟨{n}⟩).reducesTo {}#u64", a.bits()));
+        for b in [1u32, 3, 32] {
+            for (method, value) in [
+                ("Insts.CoreOpsArithDivBigUintBigUint.div", &a / b),
+                ("Insts.CoreOpsArithRemBigUintBigUint.rem", &a % b),
+            ] {
+                check(
+                    &format!("{prefix}.{method}"),
+                    &format!(" ⟨{n}⟩ ⟨{b}⟩"),
+                    format!("ok ⟨{value}⟩"),
+                );
+            }
+            check(
+                &format!("{prefix}.Insts.CoreOpsBitShlU32BigUint.shl"),
+                &format!(" ⟨{n}⟩ {b}#u32"),
+                format!("ok ⟨{}⟩", &a << b),
+            );
+        }
+    }
+    for n in [0u32, 65, 0xd7ff, 0xd800, 0xdfff, 0xe000, 0x10ffff, 0x110000] {
+        let ch = option(char::from_u32(n), |c| format!("(Char.ofNat {})", c as u32));
+        check(
+            "core.char.methods.Char.from_u32",
+            &format!(" {n}#u32"),
+            format!("ok {ch}"),
+        );
+    }
+    for x in [0u8, 47, 48, 57, 58, 255] {
+        let f = "core.num.U8.is_ascii_digit.Insts";
+        let name = format!("{f}.CoreOpsFunctionFnOnceTupleShared0U8Bool.call_once");
+        guard(
+            &name,
+            format!("({name} () {x}#u8).reducesTo {}", x.is_ascii_digit()),
+        );
+        let name = format!("{f}.CoreOpsFunctionFnMutTupleShared0U8Bool.call_mut");
+        guard(
+            &name,
+            format!("({name} () {x}#u8).reducesTo ({}, ())", x.is_ascii_digit()),
+        );
+    }
+}
+
+fn packed() {
+    let rows = storage::packed::MappedArtifactRows::from_owned(
+        &[99, 1],
+        &[1, 7],
+        &[true, false],
+        &[3, 11],
+        &[7],
+        &[42],
+        &[([19; 32], 12)],
+        2,
+        3,
+        5,
+    );
+    let prefix = "storage.packed.MappedArtifactRows";
+    let name = format!("{prefix}.from_owned");
+    guard(
+        &name,
+        format!(
+            "returns packedRows (fun r => r.declarations.2 - r.declarations.1 == {})",
+            rows.declarations.len()
+        ),
+    );
+    let name = format!("{prefix}.encoded_tables");
+    guard(
+        &name,
+        format!(
+            "returns (packedRows >>= {name}) (fun bs => bs.val == {})",
+            bytes(rows.encoded_tables())
+        ),
+    );
+    for i in [0usize, 1, 2, 17] {
+        for (method, answer) in [
+            ("name", rows.name(i)),
+            ("term", rows.term(i)),
+            ("declaration", rows.declaration(i)),
+        ] {
+            let name = format!("{prefix}.{method}");
+            guard(
+                &name,
+                format!(
+                    "(packedRows >>= fun r => {name} r {i}#usize).reducesTo {}",
+                    option(answer, |v| format!("{v}#u32"))
+                ),
+            );
+        }
+        let name = format!("{prefix}.level");
+        guard(
+            &name,
+            format!(
+                "(packedRows >>= fun r => {name} r {i}#usize).reducesTo {}",
+                option(rows.level(i), |(v, p)| format!("({v}#u32, {p})"))
+            ),
+        );
+        let name = format!("{prefix}.address");
+        let answer = option(rows.address(i), |(a, k)| {
+            format!("({}, {k}#u32)", bytes(&a))
+        });
+        guard(
+            &name,
+            format!(
+                "returns (packedRows >>= fun r => {name} r {i}#usize) (fun o => (o.map fun (a,k) => (a.val,k)) == {answer})"
+            ),
+        );
+    }
+    let image = flat::Image {
+        count: 0,
+        sections: vec![flat::Data::U32(std::sync::Arc::new(vec![0, 1, 2]))],
+    };
+    let map = storage::packed::OwnerMap::from_mapped(
+        storage::packed::DenseIndex::new(&image, 1),
+        flat::Data::U32(std::sync::Arc::new(vec![53, 19])),
+        0..8,
+        1,
+    );
+    let name = "storage.packed.MappedOwnerBase.get";
+    for key in [0u32, 1, 2, 3] {
+        guard(
+            name,
+            format!(
+                "(ownerRows >>= fun base => {name} base {key}#u32).reducesTo {}",
+                option(map.lookup_entry(key), |(a, b)| format!(
+                    "({a}#u32, {b}#u32)"
+                ))
+            ),
+        );
+    }
+}
+
+fn words(xs: &[u32]) -> String {
+    format!(
+        "[{}]",
+        xs.iter()
+            .map(|x| format!("{x}#u32"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+fn sequences() {
+    let name = "core.num.nonzero.NonZeroUsizeNonZeroUsizeInner.MIN";
+    guard(
+        name,
+        format!(
+            "returns {name} (fun | .mkUsize n => n.val == {}#usize)",
+            std::num::NonZeroUsize::MIN.get()
+        ),
+    );
+    let name = "rustc_hash.FxBuildHasher.Insts.CoreHashBuildHasherFxHasher.build_hasher";
+    let h = FxBuildHasher.build_hasher();
+    guard(
+        name,
+        format!(
+            "returns ({name} ()) (fun h => h.writes.isEmpty && KernelModel.fxFinish h.writes == {}#u64)",
+            h.finish()
+        ),
+    );
+    for xs in [&[][..], &[2u32][..], &[2, 4, 4, 4, 9][..]] {
+        let v = format!(
+            "(alloc.vec.Vec.from ({} : List U32) (by scalar_tac))",
+            words(xs)
+        );
+        let s = format!("(Slice.from ({} : List U32) (by scalar_tac))", words(xs));
+        let mut vec = xs.to_vec();
+        let popped = option(vec.pop(), |x| format!("{x}#u32"));
+        let rest = words(&vec);
+        let name = "alloc.vec.Vec.pop";
+        guard(
+            name,
+            format!("returns ({name} Unit {v}) (fun (x,v) => x == {popped} && v.val == {rest})"),
+        );
+        let name = "alloc.vec.into_iter.IntoIter.Insts.CoreIterTraitsDouble_endedDoubleEndedIterator.next_back";
+        let mut iter = xs.to_vec().into_iter();
+        let last = option(iter.next_back(), |x| format!("{x}#u32"));
+        guard(
+            name,
+            format!(
+                "returns ({name} (A := Unit) {v}) (fun (x,it) => x == {last} && it.val == {})",
+                words(iter.as_slice())
+            ),
+        );
+        let name = "core.slice.Slice.split_first";
+        let first = option(xs.split_first(), |(x, tail)| {
+            format!("({x}#u32, {})", words(tail))
+        });
+        guard(
+            name,
+            format!("returns ({name} {s}) (fun o => (o.map fun (x,t) => (x,t.val)) == {first})"),
+        );
+        let name = "core.slice.Slice.last_mut";
+        let mut tail = xs.to_vec();
+        let mut cell = tail.last_mut();
+        let last = option(cell.as_deref().copied(), |x| format!("{x}#u32"));
+        if let Some(last) = cell.as_deref_mut() {
+            *last = 11;
+        }
+        guard(
+            name,
+            format!(
+                "returns ({name} {s}) (fun (x,back) => x == {last} && (back (some 11#u32)).val == {})",
+                words(&tail)
+            ),
+        );
+        for i in [0, xs.len().saturating_sub(1)] {
+            if i < xs.len() {
+                let mut v1 = xs.to_vec();
+                let swapped = v1.swap_remove(i);
+                let name = "alloc.vec.Vec.swap_remove";
+                guard(
+                    name,
+                    format!(
+                        "returns ({name} Unit {v} {i}#usize) (fun (x,u) => x == {swapped}#u32 && u.val == {})",
+                        words(&v1)
+                    ),
+                );
+            }
+        }
+        let hi = xs.len().min(2);
+        let mut extended = xs.to_vec();
+        extended.extend_from_within(0..hi);
+        let name = "alloc.vec.Vec.extend_from_within";
+        guard(
+            name,
+            format!(
+                "returns ({name} Unit core.clone.CloneU32 spanBounds {v} (0#usize, {hi}#usize)) (fun u => u.val == {})",
+                words(&extended)
+            ),
+        );
+        let mut remaining = xs.to_vec();
+        let drained: Vec<_> = remaining.drain(0..hi).collect();
+        let name = "alloc.vec.Vec.drain";
+        guard(
+            name,
+            format!(
+                "returns ({name} Unit spanBounds {v} (0#usize, {hi}#usize)) (fun (d,v) => d.remaining == {} && v.val == {})",
+                words(&drained),
+                words(&remaining)
+            ),
+        );
+        for n in [0u32, 2, 4, 6, 9, 10] {
+            let name = "core.slice.Slice.binary_search";
+            let (arm, index) = match xs.binary_search(&n) {
+                Ok(i) => ("Ok", i),
+                Err(i) => ("Err", i),
+            };
+            guard(
+                name,
+                format!(
+                    "returns ({name} core.cmp.OrdU32 {s} {n}#u32) (fun r => match r with | .{arm} i => i == {index}#usize | _ => false)"
+                ),
+            );
+            let name = "core.slice.Slice.partition_point";
+            guard(
+                name,
+                format!(
+                    "({name} (lessThan {n}#u32) {s} ()).reducesTo {}#usize",
+                    xs.partition_point(|x| *x < n)
+                ),
+            );
+        }
+        let name = "smallvec.IntoIter.Insts.CoreIterTraitsIteratorIterator.next";
+        let mut iter = SmallVec::<[u32; 4]>::from_slice(xs).into_iter();
+        let next = option(iter.next(), |x| format!("{x}#u32"));
+        guard(
+            name,
+            format!(
+                "returns ({name} smallArray ⟨{}⟩) (fun (x,it) => x == {next} && it.remaining == {})",
+                words(xs),
+                words(iter.as_slice())
+            ),
+        );
+    }
+}
+
+fn int_reply<T: std::fmt::Display>(
+    answer: Result<T, std::num::ParseIntError>,
+    suffix: &str,
+) -> String {
+    use std::num::IntErrorKind;
+    match answer {
+        Ok(n) => format!("fun r => match r with | .Ok n => n == {n}#{suffix} | _ => false"),
+        Err(e) => {
+            let kind = match e.kind() {
+                IntErrorKind::Empty => "empty",
+                IntErrorKind::InvalidDigit => "invalidDigit",
+                IntErrorKind::PosOverflow => "posOverflow",
+                other => panic!("unexpected unsigned integer error: {other:?}"),
+            };
+            format!("fun r => match r with | .Err .{kind} => true | _ => false")
+        }
+    }
+}
+
+fn texts() {
+    for s in [
+        "",
+        "+",
+        "++",
+        "++1",
+        "+0",
+        "-1",
+        "_",
+        "_1",
+        "1__",
+        "0",
+        "7",
+        "9",
+        "2A",
+        "ff",
+        "Z",
+        "4294967295",
+        "4294967296",
+        "18446744073709551615",
+        "18446744073709551616",
+        "184467440737095516160x",
+        "é",
+    ] {
+        let input = format!(
+            "(Slice.from ({} : List U8) (by scalar_tac))",
+            bytes(s.as_bytes())
+        );
+        let name = "U64.Insts.CoreStrTraitsFromStrParseIntError.from_str";
+        guard(
+            name,
+            format!(
+                "returns ({name} {input}) ({})",
+                int_reply(s.parse::<u64>(), "u64")
+            ),
+        );
+        for radix in [2, 10, 16, 36] {
+            let name = "core.num.U32.from_str_radix";
+            guard(
+                name,
+                format!(
+                    "returns ({name} {input} {radix}#u32) ({})",
+                    int_reply(u32::from_str_radix(s, radix), "u32")
+                ),
+            );
+        }
+        let name = "num_bigint.biguint.BigUint.Insts.CoreStrTraitsFromStrParseBigIntError.from_str";
+        let pred = match s.parse::<BigUint>() {
+            Ok(x) => format!("fun r => match r with | .Ok n => n.val == {x} | _ => false"),
+            Err(e) => {
+                let debug = format!("{e:?}");
+                let kind = debug
+                    .strip_prefix("ParseBigIntError { kind: ")
+                    .and_then(|v| v.strip_suffix(" }"))
+                    .unwrap();
+                format!("fun r => match r with | .Err e => e.debugKind == \"{kind}\" | _ => false")
+            }
+        };
+        guard(name, format!("returns ({name} {input}) ({pred})"));
+        let name = "core.str.Str.bytes";
+        let bytes_iter: Vec<_> = s.bytes().collect();
+        guard(
+            name,
+            format!(
+                "returns ({name} {input}) (fun it => it.iter.i == 0 && it.iter.slice.val == {})",
+                bytes(&bytes_iter)
+            ),
+        );
+    }
+    let inputs: &[&[u8]] = &[
+        b"",
+        b"plain",
+        b"\x7f",
+        b"\xc2\x80",
+        b"\xdf\xbf",
+        b"\xe0\xa0\x80",
+        b"\xed\x9f\xbf",
+        b"\xef\xbf\xbf",
+        b"\xf0\x90\x80\x80",
+        b"\xf4\x8f\xbf\xbf",
+        b"a\x80",
+        b"a\xc0\xbf",
+        b"a\xc2",
+        b"a\xc2b",
+        b"a\xe0\x9f\xbf",
+        b"a\xed\xa0\x80",
+        b"a\xe1\x80",
+        b"a\xe1\x80z",
+        b"a\xf4\x90\x80\x80",
+        b"a\xf0\x8f\x80\x80",
+        b"a\xf0\x90\x80",
+        b"a\xf0\x90\x80z",
+        b"a\xf5\x80\x80\x80",
+        b"a\xff",
+    ];
+    let name = "core.str.converts.from_utf8";
+    for &xs in inputs {
+        let pred = match std::str::from_utf8(xs) {
+            Ok(s) => format!(
+                "fun r => match r with | .Ok s => s.val == {} | _ => false",
+                bytes(s.as_bytes())
+            ),
+            Err(e) => format!(
+                "fun r => match r with | .Err e => e.valid_up_to == {} && e.error_len == {} | _ => false",
+                e.valid_up_to(),
+                option(e.error_len(), |n| n.to_string())
+            ),
+        };
+        guard(
+            name,
+            format!(
+                "returns ({name} (Slice.from {} (by scalar_tac))) ({pred})",
+                bytes(xs)
+            ),
+        );
+    }
+    let name = "StdModel.strOfString";
+    for s in ["", "a", "a😀é"] {
+        guard(
+            name,
+            format!(
+                "returns ({name} {s:?}) (fun out => out.val == {})",
+                bytes(s.as_bytes())
+            ),
+        );
+    }
+    struct Narrow(u64);
+    impl num_traits::ToPrimitive for Narrow {
+        fn to_i64(&self) -> Option<i64> {
+            i64::try_from(self.0).ok()
+        }
+        fn to_u64(&self) -> Option<u64> {
+            Some(self.0)
+        }
+    }
+    for n in [0u64, u32::MAX as u64, u32::MAX as u64 + 1] {
+        let reply = num_traits::ToPrimitive::to_u32(&Narrow(n));
+        let name = "num_traits.cast.ToPrimitive.to_u32.default";
+        guard(
+            name,
+            format!(
+                "({name} narrow {n}#u64).reducesTo {}",
+                option(reply, |n| format!("{n}#u32"))
+            ),
+        );
+    }
+    let name = "alloc.string.String.with_capacity";
+    let max = usize::MAX;
+    assert!(matches!(
+        String::new().try_reserve_exact(max).unwrap_err().kind(),
+        std::collections::TryReserveErrorKind::CapacityOverflow
+    ));
+    assert!(std::panic::catch_unwind(|| String::with_capacity(max)).is_err());
+    guard(
+        name,
+        format!("panics ({name} (UScalar.mk (BitVec.ofNat _ {max})))"),
+    );
+    for s in ["", "a", "é", "a😀b"] {
+        let input = format!("(Slice.from {} (by scalar_tac))", bytes(s.as_bytes()));
+        for i in 0..=s.len() + 1 {
+            guard(
+                "StdModel.charBoundary",
+                format!(
+                    "StdModel.charBoundary {input} {i} == {}",
+                    s.is_char_boundary(i)
+                ),
+            );
+        }
+        for t in ["", "aa", "é", "中"] {
+            let other = format!("(Slice.from {} (by scalar_tac))", bytes(t.as_bytes()));
+            let expect = match s.cmp(t) {
+                std::cmp::Ordering::Less => "lt",
+                std::cmp::Ordering::Equal => "eq",
+                std::cmp::Ordering::Greater => "gt",
+            };
+            let name = "Str.Insts.CoreCmpOrd.cmp";
+            guard(
+                name,
+                format!("({name} {input} {other}).reducesTo .{expect}"),
+            );
+        }
+    }
+    let name = "num_bigint.biguint.BigUint.decimalValue";
+    for s in ["0", "123", "1_2_3", "123456789012345678901234567890"] {
+        let expected = s.parse::<BigUint>().unwrap();
+        guard(
+            name,
+            format!("{name} {} 0 == {expected}", bytes(s.as_bytes())),
+        );
+    }
+    for n in [0, 1, 16] {
+        let name = "alloc.string.String.with_capacity";
+        guard(
+            name,
+            format!(
+                "({name} {n}#usize).reducesTo {:?}",
+                String::with_capacity(n)
+            ),
+        );
+    }
+}
+
+// A comparison can abort the search. Label two probes so the first observed
+// failure distinguishes order as well as which positions were visited.
+fn comparator_short_circuit() {
+    let name = "core.slice.Slice.binary_search";
+    let xs = [0u32, 1, 2, 3, 4];
+    for key in [0u32, 2, 4, 5] {
+        for (first, second) in [(0, 1), (3, 4), (4, 3), (7, 8)] {
+            let got = std::panic::catch_unwind(|| {
+                xs.binary_search_by(|x| {
+                    if *x == first {
+                        std::panic::panic_any(1u8);
+                    }
+                    if *x == second {
+                        std::panic::panic_any(2u8);
+                    }
+                    x.cmp(&key)
+                })
+            });
+            let call = format!(
+                "({name} (fallibleOrd {first}#u32 {second}#u32) (Slice.from {} (by scalar_tac)) {key}#u32)",
+                words(&xs)
+            );
+            let pred = match got {
+                Ok(Ok(i)) => format!("returns {call} (fun | .Ok i => i == {i}#usize | _ => false)"),
+                Ok(Err(i)) => {
+                    format!("returns {call} (fun | .Err i => i == {i}#usize | _ => false)")
+                }
+                Err(reason) => {
+                    let which = reason
+                        .downcast::<u8>()
+                        .expect("unexpected comparator panic");
+                    let err = match *which {
+                        1 => "assertionFailure",
+                        2 => "panic",
+                        _ => unreachable!(),
+                    };
+                    format!("match {call}.match with | .vis (.fail .{err}) _ => true | _ => false")
+                }
+            };
+            guard(name, pred);
+        }
+    }
+}
+
+fn collections() {
+    let history = [2u32, 7, 11];
+    let mut m: HashMap<u32, u32, FxBuildHasher> = HashMap::default();
+    let mut set: HashSet<u32, FxBuildHasher> = HashSet::default();
+    for x in history {
+        m.insert(x, 2 * x);
+        set.insert(x);
+    }
+    let pairs = |v: &[(u32, u32)]| {
+        format!(
+            "[{}]",
+            v.iter()
+                .map(|(x, y)| format!("({x}#u32,{y}#u32)"))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    };
+    let source = [(2u32, 4u32), (7, 14), (11, 22)];
+    let fixture = "fixtureMap32";
+    let cloned = m.clone();
+    let name = "std.collections.hash.map.HashMap.Insts.CoreCloneClone.clone";
+    let cloned_checks = source
+        .iter()
+        .map(|(k, _)| {
+            format!(
+                "out.contents.entries.lookup {k}#u32 == some {}#u32",
+                cloned[k]
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" && ");
+    println!(
+        "{name}\texample : returns ({name} core.clone.CloneU32 core.clone.CloneU32 cloneUnit cloneUnit {fixture}) (fun out => out.contents.entries.length == {} && {cloned_checks}) = true := by obtain ⟨out, step, eq, _⟩ := Leap.Refinement.Models.hashMap_clone_spec core.clone.CloneU32 core.clone.CloneU32 cloneUnit cloneUnit (fun _ => rfl) (fun _ => rfl) {fixture}; rw [step]; change (_ && _) = true; simp only [eq]; decide +kernel",
+        cloned.len()
+    );
+    let mut cleared = m.clone();
+    cleared.clear();
+    let name = "std.collections.hash.map.HashMap.clear";
+    guard(
+        name,
+        format!(
+            "returns ({name} {fixture}) (fun out => out.contents.entries.isEmpty == {})",
+            cleared.is_empty()
+        ),
+    );
+    let name = "BoxSlice.Insts.CoreConvertFromShared0Slice.from";
+    let boxed = Box::<[u32]>::from(history.as_slice());
+    guard(
+        name,
+        format!(
+            "returns ({name} core.clone.CloneU32 (Slice.from {} (by scalar_tac))) (fun out => out.val == {})",
+            words(&history),
+            words(&boxed)
+        ),
+    );
+    let name = "std.collections.hash.map.HashMap.entry";
+    for k in [2u32, 7, 9] {
+        let mut copy = m.clone();
+        let reply = match copy.entry(k) {
+            std::collections::hash_map::Entry::Occupied(e) => format!(
+                "fun | (.Occupied e,_) => e.keyValue == {k}#u32 && e.value == {}#u32 | _ => false",
+                e.get()
+            ),
+            std::collections::hash_map::Entry::Vacant(_) => format!(
+                "fun | (.Vacant e,_) => e.keyValue == {k}#u32 && e.value.isNone | _ => false"
+            ),
+        };
+        println!(
+            "{name}\texample (hash : core.hash.Hash U32) (builder : core.hash.BuildHasher Unit Unit) : returns ({name} core.cmp.EqU32 hash builder {fixture} {k}#u32) ({reply}) = true := by simp [std.collections.hash.map.HashMap.entry, fixtureMap32, KernelModel.FiniteMap.search, returns, bind_ok, show 4 ≤ Usize.max by scalar_tac]"
+        );
+    }
+    let items = m.iter().map(|(x, y)| (*x, *y)).collect::<Vec<_>>();
+    for j in 0..=items.len() {
+        let name = "std.collections.hash.map.Iter.Insts.CoreIterTraitsIteratorIteratorPairSharedAKSharedAV.next";
+        let mut it = m.iter().skip(j);
+        let got = option(it.next(), |(x, y)| format!("({x}#u32,{y}#u32)"));
+        let rest = it.map(|(x, y)| (*x, *y)).collect::<Vec<_>>();
+        guard(
+            name,
+            format!(
+                "returns ({name} (K := U32) (V := U32) ⟨{}⟩) (fun (got,it) => got == {got} && it.remaining == {})",
+                pairs(&items[j..]),
+                pairs(&rest)
+            ),
+        );
+    }
+    let items = set.clone().into_iter().collect::<Vec<_>>();
+    for j in 0..=items.len() {
+        let name = "std.collections.hash.set.IntoIter.Insts.CoreIterTraitsIteratorIterator.next";
+        let mut it = set.clone().into_iter().skip(j);
+        let got = option(it.next(), |v| format!("{v}#u32"));
+        guard(
+            name,
+            format!(
+                "returns ({name} (K := U32) (A := Unit) ⟨{}⟩) (fun (got,it) => got == {got} && it.remaining == {})",
+                words(&items[j..]),
+                words(&it.collect::<Vec<_>>())
+            ),
+        );
+    }
+    let name = "num_bigint.biguint.BigUint.new";
+    for words_in in [vec![], vec![0, 0], vec![0, 1, 0], vec![u32::MAX, 0, 1]] {
+        let n = BigUint::new(words_in.clone());
+        guard(
+            name,
+            format!(
+                "returns ({name} (alloc.vec.Vec.from {} (by scalar_tac))) (fun v => v.val == {n})",
+                words(&words_in)
+            ),
+        );
+        let get = "num_bigint.biguint.BigUint.to_u32_digits";
+        guard(
+            get,
+            format!(
+                "returns ({get} ⟨{n}⟩) (fun v => v.val == {})",
+                words(&n.to_u32_digits())
+            ),
+        );
+    }
+    let ord_sum = "Usize.Insts.CoreIterTraitsAccumSumUsize.sum";
+    for xs in [vec![], vec![2usize, 3, 7]] {
+        let show = xs
+            .iter()
+            .map(|n| format!("{n}#usize"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let size = xs.len();
+        guard(
+            ord_sum,
+            format!(
+                "({ord_sum} (StdModel.arrayIterator Usize {size}#usize) ⟨[{show}]⟩).reducesTo {}#usize",
+                xs.into_iter().sum::<usize>()
+            ),
+        );
+    }
+}
+
+fn adapters() {
+    let a = [23u32, 13, 22, 11];
+    let vec_input = format!("(alloc.vec.Vec.from {} (by scalar_tac))", words(&a));
+    let arr = format!("(Array.from {} (by decide) : Array U32 4#usize)", words(&a));
+    let mut sorted = a;
+    sorted.sort_by_key(|x| x / 10);
+    let name = "alloc.slice.Slice.sort_by_key";
+    guard(
+        name,
+        format!(
+            "returns ({name} tens core.cmp.OrdU32 (Slice.from {} (by scalar_tac)) ()) (fun s => s.val == {})",
+            words(&a),
+            words(&sorted)
+        ),
+    );
+    let name = "core.array.Array.map";
+    guard(
+        name,
+        format!(
+            "returns ({name} tens {arr} ()) (fun a => a.val == {})",
+            words(&a.map(|x| x / 10))
+        ),
+    );
+    for src in [vec![], vec![3u32, 9], vec![8, 2, 1, 7, 5]] {
+        let mut v = a.to_vec();
+        v.clone_from(&src);
+        let name = "alloc.vec.Vec.Insts.CoreCloneClone.clone_from";
+        guard(
+            name,
+            format!(
+                "returns ({name} core.clone.CloneU32 cloneUnit {vec_input} (alloc.vec.Vec.from {} (by scalar_tac))) (fun v => v.val == {})",
+                words(&src),
+                words(&v)
+            ),
+        );
+    }
+    for n in [0u32, 15, 30] {
+        let mut it = a.into_iter();
+        let pos = option(it.position(|x| x < n), |p| format!("{p}#usize"));
+        let name = "core.array.iter.IntoIter.Insts.CoreIterTraitsIteratorIterator.position";
+        guard(
+            name,
+            format!(
+                "returns ({name} (N := 4#usize) (lessThan {n}#u32) ⟨{}⟩ ()) (fun (p,i) => p == {pos} && i.remaining == {})",
+                words(&a),
+                words(it.as_slice())
+            ),
+        );
+        for op in ["all", "any", "find", "position"] {
+            let mut it = SmallVec::<[u32; 4]>::from_slice(&a).into_iter();
+            let result = match op {
+                "all" => it.all(|x| x < n).to_string(),
+                "any" => it.any(|x| x < n).to_string(),
+                "find" => option(it.find(|x| *x < n), |v| format!("{v}#u32")),
+                "position" => option(it.position(|x| x < n), |p| format!("{p}#usize")),
+                _ => unreachable!(),
+            };
+            let name = format!("smallvec.IntoIter.Insts.CoreIterTraitsIteratorIterator.{op}");
+            guard(
+                &name,
+                format!(
+                    "returns ({name} smallArray (lessThan {n}#u32) ⟨{}⟩ ()) (fun (r,i) => r == {result} && i.remaining == {})",
+                    words(&a),
+                    words(it.as_slice())
+                ),
+            );
+        }
+    }
+    let mut v = a.to_vec();
+    let drained: Vec<_> = v.drain(1..3).collect();
+    let name = "alloc.vec.drain.Drain.Insts.CoreIterTraitsIteratorIterator.count";
+    guard(
+        name,
+        format!(
+            "({name} (T := U32) (A := Unit) ⟨{}⟩).reducesTo {}#usize",
+            words(&drained),
+            drained.len()
+        ),
+    );
+    let mut doc = json::Document::default();
+    let name = "json.Elements.Insts.CoreIterTraitsIteratorIteratorValue.count";
+    let count = doc.parse("[1,2]").unwrap().elements().unwrap().count();
+    let fixture = "⟨⟨toStr \"[1,2]\", ⟨alloc.vec.Vec.new _, alloc.vec.Vec.from [0#u32,1#u32] (by scalar_tac), alloc.vec.Vec.new _⟩, 2#u32⟩, 0#usize,2#usize⟩";
+    guard(name, format!("({name} {fixture}).reducesTo {count}#usize"));
+    let mut t = limits::CancelToken::never();
+    for _ in 0..2 {
+        let name = "limits.CancelToken.poll";
+        guard(
+            name,
+            format!(
+                "returns ({name} KernelModel.PollToken.never) (fun | (b,KernelModel.PollToken.never) => b == {} | _ => false)",
+                t.poll()
+            ),
+        );
+    }
+    let name = "limits.CancelToken.Insts.CoreCloneClone.clone";
+    guard(
+        name,
+        format!(
+            "returns ({name} KernelModel.PollToken.never >>= limits.CancelToken.poll) (fun | (b,KernelModel.PollToken.never) => b == {} | _ => false)",
+            t.clone().poll()
+        ),
+    );
+    for t in [0usize, 8, usize::MAX] {
+        let size = std::mem::size_of::<u32>();
+        let mut xs = vec![5u32];
+        let reply = match xs.try_reserve(t) {
+            Ok(()) => {
+                xs.reserve(t);
+                assert_eq!(xs, [5]);
+                "ok vecOne"
+            }
+            Err(e) => {
+                assert!(matches!(
+                    e.kind(),
+                    std::collections::TryReserveErrorKind::CapacityOverflow
+                ));
+                assert!(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| xs.reserve(t)))
+                        .is_err()
+                );
+                "fail .maximumSizeExceeded"
+            }
+        };
+        let name = "alloc.vec.Vec.reserve";
+        println!(
+            "{name}\texample (abi : core.mem.size_of U32 = ok {size}#usize) (arch : System.Platform.numBits = 64) : {name} Unit vecOne (UScalar.mk (BitVec.ofNat _ {t})) = {reply} := by simp only [{name}, abi, bind_ok, show vecOne.val.length = 1 from rfl, Usize.max, Usize.numBits, UScalarTy.numBits, UScalar.val, BitVec.toNat_ofNat, arch, show ({size}#usize).bv.toNat = {size} from rfl] <;> norm_num"
+        );
+        let name = "smallvec.SmallVec.with_capacity";
+        let reply = if t == usize::MAX {
+            assert!(matches!(
+                SmallVec::<[u32; 4]>::new().try_reserve_exact(t),
+                Err(smallvec::CollectionAllocErr::CapacityOverflow)
+            ));
+            assert!(std::panic::catch_unwind(|| SmallVec::<[u32; 4]>::with_capacity(t)).is_err());
+            "fail .maximumSizeExceeded"
+        } else {
+            assert!(SmallVec::<[u32; 4]>::with_capacity(t).is_empty());
+            "ok ⟨alloc.vec.Vec.new _⟩"
+        };
+        println!(
+            "{name}\texample (abi : core.mem.size_of U32 = ok {size}#usize) (arch : System.Platform.numBits = 64) : {name} smallArray (UScalar.mk (BitVec.ofNat _ {t})) = {reply} := by simp only [{name}, abi, bind_ok, Usize.max, Usize.numBits, UScalarTy.numBits, UScalar.val, BitVec.toNat_ofNat, arch, show ({size}#usize).bv.toNat = {size} from rfl] <;> norm_num"
+        );
+    }
+}

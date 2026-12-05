@@ -155,6 +155,8 @@ lean_tc=$(cat "$refinement/lean-toolchain")
   echo "lean $lean_tc"
 } > "$gen_dir/Generated.stamp"
 
+python3 "$refinement/scripts/check_external_values.py" "$refinement/.lake/build/external-values"
+
 echo "Extraction complete:"
 cat "$gen_dir/Generated.stamp"
 python3 - "$gen_dir" <<'PY'
