@@ -116,11 +116,14 @@ theorem u64_shr1 {a z : U64} (h : a >>> (1#i32 : I32) = ok z) : z.val = a.val >>
 theorem u64_shl_one {a : U32} {z : U64} (ha : a.val < 64)
     (h : U64.Insts.CoreOpsBitShlShared0U32U64.shl 1#u64 a = ok z) : z.val = 2 ^ a.val := by
   unfold U64.Insts.CoreOpsBitShlShared0U32U64.shl at h
-  have := UScalar.ShiftLeft_spec (1#u64) a (UScalar.size .U64) (by simpa using ha) rfl
-  rw [h, WP.spec_ok] at this
-  rw [this.1, show (1#u64 : U64).val = 1 from rfl, Nat.one_shiftLeft, Nat.mod_eq_of_lt]
-  rw [show UScalar.size UScalarTy.U64 = 2 ^ 64 by simp [U64.size, U64.numBits]]
-  exact Nat.pow_lt_pow_right (by norm_num) ha
+  cases Result.ok_injective h
+  change (U64.wrapping_shl 1#u64 a).bv.toNat = _
+  rw [U64.wrapping_shl_bv_eq, Nat.mod_eq_of_lt ha]
+  change (((1#u64).bv) <<< a.val).toNat = 2 ^ a.val
+  rw [BitVec.toNat_shiftLeft]
+  have fit : 2 ^ a.val < 2 ^ 64 := Nat.pow_lt_pow_right (by omega) ha
+  change (1 <<< a.val) % 2 ^ 64 = 2 ^ a.val
+  rw [Nat.shiftLeft_eq, Nat.one_mul, Nat.mod_eq_of_lt fit]
 
 theorem u16_sat_sub_val (b x : U16) :
     (core.num.U16.saturating_sub b x).val = b.val - x.val := by

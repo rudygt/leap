@@ -24,6 +24,10 @@ fn main() {
         target_endian = "little",
         target_pointer_width = "64"
     )));
+    // The shipped kernel's and the extraction's arithmetic: debug assertions and overflow checks off.
+    assert!(!cfg!(debug_assertions));
+    assert_eq!(std::hint::black_box(usize::MAX) + std::hint::black_box(1), 0);
+    assert_eq!(std::hint::black_box(1u64) << std::hint::black_box(65u32), 2);
 
     check_kernel_constants();
     numbers();
@@ -39,6 +43,8 @@ fn main() {
     small_vecs();
     remaining_items();
     contract_relations();
+    iterator_members();
+    iterator_members_b();
     texts();
     collections();
     adapters();
@@ -1815,13 +1821,10 @@ fn basics() {
     guard(name, format!("returns ({name} 7#u32) (· == {}#u32)", borrowed));
     let name = "core.hint.must_use";
     guard(name, format!("returns ({name} 5#u32) (· == {}#u32)", core::hint::must_use(5u32)));
-    // u64 << &u32 (overflow checks on, as the extraction assumes): a shift of 64 or more panics.
+    // u64 << &u32 with overflow checks off: the amount is masked to 0..64.
     for (x, n) in [(1u64, 0u32), (1, 1), (3, 31), (1, 63), (5, 64), (1, 100), (u64::MAX, 4)] {
         let name = "U64.Insts.CoreOpsBitShlShared0U32U64.shl";
-        match panicked(|| x << &n) {
-            Some(v) => guard(name, format!("returns ({name} {x}#u64 {n}#u32) (· == {v}#u64)")),
-            None => guard(name, format!("overflows ({name} {x}#u64 {n}#u32)")),
-        }
+        guard(name, format!("returns ({name} {x}#u64 {n}#u32) (· == {}#u64)", x << &n));
     }
     // mem::take with u32's Default; mem::drop
     let mut slot = 9u32;
@@ -2096,18 +2099,12 @@ fn tuples_and_numbers() {
         let name = "core.num.nonzero.NonZero.get";
         guard(name, format!("returns ({name} Usize.Insts.CoreNumNonzeroZeroablePrimitiveNonZeroUsizeInner (.mkUsize ⟨{n}#usize, by decide⟩)) (· == {}#usize)", nz.get()));
     }
-    // usize + &usize and &usize + &usize with overflow; u64 -> usize; &u64 & u64
-    for (a, b) in [(0usize, 0usize), (3, 4), (usize::MAX, 0), (usize::MAX, 1), (usize::MAX / 2 + 1, usize::MAX / 2 + 1)] {
+    // usize + &usize and &usize + &usize, wrapping with overflow checks off; u64 -> usize; &u64 & u64
+    for (a, b) in [(0usize, 0usize), (3, 4), (usize::MAX, 0), (usize::MAX, 1), (usize::MAX / 2 + 1, usize::MAX / 2 + 1), (usize::MAX, usize::MAX)] {
         let name = "Usize.Insts.CoreOpsArithAddShared0UsizeUsize.add";
-        match panicked(|| a + &b) {
-            Some(v) => guard(name, format!("returns ({name} {} {}) (· == {})", usz(a), usz(b), usz(v))),
-            None => guard(name, format!("overflows ({name} {} {})", usz(a), usz(b))),
-        }
+        guard(name, format!("returns ({name} {} {}) (· == {})", usz(a), usz(b), usz(a + &b)));
         let name = "Shared1Usize.Insts.CoreOpsArithAddShared0UsizeUsize.add";
-        match panicked(|| &a + &b) {
-            Some(v) => guard(name, format!("returns ({name} {} {}) (· == {})", usz(a), usz(b), usz(v))),
-            None => guard(name, format!("overflows ({name} {} {})", usz(a), usz(b))),
-        }
+        guard(name, format!("returns ({name} {} {}) (· == {})", usz(a), usz(b), usz(&a + &b)));
     }
     for x in [0u64, 5, u64::MAX] {
         let name = "Usize.Insts.CoreConvertTryFromU64TryFromIntError.try_from";
@@ -2431,5 +2428,236 @@ fn contract_relations() {
             _ => if step % 400 == 10 { m.clear(); contents.clear(); } else { m = m.clone(); },
         }
         check(&m, &contents);
+    }
+}
+
+/// A usize source replaying a script of `next` results: not fused.
+struct ScriptU(std::collections::VecDeque<Option<usize>>);
+impl Iterator for ScriptU {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> {
+        self.0.pop_front().unwrap_or(None)
+    }
+}
+
+fn optsu(xs: &[Option<usize>]) -> String {
+    format!("([{}] : List (Option Usize))", xs.iter().map(|x| match x { Some(v) => format!("some {v}#usize"), None => "none".into() }).collect::<Vec<_>>().join(", "))
+}
+
+/// all/any/find/position/count of one adapter: the member's result, then the rest of the adapter pulled `k`
+/// times; with the member's callback `x < n` panicking on the operand `bad`.
+macro_rules! members {
+    ($label:expr, $make:expr, $prefix:expr, $insts:expr, $build:expr, $next:expr, $n:expr, $bad:expr, $k:expr) => {{
+        let (n, bad, k): (u32, u32, usize) = ($n, $bad, $k);
+        let cb = format!("(tracedLess {n}#u32 {bad}#u32)");
+        // The rest of the adapter, pulled up to `k` times, stopping at a panic of its own callbacks.
+        let tail = |it: &mut dyn Iterator<Item = u32>| {
+            let mut out = Vec::new();
+            for _ in 0..k {
+                match panicked(|| it.next()) { Some(x) => out.push(x), None => return (out, true) }
+            }
+            (out, false)
+        };
+        for member in ["all", "any", "find", "position"] {
+            let name = format!("{}.{member}{}", $prefix, if $label == "default" { ".default" } else { "" });
+            let mut it = $make;
+            let r = panicked(|| match member {
+                "all" => it.all(|x| { if x == bad { panic!() } x < n }).to_string(),
+                "any" => it.any(|x| { if x == bad { panic!() } x < n }).to_string(),
+                "find" => opt32(it.find(|x| { if *x == bad { panic!() } *x < n })),
+                _ => option(it.position(|x| { if x == bad { panic!() } x < n }), |p| format!("{p}#usize")).replace("none", "(none : Option Usize)"),
+            });
+            let call = format!("do let it ← {}; let (r, it) ← {name} {} {cb} it []", $build, $insts);
+            match r {
+                Some(v) => {
+                    let (rest, died) = tail(&mut it);
+                    guard(&name, format!("returns ({call}; let (xs, _) ← pull ({}) {} it; ok (r, xs)) (fun (r, xs) => r == {v} && xs == {})", $next, rest.len(), opts32(&rest)));
+                    if died {
+                        guard(&name, format!("panics ({call}; pull ({}) {} it)", $next, rest.len() + 1));
+                    }
+                }
+                None => guard(&name, format!("panics ({call}; ok r)")),
+            }
+        }
+        let name = format!("{}.count{}", $prefix, if $label == "default" { ".default" } else { "" });
+        let it = $make;
+        match panicked(move || it.count()) {
+            Some(v) => guard(&name, format!("returns (do let it ← {}; {name} {} it) (· == {v}#usize)", $build, $insts)),
+            None => guard(&name, format!("panics (do let it ← {}; {name} {} it)", $build, $insts)),
+        }
+    }};
+}
+
+fn iterator_members() {
+    let scripts: [&[Option<u32>]; 4] = [&[], &[Some(1), Some(2), Some(3)], &[Some(1), None, Some(3), Some(9)], &[Some(7), Some(4), None, Some(1)]];
+    let q = |xs: &[Option<u32>]| Script(xs.iter().copied().collect());
+    for script in scripts {
+        let src = opts32(script);
+        let k = script.len() + 2;
+        for (n, bad) in [(5u32, u32::MAX), (5, 3), (104, 103)] {
+            // The trait's default members, on a source that keeps them.
+            members!("default", q(script), "core.iter.traits.iterator.Iterator", "scripted", format!("ok {src}"), "scripted.next", n, bad, k);
+            for fbad in [u32::MAX, 3] {
+                members!("map", q(script).map(move |x| { if x == fbad { panic!() } x + 100 }),
+                    "core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator", format!("scripted (tracedShift {fbad}#u32)"),
+                    format!("ok ⟨{src}, []⟩"), format!("core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.next scripted (tracedShift {fbad}#u32)"), n, bad, k);
+                members!("filter", q(script).filter(move |x| { if *x == fbad { panic!() } *x < 8 }),
+                    "core.iter.adapters.filter.Filter.Insts.CoreIterTraitsIteratorIterator", format!("scripted (tracedLess 8#u32 {fbad}#u32)"),
+                    format!("ok ⟨{src}, []⟩"), format!("core.iter.adapters.filter.Filter.Insts.CoreIterTraitsIteratorIterator.next scripted (tracedLess 8#u32 {fbad}#u32)"), n, bad, k);
+                members!("take_while", q(script).take_while(move |x| { if *x == fbad { panic!() } *x < 8 }),
+                    "core.iter.adapters.take_while.TakeWhile.Insts.CoreIterTraitsIteratorIterator", format!("scripted (tracedLess 8#u32 {fbad}#u32)"),
+                    format!("ok ⟨{src}, false, []⟩"), format!("core.iter.adapters.take_while.TakeWhile.Insts.CoreIterTraitsIteratorIterator.next scripted (tracedLess 8#u32 {fbad}#u32)"), n, bad, k);
+            }
+            for second in scripts {
+                members!("chain", q(script).chain(q(second)),
+                    "core.iter.adapters.chain.Chain.Insts.CoreIterTraitsIteratorIterator", "scripted scripted",
+                    format!("core.iter.traits.iterator.Iterator.chain.default scripted scriptInto {src} {}", opts32(second)),
+                    "core.iter.adapters.chain.Chain.Insts.CoreIterTraitsIteratorIterator.next scripted scripted", n, bad, k + second.len());
+            }
+        }
+    }
+    // sum over usize sources: Filter, Chain (Map::sum is in lazy_adapters).
+    let qu = |xs: &[Option<usize>]| ScriptU(xs.iter().copied().collect());
+    let uscripts: [&[Option<usize>]; 3] = [&[], &[Some(1), Some(2), Some(3)], &[Some(4), None, Some(9)]];
+    for script in uscripts {
+        for bad in [usize::MAX, 2] {
+            let r = panicked(|| qu(script).filter(|x| { if *x == bad { panic!() } *x < 5 }).sum::<usize>());
+            let name = "core.iter.adapters.filter.Filter.Insts.CoreIterTraitsIteratorIterator.sum";
+            let call = format!("{name} scriptedU (tracedLessU 5#usize {}) Usize.Insts.CoreIterTraitsAccumSumUsize ⟨{}, []⟩", usz(bad), optsu(script));
+            match r { Some(v) => guard(name, format!("returns ({call}) (· == {v}#usize)")), None => guard(name, format!("panics ({call})")) }
+        }
+        for second in uscripts {
+            let v = qu(script).chain(qu(second)).sum::<usize>();
+            let name = "core.iter.adapters.chain.Chain.Insts.CoreIterTraitsIteratorIterator.sum";
+            guard(name, format!("returns ({name} scriptedU scriptedU Usize.Insts.CoreIterTraitsAccumSumUsize ⟨some {}, {}⟩) (· == {v}#usize)", optsu(script), optsu(second)));
+        }
+    }
+}
+
+/// The Rust source `Deque`: double-ended, `next` pops the front and `next_back` the back.
+struct Deque(std::collections::VecDeque<u32>);
+impl Iterator for Deque {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> { self.0.pop_front() }
+}
+impl DoubleEndedIterator for Deque {
+    fn next_back(&mut self) -> Option<u32> { self.0.pop_back() }
+}
+
+fn pairs32(xs: &[Option<(u32, u32)>]) -> String {
+    format!("([{}] : List (Option (U32 × U32)))", xs.iter().map(|x| match x { Some((a, b)) => format!("some ({a}#u32, {b}#u32)"), None => "none".into() }).collect::<Vec<_>>().join(", "))
+}
+
+fn iterator_members_b() {
+    let lists: [&[u32]; 4] = [&[], &[1, 2, 3], &[7, 3, 9], &[4, 4, 1]];
+    for xs in lists {
+        let k = xs.len() + 2;
+        let lw = format!("({} : List U32)", words(xs));
+        for (n, bad) in [(5u32, u32::MAX), (5, 3), (8, 9)] {
+            // Drain (over a leaked vector, so the drain outlives the vector's borrow)
+            members!("drain", Box::leak(Box::new(xs.to_vec())).drain(..),
+                "alloc.vec.drain.Drain.Insts.CoreIterTraitsIteratorIterator", "",
+                format!("ok (⟨{lw}⟩ : alloc.vec.drain.Drain U32 Unit)"), "alloc.vec.drain.Drain.Insts.CoreIterTraitsIteratorIterator.next (A := Unit)", n, bad, k);
+            // Rev over a double-ended source
+            members!("rev", Deque(xs.iter().copied().collect()).rev(),
+                "core.iter.adapters.rev.Rev.Insts.CoreIterTraitsIteratorIterator", "dequeDE",
+                format!("ok (⟨{lw}⟩ : core.iter.adapters.rev.Rev (List U32))"), "core.iter.adapters.rev.Rev.Insts.CoreIterTraitsIteratorIterator.next dequeDE", n, bad, k);
+            if xs.len() == 3 {
+                let a: [u32; 3] = xs.try_into().unwrap();
+                members!("array", a.into_iter(),
+                    "core.array.iter.IntoIter.Insts.CoreIterTraitsIteratorIterator", "",
+                    format!("Array.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter (Array.from {} (by decide) : Array U32 3#usize)", words(xs)),
+                    "core.array.iter.IntoIter.Insts.CoreIterTraitsIteratorIterator.next", n, bad, k);
+            }
+        }
+        // counts
+        let name = "alloc.vec.into_iter.IntoIter.Insts.CoreIterTraitsIteratorIterator.count";
+        guard(name, format!("returns ({name} (A := Unit) ({} : alloc.vec.into_iter.IntoIter U32)) (· == {}#usize)", vec32(xs), xs.to_vec().into_iter().count()));
+        let name = "core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.count";
+        guard(name, format!("returns (do let it ← core.slice.Slice.iter (Slice.from {lw} (by scalar_tac)); {name} it) (· == {}#usize)", xs.iter().count()));
+        let name = "core.iter.adapters.enumerate.Enumerate.Insts.CoreIterTraitsIteratorIteratorPairUsizeClause0_Item.count";
+        let script: Vec<Option<u32>> = xs.iter().map(|x| Some(*x)).chain([None, Some(5)]).collect();
+        guard(name, format!("returns (do let it ← core.iter.traits.iterator.Iterator.enumerate.default {}; {name} scripted it) (· == {}#usize)",
+            opts32(&script), Script(script.iter().copied().collect()).enumerate().count()));
+        for c in [1usize, 2, 4] {
+            let name = "core.slice.iter.ChunksExact.Insts.CoreIterTraitsIteratorIteratorSharedASlice.count";
+            guard(name, format!("returns (do let it ← core.slice.Slice.chunks_exact (Slice.from {lw} (by scalar_tac)) {c}#usize; {name} it) (· == {}#usize)", xs.chunks_exact(c).count()));
+        }
+        let name = "core.array.iter.IntoIter.Insts.CoreIterTraitsIteratorIterator.sum";
+        if xs.len() == 3 {
+            let a: [usize; 3] = [xs[0] as usize, xs[1] as usize, xs[2] as usize];
+            guard(name, format!("returns (do let it ← Array.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter (Array.from {} (by decide) : Array Usize 3#usize); {name} Usize.Insts.CoreIterTraitsAccumSumUsize it) (· == {}#usize)",
+                format!("[{}]", a.iter().map(|x| format!("{x}#usize")).collect::<Vec<_>>().join(", ")), a.into_iter().sum::<usize>()));
+        }
+        // Drain::sum over usize
+        let name = "alloc.vec.drain.Drain.Insts.CoreIterTraitsIteratorIterator.sum";
+        let us: Vec<usize> = xs.iter().map(|x| *x as usize).collect();
+        guard(name, format!("returns ({name} Usize.Insts.CoreIterTraitsAccumSumUsize (⟨[{}]⟩ : alloc.vec.drain.Drain Usize Unit)) (· == {}#usize)",
+            us.iter().map(|x| format!("{x}#usize")).collect::<Vec<_>>().join(", "), us.clone().drain(..).sum::<usize>()));
+        // Vec: Extend<&T>, and Box<[T]>: FromIterator
+        let mut e = vec![9u32];
+        e.extend(xs.iter());
+        let name = "alloc.vec.Vec.Insts.CoreIterTraitsCollectExtendSharedAT.extend";
+        let script: Vec<Option<u32>> = xs.iter().map(|x| Some(*x)).collect();
+        guard(name, format!("returns ({name} Unit core.marker.CopyU32 scriptInto {} {}) (fun v => v.val == {})", vec32(&[9]), opts32(&script), words(&e)));
+        let name = "BoxSlice.Insts.CoreIterTraitsCollectFromIterator.from_iter";
+        let mut with_gap = script.clone();
+        with_gap.push(None);
+        with_gap.push(Some(77));
+        let b: Box<[u32]> = Script(with_gap.iter().copied().collect()).collect();
+        guard(name, format!("returns ({name} scriptInto {}) (fun s => s.val == {})", opts32(&with_gap), words(&b)));
+    }
+    // Range<u32>::count
+    for (a, b) in [(0u32, 0u32), (2, 7), (7, 2), (u32::MAX - 1, u32::MAX)] {
+        let name = "core.ops.range.Range.Insts.CoreIterTraitsIteratorIterator.count";
+        guard(name, format!("returns ({name} core.iter.range.StepU32 {{ start := {a}#u32, «end» := {b}#u32 }}) (· == {}#usize)", (a..b).count()));
+    }
+    // str: Bytes::all, Chars::count
+    for t in ["", "ab", "héllo", "z€y"] {
+        for (n, bad) in [(128u8, 0u8), (200, 0xc3)] {
+            let r = panicked(|| t.bytes().all(|b| { if b == bad && bad != 0 { panic!() } b < n }));
+            let name = "core.str.iter.Bytes.Insts.CoreIterTraitsIteratorIteratorU8.all";
+            let cb = format!("(⟨⟨fun _ b => if b == {bad}#u8 && {bad}#u8 != 0#u8 then fail .panic else ok (decide (b.val < {n}))⟩, fun u b => if b == {bad}#u8 && {bad}#u8 != 0#u8 then fail .panic else ok (decide (b.val < {n}), u)⟩ : core.ops.function.FnMut Unit U8 Bool)");
+            let call = format!("do let it ← core.str.Str.bytes {}; let (r, _) ← {name} {cb} it (); ok r", lstr(t));
+            match r { Some(v) => guard(name, format!("returns ({call}) (· == {v})")), None => guard(name, format!("panics ({call})")) }
+        }
+        // String: From<Box<str>>, From<Cow<str>> (borrowed and owned)
+        let name = "alloc.string.String.Insts.CoreConvertFromBoxStr.from";
+        guard(name, format!("returns ({name} {}) (· == \"{}\")", lstr(t), String::from(Box::<str>::from(t))));
+        let name = "alloc.string.String.Insts.CoreConvertFromCowAStrString.from";
+        guard(name, format!("returns ({name} (.Borrowed {})) (· == \"{}\")", lstr(t), String::from(std::borrow::Cow::Borrowed(t))));
+        guard(name, format!("returns ({name} (.Owned \"{t}\")) (· == \"{}\")", String::from(std::borrow::Cow::<str>::Owned(t.to_string()))));
+    }
+    // Zip over non-fused sources: all/any/find/position/count, with a pair predicate failing at a position.
+    let scripts: [&[Option<u32>]; 3] = [&[], &[Some(1), Some(2), Some(3)], &[Some(4), None, Some(6)]];
+    let q = |xs: &[Option<u32>]| Script(xs.iter().copied().collect());
+    for a in scripts {
+        for b in scripts {
+            let build = format!("core.iter.traits.iterator.Iterator.zip.trait_default scripted scriptInto {} {}", opts32(a), opts32(b));
+            let next = "core.iter.adapters.zip.Zip.Insts.CoreIterTraitsIteratorIteratorPair.next scripted scripted";
+            let k = a.len().max(b.len()) + 2;
+            for (n, bad) in [(6u32, u32::MAX), (6, 2)] {
+                for member in ["all", "any", "find", "position"] {
+                    let name = format!("core.iter.adapters.zip.Zip.Insts.CoreIterTraitsIteratorIteratorPair.{member}");
+                    let mut it = q(a).zip(q(b));
+                    let r = panicked(|| match member {
+                        "all" => it.all(|(x, y)| { if x == bad { panic!() } x + y < n }).to_string(),
+                        "any" => it.any(|(x, y)| { if x == bad { panic!() } x + y < n }).to_string(),
+                        "find" => match it.find(|(x, y)| { if *x == bad { panic!() } x + y < n }) { Some((x, y)) => format!("(some ({x}#u32, {y}#u32))"), None => "(none : Option (U32 × U32))".into() },
+                        _ => option(it.position(|(x, y)| { if x == bad { panic!() } x + y < n }), |p| format!("{p}#usize")).replace("none", "(none : Option Usize)"),
+                    });
+                    let call = format!("do let it ← {build}; let (r, it) ← {name} scripted scripted (pairLess {n}#u32 {bad}#u32) it []");
+                    match r {
+                        Some(v) => {
+                            let rest: Vec<Option<(u32, u32)>> = (0..k).map(|_| it.next()).collect();
+                            guard(&name, format!("returns ({call}; let (xs, _) ← pull ({next}) {k} it; ok (r, xs)) (fun (r, xs) => r == {v} && xs == {})", pairs32(&rest)));
+                        }
+                        None => guard(&name, format!("panics ({call}; ok r)")),
+                    }
+                }
+            }
+            let name = "core.iter.adapters.zip.Zip.Insts.CoreIterTraitsIteratorIteratorPair.count";
+            guard(name, format!("returns (do let it ← {build}; {name} scripted scripted it) (· == {}#usize)", q(a).zip(q(b)).count()));
+        }
     }
 }

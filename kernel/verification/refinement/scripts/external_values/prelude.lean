@@ -182,3 +182,22 @@ private def tracedWiden (bad : U32) : core.ops.function.FnMut (List U32) U32 Usi
     if x == bad then fail .panic
     else if h : x.val + 1 < 2 ^ UScalarTy.Usize.numBits then ok (Usize.ofNatCore (x.val + 1) h)
     else fail .integerOverflow⟩
+
+/-- A `usize` source replaying a script of `next` results, `none` included (not fused). -/
+private def scriptedU : core.iter.traits.iterator.Iterator (List (Option Usize)) Usize :=
+  { next := fun s => match s with | [] => ok (none, []) | x :: r => ok (x, r) }
+
+/-- `x < n` over `usize`, recording each operand; panics on the operand `bad`. -/
+private def tracedLessU (n bad : Usize) : core.ops.function.FnMut (List Usize) Usize Bool where
+  call_mut := fun seen x => if x == bad then fail .panic else ok (decide (x.val < n.val), seen ++ [x])
+  FnOnceInst := ⟨fun _ x => if x == bad then fail .panic else ok (decide (x.val < n.val))⟩
+
+/-- The Rust source `Deque`: `next` pops the front, `next_back` pops the back. -/
+private def dequeDE : core.iter.traits.double_ended.DoubleEndedIterator (List U32) U32 where
+  iteratorInst := { next := fun s => match s with | [] => ok (none, []) | x :: r => ok (some x, r) }
+  next_back := fun s => match s.getLast? with | none => ok (none, []) | some x => ok (some x, s.dropLast)
+
+/-- `a + b < n` on pairs, recording each operand; panics when the first component is `bad`. -/
+private def pairLess (n bad : U32) : core.ops.function.FnMut (List (U32 × U32)) (U32 × U32) Bool where
+  call_mut := fun seen p => if p.1 == bad then fail .panic else ok (decide (p.1.val + p.2.val < n.val), seen ++ [p])
+  FnOnceInst := ⟨fun _ p => if p.1 == bad then fail .panic else ok (decide (p.1.val + p.2.val < n.val))⟩

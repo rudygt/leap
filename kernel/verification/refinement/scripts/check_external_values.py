@@ -140,8 +140,8 @@ def main():
         examples = kernel / "examples"
         (examples / "external_values.rs").write_text(probe.read_text() + kernel_values(decls, linked))
         with (output / "rust-values.tsv").open("w") as results:
-            subprocess.run(["rustup", "run", "nightly-2026-09-17", "cargo", "run", "--quiet", "--locked", "--example", "external_values"],
-                           cwd=kernel, stdout=results, check=True)
+            subprocess.run(["rustup", "run", "nightly-2026-09-17", "cargo", "run", "--quiet", "--locked", "--release", "--example", "external_values"],
+                           cwd=kernel, stdout=results, env=reserve_classes.RELEASE_ENV, check=True)
     records = [line.split("\t") for line in (output / "rust-values.tsv").read_text().splitlines()]
     if not records or any(len(row) != 2 for row in records):
         raise ValueError("invalid Rust comparison inventory")
