@@ -67,6 +67,8 @@ def main():
                 and "→" not in split_binders_and_type(signature)[1]}
     probe = Path(__file__).parent / "external_values" / "probe.rs"
     with stamped_kernel() as kernel:
+        with (kernel / "src/storage.rs").open("a") as source:
+            source.write("\npub(crate) fn dense_probe_words(idx: &packed::DenseIndex) -> &[u32] { idx.as_slice() }\n")
         examples = kernel / "examples"
         (examples / "external_values.rs").write_text(probe.read_text() + kernel_values(decls, linked))
         with (output / "rust-values.tsv").open("w") as results:
@@ -83,6 +85,8 @@ def main():
     reserve_classes.check(output)
     row = "std.collections.hash.map.HashMap.reserve"
     missing, outstanding = coverage.write_coverage(output, [*records, (row, "")], inventory, sources, manual, required)
+    asserted = {name for name, equation in records if equation.endswith(" /- asserted Rust property -/")}
+    print(f"{len(asserted)} directly compared declarations have a literal expected value backed by a Rust property check.")
     errors = []
     if missing or (required - names):
         errors.append("missing Rust comparisons for values or literal bodies: " + ", ".join(sorted(set(missing) | (required - names))))

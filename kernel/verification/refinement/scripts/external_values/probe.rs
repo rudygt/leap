@@ -1,4 +1,4 @@
-#![feature(try_reserve_kind)]
+#![feature(fn_traits, try_reserve_kind)]
 #![allow(dead_code, unused_imports, deprecated)]
 // This example is compiled beside the stamped kernel source and its locked dependencies.
 include!("../src/modules.rs");
@@ -12,6 +12,10 @@ use std::hash::{BuildHasher, Hasher};
 
 fn check(name: &str, applied: &str, result: impl std::fmt::Display) {
     println!("{name}\t{name}{applied} = {result}");
+}
+
+fn checked_property(name: &str, applied: &str, expected: &str) {
+    check(name, applied, format!("{expected} /- asserted Rust property -/"));
 }
 
 fn main() {
@@ -30,6 +34,9 @@ fn main() {
     sequences();
     comparator_short_circuit();
     iterator_minimum();
+    shared_calls();
+    big_uint_representation();
+    dense_words();
     packed();
     let unit: () = Default::default();
     check(
@@ -50,19 +57,17 @@ fn main() {
     let text = String::new();
     check("alloc.string.String.new", "", format!("ok {text:?}"));
     let vec: Vec<u8> = Default::default();
-    check(
+    checked_property(
         "alloc.vec.Vec.Insts.CoreDefaultDefault.default",
         " U8",
         "ok (alloc.vec.Vec.new U8)",
     );
     assert!(vec.is_empty());
     let mut never = limits::CancelToken::never();
-    assert!(!never.poll() && !never.poll());
-    check(
-        "limits.CancelToken.never",
-        "",
-        "ok KernelModel.PollToken.never",
-    );
+    let first = never.poll();
+    let second = never.poll();
+    let name = "limits.CancelToken.never";
+    guard(name, format!("returns ({name} >>= limits.CancelToken.poll) (fun (a, t) => a == {first} && returns (limits.CancelToken.poll t) (fun (b, _) => b == {second}))"));
     for (name, value) in [("Zero.zero", BigUint::zero()), ("One.one", BigUint::one())] {
         check(
             &format!("num_bigint.biguint.BigUint.Insts.Num_traitsIdentities{name}"),
@@ -72,7 +77,7 @@ fn main() {
     }
     let builder: FxBuildHasher = Default::default();
     let FxBuildHasher = builder;
-    check(
+    checked_property(
         "rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault.default",
         "",
         "ok ()",
@@ -92,19 +97,19 @@ fn main() {
     let map: HashMap<u8, u32, FxBuildHasher> = Default::default();
     let set: HashSet<u8, FxBuildHasher> = Default::default();
     assert!(map.is_empty() && set.is_empty());
-    check(
+    checked_property(
         "std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default",
         " U8 U32 (S := Unit) ⟨ok ()⟩",
         "ok ⟨⟨[], by simp⟩, by simp⟩",
     );
-    check(
+    checked_property(
         "std.collections.hash.set.HashSetTSGlobal.Insts.CoreDefaultDefault.default",
         " U8 (S := Unit) ⟨ok ()⟩",
         "ok ⟨⟨⟨[], by simp⟩, by simp⟩⟩",
     );
     let small: SmallVec<[u32; 4]> = SmallVec::new();
     assert!(small.is_empty());
-    check(
+    checked_property(
         "smallvec.SmallVec.new",
         " (A := Array U32 4#usize) (Clause0_Item := U32) ⟨ok 4#usize⟩",
         "ok ⟨alloc.vec.Vec.new _⟩",
@@ -1175,6 +1180,94 @@ fn iterator_minimum() {
                 let message = payload.downcast_ref::<String>().expect("unexpected minimum panic");
                 assert!(message.contains("observed min override"));
                 guard(name, format!("panics {call}"));
+            }
+        }
+    }
+}
+
+fn shared_calls() {
+    use std::{cell::RefCell, panic::{catch_unwind, AssertUnwindSafe}};
+    for (method, is_mutable) in [
+        ("Fn.call", false), ("FnOnce.call_once", false), ("FnMut.call_mut", true),
+    ] {
+        let name = format!("Shared0F.Insts.CoreOpsFunction{method}");
+        for x in [0u32, 1, 23] {
+            let calls = RefCell::new(Vec::new());
+            let bias = 17;
+            let callee = |n: u32| {
+                calls.borrow_mut().push(n);
+                if n == 0 { std::panic::panic_any("refused callback"); }
+                bias + n
+            };
+            let mut shared = &callee;
+            let result = catch_unwind(AssertUnwindSafe(|| match method {
+                "Fn.call" => Fn::call(&shared, (x,)),
+                "FnOnce.call_once" => FnOnce::call_once(shared, (x,)),
+                "FnMut.call_mut" => FnMut::call_mut(&mut shared, (x,)),
+                _ => unreachable!(),
+            }));
+            assert_eq!(calls.borrow().as_slice(), [x]);
+            let call = format!("{name} sharedCallback {bias} {x}");
+            match result {
+                Ok(y) if is_mutable => guard(&name, format!("({call}).reducesTo ({y}, {bias})")),
+                Ok(y) => guard(&name, format!("({call}).reducesTo {y}")),
+                Err(p) => {
+                    assert_eq!(p.downcast_ref::<&str>(), Some(&"refused callback"));
+                    guard(&name, format!("panics ({call})"));
+                }
+            }
+            if method == "FnOnce.call_once" && x != 0 {
+                let again = Fn::call(&callee, (42,));
+                assert_eq!(calls.borrow().as_slice(), [x, 42]);
+                guard(&name, format!("({call} >>= fun _ => sharedCallback.call {bias} 42).reducesTo {again}"));
+            }
+        }
+    }
+}
+
+fn big_uint_representation() {
+    for digits in [vec![], vec![0], vec![0, 0], vec![1, 0, 0],
+                   vec![0, 1, 0], vec![u32::MAX, 1, u32::MAX, 5, 0]] {
+        let a = BigUint::new(digits.clone());
+        let target = "num_bigint.biguint.BigUint.digitsValue";
+        guard(target, format!("{target} {} == {a}", words(&digits)));
+        let canonical = BigUint::new(a.to_u32_digits());
+        for b in [canonical, &a + BigUint::one()] {
+            for target in ["num_bigint.biguint.instDecidableEqBigUint",
+                           "num_bigint.biguint.instDecidableEqBigUint.decEq"] {
+                guard(target, format!("(@decide _ ({target} ⟨{a}⟩ ⟨{b}⟩)) == {}", a == b));
+            }
+        }
+    }
+}
+
+fn dense_words() {
+    use std::{panic::{catch_unwind, AssertUnwindSafe}, sync::Arc};
+    struct Words([u32; 4]);
+    impl AsRef<[u8]> for Words {
+        fn as_ref(&self) -> &[u8] { bytemuck::cast_slice(&self.0) }
+    }
+    let raw = Arc::new(Words([0x0102_0304, 0x8000_00fe, 0, u32::MAX]));
+    let name = "storage.packed.DenseIndex.as_slice";
+    for range in [0..0, 0..16, 4..12, 0..3, 1..5, 2..6, 3..7, 1..1] {
+        let slice = &raw.as_ref().as_ref()[range.clone()];
+        let residue = slice.as_ptr() as usize % 4;
+        assert_eq!(residue, range.start % 4);
+        let image = flat::Image {
+            count: 0,
+            sections: vec![flat::Data::Loaded(raw.clone(), range)],
+        };
+        let idx = storage::packed::DenseIndex::new(&image, 1);
+        let call = format!("{name} (storage.packed.DenseIndex.ofBytes (Slice.from {} (by scalar_tac)) {residue})", bytes(slice));
+        let checked = bytemuck::try_cast_slice::<_,u32>(slice);
+        match catch_unwind(AssertUnwindSafe(|| storage::dense_probe_words(&idx))) {
+            Ok(actual) => {
+                assert_eq!(checked.unwrap(), actual);
+                guard(name, format!("returns ({call}) (fun s => s.val == {})", words(actual)));
+            }
+            Err(_) => {
+                assert!(checked.is_err());
+                guard(name, format!("panics ({call})"));
             }
         }
     }

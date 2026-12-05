@@ -73,3 +73,23 @@ private def overrideMin : core.cmp.Ord U32 :=
     min := fun best item =>
       if best.val = 3 ∧ item.val = 5 then fail .panic
       else ok (if item.val < best.val then item else best) }
+
+private def sharedCallback : core.ops.function.Fn Nat Nat Nat where
+  call bias x := if x = 0 then fail .panic else ok (bias + x)
+  FnMutInst := {
+    call_mut := fun _ _ => fail .assertionFailure
+    FnOnceInst := ⟨fun _ _ => fail .assertionFailure⟩ }
+
+example {A F T : Type} (f : core.ops.function.Fn F A T) (c : F) (x : A) :
+    Shared0F.Insts.CoreOpsFunctionFn.call f c x = f.call c x := rfl
+
+example {A F T : Type} (f : core.ops.function.Fn F A T) (c : F) (x : A) :
+    Shared0F.Insts.CoreOpsFunctionFnOnce.call_once f c x = f.call c x := rfl
+
+example {A F T : Type} (f : core.ops.function.Fn F A T) (c : F) (x : A) :
+    Shared0F.Insts.CoreOpsFunctionFnMut.call_mut f c x = (do
+      let y ← f.call c x
+      ok (y, c)) := rfl
+
+example (a b : num_bigint.biguint.BigUint) : a = b ↔ a.val = b.val :=
+  ⟨fun h => congrArg _ h, num_bigint.biguint.BigUint.ext⟩
