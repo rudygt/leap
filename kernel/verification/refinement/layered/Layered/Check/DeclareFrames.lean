@@ -1,3 +1,4 @@
+import Layered.Check.SpellingSearch
 import Layered.Check.FlushFrames
 import Layered.Check.IntoDecl
 import Layered.Check.QuotientPrimitiveFrame
@@ -124,74 +125,6 @@ private theorem env_insert_arc_tables {ev ev' : env.Environment} {d : alloc.sync
       · obtain ⟨ev1, hpu, h⟩ := bind_eq_ok h
         obtain ⟨_, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
         exact hput hpu rfl rfl rfl rfl
-
-private theorem cmpByteList_eq : ∀ xs ys : List U8, StdModel.cmpByteList xs ys = .eq → xs = ys
-  | [], [], _ => rfl
-  | [], _ :: _, h => by simp [StdModel.cmpByteList] at h
-  | _ :: _, [], h => by simp [StdModel.cmpByteList] at h
-  | a :: xs, b :: ys, h => by
-    unfold StdModel.cmpByteList at h
-    split at h
-    · cases h
-    · split at h
-      · cases h
-      · have hab : a = b := UScalar.eq_of_val_eq (by omega)
-        rw [hab, cmpByteList_eq xs ys h]
-
-private theorem binarySearchAux_ok_eq {T : Type _} {cmp : T → T → Result Ordering}
-    (hEq : ∀ a b, cmp a b = Result.ok .eq → a = b) (xs : List T) (target : T) :
-    ∀ fuel lo hi idx, StdModel.binarySearchAux cmp xs target fuel lo hi = Result.ok (.Ok idx) →
-      xs[idx]? = some target
-  | 0, _, _, _, h => by simp [StdModel.binarySearchAux] at h
-  | fuel + 1, lo, hi, idx, h => by
-    unfold StdModel.binarySearchAux at h
-    split at h
-    · cases Result.ok_injective h
-    · dsimp only at h
-      cases hget : xs[lo + (hi - lo) / 2]? with
-      | none => rw [hget] at h; cases Result.ok_injective h
-      | some v =>
-        rw [hget] at h
-        obtain ⟨ord, hord, h⟩ := bind_eq_ok h
-        cases ord with
-        | eq =>
-          cases core.result.Result.Ok.inj (Result.ok_injective h)
-          rw [hget, hEq v target hord]
-        | lt => exact binarySearchAux_ok_eq hEq xs target fuel _ hi idx h
-        | gt => exact binarySearchAux_ok_eq hEq xs target fuel lo _ idx h
-
-private theorem synthetic_position_some {text : Str} {idx : Usize}
-    (h : synthetic.position text = Result.ok (some idx)) :
-    synthetic.SPELLINGS.val[idx.val]? = some text := by
-  unfold synthetic.position at h
-  simp only [lift, bind_ok] at h
-  obtain ⟨r, hr, h⟩ := bind_eq_ok h
-  unfold core.result.Result.ok at h
-  cases r with
-  | Err _ => cases Result.ok_injective h
-  | Ok idx0 =>
-    cases Option.some.inj (Result.ok_injective h)
-    unfold core.slice.Slice.binary_search at hr
-    obtain ⟨r0, hr0, hr⟩ := bind_eq_ok hr
-    cases r0 with
-    | Err _ =>
-      dsimp only at hr
-      split at hr
-      · cases Result.ok_injective hr
-      · simp at hr
-    | Ok k =>
-      dsimp only at hr
-      split at hr
-      · rename_i hklt
-        cases core.result.Result.Ok.inj (Result.ok_injective hr)
-        have hStrCmp : ∀ a b : Str,
-            (Shared0A.Insts.CoreCmpOrd Str.Insts.CoreCmpOrd).cmp a b = Result.ok .eq → a = b := by
-          intro a b hab
-          unfold Shared0A.Insts.CoreCmpOrd Str.Insts.CoreCmpOrd Str.Insts.CoreCmpOrd.cmp at hab
-          exact (Slice.eq_iff a b).mpr (cmpByteList_eq a.val b.val (Result.ok_injective hab))
-        have h0 := binarySearchAux_ok_eq hStrCmp _ text _ _ _ k hr0
-        simpa [Array.to_slice, UScalar.ofNatCore] using h0
-      · simp at hr
 
 private theorem views_spelling_some_nameGet {self : parse.Input} {text : Str} {n : U32}
     (hNoLoc : storage.Map.impl.len U32.Insts.CoreHashHash core.cmp.EqU32
@@ -396,7 +329,7 @@ theorem views_context_ok {self self' : parse.Input} {ctx : alloc.sync.Arc synthe
             · simp at hres
             · rename_i v hv; cases Result.ok_injective hres; exact hv
           obtain ⟨text', ht', hng⟩ := hNames1 idx.val n hget
-          have hpos := synthetic_position_some ho
+          have hpos := synthetic_position_some_framing ho
           rw [hpos] at ht'
           cases Option.some.inj ht'
           exact hng

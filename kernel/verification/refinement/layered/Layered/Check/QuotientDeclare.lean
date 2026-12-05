@@ -1,3 +1,4 @@
+import Layered.Check.SpellingSearch
 import Layered.Check.WorldMatches
 import Layered.Check.CheckEq
 import Layered.Check.EnvNames
@@ -263,56 +264,10 @@ theorem engine_new_fields {t : term.Terms} {ev : env.Environment} {ctx : synthet
     rw [hv, WP.spec_ok] at clear
     exact ⟨rfl, fun eq => (same (hkey.trans eq)).elim, fun _ => clear⟩
 
-private theorem bsa_ok {T : Type} (cmp : T → T → Result Ordering) (hc : ∀ a b, ∃ o, cmp a b = ok o)
-    (xs : List T) (target : T) :
-    ∀ fuel lo hi, lo ≤ hi → ∃ r, StdModel.binarySearchAux cmp xs target fuel lo hi = ok r ∧
-      (∀ i, r = .Ok i → i ≤ hi) ∧ (∀ i, r = .Err i → i ≤ hi) := by
-  intro fuel
-  induction fuel with
-  | zero => intro lo hi hle; exact ⟨.Err lo, rfl, (fun _ h => by cases h), (fun _ h => by cases h; exact hle)⟩
-  | succ fuel ih =>
-    intro lo hi hle
-    unfold StdModel.binarySearchAux
-    by_cases hge : lo ≥ hi
-    · simp only [hge, ↓reduceIte]
-      exact ⟨.Err lo, rfl, (fun _ h => by cases h), (fun _ h => by cases h; exact hle)⟩
-    · simp only [hge, ↓reduceIte]
-      have hmid : lo + (hi - lo) / 2 < hi := by omega
-      cases xs[lo + (hi - lo) / 2]? with
-      | none => exact ⟨.Err lo, rfl, (fun _ h => by cases h), (fun _ h => by cases h; exact hle)⟩
-      | some v =>
-        obtain ⟨o, ho⟩ := hc v target
-        simp only [ho, bind_ok]
-        cases o with
-        | eq => exact ⟨.Ok _, rfl, (fun _ h => by cases h; omega), (fun _ h => by cases h)⟩
-        | lt =>
-          obtain ⟨r, hr, h1, h2⟩ := ih (lo + (hi - lo) / 2 + 1) hi (by omega)
-          exact ⟨r, hr, h1, h2⟩
-        | gt =>
-          obtain ⟨r, hr, h1, h2⟩ := ih lo (lo + (hi - lo) / 2) (by omega)
-          exact ⟨r, hr, fun i h => by have := h1 i h; omega, fun i h => by have := h2 i h; omega⟩
-
 /-- `synthetic::position` (`synthetic.rs`) always answers. -/
 theorem position_ok (text : Str) : ∃ r, synthetic.position text = ok r := by
-  unfold synthetic.position
-  simp only [lift, bind_ok, core.slice.Slice.binary_search]
-  obtain ⟨r, hr, h1, h2⟩ := bsa_ok (Shared0A.Insts.CoreCmpOrd.cmp Str.Insts.CoreCmpOrd) (fun a b => ⟨_, rfl⟩)
-    (Array.to_slice synthetic.SPELLINGS).val text ((Array.to_slice synthetic.SPELLINGS).val.length + 1) 0
-    (Array.to_slice synthetic.SPELLINGS).val.length (Nat.zero_le _)
-  have hlen : (Array.to_slice synthetic.SPELLINGS).val.length = spellingSlotCount.val := by
-    simpa only [Array.val_to_slice] using synthetic.SPELLINGS.property
-  simp only [hr, bind_ok]
-  have hb : ∀ i, i ≤ spellingSlotCount.val → i < 2 ^ UScalarTy.Usize.numBits := fun i hi => by
-    exact Nat.lt_of_le_of_lt hi spellingSlotCount.hBounds
-  cases r with
-  | Ok i =>
-    have := hb i (by have := h1 i rfl; omega)
-    simp only [this, ↓reduceDIte, bind_ok]
-    exact ⟨_, rfl⟩
-  | Err i =>
-    have := hb i (by have := h2 i rfl; omega)
-    simp only [this, ↓reduceDIte, bind_ok]
-    exact ⟨_, rfl⟩
+  obtain ⟨o, ho, _⟩ := synthetic_position_total_framing text
+  exact ⟨o, ho⟩
 
 /-- A live context's known constants are what their names resolve to. -/
 private theorem resolve_live (ev : env.Environment) (text : Str) :
