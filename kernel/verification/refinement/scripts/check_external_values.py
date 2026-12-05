@@ -60,6 +60,18 @@ def linked_case(index, target, equation):
     return [*commands, f"#check_case_reference {label} {target}"]
 
 
+def expected_side(name, equation):
+    if equation.endswith(" /- asserted Rust property -/"):
+        return "explicit Rust property assertion"
+    if name in {"core.mem.drop", "rustc_hash.FxBuildHasher.Insts.CoreCloneClone.clone"}:
+        return "literal unit outcome after Rust call"
+    if name in {"alloc.vec.Vec.reserve", "smallvec.SmallVec.with_capacity"}:
+        return "literal branch backed by Rust capacity assertions"
+    if "(refused : core.ops.function.FnOnce Unit " in equation:
+        return "refusal inferred from Rust callback invocation"
+    return "probe observation"
+
+
 def evaluate_cases(output, records, probe):
     prelude = probe.with_name("prelude.lean").read_text() + "\n" + probe.with_name("CaseReferences.lean").read_text()
     control = output / "Mistag.lean"
@@ -94,12 +106,12 @@ def evaluate_cases(output, records, probe):
     verified = {name for name, _ in records}
     with (output / "cases.tsv").open("w") as stream:
         writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
-        writer.writerow(("line", "symbol", "elaboration", "Rust_equation"))
+        writer.writerow(("line", "symbol", "elaboration", "Rust_equation", "expected_side"))
         for (name, eq), span in zip(records, spans, strict=True):
             status = "incomplete" if incomplete else "rejected" if any(i in failures for i in span) else "checked"
             if status != "checked":
                 verified.discard(name)
-            writer.writerow((span.start, name, status, eq))
+            writer.writerow((span.start, name, status, eq, expected_side(name, eq)))
     print(f"Rust comparison elaboration exit={proc.returncode} across {len(records)} equations", flush=True)
     return verified
 
@@ -146,8 +158,15 @@ def main():
     if verified != names:
         errors.append(f"Rust/linked equations failed: {output / 'equations.log'}")
     missing, outstanding = coverage.write_coverage(output, verified, relations, inventory, sources, manual, required)
-    asserted = {name for name, equation in records if name in verified and equation.endswith(" /- asserted Rust property -/")}
-    print(f"{len(asserted)} directly compared declarations have a literal expected value backed by a Rust property check.")
+    classified = {}
+    for name, equation in records:
+        if name in verified:
+            category = expected_side(name, equation)
+            symbols, count = classified.get(category, (set(), 0))
+            symbols.add(name)
+            classified[category] = symbols, count + 1
+    for category, (symbols, count) in sorted(classified.items()):
+        print(f"{category}: {count} equations across {len(symbols)} declarations")
     if missing or (required - verified):
         errors.append("missing Rust comparisons for values or literal bodies: " + ", ".join(sorted(set(missing) | (required - verified))))
     if outstanding:
