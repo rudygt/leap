@@ -66,7 +66,7 @@ def write_coverage(output, verified, relations, inventory, sources, manual, null
     stripped = {mod: strip_lean_comments(path.read_text()).splitlines() for mod, path in sources.items()}
     with (output / "linked-value-coverage.tsv").open("w") as stream:
         writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
-        writer.writerow(("name", "source", "line", "source_kind", "literal_or_table", "comparison", "rust_probes"))
+        writer.writerow(("name", "source", "line", "source_kind", "literal_or_table", "comparison", "rust_probes", "reason"))
         for n, row in sorted(inventory.items()):
             module, start, end = row["module"], row["selection"], row["end"]
             source = "\n".join(stripped[module][start - 1:end])
@@ -93,7 +93,11 @@ def write_coverage(output, verified, relations, inventory, sources, manual, null
             if (literal or n in nullary) and not examples:
                 missing.append(n)
             counts[method] += 1
-            writer.writerow((n, sources[module].relative_to(ROOT), start, kind, literal, method, ",".join(sorted(examples))))
+            reason = ""
+            if method == "no differential" and n == "core.str.iter.Chars.Insts.CoreIterTraitsIteratorIteratorChar.count":
+                reason = "The linked count calls core.str.iter.IteratorChars.next, which is opaque in Aeneas."
+            writer.writerow((n, sources[module].relative_to(ROOT), start, kind, literal, method,
+                             ",".join(sorted(examples)), reason))
     print(f"{len(inventory)} linked values: " + ", ".join(f"{n} {k}" for k,n in sorted(counts.items())))
     print("Dependency coverage describes a reached definition and does not compare that definition on every input.")
     return missing, outstanding
