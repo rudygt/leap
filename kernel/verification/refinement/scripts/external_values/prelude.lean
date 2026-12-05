@@ -160,3 +160,14 @@ private def defaultU32 : core.default.Default U32 := ⟨ok 0#u32⟩
 private def eqFailingAt (bad : U32) : core.cmp.PartialEq U32 U32 where
   eq := fun a b => if a == bad || b == bad then fail .panic else ok (a == b)
   ne := fun a b => if a == bad || b == bad then fail .panic else ok (a != b)
+
+/-- The Rust element `Probe(x)`'s `PartialOrd`: `partial_cmp` compares `x` and panics when either side is
+`bad`; `lt`, `le`, `gt` and `ge` are the trait defaults over it, as in Rust. -/
+private def ordFailingAt (bad : U32) : core.cmp.PartialOrd U32 U32 where
+  partialEqInst := eqFailingAt bad
+  partial_cmp := fun a b =>
+    if a == bad || b == bad then fail .panic
+    else ok (some (if a.val < b.val then .lt else if a.val = b.val then .eq else .gt))
+
+/-- The Rust `impl From<u8> for Wrap`: `Wrap(x as u32 + 1000)`. -/
+private def fromWrap : core.convert.From U32 U8 := ⟨fun x => ok (U32.ofNatCore (x.val + 1000) (by scalar_tac))⟩

@@ -34,6 +34,7 @@ fn main() {
     composite_hashes();
     basics();
     texts_and_vecs();
+    tuples_and_numbers();
     texts();
     collections();
     adapters();
@@ -1756,6 +1757,12 @@ impl PartialEq for Probe {
         self.0 == o.0
     }
 }
+impl PartialOrd for Probe {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        if self.0 == self.1 || o.0 == o.1 { panic!("bad") }
+        self.0.partial_cmp(&o.0)
+    }
+}
 
 fn basics() {
     // Result
@@ -2004,4 +2011,138 @@ fn texts_and_vecs() {
             }
         }
     }
+}
+
+fn bound32(b: std::ops::Bound<&u32>) -> &'static str {
+    match b {
+        std::ops::Bound::Included(_) => "Included",
+        std::ops::Bound::Excluded(_) => "Excluded",
+        std::ops::Bound::Unbounded => "Unbounded",
+    }
+}
+
+fn tuples_and_numbers() {
+    let p = |x: u32, bad: u32| Probe(x, bad);
+    // Pairs, triples, quadruples and quintuples through components that panic on one operand: the component
+    // comparisons Rust makes, in order, and their short-circuits.
+    let vals = [[1u32, 2, 3, 4, 5], [1, 2, 3, 4, 6], [1, 9, 3, 4, 5], [7, 2, 3, 4, 5]];
+    for a in vals {
+        for b in vals {
+            for bad in [u32::MAX, 1, 2, 3, 9] {
+                let q = |v: [u32; 5]| v.map(|x| p(x, bad));
+                let (x, y) = (q(a), q(b));
+                let eqs = |n: usize| (0..n).map(|_| format!("(eqFailingAt {bad}#u32)")).collect::<Vec<_>>().join(" ");
+                let ords = |n: usize| (0..n).map(|_| format!("(ordFailingAt {bad}#u32)")).collect::<Vec<_>>().join(" ");
+                let tup = |v: [u32; 5], n: usize| format!("({})", v[..n].iter().map(|x| format!("{x}#u32")).collect::<Vec<_>>().join(", "));
+                let mut emit = |name: &str, insts: String, n: usize, r: Option<bool>| {
+                    let call = format!("{name} {insts} {} {}", tup(a, n), tup(b, n));
+                    match r {
+                        Some(v) => guard(name, format!("returns ({call}) (· == {v})")),
+                        None => guard(name, format!("panics ({call})")),
+                    }
+                };
+                emit("Pair.Insts.CoreCmpPartialEqPair.eq", eqs(2), 2, panicked(|| (x[0], x[1]) == (y[0], y[1])));
+                emit("Pair.Insts.CoreCmpPartialEqPair.ne", eqs(2), 2, panicked(|| (x[0], x[1]) != (y[0], y[1])));
+                emit("Pair.Insts.CoreCmpPartialOrdPair.gt", ords(2), 2, panicked(|| (x[0], x[1]) > (y[0], y[1])));
+                emit("TupleVUT.Insts.CoreCmpPartialEqTupleVUT.eq", eqs(3), 3, panicked(|| (x[0], x[1], x[2]) == (y[0], y[1], y[2])));
+                emit("TupleVUT.Insts.CoreCmpPartialEqTupleVUT.ne", eqs(3), 3, panicked(|| (x[0], x[1], x[2]) != (y[0], y[1], y[2])));
+                emit("TupleWVUT.Insts.CoreCmpPartialEqTupleWVUT.eq", eqs(4), 4, panicked(|| (x[0], x[1], x[2], x[3]) == (y[0], y[1], y[2], y[3])));
+                emit("TupleWVUT.Insts.CoreCmpPartialEqTupleWVUT.ne", eqs(4), 4, panicked(|| (x[0], x[1], x[2], x[3]) != (y[0], y[1], y[2], y[3])));
+                emit("TupleXWVUT.Insts.CoreCmpPartialEqTupleXWVUT.ne", eqs(5), 5, panicked(|| (x[0], x[1], x[2], x[3], x[4]) != (y[0], y[1], y[2], y[3], y[4])));
+            }
+        }
+    }
+    // Ord for references delegates to the referent's.
+    for (a, b) in [(1u32, 2u32), (2, 2), (3, 2)] {
+        let name = "Shared0A.Insts.CoreCmpOrd.cmp";
+        guard(name, format!("returns ({name} core.cmp.OrdU32 {a}#u32 {b}#u32) (· == {})", ordering(Ord::cmp(&&a, &&b))));
+    }
+    // Range bounds
+    let r = 2u32..5;
+    let name = "core.ops.range.Range.Insts.CoreOpsRangeRangeBounds.start_bound";
+    let sb = std::ops::RangeBounds::start_bound(&r);
+    guard(name, format!("returns ({name} {{ start := 2#u32, «end» := 5#u32 }}) (fun b => match b with | .{} v => v == 2#u32 | _ => false)", bound32(sb)));
+    let name = "core.ops.range.Range.Insts.CoreOpsRangeRangeBounds.end_bound";
+    let eb = std::ops::RangeBounds::end_bound(&r);
+    guard(name, format!("returns ({name} {{ start := 2#u32, «end» := 5#u32 }}) (fun b => match b with | .{} v => v == 5#u32 | _ => false)", bound32(eb)));
+    let rf = 2u32..;
+    let name = "core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds.start_bound";
+    guard(name, format!("returns ({name} {{ start := 2#u32 }}) (fun b => match b with | .{} v => v == 2#u32 | _ => false)", bound32(std::ops::RangeBounds::start_bound(&rf))));
+    let name = "core.ops.range.RangeFrom.Insts.CoreOpsRangeRangeBounds.end_bound";
+    guard(name, format!("returns ({name} {{ start := 2#u32 }}) (fun | .{} => true | _ => false)", bound32(std::ops::RangeBounds::end_bound(&rf))));
+    let full = ..;
+    let name = "core.ops.range.RangeFull.Insts.CoreOpsRangeRangeBounds.start_bound";
+    guard(name, format!("returns ({name} U32 ()) (fun | .{} => true | _ => false)", bound32(<std::ops::RangeFull as std::ops::RangeBounds<u32>>::start_bound(&full))));
+    let name = "core.ops.range.RangeFull.Insts.CoreOpsRangeRangeBounds.end_bound";
+    guard(name, format!("returns ({name} U32 ()) (fun | .{} => true | _ => false)", bound32(<std::ops::RangeFull as std::ops::RangeBounds<u32>>::end_bound(&full))));
+    // NonZero<usize>
+    for n in [1usize, 7, 1 << 31] {
+        let nz = std::num::NonZeroUsize::new(n).unwrap();
+        let name = "core.num.nonzero.NonZero.get";
+        guard(name, format!("returns ({name} Usize.Insts.CoreNumNonzeroZeroablePrimitiveNonZeroUsizeInner (.mkUsize ⟨{n}#usize, by decide⟩)) (· == {}#usize)", nz.get()));
+        let name = "core.num.niche_types.NonZeroUsizeInner.Insts.CoreCloneClone.clone";
+        guard(name, format!("returns ({name} ⟨{n}#usize, by decide⟩) (·.val == {}#usize)", nz.clone().get()));
+    }
+    // usize + &usize and &usize + &usize with overflow; u64 -> usize; &u64 & u64
+    for (a, b) in [(0usize, 0usize), (3, 4), (usize::MAX, 0), (usize::MAX, 1), (usize::MAX / 2 + 1, usize::MAX / 2 + 1)] {
+        let name = "Usize.Insts.CoreOpsArithAddShared0UsizeUsize.add";
+        match panicked(|| a + &b) {
+            Some(v) => guard(name, format!("returns ({name} {} {}) (· == {})", usz(a), usz(b), usz(v))),
+            None => guard(name, format!("overflows ({name} {} {})", usz(a), usz(b))),
+        }
+        let name = "Shared1Usize.Insts.CoreOpsArithAddShared0UsizeUsize.add";
+        match panicked(|| &a + &b) {
+            Some(v) => guard(name, format!("returns ({name} {} {}) (· == {})", usz(a), usz(b), usz(v))),
+            None => guard(name, format!("overflows ({name} {} {})", usz(a), usz(b))),
+        }
+    }
+    for x in [0u64, 5, u64::MAX] {
+        let name = "Usize.Insts.CoreConvertTryFromU64TryFromIntError.try_from";
+        let got = <usize as TryFrom<u64>>::try_from(x);
+        let test = match got {
+            Ok(v) => format!("fun r => match r with | .Ok v => v == {} | .Err _ => false", usz(v)),
+            Err(_) => "fun r => match r with | .Err _ => true | .Ok _ => false".into(),
+        };
+        guard(name, format!("returns ({name} {x}#u64) ({test})"));
+        for y in [0u64, 0xff00, u64::MAX] {
+            let name = "Shared0U64.Insts.CoreOpsBitBitAndU64U64.bitand";
+            guard(name, format!("returns ({name} {x}#u64 {y}#u64) (· == {}#u64)", &x & y));
+        }
+    }
+    // AsRef::as_ref of Arc and Into::into, each as the function item's FnOnce instance.
+    fn call_once<A, R, F: FnOnce(A) -> R>(f: F, a: A) -> R {
+        f(a)
+    }
+    let arc = std::sync::Arc::new(42u32);
+    let name = "alloc.sync.AsRefArcT.as_ref.Insts.CoreOpsFunctionFnOnceTupleShared0ArcShared0T.call_once";
+    guard(name, format!("returns ({name} Unit () (alloc.sync.Arc.new 42#u32)) (· == {}#u32)",
+        call_once(<std::sync::Arc<u32> as AsRef<u32>>::as_ref, &arc)));
+    struct Wrap(u32);
+    impl From<u8> for Wrap {
+        fn from(x: u8) -> Wrap { Wrap(x as u32 + 1000) }
+    }
+    for x in [0u8, 7, 255] {
+        let name = "core.convert.Into.into.Insts.CoreOpsFunctionFnOnceTupleTU.call_once";
+        let w: Wrap = call_once(<u8 as Into<Wrap>>::into, x);
+        guard(name, format!("returns ({name} fromWrap () {x}#u8) (· == {}#u32)", w.0));
+    }
+    // &[T] != [U; N] through the failing element
+    let base = [3u32, 8, 1];
+    for other in [[3u32, 8, 1], [3, 9, 1], [4, 8, 1]] {
+        for bad in [u32::MAX, 8, 1] {
+            let s: Vec<Probe> = base.iter().map(|x| Probe(*x, bad)).collect();
+            let o: [Probe; 3] = other.map(|x| Probe(x, bad));
+            let name = "Shared0Slice.Insts.CoreCmpPartialEqArray.ne";
+            let call = format!("{name} (eqFailingAt {bad}#u32) (Slice.from {} (by scalar_tac)) (Array.from {} (by decide) : Array U32 3#usize)", words(&base), words(&other));
+            match panicked(|| <&[Probe] as PartialEq<[Probe; 3]>>::ne(&s.as_slice(), &o)) {
+                Some(r) => guard(name, format!("returns ({call}) (· == {r})")),
+                None => guard(name, format!("panics ({call})")),
+            }
+        }
+    }
+}
+
+/// A `usize` literal; values of 2^32 and above are given at the pinned 64-bit width, as the gate does.
+fn usz(n: usize) -> String {
+    if n < 1 << 32 { format!("{n}#usize") } else { format!("(UScalar.mk (BitVec.ofNat _ {n}) : Usize)") }
 }
