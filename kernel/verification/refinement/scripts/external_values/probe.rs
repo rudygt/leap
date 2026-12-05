@@ -35,6 +35,7 @@ fn main() {
     basics();
     texts_and_vecs();
     tuples_and_numbers();
+    iterators();
     texts();
     collections();
     adapters();
@@ -2145,4 +2146,159 @@ fn tuples_and_numbers() {
 /// A `usize` literal; values of 2^32 and above are given at the pinned 64-bit width, as the gate does.
 fn usz(n: usize) -> String {
     if n < 1 << 32 { format!("{n}#usize") } else { format!("(UScalar.mk (BitVec.ofNat _ {n}) : Usize)") }
+}
+
+fn iterators() {
+    let lists: [&[u32]; 4] = [&[], &[1, 2], &[1, 6, 2, 9], &[7, 8]];
+    for xs in lists {
+        let ls = format!("(Slice.from ({} : List U32) (by scalar_tac))", words(xs));
+        for (n, bad) in [(5u32, u32::MAX), (5, 6), (8, 2)] {
+            let name = "core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.any";
+            let mut it = xs.iter();
+            let r = panicked(|| { let v = it.any(|x| { if *x == bad { panic!() } *x < n }); (v, it.as_slice().to_vec()) });
+            let call = format!("do let it ← core.slice.Slice.iter {ls}; {name} (tracedLess {n}#u32 {bad}#u32) it []");
+            match r {
+                Some((v, rest)) => guard(name, format!("returns ({call}) (fun (v, it) => v == {v} && it.slice.val.drop it.i == {})", words(&rest))),
+                None => guard(name, format!("panics ({call})")),
+            }
+            let mut it = xs.iter();
+            let r = panicked(|| { let v = it.all(|x| { if *x == bad { panic!() } *x < n }); (v, it.as_slice().to_vec()) });
+            let name = "core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.all";
+            let call = format!("do let it ← core.slice.Slice.iter {ls}; {name} (tracedLess {n}#u32 {bad}#u32) it []");
+            match r {
+                Some((v, rest)) => guard(name, format!("returns ({call}) (fun (v, it) => v == {v} && it.slice.val.drop it.i == {})", words(&rest))),
+                None => guard(name, format!("panics ({call})")),
+            }
+            let mut it = xs.iter();
+            let r = panicked(|| { let v = it.find(|x| { if **x == bad { panic!() } **x < n }).copied(); (v, it.as_slice().to_vec()) });
+            let name = "core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.find";
+            let call = format!("do let it ← core.slice.Slice.iter {ls}; {name} (tracedLess {n}#u32 {bad}#u32) it []");
+            match r {
+                Some((v, rest)) => guard(name, format!("returns ({call}) (fun (v, it) => v == {} && it.slice.val.drop it.i == {})", opt32(v), words(&rest))),
+                None => guard(name, format!("panics ({call})")),
+            }
+            let mut it = xs.iter();
+            let r = panicked(|| { let v = it.position(|x| { if *x == bad { panic!() } *x < n }); (v, it.as_slice().to_vec()) });
+            let name = "core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.position";
+            let call = format!("do let it ← core.slice.Slice.iter {ls}; {name} (tracedLess {n}#u32 {bad}#u32) it []");
+            match r {
+                Some((v, rest)) => guard(name, format!("returns ({call}) (fun (v, it) => v == {} && it.slice.val.drop it.i == {})",
+                    option(v, |p| format!("{p}#usize")).replace("none", "(none : Option Usize)"), words(&rest))),
+                None => guard(name, format!("panics ({call})")),
+            }
+        }
+        // &Vec and &mut Vec into_iter
+        let v = xs.to_vec();
+        let name = "SharedAVec.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter";
+        let it = (&v).into_iter();
+        guard(name, format!("returns ({name} Unit {}) (fun it => it.slice.val.drop it.i == {})", vec32(xs), words(it.as_slice())));
+        let name = "MutAVec.Insts.CoreIterTraitsCollectIntoIteratorMutATIterMut.into_iter";
+        // The borrow's write-back, with nothing written through it, gives back the vector.
+        let mut w = v.clone();
+        let _ = (&mut w).into_iter();
+        guard(name, format!("returns (do let (it, back) ← {name} Unit {}; ok (back it)) (fun v => v.val == {})", vec32(xs), words(&w)));
+    }
+    // arrays: into_iter, then all and next
+    for a in [[1u32, 2, 3], [4, 9, 1]] {
+        let la = format!("(Array.from {} (by decide) : Array U32 3#usize)", words(&a));
+        let name = "Array.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter";
+        let it = a.into_iter();
+        guard(name, format!("returns ({name} {la}) (fun it => it.remaining == {})", words(it.as_slice())));
+        for (n, bad) in [(5u32, u32::MAX), (5, 9), (2, 3)] {
+            let mut it = a.into_iter();
+            let r = panicked(|| { let v = it.all(|x| { if x == bad { panic!() } x < n }); (v, it.as_slice().to_vec()) });
+            let name = "core.array.iter.IntoIter.Insts.CoreIterTraitsIteratorIterator.all";
+            let call = format!("do let it ← Array.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter {la}; {name} (tracedLess {n}#u32 {bad}#u32) it []");
+            match r {
+                Some((v, rest)) => guard(name, format!("returns ({call}) (fun (v, it) => v == {v} && it.remaining == {})", words(&rest))),
+                None => guard(name, format!("panics ({call})")),
+            }
+        }
+        let mut it = a.into_iter();
+        let got: Vec<Option<u32>> = (0..5).map(|_| it.next()).collect();
+        let name = "core.array.iter.IntoIter.Insts.CoreIterTraitsIteratorIterator.next";
+        guard(name, format!("returns (do let it ← Array.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter {la}; pull ({name}) 5 it) (fun (xs, _) => xs == {})", opts32(&got)));
+    }
+    // Drain
+    for (lo, hi) in [(0usize, 0usize), (1, 3), (0, 4)] {
+        let mut v = vec![5u32, 6, 7, 8];
+        let mut d = v.drain(lo..hi);
+        let got: Vec<Option<u32>> = (0..6).map(|_| d.next()).collect();
+        let drained: Vec<u32> = vec![5u32, 6, 7, 8][lo..hi].to_vec();
+        let name = "alloc.vec.drain.Drain.Insts.CoreIterTraitsIteratorIterator.next";
+        guard(name, format!("returns (pull ({name} (A := Unit)) 6 ⟨{}⟩) (fun (xs, _) => xs == {})", words(&drained), opts32(&got)));
+    }
+    // Chars::next_back over multibyte text
+    for t in ["", "ab", "héllo", "z€y"] {
+        let mut c = t.chars();
+        let got: Vec<String> = (0..t.chars().count() + 2).map(|_| match c.next_back() { Some(ch) => format!("some '{ch}'"), None => "none".into() }).collect();
+        let name = "core.str.iter.Chars.Insts.CoreIterTraitsDouble_endedDoubleEndedIteratorChar.next_back";
+        guard(name, format!("returns (do let c ← core.str.Str.chars {}; pull {name} {} c) (fun (xs, _) => xs == ([{}] : List (Option Char)))", lstr(t), got.len(), got.join(", ")));
+    }
+    // Adapter methods, credited through consumption: Map::sum/chain/filter, Chain::chain/map, Filter::count,
+    // TakeWhile::map, over scripted sources (not fused) with callbacks failing at a position.
+    let scripts: [&[Option<u32>]; 3] = [&[], &[Some(1), Some(2), Some(3)], &[Some(1), None, Some(3), Some(9)]];
+    let q = |xs: &[Option<u32>]| Script(xs.iter().copied().collect());
+    for script in scripts {
+        let src = opts32(script);
+        for bad in [u32::MAX, 3] {
+            // Map::sum
+            let r = panicked(|| q(script).map(|x| { if x == bad { panic!() } x as usize + 1 }).sum::<usize>());
+            let name = "core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.sum";
+            let call = format!("{name} scripted (tracedWiden {bad}#u32) Usize.Insts.CoreIterTraitsAccumSumUsize ⟨{src}, []⟩");
+            match r {
+                Some(v) => guard(name, format!("returns ({call}) (· == {v}#usize)")),
+                None => guard(name, format!("panics ({call})")),
+            }
+            // Filter::count
+            let seen = std::cell::RefCell::new(Vec::new());
+            let r = panicked(|| q(script).filter(|x| { if *x == bad { panic!() } seen.borrow_mut().push(*x); *x < 5 }).count());
+            let name = "core.iter.adapters.filter.Filter.Insts.CoreIterTraitsIteratorIterator.count";
+            let call = format!("{name} scripted (tracedLess 5#u32 {bad}#u32) ⟨{src}, []⟩");
+            match r {
+                Some(v) => guard(name, format!("returns ({call}) (· == {v}#usize)")),
+                None => guard(name, format!("panics ({call})")),
+            }
+            // TakeWhile::map, consumed
+            let (got, _, died) = pull_rust(q(script).take_while(|x| { if *x == bad { panic!() } *x < 5 }).map(|x| x + 100), 6, Vec::new);
+            let name = "core.iter.adapters.take_while.TakeWhile.Insts.CoreIterTraitsIteratorIterator.map";
+            let build = format!("do let tw ← core.iter.traits.iterator.Iterator.take_while.default scripted (tracedLess 5#u32 {bad}#u32) {src} []; {name} scripted (tracedLess 5#u32 {bad}#u32) (tracedShift {bad}#u32) tw []");
+            let next = format!("core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.next (core.iter.adapters.take_while.TakeWhile.Insts.CoreIterTraitsIteratorIterator scripted (tracedLess 5#u32 {bad}#u32)) (tracedShift {bad}#u32)");
+            guard(name, format!("returns (do let it ← ({build}); pull ({next}) {} it) (fun (xs, _) => xs == {})", got.len(), opts32(&got)));
+            if died { guard(name, format!("panics (do let it ← ({build}); pull ({next}) {} it)", got.len() + 1)); }
+            for second in scripts {
+                let k = script.len() + second.len() + 2;
+                // Map::chain, consumed
+                let (got, _, died) = pull_rust(q(script).map(|x| { if x == bad { panic!() } x + 100 }).chain(q(second)), k, Vec::new);
+                let name = "core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.chain";
+                let mapsh = format!("(core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator scripted (tracedShift {bad}#u32))");
+                let build = format!("{name} scripted (tracedShift {bad}#u32) scriptInto ⟨{src}, []⟩ {}", opts32(second));
+                let next = format!("core.iter.adapters.chain.Chain.Insts.CoreIterTraitsIteratorIterator.next {mapsh} scripted");
+                guard(name, format!("returns (do let it ← {build}; pull ({next}) {} it) (fun (xs, _) => xs == {})", got.len(), opts32(&got)));
+                if died { guard(name, format!("panics (do let it ← {build}; pull ({next}) {} it)", got.len() + 1)); }
+                // Chain::chain, consumed
+                let (got, _, _) = pull_rust(q(script).chain(q(second)).chain(q(script)), k + script.len(), Vec::new);
+                let name = "core.iter.adapters.chain.Chain.Insts.CoreIterTraitsIteratorIterator.chain";
+                let chain1 = "(core.iter.adapters.chain.Chain.Insts.CoreIterTraitsIteratorIterator scripted scripted)";
+                let build = format!("do let c ← core.iter.traits.iterator.Iterator.chain.default scripted scriptInto {src} {}; {name} scripted scripted scriptInto c {src}", opts32(second));
+                let next = format!("core.iter.adapters.chain.Chain.Insts.CoreIterTraitsIteratorIterator.next {chain1} scripted");
+                guard(name, format!("returns (do let it ← ({build}); pull ({next}) {} it) (fun (xs, _) => xs == {})", got.len(), opts32(&got)));
+                // Chain::map, consumed
+                let (got, _, died) = pull_rust(q(script).chain(q(second)).map(|x| { if x == bad { panic!() } x + 100 }), k, Vec::new);
+                let name = "core.iter.adapters.chain.Chain.Insts.CoreIterTraitsIteratorIterator.map";
+                let build = format!("do let c ← core.iter.traits.iterator.Iterator.chain.default scripted scriptInto {src} {}; {name} scripted scripted (tracedShift {bad}#u32) c []", opts32(second));
+                let next = format!("core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.next {chain1} (tracedShift {bad}#u32)");
+                guard(name, format!("returns (do let it ← ({build}); pull ({next}) {} it) (fun (xs, _) => xs == {})", got.len(), opts32(&got)));
+                if died { guard(name, format!("panics (do let it ← ({build}); pull ({next}) {} it)", got.len() + 1)); }
+            }
+            // Map::filter, consumed
+            let (got, _, died) = pull_rust(q(script).map(|x| { if x == bad { panic!() } x + 100 }).filter(|y| *y < 105), 6, Vec::new);
+            let name = "core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.filter";
+            let mapsh = format!("(core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator scripted (tracedShift {bad}#u32))");
+            let build = format!("{name} scripted (tracedShift {bad}#u32) (tracedLess 105#u32 {}#u32) ⟨{src}, []⟩ []", u32::MAX);
+            let next = format!("core.iter.adapters.filter.Filter.Insts.CoreIterTraitsIteratorIterator.next {mapsh} (tracedLess 105#u32 {}#u32)", u32::MAX);
+            guard(name, format!("returns (do let it ← {build}; pull ({next}) {} it) (fun (xs, _) => xs == {})", got.len(), opts32(&got)));
+            if died { guard(name, format!("panics (do let it ← {build}; pull ({next}) {} it)", got.len() + 1)); }
+        }
+    }
 }

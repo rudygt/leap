@@ -171,3 +171,14 @@ private def ordFailingAt (bad : U32) : core.cmp.PartialOrd U32 U32 where
 
 /-- The Rust `impl From<u8> for Wrap`: `Wrap(x as u32 + 1000)`. -/
 private def fromWrap : core.convert.From U32 U8 := ⟨fun x => ok (U32.ofNatCore (x.val + 1000) (by scalar_tac))⟩
+
+/-- `x as usize + 1`, recording each operand in the callback's state; panics on the operand `bad`. -/
+private def tracedWiden (bad : U32) : core.ops.function.FnMut (List U32) U32 Usize where
+  call_mut := fun seen x =>
+    if x == bad then fail .panic
+    else if h : x.val + 1 < 2 ^ UScalarTy.Usize.numBits then ok (Usize.ofNatCore (x.val + 1) h, seen ++ [x])
+    else fail .integerOverflow
+  FnOnceInst := ⟨fun _ x =>
+    if x == bad then fail .panic
+    else if h : x.val + 1 < 2 ^ UScalarTy.Usize.numBits then ok (Usize.ofNatCore (x.val + 1) h)
+    else fail .integerOverflow⟩
