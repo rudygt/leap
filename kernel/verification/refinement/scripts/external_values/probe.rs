@@ -1269,8 +1269,11 @@ fn options() {
         }
     }
     let name = "core.option.Option.Some.Insts.CoreOpsFunctionFnOnceTupleTOption.call_once";
-    let some: fn(u32) -> Option<u32> = Some;
-    guard(name, format!("returns ({name} () 3#u32) (· == {})", opt32(some(3))));
+    // The function item `Some` through its own `FnOnce` instance, as a generic bound dispatches it.
+    fn call_once<F: FnOnce(u32) -> Option<u32>>(f: F, x: u32) -> Option<u32> {
+        f(x)
+    }
+    guard(name, format!("returns ({name} () 3#u32) (· == {})", opt32(call_once(Some, 3))));
 }
 
 /// A source that replays a script of `next` results: not fused.
@@ -1290,16 +1293,33 @@ fn opts32(xs: &[Option<u32>]) -> String {
     format!("({} : List (Option U32))", script_lean(xs))
 }
 
-/// `k` calls of `next` on `it`, the results before a panic, and whether one panicked.
-fn pull_rust<I: Iterator<Item = u32>>(mut it: I, k: usize) -> (Vec<Option<u32>>, bool) {
+/// `k` calls of `next` on `it`: the results before a panic, the callback trace (`snap`) after each successful
+/// call, and whether a call panicked.
+fn pull_rust<I: Iterator<Item = u32>>(mut it: I, k: usize, snap: impl Fn() -> Vec<u32>) -> (Vec<Option<u32>>, Vec<u32>, bool) {
     let mut out = Vec::new();
+    let mut trace = snap();
     for _ in 0..k {
         match panicked(|| it.next()) {
-            Some(x) => out.push(x),
-            None => return (out, true),
+            Some(x) => {
+                out.push(x);
+                trace = snap();
+            }
+            None => return (out, trace, true),
         }
     }
-    (out, false)
+    (out, trace, false)
+}
+
+/// The consumption check of a lazy adapter, credited to its `next` and to the `.default` that builds it: `got`
+/// results and the callback `trace` after them, then (when Rust panicked on the next call) the panic.
+fn consumed(next_name: &str, default_name: &str, build: &str, next: &str, got: &[Option<u32>], trace: &[u32], field: &str, died: bool) {
+    for name in [next_name, default_name] {
+        guard(name, format!("returns (do let it ← {build}; pull ({next}) {} it) (fun (xs, it) => xs == {} && it.{field} == ({} : List U32))",
+            got.len(), opts32(got), words(trace)));
+        if died {
+            guard(name, format!("panics (do let it ← {build}; pull ({next}) {} it)", got.len() + 1));
+        }
+    }
 }
 
 /// The lazy adapters through consumption: the sequence of `next` results, the callback's operands in order, a failing
@@ -1316,63 +1336,41 @@ fn lazy_adapters() {
         let k = script.len() + 2;
         let src = opts32(script);
         let q = |xs: &[Option<u32>]| Script(xs.iter().copied().collect());
-        // take_while (x < 5): the next results and the predicate's operands; then a predicate failing at each operand.
+        // take_while (x < 5), filter (x < 5) and map (x + 100): results, callback trace, and a callback failing at
+        // each position, through the `.default` that builds the adapter.
         for bad in [None, Some(3u32), Some(9)] {
-            let seen = std::cell::RefCell::new(Vec::new());
-            let (got, died) = pull_rust(q(script).take_while(|x| { if Some(*x) == bad { panic!() } seen.borrow_mut().push(*x); *x < 5 }), k);
             let b = bad.unwrap_or(u32::MAX);
-            let name = "core.iter.adapters.take_while.TakeWhile.Insts.CoreIterTraitsIteratorIterator.next";
-            let build = format!("core.iter.traits.iterator.Iterator.take_while.default scripted (tracedLess 5#u32 {b}#u32) {src} []");
-            let next = format!("{name} scripted (tracedLess 5#u32 {b}#u32)");
-            if died {
-                guard(name, format!("panics (do let it ← {build}; pull ({next}) {} it)", got.len() + 1));
-            }
-            guard(name, format!("returns (do let it ← {build}; pull ({next}) {} it) (fun (xs, it) => xs == {} && (died || it.predicate == {}))",
-                got.len(), opts32(&got), words(&seen.borrow())).replace("died", &died.to_string()));
-            guard("core.iter.traits.iterator.Iterator.take_while.default",
-                format!("returns ({build}) (fun it => it.iter == {src} && !it.flag && it.predicate == ([] : List U32))"));
-        }
-        // filter (x < 5)
-        for bad in [None, Some(3u32), Some(9)] {
             let seen = std::cell::RefCell::new(Vec::new());
-            let (got, died) = pull_rust(q(script).filter(|x| { if Some(*x) == bad { panic!() } seen.borrow_mut().push(*x); *x < 5 }), k);
-            let b = bad.unwrap_or(u32::MAX);
-            let name = "core.iter.adapters.filter.Filter.Insts.CoreIterTraitsIteratorIterator.next";
-            let build = format!("core.iter.traits.iterator.Iterator.filter.default scripted (tracedLess 5#u32 {b}#u32) {src} []");
-            let next = format!("{name} scripted (tracedLess 5#u32 {b}#u32)");
-            if died {
-                guard(name, format!("panics (do let it ← {build}; pull ({next}) {} it)", got.len() + 1));
-            }
-            guard(name, format!("returns (do let it ← {build}; pull ({next}) {} it) (fun (xs, it) => xs == {} && ({died} || it.predicate == {}))",
-                got.len(), opts32(&got), words(&seen.borrow())));
-            guard("core.iter.traits.iterator.Iterator.filter.default",
-                format!("returns ({build}) (fun it => it.iter == {src} && it.predicate == ([] : List U32))"));
-        }
-        // map (x + 100)
-        for bad in [None, Some(3u32), Some(9)] {
+            let (got, trace, died) = pull_rust(q(script).take_while(|x| { if Some(*x) == bad { panic!() } seen.borrow_mut().push(*x); *x < 5 }), k, || seen.borrow().clone());
+            consumed("core.iter.adapters.take_while.TakeWhile.Insts.CoreIterTraitsIteratorIterator.next",
+                "core.iter.traits.iterator.Iterator.take_while.default",
+                &format!("core.iter.traits.iterator.Iterator.take_while.default scripted (tracedLess 5#u32 {b}#u32) {src} []"),
+                &format!("core.iter.adapters.take_while.TakeWhile.Insts.CoreIterTraitsIteratorIterator.next scripted (tracedLess 5#u32 {b}#u32)"),
+                &got, &trace, "predicate", died);
             let seen = std::cell::RefCell::new(Vec::new());
-            let (got, died) = pull_rust(q(script).map(|x| { if Some(x) == bad { panic!() } seen.borrow_mut().push(x); x + 100 }), k);
-            let b = bad.unwrap_or(u32::MAX);
-            let name = "core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.next";
-            let build = format!("core.iter.traits.iterator.Iterator.map.default scripted (tracedShift {b}#u32) {src} []");
-            let next = format!("{name} scripted (tracedShift {b}#u32)");
-            if died {
-                guard(name, format!("panics (do let it ← {build}; pull ({next}) {} it)", got.len() + 1));
-            }
-            guard(name, format!("returns (do let it ← {build}; pull ({next}) {} it) (fun (xs, it) => xs == {} && ({died} || it.f == {}))",
-                got.len(), opts32(&got), words(&seen.borrow())));
-            guard("core.iter.traits.iterator.Iterator.map.default",
-                format!("returns ({build}) (fun it => it.iter == {src} && it.f == ([] : List U32))"));
+            let (got, trace, died) = pull_rust(q(script).filter(|x| { if Some(*x) == bad { panic!() } seen.borrow_mut().push(*x); *x < 5 }), k, || seen.borrow().clone());
+            consumed("core.iter.adapters.filter.Filter.Insts.CoreIterTraitsIteratorIterator.next",
+                "core.iter.traits.iterator.Iterator.filter.default",
+                &format!("core.iter.traits.iterator.Iterator.filter.default scripted (tracedLess 5#u32 {b}#u32) {src} []"),
+                &format!("core.iter.adapters.filter.Filter.Insts.CoreIterTraitsIteratorIterator.next scripted (tracedLess 5#u32 {b}#u32)"),
+                &got, &trace, "predicate", died);
+            let seen = std::cell::RefCell::new(Vec::new());
+            let (got, trace, died) = pull_rust(q(script).map(|x| { if Some(x) == bad { panic!() } seen.borrow_mut().push(x); x + 100 }), k, || seen.borrow().clone());
+            consumed("core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.next",
+                "core.iter.traits.iterator.Iterator.map.default",
+                &format!("core.iter.traits.iterator.Iterator.map.default scripted (tracedShift {b}#u32) {src} []"),
+                &format!("core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.next scripted (tracedShift {b}#u32)"),
+                &got, &trace, "f", died);
         }
         // chain with each script as the second part: eager into_iter, then lazy consumption across both parts.
         for second in scripts {
             let k = script.len() + second.len() + 2;
-            let (got, _) = pull_rust(q(script).chain(q(second)), k);
+            let (got, _, _) = pull_rust(q(script).chain(q(second)), k, Vec::new);
             let name = "core.iter.adapters.chain.Chain.Insts.CoreIterTraitsIteratorIterator.next";
             let build = format!("core.iter.traits.iterator.Iterator.chain.default scripted scriptInto {src} {}", opts32(second));
-            guard(name, format!("returns (do let it ← {build}; pull ({name} scripted scripted) {k} it) (fun (xs, _) => xs == {})", opts32(&got)));
-            guard("core.iter.traits.iterator.Iterator.chain.default",
-                format!("returns ({build}) (fun it => it.first == some {src} && it.second == {})", opts32(second)));
+            for credited in [name, "core.iter.traits.iterator.Iterator.chain.default"] {
+                guard(credited, format!("returns (do let it ← {build}; pull ({name} scripted scripted) {k} it) (fun (xs, _) => xs == {})", opts32(&got)));
+            }
         }
         // chain converts its argument when it is built, before any `next`.
         struct Converting(Vec<Option<u32>>);
