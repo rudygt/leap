@@ -93,3 +93,40 @@ example {A F T : Type} (f : core.ops.function.Fn F A T) (c : F) (x : A) :
 
 example (a b : num_bigint.biguint.BigUint) : a = b ↔ a.val = b.val :=
   ⟨fun h => congrArg _ h, num_bigint.biguint.BigUint.ext⟩
+
+/-- A Rust closure as a one-shot callback. -/
+private def callOnce (f : α → Result β) : core.ops.function.FnOnce Unit α β := ⟨fun _ x => f x⟩
+
+/-- A callback that panics when called: a model that calls it where Rust does not, or does not call it where
+Rust does, disagrees with the Rust reply. -/
+private def refused : core.ops.function.FnOnce Unit α β := ⟨fun _ _ => fail .panic⟩
+
+/-- A source replaying a script of `next` results, `none` included: a source that is not fused. -/
+private def scripted : core.iter.traits.iterator.Iterator (List (Option U32)) U32 :=
+  { next := fun s => match s with | [] => ok (none, []) | x :: r => ok (x, r) }
+
+/-- The script as its own `IntoIterator`. -/
+private def scriptInto : core.iter.traits.collect.IntoIterator (List (Option U32)) U32 (List (Option U32)) :=
+  { iteratorInst := scripted, into_iter := fun s => ok s }
+
+/-- An `IntoIterator` whose `into_iter` panics: fixes when `chain` converts its argument. -/
+private def scriptIntoRefused : core.iter.traits.collect.IntoIterator (List (Option U32)) U32 (List (Option U32)) :=
+  { iteratorInst := scripted, into_iter := fun _ => fail .panic }
+
+/-- `k` calls of `next`, their results and the final state. -/
+private def pull {I T : Type} (next : I → Result (Option T × I)) : Nat → I → Result (List (Option T) × I)
+  | 0, s => ok ([], s)
+  | k + 1, s => do
+    let (x, s) ← next s
+    let (xs, s) ← pull next k s
+    ok (x :: xs, s)
+
+/-- `x < n`, recording each operand in the callback's state; panics on the operand `bad`. -/
+private def tracedLess (n bad : U32) : core.ops.function.FnMut (List U32) U32 Bool where
+  call_mut := fun seen x => if x == bad then fail .panic else ok (decide (x.val < n.val), seen ++ [x])
+  FnOnceInst := ⟨fun _ x => if x == bad then fail .panic else ok (decide (x.val < n.val))⟩
+
+/-- `x + 100`, recording each operand in the callback's state; panics on the operand `bad`. -/
+private def tracedShift (bad : U32) : core.ops.function.FnMut (List U32) U32 U32 where
+  call_mut := fun seen x => if x == bad then fail .panic else do let y ← x + 100#u32; ok (y, seen ++ [x])
+  FnOnceInst := ⟨fun _ x => if x == bad then fail .panic else x + 100#u32⟩

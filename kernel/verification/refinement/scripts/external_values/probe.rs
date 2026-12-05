@@ -28,6 +28,8 @@ fn main() {
     check_kernel_constants();
     numbers();
     big_uint_arithmetic();
+    options();
+    lazy_adapters();
     texts();
     collections();
     adapters();
@@ -1269,6 +1271,265 @@ fn dense_words() {
                 assert!(checked.is_err());
                 guard(name, format!("panics ({call})"));
             }
+        }
+    }
+}
+
+/// `Some(x)` as Lean, for u32 payloads.
+fn opt32(x: Option<u32>) -> String {
+    match x {
+        Some(v) => format!("(some {v}#u32)"),
+        None => "(none : Option U32)".into(),
+    }
+}
+
+/// Whether `f` panics, without printing the panic.
+fn panicked<R>(f: impl FnOnce() -> R) -> Option<R> {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok();
+    std::panic::set_hook(hook);
+    r
+}
+
+fn ordering(o: std::cmp::Ordering) -> &'static str {
+    match o {
+        std::cmp::Ordering::Less => ".lt",
+        std::cmp::Ordering::Equal => ".eq",
+        std::cmp::Ordering::Greater => ".gt",
+    }
+}
+
+/// A Lean check of a callback-taking model: with the Rust callback when Rust called it, the reply must match; with
+/// `refused` it must panic exactly when Rust called the callback.
+fn with_callback(name: &str, model: &str, callback: &str, types: (&str, &str), called: bool, test: &str) {
+    guard(name, format!("returns ({}) ({test})", model.replacen("CALLBACK", callback, 1)));
+    let (arg, out) = types;
+    let refused = model.replacen("CALLBACK", &format!("(refused : core.ops.function.FnOnce Unit {arg} ({out}))"), 1);
+    if called {
+        guard(name, format!("panics ({refused})"));
+    } else {
+        guard(name, format!("returns ({refused}) ({test})"));
+    }
+}
+
+fn options() {
+    let inputs = [None, Some(0u32), Some(3), Some(7)];
+    for o in inputs {
+        let lo = opt32(o);
+        let name = "core.option.Option.as_ref";
+        guard(name, format!("returns ({name} {lo}) (· == {})", opt32(o.as_ref().copied())));
+        let name = "core.option.OptionShared0T.copied";
+        guard(name, format!("returns ({name} core.marker.CopyU32 {lo}) (· == {})", opt32(o.as_ref().copied())));
+        let name = "core.option.OptionShared0T.cloned";
+        guard(name, format!("returns ({name} core.clone.CloneU32 {lo}) (· == {})", opt32(o.as_ref().cloned())));
+        let name = "core.option.Option.Insts.CoreCloneClone.clone";
+        guard(name, format!("returns ({name} core.clone.CloneU32 {lo}) (· == {})", opt32(o.clone())));
+        let name = "core.option.Option.is_some0Mut1T0";
+        guard(name, format!("{name} {lo} == {}", o.is_some()));
+        let name = "core.option.Option.unwrapMut0T0";
+        match panicked(|| o.unwrap()) {
+            Some(x) => guard(name, format!("returns ({name} {lo}) (·.1 == {x}#u32)")),
+            None => guard(name, format!("panics ({name} {lo})")),
+        }
+        let name = "core.option.Option.expect0Mut1T0";
+        match panicked(|| o.expect("present")) {
+            Some(x) => guard(name, format!("returns ({name} {lo} (toStr \"present\")) (·.1 == {x}#u32)")),
+            None => guard(name, format!("panics ({name} {lo} (toStr \"present\"))")),
+        }
+        // as_mut: the borrowed value, and the option after writing 9 through the borrow.
+        let name = "core.option.Option.as_mut";
+        let mut o2 = o;
+        let seen = o2.as_mut().map(|r| *r);
+        if let Some(r) = o2.as_mut() {
+            *r = 9;
+        }
+        guard(name, format!("returns ({name} {lo}) (fun (v, back) => v == {} && back (some 9#u32) == {})", opt32(seen), opt32(o2)));
+        // replace: the old value and the option after it.
+        let name = "core.option.Option.replace";
+        let mut o3 = o;
+        let old = o3.replace(8);
+        guard(name, format!("returns ({name} {lo} 8#u32) (fun (old, now) => old == {} && now == {})", opt32(old), opt32(o3)));
+        // Callback-taking members: the Rust closure, and whether Rust called it.
+        let mut called = false;
+        let r = o.and_then(|x| { called = true; if x > 2 { Some(x + 1) } else { None } });
+        with_callback("core.option.Option.and_then", &format!("core.option.Option.and_then CALLBACK {lo} ()"),
+            "(callOnce fun (x : U32) => (if x.val > 2 then (do let y ← x + 1#u32; ok (some y)) else ok none : Result (Option U32)))", ("U32", "Option U32"), called, &format!("· == {}", opt32(r)));
+        let mut called = false;
+        let r = o.map_or(5u32, |x| { called = true; x * 2 });
+        with_callback("core.option.Option.map_or", &format!("core.option.Option.map_or CALLBACK {lo} 5#u32 ()"),
+            "(callOnce fun (x : U32) => x * 2#u32)", ("U32", "U32"), called, &format!("· == {r}#u32"));
+        let mut called = false;
+        let r = o.filter(|x| { called = true; x % 2 == 1 });
+        with_callback("core.option.Option.filter", &format!("core.option.Option.filter CALLBACK {lo} ()"),
+            "(callOnce fun (x : U32) => ok (decide (x.val % 2 = 1)))", ("U32", "Bool"), called, &format!("· == {}", opt32(r)));
+        let mut called = false;
+        let r = o.is_none_or(|x| { called = true; x > 2 });
+        with_callback("core.option.Option.is_none_or", &format!("core.option.Option.is_none_or CALLBACK {lo} ()"),
+            "(callOnce fun (x : U32) => ok (decide (x.val > 2)))", ("U32", "Bool"), called, &format!("· == {r}"));
+        let mut called = false;
+        let r = o.unwrap_or_else(|| { called = true; 99 });
+        with_callback("core.option.Option.unwrap_or_else", &format!("core.option.Option.unwrap_or_else CALLBACK {lo} ()"),
+            "(callOnce fun (_ : Unit) => ok 99#u32)", ("Unit", "U32"), called, &format!("· == {r}#u32"));
+        let mut called = false;
+        let r = o.or_else(|| { called = true; Some(42) });
+        with_callback("core.option.Option.or_else", &format!("core.option.Option.or_else CALLBACK {lo} ()"),
+            "(callOnce fun (_ : Unit) => ok (some 42#u32))", ("Unit", "Option U32"), called, &format!("· == {}", opt32(r)));
+        let mut called = false;
+        let r: Result<u32, u32> = o.ok_or_else(|| { called = true; 99 });
+        let test = match r {
+            Ok(v) => format!("fun (r : core.result.Result U32 U32) => match r with | .Ok v => v == {v}#u32 | .Err _ => false"),
+            Err(e) => format!("fun (r : core.result.Result U32 U32) => match r with | .Err e => e == {e}#u32 | .Ok _ => false"),
+        };
+        with_callback("core.option.Option.ok_or_else", &format!("core.option.Option.ok_or_else CALLBACK {lo} ()"),
+            "(callOnce fun (_ : Unit) => ok 99#u32)", ("Unit", "U32"), called, &test);
+        // get_or_insert_with: the value the borrow sees, whether the constructor ran, and the slot after writing 9
+        // through the borrow.
+        let mut slot = o;
+        let mut called = false;
+        let seen = *slot.get_or_insert_with(|| { called = true; 42 });
+        let mut written = o;
+        *written.get_or_insert_with(|| 42) = 9;
+        with_callback("core.option.Option.get_or_insert_with",
+            &format!("core.option.Option.get_or_insert_with CALLBACK {lo} ()"),
+            "(callOnce fun (_ : Unit) => ok 42#u32)", ("Unit", "U32"), called,
+            &format!("fun (v, back) => v == {seen}#u32 && back 9#u32 == {}", opt32(written)));
+        // as_deref through Arc, as the kernel uses it.
+        let arc = o.map(std::sync::Arc::new);
+        let name = "core.option.Option.as_deref";
+        let la = match o { Some(v) => format!("(some (alloc.sync.Arc.new {v}#u32))"), None => "(none : Option (alloc.sync.Arc U32))".into() };
+        guard(name, format!("returns ({name} (core.ops.deref.DerefArc U32) {la}) (· == {})", opt32(arc.as_deref().copied())));
+        for p in inputs {
+            let lp = opt32(p);
+            let name = "core.option.Option.Insts.CoreCmpPartialEqOption.eq";
+            guard(name, format!("returns ({name} core.cmp.PartialEqU32 {lo} {lp}) (· == {})", o == p));
+            let name = "core.option.Option.Insts.CoreCmpPartialOrdOption.partial_cmp";
+            guard(name, format!("returns ({name} core.cmp.PartialOrdU32 {lo} {lp}) (· == some {})", ordering(o.partial_cmp(&p).unwrap())));
+            let name = "core.option.Option.Insts.CoreCmpOrd.cmp";
+            guard(name, format!("returns ({name} core.cmp.OrdU32 {lo} {lp}) (· == {})", ordering(o.cmp(&p))));
+        }
+    }
+    let name = "core.option.Option.Some.Insts.CoreOpsFunctionFnOnceTupleTOption.call_once";
+    let some: fn(u32) -> Option<u32> = Some;
+    guard(name, format!("returns ({name} () 3#u32) (· == {})", opt32(some(3))));
+}
+
+/// A source that replays a script of `next` results: not fused.
+struct Script(std::collections::VecDeque<Option<u32>>);
+impl Iterator for Script {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        self.0.pop_front().unwrap_or(None)
+    }
+}
+
+fn script_lean(xs: &[Option<u32>]) -> String {
+    format!("[{}]", xs.iter().map(|x| match x { Some(v) => format!("some {v}#u32"), None => "none".into() }).collect::<Vec<_>>().join(", "))
+}
+
+fn opts32(xs: &[Option<u32>]) -> String {
+    format!("({} : List (Option U32))", script_lean(xs))
+}
+
+/// `k` calls of `next` on `it`, the results before a panic, and whether one panicked.
+fn pull_rust<I: Iterator<Item = u32>>(mut it: I, k: usize) -> (Vec<Option<u32>>, bool) {
+    let mut out = Vec::new();
+    for _ in 0..k {
+        match panicked(|| it.next()) {
+            Some(x) => out.push(x),
+            None => return (out, true),
+        }
+    }
+    (out, false)
+}
+
+/// The lazy adapters through consumption: the sequence of `next` results, the callback's operands in order, a failing
+/// callback (the call at which consumption panics), and sources that are not fused.
+fn lazy_adapters() {
+    let scripts: [&[Option<u32>]; 5] = [
+        &[],
+        &[Some(1), Some(2), Some(3)],
+        &[Some(1), None, Some(3), Some(9), Some(2)],
+        &[None, Some(4), None, None, Some(1)],
+        &[Some(6), None, Some(2)],
+    ];
+    for script in scripts {
+        let k = script.len() + 2;
+        let src = opts32(script);
+        let q = |xs: &[Option<u32>]| Script(xs.iter().copied().collect());
+        // take_while (x < 5): the next results and the predicate's operands; then a predicate failing at each operand.
+        for bad in [None, Some(3u32), Some(9)] {
+            let seen = std::cell::RefCell::new(Vec::new());
+            let (got, died) = pull_rust(q(script).take_while(|x| { if Some(*x) == bad { panic!() } seen.borrow_mut().push(*x); *x < 5 }), k);
+            let b = bad.unwrap_or(u32::MAX);
+            let name = "core.iter.adapters.take_while.TakeWhile.Insts.CoreIterTraitsIteratorIterator.next";
+            let build = format!("core.iter.traits.iterator.Iterator.take_while.default scripted (tracedLess 5#u32 {b}#u32) {src} []");
+            let next = format!("{name} scripted (tracedLess 5#u32 {b}#u32)");
+            if died {
+                guard(name, format!("panics (do let it ← {build}; pull ({next}) {} it)", got.len() + 1));
+            }
+            guard(name, format!("returns (do let it ← {build}; pull ({next}) {} it) (fun (xs, it) => xs == {} && (died || it.predicate == {}))",
+                got.len(), opts32(&got), words(&seen.borrow())).replace("died", &died.to_string()));
+            guard("core.iter.traits.iterator.Iterator.take_while.default",
+                format!("returns ({build}) (fun it => it.iter == {src} && !it.flag && it.predicate == ([] : List U32))"));
+        }
+        // filter (x < 5)
+        for bad in [None, Some(3u32), Some(9)] {
+            let seen = std::cell::RefCell::new(Vec::new());
+            let (got, died) = pull_rust(q(script).filter(|x| { if Some(*x) == bad { panic!() } seen.borrow_mut().push(*x); *x < 5 }), k);
+            let b = bad.unwrap_or(u32::MAX);
+            let name = "core.iter.adapters.filter.Filter.Insts.CoreIterTraitsIteratorIterator.next";
+            let build = format!("core.iter.traits.iterator.Iterator.filter.default scripted (tracedLess 5#u32 {b}#u32) {src} []");
+            let next = format!("{name} scripted (tracedLess 5#u32 {b}#u32)");
+            if died {
+                guard(name, format!("panics (do let it ← {build}; pull ({next}) {} it)", got.len() + 1));
+            }
+            guard(name, format!("returns (do let it ← {build}; pull ({next}) {} it) (fun (xs, it) => xs == {} && ({died} || it.predicate == {}))",
+                got.len(), opts32(&got), words(&seen.borrow())));
+            guard("core.iter.traits.iterator.Iterator.filter.default",
+                format!("returns ({build}) (fun it => it.iter == {src} && it.predicate == ([] : List U32))"));
+        }
+        // map (x + 100)
+        for bad in [None, Some(3u32), Some(9)] {
+            let seen = std::cell::RefCell::new(Vec::new());
+            let (got, died) = pull_rust(q(script).map(|x| { if Some(x) == bad { panic!() } seen.borrow_mut().push(x); x + 100 }), k);
+            let b = bad.unwrap_or(u32::MAX);
+            let name = "core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator.next";
+            let build = format!("core.iter.traits.iterator.Iterator.map.default scripted (tracedShift {b}#u32) {src} []");
+            let next = format!("{name} scripted (tracedShift {b}#u32)");
+            if died {
+                guard(name, format!("panics (do let it ← {build}; pull ({next}) {} it)", got.len() + 1));
+            }
+            guard(name, format!("returns (do let it ← {build}; pull ({next}) {} it) (fun (xs, it) => xs == {} && ({died} || it.f == {}))",
+                got.len(), opts32(&got), words(&seen.borrow())));
+            guard("core.iter.traits.iterator.Iterator.map.default",
+                format!("returns ({build}) (fun it => it.iter == {src} && it.f == ([] : List U32))"));
+        }
+        // chain with each script as the second part: eager into_iter, then lazy consumption across both parts.
+        for second in scripts {
+            let k = script.len() + second.len() + 2;
+            let (got, _) = pull_rust(q(script).chain(q(second)), k);
+            let name = "core.iter.adapters.chain.Chain.Insts.CoreIterTraitsIteratorIterator.next";
+            let build = format!("core.iter.traits.iterator.Iterator.chain.default scripted scriptInto {src} {}", opts32(second));
+            guard(name, format!("returns (do let it ← {build}; pull ({name} scripted scripted) {k} it) (fun (xs, _) => xs == {})", opts32(&got)));
+            guard("core.iter.traits.iterator.Iterator.chain.default",
+                format!("returns ({build}) (fun it => it.first == some {src} && it.second == {})", opts32(second)));
+        }
+        // chain converts its argument when it is built, before any `next`.
+        struct Converting(Vec<Option<u32>>);
+        impl IntoIterator for Converting {
+            type Item = u32;
+            type IntoIter = Script;
+            fn into_iter(self) -> Script {
+                panic!("converted")
+            }
+        }
+        let converted_eagerly = panicked(|| { let _ = q(script).chain(Converting(vec![])); }).is_none();
+        let build = format!("core.iter.traits.iterator.Iterator.chain.default scripted scriptIntoRefused {src} ([] : List (Option U32))");
+        if converted_eagerly {
+            guard("core.iter.traits.iterator.Iterator.chain.default", format!("panics ({build})"));
+        } else {
+            guard("core.iter.traits.iterator.Iterator.chain.default", format!("returns ({build}) (fun _ => true)"));
         }
     }
 }
