@@ -57,7 +57,7 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     stamp = build_stamp()
     subprocess.run(["lake", "build", "Kernel.FunsExternal", "LeapRefinement.Models.Host"], cwd=ROOT, check=True)
-    for lemma in ("ReserveBounds.lean", "TakeWhileSite.lean", "CapacitySites.lean", "OrderSites.lean"):
+    for lemma in ("ReserveBounds.lean", "TakeWhileSite.lean", "CapacitySites.lean", "OrderSites.lean", "RecursorCountSite.lean"):
         subprocess.run(["lake", "env", "lean", str(Path(__file__).parent / "external_values" / lemma)],
                        cwd=ROOT, check=True)
     inventory, sources, manual = coverage.get_inventory(output)
