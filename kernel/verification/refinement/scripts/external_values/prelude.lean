@@ -62,3 +62,10 @@ private def narrow : num_traits.cast.ToPrimitive U64 where
   to_u64 := fun n => ok (some n)
   to_i64 := fun _ => ok none
   to_u32 := fun _ => ok none
+
+/-- A Rust closure as a one-shot callback. -/
+private def callOnce (f : α → Result β) : core.ops.function.FnOnce Unit α β := ⟨fun _ x => f x⟩
+
+/-- A callback that panics when called: a model that calls it where Rust does not, or does not call it where
+Rust does, disagrees with the Rust reply. -/
+private def refused : core.ops.function.FnOnce Unit α β := ⟨fun _ _ => fail .panic⟩

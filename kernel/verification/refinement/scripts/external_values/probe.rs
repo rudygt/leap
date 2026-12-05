@@ -24,6 +24,7 @@ fn main() {
     check_kernel_constants();
     numbers();
     big_uint_arithmetic();
+    options();
     texts();
     collections();
     adapters();
@@ -1130,4 +1131,143 @@ fn adapters() {
             "{name}\texample (abi : core.mem.size_of U32 = ok {size}#usize) (arch : System.Platform.numBits = 64) : {name} smallArray (UScalar.mk (BitVec.ofNat _ {t})) = {reply} := by simp only [{name}, abi, bind_ok, Usize.max, Usize.numBits, UScalarTy.numBits, UScalar.val, BitVec.toNat_ofNat, arch, show ({size}#usize).bv.toNat = {size} from rfl] <;> norm_num"
         );
     }
+}
+
+/// `Some(x)` as Lean, for u32 payloads.
+fn opt32(x: Option<u32>) -> String {
+    match x {
+        Some(v) => format!("(some {v}#u32)"),
+        None => "(none : Option U32)".into(),
+    }
+}
+
+/// Whether `f` panics, without printing the panic.
+fn panicked<R>(f: impl FnOnce() -> R) -> Option<R> {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok();
+    std::panic::set_hook(hook);
+    r
+}
+
+fn ordering(o: std::cmp::Ordering) -> &'static str {
+    match o {
+        std::cmp::Ordering::Less => ".lt",
+        std::cmp::Ordering::Equal => ".eq",
+        std::cmp::Ordering::Greater => ".gt",
+    }
+}
+
+/// A Lean check of a callback-taking model: with the Rust callback when Rust called it, the reply must match; with
+/// `refused` it must panic exactly when Rust called the callback.
+fn with_callback(name: &str, model: &str, callback: &str, types: (&str, &str), called: bool, test: &str) {
+    guard(name, format!("returns ({}) ({test})", model.replacen("CALLBACK", callback, 1)));
+    let (arg, out) = types;
+    let refused = model.replacen("CALLBACK", &format!("(refused : core.ops.function.FnOnce Unit {arg} ({out}))"), 1);
+    if called {
+        guard(name, format!("panics ({refused})"));
+    } else {
+        guard(name, format!("returns ({refused}) ({test})"));
+    }
+}
+
+fn options() {
+    let inputs = [None, Some(0u32), Some(3), Some(7)];
+    for o in inputs {
+        let lo = opt32(o);
+        let name = "core.option.Option.as_ref";
+        guard(name, format!("returns ({name} {lo}) (· == {})", opt32(o.as_ref().copied())));
+        let name = "core.option.OptionShared0T.copied";
+        guard(name, format!("returns ({name} core.marker.CopyU32 {lo}) (· == {})", opt32(o.as_ref().copied())));
+        let name = "core.option.OptionShared0T.cloned";
+        guard(name, format!("returns ({name} core.clone.CloneU32 {lo}) (· == {})", opt32(o.as_ref().cloned())));
+        let name = "core.option.Option.Insts.CoreCloneClone.clone";
+        guard(name, format!("returns ({name} core.clone.CloneU32 {lo}) (· == {})", opt32(o.clone())));
+        let name = "core.option.Option.is_some0Mut1T0";
+        guard(name, format!("{name} {lo} == {}", o.is_some()));
+        let name = "core.option.Option.unwrapMut0T0";
+        match panicked(|| o.unwrap()) {
+            Some(x) => guard(name, format!("returns ({name} {lo}) (·.1 == {x}#u32)")),
+            None => guard(name, format!("panics ({name} {lo})")),
+        }
+        let name = "core.option.Option.expect0Mut1T0";
+        match panicked(|| o.expect("present")) {
+            Some(x) => guard(name, format!("returns ({name} {lo} (toStr \"present\")) (·.1 == {x}#u32)")),
+            None => guard(name, format!("panics ({name} {lo} (toStr \"present\"))")),
+        }
+        // as_mut: the borrowed value, and the option after writing 9 through the borrow.
+        let name = "core.option.Option.as_mut";
+        let mut o2 = o;
+        let seen = o2.as_mut().map(|r| *r);
+        if let Some(r) = o2.as_mut() {
+            *r = 9;
+        }
+        guard(name, format!("returns ({name} {lo}) (fun (v, back) => v == {} && back (some 9#u32) == {})", opt32(seen), opt32(o2)));
+        // replace: the old value and the option after it.
+        let name = "core.option.Option.replace";
+        let mut o3 = o;
+        let old = o3.replace(8);
+        guard(name, format!("returns ({name} {lo} 8#u32) (fun (old, now) => old == {} && now == {})", opt32(old), opt32(o3)));
+        // Callback-taking members: the Rust closure, and whether Rust called it.
+        let mut called = false;
+        let r = o.and_then(|x| { called = true; if x > 2 { Some(x + 1) } else { None } });
+        with_callback("core.option.Option.and_then", &format!("core.option.Option.and_then CALLBACK {lo} ()"),
+            "(callOnce fun (x : U32) => (if x.val > 2 then (do let y ← x + 1#u32; ok (some y)) else ok none : Result (Option U32)))", ("U32", "Option U32"), called, &format!("· == {}", opt32(r)));
+        let mut called = false;
+        let r = o.map_or(5u32, |x| { called = true; x * 2 });
+        with_callback("core.option.Option.map_or", &format!("core.option.Option.map_or CALLBACK {lo} 5#u32 ()"),
+            "(callOnce fun (x : U32) => x * 2#u32)", ("U32", "U32"), called, &format!("· == {r}#u32"));
+        let mut called = false;
+        let r = o.filter(|x| { called = true; x % 2 == 1 });
+        with_callback("core.option.Option.filter", &format!("core.option.Option.filter CALLBACK {lo} ()"),
+            "(callOnce fun (x : U32) => ok (decide (x.val % 2 = 1)))", ("U32", "Bool"), called, &format!("· == {}", opt32(r)));
+        let mut called = false;
+        let r = o.is_none_or(|x| { called = true; x > 2 });
+        with_callback("core.option.Option.is_none_or", &format!("core.option.Option.is_none_or CALLBACK {lo} ()"),
+            "(callOnce fun (x : U32) => ok (decide (x.val > 2)))", ("U32", "Bool"), called, &format!("· == {r}"));
+        let mut called = false;
+        let r = o.unwrap_or_else(|| { called = true; 99 });
+        with_callback("core.option.Option.unwrap_or_else", &format!("core.option.Option.unwrap_or_else CALLBACK {lo} ()"),
+            "(callOnce fun (_ : Unit) => ok 99#u32)", ("Unit", "U32"), called, &format!("· == {r}#u32"));
+        let mut called = false;
+        let r = o.or_else(|| { called = true; Some(42) });
+        with_callback("core.option.Option.or_else", &format!("core.option.Option.or_else CALLBACK {lo} ()"),
+            "(callOnce fun (_ : Unit) => ok (some 42#u32))", ("Unit", "Option U32"), called, &format!("· == {}", opt32(r)));
+        let mut called = false;
+        let r: Result<u32, u32> = o.ok_or_else(|| { called = true; 99 });
+        let test = match r {
+            Ok(v) => format!("fun (r : core.result.Result U32 U32) => match r with | .Ok v => v == {v}#u32 | .Err _ => false"),
+            Err(e) => format!("fun (r : core.result.Result U32 U32) => match r with | .Err e => e == {e}#u32 | .Ok _ => false"),
+        };
+        with_callback("core.option.Option.ok_or_else", &format!("core.option.Option.ok_or_else CALLBACK {lo} ()"),
+            "(callOnce fun (_ : Unit) => ok 99#u32)", ("Unit", "U32"), called, &test);
+        // get_or_insert_with: the value the borrow sees, whether the constructor ran, and the slot after writing 9
+        // through the borrow.
+        let mut slot = o;
+        let mut called = false;
+        let seen = *slot.get_or_insert_with(|| { called = true; 42 });
+        let mut written = o;
+        *written.get_or_insert_with(|| 42) = 9;
+        with_callback("core.option.Option.get_or_insert_with",
+            &format!("core.option.Option.get_or_insert_with CALLBACK {lo} ()"),
+            "(callOnce fun (_ : Unit) => ok 42#u32)", ("Unit", "U32"), called,
+            &format!("fun (v, back) => v == {seen}#u32 && back 9#u32 == {}", opt32(written)));
+        // as_deref through Arc, as the kernel uses it.
+        let arc = o.map(std::sync::Arc::new);
+        let name = "core.option.Option.as_deref";
+        let la = match o { Some(v) => format!("(some (alloc.sync.Arc.new {v}#u32))"), None => "(none : Option (alloc.sync.Arc U32))".into() };
+        guard(name, format!("returns ({name} (core.ops.deref.DerefArc U32) {la}) (· == {})", opt32(arc.as_deref().copied())));
+        for p in inputs {
+            let lp = opt32(p);
+            let name = "core.option.Option.Insts.CoreCmpPartialEqOption.eq";
+            guard(name, format!("returns ({name} core.cmp.PartialEqU32 {lo} {lp}) (· == {})", o == p));
+            let name = "core.option.Option.Insts.CoreCmpPartialOrdOption.partial_cmp";
+            guard(name, format!("returns ({name} core.cmp.PartialOrdU32 {lo} {lp}) (· == some {})", ordering(o.partial_cmp(&p).unwrap())));
+            let name = "core.option.Option.Insts.CoreCmpOrd.cmp";
+            guard(name, format!("returns ({name} core.cmp.OrdU32 {lo} {lp}) (· == {})", ordering(o.cmp(&p))));
+        }
+    }
+    let name = "core.option.Option.Some.Insts.CoreOpsFunctionFnOnceTupleTOption.call_once";
+    let some: fn(u32) -> Option<u32> = Some;
+    guard(name, format!("returns ({name} () 3#u32) (· == {})", opt32(some(3))));
 }
