@@ -1,4 +1,4 @@
-#![feature(fn_traits, try_reserve_kind)]
+#![feature(fn_traits, try_reserve_kind, hint_must_use)]
 #![allow(dead_code, unused_imports, deprecated)]
 // This example is compiled beside the stamped kernel source and its locked dependencies.
 include!("../src/modules.rs");
@@ -32,6 +32,7 @@ fn main() {
     lazy_adapters();
     hash_maps();
     composite_hashes();
+    basics();
     texts();
     collections();
     adapters();
@@ -1736,4 +1737,99 @@ fn composite_hashes() {
     let name = "rustc_hash.FxBuildHasher.Insts.CoreCloneClone.clone";
     let FxBuildHasher = FxBuildHasher.clone();
     guard(name, format!("returns ({name} ()) (· == ())"));
+}
+
+fn res32(r: Result<u32, u32>) -> String {
+    match r {
+        Ok(v) => format!("(core.result.Result.Ok {v}#u32 : core.result.Result U32 U32)"),
+        Err(e) => format!("(core.result.Result.Err {e}#u32 : core.result.Result U32 U32)"),
+    }
+}
+
+/// The Rust element whose `PartialEq` panics on the operand `bad`, mirrored by `eqFailingAt`.
+#[derive(Clone, Copy, Debug)]
+struct Probe(u32, u32);
+impl PartialEq for Probe {
+    fn eq(&self, o: &Self) -> bool {
+        if self.0 == self.1 || o.0 == o.1 { panic!("bad") }
+        self.0 == o.0
+    }
+}
+
+fn basics() {
+    // Result
+    for r in [Ok(3u32), Err(8u32)] {
+        let lr = res32(r);
+        let name = "core.result.Result.ok";
+        guard(name, format!("returns ({name} {lr}) (· == {})", opt32(r.ok())));
+        let name = "core.result.Result.err";
+        guard(name, format!("returns ({name} {lr}) (· == {})", opt32(r.err())));
+        let name = "core.result.Result.is_err";
+        guard(name, format!("returns ({name} {lr}) (· == {})", r.is_err()));
+        let name = "core.result.Result.as_ref";
+        let back = match r.as_ref() { Ok(v) => Ok(*v), Err(e) => Err(*e) };
+        guard(name, format!("returns ({name} {lr}) (fun r => match r, {} with | .Ok a, .Ok b => a == b | .Err a, .Err b => a == b | _, _ => false)", res32(back)));
+        for other in [Ok(5u32), Err(6u32)] {
+            let name = "core.result.Result.or";
+            let got = r.or(other);
+            guard(name, format!("returns ({name} {lr} {}) (fun r => match r, {} with | .Ok a, .Ok b => a == b | .Err a, .Err b => a == b | _, _ => false)", res32(other), res32(got)));
+        }
+        let mut called = false;
+        let got = r.is_ok_and(|x| { called = true; x > 2 });
+        with_callback("core.result.Result.is_ok_and", &format!("core.result.Result.is_ok_and CALLBACK {lr} ()"),
+            "(callOnce fun (x : U32) => ok (decide (x.val > 2)))", ("U32", "Bool"), called, &format!("· == {got}"));
+        let mut called = false;
+        let got = r.map(|x| { called = true; x + 1 });
+        with_callback("core.result.Result.map", &format!("core.result.Result.map CALLBACK {lr} ()"),
+            "(callOnce fun (x : U32) => x + 1#u32)", ("U32", "U32"), called,
+            &format!("fun r => match r, {} with | .Ok a, .Ok b => a == b | .Err a, .Err b => a == b | _, _ => false", res32(got)));
+    }
+    for b in [true, false] {
+        let name = "core.bool.Bool.then_some";
+        guard(name, format!("returns ({name} {b} 4#u32) (· == {})", opt32(b.then_some(4))));
+    }
+    let name = "core.borrow.Borrow.Blanket.borrow";
+    let x = 7u32;
+    let borrowed: &u32 = std::borrow::Borrow::<u32>::borrow(&x);
+    guard(name, format!("returns ({name} 7#u32) (· == {}#u32)", borrowed));
+    let name = "core.hint.must_use";
+    guard(name, format!("returns ({name} 5#u32) (· == {}#u32)", core::hint::must_use(5u32)));
+    // u64 << &u32 (overflow checks on, as the extraction assumes): a shift of 64 or more panics.
+    for (x, n) in [(1u64, 0u32), (1, 1), (3, 31), (1, 63), (5, 64), (1, 100), (u64::MAX, 4)] {
+        let name = "U64.Insts.CoreOpsBitShlShared0U32U64.shl";
+        match panicked(|| x << &n) {
+            Some(v) => guard(name, format!("returns ({name} {x}#u64 {n}#u32) (· == {v}#u64)")),
+            None => guard(name, format!("overflows ({name} {x}#u64 {n}#u32)")),
+        }
+    }
+    // mem::take with u32's Default; mem::drop
+    let mut slot = 9u32;
+    let taken = std::mem::take(&mut slot);
+    let name = "core.mem.take";
+    guard(name, format!("returns ({name} defaultU32 9#u32) (fun (old, now) => old == {taken}#u32 && now == {slot}#u32)"));
+    let name = "core.mem.drop";
+    std::mem::drop(4u32);
+    guard(name, format!("returns ({name} 4#u32) (· == ())"));
+    // slices
+    for xs in [&[][..], &[5u32][..], &[2, 9, 4][..]] {
+        let ls = format!("(Slice.from {} (by scalar_tac))", words(xs));
+        let name = "core.slice.Slice.first";
+        guard(name, format!("returns ({name} {ls}) (· == {})", opt32(xs.first().copied())));
+        let name = "core.slice.Slice.last";
+        guard(name, format!("returns ({name} {ls}) (· == {})", opt32(xs.last().copied())));
+    }
+    // starts_with over an element whose `eq` panics on one operand: the comparisons Rust makes, in order.
+    let hay = [3u32, 8, 1, 6];
+    for pre in [&[][..], &[3u32][..], &[3, 8][..], &[3, 9][..], &[3, 8, 1, 6, 2][..], &[4, 8][..]] {
+        for bad in [u32::MAX, 8, 1] {
+            let h: Vec<Probe> = hay.iter().map(|x| Probe(*x, bad)).collect();
+            let p: Vec<Probe> = pre.iter().map(|x| Probe(*x, bad)).collect();
+            let name = "core.slice.Slice.starts_with";
+            let call = format!("{name} (eqFailingAt {bad}#u32) (Slice.from {} (by scalar_tac)) (Slice.from {} (by scalar_tac))", words(&hay), words(pre));
+            match panicked(|| h.starts_with(&p)) {
+                Some(v) => guard(name, format!("returns ({call}) (· == {v})")),
+                None => guard(name, format!("panics ({call})")),
+            }
+        }
+    }
 }

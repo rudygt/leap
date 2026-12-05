@@ -148,3 +148,15 @@ private def tagA : core.hash.Hash U8 := ⟨fun h x s => h.write s (Slice.from [x
 
 /-- The Rust `Hash` of `TagB(x: u8)`: one write of `[x, 170]`. -/
 private def tagB : core.hash.Hash U8 := ⟨fun h x s => h.write s (Slice.from [x, 170#u8] (by scalar_tac))⟩
+
+/-- An arithmetic overflow: the extraction's encoding of Rust's overflow-check panic. -/
+private def overflows (r : Result α) : Bool :=
+  match r.match with | .vis (.fail .integerOverflow) _ => true | _ => false
+
+/-- `u32`'s `Default`: zero. -/
+private def defaultU32 : core.default.Default U32 := ⟨ok 0#u32⟩
+
+/-- The Rust element `Probe(x: u32)`, whose `eq` and `ne` compare `x` and panic when either side is `bad`. -/
+private def eqFailingAt (bad : U32) : core.cmp.PartialEq U32 U32 where
+  eq := fun a b => if a == bad || b == bad then fail .panic else ok (a == b)
+  ne := fun a b => if a == bad || b == bad then fail .panic else ok (a != b)
