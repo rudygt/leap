@@ -1,3 +1,4 @@
+import Layered.Nbe.Sound.ClosedSchema
 import Layered.Nbe.FieldExchange
 import Layered.Nbe.Sound.SpinesAndCheckRules
 import Layered.Nbe.Sound.BuiltinAndConvRules
@@ -1808,72 +1809,6 @@ private theorem typeEq_sort_forallE_absurd {ζ : Sigs} {E : Env ζ} {ℓ n : Nat
   cases hle with
   | collapse h => nomatch h
 
-private theorem pi_wkClosed_apps_aux {ζ : Sigs} {E : Env ζ} {ℓ n k : Nat}
-    {Γ : Metalean.Ctx ζ ℓ 0 n} (Δ : Metalean.Ctx ζ ℓ 0 (0 + k)) (ret : Expr ζ ℓ (0 + k))
-    {f : Expr ζ ℓ n} (xs : Fin k → Expr ζ ℓ n)
-    (hTele : E[Δ] ⊢ ok) (hRet : E[Δ] ⊢ ret typ)
-    (hf : E[Γ] ⊢ f : (Δ.pi ret).wkClosed)
-    (hxs : E[Γ] ⊢ (fun v : Var (0 + k) => xs ⟨v.val, by omega⟩) ⊣ Δ) :
-    E[Γ] ⊢ f.apps xs : ret.subst (fun v : Var (0 + k) => xs ⟨v.val, by omega⟩) := by
-  induction Δ using Tele.addInduction with
-  | nil =>
-    have hsub : (fun v : Var 0 => xs ⟨v.val, by omega⟩) = Fin.elim0 := funext fun v => v.elim0
-    rw [hsub, Expr.subst_closed]
-    simpa [Ctx.pi, Tele.foldr, Expr.apps] using hf
-  | snoc m Δ₀ t ih =>
-    rw [Expr.apps_last]
-    have ⟨hΔ₀, ⟨u, ht⟩⟩ : E[Δ₀] ⊢ ok ∧ E[Δ₀] ⊢ t typ := by
-      cases hTele with | snoc h1 h2 => exact ⟨h1, h2⟩
-    have ⟨v, hret⟩ := hRet
-    have hPiRet : E[Δ₀] ⊢ .forallE t ret typ := ⟨_, .forallEDF ht hret hret⟩
-    have hxs0 : E[Γ] ⊢ (fun w : Var (0 + m) => xs (⟨w.val, by omega⟩ : Fin m).castSucc) ⊣ Δ₀ := by
-      intro w
-      have hw := hxs w.castSucc
-      have hget : Ctx.get w.castSucc (Δ₀.snoc t) = (Ctx.get w Δ₀).wk := by
-        simp [Ctx.get]; omega
-      rw [hget, Expr.wk_subst] at hw
-      exact hw
-    have hfn := ih (Expr.forallE t ret) (fun p : Fin m => xs p.castSucc) hΔ₀ hPiRet hf hxs0
-    simp only [Expr.subst] at hfn
-    have hlast : E[Γ] ⊢ xs (Fin.last m) :
-        t.subst (fun w : Var (0 + m) => xs (⟨w.val, by omega⟩ : Fin m).castSucc) := by
-      have hw := hxs (Fin.last (0 + m))
-      rw [Ctx.get_last, Expr.wk_subst] at hw
-      dsimp only at hw
-      have h1 : xs ⟨(Fin.last (0 + m)).val, by omega⟩ = xs (Fin.last m) :=
-        congrArg xs (Fin.ext (by simp))
-      rw [h1] at hw
-      exact hw
-    have ht_sub : E[Γ] ⊢ t.subst (fun w : Var (0 + m) => xs (⟨w.val, by omega⟩ : Fin m).castSucc) : .sort u :=
-      ht.substitution hxs0
-    have hret_sub : E[Γ.snoc (t.subst (fun w : Var (0 + m) => xs (⟨w.val, by omega⟩ : Fin m).castSucc))] ⊢
-        ret.subst (Subst.lift (fun w : Var (0 + m) => xs (⟨w.val, by omega⟩ : Fin m).castSucc)) : .sort v :=
-      hret.substitution (hxs0.lift ⟨u, ht⟩)
-    have happ := Defeq.appDF ht_sub hret_sub hfn hlast (hret_sub.inst_congr hlast)
-    have hinst : (ret.subst (Subst.lift (fun w : Var (0 + m) => xs (⟨w.val, by omega⟩ : Fin m).castSucc))).inst
-        (xs (Fin.last m)) = ret.subst (fun v : Var (0 + m + 1) => xs ⟨v.val, by omega⟩) := by
-      rw [Expr.inst_subst_lift]
-      congr 1; funext w
-      cases w using Fin.lastCases with
-      | last => simp only [Subst.extend_last]; congr 1; apply Fin.ext; simp
-      | cast w => simp only [Subst.extend_castSucc]; congr 1
-    rwa [hinst] at happ
-
-private theorem pi_wkClosed_apps_hasType {ζ : Sigs} {E : Env ζ} {ℓ n k : Nat}
-    {Γ : Metalean.Ctx ζ ℓ 0 n} (Δ : Metalean.Ctx ζ ℓ 0 k) (ret : Expr ζ ℓ k)
-    {f : Expr ζ ℓ n} (xs : Fin k → Expr ζ ℓ n)
-    (hTele : E[Δ] ⊢ ok) (hRet : E[Δ] ⊢ ret typ)
-    (hf : E[Γ] ⊢ f : (Δ.pi ret).wkClosed)
-    (hxs : E[Γ] ⊢ xs ⊣ Δ) :
-    E[Γ] ⊢ f.apps xs : ret.subst xs := by
-  have hgen : ∀ (m : Nat) (hm : m = 0 + k) (Δ : Metalean.Ctx ζ ℓ 0 m) (ret : Expr ζ ℓ m),
-      E[Δ] ⊢ ok → E[Δ] ⊢ ret typ → E[Γ] ⊢ f : (Δ.pi ret).wkClosed →
-      E[Γ] ⊢ (fun v : Var m => xs ⟨v.val, by omega⟩) ⊣ Δ →
-      E[Γ] ⊢ f.apps xs : ret.subst (fun v : Var m => xs ⟨v.val, by omega⟩) := by
-    rintro _ rfl Δ ret hT hR hf' hxs'
-    exact pi_wkClosed_apps_aux Δ ret xs hT hR hf' hxs'
-  exact hgen k (Nat.zero_add k).symm Δ ret hTele hRet hf hxs
-
 private theorem tele_append_castEnd {T : Nat → Type _} {a b c₁ c₂ : Nat}
     (h : c₁ = c₂) (Δ₁ : Tele T a b) (Δ₂ : Tele T b c₁) :
     (Δ₁ ++ Δ₂).castEnd h = Δ₁ ++ Δ₂.castEnd h := by
@@ -2390,7 +2325,7 @@ theorem sound_structEta {W : World} {g : GenContextC} {Δ : Ctx}
                 exact ⟨_, Defeq.forallEDF hD0Ty hB0Ty hB0Ty⟩
               have hxs_wf : L.E[Γ_j] ⊢ Subst.liftN ps_raw jLean.val ⊣ (L.E.get η).block.params{lsFun} ++ fPre :=
                 SubstWF.liftN hPreWF hpsSubstWF
-              have hAppTy := pi_wkClosed_apps_hasType ((L.E.get η).block.params{lsFun} ++ fPre)
+              have hAppTy := pi_wkClosed_apps_congr ((L.E.get η).block.params{lsFun} ++ fPre)
                 (.forallE D0 (Ctx.pi retCast fTail)) (Subst.liftN ps_raw jLean.val) hPreOk hPiRetTy
                 (by rw [← hPiEq]; exact hHC_ty) hxs_wf
               have hpargs_len : pargs_j.length = ι.nparams := by simp [pargs_j, htargsLen, hnpEq]
