@@ -57,8 +57,9 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     stamp = build_stamp()
     subprocess.run(["lake", "build", "Kernel.FunsExternal", "LeapRefinement.Models.Host"], cwd=ROOT, check=True)
-    subprocess.run(["lake", "env", "lean", str(Path(__file__).parent / "external_values/ReserveBounds.lean")],
-                   cwd=ROOT, check=True)
+    for lemma in ("ReserveBounds.lean", "TakeWhileSite.lean"):
+        subprocess.run(["lake", "env", "lean", str(Path(__file__).parent / "external_values" / lemma)],
+                       cwd=ROOT, check=True)
     inventory, sources, manual = coverage.get_inventory(output)
     decls, _ = parse_template_decls(GEN / "FunsExternal_Template.lean")
     _, linked = linked_declarations()
