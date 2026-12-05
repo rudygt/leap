@@ -252,8 +252,8 @@ fn numbers() {
         guard(&name, format!("({name} ⟨{n}⟩).reducesTo {}#u64", a.bits()));
         for b in [1u32, 3, 32] {
             for (method, value) in [
-                ("Insts.CoreOpsArithDivBigUintBigUint.div", &a / b),
-                ("Insts.CoreOpsArithRemBigUintBigUint.rem", &a % b),
+                ("Insts.CoreOpsArithDivBigUintBigUint.div", a.clone() / BigUint::from(b)),
+                ("Insts.CoreOpsArithRemBigUintBigUint.rem", a.clone() % BigUint::from(b)),
             ] {
                 check(
                     &format!("{prefix}.{method}"),
@@ -264,7 +264,7 @@ fn numbers() {
             check(
                 &format!("{prefix}.Insts.CoreOpsBitShlU32BigUint.shl"),
                 &format!(" ⟨{n}⟩ {b}#u32"),
-                format!("ok ⟨{}⟩", &a << b),
+                format!("ok ⟨{}⟩", a.clone() << b),
             );
         }
     }
@@ -278,15 +278,16 @@ fn numbers() {
     }
     for x in [0u8, 47, 48, 57, 58, 255] {
         let f = "core.num.U8.is_ascii_digit.Insts";
+        let mut digit = u8::is_ascii_digit;
         let name = format!("{f}.CoreOpsFunctionFnOnceTupleShared0U8Bool.call_once");
         guard(
             &name,
-            format!("({name} () {x}#u8).reducesTo {}", x.is_ascii_digit()),
+            format!("({name} () {x}#u8).reducesTo {}", FnOnce::call_once(digit, (&x,))),
         );
         let name = format!("{f}.CoreOpsFunctionFnMutTupleShared0U8Bool.call_mut");
         guard(
             &name,
-            format!("({name} () {x}#u8).reducesTo ({}, ())", x.is_ascii_digit()),
+            format!("({name} () {x}#u8).reducesTo ({}, ())", FnMut::call_mut(&mut digit, (&x,))),
         );
     }
 }
@@ -931,7 +932,8 @@ fn collections() {
     let items = m.iter().map(|(x, y)| (*x, *y)).collect::<Vec<_>>();
     for j in 0..=items.len() {
         let name = "std.collections.hash.map.Iter.Insts.CoreIterTraitsIteratorIteratorPairSharedAKSharedAV.next";
-        let mut it = m.iter().skip(j);
+        let mut it = m.iter();
+        for _ in 0..j { it.next().unwrap(); }
         let got = option(it.next(), |(x, y)| format!("({x}#u32,{y}#u32)"));
         let rest = it.map(|(x, y)| (*x, *y)).collect::<Vec<_>>();
         guard(
@@ -946,7 +948,8 @@ fn collections() {
     let items = set.clone().into_iter().collect::<Vec<_>>();
     for j in 0..=items.len() {
         let name = "std.collections.hash.set.IntoIter.Insts.CoreIterTraitsIteratorIterator.next";
-        let mut it = set.clone().into_iter().skip(j);
+        let mut it = set.clone().into_iter();
+        for _ in 0..j { it.next().unwrap(); }
         let got = option(it.next(), |v| format!("{v}#u32"));
         guard(
             name,
@@ -1063,14 +1066,16 @@ fn adapters() {
         }
     }
     let mut v = a.to_vec();
-    let drained: Vec<_> = v.drain(1..3).collect();
+    let drain = v.drain(1..3);
+    let input = words(drain.as_slice());
+    let count = drain.count();
     let name = "alloc.vec.drain.Drain.Insts.CoreIterTraitsIteratorIterator.count";
     guard(
         name,
         format!(
             "({name} (T := U32) (A := Unit) ⟨{}⟩).reducesTo {}#usize",
-            words(&drained),
-            drained.len()
+            input,
+            count
         ),
     );
     let mut doc = json::Document::default();

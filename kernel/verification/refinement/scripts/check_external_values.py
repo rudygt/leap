@@ -49,6 +49,61 @@ def lean_comparison(name, equation):
     return f"example : {equation} := by rfl"
 
 
+def linked_case(index, target, equation):
+    label = f"ExternalValueCase.c{index}"
+    if equation.startswith("#guard "):
+        commands = [equation, f"noncomputable def {label} : Bool := {equation.removeprefix('#guard ')}"]
+    elif equation.startswith("example "):
+        commands = [f"theorem {label} {equation.removeprefix('example ')}"]
+    else:
+        raise ValueError(f"unrecognized comparison: {equation}")
+    return [*commands, f"#check_case_reference {label} {target}"]
+
+
+def evaluate_cases(output, records, probe):
+    prelude = probe.with_name("prelude.lean").read_text() + "\n" + probe.with_name("CaseReferences.lean").read_text()
+    control = output / "Mistag.lean"
+    first_target = records[0][0]
+    control.write_text(prelude + "\n" + "\n".join(linked_case(0, first_target, "#guard true")) + "\n")
+    proc = subprocess.run(["lake", "env", "lean", str(control)], cwd=ROOT, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    (output / "Mistag.log").write_text(proc.stdout)
+    expected = f"comparison does not reference {first_target}"
+    diagnostics = re.findall(r"^.*?\.lean:(\d+):\d+: error: (.*)", proc.stdout, re.M)
+    if proc.returncode != 1 or diagnostics != [(str(len(control.read_text().splitlines())), expected)]:
+        raise ValueError(f"mistag control failed: {output / 'Mistag.log'}")
+
+    lines = prelude.splitlines()
+    spans = []
+    for index, (name, equation) in enumerate(records):
+        start = len(lines) + 1
+        lines.extend(linked_case(index, name, lean_comparison(name, equation)))
+        spans.append(range(start, len(lines) + 1))
+    marker = "Completed all external value cases"
+    lines.append(f'#eval IO.println "{marker}"')
+    path = output / "ExternalValues.lean"
+    path.write_text("\n".join(lines) + "\n")
+    proc = subprocess.run(["lake", "env", "lean", str(path)], cwd=ROOT, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    (output / "equations.log").write_text(proc.stdout)
+    failures = {int(i) for i in re.findall(r"^.*?\.lean:(\d+):\d+: error", proc.stdout, re.M)}
+    covered = range(spans[0].start, spans[-1].stop)
+    incomplete = proc.stdout.splitlines().count(marker) != 1 or (
+        proc.returncode != 0 and (proc.returncode != 1 or not failures or any(i not in covered for i in failures))
+    )
+    verified = {name for name, _ in records}
+    with (output / "cases.tsv").open("w") as stream:
+        writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
+        writer.writerow(("line", "symbol", "elaboration", "Rust_equation"))
+        for (name, eq), span in zip(records, spans, strict=True):
+            status = "incomplete" if incomplete else "rejected" if any(i in failures for i in span) else "checked"
+            if status != "checked":
+                verified.discard(name)
+            writer.writerow((span.start, name, status, eq))
+    print(f"Rust comparison elaboration exit={proc.returncode} across {len(records)} equations", flush=True)
+    return verified
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="directory for the Rust results and checked Lean equations")
@@ -84,40 +139,23 @@ def main():
     controls.verify(output, records, lean_comparison)
     reserve_classes.measure(output)
     reserve_classes.check(output)
-    row = "std.collections.hash.map.HashMap.reserve"
-    missing, outstanding = coverage.write_coverage(output, [*records, (row, "")], inventory, sources, manual, required)
-    asserted = {name for name, equation in records if equation.endswith(" /- asserted Rust property -/")}
-    print(f"{len(asserted)} directly compared declarations have a literal expected value backed by a Rust property check.")
+    signed_pin = stamp["commit"] == "1d988be105822da7e1cda92e28e1d33d00f58ad9" and stamp["patches"] == "none"
+    relations = {reserve_classes.MODEL: "reserve-classes.tsv"} if signed_pin else {}
+    verified = evaluate_cases(output, records, probe)
     errors = []
-    if missing or (required - names):
-        errors.append("missing Rust comparisons for values or literal bodies: " + ", ".join(sorted(set(missing) | (required - names))))
+    if verified != names:
+        errors.append(f"Rust/linked equations failed: {output / 'equations.log'}")
+    missing, outstanding = coverage.write_coverage(output, verified, relations, inventory, sources, manual, required)
+    asserted = {name for name, equation in records if name in verified and equation.endswith(" /- asserted Rust property -/")}
+    print(f"{len(asserted)} directly compared declarations have a literal expected value backed by a Rust property check.")
+    if missing or (required - verified):
+        errors.append("missing Rust comparisons for values or literal bodies: " + ", ".join(sorted(set(missing) | (required - verified))))
     if outstanding:
         detail = ", ".join(f"{len(names)} {method}" for method, names in sorted(outstanding.items()))
         errors.append(f"Linked values awaiting direct comparison or a reviewed relation: {detail}. "
                       f"See {output / 'linked-value-coverage.tsv'}")
-    if stamp["commit"] != "1d988be105822da7e1cda92e28e1d33d00f58ad9" or stamp["patches"] != "none":
+    if not signed_pin:
         errors.append("the signed map reserve row is scoped to the unpatched Rust 1d988be105 image; see reserve-classes.tsv for its exact mismatches")
-    lean = output / "ExternalValues.lean"
-    prelude = probe.with_name("prelude.lean").read_text()
-    lean.write_text(prelude + "\n" + "".join(lean_comparison(name, equation) + "\n" for name, equation in records))
-    result = subprocess.run(["lake", "env", "lean", str(lean)], cwd=ROOT, text=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    (output / "equations.log").write_text(result.stdout)
-    diagnostics = {int(i) for i in re.findall(r"^.*\.lean:(\d+):\d+: error", result.stdout, re.M)}
-    first = prelude.count("\n") + 2
-    outside = diagnostics - set(range(first, first + len(records)))
-    interrupted = result.returncode != 1 or not diagnostics or bool(outside)
-    if result.returncode and interrupted:
-        errors.append(f"comparison harness failed before or outside an equation: {output / 'equations.log'}")
-    with (output / "cases.tsv").open("w") as stream:
-        writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
-        writer.writerow(("line", "symbol", "elaboration", "Rust_equation"))
-        for index, (name, eq) in enumerate(records, first):
-            status = "rejected" if index in diagnostics else ("incomplete" if result.returncode and interrupted else "checked")
-            writer.writerow((index, name, status, eq))
-    if result.returncode:
-        errors.append(f"Rust/linked equations failed: {output / 'equations.log'}")
-    print(f"Rust comparison elaboration exit={result.returncode} across {len(records)} equations", flush=True)
     if errors:
         sys.exit("\n".join(errors))
     print(f"{stamp['commit']} {len(records)} Rust/Lean equations across {len(names)} declarations")

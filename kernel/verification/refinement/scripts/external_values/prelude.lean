@@ -60,8 +60,8 @@ private def fixtureMap32 : std.collections.hash.map.HashMap U32 U32 Unit Unit :=
 
 private def narrow : num_traits.cast.ToPrimitive U64 where
   to_u64 := fun n => ok (some n)
-  to_i64 := fun _ => ok none
-  to_u32 := fun _ => ok none
+  to_i64 := fun n => ok (IScalar.tryMkOpt .I64 n.val)
+  to_u32 := fun n => ok (UScalar.tryMkOpt .U32 n.val)
 
 private def probingOrd : core.cmp.Ord U32 :=
   { core.cmp.OrdU32 with

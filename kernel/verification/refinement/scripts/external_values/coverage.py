@@ -41,13 +41,10 @@ def get_inventory(output):
     return inventory, sources, parse_defined_names(paths)
 
 
-def write_coverage(output, records, inventory, sources, manual, nullary):
-    tests = defaultdict(set)
-    for name, _ in records:
-        tests[name].add(name)
+def write_coverage(output, verified, relations, inventory, sources, manual, nullary):
     witnesses = defaultdict(set)
     fixture = defaultdict(set)
-    for tested in sorted(tests):
+    for tested in sorted(verified | relations.keys()):
         for dep in FIXTURES.get(tested, ()):
             if dep not in inventory:
                 raise ValueError(f"unknown comparison fixture or observation {dep}")
@@ -79,8 +76,10 @@ def write_coverage(output, records, inventory, sources, manual, nullary):
             else:
                 body = re.split(r"\n\s*\|", source, maxsplit=1)[-1]
             literal = kind != "projection" and bool(NUMERAL_OR_LITERAL.search(body))
-            if n in tests:
-                method, examples = "direct", tests[n]
+            if n in relations:
+                method, examples = "signed relation", {relations[n]}
+            elif n in verified:
+                method, examples = "direct", {n}
             elif n in fixture:
                 method, examples = "fixture or observation", fixture[n]
             elif witnesses[n]:
