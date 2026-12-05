@@ -29,6 +29,17 @@ def verify(output, cases, comparison):
         raise ValueError("the ASCII-digit control must change one endpoint")
     query, = [eq for n, eq in cases if n == name and " 48#u8 " in eq + " "]
     checks.append((name, decl.replace("48 ≤ n.val", "49 ≤ n.val"), comparison(name, query)))
+    # The checked bodies of the three release-arithmetic models, against the release rows at overflowing operands.
+    usize_max = "(UScalar.mk (BitVec.ofNat _ 18446744073709551615) : Usize)"
+    for name, released, checked, operands in (
+            ("Usize.Insts.CoreOpsArithAddShared0UsizeUsize.add", "ok (Usize.wrapping_add x y)", "x + y", f" {usize_max} 1#usize)"),
+            ("Shared1Usize.Insts.CoreOpsArithAddShared0UsizeUsize.add", "ok (Usize.wrapping_add x y)", "x + y", f" {usize_max} 1#usize)"),
+            ("U64.Insts.CoreOpsBitShlShared0U32U64.shl", "ok (U64.wrapping_shl x n)", "x <<< n", " 5#u64 64#u32)")):
+        decl = re.search(rf"^def {re.escape(name)}\n.*\n\s*fun .*", source, re.M)[0]
+        if decl.count(released) != 1:
+            raise ValueError(f"the release-arithmetic control for {name} must replace its wrapping body")
+        query, = [eq for n, eq in cases if n == name and f"{name}{operands}" in eq]
+        checks.append((name, decl.replace(released, checked), comparison(name, query)))
     for i, (name, body, eq) in enumerate(checks):
         tag = f"mutatedValue{i}"
         prefix = "import Kernel.FunsExternal\nopen Aeneas Aeneas.Std Result Kernel\n" + body.replace(name, tag, 1)

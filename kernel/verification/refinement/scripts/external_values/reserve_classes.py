@@ -1,5 +1,6 @@
 """Check the stamped x86-64 reserve witnesses against the linked map model."""
 from pathlib import Path
+import os
 import subprocess
 import json
 import resource
@@ -18,6 +19,9 @@ REPLY = {"Ok": "ok m", "CapacityOverflow": "fail .maximumSizeExceeded"}
 PRELUDE = "import Kernel.FunsExternal\nopen Aeneas Aeneas.Std Result Kernel\n"
 
 
+# The shipped kernel's and the extraction's arithmetic (translate.sh): debug assertions and overflow checks off.
+RELEASE_ENV = {**os.environ, "CARGO_ENCODED_RUSTFLAGS": "-Cdebug-assertions=no\x1f-Coverflow-checks=no"}
+
 def measure(output):
     """Probe the real local tables in an isolated archive of the stamped source."""
     from external_values.stamped import stamped_kernel
@@ -26,9 +30,9 @@ def measure(output):
         with (kernel / "src/storage.rs").open("a") as source:
             source.write("\n" + (here / "capacity-access.rs").read_text())
         (kernel / "examples/capacity_probe.rs").write_text((here / "capacity.rs").read_text())
-        build = subprocess.run(["rustup", "run", "nightly-2026-09-17", "cargo", "build", "--locked", "--example",
+        build = subprocess.run(["rustup", "run", "nightly-2026-09-17", "cargo", "build", "--locked", "--release", "--example",
                                 "capacity_probe", "--message-format=json-render-diagnostics"],
-                               cwd=kernel, stdout=subprocess.PIPE, text=True, check=True)
+                               cwd=kernel, stdout=subprocess.PIPE, text=True, env=RELEASE_ENV, check=True)
         executables = [item["executable"] for line in build.stdout.splitlines()
                        if (item := json.loads(line)).get("executable") and item["target"]["name"] == "capacity_probe"]
         if len(executables) != 1:

@@ -5,6 +5,9 @@ use std::collections::TryReserveErrorKind;
 use std::mem::{align_of, size_of};
 use std::sync::Arc;
 fn main() {
+    // The shipped kernel's arithmetic: debug assertions and overflow checks off.
+    assert!(!cfg!(debug_assertions));
+    assert_eq!(std::hint::black_box(usize::MAX) + std::hint::black_box(1), 0);
     fn layout<T>(label: &str) {
         println!("{label} size={} align={}", size_of::<T>(), align_of::<T>());
     }
