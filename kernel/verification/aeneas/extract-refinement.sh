@@ -155,7 +155,12 @@ lean_tc=$(cat "$refinement/lean-toolchain")
   echo "lean $lean_tc"
 } > "$gen_dir/Generated.stamp"
 
-python3 "$refinement/scripts/check_external_values.py" "$refinement/.lake/build/external-values"
+value_results="$refinement/.lake/build/external-values"
+echo "Generated Rust extraction and checked template signatures for $resolved_commit."
+if ! python3 "$refinement/scripts/check_external_values.py" "$value_results"; then
+  echo "External-value gate failed. Generated files and stamp are in $gen_dir. Gate results are in $value_results." >&2
+  exit 1
+fi
 
 echo "Extraction complete:"
 cat "$gen_dir/Generated.stamp"
