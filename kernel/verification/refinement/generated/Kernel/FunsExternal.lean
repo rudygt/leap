@@ -381,10 +381,10 @@ axiom storage.packed.HashSlots.as_slice
 axiom flat.Image.u32s : flat.Image → Std.Usize → Result (Slice Std.U32)
 
 /-- [leap_kernel::flat::HINT_TABLE] -/
-def flat.HINT_TABLE : Result Std.Usize := ok 9#usize
+def flat.HINT_TABLE : Result Std.Usize := ok 11#usize
 
 /-- [leap_kernel::flat::HINTS] -/
-def flat.HINTS : Result Std.Usize := ok 8#usize
+def flat.HINTS : Result Std.Usize := ok 10#usize
 
 /-- [alloc::vec::{alloc::vec::Vec<T>}::capacity]:
     Source: '/rustc/library/alloc/src/vec/mod.rs', lines 1444:4-1444:41
