@@ -239,3 +239,16 @@ private def countN {I T : Type} (it : core.iter.traits.iterator.Iterator I T) : 
 
 private def countedSum : core.iter.traits.accum.Sum Usize json.Value where
   sum := fun it s => countN it 64 s 0#usize
+
+/-- The Rust source `ScriptPairs`: a non-fused script of pairs, as its own iterator and `IntoIterator`. -/
+private def scriptedPairs : core.iter.traits.iterator.Iterator (List (Option (U32 × U32))) (U32 × U32) :=
+  { next := fun s => match s with | [] => ok (none, []) | x :: r => ok (x, r) }
+
+private def scriptPairsInto :
+    core.iter.traits.collect.IntoIterator (List (Option (U32 × U32))) (U32 × U32) (List (Option (U32 × U32))) :=
+  { iteratorInst := scriptedPairs, into_iter := fun s => ok s }
+
+/-- `a + b`, recording each operand pair; panics when the first component is `bad`. -/
+private def pairAdd (bad : U32) : core.ops.function.FnMut (List (U32 × U32)) (U32 × U32) U32 where
+  call_mut := fun seen p => if p.1 == bad then fail .panic else do let y ← p.1 + p.2; ok (y, seen ++ [p])
+  FnOnceInst := ⟨fun _ p => if p.1 == bad then fail .panic else p.1 + p.2⟩

@@ -124,7 +124,7 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     stamp = build_stamp()
     subprocess.run(["lake", "build", "Kernel.FunsExternal", "LeapRefinement.Models.Host"], cwd=ROOT, check=True)
-    for lemma in ("ReserveBounds.lean", "TakeWhileSite.lean", "CapacitySites.lean", "OrderSites.lean", "RecursorCountSite.lean", "HelperRelations.lean", "TypeFields.lean"):
+    for lemma in ("ReserveBounds.lean", "TakeWhileSite.lean", "CapacitySites.lean", "OrderSites.lean", "RecursorCountSite.lean", "HelperRelations.lean", "TypeFields.lean", "BoundaryDelegations.lean"):
         subprocess.run(["lake", "env", "lean", str(Path(__file__).parent / "external_values" / lemma)],
                        cwd=ROOT, check=True)
     subprocess.run([sys.executable, str(Path(__file__).with_name("check_loader_values.py"))], cwd=ROOT, check=True)
