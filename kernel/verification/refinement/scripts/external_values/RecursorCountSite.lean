@@ -6,20 +6,27 @@ import LeapRefinement.Models.Host
 
 `params + motives + minors + indices` (`leading`) and `params + motives + minors` (the `prefix.truncate` length) are
 computed with `usize + &usize` and `&usize + &usize`, which wrap in the kernel's arithmetic. Neither sum wraps at the
-site's two call paths, both through `check_computation_rules` (inductive.rs):
+site's two call paths, both through `check_computation_rules`. Line numbers are those of `kernel/src/inductive.rs` at
+the stamped Rust `1d988be105`.
 
-* Generated recursors (`check_computation_rules(input, &generated)`, :1072). `recursor_declarations` builds each
-  recursor `Decl` (:1653–1656) only after these succeed: `params` is `inds[0].params`, of which `binder_locals`
-  (:1459) has returned as many locals in a `Vec<Expr>`; `indices` is `i.indices`, which `motive_info` (:1492) checks
-  equal to the length of its `Vec<Expr>` of index locals (this covers nested auxiliary types, whose index count is
-  read from the container's stored declaration); `motives` is `inds.len()` and `minors` is `self.minors.len()`.
-* Restored nested recursors (`check_computation_rules(input, &restored)`, :2931). `restore_recursor` (:2759) copies
-  the four counts of the auxiliary block's generated recursor, so they are the lengths above.
+* Generated recursors (`check_computation_rules(input, &generated)`, :1082). `recursor_declarations` builds each
+  recursor `Decl` (count fields :1663–1666) only after these succeed: `params` is `inds[0].params`, for which
+  `binder_locals` (:1469) has pushed one local per parameter into a `Vec<Expr>` (:1475); `indices` is `i.indices`,
+  which `motive_info` (:1502) checks equal to the length of its `Vec<Expr>` of index locals (:1511; this covers nested
+  auxiliary types, whose index count is read from the container's stored declaration); `motives` is `inds.len()` and
+  `minors` is `self.minors.len()`.
+* Restored nested recursors (`check_computation_rules(input, &restored)`, :2954). `restore_recursor` (:2779) copies
+  the four counts of the auxiliary block's generated recursor (:2790–2794 into :2832ff), so they are the lengths above.
 
 Each count is therefore the length of a Rust vector whose elements take at least four bytes (`Expr = u32`,
 term.rs:7; `Ind` is larger). A Rust allocation spans at most `isize::MAX` bytes (`Layout::array`), so each count is at
 most `isize::MAX / 4`. That is the premise `PhysicalLength`, stated here because the Lean `Vec` model bounds a length
 only by `usize::MAX`. Under it both sums are exact.
+
+`PhysicalLength` is not discharged here. The linked models agree with the kernel whether or not a sum wraps, so no
+model relation rests on it; it concerns whether the kernel itself wraps at this site. A proof that uses it (of
+`recursor_rules_preserve_types` or of the computation-rule frame) takes it as a premise backed by a
+`host-refinement.md` row on Rust allocation sizes.
 -/
 
 open Aeneas Aeneas.Std Result Kernel
