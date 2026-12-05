@@ -75,10 +75,11 @@ def covered_set(candidates, direct, callers, passive=frozenset()):
         covered |= new
 
 
-def check(output, inventory, verified, templates):
+def check(output, inventory, verified, templates, image):
     """Classify the helpers into helper-coverage.tsv, witness the covered edges in Lean, and return the errors.
 
-    `verified` holds the declarations whose Rust comparisons elaborated; `templates` the template names."""
+    `verified` holds the declarations whose Rust comparisons elaborated; `templates` the template names of the image
+    stamped `image`. The class is the image's: a definition another image's template links is not a helper there."""
     callers = defaultdict(set)
     for name, row in inventory.items():
         for dep in row["deps"]:
@@ -137,7 +138,7 @@ def check(output, inventory, verified, templates):
     (output / "helper-edges.log").write_text(proc.stdout)
     if proc.returncode:
         errors.append(f"helper edge check failed: {output / 'helper-edges.log'}")
-    print(f"{len(helpers)} helpers: " + ", ".join(f"{n} {k}" for k, n in sorted(counts.items()))
+    print(f"{len(helpers)} helpers on the template of {image[:10]}: " + ", ".join(f"{n} {k}" for k, n in sorted(counts.items()))
           + f"; {len(edges)} caller edges witnessed in Lean (exit {proc.returncode}); drop control: {caller} → {helper}")
     print(f"{len(projections)} generated field projections: {len(projections & direct)} direct, "
           f"{len(projected)} with every caller direct or covered (not counted as helpers)")

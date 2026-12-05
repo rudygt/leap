@@ -119,7 +119,7 @@ def main():
         errors.append(f"Rust/linked equations failed: {output / 'equations.log'}")
     verified = set() if result.returncode and interrupted else {
         name for index, (name, _) in enumerate(records, first) if index not in diagnostics}
-    errors += helpers.check(output, inventory, verified, {name for name, _ in decls})
+    errors += helpers.check(output, inventory, verified, {name for name, _ in decls}, stamp["commit"])
     print(f"Rust comparison elaboration exit={result.returncode} across {len(records)} equations", flush=True)
     if errors:
         sys.exit("\n".join(errors))
