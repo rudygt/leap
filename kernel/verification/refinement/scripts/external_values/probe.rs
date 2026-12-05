@@ -31,6 +31,7 @@ fn main() {
     options();
     lazy_adapters();
     hash_maps();
+    composite_hashes();
     texts();
     collections();
     adapters();
@@ -1672,4 +1673,67 @@ fn hash_maps() {
             sk.len(), sk.iter().map(|k| format!("(s.map.contents.entries.lookup {k}#u32).isSome")).collect::<Vec<_>>().join(" && ")),
             "std.collections.hash.map.HashMap.remove, KernelModel.FiniteMap.erase, ");
     }
+}
+
+/// The recording hasher: each `write` is one record; `finish` is the number of records.
+#[derive(Default)]
+struct Rec(Vec<Vec<u8>>);
+impl Hasher for Rec {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.push(bytes.to_vec());
+    }
+    fn finish(&self) -> u64 {
+        self.0.len() as u64
+    }
+}
+#[derive(Clone, Copy)]
+struct TagA(u8);
+impl std::hash::Hash for TagA {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        h.write(&[self.0]);
+    }
+}
+#[derive(Clone, Copy)]
+struct TagB(u8);
+impl std::hash::Hash for TagB {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        h.write(&[self.0, 170]);
+    }
+}
+
+fn records(r: &Rec) -> String {
+    format!("([{}] : List (List U8))", r.0.iter().map(|w| bytes(w)).collect::<Vec<_>>().join(", "))
+}
+
+/// The composite `Hash::hash` delegations through the recording hasher, with component impls that differ, so a
+/// swapped, dropped or repeated component shows; the hasher state starts with one earlier record.
+fn composite_hashes() {
+    use std::hash::Hash;
+    let start = || { let mut r = Rec::default(); r.write(&[9]); r };
+    let lstart = "([[9#u8]] : List (List U8))";
+    for (a, b, c, d) in [(1u8, 2u8, 3u8, 4u8), (0, 255, 7, 7)] {
+        let mut r = start();
+        (TagA(a), TagB(b)).hash(&mut r);
+        let name = "Pair.Insts.CoreHashHash.hash";
+        guard(name, format!("returns ({name} tagA tagB recHasher ({a}#u8, {b}#u8) {lstart}) (· == {})", records(&r)));
+        let mut r = start();
+        (TagA(a), TagB(b), TagA(c)).hash(&mut r);
+        let name = "TupleTBC.Insts.CoreHashHash.hash";
+        guard(name, format!("returns ({name} tagA tagB tagA recHasher ({a}#u8, {b}#u8, {c}#u8) {lstart}) (· == {})", records(&r)));
+        let mut r = start();
+        (TagB(a), TagA(b), TagB(c), TagA(d)).hash(&mut r);
+        let name = "TupleTBCD.Insts.CoreHashHash.hash";
+        guard(name, format!("returns ({name} tagB tagA tagB tagA recHasher ({a}#u8, {b}#u8, {c}#u8, {d}#u8) {lstart}) (· == {})", records(&r)));
+        let mut r = start();
+        Box::new(TagB(a)).hash(&mut r);
+        let name = "Box.Insts.CoreHashHash.hash";
+        guard(name, format!("returns ({name} Unit tagB recHasher {a}#u8 {lstart}) (· == {})", records(&r)));
+        let mut r = start();
+        std::sync::Arc::new(TagB(a)).hash(&mut r);
+        let name = "alloc.sync.Arc.Insts.CoreHashHash.hash";
+        guard(name, format!("returns ({name} Unit tagB recHasher (alloc.sync.Arc.new {a}#u8) {lstart}) (· == {})", records(&r)));
+    }
+    let name = "rustc_hash.FxBuildHasher.Insts.CoreCloneClone.clone";
+    let FxBuildHasher = FxBuildHasher.clone();
+    guard(name, format!("returns ({name} ()) (· == ())"));
 }

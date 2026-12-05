@@ -137,3 +137,14 @@ private def borrowSelf {K : Type} : core.borrow.Borrow K K := ⟨fun k => ok k�
 /-- The Rust key `Tagged(id, tag)` whose `PartialEq` (both `eq` and `ne`) and `Hash` read `id` only. -/
 private def eqById : core.cmp.Eq (U32 × U32) where
   partialEqInst := { eq := fun a b => ok (a.1 == b.1), ne := fun a b => ok (a.1 != b.1) }
+
+/-- The Rust hasher `Rec`: `write` appends its bytes as one record, `finish` is the number of records. -/
+private def recHasher : core.hash.Hasher (List (List U8)) where
+  finish := fun s => if h : s.length < 2 ^ UScalarTy.U64.numBits then ok (U64.ofNatCore s.length h) else fail .integerOverflow
+  write := fun s bytes => ok (s ++ [bytes.val])
+
+/-- The Rust `Hash` of `TagA(x: u8)`: one write of `[x]`. -/
+private def tagA : core.hash.Hash U8 := ⟨fun h x s => h.write s (Slice.from [x] (by scalar_tac))⟩
+
+/-- The Rust `Hash` of `TagB(x: u8)`: one write of `[x, 170]`. -/
+private def tagB : core.hash.Hash U8 := ⟨fun h x s => h.write s (Slice.from [x, 170#u8] (by scalar_tac))⟩
