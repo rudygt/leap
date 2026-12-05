@@ -82,13 +82,14 @@ def main():
     reserve_classes.measure(output)
     reserve_classes.check(output)
     row = "std.collections.hash.map.HashMap.reserve"
-    missing, untested = coverage.write_coverage(output, [*records, (row, "")], inventory, sources, manual, required)
+    missing, outstanding = coverage.write_coverage(output, [*records, (row, "")], inventory, sources, manual, required)
     errors = []
     if missing or (required - names):
         errors.append("missing Rust comparisons for values or literal bodies: " + ", ".join(sorted(set(missing) | (required - names))))
-    if untested:
-        errors.append(f"{len(untested)} hand-written value bodies have no Rust comparison; "
-                      f"see the 'no differential' rows in {output / 'linked-value-coverage.tsv'}")
+    if outstanding:
+        detail = ", ".join(f"{len(names)} {method}" for method, names in sorted(outstanding.items()))
+        errors.append(f"Linked values awaiting direct comparison or a reviewed relation: {detail}. "
+                      f"See {output / 'linked-value-coverage.tsv'}")
     if stamp["commit"] != "1d988be105822da7e1cda92e28e1d33d00f58ad9" or stamp["patches"] != "none":
         errors.append("the signed map reserve row is scoped to the unpatched Rust 1d988be105 image; see reserve-classes.tsv for its exact mismatches")
     lean = output / "ExternalValues.lean"

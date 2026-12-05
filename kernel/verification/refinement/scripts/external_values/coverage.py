@@ -64,7 +64,7 @@ def write_coverage(output, records, inventory, sources, manual, nullary):
                     witnesses[dep].add(tested)
                     queue.append(dep)
     missing = []
-    untested = []
+    outstanding = defaultdict(list)
     counts = defaultdict(int)
     stripped = {mod: strip_lean_comments(path.read_text()).splitlines() for mod, path in sources.items()}
     with (output / "linked-value-coverage.tsv").open("w") as stream:
@@ -89,11 +89,12 @@ def write_coverage(output, records, inventory, sources, manual, nullary):
                 method, examples = "generated field projection", set()
             else:
                 method, examples = "no differential", set()
-                untested.append(n)
+            if method in {"no differential", "dependency of compared body", "fixture or observation"}:
+                outstanding[method].append(n)
             if (literal or n in nullary) and not examples:
                 missing.append(n)
             counts[method] += 1
             writer.writerow((n, sources[module].relative_to(ROOT), start, kind, literal, method, ",".join(sorted(examples))))
     print(f"{len(inventory)} linked values: " + ", ".join(f"{n} {k}" for k,n in sorted(counts.items())))
     print("Dependency coverage describes a reached definition and does not compare that definition on every input.")
-    return missing, untested
+    return missing, outstanding
