@@ -252,3 +252,22 @@ private def scriptPairsInto :
 private def pairAdd (bad : U32) : core.ops.function.FnMut (List (U32 × U32)) (U32 × U32) U32 where
   call_mut := fun seen p => if p.1 == bad then fail .panic else do let y ← p.1 + p.2; ok (y, seen ++ [p])
   FnOnceInst := ⟨fun _ p => if p.1 == bad then fail .panic else p.1 + p.2⟩
+
+/-- The Rust source `Pair2(a, b)`'s `AsRef<u32>`: the second component. -/
+private def secondAsRef : core.convert.AsRef (U32 × U32) U32 := ⟨fun p => ok p.2⟩
+
+/-- The Rust source `Len`'s `FromStr`: the string's byte length, an error for the string `x`. -/
+private def lenFromStr : core.str.traits.FromStr Usize Unit :=
+  ⟨fun s => if s.val == [120#u8] then ok (.Err ()) else ok (.Ok (Usize.ofNatCore s.val.length (by have := s.property; scalar_tac)))⟩
+
+/-- A callback that ignores its value and returns its own call count, panicking at call `bad`. -/
+private def callCount (bad : Usize) : core.ops.function.FnMut Usize json.Value Usize where
+  call_mut := fun i _ => if i == bad then fail .panic else do let j ← i + 1#usize; ok (i, j)
+  FnOnceInst := ⟨fun i _ => if i == bad then fail .panic else ok i⟩
+
+/-- `json::Elements` as its own `IntoIterator` (the blanket impl for iterators). -/
+private def elementsInto : core.iter.traits.collect.IntoIterator json.Elements json.Value json.Elements :=
+  { iteratorInst := StdModel.jsonIterator, into_iter := fun e => ok e }
+
+/-- `[usize; 4]`'s `smallvec::Array`: inline capacity 4. -/
+private def smallArrayU : smallvec.Array (Array Usize 4#usize) Usize := ⟨ok 4#usize⟩
