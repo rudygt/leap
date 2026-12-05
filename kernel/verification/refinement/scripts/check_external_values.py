@@ -158,7 +158,7 @@ def main():
     if verified != names:
         errors.append(f"Rust/linked equations failed: {output / 'equations.log'}")
     missing, outstanding = coverage.write_coverage(output, verified, relations, inventory, sources, manual, required)
-    errors.extend(helpers.check(output, inventory, verified, {name for name, _ in decls}))
+    errors.extend(helpers.check(output, inventory, verified, {name for name, _ in decls}, stamp["commit"]))
     classified = {}
     for name, equation in records:
         if name in verified:
