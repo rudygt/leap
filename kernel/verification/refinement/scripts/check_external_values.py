@@ -159,7 +159,10 @@ def main():
     controls.verify(output, records, lean_comparison)
     reserve_classes.measure(output)
     reserve_classes.check(output)
-    signed_pin = stamp["commit"] == "1d988be105822da7e1cda92e28e1d33d00f58ad9" and stamp["patches"] == "none"
+    signed_pin = stamp["mode"] == "whole" and stamp["patches"] == "none" and stamp["commit"] in {
+        "1d988be105822da7e1cda92e28e1d33d00f58ad9",
+        "3de74e29405f660a5e37de38938d4336686ab645",
+    }
     relations = {reserve_classes.MODEL: "reserve-classes.tsv"} if signed_pin else {}
     verified = evaluate_cases(output, records, probe)
     errors = []
@@ -188,7 +191,7 @@ def main():
         errors.append(f"Linked values awaiting direct comparison or a reviewed relation: {detail}. "
                       f"See {output / 'linked-value-coverage.tsv'}")
     if not signed_pin:
-        errors.append("the signed map reserve row is scoped to the unpatched Rust 1d988be105 image; see reserve-classes.tsv for its exact mismatches")
+        errors.append("the signed map reserve row covers the unpatched whole 1d988be105 and 3de74e2940 images; see reserve-classes.tsv for its exact mismatches")
     if errors:
         sys.exit("\n".join(errors))
     print(f"{stamp['commit']} {len(records)} Rust/Lean equations across {len(names)} declarations")
