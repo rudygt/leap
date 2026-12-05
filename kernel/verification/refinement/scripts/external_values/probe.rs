@@ -23,6 +23,7 @@ fn main() {
 
     check_kernel_constants();
     numbers();
+    big_uint_arithmetic();
     texts();
     collections();
     adapters();
@@ -280,6 +281,74 @@ fn numbers() {
             &name,
             format!("({name} () {x}#u8).reducesTo ({}, ())", x.is_ascii_digit()),
         );
+    }
+}
+
+fn big_uint_arithmetic() {
+    use num_integer::Integer;
+    use num_traits::ToPrimitive;
+    let prefix = "num_bigint.biguint.BigUint";
+    for (x, y) in [(0u128, 0u64), (1, 7), (15, 5), (u32::MAX as u128 + 1, 15),
+                   (i64::MAX as u128, 1), (i64::MAX as u128 + 1, 99),
+                   (u64::MAX as u128, u64::MAX), (u128::MAX, u64::MAX)] {
+        let a = BigUint::from(x);
+        let b = BigUint::from(y);
+        let args = format!(" ⟨{x}⟩ ⟨{y}⟩");
+        let mut dest = a.clone();
+        dest.clone_from(&b);
+        for (method, value) in [
+            ("CoreOpsArithAddBigUintBigUint.add", a.clone() + b.clone()),
+            ("CoreOpsArithMulBigUintBigUint.mul", a.clone() * b.clone()),
+            ("CoreOpsBitBitAndBigUintBigUint.bitand", a.clone() & b.clone()),
+            ("CoreOpsBitBitOrBigUintBigUint.bitor", a.clone() | b.clone()),
+            ("CoreOpsBitBitXorBigUintBigUint.bitxor", a.clone() ^ b.clone()),
+            ("Num_integerIntegerParseBigIntError.gcd", a.gcd(&b)),
+            ("CoreCloneClone.clone_from", dest),
+        ] {
+            check(&format!("{prefix}.Insts.{method}"), &args, format!("ok ⟨{value}⟩"));
+        }
+        check("Shared0BigUint.Insts.CoreOpsArithAddBigUintBigUint.add", &args, format!("ok ⟨{}⟩", &a + b.clone()));
+        check("Shared0BigUint.Insts.CoreOpsArithAddU64BigUint.add", &format!(" ⟨{x}⟩ {y}#u64"), format!("ok ⟨{}⟩", &a + y));
+        for (method, result) in [
+            (format!("{prefix}.Insts.CoreOpsArithSubBigUintBigUint.sub"), std::panic::catch_unwind(|| a.clone() - b.clone())),
+            ("Shared0BigUint.Insts.CoreOpsArithSubBigUintBigUint.sub".into(), std::panic::catch_unwind(|| &a - b.clone())),
+        ] {
+            match result {
+                Ok(value) => check(&method, &args, format!("ok ⟨{value}⟩")),
+                Err(_) => guard(&method, format!("panics ({method}{args})")),
+            }
+        }
+        check(&format!("{prefix}.Insts.CoreCmpPartialEqBigUint.eq"), &args, format!("ok {}", a.eq(&b)));
+        let ordering = option(a.partial_cmp(&b), |ord| match ord {
+            std::cmp::Ordering::Less => ".lt".into(),
+            std::cmp::Ordering::Equal => ".eq".into(),
+            std::cmp::Ordering::Greater => ".gt".into(),
+        });
+        check(&format!("{prefix}.Insts.CoreCmpPartialOrdBigUint.partial_cmp"), &args, format!("ok {ordering}"));
+        check(&format!("{prefix}.Insts.CoreCloneClone.clone"), &format!(" ⟨{x}⟩"), format!("ok ⟨{}⟩", a.clone()));
+        let digits = a.to_u32_digits();
+        let name = format!("{prefix}.digits");
+        guard(&name, format!("{name} {x} == {}", words(&digits)));
+        let name = format!("{prefix}.digitsValue");
+        guard(&name, format!("{name} {} == {}", words(&digits), BigUint::new(digits.clone())));
+        let name = format!("{prefix}.decimal");
+        guard(&name, format!("{name} ⟨{x}⟩ == \"{a}\""));
+        for (method, result) in [
+            ("to_u32", option(a.to_u32(), |v| format!("{v}#u32"))),
+            ("to_u64", option(a.to_u64(), |v| format!("{v}#u64"))),
+            ("to_i64", option(a.to_i64(), |v| format!("{v}#i64"))),
+        ] {
+            let name = format!("{prefix}.Insts.Num_traitsCastToPrimitive.{method}");
+            guard(&name, format!("({name} ⟨{x}⟩).reducesTo {result}"));
+        }
+        let k = y as u32;
+        let mut incremented = a.clone();
+        incremented += k;
+        check(&format!("{prefix}.Insts.CoreOpsArithAddAssignU32.add_assign"), &format!(" ⟨{x}⟩ {k}#u32"), format!("ok ⟨{incremented}⟩"));
+        check(&format!("{prefix}.Insts.CoreConvertFromU32.from"), &format!(" {k}#u32"), format!("ok ⟨{}⟩", BigUint::from(k)));
+        check(&format!("{prefix}.Insts.CoreConvertFromU64.from"), &format!(" {y}#u64"), format!("ok ⟨{}⟩", BigUint::from(y)));
+        let exponent = k % 5;
+        check(&format!("{prefix}.pow"), &format!(" ⟨{x}⟩ {exponent}#u32"), format!("ok ⟨{}⟩", a.pow(exponent)));
     }
 }
 
