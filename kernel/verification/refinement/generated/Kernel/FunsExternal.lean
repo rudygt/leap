@@ -356,10 +356,10 @@ axiom
     parse.Input.settle_batch.closure → Result ((core.result.Result T0
     (error_ast.Error error.Diagnostic)) × parse.Input.settle_batch.closure)
 
-/-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::Pages<T>}::get]:
+/-- [leap_kernel::storage::packed::{leap_kernel::storage::page_cache::Pages<T>}::get]:
     Source: 'src/storage/packed.rs', lines 55:4-59:5 -/
-axiom storage.packed.Pages.get
-  {T : Type _} : storage.packed.Pages T → Std.Usize → Result T
+axiom storage.page_cache.Pages.get
+  {T : Type _} : storage.page_cache.Pages T → Std.Usize → Result T
 
 /-- [alloc::sync::{alloc::sync::Arc<T>}::get_mut]:
     Source: '/rustc/library/alloc/src/sync.rs', lines 2791:4-2791:53
@@ -946,16 +946,16 @@ axiom parse.transaction.CHECKPOINTS
   Result (core.sync.atomic.Atomic Std.U64 (core.sync.atomic.private.Align8
     Std.U64))
 
-/-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::Pages<T>}::trim]:
+/-- [leap_kernel::storage::packed::{leap_kernel::storage::page_cache::Pages<T>}::trim]:
     Source: 'src/storage/packed.rs', lines 83:4-109:5 -/
-axiom storage.packed.Pages.trim
+axiom storage.page_cache.Pages.trim
   {T : Type _} :
-  storage.packed.Pages T → Std.Usize → Result (storage.packed.Pages T)
+  storage.page_cache.Pages T → Std.Usize → Result (storage.page_cache.Pages T)
 
-/-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::Pages<T>}::bytes]:
+/-- [leap_kernel::storage::packed::{leap_kernel::storage::page_cache::Pages<T>}::bytes]:
     Source: 'src/storage/packed.rs', lines 79:4-81:5 -/
-axiom storage.packed.Pages.bytes
-  {T : Type _} : storage.packed.Pages T → Result Std.Usize
+axiom storage.page_cache.Pages.bytes
+  {T : Type _} : storage.page_cache.Pages T → Result Std.Usize
 
 /-- [leap_kernel::flat::NODES]
     Source: 'src/flat.rs', lines 9:0-9:27
@@ -1036,21 +1036,21 @@ axiom storage.producer.Map.iter
   storage.Map K V → Result (alloc.vec.into_iter.IntoIter (K × V))
 
 
-axiom storage.packed.Pages.is_shared
-  {T : Type _} : storage.packed.Pages T → Result Bool
+axiom storage.page_cache.Pages.is_shared
+  {T : Type _} : storage.page_cache.Pages T → Result Bool
 
-axiom storage.packed.Pages.share
-  {T : Type _} : storage.packed.Pages T → Result (storage.packed.Pages T)
+axiom storage.page_cache.Pages.share
+  {T : Type _} : storage.page_cache.Pages T → Result (storage.page_cache.Pages T)
 
-/-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::Pages<T>}::{impl core::ops::function::FnOnce<(&'_0 leap_kernel::storage::packed::Pages<T>,), leap_kernel::storage::packed::Pages<T>> for for<'_0_1> leap_kernel::storage::packed::{leap_kernel::storage::packed::Pages<T>}::share<'_0_1, T>}::call_once]:
+/-- [leap_kernel::storage::packed::{leap_kernel::storage::page_cache::Pages<T>}::{impl core::ops::function::FnOnce<(&'_0 leap_kernel::storage::page_cache::Pages<T>,), leap_kernel::storage::page_cache::Pages<T>> for for<'_0_1> leap_kernel::storage::packed::{leap_kernel::storage::page_cache::Pages<T>}::share<'_0_1, T>}::call_once]:
     Source: 'src/storage/packed.rs', lines 61:4-63:5 -/
 axiom
-  storage.packed.Pages.share.Insts.CoreOpsFunctionFnOnceTupleShared0PagesPages.call_once
+  storage.page_cache.Pages.share.Insts.CoreOpsFunctionFnOnceTupleShared0PagesPages.call_once
   {T : Type _} :
-  Unit → storage.packed.Pages T → Result (storage.packed.Pages T)
+  Unit → storage.page_cache.Pages T → Result (storage.page_cache.Pages T)
 
-axiom storage.packed.Pages.renewed
-  {T : Type _} : storage.packed.Pages T → Result (storage.packed.Pages T)
+axiom storage.page_cache.Pages.renewed
+  {T : Type _} : storage.page_cache.Pages T → Result (storage.page_cache.Pages T)
 
 axiom storage.packed.HashSlots.Insts.CoreCloneClone.clone
   : storage.packed.HashSlots → Result storage.packed.HashSlots

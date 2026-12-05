@@ -160,10 +160,10 @@ def classify_axiom(kind: str, name: str, defined_in: str, reachable_m3: bool) ->
         return ("O", "unproved-dead-trait-slot")
 
     # M4 flat-image / packed-artifact branches (behind `flat = some _`; open until proved dead).
-    if name == "storage.packed.Pages.get":
+    if name == "storage.page_cache.Pages.get":
         # The opaque getter initializes both the superpage's locks and the decoded page.
         return ("O", "packed-superpage-and-decoded-page-get-or-init")
-    if name.startswith("flat.") or name.startswith("storage.packed."):
+    if name.startswith(("flat.", "storage.packed.", "storage.page_cache.Pages.")) or name == "storage.page_cache.Pages":
         return ("O", "unproved-flat-m4-only")
 
     # In-house concurrent shell boundary: ONLY pool delivery and catch.
@@ -370,13 +370,13 @@ def main() -> int:
     stamp_lines.extend((GEN / "Generated.stamp").read_text().splitlines())
     stamp_lines.extend(["", "[callback_site_exclusions]"])
     stamp_lines.extend(exclusions)
-    if sym_info.get("storage.packed.Pages.get", ())[:1] != ("O",):
+    if sym_info.get("storage.page_cache.Pages.get", ())[:1] != ("O",):
         raise SystemExit("Expected an open host disposition for the packed page getter")
     stamp_lines.extend([
         "",
         "[open_packed_page_initializers]",
-        "storage.packed.Pages.get\tstorage/packed.rs\tself.cache[super_idx].get_or_init\tsuperpage lock array",
-        "storage.packed.Pages.get\tstorage/packed.rs\tsub[sub_idx].get_or_init\tdecoded page",
+        "storage.page_cache.Pages.get\tstorage/page_cache.rs\tself.cache[super_idx].get_or_init\tsuperpage lock array",
+        "storage.page_cache.Pages.get\tstorage/page_cache.rs\tsub[sub_idx].get_or_init\tdecoded page",
     ])
     stamp_lines.append("")
     stamp_lines.append("[counts]")

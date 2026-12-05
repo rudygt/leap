@@ -69,16 +69,16 @@ axiom core.cell.Cell (T : Type _) : Type
 axiom core.io.error.Error : Type
 
 /-- [leap_kernel::storage::packed::DenseIndex]
-    Source: 'src/storage/packed.rs', lines 228:0-228:35 -/
+    Source: 'src/storage/packed.rs', lines 30:0-30:35 -/
 axiom storage.packed.DenseIndex : Type
 
 /-- [leap_kernel::storage::packed::HashSlots]
-    Source: 'src/storage/packed.rs', lines 206:0-206:34 -/
+    Source: 'src/storage/packed.rs', lines 8:0-8:34 -/
 axiom storage.packed.HashSlots : Type
 
-/-- [leap_kernel::storage::packed::Pages]
-    Source: 'src/storage/packed.rs', lines 31:0-33:1 -/
-axiom storage.packed.Pages (T : Type _) : Type
+/-- [leap_kernel::storage::page_cache::Pages]
+    Source: 'src/storage/page_cache.rs', lines 32:0-34:1 -/
+axiom storage.page_cache.Pages (T : Type _) : Type
 
 /-- [std::collections::hash::set::HashSet]
     Source: '/rustc/library/std/src/collections/hash/set.rs', lines 126:0-130:1
@@ -105,7 +105,7 @@ axiom std.collections.hash.map.VacantEntry (K : Type _) (V : Type _) (A :
   Type _) : Type
 
 /-- [leap_kernel::flat::Image]
-    Source: 'src/flat.rs', lines 63:0-66:1 -/
+    Source: 'src/flat.rs', lines 72:0-75:1 -/
 axiom flat.Image : Type
 
 /-- [num_bigint::biguint::BigUint]
@@ -124,11 +124,11 @@ axiom limits.CancelToken : Type
 axiom parse.checkers.Handle (T : Type _) : Type
 
 /-- [leap_kernel::storage::packed::MappedOwnerBase]
-    Source: 'src/storage/packed.rs', lines 244:0-249:1 -/
+    Source: 'src/storage/packed.rs', lines 46:0-51:1 -/
 axiom storage.packed.MappedOwnerBase : Type
 
 /-- [leap_kernel::storage::packed::MappedArtifactRows]
-    Source: 'src/storage/packed.rs', lines 413:0-422:1 -/
+    Source: 'src/storage/packed.rs', lines 215:0-224:1 -/
 axiom storage.packed.MappedArtifactRows : Type
 
 /-- [core::num::nonzero::NonZero]

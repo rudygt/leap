@@ -82,8 +82,11 @@ if [[ "$mode" == "whole" ]]; then
     leap_kernel::snapshot::write
     leap_kernel::snapshot::load
     leap_kernel::flat
+    leap_kernel::flat::observe
+    leap_kernel::flat::backing_bytes
     leap_kernel::storage::producer
     leap_kernel::storage::packed
+    leap_kernel::storage::page_cache
   )
 elif [[ "$mode" == "run3" ]]; then
   opaque=(
@@ -101,6 +104,7 @@ elif [[ "$mode" == "run3" ]]; then
     leap_kernel::flat
     leap_kernel::storage::producer
     leap_kernel::storage::packed
+    leap_kernel::storage::page_cache
     leap_kernel::parse::_::ensure_quiescent
     leap_kernel::parse::transaction::_::owns_checkpoint
   )

@@ -41,9 +41,9 @@ axiom core.cell.Cell (T : Type _) : Type
     Source: 'src/storage/packed.rs', lines 119:0-119:34 -/
 axiom storage.packed.HashSlots : Type
 
-/-- [leap_kernel::storage::packed::Pages]
+/-- [leap_kernel::storage::page_cache::Pages]
     Source: 'src/storage/packed.rs', lines 24:0-31:1 -/
-axiom storage.packed.Pages (T : Type _) : Type
+axiom storage.page_cache.Pages (T : Type _) : Type
 
 /-- [leap_kernel::flat::Image]
     Source: 'src/flat.rs', lines 60:0-63:1

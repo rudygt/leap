@@ -2303,10 +2303,10 @@ axiom alloc.sync.Arc.get_mut
   {T : Type _} (A : Type _) :
   alloc.sync.Arc T → Result ((Option T) × (Option T → alloc.sync.Arc T))
 
-/-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::Pages<T>}::get]:
-    Source: 'src/storage/packed.rs', lines 54:4-56:5 -/
-axiom storage.packed.Pages.get
-  {T : Type _} : storage.packed.Pages T → Std.Usize → Result T
+/-- [leap_kernel::storage::page_cache::{leap_kernel::storage::page_cache::Pages<T>}::get]:
+    Source: 'src/storage/page_cache.rs', lines 51:4-53:5 -/
+axiom storage.page_cache.Pages.get
+  {T : Type _} : storage.page_cache.Pages T → Std.Usize → Result T
 
 /-- [core::slice::{[T]}::partition_point]:
     Source: '/rustc/library/core/src/slice/mod.rs', lines 4877:4-4879:56
@@ -2319,12 +2319,12 @@ axiom core.slice.Slice.partition_point
   Slice T → P → Result Std.Usize
 
 /-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::DenseIndex}::as_slice]:
-    Source: 'src/storage/packed.rs', lines 235:4-237:5 -/
+    Source: 'src/storage/packed.rs', lines 37:4-39:5 -/
 axiom storage.packed.DenseIndex.as_slice
   : storage.packed.DenseIndex → Result (Slice Std.U32)
 
 /-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::HashSlots}::as_slice]:
-    Source: 'src/storage/packed.rs', lines 213:4-215:5 -/
+    Source: 'src/storage/packed.rs', lines 15:4-17:5 -/
 axiom storage.packed.HashSlots.as_slice
   : storage.packed.HashSlots → Result (Slice Std.U64)
 
@@ -2797,7 +2797,7 @@ axiom num_bigint.biguint.BigUint.Insts.CoreCmpPartialEqBigUint.eq
   : num_bigint.biguint.BigUint → num_bigint.biguint.BigUint → Result Bool
 
 /-- [leap_kernel::flat::{leap_kernel::flat::Image}::u32s]:
-    Source: 'src/flat.rs', lines 91:4-93:5 -/
+    Source: 'src/flat.rs', lines 100:4-102:5 -/
 axiom flat.Image.u32s : flat.Image → Std.Usize → Result (Slice Std.U32)
 
 /-- [leap_kernel::flat::HINT_TABLE]
@@ -3866,7 +3866,7 @@ axiom parse.checkers.Handle.wait
     std.sync.mpsc.RecvError)
 
 /-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::MappedOwnerBase}::get]:
-    Source: 'src/storage/packed.rs', lines 253:4-267:5 -/
+    Source: 'src/storage/packed.rs', lines 55:4-69:5 -/
 axiom storage.packed.MappedOwnerBase.get
   :
   storage.packed.MappedOwnerBase → Std.U32 → Result (Option (Std.U32 ×
@@ -4733,36 +4733,36 @@ axiom num_bigint.ParseBigIntError.Insts.CoreFmtDebug.fmt
     ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
 
 /-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::MappedArtifactRows}::declaration]:
-    Source: 'src/storage/packed.rs', lines 530:4-532:5 -/
+    Source: 'src/storage/packed.rs', lines 332:4-334:5 -/
 axiom storage.packed.MappedArtifactRows.declaration
   : storage.packed.MappedArtifactRows → Std.Usize → Result (Option Std.U32)
 
 /-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::MappedArtifactRows}::term]:
-    Source: 'src/storage/packed.rs', lines 525:4-528:5 -/
+    Source: 'src/storage/packed.rs', lines 327:4-330:5 -/
 axiom storage.packed.MappedArtifactRows.term
   : storage.packed.MappedArtifactRows → Std.Usize → Result (Option Std.U32)
 
 /-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::MappedArtifactRows}::level]:
-    Source: 'src/storage/packed.rs', lines 516:4-523:5 -/
+    Source: 'src/storage/packed.rs', lines 318:4-325:5 -/
 axiom storage.packed.MappedArtifactRows.level
   :
   storage.packed.MappedArtifactRows → Std.Usize → Result (Option (Std.U32 ×
     Bool))
 
 /-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::MappedArtifactRows}::name]:
-    Source: 'src/storage/packed.rs', lines 511:4-514:5 -/
+    Source: 'src/storage/packed.rs', lines 313:4-316:5 -/
 axiom storage.packed.MappedArtifactRows.name
   : storage.packed.MappedArtifactRows → Std.Usize → Result (Option Std.U32)
 
 /-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::MappedArtifactRows}::address]:
-    Source: 'src/storage/packed.rs', lines 534:4-539:5 -/
+    Source: 'src/storage/packed.rs', lines 336:4-341:5 -/
 axiom storage.packed.MappedArtifactRows.address
   :
   storage.packed.MappedArtifactRows → Std.Usize → Result (Option ((Array Std.U8
     32#usize) × Std.U32))
 
 /-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::MappedArtifactRows}::from_owned]:
-    Source: 'src/storage/packed.rs', lines 426:4-497:5 -/
+    Source: 'src/storage/packed.rs', lines 228:4-299:5 -/
 axiom storage.packed.MappedArtifactRows.from_owned
   :
   Slice Std.U32 → Slice Std.U32 → Slice Bool → Slice Std.U32 → Slice Std.U32 →
@@ -4783,33 +4783,34 @@ axiom parse.transaction.CHECKPOINTS
   Result (core.sync.atomic.Atomic Std.U64 (core.sync.atomic.private.Align8
     Std.U64))
 
-/-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::Pages<T>}::trim]:
-    Source: 'src/storage/packed.rs', lines 83:4-87:5 -/
-axiom storage.packed.Pages.trim
+/-- [leap_kernel::storage::page_cache::{leap_kernel::storage::page_cache::Pages<T>}::trim]:
+    Source: 'src/storage/page_cache.rs', lines 80:4-84:5 -/
+axiom storage.page_cache.Pages.trim
   {T : Type _} :
-  storage.packed.Pages T → Std.Usize → Result (storage.packed.Pages T)
+  storage.page_cache.Pages T → Std.Usize → Result (storage.page_cache.Pages T)
 
-/-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::Pages<T>}::is_shared]:
-    Source: 'src/storage/packed.rs', lines 78:4-80:5 -/
-axiom storage.packed.Pages.is_shared
-  {T : Type _} : storage.packed.Pages T → Result Bool
+/-- [leap_kernel::storage::page_cache::{leap_kernel::storage::page_cache::Pages<T>}::is_shared]:
+    Source: 'src/storage/page_cache.rs', lines 75:4-77:5 -/
+axiom storage.page_cache.Pages.is_shared
+  {T : Type _} : storage.page_cache.Pages T → Result Bool
 
-/-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::Pages<T>}::bytes]:
-    Source: 'src/storage/packed.rs', lines 65:4-67:5 -/
-axiom storage.packed.Pages.bytes
-  {T : Type _} : storage.packed.Pages T → Result Std.Usize
+/-- [leap_kernel::storage::page_cache::{leap_kernel::storage::page_cache::Pages<T>}::bytes]:
+    Source: 'src/storage/page_cache.rs', lines 62:4-64:5 -/
+axiom storage.page_cache.Pages.bytes
+  {T : Type _} : storage.page_cache.Pages T → Result Std.Usize
 
-/-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::Pages<T>}::share]:
-    Source: 'src/storage/packed.rs', lines 69:4-71:5 -/
-axiom storage.packed.Pages.share
-  {T : Type _} : storage.packed.Pages T → Result (storage.packed.Pages T)
+/-- [leap_kernel::storage::page_cache::{leap_kernel::storage::page_cache::Pages<T>}::share]:
+    Source: 'src/storage/page_cache.rs', lines 66:4-68:5 -/
+axiom storage.page_cache.Pages.share
+  {T : Type _} :
+  storage.page_cache.Pages T → Result (storage.page_cache.Pages T)
 
-/-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::Pages<T>}::{impl core::ops::function::FnOnce<(&'_0 leap_kernel::storage::packed::Pages<T>,), leap_kernel::storage::packed::Pages<T>> for for<'_0_1> leap_kernel::storage::packed::{leap_kernel::storage::packed::Pages<T>}::share<'_0_1, T>}::call_once]:
-    Source: 'src/storage/packed.rs', lines 69:4-71:5 -/
+/-- [leap_kernel::storage::page_cache::{leap_kernel::storage::page_cache::Pages<T>}::{impl core::ops::function::FnOnce<(&'_0 leap_kernel::storage::page_cache::Pages<T>,), leap_kernel::storage::page_cache::Pages<T>> for for<'_0_1> leap_kernel::storage::page_cache::{leap_kernel::storage::page_cache::Pages<T>}::share<'_0_1, T>}::call_once]:
+    Source: 'src/storage/page_cache.rs', lines 66:4-68:5 -/
 axiom
-  storage.packed.Pages.share.Insts.CoreOpsFunctionFnOnceTupleShared0PagesPages.call_once
+  storage.page_cache.Pages.share.Insts.CoreOpsFunctionFnOnceTupleShared0PagesPages.call_once
   {T : Type _} :
-  Unit → storage.packed.Pages T → Result (storage.packed.Pages T)
+  Unit → storage.page_cache.Pages T → Result (storage.page_cache.Pages T)
 
 /-- [leap_kernel::flat::NODES]
     Source: 'src/flat.rs', lines 8:0-8:34 -/
@@ -4820,7 +4821,7 @@ axiom flat.NODES : Result Std.Usize
 axiom flat.NAMES : Result Std.Usize
 
 /-- [leap_kernel::flat::{leap_kernel::flat::Image}::records]:
-    Source: 'src/flat.rs', lines 123:4-125:5 -/
+    Source: 'src/flat.rs', lines 132:4-134:5 -/
 axiom flat.Image.records : flat.Image → Std.Usize → Result Std.Usize
 
 /-- [leap_kernel::json::{impl core::iter::traits::iterator::Iterator<leap_kernel::json::Value<'a>> for leap_kernel::json::Elements<'a>}::count]:
@@ -4954,22 +4955,23 @@ axiom main : Result Unit
 axiom parse.Input.ensure_quiescent
   : parse.Input → Result (core.result.Result Unit core.io.error.Error)
 
-/-- [leap_kernel::storage::packed::{leap_kernel::storage::packed::Pages<T>}::renewed]:
-    Source: 'src/storage/packed.rs', lines 73:4-76:5 -/
-axiom storage.packed.Pages.renewed
-  {T : Type _} : storage.packed.Pages T → Result (storage.packed.Pages T)
-
 /-- [leap_kernel::storage::packed::{impl core::clone::Clone for leap_kernel::storage::packed::HashSlots}::clone]:
-    Source: 'src/storage/packed.rs', lines 205:9-205:14
+    Source: 'src/storage/packed.rs', lines 7:9-7:14
     Visibility: public -/
 axiom storage.packed.HashSlots.Insts.CoreCloneClone.clone
   : storage.packed.HashSlots → Result storage.packed.HashSlots
 
 /-- [leap_kernel::storage::packed::{impl core::clone::Clone for leap_kernel::storage::packed::DenseIndex}::clone]:
-    Source: 'src/storage/packed.rs', lines 227:9-227:14
+    Source: 'src/storage/packed.rs', lines 29:9-29:14
     Visibility: public -/
 axiom storage.packed.DenseIndex.Insts.CoreCloneClone.clone
   : storage.packed.DenseIndex → Result storage.packed.DenseIndex
+
+/-- [leap_kernel::storage::page_cache::{leap_kernel::storage::page_cache::Pages<T>}::renewed]:
+    Source: 'src/storage/page_cache.rs', lines 70:4-73:5 -/
+axiom storage.page_cache.Pages.renewed
+  {T : Type _} :
+  storage.page_cache.Pages T → Result (storage.page_cache.Pages T)
 
 /-- [leap_kernel::storage::producer::{leap_kernel::storage::Map<K, V>}::iter]:
     Source: 'src/storage/producer.rs', lines 70:4-86:5 -/
