@@ -18,24 +18,30 @@ REPLY = {"Ok": "ok m", "CapacityOverflow": "fail .maximumSizeExceeded"}
 PRELUDE = "import Kernel.FunsExternal\nopen Aeneas Aeneas.Std Result Kernel\n"
 
 
-def measure(kernel, output):
-    """Expose the real local tables in an isolated stamped source archive."""
+def measure(output):
+    """Probe the real local tables in an isolated archive of the stamped source."""
+    from external_values.stamped import stamped_kernel
     here = Path(__file__).parent
-    with (kernel / "src/storage.rs").open("a") as source:
-        source.write("\n" + (here / "capacity-access.rs").read_text())
-    (kernel / "examples/capacity_probe.rs").write_text((here / "capacity.rs").read_text())
-    build = subprocess.run(["cargo", "+nightly-2026-09-17", "build", "--locked", "--example",
-                            "capacity_probe", "--message-format=json-render-diagnostics"],
-                           cwd=kernel, stdout=subprocess.PIPE, text=True, check=True)
-    executables = [item["executable"] for line in build.stdout.splitlines()
-                   if (item := json.loads(line)).get("executable") and item["target"]["name"] == "capacity_probe"]
-    if len(executables) != 1:
-        raise ValueError(f"expected one capacity probe executable, got {executables}")
+    with stamped_kernel() as kernel:
+        with (kernel / "src/storage.rs").open("a") as source:
+            source.write("\n" + (here / "capacity-access.rs").read_text())
+        (kernel / "examples/capacity_probe.rs").write_text((here / "capacity.rs").read_text())
+        build = subprocess.run(["rustup", "run", "nightly-2026-09-17", "cargo", "build", "--locked", "--example",
+                                "capacity_probe", "--message-format=json-render-diagnostics"],
+                               cwd=kernel, stdout=subprocess.PIPE, text=True, check=True)
+        executables = [item["executable"] for line in build.stdout.splitlines()
+                       if (item := json.loads(line)).get("executable") and item["target"]["name"] == "capacity_probe"]
+        if len(executables) != 1:
+            raise ValueError(f"expected one capacity probe executable, got {executables}")
+        run_probe(executables[0], kernel, output)
+
+
+def run_probe(executable, kernel, output):
     def bound_address_space():
         resource.setrlimit(resource.RLIMIT_AS, (2 * 1024**3, 2 * 1024**3))
     with (output / "capacity-rust.log").open("w") as log:
         print("RLIMIT_AS=2147483648", file=log, flush=True)
-        subprocess.run(executables, cwd=kernel, preexec_fn=bound_address_space, stdout=log,
+        subprocess.run([executable], cwd=kernel, preexec_fn=bound_address_space, stdout=log,
                        stderr=subprocess.STDOUT, check=True)
 
 
