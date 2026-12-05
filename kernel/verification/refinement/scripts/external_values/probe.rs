@@ -33,6 +33,7 @@ fn main() {
     hash_maps();
     composite_hashes();
     basics();
+    texts_and_vecs();
     texts();
     collections();
     adapters();
@@ -1828,6 +1829,177 @@ fn basics() {
             let call = format!("{name} (eqFailingAt {bad}#u32) (Slice.from {} (by scalar_tac)) (Slice.from {} (by scalar_tac))", words(&hay), words(pre));
             match panicked(|| h.starts_with(&p)) {
                 Some(v) => guard(name, format!("returns ({call}) (· == {v})")),
+                None => guard(name, format!("panics ({call})")),
+            }
+        }
+    }
+}
+
+fn lstr(x: &str) -> String {
+    assert!(!x.contains('"') && !x.contains('\\'));
+    format!("(toStr \"{x}\")")
+}
+
+fn ostr(x: Option<&str>) -> String {
+    match x {
+        Some(v) => format!("(some {})", lstr(v)),
+        None => "(none : Option Str)".into(),
+    }
+}
+
+fn vec32(xs: &[u32]) -> String {
+    format!("(alloc.vec.Vec.from ({} : List U32) (by scalar_tac))", words(xs))
+}
+
+fn texts_and_vecs() {
+    // str: bytes, length, equality, order, and range indexing at every boundary, char boundaries included.
+    let texts = ["", "ab", "héllo", "z€y", "abc"];
+    for a in texts {
+        let la = lstr(a);
+        let name = "core.str.Str.as_bytes";
+        guard(name, format!("returns ({name} {la}) (fun b => b.val == {})", bytes(a.as_bytes())));
+        let name = "core.str.Str.len";
+        guard(name, format!("returns ({name} {la}) (· == {}#usize)", a.len()));
+        let name = "Str.Insts.AllocBorrowToOwnedString.to_owned";
+        guard(name, format!("returns ({name} {la}) (· == \"{}\")", a.to_owned()));
+        let name = "alloc.string.String.Insts.CoreConvertFromShared0Str.from";
+        guard(name, format!("returns ({name} {la}) (· == \"{}\")", String::from(a)));
+        let name = "alloc.sync.ArcStr.Insts.CoreConvertFromShared0Str.from";
+        let arc: std::sync::Arc<str> = std::sync::Arc::from(a);
+        guard(name, format!("returns ({name} {la}) (· == {})", lstr(&arc)));
+        let owned = a.to_string();
+        let lo = format!("\"{a}\"");
+        for (name, v) in [
+            ("alloc.string.String.as_str", owned.as_str()),
+            ("alloc.string.String.Insts.CoreOpsDerefDerefStr.deref", std::ops::Deref::deref(&owned)),
+            ("alloc.string.String.Insts.CoreBorrowBorrowStr.borrow", std::borrow::Borrow::<str>::borrow(&owned)),
+        ] {
+            guard(name, format!("returns ({name} {lo}) (· == {})", lstr(v)));
+        }
+        let name = "alloc.string.String.Insts.CoreCloneClone.clone";
+        guard(name, format!("returns ({name} {lo}) (· == \"{}\")", owned.clone()));
+        let name = "alloc.sync.ArcStr.Insts.CoreConvertFromString.from";
+        let arc: std::sync::Arc<str> = std::sync::Arc::from(owned.clone());
+        guard(name, format!("returns ({name} {lo}) (· == {})", lstr(&arc)));
+        let mut pushed = owned.clone();
+        pushed.push('é');
+        let name = "alloc.string.String.push";
+        guard(name, format!("returns ({name} {lo} 'é') (· == \"{pushed}\")"));
+        for b in texts {
+            let lb = lstr(b);
+            let name = "Str.Insts.CoreCmpPartialEqStr.eq";
+            guard(name, format!("returns ({name} {la} {lb}) (· == {})", a == b));
+            let name = "Str.Insts.CoreCmpPartialOrdStr.partial_cmp";
+            guard(name, format!("returns ({name} {la} {lb}) (· == some {})", ordering(a.partial_cmp(b).unwrap())));
+            let other = b.to_string();
+            let name = "alloc.string.String.Insts.CoreCmpPartialEqString.eq";
+            guard(name, format!("returns ({name} {lo} \"{b}\") (· == {})", owned == other));
+            let name = "alloc.string.String.Insts.CoreCmpPartialEqStr.eq";
+            guard(name, format!("returns ({name} {lo} {lb}) (· == {})", <String as PartialEq<str>>::eq(&owned, b)));
+            let name = "alloc.string.String.Insts.CoreCmpPartialEqShared0Str.eq";
+            guard(name, format!("returns ({name} {lo} {lb}) (· == {})", <String as PartialEq<&str>>::eq(&owned, &b)));
+            let name = "Shared0Str.Insts.CoreCmpPartialEqString.eq";
+            guard(name, format!("returns ({name} {lb} {lo}) (· == {})", <&str as PartialEq<String>>::eq(&b, &owned)));
+            let mut joined = owned.clone();
+            joined.push_str(b);
+            let name = "alloc.string.String.push_str";
+            guard(name, format!("returns ({name} {lo} {lb}) (· == \"{joined}\")"));
+        }
+        for start in 0..=a.len() + 1 {
+            let name = "core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexStrStr.get";
+            guard(name, format!("returns ({name} {{ start := {start}#usize }} {la}) (· == {})", ostr(a.get(start..))));
+            let name = "core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexStrStr.index";
+            match panicked(|| &a[start..]) {
+                Some(v) => guard(name, format!("returns ({name} {{ start := {start}#usize }} {la}) (· == {})", lstr(v))),
+                None => guard(name, format!("panics ({name} {{ start := {start}#usize }} {la})")),
+            }
+            let mut m = a.to_string();
+            let got = m.get_mut(start..).map(|x| x.to_string());
+            let name = "core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexStrStr.get_mut";
+            guard(name, format!("returns ({name} {{ start := {start}#usize }} {la}) (fun (v, _) => v == {})", ostr(got.as_deref())));
+            let name = "core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexStrStr.index_mut";
+            let mut m = a.to_string();
+            match panicked(move || m[start..].to_string()) {
+                Some(v) => guard(name, format!("returns ({name} {{ start := {start}#usize }} {la}) (fun (v, _) => v == {})", lstr(&v))),
+                None => guard(name, format!("panics ({name} {{ start := {start}#usize }} {la})")),
+            }
+            for end in 0..=a.len() + 1 {
+                let r = format!("{{ start := {start}#usize, «end» := {end}#usize }}");
+                let name = "core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr.get";
+                guard(name, format!("returns ({name} {r} {la}) (· == {})", ostr(a.get(start..end))));
+                let name = "core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr.index";
+                match panicked(|| &a[start..end]) {
+                    Some(v) => guard(name, format!("returns ({name} {r} {la}) (· == {})", lstr(v))),
+                    None => guard(name, format!("panics ({name} {r} {la})")),
+                }
+                let mut m = a.to_string();
+                let got = m.get_mut(start..end).map(|x| x.to_string());
+                let name = "core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr.get_mut";
+                guard(name, format!("returns ({name} {r} {la}) (fun (v, _) => v == {})", ostr(got.as_deref())));
+                let name = "core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexStrStr.index_mut";
+                let mut m = a.to_string();
+                match panicked(move || m[start..end].to_string()) {
+                    Some(v) => guard(name, format!("returns ({name} {r} {la}) (fun (v, _) => v == {})", lstr(&v))),
+                    None => guard(name, format!("panics ({name} {r} {la})")),
+                }
+            }
+        }
+    }
+    // Vec
+    for xs in [&[][..], &[4u32][..], &[2, 9, 4, 7][..]] {
+        let v = xs.to_vec();
+        let lv = vec32(xs);
+        let name = "alloc.vec.Vec.as_slice";
+        guard(name, format!("returns ({name} Unit {lv}) (fun s => s.val == {})", words(v.as_slice())));
+        let name = "alloc.vec.Vec.is_empty";
+        guard(name, format!("returns ({name} Unit {lv}) (· == {})", v.is_empty()));
+        let mut c = v.clone();
+        c.clear();
+        let name = "alloc.vec.Vec.clear";
+        guard(name, format!("returns ({name} Unit {lv}) (fun v => v.val == {})", words(&c)));
+        let mut m = v.clone();
+        let seen = m.as_mut_slice().to_vec();
+        if let Some(x) = m.as_mut_slice().first_mut() { *x = 99; }
+        let name = "alloc.vec.Vec.as_mut_slice";
+        let written = format!("(Slice.from {} (by scalar_tac))", words(&{ let mut w = seen.clone(); if let Some(x) = w.first_mut() { *x = 99; } w }));
+        guard(name, format!("returns ({name} Unit {lv}) (fun (s, back) => s.val == {} && (back {written}).val == {})", words(&seen), words(&m)));
+        for n in 0..=xs.len() + 1 {
+            let mut t = v.clone();
+            t.truncate(n);
+            let name = "alloc.vec.Vec.truncate";
+            guard(name, format!("returns ({name} Unit {lv} {n}#usize) (fun v => v.val == {})", words(&t)));
+            let name = "alloc.vec.Vec.split_off";
+            let mut head = v.clone();
+            match panicked(move || { let tail = head.split_off(n); (tail, head) }) {
+                Some((tail, head)) => guard(name, format!("returns ({name} cloneUnit {lv} {n}#usize) (fun (tail, head) => tail.val == {} && head.val == {})", words(&tail), words(&head))),
+                None => guard(name, format!("panics ({name} cloneUnit {lv} {n}#usize)")),
+            }
+        }
+        for ys in [&[][..], &[5u32, 6][..]] {
+            let mut a = v.clone();
+            let mut b = ys.to_vec();
+            a.append(&mut b);
+            let name = "alloc.vec.Vec.append";
+            guard(name, format!("returns ({name} Unit {lv} {}) (fun (a, b) => a.val == {} && b.val == {})", vec32(ys), words(&a), words(&b)));
+        }
+        // extend from a source that is not fused: Rust stops at the first `None`.
+        for script in [&[][..], &[Some(1u32), Some(2)][..], &[Some(1), None, Some(3)][..]] {
+            let mut e = v.clone();
+            e.extend(Script(script.iter().copied().collect()));
+            let name = "alloc.vec.Vec.Insts.CoreIterTraitsCollectExtend.extend";
+            guard(name, format!("returns ({name} Unit scriptInto {lv} {}) (fun v => v.val == {})", opts32(script), words(&e)));
+        }
+    }
+    // Vec != slice, through an element whose eq panics on one operand.
+    let base = [3u32, 8, 1];
+    for other in [&[3u32, 8, 1][..], &[3, 8][..], &[3, 9, 1][..], &[4, 8, 1][..]] {
+        for bad in [u32::MAX, 8, 1] {
+            let v: Vec<Probe> = base.iter().map(|x| Probe(*x, bad)).collect();
+            let o: Vec<Probe> = other.iter().map(|x| Probe(*x, bad)).collect();
+            let name = "alloc.vec.Vec.Insts.CoreCmpPartialEqShared0Slice.ne";
+            let call = format!("{name} Unit (eqFailingAt {bad}#u32) {} (Slice.from {} (by scalar_tac))", vec32(&base), words(other));
+            match panicked(|| <Vec<Probe> as PartialEq<&[Probe]>>::ne(&v, &o.as_slice())) {
+                Some(r) => guard(name, format!("returns ({call}) (· == {r})")),
                 None => guard(name, format!("panics ({call})")),
             }
         }
