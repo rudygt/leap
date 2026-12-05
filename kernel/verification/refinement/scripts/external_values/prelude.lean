@@ -182,3 +182,12 @@ private def tracedWiden (bad : U32) : core.ops.function.FnMut (List U32) U32 Usi
     if x == bad then fail .panic
     else if h : x.val + 1 < 2 ^ UScalarTy.Usize.numBits then ok (Usize.ofNatCore (x.val + 1) h)
     else fail .integerOverflow⟩
+
+/-- A `usize` source replaying a script of `next` results, `none` included (not fused). -/
+private def scriptedU : core.iter.traits.iterator.Iterator (List (Option Usize)) Usize :=
+  { next := fun s => match s with | [] => ok (none, []) | x :: r => ok (x, r) }
+
+/-- `x < n` over `usize`, recording each operand; panics on the operand `bad`. -/
+private def tracedLessU (n bad : Usize) : core.ops.function.FnMut (List Usize) Usize Bool where
+  call_mut := fun seen x => if x == bad then fail .panic else ok (decide (x.val < n.val), seen ++ [x])
+  FnOnceInst := ⟨fun _ x => if x == bad then fail .panic else ok (decide (x.val < n.val))⟩
