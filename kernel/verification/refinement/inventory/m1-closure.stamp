@@ -20,8 +20,8 @@ storage.page_cache.Pages.get	storage/page_cache.rs	self.cache[super_idx].get_or_
 storage.page_cache.Pages.get	storage/page_cache.rs	sub[sub_idx].get_or_init	decoded page
 
 [counts]
-template.types=47  template.funs=557  template.closure_mono=0  model.internal_axioms=2  model.internal_opaques=3  m1_m3.callsites=3692  unclassified=0
-callsites.m1_m3: total=3692  D=3409  H=245  I=17  O=21  U=0
+template.types=47  template.funs=557  template.closure_mono=0  model.internal_axioms=2  model.internal_opaques=3  m1_m3.callsites=3706  unclassified=0
+callsites.m1_m3: total=3706  D=3425  H=243  I=17  O=21  U=0
 closure.m1_public:
   type          reachable= 25  D= 21  H=  1  I=  1  O=  2  U=  0
   fun           reachable=274  D=244  H= 19  I=  4  O=  7  U=  0
@@ -35,23 +35,23 @@ closure.m1_callbacks:
   model_opaque  reachable=  3  D=  0  H=  3  I=  0  O=  0  U=  0
   lib_opaque    reachable= 40  D=  0  H= 38  I=  0  O=  2  U=  0
 closure.m1_m3_callbacks:
-  type          reachable= 27  D= 21  H=  3  I=  1  O=  2  U=  0
-  fun           reachable=284  D=249  H= 24  I=  4  O=  7  U=  0
+  type          reachable= 28  D= 22  H=  3  I=  1  O=  2  U=  0
+  fun           reachable=284  D=250  H= 23  I=  4  O=  7  U=  0
   model_axiom   reachable=  1  D=  0  H=  1  I=  0  O=  0  U=  0
   model_opaque  reachable=  3  D=  0  H=  3  I=  0  O=  0  U=  0
   lib_opaque    reachable= 40  D=  0  H= 38  I=  0  O=  2  U=  0
 
 [sha256]
 3eb8a00087a4078d2fe7a1708126ed778b247b2066127fe835d6fa45c2df8744  generated/Kernel/Funs.lean
-83f64888754c7f0d01441253ccd3b97d96bd41deb22c516e42bbc03e3adb630c  generated/Kernel/FunsExternal.lean
+8fd9a3cec4399dab3d428b6187270b694f934752963184d0d4f9874f19a527b1  generated/Kernel/FunsExternal.lean
 2f293f94fa23adcffaeb44bc02ca5bc24adc1153029ea2d502895f4d6311750a  generated/Kernel/FunsExternal_Template.lean
 17f35c11900b1c72d84690565341ec9d26fc9c36ee68bae83eb592adc845028f  generated/Kernel/Generated.stamp
 469cfaad001e3d70ba02fce93f46b5338646c5bd9e1050cfbae7cb9c66386da5  generated/Kernel/Monotonicity.lean
 95fa82e21e482a6aa7ff2f711b6310cce7feda71023b8475c3f678f41d202635  generated/Kernel/Types.lean
-c139858095f7360150166305a0b1befcbc2b8c5d2b7f6cecfd5526f9710e4f74  generated/Kernel/TypesExternal.lean
+d43ce11f11979d9e5427eab2ab678e5ca3fe6eb188efb945462f92aaee90e134  generated/Kernel/TypesExternal.lean
 39e1fe0efdeb3090d9ab499ab332820a22bbd21e2cebb7fa70e644fd89b40425  generated/Kernel/TypesExternal_Template.lean
-a0df1f594855754366d49e46476a45284c648769cf169b986e7932185f5db6e3  inventory/m1-callsites.tsv
-475cd5a24438d78e00899dbb766deb9874c72402e1cc80008018acc2b31d56da  inventory/m1-closure.tsv
+b079431e4f1f501f79714e000610c3515c1d708458dcda8c8687f5283c38bbcd  inventory/m1-callsites.tsv
+7d5ba25846f5c8099dad0c8466e014a76df8244df2d2a6a648c00f3d198b8c4a  inventory/m1-closure.tsv
 e3351cf4496ea718f62955f0392477a96291f76fc0eb6dd5139341f9c748a7d3  models/KernelModel/BigUint.lean
 129662aa592dddef1709a9f78ae56fc1a1811826b4c1394c47dd7c4ff8fda90b  models/KernelModel/BigUintTypes.lean
 ea14c2e6ef96e129e6fd5d1e0461fdcfc2835344704609f99e48e8ac5d038708  models/KernelModel/Collections.lean
