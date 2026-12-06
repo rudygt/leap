@@ -82,7 +82,8 @@ def main():
     static_cases = [row[1] for row in records if len(row) == 2 and row[0] == "atomic-static"]
     if sorted(static_cases) != sorted(atomic_statics.ROWS):
         raise ValueError(f"incomplete atomic static observations: {static_cases}")
-    host_cases.update(set(static_cases) & references)
+    checked_statics = set(static_cases) & references
+    host_cases.update(checked_statics)
     records = [row for row in records if row[0] != "atomic-static"]
     if not records or any(len(row) != 2 for row in records):
         raise ValueError("invalid Rust comparison inventory")
@@ -97,8 +98,9 @@ def main():
     asserted = {name for name, equation in records if equation.endswith(" /- asserted Rust property -/")}
     print(f"{len(asserted)} directly compared declarations have a literal expected value backed by a Rust property check.")
     errors = []
-    if missing or (required - names):
-        errors.append("missing Rust comparisons for values or literal bodies: " + ", ".join(sorted(set(missing) | (required - names))))
+    missing_constants = required - names - checked_statics
+    if missing or missing_constants:
+        errors.append("missing Rust comparisons for values or literal bodies: " + ", ".join(sorted(set(missing) | missing_constants)))
     if stamp["commit"] != "f7b82d7bdb6494ad6be61fb6a1726310570cc2dd" or stamp["patches"] != "none":
         errors.append("the signed map reserve row is scoped to the unpatched Rust f7b82d7bdb image; see reserve-classes.tsv for its exact mismatches")
     lean = output / "ExternalValues.lean"
