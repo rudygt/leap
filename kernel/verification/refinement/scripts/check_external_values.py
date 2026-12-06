@@ -7,10 +7,10 @@ import re
 import subprocess
 import sys
 
-from external_values import controls, coverage, helpers, reserve_classes
+from external_values import classes, controls, coverage, helpers, reserve_classes
 from external_values.stamped import build_stamp, stamped_kernel
 
-from check_external_templates import GEN, ROOT, linked_declarations, parse_template_decls, split_binders_and_type
+from check_external_templates import GEN, ROOT, linked_declarations, parse_template_decls, split_binders_and_type, strip_lean_comments
 
 
 def kernel_values(decls, linked):
@@ -121,6 +121,10 @@ def main():
     verified = set() if result.returncode and interrupted else {
         name for index, (name, _) in enumerate(records, first) if index not in diagnostics}
     errors += helpers.check(output, inventory, verified, {name for name, _ in decls}, stamp["commit"])
+    errors += classes.check(inventory, verified, {name for name, _ in decls},
+                            strip_lean_comments((GEN / "Funs.lean").read_text()),
+                            (probe.parent / "BoundaryDelegations.lean").read_text(),
+                            (ROOT / "src/LeapRefinement/Models/Host.lean").read_text())
     print(f"Rust comparison elaboration exit={result.returncode} across {len(records)} equations", flush=True)
     if errors:
         sys.exit("\n".join(errors))

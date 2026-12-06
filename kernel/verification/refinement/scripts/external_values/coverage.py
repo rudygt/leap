@@ -7,6 +7,7 @@ import re
 import subprocess
 
 from check_external_templates import GEN, MODELS, ROOT, parse_defined_names, strip_lean_comments
+from external_values.classes import classes
 
 NUMERAL_OR_LITERAL = re.compile(
     r'(?<![\w.])(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|[0-9][0-9_]*)(?:#\w+)?\b'
@@ -67,6 +68,11 @@ def write_coverage(output, records, inventory, sources, manual, nullary):
     outstanding = defaultdict(list)
     counts = defaultdict(int)
     stripped = {mod: strip_lean_comments(path.read_text()).splitlines() for mod, path in sources.items()}
+    classed = classes()
+    with (output / "linked-value-classes.tsv").open("w") as stream:
+        writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
+        writer.writerow(("name", "class", "evidence"))
+        writer.writerows((n, c, why) for n, (c, why) in sorted(classed.items()))
     with (output / "linked-value-coverage.tsv").open("w") as stream:
         writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
         writer.writerow(("name", "source", "line", "source_kind", "literal_or_table", "comparison", "rust_probes"))
@@ -87,6 +93,8 @@ def write_coverage(output, records, inventory, sources, manual, nullary):
                 method, examples = "dependency of compared body", witnesses[n]
             elif kind == "projection":
                 method, examples = "generated field projection", set()
+            elif n in classed:
+                method, examples = classed[n][0], set()
             else:
                 method, examples = "no differential", set()
             if method in {"no differential", "dependency of compared body", "fixture or observation"}:
