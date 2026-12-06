@@ -69,7 +69,8 @@ def main():
     probe = Path(__file__).parent / "external_values" / "probe.rs"
     with stamped_kernel() as kernel:
         with (kernel / "src/storage.rs").open("a") as source:
-            source.write("\npub(crate) fn dense_probe_words(idx: &packed::DenseIndex) -> &[u32] { idx.as_slice() }\n")
+            source.write("\npub(crate) fn dense_probe_words(idx: &packed::DenseIndex) -> &[u32] { idx.as_slice() }\n"
+                         "pub(crate) fn dense_probe_clone_words(idx: &packed::DenseIndex) -> Vec<u32> { idx.clone().as_slice().to_vec() }\n")
         examples = kernel / "examples"
         (examples / "external_values.rs").write_text(probe.read_text() + kernel_values(decls, linked))
         with (output / "rust-values.tsv").open("w") as results:

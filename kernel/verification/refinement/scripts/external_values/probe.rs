@@ -60,6 +60,7 @@ fn main() {
     iterator_minimum();
     shared_calls();
     big_uint_representation();
+    classed_properties();
     dense_words();
     packed();
     let unit: () = Default::default();
@@ -1265,6 +1266,165 @@ fn big_uint_representation() {
     }
 }
 
+/// Rust-side properties behind the classed rows that have no value comparison: each boundary delegation agrees with
+/// its target, the hash containers meet their capacity and order contracts, and `bool::then` runs its closure exactly
+/// on `true`. These are assertions only; none of them is a comparison row.
+fn classed_properties() {
+    use std::fmt::{self, Debug, Display, Write as _};
+    use std::hash::{DefaultHasher, Hash};
+    use std::sync::Arc;
+    let mut cases = 0usize;
+
+    // `String` and `Vec` hash as their `str` and slice under one hasher.
+    fn hashed<B: BuildHasher>(build: &B, x: &(impl Hash + ?Sized)) -> u64 {
+        let mut h = build.build_hasher();
+        x.hash(&mut h);
+        h.finish()
+    }
+    let fx = FxBuildHasher;
+    let std_build = std::hash::BuildHasherDefault::<DefaultHasher>::default();
+    for s in ["", "a", "Nat.succ", "αβγ", "\u{0}\u{ffff}"] {
+        let owned = s.to_string();
+        assert_eq!(hashed(&fx, &owned), hashed(&fx, s));
+        assert_eq!(hashed(&std_build, &owned), hashed(&std_build, s));
+        cases += 2;
+    }
+    for v in [vec![], vec![0u32], vec![1, 2, 3], vec![u32::MAX; 9]] {
+        assert_eq!(hashed(&fx, &v), hashed(&fx, v.as_slice()));
+        assert_eq!(hashed(&std_build, &v), hashed(&std_build, v.as_slice()));
+        cases += 2;
+    }
+
+    // `Arc<T>` and `&T` format as `T`, with the formatter passed through.
+    struct Padded(&'static str);
+    impl Display for Padded {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.pad(self.0) }
+    }
+    impl Debug for Padded {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "P[{}|{:?}|{}]", self.0, f.width(), f.alternate()) }
+    }
+    macro_rules! same {
+        ($($spec:literal),*) => {{
+            for x in ["", "ab", "Nat.rec"] {
+                $(
+                    assert_eq!(format!($spec, Arc::new(Padded(x))), format!($spec, Padded(x)));
+                    assert_eq!(format!($spec, &Padded(x)), format!($spec, Padded(x)));
+                    cases += 2;
+                )*
+            }
+            for n in [0i64, -7, 42] {
+                $(
+                    assert_eq!(format!($spec, Arc::new(n)), format!($spec, n));
+                    assert_eq!(format!($spec, &n), format!($spec, n));
+                    cases += 2;
+                )*
+            }
+        }};
+    }
+    same!("{}", "{:>6}", "{:*<6}", "{:^7}", "{:?}", "{:#?}", "{:8?}");
+
+    // `BigUint`'s `Display` and `Debug` pad the canonical decimal digits as an unsigned integer.
+    struct Decimal(String, bool);
+    impl Display for Decimal {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            if self.1 { f.pad_integral(true, "", &self.0) } else { f.pad(&self.0) }
+        }
+    }
+    let mut control_differs = false;
+    for big in [BigUint::zero(), BigUint::one(), BigUint::from(1234567u32), BigUint::from(u128::MAX) * BigUint::from(97u32)] {
+        let digits = big.to_str_radix(10);
+        macro_rules! padded {
+            ($($spec:literal),*) => {{
+                $(
+                    let display = format!($spec, big);
+                    assert_eq!(display, format!($spec, Decimal(digits.clone(), true)));
+                    control_differs |= display != format!($spec, Decimal(digits.clone(), false));
+                    cases += 1;
+                )*
+            }};
+        }
+        padded!("{}", "{:12}", "{:<12}", "{:^12}", "{:*>12}", "{:012}", "{:+}", "{:#}", "{:+012}", "{:#012}", "{:+^14}");
+        for (debug, display) in [
+            (format!("{big:?}"), format!("{}", Decimal(digits.clone(), true))),
+            (format!("{big:12?}"), format!("{:12}", Decimal(digits.clone(), true))),
+            (format!("{big:012?}"), format!("{:012}", Decimal(digits.clone(), true))),
+            (format!("{big:+?}"), format!("{:+}", Decimal(digits.clone(), true))),
+            (format!("{big:#?}"), format!("{:#}", Decimal(digits.clone(), true))),
+        ] {
+            assert_eq!(debug, display);
+            cases += 1;
+        }
+    }
+    // Control: padding with `pad` instead of `pad_integral` is distinguished by the flags above.
+    assert!(control_differs);
+
+    // `ParseBigIntError`'s `Debug` is the derived one on its kind's variant name.
+    mod mirror {
+        #[derive(Debug)]
+        pub enum BigIntErrorKind { Empty, InvalidDigit }
+        #[derive(Debug)]
+        pub struct ParseBigIntError { pub kind: BigIntErrorKind }
+    }
+    for (text, kind) in [("", mirror::BigIntErrorKind::Empty), ("12x", mirror::BigIntErrorKind::InvalidDigit)] {
+        let err = text.parse::<BigUint>().unwrap_err();
+        let expected = mirror::ParseBigIntError { kind };
+        assert_eq!(format!("{err:?}"), format!("{expected:?}"));
+        assert_eq!(format!("{err:#?}"), format!("{expected:#?}"));
+        cases += 2;
+    }
+
+    // Contract rows: iteration yields each entry exactly once, and the capacity is at least the length.
+    fn contract<S: BuildHasher + Default>(cases: &mut usize) {
+        for n in [0u32, 1, 3, 17, 100, 1000] {
+            let mut map: HashMap<u32, u32, S> = HashMap::default();
+            let mut set: HashSet<u32, S> = HashSet::default();
+            assert!(map.capacity() >= map.len());
+            for k in 0..n {
+                map.insert(k.wrapping_mul(2654435761), k);
+                set.insert(k.wrapping_mul(40503));
+                assert!(map.capacity() >= map.len() && set.capacity() >= set.len());
+            }
+            for k in (0..n).step_by(3) {
+                map.remove(&k.wrapping_mul(2654435761));
+                assert!(map.capacity() >= map.len());
+            }
+            map.shrink_to_fit();
+            assert!(map.capacity() >= map.len());
+            let mut expected: Vec<(u32, u32)> = (0..n).filter(|k| k % 3 != 0).map(|k| (k.wrapping_mul(2654435761), k)).collect();
+            expected.sort();
+            let mut by_iter: Vec<(u32, u32)> = map.iter().map(|(k, v)| (*k, *v)).collect();
+            let mut by_ref: Vec<(u32, u32)> = (&map).into_iter().map(|(k, v)| (*k, *v)).collect();
+            assert_eq!((by_iter.len(), by_ref.len()), (map.len(), map.len()));
+            by_iter.sort();
+            by_ref.sort();
+            assert_eq!(by_iter, expected);
+            assert_eq!(by_ref, expected);
+            let len = set.len();
+            let mut members: Vec<u32> = set.into_iter().collect();
+            assert_eq!(members.len(), len);
+            members.sort();
+            let mut want: Vec<u32> = (0..n).map(|k| k.wrapping_mul(40503)).collect();
+            want.sort();
+            assert_eq!(members, want);
+            let with = HashMap::<u32, u32, S>::with_capacity_and_hasher(n as usize, S::default());
+            assert!(with.capacity() >= n as usize);
+            *cases += 1;
+        }
+    }
+    contract::<FxBuildHasher>(&mut cases);
+    contract::<std::hash::RandomState>(&mut cases);
+
+    // `bool::then` runs the closure exactly on `true`.
+    for b in [false, true] {
+        let mut runs = 0;
+        let out = b.then(|| { runs += 1; (runs, "lit") });
+        assert_eq!(out, if b { Some((1, "lit")) } else { None });
+        assert_eq!(runs, usize::from(b));
+        cases += 1;
+    }
+    eprintln!("classed properties: {cases} Rust-side cases asserted");
+}
+
 fn dense_words() {
     use std::{panic::{catch_unwind, AssertUnwindSafe}, sync::Arc};
     struct Words([u32; 4]);
@@ -1282,7 +1442,8 @@ fn dense_words() {
             sections: vec![flat::Data::Loaded(raw.clone(), range)],
         };
         let idx = storage::packed::DenseIndex::new(&image, 1);
-        let call = format!("{name} (storage.packed.DenseIndex.ofBytes (Slice.from {} (by scalar_tac)) {residue})", bytes(slice));
+        let index = format!("(storage.packed.DenseIndex.ofBytes (Slice.from {} (by scalar_tac)) {residue})", bytes(slice));
+        let call = format!("{name} {index}");
         let checked = bytemuck::try_cast_slice::<_,u32>(slice);
         match catch_unwind(AssertUnwindSafe(|| storage::dense_probe_words(&idx))) {
             Ok(actual) => {
@@ -1292,6 +1453,19 @@ fn dense_words() {
             Err(_) => {
                 assert!(checked.is_err());
                 guard(name, format!("panics ({call})"));
+            }
+        }
+        // The clone's words, read through the stamped `dense_probe_clone_words` accessor.
+        let clone = "storage.packed.DenseIndex.Insts.CoreCloneClone.clone";
+        let cloned = format!("(do let c ← {clone} {index}; {name} c)");
+        match catch_unwind(AssertUnwindSafe(|| storage::dense_probe_clone_words(&idx))) {
+            Ok(actual) => {
+                assert_eq!(checked.unwrap(), &actual[..]);
+                guard(clone, format!("returns {cloned} (fun s => s.val == {})", words(&actual)));
+            }
+            Err(_) => {
+                assert!(checked.is_err());
+                guard(clone, format!("panics {cloned}"));
             }
         }
     }
