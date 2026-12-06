@@ -21,4 +21,18 @@ theorem sectionHash (bytes : Slice U8) :
     parse.artifact.io.section_hash bytes = ok (parse.artifact.io.blake3Digest bytes) := rfl
 #check_case_reference LoaderHostRows.sectionHash parse.artifact.io.section_hash
 
+theorem checkpointStatic : parse.transaction.CHECKPOINTS = ok (.processStatic .checkpoints) := rfl
+#check_case_reference LoaderHostRows.checkpointStatic parse.transaction.CHECKPOINTS
+
+theorem neverStatic : limits.NEVER = ok (.processStatic .neverCancel) := rfl
+#check_case_reference LoaderHostRows.neverStatic limits.NEVER
+
+theorem checkpoint_ne_caller (id : Nat) : parse.transaction.CHECKPOINTS ≠ ok (.caller id) := by
+  intro h
+  cases h
+
+theorem never_ne_caller (id : Nat) : limits.NEVER ≠ ok (.caller id) := by
+  intro h
+  cases h
+
 end LoaderHostRows

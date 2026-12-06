@@ -78,12 +78,24 @@ axiom core.sync.atomic.private.Align1 (T : Type _) : Type
 @[rust_type "core::sync::atomic::private::Align8"]
 axiom core.sync.atomic.private.Align8 (T : Type _) : Type
 
+/-- The two process statics whose addresses occur in the extracted kernel. -/
+inductive KernelModel.AtomicStatic where
+  | checkpoints
+  | neverCancel
+
+/-- Atomics are locations. Static references alias by symbol. Caller references alias
+by location. The element and storage parameters retain the Rust reference type. -/
+inductive KernelModel.AtomicHandle (T : Type _) (Storage : Type _) : Type where
+  | processStatic (symbol : KernelModel.AtomicStatic)
+  | caller (location : Nat)
+
 /-- [core::sync::atomic::Atomic]
     Source: '/rustc/library/core/src/sync/atomic.rs', lines 384:0-384:37
     Name pattern: [core::sync::atomic::Atomic]
     Visibility: public -/
 @[rust_type "core::sync::atomic::Atomic"]
-axiom core.sync.atomic.Atomic (T : Type _) (Clause0_Storage : Type _) : Type
+abbrev core.sync.atomic.Atomic (T : Type _) (Clause0_Storage : Type _) :=
+  KernelModel.AtomicHandle T Clause0_Storage
 
 /-- [std::sync::mpsc::Receiver]
     Source: '/rustc/library/std/src/sync/mpsc.rs', lines 181:0-181:22

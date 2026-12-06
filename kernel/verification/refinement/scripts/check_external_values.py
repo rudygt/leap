@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 from check_loader_values import main as check_loader_values
-from external_values import classes, controls, coverage, helpers, reserve_classes
+from external_values import atomic_statics, classes, controls, coverage, helpers, reserve_classes
 from external_values.stamped import build_stamp, stamped_kernel
 
 from check_external_templates import GEN, ROOT, linked_declarations, parse_template_decls, split_binders_and_type
@@ -22,6 +22,8 @@ def kernel_values(decls, linked):
             continue
         if not re.fullmatch(r"[a-zA-Z_]\w*(?:\.\w+)*", name):
             raise ValueError(f"unhandled Rust constant name {name}")
+        if name in atomic_statics.ROWS:
+            continue
         match = re.fullmatch(r": Result Std\.(Usize|U8|U16|U32|U64|U128)", signature)
         if not match:
             raise ValueError(f"unhandled Rust constant type for {name}: {signature}")
@@ -70,12 +72,18 @@ def main():
                 and "→" not in split_binders_and_type(signature)[1]}
     probe = Path(__file__).parent / "external_values" / "probe.rs"
     with stamped_kernel() as kernel:
+        atomic_statics.prepare(kernel, decls)
         examples = kernel / "examples"
         (examples / "external_values.rs").write_text(probe.read_text() + kernel_values(decls, linked))
         with (output / "rust-values.tsv").open("w") as results:
             subprocess.run(["rustup", "run", "nightly-2026-09-17", "cargo", "run", "--quiet", "--locked", "--release", "--example", "external_values"],
                            cwd=kernel, stdout=results, env=reserve_classes.RELEASE_ENV, check=True)
     records = [line.split("\t") for line in (output / "rust-values.tsv").read_text().splitlines()]
+    static_cases = [row[1] for row in records if len(row) == 2 and row[0] == "atomic-static"]
+    if sorted(static_cases) != sorted(atomic_statics.ROWS):
+        raise ValueError(f"incomplete atomic static observations: {static_cases}")
+    host_cases.update(set(static_cases) & references)
+    records = [row for row in records if row[0] != "atomic-static"]
     if not records or any(len(row) != 2 for row in records):
         raise ValueError("invalid Rust comparison inventory")
     names = {name for name, _ in records} | loader

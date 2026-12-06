@@ -913,10 +913,8 @@ axiom parse.transaction.next_checkpoint
 
 /-- [leap_kernel::parse::transaction::CHECKPOINTS]
     Source: 'src/parse/transaction.rs', lines 8:0-8:88 -/
-axiom parse.transaction.CHECKPOINTS
-  :
-  Result (core.sync.atomic.Atomic Std.U64 (core.sync.atomic.private.Align8
-    Std.U64))
+def parse.transaction.CHECKPOINTS : Result (core.sync.atomic.Atomic Std.U64 (core.sync.atomic.private.Align8 Std.U64)) :=
+  ok (.processStatic .checkpoints)
 
 /-- [leap_kernel::storage::page_cache::{leap_kernel::storage::page_cache::Pages<T>}::trim]:
     Source: 'src/storage/page_cache.rs', lines 80:4-84:5 -/
@@ -951,10 +949,8 @@ axiom ingest.linesT0read_innerclosure
 
 /-- [leap_kernel::limits::NEVER]
     Source: 'src/limits.rs', lines 11:0-11:50 -/
-axiom limits.NEVER
-  :
-  Result (core.sync.atomic.Atomic Bool (core.sync.atomic.private.Align1
-    Std.U8))
+def limits.NEVER : Result (core.sync.atomic.Atomic Bool (core.sync.atomic.private.Align1 Std.U8)) :=
+  ok (.processStatic .neverCancel)
 
 /-- [leap_kernel::limits::DECLARING]
     Source: '/rustc/library/std/src/thread/local.rs', lines 284:25-285:100; this code is generated from a macro invocation at: 'src/limits.rs', lines 13:0-16:1 -/

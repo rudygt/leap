@@ -29,6 +29,8 @@ fn main() {
     assert_eq!(std::hint::black_box(usize::MAX) + std::hint::black_box(1), 0);
     assert_eq!(std::hint::black_box(1u64) << std::hint::black_box(65u32), 2);
 
+    parse::check_checkpoint_static();
+    limits::check_never_static();
     check_kernel_constants();
     numbers();
     big_uint_arithmetic();

@@ -44,6 +44,8 @@ DELEGATIONS = {
 # Each key names its row in host-refinement.md. The loader gate checks the linked
 # equation and the observable Rust delegation under the indicated interpretation.
 HOST_ROWS = {
+    "parse.transaction.CHECKPOINTS": "unique checkpoint static address in each process; the draw moves the counter",
+    "limits.NEVER": "static cancellation address distinct from caller flags; its captured token always reads false",
     "flat.Mapped.Insts.CoreCloneClone.clone": "carrier identity; Stable backing across the original and its clones",
     "flat.mapped_bytes": "bytes of a returning observe; the fixture observes one moment under Stable backing",
     "flat.bad": "arbitrary message relative to invalidDataError; Rust InvalidData and display",
