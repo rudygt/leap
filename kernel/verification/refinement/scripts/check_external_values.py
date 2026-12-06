@@ -129,7 +129,8 @@ def main():
     print(f"Rust comparison elaboration exit={result.returncode} across {len(records)} equations", flush=True)
     if errors:
         sys.exit("\n".join(errors))
-    print(f"{stamp['commit']} {len(records)} Rust/Lean equations across {len(names)} declarations")
+    print(f"{stamp['commit']} {len(records)} Rust/Lean equations across {len(names)} declarations; {row} is direct by "
+          f"its separate normal-return inclusion test (reserve-classes.tsv, exact and inexact rows)")
 
 
 if __name__ == "__main__":

@@ -105,46 +105,55 @@ def write_coverage(output, records, inventory, sources, manual, nullary):
     return missing, rows
 
 
-# A row reached only through compared bodies or fixtures passes with one of these reviewed classes.
+# A row reached only through compared bodies or fixtures passes with one of these reviewed helper classes.
 HELPER_PASSING = {"covered through callers", "comparison fixture"}
+# The comparisons and reviewed classes a row may end with; any other final comparison fails the gate.
+PASSING = {"direct", "generated field projection", "projection with every caller direct or covered",
+           "field with a TypeFields observer", "field read only by comparison fixtures"} | HELPER_PASSING
 
 
 def residue(rows, helper_kinds, projected, observed=frozenset(OBSERVED)):
-    """Each reached row's reviewed class, and the rows with none."""
-    resolved, left = {}, []
+    """Each row's final comparison, and the rows whose final comparison is neither direct nor a reviewed class."""
+    passing = PASSING | {kind for kind, _ in classes().values()}
+    final, left = {}, []
     for n, *_, method, _ in rows:
-        if method not in {"dependency of compared body", "fixture or observation"}:
-            continue
-        if helper_kinds.get(n) in HELPER_PASSING:
-            resolved[n] = helper_kinds[n]
-        elif n in projected:
-            resolved[n] = "projection with every caller direct or covered"
-        elif n in observed:
-            resolved[n] = "field with a TypeFields observer"
-        elif n in FIXTURE_FIELDS:
-            resolved[n] = "field read only by comparison fixtures"
-        else:
+        if method in {"dependency of compared body", "fixture or observation"}:
+            if helper_kinds.get(n) in HELPER_PASSING:
+                method = helper_kinds[n]
+            elif n in projected:
+                method = "projection with every caller direct or covered"
+            elif n in observed:
+                method = "field with a TypeFields observer"
+            elif n in FIXTURE_FIELDS:
+                method = "field read only by comparison fixtures"
+        final[n] = method
+        if method not in passing:
             left.append(n)
-    return resolved, left
+    return final, left
 
 
 def resolve(output, rows, helper_kinds, projected):
     """Rewrite linked-value-coverage.tsv with each reached row's reviewed class and return the errors: the gate passes
     exactly when every linked value is compared directly or carries a reviewed class whose premise this run checked."""
-    resolved, left = residue(rows, helper_kinds, projected)
+    final, left = residue(rows, helper_kinds, projected)
     errors = []
     if left:
         errors.append(f"linked values neither compared directly nor carrying a reviewed class: {', '.join(sorted(left))}")
-    # Rejecting control: stripping one row's class leaves that row without one.
+    # Rejecting controls: a reached row stripped of its observer class, a classed row stripped of its class (as when it
+    # leaves `classes.py`), and a row with a comparison the rule does not name.
     stripped = next(iter(OBSERVED))
     if stripped not in residue(rows, helper_kinds, projected - {stripped}, observed=set(OBSERVED) - {stripped})[1]:
         errors.append(f"the class rule did not reject {stripped} without its class")
+    for control, method in ((sorted(classes())[0], "no differential"), (rows[0][0], "unnamed comparison")):
+        changed = [(*row[:5], method if row[0] == control else row[5], row[6]) for row in rows]
+        if control not in residue(changed, helper_kinds, projected)[1]:
+            errors.append(f"the class rule did not reject {control} with the comparison '{method}'")
     counts = defaultdict(int)
     with (output / "linked-value-coverage.tsv").open("w") as stream:
         writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
         writer.writerow(("name", "source", "line", "source_kind", "literal_or_table", "comparison", "rust_probes"))
         for row in rows:
-            method = resolved.get(row[0], row[5])
+            method = final[row[0]]
             counts[method] += 1
             writer.writerow((*row[:5], method, row[6]))
     print(f"{len(rows)} linked values: " + ", ".join(f"{n} {k}" for k, n in sorted(counts.items())))

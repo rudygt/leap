@@ -91,7 +91,11 @@ def check(output, inventory, verified, templates, image):
     direct = verified & set(inventory)
     # Comparison fixtures build the inputs of direct comparisons: as callers they neither block nor cover a helper.
     fixtures = {dep for deps in FIXTURES.values() for dep in deps} & helpers
-    passive = fixtures | (UNUSED & set(inventory))
+    # A caller classed unused is passive only when no linked definition calls it: the generated-reference walk
+    # covers the generated kernel, and a linked caller would reach it from outside that walk.
+    unused = UNUSED & set(inventory)
+    errors = [f"{u}: classed unused but called by {sorted(callers[u])}" for u in sorted(unused) if callers[u]]
+    passive = fixtures | unused
     covered = covered_set(helpers - direct - fixtures, direct, callers, passive)
     # Helpers only fixtures call belong to them.
     fixtures |= covered_set(helpers - direct - covered, fixtures, callers)
@@ -101,7 +105,7 @@ def check(output, inventory, verified, templates, image):
         if n not in reached:
             reached.add(n)
             queue.extend(d for d in inventory[n]["deps"] if d in inventory)
-    errors, uncovered = [], []
+    uncovered = []
     counts = defaultdict(int)
     with (output / "helper-coverage.tsv").open("w") as stream:
         writer = csv.writer(stream, delimiter="\t", lineterminator="\n")

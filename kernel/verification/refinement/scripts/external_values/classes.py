@@ -18,7 +18,8 @@ premise on the stamped image:
 * `by specification`: a proved equation to a directly compared row.
 * `unused`: a template name that no generated declaration of `Kernel.Types` or `Kernel.Funs` uses, in its type, its
   body or a recursor rule (the elaborated walk of `UNUSED_CHECK`, with a constant the generated kernel uses as its
-  rejecting control).
+  rejecting control). For a field read only by comparison fixtures the walk also rejects a projection node on its
+  structure and a use of the structure's constructor or eliminators.
 * `Lean-derived instance`: an instance Lean derives on a model type; it has no Rust counterpart, is no template name
   and no generated declaration uses it (the same walk).
 * `specialisation`: a library function specialised to a kernel closure; the library half is compared generically in
@@ -119,30 +120,39 @@ open Lean Elab Command
 
 run_cmd do
   let env ← getEnv
-  let watched : List Name := [
+  -- A field is read by naming its projection, through a projection node or by eliminating its structure.
+  let structs : List Name := [@STRUCTS@]
+  let mut watched : List Name := [
     @NAMES@]
+  for st in structs do
+    let some (.inductInfo i) := env.find? st | throwError "expected the structure {st}"
+    watched := watched ++ i.ctors ++ ([`rec, `casesOn, `recOn].map (st ++ ·)).filter env.contains
   let control : Name := ``@CONTROL@
   let mut found := false
   for (n, c) in env.constants.map₁ do
     let some idx := env.getModuleIdxFor? n | continue
     unless [`Kernel.Types, `Kernel.Funs].contains env.allImportedModuleNames[idx.toNat]! do continue
-    let mut used := c.type.getUsedConstantsAsSet
-    if let some body := c.value? (allowOpaque := true) then used := used.union body.getUsedConstantsAsSet
-    if let .recInfo r := c then
-      for rule in r.rules do used := used.union rule.rhs.getUsedConstantsAsSet
-    if used.contains control then found := true
-    for w in watched do
-      if used.contains w then throwError "generated declaration {n} uses {w}"
+    let mut exprs := [c.type]
+    if let some body := c.value? (allowOpaque := true) then exprs := body :: exprs
+    if let .recInfo r := c then exprs := exprs ++ r.rules.map (·.rhs)
+    for e in exprs do
+      let used := e.getUsedConstantsAsSet
+      if used.contains control then found := true
+      for w in watched do
+        if used.contains w then throwError "generated declaration {n} uses {w}"
+      if let some (.proj s _ _) := e.find? fun x => match x with | .proj s _ _ => structs.contains s | _ => false then
+        throwError "generated declaration {n} projects a field of {s}"
   unless found do throwError "the walk found no use of the control {control}"
-  logInfo m!"{watched.length} classed linked values are used by no generated declaration"
+  logInfo m!"{watched.length} classed linked values and eliminators are used by no generated declaration"
 """
 
 
 def unused_walk(output, names):
     """Run the elaborated walk over `Kernel.Types` and `Kernel.Funs`; return its errors."""
     lean = output / "ClassedUnused.lean"
+    structs = sorted({n.rsplit(".", 1)[0] for n in FIXTURE_FIELDS})
     lean.write_text(UNUSED_CHECK.replace("@NAMES@", ",\n    ".join(f"``{n}" for n in sorted(names)))
-                    .replace("@CONTROL@", CONTROL))
+                    .replace("@STRUCTS@", ", ".join(f"``{n}" for n in structs)).replace("@CONTROL@", CONTROL))
     proc = subprocess.run(["lake", "env", "lean", str(lean)], cwd=ROOT, text=True,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     (output / "classed-unused.log").write_text(proc.stdout)
