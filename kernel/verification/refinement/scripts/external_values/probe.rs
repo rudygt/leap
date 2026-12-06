@@ -51,6 +51,7 @@ fn main() {
     small_items();
     adapter_builders();
     cow_and_ranges();
+    small_vec_and_boxed();
     texts();
     collections();
     adapters();
@@ -3189,5 +3190,47 @@ fn cow_and_ranges() {
             let name = "core.ops.range.RangeInclusive.contains";
             guard(name, format!("returns ({name} core.cmp.PartialOrdU32 core.cmp.PartialOrdU32 core.cmp.PartialOrdU32 {{ start := {lo}#u32, «end» := {hi}#u32, exhausted := false }} {x}#u32) (· == {})", (lo..=hi).contains(&x)));
         }
+    }
+}
+
+/// SmallVec's `clear`, `FromIterator`, `DerefMut` (with the write-back through the slice) and `Index<usize>`, and
+/// `&Box<[u32]>`'s `IntoIterator`.
+fn small_vec_and_boxed() {
+    let lists: [&[u32]; 3] = [&[], &[1, 2, 3], &[4, 5, 6, 7, 8]];
+    for xs in lists {
+        let mut v: SmallVec<[u32; 4]> = xs.iter().copied().collect();
+        let name = "smallvec.SmallVec.clear";
+        v.clear();
+        guard(name, format!("returns ({name} smallArray {}) (fun v => v.data.val == {})", sv32(xs), vec32(&v)));
+        let script: Vec<Option<u32>> = xs.iter().map(|x| Some(*x)).chain([None, Some(9)]).collect();
+        let name = "smallvec.SmallVec.Insts.CoreIterTraitsCollectFromIterator.from_iter";
+        let v: SmallVec<[u32; 4]> = Script(script.iter().copied().collect()).collect();
+        guard(name, format!("returns ({name} smallArray scriptInto {}) (fun v => v.data.val == {})", opts32(&script), words(&v)));
+        if !xs.is_empty() {
+            let mut v: SmallVec<[u32; 4]> = xs.iter().copied().collect();
+            let name = "smallvec.SmallVec.Insts.CoreOpsDerefDerefMutSlice.deref_mut";
+            let s: &mut [u32] = <SmallVec<[u32; 4]> as std::ops::DerefMut>::deref_mut(&mut v);
+            let read = s.to_vec();
+            s[0] = 77;
+            guard(name, format!("returns (do let (s, back) ← {name} smallArray {}; let s' ← Slice.update s 0#usize 77#u32; ok (s.val, (back s').data.val)) (fun (r, w) => r == {} && w == {})",
+                sv32(xs), words(&read), words(&v)));
+            for i in [0usize, xs.len() - 1, xs.len()] {
+                let v: SmallVec<[u32; 4]> = xs.iter().copied().collect();
+                let name = "smallvec.SmallVec.Insts.CoreOpsIndexIndex.index";
+                let call = format!("{name} smallArray (core.slice.index.SliceIndexUsizeSlice U32) {} {i}#usize", sv32(xs));
+                match panicked(|| <SmallVec<[u32; 4]> as std::ops::Index<usize>>::index(&v, i).clone()) {
+                    Some(x) => guard(name, format!("returns ({call}) (· == {x}#u32)")),
+                    None => guard(name, format!("boundsPanic ({call})")),
+                }
+            }
+        }
+        let boxed: Box<[u32]> = xs.into();
+        let got: Vec<Option<u32>> = {
+            let mut it = <&Box<[u32]> as IntoIterator>::into_iter(&boxed);
+            (0..xs.len() + 1).map(|_| it.next().copied()).collect()
+        };
+        let name = "SharedABoxSlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter";
+        guard(name, format!("returns (do let it ← {name} Unit (Slice.from ({} : List U32) (by scalar_tac)); pull (core.iter.traits.iterator.IteratorSliceIter U32).next {} it) (fun (xs, _) => xs == {})",
+            words(xs), xs.len() + 1, opts32(&got)));
     }
 }

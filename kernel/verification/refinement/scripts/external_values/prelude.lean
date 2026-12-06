@@ -276,3 +276,7 @@ private def smallArrayU : smallvec.Array (Array Usize 4#usize) Usize := ⟨ok 4#
 private def strToOwned : alloc.borrow.ToOwned Str String :=
   { coreborrowBorrowInst := ⟨alloc.string.String.Insts.CoreBorrowBorrowStr.borrow⟩,
     to_owned := Str.Insts.AllocBorrowToOwnedString.to_owned }
+
+/-- An index out of bounds: the extraction's encoding of Rust's bounds-check panic. -/
+private def boundsPanic (r : Result α) : Bool :=
+  match r.match with | .vis (.fail .arrayOutOfBounds) _ => true | _ => false
