@@ -271,3 +271,8 @@ private def elementsInto : core.iter.traits.collect.IntoIterator json.Elements j
 
 /-- `[usize; 4]`'s `smallvec::Array`: inline capacity 4. -/
 private def smallArrayU : smallvec.Array (Array Usize 4#usize) Usize := ⟨ok 4#usize⟩
+
+/-- `str`'s `ToOwned<Owned = String>`, from the linked `String: Borrow<str>` and `str::to_owned` models. -/
+private def strToOwned : alloc.borrow.ToOwned Str String :=
+  { coreborrowBorrowInst := ⟨alloc.string.String.Insts.CoreBorrowBorrowStr.borrow⟩,
+    to_owned := Str.Insts.AllocBorrowToOwnedString.to_owned }

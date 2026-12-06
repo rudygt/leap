@@ -50,6 +50,7 @@ fn main() {
     zip_builders();
     small_items();
     adapter_builders();
+    cow_and_ranges();
     texts();
     collections();
     adapters();
@@ -3157,5 +3158,36 @@ fn json_builders() {
         let next = format!("core.iter.adapters.chain.Chain.Insts.CoreIterTraitsIteratorIterator.next {jnext} {jnext}");
         let expect = format!("([{}] : List (Option (List U8 × U32)))", got.iter().map(|(second, p)| format!("some ({}, {p}#u32)", bytes(if *second { other_text.as_bytes() } else { text.as_bytes() }))).collect::<Vec<_>>().join(", "));
         guard(&name, format!("returns ({built}; pull ({next}) {} it) (fun (xs, _) => xs.map (·.map fun v => (v.text.val, v.index)) == {expect})", got.len()));
+    }
+}
+
+/// `Cow<str>`'s `Deref` and `PartialEq<Cow<str>>`, and `RangeInclusive<u32>::contains`.
+fn cow_and_ranges() {
+    use std::borrow::Cow;
+    let cow = |t: &str, owned: bool| -> (Cow<'static, str>, String) {
+        let t: &'static str = Box::leak(t.to_string().into_boxed_str());
+        if owned { (Cow::Owned(t.to_string()), format!("(.Owned \"{t}\" : alloc.borrow.Cow Str String)")) } else { (Cow::Borrowed(t), format!("(.Borrowed {} : alloc.borrow.Cow Str String)", lstr(t))) }
+    };
+    for t in ["", "ab", "z€y"] {
+        for owned in [false, true] {
+            let (c, lc) = cow(t, owned);
+            let name = "alloc.borrow.Cow.Insts.CoreOpsDerefDeref.deref";
+            let d: &str = <Cow<str> as std::ops::Deref>::deref(&c);
+            guard(name, format!("returns ({name} strToOwned {lc}) (fun s => s.val == {})", bytes(d.as_bytes())));
+            for u in ["", "ab", "abc"] {
+                for owned2 in [false, true] {
+                    let (c2, lc2) = cow(u, owned2);
+                    let name = "alloc.borrow.Cow.Insts.CoreCmpPartialEqCow.eq";
+                    let r = <Cow<str> as PartialEq<Cow<str>>>::eq(&c, &c2);
+                    guard(name, format!("returns ({name} Str.Insts.CoreCmpPartialEqStr strToOwned strToOwned {lc} {lc2}) (· == {r})"));
+                }
+            }
+        }
+    }
+    for (lo, hi) in [(2u32, 5u32), (5, 2), (3, 3)] {
+        for x in [0u32, 2, 3, 5, 9] {
+            let name = "core.ops.range.RangeInclusive.contains";
+            guard(name, format!("returns ({name} core.cmp.PartialOrdU32 core.cmp.PartialOrdU32 core.cmp.PartialOrdU32 {{ start := {lo}#u32, «end» := {hi}#u32, exhausted := false }} {x}#u32) (· == {})", (lo..=hi).contains(&x)));
+        }
     }
 }
