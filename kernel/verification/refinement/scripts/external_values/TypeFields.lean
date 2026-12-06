@@ -13,7 +13,8 @@ and `get` at one key does not identify a whole owner base):
   `HashSet` `IntoIter`) is exactly what successive `next` calls yield. For the two hash iterators the initial
   sequence is an unspecified permutation of the entries (the order contract rows).
 * `HashMap.contents` and its `FiniteMap.entries` are read by `len` (their number) and `get` (`FiniteMap.lookup` of the entries at every key,
-  under `EqSpec` and identity borrow); their order is the order contract.
+  under `EqSpec` and identity borrow); their order is the order contract. `HashSet.map` is read by `len` (the map's
+  `len`) and `contains` (presence in the map's entries, under `EqSpec` and identity borrow).
 * `OccupiedEntry.value` is what `get` and `or_insert` return; `VacantEntry.value` is the pending insertion that
   `or_insert` writes and `HashMap.entry`'s commit reads.
 * `FxHasher.writes` is the transcript `write` appends to, read only by `finish`.
@@ -63,6 +64,14 @@ theorem map_get_contents {K V S A H : Type}
     std.collections.hash.map.HashMap.get eqK hashK build ⟨fun x => ok x⟩ hashK eqK m k =
       ok (m.contents.lookup k) :=
   hashMap_get_spec eqK hashK build hEq m k
+
+theorem set_map_observers {T S A H : Type}
+    (eqT : core.cmp.Eq T) (hashT : core.hash.Hash T) (build : core.hash.BuildHasher S H) (hEq : EqSpec eqT)
+    (s : std.collections.hash.set.HashSet T S A) (x : T) :
+    std.collections.hash.set.HashSet.len s = std.collections.hash.map.HashMap.len s.map ∧
+      std.collections.hash.set.HashSet.contains eqT hashT build ⟨fun a => ok a⟩ hashT eqT s x =
+        ok (s.map.contents.lookup x).isSome :=
+  ⟨rfl, hashSet_contains_spec eqT hashT build hEq s x⟩
 
 theorem occupied_value {K V A : Type} (e : std.collections.hash.map.OccupiedEntry K V A) (d : V) :
     std.collections.hash.map.OccupiedEntry.get e = ok e.value ∧

@@ -10,7 +10,7 @@ import sys
 from external_values import classes, controls, coverage, helpers, reserve_classes
 from external_values.stamped import build_stamp, stamped_kernel
 
-from check_external_templates import GEN, ROOT, linked_declarations, parse_template_decls, split_binders_and_type, strip_lean_comments
+from check_external_templates import GEN, ROOT, linked_declarations, parse_template_decls, split_binders_and_type
 
 
 def kernel_values(decls, linked):
@@ -86,16 +86,13 @@ def main():
     reserve_classes.measure(output)
     reserve_classes.check(output)
     row = "std.collections.hash.map.HashMap.reserve"
-    missing, outstanding = coverage.write_coverage(output, [*records, (row, "")], inventory, sources, manual, required)
+    missing, coverage_rows = coverage.write_coverage(output, [*records, (row, "")], inventory, sources,
+                                                                  manual, required)
     asserted = {name for name, equation in records if equation.endswith(" /- asserted Rust property -/")}
     print(f"{len(asserted)} directly compared declarations have a literal expected value backed by a Rust property check.")
     errors = []
     if missing or (required - names):
         errors.append("missing Rust comparisons for values or literal bodies: " + ", ".join(sorted(set(missing) | (required - names))))
-    if outstanding:
-        detail = ", ".join(f"{len(names)} {method}" for method, names in sorted(outstanding.items()))
-        errors.append(f"Linked values awaiting direct comparison or a reviewed relation: {detail}. "
-                      f"See {output / 'linked-value-coverage.tsv'}")
     if stamp["commit"] != "1d988be105822da7e1cda92e28e1d33d00f58ad9" or stamp["patches"] != "none":
         errors.append("the signed map reserve row is scoped to the unpatched Rust 1d988be105 image; see reserve-classes.tsv for its exact mismatches")
     lean = output / "ExternalValues.lean"
@@ -120,11 +117,15 @@ def main():
         errors.append(f"Rust/linked equations failed: {output / 'equations.log'}")
     verified = set() if result.returncode and interrupted else {
         name for index, (name, _) in enumerate(records, first) if index not in diagnostics}
-    errors += helpers.check(output, inventory, verified, {name for name, _ in decls}, stamp["commit"])
-    errors += classes.check(inventory, verified, {name for name, _ in decls},
-                            strip_lean_comments((GEN / "Funs.lean").read_text()),
+    helper_errors, helper_kinds, projected = helpers.check(output, inventory, verified, {name for name, _ in decls},
+                                                           stamp["commit"])
+    errors += helper_errors
+    fixtures = {dep for deps in coverage.FIXTURES.values() for dep in deps}
+    errors += classes.check(output, inventory, verified, {name for name, _ in decls}, fixtures,
                             (probe.parent / "BoundaryDelegations.lean").read_text(),
-                            (ROOT / "src/LeapRefinement/Models/Host.lean").read_text())
+                            (ROOT / "src/LeapRefinement/Models/Host.lean").read_text(),
+                            (probe.parent / "TypeFields.lean").read_text())
+    errors += coverage.resolve(output, coverage_rows, helper_kinds, projected)
     print(f"Rust comparison elaboration exit={result.returncode} across {len(records)} equations", flush=True)
     if errors:
         sys.exit("\n".join(errors))

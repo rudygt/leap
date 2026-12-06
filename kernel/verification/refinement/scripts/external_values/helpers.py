@@ -12,7 +12,8 @@ evaluate is not established here.
 Helpers that are not covered are classed: an exception below by its reason, a comparison fixture, or unreferenced
 (no template-named or directly compared definition reaches it through the caller graph, so nothing the kernel or a
 comparison runs can call it). A comparison fixture is a constructor of comparison inputs (`coverage.FIXTURES`), or a
-helper only fixtures call; a fixture caller neither blocks nor covers a helper. Any other uncovered helper fails the
+helper only fixtures call; a fixture caller neither blocks nor covers a helper, and neither does a caller classed
+unused (`classes.UNUSED`), which no generated declaration uses. Any other uncovered helper fails the
 gate. Projections are reported on their own line.
 """
 from collections import defaultdict
@@ -21,6 +22,7 @@ import subprocess
 
 from check_external_templates import ROOT
 from external_values.coverage import FIXTURES
+from external_values.classes import UNUSED
 
 # Helpers outside the class, by reason.
 EXCEPTIONS = {
@@ -31,8 +33,6 @@ EXCEPTIONS = {
     "KernelModel.mapOrderVal": ("contract row", "OrderSites: every permutation"),
     "KernelModel.setOrder": ("contract row", "OrderSites: every permutation"),
     "KernelModel.setOrderVal": ("contract row", "OrderSites: every permutation"),
-    "StdModel.count": ("blocked by an opaque", "Chars::count's source next, core.str.iter.IteratorChars.next, is an Aeneas Std opaque"),
-    "StdModel.countLoop": ("blocked by an opaque", "Chars::count's source next, core.str.iter.IteratorChars.next, is an Aeneas Std opaque"),
 }
 # Removing this direct case must leave this helper uncovered: the recursion through an intermediate is load-bearing.
 DROP_CONTROL = ("core.iter.adapters.take_while.TakeWhile.Insts.CoreIterTraitsIteratorIterator.sum", "StdModel.takeWhileNext")
@@ -76,7 +76,8 @@ def covered_set(candidates, direct, callers, passive=frozenset()):
 
 
 def check(output, inventory, verified, templates, image):
-    """Classify the helpers into helper-coverage.tsv, witness the covered edges in Lean, and return the errors.
+    """Classify the helpers into helper-coverage.tsv, witness the covered edges in Lean, and return the errors, each
+    helper's class and the projections with every caller direct or covered.
 
     `verified` holds the declarations whose Rust comparisons elaborated; `templates` the template names of the image
     stamped `image`. The class is the image's: a definition another image's template links is not a helper there."""
@@ -90,7 +91,8 @@ def check(output, inventory, verified, templates, image):
     direct = verified & set(inventory)
     # Comparison fixtures build the inputs of direct comparisons: as callers they neither block nor cover a helper.
     fixtures = {dep for deps in FIXTURES.values() for dep in deps} & helpers
-    covered = covered_set(helpers - direct - fixtures, direct, callers, fixtures)
+    passive = fixtures | (UNUSED & set(inventory))
+    covered = covered_set(helpers - direct - fixtures, direct, callers, passive)
     # Helpers only fixtures call belong to them.
     fixtures |= covered_set(helpers - direct - covered, fixtures, callers)
     reached, queue = set(), [n for n in inventory if n in templates or n in direct]
@@ -104,8 +106,9 @@ def check(output, inventory, verified, templates, image):
     with (output / "helper-coverage.tsv").open("w") as stream:
         writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
         writer.writerow(("helper", "class", "callers", "blocking_callers", "reason"))
+        kinds = {}
         for h in sorted(helpers):
-            blocking = sorted(c for c in callers[h] if c not in direct and c not in covered and c not in fixtures)
+            blocking = sorted(c for c in callers[h] if c not in direct and c not in covered and c not in passive)
             reason = ""
             if h in direct:
                 kind = "direct"
@@ -121,13 +124,14 @@ def check(output, inventory, verified, templates, image):
                 kind = "uncovered"
                 uncovered.append(h)
             counts[kind] += 1
+            kinds[h] = kind
             writer.writerow((h, kind, ",".join(sorted(callers[h])), ",".join(blocking), reason))
     if stale := sorted(set(EXCEPTIONS) - helpers | (set(EXCEPTIONS) & (covered | direct))):
         errors.append(f"helper exceptions that are not uncovered helpers: {stale}")
     caller, helper = DROP_CONTROL
-    if helper not in covered or helper in covered_set(helpers - (direct - {caller}) - fixtures, direct - {caller}, callers, fixtures):
+    if helper not in covered or helper in covered_set(helpers - (direct - {caller}) - fixtures, direct - {caller}, callers, passive):
         errors.append(f"the drop control did not reject: {helper} without the direct case {caller}")
-    projected = covered_set(projections - direct, direct | covered, callers, fixtures)
+    projected = covered_set(projections - direct, direct | covered, callers, passive)
     edges = sorted((c, n) for n in covered for c in callers[n])
     with (output / "helper-edges.tsv").open("w") as stream:
         stream.writelines(f"{c}\t{n}\n" for c, n in edges)
@@ -144,4 +148,4 @@ def check(output, inventory, verified, templates, image):
           f"{len(projected)} with every caller direct or covered (not counted as helpers)")
     if uncovered:
         errors.append(f"helpers without a covering caller relation: {', '.join(uncovered)}")
-    return errors
+    return errors, kinds, projected

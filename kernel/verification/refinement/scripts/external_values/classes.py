@@ -16,14 +16,19 @@ premise on the stamped image:
   iterate differently, and it fixes no allocation size: a transfer through a generated caller needs that caller's
   result not to depend on the order, or to sort it.
 * `by specification`: a proved equation to a directly compared row.
-* `unused`: no generated body mentions the row.
+* `unused`: a template name that no generated declaration of `Kernel.Types` or `Kernel.Funs` uses, in its type, its
+  body or a recursor rule (the elaborated walk of `UNUSED_CHECK`, with a constant the generated kernel uses as its
+  rejecting control).
 * `Lean-derived instance`: an instance Lean derives on a model type; it has no Rust counterpart, is no template name
-  and no generated body mentions it.
+  and no generated declaration uses it (the same walk).
 * `specialisation`: a library function specialised to a kernel closure; the library half is compared generically in
   the probe (`bool::then` runs its closure exactly on `true`), the closure half by a checked equation to the
   extracted body.
 """
 import re
+import subprocess
+
+from check_external_templates import ROOT
 
 DELEGATIONS = {
     "alloc.string.String.Insts.CoreHashHash.hash": "string_hash",
@@ -70,6 +75,14 @@ DERIVED = {
     "num_bigint.instInhabitedBigIntErrorKind",
     "num_bigint.instInhabitedParseBigIntError",
 }
+# Fields read only by comparison fixtures: no directly compared definition and no generated declaration reads them.
+FIXTURE_FIELDS = {"num_bigint.ParseBigIntError.kind"}
+# Fields whose observers are related in `TypeFields.lean`: the field and the relating theorems.
+OBSERVED = {
+    "KernelModel.FiniteMap.entries": ("map_len_entries", "map_get_contents"),
+    "std.collections.hash.map.HashMap.contents": ("map_len_entries", "map_get_contents"),
+    "std.collections.hash.set.HashSet.map": ("set_map_observers",),
+}
 # Specialisations: the row and the equation relating its closure half to the extracted body.
 SPECIALISED = {
     "core.bool.Bool.thenTupleliteralclosure":
@@ -95,35 +108,75 @@ def classes():
     return rows
 
 
-def mentions(text, name):
-    return re.search(r"(?<![\w.'«»])" + re.escape(name) + r"(?![\w.'«»])", text) is not None
+# The walked constants are the generated declarations; the control is a template they call.
+CONTROL = "std.collections.hash.map.HashMap.get"
+UNUSED_CHECK = """module
+import all Kernel.Types
+import all Kernel.Funs
+import Lean
+
+open Lean Elab Command
+
+run_cmd do
+  let env ← getEnv
+  let watched : List Name := [
+    @NAMES@]
+  let control : Name := ``@CONTROL@
+  let mut found := false
+  for (n, c) in env.constants.map₁ do
+    let some idx := env.getModuleIdxFor? n | continue
+    unless [`Kernel.Types, `Kernel.Funs].contains env.allImportedModuleNames[idx.toNat]! do continue
+    let mut used := c.type.getUsedConstantsAsSet
+    if let some body := c.value? (allowOpaque := true) then used := used.union body.getUsedConstantsAsSet
+    if let .recInfo r := c then
+      for rule in r.rules do used := used.union rule.rhs.getUsedConstantsAsSet
+    if used.contains control then found := true
+    for w in watched do
+      if used.contains w then throwError "generated declaration {n} uses {w}"
+  unless found do throwError "the walk found no use of the control {control}"
+  logInfo m!"{watched.length} classed linked values are used by no generated declaration"
+"""
 
 
-def check(inventory, direct, templates, generated, delegations, host):
-    """The classes' premises on the stamped image. `generated` is the text of the generated bodies, `delegations`
-    that of `BoundaryDelegations.lean` and `host` that of the host models."""
+def unused_walk(output, names):
+    """Run the elaborated walk over `Kernel.Types` and `Kernel.Funs`; return its errors."""
+    lean = output / "ClassedUnused.lean"
+    lean.write_text(UNUSED_CHECK.replace("@NAMES@", ",\n    ".join(f"``{n}" for n in sorted(names)))
+                    .replace("@CONTROL@", CONTROL))
+    proc = subprocess.run(["lake", "env", "lean", str(lean)], cwd=ROOT, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    (output / "classed-unused.log").write_text(proc.stdout)
+    return [] if proc.returncode == 0 else [f"classed-unused walk failed: {output / 'classed-unused.log'}"]
+
+
+def check(output, inventory, direct, templates, fixtures, delegations, host, typefields):
+    """The classes' premises on the stamped image: `fixtures` are the comparison fixtures, `delegations`,
+    `host` and `typefields` the texts of `BoundaryDelegations.lean`, the host models and `TypeFields.lean`."""
     errors = []
     rows = classes()
-    if stale := sorted(set(rows) - set(inventory)):
+    if stale := sorted((set(rows) | FIXTURE_FIELDS | set(OBSERVED)) - set(inventory)):
         errors.append(f"classed rows that are not linked values: {stale}")
-    if compared := sorted(set(rows) & direct):
+    if compared := sorted((set(rows) | FIXTURE_FIELDS | set(OBSERVED)) & direct):
         errors.append(f"classed rows that are compared directly: {compared}")
     for n, thm in DELEGATIONS.items():
         if not re.search(rf"^theorem {re.escape(thm)}\b", delegations, re.M):
             errors.append(f"{n}: no delegation equation {thm}")
+    for n, thms in OBSERVED.items():
+        for thm in thms:
+            if not re.search(rf"^theorem {re.escape(thm)}\b", typefields, re.M):
+                errors.append(f"{n}: no observer relation {thm}")
     for n, (row, _) in SPECIFIED.items():
         if row not in direct:
             errors.append(f"{n}: its specification row {row} is not compared directly")
-    # Rejecting control: the mention check finds a template the generated kernel calls.
-    if not mentions(generated, "std.collections.hash.map.HashMap.get"):
-        errors.append("the mention check missed a template the generated bodies call")
-    for n in UNUSED | DERIVED:
-        if mentions(generated, n):
-            errors.append(f"{n}: a generated body mentions it")
-    for n in DERIVED:
-        if n in templates:
-            errors.append(f"{n}: it is a template name")
+    for n in UNUSED - templates:
+        errors.append(f"{n}: classed unused but not a template name")
+    for n in DERIVED & templates:
+        errors.append(f"{n}: classed Lean-derived but a template name")
+    for n in FIXTURE_FIELDS:
+        readers = {c for c, row in inventory.items() if n in row["deps"] and c != n}
+        if not readers or not readers <= fixtures:
+            errors.append(f"{n}: read by {sorted(readers - fixtures)} beside the comparison fixtures")
     for n in SPECIALISED:
         if not re.search(r"^theorem thenTupleliteralclosure_eq_extracted\b", host, re.M):
             errors.append(f"{n}: the closure equation is missing from the host models")
-    return errors
+    return errors + unused_walk(output, UNUSED | DERIVED | FIXTURE_FIELDS)

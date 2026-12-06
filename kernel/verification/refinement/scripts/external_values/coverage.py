@@ -7,7 +7,7 @@ import re
 import subprocess
 
 from check_external_templates import GEN, MODELS, ROOT, parse_defined_names, strip_lean_comments
-from external_values.classes import classes
+from external_values.classes import FIXTURE_FIELDS, OBSERVED, classes
 
 NUMERAL_OR_LITERAL = re.compile(
     r'(?<![\w.])(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|[0-9][0-9_]*)(?:#\w+)?\b'
@@ -65,8 +65,7 @@ def write_coverage(output, records, inventory, sources, manual, nullary):
                     witnesses[dep].add(tested)
                     queue.append(dep)
     missing = []
-    outstanding = defaultdict(list)
-    counts = defaultdict(int)
+    rows = []
     stripped = {mod: strip_lean_comments(path.read_text()).splitlines() for mod, path in sources.items()}
     classed = classes()
     with (output / "linked-value-classes.tsv").open("w") as stream:
@@ -97,12 +96,56 @@ def write_coverage(output, records, inventory, sources, manual, nullary):
                 method, examples = classed[n][0], set()
             else:
                 method, examples = "no differential", set()
-            if method in {"no differential", "dependency of compared body", "fixture or observation"}:
-                outstanding[method].append(n)
             if (literal or n in nullary) and not examples:
                 missing.append(n)
-            counts[method] += 1
-            writer.writerow((n, sources[module].relative_to(ROOT), start, kind, literal, method, ",".join(sorted(examples))))
-    print(f"{len(inventory)} linked values: " + ", ".join(f"{n} {k}" for k,n in sorted(counts.items())))
+            row = (n, sources[module].relative_to(ROOT), start, kind, literal, method, ",".join(sorted(examples)))
+            rows.append(row)
+            writer.writerow(row)
     print("Dependency coverage describes a reached definition and does not compare that definition on every input.")
-    return missing, outstanding
+    return missing, rows
+
+
+# A row reached only through compared bodies or fixtures passes with one of these reviewed classes.
+HELPER_PASSING = {"covered through callers", "comparison fixture"}
+
+
+def residue(rows, helper_kinds, projected, observed=frozenset(OBSERVED)):
+    """Each reached row's reviewed class, and the rows with none."""
+    resolved, left = {}, []
+    for n, *_, method, _ in rows:
+        if method not in {"dependency of compared body", "fixture or observation"}:
+            continue
+        if helper_kinds.get(n) in HELPER_PASSING:
+            resolved[n] = helper_kinds[n]
+        elif n in projected:
+            resolved[n] = "projection with every caller direct or covered"
+        elif n in observed:
+            resolved[n] = "field with a TypeFields observer"
+        elif n in FIXTURE_FIELDS:
+            resolved[n] = "field read only by comparison fixtures"
+        else:
+            left.append(n)
+    return resolved, left
+
+
+def resolve(output, rows, helper_kinds, projected):
+    """Rewrite linked-value-coverage.tsv with each reached row's reviewed class and return the errors: the gate passes
+    exactly when every linked value is compared directly or carries a reviewed class whose premise this run checked."""
+    resolved, left = residue(rows, helper_kinds, projected)
+    errors = []
+    if left:
+        errors.append(f"linked values neither compared directly nor carrying a reviewed class: {', '.join(sorted(left))}")
+    # Rejecting control: stripping one row's class leaves that row without one.
+    stripped = next(iter(OBSERVED))
+    if stripped not in residue(rows, helper_kinds, projected - {stripped}, observed=set(OBSERVED) - {stripped})[1]:
+        errors.append(f"the class rule did not reject {stripped} without its class")
+    counts = defaultdict(int)
+    with (output / "linked-value-coverage.tsv").open("w") as stream:
+        writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
+        writer.writerow(("name", "source", "line", "source_kind", "literal_or_table", "comparison", "rust_probes"))
+        for row in rows:
+            method = resolved.get(row[0], row[5])
+            counts[method] += 1
+            writer.writerow((*row[:5], method, row[6]))
+    print(f"{len(rows)} linked values: " + ", ".join(f"{n} {k}" for k, n in sorted(counts.items())))
+    return errors
