@@ -31,7 +31,10 @@ with tempfile.TemporaryDirectory() as tmp:
         elif result.returncode != 1 or expected not in result.stderr.splitlines():
             raise SystemExit(f"expected {expected!r}, got {result.returncode}: {result.stderr}")
 
-    umbrella.write_text(comment + "public meta import all Layered.Fresh\n")
+    umbrella.write_text(comment + "module\npublic meta import all Layered.Fresh\n")
+    (lib / "Layered/Fresh.lean").write_text("-- module\n/- module -/\n")
+    verify("module imports a non-module: Layered -> Layered.Fresh")
+    (lib / "Layered/Fresh.lean").write_text(comment + "module\n")
     verify(None)
     output = repo / "lib/lean"
     output.mkdir(parents=True)

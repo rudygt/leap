@@ -1,9 +1,13 @@
-import LeapRefinement.EndStatement.ModuleGraph
-import LeapRefinement.EndStatement.ModuleBodies
+module
+
+public import LeapRefinement.EndStatement.ModuleGraph
+public import LeapRefinement.EndStatement.ModuleBodies
 
 /-! # Public artifact calls in the extracted kernel image -/
 
 set_option autoImplicit false
+
+@[expose] public section
 
 open Kernel Aeneas.Std Leap.Host
 

@@ -20,9 +20,12 @@ def git(*args, data=None):
     return subprocess.check_output(["git", *args], input=data)
 
 
-def imports(source):
+def header(source):
     """Read the import header, skipping line comments and nested block comments."""
     pos = 0
+    first_word = True
+    module_mode = False
+    imports = set()
     pending = False
     while pos < len(source):
         if source.startswith("/-", pos):
@@ -43,9 +46,12 @@ def imports(source):
         if not word:
             break
         pos = word.end()
+        if first_word:
+            module_mode = word[0] == "module"
+            first_word = False
         if pending:
             if word[0] != "all":
-                yield word[0].replace("«", "").replace("»", "")
+                imports.add(word[0].replace("«", "").replace("»", ""))
                 pending = False
         elif word[0] == "import":
             pending = True
@@ -53,6 +59,7 @@ def imports(source):
             break
     if pending:
         raise ValueError("incomplete import in module header")
+    return module_mode, imports
 
 
 def project(revision):
@@ -83,11 +90,14 @@ def project(revision):
     # One Git process reads every source blob, including modules outside the closure.
     blobs = io.BytesIO(git("cat-file", "--batch", data="".join(h + "\n" for h in modules.values()).encode()))
     edges = {}
+    module_mode = set()
     for name in modules:
         oid, kind, size = blobs.readline().split()
         if oid.decode() != modules[name] or kind != b"blob":
             raise ValueError(f"cannot read Git blob for {name}")
-        edges[name] = set(imports(blobs.read(int(size)).decode()))
+        modular, edges[name] = header(blobs.read(int(size)).decode())
+        if modular:
+            module_mode.add(name)
         if blobs.read(1) != b"\n":
             raise ValueError(f"incomplete Git blob for {name}")
     roots = lake["defaultTargets"]
@@ -100,7 +110,9 @@ def project(revision):
         if name not in seen:
             seen.add(name)
             todo.extend(dep for dep in edges[name] if dep in edges and dep not in seen)
-    return edges.keys(), seen
+    plain = edges.keys() - module_mode
+    invalid = {f"{name} -> {dep}" for name in module_mode for dep in edges[name] & plain}
+    return edges.keys(), seen, invalid
 
 
 def exclusions(revision):
@@ -116,10 +128,11 @@ def exclusions(revision):
 
 
 def check(revision, oleans):
-    modules, reached = project(revision)
+    modules, reached, invalid = project(revision)
     excluded = exclusions(revision)
     missing = modules - reached
     errors = {
+        "module imports a non-module": invalid,
         "unreached without exclusion": missing - excluded,
         "exclusion now reached": excluded & reached,
         "excluded module absent from tree": excluded - modules,
