@@ -29,10 +29,18 @@ theorem neverStatic : limits.NEVER = ok (.processStatic .neverCancel) := rfl
 
 theorem checkpoint_ne_caller (id : Nat) : parse.transaction.CHECKPOINTS ≠ ok (.caller id) := by
   intro h
-  cases h
+  cases Result.ok_injective h
 
 theorem never_ne_caller (id : Nat) : limits.NEVER ≠ ok (.caller id) := by
   intro h
-  cases h
+  cases Result.ok_injective h
+
+-- Each named symbol must inhabit the element and storage indices of its Rust static.
+example : True := by
+  fail_if_success have _ : core.sync.atomic.Atomic Bool (core.sync.atomic.private.Align1 U8) :=
+    .processStatic .checkpoints
+  fail_if_success have _ : core.sync.atomic.Atomic U64 (core.sync.atomic.private.Align8 U64) :=
+    .processStatic .neverCancel
+  trivial
 
 end LoaderHostRows
