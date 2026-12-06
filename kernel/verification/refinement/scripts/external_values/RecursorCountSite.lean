@@ -18,23 +18,20 @@ the stamped Rust `1d988be105`.
 * Restored nested recursors (`check_computation_rules(input, &restored)`, :2954). `restore_recursor` (:2779) copies
   the four counts of the auxiliary block's generated recursor (:2790–2794 into :2832ff), so they are the lengths above.
 
-Each count is therefore the length of a Rust vector whose elements take at least four bytes (`Expr = u32`,
-term.rs:7; `Ind` is larger). A Rust allocation spans at most `isize::MAX` bytes (`Layout::array`), so each count is at
-most `isize::MAX / 4`. That is the premise `PhysicalLength`, stated here because the Lean `Vec` model bounds a length
-only by `usize::MAX`. Under it both sums are exact.
-
-`PhysicalLength` is not discharged here. The linked models agree with the kernel whether or not a sum wraps, so no
-model relation rests on it; it concerns whether the kernel itself wraps at this site. A proof that uses it (of
-`recursor_rules_preserve_types` or of the computation-rule frame) takes it as a premise backed by a
-`host-refinement.md` row on Rust allocation sizes.
+`PhysicalLength n` (`n.val ≤ (2 ^ 63 - 1) / 4`) is the premise of `counts_exact`. The proof line derives it for
+generated recursors in `Layered.Check.RecursorCounts`: every recursor `generate_inner_ok` returns satisfies
+`CountsBelow` (each count at most `2 ^ 32`, since the counts are lengths of runs of strictly increasing `U32` local
+handles, or index counts the run checked against such runs), and `CountsBelow.physical` states the four
+`n.val ≤ (2 ^ 63 - 1) / 4` facts. That statement matches `PhysicalLength` by its text; no module imports both. For
+restored nested recursors, `restore_recursors_counts` gives `CountsBelow` given `CountsBelow` of the generated
+recursors of the auxiliary run, which `generate_inner_ok` provides once its premises are available for that run.
 -/
 
 open Aeneas Aeneas.Std Result Kernel
 
 namespace RecursorCountSite
 
-/-- The length of a Rust vector of elements of at least four bytes, on the pinned 64-bit target: at most
-`isize::MAX / 4`. -/
+/-- A count of at most `isize::MAX / 4` on the pinned 64-bit target. -/
 def PhysicalLength (n : Usize) : Prop := n.val ≤ (2 ^ 63 - 1) / 4
 
 /-- The site's additions, as the generated body performs them, give the natural sums. -/
