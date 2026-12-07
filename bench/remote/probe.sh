@@ -5,9 +5,9 @@
 # validate-part.sh PART (a file build restricted to the MODULEs given, the fixture suite to the tests given). OUT gets the parts' results in validate.sh's
 # layout (passes.py reads them) and build.log, and OUT/lost-parts.txt the parts whose run lost its connection or timed
 # out (their items are unknown, not failing); exits 3 when SHA does not build, 4 when the pinned generation of the
-# shared data has another export format than SHA's exporter writes (lib.sh's shared_format_check; nothing runs). The term part runs on a snapshot built
-# by SHA's elaborator (build-meta) when the shared one has other data types; another part that stops on the shared
-# snapshots' other data types (info.rs's schema assertion) observed nothing, and is listed in lost-parts.txt.
+# shared data has another export format than SHA's exporter writes (lib.sh's shared_format_check; nothing runs). A part
+# that stops on the shared snapshots' other data types (info.rs's schema assertion) observed nothing, and is listed in
+# lost-parts.txt.
 set -euo pipefail
 source "$(dirname "$(readlink -f "$0")")/lib.sh"
 repo=$(cd "$REMOTE_DIR/../.." && pwd)
@@ -41,14 +41,10 @@ fi
 # A bisection's probes run several at once, on the workers' VMs, ahead of waiting jobs (a regression on main): the
 # validation VMs are mostly the next validation's. Each position in a round (PROBE_SLOT) has a lease key of its own,
 # whose home VM keeps the probes' builds, caches and kernel bases warm from round to round.
-# A probe of the term part reads the term-elab corpus and the Mathlib snapshot, which the large worker VM does not carry
-# (R/shared-roots): it takes a worker-xl VM.
-role=worker
-for spec in "$@"; do [ "${spec%%:*}" != term ] || role=worker-xl; done
-REMOTE_PRIORITY=1 lease_up "$role" "probe-${PROBE_SLOT:?}" >> "$out/vm.log" 2>&1
+REMOTE_PRIORITY=1 lease_up worker "probe-${PROBE_SLOT:?}" >> "$out/vm.log" 2>&1
 id=$LEASED
 trap 'vm_release "$id"; shared_unpin' EXIT
-tree=/home/agent/validate/probe vout=/home/agent/validate/probe-out snaps=/home/agent/validate/probe-snap
+tree=/home/agent/validate/probe vout=/home/agent/validate/probe-out
 partsh=/home/agent/validate/validate-part.sh
 vm_tree "$id" "$repo" "$sha" "$tree" /home/agent/.cache/cargo-target/probe
 sync_shared "$id" "$SHARED_PINNED" >> "$out/vm.log" 2>&1
@@ -141,30 +137,19 @@ for spec in "$@"; do
   fi
   # ssh joins the remote command's words with spaces, so the modules travel comma-separated.
   rc=0
-  run_on 2700 "$tree" "$vout" "$part" "${modules:-,}" "$partsh" "$snaps" "$(part_lanes "$part")" <<'EOF' > "$out/part-$part.log" 2>&1 || rc=$?
+  run_on 2700 "$tree" "$vout" "$part" "${modules:-,}" "$partsh" "$(part_lanes "$part")" <<'EOF' > "$out/part-$part.log" 2>&1 || rc=$?
 set -uo pipefail
 [ ! -e /home/agent/.remote-env ] || . /home/agent/.remote-env
-tree=$1 out=$2 part=$3 modules=$4 partsh=$5 snaps=$6
+tree=$1 out=$2 part=$3 modules=$4 partsh=$5
 # The part's lanes, as validation runs it (lib.sh's part_lanes).
-export LEAP_BUILD_LANES=$7
+export LEAP_BUILD_LANES=$6
 if ! "$partsh" "$tree" "$out" "$part" ${modules//,/ }; then
   case $part in
     perf-*) rm -rf "$out/performance/files/${part#perf-}" ;;
     full-pss-*) rm -rf "$out/files/${part#full-pss-}" ;;
   esac
 fi
-if [ "$part" = term ] && grep -q 'rebuild it with build-meta' "$out/term.log"; then
-  snap=$snaps/$(md5sum < "$tree/elab/target/release/leap-elab" | cut -c1-16)
-  if [ ! -d "$snap" ]; then
-    rm -rf "$snaps"; mkdir -p "$snaps"
-    cp -a /home/agent/code/leap-scratch/snap/mathlib "$snap.tmp"
-    "$tree/elab/target/release/leap-elab" build-meta /home/agent/code/leap-scratch/term-elab/meta "$snap.tmp"
-    mv "$snap.tmp" "$snap"
-  fi
-  rm -rf "$out/term"
-  ENV=$snap "$partsh" "$tree" "$out" term
-fi
-[ "$part" = term ] || ! grep -rqs 'written by an elaborator with other data types' "$out/$part.log" "$out/$part" || exit 125
+! grep -rqs 'written by an elaborator with other data types' "$out/$part.log" "$out/$part" || exit 125
 EOF
   case $rc in 124 | 125 | 255) echo "$part" >> "$out/lost-parts.txt" ;; esac
 done
@@ -177,7 +162,7 @@ if [ -n "$performance_base" ] && [ "$performance_base" = "$sha" ]; then
   done
 fi
 native_objects_put "$id" /home/agent/validate/.native-marker-probe
-vm_rsync "$id" -am --include='*/' --include='*.log' --include='gate.jsonl' --include='elab.jsonl' --include='corpus.jsonl' \
+vm_rsync "$id" -am --include='*/' --include='*.log' \
   --include='/performance/files/*/status.jsonl' --include='/performance/files/*/memory*.json*' --include='/performance/files/*/trace.jsonl' \
   --include='/reference/performance/files/*/status.jsonl' --include='/reference/performance/files/*/memory*.json*' --include='/reference/performance/files/*/trace.jsonl' \
   --include='/reference/files/*/status.jsonl' --include='/reference/files/*/memory*.json*' --include='/reference/files/*/trace.jsonl' --include='/files/*/status.jsonl' --include='/files/*/memory.json' --include='/files/*/memory-samples.jsonl' --include='/files/*/trace.jsonl' --include='/rc-check/*/status.jsonl' --include='/rc-check/*/memory*.json*' --include='/rc-check/*.report' --include='/rc-check-interp/*/status.jsonl' --include='/rc-check-interp/*/memory*.json*' --include='/rc-check-interp/*.report' --include='/heap-check/*/status.jsonl' --include='/heap-check/*/memory*.json*' --include='/heap-check/*.report' --include='/interp/*.report' --include='/leap-build/log' --include='/leap-build/smoke.report' --include='/fixtures/results.jsonl' --include='/fixtures/tests.txt' --include='/fixtures/*.report' --include='/selfhost/report' --include='/selfhost/tests/ours-0.jsonl' --include='/selfhost/core/summary.json' --include='/selfhost/core/build/status.jsonl' --exclude='*' "$id:$vout/" "$out/"

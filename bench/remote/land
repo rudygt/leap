@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# REMOTE_VM=VM land: land this checkout's HEAD on origin/main, building and testing on VM, the caller's own Boat VM.
-# Merges origin/main into it, runs the CI on the merge (bench/gate/gate.sh, on the gate VMs: the Mathlib shards, Lean
+# REMOTE_VM=VM land BRANCH: land branch BRANCH, pushed to origin (with or without `origin/`), on origin/main, building and
+# testing on VM, the caller's own Boat VM, with no checkout of it on the host: the merge of origin/main into it is made in
+# the shared checkout's repository (~/code/leap) without a working tree (git merge-tree), and every step that builds or
+# reads its tree runs on a VM at that commit (remote-run's REMOTE_COMMIT: the compile check on VM, the CI on the gate
+# VMs). Runs the CI on the merge (bench/gate/gate.sh, on the gate VMs: the Mathlib shards, Lean
 # core slice and Lean tests chosen from the failure history, nothing of which may fail; a change of the module exports'
-# or artifacts' format runs the compatibility guard, guards.sh, instead), and pushes HEAD to main. What
+# or artifacts' format runs the compatibility guard, guards.sh, instead), and pushes the merge to main. What
 # needs building once per main head (the full suites: all of Mathlib and Lean core, every Lean test, the elaborator's
 # unit tests) comes from the central lanes, the nightly and validation of each main head, not from a landing: validation runs the fixture suite
 # (elab/tests/checkpoints.rs) and the unit tests on each validated head. If main moves, merges again and repeats the
@@ -11,15 +14,15 @@
 # measures each batch of landings, and its bisector names the commit behind a regression.
 # Main never expects shared data that no published generation has, and a landing never holds the shared data's write
 # lock (shared-write's) while it waits for a VM: what its candidate reads that main's generation does not have is made
-# first, without the lock, in ~/code/leap-scratch/land-stage/CHECKOUT (the complete artifact toolchain set its LeapMeta
+# first, without the lock, in ~/code/leap-scratch/land-stage/BRANCH (the complete artifact toolchain set its LeapMeta
 # reads, deps/leap/DIR by leapmeta-key.py, refreshed from main's by leap-refresh.sh; for a change of the module
-# exports' format the re-exported modules, metadata and snapshots, export-snapshots.sh stage, and the Lean tests'
-# exports; for a change of the snapshot's data types the four snapshots rebuilt, snap-rebuild.sh), then put in the
+# exports' format the re-exported modules, metadata and CompPoly's snapshot, export-snapshots.sh stage, and the Lean tests'
+# exports; for a change of the snapshot's data types the shared snapshot rebuilt, snap-rebuild.sh), then put in the
 # working copy under the lock: the toolchain set, keyed beside main's, is published at once, before the push, the rest
 # right after the push. A landing that changes the artifact format needs its toolchain set made by the artifacts worker
 # first. When it changes the module artifacts' format (artifact-format.py), it makes the projects' dependency sets with
 # the candidate over its toolchain set before the guard (deps-sets.sh, hours), which the guard's builds read, and
-# publishes them with the rest. Needs a clean checkout: the guard sees what the checkout has, the push only what is committed. Each merge is
+# publishes them with the rest. Each merge is
 # checked for silent reverts (reverts.py): a file the push would set back to an earlier version of main, undoing main's
 # changes to it since, stops the landing unless a `Reverts: COMMIT` trailer names each commit it undoes; for the unsafe
 # ratchet (bench/gate/unsafe-budget.py): a Rust file above its budget stops it; and for the heartbeat ratchet
@@ -29,150 +32,109 @@
 # The whole script is one compound command, which bash reads in full before running it: an update of this file
 # (a pull, a merge) then cannot change what a running copy executes next.
 # It runs on the caller's own VM (REMOTE_VM, remote-run's), and refuses to run without one.
-# `land [BRANCH]` (or `land submit [BRANCH]`): with BRANCH (a branch pushed to origin, with or without `origin/`),
-# fetches origin in ~/code/leap, checks refs/remotes/origin/BRANCH out in a locked temporary worktree
-# ~/code/leap-wt/land-<branch> (stable path per branch for host check-target reuse, removed on exit), and lands it
-# without needing a host checkout of the branch.
-# `land submit` lands as a job the host owns (remote-job): it prints the job's ID and returns, and the landing's end (on
-# main, or refused and why) comes as an event to the submitting agent's thread; `land status|logs|wait|cancel ID` as
-# remote-run's.
+# `land submit BRANCH` lands as a job the host owns (remote-job): it prints the job's ID and returns, and the landing's
+# end (on main, or refused and why) comes as an event to the submitting agent's thread; `land status|logs|wait|cancel ID`
+# as remote-run's.
 {
 set -euo pipefail
 # A caller's temporary directory may be gone or not ours (an agent harness's, removed on its restart): /tmp then.
 [ -d "${TMPDIR:-/tmp}" ] && [ -w "${TMPDIR:-/tmp}" ] || export TMPDIR=/tmp
+# `land warm` resumes the stopped gate VMs in the background and returns at once, so that a landing submitted within
+# the next 30 minutes (stop_idle's gate window) finds them up: a worker runs it when it starts its last test before
+# landing. Within 20 minutes of another warm it does nothing.
+if [ "${1:-}" = warm ]; then
+  . "$(dirname "$(readlink -f "$0")")/lib.sh"
+  if [ -n "$(find "$R/gate-warm" -mmin -20 2> /dev/null)" ]; then echo "land warm: gate VMs warmed in the last 20 minutes"; exit 0; fi
+  touch "$R/gate-warm"
+  for id in $(awk '$2 == "gate" {print $1}' "$R/pool.tsv"); do
+    [ -e "$R/stopped/$id" ] || continue
+    echo "land warm: resuming $id"
+    (vm_resume "$id" > /dev/null 2>&1 &)
+  done
+  exit 0
+fi
 case ${1:-} in submit|status|logs|wait|cancel) exec "$(dirname "$(readlink -f "$0")")/remote-job" "${1/#submit/submit-land}" "${@:2}" ;; esac
 [ -n "${REMOTE_VM:-}" ] ||
-  { echo "land runs on your own VM: REMOTE_VM=<your VM> bench/remote/land (VM list in WORKER-RULES.md, 'Your VM')" >&2; exit 2; }
-[ $# -le 1 ] || { echo "usage: REMOTE_VM=VM land [BRANCH] | land submit [BRANCH] | land status|logs|wait|cancel ID" >&2; exit 2; }
+  { echo "land runs on your own VM: REMOTE_VM=<your VM> bench/remote/land (~/code/leap-scratch/remote/vms.tsv lists it)" >&2; exit 2; }
+[ $# = 1 ] || { echo "usage: REMOTE_VM=VM land BRANCH | land submit BRANCH | land status|logs|wait|cancel ID (BRANCH pushed to origin)" >&2; exit 2; }
 remote=$(dirname "$(readlink -f "$0")")
 s=$HOME/code/leap-scratch
-ref=${1:-}
-ref_branch=
-land_wt=
-cleanup_wt() {
-  if [ -n "${land_wt:-}" ]; then
-    cd "$HOME" 2> /dev/null || true
-    git -C "$HOME/code/leap" worktree remove --force "$land_wt" 2> /dev/null || rm -rf "$land_wt" || true
-    git -C "$HOME/code/leap" worktree prune 2> /dev/null || true
-  fi
-}
-if [ -n "$ref" ]; then
-  main_repo=$HOME/code/leap
-  git -C "$main_repo" fetch -q origin
-  # Only origin/main's land lands: an older copy (a checkout that predates a change to it) would skip what main's
-  # checks. The gate scripts it runs come from the merged candidate, which has main's.
-  git -C "$main_repo" show origin/main:bench/remote/land | cmp -s - "$(readlink -f "$0")" ||
-    { echo "land: $(readlink -f "$0") is not origin/main's bench/remote/land; run ~/code/leap/bench/remote/land (git -C ~/code/leap merge --ff-only origin/main first if it lags)" >&2; exit 2; }
-  ref_name=${ref#origin/}
-  if ref_commit=$(git -C "$main_repo" rev-parse --verify -q "refs/remotes/origin/$ref_name^{commit}"); then
-    ref_branch=$ref_name
-  else
-    echo "land: unknown origin branch '$ref_name' (push a branch to origin first)" >&2
-    exit 2
-  fi
-  safe_branch=$(printf '%s' "$ref_branch" | tr -c 'A-Za-z0-9._-' '_')
-  mkdir -p "$HOME/code/leap-wt"
-  exec 8>> "$HOME/code/leap-wt/.land-${safe_branch}.lock"
-  flock -n 8 || { echo "land: another landing for '$ref_branch' is already running" >&2; exit 1; }
-  land_wt="$HOME/code/leap-wt/land-${safe_branch}"
-  trap cleanup_wt EXIT
-  if [ -e "$land_wt" ]; then
-    git -C "$main_repo" worktree remove --force "$land_wt" 2> /dev/null || rm -rf "$land_wt"
-  fi
-  git -C "$main_repo" worktree prune
-  git -C "$main_repo" worktree add -q --detach "$land_wt" "$ref_commit"
-  cd "$land_wt"
-else
-  cd "$(git rev-parse --show-toplevel)"
-  dirty=$(git status --porcelain)
-  [ -z "$dirty" ] || { echo "land: commit or remove these first:"; echo "$dirty"; exit 1; } >&2
-  # Only origin/main's land lands: an older copy (a checkout that predates a change to it) would skip what main's
-  # checks. The gate scripts it runs come from the merged candidate, which has main's.
-  git fetch -q origin
-  git show origin/main:bench/remote/land | cmp -s - "$(readlink -f "$0")" ||
-    { echo "land: $(readlink -f "$0") is not origin/main's bench/remote/land; run ~/code/leap/bench/remote/land (git -C ~/code/leap merge --ff-only origin/main first if it lags)" >&2; exit 2; }
-fi
+# Every git step runs in the shared checkout's repository, whose objects the merges and the push use; its working tree
+# is main's (watch-main.sh's) and land never touches it.
+cd "$HOME/code/leap"
+git fetch -q origin
+# Only origin/main's land lands: an older copy would skip what main's checks.
+git show origin/main:bench/remote/land | cmp -s - "$(readlink -f "$0")" ||
+  { echo "land: $(readlink -f "$0") is not origin/main's bench/remote/land; run ~/code/leap/bench/remote/land" >&2; exit 2; }
+branch=${1#origin/}
+candidate=$(git rev-parse --verify -q "refs/remotes/origin/$branch^{commit}") ||
+  { echo "land: origin has no branch $branch: push it from your VM first (git push origin $branch)" >&2; exit 2; }
+# One landing of a branch at a time, named as files can be.
+name=$(printf '%s' "$branch" | tr -c 'A-Za-z0-9._-' '_')
+mkdir -p "$s/remote/land-branches"
+exec 8>> "$s/remote/land-branches/$name.lock"
+flock -n 8 || { echo "land: another landing of $branch runs" >&2; exit 1; }
+# head: the commit land pushes, its merges and budget commit on top of the candidate.
+head=$candidate
 # What frees a worker's VM for a landing (WORKER-RULES.md, 'Your VM').
 free_disk="on $REMOTE_VM only (your own VM), delete leftovers: ~/.cache/leap/{projects,startup,guard-target,term-index}, /tmp/leap-* and /tmp/land-base.*, and the builds of your own checkouts you no longer use; never the rest of ~/code/leap-scratch (the shared data, which jobs read) and nothing on a pool VM; if that is not enough, ask infra"
 sources='\.(rs|lean)$|(^|/)(Cargo\.(toml|lock)|build\.rs|lakefile\.(lean|toml)|lake-manifest\.json|lean-toolchain)$'
 # Documentation: what no build, test or script reads.
 docs='\.md$|^(ideas|discussion|refs)/'
-# own_head: the checkout's HEAD is the one land's own steps made (own): a commit made in the checkout while land runs
-# stops it, since land would push it unchecked.
-own=
-own_head() {
-  [ -z "$own" ] || [ "$(git rev-parse HEAD)" = "$own" ] ||
-    { echo "land: HEAD moved to $(git rev-parse --short HEAD) while land ran (a commit made in this checkout meanwhile); not pushing: run land again" >&2; exit 1; }
-}
-# merge: merge origin/main into HEAD. A merge that fails leaves the checkout as it was: one that stopped on conflicts
-# is aborted, and tracked files changed since land began (land's checkout is clean then) stop it before merging.
+# merge: merge origin/main into head, without a working tree (git merge-tree): a merge commit, or head as it is when it
+# has main already. A conflict stops the landing.
 merge() {
-  local dirty
-  own_head
+  local tree
   git fetch -q origin
   checked=$(git rev-parse origin/main)
-  dirty=$(git status --porcelain --untracked-files=no)
-  [ -z "$dirty" ] || { echo "land: these tracked files changed while land ran; check them, restore or commit them, and run land again:" >&2; echo "$dirty" >&2; exit 1; }
-  git merge -q --no-edit "$checked" || {
-    git merge --abort 2> /dev/null || true
-    echo "land: merging origin/main conflicts; the merge was aborted: merge origin/main yourself, resolve, commit and run land again" >&2
-    exit 1
-  }
-  python3 -B "$remote/reverts.py" "$checked" HEAD || exit 1
+  if ! git merge-base --is-ancestor "$checked" "$head"; then
+    tree=$(git merge-tree --write-tree --no-messages "$head" "$checked") || {
+      echo "land: merging origin/main into $branch conflicts: merge origin/main on your VM, resolve, commit, push and run land again" >&2
+      exit 1
+    }
+    head=$(git commit-tree "$tree" -p "$head" -p "$checked" -m "Merge commit '$checked' into $branch")
+  fi
+  python3 -B "$remote/reverts.py" "$checked" "$head" || exit 1
   # Generated call stubs (calls.rs) that a text merge of two sides' calls left pointing at other rows compile, and
   # fail at run time.
-  python3 -B "$remote/../gate/calls-check.py" "$PWD" >&2 ||
-    { echo "land: after the merge, calls.rs does not match calls.list (above): regenerate it on your VM, commit and run land again" >&2; exit 1; }
+  python3 -B "$remote/../gate/calls-check.py" "$head" >&2 ||
+    { echo "land: after the merge, calls.rs does not match calls.list (above): regenerate it on your VM, commit, push and run land again" >&2; exit 1; }
   # The heartbeat ratchet: every place leap charges, counts, sets or reads heartbeats is in bench/gate/heartbeats.tsv,
   # whose changes carry a reason naming ideas/heartbeats.md and go through the orchestrator.
-  python3 -B "$remote/../gate/heartbeat-check.py" check "$checked" >&2 ||
+  python3 -B "$remote/../gate/heartbeat-check.py" check "$checked" "$head" >&2 ||
     { echo "land: the heartbeat sites changed (above): heartbeat differences are fixed by the proper metric, never by tuning a charge for a case; ask the orchestrator" >&2; exit 1; }
   # The unsafe ratchet: no Rust file of the elaborator's crates has more `unsafe` sites or raw-object idioms than main's
   # budget table gives it (a new file 0). A landing that lowers a count lowers its budget at the push (lower_budget).
   local over
-  over=$(python3 -B "$remote/../gate/unsafe-budget.py" check "$checked") || {
+  over=$(python3 -B "$remote/../gate/unsafe-budget.py" check "$checked" "$head") || {
     echo "land: these files have more Rust \`unsafe\` sites or raw-object idioms (inc(, dec(, as O, .raw(), from_raw(, ctor_get() than their budget in bench/gate/unsafe-budget.tsv, which only the orchestrator raises: use the typed layer (Obj, Ref, views, prim!) instead, or ask the orchestrator for an exception:" >&2
     echo "$over" >&2
     exit 1
   }
-  # A malformed Stock-Cost trailer would credit nothing and say so only in validation's log.
-  local bad
-  bad=$(cd "$remote/.." && python3 -B -c 'import sys
-from performance import stock_cost_trailers
-for c, line, fields in stock_cost_trailers(*sys.argv[1:]):
-    if fields is None:
-        print(f"  {c[:12]}: {line}")' "$PWD" "$checked" HEAD)
-  [ -z "$bad" ] || { echo "land: these Stock-Cost trailers are malformed (Stock-Cost: PROJECT MODULE METRIC MAX_EXTRA REASON, METRIC one of performance.py's MODULE_METRICS); reword the commits while unpushed:"; echo "$bad"; exit 1; } >&2
-  own=$(git rev-parse HEAD)
 }
 # lower_budget: the budgets of the files whose counts this landing lowered below main's, lowered in a commit of its own,
 # made just before each push under land.lock: made at an earlier merge, two landings lowering one file would conflict on
 # the table at their next merge.
 lower_budget() {
-  own_head
-  python3 -B "$remote/../gate/unsafe-budget.py" lower "$checked"
-  git diff --quiet -- bench/gate/unsafe-budget.tsv || git commit -q -m "unsafe budget: lowered to this landing's counts" -- bench/gate/unsafe-budget.tsv
-  own=$(git rev-parse HEAD)
-}
-# apart: the candidates the CI passed this one apart from (the merge queue's OUT/apart.txt: a batch with them failed,
-# and the halves passed); once one of them is on main, the combination main would get is the one that failed, and land
-# stops so that its next run gates them together.
-cidir=
-apart() {
-  local c
-  [ -n "$cidir" ] && [ -s "$cidir/apart.txt" ] || return 0
-  for c in $(cat "$cidir/apart.txt"); do
-    if git merge-base --is-ancestor "$c" origin/main 2> /dev/null; then
-      echo "land: the CI passed this candidate only apart from ${c:0:12}, with which its batch failed ($cidir); that one is on main now: run land again to gate them together" >&2
-      exit 1
-    fi
-  done
+  local table index blob
+  table=$(mktemp)
+  python3 -B "$remote/../gate/unsafe-budget.py" lower "$checked" "$head" > "$table"
+  if ! git show "$head:bench/gate/unsafe-budget.tsv" 2> /dev/null | cmp -s - "$table"; then
+    index=$(mktemp)
+    GIT_INDEX_FILE=$index git read-tree "$head"
+    blob=$(git hash-object -w "$table")
+    GIT_INDEX_FILE=$index git update-index --cacheinfo "100644,$blob,bench/gate/unsafe-budget.tsv"
+    head=$(git commit-tree "$(GIT_INDEX_FILE=$index git write-tree)" -p "$head" -m "unsafe budget: lowered to this landing's counts")
+    rm -f "$index"
+  fi
+  rm -f "$table"
 }
 # check: the merged tree compiles, every target (cargo check --all-targets, the tests included) and lean-meta's lake
-# build (remote-run's REMOTE_BUILD=check, on a host slot); a failure stops the landing.
+# build (remote-run's REMOTE_BUILD=check of the commit, on the caller's VM); a failure stops the landing.
 check() {
-  echo "land: checking that $(git rev-parse --short HEAD) compiles, its tests included" >&2
-  REMOTE_BUILD=check "$remote/remote-run" true || { echo "land: the merged tree does not compile (above); fix it and run land again" >&2; exit 1; }
+  echo "land: checking that ${head:0:10} compiles, its tests included" >&2
+  REMOTE_COMMIT=$head REMOTE_BUILD=check "$remote/remote-run" true ||
+    { echo "land: the merged tree does not compile (above); fix it, push and run land again" >&2; exit 1; }
 }
 # guard: the CI on the merged candidate (bench/gate/gate.sh, on the gate VMs), none for one that changes only documentation
 # (docs): it lands only when nothing in the CI's scope fails. A main that moves after it passed merges again without it,
@@ -181,23 +143,21 @@ check() {
 # the CI reads the published stock exports and dependency sets, which it would not read, and the guard builds on the
 # candidate's own (the staged sets, $deps, and its exports).
 guard() {
-  local dir=$s/gates/$(basename "$PWD")-$(date +%m%d-%H%M%S) head
-  head=$(git rev-parse HEAD)
+  local dir=$s/gates/$name-$(date +%m%d-%H%M%S)
   # A landing that changes only documentation (docs) runs no CI: nothing the CI builds or runs reads it.
-  if ! git diff --name-only "$checked" HEAD | grep -qvE "$docs"; then
-    echo "land: $(git rev-parse --short HEAD) changes only documentation; no CI" >&2
+  if ! git diff --name-only "$checked" "$head" | grep -qvE "$docs"; then
+    echo "land: ${head:0:10} changes only documentation; no CI" >&2
     return
   fi
   if [ "$deps" != "$HOME/code/leap-scratch/deps" ] ||
       [ "$(python3 -B "$remote/export-format.py" rev "$head")" != "$(python3 -B "$remote/export-format.py" rev "$checked")" ]; then
-    "$PWD/bench/file-build/guards.sh" "$checked" "$deps" ||
+    REMOTE_COMMIT=$head "$HOME/code/leap/bench/file-build/guards.sh" "$checked" "$deps" ||
       { echo "land: the compatibility guard failed (above)" >&2; exit 1; }
     return
   fi
-  cidir=$dir
-  echo "land: the CI on $(git rev-parse --short HEAD) through the merge queue, into $dir (its progress below)" >&2
-  "$PWD/bench/gate/gate.sh" "$head" "$dir" ||
-    { echo "land: the CI failed (above; its verdict in $dir/verdict.txt)" >&2; exit 1; }
+  echo "land: the CI on ${head:0:10} through the merge queue, into $dir (its progress below)" >&2
+  "$HOME/code/leap/bench/gate/gate.sh" "$head" "$dir" ||
+    { echo "land: the CI failed (above; its verdict in $dir/verdict.txt): run its failing items on your VM with the commands it ends with, then land again" >&2; exit 1; }
 }
 # sets SHA: the dependency sets made with SHA's elaborator (deps-sets.sh) into $staged, on the pool (the mathlib parts
 # need its xlarge VMs and the deps VM, not the caller's), resuming an earlier run for a revision of the same format.
@@ -213,30 +173,30 @@ sets() {
 # at once when it is not in the shared data. It is keyed beside main's, so it breaks no reader; the guard's builds and
 # the push need it.
 leap_set() {
-  local head leap main dir
-  head=$1 dir=$s/land-stage/$(basename "$PWD")-leap
-  leap=$(python3 -B "$remote/leapmeta-key.py" dir "$head")
+  local leap main
+  local rev=$1 dir=$s/land-stage/$name-leap
+  leap=$(python3 -B "$remote/leapmeta-key.py" dir "$rev")
   main=$(python3 -B "$remote/leapmeta-key.py" dir "$checked")
-  [[ $leap =~ ^[0-9a-f]{64}$ && $main =~ ^[0-9a-f]{64}$ ]] || { echo "land: no artifact toolchain set name for ${head:0:12} or main" >&2; exit 1; }
+  [[ $leap =~ ^[0-9a-f]{64}$ && $main =~ ^[0-9a-f]{64}$ ]] || { echo "land: no artifact toolchain set name for ${rev:0:12} or main" >&2; exit 1; }
   if [ ! -s "$s/deps/leap/$leap/format" ]; then
     local from=$s/deps/leap/$main format f
     if [ -n "$changed" ]; then
-      format=$(python3 -B "$remote/artifact-format.py" key "$head")
+      format=$(python3 -B "$remote/artifact-format.py" key "$rev")
       from=
       for f in $(ls -t "$s"/deps/leap/*/format); do
         [[ $(cat "$f") != "$format"* ]] || { from=$(dirname "$f"); break; }
       done
       [ -n "$from" ] ||
-        { echo "land: ${head:0:12} changes the module artifacts' format, and no set of its format is published to refresh deps/leap/$leap from: have the artifacts worker make and publish the format's first set, then run land again" >&2; exit 1; }
+        { echo "land: ${rev:0:12} changes the module artifacts' format, and no set of its format is published to refresh deps/leap/$leap from: have the artifacts worker make and publish the format's first set, then run land again" >&2; exit 1; }
     fi
     [ -s "$from/format" ] ||
-      { echo "land: main's artifact toolchain set deps/leap/$main is not in the shared data either, so there is nothing to refresh ${head:0:12}'s from: have it refreshed (bench/remote/leap-refresh.sh from the newest set) and run land again" >&2; exit 1; }
-    echo "land: ${head:0:12} reads another artifact toolchain set; refreshing deps/leap/$leap with it from ${from##*/}" >&2
+      { echo "land: main's artifact toolchain set deps/leap/$main is not in the shared data either, so there is nothing to refresh ${rev:0:12}'s from: have it refreshed (bench/remote/leap-refresh.sh from the newest set) and run land again" >&2; exit 1; }
+    echo "land: ${rev:0:12} reads another artifact toolchain set; refreshing deps/leap/$leap with it from ${from##*/}" >&2
     rm -rf "$dir"
     mkdir -p "$(dirname "$dir")"
     # On the caller's own VM, as land's other builds: a pool VM would make the landing wait for a lease. The job syncs
     # the pinned shared data there too, and its OUT (a claim) comes back to the host.
-    "$remote/remote-run" bench/remote/leap-refresh.sh "$dir" "$from" ||
+    REMOTE_COMMIT=$rev "$remote/remote-run" bench/remote/leap-refresh.sh "$dir" "$from" ||
       { echo "land: refreshing the artifact toolchain failed (above; $dir); run land again" >&2; exit 1; }
     "$remote/shared-write" "$remote/leap-publish.sh" "$dir/leapmeta/set" "$leap" ||
       { echo "land: publishing the artifact toolchain set failed (above); run land again" >&2; exit 1; }
@@ -245,11 +205,11 @@ leap_set() {
 }
 err=$(mktemp)
 # Each run of land is a line of ~/code/leap-scratch/remote/lands.jsonl when it ends (the dashboard's landing times): its
-# start and end (Unix seconds), exit status, candidate (HEAD when it began), branch, VM, the commit it put on main
+# start and end (Unix seconds), exit status, candidate (the branch's commit when it began), branch, VM, the commit it put on main
 # (empty unless it landed), the step it ended in (step: disk, merge, check, sets, toolchain, premerge, recheck, ci,
 # shared, push, remerge, done), each step's seconds (steps) and whether its CI passed (ci: passed, failed, or empty when
 # none ran).
-candidate=$(git rev-parse HEAD) branch=${ref_branch:-$(git rev-parse --abbrev-ref HEAD)} started=$(date +%s) landed= step=disk ci=
+started=$(date +%s) landed= step=disk ci=
 # enter STEP: the run enters STEP; each step's seconds (summed over repeats) go to lands.jsonl's steps.
 step_since=$started timings=()
 enter() { local now; now=$(date +%s); timings+=("$step=$((now - step_since))"); step=$1 step_since=$now; }
@@ -257,11 +217,11 @@ enter() { local now; now=$(date +%s); timings+=("$step=$((now - step_since))"); 
 # generation, which main reads, and lets go of the write lock, unless it pushed: then main reads the working copy's
 # data, which stays for the publication (its generation is prepared before the push; any regeneration publishes it too).
 regenerated= published= late= pushed=
-trap 'status=$?; rm -f "$err"; timings+=("$step=$(( $(date +%s) - step_since ))"); if [ -n "$regenerated" ] && [ -z "$published" ]; then if [ -n "$pushed" ]; then echo "land: main has the push, but its shared data generation is not published (above): publish it with (source bench/remote/lib.sh && shared_commit \"land $(git rev-parse --short HEAD)\")" >&2; else echo "land: putting the shared data back to its published generation" >&2; (source "$remote/lib.sh" && shared_restore && shared_discard); fi; fi
+trap 'status=$?; rm -f "$err"; timings+=("$step=$(( $(date +%s) - step_since ))"); if [ -n "$regenerated" ] && [ -z "$published" ]; then if [ -n "$pushed" ]; then echo "land: main has the push, but its shared data generation is not published (above): publish it with (source bench/remote/lib.sh && shared_commit \"land ${head:0:12}\")" >&2; else echo "land: putting the shared data back to its published generation" >&2; (source "$remote/lib.sh" && shared_restore && shared_discard); fi; fi
   jq -nc --argjson start "$started" --argjson end "$(date +%s)" --argjson status "$status" --arg candidate "$candidate" \
     --arg branch "$branch" --arg vm "$REMOTE_VM" --arg landed "$landed" --arg step "$step" --arg ci "$ci" --arg timings "${timings[*]}" \
     "{start: \$start, end: \$end, status: \$status, candidate: \$candidate, branch: \$branch, vm: \$vm, landed: \$landed, step: \$step, ci: \$ci, steps: (\$timings | split(\" \") | map(select(length > 0) | split(\"=\")) | reduce .[] as \$t ({}; .[\$t[0]] += (\$t[1] | tonumber)))}" \
-    >> "$HOME/code/leap-scratch/remote/lands.jsonl" || true; cleanup_wt' EXIT
+    >> "$HOME/code/leap-scratch/remote/lands.jsonl" || true' EXIT
 # A landing's builds take about 30 GB on the VM: one with less free fails partway, after an hour.
 # (lib.sh in a subshell: its functions would replace land's.)
 # A VM stopped while idle is resumed first (vm-wake's).
@@ -281,12 +241,12 @@ esac
 # with the candidate, and the candidate's artifact toolchain set (leap_set), which making those sets reads too: it comes
 # first.
 staged= changed= deps=$HOME/code/leap-scratch/deps
-! python3 -B "$remote/artifact-format.py" changed "$checked" "$(git rev-parse HEAD)" || changed=1
+! python3 -B "$remote/artifact-format.py" changed "$checked" "$head" || changed=1
 enter toolchain
-leap_set "$(git rev-parse HEAD)"
+leap_set "$head"
 if [ -n "$changed" ]; then
   enter sets
-  sets "$(git rev-parse HEAD)"
+  sets "$head"
   deps=$staged/deps
 fi
 # Main moved during the steps above: merge it again now, so that a conflict refuses before the CI rather than after it,
@@ -298,36 +258,34 @@ if [ "$checked" != "$first" ] && git diff --name-only "$first" "$checked" | grep
   enter recheck
   check
   enter toolchain
-  leap_set "$(git rev-parse HEAD)"
+  leap_set "$head"
 fi
 enter ci
 ci=failed
 guard
 ci=passed
 # The helpers below (export-format.py, snap-schema.py, artifact-format.py, leapmeta-key.py) resolve a revision in
-# their own repository, the shared checkout land runs from, not in this checkout: they get SHAs, never HEAD.
+# their own repository, the shared checkout land runs from: they get SHAs.
 # fingerprint REV: what of the shared data REV reads that a landing may change: the module exports' format, the
 # snapshot schema, the module artifacts' format and the complete artifact toolchain set (leapmeta-key.py dir).
 fingerprint() {
   printf '%s %s %s %s\n' "$(python3 -B "$remote/export-format.py" rev "$1")" "$(python3 -B "$remote/snap-schema.py" rev "$1")" \
     "$(python3 -B "$remote/artifact-format.py" key "$1")" "$(python3 -B "$remote/leapmeta-key.py" dir "$1")"
 }
-stage=$s/land-stage/$(basename "$PWD")
-# stage: the shared data HEAD reads where it differs from merged main's, made with HEAD in STAGE without the write lock
-# (its jobs wait for VMs like any): the re-exported modules, metadata and snapshots with the Lean tests' exports
-# (stage/export, stage/tests) or the rebuilt snapshots (stage/snap).
+stage=$s/land-stage/$name
+# stage: the shared data head reads where it differs from merged main's, made with head in STAGE without the write lock
+# (its jobs wait for VMs like any): the re-exported modules, metadata and CompPoly's snapshot with the Lean tests'
+# exports (stage/export, stage/tests) or the rebuilt snapshot (stage/snap-rebuild).
 stage() {
-  local head
-  head=$(git rev-parse HEAD)
   rm -rf "$stage"
   mkdir -p "$stage"
   if [ "$(python3 -B "$remote/export-format.py" rev "$checked")" != "$(python3 -B "$remote/export-format.py" rev "$head")" ]; then
-    echo "land: ${head:0:12} changes the module exports' format; re-exporting them (the projects', with their snapshots, and the Lean test suite's) with it" >&2
-    env -u REMOTE_VM REMOTE_TYPE=xlarge "$remote/remote-run" bash -euc 'mkdir -p "$1"; exec bash bench/remote/export-snapshots.sh stage "$1" comppoly compstark aeneas mathlib' _ "$stage/export" &&
-      env -u REMOTE_VM "$remote/remote-run" python3 -B bench/lean-tests/run.py exports "$stage/tests" ||
+    echo "land: ${head:0:12} changes the module exports' format; re-exporting them (the projects', with CompPoly's snapshot, and the Lean test suite's) with it" >&2
+    env -u REMOTE_VM REMOTE_COMMIT=$head REMOTE_TYPE=xlarge "$remote/remote-run" bash -euc 'mkdir -p "$1"; exec bash bench/remote/export-snapshots.sh stage "$1" comppoly compstark aeneas mathlib' _ "$stage/export" &&
+      env -u REMOTE_VM REMOTE_COMMIT=$head "$remote/remote-run" python3 -B bench/lean-tests/run.py exports "$stage/tests" ||
       { echo "land: the re-export failed (above); run land again" >&2; exit 1; }
   elif [ "$(python3 -B "$remote/snap-schema.py" rev "$checked")" != "$(python3 -B "$remote/snap-schema.py" rev "$head")" ]; then
-    echo "land: ${head:0:12} changes the snapshots' data types; rebuilding the four shared snapshots with it" >&2
+    echo "land: ${head:0:12} changes the snapshot's data types; rebuilding the shared snapshot with it" >&2
     env -u REMOTE_VM "$remote/snap-rebuild.sh" "$head" "$stage/snap-rebuild" ||
       { echo "land: the snapshot rebuild failed (above); run land again" >&2; exit 1; }
   fi
@@ -342,17 +300,15 @@ install() {
   regenerated=1
   if [ -d "$stage/export" ]; then
     late=1
-    "$remote/export-snapshots.sh" exchange "$stage/export" "$(git rev-parse HEAD)" && python3 -B bench/lean-tests/run.py exchange "$stage/tests" ||
+    "$remote/export-snapshots.sh" exchange "$stage/export" "$head" && python3 -B bench/lean-tests/run.py exchange "$stage/tests" ||
       { echo "land: putting the re-exported data in place failed (above); run land again" >&2; exit 1; }
   fi
   if [ -d "$stage/snap-rebuild/snap" ]; then
     late=1
-    for p in mathlib comppoly compstark aeneas; do
-      rm -rf "$s/snap/$p.old"
-      mv "$s/snap/$p" "$s/snap/$p.old"
-      mv "$stage/snap-rebuild/snap/$p" "$s/snap/$p"
-      rm -rf "$s/snap/$p.old"
-    done
+    rm -rf "$s/snap/comppoly.old"
+    mv "$s/snap/comppoly" "$s/snap/comppoly.old"
+    mv "$stage/snap-rebuild/snap/comppoly" "$s/snap/comppoly"
+    rm -rf "$s/snap/comppoly.old"
   fi
   if [ -n "$staged" ]; then
     late=1
@@ -364,11 +320,11 @@ install() {
 # must be puts the working copy back to the published generation, lets go of both locks and stages again.
 # The candidate's own artifact toolchain set must be in the shared data before the push, even when main's selects the
 # same one (a landing before this check may have left main's unpublished).
-leap_missing() { [ ! -s "$s/deps/leap/$(python3 -B "$remote/leapmeta-key.py" dir "$(git rev-parse HEAD)")/format" ]; }
+leap_missing() { [ ! -s "$s/deps/leap/$(python3 -B "$remote/leapmeta-key.py" dir "$head")/format" ]; }
 while :; do
   enter shared
-  leap_set "$(git rev-parse HEAD)"
-  want=$(fingerprint "$(git rev-parse HEAD)")
+  leap_set "$head"
+  want=$(fingerprint "$head")
   if [ "$want" != "$(fingerprint "$checked")" ]; then
     stage
     install
@@ -385,10 +341,9 @@ while :; do
     (source "$remote/lib.sh" && shared_prepare) || { echo "land: preparing the shared data's next generation failed (above); not pushing" >&2; exit 1; }
   fi
   lower_budget
-  apart
-  while ! git push -q origin HEAD:main 2> "$err"; do
+  while ! git push -q origin "$head:main" 2> "$err"; do
     git fetch -q origin
-    git merge-base --is-ancestor origin/main HEAD && { cat "$err"; echo "land: the push was rejected, not because main moved" >&2; exit 1; } >&2
+    git merge-base --is-ancestor origin/main "$head" && { cat "$err"; echo "land: the push was rejected, not because main moved" >&2; exit 1; } >&2
     echo "land: main moved since the merge; merging it again" >&2
     before=$checked
     enter remerge
@@ -399,8 +354,7 @@ while :; do
     else
       echo "land: main moved without source changes; pushing again" >&2
     fi
-    apart
-    now=$(fingerprint "$(git rev-parse HEAD)")
+    now=$(fingerprint "$head")
     if { [ "$now" != "$want" ] && [ "$now" != "$(fingerprint "$checked")" ]; } || leap_missing; then
       again=1
       break
@@ -416,7 +370,7 @@ while :; do
   fi
   exec 7>&-
 done
-landed=$(git rev-parse HEAD)
+landed=$head
 enter done
 if [ -n "$late" ]; then
   (source "$remote/lib.sh" && shared_commit "land ${landed:0:12}" && say "published shared data generation $(shared_generation)") || exit 1

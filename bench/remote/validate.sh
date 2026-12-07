@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# remote/validate.sh SHA OUT: bench/validate.sh's suites on commit SHA, with the parts spread over the pool's
+# remote/validate.sh SHA OUT: the validation suites (bench/validate-part.sh's parts) on commit SHA, spread over the pool's
 # validation VMs (role `validate` in pool.tsv, one lane per VM, each lane leasing its own). Lane 0 builds SHA (the
 # measure profile's build and the meta layer's image) and hands the binary and the image to the others, which lease
 # their VMs five minutes into the build; each lane takes parts from one queue, longest first, as its VM comes free,
 # and runs them with this checkout's validate-part.sh; OUT here gets the
-# parts' results and logs, and validate-board.sh's boards and passes.txt, as bench/validate.sh writes them. Run it as
-# a systemd user unit.
+# parts' results and logs, and validate-board.sh's boards and passes.txt. Run it as a systemd user unit.
 set -euo pipefail
 source "$(dirname "$(readlink -f "$0")")/lib.sh"
 repo=$(cd "$REMOTE_DIR/../.." && pwd)
@@ -18,10 +17,9 @@ shared_validation_check "$sha"
 mkdir -p "$2"
 out=$(cd "$2" && pwd)
 echo "$sha" > "$out/revision"
-# The parts by lane, run in order; parts joined by + run at once. Lane 0 builds first. The term and verification
-# parts take minutes, the file builds 7 to 30 minutes, rc-check and rc-check-interp (each its own build and short
-# file builds) 15 to 25 minutes, interp (Aeneas's verification lines and a short file build, natively and
-# interpreted) about ten, the fixture suite (its own build, and one dependency snapshot per fixture module set) up to
+# The parts by lane, run in order; parts joined by + run at once. Lane 0 builds first. The file builds take 7 to 30
+# minutes, rc-check and rc-check-interp (each its own build and short file builds) 15 to 25 minutes, interp (a short
+# file build, natively and interpreted) a few, the fixture suite (its own build, and one dependency snapshot per fixture module set) up to
 # an hour, one at a time on a 16 GB VM; the build gives up after 40 minutes, a part after 45 (the fixture suite after
 # 90), and say so. A part that ends incomplete (run_part, part_incomplete: an exit status other than
 # 0, results missing lines or modules, or out of memory) runs again on a VM of its own; one that is incomplete again is
@@ -29,7 +27,7 @@ echo "$sha" > "$out/revision"
 # The parts, longest first: the lanes take them from one queue as their VMs come free (next_part), so that the long ones
 # start early and no lane idles while another has parts left.
 order=(selfhost fixtures rc-check perf-compstark rc-check-interp files-compstark files-comppoly perf-comppoly files-aeneas
-  perf-aeneas heap-check interp verification-compstark verification-comppoly term verification-aeneas leap-build)
+  perf-aeneas heap-check interp leap-build)
 lanes=(0 1)
 perf_tree=/home/agent/validate/performance
 # The parts' lane counts are lib.sh's part_lanes.
@@ -118,7 +116,7 @@ lane() {
   if [ "$i" = 0 ]; then
     touch "$products/building"
     # The build's target shapes the binary's instructions; its processor does not.
-    echo "target $(grep -o 'target-cpu=[a-z0-9-]*' "$repo/elab/build.sh" | head -1)" >> "$out/cpus.txt"
+    echo "target $(grep -o 'target-cpu=[a-z0-9-]*' "$repo/bench/remote/validate-build.sh" | head -1)" >> "$out/cpus.txt"
     # Lean code runs from native code (leap-elab's default), which shapes the instructions too.
     echo "native on" >> "$out/cpus.txt"
     echo "performance-suite $perf_suite" >> "$out/cpus.txt"
@@ -178,8 +176,9 @@ lane() {
       [ "$part" = "${part#perf-}" ] || [ -s "$products/leap-elab-perf" ] || why="release build failed"
       # A part's results reach the host as it completes, before complete.txt names it: the board (and the end-to-end
       # board, closure-board.py, whatever the other parts do) reads a completed part's results from the host only.
-      [ -n "$why" ] || fetch_results "$id" || why="its results did not copy back"
       [ -n "$why" ] || [[ $part != files-* ]] || stamp_machine "$id" "${part#files-}"
+      [ -n "$why" ] || fetch_results "$id" || why="its results did not copy back"
+      [ -n "$why" ] || [[ $part != files-* ]] || stock_baseline "${part#files-}"
       [ -n "$why" ] || echo "$part" >> "$out/complete.txt"
       # A full build whose peak memory is above its project's last runs' median by more than the memory limit builds
       # again on this VM, and the lower peak stays (performance.memory_repeat): a single run's peak varies with which
@@ -218,17 +217,22 @@ lane() {
   wait
 }
 
-# stamp_machine ID PROJECT: the machine of VM ID (which ran PROJECT's file build) in its wall times, and stock's
-# baseline measured there into the store; each lane stamps only the parts it ran.
+# stamp_machine ID PROJECT: the machine of VM ID (which ran PROJECT's file build) in its wall times, written in the VM's
+# copy before the part's results come back: each part's fetch brings back every part's files from its VM, so a stamp
+# made here would be overwritten by the next part's.
 stamp_machine() {
-  local m f
+  local m
   m=$(machine "$1") || return 0
-  f=$out/files/$2/wall.json
-  [ ! -e "$f" ] || { jq --arg m "$m" '.machine = $m' "$f" > "$f.tmp" && mv "$f.tmp" "$f"; } || return 0
-  f=$out/files/$2.stock-wall.json
-  [ -e "$f" ] || return 0
+  vm_ssh "$1" "python3 -c 'import json, sys; p = sys.argv[1]; w = json.load(open(p)); w[\"machine\"] = sys.argv[2]; json.dump(w, open(p, \"w\"))' $out/files/$2/wall.json $m" || true
+}
+
+# stock_baseline PROJECT: stock's baseline that PROJECT's file part measured (STOCK_WALL=1) into the store, under the
+# machine its wall times name.
+stock_baseline() {
+  local m f=$out/files/$1.stock-wall.json
+  [ -e "$f" ] && m=$(jq -r '.machine // empty' "$out/files/$1/wall.json") && [ -n "$m" ] || return 0
   mkdir -p "$stock_store/$m"
-  jq --arg key "$(stock_key "$2")" --arg m "$m" '.key = $key | .machine = $m' "$f" > "$stock_store/$m/$2.json" || true
+  jq --arg key "$(stock_key "$1")" --arg m "$m" '.key = $key | .machine = $m' "$f" > "$stock_store/$m/$1.json" || true
 }
 
 # memory_check repeat PROJECT: whether PROJECT's full build in OUT is to be built again (performance.memory_repeat).
@@ -256,14 +260,15 @@ repeat_build() {
   vm_ssh "$id" "rm -rf $out/files/$project" || true
   status=$(run_part "$id" "files-$project") || status=1
   why=$(part_incomplete "$id" "files-$project" "$status") || why="its completeness check failed"
+  [ -n "$why" ] || stamp_machine "$id" "$project"
   [ -n "$why" ] || fetch_results "$id" || why="its results did not copy back"
+  [ -n "$why" ] || stock_baseline "$project"
   if [ -n "$why" ]; then
     rm -rf "$out/files/$project"
     mv "$first" "$out/files/$project"
     echo "files-$project again on $id: incomplete ($why); the first build stays" >> "$out/timing.txt"
     return 0
   fi
-  stamp_machine "$id" "$project"
   if memory_check lower "$out/files-repeat" "$project"; then
     mv "$out/files/$project" "$out/files-repeat/$project.tmp"
     mv "$first" "$out/files/$project"
@@ -278,7 +283,7 @@ repeat_build() {
 # fetch_results ID: the results of the parts done on VM ID that validate-board.sh reads and keeps, and their logs, into OUT.
 fetch_results() {
   local id=$1
-  vm_rsync "$id" -am --include='*/' --include='*.log' --include='gate.jsonl' --include='elab.jsonl' --include='corpus.jsonl' \
+  vm_rsync "$id" -am --include='*/' --include='*.log' \
     --include='/performance/files/*/status.jsonl' --include='/performance/files/*/memory*.json*' --include='/files/*/status.jsonl' --include='/files/*/memory-samples.jsonl' --include='/files/*/memory.json' --include='/files/*/trace.jsonl' --include='/files/*/wall.json' --include='/files/*.stock-wall.json' --include='/performance/files/*/trace.jsonl' --include='/rc-check/*/status.jsonl' --include='/rc-check/*/memory*.json*' --include='/rc-check/*.report' \
     --include='/rc-check-interp/*/status.jsonl' --include='/rc-check-interp/*/memory*.json*' --include='/rc-check-interp/*.report' --include='/heap-check/*/status.jsonl' --include='/heap-check/*/memory*.json*' --include='/heap-check/*.report' --include='/interp/*.report' --include='/leap-build/log' --include='/leap-build/smoke.report' --include='/fixtures/results.jsonl' --include='/fixtures/tests.txt' --include='/fixtures/*.report' --include='/fixture-stock/***' --include='/selfhost/report' --include='/selfhost/tests/ours-0.jsonl' --include='/selfhost/core/summary.json' --include='/selfhost/core/build/status.jsonl' --exclude='*' "$id:$out/" "$out/"
 }
@@ -332,8 +337,6 @@ run_part() {
 # part_results PART: the paths under OUT that hold PART's results.
 part_results() {
   case $1 in
-    term) echo "$out/term" ;;
-    verification-*) echo "$out/verification/term/${1#verification-} $out/verification/tac/${1#verification-}" ;;
     files-*) echo "$out/files/${1#files-}" ;;
     perf-*) echo "$out/performance/files/${1#perf-}" ;;
     rc-check|rc-check-interp|heap-check) echo "$out/$1" ;;
@@ -345,20 +348,15 @@ part_results() {
 }
 
 # part_incomplete ID PART STATUS: why PART's results on VM ID are incomplete, or nothing: a part is complete when it
-# exited 0 and its results cover every corpus line (term, verification) or every module of the project (files, with
-# the build's final summary line), or, for rc-check, rc-check-interp and heap-check, each project's build has its final summary
-# line or a report, or,
-# for interp, each side has Aeneas's verification results and its build's final summary line, or, for fixtures, the suite
+# exited 0 and its results cover every module of the project (files, with the build's final summary line), or, for
+# rc-check, rc-check-interp and heap-check, each project's build has its final summary line or a report, or, for
+# interp, each side's build has its final summary line, or, for fixtures, the suite
 # did not build or its run has libtest's final summary, or, for selfhost, the toolchain did not build or both its runs
 # have results.
 part_incomplete() {
   local id=$1 part=$2 status=$3 s=/home/agent/code/leap-scratch
   [ "$status" = 0 ] || { echo "exit $status"; return; }
   case $part in
-    term) vm_ssh "$id" "n=\$(wc -l < $s/term-elab/run2/corpus.jsonl); for f in elab gate; do [ \"\$(wc -l < $out/term/\$f.jsonl 2>/dev/null)\" = \"\$n\" ] || echo \"\$f.jsonl lacks lines\"; done" ;;
-    verification-*)
-      local p=${part#verification-}
-      vm_ssh "$id" "for x in term tac; do d=$out/verification/\$x/$p; n=\$(wc -l < \$d/corpus.jsonl 2>/dev/null); for f in elab gate; do [ -n \"\$n\" ] && [ \"\$(wc -l < \$d/\$f.jsonl 2>/dev/null)\" = \"\$n\" ] || echo \"\$x \$f.jsonl lacks lines\"; done; done" ;;
     files-*)
       local p=${part#files-}
       vm_ssh "$id" "n=\$(wc -l < $s/baseline-run/out/$p/files.txt); m=\$(wc -l < $out/files/$p/status.jsonl 2>/dev/null || echo 0); [ \"\$m\" = \"\$n\" ] || echo \"\$m of \$n modules\"; grep -q '^file build: ' $out/files/$p.log || echo 'no final summary'" ;;
@@ -369,7 +367,7 @@ part_incomplete() {
     fixtures) vm_ssh "$id" "[ -e $out/fixtures/build.report ] || grep -q '^test result: ' $out/fixtures.log 2>/dev/null || echo 'no test result'" ;;
     selfhost) vm_ssh "$id" "[ -e $out/selfhost/report ] || { [ -s $out/selfhost/tests/ours-0.jsonl ] || echo 'no Lean-test results'; [ -s $out/selfhost/core/summary.json ] || echo 'no core summary'; }" ;;
     leap-build) vm_ssh "$id" "[ -e $out/leap-build/smoke.report ] || grep -qx 'leap-build smoke: pass' $out/leap-build/log 2>/dev/null || echo 'no smoke result'" ;;
-    interp) vm_ssh "$id" "for x in native off; do [ -s $out/interp/\$x/verification/tac/aeneas/gate.jsonl ] || echo \"\$x: no verification results\"; grep -q '^file build: ' $out/interp/\$x/files.log 2>/dev/null || echo \"\$x: no final summary\"; done" ;;
+    interp) vm_ssh "$id" "for x in native off; do grep -q '^file build: ' $out/interp/\$x/files.log 2>/dev/null || echo \"\$x: no final summary\"; done" ;;
   esac | tr '\n' ';' | sed 's/;$//; s/;/; /g'
 }
 
@@ -386,7 +384,7 @@ for prev in "$(dirname "$out")"/*; do
       src=$prev${r#"$out"}
       [ -e "$src" ] && mkdir -p "$(dirname "$r")" && cp -a "$src" "$(dirname "$r")/"
     done
-    for l in term.log fixtures.log "verification-${part#verification-}.log" "files/${part#files-}.log" "part-$part.log"; do
+    for l in fixtures.log "files/${part#files-}.log" "part-$part.log"; do
       [ ! -e "$prev/$l" ] || { mkdir -p "$(dirname "$out/$l")"; cp -a "$prev/$l" "$out/$l"; }
     done
     grep "^$part " "$prev/cpus.txt" >> "$out/cpus.txt" 2>/dev/null || true

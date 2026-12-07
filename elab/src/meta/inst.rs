@@ -126,9 +126,6 @@ impl Meta {
         if !self.st.ex.has_any_mvar(e) {
             return e;
         }
-        if let Some(r) = self.q_imv(e) {
-            return r;
-        }
         let slot = (e.0.wrapping_mul(0x9E37_79B9) >> (32 - super::IMV_MEMO_BITS)) as usize;
         if self.imv_done[slot] == (e.0, self.assign_epoch) {
             return e;

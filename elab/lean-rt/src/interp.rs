@@ -1221,6 +1221,9 @@ impl<H: Host> Rt<H> {
             f = r;
             reduced.as_slice()
         } else { args };
+        if self.fns[f as usize].head.is_none() {
+            H::resolve(self, f)?;
+        }
         if !given && let Some(h) = &self.fns[f as usize].head {
             for (p, &a) in h.params.iter().zip(args) {
                 if p.ty.is_obj() && !p.borrow {
@@ -1910,6 +1913,9 @@ impl<H: Host> Rt<H> {
 
     /// Run `f`'s IR, also when a primitive replaces it (a replacement falling back to Lean's code).
     pub fn call_ir(&mut self, f: u32, args: &[u64]) -> R<u64> {
+        if self.fns[f as usize].head.is_none() {
+            H::resolve(self, f)?;
+        }
         if self.fns[f as usize].head.as_ref().is_none_or(|h| h.ext.is_some()) {
             return trap(format!("no IR for {}", self.name_of(f)));
         }
@@ -5051,6 +5057,45 @@ mod tests {
         assert_eq!(rt.fns.changed.len(), 1);
         assert!(rt.fns.is_changed(a as usize));
         assert!(!rt.fns.is_changed(b as usize));
+    }
+
+    #[test]
+    fn fallback_and_call_ir_lazily_resolve_missing_head() {
+        struct LazyHost { resolved: usize }
+        impl Host for LazyHost {
+            fn can_hold_local_handles(&self) -> bool { false }
+            fn ext_tag(_: &mut Rt<Self>, _: O) -> R<usize> { unreachable!() }
+            fn ext_proj(_: &mut Rt<Self>, _: O, _: usize) -> R<O> { unreachable!() }
+            fn ext_sproj(_: &mut Rt<Self>, _: O, _: usize, _: usize) -> R<u64> { unreachable!() }
+            fn resolve(rt: &mut Rt<Self>, f: u32) -> R<bool> {
+                rt.host.resolved += 1;
+                rt.fns[f as usize].head = Some(DeclHead::new(
+                    rt.fns[f as usize].name,
+                    vec![Param { x: 0, borrow: true, ty: Ty::U64 }],
+                    Ty::U64,
+                    None,
+                ).into());
+                let code = Code {
+                    params: vec![0],
+                    nvars: 1,
+                    body: Block { instrs: vec![], term: Box::new(Term::Ret(Arg::Var(0))) },
+                    jps: vec![],
+                };
+                let p = Box::leak(Box::new(flatten(f, code, &|_| None)));
+                rt.fns[f as usize].code = Some(p);
+                Ok(true)
+            }
+        }
+        fn delegating_prim(rt: &mut Rt<LazyHost>, a: &[u64]) -> R<u64> {
+            rt.fallback(a)
+        }
+        let mut rt = Rt::new(LazyHost { resolved: 0 });
+        rt.prim("Lazy.spec", delegating_prim, Own::Borrow);
+        let f = rt.fun_id_of(Obj::<crate::views::Name>::of_str("Lazy.spec").persist());
+        assert!(rt.fns[f as usize].head.is_none());
+        assert_eq!(rt.call(f, &[99]).unwrap(), 99);
+        assert_eq!(rt.host.resolved, 1);
+        assert!(rt.fns[f as usize].head.is_some());
     }
 
 }

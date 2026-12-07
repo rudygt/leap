@@ -13,7 +13,7 @@ longer among RUN's verdict.json failures), each detected when its culprits file 
 push of the first later run's revision that has the culprit and finds every item of it passing again (a validation's
 performance item, which passes.txt never lists: its measure back within its limit of the run before the detection's,
 bench/performance.py); a fix is later than its push by at most the time between two runs. A culprit accepted as it is
-(bench/dashboard/accepted.tsv: COMMIT, when, why; a measurement correction, a cost stock pays too) is closed then."""
+(bench/dashboard/accepted.tsv: COMMIT, when, why: a measurement correction) is closed then."""
 import json, re, statistics, subprocess, sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -94,8 +94,9 @@ def landings(each):
 
 def gates():
     """Each day's (UTC) CI runs (bench/gate/gate.sh's records, ~/code/leap-scratch/remote/gates.jsonl): how many and how
-    many passed, the median and 90th percentile of their wall times from slot to verdict, the median and longest wait
-    for a gate slot, how many runs started warm (no shard's VM resumed; gate VMs stop after 45 idle minutes) and how many cold, and
+    many passed, the median and 90th percentile of their wall times from their batch's start to verdict, the median and
+    longest wait for that start, how many runs started warm (no shard's VM resumed; gate VMs stop after 30 idle minutes)
+    and how many cold, and
     the causes the CI covered (the newest run's)."""
     path = SCRATCH / 'remote/gates.jsonl'
     days = {}

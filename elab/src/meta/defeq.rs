@@ -214,9 +214,6 @@ impl Meta {
 
     /// `isDefEq`: unify, keeping assignments only on success.
     pub fn is_def_eq(&mut self, t: Expr, s: Expr) -> R<bool> {
-        if let Some(r) = self.q_defeq(t, s) {
-            return r;
-        }
         // Lean's `isExprDefEq` resets the permanent cache on every call: a result without metavariables in `t` and
         // `s` can still depend on metavariables in their free variables' types. Closed problems keep theirs.
         self.caches.clear_defeq_per_call();

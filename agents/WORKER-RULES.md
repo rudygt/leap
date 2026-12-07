@@ -29,19 +29,22 @@ Your own stream (from the orchestrator) says which of these you're driving. Spee
 
 ## Landing
 
-- Land with `~/code/leap/bench/remote/land submit` when your work is ready. It merges main, compile-checks, runs the CI gate and pushes. Merge, never rebase or force-push; never `git stash` (the stash list is shared across worktrees).
-- Test what you changed before landing on the modules or corpus lines it touches. Don't run full boards yourself; validation and the nightly run them centrally.
+- Land a branch you pushed from your VM (`git push origin BRANCH`) with `REMOTE_VM=<your VM> ~/code/leap/bench/remote/land submit BRANCH` when your work is ready. It merges main into it (no checkout on the host), compile-checks the merge on your VM, runs the CI gate and pushes; on a conflict, merge origin/main on your VM, push and land again. Merge, never rebase or force-push; never `git stash` (the stash list is shared across worktrees). When you start your last test before landing, run `~/code/leap/bench/remote/land warm`: it resumes the stopped CI VMs so your landing doesn't wait for them.
+- Test what you changed before landing on the modules it touches. Don't run full boards yourself; validation and the nightly run them centrally.
 - When a change is meant to move speed or memory, show it with a same-VM A/B of base and candidate, alternated over at least two rounds. Wall time and memory are the measures; instruction counts are diagnostics.
 - The nightly and validation bisect regressions to their commit and send them to its author: fix forward first. Revert only a change that is fundamentally wrong.
 - Land when ready; whoever lands second merges. Don't hold or narrow your work to avoid merge conflicts; wait on another branch only for a real code dependency.
 - A deviation from stock in the gate (`bench/lean-tests/deviations.tsv`) needs the orchestrator: propose it with its reason.
 - Changes under `kernel/` need the kernel-proof coordinator's accept before landing (T3 thread `150cff60-70e5-4c5a-bc88-7107551809b4`; see `kernel/AGENTS.md`, "Changing the kernel"). Never touch `kernel/verification`.
+- Land and move on: when a CI batch fails, the infra worker finds whose change failed which tests. You hear only of a failure your own change causes: your land event's `ciVerdict` names the failing tests and the `bench/gate/rerun.sh` commands that run them again. Fix, push and land again.
 
 ## Your VM
 
-Every worker has a Boat VM of its own (see the boat skill). Develop directly on it over `boat ssh`: keep your checkout there, edit, build, test and commit on the VM, and push your branch to origin. Run anything long as a systemd unit (`systemd-run --user --unit=NAME …`) so a dropped ssh or a 2-hour shell limit doesn't kill it. Toolchains and data live under `/home/agent`: run with `HOME=/home/agent`. `cargo build --release` is the incremental build; the `measure` profile (fat LTO) is what speed A/Bs use. Fetch newer shared data from the host (`~/code/leap-scratch/generations/N`) when you need it. Keep the VM under 100 GB used so it can stop when idle: delete an experiment's checkout and build output once you've read its result. Ask the orchestrator for a new or bigger VM.
+Every worker has a Boat VM of its own (see the boat skill). Develop directly on it over `boat ssh`: keep your checkout there, edit, build, test and commit on the VM, and push your branch to origin. Run anything long as a systemd unit (`systemd-run --user --unit=NAME …`) so a dropped ssh or a 2-hour shell limit doesn't kill it. Toolchains and data live under `/home/agent`: run with `HOME=/home/agent`. Fetch newer shared data from the host (`~/code/leap-scratch/generations/N`) when you need it. Keep the VM under 100 GB used so it can stop when idle: delete an experiment's checkout and build output once you've read its result. Ask the orchestrator for a new or bigger VM.
 
-VMs: Mathlib bx_zaughzk4, Lean package bx_sz236e6j, meta bx_3thpeqdh (xlarge); language server bx_chr52z2c, artifacts bx_kaxc9swc, infra bx_782972vt (large); runtime safety bx_hmjek9zn, runtime safety 2 bx_6kqvn2cw and bx_vceprsv6.
+When a unit you started on your VM with `systemd-run --user` ends, an event lands in your inbox (`kind: unit`: its state, exit status and journal tail) and your webhook task wakes you, as for a submitted job. The thread it wakes is the last one that ran remote-run with that VM as `REMOTE_VM` (`vms.tsv`'s third column).
+
+`~/code/leap-scratch/remote/vms.tsv` lists every VM outside the pool with its owner: yours is the one with your name.
 
 ## Pool VMs
 

@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from performance import (Change, build_span, comparable_projects, compare, full_changes, full_projects, memory_baseline,
-                         memory_repeat, project_changes, regression, stock_cost_trailers, stock_costs)
+                         memory_repeat, project_changes, regression)
 
 
 def measurements(total, peak):
@@ -61,26 +61,11 @@ class PerformanceTest(unittest.TestCase):
             shifted = {'M': measurements(300_000_000, 100*mib), 'N': measurements(400_000_000, 100*mib)}
             result(before, baseline, [('M', 100*mib)])
             result(after, shifted, [('M', 100*mib)])
-            self.assertEqual([c.item for c in project_changes(before, after, {'comppoly'}, {}) if regression(c)], [])
+            self.assertEqual([c.item for c in project_changes(before, after, {'comppoly'}) if regression(c)], [])
             shifted['N'] = measurements(430_000_000, 100*mib)
             result(after, shifted, [('M', 100*mib)])
-            changes = list(project_changes(before, after, {'comppoly'}, {'instructions comppoly M': (20_000_000, 'stock')}))
+            changes = list(project_changes(before, after, {'comppoly'}))
             self.assertEqual([c.item for c in changes if regression(c)], ['span comppoly'])
-            self.assertEqual(changes[0].allowed, 20_000_000)
-
-    def test_memory_scores_the_closure_peak_with_module_scoped_allowance(self):
-        mib = 1 << 20
-        with tempfile.TemporaryDirectory() as tmp:
-            before, after = Path(tmp) / 'before', Path(tmp) / 'after'
-            result(before, {'M': measurements(50_000_000, 200*mib), 'N': measurements(50_000_000, 190*mib)},
-                   [(None, 180*mib), ('M', 200*mib), ('N', 190*mib)])
-            result(after, {'M': measurements(50_000_000, 250*mib), 'N': measurements(50_000_000, 212*mib)},
-                   [(None, 225*mib), ('M', 250*mib), ('N', 212*mib)])
-            costs = {'memory comppoly M': (50*mib, 'stock')}
-            changes = list(project_changes(before, after, {'comppoly'}, costs))
-            [memory] = [c for c in changes if regression(c)]
-            self.assertEqual(memory.item, 'memory comppoly')
-            self.assertEqual(memory.after - memory.allowed, 225*mib)
 
     def test_memory_is_the_cgroup_peak_not_the_sampled_one(self):
         # A short child peak one run's samples caught and the other's missed: the cgroup's peaks are equal.
@@ -90,9 +75,9 @@ class PerformanceTest(unittest.TestCase):
             rows = {'M': measurements(200_000_000, 800*mib)}
             result(before, rows, [('M', 800*mib)], cgroup=1024*mib)
             result(after, rows, [('M', 1000*mib)], cgroup=1024*mib)
-            self.assertEqual([c.item for c in project_changes(before, after, {'comppoly'}, {}) if regression(c)], [])
+            self.assertEqual([c.item for c in project_changes(before, after, {'comppoly'}) if regression(c)], [])
             result(after, rows, [('M', 800*mib)], cgroup=1124*mib)
-            self.assertEqual([c.item for c in project_changes(before, after, {'comppoly'}, {}) if regression(c)],
+            self.assertEqual([c.item for c in project_changes(before, after, {'comppoly'}) if regression(c)],
                              ['memory comppoly'])
 
     def test_requires_same_cpu_and_runtime(self):
@@ -115,21 +100,21 @@ class PerformanceTest(unittest.TestCase):
             rows = {'M': measurements(250_000_000, 200*mib), 'N': incompatible}
             result(before, rows, [('M', 200*mib), ('N', 230*mib)])
             result(after, rows, [('M', 200*mib), ('N', 280*mib)])
-            [span, change] = full_changes(before, after, {'comppoly'}, {})
+            [span, change] = full_changes(before, after, {'comppoly'})
             self.assertEqual((span.item, span.increase), ('project-span comppoly', 0))
             self.assertEqual(change.item, 'project-memory comppoly')
             self.assertTrue(regression(change))
             self.assertEqual(change.increase, 50*mib)
-            self.assertEqual(list(project_changes(before, after, {'comppoly'}, {})), [])
+            self.assertEqual(list(project_changes(before, after, {'comppoly'})), [])
             # Builds in different numbers of lanes do not compare.
             for i in range(8):
                 (after / 'files/comppoly/lanes' / str(i)).mkdir(parents=True)
-            self.assertEqual(list(full_changes(before, after, {'comppoly'}, {})), [])
+            self.assertEqual(list(full_changes(before, after, {'comppoly'})), [])
             for i in range(8):
                 (before / 'files/comppoly/lanes' / str(i)).mkdir(parents=True)
-            self.assertEqual(len(list(full_changes(before, after, {'comppoly'}, {}))), 2)
+            self.assertEqual(len(list(full_changes(before, after, {'comppoly'}))), 2)
             result(after, {'M': rows['M']}, [('M', 280*mib)])
-            self.assertEqual(list(full_changes(before, after, {'comppoly'}, {})), [])
+            self.assertEqual(list(full_changes(before, after, {'comppoly'})), [])
 
     def test_full_peak_goes_against_the_median_of_the_last_runs(self):
         gib = 1 << 30
@@ -175,22 +160,3 @@ class PerformanceTest(unittest.TestCase):
             (after / 'cpus.txt').write_text(settings.replace('suite abc', 'suite def'))
             self.assertEqual(full_projects(before, after), {})
 
-    def test_stock_costs_are_scoped_to_landing_module_and_metric(self):
-        with tempfile.TemporaryDirectory() as repo:
-            def git(*args):
-                return subprocess.check_output(['git', '-C', repo, *args], text=True).strip()
-
-            git('init', '-q')
-            git('config', 'user.name', 'Test')
-            git('config', 'user.email', 'test@example.invalid')
-            git('commit', '--allow-empty', '-qm', 'Base\n\nStock-Cost: comppoly Old instructions 999 previous work')
-            base = git('rev-parse', 'HEAD')
-            git('commit', '--allow-empty', '-qm', 'Add a check\n\nStock-Cost: aeneas M memory 100 stock checks the new declaration')
-            self.assertEqual(stock_costs(repo, base, 'HEAD'), {'memory aeneas M': (100, 'stock checks the new declaration')})
-            # A trailer other than Stock-Cost is no cost.
-            git('commit', '--allow-empty', '-qm', 'Build in lanes\n\nMemory-Trade: comppoly 2000 lanes by default')
-            self.assertEqual(stock_costs(repo, base, 'HEAD'), {'memory aeneas M': (100, 'stock checks the new declaration')})
-            # A malformed one credits nothing, and the comparison goes on.
-            git('commit', '--allow-empty', '-qm', 'Retain\n\nStock-Cost: On M, retaining them adds 1.86 G instructions')
-            self.assertEqual(stock_costs(repo, base, 'HEAD'), {'memory aeneas M': (100, 'stock checks the new declaration')})
-            self.assertEqual([f for _, _, f in stock_cost_trailers(repo, base, 'HEAD')].count(None), 1)

@@ -61,6 +61,16 @@ impl<T> Arena<T> {
         base.seal();
         Some(base.share())
     }
+    /// Direct read slice when the frozen prefix is empty (empty slice otherwise),
+    /// matching `Base::contiguous`.
+    #[inline(always)]
+    pub(crate) fn unfrozen_tail(&self) -> &[T] {
+        if self.base.is_empty() {
+            self.tail.as_slice()
+        } else {
+            &[]
+        }
+    }
     /// Make room for `n` more elements in an unshared arena; the contents do
     /// not change. When the frozen prefix is still empty, reserve `tail` so
     /// subsequent pushes write directly into it and the first `freeze()` swaps

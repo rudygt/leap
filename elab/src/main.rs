@@ -23,13 +23,10 @@ mod parse;
 mod core;
 mod pp;
 mod pretty;
-mod qlog;
 mod probe;
 mod tactic_dump;
-mod gate;
 mod record;
 mod record_bin;
-mod run;
 mod stack;
 mod syntax;
 mod term;
@@ -57,13 +54,14 @@ fn command() {
         std::process::exit(cli::lean_main(&args[1..]));
     }
     let command = args.get(1).map(String::as_str);
-    if matches!(command, Some("build" | "build-worker" | "kernel-worker" | "lsp-worker")) {
+    if matches!(command, Some("build" | "build-worker" | "kernel-worker" | "lsp-worker" | "lsp-template")) {
         unsafe extern "C" { fn leap_configure_build_allocator(); }
         unsafe { leap_configure_build_allocator(); }
     }
     match command {
         Some("serve") => std::process::exit(lsp::serve(&args[2..], false)),
         Some("lsp-worker") => std::process::exit(lsp::worker(&args[2..])),
+        Some("lsp-template") => std::process::exit(lsp::template::serve()),
         Some("kernel-worker") => kernel::worker::serve(),
         Some("native-env") => elab::lean_meta::native_env(&args[2..]),
         Some("tactic-dump") => {
@@ -152,10 +150,9 @@ fn command() {
             println!("{}", build::equiv::show_difference(&read(2), &read(3), &args[4], depth));
         }
         Some("equiv-diff") => {
-            // equiv-diff STOCK.bin OURS.bin NAME[=OURNAME] [--corpus ENV]: structural subterm and path as JSON.
+            // equiv-diff STOCK.bin OURS.bin NAME[=OURNAME]: structural subterm and path as JSON.
             let read = |i: usize| std::fs::read(&args[i]).unwrap_or_else(|e| panic!("{}: {e}", args[i]));
-            let corpus=args.get(5).filter(|s|s.as_str()=="--corpus").map(|_|std::path::Path::new(&args[6]));
-            println!("{}",build::equiv::term_difference(&read(2),&read(3),&args[4],corpus));
+            println!("{}",build::equiv::term_difference(&read(2),&read(3),&args[4]));
         }
         Some("build-env") => {
             // build-env MODULES META DIR: the snapshot of an environment exported per module with its elaboration data,
@@ -187,33 +184,6 @@ fn command() {
                     None => println!("{a}: not found"),
                 }
             }
-        }
-        Some("run") => {
-            // run ENV CORPUS EXPORT OUT [--only RANGES] [--qlog DIR] [--module-env] [-Dname=value] [-v]: elaborate
-            // the corpus and gate each declaration against stock's export EXPORT (run.rs, gate.rs); with
-            // --module-env, each declaration sees its module's environment (its import closure and itself),
-            // otherwise the whole snapshot's.
-            run(elab::Elab::new(load(&args[2])), &args);
-        }
-        Some("corpus-dump") => {
-            // corpus-dump ENV LINE.jsonl EXPORT OUT: replay one positioned corpus line and retain its terms.
-            let mut m=load(&args[2]);
-            m.modules=Some(modules::Modules::load(std::path::Path::new(&args[2]),&mut m.st.names,&m.env));
-            let out=std::path::Path::new(&args[5]);
-            let source=out.parent().unwrap().join("syntax.txt");
-            let state:serde_json::Value=serde_json::from_slice(&std::fs::read(out.parent().unwrap().join("command.json")).unwrap()).unwrap();
-            tactic_dump::init(&source,out,0,state["end"].as_u64().unwrap() as u32,&args[6..]);
-            let options: Vec<_> = state["options"].as_object().expect("corpus options").iter()
-                .map(|(name, value)| (name.clone(), value.to_string())).collect();
-            for (name, value) in &options { m.project_opts.set(name, value); }
-            let mut e=elab::Elab::new(m);
-            e.project_options.extend(options);
-            tactic_dump::options(&mut e);
-            run::run(&mut e,&args[3],&args[4],&args[5],&run::Options {only:None,verbose:false,module_env:true});
-        }
-        Some("replay") => {
-            // replay ENV LOGDIR [--only RANGES] [-v]: run the core over a query log.
-            replay(elab::Elab::new(load(&args[2])), &args);
         }
         Some("type") => {
             let m = load(&args[2]);
@@ -312,99 +282,6 @@ fn command() {
     }
 }
 
-fn run(mut e: elab::Elab<meta::Meta>, args: &[String]) {
-    let mut only = None;
-    let mut verbose = false;
-    let mut module_env = false;
-    {
-        let m = &mut e.m;
-        m.modules = Some(modules::Modules::load(std::path::Path::new(&args[2]), &mut m.st.names, &m.env));
-    }
-    let mut i = 6;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--only" => {
-                only = Some(parse_ranges(&args[i + 1]));
-                i += 1;
-            }
-            "--qlog" => {
-                let m = &mut e.m;
-                m.qlog = Some(Box::new(qlog::QLog::new(&args[i + 1], m)));
-                i += 1;
-            }
-            "-v" => verbose = true,
-            "--module-env" => module_env = true,
-            a if a.starts_with("-D") => {
-                let (k, v) = a[2..].split_once('=').expect("-Dname=value");
-                e.m.project_opts.set(k, v);
-                e.project_options.push((k.to_owned(), v.to_owned()));
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    run::run(&mut e, &args[3], &args[4], &args[5], &run::Options { only, verbose, module_env });
-    let x = &e.m.xcache;
-    eprintln!("instance answers from earlier declarations: {} reused, {} not read for the hidden target, {} stored", x.hits, x.refused, x.stores);
-    let x = &e.m.xcands;
-    eprintln!("instance candidates from earlier declarations: {} reused, {} not read for the hidden target, {} stored", x.hits, x.refused, x.stores);
-    let x = &e.m.lasting;
-    eprintln!("instantiated constants from earlier declarations: {} reused, {} stored", x.hits.get(), x.stores);
-    let st = &e.m.st;
-    let (pl, pls) = st.lv.persisted_len();
-    eprintln!("persistent segment: {} terms, {} levels, {} level lists", st.ex.persisted_len(), pl, pls);
-    if let Some(q) = &e.m.qlog {
-        eprintln!("query log: {} queries, {:.1} MB", q.queries, q.bytes as f64 / 1e6);
-    }
-    // The process ends here; tearing the environment down would only cost time.
-    std::mem::forget(e);
-}
-
-fn replay(mut e: elab::Elab<meta::Meta>, args: &[String]) {
-    let names = e.m.data_names;
-    let only = args.iter().position(|a| a == "--only").map(|i| parse_ranges(&args[i + 1]));
-    let verbose = args.iter().any(|a| a == "-v");
-    let mut files: Vec<_> = std::fs::read_dir(&args[3]).expect("log dir").map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "qlog")).collect();
-    files.sort();
-    let mut stats = qlog::Stats::default();
-    if std::env::var_os("LEAP_REUSE").is_some() {
-        let mut r = qlog::Reuse::default();
-        // LEAP_REUSE=CORPUS counts only reuse within a module of the corpus.
-        if let Some(path) = std::env::var_os("LEAP_REUSE").filter(|p| !p.is_empty()) {
-            use std::hash::{Hash, Hasher};
-            let text = std::fs::read_to_string(path).expect("corpus");
-            r.modules = Some(
-                text.lines()
-                    .map(|l| {
-                        let v: serde_json::Value = serde_json::from_str(l).unwrap_or_default();
-                        let mut h = std::collections::hash_map::DefaultHasher::new();
-                        v["module"].as_str().unwrap_or("").hash(&mut h);
-                        h.finish()
-                    })
-                    .collect(),
-            );
-        }
-        stats.reuse = Some(r);
-    }
-    for f in files {
-        let idx: usize = f.file_stem().unwrap().to_str().unwrap().parse().unwrap();
-        if only.as_ref().is_some_and(|o| !o.contains(&idx)) {
-            continue;
-        }
-        let bytes = std::fs::read(&f).unwrap();
-        let before: Vec<u64> = stats.kinds.iter().map(|k| k.instructions).collect();
-        qlog::replay_file(&mut e.m, names, &bytes, &mut stats);
-        if verbose {
-            let d: Vec<String> = stats.kinds.iter().zip(&before).map(|(k, b)| format!("{:.1}", (k.instructions - b) as f64 / 1e6)).collect();
-            eprintln!("decl {idx}: {} M", d.join(" "));
-        }
-    }
-    qlog::print_stats(&stats);
-    if let Some(r) = &stats.reuse {
-        r.print();
-    }
-}
-
 /// Load the environment snapshot and its elaboration data.
 pub fn load(env_dir: &str) -> meta::Meta {
     load_from(std::path::Path::new(env_dir), None)
@@ -440,17 +317,4 @@ fn load_from(dir: &std::path::Path, artifacts_dir: Option<&std::path::Path>) -> 
     m.initialize_instance_view();
     m.st.set_checkpoint();
     m
-}
-
-/// `1,3,5-9` as a list of indices.
-fn parse_ranges(s: &str) -> Vec<usize> {
-    let mut v = Vec::new();
-    for part in s.split(',') {
-        if let Some((a, b)) = part.split_once('-') {
-            v.extend(a.parse::<usize>().unwrap()..=b.parse::<usize>().unwrap());
-        } else {
-            v.push(part.parse().unwrap());
-        }
-    }
-    v
 }

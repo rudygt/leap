@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# remote-job submit CMD... | submit-land | status ID | logs ID [-f] | wait ID | cancel ID | list: remote-run's jobs and
+# remote-job submit CMD... | submit-land BRANCH | status ID | logs ID [-f] | wait ID | cancel ID | list: remote-run's jobs and
 # landings, which the host owns rather than the caller's shell (remote-run and land hand it these subcommands).
 #   submit  records the job in $R/jobs/ID (the caller's environment, directory and commit, and its checkout's uncommitted
 #           and untracked files as a snapshot), starts it as the systemd user unit leap-job-ID (job-run.sh: remote-run
 #           CMD over that snapshot), prints ID and returns. The caller may exit, edit its checkout or remove it: the job
 #           runs what was submitted, and its outputs come back to the checkout (made again from the snapshot if it is
 #           gone).
-#   submit-land  the same for `land` of the caller's checkout (land submit): it runs in that checkout, which it merges
-#           and pushes; the event says whether it is on main (`landed`) or why it was refused.
+#   submit-land  the same for `land BRANCH` (land submit BRANCH) of a branch pushed to origin, which it merges and
+#           pushes with no checkout of it, and resumes the stopped gate VMs for its CI (land warm); the event says
+#           whether it is on main (`landed`) or why it was refused.
 #   status  the job's state (queued, syncing, running, collecting, then done or failed with its exit status, or
 #           cancelled), its command, directory, VM and times.
 #   logs    its stdout and stderr so far (-f: and then as they come, until it ends).
@@ -36,11 +37,12 @@ case ${1:-} in
     [ "$1" = submit ] || kind=land
     shift
     [ "$kind" = land ] || [ $# -gt 0 ] || { echo "usage: remote-run submit CMD..." >&2; exit 2; }
-    [ "$kind" != land ] || [ $# -le 1 ] || { echo "usage: land submit [BRANCH]" >&2; exit 2; }
+    [ "$kind" != land ] || [ $# = 1 ] || { echo "usage: land submit BRANCH (a branch pushed to origin)" >&2; exit 2; }
     # The job's end goes to the submitting agent's T3 thread, which T3 names in the agent's environment.
     [ -n "${T3CODE_THREAD_ID:-}" ] || { echo "remote-run submit: no T3 thread to send the job's end to (T3CODE_THREAD_ID is unset); submit from an agent's shell, or run the command inline with remote-run CMD" >&2; exit 2; }
     cwd=$(pwd -P)
-    if [ "$kind" = land ] && [ $# -eq 1 ]; then
+    # A landing's job lands a branch pushed to origin (land BRANCH), checked here so that a wrong name fails at once.
+    if [ "$kind" = land ]; then
       top=$HOME/code/leap
       ref_name=${1#origin/}
       git -C "$top" fetch -q origin
@@ -55,13 +57,13 @@ case ${1:-} in
     J=$jobs/$id
     mkdir -p "$J/snapshot"
     chmod 700 "$J"
-    if [ $# -gt 0 ]; then printf '%s\0' "$@" > "$J/argv"; else : > "$J/argv"; fi
+    printf '%s\0' "$@" > "$J/argv"
     env -0 > "$J/env"
     printf '%s\n' "$cwd" > "$J/cwd"
     printf '%s\n' "$top" > "$J/top"
     printf '%s\n' "$T3CODE_THREAD_ID" > "$J/thread"
     echo "$kind" > "$J/kind"
-    if [ "$kind" = land ] && [ $# -eq 1 ]; then
+    if [ "$kind" = land ]; then
       printf '%s\n' "$ref_sha" > "$J/sha"
       git -C "$top" rev-parse --path-format=absolute --git-common-dir > "$J/repo"
       : > "$J/changed"; : > "$J/deleted"
@@ -86,6 +88,9 @@ case ${1:-} in
       echo "remote-run submit: starting the job's unit leap-job-$id failed" >&2
       exit 1
     }
+    # A landing's CI follows its merge and compile check within minutes: the stopped gate VMs resume meanwhile (land
+    # warm), so that its shards wait out less of their disks' restore.
+    [ "$kind" != land ] || "$REMOTE_DIR/land" warm > /dev/null || true
     echo "$id"
     ;;
   status)

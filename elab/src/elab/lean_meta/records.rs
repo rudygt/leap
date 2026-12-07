@@ -152,6 +152,116 @@ const TAGS: [Tag; 15] = [Tag::Meta, Tag::Noncomputable, Tag::AuxRecursor, Tag::C
     Tag::Protected, Tag::Namespace, Tag::ElabAsElim, Tag::MatchPattern, Tag::ElabWithoutExpectedType, Tag::Recursive, Tag::CoeDecl,
     Tag::CompletionBlackList];
 
+
+/// Fixed non-simp, non-grind decoded extensions (after stripping any `_private.<mod>.0.` prefix)
+/// whose entries come exclusively from one known `Record` variant.
+const FIXED_NON_DYNAMIC_EXTS: &[&str] = &[
+    "Lean.declRangeExt",
+    "Lean.Meta.instanceExtension",
+    "reducibilityCore",
+    "reducibilityExtra",
+    "Lean.Meta.Ext.extExtension",
+    "Lean.Meta.coeExt",
+    "Lean.Meta.Grind.symbolPrioExt",
+    "eqnsAttribute",
+    "Lean.Meta.Rfl.reflExt",
+    "Lean.Meta.Monotonicity.monotoneExt",
+    "Lean.Meta.congrExtension",
+    "Lean.Meta.defaultInstanceExtension",
+    "Lean.aliasExtension",
+    "Lean.extraModUses",
+    "Lean.indirectModUseExt",
+    "Lean.Elab.Structural.eqnInfoExt",
+    "Lean.Elab.WF.eqnInfoExt",
+    "Lean.Elab.PartialFixpoint.eqnInfoExt",
+    "Lean.Meta.customEliminatorExt",
+    "Lean.Meta.unificationHintExtension",
+    "Lean.noConfusionExt",
+    "Lean.sparseCasesOnExt",
+    "Lean.Meta.sparseCasesOnInfoExt",
+    "Lean.Meta.congrKindsExt",
+    "Lean.Meta.funIndInfoExt",
+    "Lean.structureExt",
+    "Lean.Meta.Match.Extension.extension",
+    "Lean.classExtension",
+    "Lean.auxParentProjInfoExt",
+    "Lean.projectionFnInfoExt",
+    "Lean.metaExt",
+    "Lean.noncomputableExt",
+    "Lean.auxRecExt",
+    "Lean.Meta.matcherLikeExt",
+    "Lean.defeqAttr",
+    "Lean.backwardDefeqAttr",
+    "Lean.protectedExt",
+    "Lean.namespacesExt",
+    "Lean.Elab.Term.elabAsElim",
+    "Lean.matchPatternAttr",
+    "Lean.Elab.Term.elabWithoutExpectedTypeAttr",
+    "recExt",
+    "Lean.Meta.coeDeclAttr",
+    "Lean.Meta.completionBlackListExt",
+];
+
+/// Conservative filter: whether `native(rt, env, r)` can produce any `RecordEntry` targeting extension `ext`.
+/// Used by `env::catch_up`, `env::retired_view`, and `env::sync_version` to skip decoding unrelated native records.
+pub(super) fn record_could_target(r: &Record, ext: &str) -> bool {
+    let ext = ext.rsplit_once(".0.").map_or(ext, |(_, tail)| tail);
+    match r {
+        Record::DeclRanges { .. } => ext == "Lean.declRangeExt",
+        Record::Instance { .. } => ext == "Lean.Meta.instanceExtension",
+        Record::Reducibility { .. } => matches!(ext, "reducibilityCore" | "reducibilityExtra"),
+        Record::Ext { .. } => ext == "Lean.Meta.Ext.extExtension",
+        Record::Coe { .. } => ext == "Lean.Meta.coeExt",
+        Record::GrindSymbolPrio { .. } => ext == "Lean.Meta.Grind.symbolPrioExt",
+        Record::Eqns { .. } => ext == "eqnsAttribute",
+        Record::Refl { .. } => ext == "Lean.Meta.Rfl.reflExt",
+        Record::PartialFixpointMonotone { .. } => ext == "Lean.Meta.Monotonicity.monotoneExt",
+        Record::Congr { .. } => ext == "Lean.Meta.congrExtension",
+        Record::DefaultInstance { .. } => ext == "Lean.Meta.defaultInstanceExtension",
+        Record::Alias { .. } => ext == "Lean.aliasExtension",
+        Record::ExtraModUse { .. } => ext == "Lean.extraModUses",
+        Record::IndirectModUse { .. } => ext == "Lean.indirectModUseExt",
+        Record::StructuralRec { .. } => ext == "Lean.Elab.Structural.eqnInfoExt",
+        Record::CustomEliminator { .. } => ext == "Lean.Meta.customEliminatorExt",
+        Record::UnificationHint { .. } => ext == "Lean.Meta.unificationHintExtension",
+        Record::NoConfusion { .. } => ext == "Lean.noConfusionExt",
+        Record::SparseCasesOn { .. } => matches!(ext, "Lean.sparseCasesOnExt" | "Lean.Meta.sparseCasesOnInfoExt"),
+        Record::CongrKinds { .. } => ext == "Lean.Meta.congrKindsExt",
+        Record::FunIndInfo { .. } => ext == "Lean.Meta.funIndInfoExt",
+        Record::Structure { .. } => ext == "Lean.structureExt",
+        Record::Matcher { .. } => ext == "Lean.Meta.Match.Extension.extension",
+        Record::Class { .. } => ext == "Lean.classExtension",
+        Record::AuxParentProjection { .. } => ext == "Lean.auxParentProjInfoExt",
+        Record::Projection { .. } => ext == "Lean.projectionFnInfoExt",
+        Record::Tag(tag, _) => match tag {
+            Tag::Meta => ext == "Lean.metaExt",
+            Tag::Noncomputable => ext == "Lean.noncomputableExt",
+            Tag::AuxRecursor => ext == "Lean.auxRecExt",
+            Tag::CtorElim => ext == "Lean.sparseCasesOnExt",
+            Tag::MatcherLike => ext == "Lean.Meta.matcherLikeExt",
+            Tag::Defeq => ext == "Lean.defeqAttr",
+            Tag::BackwardDefeq => ext == "Lean.backwardDefeqAttr",
+            Tag::Protected => ext == "Lean.protectedExt",
+            Tag::Namespace => ext == "Lean.namespacesExt",
+            Tag::ElabAsElim => ext == "Lean.Elab.Term.elabAsElim",
+            Tag::MatchPattern => ext == "Lean.matchPatternAttr",
+            Tag::ElabWithoutExpectedType => ext == "Lean.Elab.Term.elabWithoutExpectedTypeAttr",
+            Tag::Recursive => ext == "recExt",
+            Tag::CoeDecl => ext == "Lean.Meta.coeDeclAttr",
+            Tag::CompletionBlackList => ext == "Lean.Meta.completionBlackListExt",
+            Tag::WfRec => ext == "Lean.Elab.WF.eqnInfoExt",
+            Tag::PartialFixpoint => ext == "Lean.Elab.PartialFixpoint.eqnInfoExt",
+            _ => false,
+        },
+        Record::NoIndex { .. } | Record::Macro { .. } | Record::TermElab { .. } | Record::DeprecatedArg { .. } => false,
+        Record::SimpThm { .. } | Record::SimpUnfold { .. } | Record::SimpUnfoldThms { .. } | Record::Simproc { .. }
+        | Record::GrindCases { .. } | Record::GrindExt { .. } | Record::GrindFunCC { .. } | Record::GrindInj { .. }
+        | Record::GrindEmatch { .. } => {
+            !FIXED_NON_DYNAMIC_EXTS.contains(&ext)
+        }
+    }
+}
+
 /// The `RecordEntry`s of native record `r`, made in `env`, and whether they are final: those of a declaration `env`
 /// does not have yet are made again once it does. A build module's entries reach Lean's extension states and its
 /// export only this way: a record kind without a `Leap.*Entries` producer here, or an extension missing from

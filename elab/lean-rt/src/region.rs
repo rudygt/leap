@@ -417,11 +417,18 @@ impl Compactor {
         Compactor { base, size: 0, at: rustc_hash::FxHashMap::default(), deps, replacements: Vec::new() }
     }
 
+    /// Sentinel stored in `self.at` while an object's children are on the traversal stack (cycle detection).
+    const IN_PROGRESS: usize = usize::MAX;
+
     /// The address object `o` is written at: a dependency's base-relative address, or one this compactor gave.
+    #[inline]
     fn known(&self, o: O) -> Option<usize> {
         let a = o as usize;
         if let Some(&x) = self.at.get(&a) {
-            return Some(x);
+            return (x != Self::IN_PROGRESS).then_some(x);
+        }
+        if self.deps.is_empty() {
+            return None;
         }
         self.deps.iter().find(|d| a >= d.begin && a < d.begin + d.size).map(|d| d.base + (a - d.begin))
     }
@@ -463,20 +470,31 @@ impl Compactor {
         // hash and other bytes (a part is below 4 GiB).
         let mut shared: rustc_hash::FxHashMap<u64, (u32, u32)> = rustc_hash::FxHashMap::default();
         let mut colliding: rustc_hash::FxHashMap<u64, Vec<(u32, u32)>> = rustc_hash::FxHashMap::default();
-        let mut b: Vec<u8> = Vec::new();
-        let mut out = vec![0u8; HEADER + 8];
+        let mut b: Vec<u8> = Vec::with_capacity(64);
+        let mut out = Vec::with_capacity(4096);
+        out.resize(HEADER + 8, 0);
         let mut has_closures = false;
         let mut has_mutable_cells = false;
         // Each closure's function name, by the closure.
         let mut fun_names: rustc_hash::FxHashMap<usize, O> = rustc_hash::FxHashMap::default();
-        // The objects whose children are being written: an object met again among them is a cycle, which only a
-        // reference may close (its offset is taken before its value is written).
-        let mut open: rustc_hash::FxHashSet<usize> = rustc_hash::FxHashSet::default();
-        let mut todo: Vec<(O, bool)> = vec![(root, false)];
+        let mut todo: Vec<(O, bool)> = Vec::with_capacity(256);
+        todo.push((root, false));
         while let Some((mut o, children_done)) = todo.pop() {
             // A reference's address is known before its value is written (its second visit).
-            if is_scalar(o) || !children_done && self.known(o).is_some() {
+            if is_scalar(o) {
                 continue;
+            }
+            if !children_done {
+                let a = o as usize;
+                if let Some(&x) = self.at.get(&a) {
+                    if x == Self::IN_PROGRESS {
+                        return Err(fail("a cycle of objects not through a reference".into()));
+                    }
+                    continue;
+                }
+                if !self.deps.is_empty() && self.deps.iter().any(|d| a >= d.begin && a < d.begin + d.size) {
+                    continue;
+                }
             }
             unsafe {
                 if tag(o) == EXTERNAL {
@@ -488,19 +506,26 @@ impl Compactor {
                             r
                         }
                     };
-                    if is_scalar(r) || !children_done && self.known(r).is_some() {
+                    if is_scalar(r) {
                         continue;
+                    }
+                    if !children_done {
+                        let ra = r as usize;
+                        if let Some(&x) = self.at.get(&ra) {
+                            if x == Self::IN_PROGRESS {
+                                return Err(fail("a cycle of objects not through a reference".into()));
+                            }
+                            continue;
+                        }
+                        if !self.deps.is_empty() && self.deps.iter().any(|d| ra >= d.begin && ra < d.begin + d.size) {
+                            continue;
+                        }
                     }
                     o = r;
                 }
                 let t = tag(o);
                 if !children_done {
-                    if self.at.contains_key(&(o as usize)) {
-                        continue;
-                    }
-                    if !open.insert(o as usize) {
-                        return Err(fail("a cycle of objects not through a reference".into()));
-                    }
+                    self.at.insert(o as usize, Self::IN_PROGRESS);
                     todo.push((o, true));
                     match t {
                         _ if t <= MAX_CTOR_TAG => todo.extend((0..ctor_num_objs(o)).map(|i| (ctor_get(o, i), false))),
@@ -526,7 +551,6 @@ impl Compactor {
                                 // Its offset before its value's, which may point back to it.
                                 self.at.insert(o as usize, part_base + out.len());
                                 out.resize(out.len() + 16, 0);
-                                open.remove(&(o as usize));
                             }
                             todo.push((v, false));
                         }
@@ -542,12 +566,15 @@ impl Compactor {
                     }
                     continue;
                 }
-                open.remove(&(o as usize));
                 let ptr = |x: O| -> u64 {
                     if is_scalar(x) {
                         return x as u64;
                     }
-                    let x = replaced.get(&(x as usize)).map_or(x, |r| r.0);
+                    let x = if !replaced.is_empty() && tag(x) == EXTERNAL {
+                        replaced.get(&(x as usize)).map_or(x, |r| r.0)
+                    } else {
+                        x
+                    };
                     if is_scalar(x) {
                         return x as u64;
                     }
@@ -651,10 +678,12 @@ impl Compactor {
                     continue;
                 }
                 let key = {
-                    use std::hash::{BuildHasher, Hasher};
-                    let mut h = rustc_hash::FxBuildHasher.build_hasher();
-                    h.write(&b);
-                    h.finish()
+                    let mut h: u64 = 0;
+                    for chunk in b.chunks_exact(8) {
+                        let w = u64::from_ne_bytes(chunk.try_into().unwrap());
+                        h = (h.rotate_left(5) ^ w).wrapping_mul(0x517cc1b727220a95);
+                    }
+                    h
                 };
                 let entry = (u32::try_from(off).map_err(|_| fail("a part of 4 GiB or more".into()))?, b.len() as u32);
                 let equal = |&(c, len): &(u32, u32)| len == entry.1 && out[c as usize..(c + len) as usize] == b[..];

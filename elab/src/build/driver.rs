@@ -589,19 +589,27 @@ fn build_with(
     let mut save_lane_learning = false;
     let out: &Path = if let Some(lanes) = lanes {
         assert!(memory.is_none(), "the lanes' parent forks before starting a sampler");
-        // The parser extension's state for the imports every lane's target starts with, folded once here.
-        if let Some((target, layer)) = crate::elab::lean_meta::parser_prefix(&cx.e, &planned_modules) {
-            let modules = cx.e.m.modules.as_ref().expect("the build's modules");
-            let name = cx.e.m.st.names.display(modules.name(target)).to_string();
-            enter_module(&mut cx, &name);
-            cx.e.lean_meta_warm_parser_prefix(layer);
+        // Hot scoped extensions' states for the dependency-image imports every lane's target starts with, folded once here.
+        let mut entered_target = None;
+        for (ext_name, target, layer) in crate::elab::lean_meta::scoped_prefixes(&cx.e, &planned_modules) {
+            if entered_target != Some(target) {
+                let modules = cx.e.m.modules.as_ref().expect("the build's modules");
+                let name = cx.e.m.st.names.display(modules.name(target)).to_string();
+                enter_module(&mut cx, &name);
+                entered_target = Some(target);
+            }
+            cx.e.lean_meta_warm_scoped_prefix(ext_name, layer);
+        }
+        if entered_target.is_some() {
+            crate::elab::lean_meta::warm_unmodified_export_empty(&mut cx.e);
+            crate::elab::lean_meta::on_zygote_restore(&cx.e, "", true);
+            cx.e.m.root_kernels.close();
         }
         crate::elab::lean_meta::freeze_import_layers();
         let cached = cache.as_ref().map(|cache| super::checkpoint::CacheInputs { cache, base, set_hashes: &set_hashes, settings: &settings, leap_only });
         let mut zygote = super::checkpoint::Zygote::new(&mut cx, &layout, &selected, lanes, &mut held, cached);
         zygote.publish_cached();
         if zygote.remaining_unpublished() > 1 {
-            crate::elab::lean_meta::note_file_mappings();
             zygote.build_image_caches();
             crate::elab::return_freed_memory();
         }
@@ -615,6 +623,7 @@ fn build_with(
         let index = match recovery::fork_lanes(lanes, out, shared, &mut zygote) {
             recovery::Fork::Parent(code) => {
                 // The lanes handed the zygote what they prepared and resolved: it keeps them for later runs.
+                zygote.save_persisted_learned(&crate::artifact::hex(&set.key()));
                 crate::elab::lean_meta::finish_run::<crate::meta::Meta>();
                 drop(zygote);
                 drop(cx.e.m.kernel.take());
@@ -623,6 +632,8 @@ fn build_with(
             }
             recovery::Fork::Lane(index) => index,
         };
+        // Before anything maps an image of the lane's own.
+        crate::elab::lean_meta::note_inherited_images();
         save_lane_learning = zygote.remaining_unpublished() > 1;
         zygote.forget_in_lane();
         // The lane: its own counters, persisted terms, recovery state, sampler and kernel worker, and its plan.
@@ -657,7 +668,8 @@ fn build_with(
             kernel_setup = crate::instr::count_with_workers() - kernel_start;
         }
         stripe = Stripe::from_env();
-        lane = Some(stripe.as_ref().expect("a lane's stripe").plan(&layout, &selected, &held.present).1);
+        let module = std::env::var("LEAP_BUILD_MODULE").expect("the lane's module").parse().expect("a module index");
+        lane = Some(stripe.as_ref().expect("a lane's stripe").forked(&layout, module, &held.present));
         &lane_out
     } else if *startup_only {
         return Some(0);
@@ -1030,6 +1042,8 @@ fn build_with(
         drop(cx);
     }
     drop(memory);
+    if recovery::in_lane() {
+    }
     eprintln!("build state released: {:.3} G instructions", (crate::instr::count_with_workers() - teardown) as f64 / 1e9);
     let build_instructions = crate::instr::count_with_workers() - startup - kernel_setup;
     if let Some(stripe) = &stripe { stripe.report_restores(); }
@@ -1546,18 +1560,40 @@ pub(super) fn cache_key(layout: &Layout, base: &crate::artifact::Hash, set_hashe
 }
 
 pub(super) fn enter_module(cx: &mut Cx, m: &str) -> crate::name::Name {
+    let name = enter_module_engine(cx, m);
+    // Lean code run for the module sees what a build of it imports, as the engine does.
+    enter_module_lean_meta(cx);
+    name
+}
+
+/// Enter module `m` in the native engine without updating `lean_meta`'s view (used by zygote restores,
+/// which only call `enter_module_lean_meta` on the few restored modules that need parser pre-decoding).
+pub(super) fn enter_module_engine(cx: &mut Cx, m: &str) -> crate::name::Name {
     cx.e.m.project_opts = Default::default();
     cx.e.project_options.clear();
     cx.e.m.opts = cx.e.m.project_opts;
     let name = crate::meta::discr::parse_name(&mut cx.e.m.st.names, m);
     cx.e.m.enter_module(name);
     cx.e.refused_consts.clear();
-    // Lean code run for the module sees what a build of it imports, as the engine does.
-    let (view, order) = (cx.e.m.module_view(), cx.e.m.module_import_order());
-    crate::elab::lean_meta::enter_module(&cx.e, &view, &order);
     // Theorems made of constants under one module's entries.
     cx.e.simp_const_thms.clear();
     name
+}
+
+pub(super) fn enter_module_restore(cx: &mut Cx, m: &str) -> crate::name::Name {
+    cx.e.m.project_opts = Default::default();
+    cx.e.project_options.clear();
+    cx.e.m.opts = cx.e.m.project_opts;
+    let name = crate::meta::discr::parse_name(&mut cx.e.m.st.names, m);
+    cx.e.m.enter_module_for_restore(name);
+    cx.e.refused_consts.clear();
+    cx.e.simp_const_thms.clear();
+    name
+}
+
+pub(super) fn enter_module_lean_meta(cx: &Cx) {
+    let (view, order) = (cx.e.m.module_view(), cx.e.m.module_import_order());
+    crate::elab::lean_meta::enter_module(&cx.e, &view, &order);
 }
 
 /// Build module `m` of the project: its header, then each command parsed with the parser state the commands
@@ -2940,9 +2976,14 @@ fn write_artifact(cx: &mut Cx, m: &str, k: usize, start: usize, consts: &[&crate
     let ir_decls = regions.as_ref().map(|r| r.ir_decls.clone());
     let data = ModuleData { imports: module.imports.clone(), parser: parser.clone(),
         visibility: visibility.clone(), renames, recursion: cx.e.recursion_json(start), partial_axioms, entries_immutable, ir_immutable, ir_exts: ir_exts.clone(), ir_decls: ir_decls.clone(), cold_entries_immutable, cold_entries_exts: cold_entries_exts.clone() };
-    let artifact = store_artifact(cx, k, crate::artifact::Origin::Built, consts, records, &data, regions.as_ref(), kernel)?;
-    if regions.is_some() {
+    // A forked lane without a stock comparison builds this single module and exits immediately; skip
+    // re-opening the artifact, installing its entries, and updating root-kernel sources that die with the lane.
+    let terminal_lane = recovery::in_lane() && cx.reference.is_none();
+    let artifact = store_artifact_opt(cx, k, crate::artifact::Origin::Built, consts, records, &data, regions.as_ref(), kernel, !terminal_lane)?;
+    if let Some(artifact) = artifact && regions.is_some() {
         crate::elab::lean_meta::install_module_entries(&mut cx.e, m, &artifact, entries_immutable, cold_entries_immutable, cold_entries_exts, ir_immutable, ir_exts, ir_decls)?;
+    } else if terminal_lane {
+        crate::elab::lean_meta::finish_terminal_lane_write(&mut cx.e, m);
     }
     Ok(())
 }
@@ -2952,11 +2993,18 @@ fn write_artifact(cx: &mut Cx, m: &str, k: usize, start: usize, consts: &[&crate
 #[allow(clippy::too_many_arguments)]
 fn store_artifact(cx: &mut Cx, k: usize, origin: crate::artifact::Origin, consts: &[&crate::env::Const], records: &[crate::record::Record], data: &ModuleData,
     regions: Option<&crate::elab::lean_meta::ExportedRegions>, kernel: (crate::artifact::Hash, Vec<u8>)) -> Result<crate::artifact::Artifact, String> {
+    Ok(store_artifact_opt(cx, k, origin, consts, records, data, regions, kernel, true)?.expect("opened artifact"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_artifact_opt(cx: &mut Cx, k: usize, origin: crate::artifact::Origin, consts: &[&crate::env::Const], records: &[crate::record::Record], data: &ModuleData,
+    regions: Option<&crate::elab::lean_meta::ExportedRegions>, kernel: (crate::artifact::Hash, Vec<u8>), install_for_next: bool) -> Result<Option<crate::artifact::Artifact>, String> {
     use crate::artifact::Section;
     let module_data = serde_json::to_vec(data).expect("module data");
     let constants = super::write::Writer::checkpoint(&cx.e.m.st, consts, &cx.e.m.env);
     let records_bytes = crate::record_bin::encode(&cx.e.m.st.names, records);
     let header = cx.artifacts.header(k, origin);
+    let manifest = cx.artifacts.manifest_refs(k);
     let mut sections = vec![(Section::Constants, &constants[..]), (Section::Records, &records_bytes[..]), (Section::Module, &module_data[..]), (Section::Kernel, &kernel.1[..])];
     if let Some(regions) = regions {
         sections.push((Section::Entries, &regions.entries.bytes));
@@ -2965,10 +3013,13 @@ fn store_artifact(cx: &mut Cx, k: usize, origin: crate::artifact::Origin, consts
         }
         sections.push((Section::Ir, &regions.ir.bytes));
     }
-    let hash = crate::artifact::store(&cx.artifacts.dir, &header, &cx.artifacts.manifest(k), &sections).map_err(|e| format!("storing the artifact: {e}"))?;
+    let hash = crate::artifact::store_refs(&cx.artifacts.dir, &header, &manifest, &sections).map_err(|e| format!("storing the artifact: {e}"))?;
+    cx.artifacts.set(k, hash, origin);
+    if !install_for_next {
+        return Ok(None);
+    }
     let artifact = crate::artifact::Artifact::open(&cx.artifacts.dir, &hash)?;
     cx.artifacts.record_partial_axioms(k, &cx.e.m.st, consts.iter().copied(), &data.visibility);
-    cx.artifacts.set(k, hash, origin);
     cx.artifacts.set_kernel(k, kernel.0);
     // An import root of a later module may import this one: its kernel takes the section the module committed.
     let (offset, len, kernel_hash) = artifact.place(Section::Kernel)?;
@@ -2977,7 +3028,7 @@ fn store_artifact(cx: &mut Cx, k: usize, origin: crate::artifact::Origin, consts
     let sources = &mut cx.e.m.root_kernels.sources;
     sources.imported.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at));
     sources.partial_axioms = cx.artifacts.partial_axioms().to_vec();
-    Ok(artifact)
+    Ok(Some(artifact))
 }
 
 /// The constants the constants `cs` mention, in their types and values.

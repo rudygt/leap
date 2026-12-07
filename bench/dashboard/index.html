@@ -381,8 +381,6 @@ function coverageMetrics() {
         small: r.parts.small && [r.parts.small.compatible, r.parts.small.expected] })) },
     { key: 'e2e', name: 'Aeneas closure', names: {}, rows: rows(DATA.e2e, r => Object.fromEntries(Object.entries(r.packages).map(([k, x]) => [k, [x.e2e, x.total]]))) },
     { key: 'tests', name: 'Lean tests', names: {}, rows: rows(DATA.tests, r => Object.fromEntries(Object.entries(r.dirs).map(([k, d]) => [k, d.pass]))) },
-    { key: 'boards', name: 'Declaration boards', names: { term: 'term-elab', ...Object.fromEntries(PS.map(s => [s.key, `verification ${s.name}`])) },
-      rows: rows(DATA.validate, r => ({ term: r.term && r.term.pass, ...Object.fromEntries(PS.map(s => [s.key, r.verification && r.verification[s.key] && r.verification[s.key].pass])) })) },
     { key: 'selfhost', name: 'Self-hosted toolchain', names: { tests: 'Lean test sample', core: 'Core guards' },
       rows: rows(DATA.validate.filter(r => r.selfhost && r.selfhost.report == null),
         r => ({ tests: [r.selfhost.tests.pass, r.selfhost.tests.total], core: [r.selfhost.core.compatible, r.selfhost.core.expected] })) },
@@ -508,16 +506,6 @@ function render() {
     marker(svg, shape, 6, 6.5, css('--ink-2'));
     item.append(`${name} (${n})`);
   }
-  // The latest run of each shape: the user path's (the headline), and the milestone's own run of Mathlib as the workspace.
-  for (const [lm, title] of [[lastOf(S.milestone), 'As a project\'s dependency'],
-    [lastOf(S.msAll.filter(p => p.shape === 'root' && p.method === 'milestone')), 'As the workspace']]) {
-    if (!lm) continue;
-    const f = el('div', { class: 'facts' }, c), fact = (k, v) => { const d = el('div', {}, f, k + ' '); el('b', {}, d, v); };
-    fact(title, `${fmtDate(lm.t)}, ${short(lm.r)}`);
-    fact('Peak RAM, leap / stock', `${gibOf(lm.r.leap.peakCgroup)} / ${gibOf(lm.r.stock.peakCgroup)} (median of ${lm.r.stock.runs})`);
-    if (lm.pss != null) fact('Pss at peak, leap / stock', `${gibOf(lm.r.leap.peakPss)} / ${gibOf(lm.r.stock.peakPss)}`);
-    fact('Wall, leap / stock', `${fmt(lm.r.leap.wallSeconds)} s / ${fmt(lm.r.stock.wallSeconds)} s`);
-  }
 
   // Heartbeats: the nightly's per-command report against stock (G2 of ideas/heartbeats.md), and its determinism check (G3).
   const hbg = document.getElementById('heartbeats-grid'); hbg.replaceChildren();
@@ -525,9 +513,6 @@ function render() {
   if (S.hb.length) {
     lineChart(c, S.hb.map(p => ({ ...p, values: { v: p.v }, note: { v: `${fmt(p.over)} of ${fmt(p.commands)} commands over stock` } })),
       [{ key: 'v', name: 'leap ÷ stock', color: '--s1' }], { value: times, min: 0, ref: { value: 1, label: 'stock' } });
-    const lh = lastOf(S.hb), f = el('div', { class: 'facts' }, c), fact = (k, v) => { const d = el('div', {}, f, k + ' '); el('b', {}, d, v); };
-    for (const [name, x] of Object.entries(lh.r.projects)) fact(name, `${fmt(x.over)} over stock of ${fmt(x.commands)}`);
-    if (lh.r.g3) fact('One lane vs eight (G3)', `${fmt(lh.r.g3.differ)} of ${fmt(lh.r.g3.commands)} commands differ`);
   } else {
     el('div', { class: 'empty' }, c, 'The nightly heartbeat report has not run yet; its first numbers appear here.');
   }
@@ -535,7 +520,7 @@ function render() {
   // Coverage: one history of every metric's share, and a chart for each metric with a part below 100%; the metrics at
   // 100% are the strip's.
   const covGrid = document.getElementById('coverage-grid'); covGrid.replaceChildren();
-  c = card(covGrid, 'Coverage over time', 'Each metric\'s share of passing or compatible items: projects\' modules built on own imports and compatible with stock, Lean core\'s declarations and IR, all of Mathlib, Aeneas\'s whole closure end to end, the Lean tests stock passes, the declaration boards\' corpus lines, and the self-hosted toolchain\'s checks.', true);
+  c = card(covGrid, 'Coverage over time', 'Each metric\'s share of passing or compatible items: projects\' modules built on own imports and compatible with stock, Lean core\'s declarations and IR, all of Mathlib, Aeneas\'s whole closure end to end, the Lean tests stock passes, and the self-hosted toolchain\'s checks.', true);
   lineChart(c, COV.flatMap(m => m.history.map(h => ({ t: h.t, label: h.label, values: { [m.key]: 100 * h.v / h.n }, note: { [m.key]: `${fmt(h.v)}/${fmt(h.n)}` } }))),
     COV.map(m => ({ key: m.key, name: m.name, color: m.color })), { min: 0, max: 100, value: covPct, tick: v => v + '%', height: 240 });
   for (const m of COV.filter(m => m.below.length)) {
@@ -592,17 +577,6 @@ function render() {
   const c = card(guards, 'Instructions, stock ÷ leap', 'Geometric mean over each project\'s guard modules (bench/file-build/guards.txt).');
   const geo = mods => geomean(Object.values(mods || {}).map(([o, s]) => s / o));
   lineChart(c, DATA.validate.map(r => ({ ...at(r), values: Object.fromEntries(PS.map(s => [s.key, r.guards[s.key] ? geo(r.guards[s.key].modules) : null])) })), PS, ratio);
-  const lr = [...DATA.validate].reverse().find(r => Object.keys(r.guards).length);
-  if (lr) {
-    const tb = el('table', {}, el('div', { class: 'scroll', style: 'margin-top:8px' }, c)), hr = el('tr', {}, el('thead', {}, tb));
-    for (const [h, n] of [['module', 0], ['leap (G)', 1], ['stock (G)', 1], ['stock ÷ leap', 1]]) el('th', n ? { class: 'n' } : {}, hr, h);
-    const body = el('tbody', {}, tb);
-    const mods = Object.values(lr.guards).flatMap(g => Object.entries(g.modules).map(([m, [o, s]]) => ({ m, o, s }))).sort((a, b) => a.s / a.o - b.s / b.o);
-    for (const x of mods) {
-      const tr = el('tr', {}, body);
-      el('td', { class: 'mono' }, tr, x.m); el('td', { class: 'n' }, tr, fmt(x.o / 1e9, 2)); el('td', { class: 'n' }, tr, fmt(x.s / 1e9, 2)); el('td', { class: 'n' }, tr, times(x.s / x.o));
-    }
-  }
   });
 
   // Memory.
@@ -683,41 +657,34 @@ function render() {
   lineChart(c, arenaRows, AC, ratio);
   });
 
-  // Landings and agents: one line, the details collapsed.
+  // Landings and agents.
   const ag = document.getElementById('agents-grid'); ag.replaceChildren();
   const H = DATA.agents || [], V = DATA.velocity || { landings: [], regressions: [] };
   const secs = s => Object.values(s.seconds).reduce((a, x) => a + x, 0);
-  const lh = H[H.length - 1], ll = (V.landings || []).slice(-1)[0], lg = (V.gates || []).slice(-1)[0];
   const open = V.regressions.filter(r => !r.fixed);
-  c = card(ag, 'Today', '', true);
-  const f = el('div', { class: 'facts' }, c), fact = (k, v) => { const d = el('div', {}, f, k + ' '); el('b', {}, d, v); };
-  if (lh) {
-    const all = lh.sessions, wall = all.reduce((a, s) => a + secs(s), 0), model = all.reduce((a, s) => a + s.seconds.model, 0);
-    fact('Agents in the last hour', `${all.length}, model time ${pct(wall ? 100 * model / wall : null)} of wall`);
-  }
-  if (ll) fact('Landings', `${ll.landings} on ${ll.day}, median ${fmt(ll.median / 60)} min`);
-  if (lg) fact('CI runs', `${lg.runs} on ${lg.day}, median ${fmt(lg.median / 60)} min, slot wait ${fmt(lg.wait / 60)} min`);
-  fact('Open regressions', fmt(open.length));
-  more(ag, 'Landing, CI and regression times', vbox => {
-  const vg = el('div', { class: 'grid' }, vbox);
+  const teams = [{ key: 'leap', name: 'Leap', color: '--s1' }, { key: 'kernel', name: 'Leap kernel', color: '--s2' }];
+  const teamShare = (sessions, team) => { const t = sessions.filter(s => s.team === team); const w = t.reduce((a, s) => a + secs(s), 0);
+    return w ? 100 * t.reduce((a, s) => a + s.seconds.model, 0) / w : null; };
+  c = card(ag, 'Model time ÷ wall time', 'The share of wall time agents spend generating or writing rather than waiting on builds, jobs and replies: each team\'s agents together, per hour.');
+  lineChart(c, H.map(r => ({ t: Date.parse(r.run), label: `${new Date(r.run).getHours()}:00`, values: Object.fromEntries(teams.map(s => [s.key, teamShare(r.sessions, s.key)])),
+    note: Object.fromEntries(teams.map(s => [s.key, `${r.sessions.filter(x => x.team === s.key).length} agents`])) })), teams, { min: 0, value: pct, tick: v => v + '%' });
   const minutes = v => fmt(v, 0) + ' min';
-  let c = card(vg, 'Landing wall time', 'Each landing, from its branch\'s first bench/remote/land since it last landed (refused attempts included) to its push on main; the line is each UTC day\'s median.');
+  c = card(ag, 'Landing wall time', 'Each landing, from its branch\'s first bench/remote/land since it last landed (refused attempts included) to its push on main; the line is each UTC day\'s median.');
   const days = Object.fromEntries((V.landings || []).map(r => [r.day, r]));
   lineChart(c, (V.lands || []).map(r => ({ t: Date.parse(r.time), title: `${r.branch} (${r.landed})`, values: { wall: r.wall / 60, median: days[r.time.slice(0, 10)]?.median / 60 },
     note: { wall: r.lands > 1 ? `${r.lands} lands` : '' } })), [{ key: 'wall', name: 'Landing', color: '--s1', points: true }, { key: 'median', name: 'Day\'s median', color: '--s2' }],
     { min: 0, value: minutes, tick: v => fmt(v) + ' min', label: 'Landing wall time' });
-  c = card(vg, 'CI wall time', 'The landing gate (bench/gate/gate.sh) per UTC day, from its slot to its verdict, and the wait for a slot; the limit is 30 minutes.');
+  c = card(ag, 'CI wall time', 'The landing gate (bench/gate/gate.sh) per UTC day, from its slot to its verdict, and the wait for a slot; the limit is 30 minutes.');
   lineChart(c, (V.gates || []).map(r => ({ t: Date.parse(r.time), title: r.day + ' UTC', values: { median: r.median / 60, p90: r.p90 / 60, wait: r.wait / 60, waitMax: r.waitMax / 60 },
     note: { median: `${r.passed}/${r.runs} passed, ${r.warm} started warm, ${r.cold} cold, ${r.covered}/${r.causes} causes covered` } })),
     [{ key: 'median', name: 'Median', color: '--s1' }, { key: 'p90', name: '90th percentile', color: '--s2' }, { key: 'wait', name: 'Slot wait', color: '--s3' }, { key: 'waitMax', name: 'Longest slot wait', color: '--s4' }],
     { min: 0, ref: { value: 30, label: '30 min' }, value: minutes, tick: v => fmt(v) + ' min', label: 'CI wall time per day' });
-  c = card(vg, 'Regressions, detection to fix', `Each commit a bisection pinned a regression on (the closure check, the dependency lane, a validation, the nightly), by when it was detected: hours until the push of the first run's revision that passes its items again; open ones by their age. ${open.length} open.`);
+  c = card(ag, 'Regressions, detection to fix', `Each commit a bisection pinned a regression on (the closure check, the dependency lane, a validation, the nightly), by when it was detected: hours until the push of the first run's revision that passes its items again; open ones by their age. ${open.length} open.`);
   lineChart(c, V.regressions.map(r => {
     const t = Date.parse(r.detected), hours = Math.max(0, ((r.fixed ? Date.parse(r.fixed) : Date.now()) - t) / 36e5);
     return { t, title: `${r.commit.slice(0, 9)} ${r.subject} (${r.lane}, ${r.items} items)`, values: r.fixed ? { fixed: hours } : { open: hours }, note: {} };
   }), [{ key: 'fixed', name: 'Fixed', color: '--s1', points: true }, { key: 'open', name: 'Open', color: '--s2', points: true }],
     { min: 0, value: v => fmt(v, 1) + ' h', tick: v => fmt(v) + ' h', label: 'Hours from a regression\'s detection to its fix\'s push' });
-  });
 
   const spend = document.getElementById('spend-grid'); spend.replaceChildren();
   c = card(spend, 'Daily spend', 'UTC days. Total includes other and unattributed charges.', true);

@@ -159,6 +159,7 @@ pub fn thaw(base: &Arc<Frozen>, threads: NonZeroUsize) -> Input {
     input.count = base.count;
     input.thaw_views(&base.views);
     input.base_verdicts = base.verdicts.clone();
+    input.refresh_context(false);
     input
 }
 
@@ -207,6 +208,7 @@ pub(super) fn from_image(image: Arc<Image>, threads: NonZeroUsize) -> io::Result
     input.t = terms;
     input.env = Environment::from_loaded(names, name_keys, name_map, name_intern, decls);
     input.count = image.count;
+    input.refresh_context(false);
     Ok(input)
 }
 

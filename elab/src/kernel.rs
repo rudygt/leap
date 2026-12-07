@@ -1,8 +1,8 @@
 //! The elaborator's names, levels, terms and constants as leap-kernel's, through its typed interface
 //! (`leap_kernel::declaration`): interned into a kernel `Input` with its own constructors, so that nothing is written
 //! out and read back. Two memos map ours to the kernel's handles: a lasting one for what outlives a declaration
-//! (names, and the levels and terms `is_lasting` holds), and the declaration's own, cleared at [`ToKernel::reset`]
-//! and at each part of a gate block ([`ToKernel::part`]). The kernel's terms leave out binder names and kinds and
+//! (names, and the levels and terms `is_lasting` holds), and the declaration's own, cleared at [`ToKernel::reset`].
+//! The kernel's terms leave out binder names and kinds and
 //! `let`'s non-dependence flag; metadata, free and meta variables never reach it. Lasting entries are logged, so
 //! that a rollback of the kernel's input to a checkpoint drops the ones made after it, whose handles it voids.
 use crate::env::{Const, Hints, Block, Kind, Store};
@@ -83,12 +83,6 @@ impl ToKernel {
         crate::shared::clear_map(&mut self.local_exprs);
         crate::shared::clear_map(&mut self.local_levels);
         crate::shared::clear_map(&mut self.rename);
-        self.view_terms.clear();
-    }
-    /// Start a part of a gate block: its terms are converted afresh.
-    pub fn part(&mut self) {
-        self.local_exprs.clear();
-        self.local_levels.clear();
         self.view_terms.clear();
     }
     /// Declare `from` as `to` from now on. Terms converted before keep their handles.
@@ -877,8 +871,7 @@ impl Minor {
     }
 }
 
-/// The leap-kernel input a run checks against: the dependencies' trusted base and every declaration it accepted since,
-/// with the conversions between its handles and ours.
+/// A leap-kernel input and every declaration it accepted, with the conversions between its handles and ours.
 pub struct Kernel {
     input: Input,
     to: ToKernel,
@@ -889,36 +882,6 @@ impl Kernel {
     pub fn empty(threads: std::num::NonZeroUsize) -> Kernel {
         Kernel { input: Input::new(threads), to: ToKernel::new() }
     }
-    /// The kernel's snapshot of the export `path` (its trusted base), made when there is none for this kernel.
-    pub fn load(path: &std::path::Path, threads: std::num::NonZeroUsize) -> Result<Kernel, String> {
-        if std::fs::metadata(path).is_ok_and(|m| m.len() == 0) {
-            return Ok(Kernel { input: Input::new(threads), to: ToKernel::new() });
-        }
-        let load = || {
-            let file = std::fs::File::open(leap_kernel::snapshot::path(path))?;
-            // Snapshot writers replace the file by rename, keeping this mapping's inode immutable.
-            let map = unsafe { memmap2::Mmap::map(&file)? };
-            map.advise(memmap2::Advice::Random)?;
-            leap_kernel::snapshot::load_mapped(path, std::sync::Arc::new(map), threads)
-        };
-        // Builds that start together (lanes, parallel tests) make a missing base once: the first under the lock, the
-        // others load what it made.
-        let input = load()
-            .or_else(|_| {
-                let lock = std::fs::File::create(format!("{}.lock", leap_kernel::snapshot::path(path).display()))?;
-                if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX) } != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                load().or_else(|e| {
-                    eprintln!("kernel base of {}: {e}; making it", path.display());
-                    leap_kernel::snapshot::create(path)?;
-                    load()
-                })
-            })
-            .map_err(|e| format!("the trusted base of {}: {e}", path.display()))?;
-        Ok(Kernel { input, to: ToKernel::new() })
-    }
-
     /// Declare the constants `cs` and check them, as one transaction (see [`ToKernel::constants`]).
     pub fn check(&mut self, st: &Store, cs: &[&Const]) -> Result<(), String> {
         let r = self.to.constants(st, &mut self.input, cs, None);
@@ -996,43 +959,10 @@ impl Kernel {
         back.and(result)
     }
 
-    /// A gate block (`crate::gate`) as one transaction of the kernel's input: `f`'s declarations are kept when it
-    /// returns `Ok` and every check they queued passes, and otherwise the input and the memos are back where they
-    /// were. A failure of the transaction itself (to begin, or a queued check at the commit) is `commit_error`'s.
-    pub fn block<T>(&mut self, f: impl FnOnce(&mut Kernel) -> Result<(), T>, commit_error: impl Fn(String) -> T) -> Result<(), T> {
-        let cp = self.input.checkpoint().map_err(|e| commit_error(e.to_string()))?;
-        let memo = self.to.checkpoint();
-        let r = f(self).and_then(|()| self.input.commit_checkpoint(&cp).map_err(|e| commit_error(e.to_string())));
-        let r = match r {
-            Err(x) => {
-                let back = self.input.rollback(cp);
-                self.to.rollback(memo);
-                back.map_err(|e| commit_error(e.to_string())).and(Err(x))
-            }
-            ok => ok,
-        };
-        self.to.reset();
-        r
-    }
-    /// Declare `c`, a gate block's part, its terms converted afresh; its checks are queued.
-    pub fn part(&mut self, st: &Store, c: &Const) -> Result<(), String> {
-        self.to.part();
-        self.to.declare(st, &mut self.input, &[c])
-    }
-    /// Declare the constant `from` as `to` in the block's later parts.
-    pub fn rename(&mut self, from: Name, to: Name) {
-        self.to.rename(from, to);
-    }
     /// Whether the kernel's environment has a constant named `n`.
     pub fn declared(&mut self, st: &Store, n: Name) -> bool {
         let h = self.to.name(st, &mut self.input, n);
         self.input.declared(h)
-    }
-    /// The universe parameters of the environment's constant `n`, `None` when it has none of that name.
-    pub fn params(&mut self, st: &Store, n: Name) -> Option<Vec<String>> {
-        let h = self.to.name(st, &mut self.input, n);
-        let c = self.input.get_decl(self.input.visible_constant(h)).ok()?.clone();
-        Some(c.params.iter().map(|p| self.input.name_text(*p).to_owned()).collect())
     }
 
     /// Declare the original inductive block and read its generated constants through the typed kernel API.

@@ -1,6 +1,5 @@
 """Compare the 8-core span (span.py) and peak memory (the build cgroup's peak anonymous memory) of guard closures and full
-projects, as validation and its bisector do. Per-module instructions and peak PSS are diagnostics, and what stock-cost
-trailers name."""
+projects, as validation and its bisector do. Per-module instructions and peak PSS are diagnostics."""
 from dataclasses import dataclass
 import json
 import subprocess, sys
@@ -17,7 +16,7 @@ PROJECT_SPAN = 'project-span'
 PROJECT_MEMORY = 'project-memory'
 PROJECT_METRIC = {PROJECT_SPAN: 'span', PROJECT_MEMORY: 'memory'}
 PERFORMANCE_ITEMS = {*LIMITS, *PROJECT_METRIC}
-# Per-module metrics, for diagnostics and stock-cost trailers.
+# Per-module metrics, for diagnostics.
 MODULE_METRICS = ('instructions', 'memory')
 
 
@@ -28,7 +27,6 @@ class Change:
     module: str | None
     before: int
     after: int
-    allowed: int = 0
 
     @property
     def item(self):
@@ -45,8 +43,7 @@ class Change:
     def report(self):
         unit = {'instructions': 'instructions', 'span': f'instructions of {span.CORES}-core span',
                 PROJECT_SPAN: f'instructions of {span.CORES}-core span'}.get(self.metric, 'bytes peak anonymous memory')
-        credit = f', {self.allowed:,} justified' if self.allowed else ''
-        return f'{self.scope}: {self.increase:+,} {unit} ({self.before:,} → {self.after:,}, {100 * self.increase / self.before:+.2f}%{credit})'
+        return f'{self.scope}: {self.increase:+,} {unit} ({self.before:,} → {self.after:,}, {100 * self.increase / self.before:+.2f}%)'
 
 
 def own(row):
@@ -76,11 +73,6 @@ def compare(before, after, projects):
                 old, new = measurement(a[module], metric), measurement(b[module], metric)
                 if old is not None and new is not None:
                     yield Change(metric, project, module, old, new)
-
-
-def stock_allowance(change, costs):
-    bound, _ = costs.get(change.item, (0, ''))
-    return min(max(0, change.increase), bound)
 
 
 def build_span(directory):
@@ -116,48 +108,21 @@ def peak_module(directory):
     return module
 
 
-def peak_allowance(directory, allowances):
-    """The part of the peak the named modules' allowances discount, from the build's samples of its process tree's
-    PSS (the cgroup's peak has no modules): how much lower the sampled peak is when each sample is discounted by its
-    module's allowance, another module's sample setting the adjusted peak included."""
-    path = directory / 'memory-samples.jsonl'
-    if not any(allowances.values()) or not path.is_file():
-        return 0
-    observed = adjusted = 0
-    for line in path.read_text().splitlines():
-        sample = json.loads(line)
-        pss = sample['pss']
-        if pss is not None:
-            observed = max(observed, pss)
-            adjusted = max(adjusted, pss - allowances.get(sample['module'], 0))
-    return observed - adjusted
-
-
-def project_changes(before_dir, after_dir, projects, costs):
+def project_changes(before_dir, after_dir, projects):
     before, after = files(before_dir), files(after_dir)
     for project in sorted(projects & before.keys() & after.keys()):
         a, b = before[project], after[project]
         if not a or a.keys() != b.keys() or not all(own(a[m]) and own(b[m]) for m in a):
             continue
-        modules = list(compare(before, after, {project}))
         old, new = build_span(before_dir / 'files' / project), build_span(after_dir / 'files' / project)
         if old is not None and new is not None:
-            yield Change('span', project, None, old, new, span_allowance(modules, costs, new - old))
-
-        directory = after_dir / 'files' / project
-        old, new = peak(before_dir / 'files' / project), peak(directory)
+            yield Change('span', project, None, old, new)
+        old, new = peak(before_dir / 'files' / project), peak(after_dir / 'files' / project)
         if old is not None and new is not None:
-            allowances = {c.module: stock_allowance(c, costs) for c in modules if c.metric == 'memory'}
-            yield Change('memory', project, None, old, new, peak_allowance(directory, allowances))
+            yield Change('memory', project, None, old, new)
 
 
-def span_allowance(modules, costs, increase):
-    """The part of a span's increase that the modules' instruction stock costs justify: a module's extra instructions
-    lengthen the span by at most their number."""
-    return min(max(0, increase), sum(stock_allowance(c, costs) for c in modules if c.metric == 'instructions'))
-
-
-def full_changes(before_dir, after_dir, projects, costs):
+def full_changes(before_dir, after_dir, projects):
     """Compare complete builds of the same cohort, including projects with incompatible modules: their span and peak
     memory."""
     before, after = files(before_dir), files(after_dir)
@@ -165,63 +130,23 @@ def full_changes(before_dir, after_dir, projects, costs):
         a, b = before[project], after[project]
         if not a or a.keys() != b.keys() or lanes(before_dir, project) != lanes(after_dir, project):
             continue
-        modules = list(compare(before, after, {project}))
-        directory = after_dir / 'files' / project
-        old, new = build_span(before_dir / 'files' / project), build_span(directory)
+        old, new = build_span(before_dir / 'files' / project), build_span(after_dir / 'files' / project)
         if old is not None and new is not None:
-            yield Change(PROJECT_SPAN, project, None, old, new, span_allowance(modules, costs, new - old))
-        old, new = peak(before_dir / 'files' / project), peak(directory)
+            yield Change(PROJECT_SPAN, project, None, old, new)
+        old, new = peak(before_dir / 'files' / project), peak(after_dir / 'files' / project)
         if old is not None and new is not None:
-            allowances = {c.module: stock_allowance(c, costs) for c in modules if c.metric == 'memory'}
-            yield Change(PROJECT_MEMORY, project, None, old, new, peak_allowance(directory, allowances))
+            yield Change(PROJECT_MEMORY, project, None, old, new)
 
 
 def regression(change):
     percent, floor = LIMITS[PROJECT_METRIC.get(change.metric, change.metric)]
-    increase = change.increase - change.allowed
-    return increase > floor and 100 * increase > change.before * percent
+    return change.increase > floor and 100 * change.increase > change.before * percent
 
 
 def lanes(directory, project):
     """How many lanes built a project in a measurement directory: 0 for a one-lane build. Builds in different numbers
     of lanes do not compare: each module's work and the peak memory depend on them."""
     return sum(p.is_dir() for p in (directory / 'files' / project / 'lanes').glob('[0-9]*'))
-
-
-def stock_cost_trailers(repo, base, head):
-    """The `Stock-Cost:` trailers of the commits from `base` to `head`: (commit, line, fields or None when malformed)."""
-    log = subprocess.check_output(['git', '-C', str(repo), 'log', '-z', '--format=%H%n%B', f'{base}..{head}'], text=True)
-    found = []
-    for entry in log.split('\0'):
-        commit, _, message = entry.strip('\n').partition('\n')
-        if 'Stock-Cost:' not in message:
-            continue
-        trailers = subprocess.check_output(['git', 'interpret-trailers', '--parse'], input=message, text=True)
-        for line in trailers.splitlines():
-            if not line.startswith('Stock-Cost: '):
-                continue
-            fields = line.removeprefix('Stock-Cost: ').split(maxsplit=4)
-            ok = (len(fields) == 5 and fields[2] in MODULE_METRICS and fields[3].isascii() and fields[3].isdecimal()
-                  and int(fields[3]) > 0)
-            found.append((commit, line, fields if ok else None))
-    return found
-
-
-def stock_costs(repo, base, head):
-    """Read the stock costs the commits from `base` to `head` accept: bounded, module-specific extra cost that stock pays
-    too (`Stock-Cost: PROJECT MODULE METRIC MAX_EXTRA REASON`), which validation's comparison and its bisector credit.
-    A malformed trailer credits nothing (land refuses one; one that got to main is reported on standard error)."""
-    costs = {}
-    for commit, line, fields in stock_cost_trailers(repo, base, head):
-        if fields is None:
-            print(f'ignoring a malformed stock cost trailer of {commit[:12]}: {line}', file=sys.stderr)
-            continue
-        project, module, metric, amount, reason = fields
-        key = f'{metric} {project} {module}'
-        bound = int(amount)
-        if bound > costs.get(key, (0, ''))[0]:
-            costs[key] = (bound, reason)
-    return costs
 
 
 def cpu_settings(out):

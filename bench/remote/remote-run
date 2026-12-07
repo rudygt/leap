@@ -13,14 +13,22 @@ source "$(dirname "$(readlink -f "$0")")/lib.sh"
 case $1 in submit|status|logs|wait|cancel|list) exec "$REMOTE_DIR/remote-job" "$@" ;; esac
 args=("$@")
 
-cwd=$(pwd -P)
-top=$(git -C "$cwd" rev-parse --show-toplevel)
+# REMOTE_COMMIT=SHA: the job runs commit SHA of the shared checkout's repository (~/code/leap), with no checkout of it
+# here (land's steps on a branch pushed to origin): it is checked out on the VM at /home/agent/land, the job runs there,
+# its outputs are only the paths its arguments name, and a compile check (REMOTE_BUILD=check) builds on the VM too.
+if [ -n "${REMOTE_COMMIT:-}" ]; then
+  repo_top=$HOME/code/leap top=/home/agent/land cwd=/home/agent/land
+else
+  cwd=$(pwd -P)
+  top=$(git -C "$cwd" rev-parse --show-toplevel) repo_top=$top
+fi
 # The build before CMD: the release build CMD runs (default; elab/Cargo.toml's development profile, the binary at
 # elab/target/release), with REMOTE_BUILD=measure the build whose speed is measured (the `measure` profile, fat LTO,
 # at elab/target/measure), or with REMOTE_BUILD=check only the check that the tree compiles (cargo check of every
 # target, the tests included, and lean-meta's
-# lake build), which `land` runs, on a host slot (role `check`: it reads no shared data); a kernel session's checkout
-# (under ~/kp-wt/, whose builds run on Boat) checks on its VM instead.
+# lake build), on a host slot (role `check`: it reads no shared data); a kernel session's checkout (under ~/kp-wt/,
+# whose builds run on Boat) checks on its VM instead, and so does a commit's check (REMOTE_COMMIT, `land`'s: role
+# `commit`).
 case ${REMOTE_BUILD:-release} in
   release) cargo='cargo build --release -q' bin=target/release/leap-elab ;;
   measure) cargo='cargo build --profile measure -q' bin=target/measure/leap-elab ;;
@@ -54,8 +62,12 @@ fi
 if [ $# -ge 3 ] && [ "${1##*/}" = deps-part.sh ] && grep -qsx leap "$2/parts.txt"; then
   role=deps
 fi
-# The daily parts' long xlarge builds (lean, mathlib-all) take the VMs of role daily-xl (two of the gate VMs, which the
-# CI's two slots never use all of), so that they hold back neither validation, the mathlib part nor workers' jobs.
+# A commit's compile check builds on the VM (there is no checkout here to check in place) from the repository and the
+# toolchains alone, whatever the VM: role `commit`, which takes no shared data and needs none of the seed's.
+[ -z "${REMOTE_COMMIT:-}" ] || [ "$role" != check ] || role=commit
+# The daily parts' long xlarge builds (lean, mathlib-all) take the VMs of role daily-xl, kept for them, so that they hold
+# back neither validation, the mathlib part nor workers' jobs, and no CI shard waits out the restore of the disks they
+# leave.
 if [ "$role" = worker-xl ] && [ $# -ge 3 ] && [ "${1##*/}" = deps-part.sh ] && { [ "$3" = lean ] || [ "$3" = mathlib-all ]; }; then
   role=daily-xl
 fi
@@ -63,10 +75,20 @@ fi
 if [ "$role" = worker-xl ] && [ "${1##*/}" = mathlib-check.sh ]; then
   role=closure
 fi
-# The CI's shards (bench/gate/shard-*.sh, gate.sh's) take the gate VMs, each shard a whole one.
-case $role/${1##*/} in worker-xl/shard-*.sh) [ "${1%/*}" = bench/gate ] && role=gate ;; esac
+# A landing's xlarge staging of a commit (REMOTE_COMMIT: land's snapshot rebuild and export staging, which its push waits
+# for after a passing CI) takes the gate VMs, kept for landings, not the worker-xl ones workers' long jobs hold.
+[ -z "${REMOTE_COMMIT:-}" ] || [ "$role" != worker-xl ] || role=gate
+# The CI's shards (bench/gate/shard-*.sh, gate.sh's) and the reruns of their failing items (bench/gate/rerun.sh) take the
+# gate VMs, each a whole one.
+case $role/${1##*/} in worker-xl/shard-*.sh | worker-xl/rerun.sh) [ "${1%/*}" = bench/gate ] && role=gate ;; esac
 # A submitted job (REMOTE_JOB) runs its commit and snapshot, not the checkout as it is now.
-if [ -n "${REMOTE_JOB:-}" ]; then sha=$(cat "$REMOTE_JOB/sha"); else sha=$(git -C "$top" rev-parse HEAD); fi
+if [ -n "${REMOTE_JOB:-}" ]; then
+  sha=$(cat "$REMOTE_JOB/sha")
+elif [ -n "${REMOTE_COMMIT:-}" ]; then
+  sha=$(git -C "$repo_top" rev-parse --verify "$REMOTE_COMMIT^{commit}")
+else
+  sha=$(git -C "$top" rev-parse HEAD)
+fi
 key=$(echo "$top" | sha256sum | cut -c1-16)
 
 # Any failure before CMD runs (lease, resume, sync, build) exits nonzero, never with CMD's status.
@@ -135,8 +157,11 @@ hold_until_idle() {
   exec {LEASE_FD}>&-
   lease_key_release
 }
+# setup_unlock: let go of the VM's setup lock (the shared data's sync), which vm_release and a rerun take again.
+setup_unlock() { [ -z "${setup:-}" ] || { exec {setup}>&-; setup=; }; }
 finish() {
   local status=$?
+  setup_unlock
   # A connection lost while the VM was being prepared (ssh's and rsync's 255) is the VM's failure: it runs again.
   if [ -z "$ran" ] && [ "$status" = 255 ] && [ -n "$held" ] && ! is_host "$held"; then lost preparation; fi
   [ -n "$ran" ] || [ "$status" != 0 ] || status=1
@@ -160,6 +185,7 @@ lost() {
   [ -z "${REMOTE_LOST:-}" ] || { say "the $1 was lost again; giving up"; exit 255; }
   say "the $1 was lost with $vm (Boat's last reboot of it: $(bo info "$vm" | jq -r '.sandbox.lastReboot | "\(.at // "none") \(.reason // "")"')); running everything again, on another slot when the role has one"
   trap - EXIT INT TERM HUP
+  setup_unlock
   vm_failed "$vm" "a remote-run $1 was lost with it"
   # The build or job may still run on the VM: its lease is held until it ends (no lease stops it or trims under it).
   hold_until_idle "$vm"
@@ -168,6 +194,7 @@ lost() {
   REMOTE_LOST=$vm exec "$0" "${args[@]}"
 }
 lease_up "$role" "$key"
+[ -z "${REMOTE_VM:-}" ] || [ -z "${T3CODE_THREAD_ID:-}" ] || vm_thread_note "$REMOTE_VM" "$T3CODE_THREAD_ID"
 held=$LEASED
 job_state syncing
 [ -z "${REMOTE_JOB:-}" ] || echo "$LEASED" > "$REMOTE_JOB/vm"
@@ -218,7 +245,7 @@ fi
 # The checkout: the caller's commit pushed to the VM's clone at /home/agent/code/leap, checked out at the caller's
 # path (a worktree of that clone), then the caller's uncommitted changes and untracked files copied over it.
 ref=refs/remote-run/$key
-GIT_SSH_COMMAND="ssh -F $R/ssh/$id" git -C "$top" push -q -f "$id:/home/agent/code/leap" "$sha:$ref"
+GIT_SSH_COMMAND="ssh -F $R/ssh/$id" git -C "$repo_top" push -q -f "$id:/home/agent/code/leap" "$sha:$ref"
 vm_ssh "$id" bash -s -- "$top" "$ref" <<'EOF'
 set -euo pipefail
 top=$1 ref=$2
@@ -240,6 +267,9 @@ git -C "$top" clean -fdq
 EOF
 if [ -n "${REMOTE_JOB:-}" ]; then
   changed=$REMOTE_JOB/changed deleted=$REMOTE_JOB/deleted from=$REMOTE_JOB/snapshot
+elif [ -n "${REMOTE_COMMIT:-}" ]; then
+  # A commit is all there is: nothing beyond it to copy.
+  changed=/dev/null deleted=/dev/null from=
 else
   changed=$(mktemp); deleted=$(mktemp) from=$top
   tmps+=("$changed" "$deleted")
@@ -268,7 +298,7 @@ if [ "$role" = kernel ]; then
     esac
   done
 fi
-if [ "$role" != kernel ]; then
+if [ "$role" != kernel ] && [ "$role" != commit ]; then
   # The shared data: the generation this job pins (a regeneration's own jobs: the working copy).
   if [ -n "${REMOTE_SHARED_WRITER:-}" ]; then SHARED_PINNED=live; else shared_pin; fi
   # A shared VM's slots adopt and sync one at a time (two rsyncs of one file collide on its temporary copy), so that no
@@ -282,7 +312,7 @@ if [ "$role" != kernel ]; then
   # This slot's job reads the VM's copy from now on (vm_readers), until vm_release.
   mkdir -p "$R/reading"
   echo "$generation" > "$R/reading/$id.${LEASE_SLOT:-0}"
-  exec {setup}>&-
+  setup_unlock
   say "shared data generation $generation"
 fi
 # A kernel job runs its own Lake builds; its compile check (REMOTE_BUILD=check, land's) builds here too.
@@ -347,13 +377,13 @@ fi
 # lies in its checkout and its claims (J/keep), and for a shared-data regeneration's job the shared scratch directory.
 claims=$(for a in "$@"; do case $a in /home/agent/?*) printf '%s\n' "$a" ;; esac; done)
 printf '%s' "${claims:+$claims$'\n'}" | vm_ssh "$id" "cat > $J/claims"
-if [ -n "${REMOTE_VM:-}" ]; then
-  { printf '%s\n' "$top"; printf '%s' "${claims:+$claims$'\n'}"; [ -z "${REMOTE_SHARED_WRITER:-}" ] || echo /home/agent/code/leap-scratch; } |
+if [ -n "${REMOTE_VM:-}" ] || [ -n "${REMOTE_COMMIT:-}" ]; then
+  # A commit's job brings back only its claims: its tree on the VM has no checkout here.
+  { [ -n "${REMOTE_COMMIT:-}" ] || printf '%s\n' "$top"; printf '%s' "${claims:+$claims$'\n'}"; [ -z "${REMOTE_SHARED_WRITER:-}" ] || echo /home/agent/code/leap-scratch; } |
     vm_ssh "$id" "cat > $J/keep"
-else
-  # A pool VM's job keeps its scratch to itself (wrap.sh): the pool's VMs serve every worker in turn.
-  vm_ssh "$id" "touch $J/pool"
 fi
+# A pool VM's job keeps its scratch to itself (wrap.sh): the pool's VMs serve every worker in turn.
+[ -n "${REMOTE_VM:-}" ] || vm_ssh "$id" "touch $J/pool"
 # The directories the job reads besides its checkout and the shared data (REMOTE_INPUT, separated by colons: a
 # dependency set another job made, a guard's references), each at the same path on the VM; their files keep their
 # times, so copy-back leaves them alone.
@@ -443,7 +473,6 @@ for c in /home/agent/.remote-jobs/slot-*/current/claims; do
 done
 find /home/agent -mount \( -path /home/agent/.elan -o -path /home/agent/.cargo -o -path /home/agent/.rustup \
   -o -path /home/agent/.cache -o -path /home/agent/rk-lake -o -path /home/agent/.local -o -path /home/agent/.remote-jobs \
-  -o -path /home/agent/code/leap-scratch/env-cache \
   -o -path '/home/agent/code/leap-scratch/snap/*/term-index.bin' \
   -o -path /home/agent/validate \
   -o -name target -o -name .lake -o -name .git "${skip[@]}" \) -prune \
@@ -489,7 +518,7 @@ job_state collecting
 [ -z "${REMOTE_JOB:-}" ] || { cd / && job_tree "$REMOTE_JOB"; }
 outs=$(mktemp)
 tmps+=("$outs")
-[ "$role" = kernel ] || native_objects_put "$id" "$J/marker" || say "copying the job's native objects to the host failed"
+[ "$role" = kernel ] || [ "$role" = commit ] || native_objects_put "$id" "$J/marker" || say "copying the job's native objects to the host failed"
 for delay in 0 10 30 60 120; do
   sleep $delay
   # Checkouts' tracked files are the host's (a job never rewrites them): a newer copy on the VM is a job's sync of that

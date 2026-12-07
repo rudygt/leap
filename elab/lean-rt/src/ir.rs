@@ -226,6 +226,14 @@ impl DeclHead {
         }
     }
 
+    /// The `sorry` dependency recorded in `fdecl.info.sorryDep?`, if any.
+    pub fn sorry_dep(&self) -> Option<String> {
+        match self.decl()?.view() {
+            IrDeclView::Fdecl(x) => x.info().get().map(crate::name::to_string),
+            IrDeclView::Extern(_) => None,
+        }
+    }
+
     /// Rename the signature of a declaration the host implements.
     pub fn set_name(&mut self, name: Ref<'static, lean::Name>) {
         assert!(matches!(self.parts, Parts::Given { .. }), "renaming a declaration Lean defines");
@@ -741,5 +749,23 @@ mod tests {
             for _ in 0..8 { inc(number); dec(number); }
             assert_eq!(mpz_value(number), num_bigint::BigInt::from(u64::MAX));
         }
+    }
+
+    #[test]
+    fn decl_head_reads_sorry_dep_from_fdecl_info() {
+        let name = Obj::<lean::Name>::of_str("Test.foo");
+        let params = Obj::<Array<lean::IrParam>>::empty();
+        let ret = Obj::<lean::IrType>::object();
+        let body = Obj::<lean::IrFnBody>::unreachable();
+        let clean = Obj::<lean::IrDecl>::fdecl(
+            name.clone(), params.clone(), ret.clone(), body.clone(), Obj::<lean::IrDeclInfo>::none(),
+        );
+        assert_eq!(decode_head(clean.borrow()).sorry_dep(), None);
+
+        let culprit = Obj::<lean::Name>::of_str("Test.hasSorry");
+        let dirty = Obj::<lean::IrDecl>::fdecl(
+            name, params, ret, body, Obj::<lean::IrDeclInfo>::some(culprit),
+        );
+        assert_eq!(decode_head(dirty.borrow()).sorry_dep().as_deref(), Some("Test.hasSorry"));
     }
 }

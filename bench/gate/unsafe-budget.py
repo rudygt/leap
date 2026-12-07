@@ -1,4 +1,5 @@
-"""bench/gate/unsafe-budget.py check BASE | lower BASE | seed: the ratchet on Rust `unsafe` in the elaborator's crates.
+"""bench/gate/unsafe-budget.py check BASE HEAD | lower BASE HEAD | seed: the ratchet on Rust `unsafe` in the elaborator's
+crates (BASE and HEAD commits of the working directory's repository).
 
 bench/gate/unsafe-budget.tsv holds, per Rust file under elab/ (but the generated elab/lean-rt/src/views.rs), the
 number of its `unsafe` sites and of its raw-object idioms (`inc(`, `dec(`, `as O`, `.raw()`, `from_raw(`, `ctor_get(`),
@@ -6,10 +7,10 @@ in code (comments do not count): FILE, UNSAFE, IDIOMS, tab-separated. A file not
 0 and 0 leaves it. The budget is BASE's table (main's, which only the orchestrator edits, on main): a branch's own edits
 to it do not count.
 
-check: exits 1 naming each file of the working tree whose count is above its budget at BASE (land refuses the landing).
-lower: writes the table as BASE's, with the budget of each file whose count the working tree lowered below BASE's count
-lowered to it, files at 0 removed (land commits it when it changes). A budget above BASE's count (one the orchestrator
-raised ahead of the code) stays unless the working tree itself lowers the count; budgets are never raised this way.
+check: exits 1 naming each file of HEAD whose count is above its budget at BASE (land refuses the landing).
+lower: prints the table as BASE's, with the budget of each file whose count HEAD lowered below BASE's count lowered to
+it, files at 0 removed (land commits it when it changes). A budget above BASE's count (one the orchestrator raised ahead
+of the code) stays unless HEAD itself lowers the count; budgets are never raised this way.
 seed: writes the table from the working tree's counts.
 """
 import re
@@ -83,17 +84,20 @@ def base(rev):
     return parse(r.stdout) if r.returncode == 0 else {}
 
 
+def render(table):
+    return ''.join(f'{f}\t{u}\t{i}\n' for f, (u, i) in sorted(table.items()) if u or i)
+
+
 def write(table):
-    Path(TABLE).write_text(''.join(f'{f}\t{u}\t{i}\n' for f, (u, i) in sorted(table.items()) if u or i))
+    Path(TABLE).write_text(render(table))
 
 
 def main():
     mode = sys.argv[1]
-    now = counts()
     if mode == 'seed':
-        write(now)
+        write(counts())
         return
-    budget = base(sys.argv[2])
+    budget, now = base(sys.argv[2]), counts_at(sys.argv[3])
     if mode == 'check':
         over = [(f, now[f], budget.get(f, (0, 0))) for f in sorted(now)
                 if now[f][0] > budget.get(f, (0, 0))[0] or now[f][1] > budget.get(f, (0, 0))[1]]
@@ -106,7 +110,7 @@ def main():
         for f, (bu, bi) in budget.items():
             (u, i), (pu, pi) = now.get(f, (0, 0)), before.get(f, (0, 0))
             lowered[f] = (min(bu, u) if u < pu else bu, min(bi, i) if i < pi else bi)
-        write(lowered)
+        sys.stdout.write(render(lowered))
         return
     sys.exit(f'unsafe-budget.py: unknown mode {mode}')
 

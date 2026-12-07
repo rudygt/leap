@@ -1,23 +1,55 @@
-//! The library's public handles and declarations also extend a loaded base.
+//! The library's public handles and declarations also extend a loaded bootstrap image.
 use crate::{
     declaration::{Constructor, Declaration, Inductive, InductiveBlock, Safety, Signature},
     env::{Hints, Kind, NameKey},
-    parse::Input,
+    parse::{
+        Input,
+        artifact::{Digest, Module, Provenance},
+    },
     snapshot,
     term::{Node, Univ, universe_args},
 };
 use std::{
     num::NonZeroUsize,
     panic::{AssertUnwindSafe, catch_unwind},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::Arc,
 };
 
-struct Export(PathBuf);
-impl Drop for Export {
+const TOOLCHAIN: Digest = [19; 32];
+
+struct ImageFile(PathBuf);
+impl Drop for ImageFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(snapshot::path(&self.0));
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+fn roundtrip_bootstrap(name: &str, populate: impl FnOnce(&mut Input)) -> Input {
+    let image = ImageFile(std::env::temp_dir().join(format!(
+        "leap-bootstrap-api-{name}-{}.kernelbase",
+        std::process::id()
+    )));
+    let mut input = Input::new(NonZeroUsize::MIN);
+    let module = Module { index: 1, name: "M", imports: &[], toolchain: TOOLCHAIN, partial_axioms: &[] };
+    input.name_native_module(1, "M").unwrap();
+    let cp = input.begin_module_artifact(&module).unwrap();
+    populate(&mut input);
+    input.flush().unwrap();
+    let section = input.commit_module_artifact(cp, &module, Provenance::Source).unwrap();
+    let sections = [(1, section.hash)];
+    snapshot::write_bootstrap(&input, &image.0, &sections, TOOLCHAIN).unwrap();
+    let bytes = std::fs::read(&image.0).unwrap();
+    let mut words = vec![0u64; bytes.len().div_ceil(8)];
+    bytemuck::cast_slice_mut::<u64, u8>(&mut words)[..bytes.len()].copy_from_slice(&bytes);
+    struct Owned(Vec<u64>, usize);
+    impl AsRef<[u8]> for Owned {
+        fn as_ref(&self) -> &[u8] {
+            &bytemuck::cast_slice(self.0.as_slice())[..self.1]
+        }
+    }
+    let backing: snapshot::Backing = Arc::new(Owned(words, bytes.len()));
+    snapshot::load_bootstrap_mapped(backing, &sections, TOOLCHAIN, NonZeroUsize::MIN).unwrap()
 }
 
 #[test]
@@ -54,30 +86,27 @@ fn typed_syntax_rejects_unknown_name_handles_before_interning() {
 }
 
 #[test]
-fn typed_declarations_extend_a_trusted_base_with_public_api_only() {
-    let export =
-        Export(std::env::temp_dir().join(format!("leap-typed-api-{}.ndjson", std::process::id())));
-    std::fs::write(&export.0, b"typed environment fixture").unwrap();
-    let mut input = Input::new(NonZeroUsize::MIN);
-    let name = input.str_name(0, "PropAlias");
-    let one = input.level(Univ::Succ(0));
-    let ty = input.node(Node::Sort(one));
-    let value = input.node(Node::Sort(0));
-    input
-        .declare(Declaration::Definition {
-            signature: Signature {
-                name,
-                params: vec![],
-                ty,
-            },
-            value,
-            hints: Hints::Abbrev,
-            safety: Safety::Safe,
-        })
-        .unwrap();
-    input.flush().unwrap();
-    snapshot::write(&input, &export.0).unwrap();
-    let mut loaded = snapshot::load(&export.0, NonZeroUsize::MIN).unwrap();
+fn typed_declarations_extend_a_bootstrap_image_with_public_api_only() {
+    let mut name = 0;
+    let mut ty = 0;
+    let mut loaded = roundtrip_bootstrap("extend", |input| {
+        name = input.str_name(0, "PropAlias");
+        let one = input.level(Univ::Succ(0));
+        ty = input.node(Node::Sort(one));
+        let value = input.node(Node::Sort(0));
+        input
+            .declare(Declaration::Definition {
+                signature: Signature {
+                    name,
+                    params: vec![],
+                    ty,
+                },
+                value,
+                hints: Hints::Abbrev,
+                safety: Safety::Safe,
+            })
+            .unwrap();
+    });
     let dependency = loaded.str_name(0, "PropAlias");
     assert_eq!(dependency, name);
     let copy = loaded.str_name(0, "CopyAlias");
@@ -114,17 +143,33 @@ fn typed_declarations_extend_a_trusted_base_with_public_api_only() {
 
 #[test]
 fn unsafe_inductive_signatures_survive_snapshots_and_reject_safe_uses() {
-    let export =
-        Export(std::env::temp_dir().join(format!("leap-unsafe-api-{}.ndjson", std::process::id())));
-    std::fs::write(&export.0, include_bytes!("../api/unsafe.ndjson")).unwrap();
-    snapshot::create(&export.0).unwrap();
-    let mut loaded = snapshot::load(&export.0, NonZeroUsize::MIN).unwrap();
+    let mut loaded = roundtrip_bootstrap("unsafe-ind", |input| {
+        let one = input.level(Univ::Succ(0));
+        let sort1 = input.node(Node::Sort(one));
+        let n = input.str_name(0, "UnsafeBox");
+        let c = input.str_name(n, "mk");
+        let n_ty = input.node(Node::Const(n, universe_args(&[])));
+        input
+            .declare(Declaration::Inductive(InductiveBlock {
+                params: 0,
+                types: vec![Inductive {
+                    signature: Signature { name: n, params: vec![], ty: sort1 },
+                    indices: 0,
+                    unsafe_: true,
+                    constructors: vec![Constructor {
+                        signature: Signature { name: c, params: vec![], ty: n_ty },
+                        fields: 0,
+                        unsafe_: true,
+                    }],
+                }],
+            }))
+            .unwrap();
+    });
     assert_eq!(loaded.count(), 1);
     for name in ["UnsafeBox", "UnsafeBox.mk", "UnsafeBox.rec"] {
         let n = name.split('.').fold(0, |p, part| loaded.str_name(p, part));
         let d = loaded.get_decl(n).unwrap();
         assert!(d.unsafe_);
-        assert!(matches!(d.kind, Kind::Axiom));
     }
     let n = loaded.str_name(0, "UnsafeBox");
     let c = loaded.str_name(n, "mk");
@@ -167,53 +212,47 @@ fn unsafe_inductive_signatures_survive_snapshots_and_reject_safe_uses() {
 
 #[test]
 fn unsafe_and_partial_entries_keep_their_flags_and_identity_in_snapshots() {
-    let export = Export(std::env::temp_dir().join(format!(
-        "leap-uninterpreted-api-{}.ndjson",
-        std::process::id()
-    )));
-    std::fs::write(&export.0, b"uninterpreted entries fixture").unwrap();
-    let mut input = Input::new(NonZeroUsize::MIN);
-    let prop = input.node(Node::Sort(0));
-    let one = input.level(Univ::Succ(0));
-    let value = input.node(Node::Sort(one));
+    let mut prop = 0;
     let mut declarations = Vec::new();
-    for (variant, text) in ["UnsafeAxiom", "UnsafeOpaque", "UnsafeDef", "PartialDef"]
-        .iter()
-        .enumerate()
-    {
-        let name = input.str_name(0, text);
-        let signature = Signature {
-            name,
-            params: vec![],
-            ty: prop,
-        };
-        let declaration = match variant {
-            0 => Declaration::Axiom {
-                signature,
-                unsafe_: true,
-            },
-            1 => Declaration::Opaque {
-                signature,
-                value,
-                unsafe_: true,
-            },
-            _ => Declaration::Definition {
-                signature,
-                value,
-                hints: Hints::Abbrev,
-                safety: if variant == 2 {
-                    Safety::Unsafe
-                } else {
-                    Safety::Partial
+    let mut loaded = roundtrip_bootstrap("uninterpreted", |input| {
+        prop = input.node(Node::Sort(0));
+        let one = input.level(Univ::Succ(0));
+        let value = input.node(Node::Sort(one));
+        for (variant, text) in ["UnsafeAxiom", "UnsafeOpaque", "UnsafeDef", "PartialDef"]
+            .iter()
+            .enumerate()
+        {
+            let name = input.str_name(0, text);
+            let signature = Signature {
+                name,
+                params: vec![],
+                ty: prop,
+            };
+            let declaration = match variant {
+                0 => Declaration::Axiom {
+                    signature,
+                    unsafe_: true,
                 },
-            },
-        };
-        input.declare(declaration.clone()).unwrap();
-        declarations.push((name, declaration));
-    }
-    input.flush().unwrap();
-    snapshot::write(&input, &export.0).unwrap();
-    let mut loaded = snapshot::load(&export.0, NonZeroUsize::MIN).unwrap();
+                1 => Declaration::Opaque {
+                    signature,
+                    value,
+                    unsafe_: true,
+                },
+                _ => Declaration::Definition {
+                    signature,
+                    value,
+                    hints: Hints::Abbrev,
+                    safety: if variant == 2 {
+                        Safety::Unsafe
+                    } else {
+                        Safety::Partial
+                    },
+                },
+            };
+            input.declare(declaration.clone()).unwrap();
+            declarations.push((name, declaration));
+        }
+    });
     for (variant, (name, declaration)) in declarations.into_iter().enumerate() {
         let d = loaded.get_decl(name).unwrap();
         assert_eq!((d.unsafe_, d.partial), (variant != 3, variant == 3));
@@ -311,41 +350,36 @@ fn generated_recursors_are_readable_through_public_handles() {
 
 #[test]
 fn computed_reflexive_metadata_survives_a_snapshot_and_redeclaration() {
-    let export = Export(std::env::temp_dir().join(format!(
-        "leap-computed-metadata-{}.ndjson", std::process::id()
-    )));
-    std::fs::write(&export.0, b"computed metadata fixture").unwrap();
-    let mut input = Input::new(NonZeroUsize::MIN);
-    let n = input.str_name(0, "Branch");
-    let mk = input.str_name(n, "mk");
-    let one = input.level(Univ::Succ(0));
-    let ty = input.node(Node::Sort(one));
-    let prop = input.node(Node::Sort(0));
-    let self_ty = input.node(Node::Const(n, universe_args(&[])));
-    let field = input.node(Node::Pi(prop, self_ty));
-    let ctor_ty = input.node(Node::Pi(field, self_ty));
-    let block = InductiveBlock {
-        params: 0,
-        types: vec![Inductive {
-            signature: Signature { name: n, params: vec![], ty },
-            indices: 0,
-            constructors: vec![Constructor {
-                signature: Signature { name: mk, params: vec![], ty: ctor_ty },
-                fields: 1,
+    let mut n = 0;
+    let mut block = None;
+    let mut loaded = roundtrip_bootstrap("computed-metadata", |input| {
+        n = input.str_name(0, "Branch");
+        let mk = input.str_name(n, "mk");
+        let one = input.level(Univ::Succ(0));
+        let ty = input.node(Node::Sort(one));
+        let prop = input.node(Node::Sort(0));
+        let self_ty = input.node(Node::Const(n, universe_args(&[])));
+        let field = input.node(Node::Pi(prop, self_ty));
+        let ctor_ty = input.node(Node::Pi(field, self_ty));
+        let b = InductiveBlock {
+            params: 0,
+            types: vec![Inductive {
+                signature: Signature { name: n, params: vec![], ty },
+                indices: 0,
+                constructors: vec![Constructor {
+                    signature: Signature { name: mk, params: vec![], ty: ctor_ty },
+                    fields: 1,
+                    unsafe_: false,
+                }],
                 unsafe_: false,
             }],
-            unsafe_: false,
-        }],
-    };
-    input.declare(Declaration::Inductive(block.clone())).unwrap();
-    input.flush().unwrap();
-    assert!(matches!(input.get_decl(n).unwrap().kind,
-        Kind::Inductive { recursive: true, reflexive: true, nested: 0, .. }));
-    snapshot::write(&input, &export.0).unwrap();
-    let mut loaded = snapshot::load(&export.0, NonZeroUsize::MIN).unwrap();
+        };
+        input.declare(Declaration::Inductive(b.clone())).unwrap();
+        block = Some(b);
+    });
     assert!(matches!(loaded.get_decl(n).unwrap().kind,
         Kind::Inductive { recursive: true, reflexive: true, nested: 0, .. }));
-    loaded.declare(Declaration::Inductive(block)).unwrap();
+    loaded.declare(Declaration::Inductive(block.unwrap())).unwrap();
     assert_eq!(loaded.count(), 1);
 }
 
@@ -389,28 +423,7 @@ fn an_occupied_elimination_universe_is_named_like_lean() {
 }
 
 #[test]
-fn bases_are_keyed_by_kernel_build_and_old_ones_pruned() {
-    let dir = std::env::temp_dir().join(format!("leap-base-prune-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let export = dir.join("deps.ndjson");
-    std::fs::write(&export, b"typed environment fixture").unwrap();
-    let current = snapshot::path(&export);
+fn bases_are_keyed_by_kernel_build() {
+    let current = snapshot::path(Path::new("deps.ndjson"));
     assert!(current.to_string_lossy().contains(".kernelbase-"));
-    let stale = |abi: &str, age: u64| {
-        let path = dir.join(format!("deps.ndjson.kernelbase-{abi}"));
-        let file = std::fs::File::create(&path).unwrap();
-        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
-        file.set_modified(when).unwrap();
-        path
-    };
-    let oldest = stale("0000000000000001", 300);
-    let older = stale("0000000000000002", 200);
-    let newest = stale("0000000000000003", 100);
-    let input = Input::new(NonZeroUsize::MIN);
-    snapshot::write(&input, &export).unwrap();
-    assert!(current.exists());
-    assert!(newest.exists());
-    assert!(!older.exists());
-    assert!(!oldest.exists());
-    std::fs::remove_dir_all(&dir).unwrap();
 }

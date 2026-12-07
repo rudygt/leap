@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# disk-watch.sh: the free disk of every running Boat VM (the pool's, the workers' own from WORKER-RULES.md's VMs line,
-# the kernel team's), run every 10 minutes by disk-watch.timer. A full disk fails every job on the VM and stops Boat's
+# disk-watch.sh: the free disk of every running Boat VM (the pool's, and the workers' own and the kernel team's, which
+# remote/vms.tsv lists with their owners), run every 10 minutes by disk-watch.timer. A full disk fails every job on the VM and stops Boat's
 # snapshots of it, so a VM below its low line of free GB is reported (low: by its cores, so by its machine type and disk: 8 GB on
 # a default VM (79 GB disk), 12 on a large one (147 GB), 25 on an xlarge (294 GB); near a full disk, where a job's
 # scratch has run it down past what the lease's trim to 40-60 GB free leaves): a POST of its owner (the worker, or pool, or kernel), free GB
@@ -22,11 +22,9 @@ CACHES="/home/agent/.cache/leap/startup /home/agent/.cache/leap/term-elab /home/
   /home/agent/code/leap-scratch/build-cache /home/agent/leap-cache"
 hook=$(cat "$HOME/.config/leap-disk-watch/webhook")
 mkdir -p "$R/disk-watch"
-vms_line=$(grep -m1 '^VMs:' "$HOME/code/leap/agents/WORKER-RULES.md")
 owner() {
   if awk -v id="$1" '$1 == id {f = 1} END {exit !f}' "$R/pool.tsv"; then echo pool
-  elif grep -qx "$1" "$IDLE_STOP" && ! grep -q "$1" <<< "$vms_line"; then echo kernel
-  else sed -n "s/.*[:,;] *\([^,;:]*\) $1.*/\1/p" <<< "$vms_line" | sed 's/^ *//'
+  else awk -F'\t' -v id="$1" '$1 == id {print $2; exit}' "$VMS"
   fi
 }
 # between_jobs ID CMD...: CMD while this holds every slot's lease lock of VM ID; status 1 without running it when a lease

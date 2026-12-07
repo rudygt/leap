@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bench/gate/heartbeat-check.py check BASE | seed: the ratchet on where and how much leap charges heartbeats.
+"""bench/gate/heartbeat-check.py check BASE HEAD | seed: the ratchet on where and how much leap charges heartbeats.
 
 Leap's heartbeat count is fixed by measuring leap's own work (WORKER-RULES: Heartbeats), never by tuning a charge for a
 case. bench/gate/heartbeats.tsv records every place the elaborator's crates (Rust under elab/, tests aside) charge,
@@ -23,9 +23,10 @@ function), tab-separated, after `#` lines: the header and one `# reason:` line p
 ideas/heartbeats.md (the metric the change moves the count toward). Line numbers are not recorded, so moving code
 changes nothing.
 
-check: exits 1 when the working tree's sites differ from its table (naming the sites added, removed or changed), or
-when its table's sites differ from BASE's and the table has no `# reason:` line naming ideas/heartbeats.md that BASE's
-lacks. Land and the merge queue run it; changes to the table go through the orchestrator.
+check: exits 1 when commit HEAD's sites differ from its table (naming the sites added, removed or changed), or when its
+table's sites differ from BASE's and the table has no `# reason:` line naming ideas/heartbeats.md that BASE's lacks (BASE
+and HEAD commits of the working directory's repository). Land and the merge queue run it; changes to the table go
+through the orchestrator.
 seed: writes the table's site lines from the working tree, keeping its `#` lines.
 """
 import hashlib
@@ -189,6 +190,20 @@ def working_tree():
     return tally((f, Path(f).read_text(errors='replace')) for f in rust_files() if Path(f).is_file())
 
 
+def at(rev):
+    """Commit REV's sites, read from the repository."""
+    files = rust_files(rev)
+    batch = subprocess.run(['git', 'cat-file', '--batch'], input=''.join(f'{rev}:{f}\n' for f in files).encode(),
+                           capture_output=True, check=True).stdout
+    sources, pos = [], 0
+    for f in files:
+        header_end = batch.index(b'\n', pos)
+        size = int(batch[pos:header_end].split()[2])
+        sources.append((f, batch[header_end + 1:header_end + 1 + size].decode(errors='replace')))
+        pos = header_end + 1 + size + 1
+    return tally(sources)
+
+
 def read_table(text):
     """The table's (site counts, `#` lines)."""
     sites, comments = Counter(), []
@@ -217,9 +232,10 @@ def main():
         Path(TABLE).write_text(render(working_tree(), read_table(old)[1]))
         return
     assert sys.argv[1] == 'check', __doc__
-    base = sys.argv[2]
-    table, comments = read_table(Path(TABLE).read_text())
-    now = working_tree()
+    base, head = sys.argv[2], sys.argv[3]
+    table, comments = read_table(subprocess.run(['git', 'show', f'{head}:{TABLE}'], capture_output=True, text=True,
+                                                check=True).stdout)
+    now = at(head)
     problems = []
     for k in sorted(set(now) | set(table)):
         if now.get(k, 0) != table.get(k, 0):

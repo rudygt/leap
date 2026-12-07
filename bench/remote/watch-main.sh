@@ -99,6 +99,31 @@ leap_set() {
     _ "$out" "$prev" "$dir" || true
 }
 
+# validate_every: the seconds between validation starts, from the day's projected Boat spend (spend.py's samples of the
+# day so far, ~/code/leap-scratch/spend/DAY.samples: what it has spent, plus the last three hours' rate over the hours
+# left, once the samples span an hour): none while it projects at or under the $65 budget, then 2 hours up to $5 over,
+# 4 up to $10 over, 8 beyond (a validation costs about $0.65).
+validate_every() {
+  python3 -B - "$HOME/code/leap-scratch/spend" <<'PY'
+import sys, time
+from pathlib import Path
+BUDGET = 65
+now = time.time()
+day = time.strftime('%Y-%m-%d', time.gmtime(now))
+path = Path(sys.argv[1]) / f'{day}.samples'
+samples = [tuple(map(float, l.split())) for l in path.read_text().splitlines() if l.strip()] if path.is_file() else []
+if not samples or samples[-1][0] - samples[0][0] < 3600:
+    print(0)
+    sys.exit()
+t, total = samples[-1]
+t0, total0 = next(s for s in samples if s[0] >= t - 3 * 3600)
+rate = (total - total0) / max(t - t0, 1)
+midnight = (int(now) // 86400 + 1) * 86400
+over = total + rate * (midnight - t) - BUDGET
+print(0 if over <= 0 else 7200 if over <= 5 else 14400 if over <= 10 else 28800)
+PY
+}
+
 # leap_core: when the published artifact toolchain set origin/main's head reads lacks the Lean core the head builds (its
 # core-key differs from the head's, leapmeta-key.py core), the dependency validation at the head (user service
 # validate-deps: deps-run.sh then runs the core, lean and leap parts and the sets over them, and publishes them
@@ -135,7 +160,7 @@ wake_sweep() {
 }
 
 main() {
-  local repo=$HOME/code/leap v=$HOME/code/leap-scratch/validate VALIDATE_EVERY=10800 last due head short running out runs boards n=0 ff_said= err mismatch why inputs_said=
+  local repo=$HOME/code/leap v=$HOME/code/leap-scratch/validate last due head short running out runs boards n=0 ff_said= err mismatch why inputs_said=
   source "$repo/bench/remote/lib.sh"
   while :; do
     n=$((n + 1))
@@ -181,15 +206,13 @@ main() {
       systemctl --user stop "validate-lane-$short"
     done
     short=${head:0:9}
-    # The head is taken by a run with its board, or by three runs. A run starts at most every VALIDATE_EVERY seconds
-    # (from the last one's start, its revision file): the CI gates each landing and the nightly builds everything, so
-    # validation measures batches of landings (speed, memory and the suites the CI samples), and its VMs stop between.
+    # The head is taken by a run with its board, or by three runs. Every new head is validated while the day's spend
+    # projects within its budget; over it, a run starts at most every validate_every seconds (from the last one's start,
+    # its revision file).
     runs=$(grep -lxF "$head" "$v"/*/revision 2>/dev/null | wc -l)
     last=$(ls -d "$v"/[0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9]-*/revision 2>/dev/null | xargs -r stat -c %Y | sort -n | tail -1)
     due=1
-    [ $(( $(date +%s) - ${last:-0} )) -ge "$VALIDATE_EVERY" ] || due=
-    # A pause (remote/validate-paused-until: Unix seconds, for a day's spend) holds new runs until then.
-    [ "$(date +%s)" -ge "$(cat "$R/validate-paused-until" 2>/dev/null || echo 0)" ] || due=
+    [ $(( $(date +%s) - ${last:-0} )) -ge "$(validate_every)" ] || due=
     boards=$(for r in $(grep -lxF "$head" "$v"/*/revision 2>/dev/null); do [ -e "$(dirname "$r")/passes.txt" ] && echo x; done | wc -l)
     # Keep the generation alive until the lane pins it. Checks must precede creation of a run.
     # The validation VMs serve the other lanes' shared jobs between validations, and a waiting validation's leases go

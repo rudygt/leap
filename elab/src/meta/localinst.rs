@@ -79,6 +79,7 @@ impl Meta {
         self.set_instance_scope(&scope);
     }
 
+    #[cfg(test)]
     pub(crate) fn set_scope(&mut self, active: &[Name], local: &[(Name, u32)], erased: &[Name]) {
         let after = self.info.instance_record_count();
         let effects = active.iter().copied().map(InstanceScopeAction::Open)
@@ -285,7 +286,6 @@ impl Meta {
         let ty = self.env.get(&self.st, n)?.ty;
         let (nm, nl, lctx) = (self.mvars.len(), self.lmvars.len(), self.lctx);
         let user_names = self.user_names.clone();
-        self.qdepth += 1;
         let r = self.with_transparency(T::Reducible, |m| -> R<Option<(Vec<Key>, Name)>> {
             let mut t = ty;
             loop {
@@ -301,7 +301,6 @@ impl Meta {
         });
         // An instance whose keys fail is one Lean's `addInstance` refused when the attribute ran: it is in no scope.
         let r = r.ok().flatten();
-        self.qdepth -= 1;
         self.mvars.truncate(nm);
         self.user_names = user_names;
         self.massign.truncate(nm);

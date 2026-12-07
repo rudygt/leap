@@ -7,31 +7,6 @@ use crate::storage::packed::OwnerMap;
 use crate::term::Name;
 
 impl Input {
-    /// Generated recursors are formed from their inductive's actual name.
-    #[cfg(test)]
-    pub(crate) fn plan_bootstrap_recursor(
-        &mut self,
-        display: Name,
-        formers: &rustc_hash::FxHashMap<Name, usize>,
-    ) {
-        let crate::env::NameKey::Str(display_parent, suffix) = self.env.name_key(display) else { return };
-        let Some(&nested) = formers.get(display_parent) else { return };
-        let suffix = suffix.clone();
-        if suffix.as_ref() != "rec"
-            && !suffix.strip_prefix("rec_").is_some_and(|s| !s.starts_with('0')
-                && s.bytes().all(|b| b.is_ascii_digit())
-                && s.parse::<usize>().is_ok_and(|i| i <= nested))
-        {
-            return;
-        }
-        let parent = self.visible_constant(*display_parent);
-        let actual = self.env.str_name(parent, &suffix);
-        if self.views.local.get(&display) != Some(&actual) {
-            self.views.local.insert(display, actual);
-            self.views.generation = self.views.generation.checked_add(1).expect("view generation overflow");
-        }
-    }
-
     /// A loaded image's layout, which its reader requires: [`Self::bootstrap_layout_writable`], and no module named
     /// besides those of `sections`.
     pub(crate) fn bootstrap_layout_matches(&self, sections: &[(u32, Digest)]) -> bool {
@@ -98,5 +73,6 @@ impl Input {
     pub(crate) fn finish_bootstrap_declarations(&mut self, owners: OwnerMap) {
         self.views.owners = owners;
         self.forget_fingerprints();
+        self.refresh_context(false);
     }
 }

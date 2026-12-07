@@ -198,13 +198,19 @@ impl Terms {
     /// Append an imported application or binder whose children are stored,
     /// with the metadata `import_node` computes for it. Unlike leaves, such
     /// nodes are not shared with equal ones.
+    #[inline(always)]
     pub(crate) fn import_compound(&mut self, n: Node) -> Expr {
         let (a, b, binder) = match n {
             Node::App(a, b) => (a, b, false),
             Node::Lam(a, b) | Node::Pi(a, b) => (a, b, true),
             _ => unreachable!("import_compound of a leaf"),
         };
-        let (a, b) = (self.scope.meta[a as usize], self.scope.meta[b as usize]);
+        let tail = self.scope.meta.unfrozen_tail();
+        let (a, b) = if !tail.is_empty() {
+            (tail[a as usize], tail[b as usize])
+        } else {
+            (self.scope.meta[a as usize], self.scope.meta[b as usize])
+        };
         // Exports have no locals.
         let meta = a.combine(b, binder, 0);
         self.scope.append(n, meta)

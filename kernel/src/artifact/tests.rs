@@ -1,9 +1,9 @@
 use super::*;
 use crate::declaration::{
-    Constructor, Declaration, Inductive, InductiveBlock, MutualDefinition, Safety, Signature,
+    Constructor, Declaration, Inductive, InductiveBlock, MutualDefinition, QuotientKind, Safety, Signature,
 };
-use crate::env::{Hints, Kind};
-use crate::parse::{Index, IndexMap};
+use crate::env::{Decl, Hints, Identity, Kind};
+use crate::parse::{Index, IndexMap, flag, uint};
 use crate::term::{Expr, Node};
 use std::num::NonZeroUsize;
 
@@ -50,13 +50,198 @@ fn begin(input: &mut Input, module: &Module<'_>) -> ModuleCheckpoint {
     input.begin_module_artifact(module).unwrap()
 }
 
+/// Parse an NDJSON fixture fragment and declare its records through the checked module path (`Input::declare`).
+pub(crate) fn declare_fragment(input: &mut Input, fragment: &[u8]) -> Result<()> {
+    use crate::ingest::Record;
+    input.transaction_ready()?;
+    input.ensure_reads()?;
+    let fragment = fragment.strip_suffix(b"\n").unwrap_or(fragment);
+
+    // Pass 1: intern names into a throwaway index map and mint any copy names for declared constants
+    // before Pass 2 interns expressions (needed for mutual/self references in copied modules).
+    let saved_names = std::mem::replace(&mut input.names, IndexMap::from_iter([(Index::Small(0), 0)]));
+    let plan = (|| -> Result<Vec<Name>> {
+        let mut declared = Vec::new();
+        let mut doc = crate::json::Document::default();
+        for (i, line) in fragment.split(|&b| b == b'\n').enumerate() {
+            let result: Result<()> = (|| {
+                let text = std::str::from_utf8(line).map_err(|_| "input is not valid UTF-8")?;
+                let record = crate::ingest::decode(&mut doc, text)?;
+                if i == 0 {
+                    return super::super::metadata(record);
+                }
+                match record {
+                    Record::Name(id, prefix, part) => input.commit(Record::Name(id, prefix, part)),
+                    Record::Other(v) => {
+                        if let Some(block) = v.get("inductive") {
+                            for key in ["types", "ctors"] {
+                                for rec in block.field(key)?.elements()? {
+                                    let name = input.name(rec.field("name")?)?;
+                                    input.reject_copy_name(name)?;
+                                    declared.push(name);
+                                }
+                            }
+                            return Ok(());
+                        }
+                        for key in ["quot", "axiom", "def", "opaque", "thm"] {
+                            if let Some(rec) = v.get(key) {
+                                let name = input.name(rec.field("name")?)?;
+                                input.reject_copy_name(name)?;
+                                declared.push(name);
+                                break;
+                            }
+                        }
+                        Ok(())
+                    }
+                    Record::Level(..) | Record::Expr(..) => Ok(()),
+                }
+            })();
+            result.map_err(|e| e.context(&format!("line {}", i + 1)))?;
+        }
+        Ok(declared)
+    })();
+    input.names = saved_names;
+    for name in plan? {
+        input.declaration_name(name);
+    }
+
+    // Pass 2: intern terms and submit declarations through `Input::declare`.
+    let mut doc = crate::json::Document::default();
+    let mut clique: Option<(Safety, Vec<Name>, Vec<MutualDefinition>)> = None;
+    let parse_sig = |input: &Input, rec: crate::json::Value<'_>| -> Result<Signature> {
+        Ok(Signature {
+            name: input.constant_name(rec.field("name")?)?,
+            params: input.names(rec.field("levelParams")?)?,
+            ty: input.expr(rec.field("type")?)?,
+        })
+    };
+    for (i, line) in fragment.split(|&b| b == b'\n').enumerate() {
+        let result: Result<()> = (|| {
+            let text = std::str::from_utf8(line).map_err(|_| "input is not valid UTF-8")?;
+            let record = crate::ingest::decode(&mut doc, text)?;
+            if i == 0 {
+                return super::super::metadata(record);
+            }
+            match record {
+                Record::Name(..) | Record::Level(..) | Record::Expr(..) => input.commit(record),
+                Record::Other(v) => {
+                    if clique.is_some() && v.get("def").is_none() {
+                        return Err("incomplete mutual definition block".into());
+                    }
+                    if let Some(rec) = v.get("axiom") {
+                        let signature = parse_sig(input, rec)?;
+                        let unsafe_ = flag(rec, "isUnsafe")?;
+                        input.declare(Declaration::Axiom { signature, unsafe_ })
+                    } else if let Some(rec) = v.get("thm") {
+                        let signature = parse_sig(input, rec)?;
+                        let value = input.expr(rec.field("value")?)?;
+                        input.declare(Declaration::Theorem { signature, value })
+                    } else if let Some(rec) = v.get("opaque") {
+                        let signature = parse_sig(input, rec)?;
+                        let value = input.expr(rec.field("value")?)?;
+                        let unsafe_ = flag(rec, "isUnsafe")?;
+                        input.declare(Declaration::Opaque { signature, value, unsafe_ })
+                    } else if let Some(rec) = v.get("def") {
+                        let signature = parse_sig(input, rec)?;
+                        let value = input.expr(rec.field("value")?)?;
+                        let h = rec.field("hints")?;
+                        let hints = match h.as_str().ok().as_deref() {
+                            Some("abbrev") => Hints::Abbrev,
+                            Some("opaque") => Hints::Opaque,
+                            _ => Hints::Regular(
+                                u32::try_from(uint(h, "regular")?)
+                                    .map_err(|_| "definition height too big")?,
+                            ),
+                        };
+                        let safety = match &*rec.field("safety")?.as_str()? {
+                            "safe" => Safety::Safe,
+                            "unsafe" => Safety::Unsafe,
+                            "partial" => Safety::Partial,
+                            _ => return Err("unknown definition safety".into()),
+                        };
+                        let all = input.constant_names(rec.field("all")?)?;
+                        if !matches!(safety, Safety::Safe) && (clique.is_some() || all.len() > 1) {
+                            let member = MutualDefinition { signature, value, hints };
+                            let (_, expected, defs) = clique.get_or_insert_with(|| (safety, all.clone(), Vec::new()));
+                            if *expected != all {
+                                return Err("inconsistent mutual definition block".into());
+                            }
+                            defs.push(member);
+                            if defs.len() == expected.len() {
+                                let (safety, _, defs) = clique.take().unwrap();
+                                return input.declare(Declaration::MutualDefinitions { defs, safety });
+                            }
+                            Ok(())
+                        } else {
+                            if clique.is_some() {
+                                return Err("incomplete mutual definition block".into());
+                            }
+                            input.declare(Declaration::Definition { signature, value, hints, safety })
+                        }
+                    } else if let Some(rec) = v.get("quot") {
+                        let signature = parse_sig(input, rec)?;
+                        let kind = match &*rec.field("kind")?.as_str()? {
+                            "type" => QuotientKind::Type,
+                            "ctor" => QuotientKind::Constructor,
+                            "lift" => QuotientKind::Lift,
+                            "ind" => QuotientKind::Induction,
+                            _ => return Err("unknown quotient kind".into()),
+                        };
+                        input.declare(Declaration::Quotient { signature, kind })
+                    } else if let Some(block) = v.get("inductive") {
+                        let mut params = 0u32;
+                        let mut types = Vec::new();
+                        for (idx, rec) in block.field("types")?.elements()?.enumerate() {
+                            let np = u32::try_from(uint(rec, "numParams")?)
+                                .map_err(|_| crate::error::Error::from("parameter count too big"))?;
+                            if idx == 0 {
+                                params = np;
+                            }
+                            let indices = u32::try_from(uint(rec, "numIndices")?)
+                                .map_err(|_| crate::error::Error::from("index count too big"))?;
+                            types.push(Inductive {
+                                signature: parse_sig(input, rec)?,
+                                indices,
+                                constructors: Vec::new(),
+                                unsafe_: flag(rec, "isUnsafe")?,
+                            });
+                        }
+                        for rec in block.field("ctors")?.elements()? {
+                            let induct = input.constant_name(rec.field("induct")?)?;
+                            let ctor = Constructor {
+                                signature: parse_sig(input, rec)?,
+                                fields: u32::try_from(uint(rec, "numFields")?)
+                                    .map_err(|_| crate::error::Error::from("constructor field count too big"))?,
+                                unsafe_: flag(rec, "isUnsafe")?,
+                            };
+                            let target = types
+                                .iter_mut()
+                                .find(|t| t.signature.name == induct)
+                                .ok_or("constructor references unknown inductive")?;
+                            target.constructors.push(ctor);
+                        }
+                        input.declare(Declaration::Inductive(InductiveBlock { params, types }))
+                    } else {
+                        Err("unknown record".into())
+                    }
+                }
+            }
+        })();
+        result.map_err(|e| e.context(&format!("line {}", i + 1)))?;
+    }
+    if clique.is_some() {
+        return Err("incomplete mutual definition block".into());
+    }
+    input.flush()
+}
+
 fn commit_stock_fixture(input: &mut Input, module: &Module<'_>, fragment: &[u8]) -> Result<Section> {
     let names = std::mem::replace(&mut input.names, IndexMap::from_iter([(Index::Small(0), 0)]));
     let levels = std::mem::replace(&mut input.levels, IndexMap::from_iter([(Index::Small(0), 0)]));
     let exprs = std::mem::take(&mut input.exprs);
     let result = (|| {
         let checkpoint = input.begin_module_artifact(module)?;
-        if let Err(error) = input.read_trusted_fragment(fragment) {
+        if let Err(error) = declare_fragment(input, fragment) {
             input.rollback_module_artifact(checkpoint)?;
             return Err(error);
         }
@@ -233,9 +418,65 @@ fn bootstrap_recursors_follow_their_copied_former() {
 fn bootstrap_unsafe_inductives_replay_as_unsafe_axioms() {
     let mut producer = input();
     let module = module(1, "Unsafe", &[]);
-    producer.name_native_module(1, module.name).unwrap();
-    let stock = include_bytes!("../../tests/api/unsafe.ndjson");
-    let section = commit_stock_fixture(&mut producer, &module, &stock[..]).unwrap();
+    let checkpoint = begin(&mut producer, &module);
+    let one = producer.t.succ(0);
+    let sort1 = producer.t.node(Node::Sort(one));
+    let box_name = producer.env.name("UnsafeBox");
+    let mk_name = producer.env.str_name(box_name, "mk");
+    let rec_name = producer.env.str_name(box_name, "rec");
+    let box_ty = producer.t.constant(box_name, &[]);
+    let rec_ty = producer.t.node(Node::Pi(box_ty, box_ty));
+    let rows = [
+        Decl {
+            name: box_name,
+            params: vec![],
+            ty: sort1,
+            kind: Kind::Axiom,
+            unsafe_: true,
+            partial: false,
+            identity: Some(Arc::new(Identity::Inductive {
+                params: 0,
+                indices: 0,
+                ctors: vec![mk_name],
+                all: vec![box_name],
+                nested: 0,
+                recursive: false,
+                reflexive: false,
+                unsafe_: true,
+            })),
+        },
+        Decl {
+            name: mk_name,
+            params: vec![],
+            ty: box_ty,
+            kind: Kind::Axiom,
+            unsafe_: true,
+            partial: false,
+            identity: Some(Arc::new(Identity::Constructor {
+                induct: box_name,
+                params: 0,
+                fields: 0,
+                unsafe_: true,
+            })),
+        },
+        Decl {
+            name: rec_name,
+            params: vec![],
+            ty: rec_ty,
+            kind: Kind::Axiom,
+            unsafe_: true,
+            partial: false,
+            identity: None,
+        },
+    ];
+    for row in rows {
+        producer.env.insert(row).unwrap();
+    }
+    producer.register_installed(&[box_name, mk_name, rec_name], &[]);
+    producer.count += 1;
+    let section = producer
+        .commit_module_artifact(checkpoint, &module, Provenance::StockBootstrap)
+        .unwrap();
     let mut lane = input();
     lane.name_native_module(1, module.name).unwrap();
     assert_eq!(
@@ -1813,17 +2054,16 @@ fn an_import_roots_input_replays_sections_at_their_names() {
     root.rollback(cp).unwrap();
 }
 
-/// An import root's input refuses every publication: both snapshot writers and a module section.
+/// An import root's input refuses every publication: the bootstrap snapshot writer and a module section.
 #[test]
 fn an_import_roots_input_publishes_nothing() {
-    use crate::snapshot::{load_bootstrap_mapped_root, write, write_bootstrap};
+    use crate::snapshot::{load_bootstrap_mapped_root, write_bootstrap};
     let file = BootstrapImageFile::new();
     write_bootstrap(&input(), &file.0, &[], TOOLCHAIN).unwrap();
     for mut root in [Input::new_root(NonZeroUsize::MIN), load_bootstrap_mapped_root(file.backing(|_| {}), &[], TOOLCHAIN, NonZeroUsize::MIN).unwrap()] {
         let refused = "an import root's kernel input publishes nothing";
         let other = BootstrapImageFile::new();
         assert!(write_bootstrap(&root, &other.0, &[], TOOLCHAIN).unwrap_err().to_string().contains(refused));
-        assert!(write(&root, &other.0.with_extension("ndjson")).unwrap_err().to_string().contains(refused));
         let error = root.begin_module_artifact(&module(0, "Root", &[])).err().expect("a root input begins no section").to_string();
         assert!(error.contains(refused), "{error}");
     }
@@ -1865,17 +2105,13 @@ fn an_import_roots_input_commits_no_section() {
     assert!(error.contains("publishes nothing"), "{error}");
 }
 
-/// The export readers refuse a root: they would install outside its view and its naming.
+/// The export reader refuses a root: it would install outside its view and its naming.
 #[test]
 fn an_import_roots_input_reads_no_export() {
-    let root = || Input::new_root(NonZeroUsize::MIN);
-    for error in [
-        root().read(BOOTSTRAP_FOUNDATION.as_bytes(), None).unwrap_err(),
-        root().read_trusted(BOOTSTRAP_FOUNDATION.as_bytes(), None).unwrap_err(),
-        root().read_trusted_fragment(BOOTSTRAP_FOUNDATION.as_bytes()).unwrap_err(),
-    ] {
-        assert!(error.to_string().contains("reads no export"), "{error}");
-    }
+    let error = Input::new_root(NonZeroUsize::MIN)
+        .read(BOOTSTRAP_FOUNDATION.as_bytes(), None)
+        .unwrap_err();
+    assert!(error.to_string().contains("reads no export"), "{error}");
 }
 
 /// A root's own `inductive Nat`, and a block of protected members (`Bool`, `Bool.false`, `Bool.true`), take copies, the

@@ -1,16 +1,17 @@
-//! Lazy subtrees of a simp theorem trie's root. An import fold of a simp set alters the root map at each theorem's first
+//! Lazy subtrees of a simp theorem or instance trie's root. An import fold alters the root map at each entry's first
 //! key as Lean's `insertKeyValue` does, but the value it stores for the key is a persistent external object
-//! ([`LazyTrie`], kind `K_LAZY_TRIE`) standing in for that key's subtree: the subtree it continues and the theorems to
-//! insert into it, in fold order. The subtree is built, by the same insertion, when something reads the object's
-//! fields through the host's projection protocol. A module whose Lean code never looks under a key never builds it.
+//! ([`LazyTrie`], kind `K_LAZY_TRIE` for simp theorems or `K_LAZY_INST_TRIE` for instances) standing in for that key's
+//! subtree: the subtree it continues and the entries to insert into it, in fold order. The subtree is built, by the
+//! same insertion, when something reads the object's fields through the host's projection protocol. A module whose Lean
+//! code never looks under a key never builds it.
 //!
 //! A fold appends to the objects it made itself until its state is kept (a checkpoint or the fold's end, [`seal`]);
 //! after that, an object stands for a fixed prefix of its entries, and a later fold that adds under the key makes a new
 //! object continuing the list. So does an insertion outside a fold under a key whose subtree is not built yet (a
-//! module's own theorems, attributes Lean code adds), its object sealed at once; under a built one it inserts into the
-//! built subtree. Everything an object refers to is persistent, so reference counts, `reset` and the object walkers
-//! never reach into it, and its subtree, once built, lives as long as the process.
-use super::{create, insert, SimpTheorem};
+//! module's own theorems/instances, attributes Lean code adds), its object sealed at once; under a built one it inserts
+//! into the built subtree. Everything an object refers to is persistent, so reference counts, `reset` and the object
+//! walkers never reach into it, and its subtree, once built, lives as long as the process.
+use super::{create, insert, InstanceEntry, SimpTheorem, Value};
 use super::super::H;
 use crate::core::Core;
 use lean_rt::containers::{External, ExternalKind, StandIn};
@@ -23,42 +24,64 @@ use std::rc::Rc;
 
 /// External objects standing for a lazy subtree of a simp theorem trie's root.
 pub(in crate::elab::lean_meta) const K_LAZY_TRIE: usize = 19;
+/// External objects standing for a lazy subtree of an instance trie's root.
+pub(in crate::elab::lean_meta) const K_LAZY_INST_TRIE: usize = 21;
 
-type Trie = DiscrTrie<lean::MetaSimpTheorem>;
-type Entry = (Ref<'static, Array<DiscrKey>>, Ref<'static, lean::MetaSimpTheorem>);
-type Lazy<'a> = Ref<'a, External<LazyTrie>>;
+pub(super) trait LazyValue: Value + Sized {
+    const KIND: usize;
+    fn push_open(tries: &mut LazyTries, o: Ref<'static, External<LazyTrie<Self>>>);
+}
 
-/// Theorems to insert under one root key, in fold order, shared by the objects standing for its prefixes; with the
+impl LazyValue for SimpTheorem {
+    const KIND: usize = K_LAZY_TRIE;
+    fn push_open(tries: &mut LazyTries, o: Ref<'static, External<LazyTrie<Self>>>) {
+        tries.open_simp.push(o);
+    }
+}
+
+impl LazyValue for InstanceEntry {
+    const KIND: usize = K_LAZY_INST_TRIE;
+    fn push_open(tries: &mut LazyTries, o: Ref<'static, External<LazyTrie<Self>>>) {
+        tries.open_inst.push(o);
+    }
+}
+
+type SimpTrie = DiscrTrie<lean::MetaSimpTheorem>;
+type Entry<T> = (Ref<'static, Array<DiscrKey>>, Ref<'static, T>);
+type Lazy<'a, V> = Ref<'a, External<LazyTrie<V>>>;
+
+/// Entries to insert under one root key, in fold order, shared by the objects standing for its prefixes; with the
 /// subtrees built so far, by the number of entries they hold.
-struct Pending {
-    entries: Vec<Entry>,
-    built: Vec<(usize, Ref<'static, Trie>)>,
+struct Pending<T> {
+    entries: Vec<Entry<T>>,
+    built: Vec<(usize, Ref<'static, DiscrTrie<T>>)>,
 }
 
 /// A lazy subtree: the first `len` entries of `pending` inserted into `base`.
-pub(in crate::elab::lean_meta) struct LazyTrie {
-    base: Option<Ref<'static, Trie>>,
-    pending: RefCell<Rc<RefCell<Pending>>>,
+struct LazyTrie<V: LazyValue> {
+    base: Option<Ref<'static, DiscrTrie<V::Lean>>>,
+    pending: RefCell<Rc<RefCell<Pending<V::Lean>>>>,
     len: Cell<usize>,
     /// Whether the running fold may still append to this object.
     open: Cell<bool>,
-    built: Cell<Option<Ref<'static, Trie>>>,
+    built: Cell<Option<Ref<'static, DiscrTrie<V::Lean>>>>,
     /// Check mode only: the subtree as the eager fold builds it.
-    eager: Cell<Option<Ref<'static, Trie>>>,
+    eager: Cell<Option<Ref<'static, DiscrTrie<V::Lean>>>>,
 }
 
-impl ExternalKind for LazyTrie {
-    const KIND: usize = K_LAZY_TRIE;
+impl<V: LazyValue> ExternalKind for LazyTrie<V> {
+    const KIND: usize = V::KIND;
 }
 
-impl StandIn for LazyTrie {
-    type For = Trie;
+impl<V: LazyValue> StandIn for LazyTrie<V> {
+    type For = DiscrTrie<V::Lean>;
 }
 
 /// The state of the import fold that makes lazy subtrees, and their counts.
 #[derive(Default)]
 pub(in crate::elab::lean_meta) struct LazyTries {
-    open: Vec<Lazy<'static>>,
+    open_simp: Vec<Lazy<'static, SimpTheorem>>,
+    open_inst: Vec<Lazy<'static, InstanceEntry>>,
     /// Whether the call running is an import fold's `addEntry`, whose root alterations defer.
     pub(in crate::elab::lean_meta) folding: bool,
     made: usize,
@@ -72,26 +95,26 @@ impl LazyTries {
     /// Lazy subtrees made and built.
     pub(in crate::elab::lean_meta) fn counts(&self) -> (usize, usize) { (self.made, self.forced) }
 
-    fn make(&mut self, lazy: LazyTrie) -> Lazy<'static> {
+    fn make<V: LazyValue>(&mut self, lazy: LazyTrie<V>) -> Lazy<'static, V> {
         let open = lazy.open.get();
-        let o = Obj::<External<LazyTrie>>::new_persistent(lazy);
-        if open { self.open.push(o); }
+        let o = Obj::<External<LazyTrie<V>>>::new_persistent(lazy);
+        if open { V::push_open(self, o); }
         self.made += 1;
         o
     }
 }
 
 /// Whether inserting under a root value defers: always in an import fold, else into a lazy subtree not built yet.
-pub(in crate::elab::lean_meta) fn defers(lazy: &LazyTries, child: Option<Ref<Trie>>) -> bool {
-    lazy.folding || child.and_then(|c| c.external::<LazyTrie>()).is_some_and(|l| l.get().built.get().is_none())
+pub(super) fn defers<V: LazyValue>(lazy: &LazyTries, child: Option<Ref<DiscrTrie<V::Lean>>>) -> bool {
+    lazy.folding || child.and_then(|c| c.external::<LazyTrie<V>>()).is_some_and(|l| l.get().built.get().is_none())
 }
 
-/// The root value under the theorem's first key after a deferred insertion of it ([`defers`]) into `child`, the value
-/// there before (none when the key is new): a lazy subtree with the theorem appended, open to further appends only in
+/// The root value under the entry's first key after a deferred insertion of it ([`defers`]) into `child`, the value
+/// there before (none when the key is new): a lazy subtree with the entry appended, open to further appends only in
 /// an import fold.
-pub(in crate::elab::lean_meta) fn defer<C: Core>(rt: &mut Rt<H<C>>, child: Option<Obj<Trie>>, keys: Ref<Array<DiscrKey>>, value: Ref<lean::MetaSimpTheorem>) -> R<Obj<Trie>> {
+pub(super) fn defer<C: Core, V: LazyValue>(rt: &mut Rt<H<C>>, child: Option<Obj<DiscrTrie<V::Lean>>>, keys: Ref<Array<DiscrKey>>, value: Ref<V::Lean>) -> R<Obj<DiscrTrie<V::Lean>>> {
     let check = checking(rt);
-    let lazy_child = child.as_ref().and_then(|c| c.borrow().external::<LazyTrie>());
+    let lazy_child = child.as_ref().and_then(|c| c.borrow().external::<LazyTrie<V>>());
     let eager = if check {
         let before = match lazy_child {
             Some(l) => l.get().eager.get(),
@@ -99,8 +122,8 @@ pub(in crate::elab::lean_meta) fn defer<C: Core>(rt: &mut Rt<H<C>>, child: Optio
         };
         let folding = std::mem::replace(&mut rt.host.exts.lazy_tries.folding, false);
         let built = match before {
-            Some(b) => insert::<C, SimpTheorem>(rt, keys, value, 1, b.to_owned()),
-            None => Ok(create::<C, SimpTheorem>(rt, keys, value, 1)),
+            Some(b) => insert::<C, V>(rt, keys, value, 1, b.to_owned()),
+            None => Ok(create::<C, V>(rt, keys, value, 1)),
         };
         rt.host.exts.lazy_tries.folding = folding;
         Some(built?.persist())
@@ -132,11 +155,12 @@ pub(in crate::elab::lean_meta) fn defer<C: Core>(rt: &mut Rt<H<C>>, child: Optio
     };
     let made = rt.host.exts.lazy_tries.make(next);
     if !open && check {
-        compare(rt, made)?;
+        compare::<C, V>(rt, made)?;
     }
-    // SAFETY (the orchestrator-approved stand-in site): every reader of a simp theorem trie's root value either checks
-    // it with `Ref::external` first (`resolved`, `resolved_any`, `insert` through `Value::resolve`, `defers`) or reads
-    // it through the host's projection protocol (`handles::case_tag` and `proj`, `ext_value`), which builds it.
+    // SAFETY (the orchestrator-approved stand-in site): every reader of a simp theorem or instance trie's root value
+    // either checks it with `Ref::external` first (`resolved`, `resolved_any`, `insert` through `Value::resolve`,
+    // `defers`) or reads it through the host's projection protocol (`handles::case_tag` and `proj`, `ext_value`), which
+    // builds it.
     Ok(unsafe { made.stand_in() }.to_owned())
 }
 
@@ -146,7 +170,7 @@ fn checking<C: Core>(rt: &mut Rt<H<C>>) -> bool {
 
 /// The entry list to append to for an object of `len` entries: its own when nothing else appended past it, else a
 /// copy of its prefix.
-fn continued(pending: &Rc<RefCell<Pending>>, len: usize) -> Rc<RefCell<Pending>> {
+fn continued<T>(pending: &Rc<RefCell<Pending<T>>>, len: usize) -> Rc<RefCell<Pending<T>>> {
     if pending.borrow().entries.len() == len { return pending.clone(); }
     let p = pending.borrow();
     let entries = p.entries[..len].to_vec();
@@ -156,32 +180,33 @@ fn continued(pending: &Rc<RefCell<Pending>>, len: usize) -> Rc<RefCell<Pending>>
 
 /// The fold's state is kept: the objects it made stand for what they hold now.
 pub(in crate::elab::lean_meta) fn seal<C: Core>(rt: &mut Rt<H<C>>) -> R<()> {
-    let sealed: Vec<Lazy<'static>> = rt.host.exts.lazy_tries.open.drain(..).collect();
-    for l in &sealed {
-        l.get().open.set(false);
-    }
+    let sealed_simp: Vec<Lazy<'static, SimpTheorem>> = rt.host.exts.lazy_tries.open_simp.drain(..).collect();
+    let sealed_inst: Vec<Lazy<'static, InstanceEntry>> = rt.host.exts.lazy_tries.open_inst.drain(..).collect();
+    for l in &sealed_simp { l.get().open.set(false); }
+    for l in &sealed_inst { l.get().open.set(false); }
     if checking(rt) {
-        for l in sealed { compare(rt, l)?; }
+        for l in sealed_simp { compare::<C, SimpTheorem>(rt, l)?; }
+        for l in sealed_inst { compare::<C, InstanceEntry>(rt, l)?; }
     }
     Ok(())
 }
 
 /// Check mode: build `l`'s entries beside it and compare the subtree with the eager one.
-fn compare<C: Core>(rt: &mut Rt<H<C>>, l: Lazy<'static>) -> R<()> {
+fn compare<C: Core, V: LazyValue>(rt: &mut Rt<H<C>>, l: Lazy<'static, V>) -> R<()> {
     let t = l.get();
     let (len, eager) = (t.len.get(), t.eager.get().expect("check mode's eager subtree"));
     // A fresh object for the same entries, which the check builds without building `l`.
-    let probe = LazyTrie { base: t.base, pending: RefCell::new(t.pending.borrow().clone()), len: Cell::new(len), open: Cell::new(false), built: Cell::new(None), eager: Cell::new(None) };
+    let probe = LazyTrie::<V> { base: t.base, pending: RefCell::new(t.pending.borrow().clone()), len: Cell::new(len), open: Cell::new(false), built: Cell::new(None), eager: Cell::new(None) };
     let probe = rt.host.exts.lazy_tries.make(probe);
-    let built = force(rt, probe)?;
+    let built = force::<C, V>(rt, probe)?;
     if let Some(diff) = differ(built, eager) {
-        return lean_rt::interp::trap(format!("a lazy simp subtree of {len} entries differs from the eager fold: {diff}"));
+        return lean_rt::interp::trap(format!("a lazy trie subtree of {len} entries differs from the eager fold: {diff}"));
     }
     Ok(())
 }
 
-/// Where two theorem subtrees differ: values by identity and in order, children by key and in order.
-fn differ(a: Ref<Trie>, b: Ref<Trie>) -> Option<String> {
+/// Where two trie subtrees differ: values by identity and in order, children by key and in order.
+fn differ<T>(a: Ref<DiscrTrie<T>>, b: Ref<DiscrTrie<T>>) -> Option<String> {
     let (va, vb) = (a.vs(), b.vs());
     if va.len() != vb.len() || va.iter().zip(vb.iter()).any(|(x, y)| !x.same(y)) {
         return Some(format!("values {} against {}", va.len(), vb.len()));
@@ -197,7 +222,7 @@ fn differ(a: Ref<Trie>, b: Ref<Trie>) -> Option<String> {
 
 /// The subtree lazy subtree `l` stands for, built on first use: the entries folded by Lean's `insertAux` onto the
 /// longest prefix of them built before, else onto its base. Building is import work.
-fn force<C: Core>(rt: &mut Rt<H<C>>, l: Lazy<'_>) -> R<Ref<'static, Trie>> {
+fn force<C: Core, V: LazyValue>(rt: &mut Rt<H<C>>, l: Lazy<'_, V>) -> R<Ref<'static, DiscrTrie<V::Lean>>> {
     let t = l.get();
     if let Some(b) = t.built.get() { return Ok(b); }
     let (len, pending) = (t.len.get(), t.pending.borrow().clone());
@@ -205,14 +230,14 @@ fn force<C: Core>(rt: &mut Rt<H<C>>, l: Lazy<'_>) -> R<Ref<'static, Trie>> {
         Some(&(n, b)) => (n, Some(b)),
         None => (0, t.base),
     };
-    let entries: Vec<Entry> = pending.borrow().entries[from..len].to_vec();
+    let entries: Vec<Entry<V::Lean>> = pending.borrow().entries[from..len].to_vec();
     let folding = std::mem::replace(&mut rt.host.exts.lazy_tries.folding, false);
-    let built = super::super::super::env::import_work(rt, |rt| -> R<Obj<Trie>> {
+    let built = super::super::super::env::import_work(rt, |rt| -> R<Obj<DiscrTrie<V::Lean>>> {
         let mut node = start.map(|b| b.to_owned());
         for &(keys, value) in &entries {
             node = Some(match node {
-                None => create::<C, SimpTheorem>(rt, keys, value, 1),
-                Some(n) => insert::<C, SimpTheorem>(rt, keys, value, 1, n)?,
+                None => create::<C, V>(rt, keys, value, 1),
+                Some(n) => insert::<C, V>(rt, keys, value, 1, n)?,
             });
         }
         Ok(node.expect("a lazy subtree's entry"))
@@ -226,40 +251,54 @@ fn force<C: Core>(rt: &mut Rt<H<C>>, l: Lazy<'_>) -> R<Ref<'static, Trie>> {
 }
 
 /// A theorem trie's root value as Leap's typed readers take it: the subtree a lazy one stands for, built.
-pub(in crate::elab::lean_meta) fn resolved<'a, C: Core>(rt: &mut Rt<H<C>>, t: Ref<'a, Trie>) -> R<Ref<'a, Trie>> {
-    match t.external::<LazyTrie>() {
-        Some(l) => Ok(force(rt, l)?),
+pub(in crate::elab::lean_meta) fn resolved<'a, C: Core>(rt: &mut Rt<H<C>>, t: Ref<'a, SimpTrie>) -> R<Ref<'a, SimpTrie>> {
+    match t.external::<LazyTrie<SimpTheorem>>() {
+        Some(l) => Ok(force::<C, SimpTheorem>(rt, l)?),
         None => Ok(t),
     }
 }
 
 /// [`resolved`] for a root value read with its values as any values (`getMatchCore`'s override).
 pub(in crate::elab::lean_meta) fn resolved_any<'a, C: Core>(rt: &mut Rt<H<C>>, t: Ref<'a, DiscrTrie<Any>>) -> R<Ref<'a, DiscrTrie<Any>>> {
-    match t.external::<LazyTrie>() {
-        Some(l) => Ok(force(rt, l)?.erase_values()),
-        None => Ok(t),
+    if let Some(l) = t.external::<LazyTrie<SimpTheorem>>() {
+        return Ok(force::<C, SimpTheorem>(rt, l)?.erase_values());
     }
+    if let Some(l) = t.external::<LazyTrie<InstanceEntry>>() {
+        return Ok(force::<C, InstanceEntry>(rt, l)?.erase_values());
+    }
+    Ok(t)
 }
 
 /// [`resolved`] for an owned root value.
-pub(in crate::elab::lean_meta) fn resolved_owned<C: Core>(rt: &mut Rt<H<C>>, t: Obj<Trie>) -> R<Obj<Trie>> {
-    match t.borrow().external::<LazyTrie>() {
-        Some(l) => force(rt, l).map(|b| b.to_owned()),
+pub(super) fn resolved_owned<C: Core, V: LazyValue>(rt: &mut Rt<H<C>>, t: Obj<DiscrTrie<V::Lean>>) -> R<Obj<DiscrTrie<V::Lean>>> {
+    match t.borrow().external::<LazyTrie<V>>() {
+        Some(l) => force::<C, V>(rt, l).map(|b| b.to_owned()),
         None => Ok(t),
     }
 }
 
 /// The plain value of a lazy subtree, for a compacted region: the subtree built. None for another object.
 pub(in crate::elab::lean_meta) fn value<C: Core>(rt: &mut Rt<H<C>>, o: Ref) -> R<Option<Obj>> {
-    match o.external::<LazyTrie>() {
-        Some(l) => Ok(Some(force(rt, l)?.to_owned().erase())),
-        None => Ok(None),
+    if let Some(l) = o.external::<LazyTrie<SimpTheorem>>() {
+        return Ok(Some(force::<C, SimpTheorem>(rt, l)?.to_owned().erase()));
     }
+    if let Some(l) = o.external::<LazyTrie<InstanceEntry>>() {
+        return Ok(Some(force::<C, InstanceEntry>(rt, l)?.to_owned().erase()));
+    }
+    Ok(None)
 }
 
 /// Field `i` of the `Trie.node` lazy subtree `o` stands for, borrowed from it.
 pub(in crate::elab::lean_meta) fn field<'a, C: Core>(rt: &mut Rt<H<C>>, o: Ref<'a>, i: usize) -> R<Ref<'a>> {
-    let built = force(rt, o.external::<LazyTrie>().expect("a lazy subtree"))?;
+    if let Some(l) = o.external::<LazyTrie<SimpTheorem>>() {
+        let built = force::<C, SimpTheorem>(rt, l)?;
+        return match i {
+            0 => Ok(built.vs().erase()),
+            1 => Ok(built.children().erase()),
+            _ => lean_rt::interp::trap(format!("Trie field {i}")),
+        };
+    }
+    let built = force::<C, InstanceEntry>(rt, o.external::<LazyTrie<InstanceEntry>>().expect("a lazy subtree"))?;
     match i {
         0 => Ok(built.vs().erase()),
         1 => Ok(built.children().erase()),
@@ -270,25 +309,25 @@ pub(in crate::elab::lean_meta) fn field<'a, C: Core>(rt: &mut Rt<H<C>>, o: Ref<'
 /// A lazy subtree that continues another root value under the same key: its base, its entries, and how many of them
 /// the other stands for (with the same base).
 struct Continuation {
-    base: Option<Ref<'static, Trie>>,
-    entries: Vec<Entry>,
+    base: Option<Ref<'static, SimpTrie>>,
+    entries: Vec<Entry<lean::MetaSimpTheorem>>,
     old_len: usize,
 }
 
 /// How lazy subtree `new` continues `old`: `old` a lazy subtree of a prefix of its entries over its base, or its base
 /// itself. None when it does not (or `old` is absent: the whole subtree is new).
-fn continuation(old: Option<Ref<Trie>>, new: Ref<Trie>) -> Option<Continuation> {
-    let n = new.external::<LazyTrie>()?.get();
+fn continuation(old: Option<Ref<SimpTrie>>, new: Ref<SimpTrie>) -> Option<Continuation> {
+    let n = new.external::<LazyTrie<SimpTheorem>>()?.get();
     let pending = n.pending.borrow().clone();
     let p = pending.borrow();
     let new_len = n.len.get();
-    let same_base = |b: Option<Ref<'static, Trie>>| match (b, n.base) {
+    let same_base = |b: Option<Ref<'static, SimpTrie>>| match (b, n.base) {
         (None, None) => true,
         (Some(a), Some(b)) => a.same(b),
         _ => false,
     };
     let old = old?;
-    let old_len = match old.external::<LazyTrie>() {
+    let old_len = match old.external::<LazyTrie<SimpTheorem>>() {
         Some(o) => {
             let o = o.get();
             let len = o.len.get();
@@ -325,7 +364,7 @@ fn path_order(a: &[Ref<DiscrKey>], b: &[Ref<DiscrKey>]) -> std::cmp::Ordering {
 }
 
 /// The node at `path` below `t`, if it has one.
-fn descend(mut t: Ref<'static, Trie>, path: &[Ref<DiscrKey>]) -> Option<Ref<'static, Trie>> {
+fn descend(mut t: Ref<'static, SimpTrie>, path: &[Ref<DiscrKey>]) -> Option<Ref<'static, SimpTrie>> {
     for k in path {
         t = t.children().iter().find(|c| super::map::same_key(c.fst(), *k))?.snd();
     }
@@ -334,7 +373,7 @@ fn descend(mut t: Ref<'static, Trie>, path: &[Ref<DiscrKey>]) -> Option<Ref<'sta
 
 /// The values of the node at `path` of the subtree `entries` make over `base`, as insertion leaves them: each entry
 /// whose keys below the root are `path` replaces the first equal value or is appended.
-fn node_values<C: Core>(rt: &mut Rt<H<C>>, base: Option<Ref<'static, Trie>>, entries: &[Entry], at: &[Ref<DiscrKey>]) -> R<Vec<Ref<'static, lean::MetaSimpTheorem>>> {
+fn node_values<C: Core>(rt: &mut Rt<H<C>>, base: Option<Ref<'static, SimpTrie>>, entries: &[Entry<lean::MetaSimpTheorem>], at: &[Ref<DiscrKey>]) -> R<Vec<Ref<'static, lean::MetaSimpTheorem>>> {
     let mut vs: Vec<Ref<'static, lean::MetaSimpTheorem>> = base.and_then(|b| descend(b, at)).map(|n| n.vs().iter().collect()).unwrap_or_default();
     for &(keys, value) in entries {
         if !same_path(&path(keys), at) { continue; }
@@ -350,7 +389,7 @@ fn node_values<C: Core>(rt: &mut Rt<H<C>>, base: Option<Ref<'static, Trie>>, ent
 /// The theorems the root value `new` has that `old` lacks (by identity), in the tree's order, when `new` is a lazy
 /// subtree continuing `old` ([`continuation`]): only the nodes at the added entries' key paths differ, and their values
 /// follow from the entries with those paths, so neither subtree is built. None when `new` does not continue `old`.
-pub(in crate::elab::lean_meta) fn added_by<C: Core>(rt: &mut Rt<H<C>>, old: Option<Ref<Trie>>, new: Ref<Trie>) -> R<Option<Vec<Ref<'static, lean::MetaSimpTheorem>>>> {
+pub(in crate::elab::lean_meta) fn added_by<C: Core>(rt: &mut Rt<H<C>>, old: Option<Ref<SimpTrie>>, new: Ref<SimpTrie>) -> R<Option<Vec<Ref<'static, lean::MetaSimpTheorem>>>> {
     let Some(c) = continuation(old, new) else { return Ok(None) };
     let mut paths: Vec<Vec<Ref<'static, DiscrKey>>> = Vec::new();
     for &(keys, _) in &c.entries[c.old_len..] {
@@ -374,7 +413,7 @@ pub(in crate::elab::lean_meta) fn check_mode<C: Core>(rt: &mut Rt<H<C>>) -> bool
 /// `Leap.simpTrieAdded` finds them, when `new` is a lazy subtree continuing `old` ([`continuation`]): the nodes at the
 /// added entries' key paths and every node above them, whose values follow from the entries with those paths. None
 /// when `new` does not continue `old`.
-fn origins_added<C: Core>(rt: &mut Rt<H<C>>, old: Ref<Trie>, new: Ref<Trie>, names: Ref<lean::PersistentHashMap<lean::SimpOrigin, Any>>) -> R<Option<Vec<Ref<'static, lean::MetaSimpTheorem>>>> {
+fn origins_added<C: Core>(rt: &mut Rt<H<C>>, old: Ref<SimpTrie>, new: Ref<SimpTrie>, names: Ref<lean::PersistentHashMap<lean::SimpOrigin, Any>>) -> R<Option<Vec<Ref<'static, lean::MetaSimpTheorem>>>> {
     let Some(c) = continuation(Some(old), new) else { return Ok(None) };
     let mut nodes: Vec<Vec<Ref<'static, DiscrKey>>> = Vec::new();
     for &(keys, _) in &c.entries[c.old_len..] {

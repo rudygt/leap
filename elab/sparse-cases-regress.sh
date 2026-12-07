@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # sparse-cases-regress.sh BIN CORPUS OUT: kernel-check sparse matches, their metadata and helper names
-# against stock Lean 4.35. CORPUS is a verification corpus as for verif.sh.
+# against stock Lean 4.35. CORPUS is the verification exports' directory (~/code/leap-scratch/verif-elab).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 bin=$(realpath "$1")

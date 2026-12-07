@@ -477,15 +477,12 @@ fn stock_eq_and_all_quotient_primitives_check_through_typed_ingress() {
     let source = include_str!("../../tests/api/quotient.ndjson");
     let mut reference = input();
     reference.read(source.as_bytes(), None).unwrap();
-    let empty = crate::nbe::Store::default().size();
-    assert_eq!(reference.checks.size(), empty);
     let mut typed = input();
     let mut doc = Document::default();
     for line in source.lines().skip(1) {
         match crate::ingest::decode(&mut doc, line).unwrap() {
             Record::Other(v) => {
                 typed_record(&mut typed, v).unwrap();
-                assert_eq!(typed.checks.size(), empty);
             }
             term => typed.commit(term).unwrap(),
         }
@@ -983,10 +980,12 @@ fn ndjson_still_rejects_identical_duplicates() {
 
 #[test]
 fn snapshot_duplicate_comparison_walks_unshared_terms_and_retains_erased_source() {
+    use crate::parse::artifact::{Module, Provenance};
     use std::{
         fs,
         sync::atomic::{AtomicUsize, Ordering},
     };
+    const TOOLCHAIN: crate::parse::artifact::Digest = [23; 32];
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "typed-identity-{}-{}",
@@ -994,14 +993,18 @@ fn snapshot_duplicate_comparison_walks_unshared_terms_and_retains_erased_source(
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     fs::create_dir(&dir).unwrap();
-    let path = dir.join("export.ndjson");
-    fs::write(&path, b"identity fixture").unwrap();
+    let path = dir.join("bootstrap.kernelbase");
     let mut i = input();
-    i.read_trusted(PREFIX.as_bytes(), None).unwrap();
-    for record in [r#"{"thm":{"name":1,"levelParams":[],"type":5,"value":7,"all":[1]}}"#] {
-        let source = format!("{{\"meta\":{{\"format\":{{\"version\":\"3.1.0\"}}}}}}\n{record}\n");
-        i.read_trusted(source.as_bytes(), None).unwrap();
-    }
+    i.read(PREFIX.as_bytes(), None).unwrap();
+    let module = Module { index: 1, name: "M", imports: &[], toolchain: TOOLCHAIN, partial_axioms: &[] };
+    i.name_native_module(1, "M").unwrap();
+    let cp = i.begin_module_artifact(&module).unwrap();
+    let d_name = i.env.name("D");
+    i.declare(Declaration::Theorem {
+        signature: sig(d_name, &[], expr(&i, 5)),
+        value: expr(&i, 7),
+    })
+    .unwrap();
     let f = i.env.name("F");
     let a = i.env.name("A");
     let o = i.env.name("O");
@@ -1026,29 +1029,26 @@ fn snapshot_duplicate_comparison_walks_unshared_terms_and_retains_erased_source(
     let (block, _, _, _, _) = nat_block(&mut i);
     i.declare(Declaration::Inductive(block.clone())).unwrap();
     i.flush().unwrap();
-    crate::snapshot::write(&i, &path).unwrap();
-    let mut loaded = crate::snapshot::load(&path, NonZeroUsize::MIN).unwrap();
-    assert_eq!(loaded.env.name("D"), i.env.name("D"));
-    {
-        struct Aligned(Vec<u64>, usize, usize);
-        impl AsRef<[u8]> for Aligned {
-            fn as_ref(&self) -> &[u8] {
-                &bytemuck::cast_slice(self.0.as_slice())[self.2..self.2 + self.1]
-            }
+    let section = i.commit_module_artifact(cp, &module, Provenance::Source).unwrap();
+    let sections = [(1, section.hash)];
+    crate::snapshot::write_bootstrap(&i, &path, &sections, TOOLCHAIN).unwrap();
+    struct Aligned(Vec<u64>, usize, usize);
+    impl AsRef<[u8]> for Aligned {
+        fn as_ref(&self) -> &[u8] {
+            &bytemuck::cast_slice(self.0.as_slice())[self.2..self.2 + self.1]
         }
-        let file = std::fs::read(crate::snapshot::path(&path)).unwrap();
-        let backing = |shift: usize| {
-            let mut words = vec![0u64; (file.len() + shift).div_ceil(8)];
-            bytemuck::cast_slice_mut::<u64, u8>(&mut words)[shift..shift + file.len()].copy_from_slice(&file);
-            std::sync::Arc::new(Aligned(words, file.len(), shift)) as crate::snapshot::Backing
-        };
-        let mapped = crate::snapshot::load_mapped(&path, backing(0), NonZeroUsize::MIN).unwrap();
-        assert_eq!(mapped.env.decls().len(), loaded.env.decls().len());
-        assert_eq!(mapped.t.nodes.len(), loaded.t.nodes.len());
-        let (a, b) = (mapped.env.name_map().get("D").copied(), loaded.env.name_map().get("D").copied());
-        assert!(a.is_some() && a == b);
-        assert!(crate::snapshot::load_mapped(&path, backing(4), NonZeroUsize::MIN).is_err());
     }
+    let file = std::fs::read(&path).unwrap();
+    let backing = |shift: usize| {
+        let mut words = vec![0u64; (file.len() + shift).div_ceil(8)];
+        bytemuck::cast_slice_mut::<u64, u8>(&mut words)[shift..shift + file.len()].copy_from_slice(&file);
+        std::sync::Arc::new(Aligned(words, file.len(), shift)) as crate::snapshot::Backing
+    };
+    let mut loaded = crate::snapshot::load_bootstrap_mapped(backing(0), &sections, TOOLCHAIN, NonZeroUsize::MIN).unwrap();
+    assert_eq!(loaded.env.name("D"), i.env.name("D"));
+    assert_eq!(loaded.env.decls().len(), i.env.decls().len());
+    assert_eq!(loaded.t.nodes.len(), i.t.nodes.len());
+    assert!(crate::snapshot::load_bootstrap_mapped(backing(4), &sections, TOOLCHAIN, NonZeroUsize::MIN).is_err());
     let b0 = loaded.t.node(Node::Bound(0));
     let prop = loaded.t.node(Node::Sort(0));
     let body = loaded.t.node(Node::Lam(b0, b0));

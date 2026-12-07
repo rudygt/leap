@@ -872,3 +872,18 @@ mod publication_tests {
         }).join().unwrap();
     }
 }
+
+/// A name as the JSON array of its components (stock's exports write names so).
+pub fn name_json(names: &Names, n: Name) -> serde_json::Value {
+    let mut parts = Vec::new();
+    let mut cur = n;
+    while cur != Name::ANON {
+        parts.push(match names.part(cur) {
+            Part::Str(s) => serde_json::Value::String(names.sym_str(s).to_string()),
+            Part::Num(k) => serde_json::json!(k),
+        });
+        cur = names.prefix(cur);
+    }
+    parts.reverse();
+    serde_json::Value::Array(parts)
+}

@@ -4233,6 +4233,9 @@ fn plan_src_search_path(plan: Option<&Plan>) -> String {
                 }
             }
         }
+        // By path, whatever the order of the plan's modules: every file over the same packages has the same path (its
+        // language server's template is keyed by it), and a module's source is under one of them only.
+        dirs.sort();
     }
     for d in default_lean_src_dirs() {
         if seen.insert(d.clone()) {

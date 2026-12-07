@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
-"""calls-check.py TREE: whether TREE's generated call stubs (elab/lean-rt/src/calls.rs) match their list (calls.list):
+"""calls-check.py REV: whether commit REV's generated call stubs (elab/lean-rt/src/calls.rs) match their list (calls.list),
+read from the repository of the working directory:
 stub K of each function is row K, with the row's Lean name and Rust name, and every row has one stub. A text merge of
 two branches that each added calls keeps both blocks with their old indices, so stubs point at other rows: it compiles,
 and fails at run time. Exits 1, naming the mismatches, when they differ (regenerate calls.rs with `lake exe leap-views
 calls ../lean-rt/src/views.list ../lean-rt/src/calls.list` in elab/lean-meta)."""
 import re
+import subprocess
 import sys
-from pathlib import Path
 
-src = Path(sys.argv[1]) / 'elab/lean-rt/src'
+rev = sys.argv[1]
+show = lambda path: subprocess.run(['git', 'show', f'{rev}:elab/lean-rt/src/{path}'], capture_output=True, text=True,
+                                   check=True).stdout
 rows = []
-for line in (src / 'calls.list').read_text().splitlines():
+for line in show('calls.list').splitlines():
     line = line.strip()
     if line and not line.startswith('#'):
         name, _, rust = line.partition(' as ')
         rows.append((name.strip(), rust.strip()))
 # Each stub's doc comment starts with its Lean name: "/// `Name : type`" or "/// `Name`, of `...`".
-stubs = re.findall(r'^/// `([^`\s]+)[` ].*?\npub fn (\w+)\b.*?rt\.call_stub\((\d+),', (src / 'calls.rs').read_text(), re.M | re.S)
+stubs = re.findall(r'^/// `([^`\s]+)[` ].*?\npub fn (\w+)\b.*?rt\.call_stub\((\d+),', show('calls.rs'), re.M | re.S)
 bad = []
 seen = set()
 for name, rust, k in stubs:

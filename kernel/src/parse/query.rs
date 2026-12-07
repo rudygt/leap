@@ -54,9 +54,20 @@ impl Input {
     /// query asked again.
     fn query(&mut self, params: Vec<Name>, query: Query, n: usize) -> Result<Answer> {
         self.flush()?;
+        if params.len() > 1 && super::has_duplicates(&params) {
+            return Err(crate::error::duplicate_universe(&self.env, &params));
+        }
         match query {
-            Query::Whnf(e) | Query::Infer(e) => self.check_string_literals(e)?,
+            Query::Whnf(e) | Query::Infer(e) => {
+                if self.t.meta[e as usize].free != 0 {
+                    return Err("query term contains free locals".into());
+                }
+                self.check_string_literals(e)?;
+            }
             Query::DefEq(a, b) => {
+                if self.t.meta[a as usize].free != 0 || self.t.meta[b as usize].free != 0 {
+                    return Err("query term contains free locals".into());
+                }
                 self.check_string_literals(a)?;
                 self.check_string_literals(b)?;
             }
@@ -260,5 +271,27 @@ mod tests {
         assert!(input.infer_under(vec![], under, 1).is_err());
         assert!(input.whnf_under(vec![u], under, 1).is_ok());
         assert!(input.infer_under(vec![u], under, 1).is_ok());
+    }
+
+    #[test]
+    fn queries_reject_free_locals_and_duplicate_universe_params() {
+        let mut input = Input::new(NonZeroUsize::MIN);
+        let one = input.t.succ(0);
+        let type0 = input.t.node(Node::Sort(one));
+        let free0 = input.t.node(Node::Free(0));
+        let under_free = input.t.node(Node::Lam(type0, free0));
+        // A caller-supplied `Node::Free(0)` must not alias the opened local under `n = 1`.
+        assert!(input.infer_under(vec![], under_free, 1).is_err());
+        assert!(input.whnf_under(vec![], under_free, 1).is_err());
+        assert!(input.is_def_eq_under(vec![], under_free, under_free, 1).is_err());
+        let bound0 = input.t.node(Node::Bound(0));
+        let valid_under = input.t.node(Node::Lam(type0, bound0));
+        assert!(input.is_def_eq_under(vec![], valid_under, under_free, 1).is_err());
+        assert!(input.infer_under(vec![], free0, 0).is_err());
+        // Duplicate universe parameters are refused on all query entry points.
+        let u = input.env.str_name(0, "u");
+        assert!(input.infer_under(vec![u, u], type0, 0).is_err());
+        assert!(input.whnf_under(vec![u, u], type0, 0).is_err());
+        assert!(input.is_def_eq_under(vec![u, u], type0, type0, 0).is_err());
     }
 }

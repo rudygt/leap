@@ -2,18 +2,17 @@
 """spend.py [DAY]: the Boat spend of UTC day DAY (YYYY-MM-DD, by default today so far) per VM and per role, with the
 pool VMs' idle hours, led by the day before's total and split per group, into ~/code/leap-scratch/spend/DAY.{md,json},
 and today's also into the dashboard's site (current/spend.{md,json}). Each VM's dollars and hours are Boat's (`boat
-usage` over the day). Its role is the pool's (pool.tsv), the worker it belongs to (WORKER-RULES.md's 'VMs:' line), kernel (named leap-kernel-* or seeded for
+usage` over the day). Its role is the pool's (pool.tsv), the worker it belongs to (remote/vms.tsv), kernel (named leap-kernel-* or seeded for
 the kernel, remote/kernel-seed-ID.log) or other. A pool VM's idle hours are its billed hours without a slot leased
 (leases.log); another VM's, those its busy samples (busy.log, every five minutes) found it idle, each sample standing
 for the time to the next one, ten minutes at most. The VMs counted are those Boat lists, those an earlier run saw (spend/vms.tsv) and those
 leased that day. A deleted VM's usage often can't be read: a finished day's 'unread' group is Boat's wallet total
 for the day minus the VMs counted."""
-import datetime, json, re, subprocess, sys, time
+import datetime, json, subprocess, sys, time
 from pathlib import Path
 
 HOME = Path.home()
 R = HOME / 'code/leap-scratch/remote'
-RULES = HOME / 'code/leap/agents/WORKER-RULES.md'
 OUT = HOME / 'code/leap-scratch/spend'
 SITE = HOME / 'sites/leap/current'
 
@@ -32,17 +31,14 @@ for line in (R / 'pool.tsv').read_text().splitlines():
     f = line.split()
     if f and f[0].startswith('bx_'):
         pool[f[0]] = 'pool ' + ' '.join(f[1:])
-workers = {}
-m = re.search(r'^VMs: (.*)$', RULES.read_text(), re.M)
-for name, vm in re.findall(r'([^,;]+?) (bx_[0-9a-z]+)', m.group(1)):
-    workers[vm] = 'worker ' + name.strip()
+owners = {f[0]: f[1] for f in (line.split('\t') for line in (R / 'vms.tsv').read_text().splitlines()) if len(f) > 1}
 
 
 def role(vm, name):
     if vm in pool:
         return pool[vm]
-    if vm in workers:
-        return workers[vm]
+    if vm in owners:
+        return 'kernel' if owners[vm] == 'kernel' else 'worker ' + owners[vm]
     if name.startswith('leap-kernel-') or (R / f'kernel-seed-{vm}.log').exists():
         return 'kernel'
     return 'other ' + (name or 'deleted')
@@ -151,4 +147,7 @@ data = {'day': str(day), 'hours': round(span, 2), 'total': round(total, 2), 'wal
 if day == now.date():
     (SITE / 'spend.md').write_text(text)
     (SITE / 'spend.json').write_text(json.dumps(data) + '\n')
+    # The day's spend over time (Unix seconds, dollars), which watch-main.sh's projection reads.
+    with open(OUT / f'{day}.samples', 'a') as samples:
+        samples.write(f"{data['time']} {data['total']}\n")
 print(text, end='')

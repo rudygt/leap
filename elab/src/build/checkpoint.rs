@@ -47,6 +47,20 @@ impl Stripe {
 
     fn published(&self, k: usize) -> bool { published(&self.dir, k) }
 
+    /// The plan of a process the build's zygote forked to build module `k`, whose imports it installed: `k` alone, none
+    /// restored, and no other lane's state read from the checkpoint directory.
+    pub(super) fn forked(&self, layout: &Layout, k: usize, held: &[bool]) -> Lane {
+        let n = layout.names.len();
+        let mut owned = vec![false; n];
+        owned[k] = true;
+        let mut local = held.to_vec();
+        local[k] = true;
+        Lane { selected: vec![false; n], priority: vec![0; n], importers: vec![Vec::new(); n], unpublished_imports: vec![0; n],
+            newly_published: Vec::new(), newly_ready: Vec::new(), changes: 0, owned, local, queue: [k].into(), deps: layout.deps,
+            imports: vec![Vec::new(); n], published: vec![false; n], claimed: vec![false; n], watch: Watch::new(&self.dir),
+            gone: vec![false; self.count], released: false, held: false, starved: None }
+    }
+
     /// Claim module `k` for this lane: false when another lane has.
     fn claim(&self, k: usize) -> bool { self.claim_for(k, self.index) }
 
@@ -139,16 +153,21 @@ pub(super) fn restore_artifact_from(
     let artifact = Artifact::open(store, hash).unwrap_or_else(|e| panic!("{module}: {e}"));
     if verify {
         artifact.verify().unwrap_or_else(|e| panic!("{module}: {e}"));
+        if artifact.header != cx.artifacts.header(k, artifact.header.origin)
+            || artifact.manifest().unwrap_or_else(|e| panic!("{module}: {e}")) != cx.artifacts.manifest(k) { return None; }
     }
-    if artifact.header != cx.artifacts.header(k, artifact.header.origin)
-        || artifact.manifest().unwrap_or_else(|e| panic!("{module}: {e}")) != cx.artifacts.manifest(k) { return None; }
     let section = |s| artifact.section(s).unwrap_or_else(|e| panic!("{module}: {e}"));
     let output: ModuleData = crate::json::from_slice_deep(section(Section::Module)).expect("module data");
     if output.visibility["unknown"].as_array().is_some_and(|names| !names.is_empty()) {
         return None;
     }
     let t0 = crate::instr::count_with_workers();
-    super::driver::enter_module(cx, module);
+    if !super::recovery::in_lane() {
+        super::driver::enter_module_restore(cx, module);
+        super::driver::enter_module_lean_meta(cx);
+    } else {
+        super::driver::enter_module(cx, module);
+    }
     if load_entries {
         crate::elab::lean_meta::install_module_entries(
             &mut cx.e, module, &artifact, output.entries_immutable,
@@ -196,6 +215,7 @@ pub(super) fn restore_artifact_from(
             forms.insert(crate::info::name(&mut meta.st.names, n), form);
         }
     }
+    let prev_partial_axioms = cx.artifacts.partial_axioms().len();
     cx.artifacts.record_partial_axioms_json(k, &mut meta.st.names, &output.partial_axioms);
     for (const_idx, name, lparams) in const_entries {
         let form = forms.get(&name).copied().unwrap_or(Exported::AsIs);
@@ -218,7 +238,11 @@ pub(super) fn restore_artifact_from(
     meta.with_live_kernel(|kernel| kernel.import_section(native.clone(), at.clone())).expect("checkpoint imports use the kernel")
         .unwrap_or_else(|e| panic!("{module}: installing its kernel section: {e}"));
     meta.root_kernels.sources.imported.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at));
-    meta.root_kernels.sources.partial_axioms = cx.artifacts.partial_axioms().to_vec();
+    if meta.root_kernels.sources.partial_axioms.len() == prev_partial_axioms {
+        meta.root_kernels.sources.partial_axioms.extend_from_slice(&cx.artifacts.partial_axioms()[prev_partial_axioms..]);
+    } else {
+        meta.root_kernels.sources.partial_axioms = cx.artifacts.partial_axioms().to_vec();
+    }
     cx.artifacts.set_kernel(k, kernel_hash);
     let meta = &mut cx.e.m;
     meta.kernel_pending.clear();
@@ -230,13 +254,21 @@ pub(super) fn restore_artifact_from(
     }
     crate::elab::lean_meta::drop_records(module);
     meta.entries_changed();
-    let entries = output.parser.as_array().expect("parser entries").iter()
+    let entries: Vec<_> = output.parser.as_array().expect("parser entries").iter()
         .map(|entry| crate::parse::state::entry_of(&mut meta.st.names, entry).expect("parser entry")).collect();
+    let has_parser_entries = !entries.is_empty();
     cx.export.add(module.into(), Module { imports: output.imports, entries });
     cx.renamed.insert(index, output.renames.iter().map(|(stock, ours)| {
         (crate::info::name(&mut meta.st.names, stock), crate::info::name(&mut meta.st.names, ours))
     }).collect());
     cx.artifacts.set(k, *hash, artifact.header.origin);
+    if load_entries && !super::recovery::in_lane() {
+        if has_parser_entries {
+            cx.e.lean_meta_warm_module_parser_decodes(module, true);
+            cx.e.m.root_kernels.close();
+            crate::elab::lean_meta::on_zygote_restore(&cx.e, module, true);
+        }
+    }
     Some([t1 - t0, t2 - t1, crate::instr::count_with_workers() - t2])
 }
 
@@ -349,8 +381,18 @@ pub(super) struct Zygote<'a> {
     installed_count: usize,
     /// The modules whose processes' learned functions it took.
     learned: rustc_hash::FxHashSet<String>,
+    /// Process-independent `(encoded_name, computed)` union absorbed from lanes, persisted at build end.
+    persisted_learned: rustc_hash::FxHashMap<Vec<u8>, bool>,
     /// The modules whose processes' parser reports it read.
     parser_reports: rustc_hash::FxHashSet<String>,
+    /// The module each lane's process builds, the modules whose processes ended since [`Zygote::absorb`] took what
+    /// they learned, and whether it took the whole learned directory yet.
+    lane_module: Vec<Option<usize>>,
+    ended: Vec<usize>,
+    absorbed_directory: bool,
+    /// The modules the user's cache lacks, counted, and the lane's changes and that count at the last install.
+    uncached_count: usize,
+    install_stamp: (u64, usize),
     /// The user's cache, which a plan's build takes modules from ([`Zygote::publish_cached`]), the modules it looked up
     /// there and the cache lacks, and the published modules' artifacts it read from their checkpoints.
     cache: Option<CacheInputs<'a>>,
@@ -381,8 +423,9 @@ impl<'a> Zygote<'a> {
         let needs_verify = (0..n).map(|k| lane.is_published(k)).collect();
         let mut zygote = Zygote { cx, layout, stripe, lane, held, settled: vec![false; n], trace, kernels: 0, root: lanes.root.clone(), restages: 0,
             simp_restages: 0, last_simp_file: None, inst_restages: 0, last_inst_file: None, installed_count: 0,
-            learned: Default::default(), cache,
-            uncached: vec![false; n], published: vec![None; n], parser_reports: Default::default(), progress, reported: vec![false; n], needs_verify };
+            learned: Default::default(), persisted_learned: Default::default(), cache,
+            uncached: vec![false; n], published: vec![None; n], parser_reports: Default::default(), lane_module: vec![None; lanes.count],
+            ended: Vec::new(), absorbed_directory: false, uncached_count: 0, install_stamp: (u64::MAX, 0), progress, reported: vec![false; n], needs_verify };
         zygote.restage_inst();
         zygote
     }
@@ -392,16 +435,17 @@ impl<'a> Zygote<'a> {
     pub(super) fn forget_in_lane(self) {
         let Zygote {
             cx: _, layout: _, stripe, lane, held: _, settled, trace, kernels: _, root, restages: _,
-            simp_restages: _, last_simp_file, inst_restages: _, last_inst_file, installed_count: _, learned, parser_reports, cache: _,
-            uncached, published, progress, reported, needs_verify,
+            simp_restages: _, last_simp_file, inst_restages: _, last_inst_file, installed_count: _, learned, persisted_learned, parser_reports, cache: _,
+            lane_module, ended, absorbed_directory: _, uncached_count: _, install_stamp: _, uncached, published, progress, reported, needs_verify,
         } = self;
         drop(trace);
         drop(progress);
-        let Lane { selected, priority, owned, local, queue, deps: _, imports, published: lp, claimed, watch, gone, released: _, held: _, starved: _ } = lane;
+        let Lane { selected, priority, importers, unpublished_imports, newly_published, newly_ready, changes: _, owned, local, queue, deps: _, imports,
+            published: lp, claimed, watch, gone, released: _, held: _, starved: _ } = lane;
         drop(watch);
         std::mem::forget((
-            stripe, selected, priority, owned, local, queue, imports, lp, claimed, gone,
-            settled, root, last_simp_file, last_inst_file, learned, parser_reports, uncached, published, reported, needs_verify,
+            stripe, selected, priority, importers, unpublished_imports, newly_published, newly_ready, owned, local, queue, imports, lp, claimed, gone,
+            settled, root, last_simp_file, last_inst_file, learned, persisted_learned, parser_reports, lane_module, ended, uncached, published, reported, needs_verify,
         ));
     }
 
@@ -424,7 +468,7 @@ impl<'a> Zygote<'a> {
     /// Append any newly published module status rows to `out/progress.jsonl` so `leap build` streams progress live.
     pub(super) fn emit_progress(&mut self) {
         let mut wrote = false;
-        for k in self.layout.deps..self.layout.names.len() {
+        for k in std::mem::take(&mut self.lane.newly_published) {
             if !self.lane.selected[k] || self.reported[k] || !self.lane.is_published(k) { continue; }
             let Some(row) = self.stripe.load(k, false) else { continue };
             self.reported[k] = true;
@@ -455,14 +499,12 @@ impl<'a> Zygote<'a> {
         // In waves: the modules ready now, their cache entries looked up at once (each a source and the files its
         // elaboration read, hashed), then published, which readies their importers.
         loop {
-            let mut ready = Vec::new();
-            for k in self.layout.deps..self.layout.names.len() {
-                if !self.lane.selected[k] || self.uncached[k] || self.lane.is_published(k) || self.lane.is_claimed(k) {
-                    continue;
-                }
-                let imports = self.lane.imports[k].clone();
-                if imports.iter().all(|&j| self.lane.is_published(j)) { ready.push(k); }
-            }
+            let mut ready: Vec<usize> = std::mem::take(&mut self.lane.newly_ready).into_iter()
+                .filter(|&k| self.lane.selected[k] && !self.uncached[k] && !self.lane.is_published(k) && !self.lane.is_claimed(k)
+                    && self.lane.unpublished_imports[k] == 0)
+                .collect();
+            ready.sort_unstable();
+            ready.dedup();
             if ready.is_empty() { return changed; }
             changed = true;
             let imports: Vec<Vec<(usize, Option<crate::artifact::Hash>)>> = ready.iter()
@@ -477,6 +519,7 @@ impl<'a> Zygote<'a> {
             for (k, entry) in ready.into_iter().zip(entries) {
                 let Some(entry) = entry else {
                     self.uncached[k] = true;
+                    self.uncached_count += 1;
                     continue;
                 };
                 let m = &self.layout.names[k];
@@ -497,7 +540,13 @@ impl<'a> Zygote<'a> {
     }
 
     /// Install the modules published since, in build order, that a module still unpublished imports, directly or not.
+    /// Once a lane's module is published, its process is about to end and its lane to fork again: install stops after
+    /// the module it restored then, and the next pass goes on from there, so that no lane waits for a pass of restores.
     pub(super) fn install(&mut self) {
+        // Nothing turned published, unpublished or missing from the user's cache since the last pass: nothing new to install.
+        let stamp = (self.lane.changes, self.uncached_count);
+        if stamp == self.install_stamp { return; }
+        self.install_stamp = stamp;
         let remaining = self.remaining_unpublished();
         if remaining == 0 {
             return;
@@ -540,21 +589,21 @@ impl<'a> Zygote<'a> {
                 self.installed_count += 1;
             }
             self.settled[k] = true;
+            if install == Install::Installed && self.a_lane_finished() {
+                // Unfinished: the next pass installs the rest.
+                self.install_stamp = (u64::MAX, 0);
+                break;
+            }
         }
         // The restored terms stay in the file the lanes map; their pages are the page cache's.
         let mut restaged_heap = false;
         if installed {
             self.cx.e.m.st.ex.release_file_pages();
             if remaining > 1 {
-                crate::elab::lean_meta::note_file_mappings();
                 self.restage_kernel();
                 restaged_heap |= self.restage_simp();
                 restaged_heap |= self.restage_inst();
             }
-        }
-        if remaining > 1 {
-            self.absorb_learned();
-            self.absorb_parser_reports();
         }
         self.cx.e.m.info.prepare_for_fork(&self.cx.e.m.st.names);
         if installed && self.installed_count / 200 > installed_before / 200 {
@@ -662,15 +711,12 @@ impl<'a> Zygote<'a> {
 
     /// Read the parser declarations the processes that finished since read ([`save_parser_report`]), so that the
     /// processes forked next inherit them instead of each reading them again.
-    fn absorb_parser_reports(&mut self) {
-        let dir = self.stripe.learned_dir();
-        let Ok(files) = fs::read_dir(&dir) else { return };
+    fn absorb_parser_reports(&mut self, files: &[PathBuf]) {
         let mut read = 0;
-        for file in files {
-            let path = file.expect("a parser report").path();
+        for path in files {
             let Some(m) = path.file_stem().and_then(|s| s.to_str()).filter(|_| path.extension().is_some_and(|x| x == "parsers")) else { continue };
             if !self.parser_reports.insert(m.to_string()) { continue; }
-            let report = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let report = fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             let boot = self.cx.parser_boot.as_ref().map(|(ex, env)| (ex, env));
             let mut src = crate::parse::parsers::Src::new(&mut self.cx.e, boot);
             read += self.cx.ps.read_reported(&mut src, &report);
@@ -680,16 +726,13 @@ impl<'a> Zygote<'a> {
 
     /// Take what the processes that finished since learned about the runtime's functions, so that the processes forked
     /// next inherit their declarations and prepared code instead of each resolving and preparing them again.
-    fn absorb_learned(&mut self) {
-        let dir = self.stripe.learned_dir();
-        let Ok(files) = fs::read_dir(&dir) else { return };
+    fn absorb_learned(&mut self, files: &[PathBuf]) {
         let mut modules = Vec::new();
         let (mut learned, mut slots) = (Vec::new(), Vec::new());
-        for file in files {
-            let path = file.expect("a learned file").path();
+        for path in files {
             let Some(m) = path.file_stem().and_then(|s| s.to_str()).filter(|_| path.extension().is_some_and(|x| x == "bin")) else { continue };
             if self.learned.contains(m) { continue; }
-            let bytes = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let bytes = fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             let (rows, resolved): crate::elab::lean_meta::Learned = bincode::deserialize(&bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             learned.extend(rows);
             slots.extend(resolved);
@@ -698,6 +741,10 @@ impl<'a> Zygote<'a> {
         }
         if modules.is_empty() { return; }
         let start = (crate::instr::count_with_workers(), crate::instr::cycles_with_workers());
+        for (name, _, computed) in &learned {
+            let entry = self.persisted_learned.entry(name.clone()).or_insert(false);
+            *entry |= *computed;
+        }
         let (added, prepared, resolved) = crate::elab::lean_meta::absorb_learned(&mut self.cx.e, &learned, &slots);
         if prepared > 0 {
             crate::elab::lean_meta::release_ir_pages(&mut self.cx.e);
@@ -709,6 +756,57 @@ impl<'a> Zygote<'a> {
         eprintln!("[learned] {} modules' processes: {added} declarations, {prepared} functions prepared, {resolved} slots resolved", modules.len());
     }
 
+    /// Persist the union of functions learned by this build's lanes for `set_key` so `lsp-template`
+    /// over the same dependency set pre-resolves them before its first fork.
+    pub(super) fn save_persisted_learned(&self, set_key: &str) {
+        if self.persisted_learned.is_empty() { return; }
+        let rows: Vec<(Vec<u8>, bool)> = self.persisted_learned.iter().map(|(n, &c)| (n.clone(), c)).collect();
+        crate::elab::lean_meta::merge_persisted_learned(set_key, &rows);
+    }
+
+    /// Take what the processes that ended learned (their functions and parser reports), so that the processes forked
+    /// next inherit it instead of each resolving it again: the whole learned directory the first time, then the files
+    /// of the modules whose processes ended since ([`Zygote::lane_ended`]). The lanes' shared state is then ready for
+    /// the next fork.
+    pub(super) fn absorb(&mut self) {
+        let dir = self.stripe.learned_dir();
+        let files: Vec<PathBuf> = if self.absorbed_directory {
+            std::mem::take(&mut self.ended).into_iter()
+                .flat_map(|k| ["bin", "parsers"].map(|x| dir.join(format!("{}.{x}", self.layout.names[k]))))
+                .filter(|p| p.is_file()).collect()
+        } else {
+            self.absorbed_directory = true;
+            self.ended.clear();
+            fs::read_dir(&dir).map_or_else(|_| Vec::new(), |files| files.map(|f| f.expect("a learned file").path()).collect())
+        };
+        if self.remaining_unpublished() > 1 {
+            self.absorb_learned(&files);
+            self.absorb_parser_reports(&files);
+        }
+        self.cx.e.m.info.prepare_for_fork(&self.cx.e.m.st.names);
+    }
+
+    /// Lane `lane`'s process ended: what it learned about its module, [`Zygote::absorb`] takes.
+    pub(super) fn lane_ended(&mut self, lane: usize) {
+        if let Some(k) = self.lane_module[lane] { self.ended.push(k); }
+    }
+
+    /// Lane `lane` builds no module now: it is free for the next claim.
+    pub(super) fn lane_free(&mut self, lane: usize) {
+        self.lane_module[lane] = None;
+    }
+
+    /// The module lane `lane` was claimed for, which its process builds.
+    pub(super) fn module_of(&self, lane: usize) -> usize {
+        self.lane_module[lane].expect("a lane's module")
+    }
+
+    /// Whether a lane's process published its module since: it is about to end.
+    fn a_lane_finished(&mut self) -> bool {
+        self.lane.drain(&self.stripe);
+        self.lane_module.iter().flatten().any(|&k| self.lane.is_published(k))
+    }
+
     /// Claim for lane `lane` the ready module of highest priority whose imports are settled: false when there is none.
     pub(super) fn claim(&mut self, lane: usize) -> bool {
         loop {
@@ -716,7 +814,10 @@ impl<'a> Zygote<'a> {
             let Some(k) = self.lane.best(&self.stripe, |j| settled[j]).0 else { return false };
             // Claimed either way: by `lane`, or by another lane first.
             self.lane.claimed[k] = true;
-            if self.stripe.claim_for(k, lane) { return true; }
+            if self.stripe.claim_for(k, lane) {
+                self.lane_module[lane] = Some(k);
+                return true;
+            }
         }
     }
 
@@ -871,6 +972,17 @@ pub(super) struct Lane {
     selected: Vec<bool>,
     /// Each module's source size plus its heaviest chain of importers'.
     priority: Vec<u64>,
+    /// Each module's selected importers, and how many of each module's imports are unpublished.
+    importers: Vec<Vec<usize>>,
+    unpublished_imports: Vec<u32>,
+    /// The modules published since the zygote last took them ([`Zygote::emit_progress`]), and those whose imports all
+    /// turned published, or that turned unclaimed, since it last took them ([`Zygote::publish_cached`]): what changed,
+    /// so that the zygote's passes look at that, not at every module.
+    newly_published: Vec<usize>,
+    newly_ready: Vec<usize>,
+    /// How many times a module turned published or unpublished: [`Zygote::install`] has nothing new to install while
+    /// it stays the same.
+    changes: u64,
     /// The modules this lane builds.
     pub(super) owned: Vec<bool>,
     /// The modules this lane holds or has queued, built or restored.
@@ -954,10 +1066,13 @@ impl Lane {
             let weight = fs::metadata(&layout.files[k]).map_or(1, |m| m.len().max(1));
             priority[k] = weight + importers[k].iter().map(|&d| priority[d]).max().unwrap_or(0);
         }
-        let mut lane = Lane { selected: selected.to_vec(), priority, owned: vec![false; n], local: held.to_vec(),
+        let unpublished_imports = imports.iter().map(|is| is.len() as u32).collect();
+        let mut lane = Lane { selected: selected.to_vec(), priority, importers, unpublished_imports, newly_published: Vec::new(),
+            newly_ready: Vec::new(), changes: 0, owned: vec![false; n], local: held.to_vec(),
             queue: Default::default(), deps: layout.deps, imports, published: vec![false; n], claimed: vec![false; n],
             watch: Watch::new(&stripe.dir), gone: vec![false; stripe.count], released: false, held: false, starved: None };
         lane.scan(stripe);
+        lane.newly_ready = (layout.deps..n).filter(|&k| lane.unpublished_imports[k] == 0).collect();
         // A restarted lane takes back the modules it claimed and has not published.
         for k in layout.deps..n {
             if selected[k] && !lane.published[k] && lane.claimed[k] && stripe.claimed_by(k) == Some(stripe.index) { lane.enqueue(k); }
@@ -1016,6 +1131,7 @@ impl Lane {
             self.released = false;
             self.claimed.fill(false);
             self.scan(stripe);
+            self.newly_ready.extend((self.deps..self.selected.len()).filter(|&k| self.unpublished_imports[k] == 0));
         }
         let mut best: Option<usize> = None;
         let mut unfinished = false;
@@ -1059,8 +1175,26 @@ impl Lane {
 
     /// Module `k`'s checkpoint was withdrawn: it is unpublished and unclaimed again.
     fn withdraw(&mut self, k: usize) {
-        self.published[k] = false;
+        if self.published[k] {
+            self.published[k] = false;
+            self.changes += 1;
+            for &d in &self.importers[k] { self.unpublished_imports[d] += 1; }
+        }
         self.claimed[k] = false;
+        if self.unpublished_imports[k] == 0 { self.newly_ready.push(k); }
+    }
+
+    /// Module `k` is published: its importers wait for one import fewer.
+    fn set_published(&mut self, k: usize) {
+        if self.published[k] { return; }
+        self.published[k] = true;
+        self.changes += 1;
+        self.newly_published.push(k);
+        for i in 0..self.importers[k].len() {
+            let d = self.importers[k][i];
+            self.unpublished_imports[d] -= 1;
+            if self.unpublished_imports[d] == 0 { self.newly_ready.push(d); }
+        }
     }
 
     /// Learn the checkpoints, claims and gone lanes made since the last drain, from the watch's events: a scan of every
@@ -1084,7 +1218,7 @@ impl Lane {
     fn note(&mut self, name: &[u8]) {
         let number = |s: &[u8]| std::str::from_utf8(s).ok()?.parse::<usize>().ok();
         if let Some(k) = number(name) && k < self.published.len() {
-            self.published[k] = true;
+            self.set_published(k);
         } else if let Some(k) = name.strip_prefix(b"claim-").and_then(number) && k < self.claimed.len() {
             self.claimed[k] = true;
         } else if let Some(i) = name.strip_prefix(b"gone-").and_then(number) && i < self.gone.len() && !self.gone[i] {
@@ -1096,7 +1230,7 @@ impl Lane {
     /// Publish module `k`'s checkpoint `row`: published for this lane from now on, before its watch reports it.
     fn publish(&mut self, stripe: &Stripe, k: usize, row: &Value) {
         stripe.publish(k, row);
-        self.published[k] = true;
+        self.set_published(k);
     }
 
     fn is_published(&self, k: usize) -> bool { self.published[k] }

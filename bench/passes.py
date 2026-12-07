@@ -1,15 +1,13 @@
 """The pass set of validation output OUT (validate.sh's layout, or a part of it).
 
-passes(out) returns the passing items, one string each: `term NAME` (a term-elab line the gate accepts),
-`verification PROJECT NAME` (a verification line that elaborates and that the gate accepts), `built PROJECT MODULE` (a
-module built on own imports), `compatible PROJECT MODULE` (one of those, compatible with stock's), `rc-check PROJECT`
+passes(out) returns the passing items, one string each: `built PROJECT MODULE` (a module built on own imports), `compatible PROJECT MODULE` (one of those, compatible with stock's), `rc-check PROJECT`
 (the rc-check part's build of the project ended without a report; `rc-check-interp PROJECT` the same interpreted, `heap-check PROJECT` with lean-rt's heap-check)
-`interp ITEM` (the interp part's native and
-interpreted outputs of ITEM, verification or files, are the same), `fixture TEST` (a test of the fixtures part that
+`interp files` (the interp part's native and
+interpreted file builds' outputs are the same), `fixture TEST` (a test of the fixtures part that
 passed), `leap-build smoke` (leap built and ran the tiny workspace of bench/leap-build), `selfhost toolchain` (the toolchain leap builds itself built), `selfhost test DIR/NAME` (a Lean-test sample test
 that passes over it) and `selfhost core MODULE` (a Lean core guard module compatible on own imports over it), and the
 headline numbers of the parts present. `passes.py OUT` prints the items."""
-import json, os, sys
+import json, sys
 from pathlib import Path
 
 
@@ -26,23 +24,6 @@ def lines(p):
 def passes(out):
     out = Path(out)
     items, heads = set(), []
-    if (out / 'term/gate.jsonl').exists():
-        corpus = [json.loads(l)['name'] for l in open(os.path.expanduser('~/code/leap-scratch/term-elab/run2/corpus.jsonl'))]
-        gate = {g['index']: g['pass'] for g in lines(out / 'term/gate.jsonl')}
-        term = {'.'.join(map(str, corpus[i])) for i, ok in gate.items() if ok}
-        items |= {f'term {n}' for n in term}
-        heads.append(f'term-elab: {len(term)}/{len(corpus)}')
-    v, n = 0, 0
-    for part in ('term', 'tac'):
-        for d in sorted((out / 'verification' / part).glob('*')):
-            c = lines(d / 'corpus.jsonl')
-            g = {r['index']: r['pass'] for r in lines(d / 'gate.jsonl')}
-            e = {r['index']: r['ok'] for r in lines(d / 'elab.jsonl')}
-            ok = {'.'.join(map(str, c[i]['name'])) for i in g if g[i] and e.get(i)}
-            items |= {f'verification {d.name} {x}' for x in ok}
-            v, n = v + len(ok), n + len(c)
-    if n:
-        heads.append(f'verification: {v}/{n}')
     for d in sorted(p for p in (out / 'files').glob('*') if p.is_dir()):
         # A module whose native code swallowed a runtime exception (`runtimeSwallowed`) does not count as built.
         rows = [r for r in lines(d / 'status.jsonl') if r['status'] == 'built' and not r['onStandIns'] and not r.get('runtimeSwallowed')]
@@ -59,10 +40,9 @@ def passes(out):
             items |= {f'{kind} {p}' for p in clean}
             heads.append(f'{kind}: {len(clean)}/{len(rc)} clean' + ''.join(f', {p} reported' for p in rc if p not in clean))
     if (out / 'interp').is_dir():
-        same = [x for x in ('verification', 'files') if not (out / 'interp' / f'{x}.report').exists()]
-        items |= {f'interp {x}' for x in same}
-        heads.append(f'interp: native and interpreted outputs the same in {len(same)}/2'
-                     + ''.join(f', {x} differ' for x in ('verification', 'files') if x not in same))
+        same = not (out / 'interp/files.report').exists()
+        items |= {'interp files'} if same else set()
+        heads.append(f'interp: native and interpreted outputs {"the same" if same else "differ"}')
     fixtures = out / 'fixtures'
     if fixtures.is_dir():
         rows = lines(fixtures / 'results.jsonl')
