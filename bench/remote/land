@@ -34,6 +34,8 @@
 # remote-run's.
 {
 set -euo pipefail
+# A caller's temporary directory may be gone or not ours (an agent harness's, removed on its restart): /tmp then.
+[ -d "${TMPDIR:-/tmp}" ] && [ -w "${TMPDIR:-/tmp}" ] || export TMPDIR=/tmp
 case ${1:-} in submit|status|logs|wait|cancel) exec "$(dirname "$(readlink -f "$0")")/remote-job" "${1/#submit/submit-land}" "${@:2}" ;; esac
 [ -n "${REMOTE_VM:-}" ] ||
   { echo "land runs on your own VM: REMOTE_VM=<your VM> bench/remote/land (VM list in WORKER-RULES.md, 'Your VM')" >&2; exit 2; }

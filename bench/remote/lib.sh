@@ -525,6 +525,10 @@ stop_idle() {
     # Until $R/idle-short-until (Unix seconds, for a day's spend), every VM it stops stops after 2 minutes idle: the
     # pool's, the kernel team's and the workers' own (a job resumes its VM in minutes, on the same machine).
     [ "$(date +%s)" -ge "$(cat "$R/idle-short-until" 2>/dev/null || echo 0)" ] || quiet=120
+    # A gate VM stops after 15 minutes idle, whatever the day's spend: the CI's next run starts within 10 minutes of a
+    # run's end five times in six, and a shard on a VM that resumes waits for its disk's restore (paid) and builds cold:
+    # runs took 18-25 minutes warm and 34-38 cold.
+    [ "$role" != gate ] || quiet=900
     # A VM outside the pool (a worker's own, the kernel team's) stops for no less idle time than four times its last
     # resume took (vm_resume's R/resume-seconds/ID): the restore of a disk of many files runs (and is paid) for longer
     # than the idle time a stop would save, and its owner's next job, often minutes after the last, waits for it. A pool

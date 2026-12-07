@@ -5,6 +5,8 @@
 # (a pull, a merge) then cannot change what a running copy executes next.
 {
 set -euo pipefail
+# A caller's temporary directory may be gone or not ours (an agent harness's, removed on its restart): /tmp then.
+[ -d "${TMPDIR:-/tmp}" ] && [ -w "${TMPDIR:-/tmp}" ] || export TMPDIR=/tmp
 source "$(dirname "$(readlink -f "$0")")/lib.sh"
 [ $# -gt 0 ] || { echo "usage: remote-run CMD... | submit CMD... | status|logs|wait|cancel ID | list" >&2; exit 2; }
 # The jobs the host owns (remote-job): submitted, they run as units of their own, over a snapshot of the checkout.
@@ -469,10 +471,10 @@ python3 "$REMOTE_DIR/follow.py" "$R/ssh/$id" "$id" "$J" || status=$?
 [ "$status" != 255 ] || exit 255
 # The job's peak memory, and whether the VM's kernel killed a process of it for want of memory: best-effort, so that a
 # dropped connection or a Boat API error here does not skip the copy-back below.
-peak= oom=
-read -r peak oom < <(vm_ssh "$id" "echo \$(tail -1 $J/peak 2>/dev/null) \$([ -e $J/oom ] && echo oom)") || true
+peak= oom= free= used=
+read -r free used peak oom < <(vm_ssh "$id" "echo \$(df -BG --output=avail,used /home/agent | tail -1 | tr -d G) \$(tail -1 $J/peak 2>/dev/null) \$([ -e $J/oom ] && echo oom)") || true
 type=$(bo info "$id" | jq -r .sandbox.type) || type=unknown
-say "peak memory $(( ${peak:-0} / 1048576 )) GiB on $id ($type)"
+say "peak memory $(( ${peak:-0} / 1048576 )) GiB on $id ($type); its disk ${used:-?} GB used, ${free:-?} GB free"
 [ -z "$oom" ] || say "the job ran out of memory on $id ($type); run it again with REMOTE_EXCLUSIVE=1 for a whole 16 GB VM, or REMOTE_TYPE=xlarge for a whole 32 GB one"
 # A job that failed for want of disk failed through the VM: remote-run exits 255 as for a lost job, and the VM frees
 # its disk now (vm_setup) or records the failure.

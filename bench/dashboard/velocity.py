@@ -10,14 +10,19 @@ check's runs (mathlib-check/RUN/culprits.txt, its modules ours again in RUN/stat
 mathlib part (validate-deps/RUN/culprits.txt, in RUN/mathlib/status.jsonl), of the validations' bisections
 (validate/RUN/culprits.txt, its items in passes.txt again) and of the nightly's (nightly/RUN/culprits.json, its items no
 longer among RUN's verdict.json failures), each detected when its culprits file was written: a regression is fixed at the
-push of the first later run's revision that has the culprit and finds every item of it passing again; a fix is later than
-its push by at most the time between two runs."""
-import json, re, statistics, subprocess
+push of the first later run's revision that has the culprit and finds every item of it passing again (a validation's
+performance item, which passes.txt never lists: its measure back within its limit of the run before the detection's,
+bench/performance.py); a fix is later than its push by at most the time between two runs. A culprit accepted as it is
+(bench/dashboard/accepted.tsv: COMMIT, when, why; a measurement correction, a cost stock pays too) is closed then."""
+import json, re, statistics, subprocess, sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 SCRATCH = Path.home() / 'code/leap-scratch'
 REPO = Path.home() / 'code/leap'
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import performance  # noqa: E402
 RUN = re.compile(r'^(main-)?\d{4}-\d{4}-[0-9a-f]{7,}$')
 CULPRIT = re.compile(r'^([0-9a-f]{12}) (.*)$')
 
@@ -111,12 +116,16 @@ def gates():
 
 def culprits(path):
     """(commit, subject, items) of each culprit a culprits.txt names: its line, then its items, indented two spaces (a
-    closure check's 'MODULE: status, reason'; a validation's passes.txt item)."""
-    found = []
+    closure check's 'MODULE: status, reason'; a validation's passes.txt item), up to the next unindented line."""
+    found, current = [], False
     for line in path.read_text().splitlines():
         if m := CULPRIT.match(line):
             found.append((m.group(1), m.group(2), []))
-        elif found and line.startswith('  ') and not line.startswith('   '):
+            current = True
+        elif not line.startswith(' '):
+            # Another section (unresolved, unreproduced, data): its items are no culprit's.
+            current = False
+        elif current and line.startswith('  ') and not line.startswith('   '):
             item = line[2:]
             found[-1][2].append(item.split(':', 1)[0] if path.parent.parent.name in ('mathlib-check', 'validate-deps') else item)
     return [c for c in found if c[2]]
@@ -134,6 +143,44 @@ def closure_passes(run):
 
 def validation_passes(run):
     return set((run / 'passes.txt').read_text().splitlines())
+
+
+def measure(run, item):
+    """A validation's performance item's measure in RUN (bench/performance.py's): a project's full build (project-span,
+    project-memory: files/P) or its guard closure (span, memory: performance/files/P); None unmeasured, or measured in a
+    trace format older than span.py reads."""
+    metric, project = item.split(' ', 1)
+    directory = run / ('files' if metric in performance.PROJECT_METRIC else 'performance/files') / project
+    kind = performance.PROJECT_METRIC.get(metric, metric)
+    if not directory.is_dir():
+        return None
+    try:
+        return (performance.build_span if kind == 'span' else performance.peak)(directory)
+    except (KeyError, ValueError):
+        return None
+
+
+def validation_fixed(before, later, items):
+    """Whether a validation LATER passes ITEMS again: an item it lists, or a performance item whose measure is back within
+    its limit (performance.LIMITS: percent and floor) of BEFORE's, the run before the regression's detection."""
+    passing = validation_passes(later)
+    for item in items:
+        if item.split(' ', 1)[0] not in performance.PERFORMANCE_ITEMS:
+            if item not in passing:
+                return False
+            continue
+        old, new = measure(before, item), measure(later, item)
+        percent, floor = performance.LIMITS[performance.PROJECT_METRIC.get(item.split(' ', 1)[0], item.split(' ', 1)[0])]
+        if old is None or new is None or new - old > max(floor, old * percent / 100):
+            return False
+    return True
+
+
+def accepted():
+    """{commit (12 hex): (when, why)} of bench/dashboard/accepted.tsv's lines: COMMIT, ISO time, reason, tab-separated."""
+    path = HERE / 'accepted.tsv'
+    rows = [l.split('\t', 2) for l in path.read_text().splitlines() if l.strip() and not l.startswith('#')] if path.is_file() else []
+    return {c[:12]: (when, why) for c, when, why in rows}
 
 
 def nightly_culprits(path):
@@ -162,12 +209,14 @@ class _Except:
 def regressions():
     """One record per culprit commit (its first report): lane, commit, subject, items, pushed, fixed (None while open)."""
     heads = pushes()
-    lanes = (('closure check', SCRATCH / 'mathlib-check', 'finished', 'culprits.txt', culprits, closure_passes),
-             ('dependency lane', SCRATCH / 'validate-deps', 'mathlib.done', 'culprits.txt', culprits, closure_passes),
-             ('validation', SCRATCH / 'validate', 'passes.txt', 'culprits.txt', culprits, validation_passes),
-             ('nightly', SCRATCH / 'nightly', 'verdict.json', 'culprits.json', nightly_culprits, nightly_passes))
+    passes_with = lambda passes: lambda before, later, items: set(items) <= passes(later)
+    lanes = (('closure check', SCRATCH / 'mathlib-check', 'finished', 'culprits.txt', culprits, passes_with(closure_passes)),
+             ('dependency lane', SCRATCH / 'validate-deps', 'mathlib.done', 'culprits.txt', culprits, passes_with(closure_passes)),
+             ('validation', SCRATCH / 'validate', 'passes.txt', 'culprits.txt', culprits, validation_fixed),
+             ('nightly', SCRATCH / 'nightly', 'verdict.json', 'culprits.json', nightly_culprits, passes_with(nightly_passes)))
+    taken = accepted()
     records, seen = [], set()
-    for lane, base, done, named, read, passes in lanes:
+    for lane, base, done, named, read, fixed_in in lanes:
         runs = sorted(d for d in base.iterdir() if RUN.match(d.name) and (d / done).exists() and (d / 'revision').is_file())
         for i, run in enumerate(runs):
             if not (run / named).is_file():
@@ -183,12 +232,14 @@ def regressions():
                 fixed = None
                 for later in runs[i + 1:]:
                     revision = (later / 'revision').read_text().strip()
-                    if contains(revision, commit) and set(items) <= passes(later):
-                        fixed = pushed(revision, heads)
+                    if contains(revision, commit) and fixed_in(runs[i - 1] if i else run, later, items):
+                        fixed = iso(pushed(revision, heads))
                         break
-                records.append({'lane': lane, 'commit': commit, 'subject': subject[:120], 'items': len(items),
-                                'run': run.name, 'pushed': iso(at), 'detected': iso(detected),
-                                'fixed': iso(fixed) if fixed else None})
+                record = {'lane': lane, 'commit': commit, 'subject': subject[:120], 'items': len(items), 'run': run.name,
+                          'pushed': iso(at), 'detected': iso(detected), 'fixed': fixed}
+                if fixed is None and commit in taken:
+                    record['fixed'], record['accepted'] = taken[commit]
+                records.append(record)
     return sorted(records, key=lambda r: r['detected'])
 
 
