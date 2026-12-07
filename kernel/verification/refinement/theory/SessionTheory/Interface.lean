@@ -80,7 +80,7 @@ structure CatOK (h : Cut H) (W : TWorld) : Prop where
 /-- Evidence for a safe axiom, definition, theorem or opaque record: the submitted type, and the
 submitted body when there is one, read coherently before the call. -/
 def ConstEvidence (h : Cut H) (q : RecordView H) (sig : SignatureView H) (val : Option H) (isThm : Bool) : Prop :=
-  ∀ (W : TWorld) (hE : EnvWF W.E), CatOK index h W → CutSem index h W →
+  ∀ W : TWorld, EnvWF W.E → CatOK index h W → CutSem index h W →
     ∃ (hnd : sig.params.Nodup) (A : Expr W.ζ sig.params.length 0) (u : Level sig.params.length),
       TypedRead index W.E .all (W.pub index h q.before) q.before.node q.before.level sig.params hnd .nil
         (fun _ => none) sig.ty A (.sort u) ∧
@@ -158,7 +158,7 @@ def QuotEvidence (h : Cut H) (q : RecordView H) (sig : SignatureView H) (kq : KQ
 /-- Evidence for a successful query at settled cut `h`: the signed postcondition in every
 coupled world. -/
 def QueryEvidence (h : Cut H) (obs : QueryView H) : Prop :=
-  ∀ (W : TWorld) (hE : EnvWF W.E), CatOK index h W → CutSem index h W → QueryPostT index h W obs
+  ∀ W : TWorld, EnvWF W.E → CatOK index h W → CutSem index h W → QueryPostT index h W obs
 
 /-! ### The step relation -/
 

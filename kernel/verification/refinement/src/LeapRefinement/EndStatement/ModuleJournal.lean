@@ -39,7 +39,9 @@ open Aeneas Aeneas.Std Kernel ModuleWire
 abbrev ViewData := parse.views.ModuleViews
 
 /-- An import's acquisition: the event, the receiver, the module argument, the exact bytes and digest passed, the
-returned provenance tag, and the row delta its replay installed. -/
+returned provenance tag, the row delta its replay installed, and the receiver's view data after the import, which the
+fold takes from the post input as `refresh` does. A history reads only the imported module's registry entry and the
+members' displays from `views`. -/
 structure AcquisitionRecord where
   event : Nat
   input : InputId
@@ -48,6 +50,37 @@ structure AcquisitionRecord where
   digest : Digest
   tag : Provenance
   delta : RowDelta
+  views : ViewData
+
+/-- The registry entry of module `index` in the view data `views` (`views.artifacts`, which a commit and an import insert at `module.index`, `artifact/mod.rs:281,336`). -/
+noncomputable def registryEntry (views : ViewData) (index : U32) : Option parse.artifact.Installed := by
+  classical
+  exact if h : ∃ e, storage.Map.get U32.Insts.CoreHashHash core.cmp.EqU32 U32.Insts.Leap_kernelStorageStableHash
+      U32.Insts.CoreHashHash core.cmp.EqU32 U32.Insts.Leap_kernelStorageStableHash
+      (core.borrow.Borrow.Blanket U32) views.artifacts index = .ok (some e) then some (Classical.choose h) else none
+
+/-- The declaration key at position `i` of an installed module's registered declaration table. -/
+noncomputable def registeredKey (e : parse.artifact.Installed) (i : Nat) : Option U32 := by
+  classical
+  exact if h : ∃ (hi : i < 2 ^ UScalarTy.Usize.numBits) (k : U32),
+      parse.artifact.InstalledRows.get e.rows .Declarations (UScalar.ofNatCore (ty := .Usize) i hi) = .ok (some k)
+    then some (Classical.choose (Classical.choose_spec h)) else none
+
+/-- The installed rows `rows` of an import of module `index` in directory order: at each position of the module's
+registered declaration table (`InstalledRows`, written in directory order by `InstalledRows::from_owned`,
+`artifact/mod.rs:72-88`), the row of `rows` at that key. The replay installs every directory member at a key not
+declared before (`artifact/decls.rs:350`, `env.rs:662`), in directory order (`artifact/decls.rs:736-741`), so on a
+successful import this is a rearrangement of `rows`; the import's physical clause states it. -/
+noncomputable def orderedRows (views : ViewData) (index : U32) (rows : List (U32 × Kernel.env.Decl)) :
+    List (U32 × Kernel.env.Decl) :=
+  match registryEntry views index with
+  | none => []
+  | some e => (List.range rows.length).filterMap fun i =>
+    (registeredKey e i).bind fun k => rows.find? (·.1 = k)
+
+/-- The rows an acquisition installed, in directory order. -/
+noncomputable def AcquisitionRecord.orderedRows (a : AcquisitionRecord) : List (U32 × Kernel.env.Decl) :=
+  Leap.EndStatement.orderedRows a.views a.arg.index a.delta.rows
 
 /-- A module history: a session history, or an import above a predecessor history followed by the submissions
 settled after it. -/
@@ -458,10 +491,11 @@ noncomputable def ModuleJournal.moduleCall {LaterOp : Type → Type} {b : BuildI
         match K.session.inputs i with
         | some ij =>
           let delta : RowDelta := ⟨obs.installedDelta, obs.removedKeys, captureArenas after⟩
-          let seg : Segment := ⟨interpret (K.segments i) ij.H, ⟨idx, i, arg, bytes, hash, tag, delta⟩⟩
+          let seg : Segment := ⟨interpret (K.segments i) ij.H, ⟨idx, i, arg, bytes, hash, tag, delta, after.views⟩⟩
           let ij' : InputJournal := { ij with
             H := .fresh i, Q := [], failed := after.transaction_failed, arenas := captureArenas after,
-            installedKeys := ij.installedKeys ++ importedEntries i idx obs.installedDelta }
+            installedKeys := ij.installedKeys ++
+              importedEntries i idx (orderedRows after.views arg.index obs.installedDelta) }
           ({ K with
               session := K.session.setInput i ij'
               segments := fun j => if j = i then K.segments i ++ [seg] else K.segments j
