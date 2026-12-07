@@ -707,14 +707,14 @@ mod tests {
     #[test]
     fn same_node_with_different_parameter_flags_keeps_newest_eligible_id() {
         let mut store = Storage::default();
-        let first = store.node(Node::Sort(0), false, true).unwrap();
+        let first = store.node(Node::Sort(0), false, true, false).unwrap();
         let checkpoint = store.nodes.len();
-        let second = store.node(Node::Sort(0), true, true).unwrap();
+        let second = store.node(Node::Sort(0), true, true, false).unwrap();
         assert_ne!(first, second);
-        assert_eq!(store.node(Node::Sort(0), false, true), Some(second));
+        assert_eq!(store.node(Node::Sort(0), false, true, false), Some(second));
         assert!(store.freeze());
         assert!(store.rewind(checkpoint));
-        assert_eq!(store.node(Node::Sort(0), false, true), Some(first));
-        assert_eq!(store.node(Node::Sort(0), true, true), Some(second));
+        assert_eq!(store.node(Node::Sort(0), false, true, false), Some(first));
+        assert_eq!(store.node(Node::Sort(0), true, true, false), Some(second));
     }
 }
