@@ -7,7 +7,7 @@ use std::sync::{Mutex, PoisonError};
 
 /// The value of work handed to a checking thread, received once the work is
 /// done.
-pub struct Handle<T>(Mutex<Receiver<T>>);
+pub(crate) struct Handle<T>(Mutex<Receiver<T>>);
 
 impl<T> Handle<T> {
     /// Wait for the value; an error when the work panicked.
@@ -57,24 +57,43 @@ impl<W: FnOnce() -> (T, bool) + Send, T: Send> Deliver for Delivery<W, T> {
 struct Thread(Sender<Task>);
 
 /// Checking threads that serve one work after another.
-struct Pool {
+pub struct Pool {
     /// The idle threads, the most recently idle last.
     idle: Mutex<Vec<Thread>>,
+    /// What each thread the pool starts runs first.
+    start: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// The checking threads of the process.
 static CHECKERS: Pool = Pool::new();
 
-/// Run `work` on a checking thread of the process (`Pool::run`).
+thread_local! {
+    /// The pool this thread's checks run on, when not the process's ([`bind`]).
+    static BOUND: std::cell::Cell<Option<&'static Pool>> = const { std::cell::Cell::new(None) };
+}
+
+/// A pool of checking threads of its own, which lives as long as the process: each of its threads runs `start` before
+/// any work. The checks of a thread bound to it ([`bind`]) run on it, and no others do.
+pub fn pool(start: impl Fn() + Send + Sync + 'static) -> &'static Pool {
+    Box::leak(Box::new(Pool { idle: Mutex::new(Vec::new()), start: Some(Box::new(start)) }))
+}
+
+/// Run the calling thread's checks on `pool` from now on.
+pub fn bind(pool: &'static Pool) {
+    BOUND.set(Some(pool));
+}
+
+/// Run `work` on a checking thread of the calling thread's pool (`Pool::run`): the one it is bound to, or the
+/// process's.
 pub(super) fn run<T: Send + 'static>(
     work: impl FnOnce() -> (T, bool) + Send + 'static,
 ) -> std::io::Result<Handle<T>> {
-    CHECKERS.run(work)
+    BOUND.get().unwrap_or(&CHECKERS).run(work)
 }
 
 impl Pool {
     const fn new() -> Self {
-        Self { idle: Mutex::new(Vec::new()) }
+        Self { idle: Mutex::new(Vec::new()), start: None }
     }
 
     fn idle(&self, thread: &Thread) {
@@ -134,7 +153,12 @@ fn spawn(pool: &'static Pool, body: impl FnOnce(&'static Pool) + Send + 'static)
         drop(body);
         return Err(std::io::Error::other("checking thread start refused by the test"));
     }
-    std::thread::Builder::new().name("check".into()).stack_size(super::STACK_BYTES).spawn(move || body(pool)).map(drop)
+    std::thread::Builder::new().name("check".into()).stack_size(super::STACK_BYTES).spawn(move || {
+        if let Some(start) = &pool.start {
+            start();
+        }
+        body(pool)
+    }).map(drop)
 }
 
 #[cfg(test)]
@@ -295,5 +319,24 @@ pub(super) mod tests {
         open.send(()).unwrap();
         assert!(outcome.recv().unwrap());
         running.join().unwrap();
+    }
+
+    #[test]
+    fn a_bound_thread_s_work_runs_on_its_pool_s_threads_only() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static STARTED: AtomicUsize = AtomicUsize::new(0);
+        thread_local! { static OWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+        let pool = super::pool(|| {
+            STARTED.fetch_add(1, Ordering::Relaxed);
+            OWN.set(true);
+        });
+        let bound = std::thread::spawn(move || {
+            super::bind(pool);
+            (0..3).map(|_| super::run(|| (OWN.get(), true)).unwrap().wait().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(bound.join().unwrap(), [true; 3]);
+        // The pool's thread served all three, one after another.
+        assert_eq!(STARTED.load(Ordering::Relaxed), 1);
+        assert!(!super::run(|| (OWN.get(), true)).unwrap().wait().unwrap());
     }
 }

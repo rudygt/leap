@@ -145,7 +145,7 @@ structure ArmEquation where
 
 def armEquation : (ev : CallEvent) → ArmWitness ev.call → ArmEquation
   | ⟨.newInput threads, _, _, _, _⟩, inp' =>
-    ⟨_, inp', Kernel.parse.Input.new threads, Implementation.lift (σ := signature) (call := sourceCall) (Kernel.parse.Input.new threads)⟩
+    ⟨_, inp', Kernel.parse.Input.new threads, inputNewCore threads⟩
   | ⟨.strName _ pfx s, _, ret, _, _⟩, ⟨⟨inp, inp'⟩, hs⟩ =>
     ⟨_, (ret, inp'), Kernel.parse.Input.str_name inp pfx (stringToStr s hs), Implementation.lift (σ := signature) (call := sourceCall) (Kernel.parse.Input.str_name inp pfx (stringToStr s hs))⟩
   | ⟨.numName _ pfx k, _, ret, _, _⟩, ⟨inp, inp'⟩ =>

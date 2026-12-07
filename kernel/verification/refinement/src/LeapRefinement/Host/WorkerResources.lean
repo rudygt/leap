@@ -1,6 +1,6 @@
 module
 
-public import LeapRefinement.Host.Heap
+public import LeapRefinement.Host.ArcCells
 public import LeapRefinement.Host.Claim
 
 /-! Typed cells for the pool task and worker result channels in checkers.rs. -/
@@ -43,9 +43,9 @@ structure ScopedLimits (p : Nat) where
 
 def ScopedLimits.initial (p : Nat) : ScopedLimits p := ⟨core.num.U64.MAX, 0#u32, .never⟩
 
-def ScopedLimits.withLimits {p : Nat} (heartbeats : U64) (depth : U32) (flag : ResourceId p .flag) :
+def ScopedLimits.withLimits {p : Nat} (heartbeats : U64) (depth : U32) (flag : Flag p) :
     ScopedLimits p :=
-  ⟨if heartbeats = 0#u64 then core.num.U64.MAX else heartbeats, depth, .allocated flag⟩
+  ⟨if heartbeats = 0#u64 then core.num.U64.MAX else heartbeats, depth, flag⟩
 
 structure ThreadLocal (p : Nat) where
   limits : ScopedLimits p
@@ -56,6 +56,14 @@ structure ThreadLocal (p : Nat) where
 structure LimitsGuard (p : Nat) where
   lane : ResourceId p .lane
   saved : ScopedLimits p
+
+inductive ArenaVector where
+  | level | name | nameKey
+
+abbrev ArenaVector.Element : ArenaVector → Type
+  | .level => level_ast.Univ
+  | .name => alloc.sync.Arc Str
+  | .nameKey => env.NameKey
 
 /-- The channel tag and endpoint role are checked on every use of its nominal ID. -/
 inductive WorkerCell : IdKind → Type where
@@ -69,6 +77,8 @@ inductive WorkerCell : IdKind → Type where
   | restoreLimits : WorkerCell .scope
   | pool : WorkerCell .pool
   | externalFlag : WorkerCell .flag
+  | arc (k : OpeningArc) : WorkerCell .allocation
+  | vector (k : ArenaVector) : WorkerCell .allocation
 
 def WorkerCell.Value (p : Nat) : {k : IdKind} → WorkerCell k → Type
   | _, .fifo kind => Channel p (Message p kind)
@@ -81,6 +91,8 @@ def WorkerCell.Value (p : Nat) : {k : IdKind} → WorkerCell k → Type
   | _, .restoreLimits => LimitsGuard p
   | _, .pool => ResourceId p .mutex
   | _, .externalFlag => Bool
+  | _, .arc k => ArcCell p k.Value
+  | _, .vector _ => Usize
 
 abbrev workerCells (p : Nat) : CellSignature := ⟨WorkerCell, WorkerCell.Value p⟩
 abbrev WorkerHeap (p : Nat) := Heap p (workerCells p)

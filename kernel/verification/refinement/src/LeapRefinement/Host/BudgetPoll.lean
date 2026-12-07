@@ -17,7 +17,7 @@ def PassTokenAt (q : Cursor Generated.signature) (lim : limits.Limits) (token : 
   lim.cancel.StartsAt token
 
 theorem PassTokenAt.budget {q lim token rest} (pass : PassTokenAt q lim token rest) :
-    (Generated.passBudget lim).core q = ok (⟨lim.heartbeats, token, none⟩, rest) := by
+    (Generated.passBudget lim).implementation.core q = ok (⟨lim.heartbeats, token, none⟩, rest) := by
   have read := (takeReply_ok_iff ..).2 pass.1
   change bindCore (takeReply (σ := Generated.signature) .pass_check_check_declaration_loop lim.cancel)
     (fun reply => liftCore (limits.Budget.from {lim with cancel := reply})) q = _

@@ -627,7 +627,7 @@ theorem ReplayBinds.syntax_store {opened replayed : parse.Input}
     simp [LocalUniversesOK, namedLevels, namedFlags, ← Result.ok_injective initial, alloc.vec.Vec.new]
   obtain ⟨tablesWF, levelGrowth, localColumns, importedColumns, tablesTerms⟩ :=
     levelRows.universe_store (namedTerms.symm ▸ levels) initialLevels (namedTerms.symm ▸ imported)
-  obtain ⟨_, _, _, _, _, _, _, _, dirTerms, dirLevels, dirFlags⟩ := directory_placement call.readDirectory
+  obtain ⟨_, _, _, _, _, _, _, _, dirTerms, dirLevels, dirFlags, _, _⟩ := directory_placement call.readDirectory
   have skeleton := congrArg term.Terms.scope tablesTerms
   have tablesScope : call.afterTables.t.scope = afterNames.t.scope := skeleton
   have storeAt : StoreOK call.afterDir.t.u.levels call.afterDir.t.scope := by

@@ -94,12 +94,16 @@ theorem encoder_section_declaration_frame {e e' : parse.artifact.arena.Encoder} 
     rfl
 
 /-- Each sparse entry added by a declaration operand is the installed
-dependency selected by that operand at the encoder's source input. -/
+dependency selected by that operand in the encoder module's import closure. -/
 theorem encoder_section_sparse_entries {e e' : parse.artifact.arena.Encoder} {key : U32}
     {ref : parse.artifact.wire.Row} (sectionMode : e.addresses = none)
     (call : e.declaration key = ok (.Ok ref, e')) :
+    e'.module = e.module ∧
     ∀ entry ∈ e'.imported.val, entry ∈ e.imported.val ∨
-      ∃ dependency, moduleMapGet e.input.views.artifacts dependency = ok (some entry) := by
+      ∃ dependency, parse.views.Input.artifact_imports e.input e.module dependency = ok true ∧
+        moduleMapGet e.input.views.artifacts dependency = ok (some entry) := by
+  have frame := encoder_section_declaration_frame sectionMode call
+  refine ⟨congrArg (·.module) frame, ?_⟩
   have observed := call
   unfold parse.artifact.arena.Encoder.declaration at observed
   obtain ⟨hit, selected, _⟩ := bind_eq_ok observed
@@ -114,8 +118,8 @@ theorem encoder_section_sparse_entries {e e' : parse.artifact.arena.Encoder} {ke
       rcases List.mem_append.mp found with before | new
       · exact .inl before
       · obtain rfl := List.mem_singleton.mp new
-        obtain ⟨_, _, _, _, registered, _⟩ := imported_declaration_fields matched
-        exact .inr ⟨dep, registered⟩
+        obtain ⟨_, _, _, imports, registered, _⟩ := imported_declaration_fields matched
+        exact .inr ⟨dep, imports, registered⟩
   | some old =>
     obtain ⟨_, rfl⟩ := encoder_declaration_hit selected call
     exact fun _ found => .inl found

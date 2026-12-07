@@ -171,15 +171,28 @@ theorem OwnerRegistrations.append {left right : List U32} {before middle after :
 abbrev moduleIdentityFields (views : parse.views.ModuleViews) :=
   (views.closures, views.modules, views.native_modules, views.native_indices)
 
-theorem OwnerRegistrations.moduleIdentity {keys : List U32} {before after : parse.views.ModuleViews}
-    (trace : OwnerRegistrations keys before after) : moduleIdentityFields after = moduleIdentityFields before := by
+theorem register_view_fields {views after : parse.views.ModuleViews}
+    {key display : U32} {environment : env.Environment}
+    (call : views.register key display environment = Result.ok after) :
+    moduleViewFields after = moduleViewFields views ∧
+      moduleIdentityFields after = moduleIdentityFields views := by
+  unfold parse.views.ModuleViews.register at call
+  unwind call
+  all_goals cases Result.ok_injective call; exact ⟨rfl, rfl⟩
+
+theorem OwnerRegistrations.viewFields {keys : List U32} {before after : parse.views.ModuleViews}
+    (trace : OwnerRegistrations keys before after) :
+    moduleViewFields after = moduleViewFields before ∧
+      moduleIdentityFields after = moduleIdentityFields before := by
   induction trace with
-  | nil => rfl
+  | nil => exact ⟨rfl, rfl⟩
   | cons write _ ih =>
-    apply ih.trans
-    unfold parse.views.ModuleViews.register at write
-    unwind write
-    all_goals cases Result.ok_injective write; rfl
+    obtain ⟨views, identities⟩ := register_view_fields write
+    exact ⟨ih.1.trans views, ih.2.trans identities⟩
+
+theorem OwnerRegistrations.moduleIdentity {keys : List U32} {before after : parse.views.ModuleViews}
+    (trace : OwnerRegistrations keys before after) :
+    moduleIdentityFields after = moduleIdentityFields before := trace.viewFields.2
 
 /-- Registration inside a native view assigns consecutive row indices.
 Every key outside the registered vector keeps its previous owner. -/
@@ -254,6 +267,63 @@ private theorem AuxiliaryRecursorNames.views {parent : U32} {start : Nat} {keys 
   | nil => rfl
   | cons _ _ _ _ _ _ ih => exact ih
 
+private abbrev RegistrationFrame (before after : parse.Input) :=
+  Layered.Check.DeclsKept before.env after.env ∧
+    DecoderNameSteps before.env after.env ∧ after.t = before.t
+
+private theorem RegistrationFrame.trans {a b c : parse.Input}
+    (first : RegistrationFrame a b) (second : RegistrationFrame b c) : RegistrationFrame a c :=
+  ⟨first.1.trans second.1, first.2.1.trans second.2.1, second.2.2.trans first.2.2⟩
+
+private theorem registration_str_name {before : parse.Input} {after : env.Environment}
+    {parent key : U32} {text : Str}
+    (call : before.env.str_name parent text = Result.ok (key, after))
+    (decoded : ∃ spelling, Leap.EndStatement.strToUTF8? text = some spelling) :
+    RegistrationFrame before { before with env := after } :=
+  ⟨str_name_decl_frame call, .str (.refl _) (.decoded decoded.choose_spec) call, rfl⟩
+
+private theorem registration_text {s : String} {text : Str}
+    (read : StdModel.strOfString s = Result.ok text) : Leap.EndStatement.strToUTF8? text = some s := by
+  unfold StdModel.strOfString at read
+  dsimp only at read
+  split at read
+  · cases Result.ok_injective read
+    unfold Leap.EndStatement.strToUTF8?
+    have bytes : ByteArray.mk ((Slice.from _ (by assumption) : Slice U8).val.toArray.map
+        (fun b => b.val.toUInt8)) = s.toByteArray := by
+      apply ByteArray.ext
+      apply Array.ext'
+      simp only [Slice.from_val, Array.toList_map, List.toList_toArray, List.map_map]
+      rw [Leap.Refinement.Terms.byteArray_toList_eq_data_toList]
+      simp [Function.comp_def]
+    rw [bytes]
+    simp [String.fromUTF8?, s.isValidUTF8]
+  · exact (vis_not_ok read).elim
+
+private theorem PrimaryRecursorNames.registrationFrame {parents keys : List U32} {before after : parse.Input}
+    (trace : Layered.Check.PrimaryRecursorNames parents before keys after) : RegistrationFrame before after := by
+  induction trace with
+  | nil => exact ⟨.refl _, .refl _, rfl⟩
+  | cons allocated _ ih =>
+    exact (registration_str_name allocated ⟨"rec", registration_text (Layered.Check.strOfString_toStr (by rw [U32.max_eq]; decide +kernel))⟩).trans ih
+
+private theorem AuxiliaryRecursorNames.registrationFrame {parent : U32} {start : Nat}
+    {keys : List U32} {before after : parse.Input}
+    (trace : Layered.Check.AuxiliaryRecursorNames parent start before keys after) :
+    RegistrationFrame before after := by
+  induction trace with
+  | nil => exact ⟨.refl _, .refl _, rfl⟩
+  | cons _ _ _ deref allocated _ ih =>
+    exact (registration_str_name allocated ⟨_, registration_text deref⟩).trans ih
+
+private theorem RegisterBlockRows.registrationFrame {keys : List U32} {before after : parse.Input}
+    (trace : RegisterBlockRows keys before after) : RegistrationFrame before after := by
+  induction trace with
+  | nil => exact ⟨.refl _, .refl _, rfl⟩
+  | cons displayed _ _ ih =>
+    obtain ⟨frame, _, terms⟩ := display_name_frame displayed
+    exact ⟨frame.1.trans ih.1, frame.2.2.2.2.trans ih.2.1, ih.2.2.trans terms⟩
+
 /-- The writing vector is exactly the vector registered in the active native view. -/
 theorem register_installed_native {before after : parse.Input} {names types : Slice U32}
     {current : U32} {identity : alloc.sync.Arc Str} (active : before.views.current = some current)
@@ -263,18 +333,37 @@ theorem register_installed_native {before after : parse.Input} {names types : Sl
     ∃ (installed : alloc.vec.Vec U32) (registered : parse.views.ModuleViews),
       OwnerRegistrations installed.val before.views registered ∧
       after.views = { registered with installed_blocks := after.views.installed_blocks } ∧
-      after.views.installed_blocks.val = registered.installed_blocks.val ++ [installed] := by
+      after.views.installed_blocks.val = registered.installed_blocks.val ++ [installed] ∧
+      Layered.Check.DeclsKept before.env after.env ∧
+      DecoderNameSteps before.env after.env ∧ after.t = before.t ∧
+      (types.val = [] → installed.val = names.val) := by
   unfold parse.views.Input.register_installed at call
-  obtain ⟨initial, _, call⟩ := bind_eq_ok call
+  obtain ⟨initial, copied, call⟩ := bind_eq_ok call
   obtain ⟨⟨primary, primaryKeys, endIdx⟩, primaries, call⟩ := bind_eq_ok call
-  obtain ⟨_, _, call⟩ := bind_eq_ok call
+  obtain ⟨first, firstAt, call⟩ := bind_eq_ok call
   obtain ⟨⟨prepared, installed⟩, auxiliaries, call⟩ := bind_eq_ok call
   obtain ⟨registered, rows, call⟩ := bind_eq_ok call
-  obtain ⟨_, _, _, primaryTrace⟩ := Layered.Check.register_primary_recursors _ _ _ _ _ _ _ primaries
-  have preparedAt : prepared.views = before.views := by
+  obtain ⟨generated, primaryVector, _, primaryTrace⟩ :=
+    Layered.Check.register_primary_recursors _ _ _ _ _ _ _ primaries
+  have nonInductive (noTypes : types.val = []) : installed.val = names.val := by
+    have noFirst : core.slice.Slice.first types = Result.ok none := by
+      unfold core.slice.Slice.first
+      simp only [noTypes]
+      rfl
+    have noFirstAt := Result.ok_injective (firstAt.symm.trans noFirst)
+    rw [noFirstAt] at auxiliaries
+    obtain ⟨_, rfl⟩ := Prod.mk.inj (Result.ok_injective auxiliaries)
+    have noGenerated : generated = [] := by
+      rw [noTypes, List.drop_nil] at primaryTrace
+      cases primaryTrace
+      rfl
+    have cloneSpec := alloc.slice.Slice.to_vec_spec core.clone.CloneU32 names (fun _ _ => rfl)
+    rw [copied, WP.spec_ok] at cloneSpec
+    simpa only [primaryVector, noGenerated, List.append_nil] using! congrArg Slice.val cloneSpec.symm
+  have preparedAt : prepared.views = before.views ∧ RegistrationFrame before prepared := by
     split at auxiliaries
     · cases Result.ok_injective auxiliaries
-      exact PrimaryRecursorNames.views primaryTrace
+      exact ⟨PrimaryRecursorNames.views primaryTrace, PrimaryRecursorNames.registrationFrame primaryTrace⟩
     · rename_i first
       obtain ⟨found, _, auxiliaries⟩ := bind_eq_ok auxiliaries
       cases found with
@@ -283,9 +372,13 @@ theorem register_installed_native {before after : parse.Input} {names types : Sl
         cases kind : row.kind <;> simp only [kind] at auxiliaries <;> try exact (vis_not_ok auxiliaries).elim
         case Inductive =>
           obtain ⟨_, _, _, auxTrace⟩ := Layered.Check.register_auxiliary_recursors _ _ _ _ _ _ _ _ _ auxiliaries
-          exact (AuxiliaryRecursorNames.views auxTrace).trans (PrimaryRecursorNames.views primaryTrace)
-  have trace := owner_registrations_of_block (Layered.Check.register_installed_rows installed _ _ _ rows)
-  simp only [show (0#usize).val = 0 from rfl, List.drop_zero, preparedAt] at trace
+          exact ⟨(AuxiliaryRecursorNames.views auxTrace).trans (PrimaryRecursorNames.views primaryTrace),
+            (PrimaryRecursorNames.registrationFrame primaryTrace).trans
+              (AuxiliaryRecursorNames.registrationFrame auxTrace)⟩
+  have writes := Layered.Check.register_installed_rows installed _ _ _ rows
+  have trace := owner_registrations_of_block writes
+  simp only [show (0#usize).val = 0 from rfl, List.drop_zero, preparedAt.1] at trace
+  have physical := preparedAt.2.trans (RegisterBlockRows.registrationFrame writes)
   have nativeAt : ∀ {keys : List U32} {a b : parse.views.ModuleViews}, OwnerRegistrations keys a b →
       a.current = some current →
       storage.Base.Insts.CoreOpsIndexIndexUsizeT.index a.identities
@@ -310,7 +403,7 @@ theorem register_installed_native {before after : parse.Input} {names types : Sl
   simp only [↓reduceIte] at call
   obtain ⟨blocks, appended, call⟩ := bind_eq_ok call
   cases Result.ok_injective call
-  exact ⟨installed, registered.views, trace, rfl, vec_push_val appended⟩
+  exact ⟨installed, registered.views, trace, rfl, vec_push_val appended, physical.1, physical.2.1, physical.2.2, nonInductive⟩
 
 /-- The active writer's flattened block vector determines its numbered rows. -/
 def PendingOwnerRows (views : parse.views.ModuleViews) : Prop :=

@@ -15,6 +15,21 @@ structure OpenPreflight (inp : parse.Input) (arg : parse.artifact.Module) : Prop
   registered : parse.views.Input.native_module_name inp arg.index = ok (some arg.name)
   owned : parse.views.Input.has_unowned_declarations inp = ok false
 
+/-- Empty import lists return the empty resolved vectors without reading an artifact. -/
+theorem resolve_imports_empty {arg : parse.artifact.Module} (input : parse.Input)
+    (empty : arg.imports.val = []) :
+    arg.resolve_imports input = Result.ok (.Ok
+      ⟨alloc.vec.Vec.new (alloc.sync.Arc parse.artifact.Installed), alloc.vec.Vec.new U32⟩) := by
+  unfold parse.artifact.Module.resolve_imports parse.artifact.ResolvedImports.new
+  have size : (Slice.len arg.imports).val = 0 := by simp only [Slice.len_val, Slice.length, empty, List.length_nil]
+  have stop : ¬ (0#usize) < Slice.len arg.imports := by
+    change ¬ (0 : Nat) < (Slice.len arg.imports).val
+    rw [size]
+    exact Nat.not_lt_zero 0
+  unfold parse.artifact.ResolvedImports.new_loop
+  simp only [stop, ↓reduceIte]
+  rfl
+
 structure OpenBinds (before after : parse.Input) (arg : parse.artifact.Module)
     (imports : parse.artifact.ResolvedImports) (pair : parse.artifact.ModuleCheckpoint) where
   preflight : OpenPreflight before arg

@@ -654,51 +654,79 @@ private theorem LevelWriteSteps.imported_frame {before after : Encoder} (writes 
     | param call _ _ => exact ih.trans (name_write_steps call).1.imported_frame
     | zero _ | succ _ _ | max _ _ _ _ _ | imax _ _ _ _ _ => exact ih
 
+private theorem NameWriteSteps.module_frame {before after : Encoder}
+    (steps : NameWriteSteps before after) : after.module = before.module := by
+  induction steps with
+  | nil => rfl
+  | cons _ _ _ _ _ _ ih => exact ih
+
+private theorem LevelWriteSteps.module_frame {before after : Encoder}
+    (steps : LevelWriteSteps before after) : after.module = before.module := by
+  induction steps with
+  | nil => rfl
+  | cons _ _ fields _ _ _ _ _ _ ih =>
+    cases fields with
+    | param encoded _ _ =>
+      exact ih.trans (name_write_steps encoded).1.module_frame
+    | zero _ | succ _ _ | max _ _ _ _ _ | imax _ _ _ _ _ => exact ih
+
+private theorem ArgumentWrites.module_frame {before after : Encoder} {args : List U32} {refs : List Row}
+    (writes : ArgumentWrites before args refs after) : after.module = before.module := by
+  induction writes with
+  | nil => rfl
+  | cons level _ _ ih => exact ih.trans (level_write_steps level).1.module_frame
+
 private theorem ArgumentWrites.imported_frame {before after : Encoder} {args : List U32} {refs : List Row}
     (writes : ArgumentWrites before args refs after) : after.imported = before.imported := by
   induction writes with
   | nil => rfl
   | cons level _ _ ih => exact ih.trans (level_write_steps level).1.imported_frame
 
-/-- Each sparse entry comes from the source input's installed registry or
-was present at the start of the write. -/
+/-- Each sparse entry comes from the source input's installed registry in the
+encoder module's import closure, or was present at the start of the write. -/
 def SparseGrowth (before after : Encoder) : Prop :=
+  after.module = before.module ∧
   ∀ entry ∈ after.imported.val, entry ∈ before.imported.val ∨
-    ∃ dependency, moduleMapGet before.input.views.artifacts dependency = ok (some entry)
+    ∃ dependency, parse.views.Input.artifact_imports before.input before.module dependency = ok true ∧
+      moduleMapGet before.input.views.artifacts dependency = ok (some entry)
 
-private theorem SparseGrowth.of_eq {before after : Encoder} (same : after.imported = before.imported) :
+private theorem SparseGrowth.of_eq {before after : Encoder} (sameMod : after.module = before.module)
+    (same : after.imported = before.imported) :
     SparseGrowth before after :=
-  fun _ member => .inl (same ▸ member)
+  ⟨sameMod, fun _ member => .inl (same ▸ member)⟩
 
 private theorem SparseGrowth.trans {before middle after : Encoder}
     (first : SparseGrowth before middle) (rest : SparseGrowth middle after)
     (same : middle.input = before.input) : SparseGrowth before after := by
-  intro entry member
-  rcases rest entry member with prior | lookup
-  · exact first entry prior
-  · exact .inr (same ▸ lookup)
+  refine ⟨rest.1.trans first.1, fun entry member => ?_⟩
+  rcases rest.2 entry member with prior | lookup
+  · exact first.2 entry prior
+  · exact .inr (by simpa only [same, first.1] using lookup)
 
 private theorem TermFieldWrites.sparse_growth {before after : Encoder} {node : Node}
     (writes : TermFieldWrites before node after) (mode : before.addresses = none) :
     SparseGrowth before after := by
   cases writes with
-  | bound _ _ | app _ _ _ | lam _ _ _ | pi _ _ _ | letE _ _ _ _ => exact .of_eq rfl
-  | sort called _ _ => exact .of_eq (level_write_steps called).1.imported_frame
+  | bound _ _ | app _ _ _ | lam _ _ _ | pi _ _ _ | letE _ _ _ _ => exact .of_eq rfl rfl
+  | sort called _ _ =>
+    have steps := (level_write_steps called).1
+    exact .of_eq steps.module_frame steps.imported_frame
   | const called _ _ _ _ _ wrote =>
-    intro entry found
+    have hsp := encoder_section_sparse_entries mode called
+    refine ⟨wrote.module_frame.trans hsp.1, fun entry found => ?_⟩
     rw [wrote.imported_frame] at found
-    exact encoder_section_sparse_entries mode called entry found
+    exact hsp.2 entry found
   | proj called _ _ _ _ =>
-    have growth := encoder_section_sparse_entries mode called
-    exact fun entry member => growth entry member
+    have hsp := encoder_section_sparse_entries mode called
+    exact ⟨hsp.1, fun entry member => hsp.2 entry member⟩
   | nat source _ _ | str source _ _ _ _ =>
     cases literal_support_section mode source
-    exact .of_eq rfl
+    exact .of_eq rfl rfl
 
 private theorem TermKeySteps.sparse_growth {before after : Encoder}
     (writes : TermKeySteps before after) (mode : before.addresses = none) : SparseGrowth before after := by
   induction writes with
-  | nil => exact .of_eq rfl
+  | nil => exact .of_eq rfl rfl
   | cons _ _ _ recording _ _ ih =>
     cases recording with
     | reused _ => exact ih mode
@@ -716,7 +744,7 @@ def EncoderTableGrowth (before after : Encoder) : Prop :=
 theorem EncoderTableGrowth.refl {encoder : Encoder} (mode : encoder.addresses = none) :
     EncoderTableGrowth encoder encoder :=
   ⟨rfl, mode, NameGrowth.of_eq rfl rfl, LevelGrowth.of_eq rfl rfl rfl rfl rfl, TermTableGrowth.of_eq rfl rfl,
-    SparseGrowth.of_eq rfl⟩
+    SparseGrowth.of_eq rfl rfl⟩
 
 theorem EncoderTableGrowth.trans {before middle after : Encoder}
     (first : EncoderTableGrowth before middle) (rest : EncoderTableGrowth middle after) :
@@ -748,7 +776,7 @@ theorem name_table_growth {before after : Encoder} {source : U32} {row : Row}
     LevelGrowth.of_eq input (congrArg alloc.vec.Vec.val steps.level_frame.1)
       (congrArg alloc.vec.Vec.val steps.level_frame.2.1) steps.level_frame.2.2 levels,
     TermTableGrowth.of_eq (congrArg alloc.vec.Vec.val termRows) terms,
-    SparseGrowth.of_eq steps.imported_frame⟩
+    SparseGrowth.of_eq steps.module_frame steps.imported_frame⟩
 
 theorem level_table_growth {before after : Encoder} {source : U32} {row : Row}
     (mode : before.addresses = none) (utf8 : EncoderTextsDecode before)
@@ -757,7 +785,7 @@ theorem level_table_growth {before after : Encoder} {source : U32} {row : Row}
   obtain ⟨input, terms, termRows, address⟩ := steps.term_frame
   exact ⟨input, address.trans mode, steps.name_growth utf8.1, steps.decoded,
     TermTableGrowth.of_eq (congrArg alloc.vec.Vec.val termRows) terms,
-    SparseGrowth.of_eq steps.imported_frame⟩
+    SparseGrowth.of_eq steps.module_frame steps.imported_frame⟩
 
 theorem term_table_growth {before after : Encoder} {source : U32} {row : Row}
     (mode : before.addresses = none) (utf8 : EncoderTextsDecode before)

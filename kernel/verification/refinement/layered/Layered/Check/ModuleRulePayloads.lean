@@ -148,6 +148,23 @@ theorem read_rule_payloads {block : BlockReader} {number : U32} {input : parse.I
   have observed := read_rule_loop block _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ call
   exact observed.2.2.2.2.2.2
 
+/-- Full form of `read_rule_payloads`, retaining the loop's preserved recursor header fields. -/
+theorem read_rule_payloads_header {block : BlockReader} {number : U32} {input : parse.Input} {reader tail : Reader}
+    {group : parse.artifact.decls.Group} {index : Usize} {unsafeFlag partialFlag : Bool}
+    {params : alloc.vec.Vec U32} {tyRef : parse.artifact.wire.Row} {tag : U8} {ty : U32}
+    {np ni nm nn np' ni' nm' nn' count j : Usize} {k k' : Bool} {induct induct' : U32} {rules installed : Rules}
+    {s s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 : Slice U8}
+    (call : block.declaration_loop number input reader group index unsafeFlag partialFlag params tyRef tag
+      ty np ni nm nn k induct count rules j s s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 =
+      ok (.inr (tail, np', ni', nm', nn', installed, k', induct'))) :
+    np' = np ∧ ni' = ni ∧ nm' = nm ∧ nn' = nn ∧ k' = k ∧ induct' = induct ∧
+    ∃ records : List (RuleRec × env.Rule),
+      records.length = count.val - j.val ∧
+      reads (readMany records.length readRule) (remainingBytes reader) (records.map Prod.fst) (remainingBytes tail) ∧
+      (∀ r ∈ records, RuleReadAt { block with block := number } input r.1 r.2) ∧
+      installed.val = rules.val ++ records.map Prod.snd :=
+  read_rule_loop block _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ call
+
 /-- The writer takes the constructor, field count and RHS from the same
 stored rule and appends the three encoded operands in order. -/
 inductive RuleWrites : Encoder → Writer → List env.Rule → Encoder → Writer → Prop

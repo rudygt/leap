@@ -48,7 +48,7 @@ private theorem DeclarationReads.types_closed {block input group start index rea
     · exact declaration_type_closed store call
     · exact ih row earlier
 
-private theorem closed_at_growing_nodes {entry exit : term.Terms} {ty : U32}
+theorem closed_at_growing_nodes {entry exit : term.Terms} {ty : U32}
     (closed : TermClosed entry ty) (grows : ArenaExtends entry.scope.nodes exit.scope.nodes) :
     TermClosed exit ty := by
   obtain ⟨T, read, bound⟩ := closed

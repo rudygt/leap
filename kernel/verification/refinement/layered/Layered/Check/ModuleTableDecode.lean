@@ -58,7 +58,7 @@ private theorem ReadNameFields.decoded {rows imported input tag start appended i
       ⟨row, _, words, _, _, rfl, selected, rfl, value, interned, rfl⟩, by simp [reads, readName, Bind.bind, StateT.bind, Pure.pure, StateT.pure, tagBytes,
         readRow_of_raw (reader_row_fields read), numberBytes]⟩
 
-private theorem ReadLevelFields.decoded {rows imported tag start node flag tail}
+theorem ReadLevelFields.decoded {rows imported tag start node flag tail}
     {reader : parse.artifact.wire.Reader}
     (tagRead : reader.byte = ok (.Ok tag, start))
     (fields : ReadLevelFields rows imported tag start node flag tail) :

@@ -96,6 +96,17 @@ private theorem word_value (bytes : Array U8 4#usize) :
   have h : b.val < 256 := b.bv.isLt
   simp [Nat.mod_eq_of_lt h]
 
+theorem u128_from_le_bytes_val (bytes : Array U8 16#usize) :
+    (core.num.U128.from_le_bytes bytes).val =
+      leValue (bytes.val.map fun b => UInt8.ofNat b.val) := by
+  change ((BitVec.fromLEBytes (bytes.val.map U8.bv)).cast (by simp) : BitVec 128).toNat = _
+  rw [BitVec.toNat_cast, fromLEBytes_value]
+  simp only [leValue, List.foldr_map]
+  congr 1
+  funext b n
+  have h : b.val < 256 := b.bv.isLt
+  simp [Nat.mod_eq_of_lt h]
+
 theorem reader_u32_fields {r r' : parse.artifact.wire.Reader} {word : U32}
     (h : parse.artifact.wire.Reader.u32 r = ok (.Ok word, r')) :
     reads readU32 (remainingBytes r) word.val (remainingBytes r') := by
@@ -451,6 +462,20 @@ private theorem canonical_word_value (word : U32) :
     change (BitVec.fromLEBytes (List.map U8.bv encoded.val)).toNat = word.bv.toNat
     rw [octets, BitVec.fromLEBytes_toLEBytes (by decide : 32 % 8 = 0), BitVec.toNat_cast]
   exact (word_value encoded).symm.trans (congrArg UScalar.val readback)
+
+theorem u128_to_le_bytes_val (word : U128) :
+    leValue ((core.num.U128.to_le_bytes word).val.map fun b => UInt8.ofNat b.val) = word.val := by
+  let encoded := core.num.U128.to_le_bytes word
+  have readback : core.num.U128.from_le_bytes encoded = word := by
+    apply U128.bv_eq_imp_eq
+    have octets : List.map U8.bv encoded.val = word.bv.toLEBytes := by
+      simp only [encoded, core.num.U128.to_le_bytes, Aeneas.Std.Array.from_val, List.map_map]
+      change List.map id _ = _
+      exact List.map_id _
+    apply BitVec.eq_of_toNat_eq
+    change (BitVec.fromLEBytes (List.map U8.bv encoded.val)).toNat = word.bv.toNat
+    rw [octets, BitVec.fromLEBytes_toLEBytes (by decide : 128 % 8 = 0), BitVec.toNat_cast]
+  exact (u128_from_le_bytes_val encoded).symm.trans (congrArg UScalar.val readback)
 
 theorem canonical_word_reads (word : U32) (suffix : WireBytes) :
     reads readU32 (((core.num.U32.to_le_bytes word).val.map fun b => UInt8.ofNat b.val) ++ suffix)

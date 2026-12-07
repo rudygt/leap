@@ -1,6 +1,29 @@
 module
 
-/-! # Independent decoder for kernel section artifacts -/
+/-! # Independent decoder for kernel section artifacts
+
+`decodeSection` decodes wire structure only: row references (`WireRow` slot and index) are neither
+resolved nor range-checked here, and `resolveRef` is a separate helper. State-dependent checks
+(registry lookups, self-reference ordering, arity, closedness, duplicate names, quotient/inductive
+and partial-recheck guards) belong to `ReceiverAt`.
+
+Every guard `decodeSection` enforces is checked by the Rust section reader
+(`kernel/src/artifact/{wire,manifest,arena,decls,mod}.rs` at `f7b82d7bdb`), with no narrowing
+beyond what the reader checks:
+- magic `"leap-kernel-section"` and version `2` (`manifest.rs:63`, `wire.rs:3-4`);
+- strict boolean flags (`0`/`1`) and valid UTF-8 text (`wire.rs:54-60,80-82`);
+- strict discriminant tags for provenance (`manifest.rs:69-74`), names/levels/terms (`arena.rs`),
+  block groups (`decls.rs:31-40`), hints, quotient kinds (`"type"|"ctor"|"lift"|"ind"`),
+  declaration kinds, and identities (`decls.rs`);
+- vector and text counts bounded by `rest.length / minWidth` (`wire.rs:67-73`);
+- canonical `BigUint` limbs in `readBig`, rejecting a trailing zero limb (`arena.rs:399-401`);
+- non-empty directory block (`0 < count`), `single → count = 1`, and
+  `bootstrapInductive → tag = .stockBootstrap` (`decls.rs:37,311-313`);
+- empty trailing bytes after the declaration payloads (`mod.rs:519`, `wire.rs:91-97`).
+
+This file defines the format that the end statement's external-bytes premise reads (`decode` of
+`ideas/kernel-soundness/kernel-end-statement.md` §4.1 for the section format). It is statement
+text: a change to it is an interface change and needs both reviewers' signatures. -/
 
 set_option autoImplicit false
 

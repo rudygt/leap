@@ -115,7 +115,7 @@ private theorem begin_env_fields (arc : ArcGetMutLaw)
   exact ⟨by simpa only [backDecls] using map_begin_undo beganDecls,
     by simpa only [backNames] using map_begin_undo beganNames, map_begin_undo intern, rfl, displays, names⟩
 
-private theorem begin_env_rows (arc : ArcGetMutLaw)
+theorem begin_env_rows (arc : ArcGetMutLaw)
     {before after : env.Environment} {nameMark : Usize} {rows : U32 → Option env.Decl}
     (table : EnvRows before rows)
     (call : env.Environment.begin_transaction before = Result.ok (.Ok nameMark, after)) :
@@ -547,6 +547,26 @@ theorem input_new_root_journals {input : parse.Input} {threads : NonZeroUsize}
   have journals := input_new_journals made
   exact journals
 
+/-- The view journal opens over the actual settled receiver. Its new
+undo entries preserve the live owner and registry reads. -/
+theorem checkpoint_views_begin_frame {before after : parse.views.ModuleViews} {mark : parse.views.ViewsMark}
+    (call : before.begin = Result.ok (mark, after)) :
+    OwnerRegistryFrame before after ∧ after.next_row = before.next_row ∧
+      mark.next_row = before.next_row ∧ before.owners.begin = Result.ok after.owners ∧
+      after.current = before.current ∧ after.installed_blocks = before.installed_blocks ∧
+      after.partial_definitions = before.partial_definitions ∧
+      (∀ key, moduleMapGet after.artifacts key = moduleMapGet before.artifacts key) := by
+  unfold parse.views.ModuleViews.begin at call
+  obtain ⟨_, modules, call⟩ := bind_eq_ok call
+  obtain ⟨_, _, call⟩ := bind_eq_ok call
+  obtain ⟨_, artifacts, call⟩ := bind_eq_ok call
+  obtain ⟨_, owners, call⟩ := bind_eq_ok call
+  iterate 4 obtain ⟨_, _, call⟩ := bind_eq_ok call
+  obtain ⟨markAt, viewsAt⟩ := Prod.mk.inj (Result.ok_injective call)
+  rw [← markAt, ← viewsAt]
+  exact ⟨⟨rfl, rfl, rfl, rfl, word_map_get_undo (map_begin_undo modules), owner_begin_lookup owners⟩,
+    rfl, rfl, owners, rfl, rfl, rfl, word_map_get_undo (map_begin_undo artifacts)⟩
+
 /-- Opening a checkpoint retains all owner lookups and saves the next native row. -/
 theorem checkpoint_owner_registry {before after : parse.Input} {cp : parse.transaction.Checkpoint}
     (call : parse.transaction.Input.checkpoint before = Result.ok (.Ok cp, after))
@@ -555,17 +575,20 @@ theorem checkpoint_owner_registry {before after : parse.Input} {cp : parse.trans
     OwnerRegistryFrame before.views after.views ∧ after.views.next_row = before.views.next_row ∧
       cp.views.next_row = before.views.next_row ∧ before.views.owners.begin = Result.ok after.views.owners ∧
       after.views.current = before.views.current ∧ after.views.installed_blocks = before.views.installed_blocks := by
-  obtain ⟨flushed, flush, _, _, _, began, _⟩ := input_checkpoint_frame call
-  have keep := (flush_rows_views mapErrOk flush).2.1
-  unfold parse.views.ModuleViews.begin at began
-  obtain ⟨modules, withModules, began⟩ := bind_eq_ok began
-  iterate 2 obtain ⟨_, _, began⟩ := bind_eq_ok began
-  obtain ⟨owners, withOwners, began⟩ := bind_eq_ok began
-  iterate 4 obtain ⟨_, _, began⟩ := bind_eq_ok began
-  obtain ⟨markAt, viewsAt⟩ := Prod.mk.inj (Result.ok_injective began)
-  rw [← keep, ← markAt, ← viewsAt]
-  exact ⟨⟨rfl, rfl, rfl, rfl, word_map_get_undo (map_begin_undo withModules), owner_begin_lookup withOwners⟩,
-    rfl, rfl, withOwners, rfl, rfl⟩
+  obtain ⟨_, flush, _, _, _, began, _⟩ := input_checkpoint_frame call
+  rw [(flush_rows_views mapErrOk flush).2.1] at began
+  obtain ⟨ownerFrame, row, savedRow, owners, active, blocks, _, _⟩ := checkpoint_views_begin_frame began
+  exact ⟨ownerFrame, row, savedRow, owners, active, blocks⟩
+
+theorem checkpoint_views_mark_extents {before after : parse.views.ModuleViews} {mark : parse.views.ViewsMark}
+    (call : before.begin = Result.ok (mark, after)) :
+    mark.closures = before.closures.len ∧ mark.current = before.current ∧
+      mark.next_row = before.next_row ∧ mark.blocks.val = before.installed_blocks.val.length := by
+  unfold parse.views.ModuleViews.begin at call
+  simp only [storage.Base.impl.len, bind_ok] at call
+  iterate 6 obtain ⟨_, _, call⟩ := bind_eq_ok call
+  rw [← (Prod.mk.inj (Result.ok_injective call)).1]
+  exact ⟨rfl, rfl, rfl, alloc.vec.Vec.len_val _⟩
 
 /-- The returned view mark records the extent and active ordinal of the
 actual view after flush. Flush keeps those fields. -/
@@ -576,14 +599,28 @@ theorem checkpoint_view_extents {before after : parse.Input} {cp : parse.transac
     cp.views.closures = before.views.closures.len ∧ cp.views.current = before.views.current ∧
       cp.views.next_row = before.views.next_row ∧
       cp.views.blocks.val = before.views.installed_blocks.val.length := by
-  obtain ⟨flushed, flush, _, _, _, began, _⟩ := input_checkpoint_frame call
-  have kept := (flush_rows_views mapErrOk flush).2.1
-  unfold parse.views.ModuleViews.begin at began
-  simp only [storage.Base.impl.len, bind_ok] at began
-  iterate 6 obtain ⟨_, _, began⟩ := bind_eq_ok began
-  have same := (Prod.mk.inj (Result.ok_injective began)).1
-  rw [← same, kept]
-  exact ⟨rfl, rfl, rfl, alloc.vec.Vec.len_val _⟩
+  obtain ⟨_, flush, _, _, _, began, _⟩ := input_checkpoint_frame call
+  rw [(flush_rows_views mapErrOk flush).2.1] at began
+  exact checkpoint_views_mark_extents began
+
+theorem checkpoint_views_directory_journals {before after : parse.views.ModuleViews}
+    {mark : parse.views.ViewsMark} {modules : List (MapSnap U32 U32)}
+    {artifacts : List (MapSnap U32 (alloc.sync.Arc parse.artifact.Installed))}
+    (call : before.begin = Result.ok (mark, after))
+    (moduleJournal : Journaled before.modules modules)
+    (artifactJournal : Journaled before.artifacts artifacts) :
+    Journaled after.modules (modules ++ [mapSnap after.modules]) ∧
+      Journaled after.artifacts (artifacts ++ [mapSnap after.artifacts]) ∧
+      after.modules.flat = before.modules.flat ∧ after.artifacts.flat = before.artifacts.flat := by
+  unfold parse.views.ModuleViews.begin at call
+  obtain ⟨_, modulesAt, call⟩ := bind_eq_ok call
+  obtain ⟨_, _, call⟩ := bind_eq_ok call
+  obtain ⟨_, artifactsAt, call⟩ := bind_eq_ok call
+  iterate 5 obtain ⟨_, _, call⟩ := bind_eq_ok call
+  obtain ⟨modules, moduleSaved, moduleBase⟩ := journaled_begin _ _ _ moduleJournal modulesAt
+  obtain ⟨artifacts, artifactSaved, artifactBase⟩ := journaled_begin _ _ _ artifactJournal artifactsAt
+  rw [← (Prod.mk.inj (Result.ok_injective call)).2]
+  exact ⟨moduleSaved.symm ▸ modules, artifactSaved.symm ▸ artifacts, moduleBase, artifactBase⟩
 
 /-- The module and artifact directories append their saved state at the
 same mark as the owner journal. -/
@@ -599,18 +636,8 @@ theorem checkpoint_directory_journals {before after : parse.Input} {cp : parse.t
       Journaled after.views.artifacts (artifacts ++ [mapSnap after.views.artifacts]) ∧
       after.views.modules.flat = before.views.modules.flat ∧ after.views.artifacts.flat = before.views.artifacts.flat := by
   obtain ⟨_, flush, _, _, _, began, _⟩ := input_checkpoint_frame call
-  have kept := (flush_rows_views mapErrOk flush).2.1
-  rw [kept] at began
-  unfold parse.views.ModuleViews.begin at began
-  obtain ⟨_, modulesAt, began⟩ := bind_eq_ok began
-  obtain ⟨_, _, began⟩ := bind_eq_ok began
-  obtain ⟨_, artifactsAt, began⟩ := bind_eq_ok began
-  iterate 5 obtain ⟨_, _, began⟩ := bind_eq_ok began
-  have shape := (Prod.mk.inj (Result.ok_injective began)).2
-  obtain ⟨modules, moduleSaved, moduleBase⟩ := journaled_begin _ _ _ moduleJournal modulesAt
-  obtain ⟨artifacts, artifactSaved, artifactBase⟩ := journaled_begin _ _ _ artifactJournal artifactsAt
-  rw [← shape]
-  exact ⟨moduleSaved.symm ▸ modules, artifactSaved.symm ▸ artifacts, moduleBase, artifactBase⟩
+  rw [(flush_rows_views mapErrOk flush).2.1] at began
+  exact checkpoint_views_directory_journals began moduleJournal artifactJournal
 
 theorem checkpoint_owner_journal {before after : parse.Input} {cp : parse.transaction.Checkpoint}
     {snapshots : List OwnerSnapshot}
@@ -635,19 +662,11 @@ theorem checkpoint_rows
       after.views.closures = before.views.closures ∧
       (∀ key, moduleMapGet after.views.modules key = moduleMapGet before.views.modules key) ∧
       (∀ key, moduleMapGet after.views.artifacts key = moduleMapGet before.views.artifacts key) := by
-  obtain ⟨flushed, flush, _, began, _, viewBegin, _⟩ := input_checkpoint_frame call
+  obtain ⟨_, flush, _, began, _, viewBegin, _⟩ := input_checkpoint_frame call
   obtain ⟨decls, viewsAt, _⟩ := flush_rows_views mapErrOk flush
-  refine ⟨begin_env_rows arc (table.kept decls) began, ?_⟩
-  unfold parse.views.ModuleViews.begin at viewBegin
-  obtain ⟨modules, moduleAt, viewBegin⟩ := bind_eq_ok viewBegin
-  obtain ⟨_, _, viewBegin⟩ := bind_eq_ok viewBegin
-  obtain ⟨artifacts, artifactAt, viewBegin⟩ := bind_eq_ok viewBegin
-  iterate 5 obtain ⟨_, _, viewBegin⟩ := bind_eq_ok viewBegin
-  have viewAt := congrArg Prod.snd (Result.ok_injective viewBegin)
-  dsimp only at viewAt
-  rw [← viewAt, ← viewsAt]
-  exact ⟨rfl, rfl, word_map_get_undo (map_begin_undo moduleAt),
-    word_map_get_undo (map_begin_undo artifactAt)⟩
+  rw [viewsAt] at viewBegin
+  obtain ⟨owners, _, _, _, _, _, mask, registry⟩ := checkpoint_views_begin_frame viewBegin
+  exact ⟨begin_env_rows arc (table.kept decls) began, mask, owners.1, owners.2.2.2.2.1, registry⟩
 
 /-- The state used when an owned rollback joins workers retains the
 journaled maps even if settlement imports a rejected diagnostic. -/

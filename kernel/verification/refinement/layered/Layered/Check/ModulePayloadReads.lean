@@ -477,59 +477,76 @@ theorem DeclarationReads.decoded {block input group start index reader declarati
     ∃ (records : List (PayloadRec × env.Decl)),
       records.map Prod.snd = declarations ∧
       reads (readMany declarations.length readPayload) (remainingBytes reader)
-        (records.map Prod.fst) (remainingBytes tail) := by
+        (records.map Prod.fst) (remainingBytes tail) ∧
+      List.Forall₂ (PayloadFieldsRead block.rows block.imported) (records.map Prod.fst) declarations := by
   induction trace with
-  | nil => exact ⟨[], rfl, rfl⟩
+  | nil => exact ⟨[], rfl, rfl, .nil⟩
   | @cons _ _ _ _ row _ read _ ih =>
-    obtain ⟨record, here, _, _⟩ := declaration_payload_decoded read
-    obtain ⟨records, rows, following⟩ := ih
-    refine ⟨(record, row) :: records, by simp only [List.map_cons, rows], ?_⟩
+    obtain ⟨record, here, fields⟩ := declaration_payload_decoded read
+    obtain ⟨records, rows, following, fieldsRest⟩ := ih
+    refine ⟨(record, row) :: records, by simp only [List.map_cons, rows], ?_, .cons fields fieldsRest⟩
     simp only [reads] at here following
     simp only [reads, List.length_cons, List.map_cons, readMany, Bind.bind, StateT.bind, Pure.pure,
       StateT.pure, here, following, Option.bind_some]
+
+private theorem forall₂_append_of {α β : Type} {R : α → β → Prop} {a₁ a₂ : List α} {b₁ b₂ : List β}
+    (h₁ : List.Forall₂ R a₁ b₁) (h₂ : List.Forall₂ R a₂ b₂) :
+    List.Forall₂ R (a₁ ++ a₂) (b₁ ++ b₂) := by
+  induction h₁ with
+  | nil => exact h₂
+  | cons h _ ih => exact .cons h ih
 
 theorem PayloadBlocksRead.decoded {imports needs rows directory index block input reader declarations output tail}
     (trace : PayloadBlocksRead imports needs rows directory index block input reader declarations output tail) :
     ∃ (records : List (PayloadRec × env.Decl)),
       records.map Prod.snd = declarations.flatten ∧
       reads (readMany declarations.flatten.length readPayload) (remainingBytes reader)
-        (records.map Prod.fst) (remainingBytes tail) := by
+        (records.map Prod.fst) (remainingBytes tail) ∧
+      List.Forall₂ (PayloadFieldsRead rows imports) (records.map Prod.fst) declarations.flatten := by
   induction trace with
-  | nil => exact ⟨[], rfl, rfl⟩
+  | nil => exact ⟨[], rfl, rfl, .nil⟩
   | cons _ _ _ _ readsAt _ publication _ _ ih =>
-    obtain ⟨records, rows, headRead⟩ := readsAt.decoded
-    obtain ⟨rest, restRows, restRead⟩ := ih
+    obtain ⟨records, headRows, headRead, headFields⟩ := readsAt.decoded
+    obtain ⟨rest, restRows, restRead, restFields⟩ := ih
     rw [block_publication_cursor publication] at restRead
-    exact ⟨records ++ rest, by simp only [List.map_append, rows, restRows, List.flatten_cons], by
+    refine ⟨records ++ rest, by simp only [List.map_append, headRows, restRows, List.flatten_cons], by
       simpa only [List.flatten_cons, List.length_append, List.map_append] using
-        readMany_append_of_reads headRead restRead⟩
+        readMany_append_of_reads headRead restRead, ?_⟩
+    simpa only [List.map_append, List.flatten_cons] using forall₂_append_of headFields restFields
 
 /-- Replay decodes all declaration payloads and reaches the actual end of the
-section, with the physical declaration paired to each wire record. -/
+section, with every wire payload record paired field-by-field to its physical declaration. -/
 theorem ReaderBinds.payload_decoded {H : Type} {inst : parse.artifact.SectionHasher H}
     {hasher : H} {before after : parse.Input} {arg : parse.artifact.Module}
     {bytes : Slice U8} {expected : Array U8 32#usize} {tag : parse.artifact.manifest.Provenance}
     (call : ReaderBinds inst hasher before after arg bytes expected tag) :
-    ∃ (records : List (PayloadRec × env.Decl)),
+    ∃ (records : List (PayloadRec × env.Decl)) (declarations : List (List env.Decl)),
+      PayloadBlocksRead call.replay.imported.deref call.replay.needs.deref call.rows
+        call.replay.directory 0#usize 0#usize call.replay.afterTerms call.replay.termsTail
+        declarations call.replayed call.replay.finalTail ∧
+      records.map Prod.snd = declarations.flatten ∧
       records.length = (call.replay.directory.sizes.val.map UScalar.val).sum ∧
       reads (readMany records.length readPayload) (remainingBytes call.replay.termsTail)
-        (records.map Prod.fst) [] := by
+        (records.map Prod.fst) [] ∧
+      List.Forall₂ (PayloadFieldsRead call.rows call.replay.imported.deref)
+        (records.map Prod.fst) declarations.flatten := by
   obtain ⟨_, _, _, _, columns, _, _, _⟩ := call.directory_members
   have lengths : call.replay.directory.sizes.val.length = call.replay.directory.groups.val.length := by
     rw [columns.2.1, columns.1]
     simp [emptyDirectory, alloc.vec.Vec.new, alloc.vec.Vec.from_val]
-  obtain ⟨_, blocks, trace⟩ := call.payload_calls
+  obtain ⟨declarations, blocks, trace⟩ := call.payload_calls
   have counts := trace.sizes (by simpa using blocks) lengths
   simp only [show (0#usize).val = 0 from rfl, List.drop_zero] at counts
-  obtain ⟨records, paired, decoded⟩ := trace.decoded
+  obtain ⟨records, paired, decoded, fields⟩ := trace.decoded
   have len := congrArg List.length paired
   simp only [List.length_map] at len
   rw [← len, reader_end_fields call.replay.endReader] at decoded
-  refine ⟨records, ?_, decoded⟩
+  refine ⟨records, declarations, trace, paired, ?_, decoded, fields⟩
   rw [len, List.length_flatten, counts]
 
 /-- The independent decoder accepts the exact bytes of a successful
-acquisition with the manifest, directory, terms and payloads read at their actual cursors. -/
+acquisition with the manifest, directory, terms and field-paired declaration payloads
+read at their actual cursors. -/
 theorem ReaderBinds.decoded_section {H : Type} {inst : parse.artifact.SectionHasher H}
     {hasher : H} {before after : parse.Input} {arg : parse.artifact.Module}
     {bytes : Slice U8} {expected : Array U8 32#usize} {tag : parse.artifact.manifest.Provenance}
@@ -551,16 +568,42 @@ theorem ReaderBinds.decoded_section {H : Type} {inst : parse.artifact.SectionHas
           (∀ b ∈ layout, ∀ member ∈ b.placed,
             DirectoryMemberFields call.replay.tables call.replay.imported.deref member) ∧
           reads (readVec 37 (readDirBlock (provenanceView tag))) (remainingBytes call.replay.tablesTail)
-            (layout.map DirectoryBlockRead.record) (remainingBytes call.replay.dirTail) := by
+            (layout.map DirectoryBlockRead.record) (remainingBytes call.replay.dirTail) ∧
+          reads (readMany records.payload.length readPayload) (remainingBytes call.replay.termsTail)
+            records.payload [] ∧
+          records.payload.length = call.rows.declarations.val.length ∧
+          ∃ declarations : List (List env.Decl),
+            PayloadBlocksRead call.replay.imported.deref call.replay.needs.deref call.rows
+              call.replay.directory 0#usize 0#usize call.replay.afterTerms call.replay.termsTail
+              declarations call.replayed call.replay.finalTail ∧
+            List.Forall₂ (PayloadFieldsRead call.rows call.replay.imported.deref)
+              records.payload declarations.flatten := by
   obtain ⟨manifest, names, levels, layout, terms, base, start, tagAt, preamble, counts, aligned, columns,
     distinct, fields, termsAt, handles, trace, structural, dirAt⟩ := call.term_prefix
   let blocks := layout.map DirectoryBlockRead.record
-  obtain ⟨pairs, len, payloadAt⟩ := call.payload_decoded
+  obtain ⟨pairs, declarations, payloadTrace, _, len, payloadAt, payloadFields⟩ := call.payload_decoded
   have payloadLen : (blocks.map (fun b => b.members.length)).sum = pairs.length :=
     (congrArg List.sum counts).trans len.symm
+  have declCount : (pairs.map Prod.fst).length = call.rows.declarations.val.length := by
+    have hSizes : call.replay.directory.sizes.val = layout.map (·.size) := columns.2.1
+    have hKeyCol : call.rows.declarations.val = layout.flatMap (fun b => b.placed.map (·.key)) := by
+      have initialized := call.replay.init
+      have initialEmpty : call.replay.initialRows.declarations.val = [] := by
+        simp only [parse.artifact.arena.Rows.Insts.CoreDefaultDefault.default,
+          alloc.vec.Vec.Insts.CoreDefaultDefault.default, bind_ok] at initialized
+        rw [← Result.ok_injective initialized]
+        rfl
+      obtain ⟨_, _, _, _, _, _, _, _, _, _, _, namesT, _, _, levelsT⟩ := read_tables_rows call.replay.readTables
+      have tableEmpty : call.replay.tables.declarations.val = [] := by
+        rw [levelsT.decl_frame.2, namesT.decl_frame.2]
+        exact initialEmpty
+      rw [trace.decl_frame.2, columns.2.2.1, tableEmpty, List.nil_append]
+    rw [List.length_map, len, hKeyCol, aligned.key_count, hSizes, List.map_map]
+    rfl
   let input := bytes.val.map (fun b => UInt8.ofNat b.val)
   refine ⟨⟨manifest, names, levels, blocks, terms.map Prod.fst, pairs.map Prod.fst⟩,
-    ?_, tagAt, terms, base, start, rfl, handles, trace, structural, layout, rfl, aligned, columns, distinct, fields, dirAt⟩
+    ?_, tagAt, terms, base, start, rfl, handles, trace, structural, layout, rfl, aligned, columns, distinct, fields,
+    dirAt, by simpa only [List.length_map] using payloadAt, declCount, declarations, payloadTrace, payloadFields⟩
   change decodeSection input = _
   change reads _ input _ _ at preamble
   simp only [reads, Bind.bind, StateT.bind, Pure.pure, StateT.pure] at preamble
@@ -593,5 +636,32 @@ theorem ReaderBinds.decoded_section {H : Type} {inst : parse.artifact.SectionHas
             obtain ⟨manifestEq, namesEq, levelsEq, blocksEq⟩ := by simpa only [Prod.mk.injEq] using packEq
             simp [sparseRead, namesRead, levelsRead, directoryRead, cursorEq, termsAt,
               manifestEq, namesEq, levelsEq, blocksEq, payloadLen, payloadAt, guard]
+
+/-- Any payload block trace of a `ReaderBinds` matches the independently decoded
+`records.payload` field by field. -/
+theorem ReaderBinds.payload_fields_of_trace {H : Type} {inst : parse.artifact.SectionHasher H}
+    {hasher : H} {before after : parse.Input} {arg : parse.artifact.Module}
+    {bytes : Slice U8} {expected : Array U8 32#usize} {tag : parse.artifact.manifest.Provenance}
+    (call : ReaderBinds inst hasher before after arg bytes expected tag)
+    {records : SectionRecords}
+    (decoded : decodeSection (bytes.val.map fun b => UInt8.ofNat b.val) = some records)
+    {declarations : List (List env.Decl)}
+    (trace : PayloadBlocksRead call.replay.imported.deref call.replay.needs.deref call.rows
+      call.replay.directory 0#usize 0#usize call.replay.afterTerms call.replay.termsTail
+      declarations call.replayed call.replay.finalTail)
+    (names : declarations.flatten.map (·.name) = call.rows.declarations.val) :
+    List.Forall₂ (PayloadFieldsRead call.rows call.replay.imported.deref)
+      records.payload declarations.flatten := by
+  obtain ⟨observed, read, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, payloadReadAt, declCount, _⟩ :=
+    call.decoded_section
+  have same := Option.some.inj (decoded.symm.trans read)
+  subst same
+  obtain ⟨decodedPairs, _, pairsRead, pairsFields⟩ := trace.decoded
+  have lenEq : declarations.flatten.length = records.payload.length := by
+    rw [declCount, ← names, List.length_map]
+  rw [reader_end_fields call.replay.endReader, lenEq] at pairsRead
+  have payloadEq : decodedPairs.map Prod.fst = records.payload :=
+    (Prod.mk.inj (Option.some.inj (pairsRead.symm.trans payloadReadAt))).1
+  rwa [← payloadEq]
 
 end Layered.Check.ModuleCodec

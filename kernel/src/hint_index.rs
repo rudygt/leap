@@ -85,6 +85,11 @@ impl HintIndex {
     pub(crate) fn ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.image.u32s(HINTS).chunks_exact(2).map(|r| r[1])
     }
+
+    /// The immutable flat image backing this hint index.
+    pub(crate) fn image(&self) -> &Arc<Image> {
+        &self.image
+    }
 }
 
 /// The first record of `bucket` ((low word, id) pairs) whose low word is not below `low`, by binary search.

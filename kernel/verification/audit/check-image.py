@@ -14,6 +14,7 @@ CALLS = ROOT + "/src/LeapRefinement/EndStatement/Calls.lean"
 FIELDS = {"commit": "commit", "sourceDigest": "sources", "generatedDigest": "generated",
           "charon": "charon", "aeneas": "aeneas", "lean": "lean"}
 HEADER = "def extractedImage : KernelImage where"
+KERNEL_PATHS = ("kernel/src", "kernel/Cargo.toml", "kernel/Cargo.lock", "kernel/build.rs")
 
 
 def generated_digest(read):
@@ -44,6 +45,23 @@ def check_fingerprint(commit, source):
     expected = f"def flat.fingerprint : Result Std.U64 := ok 0x{fingerprint:016x}#u64"
     if re.findall(r"^def flat\.fingerprint\b.*$", source, re.M) != [expected]:
         raise ValueError(f"flat.fingerprint mismatch: expected 0x{fingerprint:016x} for {commit}")
+
+
+def check_kernel_tree(revision, commit, top=None):
+    """Verify the proof revision's kernel sources equal the stamped Rust commit's tree."""
+    if top is None:
+        top = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
+    for path in KERNEL_PATHS:
+        actual = subprocess.check_output(
+            ["git", "-C", top, "rev-parse", "--verify", f"{revision}:{path}"], text=True
+        ).strip()
+        expected = subprocess.check_output(
+            ["git", "-C", top, "rev-parse", "--verify", f"{commit}:{path}"], text=True
+        ).strip()
+        if actual != expected:
+            raise ValueError(
+                f"{path} at {revision} ({actual[:12]}) differs from stamped commit {commit} ({expected[:12]})"
+            )
 
 
 def check(stamp, source, digest):
@@ -80,6 +98,7 @@ if __name__ == "__main__":
     try:
         commit = check(read(STAMP).decode(), read(CALLS).decode(), generated_digest(read))
         check_fingerprint(commit, read(ROOT + "/generated/Kernel/FunsExternal.lean").decode())
+        check_kernel_tree(revision, commit)
     except (KeyError, ValueError) as error:
         sys.exit(str(error))
-    print("End-statement identity, generated files and linked ABI fingerprint match the stamped kernel")
+    print("End-statement identity, generated files, kernel tree and linked ABI fingerprint match the stamped kernel")

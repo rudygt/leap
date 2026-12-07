@@ -86,7 +86,7 @@ theorem WriterBinds.after_registry_universes {H : Type} {inst : parse.artifact.S
   · simp only [same, ↓reduceIte] at found
     cases Option.some.inj (Result.ok_injective found)
     exact valid.packed (installed_rows_fields call.publish.pack) read
-  · rw [if_neg same] at found
+  · rw [ite_eq_right same] at found
     exact (registry moduleIndex entry index key flag found read).mono growth ready.levels wf
 
 /-- The successful acquisition's two opening marks and mask preserve the
@@ -128,10 +128,14 @@ theorem ReaderBinds.syntax_store_of_ready {H : Type} {inst : parse.artifact.Sect
   exact ⟨store, wf, memo, openGrowth.trans grow, openNodes.trans nodes, localRows⟩
 
 /-- A published declaration table agrees with the native name map and the
-owner map. The owner map stores the module ordinal and the row's table index. -/
+owner map. The owner map stores the module ordinal and the row's table index.
+This is the live `parse.Input` registry invariant; for the bootstrap-image
+wire projection of the same name, see `Leap.Image.RegistryOwnership`. -/
 structure RegistryOwnership (input : parse.Input) : Prop where
   nativeInverse : ∀ i text, parse.views.Input.native_module_name input i = .ok (some text) →
     parse.views.Input.native_module_index input text = .ok (some i)
+  nativeIndexForward : ∀ text i, parse.views.Input.native_module_index input text = .ok (some i) →
+    parse.views.Input.native_module_name input i = .ok (some text)
   nameAt : ∀ moduleIndex entry, moduleMapGet input.views.artifacts moduleIndex = .ok (some entry) →
     parse.views.Input.native_module_index input (alloc.sync.Arc.as_ref (alloc.sync.Arc.deref entry).name) =
       .ok (some moduleIndex)
@@ -142,6 +146,15 @@ structure RegistryOwnership (input : parse.Input) : Prop where
     (alloc.sync.Arc.deref entry).rows.get .Declarations slot = .ok (some key) →
     ∃ (ordinal row : U32), moduleMapGet input.views.modules moduleIndex = .ok (some ordinal) ∧
       storage.packed.OwnerMap.lookup_entry input.views.owners key = .ok (some (ordinal, row)) ∧ row.val = slot.val
+
+theorem RegistryOwnership.entry_name_of_index {input : parse.Input} (own : RegistryOwnership input)
+    {moduleIndex : U32} {entry : alloc.sync.Arc parse.artifact.Installed} {spelling : Str}
+    (hReg : moduleMapGet input.views.artifacts moduleIndex = .ok (some entry))
+    (hIdx : parse.views.Input.native_module_index input spelling = .ok (some moduleIndex)) :
+    alloc.sync.Arc.as_ref (alloc.sync.Arc.deref entry).name = spelling := by
+  have h1 := own.nativeIndexForward _ _ (own.nameAt moduleIndex entry hReg)
+  have h2 := own.nativeIndexForward _ _ hIdx
+  exact Option.some.inj (Result.ok_injective (h1.symm.trans h2))
 
 
 private noncomputable abbrev nativeIndexGet (input : parse.Input) (text : Str) : Result (Option U32) :=
@@ -193,13 +206,19 @@ theorem RegistryOwnership.name_native_module {before after : parse.Input} {modul
           obtain ⟨_, rfl⟩ := Prod.mk.inj (Result.ok_injective call)
           exact prior
         | false =>
-          obtain ⟨usedIndex, _, call⟩ := bind_eq_ok call
+          obtain ⟨usedIndex, usedModIdx, call⟩ := bind_eq_ok call
           cases usedIndex with
           | true =>
             obtain ⟨_, _, call⟩ := bind_eq_ok call
             obtain ⟨_, rfl⟩ := Prod.mk.inj (Result.ok_injective call)
             exact prior
           | false =>
+            have vacantMod : moduleMapGet before.views.native_modules module = .ok none := by
+              unfold storage.Map.contains_key at usedModIdx
+              obtain ⟨old, found, result⟩ := bind_eq_ok usedModIdx
+              cases old with
+              | none => exact found
+              | some _ => cases Result.ok_injective result
             obtain ⟨usedName, usedText, call⟩ := bind_eq_ok call
             cases usedName with
             | true =>
@@ -229,13 +248,13 @@ theorem RegistryOwnership.name_native_module {before after : parse.Input} {modul
                 exact map_get_insert _ _ _ _ _ _ (core.clone.CloneArc Str) lawfulEq_arcStr
                   (B := core.borrow.BorrowArc Str) (f := alloc.sync.Arc.as_ref) (fun _ => rfl)
                   lawfulEq_str wroteName q
-              refine ⟨?_, ?_, prior.ordinalInj, prior.owner⟩
+              have modulesAt (i : U32) : moduleMapGet modules i =
+                  if i = module then .ok (some stored) else moduleMapGet before.views.native_modules i :=
+                map_get_insert _ _ _ _ _ _ core.clone.CloneU32 lawfulEq_u32
+                  (B := core.borrow.Borrow.Blanket U32) (f := id) (fun _ => rfl) lawfulEq_u32 wroteModule i
+              refine ⟨?_, ?_, ?_, prior.ordinalInj, prior.owner⟩
               · intro i q found
                 rw [native_name_get] at found
-                have modulesAt : moduleMapGet modules i =
-                    if i = module then .ok (some stored) else moduleMapGet before.views.native_modules i :=
-                  map_get_insert _ _ _ _ _ _ core.clone.CloneU32 lawfulEq_u32
-                    (B := core.borrow.Borrow.Blanket U32) (f := id) (fun _ => rfl) lawfulEq_u32 wroteModule i
                 change Aeneas.Std.bind (moduleMapGet modules i) _ = .ok (some q) at found
                 rw [modulesAt] at found
                 rw [native_index_get, indexAt]
@@ -253,6 +272,27 @@ theorem RegistryOwnership.name_native_module {before after : parse.Input} {modul
                     rw [same, vacant] at old
                     cases Result.ok_injective old
                   simpa only [different, ↓reduceIte] using old
+              · intro q i found
+                rw [native_index_get, indexAt] at found
+                rw [native_name_get]
+                change Aeneas.Std.bind (moduleMapGet modules i) _ = .ok (some q)
+                rw [modulesAt]
+                by_cases sameText : q = text
+                · subst q
+                  simp only [eq_self, ↓reduceIte] at found
+                  have sameMod := Option.some.inj (Result.ok_injective found)
+                  subst sameMod
+                  simp only [eq_self, ↓reduceIte, bind_ok, Option.map_some, spelling]
+                · rw [ite_eq_right sameText] at found
+                  have old := prior.nativeIndexForward q i (by rwa [native_index_get])
+                  rw [native_name_get] at old
+                  have different : i ≠ module := by
+                    intro same
+                    subst i
+                    change Aeneas.Std.bind (moduleMapGet before.views.native_modules module) _ = _ at old
+                    rw [vacantMod, bind_ok] at old
+                    cases Result.ok_injective old
+                  simpa only [ite_eq_right different] using old
               · intro i entry known
                 have old := prior.nameAt i entry known
                 rw [native_index_get] at old ⊢
@@ -429,10 +469,13 @@ theorem RegistryOwnership.after_import {LaterOp : Type → Type} {b : BuildIdent
     have read := l.bind.publish.ownName
     unfold alloc.sync.ArcStr.Insts.CoreConvertFromShared0Str.from at read
     exact congrArg alloc.sync.Arc.as_ref (Result.ok_injective read).symm
-  refine ⟨⟨?_, ?_, newOrdinals.2, ?_⟩, newOrdinals, newOrder, newIdentity, newLength⟩
+  refine ⟨⟨?_, ?_, ?_, newOrdinals.2, ?_⟩, newOrdinals, newOrder, newIdentity, newLength⟩
   · intro i text registered
     rw [nativeIndex]
     exact prior.nativeInverse i text ((nativeName i).symm ▸ registered)
+  · intro text i registered
+    rw [nativeName]
+    exact prior.nativeIndexForward text i ((nativeIndex text).symm ▸ registered)
   · intro i entry found
     rw [nativeIndex]
     by_cases same : i = l.module.index
@@ -485,10 +528,13 @@ theorem RegistryOwnership.after_writer {H : Type} {inst : parse.artifact.Section
     unfold alloc.sync.ArcStr.Insts.CoreConvertFromShared0Str.from at read
     exact congrArg alloc.sync.Arc.as_ref (Result.ok_injective read).symm
   have registry := call.registry_lookup arc mapErr mapErrOk mark
-  refine ⟨?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · intro i text registered
     rw [nativeIndex]
     exact prior.nativeInverse i text ((nativeName i).symm ▸ registered)
+  · intro text i registered
+    rw [nativeName]
+    exact prior.nativeIndexForward text i ((nativeIndex text).symm ▸ registered)
   · intro i entry found
     rw [nativeIndex]
     by_cases same : i = arg.index
@@ -541,11 +587,17 @@ theorem RegistryHistoryAt.transport {before after : parse.Input} {earliest event
   obtain ⟨o, oAt, earlier⟩ := prior.placed index entry slot key present selected
   exact ⟨o, oAt, earlier.trans_le elapsed⟩
 
-theorem RegistryOwnership.of_frame {before after : parse.Input} (prior : RegistryOwnership before)
-    (frame : OwnerRegistryFrame before.views after.views)
-    (registry : ∀ index, moduleMapGet after.views.artifacts index = moduleMapGet before.views.artifacts index) :
+private theorem RegistryOwnership.of_registry_reads {before after : parse.Input} (prior : RegistryOwnership before)
+    (names : after.views.native_modules = before.views.native_modules)
+    (indices : after.views.native_indices = before.views.native_indices)
+    (modules : ∀ i, moduleMapGet after.views.modules i = moduleMapGet before.views.modules i)
+    (registry : ∀ i, moduleMapGet after.views.artifacts i = moduleMapGet before.views.artifacts i)
+    (owners : ∀ i entry (slot : Usize) key,
+      moduleMapGet before.views.artifacts i = .ok (some entry) →
+      (alloc.sync.Arc.deref entry).rows.get .Declarations slot = .ok (some key) →
+      storage.packed.OwnerMap.lookup_entry after.views.owners key =
+        storage.packed.OwnerMap.lookup_entry before.views.owners key) :
     RegistryOwnership after := by
-  obtain ⟨_, _, names, indices, modules, owners⟩ := frame
   have nativeName (i : U32) : parse.views.Input.native_module_name after i = parse.views.Input.native_module_name before i := by
     rw [native_name_get, native_name_get, names]
   have nativeIndex (text : Str) : parse.views.Input.native_module_index after text =
@@ -553,11 +605,15 @@ theorem RegistryOwnership.of_frame {before after : parse.Input} (prior : Registr
     rw [native_index_get, native_index_get]
     unfold nativeIndexGet
     rw [indices]
-  refine ⟨?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · intro i text registered
     rw [nativeName] at registered
     rw [nativeIndex]
     exact prior.nativeInverse i text registered
+  · intro text i registered
+    rw [nativeIndex] at registered
+    rw [nativeName]
+    exact prior.nativeIndexForward text i registered
   · intro i entry registered
     rw [registry] at registered
     rw [nativeIndex]
@@ -568,7 +624,44 @@ theorem RegistryOwnership.of_frame {before after : parse.Input} (prior : Registr
   · intro i entry slot key registered selected
     rw [registry] at registered
     obtain ⟨o, row, hModule, hOwner, hRow⟩ := prior.owner i entry slot key registered selected
-    exact ⟨o, row, (modules i).trans hModule, (owners key).trans hOwner, hRow⟩
+    exact ⟨o, row, (modules i).trans hModule, (owners i entry slot key registered selected).trans hOwner, hRow⟩
+
+theorem RegistryOwnership.of_frame {before after : parse.Input} (prior : RegistryOwnership before)
+    (frame : OwnerRegistryFrame before.views after.views)
+    (registry : ∀ index, moduleMapGet after.views.artifacts index = moduleMapGet before.views.artifacts index) :
+    RegistryOwnership after :=
+  prior.of_registry_reads frame.2.2.1 frame.2.2.2.1 frame.2.2.2.2.1 registry
+    (fun _ _ _ key _ _ => frame.2.2.2.2.2 key)
+
+/-- Native registration changes the owners of the appended keys. The
+registry retains its owners when its installed sections do not read those keys. -/
+theorem RegistryOwnership.after_native_registration {before after : parse.Input}
+    (prior : RegistryOwnership before) {keys : List U32} {registered : parse.views.ModuleViews}
+    (trace : OwnerRegistrations keys before.views registered)
+    (output : after.views = { registered with installed_blocks := after.views.installed_blocks })
+    {ordinal : U32} {identity : alloc.sync.Arc Str} (active : before.views.current = some ordinal)
+    (native : storage.Base.Insts.CoreOpsIndexIndexUsizeT.index before.views.identities
+      (UScalar.cast .Usize ordinal) = .ok (some identity))
+    (distinct : keys.Nodup)
+    (fresh : ∀ i entry (slot : Usize) key,
+      moduleMapGet before.views.artifacts i = .ok (some entry) →
+      (alloc.sync.Arc.deref entry).rows.get .Declarations slot = .ok (some key) → key ∉ keys) :
+    RegistryOwnership after := by
+  obtain ⟨_, _, _, _, _, owners⟩ := trace.native_rows distinct active native
+  have views := trace.viewFields.1
+  have ids := trace.moduleIdentity
+  refine prior.of_registry_reads ?_ ?_ ?_ ?_ ?_
+  · rw [output]; exact congrArg (fun f => f.2.2.1) ids
+  · rw [output]; exact congrArg (fun f => f.2.2.2) ids
+  · intro i
+    rw [output]
+    exact congrArg (fun f => moduleMapGet f.2.1 i) ids
+  · intro i
+    rw [output]
+    exact congrArg (fun f => moduleMapGet f.2.2.1 i) views
+  · intro i entry slot key found selected
+    rw [output]
+    exact owners key (fresh i entry slot key found selected)
 
 private theorem default_module_lookup {V : Type} {m : storage.Map U32 V}
     (made : storage.Map.Insts.CoreDefaultDefault.default U32 V = .ok m) (key : U32) :
@@ -600,7 +693,7 @@ private theorem fresh_artifact_facts {input : parse.Input}
   obtain ⟨closures, closureAt, views⟩ := bind_eq_ok views
   obtain ⟨_, _, views⟩ := bind_eq_ok views
   obtain ⟨native, nativeAt, views⟩ := bind_eq_ok views
-  obtain ⟨_, _, views⟩ := bind_eq_ok views
+  obtain ⟨nativeIdx, nativeIdxAt, views⟩ := bind_eq_ok views
   obtain ⟨artifacts, artifactsAt, views⟩ := bind_eq_ok views
   obtain ⟨identities, identitiesAt, views⟩ := bind_eq_ok views
   obtain ⟨_, _, views⟩ := bind_eq_ok views
@@ -619,6 +712,21 @@ private theorem fresh_artifact_facts {input : parse.Input}
     change Aeneas.Std.bind (moduleMapGet native i) _ = _
     rw [default_module_lookup nativeAt i, bind_ok]
     rfl
+  have noNativeIdx (q : Str) : parse.views.Input.native_module_index input q = .ok none := by
+    rw [native_index_get]
+    unfold nativeIndexGet
+    rw [viewsAt]
+    unfold storage.Map.Insts.CoreDefaultDefault.default at nativeIdxAt
+    obtain ⟨localMap, localAt, nativeIdxAt⟩ := bind_eq_ok nativeIdxAt
+    obtain ⟨_, _, nativeIdxAt⟩ := bind_eq_ok nativeIdxAt
+    cases Result.ok_injective nativeIdxAt
+    unfold std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default at localAt
+    obtain ⟨_, _, localAt⟩ := bind_eq_ok localAt
+    cases Result.ok_injective localAt
+    unfold storage.Map.get
+    rw [hashmap_get _ _ _ (B := core.borrow.BorrowArc Str) (f := alloc.sync.Arc.as_ref)
+      (fun _ => rfl) _ lawfulEq_str]
+    simp [KernelModel.FiniteMap.empty, core.option.Option.is_none]
   have noModules (i : U32) : moduleMapGet input.views.modules i = .ok none := by
     rw [viewsAt]
     exact default_module_lookup modulesAt i
@@ -643,7 +751,7 @@ private theorem fresh_artifact_facts {input : parse.Input}
     rw [viewsAt]
     exact (Result.ok_injective currentAt).symm
   refine ⟨⟨?_, ?_, by simp [noMask], by simp [PendingBlockGroups, noPending]⟩,
-    ⟨?_, ?_, ?_, ?_⟩, closureOrder, ?_, inactive, noMask, noPending, ?_, ?_, ?_, ?_, ?_⟩
+    ⟨?_, ?_, ?_, ?_, ?_⟩, closureOrder, ?_, inactive, noMask, noPending, ?_, ?_, ?_, ?_, ?_⟩
   · intro i entry selected
     rw [noArtifacts i] at selected
     cases Result.ok_injective selected
@@ -652,6 +760,9 @@ private theorem fresh_artifact_facts {input : parse.Input}
     cases (env_get_rows table key row).mp found
   · intro i text registered
     rw [noNative i] at registered
+    cases Result.ok_injective registered
+  · intro text i registered
+    rw [noNativeIdx text] at registered
     cases Result.ok_injective registered
   · intro i entry selected
     rw [noArtifacts i] at selected
@@ -719,8 +830,9 @@ theorem input_new_root_artifact_facts
   cases Result.ok_injective call
   obtain ⟨ready, registry, ordered, history, inactive, mask, pending, zero, ordinals, identityWF, identityLength, universes⟩ := input_new_artifact_facts created
   refine ⟨⟨ready.registry, ready.quotients, ready.savedDefinitions, ready.groups⟩,
-    ⟨?_, ?_, registry.ordinalInj, registry.owner⟩, ordered, ?_, inactive, mask, pending, zero, ordinals, identityWF, identityLength, universes⟩
+    ⟨?_, ?_, ?_, registry.ordinalInj, registry.owner⟩, ordered, ?_, inactive, mask, pending, zero, ordinals, identityWF, identityLength, universes⟩
   · exact registry.nativeInverse
+  · exact registry.nativeIndexForward
   · exact registry.nameAt
   · intro event
     obtain ⟨h⟩ := history event
@@ -748,45 +860,29 @@ theorem input_new_root_writer_ready (arc : ArcGetMutLaw)
     input_new_writer_ready arc created
   exact ⟨⟨rows, names, ⟨registry, quotients, definitions, groups⟩, store, levels, inst⟩, partialRows⟩
 
-/-- The returned registry extends retained occurrences with the directory
-keys at this event. Previously installed sections retain their occurrences. -/
-theorem RegistryHistoryAt.after_import {LaterOp : Type → Type} {b : BuildIdentity}
-    {I : ArtifactInterpretation b} {p : EndPrefix LaterOp} {a : Acq p} {epoch : Nat}
-    (l : ReceiverLocalAt I a epoch) (h : RegistryHistoryAt l.before a.event.val)
-    (arc : ArcGetMutLaw)
-    (mapErrOk : ∀ r t t', core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure r t =
-      Result.ok (.Ok (), t') → r = .Ok ())
-    (unmasked : l.before.views.partial_definitions.val = [])
-    (live : ∀ {k o}, h.byKey k = some o → l.prior k ≠ none) :
-    ∃ next : RegistryHistoryAt l.after (a.event.val + 1),
-      ∀ key, next.byKey key = match l.bind.rows.declarations.val.idxOf? key with
-        | some i => some ⟨epoch, a.event.val, i⟩
+/-- At one event, assign the fresh physical keys their indices in the actual
+row vector. Previously recorded keys retain their placements. -/
+theorem RegistryHistoryAt.add_rows {before after : parse.Input} {event epoch : Nat}
+    (h : RegistryHistoryAt before event) (keys : List U32)
+    (fresh : ∀ key ∈ keys, h.byKey key = none)
+    (registry : ∀ i entry (slot : Usize) key,
+      moduleMapGet after.views.artifacts i = .ok (some entry) →
+      (alloc.sync.Arc.deref entry).rows.get .Declarations slot = .ok (some key) →
+      moduleMapGet before.views.artifacts i = .ok (some entry) ∨ key ∈ keys) :
+    ∃ next : RegistryHistoryAt after (event + 1),
+      ∀ key, next.byKey key = match keys.idxOf? key with
+        | some i => some ⟨epoch, event, i⟩
         | none => h.byKey key := by
-  let keys := l.bind.rows.declarations.val
-  let introduced := fun (i : Nat) => Placement.mk epoch a.event.val i
+  let introduced := fun (i : Nat) => Placement.mk epoch event i
   let byKey := fun key => match keys.idxOf? key with
     | some i => some (introduced i)
     | none => h.byKey key
-  have fresh : ∀ key ∈ keys, h.byKey key = none := by
-    intro key included
-    cases checked : h.byKey key with
-    | none => rfl
-    | some o => exact (live checked (l.bind.local_keys_fresh arc mapErrOk l.preRows unmasked key included)).elim
   have indexRead {key i} (selected : keys.idxOf? key = some i) : keys[i]? = some key := by
     obtain ⟨bound, named, _⟩ := List.idxOf?_eq_some_iff.mp selected
     rw [List.getElem?_eq_getElem bound, named]
-  have atIndex {key i} (selected : keys[i]? = some key) : keys.idxOf? key = some i := by
-    obtain ⟨bound, named⟩ := List.getElem?_eq_some_iff.mp selected
-    refine List.idxOf?_eq_some_iff.mpr ⟨bound, named, ?_⟩
-    intro j lt equal
-    have same := l.bind.replay.payload_prefix_fresh.2.eq_of_getElem_eq (Nat.lt_trans lt bound) bound
-      (equal.trans named.symm)
-    omega
   have oldRead {key o} (read : h.byKey key = some o) : byKey key = some o := by
     have absent : key ∉ keys := fun found => by rw [fresh key found] at read; cases read
     simpa only [byKey, List.idxOf?_eq_none_iff.mpr absent] using read
-  have newRead {key i} (read : keys[i]? = some key) : byKey key = some (introduced i) := by
-    simp only [byKey, atIndex read]
   have which {key o} (read : byKey key = some o) :
       h.byKey key = some o ∨ ∃ i, keys[i]? = some key ∧ o = introduced i := by
     cases selected : keys.idxOf? key with
@@ -814,17 +910,61 @@ theorem RegistryHistoryAt.after_import {LaterOp : Type → Type} {b : BuildIdent
     · exact (h.earlier old).trans (Nat.lt_succ_self _)
     · exact Nat.lt_succ_self _
   · intro i entry slot key found selected
+    rcases registry i entry slot key found selected with retained | added
+    · obtain ⟨o, earlier, time⟩ := h.placed i entry slot key retained selected
+      exact ⟨o, oldRead earlier, time.trans (Nat.lt_succ_self _)⟩
+    · cases atIndex : keys.idxOf? key with
+      | none => exact ((List.idxOf?_eq_none_iff.mp atIndex) added).elim
+      | some i => exact ⟨introduced i, by simp only [byKey, atIndex], Nat.lt_succ_self _⟩
+
+/-- The declarations in the appended writing block enter history at the
+declaration event. All previously published entries remain in the registry. -/
+theorem RegistryHistoryAt.after_native_registration {before after : parse.Input} {event epoch : Nat}
+    (prior : RegistryHistoryAt before event) {installed : alloc.vec.Vec U32}
+    {registered : parse.views.ModuleViews}
+    (trace : OwnerRegistrations installed.val before.views registered)
+    (output : after.views = { registered with installed_blocks := after.views.installed_blocks })
+    (fresh : ∀ key ∈ installed.val, prior.byKey key = none) :
+    ∃ next : RegistryHistoryAt after (event + 1),
+      ∀ key, next.byKey key = match installed.val.idxOf? key with
+        | some i => some ⟨epoch, event, i⟩
+        | none => prior.byKey key := by
+  apply prior.add_rows installed.val fresh
+  intro i entry slot key found _
+  have registry : after.views.artifacts = before.views.artifacts := by
+    rw [output]
+    exact congrArg (fun fields => fields.2.2.1) trace.viewFields.1
+  rw [registry] at found
+  exact .inl found
+
+/-- The returned registry extends retained occurrences with the directory
+keys at this event. Previously installed sections retain their occurrences. -/
+theorem RegistryHistoryAt.after_import {LaterOp : Type → Type} {b : BuildIdentity}
+    {I : ArtifactInterpretation b} {p : EndPrefix LaterOp} {a : Acq p} {epoch : Nat}
+    (l : ReceiverLocalAt I a epoch) (h : RegistryHistoryAt l.before a.event.val)
+    (arc : ArcGetMutLaw)
+    (mapErrOk : ∀ r t t', core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure r t =
+      Result.ok (.Ok (), t') → r = .Ok ())
+    (unmasked : l.before.views.partial_definitions.val = [])
+    (live : ∀ {k o}, h.byKey k = some o → l.prior k ≠ none) :
+    ∃ next : RegistryHistoryAt l.after (a.event.val + 1),
+      ∀ key, next.byKey key = match l.bind.rows.declarations.val.idxOf? key with
+        | some i => some ⟨epoch, a.event.val, i⟩
+        | none => h.byKey key := by
+  apply h.add_rows l.bind.rows.declarations.val
+  · intro key included
+    cases checked : h.byKey key with
+    | none => rfl
+    | some o => exact (live checked (l.bind.local_keys_fresh arc mapErrOk l.preRows unmasked key included)).elim
+  · intro i entry slot key found selected
     by_cases sameIndex : i = l.module.index
     · subst i
-      obtain ⟨published, registry, packed⟩ := l.registry
+      obtain ⟨_, registry, packed⟩ := l.registry
       have same := Option.some.inj (Result.ok_injective (registry.symm.trans found))
       subst entry
-      obtain ⟨displays, nb, lb, tb, _, _, _, _, _, _, _, _, declarations, _, _⟩ := packed
-      have row := Result.ok_injective ((declarations slot).symm.trans selected)
-      exact ⟨introduced slot.val, newRead row, Nat.lt_succ_self _⟩
-    · obtain ⟨o, earlier, time⟩ := h.placed i entry slot key
-        ((l.priorRegistry i sameIndex).symm.trans found) selected
-      exact ⟨o, oldRead earlier, time.trans (Nat.lt_succ_self _)⟩
+      obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, declarations, _, _⟩ := packed
+      exact .inr (List.mem_of_getElem? (Result.ok_injective ((declarations slot).symm.trans selected)))
+    · exact .inl ((l.priorRegistry i sameIndex).symm.trans found)
 
 /-- A writer publication preserves the original occurrences of the declarations
 in its section, including when a later acquisition places them elsewhere. -/

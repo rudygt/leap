@@ -314,7 +314,8 @@ private theorem DirectoryRowFrame.append {before middle after : parse.Input} {le
 abbrev DirectoryReserveFrame (before after : parse.Input) (rows result : parse.artifact.arena.Rows)
     (keys : List U32) : Prop :=
   DirectoryRowFrame before after keys ∧ after.t = before.t ∧
-    result.levels = rows.levels ∧ result.level_parameters = rows.level_parameters
+    result.levels = rows.levels ∧ result.level_parameters = rows.level_parameters ∧
+    result.names = rows.names ∧ result.terms = rows.terms
 
 private theorem DirectoryReserveFrame.append {before middle after : parse.Input}
     {rows next result : parse.artifact.arena.Rows} {left right : List U32}
@@ -322,7 +323,8 @@ private theorem DirectoryReserveFrame.append {before middle after : parse.Input}
     (rest : DirectoryReserveFrame middle after next result right) :
     DirectoryReserveFrame before after rows result (left ++ right) :=
   ⟨first.1.append rest.1, rest.2.1.trans first.2.1,
-    rest.2.2.1.trans first.2.2.1, rest.2.2.2.trans first.2.2.2⟩
+    rest.2.2.1.trans first.2.2.1, rest.2.2.2.1.trans first.2.2.2.1,
+    rest.2.2.2.2.1.trans first.2.2.2.2.1, rest.2.2.2.2.2.trans first.2.2.2.2.2⟩
 
 private theorem directory_key_absent {input : env.Environment} {key : U32}
     {map : storage.Map U32 (alloc.sync.Arc env.Decl)}
@@ -564,10 +566,10 @@ private theorem directory_members_read (imported : Slice parse.artifact.Installe
             refine DirectoryReserveFrame.append (left := [head.key]) ?_ frame
             first
             | have kept := str_name_decl_frame generatedNameAt
-              refine ⟨⟨.str generatedNameAt (.suffix keyAt), ?_⟩, rfl, rfl, rfl⟩
+              refine ⟨⟨.str generatedNameAt (.suffix keyAt), ?_⟩, rfl, rfl, rfl, rfl, rfl⟩
               simpa only [List.mem_singleton, forall_eq, head, pushedValue, kept.1] using vacant
             | obtain ⟨named, terms⟩ := view_declaration_name_frame replayNameAt
-              refine ⟨⟨named, ?_⟩, terms, rfl, rfl⟩
+              refine ⟨⟨named, ?_⟩, terms, rfl, rfl, rfl, rfl⟩
               simpa only [List.mem_singleton, forall_eq, head, pushedValue, named.1.1] using vacant
     · rename_i done
       cases Result.ok_injective call

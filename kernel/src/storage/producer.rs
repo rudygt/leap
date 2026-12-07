@@ -1,8 +1,20 @@
-//! Whole-map enumeration for trusted snapshot production.
+//! Whole-map enumeration and immutable image prefix access for trusted snapshot production.
 use super::{Base, Map, StableHash};
+use crate::flat::Image;
 use std::hash::Hash;
+use std::sync::Arc;
 
 impl<T> Base<T> {
+    /// If this base's prefix `0..prefix_len` is backed directly by a flat image, return that image and `prefix_len`.
+    pub(crate) fn image_prefix(&self) -> Option<(&Arc<Image>, usize)> {
+        if !self.values.is_empty() {
+            return None;
+        }
+        let flat = self.flat.as_ref()?;
+        let pages = flat.pages.as_ref()?;
+        Some((pages.image(), flat.prefix_len))
+    }
+
     /// Read entry `i` without populating packed page caches.
     pub(crate) fn with_uncached<R>(&self, i: usize, f: impl FnOnce(&T) -> R) -> R {
         if let Some(value) = self.values.get(i) {
@@ -18,6 +30,11 @@ impl<T> Base<T> {
 }
 
 impl<T> crate::arena::Arena<T> {
+    /// If this arena's prefix `0..prefix_len` is backed directly by a flat image, return that image and `prefix_len`.
+    pub(crate) fn image_prefix(&self) -> Option<(&Arc<Image>, usize)> {
+        self.base().image_prefix()
+    }
+
     /// Read entry `i` without populating packed page caches in the frozen base.
     pub(crate) fn with_uncached<R>(&self, i: usize, f: impl FnOnce(&T) -> R) -> R {
         if i < self.base_len() {
@@ -29,8 +46,28 @@ impl<T> crate::arena::Arena<T> {
 }
 
 impl<K: Hash + Eq + StableHash, V> Map<K, V> {
+    /// If this map's base entries are backed directly by a flat image, return that image and entry count.
+    pub(crate) fn image_prefix(&self) -> Option<(&Arc<Image>, usize)> {
+        let flat = self.flat.as_ref()?;
+        flat.entries.image_prefix()
+    }
+
+    /// Whether `key` is shadowed by a local insertion or marked removed relative to the flat base.
+    pub(crate) fn is_overridden_or_removed(&self, key: &K) -> bool {
+        self.local.contains_key(key) || self.removed.contains(key)
+    }
+
+    /// Sorted local overlay keys (those inserted or updated since the flat base).
+    pub(crate) fn sorted_local_entries(&self) -> Vec<(&K, &V)>
+    where
+        K: Ord,
+    {
+        let mut entries: Vec<(&K, &V)> = self.local.iter().collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        entries
+    }
     /// Enumerating the whole map is a producer operation, not a loading step.
-    pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         let mut entries = Vec::with_capacity(self.len());
         if let Some(flat) = &self.flat {
             let mut i = 0;

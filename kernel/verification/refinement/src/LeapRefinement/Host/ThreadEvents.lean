@@ -33,12 +33,16 @@ noncomputable def selectedPool (h : WorkerHeap p) (lane : ResourceId p .lane) (p
   let idle ← h.read ⟨.pool, pool, .pool⟩
   return (pool, idle)
 
+noncomputable def requireFlag (h : WorkerHeap p) : Flag p → Option Unit
+  | .never => some ()
+  | .allocated id => (h.read ⟨.flag, id, .externalFlag⟩).map (fun _ => ())
+
 noncomputable def scopePush (h : WorkerHeap p) (lane : ResourceId p .lane)
-    (heartbeats : U64) (depth : U32) (flag : ResourceId p .flag) :
+    (heartbeats : U64) (depth : U32) (flag : Flag p) :
     Option (ResourceId p .scope × WorkerHeap p) := do
   let loc := (⟨.lane, lane, .threadLocal⟩ : CellKey p (workerCells p))
   let tls ← h.read loc
-  let _ ← h.read ⟨.flag, flag, .externalFlag⟩
+  let _ ← requireFlag h flag
   let (guardId, allocated) := h.allocate .scope .restoreLimits ⟨lane, tls.limits⟩
   let updated ← allocated.replace loc { tls with limits := .withLimits heartbeats depth flag, guards := guardId :: tls.guards }
   return (guardId, updated)

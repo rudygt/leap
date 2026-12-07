@@ -26,17 +26,29 @@ elab_rules : term
     forallTelescope (← inferType src) fun args _ => do
       mkForallFVars args (← mkAppOptM ``Implementation #[some sig, none, some call, some (mkAppN src args)])
 
+/-- The typed program at every instantiation of the source function. -/
+elab "body_impl% " "for " src:term:max : term => do
+  let src ← Term.elabTerm src none
+  forallTelescope (← inferType src) fun args _ => do
+    mkForallFVars args (← mkAppM `Leap.Host.Occurrence.BodyImplementation #[mkAppN src args])
+
+private def implementationType (type : Expr) : Option Name := do
+  let head ← type.getAppFn.constName?
+  if head == ``Implementation || head.toString == "Leap.Host.Occurrence.BodyImplementation" then some head
+  else none
+
 private partial def deriveBody (rules : Array (Name × Expr)) (goal : MVarId) : TacticM Unit :=
   goal.withContext do
     let ty ← whnf (← instantiateMVars (← goal.getType))
     if ty.isForall then
       let (_, sub) ← goal.intro1P
       return ← deriveBody rules sub
-    unless ty.isAppOf ``Implementation do throwError "expected a host implementation, got {ty}"
+    let some implementation := implementationType ty
+      | throwError "expected a host implementation, got {ty}"
     let body := ty.appArg!.headBeta
     let marked (x : Expr) := (x.find? fun e => e.isConst && rules.any (fun r => e.isConstOf r.1)).isSome
     if !marked body then
-      let [] ← goal.apply (← mkConstWithFreshMVarLevels ``Implementation.lift)
+      let [] ← goal.apply (← mkConstWithFreshMVarLevels (Name.str implementation "lift"))
         | throwError "failed to lift {body}"
       return
     let head := body.getAppFn
@@ -49,7 +61,7 @@ private partial def deriveBody (rules : Array (Name × Expr)) (goal : MVarId) : 
           pure ()) then return
       throwError "no host implementation for the arguments at {body}"
     if head.isConstOf ``Bind.bind || head.isConstOf ``Aeneas.Std.bind then
-      let subs ← goal.apply (← mkConstWithFreshMVarLevels ``Implementation.bind)
+      let subs ← goal.apply (← mkConstWithFreshMVarLevels (Name.str implementation "bind"))
       for sub in subs do deriveBody rules sub
       return
     if head.isConstOf ``Aeneas.Std.uncurry then
@@ -90,7 +102,7 @@ elab_rules : tactic
       return (← realizeGlobalConstNoOverloadWithInfo entry.1, ← elabTerm entry.2 none)
     let goal ← getMainGoal
     let target ← whnf (← instantiateMVars (← goal.getType))
-    unless target.isAppOf ``Implementation do throwError "expected host implementation, got {target}"
+    unless (implementationType target).isSome do throwError "expected host implementation, got {target}"
     let body := target.appArg!
     for rule in rules do
       unless (body.find? (·.isConstOf rule.1)).isSome do

@@ -31,21 +31,13 @@ local macro "reject_publication " h:ident : tactic => `(tactic|
     | simp only [lift, bind_ok, Aeneas.Std.bind_assoc] at $h:ident
     | split at $h:ident))
 
-private theorem register_keeps_view_fields {views after : parse.views.ModuleViews}
-    {key display : U32} {environment : env.Environment}
-    (call : views.register key display environment = ok after) :
-    moduleViewFields after = moduleViewFields views := by
-  unfold parse.views.ModuleViews.register at call
-  unwind call
-  all_goals cases Result.ok_injective call; rfl
-
 theorem register_artifact_keeps_view_fields {before after : parse.Input} {key display : U32}
     (call : parse.views.Input.register_artifact_declaration before key display = ok after) :
     moduleViewFields after.views = moduleViewFields before.views := by
   unfold parse.views.Input.register_artifact_declaration at call
   obtain ⟨_, registered, call⟩ := bind_eq_ok call
   cases Result.ok_injective call
-  exact register_keeps_view_fields registered
+  exact (register_view_fields registered).1
 
 private theorem replayed_quotient_publication_frame {input after : parse.Input} {row : env.Decl} {display : U32}
     (call : quotient.check_replayed input row display = ok (.Ok (), after)) :

@@ -14,19 +14,19 @@ open Layered.Session Layered.Terms
 
 namespace Layered.Check.ModuleCodec
 
-private def keyIndex : KeyView U32 → KeyView Nat
+def keyIndex : KeyView U32 → KeyView Nat
   | .root => .root
   | .str p s => .str p.val s
   | .num p n => .num p.val n
 
-private def levelIndex : LevelView U32 → LevelView Nat
+def levelIndex : LevelView U32 → LevelView Nat
   | .zero => .zero
   | .param n => .param n.val
   | .succ u => .succ u.val
   | .max u v => .max u.val v.val
   | .imax u v => .imax u.val v.val
 
-private def kindIndex : KindView U32 → KindView Nat
+def kindIndex : KindView U32 → KindView Nat
   | .axiomRow => .axiomRow
   | .definition v h => .definition v.val h
   | .opaqueRow => .opaqueRow
@@ -37,7 +37,7 @@ private def kindIndex : KindView U32 → KindView Nat
     .recursor np ni nm nn (rules.map fun r => ⟨r.ctor.val, r.nfields, r.rhs.val⟩) flag parent.val
   | .quotient tag => .quotient tag
 
-private def identityIndex : IdentityView U32 → IdentityView Nat
+def identityIndex : IdentityView U32 → IdentityView Nat
   | .body v theoremTag => .body v.val theoremTag
   | .theoremHash hash => .theoremHash hash
   | .former np ni cs all nested rec refl unsafeFlag =>
@@ -233,6 +233,8 @@ structure ReceiverLocalAt {LaterOp : Type → Type} {b : BuildIdentity}
   registered : List.Forall₂ (fun d members => members.map (·.name) = d.placed.map (·.key)) layout declarations
   reads : PayloadBlocksRead bind.replay.imported.deref bind.replay.needs.deref bind.rows bind.replay.directory
     0#usize 0#usize bind.replay.afterTerms bind.replay.termsTail declarations bind.replayed bind.replay.finalTail
+  payloadFields : List.Forall₂ (PayloadFieldsRead bind.rows bind.replay.imported.deref)
+    records.payload declarations.flatten
   blocks : List (ReplayBlock Nat)
   localBlocks : blocks = replayBlocks (artifactCells bind.replayed) sectionId epoch a.event.val 0 (layout.zip declarations)
   blockSizes : blocks.map (fun b => b.rows.length) = records.directory.map (fun b => b.members.length)
@@ -326,6 +328,29 @@ private theorem PayloadBlocksRead.member_call {imports needs rows directory inde
       exact ⟨_, _, cursor, tail, _, index, call⟩
     · exact ih later
 
+/-- Each decoded payload record at flattened index `i` matches the installed
+declaration at that same index field by field, and resolves to that same row in
+the returned receiver map. -/
+theorem ReceiverLocalAt.payload_at {LaterOp : Type → Type} {b : BuildIdentity}
+    {I : ArtifactInterpretation b} {p : EndPrefix LaterOp} {a : Acq p} {epoch : Nat}
+    (localAt : ReceiverLocalAt I a epoch) {i : Nat} {record : PayloadRec}
+    (selected : localAt.records.payload[i]? = some record) :
+    ∃ native : env.Decl,
+      localAt.declarations.flatten[i]? = some native ∧
+      PayloadFieldsRead localAt.bind.rows localAt.bind.replay.imported.deref record native ∧
+      lookupDeclInMap localAt.after.env.decls native.name = Result.ok (some native) := by
+  have hLen := localAt.payloadFields.length_eq
+  obtain ⟨hLt, hRec⟩ := List.getElem?_eq_some_iff.mp selected
+  have hDeclLt : i < localAt.declarations.flatten.length := hLen ▸ hLt
+  refine ⟨localAt.declarations.flatten[i], List.getElem?_eq_getElem hDeclLt, ?_, ?_⟩
+  · have hAt := List.forall₂_iff_get.mp localAt.payloadFields
+    have hField := hAt.2 i hLt hDeclLt
+    simpa only [List.get_eq_getElem, hRec] using hField
+  · have distinct := localAt.declarationKeys.symm ▸ localAt.bind.replay.payload_prefix_fresh.2
+    have installed := installedByKey_member (prior := localAt.prior) distinct
+      (List.getElem_mem (h := hDeclLt))
+    rw [localAt.delta.map, installed]
+
 /-- Each row in a replay block carries the native declaration accepted by the
 member's own decoder call. -/
 theorem ReceiverLocalAt.member_payload {LaterOp : Type → Type} {b : BuildIdentity}
@@ -378,16 +403,17 @@ theorem receiver_local_at_return {LaterOp : Type → Type} {b : BuildIdentity}
   obtain ⟨sectionId, layout, declarations, sectionAt, parsed, aligned, trace, names, sizes, layoutKeys, _, members⟩ :=
     call.reserved_payload_keys
   obtain ⟨installed, packed, registry⟩ := call.commit_payload_rows arc mapErr mapErrOk table unmasked trace names
-  obtain ⟨records, decoded, _, _, _, _, _, _, _, _, observed, directory, _, _, _, _, readAt⟩ :=
+  obtain ⟨records, decoded, _, _, _, _, _, _, _, _, observed, directory, _, _, _, _, readAt, _⟩ :=
     call.decoded_section
   have equal : observed.map DirectoryBlockRead.record = layout.map DirectoryBlockRead.record :=
     (Prod.mk.inj (Option.some.inj (readAt.symm.trans parsed))).1
   have directory := directory.trans equal
   have alignedPayload := directory_payload_align aligned sizes (names.trans layoutKeys)
+  have payloadFields := call.payload_fields_of_trace decoded trace names
   let blocks := replayBlocks (artifactCells call.replayed) sectionId epoch a.event.val 0 (layout.zip declarations)
   refine ⟨⟨before, after, module, fits, tag, atPre, atPost, argAt, tagAt, call, records,
     by simpa only [abiBytes_roundtrip] using decoded, sectionId, sectionAt, layout, directory, aligned,
-    layoutKeys, ?_, declarations, names, alignedPayload, trace, blocks, rfl, ?_, prior, table,
+    layoutKeys, ?_, declarations, names, alignedPayload, trace, payloadFields, blocks, rfl, ?_, prior, table,
     installed, packed, registry⟩⟩
   · intro address ordinal member found
     obtain ⟨fields, _, display, generated, arity, blockIndex, content, _⟩ := members address ordinal member found

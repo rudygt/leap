@@ -4,16 +4,15 @@
 //! `load` validates and bulk-copies it, leaving all export-index maps and value
 //! stores fresh. Snapshots are trusted local state, not an untrusted input format.
 use crate::{
-    arena::{Arena, Interner},
-    env::{Decl, Environment, Hints, Identity, Kind, NameKey, Rule},
+    env::{Decl, Hints, Identity, Kind, NameKey, Rule},
     flat::{self, Data, Image, *},
     parse::{
         Input,
         artifact::{Digest, decode_bootstrap_registry, encode_bootstrap_registry},
     },
-    scope_backend::{Meta, Storage, TermHints},
-    storage::{Base, Map, StableHash, table},
-    term::{Node, Terms, Univ, Universes, level_record},
+    scope_backend::Meta,
+    storage::{Decoder, StableHash, table},
+    term::{Node, Univ, level_record},
 };
 use num_bigint::BigUint;
 use std::{
@@ -24,8 +23,18 @@ use std::{
     sync::Arc,
 };
 
+#[path = "snapshot/decode.rs"]
+mod decode;
+#[path = "snapshot/encode.rs"]
+mod encode;
 #[path = "snapshot/pages.rs"]
 mod pages;
+#[path = "snapshot/thaw.rs"]
+mod thaw;
+use decode::*;
+use encode::encode;
+use thaw::from_image;
+pub use thaw::{Frozen, freeze, thaw};
 
 /// Bases kept per export: the current kernel's and the most recent other one.
 const KEPT_BASES: usize = 2;
@@ -88,7 +97,7 @@ pub fn create(export: &Path) -> io::Result<PathBuf> {
 
 /// Write a quiescent reader's state as a trusted base. Export indices and all
 /// evaluation/substitution caches are excluded from the format.
-pub fn write(input: &Input, export: &Path) -> io::Result<()> {
+pub(crate) fn write(input: &Input, export: &Path) -> io::Result<()> {
     input.ensure_quiescent()?;
     let source = flat::identity(export)?;
     let destination = path(export);
@@ -143,18 +152,18 @@ impl Drop for Staged<'_> {
 
 /// The bytes of a base file, for [`load_mapped`]: an 8-byte aligned mapping
 /// of the file at [`path`] that does not change while the input lives.
-pub type Backing = flat::Backing;
+pub(crate) type Backing = flat::Backing;
 
-/// Load an existing base with fresh NDJSON indices (only anonymous name and
-/// zero universe are predefined). This never reads or parses the export body.
-/// The base file is copied into the heap; see [`load_mapped`].
-pub fn load(export: &Path, threads: NonZeroUsize) -> io::Result<Input> {
+/// [`load_mapped`] from a heap copy of the base file, for tests.
+#[cfg(test)]
+pub(crate) fn load(export: &Path, threads: NonZeroUsize) -> io::Result<Input> {
     from_export_image(Image::read(&path(export), flat::identity(export)?)?, threads)
 }
 
-/// [`load`] from the caller's mapping of the base file at [`path`]: the term,
-/// level, name and declaration records stay in the mapping and are decoded
-/// when touched. The display-name index shares the same backing.
+/// Load an existing base with fresh NDJSON indices from the caller's mapping of
+/// the base file at [`path`]: the term, level, name and declaration records stay
+/// in the mapping and are decoded when touched. The display-name index shares
+/// the same backing. This never reads or parses the export body.
 pub fn load_mapped(export: &Path, backing: Backing, threads: NonZeroUsize) -> io::Result<Input> {
     from_export_image(Image::load(backing, flat::identity(export)?)?, threads)
 }
@@ -163,7 +172,9 @@ fn from_export_image(image: Arc<Image>, threads: NonZeroUsize) -> io::Result<Inp
     if !image.bootstrap().is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "expected an export base"));
     }
-    from_image(image, threads)
+    let input = from_image(image, threads)?;
+    input.check_quotient_members().map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    Ok(input)
 }
 
 const BOOTSTRAP_SOURCE: (u64, u64) = (0, 0);
@@ -194,6 +205,7 @@ pub fn load_bootstrap_mapped(
     let image = Image::load(backing, BOOTSTRAP_SOURCE)?;
     let mut input = from_image(image.clone(), threads)?;
     decode_bootstrap_registry(&mut input, &image, sections, toolchain)
+        .and_then(|()| input.check_quotient_members())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
     Ok(input)
 }
@@ -210,628 +222,9 @@ pub fn load_bootstrap_mapped_root(
     load_bootstrap_mapped(backing, sections, toolchain, threads).map(Input::into_root)
 }
 
-/// A quiescent input's snapshot projection kept in memory: the declarations, names, terms, levels, module registry
-/// and ownership that [`write_bootstrap`] writes and [`load_bootstrap_mapped`] reads back, without the codec, and no
-/// export indices, value stores or traversal caches. It keeps every native module identity named, as a fork of the
-/// input would, where an image keeps those of its sections. Nothing mutates it; every input [`thaw`] makes reads its tables:
-/// an image's records through one decode cache, the values written since as sealed chunks, and a copy of each map's
-/// entries since the image.
-pub struct Frozen {
-    nodes: Base<Node>,
-    meta: Base<Meta>,
-    hints: Option<Arc<crate::hint_index::HintIndex>>,
-    free_names: crate::verified_cache::Cache,
-    levels: Base<Univ>,
-    level_map: Map<Univ, u32>,
-    names: Base<Arc<str>>,
-    name_keys: Base<NameKey>,
-    name_map: Map<Arc<str>, crate::term::Name>,
-    name_intern: Map<NameKey, crate::term::Name>,
-    decls: Map<crate::term::Name, Arc<Decl>>,
-    views: crate::parse::FrozenViews,
-    count: usize,
-}
-
-/// Freeze `input`, which must be quiescent ([`Input::ensure_quiescent`]) and not an import root's, and which no fork
-/// or checking family may hold: what [`write_bootstrap`] would write of it, kept in memory. A refused input comes back
-/// unchanged.
-pub fn freeze(input: Input) -> Result<Arc<Frozen>, (io::Error, Input)> {
-    freeze_within(input, crate::parse::pages::LIMIT)
-}
-
-/// [`freeze`], giving the base fresh image caches when the shared ones hold more than `budget` decoded bytes.
-fn freeze_within(mut input: Input, budget: usize) -> Result<Arc<Frozen>, (io::Error, Input)> {
-    if let Err(error) = input.ensure_quiescent() {
-        return Err((error, input));
-    }
-    if input.in_module() {
-        return Err((io::Error::other("freezing an input inside a module"), input));
-    }
-    // Every refusal before anything is sealed: a refused input keeps its rewind floor.
-    let t = &input.t;
-    if t.scope.nodes.leased() || t.scope.meta.leased() || t.u.levels.leased() || t.u.map.leased() || input.env.held() {
-        return Err((io::Error::other("freezing an input that a fork or a checking family holds"), input));
-    }
-    let held = || io::Error::other("freezing an input that a fork or a checking family holds");
-    let Some(nodes) = input.t.scope.nodes.seal_shared() else { return Err((held(), input)) };
-    let Some(meta) = input.t.scope.meta.seal_shared() else { return Err((held(), input)) };
-    let Some(levels) = input.t.u.levels.seal_shared() else { return Err((held(), input)) };
-    let Some(level_map) = input.t.u.map.frozen_map() else { return Err((held(), input)) };
-    let Some((names, name_keys, name_map, name_intern, decls)) = input.env.freeze_tables() else {
-        return Err((held(), input));
-    };
-    let views = input.freeze_views();
-    let mut frozen = Frozen {
-        nodes,
-        meta,
-        hints: input.t.scope.hints.packed.clone(),
-        free_names: input.t.scope.free_names.fork(),
-        levels,
-        level_map,
-        names,
-        name_keys,
-        name_map,
-        name_intern,
-        decls,
-        views,
-        count: input.count,
-    };
-    // The input's own handles are gone before the caches are weighed: only other inputs' readers count.
-    drop(input);
-    // Nothing is evicted from a cache other inputs read: past the budget, the new base reads its image through
-    // fresh caches, and the old ones end with the inputs reading them.
-    if frozen.shared_page_bytes() > budget {
-        frozen.renew_pages();
-    }
-    Ok(Arc::new(frozen))
-}
-
-impl Frozen {
-    /// The bytes decoded in this base's image caches that other inputs read through too.
-    fn shared_page_bytes(&self) -> usize {
-        self.nodes.shared_page_bytes()
-            + self.meta.shared_page_bytes()
-            + self.levels.shared_page_bytes()
-            + self.names.shared_page_bytes()
-            + self.name_keys.shared_page_bytes()
-            + self.level_map.shared_page_bytes()
-            + self.name_map.shared_page_bytes()
-            + self.name_intern.shared_page_bytes()
-            + self.decls.shared_page_bytes()
-    }
-    fn renew_pages(&mut self) {
-        self.nodes.renew_pages();
-        self.meta.renew_pages();
-        self.levels.renew_pages();
-        self.names.renew_pages();
-        self.name_keys.renew_pages();
-        self.level_map.renew_pages();
-        self.name_map.renew_pages();
-        self.name_intern.renew_pages();
-        self.decls.renew_pages();
-    }
-}
-
-/// A fresh input over `base`: what [`load_bootstrap_mapped`] gives for the image [`write_bootstrap`] would write of
-/// the frozen input, the same handles and declarations, with `threads` checking threads. Inputs thawed from one base
-/// are independent of each other and of it.
-pub fn thaw(base: &Arc<Frozen>, threads: NonZeroUsize) -> Input {
-    let mut terms = Terms::new();
-    terms.scope = Storage {
-        nodes: Arena::from_base(base.nodes.share()),
-        meta: Arena::from_base(base.meta.share()),
-        hints: TermHints { packed: base.hints.clone(), ..TermHints::default() },
-        free_names: base.free_names.fork(),
-        ..Storage::default()
-    };
-    terms.u = Universes { levels: Arena::from_base(base.levels.share()), map: Interner::from_base(base.level_map.clone()) };
-    let mut input = Input::new(threads);
-    input.t = terms;
-    input.env = Environment::from_loaded(
-        Arena::from_base(base.names.share()),
-        Arena::from_base(base.name_keys.share()),
-        base.name_map.clone(),
-        base.name_intern.clone(),
-        base.decls.clone(),
-    );
-    input.count = base.count;
-    input.thaw_views(&base.views);
-    input
-}
-
-/// An import root's input over `base` ([`thaw`], as [`load_bootstrap_mapped_root`] loads a root's).
-pub fn thaw_root(base: &Arc<Frozen>, threads: NonZeroUsize) -> Input {
-    thaw(base, threads).into_root()
-}
-
-fn from_image(image: Arc<Image>, threads: NonZeroUsize) -> io::Result<Input> {
-    let nodes = Arena::from_base(base(image.clone(), image.records(NODES), decode_node));
-    let meta = Arena::from_base(base(image.clone(), image.records(META), decode_meta));
-    let hints = crate::hint_index::HintIndex::new(image.clone());
-    let levels = Arena::from_base(base(
-        image.clone(),
-        image.records(LEVELS),
-        decode_level,
-    ));
-    let level_map = Map::from_mapped_hash(
-        base(image.clone(), image.records(LEVELS), decode_level_entry),
-        crate::storage::packed::HashSlots::new(&image, LEVEL_TABLE),
-    );
-    let mut terms = Terms::new();
-    terms.scope = Storage {
-        nodes,
-        meta,
-        hints: TermHints::from_packed(hints),
-        ..Storage::default()
-    };
-    for pair in image.u32s(FREE_NAMES).chunks_exact(2) {
-        terms.scope.free_names.insert((pair[0], 0, 0), pair[1]);
-    }
-    terms.u = Universes {
-        levels,
-        map: Interner::from_base(level_map),
-    };
-    let names = Arena::from_base(base(
-        image.clone(),
-        image.records(NAMES),
-        decode_display,
-    ));
-    let name_keys = Arena::from_base(base(image.clone(), image.records(NAMES), decode_name));
-    let name_map = Map::from_mapped_hash(
-        base(image.clone(), image.records(NAMES), decode_display_entry),
-        crate::storage::packed::HashSlots::new(&image, DISPLAY_TABLE),
-    );
-    let name_intern = Map::from_mapped_hash(
-        base(image.clone(), image.records(NAMES), decode_name_entry),
-        crate::storage::packed::HashSlots::new(&image, NAME_TABLE),
-    );
-    let decls = Map::from_dense(
-        base(image.clone(), image.records(DECLS), decode_decl_entry),
-        image.index(DECL_INDEX),
-    );
-    let mut input = Input::new(threads);
-    input.t = terms;
-    input.env = Environment::from_loaded(names, name_keys, name_map, name_intern, decls);
-    input.count = image.count;
-    Ok(input)
-}
-
-fn base<T: pages::Footprint>(image: Arc<Image>, len: usize, decode: fn(&Image, usize) -> T) -> Base<T> {
-    Base::from_packed(len, crate::storage::packed::Pages::new(image, len, decode, pages::decoded_bytes::<T>))
-}
-
-fn record(image: &Image, section: usize, width: usize, i: usize) -> &[u32] {
-    let start = i.checked_mul(width).expect("record offset overflow");
-    &image.u32s(section)[start..start + width]
-}
-fn bytes(image: &Image, lo: u32, hi: u32, len: u32) -> &[u8] {
-    let offset = usize::try_from((lo as u64) | (hi as u64) << 32).expect("byte offset overflow");
-    &image.bytes()[offset
-        ..offset
-            .checked_add(len as usize)
-            .expect("byte range overflow")]
-}
-fn words(image: &Image, offset: u32, len: u32) -> &[u32] {
-    &image.u32s(WORDS)[offset as usize..offset as usize + len as usize]
-}
-fn decode_node(image: &Image, i: usize) -> Node {
-    let r = record(image, NODES, 5, i);
-    let (a, b, c) = (r[1], r[2], r[3]);
-    match r[0] {
-        0 => Node::Bound(a),
-        1 => Node::Free(a),
-        2 => Node::Sort(a),
-        3 => Node::Const(a, crate::term::universe_args(words(image, b, c))),
-        4 => Node::App(a, b),
-        5 => Node::Lam(a, b),
-        6 => Node::Pi(a, b),
-        7 => Node::Let(a, b, c),
-        8 => Node::Proj(a, b, c),
-        9 => Node::Nat(Arc::new(BigUint::from_bytes_le(bytes(image, a, b, c)))),
-        10 => Node::Str(Arc::new(
-            String::from_utf8(bytes(image, a, b, c).to_vec()).expect("base literal UTF-8"),
-        )),
-        _ => panic!("invalid base node tag"),
-    }
-}
-fn decode_meta(image: &Image, i: usize) -> Meta {
-    let m = &image.u64s(META)[i * 3..i * 3 + 3];
-    assert!(m[2] >> 33 == 0, "invalid metadata flags");
-    Meta::new(m[0], m[1], m[2] as u32, m[2] >> 32 != 0)
-}
-fn decode_level(image: &Image, i: usize) -> Univ {
-    let r = record(image, LEVELS, 3, i);
-    match r[0] {
-        0 => Univ::Zero,
-        1 => Univ::Param(r[1]),
-        2 => Univ::Succ(r[1]),
-        3 => Univ::Max(r[1], r[2]),
-        4 => Univ::IMax(r[1], r[2]),
-        _ => panic!("invalid base level tag"),
-    }
-}
-fn decode_level_entry(image: &Image, i: usize) -> (Univ, u32) {
-    (decode_level(image, i), i as u32)
-}
-fn decode_name(image: &Image, i: usize) -> NameKey {
-    let r = record(image, NAMES, 8, i);
-    match r[0] {
-        0 => NameKey::Root,
-        1 => NameKey::Str(
-            r[1],
-            std::str::from_utf8(bytes(image, r[2], r[3], r[4]))
-                .expect("base name UTF-8")
-                .into(),
-        ),
-        2 => NameKey::Num(r[1], BigUint::from_bytes_le(bytes(image, r[2], r[3], r[4]))),
-        _ => panic!("invalid base name tag"),
-    }
-}
-fn decode_name_entry(image: &Image, i: usize) -> (NameKey, u32) {
-    (decode_name(image, i), i as u32)
-}
-fn decode_display(image: &Image, i: usize) -> Arc<str> {
-    let r = record(image, NAMES, 8, i);
-    std::str::from_utf8(bytes(image, r[5], r[6], r[7]))
-        .expect("base display UTF-8")
-        .into()
-}
-fn decode_display_entry(image: &Image, i: usize) -> (Arc<str>, u32) {
-    (decode_display(image, i), i as u32)
-}
-fn decode_decl_entry(image: &Image, i: usize) -> (u32, Arc<Decl>) {
-    let r = record(image, DECLS, 8, i);
-    let p = words(image, r[6], r[7]);
-    let kind = match r[4] {
-        0 => Kind::Axiom,
-        1 => Kind::Definition {
-            value: p[0],
-            hints: match p[1] {
-                0 => Hints::Opaque,
-                1 => Hints::Abbrev,
-                2 => Hints::Regular(p[2]),
-                _ => panic!("invalid base hint tag"),
-            },
-        },
-        2 => Kind::Opaque,
-        3 => Kind::Inductive {
-            params: p[0] as usize,
-            indices: p[1] as usize,
-            recursive: p[2] != 0,
-            reflexive: p[7] != 0,
-            nested: p[8] as usize,
-            ctors: words(image, p[3], p[4]).to_vec(),
-            all: words(image, p[5], p[6]).to_vec(),
-            result: p[9],
-            index: p[10],
-        },
-        4 => Kind::Constructor {
-            induct: p[0],
-            params: p[1] as usize,
-            fields: p[2] as usize,
-        },
-        5 => {
-            let mut rules = Vec::with_capacity(p[7] as usize);
-            for rule in words(
-                image,
-                p[6],
-                p[7].checked_mul(3).expect("rule count overflow"),
-            )
-            .chunks_exact(3)
-            {
-                rules.push(Rule {
-                    ctor: rule[0],
-                    nfields: rule[1] as usize,
-                    rhs: rule[2],
-                });
-            }
-            Kind::Recursor {
-                params: p[0] as usize,
-                indices: p[1] as usize,
-                motives: p[2] as usize,
-                minors: p[3] as usize,
-                k: p[4] != 0,
-                induct: p[5],
-                rules,
-            }
-        }
-        6 => Kind::Quot(
-            String::from_utf8(bytes(image, p[0], p[1], p[2]).to_vec())
-                .expect("base quotient UTF-8"),
-        ),
-        _ => panic!("invalid base declaration tag"),
-    };
-    let prefix = match r[4] { 0 | 2 => 0, 1 | 4 | 6 => 3, 3 => 11, 5 => 8, _ => unreachable!() };
-    let identity = &p[prefix..];
-    let identity = match identity[0] {
-        0 => None,
-        1 | 2 => Some(Arc::new(Identity::Body { value: identity[1], theorem: identity[0] == 2 })),
-        5 => Some(Arc::new(Identity::Theorem {
-            fingerprint: identity[1..5].iter().fold(0u128, |f, &w| f << 32 | w as u128),
-        })),
-        3 => Some(Arc::new(Identity::Inductive {
-            params: identity[1] as usize, indices: identity[2] as usize,
-            nested: identity[3] as usize, recursive: identity[4] != 0, reflexive: identity[5] != 0,
-            ctors: words(image, identity[6], identity[7]).to_vec(),
-            all: words(image, identity[8], identity[9]).to_vec(),
-            unsafe_: identity[10] != 0,
-        })),
-        4 => Some(Arc::new(Identity::Constructor {
-            induct: identity[1], params: identity[2] as usize, fields: identity[3] as usize, unsafe_: identity[4] != 0,
-        })),
-        _ => panic!("invalid declaration identity tag"),
-    };
-    assert!(r[5] & !3 == 0, "invalid declaration flags");
-    (
-        r[0],
-        Arc::new(Decl {
-            name: r[0],
-            params: words(image, r[1], r[2]).to_vec(),
-            ty: r[3],
-            kind,
-            unsafe_: r[5] & 1 != 0,
-            partial: r[5] & 2 != 0,
-            identity,
-        }),
-    )
-}
-
-struct Pools {
-    words: Vec<u32>,
-    bytes: Vec<u8>,
-}
-fn narrow(n: usize) -> u32 {
-    u32::try_from(n).expect("snapshot exceeds u32 representation")
-}
-impl Pools {
-    fn words(&mut self, words: &[u32]) -> (u32, u32) {
-        let start = narrow(self.words.len());
-        self.words.extend_from_slice(words);
-        narrow(self.words.len());
-        (start, narrow(words.len()))
-    }
-    fn bytes(&mut self, bytes: &[u8]) -> [u32; 3] {
-        let offset = self.bytes.len() as u64;
-        self.bytes.extend_from_slice(bytes);
-        [offset as u32, (offset >> 32) as u32, narrow(bytes.len())]
-    }
-}
-/// Write `input` as a base to `w`, from `source`, with `bootstrap` as its replay registry (empty for an export's
-/// base): the one encoder of every base. Each section goes out as its records are made; until their sections come it
-/// holds only the pools, the tables' hashes, the declaration index and the hint index.
-fn encode<W: Write + Seek>(input: &Input, bootstrap: &[u8], source: (u64, u64), w: W) -> io::Result<W> {
-    let mut out = flat::Writer::new(w)?;
-    let mut pool = Pools {
-        words: Vec::new(),
-        bytes: Vec::new(),
-    };
-    // The canonical free-variable node of each variable, so that a loaded
-    // input interns locals onto the same nodes as the input it was saved from.
-    let mut free_names = Vec::new();
-    for i in 0..input.t.nodes.len() {
-        let r = input.t.nodes.with_uncached(i, |node| match node {
-            Node::Bound(a) => [0, *a, 0, 0, 0],
-            Node::Free(a) => {
-                if input.t.scope.free_names.get(&(*a, 0, 0)) == Some(i as u32) {
-                    free_names.extend_from_slice(&[*a, i as u32]);
-                }
-                [1, *a, 0, 0, 0]
-            }
-            Node::Sort(a) => [2, *a, 0, 0, 0],
-            Node::Const(a, us) => {
-                let (off, len) = pool.words(us);
-                [3, *a, off, len, 0]
-            }
-            Node::App(a, b) => [4, *a, *b, 0, 0],
-            Node::Lam(a, b) => [5, *a, *b, 0, 0],
-            Node::Pi(a, b) => [6, *a, *b, 0, 0],
-            Node::Let(a, b, c) => [7, *a, *b, *c, 0],
-            Node::Proj(a, b, c) => [8, *a, *b, *c, 0],
-            Node::Nat(n) => {
-                let [a, b, c] = pool.bytes(&n.to_bytes_le());
-                [9, a, b, c, 0]
-            }
-            Node::Str(s) => {
-                let [a, b, c] = pool.bytes(s.as_bytes());
-                [10, a, b, c, 0]
-            }
-        });
-        out.u32s(NODES, &r)?;
-    }
-    for i in 0..input.t.meta.len() {
-        let m = input.t.meta.with_uncached(i, |m| *m);
-        out.u64s(META, &[
-            m.loose(),
-            m.mask(),
-            m.free as u64 | (m.polymorphic as u64) << 32,
-        ])?;
-    }
-    let mut level_hashes = Vec::new();
-    for i in 0..input.t.u.levels.len() {
-        let level = input.t.u.levels.with_uncached(i, |l| *l);
-        out.u32s(LEVELS, &level_record(level))?;
-        level_hashes.push(level.stable_hash());
-    }
-    let mut name_hashes = Vec::new();
-    let mut display_hashes = Vec::new();
-    for i in 0..input.env.names().len() {
-        let (record, name_hash, display_hash) = input.env.name_keys().with_uncached(i, |key| {
-            input.env.names().with_uncached(i, |display_str| {
-                let (tag, pre, component) = match key {
-                    NameKey::Root => (0, 0, [0, 0, 0]),
-                    NameKey::Str(pre, s) => (1, *pre, pool.bytes(s.as_bytes())),
-                    NameKey::Num(pre, n) => (2, *pre, pool.bytes(&n.to_bytes_le())),
-                };
-                let display = pool.bytes(display_str.as_bytes());
-                (
-                    [
-                        tag,
-                        pre,
-                        component[0],
-                        component[1],
-                        component[2],
-                        display[0],
-                        display[1],
-                        display[2],
-                    ],
-                    key.stable_hash(),
-                    display_str.stable_hash(),
-                )
-            })
-        });
-        out.u32s(NAMES, &record)?;
-        name_hashes.push(name_hash);
-        display_hashes.push(display_hash);
-    }
-    let mut written = 0usize;
-    let mut decl_index = vec![0; input.env.names().len()];
-    input.env.decls().try_for_each_sorted_uncached(|name, d| -> io::Result<()> {
-        let (ps, nps) = pool.words(&d.params);
-        let (kind, mut payload) = match &d.kind {
-            Kind::Axiom => (0, vec![]),
-            Kind::Opaque => (2, vec![]),
-            Kind::Definition { value, hints } => {
-                let (tag, height) = match hints {
-                    Hints::Opaque => (0, 0),
-                    Hints::Abbrev => (1, 0),
-                    Hints::Regular(h) => (2, *h),
-                };
-                (1, vec![*value, tag, height])
-            }
-            Kind::Inductive {
-                params,
-                indices,
-                ctors,
-                recursive,
-                reflexive,
-                nested,
-                all,
-                result,
-                index,
-            } => {
-                let (cs, ncs) = pool.words(ctors);
-                let (all, nall) = pool.words(all);
-                (
-                    3,
-                    vec![
-                        narrow(*params),
-                        narrow(*indices),
-                        *recursive as u32,
-                        cs,
-                        ncs,
-                        all,
-                        nall,
-                        *reflexive as u32,
-                        narrow(*nested),
-                        *result,
-                        *index,
-                    ],
-                )
-            }
-            Kind::Constructor {
-                induct,
-                params,
-                fields,
-            } => (4, vec![*induct, narrow(*params), narrow(*fields)]),
-            Kind::Recursor {
-                params,
-                indices,
-                motives,
-                minors,
-                rules,
-                k,
-                induct,
-            } => {
-                let offset = narrow(pool.words.len());
-                for rule in rules {
-                    pool.words
-                        .extend_from_slice(&[rule.ctor, narrow(rule.nfields), rule.rhs]);
-                }
-                (
-                    5,
-                    vec![
-                        narrow(*params),
-                        narrow(*indices),
-                        narrow(*motives),
-                        narrow(*minors),
-                        *k as u32,
-                        *induct,
-                        offset,
-                        narrow(rules.len()),
-                    ],
-                )
-            }
-            Kind::Quot(s) => (6, pool.bytes(s.as_bytes()).to_vec()),
-        };
-        match d.identity.as_deref() {
-            None => payload.push(0),
-            Some(Identity::Body { value, theorem }) => payload.extend_from_slice(&[if *theorem { 2 } else { 1 }, *value]),
-            Some(Identity::Theorem { fingerprint }) => payload.extend_from_slice(&[
-                5, (fingerprint >> 96) as u32, (fingerprint >> 64) as u32, (fingerprint >> 32) as u32, *fingerprint as u32,
-            ]),
-            Some(Identity::Inductive { params, indices, ctors, all, nested, recursive, reflexive, unsafe_ }) => {
-                let (cs, ncs) = pool.words(ctors);
-                let (all, nall) = pool.words(all);
-                payload.extend_from_slice(&[3, narrow(*params), narrow(*indices), narrow(*nested),
-                    *recursive as u32, *reflexive as u32, cs, ncs, all, nall, *unsafe_ as u32]);
-            },
-            Some(Identity::Constructor { induct, params, fields, unsafe_ }) =>
-                payload.extend_from_slice(&[4, *induct, narrow(*params), narrow(*fields), *unsafe_ as u32]),
-        }
-        let (payload, n) = pool.words(&payload);
-        written += 1;
-        decl_index[*name as usize] = narrow(written);
-        out.u32s(DECLS, &[
-            *name,
-            ps,
-            nps,
-            d.ty,
-            kind,
-            d.unsafe_ as u32 | (d.partial as u32) << 1,
-            payload,
-            n,
-        ])
-    })?;
-    out.u32s(WORDS, &pool.words)?;
-    out.put(BYTES, &pool.bytes)?;
-    drop(pool);
-    // Every hinted node, the base's and the input's own, under its key in the image written here.
-    {
-        let (node_count, name_count) = (narrow(input.t.nodes.len()), narrow(input.env.names().len()));
-        let mut ids: Vec<u32> = input.t.hints.packed.as_ref().map_or_else(Vec::new, |packed| packed.ids().collect());
-        for (_, &head) in input.t.hints.heads.entries() {
-            let mut next = Some(head);
-            while let Some(id) = next {
-                ids.push(id);
-                next = input.t.hints.previous.get(&id).copied();
-            }
-        }
-        let entries = ids.into_iter().map(|id| {
-            input.t.nodes.with_uncached(id as usize, |node| {
-                let key = crate::hint_index::key(node, node_count, name_count).expect("a hinted node of the image");
-                (key, crate::verified_node_eq::fingerprint(node), id)
-            })
-        }).collect();
-        let (hint_directory, hints) = crate::hint_index::build(entries, crate::hint_index::keys(node_count, name_count));
-        out.u32s(HINTS, &hints)?;
-        out.u32s(HINT_TABLE, &hint_directory)?;
-    }
-    out.u64s(LEVEL_TABLE, &table(&level_hashes))?;
-    drop(level_hashes);
-    out.u64s(NAME_TABLE, &table(&name_hashes))?;
-    drop(name_hashes);
-    out.u64s(DISPLAY_TABLE, &table(&display_hashes))?;
-    drop(display_hashes);
-    out.u32s(DECL_INDEX, &decl_index)?;
-    drop(decl_index);
-    out.u32s(FREE_NAMES, &free_names)?;
-    drop(free_names);
-    out.put(BOOTSTRAP, bootstrap)?;
-    out.finish(input.count, source)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::thaw::freeze_within;
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     #[test]
@@ -848,7 +241,7 @@ mod tests {
     #[test]
     fn freezing_refuses_a_root_and_an_open_transaction_and_hands_the_input_back() {
         let frozen = freeze(image_backed()).unwrap_or_else(|(e, _)| panic!("{e}"));
-        let (_, root) = freeze(thaw_root(&frozen, NonZeroUsize::MIN)).map(|_| ()).unwrap_err();
+        let (_, root) = freeze(thaw(&frozen, NonZeroUsize::MIN).into_root()).map(|_| ()).unwrap_err();
         assert!(root.is_root());
         let mut open = thaw(&frozen, NonZeroUsize::MIN);
         let nodes = open.t.nodes.len();
@@ -970,7 +363,7 @@ mod tests {
     fn the_fixture_image_has_its_golden_digest() {
         let mut bytes = encode(&fixture(), b"registry", (3, 4), io::Cursor::new(Vec::new())).unwrap().into_inner();
         bytes[40..48].fill(0);
-        assert_eq!(blake3::hash(&bytes).to_hex().as_str(), "ab17aa8775d90f3079bbe0daf1e3ca034591e9e579aa68fc9e4a2f7d2b3ca704");
+        assert_eq!(blake3::hash(&bytes).to_hex().as_str(), "ef02df41ea055aa9d006247c23d8b236459e2af29a76be26413d0a5af083c8b4");
     }
 
     /// An input loaded from an image encodes to the image's own bytes.
@@ -1014,7 +407,7 @@ mod tests {
         let out_of_order = std::panic::catch_unwind(|| {
             let mut w = flat::Writer::new(io::Cursor::new(Vec::new())).unwrap();
             w.u32s(LEVELS, &[0; 3]).unwrap();
-            let _ = w.u32s(NODES, &[0; 5]);
+            let _ = w.u32s(NODES, &[0; 3]);
         });
         assert!(out_of_order.is_err());
     }
@@ -1112,6 +505,18 @@ mod tests {
         let len = loaded.t.nodes.len();
         assert_eq!(loaded.t.free_variable(5), Some(free));
         assert_eq!(loaded.t.nodes.len(), len);
+    }
+
+    #[test]
+    fn loading_restores_every_free_variable_pair() {
+        let f = Fixture::new();
+        let mut original = fixture();
+        let free: Vec<_> = [5, 7, 9].into_iter().map(|v| (v, original.t.free_variable(v).unwrap())).collect();
+        write(&original, &f.0).unwrap();
+        let loaded = load(&f.0, NonZeroUsize::MIN).unwrap();
+        for (v, node) in free {
+            assert_eq!(loaded.t.free_names.get(&(v, 0, 0)), Some(node));
+        }
     }
 
     #[test]
@@ -1384,5 +789,219 @@ mod tests {
         assert_eq!(loaded.env.names().base().decoded_pages(), 0);
         assert_eq!(loaded.env.name_keys().base().decoded_pages(), 0);
         assert_eq!(crate::storage::PageCache::pages(loaded.env.decls()).unwrap().decoded_pages(), 0);
+    }
+
+    #[test]
+    fn prefix_byte_copy_matches_full_encode_and_handles_escapes_and_mutations() {
+        use crate::verified_node_eq::fingerprint;
+
+        let extend = |input: &mut Input| {
+            let p = input.env.name("ext_prefix");
+            let s_name = input.env.str_name(p, "sub");
+            let _n_name = input.env.num_name(p, BigUint::from(1u32) << 100);
+            let l_new = input.t.level(Univ::Param(s_name));
+            let l_max = input.t.max(l_new, 1);
+
+            let sort = input.t.node(Node::Sort(l_max));
+            let c_empty = input.t.constant(s_name, &[]);
+            let c_args = input.t.constant(s_name, &[0, l_new, l_max]);
+            let b0 = input.t.node(Node::Bound(0));
+            let b29 = input.t.node(Node::Bound(29));
+            let b70 = input.t.node(Node::Bound(70));
+            let app = input.t.app(c_args, b29);
+            let _app_hi = input.t.app(c_empty, b70);
+            let _lam = input.t.node(Node::Lam(sort, app));
+            let _pi = input.t.node(Node::Pi(sort, b0));
+            let _let0 = input.t.node(Node::Let(sort, c_empty, 0));
+            let _let1 = input.t.node(Node::Let(sort, c_empty, app));
+            let _proj0 = input.t.node(Node::Proj(s_name, 0, 0));
+            let _proj1 = input.t.node(Node::Proj(s_name, 2, app));
+            let _nat0 = input.t.node(Node::Nat(Arc::new(BigUint::from(0u32))));
+            let _nat_big = input.t.node(Node::Nat(Arc::new(BigUint::from(1u32) << 200)));
+            let _str0 = input.t.node(Node::Str(Arc::new(String::new())));
+            let _str1 = input.t.node(Node::Str(Arc::new("dense-utf8-λ".into())));
+            let _free = input.t.free_variable(42).unwrap();
+
+            // Add a node whose low 32-bit fingerprint collides with base Node::Sort(0).
+            let colliding = Node::Bound(
+                (fingerprint(&Node::Sort(0)) as u32).wrapping_sub(fingerprint(&Node::Bound(0)) as u32),
+            );
+            input.t.node(colliding);
+
+            // Add a Recursor declaration with rules (exercises pool.words_pos() with non-zero base).
+            let rec_name = input.env.name("ext_recursor");
+            input
+                .env
+                .insert(Decl {
+                    name: rec_name,
+                    params: vec![p, s_name],
+                    ty: sort,
+                    kind: Kind::Recursor {
+                        params: 1,
+                        indices: 0,
+                        motives: 1,
+                        minors: 1,
+                        rules: vec![Rule { ctor: s_name, nfields: 2, rhs: c_empty }],
+                        k: false,
+                        induct: p,
+                    },
+                    unsafe_: false,
+                    partial: true,
+                    identity: Some(Arc::new(Identity::Body { value: c_args, theorem: true })),
+                })
+                .unwrap();
+            input.count += 1;
+            input.t.freeze();
+        };
+
+        let mut full = fixture();
+        let img1 = encoded(&full);
+        let mut incremental = from_image(img1, NonZeroUsize::MIN).unwrap();
+
+        extend(&mut full);
+        extend(&mut incremental);
+
+        let decoded_before = (
+            incremental.t.nodes.base().decoded_pages(),
+            incremental.t.meta.base().decoded_pages(),
+            incremental.t.u.levels.base().decoded_pages(),
+            incremental.env.names().base().decoded_pages(),
+            incremental.env.name_keys().base().decoded_pages(),
+            crate::storage::PageCache::pages(incremental.env.decls()).unwrap().decoded_pages(),
+        );
+        let full_bytes = encode(&full, b"reg", (7, 8), io::Cursor::new(Vec::new())).unwrap().into_inner();
+        let inc_bytes = encode(&incremental, b"reg", (7, 8), io::Cursor::new(Vec::new())).unwrap().into_inner();
+
+        // Prefix byte-copy did not populate any additional decoded page cache on `incremental`.
+        let decoded_after = (
+            incremental.t.nodes.base().decoded_pages(),
+            incremental.t.meta.base().decoded_pages(),
+            incremental.t.u.levels.base().decoded_pages(),
+            incremental.env.names().base().decoded_pages(),
+            incremental.env.name_keys().base().decoded_pages(),
+            crate::storage::PageCache::pages(incremental.env.decls()).unwrap().decoded_pages(),
+        );
+        assert_eq!(decoded_after, decoded_before);
+
+        let full_img = Image::load(flat::owned(&full_bytes), (7, 8)).unwrap();
+        let inc_img = Image::load(flat::owned(&inc_bytes), (7, 8)).unwrap();
+        for sec in [META, META_ESC, LEVELS, HINTS, HINT_TABLE, LEVEL_TABLE, NAME_TABLE, DISPLAY_TABLE, DECL_INDEX, FREE_NAMES] {
+            assert_eq!(inc_img.section_bytes(sec), full_img.section_bytes(sec), "section {sec} mismatch");
+        }
+
+        let mut from_full = from_image(full_img, NonZeroUsize::MIN).unwrap();
+        let mut from_inc = from_image(inc_img, NonZeroUsize::MIN).unwrap();
+        assert_eq!(from_inc.count, from_full.count);
+        assert_eq!(from_inc.t.nodes.len(), from_full.t.nodes.len());
+        assert_eq!(from_full.t.nodes.len(), full.t.nodes.len());
+        for i in 0..from_full.t.nodes.len() {
+            assert_eq!(from_full.t.nodes[i], full.t.nodes[i], "full truth node {i}");
+            assert_eq!(from_full.t.meta[i], full.t.meta[i], "full truth meta {i}");
+            assert_eq!(from_inc.t.nodes[i], from_full.t.nodes[i], "node {i}");
+            assert_eq!(from_inc.t.meta[i], from_full.t.meta[i], "meta {i}");
+        }
+        for i in 0..from_full.t.u.levels.len() {
+            assert_eq!(from_inc.t.u.levels[i], from_full.t.u.levels[i], "level {i}");
+        }
+        for i in 0..from_full.env.names().len() {
+            assert_eq!(from_inc.env.names()[i], from_full.env.names()[i], "display {i}");
+            assert_eq!(from_inc.env.name_keys()[i], from_full.env.name_keys()[i], "name key {i}");
+        }
+        for (name, d) in from_full.env.decls().iter() {
+            assert_eq!(format!("{d:?}"), format!("{:?}", from_inc.env.decls()[name]), "decl {name}");
+        }
+        assert_eq!(from_inc.t.free_variable(42), from_full.t.free_variable(42));
+
+        // Shadow and remove base decls on an image-backed input and verify re-encoding reflects both.
+        let decl0 = from_inc.env.name_map()["decl0"];
+        let decl1 = from_inc.env.name_map()["decl1"];
+        assert!(from_inc.env.decls_mut().remove(&decl0));
+        let mut replacement = (*from_inc.env.decls()[&decl1]).clone();
+        replacement.partial = !replacement.partial;
+        from_inc.env.decls_mut().insert(decl1, Arc::new(replacement.clone()));
+        let mutated = from_image(encoded(&from_inc), NonZeroUsize::MIN).unwrap();
+        assert!(mutated.env.decls().get(&decl0).is_none());
+        assert_eq!(mutated.env.decls()[&decl1].partial, replacement.partial);
+    }
+
+    #[test]
+    fn malformed_dense_node_and_meta_escapes_are_rejected() {
+        let mut image = Arc::try_unwrap(encoded(&fixture())).ok().expect("fresh image");
+        let mut bad_nodes = image.u32s(NODES).to_vec();
+        bad_nodes[0] = 7 | NODE_ESC_BIT;
+        bad_nodes[1] = u32::MAX;
+        bad_nodes[2] = 0;
+        image.sections[NODES - 1] = Data::U32(Arc::new(bad_nodes));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode_node(&image, 0))).is_err());
+
+        let mut bad_pad = image.u32s(NODES).to_vec();
+        bad_pad[0] = 7 | NODE_ESC_BIT;
+        bad_pad[1] = 0;
+        bad_pad[2] = 1;
+        image.sections[NODES - 1] = Data::U32(Arc::new(bad_pad));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode_node(&image, 0))).is_err());
+
+        let mut bad_meta = image.u32s(META).to_vec();
+        bad_meta[0] = META_ESC_BIT | (u32::MAX & !META_ESC_BIT);
+        image.sections[META - 1] = Data::U32(Arc::new(bad_meta));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode_meta(&image, 0))).is_err());
+    }
+
+    #[test]
+    fn image_load_rejects_inconsistent_escape_counts_and_rewind_encodes_cleanly() {
+        // Negative Image::load count check: corrupt NODES_ESC count above NODES count.
+        let mut bytes = encode(&fixture(), b"reg", (1, 2), io::Cursor::new(Vec::new())).unwrap().into_inner();
+        // Header layout: 8B magic + 4B version + 32B hash + 6*8B metadata = 92B, then 17 * 32B section entries.
+        // Section 2 (NODES_ESC) entry starts at 92 + 32 = 124; its `n` field is at offset +16 = 140.
+        let bad_n = (u32::MAX as u64).to_le_bytes();
+        bytes[140..148].copy_from_slice(&bad_n);
+        assert!(Image::load(flat::owned(&bytes), (1, 2)).is_err());
+
+        // Rewind-then-encode on an image-backed input preserves exact prefix and remaining suffix.
+        let mut inc = image_backed();
+        let base_nodes = inc.t.nodes.len();
+        let kept = inc.t.node(Node::Bound(4242));
+        let cp = inc.t.checkpoint();
+        let _discarded = inc.t.node(Node::Bound(4243));
+        inc.t.rewind(cp);
+        inc.t.freeze();
+        assert_eq!(inc.t.nodes.len(), base_nodes + 1);
+        let roundtripped = from_image(encoded(&inc), NonZeroUsize::MIN).unwrap();
+        assert_eq!(roundtripped.t.nodes.len(), base_nodes + 1);
+        assert_eq!(roundtripped.t.nodes[kept as usize], inc.t.nodes[kept as usize]);
+        assert_eq!(roundtripped.t.meta[kept as usize], inc.t.meta[kept as usize]);
+    }
+
+    /// A frozen base carries the native verdicts of the operations it declares into every input thawed from it.
+    #[test]
+    fn a_thaw_starts_with_the_bases_native_verdicts() {
+        let mut input = Input::new(NonZeroUsize::MIN);
+        input.read(include_str!("../tests/nat-init-4.35.0.ndjson").as_bytes(), None).unwrap();
+        let frozen = freeze(input).unwrap_or_else(|(e, _)| panic!("{e}"));
+        let thawed = thaw(&frozen, NonZeroUsize::new(2).unwrap());
+        let known = frozen.verdicts.0;
+        assert!([known.nat, known.nat_zero, known.nat_succ, known.bool_true, known.bool_false].iter().all(Option::is_some));
+        let verdicts = thawed.pooled_verdicts(known);
+        assert_eq!(verdicts.len(), 14);
+        assert!(verdicts.values().all(|&v| v));
+        let refrozen = freeze(thawed).unwrap_or_else(|(e, _)| panic!("{e}"));
+        assert_eq!(refrozen.verdicts, frozen.verdicts);
+    }
+
+    /// A base frozen while `Nat.mod` is named but not yet declared records no verdict for it, so an input thawed from
+    /// the base checks it once it is declared.
+    #[test]
+    fn a_freeze_records_no_verdict_for_an_undeclared_spelling() {
+        let text = include_str!("../tests/nat-init-4.35.0.ndjson");
+        let cut = text.find("\n{\"def\":{\"all\":[1010],").unwrap() + 1;
+        let mut input = Input::new(NonZeroUsize::MIN);
+        input.read(text[..cut].as_bytes(), None).unwrap();
+        let modulo = input.env.name_map()["Nat.mod"];
+        assert!(!input.env.contains_decl(modulo));
+        let frozen = freeze(input).unwrap_or_else(|(e, _)| panic!("{e}"));
+        assert!(!frozen.verdicts.1.contains_key(&modulo));
+        assert!(!frozen.verdicts.1.is_empty() && frozen.verdicts.1.values().all(|&v| v));
+        let thawed = thaw(&frozen, NonZeroUsize::MIN);
+        assert!(!thawed.pooled_verdicts(frozen.verdicts.0).contains_key(&modulo));
     }
 }

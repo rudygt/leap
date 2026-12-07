@@ -527,57 +527,28 @@ theorem input_install_views_frame
                           hF3.2.1.trans hCore20.vtf.2.1,
                           hF3.2.2.trans hCore20.vtf.2.2⟩
 
-/-- **Full specification of `parse.Input.install` for safe constant declarations**
-(`Axiom`, `Definition`, `Theorem`/`Opaque` with `d.unsafe_ = false ∧ d.partial = false`):
-checks closedness (`TermClosed`) of `d.ty` and `value`, computes `context` (`live = false`, `KnownOK`,
-`EnvOK`), inserts `d1` into `env` (proving `rows d.name = none`, `NameTablesOK`, and `EnvOK` on
-`Function.update rows d.name (some d1)`), pushes the job onto `jobs`, and splits cleanly between
-deferred/below-batch queueing and auto-submit (`parse.Input.submit`). -/
-theorem input_install_safe_ok
+/-- The successful safe installer opens its package, inserts the exact row
+and adds its job before deciding whether to submit a batch. -/
+theorem input_install_safe_calls
     {inp inp' : parse.Input} {d : env.Decl} {value : Option U32} {thm fp : Bool}
-    {rows : U32 → Option env.Decl}
     (hok : StoreOK inp.t.u.levels inp.t.scope)
-    (hnt : NameTablesOK inp.env)
-    (hE : EnvOK inp.t inp.env inp.context rows)
-    (hlive : inp.context.live = false)
-    (hknOK : KnownOK inp.env inp.context inp.context.known)
-    (hNoLoc : storage.Map.impl.len U32.Insts.CoreHashHash core.cmp.EqU32
-      U32.Insts.Leap_kernelStorageStableHash inp.views.«local» = Result.ok 0#usize)
     (hSafe : d.unsafe_ = false ∧ d.«partial» = false)
     (hKind : d.kind = .Axiom ∨ (∃ v hints, d.kind = .Definition v hints ∧ value = some v) ∨ d.kind = .Opaque)
-    (hNamed : d.name.val < arenaLen inp.env.names)
     (h : parse.Input.install inp d value thm fp = Result.ok (.Ok (), inp')) :
-    rows d.name = none ∧
-    TermClosed inp.t d.ty ∧
-    (∀ v, value = some v → TermClosed inp.t v) ∧
-    ∃ (d1 : env.Decl) (inpMid : parse.Input) (lim : limits.Limits),
-      d1.name = d.name ∧ d1.params = d.params ∧ d1.ty = d.ty ∧ d1.kind = d.kind ∧
-      d1.unsafe_ = false ∧ d1.«partial» = false ∧
-      inpMid.t = inp.t ∧ inpMid.checks = inp.checks ∧
-      inpMid.pending = inp.pending ∧ inpMid.pending_batch = inp.pending_batch ∧
-      inpMid.stores = inp.stores ∧ inpMid.views = inp.views ∧
-      inpMid.transaction = inp.transaction ∧ inpMid.transaction_failed = inp.transaction_failed ∧
-      inpMid.defer_submit = inp.defer_submit ∧
-      inpMid.env.names = inp.env.names ∧ inpMid.env.name_map = inp.env.name_map ∧
-      inpMid.env.name_keys = inp.env.name_keys ∧ inpMid.env.name_intern = inp.env.name_intern ∧
-      NameTablesOK inpMid.env ∧
-      inpMid.context.live = false ∧
-      ((inpMid.context = inp.context ∧ inpMid.generations = inp.generations) ∨
-       (inp.generations.val < inpMid.generations.val ∧ inpMid.context.generation = inpMid.generations ∧
-        (∀ text n, synthetic.resolve inpMid.env inpMid.context text = Result.ok (some n) →
-          nameGet inpMid.env text = Result.ok (some n)) ∧
-        synthetic.resolve inpMid.env inpMid.context nbe.EAGER_REDUCE_NAME = Result.ok inpMid.context.known.eager_reduce ∧
-        synthetic.resolve inpMid.env inpMid.context (toStr "And") = Result.ok inpMid.context.known.and)) ∧
-      KnownOK inpMid.env inpMid.context inpMid.context.known ∧
-      nbe.Known.new inpMid.env inpMid.context = Result.ok inpMid.context.known ∧
-      EnvOK inpMid.t inpMid.env inpMid.context (Function.update rows d.name (some d1)) ∧
-      inpMid.jobs.val = inp.jobs.val ++ [{ decl := d1, value := value, «theorem» := thm, limits := lim, context := inpMid.context }] ∧
-      (inp.context_reset = true → inp.generations.val < inpMid.context.generation.val) ∧
-      ((inp' = { inpMid with count := inp'.count }) ∨
-       (inpMid.defer_submit = false ∧ parse.BATCH.val ≤ inpMid.jobs.val.length ∧
-        ∃ (sb : Usize) (self4 : parse.Input),
-          parse.Input.submit inpMid sb = Result.ok (.Ok (), self4) ∧
-          inp' = { self4 with count := inp'.count })) := by
+    TermClosed inp.t d.ty ∧ (∀ v, value = some v → TermClosed inp.t v) ∧
+    ∃ (self2 : parse.Input) (dg : parse.DepGraph) (ctx3 : synthetic.Context) (self3 : parse.Input)
+      (idOpt : Option (alloc.sync.Arc env.Identity)) (e4 : env.Environment) (lim : limits.Limits)
+      (vJobs : alloc.vec.Vec parse.Job),
+      let d1 : env.Decl := { d with kind := d.kind, identity := idOpt }
+      let inpMid : parse.Input := { self3 with env := e4, jobs := vJobs }
+      InputInstallCoreEq self2 inp ∧
+      parse.views.Input.context { self2 with dep_graph := dg } = Result.ok (ctx3, self3) ∧
+      env.Environment.insert_arc self3.env d1 = Result.ok (.Ok (), e4) ∧
+      alloc.vec.Vec.push self3.jobs ⟨d1, value, thm, lim, ctx3⟩ = Result.ok vJobs ∧
+      (inp' = { inpMid with count := inp'.count } ∨
+        (inpMid.defer_submit = false ∧ parse.BATCH.val ≤ inpMid.jobs.val.length ∧
+          ∃ (sb : Usize) (self4 : parse.Input), parse.Input.submit inpMid sb = Result.ok (.Ok (), self4) ∧
+            inp' = { self4 with count := inp'.count })) := by
   unfold parse.Input.install at h
   obtain ⟨r0, _, h⟩ := bind_eq_ok h
   cases r0 with
@@ -773,108 +744,9 @@ theorem input_install_safe_ok
                   obtain ⟨lim, _, hAfter1⟩ := bind_eq_ok hAfter1
                   obtain ⟨vJobs, hvJobs, hAfter1⟩ := bind_eq_ok hAfter1
                   let d1 : env.Decl := { d with kind := d.kind, identity := idOpt }
-                  have hE2 : EnvOK self2.t self2.env self2.context rows := by
-                    rw [hCore20.1, hCore20.2.1, hCore20.2.2.2.2.1]; exact hE
-                  have hnt2 : NameTablesOK self2.env := by rw [hCore20.2.1]; exact hnt
-                  have hlive2 : self2.context.live = false := by rw [hCore20.2.2.2.2.1]; exact hlive
-                  have hknOK2 : KnownOK self2.env self2.context self2.context.known := by
-                    rw [hCore20.2.1, hCore20.2.2.2.2.1]; exact hknOK
-                  have hNoLoc2 : storage.Map.impl.len U32.Insts.CoreHashHash core.cmp.EqU32
-                      U32.Insts.Leap_kernelStorageStableHash self2.views.«local» = Result.ok 0#usize := by
-                    rw [hCore20.vtf.1]; exact hNoLoc
-                  obtain ⟨ht3, he3, hchk3, hjb3, hpd3, hpb3, hst3, hvw3, htr3, htf3,
-                    hctxEq3, hlive3, hgenStep3, hknOK3, hknNew3, hE3⟩ :=
-                    views_context_ok (self := { self2 with dep_graph := dg }) hnt2 hE2 hlive2 hknOK2 hNoLoc2 hctx3
-                  have hDef3 : self3.defer_submit = self2.defer_submit := by
-                    unfold parse.views.Input.context at hctx3
-                    unwind hctx3
-                    all_goals (cases Result.ok_injective hctx3; rfl)
-                  have hins' : env.Environment.insert self3.env d1 = Result.ok (.Ok (), e4) := by
-                    unfold env.Environment.insert
-                    simp only [lift, alloc.sync.Arc.new, bind_ok]
-                    exact hins
-                  have hNone3 : rows d.name = none := (env_insert_rows hE3.table hins').1
-                  obtain ⟨he4N, he4NM, he4NK, he4NI⟩ := env_insert_arc_tables hins
-                  have hnt4 : NameTablesOK e4 :=
-                    (he3 ▸ hnt2).congr he4N he4NM he4NK he4NI
-                  have hRowD1 : RowOK self3.t self3.env d1 := by
-                    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-                    · rw [ht3, hCore20.1]; exact hTyClosed
-                    · intro val hints hk
-                      rcases hKind with hA | ⟨v, hi, hD, hveq⟩ | hO
-                      · rw [hA] at hk; cases hk
-                      · rw [hD] at hk; cases hk; rw [ht3, hCore20.1]; exact hValClosed val hveq
-                      · rw [hO] at hk; cases hk
-                    · intro _ _ _ _ _ _ _ _ hk
-                      rcases hKind with hA | ⟨_, _, hD, _⟩ | hO
-                      · rw [hA] at hk; cases hk
-                      · rw [hD] at hk; cases hk
-                      · rw [hO] at hk; cases hk
-                    · intro _ _ _ _ _ _ _ _ _ hk
-                      rcases hKind with hA | ⟨_, _, hD, _⟩ | hO
-                      · rw [hA] at hk; cases hk
-                      · rw [hD] at hk; cases hk
-                      · rw [hO] at hk; cases hk
-                    · intro _ _ _ hk
-                      rcases hKind with hA | ⟨_, _, hD, _⟩ | hO
-                      · rw [hA] at hk; cases hk
-                      · rw [hD] at hk; cases hk
-                      · rw [hO] at hk; cases hk
-                    · intro _ _ _; exact ⟨hSafe.1, hSafe.2⟩
-                    · rw [he3, hCore20.2.1]; exact hNamed
-                    · intro q hk
-                      rcases hKind with hA | ⟨_, _, hD, _⟩ | hO
-                      · rw [hA] at hk; cases hk
-                      · rw [hD] at hk; cases hk
-                      · rw [hO] at hk; cases hk
-                  have hE4 : EnvOK self3.t e4 self3.context (Function.update rows d.name (some d1)) :=
-                    hE3.insert hins' hRowD1
-                  have hknOK4 : KnownOK e4 self3.context self3.context.known := by
-                    intro slot text hs
-                    have h0 := hknOK3 slot text hs
-                    unfold synthetic.resolve env.Environment.impl.name_map at h0 ⊢
-                    rw [he4NM]; exact h0
-                  have hknNew4 : nbe.Known.new e4 self3.context = Result.ok self3.context.known := by
-                    unfold nbe.Known.new synthetic.known
-                    simp only [hlive3, Bool.false_eq_true, ↓reduceIte]
                   let inpMid : parse.Input := { self3 with env := e4, jobs := vJobs }
-                  have hvJobsVal : vJobs.val = inp.jobs.val ++
-                      [{ decl := d1, value := value2, «theorem» := thm, limits := lim, context := inpMid.context }] := by
-                    dsimp only [inpMid]
-                    rw [Layered.Nbe.vec_push hvJobs, hjb3, hCore20.2.2.2.2.2.2.2.1, hctxEq3]
-                  refine ⟨hNone3, hTyClosed, hValClosed, d1, inpMid, lim,
-                    rfl, rfl, rfl, rfl, hSafe.1, hSafe.2,
-                    ht3.trans hCore20.1, hchk3.trans hCore20.2.2.1,
-                    hpd3.trans hCore20.2.2.2.2.2.2.2.2.1, hpb3.trans hCore20.2.2.2.2.2.2.2.2.2.1,
-                    hst3.trans hCore20.2.2.2.2.2.2.2.2.2.2.1, hvw3.trans hCore20.vtf.1,
-                    htr3.trans hCore20.vtf.2.1, htf3.trans hCore20.vtf.2.2,
-                    hDef3.trans hCore20.2.2.2.1,
-                    he4N.trans (congrArg env.Environment.names (he3.trans hCore20.2.1)),
-                    he4NM.trans (congrArg env.Environment.name_map (he3.trans hCore20.2.1)),
-                    he4NK.trans (congrArg env.Environment.name_keys (he3.trans hCore20.2.1)),
-                    he4NI.trans (congrArg env.Environment.name_intern (he3.trans hCore20.2.1)),
-                    hnt4, hlive3,
-                    by
-                      dsimp only [inpMid]
-                      rcases hgenStep3 with ⟨hc3, hg3⟩ | ⟨hlt3, hcg3, hres3, heag3, hand3⟩
-                      · exact Or.inl ⟨hc3.trans hCore20.2.2.2.2.1, hg3.trans hCore20.2.2.2.2.2.1⟩
-                      · refine Or.inr ⟨by rw [← hCore20.2.2.2.2.2.1]; exact hlt3, hcg3, fun text n hres => ?_, ?_, ?_⟩
-                        · unfold nameGet
-                          rw [he4NM]
-                          apply hres3 text n
-                          unfold synthetic.resolve env.Environment.impl.name_map at hres ⊢
-                          rw [he4NM] at hres; exact hres
-                        · unfold synthetic.resolve env.Environment.impl.name_map at heag3 ⊢
-                          rw [he4NM]; exact heag3
-                        · unfold synthetic.resolve env.Environment.impl.name_map at hand3 ⊢
-                          rw [he4NM]; exact hand3,
-                    hknOK4, hknNew4, hE4, hvJobsVal, fun hr => ?_, ?_⟩
-                  · have h1 := capture_after_reset (i := { self2 with dep_graph := dg })
-                      (by change self2.context_reset = true; rw [show self2.context_reset = inp.context_reset from congrArg Prod.fst hCore20.2.2.2.2.2.2.1]; exact hr) hctx3
-                    change inp.generations.val < self3.context.generation.val
-                    rw [← hctxEq3, h1]
-                    change inp.generations.val < self2.generations.val + 1
-                    rw [hCore20.2.2.2.2.2.1]; omega
+                  refine ⟨hTyClosed, hValClosed, self2, dg, ctx3, self3, idOpt, e4, lim, vJobs,
+                    hCore20, hctx3, hins, hvJobs, ?_⟩
                   cases hds : self3.defer_submit with
                   | true =>
                     rw [hds] at hAfter1; simp only [↓reduceIte] at hAfter1
@@ -895,9 +767,166 @@ theorem input_install_safe_ok
                           simpa [inpMid, alloc.vec.Vec.len] using hge
                         have hsub' : parse.Input.submit inpMid sb = Result.ok (.Ok (), self4) := by
                           simpa [inpMid, hds] using hsub
-                        exact Or.inr ⟨rfl, hlenGe, sb, self4, hsub', rfl⟩
+                        exact Or.inr ⟨rfl, hlenGe, sb, self4, (by simpa only [inpMid, hds] using hsub'), rfl⟩
                     · obtain ⟨_, rfl⟩ := Prod.mk.inj (Result.ok_injective hAfter1)
                       exact Or.inl rfl
+
+/-- **Full specification of `parse.Input.install` for safe constant declarations**
+(`Axiom`, `Definition`, `Theorem`/`Opaque` with `d.unsafe_ = false ∧ d.partial = false`):
+checks closedness (`TermClosed`) of `d.ty` and `value`, computes `context` (`live = false`, `KnownOK`,
+`EnvOK`), inserts `d1` into `env` (proving `rows d.name = none`, `NameTablesOK`, and `EnvOK` on
+`Function.update rows d.name (some d1)`), pushes the job onto `jobs`, and splits cleanly between
+deferred/below-batch queueing and auto-submit (`parse.Input.submit`). -/
+theorem input_install_safe_ok
+    {inp inp' : parse.Input} {d : env.Decl} {value : Option U32} {thm fp : Bool}
+    {rows : U32 → Option env.Decl}
+    (hok : StoreOK inp.t.u.levels inp.t.scope)
+    (hnt : NameTablesOK inp.env)
+    (hE : EnvOK inp.t inp.env inp.context rows)
+    (hlive : inp.context.live = false)
+    (hknOK : KnownOK inp.env inp.context inp.context.known)
+    (hNoLoc : storage.Map.impl.len U32.Insts.CoreHashHash core.cmp.EqU32
+      U32.Insts.Leap_kernelStorageStableHash inp.views.«local» = Result.ok 0#usize)
+    (hSafe : d.unsafe_ = false ∧ d.«partial» = false)
+    (hKind : d.kind = .Axiom ∨ (∃ v hints, d.kind = .Definition v hints ∧ value = some v) ∨ d.kind = .Opaque)
+    (hNamed : d.name.val < arenaLen inp.env.names)
+    (h : parse.Input.install inp d value thm fp = Result.ok (.Ok (), inp')) :
+    rows d.name = none ∧
+    TermClosed inp.t d.ty ∧
+    (∀ v, value = some v → TermClosed inp.t v) ∧
+    ∃ (d1 : env.Decl) (inpMid : parse.Input) (lim : limits.Limits),
+      d1.name = d.name ∧ d1.params = d.params ∧ d1.ty = d.ty ∧ d1.kind = d.kind ∧
+      d1.unsafe_ = false ∧ d1.«partial» = false ∧
+      inpMid.t = inp.t ∧ inpMid.checks = inp.checks ∧
+      inpMid.pending = inp.pending ∧ inpMid.pending_batch = inp.pending_batch ∧
+      inpMid.stores = inp.stores ∧ inpMid.views = inp.views ∧
+      inpMid.transaction = inp.transaction ∧ inpMid.transaction_failed = inp.transaction_failed ∧
+      inpMid.defer_submit = inp.defer_submit ∧
+      inpMid.env.names = inp.env.names ∧ inpMid.env.name_map = inp.env.name_map ∧
+      inpMid.env.name_keys = inp.env.name_keys ∧ inpMid.env.name_intern = inp.env.name_intern ∧
+      NameTablesOK inpMid.env ∧
+      inpMid.context.live = false ∧
+      ((inpMid.context = inp.context ∧ inpMid.generations = inp.generations) ∨
+       (inp.generations.val < inpMid.generations.val ∧ inpMid.context.generation = inpMid.generations ∧
+        (∀ text n, synthetic.resolve inpMid.env inpMid.context text = Result.ok (some n) →
+          nameGet inpMid.env text = Result.ok (some n)) ∧
+        synthetic.resolve inpMid.env inpMid.context nbe.EAGER_REDUCE_NAME = Result.ok inpMid.context.known.eager_reduce ∧
+        synthetic.resolve inpMid.env inpMid.context (toStr "And") = Result.ok inpMid.context.known.and)) ∧
+      KnownOK inpMid.env inpMid.context inpMid.context.known ∧
+      nbe.Known.new inpMid.env inpMid.context = Result.ok inpMid.context.known ∧
+      EnvOK inpMid.t inpMid.env inpMid.context (Function.update rows d.name (some d1)) ∧
+      inpMid.jobs.val = inp.jobs.val ++ [{ decl := d1, value := value, «theorem» := thm, limits := lim, context := inpMid.context }] ∧
+      (inp.context_reset = true → inp.generations.val < inpMid.context.generation.val) ∧
+      ((inp' = { inpMid with count := inp'.count }) ∨
+       (inpMid.defer_submit = false ∧ parse.BATCH.val ≤ inpMid.jobs.val.length ∧
+        ∃ (sb : Usize) (self4 : parse.Input),
+          parse.Input.submit inpMid sb = Result.ok (.Ok (), self4) ∧
+          inp' = { self4 with count := inp'.count })) := by
+  obtain ⟨hTyClosed, hValClosed, self2, dg, ctx3, self3, idOpt, e4, lim, vJobs,
+    hCore20, hctx3, hins, hvJobs, hFinish⟩ := input_install_safe_calls hok hSafe hKind h
+  let d1 : env.Decl := { d with kind := d.kind, identity := idOpt }
+  have hins' : env.Environment.insert self3.env d1 = Result.ok (.Ok (), e4) := by
+    unfold env.Environment.insert
+    simp only [lift, alloc.sync.Arc.new, bind_ok]
+    exact hins
+  have hE2 : EnvOK self2.t self2.env self2.context rows := by
+    rw [hCore20.1, hCore20.2.1, hCore20.2.2.2.2.1]; exact hE
+  have hnt2 : NameTablesOK self2.env := by rw [hCore20.2.1]; exact hnt
+  have hlive2 : self2.context.live = false := by rw [hCore20.2.2.2.2.1]; exact hlive
+  have hknOK2 : KnownOK self2.env self2.context self2.context.known := by
+    rw [hCore20.2.1, hCore20.2.2.2.2.1]; exact hknOK
+  have hNoLoc2 : storage.Map.impl.len U32.Insts.CoreHashHash core.cmp.EqU32
+      U32.Insts.Leap_kernelStorageStableHash self2.views.«local» = Result.ok 0#usize := by
+    rw [hCore20.vtf.1]; exact hNoLoc
+  obtain ⟨ht3, he3, hchk3, hjb3, hpd3, hpb3, hst3, hvw3, htr3, htf3,
+    hctxEq3, hlive3, hgenStep3, hknOK3, hknNew3, hE3⟩ :=
+    views_context_ok (self := { self2 with dep_graph := dg }) hnt2 hE2 hlive2 hknOK2 hNoLoc2 hctx3
+  have hDef3 : self3.defer_submit = self2.defer_submit := by
+    unfold parse.views.Input.context at hctx3
+    unwind hctx3
+    all_goals (cases Result.ok_injective hctx3; rfl)
+  have hNone3 : rows d.name = none := (env_insert_rows hE3.table hins').1
+  obtain ⟨he4N, he4NM, he4NK, he4NI⟩ := env_insert_arc_tables hins
+  have hnt4 : NameTablesOK e4 :=
+    (he3 ▸ hnt2).congr he4N he4NM he4NK he4NI
+  have hRowD1 : RowOK self3.t self3.env d1 := by
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · rw [ht3, hCore20.1]; exact hTyClosed
+    · intro val hints hk
+      rcases hKind with hA | ⟨v, hi, hD, hveq⟩ | hO
+      · rw [hA] at hk; cases hk
+      · rw [hD] at hk; cases hk; rw [ht3, hCore20.1]; exact hValClosed val hveq
+      · rw [hO] at hk; cases hk
+    · intro _ _ _ _ _ _ _ _ hk
+      rcases hKind with hA | ⟨_, _, hD, _⟩ | hO
+      · rw [hA] at hk; cases hk
+      · rw [hD] at hk; cases hk
+      · rw [hO] at hk; cases hk
+    · intro _ _ _ _ _ _ _ _ _ hk
+      rcases hKind with hA | ⟨_, _, hD, _⟩ | hO
+      · rw [hA] at hk; cases hk
+      · rw [hD] at hk; cases hk
+      · rw [hO] at hk; cases hk
+    · intro _ _ _ hk
+      rcases hKind with hA | ⟨_, _, hD, _⟩ | hO
+      · rw [hA] at hk; cases hk
+      · rw [hD] at hk; cases hk
+      · rw [hO] at hk; cases hk
+    · intro _ _ _; exact ⟨hSafe.1, hSafe.2⟩
+    · rw [he3, hCore20.2.1]; exact hNamed
+    · intro q hk
+      rcases hKind with hA | ⟨_, _, hD, _⟩ | hO
+      · rw [hA] at hk; cases hk
+      · rw [hD] at hk; cases hk
+      · rw [hO] at hk; cases hk
+  have hE4 : EnvOK self3.t e4 self3.context (Function.update rows d.name (some d1)) :=
+    hE3.insert hins' hRowD1
+  have hknOK4 : KnownOK e4 self3.context self3.context.known := by
+    intro slot text hs
+    have h0 := hknOK3 slot text hs
+    unfold synthetic.resolve env.Environment.impl.name_map at h0 ⊢
+    rw [he4NM]; exact h0
+  have hknNew4 : nbe.Known.new e4 self3.context = Result.ok self3.context.known := by
+    unfold nbe.Known.new synthetic.known
+    simp only [hlive3, Bool.false_eq_true, ↓reduceIte]
+  let inpMid : parse.Input := { self3 with env := e4, jobs := vJobs }
+  have hvJobsVal : vJobs.val = inp.jobs.val ++
+      [{ decl := d1, value := value, «theorem» := thm, limits := lim, context := inpMid.context }] := by
+    dsimp only [inpMid]
+    rw [Layered.Nbe.vec_push hvJobs, hjb3, hCore20.2.2.2.2.2.2.2.1, hctxEq3]
+  refine ⟨hNone3, hTyClosed, hValClosed, d1, inpMid, lim,
+    rfl, rfl, rfl, rfl, hSafe.1, hSafe.2,
+    ht3.trans hCore20.1, hchk3.trans hCore20.2.2.1,
+    hpd3.trans hCore20.2.2.2.2.2.2.2.2.1, hpb3.trans hCore20.2.2.2.2.2.2.2.2.2.1,
+    hst3.trans hCore20.2.2.2.2.2.2.2.2.2.2.1, hvw3.trans hCore20.vtf.1,
+    htr3.trans hCore20.vtf.2.1, htf3.trans hCore20.vtf.2.2,
+    hDef3.trans hCore20.2.2.2.1,
+    he4N.trans (congrArg env.Environment.names (he3.trans hCore20.2.1)),
+    he4NM.trans (congrArg env.Environment.name_map (he3.trans hCore20.2.1)),
+    he4NK.trans (congrArg env.Environment.name_keys (he3.trans hCore20.2.1)),
+    he4NI.trans (congrArg env.Environment.name_intern (he3.trans hCore20.2.1)),
+    hnt4, hlive3,
+    by
+      dsimp only [inpMid]
+      rcases hgenStep3 with ⟨hc3, hg3⟩ | ⟨hlt3, hcg3, hres3, heag3, hand3⟩
+      · exact Or.inl ⟨hc3.trans hCore20.2.2.2.2.1, hg3.trans hCore20.2.2.2.2.2.1⟩
+      · refine Or.inr ⟨by rw [← hCore20.2.2.2.2.2.1]; exact hlt3, hcg3, fun text n hres => ?_, ?_, ?_⟩
+        · unfold nameGet
+          rw [he4NM]
+          apply hres3 text n
+          unfold synthetic.resolve env.Environment.impl.name_map at hres ⊢
+          rw [he4NM] at hres; exact hres
+        · unfold synthetic.resolve env.Environment.impl.name_map at heag3 ⊢
+          rw [he4NM]; exact heag3
+        · unfold synthetic.resolve env.Environment.impl.name_map at hand3 ⊢
+          rw [he4NM]; exact hand3,
+    hknOK4, hknNew4, hE4, hvJobsVal, fun hr => ?_, hFinish⟩
+  · have h1 := capture_after_reset (i := { self2 with dep_graph := dg })
+      (by change self2.context_reset = true; rw [show self2.context_reset = inp.context_reset from congrArg Prod.fst hCore20.2.2.2.2.2.2.1]; exact hr) hctx3
+    change inp.generations.val < self3.context.generation.val
+    rw [← hctxEq3, h1]
+    change inp.generations.val < self2.generations.val + 1
+    rw [hCore20.2.2.2.2.2.1]; omega
 
 /-- The dependency tables of two inputs agree. -/
 def DepKeep (a b : parse.Input) : Prop :=
@@ -2265,13 +2294,14 @@ private abbrev DeclareArm (inp inp' : parse.Input) (d : declaration.Declaration)
     declaration.Input.mutual_definition_block inp defs safety = Result.ok (.Ok (), inp')
 
 /-- A successful typed declaration exposes the inner checker return and, when run
-in a module with fresh keys, the exact registration call on that return. -/
-theorem declare_success_calls {inp inp' : parse.Input} {d : declaration.Declaration}
+in a module with fresh keys, the pre-check lookups and registration call. -/
+theorem declare_success_registration {inp inp' : parse.Input} {d : declaration.Declaration}
     (h : declaration.Input.declare inp d = Result.ok (.Ok (), inp')) :
     ∃ checked, inp.transaction_failed = false ∧
       declaration.Input.declare_inner inp d = Result.ok (.Ok (), checked) ∧
       (inp' = checked ∨ ∃ names types, d.names = Result.ok (names, types) ∧
         parse.views.Input.in_module checked = Result.ok true ∧
+        (∀ key ∈ names.val, Leap.EndStatement.lookupDeclInMap inp.env.decls key = Result.ok none) ∧
         parse.views.Input.register_installed checked names.deref types.deref = Result.ok inp') := by
   unfold declaration.Input.declare at h
   obtain ⟨rdy, hrdy, h⟩ := bind_eq_ok h
@@ -2289,8 +2319,37 @@ theorem declare_success_calls {inp inp' : parse.Input} {d : declaration.Declarat
       | true => exact (htf h0).elim
     cases Result.ok_injective hrdy
     obtain ⟨⟨names, types⟩, namesAt, h⟩ := bind_eq_ok h
-    obtain ⟨it, _, h⟩ := bind_eq_ok h
-    obtain ⟨⟨b, _⟩, _, h⟩ := bind_eq_ok h
+    obtain ⟨it, iterator, h⟩ := bind_eq_ok h
+    obtain ⟨⟨b, rest⟩, found, h⟩ := bind_eq_ok h
+    have absent (empty : b = false) : ∀ key ∈ names.val,
+        Leap.EndStatement.lookupDeclInMap inp.env.decls key = Result.ok none := by
+      have restAt := slice_iter_rest iterator
+      unfold core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.any at found
+      rw [empty] at found
+      have all := any_false
+        (pred := declaration.Input.declare.closure.Insts.CoreOpsFunctionFnMutTupleShared0U32Bool)
+        (Q := fun key => Leap.EndStatement.lookupDeclInMap inp.env.decls key = Result.ok none)
+        (p0 := (inp.env : declaration.Input.declare.closure)) slice_pops
+        (fun key value state call => by
+          unfold declaration.Input.declare.closure.Insts.CoreOpsFunctionFnMutTupleShared0U32Bool at call
+          unfold declaration.Input.declare.closure.Insts.CoreOpsFunctionFnMutTupleShared0U32Bool.call_mut
+            env.Environment.impl.decls at call
+          simp only [alloc.sync.Arc.deref, bind_ok] at call
+          obtain ⟨present, tested, call⟩ := bind_eq_ok call
+          obtain ⟨same, rfl⟩ := Prod.mk.inj (Result.ok_injective call)
+          refine ⟨rfl, ?_⟩
+          intro noKey
+          have absent := same.trans noKey
+          unfold storage.Map.contains_key at tested
+          obtain ⟨row, lookup, verdict⟩ := bind_eq_ok tested
+          rw [absent] at verdict
+          cases row with
+          | none => exact lookup
+          | some _ => cases Result.ok_injective verdict)
+        _ _ rest found rfl
+      intro key member
+      apply all
+      simpa only [restAt] using member
     obtain ⟨bRoot, _, h⟩ := bind_eq_ok h
     obtain ⟨s1, hs1, h⟩ := bind_eq_ok h
     cases s1 with
@@ -2394,14 +2453,30 @@ theorem declare_success_calls {inp inp' : parse.Input} {d : declaration.Declarat
         exact (Prod.mk.inj (Result.ok_injective call)).2.symm
       refine ⟨cself1, htfFalse, hdi, ?_⟩
       split at h
-      · obtain ⟨active, activeAt, h⟩ := bind_eq_ok h
+      · rename_i fresh
+        have empty : b = false := by cases b <;> first | rfl | exact (fresh rfl).elim
+        obtain ⟨active, activeAt, h⟩ := bind_eq_ok h
         cases active with
         | false => exact .inl (returned _ h)
         | true =>
           simp only [↓reduceIte] at h
           obtain ⟨registered, registration, h⟩ := bind_eq_ok h
-          exact .inr ⟨names, types, namesAt, activeAt, (returned _ h) ▸ registration⟩
+          exact .inr ⟨names, types, namesAt, activeAt, absent empty, (returned _ h) ▸ registration⟩
       · exact .inl (returned _ h)
+
+/-- A successful typed declaration exposes the inner checker and the
+registration it runs when it installs fresh names in an active module. -/
+theorem declare_success_calls {inp inp' : parse.Input} {d : declaration.Declaration}
+    (call : declaration.Input.declare inp d = Result.ok (.Ok (), inp')) :
+    ∃ checked, inp.transaction_failed = false ∧
+      declaration.Input.declare_inner inp d = Result.ok (.Ok (), checked) ∧
+      (inp' = checked ∨ ∃ names types, d.names = Result.ok (names, types) ∧
+        parse.views.Input.in_module checked = Result.ok true ∧
+        parse.views.Input.register_installed checked names.deref types.deref = Result.ok inp') := by
+  obtain ⟨checked, ready, inner, same | ⟨names, types, keys, active, _, registered⟩⟩ :=
+    declare_success_registration call
+  · exact ⟨checked, ready, inner, .inl same⟩
+  · exact ⟨checked, ready, inner, .inr ⟨names, types, keys, active, registered⟩⟩
 
 /-- The inner declaration checker supplies the selected Rust arm. -/
 theorem declare_inner_arms {inp checked : parse.Input} {d : declaration.Declaration}

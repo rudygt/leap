@@ -49,7 +49,7 @@ theorem written_name_cell_placed {ρ : Reloc}
     exact ⟨.Num receiver value, (intern_name_tables tables interned).2.2.1,
       names _ _ _ _ memoized (selected.trans operand.symm) resolved, same⟩
 
-private def levelView (level : Universe) : LevelView Nat :=
+def levelView (level : Universe) : LevelView Nat :=
   match level with
   | .Zero => .zero
   | .Param parameter => .param parameter.val

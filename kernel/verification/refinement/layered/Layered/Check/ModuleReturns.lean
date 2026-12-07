@@ -223,7 +223,7 @@ theorem WriterBinds.decoded_section {H : Type} {inst : parse.artifact.SectionHas
     ∃ records : SectionRecords, decodeSection (bytesAtReturn product.bytes) = some records ∧
       records.manifest.name = moduleText ∧ records.manifest.tag = provenanceView tag ∧
       SyntaxSourcesAt call.closed call.rows records ∧
-      ManifestDependenciesWritten arg arg.toolchain tag call.imports records.manifest ∧
+      ManifestDependenciesWritten call.closed arg arg.toolchain tag call.imports records.manifest ∧
       DirectoryAddresses records.directory call.addresses.val ∧
       List.Forall₂ (PayloadSourceAt call.closed) call.rows.declarations.val records.payload ∧
       List.Forall₂ (fun members => DirectoryBlockWritten call.closed members.val) call.blocks.val records.directory := by
@@ -554,7 +554,7 @@ structure WriterAt {LaterOp : Type → Type} {b : BuildIdentity}
   decoded : decodeSection w.value.bytes = some records
   manifestName : records.manifest.name = w.value.arg.name
   provenance : records.manifest.tag = w.value.tag
-  dependencies : ManifestDependenciesWritten module module.toolchain (abiProvenance w.value.tag) bind.imports
+  dependencies : ManifestDependenciesWritten bind.closed module module.toolchain (abiProvenance w.value.tag) bind.imports
     records.manifest
   syntaxFields : SyntaxSourcesAt bind.closed bind.rows records
   payload : List.Forall₂ (PayloadSourceAt bind.closed) bind.rows.declarations.val records.payload
@@ -793,25 +793,21 @@ theorem WriterEntryReady.finish {before after : parse.Input}
     fun key row => (env_get_rows afterRows key row).trans (env_get_rows entryRows key row).symm,
     keepsNodes.trans nodes, keepsLevels.trans levels, (arenaExtends_of_cells frame.metaCells).trans metas⟩
 
-/-- The actual flush preserves the writer's physical invariants on successful
-and failed verdicts, including when a module view is active. -/
-theorem WriterEntryReady.flush {before after : parse.Input}
-    {verdict : core.result.Result Unit (error_ast.Error error.Diagnostic)}
-    (ready : WriterEntryReady before) (arc : ArcGetMutLaw) (okFrame : MapErrOkLaw)
-    (errFrame : ∀ (e : error_ast.Error error.Diagnostic) (t : term.Terms),
-      core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure (T0 := Unit) (.Err e) t = (do
-        let (e', t') ← error.ErrorDiagnostic.import e t
-        Result.ok (.Err e', t')))
-    (call : parse.Input.flush before = Result.ok (verdict, after)) :
-    WriterEntryReady after ∧ after.views = before.views ∧
-      (∀ key row, env.Environment.get after.env key = Result.ok (.Ok row) ↔
-        env.Environment.get before.env key = Result.ok (.Ok row)) ∧
-      ArenaExtends before.t.scope.nodes after.t.scope.nodes ∧
-      ArenaExtends before.t.u.levels after.t.u.levels := by
-  let P (input : parse.Input) := WriterEntryReady input ∧ input.views = before.views ∧
+private abbrev WriterBatchFrame (before input : parse.Input) : Prop := WriterEntryReady input ∧ input.views = before.views ∧
     (∀ key row, env.Environment.get input.env key = Result.ok (.Ok row) ↔
       env.Environment.get before.env key = Result.ok (.Ok row)) ∧
     ArenaExtends before.t.scope.nodes input.t.scope.nodes ∧ ArenaExtends before.t.u.levels input.t.u.levels
+private theorem writer_batch_methods {before : parse.Input}
+    (arc : ArcGetMutLaw) (okFrame : MapErrOkLaw)
+    (errFrame : ∀ (e : error_ast.Error error.Diagnostic) (t : term.Terms),
+      core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure (T0 := Unit) (.Err e) t = (do
+        let (e', t') ← error.ErrorDiagnostic.import e t
+        Result.ok (.Err e', t'))) :
+    let P := WriterBatchFrame before
+    (∀ {a b verdict}, P a → parse.Input.finish a = Result.ok (verdict, b) → P b) ∧
+    (∀ {a b budget verdict}, P a → parse.Input.submit a budget = Result.ok (verdict, b) → P b) ∧
+    (∀ {a}, P a → ∀ value, P { a with transaction_failed := value }) := by
+  let P := WriterBatchFrame before
   have poison {input : parse.Input} (entry : P input) (value : Bool) :
       P { input with transaction_failed := value } := by
     obtain ⟨⟨rows, names, ⟨registry, quotients, definitions, groups⟩, store, levels, inst⟩,
@@ -834,7 +830,43 @@ theorem WriterEntryReady.flush {before after : parse.Input}
       fun key row => (env_get_rows kept key row).trans ((env_get_rows table key row).symm.trans (retained key row)),
       growNodes.trans (fun k _ read => (frame.nodes k).trans read),
       growLevels.trans (fun k _ read => (frame.levelCells k).trans read)⟩
-  exact input_flush_preserves P finish (input_submit_preserves P finish jobs poison) poison
+  exact ⟨finish, input_submit_preserves P finish jobs poison, poison⟩
+
+/-- Submitting jobs retains the declaration rows and the module view, and
+extends the term cells even if settlement reports a diagnostic. -/
+theorem WriterEntryReady.submit {before after : parse.Input} {budget : Usize}
+    {verdict : core.result.Result Unit (error_ast.Error error.Diagnostic)}
+    (ready : WriterEntryReady before) (arc : ArcGetMutLaw) (okFrame : MapErrOkLaw)
+    (errFrame : ∀ (e : error_ast.Error error.Diagnostic) (t : term.Terms),
+      core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure (T0 := Unit) (.Err e) t = (do
+        let (e', t') ← error.ErrorDiagnostic.import e t
+        Result.ok (.Err e', t')))
+    (call : parse.Input.submit before budget = Result.ok (verdict, after)) :
+    WriterEntryReady after ∧ after.views = before.views ∧
+      (∀ key row, env.Environment.get after.env key = Result.ok (.Ok row) ↔
+        env.Environment.get before.env key = Result.ok (.Ok row)) ∧
+      ArenaExtends before.t.scope.nodes after.t.scope.nodes ∧
+      ArenaExtends before.t.u.levels after.t.u.levels := by
+  obtain ⟨_, submit, _⟩ := writer_batch_methods (before := before) arc okFrame errFrame
+  exact submit ⟨ready, rfl, fun _ _ => Iff.rfl, .refl _, .refl _⟩ call
+
+/-- The actual flush preserves the writer's physical invariants on successful
+and failed verdicts, including when a module view is active. -/
+theorem WriterEntryReady.flush {before after : parse.Input}
+    {verdict : core.result.Result Unit (error_ast.Error error.Diagnostic)}
+    (ready : WriterEntryReady before) (arc : ArcGetMutLaw) (okFrame : MapErrOkLaw)
+    (errFrame : ∀ (e : error_ast.Error error.Diagnostic) (t : term.Terms),
+      core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure (T0 := Unit) (.Err e) t = (do
+        let (e', t') ← error.ErrorDiagnostic.import e t
+        Result.ok (.Err e', t')))
+    (call : parse.Input.flush before = Result.ok (verdict, after)) :
+    WriterEntryReady after ∧ after.views = before.views ∧
+      (∀ key row, env.Environment.get after.env key = Result.ok (.Ok row) ↔
+        env.Environment.get before.env key = Result.ok (.Ok row)) ∧
+      ArenaExtends before.t.scope.nodes after.t.scope.nodes ∧
+      ArenaExtends before.t.u.levels after.t.u.levels := by
+  obtain ⟨finish, submit, poison⟩ := writer_batch_methods (before := before) arc okFrame errFrame
+  exact input_flush_preserves (WriterBatchFrame before) finish submit poison
     ⟨ready, rfl, fun _ _ => Iff.rfl, .refl _, .refl _⟩ call
 
 theorem writer_at_return_of_ready {LaterOp : Type → Type} {b : BuildIdentity}
@@ -875,6 +907,8 @@ theorem receiver_rows_at_return {LaterOp : Type → Type} {b : BuildIdentity}
           call.addresses.val[address.index]? = some (member.digest, member.member)) ∧
         PayloadBlocksRead call.replay.imported.deref call.replay.needs.deref call.rows call.replay.directory
           0#usize 0#usize call.replay.afterTerms call.replay.termsTail declarations call.replayed call.replay.finalTail ∧
+        List.Forall₂ (PayloadFieldsRead call.rows call.replay.imported.deref)
+          records.payload declarations.flatten ∧
         declarations.flatten.map (·.name) = call.rows.declarations.val ∧
         EnvRows after.env (installedByKey declarations.flatten prior) ∧
         InstalledTablesAt after module.index call.rows call.addresses := by
@@ -884,9 +918,10 @@ theorem receiver_rows_at_return {LaterOp : Type → Type} {b : BuildIdentity}
     call.committed_rows arc mapErr mapErrOk (table before atPre) (unmasked before atPre)
   obtain ⟨records, decoded, provenance, _, _, _, _, _, _, _, layout, directory, aligned, columns, distinct, fields, _⟩ :=
     call.decoded_section
+  have payloadFields := call.payload_fields_of_trace decoded trace names
   refine ⟨before, after, module, fits, tag, atPre, atPost, argAt, tagAt, call, declarations,
     records, layout, by simpa only [abiBytes_roundtrip] using decoded, provenance.trans tagAt.symm,
-    directory, aligned, columns, distinct, fields, ?_, trace, names, installed, packed⟩
+    directory, aligned, columns, distinct, fields, ?_, trace, payloadFields, names, installed, packed⟩
   intro sectionId address ordinal member found
   rw [call.replay.memberAddresses]
   exact (columns.localMember found).2.2.2.2.2

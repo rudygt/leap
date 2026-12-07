@@ -47,7 +47,7 @@ private theorem writer_empty {writer : Writer}
 private theorem encoder_initial_tables {input : parse.Input} {refs : ReferenceMap}
     {module : U32} {encoder : Encoder}
     (call : parse.artifact.arena.Encoder.new input refs module = ok encoder) :
-    encoder.input = input ∧ encoder.addresses = none ∧
+    encoder.input = input ∧ encoder.module = module ∧ encoder.addresses = none ∧
       encoder.rows.names.val = [] ∧ writerBytes encoder.names = [] ∧
       encoder.rows.levels.val = [] ∧ encoder.rows.level_parameters.val = [] ∧
       writerBytes encoder.levels = [] ∧
@@ -65,7 +65,7 @@ private theorem encoder_initial_tables {input : parse.Input} {refs : ReferenceMa
   simp only [alloc.vec.Vec.Insts.CoreDefaultDefault.default, bind_ok] at init
   cases Result.ok_injective init
   cases Result.ok_injective call
-  refine ⟨rfl, rfl, rfl, writer_empty namesEmpty, rfl, rfl, writer_empty levelsEmpty, rfl, writer_empty termsEmpty, rfl, rfl, ?_⟩
+  refine ⟨rfl, rfl, rfl, rfl, writer_empty namesEmpty, rfl, rfl, writer_empty levelsEmpty, rfl, writer_empty termsEmpty, rfl, rfl, ?_⟩
   intro key slot found
   obtain ⟨_, emptyMemo, noEntries, _⟩ :=
     Leap.Refinement.Models.hashMap_default_spec (K := U32) (V := U32)
@@ -86,7 +86,7 @@ theorem SectionAssembly.universe_store {H : Type} {inst : parse.artifact.Section
     (canonical : CanonicalQuotPayloads input) (wf : LevelArenaWF input.t.u.levels) :
     LocalUniversesOK input.t.u.levels rows := by
   obtain ⟨_, initial, encoder, _, _, _, _, _, _, started, _, _, writes, _, buffers⟩ := assembly
-  obtain ⟨atInput, mode, _, _, noLevels, noFlags, _, _, _, _, memo⟩ := encoder_initial_tables started
+  obtain ⟨atInput, _, mode, _, _, noLevels, noFlags, _, _, _, _, memo⟩ := encoder_initial_tables started
   have empty : LocalUniversesOK initial.input.t.u.levels initial.rows := by
     simp [LocalUniversesOK, noLevels, noFlags]
   have growth := writes.table_growth canonical mode (text initial atInput)
@@ -164,14 +164,17 @@ def SyntaxSourcesAt (input : parse.Input) (rows : parse.artifact.arena.Rows)
 
 /-- The dependency rows preserve the actual direct and first-use sparse
 registry entries supplied to the manifest writer. -/
-def ManifestDependenciesWritten (module : parse.artifact.Module) (toolchain : Array U8 32#usize)
+def ManifestDependenciesWritten (input : parse.Input) (module : parse.artifact.Module) (toolchain : Array U8 32#usize)
     (tag : parse.artifact.manifest.Provenance) (imports : parse.artifact.ResolvedImports)
     (manifest : Manifest) : Prop :=
   manifest.toolchain.toArray = (toolchain.val.map (fun b => UInt8.ofNat b.val)).toArray ∧
   List.Forall₂ DirectRefAt imports.modules.deref.val manifest.direct ∧
   ∃ (start finish : Writer) (sparse : Slice (alloc.sync.Arc parse.artifact.Installed)),
     parse.artifact.manifest.write start module.name toolchain tag imports.modules.deref sparse =
-      ok (.Ok (), finish) ∧ List.Forall₂ DirectRefAt sparse.val manifest.sparse
+      ok (.Ok (), finish) ∧ List.Forall₂ DirectRefAt sparse.val manifest.sparse ∧
+    ∀ entry ∈ sparse.val, ∃ dep,
+      parse.views.Input.artifact_imports input module.index dep = ok true ∧
+      moduleMapGet input.views.artifacts dep = ok (some entry)
 
 /-- Read the complete byte product from the actual writer assembly. The text
 and group premises describe the source input and members at the observed writes. -/
@@ -193,14 +196,14 @@ theorem SectionAssembly.decoded {H : Type} {inst : parse.artifact.SectionHasher 
     ∃ records : SectionRecords, decodeSection (built.bytes.val.map (fun b => UInt8.ofNat b.val)) = some records ∧
       records.manifest.name = moduleText ∧ records.manifest.tag = provenanceView tag ∧
       SyntaxSourcesAt input rows records ∧
-      ManifestDependenciesWritten module toolchain tag imports records.manifest ∧
+      ManifestDependenciesWritten input module toolchain tag imports records.manifest ∧
       DirectoryAddresses records.directory addresses.val ∧
       List.Forall₂ (PayloadSourceAt input) (blocks.val.flatMap (·.val)) records.payload ∧
       List.Forall₂ (fun members => DirectoryBlockWritten input members.val) blocks.val records.directory := by
   obtain ⟨_, initial, encoder, header, directoryStart, directory, payload, _, _, started, empty,
     counted, writes, _, buffers⟩ := assembly
   have headerEmpty := writer_empty empty
-  obtain ⟨inputAt, mode, emptyNames, nameBuffer, emptyLevels, emptyFlags, levelBuffer, emptyTerms, termBuffer, emptyImports, _⟩ :=
+  obtain ⟨inputAt, modAt, mode, emptyNames, nameBuffer, emptyLevels, emptyFlags, levelBuffer, emptyTerms, termBuffer, emptyImports, _⟩ :=
     encoder_initial_tables started
   obtain ⟨_, _, ⟨nameKeys, nameOrder, nameOutput⟩, ⟨_, levelPairs, levelOrder, flagOrder, levelOutput⟩,
     ⟨termKeys, terms, termBytes, termOrder, termAt, termWidth, termSources, termOutput⟩, sparseEntries⟩ :=
@@ -229,16 +232,22 @@ theorem SectionAssembly.decoded {H : Type} {inst : parse.artifact.SectionHasher 
       List.nil_append, zip_projections] using levelSources
   have termsMatch : List.Forall₂ (TermSourceAt input) rows.terms.val terms := by
     simpa only [inputAt, termRows, termOrder, emptyTerms, List.nil_append] using termSources
+  have sparseInClosure : ∀ entry ∈ encoder.imported.deref.val, ∃ dep,
+      parse.views.Input.artifact_imports input module.index dep = ok true ∧
+      moduleMapGet input.views.artifacts dep = ok (some entry) := by
+    intro entry sparse
+    obtain initialEntry | ⟨index, hImp, fromRegistry⟩ := sparseEntries.2 entry
+      (by simpa only [alloc.vec.Vec.deref, Slice.from_val] using sparse)
+    · rw [emptyImports] at initialEntry
+      cases initialEntry
+    · exact ⟨index, by simpa only [inputAt, modAt] using hImp, by simpa only [inputAt] using fromRegistry⟩
   have importText : ∀ entry ∈ imports.modules.deref.val ++ encoder.imported.deref.val, ∃ nameText,
       Leap.EndStatement.strToUTF8? (alloc.sync.Arc.as_ref (alloc.sync.Arc.as_ref entry).name) = some nameText := by
     intro entry found
     rcases List.mem_append.mp found with direct | sparse
     · exact directText entry direct
-    · obtain initialEntry | ⟨index, fromRegistry⟩ := sparseEntries entry
-        (by simpa only [alloc.vec.Vec.deref, Slice.from_val] using sparse)
-      · rw [emptyImports] at initialEntry
-        cases initialEntry
-      · exact sparseText index entry (by simpa only [inputAt] using fromRegistry)
+    · obtain ⟨index, _, fromRegistry⟩ := sparseInClosure entry sparse
+      exact sparseText index entry fromRegistry
   obtain ⟨_, manifest, sparse, nameAt, tagAt, toolchainAt, directAt, sparseAt, ⟨manifestBytes, manifestOffset, manifestRead⟩,
     ⟨sparseBytes, sparseOffset, sparseRead⟩⟩ :=
     write_manifest_decoded moduleName importText manifestAt
@@ -272,7 +281,7 @@ theorem SectionAssembly.decoded {H : Type} {inst : parse.artifact.SectionHasher 
   simp only [reads, List.append_nil, ← fieldCount] at payloadRecords
   simp only [reads] at first references nameRecords levelRecords directoryRecords termRecords
   refine ⟨⟨{ manifest with sparse }, names, levels, fields, terms, pairs.map Prod.fst⟩, ?_, nameAt, tagAt,
-    ⟨namesMatch, levelsMatch, termsMatch⟩, ⟨toolchainAt, directAt, _, _, _, manifestAt, sparseAt⟩,
+    ⟨namesMatch, levelsMatch, termsMatch⟩, ⟨toolchainAt, directAt, _, _, _, manifestAt, sparseAt, sparseInClosure⟩,
     directoryAddresses, payloadSources, directoryFields⟩
   change readVec 36 readDependency manifestTail = _ at references
   change readVec 1 readName sparseTail = _ at nameRecords
