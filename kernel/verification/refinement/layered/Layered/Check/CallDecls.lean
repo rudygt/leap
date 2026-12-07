@@ -2,6 +2,7 @@ import Layered.Check.QuotientDecls
 import Layered.Check.CallFacts
 import Layered.Check.FlushOwner
 import Layered.Check.FlushBinds
+import Layered.Check.FinishQueue
 
 /-!
 # Closed Declarations across the Calls that Install Nothing
@@ -116,6 +117,76 @@ theorem flush_declsClosed
   have hdgF : out.dep_graph = mid.dep_graph := hdgF0
   have hown : out.dep_graph.owner = inp.dep_graph.owner ∨ out.dep_graph.owner.val = [] := by
     rw [hdgF]; exact hownM
+  have hfn : arenaCell out.t.scope.nodes = arenaCell inp.t.scope.nodes := funext f.nodes
+  have hkn : arenaCell out.env.name_keys = arenaCell inp.env.name_keys := funext f.keys
+  have hx : ArenaExtends inp.t.scope.nodes out.t.scope.nodes := arenaExtends_of_cells f.nodes
+  have spell {nm} : Spelled inp.env nm → Spelled out.env nm := by
+    simpa only [Spelled, nameGet, f.decls, f.nameMap, hkn] using (id : Spelled inp.env nm → Spelled inp.env nm)
+  have hmark : ∀ u, DepMarked out u → DepMarked inp u := by
+    intro u hu
+    unfold DepMarked at hu ⊢
+    rw [hrec] at hu
+    cases hr : inp.recording_deps with
+    | true =>
+      simp only [hr, ↓reduceIte] at hu ⊢
+      rcases hown with hown | hown
+      · rwa [hown] at hu
+      · obtain ⟨o, ho, -⟩ := hu
+        rw [hown] at ho
+        cases ho
+    | false =>
+      simp only [hr, Bool.false_eq_true, ↓reduceIte] at hu ⊢
+      rwa [hdeps] at hu
+  have hdecl : ∀ n, Declared inp n → Declared out n := fun n hn =>
+    declared_of_rows f.envOK.table f.views hn (declared_rows henv.table hn)
+  refine ⟨?_, ?_, LiteralAdmission.grow_cells hok hdep hlit hx hmark hflag (fun _ _ sp => spell sp)⟩
+  · obtain ⟨shape, consts, blockMeta, nat, str⟩ := hdc.of_cells hfn
+    exact ⟨by simpa only [PartialShape, f.decls] using shape,
+      by simpa only [f.decls] using consts, by simpa only [f.decls] using blockMeta,
+      fun m d hit root mem i k below read nm hm => spell (nat m d (f.decls ▸ hit) root mem i k below read nm hm),
+      fun m d hit root mem i k below read nm hm => spell (str m d (f.decls ▸ hit) root mem i k below read nm hm)⟩
+  · rcases hown with hown | hown
+    · exact DepClosed.grow hdep hok hx hdecl hrec hown hdeps
+    · unfold DepClosed at hdep ⊢
+      rw [hrec]
+      cases hr : inp.recording_deps with
+      | true =>
+        simp only [hr, ↓reduceIte] at hdep ⊢
+        refine ⟨⟨fun u x hm _ => ?_, fun u hm => ?_⟩, by rw [hdeps]; exact hdep.2⟩
+        · obtain ⟨o, ho, -⟩ := hm
+          rw [hown] at ho
+          cases ho
+        · obtain ⟨o, ho, -⟩ := hm
+          rw [hown] at ho
+          cases ho
+      | false =>
+        simp only [hr, Bool.false_eq_true, ↓reduceIte] at hdep ⊢
+        rw [hdeps, hfn]
+        exact hdep.mono_declared hdecl
+
+/-- A successful submission keeps the input's declarations closed, its dependency memo closed and its literals
+admitted: it keeps the term and key cells, the declaration map and the name map, the recording mode, the memo and the
+string-package flag, and keeps or empties the dependency owners. -/
+theorem submit_declsClosed
+    (hPool : ∀ {T F : Type} (inst : core.ops.function.FnOnce F Unit (T × Bool))
+      (f : F) (h : parse.checkers.Handle T) (res : T),
+      parse.checkers.run inst f = Result.ok (.Ok h) →
+      parse.checkers.Handle.wait h = Result.ok (.Ok res) →
+      ∃ b, inst.call_once f () = Result.ok (res, b))
+    (hArc : ArcBaseGetMutLaw) {inp out : parse.Input} {ctx : synthetic.Context} {rows : U32 → Option env.Decl}
+    (hnt : NameTablesOK inp.env) (hok : StoreOK inp.t.u.levels inp.t.scope) (hlw : LevelArenaWF inp.t.u.levels)
+    (hinst : InstOK inp.t) (henv : EnvOK inp.t inp.env ctx rows)
+    (hdc : DeclsClosed inp.t inp.env) (hdep : DepClosed inp) (hlit : LiteralAdmission inp)
+    {sb : Usize} (h : parse.Input.submit inp sb = Result.ok (.Ok (), out)) :
+    DeclsClosed out.t out.env ∧ DepClosed out ∧ LiteralAdmission out := by
+  have mapErr := fun r t t' (hh : core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure r t =
+      Result.ok (.Ok (), t')) => settle_map_err_ok hh
+  have f := submit_owner_frame hPool hArc mapErr hok hlw hinst hnt.flush henv h
+  obtain ⟨_, _, _, _, _, _, _, _, heq⟩ := submit_fields h
+  have hrec : out.recording_deps = inp.recording_deps := by rw [heq]
+  have hdeps : out.dependencies = inp.dependencies := by rw [heq]
+  have hflag : out.string_package = inp.string_package := by rw [heq]
+  obtain ⟨-, -, -, -, hown, -⟩ := submit_dep_frame mapErr hArc hok hlw hinst hnt.flush h
   have hfn : arenaCell out.t.scope.nodes = arenaCell inp.t.scope.nodes := funext f.nodes
   have hkn : arenaCell out.env.name_keys = arenaCell inp.env.name_keys := funext f.keys
   have hx : ArenaExtends inp.t.scope.nodes out.t.scope.nodes := arenaExtends_of_cells f.nodes

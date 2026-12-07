@@ -196,4 +196,45 @@ theorem flush_owner_frame
     exact (f.trans mid).trans (finish_owner_frame hMapErrOk mid.store mid.levelsWF mid.inst
       mid.tables mid.envOK after)
 
+/-- A successful submission drains the settled batch and dispatches the queue, preserving the owner's readable cells. -/
+theorem submit_owner_frame
+    (hPool : ∀ {T F : Type} (inst : core.ops.function.FnOnce F Unit (T × Bool))
+      (f : F) (h : parse.checkers.Handle T) (res : T),
+      parse.checkers.run inst f = Result.ok (.Ok h) →
+      parse.checkers.Handle.wait h = Result.ok (.Ok res) →
+      ∃ b, inst.call_once f () = Result.ok (res, b))
+    (hArcGetMut : ∀ {α : Type} (x : storage.Base α) (o : Option (storage.Base α))
+      (back : Option (storage.Base α) → storage.Base α),
+      alloc.sync.Arc.get_mut alloc.alloc.Global x = Result.ok (o, back) →
+      (o = none ∧ back none = x) ∨ (o = some x ∧ ∀ y, back (some y) = y))
+    (hMapErrOk : ∀ r t t',
+      core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure r t =
+        Result.ok (.Ok (), t') → r = .Ok () ∧ t' = t)
+    {a b : parse.Input} {sb : Usize} {rows : U32 → Option env.Decl} {ownerCtx : synthetic.Context}
+    (hs : StoreOK a.t.u.levels a.t.scope) (hl : LevelArenaWF a.t.u.levels) (hi : InstOK a.t)
+    (ht : FlushNameTablesOK a.env) (he : EnvOK a.t a.env ownerCtx rows)
+    (run : a.submit sb = Result.ok (.Ok (), b)) : FlushOwnerFrame a b rows ownerCtx := by
+  unfold parse.Input.submit at run
+  obtain ⟨⟨r, first⟩, before, run⟩ := Leap.Refinement.Fixpoint.bind_eq_ok run
+  cases r with
+  | Err _ => cases (Prod.mk.inj (Result.ok_injective run)).1
+  | Ok u =>
+    cases u
+    have f := finish_owner_frame hMapErrOk hs hl hi ht he before
+    obtain ⟨_, -, run⟩ := Leap.Refinement.Fixpoint.bind_eq_ok run
+    split at run
+    · obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective run)
+      exact f
+    · simp only [core.mem.replace] at run
+      obtain ⟨⟨r1, second⟩, submit, run⟩ := Leap.Refinement.Fixpoint.bind_eq_ok run
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective run)
+      obtain ⟨_, _, -, -, -, -, -, -, -, -, decls, nameMap, nameIntern, cache, names, keys, tables,
+        envOK, views, transaction, -, ctx, gen, checks, -, -, -, -, -, -, -, -, -, -,
+        store, lw, inst, nodes, metaCells, levels, -, -⟩ :=
+        submit_jobs_ok (inp := { first with transaction_failed := true }) (inp' := second) hPool hArcGetMut
+          (fun _ => True) (fun _ _ _ _ => trivial) (fun _ _ => trivial)
+          f.store f.levelsWF f.inst f.tables submit
+      exact f.trans ⟨views, transaction, ctx, gen, checks, store, lw, inst, nodes, metaCells, levels, decls,
+        nameMap, nameIntern, cache, names, keys, tables, envOK _ _ f.envOK⟩
+
 end Layered.Check
