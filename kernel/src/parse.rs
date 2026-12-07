@@ -5148,6 +5148,102 @@ mod tests {
     }
 
     #[test]
+    fn one_shot_tracked_displays_match_full_read_and_resolve_untracked_via_intern() {
+        let protected: Vec<&str> = crate::synthetic::SPELLINGS
+            .iter()
+            .copied()
+            .chain([
+                "False", "True.intro", "Eq.refl", "Nonempty.intro", "Iff.intro", "propext",
+                "Classical.choice", "Quot.lift", "Quot.ind", "Quot.sound", "Lean.trustCompiler",
+                "Nat.add", "Nat.sub", "Nat.mul", "Nat.pow", "Nat.div", "Nat.mod", "Nat.gcd",
+                "Nat.beq", "Nat.ble", "Nat.land", "Nat.lor", "Nat.xor", "Nat.shiftLeft",
+                "Nat.shiftRight",
+            ])
+            .collect();
+        assert_eq!(
+            protected.iter().copied().collect::<rustc_hash::FxHashSet<_>>().len(),
+            50
+        );
+        let untracked = ["u", "_nested", "User.Module.Thm", "Mathlib.Algebra.Order.LongName"];
+
+        // Build one valid NDJSON export containing all 50 protected names and untracked names.
+        let mut ndjson = String::from("{\"meta\":{\"formatVersion\":\"0.1.0\"}}\n");
+        let mut ids: FxHashMap<String, usize> = FxHashMap::default();
+        let mut next_id = 1usize;
+        let mut emit_name = |full: &str| {
+            let mut pre = 0usize;
+            let mut built = String::new();
+            for part in full.split('.') {
+                if !built.is_empty() {
+                    built.push('.');
+                }
+                built.push_str(part);
+                if let Some(&id) = ids.get(&built) {
+                    pre = id;
+                } else {
+                    let id = next_id;
+                    next_id += 1;
+                    ndjson.push_str(&format!(
+                        "{{\"in\":{id},\"str\":{{\"pre\":{pre},\"str\":\"{part}\"}}}}\n"
+                    ));
+                    ids.insert(built.clone(), id);
+                    pre = id;
+                }
+            }
+        };
+        for &name in &protected {
+            emit_name(name);
+        }
+        for &name in &untracked {
+            emit_name(name);
+        }
+
+        let mut full = input_with(1);
+        full.read(ndjson.as_bytes(), None).unwrap();
+        let mut one_shot = input_with(1);
+        one_shot.read_inner(ndjson.as_bytes(), None, true).unwrap();
+
+        for &name in &protected {
+            assert_eq!(
+                one_shot.env.name_map().get(name).copied(),
+                full.env.name_map().get(name).copied(),
+                "protected name {name} resolution mismatch"
+            );
+            assert!(one_shot.env.name_map().get(name).is_some(), "missing protected {name}");
+        }
+        for &name in &untracked {
+            assert!(one_shot.env.name_map().get(name).is_none(), "untracked {name} unexpectedly in name_map");
+            let full_id = full.env.name_map()[name];
+            assert_eq!(one_shot.env.names()[full_id as usize].as_ref(), name);
+        }
+
+        // Before `drop_intern_for_checking`, `Environment::name` resolves untracked names via `name_intern`
+        // to the exact same handle created by `str_name_in(..., track_all_displays = false)`.
+        let mut env = Environment::new();
+        let mut buf = String::new();
+        for &name in &untracked {
+            let mut pre = 0;
+            for part in name.split('.') {
+                pre = env.str_name_in(pre, part, &mut buf, false);
+            }
+            assert!(env.name_map().get(name).is_none());
+            assert_eq!(env.name(name), pre);
+        }
+
+        // End-to-end one-shot `read_and_check` matches `read` on real fixtures with literals and reserved builtins.
+        for fixture in [
+            include_bytes!("../tests/nat-init-4.35.0.ndjson").as_slice(),
+            include_bytes!("../tests/reserved/prelude.ndjson").as_slice(),
+        ] {
+            let mut a = input_with(1);
+            a.read(fixture, None).unwrap();
+            let (res, count) = input_with(1).read_and_check(fixture, None);
+            res.unwrap();
+            assert_eq!(count, a.count);
+        }
+    }
+
+    #[test]
     fn fast_lines_commit_what_the_general_reader_commits() {
         let lines = [
             r#"{"in":1,"str":{"pre":0,"str":"Nat"}}"#,

@@ -46,12 +46,15 @@ pub(crate) fn is_registered_spelling(text: &str) -> bool {
 /// declares it at its exact key: a spelling a context resolves ([`SPELLINGS`]) or a name an artifact cannot relocate
 /// ([`crate::builtins::fixed_artifact_name`]: the reserved shapes and quotients, literal support, the named reductions).
 pub(crate) fn is_protected(env: &Environment, n: Name) -> bool {
-    env.names().try_get(n as usize).is_some_and(|text| is_tracked_display(text.as_ref()))
+    env.names().try_get(n as usize).is_some_and(|text| {
+        crate::builtins::fixed_artifact_name(text.as_ref()) || position(text.as_ref()).is_some()
+    })
 }
 
 /// Whether `text` is any display string that checking, builtins, literals, quotients, or native
 /// operations ever look up in `Environment::name_map` by string spelling.
-/// Every protected name is at most 18 bytes (`"Lean.trustCompiler"`), so long names reject in O(1).
+/// Used only as the fast-path tracking filter in consuming one-shot CLI mode (`drop_ingest`);
+/// every protected name is at most 18 bytes (`"Lean.trustCompiler"`), so long names reject in O(1).
 #[inline(always)]
 pub(crate) fn is_tracked_display(text: &str) -> bool {
     text.len() <= 18
