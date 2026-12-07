@@ -264,4 +264,98 @@ theorem flush_queue {inp out : parse.Input} {r : core.result.Result Unit (error_
     · obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
       exact qc
 
+/-- A recheck writes only the terms, the release bit and the pool. -/
+theorem recheck_fields {a b : parse.Input} {batch : parse.PendingBatch} {seen : Slice Bool} {before : Usize}
+    {o : Option (error_ast.Error error.Diagnostic)} (h : parse.Input.recheck a batch seen before = Result.ok (o, b)) :
+    b = { a with t := b.t, large_checking_release := b.large_checking_release, stores := b.stores } := by
+  unfold parse.Input.recheck at h
+  obtain ⟨_, -, h⟩ := bind_eq_ok h
+  obtain ⟨⟨⟨_, lease⟩, t1⟩, -, h⟩ := bind_eq_ok h
+  obtain ⟨_, _, h⟩ := bind_eq_ok h
+  obtain ⟨⟨_, self1⟩, hps, h⟩ := bind_eq_ok h
+  obtain ⟨hrest, -, -⟩ := pooled_store_frame hps
+  obtain ⟨⟨r, _⟩, _, h⟩ := bind_eq_ok h
+  cases r with
+  | Ok p =>
+    obtain ⟨_, _, h⟩ := bind_eq_ok h
+    obtain ⟨_, _, h⟩ := bind_eq_ok h
+    obtain ⟨_, _, h⟩ := bind_eq_ok h
+    cases (Prod.mk.inj (Result.ok_injective h)).2
+    rw [hrest]
+  | Err _ =>
+    obtain ⟨_, _, h⟩ := bind_eq_ok h
+    obtain ⟨_, _, h⟩ := bind_eq_ok h
+    cases (Prod.mk.inj (Result.ok_injective h)).2
+    rw [hrest]
+
+/-- A returned settlement, on either verdict, writes only the joined terms, the retired environment, the queues, the
+pool and the release bit. -/
+theorem finish_fields {a b : parse.Input} {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
+    (h : parse.Input.finish a = Result.ok (r, b)) :
+    b = { a with
+      t := b.t, env := b.env, pending := b.pending, pending_batch := b.pending_batch, stores := b.stores,
+      large_checking_release := b.large_checking_release } := by
+  unfold parse.Input.finish at h
+  simp only [core.mem.replace, Aeneas.Std.uncurry_apply_pair] at h
+  obtain ⟨⟨_, self1⟩, hset, h⟩ := bind_eq_ok h
+  obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
+  unfold parse.Input.settle_batch at hset
+  simp only [core.option.Option.take, Aeneas.Std.uncurry_apply_pair] at hset
+  obtain ⟨_, _, hset⟩ := bind_eq_ok hset
+  obtain ⟨_, _, hset⟩ := bind_eq_ok hset
+  obtain ⟨_, _, hset⟩ := bind_eq_ok hset
+  obtain ⟨⟨v, v1⟩, _, hset⟩ := bind_eq_ok hset
+  obtain ⟨_, _, hset⟩ := bind_eq_ok hset
+  obtain ⟨⟨t1, b1, v2, seen1, earliest, panic1⟩, -, hset⟩ := bind_eq_ok hset
+  obtain ⟨⟨self2, batch1, verdict⟩, hmatch, hset⟩ := bind_eq_ok hset
+  have hS : ∃ t lr st pend pb, self2 = { a with
+      transaction_failed := true, t := t, large_checking_release := lr, stores := st, pending := pend,
+      pending_batch := pb } := by
+    rcases panic1 with _ | ⟨pi, pe⟩
+    · rcases earliest with _ | ⟨ei, er⟩
+      · simp only at hmatch
+        obtain ⟨_, _, hmatch⟩ := bind_eq_ok hmatch
+        obtain ⟨⟨ball, _⟩, _, hmatch⟩ := bind_eq_ok hmatch
+        cases ball with
+        | false => simp [massert] at hmatch
+        | true =>
+          simp only [Aeneas.Std.uncurry_apply_pair, massert, ↓reduceIte, bind_ok] at hmatch
+          obtain ⟨rfl, -, -⟩ := Prod.mk.inj (Result.ok_injective hmatch)
+          exact ⟨_, _, _, _, _, rfl⟩
+      · simp only at hmatch
+        obtain ⟨⟨self3, batch2, e⟩, hinner, hmatch⟩ := bind_eq_ok hmatch
+        obtain ⟨rfl, -, -⟩ := Prod.mk.inj (Result.ok_injective hmatch)
+        split at hinner
+        · obtain ⟨rfl, -, -⟩ := Prod.mk.inj (Result.ok_injective hinner)
+          exact ⟨_, _, _, _, _, rfl⟩
+        · split at hinner
+          · split at hinner
+            · obtain ⟨⟨o2, self4⟩, hrc, hinner⟩ := bind_eq_ok hinner
+              obtain ⟨_, _, hinner⟩ := bind_eq_ok hinner
+              obtain ⟨rfl, -, -⟩ := Prod.mk.inj (Result.ok_injective hinner)
+              rw [recheck_fields hrc]
+              exact ⟨_, _, _, _, _, rfl⟩
+            · obtain ⟨rfl, -, -⟩ := Prod.mk.inj (Result.ok_injective hinner)
+              exact ⟨_, _, _, _, _, rfl⟩
+          · obtain ⟨rfl, -, -⟩ := Prod.mk.inj (Result.ok_injective hinner)
+            exact ⟨_, _, _, _, _, rfl⟩
+    · simp only at hmatch
+      obtain ⟨rfl, -, -⟩ := Prod.mk.inj (Result.ok_injective hmatch)
+      exact ⟨_, _, _, _, _, rfl⟩
+  obtain ⟨t', lr', st', pend', pb', rfl⟩ := hS
+  cases batch1 with
+  | none =>
+    obtain ⟨⟨_, _⟩, _, hset⟩ := bind_eq_ok hset
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hset)
+    rfl
+  | some _ =>
+    obtain ⟨self3, hrel, hset⟩ := bind_eq_ok hset
+    obtain ⟨⟨_, _⟩, _, hset⟩ := bind_eq_ok hset
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hset)
+    unfold parse.Input.release_batch at hrel
+    simp only [core.mem.drop, bind_ok] at hrel
+    obtain ⟨_, _, hrel⟩ := bind_eq_ok hrel
+    cases Result.ok_injective hrel
+    rfl
+
 end Layered.Check
