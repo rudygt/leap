@@ -494,4 +494,53 @@ theorem submit_fields {a b : parse.Input} {sb : Usize} {r : core.result.Result U
       rw [f1]
       exact ⟨_, _, _, _, _, _, _, _, rfl⟩
 
+/-- A returned flush, on either verdict, writes only what its submission and settlement write, and the poison bit. -/
+theorem flush_fields {inp out : parse.Input} {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
+    (h : parse.Input.flush inp = Result.ok (r, out)) :
+    ∃ t ev jobs dg st lr pend pb tf, out = { inp with
+      t := t, env := ev, jobs := jobs, dep_graph := dg, stores := st, large_checking_release := lr,
+      pending := pend, pending_batch := pb, transaction_failed := tf } := by
+  unfold parse.Input.flush at h
+  obtain ⟨rdy, -, h⟩ := bind_eq_ok h
+  cases rdy with
+  | Err _ =>
+    obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
+    exact ⟨_, _, _, _, _, _, _, _, _, rfl⟩
+  | Ok _ =>
+    obtain ⟨sb, -, h⟩ := bind_eq_ok h
+    obtain ⟨⟨r1, self1⟩, hsub, h⟩ := bind_eq_ok h
+    obtain ⟨⟨r2, c⟩, hand1, h⟩ := bind_eq_ok h
+    obtain ⟨res, -, h⟩ := bind_eq_ok h
+    have hc : ∃ t ev jobs dg st lr pend pb, c = { inp with
+        t := t, env := ev, jobs := jobs, dep_graph := dg, stores := st, large_checking_release := lr,
+        pending := pend, pending_batch := pb } := by
+      obtain ⟨_, _, _, _, _, _, _, _, rfl⟩ := submit_fields hsub
+      unfold core.result.Result.and_thenTupleErrorDiagnosticTupleflushclosure at hand1
+      cases r1 with
+      | Err e =>
+        simp only [bind_ok, ↓reduceIte] at hand1
+        obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective hand1)
+        exact ⟨_, _, _, _, _, _, _, _, rfl⟩
+      | Ok u =>
+        obtain ⟨⟨r3, b3, i3⟩, hcall, hand1⟩ := bind_eq_ok hand1
+        obtain ⟨⟨r4, i4⟩, hcal2, hcall⟩ := bind_eq_ok hcall
+        have hinjC := Result.ok_injective hcall
+        simp only [Prod.mk.injEq] at hinjC
+        obtain ⟨rfl, rfl, rfl⟩ := hinjC
+        unfold parse.Input.flush.closure.Insts.CoreOpsFunctionFnOnceTupleTupleResultTupleErrorDiagnostic.call_once at hcal2
+        obtain ⟨⟨r5, i5⟩, hfin5, hcal2⟩ := bind_eq_ok hcal2
+        obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcal2)
+        simp at hand1
+        rw [hand1.2] at hfin5
+        rw [finish_fields hfin5]
+        exact ⟨_, _, _, _, _, _, _, _, rfl⟩
+    obtain ⟨_, _, _, _, _, _, _, _, rfl⟩ := hc
+    unfold parse.transaction.Input.transaction_result at h
+    obtain ⟨_, -, h⟩ := bind_eq_ok h
+    split at h
+    · obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
+      exact ⟨_, _, _, _, _, _, _, _, _, rfl⟩
+    · obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
+      exact ⟨_, _, _, _, _, _, _, _, _, rfl⟩
+
 end Layered.Check
