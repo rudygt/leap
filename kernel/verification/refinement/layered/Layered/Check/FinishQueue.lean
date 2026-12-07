@@ -243,7 +243,7 @@ theorem flush_queue {inp out : parse.Input} {r : core.result.Result Unit (error_
       unfold core.result.Result.and_thenTupleErrorDiagnosticTupleflushclosure at hand1
       cases r1 with
       | Err e =>
-        simp only [bind_ok, ↓reduceIte] at hand1
+        simp only [bind_ok] at hand1
         obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective hand1)
         exact submit_queue_err hsub
       | Ok u =>
@@ -537,7 +537,7 @@ theorem flush_fields {inp out : parse.Input} {r : core.result.Result Unit (error
       unfold core.result.Result.and_thenTupleErrorDiagnosticTupleflushclosure at hand1
       cases r1 with
       | Err e =>
-        simp only [bind_ok, ↓reduceIte] at hand1
+        simp only [bind_ok] at hand1
         obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective hand1)
         exact ⟨_, _, _, _, _, _, _, _, rfl⟩
       | Ok u =>
