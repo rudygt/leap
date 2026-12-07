@@ -314,11 +314,13 @@ theorem JobOf.kind {H : HistoryCut} {Q : List SubmittedRecord} {inp : parse.Inpu
         | simp_all)
 
 /-- A validated axiom, definition or opaque declaration does not take a reserved constant's name: no slot of the
-record's prior key cells naming it denotes a reserved name, read through the validating environment's name tables. -/
-theorem constNameOK_of_validate {ev : env.Environment} {q : RecordView U32} {d : env.Decl} {t t' : term.Terms}
-    {ctx : synthetic.Context} (hnt : NameTablesOK ev)
+record's prior key cells naming it denotes a reserved name. The name tables are read at an environment `ev` whose name
+cells the validating environment `ev'` shares. -/
+theorem constNameOK_of_validate {ev ev' : env.Environment} {q : RecordView U32} {d : env.Decl} {t t' : term.Terms}
+    {ctx : synthetic.Context} (hnt : NameTablesOK ev) (hNWF' : Leap.Refinement.Terms.InMemoryArenaWF ev'.names)
+    (hcells : ∀ k, arenaCell ev'.names k = arenaCell ev.names k)
     (hk : d.kind = .Axiom ∨ (∃ v hs, d.kind = .Definition v hs) ∨ d.kind = .Opaque)
-    (hval : builtins.validate t ev ctx d = Result.ok (.Ok (), t'))
+    (hval : builtins.validate t ev' ctx d = Result.ok (.Ok (), t'))
     (hkeys : ∀ k nm, NameDenotes index q.before.key k nm → NameKeyDenotes (arenaCell ev.name_keys) k nm) :
     ConstNameOK index q (viewPhysicalSignature d) := by
   intro nm hden hmem
@@ -327,6 +329,6 @@ theorem constNameOK_of_validate {ev : env.Environment} {q : RecordView U32} {d :
   obtain ⟨hpl, hne⟩ := plainName_of (List.all_eq_true.mp constReserved_plain nm hres)
   obtain ⟨q', hq', -⟩ := denotes_display hnt hk' hpl hne
   obtain ⟨str, hstr, rfl⟩ := constReserved_text hnt hk' hres hq'
-  exact validate_const_name hnt.1 hk hval _ hq' str hstr rfl
+  exact validate_const_name hNWF' hk hval _ ((hcells _).trans hq') str hstr rfl
 
 end Layered.Session
