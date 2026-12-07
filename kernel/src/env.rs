@@ -122,8 +122,8 @@ pub(crate) struct CheckingCache {
 pub(crate) struct SnapshotLease {
     names: crate::verified_arena::ArenaLease,
     name_keys: crate::verified_arena::ArenaLease,
-    decls: u64,
-    name_map: u64,
+    decls: Option<u64>,
+    name_map: Option<u64>,
 }
 
 /// The declarations as a nested generation found them, held under their label until restored or discarded.
@@ -151,6 +151,9 @@ pub(crate) struct Environment {
     last_label: u64,
     /// The names of the rows written while a record is read ([`Environment::log_writes`]), none otherwise.
     written: Option<Vec<Name>>,
+    /// Whether this checking snapshot serves declarations solely through `checking_cache.dense_decls` and names solely
+    /// through the registered spellings in `name_map`, avoiding CoW-cloning the full maps during streaming ingest.
+    dense_snapshot: bool,
 }
 
 /// One map's current label and the holders of its allocations by label: the families an environment issued that
@@ -272,17 +275,28 @@ impl Environment {
     pub(crate) fn decls_label(&self) -> u64 {
         self.decls_ledger.label
     }
-    /// The declarations by name.
+    /// The declarations by name. Dense checking snapshots serve declarations through [`Self::get`] / [`Self::contains_decl`].
     pub(crate) fn decls(&self) -> &Map<Name, Arc<Decl>> {
+        assert!(!self.dense_snapshot, "direct decls() access on dense checking snapshot; use get()");
         &self.decls
     }
     /// The display text of each name.
     pub(crate) fn names(&self) -> &crate::arena::Arena<Arc<str>> {
         &self.names
     }
-    /// The name each display text spells.
+    /// The name each display text spells. Dense checking snapshots serve only registered spellings through [`Self::spelling_name`].
     pub(crate) fn name_map(&self) -> &Map<Arc<str>, Name> {
+        assert!(!self.dense_snapshot, "direct name_map() access on dense checking snapshot; use spelling_name()");
         &self.name_map
+    }
+    /// The name spelling `text` (must be one of [`crate::synthetic::SPELLINGS`]), safe on both full environments and
+    /// dense checking snapshots.
+    pub(crate) fn spelling_name(&self, text: &str) -> Option<Name> {
+        assert!(
+            crate::synthetic::is_registered_spelling(text),
+            "unregistered spelling lookup '{text}' on environment"
+        );
+        self.name_map.get(text).copied()
     }
     /// The structural key of each name.
     pub(crate) fn name_keys(&self) -> &crate::arena::Arena<NameKey> {
@@ -355,8 +369,25 @@ impl Environment {
         assert!(self.names.freeze(), "cannot freeze displayed names");
         assert!(self.name_keys.freeze(), "cannot freeze structural names");
         let checking_cache = Some(self.checking_tables());
-        let decls = Arc::clone(&self.decls);
-        let name_map = Arc::clone(&self.name_map);
+        let dense_snapshot = checking_cache
+            .as_deref()
+            .is_some_and(|c| c.dense_decls.is_some());
+        let (decls, name_map, decls_lease, name_map_lease) = if dense_snapshot {
+            let mut spellings = Map::default();
+            for &text in &crate::synthetic::SPELLINGS {
+                if let Some(&n) = self.name_map.get(text) {
+                    spellings.insert(Arc::from(text), n);
+                }
+            }
+            (Arc::new(Map::default()), Arc::new(spellings), None, None)
+        } else {
+            (
+                Arc::clone(&self.decls),
+                Arc::clone(&self.name_map),
+                Some(self.decls_ledger.hold()),
+                Some(self.names_ledger.hold()),
+            )
+        };
         let (names, names_lease) = self.names.fork_leased();
         let (name_keys, name_keys_lease) = self.name_keys.fork_leased();
         let snapshot = Self {
@@ -371,12 +402,13 @@ impl Environment {
             names_ledger: MapLedger { label: self.names_ledger.label, holders: Vec::new() },
             last_label: self.last_label,
             written: None,
+            dense_snapshot,
         };
         let lease = SnapshotLease {
             names: names_lease,
             name_keys: name_keys_lease,
-            decls: self.decls_ledger.hold(),
-            name_map: self.names_ledger.hold(),
+            decls: decls_lease,
+            name_map: name_map_lease,
         };
         (Arc::new(snapshot), lease)
     }
@@ -435,8 +467,12 @@ impl Environment {
     pub(crate) fn retire_snapshot(&mut self, lease: SnapshotLease) {
         self.names.retire(lease.names);
         self.name_keys.retire(lease.name_keys);
-        self.decls_ledger.release(lease.decls);
-        self.names_ledger.release(lease.name_map);
+        if let Some(decls) = lease.decls {
+            self.decls_ledger.release(decls);
+        }
+        if let Some(name_map) = lease.name_map {
+            self.names_ledger.release(name_map);
+        }
     }
     pub(crate) fn name(&mut self, s: &str) -> Name {
         if let Some(&n) = self.name_map.get(s) {
@@ -826,9 +862,11 @@ mod tests {
             identity: None,
         })
         .unwrap();
+        let decls = Arc::as_ptr(&env.decls);
+        let names = Arc::as_ptr(&env.name_map);
         let (snapshot, snapshot_lease) = env.snapshot_for_checking();
-        assert!(Arc::ptr_eq(&env.decls, &snapshot.decls));
-        assert!(Arc::ptr_eq(&env.name_map, &snapshot.name_map));
+        assert!(snapshot.dense_snapshot);
+        assert!(snapshot.get(first).is_ok());
         let second = env.name("second");
         env.insert(Decl {
             name: second,
@@ -840,14 +878,12 @@ mod tests {
             identity: None,
         })
         .unwrap();
-        assert!(!Arc::ptr_eq(&env.decls, &snapshot.decls));
-        assert!(!Arc::ptr_eq(&env.name_map, &snapshot.name_map));
-        assert!(snapshot.decls.get(&second).is_none());
-        assert!(snapshot.name_map.get("second").is_none());
+        // Dense checking snapshots do not share `decls` or `name_map`, so writes avoid CoW cloning.
+        assert_eq!(Arc::as_ptr(&env.decls), decls);
+        assert_eq!(Arc::as_ptr(&env.name_map), names);
+        assert!(snapshot.get(second).is_err());
         drop(snapshot);
         env.retire_snapshot(snapshot_lease);
-        let decls = Arc::as_ptr(&env.decls);
-        let names = Arc::as_ptr(&env.name_map);
         let third = env.name("third");
         env.insert(Decl {
             name: third,
@@ -932,10 +968,8 @@ mod tests {
         drop(snapshot);
         env.retire_snapshot(snapshot_lease);
         let (snapshot, snapshot_lease) = env.snapshot_for_checking();
-        assert_eq!(
-            snapshot.name_map.get("later.added"),
-            env.name_map.get("later.added")
-        );
+        assert_eq!(snapshot.names.len(), env.names.len());
+        assert_eq!(snapshot.names[env.name_map["later.added"] as usize].as_ref(), "later.added");
         drop(snapshot);
         env.retire_snapshot(snapshot_lease);
     }

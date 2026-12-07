@@ -3,7 +3,6 @@ use crate::{
     env::{Decl, Environment, Kind},
     term::*,
 };
-use std::sync::Arc;
 
 const BINDINGS: usize = 10;
 /// The nodes and levels a `String.ofList` body may span. Lean's spans a few
@@ -11,7 +10,7 @@ const BINDINGS: usize = 10;
 const SHAPE_BUDGET: u32 = 4096;
 
 pub(super) fn supported(t: &Terms, env: &Environment, known: Known) -> bool {
-    let bindings = [
+    let decls = [
         known.string,
         known.string_of_list,
         known.char_,
@@ -23,8 +22,7 @@ pub(super) fn supported(t: &Terms, env: &Environment, known: Known) -> bool {
         known.nat_zero,
         known.nat_succ,
     ]
-    .map(|name| name.and_then(|n| env.decls().get(&n)));
-    let decls = bindings.map(|d| d.map(Arc::as_ref));
+    .map(|name| name.and_then(|n| env.get(n).ok()));
     if !matches_schema(t, decls) {
         return false;
     }
@@ -52,7 +50,7 @@ fn of_list_shape(t: &Terms, env: &Environment, of_list: &Decl) -> bool {
     let Node::Const(c, _) = &t.nodes[head as usize] else {
         return false;
     };
-    let Some(constructor) = env.decls().get(c) else {
+    let Ok(constructor) = env.get(*c) else {
         return false;
     };
     if !matches!(constructor.kind, Kind::Constructor { .. }) {

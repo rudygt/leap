@@ -436,7 +436,7 @@ impl<'a> Checker<'a> {
                 let (head, _) = self.en.t.head_arity(e);
                 match self.en.t.nodes[head as usize] {
                     Node::Const(n, _) => matches!(
-                        self.en.env.decls().get(&n).map(|d| &d.kind),
+                        self.en.env.get(n).ok().map(|d| &d.kind),
                         Some(
                             Kind::Inductive { .. }
                                 | Kind::Constructor { .. }

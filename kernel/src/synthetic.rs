@@ -37,6 +37,11 @@ fn position(text: &str) -> Option<usize> {
     SPELLINGS.binary_search(&text).ok()
 }
 
+/// Whether `text` is a registered spelling in [`SPELLINGS`].
+pub(crate) fn is_registered_spelling(text: &str) -> bool {
+    position(text).is_some()
+}
+
 /// Whether the kernel recognizes a declaration of name `n` by its spelling, so that an import root's input never
 /// declares it at its exact key: a spelling a context resolves ([`SPELLINGS`]) or a name an artifact cannot relocate
 /// ([`crate::builtins::fixed_artifact_name`]: the reserved shapes and quotients, literal support, the named reductions).
@@ -100,7 +105,7 @@ pub(crate) fn resolve(env: &Environment, context: &Context, text: &str) -> Optio
     let i = position(text);
     debug_assert!(i.is_some(), "unregistered spelling {text}");
     if context.live {
-        env.name_map().get(text).copied()
+        env.spelling_name(text)
     } else {
         i.and_then(|i| context.names[i])
     }
@@ -109,7 +114,7 @@ pub(crate) fn resolve(env: &Environment, context: &Context, text: &str) -> Optio
 /// The builtins as a check in `context` resolves them (`resolve`).
 pub(crate) fn known(env: &Environment, context: &Context) -> crate::nbe::Known {
     if context.live {
-        crate::nbe::Known::resolved(|text| env.name_map().get(text).copied())
+        crate::nbe::Known::resolved(|text| env.spelling_name(text))
     } else {
         context.known
     }
@@ -118,8 +123,8 @@ pub(crate) fn known(env: &Environment, context: &Context) -> crate::nbe::Known {
 /// The declaration spelling `text` names for a check in `context`, for a term the check constructs: an unknown
 /// constant when a name `text` spells exists but the context does not resolve it.
 pub(crate) fn require(env: &Environment, context: &Context, text: &str) -> Result<Name> {
-    resolve(env, context, text).ok_or_else(|| match env.name_map().get(text) {
-        Some(&n) => env.unknown_constant(n),
+    resolve(env, context, text).ok_or_else(|| match env.spelling_name(text) {
+        Some(n) => env.unknown_constant(n),
         None => format!("missing literal support: {text}").into(),
     })
 }

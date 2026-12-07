@@ -1054,7 +1054,7 @@ impl<'v, 'a> View<'v, 'a> {
                 _ => Class::Opaque,
             };
         }
-        match self.env.decls().get(&n).map(|d| &d.kind) {
+        match self.env.get(n).ok().map(|d| &d.kind) {
             Some(Kind::Definition { .. }) => Class::Definition,
             Some(Kind::Recursor { .. }) => Class::Recursor,
             Some(Kind::Constructor { .. }) => Class::Constructor,
@@ -1388,7 +1388,7 @@ impl<'v, 'a> View<'v, 'a> {
         if let Some(meta) = self.env.checking_cache().and_then(|c| c.decl_meta.as_deref()) {
             return meta.get(n as usize).is_some_and(|m| m.flags & 2 != 0);
         }
-        matches!(&self.env.decls().get(&n).map(|d| &d.kind),
+        matches!(&self.env.get(n).ok().map(|d| &d.kind),
             Some(Kind::Inductive { indices: 0, ctors, recursive: false, .. }) if ctors.len() == 1)
     }
 
@@ -1401,7 +1401,7 @@ impl<'v, 'a> View<'v, 'a> {
             let m = meta[n as usize];
             return ((m.flags >> 2) & 3, m.height);
         }
-        match self.env.decls().get(&n).map(|d| &d.kind) {
+        match self.env.get(n).ok().map(|d| &d.kind) {
             Some(Kind::Definition { hints, .. }) => match hints {
                 Hints::Abbrev => (2, 0),
                 Hints::Opaque => (0, 0),

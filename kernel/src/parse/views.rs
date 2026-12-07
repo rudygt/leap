@@ -645,8 +645,8 @@ impl Input {
         if self.views.current.is_some() {
             return Err("a module is entered already".into());
         }
-        // A mask replaces declarations, which the queued and running checks read as they were.
-        if !partial_axioms.is_empty() && (!self.jobs.is_empty() || !self.pending.is_empty()) {
+        // A mask replaces declarations, which the queued checks read as they were.
+        if !partial_axioms.is_empty() && !self.jobs.is_empty() {
             return Err("masking partial axioms requires the earlier checks to be finished".into());
         }
         if self.native_module_name(module).is_some_and(|expected| expected != name) {
