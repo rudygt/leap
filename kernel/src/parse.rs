@@ -251,77 +251,13 @@ pub(crate) struct DeclarationIdentity<'a> {
     pub row: u32,
 }
 
-/// Sentinel passed to `check_dependencies_for` to select the non-job walk (not stored in `DepGraph::owner`).
-const NON_JOB_OWNER: u32 = u32::MAX - 1;
-/// Marker in `DepGraph::owner` for an expression whose dependencies were
-/// checked by a non-job declaration (inductive/quotient) but not yet claimed
-/// by any queued checking job.
+/// Marker in `reorder_jobs` for an upper bound on job indices.
 const CHECKED_UNOWNED: u32 = u32::MAX - 2;
-/// Marker in `DepGraph::owner` for a leaf expression (`Bound`, `Sort`, `Local`,
-/// checked `Nat`/`Str`, or a `Const` referring to a non-job declaration)
-/// whose dependencies are verified and which contributes no job edges.
-const NO_DEPS_LEAF: u32 = u32::MAX - 3;
-
-#[inline(always)]
-fn push_job_child(c: Expr, owner_id: u32, dep_graph: &mut DepGraph, todo: &mut Vec<Expr>) {
-    let prev = dep_graph.owner[c as usize];
-    if prev == owner_id || prev == NO_DEPS_LEAF {
-        return;
-    }
-    if prev < NO_DEPS_LEAF {
-        dep_graph.record_edge(prev, owner_id);
-        return;
-    }
-    todo.push(c);
-}
 
 #[derive(Default)]
 struct DepGraph {
-    /// Per-expression mark: `< NO_DEPS_LEAF` is a job index (claiming job for compound nodes,
-    /// declaring job for `Node::Const`); `NO_DEPS_LEAF` is a verified leaf with no job edges;
-    /// `CHECKED_UNOWNED` is a compound node verified by a non-job; `u32::MAX` is unvisited.
-    owner: Vec<u32>,
-    name_to_job: Vec<u32>,
-    /// Per-job `(last_user_stamp, out_deg)` packed together so `record_edge` touches one cache line.
-    stamp_out: Vec<(u32, u32)>,
-    in_deg: Vec<u32>,
-    edges: Vec<(u32, u32)>,
-    /// Global job index of `Input::jobs[0]`, advanced each time a streaming batch drains `jobs`.
-    base_job: u32,
-    /// Flat per-expression universe-parameter mask id during whole-stream import (dropped before checking).
+    /// Flat per-expression universe-parameter mask id during monotonic one-shot import (dropped before checking).
     param_ok: Vec<u8>,
-}
-
-impl DepGraph {
-    #[inline]
-    fn record_edge(&mut self, dep: u32, user: u32) {
-        if dep >= self.base_job && dep < user {
-            let d = (dep - self.base_job) as usize;
-            let u = (user - self.base_job) as usize;
-            let slot = &mut self.stamp_out[d];
-            if slot.0 != user {
-                slot.0 = user;
-                slot.1 += 1;
-                self.edges.push((d as u32, u as u32));
-                self.in_deg[u] += 1;
-            }
-        }
-    }
-    /// Take the current batch's local edge/degree tables while keeping `owner`, `name_to_job`,
-    /// and `param_ok` for later streaming batches, advancing `base_job` by `count`.
-    fn take_batch(&mut self, count: usize) -> Self {
-        let batch = Self {
-            owner: Vec::new(),
-            name_to_job: Vec::new(),
-            stamp_out: std::mem::take(&mut self.stamp_out),
-            in_deg: std::mem::take(&mut self.in_deg),
-            edges: std::mem::take(&mut self.edges),
-            base_job: 0,
-            param_ok: Vec::new(),
-        };
-        self.base_job = self.base_job.checked_add(count as u32).expect("too many streaming jobs");
-        batch
-    }
 }
 
 pub struct Input {
@@ -652,8 +588,6 @@ impl Input {
         self.param_todo = Vec::new();
         self.param_marked = Vec::new();
         self.dep_todo = Vec::new();
-        self.dep_graph.owner = Vec::new();
-        self.dep_graph.name_to_job = Vec::new();
         self.dep_graph.param_ok = Vec::new();
         self.env.drop_intern_for_checking();
     }
@@ -730,9 +664,8 @@ impl Input {
         }
         if self.jobs.len() >= stream_batch {
             let jobs = std::mem::take(&mut self.jobs);
-            let graph = DepGraph::default();
             let workers = self.threads.get().saturating_sub(1).max(1);
-            let active = self.dispatch_batch(jobs, graph, stream_store_bytes, workers, true, self.recording_deps)?;
+            let active = self.dispatch_batch(jobs, stream_store_bytes, workers, true, self.recording_deps)?;
             *in_flight = Some(active);
         }
         Ok(())
@@ -886,8 +819,6 @@ impl Input {
         self.param_todo = Vec::new();
         self.param_marked = Vec::new();
         self.dep_todo = Vec::new();
-        self.dep_graph.owner = Vec::new();
-        self.dep_graph.name_to_job = Vec::new();
         self.dep_graph.param_ok = Vec::new();
         if drop_ingest {
             self.release_ingest_maps();
@@ -2138,42 +2069,6 @@ impl Input {
         self.dep_todo = todo;
         result
     }
-    /// The global index the next queued job takes, below the owner markers `NO_DEPS_LEAF`, `CHECKED_UNOWNED` and `NON_JOB_OWNER`.
-    fn next_job_index(&self) -> u32 {
-        let idx = self.dep_graph.base_job as usize + self.jobs.len();
-        assert!(idx < NO_DEPS_LEAF as usize, "too many queued jobs");
-        idx as u32
-    }
-    /// Check dependencies while recording job ownership and dependency edges
-    /// in a single pass during whole-stream import.
-    fn check_dependencies_for(&mut self, root: Expr, owner_id: u32) -> Result<()> {
-        let nodes = self.t.nodes.len();
-        if self.dep_graph.owner.len() < nodes {
-            self.dep_graph.owner.resize(nodes, u32::MAX);
-        }
-        let is_job = owner_id != NON_JOB_OWNER;
-        let root_prev = self.dep_graph.owner[root as usize];
-        if !is_job {
-            if root_prev != u32::MAX {
-                return Ok(());
-            }
-        } else if root_prev == owner_id || root_prev == NO_DEPS_LEAF {
-            return Ok(());
-        } else if root_prev < NO_DEPS_LEAF {
-            self.dep_graph.record_edge(root_prev, owner_id);
-            return Ok(());
-        }
-        let mut todo = std::mem::take(&mut self.dep_todo);
-        todo.clear();
-        todo.push(root);
-        let result = if is_job {
-            self.check_dependencies_job(&mut todo, owner_id)
-        } else {
-            self.check_dependencies_non_job(&mut todo)
-        };
-        self.dep_todo = todo;
-        result
-    }
     /// `check_dependencies` on its worklist `todo`.
     fn check_dependencies_loop(&mut self, todo: &mut Vec<Expr>) -> Result<()> {
         let monotonic = self.recording_deps;
@@ -2221,219 +2116,6 @@ impl Input {
         }
         Ok(())
     }
-    /// `check_dependencies_for` on its worklist `todo` for a non-job declaration.
-    fn check_dependencies_non_job(&mut self, todo: &mut Vec<Expr>) -> Result<()> {
-        while let Some(e) = todo.pop() {
-            let idx = e as usize;
-            if self.dep_graph.owner[idx] != u32::MAX {
-                continue;
-            }
-            match self.t.nodes[idx] {
-                Node::Const(n, _) => {
-                    self.get_dependency(n)?;
-                    let dep = self.dep_graph.name_to_job.get(n as usize).copied().unwrap_or(u32::MAX);
-                    self.dep_graph.owner[idx] = if dep < NO_DEPS_LEAF { dep } else { NO_DEPS_LEAF };
-                }
-                Node::Proj(n, _, a) => {
-                    self.get_dependency(n)?;
-                    self.dep_graph.owner[idx] = CHECKED_UNOWNED;
-                    if self.dep_graph.owner[a as usize] == u32::MAX {
-                        todo.push(a);
-                    }
-                }
-                Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => {
-                    self.dep_graph.owner[idx] = CHECKED_UNOWNED;
-                    if self.dep_graph.owner[a as usize] == u32::MAX {
-                        todo.push(a);
-                    }
-                    if self.dep_graph.owner[b as usize] == u32::MAX {
-                        todo.push(b);
-                    }
-                }
-                Node::Let(a, b, c) => {
-                    self.dep_graph.owner[idx] = CHECKED_UNOWNED;
-                    if self.dep_graph.owner[a as usize] == u32::MAX {
-                        todo.push(a);
-                    }
-                    if self.dep_graph.owner[b as usize] == u32::MAX {
-                        todo.push(b);
-                    }
-                    if self.dep_graph.owner[c as usize] == u32::MAX {
-                        todo.push(c);
-                    }
-                }
-                Node::Nat(_) => {
-                    self.literal_dependencies(&NAT_LITERAL_NAMES)?;
-                    self.dep_graph.owner[idx] = NO_DEPS_LEAF;
-                }
-                Node::Str(_) => {
-                    self.string_literal_support()?;
-                    self.dep_graph.owner[idx] = NO_DEPS_LEAF;
-                }
-                _ => {
-                    self.dep_graph.owner[idx] = NO_DEPS_LEAF;
-                }
-            }
-        }
-        Ok(())
-    }
-    /// `check_dependencies_for` on its worklist `todo` for a queued job `owner_id`.
-    fn check_dependencies_job(&mut self, todo: &mut Vec<Expr>, owner_id: u32) -> Result<()> {
-        enum SlowDep {
-            Const(Name),
-            Proj(Name, Expr),
-            Nat,
-            Str,
-        }
-        enum StepResult {
-            Next(usize, u32),
-            Pop,
-            Slow(SlowDep),
-        }
-        #[inline(always)]
-        fn tail_child(c: Expr, owner_id: u32, dep_graph: &mut DepGraph) -> StepResult {
-            let idx = c as usize;
-            let prev = dep_graph.owner[idx];
-            if prev == owner_id || prev == NO_DEPS_LEAF {
-                StepResult::Pop
-            } else if prev < NO_DEPS_LEAF {
-                dep_graph.record_edge(prev, owner_id);
-                StepResult::Pop
-            } else {
-                StepResult::Next(idx, prev)
-            }
-        }
-        #[inline(always)]
-        fn step(
-            idx: usize,
-            node: &Node,
-            owner_id: u32,
-            dep_graph: &mut DepGraph,
-            todo: &mut Vec<Expr>,
-        ) -> StepResult {
-            match node {
-                Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => {
-                    let (a, b) = (*a, *b);
-                    dep_graph.owner[idx] = owner_id;
-                    push_job_child(a, owner_id, dep_graph, todo);
-                    tail_child(b, owner_id, dep_graph)
-                }
-                Node::Let(a, b, c) => {
-                    let (a, b, c) = (*a, *b, *c);
-                    dep_graph.owner[idx] = owner_id;
-                    push_job_child(a, owner_id, dep_graph, todo);
-                    push_job_child(b, owner_id, dep_graph, todo);
-                    tail_child(c, owner_id, dep_graph)
-                }
-                Node::Const(n, _) => StepResult::Slow(SlowDep::Const(*n)),
-                Node::Proj(n, _, a) => StepResult::Slow(SlowDep::Proj(*n, *a)),
-                Node::Nat(_) => StepResult::Slow(SlowDep::Nat),
-                Node::Str(_) => StepResult::Slow(SlowDep::Str),
-                _ => {
-                    dep_graph.owner[idx] = NO_DEPS_LEAF;
-                    StepResult::Pop
-                }
-            }
-        }
-        loop {
-            let nodes = self.t.nodes.unfrozen_tail();
-            let slow: Option<(usize, u32, SlowDep)> = if !nodes.is_empty() {
-                let dep_graph = &mut self.dep_graph;
-                let mut hit = None;
-                'walk_fast: while let Some(e) = todo.pop() {
-                    let mut idx = e as usize;
-                    let mut prev = dep_graph.owner[idx];
-                    if prev == owner_id || prev == NO_DEPS_LEAF {
-                        continue;
-                    }
-                    if prev < NO_DEPS_LEAF {
-                        dep_graph.record_edge(prev, owner_id);
-                        continue;
-                    }
-                    loop {
-                        match step(idx, &nodes[idx], owner_id, dep_graph, todo) {
-                            StepResult::Next(next_idx, next_prev) => {
-                                idx = next_idx;
-                                prev = next_prev;
-                            }
-                            StepResult::Pop => break,
-                            StepResult::Slow(kind) => {
-                                hit = Some((idx, prev, kind));
-                                break 'walk_fast;
-                            }
-                        }
-                    }
-                }
-                hit
-            } else {
-                let mut hit = None;
-                'walk_slow: while let Some(e) = todo.pop() {
-                    let mut idx = e as usize;
-                    let mut prev = self.dep_graph.owner[idx];
-                    if prev == owner_id || prev == NO_DEPS_LEAF {
-                        continue;
-                    }
-                    if prev < NO_DEPS_LEAF {
-                        self.dep_graph.record_edge(prev, owner_id);
-                        continue;
-                    }
-                    loop {
-                        match step(idx, &self.t.nodes[idx], owner_id, &mut self.dep_graph, todo) {
-                            StepResult::Next(next_idx, next_prev) => {
-                                idx = next_idx;
-                                prev = next_prev;
-                            }
-                            StepResult::Pop => break,
-                            StepResult::Slow(kind) => {
-                                hit = Some((idx, prev, kind));
-                                break 'walk_slow;
-                            }
-                        }
-                    }
-                }
-                hit
-            };
-            let Some((idx, prev, kind)) = slow else {
-                return Ok(());
-            };
-            match kind {
-                SlowDep::Const(n) => {
-                    if prev == u32::MAX {
-                        self.get_dependency(n)?;
-                    }
-                    let dep = self.dep_graph.name_to_job.get(n as usize).copied().unwrap_or(u32::MAX);
-                    if dep < NO_DEPS_LEAF {
-                        self.dep_graph.owner[idx] = dep;
-                        self.dep_graph.record_edge(dep, owner_id);
-                    } else {
-                        self.dep_graph.owner[idx] = NO_DEPS_LEAF;
-                    }
-                }
-                SlowDep::Proj(n, a) => {
-                    if prev == u32::MAX {
-                        self.get_dependency(n)?;
-                    }
-                    self.dep_graph.owner[idx] = owner_id;
-                    if let Some(&dep) = self.dep_graph.name_to_job.get(n as usize) {
-                        self.dep_graph.record_edge(dep, owner_id);
-                    }
-                    push_job_child(a, owner_id, &mut self.dep_graph, todo);
-                }
-                SlowDep::Nat => {
-                    if prev == u32::MAX {
-                        self.literal_dependencies(&NAT_LITERAL_NAMES)?;
-                    }
-                    self.dep_graph.owner[idx] = NO_DEPS_LEAF;
-                }
-                SlowDep::Str => {
-                    if prev == u32::MAX {
-                        self.string_literal_support()?;
-                    }
-                    self.dep_graph.owner[idx] = NO_DEPS_LEAF;
-                }
-            }
-        }
-    }
     fn mark_dependency(&mut self, e: Expr) -> bool {
         let old = self.dependencies.replace(e as usize, true);
         if !old && self.transaction.is_some() { self.dependency_undo.push(e as usize); }
@@ -2443,7 +2125,6 @@ impl Input {
     fn clear_dependencies(&mut self) {
         self.recording_deps = false;
         self.dependencies.clear();
-        self.dep_graph.owner.clear();
         self.string_package = false;
     }
     fn literal_dependencies(&self, names: &[&str]) -> Result<()> {
@@ -2770,11 +2451,11 @@ impl Input {
             return Ok(());
         }
         let jobs = std::mem::take(&mut self.jobs);
-        let graph = std::mem::take(&mut self.dep_graph);
+        self.dep_graph = DepGraph::default();
         let failed = std::mem::replace(&mut self.transaction_failed, true);
         let mut in_flight: Option<InFlightBatch> = None;
         let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let active = self.dispatch_batch(jobs, graph, store_budget, self.threads.get(), false, use_ns_order)?;
+            let active = self.dispatch_batch(jobs, store_budget, self.threads.get(), false, use_ns_order)?;
             in_flight = Some(active);
             self.settle_in_flight(&mut in_flight, None)
         }));
@@ -2801,7 +2482,6 @@ impl Input {
     fn dispatch_batch(
         &mut self,
         jobs: Vec<Job>,
-        graph: DepGraph,
         store_budget: usize,
         max_workers: usize,
         with_helper: bool,
@@ -2814,7 +2494,6 @@ impl Input {
         let jobs = std::sync::Arc::new(jobs);
         let reordered = jobs.len() >= REORDER_MIN_JOBS;
         let order = std::sync::Arc::new(if reordered {
-            drop(graph);
             let mut order = if use_ns_order {
                 ns_order_fast(&jobs, &self.env)
             } else {
@@ -2825,7 +2504,6 @@ impl Input {
             order.sort_by_key(|&i| jobs[i].context.generation);
             order
         } else {
-            drop(graph);
             (0..jobs.len()).collect()
         });
         let (env, snapshot) = self.env.snapshot_for_checking();
@@ -2986,7 +2664,7 @@ pub(crate) const STACK_BYTES: usize = 1 << 30;
 const STORE_BYTES: usize = 216 << 20;
 /// Smaller per-worker store budget while streaming concurrently with ingest (before
 /// ingest tables are released at EOF), keeping mid-stream RSS within the EOF peak.
-const STREAM_STORE_BYTES: usize = 192 << 20;
+const STREAM_STORE_BYTES: usize = 152 << 20;
 /// Minimum queued declarations before dispatching a streaming batch during `read_inner`.
 const STREAM_BATCH: usize = 65_536;
 /// Hard cap on un-frozen expression tail nodes while a streaming batch is in flight.
@@ -4511,7 +4189,7 @@ mod tests {
             }).unwrap();
         }
         let jobs = std::mem::take(&mut input.jobs);
-        let mut in_flight = Some(input.dispatch_batch(jobs, DepGraph::default(), STORE_BYTES, 1, false, false).unwrap());
+        let mut in_flight = Some(input.dispatch_batch(jobs, STORE_BYTES, 1, false, false).unwrap());
         input.t.node(Node::Pi(arrow, arrow));
         let error = input.settle_in_flight(&mut in_flight, None).unwrap_err().to_string();
         assert!(error.contains("cov2_wrong"), "{error}");
@@ -4763,7 +4441,7 @@ mod tests {
         let mut input = input_with(1);
         declare_identities(&mut input, "sv_", 4);
         let jobs = std::mem::take(&mut input.jobs);
-        let mut in_flight = Some(input.dispatch_batch(jobs, DepGraph::default(), STORE_BYTES, 1, false, false).unwrap());
+        let mut in_flight = Some(input.dispatch_batch(jobs, STORE_BYTES, 1, false, false).unwrap());
         let label = input.env.decls_label();
         let first = input.env.name_map()["fd_sv_0"];
         let template = (**input.env.decls().get(&first).unwrap()).clone();
@@ -4794,7 +4472,7 @@ mod tests {
         let mut input = input_with(1);
         declare_identities(&mut input, "si_", 4);
         let jobs = std::mem::take(&mut input.jobs);
-        let active = input.dispatch_batch(jobs, DepGraph::default(), STORE_BYTES, 1, true, false).unwrap();
+        let active = input.dispatch_batch(jobs, STORE_BYTES, 1, true, false).unwrap();
         let terms = std::mem::take(&mut input.t);
         input.abort_in_flight(active);
         assert!(!input.env.held());
