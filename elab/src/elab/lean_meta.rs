@@ -2608,6 +2608,28 @@ pub fn begin_learning() {
     if let Some(mut meta) = Meta::<crate::meta::Meta>::enter_alone() { meta.rt.begin_learning(); }
 }
 
+pub use precompiled::{HotNative, compile_native};
+
+/// Start background native compilation for hot module `module` (a build module or non-core dependency image).
+pub fn start_hot_native<C: Core>(e: &mut Elab<C>, module: &str) -> HotNative {
+    let Some(mut meta) = Meta::enter(e) else { return HotNative::Skip };
+    let res = match env::start_hot_build_module(&mut meta.rt, module) {
+        Some(res) => res,
+        None => precompiled::start_hot_image(&mut meta.rt, module),
+    };
+    if matches!(res, HotNative::Compiling(..)) {
+        image_index::release_ir_pages(&meta.rt.host.im);
+        image_index::release_ranges(meta.rt.host.exts.mapped_build_regions());
+    }
+    res
+}
+
+/// Load a finished hot module's compiled shared library into the runtime (updating already-resolved call slots).
+pub fn finish_hot_native<C: Core>(e: &mut Elab<C>, module: &str, lib: &std::path::Path) -> usize {
+    let Some(mut meta) = Meta::enter(e) else { return 0 };
+    precompiled::load_existing(&mut meta.rt, module, lib)
+}
+
 /// Leave what this forked process learned, building `module`, in `dir` for its zygote ([`absorb_learned`]).
 pub fn save_learned(dir: &std::path::Path, module: &str) {
     let Some(meta) = Meta::<crate::meta::Meta>::enter_alone() else { return };
@@ -2616,15 +2638,40 @@ pub fn save_learned(dir: &std::path::Path, module: &str) {
         let m = m.borrow();
         meta.rt.learned().into_iter().map(|(n, a, c)| (n, if in_ranges(&m, a) { a } else { 0 }, c)).collect()
     });
-    let bytes = bincode::serialize(&(learned, meta.rt.learned_slots())).expect("encode what a process learned");
+    let mut hot_by_mod: FxHashMap<String, u32> = Default::default();
+    let mut img_regions: Option<Vec<(usize, usize, usize)>> = None;
+    for (name, addr, count) in meta.rt.learned_hot_ir() {
+        if let Some(owner) = env::ir_owner_module(&meta.rt, &name) {
+            let entry = hot_by_mod.entry(owner.to_string()).or_default();
+            *entry = entry.saturating_add(count);
+        } else if addr != 0 {
+            let regions = img_regions.get_or_insert_with(|| {
+                let mut v: Vec<(usize, usize, usize)> = meta.rt.host.im.modules().iter().enumerate()
+                    .filter(|(i, m)| m.ir.size > 0 && !meta.rt.host.core_modules.contains(i))
+                    .map(|(i, m)| (m.ir.begin, m.ir.begin + m.ir.size, i))
+                    .collect();
+                v.sort_unstable_by_key(|r| r.0);
+                v
+            });
+            let pos = regions.partition_point(|r| r.0 <= addr);
+            if pos > 0 && addr < regions[pos - 1].1 {
+                let m = name_string(meta.rt.host.im.modules()[regions[pos - 1].2].name);
+                let entry = hot_by_mod.entry(m).or_default();
+                *entry = entry.saturating_add(count);
+            }
+        }
+    }
+    let hot: Vec<(String, u32)> = hot_by_mod.into_iter().collect();
+    let bytes = bincode::serialize(&(learned, meta.rt.learned_slots(), hot)).expect("encode what a process learned");
     std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
     let path = dir.join(format!("{module}.bin"));
     let tmp = dir.join(format!("{module}.tmp"));
     std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &path)).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
 }
 
-/// What a forked process learned ([`save_learned`]): its functions, and the slots of native code it resolved.
-pub type Learned = (Vec<lean_rt::learned::Learned>, Vec<(usize, u32)>);
+/// What a forked process learned ([`save_learned`]): its functions, the slots of native code it resolved,
+/// and sampled interpreted-IR hotness counts by owning module.
+pub type Learned = (Vec<lean_rt::learned::Learned>, Vec<(usize, u32)>, Vec<(String, u32)>);
 
 /// Take what the processes forked from this one learned (their [`save_learned`] rows): the declarations, prepared code
 /// and resolved slots the processes forked next inherit. Returns the declarations added, the functions prepared and the

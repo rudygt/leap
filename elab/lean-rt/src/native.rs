@@ -632,11 +632,14 @@ impl<H: Host> Rt<H> {
                     let f = self.fun_id(name);
                     dec(name);
                     let fun = &self.fns[f as usize];
+                    if fun.native.is_some() {
+                        continue;
+                    }
                     if fun.head.is_some() && matches!(fun.kind, Kind::Ir) && !fun.host {
                         self.set_native(f, n, fd.nparams > 0);
                         loaded.functions += 1;
                     } else {
-                        self.native.as_mut().unwrap().pending_named.insert(f, (n, fd.nparams > 0));
+                        self.native.as_mut().unwrap().pending_named.entry(f).or_insert((n, fd.nparams > 0));
                     }
                     continue;
                 };
@@ -681,7 +684,7 @@ impl<H: Host> Rt<H> {
         if !matches!(fun.kind, Kind::Ir) || fun.host {
             return;
         }
-        if let Some((n, params)) = st.pending_named.remove(&f) {
+        if let Some(&(n, params)) = st.pending_named.get(&f) {
             self.set_native(f, n, params);
             return;
         }

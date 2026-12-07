@@ -87,7 +87,7 @@ fn cheap(pid: u32, parent: Option<u32>) -> io::Result<Result<Cheap, Process>> {
     let flags: u64 = fields.split_whitespace().nth(6).expect("proc stat flags").parse().expect("numeric flags");
     if name == "leap-elab" {
         let args = fs::read(path.join("cmdline"))?;
-        if let Some(role @ (b"build-worker" | b"kernel-worker" | b"native-env")) = args.split(|b| *b == 0).nth(1) {
+        if let Some(role @ (b"build-worker" | b"kernel-worker" | b"native-env" | b"compile-native")) = args.split(|b| *b == 0).nth(1) {
             name = String::from_utf8_lossy(role).into_owned();
         }
     }

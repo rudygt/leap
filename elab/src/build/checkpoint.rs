@@ -353,6 +353,12 @@ pub(super) struct Zygote<'a> {
     installed_count: usize,
     /// The modules whose processes' learned functions it took.
     learned: rustc_hash::FxHashSet<String>,
+    /// Cumulative sampled interpreted-IR counts by owning module across completed lanes.
+    hot_ir: rustc_hash::FxHashMap<String, u64>,
+    /// Modules already compiled, queued, or skipped for hot native JIT.
+    jit_started: rustc_hash::FxHashSet<String>,
+    /// Background `compile-native` child processes (`(module, lib_path, child)`).
+    jit_pending: Vec<(String, std::path::PathBuf, std::process::Child)>,
     /// The modules whose processes' parser reports it read.
     parser_reports: rustc_hash::FxHashSet<String>,
     /// The user's cache, which a plan's build takes modules from ([`Zygote::publish_cached`]), the modules it looked up
@@ -385,7 +391,7 @@ impl<'a> Zygote<'a> {
         let needs_verify = (0..n).map(|k| lane.is_published(k)).collect();
         let mut zygote = Zygote { cx, layout, stripe, lane, held, settled: vec![false; n], trace, kernels: 0, root: lanes.root.clone(), restages: 0,
             simp_restages: 0, last_simp_file: None, inst_restages: 0, last_inst_file: None, installed_count: 0,
-            learned: Default::default(), cache,
+            learned: Default::default(), hot_ir: Default::default(), jit_started: Default::default(), jit_pending: Vec::new(), cache,
             uncached: vec![false; n], published: vec![None; n], parser_reports: Default::default(), progress, reported: vec![false; n], needs_verify };
         zygote.restage_inst();
         zygote
@@ -396,7 +402,8 @@ impl<'a> Zygote<'a> {
     pub(super) fn forget_in_lane(self) {
         let Zygote {
             cx: _, layout: _, stripe, lane, held: _, settled, trace, kernels: _, root, restages: _,
-            simp_restages: _, last_simp_file, inst_restages: _, last_inst_file, installed_count: _, learned, parser_reports, cache: _,
+            simp_restages: _, last_simp_file, inst_restages: _, last_inst_file, installed_count: _, learned,
+            hot_ir, jit_started, jit_pending, parser_reports, cache: _,
             uncached, published, progress, reported, needs_verify,
         } = self;
         drop(trace);
@@ -405,8 +412,17 @@ impl<'a> Zygote<'a> {
         drop(watch);
         std::mem::forget((
             stripe, selected, priority, owned, local, queue, imports, lp, claimed, gone,
-            settled, root, last_simp_file, last_inst_file, learned, parser_reports, uncached, published, reported, needs_verify,
+            settled, root, last_simp_file, last_inst_file, learned, hot_ir, jit_started, jit_pending,
+            parser_reports, uncached, published, reported, needs_verify,
         ));
+    }
+
+    /// Reap or stop any background hot-module native compiler processes at the end of a build.
+    pub(super) fn finish_jit(&mut self) {
+        for (_, _, mut child) in self.jit_pending.drain(..) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     /// How many selected modules remain unpublished (still needing elaboration or conversion).
@@ -558,6 +574,7 @@ impl<'a> Zygote<'a> {
         }
         if remaining > 1 {
             self.absorb_learned();
+            self.poll_jit(remaining);
             self.absorb_parser_reports();
         }
         self.cx.e.m.info.prepare_for_fork(&self.cx.e.m.st.names);
@@ -694,9 +711,12 @@ impl<'a> Zygote<'a> {
             let Some(m) = path.file_stem().and_then(|s| s.to_str()).filter(|_| path.extension().is_some_and(|x| x == "bin")) else { continue };
             if self.learned.contains(m) { continue; }
             let bytes = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            let (rows, resolved): crate::elab::lean_meta::Learned = bincode::deserialize(&bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let (rows, resolved, hot): crate::elab::lean_meta::Learned = bincode::deserialize(&bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             learned.extend(rows);
             slots.extend(resolved);
+            for (owner, count) in hot {
+                *self.hot_ir.entry(owner).or_default() += u64::from(count);
+            }
             self.learned.insert(m.to_string());
             modules.push(m.to_string());
         }
@@ -711,6 +731,43 @@ impl<'a> Zygote<'a> {
             "after": modules.iter().map(|m| format!("{m}/write")).collect::<Vec<_>>(), "resource": "zygote"});
         std::io::Write::write_all(&mut self.trace, format!("{unit}\n").as_bytes()).expect("write the zygote's trace");
         eprintln!("[learned] {} modules' processes: {added} declarations, {prepared} functions prepared, {resolved} slots resolved", modules.len());
+    }
+
+    /// Load finished background hot-module native libraries into the zygote and start compiling the next
+    /// hottest interpreted module once it crosses the threshold.
+    fn poll_jit(&mut self, remaining: usize) {
+        let mut finished = Vec::new();
+        let mut still = Vec::new();
+        for (module, lib, mut child) in self.jit_pending.drain(..) {
+            match child.try_wait() {
+                Ok(Some(status)) => finished.push((module, lib, status.success())),
+                Ok(None) => still.push((module, lib, child)),
+                Err(_) => {}
+            }
+        }
+        self.jit_pending = still;
+        for (module, lib, ok) in finished {
+            if ok && lib.exists() {
+                crate::elab::lean_meta::finish_hot_native(&mut self.cx.e, &module, &lib);
+            }
+        }
+        let threshold = hot_native_threshold();
+        let min_remaining = if std::env::var_os("LEAP_HOT_NATIVE_THRESHOLD").is_some() { 2 } else { 32 };
+        while self.jit_pending.is_empty() && remaining >= min_remaining && self.jit_started.len() < 96 {
+            let next = self.hot_ir.iter()
+                .filter(|(m, c)| **c >= threshold && !self.jit_started.contains(m.as_str()))
+                .max_by_key(|(_, c)| **c)
+                .map(|(m, _)| m.clone());
+            let Some(module) = next else { break };
+            self.jit_started.insert(module.clone());
+            match crate::elab::lean_meta::start_hot_native(&mut self.cx.e, &module) {
+                crate::elab::lean_meta::HotNative::Ready(_) => {}
+                crate::elab::lean_meta::HotNative::Compiling(lib, child) => {
+                    self.jit_pending.push((module, lib, child));
+                }
+                crate::elab::lean_meta::HotNative::Skip => {}
+            }
+        }
     }
 
     /// Claim for lane `lane` the ready module of highest priority whose imports are settled: false when there is none.
@@ -1218,4 +1275,10 @@ fn simp_restage_threshold() -> usize {
 /// file ([`Zygote::restage_inst`]): `LEAP_INST_RESTAGE_NODES`, or by default 15,000.
 fn inst_restage_threshold() -> usize {
     std::env::var("LEAP_INST_RESTAGE_NODES").map_or(15_000, |v| v.parse().expect("LEAP_INST_RESTAGE_NODES is a number"))
+}
+
+/// Cumulative interpreted-IR samples (`IR_SAMPLE_PERIOD = 64` calls/loops per sample) before the zygote
+/// compiles an interpreted module to native code in a background process (`LEAP_HOT_NATIVE_THRESHOLD`).
+fn hot_native_threshold() -> u64 {
+    std::env::var("LEAP_HOT_NATIVE_THRESHOLD").map_or(2000, |v| v.parse().expect("LEAP_HOT_NATIVE_THRESHOLD is a number"))
 }

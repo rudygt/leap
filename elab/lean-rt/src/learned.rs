@@ -15,6 +15,9 @@ use crate::obj::*;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// One sample every `IR_SAMPLE_PERIOD` interpreted calls or self-tail-call iterations.
+pub(crate) const IR_SAMPLE_PERIOD: u32 = 64;
+
 /// What a process did since the fork, recorded as it happens: no step of learning visits every function.
 #[derive(Default)]
 pub(crate) struct Learning {
@@ -24,6 +27,8 @@ pub(crate) struct Learning {
     computed: Vec<u32>,
     /// The declarations it added, with their functions.
     decls: Vec<(u32, O)>,
+    /// Sampled call/loop counts of interpreted IR functions (`f -> samples`).
+    pub(crate) ir_samples: rustc_hash::FxHashMap<u32, u32>,
     /// The slots resolved before the fork: those after are its own ([`Rt::learned_slots`]).
     pub(crate) slots_at_fork: usize,
 }
@@ -47,8 +52,26 @@ impl<H: Host> Rt<H> {
     pub fn begin_learning(&mut self) {
         self.inherit_names();
         self.learning = Some(Box::new(Learning { slots_at_fork: self.resolved_count(), ..Learning::default() }));
+        self.ir_countdown = IR_SAMPLE_PERIOD;
         DECODED.lock().unwrap().clear();
         LEARNING.store(true, Ordering::Relaxed);
+    }
+
+    /// Sampled interpreted IR functions since [`Rt::begin_learning`]: `(name, decl_addr, samples)` for functions
+    /// that still have no native code.
+    pub fn learned_hot_ir(&self) -> Vec<(String, usize, u32)> {
+        let Some(l) = &self.learning else { return Vec::new() };
+        l.ir_samples
+            .iter()
+            .filter_map(|(&f, &count)| {
+                let fun = &self.fns[f as usize];
+                if count == 0 || !matches!(fun.kind, Kind::Ir) || fun.host || fun.native.is_some() {
+                    return None;
+                }
+                let addr = fun.head.as_ref().map_or(0, |h| h.source() as usize);
+                Some((self.name_of(f), addr, count))
+            })
+            .collect()
     }
 
     /// Whether this process is learning: it hands what it learns to its zygote rather than saving it.
@@ -141,3 +164,4 @@ impl<H: Host> Rt<H> {
         (added, prepared)
     }
 }
+

@@ -99,24 +99,213 @@ fn build_once(lib: &std::path::Path, build: impl FnOnce()) {
     }
 }
 
-/// Give the runtime the native code of module `module`, of IR declarations `decls` (an array, borrowed) in entries of
-/// content hash `content`: once per process, building its library first when no process has.
-pub(super) fn install<C: Core>(rt: &mut Rt<MetaHost<C>>, module: &str, name: Ref<'_, Name>, decls: Ref<'_, Array<Any>>, exports: &[(O, String)], content: [u8; 32]) {
-    let Some(toolchain) = rt.host.native_lib.clone() else { return };
-    if native_mode() == NativeMode::Off || LOADED.with(|l| l.borrow().contains(module)) { return; }
-    LOADED.with(|l| l.borrow_mut().insert(module.to_string()));
+/// Whether `module` already has native code loaded in this process.
+pub(super) fn is_loaded(module: &str) -> bool {
+    LOADED.with(|l| l.borrow().contains(module))
+}
+
+fn lib_path(toolchain: &std::path::Path, module: &str, content: [u8; 32]) -> (std::path::PathBuf, std::path::PathBuf) {
     let mut key = blake3::Hasher::new();
     key.update(toolchain.file_name().expect("the toolchain library's file").as_encoded_bytes());
     key.update(module.as_bytes());
     key.update(&content);
     let dir = cache_dir().join("native");
     let lib = dir.join("precompiled").join(format!("{}.so", lean_rt::native::hex(&key.finalize().as_bytes()[..16])));
+    (dir, lib)
+}
+
+fn emit_code(name: Ref<'_, Name>, decls: &[Ref<'_, lean_rt::views::IrDecl>], indirect: FxHashSet<String>) -> lean_native::ModuleCode {
+    lean_native::module_code(name.raw(), decls, indirect)
+}
+
+/// Outcome of starting background native compilation for a hot interpreted module.
+pub enum HotNative {
+    /// Already cached on disk and loaded immediately into the runtime.
+    Ready(usize),
+    /// Compiling out of process into the given `.so` path.
+    #[cfg_attr(test, allow(dead_code))]
+    Compiling(std::path::PathBuf, std::process::Child),
+    /// Not eligible or disabled.
+    Skip,
+}
+
+/// Load an already-built shared library `lib` for `module` into `rt` (once per process).
+pub(super) fn load_existing<C: Core>(rt: &mut Rt<MetaHost<C>>, module: &str, lib: &std::path::Path) -> usize {
+    if is_loaded(module) || native_mode() == NativeMode::Off { return 0; }
+    LOADED.with(|l| l.borrow_mut().insert(module.to_string()));
+    let loaded = rt.load_native(lib, &mut |n| (n.to_string() == module).then_some(ModuleSource::Declarations))
+        .unwrap_or_else(|e| panic!("native code for {module}: {e}"));
+    if std::env::var_os("LEAP_NATIVE_REPORT").is_some() {
+        eprintln!("[native] {module} (hot): {} functions installed at load", loaded.functions);
+    }
+    loaded.functions
+}
+
+/// Compile `module` from `decls` in a background child process (or load it immediately if cached),
+/// keeping the calling zygote single-threaded for `fork()`.
+pub(super) fn start_hot<C: Core>(
+    rt: &mut Rt<MetaHost<C>>,
+    module: &str,
+    name: Ref<'_, Name>,
+    decls: &[Ref<'_, lean_rt::views::IrDecl>],
+    content: [u8; 32],
+) -> HotNative {
+    let Some(toolchain) = rt.host.native_lib.clone() else { return HotNative::Skip };
+    if native_mode() == NativeMode::Off
+        || std::env::var_os("LEAP_HOT_NATIVE").is_some_and(|v| v == "0")
+        || decls.is_empty()
+        || is_loaded(module)
+    {
+        return HotNative::Skip;
+    }
+    let (dir, lib) = lib_path(&toolchain, module, content);
+    if lean_native::used(&lib) {
+        return HotNative::Ready(load_existing(rt, module, &lib));
+    }
+    let indirect: FxHashSet<String> = rt.not_from_ir().into_iter().collect();
+    let code = emit_code(name, decls, indirect);
+    let Ok(ll) = lean_native::write_module_ll(&code, &dir) else { return HotNative::Skip };
+    #[cfg(test)]
+    {
+        if lean_native::build_module_from_ll(&ll, &code.key, code.symbol(), &dir, &lib).is_ok() {
+            return HotNative::Ready(load_existing(rt, module, &lib));
+        }
+        return HotNative::Skip;
+    }
+    #[cfg(not(test))]
+    {
+        let Ok(exe) = std::env::current_exe() else {
+            let _ = std::fs::remove_file(&ll);
+            return HotNative::Skip;
+        };
+        let child = std::process::Command::new(exe)
+            .arg("compile-native")
+            .arg(&ll)
+            .arg(&code.key)
+            .arg(code.symbol())
+            .arg(&dir)
+            .arg(&lib)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        match child {
+            Ok(child) => HotNative::Compiling(lib, child),
+            Err(_) => {
+                let _ = std::fs::remove_file(&ll);
+                HotNative::Skip
+            }
+        }
+    }
+}
+
+/// Same as [`start_hot`] for a non-core dependency image already loaded in `rt.host.im`.
+pub(super) fn start_hot_image<C: Core>(rt: &mut Rt<MetaHost<C>>, module: &str) -> HotNative {
+    let Some(toolchain) = rt.host.native_lib.clone() else { return HotNative::Skip };
+    if native_mode() == NativeMode::Off
+        || std::env::var_os("LEAP_HOT_NATIVE").is_some_and(|v| v == "0")
+        || is_loaded(module)
+    {
+        return HotNative::Skip;
+    }
+    let Some(idx) = rt.host.im.modules().iter().enumerate().find_map(|(i, m)| {
+        (!rt.host.core_modules.contains(&i) && lean_rt::name::name_string(m.name) == module).then_some(i)
+    }) else {
+        return HotNative::Skip;
+    };
+    let path = rt.host.im.modules()[idx].path.clone();
+    let content = match lean_rt::native::image_hash(&path) {
+        Ok(h) => h,
+        Err(_) => {
+            let Ok(mut f) = std::fs::File::open(&path) else { return HotNative::Skip };
+            let mut h = blake3::Hasher::new();
+            if h.update_reader(&mut f).is_err() { return HotNative::Skip; }
+            *h.finalize().as_bytes()
+        }
+    };
+    let (dir, lib) = lib_path(&toolchain, module, content);
+    if lean_native::used(&lib) {
+        return HotNative::Ready(load_existing(rt, module, &lib));
+    }
+    // Skip images with @[export] declarations (precompiled::install handles stock-precompiled modules with C shims).
+    if let Ok(parts) = rt.host.im.olean(idx)
+        && parts.iter().any(|p| !exports(lean_rt::images::Images::entries(p.root, "Lean.exportAttr")).is_empty())
+    {
+        return HotNative::Skip;
+    }
+    let indirect: FxHashSet<String> = rt.not_from_ir().into_iter().collect();
+    let name = lean_rt::obj::Obj::<Name>::of_str(module);
+    let code = {
+        let Some(arr) = lean_rt::images::Images::ir_decls(&rt.host.im.modules()[idx]) else { return HotNative::Skip };
+        let decls: Vec<_> = arr.iter().collect();
+        if decls.is_empty() { return HotNative::Skip; }
+        emit_code(name.borrow(), &decls, indirect)
+    };
+    let Ok(ll) = lean_native::write_module_ll(&code, &dir) else { return HotNative::Skip };
+    #[cfg(test)]
+    {
+        if lean_native::build_module_from_ll(&ll, &code.key, code.symbol(), &dir, &lib).is_ok() {
+            return HotNative::Ready(load_existing(rt, module, &lib));
+        }
+        return HotNative::Skip;
+    }
+    #[cfg(not(test))]
+    {
+        let Ok(exe) = std::env::current_exe() else {
+            let _ = std::fs::remove_file(&ll);
+            return HotNative::Skip;
+        };
+        let child = std::process::Command::new(exe)
+            .arg("compile-native")
+            .arg(&ll)
+            .arg(&code.key)
+            .arg(code.symbol())
+            .arg(&dir)
+            .arg(&lib)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        match child {
+            Ok(child) => HotNative::Compiling(lib, child),
+            Err(_) => {
+                let _ = std::fs::remove_file(&ll);
+                HotNative::Skip
+            }
+        }
+    }
+}
+
+/// `leap-elab compile-native LL KEY SYMBOL DIR LIB`: compile a hot module's LLVM IR into `LIB`.
+pub fn compile_native(args: &[String]) {
+    let [ll, key, symbol, dir, lib] = args else {
+        panic!("leap-elab compile-native LL KEY SYMBOL DIR LIB");
+    };
+    if let Err(e) = lean_native::build_module_from_ll(
+        std::path::Path::new(ll),
+        key,
+        symbol,
+        std::path::Path::new(dir),
+        std::path::Path::new(lib),
+    ) {
+        eprintln!("[native] compile-native {lib}: {e}");
+        std::process::exit(1);
+    }
+}
+
+/// Give the runtime the native code of module `module`, of IR declarations `decls` (an array, borrowed) in entries of
+/// content hash `content`: once per process, building its library first when no process has.
+pub(super) fn install<C: Core>(rt: &mut Rt<MetaHost<C>>, module: &str, name: Ref<'_, Name>, decls: Ref<'_, Array<Any>>, exports: &[(O, String)], content: [u8; 32]) {
+    let Some(toolchain) = rt.host.native_lib.clone() else { return };
+    if native_mode() == NativeMode::Off || LOADED.with(|l| l.borrow().contains(module)) { return; }
+    LOADED.with(|l| l.borrow_mut().insert(module.to_string()));
+    let (dir, lib) = lib_path(&toolchain, module, content);
     build_once(&lib, || {
         // The compile's own instructions are this thread's; its tools' (opt, llc, the linker) are charged with them.
         let own = crate::instr::raw();
         let ((), tools) = crate::instr::charged_tools(|| {
             let decls: Vec<_> = decls.iter().map(|d| d.downcast::<lean_rt::views::IrDecl>().expect("an IR declaration")).collect();
-            let code = lean_native::module_code(name.raw(), &decls, rt.not_from_ir().into_iter().collect());
+            let code = emit_code(name, &decls, rt.not_from_ir().into_iter().collect());
             lean_native::build_module(&code, &dir, &lib).unwrap_or_else(|e| panic!("native code for {module}: {e}"));
         });
         if std::env::var_os("LEAP_NATIVE_REPORT").is_some() {

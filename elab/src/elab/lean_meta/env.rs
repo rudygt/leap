@@ -2001,9 +2001,36 @@ fn build_module_data<C: Core>(rt: &mut Rt<H<C>>, m: Name, private: bool) -> R<St
     {
         let n = super::syntax::lean_name_owned(&mut rt.host, m);
         let exports = super::precompiled::exports(module_private_entries(rt, &text, "Lean.exportAttr"));
-        super::precompiled::load(rt, &text, n.borrow(), unsafe { Ref::from_raw(decls).cast() }, &exports, content);
+        super::precompiled::load(rt, &text, n.borrow(), module_ir_array(decls), &exports, content);
     }
     Ok(d)
+}
+
+fn module_ir_array(decls: O) -> Ref<'static, lean_rt::view::Array<Any>> {
+    // SAFETY: `decls` comes from a mapped build artifact's `Section::Ir`, kept mapped for the build.
+    unsafe { Ref::from_raw(decls).cast() }
+}
+
+/// The build module that owns IR declaration `name` (if it belongs to a build module in `ir_owners`).
+pub(super) fn ir_owner_module<'a, C: Core>(rt: &'a Rt<H<C>>, name: &str) -> Option<&'a str> {
+    let owners = rt.host.exts.ir_owners.get(ir_name_key_str(name))?;
+    let id = *owners.as_slice().first()?;
+    rt.host.exts.module_names.names.get(id.0 as usize).map(|s| s.as_ref())
+}
+
+/// Start background native compilation for hot build module `module` if it is installed in the zygote.
+pub(super) fn start_hot_build_module<C: Core>(rt: &mut Rt<H<C>>, module: &str) -> Option<super::precompiled::HotNative> {
+    let decls = module_ir_entries(rt, module, "Lean.IR.declMapExt")?;
+    let &content = rt.host.exts.module_names.ids.get(module).and_then(|id| rt.host.exts.module_entries_content.get(id))?;
+    if !super::precompiled::exports(module_private_entries(rt, module, "Lean.exportAttr")).is_empty() {
+        return Some(super::precompiled::HotNative::Skip);
+    }
+    let name = Obj::<lean_rt::views::Name>::of_str(module);
+    let decls: Vec<_> = module_ir_array(decls)
+        .iter()
+        .filter_map(|d| d.downcast::<lean_rt::views::IrDecl>().ok())
+        .collect();
+    Some(super::precompiled::start_hot(rt, module, name.borrow(), &decls, content))
 }
 
 /// A Lean array in import order. Its image fields are already persistent. The cache's own reference

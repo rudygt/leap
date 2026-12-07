@@ -922,6 +922,8 @@ pub struct Rt<H: Host> {
     pub(crate) taken: rustc_hash::FxHashMap<usize, O>,
     /// What this forked process learns for its parent ([`crate::learned`]).
     pub(crate) learning: Option<Box<crate::learned::Learning>>,
+    /// Countdown to the next interpreted-IR hotness sample (`u32::MAX` when not learning).
+    pub(crate) ir_countdown: u32,
     /// The key of the function directory the imports were numbered by, when they come from or go to the directory
     /// cache: runs under the same key number every imported function alike.
     pub(crate) directory_key: Option<blake3::Hash>,
@@ -929,7 +931,7 @@ pub struct Rt<H: Host> {
 
 impl<H: Host> Rt<H> {
     pub fn new(host: H) -> Self {
-        Rt { name_prefixes: Vec::new(), registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Vec::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, prepared: None, taken: Default::default(), learning: None, directory_key: None }
+        Rt { name_prefixes: Vec::new(), registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Vec::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, prepared: None, taken: Default::default(), learning: None, ir_countdown: u32::MAX, directory_key: None }
     }
 
     /// Replace the temporary cold-load name hash map with a compact imported `FunctionIndex` and trim slack.
@@ -1929,6 +1931,25 @@ impl<H: Host> Rt<H> {
         r
     }
 
+    #[inline(always)]
+    fn tick_ir(&mut self, f: u32) {
+        self.ir_countdown = self.ir_countdown.wrapping_sub(1);
+        if self.ir_countdown == 0 {
+            self.sample_ir(f);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sample_ir(&mut self, f: u32) {
+        if let Some(l) = &mut self.learning {
+            self.ir_countdown = crate::learned::IR_SAMPLE_PERIOD;
+            *l.ir_samples.entry(f).or_default() += 1;
+        } else {
+            self.ir_countdown = u32::MAX;
+        }
+    }
+
     /// Run `f`'s flattened body on arguments `args`, in a new frame.
     fn enter(&mut self, f: u32, code: &'static Prog, args: &[u64]) -> R<u64> {
         let base = self.frames.len();
@@ -2231,6 +2252,7 @@ impl<H: Host> Rt<H> {
     /// callee's frame follows the words of its return ([`RET`]: the caller's body, its frame, the operation after
     /// the call, and the result variable), and `depth` counts the calls the loop is in.
     fn run(&mut self, mut p: &'static Prog, mut fp: *mut u64) -> R<u64> {
+        self.tick_ir(self.current());
         let mut depth = 0usize;
         let (mut ops, mut args, mut tables) = (p.ops.as_ptr(), p.args.as_ptr(), p.tables.as_ptr());
         // Sampling charges inline primitives to their caller, as it does inlined IR bodies.
@@ -2294,6 +2316,7 @@ impl<H: Host> Rt<H> {
                         if fixed + n as usize == arity
                             && let Entry::Ir(q) = unsafe { *self.entry.get_unchecked(g as usize) }
                         {
+                            self.tick_ir(g);
                             if let Some(pr) = &mut self.profile { pr.call(&self.frames); }
                             let nfp = if tail {
                                 // The argument variables overlap the caller's replacement frame.
@@ -2364,6 +2387,7 @@ impl<H: Host> Rt<H> {
                     if let Entry::Ir(q) = unsafe { *self.entry.get_unchecked(g as usize) }
                         && !self.trace
                     {
+                        self.tick_ir(g);
                         if let Some(pr) = &mut self.profile { pr.call(&self.frames); }
                         // Arguments can overlap the replacement frame. Its return words remain below fp.
                         let nfp = unsafe { with_vals(fp, sl!(a, n), |values| {
@@ -2386,6 +2410,7 @@ impl<H: Host> Rt<H> {
                     if let Entry::Ir(q) = unsafe { *self.entry.get_unchecked(g as usize) }
                         && !self.trace
                     {
+                        self.tick_ir(g);
                         if let Some(pr) = &mut self.profile { pr.call(&self.frames); }
                         let nfp = self.stack.frame(q, RET)?;
                         unsafe { copy_args(nfp, fp, sl!(a, n)) };
@@ -2617,6 +2642,7 @@ impl<H: Host> Rt<H> {
                     pc = next as *const Op;
                 }
                 Op::TailSelf { a, n } => {
+                    self.tick_ir(self.current());
                     for pair in sl!(a, 2 * n).chunks_exact(2) {
                         wr!(pair[0], unsafe { val(fp, pair[1]) });
                     }
@@ -5098,6 +5124,23 @@ mod tests {
         assert!(rt.fns[f as usize].head.is_some());
     }
 
+    #[test]
+    fn hot_ir_samples_record_interpreted_calls() {
+        let mut rt = Rt::new(TestHost);
+        let f = ir(&mut rt, "hot_callee", 1, vec![Op::Ret { y: 0 }], vec![]);
+        for _ in 0..200 {
+            assert_eq!(rt.call(f, &[42]).unwrap(), 42);
+        }
+        assert!(rt.learned_hot_ir().is_empty());
+        rt.begin_learning();
+        for _ in 0..(crate::learned::IR_SAMPLE_PERIOD * 5) {
+            assert_eq!(rt.call(f, &[42]).unwrap(), 42);
+        }
+        let hot = rt.learned_hot_ir();
+        assert_eq!(hot.len(), 1);
+        assert_eq!(hot[0].0, "hot_callee");
+        assert_eq!(hot[0].2, 5);
+    }
 }
 
 /// `lean_apply_n` from C code that this runtime called ([`Rt::call_foreign`]): `c` and `args` owned.
@@ -5117,4 +5160,5 @@ unsafe fn call_export_from_c<H: Host>(rt: *mut (), name: *const u8, args: &[u64]
     };
     dec(n);
     rt.call(f, args)
+
 }

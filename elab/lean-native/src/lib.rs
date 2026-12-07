@@ -105,6 +105,12 @@ pub struct ModuleCode {
     symbol: String,
 }
 
+impl ModuleCode {
+    pub fn symbol(&self) -> &str {
+        &self.symbol
+    }
+}
+
 /// Module `name`'s code from its IR declarations `decls`, the functions the runtime does not run from their IR
 /// (`indirect`) called through its table.
 pub fn module_code(name: O, decls: &[Ref<'_, IrDecl>], indirect: rustc_hash::FxHashSet<String>) -> ModuleCode {
@@ -122,6 +128,51 @@ pub fn build_module(code: &ModuleCode, dir: &Path, lib: &Path) -> Result<(), Str
     let bin = tools();
     let obj = object(&bin, &code.ll, &code.key, dir)?;
     link(&bin, &dir.join("work"), std::slice::from_ref(&code.symbol), &[obj], lib, false)
+}
+
+/// Write `code`'s LLVM IR into `dir/work` for out-of-process compilation ([`build_module_from_ll`]).
+pub fn write_module_ll(code: &ModuleCode, dir: &Path) -> Result<PathBuf, String> {
+    let work = dir.join("work");
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let ll = work.join(format!("{}-{}.ll", code.key, std::process::id()));
+    std::fs::write(&ll, &code.ll).map_err(|e| e.to_string())?;
+    Ok(ll)
+}
+
+/// Compile LLVM IR file `ll` (removing it on exit) into `lib`, serialized by a lock file beside `lib`
+/// and sharing `dir/objects/{key}.o`.
+pub fn build_module_from_ll(ll: &Path, key: &str, symbol: &str, dir: &Path, lib: &Path) -> Result<(), String> {
+    struct RemoveOnDrop<'a>(&'a Path);
+    impl Drop for RemoveOnDrop<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0);
+        }
+    }
+    let _cleanup = RemoveOnDrop(ll);
+    if used(lib) {
+        return Ok(());
+    }
+    if let Some(parent) = lib.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let lock_path = lib.with_extension("lock");
+    let lock = std::fs::File::options().create(true).append(true).open(&lock_path).map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    if used(lib) {
+        return Ok(());
+    }
+    let objects_dir = dir.join("objects");
+    let work = dir.join("work");
+    std::fs::create_dir_all(&objects_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let bin = tools();
+    let obj = objects_dir.join(format!("{key}.o"));
+    if !used(&obj) {
+        compile(&bin, ll, &obj, false)?;
+    }
+    link(&bin, &work, &[symbol.to_string()], &[obj], lib, false)?;
+    let _ = std::fs::remove_file(&lock_path);
+    Ok(())
 }
 
 /// The C definitions of a module's `@[export]` declarations (`emit::emit_exports`): its LLVM IR and the key its library
