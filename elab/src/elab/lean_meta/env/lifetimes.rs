@@ -125,7 +125,7 @@ pub(in crate::elab::lean_meta) const WARMED_SCOPED_EXTENSIONS: &[&str] = &[
 pub(in crate::elab::lean_meta) fn scoped_prefixes<C: Core>(rt: &mut Rt<H<C>>, e: &crate::elab::Elab<crate::meta::Meta>, targets: &[u32])
     -> R<Vec<(&'static str, u32, usize)>>
 {
-    let Some(&first) = targets.first() else { return Ok(Vec::new()) };
+    if targets.is_empty() { return Ok(Vec::new()); }
     let names = &e.m.st.names;
     let images: FxHashMap<_, _> = module_indices(rt).iter().filter_map(|(text, &image)| {
         let mut native = Name::ANON;
@@ -133,37 +133,73 @@ pub(in crate::elab::lean_meta) fn scoped_prefixes<C: Core>(rt: &mut Rt<H<C>>, e:
         Some((native, image))
     }).collect();
     let modules = e.m.modules.as_ref().expect("the build's modules");
+    // Stop each target's warmable image prefix before any image with pending initializers so warming never
+    // runs an initializer outside the startup roots' closure (`assert_initializers_pending`).
     let chains: Vec<Vec<(usize, bool)>> = targets.iter().map(|&target| {
         let visible = modules.visible(target);
         modules.import_order(target, &visible).into_iter().filter(|&(module, _)| module != modules.name(target))
-            .map_while(|(module, private)| images.get(&module).map(|&image| (image, private))).collect()
+            .map_while(|(module, private)| {
+                let &image = images.get(&module)?;
+                if rt.host.pending_inits.get(&image).is_some_and(|v| !v.is_empty()) { return None; }
+                Some((image, private))
+            }).collect()
     }).collect();
-    let first_chain = &chains[0];
+    // Pick up to `MAX_PREFIXES` deepest entry-array prefixes shared by at least `min_readers` targets (or all
+    // targets when fewer than `MIN_READERS`), so one small target (e.g. `Batteries.Init`) does not truncate
+    // warming for hundreds of Mathlib modules that share `Init + Std + Lean`.
+    const MIN_READERS: usize = 16;
+    const MAX_PREFIXES: usize = 4;
+    let min_readers = targets.len().min(MIN_READERS);
+    struct Node {
+        count: usize,
+        depth: usize,
+        example: usize,
+        children: FxHashMap<usize, usize>,
+    }
     let mut out = Vec::new();
     for &ext_name in WARMED_SCOPED_EXTENSIONS {
         let table = image_entry_table(rt, ext_name)?;
-        let with_entries = |sources: &[(usize, bool)]| -> Vec<O> {
-            sources.iter().filter(|&&(m, private)| table.has_entries(m, private)).filter_map(|&(m, private)| table.get(m, private)).collect()
-        };
-        let mut common = with_entries(first_chain);
-        if common.is_empty() { continue; }
-        for chain in &chains[1..] {
-            let arrays = with_entries(chain);
-            let shared = common.iter().zip(&arrays).take_while(|(a, b)| a == b).count();
-            common.truncate(shared);
-            if common.is_empty() { break; }
+        let mut nodes = vec![Node { count: 0, depth: 0, example: 0, children: FxHashMap::default() }];
+        for (ti, chain) in chains.iter().enumerate() {
+            let mut cur = 0usize;
+            for &(m, private) in chain {
+                if !table.has_entries(m, private) { continue; }
+                let Some(arr) = table.get(m, private) else { continue };
+                let key = arr as usize;
+                let next = if let Some(&c) = nodes[cur].children.get(&key) {
+                    c
+                } else {
+                    let id = nodes.len();
+                    let depth = nodes[cur].depth + 1;
+                    nodes.push(Node { count: 0, depth, example: ti, children: FxHashMap::default() });
+                    nodes[cur].children.insert(key, id);
+                    id
+                };
+                nodes[next].count += 1;
+                cur = next;
+            }
         }
-        if common.is_empty() { continue; }
-        // The first target's sources through the one holding the prefix's last entries.
-        let mut seen = 0;
-        let mut layer = 0;
-        for &(m, private) in first_chain {
-            layer = rt.host.exts.imports.extend(layer, ImportSource::Image(m, private));
-            if table.has_entries(m, private) {
-                seen += 1;
-                if seen == common.len() {
-                    out.push((ext_name, first, layer));
-                    break;
+        // Maximal nodes with `count >= min_readers` (no child also has `count >= min_readers`).
+        let mut maximal: Vec<(usize, usize, usize)> = Vec::new();
+        for (id, node) in nodes.iter().enumerate().skip(1) {
+            if node.count < min_readers { continue; }
+            if node.children.values().any(|&c| nodes[c].count >= min_readers) { continue; }
+            maximal.push((node.count * node.depth, id, node.example));
+        }
+        maximal.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        maximal.truncate(MAX_PREFIXES);
+        for (_, id, ti) in maximal {
+            let want_depth = nodes[id].depth;
+            let mut seen = 0;
+            let mut layer = 0;
+            for &(m, private) in &chains[ti] {
+                layer = rt.host.exts.imports.extend(layer, ImportSource::Image(m, private));
+                if table.has_entries(m, private) {
+                    seen += 1;
+                    if seen == want_depth {
+                        out.push((ext_name, targets[ti], layer));
+                        break;
+                    }
                 }
             }
         }

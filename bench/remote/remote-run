@@ -65,8 +65,9 @@ fi
 # A commit's compile check builds on the VM (there is no checkout here to check in place) from the repository and the
 # toolchains alone, whatever the VM: role `commit`, which takes no shared data and needs none of the seed's.
 [ -z "${REMOTE_COMMIT:-}" ] || [ "$role" != check ] || role=commit
-# The daily parts' long xlarge builds (lean, mathlib-all) take the VMs of role daily-xl (two of the gate VMs, which the
-# CI's two slots never use all of), so that they hold back neither validation, the mathlib part nor workers' jobs.
+# The daily parts' long xlarge builds (lean, mathlib-all) take the VMs of role daily-xl, kept for them, so that they hold
+# back neither validation, the mathlib part nor workers' jobs, and no CI shard waits out the restore of the disks they
+# leave.
 if [ "$role" = worker-xl ] && [ $# -ge 3 ] && [ "${1##*/}" = deps-part.sh ] && { [ "$3" = lean ] || [ "$3" = mathlib-all ]; }; then
   role=daily-xl
 fi
@@ -74,8 +75,12 @@ fi
 if [ "$role" = worker-xl ] && [ "${1##*/}" = mathlib-check.sh ]; then
   role=closure
 fi
-# The CI's shards (bench/gate/shard-*.sh, gate.sh's) take the gate VMs, each shard a whole one.
-case $role/${1##*/} in worker-xl/shard-*.sh) [ "${1%/*}" = bench/gate ] && role=gate ;; esac
+# A landing's xlarge staging of a commit (REMOTE_COMMIT: land's snapshot rebuild and export staging, which its push waits
+# for after a passing CI) takes the gate VMs, kept for landings, not the worker-xl ones workers' long jobs hold.
+[ -z "${REMOTE_COMMIT:-}" ] || [ "$role" != worker-xl ] || role=gate
+# The CI's shards (bench/gate/shard-*.sh, gate.sh's) and the reruns of their failing items (bench/gate/rerun.sh) take the
+# gate VMs, each a whole one.
+case $role/${1##*/} in worker-xl/shard-*.sh | worker-xl/rerun.sh) [ "${1%/*}" = bench/gate ] && role=gate ;; esac
 # A submitted job (REMOTE_JOB) runs its commit and snapshot, not the checkout as it is now.
 if [ -n "${REMOTE_JOB:-}" ]; then
   sha=$(cat "$REMOTE_JOB/sha")

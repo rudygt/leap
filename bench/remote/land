@@ -39,6 +39,20 @@
 set -euo pipefail
 # A caller's temporary directory may be gone or not ours (an agent harness's, removed on its restart): /tmp then.
 [ -d "${TMPDIR:-/tmp}" ] && [ -w "${TMPDIR:-/tmp}" ] || export TMPDIR=/tmp
+# `land warm` resumes the stopped gate VMs in the background and returns at once, so that a landing submitted within
+# the next 30 minutes (stop_idle's gate window) finds them up: a worker runs it when it starts its last test before
+# landing. Within 20 minutes of another warm it does nothing.
+if [ "${1:-}" = warm ]; then
+  . "$(dirname "$(readlink -f "$0")")/lib.sh"
+  if [ -n "$(find "$R/gate-warm" -mmin -20 2> /dev/null)" ]; then echo "land warm: gate VMs warmed in the last 20 minutes"; exit 0; fi
+  touch "$R/gate-warm"
+  for id in $(awk '$2 == "gate" {print $1}' "$R/pool.tsv"); do
+    [ -e "$R/stopped/$id" ] || continue
+    echo "land warm: resuming $id"
+    (vm_resume "$id" > /dev/null 2>&1 &)
+  done
+  exit 0
+fi
 case ${1:-} in submit|status|logs|wait|cancel) exec "$(dirname "$(readlink -f "$0")")/remote-job" "${1/#submit/submit-land}" "${@:2}" ;; esac
 [ -n "${REMOTE_VM:-}" ] ||
   { echo "land runs on your own VM: REMOTE_VM=<your VM> bench/remote/land (~/code/leap-scratch/remote/vms.tsv lists it)" >&2; exit 2; }
@@ -115,20 +129,6 @@ lower_budget() {
   fi
   rm -f "$table"
 }
-# apart: the candidates the CI passed this one apart from (the merge queue's OUT/apart.txt: a batch with them failed,
-# and the halves passed); once one of them is on main, the combination main would get is the one that failed, and land
-# stops so that its next run gates them together.
-cidir=
-apart() {
-  local c
-  [ -n "$cidir" ] && [ -s "$cidir/apart.txt" ] || return 0
-  for c in $(cat "$cidir/apart.txt"); do
-    if git merge-base --is-ancestor "$c" origin/main 2> /dev/null; then
-      echo "land: the CI passed this candidate only apart from ${c:0:12}, with which its batch failed ($cidir); that one is on main now: run land again to gate them together" >&2
-      exit 1
-    fi
-  done
-}
 # check: the merged tree compiles, every target (cargo check --all-targets, the tests included) and lean-meta's lake
 # build (remote-run's REMOTE_BUILD=check of the commit, on the caller's VM); a failure stops the landing.
 check() {
@@ -155,10 +155,9 @@ guard() {
       { echo "land: the compatibility guard failed (above)" >&2; exit 1; }
     return
   fi
-  cidir=$dir
   echo "land: the CI on ${head:0:10} through the merge queue, into $dir (its progress below)" >&2
   "$HOME/code/leap/bench/gate/gate.sh" "$head" "$dir" ||
-    { echo "land: the CI failed (above; its verdict in $dir/verdict.txt)" >&2; exit 1; }
+    { echo "land: the CI failed (above; its verdict in $dir/verdict.txt): run its failing items on your VM with the commands it ends with, then land again" >&2; exit 1; }
 }
 # sets SHA: the dependency sets made with SHA's elaborator (deps-sets.sh) into $staged, on the pool (the mathlib parts
 # need its xlarge VMs and the deps VM, not the caller's), resuming an earlier run for a revision of the same format.
@@ -342,7 +341,6 @@ while :; do
     (source "$remote/lib.sh" && shared_prepare) || { echo "land: preparing the shared data's next generation failed (above); not pushing" >&2; exit 1; }
   fi
   lower_budget
-  apart
   while ! git push -q origin "$head:main" 2> "$err"; do
     git fetch -q origin
     git merge-base --is-ancestor origin/main "$head" && { cat "$err"; echo "land: the push was rejected, not because main moved" >&2; exit 1; } >&2
@@ -356,7 +354,6 @@ while :; do
     else
       echo "land: main moved without source changes; pushing again" >&2
     fi
-    apart
     now=$(fingerprint "$head")
     if { [ "$now" != "$want" ] && [ "$now" != "$(fingerprint "$checked")" ]; } || leap_missing; then
       again=1

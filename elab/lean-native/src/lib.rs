@@ -170,7 +170,7 @@ pub fn build_module_from_ll(ll: &Path, key: &str, symbol: &str, dir: &Path, lib:
     if !used(&obj) {
         compile(&bin, ll, &obj, false)?;
     }
-    link(&bin, &work, &[symbol.to_string()], &[obj], lib, false)?;
+    link_in(&bin, &work, &[symbol.to_string()], &[obj], lib, false, true)?;
     let _ = std::fs::remove_file(&lock_path);
     Ok(())
 }
@@ -320,6 +320,10 @@ pub fn compile(bin: &Path, ll: &Path, obj: &Path, frame_pointers: bool) -> Resul
 /// through a temporary next to it. A profiling library (`profile`) keeps its symbol table for perf; any other has none
 /// (the loader needs only the dynamic symbols), so that the file is the code and data it maps.
 pub fn link(bin: &Path, work: &Path, symbols: &[String], objects: &[PathBuf], lib: &Path, profile: bool) -> Result<(), String> {
+    link_in(bin, work, symbols, objects, lib, profile, false)
+}
+
+fn link_in(bin: &Path, work: &Path, symbols: &[String], objects: &[PathBuf], lib: &Path, profile: bool, single_thread: bool) -> Result<(), String> {
     static LINKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = LINKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let ll = work.join(format!("index-{}-{n}.ll", std::process::id()));
@@ -327,7 +331,7 @@ pub fn link(bin: &Path, work: &Path, symbols: &[String], objects: &[PathBuf], li
     let index = ll.with_extension("o");
     compile(bin, &ll, &index, false)?;
     let tmp = lib.with_extension(format!("so.tmp{}-{n}", std::process::id()));
-    run(Command::new(bin.join("rust-lld")).args(["-flavor", "gnu", "-shared", "--gc-sections"]).args((!profile).then_some("--strip-all")).arg("-o").arg(&tmp).arg(&index).args(objects))?;
+    run(Command::new(bin.join("rust-lld")).args(["-flavor", "gnu", "-shared", "--gc-sections"]).args(single_thread.then_some("--threads=1")).args((!profile).then_some("--strip-all")).arg("-o").arg(&tmp).arg(&index).args(objects))?;
     std::fs::rename(&tmp, lib).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&index);
     Ok(())

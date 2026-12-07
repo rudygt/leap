@@ -1102,7 +1102,7 @@ pub fn case_tag<C: Core>(rt: &mut Rt<MetaHost<C>>, o: Ref) -> R<usize> {
     match k {
         K_EXPR | K_LEVEL => Ok(rt.host.hs.slot(d).tag as usize),
         // `ModuleData`'s one constructor, and a lazy simp trie's.
-        super::env::K_MODULE_DATA | super::simp::trie::lazy::K_LAZY_TRIE => Ok(0),
+        super::env::K_MODULE_DATA | super::simp::trie::lazy::K_LAZY_TRIE | super::simp::trie::lazy::K_LAZY_INST_TRIE => Ok(0),
         _ => trap(format!("case on an external object of kind {k}")),
     }
 }
@@ -1139,7 +1139,7 @@ fn proj_uncached<C: Core>(rt: &mut Rt<MetaHost<C>>, o: Ref, i: usize, k: usize, 
         return Ok(field);
     }
     // An artifact image's `ModuleData`, its fields made on first projection.
-    if k == super::simp::trie::lazy::K_LAZY_TRIE {
+    if k == super::simp::trie::lazy::K_LAZY_TRIE || k == super::simp::trie::lazy::K_LAZY_INST_TRIE {
         return super::simp::trie::lazy::field(rt, o, i).map(Ref::raw);
     }
     if k == super::env::K_MODULE_DATA {
@@ -1346,20 +1346,49 @@ pub fn expr_data<C: Core>(rt: &mut Rt<MetaHost<C>>, o: Ref) -> R<u64> {
     let t = case_tag(rt, o)?;
     let nobj = [1, 1, 1, 1, 2, 2, 3, 3, 4, 1, 2, 3][t];
     let v = match t {
-        tags::FVAR | tags::MVAR | tags::SORT | tags::CONST | tags::APP | tags::LAM | tags::FORALL | tags::LET => {
+        tags::FVAR | tags::MVAR | tags::SORT | tags::CONST | tags::APP | tags::LAM | tags::FORALL | tags::LET
+        | tags::BVAR | tags::MDATA | tags::PROJ => {
             use super::terms::constructors as c;
             let mut args = [Ref::scalar(0); 4];
-            let first = usize::from(matches!(t, tags::LAM | tags::FORALL | tags::LET));
+            let first = usize::from(matches!(t, tags::LAM | tags::FORALL | tags::LET | tags::MDATA));
             for (i, arg) in args.iter_mut().enumerate().take(nobj).skip(first) { *arg = proj(rt, o, i)?; }
             // The handle's fields are of the constructor's types.
-            unsafe {
+            let native: Option<u64> = unsafe {
                 match t {
-                    tags::FVAR | tags::MVAR => c::variable_data(args[0].cast(), t),
-                    tags::SORT => c::sort_data(rt, args[0].cast())?,
-                    tags::CONST => c::const_data(rt, args[0].cast(), args[1].cast())?,
-                    tags::APP => c::app_data(rt, args[0].cast(), args[1].cast())?,
-                    tags::LET => c::binding_data(rt, args[1].cast(), Some(args[2].cast()), args[3].cast())?,
-                    _ => c::binding_data(rt, args[1].cast(), None, args[2].cast())?,
+                    tags::BVAR => args[0].cast::<lean_rt::view::Nat>().small().filter(|&idx| idx < (1 << 20) - 1).map(|idx| {
+                        let h = lean_rt::name::mix_hash(7, idx as u64) as u32 as u64;
+                        h | (((idx as u64) + 1) << 44)
+                    }),
+                    tags::MDATA => {
+                        let ed = expr_data(rt, args[1])?;
+                        let depth = ((ed >> 32) & 255) + 1;
+                        let h = lean_rt::name::mix_hash(depth, ed as u32 as u64) as u32 as u64;
+                        Some(h | (depth.min(255) << 32) | (ed & !((255u64 << 32) | 0xffff_ffff)))
+                    }
+                    tags::PROJ => args[1].cast::<lean_rt::view::Nat>().small().map(|idx| -> R<u64> {
+                        let ed = expr_data(rt, args[2])?;
+                        let depth = ((ed >> 32) & 255) + 1;
+                        let s_hash = args[0].cast::<lean_rt::views::Name>().hash();
+                        let h = lean_rt::name::mix_hash(
+                            depth,
+                            lean_rt::name::mix_hash(s_hash, lean_rt::name::mix_hash(idx as u64, ed as u32 as u64)),
+                        ) as u32 as u64;
+                        Ok(h | (depth.min(255) << 32) | (ed & !((255u64 << 32) | 0xffff_ffff)))
+                    }).transpose()?,
+                    tags::FVAR | tags::MVAR => Some(c::variable_data(args[0].cast(), t)),
+                    tags::SORT => Some(c::sort_data(rt, args[0].cast())?),
+                    tags::CONST => Some(c::const_data(rt, args[0].cast(), args[1].cast())?),
+                    tags::APP => Some(c::app_data(rt, args[0].cast(), args[1].cast())?),
+                    tags::LET => Some(c::binding_data(rt, args[1].cast(), Some(args[2].cast()), args[3].cast())?),
+                    _ => Some(c::binding_data(rt, args[1].cast(), None, args[2].cast())?),
+                }
+            };
+            match native {
+                Some(v) => v,
+                None => {
+                    let args: Vec<u64> = (0..nobj).map(|i| proj(rt, o, i).map(|x| x.raw() as u64)).collect::<R<_>>()?;
+                    let r = super::owned(rt.call_borrowing(rt.host.hs.expr_ctor[t], &args))?;
+                    r.borrow().scalar_field::<u64>(r.borrow().num_objs(), 0)
                 }
             }
         }
@@ -1381,22 +1410,33 @@ pub fn native_term<C: Core>(rt: &mut Rt<MetaHost<C>>, o: Ref) -> R<Obj> {
     if !o.is_external() { return Ok(o.to_owned()); }
     let (k, _) = live(o)?;
     let t = case_tag(rt, o)?;
-    let (nobj, f) = match k {
-        K_EXPR => ([1, 1, 1, 1, 2, 2, 3, 3, 4, 1, 2, 3][t], rt.host.hs.expr_ctor[t]),
+    // Compacted images contain ordinary Lean objects, constructed directly with their cached computed
+    // `Expr.data` / `Level.data` fields without entering the Lean IR interpreter per AST node.
+    let (nobj, data, binder) = match k {
+        K_EXPR => {
+            let nobj = [1, 1, 1, 1, 2, 2, 3, 3, 4, 1, 2, 3][t];
+            let data = expr_data(rt, o)?;
+            let binder = (t == tags::LAM || t == tags::FORALL || t == tags::LET)
+                .then(|| sproj(rt, o, nobj, 8).map(|b| b as u8))
+                .transpose()?;
+            (nobj, data, binder)
+        }
         // `Level.zero` is the scalar 0.
         K_LEVEL if t == 0 => return Ok(Obj::scalar(0)),
-        K_LEVEL => ([0, 1, 2, 2, 1, 1][t], rt.host.hs.level_ctor[t]),
+        K_LEVEL => ([0, 1, 2, 2, 1, 1][t], level_data(rt, o)?, None),
         _ => return trap(format!("an external object of kind {k} as a term")),
     };
-    let fields: Vec<Ref> = (0..nobj).map(|i| proj(rt, o, i)).collect::<R<_>>()?;
-    let binder = (k == K_EXPR && (t == tags::LAM || t == tags::FORALL || t == tags::LET)).then(|| sproj(rt, o, nobj, 8)).transpose()?;
-    // Compacted images contain ordinary Lean objects, even when the runtime overrides a constructor
-    // with a native view. Transfer the references expected by the original constructor's signature.
-    let params = &rt.fns[f as usize].head.as_ref().expect("term constructor").params;
-    let mut args: Vec<u64> = fields.iter().copied().zip(params)
-        .map(|(x, p)| if p.ty.is_obj() && !p.borrow { x.to_owned().into_raw() as u64 } else { x.raw() as u64 }).collect();
-    args.extend(binder);
-    super::owned(rt.call_ir(f, &args))
+    let mut fields = Vec::with_capacity(nobj);
+    for i in 0..nobj {
+        fields.push(proj(rt, o, i)?.to_owned());
+    }
+    let scalar_sz = if binder.is_some() { 9 } else { 8 };
+    let mut ctor = Obj::ctor_of(t as u8, fields.into_iter(), scalar_sz);
+    ctor.set_scalar_field(nobj, 0, data);
+    if let Some(b) = binder {
+        ctor.set_scalar_field(nobj, 8, b);
+    }
+    Ok(ctor)
 }
 
 /// Lean's own object for an `Expr` handle.

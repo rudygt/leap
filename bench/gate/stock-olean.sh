@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# bench/gate/stock-olean.sh OUT: the CI's cases of stock .olean reuse (shard-core-tests.sh runs it), each a `leap build`
+# bench/gate/stock-olean.sh OUT: the CI's cases of stock .olean reuse (shard-checks.sh runs it), each a `leap build`
 # from a fresh HOME over Lake's own build of the project, leap's cache out of reach; OUT/results.jsonl gets a row per
 # case, {case, pass, detail}, which verdict.py checks (every case present and passing).
 #   convert     bench/gate/stock-olean/tiny: every module converted, stock's messages replayed; a rebuild does nothing

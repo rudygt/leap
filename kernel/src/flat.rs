@@ -79,17 +79,6 @@ pub(crate) struct Image {
 pub(crate) fn bad(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
-pub(crate) fn identity(path: &std::path::Path) -> io::Result<(u64, u64)> {
-    let metadata = path.metadata()?;
-    let modified = metadata
-        .modified()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| bad("export timestamp predates epoch"))?;
-    Ok((
-        metadata.len(),
-        u64::try_from(modified.as_nanos()).map_err(|_| bad("export timestamp out of range"))?,
-    ))
-}
 fn fingerprint() -> u64 {
     u64::from_str_radix(env!("KERNEL_BASE_ABI"), 16).expect("kernel ABI fingerprint")
 }
@@ -284,17 +273,6 @@ impl Image {
     }
     pub(crate) fn records(&self, id: usize) -> usize {
         self.sections[id - 1].bytes().len() / WIDTHS[id - 1] as usize
-    }
-    /// Read a base file into aligned heap storage and load it.
-    #[cfg(test)]
-    pub(crate) fn read(path: &std::path::Path, source: (u64, u64)) -> io::Result<Arc<Self>> {
-        let mut f = std::fs::File::open(path)?;
-        let len = usize::try_from(f.metadata()?.len()).map_err(|_| bad("kernel base too large"))?;
-        let mut words = Vec::new();
-        words.try_reserve_exact(len.div_ceil(8)).map_err(io::Error::other)?;
-        words.resize(len.div_ceil(8), 0u64);
-        f.read_exact(&mut bytemuck::cast_slice_mut(words.as_mut_slice())[..len])?;
-        Self::load(Arc::new(Words(words, len)), source)
     }
     /// Validate a base's envelope and section directory. Its sections are
     /// ranges of `backing`, which must start 8-byte aligned and must not change.

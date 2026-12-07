@@ -274,35 +274,3 @@ fn rollback_restores_the_package_verdict() {
     let error = input.read(NONCANONICAL_FIXTURE.as_bytes(), None).expect_err("verdict of a rolled-back package");
     assert!(error.to_string().contains(CANONICAL), "{error}");
 }
-
-// witness : Box (fun _ : U => "") is loaded unchecked. B compares that
-// signature with Box (fun _ : U => U.star), without submitting a literal.
-const TRUSTED_LITERAL_SIGNATURE: &str = r#"{"meta":{"format":{"version":"3.1.0"}}}
-{"in":1,"str":{"pre":0,"str":"U"}}
-{"in":2,"str":{"pre":0,"str":"Box"}}
-{"in":3,"str":{"pre":2,"str":"mk"}}
-{"in":4,"str":{"pre":0,"str":"witness"}}
-{"ie":0,"const":{"name":1,"us":[]}}
-{"ie":1,"strVal":""}
-{"ie":2,"lam":{"name":0,"type":0,"body":1,"binderInfo":"default"}}
-{"ie":3,"const":{"name":2,"us":[]}}
-{"ie":4,"app":{"fn":3,"arg":2}}
-{"ie":5,"const":{"name":3,"us":[]}}
-{"ie":6,"app":{"fn":5,"arg":2}}
-{"opaque":{"name":4,"levelParams":[],"type":4,"value":6,"all":[4]}}
-"#;
-
-/// A trusted declaration whose signature has a string literal needs the String package installed before it, as a
-/// checked one does: without String it names an unknown constant, and over an alias of String its literal has no
-/// canonical package.
-#[test]
-fn a_trusted_literal_signature_needs_string_support_before_it() {
-    for (string_before, refusal) in [(false, "unknown constant String"), (true, "string literal requires the canonical String package")] {
-        let StringAliasPrefix { mut input, string, type_, unit, .. } = string_alias_prefix(false);
-        if string_before {
-            define(&mut input, string, vec![], type_, unit);
-        }
-        let error = input.read_trusted(TRUSTED_LITERAL_SIGNATURE.as_bytes(), None).unwrap_err().to_string();
-        assert!(error.contains(refusal), "{error}");
-    }
-}

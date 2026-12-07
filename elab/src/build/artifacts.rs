@@ -135,6 +135,17 @@ impl Artifacts {
         self.manifest_of(k, |j| self.present[j]).unwrap_or_else(|j| panic!("{} imports {}, which is not in the environment", self.names[k], self.names[j]))
     }
 
+    pub(super) fn manifest_refs(&self, k: usize) -> Vec<crate::artifact::ImportRef<'_>> {
+        self.closure(k).into_iter().filter(|&j| j >= self.toolchain).map(|j| {
+            let (hash, stand_in) = if j < self.deps {
+                self.dep_artifacts[j]
+            } else {
+                self.present[j].unwrap_or_else(|| panic!("{} imports {}, which is not in the environment", self.names[k], self.names[j]))
+            };
+            crate::artifact::ImportRef { module: &self.names[j], hash, stand_in }
+        }).collect()
+    }
+
     /// The manifest of module `k`'s artifact when each module `j` of its closure has the artifact `artifact(j)` (its
     /// hash, and whether it is a stand-in's): the first module of the closure without one when there is one.
     pub(super) fn manifest_of(&self, k: usize, artifact: impl Fn(usize) -> Option<(Hash, bool)>) -> Result<Manifest, usize> {

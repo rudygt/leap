@@ -1377,7 +1377,7 @@ fn a_module_artifact_view_without_the_builtins_owner_resolves_none_of_its_spelli
     let prelude = Module { index: 1, name: "Prelude", toolchain: TOOLCHAIN, imports: &[], partial_axioms: &[] };
     input.name_native_module(1, "Prelude").unwrap();
     let cp = input.begin_module_artifact(&prelude).unwrap();
-    input.read_trusted_fragment(include_bytes!("../../tests/reserved/prelude.ndjson")).unwrap();
+    crate::parse::artifact::tests::declare_fragment(&mut input, include_bytes!("../../tests/reserved/prelude.ndjson")).unwrap();
     let section = input.commit_module_artifact(cp, &prelude, Provenance::StockBootstrap).unwrap();
     let imports = [Import { module: 1, hash: section.hash }];
     let owned: Vec<&str> = crate::synthetic::SPELLINGS.iter().copied().filter(|s| input.env.name_map().contains_key(*s)).collect();

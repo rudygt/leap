@@ -2218,10 +2218,27 @@ impl Info {
     /// Reuse the longest import-order prefix and apply only the entries after it. A source's entry counts
     /// distinguish a module still being elaborated from its completed import state.
     pub fn module_view(&mut self, names: &Names, modules: &crate::modules::Modules, visible: &crate::modules::ModuleSet) {
+        self.module_view_with_rank(names, modules, visible, None, true);
+    }
+
+    pub fn module_view_with_rank(
+        &mut self,
+        names: &Names,
+        modules: &crate::modules::Modules,
+        visible: &crate::modules::ModuleSet,
+        shared_rank: Option<&std::sync::Arc<[u32]>>,
+        build_instance_view: bool,
+    ) {
         self.view = Some(visible.identity());
-        self.entry_rank = EntryRank { current: modules.current, rank: modules.current.map_or_else(Vec::new, |m| modules.import_rank(m)).into() };
+        if build_instance_view {
+            let rank = match shared_rank {
+                Some(r) => r.clone(),
+                None => modules.current.map_or_else(Vec::new, |m| modules.import_rank(m)).into(),
+            };
+            self.entry_rank = EntryRank { current: modules.current, rank };
+        }
         if self.in_lane && self.views.added == self.added.len() && self.views.instances == self.instance_records {
-            self.module_view_in_lane(names, modules, visible);
+            self.module_view_in_lane(names, modules, visible, build_instance_view);
             return;
         }
         let mut views = std::mem::take(&mut self.views);
@@ -2286,19 +2303,14 @@ impl Info {
         let dep_prefix = base_prefix_key(hash.finish(), dependencies.len());
         self.extend_view(names, modules, visible, &mut views, layer, dep_prefix, &sources[split..]);
         self.views = views;
-        // `apply_view_source`'s instances: a visible module's, one on a private name only where its entries are
-        // seen at the private level.
-        let mut private = FxHashMap::default();
-        self.set_instance_view(names, |m, private_name| {
-            if m == ALWAYS { return true; }
-            if !visible.contains(m) { return false; }
-            !private_name || *private.entry(m).or_insert_with(|| modules.sees_entry(visible, m, || true))
-        });
+        if build_instance_view {
+            self.set_instance_view_from_sources(names, modules, visible);
+        }
     }
 
     /// Read-only `module_view` for a single-module forked lane: borrows inherited `self.views` without mutating or
     /// retiring cached layers, avoiding CoW across zygote view pages.
-    fn module_view_in_lane(&mut self, names: &Names, modules: &crate::modules::Modules, visible: &crate::modules::ModuleSet) {
+    fn module_view_in_lane(&mut self, names: &Names, modules: &crate::modules::Modules, visible: &crate::modules::ModuleSet, build_instance_view: bool) {
         use std::hash::{Hash, Hasher};
         let views = std::mem::take(&mut self.views);
         let sources = self.source_order.clone();
@@ -2360,12 +2372,56 @@ impl Info {
             self.apply_view_source(names, modules, visible, m, added, instances, shared_red);
         }
         self.views = views;
-        let mut private = FxHashMap::default();
-        self.set_instance_view(names, |m, private_name| {
-            if m == ALWAYS { return true; }
-            if !visible.contains(m) { return false; }
-            !private_name || *private.entry(m).or_insert_with(|| modules.sees_entry(visible, m, || true))
-        });
+        if build_instance_view {
+            self.set_instance_view_from_sources(names, modules, visible);
+        }
+    }
+
+    /// Fast `set_instance_view` using `self.views.sources`'s contiguous `IndexRuns` per module, setting
+    /// 64 instance visibility bits per word instead of scanning every `InstanceEntry` individually.
+    fn set_instance_view_from_sources(&mut self, names: &Names, modules: &crate::modules::Modules, visible: &crate::modules::ModuleSet) {
+        let n = self.instances.len();
+        let (known, private) = &mut self.inst_private;
+        if *known < n {
+            let bits = std::rc::Rc::make_mut(private);
+            bits.resize(n.div_ceil(64), 0);
+            for (i, e) in self.instances.iter().enumerate().skip(*known) {
+                if names.is_private(e.name) { bits[i / 64] |= 1 << (i % 64); }
+            }
+            *known = n;
+        }
+        let private = &self.inst_private.1;
+        let mut bits = vec![0u64; n.div_ceil(64)];
+        let indexed = self.views.instances;
+        for (&m, (_, instances)) in &self.views.sources {
+            if instances.runs.is_empty() || (m != ALWAYS && !visible.contains(m)) {
+                continue;
+            }
+            let see_priv = m == ALWAYS || modules.sees_entry(visible, m, || true);
+            for &(start, len) in &instances.runs {
+                let s = start as usize;
+                let e = s + len as usize;
+                let mut cur = s;
+                while cur < e {
+                    let w = cur / 64;
+                    let lo = cur & 63;
+                    let w_end = ((w + 1) * 64).min(e);
+                    let cnt = w_end - cur;
+                    let mask = if cnt == 64 { u64::MAX } else { ((1u64 << cnt) - 1) << lo };
+                    bits[w] |= if see_priv { mask } else { mask & !private[w] };
+                    cur = w_end;
+                }
+            }
+        }
+        // Any trailing local candidates beyond `self.views.instances` (rare after `clear_local_instance_suffix`).
+        for (i, e) in self.instances.iter().enumerate().skip(indexed) {
+            if e.module != ALWAYS && !visible.contains(e.module) { continue; }
+            let private_name = private[i / 64] & (1 << (i % 64)) != 0;
+            if !private_name || e.module == ALWAYS || modules.sees_entry(visible, e.module, || true) {
+                bits[i / 64] |= 1 << (i % 64);
+            }
+        }
+        self.inst_view = InstanceView { len: n, bits: std::rc::Rc::new(bits) };
     }
     /// Retain the shared branch points of the build's dependency import sequences. Sources between two
     /// branch points can update one view without retaining their intermediate persistent-map roots.

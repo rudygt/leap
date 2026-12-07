@@ -188,14 +188,35 @@ pub(crate) struct DeclarationIdentity<'a> {
     pub row: u32,
 }
 
+/// Sentinel passed to `check_dependencies_for` to select the non-job walk (not stored in `DepGraph::owner`).
 const NON_JOB_OWNER: u32 = u32::MAX - 1;
 /// Marker in `DepGraph::owner` for an expression whose dependencies were
 /// checked by a non-job declaration (inductive/quotient) but not yet claimed
 /// by any queued checking job.
 const CHECKED_UNOWNED: u32 = u32::MAX - 2;
+/// Marker in `DepGraph::owner` for a leaf expression (`Bound`, `Sort`, `Local`,
+/// checked `Nat`/`Str`, or a `Const` referring to a non-job declaration)
+/// whose dependencies are verified and which contributes no job edges.
+const NO_DEPS_LEAF: u32 = u32::MAX - 3;
+
+#[inline(always)]
+fn push_job_child(c: Expr, owner_id: u32, dep_graph: &mut DepGraph, todo: &mut Vec<Expr>) {
+    let prev = dep_graph.owner[c as usize];
+    if prev == owner_id || prev == NO_DEPS_LEAF {
+        return;
+    }
+    if prev < NO_DEPS_LEAF {
+        dep_graph.record_edge(prev, owner_id);
+        return;
+    }
+    todo.push(c);
+}
 
 #[derive(Default)]
 struct DepGraph {
+    /// Per-expression mark: `< NO_DEPS_LEAF` is a job index (claiming job for compound nodes,
+    /// declaring job for `Node::Const`); `NO_DEPS_LEAF` is a verified leaf with no job edges;
+    /// `CHECKED_UNOWNED` is a compound node verified by a non-job; `u32::MAX` is unvisited.
     owner: Vec<u32>,
     name_to_job: Vec<u32>,
     stamp: Vec<u32>,
@@ -635,6 +656,7 @@ impl Input {
             self.commit(record)
         }
     }
+    #[inline(never)]
     pub(crate) fn commit(&mut self, record: Record<'_>) -> Result<()> {
         self.transaction_ready()?;
         let result = self.commit_inner(record);
@@ -670,6 +692,7 @@ impl Input {
     /// constants and names, each new and numbered next), without an
     /// intermediate record: the length of the line. Any other line is left to
     /// the general reader: `None`, with nothing committed.
+    #[inline(never)]
     fn fast_line(&mut self, rest: &[u8]) -> Option<usize> {
         let mut c = Exact::new(rest);
         let len = match rest.get(2)? {
@@ -703,13 +726,75 @@ impl Input {
             b'i' if rest.get(3) == Some(&b'e') => {
                 c.literal(b"{\"ie\":")?;
                 let id = c.natural()?;
-                c.literal(b",\"lam\":{\"binderInfo\":")?;
-                c.binder_info()?;
-                let (d, b) = self.binder_fields(&mut c)?;
+                match c.peek(2)? {
+                    b'l' if c.peek(3) == Some(b'a') => {
+                        c.literal(b",\"lam\":{\"binderInfo\":")?;
+                        c.binder_info()?;
+                        let (d, b) = self.binder_fields(&mut c)?;
+                        c.literal(b"}")?;
+                        let len = c.line_end()?;
+                        self.exprs.fresh(id)?;
+                        let e = self.t.import_compound(Node::Lam(d, b));
+                        self.exprs.dense.push(e);
+                        len
+                    }
+                    b'l' => {
+                        c.literal(b",\"letE\":{\"body\":")?;
+                        let b = self.exprs.next(c.natural()?)?;
+                        c.literal(b",\"name\":")?;
+                        self.names.next(c.natural()?)?;
+                        c.literal(b",\"nondep\":")?;
+                        if c.literal(b"false").is_none() {
+                            c.literal(b"true")?;
+                        }
+                        c.literal(b",\"type\":")?;
+                        let ty = self.exprs.next(c.natural()?)?;
+                        c.literal(b",\"value\":")?;
+                        let val = self.exprs.next(c.natural()?)?;
+                        c.literal(b"}}")?;
+                        let len = c.line_end()?;
+                        self.exprs.fresh(id)?;
+                        let e = self.t.import_node(Node::Let(ty, val, b));
+                        self.exprs.dense.push(e);
+                        len
+                    }
+                    b'p' => {
+                        c.literal(b",\"proj\":{\"idx\":")?;
+                        let idx = u32::try_from(c.natural()?).ok()?;
+                        c.literal(b",\"struct\":")?;
+                        let s = self.exprs.next(c.natural()?)?;
+                        c.literal(b",\"typeName\":")?;
+                        let n = self.names.next(c.natural()?)?;
+                        c.literal(b"}}")?;
+                        let len = c.line_end()?;
+                        self.exprs.fresh(id)?;
+                        let n = self.visible_constant(n);
+                        let e = self.t.import_node(Node::Proj(n, idx, s));
+                        self.exprs.dense.push(e);
+                        len
+                    }
+                    b's' if c.peek(3) == Some(b'o') => {
+                        c.literal(b",\"sort\":")?;
+                        let l = self.levels.next(c.natural()?)?;
+                        c.literal(b"}")?;
+                        let len = c.line_end()?;
+                        self.exprs.fresh(id)?;
+                        let e = self.t.import_node(Node::Sort(l));
+                        self.exprs.dense.push(e);
+                        len
+                    }
+                    _ => return None,
+                }
+            }
+            b'b' => {
+                c.literal(b"{\"bvar\":")?;
+                let i = u32::try_from(c.natural()?).ok()?;
+                c.literal(b",\"ie\":")?;
+                let id = c.natural()?;
                 c.literal(b"}")?;
                 let len = c.line_end()?;
                 self.exprs.fresh(id)?;
-                let e = self.t.import_compound(Node::Lam(d, b));
+                let e = self.t.import_node(Node::Bound(i));
                 self.exprs.dense.push(e);
                 len
             }
@@ -717,10 +802,23 @@ impl Input {
                 c.literal(b"{\"const\":{\"name\":")?;
                 let n = self.names.next(c.natural()?)?;
                 c.literal(b",\"us\":[")?;
-                let mut us = Vec::new();
+                let mut stack = [0u32; 8];
+                let mut count = 0usize;
+                let mut heap: Option<Vec<Level>> = None;
                 if c.literal(b"]").is_none() {
                     loop {
-                        us.push(self.levels.next(c.natural()?)?);
+                        let lvl = self.levels.next(c.natural()?)?;
+                        if let Some(v) = &mut heap {
+                            v.push(lvl);
+                        } else if count < stack.len() {
+                            stack[count] = lvl;
+                            count += 1;
+                        } else {
+                            let mut v = Vec::with_capacity(16);
+                            v.extend_from_slice(&stack);
+                            v.push(lvl);
+                            heap = Some(v);
+                        }
                         if c.literal(b"]").is_some() {
                             break;
                         }
@@ -733,8 +831,57 @@ impl Input {
                 let len = c.line_end()?;
                 self.exprs.fresh(id)?;
                 let n = self.visible_constant(n);
-                let e = self.t.import_node(Node::Const(n, us.into()));
+                let us = match heap {
+                    Some(v) => v.into(),
+                    None => universe_args(&stack[..count]),
+                };
+                let e = self.t.import_node(Node::Const(n, us));
                 self.exprs.dense.push(e);
+                len
+            }
+            b'i' if rest.get(3) == Some(&b'l') => {
+                c.literal(b"{\"il\":")?;
+                let id = c.natural()?;
+                let (l, len) = match c.peek(2)? {
+                    b's' => {
+                        c.literal(b",\"succ\":")?;
+                        let a = self.levels.next(c.natural()?)?;
+                        c.literal(b"}")?;
+                        let len = c.line_end()?;
+                        self.levels.fresh(id)?;
+                        (self.t.succ(a), len)
+                    }
+                    b'p' => {
+                        c.literal(b",\"param\":")?;
+                        let a = self.names.next(c.natural()?)?;
+                        c.literal(b"}")?;
+                        let len = c.line_end()?;
+                        self.levels.fresh(id)?;
+                        (self.t.level(Univ::Param(a)), len)
+                    }
+                    b'm' => {
+                        c.literal(b",\"max\":[")?;
+                        let x = self.levels.next(c.natural()?)?;
+                        c.literal(b",")?;
+                        let y = self.levels.next(c.natural()?)?;
+                        c.literal(b"]}")?;
+                        let len = c.line_end()?;
+                        self.levels.fresh(id)?;
+                        (self.t.level(Univ::Max(x, y)), len)
+                    }
+                    b'i' => {
+                        c.literal(b",\"imax\":[")?;
+                        let x = self.levels.next(c.natural()?)?;
+                        c.literal(b",")?;
+                        let y = self.levels.next(c.natural()?)?;
+                        c.literal(b"]}")?;
+                        let len = c.line_end()?;
+                        self.levels.fresh(id)?;
+                        (self.t.level(Univ::IMax(x, y)), len)
+                    }
+                    _ => return None,
+                };
+                self.levels.dense.push(l);
                 len
             }
             b'i' if rest.get(3) == Some(&b'n') => {
@@ -889,6 +1036,7 @@ impl Input {
     }
     /// Add a declaration record (anything but a name, universe or
     /// expression record).
+    #[inline(never)]
     pub(crate) fn record(&mut self, v: Value<'_>) -> Result<()> {
         self.ensure_reads()?;
         if !v.is_object() {
@@ -1245,11 +1393,28 @@ impl Input {
         self.param_todo.clear();
         self.param_marked.clear();
         self.param_todo.push(root);
+        #[inline(always)]
+        fn is_poly(
+            meta_slice: &[crate::scope_backend::Meta],
+            t_meta: &crate::verified_arena::Arena<crate::scope_backend::Meta>,
+            e: Expr,
+        ) -> bool {
+            let idx = e as usize;
+            if idx < meta_slice.len() {
+                meta_slice[idx].polymorphic
+            } else {
+                t_meta[idx].polymorphic
+            }
+        }
         let mut ok = true;
         let mut overflow = false;
+        let t_nodes = &self.t.nodes;
+        let t_meta = &self.t.meta;
+        let nodes_slice = t_nodes.unfrozen_tail();
+        let meta_slice = t_meta.unfrozen_tail();
         while let Some(e) = self.param_todo.pop() {
             let idx = e as usize;
-            if !self.t.meta[idx].polymorphic {
+            if !is_poly(meta_slice, t_meta, e) {
                 continue;
             }
             let prev = self.expr_param_ok.get(idx);
@@ -1258,7 +1423,12 @@ impl Input {
             }
             self.expr_param_ok.replace(idx, mask_id);
             self.param_marked.push((e, prev));
-            match &self.t.nodes[idx] {
+            let node = if idx < nodes_slice.len() {
+                &nodes_slice[idx]
+            } else {
+                &t_nodes[idx]
+            };
+            match node {
                 Node::Sort(l) => {
                     let lm = level_mask_of(&self.t.u.levels, &mut self.level_masks, &mut self.level_param_ids, *l);
                     if lm & (1u64 << 63) != 0 {
@@ -1282,15 +1452,17 @@ impl Input {
                     }
                 }
                 Node::App(a, b) | Node::Pi(a, b) | Node::Lam(a, b) => {
-                    self.param_todo.push(*a);
-                    self.param_todo.push(*b);
+                    if is_poly(meta_slice, t_meta, *a) { self.param_todo.push(*a); }
+                    if is_poly(meta_slice, t_meta, *b) { self.param_todo.push(*b); }
                 }
                 Node::Let(a, b, c) => {
-                    self.param_todo.push(*a);
-                    self.param_todo.push(*b);
-                    self.param_todo.push(*c);
+                    if is_poly(meta_slice, t_meta, *a) { self.param_todo.push(*a); }
+                    if is_poly(meta_slice, t_meta, *b) { self.param_todo.push(*b); }
+                    if is_poly(meta_slice, t_meta, *c) { self.param_todo.push(*c); }
                 }
-                Node::Proj(_, _, a) => self.param_todo.push(*a),
+                Node::Proj(_, _, a) => {
+                    if is_poly(meta_slice, t_meta, *a) { self.param_todo.push(*a); }
+                }
                 _ => {}
             }
         }
@@ -1417,13 +1589,14 @@ impl Input {
     /// Read the theorem or safe definition at the start of `rest`, if its
     /// line has the layout of nearly all of them: the declaration and the
     /// length of the line. Any other line is left to the general reader.
+    #[inline(never)]
     fn fast_declaration(&self, rest: &[u8]) -> Option<(Decl, Expr, bool, usize)> {
         let mut c = Exact::new(rest);
         let theorem = c.literal(b"{\"thm\":{\"all\":[").is_some();
         if !theorem {
             c.literal(b"{\"def\":{\"all\":[")?;
         }
-        self.name_list(&mut c)?;
+        self.skip_name_list(&mut c)?;
         let hints = if theorem {
             None
         } else {
@@ -1470,6 +1643,19 @@ impl Input {
         };
         Some((d, value, theorem, len))
     }
+    /// Validate a list of dense name indices up to its closing `]` without allocating.
+    fn skip_name_list(&self, c: &mut Exact<'_>) -> Option<()> {
+        if c.literal(b"]").is_some() {
+            return Some(());
+        }
+        loop {
+            self.names.next(c.natural()?)?;
+            if c.literal(b"]").is_some() {
+                return Some(());
+            }
+            c.literal(b",")?;
+        }
+    }
     /// The names of a list of dense name indices, up to its closing `]`.
     fn name_list(&self, c: &mut Exact<'_>) -> Option<Vec<Name>> {
         let mut names = Vec::new();
@@ -1502,9 +1688,9 @@ impl Input {
         self.dep_todo = todo;
         result
     }
-    /// The index the next queued job takes, below the owner markers `CHECKED_UNOWNED` and `NON_JOB_OWNER`.
+    /// The index the next queued job takes, below the owner markers `NO_DEPS_LEAF`, `CHECKED_UNOWNED` and `NON_JOB_OWNER`.
     fn next_job_index(&self) -> u32 {
-        assert!(self.jobs.len() < CHECKED_UNOWNED as usize, "too many queued jobs");
+        assert!(self.jobs.len() < NO_DEPS_LEAF as usize, "too many queued jobs");
         self.jobs.len() as u32
     }
     /// Check dependencies while recording job ownership and dependency edges
@@ -1520,16 +1706,20 @@ impl Input {
             if root_prev != u32::MAX {
                 return Ok(());
             }
-        } else if root_prev == owner_id {
+        } else if root_prev == owner_id || root_prev == NO_DEPS_LEAF {
             return Ok(());
-        } else if root_prev < CHECKED_UNOWNED && !matches!(self.t.nodes[root as usize], Node::Const(..)) {
+        } else if root_prev < NO_DEPS_LEAF {
             self.dep_graph.record_edge(root_prev, owner_id);
             return Ok(());
         }
         let mut todo = std::mem::take(&mut self.dep_todo);
         todo.clear();
         todo.push(root);
-        let result = self.check_dependencies_for_loop(&mut todo, owner_id, is_job);
+        let result = if is_job {
+            self.check_dependencies_job(&mut todo, owner_id)
+        } else {
+            self.check_dependencies_non_job(&mut todo)
+        };
         self.dep_todo = todo;
         result
     }
@@ -1579,110 +1769,184 @@ impl Input {
         }
         Ok(())
     }
-    /// `check_dependencies_for` on its worklist `todo`.
-    fn check_dependencies_for_loop(&mut self, todo: &mut Vec<Expr>, owner_id: u32, is_job: bool) -> Result<()> {
+    /// `check_dependencies_for` on its worklist `todo` for a non-job declaration.
+    fn check_dependencies_non_job(&mut self, todo: &mut Vec<Expr>) -> Result<()> {
         while let Some(e) = todo.pop() {
             let idx = e as usize;
-            let prev = self.dep_graph.owner[idx];
-            if !is_job {
-                if prev != u32::MAX {
-                    continue;
-                }
-                match self.t.nodes[idx] {
-                    Node::Const(n, _) => {
-                        self.get_dependency(n)?;
-                        self.dep_graph.owner[idx] = NON_JOB_OWNER;
-                    }
-                    Node::Proj(n, _, a) => {
-                        self.get_dependency(n)?;
-                        self.dep_graph.owner[idx] = CHECKED_UNOWNED;
-                        todo.push(a);
-                    }
-                    Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => {
-                        self.dep_graph.owner[idx] = CHECKED_UNOWNED;
-                        todo.push(a);
-                        todo.push(b);
-                    }
-                    Node::Let(a, b, c) => {
-                        self.dep_graph.owner[idx] = CHECKED_UNOWNED;
-                        todo.push(a);
-                        todo.push(b);
-                        todo.push(c);
-                    }
-                    Node::Nat(_) => {
-                        self.literal_dependencies(&NAT_LITERAL_NAMES)?;
-                        self.dep_graph.owner[idx] = NON_JOB_OWNER;
-                    }
-                    Node::Str(_) => {
-                        self.string_literal_support()?;
-                        self.dep_graph.owner[idx] = NON_JOB_OWNER;
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-            if prev == owner_id {
+            if self.dep_graph.owner[idx] != u32::MAX {
                 continue;
             }
             match self.t.nodes[idx] {
                 Node::Const(n, _) => {
-                    if prev == u32::MAX {
-                        self.get_dependency(n)?;
-                        self.dep_graph.owner[idx] = NON_JOB_OWNER;
-                    }
-                    if let Some(&dep) = self.dep_graph.name_to_job.get(n as usize) {
-                        self.dep_graph.record_edge(dep, owner_id);
-                    }
+                    self.get_dependency(n)?;
+                    let dep = self.dep_graph.name_to_job.get(n as usize).copied().unwrap_or(u32::MAX);
+                    self.dep_graph.owner[idx] = if dep < NO_DEPS_LEAF { dep } else { NO_DEPS_LEAF };
                 }
                 Node::Proj(n, _, a) => {
-                    if prev < CHECKED_UNOWNED {
-                        self.dep_graph.record_edge(prev, owner_id);
-                        continue;
+                    self.get_dependency(n)?;
+                    self.dep_graph.owner[idx] = CHECKED_UNOWNED;
+                    if self.dep_graph.owner[a as usize] == u32::MAX {
+                        todo.push(a);
                     }
-                    if prev == u32::MAX {
-                        self.get_dependency(n)?;
-                    }
-                    self.dep_graph.owner[idx] = owner_id;
-                    if let Some(&dep) = self.dep_graph.name_to_job.get(n as usize) {
-                        self.dep_graph.record_edge(dep, owner_id);
-                    }
-                    todo.push(a);
                 }
                 Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => {
-                    if prev < CHECKED_UNOWNED {
-                        self.dep_graph.record_edge(prev, owner_id);
-                        continue;
+                    self.dep_graph.owner[idx] = CHECKED_UNOWNED;
+                    if self.dep_graph.owner[a as usize] == u32::MAX {
+                        todo.push(a);
                     }
-                    self.dep_graph.owner[idx] = owner_id;
-                    todo.push(a);
-                    todo.push(b);
+                    if self.dep_graph.owner[b as usize] == u32::MAX {
+                        todo.push(b);
+                    }
                 }
                 Node::Let(a, b, c) => {
-                    if prev < CHECKED_UNOWNED {
-                        self.dep_graph.record_edge(prev, owner_id);
-                        continue;
+                    self.dep_graph.owner[idx] = CHECKED_UNOWNED;
+                    if self.dep_graph.owner[a as usize] == u32::MAX {
+                        todo.push(a);
                     }
-                    self.dep_graph.owner[idx] = owner_id;
-                    todo.push(a);
-                    todo.push(b);
-                    todo.push(c);
+                    if self.dep_graph.owner[b as usize] == u32::MAX {
+                        todo.push(b);
+                    }
+                    if self.dep_graph.owner[c as usize] == u32::MAX {
+                        todo.push(c);
+                    }
                 }
                 Node::Nat(_) => {
-                    if prev == u32::MAX {
-                        self.literal_dependencies(&NAT_LITERAL_NAMES)?;
-                        self.dep_graph.owner[idx] = NON_JOB_OWNER;
-                    }
+                    self.literal_dependencies(&NAT_LITERAL_NAMES)?;
+                    self.dep_graph.owner[idx] = NO_DEPS_LEAF;
                 }
                 Node::Str(_) => {
-                    if prev == u32::MAX {
-                        self.string_literal_support()?;
-                        self.dep_graph.owner[idx] = NON_JOB_OWNER;
-                    }
+                    self.string_literal_support()?;
+                    self.dep_graph.owner[idx] = NO_DEPS_LEAF;
                 }
-                _ => {}
+                _ => {
+                    self.dep_graph.owner[idx] = NO_DEPS_LEAF;
+                }
             }
         }
         Ok(())
+    }
+    /// `check_dependencies_for` on its worklist `todo` for a queued job `owner_id`.
+    fn check_dependencies_job(&mut self, todo: &mut Vec<Expr>, owner_id: u32) -> Result<()> {
+        enum SlowDep {
+            Const(Name),
+            Proj(Name, Expr),
+            Nat,
+            Str,
+        }
+        #[inline(always)]
+        fn step(
+            idx: usize,
+            node: &Node,
+            owner_id: u32,
+            dep_graph: &mut DepGraph,
+            todo: &mut Vec<Expr>,
+        ) -> Option<SlowDep> {
+            match node {
+                Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => {
+                    let (a, b) = (*a, *b);
+                    dep_graph.owner[idx] = owner_id;
+                    push_job_child(a, owner_id, dep_graph, todo);
+                    push_job_child(b, owner_id, dep_graph, todo);
+                    None
+                }
+                Node::Let(a, b, c) => {
+                    let (a, b, c) = (*a, *b, *c);
+                    dep_graph.owner[idx] = owner_id;
+                    push_job_child(a, owner_id, dep_graph, todo);
+                    push_job_child(b, owner_id, dep_graph, todo);
+                    push_job_child(c, owner_id, dep_graph, todo);
+                    None
+                }
+                Node::Const(n, _) => Some(SlowDep::Const(*n)),
+                Node::Proj(n, _, a) => Some(SlowDep::Proj(*n, *a)),
+                Node::Nat(_) => Some(SlowDep::Nat),
+                Node::Str(_) => Some(SlowDep::Str),
+                _ => {
+                    dep_graph.owner[idx] = NO_DEPS_LEAF;
+                    None
+                }
+            }
+        }
+        loop {
+            let nodes = self.t.nodes.unfrozen_tail();
+            let slow: Option<(usize, u32, SlowDep)> = if !nodes.is_empty() {
+                let dep_graph = &mut self.dep_graph;
+                let mut hit = None;
+                while let Some(e) = todo.pop() {
+                    let idx = e as usize;
+                    let prev = dep_graph.owner[idx];
+                    if prev == owner_id || prev == NO_DEPS_LEAF {
+                        continue;
+                    }
+                    if prev < NO_DEPS_LEAF {
+                        dep_graph.record_edge(prev, owner_id);
+                        continue;
+                    }
+                    if let Some(kind) = step(idx, &nodes[idx], owner_id, dep_graph, todo) {
+                        hit = Some((idx, prev, kind));
+                        break;
+                    }
+                }
+                hit
+            } else {
+                let mut hit = None;
+                while let Some(e) = todo.pop() {
+                    let idx = e as usize;
+                    let prev = self.dep_graph.owner[idx];
+                    if prev == owner_id || prev == NO_DEPS_LEAF {
+                        continue;
+                    }
+                    if prev < NO_DEPS_LEAF {
+                        self.dep_graph.record_edge(prev, owner_id);
+                        continue;
+                    }
+                    if let Some(kind) = step(idx, &self.t.nodes[idx], owner_id, &mut self.dep_graph, todo) {
+                        hit = Some((idx, prev, kind));
+                        break;
+                    }
+                }
+                hit
+            };
+            let Some((idx, prev, kind)) = slow else {
+                return Ok(());
+            };
+            match kind {
+                SlowDep::Const(n) => {
+                    if prev == u32::MAX {
+                        self.get_dependency(n)?;
+                    }
+                    let dep = self.dep_graph.name_to_job.get(n as usize).copied().unwrap_or(u32::MAX);
+                    if dep < NO_DEPS_LEAF {
+                        self.dep_graph.owner[idx] = dep;
+                        self.dep_graph.record_edge(dep, owner_id);
+                    } else {
+                        self.dep_graph.owner[idx] = NO_DEPS_LEAF;
+                    }
+                }
+                SlowDep::Proj(n, a) => {
+                    if prev == u32::MAX {
+                        self.get_dependency(n)?;
+                    }
+                    self.dep_graph.owner[idx] = owner_id;
+                    if let Some(&dep) = self.dep_graph.name_to_job.get(n as usize) {
+                        self.dep_graph.record_edge(dep, owner_id);
+                    }
+                    push_job_child(a, owner_id, &mut self.dep_graph, todo);
+                }
+                SlowDep::Nat => {
+                    if prev == u32::MAX {
+                        self.literal_dependencies(&NAT_LITERAL_NAMES)?;
+                    }
+                    self.dep_graph.owner[idx] = NO_DEPS_LEAF;
+                }
+                SlowDep::Str => {
+                    if prev == u32::MAX {
+                        self.string_literal_support()?;
+                    }
+                    self.dep_graph.owner[idx] = NO_DEPS_LEAF;
+                }
+            }
+        }
     }
     fn mark_dependency(&mut self, e: Expr) -> bool {
         let old = self.dependencies.replace(e as usize, true);
@@ -3970,6 +4234,9 @@ mod tests {
             r#"{"in":2,"str":{"pre":1,"str":"Linear é"}}"#,
             r#"{"in":3,"num":{"i":9999999999999999999,"pre":2}}"#,
             r#"{"il":1,"param":1}"#,
+            r#"{"il":2,"succ":1}"#,
+            r#"{"il":3,"max":[1,2]}"#,
+            r#"{"il":4,"imax":[2,3]}"#,
             r#"{"ie":0,"sort":1}"#,
             r#"{"bvar":0,"ie":1}"#,
             r#"{"const":{"name":1,"us":[]},"ie":2}"#,
@@ -3979,6 +4246,11 @@ mod tests {
             r#"{"ie":6,"lam":{"binderInfo":"default","body":1,"name":2,"type":5}}"#,
             r#"{"ie":7,"lam":{"binderInfo":"strictImplicit","body":6,"name":1,"type":2}}"#,
             r#"{"app":{"arg":7,"fn":6},"ie":8}"#,
+            r#"{"ie":9,"letE":{"body":8,"name":1,"nondep":false,"type":0,"value":7}}"#,
+            r#"{"ie":10,"letE":{"body":9,"name":2,"nondep":true,"type":5,"value":6}}"#,
+            r#"{"ie":11,"proj":{"idx":0,"struct":10,"typeName":1}}"#,
+            r#"{"const":{"name":1,"us":[0,1,2,3,4,1,2,3]},"ie":12}"#,
+            r#"{"const":{"name":2,"us":[0,1,2,3,4,1,2,3,4]},"ie":13}"#,
         ];
         let (mut fast, mut general) = (input_with(1), input_with(1));
         let mut doc = crate::json::Document::default();
@@ -3997,7 +4269,7 @@ mod tests {
                 .commit(crate::ingest::decode(&mut doc, line).unwrap())
                 .unwrap();
         }
-        assert_eq!(fast_lines, lines.len() - 3);
+        assert_eq!(fast_lines, lines.len());
         let (f, g) = (&mut fast.t, &mut general.t);
         let n = g.nodes.len();
         assert_eq!(f.nodes.len(), n);
@@ -4005,7 +4277,13 @@ mod tests {
             assert_eq!(f.nodes[e], g.nodes[e]);
             assert_eq!(f.meta[e], g.meta[e]);
         }
+        let nl = g.u.levels.len();
+        assert_eq!(f.u.levels.len(), nl);
+        for l in 0..nl {
+            assert_eq!(f.u.levels[l], g.u.levels[l]);
+        }
         assert_eq!(fast.exprs.dense, general.exprs.dense);
+        assert_eq!(fast.levels.dense, general.levels.dense);
         assert_eq!(fast.names.dense, general.names.dense);
         let names = |i: &Input| {
             (0..i.env.names().len())
@@ -4014,17 +4292,21 @@ mod tests {
         };
         assert_eq!(names(&fast), names(&general));
         for other in [
-            r#"{"app":{"arg":1, "fn":3},"ie":9}"#,
-            r#"{"app":{"arg":1,"fn":3},"ie":10}"#,
-            r#"{"app":{"arg":1,"fn":3},"ie":8}"#,
-            r#"{"app":{"arg":01,"fn":3},"ie":9}"#,
-            r#"{"app":{"arg":99,"fn":3},"ie":9}"#,
+            r#"{"app":{"arg":1, "fn":3},"ie":14}"#,
+            r#"{"app":{"arg":1,"fn":3},"ie":15}"#,
+            r#"{"app":{"arg":1,"fn":3},"ie":13}"#,
+            r#"{"app":{"arg":01,"fn":3},"ie":14}"#,
+            r#"{"app":{"arg":99,"fn":3},"ie":14}"#,
             r#"{"in":4,"str":{"pre":1,"str":"a\"b"}}"#,
-            r#"{"forallE":{"binderInfo":"other","body":4,"name":3,"type":0},"ie":9}"#,
+            r#"{"forallE":{"binderInfo":"other","body":4,"name":3,"type":0},"ie":14}"#,
+            r#"{"ie":14,"letE":{"body":8,"name":1,"nondep":maybe,"type":0,"value":7}}"#,
+            r#"{"ie":14,"proj":{"idx":0,"struct":99,"typeName":1}}"#,
+            r#"{"il":5,"succ":99}"#,
         ] {
             assert!(fast.fast_line(other.as_bytes()).is_none(), "{other}");
         }
         assert_eq!(fast.t.nodes.len(), n);
+        assert_eq!(fast.t.u.levels.len(), nl);
     }
 
     #[test]
@@ -4533,7 +4815,6 @@ mod tests {
     }
 }
 
-pub mod trusted;
 #[path = "parse/transaction.rs"]
 mod transaction;
 #[path = "artifact/mod.rs"]
