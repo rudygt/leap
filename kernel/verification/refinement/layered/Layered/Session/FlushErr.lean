@@ -7,6 +7,7 @@ set_option autoImplicit false
 
 open Aeneas Aeneas.Std Result Kernel Leap.Refinement.Fixpoint
 open Layered.Check
+open Leap.Refinement.Terms
 
 namespace Layered.Session
 
@@ -59,5 +60,89 @@ theorem InputCore.flushEnv (hArc : ArcGetMutLaw)
     (fun ⟨ready, kept⟩ call => ⟨ready.submit hArc hOk hErr call, (ready.submitEnv hArc hOk hErr call).trans kept⟩)
     (fun ⟨ready, kept⟩ _ => ⟨ready.congr rfl rfl rfl rfl rfl, kept⟩) ⟨hc, EnvKept.refl _⟩ h
   exact kept.2
+
+/-- `b` keeps every cell of `a`'s node, meta and level arenas. -/
+def TermsGrow (a b : term.Terms) : Prop :=
+  ArenaExtends a.scope.nodes b.scope.nodes ∧ ArenaExtends a.scope.«meta» b.scope.«meta» ∧
+    ArenaExtends a.u.levels b.u.levels
+
+theorem TermsGrow.trans {a b c : term.Terms} (h : TermsGrow a b) (j : TermsGrow b c) : TermsGrow a c :=
+  ⟨fun i x hx => j.1 i x (h.1 i x hx), fun i x hx => j.2.1 i x (h.2.1 i x hx), fun i x hx => j.2.2 i x (h.2.2 i x hx)⟩
+
+theorem SettleFrame.grow {a b : parse.Input} (h : SettleFrame a b) : TermsGrow a.t b.t :=
+  ⟨arenaExtends_of_cells h.nodes, arenaExtends_of_cells h.metaCells, arenaExtends_of_cells h.levelCells⟩
+
+/-- A returned settlement, on either verdict, keeps every term cell: an error's diagnostic is imported on top. -/
+theorem InputCore.finishGrow (hArc : ArcGetMutLaw)
+    (hOk : ∀ (x : Unit) (t : term.Terms),
+      core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure (.Ok x) t = Result.ok (.Ok x, t))
+    (hErr : ∀ (e : error_ast.Error error.Diagnostic) (t : term.Terms),
+      core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure (T0 := Unit) (.Err e) t = (do
+        let (e', t') ← error.ErrorDiagnostic.import e t
+        Result.ok (.Err e', t')))
+    {a out : parse.Input} {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
+    {rows : U32 → Option env.Decl} {k : Nat} (hc : InputCore a rows k)
+    (h : parse.Input.finish a = Result.ok (r, out)) : TermsGrow a.t out.t := by
+  obtain ⟨mid, verdict, hf, -, hme, -⟩ := finish_pre hArc hc.store hc.levels hc.inst hc.keys.tables.flush h
+  cases verdict with
+  | Ok x =>
+    rw [hOk] at hme
+    rw [(Prod.mk.inj (Result.ok_injective hme)).2.symm]
+    exact hf.grow
+  | Err e =>
+    rw [hErr] at hme
+    obtain ⟨⟨e', t'⟩, himp, hme⟩ := bind_eq_ok hme
+    rw [(Prod.mk.inj (Result.ok_injective hme)).2.symm]
+    obtain ⟨-, n, l, -, m⟩ := import_diag_terms_ok hArc ⟨hf.store, hf.levels, hf.inst⟩ himp
+    exact hf.grow.trans ⟨n, m, l⟩
+
+/-- A returned submission, on either verdict, keeps every term cell. -/
+theorem InputCore.submitGrow (hArc : ArcGetMutLaw)
+    (hOk : ∀ (x : Unit) (t : term.Terms),
+      core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure (.Ok x) t = Result.ok (.Ok x, t))
+    (hErr : ∀ (e : error_ast.Error error.Diagnostic) (t : term.Terms),
+      core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure (T0 := Unit) (.Err e) t = (do
+        let (e', t') ← error.ErrorDiagnostic.import e t
+        Result.ok (.Err e', t')))
+    {a out : parse.Input} {sb : Usize} {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
+    {rows : U32 → Option env.Decl} {k : Nat} (hc : InputCore a rows k)
+    (h : parse.Input.submit a sb = Result.ok (r, out)) : TermsGrow a.t out.t := by
+  unfold parse.Input.submit at h
+  obtain ⟨⟨r0, self1⟩, hfin, h⟩ := bind_eq_ok h
+  have g1 := hc.finishGrow hArc hOk hErr hfin
+  have c1 := hc.finish hArc hOk hErr hfin
+  cases r0 with
+  | Err _ =>
+    obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
+    exact g1
+  | Ok _ =>
+    obtain ⟨_, -, h⟩ := bind_eq_ok h
+    split at h
+    · obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
+      exact g1
+    · simp only [core.mem.replace] at h
+      obtain ⟨⟨r1, self2⟩, hsj, h⟩ := bind_eq_ok h
+      obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
+      have frame := (submit_jobs_frame (a := { self1 with transaction_failed := true }) hArc c1.store c1.levels c1.inst
+        c1.keys.tables.flush hsj).1
+      exact g1.trans frame.grow
+
+/-- A returned flush, on either verdict, keeps every term cell. -/
+theorem InputCore.flushGrow (hArc : ArcGetMutLaw)
+    (hOk : ∀ (x : Unit) (t : term.Terms),
+      core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure (.Ok x) t = Result.ok (.Ok x, t))
+    (hErr : ∀ (e : error_ast.Error error.Diagnostic) (t : term.Terms),
+      core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure (T0 := Unit) (.Err e) t = (do
+        let (e', t') ← error.ErrorDiagnostic.import e t
+        Result.ok (.Err e', t')))
+    {a out : parse.Input} {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
+    {rows : U32 → Option env.Decl} {k : Nat} (hc : InputCore a rows k)
+    (h : parse.Input.flush a = Result.ok (r, out)) : TermsGrow a.t out.t := by
+  have grown := input_flush_preserves (P := fun input => InputCore input rows k ∧ TermsGrow a.t input.t)
+    (fun ⟨ready, grown⟩ call => ⟨ready.finish hArc hOk hErr call, grown.trans (ready.finishGrow hArc hOk hErr call)⟩)
+    (fun ⟨ready, grown⟩ call => ⟨ready.submit hArc hOk hErr call, grown.trans (ready.submitGrow hArc hOk hErr call)⟩)
+    (fun ⟨ready, grown⟩ _ => ⟨ready.congr rfl rfl rfl rfl rfl, grown⟩)
+    ⟨hc, fun _ _ h => h, fun _ _ h => h, fun _ _ h => h⟩ h
+  exact grown.2
 
 end Layered.Session
