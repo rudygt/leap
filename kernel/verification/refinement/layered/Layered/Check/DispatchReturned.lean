@@ -36,12 +36,13 @@ theorem submit_jobs_returned
       TermClosed a.t j.decl.ty ∧ ∀ v ∈ j.value.toList, TermClosed a.t v)
     (unique : ∀ j ∈ a.jobs.val, ∀ k ∈ a.jobs.val, j.context.generation = k.context.generation → j.context = k.context)
     (submit : a.submit_jobs budget = Result.ok (.Ok (), b)) :
-    ∀ d ∈ b.pending.val, ∀ s lr pan cov, d.handle.wait = Result.ok (.Ok (.Ok (), s, lr, pan, cov)) →
-      StorePoolEntryOK b rows s := by
+    (∀ st ∈ b.stores.val, StorePoolEntryOK b rows st) ∧
+      ∀ d ∈ b.pending.val, ∀ s lr pan cov, d.handle.wait = Result.ok (.Ok (.Ok (), s, lr, pan, cov)) →
+        StorePoolEntryOK b rows s := by
   obtain ⟨pb', installed', -, results⟩ :=
     submit_jobs_results pool catchWorker arc hs hl hi tables entries base closed jobFacts unique submit
   obtain ⟨pb, -, installed, bJobs, sameJobs, pbD, -, pbN, pbK, pbEnv, bD, -, -, -, bN, bK, tablesB, envStep, -, -, -,
-    ctxEq, gensEq, -, -, -, -, -, -, -, -, -, -, -, -, bl, -, bnC, -, blC, -, -⟩ :=
+    ctxEq, gensEq, -, -, -, -, -, -, -, -, -, -, -, -, bl, -, bnC, -, blC, remaining, -⟩ :=
     submit_jobs_ok pool arc (StorePoolEntryOK a rows)
       (fun _ _ clone seed => .inl (seed_pool_with_holder base clone seed)) entries hs hl hi tables submit
   obtain rfl : pb' = pb := Option.some.inj (installed'.symm.trans installed)
@@ -63,9 +64,11 @@ theorem submit_jobs_returned
   have knownTo : ∀ {ev ev' : env.Environment} {ctx : synthetic.Context}, ctx.live = false →
       KnownOK ev ctx ctx.known → KnownOK ev' ctx ctx.known :=
     fun {ev ev' ctx} dead known slot text hm => (resolve_dead ev ev' ctx text dead).trans (known slot text hm)
-  intro d hd s lr pan cov wait
-  rcases (results d hd s lr pan cov wait).1 with entry | ⟨job, hjob, gen, -, hold, G, inv, empty⟩
-  · rcases entry with ⟨gen, h, vals⟩ | ⟨tag, gen, dead, bound, h, named, readers⟩
+  -- A store eligible at the dispatching input is eligible after the dispatch: its readers there are the cached
+  -- context and the dispatched jobs, now read at the batch's environment.
+  have arm1 : ∀ s, StorePoolEntryOK a rows s → StorePoolEntryOK b rows s := by
+    intro s entry
+    rcases entry with ⟨gen, h, vals⟩ | ⟨tag, gen, dead, bound, h, named, readers⟩
     · exact .inl ⟨gen, holdAB h, vals⟩
     refine .inr ⟨tag, gen, dead, gensEq ▸ bound, holdAB h, fun n hn => Nat.lt_of_lt_of_le (named n hn)
       (arenaLen_le_of_extends tables.1 tablesB.1 fun k v h => (bN k).trans h), ?_⟩
@@ -93,6 +96,9 @@ theorem submit_jobs_returned
       refine ⟨tagEq, jr, G, fun _ => rfl, knownTo dead' known, env', ?_, empty⟩
       rw [w]
       exact storeInv_of_rows_extend inv env env' fun _ _ h => h
+  refine ⟨fun st hst => arm1 st (remaining st hst), fun d hd s lr pan cov wait => ?_⟩
+  rcases (results d hd s lr pan cov wait).1 with entry | ⟨job, hjob, gen, -, hold, G, inv, empty⟩
+  · exact arm1 s entry
   · have hjobA : job ∈ a.jobs.val := sameJobs ▸ hjob
     obtain ⟨envJ, knownJ, -, deadJ, boundJ, cachedJ, -⟩ := jobFacts job hjobA
     have envB := envStep _ _ envJ
