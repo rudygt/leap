@@ -360,4 +360,33 @@ theorem flush_kept_fields
   simp only [flushReaderFields, Prod.mk.injEq] at eq
   exact eq
 
+/-- A successful submission keeps the context's source, its reset flag and the synthetic install counter. -/
+theorem submit_cache_fields
+    (mapErr : ∀ r t t',
+      core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure r t =
+        Result.ok (.Ok (), t') → r = .Ok () ∧ t' = t)
+    {a b : parse.Input} {sb : Usize} (run : a.submit sb = Result.ok (.Ok (), b)) :
+    b.context_source = a.context_source ∧ b.context_reset = a.context_reset ∧
+      b.env.synthetic_installs = a.env.synthetic_installs := by
+  unfold parse.Input.submit at run
+  obtain ⟨⟨r, first⟩, before, run⟩ := bind_eq_ok run
+  cases r with
+  | Err _ => cases (Prod.mk.inj (Result.ok_injective run)).1
+  | Ok u =>
+    cases u
+    have fields := finish_success_fields mapErr before
+    have inst1 := finish_installs mapErr before
+    have src1 : first.context_source = a.context_source := by rw [fields]
+    have reset1 : first.context_reset = a.context_reset := by rw [fields]
+    obtain ⟨_, -, run⟩ := bind_eq_ok run
+    split at run
+    · obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective run)
+      exact ⟨src1, reset1, inst1⟩
+    · simp only [core.mem.replace] at run
+      obtain ⟨⟨r1, second⟩, submit, run⟩ := bind_eq_ok run
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective run)
+      have rf := submit_jobs_reader_fields submit
+      exact ⟨(congrArg (fun x => x.2.2.2.2.2.1) rf).trans src1, (congrArg (fun x => x.1) rf).trans reset1,
+        (submit_jobs_installs submit).trans inst1⟩
+
 end Layered.Check

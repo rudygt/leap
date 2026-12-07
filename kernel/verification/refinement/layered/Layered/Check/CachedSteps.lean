@@ -491,6 +491,31 @@ theorem cached_flush
   · rw [← hsrc, hs', hinst, F.views]
   · exact spelling_eq_of_name_lookup F.views F.decls (by unfold nameGet; rw [F.nameMap])
 
+/-- A successful submission keeps the cache: it keeps the context, its source, generation and reset flag, the views,
+and the declaration and name maps. -/
+theorem cached_submit
+    (hPool : ∀ {T F : Type} (inst : core.ops.function.FnOnce F Unit (T × Bool))
+      (f : F) (h : parse.checkers.Handle T) (res : T),
+      parse.checkers.run inst f = Result.ok (.Ok h) →
+      parse.checkers.Handle.wait h = Result.ok (.Ok res) →
+      ∃ b, inst.call_once f () = Result.ok (res, b))
+    (hArcGetMut : ∀ {α : Type} (x : storage.Base α) (o : Option (storage.Base α))
+      (back : Option (storage.Base α) → storage.Base α),
+      alloc.sync.Arc.get_mut alloc.alloc.Global x = Result.ok (o, back) →
+      (o = none ∧ back none = x) ∨ (o = some x ∧ ∀ y, back (some y) = y))
+    (hMapErrOk : ∀ r t t',
+      core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure r t =
+        Result.ok (.Ok (), t') → r = .Ok () ∧ t' = t)
+    {inp inp' : parse.Input} {rows : U32 → Option env.Decl} {ctx : synthetic.Context} (h : CachedContextOK inp)
+    (hs : StoreOK inp.t.u.levels inp.t.scope) (hl : LevelArenaWF inp.t.u.levels) (hi : InstOK inp.t)
+    (hnt : NameTablesOK inp.env) (hE : EnvOK inp.t inp.env ctx rows)
+    {sb : Usize} (run : inp.submit sb = Result.ok (.Ok (), inp')) : CachedContextOK inp' := by
+  have F := submit_owner_frame hPool hArcGetMut hMapErrOk hs hl hi hnt.flush hE run
+  obtain ⟨hsrc, hreset, hinst⟩ := submit_cache_fields hMapErrOk run
+  refine h.frame F.context (by rw [F.generations]) fun hr hs' => ⟨by rw [← hreset]; exact hr, ?_, fun text _ => ?_⟩
+  · rw [← hsrc, hs', hinst, F.views]
+  · exact spelling_eq_of_name_lookup F.views F.decls (by unfold nameGet; rw [F.nameMap])
+
 /-- An identical redeclaration returns the input unchanged and so keeps the cache. -/
 theorem cached_declare_identical
     (hMapErr1 : ∀ r t t',
