@@ -632,18 +632,23 @@ impl Input {
         }
     }
     /// Settle a finished (or tail-capped) streaming batch and dispatch all queued jobs in
-    /// `self.jobs` using their incrementally recorded `DepGraph`. Called exclusively from the top
-    /// of `read_loop`'s line callback, strictly between whole records and never inside an open
-    /// mutual clique or record rewind.
+    /// `self.jobs`, keeping worker cores fed without idling between batches. Called exclusively
+    /// from the top of `read_loop`'s line callback, strictly between whole records and never
+    /// inside an open mutual clique or record rewind.
     fn poll_stream(
         &mut self,
         in_flight: &mut Option<InFlightBatch>,
         stream_batch: usize,
         stream_store_bytes: usize,
+        batch_start_node: &mut usize,
+        stream_batches: &mut usize,
+        streamed_jobs: &mut usize,
+        tail_caps: &mut usize,
     ) -> Result<()> {
         if self.clique.is_some() {
             return Ok(());
         }
+        let mut just_settled = false;
         if let Some(active) = in_flight.as_ref() {
             let done = active.is_done();
             let tail_nodes = self.t.nodes.len() - self.t.nodes.base_len();
@@ -653,20 +658,29 @@ impl Input {
             if done {
                 self.settle_in_flight(in_flight, None)?;
             } else {
+                *tail_caps += 1;
                 // Tail hit the memory cap while workers are still busy: join as a helper worker
                 // rather than blocking idle until the batch drains.
                 self.finish_in_flight_with_helper(in_flight)?;
             }
-            if self.jobs.len() < stream_batch {
-                self.t.freeze();
-                return Ok(());
-            }
+            just_settled = true;
         }
-        if self.jobs.len() >= stream_batch {
+        let window_nodes = self.t.nodes.len().saturating_sub(*batch_start_node);
+        let ready = self.jobs.len() >= stream_batch
+            || (stream_batch >= 1024
+                && self.jobs.len() >= STREAM_MIN_JOBS_FOR_NODES
+                && window_nodes >= STREAM_BATCH_NODES);
+        if ready {
             let jobs = std::mem::take(&mut self.jobs);
+            let n = jobs.len();
             let workers = self.threads.get().saturating_sub(1).max(1);
-            let active = self.dispatch_batch(jobs, stream_store_bytes, workers, true, self.recording_deps)?;
+            let active = self.dispatch_batch(jobs, stream_store_bytes, workers, true, *batch_start_node)?;
+            *batch_start_node = self.t.nodes.len();
+            *stream_batches += 1;
+            *streamed_jobs += n;
             *in_flight = Some(active);
+        } else if just_settled {
+            self.t.freeze();
         }
         Ok(())
     }
@@ -702,7 +716,8 @@ impl Input {
         // When `monotonic_deps` holds (consuming one-shot stream with no views or
         // transactions), `Meta::deps_ok` propagates constant-dependency verification
         // bottom-up during node creation so `check_dependencies` finishes in O(1) for
-        // already-verified expressions and `ns_order_fast` replaces the 428 MiB `DepGraph`.
+        // already-verified expressions, and `reorder_jobs_window` builds LIFO dependency
+        // order over only the current batch's node window without a global 428 MiB `DepGraph`.
         let use_hints = !drop_ingest;
         let track_all_displays = !drop_ingest;
         let monotonic_deps = drop_ingest
@@ -713,6 +728,10 @@ impl Input {
             && !self.root
             && self.views.is_empty();
         self.recording_deps = monotonic_deps;
+        let mut batch_start_node = if self.jobs.is_empty() { self.t.nodes.len() } else { 0 };
+        let mut stream_batches = 0usize;
+        let mut streamed_jobs = 0usize;
+        let mut tail_caps = 0usize;
         let mut last_jobs = self.jobs.len();
         let mut batch_err: Option<crate::error::Error> = None;
         let read_result = crate::ingest::blocks(input, |bytes| {
@@ -734,7 +753,15 @@ impl Input {
                             a.is_done() || self.t.nodes.len() - self.t.nodes.base_len() >= MAX_TAIL_NODES
                         }))
                 {
-                    if let Err(err) = self.poll_stream(in_flight, stream_batch, stream_store_bytes) {
+                    if let Err(err) = self.poll_stream(
+                        in_flight,
+                        stream_batch,
+                        stream_store_bytes,
+                        &mut batch_start_node,
+                        &mut stream_batches,
+                        &mut streamed_jobs,
+                        &mut tail_caps,
+                    ) {
                         batch_err = Some(err);
                         return Err("streaming batch failed".into());
                     }
@@ -782,7 +809,7 @@ impl Input {
             if drop_ingest {
                 self.release_ingest_hints();
             }
-            self.check_queued_with_order(STORE_BYTES, monotonic_deps)?;
+            self.check_queued_window(STORE_BYTES, batch_start_node)?;
             return Err(late_err);
         }
         if lines == 0 {
@@ -813,6 +840,14 @@ impl Input {
                 self.t.hints.heads.allocation_counts(),
                 self.t.hints.previous.allocation_counts()
             );
+            eprintln!(
+                "streaming stats: batches {}, streamed_jobs {}, eof_jobs {}, tail_caps {}, batch_start_node {}",
+                stream_batches,
+                streamed_jobs,
+                self.jobs.len(),
+                tail_caps,
+                batch_start_node
+            );
         }
         // Release ingest-only scratch tables before finishing/spawning checking workers.
         self.expr_param_ok = NodeMemo::default();
@@ -829,7 +864,7 @@ impl Input {
         if drop_ingest {
             self.release_ingest_hints();
         }
-        self.check_queued_with_order(STORE_BYTES, monotonic_deps)
+        self.check_queued_window(STORE_BYTES, batch_start_node)
             .and_then(|()| self.clique_complete())
     }
     /// Read a line with the general reader and commit it; the first line is
@@ -2444,9 +2479,9 @@ impl Input {
     /// Check all queued jobs synchronously using a stack-local `InFlightBatch`: all workers are
     /// joined and every term/environment lease is retired before returning (and on unwind).
     fn check_queued(&mut self, store_budget: usize) -> Result<()> {
-        self.check_queued_with_order(store_budget, false)
+        self.check_queued_window(store_budget, 0)
     }
-    fn check_queued_with_order(&mut self, store_budget: usize, use_ns_order: bool) -> Result<()> {
+    fn check_queued_window(&mut self, store_budget: usize, base_node: usize) -> Result<()> {
         if self.jobs.is_empty() {
             return Ok(());
         }
@@ -2455,7 +2490,7 @@ impl Input {
         let failed = std::mem::replace(&mut self.transaction_failed, true);
         let mut in_flight: Option<InFlightBatch> = None;
         let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let active = self.dispatch_batch(jobs, store_budget, self.threads.get(), false, use_ns_order)?;
+            let active = self.dispatch_batch(jobs, store_budget, self.threads.get(), false, base_node)?;
             in_flight = Some(active);
             self.settle_in_flight(&mut in_flight, None)
         }));
@@ -2485,20 +2520,15 @@ impl Input {
         store_budget: usize,
         max_workers: usize,
         with_helper: bool,
-        use_ns_order: bool,
+        base_node: usize,
     ) -> Result<InFlightBatch> {
         self.t.freeze();
-        // Schedule declarations for worker Store cache locality: 2-component namespace order
-        // on the monotonic one-shot path (O(jobs), zero DepGraph walk/owner), or LIFO
-        // topological dependency order otherwise.
+        // Schedule declarations in LIFO topological dependency order over `base_node..self.t.nodes.len()`,
+        // keeping related definitions and shared subterms adjacent for worker `Store` cache reuse.
         let jobs = std::sync::Arc::new(jobs);
         let reordered = jobs.len() >= REORDER_MIN_JOBS;
         let order = std::sync::Arc::new(if reordered {
-            let mut order = if use_ns_order {
-                ns_order_fast(&jobs, &self.env)
-            } else {
-                reorder_jobs(&jobs, &self.t)
-            };
+            let mut order = reorder_jobs_window(&jobs, &self.t, base_node);
             // Jobs of one context generation run together, as a store serves one generation. Generations grow in
             // submission order, so the order stays grouped by generation.
             order.sort_by_key(|&i| jobs[i].context.generation);
@@ -2664,11 +2694,17 @@ pub(crate) const STACK_BYTES: usize = 1 << 30;
 const STORE_BYTES: usize = 216 << 20;
 /// Smaller per-worker store budget while streaming concurrently with ingest (before
 /// ingest tables are released at EOF), keeping mid-stream RSS within the EOF peak.
-const STREAM_STORE_BYTES: usize = 152 << 20;
+const STREAM_STORE_BYTES: usize = 160 << 20;
 /// Minimum queued declarations before dispatching a streaming batch during `read_inner`.
-const STREAM_BATCH: usize = 65_536;
-/// Hard cap on un-frozen expression tail nodes while a streaming batch is in flight.
-const MAX_TAIL_NODES: usize = 3_500_000;
+const STREAM_BATCH: usize = 32_768;
+/// Also dispatch a streaming batch once this many new expression nodes have accumulated
+/// (with at least `STREAM_MIN_JOBS_FOR_NODES` queued jobs), so heavy late-Mathlib batches
+/// never leave workers idle waiting on job count after a tail cap.
+const STREAM_BATCH_NODES: usize = 3_000_000;
+const STREAM_MIN_JOBS_FOR_NODES: usize = 4_096;
+/// Hard cap on un-frozen expression tail nodes while a streaming batch is in flight
+/// (stays inside a 4M-element / 128 MiB Vec capacity).
+const MAX_TAIL_NODES: usize = 4_000_000;
 /// Minimum batch size to reorder by dependencies.
 const REORDER_MIN_JOBS: usize = 256;
 /// Chunk sizes for contiguous per-worker ranges and tail work-stealing.
@@ -2795,75 +2831,100 @@ fn level_mask_of(levels: &crate::arena::Arena<Univ>, masks: &mut NodeMemo<Option
     masks.get(l as usize).expect("a computed level mask")
 }
 
-/// Group `jobs` by their first two namespace components (stripping `_private.<module>.0.`),
-/// preserving submission order within each group and across groups' first appearance.
-/// Any permutation of a batch's jobs is sound; namespace grouping keeps related declarations
-/// adjacent for worker `Store` cache reuse in O(jobs) time and O(jobs) memory without walking
-/// the expression DAG.
-fn ns_order_fast(jobs: &[Job], env: &Environment) -> Vec<usize> {
-    let n = jobs.len();
-    let names = env.names();
-    let mut groups: FxHashMap<(&str, &str), u32> = FxHashMap::default();
-    let mut gid: Vec<u32> = Vec::with_capacity(n);
-    for job in jobs {
-        let s: &str = names[job.decl.name as usize].as_ref();
-        let trimmed = if let Some(rest) = s.strip_prefix("_private.") {
-            rest.find(".0.").map_or(rest, |i| &rest[i + 3..])
-        } else {
-            s
-        };
-        let ns = match trimmed.rfind('.') {
-            Some(dot) => &trimmed[..dot],
-            None => trimmed,
-        };
-        let key = match ns.find('.') {
-            Some(d1) => {
-                let rest = &ns[d1 + 1..];
-                let c2 = match rest.find('.') {
-                    Some(d2) => &rest[..d2],
-                    None => rest,
-                };
-                (&ns[..d1], c2)
-            }
-            None => (ns, ""),
-        };
-        let next_id = groups.len() as u32;
-        gid.push(*groups.entry(key).or_insert(next_id));
-    }
-    let ng = groups.len();
-    let mut start = vec![0usize; ng + 1];
-    for &g in &gid {
-        start[g as usize + 1] += 1;
-    }
-    for i in 0..ng {
-        start[i + 1] += start[i];
-    }
-    let mut order = vec![0usize; n];
-    for (i, &g) in gid.iter().enumerate() {
-        let pos = start[g as usize];
-        start[g as usize] = pos + 1;
-        order[pos] = i;
-    }
-    order
+/// Per-node ownership table for `reorder_jobs_window`: stores `job_index + 1`, `0` = unowned.
+trait OwnerStore {
+    fn get(&self, idx: usize) -> u32;
+    fn set(&mut self, idx: usize, val: u32);
 }
 
-/// Schedule `jobs` in LIFO topological dependency order so each declaration
-/// immediately follows the definitions and shared subterms it depends on.
-/// Every edge goes from an earlier job index `j < i` to `i`, so the graph is
-/// acyclic and every job is visited exactly once in O(|nodes| + |edges|). Its tables hold the jobs' names and the
-/// pages of the nodes their declarations reach, not the store's.
-#[allow(dead_code)]
+struct DenseU16 {
+    base: usize,
+    slots: Vec<u16>,
+}
+
+impl OwnerStore for DenseU16 {
+    #[inline(always)]
+    fn get(&self, idx: usize) -> u32 {
+        self.slots[idx - self.base] as u32
+    }
+    #[inline(always)]
+    fn set(&mut self, idx: usize, val: u32) {
+        self.slots[idx - self.base] = val as u16;
+    }
+}
+
+struct DenseU32 {
+    base: usize,
+    slots: Vec<u32>,
+}
+
+impl OwnerStore for DenseU32 {
+    #[inline(always)]
+    fn get(&self, idx: usize) -> u32 {
+        self.slots[idx - self.base]
+    }
+    #[inline(always)]
+    fn set(&mut self, idx: usize, val: u32) {
+        self.slots[idx - self.base] = val;
+    }
+}
+
+impl OwnerStore for NodeMemo<u32> {
+    #[inline(always)]
+    fn get(&self, idx: usize) -> u32 {
+        NodeMemo::get(self, idx)
+    }
+    #[inline(always)]
+    fn set(&mut self, idx: usize, val: u32) {
+        NodeMemo::replace(self, idx, val);
+    }
+}
+
+/// Schedule `jobs` in LIFO topological dependency order over all nodes in `t`.
+#[cfg(test)]
 fn reorder_jobs(jobs: &[Job], t: &Terms) -> Vec<usize> {
+    reorder_jobs_window(jobs, t, 0)
+}
+
+/// Schedule `jobs` in LIFO topological dependency order over the node window
+/// `base_node..t.nodes.len()`, so each declaration immediately follows the definitions and
+/// shared subterms it depends on within this batch. Any child with index `< base_node` belongs
+/// to an earlier already-dispatched batch and is skipped in O(1), keeping the transient owner
+/// table tiny (`Vec<u16>`, ~16–20 MiB for streaming batches) and dropped before workers spawn.
+/// Every edge goes from an earlier job index `j < i` to `i`, so the graph is acyclic and every
+/// job is visited exactly once.
+fn reorder_jobs_window(jobs: &[Job], t: &Terms, base_node: usize) -> Vec<usize> {
     let n = jobs.len();
     assert!(n < CHECKED_UNOWNED as usize, "too many queued jobs");
-    let mut name_to_job: FxHashMap<Name, u32> = FxHashMap::default();
+    let end_node = t.nodes.len();
+    let base = base_node.min(end_node);
+    let window = end_node - base;
+    if n < u16::MAX as usize && window <= 32_000_000 {
+        let owner = DenseU16 { base, slots: vec![0u16; window] };
+        reorder_jobs_with_owner(jobs, t, base, end_node, owner)
+    } else if base > 0 {
+        let owner = DenseU32 { base, slots: vec![0u32; window] };
+        reorder_jobs_with_owner(jobs, t, base, end_node, owner)
+    } else {
+        let mut owner = NodeMemo::default();
+        owner.cover(end_node);
+        reorder_jobs_with_owner(jobs, t, 0, end_node, owner)
+    }
+}
+
+fn reorder_jobs_with_owner<O: OwnerStore>(
+    jobs: &[Job],
+    t: &Terms,
+    base: usize,
+    end_node: usize,
+    mut owner: O,
+) -> Vec<usize> {
+    let n = jobs.len();
+    let mut name_to_job: FxHashMap<Name, u32> = FxHashMap::with_capacity_and_hasher(n, Default::default());
     for (i, job) in jobs.iter().enumerate() {
         name_to_job.insert(job.decl.name, i as u32);
     }
     let contiguous = t.base_nodes().contiguous();
-    // The job that reached each node first, plus one: 0 for none.
-    let mut owner: NodeMemo<u32> = NodeMemo::default();
-    owner.cover(t.nodes.len());
     let mut dep_stamp = vec![u32::MAX; n];
     let mut in_deg = vec![0u32; n];
     let mut out_deg = vec![0u32; n];
@@ -2877,74 +2938,80 @@ fn reorder_jobs(jobs: &[Job], t: &Terms) -> Vec<usize> {
         if let Some(v) = job.value {
             todo.push(v);
         }
-        while let Some(e) = todo.pop() {
-            let idx = e as usize;
-            let prev = owner.get(idx).wrapping_sub(1);
-            if prev == iu {
-                continue;
-            }
-            let node = if idx < contiguous.len() { &contiguous[idx] } else { &t.nodes[idx] };
-            match node {
-                Node::Const(name, _) => {
-                    owner.replace(idx, iu + 1);
-                    let dep = name_to_job.get(name).copied().unwrap_or(u32::MAX);
-                    if dep < iu && dep_stamp[dep as usize] != iu {
-                        dep_stamp[dep as usize] = iu;
-                        edges.push((dep, iu));
-                        in_deg[i] += 1;
-                        out_deg[dep as usize] += 1;
-                    }
+        while let Some(mut e) = todo.pop() {
+            loop {
+                let idx = e as usize;
+                if idx < base || idx >= end_node {
+                    break;
                 }
-                Node::Proj(name, _, s) => {
-                    if prev != u32::MAX {
-                        if prev < iu && dep_stamp[prev as usize] != iu {
-                            dep_stamp[prev as usize] = iu;
-                            edges.push((prev, iu));
+                let prev = owner.get(idx).wrapping_sub(1);
+                if prev == iu {
+                    break;
+                }
+                let node = if idx < contiguous.len() { &contiguous[idx] } else { &t.nodes[idx] };
+                match node {
+                    Node::Const(name, _) => {
+                        owner.set(idx, iu + 1);
+                        let dep = name_to_job.get(name).copied().unwrap_or(u32::MAX);
+                        if dep < iu && dep_stamp[dep as usize] != iu {
+                            dep_stamp[dep as usize] = iu;
+                            edges.push((dep, iu));
                             in_deg[i] += 1;
-                            out_deg[prev as usize] += 1;
+                            out_deg[dep as usize] += 1;
                         }
-                        continue;
+                        break;
                     }
-                    owner.replace(idx, iu + 1);
-                    let dep = name_to_job.get(name).copied().unwrap_or(u32::MAX);
-                    if dep < iu && dep_stamp[dep as usize] != iu {
-                        dep_stamp[dep as usize] = iu;
-                        edges.push((dep, iu));
-                        in_deg[i] += 1;
-                        out_deg[dep as usize] += 1;
-                    }
-                    todo.push(*s);
-                }
-                Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => {
-                    if prev != u32::MAX {
-                        if prev < iu && dep_stamp[prev as usize] != iu {
-                            dep_stamp[prev as usize] = iu;
-                            edges.push((prev, iu));
+                    Node::Proj(name, _, s) => {
+                        if prev != u32::MAX {
+                            if prev < iu && dep_stamp[prev as usize] != iu {
+                                dep_stamp[prev as usize] = iu;
+                                edges.push((prev, iu));
+                                in_deg[i] += 1;
+                                out_deg[prev as usize] += 1;
+                            }
+                            break;
+                        }
+                        owner.set(idx, iu + 1);
+                        let dep = name_to_job.get(name).copied().unwrap_or(u32::MAX);
+                        if dep < iu && dep_stamp[dep as usize] != iu {
+                            dep_stamp[dep as usize] = iu;
+                            edges.push((dep, iu));
                             in_deg[i] += 1;
-                            out_deg[prev as usize] += 1;
+                            out_deg[dep as usize] += 1;
                         }
-                        continue;
+                        e = *s;
                     }
-                    owner.replace(idx, iu + 1);
-                    todo.push(*a);
-                    todo.push(*b);
-                }
-                Node::Let(a, v, b) => {
-                    if prev != u32::MAX {
-                        if prev < iu && dep_stamp[prev as usize] != iu {
-                            dep_stamp[prev as usize] = iu;
-                            edges.push((prev, iu));
-                            in_deg[i] += 1;
-                            out_deg[prev as usize] += 1;
+                    Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => {
+                        if prev != u32::MAX {
+                            if prev < iu && dep_stamp[prev as usize] != iu {
+                                dep_stamp[prev as usize] = iu;
+                                edges.push((prev, iu));
+                                in_deg[i] += 1;
+                                out_deg[prev as usize] += 1;
+                            }
+                            break;
                         }
-                        continue;
+                        owner.set(idx, iu + 1);
+                        todo.push(*a);
+                        e = *b;
                     }
-                    owner.replace(idx, iu + 1);
-                    todo.push(*a);
-                    todo.push(*v);
-                    todo.push(*b);
+                    Node::Let(a, v, b) => {
+                        if prev != u32::MAX {
+                            if prev < iu && dep_stamp[prev as usize] != iu {
+                                dep_stamp[prev as usize] = iu;
+                                edges.push((prev, iu));
+                                in_deg[i] += 1;
+                                out_deg[prev as usize] += 1;
+                            }
+                            break;
+                        }
+                        owner.set(idx, iu + 1);
+                        todo.push(*a);
+                        todo.push(*v);
+                        e = *b;
+                    }
+                    _ => break,
                 }
-                _ => {}
             }
         }
     }
@@ -4189,7 +4256,7 @@ mod tests {
             }).unwrap();
         }
         let jobs = std::mem::take(&mut input.jobs);
-        let mut in_flight = Some(input.dispatch_batch(jobs, STORE_BYTES, 1, false, false).unwrap());
+        let mut in_flight = Some(input.dispatch_batch(jobs, STORE_BYTES, 1, false, 0).unwrap());
         input.t.node(Node::Pi(arrow, arrow));
         let error = input.settle_in_flight(&mut in_flight, None).unwrap_err().to_string();
         assert!(error.contains("cov2_wrong"), "{error}");
@@ -4441,7 +4508,7 @@ mod tests {
         let mut input = input_with(1);
         declare_identities(&mut input, "sv_", 4);
         let jobs = std::mem::take(&mut input.jobs);
-        let mut in_flight = Some(input.dispatch_batch(jobs, STORE_BYTES, 1, false, false).unwrap());
+        let mut in_flight = Some(input.dispatch_batch(jobs, STORE_BYTES, 1, false, 0).unwrap());
         let label = input.env.decls_label();
         let first = input.env.name_map()["fd_sv_0"];
         let template = (**input.env.decls().get(&first).unwrap()).clone();
@@ -4472,7 +4539,7 @@ mod tests {
         let mut input = input_with(1);
         declare_identities(&mut input, "si_", 4);
         let jobs = std::mem::take(&mut input.jobs);
-        let active = input.dispatch_batch(jobs, STORE_BYTES, 1, true, false).unwrap();
+        let active = input.dispatch_batch(jobs, STORE_BYTES, 1, true, 0).unwrap();
         let terms = std::mem::take(&mut input.t);
         input.abort_in_flight(active);
         assert!(!input.env.held());
@@ -4927,7 +4994,7 @@ mod tests {
     }
 
     #[test]
-    fn monotonic_deps_ok_and_ns_order_fast_behave_soundly() {
+    fn monotonic_deps_ok_and_window_order_behave_soundly() {
         // 1. Undeclared Const is rejected even in one-shot monotonic mode.
         let undeclared_const = "\
 {\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}
@@ -4975,20 +5042,67 @@ mod tests {
         let (res, _) = input_with(1).read_and_check(missing_nat.as_bytes(), None);
         assert!(res.is_err(), "Nat literal without Nat must be rejected");
 
-        // 5. ns_order_fast groups by 2-component namespace (stripping _private.<mod>.0.) and is a permutation.
+        // 5. reorder_jobs_window with base_node > 0 skips earlier-batch nodes while preserving
+        // intra-batch topological order identically across DenseU16, DenseU32, and Sparse owners.
+        use crate::declaration::{Declaration, Safety, Signature};
+        use crate::env::Hints;
         let mut input = input_with(1);
         let prop = input.t.node(Node::Sort(0));
-        for name in [
-            "Alpha.One.a",
-            "Beta.Two.x",
-            "_private.Foo.Bar.0.Alpha.One.b",
-            "Beta.Two.y",
-            "Alpha.One.Sub.c",
-        ] {
-            axiom_named(&mut input, name, prop);
-        }
-        let order = ns_order_fast(&input.jobs, &input.env);
-        assert_eq!(order, vec![0, 2, 4, 1, 3]);
+        let bound = input.t.node(Node::Bound(0));
+        let identity = input.t.node(Node::Lam(prop, bound));
+        let arrow = input.t.node(Node::Pi(prop, prop));
+        let earlier = input.env.name("earlier");
+        let earlier_const = input.t.constant(earlier, &[]);
+        input.declare(Declaration::Definition {
+            signature: Signature { name: earlier, params: vec![], ty: arrow },
+            value: identity,
+            hints: Hints::Abbrev,
+            safety: Safety::Safe,
+        }).unwrap();
+        input.jobs.clear();
+        let base_node = input.t.nodes.len();
+        let a = input.env.name("w_a");
+        let b = input.env.name("w_b");
+        let c = input.env.name("w_c");
+        // w_a uses earlier_const (< base_node); w_b is independent; w_c uses w_a (>= base_node).
+        let a_val = input.t.node(Node::App(earlier_const, identity));
+        input.declare(Declaration::Definition {
+            signature: Signature { name: a, params: vec![], ty: arrow },
+            value: a_val,
+            hints: Hints::Abbrev,
+            safety: Safety::Safe,
+        }).unwrap();
+        let b_val = input.t.node(Node::Lam(prop, bound));
+        input.declare(Declaration::Definition {
+            signature: Signature { name: b, params: vec![], ty: arrow },
+            value: b_val,
+            hints: Hints::Abbrev,
+            safety: Safety::Safe,
+        }).unwrap();
+        let a_ref = input.t.constant(a, &[]);
+        let c_val = input.t.node(Node::App(a_ref, earlier_const));
+        input.declare(Declaration::Definition {
+            signature: Signature { name: c, params: vec![], ty: arrow },
+            value: c_val,
+            hints: Hints::Abbrev,
+            safety: Safety::Safe,
+        }).unwrap();
+        let end = input.t.nodes.len();
+        let o16 = reorder_jobs_window(&input.jobs, &input.t, base_node);
+        let o32 = reorder_jobs_with_owner(
+            &input.jobs,
+            &input.t,
+            base_node,
+            end,
+            DenseU32 { base: base_node, slots: vec![0u32; end - base_node] },
+        );
+        let mut sparse = NodeMemo::default();
+        sparse.cover(end);
+        let osp = reorder_jobs_with_owner(&input.jobs, &input.t, base_node, end, sparse);
+        assert_eq!(o16, o32);
+        assert_eq!(o16, osp);
+        // LIFO places w_c immediately after w_a (before w_b).
+        assert_eq!(o16, vec![0, 2, 1]);
     }
 
     #[test]
