@@ -6,7 +6,7 @@ import Layered.Check.KnownResolutions
 
 set_option autoImplicit false
 
-open Aeneas Aeneas.Std Result Kernel Leap.EndStatement
+open Aeneas Aeneas.Std Result Kernel Leap.EndStatement Leap.Refinement.Fixpoint
 open Leap.Refinement.Terms Leap.Refinement.Levels Layered.Terms Layered.Nbe Layered.Nbe.Physical
 
 namespace Layered.Check
@@ -118,5 +118,34 @@ theorem submit_jobs_returned
       rw [sameJobs] at hj
       rw [← unique job hjobA _ hj same]
       exact ⟨rfl, rows, G, fun _ => rfl, knownJ' _, envPb, inv, empty⟩
+
+/-- The environment a successful dispatch hands its workers keeps the input's name tables: it is the checking snapshot,
+with the input's name map and name cells. -/
+theorem submit_jobs_batch_tables {a b : parse.Input} {budget : Usize} {pb : parse.PendingBatch}
+    (hNWF : InMemoryArenaWF a.env.names) (hKWF : InMemoryArenaWF a.env.name_keys)
+    (arc : ∀ {α : Type} (x : storage.Base α) (o : Option (storage.Base α))
+      (back : Option (storage.Base α) → storage.Base α),
+      alloc.sync.Arc.get_mut alloc.alloc.Global x = Result.ok (o, back) →
+      (o = none ∧ back none = x) ∨ (o = some x ∧ ∀ y, back (some y) = y))
+    (tables : FlushNameTablesOK a.env) (run : a.submit_jobs budget = Result.ok (.Ok (), b))
+    (installed : b.pending_batch = some pb) : FlushNameTablesOK pb.env := by
+  unfold parse.Input.submit_jobs at run
+  iterate 2 obtain ⟨_, -, run⟩ := bind_eq_ok run
+  simp only [lift, alloc.sync.Arc.new, alloc.sync.Arc.deref, alloc.sync.Arc.clone, bind_ok] at run
+  iterate 2 obtain ⟨_, -, run⟩ := bind_eq_ok run
+  obtain ⟨⟨⟨env1, snap⟩, eSnap⟩, hSnap, run⟩ := bind_eq_ok run
+  iterate 2 obtain ⟨_, -, run⟩ := bind_eq_ok run
+  obtain ⟨⟨owner, dispatched⟩, -, run⟩ := bind_eq_ok run
+  cases dispatched with
+  | Err _ =>
+    obtain ⟨_, -, run⟩ := bind_eq_ok run
+    obtain ⟨_, -, run⟩ := bind_eq_ok run
+    cases (Prod.mk.inj (Result.ok_injective run)).1
+  | Ok _ =>
+    cases (Prod.mk.inj (Result.ok_injective run)).2
+    cases Option.some.inj installed
+    obtain ⟨-, -, -, -, -, -, -, -, -, -, -, m1, wn1, wk1, ln1, lk1, cn1, ck1, -⟩ :=
+      snapshot_for_checking_framing hNWF hKWF arc hSnap
+    exact flushNameTablesOK_of_cells_eq tables m1 wn1 wk1 ln1 lk1 cn1 ck1
 
 end Layered.Check
