@@ -331,4 +331,24 @@ theorem constNameOK_of_validate {ev ev' : env.Environment} {q : RecordView U32} 
   obtain ⟨str, hstr, rfl⟩ := constReserved_text hnt hk' hres hq'
   exact validate_const_name hNWF' hk hval _ ((hcells _).trans hq') str hstr rfl
 
+/-- A queued job of an input is a job of a later input with the same term and name cells, at least the same generation
+count, and an environment over which the job's context keeps its rows. -/
+theorem JobOf.move {H : HistoryCut} {Q : List SubmittedRecord} {inp inp' : parse.Input} {rows : U32 → Option env.Decl}
+    {s : JobSlot} (hj : JobOf H Q inp rows s) (hgen : inp.generations.val ≤ inp'.generations.val)
+    (hnodes : ∀ k, arenaCell inp'.t.scope.nodes k = arenaCell inp.t.scope.nodes k)
+    (hnames : ∀ k, arenaCell inp'.env.names k = arenaCell inp.env.names k)
+    (henv : EnvOK inp.t inp.env s.job.context rows → EnvOK inp'.t inp'.env s.job.context rows) :
+    JobOf H Q inp' rows s := by
+  have dead := hj.dead.1
+  have cells : arenaCell inp'.t.scope.nodes = arenaCell inp.t.scope.nodes := funext hnodes
+  refine
+    { hj with
+      dead := ⟨dead, Nat.le_trans hj.dead.2 hgen⟩
+      known := fun i text o ht ho => (resolve_dead inp.env inp'.env _ text dead).trans (hj.known i text o ht ho)
+      env := henv hj.env
+      closed := ⟨by unfold TermClosed; rw [cells]; exact hj.closed.1,
+        fun e he => by unfold TermClosed; rw [cells]; exact hj.closed.2 e he⟩
+      spell := fun text hst n => ?_ }
+  rw [resolve_dead inp.env inp'.env _ text dead, hj.spell text hst n, hnames]
+
 end Layered.Session
