@@ -136,18 +136,6 @@ impl<T: Copy + Default> Table<T> {
         }
     }
 
-    /// Retain the working table's allocation size across a reduction rollback.
-    pub(crate) fn match_capacity(&mut self, working: &Self) {
-        while self.slots.len() < working.slots.len() {
-            self.grow();
-        }
-    }
-
-    #[cfg(any(debug_assertions, test))]
-    pub(crate) fn all_entries(&self, valid: impl Fn(u32, u32, T) -> bool) -> bool {
-        self.slots.iter().all(|slot| slot.key == EMPTY || valid(slot.key[0], slot.key[1], slot.value))
-    }
-
     pub(crate) fn len(&self) -> usize {
         self.len
     }
@@ -280,14 +268,6 @@ impl<T: Copy + Default, const BITS: u32> Lossy<T, BITS> {
 
     pub(crate) fn size(&self) -> usize {
         self.slots.len() * std::mem::size_of::<LossySlot<T>>()
-    }
-
-    #[cfg(any(debug_assertions, test))]
-    pub(crate) fn all_entries(&self, valid: impl Fn(u32, u32, T) -> bool) -> bool {
-        let epoch = self.epoch;
-        self.slots.iter().all(|slot| {
-            slot.epoch != epoch || valid((slot.key >> 32) as u32, slot.key as u32, slot.value)
-        })
     }
 }
 
