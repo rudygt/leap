@@ -313,4 +313,20 @@ theorem JobOf.kind {H : HistoryCut} {Q : List SubmittedRecord} {inp : parse.Inpu
         | (have hk := rowKind _ _ hshape; cases hdk : s.job.decl.kind <;> simp_all [kindV])
         | simp_all)
 
+/-- A validated axiom, definition or opaque declaration does not take a reserved constant's name: no slot of the
+record's prior key cells naming it denotes a reserved name, read through the validating environment's name tables. -/
+theorem constNameOK_of_validate {ev : env.Environment} {q : RecordView U32} {d : env.Decl} {t t' : term.Terms}
+    {ctx : synthetic.Context} (hnt : NameTablesOK ev)
+    (hk : d.kind = .Axiom ∨ (∃ v hs, d.kind = .Definition v hs) ∨ d.kind = .Opaque)
+    (hval : builtins.validate t ev ctx d = Result.ok (.Ok (), t'))
+    (hkeys : ∀ k nm, NameDenotes index q.before.key k nm → NameKeyDenotes (arenaCell ev.name_keys) k nm) :
+    ConstNameOK index q (viewPhysicalSignature d) := by
+  intro nm hden hmem
+  have hk' := hkeys _ _ hden
+  have hres : nm ∈ constReservedNames := hmem
+  obtain ⟨hpl, hne⟩ := plainName_of (List.all_eq_true.mp constReserved_plain nm hres)
+  obtain ⟨q', hq', -⟩ := denotes_display hnt hk' hpl hne
+  obtain ⟨str, hstr, rfl⟩ := constReserved_text hnt hk' hres hq'
+  exact validate_const_name hnt.1 hk hval _ hq' str hstr rfl
+
 end Layered.Session
