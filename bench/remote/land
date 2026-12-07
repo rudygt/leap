@@ -29,6 +29,10 @@
 # The whole script is one compound command, which bash reads in full before running it: an update of this file
 # (a pull, a merge) then cannot change what a running copy executes next.
 # It runs on the caller's own VM (REMOTE_VM, remote-run's), and refuses to run without one.
+# `land [BRANCH]` (or `land submit [BRANCH]`): with BRANCH (a branch pushed to origin, with or without `origin/`),
+# fetches origin in ~/code/leap, checks refs/remotes/origin/BRANCH out in a locked temporary worktree
+# ~/code/leap-wt/land-<branch> (stable path per branch for host check-target reuse, removed on exit), and lands it
+# without needing a host checkout of the branch.
 # `land submit` lands as a job the host owns (remote-job): it prints the job's ID and returns, and the landing's end (on
 # main, or refused and why) comes as an event to the submitting agent's thread; `land status|logs|wait|cancel ID` as
 # remote-run's.
@@ -39,16 +43,55 @@ set -euo pipefail
 case ${1:-} in submit|status|logs|wait|cancel) exec "$(dirname "$(readlink -f "$0")")/remote-job" "${1/#submit/submit-land}" "${@:2}" ;; esac
 [ -n "${REMOTE_VM:-}" ] ||
   { echo "land runs on your own VM: REMOTE_VM=<your VM> bench/remote/land (VM list in WORKER-RULES.md, 'Your VM')" >&2; exit 2; }
+[ $# -le 1 ] || { echo "usage: REMOTE_VM=VM land [BRANCH] | land submit [BRANCH] | land status|logs|wait|cancel ID" >&2; exit 2; }
 remote=$(dirname "$(readlink -f "$0")")
 s=$HOME/code/leap-scratch
-cd "$(git rev-parse --show-toplevel)"
-dirty=$(git status --porcelain)
-[ -z "$dirty" ] || { echo "land: commit or remove these first:"; echo "$dirty"; exit 1; } >&2
-# Only origin/main's land lands: an older copy (a checkout that predates a change to it) would skip what main's
-# checks. The gate scripts it runs come from the merged candidate, which has main's.
-git fetch -q origin
-git show origin/main:bench/remote/land | cmp -s - "$(readlink -f "$0")" ||
-  { echo "land: $(readlink -f "$0") is not origin/main's bench/remote/land; run ~/code/leap/bench/remote/land (git -C ~/code/leap merge --ff-only origin/main first if it lags)" >&2; exit 2; }
+ref=${1:-}
+ref_branch=
+land_wt=
+cleanup_wt() {
+  if [ -n "${land_wt:-}" ]; then
+    cd "$HOME" 2> /dev/null || true
+    git -C "$HOME/code/leap" worktree remove --force "$land_wt" 2> /dev/null || rm -rf "$land_wt" || true
+    git -C "$HOME/code/leap" worktree prune 2> /dev/null || true
+  fi
+}
+if [ -n "$ref" ]; then
+  main_repo=$HOME/code/leap
+  git -C "$main_repo" fetch -q origin
+  # Only origin/main's land lands: an older copy (a checkout that predates a change to it) would skip what main's
+  # checks. The gate scripts it runs come from the merged candidate, which has main's.
+  git -C "$main_repo" show origin/main:bench/remote/land | cmp -s - "$(readlink -f "$0")" ||
+    { echo "land: $(readlink -f "$0") is not origin/main's bench/remote/land; run ~/code/leap/bench/remote/land (git -C ~/code/leap merge --ff-only origin/main first if it lags)" >&2; exit 2; }
+  ref_name=${ref#origin/}
+  if ref_commit=$(git -C "$main_repo" rev-parse --verify -q "refs/remotes/origin/$ref_name^{commit}"); then
+    ref_branch=$ref_name
+  else
+    echo "land: unknown origin branch '$ref_name' (push a branch to origin first)" >&2
+    exit 2
+  fi
+  safe_branch=$(printf '%s' "$ref_branch" | tr -c 'A-Za-z0-9._-' '_')
+  mkdir -p "$HOME/code/leap-wt"
+  exec 8>> "$HOME/code/leap-wt/.land-${safe_branch}.lock"
+  flock -n 8 || { echo "land: another landing for '$ref_branch' is already running" >&2; exit 1; }
+  land_wt="$HOME/code/leap-wt/land-${safe_branch}"
+  trap cleanup_wt EXIT
+  if [ -e "$land_wt" ]; then
+    git -C "$main_repo" worktree remove --force "$land_wt" 2> /dev/null || rm -rf "$land_wt"
+  fi
+  git -C "$main_repo" worktree prune
+  git -C "$main_repo" worktree add -q --detach "$land_wt" "$ref_commit"
+  cd "$land_wt"
+else
+  cd "$(git rev-parse --show-toplevel)"
+  dirty=$(git status --porcelain)
+  [ -z "$dirty" ] || { echo "land: commit or remove these first:"; echo "$dirty"; exit 1; } >&2
+  # Only origin/main's land lands: an older copy (a checkout that predates a change to it) would skip what main's
+  # checks. The gate scripts it runs come from the merged candidate, which has main's.
+  git fetch -q origin
+  git show origin/main:bench/remote/land | cmp -s - "$(readlink -f "$0")" ||
+    { echo "land: $(readlink -f "$0") is not origin/main's bench/remote/land; run ~/code/leap/bench/remote/land (git -C ~/code/leap merge --ff-only origin/main first if it lags)" >&2; exit 2; }
+fi
 # What frees a worker's VM for a landing (WORKER-RULES.md, 'Your VM').
 free_disk="on $REMOTE_VM only (your own VM), delete leftovers: ~/.cache/leap/{projects,startup,guard-target,term-index}, /tmp/leap-* and /tmp/land-base.*, and the builds of your own checkouts you no longer use; never the rest of ~/code/leap-scratch (the shared data, which jobs read) and nothing on a pool VM; if that is not enough, ask infra"
 sources='\.(rs|lean)$|(^|/)(Cargo\.(toml|lock)|build\.rs|lakefile\.(lean|toml)|lake-manifest\.json|lean-toolchain)$'
@@ -206,7 +249,7 @@ err=$(mktemp)
 # (empty unless it landed), the step it ended in (step: disk, merge, check, sets, toolchain, premerge, recheck, ci,
 # shared, push, remerge, done), each step's seconds (steps) and whether its CI passed (ci: passed, failed, or empty when
 # none ran).
-candidate=$(git rev-parse HEAD) branch=$(git rev-parse --abbrev-ref HEAD) started=$(date +%s) landed= step=disk ci=
+candidate=$(git rev-parse HEAD) branch=${ref_branch:-$(git rev-parse --abbrev-ref HEAD)} started=$(date +%s) landed= step=disk ci=
 # enter STEP: the run enters STEP; each step's seconds (summed over repeats) go to lands.jsonl's steps.
 step_since=$started timings=()
 enter() { local now; now=$(date +%s); timings+=("$step=$((now - step_since))"); step=$1 step_since=$now; }
@@ -218,7 +261,7 @@ trap 'status=$?; rm -f "$err"; timings+=("$step=$(( $(date +%s) - step_since ))"
   jq -nc --argjson start "$started" --argjson end "$(date +%s)" --argjson status "$status" --arg candidate "$candidate" \
     --arg branch "$branch" --arg vm "$REMOTE_VM" --arg landed "$landed" --arg step "$step" --arg ci "$ci" --arg timings "${timings[*]}" \
     "{start: \$start, end: \$end, status: \$status, candidate: \$candidate, branch: \$branch, vm: \$vm, landed: \$landed, step: \$step, ci: \$ci, steps: (\$timings | split(\" \") | map(select(length > 0) | split(\"=\")) | reduce .[] as \$t ({}; .[\$t[0]] += (\$t[1] | tonumber)))}" \
-    >> "$HOME/code/leap-scratch/remote/lands.jsonl" || true' EXIT
+    >> "$HOME/code/leap-scratch/remote/lands.jsonl" || true; cleanup_wt' EXIT
 # A landing's builds take about 30 GB on the VM: one with less free fails partway, after an hour.
 # (lib.sh in a subshell: its functions would replace land's.)
 # A VM stopped while idle is resumed first (vm-wake's).

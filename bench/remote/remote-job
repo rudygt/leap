@@ -36,29 +36,46 @@ case ${1:-} in
     [ "$1" = submit ] || kind=land
     shift
     [ "$kind" = land ] || [ $# -gt 0 ] || { echo "usage: remote-run submit CMD..." >&2; exit 2; }
+    [ "$kind" != land ] || [ $# -le 1 ] || { echo "usage: land submit [BRANCH]" >&2; exit 2; }
     # The job's end goes to the submitting agent's T3 thread, which T3 names in the agent's environment.
     [ -n "${T3CODE_THREAD_ID:-}" ] || { echo "remote-run submit: no T3 thread to send the job's end to (T3CODE_THREAD_ID is unset); submit from an agent's shell, or run the command inline with remote-run CMD" >&2; exit 2; }
     cwd=$(pwd -P)
-    top=$(git -C "$cwd" rev-parse --show-toplevel)
+    if [ "$kind" = land ] && [ $# -eq 1 ]; then
+      top=$HOME/code/leap
+      ref_name=${1#origin/}
+      git -C "$top" fetch -q origin
+      ref_sha=$(git -C "$top" rev-parse --verify -q "refs/remotes/origin/$ref_name^{commit}") || {
+        echo "land submit: unknown origin branch '$ref_name' (push a branch to origin first)" >&2
+        exit 2
+      }
+    else
+      top=$(git -C "$cwd" rev-parse --show-toplevel)
+    fi
     id=$(date -u +%m%d-%H%M%S)-$(printf %04x $((RANDOM % 65536)))
     J=$jobs/$id
     mkdir -p "$J/snapshot"
     chmod 700 "$J"
-    printf '%s\0' "$@" > "$J/argv"
+    if [ $# -gt 0 ]; then printf '%s\0' "$@" > "$J/argv"; else : > "$J/argv"; fi
     env -0 > "$J/env"
     printf '%s\n' "$cwd" > "$J/cwd"
     printf '%s\n' "$top" > "$J/top"
     printf '%s\n' "$T3CODE_THREAD_ID" > "$J/thread"
     echo "$kind" > "$J/kind"
-    git -C "$top" rev-parse HEAD > "$J/sha"
-    git -C "$top" rev-parse --path-format=absolute --git-common-dir > "$J/repo"
-    # The checkout's state beyond its commit, as remote-run syncs it: changed and untracked files (copied), and deleted
-    # ones (listed).
-    : > "$J/changed"; : > "$J/deleted"
-    (cd "$top" && { git diff --name-only --no-renames -z HEAD; git ls-files -o --exclude-standard -z; } | while IFS= read -r -d '' f; do
-      if [ -e "$f" ] || [ -L "$f" ]; then printf '%s\0' "$f" >> "$J/changed"; else printf '%s\0' "$f" >> "$J/deleted"; fi
-    done)
-    [ ! -s "$J/changed" ] || rsync -a --from0 --files-from="$J/changed" "$top/" "$J/snapshot/"
+    if [ "$kind" = land ] && [ $# -eq 1 ]; then
+      printf '%s\n' "$ref_sha" > "$J/sha"
+      git -C "$top" rev-parse --path-format=absolute --git-common-dir > "$J/repo"
+      : > "$J/changed"; : > "$J/deleted"
+    else
+      git -C "$top" rev-parse HEAD > "$J/sha"
+      git -C "$top" rev-parse --path-format=absolute --git-common-dir > "$J/repo"
+      # The checkout's state beyond its commit, as remote-run syncs it: changed and untracked files (copied), and deleted
+      # ones (listed).
+      : > "$J/changed"; : > "$J/deleted"
+      (cd "$top" && { git diff --name-only --no-renames -z HEAD; git ls-files -o --exclude-standard -z; } | while IFS= read -r -d '' f; do
+        if [ -e "$f" ] || [ -L "$f" ]; then printf '%s\0' "$f" >> "$J/changed"; else printf '%s\0' "$f" >> "$J/deleted"; fi
+      done)
+      [ ! -s "$J/changed" ] || rsync -a --from0 --files-from="$J/changed" "$top/" "$J/snapshot/"
+    fi
     # remote-run's scripts as they are now: the job runs them even when the checkout's change meanwhile.
     cp -r "$REMOTE_DIR" "$J/remote"
     echo queued > "$J/state"
