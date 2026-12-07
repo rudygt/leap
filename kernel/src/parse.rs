@@ -5249,6 +5249,71 @@ mod tests {
     }
 
     #[test]
+    fn monotonic_deps_ok_and_ns_order_fast_behave_soundly() {
+        // 1. Undeclared Const is rejected even in one-shot monotonic mode.
+        let undeclared_const = "\
+{\"meta\":{\"formatVersion\":\"0.1.0\"}}
+{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Missing\"}}
+{\"in\":2,\"str\":{\"pre\":0,\"str\":\"Bad\"}}
+{\"const\":{\"name\":1,\"us\":[]},\"ie\":0}
+{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":2,\"type\":0}}
+";
+        let (res, _) = input_with(1).read_and_check(undeclared_const.as_bytes(), None);
+        assert!(res.is_err(), "undeclared const must be rejected");
+
+        // 2. Forward-referenced Const (node built before declaration, used after) is accepted via fallback.
+        let forward_const = "\
+{\"meta\":{\"formatVersion\":\"0.1.0\"}}
+{\"in\":1,\"str\":{\"pre\":0,\"str\":\"A\"}}
+{\"in\":2,\"str\":{\"pre\":0,\"str\":\"B\"}}
+{\"ie\":0,\"sort\":0}
+{\"const\":{\"name\":1,\"us\":[]},\"ie\":1}
+{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"type\":0}}
+{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":2,\"type\":1}}
+";
+        let (res, count) = input_with(1).read_and_check(forward_const.as_bytes(), None);
+        res.unwrap();
+        assert_eq!(count, 2);
+
+        // 3. Proj on undeclared typeName is rejected even when struct expr has deps_ok = true.
+        let undeclared_proj = "\
+{\"meta\":{\"formatVersion\":\"0.1.0\"}}
+{\"in\":1,\"str\":{\"pre\":0,\"str\":\"NoStruct\"}}
+{\"in\":2,\"str\":{\"pre\":0,\"str\":\"Bad\"}}
+{\"ie\":0,\"sort\":0}
+{\"ie\":1,\"proj\":{\"idx\":0,\"struct\":0,\"typeName\":1}}
+{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":2,\"type\":1}}
+";
+        let (res, _) = input_with(1).read_and_check(undeclared_proj.as_bytes(), None);
+        assert!(res.is_err(), "undeclared proj typeName must be rejected");
+
+        // 4. Nat literal without Nat support is rejected (deps_ok stays false for literals).
+        let missing_nat = "\
+{\"meta\":{\"formatVersion\":\"0.1.0\"}}
+{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Bad\"}}
+{\"ie\":0,\"natVal\":\"7\"}
+{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"type\":0}}
+";
+        let (res, _) = input_with(1).read_and_check(missing_nat.as_bytes(), None);
+        assert!(res.is_err(), "Nat literal without Nat must be rejected");
+
+        // 5. ns_order_fast groups by 2-component namespace (stripping _private.<mod>.0.) and is a permutation.
+        let mut input = input_with(1);
+        let prop = input.t.node(Node::Sort(0));
+        for name in [
+            "Alpha.One.a",
+            "Beta.Two.x",
+            "_private.Foo.Bar.0.Alpha.One.b",
+            "Beta.Two.y",
+            "Alpha.One.Sub.c",
+        ] {
+            axiom_named(&mut input, name, prop);
+        }
+        let order = ns_order_fast(&input.jobs, &input.env);
+        assert_eq!(order, vec![0, 2, 4, 1, 3]);
+    }
+
+    #[test]
     fn fast_lines_commit_what_the_general_reader_commits() {
         let lines = [
             r#"{"in":1,"str":{"pre":0,"str":"Nat"}}"#,
