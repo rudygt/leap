@@ -730,13 +730,9 @@ impl Input {
         }
         if self.jobs.len() >= stream_batch {
             let jobs = std::mem::take(&mut self.jobs);
-            let graph = if self.recording_deps {
-                self.dep_graph.take_batch(jobs.len())
-            } else {
-                DepGraph::default()
-            };
+            let graph = DepGraph::default();
             let workers = self.threads.get().saturating_sub(1).max(1);
-            let active = self.dispatch_batch(jobs, graph, stream_store_bytes, workers, true)?;
+            let active = self.dispatch_batch(jobs, graph, stream_store_bytes, workers, true, self.recording_deps)?;
             *in_flight = Some(active);
         }
         Ok(())
@@ -853,7 +849,7 @@ impl Input {
             if drop_ingest {
                 self.release_ingest_hints();
             }
-            self.check_queued(STORE_BYTES)?;
+            self.check_queued_with_order(STORE_BYTES, monotonic_deps)?;
             return Err(late_err);
         }
         if lines == 0 {
@@ -902,7 +898,8 @@ impl Input {
         if drop_ingest {
             self.release_ingest_hints();
         }
-        self.check_queued(STORE_BYTES).and_then(|()| self.clique_complete())
+        self.check_queued_with_order(STORE_BYTES, monotonic_deps)
+            .and_then(|()| self.clique_complete())
     }
     /// Read a line with the general reader and commit it; the first line is
     /// the metadata.
@@ -2766,6 +2763,9 @@ impl Input {
     /// Check all queued jobs synchronously using a stack-local `InFlightBatch`: all workers are
     /// joined and every term/environment lease is retired before returning (and on unwind).
     fn check_queued(&mut self, store_budget: usize) -> Result<()> {
+        self.check_queued_with_order(store_budget, false)
+    }
+    fn check_queued_with_order(&mut self, store_budget: usize, use_ns_order: bool) -> Result<()> {
         if self.jobs.is_empty() {
             return Ok(());
         }
@@ -2774,7 +2774,7 @@ impl Input {
         let failed = std::mem::replace(&mut self.transaction_failed, true);
         let mut in_flight: Option<InFlightBatch> = None;
         let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let active = self.dispatch_batch(jobs, graph, store_budget, self.threads.get(), false)?;
+            let active = self.dispatch_batch(jobs, graph, store_budget, self.threads.get(), false, use_ns_order)?;
             in_flight = Some(active);
             self.settle_in_flight(&mut in_flight, None)
         }));
@@ -2805,16 +2805,21 @@ impl Input {
         store_budget: usize,
         max_workers: usize,
         with_helper: bool,
+        use_ns_order: bool,
     ) -> Result<InFlightBatch> {
         self.t.freeze();
-        // Schedule declarations in LIFO topological dependency order so each
-        // declaration runs close to the declarations and subterms it uses,
-        // maximizing worker Store cache locality.
+        // Schedule declarations for worker Store cache locality: 2-component namespace order
+        // on the monotonic one-shot path (O(jobs), zero DepGraph walk/owner), or LIFO
+        // topological dependency order otherwise.
         let jobs = std::sync::Arc::new(jobs);
         let reordered = jobs.len() >= REORDER_MIN_JOBS;
         let order = std::sync::Arc::new(if reordered {
             drop(graph);
-            let mut order = ns_order_fast(&jobs, &self.env);
+            let mut order = if use_ns_order {
+                ns_order_fast(&jobs, &self.env)
+            } else {
+                reorder_jobs(&jobs, &self.t)
+            };
             // Jobs of one context generation run together, as a store serves one generation. Generations grow in
             // submission order, so the order stays grouped by generation.
             order.sort_by_key(|&i| jobs[i].context.generation);
@@ -2981,9 +2986,9 @@ pub(crate) const STACK_BYTES: usize = 1 << 30;
 const STORE_BYTES: usize = 216 << 20;
 /// Smaller per-worker store budget while streaming concurrently with ingest (before
 /// ingest tables are released at EOF), keeping mid-stream RSS within the EOF peak.
-const STREAM_STORE_BYTES: usize = 160 << 20;
+const STREAM_STORE_BYTES: usize = 192 << 20;
 /// Minimum queued declarations before dispatching a streaming batch during `read_inner`.
-const STREAM_BATCH: usize = 49_152;
+const STREAM_BATCH: usize = 65_536;
 /// Hard cap on un-frozen expression tail nodes while a streaming batch is in flight.
 const MAX_TAIL_NODES: usize = 3_500_000;
 /// Minimum batch size to reorder by dependencies.
