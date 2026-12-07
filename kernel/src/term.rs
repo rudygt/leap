@@ -189,11 +189,11 @@ impl Terms {
             .expect("expression construction exhausted its representation or used an invalid child")
     }
     pub(crate) fn import_node(&mut self, n: Node) -> Expr {
-        self.import_node_with_hints(n, true)
+        self.import_node_with_hints(n, true, false)
     }
-    pub(crate) fn import_node_with_hints(&mut self, n: Node, use_hints: bool) -> Expr {
+    pub(crate) fn import_node_with_hints(&mut self, n: Node, use_hints: bool, leaf_deps_ok: bool) -> Expr {
         self.scope
-            .import(n, &self.u.levels, use_hints)
+            .import(n, &self.u.levels, use_hints, leaf_deps_ok)
             .expect("expression import exhausted its representation or used an invalid child")
     }
     /// Append an imported application or binder whose children are stored,

@@ -770,9 +770,20 @@ impl Input {
         // as needed, matching how compound nodes are already imported unshared.
         // Likewise, `name_map` only tracks strings the kernel resolves by spelling
         // (`synthetic::is_tracked_display`), avoiding a ~256 MiB display-string map.
+        // When `monotonic_deps` holds (consuming one-shot stream with no views or
+        // transactions), `Meta::deps_ok` propagates constant-dependency verification
+        // bottom-up during node creation so `check_dependencies` finishes in O(1) for
+        // already-verified expressions and `ns_order_fast` replaces the 428 MiB `DepGraph`.
         let use_hints = !drop_ingest;
         let track_all_displays = !drop_ingest;
-        self.recording_deps = self.transaction.is_none() && self.jobs.is_empty() && self.dependencies.is_empty();
+        let monotonic_deps = drop_ingest
+            && self.transaction.is_none()
+            && self.jobs.is_empty()
+            && self.dependencies.is_empty()
+            && self.env.decls().is_local_only()
+            && !self.root
+            && self.views.is_empty();
+        self.recording_deps = monotonic_deps;
         let mut last_jobs = self.jobs.len();
         let mut batch_err: Option<crate::error::Error> = None;
         let read_result = crate::ingest::blocks(input, |bytes| {
@@ -1113,7 +1124,7 @@ impl Input {
                         c.literal(b"}}")?;
                         let more = c.end_of_line()?;
                         self.exprs.fresh(id)?;
-                        let e = self.t.import_node_with_hints(Node::Let(ty, val, b), use_hints);
+                        let e = self.t.import_node_with_hints(Node::Let(ty, val, b), use_hints, false);
                         self.exprs.push_fresh(e);
                         more
                     }
@@ -1128,7 +1139,8 @@ impl Input {
                         let more = c.end_of_line()?;
                         self.exprs.fresh(id)?;
                         let n = self.visible_constant(n);
-                        let e = self.t.import_node_with_hints(Node::Proj(n, idx, s), use_hints);
+                        let deps_ok = self.recording_deps && self.env.contains_decl(n);
+                        let e = self.t.import_node_with_hints(Node::Proj(n, idx, s), use_hints, deps_ok);
                         self.exprs.push_fresh(e);
                         more
                     }
@@ -1138,7 +1150,7 @@ impl Input {
                         c.literal(b"}")?;
                         let more = c.end_of_line()?;
                         self.exprs.fresh(id)?;
-                        let e = self.t.import_node_with_hints(Node::Sort(l), use_hints);
+                        let e = self.t.import_node_with_hints(Node::Sort(l), use_hints, self.recording_deps);
                         self.exprs.push_fresh(e);
                         more
                     }
@@ -1153,7 +1165,7 @@ impl Input {
                 c.literal(b"}")?;
                 let more = c.end_of_line()?;
                 self.exprs.fresh(id)?;
-                let e = self.t.import_node_with_hints(Node::Bound(i), use_hints);
+                let e = self.t.import_node_with_hints(Node::Bound(i), use_hints, self.recording_deps);
                 self.exprs.push_fresh(e);
                 more
             }
@@ -1195,7 +1207,8 @@ impl Input {
                     None if count == 0 => crate::expr_ast::UniverseArgs::new(Vec::new()),
                     None => stack[..count].to_vec().into(),
                 };
-                let e = self.t.import_node_with_hints(Node::Const(n, us), use_hints);
+                let deps_ok = self.recording_deps && self.env.contains_decl(n);
+                let e = self.t.import_node_with_hints(Node::Const(n, us), use_hints, deps_ok);
                 self.exprs.push_fresh(e);
                 more
             }
@@ -1623,21 +1636,6 @@ impl Input {
                 };
                 self.check_uninterpreted_expr(value, &d.params, scope, rejects_unsafe).map_err(|error| self.declaration_scope_error(error, d.name, value))?;
             }
-        } else if self.recording_deps {
-            let local_idx = self.jobs.len();
-            let job_idx = self.next_job_index();
-            if self.dep_graph.in_deg.len() <= local_idx {
-                self.dep_graph.in_deg.resize(local_idx + 1, 0);
-                self.dep_graph.stamp_out.resize(local_idx + 1, (u32::MAX, 0));
-            }
-            self.check_dependencies_for(d.ty, job_idx)?;
-            self.check_universe_scope(d.ty, &d.params, d.name)?;
-            if let Some(value) = value {
-                self.check_dependencies_for(value, job_idx)?;
-                if matches!(d.kind, Kind::Definition { .. }) {
-                    self.check_universe_scope(value, &d.params, d.name)?;
-                }
-            }
         } else {
             self.check_dependencies(d.ty)?;
             self.check_universe_scope(d.ty, &d.params, d.name)?;
@@ -1663,14 +1661,6 @@ impl Input {
             self.insert_decl(d)?;
             self.count += 1;
             return Ok(());
-        }
-        let job_idx = self.next_job_index();
-        if self.recording_deps {
-            let name_idx = d.name as usize;
-            if self.dep_graph.name_to_job.len() <= name_idx {
-                self.dep_graph.name_to_job.resize(name_idx + 1, u32::MAX);
-            }
-            self.dep_graph.name_to_job[name_idx] = job_idx;
         }
         let d = std::sync::Arc::new(d);
         self.insert_decl_arc(std::sync::Arc::clone(&d))?;
@@ -2135,8 +2125,8 @@ impl Input {
     }
     /// Check that every constant `e` mentions is declared in the current view.
     pub(crate) fn check_dependencies(&mut self, e: Expr) -> Result<()> {
-        if self.recording_deps {
-            return self.check_dependencies_for(e, NON_JOB_OWNER);
+        if self.recording_deps && self.t.meta[e as usize].deps_ok() {
+            return Ok(());
         }
         self.dependencies.cover(self.t.nodes.len());
         // An expression is marked when it is first reached: a missing
@@ -2189,35 +2179,36 @@ impl Input {
     }
     /// `check_dependencies` on its worklist `todo`.
     fn check_dependencies_loop(&mut self, todo: &mut Vec<Expr>) -> Result<()> {
+        let monotonic = self.recording_deps;
+        let transactional = self.transaction.is_some();
         while let Some(e) = todo.pop() {
-            let transactional = self.transaction.is_some();
             match self.t.nodes[e as usize] {
                 Node::Pi(a, b) | Node::Lam(a, b) | Node::App(a, b) => {
-                    if !self.dependencies.replace(a as usize, true) {
+                    if !(monotonic && self.t.meta[a as usize].deps_ok()) && !self.dependencies.replace(a as usize, true) {
                         if transactional { self.dependency_undo.push(a as usize); }
                         todo.push(a);
                     }
-                    if !self.dependencies.replace(b as usize, true) {
+                    if !(monotonic && self.t.meta[b as usize].deps_ok()) && !self.dependencies.replace(b as usize, true) {
                         if transactional { self.dependency_undo.push(b as usize); }
                         todo.push(b);
                     }
                 }
                 Node::Let(a, b, c) => {
-                    if !self.dependencies.replace(a as usize, true) {
+                    if !(monotonic && self.t.meta[a as usize].deps_ok()) && !self.dependencies.replace(a as usize, true) {
                         if transactional { self.dependency_undo.push(a as usize); }
                         todo.push(a);
                     }
-                    if !self.dependencies.replace(b as usize, true) {
+                    if !(monotonic && self.t.meta[b as usize].deps_ok()) && !self.dependencies.replace(b as usize, true) {
                         if transactional { self.dependency_undo.push(b as usize); }
                         todo.push(b);
                     }
-                    if !self.dependencies.replace(c as usize, true) {
+                    if !(monotonic && self.t.meta[c as usize].deps_ok()) && !self.dependencies.replace(c as usize, true) {
                         if transactional { self.dependency_undo.push(c as usize); }
                         todo.push(c);
                     }
                 }
                 Node::Proj(n, _, a) => {
-                    if !self.dependencies.replace(a as usize, true) {
+                    if !(monotonic && self.t.meta[a as usize].deps_ok()) && !self.dependencies.replace(a as usize, true) {
                         if transactional { self.dependency_undo.push(a as usize); }
                         todo.push(a);
                     }
@@ -2453,6 +2444,7 @@ impl Input {
     }
     /// Forget memoized dependency walks after the set of visible names changes.
     fn clear_dependencies(&mut self) {
+        self.recording_deps = false;
         self.dependencies.clear();
         self.dep_graph.owner.clear();
         self.string_package = false;
@@ -2821,22 +2813,10 @@ impl Input {
         let jobs = std::sync::Arc::new(jobs);
         let reordered = jobs.len() >= REORDER_MIN_JOBS;
         let order = std::sync::Arc::new(if reordered {
-            let mut order = if graph.in_deg.len() == jobs.len() {
-                drop(graph.owner);
-                drop(graph.name_to_job);
-                drop(graph.param_ok);
-                let mut offsets = vec![0usize; jobs.len() + 1];
-                for i in 0..jobs.len() {
-                    offsets[i + 1] = offsets[i] + graph.stamp_out[i].1 as usize;
-                }
-                drop(graph.stamp_out);
-                kahn_lifo_from_offsets(jobs.len(), graph.edges, graph.in_deg, offsets)
-            } else {
-                drop(graph);
-                reorder_jobs(&jobs, &self.t)
-            };
+            drop(graph);
+            let mut order = ns_order_fast(&jobs, &self.env);
             // Jobs of one context generation run together, as a store serves one generation. Generations grow in
-            // submission order, so the order stays topological.
+            // submission order, so the order stays grouped by generation.
             order.sort_by_key(|&i| jobs[i].context.generation);
             order
         } else {
@@ -3001,7 +2981,7 @@ pub(crate) const STACK_BYTES: usize = 1 << 30;
 const STORE_BYTES: usize = 216 << 20;
 /// Smaller per-worker store budget while streaming concurrently with ingest (before
 /// ingest tables are released at EOF), keeping mid-stream RSS within the EOF peak.
-const STREAM_STORE_BYTES: usize = 64 << 20;
+const STREAM_STORE_BYTES: usize = 128 << 20;
 /// Minimum queued declarations before dispatching a streaming batch during `read_inner`.
 const STREAM_BATCH: usize = 49_152;
 /// Hard cap on un-frozen expression tail nodes while a streaming batch is in flight.
@@ -3132,11 +3112,64 @@ fn level_mask_of(levels: &crate::arena::Arena<Univ>, masks: &mut NodeMemo<Option
     masks.get(l as usize).expect("a computed level mask")
 }
 
+/// Group `jobs` by their first two namespace components (stripping `_private.<module>.0.`),
+/// preserving submission order within each group and across groups' first appearance.
+/// Any permutation of a batch's jobs is sound; namespace grouping keeps related declarations
+/// adjacent for worker `Store` cache reuse in O(jobs) time and O(jobs) memory without walking
+/// the expression DAG.
+fn ns_order_fast(jobs: &[Job], env: &Environment) -> Vec<usize> {
+    let n = jobs.len();
+    let names = env.names();
+    let mut groups: FxHashMap<(&str, &str), u32> = FxHashMap::default();
+    let mut gid: Vec<u32> = Vec::with_capacity(n);
+    for job in jobs {
+        let s: &str = names[job.decl.name as usize].as_ref();
+        let trimmed = if let Some(rest) = s.strip_prefix("_private.") {
+            rest.find(".0.").map_or(rest, |i| &rest[i + 3..])
+        } else {
+            s
+        };
+        let ns = match trimmed.rfind('.') {
+            Some(dot) => &trimmed[..dot],
+            None => trimmed,
+        };
+        let key = match ns.find('.') {
+            Some(d1) => {
+                let rest = &ns[d1 + 1..];
+                let c2 = match rest.find('.') {
+                    Some(d2) => &rest[..d2],
+                    None => rest,
+                };
+                (&ns[..d1], c2)
+            }
+            None => (ns, ""),
+        };
+        let next_id = groups.len() as u32;
+        gid.push(*groups.entry(key).or_insert(next_id));
+    }
+    let ng = groups.len();
+    let mut start = vec![0usize; ng + 1];
+    for &g in &gid {
+        start[g as usize + 1] += 1;
+    }
+    for i in 0..ng {
+        start[i + 1] += start[i];
+    }
+    let mut order = vec![0usize; n];
+    for (i, &g) in gid.iter().enumerate() {
+        let pos = start[g as usize];
+        start[g as usize] = pos + 1;
+        order[pos] = i;
+    }
+    order
+}
+
 /// Schedule `jobs` in LIFO topological dependency order so each declaration
 /// immediately follows the definitions and shared subterms it depends on.
 /// Every edge goes from an earlier job index `j < i` to `i`, so the graph is
 /// acyclic and every job is visited exactly once in O(|nodes| + |edges|). Its tables hold the jobs' names and the
 /// pages of the nodes their declarations reach, not the store's.
+#[allow(dead_code)]
 fn reorder_jobs(jobs: &[Job], t: &Terms) -> Vec<usize> {
     let n = jobs.len();
     assert!(n < CHECKED_UNOWNED as usize, "too many queued jobs");
