@@ -41,9 +41,9 @@ MISSES = HERE / 'misses.tsv'
 
 
 def mathlib_graph():
-    names = (S / 'snap/mathlib/modules.txt').read_text().split()
+    names = (S / 'term-elab/mathlib-modules/modules.txt').read_text().split()
     imports = [[int(re.match(r'\d+', t).group()) for t in line.split()]
-               for line in (S / 'snap/mathlib/imports.txt').read_text().splitlines()]
+               for line in (S / 'term-elab/mathlib-modules/imports.txt').read_text().splitlines()]
     return names, {m: i for i, m in enumerate(names)}, imports
 
 

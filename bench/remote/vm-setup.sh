@@ -121,7 +121,7 @@ chmod +x $H/.local/remote-bin/systemd-run $H/code/leap-scratch/heavy-run
 cat > $H/.remote-env <<SH
 export HOME=$H ELAN_HOME=$H/.elan CARGO_HOME=$H/.cargo RUSTUP_HOME=$H/.rustup
 export PATH=$H/.local/remote-bin:$H/.elan/bin:$H/.cargo/bin:/usr/local/bin:/usr/bin:/bin
-# Every build on a VM is for one target, whichever processor the VM runs on (elab/build.sh sets the same).
+# Every build on a VM is for one target, whichever processor the VM runs on (validate-build.sh and probe.sh set the same).
 export RUSTFLAGS=-Ctarget-cpu=x86-64-v3
 SH
 # A worker's own VM (OWN=1, remote-run's REMOTE_VM; marked by $H/.worker-vm) keeps its disk as the worker keeps it,

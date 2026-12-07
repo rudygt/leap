@@ -304,14 +304,12 @@ mod tests {
         Input::new(NonZeroUsize::new(threads).unwrap())
     }
 
-    /// Assert that both the checking and the trusted reader reject `source` with `message`.
+    /// Assert that the checking reader rejects `source` with `message`.
     fn rejected_by_both_readers(source: &str, message: &str) {
         for threads in [1, 2] {
             let error = input(threads).read(source.as_bytes(), None).unwrap_err();
             assert!(error.to_string().contains(message), "{error}");
         }
-        let error = input(1).read_trusted(source.as_bytes(), None).unwrap_err();
-        assert!(error.to_string().contains(message), "{error}");
     }
 
     fn type_zero(input: &mut Input) -> Expr {
@@ -352,9 +350,6 @@ mod tests {
                 checked.env.get(checked.env.name_map()[name]).unwrap();
             }
         }
-        let mut trusted = input(1);
-        trusted.read_trusted(PRELUDE.as_bytes(), None).unwrap();
-        assert!(RESERVED.iter().all(|name| trusted.env.name_map().contains_key(*name)));
     }
 
     #[test]

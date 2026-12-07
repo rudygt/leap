@@ -783,17 +783,6 @@ impl<C: Core> Elab<C> {
         result.and_then(|value| ended.map(|()| value))
     }
 
-    /// The corpus replays the declaration's elaboration in its command scope to extract the elaborated terms.
-    pub(crate) fn replay_declaration(&mut self, decl: &Syntax, vars: &[Var]) -> R<super::decl::Elaborated> {
-        self.with_command_aux_names(|me| match me.expand_decl_namespace(decl)? {
-            Some((ns, decl)) => {
-                let open = me.namespace_syntax(ns);
-                me.with_declaration_namespace(&open, ns, |me| me.elab_declaration(&decl, vars))
-            }
-            None => me.elab_declaration(decl, vars),
-        })
-    }
-
     /// Lean's `Frontend` state for a new file: the module `module` (a `module` file when `module_file`), with no
     /// scopes open, no options set, and none of the module's matchers or auxiliary lemmas made yet.
     pub fn new_file(&mut self, module: Name, module_file: bool) {
@@ -2332,13 +2321,6 @@ impl<C: Core> Elab<C> {
         self.lean_attr_time(n) == super::lean_meta::AttrTime::AfterCompilation
     }
 
-    /// Lean's `applyAttributesAt` for a declaration: the attributes `attrs` applied after type checking, then the
-    /// ones applied after compilation, each in order.
-    pub(super) fn apply_decl_attrs(&mut self, decl: Name, attrs: &[Syntax]) -> R<()> {
-        self.apply_decl_attrs_at(decl, attrs, false)?;
-        self.apply_decl_attrs_at(decl, attrs, true)
-    }
-
     /// Install a declaration after taking back any installation from a sibling environment, recording, as Lean's
     /// `addDecl` logs its kernel error in its own context, where it was added and whether its command suppresses its
     /// errors: where its kernel refusal is reported, and whether it is.
@@ -3297,25 +3279,6 @@ impl<C: Core> Elab<C> {
         Ok(())
     }
 
-    /// The commands of the corpus's preamble, the scope commands before its declaration, as `elab_command` runs
-    /// them; the variables in scope after them. The preamble's local syntax commands (`macro_rules`, `notation`,
-    /// `syntax`) are skipped: `syntax_command` needs a parser view, which only file builds set up.
-    pub fn process_preamble(&mut self, cmds: &[Syntax]) -> R<Vec<Var>> {
-        self.in_file = false;
-        self.scope = Scope::default();
-        self.scopes.clear();
-        self.scope_generation += 1;
-        self.parser_scopes = 0;
-        self.file_namespaces.clear();
-        self.new_namespaces.clear();
-        self.new_entries.clear();
-        self.marked_meta.clear();
-        for c in cmds {
-            self.scope_command(c)?;
-        }
-        self.effects = CommandEffects::default();
-        Ok(self.scope.vars.clone())
-    }
 }
 
 /// A reducibility status's name in the records; semireducible, the default, has none.

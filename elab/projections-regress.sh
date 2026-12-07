@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # projections-regress.sh BIN CORPUS OUT: kernel-check dependent projection types, theorem kinds and
-# computational projections with a built elaborator and matching lean-meta image. CORPUS is a
-# verification corpus as for verif.sh; this fixture replaces CompPoly's root module.
+# computational projections with a built elaborator and matching lean-meta image. CORPUS is the
+# verification exports' directory (~/code/leap-scratch/verif-elab); this fixture replaces CompPoly's root module.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 bin=$(realpath "$1")

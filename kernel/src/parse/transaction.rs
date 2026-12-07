@@ -163,7 +163,7 @@ mod tests {
         assert_eq!(i.t.node(Node::Sort(one)), ty);
         assert_eq!(i.t.node(Node::Sort(0)), prop);
         assert!(i.env.get(name).is_err());
-        assert!(i.jobs.is_empty() && i.pending.is_empty() && i.stores.is_empty());
+        assert!(i.jobs.is_empty() && i.stores.is_empty());
         let cp = i.checkpoint().unwrap();
         i.declare(definition(name, ty, prop)).unwrap();
         i.commit_checkpoint(&cp).unwrap();
@@ -187,7 +187,7 @@ mod tests {
 
         let error = i.checkpoint().err().expect("shared declaration map");
         assert_eq!(error.to_string(), "checkpoint requires exclusive environment maps");
-        assert!(i.jobs.is_empty() && i.pending.is_empty());
+        assert!(i.jobs.is_empty());
         assert!(i.transaction.is_none());
         assert!(!i.transaction_failed);
         assert_eq!((i.t.checkpoint(), i.env.names().len(), i.count), prefix);
@@ -252,11 +252,11 @@ mod tests {
     }
 
     #[test]
-    fn rollback_joins_submitted_workers_and_discards_unsent_jobs() {
+    fn rollback_discards_queued_jobs_without_spawning_workers() {
         let mut i = input();
         let bad = i.t.node(Node::Bound(0));
         let cp = i.checkpoint().unwrap();
-        for n in 0..=BATCH {
+        for n in 0..64 {
             let name = i.env.name(&format!("D{n}"));
             i.declare(Declaration::Axiom {
                 signature: Signature {
@@ -268,9 +268,9 @@ mod tests {
             })
             .unwrap();
         }
-        assert!(!i.pending.is_empty() && !i.jobs.is_empty());
+        assert!(!i.jobs.is_empty() && !i.t.leased() && !i.env.held());
         i.rollback(cp).unwrap();
-        assert!(i.pending.is_empty() && i.jobs.is_empty());
+        assert!(i.jobs.is_empty() && !i.t.leased() && !i.env.held());
         assert_eq!(i.env.decls().len(), 0);
         assert_eq!(i.count, 0);
         assert_eq!(i.t.nodes.len(), 1);
@@ -394,7 +394,7 @@ mod tests {
         assert!(i.commit_checkpoint(&outer).is_err());
         i.rollback(inner).unwrap();
         assert_eq!(error.to_string(), displayed, "diagnostics own their read-back syntax");
-        assert!(i.jobs.is_empty() && i.pending.is_empty() && i.stores.is_empty());
+        assert!(i.jobs.is_empty() && i.stores.is_empty());
         assert!(i.env.get(a).is_ok());
         assert!(i.env.name_map().get("Bad").is_none());
         let c = i.env.name("C");
@@ -436,7 +436,7 @@ mod tests {
             std::mem::take(&mut i.t), &i.env, &crate::synthetic::Context::LIVE, Store::default(), vec![],
         );
         checker.infer(nt, true).unwrap();
-        (i.t, i.checks) = checker.into_parts();
+        (i.t, _) = checker.into_parts();
         i.commit_checkpoint(&query).unwrap();
         assert!(i.env.get(n).is_ok() && i.env.get(ctor).is_ok());
         assert!(i.env.get(i.env.name_map()["N.rec"]).is_ok());
@@ -560,6 +560,7 @@ impl Input {
         self.views.commit(&checkpoint.views);
         if closes_module {
             self.clear_dependencies();
+            self.refresh_context(false);
         }
         self.transaction = checkpoint.parent;
         if self.transaction.is_none() {
@@ -569,7 +570,7 @@ impl Input {
         Ok(())
     }
 
-    /// Join all workers, discard queued checks and restore this checkpoint's
+    /// Discard queued checks and restore this checkpoint's
     /// accepted prefix, leaving its parent transaction active. All
     /// post-checkpoint declarations and handles are discarded.
     /// Earlier handles keep their exact meaning, including handles created
@@ -577,7 +578,6 @@ impl Input {
     /// callers must discard memo entries created inside the transaction.
     pub fn rollback(&mut self, checkpoint: Checkpoint) -> Result<()> {
         self.owns_checkpoint(&checkpoint)?;
-        let _ = self.finish();
         self.jobs.clear();
         self.clear_checking_stores();
         // Batch submission can freeze terms beyond the checkpoint. Consolidate
@@ -601,6 +601,7 @@ impl Input {
         self.count = checkpoint.count;
         self.string_package = checkpoint.string_package;
         self.views.rollback(&self.t, &self.env, checkpoint.views);
+        self.refresh_context(true);
         // A checkpoint is only taken outside a mutual definition block.
         self.clique = None;
         self.transaction = checkpoint.parent;
@@ -609,17 +610,16 @@ impl Input {
     }
 
     /// Drop values and declaration caches tied to the current checking environment.
+    /// Sole caller `rollback` calls `refresh_context(true)` after restoring `self.views`.
     pub(super) fn clear_checking_stores(&mut self) {
         self.stores.clear();
-        self.checks = Store::default();
-        self.context_reset = true;
+        self.package_verdicts = (crate::nbe::Known::NONE, rustc_hash::FxHashMap::default());
     }
 
     /// `clear_checking_stores` for a change of partial-axiom mask, which keeps the native verdicts: a mask swaps
     /// partial definitions, which no check unfolds, for axioms of their types. A job's store of an earlier generation
     /// gives the job a fresh store with its verdicts (`Store::for_context`).
     pub(super) fn clear_checking_stores_for_mask(&mut self) {
-        self.checks.reset_keeping_verdicts();
-        self.context_reset = true;
+        self.refresh_context(true);
     }
 }

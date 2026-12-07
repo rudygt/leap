@@ -82,9 +82,6 @@ impl Meta {
     }
 
     pub fn infer(&mut self, e: Expr) -> R<Expr> {
-        if let Some(r) = self.q_infer(e) {
-            return r;
-        }
         // `inferType`'s `withIncRecDepth`.
         self.with_inc_rec_depth(|me| me.infer_go(e))
     }

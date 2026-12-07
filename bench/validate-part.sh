@@ -1,10 +1,6 @@
 #!/usr/bin/env bash
 # validate-part.sh TREE OUT PART [MODULE...]: one part of validate.sh's suites, with the elaborator and the meta
 # layer's image built in TREE (a leap checkout), into OUT:
-#   term            the term-elab corpus as the verification board runs it (elab/score.sh's run, on the snapshot ENV
-#                   as there): OUT/term, term.log;
-#   verification-P  project P's part of the verification board (elab/verif-run.sh on $s/verif-elab):
-#                   OUT/verification/{term,tac}/P, verification-P.log;
 #   files-P         the file build of project P (bench/file-build/board.sh's build): OUT/files/P, files/P.log; with
 #                   MODULEs, of those modules and the project modules they import; after the same build's startup
 #                   alone (`--startup-only`), which makes the VM-local caches the measured build reads; OUT/files/P/wall.json
@@ -32,10 +28,9 @@
 #   selfhost [TEST...] the toolchain leap builds itself (deps/leap/DIR, leapmeta-key.py's, LEAP_TOOLCHAIN), and over
 #                   it the Lean-test sample TESTs and Lean core's guard modules: OUT/selfhost/{tests,core}, or
 #                   OUT/selfhost/report when the toolchain did not build.
-#   interp          the interpreter as the reference tier: Aeneas's verification lines and the file build of Aeneas's
-#                   CoInd and its imports, with native code (the default) and with LEAP_NATIVE=off on the same VM:
-#                   OUT/interp/{native,off}/{verification,files}, and OUT/interp/ITEM.report (ITEM verification or
-#                   files) listing the outputs that differ between the two, measurements aside.
+#   interp          the interpreter as the reference tier: the file build of Aeneas's CoInd and its imports, with
+#                   native code (the default) and with LEAP_NATIVE=off on the same VM: OUT/interp/{native,off}/files,
+#                   and OUT/interp/files.report listing the outputs that differ between the two, measurements aside.
 #   fixtures        the elaborator's fixture suite (elab/tests/checkpoints.rs) and its unit tests (`--lib --bins`), or
 #                   with MODULEs the tests of them so named: OUT/fixtures/results.jsonl (a row per test run, and whether it passed), OUT/fixtures/TEST.report
 #                   (a failed test's output), fixtures.log, and OUT/fixtures/build.report when the suite did not build.
@@ -58,23 +53,6 @@ declare -A rc_modules=(
 )
 source "$(dirname "$0")/validate-builds.sh"
 case $part in
-  term)
-    # Each declaration against what a build of its module sees, with the meta layer on Mathlib.
-    LEAP_LEAN_PATH="$(cat "$s/pgo/mathlib-lean-path.txt"):$image" LEAP_LEAN_IMPORTS="$s/term-elab/mathlib-modules/modules.txt" KERNEL_THREADS=8 \
-      "$s/heavy-run" systemd-run --user --slice=leap.slice --scope -q -p MemoryMax=24G -E KERNEL_THREADS -E LEAP_LEAN_PATH -E LEAP_LEAN_IMPORTS \
-      "$bin" run "${ENV:-$s/snap/mathlib}" "$s/term-elab/run2/corpus.jsonl" "$s/term-elab/mathlib-binders.ndjson" "$out/term" \
-      -DmaxSynthPendingDepth=3 -DautoImplicit=false --module-env > "$out/term.log" 2>&1 || true
-    ;;
-  verification-*)
-    # verif-run.sh on a view of $s/verif-elab with P's lines only.
-    p=${part#verification-}
-    view=$(mktemp -d)
-    python3 -c 'import json, sys; sys.stdout.writelines(l for l in open(sys.argv[1]) if json.loads(l)["project"] == sys.argv[2])' \
-      "$s/verif-elab/corpus.jsonl" "$p" > "$view/corpus.jsonl"
-    ln -s "$s/verif-elab/$p-env" "$s/verif-elab/$p" "$s/verif-elab/baseline.jsonl" "$view/"
-    "$tree/elab/verif-run.sh" "$view" "$out/verification" > "$out/verification-$p.log" 2>&1 || true
-    rm -rf "$view"
-    ;;
   guard-*)
     # The landing guard's build of project P's modules, unmeasured: no warm-up build.
     p=${part#guard-}
@@ -242,30 +220,21 @@ EOF
     fi
     ;;
   interp)
-    view=$(mktemp -d)
-    python3 -c 'import json, sys; sys.stdout.writelines(l for l in open(sys.argv[1]) if json.loads(l)["project"] == "aeneas")' \
-      "$s/verif-elab/corpus.jsonl" > "$view/corpus.jsonl"
-    ln -s "$s/verif-elab/aeneas-env" "$s/verif-elab/aeneas" "$s/verif-elab/baseline.jsonl" "$view/"
     for side in native off; do
       d=$out/interp/$side
       mkdir -p "$d"
       (
         if [ "$side" = off ]; then export LEAP_NATIVE=off; fi
-        "$tree/elab/verif-run.sh" "$view" "$d/verification" > "$d/verification.log" 2>&1 || true
         file_build "$bin" aeneas "$d/files" Aeneas.Data.Coinductive.CoInd
       )
     done
-    rm -rf "$view"
-    for item in verification files; do
-      python3 - "$out/interp/native/$item" "$out/interp/off/$item" > "$out/interp/$item.report" <<'EOF'
-# Every output file of the native run A and the interpreted run B byte for byte, but the measurements: instructions and
-# processor time in the line results, measurement fields in the build status, a build's run reports, logs, and the
-# build's dependency cache (deps/).
+    python3 - "$out/interp/native/files" "$out/interp/off/files" > "$out/interp/files.report" <<'EOF'
+# Every output file of the native run A and the interpreted run B byte for byte, but the measurements: measurement
+# fields in the build status, a build's run reports, logs, and the build's dependency cache (deps/).
 import json, os, sys
 a, b = sys.argv[1:]
 lines = lambda p, drop: [json.dumps({k: v for k, v in json.loads(l).items() if k not in drop}, sort_keys=True) for l in open(p)]
 measured = {
-    'elab.jsonl': ('instructions', 'cpu', 'coreTactics'), 'gate.jsonl': ('instructions', 'cpu'),
     'status.jsonl': ('instructions', 'instructionParts', 'coreTactics', 'metaRuns', 'compileRuns', 'elaborationRuns', 'memory'),
 }
 files = lambda d: {os.path.relpath(os.path.join(r, f), d) for r, _, fs in os.walk(d) if not os.path.relpath(r, d).startswith('deps')
@@ -282,8 +251,7 @@ for f in sorted(fa & fb):
 if not fa:
     print('no outputs')
 EOF
-      [ -s "$out/interp/$item.report" ] || rm "$out/interp/$item.report"
-    done
+    [ -s "$out/interp/files.report" ] || rm "$out/interp/files.report"
     ;;
   *) echo "validate-part.sh: unknown part $part" >&2; exit 2 ;;
 esac

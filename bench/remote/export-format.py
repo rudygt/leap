@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Print the export identity expected by a revision or carried by a published generation: `MODULES/META`, the format
-of the module exports (and the snapshots built from them) and that of the stock metadata (TermElab.lean `meta`), each
+of the module exports (and CompPoly's snapshot, built from its exports) and that of the stock metadata (TermElab.lean `meta`), each
 written into its directories as `export-format`. `meta REV` prints REV's metadata format alone (export-snapshots.sh
 stamps the metadata directories with it)."""
 import argparse
@@ -54,10 +54,10 @@ def stamp(path, pattern, first):
 
 def published(root):
     modules = meta = None
+    exports = ['term-elab/mathlib-modules' if p == 'mathlib' else f'verif-elab/{p}-env/modules' for p in PROJECTS]
+    for directory in [*exports, 'snap/comppoly']:
+        modules = stamp(root / directory / 'export-format', rb'fnv64-(0|[1-9][0-9]{0,19})\n', modules)
     for project in PROJECTS:
-        export = 'term-elab/mathlib-modules' if project == 'mathlib' else f'verif-elab/{project}-env/modules'
-        for directory in [export, f'snap/{project}']:
-            modules = stamp(root / directory / 'export-format', rb'fnv64-(0|[1-9][0-9]{0,19})\n', modules)
         stock = 'term-elab/meta' if project == 'mathlib' else f'verif-elab/{project}-env/meta'
         meta = stamp(root / stock / 'export-format', rb'meta-fnv64-(0|[1-9][0-9]{0,19})\n', meta)
     return f'{modules}/{meta}'

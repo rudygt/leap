@@ -669,6 +669,10 @@ impl Store {
     pub(crate) fn with_verdicts(known: Known, verdicts: FxHashMap<Name, bool>) -> Self {
         Self { native: verdicts, verdict_known: known, ..Self::default() }
     }
+    /// Extract this store's engine-known names and native verdicts, dropping all values and caches.
+    pub(crate) fn into_verdicts(self) -> (Known, FxHashMap<Name, bool>) {
+        (self.verdict_known, self.native)
+    }
     /// The engine-known names its native verdicts were checked with.
     pub(crate) fn verdict_known(&self) -> Known {
         self.verdict_known
@@ -885,7 +889,7 @@ pub(crate) enum Native {
     /// Never: the engine checking equation schemas (`native`).
     Off,
     /// For the operations the store has a positive verdict for: the checks of inductive types and quotients, whose
-    /// owner records the verdicts first (`Input::record_package_verdicts`) or records none.
+    /// owner records the verdicts first (`Input::take_package_store`) or records none.
     Recorded,
     /// As `Recorded`, and an operation without a verdict stops the check, recording it as wanted.
     OnDemand,

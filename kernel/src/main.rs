@@ -3,29 +3,8 @@ include!("modules.rs");
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if !args.is_empty() {
-        if args.len() == 2 && args[0] == "snapshot" {
-            let export = std::path::PathBuf::from(&args[1]);
-            let worker = std::thread::Builder::new()
-                .stack_size(parse::STACK_BYTES)
-                .spawn(move || snapshot::create(&export));
-            match worker
-                .expect("snapshot worker")
-                .join()
-                .expect("snapshot worker panic")
-            {
-                Ok(path) => {
-                    println!("{}", path.display());
-                    return;
-                }
-                Err(e) => {
-                    eprintln!("{e}");
-                    std::process::exit(1);
-                }
-            }
-        }
-        eprintln!("usage: leap-kernel [snapshot EXPORT]");
+    if std::env::args_os().nth(1).is_some() {
+        eprintln!("usage: leap-kernel");
         std::process::exit(1);
     }
     let threads = match std::env::var("KERNEL_THREADS") {

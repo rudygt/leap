@@ -98,7 +98,6 @@ elab/src/expr.rs	29	0
 elab/src/info.rs	2	0
 elab/src/ingest.rs	1	0
 elab/src/instr.rs	10	0
-elab/src/kernel.rs	2	0
 elab/src/kernel/worker.rs	10	0
 elab/src/level.rs	1	0
 elab/src/lsp/mod.rs	3	0
@@ -109,6 +108,5 @@ elab/src/meta/discr.rs	2	0
 elab/src/meta/mod.rs	4	0
 elab/src/modules.rs	1	0
 elab/src/name.rs	17	6
-elab/src/run.rs	1	0
 elab/tests/checkpoints.rs	4	2
 elab/tests/checkpoints/runtime.rs	1	1

@@ -4,6 +4,7 @@ use crate::{
     error::Error,
     ingest::exactly,
     json::Value,
+    nbe::Store,
     parse::*,
     term::*,
 };
@@ -723,13 +724,25 @@ fn check_block(
     header: BlockHeader,
     recursors: BlockRecords,
 ) -> Result<()> {
+    let mut checks = input.take_package_store();
+    let result = check_block_with_store(input, &mut checks, inds, ctors, header, recursors);
+    input.return_package_verdicts(checks);
+    result
+}
+fn check_block_with_store(
+    input: &mut Input,
+    checks: &mut Store,
+    inds: Vec<Ind>,
+    ctors: Vec<Ctor>,
+    header: BlockHeader,
+    recursors: BlockRecords,
+) -> Result<()> {
     let BlockHeader {
         names,
         np,
         ps,
         levels,
     } = header;
-    input.record_package_verdicts();
     check_block_closed(input, &inds, &ctors, &recursors)?;
     check_block_literals(input, &inds, &ctors, &recursors)?;
     let mut used = match &recursors {
@@ -743,7 +756,7 @@ fn check_block(
     let recnames = reserved_recursor_names(input, &names);
     check_recursor_names(input, &recnames, &names, &ctors)?;
     let (generated, recursive, reflexive, nested, result, index_levels) =
-        generate_nested(input, &inds, &ctors, &recnames, &recursors)?;
+        generate_nested(input, checks, &inds, &ctors, &recnames, &recursors)?;
     match recursors {
         BlockRecords::Export(recs) => {
             if inds.iter().any(|i| i.recursive != recursive || i.reflexive != reflexive) {
@@ -1129,11 +1142,12 @@ fn package_error(input: &Input, inds: &[Ind], ctors: &[Ctor], generated: &[Decl]
 
 fn generate(
     input: &mut Input,
+    checks: &mut Store,
     inds: &[Ind],
     ctors: &[Ctor],
     recnames: &[Name],
 ) -> Result<(Vec<Decl>, bool, bool, Level, Vec<Level>)> {
-    generate_inner(input, inds, ctors, recnames)
+    generate_inner(input, checks, inds, ctors, recnames)
         .map_err(|error| generation_error(input, inds, ctors, recnames, error))
 }
 
@@ -1152,6 +1166,7 @@ fn check_formers_and_domains(
 
 fn generate_inner(
     input: &mut Input,
+    checks: &mut Store,
     inds: &[Ind],
     ctors: &[Ctor],
     recnames: &[Name],
@@ -1163,7 +1178,7 @@ fn generate_inner(
     let unsafe_ = inds[0].d.unsafe_;
     // Type formers are checked before putting any member of the group in scope.
     let context = input.context();
-    let store = input.package_store(&context);
+    let store = input.stage_store(checks, &context);
     let mut ck = Checker::with_safety(
         std::mem::take(&mut input.t),
         &input.env,
@@ -1176,12 +1191,12 @@ fn generate_inner(
     let result = check_formers_and_domains(&mut ck, inds, ctors, np, &mut params);
     let saved_locals = ck.en.locals().to_vec();
     let saved_binders = ck.en.local_binders.clone();
-    (input.t, input.checks) = ck.into_parts();
+    (input.t, *checks) = ck.into_parts();
     let (result, index_levels) = result?;
     let recursive = has_recursive_ctor(&input.t, &input.env, ctors, &names);
     declare_checked_inductives(input, inds, ctors, &names, recursive, result, &index_levels)?;
     let context = input.context();
-    let store = input.package_store(&context);
+    let store = input.stage_store(checks, &context);
     let mut ck = Checker::continuing(
         std::mem::take(&mut input.t),
         &input.env,
@@ -1195,11 +1210,11 @@ fn generate_inner(
     let checked = check_ctors(&mut ck, ctors, inds, &params, &levels, result, &names, Fields::Positive);
     let saved_locals = ck.en.locals().to_vec();
     let saved_binders = ck.en.local_binders.clone();
-    (input.t, input.checks) = ck.into_parts();
+    (input.t, *checks) = ck.into_parts();
     let (reflexive, shapes) = checked?;
     declare_constructors(input, ctors, np)?;
     let context = input.context();
-    let store = input.package_store(&context);
+    let store = input.stage_store(checks, &context);
     let mut ck = Checker::continuing(
         std::mem::take(&mut input.t),
         &input.env,
@@ -1213,7 +1228,7 @@ fn generate_inner(
     let only_prop = eliminates_only_into_prop(&mut ck, inds, ctors, &params, result);
     let k =
         inds.len() == 1 && ck.en.t.level_eq(result, 0) && ctors.len() == 1 && ctors[0].fields == 0;
-    (input.t, input.checks) = ck.into_parts();
+    (input.t, *checks) = ck.into_parts();
     let only_prop = only_prop?;
     let mut recps = ps.clone();
     let elim = if only_prop {
@@ -1224,7 +1239,7 @@ fn generate_inner(
         input.t.level(Univ::Param(n))
     };
     let context = input.context();
-    let store = input.package_store(&context);
+    let store = input.stage_store(checks, &context);
     let mut ck = Checker::with_safety(
         std::mem::take(&mut input.t),
         &input.env,
@@ -1235,13 +1250,13 @@ fn generate_inner(
     );
     let generated =
         recursor_declarations(&mut ck, inds, ctors, &shapes, recnames, &recps, &levels, k, elim);
-    (input.t, input.checks) = ck.into_parts();
+    (input.t, *checks) = ck.into_parts();
     let generated = generated?;
     let known = input.context().known();
     dependencies::check(input, known, inds, ctors, &generated)?;
     declare(input, &without_rules(&generated))?;
-    check_computation_rules(input, &generated)?;
-    install_rules(input, &generated);
+    check_computation_rules(input, checks, &generated)?;
+    install_rules(input, checks, &generated);
     Ok((generated, recursive, reflexive, result, index_levels))
 }
 /// Whether the block's recursor eliminates only into `Prop`, given the
@@ -1398,7 +1413,7 @@ fn declare_checked_inductives(
             result,
             index,
         };
-        input.env.insert(d)?;
+        input.insert_decl(d)?;
     }
     Ok(())
 }
@@ -1902,21 +1917,21 @@ fn without_rules(recs: &[Decl]) -> Vec<Decl> {
 }
 /// Replace the rule-free recursors by `recs`, whose rules are checked. The
 /// checks made so far saw the recursors stuck, so they are dropped.
-fn install_rules(input: &mut Input, recs: &[Decl]) {
+fn install_rules(input: &mut Input, checks: &mut Store, recs: &[Decl]) {
     for d in recs {
         replace(input, d.clone());
     }
-    input.checks.reset_keeping_verdicts();
+    checks.reset_keeping_verdicts();
 }
-fn check_computation_rules(input: &mut Input, recs: &[Decl]) -> Result<()> {
+fn check_computation_rules(input: &mut Input, checks: &mut Store, recs: &[Decl]) -> Result<()> {
     for d in recs {
-        check_recursor_rules(input, d)?;
+        check_recursor_rules(input, checks, d)?;
     }
     Ok(())
 }
-fn check_recursor_rules(input: &mut Input, d: &Decl) -> Result<()> {
+fn check_recursor_rules(input: &mut Input, checks: &mut Store, d: &Decl) -> Result<()> {
     let context = input.context();
-    let store = input.package_store(&context);
+    let store = input.stage_store(checks, &context);
     let mut ck = Checker::with_safety(
         std::mem::take(&mut input.t),
         &input.env,
@@ -1926,7 +1941,7 @@ fn check_recursor_rules(input: &mut Input, d: &Decl) -> Result<()> {
         d.unsafe_,
     );
     let r = recursor_rules_preserve_types(&mut ck, d);
-    (input.t, input.checks) = ck.into_parts();
+    (input.t, *checks) = ck.into_parts();
     r
 }
 fn recursor_rules_preserve_types(ck: &mut Checker<'_>, d: &Decl) -> Result<()> {
@@ -2287,16 +2302,45 @@ struct Nested {
     /// Results of `replace`, which do not change once computed: a nested
     /// occurrence met again finds the auxiliary made for it.
     replaced: FxHashMap<Expr, Expr>,
+    /// Container inductives excluded during a template discovery run (R1).
+    skip_containers: Vec<Name>,
+    /// Next synthetic non-interned auxiliary name for template discovery, so
+    /// `env.names` is untouched during `check_zero_rank`.
+    local_names: Option<u32>,
 }
 impl Nested {
     /// The block's parameters as locals, with no auxiliaries yet.
-    fn new(input: &mut Input, inds: &[Ind], ctors: &[Ctor]) -> Result<Self> {
+    fn new(input: &mut Input, checks: &mut Store, inds: &[Ind], ctors: &[Ctor]) -> Result<Self> {
+        Self::new_inner(input, checks, inds, ctors, Vec::new(), None)
+    }
+    /// Template discovery run for a nested container block (R1): excludes the
+    /// container's own members as containers and allocates local, non-interned
+    /// auxiliary names.
+    #[cold]
+    #[inline(never)]
+    fn new_template(
+        input: &mut Input,
+        checks: &mut Store,
+        inds: &[Ind],
+        ctors: &[Ctor],
+        skip_containers: Vec<Name>,
+    ) -> Result<Self> {
+        Self::new_inner(input, checks, inds, ctors, skip_containers, Some(u32::MAX))
+    }
+    fn new_inner(
+        input: &mut Input,
+        checks: &mut Store,
+        inds: &[Ind],
+        ctors: &[Ctor],
+        skip_containers: Vec<Name>,
+        local_names: Option<u32>,
+    ) -> Result<Self> {
         let np = inds[0].params;
         let ps = inds[0].d.params.clone();
         let levels = input.t.param_levels(&ps);
         let unsafe_ = inds[0].d.unsafe_;
         let context = input.context();
-        let store = input.package_store(&context);
+        let store = input.stage_store(checks, &context);
         let mut ck = Checker::with_safety(
             std::mem::take(&mut input.t),
             &input.env,
@@ -2308,7 +2352,7 @@ impl Nested {
         let params = param_locals(&mut ck, inds[0].d.ty, np);
         let locals = ck.en.locals().to_vec();
         let local_binders = ck.en.local_binders.clone();
-        (input.t, input.checks) = ck.into_parts();
+        (input.t, *checks) = ck.into_parts();
         let params = params?;
         Ok(Nested {
             params,
@@ -2325,7 +2369,20 @@ impl Nested {
             groups: Vec::new(),
             next: 1,
             replaced: FxHashMap::default(),
+            skip_containers,
+            local_names,
         })
+    }
+    fn fresh_local_name(&mut self, env_names_len: usize) -> Result<Option<Name>> {
+        let Some(next) = self.local_names.as_mut() else {
+            return Ok(None);
+        };
+        let id = *next;
+        if id == 0 || (id as usize) < env_names_len {
+            return Err("local template name exhausted".into());
+        }
+        *next = id - 1;
+        Ok(Some(id))
     }
     /// Replace the nested occurrences in the constructor types by
     /// auxiliaries, whose constructors are added and replaced in turn.
@@ -2366,6 +2423,312 @@ impl Nested {
             }
         }
         false
+    }
+    /// Extended rank check (R1–R4) for a zero-capable nested block that has at
+    /// least one nested container. Blocks at a positive level need no zero
+    /// rank; all-ordinary blocks are already ordered by `group_order`.
+    #[cold]
+    #[inline(never)]
+    fn check_zero_rank(&self, input: &mut Input, result: Level) -> Result<()> {
+        if input.t.positive(result) {
+            return Ok(());
+        }
+        let mut has_nested_container = false;
+        let mut g = 0;
+        while g < self.groups.len() {
+            let occ = self.mapping[self.groups[g]].1;
+            let (head, _) = input.t.spine(occ);
+            if let Node::Const(c, _) = input.t.nodes[head as usize]
+                && let Some(d) = input.env.decls().get(&c)
+                && matches!(d.kind, Kind::Inductive { nested, .. } if nested > 0)
+            {
+                has_nested_container = true;
+                break;
+            }
+            g += 1;
+        }
+        if !has_nested_container {
+            return Ok(());
+        }
+        // The template run may only write to `input.t` (rewound below) and stores it owns.
+        let names_before = input.env.names().len();
+        let t_cp = input.t.checkpoint();
+        let res = self.check_zero_rank_inner(input);
+        input.t.rewind(t_cp);
+        debug_assert_eq!(input.env.names().len(), names_before);
+        res
+    }
+    #[cold]
+    #[inline(never)]
+    fn check_zero_rank_inner(&self, input: &mut Input) -> Result<()> {
+        let ngroups = self.groups.len();
+        let mut group_of: FxHashMap<Name, usize> = FxHashMap::default();
+        for g in 0..ngroups {
+            let end = if g + 1 < ngroups { self.groups[g + 1] } else { self.mapping.len() };
+            for k in self.groups[g]..end {
+                group_of.insert(self.mapping[k].0, g);
+            }
+        }
+        let mut edges: FxHashSet<(usize, usize)> = FxHashSet::default();
+        for g in 0..ngroups {
+            let occ = self.mapping[self.groups[g]].1;
+            let (head, p_args_buf) = input.t.spine(occ);
+            let p_args: Vec<Expr> = p_args_buf.as_slice().to_vec();
+            let Node::Const(container, us_buf) = input.t.nodes[head as usize].clone() else {
+                return Err("nested occurrence is not headed by its container".into());
+            };
+            let us: Vec<Level> = us_buf.as_slice().to_vec();
+            let cd = input.env.get(container)?.clone();
+            let Kind::Inductive { params: k_np, all: k_all, nested: k_nested, .. } = cd.kind else {
+                return Err("nested mutual group is not inductive".into());
+            };
+            if p_args.len() < k_np {
+                return Err("nested occurrence has fewer arguments than container parameters".into());
+            }
+            let mut g_auxs: Vec<Name> = Vec::with_capacity(k_all.len());
+            let mut target_map: FxHashMap<Name, Name> = FxHashMap::default();
+            for pos in 0..k_all.len() {
+                let aux = self.mapping[self.groups[g] + pos].0;
+                g_auxs.push(aux);
+                target_map.insert(k_all[pos], aux);
+            }
+            // Family members: (tmpl_np, tmpl_ctor_tys, block_ctors).
+            let mut family: Vec<(usize, Vec<Expr>, Vec<Ctor>)> = Vec::new();
+            if k_nested == 0 {
+                for pos in 0..k_all.len() {
+                    let j = k_all[pos];
+                    let block_aux = g_auxs[pos];
+                    let jd = input.env.get(j)?.clone();
+                    let Kind::Inductive { ctors: cs, .. } = jd.kind else {
+                        return Err("nested mutual group is not inductive".into());
+                    };
+                    let mut tmpl_tys = Vec::with_capacity(cs.len());
+                    for cn in cs {
+                        tmpl_tys.push(input.env.get(cn)?.ty);
+                    }
+                    let mut block_ctors = Vec::new();
+                    for c in &self.ctors {
+                        if c.induct == block_aux {
+                            block_ctors.push(c.clone());
+                        }
+                    }
+                    family.push((k_np, tmpl_tys, block_ctors));
+                }
+            } else {
+                // R1: run discovery on K's stored constructors with K's own block excluded as containers.
+                let mut k_inds = Vec::with_capacity(k_all.len());
+                let mut k_ctors = Vec::new();
+                for &j in &k_all {
+                    let jd = input.env.get(j)?.clone();
+                    let Kind::Inductive { params, indices, ctors, .. } = &jd.kind else {
+                        return Err("nested mutual group is not inductive".into());
+                    };
+                    let (params, indices, cs) = (*params, *indices, ctors.clone());
+                    for cidx in 0..cs.len() {
+                        let cn = cs[cidx];
+                        let cnd = input.env.get(cn)?.clone();
+                        let Kind::Constructor { fields, .. } = cnd.kind else {
+                            return Err("nested container member is not a constructor".into());
+                        };
+                        k_ctors.push(Ctor {
+                            d: cnd,
+                            induct: j,
+                            index: cidx,
+                            params,
+                            fields,
+                        });
+                    }
+                    k_inds.push(Ind {
+                        d: jd,
+                        params,
+                        indices,
+                        ctors: cs,
+                        nested: 0,
+                        recursive: false,
+                        reflexive: false,
+                        all: k_all.clone(),
+                    });
+                }
+                let mut tmpl_checks = Store::default();
+                let mut tmpl = Nested::new_template(input, &mut tmpl_checks, &k_inds, &k_ctors, k_all.clone())?;
+                tmpl.replace_ctors(input)?;
+                // R2: instantiate each template auxiliary at G's levels and parameters and look it up.
+                let mut found_pairs: Vec<(Name, Name)> = Vec::with_capacity(tmpl.mapping.len());
+                for &(t_aux, t_occ) in &tmpl.mapping {
+                    let inst = copy_levels(&mut input.t, t_occ, &tmpl.ps, &us)?;
+                    let closed = tmpl.bind(input, inst, false);
+                    let inst_occ = self.instantiate_params(input, closed, &p_args[..k_np])?;
+                    let mut found_aux: Option<Name> = None;
+                    for &(cand_aux, cand_occ) in &self.mapping {
+                        if input.t.same_nested_key(cand_occ, inst_occ) {
+                            found_aux = Some(cand_aux);
+                            break;
+                        }
+                    }
+                    let Some(b_aux) = found_aux else {
+                        return Err("zero-capable nested inductive block is missing a template auxiliary instance".into());
+                    };
+                    target_map.insert(t_aux, b_aux);
+                    found_pairs.push((t_aux, b_aux));
+                }
+                for pos in 0..k_all.len() {
+                    let j = k_all[pos];
+                    let block_aux = g_auxs[pos];
+                    let mut tmpl_tys = Vec::new();
+                    for c in &tmpl.ctors {
+                        if c.induct == j {
+                            tmpl_tys.push(c.d.ty);
+                        }
+                    }
+                    let mut block_ctors = Vec::new();
+                    for c in &self.ctors {
+                        if c.induct == block_aux {
+                            block_ctors.push(c.clone());
+                        }
+                    }
+                    family.push((tmpl.np, tmpl_tys, block_ctors));
+                }
+                for &(t_aux, b_aux) in &found_pairs {
+                    let mut tmpl_tys = Vec::new();
+                    for c in &tmpl.ctors {
+                        if c.induct == t_aux {
+                            tmpl_tys.push(c.d.ty);
+                        }
+                    }
+                    let mut block_ctors = Vec::new();
+                    for c in &self.ctors {
+                        if c.induct == b_aux {
+                            block_ctors.push(c.clone());
+                        }
+                    }
+                    family.push((tmpl.np, tmpl_tys, block_ctors));
+                }
+            }
+            // R3 & R4: find matched head mentions and record unmatched auxiliary mentions as constraints.
+            for (np_tmpl, tmpl_tys, block_ctors) in &family {
+                if tmpl_tys.len() != block_ctors.len() {
+                    return Err("zero-capable nested inductive template constructor count mismatch".into());
+                }
+                for cidx in 0..block_ctors.len() {
+                    let b_ctor = &block_ctors[cidx];
+                    let mut cur_t = tmpl_tys[cidx];
+                    for _ in 0..*np_tmpl {
+                        let Node::Pi(_, b) = input.t.nodes[cur_t as usize] else {
+                            return Err("zero-capable nested inductive template constructor arity mismatch".into());
+                        };
+                        cur_t = b;
+                    }
+                    let mut t_domains = Vec::with_capacity(b_ctor.fields);
+                    for _ in 0..b_ctor.fields {
+                        let Node::Pi(dom, b) = input.t.nodes[cur_t as usize] else {
+                            return Err("zero-capable nested inductive template field count mismatch".into());
+                        };
+                        t_domains.push(dom);
+                        cur_t = b;
+                    }
+                    let mut cur_b = b_ctor.d.ty;
+                    for _ in 0..self.np {
+                        let Node::Pi(_, b) = input.t.nodes[cur_b as usize] else {
+                            return Err("zero-capable nested inductive constructor arity mismatch".into());
+                        };
+                        cur_b = b;
+                    }
+                    let mut b_domains = Vec::with_capacity(b_ctor.fields);
+                    for _ in 0..b_ctor.fields {
+                        let Node::Pi(dom, b) = input.t.nodes[cur_b as usize] else {
+                            return Err("zero-capable nested inductive constructor field count mismatch".into());
+                        };
+                        b_domains.push(dom);
+                        cur_b = b;
+                    }
+                    for fidx in 0..t_domains.len() {
+                        let ti = t_domains[fidx];
+                        let bi = b_domains[fidx];
+                        let mut t_tail = ti;
+                        while let Node::Pi(_, b) = input.t.nodes[t_tail as usize] {
+                            t_tail = b;
+                        }
+                        let (th, _) = input.t.spine(t_tail);
+                        let expected_aux = match input.t.nodes[th as usize] {
+                            Node::Const(tau, _) => target_map.get(&tau).copied(),
+                            _ => None,
+                        };
+                        let mut pi_doms = Vec::new();
+                        let mut b_tail = bi;
+                        while let Node::Pi(dom, b) = input.t.nodes[b_tail as usize] {
+                            pi_doms.push(dom);
+                            b_tail = b;
+                        }
+                        let (bh, b_args) = input.t.spine(b_tail);
+                        let matched = matches!(
+                            (expected_aux, &input.t.nodes[bh as usize]),
+                            (Some(exp), Node::Const(h, _)) if *h == exp
+                        );
+                        let mut todo = if matched {
+                            let mut v = pi_doms;
+                            v.extend_from_slice(b_args.as_slice());
+                            v
+                        } else {
+                            vec![bi]
+                        };
+                        let mut seen = FxHashSet::default();
+                        while let Some(e) = todo.pop() {
+                            if !seen.insert(e) {
+                                continue;
+                            }
+                            match input.t.nodes[e as usize] {
+                                Node::Const(n, _) => {
+                                    if let Some(&g_prime) = group_of.get(&n) {
+                                        if g_prime == g {
+                                            return Err("zero-capable nested inductive group depends on itself".into());
+                                        }
+                                        edges.insert((g_prime, g));
+                                    }
+                                }
+                                Node::App(a, b) | Node::Pi(a, b) | Node::Lam(a, b) => {
+                                    todo.push(a);
+                                    todo.push(b);
+                                }
+                                Node::Let(a, b, c) => {
+                                    todo.push(a);
+                                    todo.push(b);
+                                    todo.push(c);
+                                }
+                                Node::Proj(_, _, a) => todo.push(a),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut waiting = vec![0usize; ngroups];
+        let mut users = vec![Vec::new(); ngroups];
+        for &(from, to) in &edges {
+            waiting[to] += 1;
+            users[from].push(to);
+        }
+        let mut order = Vec::with_capacity(ngroups);
+        for g in 0..ngroups {
+            if waiting[g] == 0 {
+                order.push(g);
+            }
+        }
+        let mut at = 0;
+        while at < order.len() {
+            let h = order[at];
+            at += 1;
+            for &u in &users[h] {
+                waiting[u] -= 1;
+                if waiting[u] == 0 {
+                    order.push(u);
+                }
+            }
+        }
+        if order.len() != ngroups {
+            return Err("zero-capable nested inductive groups have a cycle".into());
+        }
+        Ok(())
     }
     /// Order the ordinary groups, whose container is not nested itself, so
     /// that each comes after every other ordinary group its auxiliaries'
@@ -2517,9 +2880,9 @@ impl Nested {
     /// Fully infer each nested occurrence at the block's parameters, with
     /// only the block's formers declared, so every occurrence is well typed
     /// on its own and not only as part of the constructor type it came from.
-    fn check_occurrences(&self, input: &mut Input) -> Result<()> {
+    fn check_occurrences(&self, input: &mut Input, checks: &mut Store) -> Result<()> {
         let context = input.context();
-        let store = input.package_store(&context);
+        let store = input.stage_store(checks, &context);
         let mut ck = Checker::with_safety(
             std::mem::take(&mut input.t),
             &input.env,
@@ -2537,15 +2900,15 @@ impl Nested {
                 break;
             }
         }
-        (input.t, input.checks) = ck.into_parts();
+        (input.t, *checks) = ck.into_parts();
         result
     }
     /// Check the original constructors `ctors` of the block `inds`, at the
     /// saved parameters, with every check of `check_ctor` but positivity.
-    fn check_original_ctors(&self, input: &mut Input, inds: &[Ind], ctors: &[Ctor], result: Level) -> Result<()> {
+    fn check_original_ctors(&self, input: &mut Input, checks: &mut Store, inds: &[Ind], ctors: &[Ctor], result: Level) -> Result<()> {
         let names = inds.iter().map(|i| i.d.name).collect::<Vec<_>>();
         let context = input.context();
-        let store = input.package_store(&context);
+        let store = input.stage_store(checks, &context);
         let mut ck = Checker::with_safety(
             std::mem::take(&mut input.t),
             &input.env,
@@ -2557,12 +2920,12 @@ impl Nested {
         let params = match param_locals(&mut ck, inds[0].d.ty, self.np) {
             Ok(params) => params,
             Err(error) => {
-                (input.t, input.checks) = ck.into_parts();
+                (input.t, *checks) = ck.into_parts();
                 return Err(error);
             }
         };
         let checked = check_ctors(&mut ck, ctors, inds, &params, &self.levels, result, &names, Fields::Restored);
-        (input.t, input.checks) = ck.into_parts();
+        (input.t, *checks) = ck.into_parts();
         match checked {
             Ok(_) => Ok(()),
             Err(error) => Err(error),
@@ -2570,18 +2933,17 @@ impl Nested {
     }
     fn bind(&self, input: &mut Input, e: Expr, lambda: bool) -> Expr {
         let context = input.context();
-        let store = input.package_store(&context);
         let mut ck = Checker::new(
             std::mem::take(&mut input.t),
             &input.env,
             &context,
-            store,
+            Store::default(),
             self.ps.clone(),
         );
         ck.en.initialize_locals(self.locals.clone());
         ck.en.local_binders = self.local_binders.clone();
         let e = ck.bind(&self.params, e, lambda);
-        (input.t, input.checks) = ck.into_parts();
+        (input.t, _) = ck.into_parts();
         e
     }
     fn instantiate_params(&self, input: &mut Input, mut e: Expr, params: &[Expr]) -> Result<Expr> {
@@ -2668,6 +3030,7 @@ impl Nested {
     fn replace_uncached(&mut self, input: &mut Input, e: Expr) -> Result<Expr> {
         let (f, args) = input.t.spine(e);
         if let Node::Const(n, us) = input.t.nodes[f as usize].clone()
+            && !self.skip_containers.contains(&n)
             && let Some(d) = input.env.decls().get(&n).cloned()
             && let Kind::Inductive { params, all, .. } = &d.kind
         {
@@ -2745,7 +3108,7 @@ impl Nested {
         else {
             return Err("nested mutual group is not inductive".into());
         };
-        let aux = self.auxiliary_name(input, j);
+        let aux = self.auxiliary_name(input, j)?;
         let jf = input.t.constant(j, us);
         let nested = input.t.apps(jf, params);
         self.mapping.push((aux, nested));
@@ -2807,7 +3170,10 @@ impl Nested {
         Ok(())
     }
     /// A fresh name for the auxiliary inductive type standing for `j`.
-    fn auxiliary_name(&mut self, input: &mut Input, j: Name) -> Name {
+    fn auxiliary_name(&mut self, input: &mut Input, j: Name) -> Result<Name> {
+        if let Some(aux) = self.fresh_local_name(input.env.names().len())? {
+            return Ok(aux);
+        }
         loop {
             let prefix = input.env.name("_nested");
             let base = input.env.replace_prefix(j, 0, prefix).unwrap();
@@ -2816,7 +3182,7 @@ impl Nested {
             let aux = input.env.append_after(base, &suffix);
             self.next += 1;
             if !input.env.decls().contains_key(&aux) && !self.inds.iter().any(|i| i.d.name == aux) {
-                return aux;
+                return Ok(aux);
             }
         }
     }
@@ -2834,10 +3200,13 @@ impl Nested {
         params: &[Expr],
     ) -> Result<Name> {
         let cd = input.env.get(cn)?.clone();
-        let an = input
-            .env
-            .replace_prefix(cn, j, aux)
-            .ok_or("constructor is outside inductive namespace")?;
+        let an = match self.fresh_local_name(input.env.names().len())? {
+            Some(an) => an,
+            None => input
+                .env
+                .replace_prefix(cn, j, aux)
+                .ok_or("constructor is outside inductive namespace")?,
+        };
         let mut cty = copy_levels(&mut input.t, cd.ty, &cd.params, us)?;
         cty = self.instantiate_params(input, cty, params)?;
         cty = self.bind(input, cty, false);
@@ -3023,9 +3392,9 @@ impl Nested {
     }
 }
 /// Check the type and rule right-hand sides of a restored recursor.
-fn check_restored(input: &mut Input, d: &Decl) -> Result<()> {
+fn check_restored(input: &mut Input, checks: &mut Store, d: &Decl) -> Result<()> {
     let context = input.context();
-    let store = input.package_store(&context);
+    let store = input.stage_store(checks, &context);
     let mut ck = Checker::with_safety(
         std::mem::take(&mut input.t),
         &input.env,
@@ -3035,7 +3404,7 @@ fn check_restored(input: &mut Input, d: &Decl) -> Result<()> {
         d.unsafe_,
     );
     let r = restored_types(&mut ck, d);
-    (input.t, input.checks) = ck.into_parts();
+    (input.t, *checks) = ck.into_parts();
     r
 }
 fn restored_types(ck: &mut Checker<'_>, d: &Decl) -> Result<()> {
@@ -3051,6 +3420,7 @@ fn restored_types(ck: &mut Checker<'_>, d: &Decl) -> Result<()> {
 /// container levels checked, its recursors restored to the original block's names.
 fn generate_auxiliary(
     input: &mut Input,
+    checks: &mut Store,
     nested: &Nested,
     inds: &[Ind],
     ctors: &[Ctor],
@@ -3058,7 +3428,7 @@ fn generate_auxiliary(
     recmap: &[(Name, Name)],
 ) -> Result<(bool, bool, Level, Vec<Level>, Vec<Decl>)> {
     let (generated, recursive, reflexive, result, index_levels) =
-        generate(input, &nested.inds, &nested.ctors, auxrecnames)
+        generate(input, checks, &nested.inds, &nested.ctors, auxrecnames)
             .map_err(|error| nested.source_error(input, inds, ctors, error))?;
     nested.check_container_levels(input, result, &index_levels)?;
     let index_levels = index_levels[..inds.len()].to_vec();
@@ -3068,12 +3438,13 @@ fn generate_auxiliary(
 }
 fn generate_nested(
     input: &mut Input,
+    checks: &mut Store,
     inds: &[Ind],
     ctors: &[Ctor],
     recnames: &[Name],
     records: &BlockRecords,
 ) -> Result<(Vec<Decl>, bool, bool, usize, Level, Vec<Level>)> {
-    let mut nested = Nested::new(input, inds, ctors)?;
+    let mut nested = Nested::new(input, checks, inds, ctors)?;
     nested.replace_ctors(input)?;
     nested.group_order(input)?;
     let nnested = nested.mapping.len();
@@ -3084,7 +3455,7 @@ fn generate_nested(
     }
     if nnested == 0 {
         let (generated, recursive, reflexive, result, index_levels) =
-            generate(input, inds, ctors, recnames)?;
+            generate(input, checks, inds, ctors, recnames)?;
         return Ok((generated, recursive, reflexive, nnested, result, index_levels));
     }
     nested.set_nested_count(nnested);
@@ -3092,16 +3463,17 @@ fn generate_nested(
     // The declarations are saved while the auxiliary block is generated and restored once its recursors are; on an
     // error they stay as generation left them, as the error reports.
     let (recursive, reflexive, result, index_levels, restored) =
-        input.with_saved_decls(|input| generate_auxiliary(input, &nested, inds, ctors, &auxrecnames, &recmap))?;
+        input.with_saved_decls(|input| generate_auxiliary(input, checks, &nested, inds, ctors, &auxrecnames, &recmap))?;
+    nested.check_zero_rank(input, result)?;
     // Check the original constructors, including their nested parameters,
     // with only the group's formers declared, so they cannot mention the
     // group's constructors or recursors.
-    input.checks.reset_keeping_verdicts();
+    checks.reset_keeping_verdicts();
     declare_inductives(input, inds, recursive, result, &index_levels)
         .map_err(|error| package_error(input, inds, ctors, &restored, error))?;
-    nested.check_original_ctors(input, inds, ctors, result)
+    nested.check_original_ctors(input, checks, inds, ctors, result)
         .map_err(|error| package_error(input, inds, ctors, &restored, error))?;
-    nested.check_occurrences(input)
+    nested.check_occurrences(input, checks)
         .map_err(|error| package_error(input, inds, ctors, &restored, error))?;
     declare_constructors(input, ctors, inds[0].params)
         .map_err(|error| package_error(input, inds, ctors, &restored, error))?;
@@ -3110,11 +3482,11 @@ fn generate_nested(
         .map_err(|error| package_error(input, inds, ctors, &restored, error))?;
     declare(input, &without_rules(&restored))
         .map_err(|error| package_error(input, inds, ctors, &restored, error))?;
-    check_all_restored(input, &restored)
+    check_all_restored(input, checks, &restored)
         .map_err(|error| package_error(input, inds, ctors, &restored, error))?;
-    check_computation_rules(input, &restored)
+    check_computation_rules(input, checks, &restored)
         .map_err(|error| package_error(input, inds, ctors, &restored, error))?;
-    install_rules(input, &restored);
+    install_rules(input, checks, &restored);
     Ok((restored, recursive, reflexive, nnested, result, index_levels))
 }
 /// Publish the metadata derived from the checked constructor expansion.
@@ -3179,7 +3551,7 @@ fn declare_inductives(
             result,
             index,
         };
-        input.env.insert(d)?;
+        input.insert_decl(d)?;
     }
     Ok(())
 }
@@ -3191,19 +3563,19 @@ fn declare_constructors(input: &mut Input, ctors: &[Ctor], np: usize) -> Result<
             params: np,
             fields: c.fields,
         };
-        input.env.insert(d)?;
+        input.insert_decl(d)?;
     }
     Ok(())
 }
 fn declare(input: &mut Input, decls: &[Decl]) -> Result<()> {
     for d in decls {
-        input.env.insert(d.clone())?;
+        input.insert_decl(d.clone())?;
     }
     Ok(())
 }
-fn check_all_restored(input: &mut Input, restored: &[Decl]) -> Result<()> {
+fn check_all_restored(input: &mut Input, checks: &mut Store, restored: &[Decl]) -> Result<()> {
     for d in restored {
-        check_restored(input, d)?;
+        check_restored(input, checks, d)?;
     }
     Ok(())
 }
@@ -3669,11 +4041,11 @@ mod tests {
         // The rewritten rule preserves types when its recursor reduces by
         // the block's rules, and not under the rule-free recursor.
         replace(&mut input, recs[0].clone());
-        input.checks = Store::default();
-        check_computation_rules(&mut input, &recs).unwrap();
+        let mut checks = Store::default();
+        check_computation_rules(&mut input, &mut checks, &recs).unwrap();
         replace(&mut input, without_rules(&recs).remove(0));
-        input.checks = Store::default();
-        let error = check_computation_rules(&mut input, &recs).unwrap_err().to_string();
+        checks = Store::default();
+        let error = check_computation_rules(&mut input, &mut checks, &recs).unwrap_err().to_string();
         assert!(error.contains("mismatch"), "{error}");
     }
 
@@ -4111,7 +4483,7 @@ mod tests {
                     ind_app(&mut ck, indexed, &[ind], &[], &[]).is_none(),
                     "{text}"
                 );
-                (input.t, input.checks) = ck.into_parts();
+                (input.t, _) = ck.into_parts();
             }
         }
     }
@@ -4507,7 +4879,8 @@ mod group_order_tests {
                 params: 0,
                 fields: c.fields as usize,
             };
-            let mut nested = Nested::new(input, &[ind], &[ctor]).unwrap();
+            let mut checks = Store::default();
+            let mut nested = Nested::new(input, &mut checks, &[ind], &[ctor]).unwrap();
             nested.replace_ctors(input).unwrap();
             let heads = nested
                 .groups
@@ -4820,5 +5193,194 @@ mod group_order_tests {
         let max_raw_u = t.level(Univ::Max(raw, u));
         assert_eq!(to_zero.level(&mut t, max_raw_u), (raw, true));
         assert!(copy_levels(&mut t, 0, &[1], &[]).is_err(), "a level count other than the parameters'");
+    }
+
+    /// Declare `LP (α : Prop) : Prop | nil : LP α | cons : α → LP α → LP α`.
+    fn declare_prop_list(input: &mut Input, name: &str) -> Name {
+        let prop = input.t.node(Node::Sort(0));
+        let lp = input.env.name(name);
+        let nil = input.env.str_name(lp, "nil");
+        let cons = input.env.str_name(lp, "cons");
+        let lp_c = input.t.constant(lp, &[]);
+        let b0 = input.t.node(Node::Bound(0));
+        let b1 = input.t.node(Node::Bound(1));
+        let b2 = input.t.node(Node::Bound(2));
+        let lp_b0 = input.t.app(lp_c, b0);
+        let lp_b1 = input.t.app(lp_c, b1);
+        let lp_b2 = input.t.app(lp_c, b2);
+        let ity = input.t.node(Node::Pi(prop, prop));
+        let nil_ty = input.t.node(Node::Pi(prop, lp_b0));
+        let cons_ty = input.t.node(Node::Pi(lp_b1, lp_b2));
+        let cons_ty = input.t.node(Node::Pi(b0, cons_ty));
+        let cons_ty = input.t.node(Node::Pi(prop, cons_ty));
+        input
+            .declare(Declaration::Inductive(InductiveBlock {
+                params: 1,
+                types: vec![Inductive {
+                    signature: Signature { name: lp, params: vec![], ty: ity },
+                    indices: 0,
+                    constructors: vec![
+                        Constructor { signature: Signature { name: nil, params: vec![], ty: nil_ty }, fields: 0, unsafe_: false },
+                        Constructor { signature: Signature { name: cons, params: vec![], ty: cons_ty }, fields: 2, unsafe_: false },
+                    ],
+                    unsafe_: false,
+                }],
+            }))
+            .and_then(|()| input.flush())
+            .unwrap();
+        lp
+    }
+
+    /// Declare `RP (α : Prop) : Prop | node : α → wrap(LP (RP α)) → RP α`.
+    fn declare_prop_rose(input: &mut Input, name: &str, lp: Name, wrap: Option<Name>) -> Name {
+        let prop = input.t.node(Node::Sort(0));
+        let rp = input.env.name(name);
+        let node = input.env.str_name(rp, "node");
+        let lp_c = input.t.constant(lp, &[]);
+        let rp_c = input.t.constant(rp, &[]);
+        let b0 = input.t.node(Node::Bound(0));
+        let b1 = input.t.node(Node::Bound(1));
+        let b2 = input.t.node(Node::Bound(2));
+        let rp_b1 = input.t.app(rp_c, b1);
+        let rp_b2 = input.t.app(rp_c, b2);
+        let mut children = input.t.app(lp_c, rp_b1);
+        if let Some(w) = wrap {
+            let wc = input.t.constant(w, &[]);
+            children = input.t.app(wc, children);
+        }
+        let ity = input.t.node(Node::Pi(prop, prop));
+        let node_ty = input.t.node(Node::Pi(children, rp_b2));
+        let node_ty = input.t.node(Node::Pi(b0, node_ty));
+        let node_ty = input.t.node(Node::Pi(prop, node_ty));
+        input
+            .declare(Declaration::Inductive(InductiveBlock {
+                params: 1,
+                types: vec![Inductive {
+                    signature: Signature { name: rp, params: vec![], ty: ity },
+                    indices: 0,
+                    constructors: vec![
+                        Constructor { signature: Signature { name: node, params: vec![], ty: node_ty }, fields: 2, unsafe_: false },
+                    ],
+                    unsafe_: false,
+                }],
+            }))
+            .and_then(|()| input.flush())
+            .unwrap();
+        rp
+    }
+
+    // The two tests below cover acceptance (both ordinary and nested containers inside
+    // one triggered block) and refusal by a rank cycle. R2-miss and self-edge refusals
+    // are not exercised here because neither occurs for a well-typed block.
+    #[test]
+    fn zero_rank_accepts_nested_container_prop_blocks() {
+        // Shape 1 (`nest_rose_prop`): `P : Prop | mk : RP P → P`, order `[0, 1]`.
+        let mut input = Input::new(NonZeroUsize::MIN);
+        let prop = input.t.node(Node::Sort(0));
+        let lp = declare_prop_list(&mut input, "LP");
+        let rp = declare_prop_rose(&mut input, "RP", lp, None);
+        let p = input.env.name("P");
+        let p_mk = input.env.str_name(p, "mk");
+        let p_c = input.t.constant(p, &[]);
+        let rp_c = input.t.constant(rp, &[]);
+        let rp_p = input.t.app(rp_c, p_c);
+        let mk_ty = input.t.node(Node::Pi(rp_p, p_c));
+        input
+            .declare(Declaration::Inductive(InductiveBlock {
+                params: 0,
+                types: vec![Inductive {
+                    signature: Signature { name: p, params: vec![], ty: prop },
+                    indices: 0,
+                    constructors: vec![Constructor {
+                        signature: Signature { name: p_mk, params: vec![], ty: mk_ty },
+                        fields: 1,
+                        unsafe_: false,
+                    }],
+                    unsafe_: false,
+                }],
+            }))
+            .and_then(|()| input.flush())
+            .unwrap();
+        assert!(matches!(input.env.get(p).unwrap().kind, Kind::Inductive { nested: 2, .. }));
+
+        // Shape 2 (`corner_nestind_f13_listrose_prop`): `TLP : Prop | mk : PLF (RLP TLP) → RLP TLP → TLP`, order `[1, 0]`.
+        let mut input = Input::new(NonZeroUsize::MIN);
+        let prop = input.t.node(Node::Sort(0));
+        let plf = declare_prop_list(&mut input, "PLF");
+        let rlp = declare_prop_rose(&mut input, "RLP", plf, None);
+        let tlp = input.env.name("TLP");
+        let tlp_mk = input.env.str_name(tlp, "mk");
+        let tlp_c = input.t.constant(tlp, &[]);
+        let plf_c = input.t.constant(plf, &[]);
+        let rlp_c = input.t.constant(rlp, &[]);
+        let rlp_tlp = input.t.app(rlp_c, tlp_c);
+        let plf_rlp_tlp = input.t.app(plf_c, rlp_tlp);
+        let mk_ty = input.t.node(Node::Pi(rlp_tlp, tlp_c));
+        let mk_ty = input.t.node(Node::Pi(plf_rlp_tlp, mk_ty));
+        input
+            .declare(Declaration::Inductive(InductiveBlock {
+                params: 0,
+                types: vec![Inductive {
+                    signature: Signature { name: tlp, params: vec![], ty: prop },
+                    indices: 0,
+                    constructors: vec![Constructor {
+                        signature: Signature { name: tlp_mk, params: vec![], ty: mk_ty },
+                        fields: 2,
+                        unsafe_: false,
+                    }],
+                    unsafe_: false,
+                }],
+            }))
+            .and_then(|()| input.flush())
+            .unwrap();
+        assert!(matches!(input.env.get(tlp).unwrap().kind, Kind::Inductive { nested: 2, .. }));
+    }
+
+    #[test]
+    fn zero_rank_refuses_rankless_nested_container_block() {
+        let mut input = Input::new(NonZeroUsize::MIN);
+        let prop = input.t.node(Node::Sort(0));
+        let lp = declare_prop_list(&mut input, "LP");
+        let id_prop = input.env.name("IdProp");
+        let b0 = input.t.node(Node::Bound(0));
+        let id_ty = input.t.node(Node::Pi(prop, prop));
+        let id_val = input.t.node(Node::Lam(prop, b0));
+        input
+            .declare(Declaration::Definition {
+                signature: Signature { name: id_prop, params: vec![], ty: id_ty },
+                value: id_val,
+                hints: crate::env::Hints::Abbrev,
+                safety: crate::declaration::Safety::Safe,
+            })
+            .and_then(|()| input.flush())
+            .unwrap();
+        // `RPHidden` hides its recursive `LP (RPHidden α)` head behind `IdProp`, so R3 cannot match it,
+        // leaving constraints `1 < 0` and `0 < 1` when `P` nests `RPHidden P`.
+        let rp = declare_prop_rose(&mut input, "RPHidden", lp, Some(id_prop));
+        let p = input.env.name("P");
+        let p_mk = input.env.str_name(p, "mk");
+        let p_c = input.t.constant(p, &[]);
+        let rp_c = input.t.constant(rp, &[]);
+        let rp_p = input.t.app(rp_c, p_c);
+        let mk_ty = input.t.node(Node::Pi(rp_p, p_c));
+        let err = input
+            .declare(Declaration::Inductive(InductiveBlock {
+                params: 0,
+                types: vec![Inductive {
+                    signature: Signature { name: p, params: vec![], ty: prop },
+                    indices: 0,
+                    constructors: vec![Constructor {
+                        signature: Signature { name: p_mk, params: vec![], ty: mk_ty },
+                        fields: 1,
+                        unsafe_: false,
+                    }],
+                    unsafe_: false,
+                }],
+            }))
+            .and_then(|()| input.flush())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cycle"), "{err}");
+        assert!(!input.env.contains_decl(p));
     }
 }

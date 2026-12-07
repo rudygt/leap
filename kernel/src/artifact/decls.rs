@@ -737,7 +737,7 @@ impl BlockReader<'_> {
         i = 0;
         while let Some(declaration) = declarations.pop() {
             let name = declaration.name;
-            input.env.insert(declaration)?;
+            input.insert_decl(declaration)?;
             input.register_artifact_declaration(name, self.directory.display[start + i]);
             i += 1;
         }

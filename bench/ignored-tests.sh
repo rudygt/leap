@@ -31,16 +31,30 @@ mkdir -p "$out/ignored"
         if [ -z "${1:-}" ] || printf '%s\n' "$@" | grep -qxF -- "$t"; then echo "$dir $exe $t"; fi
       done
   done > "$out/ignored.txt"
+snap=$s/snap/comppoly
+want=$(python3 -B "$tree/bench/remote/snap-schema.py" tree "$tree")
+have=$(python3 -B "$tree/bench/remote/snap-schema.py" published "$s")
+if [ "$have" != "$want" ]; then
+  bin=$(cd "$tree/elab" && cargo build --release -q --bin leap-elab --message-format=json 2>> "$out/ignored-build.log" |
+    jq -r 'select(.executable != null and .target.name == "leap-elab" and .profile.test == false) | .executable' | tail -n 1)
+  mkdir -p "$tmp/snap"
+  if [ -n "$bin" ] && "$bin" build-env "$s/verif-elab/comppoly-env/modules" "$s/verif-elab/comppoly-env/meta" "$tmp/snap/comppoly" > "$out/snap-rebuild.log" 2>&1; then
+    snap=$tmp/snap/comppoly
+  else
+    echo "ignored-tests: rebuilding CompPoly snapshot for schema $want (published $have) failed; see $out/snap-rebuild.log" >&2
+    exit 1
+  fi
+fi
 ignored_test() {
   local log=$out/ignored/$3.log status=0
-  (cd "$1" && LEAP_LEAN_PATH="$lib:$image" LEAP_PROOF_SNAPSHOT=$s/snap/comppoly LEAP_TEST_SNAPSHOT=$s/snap/comppoly \
+  (cd "$1" && LEAP_LEAN_PATH="$lib:$image" LEAP_PROOF_SNAPSHOT=$snap LEAP_TEST_SNAPSHOT=$snap \
     LEAP_VERIFY_LIB=$s/projects/CompPoly/.lake/packages/batteries/.lake/build/lib/lean TMPDIR=$tmp timeout 1800 "$2" --ignored --exact "$3") > "$log" 2>&1 || status=$?
   grep -qE "^test $3 \.\.\. (ok|FAILED)$" "$log" ||
     { tail -40 "$log" > "$log.tail"; printf 'test %s ... FAILED\n---- %s stdout ----\nexit %s, no result:\n' "$3" "$3" "$status";
       cat "$log.tail"; echo 'failures:'; rm "$log.tail"; } >> "$log"
 }
 export -f ignored_test
-export lib image s tmp out
+export lib image s snap tmp out
 xargs -a "$out/ignored.txt" -L 1 -P "$(( ($(nproc) + 1) / 2 ))" bash -c 'ignored_test "$@"' _
 while read -r _ _ t; do
   if grep -qE "^test $t \.\.\. ok$" "$out/ignored/$t.log"; then pass=true; else pass=false; fi

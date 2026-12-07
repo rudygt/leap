@@ -1,8 +1,9 @@
-//! Kernel-owned producer and loader for trusted stock-export bases.
+//! Kernel-owned producer and loader for bootstrap dependency images and in-memory frozen bases.
 //!
-//! `create` ingests stock's export once and atomically replaces its base.
-//! `load` validates and bulk-copies it, leaving all export-index maps and value
-//! stores fresh. Snapshots are trusted local state, not an untrusted input format.
+//! `write_bootstrap` records a committed module-artifact replay; `load_bootstrap_mapped`
+//! validates and maps it back without per-object decoding at load time.
+//! `freeze` and `thaw` keep the same base state in memory across sessions.
+//! Images are trusted local state, not an untrusted input format.
 use crate::{
     env::{Decl, Hints, Identity, Kind, NameKey, Rule},
     flat::{self, Data, Image, *},
@@ -17,7 +18,7 @@ use crate::{
 use num_bigint::BigUint;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, BufWriter, Seek, Write},
+    io::{self, BufWriter, Seek, Write},
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::Arc,
@@ -36,73 +37,13 @@ use encode::encode;
 use thaw::from_image;
 pub use thaw::{Frozen, freeze, thaw};
 
-/// Bases kept per export: the current kernel's and the most recent other one.
-const KEPT_BASES: usize = 2;
-
-/// The trusted base of `export` for this kernel build, keyed by its ABI
-/// fingerprint so that binaries of different kernel builds keep separate bases.
+/// The base file path for `export` keyed by this kernel build's ABI fingerprint,
+/// so binaries of different kernel builds keep separate images.
 pub fn path(export: &Path) -> PathBuf {
     let mut path = export.as_os_str().to_os_string();
     path.push(".kernelbase-");
     path.push(env!("KERNEL_BASE_ABI"));
     PathBuf::from(path)
-}
-
-/// Remove the oldest bases of `export` beyond `KEPT_BASES`, never the current one.
-fn prune_bases(export: &Path) -> io::Result<()> {
-    let (Some(dir), Some(name)) = (export.parent(), export.file_name()) else {
-        return Ok(());
-    };
-    let dir = if dir.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        dir
-    };
-    let mut prefix = name.to_os_string();
-    prefix.push(".kernelbase-");
-    let prefix = prefix.to_string_lossy().into_owned();
-    let current = path(export);
-    let mut bases = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let file = entry.file_name().to_string_lossy().into_owned();
-        if !file.starts_with(&prefix) || file.ends_with(".tmp") || entry.path() == current {
-            continue;
-        }
-        bases.push((entry.metadata()?.modified()?, entry.path()));
-    }
-    bases.sort();
-    while bases.len() + 1 > KEPT_BASES {
-        let (_, oldest) = bases.remove(0);
-        let _ = fs::remove_file(oldest);
-    }
-    Ok(())
-}
-
-/// Build the trusted base next to an export. Unsafe and partial constants retain
-/// their safety flags; the stock export is trusted rather than rechecked.
-pub fn create(export: &Path) -> io::Result<PathBuf> {
-    let source = flat::identity(export)?;
-    let file = File::open(export)?;
-    let mut input = Input::new(NonZeroUsize::MIN);
-    input
-        .read_trusted(BufReader::with_capacity(1 << 22, file), Some(source.0))
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    if flat::identity(export)? != source {
-        return Err(io::Error::other("export changed while reading"));
-    }
-    write(&input, export)?;
-    Ok(path(export))
-}
-
-/// Write a quiescent reader's state as a trusted base. Export indices and all
-/// evaluation/substitution caches are excluded from the format.
-pub(crate) fn write(input: &Input, export: &Path) -> io::Result<()> {
-    input.ensure_quiescent()?;
-    let source = flat::identity(export)?;
-    let destination = path(export);
-    write_staged(&destination, input, &[], source)?.rename_unchanged(&destination, export, source)?;
-    prune_bases(export)
 }
 
 /// Encode `input` into a fresh temporary file beside `destination`, synced to disk and not yet renamed into place.
@@ -140,15 +81,6 @@ impl Staged {
         self.renamed = true;
         Ok(())
     }
-
-    /// Rename the temporary file into place at `destination` when `export` still has the identity `source` the base
-    /// was encoded from.
-    fn rename_unchanged(self, destination: &Path, export: &Path, source: (u64, u64)) -> io::Result<()> {
-        if flat::identity(export)? != source {
-            return Err(flat::bad("export changed while snapshotting"));
-        }
-        self.rename(destination)
-    }
 }
 
 impl Drop for Staged {
@@ -159,32 +91,9 @@ impl Drop for Staged {
     }
 }
 
-/// The bytes of a base file, for [`load_mapped`]: an 8-byte aligned mapping
-/// of the file at [`path`] that does not change while the input lives.
+/// The bytes of a base file, for [`load_bootstrap_mapped`]: an 8-byte aligned mapping
+/// of the image file that does not change while the input lives.
 pub(crate) type Backing = flat::Backing;
-
-/// [`load_mapped`] from a heap copy of the base file, for tests.
-#[cfg(test)]
-pub(crate) fn load(export: &Path, threads: NonZeroUsize) -> io::Result<Input> {
-    from_export_image(Image::read(&path(export), flat::identity(export)?)?, threads)
-}
-
-/// Load an existing base with fresh NDJSON indices from the caller's mapping of
-/// the base file at [`path`]: the term, level, name and declaration records stay
-/// in the mapping and are decoded when touched. The display-name index shares
-/// the same backing. This never reads or parses the export body.
-pub fn load_mapped(export: &Path, backing: Backing, threads: NonZeroUsize) -> io::Result<Input> {
-    from_export_image(Image::load(backing, flat::identity(export)?)?, threads)
-}
-
-fn from_export_image(image: Arc<Image>, threads: NonZeroUsize) -> io::Result<Input> {
-    if !image.bootstrap().is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "expected an export base"));
-    }
-    let input = from_image(image, threads)?;
-    input.check_quotient_members().map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
-    Ok(input)
-}
 
 const BOOTSTRAP_SOURCE: (u64, u64) = (0, 0);
 
@@ -362,7 +271,7 @@ mod tests {
         });
         let flushed = input.flush();
         assert!(declared.is_err() || flushed.is_err(), "the ill-typed definition is rejected");
-        assert!(write(&input, &fixture.0).is_err());
+        assert!(write_bootstrap(&input, &fixture.0, &[], [0; 32]).is_err());
     }
 
     /// The fixture's image with its kernel ABI fingerprint zeroed (the header's word after the hash name, which every
@@ -508,11 +417,9 @@ mod tests {
     }
     #[test]
     fn loading_restores_canonical_free_variable_nodes() {
-        let f = Fixture::new();
         let mut original = fixture();
         let free = original.t.free_variable(5).unwrap();
-        write(&original, &f.0).unwrap();
-        let mut loaded = load(&f.0, NonZeroUsize::MIN).unwrap();
+        let mut loaded = from_image(encoded(&original), NonZeroUsize::MIN).unwrap();
         assert_eq!(loaded.t.free_names.get(&(5, 0, 0)), Some(free));
         let len = loaded.t.nodes.len();
         assert_eq!(loaded.t.free_variable(5), Some(free));
@@ -521,11 +428,9 @@ mod tests {
 
     #[test]
     fn loading_restores_every_free_variable_pair() {
-        let f = Fixture::new();
         let mut original = fixture();
         let free: Vec<_> = [5, 7, 9].into_iter().map(|v| (v, original.t.free_variable(v).unwrap())).collect();
-        write(&original, &f.0).unwrap();
-        let loaded = load(&f.0, NonZeroUsize::MIN).unwrap();
+        let loaded = from_image(encoded(&original), NonZeroUsize::MIN).unwrap();
         for (v, node) in free {
             assert_eq!(loaded.t.free_names.get(&(v, 0, 0)), Some(node));
         }
@@ -678,10 +583,8 @@ mod tests {
 
     #[test]
     fn flat_roundtrip_preserves_handles_safety_and_lazy_forks() {
-        let f = Fixture::new();
         let original = fixture();
-        write(&original, &f.0).unwrap();
-        let mut loaded = load(&f.0, NonZeroUsize::MIN).unwrap();
+        let mut loaded = from_image(encoded(&original), NonZeroUsize::MIN).unwrap();
         assert_eq!(loaded.t.nodes.base().decoded_pages(),0);
         assert_eq!(original.count, loaded.count);
         for i in 0..original.t.nodes.len() {
@@ -734,50 +637,45 @@ mod tests {
     }
     #[test]
     fn loader_rejects_bad_envelopes_before_records_are_decoded() {
-        let f = Fixture::new();
-        write(&fixture(), &f.0).unwrap();
-        let good = fs::read(path(&f.0)).unwrap();
+        let good = encode(&fixture(), &[], (0, 0), io::Cursor::new(Vec::new())).unwrap().into_inner();
         // Magic, version, hash, ABI, source identity, section id/width/count/offset.
         for offset in [0, 8, 16, 40, 48, 88, 96, 104, 112] {
             let mut damaged = good.clone();
             damaged[offset] ^= 0x80;
-            fs::write(path(&f.0), &damaged).unwrap();
-            assert!(load(&f.0, NonZeroUsize::MIN).is_err(), "offset {offset}");
+            assert!(Image::load(flat::owned(&damaged), (0, 0)).is_err(), "offset {offset}");
         }
-        fs::write(path(&f.0), &good[..good.len() - 1]).unwrap();
-        assert!(load(&f.0, NonZeroUsize::MIN).is_err());
+        assert!(Image::load(flat::owned(&good[..good.len() - 1]), (0, 0)).is_err());
         let mut appended = good;
         appended.push(0);
-        fs::write(path(&f.0), appended).unwrap();
-        assert!(load(&f.0, NonZeroUsize::MIN).is_err());
+        assert!(Image::load(flat::owned(&appended), (0, 0)).is_err());
     }
     #[test]
     fn fresh_export_indices_and_checked_extension_survive_loading() {
-        let f = Fixture::new();
         let text=b"{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Dependency\"}}\n{\"ie\":0,\"sort\":0}\n{\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n";
-        fs::write(&f.0, text).unwrap();
-        create(&f.0).unwrap();
-        let mut input = load(&f.0, NonZeroUsize::MIN).unwrap();
+        let mut original = Input::new(NonZeroUsize::MIN);
+        original.read(&text[..], None).unwrap();
+        let mut input = from_image(encoded(&original), NonZeroUsize::MIN).unwrap();
         let extension=b"{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Extension\"}}\n{\"in\":2,\"str\":{\"pre\":0,\"str\":\"Dependency\"}}\n{\"ie\":0,\"sort\":0}\n{\"ie\":1,\"const\":{\"name\":2,\"us\":[]}}\n{\"def\":{\"name\":1,\"levelParams\":[],\"type\":0,\"value\":1,\"hints\":\"abbrev\",\"safety\":\"safe\",\"all\":[1]}}\n";
         input.read(&extension[..], None).unwrap();
         assert_eq!(input.count, 2);
         assert!(input.env.get(input.env.name_map()["Extension"]).is_ok());
     }
     #[test]
-    fn trusted_definitions_keep_unsafe_and_partial_flags() {
-        let f = Fixture::new();
-        let mut text = String::from(
-            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n{\"ie\":0,\"sort\":0}\n",
-        );
-        for (i, safety) in [(1, "unsafe"), (2, "partial")] {
-            text.push_str(&format!(
-                "{{\"in\":{i},\"str\":{{\"pre\":0,\"str\":\"{safety}\"}}}}\n"
-            ));
-            text.push_str(&format!("{{\"def\":{{\"name\":{i},\"levelParams\":[],\"type\":0,\"value\":0,\"hints\":\"abbrev\",\"safety\":\"{safety}\",\"all\":[{i}]}}}}\n"));
+    fn uninterpreted_definitions_keep_unsafe_and_partial_flags() {
+        use crate::declaration::{Declaration, Safety, Signature};
+        let mut original = Input::new(NonZeroUsize::MIN);
+        let prop = original.t.node(Node::Sort(0));
+        for (label, safety) in [("unsafe", Safety::Unsafe), ("partial", Safety::Partial)] {
+            let name = original.env.name(label);
+            original.declare(Declaration::Definition {
+                signature: Signature { name, params: vec![], ty: prop },
+                value: prop,
+                hints: Hints::Abbrev,
+                safety,
+            }).unwrap();
         }
-        fs::write(&f.0, text).unwrap();
-        create(&f.0).unwrap();
-        let input = load(&f.0, NonZeroUsize::MIN).unwrap();
+        original.flush().unwrap();
+        let input = from_image(encoded(&original), NonZeroUsize::MIN).unwrap();
         let unsafe_decl = input.env.get(input.env.name_map()["unsafe"]).unwrap();
         assert!(unsafe_decl.unsafe_);
         assert!(!unsafe_decl.partial);
@@ -787,11 +685,9 @@ mod tests {
     }
     #[test]
     fn encoding_a_mapped_base_does_not_populate_decoded_pages() {
-        let f = Fixture::new();
-        write(&fixture(), &f.0).unwrap();
-        let original = fs::read(path(&f.0)).unwrap();
-        let loaded = load(&f.0, NonZeroUsize::MIN).unwrap();
-        let reencoded = encode(&loaded, &[], flat::identity(&f.0).unwrap(), io::Cursor::new(Vec::new()))
+        let original = encode(&fixture(), &[], (0, 0), io::Cursor::new(Vec::new())).unwrap().into_inner();
+        let loaded = from_image(Image::load(flat::owned(&original), (0, 0)).unwrap(), NonZeroUsize::MIN).unwrap();
+        let reencoded = encode(&loaded, &[], (0, 0), io::Cursor::new(Vec::new()))
             .unwrap()
             .into_inner();
         assert_eq!(reencoded, original);

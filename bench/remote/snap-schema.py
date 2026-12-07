@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""snap-schema.py files REV | rev REV | published SCRATCH: the elab.bin schema (info.rs's SCHEMA, a fingerprint of the sources
+"""snap-schema.py files REV | rev REV | tree DIR | published SCRATCH: the elab.bin schema (info.rs's SCHEMA, a fingerprint of the sources
 of the snapshot's types) as hex. `files REV` lists the sources SCHEMA reads (paths in the repository); `rev REV`
-computes SCHEMA of revision REV; `published` reads it from the four shared snapshots' elab.bin and simp.bin
-(SCRATCH/snap/{mathlib,comppoly,compstark,aeneas}), printing `mixed` when they differ and `missing` when one
-is missing."""
+computes SCHEMA of revision REV; `tree DIR` computes SCHEMA of working tree DIR; `published` reads it from the shared
+snapshot's elab.bin and simp.bin (SCRATCH/snap/comppoly, which the fixture suite's tests that need a snapshot read),
+printing `mixed` when they differ and `missing` when one is missing."""
 import re, struct, subprocess, sys
 from pathlib import Path
 
@@ -17,10 +17,14 @@ def show(rev, path):
     return subprocess.run(['git', '-C', str(repo), 'show', f'{rev}:{path}'], capture_output=True, check=True).stdout
 
 
-def parts(rev):
+def parts_from(source):
     """(path, rotation) for each source SCHEMA reads, from its definition in info.rs."""
-    line = next(l for l in show(rev, 'elab/src/info.rs').decode().splitlines() if l.startswith('const SCHEMA'))
+    line = next(l for l in source.splitlines() if l.startswith('const SCHEMA'))
     return [(f'elab/src/{p}', int(r or 0)) for p, r in re.findall(r'fnv\(include_bytes!\("([^"]+)"\)\)(?:\.rotate_left\((\d+)\))?', line)]
+
+
+def parts(rev):
+    return parts_from(show(rev, 'elab/src/info.rs').decode())
 
 
 def fnv(b):
@@ -38,19 +42,27 @@ def schema(rev):
     return f'{s:016x}'
 
 
+def tree_schema(root):
+    root = Path(root)
+    s = 0
+    for path, r in parts_from((root / 'elab/src/info.rs').read_text()):
+        h = fnv((root / path).read_bytes())
+        s ^= ((h << r) & MASK) | (h >> (64 - r)) if r else h
+    return f'{s:016x}'
+
+
 def published(scratch):
     seen = set()
-    for p in ('mathlib', 'comppoly', 'compstark', 'aeneas'):
-        for f in ('elab.bin', 'simp.bin'):
-            path = scratch / 'snap' / p / f
-            try:
-                with path.open('rb') as stream:
-                    header = stream.read(16)
-            except FileNotFoundError:
-                return 'missing'
-            if len(header) != 16:
-                return 'missing'
-            seen.add(f'{struct.unpack("<QQ", header)[1]:016x}')
+    for f in ('elab.bin', 'simp.bin'):
+        path = scratch / 'snap/comppoly' / f
+        try:
+            with path.open('rb') as stream:
+                header = stream.read(16)
+        except FileNotFoundError:
+            return 'missing'
+        if len(header) != 16:
+            return 'missing'
+        seen.add(f'{struct.unpack("<QQ", header)[1]:016x}')
     return seen.pop() if len(seen) == 1 else 'mixed'
 
 
@@ -58,5 +70,7 @@ if sys.argv[1] == 'files':
     print('\n'.join(p for p, _ in parts(sys.argv[2])))
 elif sys.argv[1] == 'rev':
     print(schema(sys.argv[2]))
+elif sys.argv[1] == 'tree':
+    print(tree_schema(sys.argv[2]))
 else:
     print(published(Path(sys.argv[2])))

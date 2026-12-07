@@ -65,8 +65,9 @@ fi
 # A commit's compile check builds on the VM (there is no checkout here to check in place) from the repository and the
 # toolchains alone, whatever the VM: role `commit`, which takes no shared data and needs none of the seed's.
 [ -z "${REMOTE_COMMIT:-}" ] || [ "$role" != check ] || role=commit
-# The daily parts' long xlarge builds (lean, mathlib-all) take the VMs of role daily-xl (two of the gate VMs, which the
-# CI's two slots never use all of), so that they hold back neither validation, the mathlib part nor workers' jobs.
+# The daily parts' long xlarge builds (lean, mathlib-all) take the VMs of role daily-xl, kept for them, so that they hold
+# back neither validation, the mathlib part nor workers' jobs, and no CI shard waits out the restore of the disks they
+# leave.
 if [ "$role" = worker-xl ] && [ $# -ge 3 ] && [ "${1##*/}" = deps-part.sh ] && { [ "$3" = lean ] || [ "$3" = mathlib-all ]; }; then
   role=daily-xl
 fi
@@ -74,8 +75,9 @@ fi
 if [ "$role" = worker-xl ] && [ "${1##*/}" = mathlib-check.sh ]; then
   role=closure
 fi
-# The CI's shards (bench/gate/shard-*.sh, gate.sh's) take the gate VMs, each shard a whole one.
-case $role/${1##*/} in worker-xl/shard-*.sh) [ "${1%/*}" = bench/gate ] && role=gate ;; esac
+# The CI's shards (bench/gate/shard-*.sh, gate.sh's) and the reruns of their failing items (bench/gate/rerun.sh) take the
+# gate VMs, each a whole one.
+case $role/${1##*/} in worker-xl/shard-*.sh | worker-xl/rerun.sh) [ "${1%/*}" = bench/gate ] && role=gate ;; esac
 # A submitted job (REMOTE_JOB) runs its commit and snapshot, not the checkout as it is now.
 if [ -n "${REMOTE_JOB:-}" ]; then
   sha=$(cat "$REMOTE_JOB/sha")
@@ -152,8 +154,11 @@ hold_until_idle() {
   exec {LEASE_FD}>&-
   lease_key_release
 }
+# setup_unlock: let go of the VM's setup lock (the shared data's sync), which vm_release and a rerun take again.
+setup_unlock() { [ -z "${setup:-}" ] || { exec {setup}>&-; setup=; }; }
 finish() {
   local status=$?
+  setup_unlock
   # A connection lost while the VM was being prepared (ssh's and rsync's 255) is the VM's failure: it runs again.
   if [ -z "$ran" ] && [ "$status" = 255 ] && [ -n "$held" ] && ! is_host "$held"; then lost preparation; fi
   [ -n "$ran" ] || [ "$status" != 0 ] || status=1
@@ -177,6 +182,7 @@ lost() {
   [ -z "${REMOTE_LOST:-}" ] || { say "the $1 was lost again; giving up"; exit 255; }
   say "the $1 was lost with $vm (Boat's last reboot of it: $(bo info "$vm" | jq -r '.sandbox.lastReboot | "\(.at // "none") \(.reason // "")"')); running everything again, on another slot when the role has one"
   trap - EXIT INT TERM HUP
+  setup_unlock
   vm_failed "$vm" "a remote-run $1 was lost with it"
   # The build or job may still run on the VM: its lease is held until it ends (no lease stops it or trims under it).
   hold_until_idle "$vm"
@@ -185,6 +191,7 @@ lost() {
   REMOTE_LOST=$vm exec "$0" "${args[@]}"
 }
 lease_up "$role" "$key"
+[ -z "${REMOTE_VM:-}" ] || [ -z "${T3CODE_THREAD_ID:-}" ] || vm_thread_note "$REMOTE_VM" "$T3CODE_THREAD_ID"
 held=$LEASED
 job_state syncing
 [ -z "${REMOTE_JOB:-}" ] || echo "$LEASED" > "$REMOTE_JOB/vm"
@@ -302,7 +309,7 @@ if [ "$role" != kernel ] && [ "$role" != commit ]; then
   # This slot's job reads the VM's copy from now on (vm_readers), until vm_release.
   mkdir -p "$R/reading"
   echo "$generation" > "$R/reading/$id.${LEASE_SLOT:-0}"
-  exec {setup}>&-
+  setup_unlock
   say "shared data generation $generation"
 fi
 # A kernel job runs its own Lake builds; its compile check (REMOTE_BUILD=check, land's) builds here too.
@@ -463,7 +470,6 @@ for c in /home/agent/.remote-jobs/slot-*/current/claims; do
 done
 find /home/agent -mount \( -path /home/agent/.elan -o -path /home/agent/.cargo -o -path /home/agent/.rustup \
   -o -path /home/agent/.cache -o -path /home/agent/rk-lake -o -path /home/agent/.local -o -path /home/agent/.remote-jobs \
-  -o -path /home/agent/code/leap-scratch/env-cache \
   -o -path '/home/agent/code/leap-scratch/snap/*/term-index.bin' \
   -o -path /home/agent/validate \
   -o -name target -o -name .lake -o -name .git "${skip[@]}" \) -prune \

@@ -1264,8 +1264,38 @@ fn a_failed_transaction_enters_no_module() {
 fn spelling_context_generations_do_not_wrap() {
     let mut b = base();
     b.input.generations = u64::MAX;
-    b.input.context_reset = true;
-    b.input.context();
+    b.input.refresh_context(true);
+}
+
+#[test]
+fn registering_a_copy_of_a_spelling_refreshes_context() {
+    let mut b = base();
+    let prop = b.input.t.node(Node::Sort(0));
+    let out_param = b.input.env.name("outParam");
+    b.input.declare(Declaration::Axiom {
+        signature: Signature { name: out_param, params: vec![], ty: prop },
+        unsafe_: false,
+    }).unwrap();
+    b.input.flush().unwrap();
+    assert_eq!(crate::synthetic::resolve(&b.input.env, &b.input.context(), "outParam"), Some(out_param));
+    let copy = b.input.env.str_name(out_param, "_leap_copy.#1");
+    module(&mut b.input, 1, &[], |input| {
+        input.insert_decl(crate::env::Decl {
+            name: copy,
+            params: vec![],
+            ty: prop,
+            kind: crate::env::Kind::Axiom,
+            unsafe_: false,
+            partial: false,
+            identity: None,
+        })?;
+        // Before `register_artifact_declaration`, `outParam` still resolves to the base declaration.
+        assert_eq!(crate::synthetic::resolve(&input.env, &input.context(), "outParam"), Some(out_param));
+        input.register_artifact_declaration(copy, out_param);
+        // Once `register` routes `outParam` to `copy`, the spelling context eagerly drops `outParam`.
+        assert_eq!(crate::synthetic::resolve(&input.env, &input.context(), "outParam"), None);
+        Ok(())
+    }).unwrap();
 }
 
 /// Jobs that reach the builtin `Nat` only through their spelling context, built past the installation walk with
@@ -1347,7 +1377,7 @@ fn a_module_artifact_view_without_the_builtins_owner_resolves_none_of_its_spelli
     let prelude = Module { index: 1, name: "Prelude", toolchain: TOOLCHAIN, imports: &[], partial_axioms: &[] };
     input.name_native_module(1, "Prelude").unwrap();
     let cp = input.begin_module_artifact(&prelude).unwrap();
-    input.read_trusted_fragment(include_bytes!("../../tests/reserved/prelude.ndjson")).unwrap();
+    crate::parse::artifact::tests::declare_fragment(&mut input, include_bytes!("../../tests/reserved/prelude.ndjson")).unwrap();
     let section = input.commit_module_artifact(cp, &prelude, Provenance::StockBootstrap).unwrap();
     let imports = [Import { module: 1, hash: section.hash }];
     let owned: Vec<&str> = crate::synthetic::SPELLINGS.iter().copied().filter(|s| input.env.name_map().contains_key(*s)).collect();
@@ -1436,7 +1466,7 @@ fn an_inductive_check_resolves_spellings_in_its_view() {
     let mut and = 0;
     module(&mut input, 2, &[0], |input| {
         and = and_type(input)?;
-        assert_eq!(input.checks.verdict_known().and, Some(and), "a block sees its own provisional row");
+        assert_eq!(input.package_verdicts.0.and, Some(and), "a block sees its own provisional row");
         Ok(())
     })
     .unwrap();
@@ -1458,7 +1488,7 @@ fn an_inductive_check_resolves_spellings_in_its_view() {
         input.flush()?;
         let context = input.context();
         assert_eq!(context.known().and, None);
-        assert_eq!(input.checks.verdict_known(), context.known());
+        assert_eq!(input.package_verdicts.0, context.known());
         Ok(())
     })
     .unwrap();

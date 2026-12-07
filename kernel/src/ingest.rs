@@ -84,6 +84,7 @@ fn pair(v: json::Value<'_>) -> Result<(Index, Index)> {
 
 /// Decode one line. Records other than names, universes and expressions are
 /// returned as [`Record::Other`] for the caller to interpret.
+#[inline(never)]
 pub(crate) fn decode<'a>(doc: &'a mut json::Document, line: &'a str) -> Result<Record<'a>> {
     let v = doc.parse(line)?;
     let key = |k: &str| v.get(k);

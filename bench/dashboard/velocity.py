@@ -94,8 +94,9 @@ def landings(each):
 
 def gates():
     """Each day's (UTC) CI runs (bench/gate/gate.sh's records, ~/code/leap-scratch/remote/gates.jsonl): how many and how
-    many passed, the median and 90th percentile of their wall times from slot to verdict, the median and longest wait
-    for a gate slot, how many runs started warm (no shard's VM resumed; gate VMs stop after 45 idle minutes) and how many cold, and
+    many passed, the median and 90th percentile of their wall times from their batch's start to verdict, the median and
+    longest wait for that start, how many runs started warm (no shard's VM resumed; gate VMs stop after 30 idle minutes)
+    and how many cold, and
     the causes the CI covered (the newest run's)."""
     path = SCRATCH / 'remote/gates.jsonl'
     days = {}

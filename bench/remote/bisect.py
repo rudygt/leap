@@ -6,8 +6,7 @@ after the previous run's revision up to OUT's, landing merges and the branch com
 endpoints are probed first, on the shared data the probes read: an item is bisected when it fails at OUT's revision
 and passes at the previous one; one that fails at both fails through the data (or another input that changed), not a
 commit. Each round runs probe.sh at SPLIT commits per group of items, chosen so that their ancestries split the group's
-candidates evenly, all at once on the workers' VMs, with only the parts the items need (the term corpus, a project's
-verification corpus, a project's file build restricted to the item modules, a paired full-project build for peak PSS,
+candidates evenly, all at once on the workers' VMs, with only the parts the items need (a project's file build restricted to the item modules, a paired full-project build for peak PSS,
 the rc-check part, the fixture suite's item tests); a failure narrows an item's candidates to the probed commit's ancestry and a pass removes that
 ancestry, as git bisect does, until one commit is left: the first one the item fails at (a merge when only the two
 sides together fail). Writes OUT/culprits.txt (each culprit with the branch it landed from, the landing merge it came
@@ -65,7 +64,7 @@ def normal(reason):
 def signatures(items):
     """Each item's failure signature at OUT's revision, or None for a module built on a stand-in (it fails through the
     modules it stands on, whose items have signatures of their own)."""
-    sig, files, gates = {}, {}, {}
+    sig, files = {}, {}
     for item in items:
         kind, rest = item.split(' ', 1)
         if kind in ('built', 'compatible'):
@@ -79,13 +78,6 @@ def signatures(items):
                 # A built module's runtime exceptions its native code swallowed fail it (passes.py).
                 swallowed = r and r.get('runtimeSwallowed') and 'runtime exceptions swallowed'
                 sig[item] = ('files', p, r and r['status'], normal(r and (swallowed or r.get('reason') or r.get('firstDifference'))))
-        elif kind in ('term', 'verification'):
-            p, name = ('term', rest) if kind == 'term' else rest.split(' ', 1)
-            if p not in gates:
-                dirs = [out / 'term'] if kind == 'term' else [out / 'verification' / x / p for x in ('term', 'tac')]
-                gates[p] = {r['name']: r for d in dirs for r in lines_of(d / 'gate.jsonl')}
-            r = gates[p].get(name, {})
-            sig[item] = (kind, p, r.get('stage'), normal(r.get('reason')))
         elif kind == 'selfhost':
             # The part builds the toolchain and runs its sample and core modules at once: one bisection for all.
             sig[item] = ('selfhost',)
@@ -132,9 +124,7 @@ stopped = None
 def item_part(item):
     """The probe.sh part whose results hold item."""
     kind, rest = item.split(' ', 1)
-    if kind == 'verification':
-        return f'verification-{rest.split(" ", 1)[0]}'
-    if kind in ('term', 'rc-check', 'rc-check-interp', 'heap-check', 'interp', 'leap-build', 'selfhost'):
+    if kind in ('rc-check', 'rc-check-interp', 'heap-check', 'interp', 'leap-build', 'selfhost'):
         return kind
     if kind == 'fixture':
         return 'fixtures'
@@ -150,11 +140,7 @@ def spec(group):
     parts, modules, measurements, full, tests = set(), {}, set(), set(), set()
     for item in group:
         kind, rest = item.split(' ', 1)
-        if kind == 'term':
-            parts.add('term')
-        elif kind == 'verification':
-            parts.add(f'verification-{rest.split(" ", 1)[0]}')
-        elif kind in ('rc-check', 'rc-check-interp', 'heap-check', 'interp', 'leap-build'):
+        if kind in ('rc-check', 'rc-check-interp', 'heap-check', 'interp', 'leap-build'):
             parts.add(kind)
         elif kind == 'fixture':
             tests.add(rest)

@@ -1,28 +1,6 @@
 # leap-elab report
 
-leap-elab elaborates the 985 term-mode Mathlib declarations of the [term-elab benchmark](../bench/term-elab.md) and leap-kernel checks every result against Mathlib. This report has the current scoreboard and the design.
-
-## Scoreboard
-
-| | leap-elab | stock Lean |
-| --- | --- | --- |
-| declarations passing the gate | **973** of 985 (98.8%) | 985 |
-| user instructions, all 985 | **10.30 G** | 85.0 G |
-| user instructions, passing declarations | 9.67 G | |
-
-Each declaration is elaborated against what a build of its module sees, with the meta layer on Mathlib (`--module-env`). Instructions are counted in-process (`perf_event_open`, user mode, this thread) around each declaration's preamble and declaration; environment loading, the kernel check and the gate are excluded. A declaration passes the gate when the kernel accepts it and it is compatible with stock's: its universe parameters equal stock's, its type equals stock's exactly, and for non-theorems so does its value, up to a renaming of auxiliary declarations.
-
-The measured binary is a release build without profile guidance, using 8.3 times fewer instructions than stock Lean.
-
-The heavy declarations are uniformly cheaper than stock by about the same factor as the median, so the gap to stock is the engine's constant factor on the same algorithm, not a few pathological cases: instance synthesis is about two thirds of all instructions, most of it in `isDefEq`.
-
-The declarations that do not elaborate:
-
-| count | cause |
-| --- | --- |
-| 3 | Lean code evaluating a declaration the build compiles (`evalConst` of a `_tmp` definition) |
-| 1 | `congr` lemma generation (`FundamentalGroup.mapOfEq`) |
-| 1 | Mathlib's model-with-corners elaborator (`VectorField.mlieBracketWithin_subset`) |
+This report has leap-elab's design.
 
 ## Design
 
@@ -95,30 +73,10 @@ Elaboration does what Lean does, so instructions are saved by doing each step wi
 - `instantiateMVars`, `whnf` and `inferType` of terms with metavariables are memoized in direct-mapped tables stamped with an assignment epoch, which changes whenever an assignment is made or undone; `isDefEq` instantiates the same subterms at every level of a unification problem.
 - Instance search builds a candidate's value, with fresh universe metavariables, only when it tries the candidate; instance telescopes substitute universe parameters and bound variables in one linear pass; returning to a search state undoes and replays only the snapshot levels that differ from the current state.
 - Lean's quick predicates (`isProofQuick`, `isPropQuick`) avoid type inference in proof irrelevance checks.
-- `build.sh` compiles with profile guidance from the declarations 5, 15, 25, … of the corpus; on declarations outside that tenth it saves about a sixth of the instructions.
 - Instance answers are shared across declarations: a problem is keyed by its goal and local instances with free variables and metavariables numbered by first occurrence, the types and values of those variables, the scoped and local instances in scope, the options and the `synthPending` depth, and its answer is reused unless it mentions metavariables or the declaration being elaborated is an instance. On the term-mode Mathlib corpus this is a quarter of all instructions, nearly all of it reuse between declarations of the same module.
 - Instance candidates, the global instances that may unify with a goal, are shared across declarations too: a goal is keyed by its shape, with variables numbered by first occurrence, which metavariables are wildcards, and the configuration, and goals mentioning let-bound free variables are not shared. The filters for the hidden target and for erased and scoped instances apply on every use. Keys name a term that outlives the declaration (from the environment or the persistent segment) by its id, which the hash-consed store makes unique.
 - Instantiating a delayed assignment abstracts only the subterms whose free variables are not all older than the assignment's, by a per-declaration bound on each term's newest free variable; nested `obtain` and `intro` otherwise walk their whole value at every level.
 - Substitution in the term core (instantiating bound variables, universe parameters and metavariables, abstraction, lifting), counted with in-process instructions at its top-level entry points inside the measured declarations: 4.95 G of the term-mode Mathlib corpus's 13.37 G (37%, of which `instantiateMVars` 1.53 G), 1.25 G of CompPoly's tactic part's 3.14 G, 0.96 G of CompStark's 3.36 G, and 0.37 G of Aeneas's 0.86 G. Outside `instantiateMVars` that is about 550 instructions per term made. This is the cost a value-based core has to undercut.
-
-### Gate
-
-`gate/` includes leap-kernel's sources unchanged. It reads all of Mathlib as trusted, then for each declaration checks the elaborated declaration and the auxiliary declarations it made under fresh names, and rejects references to the hidden target or its auxiliaries. It then compares the declaration with stock's under the compatibility contract: the type exactly, and for non-theorems the value exactly, both as Lean's `==` (binder names, binder kinds and metadata aside) up to a renaming of auxiliary declarations, with equal universe parameters. Auxiliary declarations are those whose names are internal (`Name.isInternal`) or carry macro scopes; ours pair with stock's where the compared terms mention them, one to one, and each pair is compared the same way. The command's other constants compare with stock's of their name. Theorem proofs are checked by the kernel only.
-
-## Query log
-
-`leap-elab run … --qlog DIR` records every query the elaborator puts to the core (`isDefEq`, `whnf`, `inferType`, `instantiateMVars` of terms with metavariables, instance synthesis), one binary file per declaration ([qlog.rs](src/qlog.rs)): the terms, local contexts and metavariable context the query depends on, its configuration, its answer and the state changes it made. `leap-elab replay ENV DIR` resets the core to the logged state before each query, runs it, checks the answer and the state changes, and reports instructions per query kind. The core replays its own log of the corpus exactly.
-
-| query | count | instructions | per query |
-| --- | --- | --- | --- |
-| isDefEq | 78,835 | 2.63 G | 33 K |
-| whnf | 99,903 | 0.13 G | 1.3 K |
-| inferType | 110,562 | 0.19 G | 1.7 K |
-| instantiateMVars | 139,201 | 0.34 G | 2.4 K |
-| synthInstance | 24,058 | 16.71 G | 695 K |
-| all | 452,559 | 20.00 G | 44 K |
-
-Replay counts are without profile guidance and with the core's memo tables invalidated between queries.
 
 ## Why the engine is term-based
 

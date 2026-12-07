@@ -66,7 +66,7 @@ pub(crate) fn declare(input: &mut Input, d: Decl, kind: &str) -> Result<()> {
         input.check_quotient_member(quot, kind, display)?;
     }
     crate::builtins::validate(&mut input.t, &input.env, &crate::synthetic::Context::LIVE, &d)?;
-    input.env.insert(d)
+    input.insert_decl(d)
 }
 /// The first constructor of `n`, when `n` is an installed inductive type with one.
 fn first_constructor(input: &Input, n: Name) -> Option<Name> {

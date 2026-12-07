@@ -48,9 +48,12 @@ if [ "$status" != 0 ] && first=$(grep -n -m1 -E '^error(\[[A-Z0-9]+\])?:' "$J/er
 ...
 $tail"
 fi
+# A landing the CI refused carries the CI's verdict (ciVerdict): its failing items, and the commands that run them again
+# on the author's VM with what lands before it.
+verdict=$(sed -n 's/^land: the CI failed (above; its verdict in \(.*\/verdict.txt\)).*/\1/p' "$J/err" | tail -1)
 job_event "$J" "$id" "$(jq -n --arg job "$id" --arg state "$state" --arg before "$before" --arg exit "$status" \
   --arg command "$(tr '\0' ' ' < "$J/argv")" --arg cwd "$cwd" --arg dir "$J" \
-  --arg tail "$tail" --arg kind "$kind" \
+  --arg tail "$tail" --arg kind "$kind" --arg verdict "$([ -z "$verdict" ] || head -c 6000 "$verdict")" \
   --arg landed "$(sed -n 's/^land: \([0-9a-f]*\) is on main$/\1/p' "$J/err" | tail -1)" \
   '{job: $job, kind: $kind, state: $state, exit: ($exit | tonumber), reachedState: $before, command: $command,
-    directory: $cwd, jobDirectory: $dir, landed: $landed, stderrTail: $tail}')"
+    directory: $cwd, jobDirectory: $dir, landed: $landed, stderrTail: $tail} + (if $verdict == "" then {} else {ciVerdict: $verdict} end)')"

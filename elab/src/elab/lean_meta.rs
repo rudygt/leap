@@ -2452,15 +2452,6 @@ pub fn enter_module<C: Core>(e: &Elab<C>, view: &[(crate::name::Name, bool)], or
     }
 }
 
-/// Make the Lean environment of `e`'s module, with its imported realization context, as stock's `finalizeImport`
-/// makes it when it imports the module's dependencies, before any of the module's declarations. An environment
-/// Lean code cannot have is left to the first frame, which reports why.
-pub fn prepare_environment<C: Core>(e: &mut Elab<C>) {
-    let module = e.module;
-    let Some(mut meta) = Meta::enter(e) else { return };
-    let _ = env::environment(&mut meta.rt, module);
-}
-
 /// Read an imported `partial_fixpoint` / `inductive_fixpoint` / `coinductive_fixpoint` clique's
 /// `EqnInfo` directly from `Lean.Elab.PartialFixpoint.eqnInfoExt`.
 pub fn partial_fixpoint_eqn_info<C: Core>(
@@ -4127,37 +4118,6 @@ fn report_profile_of<C: Core>(m: &mut Meta<C>) {
             );
         }
         m.rt.profile = Some(lean_rt::interp::Profile::new(p.every, p.clock));
-    }
-}
-
-pub fn end_declaration<C: Core>() {
-    if let Some(mut m) = Meta::<C>::enter_alone() {
-        report_profile_of(&mut m);
-        m.rt.host.reducibility.clear();
-        if m.rt.host.exts.excluded > 0 {
-            eprintln!("meta layer: {} instructions building environment extension states, excluded from the declaration", m.rt.host.exts.excluded);
-            m.rt.host.exts.excluded = 0;
-        }
-        m.rt.host.hs.end_declaration();
-        m.rt.host.exts.found.clear();
-        m.rt.host.sync.end_declaration();
-        m.rt.host.term_states.clear();
-        m.rt.host.simp_state_caches = None;
-        m.rt.host.macro_stacks.clear();
-        m.rt.host.exts.end_declaration();
-        m.rt.tasks.end_declaration();
-        m.rt.io.end_declaration();
-        let c = std::mem::take(&mut m.rt.host.simp_counts);
-        if c.native.0 > 0 || !c.fallback.is_empty() {
-            let mut f: Vec<_> = c.fallback.into_iter().collect();
-            f.sort_by(|a, b| b.1.1.cmp(&a.1.1));
-            let f: Vec<String> = f.into_iter().map(|(w, (n, i))| format!("{n} {w} ({:.1} M)", i as f64 / 1e6)).collect();
-            eprintln!("meta layer: Simp.mainCore {} native ({:.1} M instructions, mapping {:.1} M; {} callbacks: {:.1} M before, {:.1} M in Lean, {:.1} M after), from IR: {}", c.native.0, c.native.1 as f64 / 1e6, c.mapping as f64 / 1e6, c.callbacks.0, c.callbacks.1 as f64 / 1e6, c.callbacks.2 as f64 / 1e6, c.callbacks.3 as f64 / 1e6, if f.is_empty() { "none".into() } else { f.join(", ") });
-        }
-        let (solver, runs) = m.rt.io.take_child_instructions();
-        if runs > 0 {
-            eprintln!("meta layer: {runs} SAT solver runs, {solver} instructions in the solver (outside the declaration's count)");
-        }
     }
 }
 

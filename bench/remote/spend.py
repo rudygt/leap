@@ -31,7 +31,7 @@ for line in (R / 'pool.tsv').read_text().splitlines():
     f = line.split()
     if f and f[0].startswith('bx_'):
         pool[f[0]] = 'pool ' + ' '.join(f[1:])
-owners = dict(line.split('\t') for line in (R / 'vms.tsv').read_text().splitlines() if line)
+owners = {f[0]: f[1] for f in (line.split('\t') for line in (R / 'vms.tsv').read_text().splitlines()) if len(f) > 1}
 
 
 def role(vm, name):

@@ -135,8 +135,6 @@ pub(crate) struct SavedDecls {
 
 #[derive(Default)]
 pub(crate) struct Environment {
-    /// The number of installations of a declaration a spelling can resolve to (`synthetic::is_spelling`).
-    pub(crate) synthetic_installs: u64,
     decls: Arc<Map<Name, Arc<Decl>>>,
     names: crate::arena::Arena<Arc<str>>,
     name_map: Arc<Map<Arc<str>, Name>>,
@@ -360,7 +358,6 @@ impl Environment {
         let (names, names_lease) = self.names.fork_leased();
         let (name_keys, name_keys_lease) = self.name_keys.fork_leased();
         let snapshot = Self {
-            synthetic_installs: self.synthetic_installs,
             decls,
             names,
             name_map,
@@ -420,7 +417,6 @@ impl Environment {
         }
         assert!(names.freeze() && name_keys.freeze());
         let mut copy = Self {
-            synthetic_installs: self.synthetic_installs,
             decls: Arc::new((*self.decls).clone()),
             names,
             name_map: Arc::new((*self.name_map).clone()),
@@ -663,9 +659,6 @@ impl Environment {
             return Err(crate::error::Error::structured(crate::error::KernelException::AlreadyDeclared { name: d.name }, format!("duplicate declaration {}", self.names[d.name as usize])));
         }
         self.checking_cache = None;
-        if crate::synthetic::is_spelling(self, d.name) {
-            self.synthetic_installs = self.synthetic_installs.checked_add(1).expect("synthetic install counter overflow");
-        }
         self.put(d);
         Ok(())
     }
@@ -717,8 +710,6 @@ impl Environment {
     pub(crate) fn restore_decls(&mut self, saved: SavedDecls) {
         let SavedDecls { map, label } = saved;
         self.checking_cache = None;
-        // The restored map may lack a declaration a spelling resolved to: the spellings resolve anew.
-        self.synthetic_installs = self.synthetic_installs.checked_add(1).expect("synthetic install counter overflow");
         self.decls = map;
         self.decls_ledger.label = label;
         self.decls_ledger.release(label);

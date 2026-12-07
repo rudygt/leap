@@ -381,8 +381,6 @@ function coverageMetrics() {
         small: r.parts.small && [r.parts.small.compatible, r.parts.small.expected] })) },
     { key: 'e2e', name: 'Aeneas closure', names: {}, rows: rows(DATA.e2e, r => Object.fromEntries(Object.entries(r.packages).map(([k, x]) => [k, [x.e2e, x.total]]))) },
     { key: 'tests', name: 'Lean tests', names: {}, rows: rows(DATA.tests, r => Object.fromEntries(Object.entries(r.dirs).map(([k, d]) => [k, d.pass]))) },
-    { key: 'boards', name: 'Declaration boards', names: { term: 'term-elab', ...Object.fromEntries(PS.map(s => [s.key, `verification ${s.name}`])) },
-      rows: rows(DATA.validate, r => ({ term: r.term && r.term.pass, ...Object.fromEntries(PS.map(s => [s.key, r.verification && r.verification[s.key] && r.verification[s.key].pass])) })) },
     { key: 'selfhost', name: 'Self-hosted toolchain', names: { tests: 'Lean test sample', core: 'Core guards' },
       rows: rows(DATA.validate.filter(r => r.selfhost && r.selfhost.report == null),
         r => ({ tests: [r.selfhost.tests.pass, r.selfhost.tests.total], core: [r.selfhost.core.compatible, r.selfhost.core.expected] })) },
@@ -522,7 +520,7 @@ function render() {
   // Coverage: one history of every metric's share, and a chart for each metric with a part below 100%; the metrics at
   // 100% are the strip's.
   const covGrid = document.getElementById('coverage-grid'); covGrid.replaceChildren();
-  c = card(covGrid, 'Coverage over time', 'Each metric\'s share of passing or compatible items: projects\' modules built on own imports and compatible with stock, Lean core\'s declarations and IR, all of Mathlib, Aeneas\'s whole closure end to end, the Lean tests stock passes, the declaration boards\' corpus lines, and the self-hosted toolchain\'s checks.', true);
+  c = card(covGrid, 'Coverage over time', 'Each metric\'s share of passing or compatible items: projects\' modules built on own imports and compatible with stock, Lean core\'s declarations and IR, all of Mathlib, Aeneas\'s whole closure end to end, the Lean tests stock passes, and the self-hosted toolchain\'s checks.', true);
   lineChart(c, COV.flatMap(m => m.history.map(h => ({ t: h.t, label: h.label, values: { [m.key]: 100 * h.v / h.n }, note: { [m.key]: `${fmt(h.v)}/${fmt(h.n)}` } }))),
     COV.map(m => ({ key: m.key, name: m.name, color: m.color })), { min: 0, max: 100, value: covPct, tick: v => v + '%', height: 240 });
   for (const m of COV.filter(m => m.below.length)) {

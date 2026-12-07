@@ -3,8 +3,8 @@
 # its shards at once, each a remote-run on a gate VM of its own (pool role gate), into OUT/NAME with its log in
 # OUT/NAME.log; then the verdict (verdict.py: nothing in the CI's scope fails), OUT/verdict.txt, the exit status 0 when it
 # passes. It runs through the CI's merge queue (bench/gate/queue.sh, the host's main checkout's): waiting candidates are
-# merged together and run as one CI in a gate slot (two), a failing batch halved down to the candidate that fails, so
-# that OUT's verdict may be a batch's (verdict.txt names it).
+# merged together and run as one CI at once, beside any other batch's, and a failing batch refuses all of them, so that
+# OUT's verdict may be a batch's (verdict.txt names it).
 # Each run is a line of $R/gates.jsonl (the dashboard's velocity data): when it was asked for, when it got its slot and
 # when it ended, the revision, the verdict and its number of failures, the shards' VM time and cost, how many shards
 # started cold (on a VM stopped while idle, which a resume of minutes brings back) and the causes the CI covers
@@ -16,7 +16,7 @@
 #   verus         the kernel's Verus gate (shard-verus.sh), when the candidate changes kernel/src/verified_*.rs or
 #                 kernel/verification/: OUT/verus
 set -euo pipefail
-# The queue is the host main checkout's (bench/gate/queue.sh): this CI runs once it holds a gate slot.
+# The queue is the host main checkout's (bench/gate/queue.sh): this CI runs as its batch's (GATE_SLOT, the batch).
 [ -n "${GATE_SLOT:-}" ] || exec bash "$HOME/code/leap/bench/gate/queue.sh" "$(readlink -f "$0")" "$@"
 sha=$(git -C "$HOME/code/leap" rev-parse --verify "$1^{commit}")
 mkdir -p "$2"

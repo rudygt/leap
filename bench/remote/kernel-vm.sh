@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # kernel-vm.sh ID: give VM ID (role `kernel`) what the kernel session's jobs read outside its worktrees: Lake's
 # artifact cache (~/.cache/rk-lake), the Rust toolchain Charon builds with, the Charon and Aeneas binaries
-# (~/code/aeneas-pp) and the kernel gate's inputs (~/code/leap-scratch/kernel-data/arena/_build/tests/{init,mathlib}.ndjson,
+# (~/code/aeneas-pp) and the kernel tests' inputs (~/code/leap-scratch/kernel-data/arena/_build/tests/{init,mathlib}.ndjson,
 # con-leche). Run once, and
 # again when these change.
 set -euo pipefail
@@ -29,7 +29,7 @@ fi
 vm_ssh "$id" ". /home/agent/.remote-env && rustup toolchain install --profile minimal nightly-2026-09-17 --component rustc-dev,llvm-tools,rust-src,miri && mkdir -p /home/agent/code/aeneas-pp/charon /home/agent/code/leap-scratch/kernel-data/arena/_build/tests"
 vm_rsync "$id" -a "$HOME/code/aeneas-pp/bin" "$id:/home/agent/code/aeneas-pp/"
 vm_rsync "$id" -a "$HOME/code/aeneas-pp/charon/bin" "$id:/home/agent/code/aeneas-pp/charon/"
-# The kernel gate's (kernel/tests/gate.sh) regression run reads con-leche's sources from a copy outside the worktrees.
+# The kernel A/B's (bench/kernel-arena/ab.sh) regression oracle reads con-leche's sources from a copy outside the worktrees.
 c=/home/agent/code/con-leche
 vm_ssh "$id" "mkdir -p $(dirname $c)"
 vm_rsync "$id" -aH "$c/" "$id:$c/"

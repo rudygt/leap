@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# export-snapshots.sh stage OUT PROJECT... | exchange STAGE REV: each project's module binaries, elaboration metadata and
-# snapshot regenerated from the same pinned oleans with this checkout: `stage` into OUT/PROJECT inside a remote-run job
+# export-snapshots.sh stage OUT PROJECT... | exchange STAGE REV: each project's module binaries and elaboration
+# metadata, and CompPoly's snapshot (which the fixture suite's tests that need one read), regenerated from the same
+# pinned oleans with this checkout: `stage` into OUT/PROJECT inside a remote-run job
 # (land runs it for comppoly, compstark, aeneas and mathlib before it takes the write lock), `exchange` puts a stage's
 # made with revision REV (a SHA) into the shared data's working copy, under the write lock.
 set -euo pipefail
@@ -37,12 +38,12 @@ if [[ ${1:-} == stage ]]; then
     python3 "$here/export-format.py" meta HEAD > "$dir/meta/export-format"
     cmp "$dir/meta/modules.txt" "$dir/modules/modules.txt"
     cmp "$(modules "$p")/imports.txt" "$dir/modules/imports.txt"
-    "$bin" build-env "$dir/modules" "$dir/meta" "$dir/snap"
+    [[ $p != comppoly ]] || "$bin" build-env "$dir/modules" "$dir/meta" "$dir/snap"
   done
   exit 0
 fi
 
-# exchange STAGE REV: STAGE's exports and snapshots (a stage job's, made with REV) in the shared data's working copy,
+# exchange STAGE REV: STAGE's exports and snapshot (a stage job's, made with REV) in the shared data's working copy,
 # under the write lock; the displaced ones stay in STAGE for rollback. REV's formats are resolved in this script's
 # repository, the shared checkout land runs from, so REV is a SHA.
 [[ ${1:-} == exchange ]] && [[ $# == 3 ]] || { echo "usage: export-snapshots.sh stage OUT PROJECT... | exchange STAGE REV" >&2; exit 2; }
@@ -53,18 +54,19 @@ pairs=()
 for p in "${projects[@]}"; do
   cmp <(printf '%s\n' "${format%%/*}") "$stage/$p/modules/export-format"
   cmp <(printf '%s\n' "${format#*/}") "$stage/$p/meta/export-format"
-  cmp "$stage/$p/modules/export-format" "$stage/$p/snap/export-format"
   cmp "$(modules "$p")/modules.txt" "$stage/$p/modules/modules.txt"
   cmp "$(modules "$p")/imports.txt" "$stage/$p/modules/imports.txt"
-  cmp "$stage/$p/modules/modules.txt" "$stage/$p/snap/modules.txt"
-  cmp "$stage/$p/modules/imports.txt" "$stage/$p/snap/imports.txt"
   live_modules=$(modules "$p")
   # Stock's messages beside Mathlib's module exports (messages.jsonl, which the cold builds' stock reference reads) are
   # not the exporter's: they go along into the exchanged directory.
   [ ! -e "$live_modules/messages.jsonl" ] || [ -e "$stage/$p/modules/messages.jsonl" ] || cp -a "$live_modules/messages.jsonl" "$stage/$p/modules/"
   cmp "$stage/$p/meta/modules.txt" "$stage/$p/modules/modules.txt"
-  pairs+=("$stage/$p/modules" "$live_modules" "$stage/$p/meta" "${live_modules%/*}/meta" "$stage/$p/snap" "$s/snap/$p")
+  pairs+=("$stage/$p/modules" "$live_modules" "$stage/$p/meta" "${live_modules%/*}/meta")
 done
+cmp "$stage/comppoly/modules/export-format" "$stage/comppoly/snap/export-format"
+cmp "$stage/comppoly/modules/modules.txt" "$stage/comppoly/snap/modules.txt"
+cmp "$stage/comppoly/modules/imports.txt" "$stage/comppoly/snap/imports.txt"
+pairs+=("$stage/comppoly/snap" "$s/snap/comppoly")
 python3 - "$schema" "${pairs[@]}" <<'PY'
 import ctypes
 import os

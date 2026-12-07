@@ -98,10 +98,10 @@ pub fn lines(m: &mut Meta, out: &str) {
             aux.push(gsu);
         }
         let _ = (f, v);
-        let aux: Vec<serde_json::Value> = aux.iter().map(|&a| crate::run::name_json(&m.st.names, a)).collect();
+        let aux: Vec<serde_json::Value> = aux.iter().map(|&a| crate::name::name_json(&m.st.names, a)).collect();
         let line = serde_json::json!({
             "module": "dev",
-            "name": crate::run::name_json(&m.st.names, n),
+            "name": crate::name::name_json(&m.st.names, n),
             "kind": "definition",
             "preamble": [],
             "decl": null,
@@ -152,10 +152,10 @@ pub fn lines(m: &mut Meta, out: &str) {
                 aux.push(ed);
             }
         }
-        let aux: Vec<serde_json::Value> = aux.iter().map(|&a| crate::run::name_json(&m.st.names, a)).collect();
+        let aux: Vec<serde_json::Value> = aux.iter().map(|&a| crate::name::name_json(&m.st.names, a)).collect();
         let line = serde_json::json!({
             "module": "dev",
-            "name": crate::run::name_json(&m.st.names, n),
+            "name": crate::name::name_json(&m.st.names, n),
             "kind": "definition",
             "preamble": [],
             "decl": null,
@@ -179,10 +179,10 @@ pub fn lines(m: &mut Meta, out: &str) {
     partials.sort_by_key(|&n| m.st.names.display(n));
     for n in partials {
         let ty = m.env.get(&m.st, n).unwrap().ty;
-        let aux: Vec<serde_json::Value> = deps_under(m, n, &[ty]).iter().map(|&a| crate::run::name_json(&m.st.names, a)).collect();
+        let aux: Vec<serde_json::Value> = deps_under(m, n, &[ty]).iter().map(|&a| crate::name::name_json(&m.st.names, a)).collect();
         let line = serde_json::json!({
             "module": "dev",
-            "name": crate::run::name_json(&m.st.names, n),
+            "name": crate::name::name_json(&m.st.names, n),
             "kind": "definition",
             "preamble": [],
             "decl": null,

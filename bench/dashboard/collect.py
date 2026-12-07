@@ -134,27 +134,6 @@ def kernel_check(out):
     return result
 
 
-def term_board(out):
-    t = text(out / 'term-board.txt')
-    m = re.search(r'^pass ([0-9]+)/([0-9]+)', t, re.M)
-    i = re.search(r'^instructions ([0-9.]+) G .*stock Lean ([0-9.]+) G', t, re.M)
-    r = {}
-    if m:
-        r['pass'] = [int(m.group(1)), int(m.group(2))]
-    if i:
-        r['instructions'], r['stock'] = float(i.group(1)), float(i.group(2))
-    return r
-
-
-def verif_board(out):
-    r = {}
-    for line in text(out / 'verif-board.txt').splitlines():
-        cells = [c.strip() for c in line.strip().strip('|').split('|')]
-        if line.startswith('| ') and len(cells) >= 10 and fraction(cells[1]):
-            r[cells[0]] = {'pass': fraction(cells[1]), 'geomean': number(cells[9])}
-    return r
-
-
 def guards(out, sha):
     """The guard modules' instructions (perf parts, ours over compatible modules on own imports) against stock's
     baseline, and each guard closure's peak memory and 8-core span."""
@@ -238,7 +217,7 @@ def validation(out):
     return {
         'source': 'validate', 'run': out.name, 'time': iso(out / 'passes.txt'), 'revision': sha,
         'commitTime': commit_time(sha), 'incomplete': sorted(parts - complete) if parts and complete else [],
-        'files': files, 'kernel': kernel_check(out), 'term': term_board(out), 'verification': verif_board(out), 'guards': guards(out, sha),
+        'files': files, 'kernel': kernel_check(out), 'guards': guards(out, sha),
         'selfhost': selfhost(out),
     }
 

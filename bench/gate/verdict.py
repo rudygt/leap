@@ -6,7 +6,11 @@ of each Mathlib shard and project (OUT/NAME/build, OUT/NAME/comparison: the cold
 comparison's with stock) built, compatible and with stock's messages; every test of the Lean test suite stock passes (OUT/tests) passing;
 every case of stock .olean reuse (OUT/stock-olean, with the core-tests shard) passing; a language-server session surviving an edit (OUT/lsp, the same shard's). A shard whose results are missing or cover less than its plan fails the gate too. The only exceptions are the recorded
 deviations: bench/lean-tests/deviations.tsv for the Lean tests, bench/file-build/ir-deviations.tsv for Lean core's IR, and
-bench/leap-build/message-deviations.tsv for the projects' messages (applied by compare-messages.py, whose rows this reads)."""
+bench/leap-build/message-deviations.tsv for the projects' messages (applied by compare-messages.py, whose rows this reads).
+A failing verdict ends with the commands that run exactly its failing items again in a built checkout (rerun.sh).
+verdict.py --rerun OUT PART [ITEM...]: the same judgement of rerun.sh's results in OUT, for PART alone; exit status 0
+when they pass."""
+import shlex
 import json, sys
 from pathlib import Path
 
@@ -23,11 +27,11 @@ def first_line(text):
     return (text or '').strip().splitlines()[0][:240] if (text or '').strip() else ''
 
 
-def core(out, failures):
+def core(out, failures, parts=('core', 'lean')):
     """Lean core: each part's statuses (shard-core-tests.sh's OUT/core/PART/status.jsonl) against its plan; an IR
     difference of a recorded IR deviation (bench/file-build/ir-deviations.tsv) is not a failure."""
     ir_deviations = dict(line.split('\t', 1) for line in (REPO / 'bench/file-build/ir-deviations.tsv').read_text().splitlines())
-    for part in ('core', 'lean'):
+    for part in parts:
         d = out / 'core' / part
         status = rows(d / 'status.jsonl')
         summary = json.loads((d / 'summary.json').read_text()) if (d / 'summary.json').is_file() else {}
@@ -222,7 +226,47 @@ def milestone(out, name, failures):
         failures.append((name, label, f'{text} against {previous[0].name}'))
 
 
+# The parts rerun.sh runs again item by item, and the items of a failure that name none of them (a whole part's).
+ITEMIZED = ('core', 'tests', 'ignored')
+WHOLE = {'', 'core', 'lean', 'session'}
+
+
+def reruns(failures):
+    """The commands that run the failures' items again (rerun.sh PART [ITEM...]), a part's items, or the whole
+    part when a failure of it names no item (a shard that did not complete); none for the gate's own failures."""
+    parts = {}
+    for part, item, _ in failures:
+        if part == 'gate':
+            continue
+        whole = item in WHOLE or item.startswith('shard ') or ' ' in item or not (part in ITEMIZED or part.startswith('mathlib'))
+        parts.setdefault(part, set())
+        parts[part] = None if whole or parts[part] is None else parts[part] | {item}
+    return [' '.join(['bench/gate/rerun.sh', part] + [shlex.quote(i) for i in sorted(items or [])])
+            for part, items in parts.items()]
+
+
+def rerun(out, part, items):
+    """rerun.sh's results for PART (its ITEMs, or the whole part) judged as the gate judges them."""
+    failures = []
+    if part.startswith('mathlib'):
+        cold(out, part, failures)
+    elif part == 'core':
+        core(out, failures, [p for p in ('core', 'lean') if (out / 'core' / p).is_dir()])
+    elif part == 'core-tests':
+        core(out, failures)
+        for check in (tests, stock_olean, checkpoints, lsp):
+            check(out, failures)
+    else:
+        {'tests': tests, 'ignored': ignored, 'stock-olean': stock_olean, 'checkpoints': checkpoints, 'lsp': lsp,
+         'verus': verus}[part](out, failures)
+    print('\n'.join([f"rerun {'PASSES' if not failures else 'FAILS'}: {part} {' '.join(items)}"] +
+                     [f'  {p} {i}: {f}' for p, i, f in failures]))
+    sys.exit(0 if not failures else 1)
+
+
 def main():
+    if sys.argv[1] == '--rerun':
+        rerun(Path(sys.argv[2]), sys.argv[3], sys.argv[4:])
     out = Path(sys.argv[1])
     failures = []
     # The shards the run started (gate.sh's or nightly.sh's OUT/shards.txt: name, exit status, seconds, cold or warm), each judged
@@ -265,6 +309,10 @@ def main():
     lines = [f"gate {'PASSES' if not failures else 'FAILS'} at {verdict['revision'][:12]}: {len(failures)} failures"]
     lines += [f'  {p} {i}: {f}' for p, i, f in failures]
     lines += [f'measurement {name} exited {status} (see {name}.log); not part of the verdict' for name, status in measured]
+    commands = reruns(failures)
+    if commands:
+        lines += ['To run the failing items again in a built checkout (on a gate VM: REMOTE_TYPE=xlarge remote-run COMMAND):']
+        lines += [f'  {c}' for c in commands]
     (out / 'verdict.txt').write_text('\n'.join(lines) + '\n')
     print('\n'.join(lines[:60]))
     sys.exit(0 if not failures else 1)
