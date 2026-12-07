@@ -5172,7 +5172,7 @@ mod tests {
         let untracked = ["u", "_nested", "User.Module.Thm", "Mathlib.Algebra.Order.LongName"];
 
         // Build one valid NDJSON export containing all 50 protected names and untracked names.
-        let mut ndjson = String::from("{\"meta\":{\"formatVersion\":\"0.1.0\"}}\n");
+        let mut ndjson = String::from("{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n");
         let mut ids: FxHashMap<String, usize> = FxHashMap::default();
         let mut next_id = 1usize;
         let mut emit_name = |full: &str| {
@@ -5252,7 +5252,7 @@ mod tests {
     fn monotonic_deps_ok_and_ns_order_fast_behave_soundly() {
         // 1. Undeclared Const is rejected even in one-shot monotonic mode.
         let undeclared_const = "\
-{\"meta\":{\"formatVersion\":\"0.1.0\"}}
+{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}
 {\"in\":1,\"str\":{\"pre\":0,\"str\":\"Missing\"}}
 {\"in\":2,\"str\":{\"pre\":0,\"str\":\"Bad\"}}
 {\"const\":{\"name\":1,\"us\":[]},\"ie\":0}
@@ -5263,7 +5263,7 @@ mod tests {
 
         // 2. Forward-referenced Const (node built before declaration, used after) is accepted via fallback.
         let forward_const = "\
-{\"meta\":{\"formatVersion\":\"0.1.0\"}}
+{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}
 {\"in\":1,\"str\":{\"pre\":0,\"str\":\"A\"}}
 {\"in\":2,\"str\":{\"pre\":0,\"str\":\"B\"}}
 {\"ie\":0,\"sort\":0}
@@ -5277,7 +5277,7 @@ mod tests {
 
         // 3. Proj on undeclared typeName is rejected even when struct expr has deps_ok = true.
         let undeclared_proj = "\
-{\"meta\":{\"formatVersion\":\"0.1.0\"}}
+{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}
 {\"in\":1,\"str\":{\"pre\":0,\"str\":\"NoStruct\"}}
 {\"in\":2,\"str\":{\"pre\":0,\"str\":\"Bad\"}}
 {\"ie\":0,\"sort\":0}
@@ -5289,7 +5289,7 @@ mod tests {
 
         // 4. Nat literal without Nat support is rejected (deps_ok stays false for literals).
         let missing_nat = "\
-{\"meta\":{\"formatVersion\":\"0.1.0\"}}
+{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}
 {\"in\":1,\"str\":{\"pre\":0,\"str\":\"Bad\"}}
 {\"ie\":0,\"natVal\":\"7\"}
 {\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"type\":0}}
