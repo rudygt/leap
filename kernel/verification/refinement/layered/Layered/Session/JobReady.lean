@@ -55,8 +55,9 @@ generation context that resolves each fixed spelling as the job's context does a
 and value name rows of the cut (`dependencies`, through `tree`), its context's spellings do (`spell`), the cut's rows
 are closed under mention, and each row of the cut is the input's row at its name. The input's world also holds the
 rows of later queue records, but `rowAt` cannot read one of them as a prefix row: a slot denoting a prefix row's name
-is that row's slot (`denotes_inj`), and the names of the whole cut are distinct (`CutWF`). The theorem says something
-once a `g` meeting `hg` and `hknown` is built from the job's context. -/
+is that row's slot (`denotes_inj`), and the names of the whole cut are distinct (`CutWF`). `hg` asks for a kernel
+spelling text at every fixed spelling, which the native group spellings do not have, so no `g` meets it as stated:
+the generation context of a job at the native group spellings is open. -/
 theorem JobOf.ready {H : HistoryCut} {Q : List SubmittedRecord} {inp : parse.Input} {rows : U32 → Option env.Decl}
     {s : JobSlot} (hcr : CutReach H Q inp) (hcat : PhysicalCatalogueEq inp (cutInstalledEntries (H.appendSubmitted Q)))
     (hkeys : NameKeysOK inp.env) (hj : JobOf H Q inp rows s) {g : GenContextC}
