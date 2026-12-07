@@ -55,8 +55,8 @@ theorem flush_map_err {r : core.result.Result Unit (error_ast.Error error.Diagno
     obtain ⟨⟨_, _⟩, _, h⟩ := bind_eq_ok h
     cases Result.ok_injective h
 
-/-- A successful flush of an unpoisoned input with no batch in flight settles its journal entry. -/
-theorem InputReach.flushIdle (arc : ArcGetMutLaw)
+/-- A successful flush of an unpoisoned input settles its journal entry. -/
+theorem InputReach.flushOk (arc : ArcGetMutLaw)
     (pool : ∀ {T F : Type} (inst : core.ops.function.FnOnce F Unit (T × Bool)) (f : F)
       (h : parse.checkers.Handle T) (r : T), parse.checkers.run inst f = Result.ok (.Ok h) →
       h.wait = Result.ok (.Ok r) → ∃ b, inst.call_once f () = Result.ok (r, b))
@@ -64,7 +64,7 @@ theorem InputReach.flushIdle (arc : ArcGetMutLaw)
       (a : A), parse.catch_worker inst s o f = Result.ok (.Ok a, o') → inst.call_once f (s, o) = Result.ok (a, o'))
     {fullInd : Bool} {p : RustPrefix} {owners : List Nat} {ij : InputJournal} {inp out : parse.Input}
     {d : ReachData} (h : InputReach fullInd p ij inp d) (hc : InputCoupled p owners ij inp)
-    (hok : inp.transaction_failed = false) (hnb : d.batch = none) (run : inp.flush = Result.ok (.Ok (), out))
+    (hok : inp.transaction_failed = false) (run : inp.flush = Result.ok (.Ok (), out))
     (cached : CachedContextOK out) :
     InputReach fullInd p
       { iid := ij.iid, H := ij.H.appendSubmitted ij.Q, Q := [], frames := ij.frames,
@@ -79,7 +79,7 @@ theorem InputReach.flushIdle (arc : ArcGetMutLaw)
   obtain ⟨-, hbase⟩ := flush_verdict_fields mapErr run
   obtain ⟨-, hdeps, -⟩ := flush_literal_fields mapErr run
   obtain ⟨hundo, hdefer, -, -, -, -, -⟩ := flush_kept_fields mapErr run
-  obtain ⟨hpool, -⟩ := h.flushWorkers pool catchWorker arc.base hc hok hnb run
+  obtain ⟨hpool, -⟩ := h.flushWorkers pool catchWorker arc.base hc hok run
   have core' : InputCore out d.rows d.frames.length :=
     InputCore.flush arc (fun x t => Leap.Host.mapErrDiag_ok x t) (fun e t => Leap.Host.mapErrDiag_err e t) h.core run
   have valsN := arenaVals_of_cells h.core.store.terms.nodesWF F.store.terms.nodesWF F.nodes
@@ -141,48 +141,5 @@ theorem InputReach.flushIdle (arc : ArcGetMutLaw)
           checks := ⟨by rw [F.checks]; exact hr.checks.1, by rw [F.checks]; exact holder hr.checks.2⟩
           baseHolder := by rw [hbase]; exact holder hr.baseHolder }
       failed := fun hf => by rw [htf'] at hf; cases hf }
-
-/-- A store eligible before a step that keeps the cells, the declarations, the context and the queued jobs, and leaves
-no batch in flight, is eligible after it: each of its readers afterwards read it before, over the same cells. -/
-theorem _root_.Layered.Check.FlushOwnerFrame.pool_entry_keep {a b : parse.Input} {rows : U32 → Option env.Decl}
-    {s : nbe.Store} {ownerCtx : synthetic.Context} (frame : FlushOwnerFrame a b rows ownerCtx)
-    (levelsWF : Leap.Refinement.Levels.LevelArenaWF a.t.u.levels) (reset : b.context_reset = a.context_reset) (jobs : b.jobs = a.jobs)
-    (batch : b.pending_batch = none) (entry : StorePoolEntryOK a rows s) : StorePoolEntryOK b rows s := by
-  have holder := entry.holder.grow (arenaExtends_of_cells frame.nodes) (arenaExtends_of_cells frame.levels)
-    (IndexExtends.of_extends (arenaExtends_of_cells frame.keys)) (IndexExtends.of_extends (arenaExtends_of_cells frame.names))
-    (show RowsKept a.env b.env from fun _ d hd => ⟨d, by rw [frame.decls]; exact hd, RowKept.refl d⟩)
-  rcases entry with ⟨gen, _, vals⟩ | ⟨tag, gen, dead, bound, _, named, readers⟩
-  · exact .inl ⟨gen, holder, vals⟩
-  refine .inr ⟨tag, gen, dead, frame.generations ▸ bound, holder, ?_, ?_⟩
-  · intro n hit
-    obtain ⟨d, row⟩ := holder.has_decl hit
-    exact frame.envOK.rowsNamed n d (Result.ok_injective ((frame.envOK.table.map n).symm.trans row))
-  -- A reader of the input's own environment before reads the same context afterwards.
-  have move : ∀ ctx, PoolEligible a a.env ctx → tag.generation = ctx.generation →
-      tag = ctx ∧ ∃ (jobRows : U32 → Option env.Decl) (G : Ghost),
-        (b.env = b.env → jobRows = rows) ∧ KnownOK b.env ctx ctx.known ∧ EnvOK b.t b.env ctx jobRows ∧
-        StoreInv (staticWorld b.t b.env ctx ctx.known) G s b.env ∧ (∀ lid, G.locals s.context.val lid = none) := by
-    intro ctx eligible same
-    obtain ⟨tagEq, jr, G, rowEq, known, env, inv, empty⟩ := readers _ _ eligible same
-    have rowsEq := rowEq rfl
-    subst jr
-    have dead' : ctx.live = false := tagEq ▸ dead
-    have env' : EnvOK b.t b.env ctx rows := frame.reader env levelsWF
-    have sameWorld := staticWorld_congr_env_cells (kn := ctx.known) dead' env env'
-      frame.nodes frame.levels frame.names frame.keys
-    refine ⟨tagEq, rows, G, fun _ => rfl, ?_, env', ?_, empty⟩
-    · intro slot text member
-      rw [resolve_dead a.env b.env ctx text dead']
-      exact known slot text member
-    · rw [sameWorld]
-      exact storeInv_of_rows_extend inv env env' (fun _ _ h => h)
-  intro reader ctx eligible same
-  cases eligible with
-  | captured live =>
-    have := move _ (.captured (reset ▸ live)) (same.trans (congrArg synthetic.Context.generation frame.context))
-    rw [frame.context]
-    exact this
-  | queued member => exact move _ (.queued (jobs ▸ member)) same
-  | batch installed _ => rw [batch] at installed; cases installed
 
 end Layered.Session

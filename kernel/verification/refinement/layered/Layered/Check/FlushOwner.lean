@@ -89,7 +89,60 @@ theorem FlushOwnerFrame.pool_entry {a b : parse.Input} {rows s ownerCtx} (frame 
       · rw [sameWorld]
         exact storeInv_of_rows_extend inv env env' (fun _ _ h => h)
 
-private theorem finish_owner_frame
+/-- A store eligible before a step that keeps the cells, the declarations, the context and the queued jobs, and leaves
+no batch in flight, is eligible after it: each of its readers afterwards read it before, over the same cells. -/
+theorem FlushOwnerFrame.pool_entry_keep {a b : parse.Input} {rows : U32 → Option env.Decl}
+    {s : nbe.Store} {ownerCtx : synthetic.Context} (frame : FlushOwnerFrame a b rows ownerCtx)
+    (levelsWF : LevelArenaWF a.t.u.levels) (reset : b.context_reset = a.context_reset) (jobs : b.jobs = a.jobs)
+    (batch : b.pending_batch = none) (entry : StorePoolEntryOK a rows s) : StorePoolEntryOK b rows s := by
+  have holder := entry.holder.grow (arenaExtends_of_cells frame.nodes) (arenaExtends_of_cells frame.levels)
+    (IndexExtends.of_extends (arenaExtends_of_cells frame.keys)) (IndexExtends.of_extends (arenaExtends_of_cells frame.names))
+    (show RowsKept a.env b.env from fun _ d hd => ⟨d, by rw [frame.decls]; exact hd, RowKept.refl d⟩)
+  rcases entry with ⟨gen, _, vals⟩ | ⟨tag, gen, dead, bound, _, named, readers⟩
+  · exact .inl ⟨gen, holder, vals⟩
+  refine .inr ⟨tag, gen, dead, frame.generations ▸ bound, holder, ?_, ?_⟩
+  · intro n hit
+    obtain ⟨d, row⟩ := holder.has_decl hit
+    exact frame.envOK.rowsNamed n d (Result.ok_injective ((frame.envOK.table.map n).symm.trans row))
+  -- A reader of the input's own environment before reads the same context afterwards.
+  have move : ∀ ctx, PoolEligible a a.env ctx → tag.generation = ctx.generation →
+      tag = ctx ∧ ∃ (jobRows : U32 → Option env.Decl) (G : Ghost),
+        (b.env = b.env → jobRows = rows) ∧ KnownOK b.env ctx ctx.known ∧ EnvOK b.t b.env ctx jobRows ∧
+        StoreInv (staticWorld b.t b.env ctx ctx.known) G s b.env ∧ (∀ lid, G.locals s.context.val lid = none) := by
+    intro ctx eligible same
+    obtain ⟨tagEq, jr, G, rowEq, known, env, inv, empty⟩ := readers _ _ eligible same
+    have rowsEq := rowEq rfl
+    subst jr
+    have dead' : ctx.live = false := tagEq ▸ dead
+    have env' : EnvOK b.t b.env ctx rows := frame.reader env levelsWF
+    have sameWorld := staticWorld_congr_env_cells (kn := ctx.known) dead' env env'
+      frame.nodes frame.levels frame.names frame.keys
+    refine ⟨tagEq, rows, G, fun _ => rfl, ?_, env', ?_, empty⟩
+    · intro slot text member
+      rw [resolve_dead a.env b.env ctx text dead']
+      exact known slot text member
+    · rw [sameWorld]
+      exact storeInv_of_rows_extend inv env env' (fun _ _ h => h)
+  intro reader ctx eligible same
+  cases eligible with
+  | captured live =>
+    have := move _ (.captured (reset ▸ live)) (same.trans (congrArg synthetic.Context.generation frame.context))
+    rw [frame.context]
+    exact this
+  | queued member => exact move _ (.queued (jobs ▸ member)) same
+  | batch installed _ => rw [batch] at installed; cases installed
+
+/-- Two frames from one input give the frame between their ends. -/
+theorem FlushOwnerFrame.cancel {a b c rows ownerCtx}
+    (h : FlushOwnerFrame a b rows ownerCtx) (j : FlushOwnerFrame a c rows ownerCtx) : FlushOwnerFrame c b rows ownerCtx :=
+  ⟨h.views.trans j.views.symm, h.transaction.trans j.transaction.symm, h.context.trans j.context.symm,
+    h.generations.trans j.generations.symm, h.checks.trans j.checks.symm, h.store, h.levelsWF, h.inst,
+    fun k => (h.nodes k).trans (j.nodes k).symm, fun k => (h.metaCells k).trans (j.metaCells k).symm,
+    fun k => (h.levels k).trans (j.levels k).symm, h.decls.trans j.decls.symm, h.nameMap.trans j.nameMap.symm,
+    h.nameIntern.trans j.nameIntern.symm, h.cache.trans j.cache.symm, fun k => (h.names k).trans (j.names k).symm,
+    fun k => (h.keys k).trans (j.keys k).symm, h.tables, h.envOK⟩
+
+theorem finish_owner_frame
     (hMapErrOk : ∀ r t t',
       core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure r t =
         Result.ok (.Ok (), t') → r = .Ok () ∧ t' = t)

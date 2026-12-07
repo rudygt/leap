@@ -272,7 +272,141 @@ theorem finish_settles
 
 set_option maxHeartbeats 1500000 in
 -- Elaborating the dependent submit and settle frame tuples needs the larger heartbeat budget.
-/-- A successful flush drains the original jobs with certificates at the final owner and preserves every returned store's invariant. -/
+/-- A successful flush drains the original jobs with certificates at the final owner and preserves every returned store's invariant, also when a batch is in flight whose workers return stores eligible at the input: its settle adds them to the pool. -/
+theorem flush_workers_settling
+    (pool : ∀ {T F : Type} (inst : core.ops.function.FnOnce F Unit (T × Bool)) (f : F)
+      (h : parse.checkers.Handle T) (r : T), parse.checkers.run inst f = Result.ok (.Ok h) →
+      h.wait = Result.ok (.Ok r) → ∃ b, inst.call_once f () = Result.ok (r, b))
+    (catchWorker : ∀ {S O A F : Type} (inst : core.ops.function.FnOnce F (S × O) (A × O)) (s : S) (o o' : O) (f : F) (a : A),
+      parse.catch_worker inst s o f = Result.ok (.Ok a, o') → inst.call_once f (s, o) = Result.ok (a, o'))
+    (arc : ArcBaseGetMutLaw)
+    {a b : parse.Input} {rows ownerCtx} (hs : StoreOK a.t.u.levels a.t.scope) (hl : LevelArenaWF a.t.u.levels) (hi : InstOK a.t)
+    (tables : FlushNameTablesOK a.env) (env : EnvOK a.t a.env ownerCtx rows) (returned : ∀ pb, a.pending_batch = some pb → ∀ d ∈ a.pending.val, ∀ s lr pan cov,
+      d.handle.wait = Result.ok (.Ok (.Ok (), s, lr, pan, cov)) → StorePoolEntryOK a rows s ∧
+        ∀ r ∈ cov.val, ∀ p : Nat, r.1.val ≤ p → p < r.2.val →
+          ∃ idx job, pb.order.val[p]? = some idx ∧ pb.jobs.val[idx.val]? = some job)
+    (entries : ∀ s ∈ a.stores.val, StorePoolEntryOK a rows s)
+    (base : HolderOK a.t a.env a.base_verdicts.1 a.base_verdicts.2) (closed : DeclsClosed a.t a.env)
+    (jobFacts : ∀ j ∈ a.jobs.val, EnvOK a.t a.env j.context rows ∧ KnownResolutions a.env j.context j.context.known ∧
+      j.decl.unsafe_ = false ∧ j.context.live = false ∧ j.context.generation.val ≤ a.generations.val ∧
+      (j.context.generation = a.context.generation → j.context = a.context) ∧
+      (∀ n, (staticWorld a.t a.env j.context j.context.known).authorized n → NatReservedOK (staticWorld a.t a.env j.context j.context.known)) ∧
+      TermClosed a.t j.decl.ty ∧ ∀ v ∈ j.value.toList, TermClosed a.t v)
+    (unique : ∀ j ∈ a.jobs.val, ∀ k ∈ a.jobs.val, j.context.generation = k.context.generation → j.context = k.context)
+    (run : a.flush = Result.ok (.Ok (), b)) :
+    (∀ s ∈ b.stores.val, StorePoolEntryOK b rows s) ∧
+      ∀ job ∈ a.jobs.val, DeclDerivesCert (staticWorld b.t b.env job.context job.context.known) job.decl job.value job.theorem := by
+  have mapErr := fun r t out h => @settle_map_err r t out h
+  obtain ⟨_, _, emptyJobs, _, noBatch, frameAB⟩ := flush_owner_frame pool arc mapErr hs hl hi tables env run
+  have resetB := (flush_verdict_fields mapErr run).1
+  obtain ⟨_, _, _, _, _, _, _, _, a1, second, before, mid, after⟩ := flush_ok (fun _ _ _ h => (mapErr _ _ _ h).1) run
+  -- The first settle: the returned stores join the pool, which stays valid at the settled input.
+  have f1 := finish_owner_frame mapErr hs hl hi tables env before
+  have fields := finish_success_fields mapErr before
+  have reset1 : a1.context_reset = a.context_reset := by rw [fields]
+  have jobs1 : a1.jobs = a.jobs := by rw [fields]
+  have bv1 : a1.base_verdicts = a.base_verdicts := by rw [fields]
+  have batch1 : a1.pending_batch = none := (finish_framing mapErr hs hl hi tables env before).2.1
+  have frame : FlushOwnerFrame a1 b rows ownerCtx := frameAB.cancel f1
+  have reset : b.context_reset = a1.context_reset := resetB.trans reset1.symm
+  have hl1 := f1.levelsWF
+  have entries1 : ∀ s ∈ a1.stores.val, StorePoolEntryOK a1 rows s := by
+    intro s mem
+    refine f1.pool_entry_keep hl reset1 jobs1 batch1 ?_
+    cases hpb : a.pending_batch with
+    | none =>
+      obtain ⟨-, rfl⟩ := finish_without_batch_eq mapErr hpb before
+      exact entries s mem
+    | some pb =>
+      obtain ⟨stores, -⟩ := finish_settles mapErr (P := StorePoolEntryOK a rows) (Cert := fun _ => True)
+        hs hl hi tables env hpb (fun d hd s lr pan cov w => by
+          obtain ⟨entry, cover⟩ := returned pb hpb d hd s lr pan cov w
+          refine ⟨entry, fun r hr p lo up => ?_⟩
+          obtain ⟨idx, job, o, j⟩ := cover r hr p lo up
+          exact ⟨idx, job, o, j, trivial⟩) before
+      exact (stores s mem).elim (entries s) id
+  have rk1 : RowsKept a.env a1.env := fun _ d hd => ⟨d, by rw [f1.decls]; exact hd, RowKept.refl d⟩
+  have base1 : HolderOK a1.t a1.env a1.base_verdicts.1 a1.base_verdicts.2 := by
+    rw [bv1]
+    exact base.grow (arenaExtends_of_cells f1.nodes) (arenaExtends_of_cells f1.levels)
+      (IndexExtends.of_extends (arenaExtends_of_cells f1.keys)) (IndexExtends.of_extends (arenaExtends_of_cells f1.names)) rk1
+  have closed1 : DeclsClosed a1.t a1.env := closed.snapshot f1.nodes f1.decls f1.nameMap f1.keys
+  have cellsN : arenaCell a1.t.scope.nodes = arenaCell a.t.scope.nodes := funext f1.nodes
+  have jobFacts1 : ∀ j ∈ a1.jobs.val, EnvOK a1.t a1.env j.context rows ∧ KnownResolutions a1.env j.context j.context.known ∧
+      j.decl.unsafe_ = false ∧ j.context.live = false ∧ j.context.generation.val ≤ a1.generations.val ∧
+      (j.context.generation = a1.context.generation → j.context = a1.context) ∧
+      (∀ n, (staticWorld a1.t a1.env j.context j.context.known).authorized n → NatReservedOK (staticWorld a1.t a1.env j.context j.context.known)) ∧
+      TermClosed a1.t j.decl.ty ∧ ∀ v ∈ j.value.toList, TermClosed a1.t v := by
+    intro j mem
+    rw [jobs1] at mem
+    obtain ⟨ej, known, safe, dead, bound, agrees, reserved, ty, vals⟩ := jobFacts j mem
+    have ej1 := f1.reader ej hl
+    have world := staticWorld_congr_env_cells (kn := j.context.known) dead ej ej1 f1.nodes f1.levels f1.names f1.keys
+    refine ⟨ej1, fun i text o ht ho => (resolve_dead a.env a1.env j.context text dead).trans (known i text o ht ho), safe,
+      dead, f1.generations ▸ bound, fun eq => ?_, ?_, ?_, fun v hv => ?_⟩
+    · rw [f1.context] at eq ⊢
+      exact agrees eq
+    · rw [world]
+      exact reserved
+    · unfold TermClosed
+      rw [cellsN]
+      exact ty
+    · unfold TermClosed
+      rw [cellsN]
+      exact vals v hv
+  have unique1 : ∀ j ∈ a1.jobs.val, ∀ k ∈ a1.jobs.val, j.context.generation = k.context.generation → j.context = k.context := by
+    rw [jobs1]
+    exact unique
+  rcases mid with ⟨empty, rfl⟩ | ⟨_, budget, _, submit⟩
+  · have endEq := (finish_without_batch_eq mapErr batch1 after).2
+    subst b
+    exact ⟨entries1, fun job member => by rw [← jobs1, empty] at member; cases member⟩
+  obtain ⟨pb, _, installed, _, sameJobs, pbD, _, pbN, pbK, pbEnv, _, _, _, _, bN, bK, secondTables,
+    secondEnv, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, secondStore, secondLevels, secondInst,
+    snC, _, slC, remaining, _⟩ := submit_jobs_ok (inp := {a1 with transaction_failed := true})
+      (inp' := {second with transaction_failed := true}) pool arc (StorePoolEntryOK a1 rows)
+      (fun _ _ clone seed => .inl (seed_pool_with_holder base1 clone seed)) entries1 f1.store hl1 f1.inst f1.tables submit
+  obtain ⟨pb', installed', -, results⟩ := submit_jobs_results pool catchWorker arc
+    (a := {a1 with transaction_failed := true}) (b := {second with transaction_failed := true}) f1.store hl1 f1.inst f1.tables
+    (fun s mem => (entries1 s mem).reframe rfl rfl rfl rfl id rfl rfl) base1 closed1 jobFacts1 unique1 submit
+  cases Option.some.inj (installed'.symm.trans installed)
+  have kept (s) (entry : StorePoolEntryOK a1 rows s) := frame.pool_entry hl1 reset emptyJobs noBatch entry
+  have toFinal {s : nbe.Store} (ret : StorePoolEntryOK {a1 with transaction_failed := true} rows s ∨
+      ∃ job ∈ pb.jobs.val, s.generation = some job.context.generation ∧ s.verdict_known = job.context.known ∧
+        HolderOK second.t pb.env s.verdict_known s.native ∧
+        ∃ G, StoreInv (staticWorld second.t pb.env job.context job.context.known) G s pb.env ∧
+          ∀ lid, G.locals s.context.val lid = none) : StorePoolEntryOK b rows s := by
+    rcases ret with entry | ⟨j, mem, gen, _, holder, G, inv, empty⟩
+    · exact kept _ (entry.reframe rfl rfl rfl rfl id rfl rfl)
+    obtain ⟨ej, known, _, dead, bound, agrees, _⟩ := jobFacts1 j (sameJobs ▸ mem)
+    have toB {α : Type} {x y z : verified_arena.Arena α}
+        (xz : ∀ k, arenaCell x k = arenaCell z k) (yz : ∀ k, arenaCell y k = arenaCell z k) : ArenaExtends y x :=
+      arenaExtends_of_cells (fun k => (xz k).trans (yz k).symm)
+    have holder' := holder.grow (toB frame.nodes snC) (toB frame.levels slC)
+      (IndexExtends.of_extends (toB frame.keys pbK)) (IndexExtends.of_extends (toB frame.names pbN))
+      (show RowsKept pb.env b.env from fun _ d hd => ⟨d, by rw [frame.decls, ← pbD]; exact hd, RowKept.refl d⟩)
+    have ef := frame.reader ej hl1
+    have es : EnvOK second.t pb.env j.context rows :=
+      pbEnv second.t _ _ (ej.grow (arenaExtends_of_cells snC) hl1.mem secondLevels.mem (arenaExtends_of_cells slC))
+    have world : staticWorld b.t b.env j.context j.context.known = staticWorld second.t pb.env j.context j.context.known :=
+      (staticWorld_congr_env_cells dead ej ef frame.nodes frame.levels frame.names frame.keys).trans
+        (staticWorld_congr_env_cells dead ej es snC slC pbN pbK).symm
+    exact .of_finished_job gen dead (frame.generations ▸ bound)
+      (fun _ eq => (agrees (eq.trans (congrArg synthetic.Context.generation frame.context))).trans frame.context.symm)
+      emptyJobs noBatch holder' (fun slot text hm => (resolve_dead _ _ _ _ dead).trans (known.knownOK slot text hm))
+      ef (world ▸ storeInv_of_rows_extend inv es ef (fun _ _ h => h)) empty
+  obtain ⟨stores, certs⟩ := finish_settles mapErr (x := second) secondStore secondLevels secondInst secondTables
+    (secondEnv _ _ f1.envOK) installed results after
+  refine ⟨fun s mem => (stores s mem).elim (fun remain => kept s (remaining s remain)) toFinal, fun j mem => ?_⟩
+  rw [← jobs1] at mem
+  have inBatch : j ∈ pb.jobs.val := sameJobs ▸ mem
+  obtain ⟨ej, _, _, dead, _⟩ := jobFacts1 j mem
+  have world : staticWorld b.t b.env j.context j.context.known = staticWorld second.t second.env j.context j.context.known :=
+    (staticWorld_congr_env_cells dead ej (frame.reader ej hl1) frame.nodes frame.levels frame.names frame.keys).trans
+      (staticWorld_congr_env_cells dead ej (secondEnv _ _ ej) snC slC bN bK).symm
+  exact world ▸ certs j inBatch
+
+/-- A flush of an input with no batch in flight leaves a valid pool and certifies the queued jobs. -/
 theorem flush_workers
     (pool : ∀ {T F : Type} (inst : core.ops.function.FnOnce F Unit (T × Bool)) (f : F)
       (h : parse.checkers.Handle T) (r : T), parse.checkers.run inst f = Result.ok (.Ok h) →
@@ -292,59 +426,8 @@ theorem flush_workers
     (unique : ∀ j ∈ a.jobs.val, ∀ k ∈ a.jobs.val, j.context.generation = k.context.generation → j.context = k.context)
     (run : a.flush = Result.ok (.Ok (), b)) :
     (∀ s ∈ b.stores.val, StorePoolEntryOK b rows s) ∧
-      ∀ job ∈ a.jobs.val, DeclDerivesCert (staticWorld b.t b.env job.context job.context.known) job.decl job.value job.theorem := by
-  have mapErr := fun r t out h => @settle_map_err r t out h
-  obtain ⟨_, _, emptyJobs, _, noBatch, frame⟩ := flush_owner_frame pool arc mapErr hs hl hi tables env run
-  have reset := (flush_verdict_fields mapErr run).1
-  obtain ⟨_, _, _, _, _, _, _, _, first, second, before, mid, after⟩ := flush_ok (fun _ _ _ h => (mapErr _ _ _ h).1) run
-  obtain ⟨_, firstEq⟩ := finish_without_batch_eq mapErr batch before
-  subst first
-  rcases mid with ⟨empty, rfl⟩ | ⟨_, budget, _, submit⟩
-  · have endEq := (finish_without_batch_eq mapErr batch after).2
-    subst b
-    exact ⟨entries, fun job member => by rw [empty] at member; cases member⟩
-  obtain ⟨pb, _, installed, _, sameJobs, pbD, _, pbN, pbK, pbEnv, _, _, _, _, bN, bK, secondTables,
-    secondEnv, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, secondStore, secondLevels, secondInst,
-    snC, _, slC, remaining, _⟩ := submit_jobs_ok (inp := {a with transaction_failed := true})
-      (inp' := {second with transaction_failed := true}) pool arc (StorePoolEntryOK a rows)
-      (fun _ _ clone seed => .inl (seed_pool_with_holder base clone seed)) entries hs hl hi tables submit
-  obtain ⟨pb', installed', -, results⟩ := submit_jobs_results pool catchWorker arc
-    (a := {a with transaction_failed := true}) (b := {second with transaction_failed := true}) hs hl hi tables
-    (fun s mem => (entries s mem).reframe rfl rfl rfl rfl id rfl rfl) base closed jobFacts unique submit
-  cases Option.some.inj (installed'.symm.trans installed)
-  have kept (s) (entry : StorePoolEntryOK a rows s) := frame.pool_entry hl reset emptyJobs noBatch entry
-  have toFinal {s : nbe.Store} (ret : StorePoolEntryOK {a with transaction_failed := true} rows s ∨
-      ∃ job ∈ pb.jobs.val, s.generation = some job.context.generation ∧ s.verdict_known = job.context.known ∧
-        HolderOK second.t pb.env s.verdict_known s.native ∧
-        ∃ G, StoreInv (staticWorld second.t pb.env job.context job.context.known) G s pb.env ∧
-          ∀ lid, G.locals s.context.val lid = none) : StorePoolEntryOK b rows s := by
-    rcases ret with entry | ⟨j, mem, gen, _, holder, G, inv, empty⟩
-    · exact kept _ (entry.reframe rfl rfl rfl rfl id rfl rfl)
-    obtain ⟨ej, known, _, dead, bound, agrees, _⟩ := jobFacts j (sameJobs ▸ mem)
-    have toB {α : Type} {x y z : verified_arena.Arena α}
-        (xz : ∀ k, arenaCell x k = arenaCell z k) (yz : ∀ k, arenaCell y k = arenaCell z k) : ArenaExtends y x :=
-      arenaExtends_of_cells (fun k => (xz k).trans (yz k).symm)
-    have holder' := holder.grow (toB frame.nodes snC) (toB frame.levels slC)
-      (IndexExtends.of_extends (toB frame.keys pbK)) (IndexExtends.of_extends (toB frame.names pbN))
-      (show RowsKept pb.env b.env from fun _ d hd => ⟨d, by rw [frame.decls, ← pbD]; exact hd, RowKept.refl d⟩)
-    have ef := frame.reader ej hl
-    have es : EnvOK second.t pb.env j.context rows :=
-      pbEnv second.t _ _ (ej.grow (arenaExtends_of_cells snC) hl.mem secondLevels.mem (arenaExtends_of_cells slC))
-    have world : staticWorld b.t b.env j.context j.context.known = staticWorld second.t pb.env j.context j.context.known :=
-      (staticWorld_congr_env_cells dead ej ef frame.nodes frame.levels frame.names frame.keys).trans
-        (staticWorld_congr_env_cells dead ej es snC slC pbN pbK).symm
-    exact .of_finished_job gen dead (frame.generations ▸ bound)
-      (fun _ eq => (agrees (eq.trans (congrArg synthetic.Context.generation frame.context))).trans frame.context.symm)
-      emptyJobs noBatch holder' (fun slot text hm => (resolve_dead _ _ _ _ dead).trans (known.knownOK slot text hm))
-      ef (world ▸ storeInv_of_rows_extend inv es ef (fun _ _ h => h)) empty
-  obtain ⟨stores, certs⟩ := finish_settles mapErr (x := second) secondStore secondLevels secondInst secondTables
-    (secondEnv _ _ env) installed results after
-  refine ⟨fun s mem => (stores s mem).elim (fun remain => kept s (remaining s remain)) toFinal, fun j mem => ?_⟩
-  have inBatch : j ∈ pb.jobs.val := sameJobs ▸ mem
-  obtain ⟨ej, _, _, dead, _⟩ := jobFacts j mem
-  have world : staticWorld b.t b.env j.context j.context.known = staticWorld second.t second.env j.context j.context.known :=
-    (staticWorld_congr_env_cells dead ej (frame.reader ej hl) frame.nodes frame.levels frame.names frame.keys).trans
-      (staticWorld_congr_env_cells dead ej (secondEnv _ _ ej) snC slC bN bK).symm
-  exact world ▸ certs j inBatch
+      ∀ job ∈ a.jobs.val, DeclDerivesCert (staticWorld b.t b.env job.context job.context.known) job.decl job.value job.theorem :=
+  flush_workers_settling pool catchWorker arc hs hl hi tables env (fun _ h => by rw [batch] at h; cases h) entries base
+    closed jobFacts unique run
 
 end Layered.Check

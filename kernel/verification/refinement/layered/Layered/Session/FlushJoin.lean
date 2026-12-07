@@ -17,6 +17,9 @@ open Layered.Check Layered.Nbe Layered.Nbe.Physical Layered.Terms
 
 namespace Layered.Session
 
+/-- A successful flush of an unpoisoned input leaves a valid pool and certifies the waiting jobs. A batch in flight
+settles first: its workers hand back stores eligible at the input (`InputReady.returned`), covering positions of the
+batch (`DispatchResults`). -/
 theorem InputReach.flushWorkers
     (pool : ∀ {T F : Type} (inst : core.ops.function.FnOnce F Unit (T × Bool)) (f : F)
       (h : parse.checkers.Handle T) (r : T), parse.checkers.run inst f = Result.ok (.Ok h) →
@@ -26,19 +29,32 @@ theorem InputReach.flushWorkers
     (arc : ArcBaseGetMutLaw)
     {fullInd : Bool} {p : RustPrefix} {owners : List Nat} {ij : InputJournal} {inp out : parse.Input}
     {d : ReachData} (hR : InputReach fullInd p ij inp d) (hc : InputCoupled p owners ij inp)
-    (hok : inp.transaction_failed = false) (hnb : d.batch = none)
-    (run : inp.flush = Result.ok (.Ok (), out)) :
+    (hok : inp.transaction_failed = false) (run : inp.flush = Result.ok (.Ok (), out)) :
     (∀ s ∈ out.stores.val, StorePoolEntryOK out d.rows s) ∧
       ∀ job ∈ inp.jobs.val,
         DeclDerivesCert (staticWorld out.t out.env job.context job.context.known) job.decl job.value job.theorem := by
   have hr := hR.ready hok
-  have batch : inp.pending_batch = none := by
-    have := hr.batch
-    rw [hnb] at this
-    exact this.1
+  have returned : ∀ pb, inp.pending_batch = some pb → ∀ dd ∈ inp.pending.val, ∀ s lr pan cov,
+      dd.handle.wait = Result.ok (.Ok (.Ok (), s, lr, pan, cov)) → StorePoolEntryOK inp d.rows s ∧
+        ∀ r ∈ cov.val, ∀ p : Nat, r.1.val ≤ p → p < r.2.val →
+          ∃ idx job, pb.order.val[p]? = some idx ∧ pb.jobs.val[idx.val]? = some job := by
+    intro pb hpb dd hd s lr pan cov wait
+    refine ⟨hr.returned dd hd s lr pan cov wait, ?_⟩
+    have hb := hr.batch
+    revert hb
+    cases d.batch with
+    | none => intro hb; rw [hb.1] at hpb; cases hpb
+    | some b =>
+      intro hb
+      obtain ⟨-, installed, pending⟩ := hb.batch
+      obtain rfl := Option.some.inj (installed.symm.trans hpb)
+      obtain ⟨-, -, -, -, -, -, results⟩ := hb.entry
+      intro r hr' q lo up
+      obtain ⟨idx, job, o, j, -⟩ := results dd (pending ▸ hd) s lr pan cov wait r hr' q lo up
+      exact ⟨idx, job, o, j⟩
   obtain ⟨jobFacts, unique⟩ := hR.waitingJobs hc hok
-  exact flush_workers pool catchWorker arc hR.core.store hR.core.levels
-    hR.core.inst hR.core.keys.tables.flush hr.live batch hr.pool hr.baseHolder (hR.declsClosed hc hok) jobFacts
+  exact flush_workers_settling pool catchWorker arc hR.core.store hR.core.levels
+    hR.core.inst hR.core.keys.tables.flush hr.live returned hr.pool hr.baseHolder (hR.declsClosed hc hok) jobFacts
     unique run
 
 end Layered.Session
