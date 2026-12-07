@@ -272,4 +272,45 @@ theorem JobOf.prefix {H : HistoryCut} {Q Q₀ : List SubmittedRecord} {inp : par
       dependencies := by rw [← htake]; exact hj.dependencies
       spell := by rw [← htake]; exact hj.spell }
 
+/-- A queued job's record is well formed after its predecessor cut. -/
+theorem JobOf.recordWF {H : HistoryCut} {Q : List SubmittedRecord} {inp : parse.Input} {rows : U32 → Option env.Decl}
+    {s : JobSlot} (hcr : CutReach H Q inp) (hj : JobOf H Q inp rows s) :
+    CutWF index ((v (H.appendSubmitted (Q.take s.idx))).snoc (qv s.q)) := by
+  have hv : H.appendSubmitted Q =
+      ((H.appendSubmitted (Q.take s.idx)).snoc s.q).appendSubmitted (Q.drop (s.idx + 1)) := by
+    conv_lhs => rw [hj.split]
+    rw [appendSubmitted_append]
+    rfl
+  exact cutWF_of_appendSubmitted (Q.drop (s.idx + 1)) (hv ▸ hcr.wf)
+
+/-- A queued job checks an axiom, a definition or an opaque declaration: its record is a safe single-row record of one
+of the job kinds (`isJob`), whose row is the job's declaration (`RecordShape`). -/
+theorem JobOf.kind {H : HistoryCut} {Q : List SubmittedRecord} {inp : parse.Input} {rows : U32 → Option env.Decl}
+    {s : JobSlot} (hcr : CutReach H Q inp) (hj : JobOf H Q inp rows s) :
+    s.job.decl.kind = .Axiom ∨ (∃ v hs, s.job.decl.kind = .Definition v hs) ∨ s.job.decl.kind = .Opaque := by
+  have hwf := hj.recordWF hcr
+  have hrows : (qv s.q).rows = [(s.job.decl.«name», rowV s.job.decl)] := by simp [qv, hj.row.1]
+  have hjob := hj.isJob
+  unfold SubmittedRecord.isJob at hjob
+  rw [Bool.and_eq_true] at hjob
+  obtain ⟨hsafe, hdecl⟩ := hjob
+  cases hwf with
+  | snoc _ _ _ _ _ _ hshape =>
+    unfold RecordShape at hshape
+    have hsub : (qv s.q).submittedSafe = true := hsafe
+    have rowKind : ∀ (sig : SignatureView U32) (kindOK : KindView U32 → Prop),
+        SingleRowShape index (qv s.q) sig kindOK → kindOK (kindV s.job.decl.kind) := by
+      rintro sig kindOK ⟨r, hr, -, -, -, -, hk, -⟩
+      rw [hrows] at hr
+      obtain ⟨-, rfl⟩ := Prod.mk.inj (List.cons.inj hr).1
+      exact hk
+    rw [hsub] at hshape
+    have hsubm : (qv s.q).submitted = declV s.q.captured.decl := rfl
+    rw [hsubm] at hshape
+    cases hd : s.q.captured.decl <;> rw [hd] at hdecl hshape <;> simp only [Bool.false_eq_true] at hdecl <;>
+      simp only [declV] at hshape <;> (try split at hshape) <;> (try exact hshape.elim) <;>
+      (first
+        | (have hk := rowKind _ _ hshape; cases hdk : s.job.decl.kind <;> simp_all [kindV])
+        | simp_all)
+
 end Layered.Session
