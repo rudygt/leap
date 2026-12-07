@@ -358,4 +358,140 @@ theorem finish_fields {a b : parse.Input} {r : core.result.Result Unit (error_as
     cases Result.ok_injective hrel
     rfl
 
+/-- Joining abandoned workers writes only the terms, the pool and the release bit. -/
+theorem join_abandoned_fields : ∀ (iter : alloc.vec.into_iter.IntoIter parse.Dispatched) (a b : parse.Input),
+    parse.Input.join_abandoned_loop iter a = Result.ok b →
+    ∃ t st lr, b = { a with t := t, stores := st, large_checking_release := lr } := by
+  partial_induct parse.Input.join_abandoned_loop
+  intro loop ih iter a b h
+  obtain ⟨⟨o, iter1⟩, hnext, h⟩ := bind_eq_ok h
+  rcases intoIter_next_cases hnext with ⟨rfl, -⟩ | ⟨d, rfl, -⟩
+  · cases Result.ok_injective h
+    exact ⟨_, _, _, rfl⟩
+  · iterate 3 obtain ⟨_, _, h⟩ := bind_eq_ok h
+    obtain ⟨⟨_, store, _, _, _⟩, _, h⟩ := bind_eq_ok h
+    cases store with
+    | none =>
+      have fields := ih iter1 _ b h
+      obtain ⟨_, _, _, rfl⟩ := fields
+      exact ⟨_, _, _, rfl⟩
+    | some _ =>
+      obtain ⟨_, _, h⟩ := bind_eq_ok h
+      have fields := ih iter1 _ b h
+      obtain ⟨_, _, _, rfl⟩ := fields
+      exact ⟨_, _, _, rfl⟩
+
+/-- Starting workers, on either outcome, writes only the terms, the pool and the release bit. -/
+theorem dispatch_loop_fields {W Work : Type}
+    (once : core.ops.function.FnOnce W Unit (((core.result.Result Unit (Usize × error_ast.Error error.Diagnostic)) ×
+      nbe.Store × Bool × Bool × alloc.vec.Vec (Usize × Usize)) × Bool))
+    (make : core.ops.function.FnMut Work (Usize × term.Terms × nbe.Store) W) :
+    ∀ iter (a b : parse.Input) work pending res,
+      parse.Input.dispatch_loop once make iter a work pending = Result.ok (res, b) →
+      ∃ t st lr, b = { a with t := t, stores := st, large_checking_release := lr } := by
+  partial_induct parse.Input.dispatch_loop
+  intro loop ih iter a b work pending res run
+  beta_reduce at run
+  obtain ⟨⟨o, iter'⟩, -, run⟩ := bind_eq_ok run
+  cases o with
+  | none =>
+    cases (Prod.mk.inj (Result.ok_injective run)).2
+    exact ⟨_, _, _, rfl⟩
+  | some wid =>
+    obtain ⟨⟨⟨_, _⟩, t'⟩, -, run⟩ := bind_eq_ok run
+    obtain ⟨⟨_, rest⟩, pop, run⟩ := bind_eq_ok run
+    obtain ⟨⟨_, work'⟩, -, run⟩ := bind_eq_ok run
+    obtain ⟨handle, -, run⟩ := bind_eq_ok run
+    have hrest := (pooled_store_frame pop).1
+    cases handle with
+    | Err _ =>
+      obtain ⟨_, -, run⟩ := bind_eq_ok run
+      obtain ⟨self2, join, run⟩ := bind_eq_ok run
+      obtain ⟨_, -, run⟩ := bind_eq_ok run
+      cases (Prod.mk.inj (Result.ok_injective run)).2
+      unfold parse.Input.join_abandoned at join
+      obtain ⟨_, -, join⟩ := bind_eq_ok join
+      obtain ⟨_, _, _, rfl⟩ := join_abandoned_fields _ _ _ join
+      rw [hrest]
+      exact ⟨_, _, _, rfl⟩
+    | Ok _ =>
+      obtain ⟨pending', -, run⟩ := bind_eq_ok run
+      have fields := ih iter' rest b work' pending' res run
+      obtain ⟨_, _, _, rfl⟩ := fields
+      rw [hrest]
+      exact ⟨_, _, _, rfl⟩
+
+/-- A returned dispatch of the queued jobs, on either verdict, writes only the terms, the environment, the job queue,
+the dependency graph, the pool, the release bit and the queues of handles. -/
+theorem submit_jobs_fields {a b : parse.Input} {budget : Usize}
+    {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
+    (run : a.submit_jobs budget = Result.ok (r, b)) :
+    ∃ t ev jobs dg st lr pend pb, b = { a with
+      t := t, env := ev, jobs := jobs, dep_graph := dg, stores := st, large_checking_release := lr,
+      pending := pend, pending_batch := pb } := by
+  unfold parse.Input.submit_jobs at run
+  iterate 2 obtain ⟨_, -, run⟩ := bind_eq_ok run
+  simp only [lift, alloc.sync.Arc.new, alloc.sync.Arc.deref, alloc.sync.Arc.clone, bind_ok] at run
+  iterate 5 obtain ⟨_, -, run⟩ := bind_eq_ok run
+  obtain ⟨⟨owner, dispatched⟩, dispatch, run⟩ := bind_eq_ok run
+  have hq : ∃ t ev jobs dg st lr, owner = { a with
+      t := t, env := ev, jobs := jobs, dep_graph := dg, stores := st, large_checking_release := lr } := by
+    split at dispatch
+    · obtain ⟨⟨_, _⟩, launch, dispatch⟩ := bind_eq_ok dispatch
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective dispatch)
+      unfold parse.Input.dispatch at launch
+      dsimp only at launch
+      have fields := dispatch_loop_fields _ _ _ _ _ _ _ _ launch
+      obtain ⟨_, _, _, rfl⟩ := fields
+      exact ⟨_, _, _, _, _, _, rfl⟩
+    · iterate 2 obtain ⟨_, -, dispatch⟩ := bind_eq_ok dispatch
+      obtain ⟨⟨_, _⟩, launch, dispatch⟩ := bind_eq_ok dispatch
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective dispatch)
+      unfold parse.Input.dispatch at launch
+      dsimp only at launch
+      have fields := dispatch_loop_fields _ _ _ _ _ _ _ _ launch
+      obtain ⟨_, _, _, rfl⟩ := fields
+      exact ⟨_, _, _, _, _, _, rfl⟩
+  obtain ⟨_, _, _, _, _, _, rfl⟩ := hq
+  cases dispatched with
+  | Ok _ =>
+    cases (Prod.mk.inj (Result.ok_injective run)).2
+    exact ⟨_, _, _, _, _, _, _, _, rfl⟩
+  | Err _ =>
+    obtain ⟨self2, rel, run⟩ := bind_eq_ok run
+    obtain ⟨_, -, run⟩ := bind_eq_ok run
+    cases (Prod.mk.inj (Result.ok_injective run)).2
+    unfold parse.Input.release_batch at rel
+    simp only [core.mem.drop, bind_ok] at rel
+    obtain ⟨_, _, rel⟩ := bind_eq_ok rel
+    cases Result.ok_injective rel
+    exact ⟨_, _, _, _, _, _, _, _, rfl⟩
+
+/-- A returned submission, on either verdict, writes only what its settlement and its dispatch write. -/
+theorem submit_fields {a b : parse.Input} {sb : Usize} {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
+    (h : parse.Input.submit a sb = Result.ok (r, b)) :
+    ∃ t ev jobs dg st lr pend pb, b = { a with
+      t := t, env := ev, jobs := jobs, dep_graph := dg, stores := st, large_checking_release := lr,
+      pending := pend, pending_batch := pb } := by
+  unfold parse.Input.submit at h
+  obtain ⟨⟨r0, self1⟩, hfin, h⟩ := bind_eq_ok h
+  have f1 := finish_fields hfin
+  cases r0 with
+  | Err _ =>
+    obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
+    rw [f1]
+    exact ⟨_, _, _, _, _, _, _, _, rfl⟩
+  | Ok _ =>
+    obtain ⟨_, -, h⟩ := bind_eq_ok h
+    split at h
+    · obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
+      rw [f1]
+      exact ⟨_, _, _, _, _, _, _, _, rfl⟩
+    · simp only [core.mem.replace] at h
+      obtain ⟨⟨r1, self2⟩, hsj, h⟩ := bind_eq_ok h
+      obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
+      obtain ⟨_, _, _, _, _, _, _, _, rfl⟩ := submit_jobs_fields hsj
+      rw [f1]
+      exact ⟨_, _, _, _, _, _, _, _, rfl⟩
+
 end Layered.Check
