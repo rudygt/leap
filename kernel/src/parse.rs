@@ -1508,9 +1508,10 @@ impl Input {
                 crate::env::Identity::Body { value, theorem }
             }));
         }
+        // The reference checks a declaration before adding it, so its check resolves spellings without it.
+        let context = self.context();
+        validate_signature(&mut self.t, &self.env, &context, &d)?;
         if uninterpreted {
-            let context = self.context();
-            crate::builtins::validate(&mut self.t, &self.env, &context, &d)?;
             self.env.insert(d)?;
             self.count += 1;
             return Ok(());
@@ -1524,8 +1525,6 @@ impl Input {
             self.dep_graph.name_to_job[name_idx] = job_idx;
         }
         let d = std::sync::Arc::new(d);
-        // The reference checks a safe declaration before adding it, so its check resolves spellings without it.
-        let context = self.context();
         self.env.insert_arc(std::sync::Arc::clone(&d))?;
         self.jobs.push(Job { decl: d, value, theorem, limits: crate::limits::Limits::declaring(), context });
         if !self.defer_submit && self.jobs.len() >= BATCH {
@@ -3051,25 +3050,17 @@ fn check_job(
     let store = store.for_context(&job.context);
     #[cfg(test)]
     tests::store_probe(env, job, before, &store);
-    check_validated(t, env, store, job)
+    crate::check::check_declaration(t, env, &job.context, store, &job.decl, job.value, job.theorem, job.limits)
 }
 
-/// The expected signature is temporary. Its nodes and levels must not become the base of a cached worker result.
-fn validate_worker_signature(t: &mut Terms, env: &Environment, context: &crate::synthetic::Context, decl: &Decl) -> Result<()> {
+/// Validate a reserved declaration's signature without keeping the expected signature's temporary nodes or levels.
+fn validate_signature(t: &mut Terms, env: &Environment, context: &crate::synthetic::Context, decl: &Decl) -> Result<()> {
     let base = t.checkpoint();
     let result = crate::builtins::validate(t, env, context, decl);
     if t.checkpoint() != base {
         t.rewind(base);
     }
     result
-}
-
-/// The job's check, its spellings resolved in its context.
-fn check_validated(mut t: Terms, env: &Environment, store: Store, job: &Job) -> (Terms, Store, Result<()>) {
-    if let Err(e) = validate_worker_signature(&mut t, env, &job.context, &job.decl) {
-        return (t, store, Err(e));
-    }
-    crate::check::check_declaration(t, env, &job.context, store, &job.decl, job.value, job.theorem, job.limits)
 }
 
 #[cfg(test)]
@@ -3202,23 +3193,19 @@ mod tests {
     }
 
     #[test]
-    fn validating_a_reserved_axiom_preserves_the_worker_term_arenas() {
+    fn validating_a_reserved_axiom_preserves_the_term_arenas() {
         let mut input = input_with(1);
         input.read(include_bytes!("../tests/reserved/prelude.ndjson").as_slice(), None).unwrap();
         let context = input.context();
         let prop = input.t.node(Node::Sort(0));
         let mut decl = input.env.get(input.env.name_map()["propext"]).unwrap().clone();
-        input.t.freeze();
-        let (mut worker, lease) = input.t.fork_leased();
-        let base = worker.checkpoint();
-        validate_worker_signature(&mut worker, &input.env, &context, &decl).unwrap();
-        assert_eq!(worker.checkpoint(), base);
+        let base = input.t.checkpoint();
+        validate_signature(&mut input.t, &input.env, &context, &decl).unwrap();
+        assert_eq!(input.t.checkpoint(), base);
         decl.ty = prop;
-        let err = validate_worker_signature(&mut worker, &input.env, &context, &decl).unwrap_err();
+        let err = validate_signature(&mut input.t, &input.env, &context, &decl).unwrap_err();
         assert!(err.to_string().contains("reserved declaration signature mismatch: propext"), "{err}");
-        assert_eq!(worker.checkpoint(), base);
-        drop(worker);
-        input.t.retire(lease);
+        assert_eq!(input.t.checkpoint(), base);
     }
 
     /// The queued job of declaration `name`.
@@ -4436,7 +4423,7 @@ mod tests {
                 .commit(crate::ingest::decode(&mut doc, line).unwrap())
                 .unwrap();
         }
-        assert_eq!(fast_lines, lines.len() - 3);
+        assert_eq!(fast_lines, lines.len());
         let (f, g) = (&mut fast.t, &mut general.t);
         let n = g.nodes.len();
         assert_eq!(f.nodes.len(), n);
@@ -4614,7 +4601,24 @@ mod tests {
                 .read(source.as_bytes(), None)
                 .unwrap_err();
             assert!(
-                error.to_string().contains("missing literal support: Nat"),
+                error.to_string().contains("reserved declaration kind mismatch: Nat"),
+                "{error}"
+            );
+        }
+        // Without a fake `Nat` axiom, `String` + `List` + `Char` axioms still fail for missing `Nat` literal support.
+        let without_nat = source.replace(
+            "{\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n",
+            "",
+        ).replace(
+            "{\"ie\":4,\"forallE\":{\"name\":0,\"type\":1,\"body\":2,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":4,\"forallE\":{\"name\":0,\"type\":2,\"body\":2,\"binderInfo\":\"default\"}}\n",
+        );
+        for threads in [1, 2, 4] {
+            let error = input_with(threads)
+                .read(without_nat.as_bytes(), None)
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("unknown constant Nat"),
                 "{error}"
             );
         }

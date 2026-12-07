@@ -230,13 +230,17 @@ pub(super) fn restore_artifact_from(
     }
     crate::elab::lean_meta::drop_records(module);
     meta.entries_changed();
-    let entries = output.parser.as_array().expect("parser entries").iter()
+    let entries: Vec<_> = output.parser.as_array().expect("parser entries").iter()
         .map(|entry| crate::parse::state::entry_of(&mut meta.st.names, entry).expect("parser entry")).collect();
+    let has_parser_entries = !entries.is_empty();
     cx.export.add(module.into(), Module { imports: output.imports, entries });
     cx.renamed.insert(index, output.renames.iter().map(|(stock, ours)| {
         (crate::info::name(&mut meta.st.names, stock), crate::info::name(&mut meta.st.names, ours))
     }).collect());
     cx.artifacts.set(k, *hash, artifact.header.origin);
+    if load_entries && !super::recovery::in_lane() {
+        cx.e.lean_meta_warm_module_parser_decodes(module, has_parser_entries);
+    }
     Some([t1 - t0, t2 - t1, crate::instr::count_with_workers() - t2])
 }
 

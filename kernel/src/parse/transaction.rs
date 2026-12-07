@@ -449,20 +449,33 @@ mod tests {
     #[test]
     fn rollback_clears_literal_marks_when_temporary_support_disappears() {
         let mut i = input();
-        let names = [i.env.name("Nat"), i.env.name("Nat.zero"), i.env.name("Nat.succ")];
+        let nat = i.env.str_name(0, "Nat");
+        let zero = i.env.str_name(nat, "zero");
+        let succ = i.env.str_name(nat, "succ");
+        let names = [nat, zero, succ];
         let literal = i.t.node(Node::Nat(Arc::new(0u32.into())));
         let prop = i.t.node(Node::Sort(0));
+        let one = i.t.succ(0);
+        let type0 = i.t.node(Node::Sort(one));
+        let nat_t = i.t.constant(nat, &[]);
+        let succ_t = i.t.node(Node::Pi(nat_t, nat_t));
         i.check_dependencies(prop).unwrap();
         assert!((literal as usize) < i.dependencies.len());
         assert!(!i.dependencies.get(literal as usize));
 
         let checkpoint = i.checkpoint().unwrap();
-        for name in names {
-            i.declare(Declaration::Axiom {
-                signature: Signature { name, params: vec![], ty: prop },
+        i.declare(Declaration::Inductive(InductiveBlock {
+            params: 0,
+            types: vec![Inductive {
+                signature: Signature { name: nat, params: vec![], ty: type0 },
+                indices: 0,
+                constructors: vec![
+                    Constructor { signature: Signature { name: zero, params: vec![], ty: nat_t }, fields: 0, unsafe_: false },
+                    Constructor { signature: Signature { name: succ, params: vec![], ty: succ_t }, fields: 1, unsafe_: false },
+                ],
                 unsafe_: false,
-            }).unwrap();
-        }
+            }],
+        })).unwrap();
         i.check_dependencies(literal).unwrap();
         assert!(i.dependencies.get(literal as usize));
         i.rollback(checkpoint).unwrap();

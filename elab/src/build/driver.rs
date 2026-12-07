@@ -589,12 +589,16 @@ fn build_with(
     let mut save_lane_learning = false;
     let out: &Path = if let Some(lanes) = lanes {
         assert!(memory.is_none(), "the lanes' parent forks before starting a sampler");
-        // The parser extension's state for the imports every lane's target starts with, folded once here.
-        if let Some((target, layer)) = crate::elab::lean_meta::parser_prefix(&cx.e, &planned_modules) {
-            let modules = cx.e.m.modules.as_ref().expect("the build's modules");
-            let name = cx.e.m.st.names.display(modules.name(target)).to_string();
-            enter_module(&mut cx, &name);
-            cx.e.lean_meta_warm_parser_prefix(layer);
+        // Hot scoped extensions' states for the dependency-image imports every lane's target starts with, folded once here.
+        let mut entered_target = None;
+        for (ext_name, target, layer) in crate::elab::lean_meta::scoped_prefixes(&cx.e, &planned_modules) {
+            if entered_target != Some(target) {
+                let modules = cx.e.m.modules.as_ref().expect("the build's modules");
+                let name = cx.e.m.st.names.display(modules.name(target)).to_string();
+                enter_module(&mut cx, &name);
+                entered_target = Some(target);
+            }
+            cx.e.lean_meta_warm_scoped_prefix(ext_name, layer);
         }
         crate::elab::lean_meta::freeze_import_layers();
         let cached = cache.as_ref().map(|cache| super::checkpoint::CacheInputs { cache, base, set_hashes: &set_hashes, settings: &settings, leap_only });

@@ -2503,14 +2503,13 @@ pub fn partial_fixpoint_eqn_info<C: Core>(
     Some(EqnInfo { decl_names, non_rec, perms, types, fun_types, values, lparams })
 }
 
-/// The planned target and scoped layer through which a zygote folds the parser extension's imported state for its
-/// lanes ([`env::lifetimes::parser_prefix`]); `None` when the targets share no parser entries. Finding none leaves
-/// every lane its whole fold.
-pub fn parser_prefix(e: &Elab<crate::meta::Meta>, targets: &[u32]) -> Option<(u32, usize)> {
-    let mut meta = Meta::<crate::meta::Meta>::enter_alone()?;
-    env::lifetimes::parser_prefix(&mut meta.rt, e, targets).unwrap_or_else(|Trap(t)| {
-        eprintln!("the lanes' parser prefix: {t}");
-        None
+/// The planned target and scoped layer through which a zygote folds each hot scoped extension's imported state for its
+/// lanes ([`env::lifetimes::scoped_prefixes`]).
+pub fn scoped_prefixes(e: &Elab<crate::meta::Meta>, targets: &[u32]) -> Vec<(&'static str, u32, usize)> {
+    let Some(mut meta) = Meta::<crate::meta::Meta>::enter_alone() else { return Vec::new() };
+    env::lifetimes::scoped_prefixes(&mut meta.rt, e, targets).unwrap_or_else(|Trap(t)| {
+        eprintln!("the lanes' scoped prefixes: {t}");
+        Vec::new()
     })
 }
 
@@ -4764,14 +4763,21 @@ impl<C: Core> Elab<C> {
         Some(r)
     }
 
-    /// Fold the parser extension's imported state through `layer` in the zygote, in the view of the current module
-    /// ([`env::lifetimes::warm_parser_prefix`]). A warm-up that fails leaves the prefix to the lanes' own folds, which
+    /// Fold scoped extension `ext_name`'s imported state through `layer` in the zygote, in the view of the current module
+    /// ([`env::lifetimes::warm_scoped_prefix`]). A warm-up that fails leaves the prefix to the lanes' own folds, which
     /// meet its error where stock does.
-    pub(crate) fn lean_meta_warm_parser_prefix(&mut self, layer: usize) {
+    pub(crate) fn lean_meta_warm_scoped_prefix(&mut self, ext_name: &str, layer: usize) {
         let Some(mut meta) = Meta::enter(self) else { return };
-        let r = env::lifetimes::warm_parser_prefix(&mut meta.rt, layer);
+        let r = env::lifetimes::warm_scoped_prefix(&mut meta.rt, ext_name, layer);
         drop(meta);
-        if let Err(Trap(t)) = r { eprintln!("the lanes' parser prefix: {t}"); }
+        if let Err(Trap(t)) = r { eprintln!("the lanes' {ext_name} prefix: {t}"); }
+    }
+
+    /// Pre-decode `Lean.Parser.parserExtension` `OLeanEntry.parser` entries of a restored build module once in the
+    /// zygote ([`env::lifetimes::warm_module_parser_decodes`]).
+    pub(crate) fn lean_meta_warm_module_parser_decodes(&mut self, module: &str, has_parser_entries: bool) {
+        let Some(mut meta) = Meta::enter(self) else { return };
+        let _ = env::lifetimes::warm_module_parser_decodes(&mut meta.rt, module, has_parser_entries);
     }
 
     /// Lean's parser extension takes up the parser entries a command registered (each global, scoped or local), as

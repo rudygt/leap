@@ -387,13 +387,12 @@ mod tests {
         let mut typed = input(1);
         let nat = typed.env.str_name(0, "Nat");
         let ty = type_zero(&mut typed);
-        typed
+        let error = typed
             .declare(Declaration::Axiom {
                 signature: Signature { name: nat, params: vec![], ty },
                 unsafe_: false,
             })
-            .unwrap();
-        let error = typed.flush().unwrap_err();
+            .unwrap_err();
         assert!(error.to_string().contains("reserved declaration kind mismatch: Nat"), "{error}");
     }
 
