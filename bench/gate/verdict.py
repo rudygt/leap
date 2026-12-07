@@ -4,7 +4,7 @@ OUT/verdict.txt, exit status 0 when the gate passes. The gate passes only when n
 of Lean core (OUT/core: Init and Std, then Lean and Lake) built, compatible with stock and IR-compatible; every module
 of each Mathlib shard and project (OUT/NAME/build, OUT/NAME/comparison: the cold `leap build`'s status and the
 comparison's with stock) built, compatible and with stock's messages; every test of the Lean test suite stock passes (OUT/tests) passing;
-every case of stock .olean reuse (OUT/stock-olean, with the core-tests shard) passing; a language-server session surviving an edit (OUT/lsp, the same shard's). A shard whose results are missing or cover less than its plan fails the gate too. The only exceptions are the recorded
+every case of stock .olean reuse (OUT/stock-olean, the checks shard's) passing; a language-server session surviving an edit (OUT/lsp, the same shard's). A shard whose results are missing or cover less than its plan fails the gate too. The only exceptions are the recorded
 deviations: bench/lean-tests/deviations.tsv for the Lean tests, bench/file-build/ir-deviations.tsv for Lean core's IR, and
 bench/leap-build/message-deviations.tsv for the projects' messages (applied by compare-messages.py, whose rows this reads).
 A failing verdict ends with the commands that run exactly its failing items again in a built checkout (rerun.sh).
@@ -254,7 +254,9 @@ def rerun(out, part, items):
         core(out, failures, [p for p in ('core', 'lean') if (out / 'core' / p).is_dir()])
     elif part == 'core-tests':
         core(out, failures)
-        for check in (tests, stock_olean, checkpoints, lsp):
+        tests(out, failures)
+    elif part == 'checks':
+        for check in (stock_olean, checkpoints, lsp):
             check(out, failures)
     else:
         {'tests': tests, 'ignored': ignored, 'stock-olean': stock_olean, 'checkpoints': checkpoints, 'lsp': lsp,
@@ -299,7 +301,7 @@ def main():
     tests(out, failures)
     if any(name == 'ignored' for name, *_ in shards):
         ignored(out, failures)
-    if any(name == 'core-tests' for name, *_ in shards):
+    if any(name == 'checks' for name, *_ in shards):
         stock_olean(out, failures)
         checkpoints(out, failures)
         lsp(out, failures)

@@ -35,6 +35,7 @@ fn match_loop_in<'a, C: Core>(
     mut result: Obj<Array<Any>>,
     m: MetaArgs<'_>,
 ) -> R<Obj<IoResult<Array<Any>>>> {
+    let node = super::simp::trie::lazy::resolved_any(rt, node)?;
     let mut work = vec![(
         todo.borrow().iter().map(Ref::to_owned).collect::<Vec<_>>(),
         node,

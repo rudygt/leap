@@ -11,8 +11,8 @@ use lean_rt::views::{self as lean, DiscrKey, DiscrTrie};
 pub(in crate::elab::lean_meta) mod lazy;
 pub(in crate::elab::lean_meta) mod map;
 
-trait Value {
-    type Lean;
+pub(super) trait Value: 'static {
+    type Lean: 'static;
     /// Whether an import fold defers this trie's root subtrees ([`lazy`]).
     const LAZY: bool = false;
     /// Whether inserting a value under a root value defers ([`lazy::defers`]).
@@ -28,18 +28,18 @@ trait Value {
     fn paths(paths: &mut ImportedPaths) -> &mut Paths<Self::Lean>;
 }
 
-struct SimpTheorem;
+pub(super) struct SimpTheorem;
 struct Simproc;
-struct InstanceEntry;
+pub(super) struct InstanceEntry;
 
 impl Value for SimpTheorem {
     type Lean = lean::MetaSimpTheorem;
     const LAZY: bool = true;
-    fn defers<C: Core>(rt: &mut Rt<H<C>>, child: Option<Ref<DiscrTrie<Self::Lean>>>) -> bool { lazy::defers(&rt.host.exts.lazy_tries, child) }
+    fn defers<C: Core>(rt: &mut Rt<H<C>>, child: Option<Ref<DiscrTrie<Self::Lean>>>) -> bool { lazy::defers::<Self>(&rt.host.exts.lazy_tries, child) }
     fn defer<C: Core>(rt: &mut Rt<H<C>>, child: Option<Obj<DiscrTrie<Self::Lean>>>, keys: Ref<Array<DiscrKey>>, value: Ref<Self::Lean>) -> R<Obj<DiscrTrie<Self::Lean>>> {
-        lazy::defer(rt, child, keys, value)
+        lazy::defer::<C, Self>(rt, child, keys, value)
     }
-    fn resolve<C: Core>(rt: &mut Rt<H<C>>, node: Obj<DiscrTrie<Self::Lean>>) -> R<Obj<DiscrTrie<Self::Lean>>> { lazy::resolved_owned(rt, node) }
+    fn resolve<C: Core>(rt: &mut Rt<H<C>>, node: Obj<DiscrTrie<Self::Lean>>) -> R<Obj<DiscrTrie<Self::Lean>>> { lazy::resolved_owned::<C, Self>(rt, node) }
     fn eq<C: Core>(rt: &mut Rt<H<C>>, a: Ref<Self::Lean>, b: Ref<Self::Lean>) -> R<bool> { super::super::terms::eq(rt, a.proof(), b.proof(), false) }
     fn paths(paths: &mut ImportedPaths) -> &mut Paths<Self::Lean> { &mut paths.theorems }
 }
@@ -54,6 +54,12 @@ impl Value for Simproc {
 
 impl Value for InstanceEntry {
     type Lean = lean::MetaInstanceEntry;
+    const LAZY: bool = true;
+    fn defers<C: Core>(rt: &mut Rt<H<C>>, child: Option<Ref<DiscrTrie<Self::Lean>>>) -> bool { lazy::defers::<Self>(&rt.host.exts.lazy_tries, child) }
+    fn defer<C: Core>(rt: &mut Rt<H<C>>, child: Option<Obj<DiscrTrie<Self::Lean>>>, keys: Ref<Array<DiscrKey>>, value: Ref<Self::Lean>) -> R<Obj<DiscrTrie<Self::Lean>>> {
+        lazy::defer::<C, Self>(rt, child, keys, value)
+    }
+    fn resolve<C: Core>(rt: &mut Rt<H<C>>, node: Obj<DiscrTrie<Self::Lean>>) -> R<Obj<DiscrTrie<Self::Lean>>> { lazy::resolved_owned::<C, Self>(rt, node) }
     fn eq<C: Core>(rt: &mut Rt<H<C>>, a: Ref<Self::Lean>, b: Ref<Self::Lean>) -> R<bool> { super::super::terms::eq(rt, a.val(), b.val(), false) }
     fn paths(paths: &mut ImportedPaths) -> &mut Paths<Self::Lean> { &mut paths.instances }
 }

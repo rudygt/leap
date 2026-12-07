@@ -1735,6 +1735,8 @@ pub struct Meta {
     /// The position of each module in the current module's import order (`Modules::import_rank`): the order its
     /// imported instances entered Lean's instance tree.
     pub import_rank: std::sync::Arc<[u32]>,
+    /// True when the last `enter_module_for_restore` skipped full elaboration view setup (`set_instance_view`, `initialize_instance_view`, `import_rank`).
+    pub(crate) restore_view_only: bool,
     /// Instance candidates shared across declarations.
     pub xcands: xcands::XCands,
     pub lasting: lasting::Lasting,
@@ -1934,6 +1936,7 @@ impl Meta {
             import_all_modules: Vec::new(),
             exporting: true,
             import_rank: std::sync::Arc::from([]),
+            restore_view_only: false,
             xcands: xcands::XCands::default(),
             lasting: lasting::Lasting::default(),
             fvbound: fvbound::FvBound::default(),

@@ -9,7 +9,7 @@
 #                          Init and Std set (bench/file-build/dependencies.py); without ITEMs the CI's whole slice
 #   mathlib-K ITEM...      a Mathlib shard's modules so named with their closures, cold, compared with stock
 #                          (shard-mathlib.sh); without ITEMs the shard's whole selection
-#   stock-olean, checkpoints, lsp, verus, core-tests: the part as the CI runs it
+#   stock-olean, checkpoints, lsp, verus, core-tests, checks: the part as the CI runs it
 # into gate-rerun/PART in the checkout, judged as the gate judges it (verdict.py --rerun); exit status 0 when it passes.
 set -uo pipefail
 part=$1
@@ -53,6 +53,7 @@ case $part in
       python3 -B bench/lsp/session.py "$out/lsp" ;;
   verus) bash bench/gate/shard-verus.sh "$out" ;;
   core-tests) bash bench/gate/shard-core-tests.sh "$out" ;;
+  checks) bash bench/gate/shard-checks.sh "$out" ;;
   *) echo "rerun: no part $part" >&2; exit 2 ;;
 esac
 python3 -B bench/gate/verdict.py --rerun "$out" "$part" "$@"

@@ -665,7 +665,7 @@ pub(crate) struct Logged {
     layer: crate::record::RecordLayer,
     /// The constants epoch the meta layer was at when the record was taken (`env::Exts::set_epoch`).
     epoch: usize,
-    lean_entries: std::cell::OnceCell<env::State>,
+    pub(super) lean_entries: std::cell::OnceCell<env::State>,
 }
 /// A module's records in the order they were logged (by increasing id), with the id of the latest, or 0.
 #[derive(Clone, Default)]
@@ -2445,10 +2445,31 @@ pub fn goals_of<C: Core>(h: &mut MetaHost<C>, goals: Ref<'_, lean_rt::view::List
 /// `module_view`), each module's private ones only where the flag says its private part is visible; `order` is the
 /// view in the order of the module's imports (`module_import_order`).
 pub fn enter_module<C: Core>(e: &Elab<C>, view: &[(crate::name::Name, bool)], order: &[(crate::name::Name, bool)]) {
-    let names = |v: &[(crate::name::Name, bool)]| -> Vec<(String, bool)> { v.iter().map(|&(n, p)| (e.m.st_ref().names.display(n), p)).collect() };
-    let (view, order) = (names(view), names(order));
     if let Some(mut m) = Meta::<C>::enter_alone() {
-        env::enter_module(&mut m.rt, &view, &order, |module| e.m.loads_module(module));
+        env::enter_module_names(&mut m.rt, &e.m.st_ref().names, view, order, |module| e.m.loads_module(module));
+    }
+}
+
+/// Advance the meta layer's import-lifetime plan in the build zygote after restoring `module`,
+/// and clear transient per-module state left behind if parser entries were pre-decoded so forked
+/// lanes do not inherit and CoW-drop it.
+pub fn on_zygote_restore<C: Core>(e: &Elab<C>, module: &str, warmed_parser: bool) {
+    if let Some(mut m) = Meta::<C>::enter_alone() {
+        env::on_zygote_restore(&mut m.rt, module, warmed_parser);
+    }
+}
+
+pub fn finish_terminal_lane_write<C: Core>(e: &mut Elab<C>, module: &str) {
+    if let Some(mut m) = Meta::enter(e) {
+        env::finish_terminal_lane_write(&mut m.rt, module);
+    }
+}
+
+pub fn warm_unmodified_export_empty<C: Core>(e: &mut Elab<C>) {
+    if let Some(mut m) = Meta::enter(e) {
+        if let Err(Trap(t)) = env::warm_unmodified_export_empty(&mut m.rt) {
+            eprintln!("warming unmodified export table: {t}");
+        }
     }
 }
 
@@ -2511,46 +2532,41 @@ pub fn plan_imports(e: &Elab<crate::meta::Meta>, targets: impl IntoIterator<Item
 }
 
 /// This process's file mappings (images, artifacts' regions, libraries), by address.
-fn file_mappings() -> Vec<(usize, usize)> {
-    parse_file_mappings(&std::fs::read("/proc/self/maps").expect("this process's mappings"))
-}
-
-/// The file mappings of a `/proc/PID/maps` listing, sorted: its lines are `START-END PERMS OFFSET DEV INODE [PATH]`, a
-/// file's path starting with `/`. A zygote reads its listing before each absorb, so the lines are parsed as bytes.
-fn parse_file_mappings(maps: &[u8]) -> Vec<(usize, usize)> {
-    let hex = |field: &[u8]| field.iter().fold(0usize, |n, &c| n << 4 | (c as char).to_digit(16).expect("a mapping's address") as usize);
-    let mut files: Vec<(usize, usize)> = maps.split(|&c| c == b'\n').filter(|l| !l.is_empty()).filter_map(|l| {
-        let mut fields = l.split(|&c| c == b' ').filter(|f| !f.is_empty());
-        let range = fields.next().expect("a mapping's range");
-        fields.nth(4).filter(|path| path[0] == b'/')?;
-        let dash = range.iter().position(|&c| c == b'-').expect("a mapping's range");
-        Some((hex(&range[..dash]), hex(&range[dash + 1..])))
-    }).collect();
-    files.sort_unstable();
-    files
-}
-
 fn in_ranges(ranges: &[(usize, usize)], a: usize) -> bool {
     let i = ranges.partition_point(|r| r.0 <= a);
     i > 0 && a < ranges[i - 1].1
 }
 
-#[test]
-fn file_mappings_are_the_listing_lines_with_a_path() {
-    let maps = b"7f00a0000000-7f00a0021000 rw-p 00000000 00:00 0 \n\
-        5600c3e00000-5600c3e2a000 r--p 00000000 fd:01 1314983                    /usr/bin/leap-elab\n\
-        7f00b0000000-7f00b0400000 r--s 00010000 fd:01 99                         /home/agent/a b/x.olean\n\
-        7ffd1c3f0000-7ffd1c411000 rw-p 00000000 00:00 0                          [stack]\n\
-        7f00c0000000-7f00c0001000 rw-s 00000000 00:01 7                          /memfd:region (deleted)\n";
-    assert_eq!(parse_file_mappings(maps), vec![(0x5600c3e00000, 0x5600c3e2a000), (0x7f00b0000000, 0x7f00b0400000), (0x7f00c0000000, 0x7f00c0001000)]);
-    let own = file_mappings();
-    assert!(!own.is_empty() && own.windows(2).all(|w| w[0] <= w[1]));
+thread_local! {
+    /// How many images and mapped build regions this lane's process inherited from its zygote ([`note_inherited_images`]):
+    /// a declaration in one of them is the zygote's object at the same address.
+    static INHERITED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-thread_local! {
-    /// The file mappings the zygote listed last ([`note_file_mappings`]), which a process forked from it shares. One
-    /// it made since is missing, which only leaves the declarations in it to be found by name.
-    static INHERITED: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+/// The ranges of the first `images` images' IR and the first `regions` mapped build regions, sorted: where an inherited
+/// declaration lies.
+fn inherited_ranges(images: &[lean_rt::images::Module], regions: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<(usize, usize)> = images.iter().map(|m| (m.ir.begin, m.ir.begin + m.ir.size))
+        .chain(regions.iter().map(|&(begin, size)| (begin, begin + size))).collect();
+    ranges.sort_unstable();
+    ranges
+}
+
+/// A learned row's declaration address as the zygote can take it: kept in an inherited range, 0 for one the process
+/// allocated itself.
+fn inherited_address(ranges: &[(usize, usize)], address: usize) -> usize {
+    if in_ranges(ranges, address) { address } else { 0 }
+}
+
+#[test]
+fn a_heap_declaration_goes_out_as_zero_and_an_image_declaration_keeps_its_address() {
+    let ranges = inherited_ranges(&[], &[(0x7f00b0000000, 0x400000), (0x7f00a0000000, 0x21000)]);
+    assert_eq!(ranges, vec![(0x7f00a0000000, 0x7f00a0021000), (0x7f00b0000000, 0x7f00b0400000)]);
+    assert_eq!(inherited_address(&ranges, 0x7f00b0001230), 0x7f00b0001230);
+    assert_eq!(inherited_address(&ranges, 0x7f00a0020ff8), 0x7f00a0020ff8);
+    // Past a range's end, and the heap below the images.
+    assert_eq!(inherited_address(&ranges, 0x7f00a0021000), 0);
+    assert_eq!(inherited_address(&ranges, 0x5600c3e2a010), 0);
 }
 
 /// Build the meta layer's import caches that depend only on the images (`env::build_image_caches`): in the build's
@@ -2611,11 +2627,10 @@ pub fn begin_learning() {
 /// Leave what this forked process learned, building `module`, in `dir` for its zygote ([`absorb_learned`]).
 pub fn save_learned(dir: &std::path::Path, module: &str) {
     let Some(meta) = Meta::<crate::meta::Meta>::enter_alone() else { return };
-    // Only a declaration in a file mapped at the fork is the zygote's object at the same address.
-    let learned: Vec<_> = INHERITED.with(|m| {
-        let m = m.borrow();
-        meta.rt.learned().into_iter().map(|(n, a, c)| (n, if in_ranges(&m, a) { a } else { 0 }, c)).collect()
-    });
+    // Only a declaration in an image or build region present at the fork is the zygote's object at the same address.
+    let (images, regions) = INHERITED.get();
+    let ranges = inherited_ranges(&meta.rt.host.im.modules()[..images], &meta.rt.host.exts.mapped_build_regions()[..regions]);
+    let learned: Vec<_> = meta.rt.learned().into_iter().map(|(n, a, c)| (n, inherited_address(&ranges, a), c)).collect();
     let bytes = bincode::serialize(&(learned, meta.rt.learned_slots())).expect("encode what a process learned");
     std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
     let path = dir.join(format!("{module}.bin"));
@@ -2628,18 +2643,67 @@ pub type Learned = (Vec<lean_rt::learned::Learned>, Vec<(usize, u32)>);
 
 /// Take what the processes forked from this one learned (their [`save_learned`] rows): the declarations, prepared code
 /// and resolved slots the processes forked next inherit. Returns the declarations added, the functions prepared and the
-/// slots resolved.
+/// slots resolved. An address a process kept is in an image or build region present at its fork
+/// ([`note_inherited_images`]), which is mapped here at the same address: the zygote never unmaps either, as images and
+/// build regions are only released with `MADV_DONTNEED`.
 pub fn absorb_learned<C: Core>(e: &mut Elab<C>, learned: &[lean_rt::learned::Learned], slots: &[(usize, u32)]) -> (usize, usize, usize) {
     let Some(mut meta) = Meta::enter(e) else { return (0, 0, 0) };
-    // A declaration in a file this process mapped is the same object in every process forked from it.
-    let (added, prepared) = INHERITED.with(|files| meta.rt.absorb(learned, &mut |o| in_ranges(&files.borrow(), o as usize)));
+    let (added, prepared) = meta.rt.absorb(learned);
     (added, prepared, meta.rt.absorb_slots(slots))
 }
 
-/// List the file mappings of the build's zygote for the processes it forks next ([`absorb_learned`]'s, and theirs):
-/// before its first fork, and after it maps the artifacts of modules it installs.
-pub fn note_file_mappings() {
-    INHERITED.with(|m| *m.borrow_mut() = file_mappings());
+/// Count the images and mapped build regions a lane's process inherited from its zygote, for [`save_learned`]: its first
+/// step after the fork, before it maps any of its own. Both only grow, so the first ones are the inherited ones.
+pub fn note_inherited_images() {
+    let Some(meta) = Meta::<crate::meta::Meta>::enter_alone() else { return };
+    INHERITED.set((meta.rt.host.im.modules().len(), meta.rt.host.exts.mapped_build_regions().len()));
+}
+
+/// Load the process-independent learned function set `(encoded_name, computed)` persisted for `key`
+/// in `cache_dir()/learned/{key}.bin`, so a new `lsp-template` can resolve signatures, prepared code,
+/// and pure constants before its first fork.
+pub fn load_persisted_learned(key: &str) -> Vec<lean_rt::learned::Learned> {
+    let path = cache_dir().join("learned").join(format!("{key}.bin"));
+    let Ok(bytes) = std::fs::read(&path) else { return Vec::new() };
+    let Ok(rows) = bincode::deserialize::<Vec<(Vec<u8>, bool)>>(&bytes) else { return Vec::new() };
+    rows.into_iter().map(|(n, c)| (n, 0, c)).collect()
+}
+
+/// Merge process-independent `(encoded_name, computed)` entries into `cache_dir()/learned/{key}.bin`
+/// (atomically replaced) when any new name or computed flag is learned.
+pub fn merge_persisted_learned(key: &str, rows: &[(Vec<u8>, bool)]) {
+    if rows.is_empty() { return; }
+    let dir = cache_dir().join("learned");
+    let path = dir.join(format!("{key}.bin"));
+    let mut map: rustc_hash::FxHashMap<Vec<u8>, bool> = std::fs::read(&path)
+        .ok()
+        .and_then(|b| bincode::deserialize::<Vec<(Vec<u8>, bool)>>(&b).ok())
+        .map(|v| v.into_iter().collect())
+        .unwrap_or_default();
+    let mut gained = false;
+    for (name, computed) in rows {
+        match map.get_mut(name) {
+            Some(c) => {
+                if *computed && !*c {
+                    *c = true;
+                    gained = true;
+                }
+            }
+            None => {
+                map.insert(name.clone(), *computed);
+                gained = true;
+            }
+        }
+    }
+    if !gained { return; }
+    let mut out: Vec<(Vec<u8>, bool)> = map.into_iter().collect();
+    out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let Ok(bytes) = bincode::serialize(&out) else { return };
+    if std::fs::create_dir_all(&dir).is_err() { return; }
+    let tmp = dir.join(format!("{key}.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
 }
 
 pub fn freeze_import_layers() {
@@ -3906,6 +3970,11 @@ fn artifact_ir_hash(module: &str) -> Option<[u8; 32]> {
     if let Some(hash) = toolchain_set().and_then(|t| t.get(module).map(|d| d.hash)) { return Some(hash); }
     if toolchain_module(module) { return None; }
     DEPENDENCY_IMAGES.with(|d| d.borrow().get(module).map(|d| d.hash))
+}
+
+/// Count `name` among the build's modules ([`set_build_imports`]).
+pub fn add_build_module(name: &str) {
+    BUILD_MODULES.with(|b| b.borrow_mut().insert(name.to_owned()));
 }
 
 pub(self) fn is_build_module(name: &str) -> bool {

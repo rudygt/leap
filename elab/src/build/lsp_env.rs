@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 /// Inputs needed to initialize an incremental LSP session for one open Lean file.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct SessionConfig {
     /// Dependency set directory containing the file's imports (`.lake/leap/set` or toolchain set).
     pub set_dir: PathBuf,
@@ -158,11 +159,10 @@ pub(crate) struct LspSession {
     lean_file_map: Option<lean_rt::obj::Obj>,
     sticky_messages: Vec<String>,
     cached_doc: Option<lean_rt::obj::Obj>,
-    /// Temporary working directory (persisted terms backing file + snap link), cleaned up on drop.
+    /// Temporary working directory (persisted terms backing file), cleaned up on drop.
     work_dir: PathBuf,
-    /// Cache leases kept alive for the session's lifetime.
-    _deps_lease: super::cache::Lease,
-    _kernel_lease: Option<driver::DependencyImage>,
+    /// Where the template the session's worker was forked from takes what the worker learned.
+    learned_dir: PathBuf,
 }
 
 impl Drop for LspSession {
@@ -178,14 +178,41 @@ fn layer_split(layers: super::deps::Layers, target: Option<usize>) -> usize {
     if target.is_some_and(|i| i < layers.base) { layers.toolchain } else { layers.base }
 }
 
-/// Partition `set` into `(base, extra_restorable)` where `base` is the layer `target_module` builds over
-/// ([`layer_split`]), and `extra_restorable` is the strict transitive import closure of `direct_imports` in the
-/// suffix.
+/// The base of a file's session in its dependency set: what a template of workers over that set loads.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum BaseOf {
+    /// The set's first modules, this many: the layer the file builds over ([`layer_split`]), which the set's modules
+    /// after it were built over.
+    Layer(usize),
+    /// The set's modules but these: a file and the modules of the set that import it, when the set's modules after
+    /// its layer were not all built over it (a set of several batches).
+    Excluding(Vec<String>),
+}
+
+/// The base `of` of the dependency set `set`, and the set's modules after it (none for [`BaseOf::Excluding`]).
+fn base_set(mut set: DependencySet, of: &BaseOf) -> (DependencySet, Vec<super::deps::Module>) {
+    match of {
+        BaseOf::Layer(prefix_len) => {
+            let suffix = set.modules.split_off(*prefix_len);
+            // The prefix is a layer over the toolchain's, whose layers below it stay.
+            set.layers = set.layers.map(|l| super::deps::Layers { toolchain: l.toolchain, base: *prefix_len });
+            (set, suffix)
+        }
+        BaseOf::Excluding(excluded) => {
+            set.modules.retain(|m| !excluded.contains(&m.header.module));
+            (set, Vec::new())
+        }
+    }
+}
+
+/// Partition `set` for the session of `target_module` importing `direct_imports`: its base ([`BaseOf`]), the strict
+/// transitive import closure of `direct_imports` among the set's modules after the base (which the session restores),
+/// and the others of them.
 fn partition_dependency_set(
-    mut set: DependencySet,
+    set: DependencySet,
     target_module: &str,
     direct_imports: &[plan::Import],
-) -> Result<(DependencySet, Vec<super::deps::Module>), Vec<String>> {
+) -> Result<(DependencySet, BaseOf, Vec<super::deps::Module>, Vec<super::deps::Module>), Vec<String>> {
     let all_index: FxHashMap<String, usize> = set
         .modules
         .iter()
@@ -193,48 +220,26 @@ fn partition_dependency_set(
         .map(|(i, m)| (m.header.module.clone(), i))
         .collect();
 
-    let mut missing = Vec::new();
-    for imp in direct_imports {
-        if !all_index.contains_key(&imp.module) {
-            missing.push(imp.module.clone());
-        }
-    }
+    let missing: Vec<String> = direct_imports.iter().filter(|i| !all_index.contains_key(&i.module)).map(|i| i.module.clone()).collect();
     if !missing.is_empty() {
         return Err(missing);
     }
 
     // The layer `target_module` builds over, which keeps all of the toolchain in `base` so builtin parser
     // initializers are always present and its snapshot is reused.
-    let split = set.layers.map(|layers| layer_split(layers, all_index.get(target_module).copied()));
-
-    let prefix_len = match split {
-        Some(i) => i,
-        None => {
-            if let Some(&idx) = all_index.get(target_module) {
-                idx
-            } else {
-                set.modules.len()
-            }
-        }
+    let prefix_len = match set.layers {
+        Some(layers) => layer_split(layers, all_index.get(target_module).copied()),
+        None => all_index.get(target_module).copied().unwrap_or(set.modules.len()),
     };
-
-    let suffix = set.modules.split_off(prefix_len);
-    // The prefix is a layer over the toolchain's, whose layers below it stay.
-    set.layers = set.layers.map(|l| super::deps::Layers { toolchain: l.toolchain, base: prefix_len });
-    let prefix_hashes: FxHashMap<&str, Hash> = set.modules.iter().map(|m| (m.header.module.as_str(), m.hash)).collect();
-    let base_names: FxHashSet<String> = set.modules.iter().map(|m| m.header.module.clone()).collect();
+    let prefix_hashes: FxHashMap<&str, Hash> = set.modules[..prefix_len].iter().map(|m| (m.header.module.as_str(), m.hash)).collect();
+    let suffix = &set.modules[prefix_len..];
 
     // Collect the strict transitive import closure of `direct_imports` that lives in `suffix`.
-    let suffix_map: FxHashMap<String, usize> = suffix
-        .iter()
-        .enumerate()
-        .map(|(i, m)| (m.header.module.clone(), i))
-        .collect();
+    let suffix_map: FxHashMap<&str, usize> = suffix.iter().enumerate().map(|(i, m)| (m.header.module.as_str(), i)).collect();
     let mut needed = vec![false; suffix.len()];
     let mut stack: Vec<usize> = Vec::new();
     for imp in direct_imports {
-        if !base_names.contains(&imp.module)
-            && let Some(&idx) = suffix_map.get(&imp.module)
+        if let Some(&idx) = suffix_map.get(imp.module.as_str())
             && !needed[idx]
         {
             needed[idx] = true;
@@ -243,8 +248,7 @@ fn partition_dependency_set(
     }
     while let Some(idx) = stack.pop() {
         for dep in &suffix[idx].header.direct {
-            if !base_names.contains(&dep.module)
-                && let Some(&j) = suffix_map.get(&dep.module)
+            if let Some(&j) = suffix_map.get(dep.module.as_str())
                 && !needed[j]
             {
                 needed[j] = true;
@@ -253,36 +257,34 @@ fn partition_dependency_set(
         }
     }
 
-    // Keep needed modules in their topological order from `suffix`.
-    // If every needed module in `suffix` was built over `base` (`deps::Module::built_over`), restore them lazily via
-    // `checkpoint::restore_artifact` so `base` shares cached snapshots across files in the workspace.
-    // Otherwise (e.g. multi-batch `.lake/leap/set`), fall back to including all non-target modules in `base`.
-    let compatible = suffix
-        .iter()
-        .enumerate()
-        .all(|(i, m)| !needed[i] || m.built_over(&prefix_hashes));
-    if compatible {
-        let extra = suffix
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, m)| needed[i].then_some(m))
-            .collect();
-        return Ok((set, extra));
-    }
-    // Fallback: recombine `set` and `suffix`, dropping `target_module` and any module that
-    // transitively imports `target_module`.
-    let mut exclude: FxHashSet<String> = FxHashSet::default();
-    exclude.insert(target_module.to_owned());
-    for m in suffix {
-        if exclude.contains(&m.header.module)
-            || m.header.direct.iter().any(|d| exclude.contains(&d.module))
-        {
-            exclude.insert(m.header.module);
-        } else {
-            set.modules.push(m);
+    // If every needed module in `suffix` was built over the prefix (`deps::Module::built_over`), the session restores
+    // them over the prefix, which every file of the workspace shares. Otherwise (e.g. multi-batch `.lake/leap/set`),
+    // the base is all of the set but `target_module` and the modules that transitively import it.
+    let compatible = suffix.iter().enumerate().all(|(i, m)| !needed[i] || m.built_over(&prefix_hashes));
+    let of = if compatible {
+        BaseOf::Layer(prefix_len)
+    } else {
+        let mut exclude: FxHashSet<String> = FxHashSet::default();
+        exclude.insert(target_module.to_owned());
+        for m in suffix {
+            if exclude.contains(&m.header.module) || m.header.direct.iter().any(|d| exclude.contains(&d.module)) {
+                exclude.insert(m.header.module.clone());
+            }
         }
-    }
-    Ok((set, Vec::new()))
+        let mut excluded: Vec<String> = exclude.into_iter().collect();
+        excluded.sort();
+        BaseOf::Excluding(excluded)
+    };
+    let (base, suffix) = base_set(set, &of);
+    let (extra, rest): (Vec<_>, Vec<_>) = suffix.into_iter().enumerate().partition(|(i, _)| needed[*i]);
+    Ok((base, of, extra.into_iter().map(|(_, m)| m).collect(), rest.into_iter().map(|(_, m)| m).collect()))
+}
+
+/// The fatal error of a file importing the modules `missing`, which its dependency set lacks.
+fn unknown_imports(missing: Vec<String>) -> (usize, String) {
+    let first = &missing[0];
+    let path = first.replace('.', "/");
+    (0, format!("unknown module prefix '{first}'\n\nNo directory '{path}' or file '{path}.olean' in the search path entries"))
 }
 
 /// Build a single-module `Layout` over `base` + `extra` + `target_module`.
@@ -463,72 +465,51 @@ fn with_in_server_setting(settings: Option<&str>) -> String {
     .to_string()
 }
 
-impl LspSession {
-    /// Open an incremental elaboration session for `config` with initial normalized `file_map`.
-    /// Returns `Ok(session)` on success, or `Err((byte_pos, error_message))` on fatal header/import errors.
-    pub(crate) fn open(
-        config: SessionConfig,
-        file_map: &FileMap,
-        on_progress: &mut dyn FnMut(&str),
-    ) -> Result<Self, (usize, String)> {
-        let text = file_map.text();
-        let (is_module, direct_imports) = plan::parse_imports(text)?;
-        let header_key = ParsedHeaderKey::from_imports(is_module, &direct_imports);
+/// What every file over one dependency set loads before its own modules: the set's snapshot, its modules, info views
+/// and parser tables (cached by the set's key alone), the elaborator over them with the runtime of the roots `roots`
+/// (and the server's `LeapServer`), and the kernel with the set's image. A file's session enters it
+/// ([`LspSession::enter`]).
+pub(crate) struct LspBase {
+    cx: Cx,
+    base_key: Hash,
+    of: BaseOf,
+    /// The base's working directory (the snapshot's link).
+    work_dir: WorkDir,
+    deps_lease: super::cache::Lease,
+    kernel_lease: Option<driver::DependencyImage>,
+}
 
-        lsp_phase("open: begin");
-        let full_set = DependencySet::load(&config.set_dir);
-        let (base, extra) = partition_dependency_set(full_set, &config.module_name, &direct_imports)
-            .map_err(|missing| {
-                let first = &missing[0];
-                let path = first.replace('.', "/");
-                (
-                    0usize,
-                    format!(
-                        "unknown module prefix '{first}'\n\nNo directory '{path}' or file '{path}.olean' in the search path entries"
-                    ),
-                )
-            })?;
+/// What a template of file workers loads ([`LspBase::load`]): the base of a dependency set, the runtime's roots over
+/// it and the modules sessions build over it, and the native code of the set's precompiled modules; files whose
+/// sessions enter equal bases have equal specifications ([`LspSession::base_spec`]).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct BaseSpec {
+    pub(crate) set_dir: PathBuf,
+    pub(crate) base: BaseOf,
+    pub(crate) roots: Vec<String>,
+    pub(crate) build_modules: Vec<String>,
+    pub(crate) natives: std::collections::BTreeMap<String, PathBuf>,
+    pub(crate) precompiled: Vec<String>,
+}
 
-        let extra_is_module: Vec<bool> = extra
-            .iter()
-            .map(|m| {
-                let a = m.open();
-                let data: super::deps::SetModuleData = crate::json::from_slice_deep(
-                    a.section(crate::artifact::Section::Module)
-                        .unwrap_or_else(|e| panic!("{}: {e}", m.header.module)),
-                )
-                .expect("restored module data");
-                data.is_module()
-            })
-            .collect();
-
-        lsp_phase("open: dependency set partition");
-        let layout = build_session_layout(
-            &base,
-            &extra,
-            &extra_is_module,
-            &config.module_name,
-            &config.file_path,
-            is_module,
-            &direct_imports,
-        )
-        .map_err(|e| (0usize, e))?;
-
-        let work_dir = std::env::temp_dir().join(format!("leap-lsp-worker-{}", std::process::id()));
+impl LspBase {
+    /// Load the base `spec` specifies.
+    pub(crate) fn load(spec: BaseSpec, on_progress: &mut dyn FnMut(&str)) -> Result<Self, (usize, String)> {
+        let BaseSpec { set_dir, base: of, mut roots, build_modules, natives, precompiled } = spec;
+        let (base, _) = base_set(DependencySet::load(&set_dir), &of);
+        let work_dir = std::env::temp_dir().join(format!("leap-lsp-base-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&work_dir);
         let deps_dir = work_dir.join("deps");
         std::fs::create_dir_all(&deps_dir).map_err(|e| (0, format!("create worker dir: {e}")))?;
 
-        if !config.natives.is_empty() {
-            lean_meta::precompiled::set_natives(config.natives);
+        if !natives.is_empty() {
+            lean_meta::precompiled::set_natives(natives);
         }
-        if !config.precompiled.is_empty() {
-            lean_meta::precompiled::set_precompiled(config.precompiled);
+        if !precompiled.is_empty() {
+            lean_meta::precompiled::set_precompiled(precompiled);
         }
 
         let kernel_worker = crate::kernel::worker::BuildKernel::start();
-        let order: Vec<usize> = (layout.deps..layout.names.len()).collect();
-        let mut roots: Vec<String> = layout.roots(&order).into_iter().map(str::to_owned).collect();
 
         // Use the user's shared content-addressed snapshot cache (`~/.cache/leap/snapshots`, unless
         // `LEAP_BUILD_CACHE` overrides it) so `lake serve` reuses the dependency snapshot and kernel
@@ -546,9 +527,9 @@ impl LspSession {
         // Point `Artifacts::dir` at `set_dir/artifacts` so `checkpoint::restore_artifact` reads
         // root-package artifacts directly without copying them.
         let artifacts = Artifacts::new(
-            config.set_dir.join("artifacts"),
+            set_dir.join("artifacts"),
             &base,
-            &layout,
+            &base_layout(&base),
             partial_axioms,
         );
         let set_data: Vec<super::deps::SetModuleData> = crate::json::from_slice_deep(
@@ -605,7 +586,7 @@ impl LspSession {
 
         // The server's own module initializes at startup with stock `lean`'s, outside the file's import closure.
         let startup = lean_meta::STOCK_STARTUP_ROOTS.iter().map(|r| r.to_string()).chain(["LeapServer".to_string()]).collect();
-        lean_meta::set_build_imports(&roots, startup, &layout.names[layout.deps..], images, false);
+        lean_meta::set_build_imports(&roots, startup, &build_modules, images, false);
 
         let mut m = crate::load_with_artifacts(snap.to_str().expect("UTF-8 snap path"), &base.dir.join("artifacts"));
         lsp_phase("open: load snapshot");
@@ -646,7 +627,7 @@ impl LspSession {
                 }
                 crate::parse::cache::save_export(&plan_cache, &m.st.names, first_export_name, export)
             });
-        pexport.omit_empty_dependencies(&layout.names[..layout.deps]);
+        pexport.omit_empty_dependencies(&base.names().map(String::from).collect::<Vec<_>>());
 
         // Load/save the pure-Rust base dependency parsers BEFORE `Elab::new` and before interning
         // per-file module names, keyed identically to `driver.rs` (`plan-base-v1`) with no per-file
@@ -695,25 +676,6 @@ impl LspSession {
             cx.ps.import_aliases(aliases);
         }
 
-        // Only after all `base_key`-shared `NameDelta` caches are loaded/saved may we intern
-        // per-file module names into `cx.e.m.st.names`.
-        {
-            let modules = cx.e.m.modules.as_mut().expect("session modules");
-            for k in layout.deps..layout.names.len() {
-                let name = crate::meta::discr::parse_name(&mut cx.e.m.st.names, &layout.names[k]);
-                let imports: Vec<(u32, bool, bool, bool)> = layout.imports[k]
-                    .iter()
-                    .map(|(j, f)| (*j as u32, f.contains('p'), f.contains('a'), f.contains('m')))
-                    .collect();
-                modules.add_module(name, &imports, layout.module[k]);
-            }
-        }
-        cx.e.m.info.plan_views(
-            cx.e.m.modules.as_ref().expect("session modules"),
-            order.iter().map(|&k| k as u32),
-        );
-        lean_meta::plan_imports(&cx.e, order.iter().map(|&k| k as u32));
-
         lsp_phase("open: elab setup");
         let kernel_lease = kernel_worker
             .is_ok()
@@ -728,6 +690,274 @@ impl LspSession {
         if cx.e.m.kernel.is_some() {
             install_dependencies(&mut cx, kernel_lease.as_ref().expect("kernel image"));
         }
+        lsp_phase("open: kernel dependencies");
+        let base_key = base.key();
+        drop(base);
+        Ok(LspBase { cx, base_key, of, work_dir: WorkDir(work_dir), deps_lease, kernel_lease })
+    }
+}
+
+impl LspBase {
+    /// Ready the base for forking workers, as the build's zygote readies itself for its lanes: the images' import
+    /// caches built and the info indices finished, so that the workers inherit them instead of each building its own;
+    /// then the clean pages of the images released, the memory the loading freed returned, and the file mappings noted.
+    pub(crate) fn prepare_forks(&mut self) {
+        let cx = &mut self.cx;
+        lean_meta::freeze_import_layers();
+        lean_meta::build_image_caches(&mut cx.e);
+        cx.e.m.info.prepare_for_fork(&cx.e.m.st.names);
+        {
+            let key = crate::artifact::hex(&self.base_key);
+            let persisted = lean_meta::load_persisted_learned(&key);
+            if !persisted.is_empty() {
+                let (_, prepared, _) = lean_meta::absorb_learned(&mut cx.e, &persisted, &[]);
+                if prepared > 0 {
+                    lsp_phase("template: absorbed persisted learned");
+                }
+            }
+        }
+        if let Some(m) = cx.e.m.modules.as_mut() {
+            m.clear_closures();
+        }
+        // Clear the snapshot active view before forking: every forked worker immediately
+        // replaces these fields via `Info::module_view` -> `restore_view`, so keeping them
+        // in the template leaves ~13 MiB of unused `im::HashMap` nodes resident in the
+        // template after every worker frees them.
+        {
+            let info = &mut cx.e.m.info;
+            info.red = Default::default();
+            info.default_instances = Default::default();
+            info.custom_eliminators = Default::default();
+            info.ext_theorems = Default::default();
+            info.congr_thms = Default::default();
+            info.refl_lemmas = Default::default();
+            info.monotone_lemmas = Default::default();
+            info.unification_hints = Default::default();
+            info.match_patterns = Default::default();
+            info.coes = Default::default();
+            info.aliases = Default::default();
+            info.namespaces = Default::default();
+            info.eqns = Default::default();
+            info.scoped_instances = Default::default();
+            info.inst_view = Default::default();
+            info.entry_rank = Default::default();
+        }
+        cx.artifacts.trim_for_template();
+        lean_meta::release_image_pages(&mut cx.e);
+        cx.e.m.env.release_mapped_pages();
+        cx.e.m.st.ex.release_file_pages();
+        lean_rt::obj::release_unused_small_objects();
+        crate::elab::return_freed_memory();
+        lsp_phase("template: prepared");
+    }
+
+    /// Read every module's parser entries, for the workers forked next to inherit, as the build's zygote reads those
+    /// of the modules it installs. The template does it once it forked its first worker, which reads its own imports'
+    /// meanwhile, so that the first file opens no later than in a worker of its own.
+    pub(crate) fn read_parser_entries(&mut self) {
+        let cx = &mut self.cx;
+        {
+            let mut src = Src::new(&mut cx.e, None);
+            cx.ps.compile_modules(&mut src, &cx.export);
+        }
+        lean_rt::obj::release_unused_small_objects();
+        crate::elab::return_freed_memory();
+        lsp_phase("template: parser entries");
+    }
+
+    /// The directory the workers forked from this base leave what they learned in ([`LspBase::absorb_learned`]).
+    pub(crate) fn learned_dir(&self) -> PathBuf {
+        self.work_dir.0.join("learned")
+    }
+
+    /// Take what the workers forked so far learned (prepared code, resolved slots) and the base has not taken yet, as
+    /// the build's zygote takes its lanes': the workers forked next inherit it instead of each preparing its own.
+    pub(crate) fn absorb_learned(&mut self) {
+        let Ok(files) = std::fs::read_dir(self.learned_dir()) else { return };
+        let (mut learned, mut slots) = (Vec::new(), Vec::new());
+        for file in files.flatten() {
+            let path = file.path();
+            if path.extension().is_none_or(|x| x != "bin") { continue; }
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let _ = std::fs::remove_file(&path);
+            let Ok((rows, resolved)) = bincode::deserialize::<lean_meta::Learned>(&bytes) else { continue };
+            learned.extend(rows);
+            slots.extend(resolved);
+        }
+        if learned.is_empty() && slots.is_empty() { return; }
+        let persisted: Vec<(Vec<u8>, bool)> = learned.iter().map(|(n, _, c)| (n.clone(), *c)).collect();
+        let (_, prepared, _) = lean_meta::absorb_learned(&mut self.cx.e, &learned, &slots);
+        if !persisted.is_empty() {
+            lean_meta::merge_persisted_learned(&crate::artifact::hex(&self.base_key), &persisted);
+        }
+        drop((learned, slots, persisted));
+        if prepared > 0 {
+            lean_meta::release_ir_pages(&mut self.cx.e);
+        }
+        lean_rt::obj::release_unused_small_objects();
+        crate::elab::return_freed_memory();
+    }
+
+    /// Open a session of the base's kernel at the abstract socket `name`, for the worker about to be forked.
+    pub(crate) fn fork_kernel(&mut self, name: &str) -> Result<(), String> {
+        match self.cx.e.m.kernel.as_mut() {
+            Some(kernel) => kernel.fork(name).map(drop),
+            None => Ok(()),
+        }
+    }
+
+    /// In a worker forked from the base's template: layers of its own over the state it shares with the template, as a
+    /// build's lane takes them, what it learns recorded ([`LspSession::save_learned`]), and the kernel session the
+    /// template opened for it at `kernel` ([`LspBase::fork_kernel`]).
+    pub(crate) fn after_fork(&mut self, kernel: &str) -> Result<(), String> {
+        crate::instr::after_fork();
+        lean_rt::obj::after_fork();
+        crate::elab::allocator_after_fork();
+        lean_meta::note_inherited_images();
+        let cx = &mut self.cx;
+        cx.e.m.info.layer_for_lane();
+        cx.e.m.xcache.freeze_for_lane();
+        cx.e.m.env.layer_for_lane();
+        if let Some(m) = cx.e.m.modules.as_mut() {
+            m.layer_for_lane();
+        }
+        cx.ps.layer_for_lane();
+        lean_meta::layer_for_lane(&mut cx.e);
+        lean_meta::begin_learning();
+        // The template's kernel stays the template's: the worker takes the session it opened.
+        if let Some(template_kernel) = cx.e.m.kernel.take() {
+            std::mem::forget(template_kernel);
+            cx.e.m.kernel = Some(crate::kernel::worker::BuildKernel::connect(kernel)?);
+        }
+        Ok(())
+    }
+}
+
+/// A working directory of this process, removed with it.
+pub(crate) struct WorkDir(PathBuf);
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The layout of the base layer `base` alone, its modules all dependencies.
+fn base_layout(base: &DependencySet) -> Layout {
+    let names: Vec<String> = base.names().map(String::from).collect();
+    let deps = names.len();
+    Layout {
+        imports: base.imports(),
+        stock: vec![usize::MAX; deps],
+        files: vec![PathBuf::new(); deps],
+        module: vec![false; deps],
+        deps,
+        unbuildable: FxHashMap::default(),
+        sourceless: vec![false; deps],
+        oleans: vec![None; deps],
+        names,
+    }
+}
+
+/// The modules of `base` that the modules importing `imports` (each its direct imports' names) import from it, in
+/// `base`'s order: the runtime's roots over it.
+fn base_roots<'a>(base: &DependencySet, imports: impl IntoIterator<Item = impl IntoIterator<Item = &'a str>>) -> Vec<String> {
+    let imported: FxHashSet<&str> = imports.into_iter().flatten().collect();
+    base.names().filter(|n| imported.contains(n)).map(str::to_owned).collect()
+}
+
+impl LspSession {
+    /// The base the session of `config`'s file, of text `text`, enters ([`LspSession::enter`]).
+    pub(crate) fn base_spec(config: &SessionConfig, text: &str) -> Result<BaseSpec, (usize, String)> {
+        let (_, direct_imports) = plan::parse_imports(text)?;
+        let set = DependencySet::load(&config.set_dir);
+        let (base, of, extra, rest) = partition_dependency_set(set, &config.module_name, &direct_imports).map_err(unknown_imports)?;
+        // The runtime's roots: what the set's modules after `base`, and the file, import from it; in the base's order and
+        // the set's modules by name, so that every file of the workspace whose imports the set's modules import has
+        // the same base.
+        let suffix = || extra.iter().chain(&rest);
+        let roots = base_roots(&base, suffix().map(|m| m.header.direct.iter().map(|d| d.module.as_str()).collect::<Vec<_>>())
+            .chain([direct_imports.iter().map(|i| i.module.as_str()).collect()]));
+        let mut build_modules: Vec<String> = suffix().map(|m| m.header.module.clone()).collect();
+        build_modules.sort();
+        Ok(BaseSpec {
+            set_dir: config.set_dir.clone(),
+            base: of,
+            roots,
+            build_modules,
+            natives: config.natives.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            precompiled: config.precompiled.clone(),
+        })
+    }
+
+    /// The session of the file `config` over `base`, which [`LspSession::base_spec`] of the file specifies, in a
+    /// worker forked from the base's template: the template keeps the base's working directory and cache leases.
+    pub(crate) fn enter(base: LspBase, config: SessionConfig, file_map: &FileMap) -> Result<Self, (usize, String)> {
+        let text = file_map.text();
+        let (is_module, direct_imports) = plan::parse_imports(text)?;
+        let header_key = ParsedHeaderKey::from_imports(is_module, &direct_imports);
+        lsp_phase("open: begin");
+        let set = DependencySet::load(&config.set_dir);
+        let (base_deps, of, extra, _) = partition_dependency_set(set, &config.module_name, &direct_imports).map_err(unknown_imports)?;
+        let learned_dir = base.learned_dir();
+        let LspBase { mut cx, base_key: _, of: base_of, work_dir, deps_lease, kernel_lease } = base;
+        std::mem::forget((work_dir, deps_lease, kernel_lease));
+        if of != base_of {
+            return Err((0, format!("{}: the dependency set changed while the file opened", config.set_dir.display())));
+        }
+        lean_meta::add_build_module(&config.module_name);
+        let extra_is_module: Vec<bool> = extra
+            .iter()
+            .map(|m| {
+                let a = m.open();
+                let data: super::deps::SetModuleData = crate::json::from_slice_deep(
+                    a.section(crate::artifact::Section::Module)
+                        .unwrap_or_else(|e| panic!("{}: {e}", m.header.module)),
+                )
+                .expect("restored module data");
+                data.is_module()
+            })
+            .collect();
+
+        lsp_phase("open: dependency set partition");
+        let layout = build_session_layout(
+            &base_deps,
+            &extra,
+            &extra_is_module,
+            &config.module_name,
+            &config.file_path,
+            is_module,
+            &direct_imports,
+        )
+        .map_err(|e| (0usize, e))?;
+        let extended = cx.artifacts.extended(&base_deps, &layout);
+        let old_artifacts = std::mem::replace(&mut cx.artifacts, extended);
+        std::mem::forget(old_artifacts);
+        let work_dir = std::env::temp_dir().join(format!("leap-lsp-worker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work_dir);
+        std::fs::create_dir_all(&work_dir).map_err(|e| (0, format!("create worker dir: {e}")))?;
+        cx.out = work_dir.clone();
+
+        // Only after all `base_key`-shared `NameDelta` caches are loaded/saved may we intern
+        // per-file module names into `cx.e.m.st.names`.
+        {
+            let modules = cx.e.m.modules.as_mut().expect("session modules");
+            for k in layout.deps..layout.names.len() {
+                let name = crate::meta::discr::parse_name(&mut cx.e.m.st.names, &layout.names[k]);
+                let imports: Vec<(u32, bool, bool, bool)> = layout.imports[k]
+                    .iter()
+                    .map(|(j, f)| (*j as u32, f.contains('p'), f.contains('a'), f.contains('m')))
+                    .collect();
+                modules.add_module(name, &imports, layout.module[k]);
+            }
+        }
+        let target_k = layout.names.len() - 1;
+        cx.e.m.info.plan_views(
+            cx.e.m.modules.as_ref().expect("session modules"),
+            std::iter::once(target_k as u32),
+        );
+        lean_meta::plan_imports(&cx.e, std::iter::once(target_k as u32));
+
         if let Some(kernel) = &mut cx.e.m.kernel {
             for k in layout.deps..layout.names.len() {
                 kernel
@@ -737,7 +967,7 @@ impl LspSession {
             }
         }
 
-        lsp_phase("open: kernel dependencies");
+        lsp_phase("open: session modules");
         // Restore strict transitive root-package imports (if any) from `set_dir/artifacts`.
         for (idx, dep_mod) in extra.iter().enumerate() {
             let k = layout.deps + idx;
@@ -754,8 +984,9 @@ impl LspSession {
         }
 
         lsp_phase("open: workspace imports");
+        cx.e.m.modules.as_mut().expect("session modules").clear_closures();
+
         // Enter the target module `M`.
-        let target_k = layout.names.len() - 1;
         let file_canon = config
             .file_path
             .canonicalize()
@@ -876,9 +1107,13 @@ impl LspSession {
             sticky_messages: Vec::new(),
             cached_doc: None,
             work_dir,
-            _deps_lease: deps_lease,
-            _kernel_lease: kernel_lease,
+            learned_dir,
         })
+    }
+
+    /// Leave what the session's worker learned so far for its template ([`LspBase::absorb_learned`]).
+    pub(crate) fn save_learned(&self) {
+        lean_meta::save_learned(&self.learned_dir, &std::process::id().to_string());
     }
 
     /// Roll back all elaborator, parser, linter, and kernel state to `snapshots[keep]`.

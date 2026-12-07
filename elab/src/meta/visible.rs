@@ -493,22 +493,50 @@ impl Meta {
         }
         self.import_revision = Some((self.env.revision(), self.env.len()));
         self.loaded = Some(modules.loaded(m));
-        if self.visible.as_ref() == Some(&visible) {
+        if !self.restore_view_only && self.visible.as_ref() == Some(&visible) {
             return;
         }
+        self.restore_view_only = false;
         // The view is over the environment's instances: the scope's local ones go first, and the next declaration
         // sets its own.
         self.clear_local_instance_suffix();
         let modules = self.modules.as_ref().expect("modules");
         self.import_all_modules = modules.view(&visible).into_iter()
             .filter_map(|(n, _)| (n != module && visible.private(modules.index(n).expect("visible module"))).then_some(n)).collect();
-        self.info.module_view(&self.st.names, modules, &visible);
+        self.info.module_view_with_rank(&self.st.names, modules, &visible, Some(&self.import_rank), true);
         self.environment_generation += 1;
         self.visible_constants = Some(visible.clone());
         self.visible = Some(visible);
         self.initialize_instance_view();
         self.synth.view = 0;
         self.synth.change_view(m);
+    }
+
+    /// Lightweight `enter_module` used when the build zygote restores a finished artifact: updates
+    /// `modules.current`, `loaded`, `visible`, and warms `info.views.project_views` for forked lanes,
+    /// while skipping elaboration-only work (`import_rank`, repeated-constant resolution, `import_all_modules`,
+    /// `set_instance_view`, `initialize_instance_view`, and `synth`).
+    pub fn enter_module_for_restore(&mut self, module: Name) {
+        self.settle_record_layers();
+        self.root_kernels.close();
+        self.entries_changed();
+        let modules = self.modules.as_mut().expect("enter_module_for_restore without the snapshot's modules");
+        let m = modules.index(module).unwrap_or_else(|| panic!("module {} not in the environment", self.st.names.display(module)));
+        modules.current = Some(m);
+        self.kernel_pending.clear();
+        self.xcache.clear_answers();
+        self.xcands.clear();
+        self.lasting.begin_module();
+        let visible = modules.visible(m);
+        self.import_revision = Some((self.env.revision(), self.env.len()));
+        self.loaded = Some(modules.loaded(m));
+        self.clear_local_instance_suffix();
+        let modules = self.modules.as_ref().expect("modules");
+        self.info.module_view_with_rank(&self.st.names, modules, &visible, None, false);
+        self.environment_generation += 1;
+        self.visible_constants = Some(visible.clone());
+        self.visible = Some(visible);
+        self.restore_view_only = true;
     }
 
     /// The view of the current module's stand-in (`Modules::stand_in`, current), entered after its module: the module's
@@ -531,7 +559,7 @@ impl Meta {
         let modules = self.modules.as_ref().expect("import_conflict without the snapshot's modules");
         let m = modules.current.expect("import_conflict before enter_module");
         let visible = self.visible.as_ref().expect("import_conflict before enter_module");
-        let rank = modules.import_rank(m);
+        let rank = &self.import_rank;
         let mut conflicts = Vec::new();
         for (name, is) in self.env.repeated() {
             let mut copies: Vec<(u32, u32, &Const)> = is.iter().filter_map(|&i| {

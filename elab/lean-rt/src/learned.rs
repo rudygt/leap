@@ -102,17 +102,18 @@ impl<H: Host> Rt<H> {
         matches!(fun.kind, Kind::Ir) && !fun.host && fun.native.is_none() && fun.head.is_some()
     }
 
-    /// Take what forked processes learned: add each declaration at an address `inherited` passes (memory this process
-    /// mapped before the fork, so the same object there) whose name is the one learned, decode each function's
+    /// Take what forked processes learned: add each declaration at the address a process kept (in an image or build
+    /// region it inherited from this one at its fork, so the same object here: this process never unmaps either) whose
+    /// name is the one learned, decode each function's
     /// signature, prepare the code of each function with a declaration and no code yet, and compute each constant
     /// without an initializer that a process computed: one that fails is left to the processes, as before. A constant
     /// no process computed stays uncomputed, as Lean's interpreter computes a constant at its first use: a closed term
     /// of a function never called may not terminate. Returns the declarations added and the functions prepared.
-    pub fn absorb(&mut self, learned: &[Learned], inherited: &mut dyn FnMut(O) -> bool) -> (usize, usize) {
+    pub fn absorb(&mut self, learned: &[Learned]) -> (usize, usize) {
         let (mut added, mut prepared) = (0, 0);
         for (name, addr, computed) in learned {
             let d = *addr as O;
-            let f = if *addr != 0 && inherited(d) && unsafe { tag(d) <= 1 && crate::native::encoded_is(name.as_ptr(), crate::interp::name_of(ctor_get(d, 0))) } {
+            let f = if *addr != 0 && unsafe { tag(d) <= 1 && crate::native::encoded_is(name.as_ptr(), crate::interp::name_of(ctor_get(d, 0))) } {
                 let f = self.fun_id(unsafe { ctor_get(d, 0) });
                 if self.fns[f as usize].head.is_none() {
                     self.add_decl(d);

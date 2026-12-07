@@ -75,6 +75,9 @@ fi
 if [ "$role" = worker-xl ] && [ "${1##*/}" = mathlib-check.sh ]; then
   role=closure
 fi
+# A landing's xlarge staging of a commit (REMOTE_COMMIT: land's snapshot rebuild and export staging, which its push waits
+# for after a passing CI) takes the gate VMs, kept for landings, not the worker-xl ones workers' long jobs hold.
+[ -z "${REMOTE_COMMIT:-}" ] || [ "$role" != worker-xl ] || role=gate
 # The CI's shards (bench/gate/shard-*.sh, gate.sh's) and the reruns of their failing items (bench/gate/rerun.sh) take the
 # gate VMs, each a whole one.
 case $role/${1##*/} in worker-xl/shard-*.sh | worker-xl/rerun.sh) [ "${1%/*}" = bench/gate ] && role=gate ;; esac
