@@ -545,10 +545,12 @@ impl Input {
         self.dep_graph = DepGraph::default();
         self.env.drop_intern_for_checking();
     }
-    /// Release ingest-only term interning hints after all streaming workers have joined
-    /// and retired their `TermsLease`s.
+    /// Release ingest-only term interning hints and empty tail capacity after all streaming
+    /// workers have joined and retired their `TermsLease`s.
     fn release_ingest_hints(&mut self) {
         self.t.clear_hints();
+        self.t.freeze();
+        self.t.shrink_tails();
     }
     fn read_inner(&mut self, input: impl Read + Send, size: Option<u64>, drop_ingest: bool) -> Result<()> {
         self.read_inner_with(input, size, drop_ingest, STREAM_BATCH, STREAM_STORE_BYTES)

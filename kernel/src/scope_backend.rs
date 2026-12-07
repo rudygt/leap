@@ -499,6 +499,11 @@ impl Storage {
             && self.hints.heads.freeze()
             && self.hints.previous.freeze()
     }
+    /// Release unused capacity of empty node/metadata tails after freezing.
+    pub(crate) fn shrink_tails(&mut self) {
+        self.nodes.shrink_tail();
+        self.meta.shrink_tail();
+    }
     /// A private fork of this owner's frozen storage, which it counts until `retire` takes the lease back.
     pub(crate) fn fork_leased(&mut self) -> (Self, StorageLease) {
         let (nodes, nodes_lease) = self.nodes.fork_leased();

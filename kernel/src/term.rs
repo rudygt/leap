@@ -219,6 +219,11 @@ impl Terms {
         assert!(!self.scope.hints.heads.leased() && !self.scope.hints.previous.leased(), "hints replaced while forks hold them");
         self.scope.hints = crate::scope_backend::TermHints::default();
     }
+    /// Release unused capacity of empty term/level tails after freezing.
+    pub(crate) fn shrink_tails(&mut self) {
+        self.scope.shrink_tails();
+        self.u.levels.shrink_tail();
+    }
     pub(crate) fn same_structure(&self, a: Expr, b: Expr) -> bool {
         crate::verified_structural::same(&self.nodes, a, b)
     }
