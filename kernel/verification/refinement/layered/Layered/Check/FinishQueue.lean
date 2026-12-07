@@ -615,4 +615,29 @@ theorem submit_jobs_env {a b : parse.Input} {budget : Usize}
     cases Result.ok_injective rel
     exact (EnvKept.retire he).trans (hq ▸ k1)
 
+/-- A flush that returns an error leaves its input poisoned: it was poisoned already, or the error poisons it. -/
+theorem flush_err_poisoned {inp out : parse.Input} {e : error_ast.Error error.Diagnostic}
+    (h : parse.Input.flush inp = Result.ok (.Err e, out)) : out.transaction_failed = true := by
+  unfold parse.Input.flush at h
+  obtain ⟨rdy, hrdy, h⟩ := bind_eq_ok h
+  cases rdy with
+  | Err _ =>
+    obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
+    unfold parse.transaction.Input.transaction_ready at hrdy
+    split at hrdy
+    · assumption
+    · cases Result.ok_injective hrdy
+  | Ok _ =>
+    iterate 4 obtain ⟨_, -, h⟩ := bind_eq_ok h
+    unfold parse.transaction.Input.transaction_result at h
+    obtain ⟨be, hbe, h⟩ := bind_eq_ok h
+    split at h
+    · obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
+      rfl
+    · rename_i hne
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
+      unfold core.result.Result.is_err at hbe
+      cases Result.ok_injective hbe
+      exact absurd rfl hne
+
 end Layered.Check
