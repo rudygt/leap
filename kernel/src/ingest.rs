@@ -357,27 +357,45 @@ fn swar_natural(s: &[u8]) -> Option<(u64, usize)> {
     }
 }
 
-const BLOCK_BYTES: usize = 4 << 20;
+const BLOCK_BYTES: usize = 2 << 20;
 
-/// Pre-parsed fast-path export line produced off the commit thread. Every variant fits in 20 bytes
-/// using only `u32` fields; unusual layouts, declarations, and lines with >32-bit indices fall back
-/// to `Raw` for exact handling on the commit thread.
+pub(crate) const OP_ID_MASK: u32 = 0x0FFF_FFFF;
+pub(crate) const TAG_APP: u32 = 0;
+pub(crate) const TAG_PI: u32 = 1;
+pub(crate) const TAG_LAM: u32 = 2;
+pub(crate) const TAG_CONST: u32 = 3;
+pub(crate) const TAG_NAME_STR: u32 = 4;
+pub(crate) const TAG_NAME_NUM: u32 = 5;
+pub(crate) const TAG_PROJ: u32 = 6;
+pub(crate) const TAG_BVAR: u32 = 7;
+pub(crate) const TAG_SORT: u32 = 8;
+pub(crate) const TAG_LEVEL_SUCC: u32 = 9;
+pub(crate) const TAG_LEVEL_PARAM: u32 = 10;
+pub(crate) const TAG_LEVEL_MAX: u32 = 11;
+pub(crate) const TAG_LEVEL_IMAX: u32 = 12;
+pub(crate) const TAG_RAW: u32 = 13;
+
+/// Compact 16-byte pre-parsed fast-path export op produced off the commit thread.
+/// Top 4 bits of `w0` hold the `TAG_*` opcode; low 28 bits of `w0` hold the dense index
+/// (0 for `TAG_RAW`, where `w1 = start` and `w2 = len`). Unusual layouts, declarations, and
+/// lines with >28-bit indices fall back to `TAG_RAW` for exact handling on the commit thread.
 #[derive(Clone, Copy)]
-pub(crate) enum FastOp {
-    App(u32, u32, u32),
-    Pi(u32, u32, u32, u32),
-    Lam(u32, u32, u32, u32),
-    Const(u32, u32, u32, u32),
-    NameStr(u32, u32, u32, u32),
-    NameNum(u32, u32, u32, u32),
-    Proj(u32, u32, u32, u32),
-    BVar(u32, u32),
-    Sort(u32, u32),
-    LevelSucc(u32, u32),
-    LevelParam(u32, u32),
-    LevelMax(u32, u32, u32),
-    LevelIMax(u32, u32, u32),
-    Raw(u32, u32),
+pub(crate) struct FastOp {
+    pub(crate) w0: u32,
+    pub(crate) w1: u32,
+    pub(crate) w2: u32,
+    pub(crate) w3: u32,
+}
+
+impl FastOp {
+    #[inline(always)]
+    fn pack(tag: u32, id: u32, w1: u32, w2: u32, w3: u32) -> Self {
+        Self { w0: (tag << 28) | id, w1, w2, w3 }
+    }
+    #[inline(always)]
+    fn raw(start: u32, len: u32) -> Self {
+        Self { w0: TAG_RAW << 28, w1: start, w2: len, w3: 0 }
+    }
 }
 
 pub(crate) struct ParsedBlock {
@@ -404,7 +422,14 @@ pub(crate) fn raw_line_at(raw: &[u8], target: usize) -> &[u8] {
 
 #[inline(always)]
 fn u32_nat(c: &mut Exact<'_>) -> Option<u32> {
-    u32::try_from(c.natural()?).ok()
+    let n = c.natural()?;
+    (n <= u64::from(u32::MAX)).then_some(n as u32)
+}
+
+#[inline(always)]
+fn u28_id(c: &mut Exact<'_>) -> Option<u32> {
+    let n = c.natural()?;
+    (n <= u64::from(OP_ID_MASK)).then_some(n as u32)
 }
 
 #[inline(always)]
@@ -419,34 +444,34 @@ fn binder_fields_raw(c: &mut Exact<'_>) -> Option<(u32, u32, u32)> {
     Some((d, b, name))
 }
 
-#[inline]
+#[inline(always)]
 fn parse_fast_op(rest: &[u8], line_offset: usize, levels: &mut Vec<u32>) -> Option<(FastOp, usize)> {
     let mut c = Exact::new(rest);
-    match rest.get(2)? {
+    match *rest.get(2)? {
         b'a' => {
             c.literal(b"{\"app\":{\"arg\":")?;
             let a = u32_nat(&mut c)?;
             c.literal(b",\"fn\":")?;
             let f = u32_nat(&mut c)?;
             c.literal(b"},\"ie\":")?;
-            let id = u32_nat(&mut c)?;
+            let id = u28_id(&mut c)?;
             c.literal(b"}")?;
             let len = c.line_end()?;
-            Some((FastOp::App(id, f, a), len))
+            Some((FastOp::pack(TAG_APP, id, f, a, 0), len))
         }
         b'f' => {
             c.literal(b"{\"forallE\":{\"binderInfo\":")?;
             c.binder_info()?;
             let (d, b, name) = binder_fields_raw(&mut c)?;
             c.literal(b",\"ie\":")?;
-            let id = u32_nat(&mut c)?;
+            let id = u28_id(&mut c)?;
             c.literal(b"}")?;
             let len = c.line_end()?;
-            Some((FastOp::Pi(id, d, b, name), len))
+            Some((FastOp::pack(TAG_PI, id, d, b, name), len))
         }
         b'i' if rest.get(3) == Some(&b'e') => {
             c.literal(b"{\"ie\":")?;
-            let id = u32_nat(&mut c)?;
+            let id = u28_id(&mut c)?;
             match c.peek(2)? {
                 b'l' if c.peek(3) == Some(b'a') => {
                     c.literal(b",\"lam\":{\"binderInfo\":")?;
@@ -454,7 +479,7 @@ fn parse_fast_op(rest: &[u8], line_offset: usize, levels: &mut Vec<u32>) -> Opti
                     let (d, b, name) = binder_fields_raw(&mut c)?;
                     c.literal(b"}")?;
                     let len = c.line_end()?;
-                    Some((FastOp::Lam(id, d, b, name), len))
+                    Some((FastOp::pack(TAG_LAM, id, d, b, name), len))
                 }
                 b'p' => {
                     c.literal(b",\"proj\":{\"idx\":")?;
@@ -465,14 +490,14 @@ fn parse_fast_op(rest: &[u8], line_offset: usize, levels: &mut Vec<u32>) -> Opti
                     let n = u32_nat(&mut c)?;
                     c.literal(b"}}")?;
                     let len = c.line_end()?;
-                    Some((FastOp::Proj(id, n, idx, s), len))
+                    Some((FastOp::pack(TAG_PROJ, id, n, idx, s), len))
                 }
                 b's' if c.peek(3) == Some(b'o') => {
                     c.literal(b",\"sort\":")?;
                     let l = u32_nat(&mut c)?;
                     c.literal(b"}")?;
                     let len = c.line_end()?;
-                    Some((FastOp::Sort(id, l), len))
+                    Some((FastOp::pack(TAG_SORT, id, l, 0, 0), len))
                 }
                 _ => None,
             }
@@ -481,10 +506,10 @@ fn parse_fast_op(rest: &[u8], line_offset: usize, levels: &mut Vec<u32>) -> Opti
             c.literal(b"{\"bvar\":")?;
             let i = u32_nat(&mut c)?;
             c.literal(b",\"ie\":")?;
-            let id = u32_nat(&mut c)?;
+            let id = u28_id(&mut c)?;
             c.literal(b"}")?;
             let len = c.line_end()?;
-            Some((FastOp::BVar(id, i), len))
+            Some((FastOp::pack(TAG_BVAR, id, i, 0, 0), len))
         }
         b'c' => {
             c.literal(b"{\"const\":{\"name\":")?;
@@ -511,7 +536,7 @@ fn parse_fast_op(rest: &[u8], line_offset: usize, levels: &mut Vec<u32>) -> Opti
                 levels.truncate(lstart);
                 return None;
             };
-            let Some(id) = u32_nat(&mut c) else {
+            let Some(id) = u28_id(&mut c) else {
                 levels.truncate(lstart);
                 return None;
             };
@@ -524,11 +549,11 @@ fn parse_fast_op(rest: &[u8], line_offset: usize, levels: &mut Vec<u32>) -> Opti
                 return None;
             };
             let lcount = (levels.len() - lstart) as u32;
-            Some((FastOp::Const(id, n, lstart as u32, lcount), len))
+            Some((FastOp::pack(TAG_CONST, id, n, lstart as u32, lcount), len))
         }
         b'i' if rest.get(3) == Some(&b'n') => {
             c.literal(b"{\"in\":")?;
-            let id = u32_nat(&mut c)?;
+            let id = u28_id(&mut c)?;
             if c.literal(b",\"str\":{\"pre\":").is_some() {
                 let pre = u32_nat(&mut c)?;
                 c.literal(b",\"str\":")?;
@@ -537,34 +562,36 @@ fn parse_fast_op(rest: &[u8], line_offset: usize, levels: &mut Vec<u32>) -> Opti
                 let str_len = part.len();
                 c.literal(b"}}")?;
                 let len = c.line_end()?;
-                Some((FastOp::NameStr(id, pre, u32::try_from(str_start).ok()?, u32::try_from(str_len).ok()?), len))
+                let s = u32::try_from(str_start).ok()?;
+                let l = u32::try_from(str_len).ok()?;
+                Some((FastOp::pack(TAG_NAME_STR, id, pre, s, l), len))
             } else {
                 c.literal(b",\"num\":{\"i\":")?;
-                let i = c.natural()?;
+                let i = u32_nat(&mut c)?;
                 c.literal(b",\"pre\":")?;
                 let pre = u32_nat(&mut c)?;
                 c.literal(b"}}")?;
                 let len = c.line_end()?;
-                Some((FastOp::NameNum(id, pre, i as u32, (i >> 32) as u32), len))
+                Some((FastOp::pack(TAG_NAME_NUM, id, pre, i, 0), len))
             }
         }
         b'i' if rest.get(3) == Some(&b'l') => {
             c.literal(b"{\"il\":")?;
-            let id = u32_nat(&mut c)?;
+            let id = u28_id(&mut c)?;
             match c.peek(2)? {
                 b's' => {
                     c.literal(b",\"succ\":")?;
                     let a = u32_nat(&mut c)?;
                     c.literal(b"}")?;
                     let len = c.line_end()?;
-                    Some((FastOp::LevelSucc(id, a), len))
+                    Some((FastOp::pack(TAG_LEVEL_SUCC, id, a, 0, 0), len))
                 }
                 b'p' => {
                     c.literal(b",\"param\":")?;
                     let a = u32_nat(&mut c)?;
                     c.literal(b"}")?;
                     let len = c.line_end()?;
-                    Some((FastOp::LevelParam(id, a), len))
+                    Some((FastOp::pack(TAG_LEVEL_PARAM, id, a, 0, 0), len))
                 }
                 b'm' => {
                     c.literal(b",\"max\":[")?;
@@ -573,7 +600,7 @@ fn parse_fast_op(rest: &[u8], line_offset: usize, levels: &mut Vec<u32>) -> Opti
                     let y = u32_nat(&mut c)?;
                     c.literal(b"]}")?;
                     let len = c.line_end()?;
-                    Some((FastOp::LevelMax(id, x, y), len))
+                    Some((FastOp::pack(TAG_LEVEL_MAX, id, x, y, 0), len))
                 }
                 b'i' => {
                     c.literal(b",\"imax\":[")?;
@@ -582,7 +609,7 @@ fn parse_fast_op(rest: &[u8], line_offset: usize, levels: &mut Vec<u32>) -> Opti
                     let y = u32_nat(&mut c)?;
                     c.literal(b"]}")?;
                     let len = c.line_end()?;
-                    Some((FastOp::LevelIMax(id, x, y), len))
+                    Some((FastOp::pack(TAG_LEVEL_IMAX, id, x, y, 0), len))
                 }
                 _ => None,
             }
@@ -595,10 +622,6 @@ fn parse_block(raw: &[u8], ops: &mut Vec<FastOp>, levels: &mut Vec<u32>) {
     ops.clear();
     levels.clear();
     let bytes = raw.strip_suffix(b"\n").unwrap_or(raw);
-    if bytes.len() > u32::MAX as usize {
-        // Unreachable for real exports; fall back cleanly line-by-line via Raw offsets only up to u32::MAX.
-        panic!("export line block exceeds 4 GiB");
-    }
     let mut start = 0usize;
     loop {
         let rest = &bytes[start..];
@@ -607,7 +630,7 @@ fn parse_block(raw: &[u8], ops: &mut Vec<FastOp>, levels: &mut Vec<u32>) {
             len
         } else {
             let len = memchr::memchr(b'\n', rest).unwrap_or(rest.len());
-            ops.push(FastOp::Raw(start as u32, len as u32));
+            ops.push(FastOp::raw(start as u32, len as u32));
             len
         };
         start += len;
@@ -618,15 +641,44 @@ fn parse_block(raw: &[u8], ops: &mut Vec<FastOp>, levels: &mut Vec<u32>) {
     }
 }
 
-/// Read `input` on a reader thread, pre-parse each 4 MiB block in parallel across `workers`
-/// parser threads in round-robin order, and deliver `ParsedBlock`s to `consume` in exact input
-/// order. Stops at the first error from reading or from `consume`.
+/// Read `input` on a reader thread, pre-parse each 2 MiB block (inline when `threads == 1`, or in
+/// parallel across `(threads - 1).min(2)` parser threads when `threads > 1`), and deliver
+/// `ParsedBlock`s to `consume` in exact input order.
 pub(crate) fn parsed_blocks(
     input: impl Read + Send,
-    workers: usize,
+    threads: usize,
     mut consume: impl FnMut(&ParsedBlock) -> Result<()>,
 ) -> Result<()> {
-    let workers = workers.clamp(1, 2);
+    if threads <= 1 {
+        let (blocks_tx, blocks_rx) = mpsc::sync_channel::<Vec<u8>>(2);
+        let (spent_tx, spent_rx) = mpsc::channel::<Vec<u8>>();
+        return std::thread::scope(|scope| {
+            let reader = std::thread::Builder::new()
+                .name("read".into())
+                .spawn_scoped(scope, move || read_blocks(input, blocks_tx, spent_rx))
+                .map_err(|e| e.to_string())?;
+            let mut ops = Vec::with_capacity(40_000);
+            let mut levels = Vec::with_capacity(4_000);
+            let result = (|| {
+                for raw in blocks_rx {
+                    parse_block(&raw, &mut ops, &mut levels);
+                    let block = ParsedBlock { raw, ops, levels };
+                    let r = consume(&block);
+                    let ParsedBlock { raw, ops: o, levels: l } = block;
+                    ops = o;
+                    levels = l;
+                    let _ = spent_tx.send(raw);
+                    r?;
+                }
+                Ok(())
+            })();
+            let read = reader
+                .join()
+                .unwrap_or_else(|_| Err("input reader panicked".into()));
+            result.and(read)
+        });
+    }
+    let workers = (threads - 1).clamp(1, 2);
     let mut in_txs = Vec::with_capacity(workers);
     let mut in_rxs = Vec::with_capacity(workers);
     let mut out_txs = Vec::with_capacity(workers);
@@ -656,7 +708,7 @@ pub(crate) fn parsed_blocks(
                 .name("parse".into())
                 .spawn_scoped(scope, move || {
                     for raw in irx {
-                        let (mut ops, mut levels) = rrx.try_recv().unwrap_or_else(|_| (Vec::with_capacity(80_000), Vec::with_capacity(8_000)));
+                        let (mut ops, mut levels) = rrx.try_recv().unwrap_or_else(|_| (Vec::with_capacity(40_000), Vec::with_capacity(4_000)));
                         parse_block(&raw, &mut ops, &mut levels);
                         if otx.send(ParsedBlock { raw, ops, levels }).is_err() {
                             break;
