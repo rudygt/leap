@@ -241,16 +241,22 @@ structure DispatchGhost where
   budget : Usize
   pb : parse.PendingBatch
 
-/-- What each worker of the dispatched batch returns when its handle is joined successfully: a certificate at the input
-after the dispatch for every job the worker covered. This is a statement about the value `Handle::wait` yields, which
-rests on the host law that a joined handle returns its closure's result (the pool law of the returned workers,
-`ReturnedWorkersAt`), the same law `flush_workers` uses. The store the worker returns is `InputReady.returned`. -/
+/-- What each worker of the dispatched batch returns when its handle is joined successfully: for every job the worker
+covered, a certificate at the input after the dispatch, and the job passed `builtins::validate` at the batch's
+environment in its context (`check_validated`). This is a statement about the value `Handle::wait` yields, which rests
+on the host law that a joined handle returns its closure's result (the pool law of the returned workers,
+`ReturnedWorkersAt`), the same law `flush_workers` uses. The validation is at `b.pb.env`, the environment the worker
+ran on; the certificate is at `b.post.env`, the input's own environment, which agrees with `b.pb.env` on the
+declaration map, the name map and the name cells (`submit_jobs_ok`), so at the job's dead context the two static worlds
+coincide (`staticWorld_congr_env_cells`) and the certificate reads at either. The store the worker returns is
+`InputReady.returned`. -/
 def DispatchResults (b : DispatchGhost) : Prop :=
   ∀ d ∈ b.post.pending.val, ∀ s lr pan cov,
     d.handle.wait = Result.ok (.Ok (.Ok (), s, lr, pan, cov)) →
     ∀ r ∈ cov.val, ∀ p : Nat, r.1.val ≤ p → p < r.2.val →
       ∃ idx job, b.pb.order.val[p]? = some idx ∧ b.pb.jobs.val[idx.val]? = some job ∧
-        DeclDerivesCert (staticWorld b.post.t b.post.env job.context job.context.known) job.decl job.value job.theorem
+        DeclDerivesCert (staticWorld b.post.t b.post.env job.context job.context.known) job.decl job.value job.theorem ∧
+        ∃ t₀ t₁, builtins.validate t₀ b.pb.env job.context job.decl = Result.ok (.Ok (), t₁)
 
 structure BatchReach (H : HistoryCut) (Q : List SubmittedRecord) (inp : parse.Input) (b : DispatchGhost)
     (mid : List JobSlot) : Prop where
