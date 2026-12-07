@@ -1,8 +1,9 @@
 import Layered.Session.ReachFlush
 import Layered.Session.ReachLocal
 import Layered.Check.CachedSteps
+import Layered.Session.FlushErr
 
-/-! The session's flush step on a successful return. -/
+/-! The session's flush step. -/
 
 set_option autoImplicit false
 
@@ -45,6 +46,32 @@ theorem SessionReach.flushOk (arc : ArcGetMutLaw)
     (by rw [hadv]; exact hCpre.frameUpdate hU hijid (hc.settle _ hs)), ?_⟩
   have hall := ReachAll.frameUpdate hRpre hU
     ((hd.flushOk arc pool catchWorker hc hs.1 hcall cached).append [⟨.flush iid, pre, .Ok (), post, obs⟩])
+  intro j ij' inp'' hj hinp''
+  rw [journal_snoc, hadv] at hj
+  rw [endState_snoc] at hinp''
+  exact hall j ij' inp'' hj hinp''
+
+/-- A flush that returns an error keeps the session invariant: its input's journal entry is poisoned. -/
+theorem SessionReach.flushErr (arc : ArcGetMutLaw) {fullInd : Bool} {p : RustPrefix} {iid : InputId}
+    {pre post : HostState} {e : error_ast.Error error.Diagnostic} {obs : HostObs (.flush iid)}
+    (hR : SessionReach fullInd p) (hstep : StepGraph (endState p) ⟨.flush iid, pre, .Err e, post, obs⟩) :
+    SessionReach fullInd (p ++ [⟨.flush iid, pre, .Err e, post, obs⟩]) := by
+  obtain ⟨hF, inp, inp', hpre, hcall, hU⟩ := hstep
+  obtain ⟨hHpre, hCpre⟩ := hR.inv.frame hF
+  obtain ⟨ij, hij, hijid, hc⟩ := hCpre.entry hpre
+  have hRpre := ReachAll.frame (fullInd := fullInd) hR.input hF
+  obtain ⟨d, hd⟩ := hRpre iid ij inp hij hpre
+  have kept := InputCore.flushEnv arc (fun x t => Leap.Host.mapErrDiag_ok x t)
+    (fun e t => Leap.Host.mapErrDiag_err (T := Unit) e t) hd.core hcall
+  have hp : PoisonedPost inp inp' := ⟨flush_err_poisoned hcall, fun k dd hk => by rw [kept.1]; exact hk⟩
+  have hpost : post.inputs iid = some inp' := by rw [hU.1]; simp
+  have hadv := advance_eq (journal p) ⟨.flush iid, pre, .Err e, post, obs⟩
+  rw [journal_nextEvent] at hadv
+  simp only [advanceAt, hij, hpost] at hadv
+  refine ⟨SessionInv.of_step (hHpre.frameUpdate (by simp [hpre]) hU)
+    (by rw [hadv]; exact hCpre.frameUpdate hU hijid (hc.poison _ hp)), ?_⟩
+  have hall := ReachAll.frameUpdate hRpre hU
+    ((hd.flushErr arc hcall).append [⟨.flush iid, pre, .Err e, post, obs⟩])
   intro j ij' inp'' hj hinp''
   rw [journal_snoc, hadv] at hj
   rw [endState_snoc] at hinp''
