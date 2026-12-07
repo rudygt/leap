@@ -4,6 +4,7 @@ import Layered.Session.Flush
 import Layered.Check.FlushPhys
 import Layered.Check.FlushFields
 import Layered.Nbe.WorldMono
+import Layered.Check.CallDecls
 
 /-!
 # A reachable input across a flush
@@ -11,7 +12,7 @@ import Layered.Nbe.WorldMono
 A successful `flush` of an unpoisoned input with no batch in flight settles its queue: the journal entry's submitted
 records move into its settled cut, every queue is empty afterwards, and the flush keeps the cells, the declarations and
 the frames' journal, so the flushed input carries `InputReach` for the settled entry. The pooled stores come from the
-flush workers' theorem; literal admission and the cached context are the flush's own premises.
+flush workers' theorem and literal admission from `flush_declsClosed`; the cached context is the flush's premise.
 -/
 
 set_option autoImplicit false
@@ -64,7 +65,7 @@ theorem InputReach.flushIdle (arc : ArcGetMutLaw)
     {fullInd : Bool} {p : RustPrefix} {owners : List Nat} {ij : InputJournal} {inp out : parse.Input}
     {d : ReachData} (h : InputReach fullInd p ij inp d) (hc : InputCoupled p owners ij inp)
     (hok : inp.transaction_failed = false) (hnb : d.batch = none) (run : inp.flush = Result.ok (.Ok (), out))
-    (literals : LiteralAdmission out) (cached : CachedContextOK out) :
+    (cached : CachedContextOK out) :
     InputReach fullInd p
       { iid := ij.iid, H := ij.H.appendSubmitted ij.Q, Q := [], frames := ij.frames,
         failed := out.transaction_failed, arenas := captureArenas out,
@@ -122,7 +123,8 @@ theorem InputReach.flushIdle (arc : ArcGetMutLaw)
           live := F.reader hr.live h.core.levels
           phys := flush_physCore mapErr arc.base h.core.store h.core.levels h.core.inst h.core.keys.tables.flush
             hr.phys.1 run
-          literals := literals
+          literals := (flush_declsClosed pool arc.base h.core.keys.tables h.core.store h.core.levels h.core.inst hr.live
+            (h.declsClosed hc hok) hr.phys.1.2.2.2 hr.literals run).2.2
           defer := hdefer.trans hr.defer
           cached := cached
           slots := rfl

@@ -1,6 +1,7 @@
 import Layered.Session.ReachGrow
 import Layered.Session.TermBuilders
 import LeapRefinement.Session.Declare
+import Layered.Check.CallDecls
 
 /-!
 # The builder calls keep the reachable-prefix invariant
@@ -19,11 +20,7 @@ namespace Layered.Session
 
 theorem SessionReach.level (hArc : ArcGetMutLaw) {fullInd : Bool} {p : RustPrefix} {iid : InputId}
     {u : level_ast.Univ} {pre post : HostState} {ret : U32} {obs : HostObs (.level iid u)}
-    (hR : SessionReach fullInd p) (hstep : StepGraph (endState p) ⟨.level iid u, pre, ret, post, obs⟩)
-    (literals : ∀ {inp inp' : parse.Input} {r : U32} {ctx : synthetic.Context} {rows : U32 → Option env.Decl},
-      StoreOK inp.t.u.levels inp.t.scope → LevelArenaWF inp.t.u.levels → InstOK inp.t → EnvOK inp.t inp.env ctx rows →
-      DeclsClosed inp.t inp.env → DepClosed inp → LiteralAdmission inp →
-      parse.Input.level inp u = Result.ok (r, inp') → LiteralAdmission inp') :
+    (hR : SessionReach fullInd p) (hstep : StepGraph (endState p) ⟨.level iid u, pre, ret, post, obs⟩) :
     SessionReach fullInd (p ++ [⟨.level iid u, pre, ret, post, obs⟩]) := by
   obtain ⟨hF, inp, inp', hpre, hcall, hU⟩ := hstep
   obtain ⟨hHpre, hCpre⟩ := hR.inv.frame hF
@@ -41,8 +38,8 @@ theorem SessionReach.level (hArc : ArcGetMutLaw) {fullInd : Bool} {p : RustPrefi
   have hd' : InputReach fullInd (p ++ [⟨.level iid u, pre, ret, post, obs⟩])
       { ij with failed := inp'.transaction_failed, arenas := captureArenas inp' } inp' d := by
     have reach := (hd.ofGrowth (t' := inp'.t) (hinp' ▸ core') (term_level_arena_growth hl)
-      fun hok => hinp' ▸ literals hd.core.store hd.core.levels hd.core.inst (hd.ready hok).live (hd.declsClosed hc hok)
-        (hd.ready hok).phys.1.2.2.2 (hd.ready hok).literals hcall).append [⟨.level iid u, pre, ret, post, obs⟩]
+      fun hok => hinp' ▸ (level_declsClosed hd.core.store hd.core.levels hd.core.inst (hd.ready hok).live
+        (hd.declsClosed hc hok) (hd.ready hok).phys.1.2.2.2 (hd.ready hok).literals hcall).2.2).append [⟨.level iid u, pre, ret, post, obs⟩]
     rw [← hinp'] at reach
     exact reach.setJournal _ _
   refine ⟨SessionInv.of_step (hHpre.frameUpdate (by simp [hpre]) hU)
@@ -56,10 +53,7 @@ theorem SessionReach.level (hArc : ArcGetMutLaw) {fullInd : Bool} {p : RustPrefi
 theorem SessionReach.node {fullInd : Bool} {p : RustPrefix} {iid : InputId} {e : expr_ast.Node}
     {pre post : HostState} {ret : U32} {obs : HostObs (.node iid e)}
     (hR : SessionReach fullInd p) (hstep : StepGraph (endState p) ⟨.node iid e, pre, ret, post, obs⟩)
-    (hlive : LiveEvent ⟨.node iid e, pre, ret, post, obs⟩)
-    (literals : ∀ {inp inp' : parse.Input} {r : U32} {ctx : synthetic.Context} {rows : U32 → Option env.Decl},
-      StoreOK inp.t.u.levels inp.t.scope → EnvOK inp.t inp.env ctx rows → DeclsClosed inp.t inp.env → DepClosed inp →
-      LiteralAdmission inp → parse.Input.node inp e = Result.ok (r, inp') → LiteralAdmission inp') :
+    (hlive : LiveEvent ⟨.node iid e, pre, ret, post, obs⟩) :
     SessionReach fullInd (p ++ [⟨.node iid e, pre, ret, post, obs⟩]) := by
   obtain ⟨hF, inp, inp', hpre, hcall, hU⟩ := hstep
   obtain ⟨hHpre, hCpre⟩ := hR.inv.frame hF
@@ -83,8 +77,8 @@ theorem SessionReach.node {fullInd : Bool} {p : RustPrefix} {iid : InputId} {e :
   have hd' : InputReach fullInd (p ++ [⟨.node iid e, pre, ret, post, obs⟩])
       { ij with failed := inp'.transaction_failed, arenas := captureArenas inp' } inp' d := by
     have reach := (hd.ofGrowth (t' := inp'.t) (hinp' ▸ core') (term_node_arena_growth hn)
-      fun hok => hinp' ▸ literals hd.core.store (hd.ready hok).live (hd.declsClosed hc hok) (hd.ready hok).phys.1.2.2.2
-        (hd.ready hok).literals hcall).append [⟨.node iid e, pre, ret, post, obs⟩]
+      fun hok => hinp' ▸ (node_declsClosed hd.core.store (hd.ready hok).live (hd.declsClosed hc hok)
+        (hd.ready hok).phys.1.2.2.2 (hd.ready hok).literals hcall).2.2).append [⟨.node iid e, pre, ret, post, obs⟩]
     rw [← hinp'] at reach
     exact reach.setJournal _ _
   refine ⟨SessionInv.of_step (hHpre.frameUpdate (by simp [hpre]) hU)

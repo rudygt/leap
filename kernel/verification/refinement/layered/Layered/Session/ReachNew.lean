@@ -4,6 +4,7 @@ import Layered.Check.EntryPhysNew
 import Layered.Check.NameBuilderVerdicts
 import Layered.Check.Transaction
 import LeapRefinement.Session.Queries
+import Layered.Check.CallFacts
 
 /-!
 # A fresh input
@@ -95,9 +96,7 @@ theorem input_new_reach (hArc : ArcGetMutLaw) (hnew : parse.Input.new threads = 
 
 theorem SessionReach.newInput (hArc : ArcGetMutLaw) {fullInd : Bool} {p : RustPrefix}
     {pre post : HostState} {ret : InputId} {obs : HostObs (.newInput threads)}
-    (hR : SessionReach fullInd p) (hstep : StepGraph (endState p) ⟨.newInput threads, pre, ret, post, obs⟩)
-    (fresh : ∀ {inp : parse.Input}, parse.Input.new threads = Result.ok inp →
-      CachedContextOK inp ∧ HolderOK inp.t inp.env inp.base_verdicts.1 inp.base_verdicts.2) :
+    (hR : SessionReach fullInd p) (hstep : StepGraph (endState p) ⟨.newInput threads, pre, ret, post, obs⟩) :
     SessionReach fullInd (p ++ [⟨.newInput threads, pre, ret, post, obs⟩]) := by
   have hI' := (step_newInput_of hstep hR.inv fun _ hnew => input_new_drained hnew).1
   refine ⟨hI', ?_⟩
@@ -109,7 +108,7 @@ theorem SessionReach.newInput (hArc : ArcGetMutLaw) {fullInd : Bool} {p : RustPr
   simp only [advanceAt, hpost] at hadv
   have hRpre := ReachAll.frame (fullInd := fullInd) hR.input hF
   have hd := input_new_reach (fullInd := fullInd) (p := p ++ [⟨.newInput threads, pre, pre.nextInputId, post, obs⟩])
-    hArc hnew (fresh hnew).1 (fresh hnew).2 pre.nextInputId
+    hArc hnew (input_new_facts hnew).1 (input_new_facts hnew).baseHolder pre.nextInputId
   have hall := ReachAll.update hRpre hin hd
   intro j ij' inp'' hj hinp''
   rw [journal_snoc, hadv] at hj

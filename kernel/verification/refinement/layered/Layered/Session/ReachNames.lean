@@ -2,6 +2,7 @@ import Layered.Session.ReachBuilders
 import Layered.Session.Names
 import Layered.Session.Spelling
 import LeapRefinement.Session.Declare
+import Layered.Check.CallDecls
 
 /-!
 # A reachable input across growth of its name tables
@@ -213,10 +214,6 @@ theorem SessionReach.strName {fullInd : Bool} {p : RustPrefix} {iid : InputId} {
     {pre post : HostState} {ret : U32} {obs : HostObs (.strName iid pfx s)}
     (hR : SessionReach fullInd p) (hstep : StepGraph (endState p) ⟨.strName iid pfx s, pre, ret, post, obs⟩)
     (hlive : LiveEvent ⟨.strName iid pfx s, pre, ret, post, obs⟩)
-    (literals : ∀ {inp inp' : parse.Input} {r : U32} {hs : s.toUTF8.size ≤ Usize.max} {ctx : synthetic.Context}
-      {rows : U32 → Option env.Decl}, NameTablesOK inp.env → StoreOK inp.t.u.levels inp.t.scope →
-      EnvOK inp.t inp.env ctx rows → DeclsClosed inp.t inp.env → DepClosed inp → LiteralAdmission inp →
-      parse.Input.str_name inp pfx (stringToStr s hs) = Result.ok (r, inp') → LiteralAdmission inp')
     (cached : ∀ {inp inp' : parse.Input} {r : U32} {hs : s.toUTF8.size ≤ Usize.max} {ctx : synthetic.Context}
       {rows : U32 → Option env.Decl}, NameTablesOK inp.env → inp.env.name_map.flat = none →
       EnvOK inp.t inp.env ctx rows → mapLen inp.views.«local» = Result.ok 0#usize → CachedContextOK inp →
@@ -243,8 +240,8 @@ theorem SessionReach.strName {fullInd : Bool} {p : RustPrefix} {iid : InputId} {
   have hd' : InputReach fullInd (p ++ [⟨.strName iid pfx s, pre, ret, post, obs⟩])
       { ij with failed := inp'.transaction_failed, arenas := captureArenas inp' } inp' d := by
     have reach := (hd.ofNames (ev' := inp'.env) (hinp' ▸ core') (NamesStep.intern hd.core.keys.tables hn)
-      (fun hok => hinp' ▸ literals hd.core.keys.tables hd.core.store (hd.ready hok).live (hd.declsClosed hc hok)
-        (hd.ready hok).phys.1.2.2.2 (hd.ready hok).literals hcall)
+      (fun hok => hinp' ▸ (str_name_declsClosed hd.core.keys.tables hd.core.store (hd.ready hok).live (hd.declsClosed hc hok)
+        (hd.ready hok).phys.1.2.2.2 (hd.ready hok).literals hcall).2.2)
       (fun hok => hinp' ▸ cached hd.core.keys.tables hd.core.unpacked.2.2.2.2.2.2.1 (hd.ready hok).live
         hd.core.views.localMap.1 (hd.ready hok).cached hcall)).append [⟨.strName iid pfx s, pre, ret, post, obs⟩]
     rw [← hinp'] at reach
@@ -261,10 +258,6 @@ theorem SessionReach.numName {fullInd : Bool} {p : RustPrefix} {iid : InputId} {
     {pre post : HostState} {ret : U32} {obs : HostObs (.numName iid pfx k)}
     (hR : SessionReach fullInd p) (hstep : StepGraph (endState p) ⟨.numName iid pfx k, pre, ret, post, obs⟩)
     (hlive : LiveEvent ⟨.numName iid pfx k, pre, ret, post, obs⟩)
-    (literals : ∀ {inp inp' : parse.Input} {r : U32} {ctx : synthetic.Context}
-      {rows : U32 → Option env.Decl}, NameTablesOK inp.env → StoreOK inp.t.u.levels inp.t.scope →
-      EnvOK inp.t inp.env ctx rows → DeclsClosed inp.t inp.env → DepClosed inp → LiteralAdmission inp →
-      parse.Input.num_name inp pfx k = Result.ok (r, inp') → LiteralAdmission inp')
     (cached : ∀ {inp inp' : parse.Input} {r : U32} {ctx : synthetic.Context}
       {rows : U32 → Option env.Decl}, NameTablesOK inp.env → inp.env.name_map.flat = none →
       EnvOK inp.t inp.env ctx rows → mapLen inp.views.«local» = Result.ok 0#usize → CachedContextOK inp →
@@ -291,8 +284,8 @@ theorem SessionReach.numName {fullInd : Bool} {p : RustPrefix} {iid : InputId} {
   have hd' : InputReach fullInd (p ++ [⟨.numName iid pfx k, pre, ret, post, obs⟩])
       { ij with failed := inp'.transaction_failed, arenas := captureArenas inp' } inp' d := by
     have reach := (hd.ofNames (ev' := inp'.env) (hinp' ▸ core') (NamesStep.intern hd.core.keys.tables hn)
-      (fun hok => hinp' ▸ literals hd.core.keys.tables hd.core.store (hd.ready hok).live (hd.declsClosed hc hok)
-        (hd.ready hok).phys.1.2.2.2 (hd.ready hok).literals hcall)
+      (fun hok => hinp' ▸ (num_name_declsClosed hd.core.keys.tables hd.core.store (hd.ready hok).live (hd.declsClosed hc hok)
+        (hd.ready hok).phys.1.2.2.2 (hd.ready hok).literals hcall).2.2)
       (fun hok => hinp' ▸ cached hd.core.keys.tables hd.core.unpacked.2.2.2.2.2.2.1 (hd.ready hok).live
         hd.core.views.localMap.1 (hd.ready hok).cached hcall)).append [⟨.numName iid pfx k, pre, ret, post, obs⟩]
     rw [← hinp'] at reach
