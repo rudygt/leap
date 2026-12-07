@@ -1076,7 +1076,7 @@ private theorem peel_apps_loop0_spec {W : World} {self : nbe.View}
       obtain ⟨rfl, rfl, rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
       obtain ⟨added, hsp2, hchain⟩ := peel_apps_loop0_loop0_spec hnode hinner
       have hsp1Val : spill1.val = buf.val := by
-        simpa [hspNil, Array.to_slice] using Leap.Refinement.Models.vec_extend_from_slice_u32_val hext
+        simpa [hspNil, Array.to_slice] using Leap.Refinement.Models.vec_extend_from_slice_val (fun _ => rfl) hext
       have htake : buf.val.take n.val = buf.val := by
         have hn16 : n.val = 16 := by rw [hfull, hsp16]
         rw [hn16, List.take_of_length_le (by omega)]

@@ -450,7 +450,7 @@ theorem decodeKind_quot {b : ByteArray} {d : Directory} {tag x y z : Nat} {q : L
     decodeKind b d tag (x :: y :: z :: q) = some (.quotient s) := by
   unfold decodeKind
   split
-  all_goals first | omega | exact absurd htag (by assumption) | skip
+  all_goals try (first | omega | exact absurd htag (by assumption))
   exact bind_some_of rfl (bind_some_of rfl (bind_some_of rfl (bind_some_of hb (bind_some_of hu rfl))))
 
 theorem decodeKind_former {b : ByteArray} {d : Directory} {tag a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 : Nat}
@@ -460,7 +460,7 @@ theorem decodeKind_former {b : ByteArray} {d : Directory} {tag a0 a1 a2 a3 a4 a5
       some (.former a0 a1 cs (a2 ≠ 0) (a7 ≠ 0) a8 al a9 a10) := by
   unfold decodeKind
   split
-  all_goals first | omega | exact absurd htag (by assumption) | skip
+  all_goals try (first | omega | exact absurd htag (by assumption))
   simp only [idx, List.getElem?_cons_zero, List.getElem?_cons_succ, Option.bind_eq_bind, Option.bind_some,
     hc, ha]
   rfl
@@ -476,7 +476,7 @@ theorem decodeKind_rec {b : ByteArray} {d : Directory} {tag a0 a1 a2 a3 a4 a5 a6
   simp only [idx, Option.bind_eq_bind] at hr
   unfold decodeKind
   split
-  all_goals first | omega | exact absurd htag (by assumption) | skip
+  all_goals try (first | omega | exact absurd htag (by assumption))
   simp only [idx, List.getElem?_cons_zero, List.getElem?_cons_succ, Option.bind_eq_bind, Option.bind_some,
     hn', ite_false, hw, hr]
   rfl
@@ -507,7 +507,7 @@ theorem decodeIdentity_theorem {w0 w1 w2 w3 : Nat} (hk : k = 5) :
   rw [show idx (k :: w0 :: w1 :: w2 :: w3 :: q) 0 = some k from rfl]
   simp only [Option.bind_eq_bind, Option.bind_some]
   split
-  all_goals first | omega | exact absurd hk (by assumption) | skip
+  all_goals try (first | omega | exact absurd hk (by assumption))
   rw [show ((List.range 4).mapM fun j => idx (5 :: w0 :: w1 :: w2 :: w3 :: q) (j + 1)) = some [w0, w1, w2, w3]
     from rfl]
   rfl
@@ -520,7 +520,7 @@ theorem decodeIdentity_former {a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 : Nat} {cs al : Li
   rw [show idx (k :: a1 :: a2 :: a3 :: a4 :: a5 :: a6 :: a7 :: a8 :: a9 :: a10 :: q) 0 = some k from rfl]
   simp only [Option.bind_eq_bind, Option.bind_some]
   split
-  all_goals first | omega | exact absurd hk (by assumption) | skip
+  all_goals try (first | omega | exact absurd hk (by assumption))
   simp only [idx, List.getElem?_cons_zero, List.getElem?_cons_succ, Option.bind_some,
     hc, ha]
   rfl

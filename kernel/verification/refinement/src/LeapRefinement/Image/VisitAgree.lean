@@ -94,9 +94,7 @@ theorem uncachedBase_fun {D T : Type} {dec : Kernel.storage.Decoder D T}
   rcases h with ⟨hl, rfl⟩ | ⟨hge, fl, hfl, ⟨hp, hpk⟩ | ⟨hp, -, hdec⟩⟩ <;>
   rcases h' with ⟨hl', rfl⟩ | ⟨hge', fl', hfl', ⟨hp', hpk'⟩ | ⟨hp', -, hdec'⟩⟩
   · rfl
-  all_goals first
-    | (exfalso; omega)
-    | skip
+  all_goals try (exfalso; omega)
   all_goals (rw [hfl] at hfl'; cases hfl')
   · rw [hpk] at hpk'
     have := Result.ok_injective hpk'

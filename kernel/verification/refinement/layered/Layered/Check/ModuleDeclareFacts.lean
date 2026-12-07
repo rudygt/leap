@@ -337,7 +337,7 @@ private theorem enter_module_direct_imports_of_identity {before after : parse.In
               have hO1Eq : o1 = some idVal := Result.ok_injective (hO1.symm.trans hId)
               subst hO1Eq
               simp only [core.option.Option.is_some, Option.isSome, ↓reduceIte] at hV
-              have hExt := Leap.Refinement.Models.vec_extend_from_slice_u32_val hV
+              have hExt := Leap.Refinement.Models.vec_extend_from_slice_val (fun _ => rfl) hV
               intro p hp
               rw [hViewsEq]
               dsimp only

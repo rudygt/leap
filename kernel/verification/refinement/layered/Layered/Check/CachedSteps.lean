@@ -2,6 +2,7 @@ import Layered.Check.CallFacts
 import Layered.Check.CheckBlockBasics
 import Layered.Check.FlushOwner
 import Layered.Check.FlushFields
+import Layered.Check.StageTrack
 
 /-!
 # The cached context across the M1 calls
@@ -154,8 +155,9 @@ theorem intern_name_lookup {ev ev' : env.Environment} {key : env.NameKey} {n : U
 /-- Interning a name keeps the cache: the declarations, the install counter, the context and the views stay,
 and a text that changes its lookup was unbound and is now bound to a fresh name without a declaration. -/
 theorem cached_intern {inp : parse.Input} {ev' : env.Environment} {key : env.NameKey} {n : U32}
-    {rows : U32 → Option env.Decl} (h : CachedContextOK inp) (hnt : NameTablesOK inp.env)
-    (hflat : inp.env.name_map.flat = none) (hE : EnvOK inp.t inp.env inp.context rows)
+    {rows : U32 → Option env.Decl} {ctx : synthetic.Context} (h : CachedContextOK inp)
+    (hnt : NameTablesOK inp.env)
+    (hflat : inp.env.name_map.flat = none) (hE : EnvOK inp.t inp.env ctx rows)
     (hloc : storage.Map.impl.len U32.Insts.CoreHashHash core.cmp.EqU32
       U32.Insts.Leap_kernelStorageStableHash inp.views.«local» = Result.ok 0#usize)
     (hrun : env.Environment.intern_name inp.env key = Result.ok (n, ev')) :
@@ -182,8 +184,9 @@ theorem cached_intern {inp : parse.Input} {ev' : env.Environment} {key : env.Nam
 
 /-- `parse.Input.str_name` keeps the cache. -/
 theorem cached_str_name {inp inp' : parse.Input} {pre n : U32} {part : Str} {rows : U32 → Option env.Decl}
+    {ctx : synthetic.Context}
     (h : CachedContextOK inp) (hnt : NameTablesOK inp.env) (hflat : inp.env.name_map.flat = none)
-    (hE : EnvOK inp.t inp.env inp.context rows)
+    (hE : EnvOK inp.t inp.env ctx rows)
     (hloc : storage.Map.impl.len U32.Insts.CoreHashHash core.cmp.EqU32
       U32.Insts.Leap_kernelStorageStableHash inp.views.«local» = Result.ok 0#usize)
     (hrun : parse.Input.str_name inp pre part = Result.ok (n, inp')) : CachedContextOK inp' := by
@@ -196,9 +199,9 @@ theorem cached_str_name {inp inp' : parse.Input} {pre n : U32} {part : Str} {row
 
 /-- `parse.Input.num_name` keeps the cache. -/
 theorem cached_num_name {inp inp' : parse.Input} {pre n : U32} {part : num_bigint.biguint.BigUint}
-    {rows : U32 → Option env.Decl}
+    {rows : U32 → Option env.Decl} {ctx : synthetic.Context}
     (h : CachedContextOK inp) (hnt : NameTablesOK inp.env) (hflat : inp.env.name_map.flat = none)
-    (hE : EnvOK inp.t inp.env inp.context rows)
+    (hE : EnvOK inp.t inp.env ctx rows)
     (hloc : storage.Map.impl.len U32.Insts.CoreHashHash core.cmp.EqU32
       U32.Insts.Leap_kernelStorageStableHash inp.views.«local» = Result.ok 0#usize)
     (hrun : parse.Input.num_name inp pre part = Result.ok (n, inp')) : CachedContextOK inp' := by
@@ -477,9 +480,9 @@ theorem cached_flush
     (hMapErrOk : ∀ r t t',
       core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure r t =
         Result.ok (.Ok (), t') → r = .Ok () ∧ t' = t)
-    {inp inp' : parse.Input} {rows : U32 → Option env.Decl} (h : CachedContextOK inp)
+    {inp inp' : parse.Input} {rows : U32 → Option env.Decl} {ctx : synthetic.Context} (h : CachedContextOK inp)
     (hs : StoreOK inp.t.u.levels inp.t.scope) (hl : LevelArenaWF inp.t.u.levels) (hi : InstOK inp.t)
-    (hnt : NameTablesOK inp.env) (hE : EnvOK inp.t inp.env inp.context rows)
+    (hnt : NameTablesOK inp.env) (hE : EnvOK inp.t inp.env ctx rows)
     (run : inp.flush = Result.ok (.Ok (), inp')) : CachedContextOK inp' := by
   obtain ⟨-, -, -, -, -, F⟩ := flush_owner_frame hPool hArcGetMut hMapErrOk hs hl hi hnt.flush hE run
   have hreset := (flush_verdict_fields hMapErrOk run).1
@@ -546,5 +549,108 @@ theorem finish_package_source {inp : parse.Input} {r} {p : core.result.Result Un
   unfold parse.Input.finish_package at h
   unwind h
   all_goals (cases Result.ok_injective h; rfl)
+
+/-- `check_dependencies` keeps a tracked cache. -/
+theorem check_dependencies_track {inp out : parse.Input} {e : U32}
+    {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
+    (h : parse.Input.check_dependencies inp e = Result.ok (r, out)) (T : CacheTracked inp) : CacheTracked out := by
+  have c := check_dependencies_install_core h
+  have hrs := c.2.2.2.2.2.2.1
+  simp only [Prod.mk.injEq] at hrs
+  exact T.congr c.2.1 c.2.2.2.2.1 c.vtf.1 hrs.1 hrs.2 c.2.2.2.2.2.1
+
+theorem validate_all_loop0_loop0_track («name» : U32) (iter1 : std.collections.hash.set.IntoIter U32 alloc.alloc.Global)
+    (name1 : U32) (declaration1 : alloc.sync.Arc env.Decl) (i i1 i2 i3 : Usize) (rules : alloc.vec.Vec env.Rule)
+    (b : Bool) (i4 i5 : U32) (v : alloc.vec.Vec U32) (i6 : U32) (b1 b2 : Bool)
+    (o : Option (alloc.sync.Arc env.Identity)) :
+    ∀ (iter : core.slice.iter.Iter env.Rule) (input : parse.Input)
+      (res : _root_.Sum parse.Input ((core.result.Result Unit (error_ast.Error error.Diagnostic)) × parse.Input)),
+      inductive.validate_all_loop0_loop0 iter input «name» iter1 name1 declaration1 i i1 i2 i3 rules b i4 i5 v i6
+        b1 b2 o = Result.ok res →
+      CacheTracked input → CacheTracked (match res with | .inl x => x | .inr p => p.2) := by
+  partial_induct inductive.validate_all_loop0_loop0
+  intro loop ih iter input res h T
+  obtain ⟨⟨o1, iter2⟩, -, h⟩ := bind_eq_ok h
+  try simp only [Aeneas.Std.uncurry_apply_pair] at h
+  cases o1 with
+  | none => cases Result.ok_injective h; exact T
+  | some rule =>
+    obtain ⟨⟨r, input1⟩, hcd, h⟩ := bind_eq_ok h
+    try simp only [Aeneas.Std.uncurry_apply_pair] at h
+    have T1 := check_dependencies_track hcd T
+    cases r with
+    | Ok _ => exact ih _ _ _ h T1
+    | Err _ => cases Result.ok_injective h; exact T1
+
+theorem validate_all_loop0_track :
+    ∀ (iter : std.collections.hash.set.IntoIter U32 alloc.alloc.Global) (input : parse.Input)
+      (res : (core.result.Result Unit (error_ast.Error error.Diagnostic)) × parse.Input),
+      inductive.validate_all_loop0 iter input = Result.ok res → CacheTracked input → CacheTracked res.2 := by
+  partial_induct inductive.validate_all_loop0
+  intro loop ih iter input res h T
+  obtain ⟨⟨o, iter1⟩, -, h⟩ := bind_eq_ok h
+  try simp only [Aeneas.Std.uncurry_apply_pair] at h
+  cases o with
+  | none => cases Result.ok_injective h; exact T
+  | some nm =>
+    obtain ⟨m, -, h⟩ := bind_eq_ok h
+    obtain ⟨o1, -, h⟩ := bind_eq_ok h
+    obtain ⟨r, -, h⟩ := bind_eq_ok h
+    cases r with
+    | Err e =>
+      obtain ⟨e1, -, h⟩ := bind_eq_ok h
+      cases Result.ok_injective h
+      exact T
+    | Ok val =>
+      simp only [lift, alloc.sync.Arc.clone, alloc.sync.Arc.deref, bind_ok] at h
+      obtain ⟨⟨r1, input1⟩, hcd, h⟩ := bind_eq_ok h
+      try simp only [Aeneas.Std.uncurry_apply_pair] at h
+      have T1 := check_dependencies_track hcd T
+      cases r1 with
+      | Err _ => cases Result.ok_injective h; exact T1
+      | Ok _ =>
+        obtain ⟨s, hs, h⟩ := bind_eq_ok h
+        have hS : (∀ p, s = .inl p → CacheTracked p.1) ∧ (∀ p, s = .inr p → CacheTracked p.2) := by
+          split at hs
+          · obtain ⟨iter2, -, hs⟩ := bind_eq_ok hs
+            obtain ⟨s1, hs1, hs⟩ := bind_eq_ok hs
+            have L := validate_all_loop0_loop0_track _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hs1 T1
+            cases s1 with
+            | inl i5 =>
+              cases Result.ok_injective hs
+              exact ⟨fun p hp => (by cases hp; exact L), fun p hp => (by cases hp)⟩
+            | inr q =>
+              cases Result.ok_injective hs
+              exact ⟨fun _ hp => (by cases hp), fun p hp => (by cases hp; exact L)⟩
+          · cases Result.ok_injective hs
+            exact ⟨fun p hp => (by cases hp; exact T1), fun p hp => (by cases hp)⟩
+        cases s with
+        | inr p =>
+          have Tp := hS.2 p rfl
+          cases Result.ok_injective h
+          exact Tp
+        | inl p =>
+          obtain ⟨input2, iter2⟩ := p
+          have T2 : CacheTracked input2 := hS.1 _ rfl
+          try simp only [Aeneas.Std.uncurry_apply_pair] at h
+          obtain ⟨⟨ctx, input3⟩, hctx, h⟩ := bind_eq_ok h
+          try simp only [Aeneas.Std.uncurry_apply_pair] at h
+          have T3 := T2.capture hctx
+          obtain ⟨⟨r2, t⟩, -, h⟩ := bind_eq_ok h
+          try simp only [Aeneas.Std.uncurry_apply_pair] at h
+          have T4 : CacheTracked { input3 with t } := T3.congr rfl rfl rfl rfl rfl rfl
+          cases r2 with
+          | Ok _ => exact ih _ _ _ h T4
+          | Err _ => cases Result.ok_injective h; exact T4
+
+/-- `validate_all` keeps a tracked cache: dependency checks frame it, each validation captures the context and
+writes only the terms. -/
+theorem validate_all_track {inp out : parse.Input}
+    {used : std.collections.hash.set.HashSet U32 rustc_hash.FxBuildHasher alloc.alloc.Global}
+    {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
+    (h : inductive.validate_all inp used = Result.ok (r, out)) (T : CacheTracked inp) : CacheTracked out := by
+  unfold inductive.validate_all at h
+  obtain ⟨iter, -, h⟩ := bind_eq_ok h
+  exact validate_all_loop0_track _ _ _ h T
 
 end Layered.Check

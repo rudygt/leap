@@ -318,7 +318,6 @@ theorem writer_end_section {W : Type} {wi : Kernel.core.io.write.Write W}
   · rename_i hz
     obtain ⟨i3, hi3, h⟩ := bind_eq_ok h
     have hi3v := rem_val (by decide) hi3
-    try simp only [lift, Std.bind_ok] at h
     obtain ⟨i5, hi5, h⟩ := bind_eq_ok h
     have hi5v := rem_val (by decide) hi5
     have h8 : (8#u64 : U64).val = 8 := rfl
@@ -746,7 +745,6 @@ theorem finish_entries_loop :
     simp only [Array.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter] at hit2
     rw [← Result.ok_injective hit2, Array.make_val] at hhd1
     have e1 := finish_entry_words _ _ _ hhd1
-    try simp only [lift, Std.bind_ok] at h
     have e2 := ih c hd1 r _ (by rw [hcv]; simp at hlen; rw [show (1#usize : Usize).val = 1 from rfl]; omega) h
     rw [e2, e1, hcv, show (1#usize : Usize).val = 1 from rfl]
     have hw1 : UScalar.cast UScalarTy.U64 (Usize.wrapping_add cnt 1#usize) = u64of (cnt.val + 1) := by
@@ -1060,8 +1058,6 @@ theorem writer_finish_header {W : Type} {wi : Kernel.core.io.write.Write W}
     have := hfpb.symm.trans hfp
     exact Result.ok_injective this
   subst hfpv
-  try simp only [uncurry_apply_pair, lift, Std.bind_ok,
-    Array.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter] at h
   obtain ⟨h4, hh4, h⟩ := bind_eq_ok h
   obtain ⟨it2, hit2, h⟩ := bind_eq_ok h
   have hit2v : it2 = ⟨⟨x.lens.val⟩, 0#usize⟩ := (Result.ok_injective hit2).symm

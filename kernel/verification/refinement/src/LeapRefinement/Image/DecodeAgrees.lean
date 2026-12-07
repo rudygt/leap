@@ -568,7 +568,6 @@ theorem utf8Error_char (c : Char) (l1 l2 : List U8)
     rw [List.cons_append, List.cons_append, List.nil_append, StdModel.utf8Error.eq_def]
     try simp only
     rw [ite_eq_right (by omega), ite_eq_left (by omega)]
-    try simp only
     rw [ite_eq_left (by omega)]
     rfl
   split at h
@@ -582,9 +581,7 @@ theorem utf8Error_char (c : Char) (l1 l2 : List U8)
       StdModel.utf8Error.eq_def]
     try simp only
     rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_left (by omega)]
-    try simp only
     rw [ite_eq_left (by split_ifs <;> omega)]
-    try simp only
     rw [ite_eq_left (by omega)]
     rfl
   · rcases l1 with _ | ⟨a, _ | ⟨b, _ | ⟨e, _ | ⟨f, _ | ⟨x, rest⟩⟩⟩⟩⟩ <;>
@@ -598,11 +595,8 @@ theorem utf8Error_char (c : Char) (l1 l2 : List U8)
       StdModel.utf8Error.eq_def]
     try simp only
     rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_left (by omega)]
-    try simp only
     rw [ite_eq_left (by split_ifs <;> omega)]
-    try simp only
     rw [ite_eq_left (by omega)]
-    try simp only
     rw [ite_eq_left (by omega)]
     rfl
 
