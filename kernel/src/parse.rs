@@ -738,9 +738,9 @@ impl Input {
                         }
                         if ok {
                             let n = self.visible_constant(n);
-                            let us: Box<[Level]> = match heap {
-                                Some(v) => v.into_boxed_slice(),
-                                None => Box::from(&stack[..src.len()]),
+                            let us = match heap {
+                                Some(v) => v.into(),
+                                None => universe_args(&stack[..src.len()]),
                             };
                             let e = self.t.import_node(Node::Const(n, us));
                             self.exprs.dense.push(e);
@@ -1041,9 +1041,9 @@ impl Input {
                 let len = c.line_end()?;
                 self.exprs.fresh(id)?;
                 let n = self.visible_constant(n);
-                let us: Box<[Level]> = match heap {
-                    Some(v) => v.into_boxed_slice(),
-                    None => Box::from(&stack[..count]),
+                let us = match heap {
+                    Some(v) => v.into(),
+                    None => universe_args(&stack[..count]),
                 };
                 let e = self.t.import_node(Node::Const(n, us));
                 self.exprs.dense.push(e);
