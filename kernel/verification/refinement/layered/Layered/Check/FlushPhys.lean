@@ -126,4 +126,36 @@ theorem flush_physCore
 
 #print axioms flush_physCore
 
+/-- A successful submission keeps the physical tables between entry points. -/
+theorem submit_physCore
+    (hMapErrOk : ∀ r t t',
+      core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure r t =
+        Result.ok (.Ok (), t') → r = .Ok () ∧ t' = t)
+    (hArcGetMut : ∀ {α : Type} (x : storage.Base α) (o : Option (storage.Base α))
+      (back : Option (storage.Base α) → storage.Base α),
+      alloc.sync.Arc.get_mut alloc.alloc.Global x = Result.ok (o, back) →
+      (o = none ∧ back none = x) ∨ (o = some x ∧ ∀ y, back (some y) = y))
+    {inp inp' : parse.Input} {sb : Usize}
+    (hok : StoreOK inp.t.u.levels inp.t.scope) (hlw : LevelArenaWF inp.t.u.levels) (hinst : InstOK inp.t)
+    (hnt : FlushNameTablesOK inp.env) (hP : PhysCore inp)
+    (h : parse.Input.submit inp sb = Result.ok (.Ok (), inp')) :
+    PhysCore inp' := by
+  obtain ⟨hT, hrec, hown, hdc⟩ := hP
+  obtain ⟨hMF1, -, hrd1, -, hown1, hok1, hlw1, hinst1, hcn1, hcl1, -, -, -, -, -, hck1, hnt1, -⟩ :=
+    submit_dep_frame hMapErrOk hArcGetMut hok hlw hinst hnt h
+  have hdc1 := (submit_depClosed hMapErrOk hArcGetMut hok hlw hinst hnt hdc h).1
+  have hK : ArenaExtends inp.env.name_keys inp'.env.name_keys := arenaExtends_of_cells hck1
+  have hxN : ArenaExtends inp.t.scope.nodes inp'.t.scope.nodes := arenaExtends_of_cells hcn1
+  have hxL : ArenaExtends inp.t.u.levels inp'.t.u.levels := arenaExtends_of_cells hcl1
+  have hT' : IngestTablesOK inp' := by
+    obtain ⟨tn, tl, tx⟩ := hT
+    refine ⟨?_, ?_, ?_⟩
+    · rw [hMF1.1]; exact tn.mono fun _ h => NameOK.mono hK h
+    · rw [hMF1.2.1]; exact tl.mono fun _ ⟨u, hc⟩ => ⟨u, hxL _ _ hc⟩
+    · rw [hMF1.2.2.1]; exact tx.mono fun _ ⟨raw, hraw, h0⟩ => ⟨raw, hraw.mono hxN, h0⟩
+  refine ⟨hT', hrd1.trans hrec, ?_, hdc1⟩
+  rcases hown1 with h1 | h1
+  · rw [h1]; exact hown
+  · exact h1
+
 end Layered.Check
