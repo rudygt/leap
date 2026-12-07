@@ -238,6 +238,11 @@ private theorem submit_jobs_reader_fields {a b : parse.Input} {budget}
       have projected := congrArg flushReaderFields fields
       exact projected
 
+/-- A dispatch keeps whether a context reset is pending. -/
+theorem submit_jobs_context_reset {a b : parse.Input} {budget}
+    (run : a.submit_jobs budget = Result.ok (.Ok (), b)) : b.context_reset = a.context_reset :=
+  congrArg Prod.fst (submit_jobs_reader_fields run)
+
 private theorem submit_jobs_installs {a b : parse.Input} {budget}
     (run : a.submit_jobs budget = Result.ok (.Ok (), b)) :
     b.env.synthetic_installs = a.env.synthetic_installs := by

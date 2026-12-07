@@ -211,8 +211,12 @@ theorem staticWorld_natOp_of_cell {t0 t1 : term.Terms} {ev0 ev1 : env.Environmen
     · rename_i h2; exact (h1 (hNatEq.mpr h2)).elim
     · rfl
 
-theorem storePool_extend_rows
-    {inp inp' : parse.Input} {rows rows' : U32 → Option env.Decl}
+/-- A pooled or returned store eligible before a call that grows the terms, the names and the rows, and moves the cached
+context and the queued jobs only to a fresh generation or to readers that were eligible before, is eligible after it. A
+batch in flight afterwards was in flight before, read at its own environment, so its jobs move with the terms alone;
+that move needs the level arenas well formed on both sides. -/
+theorem StorePoolEntryOK.extend
+    {inp inp' : parse.Input} {rows rows' : U32 → Option env.Decl} {s : nbe.Store}
     (hE : EnvOK inp.t inp.env inp.context rows)
     (hE' : EnvOK inp'.t inp'.env inp'.context rows')
     (hxN : ArenaExtends inp.t.scope.nodes inp'.t.scope.nodes)
@@ -220,22 +224,19 @@ theorem storePool_extend_rows
     (hxNm : ArenaExtends inp.env.names inp'.env.names)
     (hxK : ArenaExtends inp.env.name_keys inp'.env.name_keys)
     (hSub : ∀ n d, rows n = some d → rows' n = some d)
-    (hStoresEq : inp'.stores = inp.stores)
     (hGenLe : inp.generations.val ≤ inp'.generations.val)
     (hCtxStep : (inp'.context = inp.context ∧ (inp'.context_reset = false → inp.context_reset = false)) ∨
       inp.generations.val < inp'.context.generation.val)
     (hJobsStep : ∀ j ∈ inp'.jobs.val, j ∈ inp.jobs.val ∨
       (j.context = inp'.context ∧ (inp'.context = inp.context → inp.context_reset = false)))
-    (hPb : inp'.pending_batch = none)
-    (hStoreAuth : ∀ s ∈ inp.stores.val, s.generation ≠ none →
+    (hPb : ∀ pb, inp'.pending_batch = some pb →
+      inp.pending_batch = some pb ∧ InMemoryArenaWF inp.t.u.levels ∧ InMemoryArenaWF inp'.t.u.levels)
+    (hStoreAuth : s.generation ≠ none →
       ∀ ctx, ctx.live = false → s.generation = some ctx.generation →
       EnvOK inp.t inp.env ctx rows → ∀ n, NativeMatch inp.t inp.env ctx n →
         NativeMatch inp'.t inp'.env ctx n)
-    (hPool : ∀ s ∈ inp.stores.val, StorePoolEntryOK inp rows s) :
-    ∀ s ∈ inp'.stores.val, StorePoolEntryOK inp' rows' s := by
-  intro s hs
-  rw [hStoresEq] at hs
-  rcases hPool s hs with ⟨hgen, hhold0, hvals⟩ | ⟨tag, hsgen, hdead, hle, hhold, hnamed, hreaders⟩
+    (entry : StorePoolEntryOK inp rows s) : StorePoolEntryOK inp' rows' s := by
+  rcases entry with ⟨hgen, hhold0, hvals⟩ | ⟨tag, hsgen, hdead, hle, hhold, hnamed, hreaders⟩
   · exact Or.inl ⟨hgen, HolderOK.grow hhold0 hxN hxL (IndexExtends.of_extends hxK) (IndexExtends.of_extends hxNm)
       (rowsKept_of_rows hE.table hE'.table hSub), hvals⟩
   have hlen : arenaLen inp.env.names ≤ arenaLen inp'.env.names :=
@@ -264,7 +265,7 @@ theorem storePool_extend_rows
           exact hres
         exact hxNm n.val text (hcE.reservedNamed text n hrt hres0))
     have hWE := worldExtends_staticWorld_dead hcE hcE' hxN hxL hxNm hSub
-      (hStoreAuth s hs (by rw [hsgen]; simp) tag hdead hsgen hcE)
+      (hStoreAuth (by rw [hsgen]; simp) tag hdead hsgen hcE)
     have hcinv' : StoreInv (staticWorld inp'.t inp'.env tag tag.known) G s inp'.env :=
       storeInv_of_rows_extend (hcinv.mono_world hWE (fun n op hn hnew => by
         obtain ⟨x, hx⟩ := arenaCell_of_lt hcE.namesWF (hnamed n hn)
@@ -294,6 +295,45 @@ theorem storePool_extend_rows
       · rw [hc, hcc] at same ⊢
         exact transport inp.context (.captured (hnot hcc)) same
       · exact (stale job.context (by rw [hc]) same hlt).elim
-  | batch hpb _ => rw [hPb] at hpb; cases hpb
+  | @batch pb job hpb hj =>
+    obtain ⟨hpb0, hlw, hlw'⟩ := hPb _ hpb
+    obtain ⟨tagEq, jr, G, hrows, known, env, inv, empty⟩ := hreaders _ _ (.batch hpb0 hj) same
+    have dead' : job.context.live = false := tagEq ▸ hdead
+    have env' := env.grow hxN hlw hlw' hxL
+    have hX := staticWorld_extends_grow (kn := job.context.known) dead' env env' hxN hxL (ArenaExtends.refl _)
+      (ArenaExtends.refl _) (fun _ _ h => h)
+    refine ⟨tagEq, jr, G, fun same' => ?_, known, env', inv.mono_world hX fun n op _ hop => ?_, empty⟩
+    · funext n
+      exact Result.ok_injective ((env.table.map n).symm.trans (same' ▸ hE'.table.map n))
+    · exact (staticWorld_natOp_of_cell (t0 := inp.t) (t1 := inp'.t) (ctx0 := job.context) (ctx1 := job.context)
+        (kn0 := job.context.known) (kn1 := job.context.known) env.namesWF env.namesWF rfl).symm.trans hop
+
+
+theorem storePool_extend_rows
+    {inp inp' : parse.Input} {rows rows' : U32 → Option env.Decl}
+    (hE : EnvOK inp.t inp.env inp.context rows)
+    (hE' : EnvOK inp'.t inp'.env inp'.context rows')
+    (hxN : ArenaExtends inp.t.scope.nodes inp'.t.scope.nodes)
+    (hxL : ArenaExtends inp.t.u.levels inp'.t.u.levels)
+    (hxNm : ArenaExtends inp.env.names inp'.env.names)
+    (hxK : ArenaExtends inp.env.name_keys inp'.env.name_keys)
+    (hSub : ∀ n d, rows n = some d → rows' n = some d)
+    (hStoresEq : inp'.stores = inp.stores)
+    (hGenLe : inp.generations.val ≤ inp'.generations.val)
+    (hCtxStep : (inp'.context = inp.context ∧ (inp'.context_reset = false → inp.context_reset = false)) ∨
+      inp.generations.val < inp'.context.generation.val)
+    (hJobsStep : ∀ j ∈ inp'.jobs.val, j ∈ inp.jobs.val ∨
+      (j.context = inp'.context ∧ (inp'.context = inp.context → inp.context_reset = false)))
+    (hPb : inp'.pending_batch = none)
+    (hStoreAuth : ∀ s ∈ inp.stores.val, s.generation ≠ none →
+      ∀ ctx, ctx.live = false → s.generation = some ctx.generation →
+      EnvOK inp.t inp.env ctx rows → ∀ n, NativeMatch inp.t inp.env ctx n →
+        NativeMatch inp'.t inp'.env ctx n)
+    (hPool : ∀ s ∈ inp.stores.val, StorePoolEntryOK inp rows s) :
+    ∀ s ∈ inp'.stores.val, StorePoolEntryOK inp' rows' s := by
+  intro s hs
+  rw [hStoresEq] at hs
+  exact (hPool s hs).extend hE hE' hxN hxL hxNm hxK hSub hGenLe hCtxStep hJobsStep
+    (fun _ h => by rw [hPb] at h; cases h) (hStoreAuth s hs)
 
 end Layered.Check
