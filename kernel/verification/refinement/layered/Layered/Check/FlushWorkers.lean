@@ -136,7 +136,7 @@ private theorem worker_entry_returns {R : Type} (ri : parse.Ranges R)
     exact ⟨idx, job, atPos, inJobs, (step init (List.mem_of_getElem? inJobs) ck call).2⟩
 
 
-private theorem DeclsClosed.snapshot {a b : term.Terms} {owner reader : env.Environment}
+theorem DeclsClosed.snapshot {a b : term.Terms} {owner reader : env.Environment}
     (h : DeclsClosed a owner) (nodes : ∀ i, arenaCell b.scope.nodes i = arenaCell a.scope.nodes i)
     (decls : reader.decls = owner.decls) (map : reader.name_map = owner.name_map)
     (keys : ∀ i, arenaCell reader.name_keys i = arenaCell owner.name_keys i) : DeclsClosed b reader := by

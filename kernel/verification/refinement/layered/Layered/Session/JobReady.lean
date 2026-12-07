@@ -2,6 +2,7 @@ import Layered.Session.FootIn
 import Layered.Session.FlushReady
 import Layered.Session.ValidateKind
 import Layered.Check.FlushBatchAdmit
+import Layered.Check.StageTransport
 
 /-!
 # A queued job is ready against its predecessor cut
@@ -50,22 +51,78 @@ theorem av_of_keyDenotes {a : CapturedArenas} {s : U32} {nm : Lean.Name} (h : Na
   | str hk hs _ ih => exact .str (Option.bind_eq_some_iff.mpr ⟨_, hk, by simp [keyV, hs]⟩) ih
   | num hk _ ih => exact .num (Option.bind_eq_some_iff.mpr ⟨_, hk, rfl⟩) ih
 
-/-- A queued job is ready against its predecessor cut, in the static world of its input and its own context, for any
-generation context that resolves each fixed spelling as the job's context does and matches its known slots. Its type
-and value name rows of the cut (`dependencies`, through `tree`), its context's spellings do (`spell`), the cut's rows
-are closed under mention, and each row of the cut is the input's row at its name. The input's world also holds the
-rows of later queue records, but `rowAt` cannot read one of them as a prefix row: a slot denoting a prefix row's name
-is that row's slot (`denotes_inj`), and the names of the whole cut are distinct (`CutWF`). `hg` asks for a kernel
-spelling text at every fixed spelling, which the native group spellings do not have, so no `g` meets it as stated:
-the generation context of a job at the native group spellings is open. -/
+/-- The generation context of a cut: a fixed spelling resolves to the slot that denotes it, when a row of the cut bears
+that name. -/
+noncomputable def cutGen (h : Cut U32) (a : CapturedArenas) : GenContextC where
+  resolve sp := open Classical in
+    if hx : sp ∈ fixedSpellings ∧ ∃ n, (∃ r ∈ h.rows index, r.name = sp) ∧ decodeName index (av a) n = some sp
+    then some (Classical.choose hx.2) else none
+  domainOnly sp hsp := by
+    split
+    · rename_i hx
+      exact absurd hx.1 hsp
+    · rfl
+  injective sp₁ sp₂ n h₁ h₂ := by
+    split at h₁
+    · split at h₂
+      · rename_i hx₁ hx₂
+        have d₁ := (Classical.choose_spec hx₁.2).2
+        have d₂ := (Classical.choose_spec hx₂.2).2
+        rw [Option.some.inj h₁] at d₁
+        rw [Option.some.inj h₂, d₁] at d₂
+        exact Option.some.inj d₂
+      · cases h₂
+    · cases h₁
+
+/-- Where the cells decode each name at one slot, the cut's generation context resolves a fixed spelling to a slot
+exactly when the slot denotes it and a row of the cut bears the name. -/
+theorem cutGen_resolve {h : Cut U32} {a : CapturedArenas}
+    (canon : ∀ m m' nm, decodeName index (av a) m = some nm → decodeName index (av a) m' = some nm → m = m')
+    {sp : Lean.Name} {n : U32} :
+    (cutGen h a).resolve sp = some n ↔
+      sp ∈ fixedSpellings ∧ (∃ r ∈ h.rows index, r.name = sp) ∧ decodeName index (av a) n = some sp := by
+  constructor
+  · intro hres
+    simp only [cutGen] at hres
+    split at hres
+    · rename_i hx
+      cases hres
+      exact ⟨hx.1, (Classical.choose_spec hx.2).1, (Classical.choose_spec hx.2).2⟩
+    · cases hres
+  · rintro ⟨hsp, hrow, hdec⟩
+    have hx : sp ∈ fixedSpellings ∧ ∃ n, (∃ r ∈ h.rows index, r.name = sp) ∧ decodeName index (av a) n = some sp :=
+      ⟨hsp, n, hrow, hdec⟩
+    classical
+    show (if hx' : sp ∈ fixedSpellings ∧ ∃ n, (∃ r ∈ h.rows index, r.name = sp) ∧
+        decodeName index (av a) n = some sp then some (Classical.choose hx'.2) else none) = some n
+    split
+    · rename_i hx'
+      rw [canon _ _ _ (Classical.choose_spec hx'.2).2 hdec]
+    · contradiction
+
+theorem spellingStrings_short : ∀ K ∈ spellingStrings, K.length ≤ 1000 := by decide
+
+theorem spellingStrings_ascii : ∀ K ∈ spellingStrings, ∀ c ∈ K.toList, c.toNat < 128 := fun K hK =>
+  ascii_of (List.all_eq_true.mp (by decide : spellingStrings.all
+    (fun s => s.toList.all (fun c => decide (c.toNat < 128))) = true) K hK)
+
+theorem spellingText_of_mem {K : String} (h : K ∈ spellingStrings) : SpellingText (toStr K) := by
+  obtain ⟨i, hi⟩ := List.mem_iff_getElem?.mp h
+  exact ⟨i, by rw [spellings_val, List.getElem?_map, hi]; rfl⟩
+
+/-- A queued job is ready against its predecessor cut, in the static world of its input and its own context, with the
+predecessor cut's generation context. Its type and value name rows of the cut (`dependencies`, through `tree`), the
+cut's rows are closed under mention, and each row of the cut is the input's row at its name. The input's world also
+holds the rows of later queue records, but `rowAt` cannot read one of them as a prefix row: a slot denoting a prefix
+row's name is that row's slot (`denotes_inj`), and the names of the whole cut are distinct (`CutWF`). On the kernel's
+spellings the cut's generation context answers as the job's context does (`spell`, both directions), which gives the
+known slots (`known`). -/
 theorem JobOf.ready {H : HistoryCut} {Q : List SubmittedRecord} {inp : parse.Input} {rows : U32 → Option env.Decl}
     {s : JobSlot} (hcr : CutReach H Q inp) (hcat : PhysicalCatalogueEq inp (cutInstalledEntries (H.appendSubmitted Q)))
-    (hkeys : NameKeysOK inp.env) (hj : JobOf H Q inp rows s) {g : GenContextC}
-    (hg : ∀ sp ∈ fixedSpellings, ∃ text : Str, SpellingText text ∧ bv text = joinBytes sp ∧
-      synthetic.resolve inp.env s.job.context text = Result.ok (g.resolve sp))
-    (hknown : GenKnownMatch (staticWorld inp.t inp.env s.job.context s.job.context.known) g) :
+    (hkeys : NameKeysOK inp.env) (hj : JobOf H Q inp rows s) :
     Ready (v (H.appendSubmitted (Q.take s.idx))) (captureArenas inp)
-      (staticWorld inp.t inp.env s.job.context s.job.context.known) g
+      (staticWorld inp.t inp.env s.job.context s.job.context.known)
+      (cutGen (v (H.appendSubmitted (Q.take s.idx))) (captureArenas inp))
       (DeclInputNames (staticWorld inp.t inp.env s.job.context s.job.context.known) s.job.decl s.job.value) := by
   have hsplit : H.appendSubmitted Q = (H.appendSubmitted (Q.take s.idx)).appendSubmitted (Q.drop s.idx) := by
     conv_lhs => rw [← List.take_append_drop s.idx Q]
@@ -104,33 +161,93 @@ theorem JobOf.ready {H : HistoryCut} {Q : List SubmittedRecord} {inp : parse.Inp
     refine ⟨declInfo d, by rw [staticWorld_decl_rows hj.env, ← Result.ok_injective hrows]; rfl, ?_⟩
     rw [hrow]
     rfl
-  have fixedOf : ∀ sp n, g.resolve sp = some n → sp ∈ fixedSpellings := fun sp n hres => by
-    by_contra hns
-    rw [g.domainOnly sp hns] at hres
-    cases hres
-  have spellRow : ∀ sp n, g.resolve sp = some n →
+  have canon : ∀ m m' nm, decodeName index (av (captureArenas inp)) m = some nm →
+      decodeName index (av (captureArenas inp)) m' = some nm → m = m' :=
+    fun m m' nm hm hm' => denotes_inj hkeys.tables (keyDenotes_of_decode hm) (keyDenotes_of_decode hm')
+  have resolveIff := fun {sp : Lean.Name} {n : U32} =>
+    cutGen_resolve (h := v (H.appendSubmitted (Q.take s.idx))) canon (sp := sp) (n := n)
+  have spellRow : ∀ sp n, (cutGen (v (H.appendSubmitted (Q.take s.idx))) (captureArenas inp)).resolve sp = some n →
       ∃ r ∈ (v (H.appendSubmitted (Q.take s.idx))).rows index,
         decodeName index (av (captureArenas inp)) n = some r.name := by
     intro sp n hres
-    obtain ⟨text, hst, -, hctx⟩ := hg sp (fixedOf sp n hres)
-    rw [hres] at hctx
-    obtain ⟨-, r, hr, hdec⟩ := (hj.spell text hst n).mp hctx
-    exact ⟨r, hr, decodeName_mono index pre hdec⟩
+    obtain ⟨-, ⟨r, hr, hname⟩, hdec⟩ := resolveIff.mp hres
+    exact ⟨r, hr, hname ▸ hdec⟩
+  -- A prefix row named `nm` decodes at its own slot in the cells captured before the job, and so at the input's.
+  have rowSlot : ∀ r ∈ (v (H.appendSubmitted (Q.take s.idx))).rows index, ∃ k,
+      decodeName index (av s.q.captured.preArenas) k = some r.name ∧
+      decodeName index (av (captureArenas inp)) k = some r.name := by
+    intro r hr
+    obtain ⟨k, -, -, a', -, -, hcell, hdec⟩ := named_of_cut (full hr)
+    have hdecPre : decodeName index (av s.q.captured.preArenas) k = some r.name :=
+      decodeName_mono index (hcell ▸ beforeLe r hr) hdec
+    exact ⟨k, hdecPre, decodeName_mono index pre hdecPre⟩
   have prefixWF : CutWF index (v (H.appendSubmitted (Q.take s.idx))) :=
     cutWF_of_appendSubmitted (Q.drop s.idx) (hsplit ▸ hcr.wf)
+  -- On a kernel spelling the job's context and the cut's generation context give the same answer.
+  have slot : ∀ (sp : Lean.Name) (K : String), sp ∈ fixedSpellings → joinBytes sp = K.toList.map Char.toNat →
+      K ∈ spellingStrings → ∀ o, synthetic.resolve inp.env s.job.context (toStr K) = Result.ok o →
+      o = (cutGen (v (H.appendSubmitted (Q.take s.idx))) (captureArenas inp)).resolve sp := by
+    intro sp K hsp hK hmem o hres
+    have hst := spellingText_of_mem hmem
+    have hbv : bv (toStr K) = joinBytes sp := bv_lit (spellingStrings_short _ hmem) (spellingStrings_ascii _ hmem) hK
+    obtain ⟨plain, nonanon⟩ := fixed_plain sp hsp
+    cases o with
+    | some n =>
+      obtain ⟨hcell, r, hr, hdecPre⟩ := (hj.spell (toStr K) hst n).mp hres
+      have hden := display_denotes hkeys.tables plain nonanon hcell hbv
+      have hdecA : decodeName index (av (captureArenas inp)) n = some sp :=
+        (decodeName_eq_some index).mpr (av_of_keyDenotes (a := captureArenas inp) hden)
+      have hname : r.name = sp := by
+        rw [decodeName_mono index pre hdecPre] at hdecA
+        exact Option.some.inj hdecA
+      exact (resolveIff.mpr ⟨hsp, ⟨r, hr, hname⟩, hdecA⟩).symm
+    | none =>
+      cases hg : (cutGen (v (H.appendSubmitted (Q.take s.idx))) (captureArenas inp)).resolve sp with
+      | none => rfl
+      | some m =>
+        obtain ⟨-, ⟨r, hr, hname⟩, hdecA⟩ := resolveIff.mp hg
+        obtain ⟨k, hkPre, hkA⟩ := rowSlot r hr
+        rw [hname] at hkPre hkA
+        obtain rfl := canon _ _ _ hkA hdecA
+        have hden := keyDenotes_of_decode hdecA
+        obtain ⟨q, hq, hbq⟩ := denotes_display hkeys.tables hden plain nonanon
+        obtain rfl : q = toStr K := bv_inj (hbq.trans hbv.symm)
+        have := (hj.spell (toStr K) hst k).mpr ⟨hq, r, hr, hname ▸ hkPre⟩
+        rw [hres] at this
+        cases Result.ok_injective this
+  have known := hj.known
   refine
     { cellsLe := cellsLe
-      canon := fun m m' nm hm hm' => denotes_inj hkeys.tables (keyDenotes_of_decode hm) (keyDenotes_of_decode hm')
+      canon := canon
       nodeEq := nodeEq
       srcLevel := fun _ _ h => h
       levelEval := fun l lv h => staticWorld_levels_eval l lv h
       rowAt := rowAt
       footIn := footIn_of_closed (hcr.closed (Q.take s.idx) (Q.drop s.idx) (List.take_append_drop s.idx Q).symm)
         cellsLe nodeEq rowAt ?_ (fun sp n hres _ => spellRow sp n hres) (CutWF.safeRecord prefixWF)
-      spellName := ?_
+      spellName := fun sp _ n hres _ => (resolveIff.mp hres).2.2
       spellIn := fun sp _ n hres _ => spellRow sp n hres
-      spellAll := ?_
-      known := hknown }
+      spellAll := fun sp hsp r hr hname _ => by
+        obtain ⟨k, -, hkA⟩ := rowSlot r hr
+        rw [hname] at hkA
+        exact ⟨k, resolveIff.mpr ⟨hsp, ⟨r, hr, hname⟩, hkA⟩, hkA⟩
+      known :=
+        { nat := slot `Nat "Nat" (by decide) (by decide) (by decide) _ (known 0 _ _ rfl rfl)
+          nat_zero := slot `Nat.zero "Nat.zero" (by decide) (by decide) (by decide) _ (known 1 _ _ rfl rfl)
+          nat_succ := slot `Nat.succ "Nat.succ" (by decide) (by decide) (by decide) _ (known 2 _ _ rfl rfl)
+          string := slot `String "String" (by decide) (by decide) (by decide) _ (known 3 _ _ rfl rfl)
+          string_of_list := slot `String.ofList "String.ofList" (by decide) (by decide) (by decide) _
+            (known 4 _ _ rfl rfl)
+          char_ := slot `Char "Char" (by decide) (by decide) (by decide) _ (known 5 _ _ rfl rfl)
+          char_of_nat := slot `Char.ofNat "Char.ofNat" (by decide) (by decide) (by decide) _ (known 6 _ _ rfl rfl)
+          list := slot `List "List" (by decide) (by decide) (by decide) _ (known 7 _ _ rfl rfl)
+          list_nil := slot `List.nil "List.nil" (by decide) (by decide) (by decide) _ (known 8 _ _ rfl rfl)
+          list_cons := slot `List.cons "List.cons" (by decide) (by decide) (by decide) _ (known 9 _ _ rfl rfl)
+          bool_true := slot `Bool.true "Bool.true" (by decide) (by decide) (by decide) _ (known 10 _ _ rfl rfl)
+          bool_false := slot `Bool.false "Bool.false" (by decide) (by decide) (by decide) _ (known 11 _ _ rfl rfl)
+          eager_reduce := slot `eagerReduce "eagerReduce" (by decide) (by decide) (by decide) _
+            (known 12 _ _ rfl rfl)
+          and_ := slot `And "And" (by decide) (by decide) (by decide) _ (known 13 _ _ rfl rfl) } }
   · intro n hk _
     have walk : ∀ e ∈ s.job.decl.ty :: s.job.value.toList, CTermNames
         (staticWorld inp.t inp.env s.job.context s.job.context.known).node e n →
@@ -142,26 +259,5 @@ theorem JobOf.ready {H : HistoryCut} {Q : List SubmittedRecord} {inp : parse.Inp
     rcases hk with hty | ⟨val, hval, hc⟩
     · exact walk _ List.mem_cons_self hty
     · exact walk val (List.mem_cons_of_mem _ (by simp [hval])) hc
-  · intro sp hsp n hres _
-    obtain ⟨text, hst, hbv, hctx⟩ := hg sp hsp
-    rw [hres] at hctx
-    obtain ⟨hcell, -⟩ := (hj.spell text hst n).mp hctx
-    obtain ⟨plain, nonanon⟩ := fixed_plain sp hsp
-    exact (decodeName_eq_some index).mpr
-      (av_of_keyDenotes (a := captureArenas inp) (display_denotes hkeys.tables plain nonanon hcell hbv))
-  · intro sp hsp r hr hname _
-    obtain ⟨k, -, -, a', -, -, hcell, hdec⟩ := named_of_cut (full hr)
-    have hdecPre : decodeName index (av s.q.captured.preArenas) k = some r.name :=
-      decodeName_mono index (hcell ▸ beforeLe r hr) hdec
-    have hdecA := decodeName_mono index pre hdecPre
-    obtain ⟨plain, nonanon⟩ := fixed_plain sp hsp
-    have hden := keyDenotes_of_decode hdecA
-    rw [hname] at hden
-    obtain ⟨q, hq, hbq⟩ := denotes_display hkeys.tables hden plain nonanon
-    obtain ⟨text, hst, hbv, hres⟩ := hg sp hsp
-    obtain rfl : q = text := bv_inj (hbq.trans hbv.symm)
-    have hctx := (hj.spell q hst k).mpr ⟨hq, r, hr, hdecPre⟩
-    rw [hctx] at hres
-    exact ⟨k, (Result.ok_injective hres).symm, hname ▸ hdecA⟩
 
 end Layered.Session
