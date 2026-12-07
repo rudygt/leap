@@ -565,7 +565,6 @@ impl Input {
     ) -> Result<()> {
         self.ensure_reads()?;
         let mut in_flight: Option<InFlightBatch> = None;
-        let failed = std::mem::replace(&mut self.transaction_failed, true);
         let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.read_loop(input, size, drop_ingest, stream_batch, stream_store_bytes, &mut in_flight)
         }));
@@ -575,13 +574,13 @@ impl Input {
                 if let Some(active) = in_flight {
                     self.abort_in_flight(active);
                 }
-                self.transaction_failed = failed;
                 result
             }
             Err(payload) => {
                 if let Some(active) = in_flight {
                     self.abort_in_flight(active);
                 }
+                self.transaction_failed = true;
                 std::panic::resume_unwind(payload);
             }
         }

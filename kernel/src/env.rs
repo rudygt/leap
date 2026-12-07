@@ -233,7 +233,7 @@ impl Environment {
     }
     pub(crate) fn begin_transaction(&mut self) -> crate::check::Result<usize> {
         self.checking_cache = None;
-        if self.decls_ledger.held() || self.names_ledger.held() {
+        if self.held() {
             return Err("checkpoint requires exclusive environment maps".into());
         }
         assert!(
