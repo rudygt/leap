@@ -106,4 +106,100 @@ theorem finish_queue {a out : parse.Input} {r : core.result.Result Unit (error_a
   have queue := settle_batch_queue hset
   exact queue
 
+/-- Joining abandoned workers keeps the input's queue of handles and its batch. -/
+theorem join_abandoned_queue : ∀ (iter : alloc.vec.into_iter.IntoIter parse.Dispatched) (a b : parse.Input),
+    parse.Input.join_abandoned_loop iter a = Result.ok b → b.pending = a.pending ∧ b.pending_batch = a.pending_batch := by
+  partial_induct parse.Input.join_abandoned_loop
+  intro loop ih iter a b h
+  obtain ⟨⟨o, iter1⟩, hnext, h⟩ := bind_eq_ok h
+  rcases intoIter_next_cases hnext with ⟨rfl, -⟩ | ⟨d, rfl, -⟩
+  · cases Result.ok_injective h
+    exact ⟨rfl, rfl⟩
+  · iterate 3 obtain ⟨_, _, h⟩ := bind_eq_ok h
+    obtain ⟨⟨_, store, _, _, _⟩, _, h⟩ := bind_eq_ok h
+    cases store with
+    | none =>
+      have queue := ih iter1 _ b h
+      exact queue
+    | some _ =>
+      obtain ⟨_, _, h⟩ := bind_eq_ok h
+      have queue := ih iter1 _ b h
+      exact queue
+
+/-- Starting workers, on either outcome, keeps the input's queue of handles and its batch: the started handles are
+returned, not stored, and a failed start joins them. -/
+theorem dispatch_loop_queue {W Work : Type}
+    (once : core.ops.function.FnOnce W Unit (((core.result.Result Unit (Usize × error_ast.Error error.Diagnostic)) ×
+      nbe.Store × Bool × Bool × alloc.vec.Vec (Usize × Usize)) × Bool))
+    (make : core.ops.function.FnMut Work (Usize × term.Terms × nbe.Store) W) :
+    ∀ iter (a b : parse.Input) work pending res,
+      parse.Input.dispatch_loop once make iter a work pending = Result.ok (res, b) →
+      b.pending = a.pending ∧ b.pending_batch = a.pending_batch := by
+  partial_induct parse.Input.dispatch_loop
+  intro loop ih iter a b work pending res run
+  beta_reduce at run
+  obtain ⟨⟨o, iter'⟩, -, run⟩ := bind_eq_ok run
+  cases o with
+  | none =>
+    cases (Prod.mk.inj (Result.ok_injective run)).2
+    exact ⟨rfl, rfl⟩
+  | some wid =>
+    obtain ⟨⟨⟨_, _⟩, t'⟩, -, run⟩ := bind_eq_ok run
+    obtain ⟨⟨_, rest⟩, pop, run⟩ := bind_eq_ok run
+    obtain ⟨⟨_, work'⟩, -, run⟩ := bind_eq_ok run
+    obtain ⟨handle, -, run⟩ := bind_eq_ok run
+    have hrest := (pooled_store_frame pop).1
+    have hp : rest.pending = a.pending := by rw [hrest]
+    have hb : rest.pending_batch = a.pending_batch := by rw [hrest]
+    cases handle with
+    | Err _ =>
+      obtain ⟨_, -, run⟩ := bind_eq_ok run
+      obtain ⟨self2, join, run⟩ := bind_eq_ok run
+      obtain ⟨_, -, run⟩ := bind_eq_ok run
+      cases (Prod.mk.inj (Result.ok_injective run)).2
+      unfold parse.Input.join_abandoned at join
+      obtain ⟨_, -, join⟩ := bind_eq_ok join
+      obtain ⟨jp, jb⟩ := join_abandoned_queue _ _ _ join
+      exact ⟨jp.trans hp, jb.trans hb⟩
+    | Ok _ =>
+      obtain ⟨pending', -, run⟩ := bind_eq_ok run
+      obtain ⟨ip, ib⟩ := ih iter' rest b work' pending' res run
+      exact ⟨ip.trans hp, ib.trans hb⟩
+
+/-- A dispatch that fails keeps the input's queue of handles and its batch: the workers it started are joined and
+the batch it built is released. -/
+theorem submit_jobs_queue_err {a b : parse.Input} {budget : Usize} {e : error_ast.Error error.Diagnostic}
+    (run : a.submit_jobs budget = Result.ok (.Err e, b)) : b.pending = a.pending ∧ b.pending_batch = a.pending_batch := by
+  unfold parse.Input.submit_jobs at run
+  iterate 2 obtain ⟨_, -, run⟩ := bind_eq_ok run
+  simp only [lift, alloc.sync.Arc.new, alloc.sync.Arc.deref, alloc.sync.Arc.clone, bind_ok] at run
+  iterate 5 obtain ⟨_, -, run⟩ := bind_eq_ok run
+  obtain ⟨⟨owner, dispatched⟩, dispatch, run⟩ := bind_eq_ok run
+  have hq : owner.pending = a.pending ∧ owner.pending_batch = a.pending_batch := by
+    split at dispatch
+    · obtain ⟨⟨_, _⟩, launch, dispatch⟩ := bind_eq_ok dispatch
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective dispatch)
+      unfold parse.Input.dispatch at launch
+      dsimp only at launch
+      have queue := dispatch_loop_queue _ _ _ _ _ _ _ _ launch
+      exact queue
+    · iterate 2 obtain ⟨_, -, dispatch⟩ := bind_eq_ok dispatch
+      obtain ⟨⟨_, _⟩, launch, dispatch⟩ := bind_eq_ok dispatch
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective dispatch)
+      unfold parse.Input.dispatch at launch
+      dsimp only at launch
+      have queue := dispatch_loop_queue _ _ _ _ _ _ _ _ launch
+      exact queue
+  cases dispatched with
+  | Ok _ => cases (Prod.mk.inj (Result.ok_injective run)).1
+  | Err _ =>
+    obtain ⟨self2, rel, run⟩ := bind_eq_ok run
+    obtain ⟨_, -, run⟩ := bind_eq_ok run
+    cases (Prod.mk.inj (Result.ok_injective run)).2
+    unfold parse.Input.release_batch at rel
+    simp only [core.mem.drop, bind_ok] at rel
+    obtain ⟨_, _, rel⟩ := bind_eq_ok rel
+    cases Result.ok_injective rel
+    exact hq
+
 end Layered.Check
