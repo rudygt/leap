@@ -93,7 +93,7 @@ theorem cutGen_resolve {h : Cut U32} {a : CapturedArenas}
     have hx : sp ∈ fixedSpellings ∧ ∃ n, (∃ r ∈ h.rows index, r.name = sp) ∧ decodeName index (av a) n = some sp :=
       ⟨hsp, n, hrow, hdec⟩
     classical
-    show (if hx' : sp ∈ fixedSpellings ∧ ∃ n, (∃ r ∈ h.rows index, r.name = sp) ∧
+    change (if hx' : sp ∈ fixedSpellings ∧ ∃ n, (∃ r ∈ h.rows index, r.name = sp) ∧
         decodeName index (av a) n = some sp then some (Classical.choose hx'.2) else none) = some n
     split
     · rename_i hx'
