@@ -89,7 +89,7 @@ theorem holds_telescope_certificate {v out : native.Verifier} {ctx : Slice (U32 
       RawTermDenotes (arenaCell out.en.t.scope.nodes) l (verifierTelescope .lam domain ctx.val rl) ∧
       RawTermDenotes (arenaCell out.en.t.scope.nodes) r (verifierTelescope .lam domain ctx.val rr) := by
   have wf := state.store.terms.nodesWF
-  obtain ⟨built, pi, l, r, G', loop, sameT, terms, metas, next, ext, cert⟩ := holds_verifier_state state
+  obtain ⟨built, pi, l, r, G', loop, sameT, terms, metas, -, next, ext, cert⟩ := holds_verifier_state state
     (rawTermDenotes_lt wf tp) (rawTermDenotes_lt wf tl) (rawTermDenotes_lt wf tr)
     (fun pair h => rawTermDenotes_lt wf (domains pair h)) call
   refine ⟨G', pi, l, r, next, ext, terms, metas, cert, ?_⟩

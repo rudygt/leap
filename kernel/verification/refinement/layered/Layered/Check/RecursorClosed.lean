@@ -18,31 +18,6 @@ namespace Layered.Check
 
 /-! ### Free locals of raw terms -/
 
-theorem freeIn_foldl_app {i : U32} : ∀ {xs : List RawTerm} {f : RawTerm}, FreeIn i (xs.foldl .app f) →
-    FreeIn i f ∨ ∃ x ∈ xs, FreeIn i x
-  | [], _, h => .inl h
-  | x :: xs, f, h => by
-    rcases freeIn_foldl_app (xs := xs) h with h | ⟨y, hy, h⟩
-    · rcases h with h | h
-      · exact .inl h
-      · exact .inr ⟨x, List.mem_cons_self, h⟩
-    · exact .inr ⟨y, List.mem_cons_of_mem _ hy, h⟩
-
-theorem freeIn_frees {i : U32} {qs : List (U32 × RawTerm)} {x : RawTerm}
-    (hx : x ∈ qs.map fun q => RawTerm.free q.1) (h : FreeIn i x) : ∃ q ∈ qs, q.1 = i := by
-  obtain ⟨q, hq, rfl⟩ := List.mem_map.mp hx
-  exact ⟨q, hq, h⟩
-
-theorem freeIn_spine_arg {i : U32} : ∀ {r x : RawTerm}, x ∈ (RawTerm.spine r).2 → FreeIn i x → FreeIn i r
-  | .app f a, x, hx, h => by
-    simp only [RawTerm.spine, List.mem_append, List.mem_singleton] at hx
-    rcases hx with hx | rfl
-    · exact .inl (freeIn_spine_arg hx h)
-    · exact .inr h
-  | .bound _, _, hx, _ | .free _, _, hx, _ | .sort _, _, hx, _ | .const _ _, _, hx, _
-  | .lam _ _, _, hx, _ | .pi _ _, _, hx, _ | .letE _ _ _, _, hx, _ | .proj _ _ _, _, hx, _
-  | .natLit _, _, hx, _ | .strLit _, _, hx, _ => by simp [RawTerm.spine] at hx
-
 theorem freeIn_peelRaw {i : U32} {r rbF : RawTerm} {m : Nat} (h : PeelRaw r m rbF) (hi : FreeIn i rbF) :
     FreeIn i r := by
   induction h with
@@ -83,77 +58,6 @@ theorem TeleScoped.of_all {F : Nat → Prop} : ∀ {qs : List (U32 × RawTerm)},
   | [], _ => trivial
   | q :: _, h => ⟨h q List.mem_cons_self, TeleScoped.of_all fun p hp i hi =>
       .inl (h p (List.mem_cons_of_mem _ hp) i hi)⟩
-
-theorem freeIn_spine_head {i : U32} : ∀ {r : RawTerm}, FreeIn i (RawTerm.spine r).1 → FreeIn i r
-  | .app f a, h => by
-    simp only [RawTerm.spine] at h
-    exact .inl (freeIn_spine_head h)
-  | .bound _, h | .free _, h | .sort _, h | .const _ _, h | .lam _ _, h | .pi _ _, h | .letE _ _ _, h
-  | .proj _ _ _, h | .natLit _, h | .strLit _, h => by simpa [RawTerm.spine] using h
-
-theorem freeIn_rawLvlMap {R : U32 → U32 → Prop} {a b : RawTerm} (h : RawLvlMap R a b) {i : U32}
-    (hi : FreeIn i b) : FreeIn i a := by
-  induction h with
-  | free => exact hi
-  | app _ _ ihf iha => exact hi.imp ihf iha
-  | lam _ _ iht ihb => exact hi.imp iht ihb
-  | pi _ _ iht ihb => exact hi.imp iht ihb
-  | letE _ _ _ iht ihv ihb => exact hi.imp iht (Or.imp ihv ihb)
-  | proj _ ihs => exact ihs hi
-  | bound | sort _ | const _ | natLit | strLit => simp [FreeIn] at hi
-
-/-- A head contraction mentions only locals of the contracted term, when the definitions it unfolds
-have closed values. -/
-theorem freeIn_exposeStep {nodes : Nat → Option expr_ast.Node} {levels : Nat → Option level_ast.Univ}
-    {rows : U32 → Option env.Decl}
-    (hrows : ∀ n d value hints V, rows n = some d → d.kind = .Definition value hints → RawTermDenotes nodes value V →
-      ∀ i, ¬ FreeIn i V)
-    {r r1 : RawTerm} (h : ExposeStep nodes levels rows r r1) {i : U32} (hi : FreeIn i r1) : FreeIn i r := by
-  rcases h with ⟨ty, b, a, rest, hsp, rfl⟩ | ⟨ty, v, b, hsp, rfl⟩ |
-    ⟨n, us, d, value, hints, vals, V, V', hsp, hd, hk, -, -, -, -, hV, hmap, rfl⟩
-  · rcases freeIn_foldl_app hi with h1 | ⟨x, hx, h1⟩
-    · rcases freeIn_substBlock h1 with h2 | ⟨y, hy, h2⟩
-      · exact freeIn_spine_head (by rw [hsp]; exact .inr h2)
-      · rw [List.mem_singleton] at hy
-        rw [hy] at h2
-        exact freeIn_spine_arg (r := r) (x := a) (by rw [hsp]; exact List.mem_cons_self) h2
-    · exact freeIn_spine_arg (r := r) (x := x) (by rw [hsp]; exact List.mem_cons_of_mem _ hx) h1
-  · rcases freeIn_foldl_app hi with h1 | ⟨x, hx, h1⟩
-    · rcases freeIn_substBlock h1 with h2 | ⟨y, hy, h2⟩
-      · exact freeIn_spine_head (by rw [hsp]; exact .inr (.inr h2))
-      · rw [List.mem_singleton] at hy
-        rw [hy] at h2
-        exact freeIn_spine_head (by rw [hsp]; exact .inr (.inl h2))
-    · exact freeIn_spine_arg hx h1
-  · rcases freeIn_foldl_app hi with h | ⟨x, hx, h⟩
-    · exact (hrows n d value hints V hd hk hV i (freeIn_rawLvlMap hmap h)).elim
-    · exact freeIn_spine_arg hx h
-
-/-- `positive`'s walk from a term mentioning only allowed locals opens a scoped telescope and ends at a
-residual mentioning only the allowed and opened locals. -/
-theorem PosSteps.scoped {nodes : Nat → Option expr_ast.Node} {levels : Nat → Option level_ast.Univ}
-    {rows : U32 → Option env.Decl} {Avoid Indep : RawTerm → Prop}
-    (hrows : ∀ n d value hints V, rows n = some d → d.kind = .Definition value hints → RawTermDenotes nodes value V →
-      ∀ i, ¬ FreeIn i V)
-    {r r' : RawTerm} {ps : List (U32 × RawTerm)} (h : PosSteps nodes levels rows Avoid Indep r ps r') :
-    ∀ {F : Nat → Prop}, (∀ i, FreeIn i r → F i.val) →
-      TeleScoped F ps ∧ ∀ i, FreeIn i r' → addQs F ps i.val := by
-  induction h with
-  | refl => intro F hr; exact ⟨trivial, fun i hi => .inl (hr i hi)⟩
-  | expose hs _ ih => intro F hr; exact ih fun i hi => hr i (freeIn_exposeStep hrows hs hi)
-  | @peel A A1 B r' x ps _ _ hun _ ih =>
-    intro F hr
-    obtain ⟨un, bin, hU⟩ := hun
-    obtain ⟨hT, hR⟩ := ih (F := fun j => F j ∨ j = x.val) fun i hi => by
-      rcases freeIn_substBlock hi with h | ⟨a, ha, h⟩
-      · exact .inl (hr i (.inr h))
-      · simp only [List.mem_singleton] at ha
-        subst ha
-        simp only [FreeIn] at h
-        exact .inr (by rw [h])
-    refine ⟨⟨fun i hi => hr i (.inl (freeIn_unannotates hU hi)), hT⟩, fun i hi => ?_⟩
-    rw [← addQs_cons_eq]
-    exact hR i hi
 
 theorem bindRaw_append (lam : Bool) (xs ys : List (U32 × RawTerm)) (b : RawTerm) :
     bindRaw lam (xs ++ ys) b = bindRaw lam xs (bindRaw lam ys b) := by

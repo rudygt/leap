@@ -42,6 +42,7 @@ import Layered.Check.GenerateInnerBasics
 import Layered.Check.GenerateStages
 import Layered.Check.GenerateInnerOk
 import Layered.Check.GenerateNested
+import Layered.Check.NestedDecls
 import Layered.Check.InductiveBridge
 import Layered.Check.InductiveClosed
 import Layered.Check.InductiveObligations
@@ -155,7 +156,19 @@ import Layered.Check.VerifierTelescope
 import Layered.Session.Agree
 import Layered.Session.Agrees
 import Layered.Session.Alloc
+import Layered.Session.BlockAddTyped
+import Layered.Session.BlockCheck
+import Layered.Session.BlockDeps
 import Layered.Session.BlockEntry
+import Layered.Session.BlockLiterals
+import Layered.Session.BlockMeta
+import Layered.Session.BlockOk
+import Layered.Session.BlockPhys
+import Layered.Session.BlockRecord
+import Layered.Session.BlockReserved
+import Layered.Session.NestedFlags
+import Layered.Session.BlockSteps
+import Layered.Session.BlockValidate
 import Layered.Session.Bridge
 import Layered.Session.CheckerRun
 import Layered.Session.CoreCalls
@@ -211,6 +224,7 @@ import Layered.Session.ReachDispatch
 import Layered.Session.ReachFlushStep
 import Layered.Session.DeclsCut
 import Layered.Session.ReadyRows
+import Layered.Session.TermsGrow
 import Layered.Session.ValidateMap
 import Layered.Check.M4Framing
 import Layered.Check.M4Views
@@ -252,6 +266,9 @@ import Layered.Check.ModuleTermReads
 import Layered.Check.ModuleTermWrites
 import Layered.Check.ModuleWireView
 import Layered.Check.ModuleImportBridge
+import Layered.Check.ModuleReplayEq
+import Layered.Check.ModuleEvidencePlans
+import Layered.Check.ModuleReturnsAssembly
 import Layered.Check.ModuleDeclareFacts
 import Layered.Check.ModuleUtf8
 import Layered.Check.ModuleWriterAssembly

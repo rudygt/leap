@@ -1084,6 +1084,33 @@ theorem artifact_commit_name_keys {before after : parse.Input} {cp : parse.trans
   exact restoredNames.agree agrees (displays.symm ▸ restoredNames.tables.1)
     (keys.symm ▸ restoredNames.tables.2.1)
 
+/-- Closing either artifact checkpoint preserves both `t` and `env.name_keys` from its flush. -/
+theorem artifact_commit_cells_eq {before after : parse.Input} {cp : parse.transaction.Checkpoint}
+    (arc : ArcGetMutLaw)
+    (call : parse.artifact.Input.commit_artifact_checkpoint before cp = Result.ok (.Ok (), after)) :
+    ∃ flushed, parse.Input.flush before = Result.ok (.Ok (), flushed) ∧
+      after.t = flushed.t ∧ after.env.name_keys = flushed.env.name_keys := by
+  obtain ⟨flushed, restored, closes, flush, _, restore, remains, committed, _, terms, _⟩ :=
+    input_commit_frame (artifact_commit_success call)
+  have restoredTerms : restored.t = flushed.t := by
+    cases closes
+    · rw [remains rfl]
+    · exact (restore_input_frame (restore rfl)).2.2.2.2.2
+  have restoredKeys : restored.env.name_keys = flushed.env.name_keys := by
+    cases closes
+    · rw [remains rfl]
+    · rcases (restore_input_frame (restore rfl)).1 with ⟨rfl, _⟩ | restoredCall
+      · rfl
+      · unfold parse.views.ModuleViews.restore_partial_definitions at restoredCall
+        obtain ⟨⟨saved, _⟩, _, restoredCall⟩ := bind_eq_ok restoredCall
+        obtain ⟨env, rows, restoredCall⟩ := bind_eq_ok restoredCall
+        have envAt := congrArg Prod.snd (Result.ok_injective restoredCall)
+        change env = restored.env at envAt
+        rw [← envAt]
+        exact congrArg (fun f => f.2.2.1) (restore_partial_name_fields saved flushed.env env rows)
+  obtain ⟨_, _, keys, _⟩ := commit_env_agrees arc committed
+  exact ⟨flushed, flush, terms.trans restoredTerms, keys.trans restoredKeys⟩
+
 private theorem restore_artifacts {before after : parse.Input}
     (call : parse.views.Input.restore_partial_definitions before = Result.ok after) :
     after.views.artifacts = before.views.artifacts := by

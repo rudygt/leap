@@ -291,4 +291,32 @@ theorem declare_jobsReady {inp out : parse.Input} {d : declaration.Declaration} 
         fun j hj' => b j (by rw [← hjobs]; exact hj')⟩
     | MutualDefinitions defs safety => exact absurd rfl (hnotMut defs safety)
 
+
+/-- `Input::declare` of an inductive block at an idle session input (`declaration.rs:223-245`) keeps the queued jobs
+ready once `inductive::add_typed`'s output extends the input's nodes: an identical redeclaration keeps the input, and
+otherwise `add_typed` and `finish_package` keep the queue, with `finish_package` keeping the terms. Only a successful
+`add_typed` is covered: an error poisons the input and these facts are not carried past it. -/
+theorem declare_inductive_jobsReady {inp out : parse.Input} {blk : declaration.InductiveBlock}
+    (hidle : inp.views.current = none)
+    (hx : ∀ inp1, inductive.add_typed inp blk = Result.ok (.Ok (), inp1) →
+      ArenaExtends inp.t.scope.nodes inp1.t.scope.nodes)
+    (hj : JobsReady inp) (hdead : ∀ j ∈ inp.jobs.val, j.context.live = false)
+    (h : declaration.Input.declare inp (.Inductive blk) = Result.ok (.Ok (), out)) :
+    JobsReady out ∧ ∀ j ∈ out.jobs.val, j.context.live = false := by
+  obtain ⟨checked, -, inner, registration⟩ := declare_success_calls h
+  have hv := (declare_inner_views_frame (fun r t t' hh => (settle_map_err_ok hh).1) inner).1
+  have hout : out = checked := by
+    rcases registration with rfl | ⟨_, _, -, hin, -⟩
+    · rfl
+    · unfold parse.views.Input.in_module at hin
+      rw [hv, hidle] at hin
+      simp [core.option.Option.is_some] at hin
+  subst hout
+  rcases declare_inner_arms inner with ⟨-, rfl⟩ | ⟨-, inp1, ha, hf⟩
+  · exact ⟨hj, hdead⟩
+  · obtain ⟨-, ht, -, hjobs, -⟩ := finish_package_ok hf
+    have hjobs' : out.jobs = inp.jobs := hjobs.trans (inductive_add_typed_outer_eq ha).1
+    exact ⟨hj.transport hjobs' (by rw [ht]; exact hx inp1 ha) hdead,
+      fun j hj' => hdead j (by rw [← hjobs']; exact hj')⟩
+
 end Layered.Check

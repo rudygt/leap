@@ -507,7 +507,8 @@ its recursor names fresh; the recursor names are interned, keeping the environme
 constants and the store invariant. When the nested pass finds no nested occurrence, the block is
 `generate_inner`'s run on the input the pass leaves, which satisfies the invariants `generate_inner_ok`
 reads; and once that run's output satisfies the environment invariant over some rows, the metadata rows
-replacing the formers' keep it. -/
+replacing the formers' keep it. The checking store at the input with the recursor names interned satisfies the
+store invariant at its context. -/
 theorem check_block_generated_ok (hNP : NestedPassFrame) (hRA : RecursorNamesAuthFrame)
     (hbv : BuiltinsValidateFrame)
     {rows : U32 → Option env.Decl} {input out : parse.Input} {inds : alloc.vec.Vec inductive.Ind}
@@ -598,7 +599,8 @@ theorem check_block_generated_ok (hNP : NestedPassFrame) (hRA : RecursorNamesAut
         inductive.install_inductive_metadata out4 (alloc.vec.Vec.deref inds) recursive reflexive nested res
           (alloc.vec.Vec.deref ils) = ok input5 ∧
         inductive.validate_all input5 used1 = ok (.Ok (), out) ∧
-        ∀ n, n ∈ blockNames inds.val ctors.val [] ∨ n ∈ decls.val.map (·.name) → SetMem used1 n) := by
+        ∀ n, n ∈ blockNames inds.val ctors.val [] ∨ n ∈ decls.val.map (·.name) → SetMem used1 n) ∧
+      ∃ G, StoreInv (staticWorld input3.t input3.env input3.context input3.context.known) G input3.checks input3.env := by
   obtain ⟨recorded, ctx, hr, hre, hn, hl, hokR, hlwR, hiR, -, -, holder, clean, hrr, hrs, hrb, hrv, -, input3, recnames,
     input4, generated, recursive, reflexive, nested, result, index_levels, i, hi0, hcI, hcC, hnd, htk, hmeta', hcp',
     hlenR, hcrn', ht3, hc3, hnx3, hE3, hK3, hgn, ⟨input1, hfr1, hrrn⟩, hnt3, hrecR, hd3, hcalls, _, htail⟩ :=
@@ -655,7 +657,7 @@ theorem check_block_generated_ok (hNP : NestedPassFrame) (hRA : RecursorNamesAut
     hsrc3, hflat3', hcur3, hloc3, hhold3, hbase3, hnt3, hrecR, hd3,
     by rw [ht3]; exact hokR, by rw [ht3]; exact hlwR, by rw [ht3]; exact hiR,
     fun i x hx => by rw [ht3, hn]; exact hx, fun i x hx => by rw [ht3, hl]; exact hx, ⟨input1, hfr1', hrrn⟩, hgn,
-    ⟨nst, inp1', hnew, hrc⟩, fun hmap => ?_, htail, hcalls⟩
+    ⟨nst, inp1', hnew, hrc⟩, fun hmap => ?_, htail, hcalls, G0, hst3⟩
   obtain ⟨hnn, hgi⟩ := hflat hmap
   refine ⟨hnn, hgi, ?_⟩
   exact hNP rows input3 inp1' inp2 _ _ nst nst1 G0 (by rw [ht3]; exact hokR) (by rw [ht3]; exact hlwR)

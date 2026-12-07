@@ -113,10 +113,11 @@ theorem holds_refusal_frame {v w : native.Verifier} {ctx : Slice (U32 × U32)} {
     (hr : rhs.val < arenaLen v.en.t.scope.nodes)
     (domains : ∀ pair ∈ ctx.val, pair.2.val < arenaLen v.en.t.scope.nodes)
     (call : native.Verifier.holds v ctx ty lhs rhs = Result.ok (none, w)) :
-    TermsPrivExt v.en.t w.en.t ∧ ArenaExtends v.en.t.scope.«meta» w.en.t.scope.«meta» := by
+    TermsPrivExt v.en.t w.en.t ∧ ArenaExtends v.en.t.scope.«meta» w.en.t.scope.«meta» ∧
+      (ArcGetMutLaw → w.en.t.u.map.base.flat = v.en.t.u.map.base.flat) := by
   unfold native.Verifier.holds at call
   obtain ⟨⟨built, pi, l, r⟩, wrap, call⟩ := bind_eq_ok call
-  obtain ⟨same, ext, metaGrowth⟩ := holds_loop_frame ctx v ty lhs rhs _ (built, pi, l, r) wrap
+  obtain ⟨same, ext, metaGrowth, sameU⟩ := holds_loop_frame ctx v ty lhs rhs _ (built, pi, l, r) wrap
     (TermsPrivExt.of_base state.store state.levels state.inst) ht hl hr domains
   change built = { v with en := { v.en with t := built.en.t } } at same
   have enEq : built.en = { v.en with t := built.en.t } := congrArg native.Verifier.en same
@@ -133,9 +134,11 @@ theorem holds_refusal_frame {v w : native.Verifier} {ctx : Slice (U32 × U32)} {
       state.envOK.grow ext.nodesExt state.levels.mem ext.2.1.mem ext.levelsExt, state.known, trivial⟩
   have finish : ∀ {G' : Ghost} {e : nbe.Engine}, ReadbackPostIn false rows G Δ built.en e G' →
       w = { built with en := e } →
-      TermsPrivExt v.en.t w.en.t ∧ ArenaExtends v.en.t.scope.«meta» w.en.t.scope.«meta» := by
+      TermsPrivExt v.en.t w.en.t ∧ ArenaExtends v.en.t.scope.«meta» w.en.t.scope.«meta» ∧
+        (ArcGetMutLaw → w.en.t.u.map.base.flat = v.en.t.u.map.base.flat) := by
     rintro G' e p rfl
-    exact ⟨ext.trans p.grow.1, metaGrowth.trans p.grow.2⟩
+    exact ⟨ext.trans p.grow.1, metaGrowth.trans p.grow.2,
+      fun hArc => Eq.trans (p.map hArc) (congrArg (fun u : term.Universes => u.map.base.flat) sameU)⟩
   have done : ∀ {e : nbe.Engine}, Result.ok ((none : Option Unit), { built with en := e }) = Result.ok (none, w) →
       w = { built with en := e } := fun h => (Prod.mk.inj (Result.ok_injective h)).2.symm
   obtain ⟨⟨r1, e⟩, h1, call⟩ := bind_eq_ok call

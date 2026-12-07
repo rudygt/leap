@@ -142,25 +142,6 @@ theorem constant_scope {t t' : term.Terms} {n i : U32} {us : Slice U32}
   obtain ⟨_, _, h⟩ := bind_eq_ok h
   exact terms_node_scope h
 
-theorem apps_loop_scope :
-    ∀ (iter : core.slice.iter.Iter U32) (t : term.Terms) (f : U32) (out : U32 × term.Terms),
-      term.Terms.apps_loop iter t f = ok out → ScopeOnly t out.2 := by
-  partial_induct term.Terms.apps_loop
-  intro loop ih iter t f out h
-  obtain ⟨⟨o, iter1⟩, _, h⟩ := bind_eq_ok h
-  cases o with
-  | none => cases Result.ok_injective h; exact ScopeOnly.refl t
-  | some a =>
-    obtain ⟨⟨f1, t1⟩, happ, h⟩ := bind_eq_ok h
-    unfold term.Terms.app at happ
-    exact (terms_node_scope happ).trans (ih _ _ _ _ h)
-
-theorem apps_scope {t t' : term.Terms} {f i : U32} {args : Slice U32}
-    (h : term.Terms.apps t f args = ok (i, t')) : ScopeOnly t t' := by
-  unfold term.Terms.apps SharedSlice.Insts.CoreIterTraitsCollectIntoIteratorSharedIter.into_iter at h
-  obtain ⟨iter, _, h⟩ := bind_eq_ok h
-  exact apps_loop_scope _ _ _ _ h
-
 /-! ### `check_eq` -/
 
 /-- A term store with decoded handles `rs` and local-variable handles `vs`. -/

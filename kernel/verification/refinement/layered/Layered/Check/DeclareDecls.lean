@@ -30,7 +30,7 @@ theorem finish_package_facts {inp out : parse.Input} {r : core.result.Result Uni
   obtain ⟨ht, he, htab, hf⟩ := hs
   exact ⟨by rw [ht, he]; exact hdc, hdep.tables htab, LiteralAdmission.tables htab hf hlit⟩
 
-/-- `Input::declare` (`declaration.rs:202-247`) of a constant or a quotient primitive at an idle session input keeps the
+/-- `Input::declare` (`declaration.rs:223-245`) of a constant or a quotient primitive at an idle session input keeps the
 three facts: a constant is installed with the kind `into_decl` builds from its value (`install_declsClosed`), a
 quotient primitive is declared (`quotient_declsClosed`) and its package finished, and an identical redeclaration
 changes nothing. A session input is not an import root: only `Input::new_root` and `load_bootstrap_mapped_root` make

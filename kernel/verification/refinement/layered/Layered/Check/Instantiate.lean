@@ -1230,6 +1230,8 @@ theorem ScopeOnly.trans {a b c : term.Terms} (h1 : ScopeOnly a b) (h2 : ScopeOnl
   unfold ScopeOnly at *
   rw [h2]; conv_lhs => rw [h1]
 
+theorem ScopeOnly.u {t t' : term.Terms} (h : ScopeOnly t t') : t'.u = t.u := by rw [h]
+
 theorem InstOK.scope_grow {t t' : term.Terms} (h : InstOK t) (hs : ScopeOnly t t')
     (hx : ArenaExtends t.scope.nodes t'.scope.nodes) : InstOK t' := by
   rw [hs]
@@ -1342,6 +1344,25 @@ theorem abstract_free_scope {t t' : term.Terms} {e var depth r : U32}
     obtain ⟨i, _, h⟩ := bind_eq_ok h
     cases Result.ok_injective h
     exact (terms_node_scope hnode).trans rfl
+
+theorem apps_loop_scope :
+    ∀ (iter : core.slice.iter.Iter U32) (t : term.Terms) (f : U32) (out : U32 × term.Terms),
+      term.Terms.apps_loop iter t f = ok out → ScopeOnly t out.2 := by
+  partial_induct term.Terms.apps_loop
+  intro loop ih iter t f out h
+  obtain ⟨⟨o, iter1⟩, _, h⟩ := bind_eq_ok h
+  cases o with
+  | none => cases Result.ok_injective h; exact ScopeOnly.refl t
+  | some a =>
+    obtain ⟨⟨f1, t1⟩, happ, h⟩ := bind_eq_ok h
+    unfold term.Terms.app at happ
+    exact (terms_node_scope happ).trans (ih _ _ _ _ h)
+
+theorem apps_scope {t t' : term.Terms} {f i : U32} {args : Slice U32}
+    (h : term.Terms.apps t f args = ok (i, t')) : ScopeOnly t t' := by
+  unfold term.Terms.apps SharedSlice.Insts.CoreIterTraitsCollectIntoIteratorSharedIter.into_iter at h
+  obtain ⟨iter, _, h⟩ := bind_eq_ok h
+  exact apps_loop_scope _ _ _ _ h
 
 /-- `Terms::level` interns one level node, keeping the store invariant and the instantiation memo. -/
 theorem terms_level_ok {t t' : term.Terms} {n : level_ast.Univ} {r : U32}

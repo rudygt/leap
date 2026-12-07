@@ -391,25 +391,25 @@ private theorem en_of {v w : native.Verifier} {t : term.Terms}
 theorem c {rows Δ} {v w : native.Verifier} {n r : U32} (hv : VS rows Δ v)
     (call : native.Verifier.c v n = ok (r, w)) : Step v w ∧ VS rows Δ w ∧ Live w r := by
   obtain ⟨hen, b⟩ := verifier_c_term hv.base call
-  obtain ⟨g, s⟩ := built_frame hv (en_of hen) b.growth b.metas
+  obtain ⟨g, s⟩ := built_frame hv (en_of hen) b.growth b.metas b.u
   exact ⟨g, s, b.bound⟩
 
 theorem lit {rows Δ} {v w : native.Verifier} {k r : U32} (hv : VS rows Δ v)
     (call : native.Verifier.lit v k = ok (r, w)) : Step v w ∧ VS rows Δ w ∧ Live w r := by
   obtain ⟨hen, b⟩ := verifier_lit_term hv.base call
-  obtain ⟨g, s⟩ := built_frame hv (en_of hen) b.growth b.metas
+  obtain ⟨g, s⟩ := built_frame hv (en_of hen) b.growth b.metas b.u
   exact ⟨g, s, b.bound⟩
 
 theorem prop {rows Δ} {v w : native.Verifier} {r : U32} (hv : VS rows Δ v)
     (call : native.Verifier.prop v = ok (r, w)) : Step v w ∧ VS rows Δ w ∧ Live w r := by
   obtain ⟨hen, b⟩ := verifier_prop_term hv.base call
-  obtain ⟨g, s⟩ := built_frame hv (en_of hen) b.growth b.metas
+  obtain ⟨g, s⟩ := built_frame hv (en_of hen) b.growth b.metas b.u
   exact ⟨g, s, b.bound⟩
 
 theorem c1 {rows Δ} {v w : native.Verifier} {n r : U32} {k : Usize} (hv : VS rows Δ v)
     (call : native.Verifier.c1 v n k = ok (r, w)) : Step v w ∧ VS rows Δ w ∧ Live w r := by
   obtain ⟨hen, b⟩ := verifier_c1_term hv.base call
-  obtain ⟨g, s⟩ := built_frame hv (en_of hen) b.growth b.metas
+  obtain ⟨g, s⟩ := built_frame hv (en_of hen) b.growth b.metas b.u
   exact ⟨g, s, b.bound⟩
 
 theorem hole {rows Δ} {v w : native.Verifier} {r : U32 × U32} (hv : VS rows Δ v)
@@ -417,7 +417,7 @@ theorem hole {rows Δ} {v w : native.Verifier} {r : U32 × U32} (hv : VS rows Δ
   obtain ⟨p, i⟩ := r
   obtain ⟨-, hen, b⟩ := verifier_hole_term hv.base call
   have hen' : w.en = { v.en with t := w.en.t } := congrArg native.Verifier.en hen
-  obtain ⟨g, s⟩ := built_frame hv hen' b.growth b.metas
+  obtain ⟨g, s⟩ := built_frame hv hen' b.growth b.metas b.u
   exact ⟨g, s, b.bound⟩
 
 theorem forall2_of_raws {R : U32 → RawTerm → Prop} :
@@ -436,7 +436,7 @@ theorem app {rows Δ} {v w : native.Verifier} {f r : U32} {args : Slice U32} (hv
     fun a ha => (hargs a ha).raw hv.base
   obtain ⟨rs, hrs⟩ := forall2_of_raws args.val hraws
   obtain ⟨hen, b⟩ := verifier_app_term hv.base hrf hrs call
-  obtain ⟨g, s⟩ := built_frame hv (en_of hen) b.growth b.metas
+  obtain ⟨g, s⟩ := built_frame hv (en_of hen) b.growth b.metas b.u
   exact ⟨g, s, b.bound⟩
 
 theorem arrow {rows Δ} {v w : native.Verifier} {dom body r : U32} (hv : VS rows Δ v)
@@ -445,7 +445,7 @@ theorem arrow {rows Δ} {v w : native.Verifier} {dom body r : U32} (hv : VS rows
   obtain ⟨rd, hrd⟩ := hd.raw hv.base
   obtain ⟨rb, hrb⟩ := hb.raw hv.base
   obtain ⟨hen, b⟩ := verifier_arrow_term hv.base hrd hrb call
-  obtain ⟨g, s⟩ := built_frame hv (en_of hen) b.growth b.metas
+  obtain ⟨g, s⟩ := built_frame hv (en_of hen) b.growth b.metas b.u
   exact ⟨g, s, b.bound⟩
 
 theorem konst {rows Δ} {v w : native.Verifier} {dom body r : U32} (hv : VS rows Δ v)
@@ -454,7 +454,7 @@ theorem konst {rows Δ} {v w : native.Verifier} {dom body r : U32} (hv : VS rows
   obtain ⟨rd, hrd⟩ := hd.raw hv.base
   obtain ⟨rb, hrb⟩ := hb.raw hv.base
   obtain ⟨hen, b⟩ := verifier_konst_term hv.base hrd hrb call
-  obtain ⟨g, s⟩ := built_frame hv (en_of hen) b.growth b.metas
+  obtain ⟨g, s⟩ := built_frame hv (en_of hen) b.growth b.metas b.u
   exact ⟨g, s, b.bound⟩
 
 theorem pi {rows Δ} {v w : native.Verifier} {p dom body r : U32} (hv : VS rows Δ v)
@@ -463,7 +463,7 @@ theorem pi {rows Δ} {v w : native.Verifier} {p dom body r : U32} (hv : VS rows 
   obtain ⟨rd, hrd⟩ := hd.raw hv.base
   obtain ⟨rb, hrb⟩ := hb.raw hv.base
   obtain ⟨hen, b⟩ := verifier_pi_term hv.base hrd hrb call
-  obtain ⟨g, s⟩ := built_frame hv (en_of hen) b.growth b.metas
+  obtain ⟨g, s⟩ := built_frame hv (en_of hen) b.growth b.metas b.u
   exact ⟨g, s, b.bound⟩
 
 theorem lam {rows Δ} {v w : native.Verifier} {p dom body r : U32} (hv : VS rows Δ v)
@@ -472,7 +472,7 @@ theorem lam {rows Δ} {v w : native.Verifier} {p dom body r : U32} (hv : VS rows
   obtain ⟨rd, hrd⟩ := hd.raw hv.base
   obtain ⟨rb, hrb⟩ := hb.raw hv.base
   obtain ⟨hen, b⟩ := verifier_lam_term hv.base hrd hrb call
-  obtain ⟨g, s⟩ := built_frame hv (en_of hen) b.growth b.metas
+  obtain ⟨g, s⟩ := built_frame hv (en_of hen) b.growth b.metas b.u
   exact ⟨g, s, b.bound⟩
 
 theorem bool_lit {rows Δ} {v w : native.Verifier} {bit : Bool} {r : Option U32} (hv : VS rows Δ v)
@@ -494,7 +494,7 @@ theorem bool_lit {rows Δ} {v w : native.Verifier} {bit : Bool} {r : Option U32}
         cases (Prod.mk.inj (Result.ok_injective call)).1
   | some i =>
     obtain ⟨_, _, _, _, hen, b⟩ := verifier_bool_lit_term hv.base call
-    obtain ⟨g, s⟩ := built_frame hv (en_of hen) b.growth b.metas
+    obtain ⟨g, s⟩ := built_frame hv (en_of hen) b.growth b.metas b.u
     exact ⟨g, s, fun j hj => by cases hj; exact b.bound⟩
 
 /-! ### Schema checks -/
@@ -508,12 +508,12 @@ theorem holds {rows Δ} {v w : native.Verifier} {ctx : Slice (U32 × U32)} {ty l
   obtain ⟨G, s⟩ := hv
   cases r with
   | none =>
-    obtain ⟨ext, metas⟩ := hF s ht hl hr hctx call
-    exact ⟨⟨s.store, s.levels, ext, metas⟩, fun hc => by cases hc⟩
+    obtain ⟨ext, metas, map⟩ := hF s ht hl hr hctx call
+    exact ⟨⟨s.store, s.levels, ext, metas, map⟩, fun hc => by cases hc⟩
   | some u =>
     cases u
-    obtain ⟨_, _, _, _, G', _, _, ext, metas, s', _⟩ := holds_verifier_state s ht hl hr hctx call
-    exact ⟨⟨s.store, s.levels, ext, metas⟩, fun _ => ⟨G', s'⟩⟩
+    obtain ⟨_, _, _, _, G', _, _, ext, metas, u, s', _⟩ := holds_verifier_state s ht hl hr hctx call
+    exact ⟨⟨s.store, s.levels, ext, metas, fun _ => by rw [u]⟩, fun _ => ⟨G', s'⟩⟩
 
 
 /-- A lambda node built over live handles, at the verifier holding the new store. -/
@@ -525,7 +525,7 @@ theorem lam_node {rows Δ} {v : native.Verifier} {d b i : U32} {t : term.Terms} 
   obtain ⟨rd, hrd⟩ := hd.raw hv.base
   obtain ⟨rb, hrb⟩ := hb.raw hv.base
   have bt := built_node hv.base call ⟨rd, rb, rfl, hrd, hrb⟩
-  obtain ⟨g, s⟩ := built_frame (w := {v with en := { v.en with t }}) hv rfl bt.growth bt.metas
+  obtain ⟨g, s⟩ := built_frame (w := {v with en := { v.en with t }}) hv rfl bt.growth bt.metas bt.u
   exact ⟨g, s, bt.bound⟩
 
 /-- The handles `fix_functional` reads from a declaration's value are live. -/

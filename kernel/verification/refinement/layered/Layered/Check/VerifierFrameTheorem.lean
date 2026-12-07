@@ -27,7 +27,7 @@ def TermsFrame (t t' : term.Terms) : Prop :=
     arenaVals t'.scope.nodes = arenaVals t.scope.nodes ∧
     arenaVals t'.scope.«meta» = arenaVals t.scope.«meta» ∧ arenaVals t'.u.levels = arenaVals t.u.levels ∧
     SameFork t.scope.nodes t'.scope.nodes ∧ SameFork t.scope.«meta» t'.scope.«meta» ∧
-    SameFork t.u.levels t'.u.levels
+    SameFork t.u.levels t'.u.levels ∧ PackingKeep t t'
 
 /-- The store and environment an authorization starts from. -/
 structure FrameIn (rows : U32 → Option env.Decl) (ev : env.Environment) (ctx : synthetic.Context)
@@ -43,12 +43,13 @@ theorem SameFork.trans {α : Type} {a b c : verified_arena.Arena α} (h : SameFo
     SameFork a c := fun p => ⟨(h' (h p).1).1, (h' (h p).1).2.trans (h p).2⟩
 
 theorem TermsFrame.refl {rows ev ctx} {t : term.Terms} (h : FrameIn rows ev ctx t) : TermsFrame t t :=
-  ⟨h.store, h.levels, h.inst, rfl, rfl, rfl, .refl _, .refl _, .refl _⟩
+  ⟨h.store, h.levels, h.inst, rfl, rfl, rfl, .refl _, .refl _, .refl _, .refl _⟩
 
 theorem TermsFrame.trans {t u v : term.Terms} (a : TermsFrame t u) (b : TermsFrame u v) : TermsFrame t v :=
   ⟨b.1, b.2.1, b.2.2.1, b.2.2.2.1.trans a.2.2.2.1, b.2.2.2.2.1.trans a.2.2.2.2.1,
     b.2.2.2.2.2.1.trans a.2.2.2.2.2.1, a.2.2.2.2.2.2.1.trans b.2.2.2.2.2.2.1,
-    a.2.2.2.2.2.2.2.1.trans b.2.2.2.2.2.2.2.1, a.2.2.2.2.2.2.2.2.trans b.2.2.2.2.2.2.2.2⟩
+    a.2.2.2.2.2.2.2.1.trans b.2.2.2.2.2.2.2.1, a.2.2.2.2.2.2.2.2.1.trans b.2.2.2.2.2.2.2.2.1,
+    a.2.2.2.2.2.2.2.2.2.trans b.2.2.2.2.2.2.2.2.2⟩
 
 theorem FrameIn.frame {rows ev ctx} {t t' : term.Terms} (h : FrameIn rows ev ctx t) (f : TermsFrame t t') :
     FrameIn rows ev ctx t' :=
@@ -72,6 +73,8 @@ theorem op_step_frame (arc : ArcBaseGetMutLaw) {rows : U32 → Option env.Decl} 
     verifier_state_new hin.store hin.levels hin.inst hin.envOK hkn0 hres engine
   subst ht
   obtain ⟨st1, growth, scope, -, -, -⟩ := verifier_one st levelCall
+  have oneMap : ArcGetMutLaw → built.u.map.base.flat = en.t.u.map.base.flat :=
+    fun hArc => Layered.Session.terms_succ_map_flat hArc levelCall
   have hv : VS rows Δ ⟨{en with t := built}, 0#u32, one, nat, zero, succ, boolean⟩ := ⟨G, st1⟩
   have he : EnvAt rows ev ⟨{en with t := built}, 0#u32, one, nat, zero, succ, boolean⟩ :=
     ⟨ctx, hin.envOK.grow growth.nodesExt hin.levels.mem growth.2.1.mem growth.levelsExt⟩
@@ -83,7 +86,8 @@ theorem op_step_frame (arc : ArcBaseGetMutLaw) {rows : U32 → Option env.Decl} 
   obtain ⟨so, lo, io, nv, mv, lv, nb, np, mb, mp, lb, lp⟩ :=
     verifier_rewind_frame arc hin.store hin.levels checkpoint (growth.trans g.ext) metaExt rewind
   exact ⟨so, lo, io, nv, mv, lv, fun p => ⟨by rw [np]; exact p, nb⟩, fun p => ⟨by rw [mp]; exact p, mb⟩,
-    fun p => ⟨by rw [lp]; exact p, lb⟩⟩
+    fun p => ⟨by rw [lp]; exact p, lb⟩, by rw [nb], by rw [mb], by rw [lb], fun hArc =>
+      (Layered.Session.terms_rewind_map_flat hArc rewind).trans ((g.map hArc).trans (oneMap hArc))⟩
 
 /-- The frame of a returning authorization or verification. -/
 def AuthorizedFrame (rows : U32 → Option env.Decl) (ev : env.Environment) (ctx : synthetic.Context)

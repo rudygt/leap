@@ -57,11 +57,11 @@ theorem generate_phase2 {rows1 : U32 → Option env.Decl}
     (nativeOld : synthetic.Context.impl.known ctx = ok ck1.en.s.verdict_known →
       NativeOK (engineWorld ck2.en) ⟨ck1.en.s, taken.env⟩)
     (hNat : ∀ n, (engineWorld ck2.en).authorized n → NatReservedOK (engineWorld ck2.en))
-    (hsafe : ∀ c ∈ ctors.val, c.d.unsafe_ = false)
+    (hsafe : ∀ c ∈ ctors.val, c.d.unsafe_ = unsafe_)
     (hctys : ∀ c ∈ ctors.val, c.d.ty.val < arenaLen ck1.en.t.scope.nodes)
     {res : U32} {ul : Lvl} (hrl : LvlEval (arenaCell ck1.en.t.u.levels) res ul)
     {pqs : List (U32 × RawTerm)} (hps : OpenedRun ck1.en.t.scope.nodes ck1.en.locals params.val pqs)
-    {refl : Bool} {shapes : alloc.vec.Vec (alloc.vec.Vec (Option (U32 × Usize)))} {ck3 : check.Checker}
+    (hvfp : ValueFree ck1.en.locals pqs) {refl : Bool} {shapes : alloc.vec.Vec (alloc.vec.Vec (Option (U32 × Usize)))} {ck3 : check.Checker}
     (hcc : inductive.check_ctors ck2 ctors inds params levels res names .Positive = ok (.Ok (refl, shapes), ck3))
     {inp2 : parse.Input}
     (hdc : inductive.declare_constructors { taken with t := ck3.en.t, checks := ck3.en.s } ctors np = ok (.Ok (), inp2))
@@ -109,8 +109,8 @@ theorem generate_phase2 {rows1 : U32 → Option env.Decl}
         phase_selected_reset ho1 hE1 hkn hKO hck hg hne hsel native nativeOld hNat hc2
       exact ⟨G2, Δ2', hinv2, fun h => absurd h hr, ho2, hloc2, ht2, hev2, hctx2, hm2, hpar2, huns2, hpart2⟩
   obtain ⟨G3, hq3, -, hm3, hcerts⟩ := check_ctors_ok hF hcc
-    (fun x hx => ⟨hsafe x hx, ho2.decodes (by rw [ht2]; exact hctys x hx)⟩) hinv2 ho2 hm2
-    (by rw [ht2]; exact hrl) (by rw [ht2, hloc2]; exact hps)
+    (fun x hx => ⟨(hsafe x hx).trans huns2.symm, ho2.decodes (by rw [ht2]; exact hctys x hx)⟩) hinv2 ho2 hm2
+    (by rw [ht2]; exact hrl) (by rw [ht2, hloc2]; exact hps) (by rw [hloc2]; exact hvfp)
     (fun g hg => by rw [checker_continuing_gadgets hc2] at hg; cases hg)
   have hev3 : ck3.en.env = taken.env := by rw [hq3.env, hev2]
   have hctx3 : ck3.en.context = ctx := by rw [hq3.context, hctx2]
@@ -292,7 +292,7 @@ theorem ctorTele_shapes {W : World} {T : LocalTable} {Δ : Ctx}
       have hpre' : s'.1.length ≤ np.val → s'.1 = pqs.take s'.1.length := fun hle => by
         rw [hs', List.length_append, List.length_singleton] at hle
         omega
-      obtain ⟨cA, cB, nm, po, -, hst, -, -, -, -, -, -, -, hxN, -, hlB, hout, hsh⟩ := hpos rfl
+      obtain ⟨cA, cB, nm, po, -, -, -, -, -, -, -, -, -, hxN, -, hlB, ⟨-, hscope⟩, hsh⟩ := hpos rfl
       rcases hsh with ⟨-, hsh, -⟩ | ⟨fam, xs', i3, pps, rfam, hpo, hsh, -, hpps, hfam, hi3⟩
       · exact ih rb0 hrb0 hrb0c hTs' hpre' hvq.2 (rs ++ [none])
           (by rw [hsh]; exact List.rel_append hrs (.cons trivial .nil))
@@ -301,20 +301,11 @@ theorem ctorTele_shapes {W : World} {T : LocalTable} {Δ : Ctx}
             · exact hrsc rsh n hm i
             · simp at hm)
       · -- a recursive field: its shape is closed
-        obtain ⟨raw', ps', hsteps, -, -, hsome, -⟩ := hout
-        obtain ⟨hfam', -, -, hxs', -⟩ := hsome fam xs' hpo
+        obtain ⟨ps', raw', hxs', hfam', hT, hR⟩ := hscope hTs hraS fam xs' hpo
         obtain rfl := RawTermDenotes.functional hfam (hfam'.mono hxN)
         have hpq : pps = ps' :=
           forall₂_varOK_functional hpps (by simpa using hxs'.imp fun _ _ hv => hv.grow hxN hlB)
         subst hpq
-        have hE := hst.2.2.2.1
-        have hrows : ∀ n d value hints V, rows n = some d → d.kind = .Definition value hints →
-            RawTermDenotes (arenaCell cB.en.t.scope.nodes) value V → ∀ i, ¬ FreeIn i V := by
-          intro n d value hints V hd hk hV i hi
-          obtain ⟨raw, hr, h0⟩ := hE.valueClosed n d value hints hd hk
-          rw [RawTermDenotes.functional hV hr] at hi
-          exact freeBound_eq_zero_iff.mp h0 i hi
-        obtain ⟨hT, hR⟩ := hsteps.scoped hrows hraS
         have hclosed : ∀ i, ¬ FreeIn i (bindRaw false (s.1 ++ pps) rfam) := by
           intro i hi
           rw [bindRaw_append] at hi
@@ -555,7 +546,7 @@ theorem generate_inner_ok (hauth : AuthorizedMono) (hccr : ComputationRulesFrame
     (hctys : ∀ c ∈ ctors.val, c.d.ty.val < arenaLen inp.t.scope.nodes)
     (hfs : ∀ i ∈ inds.val, DeclFacts inp.t inp.env i.d)
     (hcfs : ∀ c ∈ ctors.val, DeclFacts inp.t inp.env c.d ∧ c.fields.val ≤ 2 ^ 32)
-    (hsafe : ∀ c ∈ ctors.val, c.d.unsafe_ = false)
+    (hflags : ∀ c ∈ ctors.val, ∀ i ∈ inds.val, c.d.unsafe_ = i.d.unsafe_)
     (hrlen : inds.val.length ≤ recnames.val.length) (hrn : ∀ n ∈ recnames.val, n.val < arenaLen inp.env.names)
     (hrsv : ∀ (i : Nat) (n : U32) (ind : inductive.Ind), recnames.val[i]? = some n → inds.val[i]? = some ind →
       ∀ text, arenaCell inp.env.names n.val = some text → text ∈ reservedTexts → ind.d.unsafe_ = false)
@@ -878,10 +869,11 @@ theorem generate_inner_ok (hauth : AuthorizedMono) (hccr : ComputationRulesFrame
     hn2, hmap2, hkeys2, hint2, hsub2, -, hE2, hgen3, hnat3, hvk3⟩ :=
     generate_phase2 hF hinv1 ho1 hE1L (envCtx2 _ _ hE1L) hsub1
       (by rw [hpe2, hn1, hev1]; exact ArenaExtends.refl _) hK2 hKO2 reuse2
-      (by rw [hpc2, hb2c]) p2.selectStore hc2 native2 nativeOld2 hNat2 hsafe
+      (by rw [hpc2, hb2c]) p2.selectStore hc2 native2 nativeOld2 hNat2
+      (fun c hc => hflags c hc i0 (List.mem_of_getElem? hi0))
       (fun c hc => Nat.lt_of_lt_of_le (hctys c hc)
         (arenaLen_le_of_extends hokI.terms.nodesWF ho1.store.terms.nodesWF hxN1)) hrl
-      (by rw [vec_deref_val]; exact hrun) hcc hdc
+      (by rw [vec_deref_val]; exact hrun) hvfP hcc hdc
       (fun c hc => by
         rw [hpe2]
         obtain ⟨⟨⟨raw, hr, h0⟩, h2, h3⟩, h4⟩ := hcfs c hc

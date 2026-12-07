@@ -129,24 +129,56 @@ theorem DeclsClosed.of_rows {t0 t : term.Terms} {ev0 ev : env.Environment} {ctx 
     · exact hspell nm hm (hg.str m d (old hr) root mem e s below cell nm hm)
     · exact ((hnew m d hR hr).2.2 root mem).2 nm ⟨e, below, .inr ⟨⟨s, cell⟩, hm⟩⟩
 
-/-- What `generate_nested` (`inductive.rs:3069-3119`) writes on the generated route, for members that the front of
-`check_block` has checked: every row it adds is a member or a generated declaration, is neither partial nor a
-definition, and its metadata names members or generated declarations. A named obligation, taken as a hypothesis. -/
-def GenerateNestedRows : Prop :=
-  ∀ (inds : alloc.vec.Vec inductive.Ind) (ctors : alloc.vec.Vec inductive.Ctor) (i o : parse.Input) recn v
-    (rowsI R : U32 → Option env.Decl),
+/-- `generate_nested` (`inductive.rs:3069-3119`) on acceptance on the generated route, from the facts
+`check_block_generated_ok` gives at its input: every row it adds is a member or a generated declaration, is neither
+partial nor a definition, and its metadata names members or generated declarations; and its output satisfies what
+`generate_inner_ok` gives on the route without nesting, read at the generation's output, with the types' facts. A named
+obligation, taken as a hypothesis. -/
+def GenerateNestedOK : Prop :=
+  NestedPassFrame → RecursorNamesAuthFrame → BuiltinsValidateFrame → AuthorizedMono → ComputationRulesFrame →
+  VerifierFrame →
+  ∀ (inds : alloc.vec.Vec inductive.Ind) (ctors : alloc.vec.Vec inductive.Ctor) (input3 out4 : parse.Input)
+    (recnames : alloc.vec.Vec U32) (v : alloc.vec.Vec env.Decl × Bool × Bool × Usize × U32 × alloc.vec.Vec U32)
+    (rows : U32 → Option env.Decl) (kn : nbe.Known) (G : Ghost),
+    StoreOK input3.t.u.levels input3.t.scope → LevelArenaWF input3.t.u.levels → InstOK input3.t →
+    EnvOK input3.t input3.env synthetic.Context.LIVE rows → NameTablesOK input3.env →
+    nbe.Known.new input3.env synthetic.Context.LIVE = Result.ok kn →
+    CachedContextOK input3 → input3.context_reset = false →
+    input3.context_source = (input3.env.synthetic_installs, input3.views.current, input3.views.generation) →
+    input3.env.name_map.flat = none → input3.views.current = none →
+    storage.Map.impl.len U32.Insts.CoreHashHash core.cmp.EqU32 U32.Insts.Leap_kernelStorageStableHash
+      input3.views.local = Result.ok 0#usize →
+    HolderOK input3.t input3.env input3.checks.verdict_known input3.checks.native →
+    HolderOK input3.t input3.env input3.base_verdicts.1 input3.base_verdicts.2 →
+    StoreInv (staticWorld input3.t input3.env input3.context input3.context.known) G input3.checks input3.env →
+    DeclsClosed input3.t input3.env →
+    (∀ x ∈ inds.val, x.d.ty.val < arenaLen input3.t.scope.nodes ∧ DeclFacts input3.t input3.env x.d) →
+    (∀ c ∈ ctors.val, c.d.ty.val < arenaLen input3.t.scope.nodes ∧ DeclFacts input3.t input3.env c.d ∧
+      c.fields.val ≤ 2 ^ 32) →
+    (∀ c ∈ ctors.val, ∀ x ∈ inds.val, c.d.unsafe_ = x.d.unsafe_) → inds.val ≠ ([]) →
+    inds.val.length ≤ recnames.val.length → (∀ rn ∈ recnames.val, RecGood input3.env rn) →
+    (∀ n ∈ blockNames inds.val ctors.val ([]), env.Environment.taken input3.env n = Result.ok false) →
+    (∀ rn ∈ recnames.val, env.Environment.taken input3.env rn = Result.ok false ∧
+      rn ∉ blockNames inds.val ctors.val ([])) →
     (∀ x ∈ inds.val, x.d.«partial» = false) → (∀ c ∈ ctors.val, c.d.«partial» = false) →
     (∀ x ∈ inds.val, ∀ n ∈ x.ctors.val, ∃ c ∈ ctors.val, c.d.name = n) →
     (∀ c ∈ ctors.val, ∃ x ∈ inds.val, x.d.name = c.induct) →
-    (∀ n ∈ blockNames inds.val ctors.val ([]), env.Environment.taken i.env n = Result.ok false) →
-    (∀ rn ∈ recn.val, rn ∉ blockNames inds.val ctors.val ([])) →
-    inductive.generate_nested i (alloc.vec.Vec.deref inds) (alloc.vec.Vec.deref ctors) recn .Generated =
-      Result.ok (.Ok v, o) →
-    EnvRows i.env rowsI → EnvRows o.env R →
-    ∀ n d, R n = some d → rowsI n = none →
-      (n ∈ blockNames inds.val ctors.val ([]) ∨ n ∈ v.1.val.map (·.name)) ∧ d.«partial» = false ∧
-      (∀ val hints, d.kind ≠ .Definition val hints) ∧
-      ∀ m ∈ declMeta d, m ∈ blockNames inds.val ctors.val ([]) ∨ m ∈ v.1.val.map (·.name)
+    inductive.generate_nested input3 (alloc.vec.Vec.deref inds) (alloc.vec.Vec.deref ctors)
+      (alloc.vec.Vec.deref recnames) .Generated = Result.ok (.Ok v, out4) →
+    (∀ (rowsI R : U32 → Option env.Decl), EnvRows input3.env rowsI → EnvRows out4.env R →
+      ∀ n d, R n = some d → rowsI n = none →
+        (n ∈ blockNames inds.val ctors.val ([]) ∨ n ∈ v.1.val.map (·.name)) ∧ d.«partial» = false ∧
+        (∀ val hints, d.kind ≠ .Definition val hints) ∧
+        ∀ m ∈ declMeta d, m ∈ blockNames inds.val ctors.val ([]) ∨ m ∈ v.1.val.map (·.name)) ∧
+    StoreOK out4.t.u.levels out4.t.scope ∧ LevelArenaWF out4.t.u.levels ∧ InstOK out4.t ∧
+      v.2.2.2.2.1.val < arenaLen out4.t.u.levels ∧
+      ArenaExtends input3.t.scope.nodes out4.t.scope.nodes ∧ ArenaExtends input3.t.u.levels out4.t.u.levels ∧
+      ArenaExtends input3.env.names out4.env.names ∧ NameTablesOK out4.env ∧
+      nbe.Known.new out4.env synthetic.Context.LIVE = nbe.Known.new input3.env synthetic.Context.LIVE ∧
+      (∀ W', NativeOK W' ⟨out4.checks, out4.env⟩ → StoreInv W' Ghost.init out4.checks out4.env) ∧
+      HolderOK out4.t out4.env out4.checks.verdict_known out4.checks.native ∧
+      (∀ x ∈ inds.val, DeclFacts out4.t out4.env x.d) ∧
+      ∃ R, EnvOK out4.t out4.env synthetic.Context.LIVE R ∧ ∀ n d, rows n = some d → R n = some d
 
 theorem forall₂_mem_in {α β : Type} {P : α → β → Prop} :
     ∀ {l₁ : List α} {l₂ : List β}, List.Forall₂ P l₁ l₂ → ∀ b ∈ l₂, ∃ a ∈ l₁, P a b

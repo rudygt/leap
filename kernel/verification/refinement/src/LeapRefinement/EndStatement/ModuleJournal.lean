@@ -193,7 +193,8 @@ theorem ModuleJournal.lift_eq_ofSession {LaterOp : Type → Type} (J : ModuleJou
 post-state:
 - a successful `checkpoint` records the input's segment count and view data at the new mark;
 - a successful `rollbackCp` that rolled back the input's top frame restores the segment count and view data
-  recorded at that mark;
+  recorded at that mark; one whose token is not the top frame's, or on an empty stack, changes nothing here, since
+  M1's `advance` reports it as a discrepancy (`Journal.lean:443-445`);
 - `newInput` starts an input with no segments;
 - every other call refreshes the receiver's view data from its post-state.
 Entries are never removed. A token is the index of the event that issued it with a slot (`TokenId`), so no two
@@ -207,9 +208,11 @@ noncomputable def ModuleJournal.afterSession {LaterOp : Type → Type} (J : Modu
   | .newInput _, iid =>
     ({ (refresh iid).1 with segments := fun j => if j = iid then [] else J.segments j }, [])
   | .checkpoint i, .Ok tid =>
-    ({ (refresh i).1 with
-      saved := fun t => if t = tid then
-        (post.inputs i).map fun inp => ⟨(J.segments i).length, inp.views⟩ else J.saved t }, [])
+    match post.inputs i with
+    | some inp =>
+      ({ (refresh i).1 with
+        saved := fun t => if t = tid then some ⟨(J.segments i).length, inp.views⟩ else J.saved t }, [])
+    | none => refresh i
   | .rollbackCp i tid, .Ok () =>
     match (pre.inputs i).bind (·.frames.head?) with
     | some top =>
@@ -220,8 +223,8 @@ noncomputable def ModuleJournal.afterSession {LaterOp : Type → Type} (J : Modu
               segments := fun j => if j = i then (J.segments i).take m.segments else J.segments j
               views := fun j => if j = i then some m.views else J.views j }, [])
         | none => (J, [.discrepancy idx "rolled-back mark without a recorded mark"])
-      else (J, [.discrepancy idx "rollback succeeded below the top frame"])
-    | none => (J, [.discrepancy idx "rollback succeeded with no frame"])
+      else (J, [])
+    | none => (J, [])
   | .strName i .., _ | .numName i .., _ | .level i _, _ | .node i _, _ | .inspect i _, _ | .viewOp i _, _
   | .releaseMem i, _ | .takeRelease i, _ | .declare i _, _ | .flush i, _ | .checkpoint i, _
   | .commitCp i _, _ | .rollbackCp i _, _ | .whnfUnder i .., _ | .inferUnder i .., _ | .defEqUnder i .., _ =>

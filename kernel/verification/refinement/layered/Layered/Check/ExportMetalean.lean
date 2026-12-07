@@ -863,7 +863,7 @@ theorem inductive_add_export_metalean_sound
         d.kind = .Recursor np ni nm nmin rules k ind → ind ∈ inds.val.map (·.d.name) ∧
           ∀ r ∈ rules.val, r.ctor ∈ ctors.val.map (·.d.name))
       hnames hi0 hlenR ht3 (by rw [← hev1]; exact hnx3) hE3 cached3 hrst3 hsrc3 hflat3 (SpellingRouteTotal.idle hcur3 hloc3) hbase3 hnt3 hrecR
-      hlw3 (hxN1.trans hxN3) (hxL1.trans hxL3) hgen hinp2 hxN2 hxL2 hok2 hlw2 hinst2 hhold2 ⟨G2', hst2⟩ hfs hcfs
+      hlw3 (hxN1.trans hxN3) (hxL1.trans hxL3) hgen hinp2 hxN2 hxL2 hok2 hlw2 hinst2 hhold2 ⟨G2', hst2⟩ hfs hcfs (fun c hc i hi => (hsC c hc).trans (hsI i hi).symm)
       (fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hdF _ _ => hdF)
   refine ⟨hnest0, hgen, hinp2, hxN2, hxL2, hok2, hlw2, hinst2, hhold2, G2', hst2, t, levels, params, names, recps,
     shapes, elim, b, k, ck0, ck1, ck2, ck3, ck4, ck5, ck7, ck8, before2, before3, t7, e7, p1, p2, p3, p4, depCtx,

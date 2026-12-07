@@ -280,6 +280,112 @@ theorem ReceiverLocalAt.member_at {LaterOp : Type → Type} {b : BuildIdentity}
     rw [← named, localAt.delta.map, installed]
   · cases found
 
+/-- Every row built by `replayBlocks` carries the supplied `cells`. -/
+theorem replayBlocks_row_cells (cells : Cells Nat) (sectionId : SectionId) (epoch event : Nat) :
+    ∀ (start : Nat) (pairs : List (DirectoryBlockRead × List env.Decl)) (rr : ReplayRow Nat),
+      rr ∈ (replayBlocks cells sectionId epoch event start pairs).flatMap (·.rows) →
+      rr.cells = cells
+  | _, [], _, h => by simp [replayBlocks] at h
+  | start, (blk, rows) :: rest, rr, h => by
+    simp only [replayBlocks, List.flatMap_cons, List.mem_append] at h
+    rcases h with hHead | hTail
+    · change rr ∈ List.zipWith (replayMember cells sectionId epoch event (blk.ordinal.val - 1) start)
+        blk.placed rows at hHead
+      obtain ⟨i, hi, hEq⟩ := List.mem_iff_getElem.mp hHead
+      simp only [List.getElem_zipWith] at hEq
+      rw [← hEq]
+      rfl
+    · exact replayBlocks_row_cells cells sectionId epoch event (start + blk.size.val) rest rr hTail
+
+/-- Rows built by `replayBlocks` over an aligned directory have pairwise distinct `atReceiver`
+placements, so `r₁.atReceiver = r₂.atReceiver` forces `r₁ = r₂`. -/
+theorem replayBlocks_atReceiver_unique (cells : Cells Nat) (sectionId : SectionId)
+    (epoch event : Nat) :
+    ∀ (start : Nat) (pairs : List (DirectoryBlockRead × List env.Decl))
+      (r₁ r₂ : ReplayRow Nat),
+      (∀ p ∈ pairs, p.1.placed.length = p.1.size.val ∧
+        p.1.placed.map (fun m => m.member.val) = List.range' 0 p.1.size.val) →
+      r₁ ∈ (replayBlocks cells sectionId epoch event start pairs).flatMap (·.rows) →
+      r₂ ∈ (replayBlocks cells sectionId epoch event start pairs).flatMap (·.rows) →
+      r₁.atReceiver = r₂.atReceiver →
+      r₁ = r₂ := by
+  intro start pairs
+  induction pairs generalizing start with
+  | nil =>
+    intro r₁ _ _ h₁; simp [replayBlocks] at h₁
+  | cons hd tl ih =>
+    rcases hd with ⟨blk, rows⟩
+    intro r₁ r₂ hAligned h₁ h₂ hEq
+    have hRange : ∀ r ∈ (replayBlock cells sectionId epoch event start blk rows).rows,
+        start ≤ r.atReceiver.rowInBlock ∧ r.atReceiver.rowInBlock < start + blk.size.val := by
+      intro r hr
+      obtain ⟨i, hi, hAt⟩ := List.mem_iff_getElem.mp hr
+      simp only [replayBlock, List.getElem_zipWith] at hAt
+      have hiPl : i < blk.placed.length := by
+        simp only [replayBlock, List.length_zipWith, Nat.lt_min] at hi; exact hi.1
+      have hHead := (hAligned (blk, rows) (List.mem_cons_self ..)).2
+      have hMemVal : (blk.placed[i]'hiPl).member.val = i := by
+        have hGet := congrArg (fun xs : List Nat => xs[i]?) hHead
+        have hiSz : i < (List.range' 0 blk.size.val).length := by
+          rw [List.length_range', ← (hAligned (blk, rows) (List.mem_cons_self ..)).1]; exact hiPl
+        rw [List.getElem?_map, List.getElem?_eq_getElem hiPl, Option.map_some,
+          List.getElem?_eq_getElem hiSz, List.getElem_range', Nat.zero_add, Nat.one_mul] at hGet
+        exact Option.some.inj hGet
+      rw [← hAt]
+      simp only [replayMember, hMemVal]
+      have hLt : i < blk.size.val := (hAligned (blk, rows) (List.mem_cons_self ..)).1 ▸ hiPl
+      omega
+    have hTailGe : ∀ (s : Nat) (ps : List (DirectoryBlockRead × List env.Decl)) (r : ReplayRow Nat),
+        r ∈ (replayBlocks cells sectionId epoch event s ps).flatMap (·.rows) →
+        s ≤ r.atReceiver.rowInBlock := by
+      intro s ps
+      induction ps generalizing s with
+      | nil => intro _ h; simp [replayBlocks] at h
+      | cons p ps ih' =>
+        intro r hr
+        simp only [replayBlocks, List.flatMap_cons, List.mem_append] at hr
+        rcases hr with hH | hT
+        · obtain ⟨i, _, hAt⟩ := List.mem_iff_getElem.mp hH
+          simp only [replayBlock, List.getElem_zipWith] at hAt
+          rw [← hAt]; simp [replayMember]
+        · have := ih' (s + p.1.size.val) r hT
+          omega
+    simp only [replayBlocks, List.flatMap_cons, List.mem_append] at h₁ h₂
+    rcases h₁ with h₁H | h₁T <;> rcases h₂ with h₂H | h₂T
+    · obtain ⟨i₁, hi₁, hAt₁⟩ := List.mem_iff_getElem.mp h₁H
+      obtain ⟨i₂, hi₂, hAt₂⟩ := List.mem_iff_getElem.mp h₂H
+      simp only [replayBlock, List.getElem_zipWith] at hAt₁ hAt₂
+      have hi₁Pl : i₁ < blk.placed.length := by
+        simp only [replayBlock, List.length_zipWith, Nat.lt_min] at hi₁; exact hi₁.1
+      have hi₂Pl : i₂ < blk.placed.length := by
+        simp only [replayBlock, List.length_zipWith, Nat.lt_min] at hi₂; exact hi₂.1
+      have hHead := (hAligned (blk, rows) (List.mem_cons_self ..)).2
+      have hMemVal : ∀ (i : Nat) (hi : i < blk.placed.length), (blk.placed[i]'hi).member.val = i := by
+        intro i hi
+        have hGet := congrArg (fun xs : List Nat => xs[i]?) hHead
+        have hiSz : i < (List.range' 0 blk.size.val).length := by
+          rw [List.length_range', ← (hAligned (blk, rows) (List.mem_cons_self ..)).1]; exact hi
+        rw [List.getElem?_map, List.getElem?_eq_getElem hi, Option.map_some,
+          List.getElem?_eq_getElem hiSz, List.getElem_range', Nat.zero_add, Nat.one_mul] at hGet
+        exact Option.some.inj hGet
+      have hIdx : i₁ = i₂ := by
+        have hRow := congrArg Placement.rowInBlock hEq
+        rw [← hAt₁, ← hAt₂] at hRow
+        simp only [replayMember, hMemVal i₁ hi₁Pl, hMemVal i₂ hi₂Pl] at hRow
+        omega
+      subst hIdx
+      rw [← hAt₁, ← hAt₂]
+    · have := (hRange r₁ h₁H).2
+      have := hTailGe (start + blk.size.val) tl r₂ h₂T
+      have hRow := congrArg Placement.rowInBlock hEq
+      omega
+    · have := hTailGe (start + blk.size.val) tl r₁ h₁T
+      have := (hRange r₂ h₂H).2
+      have hRow := congrArg Placement.rowInBlock hEq
+      omega
+    · exact ih (start + blk.size.val) r₁ r₂
+        (fun p hp => hAligned p (List.mem_cons_of_mem _ hp)) h₁T h₂T hEq
+
 private theorem replay_blocks_payload_member {cells : Cells Nat} {sectionId : SectionId}
     {epoch event : Nat} {layout : List DirectoryBlockRead} {rows : List (List env.Decl)}
     (paired : List.Forall₂ (fun d members => members.map (·.name) = d.placed.map (·.key)) layout rows)

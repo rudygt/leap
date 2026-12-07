@@ -60,6 +60,7 @@ theorem inductive_generate_inner_of_front
       input3.env)
     (hfs : ∀ i ∈ inds.val, DeclFacts recorded.t input3.env i.d)
     (hcfs : ∀ c ∈ ctors.val, (DeclFacts recorded.t input3.env c.d ∧ c.fields.val ≤ 2 ^ 32) ∧ c.d.unsafe_ = false)
+    (hflags : ∀ c ∈ ctors.val, ∀ i ∈ inds.val, c.d.unsafe_ = i.d.unsafe_)
     (hTail : ∀ (ds : List env.Decl) (ck5 : check.Checker) (names : alloc.vec.Vec U32),
       StoreOK out4.t.u.levels out4.t.scope → LevelArenaWF out4.t.u.levels → InstOK out4.t →
       res.val < arenaLen out4.t.u.levels →
@@ -329,7 +330,8 @@ theorem inductive_generate_inner_of_front
       hE2 (by rw [he2]; exact hnt3)
       (fun x hx => ((hfs2 x (dI hx)).1).lt (ArenaExtends.refl _) hok2.terms.nodesWF)
       (fun c hc => ((hcfs2 c (dC hc)).1.1).lt (ArenaExtends.refl _) hok2.terms.nodesWF)
-      (fun x hx => hfs2 x (dI hx)) (fun c hc => hcfs2 c (dC hc)) (fun c hc => (hcfs c (dC hc)).2) hrlen
+      (fun x hx => hfs2 x (dI hx)) (fun c hc => hcfs2 c (dC hc))
+      (fun c hc i hi => hflags c (dC hc) i (dI hi)) hrlen
       (fun n hn => by rw [he2]; exact (hrecR n (dR hn)).1)
       (fun _ n _ hn _ text hc ht => absurd ht
         ((hrecR n (dR (List.mem_of_getElem? hn))).2 text (by rw [← he2]; exact hc)))

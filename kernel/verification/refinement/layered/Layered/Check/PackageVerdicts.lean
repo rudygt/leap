@@ -244,7 +244,8 @@ theorem record_package_verdicts_frame (vf : VerifierFrame) {inp out : parse.Inpu
       (EnvOK inp.t inp.env ctx rows → StoreOK out.t.u.levels out.t.scope ∧ LevelArenaWF out.t.u.levels ∧ InstOK out.t ∧
       EnvOK out.t inp.env ctx rows ∧ arenaCell out.t.scope.nodes = arenaCell inp.t.scope.nodes ∧
       arenaCell out.t.u.levels = arenaCell inp.t.u.levels ∧ VerdictsOK out.t inp.env ctx out.checks.native ∧
-      HolderOK out.t inp.env out.checks.verdict_known out.checks.native) := by
+      HolderOK out.t inp.env out.checks.verdict_known out.checks.native ∧
+      arenaVals out.t.scope.«meta» = arenaVals inp.t.scope.«meta» ∧ PackingKeep inp.t out.t) := by
   unfold parse.Input.record_package_verdicts at h
   obtain ⟨⟨ctx, u⟩, hctx, h⟩ := bind_eq_ok h
   simp only [lift, alloc.sync.Arc.deref, bind_ok] at h
@@ -271,9 +272,9 @@ theorem record_package_verdicts_frame (vf : VerifierFrame) {inp out : parse.Inpu
   have dead : ctx.live = false := by
     cases hb : ctx.live <;> simp [synthetic.Context.impl.known, hb] at hk ⊢
   have known : nbe.Known.new inp.env ctx = ok ctx.known := by simp [nbe.Known.new, synthetic.known, dead]
-  obtain ⟨hs', hl', hi', he', hn, hlev, hv⟩ :=
+  obtain ⟨hs', hl', hi', he', hn, hlev, hv, hm, pk⟩ :=
     record_frame_verdicts vf hs hl hi envAt known res hc valid hrec
-  exact ⟨hs', hl', hi', he', hn, hlev, hv, key ▸ hv.holder res⟩
+  exact ⟨hs', hl', hi', he', hn, hlev, hv, key ▸ hv.holder res, hm, pk⟩
 
 /-- The block header captures its context and records receipts before either recursor path
 checks closedness and literal support. -/
@@ -307,7 +308,7 @@ theorem check_block_recorded {inp out : parse.Input} {inds ctors header recs row
     record_package_verdicts_frame vf hs hl hi cached.1 closed checks base hr
   obtain ⟨_, same, _, generations, choice⟩ := input_context_fields cached.1 capture
   obtain ⟨_, _, clean⟩ := input_context_cached cached capture
-  obtain ⟨hs', hl', hi', he', hn, hlev, hv, holder⟩ := continuation
+  obtain ⟨hs', hl', hi', he', hn, hlev, hv, holder, -⟩ := continuation
     (input_context_envOK live cached unpacked route capture)
   obtain ⟨r, checked, h⟩ := bind_eq_ok h
   cases r with

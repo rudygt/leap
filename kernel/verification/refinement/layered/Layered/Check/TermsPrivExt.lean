@@ -456,7 +456,7 @@ private theorem abstract_range_go_growth (p : U32 × U32) :
         exact ⟨b1.1.trans b2.1, b1.2.trans b2.2⟩
       | _ => cases Result.ok_injective h; exact ⟨.refl _, .refl _⟩
 
-private theorem terms_abstract_range_growth {t₁ t₂ : term.Terms} {e lo hi r : U32}
+theorem terms_abstract_range_growth {t₁ t₂ : term.Terms} {e lo hi r : U32}
     (h : term.Terms.abstract_range t₁ e lo hi = Result.ok (r, t₂)) : StorageGrowth t₁.scope t₂.scope := by
   unfold term.Terms.abstract_range at h
   obtain ⟨_, _, h⟩ := bind_eq_ok h
@@ -673,7 +673,7 @@ private theorem close_atom_growth (target : U32) :
         cases Result.ok_injective h
         exact hp
 
-private theorem terms_abstract_free_growth {t₁ t₂ : term.Terms} {e var depth r : U32}
+theorem terms_abstract_free_growth {t₁ t₂ : term.Terms} {e var depth r : U32}
     (h : term.Terms.abstract_free t₁ e var depth = Result.ok (r, t₂)) : StorageGrowth t₁.scope t₂.scope := by
   unfold term.Terms.abstract_free at h
   obtain ⟨s, hs, h⟩ := bind_eq_ok h

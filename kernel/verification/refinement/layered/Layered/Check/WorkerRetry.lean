@@ -112,7 +112,7 @@ theorem worker_retry_writeback (vf : VerifierFrame)
     StoreInv (staticWorld out ev ctx ctx.known) G resumed ev ∧
     ∀ lid, G.locals resumed.context.val lid = none := by
   obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective take)
-  obtain ⟨hs', hl', hi', nvals, mvals, lvals, nf, mf, lf⟩ :=
+  obtain ⟨hs', hl', hi', nvals, mvals, lvals, nf, mf, lf, -⟩ :=
     vf _ _ _ _ _ _ _ _ _ _ hs hl hi envOK known resolutions closed receipts authorize
   have nodes := arenaCell_agree hs.terms.nodesWF hs'.terms.nodesWF nvals
   have levels := arenaCell_agree hl.mem hl'.mem lvals

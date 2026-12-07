@@ -5,7 +5,7 @@ import Layered.Check.VerifierRowReads
 /-!
 # The frame of the native verifier's builders
 
-A step of the verifier (`Step`) privately extends its term store and extends its metadata arena.
+A step of the verifier (`Step`) privately extends its term store and extends its metadata arena, and under the `Arc::get_mut` law keeps the level map's base unpacked.
 Handles a builder returns are live in the store it returns (`Live`), and stay live along steps.
 Every builder keeps the verifier state; a schema check keeps it when it succeeds, and on a refusal
 the frame comes from `HoldsRefusalFrame`. A loop's frame (`LoopPost`) is a check's frame for the
@@ -24,12 +24,14 @@ namespace Layered.Check
 def VS (rows : U32 → Option env.Decl) (Δ : Ctx) (v : native.Verifier) : Prop :=
   ∃ G, VerifierState rows G Δ v.en
 
-/-- A step of the verifier: the term store privately extends and the metadata arena extends. -/
+/-- A step of the verifier: the term store privately extends, the metadata arena extends, and under
+the `Arc::get_mut` law the level map's base stays unpacked. -/
 structure Step (v w : native.Verifier) : Prop where
   src : StoreOK v.en.t.u.levels v.en.t.scope
   levels : LevelArenaWF v.en.t.u.levels
   ext : TermsPrivExt v.en.t w.en.t
   metas : ArenaExtends v.en.t.scope.«meta» w.en.t.scope.«meta»
+  map : ArcGetMutLaw → w.en.t.u.map.base.flat = v.en.t.u.map.base.flat
 
 theorem VS.store {rows Δ} {v : native.Verifier} (h : VS rows Δ v) :
     StoreOK v.en.t.u.levels v.en.t.scope := by
@@ -42,10 +44,10 @@ theorem VS.levels {rows Δ} {v : native.Verifier} (h : VS rows Δ v) : LevelAren
   obtain ⟨_, s⟩ := h; exact s.levels
 
 theorem Step.refl {rows Δ} {v : native.Verifier} (h : VS rows Δ v) : Step v v :=
-  ⟨h.store, h.levels, h.base, ArenaExtends.refl _⟩
+  ⟨h.store, h.levels, h.base, ArenaExtends.refl _, fun _ => rfl⟩
 
 theorem Step.trans {u v w : native.Verifier} (a : Step u v) (b : Step v w) : Step u w :=
-  ⟨a.src, a.levels, a.ext.trans b.ext, a.metas.trans b.metas⟩
+  ⟨a.src, a.levels, a.ext.trans b.ext, a.metas.trans b.metas, fun h => (b.map h).trans (a.map h)⟩
 
 /-- The frame of a verifier loop's result: a verdict the loop returns, as a check's frame, or the
 verifier the loop finishes with, which keeps the state. -/
@@ -83,13 +85,15 @@ theorem VS.envAt {rows Δ} {v : native.Verifier} (h : VS rows Δ v) : EnvAt rows
 /-- The step and state of a builder whose result keeps the verifier's other engine fields. -/
 theorem built_frame {rows Δ} {v w : native.Verifier} (hv : VS rows Δ v)
     (hen : w.en = { v.en with t := w.en.t }) (growth : TermsPrivExt v.en.t w.en.t)
-    (metas : ArenaExtends v.en.t.scope.«meta» w.en.t.scope.«meta») : Step v w ∧ VS rows Δ w := by
+    (metas : ArenaExtends v.en.t.scope.«meta» w.en.t.scope.«meta») (u : w.en.t.u = v.en.t.u) :
+    Step v w ∧ VS rows Δ w := by
   obtain ⟨G, s⟩ := hv
-  refine ⟨⟨s.store, s.levels, growth, metas⟩, G, ?_⟩
+  refine ⟨⟨s.store, s.levels, growth, metas, fun _ => by rw [u]⟩, G, ?_⟩
   rw [hen]
   exact (s.terms growth).1
 
-/-- A refusal of a schema check privately extends the term store and the metadata arena. It is
+/-- A refusal of a schema check privately extends the term store and the metadata arena, and under the
+`Arc::get_mut` law keeps the level map's base unpacked. It is
 stated for the verifier's engines (`VerifierState`: an empty metadata overlay, the `natFree` world),
 and covers both kinds of refusal: a false verdict, and a failure read back by `diagnostic::verdict`. -/
 def HoldsRefusalFrame (rows : U32 → Option env.Decl) : Prop :=
@@ -98,6 +102,7 @@ def HoldsRefusalFrame (rows : U32 → Option env.Decl) : Prop :=
     ty.val < arenaLen v.en.t.scope.nodes → lhs.val < arenaLen v.en.t.scope.nodes →
     rhs.val < arenaLen v.en.t.scope.nodes → (∀ p ∈ ctx.val, p.2.val < arenaLen v.en.t.scope.nodes) →
     native.Verifier.holds v ctx ty lhs rhs = ok (none, w) →
-    TermsPrivExt v.en.t w.en.t ∧ ArenaExtends v.en.t.scope.«meta» w.en.t.scope.«meta»
+    TermsPrivExt v.en.t w.en.t ∧ ArenaExtends v.en.t.scope.«meta» w.en.t.scope.«meta» ∧
+      (ArcGetMutLaw → w.en.t.u.map.base.flat = v.en.t.u.map.base.flat)
 
 end Layered.Check

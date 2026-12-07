@@ -41,12 +41,13 @@ private theorem authorization_cells (vf : VerifierFrame) {t ev ctx rows kn vs n 
     (ha : native.authorized t ev ctx vs n = ok (b, t', vs')) :
     StoreOK t'.u.levels t'.scope ∧ LevelArenaWF t'.u.levels ∧ InstOK t' ∧
     EnvOK t' ev ctx rows ∧ DeclsClosed t' ev ∧
-    arenaCell t'.scope.nodes = arenaCell t.scope.nodes ∧ arenaCell t'.u.levels = arenaCell t.u.levels := by
-  obtain ⟨hs', hl', hi', hn, _, hlevels, _⟩ := vf _ _ _ _ _ _ _ _ _ _ hs hl hi he hk hr hc hv ha
+    arenaCell t'.scope.nodes = arenaCell t.scope.nodes ∧ arenaCell t'.u.levels = arenaCell t.u.levels ∧
+    arenaVals t'.scope.«meta» = arenaVals t.scope.«meta» ∧ PackingKeep t t' := by
+  obtain ⟨hs', hl', hi', hn, hm, hlevels, -, -, -, pk⟩ := vf _ _ _ _ _ _ _ _ _ _ hs hl hi he hk hr hc hv ha
   have hn' := cells_of_values hs'.terms.nodesWF hs.terms.nodesWF hn
   have hl'len := congrArg List.length hlevels
   simp only [arenaVals, List.length_append, ← hl'.mem.baseLen, ← hl.mem.baseLen] at hl'len
-  exact ⟨hs', hl', hi', env_at_cells he hn' hl'len, hc.of_cells hn', hn', cells_of_values hl'.mem hl.mem hlevels⟩
+  exact ⟨hs', hl', hi', env_at_cells he hn' hl'len, hc.of_cells hn', hn', cells_of_values hl'.mem hl.mem hlevels, hm, pk⟩
 
 unseal Result in
 /-- An approximation that returns a value agrees with the fixed point at that call. -/
@@ -183,7 +184,7 @@ private theorem verifier_receipts (vf : VerifierFrame) {ev ctx kn}
         cases yes with
         | true =>
           obtain ⟨i', _, h⟩ := bind_eq_ok h
-          obtain ⟨hs1, hl1, hi1, he1, hc1, hn, hlev⟩ :=
+          obtain ⟨hs1, hl1, hi1, he1, hc1, hn, hlev, -, -⟩ :=
             authorization_cells vf hs hl hi he hk hr hc hv (returned_of_le (authBelow _ _ _) ha)
           have hv1 : VerdictsOK t1 ev ctx vs1 := fun m hm => NativeMatch.of_equal_cells hn hlev (hvs m hm)
           have hnext := loopIH _ _ _ _ _ _ _ _ h hs1 hl1 hi1 he1 hc1 hv1
@@ -214,21 +215,24 @@ theorem authorized_verdicts (vf : VerifierFrame) {t ev ctx rows kn vs n b t' vs'
     (ha : native.authorized t ev ctx vs n = ok (b, t', vs')) :
     VerdictsOK t' ev ctx vs' ∧ (b = true → NativeMatch t' ev ctx n) := by
   obtain ⟨cache, root⟩ := (verifier_receipts vf rows hk hr).1 t vs n b t' vs' (by delta native.authorized at ha; exact ha) hs hl hi he hc hv
-  obtain ⟨_, _, _, _, _, hn, hlev⟩ := authorization_cells vf hs hl hi he hk hr hc hv ha
+  obtain ⟨_, _, _, _, _, hn, hlev, -, -⟩ := authorization_cells vf hs hl hi he hk hr hc hv ha
   exact ⟨fun m hm => NativeMatch.of_equal_cells hn hlev (cache m hm), fun yes => NativeMatch.of_equal_cells hn hlev (root yes)⟩
 
-/-- Recording a slice of operations preserves receipts for the map and all its new positive entries. -/
+/-- Recording a slice of operations preserves receipts for the map and all its new positive entries, the metadata
+arena's values and the store's packing. -/
 theorem record_frame_verdicts (vf : VerifierFrame) {t ev ctx rows kn vs t' vs' operations}
     (hs : StoreOK t.u.levels t.scope) (hl : LevelArenaWF t.u.levels) (hi : InstOK t)
     (he : EnvOK t ev ctx rows) (hk : nbe.Known.new ev ctx = ok kn)
     (hr : KnownResolutions ev ctx kn) (hc : DeclsClosed t ev) (hv : VerdictsOK t ev ctx vs)
     (h : native.record t ev ctx vs operations = ok (t', vs')) : StoreOK t'.u.levels t'.scope ∧ LevelArenaWF t'.u.levels ∧ InstOK t' ∧
       EnvOK t' ev ctx rows ∧ arenaCell t'.scope.nodes = arenaCell t.scope.nodes ∧
-      arenaCell t'.u.levels = arenaCell t.u.levels ∧ VerdictsOK t' ev ctx vs' := by
+      arenaCell t'.u.levels = arenaCell t.u.levels ∧ VerdictsOK t' ev ctx vs' ∧
+      arenaVals t'.scope.«meta» = arenaVals t.scope.«meta» ∧ PackingKeep t t' := by
   suffices loop : ∀ t vs i t' vs', native.record_loop operations t ev ctx vs i = ok (t', vs') →
       AtEntry t ev ctx rows vs (StoreOK t'.u.levels t'.scope ∧ LevelArenaWF t'.u.levels ∧ InstOK t' ∧
         EnvOK t' ev ctx rows ∧ arenaCell t'.scope.nodes = arenaCell t.scope.nodes ∧
-        arenaCell t'.u.levels = arenaCell t.u.levels ∧ VerdictsOK t' ev ctx vs') from
+        arenaCell t'.u.levels = arenaCell t.u.levels ∧ VerdictsOK t' ev ctx vs' ∧
+        arenaVals t'.scope.«meta» = arenaVals t.scope.«meta» ∧ PackingKeep t t') from
     loop _ _ _ _ _ h hs hl hi he hc hv
   clear h hs hl hi he hc hv t vs t' vs'
   partial_induct native.record_loop
@@ -238,12 +242,12 @@ theorem record_frame_verdicts (vf : VerifierFrame) {t ev ctx rows kn vs t' vs' o
   · obtain ⟨_, _, h⟩ := bind_eq_ok h
     obtain ⟨⟨_, _, _⟩, ha, h⟩ := bind_eq_ok h
     obtain ⟨_, _, hnext⟩ := bind_eq_ok h
-    obtain ⟨hs1, hl1, hi1, he1, hc1, hn, hlev⟩ := authorization_cells vf hs hl hi he hk hr hc hv ha
-    obtain ⟨hs2, hl2, hi2, he2, hn2, hlev2, hv2⟩ :=
+    obtain ⟨hs1, hl1, hi1, he1, hc1, hn, hlev, hm, pk⟩ := authorization_cells vf hs hl hi he hk hr hc hv ha
+    obtain ⟨hs2, hl2, hi2, he2, hn2, hlev2, hv2, hm2, pk2⟩ :=
       ih _ _ _ _ _ hnext hs1 hl1 hi1 he1 hc1 (authorized_verdicts vf hs hl hi he hk hr hc hv ha).1
-    exact ⟨hs2, hl2, hi2, he2, hn2.trans hn, hlev2.trans hlev, hv2⟩
+    exact ⟨hs2, hl2, hi2, he2, hn2.trans hn, hlev2.trans hlev, hv2, hm2.trans hm, pk.trans pk2⟩
   · cases Result.ok_injective h
-    exact ⟨hs, hl, hi, he, rfl, rfl, hv⟩
+    exact ⟨hs, hl, hi, he, rfl, rfl, hv, rfl, .refl _⟩
 
 /-- Every positive entry after recording has a receipt at the returned terms. -/
 theorem record_verdicts (vf : VerifierFrame) {t ev ctx rows kn vs t' vs' operations}
@@ -251,6 +255,6 @@ theorem record_verdicts (vf : VerifierFrame) {t ev ctx rows kn vs t' vs' operati
     (he : EnvOK t ev ctx rows) (hk : nbe.Known.new ev ctx = ok kn)
     (hr : KnownResolutions ev ctx kn) (hc : DeclsClosed t ev) (hv : VerdictsOK t ev ctx vs)
     (h : native.record t ev ctx vs operations = ok (t', vs')) : VerdictsOK t' ev ctx vs' := by
-  exact (record_frame_verdicts vf hs hl hi he hk hr hc hv h).2.2.2.2.2.2
+  exact (record_frame_verdicts vf hs hl hi he hk hr hc hv h).2.2.2.2.2.2.1
 
 end Layered.Check

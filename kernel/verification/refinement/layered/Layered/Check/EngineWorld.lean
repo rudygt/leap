@@ -1,3 +1,4 @@
+import Layered.Check.ArcLaw
 import Layered.Check.VerdictProvenance
 import Layered.Check.Instantiate
 
@@ -29,6 +30,16 @@ theorem view_eq {en : nbe.Engine} {vw : nbe.View} (h : nbe.Engine.view en = ok v
 def SameFork {α : Type} (a a' : verified_arena.Arena α) : Prop :=
   a.«private» = true → a'.«private» = true ∧ a'.base = a.base
 
+/-- `t'` keeps the packing of `t`'s arena bases and, under the `Arc::get_mut` law, of its level map's base. -/
+def PackingKeep (t t' : term.Terms) : Prop :=
+  t'.scope.nodes.base.flat = t.scope.nodes.base.flat ∧ t'.scope.«meta».base.flat = t.scope.«meta».base.flat ∧
+    t'.u.levels.base.flat = t.u.levels.base.flat ∧ (ArcGetMutLaw → t'.u.map.base.flat = t.u.map.base.flat)
+
+theorem PackingKeep.refl (t : term.Terms) : PackingKeep t t := ⟨rfl, rfl, rfl, fun _ => rfl⟩
+
+theorem PackingKeep.trans {a b c : term.Terms} (h : PackingKeep a b) (h' : PackingKeep b c) : PackingKeep a c :=
+  ⟨h'.1.trans h.1, h'.2.1.trans h.2.1, h'.2.2.1.trans h.2.2.1, fun hArc => (h'.2.2.2 hArc).trans (h.2.2.2 hArc)⟩
+
 /-- The structural obligation for a returning native authorization, including a private fork. -/
 def VerifierFrame : Prop :=
   ∀ (t : term.Terms) (ev : env.Environment) (ctx : synthetic.Context) (rows : U32 → Option env.Decl)
@@ -40,7 +51,7 @@ def VerifierFrame : Prop :=
     arenaVals t'.scope.nodes = arenaVals t.scope.nodes ∧
     arenaVals t'.scope.«meta» = arenaVals t.scope.«meta» ∧ arenaVals t'.u.levels = arenaVals t.u.levels ∧
     SameFork t.scope.nodes t'.scope.nodes ∧ SameFork t.scope.«meta» t'.scope.«meta» ∧
-    SameFork t.u.levels t'.u.levels
+    SameFork t.u.levels t'.u.levels ∧ PackingKeep t t'
 
 /-- The world read off an engine. -/
 noncomputable def engineWorld (en : nbe.Engine) : World := by

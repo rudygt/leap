@@ -264,7 +264,7 @@ theorem freeze_thaw_base_holder (arc : ArcBaseGetMutLaw) {input : parse.Input} {
   obtain ⟨rows, hs, hl, hi, he, hkn, hr, hcl, hbase, hpool, hkw, hdf⟩ := hctx c input1 hc
   cases known_of_impl hk
   have hv := pooled_verdicts_ok hr.headsAt hbase hpool hp
-  obtain ⟨hs', hl', -, -, -, -, hv'⟩ :=
+  obtain ⟨hs', hl', -, -, -, -, hv', -, -⟩ :=
     record_frame_verdicts (verifierFrame_of_base arc) hs hl hi he hkn hr hcl hv hrec
   have hold : HolderOK t input1.env c.known verdicts1 := hv'.holder hr
   -- the frozen tables keep the recorded terms' and the context environment's reads
