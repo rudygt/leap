@@ -199,6 +199,12 @@ structure JobOf (H : HistoryCut) (Q : List SubmittedRecord) (inp : parse.Input) 
   env : EnvOK inp.t inp.env s.job.context rows
   /-- The job's type and submitted value are closed terms of the input, theorem and opaque bodies included. -/
   closed : TermClosed inp.t s.job.decl.ty ∧ ∀ e ∈ s.job.value.toList, TermClosed inp.t e
+  /-- The job's type and submitted value lie in the cells captured before its submission: `captured.preArenas` is
+  the capture of the declaring event's input, whose term store gives every node below a handle in range
+  (`ArenasOK.decodes`). The store does not order a node's children below it, so this is not a consequence of
+  `closed` at a later input. -/
+  tree : ∀ e ∈ s.job.decl.ty :: s.job.value.toList, ∀ x, Below index (av s.q.captured.preArenas) e x →
+    ∃ nd, (av s.q.captured.preArenas).node (index x) = some nd
   dependencies : ∀ e ∈ s.job.decl.ty :: s.job.value.toList, ∀ n,
     (∃ x, Below index (av s.q.captured.preArenas) e x ∧
       ((∃ ls, (av s.q.captured.preArenas).node (index x) = some (.const n ls)) ∨
