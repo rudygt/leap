@@ -202,4 +202,66 @@ theorem submit_jobs_queue_err {a b : parse.Input} {budget : Usize} {e : error_as
     cases Result.ok_injective rel
     exact hq
 
+/-- A submission that fails leaves no batch in flight and no handles: either its settle failed, or its dispatch did,
+which keeps the settled queue. -/
+theorem submit_queue_err {a b : parse.Input} {sb : Usize} {e : error_ast.Error error.Diagnostic}
+    (h : parse.Input.submit a sb = Result.ok (.Err e, b)) : b.pending_batch = none ∧ b.pending.val = [] := by
+  unfold parse.Input.submit at h
+  obtain ⟨⟨r, self1⟩, hfin, h⟩ := bind_eq_ok h
+  have q1 := finish_queue hfin
+  cases r with
+  | Err _ =>
+    obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
+    exact q1
+  | Ok _ =>
+    obtain ⟨_, -, h⟩ := bind_eq_ok h
+    split at h
+    · cases (Prod.mk.inj (Result.ok_injective h)).1
+    · simp only [core.mem.replace] at h
+      obtain ⟨⟨r1, self2⟩, hsj, h⟩ := bind_eq_ok h
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
+      obtain ⟨qp, qb⟩ := submit_jobs_queue_err hsj
+      exact ⟨qb.trans q1.1, by rw [qp]; exact q1.2⟩
+
+/-- A returned flush either refused at once, returning its input, or settled every batch it dispatched. -/
+theorem flush_queue {inp out : parse.Input} {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
+    (h : parse.Input.flush inp = Result.ok (r, out)) :
+    out = inp ∨ (out.pending_batch = none ∧ out.pending.val = []) := by
+  unfold parse.Input.flush at h
+  obtain ⟨rdy, -, h⟩ := bind_eq_ok h
+  cases rdy with
+  | Err _ => exact .inl (Prod.mk.inj (Result.ok_injective h)).2.symm
+  | Ok _ =>
+    refine .inr ?_
+    obtain ⟨sb, -, h⟩ := bind_eq_ok h
+    obtain ⟨⟨r1, self1⟩, hsub, h⟩ := bind_eq_ok h
+    obtain ⟨⟨r2, c⟩, hand1, h⟩ := bind_eq_ok h
+    obtain ⟨res, -, h⟩ := bind_eq_ok h
+    have qc : c.pending_batch = none ∧ c.pending.val = [] := by
+      unfold core.result.Result.and_thenTupleErrorDiagnosticTupleflushclosure at hand1
+      cases r1 with
+      | Err e =>
+        simp only [bind_ok, ↓reduceIte] at hand1
+        obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective hand1)
+        exact submit_queue_err hsub
+      | Ok u =>
+        obtain ⟨⟨r3, b3, i3⟩, hcall, hand1⟩ := bind_eq_ok hand1
+        obtain ⟨⟨r4, i4⟩, hcal2, hcall⟩ := bind_eq_ok hcall
+        have hinjC := Result.ok_injective hcall
+        simp only [Prod.mk.injEq] at hinjC
+        obtain ⟨rfl, rfl, rfl⟩ := hinjC
+        unfold parse.Input.flush.closure.Insts.CoreOpsFunctionFnOnceTupleTupleResultTupleErrorDiagnostic.call_once at hcal2
+        obtain ⟨⟨r5, i5⟩, hfin5, hcal2⟩ := bind_eq_ok hcal2
+        obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcal2)
+        simp at hand1
+        rw [hand1.2] at hfin5
+        exact finish_queue hfin5
+    unfold parse.transaction.Input.transaction_result at h
+    obtain ⟨_, -, h⟩ := bind_eq_ok h
+    split at h
+    · obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
+      exact qc
+    · obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
+      exact qc
+
 end Layered.Check
