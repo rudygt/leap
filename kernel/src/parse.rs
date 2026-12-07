@@ -4511,7 +4511,7 @@ mod tests {
             }).unwrap();
         }
         let jobs = std::mem::take(&mut input.jobs);
-        let mut in_flight = Some(input.dispatch_batch(jobs, DepGraph::default(), STORE_BYTES, 1, false).unwrap());
+        let mut in_flight = Some(input.dispatch_batch(jobs, DepGraph::default(), STORE_BYTES, 1, false, false).unwrap());
         input.t.node(Node::Pi(arrow, arrow));
         let error = input.settle_in_flight(&mut in_flight, None).unwrap_err().to_string();
         assert!(error.contains("cov2_wrong"), "{error}");
@@ -4763,7 +4763,7 @@ mod tests {
         let mut input = input_with(1);
         declare_identities(&mut input, "sv_", 4);
         let jobs = std::mem::take(&mut input.jobs);
-        let mut in_flight = Some(input.dispatch_batch(jobs, DepGraph::default(), STORE_BYTES, 1, false).unwrap());
+        let mut in_flight = Some(input.dispatch_batch(jobs, DepGraph::default(), STORE_BYTES, 1, false, false).unwrap());
         let label = input.env.decls_label();
         let first = input.env.name_map()["fd_sv_0"];
         let template = (**input.env.decls().get(&first).unwrap()).clone();
@@ -4794,7 +4794,7 @@ mod tests {
         let mut input = input_with(1);
         declare_identities(&mut input, "si_", 4);
         let jobs = std::mem::take(&mut input.jobs);
-        let active = input.dispatch_batch(jobs, DepGraph::default(), STORE_BYTES, 1, true).unwrap();
+        let active = input.dispatch_batch(jobs, DepGraph::default(), STORE_BYTES, 1, true, false).unwrap();
         let terms = std::mem::take(&mut input.t);
         input.abort_in_flight(active);
         assert!(!input.env.held());
