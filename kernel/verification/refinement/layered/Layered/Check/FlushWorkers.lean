@@ -6,6 +6,7 @@ import Layered.Check.FlushOwner
 import Layered.Check.FlushIdle
 import Layered.Check.FlushFields
 import Layered.Check.PoolReaders
+import Layered.Check.JobValidated
 
 /-! Checks accepted by every dispatched worker and the store pool after the batch settles. -/
 
@@ -85,7 +86,8 @@ private theorem worker_entry_returns {R : Type} (ri : parse.Ranges R)
     WorkerStorePost (WorkerStoreAt fork pb initial returned) returned res ∧
       ∀ r ∈ covered.val, ∀ p : Nat, r.1.val ≤ p → p < r.2.val →
         ∃ idx job, pb.order.val[p]? = some idx ∧ pb.jobs.val[idx.val]? = some job ∧
-          DeclDerivesCert (staticWorld fork pb.env job.context job.context.known) job.decl job.value job.theorem := by
+          DeclDerivesCert (staticWorld fork pb.env job.context job.context.known) job.decl job.value job.theorem ∧
+          ∃ t₀ t₁, builtins.validate t₀ pb.env job.context job.decl = Result.ok (.Ok (), t₁) := by
   let I := fun (t : term.Terms) (s : nbe.Store) =>
     StoreOK t.u.levels t.scope ∧ LevelArenaWF t.u.levels ∧ InstOK t ∧
     (t.scope.nodes.private = true ∧ t.scope.«meta».private = true ∧ t.u.levels.private = true) ∧
@@ -99,7 +101,8 @@ private theorem worker_entry_returns {R : Type} (ri : parse.Ranges R)
   have step {t t' s s' job base b b'} (init : I t s) (member : job ∈ pb.jobs.val)
       (ck : term.Terms.checkpoint fork = Result.ok base)
       (one : parse.check_one t pb.env s job base b = Result.ok ((t', s', .Ok ()), b')) :
-      I t' s' ∧ DeclDerivesCert (staticWorld fork pb.env job.context job.context.known) job.decl job.value job.theorem := by
+      I t' s' ∧ DeclDerivesCert (staticWorld fork pb.env job.context job.context.known) job.decl job.value job.theorem ∧
+        ∃ t₀ t₁, builtins.validate t₀ pb.env job.context job.decl = Result.ok (.Ok (), t₁) := by
     obtain ⟨st, lv, it, private_, tail, mark, nc, mc, lc, entry, _⟩ := init
     obtain ⟨env, res, safe, dead, nat, ty, value⟩ := jobFacts job member
     have envT := env.grow (arenaExtends_of_cells nc) hl.mem lv.mem (arenaExtends_of_cells lc)
@@ -119,7 +122,7 @@ private theorem worker_entry_returns {R : Type} (ri : parse.Ranges R)
       (.refl _) (.refl _) (show RowsKept pb.env pb.env from fun _ d hd => ⟨d,hd,RowKept.refl d⟩)
     exact ⟨⟨st', lv', it', ⟨np,mp,lp⟩, ⟨nt,mt,lt_⟩, ck'.trans ck.symm,
       fun k => (nc' k).trans (nc k), fun k => (mc' k).trans (mc k), fun k => (lc' k).trans (lc k),
-      ret, .inr ⟨job,member,gen,key,old,G,world ▸ inv,empty⟩⟩, world ▸ cert⟩
+      ret, .inr ⟨job,member,gen,key,old,G,world ▸ inv,empty⟩⟩, world ▸ cert, _, check_job_validated jobRun⟩
   obtain ⟨post, cov⟩ := worker_entry_ok ri catchWorker I start (fun _ ck _ _ _ _ _ _ _ init mem one => (step init mem ck one).1) run
   refine ⟨?_, ?_⟩
   · cases res with
@@ -189,7 +192,8 @@ theorem submit_jobs_results
             ∀ lid, G.locals s.context.val lid = none) ∧
         ∀ r ∈ cov.val, ∀ p : Nat, r.1.val ≤ p → p < r.2.val →
           ∃ idx job, pb.order.val[p]? = some idx ∧ pb.jobs.val[idx.val]? = some job ∧
-            DeclDerivesCert (staticWorld b.t b.env job.context job.context.known) job.decl job.value job.theorem := by
+            DeclDerivesCert (staticWorld b.t b.env job.context job.context.known) job.decl job.value job.theorem ∧
+            ∃ t₀ t₁, builtins.validate t₀ pb.env job.context job.decl = Result.ok (.Ok (), t₁) := by
   obtain ⟨pb, tBase, installed, _, sameJobs, pbD, pbM, pbN, pbK, pbEnv, _, _, _, _, bN, bK, _,
     secondEnv, _, _, _, _, _, _, _, _, _, _, _, _, baseN, _, baseL, _, _, bl, _, bnC, _, blC, _, worker⟩ :=
     submit_jobs_ok pool arc (StorePoolEntryOK a rows)
@@ -237,9 +241,9 @@ theorem submit_jobs_results
     have holder' := holder.grow (arenaExtends_of_cells fb) (arenaExtends_of_cells fbl) (.refl _) (.refl _)
       (show RowsKept pb.env pb.env from fun _ d hd => ⟨d, hd, RowKept.refl d⟩)
     exact .inr ⟨j, mem, gen, vk, holder', G, world ▸ inv, empty⟩
-  · obtain ⟨idx, job, pos, jobAt, cert⟩ := coverage r hr p lo high
+  · obtain ⟨idx, job, pos, jobAt, cert, valid⟩ := coverage r hr p lo high
     have mem := List.mem_of_getElem? jobAt
-    exact ⟨idx, job, pos, jobAt, ((dispatched mem).trans (reader mem).2.symm) ▸ cert⟩
+    exact ⟨idx, job, pos, jobAt, ((dispatched mem).trans (reader mem).2.symm) ▸ cert, valid⟩
 
 /-- Settling a batch in flight keeps every pooled store or puts back what a joined worker returned, and every job of the
 batch was covered by a worker that returned successfully. -/
@@ -404,7 +408,7 @@ theorem flush_workers_settling
   have world : staticWorld b.t b.env j.context j.context.known = staticWorld second.t second.env j.context j.context.known :=
     (staticWorld_congr_env_cells dead ej (frame.reader ej hl1) frame.nodes frame.levels frame.names frame.keys).trans
       (staticWorld_congr_env_cells dead ej (secondEnv _ _ ej) snC slC bN bK).symm
-  exact world ▸ certs j inBatch
+  exact world ▸ (certs j inBatch).1
 
 /-- A flush of an input with no batch in flight leaves a valid pool and certifies the queued jobs. -/
 theorem flush_workers
