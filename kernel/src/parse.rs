@@ -575,31 +575,37 @@ impl Input {
             self.names.dense.reserve((nodes / 64).max(64));
             self.env.reserve_for_export(nodes);
         }
-        let mut lines = 0;
+        let mut lines = 0u64;
         let mut doc = crate::json::Document::default();
         self.defer_submit = true;
         self.recording_deps = self.transaction.is_none() && self.jobs.is_empty() && self.dependencies.is_empty();
-        let read_result = crate::ingest::lines(input, |line_no, rest| {
-            lines = line_no;
-            if line_no > 1 {
-                if let Some(len) = self.fast_line(rest) {
-                    return Ok(len);
-                }
-                // Within a mutual block, the general reader checks the next member.
-                if self.clique.is_none() {
-                    if let Some((d, value, theorem, len)) = self.fast_declaration(rest) {
-                        return self
-                            .declaration(d, Some(value), theorem)
-                            .map(|()| len)
-                            .map_err(|e| e.context(&format!("line {line_no}")));
+        let read_result = if self.threads.get() > 1 {
+            crate::ingest::parsed_blocks(input, (self.threads.get() - 1).min(2), |block| {
+                self.apply_parsed_block(block, &mut lines, &mut doc)
+            })
+        } else {
+            crate::ingest::lines(input, |line_no, rest| {
+                lines = line_no;
+                if line_no > 1 {
+                    if let Some(len) = self.fast_line(rest) {
+                        return Ok(len);
+                    }
+                    // Within a mutual block, the general reader checks the next member.
+                    if self.clique.is_none() {
+                        if let Some((d, value, theorem, len)) = self.fast_declaration(rest) {
+                            return self
+                                .declaration(d, Some(value), theorem)
+                                .map(|()| len)
+                                .map_err(|e| e.context(&format!("line {line_no}")));
+                        }
                     }
                 }
-            }
-            let len = memchr::memchr(b'\n', rest).unwrap_or(rest.len());
-            self.general_line(&mut doc, line_no == 1, &rest[..len])
-                .map(|()| len)
-                .map_err(|e| e.context(&format!("line {line_no}")))
-        });
+                let len = memchr::memchr(b'\n', rest).unwrap_or(rest.len());
+                self.general_line(&mut doc, line_no == 1, &rest[..len])
+                    .map(|()| len)
+                    .map_err(|e| e.context(&format!("line {line_no}")))
+            })
+        };
         self.defer_submit = false;
         self.recording_deps = false;
         if let Err(late_err) = read_result {
@@ -654,6 +660,197 @@ impl Input {
             self.release_ingest_tables();
         }
         self.flush()
+    }
+    /// Apply a pre-parsed 4 MiB block in exact line order, falling back to `general_line`
+    /// on any line whose indices miss the dense prefix or whose layout was left as `Raw`.
+    fn apply_parsed_block(
+        &mut self,
+        block: &crate::ingest::ParsedBlock,
+        lines: &mut u64,
+        doc: &mut crate::json::Document,
+    ) -> Result<()> {
+        use crate::ingest::FastOp;
+        for (idx_in_block, &op) in block.ops.iter().enumerate() {
+            *lines += 1;
+            let line_no = *lines;
+            if line_no == 1 {
+                let raw = crate::ingest::raw_line_at(&block.raw, idx_in_block);
+                self.general_line(doc, true, raw)
+                    .map_err(|e| e.context(&format!("line {line_no}")))?;
+                continue;
+            }
+            match op {
+                FastOp::App(id, f, a) => {
+                    if let (Some(f), Some(a), Some(())) = (
+                        self.exprs.next(u64::from(f)),
+                        self.exprs.next(u64::from(a)),
+                        self.exprs.fresh(u64::from(id)),
+                    ) {
+                        let e = self.t.import_compound(Node::App(f, a));
+                        self.exprs.dense.push(e);
+                        continue;
+                    }
+                }
+                FastOp::Pi(id, d, b, name) => {
+                    if let (Some(d), Some(b), Some(_), Some(())) = (
+                        self.exprs.next(u64::from(d)),
+                        self.exprs.next(u64::from(b)),
+                        self.names.next(u64::from(name)),
+                        self.exprs.fresh(u64::from(id)),
+                    ) {
+                        let e = self.t.import_compound(Node::Pi(d, b));
+                        self.exprs.dense.push(e);
+                        continue;
+                    }
+                }
+                FastOp::Lam(id, d, b, name) => {
+                    if let (Some(d), Some(b), Some(_), Some(())) = (
+                        self.exprs.next(u64::from(d)),
+                        self.exprs.next(u64::from(b)),
+                        self.names.next(u64::from(name)),
+                        self.exprs.fresh(u64::from(id)),
+                    ) {
+                        let e = self.t.import_compound(Node::Lam(d, b));
+                        self.exprs.dense.push(e);
+                        continue;
+                    }
+                }
+                FastOp::Const(id, n, lstart, lcount) => {
+                    if let (Some(n), Some(())) = (self.names.next(u64::from(n)), self.exprs.fresh(u64::from(id))) {
+                        let src = &block.levels[lstart as usize..(lstart + lcount) as usize];
+                        let mut stack = [0u32; 8];
+                        let mut heap: Option<Vec<Level>> = if src.len() > stack.len() {
+                            Some(Vec::with_capacity(src.len()))
+                        } else {
+                            None
+                        };
+                        let mut ok = true;
+                        for (i, &lvl_idx) in src.iter().enumerate() {
+                            let Some(lvl) = self.levels.next(u64::from(lvl_idx)) else {
+                                ok = false;
+                                break;
+                            };
+                            if let Some(v) = &mut heap {
+                                v.push(lvl);
+                            } else {
+                                stack[i] = lvl;
+                            }
+                        }
+                        if ok {
+                            let n = self.visible_constant(n);
+                            let us: Box<[Level]> = match heap {
+                                Some(v) => v.into_boxed_slice(),
+                                None => Box::from(&stack[..src.len()]),
+                            };
+                            let e = self.t.import_node(Node::Const(n, us));
+                            self.exprs.dense.push(e);
+                            continue;
+                        }
+                    }
+                }
+                FastOp::NameStr(id, pre, start, len) => {
+                    if let (Some(pre), Some(())) = (self.names.next(u64::from(pre)), self.names.fresh(u64::from(id))) {
+                        let part = std::str::from_utf8(&block.raw[start as usize..(start + len) as usize])
+                            .expect("plain_string validated UTF-8");
+                        self.read_name_part(part);
+                        let n = self.env.str_name(pre, part);
+                        self.names.dense.push(n);
+                        continue;
+                    }
+                }
+                FastOp::NameNum(id, pre, lo, hi) => {
+                    if let (Some(pre), Some(())) = (self.names.next(u64::from(pre)), self.names.fresh(u64::from(id))) {
+                        let i = u64::from(lo) | (u64::from(hi) << 32);
+                        let n = self.env.num_name(pre, BigUint::from(i));
+                        self.names.dense.push(n);
+                        continue;
+                    }
+                }
+                FastOp::Proj(id, n, idx, s) => {
+                    if let (Some(n), Some(s), Some(())) = (
+                        self.names.next(u64::from(n)),
+                        self.exprs.next(u64::from(s)),
+                        self.exprs.fresh(u64::from(id)),
+                    ) {
+                        let n = self.visible_constant(n);
+                        let e = self.t.import_node(Node::Proj(n, idx, s));
+                        self.exprs.dense.push(e);
+                        continue;
+                    }
+                }
+                FastOp::BVar(id, i) => {
+                    if self.exprs.fresh(u64::from(id)).is_some() {
+                        let e = self.t.import_node(Node::Bound(i));
+                        self.exprs.dense.push(e);
+                        continue;
+                    }
+                }
+                FastOp::Sort(id, l) => {
+                    if let (Some(l), Some(())) = (self.levels.next(u64::from(l)), self.exprs.fresh(u64::from(id))) {
+                        let e = self.t.import_node(Node::Sort(l));
+                        self.exprs.dense.push(e);
+                        continue;
+                    }
+                }
+                FastOp::LevelSucc(id, a) => {
+                    if let (Some(a), Some(())) = (self.levels.next(u64::from(a)), self.levels.fresh(u64::from(id))) {
+                        let l = self.t.succ(a);
+                        self.levels.dense.push(l);
+                        continue;
+                    }
+                }
+                FastOp::LevelParam(id, a) => {
+                    if let (Some(a), Some(())) = (self.names.next(u64::from(a)), self.levels.fresh(u64::from(id))) {
+                        let l = self.t.level(Univ::Param(a));
+                        self.levels.dense.push(l);
+                        continue;
+                    }
+                }
+                FastOp::LevelMax(id, x, y) => {
+                    if let (Some(x), Some(y), Some(())) = (
+                        self.levels.next(u64::from(x)),
+                        self.levels.next(u64::from(y)),
+                        self.levels.fresh(u64::from(id)),
+                    ) {
+                        let l = self.t.level(Univ::Max(x, y));
+                        self.levels.dense.push(l);
+                        continue;
+                    }
+                }
+                FastOp::LevelIMax(id, x, y) => {
+                    if let (Some(x), Some(y), Some(())) = (
+                        self.levels.next(u64::from(x)),
+                        self.levels.next(u64::from(y)),
+                        self.levels.fresh(u64::from(id)),
+                    ) {
+                        let l = self.t.level(Univ::IMax(x, y));
+                        self.levels.dense.push(l);
+                        continue;
+                    }
+                }
+                FastOp::Raw(start, len) => {
+                    let line = &block.raw[start as usize..(start + len) as usize];
+                    if self.fast_line(line).is_some() {
+                        continue;
+                    }
+                    if self.clique.is_none() {
+                        if let Some((d, value, theorem, _)) = self.fast_declaration(line) {
+                            self.declaration(d, Some(value), theorem)
+                                .map_err(|e| e.context(&format!("line {line_no}")))?;
+                            continue;
+                        }
+                    }
+                    self.general_line(doc, false, line)
+                        .map_err(|e| e.context(&format!("line {line_no}")))?;
+                    continue;
+                }
+            }
+            // Cold fallback for dense-prefix miss or sparse/duplicate IDs: exact general_line behavior.
+            let line = crate::ingest::raw_line_at(&block.raw, idx_in_block);
+            self.general_line(doc, false, line)
+                .map_err(|e| e.context(&format!("line {line_no}")))?;
+        }
+        Ok(())
     }
     /// Read a line with the general reader and commit it; the first line is
     /// the metadata.

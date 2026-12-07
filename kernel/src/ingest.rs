@@ -359,6 +359,380 @@ fn swar_natural(s: &[u8]) -> Option<(u64, usize)> {
 
 const BLOCK_BYTES: usize = 4 << 20;
 
+/// Pre-parsed fast-path export line produced off the commit thread. Every variant fits in 20 bytes
+/// using only `u32` fields; unusual layouts, declarations, and lines with >32-bit indices fall back
+/// to `Raw` for exact handling on the commit thread.
+#[derive(Clone, Copy)]
+pub(crate) enum FastOp {
+    App(u32, u32, u32),
+    Pi(u32, u32, u32, u32),
+    Lam(u32, u32, u32, u32),
+    Const(u32, u32, u32, u32),
+    NameStr(u32, u32, u32, u32),
+    NameNum(u32, u32, u32, u32),
+    Proj(u32, u32, u32, u32),
+    BVar(u32, u32),
+    Sort(u32, u32),
+    LevelSucc(u32, u32),
+    LevelParam(u32, u32),
+    LevelMax(u32, u32, u32),
+    LevelIMax(u32, u32, u32),
+    Raw(u32, u32),
+}
+
+pub(crate) struct ParsedBlock {
+    pub(crate) raw: Vec<u8>,
+    pub(crate) ops: Vec<FastOp>,
+    pub(crate) levels: Vec<u32>,
+}
+
+/// Byte slice of the `target`-th newline-delimited line inside `raw` (cold fallback path).
+#[cold]
+pub(crate) fn raw_line_at(raw: &[u8], target: usize) -> &[u8] {
+    let bytes = raw.strip_suffix(b"\n").unwrap_or(raw);
+    let mut start = 0usize;
+    let mut idx = 0usize;
+    loop {
+        let len = memchr::memchr(b'\n', &bytes[start..]).unwrap_or(bytes.len() - start);
+        if idx == target {
+            return &bytes[start..start + len];
+        }
+        start += len + 1;
+        idx += 1;
+    }
+}
+
+#[inline(always)]
+fn u32_nat(c: &mut Exact<'_>) -> Option<u32> {
+    u32::try_from(c.natural()?).ok()
+}
+
+#[inline(always)]
+fn binder_fields_raw(c: &mut Exact<'_>) -> Option<(u32, u32, u32)> {
+    c.literal(b",\"body\":")?;
+    let b = u32_nat(c)?;
+    c.literal(b",\"name\":")?;
+    let name = u32_nat(c)?;
+    c.literal(b",\"type\":")?;
+    let d = u32_nat(c)?;
+    c.literal(b"}")?;
+    Some((d, b, name))
+}
+
+#[inline]
+fn parse_fast_op(rest: &[u8], line_offset: usize, levels: &mut Vec<u32>) -> Option<(FastOp, usize)> {
+    let mut c = Exact::new(rest);
+    match rest.get(2)? {
+        b'a' => {
+            c.literal(b"{\"app\":{\"arg\":")?;
+            let a = u32_nat(&mut c)?;
+            c.literal(b",\"fn\":")?;
+            let f = u32_nat(&mut c)?;
+            c.literal(b"},\"ie\":")?;
+            let id = u32_nat(&mut c)?;
+            c.literal(b"}")?;
+            let len = c.line_end()?;
+            Some((FastOp::App(id, f, a), len))
+        }
+        b'f' => {
+            c.literal(b"{\"forallE\":{\"binderInfo\":")?;
+            c.binder_info()?;
+            let (d, b, name) = binder_fields_raw(&mut c)?;
+            c.literal(b",\"ie\":")?;
+            let id = u32_nat(&mut c)?;
+            c.literal(b"}")?;
+            let len = c.line_end()?;
+            Some((FastOp::Pi(id, d, b, name), len))
+        }
+        b'i' if rest.get(3) == Some(&b'e') => {
+            c.literal(b"{\"ie\":")?;
+            let id = u32_nat(&mut c)?;
+            match c.peek(2)? {
+                b'l' if c.peek(3) == Some(b'a') => {
+                    c.literal(b",\"lam\":{\"binderInfo\":")?;
+                    c.binder_info()?;
+                    let (d, b, name) = binder_fields_raw(&mut c)?;
+                    c.literal(b"}")?;
+                    let len = c.line_end()?;
+                    Some((FastOp::Lam(id, d, b, name), len))
+                }
+                b'p' => {
+                    c.literal(b",\"proj\":{\"idx\":")?;
+                    let idx = u32_nat(&mut c)?;
+                    c.literal(b",\"struct\":")?;
+                    let s = u32_nat(&mut c)?;
+                    c.literal(b",\"typeName\":")?;
+                    let n = u32_nat(&mut c)?;
+                    c.literal(b"}}")?;
+                    let len = c.line_end()?;
+                    Some((FastOp::Proj(id, n, idx, s), len))
+                }
+                b's' if c.peek(3) == Some(b'o') => {
+                    c.literal(b",\"sort\":")?;
+                    let l = u32_nat(&mut c)?;
+                    c.literal(b"}")?;
+                    let len = c.line_end()?;
+                    Some((FastOp::Sort(id, l), len))
+                }
+                _ => None,
+            }
+        }
+        b'b' => {
+            c.literal(b"{\"bvar\":")?;
+            let i = u32_nat(&mut c)?;
+            c.literal(b",\"ie\":")?;
+            let id = u32_nat(&mut c)?;
+            c.literal(b"}")?;
+            let len = c.line_end()?;
+            Some((FastOp::BVar(id, i), len))
+        }
+        b'c' => {
+            c.literal(b"{\"const\":{\"name\":")?;
+            let n = u32_nat(&mut c)?;
+            c.literal(b",\"us\":[")?;
+            let lstart = levels.len();
+            if c.literal(b"]").is_none() {
+                loop {
+                    let Some(l) = u32_nat(&mut c) else {
+                        levels.truncate(lstart);
+                        return None;
+                    };
+                    levels.push(l);
+                    if c.literal(b"]").is_some() {
+                        break;
+                    }
+                    if c.literal(b",").is_none() {
+                        levels.truncate(lstart);
+                        return None;
+                    }
+                }
+            }
+            let Some(()) = c.literal(b"},\"ie\":") else {
+                levels.truncate(lstart);
+                return None;
+            };
+            let Some(id) = u32_nat(&mut c) else {
+                levels.truncate(lstart);
+                return None;
+            };
+            let Some(()) = c.literal(b"}") else {
+                levels.truncate(lstart);
+                return None;
+            };
+            let Some(len) = c.line_end() else {
+                levels.truncate(lstart);
+                return None;
+            };
+            let lcount = (levels.len() - lstart) as u32;
+            Some((FastOp::Const(id, n, lstart as u32, lcount), len))
+        }
+        b'i' if rest.get(3) == Some(&b'n') => {
+            c.literal(b"{\"in\":")?;
+            let id = u32_nat(&mut c)?;
+            if c.literal(b",\"str\":{\"pre\":").is_some() {
+                let pre = u32_nat(&mut c)?;
+                c.literal(b",\"str\":")?;
+                let str_start = line_offset + c.at + 1;
+                let part = c.plain_string()?;
+                let str_len = part.len();
+                c.literal(b"}}")?;
+                let len = c.line_end()?;
+                Some((FastOp::NameStr(id, pre, u32::try_from(str_start).ok()?, u32::try_from(str_len).ok()?), len))
+            } else {
+                c.literal(b",\"num\":{\"i\":")?;
+                let i = c.natural()?;
+                c.literal(b",\"pre\":")?;
+                let pre = u32_nat(&mut c)?;
+                c.literal(b"}}")?;
+                let len = c.line_end()?;
+                Some((FastOp::NameNum(id, pre, i as u32, (i >> 32) as u32), len))
+            }
+        }
+        b'i' if rest.get(3) == Some(&b'l') => {
+            c.literal(b"{\"il\":")?;
+            let id = u32_nat(&mut c)?;
+            match c.peek(2)? {
+                b's' => {
+                    c.literal(b",\"succ\":")?;
+                    let a = u32_nat(&mut c)?;
+                    c.literal(b"}")?;
+                    let len = c.line_end()?;
+                    Some((FastOp::LevelSucc(id, a), len))
+                }
+                b'p' => {
+                    c.literal(b",\"param\":")?;
+                    let a = u32_nat(&mut c)?;
+                    c.literal(b"}")?;
+                    let len = c.line_end()?;
+                    Some((FastOp::LevelParam(id, a), len))
+                }
+                b'm' => {
+                    c.literal(b",\"max\":[")?;
+                    let x = u32_nat(&mut c)?;
+                    c.literal(b",")?;
+                    let y = u32_nat(&mut c)?;
+                    c.literal(b"]}")?;
+                    let len = c.line_end()?;
+                    Some((FastOp::LevelMax(id, x, y), len))
+                }
+                b'i' => {
+                    c.literal(b",\"imax\":[")?;
+                    let x = u32_nat(&mut c)?;
+                    c.literal(b",")?;
+                    let y = u32_nat(&mut c)?;
+                    c.literal(b"]}")?;
+                    let len = c.line_end()?;
+                    Some((FastOp::LevelIMax(id, x, y), len))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_block(raw: &[u8], ops: &mut Vec<FastOp>, levels: &mut Vec<u32>) {
+    ops.clear();
+    levels.clear();
+    let bytes = raw.strip_suffix(b"\n").unwrap_or(raw);
+    if bytes.len() > u32::MAX as usize {
+        // Unreachable for real exports; fall back cleanly line-by-line via Raw offsets only up to u32::MAX.
+        panic!("export line block exceeds 4 GiB");
+    }
+    let mut start = 0usize;
+    loop {
+        let rest = &bytes[start..];
+        let len = if let Some((op, len)) = parse_fast_op(rest, start, levels) {
+            ops.push(op);
+            len
+        } else {
+            let len = memchr::memchr(b'\n', rest).unwrap_or(rest.len());
+            ops.push(FastOp::Raw(start as u32, len as u32));
+            len
+        };
+        start += len;
+        if start >= bytes.len() {
+            break;
+        }
+        start += 1;
+    }
+}
+
+/// Read `input` on a reader thread, pre-parse each 4 MiB block in parallel across `workers`
+/// parser threads in round-robin order, and deliver `ParsedBlock`s to `consume` in exact input
+/// order. Stops at the first error from reading or from `consume`.
+pub(crate) fn parsed_blocks(
+    input: impl Read + Send,
+    workers: usize,
+    mut consume: impl FnMut(&ParsedBlock) -> Result<()>,
+) -> Result<()> {
+    let workers = workers.clamp(1, 2);
+    let mut in_txs = Vec::with_capacity(workers);
+    let mut in_rxs = Vec::with_capacity(workers);
+    let mut out_txs = Vec::with_capacity(workers);
+    let mut out_rxs = Vec::with_capacity(workers);
+    let mut reuse_txs = Vec::with_capacity(workers);
+    let mut reuse_rxs = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let (itx, irx) = mpsc::sync_channel::<Vec<u8>>(1);
+        let (otx, orx) = mpsc::sync_channel::<ParsedBlock>(1);
+        let (rtx, rrx) = mpsc::channel::<(Vec<FastOp>, Vec<u32>)>();
+        in_txs.push(itx);
+        in_rxs.push(irx);
+        out_txs.push(otx);
+        out_rxs.push(orx);
+        reuse_txs.push(rtx);
+        reuse_rxs.push(rrx);
+    }
+    let (raw_spent_tx, raw_spent_rx) = mpsc::channel::<Vec<u8>>();
+    std::thread::scope(|scope| {
+        let reader = std::thread::Builder::new()
+            .name("read".into())
+            .spawn_scoped(scope, move || read_blocks_rr(input, in_txs, raw_spent_rx))
+            .map_err(|e| e.to_string())?;
+        let mut parsers = Vec::with_capacity(workers);
+        for ((irx, otx), rrx) in in_rxs.into_iter().zip(out_txs).zip(reuse_rxs) {
+            let handle = std::thread::Builder::new()
+                .name("parse".into())
+                .spawn_scoped(scope, move || {
+                    for raw in irx {
+                        let (mut ops, mut levels) = rrx.try_recv().unwrap_or_else(|_| (Vec::with_capacity(80_000), Vec::with_capacity(8_000)));
+                        parse_block(&raw, &mut ops, &mut levels);
+                        if otx.send(ParsedBlock { raw, ops, levels }).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+            parsers.push(handle);
+        }
+        let result = (|| {
+            let mut seq = 0usize;
+            while let Ok(block) = out_rxs[seq % workers].recv() {
+                consume(&block)?;
+                let ParsedBlock { raw, ops, levels } = block;
+                let _ = raw_spent_tx.send(raw);
+                let _ = reuse_txs[seq % workers].send((ops, levels));
+                seq += 1;
+            }
+            Ok(())
+        })();
+        drop(out_rxs);
+        for handle in parsers {
+            let _ = handle.join();
+        }
+        let read = reader
+            .join()
+            .unwrap_or_else(|_| Err("input reader panicked".into()));
+        result.and(read)
+    })
+}
+
+fn read_blocks_rr(
+    mut input: impl Read,
+    blocks: Vec<mpsc::SyncSender<Vec<u8>>>,
+    spent: mpsc::Receiver<Vec<u8>>,
+) -> Result<()> {
+    let mut block = Vec::new();
+    let mut filled = 0;
+    let mut seq = 0usize;
+    let workers = blocks.len();
+    loop {
+        if block.len() == filled {
+            block.resize(filled + BLOCK_BYTES, 0);
+        }
+        let n = input
+            .read(&mut block[filled..])
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            block.truncate(filled);
+            if !block.is_empty() {
+                let _ = blocks[seq % workers].send(block);
+            }
+            return Ok(());
+        }
+        let start = filled;
+        filled += n;
+        if filled >= BLOCK_BYTES
+            && let Some(last) = memchr::memrchr(b'\n', &block[start..filled])
+        {
+            let cut = start + last + 1;
+            let mut next = spent.try_recv().unwrap_or_default();
+            let carry = filled - cut;
+            if next.len() < carry {
+                next.resize(carry, 0);
+            }
+            next[..carry].copy_from_slice(&block[cut..filled]);
+            filled = carry;
+            block.truncate(cut);
+            if blocks[seq % workers].send(std::mem::replace(&mut block, next)).is_err() {
+                return Ok(());
+            }
+            seq += 1;
+        }
+    }
+}
+
 /// Read `input` on a separate thread and pass its lines to `consume` in
 /// order, each with its number. `consume` gets the input from the start of
 /// a line to the end of its block and returns the length of the line. Stops
