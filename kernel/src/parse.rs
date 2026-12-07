@@ -3602,12 +3602,13 @@ mod tests {
     fn coverage_marks_the_indices_at_its_positions() {
         let order = [2, 0, 1];
         let mut seen = [false; 3];
-        assert!(covered_indices(&order, &[(0, 1)], &mut seen));
+        assert_eq!(covered_indices(&order, &[(0, 1)], &mut seen), Some(1));
         assert_eq!(seen, [false, false, true]);
-        assert!(covered_indices(&order, &[(1, 3)], &mut seen));
+        assert_eq!(covered_indices(&order, &[(1, 3)], &mut seen), Some(2));
         assert_eq!(seen, [true, true, true]);
-        assert!(!covered_indices(&order, &[(2, 4)], &mut [false; 3]));
-        assert!(!covered_indices(&order, &[(2, 1)], &mut [false; 3]));
+        assert_eq!(covered_indices(&order, &[(0, 1)], &mut seen), None);
+        assert_eq!(covered_indices(&order, &[(2, 4)], &mut [false; 3]), None);
+        assert_eq!(covered_indices(&order, &[(2, 1)], &mut [false; 3]), None);
     }
 
     /// Queue identity checks of `names` on `input` without checking them.

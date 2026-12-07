@@ -239,6 +239,7 @@ mod tests {
         parse::Input,
     };
     use std::num::NonZeroUsize;
+    use std::sync::Arc;
 
     fn input() -> Input {
         let mut i = Input::new(NonZeroUsize::new(2).unwrap());
