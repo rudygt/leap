@@ -313,6 +313,11 @@ impl<'a> Exact<'a> {
             Some(_) => None,
         }
     }
+    /// A natural number fitting in `u32`, without leading zeros.
+    #[inline(always)]
+    pub(crate) fn natural_u32(&mut self) -> Option<u32> {
+        u32::try_from(self.natural()?).ok()
+    }
     /// Advance past a trailing `\n` (`Some(true)`), or accept end-of-block (`Some(false)`).
     #[inline(always)]
     pub(crate) fn end_of_line(&mut self) -> Option<bool> {
@@ -387,6 +392,328 @@ fn digits_value(w: u64, run: usize) -> u64 {
 }
 
 const BLOCK_BYTES: usize = 4 << 20;
+const PAR_BLOCK_BYTES: usize = 1 << 20;
+
+/// Pre-parsed fast-path export line produced by parallel block parser workers.
+/// Every index fits in `u32`; anything outside the exact fast layout (including
+/// line 1 metadata, declarations, `letE`, `il`, `>=3` universe args, large indices,
+/// or syntax errors) is emitted as `Raw { start, end }` for the commit thread.
+#[derive(Clone, Copy)]
+pub(crate) enum FastOp {
+    App { id: u32, f: u32, a: u32 },
+    Pi { id: u32, name: u32, d: u32, b: u32 },
+    Lam { id: u32, name: u32, d: u32, b: u32 },
+    NameStr { id: u32, pre: u32, start: u32, end: u32 },
+    Const0 { id: u32, name: u32 },
+    Const1 { id: u32, name: u32, u0: u32 },
+    Const2 { id: u32, name: u32, u0: u32, u1: u32 },
+    Proj { id: u32, name: u32, idx: u32, s: u32 },
+    BVar { id: u32, idx: u32 },
+    Sort { id: u32, level: u32 },
+    Raw { start: u32, end: u32 },
+}
+
+#[inline(always)]
+fn parse_binder_raw(c: &mut Exact<'_>) -> Option<(u32, u32, u32)> {
+    c.literal(b",\"body\":")?;
+    let b = c.natural_u32()?;
+    c.literal(b",\"name\":")?;
+    let name = c.natural_u32()?;
+    c.literal(b",\"type\":")?;
+    let d = c.natural_u32()?;
+    c.literal(b"}")?;
+    Some((name, d, b))
+}
+
+#[inline(always)]
+fn parse_fast_line(bytes: &[u8], base_len: usize) -> Option<(FastOp, &[u8], bool)> {
+    let mut c = Exact::new(bytes);
+    match c.peek(2)? {
+        b'a' => {
+            c.literal(b"{\"app\":{\"arg\":")?;
+            let a = c.natural_u32()?;
+            c.literal(b",\"fn\":")?;
+            let f = c.natural_u32()?;
+            c.literal(b"},\"ie\":")?;
+            let id = c.natural_u32()?;
+            c.literal(b"}")?;
+            let more = c.end_of_line()?;
+            Some((FastOp::App { id, f, a }, c.remaining(), more))
+        }
+        b'f' => {
+            c.literal(b"{\"forallE\":{\"binderInfo\":")?;
+            c.binder_info()?;
+            let (name, d, b) = parse_binder_raw(&mut c)?;
+            c.literal(b",\"ie\":")?;
+            let id = c.natural_u32()?;
+            c.literal(b"}")?;
+            let more = c.end_of_line()?;
+            Some((FastOp::Pi { id, name, d, b }, c.remaining(), more))
+        }
+        b'i' => match c.peek(3)? {
+            b'e' => {
+                c.literal(b"{\"ie\":")?;
+                let id = c.natural_u32()?;
+                match c.peek(2)? {
+                    b'l' if c.peek(3) == Some(b'a') => {
+                        c.literal(b",\"lam\":{\"binderInfo\":")?;
+                        c.binder_info()?;
+                        let (name, d, b) = parse_binder_raw(&mut c)?;
+                        c.literal(b"}")?;
+                        let more = c.end_of_line()?;
+                        Some((FastOp::Lam { id, name, d, b }, c.remaining(), more))
+                    }
+                    b'p' => {
+                        c.literal(b",\"proj\":{\"idx\":")?;
+                        let idx = c.natural_u32()?;
+                        c.literal(b",\"struct\":")?;
+                        let s = c.natural_u32()?;
+                        c.literal(b",\"typeName\":")?;
+                        let name = c.natural_u32()?;
+                        c.literal(b"}}")?;
+                        let more = c.end_of_line()?;
+                        Some((FastOp::Proj { id, name, idx, s }, c.remaining(), more))
+                    }
+                    b's' if c.peek(3) == Some(b'o') => {
+                        c.literal(b",\"sort\":")?;
+                        let level = c.natural_u32()?;
+                        c.literal(b"}")?;
+                        let more = c.end_of_line()?;
+                        Some((FastOp::Sort { id, level }, c.remaining(), more))
+                    }
+                    _ => None,
+                }
+            }
+            b'n' => {
+                c.literal(b"{\"in\":")?;
+                let id = c.natural_u32()?;
+                c.literal(b",\"str\":{\"pre\":")?;
+                let pre = c.natural_u32()?;
+                c.literal(b",\"str\":")?;
+                let before_len = c.remaining().len();
+                let part = c.plain_string()?;
+                c.literal(b"}}")?;
+                let more = c.end_of_line()?;
+                let start = (base_len - before_len + 1) as u32;
+                let end = start + part.len() as u32;
+                Some((FastOp::NameStr { id, pre, start, end }, c.remaining(), more))
+            }
+            _ => None,
+        },
+        b'c' => {
+            c.literal(b"{\"const\":{\"name\":")?;
+            let name = c.natural_u32()?;
+            c.literal(b",\"us\":[")?;
+            if c.literal(b"]").is_some() {
+                c.literal(b"},\"ie\":")?;
+                let id = c.natural_u32()?;
+                c.literal(b"}")?;
+                let more = c.end_of_line()?;
+                return Some((FastOp::Const0 { id, name }, c.remaining(), more));
+            }
+            let u0 = c.natural_u32()?;
+            if c.literal(b"]").is_some() {
+                c.literal(b"},\"ie\":")?;
+                let id = c.natural_u32()?;
+                c.literal(b"}")?;
+                let more = c.end_of_line()?;
+                return Some((FastOp::Const1 { id, name, u0 }, c.remaining(), more));
+            }
+            c.literal(b",")?;
+            let u1 = c.natural_u32()?;
+            c.literal(b"]},\"ie\":")?;
+            let id = c.natural_u32()?;
+            c.literal(b"}")?;
+            let more = c.end_of_line()?;
+            Some((FastOp::Const2 { id, name, u0, u1 }, c.remaining(), more))
+        }
+        b'b' => {
+            c.literal(b"{\"bvar\":")?;
+            let idx = c.natural_u32()?;
+            c.literal(b",\"ie\":")?;
+            let id = c.natural_u32()?;
+            c.literal(b"}")?;
+            let more = c.end_of_line()?;
+            Some((FastOp::BVar { id, idx }, c.remaining(), more))
+        }
+        _ => None,
+    }
+}
+
+/// Parse all lines in a stripped block into `ops`. If `bytes` exceeds `u32::MAX` bytes,
+/// returns `false` so the caller falls back to direct byte-block scanning.
+fn parse_block(bytes: &[u8], first_block: bool, ops: &mut Vec<FastOp>) -> bool {
+    ops.clear();
+    if bytes.len() > u32::MAX as usize {
+        return false;
+    }
+    let base_len = bytes.len();
+    let mut rest = bytes;
+    if first_block {
+        let len = memchr::memchr(b'\n', rest).unwrap_or(rest.len());
+        ops.push(FastOp::Raw { start: 0, end: len as u32 });
+        if len >= rest.len() {
+            return true;
+        }
+        rest = &rest[len + 1..];
+    }
+    loop {
+        if let Some((op, next, more)) = parse_fast_line(rest, base_len) {
+            ops.push(op);
+            if !more {
+                return true;
+            }
+            rest = next;
+        } else {
+            let start = (base_len - rest.len()) as u32;
+            let len = memchr::memchr(b'\n', rest).unwrap_or(rest.len());
+            ops.push(FastOp::Raw { start, end: start + len as u32 });
+            if len >= rest.len() {
+                return true;
+            }
+            rest = &rest[len + 1..];
+        }
+    }
+}
+
+/// Read `input` on a reader thread, pre-parse `PAR_BLOCK_BYTES` line-aligned blocks in
+/// parallel across `parsers` worker threads in round-robin FIFO order, and deliver each
+/// `(bytes, ops)` pair to `consume` in exact input order.
+pub(crate) fn parsed_blocks(
+    input: impl Read + Send,
+    parsers: usize,
+    mut consume: impl FnMut(&[u8], Option<&[FastOp]>) -> Result<()>,
+) -> Result<()> {
+    let parsers = parsers.max(1);
+    let (spent_tx, spent_rx) = mpsc::channel::<Vec<u8>>();
+    let mut raw_txs = Vec::with_capacity(parsers);
+    let mut raw_rxs = Vec::with_capacity(parsers);
+    let mut done_txs = Vec::with_capacity(parsers);
+    let mut done_rxs = Vec::with_capacity(parsers);
+    let mut ops_spent_txs = Vec::with_capacity(parsers);
+    let mut ops_spent_rxs = Vec::with_capacity(parsers);
+    for _ in 0..parsers {
+        let (rtx, rrx) = mpsc::sync_channel::<(Vec<u8>, bool)>(2);
+        let (dtx, drx) = mpsc::sync_channel::<(Vec<u8>, Vec<FastOp>, bool)>(2);
+        let (otx, orx) = mpsc::channel::<Vec<FastOp>>();
+        raw_txs.push(rtx);
+        raw_rxs.push(rrx);
+        done_txs.push(dtx);
+        done_rxs.push(drx);
+        ops_spent_txs.push(otx);
+        ops_spent_rxs.push(orx);
+    }
+    std::thread::scope(|scope| {
+        let reader = std::thread::Builder::new()
+            .name("read".into())
+            .spawn_scoped(scope, move || read_blocks_rr(input, raw_txs, spent_rx))
+            .map_err(|e| e.to_string())?;
+        let mut workers = Vec::with_capacity(parsers);
+        for (idx, ((rrx, dtx), orx)) in raw_rxs
+            .into_iter()
+            .zip(done_txs.into_iter())
+            .zip(ops_spent_rxs.into_iter())
+            .enumerate()
+        {
+            let handle = std::thread::Builder::new()
+                .name(format!("parse-{idx}"))
+                .spawn_scoped(scope, move || {
+                    for (block, first_block) in rrx {
+                        let bytes = block.strip_suffix(b"\n").unwrap_or(&block);
+                        let mut ops = orx.try_recv().unwrap_or_else(|_| Vec::with_capacity(20_000));
+                        let ok = parse_block(bytes, first_block, &mut ops);
+                        if dtx.send((block, ops, ok)).is_err() {
+                            return;
+                        }
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+            workers.push(handle);
+        }
+        let result = (|| {
+            let mut slot = 0usize;
+            while let Ok((block, ops, ok)) = done_rxs[slot].recv() {
+                let bytes = block.strip_suffix(b"\n").unwrap_or(&block);
+                consume(bytes, ok.then_some(ops.as_slice()))?;
+                let _ = spent_tx.send(block);
+                let _ = ops_spent_txs[slot].send(ops);
+                slot += 1;
+                if slot == parsers {
+                    slot = 0;
+                }
+            }
+            Ok(())
+        })();
+        // Drop all downstream receivers first so workers and reader unblock immediately on error.
+        drop(done_rxs);
+        drop(ops_spent_txs);
+        drop(spent_tx);
+        let mut worker_panic = false;
+        for w in workers {
+            if w.join().is_err() {
+                worker_panic = true;
+            }
+        }
+        let read = reader
+            .join()
+            .unwrap_or_else(|_| Err("input reader panicked".into()));
+        let combined = result.and(read);
+        if worker_panic && combined.is_ok() {
+            return Err("input parser panicked".into());
+        }
+        combined
+    })
+}
+
+fn read_blocks_rr(
+    mut input: impl Read,
+    slots: Vec<mpsc::SyncSender<(Vec<u8>, bool)>>,
+    spent: mpsc::Receiver<Vec<u8>>,
+) -> Result<()> {
+    let mut block = Vec::new();
+    let mut filled = 0;
+    let mut slot = 0usize;
+    let mut first = true;
+    loop {
+        if block.len() == filled {
+            block.resize(filled + PAR_BLOCK_BYTES, 0);
+        }
+        let n = input
+            .read(&mut block[filled..])
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            block.truncate(filled);
+            if !block.is_empty() {
+                let _ = slots[slot].send((block, first));
+            }
+            return Ok(());
+        }
+        let start = filled;
+        filled += n;
+        if filled >= PAR_BLOCK_BYTES
+            && let Some(last) = memchr::memrchr(b'\n', &block[start..filled])
+        {
+            let cut = start + last + 1;
+            let mut next = spent.try_recv().unwrap_or_default();
+            let carry = filled - cut;
+            if next.len() < carry {
+                next.resize(carry, 0);
+            }
+            next[..carry].copy_from_slice(&block[cut..filled]);
+            filled = carry;
+            block.truncate(cut);
+            let is_first = first;
+            first = false;
+            if slots[slot].send((std::mem::replace(&mut block, next), is_first)).is_err() {
+                return Ok(());
+            }
+            slot += 1;
+            if slot == slots.len() {
+                slot = 0;
+            }
+        }
+    }
+}
 
 /// Read `input` on a separate thread and pass each line-aligned block
 /// (stripped of its trailing newline, if any) to `consume` in order. Stops

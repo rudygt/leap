@@ -651,45 +651,21 @@ impl Input {
         let use_hints = !drop_ingest;
         let track_all_displays = !drop_ingest;
         self.recording_deps = self.transaction.is_none() && self.jobs.is_empty() && self.dependencies.is_empty();
-        let read_result = crate::ingest::blocks(input, |bytes| {
-            let mut rest = bytes;
-            if lines == 0 {
-                lines = 1;
-                let len = memchr::memchr(b'\n', rest).unwrap_or(rest.len());
-                self.general_line(&mut doc, true, &rest[..len])
-                    .map_err(|e| e.context("line 1"))?;
-                if len >= rest.len() {
-                    return Ok(());
+        let use_parallel_parse = self.threads.get() > 1 && size.is_none_or(|s| s >= (512 << 10));
+        let read_result = if use_parallel_parse {
+            let parsers = (self.threads.get() - 1).min(3);
+            crate::ingest::parsed_blocks(input, parsers, |bytes, ops| {
+                if let Some(ops) = ops {
+                    self.apply_fast_ops(bytes, ops, &mut lines, &mut doc, use_hints, track_all_displays, &mut name_buf)
+                } else {
+                    self.consume_raw_block(bytes, &mut lines, &mut doc, use_hints, track_all_displays, &mut name_buf)
                 }
-                rest = &rest[len + 1..];
-            }
-            loop {
-                if self.fast_lines_block(&mut rest, &mut lines, use_hints, track_all_displays, &mut name_buf) {
-                    return Ok(());
-                }
-                lines += 1;
-                let line_no = lines;
-                // Within a mutual block, the general reader checks the next member.
-                if self.clique.is_none() {
-                    if let Some((d, value, theorem, len)) = self.fast_declaration(rest) {
-                        self.declaration(d, Some(value), theorem)
-                            .map_err(|e| e.context(&format!("line {line_no}")))?;
-                        if len >= rest.len() {
-                            return Ok(());
-                        }
-                        rest = &rest[len + 1..];
-                        continue;
-                    }
-                }
-                let len = memchr::memchr(b'\n', rest).unwrap_or(rest.len());
-                self.general_line(&mut doc, false, &rest[..len])
-                    .map_err(|e| e.context(&format!("line {line_no}")))?;
-                if len >= rest.len() {
-                    return Ok(());
-                }
-                rest = &rest[len + 1..];
-            }
-        });
+            })
+        } else {
+            crate::ingest::blocks(input, |bytes| {
+                self.consume_raw_block(bytes, &mut lines, &mut doc, use_hints, track_all_displays, &mut name_buf)
+            })
+        };
         self.recording_deps = false;
         if let Err(late_err) = read_result {
             self.dep_graph = DepGraph::default();
@@ -742,6 +718,279 @@ impl Input {
             self.release_ingest_tables();
         }
         self.flush()
+    }
+    /// Consume one raw line-aligned block directly on the commit thread.
+    fn consume_raw_block(
+        &mut self,
+        bytes: &[u8],
+        lines: &mut u64,
+        doc: &mut crate::json::Document,
+        use_hints: bool,
+        track_all_displays: bool,
+        name_buf: &mut String,
+    ) -> Result<()> {
+        let mut rest = bytes;
+        if *lines == 0 {
+            *lines = 1;
+            let len = memchr::memchr(b'\n', rest).unwrap_or(rest.len());
+            self.general_line(doc, true, &rest[..len])
+                .map_err(|e| e.context("line 1"))?;
+            if len >= rest.len() {
+                return Ok(());
+            }
+            rest = &rest[len + 1..];
+        }
+        loop {
+            if self.fast_lines_block(&mut rest, lines, use_hints, track_all_displays, name_buf) {
+                return Ok(());
+            }
+            *lines += 1;
+            let line_no = *lines;
+            // Within a mutual block, the general reader checks the next member.
+            if self.clique.is_none() {
+                if let Some((d, value, theorem, len)) = self.fast_declaration(rest) {
+                    self.declaration(d, Some(value), theorem)
+                        .map_err(|e| e.context(&format!("line {line_no}")))?;
+                    if len >= rest.len() {
+                        return Ok(());
+                    }
+                    rest = &rest[len + 1..];
+                    continue;
+                }
+            }
+            let len = memchr::memchr(b'\n', rest).unwrap_or(rest.len());
+            self.general_line(doc, false, &rest[..len])
+                .map_err(|e| e.context(&format!("line {line_no}")))?;
+            if len >= rest.len() {
+                return Ok(());
+            }
+            rest = &rest[len + 1..];
+        }
+    }
+    /// Apply a pre-parsed block of `FastOp`s produced by parallel block parser workers.
+    #[inline(never)]
+    fn apply_fast_ops(
+        &mut self,
+        bytes: &[u8],
+        ops: &[crate::ingest::FastOp],
+        lines: &mut u64,
+        doc: &mut crate::json::Document,
+        use_hints: bool,
+        track_all_displays: bool,
+        name_buf: &mut String,
+    ) -> Result<()> {
+        use crate::ingest::FastOp;
+        for &op in ops {
+            *lines += 1;
+            match op {
+                FastOp::App { id, f, a } => {
+                    if let (Some(a), Some(f), Some(())) = (
+                        self.exprs.next(a as u64),
+                        self.exprs.next(f as u64),
+                        self.exprs.fresh(id as u64),
+                    ) {
+                        let e = self.t.import_compound(Node::App(f, a));
+                        self.exprs.push_fresh(e);
+                        continue;
+                    }
+                }
+                FastOp::Pi { id, name, d, b } => {
+                    if let (Some(_), Some(d), Some(b), Some(())) = (
+                        self.names.next(name as u64),
+                        self.exprs.next(d as u64),
+                        self.exprs.next(b as u64),
+                        self.exprs.fresh(id as u64),
+                    ) {
+                        let e = self.t.import_compound(Node::Pi(d, b));
+                        self.exprs.push_fresh(e);
+                        continue;
+                    }
+                }
+                FastOp::Lam { id, name, d, b } => {
+                    if let (Some(_), Some(d), Some(b), Some(())) = (
+                        self.names.next(name as u64),
+                        self.exprs.next(d as u64),
+                        self.exprs.next(b as u64),
+                        self.exprs.fresh(id as u64),
+                    ) {
+                        let e = self.t.import_compound(Node::Lam(d, b));
+                        self.exprs.push_fresh(e);
+                        continue;
+                    }
+                }
+                FastOp::NameStr { id, pre, start, end } => {
+                    if let (Some(pre), Some(())) = (
+                        self.names.next(pre as u64),
+                        self.names.fresh(id as u64),
+                    ) && let Ok(part) = std::str::from_utf8(&bytes[start as usize..end as usize])
+                    {
+                        self.read_name_part(part);
+                        let n = self.env.str_name_in(pre, part, name_buf, track_all_displays);
+                        self.names.push_fresh(n);
+                        continue;
+                    }
+                }
+                FastOp::Const0 { id, name } => {
+                    if let (Some(n), Some(())) = (
+                        self.names.next(name as u64),
+                        self.exprs.fresh(id as u64),
+                    ) {
+                        let n = self.visible_constant(n);
+                        let e = self.t.import_node_with_hints(
+                            Node::Const(n, crate::expr_ast::UniverseArgs::new(Vec::new())),
+                            use_hints,
+                        );
+                        self.exprs.push_fresh(e);
+                        continue;
+                    }
+                }
+                FastOp::Const1 { id, name, u0 } => {
+                    if let (Some(n), Some(l0), Some(())) = (
+                        self.names.next(name as u64),
+                        self.levels.next(u0 as u64),
+                        self.exprs.fresh(id as u64),
+                    ) {
+                        let n = self.visible_constant(n);
+                        let e = self.t.import_node_with_hints(Node::Const(n, vec![l0].into()), use_hints);
+                        self.exprs.push_fresh(e);
+                        continue;
+                    }
+                }
+                FastOp::Const2 { id, name, u0, u1 } => {
+                    if let (Some(n), Some(l0), Some(l1), Some(())) = (
+                        self.names.next(name as u64),
+                        self.levels.next(u0 as u64),
+                        self.levels.next(u1 as u64),
+                        self.exprs.fresh(id as u64),
+                    ) {
+                        let n = self.visible_constant(n);
+                        let e = self.t.import_node_with_hints(Node::Const(n, vec![l0, l1].into()), use_hints);
+                        self.exprs.push_fresh(e);
+                        continue;
+                    }
+                }
+                FastOp::Proj { id, name, idx, s } => {
+                    if let (Some(s), Some(n), Some(())) = (
+                        self.exprs.next(s as u64),
+                        self.names.next(name as u64),
+                        self.exprs.fresh(id as u64),
+                    ) {
+                        let n = self.visible_constant(n);
+                        let e = self.t.import_node_with_hints(Node::Proj(n, idx, s), use_hints);
+                        self.exprs.push_fresh(e);
+                        continue;
+                    }
+                }
+                FastOp::BVar { id, idx } => {
+                    if self.exprs.fresh(id as u64).is_some() {
+                        let e = self.t.import_node_with_hints(Node::Bound(idx), use_hints);
+                        self.exprs.push_fresh(e);
+                        continue;
+                    }
+                }
+                FastOp::Sort { id, level } => {
+                    if let (Some(l), Some(())) = (
+                        self.levels.next(level as u64),
+                        self.exprs.fresh(id as u64),
+                    ) {
+                        let e = self.t.import_node_with_hints(Node::Sort(l), use_hints);
+                        self.exprs.push_fresh(e);
+                        continue;
+                    }
+                }
+                FastOp::Raw { start, end } => {
+                    let line_no = *lines;
+                    let line = &bytes[start as usize..end as usize];
+                    if line_no == 1 {
+                        self.general_line(doc, true, line).map_err(|e| e.context("line 1"))?;
+                        continue;
+                    }
+                    if self.fast_line_other(line, use_hints, track_all_displays, name_buf).is_some() {
+                        continue;
+                    }
+                    if self.clique.is_none()
+                        && let Some((d, value, theorem, _)) = self.fast_declaration(line)
+                    {
+                        self.declaration(d, Some(value), theorem)
+                            .map_err(|e| e.context(&format!("line {line_no}")))?;
+                        continue;
+                    }
+                    self.general_line(doc, false, line)
+                        .map_err(|e| e.context(&format!("line {line_no}")))?;
+                    continue;
+                }
+            }
+            let line_no = *lines;
+            self.commit_fast_op_slow(bytes, op)
+                .map_err(|e| e.context(&format!("line {line_no}")))?;
+        }
+        Ok(())
+    }
+    #[cold]
+    #[inline(never)]
+    fn commit_fast_op_slow(&mut self, bytes: &[u8], op: crate::ingest::FastOp) -> Result<()> {
+        use crate::ingest::FastOp;
+        let record = match op {
+            FastOp::App { id, f, a } => Record::Expr(
+                Index::Small(id as u64),
+                ExprRecord::App(Index::Small(f as u64), Index::Small(a as u64)),
+            ),
+            FastOp::Pi { id, name, d, b } => Record::Expr(
+                Index::Small(id as u64),
+                ExprRecord::Binder(
+                    Index::Small(name as u64),
+                    false,
+                    Index::Small(d as u64),
+                    Index::Small(b as u64),
+                ),
+            ),
+            FastOp::Lam { id, name, d, b } => Record::Expr(
+                Index::Small(id as u64),
+                ExprRecord::Binder(
+                    Index::Small(name as u64),
+                    true,
+                    Index::Small(d as u64),
+                    Index::Small(b as u64),
+                ),
+            ),
+            FastOp::NameStr { id, pre, start, end } => {
+                let s = std::str::from_utf8(&bytes[start as usize..end as usize])
+                    .map_err(|_| "input is not valid UTF-8")?;
+                Record::Name(
+                    Index::Small(id as u64),
+                    Index::Small(pre as u64),
+                    NamePart::Str(s.into()),
+                )
+            }
+            FastOp::Const0 { id, name } => Record::Expr(
+                Index::Small(id as u64),
+                ExprRecord::Const(Index::Small(name as u64), Box::new([])),
+            ),
+            FastOp::Const1 { id, name, u0 } => Record::Expr(
+                Index::Small(id as u64),
+                ExprRecord::Const(Index::Small(name as u64), Box::new([Index::Small(u0 as u64)])),
+            ),
+            FastOp::Const2 { id, name, u0, u1 } => Record::Expr(
+                Index::Small(id as u64),
+                ExprRecord::Const(
+                    Index::Small(name as u64),
+                    Box::new([Index::Small(u0 as u64), Index::Small(u1 as u64)]),
+                ),
+            ),
+            FastOp::Proj { id, name, idx, s } => Record::Expr(
+                Index::Small(id as u64),
+                ExprRecord::Proj(Index::Small(name as u64), idx, Index::Small(s as u64)),
+            ),
+            FastOp::BVar { id, idx } => {
+                Record::Expr(Index::Small(id as u64), ExprRecord::BVar(idx))
+            }
+            FastOp::Sort { id, level } => Record::Expr(
+                Index::Small(id as u64),
+                ExprRecord::Sort(Index::Small(level as u64)),
+            ),
+            FastOp::Raw { .. } => unreachable!("Raw handled directly in apply_fast_ops"),
+        };
+        self.commit(record)
     }
     /// Read a line with the general reader and commit it; the first line is
     /// the metadata.
