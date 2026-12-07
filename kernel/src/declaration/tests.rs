@@ -1443,7 +1443,7 @@ fn quotient_primitives_require_the_primitive_quot_type() {
     );
     let mut input = input();
     let error = input.read(source.as_bytes(), None).unwrap_err();
-    assert!(format!("{error:?}").contains("primitive Quot type"), "{error:?}");
+    assert!(format!("{error:?}").contains("reserved quotient name is not a quotient declaration"), "{error:?}");
 }
 
 #[test]

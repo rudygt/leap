@@ -3171,7 +3171,7 @@ mod tests {
         input.flush().unwrap();
         input.t.freeze();
         let (env, env_lease) = input.env.snapshot_for_checking();
-        let nat = env.name_map()["Nat"];
+        let nat = env.spelling_name("Nat").unwrap();
         let (base, lease) = input.t.fork_leased();
         let (_, _, r) = check_job(base.fork(), &env, Store::default(), &early);
         assert_eq!(r.map_err(|e| e.to_string()), Err(env.unknown_constant(nat).to_string()));
@@ -4525,7 +4525,24 @@ mod tests {
                 .read(source.as_bytes(), None)
                 .unwrap_err();
             assert!(
-                error.to_string().contains("missing literal support: Nat"),
+                error.to_string().contains("reserved declaration kind mismatch: Nat"),
+                "{error}"
+            );
+        }
+        // Without a fake `Nat` axiom, `String` + `List` + `Char` axioms still fail for missing `Nat` literal support.
+        let without_nat = source.replace(
+            "{\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n",
+            "",
+        ).replace(
+            "{\"ie\":4,\"forallE\":{\"name\":0,\"type\":1,\"body\":2,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":4,\"forallE\":{\"name\":0,\"type\":2,\"body\":2,\"binderInfo\":\"default\"}}\n",
+        );
+        for threads in [1, 2, 4] {
+            let error = input_with(threads)
+                .read(without_nat.as_bytes(), None)
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("unknown constant Nat"),
                 "{error}"
             );
         }
