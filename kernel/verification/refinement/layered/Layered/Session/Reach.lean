@@ -241,27 +241,14 @@ structure DispatchGhost where
   budget : Usize
   pb : parse.PendingBatch
 
-/-- A store a worker of the dispatched batch returns, read at the input after the dispatch: the store the worker was
-handed (a pooled store of the dispatch input or a fresh seed of its base verdicts, both eligible there), or a store a
-job of the batch left, holding keyed receipts and the values of that job's static world. -/
-def ReturnedStore (b : DispatchGhost) (rows₀ : U32 → Option env.Decl) (s : nbe.Store) : Prop :=
-  StorePoolEntryOK b.pre rows₀ s ∨
-  ∃ job ∈ b.pb.jobs.val, s.generation = some job.context.generation ∧ s.verdict_known = job.context.known ∧
-    HolderOK b.post.t b.pb.env s.verdict_known s.native ∧
-    ∃ G, StoreInv (staticWorld b.post.t b.pb.env job.context job.context.known) G s b.pb.env ∧
-      ∀ lid, G.locals s.context.val lid = none
-
-/-- What each worker of the dispatched batch returns when its handle is joined successfully: an eligible store, and a
-certificate at the input after the dispatch for every job the worker covered. This is a statement about the value
-`Handle::wait` yields, which rests on the host law that a joined handle returns its closure's result (the pool law of
-the returned workers, `ReturnedWorkersAt`), the same law `flush_workers` uses. The batch's environment `b.pb.env`, over
-which a returned store is read, and the input's after the dispatch, over which the certificates are read, agree on the
-declaration map, the name map and the name cells (`submit_jobs_ok`), so at a job's dead context their static worlds
-coincide (`staticWorld_congr_env_cells`). -/
-def DispatchResults (b : DispatchGhost) (rows₀ : U32 → Option env.Decl) : Prop :=
+/-- What each worker of the dispatched batch returns when its handle is joined successfully: a certificate at the input
+after the dispatch for every job the worker covered. This is a statement about the value `Handle::wait` yields, which
+rests on the host law that a joined handle returns its closure's result (the pool law of the returned workers,
+`ReturnedWorkersAt`), the same law `flush_workers` uses. The store the worker returns is `InputReady.returned`. -/
+def DispatchResults (b : DispatchGhost) : Prop :=
   ∀ d ∈ b.post.pending.val, ∀ s lr pan cov,
     d.handle.wait = Result.ok (.Ok (.Ok (), s, lr, pan, cov)) →
-    ReturnedStore b rows₀ s ∧ ∀ r ∈ cov.val, ∀ p : Nat, r.1.val ≤ p → p < r.2.val →
+    ∀ r ∈ cov.val, ∀ p : Nat, r.1.val ≤ p → p < r.2.val →
       ∃ idx job, b.pb.order.val[p]? = some idx ∧ b.pb.jobs.val[idx.val]? = some job ∧
         DeclDerivesCert (staticWorld b.post.t b.post.env job.context job.context.known) job.decl job.value job.theorem
 
@@ -276,7 +263,7 @@ structure BatchReach (H : HistoryCut) (Q : List SubmittedRecord) (inp : parse.In
     (∀ s ∈ mid, JobOf H Q b.pre rows₀ s) ∧
     (∀ st ∈ b.pre.stores.val, StorePoolEntryOK b.pre rows₀ st) ∧
     (∀ st ∈ inp.stores.val, StorePoolEntryOK b.pre rows₀ st) ∧
-    DispatchResults b rows₀
+    DispatchResults b
   /-- Since the dispatch the input only grew. -/
   terms : TermsPrefix b.post.t inp.t
   names : NamesPrefix b.post.env inp.env
@@ -331,6 +318,15 @@ structure InputReady (fullInd : Bool) (ij : InputJournal) (inp : parse.Input) (d
   block : ∀ pre q tail params types, ij.Q = pre ++ q :: tail → (qv q).submitted = .block params types →
     (qv q).submittedSafe = true → BlockArm index fullInd (v (ij.H.appendSubmitted pre)) (qv q)
   pool : ∀ s ∈ inp.stores.val, StorePoolEntryOK inp d.rows s
+  /-- A store a worker of the pending batch hands back when joined is eligible at the input, as the pooled stores are.
+  At the dispatch it is the store the worker was handed, or one a job of the batch left at that job's context, whose
+  readers are the batch's jobs at the batch's environment (`PoolEligible.batch`) and the cached context if it is that
+  context, at the input's environment, which agrees with the batch's on the declaration map, the name map and the name
+  cells (`submit_jobs_ok`), so their static worlds coincide (`staticWorld_congr_env_cells`). The calls between the
+  dispatch and the join move it as they move the pool's stores. At the settle the batch's jobs stop being readers, so
+  the joined store stays eligible in the pool. -/
+  returned : ∀ dd ∈ inp.pending.val, ∀ s lr pan cov,
+    dd.handle.wait = Result.ok (.Ok (.Ok (), s, lr, pan, cov)) → StorePoolEntryOK inp d.rows s
   checks : (∀ W' ev', NativeOK W' ⟨inp.checks, ev'⟩ → StoreInv W' Ghost.init inp.checks ev') ∧
     HolderOK inp.t inp.env inp.checks.verdict_known inp.checks.native
   /-- The base verdicts a pool seed starts from are keyed receipts. Within the session calls only `Input::new`

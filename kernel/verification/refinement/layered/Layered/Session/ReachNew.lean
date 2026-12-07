@@ -90,6 +90,7 @@ theorem input_new_reach (hArc : ArcGetMutLaw) (hnew : parse.Input.new threads = 
           quot := fun pre q tail _ _ h => by cases pre <;> cases h
           block := fun pre q tail _ _ h => by cases pre <;> cases h
           pool := fun s hs => (empty s hs).elim
+          returned := fun dd hd => by simp at hd
           checks := ⟨fun _ _ _ => (store_default_inv hs).1, holders⟩
           baseHolder := base }
       failed := fun h => by cases h }

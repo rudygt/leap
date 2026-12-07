@@ -137,6 +137,7 @@ theorem InputReach.flushIdle (arc : ArcGetMutLaw)
           quot := fun pre q tail _ _ hq => by cases pre <;> cases hq
           block := fun pre q tail _ _ hq => by cases pre <;> cases hq
           pool := hpool
+          returned := fun dd hd => by rw [hpend] at hd; cases hd
           checks := ⟨by rw [F.checks]; exact hr.checks.1, by rw [F.checks]; exact holder hr.checks.2⟩
           baseHolder := by rw [hbase]; exact holder hr.baseHolder }
       failed := fun hf => by rw [htf'] at hf; cases hf }

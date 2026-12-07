@@ -71,6 +71,7 @@ theorem InputReady.release {fullInd : Bool} {ij : InputJournal} {d : ReachData} 
   quot := h.quot
   block := h.block
   pool := fun s hs => (h.pool s hs).reframe rfl rfl rfl rfl id rfl rfl
+  returned := fun dd hd s lr pan cov hw => (h.returned dd hd s lr pan cov hw).reframe rfl rfl rfl rfl id rfl rfl
   checks := h.checks
   baseHolder := h.baseHolder
 
@@ -188,6 +189,7 @@ theorem InputReady.releaseStores {fullInd : Bool} {ij : InputJournal} {d : Reach
   pool := fun s hs => by
     obtain ⟨old, hold, hrel⟩ := PoolReleased.mem rel hs
     exact ((h.pool old hold).release hrel).reframe rfl rfl rfl rfl id rfl rfl
+  returned := fun dd hd s lr pan cov hw => (h.returned dd hd s lr pan cov hw).reframe rfl rfl rfl rfl id rfl rfl
   checks := h.checks
   baseHolder := h.baseHolder
 

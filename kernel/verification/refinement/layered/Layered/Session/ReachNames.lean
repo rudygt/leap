@@ -178,6 +178,7 @@ theorem InputReady.ofNames {fullInd : Bool} {ij : InputJournal} {d : ReachData}
       jobOf := fun s hs => (h.jobOf s hs).ofNames h.cut step hnt
       batch := ?_
       pool := fun s hs => StorePoolEntryOK.ofNames step hnt core.rows (h.pool s hs)
+      returned := fun dd hd s lr pan cov hw => StorePoolEntryOK.ofNames step hnt core.rows (h.returned dd hd s lr pan cov hw)
       checks := ⟨h.checks.1, holder h.checks.2⟩
       baseHolder := holder h.baseHolder }
   have hb := h.batch

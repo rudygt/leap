@@ -113,6 +113,7 @@ theorem InputReady.ofTerms {fullInd : Bool} {ij : InputJournal} {d : ReachData}
       jobOf := fun s hs => (h.jobOf s hs).ofTerms hxN hxL hlw hlw'
       batch := ?_
       pool := fun s hs => StorePoolEntryOK.ofTerms hxN hxL hlw hlw' (h.pool s hs)
+      returned := fun dd hd s lr pan cov hw => StorePoolEntryOK.ofTerms hxN hxL hlw hlw' (h.returned dd hd s lr pan cov hw)
       checks := ⟨h.checks.1, HolderOK.grow h.checks.2 hxN hxL (IndexExtends.refl _) (IndexExtends.refl _) rk⟩
       baseHolder := HolderOK.grow h.baseHolder hxN hxL (IndexExtends.refl _) (IndexExtends.refl _) rk }
   have hb := h.batch
