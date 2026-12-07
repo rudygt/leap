@@ -260,4 +260,16 @@ theorem JobOf.ready {H : HistoryCut} {Q : List SubmittedRecord} {inp : parse.Inp
     · exact walk _ List.mem_cons_self hty
     · exact walk val (List.mem_cons_of_mem _ (by simp [hval])) hc
 
+/-- A queued job of `Q` is a job of every prefix of `Q` holding its record: its slot and the queue before it are the
+same there. -/
+theorem JobOf.prefix {H : HistoryCut} {Q Q₀ : List SubmittedRecord} {inp : parse.Input} {rows : U32 → Option env.Decl}
+    {s : JobSlot} (hj : JobOf H Q inp rows s) (hpre : Q₀ <+: Q) (hlt : s.idx < Q₀.length) : JobOf H Q₀ inp rows s := by
+  obtain ⟨tail, rfl⟩ := hpre
+  have htake : (Q₀ ++ tail).take s.idx = Q₀.take s.idx := List.take_append_of_le_length (Nat.le_of_lt hlt)
+  exact
+    { hj with
+      slot := by rw [← hj.slot, List.getElem?_append_left hlt]
+      dependencies := by rw [← htake]; exact hj.dependencies
+      spell := by rw [← htake]; exact hj.spell }
+
 end Layered.Session

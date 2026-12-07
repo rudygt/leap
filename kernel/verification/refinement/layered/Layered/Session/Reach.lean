@@ -273,6 +273,12 @@ structure BatchReach (H : HistoryCut) (Q : List SubmittedRecord) (inp : parse.In
   jobs : b.pb.jobs.val = mid.map (·.job)
   entry : ∃ rows₀ k₀, InputCore b.pre rows₀ k₀ ∧
     (∀ s ∈ mid, JobOf H Q b.pre rows₀ s) ∧
+    /- The queue at the dispatch, a prefix of `Q`: the batch's cut and settled catalogue at `b.pre`, where
+    `JobOf.ready` applies to the batch's jobs (`JobOf.prefix`). While a batch is in flight `H` stays and `Q` only
+    grows: `declare` appends to it, and `flush`, `checkpoint` and `commit` flush and `rollback` finishes before they
+    change `H` or `Q`, which settles the batch. -/
+    (∃ Q₀, Q₀ <+: Q ∧ (∀ s ∈ mid, s.idx < Q₀.length) ∧ CutReach H Q₀ b.pre ∧
+      PhysicalCatalogueEq b.pre (cutInstalledEntries (H.appendSubmitted Q₀))) ∧
     (∀ st ∈ b.pre.stores.val, StorePoolEntryOK b.pre rows₀ st) ∧
     (∀ st ∈ inp.stores.val, StorePoolEntryOK b.pre rows₀ st) ∧
     DispatchResults b

@@ -26,6 +26,7 @@ theorem BatchReach.ofDispatch
     {H : HistoryCut} {Q : List SubmittedRecord} {a b : parse.Input} {budget : Usize}
     {rows₀ : U32 → Option env.Decl} {k₀ : Nat} {mid : List JobSlot}
     (core : InputCore a rows₀ k₀) (jobOf : ∀ s ∈ mid, JobOf H Q a rows₀ s) (waiting : a.jobs.val = mid.map (·.job))
+    (cut : CutReach H Q a) (cat : PhysicalCatalogueEq a (cutInstalledEntries (H.appendSubmitted Q)))
     (entries : ∀ st ∈ a.stores.val, StorePoolEntryOK a rows₀ st)
     (base : HolderOK a.t a.env a.base_verdicts.1 a.base_verdicts.2) (closed : DeclsClosed a.t a.env)
     (jobFacts : ∀ j ∈ a.jobs.val, EnvOK a.t a.env j.context rows₀ ∧ KnownResolutions a.env j.context j.context.known ∧
@@ -54,7 +55,9 @@ theorem BatchReach.ofDispatch
         installed
       batch := ⟨installed, installed, rfl⟩
       jobs := by rw [sameJobs, waiting]
-      entry := ⟨rows₀, k₀, core, jobOf, entries, remaining, fun d hd s lr pan cov wait =>
+      entry := ⟨rows₀, k₀, core, jobOf, ⟨Q, List.prefix_refl Q,
+        fun s hs => (List.getElem?_eq_some_iff.mp (jobOf s hs).slot).1, cut, cat⟩, entries, remaining,
+        fun d hd s lr pan cov wait =>
         (results d hd s lr pan cov wait).2⟩
       terms := ⟨List.prefix_refl _, List.prefix_refl _, List.prefix_refl _⟩
       names := ⟨List.prefix_refl _, List.prefix_refl _⟩

@@ -149,8 +149,8 @@ theorem BatchReach.releaseStores {H : HistoryCut} {Q : List SubmittedRecord} {g 
   batch := h.batch
   jobs := h.jobs
   entry := by
-    obtain ⟨rows₀, k₀, core, jobs, pre, cur, results⟩ := h.entry
-    refine ⟨rows₀, k₀, core, jobs, pre, fun st hst => ?_, results⟩
+    obtain ⟨rows₀, k₀, core, jobs, cut, pre, cur, results⟩ := h.entry
+    refine ⟨rows₀, k₀, core, jobs, cut, pre, fun st hst => ?_, results⟩
     obtain ⟨old, hold, hrel⟩ := PoolReleased.mem rel hst
     exact (cur old hold).release hrel
   terms := h.terms

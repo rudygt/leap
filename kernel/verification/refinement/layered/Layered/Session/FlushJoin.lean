@@ -48,7 +48,7 @@ theorem InputReach.flushWorkers
       intro hb
       obtain ⟨-, installed, pending⟩ := hb.batch
       obtain rfl := Option.some.inj (installed.symm.trans hpb)
-      obtain ⟨-, -, -, -, -, -, results⟩ := hb.entry
+      obtain ⟨-, -, -, -, -, -, -, results⟩ := hb.entry
       intro r hr' q lo up
       obtain ⟨idx, job, o, j, -⟩ := results dd (pending ▸ hd) s lr pan cov wait r hr' q lo up
       exact ⟨idx, job, o, j⟩
