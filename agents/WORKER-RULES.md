@@ -16,6 +16,7 @@ Your own stream (from the orchestrator) says which of these you're driving. Spee
 - The goal is a correct and complete Lean elaborator, not passing boards; failing modules only point at what to do next. Port a component whole: read Lean's source for it, port every branch, option and error path, and compute from the same data Lean does. No special cases, no stubs for paths Lean handles, no fixes that only make one test pass.
 - Fix a class of bug by design (types, data structures, invariants), not with runtime checks or guards.
 - Design for speed and memory up front: no copied environments or extension states, no eager work Lean does lazily, no per-command work Lean skips.
+- Shared scripts and tooling (`bench/remote`, `bench/gate`, the lanes) have no owner: when one slows or blocks your work, fix it yourself.
 - Decide implementation questions yourself. Work autonomously through your stream; while a long job runs, work on the next thing.
 - Don't do evidence work: no certificates, status narratives, run reports or bookkeeping files. Docs are evergreen: what the system is and how to run it, no history and no commit hashes.
 
@@ -29,7 +30,7 @@ Your own stream (from the orchestrator) says which of these you're driving. Spee
 
 ## Landing
 
-- Land a branch you pushed from your VM (`git push origin BRANCH`) with `REMOTE_VM=<your VM> ~/code/leap/bench/remote/land submit BRANCH` when your work is ready. It merges main into it (no checkout on the host), compile-checks the merge on your VM, runs the CI gate and pushes; on a conflict, merge origin/main on your VM, push and land again. Merge, never rebase or force-push; never `git stash` (the stash list is shared across worktrees). When you start your last test before landing, run `~/code/leap/bench/remote/land warm`: it resumes the stopped CI VMs so your landing doesn't wait for them.
+- Land a branch you pushed from your VM (`git push origin BRANCH`) with `REMOTE_VM=<your VM> ~/code/leap/bench/remote/land submit BRANCH` when your work is ready. It merges main into it (no checkout on the host), compile-checks the merge on your VM, runs the CI gate and pushes; on a conflict, merge origin/main on your VM, push and land again. Merge, never rebase or force-push; never `git stash` (the stash list is shared across worktrees).
 - Test what you changed before landing on the modules it touches. Don't run full boards yourself; validation and the nightly run them centrally.
 - When a change is meant to move speed or memory, show it with a same-VM A/B of base and candidate, alternated over at least two rounds. Wall time and memory are the measures; instruction counts are diagnostics.
 - The nightly and validation bisect regressions to their commit and send them to its author: fix forward first. Revert only a change that is fundamentally wrong.
@@ -66,7 +67,7 @@ Message another worker with `t3_thread_send` to its thread below. Send with `mod
 - module artifacts and memory: thread:delegated-task:command%3Amcp%3Ab9099e6c-f58f-4296-9c82-5e65c6a4affa%3Adelegate-task%3A9fe577a1-5223-47fc-a672-f4c92cd5f98f
 - runtime safety: thread:delegated-task:command%3Amcp%3A09ada4f1-b73d-4c3c-a997-9304601cb402%3Adelegate-task%3A7771967a-fb8c-41b9-83b4-21ac2c5ffdb3
 - runtime safety, second worker: thread:delegated-task:command%3Amcp%3A72da7fc8-0ee7-4fad-8203-2f157f2074a4%3Adelegate-task%3A714d7c36-ecd5-4fd5-a9d6-129db70ad1a3
-- infra (VM pool, land, validation, nightly): thread:delegated-task:command%3Amcp%3Ab667ea6c-5a23-458e-903d-2170cc9f63cb%3Adelegate-task%3A8d8dfe71-881a-45f8-b5c5-64d5be98292b
+- infra (untangles failed CI batches): thread:delegated-task:command%3Amcp%3Ab667ea6c-5a23-458e-903d-2170cc9f63cb%3Adelegate-task%3A8d8dfe71-881a-45f8-b5c5-64d5be98292b
 
 ## Checked by land
 

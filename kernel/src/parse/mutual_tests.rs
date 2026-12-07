@@ -57,7 +57,7 @@ fn typed_and_ndjson_cliques_agree() {
     let mut typed = input();
     typed.read(terms.as_bytes(), None).unwrap();
     let names = ["loop._unsafe_rec", "getHeadInfo?._unsafe_rec"];
-    let expr = |i: &Input, n: u64| *i.exprs.get(&Index::Small(n)).unwrap();
+    let expr = |i: &Input, n: u64| i.exprs.get(&Index::Small(n)).unwrap();
     let block = |i: &Input| Declaration::MutualDefinitions {
         defs: names.iter().zip([6, 9]).map(|(name, value)| MutualDefinition {
             signature: Signature { name: i.env.name_map()[*name], params: vec![], ty: expr(i, 2) },

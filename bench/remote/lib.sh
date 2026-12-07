@@ -573,6 +573,17 @@ stop_idle() {
   done
 }
 
+# gate_warm: resume the stopped gate VMs in the background, so that the CI of a landing just submitted finds them up
+# (remote-job's submit-land); within 20 minutes of the last warm it does nothing.
+gate_warm() {
+  local id
+  [ -z "$(find "$R/gate-warm" -mmin -20 2> /dev/null)" ] || return 0
+  touch "$R/gate-warm"
+  for id in $(awk '$2 == "gate" {print $1}' "$R/pool.tsv"); do
+    [ ! -e "$R/stopped/$id" ] || (vm_resume "$id" > /dev/null 2>&1 &)
+  done
+}
+
 # worker_vms: the workers' own VMs ($VMS's VMs of an owner other than the kernel team), one per line.
 worker_vms() {
   awk -F'\t' '$2 != "kernel" {print $1}' "$VMS"

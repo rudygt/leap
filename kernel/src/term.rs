@@ -189,11 +189,12 @@ impl Terms {
             .expect("expression construction exhausted its representation or used an invalid child")
     }
     pub(crate) fn import_node(&mut self, n: Node) -> Expr {
-        let e = self
-            .scope
-            .import(n, &self.u.levels)
-            .expect("expression import exhausted its representation or used an invalid child");
-        e
+        self.import_node_with_hints(n, true)
+    }
+    pub(crate) fn import_node_with_hints(&mut self, n: Node, use_hints: bool) -> Expr {
+        self.scope
+            .import(n, &self.u.levels, use_hints)
+            .expect("expression import exhausted its representation or used an invalid child")
     }
     /// Append an imported application or binder whose children are stored,
     /// with the metadata `import_node` computes for it. Unlike leaves, such

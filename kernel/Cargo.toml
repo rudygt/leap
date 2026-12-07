@@ -11,7 +11,7 @@ diagnostic = []
 
 [lints.rust]
 unsafe_code = "forbid"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(verus)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [dependencies]
 blake3 = "1"
@@ -27,9 +27,10 @@ mimalloc = { version = "0.1", default-features = false }
 [profile.release]
 lto = "thin"
 codegen-units = 1
-# Arithmetic stays in range without runtime checks: the verified modules prove
-# it (the formal gate, verification/check_formal.py, which the CI runs on every
-# change to them), input counts are bounded where they are read (parse::uint), store indices
-# are checked where they are allocated (nbe::id), and every other subtraction
-# is guarded by a comparison.
+# Runtime overflow checks are off in release: input counts are bounded where
+# they are read (parse::uint), store indices are checked where they are
+# allocated (nbe::id), and subtractions are guarded by comparisons. Range
+# bounds for additions and multiplications in the helper modules
+# (`verified_*.rs`, etc.) are unproved until the Lean refinement covers them;
+# the Aeneas extraction models wrapping arithmetic directly as wrapping.
 overflow-checks = false

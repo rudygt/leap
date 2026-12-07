@@ -486,15 +486,16 @@ impl Storage {
     pub(crate) fn construct_artifact(&mut self, node: Node, polymorphic_leaf: bool) -> Option<u32> {
         self.node(node, polymorphic_leaf, true)
     }
-    pub(crate) fn import(&mut self, node: Node, levels: &Arena<crate::level_ast::Univ>) -> Option<u32> {
+    pub(crate) fn import(&mut self, node: Node, levels: &Arena<crate::level_ast::Univ>, use_hints: bool) -> Option<u32> {
         if !crate::verified_leaf_scope::levels_before(&node, levels.len()) {
             return None;
         }
         let leaf = crate::verified_leaf_scope::parameters(&node, levels);
-        let hints = matches!(
-            node,
-            Node::Bound(_) | Node::Sort(_) | Node::Const(..) | Node::Nat(_) | Node::Str(_)
-        );
+        let hints = use_hints
+            && matches!(
+                node,
+                Node::Bound(_) | Node::Sort(_) | Node::Const(..) | Node::Nat(_) | Node::Str(_)
+            );
         self.node(node, leaf, hints)
     }
     pub(crate) fn freeze(&mut self) -> bool {

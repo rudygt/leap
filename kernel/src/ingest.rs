@@ -213,46 +213,82 @@ fn expression(v: json::Value<'_>) -> Result<ExprRecord> {
 /// writes. It recognizes only plain JSON (no whitespace, escapes or unusual
 /// numbers); anything else goes to the general reader.
 pub(crate) struct Exact<'a> {
-    bytes: &'a [u8],
-    at: usize,
+    rest: &'a [u8],
 }
 
 impl<'a> Exact<'a> {
-    pub(crate) fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, at: 0 }
+    #[inline(always)]
+    pub(crate) fn new(rest: &'a [u8]) -> Self {
+        Self { rest }
     }
-    #[inline]
+    #[inline(always)]
+    pub(crate) fn remaining(&self) -> &'a [u8] {
+        self.rest
+    }
+    #[inline(always)]
     pub(crate) fn literal(&mut self, s: &[u8]) -> Option<()> {
-        let end = self.at + s.len();
-        (self.bytes.get(self.at..end)? == s).then(|| self.at = end)
+        self.rest = self.rest.strip_prefix(s)?;
+        Some(())
     }
     /// A natural number of at most 19 digits, without leading zeros.
     #[inline(always)]
     pub(crate) fn natural(&mut self) -> Option<u64> {
-        let rest = &self.bytes[self.at..];
-        let (n, len) = match swar_natural(rest) {
-            Some((_, 0)) => return None,
-            Some(parsed) => parsed,
-            None => bytewise_natural(rest)?,
-        };
-        if len > 1 && rest[0] == b'0' {
+        let s = self.rest;
+        if let Some(bytes) = s.get(..8) {
+            let w0 = u64::from_le_bytes(bytes.try_into().unwrap()).wrapping_sub(ZEROS);
+            let r0 = digit_run(w0);
+            if r0 == 0 {
+                return None;
+            }
+            if r0 > 1 && (w0 as u8) == 0 {
+                return None;
+            }
+            if r0 < 8 {
+                let n = digits_value(w0, r0);
+                self.rest = &s[r0..];
+                return Some(n);
+            }
+            // r0 == 8: most large export indices are 8 or 9 digits.
+            let v0 = digits_value_8(w0);
+            if let Some(&b8) = s.get(8) {
+                let d8 = b8.wrapping_sub(b'0');
+                if d8 > 9 {
+                    self.rest = &s[8..];
+                    return Some(v0);
+                }
+                if let Some(&b9) = s.get(9) {
+                    let d9 = b9.wrapping_sub(b'0');
+                    if d9 > 9 {
+                        self.rest = &s[9..];
+                        return Some(v0 * 10 + u64::from(d8));
+                    }
+                }
+            }
+        }
+        self.natural_cold()
+    }
+    #[cold]
+    #[inline(never)]
+    fn natural_cold(&mut self) -> Option<u64> {
+        let s = self.rest;
+        let (n, len) = bytewise_natural(s)?;
+        if len > 1 && s[0] == b'0' {
             return None;
         }
-        self.at += len;
+        self.rest = &s[len..];
         Some(n)
     }
     /// A string without escapes or control characters.
     pub(crate) fn plain_string(&mut self) -> Option<&'a str> {
         self.literal(b"\"")?;
-        let start = self.at;
-        let end = plain_end(self.bytes, start)?;
-        let s = std::str::from_utf8(&self.bytes[start..end]).ok()?;
-        self.at = end + 1;
+        let end = plain_end(self.rest, 0)?;
+        let s = std::str::from_utf8(&self.rest[..end]).ok()?;
+        self.rest = &self.rest[end + 1..];
         Some(s)
     }
     #[inline(always)]
     pub(crate) fn peek(&self, offset: usize) -> Option<u8> {
-        self.bytes.get(self.at + offset).copied()
+        self.rest.get(offset).copied()
     }
     #[inline]
     pub(crate) fn binder_info(&mut self) -> Option<()> {
@@ -268,10 +304,24 @@ impl<'a> Exact<'a> {
         };
         self.literal(lit)
     }
-    /// The end of the line, if the cursor is there: the length of the line.
-    pub(crate) fn line_end(&self) -> Option<usize> {
-        match self.bytes.get(self.at) {
-            None | Some(b'\n') => Some(self.at),
+    /// The end of the line, if the cursor is there: the length of the line
+    /// relative to `start_len` (the byte length at `Exact::new`).
+    #[inline(always)]
+    pub(crate) fn line_end(&self, start_len: usize) -> Option<usize> {
+        match self.rest.first() {
+            None | Some(b'\n') => Some(start_len - self.rest.len()),
+            Some(_) => None,
+        }
+    }
+    /// Advance past a trailing `\n` (`Some(true)`), or accept end-of-block (`Some(false)`).
+    #[inline(always)]
+    pub(crate) fn end_of_line(&mut self) -> Option<bool> {
+        match self.rest.first() {
+            Some(b'\n') => {
+                self.rest = &self.rest[1..];
+                Some(true)
+            }
+            None => Some(false),
             Some(_) => None,
         }
     }
@@ -310,8 +360,6 @@ fn bytewise_natural(s: &[u8]) -> Option<(u64, usize)> {
 
 const ZEROS: u64 = 0x3030_3030_3030_3030;
 
-const POWERS_OF_TEN: [u64; 8] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000];
-
 /// The number of leading decimal digits in the eight bytes `w - ZEROS`.
 /// A byte below `'0'` borrows from the bytes after it, which only matters
 /// past the first non-digit.
@@ -321,52 +369,31 @@ fn digit_run(w: u64) -> usize {
     (non_digit.trailing_zeros() / 8) as usize
 }
 
-/// The value of the first `run` (1 to 8) digits of `w - ZEROS`: shifted to
-/// the top, the digits are combined pairwise, then the pairs in two
-/// multiplications.
+/// The value of all 8 decimal digits in `w - ZEROS`.
 #[inline(always)]
-fn digits_value(w: u64, run: usize) -> u64 {
-    let v = w << (64 - 8 * run);
-    let pairs = v.wrapping_mul(10).wrapping_add(v >> 8);
+fn digits_value_8(w: u64) -> u64 {
+    let pairs = w.wrapping_mul(10).wrapping_add(w >> 8);
     let low = (pairs & 0x0000_00FF_0000_00FF).wrapping_mul(100 + (1_000_000 << 32));
     let high = ((pairs >> 16) & 0x0000_00FF_0000_00FF).wrapping_mul(1 + (10_000 << 32));
     low.wrapping_add(high) >> 32
 }
 
-/// A run of at most 15 leading digits read eight bytes at a time, if `s`
-/// has the bytes for it: its value and length.
+/// The value of the first `run` (1 to 7) digits of `w - ZEROS`: shifted to
+/// the top, the digits are combined pairwise, then the pairs in two
+/// multiplications.
 #[inline(always)]
-fn swar_natural(s: &[u8]) -> Option<(u64, usize)> {
-    let word = |i: usize| -> Option<u64> {
-        let bytes = s.get(i..i + 8)?;
-        Some(u64::from_le_bytes(bytes.try_into().ok()?).wrapping_sub(ZEROS))
-    };
-    let w0 = word(0)?;
-    let r0 = digit_run(w0);
-    if r0 < 8 {
-        return Some((if r0 == 0 { 0 } else { digits_value(w0, r0) }, r0));
-    }
-    let w1 = word(8)?;
-    let r1 = digit_run(w1);
-    match r1 {
-        0 => Some((digits_value(w0, 8), 8)),
-        8 => None,
-        _ => Some((
-            digits_value(w0, 8) * POWERS_OF_TEN[r1] + digits_value(w1, r1),
-            8 + r1,
-        )),
-    }
+fn digits_value(w: u64, run: usize) -> u64 {
+    digits_value_8(w << (64 - 8 * run))
 }
 
 const BLOCK_BYTES: usize = 4 << 20;
 
-/// Read `input` on a separate thread and pass its lines to `consume` in
-/// order, each with its number. `consume` gets the input from the start of
-/// a line to the end of its block and returns the length of the line. Stops
+/// Read `input` on a separate thread and pass each line-aligned block
+/// (stripped of its trailing newline, if any) to `consume` in order. Stops
 /// at the first error, from reading or from `consume`.
-pub(crate) fn lines(
+pub(crate) fn blocks(
     input: impl Read + Send,
-    mut consume: impl FnMut(u64, &[u8]) -> Result<usize>,
+    mut consume: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
     let (block_tx, block_rx) = mpsc::sync_channel::<Vec<u8>>(2);
     let (spent_tx, spent_rx) = mpsc::channel::<Vec<u8>>();
@@ -375,19 +402,10 @@ pub(crate) fn lines(
             .name("read".into())
             .spawn_scoped(scope, move || read_blocks(input, block_tx, spent_rx))
             .map_err(|e| e.to_string())?;
-        let mut line_no = 0;
         let result = (|| {
             for block in &block_rx {
                 let bytes = block.strip_suffix(b"\n").unwrap_or(&block);
-                let mut start = 0;
-                loop {
-                    line_no += 1;
-                    start += consume(line_no, &bytes[start..])?;
-                    if start >= bytes.len() {
-                        break;
-                    }
-                    start += 1;
-                }
+                consume(bytes)?;
                 let _ = spent_tx.send(block);
             }
             Ok(())
@@ -397,6 +415,30 @@ pub(crate) fn lines(
             .join()
             .unwrap_or_else(|_| Err("input reader panicked".into()));
         result.and(read)
+    })
+}
+
+/// Read `input` on a separate thread and pass its lines to `consume` in
+/// order, each with its number. `consume` gets the input from the start of
+/// a line to the end of its block and returns the length of the line. Stops
+/// at the first error, from reading or from `consume`.
+#[cfg(test)]
+pub(crate) fn lines(
+    input: impl Read + Send,
+    mut consume: impl FnMut(u64, &[u8]) -> Result<usize>,
+) -> Result<()> {
+    let mut line_no = 0;
+    blocks(input, |bytes| {
+        let mut start = 0;
+        loop {
+            line_no += 1;
+            start += consume(line_no, &bytes[start..])?;
+            if start >= bytes.len() {
+                break;
+            }
+            start += 1;
+        }
+        Ok(())
     })
 }
 
@@ -452,18 +494,18 @@ mod tests {
 
     #[test]
     fn naturals_read_as_decimal() {
-        for text in ["0", "7", "10", "1234567", "12345678", "123456789", "999999999999999", "1000000000000000", "18446744073709551615", "9999999999999999999"] {
+        for text in ["0", "7", "10", "1234567", "12345678", "123456789", "1234567890", "999999999999999", "1000000000000000", "18446744073709551615", "9999999999999999999"] {
             for tail in ["", "}", ",\"fn\":12345678}", "]}"] {
                 let line = format!("{text}{tail}");
                 let mut c = Exact::new(line.as_bytes());
                 let expected = text.parse::<u64>().ok().filter(|_| text.len() <= 19);
                 assert_eq!(c.natural(), expected, "{line}");
                 if expected.is_some() {
-                    assert_eq!(c.at, text.len());
+                    assert_eq!(line.len() - c.remaining().len(), text.len());
                 }
             }
         }
-        for text in ["", "01", "00", "x1", "20000000000000000000"] {
+        for text in ["", "01", "00", "01234567", "012345678", "x1", "20000000000000000000"] {
             assert_eq!(Exact::new(format!("{text}}}").as_bytes()).natural(), None, "{text}");
         }
     }

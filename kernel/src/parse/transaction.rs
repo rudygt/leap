@@ -306,9 +306,9 @@ mod tests {
         i.names.insert(Index::Small(5), 55);
         i.names.insert(Index::Small(100), 100);
         i.rollback(cp).unwrap();
-        assert_eq!(i.names.dense, vec![0]);
+        assert_eq!(i.names.dense_values(), vec![0]);
         assert_eq!(i.names.sparse.len(), 1);
-        assert_eq!(i.names.get(&Index::Small(5)), Some(&50));
+        assert_eq!(i.names.get(&Index::Small(5)), Some(50));
     }
 
     #[test]
@@ -340,10 +340,10 @@ mod tests {
         assert_eq!((i.t.checkpoint(), i.env.names().len(), i.dependencies.values()), prefix);
         assert_eq!(i.count, 0);
         assert_eq!(i.env.decls().len(), 0);
-        assert_eq!(i.names.dense, vec![0]);
-        assert_eq!(i.names.get(&Index::Small(9)), Some(&90));
-        assert_eq!(i.levels.dense, vec![0]);
-        assert!(i.exprs.dense.is_empty());
+        assert_eq!(i.names.dense_values(), vec![0]);
+        assert_eq!(i.names.get(&Index::Small(9)), Some(90));
+        assert_eq!(i.levels.dense_values(), vec![0]);
+        assert_eq!(i.exprs.len(), 0);
         assert!(i.transaction.is_none());
     }
 
@@ -365,7 +365,7 @@ mod tests {
         i.names.insert(Index::Small(2), 20);
         i.rollback(inner).unwrap();
         assert_eq!((i.t.checkpoint(), i.env.names().len(), i.dependencies.values()), prefix);
-        assert_eq!(i.names.dense, vec![0, 10]);
+        assert_eq!(i.names.dense_values(), vec![0, 10]);
         assert!(i.env.name_map().get("B").is_none());
         let c = i.env.name("C");
         i.declare(definition(c, ty, prop)).unwrap();

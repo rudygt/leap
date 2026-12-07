@@ -51,7 +51,8 @@ MEMORY = os.environ.get("REGRESS_MEMORY", "8G")
 ACCEPT, REJECT, DECLINE, NO_VERDICT = {"0"}, {"1"}, {"2"}, {"2", "timeout", "out-of-memory"}
 # con-leche's exit codes: 0 accept, 1 reject, 2 decline, 3 malformed input, 124 timeout, 134 crash.
 CONLECHE_OUTCOMES = {"0": ACCEPT, "1": REJECT, "2": NO_VERDICT, "3": REJECT, "124": NO_VERDICT, "134": NO_VERDICT}
-DEVIATION_OUTCOMES = {"accept": ACCEPT, "reject": REJECT, "decline": DECLINE}
+# "accept-or-no-verdict" is for valid proofs near the 30 s cap where con-leche hits a resource limit.
+DEVIATION_OUTCOMES = {"accept": ACCEPT, "reject": REJECT, "decline": DECLINE, "accept-or-no-verdict": ACCEPT | NO_VERDICT}
 
 
 def fixtures(paths, root):

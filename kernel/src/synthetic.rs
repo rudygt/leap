@@ -46,9 +46,16 @@ pub(crate) fn is_registered_spelling(text: &str) -> bool {
 /// declares it at its exact key: a spelling a context resolves ([`SPELLINGS`]) or a name an artifact cannot relocate
 /// ([`crate::builtins::fixed_artifact_name`]: the reserved shapes and quotients, literal support, the named reductions).
 pub(crate) fn is_protected(env: &Environment, n: Name) -> bool {
-    env.names().try_get(n as usize).is_some_and(|text| {
-        crate::builtins::fixed_artifact_name(text.as_ref()) || position(text.as_ref()).is_some()
-    })
+    env.names().try_get(n as usize).is_some_and(|text| is_tracked_display(text.as_ref()))
+}
+
+/// Whether `text` is any display string that checking, builtins, literals, quotients, or native
+/// operations ever look up in `Environment::name_map` by string spelling.
+/// Every protected name is at most 18 bytes (`"Lean.trustCompiler"`), so long names reject in O(1).
+#[inline(always)]
+pub(crate) fn is_tracked_display(text: &str) -> bool {
+    text.len() <= 18
+        && (crate::builtins::fixed_artifact_name(text) || position(text).is_some())
 }
 
 /// Whether installing declaration `n` can change how a spelling resolves: it is spelled as one. A spelling resolves
@@ -181,6 +188,8 @@ mod tests {
         assert_eq!(protected.len(), 50);
         let mut env = Environment::new();
         for &text in &protected {
+            assert!(text.len() <= 18, "tracked display length bound exceeded by {text}");
+            assert!(is_tracked_display(text), "{text}");
             let n = env.name(text);
             assert!(is_protected(&env, n), "{text}");
             let recursor = text.rsplit_once('.').filter(|(_, last)| *last == "rec" || last.strip_prefix("rec_").is_some_and(|k| k.parse::<u32>().is_ok()));

@@ -613,6 +613,25 @@ impl<K: Hash + Eq + StableHash, V> Map<K, V> {
             self.undo.as_mut().unwrap().entries.push((key, old, removed));
         }
     }
+    /// Insert `(key, value)` if `key` is absent, returning `true` when inserted.
+    /// In the unshared local non-transactional fast path this does a single hash probe.
+    #[inline]
+    pub(crate) fn insert_if_absent(&mut self, key: K, value: V) -> bool where K: Clone {
+        if self.flat.is_none() && self.undo.is_none() {
+            return match self.local.entry(key) {
+                std::collections::hash_map::Entry::Occupied(_) => false,
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(value);
+                    true
+                }
+            };
+        }
+        if self.contains_key(&key) {
+            return false;
+        }
+        self.insert(key, value);
+        true
+    }
     pub(crate) fn remove(&mut self, key: &K) -> bool
     where
         K: Clone,

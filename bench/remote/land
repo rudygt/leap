@@ -9,12 +9,12 @@
 # needs building once per main head (the full suites: all of Mathlib and Lean core, every Lean test, the elaborator's
 # unit tests) comes from the central lanes, the nightly and validation of each main head, not from a landing: validation runs the fixture suite
 # (elab/tests/checkpoints.rs) and the unit tests on each validated head. If main moves, merges again and repeats the
-# compile check (every target, the tests included) when the new commits change source or build files; the first merge
-# gets it too. Speed and memory are not landing checks: validation
+# compile check (every target, the tests included) when the new commits change source or build files, while the CI
+# runs too, so that a passing CI pushes at once; the first merge gets it too. Speed and memory are not landing checks: validation
 # measures each batch of landings, and its bisector names the commit behind a regression.
 # Main never expects shared data that no published generation has, and a landing never holds the shared data's write
 # lock (shared-write's) while it waits for a VM: what its candidate reads that main's generation does not have is made
-# first, without the lock, in ~/code/leap-scratch/land-stage/BRANCH (the complete artifact toolchain set its LeapMeta
+# beside its CI, without the lock, in ~/code/leap-scratch/land-stage/BRANCH (the complete artifact toolchain set its LeapMeta
 # reads, deps/leap/DIR by leapmeta-key.py, refreshed from main's by leap-refresh.sh; for a change of the module
 # exports' format the re-exported modules, metadata and CompPoly's snapshot, export-snapshots.sh stage, and the Lean tests'
 # exports; for a change of the snapshot's data types the shared snapshot rebuilt, snap-rebuild.sh), then put in the
@@ -39,20 +39,6 @@
 set -euo pipefail
 # A caller's temporary directory may be gone or not ours (an agent harness's, removed on its restart): /tmp then.
 [ -d "${TMPDIR:-/tmp}" ] && [ -w "${TMPDIR:-/tmp}" ] || export TMPDIR=/tmp
-# `land warm` resumes the stopped gate VMs in the background and returns at once, so that a landing submitted within
-# the next 30 minutes (stop_idle's gate window) finds them up: a worker runs it when it starts its last test before
-# landing. Within 20 minutes of another warm it does nothing.
-if [ "${1:-}" = warm ]; then
-  . "$(dirname "$(readlink -f "$0")")/lib.sh"
-  if [ -n "$(find "$R/gate-warm" -mmin -20 2> /dev/null)" ]; then echo "land warm: gate VMs warmed in the last 20 minutes"; exit 0; fi
-  touch "$R/gate-warm"
-  for id in $(awk '$2 == "gate" {print $1}' "$R/pool.tsv"); do
-    [ -e "$R/stopped/$id" ] || continue
-    echo "land warm: resuming $id"
-    (vm_resume "$id" > /dev/null 2>&1 &)
-  done
-  exit 0
-fi
 case ${1:-} in submit|status|logs|wait|cancel) exec "$(dirname "$(readlink -f "$0")")/remote-job" "${1/#submit/submit-land}" "${@:2}" ;; esac
 [ -n "${REMOTE_VM:-}" ] ||
   { echo "land runs on your own VM: REMOTE_VM=<your VM> bench/remote/land (~/code/leap-scratch/remote/vms.tsv lists it)" >&2; exit 2; }
@@ -207,8 +193,8 @@ err=$(mktemp)
 # Each run of land is a line of ~/code/leap-scratch/remote/lands.jsonl when it ends (the dashboard's landing times): its
 # start and end (Unix seconds), exit status, candidate (the branch's commit when it began), branch, VM, the commit it put on main
 # (empty unless it landed), the step it ended in (step: disk, merge, check, sets, toolchain, premerge, recheck, ci,
-# shared, push, remerge, done), each step's seconds (steps) and whether its CI passed (ci: passed, failed, or empty when
-# none ran).
+# shared: the wait for the staging beside the CI once it passed, push, remerge, done), each step's seconds (steps) and
+# whether its CI passed (ci: passed, failed, or empty when none ran).
 started=$(date +%s) landed= step=disk ci=
 # enter STEP: the run enters STEP; each step's seconds (summed over repeats) go to lands.jsonl's steps.
 step_since=$started timings=()
@@ -217,7 +203,9 @@ enter() { local now; now=$(date +%s); timings+=("$step=$((now - step_since))"); 
 # generation, which main reads, and lets go of the write lock, unless it pushed: then main reads the working copy's
 # data, which stays for the publication (its generation is prepared before the push; any regeneration publishes it too).
 regenerated= published= late= pushed=
-trap 'status=$?; rm -f "$err"; timings+=("$step=$(( $(date +%s) - step_since ))"); if [ -n "$regenerated" ] && [ -z "$published" ]; then if [ -n "$pushed" ]; then echo "land: main has the push, but its shared data generation is not published (above): publish it with (source bench/remote/lib.sh && shared_commit \"land ${head:0:12}\")" >&2; else echo "land: putting the shared data back to its published generation" >&2; (source "$remote/lib.sh" && shared_restore && shared_discard); fi; fi
+# kill_tree PID: stop process PID and its descendants (a staging's remote-runs, which stop their jobs on the VMs).
+kill_tree() { local c; for c in $(ps -o pid= --ppid "$1"); do kill_tree "$c"; done; kill "$1" 2> /dev/null || true; }
+trap 'status=$?; rm -f "$err" ${kept:+"$kept" "$kept.log"}; [ -z "${staging:-}" ] || kill_tree "$staging"; [ -z "${keeping:-}" ] || kill_tree "$keeping"; timings+=("$step=$(( $(date +%s) - step_since ))"); if [ -n "$regenerated" ] && [ -z "$published" ]; then if [ -n "$pushed" ]; then echo "land: main has the push, but its shared data generation is not published (above): publish it with (source bench/remote/lib.sh && shared_commit \"land ${head:0:12}\")" >&2; else echo "land: putting the shared data back to its published generation" >&2; (source "$remote/lib.sh" && shared_restore && shared_discard); fi; fi
   jq -nc --argjson start "$started" --argjson end "$(date +%s)" --argjson status "$status" --arg candidate "$candidate" \
     --arg branch "$branch" --arg vm "$REMOTE_VM" --arg landed "$landed" --arg step "$step" --arg ci "$ci" --arg timings "${timings[*]}" \
     "{start: \$start, end: \$end, status: \$status, candidate: \$candidate, branch: \$branch, vm: \$vm, landed: \$landed, step: \$step, ci: \$ci, steps: (\$timings | split(\" \") | map(select(length > 0) | split(\"=\")) | reduce .[] as \$t ({}; .[\$t[0]] += (\$t[1] | tonumber)))}" \
@@ -260,10 +248,6 @@ if [ "$checked" != "$first" ] && git diff --name-only "$first" "$checked" | grep
   enter toolchain
   leap_set "$head"
 fi
-enter ci
-ci=failed
-guard
-ci=passed
 # The helpers below (export-format.py, snap-schema.py, artifact-format.py, leapmeta-key.py) resolve a revision in
 # their own repository, the shared checkout land runs from: they get SHAs.
 # fingerprint REV: what of the shared data REV reads that a landing may change: the module exports' format, the
@@ -315,6 +299,48 @@ install() {
     "$remote/deps-publish.sh" "$staged" || { echo "land: copying the dependency sets into the shared data failed (above); run land again" >&2; exit 1; }
   fi
 }
+# The shared data the candidate reads where it differs from main's is staged beside its CI (stage, in the background),
+# so that it is ready when the CI passes: after a passing CI only the push's steps run (the shared data put in place
+# under the write lock, the merge of a main that moved, its compile check, the push).
+enter ci
+ci=failed
+staging= staged_for=
+if [ "$(fingerprint "$head")" != "$(fingerprint "$checked")" ]; then
+  staged_for=$(fingerprint "$head")
+  stage &
+  staging=$!
+fi
+# While the CI runs, the candidate keeps up with main (keep_up, in the background): each main that moved is merged into
+# it and, when its new commits change sources, compile-checked on the VM, so that a passing CI pushes the newest such
+# merge at once ($kept: its head and the main it merged; keep_up's log in $kept.log).
+kept=$(mktemp)
+keep_up() {
+  local before
+  while sleep 60; do
+    git fetch -q origin
+    [ "$(git rev-parse origin/main)" != "$checked" ] || continue
+    before=$checked
+    merge
+    ! git diff --name-only "$before" "$checked" | grep -qE "$sources" || check
+    printf '%s %s\n' "$head" "$checked" > "$kept"
+  done
+}
+keep_up 2> "$kept.log" &
+keeping=$!
+guard
+ci=passed
+kill_tree "$keeping"
+keeping=
+if [ -s "$kept" ]; then
+  read -r head checked < "$kept"
+  echo "land: kept up with main during the CI: ${head:0:10}, merged with main at ${checked:0:10}" >&2
+fi
+rm -f "$kept" "$kept.log"
+if [ -n "$staging" ]; then
+  enter shared
+  wait "$staging" || exit 1
+  staging=
+fi
 # The final step, one landing at a time on the host (land.lock): the merge of a main that moved since, its compile check
 # and the push, so that no other landing's push moves main under the check. A merge that changes what the shared data
 # must be puts the working copy back to the published generation, lets go of both locks and stages again.
@@ -322,11 +348,11 @@ install() {
 # same one (a landing before this check may have left main's unpublished).
 leap_missing() { [ ! -s "$s/deps/leap/$(python3 -B "$remote/leapmeta-key.py" dir "$head")/format" ]; }
 while :; do
-  enter shared
   leap_set "$head"
   want=$(fingerprint "$head")
   if [ "$want" != "$(fingerprint "$checked")" ]; then
-    stage
+    # Staged beside the CI; again only when a main merged since changed what the shared data must be.
+    [ "$staged_for" = "$want" ] || { enter shared; stage; staged_for=$want; }
     install
   fi
   exec 7>> "$s/remote/land.lock"
