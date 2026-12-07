@@ -6,6 +6,7 @@ set_option autoImplicit false
 
 open Aeneas Aeneas.Std Result Kernel Leap.Refinement.Fixpoint
 open Leap.EndStatement (arenaCell)
+open Leap.Refinement.Terms
 
 namespace Layered.Check
 
@@ -560,5 +561,58 @@ theorem flush_fields {inp out : parse.Input} {r : core.result.Result Unit (error
       exact ⟨_, _, _, _, _, _, _, _, _, rfl⟩
     · obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
       exact ⟨_, _, _, _, _, _, _, _, _, rfl⟩
+
+/-- A returned dispatch, on either verdict, keeps the maps, the cache and the name cells of the environment: it checks
+against a snapshot, and a failed dispatch retires it. -/
+theorem submit_jobs_env {a b : parse.Input} {budget : Usize}
+    {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
+    (hNWF : InMemoryArenaWF a.env.names) (hKWF : InMemoryArenaWF a.env.name_keys)
+    (arc : ∀ {α : Type} (x : storage.Base α) (o : Option (storage.Base α))
+      (back : Option (storage.Base α) → storage.Base α),
+      alloc.sync.Arc.get_mut alloc.alloc.Global x = Result.ok (o, back) →
+      (o = none ∧ back none = x) ∨ (o = some x ∧ ∀ y, back (some y) = y))
+    (run : a.submit_jobs budget = Result.ok (r, b)) : EnvKept b.env a.env := by
+  unfold parse.Input.submit_jobs at run
+  iterate 2 obtain ⟨_, -, run⟩ := bind_eq_ok run
+  simp only [lift, alloc.sync.Arc.new, alloc.sync.Arc.deref, alloc.sync.Arc.clone, bind_ok] at run
+  iterate 2 obtain ⟨_, -, run⟩ := bind_eq_ok run
+  obtain ⟨⟨⟨env1, snap⟩, eSnap⟩, hSnap, run⟩ := bind_eq_ok run
+  iterate 2 obtain ⟨_, -, run⟩ := bind_eq_ok run
+  obtain ⟨⟨owner, dispatched⟩, dispatch, run⟩ := bind_eq_ok run
+  have k1 : EnvKept eSnap a.env := by
+    obtain ⟨d, m, i, c, -, -, -, -, n, k, -⟩ := snapshot_for_checking_framing hNWF hKWF arc hSnap
+    exact ⟨d, m, i, c, n, k⟩
+  have hq : owner.env = eSnap := by
+    split at dispatch
+    · obtain ⟨⟨_, _⟩, launch, dispatch⟩ := bind_eq_ok dispatch
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective dispatch)
+      unfold parse.Input.dispatch at launch
+      dsimp only at launch
+      have fields := dispatch_loop_fields _ _ _ _ _ _ _ _ launch
+      obtain ⟨_, _, _, rfl⟩ := fields
+      rfl
+    · iterate 2 obtain ⟨_, -, dispatch⟩ := bind_eq_ok dispatch
+      obtain ⟨⟨_, _⟩, launch, dispatch⟩ := bind_eq_ok dispatch
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective dispatch)
+      unfold parse.Input.dispatch at launch
+      dsimp only at launch
+      have fields := dispatch_loop_fields _ _ _ _ _ _ _ _ launch
+      obtain ⟨_, _, _, rfl⟩ := fields
+      rfl
+  cases dispatched with
+  | Ok _ =>
+    cases (Prod.mk.inj (Result.ok_injective run)).2
+    change EnvKept owner.env a.env
+    rw [hq]
+    exact k1
+  | Err _ =>
+    obtain ⟨self2, rel, run⟩ := bind_eq_ok run
+    obtain ⟨_, -, run⟩ := bind_eq_ok run
+    cases (Prod.mk.inj (Result.ok_injective run)).2
+    unfold parse.Input.release_batch at rel
+    simp only [core.mem.drop, bind_ok] at rel
+    obtain ⟨e, he, rel⟩ := bind_eq_ok rel
+    cases Result.ok_injective rel
+    exact (EnvKept.retire he).trans (hq ▸ k1)
 
 end Layered.Check
