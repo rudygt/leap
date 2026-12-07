@@ -7,7 +7,7 @@
 set -uo pipefail
 batch=$1
 repo=$HOME/code/leap
-bdir=$HOME/code/leap-scratch/gates/batch-$batch
+bdir=$HOME/code/leap-scratch/remote/gate-queue/batches/$batch
 [ -s "$bdir/candidates" ] && [ -s "$bdir/run/verdict.json" ] || { echo "isolate: no failed run in $bdir" >&2; exit 2; }
 mapfile -t commands < <(cd "$repo/bench/gate" && python3 -B -c '
 import json, sys, verdict

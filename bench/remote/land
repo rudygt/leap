@@ -9,8 +9,8 @@
 # needs building once per main head (the full suites: all of Mathlib and Lean core, every Lean test, the elaborator's
 # unit tests) comes from the central lanes, the nightly and validation of each main head, not from a landing: validation runs the fixture suite
 # (elab/tests/checkpoints.rs) and the unit tests on each validated head. If main moves, merges again and repeats the
-# compile check (every target, the tests included) when the new commits change source or build files, while the CI
-# runs too, so that a passing CI pushes at once; the first merge gets it too. Speed and memory are not landing checks: validation
+# compile check (every target, the tests included) when the new commits change source or build files; the first merge
+# gets it too. A passing CI's push is its merge queue batch's head, a fast-forward of main. Speed and memory are not landing checks: validation
 # measures each batch of landings, and its bisector names the commit behind a regression.
 # Main never expects shared data that no published generation has, and a landing never holds the shared data's write
 # lock (shared-write's) while it waits for a VM: what its candidate reads that main's generation does not have is made
@@ -99,8 +99,7 @@ merge() {
   }
 }
 # lower_budget: the budgets of the files whose counts this landing lowered below main's, lowered in a commit of its own,
-# made just before each push under land.lock: made at an earlier merge, two landings lowering one file would conflict on
-# the table at their next merge.
+# made before the CI, which tests it: two landings lowering one file conflict on the table and ride batches of their own.
 lower_budget() {
   local table index blob
   table=$(mktemp)
@@ -141,6 +140,7 @@ guard() {
       { echo "land: the compatibility guard failed (above)" >&2; exit 1; }
     return
   fi
+  cidir=$dir
   echo "land: the CI on ${head:0:10} through the merge queue, into $dir (its progress below)" >&2
   "$HOME/code/leap/bench/gate/gate.sh" "$head" "$dir" ||
     { echo "land: the CI failed (above; its verdict in $dir/verdict.txt): run its failing items on your VM with the commands it ends with, then land again" >&2; exit 1; }
@@ -205,7 +205,7 @@ enter() { local now; now=$(date +%s); timings+=("$step=$((now - step_since))"); 
 regenerated= published= late= pushed=
 # kill_tree PID: stop process PID and its descendants (a staging's remote-runs, which stop their jobs on the VMs).
 kill_tree() { local c; for c in $(ps -o pid= --ppid "$1"); do kill_tree "$c"; done; kill "$1" 2> /dev/null || true; }
-trap 'status=$?; rm -f "$err" ${kept:+"$kept" "$kept.log"}; [ -z "${staging:-}" ] || kill_tree "$staging"; [ -z "${keeping:-}" ] || kill_tree "$keeping"; timings+=("$step=$(( $(date +%s) - step_since ))"); if [ -n "$regenerated" ] && [ -z "$published" ]; then if [ -n "$pushed" ]; then echo "land: main has the push, but its shared data generation is not published (above): publish it with (source bench/remote/lib.sh && shared_commit \"land ${head:0:12}\")" >&2; else echo "land: putting the shared data back to its published generation" >&2; (source "$remote/lib.sh" && shared_restore && shared_discard); fi; fi
+trap 'status=$?; rm -f "$err"; [ -z "${staging:-}" ] || kill_tree "$staging"; timings+=("$step=$(( $(date +%s) - step_since ))"); if [ -n "$regenerated" ] && [ -z "$published" ]; then if [ -n "$pushed" ]; then echo "land: main has the push, but its shared data generation is not published (above): publish it with (source bench/remote/lib.sh && shared_commit \"land ${head:0:12}\")" >&2; else echo "land: putting the shared data back to its published generation" >&2; (source "$remote/lib.sh" && shared_restore && shared_discard); fi; fi
   jq -nc --argjson start "$started" --argjson end "$(date +%s)" --argjson status "$status" --arg candidate "$candidate" \
     --arg branch "$branch" --arg vm "$REMOTE_VM" --arg landed "$landed" --arg step "$step" --arg ci "$ci" --arg timings "${timings[*]}" \
     "{start: \$start, end: \$end, status: \$status, candidate: \$candidate, branch: \$branch, vm: \$vm, landed: \$landed, step: \$step, ci: \$ci, steps: (\$timings | split(\" \") | map(select(length > 0) | split(\"=\")) | reduce .[] as \$t ({}; .[\$t[0]] += (\$t[1] | tonumber)))}" \
@@ -310,32 +310,17 @@ if [ "$(fingerprint "$head")" != "$(fingerprint "$checked")" ]; then
   stage &
   staging=$!
 fi
-# While the CI runs, the candidate keeps up with main (keep_up, in the background): each main that moved is merged into
-# it and, when its new commits change sources, compile-checked on the VM, so that a passing CI pushes the newest such
-# merge at once ($kept: its head and the main it merged; keep_up's log in $kept.log).
-kept=$(mktemp)
-keep_up() {
-  local before
-  while sleep 60; do
-    git fetch -q origin
-    [ "$(git rev-parse origin/main)" != "$checked" ] || continue
-    before=$checked
-    merge
-    ! git diff --name-only "$before" "$checked" | grep -qE "$sources" || check
-    printf '%s %s\n' "$head" "$checked" > "$kept"
-  done
-}
-keep_up 2> "$kept.log" &
-keeping=$!
+lower_budget
+cidir=
 guard
 ci=passed
-kill_tree "$keeping"
-keeping=
-if [ -s "$kept" ]; then
-  read -r head checked < "$kept"
-  echo "land: kept up with main during the CI: ${head:0:10}, merged with main at ${checked:0:10}" >&2
+# The merge queue's batch head (OUT/head): this candidate on main and the batches ahead of it, now landed, a
+# fast-forward of main.
+if [ -n "$cidir" ] && [ -s "$cidir/head" ]; then
+  head=$(cat "$cidir/head")
+  git fetch -q origin
+  checked=$(git rev-parse origin/main)
 fi
-rm -f "$kept" "$kept.log"
 if [ -n "$staging" ]; then
   enter shared
   wait "$staging" || exit 1
@@ -366,9 +351,10 @@ while :; do
   if [ -n "$late" ]; then
     (source "$remote/lib.sh" && shared_prepare) || { echo "land: preparing the shared data's next generation failed (above); not pushing" >&2; exit 1; }
   fi
-  lower_budget
   while ! git push -q origin "$head:main" 2> "$err"; do
     git fetch -q origin
+    # Another candidate of the batch pushed its head.
+    git merge-base --is-ancestor "$head" origin/main && break
     git merge-base --is-ancestor origin/main "$head" && { cat "$err"; echo "land: the push was rejected, not because main moved" >&2; exit 1; } >&2
     echo "land: main moved since the merge; merging it again" >&2
     before=$checked
@@ -385,7 +371,6 @@ while :; do
       again=1
       break
     fi
-    lower_budget
   done
   [ -n "$again" ] || { pushed=1; break; }
   echo "land: the merge changed what the shared data must be; staging it again" >&2

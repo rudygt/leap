@@ -2,9 +2,9 @@
 # bench/gate/gate.sh SHA OUT: the CI, the correctness gate a landing passes (land runs it on its merge), on SHA's tree:
 # its shards at once, each a remote-run on a gate VM of its own (pool role gate), into OUT/NAME with its log in
 # OUT/NAME.log; then the verdict (verdict.py: nothing in the CI's scope fails), OUT/verdict.txt, the exit status 0 when it
-# passes. It runs through the CI's merge queue (bench/gate/queue.sh, the host's main checkout's): waiting candidates are
-# merged together and run as one CI at once, beside any other batch's, and a failing batch refuses all of them, so that
-# OUT's verdict may be a batch's (verdict.txt names it).
+# passes. It runs through the merge queue (bench/gate/queue.sh, the host's main checkout's): waiting candidates are
+# merged together onto the batches ahead of them and run as one CI, so that OUT's verdict may be a batch's (verdict.txt
+# names it) and OUT/head the batch's head, which the landing pushes.
 # Each run is a line of $R/gates.jsonl (the dashboard's velocity data): when it was asked for, when it got its slot and
 # when it ended, the revision, the verdict and its number of failures, the shards' VM time and cost, how many shards
 # started cold (on a VM stopped while idle, which a resume of minutes brings back) and the causes the CI covers

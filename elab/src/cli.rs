@@ -3748,12 +3748,64 @@ const TERM_ELAB: &str = include_str!("../../bench/term-elab/TermElab.lean");
 /// dependency set SET, from its artifacts: the elaboration data of the MODULEs' import closure (of the modules after
 /// `--` if given) as Lean's `importModules` reads it from the modules SET has, in stock's metadata format. The
 /// program's exit status.
+fn meta_export_program(set: &Path) -> PathBuf {
+    let toolchain = toolchain_set();
+    use_toolchain(&toolchain);
+    let (base_set, dir) = program_set_dir(set, "term-elab", TERM_ELAB);
+    if dir.join("set/modules.txt").is_file() {
+        return dir.join("set");
+    }
+    let tc_canon = std::fs::canonicalize(&toolchain).unwrap_or_else(|_| toolchain.clone());
+    if set != tc_canon {
+        let tc_set = load_set(&tc_canon);
+        if base_set.toolchain_key() == tc_set.key() {
+            let tc_program = program_set(&tc_canon, "term-elab", "Leap.TermElab", TERM_ELAB, &[]);
+            let tc_prog_set = load_set(&tc_program);
+            let built: Vec<(String, crate::artifact::Hash)> = tc_prog_set.modules[tc_set.modules.len()..]
+                .iter()
+                .map(|m| (m.header.module.clone(), m.hash))
+                .collect();
+            if !built.is_empty() {
+                let work = dir.with_extension(format!("{}.tmp", std::process::id()));
+                let _ = std::fs::remove_dir_all(&work);
+                std::fs::create_dir_all(&work).unwrap_or_else(|e| fail(&format!("{}: {e}", work.display())));
+                crate::build::deps::DependencySet::write(
+                    &work.join("set"),
+                    &base_set,
+                    &tc_program.join("artifacts"),
+                    &built,
+                    &set.join("head.jsonl"),
+                    Some(crate::build::deps::Layers::over(&base_set)),
+                );
+                if let Some(parent) = dir.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::rename(&work, &dir).is_err() {
+                    let _ = std::fs::remove_dir_all(&work);
+                }
+                if dir.join("set/modules.txt").is_file() {
+                    return dir.join("set");
+                }
+            }
+        }
+    }
+    program_set(set, "term-elab", "Leap.TermElab", TERM_ELAB, &[])
+}
+
 pub fn meta_export(args: &[String]) -> i32 {
+    if let [flag, set] = args && flag == "--prepare" {
+        let set = std::fs::canonicalize(set).unwrap_or_else(|e| fail(&format!("{set}: {e}")));
+        let program = meta_export_program(&set);
+        let prog_set = load_set(&program);
+        let temp = TempDir::new("leap-meta-snap");
+        let cache = crate::elab::lean_meta::cache_dir();
+        let _lease = crate::build::driver::deps_snapshot(&prog_set, &temp.path().join("snap"), &cache);
+        return 0;
+    }
     let [set, out, rest @ ..] = args else { fail("expected `meta-export SET OUT MODULE... [-- MODULE...]`") };
     let set = std::fs::canonicalize(set).unwrap_or_else(|e| fail(&format!("{set}: {e}")));
     let out = std::path::absolute(out).expect("the export's directory");
-    use_toolchain(&toolchain_set());
-    let program = program_set(&set, "term-elab", "Leap.TermElab", TERM_ELAB, &[]);
+    let program = meta_export_program(&set);
     let mut run = vec![String::from("meta"), out.display().to_string()];
     run.extend(rest.iter().cloned());
     let leap = std::env::current_exe().expect("this executable");
