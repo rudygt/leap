@@ -188,6 +188,7 @@ pub(crate) struct DeclarationIdentity<'a> {
     pub row: u32,
 }
 
+/// Sentinel passed to `check_dependencies_for` to select the non-job walk (not stored in `DepGraph::owner`).
 const NON_JOB_OWNER: u32 = u32::MAX - 1;
 /// Marker in `DepGraph::owner` for an expression whose dependencies were
 /// checked by a non-job declaration (inductive/quotient) but not yet claimed
@@ -213,6 +214,9 @@ fn push_job_child(c: Expr, owner_id: u32, dep_graph: &mut DepGraph, todo: &mut V
 
 #[derive(Default)]
 struct DepGraph {
+    /// Per-expression mark: `< NO_DEPS_LEAF` is a job index (claiming job for compound nodes,
+    /// declaring job for `Node::Const`); `NO_DEPS_LEAF` is a verified leaf with no job edges;
+    /// `CHECKED_UNOWNED` is a compound node verified by a non-job; `u32::MAX` is unvisited.
     owner: Vec<u32>,
     name_to_job: Vec<u32>,
     stamp: Vec<u32>,
@@ -1623,22 +1627,28 @@ impl Input {
         self.param_todo.clear();
         self.param_marked.clear();
         self.param_todo.push(root);
+        #[inline(always)]
+        fn is_poly(
+            meta_slice: &[crate::scope_backend::Meta],
+            t_meta: &crate::verified_arena::Arena<crate::scope_backend::Meta>,
+            e: Expr,
+        ) -> bool {
+            let idx = e as usize;
+            if idx < meta_slice.len() {
+                meta_slice[idx].polymorphic
+            } else {
+                t_meta[idx].polymorphic
+            }
+        }
         let mut ok = true;
         let mut overflow = false;
         let t_nodes = &self.t.nodes;
         let t_meta = &self.t.meta;
         let nodes_slice = t_nodes.unfrozen_tail();
         let meta_slice = t_meta.unfrozen_tail();
-        let is_poly = |e: Expr| -> bool {
-            let idx = e as usize;
-            match meta_slice {
-                Some(m) => m[idx].polymorphic,
-                None => t_meta[idx].polymorphic,
-            }
-        };
         while let Some(e) = self.param_todo.pop() {
             let idx = e as usize;
-            if !is_poly(e) {
+            if !is_poly(meta_slice, t_meta, e) {
                 continue;
             }
             let prev = self.expr_param_ok.get(idx);
@@ -1647,9 +1657,10 @@ impl Input {
             }
             self.expr_param_ok.replace(idx, mask_id);
             self.param_marked.push((e, prev));
-            let node = match nodes_slice {
-                Some(n) => &n[idx],
-                None => &t_nodes[idx],
+            let node = if idx < nodes_slice.len() {
+                &nodes_slice[idx]
+            } else {
+                &t_nodes[idx]
             };
             match node {
                 Node::Sort(l) => {
@@ -1675,16 +1686,16 @@ impl Input {
                     }
                 }
                 Node::App(a, b) | Node::Pi(a, b) | Node::Lam(a, b) => {
-                    if is_poly(*a) { self.param_todo.push(*a); }
-                    if is_poly(*b) { self.param_todo.push(*b); }
+                    if is_poly(meta_slice, t_meta, *a) { self.param_todo.push(*a); }
+                    if is_poly(meta_slice, t_meta, *b) { self.param_todo.push(*b); }
                 }
                 Node::Let(a, b, c) => {
-                    if is_poly(*a) { self.param_todo.push(*a); }
-                    if is_poly(*b) { self.param_todo.push(*b); }
-                    if is_poly(*c) { self.param_todo.push(*c); }
+                    if is_poly(meta_slice, t_meta, *a) { self.param_todo.push(*a); }
+                    if is_poly(meta_slice, t_meta, *b) { self.param_todo.push(*b); }
+                    if is_poly(meta_slice, t_meta, *c) { self.param_todo.push(*c); }
                 }
                 Node::Proj(_, _, a) => {
-                    if is_poly(*a) { self.param_todo.push(*a); }
+                    if is_poly(meta_slice, t_meta, *a) { self.param_todo.push(*a); }
                 }
                 _ => {}
             }
@@ -2090,7 +2101,8 @@ impl Input {
             }
         }
         loop {
-            let slow: Option<(usize, u32, SlowDep)> = if let Some(nodes) = self.t.nodes.unfrozen_tail() {
+            let nodes = self.t.nodes.unfrozen_tail();
+            let slow: Option<(usize, u32, SlowDep)> = if !nodes.is_empty() {
                 let dep_graph = &mut self.dep_graph;
                 let mut hit = None;
                 while let Some(e) = todo.pop() {
@@ -4520,6 +4532,9 @@ mod tests {
             r#"{"in":2,"str":{"pre":1,"str":"Linear é"}}"#,
             r#"{"in":3,"num":{"i":9999999999999999999,"pre":2}}"#,
             r#"{"il":1,"param":1}"#,
+            r#"{"il":2,"succ":1}"#,
+            r#"{"il":3,"max":[1,2]}"#,
+            r#"{"il":4,"imax":[2,3]}"#,
             r#"{"ie":0,"sort":1}"#,
             r#"{"bvar":0,"ie":1}"#,
             r#"{"const":{"name":1,"us":[]},"ie":2}"#,
@@ -4529,6 +4544,11 @@ mod tests {
             r#"{"ie":6,"lam":{"binderInfo":"default","body":1,"name":2,"type":5}}"#,
             r#"{"ie":7,"lam":{"binderInfo":"strictImplicit","body":6,"name":1,"type":2}}"#,
             r#"{"app":{"arg":7,"fn":6},"ie":8}"#,
+            r#"{"ie":9,"letE":{"body":8,"name":1,"nonDep":false,"type":0,"value":7}}"#,
+            r#"{"ie":10,"letE":{"body":9,"name":2,"nonDep":true,"type":5,"value":6}}"#,
+            r#"{"ie":11,"proj":{"idx":0,"struct":10,"typeName":1}}"#,
+            r#"{"const":{"name":1,"us":[0,1,2,3,4,1,2,3]},"ie":12}"#,
+            r#"{"const":{"name":2,"us":[0,1,2,3,4,1,2,3,4]},"ie":13}"#,
         ];
         let (mut fast, mut general) = (input_with(1), input_with(1));
         let mut doc = crate::json::Document::default();
@@ -4555,7 +4575,13 @@ mod tests {
             assert_eq!(f.nodes[e], g.nodes[e]);
             assert_eq!(f.meta[e], g.meta[e]);
         }
+        let nl = g.u.levels.len();
+        assert_eq!(f.u.levels.len(), nl);
+        for l in 0..nl {
+            assert_eq!(f.u.levels[l], g.u.levels[l]);
+        }
         assert_eq!(fast.exprs.dense, general.exprs.dense);
+        assert_eq!(fast.levels.dense, general.levels.dense);
         assert_eq!(fast.names.dense, general.names.dense);
         let names = |i: &Input| {
             (0..i.env.names().len())
@@ -4564,17 +4590,21 @@ mod tests {
         };
         assert_eq!(names(&fast), names(&general));
         for other in [
-            r#"{"app":{"arg":1, "fn":3},"ie":9}"#,
-            r#"{"app":{"arg":1,"fn":3},"ie":10}"#,
-            r#"{"app":{"arg":1,"fn":3},"ie":8}"#,
-            r#"{"app":{"arg":01,"fn":3},"ie":9}"#,
-            r#"{"app":{"arg":99,"fn":3},"ie":9}"#,
+            r#"{"app":{"arg":1, "fn":3},"ie":14}"#,
+            r#"{"app":{"arg":1,"fn":3},"ie":15}"#,
+            r#"{"app":{"arg":1,"fn":3},"ie":13}"#,
+            r#"{"app":{"arg":01,"fn":3},"ie":14}"#,
+            r#"{"app":{"arg":99,"fn":3},"ie":14}"#,
             r#"{"in":4,"str":{"pre":1,"str":"a\"b"}}"#,
-            r#"{"forallE":{"binderInfo":"other","body":4,"name":3,"type":0},"ie":9}"#,
+            r#"{"forallE":{"binderInfo":"other","body":4,"name":3,"type":0},"ie":14}"#,
+            r#"{"ie":14,"letE":{"body":8,"name":1,"nonDep":maybe,"type":0,"value":7}}"#,
+            r#"{"ie":14,"proj":{"idx":0,"struct":99,"typeName":1}}"#,
+            r#"{"il":5,"succ":99}"#,
         ] {
             assert!(fast.fast_line(other.as_bytes()).is_none(), "{other}");
         }
         assert_eq!(fast.t.nodes.len(), n);
+        assert_eq!(fast.t.u.levels.len(), nl);
     }
 
     #[test]

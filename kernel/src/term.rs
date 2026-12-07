@@ -205,7 +205,8 @@ impl Terms {
             Node::Lam(a, b) | Node::Pi(a, b) => (a, b, true),
             _ => unreachable!("import_compound of a leaf"),
         };
-        let (a, b) = if let Some(tail) = self.scope.meta.unfrozen_tail() {
+        let tail = self.scope.meta.unfrozen_tail();
+        let (a, b) = if !tail.is_empty() {
             (tail[a as usize], tail[b as usize])
         } else {
             (self.scope.meta[a as usize], self.scope.meta[b as usize])

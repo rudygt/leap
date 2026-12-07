@@ -471,8 +471,8 @@ impl Storage {
     #[inline(always)]
     pub(crate) fn append(&mut self, node: Node, meta: Meta) -> u32 {
         let index = next_index(self.nodes.len()).expect("expression store exhausted");
-        self.nodes.push_inline(node);
-        self.meta.push_inline(meta);
+        self.nodes.push(node);
+        self.meta.push(meta);
         index
     }
     pub(crate) fn construct(&mut self, node: Node, levels: &Arena<crate::level_ast::Univ>) -> Option<u32> {
