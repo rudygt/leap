@@ -1,6 +1,7 @@
 import Layered.Session.Reach
 import Layered.Check.DispatchReturned
 import Layered.Session.JobReady
+import Layered.Session.ReachFlush
 
 /-! A successful dispatch from a settled input establishes the pending batch's reach. -/
 
@@ -129,5 +130,40 @@ theorem BatchReach.joined
         fun k nm hd => keyDenotes_of_decode (decodeName_mono index (hj₀.preCells cut) ((decodeName_eq_some index).mpr hd))
       cert := by rw [worldPost]; exact cert
       ready := ready }
+
+/-- The joined job a slot of a settled batch becomes: the worker's terms and snapshot, the predecessor cut's
+generation context. -/
+noncomputable def joinedOf (H : HistoryCut) (Q : List SubmittedRecord) (b : DispatchGhost) (s : JobSlot) : JoinedJob :=
+  { toJobSlot := s, t := b.post.t, ev := b.pb.env,
+    Wp := staticWorld b.post.t b.pb.env s.job.context s.job.context.known,
+    g := cutGen (v (H.appendSubmitted (Q.take s.idx))) (captureCheck b.post.t b.pb.env),
+    capture := captureCheck b.post.t b.pb.env }
+
+/-- Settling a batch in flight joins every slot of it: each was covered by a worker that returned a certificate and a
+validation (`DispatchResults`, `finish_settles`). -/
+theorem InputReady.settleJoined
+    (pool : ∀ {T F : Type} (inst : core.ops.function.FnOnce F Unit (T × Bool)) (f : F)
+      (h : parse.checkers.Handle T) (r : T), parse.checkers.run inst f = Result.ok (.Ok h) →
+      h.wait = Result.ok (.Ok r) → ∃ b, inst.call_once f () = Result.ok (r, b))
+    (arc : ArcGetMutLaw) {fullInd : Bool} {ij : InputJournal} {inp first : parse.Input} {d : ReachData}
+    {b : DispatchGhost} (hr : InputReady fullInd ij inp d) (hcore : InputCore inp d.rows d.frames.length)
+    (hb : d.batch = some b) (fin : inp.finish = Result.ok (.Ok (), first)) :
+    ∀ s ∈ d.mid, JoinedOK ij.H ij.Q (joinedOf ij.H ij.Q b s) := by
+  have bb := hr.batch
+  rw [hb] at bb
+  obtain ⟨rows₀, k₀, -, -, -, -, -, results⟩ := bb.entry
+  have mapErr : ∀ r t t', core.result.Result.map_errT0ErrorDiagnosticErrorDiagnosticsettle_batchclosure r t =
+      Result.ok (.Ok (), t') → r = .Ok () ∧ t' = t := fun _ _ _ e => flush_map_err e
+  obtain ⟨-, certs⟩ := finish_settles mapErr (P := fun _ => True)
+    (Cert := fun job => DeclDerivesCert (staticWorld b.post.t b.post.env job.context job.context.known) job.decl
+      job.value job.theorem ∧ ∃ t₀ t₁, builtins.validate t₀ b.pb.env job.context job.decl = Result.ok (.Ok (), t₁))
+    hcore.store hcore.levels hcore.inst hcore.keys.tables.flush hr.live bb.batch.2.1
+    (fun dd hd s lr pan cov wait => ⟨trivial, fun r hr' q lo up => by
+      obtain ⟨idx, job, o, j, cert, valid⟩ := results dd (bb.batch.2.2 ▸ hd) s lr pan cov wait r hr' q lo up
+      exact ⟨idx, job, o, j, cert, valid⟩⟩) fin
+  intro s hs
+  have mem : s.job ∈ b.pb.jobs.val := by rw [bb.jobs]; exact List.mem_map_of_mem hs
+  obtain ⟨cert, valid⟩ := certs s.job mem
+  exact bb.joined pool arc hs cert valid
 
 end Layered.Session
