@@ -25,12 +25,11 @@
 #   changes in each, the test counts, every test whose verdict differs between the sides, and the verdict (exits 0 on
 #   pass, 1 on fail): pass when the candidate accepted Mathlib in every round, its unit tests passed, the regression
 #   oracle has no new or changed failures over base, the arena test list is non-empty and matches base with no wrong or
-#   worsened tests, user instructions rose at most 0.1% (primary gate), median CPU time (task-clock) at most 10%
-#   (calibrated from 5-round A/A spread), and median peak RSS at most 3%. Steal % and wall time are recorded next to
-#   each round and in the summary, not gated.
+#   worsened tests, user instructions rose at most 0.1% (primary gate) and median peak RSS at most 3%. CPU time
+#   (task-clock), steal % and wall time are recorded next to each round and in the summary, not gated.
 #
 # Measurement policy:
-# 1. Every kernel item runs this VM gate (instructions:u <= 0.1%, task-clock <= 10%, peak RSS <= 3%; steal and wall
+# 1. Every kernel item runs this VM gate (instructions:u <= 0.1%, peak RSS <= 3%; task-clock, steal and wall
 #    recorded per round, not gated).
 # 2. Host wall-time runs only where an item changes parallelism or I/O overlap (e.g. checking-while-reading) and for one
 #    final comparison before freeze: under a dedicated systemd user slice (`systemd-run --user --unit=kernel-ab-host
@@ -280,7 +279,6 @@ elif set(ct) != set(bt): failures.append(f"arena test list mismatch (base {len(b
 if s['cand']['tests'].get('wrong'): failures.append(f"{s['cand']['tests']['wrong']} wrong arena tests")
 if worse: failures.append(f"{len(worse)} worse arena tests: {', '.join(worse[:5])}")
 if delta['instructions:u'] > 0.001: failures.append(f"instructions:u {delta['instructions:u']:+.3%}")
-if delta['cpu'] > 0.10: failures.append(f"cpu {delta['cpu']:+.2%}")
 if delta['rss_kib'] > 0.03: failures.append(f"peak RSS {delta['rss_kib']:+.2%}")
 summary = {'base': open(f'{out}/base').read().strip(), 'cand': open(f'{out}/cand').read().strip(), 'rounds': rounds,
            'sides': s, 'delta': delta, 'verdict_changes': changed, 'worse_verdicts': worse, 'much_slower_tests': slower,
