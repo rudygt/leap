@@ -202,17 +202,39 @@ struct DepGraph {
     in_deg: Vec<u32>,
     out_deg: Vec<u32>,
     edges: Vec<(u32, u32)>,
+    /// Global job index of `Input::jobs[0]`, advanced each time a streaming batch drains `jobs`.
+    base_job: u32,
 }
 
 impl DepGraph {
     #[inline]
     fn record_edge(&mut self, dep: u32, user: u32) {
-        if dep < user && self.stamp[dep as usize] != user {
-            self.stamp[dep as usize] = user;
-            self.edges.push((dep, user));
-            self.in_deg[user as usize] += 1;
-            self.out_deg[dep as usize] += 1;
+        if dep >= self.base_job && dep < user {
+            let d = (dep - self.base_job) as usize;
+            let u = (user - self.base_job) as usize;
+            if self.stamp[d] != user {
+                self.stamp[d] = user;
+                self.edges.push((d as u32, u as u32));
+                self.in_deg[u] += 1;
+                self.out_deg[d] += 1;
+            }
         }
+    }
+    /// Take the current batch's local edge/degree tables while keeping `owner` and `name_to_job`
+    /// for later streaming batches, advancing `base_job` by `count`.
+    fn take_batch(&mut self, count: usize) -> Self {
+        let batch = Self {
+            owner: Vec::new(),
+            name_to_job: Vec::new(),
+            stamp: Vec::new(),
+            in_deg: std::mem::take(&mut self.in_deg),
+            out_deg: std::mem::take(&mut self.out_deg),
+            edges: std::mem::take(&mut self.edges),
+            base_job: 0,
+        };
+        self.stamp.clear();
+        self.base_job = self.base_job.checked_add(count as u32).expect("too many streaming jobs");
+        batch
     }
 }
 
@@ -542,7 +564,9 @@ impl Input {
         self.param_todo = Vec::new();
         self.param_marked = Vec::new();
         self.dep_todo = Vec::new();
-        self.dep_graph = DepGraph::default();
+        self.dep_graph.owner = Vec::new();
+        self.dep_graph.name_to_job = Vec::new();
+        self.dep_graph.stamp = Vec::new();
         self.env.drop_intern_for_checking();
     }
     /// Release ingest-only term interning hints and empty tail capacity after all streaming
@@ -585,9 +609,10 @@ impl Input {
             }
         }
     }
-    /// Settle a finished (or tail-capped) streaming batch and dispatch the next fixed-size prefix
-    /// from `self.jobs`. Called exclusively from the top of `read_loop`'s line callback, strictly
-    /// between whole records and never inside an open mutual clique or record rewind.
+    /// Settle a finished (or tail-capped) streaming batch and dispatch all queued jobs in
+    /// `self.jobs` using their incrementally recorded `DepGraph`. Called exclusively from the top
+    /// of `read_loop`'s line callback, strictly between whole records and never inside an open
+    /// mutual clique or record rewind.
     fn poll_stream(
         &mut self,
         in_flight: &mut Option<InFlightBatch>,
@@ -609,9 +634,14 @@ impl Input {
             }
         }
         if self.jobs.len() >= stream_batch {
-            let prefix: Vec<Job> = self.jobs.drain(..stream_batch).collect();
+            let jobs = std::mem::take(&mut self.jobs);
+            let graph = if self.recording_deps {
+                self.dep_graph.take_batch(jobs.len())
+            } else {
+                DepGraph::default()
+            };
             let workers = self.threads.get().saturating_sub(1).max(1);
-            let active = self.dispatch_batch(prefix, DepGraph::default(), stream_store_bytes, workers, true)?;
+            let active = self.dispatch_batch(jobs, graph, stream_store_bytes, workers, true)?;
             *in_flight = Some(active);
         }
         Ok(())
@@ -638,7 +668,7 @@ impl Input {
             && self.env.decls().is_local_only();
         let mut lines = 0;
         let mut doc = crate::json::Document::default();
-        self.recording_deps = !streaming && self.transaction.is_none() && self.jobs.is_empty() && self.dependencies.is_empty();
+        self.recording_deps = self.transaction.is_none() && self.jobs.is_empty() && self.dependencies.is_empty();
         let mut last_jobs = self.jobs.len();
         let mut batch_err: Option<crate::error::Error> = None;
         let read_result = crate::ingest::lines(input, |line_no, rest| {
@@ -671,6 +701,7 @@ impl Input {
         });
         self.recording_deps = false;
         if let Some(err) = batch_err {
+            self.dep_graph = DepGraph::default();
             return Err(err);
         }
         if let Err(late_err) = read_result {
@@ -1235,11 +1266,12 @@ impl Input {
                 self.check_uninterpreted_expr(value, &d.params, scope, rejects_unsafe).map_err(|error| self.declaration_scope_error(error, d.name, value))?;
             }
         } else if self.recording_deps {
+            let local_idx = self.jobs.len();
             let job_idx = self.next_job_index();
-            if self.dep_graph.in_deg.len() <= job_idx as usize {
-                self.dep_graph.in_deg.resize(job_idx as usize + 1, 0);
-                self.dep_graph.out_deg.resize(job_idx as usize + 1, 0);
-                self.dep_graph.stamp.resize(job_idx as usize + 1, u32::MAX);
+            if self.dep_graph.in_deg.len() <= local_idx {
+                self.dep_graph.in_deg.resize(local_idx + 1, 0);
+                self.dep_graph.out_deg.resize(local_idx + 1, 0);
+                self.dep_graph.stamp.resize(local_idx + 1, u32::MAX);
             }
             self.check_dependencies_for(d.ty, job_idx)?;
             self.check_universe_scope(d.ty, &d.params, d.name)?;
@@ -1620,10 +1652,11 @@ impl Input {
         self.dep_todo = todo;
         result
     }
-    /// The index the next queued job takes, below the owner markers `CHECKED_UNOWNED` and `NON_JOB_OWNER`.
+    /// The global index the next queued job takes, below the owner markers `CHECKED_UNOWNED` and `NON_JOB_OWNER`.
     fn next_job_index(&self) -> u32 {
-        assert!(self.jobs.len() < CHECKED_UNOWNED as usize, "too many queued jobs");
-        self.jobs.len() as u32
+        let idx = self.dep_graph.base_job as usize + self.jobs.len();
+        assert!(idx < CHECKED_UNOWNED as usize, "too many queued jobs");
+        idx as u32
     }
     /// Check dependencies while recording job ownership and dependency edges
     /// in a single pass during whole-stream import.
@@ -1937,7 +1970,8 @@ impl Input {
         let mut coverage_ok = true;
         let mut earliest: Option<(usize, crate::error::Error)> = None;
         let mut panic: Option<(usize, crate::error::Error)> = None;
-        while let Some(Dispatched { handle, lease }) = active.dispatched.pop() {
+        while !active.dispatched.is_empty() {
+            let Dispatched { handle, lease } = active.dispatched.remove(0);
             let received = handle.wait().ok();
             // The worker's value or disconnect came: its fork is gone.
             self.t.retire(lease);
@@ -2329,9 +2363,9 @@ pub(crate) const STACK_BYTES: usize = 1 << 30;
 const STORE_BYTES: usize = 216 << 20;
 /// Smaller per-worker store budget while streaming concurrently with ingest (before
 /// ingest tables are released at EOF), keeping mid-stream RSS within the EOF peak.
-const STREAM_STORE_BYTES: usize = 48 << 20;
-/// Fixed prefix of queued declarations drained per streaming batch during `read_inner`.
-const STREAM_BATCH: usize = 24_576;
+const STREAM_STORE_BYTES: usize = 160 << 20;
+/// Minimum queued declarations before dispatching a streaming batch during `read_inner`.
+const STREAM_BATCH: usize = 65_536;
 /// Hard cap on un-frozen expression tail nodes while a streaming batch is in flight.
 const MAX_TAIL_NODES: usize = 12_000_000;
 /// Minimum batch size to reorder by dependencies.
