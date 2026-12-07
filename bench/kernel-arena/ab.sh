@@ -23,8 +23,9 @@
 # - OUT/summary.json and OUT/summary.txt (plus OUT/lscpu.txt and OUT/binaries.sha256): per side the median instructions,
 #   median CPU time (task-clock), median and minimum wall time, median/max steal %, and median peak RSS, the candidate's
 #   changes in each, the test counts, every test whose verdict differs between the sides, and the verdict (exits 0 on
-#   pass, 1 on fail): pass when the candidate accepted Mathlib in every round, its unit tests passed, the regression
-#   oracle has no new or changed failures over base, the arena test list is non-empty and matches base with no wrong or
+#   pass, 1 on fail): pass when the candidate accepted Mathlib in every round, its unit tests passed, both regression
+#   oracle runs completed with no new or changed failures over base and no expected-pass/reject cases timing out or
+#   OOMing on both sides, the arena test list is non-empty and matches base with no wrong or
 #   worsened tests, user instructions rose at most 0.1% (primary gate), every arena test recorded a positive
 #   instructions:u count and no arena test with >= 50M base user instructions rose more than 2% (flagged tests are
 #   rerun over 3 alternating rounds comparing medians before failing), and median peak RSS at most 3%. CPU time
@@ -346,12 +347,22 @@ new_or_changed_reg = sorted(
     for k, v in cand_reg_fails.items()
     if base_reg_fails.get(k) != v
 )
+both_no_verdict_reg = sorted(
+    f'{k} ({v})'
+    for k, v in cand_reg_fails.items()
+    if base_reg_fails.get(k) == v and (v.endswith(', got timeout') or v.endswith(', got out-of-memory'))
+)
 failures = []
 if not s['base']['accepted']: failures.append('the base did not accept Mathlib in every round')
 if not s['cand']['accepted']: failures.append('the candidate did not accept Mathlib in every round')
 if 'FAILED' in test_txt or 'panicked' in test_txt or 'error' in test_txt or 'test result' not in test_txt: failures.append('unit tests')
-if not cand_reg_ok or new_or_changed_reg:
-    failures.append('regression oracle' + (f" ({len(new_or_changed_reg)} regressed: {', '.join(new_or_changed_reg[:5])})" if new_or_changed_reg else ' (did not complete)'))
+if not base_reg_ok or not cand_reg_ok or new_or_changed_reg or both_no_verdict_reg:
+    reg_parts = []
+    if not base_reg_ok: reg_parts.append('base did not complete')
+    if not cand_reg_ok: reg_parts.append('cand did not complete')
+    if new_or_changed_reg: reg_parts.append(f"{len(new_or_changed_reg)} regressed: {', '.join(new_or_changed_reg[:5])}")
+    if both_no_verdict_reg: reg_parts.append(f"{len(both_no_verdict_reg)} timed out/OOM on both sides: {', '.join(both_no_verdict_reg[:5])}")
+    failures.append(f"regression oracle ({'; '.join(reg_parts)})")
 if not ct: failures.append('no arena tests ran')
 elif set(ct) != set(bt): failures.append(f"arena test list mismatch (base {len(bt)}, cand {len(ct)})")
 if s['cand']['tests'].get('wrong'): failures.append(f"{s['cand']['tests']['wrong']} wrong arena tests")
@@ -363,7 +374,8 @@ if delta['rss_kib'] > 0.03: failures.append(f"peak RSS {delta['rss_kib']:+.2%}")
 summary = {'base': open(f'{out}/base').read().strip(), 'cand': open(f'{out}/cand').read().strip(), 'rounds': rounds,
            'sides': s, 'delta': delta, 'verdict_changes': changed, 'worse_verdicts': worse, 'much_slower_tests': slower,
            'missing_instructions_tests': missing_insns, 'more_instructions_tests': more_insns,
-           'regress': {'base_fails': base_reg_fails, 'cand_fails': cand_reg_fails, 'regressed': new_or_changed_reg},
+           'regress': {'base_fails': base_reg_fails, 'cand_fails': cand_reg_fails, 'regressed': new_or_changed_reg,
+                       'both_no_verdict': both_no_verdict_reg},
            'verdict': 'pass' if not failures else 'fail', 'failures': failures}
 json.dump(summary, open(f'{out}/summary.json', 'w'), indent=1)
 lines = [f"base {summary['base'][:10]}  cand {summary['cand'][:10]}  {rounds} rounds, arena Mathlib, 4 threads"]
@@ -375,6 +387,8 @@ for side in ('base', 'cand'):
 lines.append('delta: ' + '  '.join(f'{k} {v:+.2%}' for k, v in delta.items()))
 if new_or_changed_reg:
     lines.append(f"regress regressed: {', '.join(new_or_changed_reg)}")
+if both_no_verdict_reg:
+    lines.append(f"regress both timeout/oom: {', '.join(both_no_verdict_reg)}")
 lines += [f'verdict change: {c}' for c in changed] + [f'much slower: {c}' for c in slower] + [f'more instructions: {c}' for c in more_insns]
 lines.append(f"verdict: {summary['verdict']}" + (f" ({'; '.join(failures)})" if failures else ''))
 open(f'{out}/summary.txt', 'w').write('\n'.join(lines) + '\n')
