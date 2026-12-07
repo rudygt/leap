@@ -1,11 +1,12 @@
 import Layered.Session.Flush
 import Layered.Check.FinishQueue
+import Layered.Session.ReachFlush
 
 /-! What a returned flush keeps on either verdict: the core, and the maps, cache and name cells of the environment. -/
 
 set_option autoImplicit false
 
-open Aeneas Aeneas.Std Result Kernel Leap.Refinement.Fixpoint
+open Aeneas Aeneas.Std Result Kernel Leap.EndStatement Leap.Refinement.Fixpoint
 open Layered.Check
 open Leap.Refinement.Terms
 
@@ -144,5 +145,43 @@ theorem InputCore.flushGrow (hArc : ArcGetMutLaw)
     (fun ⟨ready, grown⟩ _ => ⟨ready.congr rfl rfl rfl rfl rfl, grown⟩)
     ⟨hc, fun _ _ h => h, fun _ _ h => h, fun _ _ h => h⟩ h
   exact grown.2
+
+/-- A flush that returns an error leaves its input poisoned with its journal entry's cut and queue: no batch is in
+flight, or the input was poisoned before and is returned unchanged. -/
+theorem InputReach.flushErr (arc : ArcGetMutLaw) {fullInd : Bool} {p : RustPrefix} {ij : InputJournal}
+    {inp out : parse.Input} {d : ReachData} {e : error_ast.Error error.Diagnostic} (h : InputReach fullInd p ij inp d)
+    (run : inp.flush = Result.ok (.Err e, out)) :
+    InputReach fullInd p { ij with failed := out.transaction_failed, arenas := captureArenas out } out
+      ⟨d.rows, d.frames, [], [], [], none⟩ := by
+  have hOk := fun (x : Unit) t => Leap.Host.mapErrDiag_ok x t
+  have hErr := fun e t => Leap.Host.mapErrDiag_err (T := Unit) e t
+  have core' : InputCore out d.rows d.frames.length := InputCore.flush arc hOk hErr h.core run
+  have kept := InputCore.flushEnv arc hOk hErr h.core run
+  have grown := InputCore.flushGrow arc hOk hErr h.core run
+  have poisoned := flush_err_poisoned run
+  have queue := flush_queue run
+  obtain ⟨_, _, _, _, _, _, _, _, _, rfl⟩ := flush_fields run
+  have valsNm := arenaVals_of_cells h.core.keys.tables.1 core'.keys.tables.1 kept.2.2.2.2.1
+  have valsK := arenaVals_of_cells h.core.keys.tables.2.1 core'.keys.tables.2.1 kept.2.2.2.2.2
+  have pre : TermsPrefix inp.t _ :=
+    ⟨arenaVals_prefix_of_extends h.core.store.terms.nodesWF core'.store.terms.nodesWF grown.1,
+      arenaVals_prefix_of_extends h.core.store.terms.metasWF core'.store.terms.metasWF grown.2.1,
+      arenaVals_prefix_of_extends h.core.levels.mem core'.levels.mem grown.2.2⟩
+  exact
+    { core := core'
+      finish := by
+        rcases queue with same | q
+        · rw [same]
+          exact h.finish
+        · exact .inl q
+      frames := h.frames
+      frame := h.frame
+      transaction := h.transaction
+      parents := h.parents
+      journaled := envJournaled_of_vals h.journaled kept.1 kept.2.1 kept.2.2.1 valsNm valsK
+      chain := chain_grow h.chain pre
+      depUndo := fun s hs => h.depUndo s hs
+      ready := fun hok => by rw [poisoned] at hok; cases hok
+      failed := fun _ => ⟨rfl, rfl, rfl, rfl⟩ }
 
 end Layered.Session
