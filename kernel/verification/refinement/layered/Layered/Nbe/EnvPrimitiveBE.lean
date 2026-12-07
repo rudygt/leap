@@ -1063,6 +1063,7 @@ theorem extend_spec {e e' : nbe.Engine} {parent r : nbe.EnvId} {value : nbe.V}
               simpa only [i6, cast_u32_usize_val] using inc
             obtain ⟨i8, hi8, h⟩ := bind_eq_ok h
             rw [dense_frame_val] at hi8; cases Result.ok_injective hi8
+            simp only [dense_frame_val, lift, bind_ok] at h
             split at h
             · rename_i hfits
               have hfitsNat : e.s.frame_values.val.length + (p1.len.val + 1) < DENSE_FRAME_MASK.val := by

@@ -135,9 +135,11 @@ theorem ViewsIdle.rollback {inp : parse.Input} {k : Nat} {t : term.Terms} {ev : 
   unfold parse.views.ModuleViews.clear_view at hcv
   simp only [hlocal, hminted, bind_ok, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hcv
   obtain ⟨md, hmd, hcv⟩ := bind_eq_ok hcv
+  obtain ⟨_, mintedAt, hcv⟩ := bind_eq_ok hcv
   cases Result.ok_injective hcv
   simp only [hm, core.option.Option.is_some, Option.isSome_none, Bool.false_eq_true, ↓reduceIte] at hb
   cases Result.ok_injective hb
+  obtain ⟨mintedEmpty, -⟩ := mapEmpty_default mintedAt
   obtain ⟨hmdE, -⟩ := mapEmpty_default hmd
   have hou := h.ownerUndo
   cases hu : inp.views.owners.undo with
@@ -148,7 +150,7 @@ theorem ViewsIdle.rollback {inp : parse.Input} {k : Nat} {t : term.Terms} {ev : 
     rw [hu] at hou
     obtain ⟨-, he, hc⟩ := hou
     obtain ⟨hob, hol, holen, hundo⟩ := owner_rollback_idle hu he hc hom
-    exact ⟨h.root, rfl, ⟨hmdE.len, hmdE.get⟩, ⟨hmdE.len, hmdE.get⟩, h.copies.rollback hm3, h.copyOf.rollback hm4,
+    exact ⟨h.root, rfl, ⟨hmdE.len, hmdE.get⟩, ⟨mintedEmpty.len, mintedEmpty.get⟩, h.copies.rollback hm3, h.copyOf.rollback hm4,
       by rw [hob]; exact h.ownerBase, by rw [hol]; exact h.ownerEntries, holen,
       owner_idle_len (by rw [hob]; exact h.ownerBase) (by rw [hol]; exact h.ownerEntries),
       owner_idle_get (by rw [hob]; exact h.ownerBase) (by rw [hol]; exact h.ownerEntries), hpd, hundo⟩

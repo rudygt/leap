@@ -276,41 +276,57 @@ theorem store_default_spec {s : nbe.Store}
     StorePostInit s ∧
     s.signatures.contents.entries = [] ∧ s.native.contents.entries = [] ∧ s.generation = none := by
   unfold nbe.Store.Insts.CoreDefaultDefault.default at h
-  obtain ⟨u, _, h⟩ := bind_eq_ok h
-  obtain ⟨hm, hhm, h⟩ := bind_eq_ok h
-  obtain ⟨t, ht, h⟩ := bind_eq_ok h
-  obtain ⟨v, hv, h⟩ := bind_eq_ok h
-  obtain ⟨v1, hv1, h⟩ := bind_eq_ok h
-  obtain ⟨v2, hv2, h⟩ := bind_eq_ok h
-  obtain ⟨v3, hv3, h⟩ := bind_eq_ok h
-  obtain ⟨ei, hei, h⟩ := bind_eq_ok h
-  obtain ⟨hm1, hhm1, h⟩ := bind_eq_ok h
-  obtain ⟨hm2, hhm2, h⟩ := bind_eq_ok h
-  obtain ⟨t1, ht1, h⟩ := bind_eq_ok h
-  obtain ⟨t2, ht2, h⟩ := bind_eq_ok h
-  obtain ⟨v4, hv4, h⟩ := bind_eq_ok h
-  obtain ⟨t3, ht3, h⟩ := bind_eq_ok h
-  obtain ⟨hm3, hhm3, h⟩ := bind_eq_ok h
-  obtain ⟨v5, hv5, h⟩ := bind_eq_ok h
-  obtain ⟨hm4, hhm4, h⟩ := bind_eq_ok h
-  obtain ⟨v6, hv6, h⟩ := bind_eq_ok h
-  obtain ⟨v7, hv7, h⟩ := bind_eq_ok h
-  obtain ⟨ni, hni, h⟩ := bind_eq_ok h
-  obtain ⟨t4, ht4, h⟩ := bind_eq_ok h
-  obtain ⟨l, hl, h⟩ := bind_eq_ok h
-  obtain ⟨hm5, hhm5, h⟩ := bind_eq_ok h
-  obtain ⟨hm6, hhm6, h⟩ := bind_eq_ok h
-  obtain ⟨t5, ht5, h⟩ := bind_eq_ok h
-  obtain ⟨hm7, hhm7, h⟩ := bind_eq_ok h
-  obtain ⟨hm8, hhm8, h⟩ := bind_eq_ok h
-  obtain ⟨t6, ht6, h⟩ := bind_eq_ok h
-  obtain ⟨hm9, hhm9, h⟩ := bind_eq_ok h
-  obtain ⟨hm11, hhm11, h⟩ := bind_eq_ok h
-  obtain ⟨v8, hv8, h⟩ := bind_eq_ok h
-  obtain ⟨a, ha, h⟩ := bind_eq_ok h
-  obtain ⟨hm12, hhm12, h⟩ := bind_eq_ok h
-  obtain ⟨hm13, hhm13, h⟩ := bind_eq_ok h
-  obtain ⟨hm14, hhm14, h⟩ := bind_eq_ok h
+  obtain ⟨_, _, h⟩ := bind_eq_ok h
+  obtain ⟨_, hLevelEqs, h⟩ := bind_eq_ok h
+  obtain ⟨_, hImported, h⟩ := bind_eq_ok h
+  obtain ⟨_, hVals, h⟩ := bind_eq_ok h
+  obtain ⟨_, hSpines, h⟩ := bind_eq_ok h
+  obtain ⟨_, hSpineArgs, h⟩ := bind_eq_ok h
+  obtain ⟨_, hEnvs, h⟩ := bind_eq_ok h
+  obtain ⟨_, hFrameValues, h⟩ := bind_eq_ok h
+  obtain ⟨_, hFrameIds, h⟩ := bind_eq_ok h
+  obtain ⟨_, hExactVars, h⟩ := bind_eq_ok h
+  obtain ⟨_, hSparseEnvs, h⟩ := bind_eq_ok h
+  obtain ⟨_, hSparseKeys, h⟩ := bind_eq_ok h
+  obtain ⟨_, hCompleteEnvs, h⟩ := bind_eq_ok h
+  obtain ⟨_, hLists, h⟩ := bind_eq_ok h
+  obtain ⟨_, hList1, h⟩ := bind_eq_ok h
+  obtain ⟨_, hList2, h⟩ := bind_eq_ok h
+  obtain ⟨_, hListIds, h⟩ := bind_eq_ok h
+  obtain ⟨_, hNats, h⟩ := bind_eq_ok h
+  obtain ⟨_, hNatIds, h⟩ := bind_eq_ok h
+  obtain ⟨_, hSubsts, h⟩ := bind_eq_ok h
+  obtain ⟨_, hLocals, h⟩ := bind_eq_ok h
+  obtain ⟨_, hNeus, h⟩ := bind_eq_ok h
+  obtain ⟨_, hHeads, h⟩ := bind_eq_ok h
+  obtain ⟨_, hVars, h⟩ := bind_eq_ok h
+  obtain ⟨_, hInsts, h⟩ := bind_eq_ok h
+  obtain ⟨_, hSorts, h⟩ := bind_eq_ok h
+  obtain ⟨_, hExtended, h⟩ := bind_eq_ok h
+  obtain ⟨_, hSubstIds, h⟩ := bind_eq_ok h
+  obtain ⟨_, hLocalIds, h⟩ := bind_eq_ok h
+  obtain ⟨_, hLiterals, h⟩ := bind_eq_ok h
+  obtain ⟨_, hSubstLevels, h⟩ := bind_eq_ok h
+  obtain ⟨_, hSubstLists, h⟩ := bind_eq_ok h
+  obtain ⟨_, hEval, h⟩ := bind_eq_ok h
+  obtain ⟨_, hConsts, h⟩ := bind_eq_ok h
+  obtain ⟨_, hConstInfer, h⟩ := bind_eq_ok h
+  obtain ⟨_, hConstLists, h⟩ := bind_eq_ok h
+  obtain ⟨_, hConstSubstLists, h⟩ := bind_eq_ok h
+  obtain ⟨_, hConstTypes, h⟩ := bind_eq_ok h
+  obtain ⟨_, hUnfolded, h⟩ := bind_eq_ok h
+  obtain ⟨_, hRules, h⟩ := bind_eq_ok h
+  obtain ⟨_, hInfer, h⟩ := bind_eq_ok h
+  obtain ⟨_, hTypes, h⟩ := bind_eq_ok h
+  obtain ⟨_, hChecked, h⟩ := bind_eq_ok h
+  obtain ⟨_, hProps, h⟩ := bind_eq_ok h
+  obtain ⟨_, hClosed, h⟩ := bind_eq_ok h
+  obtain ⟨_, hEqual, h⟩ := bind_eq_ok h
+  obtain ⟨_, hUnequal, h⟩ := bind_eq_ok h
+  obtain ⟨_, hIncongruent, h⟩ := bind_eq_ok h
+  obtain ⟨_, hScopes, h⟩ := bind_eq_ok h
+  obtain ⟨_, hNative, h⟩ := bind_eq_ok h
+  obtain ⟨_, hSignatures, h⟩ := bind_eq_ok h
   have hdefVec : ∀ {α : Type} {x : alloc.vec.Vec α},
       alloc.vec.Vec.Insts.CoreDefaultDefault.default α = ok x → x.val = [] := by
     intro α x hx
@@ -326,36 +342,39 @@ theorem store_default_spec {s : nbe.Store}
     obtain ⟨_, _, hx⟩ := bind_eq_ok hx
     cases Result.ok_injective hx
     rfl
-  obtain ⟨heiR, heiE⟩ := env_index_default_empty hei
-  obtain ⟨hniR, hniE⟩ := neu_index_default_empty hni
-  obtain ⟨hlR, hlE⟩ := lossy_default_empty _ _ hl
-  obtain ⟨⟨ha0R, ha0E⟩, ⟨ha1R, ha1E⟩⟩ := array2_default_tables ha
+  obtain ⟨hFrameIdsReady, hFrameIdsEmpty⟩ := env_index_default_empty hFrameIds
+  obtain ⟨hExtendedReady, hExtendedEmpty⟩ := env_index_default_empty hExtended
+  obtain ⟨hNeusReady, hNeusEmpty⟩ := neu_index_default_empty hNeus
+  obtain ⟨hInstsReady, hInstsEmpty⟩ := lossy_default_empty _ _ hInsts
+  obtain ⟨⟨hEqual0Ready, hEqual0Empty⟩, ⟨hEqual1Ready, hEqual1Empty⟩⟩ := array2_default_tables hEqual
+  obtain ⟨⟨hUnequal0Ready, hUnequal0Empty⟩, ⟨hUnequal1Ready, hUnequal1Empty⟩⟩ := array2_default_tables hUnequal
+  obtain ⟨⟨hIncongruent0Ready, hIncongruent0Empty⟩, ⟨hIncongruent1Ready, hIncongruent1Empty⟩⟩ := array2_default_tables hIncongruent
   have hinit := store_init_spec
-    ⟨TableClearable.default ht, heiR, TableClearable.default ht1, TableClearable.default ht2,
-     TableClearable.default ht3, TableClearable.default ht3, hniR,
-     TableClearable.default ht4, TableClearable.default ht4, hlR,
-     TableClearable.default ht4, heiR, TableClearable.default ht,
-     TableClearable.default ht, TableClearable.default ht3,
-     TableClearable.default ht4, TableClearable.default ht4,
-     TableClearable.default ht5, TableClearable.default ht3,
-     TableClearable.default ht3, TableClearable.default ht6,
-     TableClearable.default ht4, ha0R, ha1R, ha0R, ha1R, ha0R, ha1R,
-     by simp [hdefVec hv], by simp [hdefVec hv3], by simp [hdefVec hv4],
-     by simp [hdefVec hv6], fun h => (h (hdefVec hv1)).elim⟩
-    ⟨hdefHm hhm, table_default_empty ht, heiE, hdefHm hhm1, hdefHm hhm2,
-     table_default_empty ht1, table_default_empty ht2, rfl,
-     table_default_empty ht3, table_default_empty ht3, hdefHm hhm4, hniE,
-     table_default_empty ht4, table_default_empty ht4, hlE,
-     table_default_empty ht4, rfl, heiE, table_default_empty ht, hdefHm hhm5, rfl,
-     hdefHm hhm6, table_default_empty ht, table_default_empty ht3,
-     table_default_empty ht4, table_default_empty ht4, table_default_empty ht5,
-     table_default_empty ht3, table_default_empty ht3, hdefHm hhm7, hdefHm hhm7,
-     hdefHm hhm8, table_default_empty ht6, hdefHm hhm9, table_default_empty ht4,
-     hdefHm hhm11, hdefVec hv8, ha0E, ha1E, ha0E, ha1E, ha0E, ha1E,
-     hdefHm hhm12, rfl⟩
-    (hdefVec hv) (hdefVec hv1) (hdefVec hv2) (hdefVec hv3) (hdefVec hv2)
-    (hdefVec hv4) (hdefVec hv5) (hdefVec hv6) (hdefVec hv7) (hdefHm hhm3) h
-  exact ⟨hinit.1, hinit.2.1 ▸ hdefHm hhm14, hinit.2.2.1 ▸ hdefHm hhm13, hinit.2.2.2⟩
+    ⟨TableClearable.default hImported, hFrameIdsReady, TableClearable.default hSparseKeys,
+     TableClearable.default hCompleteEnvs, TableClearable.default hList1, TableClearable.default hList2, hNeusReady,
+     TableClearable.default hHeads, TableClearable.default hVars, hInstsReady,
+     TableClearable.default hSorts, hExtendedReady, TableClearable.default hSubstIds,
+     TableClearable.default hSubstLevels, TableClearable.default hSubstLists, TableClearable.default hEval,
+     TableClearable.default hConsts, TableClearable.default hConstInfer,
+     TableClearable.default hConstLists, TableClearable.default hConstSubstLists,
+     TableClearable.default hInfer, TableClearable.default hChecked, hEqual0Ready, hEqual1Ready,
+     hUnequal0Ready, hUnequal1Ready, hIncongruent0Ready, hIncongruent1Ready, by simp [hdefVec hVals],
+     by simp [hdefVec hEnvs], by simp [hdefVec hLists], by simp [hdefVec hSubsts],
+     fun hs => (hs (hdefVec hSpines)).elim⟩
+    ⟨hdefHm hLevelEqs, table_default_empty hImported, hFrameIdsEmpty, hdefHm hExactVars,
+     hdefHm hSparseEnvs, table_default_empty hSparseKeys, table_default_empty hCompleteEnvs, rfl,
+     table_default_empty hList1, table_default_empty hList2, hdefHm hNatIds, hNeusEmpty, table_default_empty hHeads,
+     table_default_empty hVars, hInstsEmpty, table_default_empty hSorts, rfl, hExtendedEmpty,
+     table_default_empty hSubstIds, hdefHm hLocalIds, rfl, hdefHm hLiterals,
+     table_default_empty hSubstLevels, table_default_empty hSubstLists, table_default_empty hEval,
+     table_default_empty hConsts, table_default_empty hConstInfer, table_default_empty hConstLists,
+     table_default_empty hConstSubstLists, hdefHm hConstTypes, hdefHm hUnfolded, hdefHm hRules,
+     table_default_empty hInfer, hdefHm hTypes, table_default_empty hChecked, hdefHm hProps,
+     hdefVec hClosed, hEqual0Empty, hEqual1Empty, hUnequal0Empty, hUnequal1Empty, hIncongruent0Empty,
+     hIncongruent1Empty, hdefHm hScopes, rfl⟩
+    (hdefVec hVals) (hdefVec hSpines) (hdefVec hSpineArgs) (hdefVec hEnvs) (hdefVec hFrameValues)
+    (hdefVec hLists) (hdefVec hNats) (hdefVec hSubsts) (hdefVec hLocals) (hdefHm hListIds) h
+  exact ⟨hinit.1, hinit.2.1 ▸ hdefHm hSignatures, hinit.2.2.1 ▸ hdefHm hNative, hinit.2.2.2⟩
 
 /-- `nbe.Store.clear` on a clearable store re-establishes `StorePostInit` while preserving
 `signatures`, `native`, and `generation` verbatim (generation-scoped cache retention). -/

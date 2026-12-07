@@ -14,7 +14,7 @@ theorem input_new_holders {threads inp} (run : parse.Input.new threads = Result.
     HolderOK inp.t inp.env inp.checks.verdict_known inp.checks.native ∧
     ∀ s ∈ inp.stores.val, HolderOK inp.t inp.env s.verdict_known s.native := by
   unfold parse.Input.new at run
-  iterate 5 obtain ⟨_, _, run⟩ := bind_eq_ok run
+  iterate 6 obtain ⟨_, _, run⟩ := bind_eq_ok run
   obtain ⟨s, hs, run⟩ := bind_eq_ok run
   iterate 2 obtain ⟨_, _, run⟩ := bind_eq_ok run
   simp only [lift, alloc.sync.Arc.new, node_memo.NodeMemo.Insts.CoreDefaultDefault.default, bind_ok] at run

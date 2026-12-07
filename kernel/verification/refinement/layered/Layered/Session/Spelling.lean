@@ -116,7 +116,7 @@ theorem needs_escape_loop_nodot :
     · simp only [hx46, ↓reduceIte, bind_ok] at h
       cases Result.ok_injective h
       cases hout
-    · simp only [hx46, ↓reduceIte] at h
+    · simp only [hx, hx46, ↓reduceIte, bind_ok] at h
       obtain ⟨sv, hsv, h⟩ := bind_eq_ok h
       obtain ⟨s1, hs1, hsv⟩ := bind_eq_ok hsv
       cases s1 with

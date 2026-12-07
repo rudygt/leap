@@ -137,7 +137,7 @@ theorem store_default_levels {s : nbe.Store}
     LevelArenaWF s.u.levels := by
   unfold nbe.Store.Insts.CoreDefaultDefault.default at h
   obtain ⟨u, hu, h⟩ := bind_eq_ok h
-  iterate 34 obtain ⟨_, _, h⟩ := bind_eq_ok h
+  iterate 50 obtain ⟨_, _, h⟩ := bind_eq_ok h
   unfold nbe.Store.init at h
   simp only [nbe.Slot.new, lift, bind_ok] at h
   iterate 5 obtain ⟨_, _, h⟩ := bind_eq_ok h
@@ -914,6 +914,7 @@ theorem engine_new_of_store_inv_grown {W : World} {G : Ghost}
   obtain ⟨s6, _, hnew⟩ := bind_eq_ok hnew
   obtain ⟨adm, _, hnew⟩ := bind_eq_ok hnew
   obtain ⟨t1, ht1, hnew⟩ := bind_eq_ok hnew
+  obtain ⟨_, evalTable, hnew⟩ := bind_eq_ok hnew
   obtain ⟨bud, _, hnew⟩ := bind_eq_ok hnew
   cases Result.ok_injective hnew
   -- Analyze the `s1` fast-path check on `last_scope`
@@ -1124,7 +1125,7 @@ theorem engine_new_of_store_inv_grown {W : World} {G : Ghost}
     world := hw
     levels := selected.levels
     clearable := selected.clearable
-    localEvalClearable := ht1Clear
+    localEvalClearable := TableClearable.default evalTable
     cache := selected.cache
     valsRead := selected.valsRead
     envsRead := selected.envsRead
@@ -1142,7 +1143,7 @@ theorem engine_new_of_store_inv_grown {W : World} {G : Ghost}
       scopeNeZero := hscNe0
       scopeNeAny := hscNeAny
     }
-    localEval := fun k v ht => absurd ht (ht1Empty k v)
+    localEval := fun k v ht => absurd ht (table_default_empty evalTable k v)
     trialEvals := fun entry hm => by simp [alloc.vec.Vec.new] at hm
     spinesPos := selected.spinesPos
     extra := {
@@ -1215,7 +1216,7 @@ theorem engine_new_same_generation
   obtain ⟨_, hk, hnew⟩ := bind_eq_ok hnew
   obtain ⟨_, rfl, _⟩ := keep_verdicts_fields s2' known hk
   simp only [lift, bind_ok] at hnew
-  iterate 5 obtain ⟨_, _, hnew⟩ := bind_eq_ok hnew
+  iterate 6 obtain ⟨_, _, hnew⟩ := bind_eq_ok hnew
   cases Result.ok_injective hnew
   cases hs1C : s1' with
   | inr r =>

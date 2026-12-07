@@ -2027,6 +2027,7 @@ theorem prune_spec {W G Δ} {en en' : nbe.Engine} {env1 : nbe.EnvId} {m : U64}
         by_cases hm2z : ((m &&& i3) &&& i4) = 0#u64
         · rw [ite_eq_left_of_eq_true _ _ (eq_true hm2z)] at h
           obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+          simp only [hvw, bind_ok] at h
           obtain ⟨i6, hi6, h⟩ := bind_eq_ok h
           obtain ⟨r0, hr0, h⟩ := bind_eq_ok h
           cases r0 with

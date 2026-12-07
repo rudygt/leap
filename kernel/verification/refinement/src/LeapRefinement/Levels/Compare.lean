@@ -430,7 +430,7 @@ theorem increment_loop_spec :
   dsimp only at h
   split at h
   · obtain ⟨⟨key, offset⟩, hx, h⟩ := bind_eq_ok h
-    simp only [lift, bind_ok] at h
+    simp only [hx, lift, bind_ok] at h
     change (do
       match U32.checked_add offset 1#u32 with
       | some val => do
@@ -606,7 +606,7 @@ theorem choice_lookup_spec (cs : Slice (U32 × Bool)) (p : U32) :
     have he' : i.val = cs.val.length := by simpa using congrArg UScalar.val he
     simp [he', decision]
   · obtain ⟨⟨q, b⟩, hx, h⟩ := bind_eq_ok h
-    simp only [lift, bind_ok] at h
+    simp only [hx, lift, bind_ok] at h
     change (if q = p then ok (some b) else f (Usize.wrapping_add i 1#usize)) = ok out at h
     have hx' := slice_index_val hx
     rw [drop_of_get hx', decision]
@@ -674,7 +674,7 @@ private theorem classify_loop_spec (poly : Slice Mono) :
   dsimp only at h
   split at h
   · obtain ⟨⟨key, offset⟩, hx, h⟩ := bind_eq_ok h
-    simp only [lift, bind_ok] at h
+    simp only [hx, lift, bind_ok] at h
     change (if offset > 0#u32 then ok (Sum.inl ()) else do
       let w ← if core.option.Option.is_some key then ok key else ok v
       f w (Usize.wrapping_add i 1#usize)) = ok out at h

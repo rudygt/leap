@@ -279,6 +279,7 @@ theorem storage_node_store_ok {L : verified_arena.Arena level_ast.Univ}
         rw [hs', hp]
         exact ⟨hok, ArenaExtends.refl _⟩
       | inl _ =>
+        simp only [hlen, bind_ok] at h
         obtain ⟨o, ho, h⟩ := bind_eq_ok h
         cases o with
         | none => cases Result.ok_injective h

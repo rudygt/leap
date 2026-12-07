@@ -2141,6 +2141,7 @@ theorem input_new_m4_coupled
     obtain ⟨t, _, hnew0⟩ := bind_eq_ok hnew0
     obtain ⟨e, he, hnew0⟩ := bind_eq_ok hnew0
     obtain ⟨im, _, hnew0⟩ := bind_eq_ok hnew0
+    obtain ⟨_, _, hnew0⟩ := bind_eq_ok hnew0
     obtain ⟨im1, _, hnew0⟩ := bind_eq_ok hnew0
     obtain ⟨dg, _, hnew0⟩ := bind_eq_ok hnew0
     obtain ⟨s, _, hnew0⟩ := bind_eq_ok hnew0
@@ -2164,13 +2165,13 @@ theorem input_new_m4_coupled
         mapLenU32 mv.minted = Result.ok 0#usize ∧
         (∀ c, mapGetU32 mv.minted c = Result.ok none) := by
       unfold parse.views.ModuleViews.Insts.CoreDefaultDefault.default at hmv
-      obtain ⟨m, hmDef, hmv⟩ := bind_eq_ok hmv
       obtain ⟨_, _, hmv⟩ := bind_eq_ok hmv
-      obtain ⟨_, _, hmv⟩ := bind_eq_ok hmv
-      obtain ⟨_, _, hmv⟩ := bind_eq_ok hmv
+      iterate 3 obtain ⟨_, _, hmv⟩ := bind_eq_ok hmv
       obtain ⟨bClo, hbClo, hmv⟩ := bind_eq_ok hmv
       obtain ⟨om, hom, hmv⟩ := bind_eq_ok hmv
-      iterate 8 obtain ⟨_, _, hmv⟩ := bind_eq_ok hmv
+      iterate 10 obtain ⟨_, _, hmv⟩ := bind_eq_ok hmv
+      obtain ⟨_, hmDef, hmv⟩ := bind_eq_ok hmv
+      obtain ⟨_, mintedAt, hmv⟩ := bind_eq_ok hmv
       obtain ⟨v2, hv2, hmv⟩ := bind_eq_ok hmv
       obtain ⟨_, _, hmv⟩ := bind_eq_ok hmv
       cases Result.ok_injective hmv
@@ -2179,7 +2180,7 @@ theorem input_new_m4_coupled
       obtain ⟨hb, hl, _, _⟩ := Layered.Session.owner_default_idle hom
       exact ⟨rfl, map_default_get_none hmDef, map_default_flat_none hmDef,
         fun n => ⟨none, by rw [storage.packed.OwnerMap.owner, Layered.Session.owner_idle_get hb hl n, bind_ok]; rfl⟩, BaseLenWF.default hbClo,
-        map_default_len_zero hmDef, map_default_get_none hmDef⟩
+        map_default_len_zero mintedAt, map_default_get_none mintedAt⟩
     have hcFields : c.generation = 0#u64 ∧ c.names = Array.repeat spellingSlotCount none := by
       unfold synthetic.Context.new at hc
       obtain ⟨_, _, hc⟩ := bind_eq_ok hc
@@ -2193,12 +2194,13 @@ theorem input_new_m4_coupled
         obtain ⟨e0, he0, he⟩ := bind_eq_ok he
         iterate 4 obtain ⟨_, _, he⟩ := bind_eq_ok he
         obtain ⟨⟨mNm0, back⟩, hmut, he⟩ := bind_eq_ok he
+        simp only [alloc.sync.ArcStr.Insts.CoreConvertFromShared0Str.from, bind_ok] at he
         obtain ⟨mNm1, hmNm1, he⟩ := bind_eq_ok he
         cases Result.ok_injective he
         unfold env.Environment.Insts.CoreDefaultDefault.default at he0
         iterate 2 obtain ⟨_, _, he0⟩ := bind_eq_ok he0
         obtain ⟨mNmDef, hmNmDef, he0⟩ := bind_eq_ok he0
-        iterate 5 obtain ⟨_, _, he0⟩ := bind_eq_ok he0
+        iterate 6 obtain ⟨_, _, he0⟩ := bind_eq_ok he0
         cases Result.ok_injective he0
         unfold alloc.sync.Arc.default at hmNmDef
         have hflDef : mNmDef.flat = none := map_default_flat_none hmNmDef

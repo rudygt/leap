@@ -91,7 +91,8 @@ private theorem project_stage2 {W : World} {fs : Proof.Core.Functions}
         | nbe.Head.Const c _ c1 =>
           match c1 with
           | nbe.Class.Constructor =>
-            let r0 ← nbe.View.decl v2 c
+            let declView ← nbe.Engine.view en
+            let r0 ← nbe.View.decl declView c
             match r0 with
             | core.result.Result.Ok val =>
               match val.kind with
@@ -99,7 +100,8 @@ private theorem project_stage2 {W : World} {fs : Proof.Core.Functions}
                 if induct = n then
                   let i1 ← lift (UScalar.cast .Usize i)
                   if i1 < fields then
-                    let i2 ← nbe.View.spine_len v2 sp
+                    let spineView ← nbe.Engine.view en
+                    let i2 ← nbe.View.spine_len spineView sp
                     let i3 ← lift (UScalar.cast .Usize i2)
                     let i4 ← nbe.add_arity params fields
                     if i3 = i4 then
@@ -154,6 +156,7 @@ private theorem project_stage2 {W : World} {fs : Proof.Core.Functions}
     ProjectResult W G Δ en en' s n i vs r := by
   have hsV : ValAt G Δ (EngineRd en) en.d s := ⟨vs, hread, hbel, hallow⟩
   obtain ⟨v2, hv2, h⟩ := bind_eq_ok h
+  simp only [hv2, bind_ok] at h
   obtain ⟨v3, hv3, h⟩ := bind_eq_ok h
   obtain ⟨sl, _, _, hsv⟩ := view_val_spec hv2 hv3
   cases v3 with

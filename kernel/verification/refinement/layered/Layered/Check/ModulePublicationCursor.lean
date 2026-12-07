@@ -132,6 +132,7 @@ private theorem replayed_quotient_publication_frame {input after : parse.Input} 
               obtain ⟨_, rfl⟩ := bad
               cases Result.ok_injective call
             | inl eq =>
+              obtain ⟨_, _, call⟩ := bind_eq_ok call
               obtain ⟨⟨verified, checked⟩, primitiveAt, call⟩ := bind_eq_ok call
               have checkedFrame := Layered.Check.quotient_primitive_frame primitiveAt
               cases verified with
@@ -447,7 +448,7 @@ theorem block_publication_calls {block : BlockReader} {number : U32}
             | inr _ =>
               cases Result.ok_injective quotientAt
               split at selectedAt
-              · obtain ⟨_, _, selectedAt⟩ := bind_eq_ok selectedAt
+              · iterate 2 obtain ⟨_, _, selectedAt⟩ := bind_eq_ok selectedAt
                 obtain ⟨⟨status, _⟩, _, selectedAt⟩ := bind_eq_ok selectedAt
                 cases status <;> cases Result.ok_injective selectedAt
               · cases Result.ok_injective selectedAt
@@ -466,7 +467,8 @@ theorem block_publication_calls {block : BlockReader} {number : U32}
                 cases selected <;> exact Result.ok_injective quotientAt
               subst selected
               split at selectedAt
-              · obtain ⟨_, _, selectedAt⟩ := bind_eq_ok selectedAt
+              · rw [first, bind_ok] at selectedAt
+                obtain ⟨_, _, selectedAt⟩ := bind_eq_ok selectedAt
                 obtain ⟨⟨status, after⟩, replayed, selectedAt⟩ := bind_eq_ok selectedAt
                 cases status with
                 | Err _ => exact nomatch Result.ok_injective selectedAt

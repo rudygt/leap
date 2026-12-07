@@ -29,7 +29,7 @@ theorem input_new_drained (hnew : parse.Input.new threads = Result.ok inp) :
   have hrows := (env_new_invariants (t := inp.t) (input_new_env hnew)).1.table
   refine ⟨?_, fun k => hrows.map k⟩
   unfold parse.Input.new at hnew
-  iterate 17 obtain ⟨_, -, hnew⟩ := bind_eq_ok hnew
+  iterate 18 obtain ⟨_, -, hnew⟩ := bind_eq_ok hnew
   cases Result.ok_injective hnew
   exact ⟨rfl, rfl, rfl⟩
 
@@ -49,6 +49,7 @@ theorem input_new_reach (hArc : ArcGetMutLaw) (hnew : parse.Input.new threads = 
   obtain ⟨t, -, hnew⟩ := bind_eq_ok hnew
   obtain ⟨e, he, hnew⟩ := bind_eq_ok hnew
   obtain ⟨im, -, hnew⟩ := bind_eq_ok hnew
+  obtain ⟨_, -, hnew⟩ := bind_eq_ok hnew
   obtain ⟨im1, -, hnew⟩ := bind_eq_ok hnew
   obtain ⟨dg, -, hnew⟩ := bind_eq_ok hnew
   obtain ⟨s, hs, hnew⟩ := bind_eq_ok hnew

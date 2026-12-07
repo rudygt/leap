@@ -140,6 +140,7 @@ theorem dep_for_marks {self self' : parse.Input} {root owner_id : U32} (hid : ow
           have hb3 : (core.num.U32.MAX).val < i3.val := hlt
           omega
         obtain ⟨_, -, hs1⟩ := bind_eq_ok hs1
+        obtain ⟨_, -, hs1⟩ := bind_eq_ok hs1
         obtain ⟨nd, -, hs1⟩ := bind_eq_ok hs1
         obtain ⟨bc, -, hs1⟩ := bind_eq_ok hs1
         split at hs1

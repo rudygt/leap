@@ -1384,6 +1384,7 @@ private theorem nested_replace_outer_eq {ns ns' : inductive.Nested} {s s' : pars
       | inl self1 =>
         obtain ⟨_, _, h0⟩ := bind_eq_ok h0
         obtain ⟨_, _, h0⟩ := bind_eq_ok h0
+        obtain ⟨_, _, h0⟩ := bind_eq_ok h0
         obtain ⟨n3, _, h0⟩ := bind_eq_ok h0
         cases n3 with
         | App a b | Lam a b | Pi a b =>
@@ -1620,8 +1621,9 @@ theorem generate_inner_outer_eq {s s' : parse.Input} {is0 : Slice inductive.Ind}
     (hg : inductive.generate_inner s is0 cs0 rn = Result.ok (r0, s')) :
     GenFrame s' s := by
   unfold inductive.generate_inner at hg
-  iterate 5 obtain ⟨_, _, hg⟩ := bind_eq_ok hg
+  iterate 6 obtain ⟨_, _, hg⟩ := bind_eq_ok hg
   obtain ⟨⟨_, _⟩, _, hg⟩ := bind_eq_ok hg
+  obtain ⟨_, _, hg⟩ := bind_eq_ok hg
   obtain ⟨⟨_, input1⟩, hc1, hg⟩ := bind_eq_ok hg
   obtain ⟨_, _, hg⟩ := bind_eq_ok hg
   obtain ⟨⟨_, input2⟩, hs1, hg⟩ := bind_eq_ok hg
@@ -1646,7 +1648,7 @@ theorem generate_inner_outer_eq {s s' : parse.Input} {is0 : Slice inductive.Ind}
   obtain ⟨_, _, hg⟩ := bind_eq_ok hg
   obtain ⟨⟨_, input5⟩, hs2, hg⟩ := bind_eq_ok hg
   obtain ⟨⟨_, _⟩, _, hg⟩ := bind_eq_ok hg
-  iterate 2 obtain ⟨_, _, hg⟩ := bind_eq_ok hg
+  iterate 3 obtain ⟨_, _, hg⟩ := bind_eq_ok hg
   obtain ⟨⟨checked, _⟩, _, hg⟩ := bind_eq_ok hg
   iterate 3 obtain ⟨_, _, hg⟩ := bind_eq_ok hg
   obtain ⟨⟨_, _⟩, _, hg⟩ := bind_eq_ok hg
@@ -1665,7 +1667,7 @@ theorem generate_inner_outer_eq {s s' : parse.Input} {is0 : Slice inductive.Ind}
   obtain ⟨_, _, hg⟩ := bind_eq_ok hg
   obtain ⟨⟨_, input8⟩, hs3, hg⟩ := bind_eq_ok hg
   obtain ⟨⟨_, _⟩, _, hg⟩ := bind_eq_ok hg
-  iterate 2 obtain ⟨_, _, hg⟩ := bind_eq_ok hg
+  iterate 3 obtain ⟨_, _, hg⟩ := bind_eq_ok hg
   obtain ⟨⟨only_prop, _⟩, _, hg⟩ := bind_eq_ok hg
   obtain ⟨⟨_, _⟩, _, hg⟩ := bind_eq_ok hg
   obtain ⟨⟨_, _⟩, _, hg⟩ := bind_eq_ok hg
@@ -1674,6 +1676,7 @@ theorem generate_inner_outer_eq {s s' : parse.Input} {is0 : Slice inductive.Ind}
   cases only_prop with
   | Err _ => cases Result.ok_injective hg; clear_steps; simp_all only [GenFrame, InputOuterEq, DepFields, and_self]
   | Ok _ =>
+  obtain ⟨_, _, hg⟩ := bind_eq_ok hg
   obtain ⟨⟨_, _, _, _⟩, _, hg⟩ := bind_eq_ok hg
   obtain ⟨⟨_, input9⟩, hc4, hg⟩ := bind_eq_ok hg
   obtain ⟨_, _, hg⟩ := bind_eq_ok hg

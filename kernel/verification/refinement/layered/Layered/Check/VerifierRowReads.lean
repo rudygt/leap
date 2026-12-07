@@ -83,6 +83,7 @@ theorem fix_functional_row {t : term.Terms} {ev : env.Environment} {rows : U32 �
     rcases routed' with ⟨dp, body, rfl, arm⟩ | rfl
     · obtain ⟨⟨head, args⟩, spine, call⟩ := bind_eq_ok call
       obtain ⟨sl, sliced, call⟩ := bind_eq_ok call
+      simp only [sliced, bind_ok] at call
       split at call <;> try (solve | cases Result.ok_injective call)
       rename_i four
       obtain ⟨x, idx, call⟩ := bind_eq_ok call

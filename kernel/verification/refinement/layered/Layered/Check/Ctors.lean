@@ -101,6 +101,7 @@ theorem check_ctor_loop_ok (inds : Slice inductive.Ind) :
               split at hs7
               · cases Result.ok_injective hs7
               · rename_i hfld
+                simp only [hi1, bind_ok] at hs7
                 obtain ⟨o1, ho1, hH⟩ := bind_eq_ok hs7
                 obtain ⟨bb, hbb, hI⟩ := bind_eq_ok hH
                 cases bb with

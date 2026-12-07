@@ -648,6 +648,7 @@ theorem quote_sound_call_step (fs : Proof.Quote.Functions) (hc : QuoteSoundContr
             hps hu (hlev.proj_inv hcW) Γ ρ Ξ φ sub hfr recv' hrr hrt
       | Const n l c1 =>
         dsimp only at hs
+        simp only [hvw, bind_ok] at hs
         obtain ⟨s1, hs1, hs⟩ := bind_eq_ok hs
         obtain ⟨levels, hlevs, hs⟩ := bind_eq_ok hs
         obtain ⟨⟨e, levels1⟩, hl0, hs⟩ := bind_eq_ok hs

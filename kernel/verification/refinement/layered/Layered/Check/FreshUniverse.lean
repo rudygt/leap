@@ -116,7 +116,7 @@ theorem needs_escape_loop_plain :
     obtain ⟨h46, h194⟩ := hb x hxm
     have hx46 : x ≠ 46#u8 := fun he => h46 (by rw [he]; rfl)
     have hx194 : x ≠ 194#u8 := fun he => h194 (by rw [he]; rfl)
-    simp only [hx46, hx194, ↓reduceIte, bind_ok] at h
+    simp only [hx, hx46, hx194, ↓reduceIte, bind_ok] at h
     obtain ⟨sv, hsv, h⟩ := bind_eq_ok h
     obtain ⟨i4, -, hsv⟩ := bind_eq_ok hsv
     cases Result.ok_injective hsv

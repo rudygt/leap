@@ -133,7 +133,7 @@ theorem same_term_ok (t : term.Terms) :
     · obtain ⟨s, hs, h⟩ := bind_eq_ok h
       unfold term.Terms.Insts.CoreOpsDerefDerefStorage.deref at hs
       cases Result.ok_injective hs
-      simp only [lift, bind_ok] at h
+      simp only [term.Terms.Insts.CoreOpsDerefDerefStorage.deref, lift, bind_ok] at h
       obtain ⟨n, hn, h⟩ := bind_eq_ok h
       obtain ⟨n1, hn1, h⟩ := bind_eq_ok h
       have hl := arena_index_cell hw hn

@@ -68,6 +68,8 @@ theorem install_inductive_metadata_loop_ok (recursive reflexive : Bool) (nested 
     obtain ⟨d, hd, h2⟩ := bind_eq_ok h1
     obtain ⟨v, hv, h3⟩ := bind_eq_ok h2
     obtain ⟨v1, hv1, h4⟩ := bind_eq_ok h3
+    obtain ⟨_, _, h4⟩ := bind_eq_ok h4
+    obtain ⟨_, _, h4⟩ := bind_eq_ok h4
     obtain ⟨a, -, h5⟩ := bind_eq_ok h4
     obtain ⟨inp1, hrep, h6⟩ := bind_eq_ok h5
     have hdd := decl_clone_eq hd

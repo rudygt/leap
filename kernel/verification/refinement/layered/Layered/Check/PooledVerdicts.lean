@@ -48,7 +48,7 @@ private theorem pool_store_loop {inp : parse.Input} {ctx : synthetic.Context} {k
   dsimp only at h
   split at h
   · obtain ⟨s, hs, h⟩ := bind_eq_ok h
-    simp only [nbe.Store.impl.verdict_known, verdict_known_eq, bind_ok] at h
+    simp only [hs, nbe.Store.impl.verdict_known, verdict_known_eq, bind_ok] at h
     obtain ⟨acc', hacc, h⟩ := bind_eq_ok h
     obtain ⟨_, _, h⟩ := bind_eq_ok h
     apply ih _ _ _ h

@@ -54,15 +54,17 @@ def generateInnerCut (input : parse.Input) (inds : Slice inductive.Ind) (ctors :
     inductive.generate_inner.closure.Insts.CoreOpsFunctionFnMutTupleShared0IndU32)
     (core.iter.traits.collect.FromIteratorVec U32) m) >>= fun _ =>
   liftR (Slice.index_usize inds 0#usize) >>= fun i1 =>
-  liftR (alloc.vec.CloneVec.clone core.clone.CloneU32 i1.d.params) >>= fun ps =>
+  liftR (Slice.index_usize inds 0#usize) >>= fun paramInd =>
+  liftR (alloc.vec.CloneVec.clone core.clone.CloneU32 paramInd.d.params) >>= fun ps =>
   liftR (term.Terms.param_levels input.t (alloc.vec.Vec.deref ps)) >>= fun (_, t) =>
+  liftR (Slice.index_usize inds 0#usize) >>= fun safetyInd =>
   liftR (parse.views.Input.context { input with t }) >>= fun (context, input1) =>
   liftR (lift (alloc.sync.Arc.deref context)) >>= fun c =>
   liftR (parse.Input.package_store input1 c) >>= fun (store, input2) =>
   liftR (core.mem.take term.Terms.Insts.CoreDefaultDefault input2.t) >>= fun (t1, _) =>
   liftR (lift (alloc.sync.Arc.deref context)) >>= fun c1 =>
   liftR (alloc.vec.CloneVec.clone core.clone.CloneU32 ps) >>= fun v =>
-  liftR (check.Checker.with_safety t1 input2.env c1 store v i1.d.unsafe_) >>= fun ck =>
+  liftR (check.Checker.with_safety t1 input2.env c1 store v safetyInd.d.unsafe_) >>= fun ck =>
   throw ⟨ck, inds, ctors, i1.params⟩
 
 /-- `with_saved_decls` of the auxiliary generation up to the former check: the save, the guard, the

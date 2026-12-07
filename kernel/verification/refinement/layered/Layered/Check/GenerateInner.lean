@@ -697,6 +697,9 @@ theorem declare_checked_inductives_loop_ok (inds : Slice inductive.Ind) (ctors :
         rw [show (0#usize : Usize).val = 0 from rfl, hi0] at this
         exact (Option.some.inj this).symm
       subst i2
+      obtain ⟨kindCtors, kindClone, hs⟩ := bind_eq_ok hs
+      rw [vec_clone_ok (fun _ => rfl)] at kindClone
+      cases Result.ok_injective kindClone
       obtain ⟨v3, hv3, hs⟩ := bind_eq_ok hs
       have hv3v : v3.val = names.val := by
         have hsp := alloc.slice.Slice.to_vec_spec core.clone.CloneU32 names (fun _ _ => rfl)

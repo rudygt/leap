@@ -600,12 +600,14 @@ private theorem fresh_artifact_facts {input : parse.Input}
   obtain ⟨closures, closureAt, views⟩ := bind_eq_ok views
   obtain ⟨_, _, views⟩ := bind_eq_ok views
   obtain ⟨native, nativeAt, views⟩ := bind_eq_ok views
+  obtain ⟨_, _, views⟩ := bind_eq_ok views
   obtain ⟨artifacts, artifactsAt, views⟩ := bind_eq_ok views
   obtain ⟨identities, identitiesAt, views⟩ := bind_eq_ok views
   obtain ⟨_, _, views⟩ := bind_eq_ok views
   obtain ⟨pending, pendingAt, views⟩ := bind_eq_ok views
-  iterate 2 obtain ⟨_, _, views⟩ := bind_eq_ok views
+  iterate 3 obtain ⟨_, _, views⟩ := bind_eq_ok views
   obtain ⟨current, currentAt, views⟩ := bind_eq_ok views
+  iterate 2 obtain ⟨_, _, views⟩ := bind_eq_ok views
   obtain ⟨mask, maskAt, views⟩ := bind_eq_ok views
   obtain ⟨_, _, views⟩ := bind_eq_ok views
   have viewsAt := (Result.ok_injective views).symm
@@ -696,7 +698,7 @@ theorem input_new_artifact_facts
   unfold parse.Input.new at call
   obtain ⟨_, _, call⟩ := bind_eq_ok call
   obtain ⟨environment, envAt, call⟩ := bind_eq_ok call
-  iterate 6 obtain ⟨_, _, call⟩ := bind_eq_ok call
+  iterate 7 obtain ⟨_, _, call⟩ := bind_eq_ok call
   simp only [lift, alloc.sync.Arc.new, node_memo.NodeMemo.Insts.CoreDefaultDefault.default, bind_ok] at call
   iterate 2 obtain ⟨_, _, call⟩ := bind_eq_ok call
   obtain ⟨views, viewAt, call⟩ := bind_eq_ok call

@@ -332,6 +332,7 @@ theorem restore_ok (recmap : Slice (U32 × U32)) :
                   obtain ⟨rb, hrb, hfb⟩ := hn.2.2.2 _ hmem
                   obtain ⟨⟨f1, args1⟩, hsp1, hs3⟩ := bind_eq_ok hs3
                   obtain ⟨hargs1, -, hargsR1⟩ := terms_spine_spec hok.terms.nodesWF hrb hsp1
+                  obtain ⟨_, _, hs3⟩ := bind_eq_ok hs3
                   obtain ⟨i5, hi5, hs3⟩ := bind_eq_ok hs3
                   simp only [lift] at hi5
                   cases Result.ok_injective hi5
@@ -383,6 +384,9 @@ theorem restore_ok (recmap : Slice (U32 × U32)) :
                 exact .inr ⟨_, _, rfl, RestoreStep.terms hg1, fun v hv => by cases hv⟩
               · obtain ⟨⟨template, inp1⟩, hb, hs1⟩ := bind_eq_ok hs1
                 obtain ⟨hstb, htmpl⟩ := nested_bind_ok hg1.1 (hn.mono hg1.2.1) hnf hb
+                obtain ⟨s4', hs4', hs1⟩ := bind_eq_ok hs1
+                rw [hs4] at hs4'
+                cases Result.ok_injective hs4'
                 obtain ⟨s5, hs5, hs1⟩ := bind_eq_ok hs1
                 obtain ⟨iter, hiter, hs1⟩ := bind_eq_ok hs1
                 unfold SharedSlice.Insts.CoreIterTraitsCollectIntoIteratorSharedIter.into_iter at hiter

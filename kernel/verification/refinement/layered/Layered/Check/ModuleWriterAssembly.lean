@@ -423,10 +423,11 @@ def SectionAssembly {H : Type} (inst : parse.artifact.SectionHasher H)
 
 private theorem encoded_directory_rows {H : Type} (inst : parse.artifact.SectionHasher H)
     (module : parse.artifact.Module) (blocks : Slice (alloc.vec.Vec U32))
-    (header : parse.artifact.wire.Writer) :
+    (header : parse.artifact.wire.Writer)
+    (empty : parse.artifact.wire.Writer.Insts.CoreDefaultDefault.default = ok header) :
     ∀ input moduleIndex toolchain provenance imports hasher known names index encoder directory
         payload addresses writerInput out,
-      parse.artifact.encode_loop0_loop0 inst module blocks header input moduleIndex toolchain
+      parse.artifact.encode_loop0_loop0 inst module blocks input moduleIndex toolchain
         provenance imports hasher known names index encoder directory payload addresses writerInput =
           ok out →
       match out with
@@ -497,6 +498,7 @@ private theorem encoded_directory_rows {H : Type} (inst : parse.artifact.Section
               rw [slice_drop_head selected]
               exact ⟨order, final, dir, body, .cons computed wroteBlock recorded rest, bytes⟩
     · rename_i stop
+      rw [empty, bind_ok] at call
       obtain ⟨⟨manifest, manifestWriter⟩, wroteManifest, call⟩ := bind_eq_ok call
       cases manifest with
       | Err error =>
@@ -569,13 +571,14 @@ private theorem encode_rows_loop {H : Type} (inst : parse.artifact.SectionHasher
   · rename_i done
     obtain ⟨encoder, initialized, call⟩ := bind_eq_ok call
     obtain ⟨header, empty, call⟩ := bind_eq_ok call
+    rw [empty, bind_ok] at call
     obtain ⟨⟨count, directory⟩, counted, call⟩ := bind_eq_ok call
     cases count with
     | Err error => cases Result.ok_injective call
     | Ok accepted =>
       cases accepted
       obtain ⟨out, write, call⟩ := bind_eq_ok call
-      have order := encoded_directory_rows inst module blocks header
+      have order := encoded_directory_rows inst module blocks header empty
         _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ write
       rcases out with status | ⟨written, writtenRows, writtenAddresses⟩
       · have impossible := Result.ok_injective call

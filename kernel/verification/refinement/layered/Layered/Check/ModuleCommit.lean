@@ -516,7 +516,7 @@ theorem input_new_journals {input : parse.Input} {threads : NonZeroUsize}
   unfold parse.Input.new at call
   obtain ⟨_, _, call⟩ := bind_eq_ok call
   obtain ⟨environment, created, call⟩ := bind_eq_ok call
-  iterate 6 obtain ⟨_, _, call⟩ := bind_eq_ok call
+  iterate 7 obtain ⟨_, _, call⟩ := bind_eq_ok call
   simp only [lift, alloc.sync.Arc.new, node_memo.NodeMemo.Insts.CoreDefaultDefault.default, bind_ok] at call
   iterate 2 obtain ⟨_, _, call⟩ := bind_eq_ok call
   obtain ⟨views, viewAt, call⟩ := bind_eq_ok call
@@ -526,9 +526,9 @@ theorem input_new_journals {input : parse.Input} {threads : NonZeroUsize}
   obtain ⟨modules, moduleAt, viewAt⟩ := bind_eq_ok viewAt
   iterate 4 obtain ⟨_, _, viewAt⟩ := bind_eq_ok viewAt
   obtain ⟨owners, ownerAt, viewAt⟩ := bind_eq_ok viewAt
-  obtain ⟨_, _, viewAt⟩ := bind_eq_ok viewAt
+  iterate 2 obtain ⟨_, _, viewAt⟩ := bind_eq_ok viewAt
   obtain ⟨artifacts, artifactAt, viewAt⟩ := bind_eq_ok viewAt
-  iterate 8 obtain ⟨_, _, viewAt⟩ := bind_eq_ok viewAt
+  iterate 11 obtain ⟨_, _, viewAt⟩ := bind_eq_ok viewAt
   cases Result.ok_injective viewAt
   exact ⟨env_new_journaled created,
     by simp only [OwnerJournaled, (Layered.Session.owner_default_idle ownerAt).2.2.2],

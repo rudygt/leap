@@ -1909,7 +1909,9 @@ def scope_backend.TermHints.Insts.CoreDefaultDefault.default
       hint_index.HintIndex)
   let i ←
     verified_interner.Interner.Insts.CoreDefaultDefault.default Std.U32 Std.U32
-  ok { packed := o, heads := i, previous := i }
+  let i1 ←
+    verified_interner.Interner.Insts.CoreDefaultDefault.default Std.U32 Std.U32
+  ok { packed := o, heads := i, previous := i1 }
 
 /-- [leap_kernel::scope_backend::{impl core::default::Default for leap_kernel::scope_backend::Storage}::default]:
     Source: 'src/scope_backend.rs', lines 312:4-324:5
@@ -1921,15 +1923,18 @@ def scope_backend.Storage.Insts.CoreDefaultDefault.default
     verified_arena.Arena.Insts.CoreDefaultDefault.default scope_backend.Meta
   let th ← scope_backend.TermHints.Insts.CoreDefaultDefault.default
   let c ← verified_cache.Cache.Insts.CoreDefaultDefault.default
+  let c1 ← verified_cache.Cache.Insts.CoreDefaultDefault.default
+  let c2 ← verified_cache.Cache.Insts.CoreDefaultDefault.default
+  let c3 ← verified_cache.Cache.Insts.CoreDefaultDefault.default
   ok
     {
       nodes := a,
       «meta» := a1,
       hints := th,
       free_names := c,
-      subst_cache := c,
-      abstract_cache := c,
-      block_cache := c,
+      subst_cache := c1,
+      abstract_cache := c2,
+      block_cache := c3,
       values := (alloc.vec.Vec.new Std.U32),
       base_len := 0#usize
     }
@@ -1944,13 +1949,14 @@ def term.Terms.Insts.CoreDefaultDefault.default : Result term.Terms := do
     std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
       Std.U32 Std.U32 rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
   let v ← alloc.vec.Vec.Insts.CoreDefaultDefault.default Std.U32
+  let v1 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default Std.U32
   ok
     {
       scope := s,
       u,
       instantiated := hm,
       instance_params := v,
-      instance_levels := v
+      instance_levels := v1
     }
 
 /-- Trait implementation: [leap_kernel::term::{impl core::default::Default for leap_kernel::term::Terms}]
@@ -3499,7 +3505,8 @@ def scope_backend.Storage.node
         else ok (Sum.inl ())
       match s with
       | Sum.inl _ =>
-        let o ← scope_backend.next_index i
+        let i1 ← verified_arena.Arena.len self.nodes
+        let o ← scope_backend.next_index i1
         match o with
         | some val =>
           let o1 ← scope_backend.Storage.meta_of self node leaf
@@ -3509,8 +3516,8 @@ def scope_backend.Storage.node
             let a1 ← verified_arena.Arena.push self.meta val1
             if use_hints
             then
-              let i1 ← lift (UScalar.cast .U32 hash)
-              let th ← scope_backend.TermHints.insert self.hints i1 val
+              let i2 ← lift (UScalar.cast .U32 hash)
+              let th ← scope_backend.TermHints.insert self.hints i2 val
               ok (o, { self with nodes := a, «meta» := a1, hints := th })
             else ok (o, { self with nodes := a, «meta» := a1 })
           | none => ok (none, self)
@@ -3822,12 +3829,15 @@ def error.Importer.expr_loop0
                     us
                 let i2 := Slice.len s4
                 let imported := alloc.vec.Vec.with_capacity Std.U32 i2
-                let iter ← core.slice.Slice.iter s4
+                let s5 ←
+                  expr_ast.universe_args.UniverseArgs.Insts.CoreOpsDerefDerefSliceU32.deref
+                    us
+                let iter ← core.slice.Slice.iter s5
                 let (i3, us1) ←
                   error.Importer.expr_loop0_loop0 iter i root ret1 e ready e
-                    ready n1 n1 us imported s4 t i.source
-                let s5 := alloc.vec.Vec.deref us1
-                let (out, t1) ← term.Terms.constant i3.target n1 s5
+                    ready n1 n1 us imported s5 t i.source
+                let s6 := alloc.vec.Vec.deref us1
+                let (out, t1) ← term.Terms.constant i3.target n1 s6
                 let (_, hm) ←
                   std.collections.hash.map.HashMap.insert core.cmp.EqU32
                     U32.Insts.CoreHashHash
@@ -4448,12 +4458,15 @@ def error.ErrorDiagnostic.import
     let hm ←
       std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
         Std.U32 Std.U32 rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
+    let hm1 ←
+      std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
+        Std.U32 Std.U32 rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
     let ke ←
       error.KernelException.Insts.CoreCloneClone.clone storage1.exception
     let ke1 ← error.KernelException.Insts.CoreCloneClone.clone ke
     let (ke2, importer) ←
       error.KernelException.import_exprs ke1
-        { source := storage1.terms, target := t, exprs := hm, levels := hm }
+        { source := storage1.terms, target := t, exprs := hm, levels := hm1 }
     let v ←
       alloc.vec.CloneVec.clone declaration.Signature.Insts.CoreCloneClone
         storage1.provisional_constants
@@ -5239,6 +5252,8 @@ def scope_backend.Storage.fork_leased
     scope_backend.TermHints.fork_leased self.hints
   let c ← verified_cache.Cache.fork self.free_names
   let c1 ← verified_cache.Cache.Insts.CoreDefaultDefault.default
+  let c2 ← verified_cache.Cache.Insts.CoreDefaultDefault.default
+  let c3 ← verified_cache.Cache.Insts.CoreDefaultDefault.default
   let i ← verified_arena.Arena.len a
   ok
     (({
@@ -5247,8 +5262,8 @@ def scope_backend.Storage.fork_leased
         hints,
         free_names := c,
         subst_cache := c1,
-        abstract_cache := c1,
-        block_cache := c1,
+        abstract_cache := c2,
+        block_cache := c3,
         values := (alloc.vec.Vec.new Std.U32),
         base_len := i
       }, { nodes := nodes_lease, «meta» := meta_lease, hints := hints_lease }),
@@ -6194,6 +6209,7 @@ def nbe.Store.Insts.CoreDefaultDefault.default : Result nbe.Store := do
   let v1 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default nbe.Spine
   let v2 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default nbe.V
   let v3 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default nbe.EnvNode
+  let v4 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default nbe.V
   let ei ← nbe.env_index.EnvIndex.Insts.CoreDefaultDefault.default
   let hm1 ←
     std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
@@ -6209,30 +6225,43 @@ def nbe.Store.Insts.CoreDefaultDefault.default : Result nbe.Store := do
   let t2 ←
     table.Table.Insts.CoreDefaultDefault.default (BuiltinCopy Unit)
       Tuple.Insts.CoreDefaultDefault
-  let v4 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default (Slice Std.U32)
+  let v5 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default (Slice Std.U32)
   let t3 ←
+    table.Table.Insts.CoreDefaultDefault.default nbe.List.Insts.CoreMarkerCopy
+      nbe.List.Insts.CoreDefaultDefault
+  let t4 ←
     table.Table.Insts.CoreDefaultDefault.default nbe.List.Insts.CoreMarkerCopy
       nbe.List.Insts.CoreDefaultDefault
   let hm3 ←
     std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
       (Slice Std.U32) nbe.List
       rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
-  let v5 ←
+  let v6 ←
     alloc.vec.Vec.Insts.CoreDefaultDefault.default (alloc.sync.Arc
       num_bigint.biguint.BigUint)
   let hm4 ←
     std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
       (alloc.sync.Arc num_bigint.biguint.BigUint) nbe.V
       rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
-  let v6 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default nbe.Subst
-  let v7 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default nbe.LocalInfo
+  let v7 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default nbe.Subst
+  let v8 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default nbe.LocalInfo
   let ni ← nbe.env_index.NeuIndex.Insts.CoreDefaultDefault.default
-  let t4 ←
+  let t5 ←
+    table.Table.Insts.CoreDefaultDefault.default nbe.V.Insts.CoreMarkerCopy
+      nbe.V.Insts.CoreDefaultDefault
+  let t6 ←
     table.Table.Insts.CoreDefaultDefault.default nbe.V.Insts.CoreMarkerCopy
       nbe.V.Insts.CoreDefaultDefault
   let l ←
     table.Lossy.Insts.CoreDefaultDefault.default 16#u32
       nbe.V.Insts.CoreMarkerCopy nbe.V.Insts.CoreDefaultDefault
+  let t7 ←
+    table.Table.Insts.CoreDefaultDefault.default nbe.V.Insts.CoreMarkerCopy
+      nbe.V.Insts.CoreDefaultDefault
+  let ei1 ← nbe.env_index.EnvIndex.Insts.CoreDefaultDefault.default
+  let t8 ←
+    table.Table.Insts.CoreDefaultDefault.default core.marker.CopyU32
+      core.default.DefaultU32
   let hm5 ←
     std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
       (Std.U32 × Std.U32 × Std.U32 × (Option Std.U32)) nbe.V
@@ -6240,42 +6269,75 @@ def nbe.Store.Insts.CoreDefaultDefault.default : Result nbe.Store := do
   let hm6 ←
     std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
       Std.U32 nbe.V rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
-  let t5 ←
+  let t9 ←
+    table.Table.Insts.CoreDefaultDefault.default core.marker.CopyU32
+      core.default.DefaultU32
+  let t10 ←
+    table.Table.Insts.CoreDefaultDefault.default nbe.List.Insts.CoreMarkerCopy
+      nbe.List.Insts.CoreDefaultDefault
+  let t11 ←
+    table.Table.Insts.CoreDefaultDefault.default nbe.V.Insts.CoreMarkerCopy
+      nbe.V.Insts.CoreDefaultDefault
+  let t12 ←
+    table.Table.Insts.CoreDefaultDefault.default nbe.V.Insts.CoreMarkerCopy
+      nbe.V.Insts.CoreDefaultDefault
+  let t13 ←
     table.Table.Insts.CoreDefaultDefault.default (BuiltinCopy (nbe.V × nbe.List
       × Std.U32)) (TupleVUT.Insts.CoreDefaultDefault
       nbe.V.Insts.CoreDefaultDefault nbe.List.Insts.CoreDefaultDefault
       core.default.DefaultU32)
+  let t14 ←
+    table.Table.Insts.CoreDefaultDefault.default nbe.List.Insts.CoreMarkerCopy
+      nbe.List.Insts.CoreDefaultDefault
+  let t15 ←
+    table.Table.Insts.CoreDefaultDefault.default nbe.List.Insts.CoreMarkerCopy
+      nbe.List.Insts.CoreDefaultDefault
   let hm7 ←
     std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
       (Std.U32 × nbe.List) nbe.V
       rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
   let hm8 ←
     std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
+      (Std.U32 × nbe.List) nbe.V
+      rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
+  let hm9 ←
+    std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
       (Std.U32 × Std.U32 × Std.U32) nbe.V
       rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
-  let t6 ←
+  let t16 ←
     table.Table.Insts.CoreDefaultDefault.default (BuiltinCopy (nbe.V ×
       Std.U32)) (Pair.Insts.CoreDefaultDefault nbe.V.Insts.CoreDefaultDefault
       core.default.DefaultU32)
-  let hm9 ←
-    std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
-      nbe.V nbe.V rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
   let hm10 ←
     std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
+      nbe.V nbe.V rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
+  let t17 ←
+    table.Table.Insts.CoreDefaultDefault.default nbe.V.Insts.CoreMarkerCopy
+      nbe.V.Insts.CoreDefaultDefault
+  let hm11 ←
+    std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
       nbe.V Bool rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
-  let v8 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default (Option Bool)
+  let v9 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default (Option Bool)
   let a ←
     core.default.DefaultArray.default 2#usize
       (table.Table.Insts.CoreDefaultDefault (BuiltinCopy Unit)
       Tuple.Insts.CoreDefaultDefault)
-  let hm11 ←
+  let a1 ←
+    core.default.DefaultArray.default 2#usize
+      (table.Table.Insts.CoreDefaultDefault (BuiltinCopy Unit)
+      Tuple.Insts.CoreDefaultDefault)
+  let a2 ←
+    core.default.DefaultArray.default 2#usize
+      (table.Table.Insts.CoreDefaultDefault (BuiltinCopy Unit)
+      Tuple.Insts.CoreDefaultDefault)
+  let hm12 ←
     std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
       ((alloc.vec.Vec Std.U32) × Bool × Bool) Std.U32
       rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
-  let hm12 ←
+  let hm13 ←
     std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
       Std.U32 Bool rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
-  let hm13 ←
+  let hm14 ←
     std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
       Std.U32 nbe.Signature rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
   nbe.Store.init
@@ -6287,54 +6349,54 @@ def nbe.Store.Insts.CoreDefaultDefault.default : Result nbe.Store := do
       spines := v1,
       spine_args := v2,
       envs := v3,
-      frame_values := v2,
+      frame_values := v4,
       frame_ids := ei,
       exact_vars := hm1,
       sparse_envs := hm2,
       sparse_keys := t1,
       complete_envs := t2,
       sparse_bytes := 0#usize,
-      lists := v4,
+      lists := v5,
       list1 := t3,
-      list2 := t3,
+      list2 := t4,
       list_ids := hm3,
-      nats := v5,
+      nats := v6,
       nat_ids := hm4,
-      substs := v6,
-      locals := v7,
+      substs := v7,
+      locals := v8,
       neus := ni,
-      heads := t4,
-      vars := t4,
+      heads := t5,
+      vars := t6,
       insts := l,
-      sorts := t4,
+      sorts := t7,
       prop_val := nbe.UNUSED,
-      extended := ei,
-      subst_ids := t,
+      extended := ei1,
+      subst_ids := t8,
       local_ids := hm5,
       context := 0#u32,
       literals := hm6,
-      subst_levels := t,
-      subst_lists := t3,
-      eval := t4,
-      consts := t4,
-      const_infer := t5,
-      const_lists := t3,
-      const_subst_lists := t3,
+      subst_levels := t9,
+      subst_lists := t10,
+      eval := t11,
+      consts := t12,
+      const_infer := t13,
+      const_lists := t14,
+      const_subst_lists := t15,
       const_types := hm7,
-      unfolded := hm7,
-      rules := hm8,
-      infer := t6,
-      types := hm9,
-      checked := t4,
-      props := hm10,
-      closed := v8,
+      unfolded := hm8,
+      rules := hm9,
+      infer := t16,
+      types := hm10,
+      checked := t17,
+      props := hm11,
+      closed := v9,
       equal := a,
-      unequal := a,
-      incongruent := a,
-      scopes := hm11,
+      unequal := a1,
+      incongruent := a2,
+      scopes := hm12,
       last_scope := (alloc.vec.Vec.new Std.U32, false, false, 0#u32),
-      native := hm12,
-      signatures := hm13,
+      native := hm13,
+      signatures := hm14,
       generation := none,
       verdict_known := nbe.Known.NONE
     }
@@ -6945,6 +7007,9 @@ def nbe.Engine.new
   let t1 ←
     table.Table.Insts.CoreDefaultDefault.default nbe.V.Insts.CoreMarkerCopy
       nbe.V.Insts.CoreDefaultDefault
+  let t2 ←
+    table.Table.Insts.CoreDefaultDefault.default nbe.V.Insts.CoreMarkerCopy
+      nbe.V.Insts.CoreDefaultDefault
   let b2 ← limits.Budget.unlimited
   ok
     {
@@ -6958,7 +7023,7 @@ def nbe.Engine.new
       locals := (alloc.vec.Vec.new (Std.U32 × (Option Std.U32))),
       local_binders := (alloc.vec.Vec.new (Std.U32 × Std.U32)),
       local_infer := t1,
-      local_eval := t1,
+      local_eval := t2,
       local_values := (alloc.vec.Vec.new (Option nbe.V)),
       scope := scope1,
       unsafe_,
@@ -7838,9 +7903,10 @@ def term.Terms.abstract_range.go
         (Pair.Insts.CoreCmpEq core.cmp.EqU32 core.cmp.EqU32) cache (e, depth)
     match o with
     | none =>
+      let s1 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref t
       let i1 ← lift (UScalar.cast .Usize e)
       let n ←
-        verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s.nodes i1
+        verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s1.nodes i1
       let n1 ← expr_ast.Node.Insts.CoreCloneClone.clone n
       match n1 with
       | expr_ast.Node.Free i2 =>
@@ -9026,7 +9092,10 @@ def builtins.expected_type
                                           } prop none none
                                       let (b15, ck2) ←
                                         check.Checker.local ck1 prop none none
-                                      if b14
+                                      let b16 ←
+                                        Str.Insts.CoreCmpPartialEqStr.eq «name»
+                                          (toStr "Iff")
+                                      if b16
                                       then
                                         let s4 ←
                                           lift (Array.to_slice
@@ -9049,10 +9118,10 @@ def builtins.expected_type
                                               (Array.make 2#usize [ a, b15 ]))
                                           let (iff, t5) ←
                                             term.Terms.apps ck3.en.t val s5
-                                          let b16 ←
+                                          let b17 ←
                                             Str.Insts.CoreCmpPartialEqStr.eq
                                               «name» (toStr "Iff.intro")
-                                          if b16
+                                          if b17
                                           then
                                             let (x, ck4) ←
                                               check.Checker.local
@@ -9144,7 +9213,10 @@ def builtins.expected_type
                                 check.Checker.local
                                   { ck with en := { ck.en with t := t4 } }
                                   sort_u none none
-                              if b11
+                              let b12 ←
+                                Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr
+                                  "Nonempty")
+                              if b12
                               then
                                 let s3 ←
                                   lift (Array.to_slice
@@ -9162,10 +9234,10 @@ def builtins.expected_type
                                 match r with
                                 | core.result.Result.Ok val =>
                                   let (ne, t5) ← term.Terms.app ck2.en.t val a
-                                  let b12 ←
+                                  let b13 ←
                                     Str.Insts.CoreCmpPartialEqStr.eq «name»
                                       (toStr "Nonempty.intro")
-                                  if b12
+                                  if b13
                                   then
                                     let (x, ck3) ←
                                       check.Checker.local
@@ -9206,7 +9278,9 @@ def builtins.expected_type
                             { ck with en := { ck.en with t := t4 } } sort_u
                             none none
                         let (x, ck2) ← check.Checker.local ck1 a none none
-                        if b9
+                        let b10 ←
+                          Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr "Eq")
+                        if b10
                         then
                           let (y, ck3) ← check.Checker.local ck2 a none none
                           let s2 ←
@@ -9550,21 +9624,22 @@ def builtins.validate
                 match d.kind with
                 | env.Kind.Constructor induct params fields =>
                   do
+                  let a2 ← env.Environment.impl.names env1
                   let i2 ← lift (UScalar.cast .Usize induct)
-                  let a2 ←
-                    verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index a
+                  let a3 ←
+                    verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index a2
                       i2
-                  let s2 ← lift (alloc.sync.Arc.as_ref a2)
+                  let s2 ← lift (alloc.sync.Arc.as_ref a3)
                   let b ←
                     core.cmp.impls.PartialEqShared.ne
                       Str.Insts.CoreCmpPartialEqStr s2 parent
                   if b
                   then
-                    let a3 ←
+                    let a4 ←
                       core.fmt.rt.Argument.new_display
                         (Shared0T.Insts.CoreFmtDisplay
                         Str.Insts.CoreFmtDisplay) «name»
-                    let a4 ←
+                    let a5 ←
                       core.fmt.Arguments.new
                         (Array.make 34#usize [
                           31#u8, 114#u8, 101#u8, 115#u8, 101#u8, 114#u8,
@@ -9573,8 +9648,8 @@ def builtins.validate
                           111#u8, 114#u8, 32#u8, 109#u8, 105#u8, 115#u8,
                           109#u8, 97#u8, 116#u8, 99#u8, 104#u8, 58#u8, 32#u8,
                           192#u8, 0#u8
-                          ]) (Array.make 1#usize [ a3 ])
-                    let s3 ← alloc.fmt.format a4
+                          ]) (Array.make 1#usize [ a4 ])
+                    let s3 ← alloc.fmt.format a5
                     let s4 ← core.hint.must_use s3
                     let e ←
                       core.convert.IntoFrom.into
@@ -9584,11 +9659,11 @@ def builtins.validate
                   else
                     if params != np
                     then
-                      let a3 ←
+                      let a4 ←
                         core.fmt.rt.Argument.new_display
                           (Shared0T.Insts.CoreFmtDisplay
                           Str.Insts.CoreFmtDisplay) «name»
-                      let a4 ←
+                      let a5 ←
                         core.fmt.Arguments.new
                           (Array.make 34#usize [
                             31#u8, 114#u8, 101#u8, 115#u8, 101#u8, 114#u8,
@@ -9597,8 +9672,8 @@ def builtins.validate
                             116#u8, 111#u8, 114#u8, 32#u8, 109#u8, 105#u8,
                             115#u8, 109#u8, 97#u8, 116#u8, 99#u8, 104#u8,
                             58#u8, 32#u8, 192#u8, 0#u8
-                            ]) (Array.make 1#usize [ a3 ])
-                      let s3 ← alloc.fmt.format a4
+                            ]) (Array.make 1#usize [ a4 ])
+                      let s3 ← alloc.fmt.format a5
                       let s4 ← core.hint.must_use s3
                       let e ←
                         core.convert.IntoFrom.into
@@ -9608,11 +9683,11 @@ def builtins.validate
                     else
                       if fields != nf
                       then
-                        let a3 ←
+                        let a4 ←
                           core.fmt.rt.Argument.new_display
                             (Shared0T.Insts.CoreFmtDisplay
                             Str.Insts.CoreFmtDisplay) «name»
-                        let a4 ←
+                        let a5 ←
                           core.fmt.Arguments.new
                             (Array.make 34#usize [
                               31#u8, 114#u8, 101#u8, 115#u8, 101#u8, 114#u8,
@@ -9621,8 +9696,8 @@ def builtins.validate
                               116#u8, 111#u8, 114#u8, 32#u8, 109#u8, 105#u8,
                               115#u8, 109#u8, 97#u8, 116#u8, 99#u8, 104#u8,
                               58#u8, 32#u8, 192#u8, 0#u8
-                              ]) (Array.make 1#usize [ a3 ])
-                        let s3 ← alloc.fmt.format a4
+                              ]) (Array.make 1#usize [ a4 ])
+                        let s3 ← alloc.fmt.format a5
                         let s4 ← core.hint.must_use s3
                         let e ←
                           core.convert.IntoFrom.into
@@ -9843,9 +9918,10 @@ def native.bitwise_function
         verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s.nodes i
       match n with
       | expr_ast.Node.App head f =>
+        let s1 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref t
         let i1 ← lift (UScalar.cast .Usize head)
         let n1 ←
-          verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s.nodes i1
+          verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s1.nodes i1
         match n1 with
         | expr_ast.Node.Const c _ =>
           if c = bitwise
@@ -10077,8 +10153,11 @@ def native.fix_functional
         let i := Slice.len s1
         if i != 4#usize
         then ok none
-        else let i1 ← Slice.index_usize s1 3#usize
-             ok (some (domain, i1))
+        else
+          let s2 ←
+            small_args.Arguments.Insts.CoreOpsDerefDerefSliceU32.deref args
+          let i1 ← Slice.index_usize s2 3#usize
+          ok (some (domain, i1))
       | Sum.inr o1 => ok o1
     | _ => ok none
   | none => ok none
@@ -10351,9 +10430,8 @@ def verified_universe.classify_loop
   let i := Slice.len poly
   if index < i
   then
-    let p ← Slice.index_usize poly index
-    let (key, _) := p
-    let (_, offset) := p
+    let (key, _) ← Slice.index_usize poly index
+    let (_, offset) ← Slice.index_usize poly index
     if offset > 0#u32
     then ok (Sum.inl ())
     else
@@ -10393,9 +10471,8 @@ def verified_universe.increment_loop
   let i := Slice.len poly
   if index < i
   then
-    let p ← Slice.index_usize poly index
-    let (key, _) := p
-    let (_, offset) := p
+    let (key, _) ← Slice.index_usize poly index
+    let (_, offset) ← Slice.index_usize poly index
     let o ← lift (U32.checked_add offset 1#u32)
     match o with
     | some val =>
@@ -10525,9 +10602,8 @@ def verified_universe.lookup
   if start = i
   then ok none
   else
-    let p ← Slice.index_usize choices start
-    let (key, _) := p
-    let (_, bit) := p
+    let (key, _) ← Slice.index_usize choices start
+    let (_, bit) ← Slice.index_usize choices start
     if key = «name»
     then ok (some bit)
     else
@@ -11538,7 +11614,40 @@ def nbe.Engine.absent_arguments_loop1
         let i11 ← lift (i10 &&& 1#u64)
         if i11 = 0#u64
         then
-          let i12 ← nbe.View.mask v6 rest
+          let v7 ←
+            nbe.Engine.view
+              {
+                self
+                  with
+                  t,
+                  env := e,
+                  context := c,
+                  s,
+                  params := v,
+                  locals := v1,
+                  local_binders := v2,
+                  local_infer := t1,
+                  local_eval := t2,
+                  local_values := v3,
+                  scope := i,
+                  unsafe_ := b,
+                  known := k,
+                  string_expansion_supported := o,
+                  eager := b1,
+                  native := n,
+                  wanted := o1,
+                  d := i1,
+                  depth := i2,
+                  depth_limit := i3,
+                  budget := b2,
+                  admission := a,
+                  in_whnf := b3,
+                  first_trial_env := i4,
+                  trial_evals := v4,
+                  probe := o2,
+                  aborted := b4
+              }
+          let i12 ← nbe.View.mask v7 rest
           let i13 ← lift (i12 &&& 1#u64)
           if i13 = 0#u64
           then
@@ -11596,7 +11705,8 @@ def nbe.Engine.absent_arguments
               self.depth_limit self.budget self.admission self.in_whnf
               self.first_trial_env self.trial_evals self.probe self.aborted
               value 0#i32
-          let used ← nbe.View.mask v body
+          let v1 ← nbe.Engine.view self
+          let used ← nbe.View.mask v1 body
           if used = scope_backend.ALL_VARIABLES
           then ok (0#u64, self)
           else
@@ -11679,9 +11789,10 @@ def nbe.Engine.levels_eq_loop
     let v ← nbe.Engine.view self
     let s ← nbe.View.levels v a
     let u ← Slice.index_usize s i
-    let s1 ← nbe.View.levels v b
-    let v1 ← Slice.index_usize s1 i
-    let (b1, self1) ← nbe.Engine.level_eq self u v1
+    let v1 ← nbe.Engine.view self
+    let s1 ← nbe.View.levels v1 b
+    let v2 ← Slice.index_usize s1 i
+    let (b1, self1) ← nbe.Engine.level_eq self u v2
     if b1
     then nbe.Engine.levels_eq_loop iter1 self1 a b
     else ok (Sum.inr self1)
@@ -11700,7 +11811,8 @@ def nbe.Engine.levels_eq
     let v ← nbe.Engine.view self
     let s ← nbe.View.levels v a
     let n := Slice.len s
-    let s1 ← nbe.View.levels v b
+    let v1 ← nbe.Engine.view self
+    let s1 ← nbe.View.levels v1 b
     let i := Slice.len s1
     if n != i
     then ok (false, self)
@@ -11820,10 +11932,11 @@ def nbe.Engine.same_head
   := do
   let v ← nbe.Engine.view self
   let v1 ← nbe.View.val v x
-  let v2 ← nbe.View.val v y
+  let v2 ← nbe.Engine.view self
+  let v3 ← nbe.View.val v2 y
   match v1 with
   | nbe.Val.Neutral hx _ =>
-    match v2 with
+    match v3 with
     | nbe.Val.Neutral hy _ =>
       match hx with
       | nbe.Head.Const a la _ =>
@@ -11943,9 +12056,10 @@ def nbe.Engine.nat_predecessor
   let v2 ← nbe.View.val v1 v
   match v2 with
   | nbe.Val.Neutral _ sp =>
-    let s ← nbe.View.args v1 sp
-    let v3 ← Slice.index_usize s 0#usize
-    ok (v3, self)
+    let v3 ← nbe.Engine.view self
+    let s ← nbe.View.args v3 sp
+    let v4 ← Slice.index_usize s 0#usize
+    ok (v4, self)
   | nbe.Val.Nat i =>
     let i1 ← lift (UScalar.cast .Usize i)
     let a ←
@@ -12340,15 +12454,16 @@ def nbe.Engine.same_closure
   := do
   let v ← nbe.Engine.view self
   let v1 ← nbe.View.val v x
-  let v2 ← nbe.View.val v y
+  let v2 ← nbe.Engine.view self
+  let v3 ← nbe.View.val v2 y
   let s : _root_.Sum _ ((core.result.Result Bool nbe.Failure) × _) ←
     match v1 with
     | nbe.Val.Lam a e b =>
-      match v2 with
+      match v3 with
       | nbe.Val.Lam c f d => ok (Sum.inl (a, e, b, c, f, d))
       | _ => ok (Sum.inr (core.result.Result.Ok false, self))
     | nbe.Val.Pi a e b =>
-      match v2 with
+      match v3 with
       | nbe.Val.Pi c f d => ok (Sum.inl (a, e, b, c, f, d))
       | _ => ok (Sum.inr (core.result.Result.Ok false, self))
     | _ => ok (Sum.inr (core.result.Result.Ok false, self))
@@ -12376,18 +12491,20 @@ def nbe.Engine.same_closure
           if en.subst != en1.subst
           then ok (core.result.Result.Ok false, self)
           else
-            let v3 ← nbe.Engine.view self
-            let md ← nbe.View.mask v3 a
-            let mb ← nbe.View.mask v3 b
+            let v4 ← nbe.Engine.view self
+            let md ← nbe.View.mask v4 a
+            let v5 ← nbe.Engine.view self
+            let mb ← nbe.View.mask v5 b
             if md = scope_backend.ALL_VARIABLES
             then ok (core.result.Result.Ok false, self)
             else
               if mb = scope_backend.ALL_VARIABLES
               then ok (core.result.Result.Ok false, self)
               else
+                let v6 ← nbe.Engine.view self
                 let i2 ← lift (Std.UScalar.wrapping_shr_IScalar mb 1#i32)
                 let i3 ← lift (md ||| i2)
-                let r ← nbe.View.env_agree v3 e f i3
+                let r ← nbe.View.env_agree v6 e f i3
                 ok (r, self)
   | Sum.inr p => ok p
 
@@ -12478,11 +12595,13 @@ def nbe.Engine.binds_unused
   let v1 ← nbe.View.val v p
   match v1 with
   | nbe.Val.Pi _ _ body =>
-    let i ← nbe.View.mask v body
+    let v2 ← nbe.Engine.view self
+    let i ← nbe.View.mask v2 body
     let i1 ← lift (i &&& 1#u64)
     ok (decide (i1 = 0#u64), self)
   | nbe.Val.LamType _ _ body =>
-    let i ← nbe.View.mask v body
+    let v2 ← nbe.Engine.view self
+    let i ← nbe.View.mask v2 body
     let i1 ← lift (i &&& 1#u64)
     ok (decide (i1 = 0#u64), self)
   | _ => ok (false, self)
@@ -12818,12 +12937,14 @@ def nbe.Engine.check_constant
   match r with
   | core.result.Result.Ok val =>
     let i := alloc.vec.Vec.len val.params
-    let s ← nbe.View.levels v levels
+    let v1 ← nbe.Engine.view self
+    let s ← nbe.View.levels v1 levels
     let i1 := Slice.len s
     if i != i1
     then
       let i2 := alloc.vec.Vec.len val.params
-      let s1 ← nbe.View.levels v levels
+      let v2 ← nbe.Engine.view self
+      let s1 ← nbe.View.levels v2 levels
       let i3 := Slice.len s1
       let e ← error.universe_arity self.env n i2 i3
       let f ←
@@ -12838,7 +12959,8 @@ def nbe.Engine.check_constant
           then ok (Sum.inl ())
           else
             do
-            let args ← nbe.View.name v n
+            let v2 ← nbe.Engine.view self
+            let args ← nbe.View.name v2 n
             let a ←
               core.fmt.rt.Argument.new_display (Shared0T.Insts.CoreFmtDisplay
                 Str.Insts.CoreFmtDisplay) args
@@ -12869,7 +12991,8 @@ def nbe.Engine.check_constant
             then ok (Sum.inl ())
             else
               do
-              let args ← nbe.View.name v n
+              let v2 ← nbe.Engine.view self
+              let args ← nbe.View.name v2 n
               let a ←
                 core.fmt.rt.Argument.new_display (Shared0T.Insts.CoreFmtDisplay
                   Str.Insts.CoreFmtDisplay) args
@@ -12898,7 +13021,8 @@ def nbe.Engine.check_constant
           else ok (Sum.inl ())
         match s2 with
         | Sum.inl _ =>
-          let s3 ← nbe.View.levels v levels
+          let v2 ← nbe.Engine.view self
+          let s3 ← nbe.View.levels v2 levels
           let i2 ← core.slice.Slice.iter s3
           let (b, _) ←
             core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.any
@@ -12906,8 +13030,8 @@ def nbe.Engine.check_constant
               i2 (self.s.u, self.params)
           if b
           then
-            let v1 ← nbe.Engine.view self
-            let s4 ← nbe.View.levels v1 levels
+            let v3 ← nbe.Engine.view self
+            let s4 ← nbe.View.levels v3 levels
             let i3 ← core.slice.Slice.iter s4
             let (o, _) ←
               core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.find
@@ -14161,7 +14285,40 @@ def nbe.Engine.closed_loop_loop
                   | nbe.Head.Proj _ _ s4 =>
                     alloc.vec.Vec.push todo3 (s4, false)
                   | _ => ok todo3
-                let todo5 ← nbe.View.push_spine_args v6 sp todo4
+                let v8 ←
+                  nbe.Engine.view
+                    {
+                      self
+                        with
+                        t,
+                        env := e,
+                        context := c,
+                        s,
+                        params := v,
+                        locals := v1,
+                        local_binders := v2,
+                        local_infer := t1,
+                        local_eval := t2,
+                        local_values := v3,
+                        scope := i,
+                        unsafe_ := b,
+                        known := k,
+                        string_expansion_supported := o,
+                        eager := b1,
+                        native := n,
+                        wanted := o1,
+                        d := i1,
+                        depth := i2,
+                        depth_limit := i3,
+                        budget := b2,
+                        admission := a,
+                        in_whnf := b3,
+                        first_trial_env := i4,
+                        trial_evals := v4,
+                        probe := o2,
+                        aborted := b4
+                    }
+                let todo5 ← nbe.View.push_spine_args v8 sp todo4
                 ok (Sum.inr (Sum.inl (s.closed, todo5)))
               | Sum.inr p1 => ok (Sum.inr (Sum.inr p1))
             | nbe.Val.Lam _ env1 _ => ok (Sum.inl (todo1, env1))
@@ -14182,9 +14339,75 @@ def nbe.Engine.closed_loop_loop
               do
               let (todo2, env1) := p1
               let todo3 ← alloc.vec.Vec.push todo2 (v5, true)
-              let todo4 ← nbe.View.push_env_values v6 env1 todo3
-              let v8 ← nbe.View.val v6 v5
-              match v8 with
+              let v8 ←
+                nbe.Engine.view
+                  {
+                    self
+                      with
+                      t,
+                      env := e,
+                      context := c,
+                      s,
+                      params := v,
+                      locals := v1,
+                      local_binders := v2,
+                      local_infer := t1,
+                      local_eval := t2,
+                      local_values := v3,
+                      scope := i,
+                      unsafe_ := b,
+                      known := k,
+                      string_expansion_supported := o,
+                      eager := b1,
+                      native := n,
+                      wanted := o1,
+                      d := i1,
+                      depth := i2,
+                      depth_limit := i3,
+                      budget := b2,
+                      admission := a,
+                      in_whnf := b3,
+                      first_trial_env := i4,
+                      trial_evals := v4,
+                      probe := o2,
+                      aborted := b4
+                  }
+              let todo4 ← nbe.View.push_env_values v8 env1 todo3
+              let v9 ←
+                nbe.Engine.view
+                  {
+                    self
+                      with
+                      t,
+                      env := e,
+                      context := c,
+                      s,
+                      params := v,
+                      locals := v1,
+                      local_binders := v2,
+                      local_infer := t1,
+                      local_eval := t2,
+                      local_values := v3,
+                      scope := i,
+                      unsafe_ := b,
+                      known := k,
+                      string_expansion_supported := o,
+                      eager := b1,
+                      native := n,
+                      wanted := o1,
+                      d := i1,
+                      depth := i2,
+                      depth_limit := i3,
+                      budget := b2,
+                      admission := a,
+                      in_whnf := b3,
+                      first_trial_env := i4,
+                      trial_evals := v4,
+                      probe := o2,
+                      aborted := b4
+                  }
+              let v10 ← nbe.View.val v9 v5
+              match v10 with
               | nbe.Val.LamType domain _ _ =>
                 let todo5 ← alloc.vec.Vec.push todo4 (domain, false)
                 ok (Sum.inl (s.closed, todo5))
@@ -14536,13 +14759,17 @@ def nbe.Engine.list
               (BoxSlice.Insts.CoreConvertFromShared0Slice core.clone.CloneU32)
               levels
           let v ← alloc.vec.Vec.push self.s.lists s1
+          let s2 ←
+            core.convert.IntoFrom.into
+              (BoxSlice.Insts.CoreConvertFromShared0Slice core.clone.CloneU32)
+              levels
           let (_, hm) ←
             std.collections.hash.map.HashMap.insert (Box.Insts.CoreCmpEq
               alloc.alloc.Global (Slice.Insts.CoreCmpEq core.cmp.EqU32))
               (Box.Insts.CoreHashHash alloc.alloc.Global
               (Slice.Insts.CoreHashHash U32.Insts.CoreHashHash))
               rustc_hash.FxBuildHasher.Insts.CoreHashBuildHasherFxHasher
-              self.s.list_ids s1 i1
+              self.s.list_ids s2 i1
           ok (i1,
             { self with s := { self.s with lists := v, list_ids := hm } })
         | some l => ok (l, self)
@@ -14612,15 +14839,17 @@ def nbe.Engine.nat_constructor
   let b ← num_bigint.biguint.BigUint.Insts.Num_traitsIdentitiesZero.is_zero n
   if b
   then
-    let r ← nbe.View.impl.known v1 self.known.nat_zero (toStr "Nat.zero")
+    let v2 ← nbe.Engine.view self
+    let r ← nbe.View.impl.known v2 self.known.nat_zero (toStr "Nat.zero")
     match r with
     | core.result.Result.Ok val =>
       let s ← lift (Array.to_slice (Std.Array.empty Std.U32))
-      let (v2, self1) ← nbe.Engine.named self val s
-      ok (core.result.Result.Ok v2, self1)
+      let (v3, self1) ← nbe.Engine.named self val s
+      ok (core.result.Result.Ok v3, self1)
     | core.result.Result.Err e => ok (core.result.Result.Err e, self)
   else
-    let r ← nbe.View.impl.known v1 self.known.nat_succ (toStr "Nat.succ")
+    let v2 ← nbe.Engine.view self
+    let r ← nbe.View.impl.known v2 self.known.nat_succ (toStr "Nat.succ")
     match r with
     | core.result.Result.Ok val =>
       let s ← lift (Array.to_slice (Std.Array.empty Std.U32))
@@ -14630,8 +14859,8 @@ def nbe.Engine.nat_constructor
         num_bigint.biguint.BigUint.Insts.CoreOpsArithSubBigUintBigUint.sub n
           bu1
       let (pred, self2) ← nbe.Engine.nat self1 bu2
-      let (v2, self3) ← nbe.Engine.neutral_apply self2 succ pred
-      ok (core.result.Result.Ok v2, self3)
+      let (v3, self3) ← nbe.Engine.neutral_apply self2 succ pred
+      ok (core.result.Result.Ok v3, self3)
     | core.result.Result.Err e => ok (core.result.Result.Err e, self)
 
 /-- [leap_kernel::nbe::string_schema::{leap_kernel::nbe::string_schema::Syntax<'_0>}::pi]:
@@ -15982,9 +16211,10 @@ def nbe.string_schema.of_list_shape
     match n with
     | expr_ast.Node.Lam _ body =>
       let head ← nbe.string_schema.of_list_shape_loop t body
+      let s1 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref t
       let i1 ← lift (UScalar.cast .Usize head)
       let n1 ←
-        verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s.nodes i1
+        verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s1.nodes i1
       match n1 with
       | expr_ast.Node.Const c _ =>
         let m ← env.Environment.impl.decls env1
@@ -16212,15 +16442,18 @@ def nbe.Engine.string_parts
     let r1 ← nbe.View.impl.known v1 self.known.list_nil (toStr "List.nil")
     match r1 with
     | core.result.Result.Ok val1 =>
-      let r2 ← nbe.View.impl.known v1 self.known.list_cons (toStr "List.cons")
+      let v2 ← nbe.Engine.view self
+      let r2 ← nbe.View.impl.known v2 self.known.list_cons (toStr "List.cons")
       match r2 with
       | core.result.Result.Ok val2 =>
+        let v3 ← nbe.Engine.view self
         let r3 ←
-          nbe.View.impl.known v1 self.known.char_of_nat (toStr "Char.ofNat")
+          nbe.View.impl.known v3 self.known.char_of_nat (toStr "Char.ofNat")
         match r3 with
         | core.result.Result.Ok val3 =>
+          let v4 ← nbe.Engine.view self
           let r4 ←
-            nbe.View.impl.known v1 self.known.string_of_list (toStr
+            nbe.View.impl.known v4 self.known.string_of_list (toStr
               "String.ofList")
           match r4 with
           | core.result.Result.Ok val4 =>
@@ -16723,17 +16956,19 @@ def nbe.Engine.extend
               { self.s with frame_values := v1, extended := ei } parent
           if base_node.len > 0#u32
           then
-            let i13 ← lift (~~~ i8)
-            let i14 ← lift (base_node.frame_start &&& i13)
-            let bstart ← lift (UScalar.cast .Usize i14)
+            let i13 ← nbe.DENSE_FRAME
+            let i14 ← lift (~~~ i13)
+            let i15 ← lift (base_node.frame_start &&& i14)
+            let bstart ← lift (UScalar.cast .Usize i15)
             let blen ← lift (UScalar.cast .Usize base_node.len)
-            let i15 ← lift (Std.Usize.wrapping_add bstart blen)
+            let i16 ← lift (Std.Usize.wrapping_add bstart blen)
             let v2 ←
               alloc.vec.Vec.extend_from_within alloc.alloc.Global
                 nbe.V.Insts.CoreCloneClone
                 (core.ops.range.Range.Insts.CoreOpsRangeRangeBounds Std.Usize)
-                s1.frame_values { start := bstart, «end» := i15 }
-            let i16 ← lift (start ||| i8)
+                s1.frame_values { start := bstart, «end» := i16 }
+            let i17 ← nbe.DENSE_FRAME
+            let i18 ← lift (start ||| i17)
             let envs ←
               alloc.vec.Vec.push s1.envs
                 {
@@ -16742,7 +16977,7 @@ def nbe.Engine.extend
                     parent := parent,
                     value,
                     len,
-                    frame_start := i16,
+                    frame_start := i18,
                     base := i3,
                     presence := scope_backend.ALL_VARIABLES,
                     pruned := nbe.ROOT,
@@ -16756,7 +16991,8 @@ def nbe.Engine.extend
                   s := { s1 with envs, frame_values := v2, extended := ei1 }
               })
           else
-            let i13 ← lift (start ||| i8)
+            let i13 ← nbe.DENSE_FRAME
+            let i14 ← lift (start ||| i13)
             let envs ←
               alloc.vec.Vec.push s1.envs
                 {
@@ -16765,7 +17001,7 @@ def nbe.Engine.extend
                     parent := parent,
                     value,
                     len,
-                    frame_start := i13,
+                    frame_start := i14,
                     base := i3,
                     presence := scope_backend.ALL_VARIABLES,
                     pruned := nbe.ROOT,
@@ -17164,10 +17400,11 @@ def nbe.Engine.prune_sparse_loop0_loop1
   := do
   if i < «end»
   then
-    let (i1, v) ← Slice.index_usize values i
+    let (i1, _) ← Slice.index_usize values i
     let i2 ← lift (Std.U32.wrapping_sub i1 base)
     let i3 ← lift (Std.U64.wrapping_shl 1#u64 i2)
     let mask1 ← lift (mask ||| i3)
+    let (_, v) ← Slice.index_usize values i
     let v1 ← alloc.vec.Vec.push e.s.frame_values v
     let i4 ← lift (Std.Usize.wrapping_add i 1#usize)
     nbe.Engine.prune_sparse_loop0_loop1 values
@@ -17452,7 +17689,40 @@ def nbe.Engine.exact_vars_loop0
             if ready
             then
               do
-              let n1 ← nbe.View.node v5 e2
+              let v6 ←
+                nbe.Engine.view
+                  {
+                    self
+                      with
+                      t,
+                      env := e,
+                      context := c,
+                      s,
+                      params := v,
+                      locals := v1,
+                      local_binders := v2,
+                      local_infer := t1,
+                      local_eval := t2,
+                      local_values := v3,
+                      scope := i,
+                      unsafe_ := b,
+                      known := k,
+                      string_expansion_supported := o,
+                      eager := b1,
+                      native := n,
+                      wanted := o1,
+                      d := i1,
+                      depth := i2,
+                      depth_limit := i3,
+                      budget := b2,
+                      admission := a,
+                      in_whnf := b3,
+                      first_trial_env := i4,
+                      trial_evals := v4,
+                      probe := o2,
+                      aborted := b4
+                  }
+              let n1 ← nbe.View.node v6 e2
               let s3 : _root_.Sum _ (_ × (alloc.vec.Vec Std.U32)) ←
                 match n1 with
                 | expr_ast.Node.Bound i5 =>
@@ -17483,7 +17753,7 @@ def nbe.Engine.exact_vars_loop0
                   ok (Sum.inr (ret1, vars1))
                 | expr_ast.Node.Lam a1 b6 => ok (Sum.inl (ret1, a1, b6))
                 | expr_ast.Node.Pi a1 b6 => ok (Sum.inl (ret1, a1, b6))
-                | expr_ast.Node.Let a1 v6 b6 =>
+                | expr_ast.Node.Let a1 v7 b6 =>
                   do
                   let o4 ←
                     std.collections.hash.map.HashMap.get core.cmp.EqU32
@@ -17498,8 +17768,8 @@ def nbe.Engine.exact_vars_loop0
                       U32.Insts.CoreHashHash
                       rustc_hash.FxBuildHasher.Insts.CoreHashBuildHasherFxHasher
                       (core.borrow.Borrow.Blanket Std.U32)
-                      U32.Insts.CoreHashHash core.cmp.EqU32 s.exact_vars v6
-                  let v7 ←
+                      U32.Insts.CoreHashHash core.cmp.EqU32 s.exact_vars v7
+                  let v8 ←
                     core.option.Option.expect o5 (toStr "cached variable set")
                   let o6 ←
                     std.collections.hash.map.HashMap.get core.cmp.EqU32
@@ -17510,7 +17780,7 @@ def nbe.Engine.exact_vars_loop0
                   let b7 ←
                     core.option.Option.expect o6 (toStr "cached variable set")
                   let vars ← alloc.vec.CloneVec.clone core.clone.CloneU32 a2
-                  let s4 := alloc.vec.Vec.deref v7
+                  let s4 := alloc.vec.Vec.deref v8
                   let vars1 ← nbe.union_vars vars s4 0#u32
                   let s5 := alloc.vec.Vec.deref b7
                   let vars2 ← nbe.union_vars vars1 s5 1#u32
@@ -17523,9 +17793,9 @@ def nbe.Engine.exact_vars_loop0
                       rustc_hash.FxBuildHasher.Insts.CoreHashBuildHasherFxHasher
                       (core.borrow.Borrow.Blanket Std.U32)
                       U32.Insts.CoreHashHash core.cmp.EqU32 s.exact_vars a1
-                  let v6 ←
+                  let v7 ←
                     core.option.Option.expect o4 (toStr "cached variable set")
-                  let vars ← alloc.vec.CloneVec.clone core.clone.CloneU32 v6
+                  let vars ← alloc.vec.CloneVec.clone core.clone.CloneU32 v7
                   ok (Sum.inr (ret1, vars))
                 | _ => ok (Sum.inr (ret1, alloc.vec.Vec.new Std.U32))
               let (todo, vars) ←
@@ -17558,16 +17828,49 @@ def nbe.Engine.exact_vars_loop0
             else
               do
               let ret2 ← alloc.vec.Vec.push ret1 (e2, true)
-              let n1 ← nbe.View.node v5 e2
+              let v6 ←
+                nbe.Engine.view
+                  {
+                    self
+                      with
+                      t,
+                      env := e,
+                      context := c,
+                      s,
+                      params := v,
+                      locals := v1,
+                      local_binders := v2,
+                      local_infer := t1,
+                      local_eval := t2,
+                      local_values := v3,
+                      scope := i,
+                      unsafe_ := b,
+                      known := k,
+                      string_expansion_supported := o,
+                      eager := b1,
+                      native := n,
+                      wanted := o1,
+                      d := i1,
+                      depth := i2,
+                      depth_limit := i3,
+                      budget := b2,
+                      admission := a,
+                      in_whnf := b3,
+                      first_trial_env := i4,
+                      trial_evals := v4,
+                      probe := o2,
+                      aborted := b4
+                  }
+              let n1 ← nbe.View.node v6 e2
               let s3 ←
                 match n1 with
                 | expr_ast.Node.App a1 b6 => ok (Sum.inl (a1, b6))
                 | expr_ast.Node.Lam a1 b6 => ok (Sum.inl (a1, b6))
                 | expr_ast.Node.Pi a1 b6 => ok (Sum.inl (a1, b6))
-                | expr_ast.Node.Let a1 v6 b6 =>
+                | expr_ast.Node.Let a1 v7 b6 =>
                   do
                   let ret3 ← alloc.vec.Vec.push ret2 (b6, false)
-                  let ret4 ← alloc.vec.Vec.push ret3 (v6, false)
+                  let ret4 ← alloc.vec.Vec.push ret3 (v7, false)
                   let ret5 ← alloc.vec.Vec.push ret4 (a1, false)
                   ok (Sum.inr ret5)
                 | expr_ast.Node.Proj _ _ a1 =>
@@ -17582,7 +17885,7 @@ def nbe.Engine.exact_vars_loop0
                   let (a1, b6) := p1
                   let ret3 ← alloc.vec.Vec.push ret2 (b6, false)
                   alloc.vec.Vec.push ret3 (a1, false)
-                | Sum.inr v6 => ok v6
+                | Sum.inr v7 => ok v7
               ok (Sum.inr todo)
         match s2 with
         | Sum.inl p1 =>
@@ -18121,8 +18424,9 @@ def nbe.Engine.prune
           let r ← nbe.View.lookup v env1 i6
           match r with
           | core.result.Result.Ok val =>
+            let v1 ← nbe.Engine.view self
             let i7 ← core.num.U64.trailing_zeros m1
-            let r1 ← nbe.View.lookup v env1 i7
+            let r1 ← nbe.View.lookup v1 env1 i7
             match r1 with
             | core.result.Result.Ok val1 =>
               let s ← lift (Array.to_slice (Array.make 2#usize [ val, val1 ]))
@@ -18131,11 +18435,11 @@ def nbe.Engine.prune
               let (node1, index_mut_back) ←
                 alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
                   nbe.EnvNode) self1.s.envs i8
-              let v1 :=
+              let v2 :=
                 index_mut_back
                   { node1 with pruned := f, pruned_before := node1.pruned }
               ok (core.result.Result.Ok f,
-                { self1 with s := { self1.s with envs := v1 } })
+                { self1 with s := { self1.s with envs := v2 } })
             | core.result.Result.Err e => ok (core.result.Result.Err e, self)
           | core.result.Result.Err e => ok (core.result.Result.Err e, self)
         else
@@ -19021,8 +19325,9 @@ def nbe.Engine.subst_root
   let r ← nbe.View.decl v n
   match r with
   | core.result.Result.Ok val =>
+    let v1 ← nbe.Engine.view self
     let s := alloc.vec.Vec.deref val.params
-    let b ← nbe.View.identity_levels v s levels
+    let b ← nbe.View.identity_levels v1 s levels
     if b
     then ok (core.result.Result.Ok nbe.ROOT, self)
     else
@@ -19036,7 +19341,7 @@ def nbe.Engine.subst_root
         let s1 ← nbe.id i
         let i1 := alloc.vec.Vec.len self.s.envs
         let i2 ← nbe.id i1
-        let v1 ←
+        let v2 ←
           alloc.vec.Vec.push self.s.envs
             ({
                parent := i2,
@@ -19049,10 +19354,10 @@ def nbe.Engine.subst_root
                pruned := nbe.ROOT,
                pruned_before := nbe.ROOT
              } : nbe.EnvNode)
-        let v2 ← alloc.vec.CloneVec.clone core.clone.CloneU32 val.params
+        let v3 ← alloc.vec.CloneVec.clone core.clone.CloneU32 val.params
         let a ←
-          core.convert.IntoFrom.into (core.convert.FromArcSliceVec Std.U32) v2
-        let v3 ←
+          core.convert.IntoFrom.into (core.convert.FromArcSliceVec Std.U32) v3
+        let v4 ←
           alloc.vec.Vec.push self.s.substs
             ({ params := a, levels := levels, root := i2 } : nbe.Subst)
         let t ←
@@ -19062,7 +19367,7 @@ def nbe.Engine.subst_root
           {
             self
               with
-              s := { self.s with envs := v1, substs := v3, subst_ids := t }
+              s := { self.s with envs := v2, substs := v4, subst_ids := t }
           })
       | some s1 =>
         let i ← lift (UScalar.cast .Usize s1)
@@ -21609,8 +21914,10 @@ theorem nbe.evaluatorMono4 {recursionDomain : Type} [Lean.Order.PartialOrder rec
   let v ← nbe.Engine.view self
   let n ← nbe.View.node v e
   match n with
-  | expr_ast.Node.Bound i => let r ← nbe.View.lookup v env1 i
-                             ok (r, self)
+  | expr_ast.Node.Bound i =>
+    let v1 ← nbe.Engine.view self
+    let r ← nbe.View.lookup v1 env1 i
+    ok (r, self)
   | expr_ast.Node.App _ _ => (call6 recursion) self env1 e
   | expr_ast.Node.Lam _ _ => (call6 recursion) self env1 e
   | expr_ast.Node.Pi _ _ => (call6 recursion) self env1 e
@@ -21750,7 +22057,8 @@ theorem nbe.evaluatorMono6 {recursionDomain : Type} [Lean.Order.PartialOrder rec
           ×
           nbe.Engine)) self (env1, e)
     else
-      let root ← nbe.View.root_of v env1
+      let v1 ← nbe.Engine.view self
+      let root ← nbe.View.root_of v1 env1
       let key ← table.pack root e
       let o ←
         table.Table.get nbe.V.Insts.CoreMarkerCopy
@@ -21778,7 +22086,7 @@ theorem nbe.evaluatorMono6 {recursionDomain : Type} [Lean.Order.PartialOrder rec
               nbe.V.Insts.CoreDefaultDefault self1.local_eval key val
           ok (r, { self1 with local_eval := t })
         | core.result.Result.Err _ => ok (r, self1)
-      | some v1 => ok (core.result.Result.Ok v1, self)
+      | some v2 => ok (core.result.Result.Ok v2, self)
   else
     let (r, self1) ← nbe.Engine.fast_key_env_with_meta self env1 e «meta»
     match r with
@@ -21808,9 +22116,10 @@ theorem nbe.evaluatorMono6 {recursionDomain : Type} [Lean.Order.PartialOrder rec
                 nbe.Engine)) self1 (val, e)
           match r1 with
           | core.result.Result.Ok val1 =>
+            let i1 ← table.pack val e
             let t ←
               table.Table.insert nbe.V.Insts.CoreMarkerCopy
-                nbe.V.Insts.CoreDefaultDefault self2.s.eval i val1
+                nbe.V.Insts.CoreDefaultDefault self2.s.eval i1 val1
             ok (r1, { self2 with s := { self2.s with eval := t } })
           | core.result.Result.Err _ => ok (r1, self2)
         | some v1 => ok (core.result.Result.Ok v1, self1)
@@ -22019,14 +22328,15 @@ theorem nbe.evaluatorMono13 {recursionDomain : Type} [Lean.Order.PartialOrder re
             let b1 := core.option.Option.is_some o
             if b1
             then
-              let o1 ← nbe.View.nat_value v2 a
+              let v3 ← nbe.Engine.view self
+              let o1 ← nbe.View.nat_value v3 a
               let bu ← core.option.Option.unwrap o1
               let bu1 ←
                 num_bigint.biguint.BigUint.Insts.Num_traitsIdentitiesOne.one
               let n1 ←
                 Shared0BigUint.Insts.CoreOpsArithAddBigUintBigUint.add bu bu1
-              let (v3, self1) ← nbe.Engine.nat self n1
-              ok (core.result.Result.Ok v3, self1)
+              let (v4, self1) ← nbe.Engine.nat self n1
+              ok (core.result.Result.Ok v4, self1)
             else
               let s ← lift (Array.to_slice (Array.make 1#usize [ a ]))
               let (v3, self1) ← nbe.Engine.neutral_apply_slice self h sp s
@@ -27041,7 +27351,8 @@ theorem nbe.evaluatorMono58 {recursionDomain : Type} [Lean.Order.PartialOrder re
   let v ← nbe.Engine.view self
   let ((head, args), _) ←
     nbe.View.peel_apps v e buf (alloc.vec.Vec.new Std.U32)
-  let n ← nbe.View.node v head
+  let v1 ← nbe.Engine.view self
+  let n ← nbe.View.node v1 head
   let s ←
     match n with
     | expr_ast.Node.Bound _ =>
@@ -27135,8 +27446,8 @@ theorem nbe.evaluatorMono58 {recursionDomain : Type} [Lean.Order.PartialOrder re
                 ok ({ self4 with s := s3 }, l)
               | some l => ok (self, l)
           ok (self2, env1, levels1)
-      let v1 ← nbe.Engine.view self1
-      let «class» ← nbe.View.class v1 n1
+      let v2 ← nbe.Engine.view self1
+      let «class» ← nbe.View.class v2 n1
       let i := Slice.len args
       let b1 ←
         nbe.Class.Insts.CoreCmpPartialEqClass.eq «class» nbe.Class.Constructor
@@ -27156,8 +27467,8 @@ theorem nbe.evaluatorMono58 {recursionDomain : Type} [Lean.Order.PartialOrder re
               let (r, self2) ← (call4 recursion) self1 env2 i2
               match r with
               | core.result.Result.Ok val =>
-                let v2 ← nbe.Engine.view self2
-                let o ← nbe.View.nat_value v2 val
+                let v3 ← nbe.Engine.view self2
+                let o ← nbe.View.nat_value v3 val
                 let next_num ←
                   core.option.Option.map
                     nbe.Engine.eval_app.closure.Insts.CoreOpsFunctionFnOnceTupleShared1BigUintBigUint
@@ -27310,8 +27621,8 @@ theorem nbe.evaluatorMono58 {recursionDomain : Type} [Lean.Order.PartialOrder re
         | Sum.inr p => ok (Sum.inl p)
       | core.result.Result.Err _ => ok (Sum.inr (r, self1))
   match s with
-  | Sum.inl p => let (v1, e1) := p
-                 ok (core.result.Result.Ok v1, e1)
+  | Sum.inl p => let (v2, e1) := p
+                 ok (core.result.Result.Ok v2, e1)
   | Sum.inr p => ok p) := by
   kernel_monotonicity
 
@@ -27439,7 +27750,9 @@ theorem nbe.evaluatorMono63 {recursionDomain : Type} [Lean.Order.PartialOrder re
                 let b1 := core.option.Option.is_some o
                 if b1
                 then
-                  let o1 ← nbe.View.nat_value v2 v3
+                  let v4 ← nbe.Engine.view self
+                  let v5 ← Slice.index_usize args i
+                  let o1 ← nbe.View.nat_value v4 v5
                   let bu ← core.option.Option.unwrap o1
                   let bu1 ←
                     num_bigint.biguint.BigUint.Insts.Num_traitsIdentitiesOne.one
@@ -27599,7 +27912,8 @@ theorem nbe.evaluatorMono66 {recursionDomain : Type} [Lean.Order.PartialOrder re
       | nbe.Head.Const c _ c1 =>
         match c1 with
         | nbe.Class.Constructor =>
-          let r ← nbe.View.decl v2 c
+          let v4 ← nbe.Engine.view self1
+          let r ← nbe.View.decl v4 c
           match r with
           | core.result.Result.Ok val =>
             match val.kind with
@@ -27609,7 +27923,8 @@ theorem nbe.evaluatorMono66 {recursionDomain : Type} [Lean.Order.PartialOrder re
                 let i1 ← lift (UScalar.cast .Usize i)
                 if i1 < fields
                 then
-                  let i2 ← nbe.View.spine_len v2 sp
+                  let v5 ← nbe.Engine.view self1
+                  let i2 ← nbe.View.spine_len v5 sp
                   let i3 ← lift (UScalar.cast .Usize i2)
                   let i4 ← nbe.add_arity params fields
                   if i3 = i4
@@ -27619,12 +27934,12 @@ theorem nbe.evaluatorMono66 {recursionDomain : Type} [Lean.Order.PartialOrder re
                     | core.result.Result.Ok val1 =>
                       if val1
                       then
-                        let v4 ← nbe.Engine.view self2
-                        let s3 ← nbe.View.args v4 sp
+                        let v6 ← nbe.Engine.view self2
+                        let s3 ← nbe.View.args v6 sp
                         let i5 ← lift (UScalar.cast .Usize i)
                         let i6 ← lift (Std.Usize.wrapping_add params i5)
-                        let v5 ← Slice.index_usize s3 i6
-                        ok (core.result.Result.Ok v5, self2)
+                        let v7 ← Slice.index_usize s3 i6
+                        ok (core.result.Result.Ok v7, self2)
                       else
                         let (r2, self3) ← (call115 recursion) self2 s2
                         match r2 with
@@ -27633,28 +27948,28 @@ theorem nbe.evaluatorMono66 {recursionDomain : Type} [Lean.Order.PartialOrder re
                             (call131 recursion) self3 s2 val2 n i true
                           match r3 with
                           | core.result.Result.Ok _ =>
-                            let v4 ← nbe.Engine.view self4
-                            let s3 ← nbe.View.args v4 sp
+                            let v6 ← nbe.Engine.view self4
+                            let s3 ← nbe.View.args v6 sp
                             let i5 ← lift (UScalar.cast .Usize i)
                             let i6 ← lift (Std.Usize.wrapping_add params i5)
-                            let v5 ← Slice.index_usize s3 i6
-                            ok (core.result.Result.Ok v5, self4)
+                            let v7 ← Slice.index_usize s3 i6
+                            ok (core.result.Result.Ok v7, self4)
                           | core.result.Result.Err _ => ok (r3, self4)
                         | core.result.Result.Err _ => ok (r2, self3)
                     | core.result.Result.Err e =>
                       ok (core.result.Result.Err e, self2)
                   else
-                    let (v4, self2) ← nbe.Engine.neutral_proj self1 s2 n i
-                    ok (core.result.Result.Ok v4, self2)
+                    let (v6, self2) ← nbe.Engine.neutral_proj self1 s2 n i
+                    ok (core.result.Result.Ok v6, self2)
                 else
-                  let (v4, self2) ← nbe.Engine.neutral_proj self1 s2 n i
-                  ok (core.result.Result.Ok v4, self2)
+                  let (v5, self2) ← nbe.Engine.neutral_proj self1 s2 n i
+                  ok (core.result.Result.Ok v5, self2)
               else
-                let (v4, self2) ← nbe.Engine.neutral_proj self1 s2 n i
-                ok (core.result.Result.Ok v4, self2)
+                let (v5, self2) ← nbe.Engine.neutral_proj self1 s2 n i
+                ok (core.result.Result.Ok v5, self2)
             | _ =>
-              let (v4, self2) ← nbe.Engine.neutral_proj self1 s2 n i
-              ok (core.result.Result.Ok v4, self2)
+              let (v5, self2) ← nbe.Engine.neutral_proj self1 s2 n i
+              ok (core.result.Result.Ok v5, self2)
           | core.result.Result.Err e => ok (core.result.Result.Err e, self1)
         | _ =>
           let (v4, self2) ← nbe.Engine.neutral_proj self1 s2 n i
@@ -28035,7 +28350,8 @@ theorem nbe.evaluatorMono74 {recursionDomain : Type} [Lean.Order.PartialOrder re
   let v1 ← nbe.View.val v s
   match v1 with
   | nbe.Val.Str e =>
-    let n ← nbe.View.node v e
+    let v2 ← nbe.Engine.view self
+    let n ← nbe.View.node v2 e
     let n1 ← expr_ast.Node.Insts.CoreCloneClone.clone n
     match n1 with
     | expr_ast.Node.Str text =>
@@ -28078,8 +28394,8 @@ theorem nbe.evaluatorMono74 {recursionDomain : Type} [Lean.Order.PartialOrder re
                 self5.env self5.context self6.nodes self6.meta self6.env
                 self6.context
             match s7 with
-            | Sum.inl p => let (v2, e1) := p
-                           ok (core.result.Result.Ok v2, e1)
+            | Sum.inl p => let (v3, e1) := p
+                           ok (core.result.Result.Ok v3, e1)
             | Sum.inr p => ok p
           | core.result.Result.Err _ => ok (r2, self7)
         | core.result.Result.Err _ => ok (r1, self6)
@@ -28154,8 +28470,9 @@ theorem nbe.evaluatorMono77 {recursionDomain : Type} [Lean.Order.PartialOrder re
   let o ← nbe.View.nat_value v1 v
   match o with
   | none =>
-    let v2 ← nbe.View.val v1 v
-    match v2 with
+    let v2 ← nbe.Engine.view self
+    let v3 ← nbe.View.val v2 v
+    match v3 with
     | nbe.Val.Neutral h sp =>
       match h with
       | nbe.Head.Const c _ c1 =>
@@ -28184,15 +28501,16 @@ theorem nbe.evaluatorMono77 {recursionDomain : Type} [Lean.Order.PartialOrder re
                 core.cmp.PartialEqU32 (some c) self.known.nat_succ
             if b1
             then
-              let v3 ← nbe.Engine.view self
-              let i ← nbe.View.spine_len v3 sp
+              let v4 ← nbe.Engine.view self
+              let i ← nbe.View.spine_len v4 sp
               if i = 1#u32
               then
                 let o1 ← lift (U64.checked_add succs 1#u64)
                 let succs1 ←
                   core.option.Option.expect o1 (toStr
                     "nat successor count overflow")
-                let s1 ← nbe.View.args v3 sp
+                let v5 ← nbe.Engine.view self
+                let s1 ← nbe.View.args v5 sp
                 let pred ← Slice.index_usize s1 0#usize
                 let (r, self1) ← (call79 recursion) self pred
                 match r with
@@ -28662,12 +28980,14 @@ theorem nbe.evaluatorMono85 {recursionDomain : Type} [Lean.Order.PartialOrder re
             let i1 ← nbe.View.spine_len v3 sp
             if i1 = 2#u32
             then
-              let s1 ← nbe.View.name v3 n
+              let v4 ← nbe.Engine.view self
+              let s1 ← nbe.View.name v4 n
               let o ← native.Op.of s1
               let b := core.option.Option.is_some o
               if b
               then
-                let args ← nbe.View.args v3 sp
+                let v5 ← nbe.Engine.view self
+                let args ← nbe.View.args v5 sp
                 let a0 ← Slice.index_usize args 0#usize
                 let a1 ← Slice.index_usize args 1#usize
                 let (b1, self1) ← nbe.Engine.closed self a0
@@ -28768,7 +29088,8 @@ theorem nbe.evaluatorMono87 {recursionDomain : Type} [Lean.Order.PartialOrder re
           then ok (core.result.Result.Ok none, self)
           else
             let i := alloc.vec.Vec.len val.params
-            let s ← nbe.View.levels v levels
+            let v1 ← nbe.Engine.view self
+            let s ← nbe.View.levels v1 levels
             let i1 := Slice.len s
             if i != i1
             then ok (core.result.Result.Ok none, self)
@@ -28863,7 +29184,8 @@ theorem nbe.evaluatorMono90 {recursionDomain : Type} [Lean.Order.PartialOrder re
     if i != 2#u32
     then ok (core.result.Result.Ok none, self)
     else
-      let s ← nbe.View.name v n
+      let v1 ← nbe.Engine.view self
+      let s ← nbe.View.name v1 n
       let o ← native.Op.of s
       match o with
       | none => ok (core.result.Result.Ok none, self)
@@ -28892,8 +29214,8 @@ theorem nbe.evaluatorMono90 {recursionDomain : Type} [Lean.Order.PartialOrder re
         | some b1 =>
           if b1
           then
-            let v1 ← nbe.Engine.view self
-            let args ← nbe.View.args v1 sp
+            let v2 ← nbe.Engine.view self
+            let args ← nbe.View.args v2 sp
             let arg0 ← Slice.index_usize args 0#usize
             let arg1 ← Slice.index_usize args 1#usize
             let (r, self1) ← (call76 recursion) self arg1
@@ -28918,10 +29240,10 @@ theorem nbe.evaluatorMono90 {recursionDomain : Type} [Lean.Order.PartialOrder re
                         let b5 := core.option.Option.is_none self1.probe
                         if b5
                         then
-                          let v2 ← nbe.Engine.view self1
-                          let v3 ← nbe.View.val v2 arg0
+                          let v3 ← nbe.Engine.view self1
+                          let v4 ← nbe.View.val v3 arg0
                           let b6 ←
-                            match v3 with
+                            match v4 with
                             | nbe.Val.Neutral h _ =>
                               match h with
                               | nbe.Head.Const _ _ c =>
@@ -28970,8 +29292,8 @@ theorem nbe.evaluatorMono90 {recursionDomain : Type} [Lean.Order.PartialOrder re
                       let result ←
                         num_bigint.biguint.BigUint.Insts.CoreOpsArithAddBigUintBigUint.add
                           a b2
-                      let (v2, self3) ← nbe.Engine.nat self2 result
-                      ok (core.result.Result.Ok (some v2), self3)
+                      let (v3, self3) ← nbe.Engine.nat self2 result
+                      ok (core.result.Result.Ok (some v3), self3)
                     | native.Op.Sub =>
                       let b4 ←
                         core.cmp.PartialOrd.ge.trait_default
@@ -28982,19 +29304,19 @@ theorem nbe.evaluatorMono90 {recursionDomain : Type} [Lean.Order.PartialOrder re
                         let result ←
                           num_bigint.biguint.BigUint.Insts.CoreOpsArithSubBigUintBigUint.sub
                             a b2
-                        let (v2, self3) ← nbe.Engine.nat self2 result
-                        ok (core.result.Result.Ok (some v2), self3)
+                        let (v3, self3) ← nbe.Engine.nat self2 result
+                        ok (core.result.Result.Ok (some v3), self3)
                       else
                         let result ←
                           num_bigint.biguint.BigUint.Insts.Num_traitsIdentitiesZero.zero
-                        let (v2, self3) ← nbe.Engine.nat self2 result
-                        ok (core.result.Result.Ok (some v2), self3)
+                        let (v3, self3) ← nbe.Engine.nat self2 result
+                        ok (core.result.Result.Ok (some v3), self3)
                     | native.Op.Mul =>
                       let result ←
                         num_bigint.biguint.BigUint.Insts.CoreOpsArithMulBigUintBigUint.mul
                           a b2
-                      let (v2, self3) ← nbe.Engine.nat self2 result
-                      ok (core.result.Result.Ok (some v2), self3)
+                      let (v3, self3) ← nbe.Engine.nat self2 result
+                      ok (core.result.Result.Ok (some v3), self3)
                     | native.Op.Pow =>
                       let r1 ← nbe.native_count b2 (toStr "Nat.pow")
                       match r1 with
@@ -29029,16 +29351,16 @@ theorem nbe.evaluatorMono90 {recursionDomain : Type} [Lean.Order.PartialOrder re
                             else
                               let result ←
                                 num_bigint.biguint.BigUint.pow a val1
-                              let (v2, self3) ← nbe.Engine.nat self2 result
-                              ok (core.result.Result.Ok (some v2), self3)
+                              let (v3, self3) ← nbe.Engine.nat self2 result
+                              ok (core.result.Result.Ok (some v3), self3)
                           else
                             let result ← num_bigint.biguint.BigUint.pow a val1
-                            let (v2, self3) ← nbe.Engine.nat self2 result
-                            ok (core.result.Result.Ok (some v2), self3)
+                            let (v3, self3) ← nbe.Engine.nat self2 result
+                            ok (core.result.Result.Ok (some v3), self3)
                         else
                           let result ← num_bigint.biguint.BigUint.pow a val1
-                          let (v2, self3) ← nbe.Engine.nat self2 result
-                          ok (core.result.Result.Ok (some v2), self3)
+                          let (v3, self3) ← nbe.Engine.nat self2 result
+                          ok (core.result.Result.Ok (some v3), self3)
                       | core.result.Result.Err e =>
                         ok (core.result.Result.Err e, self2)
                     | native.Op.Div =>
@@ -29049,34 +29371,34 @@ theorem nbe.evaluatorMono90 {recursionDomain : Type} [Lean.Order.PartialOrder re
                       then
                         let result ←
                           num_bigint.biguint.BigUint.Insts.Num_traitsIdentitiesZero.zero
-                        let (v2, self3) ← nbe.Engine.nat self2 result
-                        ok (core.result.Result.Ok (some v2), self3)
+                        let (v3, self3) ← nbe.Engine.nat self2 result
+                        ok (core.result.Result.Ok (some v3), self3)
                       else
                         let result ←
                           num_bigint.biguint.BigUint.Insts.CoreOpsArithDivBigUintBigUint.div
                             a b2
-                        let (v2, self3) ← nbe.Engine.nat self2 result
-                        ok (core.result.Result.Ok (some v2), self3)
+                        let (v3, self3) ← nbe.Engine.nat self2 result
+                        ok (core.result.Result.Ok (some v3), self3)
                     | native.Op.Mod =>
                       let b4 ←
                         num_bigint.biguint.BigUint.Insts.Num_traitsIdentitiesZero.is_zero
                           b2
                       if b4
                       then
-                        let (v2, self3) ← nbe.Engine.nat self2 a
-                        ok (core.result.Result.Ok (some v2), self3)
+                        let (v3, self3) ← nbe.Engine.nat self2 a
+                        ok (core.result.Result.Ok (some v3), self3)
                       else
                         let result ←
                           num_bigint.biguint.BigUint.Insts.CoreOpsArithRemBigUintBigUint.rem
                             a b2
-                        let (v2, self3) ← nbe.Engine.nat self2 result
-                        ok (core.result.Result.Ok (some v2), self3)
+                        let (v3, self3) ← nbe.Engine.nat self2 result
+                        ok (core.result.Result.Ok (some v3), self3)
                     | native.Op.Gcd =>
                       let result ←
                         num_bigint.biguint.BigUint.Insts.Num_integerIntegerParseBigIntError.gcd
                           a b2
-                      let (v2, self3) ← nbe.Engine.nat self2 result
-                      ok (core.result.Result.Ok (some v2), self3)
+                      let (v3, self3) ← nbe.Engine.nat self2 result
+                      ok (core.result.Result.Ok (some v3), self3)
                     | native.Op.Beq =>
                       let b4 ←
                         native.Op.Insts.CoreCmpPartialEqOp.eq native.Op.Beq
@@ -29092,29 +29414,29 @@ theorem nbe.evaluatorMono90 {recursionDomain : Type} [Lean.Order.PartialOrder re
                             a b2
                       if yes
                       then
-                        let v2 ← nbe.Engine.view self2
+                        let v3 ← nbe.Engine.view self2
                         let r1 ←
-                          nbe.View.impl.known v2 self2.known.bool_true (toStr
+                          nbe.View.impl.known v3 self2.known.bool_true (toStr
                             "Bool.true")
                         match r1 with
                         | core.result.Result.Ok val1 =>
                           let s3 ←
                             lift (Array.to_slice (Std.Array.empty Std.U32))
-                          let (v3, self3) ← nbe.Engine.named self2 val1 s3
-                          ok (core.result.Result.Ok (some v3), self3)
+                          let (v4, self3) ← nbe.Engine.named self2 val1 s3
+                          ok (core.result.Result.Ok (some v4), self3)
                         | core.result.Result.Err e =>
                           ok (core.result.Result.Err e, self2)
                       else
-                        let v2 ← nbe.Engine.view self2
+                        let v3 ← nbe.Engine.view self2
                         let r1 ←
-                          nbe.View.impl.known v2 self2.known.bool_false (toStr
+                          nbe.View.impl.known v3 self2.known.bool_false (toStr
                             "Bool.false")
                         match r1 with
                         | core.result.Result.Ok val1 =>
                           let s3 ←
                             lift (Array.to_slice (Std.Array.empty Std.U32))
-                          let (v3, self3) ← nbe.Engine.named self2 val1 s3
-                          ok (core.result.Result.Ok (some v3), self3)
+                          let (v4, self3) ← nbe.Engine.named self2 val1 s3
+                          ok (core.result.Result.Ok (some v4), self3)
                         | core.result.Result.Err e =>
                           ok (core.result.Result.Err e, self2)
                     | native.Op.Ble =>
@@ -29132,57 +29454,57 @@ theorem nbe.evaluatorMono90 {recursionDomain : Type} [Lean.Order.PartialOrder re
                             a b2
                       if yes
                       then
-                        let v2 ← nbe.Engine.view self2
+                        let v3 ← nbe.Engine.view self2
                         let r1 ←
-                          nbe.View.impl.known v2 self2.known.bool_true (toStr
+                          nbe.View.impl.known v3 self2.known.bool_true (toStr
                             "Bool.true")
                         match r1 with
                         | core.result.Result.Ok val1 =>
                           let s3 ←
                             lift (Array.to_slice (Std.Array.empty Std.U32))
-                          let (v3, self3) ← nbe.Engine.named self2 val1 s3
-                          ok (core.result.Result.Ok (some v3), self3)
+                          let (v4, self3) ← nbe.Engine.named self2 val1 s3
+                          ok (core.result.Result.Ok (some v4), self3)
                         | core.result.Result.Err e =>
                           ok (core.result.Result.Err e, self2)
                       else
-                        let v2 ← nbe.Engine.view self2
+                        let v3 ← nbe.Engine.view self2
                         let r1 ←
-                          nbe.View.impl.known v2 self2.known.bool_false (toStr
+                          nbe.View.impl.known v3 self2.known.bool_false (toStr
                             "Bool.false")
                         match r1 with
                         | core.result.Result.Ok val1 =>
                           let s3 ←
                             lift (Array.to_slice (Std.Array.empty Std.U32))
-                          let (v3, self3) ← nbe.Engine.named self2 val1 s3
-                          ok (core.result.Result.Ok (some v3), self3)
+                          let (v4, self3) ← nbe.Engine.named self2 val1 s3
+                          ok (core.result.Result.Ok (some v4), self3)
                         | core.result.Result.Err e =>
                           ok (core.result.Result.Err e, self2)
                     | native.Op.Land =>
                       let result ←
                         num_bigint.biguint.BigUint.Insts.CoreOpsBitBitAndBigUintBigUint.bitand
                           a b2
-                      let (v2, self3) ← nbe.Engine.nat self2 result
-                      ok (core.result.Result.Ok (some v2), self3)
+                      let (v3, self3) ← nbe.Engine.nat self2 result
+                      ok (core.result.Result.Ok (some v3), self3)
                     | native.Op.Lor =>
                       let result ←
                         num_bigint.biguint.BigUint.Insts.CoreOpsBitBitOrBigUintBigUint.bitor
                           a b2
-                      let (v2, self3) ← nbe.Engine.nat self2 result
-                      ok (core.result.Result.Ok (some v2), self3)
+                      let (v3, self3) ← nbe.Engine.nat self2 result
+                      ok (core.result.Result.Ok (some v3), self3)
                     | native.Op.Xor =>
                       let result ←
                         num_bigint.biguint.BigUint.Insts.CoreOpsBitBitXorBigUintBigUint.bitxor
                           a b2
-                      let (v2, self3) ← nbe.Engine.nat self2 result
-                      ok (core.result.Result.Ok (some v2), self3)
+                      let (v3, self3) ← nbe.Engine.nat self2 result
+                      ok (core.result.Result.Ok (some v3), self3)
                     | native.Op.ShiftLeft =>
                       let b4 ←
                         num_bigint.biguint.BigUint.Insts.Num_traitsIdentitiesZero.is_zero
                           a
                       if b4
                       then
-                        let (v2, self3) ← nbe.Engine.nat self2 a
-                        ok (core.result.Result.Ok (some v2), self3)
+                        let (v3, self3) ← nbe.Engine.nat self2 a
+                        ok (core.result.Result.Ok (some v3), self3)
                       else
                         let r1 ← nbe.native_count b2 (toStr "Nat.shiftLeft")
                         match r1 with
@@ -29209,14 +29531,14 @@ theorem nbe.evaluatorMono90 {recursionDomain : Type} [Lean.Order.PartialOrder re
                             let result ←
                               num_bigint.biguint.BigUint.Insts.CoreOpsBitShlU32BigUint.shl
                                 a val1
-                            let (v2, self3) ← nbe.Engine.nat self2 result
-                            ok (core.result.Result.Ok (some v2), self3)
+                            let (v3, self3) ← nbe.Engine.nat self2 result
+                            ok (core.result.Result.Ok (some v3), self3)
                         | core.result.Result.Err e =>
                           ok (core.result.Result.Err e, self2)
                     | native.Op.ShiftRight =>
                       let result ← verified_shift.shift_right a b2
-                      let (v2, self3) ← nbe.Engine.nat self2 result
-                      ok (core.result.Result.Ok (some v2), self3)
+                      let (v3, self3) ← nbe.Engine.nat self2 result
+                      ok (core.result.Result.Ok (some v3), self3)
                 | Sum.inr p => ok p
             | core.result.Result.Err e => ok (core.result.Result.Err e, self1)
           else ok (core.result.Result.Ok none, self)) := by
@@ -29294,7 +29616,8 @@ theorem nbe.evaluatorMono91 {recursionDomain : Type} [Lean.Order.PartialOrder re
                     if i2 = 2#u32
                     then
                       do
-                      let args ← nbe.View.args v2 sp
+                      let v3 ← nbe.Engine.view self
+                      let args ← nbe.View.args v3 sp
                       let a0 ← Slice.index_usize args 0#usize
                       let a1 ← Slice.index_usize args 1#usize
                       let b1 ← nbe.V.Insts.CoreCmpPartialEqV.eq a1 one
@@ -29303,9 +29626,10 @@ theorem nbe.evaluatorMono91 {recursionDomain : Type} [Lean.Order.PartialOrder re
                         if b1
                         then
                           do
-                          let v3 ← nbe.View.val v2 a0
+                          let v4 ← nbe.Engine.view self
+                          let v5 ← nbe.View.val v4 a0
                           let b2 ←
-                            match v3 with
+                            match v5 with
                             | nbe.Val.Neutral h _ =>
                               match h with
                               | nbe.Head.Const _ _ c1 =>
@@ -29502,7 +29826,8 @@ theorem nbe.evaluatorMono93 {recursionDomain : Type} [Lean.Order.PartialOrder re
     match val.kind with
     | env.Kind.Recursor params indices motives minors rules k induct =>
       let i := alloc.vec.Vec.len val.params
-      let s ← nbe.View.levels v levels
+      let v1 ← nbe.Engine.view self
+      let s ← nbe.View.levels v1 levels
       let i1 := Slice.len s
       if i != i1
       then ok (core.result.Result.Ok none, self)
@@ -29510,20 +29835,23 @@ theorem nbe.evaluatorMono93 {recursionDomain : Type} [Lean.Order.PartialOrder re
         let i2 ← nbe.add_arity params motives
         let i3 ← nbe.add_arity i2 minors
         let major_index ← nbe.add_arity i3 indices
-        let i4 ← nbe.View.spine_len v sp
+        let v2 ← nbe.Engine.view self
+        let i4 ← nbe.View.spine_len v2 sp
         let i5 ← lift (UScalar.cast .Usize i4)
         if i5 <= major_index
         then ok (core.result.Result.Ok none, self)
         else
-          let s1 ← nbe.View.args v sp
+          let v3 ← nbe.Engine.view self
+          let s1 ← nbe.View.args v3 sp
           let major ← Slice.index_usize s1 major_index
           let s2 : _root_.Sum _ ((core.result.Result (Option nbe.V)
             nbe.Failure) × _) ←
             if k
             then
               do
-              let v1 ← nbe.View.val v major
-              let b ← match v1 with
+              let v4 ← nbe.Engine.view self
+              let v5 ← nbe.View.val v4 major
+              let b ← match v5 with
                       | nbe.Val.Str _ => ok true
                       | _ => ok false
               if b
@@ -29541,8 +29869,8 @@ theorem nbe.evaluatorMono93 {recursionDomain : Type} [Lean.Order.PartialOrder re
           match s2 with
           | Sum.inl p =>
             let (self1, major1) := p
-            let v1 ← nbe.Engine.view self1
-            let b ← nbe.View.is_constructor v1 major1
+            let v4 ← nbe.Engine.view self1
+            let b ← nbe.View.is_constructor v4 major1
             let s3 : _root_.Sum (nbe.Engine × nbe.V) ((core.result.Result
               (Option nbe.V) nbe.Failure) × nbe.Engine) ←
               if b
@@ -29563,11 +29891,11 @@ theorem nbe.evaluatorMono93 {recursionDomain : Type} [Lean.Order.PartialOrder re
               let (r1, self3) ← (call79 recursion) self2 major2
               match r1 with
               | core.result.Result.Ok val1 =>
-                let v2 ← nbe.Engine.view self3
-                let v3 ← nbe.View.val v2 val1
+                let v5 ← nbe.Engine.view self3
+                let v6 ← nbe.View.val v5 val1
                 let s4 : _root_.Sum _ ((core.result.Result (Option nbe.V)
                   nbe.Failure) × _) ←
-                  match v3 with
+                  match v6 with
                   | nbe.Val.Nat _ =>
                     do
                     let (r2, self4) ← nbe.Engine.nat_constructor self3 val1
@@ -29599,9 +29927,9 @@ theorem nbe.evaluatorMono93 {recursionDomain : Type} [Lean.Order.PartialOrder re
                 match s4 with
                 | Sum.inl t =>
                   let (self4, string_major, major3) := t
-                  let v4 ← nbe.Engine.view self4
-                  let v5 ← nbe.View.val v4 major3
-                  match v5 with
+                  let v7 ← nbe.Engine.view self4
+                  let v8 ← nbe.View.val v7 major3
+                  match v8 with
                   | nbe.Val.Neutral h csp =>
                     match h with
                     | nbe.Head.Const c clevels c1 =>
@@ -29616,7 +29944,8 @@ theorem nbe.evaluatorMono93 {recursionDomain : Type} [Lean.Order.PartialOrder re
                         match o with
                         | none => ok (core.result.Result.Ok none, self4)
                         | some rule =>
-                          let r2 ← nbe.View.decl v4 c
+                          let v9 ← nbe.Engine.view self4
+                          let r2 ← nbe.View.decl v9 c
                           match r2 with
                           | core.result.Result.Ok val2 =>
                             match val2.kind with
@@ -29637,7 +29966,8 @@ theorem nbe.evaluatorMono93 {recursionDomain : Type} [Lean.Order.PartialOrder re
                                 if fields != rule.nfields
                                 then ok (core.result.Result.Ok none, self4)
                                 else
-                                  let i7 ← nbe.View.spine_len v4 csp
+                                  let v10 ← nbe.Engine.view self4
+                                  let i7 ← nbe.View.spine_len v10 csp
                                   let i8 ← lift (UScalar.cast .Usize i7)
                                   let i9 ← nbe.add_arity ctor_params fields
                                   if i8 != i9
@@ -29650,7 +29980,8 @@ theorem nbe.evaluatorMono93 {recursionDomain : Type} [Lean.Order.PartialOrder re
                                       then ok (Sum.inl self4)
                                       else
                                         do
-                                        let s8 ← nbe.View.args v4 sp
+                                        let v11 ← nbe.Engine.view self4
+                                        let s8 ← nbe.View.args v11 sp
                                         let s9 ←
                                           core.slice.index.Slice.index
                                             (core.slice.index.SliceIndexRangeToUsizeSlice
@@ -29816,7 +30147,7 @@ theorem nbe.evaluatorMono93 {recursionDomain : Type} [Lean.Order.PartialOrder re
                                               smallvec.SmallVec.new
                                                 (ArrayT16.Insts.SmallvecArray
                                                 nbe.V)
-                                            let v6 ←
+                                            let v11 ←
                                               nbe.Engine.view
                                                 {
                                                   self6
@@ -29828,9 +30159,21 @@ theorem nbe.evaluatorMono93 {recursionDomain : Type} [Lean.Order.PartialOrder re
                                                           rules := hm
                                                       }
                                                 }
-                                            let args ← nbe.View.args v6 sp
+                                            let args ← nbe.View.args v11 sp
+                                            let v12 ←
+                                              nbe.Engine.view
+                                                {
+                                                  self6
+                                                    with
+                                                    s :=
+                                                      {
+                                                        self6.s
+                                                          with
+                                                          rules := hm
+                                                      }
+                                                }
                                             let ctor_args ←
-                                              nbe.View.args v6 csp
+                                              nbe.View.args v12 csp
                                             let i10 ←
                                               lift (Std.Usize.wrapping_add
                                                 params motives)
@@ -29901,14 +30244,15 @@ theorem nbe.evaluatorMono93 {recursionDomain : Type} [Lean.Order.PartialOrder re
                                               self6)
                                         | core.result.Result.Err e1 =>
                                           ok (core.result.Result.Err e1, self5)
-                                      | some v6 =>
+                                      | some v11 =>
                                         let applied ←
                                           smallvec.SmallVec.new
                                             (ArrayT16.Insts.SmallvecArray
                                             nbe.V)
-                                        let v7 ← nbe.Engine.view e
-                                        let args ← nbe.View.args v7 sp
-                                        let ctor_args ← nbe.View.args v7 csp
+                                        let v12 ← nbe.Engine.view e
+                                        let args ← nbe.View.args v12 sp
+                                        let v13 ← nbe.Engine.view e
+                                        let ctor_args ← nbe.View.args v13 csp
                                         let i10 ←
                                           lift (Std.Usize.wrapping_add params
                                             motives)
@@ -29954,7 +30298,7 @@ theorem nbe.evaluatorMono93 {recursionDomain : Type} [Lean.Order.PartialOrder re
                                             (ArrayT16.Insts.SmallvecArray
                                             nbe.V) applied3
                                         let (r3, self5) ←
-                                          (call64 recursion) e v6 s11
+                                          (call64 recursion) e v11 s11
                                         let r4 ←
                                           core.result.Result.map
                                             (core.option.Option.Some.Insts.CoreOpsFunctionFnOnceTupleTOption
@@ -30005,12 +30349,14 @@ theorem nbe.evaluatorMono94 {recursionDomain : Type} [Lean.Order.PartialOrder re
           if i != induct
           then ok (core.result.Result.Ok none, self2)
           else
-            let i1 ← nbe.View.spine_len v sp
+            let v2 ← nbe.Engine.view self2
+            let i1 ← nbe.View.spine_len v2 sp
             let i2 ← lift (UScalar.cast .Usize i1)
             if i2 < params
             then ok (core.result.Result.Ok none, self2)
             else
-              let r2 ← nbe.View.decl v i
+              let v3 ← nbe.Engine.view self2
+              let r2 ← nbe.View.decl v3 i
               match r2 with
               | core.result.Result.Ok val2 =>
                 match val2.kind with
@@ -30021,8 +30367,8 @@ theorem nbe.evaluatorMono94 {recursionDomain : Type} [Lean.Order.PartialOrder re
                   | none => ok (core.result.Result.Ok none, self2)
                   | some ctor =>
                     let (c, self3) ← nbe.Engine.constant self2 ctor ls
-                    let v2 ← nbe.Engine.view self3
-                    let s1 ← nbe.View.args v2 sp
+                    let v4 ← nbe.Engine.view self3
+                    let s1 ← nbe.View.args v4 sp
                     let s2 ←
                       core.slice.index.Slice.index
                         (core.slice.index.SliceIndexRangeToUsizeSlice nbe.V) s1
@@ -30125,7 +30471,8 @@ theorem nbe.evaluatorMono96 {recursionDomain : Type} [Lean.Order.PartialOrder re
   let v1 ← nbe.View.val v major
   match v1 with
   | nbe.Val.Neutral major_head _ =>
-    let b ← nbe.View.nonrec_structure v induct
+    let v2 ← nbe.Engine.view self
+    let b ← nbe.View.nonrec_structure v2 induct
     if b
     then
       let b1 ←
@@ -30152,9 +30499,9 @@ theorem nbe.evaluatorMono96 {recursionDomain : Type} [Lean.Order.PartialOrder re
         let (r, self2) ← (call79 recursion) self1 ty
         match r with
         | core.result.Result.Ok val =>
-          let v2 ← nbe.Engine.view self2
-          let v3 ← nbe.View.val v2 val
-          match v3 with
+          let v3 ← nbe.Engine.view self2
+          let v4 ← nbe.View.val v3 val
+          match v4 with
           | nbe.Val.Neutral h sp =>
             match h with
             | nbe.Head.Const i ls _ =>
@@ -30164,8 +30511,8 @@ theorem nbe.evaluatorMono96 {recursionDomain : Type} [Lean.Order.PartialOrder re
                 let (r1, self3) ← (call126 recursion) self2 val
                 match r1 with
                 | core.result.Result.Ok val1 =>
-                  let v4 ← nbe.Engine.view self3
-                  let r2 ← nbe.View.decl v4 induct
+                  let v5 ← nbe.Engine.view self3
+                  let r2 ← nbe.View.decl v5 induct
                   match r2 with
                   | core.result.Result.Ok val2 =>
                     match val2.kind with
@@ -30214,12 +30561,14 @@ theorem nbe.evaluatorMono96 {recursionDomain : Type} [Lean.Order.PartialOrder re
                             alloc.vec.Vec.index
                               (core.slice.index.SliceIndexUsizeSlice Std.U32)
                               ctors 0#usize
-                          let r3 ← nbe.View.decl v4 ctor
+                          let v6 ← nbe.Engine.view self3
+                          let r3 ← nbe.View.decl v6 ctor
                           match r3 with
                           | core.result.Result.Ok val3 =>
                             match val3.kind with
                             | env.Kind.Constructor parent ctor_params fields =>
-                              let i1 ← nbe.View.spine_len v4 sp
+                              let v7 ← nbe.Engine.view self3
+                              let i1 ← nbe.View.spine_len v7 sp
                               let sp_len ← lift (UScalar.cast .Usize i1)
                               if sp_len < params
                               then ok (core.result.Result.Ok major, self3)
@@ -30269,10 +30618,10 @@ theorem nbe.evaluatorMono96 {recursionDomain : Type} [Lean.Order.PartialOrder re
                                                     (core.result.Result.Ok
                                                     major, self3))
                                                 else
-                                                  let v5 ←
+                                                  let v8 ←
                                                     nbe.Engine.view self3
                                                   let s4 ←
-                                                    nbe.View.levels v5 ls
+                                                    nbe.View.levels v8 ls
                                                   let i2 := Slice.len s4
                                                   let i3 :=
                                                     alloc.vec.Vec.len
@@ -30315,8 +30664,8 @@ theorem nbe.evaluatorMono96 {recursionDomain : Type} [Lean.Order.PartialOrder re
                                   let ctor_args ←
                                     smallvec.SmallVec.with_capacity
                                       (ArrayT16.Insts.SmallvecArray nbe.V) i2
-                                  let v5 ← nbe.Engine.view self5
-                                  let s4 ← nbe.View.args v5 sp
+                                  let v8 ← nbe.Engine.view self5
+                                  let s4 ← nbe.View.args v8 sp
                                   let s5 ←
                                     core.slice.index.Slice.index
                                       (core.slice.index.SliceIndexRangeToUsizeSlice
@@ -30571,8 +30920,9 @@ theorem nbe.evaluatorMono99 {recursionDomain : Type} [Lean.Order.PartialOrder re
         | core.result.Result.Err _ => ok (r2, self3)
       | core.result.Result.Err e => ok (core.result.Result.Err e, self2)
     else
-      let v1 ← nbe.View.val v val
-      match v1 with
+      let v1 ← nbe.Engine.view self1
+      let v2 ← nbe.View.val v1 val
+      match v2 with
       | nbe.Val.Neutral h _ =>
         match h with
         | nbe.Head.Const _ _ c =>
@@ -30820,7 +31170,8 @@ theorem nbe.evaluatorMono104 {recursionDomain : Type} [Lean.Order.PartialOrder r
         if en != induct
         then ok (core.result.Result.Ok false, self1)
         else
-          let i ← nbe.View.spine_len v esp
+          let v2 ← nbe.Engine.view self1
+          let i ← nbe.View.spine_len v2 esp
           let i1 ← lift (UScalar.cast .Usize i)
           if i1 < params
           then ok (core.result.Result.Ok false, self1)
@@ -30973,10 +31324,11 @@ theorem nbe.evaluatorMono106 {recursionDomain : Type} [Lean.Order.PartialOrder r
     | core.result.Result.Ok val1 =>
       let v ← nbe.Engine.view self2
       let v1 ← nbe.View.val v val
-      let v2 ← nbe.View.val v val1
+      let v2 ← nbe.Engine.view self2
+      let v3 ← nbe.View.val v2 val1
       match v1 with
       | nbe.Val.Neutral h asp =>
-        match v2 with
+        match v3 with
         | nbe.Val.Neutral h1 esp =>
           match h with
           | nbe.Head.Const an al _ =>
@@ -30985,8 +31337,10 @@ theorem nbe.evaluatorMono106 {recursionDomain : Type} [Lean.Order.PartialOrder r
               if an != en
               then ok (core.result.Result.Ok false, self2)
               else
-                let i ← nbe.View.spine_len v asp
-                let i1 ← nbe.View.spine_len v esp
+                let v4 ← nbe.Engine.view self2
+                let i ← nbe.View.spine_len v4 asp
+                let v5 ← nbe.Engine.view self2
+                let i1 ← nbe.View.spine_len v5 esp
                 if i != i1
                 then ok (core.result.Result.Ok false, self2)
                 else
@@ -31056,29 +31410,33 @@ theorem nbe.evaluatorMono107 {recursionDomain : Type} [Lean.Order.PartialOrder r
     match c with
     | nbe.Class.QuotLift => ok 5#usize
     | _ => ok 4#usize
-  let i ← nbe.View.spine_len v sp
+  let v1 ← nbe.Engine.view self
+  let i ← nbe.View.spine_len v1 sp
   let sp_len ← lift (UScalar.cast .Usize i)
   if sp_len <= major_index
   then ok (core.result.Result.Ok none, self)
   else
-    let s ← nbe.View.args v sp
+    let v2 ← nbe.Engine.view self
+    let s ← nbe.View.args v2 sp
     let major ← Slice.index_usize s major_index
     let (r, self1) ← (call79 recursion) self major
     match r with
     | core.result.Result.Ok val =>
-      let v1 ← nbe.Engine.view self1
-      let v2 ← nbe.View.val v1 val
-      match v2 with
+      let v3 ← nbe.Engine.view self1
+      let v4 ← nbe.View.val v3 val
+      match v4 with
       | nbe.Val.Neutral h msp =>
         match h with
         | nbe.Head.Const mk mlevels c1 =>
           match c1 with
           | nbe.Class.QuotMk =>
-            let i1 ← nbe.View.spine_len v1 msp
+            let v5 ← nbe.Engine.view self1
+            let i1 ← nbe.View.spine_len v5 msp
             if i1 != 3#u32
             then ok (core.result.Result.Ok none, self1)
             else
-              let s1 ← nbe.View.levels v1 levels
+              let v6 ← nbe.Engine.view self1
+              let s1 ← nbe.View.levels v6 levels
               let o ← core.slice.Slice.first s1
               let level ←
                 core.option.OptionShared0T.copied core.marker.CopyU32 o
@@ -31090,25 +31448,29 @@ theorem nbe.evaluatorMono107 {recursionDomain : Type} [Lean.Order.PartialOrder r
                   let b ← term.Universes.positive self1.s.u level1
                   if b
                   then
-                    let v3 ← nbe.Engine.view self1
-                    let family ← nbe.View.quot_family v3 mk 3#usize false
+                    let v7 ← nbe.Engine.view self1
+                    let family ← nbe.View.quot_family v7 mk 3#usize false
                     let b1 := core.option.Option.is_some family
                     let same_package ←
                       if b1
                       then
                         do
-                        let o1 ← nbe.View.quot_family v3 n major_index true
+                        let v8 ← nbe.Engine.view self1
+                        let o1 ← nbe.View.quot_family v8 n major_index true
                         core.option.Option.Insts.CoreCmpPartialEqOption.eq
                           core.cmp.PartialEqU32 family o1
                       else ok false
-                    let s3 ← nbe.View.levels v3 mlevels
+                    let v8 ← nbe.Engine.view self1
+                    let s3 ← nbe.View.levels v8 mlevels
                     let o1 ← core.slice.Slice.first s3
                     let mk_level ←
                       core.option.OptionShared0T.copied core.marker.CopyU32 o1
-                    let margs ← nbe.View.args v3 msp
+                    let v9 ← nbe.Engine.view self1
+                    let margs ← nbe.View.args v9 msp
                     let mtype ← Slice.index_usize margs 0#usize
                     let mrel ← Slice.index_usize margs 1#usize
-                    let args ← nbe.View.args v3 sp
+                    let v10 ← nbe.Engine.view self1
+                    let args ← nbe.View.args v10 sp
                     let arg0 ← Slice.index_usize args 0#usize
                     let arg1 ← Slice.index_usize args 1#usize
                     let (self2, level_agrees) ←
@@ -31162,8 +31524,8 @@ theorem nbe.evaluatorMono107 {recursionDomain : Type} [Lean.Order.PartialOrder r
                 match s2 with
                 | Sum.inl s4 =>
                   do
-                  let v3 ← nbe.Engine.view { self1 with s := s4 }
-                  let s5 ← nbe.View.args v3 sp
+                  let v7 ← nbe.Engine.view { self1 with s := s4 }
+                  let s5 ← nbe.View.args v7 sp
                   let s6 ←
                     core.slice.index.Slice.index
                       (core.slice.index.SliceIndexRangeToUsizeSlice nbe.V) s5
@@ -31201,10 +31563,11 @@ theorem nbe.evaluatorMono107 {recursionDomain : Type} [Lean.Order.PartialOrder r
                 let (self2, inhabits) := p
                 if inhabits
                 then
-                  let v3 ← nbe.Engine.view self2
-                  let s4 ← nbe.View.args v3 msp
+                  let v7 ← nbe.Engine.view self2
+                  let s4 ← nbe.View.args v7 msp
                   let rep ← Slice.index_usize s4 2#usize
-                  let s5 ← nbe.View.args v3 sp
+                  let v8 ← nbe.Engine.view self2
+                  let s5 ← nbe.View.args v8 sp
                   let f ← Slice.index_usize s5 3#usize
                   let i2 ← lift (Std.Usize.wrapping_sub sp_len major_index)
                   let i3 ← lift (Std.Usize.wrapping_sub i2 1#usize)
@@ -31215,7 +31578,8 @@ theorem nbe.evaluatorMono107 {recursionDomain : Type} [Lean.Order.PartialOrder r
                   let applied1 ←
                     smallvec.SmallVec.push (ArrayT8.Insts.SmallvecArray nbe.V)
                       applied rep
-                  let s6 ← nbe.View.args v3 sp
+                  let v9 ← nbe.Engine.view self2
+                  let s6 ← nbe.View.args v9 sp
                   let i5 ← lift (Std.Usize.wrapping_add major_index 1#usize)
                   let s7 ←
                     core.slice.index.Slice.index
@@ -31270,12 +31634,14 @@ theorem nbe.evaluatorMono108 {recursionDomain : Type} [Lean.Order.PartialOrder r
     match r with
     | core.result.Result.Ok val =>
       let i := alloc.vec.Vec.len val.params
-      let s ← nbe.View.levels v levels
+      let v1 ← nbe.Engine.view self
+      let s ← nbe.View.levels v1 levels
       let i1 := Slice.len s
       if i != i1
       then
         let i2 := alloc.vec.Vec.len val.params
-        let s1 ← nbe.View.levels v levels
+        let v2 ← nbe.Engine.view self
+        let s1 ← nbe.View.levels v2 levels
         let i3 := Slice.len s1
         let e ← error.universe_arity self.env n i2 i3
         let f ←
@@ -31410,12 +31776,13 @@ theorem nbe.evaluatorMono110 {recursionDomain : Type} [Lean.Order.PartialOrder r
     let (v3, self1) ← nbe.Engine.sort { self with s := { self.s with u } } l1
     ok (core.result.Result.Ok v3, self1)
   | nbe.Val.Nat _ =>
-    let r ← nbe.View.impl.known v1 self.known.nat (toStr "Nat")
+    let v3 ← nbe.Engine.view self
+    let r ← nbe.View.impl.known v3 self.known.nat (toStr "Nat")
     match r with
     | core.result.Result.Ok val =>
       let s ← lift (Array.to_slice (Std.Array.empty Std.U32))
-      let (v3, self1) ← nbe.Engine.named self val s
-      ok (core.result.Result.Ok v3, self1)
+      let (v4, self1) ← nbe.Engine.named self val s
+      ok (core.result.Result.Ok v4, self1)
     | core.result.Result.Err e => ok (core.result.Result.Err e, self)
   | nbe.Val.Str _ => nbe.Engine.string_type self
   | nbe.Val.Unused =>
@@ -32835,7 +33202,8 @@ theorem nbe.evaluatorMono131 {recursionDomain : Type} [Lean.Order.PartialOrder r
               "projection structure name mismatch")
           ok (core.result.Result.Err f, self2)
         else
-          let r1 ← nbe.View.decl v n
+          let v2 ← nbe.Engine.view self1
+          let r1 ← nbe.View.decl v2 n
           match r1 with
           | core.result.Result.Ok val1 =>
             let s1 : _root_.Sum _ ((core.result.Result nbe.V nbe.Failure) ×
@@ -32851,7 +33219,8 @@ theorem nbe.evaluatorMono131 {recursionDomain : Type} [Lean.Order.PartialOrder r
                     then ok (Sum.inl ())
                     else
                       do
-                      let args ← nbe.View.name v n
+                      let v3 ← nbe.Engine.view self1
+                      let args ← nbe.View.name v3 n
                       let a ←
                         core.fmt.rt.Argument.new_display
                           (Shared0T.Insts.CoreFmtDisplay
@@ -32883,7 +33252,8 @@ theorem nbe.evaluatorMono131 {recursionDomain : Type} [Lean.Order.PartialOrder r
                     if self1.unsafe_
                     then ok (Sum.inl val1)
                     else
-                      let args ← nbe.View.name v n
+                      let v3 ← nbe.Engine.view self1
+                      let args ← nbe.View.name v3 n
                       let a ←
                         core.fmt.rt.Argument.new_display
                           (Shared0T.Insts.CoreFmtDisplay
@@ -32918,7 +33288,7 @@ theorem nbe.evaluatorMono131 {recursionDomain : Type} [Lean.Order.PartialOrder r
             match s1 with
             | Sum.inl d =>
               match d.kind with
-              | env.Kind.Inductive params indices ctors b b1 i1 v2 result i2 =>
+              | env.Kind.Inductive params indices ctors b b1 i1 v3 result i2 =>
                 if indices != 0#usize
                 then
                   let (f, self2) ←
@@ -32934,7 +33304,8 @@ theorem nbe.evaluatorMono131 {recursionDomain : Type} [Lean.Order.PartialOrder r
                         "invalid structure projection")
                     ok (core.result.Result.Err f, self2)
                   else
-                    let i4 ← nbe.View.spine_len v sp
+                    let v4 ← nbe.Engine.view self1
+                    let i4 ← nbe.View.spine_len v4 sp
                     let i5 ← lift (UScalar.cast .Usize i4)
                     if i5 != params
                     then
@@ -32987,18 +33358,18 @@ theorem nbe.evaluatorMono131 {recursionDomain : Type} [Lean.Order.PartialOrder r
                             (call129 recursion)
                               { start := 0#usize, «end» := params } self2 s st
                               n i check1 val sn ls sp d.name d.params
-                              d.ty params indices ctors b b1 i1 v2 result i2
+                              d.ty params indices ctors b b1 i1 v3 result i2
                               d.unsafe_ d.partial d.identity params indices
                               result prop (nbe.Ty.Value val2) start self1.nodes
-                              self1.meta self1.env self1.context v.nodes
-                              v.meta v.env v.context e.nodes e.meta e.env
-                              e.context self2.nodes self2.meta self2.env
-                              self2.context
+                              self1.meta self1.env self1.context v2.nodes
+                              v2.meta v2.env v2.context e.nodes e.meta
+                              e.env e.context self2.nodes self2.meta
+                              self2.env self2.context
                           match s4 with
                           | Sum.inl p1 => ok p1
                           | Sum.inr p1 =>
-                            let (v3, e1) := p1
-                            ok (core.result.Result.Ok v3, e1)
+                            let (v5, e1) := p1
+                            ok (core.result.Result.Ok v5, e1)
                         | core.result.Result.Err _ => ok (r2, self2)
                       | Sum.inr p => ok p
               | _ =>
@@ -33044,13 +33415,15 @@ theorem nbe.evaluatorMono132 {recursionDomain : Type} [Lean.Order.PartialOrder r
   let n ← nbe.View.node v e
   match n with
   | expr_ast.Node.Bound i =>
-    let r ← nbe.View.lookup v env1 i
+    let v1 ← nbe.Engine.view self
+    let r ← nbe.View.lookup v1 env1 i
     match r with
     | core.result.Result.Ok val =>
       if check1
       then
-        let v1 ← nbe.View.val v val
-        match v1 with
+        let v2 ← nbe.Engine.view self
+        let v3 ← nbe.View.val v2 val
+        match v3 with
         | nbe.Val.Neutral h i1 =>
           match h with
           | nbe.Head.Var _ ty =>
@@ -33185,12 +33558,13 @@ theorem nbe.evaluatorMono132 {recursionDomain : Type} [Lean.Order.PartialOrder r
         else ok (core.result.Result.Ok t1, { self with s := s1 })
       else ok (core.result.Result.Ok t1, { self with s := s1 })
   | expr_ast.Node.Nat _ =>
-    let r ← nbe.View.impl.known v self.known.nat (toStr "Nat")
+    let v1 ← nbe.Engine.view self
+    let r ← nbe.View.impl.known v1 self.known.nat (toStr "Nat")
     match r with
     | core.result.Result.Ok val =>
       let s ← lift (Array.to_slice (Std.Array.empty Std.U32))
-      let (v1, self1) ← nbe.Engine.named self val s
-      ok (core.result.Result.Ok v1, self1)
+      let (v2, self1) ← nbe.Engine.named self val s
+      ok (core.result.Result.Ok v2, self1)
     | core.result.Result.Err e1 => ok (core.result.Result.Err e1, self)
   | expr_ast.Node.Str _ => nbe.Engine.string_type self
   | _ =>
@@ -33212,7 +33586,8 @@ theorem nbe.evaluatorMono132 {recursionDomain : Type} [Lean.Order.PartialOrder r
               let i ← scope_backend.Meta.impl.short_bound «meta»
               if i = 0#u16
               then
-                let root ← nbe.View.root_of v1 env1
+                let v2 ← nbe.Engine.view self1
+                let root ← nbe.View.root_of v2 env1
                 let key ← table.pack root e
                 let o ←
                   table.Table.get nbe.V.Insts.CoreMarkerCopy
@@ -33304,11 +33679,12 @@ theorem nbe.evaluatorMono132 {recursionDomain : Type} [Lean.Order.PartialOrder r
                     nbe.Engine)) self2 (check1, val, e)
               match r2 with
               | core.result.Result.Ok val1 =>
+                let i2 ← table.pack val e
                 let t ←
                   table.Table.insert (BuiltinCopy (nbe.V × Std.U32))
                     (Pair.Insts.CoreDefaultDefault
                     nbe.V.Insts.CoreDefaultDefault core.default.DefaultU32)
-                    self3.s.infer i1 (val1, scope)
+                    self3.s.infer i2 (val1, scope)
                 ok (r2, { self3 with s := { self3.s with infer := t } })
               | core.result.Result.Err _ => ok (r2, self3)
             | Sum.inr p => ok p
@@ -33684,8 +34060,9 @@ theorem nbe.evaluatorMono138 {recursionDomain : Type} [Lean.Order.PartialOrder r
   match n with
   | expr_ast.Node.App _ _ =>
     let buf := Array.repeat 16#usize 0#u32
+    let v1 ← nbe.Engine.view self
     let ((head, args), _) ←
-      nbe.View.peel_apps v e buf (alloc.vec.Vec.new Std.U32)
+      nbe.View.peel_apps v1 e buf (alloc.vec.Vec.new Std.U32)
     let i := Slice.len args
     let r ← core.convert.num.ptr_try_from_impls.TryFromU32Usize.try_from i
     let i1 ← lift (core.result.Result.unwrap_or r core.num.U32.MAX)
@@ -33710,7 +34087,8 @@ theorem nbe.evaluatorMono138 {recursionDomain : Type} [Lean.Order.PartialOrder r
           if i3 = 1#usize
           then
             do
-            let n1 ← nbe.View.node v head
+            let v2 ← nbe.Engine.view self
+            let n1 ← nbe.View.node v2 head
             match n1 with
             | expr_ast.Node.Lam dom body =>
               let (r1, self1) ← (call132 recursion) self true env1 dom
@@ -33746,8 +34124,8 @@ theorem nbe.evaluatorMono138 {recursionDomain : Type} [Lean.Order.PartialOrder r
                     match r5 with
                     | core.result.Result.Ok val2 =>
                       let a ← Slice.index_usize args 0#usize
-                      let v1 ← nbe.Engine.view self4
-                      let b ← nbe.View.is_eager_argument v1 a
+                      let v3 ← nbe.Engine.view self4
+                      let b ← nbe.View.is_eager_argument v3 a
                       let (r6, self5) ←
                         (call132 recursion)
                           { self4 with eager := (self4.eager || b) } true env1
@@ -33771,8 +34149,8 @@ theorem nbe.evaluatorMono138 {recursionDomain : Type} [Lean.Order.PartialOrder r
                           if b1
                           then ok (Sum.inr (r5, self7))
                           else
-                            let v2 ← nbe.Engine.view self7
-                            let i4 ← nbe.View.mask v2 body
+                            let v4 ← nbe.Engine.view self7
+                            let i4 ← nbe.View.mask v4 body
                             let i5 ← lift (i4 &&& 1#u64)
                             if i5 != 0#u64
                             then
@@ -33798,7 +34176,7 @@ theorem nbe.evaluatorMono138 {recursionDomain : Type} [Lean.Order.PartialOrder r
                               { self6 with eager := self4.eager } true env1 a
                           match r8 with
                           | core.result.Result.Ok val4 =>
-                            let (v2, self8) ←
+                            let (v4, self8) ←
                               nbe.Engine.push self7 (nbe.Val.LamType val1 env1
                                 body)
                             let f ←
@@ -33809,7 +34187,7 @@ theorem nbe.evaluatorMono138 {recursionDomain : Type} [Lean.Order.PartialOrder r
                                   a,
                                   dom := val1,
                                   «at» := val4,
-                                  fn_type := (nbe.Ty.Value v2),
+                                  fn_type := (nbe.Ty.Value v4),
                                   env := env1,
                                   remaining := 0#usize
                                 })
@@ -34327,11 +34705,12 @@ theorem nbe.evaluatorMono147 {recursionDomain : Type} [Lean.Order.PartialOrder r
       do
   let v ← nbe.Engine.view self
   let v1 ← nbe.View.val v x
-  let v2 ← nbe.View.val v y
+  let v2 ← nbe.Engine.view self
+  let v3 ← nbe.View.val v2 y
   let s : _root_.Sum _ ((core.result.Result nbe.Step nbe.Failure) × _) ←
     match v1 with
     | nbe.Val.Lam _ _ _ =>
-      match v2 with
+      match v3 with
       | nbe.Val.Lam _ _ _ =>
         do
         let (r, self1) ← (call169 recursion) self x y
@@ -34341,14 +34720,14 @@ theorem nbe.evaluatorMono147 {recursionDomain : Type} [Lean.Order.PartialOrder r
         ok (Sum.inr (r1, self1))
       | _ => ok (Sum.inl (self.env, self.context))
     | nbe.Val.Sort a =>
-      match v2 with
+      match v3 with
       | nbe.Val.Sort b =>
         do
         let (b1, self1) ← nbe.Engine.level_eq self a b
         ok (Sum.inr (core.result.Result.Ok (nbe.Step.Done b1), self1))
       | _ => ok (Sum.inl (self.env, self.context))
     | nbe.Val.Nat a =>
-      match v2 with
+      match v3 with
       | nbe.Val.Nat b =>
         do
         let i ← lift (UScalar.cast .Usize a)
@@ -34365,11 +34744,13 @@ theorem nbe.evaluatorMono147 {recursionDomain : Type} [Lean.Order.PartialOrder r
         ok (Sum.inr (core.result.Result.Ok (nbe.Step.Done b1), self))
       | _ => ok (Sum.inl (self.env, self.context))
     | nbe.Val.Str a =>
-      match v2 with
+      match v3 with
       | nbe.Val.Str b =>
         do
-        let n ← nbe.View.node v a
-        let n1 ← nbe.View.node v b
+        let v4 ← nbe.Engine.view self
+        let n ← nbe.View.node v4 a
+        let v5 ← nbe.Engine.view self
+        let n1 ← nbe.View.node v5 b
         let b1 ← expr_ast.Node.Insts.CoreCmpPartialEqNode.eq n n1
         ok (Sum.inr (core.result.Result.Ok (nbe.Step.Done b1), self))
       | _ => ok (Sum.inl (self.env, self.context))
@@ -34377,13 +34758,14 @@ theorem nbe.evaluatorMono147 {recursionDomain : Type} [Lean.Order.PartialOrder r
   match s with
   | Sum.inl p =>
     let (e, c) := p
-    let v3 ← nbe.Engine.view { self with env := e, context := c }
-    let b ← nbe.View.is_pi v3 x
+    let v4 ← nbe.Engine.view { self with env := e, context := c }
+    let b ← nbe.View.is_pi v4 x
     let s1 ←
       if b
       then
         do
-        let b1 ← nbe.View.is_pi v3 y
+        let v5 ← nbe.Engine.view { self with env := e, context := c }
+        let b1 ← nbe.View.is_pi v5 y
         if b1
         then
           let (r, self1) ←
@@ -34396,12 +34778,14 @@ theorem nbe.evaluatorMono147 {recursionDomain : Type} [Lean.Order.PartialOrder r
       else ok (Sum.inl ())
     match s1 with
     | Sum.inl _ =>
-      let b1 ← nbe.View.has_nat_predecessor v3 x
+      let v5 ← nbe.Engine.view { self with env := e, context := c }
+      let b1 ← nbe.View.has_nat_predecessor v5 x
       let s2 : _root_.Sum _ ((core.result.Result nbe.Step nbe.Failure) × _) ←
         if b1
         then
           do
-          let b2 ← nbe.View.has_nat_predecessor v3 y
+          let v6 ← nbe.Engine.view { self with env := e, context := c }
+          let b2 ← nbe.View.has_nat_predecessor v6 y
           if b2
           then
             let (px, self1) ←
@@ -34412,12 +34796,14 @@ theorem nbe.evaluatorMono147 {recursionDomain : Type} [Lean.Order.PartialOrder r
         else ok (Sum.inl ())
       match s2 with
       | Sum.inl _ =>
-        let b2 ← nbe.View.nat_zero v3 x
+        let v6 ← nbe.Engine.view { self with env := e, context := c }
+        let b2 ← nbe.View.nat_zero v6 x
         let s3 : _root_.Sum _ ((core.result.Result nbe.Step nbe.Failure) × _) ←
           if b2
           then
             do
-            let b3 ← nbe.View.nat_zero v3 y
+            let v7 ← nbe.Engine.view { self with env := e, context := c }
+            let b3 ← nbe.View.nat_zero v7 y
             if b3
             then
               ok (Sum.inr (core.result.Result.Ok (nbe.Step.Done true),
@@ -34426,17 +34812,19 @@ theorem nbe.evaluatorMono147 {recursionDomain : Type} [Lean.Order.PartialOrder r
           else ok (Sum.inl ())
         match s3 with
         | Sum.inl _ =>
-          let v4 ← nbe.View.val v3 x
+          let v7 ← nbe.Engine.view { self with env := e, context := c }
+          let v8 ← nbe.View.val v7 x
           let b3 ←
-            match v4 with
+            match v8 with
             | nbe.Val.Neutral _ _ => ok true
             | _ => ok false
           let neutrals ←
             if b3
             then
               do
-              let v5 ← nbe.View.val v3 y
-              match v5 with
+              let v9 ← nbe.Engine.view { self with env := e, context := c }
+              let v10 ← nbe.View.val v9 y
+              match v10 with
               | nbe.Val.Neutral _ _ => ok true
               | _ => ok false
             else ok false
@@ -34445,7 +34833,8 @@ theorem nbe.evaluatorMono147 {recursionDomain : Type} [Lean.Order.PartialOrder r
             if neutrals
             then
               do
-              let b4 ← nbe.View.reducible v3 x
+              let v9 ← nbe.Engine.view { self with env := e, context := c }
+              let b4 ← nbe.View.reducible v9 x
               if b4
               then ok (Sum.inl { self with env := e, context := c })
               else
@@ -34469,12 +34858,13 @@ theorem nbe.evaluatorMono147 {recursionDomain : Type} [Lean.Order.PartialOrder r
                   else ok (Sum.inl self1)
                 match s5 with
                 | Sum.inl self2 =>
-                  let v5 ← nbe.Engine.view self2
-                  let v6 ← nbe.View.val v5 x
-                  let v7 ← nbe.View.val v5 y
-                  match v6 with
+                  let v10 ← nbe.Engine.view self2
+                  let v11 ← nbe.View.val v10 x
+                  let v12 ← nbe.Engine.view self2
+                  let v13 ← nbe.View.val v12 y
+                  match v11 with
                   | nbe.Val.Neutral h spx =>
-                    match v7 with
+                    match v13 with
                     | nbe.Val.Neutral h1 spy =>
                       match h with
                       | nbe.Head.Proj nx ix sx =>
@@ -34489,8 +34879,10 @@ theorem nbe.evaluatorMono147 {recursionDomain : Type} [Lean.Order.PartialOrder r
                                   nbe.V.Insts.CoreCmpPartialEqV sx sy
                               if b6
                               then
-                                let i ← nbe.View.spine_len v5 spx
-                                let i1 ← nbe.View.spine_len v5 spy
+                                let v14 ← nbe.Engine.view self2
+                                let i ← nbe.View.spine_len v14 spx
+                                let v15 ← nbe.Engine.view self2
+                                let i1 ← nbe.View.spine_len v15 spy
                                 if i = i1
                                 then
                                   let (r, self3) ← (call145 recursion) self2 sx sy
@@ -34526,12 +34918,13 @@ theorem nbe.evaluatorMono147 {recursionDomain : Type} [Lean.Order.PartialOrder r
             else ok (Sum.inl { self with env := e, context := c })
           match s4 with
           | Sum.inl e1 =>
-            let v5 ← nbe.Engine.view e1
-            let b4 ← nbe.View.reducible v5 x
+            let v9 ← nbe.Engine.view e1
+            let b4 ← nbe.View.reducible v9 x
             if b4
             then (call157 recursion) e1 x y
             else
-              let b5 ← nbe.View.reducible v5 y
+              let v10 ← nbe.Engine.view e1
+              let b5 ← nbe.View.reducible v10 y
               if b5
               then (call157 recursion) e1 x y
               else (call158 recursion) e1 x y
@@ -34720,16 +35113,19 @@ theorem nbe.evaluatorMono151 {recursionDomain : Type} [Lean.Order.PartialOrder r
       do
   let v ← nbe.Engine.view self
   let v1 ← nbe.View.val v x
-  let v2 ← nbe.View.val v y
+  let v2 ← nbe.Engine.view self
+  let v3 ← nbe.View.val v2 y
   let s : _root_.Sum _ ((core.result.Result Bool nbe.Failure) × nbe.Engine ×
     Std.U32) ←
     match v1 with
     | nbe.Val.Neutral hx sx =>
-      match v2 with
+      match v3 with
       | nbe.Val.Neutral hy sy =>
         do
-        let i ← nbe.View.spine_len v sx
-        let i1 ← nbe.View.spine_len v sy
+        let v4 ← nbe.Engine.view self
+        let i ← nbe.View.spine_len v4 sx
+        let v5 ← nbe.Engine.view self
+        let i1 ← nbe.View.spine_len v5 sy
         if i != i1
         then ok (Sum.inr (core.result.Result.Ok false, self, budget))
         else
@@ -34815,22 +35211,22 @@ theorem nbe.evaluatorMono151 {recursionDomain : Type} [Lean.Order.PartialOrder r
           | Sum.inr t => ok (Sum.inr t)
       | _ => ok (Sum.inr (core.result.Result.Ok false, self, budget))
     | nbe.Val.Lam _ _ _ =>
-      match v2 with
+      match v3 with
       | nbe.Val.Lam _ _ _ => ok (Sum.inl ())
       | _ => ok (Sum.inr (core.result.Result.Ok false, self, budget))
     | nbe.Val.Pi _ _ _ =>
-      match v2 with
+      match v3 with
       | nbe.Val.Pi _ _ _ => ok (Sum.inl ())
       | _ => ok (Sum.inr (core.result.Result.Ok false, self, budget))
     | nbe.Val.Sort a =>
-      match v2 with
+      match v3 with
       | nbe.Val.Sort b =>
         do
         let (b1, self1) ← nbe.Engine.level_eq self a b
         ok (Sum.inr (core.result.Result.Ok b1, self1, budget))
       | _ => ok (Sum.inr (core.result.Result.Ok false, self, budget))
     | nbe.Val.Nat a =>
-      match v2 with
+      match v3 with
       | nbe.Val.Nat b =>
         do
         let i ← lift (UScalar.cast .Usize a)
@@ -34860,9 +35256,9 @@ theorem nbe.evaluatorMono151 {recursionDomain : Type} [Lean.Order.PartialOrder r
         | core.result.Result.Ok val2 =>
           if val2
           then
-            let v3 ← nbe.Engine.view self3
-            let v4 ← nbe.View.val v3 x
-            match v4 with
+            let v4 ← nbe.Engine.view self3
+            let v5 ← nbe.View.val v4 x
+            match v5 with
             | nbe.Val.Lam _ _ _ =>
               let (r3, self4, c) ←
                 (call3 recursion) self3 val (true, x,
@@ -35050,7 +35446,8 @@ theorem nbe.evaluatorMono154 {recursionDomain : Type} [Lean.Order.PartialOrder r
       do
   let v ← nbe.Engine.view self
   let p ← nbe.View.spine v x
-  let p1 ← nbe.View.spine v y
+  let v1 ← nbe.Engine.view self
+  let p1 ← nbe.View.spine v1 y
   let (_, sx) := p
   let (_, sy) := p1
   if sx = sy
@@ -35071,10 +35468,10 @@ theorem nbe.evaluatorMono154 {recursionDomain : Type} [Lean.Order.PartialOrder r
     if lenx != leny
     then ok (core.result.Result.Ok false, self)
     else
-      let v1 ← nbe.Engine.view self
-      let v2 ← nbe.View.val v1 x
+      let v2 ← nbe.Engine.view self
+      let v3 ← nbe.View.val v2 x
       let s2 : _root_.Sum _ ((core.result.Result Bool nbe.Failure) × _) ←
-        match v2 with
+        match v3 with
         | nbe.Val.Neutral h _ =>
           match h with
           | nbe.Head.Const n _ _ =>
@@ -35283,7 +35680,8 @@ theorem nbe.evaluatorMono156 {recursionDomain : Type} [Lean.Order.PartialOrder r
   else
     let v ← nbe.Engine.view self
     let p ← nbe.View.spine v x
-    let p1 ← nbe.View.spine v y
+    let v1 ← nbe.Engine.view self
+    let p1 ← nbe.View.spine v1 y
     let (_, sx) := p
     let (_, sy) := p1
     if sx = sy
@@ -35304,10 +35702,10 @@ theorem nbe.evaluatorMono156 {recursionDomain : Type} [Lean.Order.PartialOrder r
       if lenx != leny
       then ok (core.result.Result.Ok false, self)
       else
-        let v1 ← nbe.Engine.view self
-        let v2 ← nbe.View.val v1 x
+        let v2 ← nbe.Engine.view self
+        let v3 ← nbe.View.val v2 x
         let s2 : _root_.Sum _ ((core.result.Result Bool nbe.Failure) × _) ←
-          match v2 with
+          match v3 with
           | nbe.Val.Neutral h _ =>
             match h with
             | nbe.Head.Const n _ _ =>
@@ -35341,8 +35739,8 @@ theorem nbe.evaluatorMono156 {recursionDomain : Type} [Lean.Order.PartialOrder r
           | Sum.inl p3 => let (b1, e) := p3
                           ok (core.result.Result.Ok b1, e)
           | Sum.inr t =>
-            let (r, t1, s4, s5, e, c, s6, v3, v4, v5, t2, t3, v6, i2, b1, k, o,
-              b2, n, o1, i3, i4, i5, b3, a, b4, i6, v7, b5) :=
+            let (r, t1, s4, s5, e, c, s6, v4, v5, v6, t2, t3, v7, i2, b1, k, o,
+              b2, n, o1, i3, i4, i5, b3, a, b4, i6, v8, b5) :=
               t
             ok (r,
               {
@@ -35352,12 +35750,12 @@ theorem nbe.evaluatorMono156 {recursionDomain : Type} [Lean.Order.PartialOrder r
                 env := e,
                 context := c,
                 s := s6,
-                params := v3,
-                locals := v4,
-                local_binders := v5,
+                params := v4,
+                locals := v5,
+                local_binders := v6,
                 local_infer := t2,
                 local_eval := t3,
-                local_values := v6,
+                local_values := v7,
                 scope := i2,
                 unsafe_ := b1,
                 known := k,
@@ -35372,7 +35770,7 @@ theorem nbe.evaluatorMono156 {recursionDomain : Type} [Lean.Order.PartialOrder r
                 admission := a,
                 in_whnf := b4,
                 first_trial_env := i6,
-                trial_evals := v7,
+                trial_evals := v8,
                 probe := none,
                 aborted := b5
               })
@@ -35517,7 +35915,8 @@ theorem nbe.evaluatorMono157 {recursionDomain : Type} [Lean.Order.PartialOrder r
               | Sum.inl self7 =>
                 let v5 ← nbe.Engine.view self7
                 let b4 ← nbe.View.is_definition v5 x
-                let b5 ← nbe.View.is_definition v5 y
+                let v6 ← nbe.Engine.view self7
+                let b5 ← nbe.View.is_definition v6 y
                 let s5 : _root_.Sum nbe.Engine ((core.result.Result nbe.Step
                   nbe.Failure) × nbe.Engine) ←
                   if b4
@@ -35525,8 +35924,10 @@ theorem nbe.evaluatorMono157 {recursionDomain : Type} [Lean.Order.PartialOrder r
                     if b5
                     then
                       do
-                      let rx ← nbe.View.delta_rank v5 x
-                      let ry ← nbe.View.delta_rank v5 y
+                      let v7 ← nbe.Engine.view self7
+                      let rx ← nbe.View.delta_rank v7 x
+                      let v8 ← nbe.Engine.view self7
+                      let ry ← nbe.View.delta_rank v8 y
                       let (b6, self8) ← nbe.Engine.same_head self7 x y
                       let s6 : _root_.Sum _ (_root_.Sum ((core.result.Result
                         nbe.Step nbe.Failure) × _) (_ × (Option nbe.V) ×
@@ -35598,39 +35999,39 @@ theorem nbe.evaluatorMono157 {recursionDomain : Type} [Lean.Order.PartialOrder r
                                 let b7 := core.option.Option.is_some val1
                                 if b7
                                 then
-                                  let v6 ←
+                                  let v9 ←
                                     lift (core.option.Option.unwrap_or val1 x)
-                                  let v7 ←
+                                  let v10 ←
                                     lift (core.option.Option.unwrap_or val2 y)
                                   ok (Sum.inr (core.result.Result.Ok
-                                    (nbe.Step.Next v6 v7), self11))
+                                    (nbe.Step.Next v9 v10), self11))
                                 else
                                   let b8 := core.option.Option.is_some val2
                                   if b8
                                   then
-                                    let v6 ←
+                                    let v9 ←
                                       lift (core.option.Option.unwrap_or val1
                                         x)
-                                    let v7 ←
+                                    let v10 ←
                                       lift (core.option.Option.unwrap_or val2
                                         y)
                                     ok (Sum.inr (core.result.Result.Ok
-                                      (nbe.Step.Next v6 v7), self11))
+                                      (nbe.Step.Next v9 v10), self11))
                                   else ok (Sum.inl self11)
                               | core.result.Result.Err e =>
                                 ok (Sum.inr (core.result.Result.Err e, self11))
                             | core.result.Result.Err e =>
                               ok (Sum.inr (core.result.Result.Err e, self10))
                           | some _ =>
-                            let v6 ← lift (core.option.Option.unwrap_or none x)
-                            let v7 ← lift (core.option.Option.unwrap_or sy y)
+                            let v9 ← lift (core.option.Option.unwrap_or none x)
+                            let v10 ← lift (core.option.Option.unwrap_or sy y)
                             ok (Sum.inr (core.result.Result.Ok (nbe.Step.Next
-                              v6 v7), self9))
+                              v9 v10), self9))
                         | some _ =>
-                          let v6 ← lift (core.option.Option.unwrap_or sx x)
-                          let v7 ← lift (core.option.Option.unwrap_or sy y)
-                          ok (Sum.inr (core.result.Result.Ok (nbe.Step.Next v6
-                            v7), self9))
+                          let v9 ← lift (core.option.Option.unwrap_or sx x)
+                          let v10 ← lift (core.option.Option.unwrap_or sy y)
+                          ok (Sum.inr (core.result.Result.Ok (nbe.Step.Next v9
+                            v10), self9))
                       | Sum.inr p => ok (Sum.inr p)
                     else
                       do
@@ -35679,12 +36080,13 @@ theorem nbe.evaluatorMono157 {recursionDomain : Type} [Lean.Order.PartialOrder r
                     else ok s5
                   match s6 with
                   | Sum.inl self9 =>
-                    let v6 ← nbe.Engine.view self9
-                    let v7 ← nbe.View.val v6 x
-                    let v8 ← nbe.View.val v6 y
-                    match v7 with
+                    let v7 ← nbe.Engine.view self9
+                    let v8 ← nbe.View.val v7 x
+                    let v9 ← nbe.Engine.view self9
+                    let v10 ← nbe.View.val v9 y
+                    match v8 with
                     | nbe.Val.Neutral h spx =>
-                      match v8 with
+                      match v10 with
                       | nbe.Val.Neutral h1 spy =>
                         match h with
                         | nbe.Head.Proj nx ix sx =>
@@ -35699,8 +36101,10 @@ theorem nbe.evaluatorMono157 {recursionDomain : Type} [Lean.Order.PartialOrder r
                                     nbe.V.Insts.CoreCmpPartialEqV sx sy
                                 if b6
                                 then
-                                  let i ← nbe.View.spine_len v6 spx
-                                  let i1 ← nbe.View.spine_len v6 spy
+                                  let v11 ← nbe.Engine.view self9
+                                  let i ← nbe.View.spine_len v11 spx
+                                  let v12 ← nbe.Engine.view self9
+                                  let i1 ← nbe.View.spine_len v12 spy
                                   if i = i1
                                   then
                                     let (r1, self10) ←
@@ -35768,11 +36172,12 @@ theorem nbe.evaluatorMono158 {recursionDomain : Type} [Lean.Order.PartialOrder r
     | none =>
       let v ← nbe.Engine.view self1
       let v1 ← nbe.View.val v x
-      let v2 ← nbe.View.val v y
+      let v2 ← nbe.Engine.view self1
+      let v3 ← nbe.View.val v2 y
       let s : _root_.Sum _ ((core.result.Result nbe.Step nbe.Failure) × _) ←
         match v1 with
         | nbe.Val.Neutral _ _ =>
-          match v2 with
+          match v3 with
           | nbe.Val.Lam _ _ _ =>
             do
             let (r1, self2) ← (call172 recursion) self1 y x
@@ -35808,7 +36213,7 @@ theorem nbe.evaluatorMono158 {recursionDomain : Type} [Lean.Order.PartialOrder r
               ok (Sum.inr (core.result.Result.Err e, self2))
           | _ => ok (Sum.inl self1)
         | nbe.Val.Lam _ _ _ =>
-          match v2 with
+          match v3 with
           | nbe.Val.Neutral _ _ =>
             do
             let (r1, self2) ← (call172 recursion) self1 x y
@@ -35825,7 +36230,7 @@ theorem nbe.evaluatorMono158 {recursionDomain : Type} [Lean.Order.PartialOrder r
             ok (Sum.inr (r2, self2))
           | _ => ok (Sum.inl self1)
         | nbe.Val.Nat _ =>
-          match v2 with
+          match v3 with
           | nbe.Val.Neutral _ _ =>
             do
             let (r1, self2) ← nbe.Engine.nat_constructor self1 x
@@ -35837,7 +36242,7 @@ theorem nbe.evaluatorMono158 {recursionDomain : Type} [Lean.Order.PartialOrder r
               ok (Sum.inr (core.result.Result.Err e, self2))
           | _ => ok (Sum.inl self1)
         | nbe.Val.Str _ =>
-          match v2 with
+          match v3 with
           | nbe.Val.Neutral _ _ =>
             do
             let (r1, self2) ← (call75 recursion) self1 x
@@ -35902,7 +36307,8 @@ theorem nbe.evaluatorMono159 {recursionDomain : Type} [Lean.Order.PartialOrder r
   if b
   then ok (core.result.Result.Ok none, self)
   else
-    let b1 ← nbe.View.is_type_or_literal v y
+    let v1 ← nbe.Engine.view self
+    let b1 ← nbe.View.is_type_or_literal v1 y
     if b1
     then ok (core.result.Result.Ok none, self)
     else
@@ -35967,8 +36373,9 @@ theorem nbe.evaluatorMono160 {recursionDomain : Type} [Lean.Order.PartialOrder r
     | nbe.Head.Var _ ty =>
       match sp with
       | 0#uscalar =>
-        let v3 ← nbe.View.val v1 ty
-        let b ← match v3 with
+        let v3 ← nbe.Engine.view self
+        let v4 ← nbe.View.val v3 ty
+        let b ← match v4 with
                 | nbe.Val.Sort _ => ok true
                 | _ => ok false
         if b
@@ -35976,7 +36383,8 @@ theorem nbe.evaluatorMono160 {recursionDomain : Type} [Lean.Order.PartialOrder r
         else ok (core.result.Result.Ok none, self)
       | _ => ok (core.result.Result.Ok none, self)
     | nbe.Head.Const n _ _ =>
-      let k ← nbe.View.spine_len v1 sp
+      let v3 ← nbe.Engine.view self
+      let k ← nbe.View.spine_len v3 sp
       if k >= 64#u32
       then ok (core.result.Result.Ok none, self)
       else
@@ -36291,7 +36699,8 @@ theorem nbe.evaluatorMono166 {recursionDomain : Type} [Lean.Order.PartialOrder r
                     let b3 ← nbe.View.is_pi v3 val3
                     if b3
                     then
-                      let b4 ← nbe.View.is_pi v3 val4
+                      let v4 ← nbe.Engine.view e8
+                      let b4 ← nbe.View.is_pi v4 val4
                       if b4
                       then
                         (call166 recursion)
@@ -36455,11 +36864,12 @@ theorem nbe.evaluatorMono170 {recursionDomain : Type} [Lean.Order.PartialOrder r
                   | core.result.Result.Ok val4 =>
                     let v3 ← nbe.Engine.view e7
                     let v4 ← nbe.View.val v3 val3
-                    let v5 ← nbe.View.val v3 val4
+                    let v5 ← nbe.Engine.view e7
+                    let v6 ← nbe.View.val v5 val4
                     let b2 ←
                       match v4 with
                       | nbe.Val.Lam _ _ _ =>
-                        match v5 with
+                        match v6 with
                         | nbe.Val.Lam _ _ _ => ok true
                         | _ => ok false
                       | _ => ok false
@@ -36769,19 +37179,23 @@ theorem nbe.evaluatorMono175 {recursionDomain : Type} [Lean.Order.PartialOrder r
     | nbe.Head.Const c _ c1 =>
       match c1 with
       | nbe.Class.Constructor =>
-        let b ← nbe.View.is_type v x
+        let v2 ← nbe.Engine.view self
+        let b ← nbe.View.is_type v2 x
         if b
         then ok (core.result.Result.Ok false, self)
         else
-          let r ← nbe.View.decl v c
+          let v3 ← nbe.Engine.view self
+          let r ← nbe.View.decl v3 c
           match r with
           | core.result.Result.Ok val =>
             match val.kind with
             | env.Kind.Constructor induct params fields =>
-              let b1 ← nbe.View.nonrec_structure v induct
+              let v4 ← nbe.Engine.view self
+              let b1 ← nbe.View.nonrec_structure v4 induct
               if b1
               then
-                let i ← nbe.View.spine_len v sp
+                let v5 ← nbe.Engine.view self
+                let i ← nbe.View.spine_len v5 sp
                 let i1 ← lift (UScalar.cast .Usize i)
                 let i2 ← nbe.add_arity params fields
                 if i1 != i2
@@ -36846,7 +37260,8 @@ theorem nbe.evaluatorMono176 {recursionDomain : Type} [Lean.Order.PartialOrder r
   if b
   then ok (core.result.Result.Ok false, self)
   else
-    let b1 ← nbe.View.is_type v y
+    let v1 ← nbe.Engine.view self
+    let b1 ← nbe.View.is_type v1 y
     if b1
     then ok (core.result.Result.Ok false, self)
     else
@@ -36856,32 +37271,36 @@ theorem nbe.evaluatorMono176 {recursionDomain : Type} [Lean.Order.PartialOrder r
         let (r1, self2) ← (call79 recursion) self1 val
         match r1 with
         | core.result.Result.Ok val1 =>
-          let v1 ← nbe.Engine.view self2
-          let v2 ← nbe.View.val v1 val1
-          match v2 with
+          let v2 ← nbe.Engine.view self2
+          let v3 ← nbe.View.val v2 val1
+          match v3 with
           | nbe.Val.Neutral h sp =>
             match h with
             | nbe.Head.Const i _ c =>
               match c with
               | nbe.Class.Inductive =>
-                let b2 ← nbe.View.nonrec_structure v1 i
+                let v4 ← nbe.Engine.view self2
+                let b2 ← nbe.View.nonrec_structure v4 i
                 if b2
                 then
-                  let r2 ← nbe.View.decl v1 i
+                  let v5 ← nbe.Engine.view self2
+                  let r2 ← nbe.View.decl v5 i
                   match r2 with
                   | core.result.Result.Ok val2 =>
                     match val2.kind with
                     | env.Kind.Inductive params _ ctors _ _ _ _ _ _ =>
-                      let i1 ← nbe.View.spine_len v1 sp
+                      let v6 ← nbe.Engine.view self2
+                      let i1 ← nbe.View.spine_len v6 sp
                       let i2 ← lift (UScalar.cast .Usize i1)
                       if i2 != params
                       then ok (core.result.Result.Ok false, self2)
                       else
+                        let v7 ← nbe.Engine.view self2
                         let i3 ←
                           alloc.vec.Vec.index
                             (core.slice.index.SliceIndexUsizeSlice Std.U32)
                             ctors 0#usize
-                        let r3 ← nbe.View.decl v1 i3
+                        let r3 ← nbe.View.decl v7 i3
                         match r3 with
                         | core.result.Result.Ok val3 =>
                           let b3 ←
@@ -37086,8 +37505,10 @@ def nbe.Engine.eval
   let v ← nbe.Engine.view self
   let n ← nbe.View.node v e
   match n with
-  | expr_ast.Node.Bound i => let r ← nbe.View.lookup v env1 i
-                             ok (r, self)
+  | expr_ast.Node.Bound i =>
+    let v1 ← nbe.Engine.view self
+    let r ← nbe.View.lookup v1 env1 i
+    ok (r, self)
   | expr_ast.Node.App _ _ => nbe.Engine.eval_memo self env1 e
   | expr_ast.Node.Lam _ _ => nbe.Engine.eval_memo self env1 e
   | expr_ast.Node.Pi _ _ => nbe.Engine.eval_memo self env1 e
@@ -37221,7 +37642,8 @@ def nbe.Engine.eval_memo
           ×
           nbe.Engine)) self (env1, e)
     else
-      let root ← nbe.View.root_of v env1
+      let v1 ← nbe.Engine.view self
+      let root ← nbe.View.root_of v1 env1
       let key ← table.pack root e
       let o ←
         table.Table.get nbe.V.Insts.CoreMarkerCopy
@@ -37249,7 +37671,7 @@ def nbe.Engine.eval_memo
               nbe.V.Insts.CoreDefaultDefault self1.local_eval key val
           ok (r, { self1 with local_eval := t })
         | core.result.Result.Err _ => ok (r, self1)
-      | some v1 => ok (core.result.Result.Ok v1, self)
+      | some v2 => ok (core.result.Result.Ok v2, self)
   else
     let (r, self1) ← nbe.Engine.fast_key_env_with_meta self env1 e «meta»
     match r with
@@ -37279,9 +37701,10 @@ def nbe.Engine.eval_memo
                 nbe.Engine)) self1 (val, e)
           match r1 with
           | core.result.Result.Ok val1 =>
+            let i1 ← table.pack val e
             let t ←
               table.Table.insert nbe.V.Insts.CoreMarkerCopy
-                nbe.V.Insts.CoreDefaultDefault self2.s.eval i val1
+                nbe.V.Insts.CoreDefaultDefault self2.s.eval i1 val1
             ok (r1, { self2 with s := { self2.s with eval := t } })
           | core.result.Result.Err _ => ok (r1, self2)
         | some v1 => ok (core.result.Result.Ok v1, self1)
@@ -37484,14 +37907,15 @@ def nbe.Engine.apply
             let b1 := core.option.Option.is_some o
             if b1
             then
-              let o1 ← nbe.View.nat_value v2 a
+              let v3 ← nbe.Engine.view self
+              let o1 ← nbe.View.nat_value v3 a
               let bu ← core.option.Option.unwrap o1
               let bu1 ←
                 num_bigint.biguint.BigUint.Insts.Num_traitsIdentitiesOne.one
               let n1 ←
                 Shared0BigUint.Insts.CoreOpsArithAddBigUintBigUint.add bu bu1
-              let (v3, self1) ← nbe.Engine.nat self n1
-              ok (core.result.Result.Ok v3, self1)
+              let (v4, self1) ← nbe.Engine.nat self n1
+              ok (core.result.Result.Ok v4, self1)
             else
               let s ← lift (Array.to_slice (Array.make 1#usize [ a ]))
               let (v3, self1) ← nbe.Engine.neutral_apply_slice self h sp s
@@ -41047,7 +41471,8 @@ def nbe.Engine.eval_app
   let v ← nbe.Engine.view self
   let ((head, args), _) ←
     nbe.View.peel_apps v e buf (alloc.vec.Vec.new Std.U32)
-  let n ← nbe.View.node v head
+  let v1 ← nbe.Engine.view self
+  let n ← nbe.View.node v1 head
   let s ←
     match n with
     | expr_ast.Node.Bound _ =>
@@ -41141,8 +41566,8 @@ def nbe.Engine.eval_app
                 ok ({ self4 with s := s3 }, l)
               | some l => ok (self, l)
           ok (self2, env1, levels1)
-      let v1 ← nbe.Engine.view self1
-      let «class» ← nbe.View.class v1 n1
+      let v2 ← nbe.Engine.view self1
+      let «class» ← nbe.View.class v2 n1
       let i := Slice.len args
       let b1 ←
         nbe.Class.Insts.CoreCmpPartialEqClass.eq «class» nbe.Class.Constructor
@@ -41162,8 +41587,8 @@ def nbe.Engine.eval_app
               let (r, self2) ← nbe.Engine.eval self1 env2 i2
               match r with
               | core.result.Result.Ok val =>
-                let v2 ← nbe.Engine.view self2
-                let o ← nbe.View.nat_value v2 val
+                let v3 ← nbe.Engine.view self2
+                let o ← nbe.View.nat_value v3 val
                 let next_num ←
                   core.option.Option.map
                     nbe.Engine.eval_app.closure.Insts.CoreOpsFunctionFnOnceTupleShared1BigUintBigUint
@@ -41316,8 +41741,8 @@ def nbe.Engine.eval_app
         | Sum.inr p => ok (Sum.inl p)
       | core.result.Result.Err _ => ok (Sum.inr (r, self1))
   match s with
-  | Sum.inl p => let (v1, e1) := p
-                 ok (core.result.Result.Ok v1, e1)
+  | Sum.inl p => let (v2, e1) := p
+                 ok (core.result.Result.Ok v2, e1)
   | Sum.inr p => ok p
 partial_fixpoint monotonicity by
   kernel_monotonicity_using nbe.evaluatorMono58
@@ -41429,7 +41854,9 @@ def nbe.Engine.apply_many_loop
                 let b1 := core.option.Option.is_some o
                 if b1
                 then
-                  let o1 ← nbe.View.nat_value v2 v3
+                  let v4 ← nbe.Engine.view self
+                  let v5 ← Slice.index_usize args i
+                  let o1 ← nbe.View.nat_value v4 v5
                   let bu ← core.option.Option.unwrap o1
                   let bu1 ←
                     num_bigint.biguint.BigUint.Insts.Num_traitsIdentitiesOne.one
@@ -41580,7 +42007,8 @@ def nbe.Engine.project
       | nbe.Head.Const c _ c1 =>
         match c1 with
         | nbe.Class.Constructor =>
-          let r ← nbe.View.decl v2 c
+          let v4 ← nbe.Engine.view self1
+          let r ← nbe.View.decl v4 c
           match r with
           | core.result.Result.Ok val =>
             match val.kind with
@@ -41590,7 +42018,8 @@ def nbe.Engine.project
                 let i1 ← lift (UScalar.cast .Usize i)
                 if i1 < fields
                 then
-                  let i2 ← nbe.View.spine_len v2 sp
+                  let v5 ← nbe.Engine.view self1
+                  let i2 ← nbe.View.spine_len v5 sp
                   let i3 ← lift (UScalar.cast .Usize i2)
                   let i4 ← nbe.add_arity params fields
                   if i3 = i4
@@ -41600,12 +42029,12 @@ def nbe.Engine.project
                     | core.result.Result.Ok val1 =>
                       if val1
                       then
-                        let v4 ← nbe.Engine.view self2
-                        let s3 ← nbe.View.args v4 sp
+                        let v6 ← nbe.Engine.view self2
+                        let s3 ← nbe.View.args v6 sp
                         let i5 ← lift (UScalar.cast .Usize i)
                         let i6 ← lift (Std.Usize.wrapping_add params i5)
-                        let v5 ← Slice.index_usize s3 i6
-                        ok (core.result.Result.Ok v5, self2)
+                        let v7 ← Slice.index_usize s3 i6
+                        ok (core.result.Result.Ok v7, self2)
                       else
                         let (r2, self3) ← nbe.Engine.checked_type self2 s2
                         match r2 with
@@ -41614,28 +42043,28 @@ def nbe.Engine.project
                             nbe.Engine.projection_type self3 s2 val2 n i true
                           match r3 with
                           | core.result.Result.Ok _ =>
-                            let v4 ← nbe.Engine.view self4
-                            let s3 ← nbe.View.args v4 sp
+                            let v6 ← nbe.Engine.view self4
+                            let s3 ← nbe.View.args v6 sp
                             let i5 ← lift (UScalar.cast .Usize i)
                             let i6 ← lift (Std.Usize.wrapping_add params i5)
-                            let v5 ← Slice.index_usize s3 i6
-                            ok (core.result.Result.Ok v5, self4)
+                            let v7 ← Slice.index_usize s3 i6
+                            ok (core.result.Result.Ok v7, self4)
                           | core.result.Result.Err _ => ok (r3, self4)
                         | core.result.Result.Err _ => ok (r2, self3)
                     | core.result.Result.Err e =>
                       ok (core.result.Result.Err e, self2)
                   else
-                    let (v4, self2) ← nbe.Engine.neutral_proj self1 s2 n i
-                    ok (core.result.Result.Ok v4, self2)
+                    let (v6, self2) ← nbe.Engine.neutral_proj self1 s2 n i
+                    ok (core.result.Result.Ok v6, self2)
                 else
-                  let (v4, self2) ← nbe.Engine.neutral_proj self1 s2 n i
-                  ok (core.result.Result.Ok v4, self2)
+                  let (v5, self2) ← nbe.Engine.neutral_proj self1 s2 n i
+                  ok (core.result.Result.Ok v5, self2)
               else
-                let (v4, self2) ← nbe.Engine.neutral_proj self1 s2 n i
-                ok (core.result.Result.Ok v4, self2)
+                let (v5, self2) ← nbe.Engine.neutral_proj self1 s2 n i
+                ok (core.result.Result.Ok v5, self2)
             | _ =>
-              let (v4, self2) ← nbe.Engine.neutral_proj self1 s2 n i
-              ok (core.result.Result.Ok v4, self2)
+              let (v5, self2) ← nbe.Engine.neutral_proj self1 s2 n i
+              ok (core.result.Result.Ok v5, self2)
           | core.result.Result.Err e => ok (core.result.Result.Err e, self1)
         | _ =>
           let (v4, self2) ← nbe.Engine.neutral_proj self1 s2 n i
@@ -41913,7 +42342,8 @@ def nbe.Engine.string_list
   let v1 ← nbe.View.val v s
   match v1 with
   | nbe.Val.Str e =>
-    let n ← nbe.View.node v e
+    let v2 ← nbe.Engine.view self
+    let n ← nbe.View.node v2 e
     let n1 ← expr_ast.Node.Insts.CoreCloneClone.clone n
     match n1 with
     | expr_ast.Node.Str text =>
@@ -41956,8 +42386,8 @@ def nbe.Engine.string_list
                 self5.env self5.context self6.nodes self6.meta self6.env
                 self6.context
             match s7 with
-            | Sum.inl p => let (v2, e1) := p
-                           ok (core.result.Result.Ok v2, e1)
+            | Sum.inl p => let (v3, e1) := p
+                           ok (core.result.Result.Ok v3, e1)
             | Sum.inr p => ok p
           | core.result.Result.Err _ => ok (r2, self7)
         | core.result.Result.Err _ => ok (r1, self6)
@@ -42023,8 +42453,9 @@ def nbe.Engine.nat_from_whnf_loop
   let o ← nbe.View.nat_value v1 v
   match o with
   | none =>
-    let v2 ← nbe.View.val v1 v
-    match v2 with
+    let v2 ← nbe.Engine.view self
+    let v3 ← nbe.View.val v2 v
+    match v3 with
     | nbe.Val.Neutral h sp =>
       match h with
       | nbe.Head.Const c _ c1 =>
@@ -42053,15 +42484,16 @@ def nbe.Engine.nat_from_whnf_loop
                 core.cmp.PartialEqU32 (some c) self.known.nat_succ
             if b1
             then
-              let v3 ← nbe.Engine.view self
-              let i ← nbe.View.spine_len v3 sp
+              let v4 ← nbe.Engine.view self
+              let i ← nbe.View.spine_len v4 sp
               if i = 1#u32
               then
                 let o1 ← lift (U64.checked_add succs 1#u64)
                 let succs1 ←
                   core.option.Option.expect o1 (toStr
                     "nat successor count overflow")
-                let s1 ← nbe.View.args v3 sp
+                let v5 ← nbe.Engine.view self
+                let s1 ← nbe.View.args v5 sp
                 let pred ← Slice.index_usize s1 0#usize
                 let (r, self1) ← nbe.Engine.whnf self pred
                 match r with
@@ -42491,12 +42923,14 @@ def nbe.Engine.delta_step
             let i1 ← nbe.View.spine_len v3 sp
             if i1 = 2#u32
             then
-              let s1 ← nbe.View.name v3 n
+              let v4 ← nbe.Engine.view self
+              let s1 ← nbe.View.name v4 n
               let o ← native.Op.of s1
               let b := core.option.Option.is_some o
               if b
               then
-                let args ← nbe.View.args v3 sp
+                let v5 ← nbe.Engine.view self
+                let args ← nbe.View.args v5 sp
                 let a0 ← Slice.index_usize args 0#usize
                 let a1 ← Slice.index_usize args 1#usize
                 let (b1, self1) ← nbe.Engine.closed self a0
@@ -42595,7 +43029,8 @@ def nbe.Engine.definition
           then ok (core.result.Result.Ok none, self)
           else
             let i := alloc.vec.Vec.len val.params
-            let s ← nbe.View.levels v levels
+            let v1 ← nbe.Engine.view self
+            let s ← nbe.View.levels v1 levels
             let i1 := Slice.len s
             if i != i1
             then ok (core.result.Result.Ok none, self)
@@ -42679,7 +43114,8 @@ def nbe.Engine.native_arithmetic
     if i != 2#u32
     then ok (core.result.Result.Ok none, self)
     else
-      let s ← nbe.View.name v n
+      let v1 ← nbe.Engine.view self
+      let s ← nbe.View.name v1 n
       let o ← native.Op.of s
       match o with
       | none => ok (core.result.Result.Ok none, self)
@@ -42708,8 +43144,8 @@ def nbe.Engine.native_arithmetic
         | some b1 =>
           if b1
           then
-            let v1 ← nbe.Engine.view self
-            let args ← nbe.View.args v1 sp
+            let v2 ← nbe.Engine.view self
+            let args ← nbe.View.args v2 sp
             let arg0 ← Slice.index_usize args 0#usize
             let arg1 ← Slice.index_usize args 1#usize
             let (r, self1) ← nbe.Engine.as_nat self arg1
@@ -42734,10 +43170,10 @@ def nbe.Engine.native_arithmetic
                         let b5 := core.option.Option.is_none self1.probe
                         if b5
                         then
-                          let v2 ← nbe.Engine.view self1
-                          let v3 ← nbe.View.val v2 arg0
+                          let v3 ← nbe.Engine.view self1
+                          let v4 ← nbe.View.val v3 arg0
                           let b6 ←
-                            match v3 with
+                            match v4 with
                             | nbe.Val.Neutral h _ =>
                               match h with
                               | nbe.Head.Const _ _ c =>
@@ -42786,8 +43222,8 @@ def nbe.Engine.native_arithmetic
                       let result ←
                         num_bigint.biguint.BigUint.Insts.CoreOpsArithAddBigUintBigUint.add
                           a b2
-                      let (v2, self3) ← nbe.Engine.nat self2 result
-                      ok (core.result.Result.Ok (some v2), self3)
+                      let (v3, self3) ← nbe.Engine.nat self2 result
+                      ok (core.result.Result.Ok (some v3), self3)
                     | native.Op.Sub =>
                       let b4 ←
                         core.cmp.PartialOrd.ge.trait_default
@@ -42798,19 +43234,19 @@ def nbe.Engine.native_arithmetic
                         let result ←
                           num_bigint.biguint.BigUint.Insts.CoreOpsArithSubBigUintBigUint.sub
                             a b2
-                        let (v2, self3) ← nbe.Engine.nat self2 result
-                        ok (core.result.Result.Ok (some v2), self3)
+                        let (v3, self3) ← nbe.Engine.nat self2 result
+                        ok (core.result.Result.Ok (some v3), self3)
                       else
                         let result ←
                           num_bigint.biguint.BigUint.Insts.Num_traitsIdentitiesZero.zero
-                        let (v2, self3) ← nbe.Engine.nat self2 result
-                        ok (core.result.Result.Ok (some v2), self3)
+                        let (v3, self3) ← nbe.Engine.nat self2 result
+                        ok (core.result.Result.Ok (some v3), self3)
                     | native.Op.Mul =>
                       let result ←
                         num_bigint.biguint.BigUint.Insts.CoreOpsArithMulBigUintBigUint.mul
                           a b2
-                      let (v2, self3) ← nbe.Engine.nat self2 result
-                      ok (core.result.Result.Ok (some v2), self3)
+                      let (v3, self3) ← nbe.Engine.nat self2 result
+                      ok (core.result.Result.Ok (some v3), self3)
                     | native.Op.Pow =>
                       let r1 ← nbe.native_count b2 (toStr "Nat.pow")
                       match r1 with
@@ -42845,16 +43281,16 @@ def nbe.Engine.native_arithmetic
                             else
                               let result ←
                                 num_bigint.biguint.BigUint.pow a val1
-                              let (v2, self3) ← nbe.Engine.nat self2 result
-                              ok (core.result.Result.Ok (some v2), self3)
+                              let (v3, self3) ← nbe.Engine.nat self2 result
+                              ok (core.result.Result.Ok (some v3), self3)
                           else
                             let result ← num_bigint.biguint.BigUint.pow a val1
-                            let (v2, self3) ← nbe.Engine.nat self2 result
-                            ok (core.result.Result.Ok (some v2), self3)
+                            let (v3, self3) ← nbe.Engine.nat self2 result
+                            ok (core.result.Result.Ok (some v3), self3)
                         else
                           let result ← num_bigint.biguint.BigUint.pow a val1
-                          let (v2, self3) ← nbe.Engine.nat self2 result
-                          ok (core.result.Result.Ok (some v2), self3)
+                          let (v3, self3) ← nbe.Engine.nat self2 result
+                          ok (core.result.Result.Ok (some v3), self3)
                       | core.result.Result.Err e =>
                         ok (core.result.Result.Err e, self2)
                     | native.Op.Div =>
@@ -42865,34 +43301,34 @@ def nbe.Engine.native_arithmetic
                       then
                         let result ←
                           num_bigint.biguint.BigUint.Insts.Num_traitsIdentitiesZero.zero
-                        let (v2, self3) ← nbe.Engine.nat self2 result
-                        ok (core.result.Result.Ok (some v2), self3)
+                        let (v3, self3) ← nbe.Engine.nat self2 result
+                        ok (core.result.Result.Ok (some v3), self3)
                       else
                         let result ←
                           num_bigint.biguint.BigUint.Insts.CoreOpsArithDivBigUintBigUint.div
                             a b2
-                        let (v2, self3) ← nbe.Engine.nat self2 result
-                        ok (core.result.Result.Ok (some v2), self3)
+                        let (v3, self3) ← nbe.Engine.nat self2 result
+                        ok (core.result.Result.Ok (some v3), self3)
                     | native.Op.Mod =>
                       let b4 ←
                         num_bigint.biguint.BigUint.Insts.Num_traitsIdentitiesZero.is_zero
                           b2
                       if b4
                       then
-                        let (v2, self3) ← nbe.Engine.nat self2 a
-                        ok (core.result.Result.Ok (some v2), self3)
+                        let (v3, self3) ← nbe.Engine.nat self2 a
+                        ok (core.result.Result.Ok (some v3), self3)
                       else
                         let result ←
                           num_bigint.biguint.BigUint.Insts.CoreOpsArithRemBigUintBigUint.rem
                             a b2
-                        let (v2, self3) ← nbe.Engine.nat self2 result
-                        ok (core.result.Result.Ok (some v2), self3)
+                        let (v3, self3) ← nbe.Engine.nat self2 result
+                        ok (core.result.Result.Ok (some v3), self3)
                     | native.Op.Gcd =>
                       let result ←
                         num_bigint.biguint.BigUint.Insts.Num_integerIntegerParseBigIntError.gcd
                           a b2
-                      let (v2, self3) ← nbe.Engine.nat self2 result
-                      ok (core.result.Result.Ok (some v2), self3)
+                      let (v3, self3) ← nbe.Engine.nat self2 result
+                      ok (core.result.Result.Ok (some v3), self3)
                     | native.Op.Beq =>
                       let b4 ←
                         native.Op.Insts.CoreCmpPartialEqOp.eq native.Op.Beq
@@ -42908,29 +43344,29 @@ def nbe.Engine.native_arithmetic
                             a b2
                       if yes
                       then
-                        let v2 ← nbe.Engine.view self2
+                        let v3 ← nbe.Engine.view self2
                         let r1 ←
-                          nbe.View.impl.known v2 self2.known.bool_true (toStr
+                          nbe.View.impl.known v3 self2.known.bool_true (toStr
                             "Bool.true")
                         match r1 with
                         | core.result.Result.Ok val1 =>
                           let s3 ←
                             lift (Array.to_slice (Std.Array.empty Std.U32))
-                          let (v3, self3) ← nbe.Engine.named self2 val1 s3
-                          ok (core.result.Result.Ok (some v3), self3)
+                          let (v4, self3) ← nbe.Engine.named self2 val1 s3
+                          ok (core.result.Result.Ok (some v4), self3)
                         | core.result.Result.Err e =>
                           ok (core.result.Result.Err e, self2)
                       else
-                        let v2 ← nbe.Engine.view self2
+                        let v3 ← nbe.Engine.view self2
                         let r1 ←
-                          nbe.View.impl.known v2 self2.known.bool_false (toStr
+                          nbe.View.impl.known v3 self2.known.bool_false (toStr
                             "Bool.false")
                         match r1 with
                         | core.result.Result.Ok val1 =>
                           let s3 ←
                             lift (Array.to_slice (Std.Array.empty Std.U32))
-                          let (v3, self3) ← nbe.Engine.named self2 val1 s3
-                          ok (core.result.Result.Ok (some v3), self3)
+                          let (v4, self3) ← nbe.Engine.named self2 val1 s3
+                          ok (core.result.Result.Ok (some v4), self3)
                         | core.result.Result.Err e =>
                           ok (core.result.Result.Err e, self2)
                     | native.Op.Ble =>
@@ -42948,57 +43384,57 @@ def nbe.Engine.native_arithmetic
                             a b2
                       if yes
                       then
-                        let v2 ← nbe.Engine.view self2
+                        let v3 ← nbe.Engine.view self2
                         let r1 ←
-                          nbe.View.impl.known v2 self2.known.bool_true (toStr
+                          nbe.View.impl.known v3 self2.known.bool_true (toStr
                             "Bool.true")
                         match r1 with
                         | core.result.Result.Ok val1 =>
                           let s3 ←
                             lift (Array.to_slice (Std.Array.empty Std.U32))
-                          let (v3, self3) ← nbe.Engine.named self2 val1 s3
-                          ok (core.result.Result.Ok (some v3), self3)
+                          let (v4, self3) ← nbe.Engine.named self2 val1 s3
+                          ok (core.result.Result.Ok (some v4), self3)
                         | core.result.Result.Err e =>
                           ok (core.result.Result.Err e, self2)
                       else
-                        let v2 ← nbe.Engine.view self2
+                        let v3 ← nbe.Engine.view self2
                         let r1 ←
-                          nbe.View.impl.known v2 self2.known.bool_false (toStr
+                          nbe.View.impl.known v3 self2.known.bool_false (toStr
                             "Bool.false")
                         match r1 with
                         | core.result.Result.Ok val1 =>
                           let s3 ←
                             lift (Array.to_slice (Std.Array.empty Std.U32))
-                          let (v3, self3) ← nbe.Engine.named self2 val1 s3
-                          ok (core.result.Result.Ok (some v3), self3)
+                          let (v4, self3) ← nbe.Engine.named self2 val1 s3
+                          ok (core.result.Result.Ok (some v4), self3)
                         | core.result.Result.Err e =>
                           ok (core.result.Result.Err e, self2)
                     | native.Op.Land =>
                       let result ←
                         num_bigint.biguint.BigUint.Insts.CoreOpsBitBitAndBigUintBigUint.bitand
                           a b2
-                      let (v2, self3) ← nbe.Engine.nat self2 result
-                      ok (core.result.Result.Ok (some v2), self3)
+                      let (v3, self3) ← nbe.Engine.nat self2 result
+                      ok (core.result.Result.Ok (some v3), self3)
                     | native.Op.Lor =>
                       let result ←
                         num_bigint.biguint.BigUint.Insts.CoreOpsBitBitOrBigUintBigUint.bitor
                           a b2
-                      let (v2, self3) ← nbe.Engine.nat self2 result
-                      ok (core.result.Result.Ok (some v2), self3)
+                      let (v3, self3) ← nbe.Engine.nat self2 result
+                      ok (core.result.Result.Ok (some v3), self3)
                     | native.Op.Xor =>
                       let result ←
                         num_bigint.biguint.BigUint.Insts.CoreOpsBitBitXorBigUintBigUint.bitxor
                           a b2
-                      let (v2, self3) ← nbe.Engine.nat self2 result
-                      ok (core.result.Result.Ok (some v2), self3)
+                      let (v3, self3) ← nbe.Engine.nat self2 result
+                      ok (core.result.Result.Ok (some v3), self3)
                     | native.Op.ShiftLeft =>
                       let b4 ←
                         num_bigint.biguint.BigUint.Insts.Num_traitsIdentitiesZero.is_zero
                           a
                       if b4
                       then
-                        let (v2, self3) ← nbe.Engine.nat self2 a
-                        ok (core.result.Result.Ok (some v2), self3)
+                        let (v3, self3) ← nbe.Engine.nat self2 a
+                        ok (core.result.Result.Ok (some v3), self3)
                       else
                         let r1 ← nbe.native_count b2 (toStr "Nat.shiftLeft")
                         match r1 with
@@ -43025,14 +43461,14 @@ def nbe.Engine.native_arithmetic
                             let result ←
                               num_bigint.biguint.BigUint.Insts.CoreOpsBitShlU32BigUint.shl
                                 a val1
-                            let (v2, self3) ← nbe.Engine.nat self2 result
-                            ok (core.result.Result.Ok (some v2), self3)
+                            let (v3, self3) ← nbe.Engine.nat self2 result
+                            ok (core.result.Result.Ok (some v3), self3)
                         | core.result.Result.Err e =>
                           ok (core.result.Result.Err e, self2)
                     | native.Op.ShiftRight =>
                       let result ← verified_shift.shift_right a b2
-                      let (v2, self3) ← nbe.Engine.nat self2 result
-                      ok (core.result.Result.Ok (some v2), self3)
+                      let (v3, self3) ← nbe.Engine.nat self2 result
+                      ok (core.result.Result.Ok (some v3), self3)
                 | Sum.inr p => ok p
             | core.result.Result.Err e => ok (core.result.Result.Err e, self1)
           else ok (core.result.Result.Ok none, self)
@@ -43095,7 +43531,8 @@ def nbe.Engine.increment_operand_loop
                     if i2 = 2#u32
                     then
                       do
-                      let args ← nbe.View.args v2 sp
+                      let v3 ← nbe.Engine.view self
+                      let args ← nbe.View.args v3 sp
                       let a0 ← Slice.index_usize args 0#usize
                       let a1 ← Slice.index_usize args 1#usize
                       let b1 ← nbe.V.Insts.CoreCmpPartialEqV.eq a1 one
@@ -43104,9 +43541,10 @@ def nbe.Engine.increment_operand_loop
                         if b1
                         then
                           do
-                          let v3 ← nbe.View.val v2 a0
+                          let v4 ← nbe.Engine.view self
+                          let v5 ← nbe.View.val v4 a0
                           let b2 ←
-                            match v3 with
+                            match v5 with
                             | nbe.Val.Neutral h _ =>
                               match h with
                               | nbe.Head.Const _ _ c1 =>
@@ -43271,7 +43709,8 @@ def nbe.Engine.iota
     match val.kind with
     | env.Kind.Recursor params indices motives minors rules k induct =>
       let i := alloc.vec.Vec.len val.params
-      let s ← nbe.View.levels v levels
+      let v1 ← nbe.Engine.view self
+      let s ← nbe.View.levels v1 levels
       let i1 := Slice.len s
       if i != i1
       then ok (core.result.Result.Ok none, self)
@@ -43279,20 +43718,23 @@ def nbe.Engine.iota
         let i2 ← nbe.add_arity params motives
         let i3 ← nbe.add_arity i2 minors
         let major_index ← nbe.add_arity i3 indices
-        let i4 ← nbe.View.spine_len v sp
+        let v2 ← nbe.Engine.view self
+        let i4 ← nbe.View.spine_len v2 sp
         let i5 ← lift (UScalar.cast .Usize i4)
         if i5 <= major_index
         then ok (core.result.Result.Ok none, self)
         else
-          let s1 ← nbe.View.args v sp
+          let v3 ← nbe.Engine.view self
+          let s1 ← nbe.View.args v3 sp
           let major ← Slice.index_usize s1 major_index
           let s2 : _root_.Sum _ ((core.result.Result (Option nbe.V)
             nbe.Failure) × _) ←
             if k
             then
               do
-              let v1 ← nbe.View.val v major
-              let b ← match v1 with
+              let v4 ← nbe.Engine.view self
+              let v5 ← nbe.View.val v4 major
+              let b ← match v5 with
                       | nbe.Val.Str _ => ok true
                       | _ => ok false
               if b
@@ -43310,8 +43752,8 @@ def nbe.Engine.iota
           match s2 with
           | Sum.inl p =>
             let (self1, major1) := p
-            let v1 ← nbe.Engine.view self1
-            let b ← nbe.View.is_constructor v1 major1
+            let v4 ← nbe.Engine.view self1
+            let b ← nbe.View.is_constructor v4 major1
             let s3 : _root_.Sum (nbe.Engine × nbe.V) ((core.result.Result
               (Option nbe.V) nbe.Failure) × nbe.Engine) ←
               if b
@@ -43332,11 +43774,11 @@ def nbe.Engine.iota
               let (r1, self3) ← nbe.Engine.whnf self2 major2
               match r1 with
               | core.result.Result.Ok val1 =>
-                let v2 ← nbe.Engine.view self3
-                let v3 ← nbe.View.val v2 val1
+                let v5 ← nbe.Engine.view self3
+                let v6 ← nbe.View.val v5 val1
                 let s4 : _root_.Sum _ ((core.result.Result (Option nbe.V)
                   nbe.Failure) × _) ←
-                  match v3 with
+                  match v6 with
                   | nbe.Val.Nat _ =>
                     do
                     let (r2, self4) ← nbe.Engine.nat_constructor self3 val1
@@ -43368,9 +43810,9 @@ def nbe.Engine.iota
                 match s4 with
                 | Sum.inl t =>
                   let (self4, string_major, major3) := t
-                  let v4 ← nbe.Engine.view self4
-                  let v5 ← nbe.View.val v4 major3
-                  match v5 with
+                  let v7 ← nbe.Engine.view self4
+                  let v8 ← nbe.View.val v7 major3
+                  match v8 with
                   | nbe.Val.Neutral h csp =>
                     match h with
                     | nbe.Head.Const c clevels c1 =>
@@ -43385,7 +43827,8 @@ def nbe.Engine.iota
                         match o with
                         | none => ok (core.result.Result.Ok none, self4)
                         | some rule =>
-                          let r2 ← nbe.View.decl v4 c
+                          let v9 ← nbe.Engine.view self4
+                          let r2 ← nbe.View.decl v9 c
                           match r2 with
                           | core.result.Result.Ok val2 =>
                             match val2.kind with
@@ -43406,7 +43849,8 @@ def nbe.Engine.iota
                                 if fields != rule.nfields
                                 then ok (core.result.Result.Ok none, self4)
                                 else
-                                  let i7 ← nbe.View.spine_len v4 csp
+                                  let v10 ← nbe.Engine.view self4
+                                  let i7 ← nbe.View.spine_len v10 csp
                                   let i8 ← lift (UScalar.cast .Usize i7)
                                   let i9 ← nbe.add_arity ctor_params fields
                                   if i8 != i9
@@ -43419,7 +43863,8 @@ def nbe.Engine.iota
                                       then ok (Sum.inl self4)
                                       else
                                         do
-                                        let s8 ← nbe.View.args v4 sp
+                                        let v11 ← nbe.Engine.view self4
+                                        let s8 ← nbe.View.args v11 sp
                                         let s9 ←
                                           core.slice.index.Slice.index
                                             (core.slice.index.SliceIndexRangeToUsizeSlice
@@ -43585,7 +44030,7 @@ def nbe.Engine.iota
                                               smallvec.SmallVec.new
                                                 (ArrayT16.Insts.SmallvecArray
                                                 nbe.V)
-                                            let v6 ←
+                                            let v11 ←
                                               nbe.Engine.view
                                                 {
                                                   self6
@@ -43597,9 +44042,21 @@ def nbe.Engine.iota
                                                           rules := hm
                                                       }
                                                 }
-                                            let args ← nbe.View.args v6 sp
+                                            let args ← nbe.View.args v11 sp
+                                            let v12 ←
+                                              nbe.Engine.view
+                                                {
+                                                  self6
+                                                    with
+                                                    s :=
+                                                      {
+                                                        self6.s
+                                                          with
+                                                          rules := hm
+                                                      }
+                                                }
                                             let ctor_args ←
-                                              nbe.View.args v6 csp
+                                              nbe.View.args v12 csp
                                             let i10 ←
                                               lift (Std.Usize.wrapping_add
                                                 params motives)
@@ -43670,14 +44127,15 @@ def nbe.Engine.iota
                                               self6)
                                         | core.result.Result.Err e1 =>
                                           ok (core.result.Result.Err e1, self5)
-                                      | some v6 =>
+                                      | some v11 =>
                                         let applied ←
                                           smallvec.SmallVec.new
                                             (ArrayT16.Insts.SmallvecArray
                                             nbe.V)
-                                        let v7 ← nbe.Engine.view e
-                                        let args ← nbe.View.args v7 sp
-                                        let ctor_args ← nbe.View.args v7 csp
+                                        let v12 ← nbe.Engine.view e
+                                        let args ← nbe.View.args v12 sp
+                                        let v13 ← nbe.Engine.view e
+                                        let ctor_args ← nbe.View.args v13 csp
                                         let i10 ←
                                           lift (Std.Usize.wrapping_add params
                                             motives)
@@ -43723,7 +44181,7 @@ def nbe.Engine.iota
                                             (ArrayT16.Insts.SmallvecArray
                                             nbe.V) applied3
                                         let (r3, self5) ←
-                                          nbe.Engine.apply_many e v6 s11
+                                          nbe.Engine.apply_many e v11 s11
                                         let r4 ←
                                           core.result.Result.map
                                             (core.option.Option.Some.Insts.CoreOpsFunctionFnOnceTupleTOption
@@ -43768,12 +44226,14 @@ def nbe.Engine.k_constructor
           if i != induct
           then ok (core.result.Result.Ok none, self2)
           else
-            let i1 ← nbe.View.spine_len v sp
+            let v2 ← nbe.Engine.view self2
+            let i1 ← nbe.View.spine_len v2 sp
             let i2 ← lift (UScalar.cast .Usize i1)
             if i2 < params
             then ok (core.result.Result.Ok none, self2)
             else
-              let r2 ← nbe.View.decl v i
+              let v3 ← nbe.Engine.view self2
+              let r2 ← nbe.View.decl v3 i
               match r2 with
               | core.result.Result.Ok val2 =>
                 match val2.kind with
@@ -43784,8 +44244,8 @@ def nbe.Engine.k_constructor
                   | none => ok (core.result.Result.Ok none, self2)
                   | some ctor =>
                     let (c, self3) ← nbe.Engine.constant self2 ctor ls
-                    let v2 ← nbe.Engine.view self3
-                    let s1 ← nbe.View.args v2 sp
+                    let v4 ← nbe.Engine.view self3
+                    let s1 ← nbe.View.args v4 sp
                     let s2 ←
                       core.slice.index.Slice.index
                         (core.slice.index.SliceIndexRangeToUsizeSlice nbe.V) s1
@@ -43861,7 +44321,8 @@ def nbe.Engine.structure_eta
   let v1 ← nbe.View.val v major
   match v1 with
   | nbe.Val.Neutral major_head _ =>
-    let b ← nbe.View.nonrec_structure v induct
+    let v2 ← nbe.Engine.view self
+    let b ← nbe.View.nonrec_structure v2 induct
     if b
     then
       let b1 ←
@@ -43888,9 +44349,9 @@ def nbe.Engine.structure_eta
         let (r, self2) ← nbe.Engine.whnf self1 ty
         match r with
         | core.result.Result.Ok val =>
-          let v2 ← nbe.Engine.view self2
-          let v3 ← nbe.View.val v2 val
-          match v3 with
+          let v3 ← nbe.Engine.view self2
+          let v4 ← nbe.View.val v3 val
+          match v4 with
           | nbe.Val.Neutral h sp =>
             match h with
             | nbe.Head.Const i ls _ =>
@@ -43900,8 +44361,8 @@ def nbe.Engine.structure_eta
                 let (r1, self3) ← nbe.Engine.is_prop_type self2 val
                 match r1 with
                 | core.result.Result.Ok val1 =>
-                  let v4 ← nbe.Engine.view self3
-                  let r2 ← nbe.View.decl v4 induct
+                  let v5 ← nbe.Engine.view self3
+                  let r2 ← nbe.View.decl v5 induct
                   match r2 with
                   | core.result.Result.Ok val2 =>
                     match val2.kind with
@@ -43950,12 +44411,14 @@ def nbe.Engine.structure_eta
                             alloc.vec.Vec.index
                               (core.slice.index.SliceIndexUsizeSlice Std.U32)
                               ctors 0#usize
-                          let r3 ← nbe.View.decl v4 ctor
+                          let v6 ← nbe.Engine.view self3
+                          let r3 ← nbe.View.decl v6 ctor
                           match r3 with
                           | core.result.Result.Ok val3 =>
                             match val3.kind with
                             | env.Kind.Constructor parent ctor_params fields =>
-                              let i1 ← nbe.View.spine_len v4 sp
+                              let v7 ← nbe.Engine.view self3
+                              let i1 ← nbe.View.spine_len v7 sp
                               let sp_len ← lift (UScalar.cast .Usize i1)
                               if sp_len < params
                               then ok (core.result.Result.Ok major, self3)
@@ -44005,10 +44468,10 @@ def nbe.Engine.structure_eta
                                                     (core.result.Result.Ok
                                                     major, self3))
                                                 else
-                                                  let v5 ←
+                                                  let v8 ←
                                                     nbe.Engine.view self3
                                                   let s4 ←
-                                                    nbe.View.levels v5 ls
+                                                    nbe.View.levels v8 ls
                                                   let i2 := Slice.len s4
                                                   let i3 :=
                                                     alloc.vec.Vec.len
@@ -44051,8 +44514,8 @@ def nbe.Engine.structure_eta
                                   let ctor_args ←
                                     smallvec.SmallVec.with_capacity
                                       (ArrayT16.Insts.SmallvecArray nbe.V) i2
-                                  let v5 ← nbe.Engine.view self5
-                                  let s4 ← nbe.View.args v5 sp
+                                  let v8 ← nbe.Engine.view self5
+                                  let s4 ← nbe.View.args v8 sp
                                   let s5 ←
                                     core.slice.index.Slice.index
                                       (core.slice.index.SliceIndexRangeToUsizeSlice
@@ -44238,8 +44701,9 @@ def nbe.Engine.fields_are_proofs
         | core.result.Result.Err _ => ok (r2, self3)
       | core.result.Result.Err e => ok (core.result.Result.Err e, self2)
     else
-      let v1 ← nbe.View.val v val
-      match v1 with
+      let v1 ← nbe.Engine.view self1
+      let v2 ← nbe.View.val v1 val
+      match v2 with
       | nbe.Val.Neutral h _ =>
         match h with
         | nbe.Head.Const _ _ c =>
@@ -44424,7 +44888,8 @@ def nbe.Engine.constructor_of_family
         if en != induct
         then ok (core.result.Result.Ok false, self1)
         else
-          let i ← nbe.View.spine_len v esp
+          let v2 ← nbe.Engine.view self1
+          let i ← nbe.View.spine_len v2 esp
           let i1 ← lift (UScalar.cast .Usize i)
           if i1 < params
           then ok (core.result.Result.Ok false, self1)
@@ -44525,10 +44990,11 @@ def nbe.Engine.same_family_instance
     | core.result.Result.Ok val1 =>
       let v ← nbe.Engine.view self2
       let v1 ← nbe.View.val v val
-      let v2 ← nbe.View.val v val1
+      let v2 ← nbe.Engine.view self2
+      let v3 ← nbe.View.val v2 val1
       match v1 with
       | nbe.Val.Neutral h asp =>
-        match v2 with
+        match v3 with
         | nbe.Val.Neutral h1 esp =>
           match h with
           | nbe.Head.Const an al _ =>
@@ -44537,8 +45003,10 @@ def nbe.Engine.same_family_instance
               if an != en
               then ok (core.result.Result.Ok false, self2)
               else
-                let i ← nbe.View.spine_len v asp
-                let i1 ← nbe.View.spine_len v esp
+                let v4 ← nbe.Engine.view self2
+                let i ← nbe.View.spine_len v4 asp
+                let v5 ← nbe.Engine.view self2
+                let i1 ← nbe.View.spine_len v5 esp
                 if i != i1
                 then ok (core.result.Result.Ok false, self2)
                 else
@@ -44596,29 +45064,33 @@ def nbe.Engine.quot
     match c with
     | nbe.Class.QuotLift => ok 5#usize
     | _ => ok 4#usize
-  let i ← nbe.View.spine_len v sp
+  let v1 ← nbe.Engine.view self
+  let i ← nbe.View.spine_len v1 sp
   let sp_len ← lift (UScalar.cast .Usize i)
   if sp_len <= major_index
   then ok (core.result.Result.Ok none, self)
   else
-    let s ← nbe.View.args v sp
+    let v2 ← nbe.Engine.view self
+    let s ← nbe.View.args v2 sp
     let major ← Slice.index_usize s major_index
     let (r, self1) ← nbe.Engine.whnf self major
     match r with
     | core.result.Result.Ok val =>
-      let v1 ← nbe.Engine.view self1
-      let v2 ← nbe.View.val v1 val
-      match v2 with
+      let v3 ← nbe.Engine.view self1
+      let v4 ← nbe.View.val v3 val
+      match v4 with
       | nbe.Val.Neutral h msp =>
         match h with
         | nbe.Head.Const mk mlevels c1 =>
           match c1 with
           | nbe.Class.QuotMk =>
-            let i1 ← nbe.View.spine_len v1 msp
+            let v5 ← nbe.Engine.view self1
+            let i1 ← nbe.View.spine_len v5 msp
             if i1 != 3#u32
             then ok (core.result.Result.Ok none, self1)
             else
-              let s1 ← nbe.View.levels v1 levels
+              let v6 ← nbe.Engine.view self1
+              let s1 ← nbe.View.levels v6 levels
               let o ← core.slice.Slice.first s1
               let level ←
                 core.option.OptionShared0T.copied core.marker.CopyU32 o
@@ -44630,25 +45102,29 @@ def nbe.Engine.quot
                   let b ← term.Universes.positive self1.s.u level1
                   if b
                   then
-                    let v3 ← nbe.Engine.view self1
-                    let family ← nbe.View.quot_family v3 mk 3#usize false
+                    let v7 ← nbe.Engine.view self1
+                    let family ← nbe.View.quot_family v7 mk 3#usize false
                     let b1 := core.option.Option.is_some family
                     let same_package ←
                       if b1
                       then
                         do
-                        let o1 ← nbe.View.quot_family v3 n major_index true
+                        let v8 ← nbe.Engine.view self1
+                        let o1 ← nbe.View.quot_family v8 n major_index true
                         core.option.Option.Insts.CoreCmpPartialEqOption.eq
                           core.cmp.PartialEqU32 family o1
                       else ok false
-                    let s3 ← nbe.View.levels v3 mlevels
+                    let v8 ← nbe.Engine.view self1
+                    let s3 ← nbe.View.levels v8 mlevels
                     let o1 ← core.slice.Slice.first s3
                     let mk_level ←
                       core.option.OptionShared0T.copied core.marker.CopyU32 o1
-                    let margs ← nbe.View.args v3 msp
+                    let v9 ← nbe.Engine.view self1
+                    let margs ← nbe.View.args v9 msp
                     let mtype ← Slice.index_usize margs 0#usize
                     let mrel ← Slice.index_usize margs 1#usize
-                    let args ← nbe.View.args v3 sp
+                    let v10 ← nbe.Engine.view self1
+                    let args ← nbe.View.args v10 sp
                     let arg0 ← Slice.index_usize args 0#usize
                     let arg1 ← Slice.index_usize args 1#usize
                     let (self2, level_agrees) ←
@@ -44702,8 +45178,8 @@ def nbe.Engine.quot
                 match s2 with
                 | Sum.inl s4 =>
                   do
-                  let v3 ← nbe.Engine.view { self1 with s := s4 }
-                  let s5 ← nbe.View.args v3 sp
+                  let v7 ← nbe.Engine.view { self1 with s := s4 }
+                  let s5 ← nbe.View.args v7 sp
                   let s6 ←
                     core.slice.index.Slice.index
                       (core.slice.index.SliceIndexRangeToUsizeSlice nbe.V) s5
@@ -44741,10 +45217,11 @@ def nbe.Engine.quot
                 let (self2, inhabits) := p
                 if inhabits
                 then
-                  let v3 ← nbe.Engine.view self2
-                  let s4 ← nbe.View.args v3 msp
+                  let v7 ← nbe.Engine.view self2
+                  let s4 ← nbe.View.args v7 msp
                   let rep ← Slice.index_usize s4 2#usize
-                  let s5 ← nbe.View.args v3 sp
+                  let v8 ← nbe.Engine.view self2
+                  let s5 ← nbe.View.args v8 sp
                   let f ← Slice.index_usize s5 3#usize
                   let i2 ← lift (Std.Usize.wrapping_sub sp_len major_index)
                   let i3 ← lift (Std.Usize.wrapping_sub i2 1#usize)
@@ -44755,7 +45232,8 @@ def nbe.Engine.quot
                   let applied1 ←
                     smallvec.SmallVec.push (ArrayT8.Insts.SmallvecArray nbe.V)
                       applied rep
-                  let s6 ← nbe.View.args v3 sp
+                  let v9 ← nbe.Engine.view self2
+                  let s6 ← nbe.View.args v9 sp
                   let i5 ← lift (Std.Usize.wrapping_add major_index 1#usize)
                   let s7 ←
                     core.slice.index.Slice.index
@@ -44810,12 +45288,14 @@ def nbe.Engine.const_type
     match r with
     | core.result.Result.Ok val =>
       let i := alloc.vec.Vec.len val.params
-      let s ← nbe.View.levels v levels
+      let v1 ← nbe.Engine.view self
+      let s ← nbe.View.levels v1 levels
       let i1 := Slice.len s
       if i != i1
       then
         let i2 := alloc.vec.Vec.len val.params
-        let s1 ← nbe.View.levels v levels
+        let v2 ← nbe.Engine.view self
+        let s1 ← nbe.View.levels v2 levels
         let i3 := Slice.len s1
         let e ← error.universe_arity self.env n i2 i3
         let f ←
@@ -44938,12 +45418,13 @@ def nbe.Engine.value_type
     let (v3, self1) ← nbe.Engine.sort { self with s := { self.s with u } } l1
     ok (core.result.Result.Ok v3, self1)
   | nbe.Val.Nat _ =>
-    let r ← nbe.View.impl.known v1 self.known.nat (toStr "Nat")
+    let v3 ← nbe.Engine.view self
+    let r ← nbe.View.impl.known v3 self.known.nat (toStr "Nat")
     match r with
     | core.result.Result.Ok val =>
       let s ← lift (Array.to_slice (Std.Array.empty Std.U32))
-      let (v3, self1) ← nbe.Engine.named self val s
-      ok (core.result.Result.Ok v3, self1)
+      let (v4, self1) ← nbe.Engine.named self val s
+      ok (core.result.Result.Ok v4, self1)
     | core.result.Result.Err e => ok (core.result.Result.Err e, self)
   | nbe.Val.Str _ => nbe.Engine.string_type self
   | nbe.Val.Unused =>
@@ -46053,7 +46534,8 @@ def nbe.Engine.projection_type
               "projection structure name mismatch")
           ok (core.result.Result.Err f, self2)
         else
-          let r1 ← nbe.View.decl v n
+          let v2 ← nbe.Engine.view self1
+          let r1 ← nbe.View.decl v2 n
           match r1 with
           | core.result.Result.Ok val1 =>
             let s1 : _root_.Sum _ ((core.result.Result nbe.V nbe.Failure) ×
@@ -46069,7 +46551,8 @@ def nbe.Engine.projection_type
                     then ok (Sum.inl ())
                     else
                       do
-                      let args ← nbe.View.name v n
+                      let v3 ← nbe.Engine.view self1
+                      let args ← nbe.View.name v3 n
                       let a ←
                         core.fmt.rt.Argument.new_display
                           (Shared0T.Insts.CoreFmtDisplay
@@ -46101,7 +46584,8 @@ def nbe.Engine.projection_type
                     if self1.unsafe_
                     then ok (Sum.inl val1)
                     else
-                      let args ← nbe.View.name v n
+                      let v3 ← nbe.Engine.view self1
+                      let args ← nbe.View.name v3 n
                       let a ←
                         core.fmt.rt.Argument.new_display
                           (Shared0T.Insts.CoreFmtDisplay
@@ -46136,7 +46620,7 @@ def nbe.Engine.projection_type
             match s1 with
             | Sum.inl d =>
               match d.kind with
-              | env.Kind.Inductive params indices ctors b b1 i1 v2 result i2 =>
+              | env.Kind.Inductive params indices ctors b b1 i1 v3 result i2 =>
                 if indices != 0#usize
                 then
                   let (f, self2) ←
@@ -46152,7 +46636,8 @@ def nbe.Engine.projection_type
                         "invalid structure projection")
                     ok (core.result.Result.Err f, self2)
                   else
-                    let i4 ← nbe.View.spine_len v sp
+                    let v4 ← nbe.Engine.view self1
+                    let i4 ← nbe.View.spine_len v4 sp
                     let i5 ← lift (UScalar.cast .Usize i4)
                     if i5 != params
                     then
@@ -46205,18 +46690,18 @@ def nbe.Engine.projection_type
                             nbe.Engine.projection_type_loop0
                               { start := 0#usize, «end» := params } self2 s st
                               n i check1 val sn ls sp d.name d.params
-                              d.ty params indices ctors b b1 i1 v2 result i2
+                              d.ty params indices ctors b b1 i1 v3 result i2
                               d.unsafe_ d.partial d.identity params indices
                               result prop (nbe.Ty.Value val2) start self1.nodes
-                              self1.meta self1.env self1.context v.nodes
-                              v.meta v.env v.context e.nodes e.meta e.env
-                              e.context self2.nodes self2.meta self2.env
-                              self2.context
+                              self1.meta self1.env self1.context v2.nodes
+                              v2.meta v2.env v2.context e.nodes e.meta
+                              e.env e.context self2.nodes self2.meta
+                              self2.env self2.context
                           match s4 with
                           | Sum.inl p1 => ok p1
                           | Sum.inr p1 =>
-                            let (v3, e1) := p1
-                            ok (core.result.Result.Ok v3, e1)
+                            let (v5, e1) := p1
+                            ok (core.result.Result.Ok v5, e1)
                         | core.result.Result.Err _ => ok (r2, self2)
                       | Sum.inr p => ok p
               | _ =>
@@ -46250,13 +46735,15 @@ def nbe.Engine.infer
   let n ← nbe.View.node v e
   match n with
   | expr_ast.Node.Bound i =>
-    let r ← nbe.View.lookup v env1 i
+    let v1 ← nbe.Engine.view self
+    let r ← nbe.View.lookup v1 env1 i
     match r with
     | core.result.Result.Ok val =>
       if check1
       then
-        let v1 ← nbe.View.val v val
-        match v1 with
+        let v2 ← nbe.Engine.view self
+        let v3 ← nbe.View.val v2 val
+        match v3 with
         | nbe.Val.Neutral h i1 =>
           match h with
           | nbe.Head.Var _ ty =>
@@ -46391,12 +46878,13 @@ def nbe.Engine.infer
         else ok (core.result.Result.Ok t1, { self with s := s1 })
       else ok (core.result.Result.Ok t1, { self with s := s1 })
   | expr_ast.Node.Nat _ =>
-    let r ← nbe.View.impl.known v self.known.nat (toStr "Nat")
+    let v1 ← nbe.Engine.view self
+    let r ← nbe.View.impl.known v1 self.known.nat (toStr "Nat")
     match r with
     | core.result.Result.Ok val =>
       let s ← lift (Array.to_slice (Std.Array.empty Std.U32))
-      let (v1, self1) ← nbe.Engine.named self val s
-      ok (core.result.Result.Ok v1, self1)
+      let (v2, self1) ← nbe.Engine.named self val s
+      ok (core.result.Result.Ok v2, self1)
     | core.result.Result.Err e1 => ok (core.result.Result.Err e1, self)
   | expr_ast.Node.Str _ => nbe.Engine.string_type self
   | _ =>
@@ -46418,7 +46906,8 @@ def nbe.Engine.infer
               let i ← scope_backend.Meta.impl.short_bound «meta»
               if i = 0#u16
               then
-                let root ← nbe.View.root_of v1 env1
+                let v2 ← nbe.Engine.view self1
+                let root ← nbe.View.root_of v2 env1
                 let key ← table.pack root e
                 let o ←
                   table.Table.get nbe.V.Insts.CoreMarkerCopy
@@ -46510,11 +46999,12 @@ def nbe.Engine.infer
                     nbe.Engine)) self2 (check1, val, e)
               match r2 with
               | core.result.Result.Ok val1 =>
+                let i2 ← table.pack val e
                 let t ←
                   table.Table.insert (BuiltinCopy (nbe.V × Std.U32))
                     (Pair.Insts.CoreDefaultDefault
                     nbe.V.Insts.CoreDefaultDefault core.default.DefaultU32)
-                    self3.s.infer i1 (val1, scope)
+                    self3.s.infer i2 (val1, scope)
                 ok (r2, { self3 with s := { self3.s with infer := t } })
               | core.result.Result.Err _ => ok (r2, self3)
             | Sum.inr p => ok p
@@ -46797,8 +47287,9 @@ def nbe.Engine.infer_compound
   match n with
   | expr_ast.Node.App _ _ =>
     let buf := Array.repeat 16#usize 0#u32
+    let v1 ← nbe.Engine.view self
     let ((head, args), _) ←
-      nbe.View.peel_apps v e buf (alloc.vec.Vec.new Std.U32)
+      nbe.View.peel_apps v1 e buf (alloc.vec.Vec.new Std.U32)
     let i := Slice.len args
     let r ← core.convert.num.ptr_try_from_impls.TryFromU32Usize.try_from i
     let i1 ← lift (core.result.Result.unwrap_or r core.num.U32.MAX)
@@ -46823,7 +47314,8 @@ def nbe.Engine.infer_compound
           if i3 = 1#usize
           then
             do
-            let n1 ← nbe.View.node v head
+            let v2 ← nbe.Engine.view self
+            let n1 ← nbe.View.node v2 head
             match n1 with
             | expr_ast.Node.Lam dom body =>
               let (r1, self1) ← nbe.Engine.infer self true env1 dom
@@ -46859,8 +47351,8 @@ def nbe.Engine.infer_compound
                     match r5 with
                     | core.result.Result.Ok val2 =>
                       let a ← Slice.index_usize args 0#usize
-                      let v1 ← nbe.Engine.view self4
-                      let b ← nbe.View.is_eager_argument v1 a
+                      let v3 ← nbe.Engine.view self4
+                      let b ← nbe.View.is_eager_argument v3 a
                       let (r6, self5) ←
                         nbe.Engine.infer
                           { self4 with eager := (self4.eager || b) } true env1
@@ -46884,8 +47376,8 @@ def nbe.Engine.infer_compound
                           if b1
                           then ok (Sum.inr (r5, self7))
                           else
-                            let v2 ← nbe.Engine.view self7
-                            let i4 ← nbe.View.mask v2 body
+                            let v4 ← nbe.Engine.view self7
+                            let i4 ← nbe.View.mask v4 body
                             let i5 ← lift (i4 &&& 1#u64)
                             if i5 != 0#u64
                             then
@@ -46911,7 +47403,7 @@ def nbe.Engine.infer_compound
                               { self6 with eager := self4.eager } true env1 a
                           match r8 with
                           | core.result.Result.Ok val4 =>
-                            let (v2, self8) ←
+                            let (v4, self8) ←
                               nbe.Engine.push self7 (nbe.Val.LamType val1 env1
                                 body)
                             let f ←
@@ -46922,7 +47414,7 @@ def nbe.Engine.infer_compound
                                   a,
                                   dom := val1,
                                   «at» := val4,
-                                  fn_type := (nbe.Ty.Value v2),
+                                  fn_type := (nbe.Ty.Value v4),
                                   env := env1,
                                   remaining := 0#usize
                                 })
@@ -47404,11 +47896,12 @@ def nbe.Engine.conv_step
   do
   let v ← nbe.Engine.view self
   let v1 ← nbe.View.val v x
-  let v2 ← nbe.View.val v y
+  let v2 ← nbe.Engine.view self
+  let v3 ← nbe.View.val v2 y
   let s : _root_.Sum _ ((core.result.Result nbe.Step nbe.Failure) × _) ←
     match v1 with
     | nbe.Val.Lam _ _ _ =>
-      match v2 with
+      match v3 with
       | nbe.Val.Lam _ _ _ =>
         do
         let (r, self1) ← nbe.Engine.conv_lambdas self x y
@@ -47418,14 +47911,14 @@ def nbe.Engine.conv_step
         ok (Sum.inr (r1, self1))
       | _ => ok (Sum.inl (self.env, self.context))
     | nbe.Val.Sort a =>
-      match v2 with
+      match v3 with
       | nbe.Val.Sort b =>
         do
         let (b1, self1) ← nbe.Engine.level_eq self a b
         ok (Sum.inr (core.result.Result.Ok (nbe.Step.Done b1), self1))
       | _ => ok (Sum.inl (self.env, self.context))
     | nbe.Val.Nat a =>
-      match v2 with
+      match v3 with
       | nbe.Val.Nat b =>
         do
         let i ← lift (UScalar.cast .Usize a)
@@ -47442,11 +47935,13 @@ def nbe.Engine.conv_step
         ok (Sum.inr (core.result.Result.Ok (nbe.Step.Done b1), self))
       | _ => ok (Sum.inl (self.env, self.context))
     | nbe.Val.Str a =>
-      match v2 with
+      match v3 with
       | nbe.Val.Str b =>
         do
-        let n ← nbe.View.node v a
-        let n1 ← nbe.View.node v b
+        let v4 ← nbe.Engine.view self
+        let n ← nbe.View.node v4 a
+        let v5 ← nbe.Engine.view self
+        let n1 ← nbe.View.node v5 b
         let b1 ← expr_ast.Node.Insts.CoreCmpPartialEqNode.eq n n1
         ok (Sum.inr (core.result.Result.Ok (nbe.Step.Done b1), self))
       | _ => ok (Sum.inl (self.env, self.context))
@@ -47454,13 +47949,14 @@ def nbe.Engine.conv_step
   match s with
   | Sum.inl p =>
     let (e, c) := p
-    let v3 ← nbe.Engine.view { self with env := e, context := c }
-    let b ← nbe.View.is_pi v3 x
+    let v4 ← nbe.Engine.view { self with env := e, context := c }
+    let b ← nbe.View.is_pi v4 x
     let s1 ←
       if b
       then
         do
-        let b1 ← nbe.View.is_pi v3 y
+        let v5 ← nbe.Engine.view { self with env := e, context := c }
+        let b1 ← nbe.View.is_pi v5 y
         if b1
         then
           let (r, self1) ←
@@ -47473,12 +47969,14 @@ def nbe.Engine.conv_step
       else ok (Sum.inl ())
     match s1 with
     | Sum.inl _ =>
-      let b1 ← nbe.View.has_nat_predecessor v3 x
+      let v5 ← nbe.Engine.view { self with env := e, context := c }
+      let b1 ← nbe.View.has_nat_predecessor v5 x
       let s2 : _root_.Sum _ ((core.result.Result nbe.Step nbe.Failure) × _) ←
         if b1
         then
           do
-          let b2 ← nbe.View.has_nat_predecessor v3 y
+          let v6 ← nbe.Engine.view { self with env := e, context := c }
+          let b2 ← nbe.View.has_nat_predecessor v6 y
           if b2
           then
             let (px, self1) ←
@@ -47489,12 +47987,14 @@ def nbe.Engine.conv_step
         else ok (Sum.inl ())
       match s2 with
       | Sum.inl _ =>
-        let b2 ← nbe.View.nat_zero v3 x
+        let v6 ← nbe.Engine.view { self with env := e, context := c }
+        let b2 ← nbe.View.nat_zero v6 x
         let s3 : _root_.Sum _ ((core.result.Result nbe.Step nbe.Failure) × _) ←
           if b2
           then
             do
-            let b3 ← nbe.View.nat_zero v3 y
+            let v7 ← nbe.Engine.view { self with env := e, context := c }
+            let b3 ← nbe.View.nat_zero v7 y
             if b3
             then
               ok (Sum.inr (core.result.Result.Ok (nbe.Step.Done true),
@@ -47503,17 +48003,19 @@ def nbe.Engine.conv_step
           else ok (Sum.inl ())
         match s3 with
         | Sum.inl _ =>
-          let v4 ← nbe.View.val v3 x
+          let v7 ← nbe.Engine.view { self with env := e, context := c }
+          let v8 ← nbe.View.val v7 x
           let b3 ←
-            match v4 with
+            match v8 with
             | nbe.Val.Neutral _ _ => ok true
             | _ => ok false
           let neutrals ←
             if b3
             then
               do
-              let v5 ← nbe.View.val v3 y
-              match v5 with
+              let v9 ← nbe.Engine.view { self with env := e, context := c }
+              let v10 ← nbe.View.val v9 y
+              match v10 with
               | nbe.Val.Neutral _ _ => ok true
               | _ => ok false
             else ok false
@@ -47522,7 +48024,8 @@ def nbe.Engine.conv_step
             if neutrals
             then
               do
-              let b4 ← nbe.View.reducible v3 x
+              let v9 ← nbe.Engine.view { self with env := e, context := c }
+              let b4 ← nbe.View.reducible v9 x
               if b4
               then ok (Sum.inl { self with env := e, context := c })
               else
@@ -47546,12 +48049,13 @@ def nbe.Engine.conv_step
                   else ok (Sum.inl self1)
                 match s5 with
                 | Sum.inl self2 =>
-                  let v5 ← nbe.Engine.view self2
-                  let v6 ← nbe.View.val v5 x
-                  let v7 ← nbe.View.val v5 y
-                  match v6 with
+                  let v10 ← nbe.Engine.view self2
+                  let v11 ← nbe.View.val v10 x
+                  let v12 ← nbe.Engine.view self2
+                  let v13 ← nbe.View.val v12 y
+                  match v11 with
                   | nbe.Val.Neutral h spx =>
-                    match v7 with
+                    match v13 with
                     | nbe.Val.Neutral h1 spy =>
                       match h with
                       | nbe.Head.Proj nx ix sx =>
@@ -47566,8 +48070,10 @@ def nbe.Engine.conv_step
                                   nbe.V.Insts.CoreCmpPartialEqV sx sy
                               if b6
                               then
-                                let i ← nbe.View.spine_len v5 spx
-                                let i1 ← nbe.View.spine_len v5 spy
+                                let v14 ← nbe.Engine.view self2
+                                let i ← nbe.View.spine_len v14 spx
+                                let v15 ← nbe.Engine.view self2
+                                let i1 ← nbe.View.spine_len v15 spy
                                 if i = i1
                                 then
                                   let (r, self3) ← nbe.Engine.conv self2 sx sy
@@ -47603,12 +48109,13 @@ def nbe.Engine.conv_step
             else ok (Sum.inl { self with env := e, context := c })
           match s4 with
           | Sum.inl e1 =>
-            let v5 ← nbe.Engine.view e1
-            let b4 ← nbe.View.reducible v5 x
+            let v9 ← nbe.Engine.view e1
+            let b4 ← nbe.View.reducible v9 x
             if b4
             then nbe.Engine.conv_delta e1 x y
             else
-              let b5 ← nbe.View.reducible v5 y
+              let v10 ← nbe.Engine.view e1
+              let b5 ← nbe.View.reducible v10 y
               if b5
               then nbe.Engine.conv_delta e1 x y
               else nbe.Engine.conv_cold e1 x y
@@ -47754,16 +48261,19 @@ def nbe.Engine.congruent_step
   do
   let v ← nbe.Engine.view self
   let v1 ← nbe.View.val v x
-  let v2 ← nbe.View.val v y
+  let v2 ← nbe.Engine.view self
+  let v3 ← nbe.View.val v2 y
   let s : _root_.Sum _ ((core.result.Result Bool nbe.Failure) × nbe.Engine ×
     Std.U32) ←
     match v1 with
     | nbe.Val.Neutral hx sx =>
-      match v2 with
+      match v3 with
       | nbe.Val.Neutral hy sy =>
         do
-        let i ← nbe.View.spine_len v sx
-        let i1 ← nbe.View.spine_len v sy
+        let v4 ← nbe.Engine.view self
+        let i ← nbe.View.spine_len v4 sx
+        let v5 ← nbe.Engine.view self
+        let i1 ← nbe.View.spine_len v5 sy
         if i != i1
         then ok (Sum.inr (core.result.Result.Ok false, self, budget))
         else
@@ -47849,22 +48359,22 @@ def nbe.Engine.congruent_step
           | Sum.inr t => ok (Sum.inr t)
       | _ => ok (Sum.inr (core.result.Result.Ok false, self, budget))
     | nbe.Val.Lam _ _ _ =>
-      match v2 with
+      match v3 with
       | nbe.Val.Lam _ _ _ => ok (Sum.inl ())
       | _ => ok (Sum.inr (core.result.Result.Ok false, self, budget))
     | nbe.Val.Pi _ _ _ =>
-      match v2 with
+      match v3 with
       | nbe.Val.Pi _ _ _ => ok (Sum.inl ())
       | _ => ok (Sum.inr (core.result.Result.Ok false, self, budget))
     | nbe.Val.Sort a =>
-      match v2 with
+      match v3 with
       | nbe.Val.Sort b =>
         do
         let (b1, self1) ← nbe.Engine.level_eq self a b
         ok (Sum.inr (core.result.Result.Ok b1, self1, budget))
       | _ => ok (Sum.inr (core.result.Result.Ok false, self, budget))
     | nbe.Val.Nat a =>
-      match v2 with
+      match v3 with
       | nbe.Val.Nat b =>
         do
         let i ← lift (UScalar.cast .Usize a)
@@ -47894,9 +48404,9 @@ def nbe.Engine.congruent_step
         | core.result.Result.Ok val2 =>
           if val2
           then
-            let v3 ← nbe.Engine.view self3
-            let v4 ← nbe.View.val v3 x
-            match v4 with
+            let v4 ← nbe.Engine.view self3
+            let v5 ← nbe.View.val v4 x
+            match v5 with
             | nbe.Val.Lam _ _ _ =>
               let (r3, self4, c) ←
                 nbe.Engine.under01Boolcongruent_stepclosure self3 val (true, x,
@@ -48046,7 +48556,8 @@ def nbe.Engine.conv_spines
   do
   let v ← nbe.Engine.view self
   let p ← nbe.View.spine v x
-  let p1 ← nbe.View.spine v y
+  let v1 ← nbe.Engine.view self
+  let p1 ← nbe.View.spine v1 y
   let (_, sx) := p
   let (_, sy) := p1
   if sx = sy
@@ -48067,10 +48578,10 @@ def nbe.Engine.conv_spines
     if lenx != leny
     then ok (core.result.Result.Ok false, self)
     else
-      let v1 ← nbe.Engine.view self
-      let v2 ← nbe.View.val v1 x
+      let v2 ← nbe.Engine.view self
+      let v3 ← nbe.View.val v2 x
       let s2 : _root_.Sum _ ((core.result.Result Bool nbe.Failure) × _) ←
-        match v2 with
+        match v3 with
         | nbe.Val.Neutral h _ =>
           match h with
           | nbe.Head.Const n _ _ =>
@@ -48217,7 +48728,8 @@ def nbe.Engine.probe_spines
   else
     let v ← nbe.Engine.view self
     let p ← nbe.View.spine v x
-    let p1 ← nbe.View.spine v y
+    let v1 ← nbe.Engine.view self
+    let p1 ← nbe.View.spine v1 y
     let (_, sx) := p
     let (_, sy) := p1
     if sx = sy
@@ -48238,10 +48750,10 @@ def nbe.Engine.probe_spines
       if lenx != leny
       then ok (core.result.Result.Ok false, self)
       else
-        let v1 ← nbe.Engine.view self
-        let v2 ← nbe.View.val v1 x
+        let v2 ← nbe.Engine.view self
+        let v3 ← nbe.View.val v2 x
         let s2 : _root_.Sum _ ((core.result.Result Bool nbe.Failure) × _) ←
-          match v2 with
+          match v3 with
           | nbe.Val.Neutral h _ =>
             match h with
             | nbe.Head.Const n _ _ =>
@@ -48275,8 +48787,8 @@ def nbe.Engine.probe_spines
           | Sum.inl p3 => let (b1, e) := p3
                           ok (core.result.Result.Ok b1, e)
           | Sum.inr t =>
-            let (r, t1, s4, s5, e, c, s6, v3, v4, v5, t2, t3, v6, i2, b1, k, o,
-              b2, n, o1, i3, i4, i5, b3, a, b4, i6, v7, b5) :=
+            let (r, t1, s4, s5, e, c, s6, v4, v5, v6, t2, t3, v7, i2, b1, k, o,
+              b2, n, o1, i3, i4, i5, b3, a, b4, i6, v8, b5) :=
               t
             ok (r,
               {
@@ -48286,12 +48798,12 @@ def nbe.Engine.probe_spines
                 env := e,
                 context := c,
                 s := s6,
-                params := v3,
-                locals := v4,
-                local_binders := v5,
+                params := v4,
+                locals := v5,
+                local_binders := v6,
                 local_infer := t2,
                 local_eval := t3,
-                local_values := v6,
+                local_values := v7,
                 scope := i2,
                 unsafe_ := b1,
                 known := k,
@@ -48306,7 +48818,7 @@ def nbe.Engine.probe_spines
                 admission := a,
                 in_whnf := b4,
                 first_trial_env := i6,
-                trial_evals := v7,
+                trial_evals := v8,
                 probe := none,
                 aborted := b5
               })
@@ -48437,7 +48949,8 @@ def nbe.Engine.conv_delta
               | Sum.inl self7 =>
                 let v5 ← nbe.Engine.view self7
                 let b4 ← nbe.View.is_definition v5 x
-                let b5 ← nbe.View.is_definition v5 y
+                let v6 ← nbe.Engine.view self7
+                let b5 ← nbe.View.is_definition v6 y
                 let s5 : _root_.Sum nbe.Engine ((core.result.Result nbe.Step
                   nbe.Failure) × nbe.Engine) ←
                   if b4
@@ -48445,8 +48958,10 @@ def nbe.Engine.conv_delta
                     if b5
                     then
                       do
-                      let rx ← nbe.View.delta_rank v5 x
-                      let ry ← nbe.View.delta_rank v5 y
+                      let v7 ← nbe.Engine.view self7
+                      let rx ← nbe.View.delta_rank v7 x
+                      let v8 ← nbe.Engine.view self7
+                      let ry ← nbe.View.delta_rank v8 y
                       let (b6, self8) ← nbe.Engine.same_head self7 x y
                       let s6 : _root_.Sum _ (_root_.Sum ((core.result.Result
                         nbe.Step nbe.Failure) × _) (_ × (Option nbe.V) ×
@@ -48518,39 +49033,39 @@ def nbe.Engine.conv_delta
                                 let b7 := core.option.Option.is_some val1
                                 if b7
                                 then
-                                  let v6 ←
+                                  let v9 ←
                                     lift (core.option.Option.unwrap_or val1 x)
-                                  let v7 ←
+                                  let v10 ←
                                     lift (core.option.Option.unwrap_or val2 y)
                                   ok (Sum.inr (core.result.Result.Ok
-                                    (nbe.Step.Next v6 v7), self11))
+                                    (nbe.Step.Next v9 v10), self11))
                                 else
                                   let b8 := core.option.Option.is_some val2
                                   if b8
                                   then
-                                    let v6 ←
+                                    let v9 ←
                                       lift (core.option.Option.unwrap_or val1
                                         x)
-                                    let v7 ←
+                                    let v10 ←
                                       lift (core.option.Option.unwrap_or val2
                                         y)
                                     ok (Sum.inr (core.result.Result.Ok
-                                      (nbe.Step.Next v6 v7), self11))
+                                      (nbe.Step.Next v9 v10), self11))
                                   else ok (Sum.inl self11)
                               | core.result.Result.Err e =>
                                 ok (Sum.inr (core.result.Result.Err e, self11))
                             | core.result.Result.Err e =>
                               ok (Sum.inr (core.result.Result.Err e, self10))
                           | some _ =>
-                            let v6 ← lift (core.option.Option.unwrap_or none x)
-                            let v7 ← lift (core.option.Option.unwrap_or sy y)
+                            let v9 ← lift (core.option.Option.unwrap_or none x)
+                            let v10 ← lift (core.option.Option.unwrap_or sy y)
                             ok (Sum.inr (core.result.Result.Ok (nbe.Step.Next
-                              v6 v7), self9))
+                              v9 v10), self9))
                         | some _ =>
-                          let v6 ← lift (core.option.Option.unwrap_or sx x)
-                          let v7 ← lift (core.option.Option.unwrap_or sy y)
-                          ok (Sum.inr (core.result.Result.Ok (nbe.Step.Next v6
-                            v7), self9))
+                          let v9 ← lift (core.option.Option.unwrap_or sx x)
+                          let v10 ← lift (core.option.Option.unwrap_or sy y)
+                          ok (Sum.inr (core.result.Result.Ok (nbe.Step.Next v9
+                            v10), self9))
                       | Sum.inr p => ok (Sum.inr p)
                     else
                       do
@@ -48599,12 +49114,13 @@ def nbe.Engine.conv_delta
                     else ok s5
                   match s6 with
                   | Sum.inl self9 =>
-                    let v6 ← nbe.Engine.view self9
-                    let v7 ← nbe.View.val v6 x
-                    let v8 ← nbe.View.val v6 y
-                    match v7 with
+                    let v7 ← nbe.Engine.view self9
+                    let v8 ← nbe.View.val v7 x
+                    let v9 ← nbe.Engine.view self9
+                    let v10 ← nbe.View.val v9 y
+                    match v8 with
                     | nbe.Val.Neutral h spx =>
-                      match v8 with
+                      match v10 with
                       | nbe.Val.Neutral h1 spy =>
                         match h with
                         | nbe.Head.Proj nx ix sx =>
@@ -48619,8 +49135,10 @@ def nbe.Engine.conv_delta
                                     nbe.V.Insts.CoreCmpPartialEqV sx sy
                                 if b6
                                 then
-                                  let i ← nbe.View.spine_len v6 spx
-                                  let i1 ← nbe.View.spine_len v6 spy
+                                  let v11 ← nbe.Engine.view self9
+                                  let i ← nbe.View.spine_len v11 spx
+                                  let v12 ← nbe.Engine.view self9
+                                  let i1 ← nbe.View.spine_len v12 spy
                                   if i = i1
                                   then
                                     let (r1, self10) ←
@@ -48676,11 +49194,12 @@ def nbe.Engine.conv_cold
     | none =>
       let v ← nbe.Engine.view self1
       let v1 ← nbe.View.val v x
-      let v2 ← nbe.View.val v y
+      let v2 ← nbe.Engine.view self1
+      let v3 ← nbe.View.val v2 y
       let s : _root_.Sum _ ((core.result.Result nbe.Step nbe.Failure) × _) ←
         match v1 with
         | nbe.Val.Neutral _ _ =>
-          match v2 with
+          match v3 with
           | nbe.Val.Lam _ _ _ =>
             do
             let (r1, self2) ← nbe.Engine.conv_eta self1 y x
@@ -48716,7 +49235,7 @@ def nbe.Engine.conv_cold
               ok (Sum.inr (core.result.Result.Err e, self2))
           | _ => ok (Sum.inl self1)
         | nbe.Val.Lam _ _ _ =>
-          match v2 with
+          match v3 with
           | nbe.Val.Neutral _ _ =>
             do
             let (r1, self2) ← nbe.Engine.conv_eta self1 x y
@@ -48733,7 +49252,7 @@ def nbe.Engine.conv_cold
             ok (Sum.inr (r2, self2))
           | _ => ok (Sum.inl self1)
         | nbe.Val.Nat _ =>
-          match v2 with
+          match v3 with
           | nbe.Val.Neutral _ _ =>
             do
             let (r1, self2) ← nbe.Engine.nat_constructor self1 x
@@ -48745,7 +49264,7 @@ def nbe.Engine.conv_cold
               ok (Sum.inr (core.result.Result.Err e, self2))
           | _ => ok (Sum.inl self1)
         | nbe.Val.Str _ =>
-          match v2 with
+          match v3 with
           | nbe.Val.Neutral _ _ =>
             do
             let (r1, self2) ← nbe.Engine.string_constructor self1 x
@@ -48804,7 +49323,8 @@ def nbe.Engine.proof_irrelevant
   if b
   then ok (core.result.Result.Ok none, self)
   else
-    let b1 ← nbe.View.is_type_or_literal v y
+    let v1 ← nbe.Engine.view self
+    let b1 ← nbe.View.is_type_or_literal v1 y
     if b1
     then ok (core.result.Result.Ok none, self)
     else
@@ -48869,8 +49389,9 @@ def nbe.Engine.static_proof
     | nbe.Head.Var _ ty =>
       match sp with
       | 0#uscalar =>
-        let v3 ← nbe.View.val v1 ty
-        let b ← match v3 with
+        let v3 ← nbe.Engine.view self
+        let v4 ← nbe.View.val v3 ty
+        let b ← match v4 with
                 | nbe.Val.Sort _ => ok true
                 | _ => ok false
         if b
@@ -48878,7 +49399,8 @@ def nbe.Engine.static_proof
         else ok (core.result.Result.Ok none, self)
       | _ => ok (core.result.Result.Ok none, self)
     | nbe.Head.Const n _ _ =>
-      let k ← nbe.View.spine_len v1 sp
+      let v3 ← nbe.Engine.view self
+      let k ← nbe.View.spine_len v3 sp
       if k >= 64#u32
       then ok (core.result.Result.Ok none, self)
       else
@@ -49169,7 +49691,8 @@ def nbe.Engine.conv_pis.closure.Insts.CoreOpsFunctionFnMutTupleResultBoolFailure
                     let b3 ← nbe.View.is_pi v3 val3
                     if b3
                     then
-                      let b4 ← nbe.View.is_pi v3 val4
+                      let v4 ← nbe.Engine.view e8
+                      let b4 ← nbe.View.is_pi v4 val4
                       if b4
                       then
                         nbe.Engine.conv_pis.closure.Insts.CoreOpsFunctionFnMutTupleResultBoolFailure.call_mut_loop
@@ -49316,11 +49839,12 @@ def nbe.Engine.conv_lambdas.closure.Insts.CoreOpsFunctionFnMutTupleResultBoolFai
                   | core.result.Result.Ok val4 =>
                     let v3 ← nbe.Engine.view e7
                     let v4 ← nbe.View.val v3 val3
-                    let v5 ← nbe.View.val v3 val4
+                    let v5 ← nbe.Engine.view e7
+                    let v6 ← nbe.View.val v5 val4
                     let b2 ←
                       match v4 with
                       | nbe.Val.Lam _ _ _ =>
-                        match v5 with
+                        match v6 with
                         | nbe.Val.Lam _ _ _ => ok true
                         | _ => ok false
                       | _ => ok false
@@ -49558,19 +50082,23 @@ def nbe.Engine.conv_structure_eta
     | nbe.Head.Const c _ c1 =>
       match c1 with
       | nbe.Class.Constructor =>
-        let b ← nbe.View.is_type v x
+        let v2 ← nbe.Engine.view self
+        let b ← nbe.View.is_type v2 x
         if b
         then ok (core.result.Result.Ok false, self)
         else
-          let r ← nbe.View.decl v c
+          let v3 ← nbe.Engine.view self
+          let r ← nbe.View.decl v3 c
           match r with
           | core.result.Result.Ok val =>
             match val.kind with
             | env.Kind.Constructor induct params fields =>
-              let b1 ← nbe.View.nonrec_structure v induct
+              let v4 ← nbe.Engine.view self
+              let b1 ← nbe.View.nonrec_structure v4 induct
               if b1
               then
-                let i ← nbe.View.spine_len v sp
+                let v5 ← nbe.Engine.view self
+                let i ← nbe.View.spine_len v5 sp
                 let i1 ← lift (UScalar.cast .Usize i)
                 let i2 ← nbe.add_arity params fields
                 if i1 != i2
@@ -49631,7 +50159,8 @@ def nbe.Engine.conv_unit
   if b
   then ok (core.result.Result.Ok false, self)
   else
-    let b1 ← nbe.View.is_type v y
+    let v1 ← nbe.Engine.view self
+    let b1 ← nbe.View.is_type v1 y
     if b1
     then ok (core.result.Result.Ok false, self)
     else
@@ -49641,32 +50170,36 @@ def nbe.Engine.conv_unit
         let (r1, self2) ← nbe.Engine.whnf self1 val
         match r1 with
         | core.result.Result.Ok val1 =>
-          let v1 ← nbe.Engine.view self2
-          let v2 ← nbe.View.val v1 val1
-          match v2 with
+          let v2 ← nbe.Engine.view self2
+          let v3 ← nbe.View.val v2 val1
+          match v3 with
           | nbe.Val.Neutral h sp =>
             match h with
             | nbe.Head.Const i _ c =>
               match c with
               | nbe.Class.Inductive =>
-                let b2 ← nbe.View.nonrec_structure v1 i
+                let v4 ← nbe.Engine.view self2
+                let b2 ← nbe.View.nonrec_structure v4 i
                 if b2
                 then
-                  let r2 ← nbe.View.decl v1 i
+                  let v5 ← nbe.Engine.view self2
+                  let r2 ← nbe.View.decl v5 i
                   match r2 with
                   | core.result.Result.Ok val2 =>
                     match val2.kind with
                     | env.Kind.Inductive params _ ctors _ _ _ _ _ _ =>
-                      let i1 ← nbe.View.spine_len v1 sp
+                      let v6 ← nbe.Engine.view self2
+                      let i1 ← nbe.View.spine_len v6 sp
                       let i2 ← lift (UScalar.cast .Usize i1)
                       if i2 != params
                       then ok (core.result.Result.Ok false, self2)
                       else
+                        let v7 ← nbe.Engine.view self2
                         let i3 ←
                           alloc.vec.Vec.index
                             (core.slice.index.SliceIndexUsizeSlice Std.U32)
                             ctors 0#usize
-                        let r3 ← nbe.View.decl v1 i3
+                        let r3 ← nbe.View.decl v7 i3
                         match r3 with
                         | core.result.Result.Ok val3 =>
                           let b3 ←
@@ -50139,7 +50672,8 @@ def
         | core.result.Result.Err _ => ok (Sum.inr (r, en))
       | nbe.Head.Const n l c1 =>
         do
-        let s1 ← nbe.View.levels v l
+        let v2 ← nbe.Engine.view tupled_args
+        let s1 ← nbe.View.levels v2 l
         let levels ← alloc.slice.Slice.to_vec core.clone.CloneU32 s1
         let i := alloc.vec.Vec.len levels
         let (e, levels1) ←
@@ -50276,18 +50810,19 @@ def verified_level_subst.identity_loop
       then ok (Sum.inl ())
       else
         do
-        let i5 ← lift (UScalar.cast .Usize i2)
-        let u ← verified_arena.Arena.get source i5
+        let i5 ← Slice.index_usize args i
+        let i6 ← lift (UScalar.cast .Usize i5)
+        let u ← verified_arena.Arena.get source i6
         let s1 ←
           match u with
           | level_ast.Univ.Param «name» =>
             do
-            let i6 ← Slice.index_usize params i
-            if «name» != i6
+            let i7 ← Slice.index_usize params i
+            if «name» != i7
             then ok (Sum.inl ())
             else
-              let i7 ← lift (Std.Usize.wrapping_add i 1#usize)
-              ok (Sum.inr (source, i7))
+              let i8 ← lift (Std.Usize.wrapping_add i 1#usize)
+              ok (Sum.inr (source, i8))
           | _ => ok (Sum.inl ())
         match s1 with
         | Sum.inl _ => ok (Sum.inl ())
@@ -50384,9 +50919,10 @@ def term.Terms.instantiate_levels.go
         core.cmp.EqU32 cache e
     match o with
     | none =>
+      let s1 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref t
       let i1 ← lift (UScalar.cast .Usize e)
       let n ←
-        verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s.nodes i1
+        verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s1.nodes i1
       let n1 ← expr_ast.Node.Insts.CoreCloneClone.clone n
       let (t1, cache1, n2) ←
         match n1 with
@@ -50396,10 +50932,10 @@ def term.Terms.instantiate_levels.go
           ok (t2, cache, expr_ast.Node.Sort i2)
         | expr_ast.Node.Const n3 ls =>
           do
-          let s1 ←
+          let s2 ←
             expr_ast.universe_args.UniverseArgs.Insts.CoreOpsDerefDerefSliceU32.deref
               ls
-          let (ua, t2) ← term.Terms.instantiate_levels.subst_levels t s1 ps us
+          let (ua, t2) ← term.Terms.instantiate_levels.subst_levels t s2 ps us
           ok (t2, cache, expr_ast.Node.Const n3 ua)
         | expr_ast.Node.App a b =>
           do
@@ -50437,10 +50973,10 @@ def term.Terms.instantiate_levels.go
             term.Terms.instantiate_levels.go t a ps us cache
           ok (t2, cache2, expr_ast.Node.Proj n3 i2 i3)
         | _ => ok (t, cache, n1)
-      let s1 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref t1
+      let s2 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref t1
       let i2 ← lift (UScalar.cast .Usize e)
       let n3 ←
-        verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s1.nodes i2
+        verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s2.nodes i2
       let b ← verified_node_eq.same n3 n2
       if b
       then
@@ -51291,7 +51827,9 @@ def error.ErrorDiagnostic.replace_exception
 def error.LocalContext.Insts.CoreDefaultDefault.default
   : Result error.LocalContext := do
   let v ← alloc.vec.Vec.Insts.CoreDefaultDefault.default error.LocalDeclaration
-  ok { locals := v, bound := v }
+  let v1 ←
+    alloc.vec.Vec.Insts.CoreDefaultDefault.default error.LocalDeclaration
+  ok { locals := v, bound := v1 }
 
 /-- Trait implementation: [alloc::string::{impl core::convert::From<&'_0 str> for alloc::string::String}]
     Source: '/rustc/library/alloc/src/string.rs', lines 3180:0-3180:26
@@ -51959,10 +52497,13 @@ def error.Diagnostic.attach
     let hm ←
       std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
         Std.U32 Std.U32 rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
+    let hm1 ←
+      std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
+        Std.U32 Std.U32 rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
     let ke ← error.KernelException.Insts.CoreCloneClone.clone self.exception
     let (exception, importer) ←
       error.KernelException.import_exprs ke
-        { source := terms, target := t, exprs := hm, levels := hm }
+        { source := terms, target := t, exprs := hm, levels := hm1 }
     let provisional_constants ←
       alloc.vec.CloneVec.clone declaration.Signature.Insts.CoreCloneClone
         self.provisional_constants
@@ -52159,7 +52700,8 @@ def
   := do
   let v ← nbe.Engine.view e
   let n ← nbe.View.node v i
-  let n1 ← nbe.View.node v i1
+  let v1 ← nbe.Engine.view e
+  let n1 ← nbe.View.node v1 i1
   let s : _root_.Sum _ (_root_.Sum _ ((core.result.Result Bool nbe.Failure) ×
     nbe.Engine × Std.U32 × Std.U32 × Bool × nbe.EnvId × (smallvec.SmallVec
     (Array (nbe.V × nbe.EnvId × Std.U32) 8#usize) (nbe.V × nbe.EnvId ×
@@ -52312,7 +52854,8 @@ def nbe.Engine.check_value
   := do
   let v ← nbe.Engine.view self
   let n ← nbe.View.node v value
-  let n1 ← nbe.View.node v ty
+  let v1 ← nbe.Engine.view self
+  let n1 ← nbe.View.node v1 ty
   let b ←
     match n with
     | expr_ast.Node.Lam _ _ =>
@@ -52850,7 +53393,8 @@ def nbe.Engine.check_telescope
     if b
     then
       do
-      let b1 ← nbe.View.has_free v ty
+      let v1 ← nbe.Engine.view self
+      let b1 ← nbe.View.has_free v1 ty
       if b1
       then ok (Sum.inl ())
       else
@@ -52859,11 +53403,13 @@ def nbe.Engine.check_telescope
           then ok self.scope
           else
             do
-            let m ← nbe.View.impl.meta v ty
+            let v2 ← nbe.Engine.view self
+            let m ← nbe.View.impl.meta v2 ty
             let i ← scope_backend.Meta.impl.short_bound m
             if i = 0#u16
             then
-              let b2 ← nbe.View.polymorphic v ty
+              let v3 ← nbe.Engine.view self
+              let b2 ← nbe.View.polymorphic v3 ty
               if b2
               then ok self.scope
               else ok nbe.ANY_SCOPE
@@ -52977,12 +53523,11 @@ def native.Verifier.holds_loop
   if i > 0#usize
   then
     let i1 ← lift (Std.Usize.wrapping_sub i 1#usize)
-    let p ← Slice.index_usize ctx i1
-    let (p1, _) := p
-    let (_, dom) := p
-    let (pi1, self1) ← native.Verifier.pi self p1 dom pi
-    let (l1, self2) ← native.Verifier.lam self1 p1 dom l
-    let (r1, self3) ← native.Verifier.lam self2 p1 dom r
+    let (p, _) ← Slice.index_usize ctx i1
+    let (_, dom) ← Slice.index_usize ctx i1
+    let (pi1, self1) ← native.Verifier.pi self p dom pi
+    let (l1, self2) ← native.Verifier.lam self1 p dom l
+    let (r1, self3) ← native.Verifier.lam self2 p dom r
     native.Verifier.holds_loop ctx self3 pi1 l1 r1 i1
   else ok (self, pi, l, r)
 partial_fixpoint
@@ -53674,12 +54219,14 @@ def native.Verifier.step_abstraction
   (body : Std.U32) :
   Result (Std.U32 × native.Verifier)
   := do
-  let (pm, i) ← Array.index_usize vars 0#usize
+  let (pm, _) ← Array.index_usize vars 0#usize
+  let (_, nat) ← Array.index_usize vars 0#usize
   let (pn, _) ← Array.index_usize vars 1#usize
-  let (pr, i1) ← Array.index_usize vars 2#usize
-  let (e, self1) ← native.Verifier.lam self pr i1 body
-  let (e1, self2) ← native.Verifier.lam self1 pn i e
-  native.Verifier.lam self2 pm i e1
+  let (pr, _) ← Array.index_usize vars 2#usize
+  let (_, rt) ← Array.index_usize vars 2#usize
+  let (e, self1) ← native.Verifier.lam self pr rt body
+  let (e1, self2) ← native.Verifier.lam self1 pn nat e
+  native.Verifier.lam self2 pm nat e1
 
 /-- [leap_kernel::native::{leap_kernel::native::Verifier<'_0>}::bits_lam]:
     Source: 'src/native.rs', lines 1869:4-1873:5 -/
@@ -56586,11 +57133,14 @@ def native.Closure.of
   let names ←
     std.collections.hash.set.HashSetTSGlobal.Insts.CoreDefaultDefault.default
       Std.U32 rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
+  let exprs ←
+    std.collections.hash.set.HashSetTSGlobal.Insts.CoreDefaultDefault.default
+      Std.U32 rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
   let y ←
     lift (Std.Array.to_slice (Array.make 1#usize [ root ] : Array Std.U32
       1#usize))
   let ret := alloc.slice.Slice.into_vec y
-  native.Closure.of_loop0 ret t env1 root constants names names
+  native.Closure.of_loop0 ret t env1 root constants names exprs
     (alloc.vec.Vec.new Std.U32)
 
 /-- [leap_kernel::native::boolean]:
@@ -56614,11 +57164,12 @@ def native.boolean
         let d ← lift (alloc.sync.Arc.deref val2)
         match d.kind with
         | env.Kind.Constructor induct _ _ =>
+          let m1 ← env.Environment.impl.decls env1
           let o1 ←
             storage.Map.get U32.Insts.CoreHashHash core.cmp.EqU32
               U32.Insts.Leap_kernelStorageStableHash U32.Insts.CoreHashHash
               core.cmp.EqU32 U32.Insts.Leap_kernelStorageStableHash
-              (core.borrow.Borrow.Blanket Std.U32) m val
+              (core.borrow.Borrow.Blanket Std.U32) m1 val
           match o1 with
           | some val3 =>
             let d1 ← lift (alloc.sync.Arc.deref val3)
@@ -58474,24 +59025,25 @@ def env.needs_escape_loop
       then ok (Sum.inl ())
       else
         do
+        let i4 ← Slice.index_usize b i
         let s1 ←
-          if i3 = 194#u8
+          if i4 = 194#u8
           then
             do
-            let i4 ← lift (Std.Usize.wrapping_add i 1#usize)
-            let i5 := Slice.len b
+            let i5 ← lift (Std.Usize.wrapping_add i 1#usize)
+            let i6 := Slice.len b
             let s2 ←
-              if i4 < i5
+              if i5 < i6
               then
                 do
-                let i6 ← lift (Std.Usize.wrapping_add i 1#usize)
-                let i7 ← Slice.index_usize b i6
-                if i7 = 171#u8
+                let i7 ← lift (Std.Usize.wrapping_add i 1#usize)
+                let i8 ← Slice.index_usize b i7
+                if i8 = 171#u8
                 then ok (Sum.inr ())
                 else
-                  let i8 ← lift (Std.Usize.wrapping_add i 1#usize)
-                  let i9 ← Slice.index_usize b i8
-                  if i9 = 187#u8
+                  let i9 ← lift (Std.Usize.wrapping_add i 1#usize)
+                  let i10 ← Slice.index_usize b i9
+                  if i10 = 187#u8
                   then ok (Sum.inr ())
                   else ok (Sum.inl ())
               else ok (Sum.inl ())
@@ -58501,8 +59053,8 @@ def env.needs_escape_loop
           else ok (Sum.inl ())
         match s1 with
         | Sum.inl _ =>
-          let i4 ← lift (Std.Usize.wrapping_add i 1#usize)
-          ok (Sum.inr (b, i4, i1))
+          let i5 ← lift (Std.Usize.wrapping_add i 1#usize)
+          ok (Sum.inr (b, i5, i1))
         | Sum.inr _ => ok (Sum.inl ())
     match s with
     | Sum.inl _ => ok (Sum.inl ())
@@ -58641,8 +59193,9 @@ def env.push_big_decimal_loop
     let i ← core.option.Option.unwrap o
     let digit ← lift (UScalar.cast .U8 i)
     let digits1 ← alloc.vec.Vec.push digits digit
+    let bu3 ← num_bigint.biguint.BigUint.Insts.CoreCloneClone.clone ten
     let n1 ←
-      num_bigint.biguint.BigUint.Insts.CoreOpsArithDivBigUintBigUint.div n bu1
+      num_bigint.biguint.BigUint.Insts.CoreOpsArithDivBigUintBigUint.div n bu3
     env.push_big_decimal_loop n1 digits1 ten
   else ok (n, digits)
 partial_fixpoint
@@ -59431,35 +59984,36 @@ def quotient.check_primitive
       else ok (Sum.inl ())
     match s with
     | Sum.inl _ =>
-      let b2 ←
-        if b
+      let b2 ← Str.Insts.CoreCmpPartialEqStr.eq kind (toStr "lift")
+      let b3 ←
+        if b2
         then ok true
         else
           do
-          let b3 ← Str.Insts.CoreCmpPartialEqStr.eq kind (toStr "ind")
-          if b3
+          let b4 ← Str.Insts.CoreCmpPartialEqStr.eq kind (toStr "ind")
+          if b4
           then ok true
           else ok false
       let s1 : _root_.Sum _ ((core.result.Result Unit (error_ast.Error
         error.Diagnostic)) × _) ←
-        if b2
+        if b3
         then
           do
           let r ← env.Environment.get input.env mk
           match r with
           | core.result.Result.Ok val =>
-            let (d1, b3) ←
+            let (d1, b4) ←
               match val.kind with
               | env.Kind.Quot k =>
                 do
-                let b4 ←
+                let b5 ←
                   alloc.string.String.Insts.CoreCmpPartialEqStr.eq k (toStr
                     "ctor")
-                if b4
+                if b5
                 then ok (val, true)
                 else ok (val, false)
               | _ => ok (val, false)
-            if b3
+            if b4
             then
               if d1.unsafe_
               then
@@ -59508,10 +60062,10 @@ def quotient.check_primitive
                   match i3.val with
                   | 1 =>
                     let s3 ← alloc.vec.Vec.as_slice alloc.alloc.Global all
-                    let b3 ←
+                    let b4 ←
                       Shared0Slice.Insts.CoreCmpPartialEqArray.ne
                         core.cmp.PartialEqU32 s3 (Array.make 1#usize [ eq1 ])
-                    if b3
+                    if b4
                     then
                       let e ←
                         core.convert.IntoFrom.into
@@ -59560,7 +60114,7 @@ def quotient.check_primitive
                             let r1 ← env.Environment.get input.env i6
                             match r1 with
                             | core.result.Result.Ok val1 =>
-                              let (d1, b4) ←
+                              let (d1, b5) ←
                                 match val1.kind with
                                 | env.Kind.Constructor induct i7 i8 =>
                                   match i7.val with
@@ -59573,7 +60127,7 @@ def quotient.check_primitive
                                     | _ => ok (val1, false)
                                   | _ => ok (val1, false)
                                 | _ => ok (val1, false)
-                              if b4
+                              if b5
                               then
                                 if val.unsafe_
                                 then
@@ -60062,7 +60616,8 @@ def parse.views.Input.quotient_member_among_loop
               core.option.Option.Insts.CoreCmpPartialEqOption.eq
                 core.cmp.PartialEqU32 o1 (some quot)
             if b1
-            then ok (Sum.inr (some i2))
+            then let i3 ← Slice.index_usize candidates i
+                 ok (Sum.inr (some i3))
             else ok (Sum.inl ())
           else ok (Sum.inl ())
         match s1 with
@@ -60488,12 +61043,15 @@ def quotient.declare
                   quotient.check_primitive input5 d kind quot mk (some eq)
                 match r3 with
                 | core.result.Result.Ok _ =>
+                  let b6 ←
+                    core.cmp.impls.PartialEqShared.ne
+                      Str.Insts.CoreCmpPartialEqStr kind (toStr "type")
                   let s4 ←
-                    if b3
+                    if b6
                     then
                       do
-                      let b6 ← quotient.member_rule
-                      if b6
+                      let b7 ← quotient.member_rule
+                      if b7
                       then
                         let r4 ←
                           parse.views.Input.check_quotient_member input6 quot
@@ -61261,20 +61819,22 @@ def parse.reorder_jobs
       i3
   let dep_stamp ← alloc.vec.from_elem core.clone.CloneU32 core.num.U32.MAX n
   let in_deg ← alloc.vec.from_elem core.clone.CloneU32 0#u32 n
+  let out_deg ← alloc.vec.from_elem core.clone.CloneU32 0#u32 n
   let i4 ← lift (Std.Usize.wrapping_mul n 3#usize)
   let edges := alloc.vec.Vec.with_capacity (Std.U32 × Std.U32) i4
   let todo := alloc.vec.Vec.with_capacity Std.U32 256#usize
+  let i5 ← core.slice.Slice.iter jobs
   let iter1 ←
     core.iter.traits.iterator.Iterator.enumerate.trait_default
-      (core.iter.traits.iterator.IteratorSliceIter parse.Job) i2
-  let (owner2, dep_stamp1, in_deg1, out_deg, edges1, todo1) ←
+      (core.iter.traits.iterator.IteratorSliceIter parse.Job) i5
+  let (owner2, dep_stamp1, in_deg1, out_deg1, edges1, todo1) ←
     parse.reorder_jobs_loop1 iter1 t n name_to_job1 contiguous owner1 dep_stamp
-      in_deg in_deg edges todo i core.num.U32.MAX b
+      in_deg out_deg edges todo i core.num.U32.MAX b
   core.mem.drop owner2
   core.mem.drop name_to_job1
   core.mem.drop dep_stamp1
   core.mem.drop todo1
-  parse.kahn_lifo_order n edges1 in_deg1 out_deg
+  parse.kahn_lifo_order n edges1 in_deg1 out_deg1
 
 /-- [leap_kernel::parse::REORDER_MIN_JOBS]
     Source: 'src/parse.rs', lines 2145:0-2145:36 -/
@@ -61912,15 +62472,19 @@ def
 def parse.DepGraph.Insts.CoreDefaultDefault.default
   : Result parse.DepGraph := do
   let v ← alloc.vec.Vec.Insts.CoreDefaultDefault.default Std.U32
-  let v1 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default (Std.U32 × Std.U32)
+  let v1 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default Std.U32
+  let v2 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default Std.U32
+  let v3 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default Std.U32
+  let v4 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default Std.U32
+  let v5 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default (Std.U32 × Std.U32)
   ok
     {
       owner := v,
-      name_to_job := v,
-      stamp := v,
-      in_deg := v,
-      out_deg := v,
-      edges := v1
+      name_to_job := v1,
+      stamp := v2,
+      in_deg := v3,
+      out_deg := v4,
+      edges := v5
     }
 
 /-- Trait implementation: [leap_kernel::parse::{impl core::default::Default for leap_kernel::parse::DepGraph}]
@@ -63025,9 +63589,11 @@ def parse.Input.check_dependencies_for
         let i3 ← parse.CHECKED_UNOWNED
         if root_prev < i3
         then
+          let s2 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref self.t
           let i4 ← lift (UScalar.cast .Usize root)
           let n ←
-            verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s.nodes i4
+            verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index
+              s2.nodes i4
           let b ←
             match n with
             | expr_ast.Node.Const _ _ => ok true
@@ -63467,15 +64033,16 @@ def parse.Input.check_uninterpreted_expr_loop0
                         if val.unsafe_
                         then
                           do
+                          let a1 ← env.Environment.impl.names self.env
                           let i3 ← lift (UScalar.cast .Usize «name»)
                           let args ←
                             verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index
-                              a i3
-                          let a1 ←
+                              a1 i3
+                          let a2 ←
                             core.fmt.rt.Argument.new_display
                               (alloc.sync.Arc.Insts.CoreFmtDisplay
                               alloc.alloc.Global Str.Insts.CoreFmtDisplay) args
-                          let a2 ←
+                          let a3 ←
                             core.fmt.Arguments.new
                               (Array.make 54#usize [
                                 49#u8, 105#u8, 110#u8, 118#u8, 97#u8, 108#u8,
@@ -63487,8 +64054,8 @@ def parse.Input.check_uninterpreted_expr_loop0
                                 32#u8, 100#u8, 101#u8, 99#u8, 108#u8, 97#u8,
                                 114#u8, 97#u8, 116#u8, 105#u8, 111#u8, 110#u8,
                                 32#u8, 39#u8, 192#u8, 1#u8, 39#u8, 0#u8
-                                ]) (Array.make 1#usize [ a1 ])
-                          let s5 ← alloc.fmt.format a2
+                                ]) (Array.make 1#usize [ a2 ])
+                          let s5 ← alloc.fmt.format a3
                           let s6 ← core.hint.must_use s5
                           let e ←
                             core.convert.IntoFrom.into
@@ -63522,17 +64089,23 @@ def parse.Input.check_uninterpreted_expr_loop0
                 let i3 := Slice.len s4
                 if arity != i3
                 then
-                  let i4 := Slice.len s4
+                  let s5 ←
+                    expr_ast.universe_args.UniverseArgs.Insts.CoreOpsDerefDerefSliceU32.deref
+                      levels
+                  let i4 := Slice.len s5
                   let e ← error.universe_arity self.env «name» arity i4
                   ok (Sum.inl (core.result.Result.Err e, self.t))
                 else
-                  let iter ← core.slice.Slice.iter s4
-                  let s5 : _root_.Sum parse.Input ((error_ast.Error
+                  let s5 ←
+                    expr_ast.universe_args.UniverseArgs.Insts.CoreOpsDerefDerefSliceU32.deref
+                      levels
+                  let iter ← core.slice.Slice.iter s5
+                  let s6 : _root_.Sum parse.Input ((error_ast.Error
                     error.Diagnostic) × parse.Input) ←
                     parse.Input.check_uninterpreted_expr_loop0_loop0 params
                       iter self root rejects_unsafe m seen2 todo expr expr
-                      «name» levels s arity s4
-                  match s5 with
+                      «name» levels s arity s5
+                  match s6 with
                   | Sum.inl i4 => ok (Sum.inr (i4, seen2, todo))
                   | Sum.inr p =>
                     let (e, i4) := p
@@ -63579,15 +64152,16 @@ def parse.Input.check_uninterpreted_expr_loop0
                     if val.unsafe_
                     then
                       do
+                      let a1 ← env.Environment.impl.names self.env
                       let i2 ← lift (UScalar.cast .Usize «name»)
                       let args ←
                         verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index
-                          a i2
-                      let a1 ←
+                          a1 i2
+                      let a2 ←
                         core.fmt.rt.Argument.new_display
                           (alloc.sync.Arc.Insts.CoreFmtDisplay
                           alloc.alloc.Global Str.Insts.CoreFmtDisplay) args
-                      let a2 ←
+                      let a3 ←
                         core.fmt.Arguments.new
                           (Array.make 54#usize [
                             49#u8, 105#u8, 110#u8, 118#u8, 97#u8, 108#u8,
@@ -63599,8 +64173,8 @@ def parse.Input.check_uninterpreted_expr_loop0
                             32#u8, 100#u8, 101#u8, 99#u8, 108#u8, 97#u8,
                             114#u8, 97#u8, 116#u8, 105#u8, 111#u8, 110#u8,
                             32#u8, 39#u8, 192#u8, 1#u8, 39#u8, 0#u8
-                            ]) (Array.make 1#usize [ a1 ])
-                      let s4 ← alloc.fmt.format a2
+                            ]) (Array.make 1#usize [ a2 ])
+                      let s4 ← alloc.fmt.format a3
                       let s5 ← core.hint.must_use s4
                       let e ←
                         core.convert.IntoFrom.into
@@ -64027,10 +64601,11 @@ def inductive.params_within_loop
           rustc_hash.FxBuildHasher.Insts.CoreHashBuildHasherFxHasher seen e
       if b
       then
+        let s1 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref t
         let i1 ← lift (UScalar.cast .Usize e)
         let n ←
-          verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s.nodes i1
-        let s1 ←
+          verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s1.nodes i1
+        let s2 ←
           match n with
           | expr_ast.Node.Sort l =>
             do
@@ -64040,8 +64615,8 @@ def inductive.params_within_loop
             else ok (Sum.inr (Sum.inr false))
           | expr_ast.Node.Const _ us =>
             do
-            let s2 ← expr_ast.universe_args.UniverseArgs.as_slice us
-            let i2 ← core.slice.Slice.iter s2
+            let s3 ← expr_ast.universe_args.UniverseArgs.as_slice us
+            let i2 ← core.slice.Slice.iter s3
             let (b1, _) ←
               core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.any
                 inductive.params_within.closure.Insts.CoreOpsFunctionFnMutTupleShared0U32Bool
@@ -64063,18 +64638,18 @@ def inductive.params_within_loop
             let todo2 ← alloc.vec.Vec.push todo1 a
             ok (Sum.inr (Sum.inl (t, todo2, seen1)))
           | _ => ok (Sum.inr (Sum.inl (t, todo1, seen1)))
-        let s2 : _root_.Sum (term.Terms × (alloc.vec.Vec Std.U32) ×
+        let s3 : _root_.Sum (term.Terms × (alloc.vec.Vec Std.U32) ×
           (std.collections.hash.set.HashSet Std.U32 rustc_hash.FxBuildHasher
           alloc.alloc.Global)) Bool ←
-          match s1 with
+          match s2 with
           | Sum.inl t1 =>
             do
             let (todo2, seen2, a, b1) := t1
             let todo3 ← alloc.vec.Vec.push todo2 a
             let todo4 ← alloc.vec.Vec.push todo3 b1
             ok (Sum.inl (t, todo4, seen2))
-          | Sum.inr s3 => ok s3
-        match s2 with
+          | Sum.inr s4 => ok s4
+        match s3 with
         | Sum.inl t1 =>
           let (t2, todo2, seen2) := t1
           inductive.params_within_loop ps todo2 t2 seen2
@@ -64143,10 +64718,11 @@ def parse.Input.params_within_fast_loop0_loop0
               node_memo.NodeMemo.replace core.marker.CopyU8
                 core.default.DefaultU8 i.expr_param_ok idx mask_id
             let v2 ← alloc.vec.Vec.push i.param_marked (e, prev)
+            let s4 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref i.t
             let n ←
               verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index
-                s1.nodes idx
-            let s4 ←
+                s4.nodes idx
+            let s5 ←
               match n with
               | expr_ast.Node.Sort l =>
                 do
@@ -64155,7 +64731,7 @@ def parse.Input.params_within_fast_loop0_loop0
                     i.level_param_ids l
                 let i1 ← lift (Std.UScalar.wrapping_shl_IScalar 1#u64 63#i32)
                 let i2 ← lift (lm &&& i1)
-                let s5 ←
+                let s6 ←
                   if i2 != 0#u64
                   then ok (Sum.inl (hm, nm1, nm, true, true))
                   else
@@ -64165,7 +64741,7 @@ def parse.Input.params_within_fast_loop0_loop0
                     if i4 != 0#u64
                     then ok (Sum.inl (hm, nm1, nm, false, false))
                     else ok (Sum.inr (i.t, hm, nm1, nm, v1))
-                match s5 with
+                match s6 with
                 | Sum.inl t =>
                   let (hm1, nm2, nm3, ok1, overflow) := t
                   ok (Sum.inr (Sum.inr (i.t, hm1, nm2, nm3, v1, v2, ok1,
@@ -64173,18 +64749,18 @@ def parse.Input.params_within_fast_loop0_loop0
                 | Sum.inr t => ok (Sum.inr (Sum.inl t))
               | expr_ast.Node.Const _ us =>
                 do
-                let s5 ← expr_ast.universe_args.UniverseArgs.as_slice us
+                let s6 ← expr_ast.universe_args.UniverseArgs.as_slice us
                 let ((levels_ok, levels_overflow), nm1, hm) ←
-                  parse.check_level_masks s5 i.t.u.levels i.level_masks
+                  parse.check_level_masks s6 i.t.u.levels i.level_masks
                     i.level_param_ids decl_mask
-                let s6 ←
+                let s7 ←
                   if levels_overflow
                   then ok (Sum.inl (hm, nm1, nm, true, true))
                   else
                     if levels_ok
                     then ok (Sum.inr (i.t, hm, nm1, nm, v1))
                     else ok (Sum.inl (hm, nm1, nm, false, false))
-                match s6 with
+                match s7 with
                 | Sum.inl t =>
                   let (hm1, nm2, nm3, ok1, overflow) := t
                   ok (Sum.inr (Sum.inr (i.t, hm1, nm2, nm3, v1, v2, ok1,
@@ -64208,7 +64784,7 @@ def parse.Input.params_within_fast_loop0_loop0
               | _ =>
                 ok (Sum.inr (Sum.inl (i.t, i.level_param_ids, i.level_masks,
                   nm, v1)))
-            let s5 : _root_.Sum (term.Terms × (std.collections.hash.map.HashMap
+            let s6 : _root_.Sum (term.Terms × (std.collections.hash.map.HashMap
               Std.U32 Std.U8 rustc_hash.FxBuildHasher alloc.alloc.Global) ×
               (node_memo.NodeMemo (Option Std.U64)) × (node_memo.NodeMemo
               Std.U8) × (alloc.vec.Vec Std.U32)) (term.Terms ×
@@ -64217,15 +64793,15 @@ def parse.Input.params_within_fast_loop0_loop0
               (node_memo.NodeMemo (Option Std.U64)) × (node_memo.NodeMemo
               Std.U8) × (alloc.vec.Vec Std.U32) × (alloc.vec.Vec (Std.U32 ×
               Std.U8)) × Bool × Bool) ←
-              match s4 with
+              match s5 with
               | Sum.inl t =>
                 do
                 let (nm1, a, b) := t
                 let v3 ← alloc.vec.Vec.push v1 a
                 let v4 ← alloc.vec.Vec.push v3 b
                 ok (Sum.inl (i.t, i.level_param_ids, i.level_masks, nm1, v4))
-              | Sum.inr s6 => ok s6
-            match s5 with
+              | Sum.inr s7 => ok s7
+            match s6 with
             | Sum.inl t =>
               let (t1, hm, nm1, nm2, v3) := t
               ok (Sum.inr (Sum.inl
@@ -65845,7 +66421,16 @@ def declaration.identical.Fingerprints.Insts.CoreDefaultDefault.default
   let hm ←
     std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
       Std.U32 Std.U128 rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
-  ok { exprs := hm, levels := hm, names := hm, constants := hm }
+  let hm1 ←
+    std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
+      Std.U32 Std.U128 rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
+  let hm2 ←
+    std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
+      Std.U32 Std.U128 rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
+  let hm3 ←
+    std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
+      Std.U32 Std.U128 rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
+  ok { exprs := hm, levels := hm1, names := hm2, constants := hm3 }
 
 /-- Trait implementation: [leap_kernel::declaration::identical::{impl core::default::Default for leap_kernel::declaration::identical::Fingerprints}]
     Source: 'src/declaration/identical.rs', lines 125:9-125:16 -/
@@ -66574,8 +67159,10 @@ def inductive.install_inductive_metadata_loop
     let d ← env.Decl.Insts.CoreCloneClone.clone i.d
     let v ← alloc.vec.CloneVec.clone core.clone.CloneU32 i.ctors
     let v1 ← alloc.vec.CloneVec.clone core.clone.CloneU32 i.all
+    let v2 ← alloc.vec.CloneVec.clone core.clone.CloneU32 i.ctors
+    let v3 ← alloc.vec.CloneVec.clone core.clone.CloneU32 i.all
     let a ←
-      lift (alloc.sync.Arc.new (env.Identity.Inductive i.params i.indices v v1
+      lift (alloc.sync.Arc.new (env.Identity.Inductive i.params i.indices v2 v3
         nested recursive reflexive i.d.unsafe_))
     let input1 ←
       inductive.replace input
@@ -66938,7 +67525,8 @@ def inductive.declare_inductives_loop
       lift (alloc.sync.Arc.new (env.Identity.Inductive i.params i.indices v v1
         i.nested i.recursive i.reflexive i.d.unsafe_))
     let i1 ← Slice.index_usize inds 0#usize
-    let v2 ← alloc.vec.CloneVec.clone core.clone.CloneU32 names
+    let v2 ← alloc.vec.CloneVec.clone core.clone.CloneU32 i.ctors
+    let v3 ← alloc.vec.CloneVec.clone core.clone.CloneU32 names
     let (r, e) ←
       env.Environment.insert input.env
         {
@@ -66948,11 +67536,11 @@ def inductive.declare_inductives_loop
               (env.Kind.Inductive
                 i1.params
                 i.indices
-                v
+                v2
                 recursive
                 i.reflexive
                 i.nested
-                v2
+                v3
                 result
                 index),
             identity := (some a)
@@ -66984,11 +67572,12 @@ def inductive.declare_inductives
       (core.iter.traits.iterator.IteratorSliceIter inductive.Ind)
       inductive.declare_inductives.closure.Insts.CoreOpsFunctionFnMutTupleShared0IndU32)
       (core.iter.traits.collect.FromIteratorVec Std.U32) m
+  let i1 ← core.slice.Slice.iter inds
   let iter ←
     core.iter.traits.iterator.Iterator.zip.trait_default
       (core.iter.traits.iterator.IteratorSliceIter inductive.Ind)
-      (SharedSlice.Insts.CoreIterTraitsCollectIntoIteratorSharedIter Std.U32) i
-      index_levels
+      (SharedSlice.Insts.CoreIterTraitsCollectIntoIteratorSharedIter Std.U32)
+      i1 index_levels
   inductive.declare_inductives_loop inds iter input recursive result names
 
 /-- [leap_kernel::inductive::package_error::{impl core::ops::function::FnMut<(&'_0 leap_kernel::env::Decl,), u32> for leap_kernel::inductive::package_error::{closure}<'_0>}::call_mut]:
@@ -67086,10 +67675,13 @@ def inductive.constructor_field_origins_loop1
     let v ←
       if b
       then
-        match ld.binder with
+        do
+        let ld1 ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            error.LocalDeclaration) context.locals index
+        match ld1.binder with
         | none => ok context.locals
         | some binder =>
-          do
           let o ←
             std.collections.hash.map.HashMap.get core.cmp.EqU32
               U32.Insts.CoreHashHash
@@ -67099,10 +67691,10 @@ def inductive.constructor_field_origins_loop1
           let o1 ←
             core.option.OptionShared0T.copied (BuiltinCopy (Std.U32 × Std.U32))
               o
-          let (ld1, index_mut_back) ←
+          let (ld2, index_mut_back) ←
             alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
               error.LocalDeclaration) context.locals index
-          ok (index_mut_back { ld1 with binder_origin := o1 })
+          ok (index_mut_back { ld2 with binder_origin := o1 })
       else ok context.locals
     let index1 ← lift (Std.Usize.wrapping_add index 1#usize)
     inductive.constructor_field_origins_loop1 { context with locals := v }
@@ -67129,10 +67721,13 @@ def inductive.constructor_field_origins_loop2
     let v ←
       if b
       then
-        match ld.binder with
+        do
+        let ld1 ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            error.LocalDeclaration) lc.bound index
+        match ld1.binder with
         | none => ok lc.bound
         | some binder =>
-          do
           let o ←
             std.collections.hash.map.HashMap.get core.cmp.EqU32
               U32.Insts.CoreHashHash
@@ -67142,10 +67737,10 @@ def inductive.constructor_field_origins_loop2
           let o1 ←
             core.option.OptionShared0T.copied (BuiltinCopy (Std.U32 × Std.U32))
               o
-          let (ld1, index_mut_back) ←
+          let (ld2, index_mut_back) ←
             alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
               error.LocalDeclaration) lc.bound index
-          ok (index_mut_back { ld1 with binder_origin := o1 })
+          ok (index_mut_back { ld2 with binder_origin := o1 })
       else ok lc.bound
     let index1 ← lift (Std.Usize.wrapping_add index 1#usize)
     inductive.constructor_field_origins_loop2 { lc with bound := v } origins
@@ -67322,11 +67917,14 @@ def inductive.generation_error
   let constants ←
     inductive.generation_error_loop1 iter1 input (alloc.vec.Vec.new
       declaration.Signature)
-  let constants1 ← inductive.generation_error_loop2 iter input constants
   let iter2 ←
     SharedSlice.Insts.CoreIterTraitsCollectIntoIteratorSharedIter.into_iter
+      ctors
+  let constants1 ← inductive.generation_error_loop2 iter2 input constants
+  let iter3 ←
+    SharedSlice.Insts.CoreIterTraitsCollectIntoIteratorSharedIter.into_iter
       recnames
-  let constants2 ← inductive.generation_error_loop3 iter2 input constants1
+  let constants2 ← inductive.generation_error_loop3 iter3 input constants1
   error.ErrorDiagnostic.with_provisional_constants error2 constants2
     input.t input.env
 
@@ -67670,9 +68268,11 @@ def inductive.signature_binder_origins_loop
         | none => ok none
         | some e =>
           do
+          let s1 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref t
           let i1 ← lift (UScalar.cast .Usize e)
           let n1 ←
-            verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s.nodes i1
+            verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index
+              s1.nodes i1
           let n2 ← expr_ast.Node.Insts.CoreCloneClone.clone n1
           ok (some n2)
       let s1 ←
@@ -68247,7 +68847,8 @@ def inductive.Nested.check_container_levels_loop0
             match r1 with
             | core.result.Result.Ok val1 =>
               let s4 := alloc.vec.Vec.deref params
-              let (index1, t1) ← term.Terms.subst_level t index s4 s2
+              let s5 ← expr_ast.universe_args.UniverseArgs.as_slice us
+              let (index1, t1) ← term.Terms.subst_level t index s4 s5
               let i2 ← Slice.index_usize index_levels val1
               let b1 ← universe.Terms.level_eq t1 index1 i2
               if b1
@@ -68762,21 +69363,23 @@ def inductive.Nested.restore
               | core.result.Result.Ok val =>
                 let (_, base) := val
                 let (f1, args1) ← term.Terms.spine input.t base
+                let s6 ←
+                  term.Terms.Insts.CoreOpsDerefDerefStorage.deref input.t
                 let i5 ← lift (UScalar.cast .Usize f1)
                 let n3 ←
                   verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index
-                    s.nodes i5
+                    s6.nodes i5
                 let n4 ← expr_ast.Node.Insts.CoreCloneClone.clone n3
                 match n4 with
                 | expr_ast.Node.Const _ us1 =>
-                  let s6 ←
+                  let s7 ←
                     expr_ast.universe_args.UniverseArgs.Insts.CoreOpsDerefDerefSliceU32.deref
                       us1
-                  let (cf, t1) ← term.Terms.constant input.t old s6
-                  let s7 ←
+                  let (cf, t1) ← term.Terms.constant input.t old s7
+                  let s8 ←
                     small_args.Arguments.Insts.CoreOpsDerefDerefSliceU32.deref
                       args1
-                  let (i6, t2) ← term.Terms.apps t1 cf s7
+                  let (i6, t2) ← term.Terms.apps t1 cf s8
                   ok (Sum.inl (t2, aux, i6))
                 | _ => fail panic
               | core.result.Result.Err e1 =>
@@ -68865,15 +69468,17 @@ def inductive.Nested.restore
               let (template, input1) ←
                 inductive.Nested.bind self { input with t := t1 } nf true
               let s5 ←
+                small_args.Arguments.Insts.CoreOpsDerefDerefSliceU32.deref args
+              let s6 ←
                 core.slice.index.Slice.index
-                  (core.slice.index.SliceIndexRangeToUsizeSlice Std.U32) s4
+                  (core.slice.index.SliceIndexRangeToUsizeSlice Std.U32) s5
                   { «end» := self.np }
               let iter ←
                 SharedSlice.Insts.CoreIterTraitsCollectIntoIteratorSharedIter.into_iter
-                  s5
+                  s6
               let (r, input2) ←
                 inductive.Nested.restore_loop recmap self input1 e f args n2 n2
-                  us aux nf template template s5 s4 iter
+                  us aux nf template template s6 s5 iter
               ok (Sum.inr (r, input2))
           else ok (Sum.inl (self, t1))
         | Sum.inr p => ok (Sum.inr p)
@@ -69474,10 +70079,11 @@ def
                   s.nodes i1
               match n with
               | expr_ast.Node.Lam sort body =>
+                let s1 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref t
                 let i2 ← lift (UScalar.cast .Usize sort)
                 let n1 ←
                   verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index
-                    s.nodes i2
+                    s1.nodes i2
                 match n1 with
                 | expr_ast.Node.Sort l =>
                   let i3 ← lift (UScalar.cast .Usize l)
@@ -69499,30 +70105,30 @@ def
                     | _ => ok false
                   if b
                   then
-                    let s1 : _root_.Sum _ (Option Std.U32) ←
+                    let s2 : _root_.Sum _ (Option Std.U32) ←
                       if binary
                       then
                         do
-                        let s2 ←
+                        let s3 ←
                           term.Terms.Insts.CoreOpsDerefDerefStorage.deref t
                         let i4 ← lift (UScalar.cast .Usize body)
                         let n2 ←
                           verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index
-                            s2.nodes i4
+                            s3.nodes i4
                         match n2 with
                         | expr_ast.Node.Lam _ b1 => ok (Sum.inl b1)
                         | _ => ok (Sum.inr none)
                       else ok (Sum.inl body)
-                    match s1 with
+                    match s2 with
                     | Sum.inl body1 =>
                       let first ←
                         lift (core.convert.num.FromU32Bool.from binary)
-                      let s2 ←
+                      let s3 ←
                         term.Terms.Insts.CoreOpsDerefDerefStorage.deref t
                       let i4 ← lift (UScalar.cast .Usize body1)
                       let n2 ←
                         verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index
-                          s2.nodes i4
+                          s3.nodes i4
                       match n2 with
                       | expr_ast.Node.Bound i5 =>
                         if i5 = first
@@ -69592,54 +70198,56 @@ def inductive.unannotated_loop
     match n1 with
     | expr_ast.Node.App f a1 =>
       do
+      let s3 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref t
       let i6 ← lift (UScalar.cast .Usize f)
       let n2 ←
-        verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s1.nodes i6
-      let s3 ←
+        verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s3.nodes i6
+      let s4 ←
         match n2 with
         | expr_ast.Node.Const n3 _ =>
           do
-          let s4 ← lift (Array.to_slice gadgets.unary)
+          let s5 ← lift (Array.to_slice gadgets.unary)
           let b5 ←
             core.slice.Slice.contains
               (core.option.Option.Insts.CoreCmpPartialEqOption
-              core.cmp.PartialEqU32) s4 (some n3)
+              core.cmp.PartialEqU32) s5 (some n3)
           if b5
           then ok (Sum.inl (gadgets, a1))
           else ok (Sum.inr ())
         | expr_ast.Node.App g1 b5 =>
           do
+          let s5 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref t
           let i7 ← lift (UScalar.cast .Usize g1)
           let n3 ←
             verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index
-              s1.nodes i7
-          let s4 ←
+              s5.nodes i7
+          let s6 ←
             match n3 with
             | expr_ast.Node.Const n4 _ =>
               do
-              let s5 ← lift (Array.to_slice gadgets.binary)
+              let s7 ← lift (Array.to_slice gadgets.binary)
               let b6 ←
                 core.slice.Slice.contains
                   (core.option.Option.Insts.CoreCmpPartialEqOption
-                  core.cmp.PartialEqU32) s5 (some n4)
+                  core.cmp.PartialEqU32) s7 (some n4)
               if b6
               then ok (Sum.inr (gadgets, b5))
               else ok (Sum.inl ())
             | _ => ok (Sum.inl ())
-          match s4 with
+          match s6 with
           | Sum.inl _ => ok (Sum.inr ())
           | Sum.inr p => ok (Sum.inl p)
         | _ => ok (Sum.inr ())
-      let s4 ←
-        match s3 with
+      let s5 ←
+        match s4 with
         | Sum.inl p =>
           let (g1, e2) := p
           ok (Sum.inr (t, e, c, s, v, v1, v2, t1, t2, v3, i, b, k, o, b1, n,
             o1, i1, i2, i3, b2, a, b3, i4, v4, o2, b4, g, ty, g1, e2))
         | Sum.inr _ => ok (Sum.inl ())
-      match s4 with
+      match s5 with
       | Sum.inl _ => ok (Sum.inl ())
-      | Sum.inr _ => ok s4
+      | Sum.inr _ => ok s5
     | _ => ok (Sum.inl ())
   match s2 with
   | Sum.inl _ => ok e1
@@ -69850,16 +70458,17 @@ def check.Checker.is_whnf
   match s1 with
   | Sum.inl _ =>
     let (head, _) ← term.Terms.head_arity self.en.t e
+    let s2 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref self.en.t
     let i1 ← lift (UScalar.cast .Usize head)
     let n1 ←
-      verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s.nodes i1
+      verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s2.nodes i1
     match n1 with
     | expr_ast.Node.Free i2 =>
-      let s2 ← nbe.Engine.impl.locals self.en
+      let s3 ← nbe.Engine.impl.locals self.en
       let i3 ← lift (UScalar.cast .Usize i2)
       let o ←
         core.slice.Slice.get (core.slice.index.SliceIndexUsizeSlice (Std.U32 ×
-          (Option Std.U32))) s2 i3
+          (Option Std.U32))) s3 i3
       core.option.Option.is_some_and
         check.Checker.is_whnf.closure.Insts.CoreOpsFunctionFnOnceTupleShared1PairU32OptionU32Bool
         o ()
@@ -70189,10 +70798,13 @@ def inductive.RecursorApp.check_rule
                   let (rf, t4) ← term.Terms.constant t3 self.name self.levels
                   let (lhs, t5) ← term.Terms.apps t4 rf self.prefix
                   let s4 ←
+                    small_args.Arguments.Insts.CoreOpsDerefDerefSliceU32.deref
+                      retargs
+                  let s5 ←
                     core.slice.index.Slice.index
                       (core.slice.index.SliceIndexRangeFromUsizeSlice Std.U32)
-                      s1 { start := ctor_params }
-                  let (lhs1, t6) ← term.Terms.apps t5 lhs s4
+                      s4 { start := ctor_params }
+                  let (lhs1, t6) ← term.Terms.apps t5 lhs s5
                   let (lhs2, t7) ← term.Terms.app t6 lhs1 cv1
                   let (r3, ck3) ←
                     check.Checker.infer
@@ -70201,8 +70813,8 @@ def inductive.RecursorApp.check_rule
                   | core.result.Result.Ok val3 =>
                     let (rhs, t8) ←
                       term.Terms.apps ck3.en.t rule.rhs self.prefix
-                    let s5 := alloc.vec.Vec.deref fields
-                    let (rhs1, t9) ← term.Terms.apps t8 rhs s5
+                    let s6 := alloc.vec.Vec.deref fields
+                    let (rhs1, t9) ← term.Terms.apps t8 rhs s6
                     let (r4, ck4) ←
                       check.Checker.infer
                         { ck3 with en := { ck3.en with t := t9 } } rhs1 true
@@ -70239,12 +70851,12 @@ def inductive.RecursorApp.check_rule
                                 101#u8, 115#u8, 101#u8, 114#u8, 118#u8, 105#u8,
                                 110#u8, 103#u8, 0#u8
                                 ]) (Array.make 1#usize [ a1 ])
-                          let s6 ← alloc.fmt.format a2
-                          let s7 ← core.hint.must_use s6
+                          let s7 ← alloc.fmt.format a2
+                          let s8 ← core.hint.must_use s7
                           let e ←
                             core.convert.IntoFrom.into
                               error_ast.ErrorDiagnostic.Insts.CoreConvertFromString
-                              s7
+                              s8
                           ok (core.result.Result.Err e, ck5)
                       | core.result.Result.Err e =>
                         ok (core.result.Result.Err e, ck5)
@@ -70416,18 +71028,21 @@ def inductive.recursor_rules_preserve_types
               "recursor type has fewer binders than its arguments")
           ok (core.result.Result.Err e, ck2)
         else
-          let i3 ← Usize.Insts.CoreOpsArithAddShared0UsizeUsize.add i minors
-          let prefix1 ← alloc.vec.Vec.truncate alloc.alloc.Global «prefix» i3
+          let i3 ←
+            Shared1Usize.Insts.CoreOpsArithAddShared0UsizeUsize.add params
+              motives
+          let i4 ← Usize.Insts.CoreOpsArithAddShared0UsizeUsize.add i3 minors
+          let prefix1 ← alloc.vec.Vec.truncate alloc.alloc.Global «prefix» i4
           let (r2, ck3) ← check.Checker.pi ck2 rest
           match r2 with
           | core.result.Result.Ok val1 =>
             let (_, major_ty, _) := val1
             let (major_fn, major_args) ← term.Terms.spine ck3.en.t major_ty
             let s1 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref ck3.en.t
-            let i4 ← lift (UScalar.cast .Usize major_fn)
+            let i5 ← lift (UScalar.cast .Usize major_fn)
             let n ←
               verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index
-                s1.nodes i4
+                s1.nodes i5
             let n1 ← expr_ast.Node.Insts.CoreCloneClone.clone n
             match n1 with
             | expr_ast.Node.Const major_name cls =>
@@ -70783,15 +71398,17 @@ def inductive.independent_loop
             rustc_hash.FxBuildHasher.Insts.CoreHashBuildHasherFxHasher seen e1
         if b
         then
+          let s2 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref t
           let i1 ← lift (UScalar.cast .Usize e1)
           let n ←
-            verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s.nodes i1
-          let s2 ←
+            verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index
+              s2.nodes i1
+          let s3 ←
             match n with
             | expr_ast.Node.Free i2 =>
               do
-              let s3 := alloc.vec.Vec.deref indices
-              let b1 ← core.slice.Slice.contains core.cmp.PartialEqU32 s3 i2
+              let s4 := alloc.vec.Vec.deref indices
+              let b1 ← core.slice.Slice.contains core.cmp.PartialEqU32 s4 i2
               if b1
               then
                 let e2 ←
@@ -70815,26 +71432,26 @@ def inductive.independent_loop
               let todo2 ← alloc.vec.Vec.push todo1 a
               ok (Sum.inr (Sum.inr (Sum.inl (todo2, seen1))))
             | _ => ok (Sum.inr (Sum.inl (todo1, seen1)))
-          let s3 : _root_.Sum ((alloc.vec.Vec Std.U32) ×
+          let s4 : _root_.Sum ((alloc.vec.Vec Std.U32) ×
             (std.collections.hash.set.HashSet Std.U32 rustc_hash.FxBuildHasher
             alloc.alloc.Global)) (_root_.Sum ((alloc.vec.Vec Std.U32) ×
             (std.collections.hash.set.HashSet Std.U32 rustc_hash.FxBuildHasher
             alloc.alloc.Global)) (error_ast.Error error.Diagnostic)) ←
-            match s2 with
+            match s3 with
             | Sum.inl t1 =>
               do
               let (todo2, seen2, a, b1) := t1
               let todo3 ← alloc.vec.Vec.push todo2 a
               let todo4 ← alloc.vec.Vec.push todo3 b1
               ok (Sum.inr (Sum.inl (todo4, seen2)))
-            | Sum.inr s4 => ok s4
-          let s4 : _root_.Sum ((alloc.vec.Vec Std.U32) ×
+            | Sum.inr s5 => ok s5
+          let s5 : _root_.Sum ((alloc.vec.Vec Std.U32) ×
             (std.collections.hash.set.HashSet Std.U32 rustc_hash.FxBuildHasher
             alloc.alloc.Global)) (error_ast.Error error.Diagnostic) ←
-            match s3 with
+            match s4 with
             | Sum.inl p => ok (Sum.inl p)
-            | Sum.inr s5 => ok s5
-          match s4 with
+            | Sum.inr s6 => ok s6
+          match s5 with
           | Sum.inl p =>
             let (todo2, seen2) := p
             ok (Sum.inr (Sum.inl (t, e, indices, first, todo2, seen2)))
@@ -71200,48 +71817,55 @@ def inductive.ind_app
         if i2 != i5
         then ok (none, ck)
         else
-          let i6 := Slice.len params
           let s3 ←
+            small_args.Arguments.Insts.CoreOpsDerefDerefSliceU32.deref args
+          let i6 := Slice.len params
+          let s4 ←
             core.slice.index.Slice.index
-              (core.slice.index.SliceIndexRangeToUsizeSlice Std.U32) s2
+              (core.slice.index.SliceIndexRangeToUsizeSlice Std.U32) s3
               { «end» := i6 }
           let b1 ←
             core.cmp.PartialEq.ne.trait_default
-              (Slice.Insts.CoreCmpPartialEqSlice core.cmp.PartialEqU32) s3
+              (Slice.Insts.CoreCmpPartialEqSlice core.cmp.PartialEqU32) s4
               params
           if b1
           then ok (none, ck)
           else
+            let i7 ← core.slice.Slice.iter inds
             let m ←
               core.iter.traits.iterator.Iterator.map.default
                 (core.iter.traits.iterator.IteratorSliceIter inductive.Ind)
                 inductive.ind_app.closure_1.Insts.CoreOpsFunctionFnMutTupleShared0IndU32
-                i1 ()
+                i7 ()
             let names ←
               core.iter.traits.iterator.Iterator.collect.default
                 (core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator
                 (core.iter.traits.iterator.IteratorSliceIter inductive.Ind)
                 inductive.ind_app.closure_1.Insts.CoreOpsFunctionFnMutTupleShared0IndU32)
                 (core.iter.traits.collect.FromIteratorVec Std.U32) m
-            let i7 := Slice.len params
-            let s4 ←
+            let s5 ←
+              small_args.Arguments.Insts.CoreOpsDerefDerefSliceU32.deref args
+            let i8 := Slice.len params
+            let s6 ←
               core.slice.index.Slice.index
-                (core.slice.index.SliceIndexRangeFromUsizeSlice Std.U32) s2
-                { start := i7 }
-            let i8 ← core.slice.Slice.iter s4
+                (core.slice.index.SliceIndexRangeFromUsizeSlice Std.U32) s5
+                { start := i8 }
+            let i9 ← core.slice.Slice.iter s6
             let (b2, _) ←
               core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.any
                 inductive.ind_app.closure_2.Insts.CoreOpsFunctionFnMutTupleShared0U32Bool
-                i8 (ck.en.t, ck.en.env, names)
+                i9 (ck.en.t, ck.en.env, names)
             if b2
             then ok (none, ck)
             else
-              let i9 := Slice.len params
-              let s5 ←
+              let s7 ←
+                small_args.Arguments.Insts.CoreOpsDerefDerefSliceU32.deref args
+              let i10 := Slice.len params
+              let s8 ←
                 core.slice.index.Slice.index
-                  (core.slice.index.SliceIndexRangeFromUsizeSlice Std.U32) s2
-                  { start := i9 }
-              let v ← alloc.slice.Slice.to_vec core.clone.CloneU32 s5
+                  (core.slice.index.SliceIndexRangeFromUsizeSlice Std.U32) s7
+                  { start := i10 }
+              let v ← alloc.slice.Slice.to_vec core.clone.CloneU32 s8
               ok (some (val, v), ck)
     | none => ok (none, ck)
   | _ => ok (none, ck)
@@ -71451,16 +72075,19 @@ def inductive.expose_head
             if i1 != i2
             then ok (none, ck)
             else
-              let us1 ← alloc.slice.Slice.to_vec core.clone.CloneU32 s1
+              let s2 ←
+                expr_ast.universe_args.UniverseArgs.Insts.CoreOpsDerefDerefSliceU32.deref
+                  us
+              let us1 ← alloc.slice.Slice.to_vec core.clone.CloneU32 s2
               let d4 ← lift (alloc.sync.Arc.deref val)
-              let s2 := alloc.vec.Vec.deref d4.params
-              let s3 := alloc.vec.Vec.deref us1
-              let (head, t) ← term.Terms.instantiate_levels ck.en.t value s2 s3
-              let s4 ←
+              let s3 := alloc.vec.Vec.deref d4.params
+              let s4 := alloc.vec.Vec.deref us1
+              let (head, t) ← term.Terms.instantiate_levels ck.en.t value s3 s4
+              let s5 ←
                 small_args.Arguments.Insts.CoreOpsDerefDerefSliceU32.deref args
               let rest ←
                 core.slice.index.Slice.index
-                  (core.slice.index.SliceIndexRangeFullSlice Std.U32) s4 ()
+                  (core.slice.index.SliceIndexRangeFullSlice Std.U32) s5 ()
               let (i3, t1) ← term.Terms.apps t head rest
               ok (some i3, { ck with en := { ck.en with t := t1 } })
       | _ => ok (none, ck)
@@ -72361,7 +72988,8 @@ def inductive.check_ctor_loop
                 then ok (Sum.inl ())
                 else
                   do
-                  let s8 := alloc.vec.Vec.deref i1.ctors
+                  let i3 ← Slice.index_usize inds idx
+                  let s8 := alloc.vec.Vec.deref i3.ctors
                   let o1 ←
                     core.slice.Slice.get (core.slice.index.SliceIndexUsizeSlice
                       Std.U32) s8 c.index
@@ -72609,7 +73237,8 @@ def inductive.declare_checked_inductives_loop
           lift (alloc.sync.Arc.new (env.Identity.Inductive i1.params
             i1.indices v1 v2 i1.nested i1.recursive i1.reflexive i1.d.unsafe_))
         let i2 ← Slice.index_usize inds 0#usize
-        let v3 ← alloc.slice.Slice.to_vec core.clone.CloneU32 names
+        let v3 ← alloc.vec.CloneVec.clone core.clone.CloneU32 i1.ctors
+        let v4 ← alloc.slice.Slice.to_vec core.clone.CloneU32 names
         let (r, e) ←
           env.Environment.insert i.env
             {
@@ -72619,11 +73248,11 @@ def inductive.declare_checked_inductives_loop
                   (env.Kind.Inductive
                     i2.params
                     i1.indices
-                    v1
+                    v3
                     recursive
                     i1.reflexive
                     i1.nested
-                    v3
+                    v4
                     result
                     index),
                 identity := (some a)
@@ -73700,8 +74329,9 @@ def inductive.recursor_declarations
   := do
   let (reclevels, t) ← term.Terms.param_levels ck.en.t recps
   let i ← Slice.index_usize inds 0#usize
+  let i1 ← Slice.index_usize inds 0#usize
   let (r, ck1) ←
-    inductive.binder_locals { ck with en := { ck.en with t } } i.d.ty i.params
+    inductive.binder_locals { ck with en := { ck.en with t } } i.d.ty i1.params
   match r with
   | core.result.Result.Ok val =>
     let s := alloc.vec.Vec.deref val
@@ -73709,12 +74339,12 @@ def inductive.recursor_declarations
     match r1 with
     | core.result.Result.Ok val1 =>
       let s1 := alloc.vec.Vec.deref val1
-      let i1 ← core.slice.Slice.iter s1
+      let i2 ← core.slice.Slice.iter s1
       let m ←
         core.iter.traits.iterator.Iterator.map.default
           (core.iter.traits.iterator.IteratorSliceIter inductive.Info)
           inductive.recursor_declarations.closure.Insts.CoreOpsFunctionFnMutTupleShared0InfoU32
-          i1 ()
+          i2 ()
       let motives ←
         core.iter.traits.iterator.Iterator.collect.default
           (core.iter.adapters.map.Map.Insts.CoreIterTraitsIteratorIterator
@@ -74435,7 +75065,10 @@ def inductive.dependencies.DependencyWalk.declaration_loop
       alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice env.Rule)
         rules i
     let v ← alloc.vec.Vec.push dw.names r.ctor
-    let v1 ← alloc.vec.Vec.push dw.terms_todo r.rhs
+    let r1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice env.Rule)
+        rules i
+    let v1 ← alloc.vec.Vec.push dw.terms_todo r1.rhs
     let i2 ← lift (Std.Usize.wrapping_add i 1#usize)
     inductive.dependencies.DependencyWalk.declaration_loop
       { dw with terms_todo := v1, names := v } rules i2
@@ -74899,15 +75532,16 @@ def inductive.dependencies.check_loop7
       let i3 ← Slice.index_usize inds 0#usize
       let i4 ← lift (UScalar.cast .Usize i3.d.name)
       let a1 ← verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index a i4
+      let a2 ← env.Environment.impl.names i.env
       let i5 ← lift (UScalar.cast .Usize «name»)
-      let a2 ← verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index a i5
-      let a3 ←
-        core.fmt.rt.Argument.new_display (alloc.sync.Arc.Insts.CoreFmtDisplay
-          alloc.alloc.Global Str.Insts.CoreFmtDisplay) a1
+      let a3 ← verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index a2 i5
       let a4 ←
         core.fmt.rt.Argument.new_display (alloc.sync.Arc.Insts.CoreFmtDisplay
-          alloc.alloc.Global Str.Insts.CoreFmtDisplay) a2
+          alloc.alloc.Global Str.Insts.CoreFmtDisplay) a1
       let a5 ←
+        core.fmt.rt.Argument.new_display (alloc.sync.Arc.Insts.CoreFmtDisplay
+          alloc.alloc.Global Str.Insts.CoreFmtDisplay) a3
+      let a6 ←
         core.fmt.Arguments.new
           (Array.make 72#usize [
             23#u8, 103#u8, 101#u8, 110#u8, 101#u8, 114#u8, 97#u8, 116#u8,
@@ -74919,8 +75553,8 @@ def inductive.dependencies.check_loop7
             111#u8, 99#u8, 107#u8, 32#u8, 100#u8, 101#u8, 112#u8, 101#u8,
             110#u8, 100#u8, 101#u8, 110#u8, 99#u8, 121#u8, 32#u8, 99#u8,
             108#u8, 111#u8, 115#u8, 117#u8, 114#u8, 101#u8, 0#u8
-            ]) (Array.make 2#usize [ a3, a4 ])
-      let s ← alloc.fmt.format a5
+            ]) (Array.make 2#usize [ a4, a5 ])
+      let s ← alloc.fmt.format a6
       let s1 ← core.hint.must_use s
       let e ←
         core.convert.IntoFrom.into
@@ -74955,27 +75589,36 @@ def inductive.dependencies.check
         names := (alloc.vec.Vec.new Std.U32)
       } 0#usize
   let walk ← inductive.dependencies.DependencyWalk.expressions dw
+  let needed ←
+    std.collections.hash.set.HashSetTSGlobal.Insts.CoreDefaultDefault.default
+      Std.U32 rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
   let (names, v) ←
     core.mem.take (alloc.vec.Vec.Insts.CoreDefaultDefault Std.U32) walk.names
-  let (needed, missing) ←
-    inductive.dependencies.check_loop1 0#usize hs 0#usize names
-  let (needed1, missing1) ←
-    inductive.dependencies.check_loop2 native_names 0#usize needed missing
-  let (needed2, missing2) ←
-    inductive.dependencies.check_loop3 recursors 0#usize needed1 missing1
+  let (needed1, missing) ←
+    inductive.dependencies.check_loop1 0#usize needed 0#usize names
+  let (needed2, missing1) ←
+    inductive.dependencies.check_loop2 native_names 0#usize needed1 missing
+  let (needed3, missing2) ←
+    inductive.dependencies.check_loop3 recursors 0#usize needed2 missing1
+  let hs1 ←
+    std.collections.hash.set.HashSetTSGlobal.Insts.CoreDefaultDefault.default
+      Std.U32 rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
   let dw1 ←
     inductive.dependencies.check_loop4 inds
-      { walk with names := v, seen := hs } 0#usize
+      { walk with names := v, seen := hs1 } 0#usize
   let (dw2, i) ← inductive.dependencies.check_loop5 ctors dw1 0#usize
-  let (i1, needed3, missing3) ←
+  let seen_names ←
+    std.collections.hash.set.HashSetTSGlobal.Insts.CoreDefaultDefault.default
+      Std.U32 rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
+  let (i1, needed4, missing3) ←
     inductive.dependencies.check_loop6 input known native_names string_names
-      character_names dw2 i needed2 missing2 names hs 0#usize input.t
-      dw.terms dw2.terms
+      character_names dw2 i needed3 missing2 names seen_names 0#usize
+      input.t dw.terms dw2.terms
   if missing3 = 0#usize
   then ok (core.result.Result.Ok ())
   else
     let s : _root_.Sum (error_ast.Error error.Diagnostic) Unit ←
-      inductive.dependencies.check_loop7 inds i1 0#usize needed3 names
+      inductive.dependencies.check_loop7 inds i1 0#usize needed4 names
     match s with
     | Sum.inl e => ok (core.result.Result.Err e)
     | Sum.inr _ =>
@@ -75020,16 +75663,18 @@ def inductive.generate_inner
       inductive.generate_inner.closure.Insts.CoreOpsFunctionFnMutTupleShared0IndU32)
       (core.iter.traits.collect.FromIteratorVec Std.U32) m
   let i1 ← Slice.index_usize inds 0#usize
-  let ps ← alloc.vec.CloneVec.clone core.clone.CloneU32 i1.d.params
+  let i2 ← Slice.index_usize inds 0#usize
+  let ps ← alloc.vec.CloneVec.clone core.clone.CloneU32 i2.d.params
   let s := alloc.vec.Vec.deref ps
   let (levels, t) ← term.Terms.param_levels input.t s
+  let i3 ← Slice.index_usize inds 0#usize
   let (context, input1) ← parse.views.Input.context { input with t }
   let c ← lift (alloc.sync.Arc.deref context)
   let (store, input2) ← parse.Input.package_store input1 c
   let (t1, _) ← core.mem.take term.Terms.Insts.CoreDefaultDefault input2.t
   let c1 ← lift (alloc.sync.Arc.deref context)
   let v ← alloc.vec.CloneVec.clone core.clone.CloneU32 ps
-  let ck ← check.Checker.with_safety t1 input2.env c1 store v i1.d.unsafe_
+  let ck ← check.Checker.with_safety t1 input2.env c1 store v i3.d.unsafe_
   let (result, ck1, params) ←
     inductive.check_formers_and_domains ck inds ctors i1.params
       (alloc.vec.Vec.new Std.U32)
@@ -75058,8 +75703,9 @@ def inductive.generate_inner
       let (store1, input5) ← parse.Input.package_store input4 c2
       let (t3, _) ← core.mem.take term.Terms.Insts.CoreDefaultDefault input5.t
       let c3 ← lift (alloc.sync.Arc.deref context1)
+      let v1 ← alloc.vec.CloneVec.clone core.clone.CloneU32 ps
       let ck2 ←
-        check.Checker.continuing t3 input5.env c3 store1 v i1.d.unsafe_
+        check.Checker.continuing t3 input5.env c3 store1 v1 i3.d.unsafe_
           saved_locals saved_binders
       let s6 := alloc.vec.Vec.deref params
       let s7 := alloc.vec.Vec.deref levels
@@ -75088,22 +75734,23 @@ def inductive.generate_inner
           let (t5, _) ←
             core.mem.take term.Terms.Insts.CoreDefaultDefault input8.t
           let c5 ← lift (alloc.sync.Arc.deref context2)
+          let v2 ← alloc.vec.CloneVec.clone core.clone.CloneU32 ps
           let ck4 ←
-            check.Checker.continuing t5 input8.env c5 store2 v i1.d.unsafe_
+            check.Checker.continuing t5 input8.env c5 store2 v2 i3.d.unsafe_
               saved_locals1 saved_binders1
           let s11 := alloc.vec.Vec.deref params
           let (only_prop, ck5) ←
             inductive.eliminates_only_into_prop ck4 inds ctors s11 result1
-          let i2 := Slice.len inds
+          let i4 := Slice.len inds
           let (ck6, k) ←
-            if i2 = 1#usize
+            if i4 = 1#usize
             then
               do
               let b ← universe.Terms.level_eq ck5.en.t result1 0#u32
               if b
               then
-                let i3 := Slice.len ctors
-                if i3 = 1#usize
+                let i5 := Slice.len ctors
+                if i5 = 1#usize
                 then
                   let c6 ← Slice.index_usize ctors 0#usize
                   ok (ck5, decide (c6.fields = 0#usize))
@@ -75113,16 +75760,17 @@ def inductive.generate_inner
           let (t6, s12) ← check.Checker.into_parts ck6
           match only_prop with
           | core.result.Result.Ok val2 =>
-            let (t7, e, recps, elim) ←
+            let recps ← alloc.vec.CloneVec.clone core.clone.CloneU32 ps
+            let (t7, e, recps1, elim) ←
               if val2
-              then ok (t6, input8.env, v, 0#u32)
+              then ok (t6, input8.env, recps, 0#u32)
               else
                 do
                 let s13 := alloc.vec.Vec.deref ps
                 let (n, e1) ← inductive.fresh_universe input8.env s13
-                let recps1 ← alloc.vec.Vec.insert v 0#usize n
+                let recps2 ← alloc.vec.Vec.insert recps 0#usize n
                 let (elim1, t8) ← term.Terms.level t6 (level_ast.Univ.Param n)
-                ok (t8, e1, recps1, elim1)
+                ok (t8, e1, recps2, elim1)
             let (context3, input9) ←
               parse.views.Input.context
                 { input8 with t := t7, env := e, checks := s12 }
@@ -75131,12 +75779,12 @@ def inductive.generate_inner
             let (t8, _) ←
               core.mem.take term.Terms.Insts.CoreDefaultDefault input10.t
             let c7 ← lift (alloc.sync.Arc.deref context3)
-            let v1 ← alloc.vec.CloneVec.clone core.clone.CloneU32 recps
+            let v3 ← alloc.vec.CloneVec.clone core.clone.CloneU32 recps1
             let ck7 ←
-              check.Checker.with_safety t8 input10.env c7 store3 v1
-                i1.d.unsafe_
+              check.Checker.with_safety t8 input10.env c7 store3 v3
+                i3.d.unsafe_
             let s13 := alloc.vec.Vec.deref shapes
-            let s14 := alloc.vec.Vec.deref recps
+            let s14 := alloc.vec.Vec.deref recps1
             let s15 := alloc.vec.Vec.deref levels
             let (generated, ck8) ←
               inductive.recursor_declarations ck7 inds ctors s13 recnames s14
@@ -75155,8 +75803,8 @@ def inductive.generate_inner
               match r2 with
               | core.result.Result.Ok _ =>
                 let s18 := alloc.vec.Vec.deref val3
-                let v2 ← inductive.without_rules s18
-                let s19 := alloc.vec.Vec.deref v2
+                let v4 ← inductive.without_rules s18
+                let s19 := alloc.vec.Vec.deref v4
                 let (r3, input12) ← inductive.declare input11 s19
                 match r3 with
                 | core.result.Result.Ok _ =>
@@ -76028,7 +76676,9 @@ def inductive.Nested.has_own_prefix_loop0_loop0
   let i1 := Slice.len s1
   if i < i1
   then
-    let i2 ← Slice.index_usize s1 i
+    let s2 ←
+      small_args.Arguments.Insts.CoreOpsDerefDerefSliceU32.deref «prefix»
+    let i2 ← Slice.index_usize s2 i
     let i3 ← Slice.index_usize params i
     let b ← term.Terms.same_nested_key t i2 i3
     if b
@@ -76072,7 +76722,10 @@ def inductive.Nested.has_own_prefix_loop0
             let i3 ←
               inductive.Nested.has_own_prefix_loop0_loop0 params t param iter1
                 param head «prefix» «name» ua s «name» 0#usize
-            let i4 := Slice.len s2
+            let s3 ←
+              small_args.Arguments.Insts.CoreOpsDerefDerefSliceU32.deref
+                «prefix»
+            let i4 := Slice.len s3
             if i3 = i4
             then ok (Sum.inr true)
             else ok (Sum.inl iter1)
@@ -77011,11 +77664,12 @@ def inductive.copy_levels.go
         let s1 ← expr_ast.universe_args.UniverseArgs.as_slice us
         let i1 := Slice.len s1
         let out := alloc.vec.Vec.with_capacity Std.U32 i1
+        let s2 ← expr_ast.universe_args.UniverseArgs.as_slice us
         let iter ←
           SharedSlice.Insts.CoreIterTraitsCollectIntoIteratorSharedIter.into_iter
-            s1
+            s2
         let (t2, lc, out1) ←
-          inductive.copy_levels.go_loop iter t e copy cache c c us out s1
+          inductive.copy_levels.go_loop iter t e copy cache c c us out s2
         let ua ← expr_ast.universe_args.UniverseArgs.new out1
         ok (t2, lc, cache, expr_ast.Node.Const c ua)
       | expr_ast.Node.App a b =>
@@ -77732,10 +78386,12 @@ def inductive.Nested.replace_uncached_loop
             let s5 := alloc.vec.Vec.deref self1.params
             let (aux1, t1) ← term.Terms.apps t aux s5
             let s6 ←
+              small_args.Arguments.Insts.CoreOpsDerefDerefSliceU32.deref args
+            let s7 ←
               core.slice.index.Slice.index
-                (core.slice.index.SliceIndexRangeFromUsizeSlice Std.U32) s2
+                (core.slice.index.SliceIndexRangeFromUsizeSlice Std.U32) s6
                 { start := np }
-            let (i7, t2) ← term.Terms.apps t1 aux1 s6
+            let (i7, t2) ← term.Terms.apps t1 aux1 s7
             ok (self1, { input1 with t := t2 }, some i7)
           else ok (self1, input1, result)
         let at1 ← lift (Std.Usize.wrapping_add «at» 1#usize)
@@ -77844,18 +78500,23 @@ def inductive.Nested.replace_uncached
             if i6 >= params
             then
               let s5 ←
+                small_args.Arguments.Insts.CoreOpsDerefDerefSliceU32.deref args
+              let s6 ←
                 core.slice.index.Slice.index
-                  (core.slice.index.SliceIndexRangeToUsizeSlice Std.U32) s4
+                  (core.slice.index.SliceIndexRangeToUsizeSlice Std.U32) s5
                   { «end» := params }
-              let s6 := alloc.vec.Vec.deref names
-              let b2 ← inductive.has_occ_any input.t input.env s5 s6
+              let s7 := alloc.vec.Vec.deref names
+              let b2 ← inductive.has_occ_any input.t input.env s6 s7
               if b2
               then
-                let s7 ←
+                let s8 ←
+                  small_args.Arguments.Insts.CoreOpsDerefDerefSliceU32.deref
+                    args
+                let s9 ←
                   core.slice.index.Slice.index
-                    (core.slice.index.SliceIndexRangeToUsizeSlice Std.U32) s4
+                    (core.slice.index.SliceIndexRangeToUsizeSlice Std.U32) s8
                     { «end» := params }
-                let i7 ← core.slice.Slice.iter s7
+                let i7 ← core.slice.Slice.iter s9
                 let (b3, _) ←
                   core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.any
                     inductive.Nested.replace_uncached.closure_1.Insts.CoreOpsFunctionFnMutTupleShared0U32Bool
@@ -77891,21 +78552,24 @@ def inductive.Nested.replace_uncached
                         108#u8, 32#u8, 118#u8, 97#u8, 114#u8, 105#u8, 97#u8,
                         98#u8, 108#u8, 101#u8, 115#u8, 46#u8, 0#u8
                         ]) (Array.make 1#usize [ a1 ])
-                  let s8 ← alloc.fmt.format a2
-                  let s9 ← core.hint.must_use s8
+                  let s10 ← alloc.fmt.format a2
+                  let s11 ← core.hint.must_use s10
                   let e1 ←
                     core.convert.IntoFrom.into
-                      error_ast.ErrorDiagnostic.Insts.CoreConvertFromString s9
+                      error_ast.ErrorDiagnostic.Insts.CoreConvertFromString s11
                   ok (Sum.inr (Sum.inl (core.result.Result.Err e1, self,
                     input)))
                 else
-                  let s8 ←
+                  let s10 ←
+                    small_args.Arguments.Insts.CoreOpsDerefDerefSliceU32.deref
+                      args
+                  let s11 ←
                     core.slice.index.Slice.index
-                      (core.slice.index.SliceIndexRangeToUsizeSlice Std.U32) s4
-                      { «end» := params }
-                  let (nested, t) ← term.Terms.apps input.t f s8
-                  let s9 := alloc.vec.Vec.deref self.mapping
-                  let i8 ← core.slice.Slice.iter s9
+                      (core.slice.index.SliceIndexRangeToUsizeSlice Std.U32)
+                      s10 { «end» := params }
+                  let (nested, t) ← term.Terms.apps input.t f s11
+                  let s12 := alloc.vec.Vec.deref self.mapping
+                  let i8 ← core.slice.Slice.iter s12
                   let (o2, _) ←
                     core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.find
                       inductive.Nested.replace_uncached.closure_2.Insts.CoreOpsFunctionFnMutTupleShared3Shared0PairU32U32Bool
@@ -77923,15 +78587,18 @@ def inductive.Nested.replace_uncached
                     ok (Sum.inr (Sum.inl (r, self1, input1)))
                   | some p =>
                     let (aux, _) := p
-                    let s10 := alloc.vec.Vec.deref self.levels
-                    let (aux1, t1) ← term.Terms.constant t aux s10
-                    let s11 := alloc.vec.Vec.deref self.params
-                    let (aux2, t2) ← term.Terms.apps t1 aux1 s11
-                    let s12 ←
+                    let s13 := alloc.vec.Vec.deref self.levels
+                    let (aux1, t1) ← term.Terms.constant t aux s13
+                    let s14 := alloc.vec.Vec.deref self.params
+                    let (aux2, t2) ← term.Terms.apps t1 aux1 s14
+                    let s15 ←
+                      small_args.Arguments.Insts.CoreOpsDerefDerefSliceU32.deref
+                        args
+                    let s16 ←
                       core.slice.index.Slice.index
                         (core.slice.index.SliceIndexRangeFromUsizeSlice
-                        Std.U32) s4 { start := params }
-                    let (i9, t3) ← term.Terms.apps t2 aux2 s12
+                        Std.U32) s15 { start := params }
+                    let (i9, t3) ← term.Terms.apps t2 aux2 s16
                     ok (Sum.inr (Sum.inl (core.result.Result.Ok i9, self,
                       { input with t := t3 })))
               else ok (Sum.inr (Sum.inr self))
@@ -77950,9 +78617,10 @@ def inductive.Nested.replace_uncached
       | Sum.inr n2 => ok (Sum.inl n2)
   match s2 with
   | Sum.inl self1 =>
+    let s3 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref input.t
     let i1 ← lift (UScalar.cast .Usize e)
     let n2 ←
-      verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s.nodes i1
+      verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s3.nodes i1
     let n3 ← expr_ast.Node.Insts.CoreCloneClone.clone n2
     match n3 with
     | expr_ast.Node.App a b =>
@@ -78136,17 +78804,20 @@ def inductive.Nested.new
     error.Diagnostic)) × parse.Input)
   := do
   let i ← Slice.index_usize inds 0#usize
-  let ps ← alloc.vec.CloneVec.clone core.clone.CloneU32 i.d.params
+  let i1 ← Slice.index_usize inds 0#usize
+  let ps ← alloc.vec.CloneVec.clone core.clone.CloneU32 i1.d.params
   let s := alloc.vec.Vec.deref ps
   let (levels, t) ← term.Terms.param_levels input.t s
+  let i2 ← Slice.index_usize inds 0#usize
   let (context, input1) ← parse.views.Input.context { input with t }
   let c ← lift (alloc.sync.Arc.deref context)
   let (store, input2) ← parse.Input.package_store input1 c
   let (t1, _) ← core.mem.take term.Terms.Insts.CoreDefaultDefault input2.t
   let c1 ← lift (alloc.sync.Arc.deref context)
   let v ← alloc.vec.CloneVec.clone core.clone.CloneU32 ps
-  let ck ← check.Checker.with_safety t1 input2.env c1 store v i.d.unsafe_
-  let (params, ck1) ← inductive.param_locals ck i.d.ty i.params
+  let ck ← check.Checker.with_safety t1 input2.env c1 store v i2.d.unsafe_
+  let i3 ← Slice.index_usize inds 0#usize
+  let (params, ck1) ← inductive.param_locals ck i3.d.ty i.params
   let s1 ← nbe.Engine.impl.locals ck1.en
   let locals ←
     alloc.slice.Slice.to_vec (BuiltinClone (Std.U32 × (Option Std.U32))) s1
@@ -78169,7 +78840,7 @@ def inductive.Nested.new
         levels,
         ps,
         np := i.params,
-        unsafe_ := i.d.unsafe_,
+        unsafe_ := i2.d.unsafe_,
         inds := v1,
         ctors := v2,
         mapping := (alloc.vec.Vec.new (Std.U32 × Std.U32)),
@@ -78478,10 +79149,11 @@ def inductive.same_term
       let i ← lift (UScalar.cast .Usize a)
       let n ←
         verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s.nodes i
+      let s1 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref t
       let i1 ← lift (UScalar.cast .Usize b)
       let n1 ←
-        verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s.nodes i1
-      let s1 ←
+        verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s1.nodes i1
+      let s2 ←
         match n with
         | expr_ast.Node.App x y =>
           match n1 with
@@ -78532,10 +79204,10 @@ def inductive.same_term
             ok (Sum.inr (Sum.inr (seen1, same)))
           | _ => ok (Sum.inr (Sum.inl (n, n1)))
         | _ => ok (Sum.inr (Sum.inl (n, n1)))
-      let s2 : _root_.Sum (expr_ast.Node × expr_ast.Node)
+      let s3 : _root_.Sum (expr_ast.Node × expr_ast.Node)
         ((std.collections.hash.set.HashSet (Std.U32 × Std.U32)
         rustc_hash.FxBuildHasher alloc.alloc.Global) × Bool) ←
-        match s1 with
+        match s2 with
         | Sum.inl t1 =>
           do
           let (x, y, u, v) := t1
@@ -78545,9 +79217,9 @@ def inductive.same_term
             let (same, seen2) ← inductive.same_term t y v seen1
             ok (Sum.inr (seen2, same))
           else ok (Sum.inr (seen1, false))
-        | Sum.inr s3 => ok s3
+        | Sum.inr s4 => ok s4
       let (seen1, same) ←
-        match s2 with
+        match s3 with
         | Sum.inl p =>
           do
           let (l, r) := p
@@ -80029,7 +80701,9 @@ def inductive.uniform
           let i1 := Slice.len s2
           if i1 <= np
           then
-            let i2 := Slice.len s2
+            let s3 ←
+              small_args.Arguments.Insts.CoreOpsDerefDerefSliceU32.deref args
+            let i2 := Slice.len s3
             if i2 != np
             then
               let a ← env.Environment.impl.names env1
@@ -80063,19 +80737,19 @@ def inductive.uniform
                     97#u8, 108#u8, 32#u8, 100#u8, 101#u8, 99#u8, 108#u8, 97#u8,
                     114#u8, 97#u8, 116#u8, 105#u8, 111#u8, 110#u8, 0#u8
                     ]) (Array.make 1#usize [ a1 ])
-              let s3 ← alloc.fmt.format a2
-              let s4 ← core.hint.must_use s3
+              let s4 ← alloc.fmt.format a2
+              let s5 ← core.hint.must_use s4
               let e1 ←
                 core.convert.IntoFrom.into
-                  error_ast.ErrorDiagnostic.Insts.CoreConvertFromString s4
+                  error_ast.ErrorDiagnostic.Insts.CoreConvertFromString s5
               ok (Sum.inr (core.result.Result.Err e1, seen1))
             else
-              let s3 ←
+              let s4 ←
                 expr_ast.universe_args.UniverseArgs.Insts.CoreConvertAsRefSliceU32.as_ref
                   us
               let b2 ←
                 core.cmp.impls.PartialEqShared.ne
-                  (Slice.Insts.CoreCmpPartialEqSlice core.cmp.PartialEqU32) s3
+                  (Slice.Insts.CoreCmpPartialEqSlice core.cmp.PartialEqU32) s4
                   levels
               if b2
               then
@@ -80111,11 +80785,11 @@ def inductive.uniform
                       99#u8, 108#u8, 97#u8, 114#u8, 97#u8, 116#u8, 105#u8,
                       111#u8, 110#u8, 0#u8
                       ]) (Array.make 1#usize [ a1 ])
-                let s4 ← alloc.fmt.format a2
-                let s5 ← core.hint.must_use s4
+                let s5 ← alloc.fmt.format a2
+                let s6 ← core.hint.must_use s5
                 let e1 ←
                   core.convert.IntoFrom.into
-                    error_ast.ErrorDiagnostic.Insts.CoreConvertFromString s5
+                    error_ast.ErrorDiagnostic.Insts.CoreConvertFromString s6
                 ok (Sum.inr (core.result.Result.Err e1, seen1))
               else
                 let i3 ← lift (UScalar.cast .U32 np)
@@ -80154,30 +80828,34 @@ def inductive.uniform
                         99#u8, 108#u8, 97#u8, 114#u8, 97#u8, 116#u8, 105#u8,
                         111#u8, 110#u8, 0#u8
                         ]) (Array.make 1#usize [ a1 ])
-                  let s4 ← alloc.fmt.format a2
-                  let s5 ← core.hint.must_use s4
+                  let s5 ← alloc.fmt.format a2
+                  let s6 ← core.hint.must_use s5
                   let e1 ←
                     core.convert.IntoFrom.into
-                      error_ast.ErrorDiagnostic.Insts.CoreConvertFromString s5
+                      error_ast.ErrorDiagnostic.Insts.CoreConvertFromString s6
                   ok (Sum.inr (core.result.Result.Err e1, seen1))
                 else
-                  let i4 ← core.slice.Slice.iter s2
+                  let s5 ←
+                    small_args.Arguments.Insts.CoreOpsDerefDerefSliceU32.deref
+                      args
+                  let i4 ← core.slice.Slice.iter s5
                   let iter ←
                     core.iter.traits.iterator.Iterator.enumerate.trait_default
                       (core.iter.traits.iterator.IteratorSliceIter Std.U32) i4
                   let r ←
                     inductive.uniform_loop iter t env1 e np depth seen1 f args
-                      n1 us s s2
+                      n1 us s s5
                   ok (Sum.inr (r, seen1))
           else ok (Sum.inl seen1)
         else ok (Sum.inl seen1)
       | _ => ok (Sum.inl seen1)
     match s1 with
     | Sum.inl seen2 =>
+      let s2 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref t
       let i1 ← lift (UScalar.cast .Usize e)
       let n1 ←
-        verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s.nodes i1
-      let s2 : _root_.Sum _ ((core.result.Result Unit (error_ast.Error
+        verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s2.nodes i1
+      let s3 : _root_.Sum _ ((core.result.Result Unit (error_ast.Error
         error.Diagnostic)) × _) ←
         match n1 with
         | expr_ast.Node.App a b1 =>
@@ -80233,8 +80911,8 @@ def inductive.uniform
             | core.result.Result.Err _ => ok (Sum.inr (r, seen3))
         | expr_ast.Node.Nat _ =>
           do
-          let s3 ← lift (Array.to_slice term.NAT_LITERAL_NAMES)
-          let b1 ← inductive.literal_has_occ env1 s3 names
+          let s4 ← lift (Array.to_slice term.NAT_LITERAL_NAMES)
+          let b1 ← inductive.literal_has_occ env1 s4 names
           if b1
           then
             let e1 ←
@@ -80245,8 +80923,8 @@ def inductive.uniform
           else ok (Sum.inr (core.result.Result.Ok (), seen2))
         | expr_ast.Node.Str _ =>
           do
-          let s3 ← lift (Array.to_slice term.STRING_LITERAL_NAMES)
-          let b1 ← inductive.literal_has_occ env1 s3 names
+          let s4 ← lift (Array.to_slice term.STRING_LITERAL_NAMES)
+          let b1 ← inductive.literal_has_occ env1 s4 names
           if b1
           then
             let e1 ←
@@ -80256,7 +80934,7 @@ def inductive.uniform
             ok (Sum.inr (core.result.Result.Err e1, seen2))
           else ok (Sum.inr (core.result.Result.Ok (), seen2))
         | _ => ok (Sum.inr (core.result.Result.Ok (), seen2))
-      match s2 with
+      match s3 with
       | Sum.inl p =>
         let (a, b1) := p
         let (r, seen3) ← inductive.uniform t env1 a names levels np depth seen2
@@ -80751,10 +81429,11 @@ def inductive.reserve_names
           "inductive declaration name collision")
       ok (core.result.Result.Err e)
     else
+      let i4 ← core.slice.Slice.iter inds
       let (b1, _) ←
         core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.any
           inductive.reserve_names.closure_3.Insts.CoreOpsFunctionFnMutTupleShared0IndBool
-          i n
+          i4 n
       if b1
       then
         let e ←
@@ -80764,22 +81443,23 @@ def inductive.reserve_names
             "inductive declaration name collision")
         ok (core.result.Result.Err e)
       else
+        let i5 ← core.slice.Slice.iter ctors
         let f ←
           core.iter.traits.iterator.Iterator.filter.default
             (core.iter.traits.iterator.IteratorSliceIter inductive.Ctor)
             inductive.reserve_names.closure_4.Insts.CoreOpsFunctionFnMutTupleShared2Shared0CtorBool
-            i1 n
-        let i4 ←
+            i5 n
+        let i6 ←
           core.iter.adapters.filter.Filter.Insts.CoreIterTraitsIteratorIterator.count
             (core.iter.traits.iterator.IteratorSliceIter inductive.Ctor)
             inductive.reserve_names.closure_4.Insts.CoreOpsFunctionFnMutTupleShared2Shared0CtorBool
             f
-        if i4 > 1#usize
+        if i6 > 1#usize
         then
           let a ← env.Environment.impl.names i3.env
-          let i5 ← lift (UScalar.cast .Usize n)
+          let i7 ← lift (UScalar.cast .Usize n)
           let args ←
-            verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index a i5
+            verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index a i7
           let a1 ←
             core.fmt.rt.Argument.new_display
               (alloc.sync.Arc.Insts.CoreFmtDisplay alloc.alloc.Global
@@ -82010,7 +82690,8 @@ def inductive.block_header
         inductive.block_header.closure.Insts.CoreOpsFunctionFnMutTupleShared0IndU32)
         (core.iter.traits.collect.FromIteratorVec Std.U32) m
     let i1 ← Slice.index_usize inds 0#usize
-    let ps ← alloc.vec.CloneVec.clone core.clone.CloneU32 i1.d.params
+    let i2 ← Slice.index_usize inds 0#usize
+    let ps ← alloc.vec.CloneVec.clone core.clone.CloneU32 i2.d.params
     let s := alloc.vec.Vec.deref ps
     let (levels, t) ← term.Terms.param_levels input.t s
     ok (core.result.Result.Ok { names, np := i1.params, ps, levels },
@@ -82131,8 +82812,9 @@ def declaration.Input.valid_expr
         "unknown expression handle")
     ok (core.result.Result.Err e)
   else
+    let s1 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref self.t
     let i1 ← lift (UScalar.cast .Usize expr)
-    let o1 ← verified_arena.Arena.try_get s.meta i1
+    let o1 ← verified_arena.Arena.try_get s1.meta i1
     let b1 := core.option.Option.is_none o1
     if b1
     then
@@ -83044,11 +83726,14 @@ def declaration.identical.Equal.expr_loop0_loop0
   let i3 := Slice.len s
   if i < i3
   then
-    let i4 ← Slice.index_usize s i
     let s1 ←
       expr_ast.universe_args.UniverseArgs.Insts.CoreOpsDerefDerefSliceU32.deref
+        us
+    let i4 ← Slice.index_usize s1 i
+    let s2 ←
+      expr_ast.universe_args.UniverseArgs.Insts.CoreOpsDerefDerefSliceU32.deref
         vs
-    let i5 ← Slice.index_usize s1 i
+    let i5 ← Slice.index_usize s2 i
     let (b4, self1) ← declaration.identical.Equal.level self t i4 i5
     if b4
     then
@@ -83087,9 +83772,10 @@ def declaration.identical.Equal.expr_loop0
         let s ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref t
         let i ← lift (UScalar.cast .Usize a1)
         let o1 ← verified_arena.Arena.try_get s.nodes i
+        let s1 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref t
         let i1 ← lift (UScalar.cast .Usize b1)
-        let o2 ← verified_arena.Arena.try_get s.nodes i1
-        let s1 ←
+        let o2 ← verified_arena.Arena.try_get s1.nodes i1
+        let s2 ←
           match o1 with
           | none => ok (Sum.inl hs)
           | some a2 =>
@@ -83097,7 +83783,7 @@ def declaration.identical.Equal.expr_loop0
             | none => ok (Sum.inl hs)
             | some b3 =>
               do
-              let s2 ←
+              let s3 ←
                 match a2 with
                 | expr_ast.Node.Bound a3 =>
                   match b3 with
@@ -83137,43 +83823,43 @@ def declaration.identical.Equal.expr_loop0
                     let b5 ←
                       core.cmp.impls.PartialEqShared.ne core.cmp.PartialEqU32
                         a3 b4
-                    let s3 ←
+                    let s4 ←
                       if b5
                       then ok (Sum.inl hs)
                       else
                         do
-                        let s4 ←
-                          expr_ast.universe_args.UniverseArgs.Insts.CoreOpsDerefDerefSliceU32.deref
-                            us
-                        let i2 := Slice.len s4
                         let s5 ←
                           expr_ast.universe_args.UniverseArgs.Insts.CoreOpsDerefDerefSliceU32.deref
+                            us
+                        let i2 := Slice.len s5
+                        let s6 ←
+                          expr_ast.universe_args.UniverseArgs.Insts.CoreOpsDerefDerefSliceU32.deref
                             vs
-                        let i3 := Slice.len s5
+                        let i3 := Slice.len s6
                         if i2 != i3
                         then ok (Sum.inl hs)
                         else
-                          let s6 : _root_.Sum declaration.identical.Equal
+                          let s7 : _root_.Sum declaration.identical.Equal
                             declaration.identical.Equal ←
                             declaration.identical.Equal.expr_loop0_loop0
                               { self with exprs := hs } t a b todo1 a1 b1 a1 b1
                               a3 us b4 vs 0#usize s.nodes s.meta s.hints
                               s.free_names s.subst_cache s.abstract_cache
-                              s.block_cache s.values s.base_len s.nodes
-                              s.meta s.hints s.free_names s.subst_cache
-                              s.abstract_cache s.block_cache s.values
-                              s.base_len
-                          match s6 with
+                              s.block_cache s.values s.base_len s1.nodes
+                              s1.meta s1.hints s1.free_names s1.subst_cache
+                              s1.abstract_cache s1.block_cache s1.values
+                              s1.base_len
+                          match s7 with
                           | Sum.inl self1 => ok (Sum.inr (Sum.inl self1))
                           | Sum.inr self1 =>
                             ok (Sum.inr (Sum.inr (self1, todo1)))
-                    let s4 : _root_.Sum declaration.identical.Equal
+                    let s5 : _root_.Sum declaration.identical.Equal
                       (declaration.identical.Equal × (alloc.vec.Vec (Std.U32 ×
                       Std.U32))) ←
-                      match s3 with
+                      match s4 with
                       | Sum.inl hs1 => ok (Sum.inl { self with exprs := hs1 })
-                      | Sum.inr s5 => ok s5
-                    match s4 with
+                      | Sum.inr s6 => ok s6
+                    match s5 with
                     | Sum.inl self1 => ok (Sum.inr (Sum.inr (Sum.inr self1)))
                     | Sum.inr p1 => ok (Sum.inr (Sum.inl p1))
                   | _ => ok (Sum.inr (Sum.inr (Sum.inl hs)))
@@ -83206,7 +83892,7 @@ def declaration.identical.Equal.expr_loop0
                   | expr_ast.Node.Proj m j b4 =>
                     do
                     let b5 ← lift (core.cmp.impls.PartialEqU32.eq n m)
-                    let s3 ←
+                    let s4 ←
                       if b5
                       then
                         do
@@ -83217,7 +83903,7 @@ def declaration.identical.Equal.expr_loop0
                           ok (Sum.inr ({ self with exprs := hs }, todo2))
                         else ok (Sum.inl hs)
                       else ok (Sum.inl hs)
-                    match s3 with
+                    match s4 with
                     | Sum.inl hs1 => ok (Sum.inr (Sum.inr (Sum.inl hs1)))
                     | Sum.inr p1 => ok (Sum.inr (Sum.inl p1))
                   | _ => ok (Sum.inr (Sum.inr (Sum.inl hs)))
@@ -83246,46 +83932,46 @@ def declaration.identical.Equal.expr_loop0
                       ok (Sum.inr (Sum.inl ({ self with exprs := hs }, todo1)))
                     else ok (Sum.inr (Sum.inr (Sum.inl hs)))
                   | _ => ok (Sum.inr (Sum.inr (Sum.inl hs)))
-              let s3 : _root_.Sum (declaration.identical.Equal × (alloc.vec.Vec
+              let s4 : _root_.Sum (declaration.identical.Equal × (alloc.vec.Vec
                 (Std.U32 × Std.U32))) (_root_.Sum
                 (std.collections.hash.set.HashSet (Std.U32 × Std.U32)
                 rustc_hash.FxBuildHasher alloc.alloc.Global)
                 declaration.identical.Equal) ←
-                match s2 with
+                match s3 with
                 | Sum.inl t1 =>
                   do
                   let (hs1, todo2, a3, b4, c, d) := t1
                   let todo3 ← alloc.vec.Vec.push todo2 (a3, c)
                   let todo4 ← alloc.vec.Vec.push todo3 (b4, d)
                   ok (Sum.inl ({ self with exprs := hs1 }, todo4))
-                | Sum.inr s4 => ok s4
-              let s4 ←
-                match s3 with
+                | Sum.inr s5 => ok s5
+              let s5 ←
+                match s4 with
                 | Sum.inl p1 =>
                   let (self1, todo2) := p1
                   ok (Sum.inr (Sum.inl (self1, t, a, b, todo2)))
-                | Sum.inr s5 =>
-                  match s5 with
-                  | Sum.inl hs1 => ok (Sum.inl hs1)
-                  | Sum.inr e => ok (Sum.inr (Sum.inr e))
-              let s5 ←
-                match s4 with
-                | Sum.inl hs1 => ok (Sum.inl { self with exprs := hs1 })
                 | Sum.inr s6 =>
                   match s6 with
+                  | Sum.inl hs1 => ok (Sum.inl hs1)
+                  | Sum.inr e => ok (Sum.inr (Sum.inr e))
+              let s6 ←
+                match s5 with
+                | Sum.inl hs1 => ok (Sum.inl { self with exprs := hs1 })
+                | Sum.inr s7 =>
+                  match s7 with
                   | Sum.inl t1 => ok (Sum.inr t1)
                   | Sum.inr e => ok (Sum.inl e)
-              match s5 with
+              match s6 with
               | Sum.inl self1 => ok (Sum.inr (Sum.inr self1))
               | Sum.inr t1 => ok (Sum.inr (Sum.inl t1))
-        let s2 ←
-          match s1 with
+        let s3 ←
+          match s2 with
           | Sum.inl hs1 => ok (Sum.inl { self with exprs := hs1 })
-          | Sum.inr s3 =>
-            match s3 with
+          | Sum.inr s4 =>
+            match s4 with
             | Sum.inl t1 => ok (Sum.inr t1)
             | Sum.inr e => ok (Sum.inl e)
-        match s2 with
+        match s3 with
         | Sum.inl self1 => ok (Sum.inr self1)
         | Sum.inr t1 =>
           let (e, t2, i2, i3, v) := t1
@@ -83615,7 +84301,10 @@ def declaration.identical.Equal.Insts.CoreDefaultDefault.default
   let hs ←
     std.collections.hash.set.HashSetTSGlobal.Insts.CoreDefaultDefault.default
       (Std.U32 × Std.U32) rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
-  ok { exprs := hs, levels := hs }
+  let hs1 ←
+    std.collections.hash.set.HashSetTSGlobal.Insts.CoreDefaultDefault.default
+      (Std.U32 × Std.U32) rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
+  ok { exprs := hs, levels := hs1 }
 
 /-- [leap_kernel::declaration::identical::{leap_kernel::parse::Input}::identical_block]: loop 1:
     Source: 'src/declaration/identical.rs', lines 503:8-507:5 -/
@@ -84263,12 +84952,13 @@ def declaration.identical.Input.identical_mutual_definitions
     let e ← error.duplicate_mutual self.env s1
     ok (core.result.Result.Err e)
   else
+    let i1 ← core.slice.Slice.iter defs
     let f ←
       core.iter.traits.iterator.Iterator.filter.default
         (core.iter.traits.iterator.IteratorSliceIter
         declaration.MutualDefinition)
         declaration.identical.Input.identical_mutual_definitions.closure_1.Insts.CoreOpsFunctionFnMutTupleShared2Shared0MutualDefinitionBool
-        i self
+        i1 self
     let occupied ←
       core.iter.adapters.filter.Filter.Insts.CoreIterTraitsIteratorIterator.count
         (core.iter.traits.iterator.IteratorSliceIter
@@ -84278,8 +84968,8 @@ def declaration.identical.Input.identical_mutual_definitions
     if occupied = 0#usize
     then ok (core.result.Result.Ok false)
     else
-      let i1 := Slice.len defs
-      if occupied < i1
+      let i2 := Slice.len defs
+      if occupied < i2
       then
         let e ←
           core.convert.IntoFrom.into
@@ -84529,9 +85219,10 @@ def parse.views.prop_cheap
       match s1 with
       | Sum.inl _ => ok false
       | Sum.inr p2 =>
+        let s2 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref t
         let i1 ← lift (UScalar.cast .Usize p2)
         let n1 ←
-          verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s.nodes i1
+          verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s2.nodes i1
         match n1 with
         | expr_ast.Node.Sort i2 =>
           match i2 with
@@ -84672,7 +85363,10 @@ def parse.views.ModuleViews.name_precedes_loop
       let i3 ← Slice.index_usize left i
       let i4 ← Slice.index_usize right i
       if i3 != i4
-      then ok (decide (i3 < i4))
+      then
+        let i5 ← Slice.index_usize left i
+        let i6 ← Slice.index_usize right i
+        ok (decide (i5 < i6))
       else
         let i5 ← lift (Std.Usize.wrapping_add i 1#usize)
         parse.views.ModuleViews.name_precedes_loop left right i5
@@ -84738,10 +85432,13 @@ def parse.views.ModuleViews.pop_ready_loop
       let b ← parse.views.ModuleViews.name_precedes self i5 last
       if b
       then
+        let i6 ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+            ready child1
         let (_, index_mut_back) ←
           alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
             Std.Usize) ready i
-        let ready1 := index_mut_back i5
+        let ready1 := index_mut_back i6
         ok (Sum.inr (self, ready1, first, last, child1, s))
       else ok (Sum.inl ())
     else ok (Sum.inl ())
@@ -85491,14 +86188,17 @@ def num_bigint.ParseBigIntError.Insts.CoreFmtDebug : core.fmt.Debug
 def parse.artifact.arena.Rows.Insts.CoreDefaultDefault.default
   : Result parse.artifact.arena.Rows := do
   let v ← alloc.vec.Vec.Insts.CoreDefaultDefault.default Std.U32
-  let v1 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default Bool
+  let v1 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default Std.U32
+  let v2 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default Bool
+  let v3 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default Std.U32
+  let v4 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default Std.U32
   ok
     {
       names := v,
-      levels := v,
-      level_parameters := v1,
-      terms := v,
-      declarations := v
+      levels := v1,
+      level_parameters := v2,
+      terms := v3,
+      declarations := v4
     }
 
 /-- Trait implementation: [leap_kernel::parse::artifact::arena::{impl core::default::Default for leap_kernel::parse::artifact::arena::Rows}]
@@ -85589,8 +86289,19 @@ def parse.artifact.arena.Encoder.new
   let r ← parse.artifact.arena.Rows.Insts.CoreDefaultDefault.default
   let hm1 ←
     std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
+      Std.U32 Std.U32 rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
+  let hm2 ←
+    std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
+      Std.U32 Std.U32 rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
+  let hm3 ←
+    std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
+      Std.U32 Std.U32 rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
+  let hm4 ←
+    std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
       expr_ast.Node Std.U32 rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
   let w ← parse.artifact.wire.Writer.Insts.CoreDefaultDefault.default
+  let w1 ← parse.artifact.wire.Writer.Insts.CoreDefaultDefault.default
+  let w2 ← parse.artifact.wire.Writer.Insts.CoreDefaultDefault.default
   ok
     {
       input,
@@ -85602,13 +86313,13 @@ def parse.artifact.arena.Encoder.new
       addresses := none,
       referenced_addresses :=
         (alloc.vec.Vec.new ((Array Std.U8 32#usize) × Std.U32)),
-      name_ids := hm,
-      level_ids := hm,
-      term_ids := hm,
-      term_keys := hm1,
+      name_ids := hm1,
+      level_ids := hm2,
+      term_ids := hm3,
+      term_keys := hm4,
       names := w,
-      levels := w,
-      terms := w
+      levels := w1,
+      terms := w2
     }
 
 /-- [leap_kernel::parse::artifact::arena::{leap_kernel::parse::artifact::arena::Encoder<'a>}::for_address]:
@@ -87829,7 +88540,8 @@ def parse.artifact.arena.Needs.Insts.CoreMarkerCopy : core.marker.Copy
 def parse.artifact.arena.Needs.Insts.CoreDefaultDefault.default
   : Result parse.artifact.arena.Needs := do
   let b ← core.default.DefaultBool.default
-  ok { block := (core.default.DefaultU32.default), nat := b, string := b }
+  let b1 ← core.default.DefaultBool.default
+  ok { block := (core.default.DefaultU32.default), nat := b, string := b1 }
 
 /-- Trait implementation: [leap_kernel::parse::artifact::arena::{impl core::default::Default for leap_kernel::parse::artifact::arena::Needs}]
     Source: 'src/artifact/arena.rs', lines 504:22-504:29 -/
@@ -87955,11 +88667,10 @@ def scope_backend.Storage.construct_artifact
 def parse.artifact.arena.read_terms_loop
   (imported : Slice parse.artifact.InstalledRows)
   (declaration_blocks : Slice Std.U32) (declaration_arities : Slice Std.Usize)
-  (literals : parse.artifact.arena.Needs) (input : parse.Input)
-  (reader : parse.artifact.wire.Reader) (rows : parse.artifact.arena.Rows)
+  (input : parse.Input) (reader : parse.artifact.wire.Reader)
+  (rows : parse.artifact.arena.Rows)
   (needs : alloc.vec.Vec parse.artifact.arena.Needs)
-  (literals1 : parse.artifact.arena.Needs) (count : Std.Usize) (i : Std.Usize)
-  :
+  (literals : parse.artifact.arena.Needs) (count : Std.Usize) (i : Std.Usize) :
   Result (_root_.Sum ((core.result.Result ((alloc.vec.Vec
     parse.artifact.arena.Needs) × parse.artifact.arena.Needs) (error_ast.Error
     error.Diagnostic)) × parse.Input × parse.artifact.wire.Reader ×
@@ -87979,6 +88690,8 @@ def parse.artifact.arena.read_terms_loop
       match r with
       | core.result.Result.Ok val =>
         do
+        let required ←
+          parse.artifact.arena.Needs.Insts.CoreDefaultDefault.default
         let s1 : _root_.Sum (parse.Input × parse.artifact.wire.Reader ×
           parse.artifact.arena.Needs × parse.artifact.arena.Needs × Bool ×
           expr_ast.Node) ((core.result.Result ((alloc.vec.Vec
@@ -87991,7 +88704,7 @@ def parse.artifact.arena.read_terms_loop
             let (r1, reader2) ← parse.artifact.wire.Reader.u32 reader1
             match r1 with
             | core.result.Result.Ok val1 =>
-              ok (Sum.inl (input, reader2, literals1, literals, false,
+              ok (Sum.inl (input, reader2, literals, required, false,
                 expr_ast.Node.Bound val1))
             | core.result.Result.Err e =>
               ok (Sum.inr (core.result.Result.Err e, input, reader2))
@@ -88002,7 +88715,7 @@ def parse.artifact.arena.read_terms_loop
             match r1 with
             | core.result.Result.Ok val1 =>
               let (level, parameters) := val1
-              ok (Sum.inl (input, reader2, literals1, literals, parameters,
+              ok (Sum.inl (input, reader2, literals, required, parameters,
                 expr_ast.Node.Sort level))
             | core.result.Result.Err e =>
               ok (Sum.inr (core.result.Result.Err e, input, reader2))
@@ -88041,14 +88754,14 @@ def parse.artifact.arena.read_terms_loop
                         let i3 ← lift (UScalar.cast .Usize val1.index)
                         let arity ← Slice.index_usize declaration_arities i3
                         ok (Sum.inl (input, reader2,
-                          { literals with block := i2 }, arity))
+                          { required with block := i2 }, arity))
                       else
                         do
                         let r3 ← env.Environment.get input.env val2
                         match r3 with
                         | core.result.Result.Ok val3 =>
                           let arity := alloc.vec.Vec.len val3.params
-                          ok (Sum.inl (input, reader2, literals, arity))
+                          ok (Sum.inl (input, reader2, required, arity))
                         | core.result.Result.Err e =>
                           ok (Sum.inr (core.result.Result.Err e, input,
                             reader2))
@@ -88060,7 +88773,7 @@ def parse.artifact.arena.read_terms_loop
                       match s4 with
                       | Sum.inl t =>
                         do
-                        let (input1, reader3, required, arity) := t
+                        let (input1, reader3, required1, arity) := t
                         let (r3, reader4) ←
                           parse.artifact.arena.read_arguments reader3 rows
                             imported arity
@@ -88069,7 +88782,7 @@ def parse.artifact.arena.read_terms_loop
                           let (levels, parameters) := val3
                           let s6 := alloc.vec.Vec.deref levels
                           let ua ← term.universe_args s6
-                          ok (Sum.inr (input1, reader4, literals1, required,
+                          ok (Sum.inr (input1, reader4, literals, required1,
                             parameters, expr_ast.Node.Const val2 ua))
                         | core.result.Result.Err e =>
                           ok (Sum.inl (core.result.Result.Err e, input1,
@@ -88091,8 +88804,8 @@ def parse.artifact.arena.read_terms_loop
           | 6#uscalar =>
             do
             let s2 := alloc.vec.Vec.deref needs
-            let (r1, reader2, required) ←
-              parse.artifact.arena.read_child reader1 rows imported s2 literals
+            let (r1, reader2, required1) ←
+              parse.artifact.arena.read_child reader1 rows imported s2 required
             let s3 : _root_.Sum ((core.result.Result ((alloc.vec.Vec
               parse.artifact.arena.Needs) × parse.artifact.arena.Needs)
               (error_ast.Error error.Diagnostic)) × parse.artifact.wire.Reader)
@@ -88103,9 +88816,9 @@ def parse.artifact.arena.read_terms_loop
               | core.result.Result.Ok val1 =>
                 do
                 let s4 := alloc.vec.Vec.deref needs
-                let (r2, reader3, required1) ←
+                let (r2, reader3, required2) ←
                   parse.artifact.arena.read_child reader2 rows imported s4
-                    required
+                    required1
                 let s5 : _root_.Sum ((core.result.Result ((alloc.vec.Vec
                   parse.artifact.arena.Needs) × parse.artifact.arena.Needs)
                   (error_ast.Error error.Diagnostic)) × _) (_ × _ × _ × _ × _ ×
@@ -88114,12 +88827,12 @@ def parse.artifact.arena.read_terms_loop
                   | core.result.Result.Ok val2 =>
                     do
                     let s6 := alloc.vec.Vec.deref needs
-                    let (r3, reader4, required2) ←
+                    let (r3, reader4, required3) ←
                       parse.artifact.arena.read_child reader3 rows imported s6
-                        required1
+                        required2
                     match r3 with
                     | core.result.Result.Ok val3 =>
-                      ok (Sum.inr (input, reader4, literals1, required2, false,
+                      ok (Sum.inr (input, reader4, literals, required3, false,
                         expr_ast.Node.Let val1 val2 val3))
                     | core.result.Result.Err e =>
                       ok (Sum.inl (core.result.Result.Err e, reader4))
@@ -88168,9 +88881,9 @@ def parse.artifact.arena.read_terms_loop
                       | core.result.Result.Ok val3 =>
                         do
                         let s5 := alloc.vec.Vec.deref needs
-                        let (r4, reader4, required) ←
+                        let (r4, reader4, required1) ←
                           parse.artifact.arena.read_child reader3 rows imported
-                            s5 literals
+                            s5 required
                         match r4 with
                         | core.result.Result.Ok val4 =>
                           if val1.slot = parse.artifact.wire.SELF_SLOT
@@ -88178,13 +88891,13 @@ def parse.artifact.arena.read_terms_loop
                             let i1 ← lift (UScalar.cast .Usize val1.index)
                             let i2 ← Slice.index_usize declaration_blocks i1
                             let i3 ←
-                              lift (core.cmp.impls.OrdU32.max required.block
+                              lift (core.cmp.impls.OrdU32.max required1.block
                                 i2)
-                            ok (Sum.inr (input, reader4, literals1,
-                              { required with block := i3 }, false,
+                            ok (Sum.inr (input, reader4, literals,
+                              { required1 with block := i3 }, false,
                               expr_ast.Node.Proj val2 val3 val4))
                           else
-                            ok (Sum.inr (input, reader4, literals1, required,
+                            ok (Sum.inr (input, reader4, literals, required1,
                               false, expr_ast.Node.Proj val2 val3 val4))
                         | core.result.Result.Err e =>
                           ok (Sum.inl (core.result.Result.Err e, reader4))
@@ -88211,8 +88924,8 @@ def parse.artifact.arena.read_terms_loop
             match r1 with
             | core.result.Result.Ok val1 =>
               let a ← lift (alloc.sync.Arc.new val1)
-              ok (Sum.inl (input, reader2, { literals1 with nat := true },
-                { literals with nat := true }, false, expr_ast.Node.Nat a))
+              ok (Sum.inl (input, reader2, { literals with nat := true },
+                { required with nat := true }, false, expr_ast.Node.Nat a))
             | core.result.Result.Err e =>
               ok (Sum.inr (core.result.Result.Err e, input, reader2))
           | 9#uscalar =>
@@ -88224,8 +88937,8 @@ def parse.artifact.arena.read_terms_loop
                 core.convert.IntoFrom.into
                   alloc.string.String.Insts.CoreConvertFromShared0Str val1
               let a ← lift (alloc.sync.Arc.new s2)
-              ok (Sum.inl (input, reader2, { literals1 with string := true },
-                { literals with string := true }, false, expr_ast.Node.Str a))
+              ok (Sum.inl (input, reader2, { literals with string := true },
+                { required with string := true }, false, expr_ast.Node.Str a))
             | core.result.Result.Err e =>
               ok (Sum.inr (core.result.Result.Err e, input, reader2))
           | _ =>
@@ -88237,9 +88950,9 @@ def parse.artifact.arena.read_terms_loop
                 then
                   do
                   let s3 := alloc.vec.Vec.deref needs
-                  let (r1, reader2, required) ←
+                  let (r1, reader2, required1) ←
                     parse.artifact.arena.read_child reader1 rows imported s3
-                      literals
+                      required
                   let s4 : _root_.Sum ((core.result.Result ((alloc.vec.Vec
                     parse.artifact.arena.Needs) × parse.artifact.arena.Needs)
                     (error_ast.Error error.Diagnostic)) × _) (_ × _ × _ × _ × _
@@ -88248,20 +88961,20 @@ def parse.artifact.arena.read_terms_loop
                     | core.result.Result.Ok val1 =>
                       do
                       let s5 := alloc.vec.Vec.deref needs
-                      let (r2, reader3, required1) ←
+                      let (r2, reader3, required2) ←
                         parse.artifact.arena.read_child reader2 rows imported
-                          s5 required
+                          s5 required1
                       match r2 with
                       | core.result.Result.Ok val2 =>
                         match val with
                         | 3#uscalar =>
-                          ok (Sum.inr (input, reader3, literals1, required1,
+                          ok (Sum.inr (input, reader3, literals, required2,
                             false, expr_ast.Node.App val1 val2))
                         | 4#uscalar =>
-                          ok (Sum.inr (input, reader3, literals1, required1,
+                          ok (Sum.inr (input, reader3, literals, required2,
                             false, expr_ast.Node.Lam val1 val2))
                         | _ =>
-                          ok (Sum.inr (input, reader3, literals1, required1,
+                          ok (Sum.inr (input, reader3, literals, required2,
                             false, expr_ast.Node.Pi val1 val2))
                       | core.result.Result.Err e =>
                         ok (Sum.inl (core.result.Result.Err e, reader3))
@@ -88289,7 +89002,7 @@ def parse.artifact.arena.read_terms_loop
           match s1 with
           | Sum.inl t =>
             do
-            let (input1, reader2, literals2, required, polymorphic, node) := t
+            let (input1, reader2, literals1, required1, polymorphic, node) := t
             let (o, s3) ←
               scope_backend.Storage.construct_artifact input1.t.scope node
                 polymorphic
@@ -88298,10 +89011,10 @@ def parse.artifact.arena.read_terms_loop
             match r1 with
             | core.result.Result.Ok val1 =>
               let v ← alloc.vec.Vec.push rows.terms val1
-              let needs1 ← alloc.vec.Vec.push needs required
+              let needs1 ← alloc.vec.Vec.push needs required1
               let i1 ← lift (Std.Usize.wrapping_add i 1#usize)
               ok (Sum.inr ({ input1 with t := { input1.t with scope := s3 } },
-                reader2, { rows with terms := v }, needs1, literals2, count,
+                reader2, { rows with terms := v }, needs1, literals1, count,
                 i1))
             | core.result.Result.Err e =>
               let e1 ←
@@ -88322,8 +89035,8 @@ def parse.artifact.arena.read_terms_loop
     | Sum.inr t =>
       let (i1, r1, r2, v, n, i2, i3) := t
       parse.artifact.arena.read_terms_loop imported declaration_blocks
-        declaration_arities literals i1 r1 r2 v n i2 i3
-  else ok (Sum.inr (needs, literals1, input, reader, rows))
+        declaration_arities i1 r1 r2 v n i2 i3
+  else ok (Sum.inr (needs, literals, input, reader, rows))
 partial_fixpoint
 
 /-- [leap_kernel::parse::artifact::arena::read_terms]:
@@ -88348,7 +89061,7 @@ def parse.artifact.arena.read_terms
       parse.artifact.arena.Needs) × parse.artifact.arena.Needs × parse.Input ×
       parse.artifact.wire.Reader × parse.artifact.arena.Rows) ←
       parse.artifact.arena.read_terms_loop imported declaration_blocks
-        declaration_arities literals input reader1 rows (alloc.vec.Vec.new
+        declaration_arities input reader1 rows (alloc.vec.Vec.new
         parse.artifact.arena.Needs) literals val 0#usize
     match s with
     | Sum.inl t => ok t
@@ -90386,10 +91099,11 @@ def parse.artifact.decls.valid_universes_loop1
           expr
       if b
       then
+        let s1 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref input.t
         let i1 ← lift (UScalar.cast .Usize expr)
         let n ←
-          verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s.nodes i1
-        let s1 ←
+          verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index s1.nodes i1
+        let s2 ←
           match n with
           | expr_ast.Node.Sort level =>
             do
@@ -90397,18 +91111,18 @@ def parse.artifact.decls.valid_universes_loop1
             ok (Sum.inr (terms1, levels1, visited1))
           | expr_ast.Node.Const _ universes =>
             do
-            let s2 ← expr_ast.universe_args.UniverseArgs.as_slice universes
+            let s3 ← expr_ast.universe_args.UniverseArgs.as_slice universes
             let levels1 ←
-              alloc.vec.Vec.extend_from_slice core.clone.CloneU32 levels s2
+              alloc.vec.Vec.extend_from_slice core.clone.CloneU32 levels s3
             ok (Sum.inr (terms1, levels1, visited1))
           | expr_ast.Node.App a b1 => ok (Sum.inl (terms1, visited1, a, b1))
           | expr_ast.Node.Lam a b1 => ok (Sum.inl (terms1, visited1, a, b1))
           | expr_ast.Node.Pi a b1 => ok (Sum.inl (terms1, visited1, a, b1))
           | expr_ast.Node.Let a b1 c =>
             do
-            let s2 ← lift (Array.to_slice (Array.make 3#usize [ a, b1, c ]))
+            let s3 ← lift (Array.to_slice (Array.make 3#usize [ a, b1, c ]))
             let terms2 ←
-              alloc.vec.Vec.extend_from_slice core.clone.CloneU32 terms1 s2
+              alloc.vec.Vec.extend_from_slice core.clone.CloneU32 terms1 s3
             ok (Sum.inr (terms2, levels, visited1))
           | expr_ast.Node.Proj _ _ child =>
             do
@@ -90416,13 +91130,13 @@ def parse.artifact.decls.valid_universes_loop1
             ok (Sum.inr (terms2, levels, visited1))
           | _ => ok (Sum.inr (terms1, levels, visited1))
         let (terms2, levels1, visited2) ←
-          match s1 with
+          match s2 with
           | Sum.inl t =>
             do
             let (terms3, visited3, a, b1) := t
-            let s2 ← lift (Array.to_slice (Array.make 2#usize [ a, b1 ]))
+            let s3 ← lift (Array.to_slice (Array.make 2#usize [ a, b1 ]))
             let terms4 ←
-              alloc.vec.Vec.extend_from_slice core.clone.CloneU32 terms3 s2
+              alloc.vec.Vec.extend_from_slice core.clone.CloneU32 terms3 s3
             ok (terms4, levels, visited3)
           | Sum.inr t => ok t
         parse.artifact.decls.valid_universes_loop1 terms2 input levels1
@@ -90575,8 +91289,14 @@ def parse.artifact.decls.valid_universes
   let levels1 ←
     parse.artifact.decls.valid_universes_loop1 terms1 input levels visited
   let allowed ←
-    parse.artifact.decls.valid_universes_loop2 params visited 0#usize
-  parse.artifact.decls.valid_universes_loop3 levels1 input allowed visited
+    std.collections.hash.set.HashSetTSGlobal.Insts.CoreDefaultDefault.default
+      Std.U32 rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
+  let allowed1 ←
+    parse.artifact.decls.valid_universes_loop2 params allowed 0#usize
+  let visited1 ←
+    std.collections.hash.set.HashSetTSGlobal.Insts.CoreDefaultDefault.default
+      Std.U32 rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
+  parse.artifact.decls.valid_universes_loop3 levels1 input allowed1 visited1
 
 /-- [leap_kernel::parse::artifact::decls::{leap_kernel::parse::artifact::decls::BlockReader<'_0>}::declaration::{impl core::ops::function::FnOnce<(leap_kernel::env::Identity,), alloc::sync::Arc<leap_kernel::env::Identity>> for leap_kernel::parse::artifact::decls::{leap_kernel::parse::artifact::decls::BlockReader<'_0>}::declaration::{closure#1}<'_0, '_1>}::call_once]:
     Source: 'src/artifact/decls.rs', lines 594:35-594:58 -/
@@ -91524,16 +92244,17 @@ def parse.artifact.decls.BlockReader.declaration
                             if allowed
                             then
                               let s6 := alloc.vec.Vec.deref val2
+                              let o1 ← core.option.Option.as_ref identity
                               let b4 ←
                                 parse.artifact.decls.valid_universes input s6
-                                  val5 kind1 o
+                                  val5 kind1 o1
                               if b4
                               then
                                 let i2 ←
                                   alloc.vec.Vec.index
                                     (core.slice.index.SliceIndexUsizeSlice
                                     Std.U32) self.rows.declarations index
-                                let o1 ←
+                                let o2 ←
                                   core.option.Option.map
                                     parse.artifact.decls.BlockReader.declaration.closure_1.Insts.CoreOpsFunctionFnOnceTupleIdentityArcIdentity
                                     identity ()
@@ -91545,7 +92266,7 @@ def parse.artifact.decls.BlockReader.declaration
                                     kind := kind1,
                                     unsafe_ := val,
                                     «partial» := val1,
-                                    identity := o1
+                                    identity := o2
                                   }, reader9)
                               else
                                 let e ←
@@ -91746,8 +92467,10 @@ def quotient.check_replayed
               else ok (Sum.inl none)
             match s4 with
             | Sum.inl eq =>
+              let s5 ←
+                alloc.string.String.Insts.CoreOpsDerefDerefStr.deref kind1
               let (r2, input1) ←
-                quotient.check_primitive { input with env := e } d s1 val1 mk
+                quotient.check_primitive { input with env := e } d s5 val1 mk
                   eq
               match r2 with
               | core.result.Result.Ok _ =>
@@ -91759,8 +92482,11 @@ def quotient.check_replayed
                   let b5 ← quotient.member_rule
                   if b5
                   then
+                    let s6 ←
+                      alloc.string.String.Insts.CoreOpsDerefDerefStr.deref
+                        kind1
                     let r3 ←
-                      parse.views.Input.check_quotient_member input1 val1 s1
+                      parse.views.Input.check_quotient_member input1 val1 s6
                         display
                     match r3 with
                     | core.result.Result.Ok _ =>
@@ -92782,10 +93508,13 @@ def parse.artifact.decls.BlockReader.read_block_loop0
                 if b4
                 then
                   do
+                  let d1 ←
+                    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+                      env.Decl) declarations 0#usize
                   let i2 ←
                     alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
                       Std.U32) self.directory.display start
-                  let (r, input1) ← quotient.check_replayed input d i2
+                  let (r, input1) ← quotient.check_replayed input d1 i2
                   match r with
                   | core.result.Result.Ok _ =>
                     ok (Sum.inl (self.directory, input1))
@@ -93233,7 +93962,8 @@ def parse.views.ModuleViews.clear_view
   then
     let i1 ← lift (Std.U64.wrapping_add self.generation 1#u64)
     let m ← storage.Map.Insts.CoreDefaultDefault.default Std.U32 Std.U32
-    ok { self with «local» := m, minted := m, generation := i1 }
+    let m1 ← storage.Map.Insts.CoreDefaultDefault.default Std.U32 Std.U32
+    ok { self with «local» := m, minted := m1, generation := i1 }
   else
     let i1 ←
       storage.Map.impl.len U32.Insts.CoreHashHash core.cmp.EqU32
@@ -93242,10 +93972,12 @@ def parse.views.ModuleViews.clear_view
     then
       let i2 ← lift (Std.U64.wrapping_add self.generation 1#u64)
       let m ← storage.Map.Insts.CoreDefaultDefault.default Std.U32 Std.U32
-      ok { self with «local» := m, minted := m, generation := i2 }
+      let m1 ← storage.Map.Insts.CoreDefaultDefault.default Std.U32 Std.U32
+      ok { self with «local» := m, minted := m1, generation := i2 }
     else
       let m ← storage.Map.Insts.CoreDefaultDefault.default Std.U32 Std.U32
-      ok { self with «local» := m, minted := m }
+      let m1 ← storage.Map.Insts.CoreDefaultDefault.default Std.U32 Std.U32
+      ok { self with «local» := m, minted := m1 }
 
 /-- [leap_kernel::error_ast::{impl core::fmt::Debug for leap_kernel::error_ast::Error<E>}::fmt]:
     Source: 'src/error_ast.rs', lines 5:33-5:38
@@ -93830,7 +94562,8 @@ def node_memo.NodeMemo.truncate
       then ok «at»
       else ok (Std.Usize.wrapping_add «at» 1#usize)
     let v ← alloc.vec.Vec.truncate alloc.alloc.Global self.pages keep
-    if i != 0#usize
+    let i1 ← len % node_memo.PAGE
+    if i1 != 0#usize
     then
       let (s, deref_mut_back) ← lift (alloc.vec.Vec.deref_mut v)
       let (o, get_mut_back) ←
@@ -93848,8 +94581,9 @@ def node_memo.NodeMemo.truncate
           let v1 := deref_mut_back s1
           ok { len, pages := v1 }
         | some page =>
+          let k ← len % node_memo.PAGE
           let page1 ←
-            node_memo.NodeMemo.truncate_loop coredefaultDefaultInst page i
+            node_memo.NodeMemo.truncate_loop coredefaultDefaultInst page k
           let s1 := get_mut_back (some (some page1))
           let v1 := deref_mut_back s1
           ok { len, pages := v1 }
@@ -94073,10 +94807,10 @@ partial_fixpoint
 @[rust_loop]
 def parse.artifact.block_address_loop0_loop0
   {H : Type _} (SectionHasherInst : parse.artifact.SectionHasher H)
-  (block : Slice Std.U32) (declarations : parse.artifact.wire.Writer)
-  (input : parse.Input) (i : Std.U32) (a : Array Std.U8 32#usize) (hasher : H)
-  (row : Std.Usize) (encoder : parse.artifact.arena.Encoder)
-  (declarations1 : parse.artifact.wire.Writer) (i1 : parse.Input) :
+  (block : Slice Std.U32) (input : parse.Input) (i : Std.U32)
+  (a : Array Std.U8 32#usize) (hasher : H) (row : Std.Usize)
+  (encoder : parse.artifact.arena.Encoder)
+  (declarations : parse.artifact.wire.Writer) (i1 : parse.Input) :
   Result (_root_.Sum (core.result.Result (Array Std.U8 32#usize)
     (error_ast.Error error.Diagnostic)) (Array Std.U8 32#usize))
   := do
@@ -94094,19 +94828,19 @@ def parse.artifact.block_address_loop0_loop0
       match r with
       | core.result.Result.Ok val =>
         do
-        let declarations2 ← parse.artifact.wire.Writer.row declarations1 val
+        let declarations1 ← parse.artifact.wire.Writer.row declarations val
         let r1 ← env.Environment.get input.env «name»
         let s1 : _root_.Sum ((core.result.Result (Array Std.U8 32#usize)
           (error_ast.Error error.Diagnostic)) × _) _ ←
           match r1 with
           | core.result.Result.Ok val1 =>
             do
-            let (r2, encoder2, declarations3) ←
-              parse.artifact.decls.write_decl encoder1 declarations2 val1
+            let (r2, encoder2, declarations2) ←
+              parse.artifact.decls.write_decl encoder1 declarations1 val1
             match r2 with
             | core.result.Result.Ok _ =>
               let row1 ← lift (Std.Usize.wrapping_add row 1#usize)
-              ok (Sum.inr (input, i, a, hasher, row1, encoder2, declarations3,
+              ok (Sum.inr (input, i, a, hasher, row1, encoder2, declarations2,
                 i1))
             | core.result.Result.Err e =>
               ok (Sum.inl (core.result.Result.Err e, encoder2))
@@ -94122,9 +94856,10 @@ def parse.artifact.block_address_loop0_loop0
                    ok (Sum.inl r1)
     | Sum.inr t =>
       let (i4, i5, a1, t1, i6, e, w, i7) := t
-      parse.artifact.block_address_loop0_loop0 SectionHasherInst block
-        declarations i4 i5 a1 t1 i6 e w i7
+      parse.artifact.block_address_loop0_loop0 SectionHasherInst block i4 i5 a1
+        t1 i6 e w i7
   else
+    let content ← parse.artifact.wire.Writer.Insts.CoreDefaultDefault.default
     let s ←
       lift (Array.to_slice
         (Array.make 32#usize [
@@ -94133,33 +94868,32 @@ def parse.artifact.block_address_loop0_loop0
           97#u8, 116#u8, 105#u8, 111#u8, 110#u8, 32#u8, 98#u8, 108#u8, 111#u8,
           99#u8, 107#u8, 32#u8, 118#u8, 49#u8
           ]))
-    let v ←
-      alloc.vec.Vec.extend_from_slice core.clone.CloneU8 declarations.bytes s
+    let v ← alloc.vec.Vec.extend_from_slice core.clone.CloneU8 content.bytes s
     let s1 ← lift (Array.to_slice a)
     let v1 ← alloc.vec.Vec.extend_from_slice core.clone.CloneU8 v s1
     let i3 := alloc.vec.Vec.len encoder.referenced_addresses
-    let (r, content) ← parse.artifact.wire.Writer.count { bytes := v1 } i3
+    let (r, content1) ← parse.artifact.wire.Writer.count { bytes := v1 } i3
     match r with
     | core.result.Result.Ok _ =>
-      let (e, content1) ←
+      let (e, content2) ←
         parse.artifact.block_address_loop0_loop0_loop0 input i a hasher 0#usize
-          encoder declarations1 content
+          encoder declarations content1
           (Array.make 32#usize [
             108#u8, 101#u8, 97#u8, 112#u8, 32#u8, 107#u8, 101#u8, 114#u8,
             110#u8, 101#u8, 108#u8, 32#u8, 100#u8, 101#u8, 99#u8, 108#u8,
             97#u8, 114#u8, 97#u8, 116#u8, 105#u8, 111#u8, 110#u8, 32#u8, 98#u8,
             108#u8, 111#u8, 99#u8, 107#u8, 32#u8, 118#u8, 49#u8
             ]) i1
-      let (r1, content2) ← parse.artifact.arena.Encoder.write_tables e content1
+      let (r1, content3) ← parse.artifact.arena.Encoder.write_tables e content2
       match r1 with
       | core.result.Result.Ok _ =>
-        let (r2, content3) ←
-          parse.artifact.arena.Encoder.write_terms e content2
+        let (r2, content4) ←
+          parse.artifact.arena.Encoder.write_terms e content3
         match r2 with
         | core.result.Result.Ok _ =>
-          let s2 := alloc.vec.Vec.deref declarations1.bytes
+          let s2 := alloc.vec.Vec.deref declarations.bytes
           let v2 ←
-            alloc.vec.Vec.extend_from_slice core.clone.CloneU8 content3.bytes
+            alloc.vec.Vec.extend_from_slice core.clone.CloneU8 content4.bytes
               s2
           let s3 := alloc.vec.Vec.deref v2
           let a1 ← SectionHasherInst.hash hasher s3
@@ -94210,9 +94944,8 @@ def parse.artifact.block_address_loop0
     | core.result.Result.Ok _ =>
       let s : _root_.Sum (core.result.Result (Array Std.U8 32#usize)
         (error_ast.Error error.Diagnostic)) (Array Std.U8 32#usize) ←
-        parse.artifact.block_address_loop0_loop0 SectionHasherInst block
-          declarations input i a hasher 0#usize encoder declarations1
-          encoder.input
+        parse.artifact.block_address_loop0_loop0 SectionHasherInst block input
+          i a hasher 0#usize encoder declarations1 encoder.input
       match s with
       | Sum.inl r1 => ok r1
       | Sum.inr a1 => ok (core.result.Result.Ok a1)
@@ -94439,14 +95172,14 @@ def parse.artifact.manifest.write
 def parse.artifact.encode_loop0_loop0
   {H : Type _} (SectionHasherInst : parse.artifact.SectionHasher H)
   (module : parse.artifact.Module) (blocks : Slice (alloc.vec.Vec Std.U32))
-  (directory : parse.artifact.wire.Writer) (input : parse.Input) (i : Std.U32)
-  (a : Array Std.U8 32#usize) (provenance : parse.artifact.manifest.Provenance)
+  (input : parse.Input) (i : Std.U32) (a : Array Std.U8 32#usize)
+  (provenance : parse.artifact.manifest.Provenance)
   (imports : parse.artifact.ResolvedImports) (hasher : H)
   (known_addresses : std.collections.hash.map.HashMap Std.U32 ((Array Std.U8
   32#usize) × Std.U32) rustc_hash.FxBuildHasher alloc.alloc.Global)
   (names : alloc.vec.Vec Std.U32) (i1 : Std.Usize)
   (encoder : parse.artifact.arena.Encoder)
-  (directory1 : parse.artifact.wire.Writer)
+  (directory : parse.artifact.wire.Writer)
   (payload : parse.artifact.wire.Writer)
   (addresses : alloc.vec.Vec ((Array Std.U8 32#usize) × Std.U32))
   (i2 : parse.Input) :
@@ -94471,8 +95204,8 @@ def parse.artifact.encode_loop0_loop0
       | core.result.Result.Ok val =>
         do
         let s2 := alloc.vec.Vec.deref block
-        let (r1, encoder1, directory2, payload1) ←
-          parse.artifact.decls.write_block input s2 val encoder directory1
+        let (r1, encoder1, directory1, payload1) ←
+          parse.artifact.decls.write_block input s2 val encoder directory
             payload
         match r1 with
         | core.result.Result.Ok _ =>
@@ -94483,7 +95216,7 @@ def parse.artifact.encode_loop0_loop0
           | core.result.Result.Ok _ =>
             let i4 ← lift (Std.Usize.wrapping_add i1 1#usize)
             ok (Sum.inr (input, i, a, provenance, imports, hasher,
-              known_addresses1, names, i4, encoder1, directory2, payload1,
+              known_addresses1, names, i4, encoder1, directory1, payload1,
               addresses1, i2))
           | core.result.Result.Err e =>
             ok (Sum.inl (core.result.Result.Err e, encoder1))
@@ -94496,29 +95229,30 @@ def parse.artifact.encode_loop0_loop0
                    ok (Sum.inl r1)
     | Sum.inr t =>
       let (i4, i5, a1, p, ri, t1, hm, v, i6, e, w, w1, v1, i7) := t
-      parse.artifact.encode_loop0_loop0 SectionHasherInst module blocks
-        directory i4 i5 a1 p ri t1 hm v i6 e w w1 v1 i7
+      parse.artifact.encode_loop0_loop0 SectionHasherInst module blocks i4 i5
+        a1 p ri t1 hm v i6 e w w1 v1 i7
   else
+    let writer ← parse.artifact.wire.Writer.Insts.CoreDefaultDefault.default
     let s := alloc.vec.Vec.deref imports.modules
     let s1 := alloc.vec.Vec.deref encoder.imported
-    let (r, writer) ←
-      parse.artifact.manifest.write directory module.name a provenance s s1
+    let (r, writer1) ←
+      parse.artifact.manifest.write writer module.name a provenance s s1
     match r with
     | core.result.Result.Ok _ =>
-      let (r1, writer1) ←
-        parse.artifact.arena.Encoder.write_tables encoder writer
+      let (r1, writer2) ←
+        parse.artifact.arena.Encoder.write_tables encoder writer1
       match r1 with
       | core.result.Result.Ok _ =>
-        let s2 := alloc.vec.Vec.deref directory1.bytes
+        let s2 := alloc.vec.Vec.deref directory.bytes
         let v ←
-          alloc.vec.Vec.extend_from_slice core.clone.CloneU8 writer1.bytes s2
-        let (r2, writer2) ←
+          alloc.vec.Vec.extend_from_slice core.clone.CloneU8 writer2.bytes s2
+        let (r2, writer3) ←
           parse.artifact.arena.Encoder.write_terms encoder { bytes := v }
         match r2 with
         | core.result.Result.Ok _ =>
           let s3 := alloc.vec.Vec.deref payload.bytes
           let v1 ←
-            alloc.vec.Vec.extend_from_slice core.clone.CloneU8 writer2.bytes s3
+            alloc.vec.Vec.extend_from_slice core.clone.CloneU8 writer3.bytes s3
           let s4 := alloc.vec.Vec.deref v1
           let hash ← SectionHasherInst.hash hasher s4
           ok (Sum.inr ({ bytes := v1, hash },
@@ -94562,6 +95296,7 @@ def parse.artifact.encode_loop0
   else
     let encoder ← parse.artifact.arena.Encoder.new input references i
     let directory ← parse.artifact.wire.Writer.Insts.CoreDefaultDefault.default
+    let payload ← parse.artifact.wire.Writer.Insts.CoreDefaultDefault.default
     let i3 := Slice.len blocks
     let (r, directory1) ← parse.artifact.wire.Writer.count directory i3
     match r with
@@ -94571,10 +95306,10 @@ def parse.artifact.encode_loop0
         Std.U32))) (error_ast.Error error.Diagnostic)) (parse.artifact.Section
         × parse.artifact.arena.Rows × (alloc.vec.Vec ((Array Std.U8 32#usize) ×
         Std.U32))) ←
-        parse.artifact.encode_loop0_loop0 SectionHasherInst module blocks
-          directory input i a provenance imports hasher known_addresses names
-          0#usize encoder directory1 directory (alloc.vec.Vec.new ((Array
-          Std.U8 32#usize) × Std.U32)) encoder.input
+        parse.artifact.encode_loop0_loop0 SectionHasherInst module blocks input
+          i a provenance imports hasher known_addresses names 0#usize encoder
+          directory1 payload (alloc.vec.Vec.new ((Array Std.U8 32#usize) ×
+          Std.U32)) encoder.input
       match s with
       | Sum.inl r1 => ok r1
       | Sum.inr t => ok (core.result.Result.Ok t)
@@ -98055,6 +98790,7 @@ def env.Environment.Insts.CoreDefaultDefault.default
     core.option.Option.Insts.CoreDefaultDefault.default (alloc.sync.Arc
       env.CheckingCache)
   let ml ← env.MapLedger.Insts.CoreDefaultDefault.default
+  let ml1 ← env.MapLedger.Insts.CoreDefaultDefault.default
   let o1 ←
     core.option.Option.Insts.CoreDefaultDefault.default (alloc.vec.Vec Std.U32)
   ok
@@ -98067,7 +98803,7 @@ def env.Environment.Insts.CoreDefaultDefault.default
       name_intern := m,
       checking_cache := o,
       decls_ledger := ml,
-      names_ledger := ml,
+      names_ledger := ml1,
       last_label := (core.default.DefaultU64.default),
       written := o1
     }
@@ -98619,12 +99355,13 @@ def env.Environment.new : Result env.Environment := do
   let (m1, name_map_mut_back) ←
     env.Environment.name_map_mut
       { e with names := a1, name_keys := a2, name_intern := m }
+  let a3 ← alloc.sync.ArcStr.Insts.CoreConvertFromShared0Str.from (toStr "")
   let m2 ←
     storage.Map.insert (alloc.sync.Arc.Insts.CoreHashHash alloc.alloc.Global
       Str.Insts.CoreHashHash) (alloc.sync.Arc.Insts.CoreCmpEq
       alloc.alloc.Global Str.Insts.CoreCmpEq)
       alloc.sync.ArcStr.Insts.Leap_kernelStorageStableHash (core.clone.CloneArc
-      Str) m1 a 0#u32
+      Str) m1 a3 0#u32
   ok (name_map_mut_back m2)
 
 /-- [leap_kernel::storage::{leap_kernel::storage::Base<T>}::reserve]:
@@ -99520,15 +100257,16 @@ def flat.writer.Writer.finish_loop0_loop1
     let i1 ← lift (Std.Usize.wrapping_add i 1#usize)
     let i2 ← lift (UScalar.cast .U64 i1)
     let i3 ← Array.index_usize flat.WIDTHS i
-    let i4 ← len / i3
+    let i4 ← Array.index_usize flat.WIDTHS i
+    let i5 ← len / i4
     let iter2 ←
       Array.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
-        (Array.make 4#usize [ i2, i3, i4, offset ])
+        (Array.make 4#usize [ i2, i3, i5, offset ])
     let header1 ← flat.writer.Writer.finish_loop0_loop1_loop0 iter2 header
-    let i5 ← lift (Std.U64.wrapping_add offset len)
-    let i6 ← lift (Std.U64.wrapping_add i5 7#u64)
-    let i7 ← lift (~~~ 7#u64)
-    let offset1 ← lift (i6 &&& i7)
+    let i6 ← lift (Std.U64.wrapping_add offset len)
+    let i7 ← lift (Std.U64.wrapping_add i6 7#u64)
+    let i8 ← lift (~~~ 7#u64)
+    let offset1 ← lift (i7 &&& i8)
     flat.writer.Writer.finish_loop0_loop1 iter1 header1 offset1
 partial_fixpoint
 
@@ -99582,6 +100320,7 @@ def flat.writer.Writer.finish_loop0
           Array.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
             (Array.make 6#usize [ i3, i4, i5, i6, i7, val ])
         let header4 ← flat.writer.Writer.finish_loop0_loop0 iter header3
+        let offset ← flat.HEADER
         let ii ←
           Array.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
             self.lens
@@ -99589,7 +100328,8 @@ def flat.writer.Writer.finish_loop0
           core.iter.traits.iterator.Iterator.enumerate.trait_default
             (core.array.iter.IntoIter.Insts.CoreIterTraitsIteratorIterator
             Std.U64 17#usize) ii
-        let header5 ← flat.writer.Writer.finish_loop0_loop1 iter1 header4 i1
+        let header5 ←
+          flat.writer.Writer.finish_loop0_loop1 iter1 header4 offset
         let (r1, t1) ←
           coreioseekSeekInst.seek t (core.io.seek.SeekFrom.Start 0#u64)
         match r1 with
@@ -100781,13 +101521,16 @@ def hint_index.build_loop0_loop0
     if next < i
     then
       do
-      let (i1, i2, i3) ←
+      let (i1, _, _) ←
         alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (Std.U32 ×
           Std.U64 × Std.U32)) entries next
       if i1 = k1
       then
-        let i4 ← lift (UScalar.cast .U32 i2)
-        let s2 ← lift (Array.to_slice (Array.make 2#usize [ i4, i3 ]))
+        let (_, hash, id) ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (Std.U32 ×
+            Std.U64 × Std.U32)) entries next
+        let i2 ← lift (UScalar.cast .U32 hash)
+        let s2 ← lift (Array.to_slice (Array.make 2#usize [ i2, id ]))
         let records1 ←
           alloc.vec.Vec.extend_from_slice core.clone.CloneU32 records s2
         let next1 ← lift (Std.Usize.wrapping_add next 1#usize)
@@ -101353,8 +102096,9 @@ def json.decode_loop
           | Sum.inr p => ok (Sum.inl p)
         | _ =>
           do
-          let c ← Char.Insts.CoreConvertFromU8.from i3
-          ok (Sum.inl («at», c))
+          let c ← Slice.index_usize bytes i2
+          let c1 ← Char.Insts.CoreConvertFromU8.from c
+          ok (Sum.inl («at», c1))
       match s1 with
       | Sum.inl p =>
         let (at1, c) := p
@@ -103493,7 +104237,8 @@ def json.Document.reject_duplicate_keys_loop0_loop0
               Str.Insts.AllocBorrowToOwnedString val val1
           if b1
           then
-            match r with
+            let r2 ← json.decode text a
+            match r2 with
             | core.result.Result.Ok val2 =>
               let a1 ←
                 core.fmt.rt.Argument.new_display
@@ -104364,17 +105109,23 @@ def ingest.expression
                             (toStr "invalid Nat literal")
                         ok (core.result.Result.Err e)
                       else
-                        let b1 ← core.str.Str.bytes s
+                        let s1 ←
+                          alloc.borrow.Cow.Insts.CoreOpsDerefDeref.deref
+                            Str.Insts.AllocBorrowToOwnedString val
+                        let b1 ← core.str.Str.bytes s1
                         let (b2, _) ←
                           core.str.iter.Bytes.Insts.CoreIterTraitsIteratorIteratorU8.all
                             ingest.expression.closure_3.Insts.CoreOpsFunctionFnMutTupleU8Bool
                             b1 ()
                         if b2
                         then
+                          let s2 ←
+                            alloc.borrow.Cow.Insts.CoreOpsDerefDeref.deref
+                              Str.Insts.AllocBorrowToOwnedString val
                           let r1 ←
                             core.str.Str.parse
                               num_bigint.biguint.BigUint.Insts.CoreStrTraitsFromStrParseBigIntError
-                              s
+                              s2
                           let r2 ←
                             core.result.Result.map_err
                               ingest.expression.closure_4.Insts.CoreOpsFunctionFnOnceTupleParseBigIntErrorShared0Str
@@ -104587,12 +105338,19 @@ def ingest.decode
       ingest.decode.closure.Insts.CoreOpsFunctionFnTupleShared3StrOptionValue.call
         v (toStr "ie")
     let o4 ← core.option.Option.or o2 o3
-    let b := core.option.Option.is_some o
+    let o5 ←
+      ingest.decode.closure.Insts.CoreOpsFunctionFnTupleShared3StrOptionValue.call
+        v (toStr "in")
+    let b := core.option.Option.is_some o5
     let kind ←
       if b
       then ok 0#i32
       else
-        let b1 := core.option.Option.is_some o1
+        do
+        let o6 ←
+          ingest.decode.closure.Insts.CoreOpsFunctionFnTupleShared3StrOptionValue.call
+            v (toStr "il")
+        let b1 := core.option.Option.is_some o6
         if b1
         then ok 1#i32
         else ok 2#i32
@@ -104613,18 +105371,18 @@ def ingest.decode
         | core.result.Result.Ok val =>
           match kind with
           | 0#iscalar =>
-            let o5 ←
+            let o6 ←
               ingest.decode.closure.Insts.CoreOpsFunctionFnTupleShared3StrOptionValue.call
                 v (toStr "str")
             let s : _root_.Sum (_ × ingest.NamePart) ((core.result.Result
               ingest.Record (error_ast.Error error.Diagnostic)) × _) ←
-              match o5 with
+              match o6 with
               | none =>
                 do
-                let o6 ←
+                let o7 ←
                   ingest.decode.closure.Insts.CoreOpsFunctionFnTupleShared3StrOptionValue.call
                     v (toStr "num")
-                match o6 with
+                match o7 with
                 | none =>
                   let e ←
                     core.convert.IntoFrom.into
@@ -104702,28 +105460,28 @@ def ingest.decode
               | core.result.Result.Err e => ok (core.result.Result.Err e, doc1)
             | Sum.inr p => ok p
           | 1#iscalar =>
-            let o5 ←
+            let o6 ←
               ingest.decode.closure.Insts.CoreOpsFunctionFnTupleShared3StrOptionValue.call
                 v (toStr "succ")
             let s : _root_.Sum ingest.LevelRecord ((core.result.Result
               ingest.Record (error_ast.Error error.Diagnostic)) × _) ←
-              match o5 with
+              match o6 with
               | none =>
                 do
-                let o6 ←
+                let o7 ←
                   ingest.decode.closure.Insts.CoreOpsFunctionFnTupleShared3StrOptionValue.call
                     v (toStr "param")
-                match o6 with
+                match o7 with
                 | none =>
-                  let o7 ←
+                  let o8 ←
                     ingest.decode.closure.Insts.CoreOpsFunctionFnTupleShared3StrOptionValue.call
                       v (toStr "max")
-                  match o7 with
+                  match o8 with
                   | none =>
-                    let o8 ←
+                    let o9 ←
                       ingest.decode.closure.Insts.CoreOpsFunctionFnTupleShared3StrOptionValue.call
                         v (toStr "imax")
-                    match o8 with
+                    match o9 with
                     | none =>
                       let e ←
                         core.convert.IntoFrom.into
@@ -105298,7 +106056,8 @@ def json.Item.Insts.CoreMarkerCopy : core.marker.Copy json.Item := {
 def json.Document.Insts.CoreDefaultDefault.default : Result json.Document := do
   let v ← alloc.vec.Vec.Insts.CoreDefaultDefault.default json.Item
   let v1 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default Std.U32
-  ok { items := v, links := v1, stack := v1 }
+  let v2 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default Std.U32
+  ok { items := v, links := v1, stack := v2 }
 
 /-- Trait implementation: [leap_kernel::json::{impl core::default::Default for leap_kernel::json::Document}]
     Source: 'src/json.rs', lines 27:9-27:16 -/
@@ -106697,11 +107456,14 @@ def parse.Input.pooled_verdicts_loop0
       if b
       then
         do
-        let hm ← nbe.Store.recorded_verdicts s
+        let s1 ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice nbe.Store)
+            i.stores i1
+        let hm ← nbe.Store.recorded_verdicts s1
         let iter ←
           SharedAHashMap.Insts.CoreIterTraitsCollectIntoIteratorPairSharedAKSharedAVIter.into_iter
             hm
-        parse.Input.pooled_verdicts_loop0_loop0 iter i known verdicts i1 s hm
+        parse.Input.pooled_verdicts_loop0_loop0 iter i known verdicts i1 s1 hm
       else ok verdicts
     let i3 ← lift (Std.Usize.wrapping_add i1 1#usize)
     parse.Input.pooled_verdicts_loop0 i known verdicts1 i3
@@ -107265,6 +108027,8 @@ def parse.views.ModuleViews.Insts.CoreDefaultDefault.default
   let m2 ←
     storage.Map.Insts.CoreDefaultDefault.default Std.U32 (alloc.sync.Arc Str)
   let m3 ←
+    storage.Map.Insts.CoreDefaultDefault.default (alloc.sync.Arc Str) Std.U32
+  let m4 ←
     storage.Map.Insts.CoreDefaultDefault.default Std.U32 (alloc.sync.Arc
       parse.artifact.Installed)
   let b3 ←
@@ -107272,11 +108036,14 @@ def parse.views.ModuleViews.Insts.CoreDefaultDefault.default
   let v ← alloc.vec.Vec.Insts.CoreDefaultDefault.default Std.U32
   let v1 ←
     alloc.vec.Vec.Insts.CoreDefaultDefault.default (alloc.vec.Vec Std.U32)
-  let m4 ←
+  let m5 ←
     storage.Map.Insts.CoreDefaultDefault.default Std.U32 (alloc.vec.Vec
       Std.U32)
+  let m6 ← storage.Map.Insts.CoreDefaultDefault.default Std.U32 Std.U32
   let b4 ← storage.Base.Insts.CoreDefaultDefault.default Std.U32
   let o ← core.option.Option.Insts.CoreDefaultDefault.default Std.U32
+  let m7 ← storage.Map.Insts.CoreDefaultDefault.default Std.U32 Std.U32
+  let m8 ← storage.Map.Insts.CoreDefaultDefault.default Std.U32 Std.U32
   let v2 ←
     alloc.vec.Vec.Insts.CoreDefaultDefault.default (alloc.sync.Arc env.Decl)
   let b5 ← core.default.DefaultBool.default
@@ -107290,18 +108057,18 @@ def parse.views.ModuleViews.Insts.CoreDefaultDefault.default
       base := (core.default.DefaultUsize.default),
       owners := om,
       native_modules := m2,
-      native_indices := m1,
-      artifacts := m3,
+      native_indices := m3,
+      artifacts := m4,
       identities := b3,
       next_row := (core.default.DefaultU32.default),
       direct_imports := v,
       installed_blocks := v1,
-      copies := m4,
-      copy_of := m,
+      copies := m5,
+      copy_of := m6,
       repeated := b4,
       current := o,
-      «local» := m,
-      minted := m,
+      «local» := m7,
+      minted := m8,
       partial_definitions := v2,
       generation := (core.default.DefaultU64.default),
       read_copy_component := b5
@@ -107689,7 +108456,8 @@ def parse.views.Input.check_quotient_bucket_loop
               "quotient primitive names no single Quot")
           match r with
           | core.result.Result.Ok val =>
-            let o2 ← storage.packed.OwnerMap.owner self.views.owners i2
+            let i3 ← Slice.index_usize candidates i
+            let o2 ← storage.packed.OwnerMap.owner self.views.owners i3
             let o3 ← storage.packed.OwnerMap.owner self.views.owners val
             let b1 ←
               core.cmp.PartialEq.ne.trait_default
@@ -108394,7 +109162,12 @@ def parse.Input.new
       (Array.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter (ingest.Index ×
       Std.U32) 1#usize)
       (Array.make 1#usize [ (ingest.Index.Small 0#u64, 0#u32) ])
-  let im1 ← parse.IndexMap.Insts.CoreDefaultDefault.default
+  let im1 ←
+    parse.IndexMap.Insts.CoreIterTraitsCollectFromIteratorPairIndexU32.from_iter
+      (Array.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter (ingest.Index ×
+      Std.U32) 1#usize)
+      (Array.make 1#usize [ (ingest.Index.Small 0#u64, 0#u32) ])
+  let im2 ← parse.IndexMap.Insts.CoreDefaultDefault.default
   let dg ← parse.DepGraph.Insts.CoreDefaultDefault.default
   let s ← nbe.Store.Insts.CoreDefaultDefault.default
   let hm ←
@@ -108424,8 +109197,8 @@ def parse.Input.new
       t,
       env := e,
       names := im,
-      levels := im,
-      exprs := im1,
+      levels := im1,
+      exprs := im2,
       count := 0#usize,
       threads,
       jobs := (alloc.vec.Vec.new parse.Job),
@@ -108765,6 +109538,8 @@ def term.Terms.clear_hints (self : term.Terms) : Result term.Terms := do
 def parse.Input.release_ingest_tables
   (self : parse.Input) : Result parse.Input := do
   let im ← parse.IndexMap.Insts.CoreDefaultDefault.default
+  let im1 ← parse.IndexMap.Insts.CoreDefaultDefault.default
+  let im2 ← parse.IndexMap.Insts.CoreDefaultDefault.default
   let nm ← node_memo.NodeMemo.Insts.CoreDefaultDefault.default Bool
   let hm ←
     std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default
@@ -108783,8 +109558,8 @@ def parse.Input.release_ingest_tables
         t,
         env := e,
         names := im,
-        levels := im,
-        exprs := im,
+        levels := im1,
+        exprs := im2,
         dependencies := nm,
         level_param_ids := hm,
         level_masks := nm1,
@@ -108938,15 +109713,18 @@ def parse.Input.read_inner
             std.io.stdio._eprint a13
             let s1 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref self2.t
             let p ← verified_arena.Arena.allocation_counts s1.nodes
-            let p1 ← verified_arena.Arena.allocation_counts s1.meta
+            let s2 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref self2.t
+            let p1 ← verified_arena.Arena.allocation_counts s2.meta
+            let s3 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref self2.t
             let t1 ←
               verified_interner.Interner.allocation_counts
                 U32.Insts.CoreHashHash core.cmp.EqU32
-                U32.Insts.Leap_kernelStorageStableHash s1.hints.heads
+                U32.Insts.Leap_kernelStorageStableHash s3.hints.heads
+            let s4 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref self2.t
             let t2 ←
               verified_interner.Interner.allocation_counts
                 U32.Insts.CoreHashHash core.cmp.EqU32
-                U32.Insts.Leap_kernelStorageStableHash s1.hints.previous
+                U32.Insts.Leap_kernelStorageStableHash s4.hints.previous
             let a14 ←
               core.fmt.rt.Argument.new_debug (Pair.Insts.CoreFmtDebug
                 core.fmt.DebugUsize core.fmt.DebugUsize) p
@@ -109828,9 +110606,12 @@ def parse.Input.fast_line
           | none => ok (none, self)
         | none => ok (none, self)
       else
+        let o2 ←
+          core.slice.Slice.get (core.slice.index.SliceIndexUsizeSlice Std.U8)
+            rest 3#usize
         let b1 ←
           core.option.Option.Insts.CoreCmpPartialEqOption.eq
-            (core.cmp.PartialEqShared core.cmp.PartialEqU8) o1 (some 110#u8)
+            (core.cmp.PartialEqShared core.cmp.PartialEqU8) o2 (some 110#u8)
         if b1
         then
           let s ←
@@ -109838,11 +110619,11 @@ def parse.Input.fast_line
               (Array.make 6#usize [
                 123#u8, 34#u8, 105#u8, 110#u8, 34#u8, 58#u8
                 ]))
-          let (o2, c1) ← ingest.Exact.literal c s
-          match o2 with
+          let (o3, c1) ← ingest.Exact.literal c s
+          match o3 with
           | some _ =>
-            let (o3, c2) ← ingest.Exact.natural c1
-            match o3 with
+            let (o4, c2) ← ingest.Exact.natural c1
+            match o4 with
             | some val1 =>
               let s1 ←
                 lift (Array.to_slice
@@ -109850,45 +110631,45 @@ def parse.Input.fast_line
                     44#u8, 34#u8, 115#u8, 116#u8, 114#u8, 34#u8, 58#u8, 123#u8,
                     34#u8, 112#u8, 114#u8, 101#u8, 34#u8, 58#u8
                     ]))
-              let (o4, c3) ← ingest.Exact.literal c2 s1
-              let b2 := core.option.Option.is_some o4
+              let (o5, c3) ← ingest.Exact.literal c2 s1
+              let b2 := core.option.Option.is_some o5
               if b2
               then
-                let (o5, c4) ← ingest.Exact.natural c3
-                match o5 with
+                let (o6, c4) ← ingest.Exact.natural c3
+                match o6 with
                 | some val2 =>
-                  let o6 ← parse.IndexMap.next self.names val2
-                  match o6 with
+                  let o7 ← parse.IndexMap.next self.names val2
+                  match o7 with
                   | some val3 =>
                     let s2 ←
                       lift (Array.to_slice
                         (Array.make 7#usize [
                           44#u8, 34#u8, 115#u8, 116#u8, 114#u8, 34#u8, 58#u8
                           ]))
-                    let (o7, c5) ← ingest.Exact.literal c4 s2
-                    match o7 with
+                    let (o8, c5) ← ingest.Exact.literal c4 s2
+                    match o8 with
                     | some _ =>
-                      let (o8, c6) ← ingest.Exact.plain_string c5
-                      match o8 with
+                      let (o9, c6) ← ingest.Exact.plain_string c5
+                      match o9 with
                       | some val4 =>
                         let s3 ←
                           lift (Array.to_slice
                             (Array.make 2#usize [ 125#u8, 125#u8 ]))
-                        let (o9, c7) ← ingest.Exact.literal c6 s3
-                        match o9 with
+                        let (o10, c7) ← ingest.Exact.literal c6 s3
+                        match o10 with
                         | some _ =>
-                          let o10 ← ingest.Exact.line_end c7
-                          match o10 with
+                          let o11 ← ingest.Exact.line_end c7
+                          match o11 with
                           | some _ =>
-                            let o11 ← parse.IndexMap.fresh self.names val1
-                            match o11 with
+                            let o12 ← parse.IndexMap.fresh self.names val1
+                            match o12 with
                             | some _ =>
                               let self1 ←
                                 parse.views.Input.read_name_part self val4
                               let (n, e) ←
                                 env.Environment.str_name self1.env val3 val4
                               let v ← alloc.vec.Vec.push self1.names.dense n
-                              ok (o10,
+                              ok (o11,
                                 {
                                   self1
                                     with
@@ -109909,37 +110690,37 @@ def parse.Input.fast_line
                       44#u8, 34#u8, 110#u8, 117#u8, 109#u8, 34#u8, 58#u8,
                       123#u8, 34#u8, 105#u8, 34#u8, 58#u8
                       ]))
-                let (o5, c4) ← ingest.Exact.literal c3 s2
-                match o5 with
+                let (o6, c4) ← ingest.Exact.literal c3 s2
+                match o6 with
                 | some _ =>
-                  let (o6, c5) ← ingest.Exact.natural c4
-                  match o6 with
+                  let (o7, c5) ← ingest.Exact.natural c4
+                  match o7 with
                   | some val2 =>
                     let s3 ←
                       lift (Array.to_slice
                         (Array.make 7#usize [
                           44#u8, 34#u8, 112#u8, 114#u8, 101#u8, 34#u8, 58#u8
                           ]))
-                    let (o7, c6) ← ingest.Exact.literal c5 s3
-                    match o7 with
+                    let (o8, c6) ← ingest.Exact.literal c5 s3
+                    match o8 with
                     | some _ =>
-                      let (o8, c7) ← ingest.Exact.natural c6
-                      match o8 with
+                      let (o9, c7) ← ingest.Exact.natural c6
+                      match o9 with
                       | some val3 =>
-                        let o9 ← parse.IndexMap.next self.names val3
-                        match o9 with
+                        let o10 ← parse.IndexMap.next self.names val3
+                        match o10 with
                         | some val4 =>
                           let s4 ←
                             lift (Array.to_slice
                               (Array.make 2#usize [ 125#u8, 125#u8 ]))
-                          let (o10, c8) ← ingest.Exact.literal c7 s4
-                          match o10 with
+                          let (o11, c8) ← ingest.Exact.literal c7 s4
+                          match o11 with
                           | some _ =>
-                            let o11 ← ingest.Exact.line_end c8
-                            match o11 with
+                            let o12 ← ingest.Exact.line_end c8
+                            match o12 with
                             | some _ =>
-                              let o12 ← parse.IndexMap.fresh self.names val1
-                              match o12 with
+                              let o13 ← parse.IndexMap.fresh self.names val1
+                              match o13 with
                               | some _ =>
                                 let bu ←
                                   num_bigint.biguint.BigUint.Insts.CoreConvertFromU64.from
@@ -109947,7 +110728,7 @@ def parse.Input.fast_line
                                 let (n, e) ←
                                   env.Environment.num_name self.env val4 bu
                                 let v ← alloc.vec.Vec.push self.names.dense n
-                                ok (o11,
+                                ok (o12,
                                   {
                                     self
                                       with
@@ -110453,15 +111234,16 @@ def parse.Input.clique_member
       let a ← env.Environment.impl.names self.env
       let i1 ← lift (UScalar.cast .Usize d.name)
       let a1 ← verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index a i1
+      let a2 ← env.Environment.impl.names self.env
       let i2 ← lift (UScalar.cast .Usize next)
-      let a2 ← verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index a i2
-      let a3 ←
-        core.fmt.rt.Argument.new_display (alloc.sync.Arc.Insts.CoreFmtDisplay
-          alloc.alloc.Global Str.Insts.CoreFmtDisplay) a1
+      let a3 ← verified_arena.Arena.Insts.CoreOpsIndexIndexUsizeT.index a2 i2
       let a4 ←
         core.fmt.rt.Argument.new_display (alloc.sync.Arc.Insts.CoreFmtDisplay
-          alloc.alloc.Global Str.Insts.CoreFmtDisplay) a2
+          alloc.alloc.Global Str.Insts.CoreFmtDisplay) a1
       let a5 ←
+        core.fmt.rt.Argument.new_display (alloc.sync.Arc.Insts.CoreFmtDisplay
+          alloc.alloc.Global Str.Insts.CoreFmtDisplay) a3
+      let a6 ←
         core.fmt.Arguments.new
           (Array.make 59#usize [
             26#u8, 109#u8, 117#u8, 116#u8, 117#u8, 97#u8, 108#u8, 32#u8,
@@ -110472,8 +111254,8 @@ def parse.Input.clique_member
             101#u8, 114#u8, 58#u8, 32#u8, 101#u8, 120#u8, 112#u8, 101#u8,
             99#u8, 116#u8, 101#u8, 100#u8, 32#u8, 39#u8, 192#u8, 1#u8, 39#u8,
             0#u8
-            ]) (Array.make 2#usize [ a3, a4 ])
-      let s ← alloc.fmt.format a5
+            ]) (Array.make 2#usize [ a4, a5 ])
+      let s ← alloc.fmt.format a6
       let s1 ← core.hint.must_use s
       let e ←
         core.convert.IntoFrom.into
@@ -110639,9 +111421,13 @@ def parse.Input.constant
                 ok (Sum.inl (parse.Constant.Definition, env.Kind.Definition val
                   env.Hints.Abbrev))
               else
+                let o1 ←
+                  core.option.Option.as_deref
+                    (alloc.borrow.Cow.Insts.CoreOpsDerefDeref
+                    Str.Insts.AllocBorrowToOwnedString) hint
                 let b1 ←
                   core.option.Option.Insts.CoreCmpPartialEqOption.eq
-                    (core.cmp.PartialEqShared Str.Insts.CoreCmpPartialEqStr) o
+                    (core.cmp.PartialEqShared Str.Insts.CoreCmpPartialEqStr) o1
                     (some (toStr "opaque"))
                 let s2 : _root_.Sum env.Hints ((core.result.Result Unit
                   (error_ast.Error error.Diagnostic)) × _) ←
@@ -110825,12 +111611,15 @@ def parse.Input.constant
             match s4 with
             | Sum.inl p1 =>
               let (self1, d) := p1
-              if b1
+              let b3 ←
+                parse.Constant.Insts.CoreCmpPartialEqConstant.eq c2
+                  parse.Constant.Axiom
+              if b3
               then
-                let b3 ←
+                let b4 ←
                   parse.Constant.Insts.CoreCmpPartialEqConstant.eq c2
                     parse.Constant.Theorem
-                parse.Input.declaration self1 d none b3
+                parse.Input.declaration self1 d none b4
               else
                 let r1 ← json.Value.field v (toStr "value")
                 match r1 with
@@ -110838,10 +111627,10 @@ def parse.Input.constant
                   let r2 ← parse.Input.expr self1 v1
                   match r2 with
                   | core.result.Result.Ok val1 =>
-                    let b3 ←
+                    let b4 ←
                       parse.Constant.Insts.CoreCmpPartialEqConstant.eq c2
                         parse.Constant.Theorem
-                    parse.Input.declaration self1 d (some val1) b3
+                    parse.Input.declaration self1 d (some val1) b4
                   | core.result.Result.Err e =>
                     ok (core.result.Result.Err e, self1)
                 | core.result.Result.Err e =>
@@ -112076,6 +112865,8 @@ def scope_backend.Storage.fork
   let th ← scope_backend.TermHints.fork self.hints
   let c ← verified_cache.Cache.fork self.free_names
   let c1 ← verified_cache.Cache.Insts.CoreDefaultDefault.default
+  let c2 ← verified_cache.Cache.Insts.CoreDefaultDefault.default
+  let c3 ← verified_cache.Cache.Insts.CoreDefaultDefault.default
   let i ← verified_arena.Arena.len self.nodes
   ok
     {
@@ -112084,8 +112875,8 @@ def scope_backend.Storage.fork
       hints := th,
       free_names := c,
       subst_cache := c1,
-      abstract_cache := c1,
-      block_cache := c1,
+      abstract_cache := c2,
+      block_cache := c3,
       values := (alloc.vec.Vec.new Std.U32),
       base_len := i
     }
@@ -112201,9 +112992,10 @@ def snapshot.decode.decode_node
     if i3 = 0#u32
     then
       do
-      let i4 ← Slice.index_usize r 1#usize
-      let i5 ← Slice.index_usize r 2#usize
-      ok (i1, i4, i5, 0#u32)
+      let i4 ← Slice.index_usize r 0#usize
+      let i5 ← Slice.index_usize r 1#usize
+      let i6 ← Slice.index_usize r 2#usize
+      ok (i4, i5, i6, 0#u32)
     else
       do
       let left_val ← Slice.index_usize r 2#usize
@@ -112212,12 +113004,14 @@ def snapshot.decode.decode_node
         let i4 ← Slice.index_usize r 1#usize
         let i5 ← lift (UScalar.cast .Usize i4)
         let e ← snapshot.decode.record image flat.NODES_ESC 3#usize i5
-        let i6 ← lift (~~~ i2)
-        let i7 ← lift (i1 &&& i6)
-        let i8 ← Slice.index_usize e 0#usize
-        let i9 ← Slice.index_usize e 1#usize
-        let i10 ← Slice.index_usize e 2#usize
-        ok (i7, i8, i9, i10)
+        let i6 ← Slice.index_usize r 0#usize
+        let i7 ← snapshot.decode.NODE_ESC_BIT
+        let i8 ← lift (~~~ i7)
+        let i9 ← lift (i6 &&& i8)
+        let i10 ← Slice.index_usize e 0#usize
+        let i11 ← Slice.index_usize e 1#usize
+        let i12 ← Slice.index_usize e 2#usize
+        ok (i9, i10, i11, i12)
       else
         let _ ←
           core.fmt.Arguments.from_str (toStr
@@ -112319,25 +113113,28 @@ def snapshot.decode.decode_meta
     let i8 ← lift (w &&& i7)
     scope_backend.Meta.new loose mask 0#u32 (i8 != 0#u32)
   else
-    let i3 ← lift (~~~ i1)
-    let i4 ← lift (w &&& i3)
-    let idx ← lift (UScalar.cast .Usize i4)
+    let i3 ← snapshot.decode.META_ESC_BIT
+    let i4 ← lift (~~~ i3)
+    let i5 ← lift (w &&& i4)
+    let idx ← lift (UScalar.cast .Usize i5)
     let o ← lift (Usize.checked_mul idx 3#usize)
     let start ←
       core.option.Option.expect o (toStr "meta escape offset overflow")
     let s1 ← flat.Image.u64s image flat.META_ESC
-    let i5 ← lift (Std.Usize.wrapping_add start 3#usize)
+    let i6 ← lift (Std.Usize.wrapping_add start 3#usize)
     let m ←
       core.slice.index.Slice.index (core.slice.index.SliceIndexRangeUsizeSlice
-        Std.U64) s1 { start, «end» := i5 }
-    let i6 ← Slice.index_usize m 2#usize
-    let i7 ← lift (Std.UScalar.wrapping_shr_IScalar i6 33#i32)
-    massert (i7 = 0#u64)
-    let i8 ← Slice.index_usize m 0#usize
-    let i9 ← Slice.index_usize m 1#usize
-    let i10 ← lift (UScalar.cast .U32 i6)
-    let i11 ← lift (Std.UScalar.wrapping_shr_IScalar i6 32#i32)
-    scope_backend.Meta.new i8 i9 i10 (i11 != 0#u64)
+        Std.U64) s1 { start, «end» := i6 }
+    let i7 ← Slice.index_usize m 2#usize
+    let i8 ← lift (Std.UScalar.wrapping_shr_IScalar i7 33#i32)
+    massert (i8 = 0#u64)
+    let i9 ← Slice.index_usize m 0#usize
+    let i10 ← Slice.index_usize m 1#usize
+    let i11 ← Slice.index_usize m 2#usize
+    let i12 ← lift (UScalar.cast .U32 i11)
+    let i13 ← Slice.index_usize m 2#usize
+    let i14 ← lift (Std.UScalar.wrapping_shr_IScalar i13 32#i32)
+    scope_backend.Meta.new i9 i10 i12 (i14 != 0#u64)
 
 /-- [leap_kernel::snapshot::decode::{impl leap_kernel::storage::Decoder<leap_kernel::scope_backend::Meta> for leap_kernel::snapshot::decode::Metas}::decode]:
     Source: 'src/snapshot/decode.rs', lines 11:12-13:13; this code is generated from a macro invocation at: 'src/snapshot/decode.rs', lines 20:0-30:1 -/
@@ -112745,81 +113542,83 @@ def snapshot.decode.decode_decl_entry
   let i2 ← Slice.index_usize r 7#usize
   let p ← snapshot.decode.words image i1 i2
   let i3 ← Slice.index_usize r 4#usize
+  let i4 ← Slice.index_usize r 4#usize
   let kind ←
-    match i3 with
+    match i4 with
     | 0#uscalar => ok env.Kind.Axiom
     | 1#uscalar =>
       do
-      let i4 ← Slice.index_usize p 0#usize
-      let i5 ← Slice.index_usize p 1#usize
-      match i5 with
-      | 0#uscalar => ok (env.Kind.Definition i4 env.Hints.Opaque)
-      | 1#uscalar => ok (env.Kind.Definition i4 env.Hints.Abbrev)
+      let i5 ← Slice.index_usize p 0#usize
+      let i6 ← Slice.index_usize p 1#usize
+      match i6 with
+      | 0#uscalar => ok (env.Kind.Definition i5 env.Hints.Opaque)
+      | 1#uscalar => ok (env.Kind.Definition i5 env.Hints.Abbrev)
       | 2#uscalar =>
-        let i6 ← Slice.index_usize p 2#usize
-        ok (env.Kind.Definition i4 (env.Hints.Regular i6))
+        let i7 ← Slice.index_usize p 2#usize
+        ok (env.Kind.Definition i5 (env.Hints.Regular i7))
       | _ => fail panic
     | 2#uscalar => ok env.Kind.Opaque
     | 3#uscalar =>
       do
-      let i4 ← Slice.index_usize p 0#usize
-      let i5 ← lift (UScalar.cast .Usize i4)
+      let i5 ← Slice.index_usize p 0#usize
+      let i6 ← lift (UScalar.cast .Usize i5)
+      let i7 ← Slice.index_usize p 1#usize
+      let i8 ← lift (UScalar.cast .Usize i7)
+      let i9 ← Slice.index_usize p 2#usize
+      let i10 ← Slice.index_usize p 7#usize
+      let i11 ← Slice.index_usize p 8#usize
+      let i12 ← lift (UScalar.cast .Usize i11)
+      let i13 ← Slice.index_usize p 3#usize
+      let i14 ← Slice.index_usize p 4#usize
+      let s ← snapshot.decode.words image i13 i14
+      let v ← alloc.slice.Slice.to_vec core.clone.CloneU32 s
+      let i15 ← Slice.index_usize p 5#usize
+      let i16 ← Slice.index_usize p 6#usize
+      let s1 ← snapshot.decode.words image i15 i16
+      let v1 ← alloc.slice.Slice.to_vec core.clone.CloneU32 s1
+      let i17 ← Slice.index_usize p 9#usize
+      let i18 ← Slice.index_usize p 10#usize
+      ok (env.Kind.Inductive i6 i8 v (i9 != 0#u32) (i10 != 0#u32) i12 v1 i17
+        i18)
+    | 4#uscalar =>
+      do
+      let i5 ← Slice.index_usize p 0#usize
       let i6 ← Slice.index_usize p 1#usize
       let i7 ← lift (UScalar.cast .Usize i6)
       let i8 ← Slice.index_usize p 2#usize
-      let i9 ← Slice.index_usize p 7#usize
-      let i10 ← Slice.index_usize p 8#usize
-      let i11 ← lift (UScalar.cast .Usize i10)
-      let i12 ← Slice.index_usize p 3#usize
-      let i13 ← Slice.index_usize p 4#usize
-      let s ← snapshot.decode.words image i12 i13
-      let v ← alloc.slice.Slice.to_vec core.clone.CloneU32 s
-      let i14 ← Slice.index_usize p 5#usize
-      let i15 ← Slice.index_usize p 6#usize
-      let s1 ← snapshot.decode.words image i14 i15
-      let v1 ← alloc.slice.Slice.to_vec core.clone.CloneU32 s1
-      let i16 ← Slice.index_usize p 9#usize
-      let i17 ← Slice.index_usize p 10#usize
-      ok (env.Kind.Inductive i5 i7 v (i8 != 0#u32) (i9 != 0#u32) i11 v1 i16
-        i17)
-    | 4#uscalar =>
-      do
-      let i4 ← Slice.index_usize p 0#usize
-      let i5 ← Slice.index_usize p 1#usize
-      let i6 ← lift (UScalar.cast .Usize i5)
-      let i7 ← Slice.index_usize p 2#usize
-      let i8 ← lift (UScalar.cast .Usize i7)
-      ok (env.Kind.Constructor i4 i6 i8)
+      let i9 ← lift (UScalar.cast .Usize i8)
+      ok (env.Kind.Constructor i5 i7 i9)
     | 5#uscalar =>
       do
-      let i4 ← Slice.index_usize p 7#usize
-      let i5 ← lift (UScalar.cast .Usize i4)
-      let rules := alloc.vec.Vec.with_capacity env.Rule i5
-      let i6 ← Slice.index_usize p 6#usize
-      let o ← lift (U32.checked_mul i4 3#u32)
-      let i7 ← core.option.Option.expect o (toStr "rule count overflow")
-      let s ← snapshot.decode.words image i6 i7
+      let i5 ← Slice.index_usize p 7#usize
+      let i6 ← lift (UScalar.cast .Usize i5)
+      let rules := alloc.vec.Vec.with_capacity env.Rule i6
+      let i7 ← Slice.index_usize p 6#usize
+      let i8 ← Slice.index_usize p 7#usize
+      let o ← lift (U32.checked_mul i8 3#u32)
+      let i9 ← core.option.Option.expect o (toStr "rule count overflow")
+      let s ← snapshot.decode.words image i7 i9
       let iter ← core.slice.Slice.chunks_exact s 3#usize
       let rules1 ←
         snapshot.decode.decode_decl_entry_loop iter image i r p rules s (toStr
-          "rule count overflow") i4 i6 i4 i3 i3 i1 i2 flat.DECLS
-      let i8 ← Slice.index_usize p 0#usize
-      let i9 ← lift (UScalar.cast .Usize i8)
-      let i10 ← Slice.index_usize p 1#usize
+          "rule count overflow") i5 i7 i8 i3 i4 i1 i2 flat.DECLS
+      let i10 ← Slice.index_usize p 0#usize
       let i11 ← lift (UScalar.cast .Usize i10)
-      let i12 ← Slice.index_usize p 2#usize
+      let i12 ← Slice.index_usize p 1#usize
       let i13 ← lift (UScalar.cast .Usize i12)
-      let i14 ← Slice.index_usize p 3#usize
+      let i14 ← Slice.index_usize p 2#usize
       let i15 ← lift (UScalar.cast .Usize i14)
-      let i16 ← Slice.index_usize p 4#usize
-      let i17 ← Slice.index_usize p 5#usize
-      ok (env.Kind.Recursor i9 i11 i13 i15 rules1 (i16 != 0#u32) i17)
+      let i16 ← Slice.index_usize p 3#usize
+      let i17 ← lift (UScalar.cast .Usize i16)
+      let i18 ← Slice.index_usize p 4#usize
+      let i19 ← Slice.index_usize p 5#usize
+      ok (env.Kind.Recursor i11 i13 i15 i17 rules1 (i18 != 0#u32) i19)
     | 6#uscalar =>
       do
-      let i4 ← Slice.index_usize p 0#usize
-      let i5 ← Slice.index_usize p 1#usize
-      let i6 ← Slice.index_usize p 2#usize
-      let s ← snapshot.decode.bytes image i4 i5 i6
+      let i5 ← Slice.index_usize p 0#usize
+      let i6 ← Slice.index_usize p 1#usize
+      let i7 ← Slice.index_usize p 2#usize
+      let s ← snapshot.decode.bytes image i5 i6 i7
       let v ← alloc.slice.Slice.to_vec core.clone.CloneU8 s
       let r1 ← alloc.string.String.from_utf8 v
       let s1 ←
@@ -112827,8 +113626,9 @@ def snapshot.decode.decode_decl_entry
           r1 (toStr "base quotient UTF-8")
       ok (env.Kind.Quot s1)
     | _ => fail panic
+  let i5 ← Slice.index_usize r 4#usize
   let «prefix» ←
-    match i3 with
+    match i5 with
     | 0#uscalar => ok 0#usize
     | 2#uscalar => ok 0#usize
     | 1#uscalar => ok 3#usize
@@ -112841,21 +113641,23 @@ def snapshot.decode.decode_decl_entry
     core.slice.index.Slice.index
       (core.slice.index.SliceIndexRangeFromUsizeSlice Std.U32) p
       { start := «prefix» }
-  let i4 ← Slice.index_usize identity 0#usize
+  let i6 ← Slice.index_usize identity 0#usize
   let identity1 ←
-    match i4 with
+    match i6 with
     | 0#uscalar => ok none
     | 1#uscalar =>
       do
-      let i5 ← Slice.index_usize identity 1#usize
+      let i7 ← Slice.index_usize identity 1#usize
+      let i8 ← Slice.index_usize identity 0#usize
       let a ←
-        lift (alloc.sync.Arc.new (env.Identity.Body i5 (decide (i4 = 2#u32))))
+        lift (alloc.sync.Arc.new (env.Identity.Body i7 (decide (i8 = 2#u32))))
       ok (some a)
     | 2#uscalar =>
       do
-      let i5 ← Slice.index_usize identity 1#usize
+      let i7 ← Slice.index_usize identity 1#usize
+      let i8 ← Slice.index_usize identity 0#usize
       let a ←
-        lift (alloc.sync.Arc.new (env.Identity.Body i5 (decide (i4 = 2#u32))))
+        lift (alloc.sync.Arc.new (env.Identity.Body i7 (decide (i8 = 2#u32))))
       ok (some a)
     | 5#uscalar =>
       do
@@ -112863,73 +113665,76 @@ def snapshot.decode.decode_decl_entry
         core.slice.index.Slice.index
           (core.slice.index.SliceIndexRangeUsizeSlice Std.U32) identity
           { start := 1#usize, «end» := 5#usize }
-      let i5 ← core.slice.Slice.iter s
-      let i6 ←
+      let i7 ← core.slice.Slice.iter s
+      let i8 ←
         core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.fold
           snapshot.decode.decode_decl_entry.closure.Insts.CoreOpsFunctionFnMutPairU128Shared0U32U128
-          i5 0#u128 ()
-      let a ← lift (alloc.sync.Arc.new (env.Identity.Theorem i6))
+          i7 0#u128 ()
+      let a ← lift (alloc.sync.Arc.new (env.Identity.Theorem i8))
       ok (some a)
     | 3#uscalar =>
       do
-      let i5 ← Slice.index_usize identity 1#usize
-      let i6 ← lift (UScalar.cast .Usize i5)
-      let i7 ← Slice.index_usize identity 2#usize
+      let i7 ← Slice.index_usize identity 1#usize
       let i8 ← lift (UScalar.cast .Usize i7)
-      let i9 ← Slice.index_usize identity 3#usize
+      let i9 ← Slice.index_usize identity 2#usize
       let i10 ← lift (UScalar.cast .Usize i9)
-      let i11 ← Slice.index_usize identity 4#usize
-      let i12 ← Slice.index_usize identity 5#usize
-      let i13 ← Slice.index_usize identity 6#usize
-      let i14 ← Slice.index_usize identity 7#usize
-      let s ← snapshot.decode.words image i13 i14
+      let i11 ← Slice.index_usize identity 3#usize
+      let i12 ← lift (UScalar.cast .Usize i11)
+      let i13 ← Slice.index_usize identity 4#usize
+      let i14 ← Slice.index_usize identity 5#usize
+      let i15 ← Slice.index_usize identity 6#usize
+      let i16 ← Slice.index_usize identity 7#usize
+      let s ← snapshot.decode.words image i15 i16
       let v ← alloc.slice.Slice.to_vec core.clone.CloneU32 s
-      let i15 ← Slice.index_usize identity 8#usize
-      let i16 ← Slice.index_usize identity 9#usize
-      let s1 ← snapshot.decode.words image i15 i16
+      let i17 ← Slice.index_usize identity 8#usize
+      let i18 ← Slice.index_usize identity 9#usize
+      let s1 ← snapshot.decode.words image i17 i18
       let v1 ← alloc.slice.Slice.to_vec core.clone.CloneU32 s1
-      let i17 ← Slice.index_usize identity 10#usize
+      let i19 ← Slice.index_usize identity 10#usize
       let a ←
-        lift (alloc.sync.Arc.new (env.Identity.Inductive i6 i8 v v1 i10 (i11 !=
-          0#u32) (i12 != 0#u32) (i17 != 0#u32)))
+        lift (alloc.sync.Arc.new (env.Identity.Inductive i8 i10 v v1 i12 (i13
+          != 0#u32) (i14 != 0#u32) (i19 != 0#u32)))
       ok (some a)
     | 4#uscalar =>
       do
-      let i5 ← Slice.index_usize identity 1#usize
-      let i6 ← Slice.index_usize identity 2#usize
-      let i7 ← lift (UScalar.cast .Usize i6)
-      let i8 ← Slice.index_usize identity 3#usize
+      let i7 ← Slice.index_usize identity 1#usize
+      let i8 ← Slice.index_usize identity 2#usize
       let i9 ← lift (UScalar.cast .Usize i8)
-      let i10 ← Slice.index_usize identity 4#usize
+      let i10 ← Slice.index_usize identity 3#usize
+      let i11 ← lift (UScalar.cast .Usize i10)
+      let i12 ← Slice.index_usize identity 4#usize
       let a ←
-        lift (alloc.sync.Arc.new (env.Identity.Constructor i5 i7 i9 (i10 !=
+        lift (alloc.sync.Arc.new (env.Identity.Constructor i7 i9 i11 (i12 !=
           0#u32)))
       ok (some a)
     | _ => fail panic
-  let i5 ← Slice.index_usize r 5#usize
-  let i6 ← lift (~~~ 3#u32)
-  let i7 ← lift (i5 &&& i6)
-  massert (i7 = 0#u32)
-  let i8 ← Slice.index_usize r 0#usize
-  let i9 ← Slice.index_usize r 1#usize
-  let i10 ← Slice.index_usize r 2#usize
-  let s ← snapshot.decode.words image i9 i10
+  let i7 ← Slice.index_usize r 5#usize
+  let i8 ← lift (~~~ 3#u32)
+  let i9 ← lift (i7 &&& i8)
+  massert (i9 = 0#u32)
+  let i10 ← Slice.index_usize r 0#usize
+  let i11 ← Slice.index_usize r 0#usize
+  let i12 ← Slice.index_usize r 1#usize
+  let i13 ← Slice.index_usize r 2#usize
+  let s ← snapshot.decode.words image i12 i13
   let v ← alloc.slice.Slice.to_vec core.clone.CloneU32 s
-  let i11 ← Slice.index_usize r 3#usize
-  let i12 ← lift (i5 &&& 1#u32)
-  let i13 ← lift (i5 &&& 2#u32)
+  let i14 ← Slice.index_usize r 3#usize
+  let i15 ← Slice.index_usize r 5#usize
+  let i16 ← lift (i15 &&& 1#u32)
+  let i17 ← Slice.index_usize r 5#usize
+  let i18 ← lift (i17 &&& 2#u32)
   let a ←
     lift (alloc.sync.Arc.new
       ({
-         «name» := i8,
+         «name» := i11,
          params := v,
-         ty := i11,
+         ty := i14,
          kind,
-         unsafe_ := (i12 != 0#u32),
-         «partial» := (i13 != 0#u32),
+         unsafe_ := (i16 != 0#u32),
+         «partial» := (i18 != 0#u32),
          identity := identity1
        } : env.Decl))
-  ok (i8, a)
+  ok (i10, a)
 
 /-- [leap_kernel::snapshot::decode::{impl leap_kernel::storage::Decoder<(u32, alloc::sync::Arc<leap_kernel::env::Decl>)> for leap_kernel::snapshot::decode::DeclEntries}::decode]:
     Source: 'src/snapshot/decode.rs', lines 11:12-13:13; this code is generated from a macro invocation at: 'src/snapshot/decode.rs', lines 20:0-30:1 -/
@@ -113045,7 +113850,8 @@ def snapshot.encode.shared_base_image
   match o with
   | some p =>
     let (img, n_nodes) := p
-    let o1 ← storage.producer.Arena.image_prefix s.meta
+    let s1 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref input.t
+    let o1 ← storage.producer.Arena.image_prefix s1.meta
     match o1 with
     | some p1 =>
       let (m_img, n_meta) := p1
@@ -113111,11 +113917,11 @@ def snapshot.encode.shared_base_image
                                   let i11 ← flat.Image.records i10 flat.DECLS
                                   if n_decls = i11
                                   then
-                                    let s1 ←
+                                    let s2 ←
                                       term.Terms.Insts.CoreOpsDerefDerefStorage.deref
                                         input.t
                                     let o6 ←
-                                      core.option.Option.as_ref s1.hints.packed
+                                      core.option.Option.as_ref s2.hints.packed
                                     let b5 ←
                                       core.option.Option.is_some_and
                                         snapshot.encode.shared_base_image.closure.Insts.CoreOpsFunctionFnOnceTupleShared0ArcHintIndexBool
@@ -114334,9 +115140,10 @@ def snapshot.encode.write_hints_fresh
       (alloc.vec.Vec.new.Insts.CoreOpsFunctionFnOnceTupleVec Std.U32)
       (snapshot.encode.write_hints_fresh.closure.Insts.CoreOpsFunctionFnOnceTupleShared0ArcHintIndexVecU32
       coreiowriteWriteInst coreioseekSeekInst) o () ()
+  let s1 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref input.t
   let v ←
     verified_interner.Interner.entries U32.Insts.CoreHashHash core.cmp.EqU32
-      U32.Insts.Leap_kernelStorageStableHash s.hints.heads
+      U32.Insts.Leap_kernelStorageStableHash s1.hints.heads
   let iter ← alloc.vec.IntoIteratorVec.into_iter v
   let ids1 ← snapshot.encode.write_hints_fresh_loop0 iter input ids
   let ii ← alloc.vec.IntoIteratorVec.into_iter ids1
@@ -114354,17 +115161,17 @@ def snapshot.encode.write_hints_fresh
       coreiowriteWriteInst coreioseekSeekInst))
       (core.iter.traits.collect.FromIteratorVec (Std.U32 × Std.U64 × Std.U32))
       m
-  let (s1, deref_mut_back) ← lift (alloc.vec.Vec.deref_mut entries)
-  let s2 ←
+  let (s2, deref_mut_back) ← lift (alloc.vec.Vec.deref_mut entries)
+  let s3 ←
     core.slice.Slice.sort_unstable_by_key
       (snapshot.encode.write_hints_fresh.closure_2.Insts.CoreOpsFunctionFnMutTupleShared0TupleU32U64U32TupleU32U32U64ReverseU32
       coreiowriteWriteInst coreioseekSeekInst) (TupleWVUT.Insts.CoreCmpOrd
       core.cmp.OrdU32 core.cmp.OrdU32 core.cmp.OrdU64
-      (core.cmp.Reverse.Insts.CoreCmpOrd core.cmp.OrdU32)) s1 ()
+      (core.cmp.Reverse.Insts.CoreCmpOrd core.cmp.OrdU32)) s2 ()
   let hint_buf :=
     alloc.vec.Vec.with_capacity Std.U32
       snapshot.encode.write_hints_fresh.HINT_CHUNK
-  let entries1 := deref_mut_back s2
+  let entries1 := deref_mut_back s3
   let iter1 ←
     SharedAVec.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       alloc.alloc.Global entries1
@@ -114445,9 +115252,8 @@ def snapshot.encode.write_hint_bucket_loop1_loop0
   let i := Slice.len new
   if nj < i
   then
-    let t ← Slice.index_usize new nj
-    let (_, new_hash, _) := t
-    let (_, _, new_id) := t
+    let (_, new_hash, _) ← Slice.index_usize new nj
+    let (_, _, new_id) ← Slice.index_usize new nj
     let i1 ← lift (UScalar.cast .U32 new_hash)
     let s ← lift (Array.to_slice (Array.make 2#usize [ i1, new_id ]))
     let (r, out1) ←
@@ -114488,9 +115294,8 @@ def snapshot.encode.write_hint_bucket_loop1
         let i2 ← lift (Std.Usize.wrapping_mul oi 2#usize)
         let i3 ← lift (Std.Usize.wrapping_add i2 1#usize)
         let old_id ← Slice.index_usize old_bucket i3
-        let t ← Slice.index_usize new nj
-        let (_, new_hash, _) := t
-        let (_, _, new_id) := t
+        let (_, new_hash, _) ← Slice.index_usize new nj
+        let (_, _, new_id) ← Slice.index_usize new nj
         let new_low ← lift (UScalar.cast .U32 new_hash)
         let o ← lift (core.cmp.impls.OrdU32.cmp old_low new_low)
         let take_old ←
@@ -114539,9 +115344,9 @@ def snapshot.encode.write_hint_bucket_loop1
               ok (Sum.inr (core.result.Result.Err e, out1))
         let s2 ←
           match s1 with
-          | Sum.inl t1 =>
+          | Sum.inl t =>
             do
-            let (out1, oi1, nj1) := t1
+            let (out1, oi1, nj1) := t
             let o1 ← lift (U32.checked_add written 1#u32)
             let written1 ←
               core.option.Option.expect o1 (toStr "hint index exhausted")
@@ -114549,7 +115354,7 @@ def snapshot.encode.write_hint_bucket_loop1
           | Sum.inr p => ok (Sum.inl p)
         match s2 with
         | Sum.inl p => ok (Sum.inr (Sum.inr p))
-        | Sum.inr t1 => ok (Sum.inr (Sum.inl t1))
+        | Sum.inr t => ok (Sum.inr (Sum.inl t))
       else ok (Sum.inl ())
     else ok (Sum.inl ())
   let s1 ←
@@ -114772,10 +115577,11 @@ def snapshot.encode.write_hints_extending_loop0_loop0
         coreiowriteWriteInst coreioseekSeekInst) s.nodes i1 (node_count,
         name_count)
     let new_entries1 ← alloc.vec.Vec.push new_entries (key, fp, id)
+    let s1 ← term.Terms.Insts.CoreOpsDerefDerefStorage.deref i.t
     let o ←
       verified_interner.Interner.get U32.Insts.CoreHashHash core.cmp.EqU32
         U32.Insts.Leap_kernelStorageStableHash core.clone.CloneU32
-        s.hints.previous id
+        s1.hints.previous id
     let next1 ← core.option.OptionShared0T.copied core.marker.CopyU32 o
     snapshot.encode.write_hints_extending_loop0_loop0 coreiowriteWriteInst
       coreioseekSeekInst next1 i node_count name_count new_entries1
@@ -115257,7 +116063,8 @@ def snapshot.encode.write_names
     | none =>
       do
       let v ← alloc.vec.from_elem core.clone.CloneU32 0#u32 total_names
-      ok (Sum.inl (out, input, none, 0#usize, v, v))
+      let v1 ← alloc.vec.from_elem core.clone.CloneU32 0#u32 total_names
+      ok (Sum.inl (out, input, none, 0#usize, v, v1))
     | some img =>
       do
       let i ← lift (alloc.sync.Arc.deref img)
@@ -115521,19 +116328,20 @@ def snapshot.encode.write_meta_loop
           let i2 ← snapshot.decode.META_ESC_BIT
           let i3 ← lift (Std.U32.wrapping_sub i2 1#u32)
           massert (meta_esc_count < i3)
-          let i4 ← lift (i2 ||| meta_esc_count)
-          let s5 ← lift (Array.to_slice (Array.make 1#usize [ i4 ]))
+          let i4 ← snapshot.decode.META_ESC_BIT
+          let i5 ← lift (i4 ||| meta_esc_count)
+          let s5 ← lift (Array.to_slice (Array.make 1#usize [ i5 ]))
           let (r1, out1) ←
             flat.writer.Writer.u32s coreiowriteWriteInst coreioseekSeekInst out
               flat.META s5
           match r1 with
           | core.result.Result.Ok _ =>
-            let i5 ← lift (UScalar.cast .U64 m.free)
-            let i6 ← lift (UScalar.cast_fromBool .U64 m.polymorphic)
-            let i7 ← lift (Std.UScalar.wrapping_shl_IScalar i6 32#i32)
-            let i8 ← lift (i5 ||| i7)
+            let i6 ← lift (UScalar.cast .U64 m.free)
+            let i7 ← lift (UScalar.cast_fromBool .U64 m.polymorphic)
+            let i8 ← lift (Std.UScalar.wrapping_shl_IScalar i7 32#i32)
+            let i9 ← lift (i6 ||| i8)
             let s6 ←
-              lift (Array.to_slice (Array.make 3#usize [ loose, mask, i8 ]))
+              lift (Array.to_slice (Array.make 3#usize [ loose, mask, i9 ]))
             let meta_esc1 ←
               alloc.vec.Vec.extend_from_slice core.clone.CloneU64 meta_esc s6
             let meta_esc_count1 ←
@@ -116074,7 +116882,10 @@ def
     if b
     then ok ((3#u32, a, 0#u32, 0#u32), c, c)
     else
-      let ((off, len), p1) ← snapshot.encode.Pools.impl.words p s
+      let s1 ←
+        expr_ast.universe_args.UniverseArgs.Insts.CoreOpsDerefDerefSliceU32.deref
+          us
+      let ((off, len), p1) ← snapshot.encode.Pools.impl.words p s1
       ok ((3#u32, a, off, len), c, (i, i1, v, p1))
   | expr_ast.Node.App a b => ok ((4#u32, a, b, 0#u32), c, c)
   | expr_ast.Node.Lam a b => ok ((5#u32, a, b, 0#u32), c, c)

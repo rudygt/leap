@@ -687,7 +687,8 @@ theorem builtins_expected_type_priv_ext {t₀ : term.Terms} {ck ck' : check.Chec
           obtain ⟨hCk1, hE1, ha1⟩ := mkLoc hCk3_self hpropLt3 h1
           obtain ⟨⟨b15, ck2⟩, h2, hs2⟩ := bind_eq_ok hs2
           obtain ⟨hCk2, hE2, hb15⟩ := mkLoc hCk1 (liftLt hCk3_self hE1 hpropLt3) h2
-          cases b14 with
+          obtain ⟨compared, _, hs2⟩ := bind_eq_ok hs2
+          cases compared with
           | true =>
             simp only [↓reduceIte] at hs2
             obtain ⟨_, _, hs2⟩ := bind_eq_ok hs2
@@ -777,7 +778,8 @@ theorem builtins_expected_type_priv_ext {t₀ : term.Terms} {ck ck' : check.Chec
         have ht4 := hs2Post.1 t4 rfl; subst ht4
         obtain ⟨⟨a, ck1⟩, h1, hs1⟩ := bind_eq_ok hs1S2
         obtain ⟨hCk1, hE1, ha1⟩ := mkLoc hCk3_self hsortLt3 h1
-        cases b11 with
+        obtain ⟨compared, _, hs1⟩ := bind_eq_ok hs1
+        cases compared with
         | true =>
           simp only [↓reduceIte] at hs1
           obtain ⟨_, _, hs1⟩ := bind_eq_ok hs1
@@ -830,7 +832,8 @@ theorem builtins_expected_type_priv_ext {t₀ : term.Terms} {ck ck' : check.Chec
       obtain ⟨hCk1, hE1, ha1⟩ := mkLoc hCk3_self hsortLt3 h1
       obtain ⟨⟨x, ck2⟩, h2, hs⟩ := bind_eq_ok hs
       obtain ⟨hCk2, hE2, hx2⟩ := mkLoc hCk1 ha1 h2
-      cases b9 with
+      obtain ⟨compared, _, hs⟩ := bind_eq_ok hs
+      cases compared with
       | true =>
         simp only [↓reduceIte] at hs
         obtain ⟨⟨y, ck3⟩, h3, hs⟩ := bind_eq_ok hs
@@ -982,6 +985,7 @@ theorem builtins_validate_priv_ext {t t' : term.Terms} {ev : env.Environment}
             cases hdk : d.kind with
             | Constructor induct params fields =>
               simp only [hdk] at hs1
+              obtain ⟨_, _, hs1⟩ := bind_eq_ok hs1
               obtain ⟨_, _, hs1⟩ := bind_eq_ok hs1
               obtain ⟨_, _, hs1⟩ := bind_eq_ok hs1
               obtain ⟨_, _, hs1⟩ := bind_eq_ok hs1

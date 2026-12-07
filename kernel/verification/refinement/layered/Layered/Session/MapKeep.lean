@@ -142,6 +142,7 @@ theorem instantiate_go_mapKeep (hArc : ArcGetMutLaw) (ps us : Slice U32) :
     | some r => cases Result.ok_injective h; exact .refl _
     | none =>
       simp only at h
+      obtain ⟨_, -, h⟩ := bind_eq_ok h
       obtain ⟨i1, -, h⟩ := bind_eq_ok h
       obtain ⟨n, -, h⟩ := bind_eq_ok h
       obtain ⟨n1, -, h⟩ := bind_eq_ok h

@@ -548,7 +548,7 @@ theorem identity_loop_spec (params args : Slice U32)
   split at h
   · obtain ⟨argId, harg, h⟩ := bind_eq_ok h
     have harg' := slice_index_val harg
-    simp only [lift, bind_ok] at h
+    simp only [harg, lift, bind_ok] at h
     obtain ⟨len, hlenA, h⟩ := bind_eq_ok h
     obtain ⟨s, hs, h⟩ := bind_eq_ok h
     cases s with

@@ -102,23 +102,26 @@ theorem views_clear_view_spec {v v' : parse.views.ModuleViews}
   split at h
   · obtain ⟨_, -, h1⟩ := bind_eq_ok h
     obtain ⟨m, hm, h2⟩ := bind_eq_ok h1
+    obtain ⟨_, mintedAt, h2⟩ := bind_eq_ok h2
     cases Result.ok_injective h2
     exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
       map_default_len_zero hm, map_default_get_none hm, map_default_flat_none hm,
-      map_default_len_zero hm, map_default_get_none hm⟩
+      map_default_len_zero mintedAt, map_default_get_none mintedAt⟩
   · obtain ⟨_, -, h1⟩ := bind_eq_ok h
     split at h1
     · obtain ⟨_, -, h2⟩ := bind_eq_ok h1
       obtain ⟨m, hm, h3⟩ := bind_eq_ok h2
+      obtain ⟨_, mintedAt, h3⟩ := bind_eq_ok h3
       cases Result.ok_injective h3
       exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
         map_default_len_zero hm, map_default_get_none hm, map_default_flat_none hm,
-        map_default_len_zero hm, map_default_get_none hm⟩
+        map_default_len_zero mintedAt, map_default_get_none mintedAt⟩
     · obtain ⟨m, hm, h2⟩ := bind_eq_ok h1
+      obtain ⟨_, mintedAt, h2⟩ := bind_eq_ok h2
       cases Result.ok_injective h2
       exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
         map_default_len_zero hm, map_default_get_none hm, map_default_flat_none hm,
-        map_default_len_zero hm, map_default_get_none hm⟩
+        map_default_len_zero mintedAt, map_default_get_none mintedAt⟩
 
 /-- Lookup in a `storage.Map U32 (U32 × U32)` (e.g., `ModuleViews.declaration_rows`). -/
 noncomputable abbrev mapGetU32Pair (m : storage.Map U32 (U32 × U32)) (k : U32) : Result (Option (U32 × U32)) :=
@@ -8246,8 +8249,7 @@ private theorem write_block_installed {input : parse.Input} {names : Slice U32}
 
 private theorem encode_loop0_loop0_spec {H : Type} (inst : parse.artifact.SectionHasher H)
     (module : parse.artifact.Module) (blocks : Slice (alloc.vec.Vec U32))
-    (directory : parse.artifact.wire.Writer) :
-    ∀ (input : parse.Input) (i : U32)
+    : ∀ (input : parse.Input) (i : U32)
       (a : Array U8 32#usize) (prov : parse.artifact.manifest.Provenance)
       (imports : parse.artifact.ResolvedImports) (hasher : H)
       (known : std.collections.hash.map.HashMap U32 ((Array U8 32#usize) × U32) rustc_hash.FxBuildHasher alloc.alloc.Global)
@@ -8256,7 +8258,7 @@ private theorem encode_loop0_loop0_spec {H : Type} (inst : parse.artifact.Sectio
       (addrs : alloc.vec.Vec ((Array U8 32#usize) × U32)) (i2 : parse.Input)
       (sec : parse.artifact.Section) (rows : parse.artifact.arena.Rows)
       (addrsOut : alloc.vec.Vec ((Array U8 32#usize) × U32)),
-      parse.artifact.encode_loop0_loop0 inst module blocks directory input i a prov imports hasher
+      parse.artifact.encode_loop0_loop0 inst module blocks input i a prov imports hasher
         known names i1 enc dir1 pay addrs i2 = Result.ok (.inr (sec, rows, addrsOut)) →
       rows.declarations = names ∧
       addrsOut.val.length = addrs.val.length + ((blocks.val.drop i1.val).map (·.val)).flatten.length ∧
@@ -8317,6 +8319,7 @@ private theorem encode_loop0_loop0_spec {H : Type} (inst : parse.artifact.Sectio
               · exact hInstRest nm (by rw [hi4Val]; exact h2)
   · have hgeU : ¬ (i1 < Slice.len blocks) := hlt
     simp only [hgeU, ↓reduceIte] at h
+    obtain ⟨_, -, h⟩ := bind_eq_ok h
     obtain ⟨⟨r0, w0⟩, -, h⟩ := bind_eq_ok h
     cases r0 with
     | Err _ => cases Result.ok_injective h
@@ -8391,6 +8394,7 @@ private theorem encode_loop0_spec {H : Type} (inst : parse.artifact.SectionHashe
     simp only [hgeU, ↓reduceIte] at h
     obtain ⟨enc, -, h⟩ := bind_eq_ok h
     obtain ⟨dir, -, h⟩ := bind_eq_ok h
+    obtain ⟨payload, -, h⟩ := bind_eq_ok h
     obtain ⟨⟨r, dir1⟩, -, h⟩ := bind_eq_ok h
     cases r with
     | Err _ => cases Result.ok_injective h
@@ -8405,7 +8409,7 @@ private theorem encode_loop0_spec {H : Type} (inst : parse.artifact.SectionHashe
             (names' : alloc.vec.Vec U32) (i1' : Usize) (enc' : parse.artifact.arena.Encoder)
             (dir1' pay' : parse.artifact.wire.Writer)
             (addrs' : alloc.vec.Vec ((Array U8 32#usize) × U32)) (i2' : parse.Input) (res : _),
-            parse.artifact.encode_loop0_loop0 inst module blocks dir input' i' a' prov' imports' hasher'
+            parse.artifact.encode_loop0_loop0 inst module blocks input' i' a' prov' imports' hasher'
               known' names' i1' enc' dir1' pay' addrs' i2' = Result.ok (.inl (.Ok res)) → False := by
           partial_induct parse.artifact.encode_loop0_loop0
           intro loop2 ih2 input' i' a' prov' imports' hasher' known' names' i1' enc' dir1' pay' addrs' i2' res h2
@@ -8442,7 +8446,8 @@ private theorem encode_loop0_spec {H : Type} (inst : parse.artifact.SectionHashe
                     obtain ⟨_, -, hs2⟩ := bind_eq_ok hs2
                     cases Sum.inr.inj (Result.ok_injective hs2)
                     exact ih2 _ _ _ _ _ _ _ _ _ _ _ _ _ _ res h2
-          · obtain ⟨⟨r0, _⟩, -, h2⟩ := bind_eq_ok h2
+          · obtain ⟨_, -, h2⟩ := bind_eq_ok h2
+            obtain ⟨⟨r0, _⟩, -, h2⟩ := bind_eq_ok h2
             cases r0 with
             | Err _ => cases Sum.inl.inj (Result.ok_injective h2)
             | Ok _ =>
@@ -8458,11 +8463,11 @@ private theorem encode_loop0_spec {H : Type} (inst : parse.artifact.SectionHashe
                   iterate 2 obtain ⟨_, -, h2⟩ := bind_eq_ok h2
                   cases Result.ok_injective h2
         cases Result.ok_injective h
-        exact (hNoInlOk input i a prov imports hasher known names 0#usize enc dir1 dir (alloc.vec.Vec.new _) enc.input (sec, rows, addrsOut) hs).elim
+        exact (hNoInlOk input i a prov imports hasher known names 0#usize enc dir1 payload (alloc.vec.Vec.new _) enc.input (sec, rows, addrsOut) hs).elim
       | inr t =>
         cases core.result.Result.Ok.inj (Result.ok_injective h)
-        obtain ⟨hDec, hLen, hHash, hInst⟩ := encode_loop0_loop0_spec inst module blocks dir input i a prov
-          imports hasher known names 0#usize enc dir1 dir (alloc.vec.Vec.new _) enc.input sec rows addrsOut hs
+        obtain ⟨hDec, hLen, hHash, hInst⟩ := encode_loop0_loop0_spec inst module blocks input i a prov
+          imports hasher known names 0#usize enc dir1 payload (alloc.vec.Vec.new _) enc.input sec rows addrsOut hs
         have hd : blocks.val.drop i1.val = [] := List.drop_eq_nil_iff.mpr (Nat.le_of_not_lt hlt)
         refine ⟨by rw [hDec, hd]; simp, ?_, hHash, by simpa using hInst⟩
         simpa [alloc.vec.Vec.new] using hLen

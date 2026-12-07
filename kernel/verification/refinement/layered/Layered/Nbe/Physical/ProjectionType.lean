@@ -607,6 +607,7 @@ theorem projection_type_step {W : World} {fs : Proof.Core.Functions}
   | Ok stVal =>
     obtain ⟨B, hBR, hscB, huB, hevWh⟩ := hwhOut
     obtain ⟨vw, hvw, hcall⟩ := bind_eq_ok hcall
+    simp only [hvw, bind_ok] at hcall
     obtain ⟨v1, hv1, hcall⟩ := bind_eq_ok hcall
     obtain ⟨_, _, _, hsv⟩ := view_val_spec hvw hv1
     cases v1 with

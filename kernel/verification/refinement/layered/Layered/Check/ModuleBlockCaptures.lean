@@ -92,6 +92,7 @@ theorem nested_new_capture {entry output : parse.Input} {inds : Slice inductive.
   unfold inductive.Nested.new at call
   simp only [lift, alloc.sync.Arc.deref, bind_ok, check.Checker.into_parts, nbe.Engine.into_parts] at call
   obtain ⟨former, first, call⟩ := bind_eq_ok call
+  simp only [first, bind_ok, uncurry_apply_pair] at call
   obtain ⟨params, copied, call⟩ := bind_eq_ok call
   obtain ⟨⟨levels, terms⟩, parameterLevels, call⟩ := bind_eq_ok call
   obtain ⟨⟨ctx, captured⟩, atContext, call⟩ := bind_eq_ok call
@@ -420,7 +421,7 @@ theorem recursor_rule_calls {row : env.Decl} {start after : check.Checker}
       split at call
       · obtain ⟨_, _, call⟩ := bind_eq_ok call
         cases (Prod.mk.inj (Result.ok_injective call)).1
-      · iterate 2 obtain ⟨_, _, call⟩ := bind_eq_ok call
+      · iterate 3 obtain ⟨_, _, call⟩ := bind_eq_ok call
         obtain ⟨⟨arrow, check⟩, _, call⟩ := bind_eq_ok call
         cases arrow with
         | Err _ => cases (Prod.mk.inj (Result.ok_injective call)).1

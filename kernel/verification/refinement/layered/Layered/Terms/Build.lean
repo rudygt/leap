@@ -278,6 +278,7 @@ theorem storage_node_spec {s s' : scope_backend.Storage} {node : expr_ast.Node} 
         subst hp2
         exact ⟨hwf, ArenaExtends.refl _, hf, ArenaExtends.refl _, fun k h1 h2 => absurd h2 (by omega)⟩
       | inl _ =>
+        simp only [hlen, bind_ok] at h
         obtain ⟨o, ho, h⟩ := bind_eq_ok h
         cases o with
         | none => cases Result.ok_injective h

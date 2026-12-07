@@ -91,6 +91,7 @@ theorem ind_app_some {ck ck' : check.Checker} {e : U32} {inds : Slice inductive.
     have hlv : UniverseArgs.toList us = levels.val := by
       rw [← hs1v]; exact slice_u32_ne_false (by rw [← (show b = false by simpa using hbf)]; exact hb)
     obtain ⟨s2, hs2, h⟩ := bind_eq_ok h
+    simp only [hs2, bind_ok] at h
     have hs2v := args_deref hargsOK hs2
     obtain ⟨i4, hi4, h⟩ := bind_eq_ok h
     have hi4' : inds.val[val.val]? = some i4 := Leap.Refinement.Levels.slice_index_val hi4

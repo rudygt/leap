@@ -49,6 +49,7 @@ theorem holds_loop_frame (ctx : Slice (U32 × U32)) :
   split at call
   · obtain ⟨i', _, call⟩ := bind_eq_ok call
     obtain ⟨⟨p, dom⟩, index, call⟩ := bind_eq_ok call
+    simp only [index, bind_ok, uncurry_apply_pair] at call
     obtain ⟨⟨pi', a⟩, buildPi, call⟩ := bind_eq_ok call
     obtain ⟨⟨l', b⟩, buildL, call⟩ := bind_eq_ok call
     obtain ⟨⟨r', c⟩, buildR, call⟩ := bind_eq_ok call

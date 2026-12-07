@@ -20,7 +20,7 @@ theorem raw_new_readers {threads inp} (call : parse.Input.new threads = Result.o
   unfold parse.Input.new at call
   obtain ⟨t, ht, call⟩ := bind_eq_ok call
   obtain ⟨ev, he, call⟩ := bind_eq_ok call
-  iterate 4 obtain ⟨_, _, call⟩ := bind_eq_ok call
+  iterate 5 obtain ⟨_, _, call⟩ := bind_eq_ok call
   obtain ⟨hm, defaultMap, call⟩ := bind_eq_ok call
   obtain ⟨ctx, capture, call⟩ := bind_eq_ok call
   simp only [lift, alloc.sync.Arc.new, node_memo.NodeMemo.Insts.CoreDefaultDefault.default, bind_ok] at call

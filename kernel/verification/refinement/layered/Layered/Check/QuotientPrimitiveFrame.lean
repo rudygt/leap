@@ -19,7 +19,8 @@ theorem quotient_primitive_frame {inp out : parse.Input} {d : env.Decl} {kind : 
     (call : quotient.check_primitive inp d kind quot mk eq = ok (result, out)) :
     out = { inp with t := out.t } := by
   unfold quotient.check_primitive at call
-  obtain ⟨_, _, call⟩ := bind_eq_ok call
+  obtain ⟨_, liftFlag, call⟩ := bind_eq_ok call
+  simp only [liftFlag, bind_ok] at call
   obtain ⟨count, _, call⟩ := bind_eq_ok call
   by_cases wrong : (alloc.vec.Vec.len d.params != count) = true
   · rw [ite_eq_left_of_eq_true _ _ (eq_true wrong)] at call

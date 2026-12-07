@@ -1068,6 +1068,7 @@ theorem Inv.of_subst_root {W G Δ} {en en' : nbe.Engine} {n : U32} {levels : nbe
           G'.handles.env root = .independent := by
   unfold nbe.Engine.subst_root at h
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+  simp only [hvw, bind_ok] at h
   obtain ⟨rd, hrd, h⟩ := bind_eq_ok h
   cases rd with
   | Err e =>
@@ -1503,17 +1504,7 @@ private theorem classify_zeroPoly :
   have hloop0 : verified_universe.classify_loop (alloc.vec.Vec.deref zeroPoly) none 0#usize =
       ok (Sum.inr none) := by
     rw [verified_universe.classify_loop.eq_def]
-    change (if (0#usize : Usize) < Slice.len (alloc.vec.Vec.deref zeroPoly) then do
-      let p ← Slice.index_usize (alloc.vec.Vec.deref zeroPoly) 0#usize
-      let (key, _) := p
-      let (_, offset) := p
-      if offset > 0#u32 then ok (Sum.inl ())
-      else do
-        let variable1 ← if core.option.Option.is_some key = true then ok key else ok none
-        let index1 ← lift (Usize.wrapping_add 0#usize 1#usize)
-        verified_universe.classify_loop (alloc.vec.Vec.deref zeroPoly) variable1 index1
-    else ok (Sum.inr none)) = ok (Sum.inr none)
-    rw [zeroPoly_deref_len, ite_eq_left hlt0, zeroPoly_deref_idx0, bind_ok]
+    simp only [zeroPoly_deref_len, ite_eq_left hlt0, zeroPoly_deref_idx0, bind_ok]
     change (if (0#u32 : U32) > 0#u32 then ok (Sum.inl ())
       else do
         let variable1 ← if core.option.Option.is_some (none : Option U32) = true then ok none else ok none

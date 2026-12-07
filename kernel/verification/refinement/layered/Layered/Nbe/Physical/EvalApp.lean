@@ -2096,6 +2096,7 @@ theorem eval_app_step {W : World} {fs : Proof.Core.Functions}
   intro G Δ en en' env1 e σ r hinv hrep hbel hallow h
   core_opaque dsimp only [Proof.Core.eval_app.body] at h
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+  simp only [hvw, bind_ok] at h
   obtain ⟨⟨⟨head, args⟩, _⟩, hpeelCall, h⟩ := bind_eq_ok h
   obtain ⟨hpeel, _⟩ := view_peel_apps_spec (fun x nd hnd => hinv.world.node vw x nd hvw hnd) rfl hpeelCall
   obtain ⟨nd, hnd, h⟩ := bind_eq_ok h

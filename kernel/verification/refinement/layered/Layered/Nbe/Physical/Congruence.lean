@@ -451,6 +451,7 @@ theorem congruent_step_step {W : World} {fs : Proof.Core.Functions}
   rw [Proof.Core.congruent_step.eq_body] at h
   core_opaque dsimp only [Proof.Core.congruent_step.body] at h
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+  simp only [hvw, bind_ok] at h
   obtain ⟨v1, hv1, h⟩ := bind_eq_ok h
   obtain ⟨v2, hv2, h⟩ := bind_eq_ok h
   have hslot1 : (EngineRd en).slotVal x = some v1 := view_val_slot hvw hv1

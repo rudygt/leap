@@ -123,9 +123,9 @@ private theorem term_binary_tags :
 set_option maxHeartbeats 2000000 in
 -- Each generated term branch preserves its own nested error sums.
 private theorem read_terms_loop_rows (imports : Imports)
-    (blocks : Slice U32) (arities : Slice Usize) (base : Needs) (count : Usize) :
+    (blocks : Slice U32) (arities : Slice Usize) (count : Usize) :
     ∀ input reader rows needs literals i result,
-      parse.artifact.arena.read_terms_loop imports blocks arities base input reader rows
+      parse.artifact.arena.read_terms_loop imports blocks arities input reader rows
         needs literals count i = ok result →
       match result with
       | .inl (.Err _, _, _, _) => True
@@ -151,6 +151,7 @@ private theorem read_terms_loop_rows (imports : Imports)
       | Ok tag =>
         dsimp! only at call
         simp only [Aeneas.Std.bind_assoc] at call
+        obtain ⟨required, _, call⟩ := bind_eq_ok call
         obtain ⟨candidate, decoded, call⟩ := bind_eq_ok call
         have fields : TermFieldResult input reader rows imports candidate := by
           have tagWire := reader_byte_fields readTag
@@ -455,7 +456,7 @@ theorem read_terms_decoded {imports : Imports} {blocks : Slice U32} {arities : S
   | Err _ => cases Result.ok_injective call
   | Ok count =>
     obtain ⟨returned, loop, call⟩ := bind_eq_ok call
-    have trace := read_terms_loop_rows imports blocks arities base count _ _ _ _ _ _ _ loop
+    have trace := read_terms_loop_rows imports blocks arities count _ _ _ _ _ _ _ loop
     cases returned with
     | inl returned =>
       cases Result.ok_injective call

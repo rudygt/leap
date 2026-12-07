@@ -321,6 +321,7 @@ theorem conv_cold_step {W : World} {fs : Proof.Core.Functions}
       have hG1x : G1.handles.val x = G.handles.val x := hp1.ghost.valOrigin hxR
       have hG1y : G1.handles.val y = G.handles.val y := hp1.ghost.valOrigin hyR
       obtain ⟨vw1, hvw1, h⟩ := bind_eq_ok h
+      simp only [hvw1, bind_ok] at h
       obtain ⟨v1, hv1, h⟩ := bind_eq_ok h
       obtain ⟨v2, hv2, h⟩ := bind_eq_ok h
       obtain ⟨s, hs, h⟩ := bind_eq_ok h
@@ -1129,7 +1130,8 @@ theorem conv_delta_step {W : World} {fs : Proof.Core.Functions}
               | inl e7 =>
                 obtain ⟨G7, hp7⟩ := hs4Spec.1 e7 rfl
                 -- Stage 5: `is_definition x` / `is_definition y` + `delta_step`
-                obtain ⟨vw5, _, h⟩ := bind_eq_ok h
+                obtain ⟨vw5, hview, h⟩ := bind_eq_ok h
+                simp only [hview, bind_ok] at h
                 obtain ⟨b4, _, h⟩ := bind_eq_ok h
                 obtain ⟨b5, _, h⟩ := bind_eq_ok h
                 obtain ⟨s5, hs5, h⟩ := bind_eq_ok h
@@ -1501,6 +1503,7 @@ theorem conv_delta_step {W : World} {fs : Proof.Core.Functions}
                         (hGx.symm ▸ hxA) (hGy.symm ▸ hyA) hcc
                       exact conv_step_post_mono hxR hyR hpCur hp' hP
                     obtain ⟨vw6, hvw6, h⟩ := bind_eq_ok h
+                    simp only [hvw6, bind_ok] at h
                     obtain ⟨v7, hv7, h⟩ := bind_eq_ok h
                     obtain ⟨v8, hv8, h⟩ := bind_eq_ok h
                     have hslotX9 := view_val_slot hvw6 hv7
@@ -1590,6 +1593,7 @@ theorem conv_step_step {W : World} {fs : Proof.Core.Functions}
   rw [Proof.Core.conv_step.eq_body] at h
   core_opaque dsimp only [Proof.Core.conv_step.body] at h
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+  simp only [hvw, bind_ok] at h
   obtain ⟨v1, hv1, h⟩ := bind_eq_ok h
   obtain ⟨v2, hv2, h⟩ := bind_eq_ok h
   obtain ⟨s, hs, h⟩ := bind_eq_ok h
@@ -1747,6 +1751,7 @@ theorem conv_step_step {W : World} {fs : Proof.Core.Functions}
     rw [henEq] at h
     -- Stage 1: `is_pi x && is_pi y`
     obtain ⟨vw3, hvw3, h⟩ := bind_eq_ok h
+    simp only [hvw3, bind_ok] at h
     obtain ⟨bPiX, hbPiX, h⟩ := bind_eq_ok h
     obtain ⟨s1, hs1, h⟩ := bind_eq_ok h
     have hs1Spec :
@@ -1943,6 +1948,7 @@ theorem conv_step_step {W : World} {fs : Proof.Core.Functions}
                     cases Result.ok_injective hhs
                     exact ⟨(fun _ hc => by cases hc; exact ⟨G2, hp2⟩), (fun _ _ hc => by cases hc)⟩
                   obtain ⟨vw5, hvw5, hs4⟩ := bind_eq_ok hs4
+                  simp only [hvw5, bind_ok] at hs4
                   obtain ⟨v6, hv6, hs4⟩ := bind_eq_ok hs4
                   obtain ⟨v7, hv7, hs4⟩ := bind_eq_ok hs4
                   have hslotX2 := view_val_slot hvw5 hv6
@@ -2040,7 +2046,8 @@ theorem conv_step_step {W : World} {fs : Proof.Core.Functions}
             obtain ⟨G1, hp1⟩ := hs4Spec.1 e1 rfl
             have hG1x : G1.handles.val x = G.handles.val x := hp1.ghost.valOrigin hxR
             have hG1y : G1.handles.val y = G.handles.val y := hp1.ghost.valOrigin hyR
-            obtain ⟨_, _, h⟩ := bind_eq_ok h
+            obtain ⟨_, hview, h⟩ := bind_eq_ok h
+            simp only [hview, bind_ok] at h
             obtain ⟨b4, _, h⟩ := bind_eq_ok h
             cases b4 with
             | true =>

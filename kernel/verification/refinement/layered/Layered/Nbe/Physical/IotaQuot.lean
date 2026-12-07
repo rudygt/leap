@@ -252,7 +252,8 @@ private theorem iota_apply_tail {W : World} {fs : Proof.Core.Functions}
         let applied ← smallvec.SmallVec.new (ArrayT16.Insts.SmallvecArray nbe.V)
         let v7 ← nbe.Engine.view en8
         let args ← nbe.View.args v7 sp
-        let ctor_args ← nbe.View.args v7 csp
+        let ctorView ← nbe.Engine.view en8
+        let ctor_args ← nbe.View.args ctorView csp
         let paramsMotives ← lift (Usize.wrapping_add params motives)
         let prefixLen ← lift (Usize.wrapping_add paramsMotives minors)
         let s8 ← core.slice.index.Slice.index (core.slice.index.SliceIndexRangeToUsizeSlice nbe.V) args { «end» := prefixLen }
@@ -274,6 +275,7 @@ private theorem iota_apply_tail {W : World} {fs : Proof.Core.Functions}
   obtain ⟨app0, happ0, htail⟩ := bind_eq_ok htail
   obtain ⟨vw, hvw, htail⟩ := bind_eq_ok htail
   obtain ⟨slArgs, hslArgs, htail⟩ := bind_eq_ok htail
+  obtain ⟨_, hctorView, htail⟩ := bind_eq_ok htail
   obtain ⟨slCtor, hslCtor, htail⟩ := bind_eq_ok htail
   obtain ⟨paramsMotives, hp, htail⟩ := bind_eq_ok htail
   obtain ⟨prefixLen, hpLen, htail⟩ := bind_eq_ok htail
@@ -298,7 +300,7 @@ private theorem iota_apply_tail {W : World} {fs : Proof.Core.Functions}
   obtain ⟨r4, hr4, htail⟩ := bind_eq_ok htail
   obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective htail)
   have hslArgsVal : slArgs.val = vs := view_args_spec hvw hspH8 hslArgs
-  have hslCtorVal : slCtor.val = cVs := view_args_spec hvw hcspH8 hslCtor
+  have hslCtorVal : slCtor.val = cVs := view_args_spec hctorView hcspH8 hslCtor
   have hi12Val : i12.val = cargs.length - rule.nfields.val := by
     have hlenSl : (Slice.len slCtor).val = cargs.length := by
       change slCtor.val.length = cargs.length
@@ -404,6 +406,7 @@ theorem iota_step {W : World} {fs : Proof.Core.Functions}
     obtain ⟨vs', hvs', hfor'⟩ := SpineHandles.of_reads hspR
     exact (SpineHandles.functional hspH hvs') ▸ hfor'
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+  simp only [hvw, bind_ok] at h
   obtain ⟨rDecl, hrDecl, h⟩ := bind_eq_ok h
   cases rDecl with
   | Err e =>
@@ -702,6 +705,7 @@ theorem iota_step {W : World} {fs : Proof.Core.Functions}
                   have hp04 := hp03.trans hp4
                   -- Step 5: inspect `major3 = Neutral (Const c clevels Constructor) csp`
                   obtain ⟨vw4, hvw4, h⟩ := bind_eq_ok h
+                  simp only [hvw4, bind_ok] at h
                   obtain ⟨v5, hv5, h⟩ := bind_eq_ok h
                   obtain ⟨_, _, _, hsv5⟩ := view_val_spec hvw4 hv5
                   cases v5 with
@@ -1195,6 +1199,7 @@ theorem quot_step {W : World} {fs : Proof.Core.Functions}
     obtain ⟨vs', hvs', hfor'⟩ := SpineHandles.of_reads hspR
     exact (SpineHandles.functional hspH hvs') ▸ hfor'
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+  simp only [hvw, bind_ok] at h
   obtain ⟨c0, hc0, h⟩ := bind_eq_ok h
   have hc0Eq : c0 = c := (hinv.world.cls vw n c0 hvw hc0).trans hcls.1
   subst c0
@@ -1243,6 +1248,7 @@ theorem quot_step {W : World} {fs : Proof.Core.Functions}
       obtain ⟨m1, hm1R, hm1Sc, hm1U, hm1Ev⟩ := hwhPost
       have hm1U0 : UsableBy o (G1.handles.val val) := usableBy_trans_iq hmajU hm1U
       obtain ⟨vw1, hvw1, h⟩ := bind_eq_ok h
+      simp only [hvw1, bind_ok] at h
       obtain ⟨v2, hv2, h⟩ := bind_eq_ok h
       obtain ⟨_, _, _, hsv2⟩ := view_val_spec hvw1 hv2
       cases v2 with
@@ -1332,7 +1338,6 @@ theorem quot_step {W : World} {fs : Proof.Core.Functions}
                                 | cons hl0 _ => exact ⟨_, _, rfl, hl0⟩
                               obtain ⟨l, usRest, husEq, hl1R⟩ := husCons
                               have hlPos : l.Positive := universes_positive_sound hp1.inv hl1R hbPos
-                              obtain ⟨vw3, hvw3, hs2⟩ := bind_eq_ok hs2
                               obtain ⟨family, _, hs2⟩ := bind_eq_ok hs2
                               obtain ⟨samePkg, _, hs2⟩ := bind_eq_ok hs2
                               obtain ⟨s3, hs3, hs2⟩ := bind_eq_ok hs2
@@ -1340,7 +1345,7 @@ theorem quot_step {W : World} {fs : Proof.Core.Functions}
                               obtain ⟨mkLvl, hmkLvl, hs2⟩ := bind_eq_ok hs2
                               have hmkLvlEq : mkLvl = o1 := (Result.ok_injective hmkLvl).symm
                               subst mkLvl
-                              have hs3For := view_levels_spec hvw3 hmlvls hs3
+                              have hs3For := view_levels_spec hvw1 hmlvls hs3
                               have ho1Eq : o1 = s3.val.head? := slice_first_spec ho1
                               obtain ⟨margsSl, hmargsSl, hs2⟩ := bind_eq_ok hs2
                               obtain ⟨mtype, hmtype, hs2⟩ := bind_eq_ok hs2
@@ -1348,8 +1353,8 @@ theorem quot_step {W : World} {fs : Proof.Core.Functions}
                               obtain ⟨argsSl, hargsSl, hs2⟩ := bind_eq_ok hs2
                               obtain ⟨arg0, harg0, hs2⟩ := bind_eq_ok hs2
                               obtain ⟨arg1, harg1, hs2⟩ := bind_eq_ok hs2
-                              have hmargsSlVal : margsSl.val = [v0, v1, vRep] := view_args_spec hvw3 hmVs hmargsSl
-                              have hargsSlVal : argsSl.val = vs := view_args_spec hvw3 (hspH.mono hp1.ext) hargsSl
+                              have hmargsSlVal : margsSl.val = [v0, v1, vRep] := view_args_spec hvw1 hmVs hmargsSl
+                              have hargsSlVal : argsSl.val = vs := view_args_spec hvw1 (hspH.mono hp1.ext) hargsSl
                               have hmtypeEq : mtype = v0 :=
                                 slice_index_eq_list hmargsSlVal (by simp) hmtype
                               have hmrelEq : mrel = v1 :=
@@ -1659,6 +1664,7 @@ theorem quot_step {W : World} {fs : Proof.Core.Functions}
                           | true =>
                             have hCheckEv := hQuotCheckEv rfl
                             obtain ⟨vw3, hvw3, h⟩ := bind_eq_ok h
+                            simp only [hvw3, bind_ok] at h
                             obtain ⟨s4, hs4, h⟩ := bind_eq_ok h
                             obtain ⟨repV, hrepV, h⟩ := bind_eq_ok h
                             obtain ⟨s5, hs5, h⟩ := bind_eq_ok h

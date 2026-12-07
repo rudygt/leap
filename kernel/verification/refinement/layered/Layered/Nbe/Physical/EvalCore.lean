@@ -178,6 +178,7 @@ theorem eval_step {W : World} {fs : Proof.Core.Functions}
   intro G Δ en en' env1 e σ r hinv hrep hbel hallow h
   core_opaque dsimp only [Proof.Core.eval.body] at h
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+  simp only [hvw, bind_ok] at h
   obtain ⟨nd, hnd, h⟩ := bind_eq_ok h
   have hndW : W.node e = some nd := hinv.world.node vw e nd hvw hnd
   cases nd with

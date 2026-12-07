@@ -1131,6 +1131,7 @@ theorem infer_compound_step {W : World} {fs : Proof.Core.Functions}
   intro G Δ en en' check1 env1 e σ r hinv hrep hσBel hallow hcall
   core_opaque dsimp only [Proof.Core.infer_compound.body] at hcall
   obtain ⟨vw, hvw, hcall⟩ := bind_eq_ok hcall
+  simp only [hvw, bind_ok] at hcall
   obtain ⟨nd, hnd, hcall⟩ := bind_eq_ok hcall
   have hndW : W.node e = some nd := hinv.world.node vw e nd hvw hnd
   have hoA : (evalOrigin W Δ G.handles env1 e).Allows Δ := evalOrigin_allows hallow
@@ -2299,6 +2300,7 @@ theorem infer_step {W : World} {fs : Proof.Core.Functions}
   intro G Δ en en' check1 env1 e σ r hinv hrep hσBel hallow hcall
   core_opaque dsimp only [Proof.Core.infer.body] at hcall
   obtain ⟨vw, hvw, hcall⟩ := bind_eq_ok hcall
+  simp only [hvw, bind_ok] at hcall
   obtain ⟨nd, hnd, hcall⟩ := bind_eq_ok hcall
   have hndW : W.node e = some nd := hinv.world.node vw e nd hvw hnd
   cases nd with
@@ -2778,6 +2780,7 @@ theorem infer_step {W : World} {fs : Proof.Core.Functions}
     | Ok u0 =>
       cases u0
       obtain ⟨vw1, hvw1, hcall⟩ := bind_eq_ok hcall
+      simp only [hvw1, bind_ok] at hcall
       obtain ⟨metaVal, hmeta, hcall⟩ := bind_eq_ok hcall
       obtain ⟨s, hs, hcall⟩ := bind_eq_ok hcall
       have hsSpec :
@@ -2955,6 +2958,7 @@ theorem infer_step {W : World} {fs : Proof.Core.Functions}
             obtain ⟨σ', hkeyRep, hAgree, hRestr, hBelow, hKeyUsable⟩ := hfkOut
             have hKeyAllow : (G2.handles.env keyEnv).Allows Δ := hKeyUsable Δ hallow
             obtain ⟨k1, hk1, hcall⟩ := bind_eq_ok hcall
+            simp only [hk1, bind_ok] at hcall
             obtain ⟨o, ho, hcall⟩ := bind_eq_ok hcall
             obtain ⟨s1, hs1, hcall⟩ := bind_eq_ok hcall
             have hs1Spec :

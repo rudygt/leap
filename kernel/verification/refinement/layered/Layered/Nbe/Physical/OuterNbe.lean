@@ -641,6 +641,7 @@ private theorem check_value_loop {W : World}
   partial_induct nbe.Engine.check_value.closure.Insts.CoreOpsFunctionFnMutTupleResultBoolFailure.call_mut_loop0
   intro loop ih e i i1 i2 b ei sv e1 c out h G Δ σ hinv hrep hσB hei hpend
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+  simp only [hvw, bind_ok] at h
   obtain ⟨n, hn, h⟩ := bind_eq_ok h
   obtain ⟨n1, hn1, h⟩ := bind_eq_ok h
   obtain ⟨s, hs, h⟩ := bind_eq_ok h
@@ -942,6 +943,7 @@ theorem check_value_sound (W : World)
   have hrootB : CEnv.empty.Below en.d.val := CEnv.Below.root
   unfold nbe.Engine.check_value at h
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+  simp only [hvw, bind_ok] at h
   obtain ⟨n, hn, h⟩ := bind_eq_ok h
   obtain ⟨n1, hn1, h⟩ := bind_eq_ok h
   obtain ⟨bl, hbl, h⟩ := bind_eq_ok h
@@ -1557,6 +1559,7 @@ theorem check_telescope_sound (W : World)
   have hrootA : (G.handles.env nbe.ROOT).Allows Δ := by rw [hrootI]; trivial
   unfold nbe.Engine.check_telescope at h
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+  simp only [hvw, bind_ok] at h
   obtain ⟨n, hn, h⟩ := bind_eq_ok h
   have hWn := hinv.world.node vw ty n hvw hn
   obtain ⟨bpi, hbpi, h⟩ := bind_eq_ok h

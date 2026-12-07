@@ -340,6 +340,7 @@ theorem uniform_sound {t : term.Terms} {ev : env.Environment}
         by_cases hn1 : n1 ∈ names.val
         · simp only [hn1, decide_true, ↓reduceIte] at hs1
           obtain ⟨s2, hs2, hs1⟩ := bind_eq_ok hs1
+          simp only [hs2, bind_ok] at hs1
           have hs2v := args_deref hargsOK hs2
           split at hs1
           · rename_i hle

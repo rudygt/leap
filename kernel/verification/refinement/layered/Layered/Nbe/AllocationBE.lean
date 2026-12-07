@@ -868,6 +868,7 @@ theorem nat_predecessor_spec {e e' : nbe.Engine} {v res : nbe.V}
         1 ≤ n ∧ ReadsVal (EngineRd e') res (.nat (n - 1)))) := by
   unfold nbe.Engine.nat_predecessor at h
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+  simp only [hvw, bind_ok] at h
   obtain ⟨hvt, hvs, _, _, hvenv, _, _⟩ := view_spec hvw
   obtain ⟨val, hval, h⟩ := bind_eq_ok h
   have hslot : (EngineRd e).slotVal v = some val := by

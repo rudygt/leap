@@ -43,6 +43,7 @@ theorem holds_loop_terms (ctx : Slice (U32 × U32)) (domain : U32 → RawTerm) :
   · rename_i positive
     obtain ⟨j, sub, call⟩ := bind_eq_ok call
     obtain ⟨⟨p, dom⟩, index, call⟩ := bind_eq_ok call
+    simp only [index, bind_ok, uncurry_apply_pair] at call
     have read := slice_index_val index
     have hd := domains (p, dom) (List.mem_of_getElem? read)
     have prev : j.val = i.val - 1 := by

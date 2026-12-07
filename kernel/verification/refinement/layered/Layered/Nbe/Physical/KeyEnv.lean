@@ -799,6 +799,7 @@ private theorem exact_vars_loop0_spec {W G Δ} {self : nbe.Engine} {e1 : U32}
       subst hb5F
       simp only [Bool.false_eq_true, ↓reduceIte] at hs1
       obtain ⟨vw, hvw, hs1⟩ := bind_eq_ok hs1
+      simp only [hvw, bind_ok] at hs1
       obtain ⟨bits, hbits, hs1⟩ := bind_eq_ok hs1
       obtain ⟨s2, hs2, hs1⟩ := bind_eq_ok hs1
       cases s2 with
@@ -1662,6 +1663,7 @@ private theorem prune_sparse_loop0_loop1_spec {W G Δ} {values : Slice (U32 × n
   · have hltNat : i.val < «end».val := hlt
     rw [ite_eq_left_of_eq_true _ _ (eq_true hlt)] at h
     obtain ⟨⟨i1, v⟩, hv, h⟩ := bind_eq_ok h
+    simp only [hv, bind_ok, uncurry_apply_pair] at h
     obtain ⟨i2, hi2, h⟩ := bind_eq_ok h
     obtain ⟨i3, hi3, h⟩ := bind_eq_ok h
     obtain ⟨mask1, hmask1, h⟩ := bind_eq_ok h

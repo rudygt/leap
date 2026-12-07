@@ -361,6 +361,7 @@ theorem terms_new_invariants {t : term.Terms}
   obtain ⟨u, hu, ht⟩ := bind_eq_ok ht
   obtain ⟨hm, hhm, ht⟩ := bind_eq_ok ht
   obtain ⟨vp0, hvp0, ht⟩ := bind_eq_ok ht
+  simp only [hvp0, bind_ok] at ht
   cases Result.ok_injective ht
   have hvp0E : vp0.val = [] := by
     unfold alloc.vec.Vec.Insts.CoreDefaultDefault.default at hvp0
@@ -373,6 +374,7 @@ theorem terms_new_invariants {t : term.Terms}
   obtain ⟨am, ham, hst⟩ := bind_eq_ok hst
   obtain ⟨th, _, hst⟩ := bind_eq_ok hst
   obtain ⟨cfn, hcfn, hst⟩ := bind_eq_ok hst
+  simp only [hcfn, bind_ok] at hst
   cases Result.ok_injective hst
   obtain ⟨hwn, hln, hnn⟩ := arena_default_wf_local han
   obtain ⟨hwm, hlm, hnm⟩ := arena_default_wf_local ham
@@ -436,6 +438,7 @@ theorem env_new_invariants {e : env.Environment} {t : term.Terms}
   obtain ⟨a2, ha2, he⟩ := bind_eq_ok he
   obtain ⟨mInt, hmInt, he⟩ := bind_eq_ok he
   obtain ⟨⟨m1, back⟩, hnm, he⟩ := bind_eq_ok he
+  simp only [alloc.sync.ArcStr.Insts.CoreConvertFromShared0Str.from, bind_ok] at he
   obtain ⟨m2, hm2, he⟩ := bind_eq_ok he
   cases Result.ok_injective he
   have ha0Eq : a0 = toStr "" := by
@@ -461,6 +464,7 @@ theorem env_new_invariants {e : env.Environment} {t : term.Terms}
   obtain ⟨ani, hani, he0⟩ := bind_eq_ok he0
   obtain ⟨occ, hocc, he0⟩ := bind_eq_ok he0
   obtain ⟨ml, _, he0⟩ := bind_eq_ok he0
+  obtain ⟨_, _, he0⟩ := bind_eq_ok he0
   obtain ⟨ow, _, he0⟩ := bind_eq_ok he0
   have he0Eq := Result.ok_injective he0
   unfold core.option.Option.Insts.CoreDefaultDefault.default at hocc
@@ -623,6 +627,7 @@ theorem input_new_entry_sound
   obtain ⟨t, ht, hnew⟩ := bind_eq_ok hnew
   obtain ⟨e, he, hnew⟩ := bind_eq_ok hnew
   obtain ⟨im, _, hnew⟩ := bind_eq_ok hnew
+  obtain ⟨_, _, hnew⟩ := bind_eq_ok hnew
   obtain ⟨im1, _, hnew⟩ := bind_eq_ok hnew
   obtain ⟨dg, _, hnew⟩ := bind_eq_ok hnew
   obtain ⟨s, hs, hnew⟩ := bind_eq_ok hnew
@@ -638,22 +643,10 @@ theorem input_new_entry_sound
       storage.Map.impl.len U32.Insts.CoreHashHash core.cmp.EqU32
         U32.Insts.Leap_kernelStorageStableHash mv.«local» = Result.ok 0#usize := by
     unfold parse.views.ModuleViews.Insts.CoreDefaultDefault.default at hmv
-    obtain ⟨m, hm, hmv⟩ := bind_eq_ok hmv
-    obtain ⟨_, _, hmv⟩ := bind_eq_ok hmv
-    obtain ⟨_, _, hmv⟩ := bind_eq_ok hmv
-    obtain ⟨_, _, hmv⟩ := bind_eq_ok hmv
-    obtain ⟨_, _, hmv⟩ := bind_eq_ok hmv
-    obtain ⟨_, _, hmv⟩ := bind_eq_ok hmv
-    obtain ⟨_, _, hmv⟩ := bind_eq_ok hmv
-    obtain ⟨_, _, hmv⟩ := bind_eq_ok hmv
-    obtain ⟨_, _, hmv⟩ := bind_eq_ok hmv
-    obtain ⟨_, _, hmv⟩ := bind_eq_ok hmv
-    obtain ⟨_, _, hmv⟩ := bind_eq_ok hmv
-    obtain ⟨_, _, hmv⟩ := bind_eq_ok hmv
-    obtain ⟨_, _, hmv⟩ := bind_eq_ok hmv
+    iterate 15 obtain ⟨_, _, hmv⟩ := bind_eq_ok hmv
     obtain ⟨o, ho, hmv⟩ := bind_eq_ok hmv
-    obtain ⟨_, _, hmv⟩ := bind_eq_ok hmv
-    obtain ⟨_, _, hmv⟩ := bind_eq_ok hmv
+    obtain ⟨m, hm, hmv⟩ := bind_eq_ok hmv
+    iterate 3 obtain ⟨_, _, hmv⟩ := bind_eq_ok hmv
     cases Result.ok_injective hmv
     unfold core.option.Option.Insts.CoreDefaultDefault.default at ho
     obtain ⟨hmF, hmE, _⟩ := storage_map_default_empty hm
@@ -1176,6 +1169,8 @@ theorem terms_fork_leased_ok {t child parent' : term.Terms} {lease : term.TermsL
   obtain ⟨⟨⟨hc, _⟩, hp⟩, _, hsf⟩ := bind_eq_ok hsf
   obtain ⟨fnC, hfnC, hsf⟩ := bind_eq_ok hsf
   obtain ⟨c1, hc1, hsf⟩ := bind_eq_ok hsf
+  obtain ⟨c2, hc2, hsf⟩ := bind_eq_ok hsf
+  obtain ⟨c3, hc3, hsf⟩ := bind_eq_ok hsf
   obtain ⟨blen, _, hsf⟩ := bind_eq_ok hsf
   have hinjS := Result.ok_injective hsf
   simp only [Prod.mk.injEq] at hinjS
@@ -1202,16 +1197,16 @@ theorem terms_fork_leased_ok {t child parent' : term.Terms} {lease : term.TermsL
   have hlwP : LevelArenaWF lp := levelArenaWF_of_cells_eq hlw hwlp hclp
   let scC : scope_backend.Storage :=
     { nodes := nc, «meta» := mc, hints := hc, free_names := fnC,
-      subst_cache := c1, abstract_cache := c1, block_cache := c1,
+      subst_cache := c1, abstract_cache := c2, block_cache := c3,
       values := alloc.vec.Vec.new U32, base_len := blen }
   have hokC : StoreOK lc scC :=
     { terms := arenasOK_of_cells_eq hok.terms hwlc hwnc hwmc hllc hlnc hlmc hclc hcnc hcmc
       freeNames :=
         ⟨fun v idx hch => by rw [hcnc]; exact hok.freeNames.sound v idx ((cache_has_congr_lookup hfnLu).mp hch),
          fun e v hch => by rw [hcnc] at hch; exact (cache_has_congr_lookup hfnLu).mpr (hok.freeNames.complete e v hch)⟩
-      abstracts := fun _ _ _ _ hch => (cache_has_of_empty hc1E hch).elim
+      abstracts := fun _ _ _ _ hch => (cache_has_of_empty (cache_default_empty hc2) hch).elim
       substs := fun _ _ _ _ hch => (cache_has_of_empty hc1E hch).elim
-      blocks := fun _ _ _ hch => (cache_has_of_empty hc1E hch).elim
+      blocks := fun _ _ _ hch => (cache_has_of_empty (cache_default_empty hc3) hch).elim
       values := fun _ hmem => by cases hmem }
   have hokP : StoreOK lp { t.scope with nodes := np, «meta» := mp, hints := hp } :=
     { terms := arenasOK_of_cells_eq hok.terms hwlp hwnp hwmp hllp hlnp hlmp hclp hcnp hcmp

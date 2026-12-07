@@ -281,6 +281,7 @@ theorem expr_loop_ok (hArc : ArcGetMutLaw) :
               exact .inl ⟨_, _, _, rfl, h1, g1, 0, hx⟩
             | Const n1 us =>
               obtain ⟨s4, _, hs3⟩ := bind_eq_ok hs3
+              obtain ⟨_, _, hs3⟩ := bind_eq_ok hs3
               obtain ⟨iter, _, hs3⟩ := bind_eq_ok hs3
               obtain ⟨⟨i3, us1⟩, hloop, hs3⟩ := bind_eq_ok hs3
               obtain ⟨⟨out, t1⟩, hcst, hs3⟩ := bind_eq_ok hs3
@@ -491,10 +492,13 @@ theorem import_diag_terms_ok (hArc : ArcGetMutLaw) {e e' : error_ast.Error error
       let hm ←
         std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default U32 U32
           rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
+      let levelMemo ←
+        std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default U32 U32
+          rustc_hash.FxBuildHasher.Insts.CoreDefaultDefault
       let ke ← error.KernelException.Insts.CoreCloneClone.clone storage1.exception
       let ke1 ← error.KernelException.Insts.CoreCloneClone.clone ke
       let (ke2, importer) ←
-        error.KernelException.import_exprs ke1 { source := storage1.terms, target := t, exprs := hm, levels := hm }
+        error.KernelException.import_exprs ke1 { source := storage1.terms, target := t, exprs := hm, levels := levelMemo }
       let v ← alloc.vec.CloneVec.clone declaration.Signature.Insts.CoreCloneClone storage1.provisional_constants
       let (v1, i) ← error.ErrorDiagnostic.import_loop v importer 0#usize
       Result.ok (back { d with exception := ke2, provisional_constants := v1 }, i.target)) =
@@ -511,6 +515,7 @@ theorem import_diag_terms_ok (hArc : ArcGetMutLaw) {e e' : error_ast.Error error
     subst t
     simp only [Aeneas.Std.uncurry_apply_pair] at h
     obtain ⟨hm, hhm, h⟩ := bind_eq_ok h
+    rw [hhm, bind_ok] at h
     have hmE : hm.contents.entries = [] := by
       unfold std.collections.hash.map.HashMapKVSGlobal.Insts.CoreDefaultDefault.default at hhm
       obtain ⟨_, _, hhm⟩ := bind_eq_ok hhm

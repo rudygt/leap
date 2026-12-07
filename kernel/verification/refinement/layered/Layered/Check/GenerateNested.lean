@@ -80,15 +80,17 @@ theorem declare_inductives_loop_ok (inds : Slice inductive.Ind) (recursive : Boo
     obtain ⟨a, -, h5⟩ := bind_eq_ok h4
     obtain ⟨i2, hi2, h6⟩ := bind_eq_ok h5
     obtain ⟨v2, hv2, h7⟩ := bind_eq_ok h6
+    obtain ⟨v3, hv3, h7⟩ := bind_eq_ok h7
     obtain ⟨⟨r, e⟩, hins, h8⟩ := bind_eq_ok h7
     try simp only [Aeneas.Std.uncurry_apply_pair] at h8
     have hdd := decl_clone_eq hd
     subst d
-    rw [vec_clone_ok (fun _ => rfl)] at hv hv1 hv2
+    rw [vec_clone_ok (fun _ => rfl)] at hv hv1 hv2 hv3
     have hvv := Result.ok_injective hv
     have hvv1 := Result.ok_injective hv1
     have hvv2 := Result.ok_injective hv2
-    subst v v1 v2
+    have hvv3 := Result.ok_injective hv3
+    subst v v1 v2 v3
     have hi2' : i2 = i0 := by
       have := Layered.Nbe.slice_index_usize_eq hi2
       rw [show (0#usize : Usize).val = 0 from rfl, hi0] at this
@@ -148,6 +150,9 @@ theorem declare_inductives_ok {ctx : synthetic.Context} {t : term.Terms} {inp in
   have hnv : names.val = inds.val.map (·.d.name) := by
     have := collect_map_slice (g := fun i : inductive.Ind => i.d.name) (fun _ x => ⟨(), rfl⟩) hnames
     simpa [sliceRest] using this
+  obtain ⟨iter1, hi1, h3⟩ := bind_eq_ok h3
+  unfold core.slice.Slice.iter at hi1
+  cases Result.ok_injective hi1
   obtain ⟨iter, hiter, h4⟩ := bind_eq_ok h3
   simp only [core.iter.traits.iterator.Iterator.zip.trait_default, core.iter.traits.iterator.Iterator.zip.default,
     SharedSlice.Insts.CoreIterTraitsCollectIntoIteratorSharedIter.into_iter, bind_ok] at hiter
@@ -769,6 +774,9 @@ theorem check_container_levels_loop_ok (index_levels : Slice U32) (n : inductive
               exact ⟨rfl, hg0⟩
             | Ok val1 =>
               simp only at h
+              obtain ⟨s5, hs5, h⟩ := bind_eq_ok h
+              rw [hs2] at hs5
+              cases Result.ok_injective hs5
               obtain ⟨⟨index1, t1⟩, hsl1, h⟩ := bind_eq_ok h
               obtain ⟨ht1, hg1⟩ := subst_level_grow hsl1 fun hok x hx =>
                 hlev t0 (by rw [ht0]) hok x (by rw [← hs2v]; exact hx)

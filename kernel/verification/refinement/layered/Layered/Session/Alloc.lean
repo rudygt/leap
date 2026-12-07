@@ -41,8 +41,7 @@ theorem terms_new_map_flat (hArc : ArcGetMutLaw) {t : term.Terms} (ht : term.Ter
   unfold term.Terms.new term.Terms.Insts.CoreDefaultDefault.default at ht
   obtain ⟨_, _, ht⟩ := bind_eq_ok ht
   obtain ⟨u, hu, ht⟩ := bind_eq_ok ht
-  obtain ⟨_, _, ht⟩ := bind_eq_ok ht
-  obtain ⟨_, _, ht⟩ := bind_eq_ok ht
+  iterate 3 obtain ⟨_, _, ht⟩ := bind_eq_ok ht
   cases Result.ok_injective ht
   unfold term.Universes.Insts.CoreDefaultDefault.default at hu
   obtain ⟨a, _, hu⟩ := bind_eq_ok hu
@@ -68,6 +67,7 @@ theorem env_new_shape {e : env.Environment} (he : env.Environment.new = Result.o
   obtain ⟨a2, ha2, he⟩ := bind_eq_ok he
   obtain ⟨mInt, hmInt, he⟩ := bind_eq_ok he
   obtain ⟨⟨m1, back⟩, hnm, he⟩ := bind_eq_ok he
+  simp only [alloc.sync.ArcStr.Insts.CoreConvertFromShared0Str.from, bind_ok] at he
   obtain ⟨m2, hm2, he⟩ := bind_eq_ok he
   cases Result.ok_injective he
   unfold env.Environment.name_map_mut at hnm
@@ -86,9 +86,7 @@ theorem env_new_shape {e : env.Environment} (he : env.Environment.new = Result.o
   obtain ⟨anm, hanm, he0⟩ := bind_eq_ok he0
   obtain ⟨ank, hank, he0⟩ := bind_eq_ok he0
   obtain ⟨ani, hani, he0⟩ := bind_eq_ok he0
-  obtain ⟨_, _, he0⟩ := bind_eq_ok he0
-  obtain ⟨_, _, he0⟩ := bind_eq_ok he0
-  obtain ⟨_, _, he0⟩ := bind_eq_ok he0
+  iterate 4 obtain ⟨_, _, he0⟩ := bind_eq_ok he0
   have he0Eq := Result.ok_injective he0
   unfold alloc.sync.Arc.default at had hanm
   dsimp only [storage.Map.Insts.CoreDefaultDefault] at had hanm
@@ -146,7 +144,7 @@ theorem views_default_partial {mv : parse.views.ModuleViews}
     (h : parse.views.ModuleViews.Insts.CoreDefaultDefault.default = Result.ok mv) :
     mv.partial_definitions.val = [] := by
   unfold parse.views.ModuleViews.Insts.CoreDefaultDefault.default at h
-  iterate 14 obtain ⟨_, _, h⟩ := bind_eq_ok h
+  iterate 18 obtain ⟨_, _, h⟩ := bind_eq_ok h
   obtain ⟨v2, hv2, h⟩ := bind_eq_ok h
   obtain ⟨_, _, h⟩ := bind_eq_ok h
   cases Result.ok_injective h
@@ -161,29 +159,23 @@ theorem views_default_idle {mv : parse.views.ModuleViews}
     mv.owners.base = none ∧ mv.owners.«local».contents.entries = [] ∧ mv.owners.len = 0#usize ∧
     mv.owners.undo = none := by
   unfold parse.views.ModuleViews.Insts.CoreDefaultDefault.default at h
-  obtain ⟨m, hm, h⟩ := bind_eq_ok h
-  obtain ⟨_, _, h⟩ := bind_eq_ok h
-  obtain ⟨_, _, h⟩ := bind_eq_ok h
-  obtain ⟨_, _, h⟩ := bind_eq_ok h
-  obtain ⟨_, _, h⟩ := bind_eq_ok h
+  iterate 5 obtain ⟨_, _, h⟩ := bind_eq_ok h
   obtain ⟨om, hom, h⟩ := bind_eq_ok h
-  obtain ⟨_, _, h⟩ := bind_eq_ok h
-  obtain ⟨_, _, h⟩ := bind_eq_ok h
-  obtain ⟨_, _, h⟩ := bind_eq_ok h
-  obtain ⟨_, _, h⟩ := bind_eq_ok h
-  obtain ⟨_, _, h⟩ := bind_eq_ok h
+  iterate 6 obtain ⟨_, _, h⟩ := bind_eq_ok h
   obtain ⟨m4, hm4, h⟩ := bind_eq_ok h
+  obtain ⟨_, copyOfAt, h⟩ := bind_eq_ok h
   obtain ⟨_, _, h⟩ := bind_eq_ok h
   obtain ⟨o, ho, h⟩ := bind_eq_ok h
-  obtain ⟨_, _, h⟩ := bind_eq_ok h
-  obtain ⟨_, _, h⟩ := bind_eq_ok h
+  obtain ⟨_, localAt, h⟩ := bind_eq_ok h
+  obtain ⟨_, mintedAt, h⟩ := bind_eq_ok h
+  iterate 2 obtain ⟨_, _, h⟩ := bind_eq_ok h
   cases Result.ok_injective h
   unfold core.option.Option.Insts.CoreDefaultDefault.default at ho
   cases Result.ok_injective ho
-  obtain ⟨hmE, hmU⟩ := mapEmpty_default hm
+  obtain ⟨copyEmpty, copyUndo⟩ := mapEmpty_default copyOfAt
   obtain ⟨hm4E, hm4U⟩ := mapEmpty_default hm4
   obtain ⟨hob, hol, hon, hou⟩ := owner_default_idle hom
-  exact ⟨rfl, hmE, hmE, hm4E, hm4U, hmE, hmU, hob, hol, hon, hou⟩
+  exact ⟨rfl, (mapEmpty_default localAt).1, (mapEmpty_default mintedAt).1, hm4E, hm4U, copyEmpty, copyUndo, hob, hol, hon, hou⟩
 
 theorem anonymous_not_fixed : Lean.Name.anonymous ∉ fixedSpellings := by
   simp [fixedSpellings]
@@ -195,6 +187,7 @@ theorem input_new_core (hArc : ArcGetMutLaw)
   unfold parse.Input.new at hnew
   obtain ⟨t, ht, hnew⟩ := bind_eq_ok hnew
   obtain ⟨e, he, hnew⟩ := bind_eq_ok hnew
+  obtain ⟨_, _, hnew⟩ := bind_eq_ok hnew
   obtain ⟨_, _, hnew⟩ := bind_eq_ok hnew
   obtain ⟨_, _, hnew⟩ := bind_eq_ok hnew
   obtain ⟨_, _, hnew⟩ := bind_eq_ok hnew

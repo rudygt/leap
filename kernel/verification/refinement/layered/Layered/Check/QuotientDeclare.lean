@@ -250,7 +250,7 @@ theorem engine_new_overlay_fields {t : term.Terms} {ev : env.Environment} {ctx :
   simp only [lift, bind_ok] at hrest
   obtain ⟨ns, hn, hrest⟩ := bind_eq_ok hrest
   obtain ⟨ms, hm, hrest⟩ := bind_eq_ok hrest
-  iterate 3 obtain ⟨_, _, hrest⟩ := bind_eq_ok hrest
+  iterate 4 obtain ⟨_, _, hrest⟩ := bind_eq_ok hrest
   cases Result.ok_injective hrest
   refine ⟨rfl, rfl, rfl, hkn, ?_, ?_, rfl, rfl, ?_⟩
   · cases nodes1 <;> simpa [core.option.Option.map_or, storage.Base.contiguous, alloc.vec.Vec.deref, nbe.Engine.new.closure.Insts.CoreOpsFunctionFnOnceTupleShared1BaseNodeShared2SliceNode.call_once, Std.Array.empty] using congrArg Slice.val (Result.ok_injective hn).symm

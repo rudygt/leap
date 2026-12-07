@@ -450,6 +450,7 @@ private theorem levels_eq_loop_spec {W Δ a b slA slB usA usB}
   by_cases hlt : iter.start.val < iter.end.val
   · obtain ⟨rfl, hst1, hend1⟩ := hnx.1 hlt
     obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+    simp only [hvw, bind_ok] at h
     obtain ⟨sA, hsA, h⟩ := bind_eq_ok h
     obtain ⟨u, hu, h⟩ := bind_eq_ok h
     obtain ⟨sB, hsB, h⟩ := bind_eq_ok h
@@ -531,6 +532,7 @@ theorem Inv.of_levels_eq {W G Δ} {en en' : nbe.Engine} {a b : nbe.List} {res : 
   | false =>
     simp only [Bool.false_eq_true, ↓reduceIte] at h
     obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+    simp only [hvw, bind_ok] at h
     obtain ⟨sA, hsA, h⟩ := bind_eq_ok h
     obtain ⟨sB, hsB, h⟩ := bind_eq_ok h
     by_cases hne : (Slice.len sA != Slice.len sB) = true
@@ -787,6 +789,7 @@ theorem Inv.of_nat_constructor {W G Δ} {en en' : nbe.Engine} {v : nbe.V} {k : N
     NatCtorPost W G Δ en en' k r := by
   unfold nbe.Engine.nat_constructor at h
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+  simp only [hvw, bind_ok] at h
   obtain ⟨o, ho, h⟩ := bind_eq_ok h
   cases o with
   | none =>

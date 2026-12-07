@@ -223,6 +223,7 @@ theorem definition_step {W : World} {fs : Proof.Core.Functions}
     exact ⟨G, EnginePost.refl hinv, d, val, hints, σ₀, a, hd, hkind, hsafe, hlen, hroot, ha, hcl, hGv, hev⟩
   | none =>
     obtain ⟨vw, hvw, hcall⟩ := bind_eq_ok hcall
+    simp only [hvw, bind_ok] at hcall
     obtain ⟨rd, hrd, hcall⟩ := bind_eq_ok hcall
     cases rd with
     | Err e =>
@@ -439,6 +440,7 @@ theorem delta_step_step {W : World} {fs : Proof.Core.Functions}
         · split at hcall
           · exact hc.step hinv hread hbel hallow hcall
           · obtain ⟨v3, hv3, hcall⟩ := bind_eq_ok hcall
+            simp only [hv3, bind_ok] at hcall
             obtain ⟨i1, hi1, hcall⟩ := bind_eq_ok hcall
             split at hcall
             · obtain ⟨s1, hs1, hcall⟩ := bind_eq_ok hcall
@@ -645,6 +647,7 @@ theorem increment_operand_loop_step {W : World} {fs : Proof.Core.Functions}
                   | _ => cases Result.ok_injective hb
                 obtain ⟨ls, rfl⟩ := hHeadAdd
                 obtain ⟨vw2, hvw2, hs3⟩ := bind_eq_ok hs3
+                simp only [hvw2, bind_ok] at hs3
                 obtain ⟨i2, hi2, hs3⟩ := bind_eq_ok hs3
                 obtain ⟨s4, hs4, hs3⟩ := bind_eq_ok hs3
                 have hs4Case : s4 = .inl () ∨
@@ -1214,6 +1217,7 @@ theorem native_arithmetic_step {W : World} {fs : Proof.Core.Functions}
     exact ⟨G, EnginePost.refl hinv, trivial⟩
   simp only [Bool.false_eq_true, ↓reduceIte] at hcall
   obtain ⟨vw, hvw, hcall⟩ := bind_eq_ok hcall
+  simp only [hvw, bind_ok] at hcall
   obtain ⟨iLen, hiLen, hcall⟩ := bind_eq_ok hcall
   by_cases hne2 : (iLen != 2#u32) = true
   · simp only [hne2, ↓reduceIte] at hcall
@@ -1255,7 +1259,6 @@ theorem native_arithmetic_step {W : World} {fs : Proof.Core.Functions}
           exact ⟨G, EnginePost.refl hinv, trivial⟩
         have hAuth : W.authorized n := hinv.extra.native n true (hashmap_get_mem_u32 hoAuth) rfl op hOp
         have hNatRes : NatReservedOK W := hinv.world.authorizedNatReserved n hAuth
-        obtain ⟨vw1, hvw1, hcall⟩ := bind_eq_ok hcall
         obtain ⟨argsSl, hargsSl, hcall⟩ := bind_eq_ok hcall
         obtain ⟨arg0, harg0, hcall⟩ := bind_eq_ok hcall
         obtain ⟨arg1, harg1, hcall⟩ := bind_eq_ok hcall
@@ -1265,7 +1268,7 @@ theorem native_arithmetic_step {W : World} {fs : Proof.Core.Functions}
         subst hvsEq
         obtain ⟨x0, x1, hvsPair⟩ := list_len_two_elim hvsLen
         subst hvsPair
-        have hslArgsEq : argsSl.val = [x0, x1] := view_args_spec hvw1 hspH hargsSl
+        have hslArgsEq : argsSl.val = [x0, x1] := view_args_spec hvw hspH hargsSl
         have hx0 : arg0 = x0 := slice_index_0_2 hslArgsEq harg0
         have hx1 : arg1 = x1 := slice_index_1_2 hslArgsEq harg1
         subst hx0; subst hx1

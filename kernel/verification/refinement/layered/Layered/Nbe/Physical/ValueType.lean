@@ -74,6 +74,7 @@ theorem const_type_step {W : World} {fs : Proof.Core.Functions}
     exact ⟨G, EnginePost.refl hinv, T, hT, hcl, hGv, hev⟩
   | none =>
     obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+    simp only [hvw, bind_ok] at h
     obtain ⟨rd, hrd, h⟩ := bind_eq_ok h
     cases rd with
     | Err e =>
@@ -334,6 +335,7 @@ theorem value_type_step {W : World} {fs : Proof.Core.Functions}
   intro G Δ en en' v a r hinv hread hbel hallow h
   core_opaque dsimp only [Proof.Core.value_type.body] at h
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+  simp only [hvw, bind_ok] at h
   obtain ⟨v2, hv2, h⟩ := bind_eq_ok h
   obtain ⟨_, _, _, hsv⟩ := view_val_spec hvw hv2
   cases v2 with

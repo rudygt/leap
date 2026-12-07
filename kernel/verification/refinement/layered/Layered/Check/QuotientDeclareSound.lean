@@ -150,6 +150,7 @@ theorem quotient_declare_sound {inp inp' : parse.Input} {d : env.Decl} {kind : S
   obtain ⟨hnw3, hnx3⟩ := hK3 hnw
   unfold quotient.check_primitive at h6
   obtain ⟨b2, hb2, h7⟩ := bind_eq_ok h6
+  simp only [hb2, bind_ok] at h7
   obtain ⟨count, hcount, h8⟩ := bind_eq_ok h7
   by_cases hlenc : (alloc.vec.Vec.len d.params != count) = true
   · rw [ite_eq_left_of_eq_true _ _ (eq_true hlenc)] at h8

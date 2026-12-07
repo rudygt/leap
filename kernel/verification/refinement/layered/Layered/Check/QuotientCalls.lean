@@ -116,6 +116,7 @@ private theorem quotient_member_loop_first (inp : parse.Input) (quot : U32) (kin
   · next bound =>
     simp only [env.Environment.impl.decls, bind_ok] at call
     obtain ⟨cand, indexed, call⟩ := bind_eq_ok call
+    simp only [indexed, bind_ok] at call
     obtain ⟨row, found, call⟩ := bind_eq_ok call
     change memberRow inp cand = ok row at found
     obtain ⟨choice, selected, call⟩ := bind_eq_ok call
@@ -333,7 +334,8 @@ theorem check_primitive_first_constructor {inp out : parse.Input} {d : env.Decl}
     (run : quotient.check_primitive inp d kind quot mk (some eq) = ok (.Ok (), out)) :
     ∃ ctor, quotient.first_constructor inp eq = ok (some ctor) := by
   unfold quotient.check_primitive at run
-  obtain ⟨b, _, run⟩ := bind_eq_ok run
+  obtain ⟨b, liftFlag, run⟩ := bind_eq_ok run
+  simp only [liftFlag, bind_ok] at run
   obtain ⟨count, _, run⟩ := bind_eq_ok run
   by_cases wrong : (alloc.vec.Vec.len d.params != count) = true
   · rw [ite_eq_left_of_eq_true _ _ (eq_true wrong)] at run
@@ -514,6 +516,7 @@ theorem quotient_replayed_calls {inp out : parse.Input} {d : env.Decl} {display 
   simp only [alloc.sync.Arc.as_ref] at call
   obtain ⟨kind, encoded, call⟩ := bind_eq_ok call
   change StdModel.strOfString k = ok kind at encoded
+  simp only [alloc.string.String.Insts.CoreOpsDerefDerefStr.deref, encoded, bind_ok] at call
   obtain ⟨r, spelling, call⟩ := bind_eq_ok call
   cases r with
   | Err err => cases (Prod.mk.inj (Result.ok_injective call)).1
@@ -648,6 +651,7 @@ private theorem bucketLoopScan (xs : Slice U32) (kind : Str) : ∀ inp seen i r,
   split at h
   · simp only [env.Environment.impl.decls, bind_ok] at h
     obtain ⟨cand, indexed, h⟩ := bind_eq_ok h
+    simp only [indexed, bind_ok] at h
     obtain ⟨row, found, h⟩ := bind_eq_ok h
     change memberRow inp cand = ok row at found
     obtain ⟨stage, selectRow, h⟩ := bind_eq_ok h

@@ -150,7 +150,7 @@ theorem meta_loop_frame (hs : SinkFollows wi si abs) {inp : Kernel.parse.Input} 
       · simp only at hs4
         exact Or.inl ⟨out1, _, (Result.ok_injective hs4).symm, hf⟩
       · simp only at hs4
-        iterate 5 obtain ⟨_, -, hs4⟩ := bind_eq_ok hs4
+        iterate 6 obtain ⟨_, -, hs4⟩ := bind_eq_ok hs4
         obtain ⟨⟨r1, out1⟩, hw, hs4⟩ := bind_eq_ok hs4
         simp only [uncurry_apply_pair] at hs4
         cases r1 with
@@ -328,7 +328,8 @@ theorem nodes_closure_pool {c : Kernel.snapshot.encode.write_nodes.closure W} {n
     split at h
     · cases Result.ok_injective h
       exact PoolExt.refl _
-    · obtain ⟨⟨_, p1⟩, hw, h⟩ := bind_eq_ok h
+    · obtain ⟨_, -, h⟩ := bind_eq_ok h
+      obtain ⟨⟨_, p1⟩, hw, h⟩ := bind_eq_ok h
       simp only [uncurry_apply_pair] at h
       cases Result.ok_injective h
       exact words_ext hw
@@ -662,7 +663,8 @@ theorem names_frame (hs : SinkFollows wi si abs) (hlaw : UncachedReadLaw) {inp :
   unfold Kernel.snapshot.encode.write_names at h
   obtain ⟨s, hs0, h⟩ := bind_eq_ok h
   simp only at hs0
-  obtain ⟨v, -, hs0⟩ := bind_eq_ok hs0
+  obtain ⟨nameHashes, -, hs0⟩ := bind_eq_ok hs0
+  obtain ⟨displayHashes, -, hs0⟩ := bind_eq_ok hs0
   cases Result.ok_injective hs0
   simp only [uncurry_apply_pair] at h
   obtain ⟨s1, hs1, h⟩ := bind_eq_ok h
@@ -710,7 +712,7 @@ theorem hints_frame (hs : SinkFollows wi si abs) {inp : Kernel.parse.Input} {nc 
     (h : Kernel.snapshot.encode.write_hints_fresh wi si out inp nc mc tk = Result.ok (.Ok (), out')) :
     SecFrame abs (fun j => j = Kernel.flat.HINTS.val - 1 ∨ j = Kernel.flat.HINT_TABLE.val - 1) out out' := by
   unfold Kernel.snapshot.encode.write_hints_fresh at h
-  iterate 9 obtain ⟨_, -, h⟩ := bind_eq_ok h
+  iterate 10 obtain ⟨_, -, h⟩ := bind_eq_ok h
   obtain ⟨⟨_, _⟩, -, h⟩ := bind_eq_ok h
   simp only [uncurry_apply_pair] at h
   obtain ⟨_, -, h⟩ := bind_eq_ok h

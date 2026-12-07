@@ -584,6 +584,7 @@ theorem static_proof_step {W : World} {fs : Proof.Core.Functions}
   rw [Proof.Core.static_proof.eq_body] at h
   core_opaque dsimp only [Proof.Core.static_proof.body] at h
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+  simp only [hvw, bind_ok] at h
   obtain ⟨v2, _, h⟩ := bind_eq_ok h
   cases v2 with
   | Neutral hd sp =>
@@ -634,6 +635,7 @@ theorem proof_irrelevant_step {W : World} {fs : Proof.Core.Functions}
   rw [Proof.Core.proof_irrelevant.eq_body] at h
   core_opaque dsimp only [Proof.Core.proof_irrelevant.body] at h
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+  simp only [hvw, bind_ok] at h
   obtain ⟨bx, hbx, h⟩ := bind_eq_ok h
   cases bx with
   | true =>
@@ -953,9 +955,10 @@ theorem conv_spines_step {W : World} {fs : Proof.Core.Functions}
   core_opaque dsimp only [Proof.Core.conv_spines.body] at h
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
   obtain ⟨⟨hdx, sx⟩, hspX, h⟩ := bind_eq_ok h
+  obtain ⟨_, hViewY, h⟩ := bind_eq_ok h
   obtain ⟨⟨hdy, sy⟩, hspY, h⟩ := bind_eq_ok h
   have hslotX := view_spine_spec_sg hvw hspX
-  have hslotY := view_spine_spec_sg hvw hspY
+  have hslotY := view_spine_spec_sg hViewY hspY
   by_cases hsxy : sx = sy
   · subst hsxy
     simp at h
@@ -1362,9 +1365,10 @@ theorem probe_spines_step {W : World} {fs : Proof.Core.Functions}
     rw [hpr] at h
     obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
     obtain ⟨⟨hdx, sx⟩, hspX, h⟩ := bind_eq_ok h
+    obtain ⟨_, hViewY, h⟩ := bind_eq_ok h
     obtain ⟨⟨hdy, sy⟩, hspY, h⟩ := bind_eq_ok h
     have hslotX := view_spine_spec_sg hvw hspX
-    have hslotY := view_spine_spec_sg hvw hspY
+    have hslotY := view_spine_spec_sg hViewY hspY
     by_cases hsxy : sx = sy
     · subst hsxy
       simp at h

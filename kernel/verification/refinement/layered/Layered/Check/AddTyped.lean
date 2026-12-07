@@ -37,6 +37,9 @@ theorem block_header_ok {input input1 : parse.Input} {inds : Slice inductive.Ind
   cases Result.ok_injective hm
   obtain ⟨names, hnames, h4⟩ := bind_eq_ok h3
   obtain ⟨i1, hi1, h5⟩ := bind_eq_ok h4
+  obtain ⟨i2, hi2, h5⟩ := bind_eq_ok h5
+  rw [hi1] at hi2
+  cases Result.ok_injective hi2
   obtain ⟨ps, hps, h6⟩ := bind_eq_ok h5
   rw [vec_clone_ok (fun _ => rfl) i1.d.params] at hps
   obtain rfl := Result.ok_injective hps

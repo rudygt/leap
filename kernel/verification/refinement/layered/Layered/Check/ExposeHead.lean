@@ -124,6 +124,7 @@ theorem expose_head_ok {ck ck' : check.Checker} {e : U32} {o : Option U32} {raw 
         · simp only [hpartial, ↓reduceIte] at h; exact hnone (Result.ok_injective h)
         simp only [hpartial, Bool.false_eq_true, ↓reduceIte] at h
         obtain ⟨s1, hs1, h⟩ := bind_eq_ok h
+        simp only [hs1, bind_ok] at h
         have hs1v : s1.val = UniverseArgs.toList us := by
           unfold expr_ast.universe_args.UniverseArgs.Insts.CoreOpsDerefDerefSliceU32.deref at hs1
           exact universe_args_slice hs1

@@ -493,6 +493,7 @@ theorem conv_pis_loop_step {W : World} {fs : Proof.Core.Functions}
                     have hbxB8 : bx.Below e8.d.val := hp67.sameD.symm ▸ hbxSc e6.d.val ⟨haxB6, hvaB6⟩
                     have hbyB8 : by'.Below e8.d.val := hp67.sameD.symm ▸ hbySc e6.d.val ⟨hayB6, hvaB6⟩
                     obtain ⟨vw8, hvw8, h2⟩ := bind_eq_ok h2
+                    simp only [hvw8, bind_ok] at h2
                     obtain ⟨b3, hb3, h2⟩ := bind_eq_ok h2
                     -- Both the recursive `conv_pis_loop` branch and the fallback `conv` branch yield the same postcondition!
                     have hBodyRes :
@@ -873,6 +874,7 @@ theorem conv_lambdas_loop_step {W : World} {fs : Proof.Core.Functions}
                     have hbxB7 : bx.Below e7.d.val := hp67.sameD.symm ▸ hbxSc e5d.d.val ⟨haxB5d, hv2B5d⟩
                     have hbyB7 : by'.Below e7.d.val := hp67.sameD.symm ▸ hbySc e5d.d.val ⟨hayB5d, hv2B5d⟩
                     obtain ⟨vw7, hvw7, h2⟩ := bind_eq_ok h2
+                    simp only [hvw7, bind_ok] at h2
                     obtain ⟨v4, hv4, h2⟩ := bind_eq_ok h2
                     obtain ⟨v5, hv5, h2⟩ := bind_eq_ok h2
                     obtain ⟨b2Lam, hb2Lam, h2⟩ := bind_eq_ok h2
@@ -1629,6 +1631,7 @@ theorem conv_structure_eta_step {W : World} {fs : Proof.Core.Functions}
   rw [Proof.Core.conv_structure_eta.eq_body] at h
   core_opaque dsimp only [Proof.Core.conv_structure_eta.body] at h
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+  simp only [hvw, bind_ok] at h
   obtain ⟨v1, hv1, h⟩ := bind_eq_ok h
   have hslotY := view_val_slot hvw hv1
   cases v1 with
@@ -1813,6 +1816,7 @@ theorem conv_unit_step {W : World} {fs : Proof.Core.Functions}
   rw [Proof.Core.conv_unit.eq_body] at h
   core_opaque dsimp only [Proof.Core.conv_unit.body] at h
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+  simp only [hvw, bind_ok] at h
   obtain ⟨bX, hbX, h⟩ := bind_eq_ok h
   cases bX with
   | true =>
@@ -1847,6 +1851,7 @@ theorem conv_unit_step {W : World} {fs : Proof.Core.Functions}
           obtain ⟨tWh, htWhR, htWhSc, htWhUs, htWhEv⟩ := hwhPost
           have htWhUsX : UsableBy (G.handles.val x) (G2.handles.val tWhV) := htWhUs.trans htUs
           obtain ⟨vw2, hvw2, h⟩ := bind_eq_ok h
+          simp only [hvw2, bind_ok] at h
           obtain ⟨v2, hv2, h⟩ := bind_eq_ok h
           have hslotT := view_val_slot hvw2 hv2
           cases v2 with

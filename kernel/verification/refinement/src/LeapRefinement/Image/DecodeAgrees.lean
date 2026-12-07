@@ -37,21 +37,27 @@ def Matches {α β : Type} (r : Result α) (o : Option β) (R : α → β → Pr
 
 namespace Matches
 
-theorem bind {α β γ δ : Type} {r : Result α} {o : Option β} {R : α → β → Prop}
+theorem bind_return {α β γ δ : Type} {r : Result α} {o : Option β} {R : α → β → Prop}
     {f : α → Result γ} {g : β → Option δ} {S : γ → δ → Prop} (h : Matches r o R)
-    (hf : ∀ x y, o = some y → R x y → Matches (f x) (g y) S) :
+    (hf : ∀ x y, r = Result.ok x → o = some y → R x y → Matches (f x) (g y) S) :
     Matches (do let x ← r; f x) (do let y ← o; g y) S := by
   constructor
   · intro z hz
     obtain ⟨x, hx, hfx⟩ := Leap.Refinement.Fixpoint.bind_eq_ok hz
     obtain ⟨y, hy, hxy⟩ := h.1 x hx
-    obtain ⟨w, hw, hzw⟩ := (hf x y hy hxy).1 z hfx
+    obtain ⟨w, hw, hzw⟩ := (hf x y hx hy hxy).1 z hfx
     exact ⟨w, by rw [hy]; exact hw, hzw⟩
   · intro w hw
     obtain ⟨y, hy, hgy⟩ := Option.bind_eq_some_iff.mp hw
     obtain ⟨x, hx, hxy⟩ := h.2 y hy
-    obtain ⟨z, hz, hzw⟩ := (hf x y hy hxy).2 w hgy
+    obtain ⟨z, hz, hzw⟩ := (hf x y hx hy hxy).2 w hgy
     exact ⟨z, by rw [hx, Std.bind_ok]; exact hz, hzw⟩
+
+theorem bind {α β γ δ : Type} {r : Result α} {o : Option β} {R : α → β → Prop}
+    {f : α → Result γ} {g : β → Option δ} {S : γ → δ → Prop} (h : Matches r o R)
+    (hf : ∀ x y, o = some y → R x y → Matches (f x) (g y) S) :
+    Matches (do let x ← r; f x) (do let y ← o; g y) S :=
+  bind_return h (fun x y _ => hf x y)
 
 theorem pure {α β : Type} {x : α} {y : β} {R : α → β → Prop} (h : R x y) :
     Matches (Result.ok x) (some y) R :=
@@ -718,13 +724,14 @@ theorem kind_matches (w64 : System.Platform.numBits = 64) {all : Slice U8} {d : 
         let i5 ← lift (UScalar.cast .Usize i4)
         let rules := alloc.vec.Vec.with_capacity env.Rule i5
         let i6 ← Slice.index_usize p 6#usize
-        let o ← lift (U32.checked_mul i4 3#u32)
+        let count ← Slice.index_usize p 7#usize
+        let o ← lift (U32.checked_mul count 3#u32)
         let i7 ← core.option.Option.expect o (toStr "rule count overflow")
         let s ← snapshot.decode.words image i6 i7
         let iter ← core.slice.Slice.chunks_exact s 3#usize
         let rules1 ←
           snapshot.decode.decode_decl_entry_loop iter image i r p rules s (toStr
-            "rule count overflow") i4 i6 i4 i3 i3 i1 i2 flat.DECLS
+            "rule count overflow") i4 i6 count i3 i3 i1 i2 flat.DECLS
         let i8 ← Slice.index_usize p 0#usize
         let i9 ← lift (UScalar.cast .Usize i8)
         let i10 ← Slice.index_usize p 1#usize
@@ -819,7 +826,8 @@ theorem kind_matches (w64 : System.Platform.numBits = 64) {all : Slice U8} {d : 
     exact Matches.pure (by simp [kindK, u32_val_some, usize_cast_some w64])
   · -- recursor
     simp only [uscalar_mk_val, show (5#32 : BitVec 32).toNat = 5 from rfl, lift, Std.bind_ok]
-    apply Matches.bind (index_lit_matches p 7#usize 7 rfl); intro n _ _ h; subst h
+    apply Matches.bind_return (index_lit_matches p 7#usize 7 rfl); intro n _ read _ h; subst h
+    simp only [read, Std.bind_ok]
     apply Matches.bind (index_lit_matches p 6#usize 6 rfl); intro off _ _ h; subst h
     have hmul := U32.checked_mul_bv_spec n 3#u32
     have h3 : (3#u32 : U32).val = 3 := rfl
@@ -992,14 +1000,16 @@ theorem identity_matches (w64 : System.Platform.numBits = 64) {all : Slice U8} {
       | 1#uscalar =>
         do
         let i5 ← Slice.index_usize identity 1#usize
+        let tag ← Slice.index_usize identity 0#usize
         let a ←
-          lift (alloc.sync.Arc.new (env.Identity.Body i5 (decide (i4 = 2#u32))))
+          lift (alloc.sync.Arc.new (env.Identity.Body i5 (decide (tag = 2#u32))))
         Result.ok (some a)
       | 2#uscalar =>
         do
         let i5 ← Slice.index_usize identity 1#usize
+        let tag ← Slice.index_usize identity 0#usize
         let a ←
-          lift (alloc.sync.Arc.new (env.Identity.Body i5 (decide (i4 = 2#u32))))
+          lift (alloc.sync.Arc.new (env.Identity.Body i5 (decide (tag = 2#u32))))
         Result.ok (some a)
       | 5#uscalar =>
         do
@@ -1053,8 +1063,9 @@ theorem identity_matches (w64 : System.Platform.numBits = 64) {all : Slice U8} {
       (decodeIdentity (bytesOf all) d (identity.val.map (·.val)))
       (fun x y => identityK? y = some x) := by
   unfold decodeIdentity
-  apply Matches.bind (index_lit_matches identity 0#usize 0 rfl)
-  intro t _ _ h; subst h
+  apply Matches.bind_return (index_lit_matches identity 0#usize 0 rfl)
+  intro t _ read _ h; subst h
+  simp only [read, Std.bind_ok]
   split
   · exact Matches.pure rfl
   · simp only [uscalar_mk_val, show (1#32 : BitVec 32).toNat = 1 from rfl, lift, Std.bind_ok,
@@ -1231,7 +1242,8 @@ theorem decl_matches (w64 : System.Platform.numBits = 64) {all : Slice U8} {d : 
   apply Matches.bind (index_lit_matches r 6#usize 6 rfl); intro a6 _ _ h; subst h
   apply Matches.bind (index_lit_matches r 7#usize 7 rfl); intro a7 _ _ h; subst h
   apply Matches.bind (words_matches w64 hL a6 a7); intro p _ _ h; subst h
-  apply Matches.bind (index_lit_matches r 4#usize 4 rfl); intro i3 _ _ h; subst h
+  apply Matches.bind_return (index_lit_matches r 4#usize 4 rfl); intro i3 _ read4 _ h; subst h
+  simp only [read4, Std.bind_ok]
   apply Matches.bind (kind_matches w64 hL i r p a6 a7 i3); intro k kv hkv hk
   apply Matches.bind_some (prefix_matches i3 (decodeKind_tag hkv)); intro pre hpre
   simp only [core.slice.index.Slice.index, core.slice.index.SliceIndexRangeFromUsizeSlice.index]
@@ -1245,7 +1257,8 @@ theorem decl_matches (w64 : System.Platform.numBits = 64) {all : Slice U8} {d : 
     rw [Slice.getElem!_val_drop, List.map_drop, hpre]]
   simp only [bind_assoc]
   apply Matches.bind2 (identity_matches w64 hL (p.drop pre)); intro id1 iv _ hid
-  apply Matches.bind (index_lit_matches r 5#usize 5 rfl); intro i5 _ _ h; subst h
+  apply Matches.bind_return (index_lit_matches r 5#usize 5 rfl); intro i5 _ read5 _ h; subst h
+  simp only [read5, Std.bind_ok]
   simp only [lift, Std.bind_ok, massert]
   have hmask : ((i5 &&& ~~~3#u32) = 0#u32) ↔ i5.val / 4 = 0 := by
     constructor
@@ -1265,7 +1278,8 @@ theorem decl_matches (w64 : System.Platform.numBits = 64) {all : Slice U8} {d : 
     exact Matches.fail
   rw [ite_eq_left (hmask.mpr hf), Std.bind_ok, ite_eq_right (by omega)]
   simp only [bind_assoc, pure_bind]
-  apply Matches.bind (index_lit_matches r 0#usize 0 rfl); intro i8 _ _ h; subst h
+  apply Matches.bind_return (index_lit_matches r 0#usize 0 rfl); intro i8 _ read0 _ h; subst h
+  simp only [read0, Std.bind_ok]
   apply Matches.bind (index_lit_matches r 1#usize 1 rfl); intro i9 _ _ h; subst h
   apply Matches.bind (index_lit_matches r 2#usize 2 rfl); intro i10 _ _ h; subst h
   apply Matches.bind (words_matches w64 hL i9 i10); intro s1 _ _ h; subst h

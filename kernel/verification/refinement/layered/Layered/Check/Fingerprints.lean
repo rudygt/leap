@@ -527,6 +527,7 @@ theorem FingerprintsValidFor.empty {inp : parse.Input} {f : declaration.identica
     FingerprintsValidFor inp f := by
   unfold declaration.identical.Fingerprints.Insts.CoreDefaultDefault.default at hdef
   obtain ⟨hm, hhm, hdef⟩ := bind_eq_ok hdef
+  simp only [hhm, bind_ok] at hdef
   cases Result.ok_injective hdef
   have hEmpty : ∀ k h, fxGetU32 hm k = some h → False := by
     intro k h hk

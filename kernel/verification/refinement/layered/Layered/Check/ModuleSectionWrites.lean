@@ -53,15 +53,19 @@ private theorem encoder_initial_tables {input : parse.Input} {refs : ReferenceMa
       writerBytes encoder.levels = [] ∧
       encoder.rows.terms.val = [] ∧ writerBytes encoder.terms = [] ∧ encoder.imported.val = [] ∧ LevelMemoSound encoder := by
   unfold parse.artifact.arena.Encoder.new at call
-  obtain ⟨allocated, memo, call⟩ := bind_eq_ok call
+  obtain ⟨_, _, call⟩ := bind_eq_ok call
   obtain ⟨rows, init, call⟩ := bind_eq_ok call
   obtain ⟨_, _, call⟩ := bind_eq_ok call
-  obtain ⟨header, empty, call⟩ := bind_eq_ok call
+  obtain ⟨allocated, memo, call⟩ := bind_eq_ok call
+  iterate 2 obtain ⟨_, _, call⟩ := bind_eq_ok call
+  obtain ⟨_, namesEmpty, call⟩ := bind_eq_ok call
+  obtain ⟨_, levelsEmpty, call⟩ := bind_eq_ok call
+  obtain ⟨_, termsEmpty, call⟩ := bind_eq_ok call
   unfold parse.artifact.arena.Rows.Insts.CoreDefaultDefault.default at init
   simp only [alloc.vec.Vec.Insts.CoreDefaultDefault.default, bind_ok] at init
   cases Result.ok_injective init
   cases Result.ok_injective call
-  refine ⟨rfl, rfl, rfl, writer_empty empty, rfl, rfl, writer_empty empty, rfl, writer_empty empty, rfl, rfl, ?_⟩
+  refine ⟨rfl, rfl, rfl, writer_empty namesEmpty, rfl, rfl, writer_empty levelsEmpty, rfl, writer_empty termsEmpty, rfl, rfl, ?_⟩
   intro key slot found
   obtain ⟨_, emptyMemo, noEntries, _⟩ :=
     Leap.Refinement.Models.hashMap_default_spec (K := U32) (V := U32)

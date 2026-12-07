@@ -1001,6 +1001,7 @@ theorem quote_call_step (fs : Proof.Quote.Functions) (hc : QuoteContractIn A row
             exact lit_foundIn hfd hX (by exact hli1 W T F hX1 hT1 hW hL hP val rfl)
       | Const n l c1 =>
         dsimp only at hs
+        obtain ⟨_, _, hs⟩ := bind_eq_ok hs
         obtain ⟨s1, _, hs⟩ := bind_eq_ok hs
         obtain ⟨levels, _, hs⟩ := bind_eq_ok hs
         obtain ⟨⟨e, levels1⟩, hl0, hs⟩ := bind_eq_ok hs

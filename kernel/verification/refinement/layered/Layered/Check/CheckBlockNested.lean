@@ -108,7 +108,7 @@ theorem generate_inner_engine {inp out : parse.Input} {inds : Slice inductive.In
     (h : inductive.generate_inner inp inds ctors recnames = Result.ok (.Ok (decls, recursive, reflexive, res, ils), out)) :
     Nonempty nbe.Engine := by
   unfold inductive.generate_inner at h
-  iterate 9 obtain ⟨_, -, h⟩ := bind_eq_ok h
+  iterate 14 obtain ⟨_, -, h⟩ := bind_eq_ok h
   obtain ⟨ck, -, _⟩ := bind_eq_ok h
   exact ⟨ck.en⟩
 

@@ -154,14 +154,16 @@ theorem generate_inner_progress {inp out : parse.Input} {inds ctors names verdic
   simp only [lift, alloc.sync.Arc.deref, bind_ok, core.slice.Slice.iter,
     core.iter.traits.iterator.Iterator.map.default, check.Checker.into_parts, nbe.Engine.into_parts] at run
   obtain ⟨_, _, run⟩ := bind_eq_ok run
-  obtain ⟨i, _, run⟩ := bind_eq_ok run
+  obtain ⟨i, firstInd, run⟩ := bind_eq_ok run
+  simp only [firstInd, bind_ok] at run
   obtain ⟨_, _, run⟩ := bind_eq_ok run
   obtain ⟨⟨_, t⟩, _, run⟩ := bind_eq_ok run
   obtain ⟨⟨_, _⟩, cap1, run⟩ := bind_eq_ok run
   obtain ⟨⟨_, input1⟩, sel1, run⟩ := bind_eq_ok run
   have p1 := (fixed_fields (a := inp) (b := { inp with t }) rfl).trans (selection_progress cap1 sel1)
   obtain ⟨⟨_, _⟩, _, run⟩ := bind_eq_ok run
-  obtain ⟨_, _, run⟩ := bind_eq_ok run
+  obtain ⟨_, copiedParams, run⟩ := bind_eq_ok run
+  simp only [copiedParams, bind_ok] at run
   obtain ⟨_, _, run⟩ := bind_eq_ok run
   obtain ⟨⟨r1, ck1, _⟩, _, run⟩ := bind_eq_ok run
   obtain ⟨_, _, run⟩ := bind_eq_ok run

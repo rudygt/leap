@@ -38,13 +38,16 @@ theorem input_new_entryPhys {threads : core.num.nonzero.NonZero Usize core.num.n
   obtain ⟨e, he, hnew⟩ := bind_eq_ok hnew
   obtain ⟨-, hnt, -⟩ := env_new_invariants (t := t) he
   obtain ⟨im, him, hnew⟩ := bind_eq_ok hnew
+  obtain ⟨levels, hlevels, hnew⟩ := bind_eq_ok hnew
   obtain ⟨im1, him1, hnew⟩ := bind_eq_ok hnew
   obtain ⟨dg, hdg, hnew⟩ := bind_eq_ok hnew
   simp only [node_memo.NodeMemo.Insts.CoreDefaultDefault.default, bind_ok] at hnew
   iterate 9 obtain ⟨_, -, hnew⟩ := bind_eq_ok hnew
   cases Result.ok_injective hnew
   have hlv : arenaCell t.u.levels (0#u32).val = some .Zero := (terms_new_invariants ht).2.2.2.2 0
-  have hsingle : ∀ {P : U32 → Prop}, P 0#u32 → IndexMapOK P im := by
+  have hsingle (im : parse.IndexMap) (him : parse.IndexMap.Insts.CoreIterTraitsCollectFromIteratorPairIndexU32.from_iter
+      (Array.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter (ingest.Index × U32) 1#usize)
+      (Array.make 1#usize ([(ingest.Index.Small 0#u64, 0#u32)])) = Result.ok im) : ∀ {P : U32 → Prop}, P 0#u32 → IndexMapOK P im := by
     intro P hP
     unfold parse.IndexMap.Insts.CoreIterTraitsCollectFromIteratorPairIndexU32.from_iter at him
     obtain ⟨m0, hm0, him⟩ := bind_eq_ok him
@@ -69,7 +72,7 @@ theorem input_new_entryPhys {threads : core.num.nonzero.NonZero Usize core.num.n
     simp only [alloc.vec.Vec.Insts.CoreDefaultDefault.default, bind_ok] at hdg
     cases Result.ok_injective hdg
     rfl
-  refine ⟨⟨⟨hsingle ⟨_, hnt.2.2.2.1⟩, hsingle ⟨_, hlv⟩, indexMap_default_ok him1⟩, rfl, hown, ?_⟩, rfl⟩
+  refine ⟨⟨⟨hsingle im him ⟨_, hnt.2.2.2.1⟩, hsingle levels hlevels ⟨_, hlv⟩, indexMap_default_ok him1⟩, rfl, hown, ?_⟩, rfl⟩
   unfold DepClosed
   simp only [Bool.false_eq_true, ↓reduceIte]
   exact ⟨fun u x hm => by simp [MarkedB, memoFlag, alloc.vec.Vec.new] at hm,

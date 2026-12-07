@@ -3029,6 +3029,7 @@ private theorem input_new_native_empty
   obtain ⟨_, _, hnew⟩ := bind_eq_ok hnew
   obtain ⟨_, _, hnew⟩ := bind_eq_ok hnew
   obtain ⟨_, _, hnew⟩ := bind_eq_ok hnew
+  obtain ⟨_, _, hnew⟩ := bind_eq_ok hnew
   obtain ⟨s, hs, hnew⟩ := bind_eq_ok hnew
   obtain ⟨_, _, hnew⟩ := bind_eq_ok hnew
   obtain ⟨_, _, hnew⟩ := bind_eq_ok hnew
@@ -3053,6 +3054,7 @@ theorem input_new_coupled_init
       unfold parse.Input.new at hnew
       obtain ⟨_, _, hnew⟩ := bind_eq_ok hnew
       obtain ⟨ev, _, hnew⟩ := bind_eq_ok hnew
+      obtain ⟨_, _, hnew⟩ := bind_eq_ok hnew
       obtain ⟨_, _, hnew⟩ := bind_eq_ok hnew
       obtain ⟨_, _, hnew⟩ := bind_eq_ok hnew
       obtain ⟨_, _, hnew⟩ := bind_eq_ok hnew
@@ -3157,7 +3159,7 @@ private theorem input_new_nameGet_empty
   unfold parse.Input.new at hnew
   obtain ⟨t, _, hnew⟩ := bind_eq_ok hnew
   obtain ⟨ev, hev, hnew⟩ := bind_eq_ok hnew
-  iterate 15 obtain ⟨_, -, hnew⟩ := bind_eq_ok hnew
+  iterate 16 obtain ⟨_, -, hnew⟩ := bind_eq_ok hnew
   cases Result.ok_injective hnew
   exact (env_new_invariants (t := t) hev).2.2
 

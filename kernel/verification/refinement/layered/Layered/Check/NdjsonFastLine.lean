@@ -320,7 +320,8 @@ theorem fast_line_sound {inp inp' : parse.Input} {rest : Slice U8} {o : Option U
     exact fast_node_leaf hok hlw hinst hnt hE hT (n := .Pi dd bb) (r := .pi ra rb) ⟨ra, rb, rfl, hra, hrb⟩
       (by simp [RawTerm.freeBound, hfa, hfb]) (.inr himp) hd
   · -- a λ or name line
-    obtain ⟨o1, -, h⟩ := bind_eq_ok h
+    obtain ⟨o1, getByte, h⟩ := bind_eq_ok h
+    simp only [getByte, bind_ok] at h
     obtain ⟨b, -, h⟩ := bind_eq_ok h
     split at h
     · obtain ⟨_, -, h⟩ := bind_eq_ok h

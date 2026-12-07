@@ -257,6 +257,7 @@ private theorem storage_node_growth {s s' : scope_backend.Storage} {nd : expr_as
         · rw [hp] at hs0; cases Result.ok_injective hs0
       cases s0 with
       | inl _ =>
+        obtain ⟨_, _, h⟩ := bind_eq_ok h
         obtain ⟨o1, _, h⟩ := bind_eq_ok h
         cases o1 with
         | none => cases Result.ok_injective h; exact ⟨.refl _, .refl _⟩
@@ -375,6 +376,7 @@ private theorem abstract_range_go_growth (p : U32 × U32) :
   intro go ih t e depth cache out h
   obtain ⟨lo, hi⟩ := p
   obtain ⟨s, hs, h⟩ := bind_eq_ok h
+  simp only [hs, bind_ok] at h
   unfold term.Terms.Insts.CoreOpsDerefDerefStorage.deref at hs
   cases Result.ok_injective hs
   simp only [lift, bind_ok] at h
@@ -834,8 +836,8 @@ private theorem instantiate_go_growth (ps us : Slice U32) :
       TermArenaGrowth t out.2.1 := by
   partial_induct term.Terms.instantiate_levels.go
   intro go ih t e cache out call
-  obtain ⟨_, _, call⟩ := bind_eq_ok call
-  simp only [lift, bind_ok] at call
+  obtain ⟨_, hs, call⟩ := bind_eq_ok call
+  simp only [hs, lift, bind_ok] at call
   obtain ⟨m, _, call⟩ := bind_eq_ok call
   split at call
   · obtain ⟨hit, _, call⟩ := bind_eq_ok call

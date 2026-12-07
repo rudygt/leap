@@ -2,7 +2,7 @@
 # Reproduce the Lean 4.36.0-rc2 refinement workspace (`kernel/verification/refinement/`)
 # from a stated `kernel/src` commit in one command:
 #   1. Populate & patch `kernel/verification/refinement/.lake/aeneas` from
-#      `zksecurity/aeneas-pp@03c159c3` + `patches/03-aeneas-pp-lean436.patch`.
+#      `zksecurity/aeneas-pp@2b744668` + `patches/03-aeneas-pp-lean436.patch`.
 #   2. Extract the stated `kernel/src` commit with Charon + Aeneas + `normalize-image.py`
 #      into `kernel/verification/refinement/generated/Kernel/` and write `Generated.stamp`.
 #
@@ -21,7 +21,7 @@ commit=f7b82d7bdb6494ad6be61fb6a1726310570cc2dd
 mode=whole
 apply_probe_patches=0
 setup_only=0
-aeneas_pp_rev=03c159c3d4c1269a5654d4fc290604a59b5a9563
+aeneas_pp_rev=2b7446685e2406e4b67bd3b9d0e42f3e4ed345cd
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -124,6 +124,9 @@ src_digest=$(
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/leap-extract-target}"
 out="$work/out"
 llbc="$CARGO_TARGET_DIR/kernel-${mode}.llbc"
+
+# Required two-read control: confirm repeated calls (direct opaque and through a transparent wrapper) are preserved.
+"$here/check-two-read-control.sh"
 
 KERNEL_DIR="$work/kernel" DEST="$out" LLBC="$llbc" \
   "$here/translate.sh" --mode="$mode" --fix-codegen --keep-templates

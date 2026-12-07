@@ -81,7 +81,8 @@ theorem quotient_primitive_sort_entry {input output : parse.Input} {d : env.Decl
       RawTermDenotes (arenaCell stage.en.t.scope.nodes) d.ty T ∧
       check.Checker.infer_sort stage d.ty true = ok (.Ok l, checked) ∧ output.t = checked.en.t := by
   unfold quotient.check_primitive at run
-  obtain ⟨_, _, run⟩ := bind_eq_ok run
+  obtain ⟨_, liftFlag, run⟩ := bind_eq_ok run
+  simp only [liftFlag, bind_ok] at run
   obtain ⟨count, _, run⟩ := bind_eq_ok run
   by_cases wrong : (alloc.vec.Vec.len d.params != count) = true
   · rw [ite_eq_left_of_eq_true _ _ (eq_true wrong)] at run

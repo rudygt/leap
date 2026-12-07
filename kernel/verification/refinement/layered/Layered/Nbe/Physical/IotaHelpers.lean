@@ -207,6 +207,7 @@ theorem k_constructor_step {W : World} {fs : Proof.Core.Functions}
           exact this.symm
         exact usableBy_trans htyU (h1 ▸ hty'U)
       obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+      simp only [hvw, bind_ok] at h
       obtain ⟨v1, hv1, h⟩ := bind_eq_ok h
       obtain ⟨_, _, _, hsv⟩ := view_val_spec hvw hv1
       cases v1 with
@@ -467,6 +468,7 @@ theorem structure_eta_step {W : World} {fs : Proof.Core.Functions}
   rw [Proof.Core.structure_eta.eq_body] at h
   core_opaque dsimp only [Proof.Core.structure_eta.body] at h
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+  simp only [hvw, bind_ok] at h
   obtain ⟨v1, hv1, h⟩ := bind_eq_ok h
   obtain ⟨_, _, _, hsv⟩ := view_val_spec hvw hv1
   cases v1 with
@@ -606,6 +608,7 @@ theorem structure_eta_step {W : World} {fs : Proof.Core.Functions}
                       exact ⟨G3, hp13, (by receipt)⟩
                     | Ok isProp =>
                       obtain ⟨vw4, hvw4, h⟩ := bind_eq_ok h
+                      simp only [hvw4, bind_ok] at h
                       obtain ⟨rDecl, hrDecl, h⟩ := bind_eq_ok h
                       cases rDecl with
                       | Err e =>
@@ -791,8 +794,7 @@ theorem structure_eta_step {W : World} {fs : Proof.Core.Functions}
                                                     · cases Result.ok_injective hs3
                                                       exact ⟨(fun _ _ hc => by cases hc; exact ⟨G3, hp13, .inl rfl⟩),
                                                         fun _ hc => by cases hc⟩
-                                                    · obtain ⟨vw5, _, hs3⟩ := bind_eq_ok hs3
-                                                      obtain ⟨s4, _, hs3⟩ := bind_eq_ok hs3
+                                                    · obtain ⟨s4, _, hs3⟩ := bind_eq_ok hs3
                                                       split at hs3
                                                       · cases Result.ok_injective hs3
                                                         exact ⟨(fun _ _ hc => by cases hc; exact ⟨G3, hp13, .inl rfl⟩),
@@ -1035,6 +1037,7 @@ theorem fields_are_proofs_step {W : World} {fs : Proof.Core.Functions}
   | Ok pV =>
     obtain ⟨P, hPR, hPSc, hPU, hPEv⟩ := hwhPost
     obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+    simp only [hvw, bind_ok] at h
     obtain ⟨bPi, hbPi, h⟩ := bind_eq_ok h
     cases bPi with
     | false =>
@@ -1802,6 +1805,7 @@ theorem constructor_of_family_step {W : World} {fs : Proof.Core.Functions}
     obtain ⟨E', hE'R, hE'Sc, hE'U, hE'Ev⟩ := hwhPost
     have hE'Uo : UsableBy o (G1.handles.val expW) := usableBy_trans hEU hE'U
     obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+    simp only [hvw, bind_ok] at h
     obtain ⟨v1, hv1, h⟩ := bind_eq_ok h
     obtain ⟨_, _, _, hsv⟩ := view_val_spec hvw hv1
     cases v1 with
@@ -2056,6 +2060,7 @@ theorem same_family_instance_step {W : World} {fs : Proof.Core.Functions}
       have hE'Uo : UsableBy o (G2.handles.val expW) :=
         usableBy_trans hRefR (hG1e ▸ hE'U)
       obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+      simp only [hvw, bind_ok] at h
       obtain ⟨v1, hv1, h⟩ := bind_eq_ok h
       obtain ⟨v2, hv2, h⟩ := bind_eq_ok h
       obtain ⟨_, _, _, hsv1⟩ := view_val_spec hvw hv1

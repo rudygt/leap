@@ -526,6 +526,7 @@ theorem declaration_payload_header {block : parse.artifact.decls.BlockReader}
                                 split at call
                                 · have permitted : allowed = true := by assumption
                                   obtain ⟨_, _, call⟩ := bind_eq_ok call
+                                  obtain ⟨_, _, call⟩ := bind_eq_ok call
                                   split at call
                                   · obtain ⟨key, keyAt, call⟩ := bind_eq_ok call
                                     obtain ⟨_, _, call⟩ := bind_eq_ok call
@@ -646,6 +647,7 @@ theorem replayed_quotient_row_shape {block : parse.artifact.decls.BlockReader}
                               unpack_replay read
                               split at read
                               · rename_i permitted
+                                obtain ⟨_, _, read⟩ := bind_eq_ok read
                                 obtain ⟨_, _, read⟩ := bind_eq_ok read
                                 split at read
                                 · obtain ⟨_, _, read⟩ := bind_eq_ok read
@@ -819,7 +821,7 @@ theorem single_block_calls {block : parse.artifact.decls.BlockReader} {before af
           quotient.check_replayed before row display = ok (.Ok (), checked) := by
       cases round : row.kind <;> rw [round] at tested <;> cases Result.ok_injective tested
       all_goals try (solve | exact ⟨before, (Result.ok_injective checkedAt).symm, by simp⟩)
-      simp only [↓reduceIte] at checkedAt
+      simp only [↓reduceIte, firstAt, bind_ok] at checkedAt
       obtain ⟨display, displayAt, checkedAt⟩ := bind_eq_ok checkedAt
       obtain ⟨⟨status, checked⟩, primitive, checkedAt⟩ := bind_eq_ok checkedAt
       cases status with

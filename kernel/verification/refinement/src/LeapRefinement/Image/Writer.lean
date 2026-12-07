@@ -736,6 +736,7 @@ theorem finish_entries_loop :
     cases Result.ok_injective hn
     simp only [uncurry_apply_pair, lift, Std.bind_ok] at h
     obtain ⟨i3, hi3, h⟩ := bind_eq_ok h
+    simp only [hi3, Std.bind_ok] at h
     rw [arr_index _ _ hcnt] at hi3
     have hi3v : i3.val = widths.getD cnt.val 0 := by rw [← Result.ok_injective hi3]; exact widths_val _ hcnt
     obtain ⟨i4, hi4, h⟩ := bind_eq_ok h
@@ -1049,7 +1050,7 @@ theorem writer_finish_header {W : Type} {wi : Kernel.core.io.write.Write W}
     rw [hi] at hi'; cases Result.ok_injective hi'
     apply u64_ext; rw [p, u64of_val]; rfl
   subst hiv
-  simp only [Std.bind_ok, Array.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter] at h
+  simp only [hi, Std.bind_ok, Array.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter] at h
   have hlens := lens_list hx h17
   obtain ⟨h1, hh1, h⟩ := bind_eq_ok h
   obtain ⟨h2, hh2, h⟩ := bind_eq_ok h

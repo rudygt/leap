@@ -176,6 +176,7 @@ theorem apply_step {W : World} {fs : Proof.Core.Functions}
                 have hns : W.known.nat_succ = some n := by
                   rw [← hinv.world.known]; exact (hbIff.mp rfl).symm
                 obtain ⟨v2, hv2, h⟩ := bind_eq_ok h
+                simp only [hv2, bind_ok] at h
                 obtain ⟨o, ho, h⟩ := bind_eq_ok h
                 cases o with
                 | some bu0 =>

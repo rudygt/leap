@@ -404,6 +404,7 @@ theorem recursor_declarations_ok {G : Ghost} {Δ : Ctx} {ck ck' : check.Checker}
   obtain ⟨⟨reclevels, t⟩, hpl, h⟩ := bind_eq_ok h
   try simp only [Aeneas.Std.uncurry_apply_pair] at h
   obtain ⟨i0, hi0, h⟩ := bind_eq_ok h
+  rw [hi0, bind_ok] at h
   obtain ⟨⟨r, ck1⟩, hbl, h⟩ := bind_eq_ok h
   try simp only [Aeneas.Std.uncurry_apply_pair] at h
   cases r with

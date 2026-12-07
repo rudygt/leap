@@ -36,8 +36,10 @@ theorem generateInnerCut_reached {input out : parse.Input} {inds : Slice inducti
   obtain ⟨m, hm, run⟩ := bind_eq_ok run
   obtain ⟨names, hn, run⟩ := bind_eq_ok run
   obtain ⟨i1, hi1, run⟩ := bind_eq_ok run
+  obtain ⟨paramInd, hParamInd, run⟩ := bind_eq_ok run
   obtain ⟨ps, hps, run⟩ := bind_eq_ok run
   obtain ⟨⟨levels, t⟩, hpl, run⟩ := bind_eq_ok run
+  obtain ⟨safetyInd, hSafetyInd, run⟩ := bind_eq_ok run
   obtain ⟨⟨ctx, input1⟩, hctx, run⟩ := bind_eq_ok run
   obtain ⟨c, hc, run⟩ := bind_eq_ok run
   obtain ⟨⟨store, input2⟩, hst, run⟩ := bind_eq_ok run
@@ -49,7 +51,8 @@ theorem generateInnerCut_reached {input out : parse.Input} {inds : Slice inducti
   refine ⟨⟨ck, inds, ctors, i1.params⟩, ?_, rfl, rfl, (res, ck1, params), hfd, ?_⟩
   · unfold generateInnerCut
     rw [FormerCut.run_liftR_bind hi, FormerCut.run_liftR_bind hm, FormerCut.run_liftR_bind hn,
-      FormerCut.run_liftR_bind hi1, FormerCut.run_liftR_bind hps, FormerCut.run_liftR_bind hpl,
+      FormerCut.run_liftR_bind hi1, FormerCut.run_liftR_bind hParamInd, FormerCut.run_liftR_bind hps,
+      FormerCut.run_liftR_bind hpl, FormerCut.run_liftR_bind hSafetyInd,
       FormerCut.run_liftR_bind hctx, FormerCut.run_liftR_bind hc, FormerCut.run_liftR_bind hst,
       FormerCut.run_liftR_bind ht1, FormerCut.run_liftR_bind hc1, FormerCut.run_liftR_bind hv,
       FormerCut.run_liftR_bind hck, FormerCut.run_throw]

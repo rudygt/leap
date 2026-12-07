@@ -190,9 +190,11 @@ private theorem check_container_levels_loop_cert (ils : Slice U32) (nst : induct
               cases (Prod.mk.inj (Result.ok_injective h)).1
             | Ok val1 =>
               simp only at h
+              obtain ⟨s5, hs5, h⟩ := bind_eq_ok h
+              have hs5v := universe_args_slice hs5
               obtain ⟨⟨index1, t1⟩, hsl1, h⟩ := bind_eq_ok h
               obtain ⟨ht1, hg1⟩ := subst_level_grow hsl1 fun hok' x hx =>
-                hlev t0 (by rw [ht0]) hok' x (by rw [← hs2v]; exact hx)
+                hlev t0 (by rw [ht0]) hok' x (by rw [← hs5v]; exact hx)
               obtain ⟨hok1, hlw1, hinst1, _, hxL1⟩ := hg1 hok0 hlw0 hinst0
               obtain ⟨i2, _, h⟩ := bind_eq_ok h
               obtain ⟨b1, _, h⟩ := bind_eq_ok h

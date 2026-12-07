@@ -216,6 +216,7 @@ theorem string_list_step {W : World} {fs : Proof.Core.Functions}
   intro G Δ en en' s e r hinv hReadS hcall
   core_opaque dsimp only [Proof.Core.string_list.body] at hcall
   obtain ⟨vw, hvw, hcall⟩ := bind_eq_ok hcall
+  simp only [hvw, bind_ok] at hcall
   obtain ⟨v1, hv1, hcall⟩ := bind_eq_ok hcall
   obtain ⟨_, _, _, hsv⟩ := view_val_spec hvw hv1
   have hStrEq : v1 = .Str e := by
@@ -441,8 +442,9 @@ theorem nat_from_whnf_loop_step {W : World} {fs : Proof.Core.Functions}
     subst hbu
     refine ⟨G, EnginePost.refl hinv, n.val, rfl, fun _ _ _ => .asNatLit .whnfRefl⟩
   | none =>
+    obtain ⟨_, hview, hcall⟩ := bind_eq_ok hcall
     obtain ⟨v2, hv2, hcall⟩ := bind_eq_ok hcall
-    obtain ⟨_, _, _, hsv⟩ := view_val_spec hvw hv2
+    obtain ⟨_, _, _, hsv⟩ := view_val_spec hview hv2
     cases v2 with
     | Neutral hd sp =>
       cases hd with
@@ -510,6 +512,7 @@ theorem nat_from_whnf_loop_step {W : World} {fs : Proof.Core.Functions}
                   have hcs : c = s0 := of_decide_eq_true hb1
                   rw [← hinv.world.known, hks, hcs]
               obtain ⟨vw3, hvw3, hcall⟩ := bind_eq_ok hcall
+              simp only [hvw3, bind_ok] at hcall
               obtain ⟨len1, hlen1, hcall⟩ := bind_eq_ok hcall
               split at hcall
               · rename_i hlenEq1

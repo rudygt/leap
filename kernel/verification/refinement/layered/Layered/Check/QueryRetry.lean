@@ -238,7 +238,7 @@ theorem engine_new_wanted {t : term.Terms} {nodes : Option (storage.Base expr_as
   dsimp only at h
   obtain ⟨_, _, h⟩ := bind_eq_ok h
   obtain ⟨⟨_, _, _, _, _, _⟩, _, h⟩ := bind_eq_ok h
-  iterate 9 obtain ⟨_, _, h⟩ := bind_eq_ok h
+  iterate 10 obtain ⟨_, _, h⟩ := bind_eq_ok h
   cases Result.ok_injective h
   rfl
 

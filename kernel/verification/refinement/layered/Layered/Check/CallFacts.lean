@@ -255,12 +255,13 @@ theorem env_new_nameMapFlat {ev : env.Environment} (he : env.Environment.new = R
   obtain ⟨e0, he0, he⟩ := bind_eq_ok he
   iterate 4 obtain ⟨_, _, he⟩ := bind_eq_ok he
   obtain ⟨⟨mNm0, back⟩, hmut, he⟩ := bind_eq_ok he
+  obtain ⟨_, _, he⟩ := bind_eq_ok he
   obtain ⟨mNm1, hmNm1, he⟩ := bind_eq_ok he
   cases Result.ok_injective he
   unfold env.Environment.Insts.CoreDefaultDefault.default at he0
   iterate 2 obtain ⟨_, _, he0⟩ := bind_eq_ok he0
   obtain ⟨mNmDef, hmNmDef, he0⟩ := bind_eq_ok he0
-  iterate 5 obtain ⟨_, _, he0⟩ := bind_eq_ok he0
+  iterate 6 obtain ⟨_, _, he0⟩ := bind_eq_ok he0
   cases Result.ok_injective he0
   unfold alloc.sync.Arc.default at hmNmDef
   have hflDef : mNmDef.flat = none := map_default_flat hmNmDef
@@ -280,7 +281,7 @@ private theorem input_new_parts {threads : core.num.nonzero.NonZero Usize core.n
   unfold parse.Input.new at hnew
   obtain ⟨_, _, hnew⟩ := bind_eq_ok hnew
   obtain ⟨ev, he, hnew⟩ := bind_eq_ok hnew
-  iterate 4 obtain ⟨_, _, hnew⟩ := bind_eq_ok hnew
+  iterate 5 obtain ⟨_, _, hnew⟩ := bind_eq_ok hnew
   obtain ⟨hm, hhm, hnew⟩ := bind_eq_ok hnew
   obtain ⟨c, hc, hnew⟩ := bind_eq_ok hnew
   simp only [lift, alloc.sync.Arc.new, node_memo.NodeMemo.Insts.CoreDefaultDefault.default, bind_ok] at hnew

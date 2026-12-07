@@ -1084,6 +1084,7 @@ private theorem closed_loop_loop_spec {W G Δ} {en₀ : nbe.Engine}
       | false =>
         simp only [Bool.false_eq_true, ↓reduceIte] at hs1
         obtain ⟨v6, hv6, hs1⟩ := bind_eq_ok hs1
+        simp only [hv6, bind_ok] at hs1
         obtain ⟨v7, hv7, hs1⟩ := bind_eq_ok hs1
         obtain ⟨s2, hs2, hs1⟩ := bind_eq_ok hs1
         obtain ⟨s3, hs3, hs1⟩ := bind_eq_ok hs1
@@ -1606,6 +1607,7 @@ theorem Inv.of_string_parts {W G Δ} {en en' : nbe.Engine}
     exact ⟨rfl, (by receipt)⟩
   | Ok ch =>
     obtain ⟨v1, hv1, h⟩ := bind_eq_ok h
+    simp only [hv1, bind_ok] at h
     obtain ⟨r1, hr1, h⟩ := bind_eq_ok h
     cases r1 with
     | Err e =>

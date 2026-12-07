@@ -461,6 +461,7 @@ theorem apply_many_loop_step {W : World} {fs : Proof.Core.Functions}
                     rw [← hinv.world.known]; exact (hbIff.mp rfl).symm
                   obtain ⟨v2, hv2, hs⟩ := bind_eq_ok hs
                   obtain ⟨v3, hv3, hs⟩ := bind_eq_ok hs
+                  simp only [hv2, hv3, bind_ok] at hs
                   obtain ⟨opt, hopt, hs⟩ := bind_eq_ok hs
                   have hgetV3 : args.val[i.val]? = some v3 := slice_index_usize_eq' hv3
                   obtain ⟨a_i, hgetA, hv3R⟩ := forall₂_getElem_some' hargs hgetV3

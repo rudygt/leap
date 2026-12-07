@@ -63,6 +63,7 @@ theorem eval_memo_step {W : World} {fs : Proof.Core.Functions}
   intro G Δ en en' env1 e σ r hinv hrep hbel hallow h
   core_opaque dsimp only [Proof.Core.eval_memo.body] at h
   obtain ⟨vw, hvw, h⟩ := bind_eq_ok h
+  simp only [hvw, bind_ok] at h
   obtain ⟨m, hm, h⟩ := bind_eq_ok h
   by_cases hgt : m.free > 0#u32
   · rw [ite_eq_left_of_eq_true _ _ (eq_true hgt)] at h
@@ -183,6 +184,7 @@ theorem eval_memo_step {W : World} {fs : Proof.Core.Functions}
             exact Derives.eval_agree (hev' Δ' hcur (hKeyUsable Δ' hΔ')) rfl hAgree hRestr
       · -- `keyEnv < first_trial_env`: `s.eval` cache hit/miss
         obtain ⟨key, hkey, h⟩ := bind_eq_ok h
+        simp only [hkey, bind_ok] at h
         obtain ⟨o, ho, h⟩ := bind_eq_ok h
         cases o with
         | some v1 =>

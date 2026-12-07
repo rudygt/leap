@@ -220,6 +220,7 @@ theorem storage_node_none {s s' : scope_backend.Storage} {node : expr_ast.Node} 
           | some _ => cases Result.ok_injective hsm
         · cases Result.ok_injective hsm
       | inl _ =>
+        obtain ⟨_, _, h⟩ := bind_eq_ok h
         obtain ⟨o, _, h⟩ := bind_eq_ok h
         cases o with
         | none => cases Result.ok_injective h; rfl

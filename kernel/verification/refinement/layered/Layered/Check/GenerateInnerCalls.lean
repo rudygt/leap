@@ -121,6 +121,7 @@ theorem generate_inner_calls {inp out : parse.Input} {inds ctors names decls rec
     core.iter.traits.iterator.Iterator.map.default, check.Checker.into_parts, nbe.Engine.into_parts] at run
   obtain ⟨table, collectEq, run⟩ := bind_eq_ok run
   obtain ⟨i, at0, run⟩ := bind_eq_ok run
+  simp only [at0, bind_ok] at run
   obtain ⟨ps, clone0, run⟩ := bind_eq_ok run
   obtain ⟨⟨levels, t⟩, paramsEq, run⟩ := bind_eq_ok run
   obtain ⟨⟨ctx1, cap1⟩, capEq1, run⟩ := bind_eq_ok run
@@ -129,6 +130,7 @@ theorem generate_inner_calls {inp out : parse.Input} {inds ctors names decls rec
   have termsSame1 := take_terms termsEq1
   subst terms1
   obtain ⟨vp1, clone1, run⟩ := bind_eq_ok run
+  simp only [clone1, bind_ok] at run
   obtain ⟨ck1, open1, run⟩ := bind_eq_ok run
   obtain ⟨⟨r1, end1, params⟩, formers, run⟩ := bind_eq_ok run
   obtain ⟨ls, lsEq1, run⟩ := bind_eq_ok run
