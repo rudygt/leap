@@ -34,15 +34,20 @@ pub(crate) enum KeySupport {
     Sparse,
 }
 
+const KEY_SUPPORT_MASK: u8 = 0b11;
+/// Set only during monotonic whole-stream import when every `Const`, `Proj`, `Nat`, and `Str`
+/// reachable from this node had its dependency already installed in the monotonic environment.
+const DEPS_OK_BIT: u8 = 1 << 2;
+
 impl KeySupport {
     #[inline(always)]
-    fn classify(bound: u16, mask: u64) -> Self {
+    fn classify_bits(bound: u16, mask: u64) -> u8 {
         if bound == 0 {
-            Self::Closed
+            0
         } else if mask == ALL_VARIABLES {
-            Self::Sparse
+            2
         } else {
-            Self::Masked
+            1
         }
     }
 }
@@ -53,12 +58,16 @@ pub(crate) struct Meta {
     /// Exact support mask, or the full loose bound when `short_bound` is saturated.
     support_or_bound: u64,
     short_bound: u16,
-    key_support: KeySupport,
+    /// Low 2 bits: `KeySupport` (0 = Closed, 1 = Masked, 2 = Sparse).
+    /// Bit 2 (`DEPS_OK_BIT`): monotonic-import dependency-checked bit.
+    flags: u8,
     /// One more than the greatest local (0 when there is none).
     pub free: u32,
     /// Whether a sort or constant in it mentions a universe parameter.
     pub polymorphic: bool,
 }
+
+const _: () = assert!(std::mem::size_of::<Meta>() == 16);
 
 impl Meta {
     #[inline]
@@ -73,10 +82,25 @@ impl Meta {
         Self {
             support_or_bound,
             short_bound,
-            key_support: KeySupport::classify(short_bound, mask),
+            flags: KeySupport::classify_bits(short_bound, mask),
             free,
             polymorphic,
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn deps_ok(self) -> bool {
+        (self.flags & DEPS_OK_BIT) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn with_deps_ok(mut self, ok: bool) -> Self {
+        if ok {
+            self.flags |= DEPS_OK_BIT;
+        } else {
+            self.flags &= !DEPS_OK_BIT;
+        }
+        self
     }
 
     /// Metadata for an application or a binder. When both bounds fit in
@@ -84,6 +108,7 @@ impl Meta {
     #[inline]
     pub(crate) fn combine(self, body: Self, binder: bool, free: u32) -> Self {
         let polymorphic = self.polymorphic | body.polymorphic;
+        let deps_bit = (self.flags & body.flags) & DEPS_OK_BIT;
         if self.short_bound != u16::MAX && body.short_bound != u16::MAX {
             let right_mask = if binder {
                 under(body.support_or_bound)
@@ -95,7 +120,7 @@ impl Meta {
             let mask = self.support_or_bound | right_mask;
             return Self {
                 short_bound,
-                key_support: KeySupport::classify(short_bound, mask),
+                flags: KeySupport::classify_bits(short_bound, mask) | deps_bit,
                 support_or_bound: mask,
                 free,
                 polymorphic,
@@ -108,13 +133,18 @@ impl Meta {
         };
         // At least one child has a wide bound, so its mask remains saturated
         // even if lowering the bound puts the parent in the short range.
-        Self::new(loose, ALL_VARIABLES, free, polymorphic)
+        Self::new(loose, ALL_VARIABLES, free, polymorphic).with_deps_ok(deps_bit != 0)
     }
 
     /// The second field is the exact projection mask when the tag is Masked.
     #[inline]
     pub(crate) fn key_support(self) -> (KeySupport, u64) {
-        (self.key_support, self.support_or_bound)
+        let ks = match self.flags & KEY_SUPPORT_MASK {
+            0 => KeySupport::Closed,
+            1 => KeySupport::Masked,
+            _ => KeySupport::Sparse,
+        };
+        (ks, self.support_or_bound)
     }
 
     /// The loose bound saturated at 65535. Comparisons with smaller bounds
@@ -307,7 +337,7 @@ impl Store for Storage {
         }
         let candidate = make_node(shape)?;
         // Non-rigid nodes inherit the disjunction of their child flags.
-        self.node(candidate, false, true)
+        self.node(candidate, false, true, false)
     }
 }
 
@@ -367,8 +397,9 @@ impl Storage {
         Some(index)
     }
     /// The metadata of a node with these children; `leaf` is whether a sort
-    /// or constant mentions universe parameters.
-    fn meta_of(&self, node: &Node, leaf: bool) -> Option<Meta> {
+    /// or constant mentions universe parameters; `leaf_deps_ok` is whether a leaf
+    /// or `Proj`'s own constant dependency is already verified in a monotonic stream.
+    fn meta_of(&self, node: &Node, leaf: bool, leaf_deps_ok: bool) -> Option<Meta> {
         let m = |e: &u32| self.meta[*e as usize];
         Some(match node {
             Node::Bound(i) => Meta::new(
@@ -376,7 +407,8 @@ impl Storage {
                 if *i < 64 { 1 << i } else { ALL_VARIABLES },
                 0,
                 false,
-            ),
+            )
+            .with_deps_ok(leaf_deps_ok),
             Node::App(a, b) => {
                 let (a, b) = (m(a), m(b));
                 a.combine(b, false, max_free(a.free, b.free))
@@ -393,13 +425,18 @@ impl Storage {
                     max_free(a.free, max_free(v.free, b.free)),
                     a.polymorphic || v.polymorphic || b.polymorphic,
                 )
+                .with_deps_ok(a.deps_ok() && v.deps_ok() && b.deps_ok())
             }
-            Node::Proj(_, _, a) => m(a),
+            Node::Proj(_, _, a) => {
+                let ma = m(a);
+                ma.with_deps_ok(leaf_deps_ok && ma.deps_ok())
+            }
             Node::Free(i) => Meta { free: i.checked_add(1)?, ..Meta::default() },
             Node::Sort(_) | Node::Const(..) => Meta {
                 polymorphic: leaf,
                 ..Meta::default()
-            },
+            }
+            .with_deps_ok(leaf_deps_ok),
             Node::Nat(_) | Node::Str(_) => Meta::default(),
         })
     }
@@ -438,7 +475,7 @@ impl Storage {
     }
     /// The node equal to `node`, appending it if there is none; `hints` is
     /// whether to look for an equal one and record it for later lookups.
-    fn node(&mut self, node: Node, leaf: bool, use_hints: bool) -> Option<u32> {
+    fn node(&mut self, node: Node, leaf: bool, use_hints: bool, leaf_deps_ok: bool) -> Option<u32> {
         if let Node::Free(var) = &node {
             return self.free_variable(*var);
         }
@@ -458,7 +495,7 @@ impl Storage {
             }
         }
         let index = next_index(self.nodes.len())?;
-        let meta = self.meta_of(&node, leaf)?;
+        let meta = self.meta_of(&node, leaf, leaf_deps_ok)?;
         self.nodes.push(node);
         self.meta.push(meta);
         if use_hints {
@@ -480,13 +517,13 @@ impl Storage {
             return None;
         }
         let leaf = crate::verified_leaf_scope::parameters(&node, levels);
-        self.node(node, leaf, true)
+        self.node(node, leaf, true, false)
     }
     /// Intern a node whose universe references and leaf metadata were validated by the artifact reader.
     pub(crate) fn construct_artifact(&mut self, node: Node, polymorphic_leaf: bool) -> Option<u32> {
-        self.node(node, polymorphic_leaf, true)
+        self.node(node, polymorphic_leaf, true, false)
     }
-    pub(crate) fn import(&mut self, node: Node, levels: &Arena<crate::level_ast::Univ>, use_hints: bool) -> Option<u32> {
+    pub(crate) fn import(&mut self, node: Node, levels: &Arena<crate::level_ast::Univ>, use_hints: bool, leaf_deps_ok: bool) -> Option<u32> {
         if !crate::verified_leaf_scope::levels_before(&node, levels.len()) {
             return None;
         }
@@ -496,7 +533,7 @@ impl Storage {
                 node,
                 Node::Bound(_) | Node::Sort(_) | Node::Const(..) | Node::Nat(_) | Node::Str(_)
             );
-        self.node(node, leaf, hints)
+        self.node(node, leaf, hints, leaf_deps_ok)
     }
     pub(crate) fn freeze(&mut self) -> bool {
         self.nodes.freeze()
@@ -665,14 +702,14 @@ mod tests {
     #[test]
     fn same_node_with_different_parameter_flags_keeps_newest_eligible_id() {
         let mut store = Storage::default();
-        let first = store.node(Node::Sort(0), false, true).unwrap();
+        let first = store.node(Node::Sort(0), false, true, false).unwrap();
         let checkpoint = store.nodes.len();
-        let second = store.node(Node::Sort(0), true, true).unwrap();
+        let second = store.node(Node::Sort(0), true, true, false).unwrap();
         assert_ne!(first, second);
-        assert_eq!(store.node(Node::Sort(0), false, true), Some(second));
+        assert_eq!(store.node(Node::Sort(0), false, true, false), Some(second));
         assert!(store.freeze());
         assert!(store.rewind(checkpoint));
-        assert_eq!(store.node(Node::Sort(0), false, true), Some(first));
-        assert_eq!(store.node(Node::Sort(0), true, true), Some(second));
+        assert_eq!(store.node(Node::Sort(0), false, true, false), Some(first));
+        assert_eq!(store.node(Node::Sort(0), true, true, false), Some(second));
     }
 }
