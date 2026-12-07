@@ -324,7 +324,9 @@ structure InputReady (fullInd : Bool) (ij : InputJournal) (inp : parse.Input) (d
   context, at the input's environment, which agrees with the batch's on the declaration map, the name map and the name
   cells (`submit_jobs_ok`), so their static worlds coincide (`staticWorld_congr_env_cells`). The calls between the
   dispatch and the join move it as they move the pool's stores. At the settle the batch's jobs stop being readers, so
-  the joined store stays eligible in the pool. -/
+  the joined store stays eligible in the pool. The calls covered are the session calls; the view calls (`base_owner`,
+  `enter_module` with its partial-axiom mask) are not among them, and an alphabet that adds them moves this field
+  through them too. -/
   returned : ∀ dd ∈ inp.pending.val, ∀ s lr pan cov,
     dd.handle.wait = Result.ok (.Ok (.Ok (), s, lr, pan, cov)) → StorePoolEntryOK inp d.rows s
   checks : (∀ W' ev', NativeOK W' ⟨inp.checks, ev'⟩ → StoreInv W' Ghost.init inp.checks ev') ∧

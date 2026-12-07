@@ -44,6 +44,7 @@ Fields of `OpenObligations` (`Obligations.lean`, `SemanticObligations.lean`, `Se
 | `rollbackOk` | `input_rollback_world` (`Transaction.lean:989`) | the busy case (`finish` before rewinding); PhysInv's per-frame snapshot agreement (`EnvJournaled`) with the checkpoint event | W4 | 2 |
 | `whnfOk`, `inferOk`, `defEqOk` | `whnf_under_sound` (`QueryRead.lean:574`), `infer_under_sound` (`QueryRead.lean:775`), `is_def_eq_under_sound` (`Query.lean:1251`) | drained, `MapSame` and `ArenasKeep` read off them | W4 | 2 |
 | `whnfErr`, `inferErr`, `defEqErr` | the queries' opening flush | the split into drained-after-flush and poisoned | W4 | 2 |
+| `flushOk` and `declareOk` with a batch pending | `InputReady.returned` (`layered/Layered/Session/Reach.lean`), `FlushOwnerFrame.pool_entry_keep` (`layered/Layered/Session/ReachFlush.lean`), `submit_jobs_results` (`FlushWorkers.lean`) | `returned` at the dispatch from `submit_jobs_results`; `StorePoolEntryOK.extend`, `storePool_extend_rows` (`PoolGrowth.lean`) per store with the pending batch kept, for declare's context capture; the settle of the pending batch | W4 | 2 |
 
 ## Semantic fields (23)
 
