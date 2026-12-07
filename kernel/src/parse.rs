@@ -3001,9 +3001,9 @@ pub(crate) const STACK_BYTES: usize = 1 << 30;
 const STORE_BYTES: usize = 216 << 20;
 /// Smaller per-worker store budget while streaming concurrently with ingest (before
 /// ingest tables are released at EOF), keeping mid-stream RSS within the EOF peak.
-const STREAM_STORE_BYTES: usize = 64 << 20;
+const STREAM_STORE_BYTES: usize = 160 << 20;
 /// Minimum queued declarations before dispatching a streaming batch during `read_inner`.
-const STREAM_BATCH: usize = 49_152;
+const STREAM_BATCH: usize = 65_536;
 /// Hard cap on un-frozen expression tail nodes while a streaming batch is in flight.
 const MAX_TAIL_NODES: usize = 3_500_000;
 /// Minimum batch size to reorder by dependencies.
