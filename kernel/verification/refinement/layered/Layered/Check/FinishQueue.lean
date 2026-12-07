@@ -5,6 +5,7 @@ import Layered.Check.FlushFrames
 set_option autoImplicit false
 
 open Aeneas Aeneas.Std Result Kernel Leap.Refinement.Fixpoint
+open Leap.EndStatement (arenaCell)
 
 namespace Layered.Check
 
@@ -264,6 +265,23 @@ theorem flush_queue {inp out : parse.Input} {r : core.result.Result Unit (error_
     · obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
       exact qc
 
+/-- `e'` has `e`'s declaration map, name maps, checking cache and name cells. -/
+def EnvKept (e' e : env.Environment) : Prop :=
+  e'.decls = e.decls ∧ e'.name_map = e.name_map ∧ e'.name_intern = e.name_intern ∧
+    e'.checking_cache = e.checking_cache ∧ (∀ k, arenaCell e'.names k = arenaCell e.names k) ∧
+    ∀ k, arenaCell e'.name_keys k = arenaCell e.name_keys k
+
+theorem EnvKept.refl (e : env.Environment) : EnvKept e e := ⟨rfl, rfl, rfl, rfl, fun _ => rfl, fun _ => rfl⟩
+
+theorem EnvKept.trans {a b c : env.Environment} (h : EnvKept a b) (j : EnvKept b c) : EnvKept a c :=
+  ⟨h.1.trans j.1, h.2.1.trans j.2.1, h.2.2.1.trans j.2.2.1, h.2.2.2.1.trans j.2.2.2.1,
+    fun k => (h.2.2.2.2.1 k).trans (j.2.2.2.2.1 k), fun k => (h.2.2.2.2.2 k).trans (j.2.2.2.2.2 k)⟩
+
+theorem EnvKept.retire {ev ev' : env.Environment} {lease : env.SnapshotLease}
+    (h : env.Environment.retire_snapshot ev lease = Result.ok ev') : EnvKept ev' ev := by
+  obtain ⟨d, m, i, c, -, -, -, -, n, k⟩ := retire_snapshot_framing h
+  exact ⟨d, m, i, c, n, k⟩
+
 /-- A recheck writes only the terms, the release bit and the pool. -/
 theorem recheck_fields {a b : parse.Input} {batch : parse.PendingBatch} {seen : Slice Bool} {before : Usize}
     {o : Option (error_ast.Error error.Diagnostic)} (h : parse.Input.recheck a batch seen before = Result.ok (o, b)) :
@@ -289,12 +307,12 @@ theorem recheck_fields {a b : parse.Input} {batch : parse.PendingBatch} {seen : 
     rw [hrest]
 
 /-- A returned settlement, on either verdict, writes only the joined terms, the retired environment, the queues, the
-pool and the release bit. -/
+pool and the release bit; the retired environment keeps the maps, the cache and the name cells. -/
 theorem finish_fields {a b : parse.Input} {r : core.result.Result Unit (error_ast.Error error.Diagnostic)}
     (h : parse.Input.finish a = Result.ok (r, b)) :
     b = { a with
       t := b.t, env := b.env, pending := b.pending, pending_batch := b.pending_batch, stores := b.stores,
-      large_checking_release := b.large_checking_release } := by
+      large_checking_release := b.large_checking_release } ∧ EnvKept b.env a.env := by
   unfold parse.Input.finish at h
   simp only [core.mem.replace, Aeneas.Std.uncurry_apply_pair] at h
   obtain ⟨⟨_, self1⟩, hset, h⟩ := bind_eq_ok h
@@ -347,16 +365,16 @@ theorem finish_fields {a b : parse.Input} {r : core.result.Result Unit (error_as
   | none =>
     obtain ⟨⟨_, _⟩, _, hset⟩ := bind_eq_ok hset
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hset)
-    rfl
+    exact ⟨rfl, EnvKept.refl _⟩
   | some _ =>
     obtain ⟨self3, hrel, hset⟩ := bind_eq_ok hset
     obtain ⟨⟨_, _⟩, _, hset⟩ := bind_eq_ok hset
     obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hset)
     unfold parse.Input.release_batch at hrel
     simp only [core.mem.drop, bind_ok] at hrel
-    obtain ⟨_, _, hrel⟩ := bind_eq_ok hrel
+    obtain ⟨e, he, hrel⟩ := bind_eq_ok hrel
     cases Result.ok_injective hrel
-    rfl
+    exact ⟨rfl, EnvKept.retire he⟩
 
 /-- Joining abandoned workers writes only the terms, the pool and the release bit. -/
 theorem join_abandoned_fields : ∀ (iter : alloc.vec.into_iter.IntoIter parse.Dispatched) (a b : parse.Input),
@@ -475,7 +493,7 @@ theorem submit_fields {a b : parse.Input} {sb : Usize} {r : core.result.Result U
       pending := pend, pending_batch := pb } := by
   unfold parse.Input.submit at h
   obtain ⟨⟨r0, self1⟩, hfin, h⟩ := bind_eq_ok h
-  have f1 := finish_fields hfin
+  have f1 := (finish_fields hfin).1
   cases r0 with
   | Err _ =>
     obtain ⟨-, rfl⟩ := Prod.mk.inj (Result.ok_injective h)
@@ -532,7 +550,7 @@ theorem flush_fields {inp out : parse.Input} {r : core.result.Result Unit (error
         obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hcal2)
         simp at hand1
         rw [hand1.2] at hfin5
-        rw [finish_fields hfin5]
+        rw [(finish_fields hfin5).1]
         exact ⟨_, _, _, _, _, _, _, _, rfl⟩
     obtain ⟨_, _, _, _, _, _, _, _, rfl⟩ := hc
     unfold parse.transaction.Input.transaction_result at h
