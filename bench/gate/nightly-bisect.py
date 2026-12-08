@@ -6,7 +6,7 @@ from stock's), a module of Lean core (it failed, or built incompatible with stoc
 measure of the memory milestone (verdict.py's milestone: it grew past its limit over the previous night's; a probe
 builds the milestone at the commit and compares with that night's result).
 Items of one shard with the same first line (select.py's signature) share one representative, at most REPS per shard.
-Each probe (shard-probe.sh, on a gate VM, in a checkout of the probed commit with main's shard-probe.sh beside) builds a
+Each probe (shard-probe.sh, on a fresh stateless xlarge VM via stateless-run.sh, in a checkout of the probed commit with main's shard-probe.sh beside) builds a
 shard's representatives with their closures in the shard's workspace, runs its tests, or builds Lean core's
 representatives from source, and judges them as verdict.py does. Both endpoints first: a representative that passes at
 OUT's revision is not reproduced, one that fails at the previous nightly's revision too fails through the data. The
@@ -95,8 +95,8 @@ def judge(part, item, d):
 
 
 def probe(out, commit, part, items, again):
-    """{item: fails} at commit for part's items (one remote-run on a gate VM); with again, a repeat of that probe, in a
-    directory of its own."""
+    """{item: fails} at commit for part's items (one stateless run on an ephemeral xlarge VM); with again, a repeat of
+    that probe, in a directory of its own."""
     d = out / 'bisect' / commit[:12] / (f'{part}.again' if again else part)
     if not d.exists():
         tree = tempfile.mkdtemp(prefix='nightly-probe.')
@@ -107,18 +107,30 @@ def probe(out, commit, part, items, again):
             (Path(tree) / 'bench/gate/shard-probe.sh').chmod(0o755)
             if part in MILESTONE:
                 args = [str(d), 'milestone', 'user' if part.endswith('-user') else 'root']
+                profile, build_mode = 'milestone', 'measure'
+            elif part in WORKSPACES:
+                ws = WORKSPACES[part]
+                args = [str(d), 'mathlib', ws] + sorted(items)
+                profile, build_mode = (f'mathlib:{ws}' if ws else 'mathlib'), 'release'
             else:
-                args = [str(d), *(('mathlib', WORKSPACES[part]) if part in WORKSPACES else (part,))] + sorted(items)
+                args = [str(d), part] + sorted(items)
+                profile, build_mode = 'core-tests', 'release'
             d.parent.mkdir(parents=True, exist_ok=True)
-            env = {**{k: v for k, v in os.environ.items() if k != 'REMOTE_VM'}, 'REMOTE_TYPE': 'xlarge'}
-            if part in MILESTONE:
-                # The milestone builds with the measured build, as nightly.sh's shard does.
-                env['REMOTE_BUILD'] = 'measure'
+            lib = HERE.parent / 'remote/lib.sh'
+            gen = subprocess.check_output(
+                ['bash', '-c', f'source "{lib}" && shared_newest_for "$1"', '_', commit], text=True).strip()
             with open(f'{d}.log', 'w') as log:
-                # Main's remote-run, whose pool and seed rules are current, on the probed commit's tree: an older
-                # commit's own would ask the VMs for shared data the pool no longer keeps.
-                subprocess.run([str(HERE.parent / 'remote/remote-run'), 'bench/gate/shard-probe.sh', *args], cwd=tree, stdout=log,
-                               stderr=subprocess.STDOUT, env=env)
+                subprocess.run([
+                    str(HERE / 'stateless-run.sh'),
+                    '--name', f'nightly-bisect-{part}',
+                    '--profile', profile,
+                    '--sha', commit,
+                    '--out', str(d),
+                    '--gen', gen,
+                    '--build', build_mode,
+                    '--overlay', tree,
+                    '--', 'bench/gate/shard-probe.sh', *args,
+                ], cwd=REPO, stdout=log, stderr=subprocess.STDOUT)
         finally:
             git('worktree', 'remove', '--force', tree)
     return {i: judge(part, i, d) for i in items}

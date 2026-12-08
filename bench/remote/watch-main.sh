@@ -153,6 +153,24 @@ leap_prune() {
     "$repo/bench/remote/shared-write" python3 -B "$repo/bench/remote/leap-prune.py" prune || true
 }
 
+# stateless_refresh: refresh the stateless CI/nightly base snapshot (`leap-ci-base`) when the Lean toolchain,
+# Cargo.lock, or stateless-base.sh changed, and ensure pre-packed shard archives exist for the current generation.
+stateless_refresh() {
+  local repo=$HOME/code/leap gen
+  if [ -x "$repo/bench/gate/stateless-base.sh" ] && ! systemctl --user is-active -q stateless-base-refresh; then
+    if ! "$repo/bench/gate/stateless-base.sh" check; then
+      systemd-run --user --unit=stateless-base-refresh --collect -q -p WorkingDirectory="$repo" -E PATH="$PATH" -E HOME="$HOME" \
+        "$repo/bench/gate/stateless-base.sh" || true
+    fi
+  fi
+  gen=$(shared_generation)
+  if [ -x "$repo/bench/gate/stateless-archives.sh" ] && [ -d "$GENERATIONS/$gen" ] && [ ! -f "$R/stateless/gen-$gen/.ready" ] &&
+    ! systemctl --user is-active -q stateless-archives; then
+    systemd-run --user --unit=stateless-archives --collect -q -p WorkingDirectory="$repo" -E PATH="$PATH" -E HOME="$HOME" \
+      "$repo/bench/gate/stateless-archives.sh" "$gen" || true
+  fi
+}
+
 # wake_sweep: remote-job's wake in the background, one at a time: its webhook tries take minutes when hooks fail, which
 # would hold up the idle stops and validations of this loop.
 wake_sweep() {
@@ -164,7 +182,7 @@ main() {
   source "$repo/bench/remote/lib.sh"
   while :; do
     n=$((n + 1))
-    [ $((n % 10)) != 1 ] || { budget_warn; "$REMOTE_DIR/host-disk.sh" || true; python3 -B "$repo/bench/dashboard/collect.py" > /dev/null || true; stock_baselines; spend; "$REMOTE_DIR/remote-job" gc || true; python3 -B "$REMOTE_DIR/deps-prune.py" > /dev/null || true; leap_prune; wake_sweep; }
+    [ $((n % 10)) != 1 ] || { budget_warn; "$REMOTE_DIR/host-disk.sh" || true; python3 -B "$repo/bench/dashboard/collect.py" > /dev/null || true; stock_baselines; spend; "$REMOTE_DIR/remote-job" gc || true; python3 -B "$REMOTE_DIR/deps-prune.py" > /dev/null || true; leap_prune; stateless_refresh; wake_sweep; }
     pool_keepalive
     stop_idle
     [ $((n % 5)) != 3 ] || busy_sample &

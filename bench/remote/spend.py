@@ -41,6 +41,10 @@ def role(vm, name):
         return 'kernel' if owners[vm] == 'kernel' else 'worker ' + owners[vm]
     if name.startswith('leap-kernel-') or (R / f'kernel-seed-{vm}.log').exists():
         return 'kernel'
+    if name.startswith('leap-ci-'):
+        return 'ci'
+    if name.startswith('leap-nightly-'):
+        return 'nightly'
     return 'other ' + (name or 'deleted')
 
 
@@ -90,6 +94,11 @@ if (OUT / 'vms.tsv').exists():
     for line in (OUT / 'vms.tsv').read_text().splitlines():
         vm, typ, name = line.split('\t')
         seen[vm] = (typ, name)
+if (R / 'stateless/vms.tsv').exists():
+    for line in (R / 'stateless/vms.tsv').read_text().splitlines():
+        parts = line.split('\t')
+        if len(parts) >= 3 and parts[0].startswith('bx_'):
+            seen[parts[0]] = (parts[1], parts[2])
 for s in boat('list')['sandboxes']:
     seen[s['id']] = (s['type'], s.get('name') or '')
 (OUT / 'vms.tsv').write_text(''.join(f'{vm}\t{t}\t{n}\n' for vm, (t, n) in sorted(seen.items())))

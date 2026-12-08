@@ -7,7 +7,7 @@
 #           runs what was submitted, and its outputs come back to the checkout (made again from the snapshot if it is
 #           gone).
 #   submit-land  the same for `land BRANCH` (land submit BRANCH) of a branch pushed to origin, which it merges and
-#           pushes with no checkout of it, and resumes the stopped gate VMs for its CI (gate_warm); the event says
+#           pushes with no checkout of it; the event says
 #           whether it is on main (`landed`) or why it was refused.
 #   status  the job's state (queued, syncing, running, collecting, then done or failed with its exit status, or
 #           cancelled), its command, directory, VM and times.
@@ -88,9 +88,6 @@ case ${1:-} in
       echo "remote-run submit: starting the job's unit leap-job-$id failed" >&2
       exit 1
     }
-    # A landing's CI follows its merge and compile check within minutes: the stopped gate VMs resume meanwhile (land
-    # warm), so that its shards wait out less of their disks' restore.
-    [ "$kind" != land ] || gate_warm
     echo "$id"
     ;;
   status)
