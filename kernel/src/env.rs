@@ -147,10 +147,20 @@ impl CompactNameIntern {
         ((h >> 32) ^ h) as u32
     }
     #[inline(always)]
-    fn hash_num(pre: Name, n: &BigUint) -> u32 {
+    fn hash_num_u64(pre: Name, n: u64) -> u32 {
         use std::hash::BuildHasher;
         let h = rustc_hash::FxBuildHasher.hash_one((2u8, pre, n));
         ((h >> 32) ^ h) as u32
+    }
+    #[inline(always)]
+    fn hash_num(pre: Name, n: &BigUint) -> u32 {
+        if let Some(u) = n.to_u64() {
+            Self::hash_num_u64(pre, u)
+        } else {
+            use std::hash::BuildHasher;
+            let h = rustc_hash::FxBuildHasher.hash_one((3u8, pre, n));
+            ((h >> 32) ^ h) as u32
+        }
     }
     #[inline(always)]
     fn insert_raw(&mut self, h: u32, name: Name) {
@@ -184,6 +194,152 @@ impl CompactNameIntern {
     }
 }
 
+/// Compact 1-bit-per-name mirror of `Environment::decls.contains_key(&n)` with LIFO undo frames
+/// for `save_decls` and `begin_transaction`. Invalidated (`None`) whenever `decls_mut` exposes
+/// the underlying map for arbitrary mutation.
+#[derive(Default)]
+struct DeclaredBits {
+    words: Vec<u64>,
+    frames: Vec<usize>,
+    undo: Vec<(Name, bool)>,
+}
+impl DeclaredBits {
+    fn reserve(&mut self, names_est: usize) {
+        let need = (names_est + 63) >> 6;
+        if self.words.len() < need {
+            self.words.reserve(need - self.words.len());
+        }
+    }
+    #[inline(always)]
+    fn contains(&self, n: Name) -> bool {
+        let idx = (n >> 6) as usize;
+        if idx >= self.words.len() {
+            return false;
+        }
+        ((self.words[idx] >> (n & 63)) & 1) != 0
+    }
+    #[inline(always)]
+    fn set(&mut self, n: Name) {
+        let idx = (n >> 6) as usize;
+        let bit = 1u64 << (n & 63);
+        if idx >= self.words.len() {
+            self.words.resize(idx + 1, 0);
+        }
+        let w = &mut self.words[idx];
+        if (*w & bit) == 0 {
+            *w |= bit;
+            if !self.frames.is_empty() {
+                self.undo.push((n, false));
+            }
+        }
+    }
+    #[inline(always)]
+    fn clear(&mut self, n: Name) {
+        let idx = (n >> 6) as usize;
+        if idx >= self.words.len() {
+            return;
+        }
+        let bit = 1u64 << (n & 63);
+        let w = &mut self.words[idx];
+        if (*w & bit) != 0 {
+            *w &= !bit;
+            if !self.frames.is_empty() {
+                self.undo.push((n, true));
+            }
+        }
+    }
+    fn begin(&mut self) {
+        self.frames.push(self.undo.len());
+    }
+    fn commit(&mut self) {
+        self.frames.pop().expect("unmatched declared_bits commit");
+        if self.frames.is_empty() {
+            self.undo.clear();
+        }
+    }
+    fn rollback(&mut self) {
+        let start = self.frames.pop().expect("unmatched declared_bits rollback");
+        while self.undo.len() > start {
+            let (n, prev) = self.undo.pop().unwrap();
+            let idx = (n >> 6) as usize;
+            let bit = 1u64 << (n & 63);
+            if prev {
+                self.words[idx] |= bit;
+            } else {
+                self.words[idx] &= !bit;
+            }
+        }
+    }
+}
+
+/// Compact 2-bit-per-name flags mirroring immutable properties of interned names:
+/// bit `2*i`: `has_root(i, "_nested")`;
+/// bit `2*i + 1`: `has_root(i, "_nested") || is_rec_candidate(i) || is_tracked_display(i)`.
+#[derive(Default)]
+struct NameFlags {
+    words: Vec<u64>,
+    len: usize,
+}
+impl NameFlags {
+    fn new_with_root() -> Self {
+        Self { words: vec![0], len: 1 }
+    }
+    fn reserve(&mut self, names_est: usize) {
+        let need = (names_est + 31) >> 5;
+        if self.words.len() < need {
+            self.words.reserve(need - self.words.len());
+        }
+    }
+    #[inline(always)]
+    fn push(&mut self, n: Name, nested: bool, special: bool) {
+        let idx = n as usize;
+        debug_assert_eq!(idx, self.len);
+        let word = idx >> 5;
+        let shift = (idx & 31) << 1;
+        if word >= self.words.len() {
+            self.words.resize(word + 1, 0);
+        }
+        let bits = u64::from(nested) | (u64::from(special) << 1);
+        self.words[word] = (self.words[word] & !(3u64 << shift)) | (bits << shift);
+        self.len = idx + 1;
+    }
+    #[inline(always)]
+    fn try_is_nested(&self, n: Name) -> Option<bool> {
+        let idx = n as usize;
+        if idx >= self.len {
+            return None;
+        }
+        Some(((self.words[idx >> 5] >> ((idx & 31) << 1)) & 1) != 0)
+    }
+    #[inline(always)]
+    fn is_nested_or_true(&self, n: Name) -> bool {
+        self.try_is_nested(n).unwrap_or(true)
+    }
+    #[inline(always)]
+    fn is_special_or_oob(&self, n: Name) -> bool {
+        let idx = n as usize;
+        if idx >= self.len {
+            return true;
+        }
+        ((self.words[idx >> 5] >> (((idx & 31) << 1) + 1)) & 1) != 0
+    }
+    fn truncate(&mut self, len: usize) {
+        if len >= self.len {
+            return;
+        }
+        self.len = len;
+        let words = (len + 31) >> 5;
+        self.words.truncate(words);
+        let rem = len & 31;
+        if rem != 0 {
+            let mask = (1u64 << (rem << 1)) - 1;
+            if let Some(last) = self.words.last_mut() {
+                *last &= mask;
+            }
+        }
+    }
+}
+
 /// The declarations as a nested generation found them, held under their label until restored or discarded.
 #[must_use]
 pub(crate) struct SavedDecls {
@@ -212,6 +368,10 @@ pub(crate) struct Environment {
     saved_decls_undo: usize,
     /// The names of the rows written while a record is read ([`Environment::log_writes`]), none otherwise.
     written: Option<Vec<Name>>,
+    /// Compact 1-bit-per-name mirror of `decls.contains_key(&n)` on fresh environments during ingest.
+    declared_bits: Option<DeclaredBits>,
+    /// Compact 2-bit-per-name flags for `_nested`, `rec*`, and tracked display names on fresh environments.
+    name_flags: Option<NameFlags>,
 }
 
 /// One map's current label and the holders of its allocations by label: the families an environment issued that
@@ -306,6 +466,9 @@ impl Environment {
         arc_exclusive_mut(&mut self.decls).begin();
         arc_exclusive_mut(&mut self.name_map).begin();
         self.name_intern.begin();
+        if let Some(bits) = &mut self.declared_bits {
+            bits.begin();
+        }
         Ok(self.names.len())
     }
     pub(crate) fn commit_transaction(&mut self) {
@@ -314,12 +477,18 @@ impl Environment {
         assert!(!self.names_ledger.held(), "shared transaction names");
         arc_exclusive_mut(&mut self.name_map).commit();
         self.name_intern.commit();
+        if let Some(bits) = &mut self.declared_bits {
+            bits.commit();
+        }
     }
     pub(crate) fn rollback_transaction(&mut self, names: usize) {
         self.checking_cache = None;
         assert!(!self.decls_held(), "shared transaction environment");
         self.decls_ledger.label = fresh_label(&mut self.last_label);
         arc_exclusive_mut(&mut self.decls).rollback();
+        if let Some(bits) = &mut self.declared_bits {
+            bits.rollback();
+        }
         assert!(!self.names_ledger.held(), "shared transaction names");
         self.names_ledger.label = fresh_label(&mut self.last_label);
         arc_exclusive_mut(&mut self.name_map).rollback();
@@ -332,6 +501,9 @@ impl Environment {
             self.names.truncate(names) && self.name_keys.truncate(names),
             "cannot rewind names"
         );
+        if let Some(flags) = &mut self.name_flags {
+            flags.truncate(names);
+        }
     }
     /// The current label of the declarations: a write gives a fresh one.
     #[cfg(test)]
@@ -397,6 +569,8 @@ impl Environment {
         e.name_keys.push(NameKey::Root);
         e.name_intern.insert(NameKey::Root, 0);
         e.name_map_mut().insert(Arc::from(""), 0);
+        e.declared_bits = Some(DeclaredBits::default());
+        e.name_flags = Some(NameFlags::new_with_root());
         e
     }
     /// Switch a fresh one-shot CLI environment to the compact `(hash32, Name + 1)` interner.
@@ -422,7 +596,13 @@ impl Environment {
         } else {
             self.enable_compact_name_intern(names_est);
         }
-        self.decls_mut().reserve(decls_est);
+        self.decls_mut_internal().reserve(decls_est);
+        if let Some(bits) = &mut self.declared_bits {
+            bits.reserve(names_est);
+        }
+        if let Some(flags) = &mut self.name_flags {
+            flags.reserve(names_est);
+        }
     }
 
     /// Immutable checker view. Structural name records are shared through
@@ -451,6 +631,8 @@ impl Environment {
             last_label: self.last_label,
             saved_decls_undo: 0,
             written: None,
+            declared_bits: None,
+            name_flags: None,
         };
         let lease = SnapshotLease {
             names: names_lease,
@@ -581,6 +763,42 @@ impl Environment {
         let mut buf = String::new();
         self.num_name_in(pre, num, &mut buf, true)
     }
+    pub(crate) fn num_name_u64_in(&mut self, pre: Name, num: u64, buf: &mut String, track_all_displays: bool) -> Name {
+        if let Some(compact) = self.compact_name_intern.as_mut() {
+            let h = CompactNameIntern::hash_num_u64(pre, num);
+            let mask = compact.slots.len() - 1;
+            let mut i = (h as usize) & mask;
+            let tail = self.name_keys.unfrozen_tail();
+            loop {
+                let (sh, np1) = compact.slots[i];
+                if np1 == 0 {
+                    break;
+                }
+                if sh == h {
+                    let idx = (np1 - 1) as usize;
+                    let k = if idx < tail.len() { &tail[idx] } else { &self.name_keys[idx] };
+                    if let NameKey::Num(kpre, knum) = k
+                        && *kpre == pre
+                        && knum.to_u64() == Some(num)
+                    {
+                        return np1 - 1;
+                    }
+                }
+                i = (i + 1) & mask;
+            }
+            let n = Name::try_from(self.names.len()).expect("name arena exhausted its index type");
+            assert!(n < u32::MAX, "name arena length overflow");
+            if (compact.len + 1) * 4 >= compact.slots.len() * 3 {
+                compact.insert_raw(h, n);
+            } else {
+                compact.slots[i] = (h, n + 1);
+                compact.len += 1;
+            }
+            let display = format_num_u64_display(&self.names, pre, num, buf);
+            return self.record_new_name(n, NameKey::Num(pre, BigUint::from(num)), display, track_all_displays);
+        }
+        self.intern_name_in(NameKey::Num(pre, BigUint::from(num)), buf, track_all_displays)
+    }
     pub(crate) fn num_name_in(&mut self, pre: Name, num: BigUint, buf: &mut String, track_all_displays: bool) -> Name {
         if let Some(compact) = self.compact_name_intern.as_mut() {
             let h = CompactNameIntern::hash_num(pre, &num);
@@ -623,13 +841,29 @@ impl Environment {
     }
     #[inline]
     fn record_new_name(&mut self, n: Name, key: NameKey, display: Arc<str>, track_all_displays: bool) -> Name {
+        let is_tracked = crate::synthetic::is_tracked_display(display.as_ref());
+        if let Some(flags) = &mut self.name_flags {
+            let nested = match &key {
+                NameKey::Root => false,
+                NameKey::Str(0, part) => part.as_ref() == "_nested",
+                NameKey::Str(pre, _) | NameKey::Num(pre, _) => flags.is_nested_or_true(*pre),
+            };
+            let rec = match &key {
+                NameKey::Str(_, part) => {
+                    let b = part.as_bytes();
+                    b.len() >= 3 && b[0] == b'r' && b[1] == b'e' && b[2] == b'c'
+                }
+                _ => false,
+            };
+            flags.push(n, nested, nested || rec || is_tracked);
+        }
         self.name_keys.push(key);
         self.checking_cache = None;
         // A display string names the first structural name interned with it: `«»` quoting does not escape `«` and `»`
         // inside a part, so two names can share a display, and a later one never takes over a spelling.
         // In one-shot CLI mode (`!track_all_displays`), only strings the kernel resolves by spelling are tracked in
         // `name_map`; `self.names` still holds every display string for diagnostics and metadata checks.
-        if track_all_displays || crate::synthetic::is_tracked_display(display.as_ref()) {
+        if track_all_displays || is_tracked {
             self.names.push(Arc::clone(&display));
             if !self.names_ledger.held() {
                 if let Some(map) = Arc::get_mut(&mut self.name_map) {
@@ -751,8 +985,35 @@ impl Environment {
     }
     /// Whether a fresh declaration cannot have name `n`: a declaration has it, or it is a generated recursor name
     /// of an installed block ([`Environment::recursor_family`]).
+    #[inline]
     pub(crate) fn taken(&self, n: Name) -> bool {
-        self.decls.contains_key(&n) || self.recursor_family(n).is_some()
+        if self.contains_decl(n) {
+            return true;
+        }
+        if let Some(flags) = &self.name_flags
+            && !flags.is_special_or_oob(n)
+        {
+            return false;
+        }
+        self.recursor_family(n).is_some()
+    }
+    /// Fast check for `has_root(n, "_nested")`, backed by `name_flags` when available.
+    #[inline(always)]
+    pub(crate) fn has_root_nested(&self, n: Name) -> bool {
+        if let Some(flags) = &self.name_flags
+            && let Some(nested) = flags.try_is_nested(n)
+        {
+            return nested;
+        }
+        self.has_root(n, "_nested")
+    }
+    /// Whether `n` may be a reserved builtin, quotient, or spelling name (`false` guarantees it is none of them).
+    #[inline(always)]
+    pub(crate) fn may_be_special_decl(&self, n: Name) -> bool {
+        match &self.name_flags {
+            Some(flags) => flags.is_special_or_oob(n),
+            None => true,
+        }
     }
     pub(crate) fn has_root(&self, mut n: Name, root: &str) -> bool {
         loop {
@@ -788,6 +1049,9 @@ impl Environment {
         if let Some(meta) = self.checking_cache().and_then(|c| c.decl_meta.as_deref()) {
             return meta.get(n as usize).is_some_and(|m| m.flags & 1 != 0);
         }
+        if let Some(bits) = &self.declared_bits {
+            return bits.contains(n);
+        }
         self.decls.contains_key(&n)
     }
     pub(crate) fn unknown_constant(&self, n: Name) -> crate::error::Error {
@@ -813,12 +1077,15 @@ impl Environment {
                         format!("duplicate declaration {}", self.names[name as usize]),
                     ));
                 }
+                if let Some(bits) = &mut self.declared_bits {
+                    bits.set(name);
+                }
                 self.checking_cache = None;
                 self.decls_ledger.label = fresh_label(&mut self.last_label);
                 return Ok(());
             }
         }
-        if self.decls.contains_key(&d.name) {
+        if self.contains_decl(d.name) {
             return Err(crate::error::Error::structured(crate::error::KernelException::AlreadyDeclared { name: d.name }, format!("duplicate declaration {}", self.names[d.name as usize])));
         }
         self.checking_cache = None;
@@ -827,10 +1094,24 @@ impl Environment {
     }
     /// Write row `d`, new or in place of the row of its name.
     pub(crate) fn put(&mut self, d: Arc<Decl>) {
+        let name = d.name;
         if let Some(written) = &mut self.written {
-            written.push(d.name);
+            written.push(name);
         }
-        self.decls_mut().insert(d.name, d);
+        self.decls_mut_internal().insert(name, d);
+        if let Some(bits) = &mut self.declared_bits {
+            bits.set(name);
+        }
+    }
+    /// Remove row `n`, if present, keeping `declared_bits` synchronized.
+    pub(crate) fn remove_decl(&mut self, n: Name) -> bool {
+        let removed = self.decls_mut_internal().remove(&n);
+        if removed
+            && let Some(bits) = &mut self.declared_bits
+        {
+            bits.clear(n);
+        }
+        removed
     }
     /// Note the names of the rows written from now on, until [`Environment::take_writes`].
     pub(crate) fn log_writes(&mut self) {
@@ -845,19 +1126,29 @@ impl Environment {
     pub(crate) fn drop_intern_for_checking(&mut self) {
         self.name_intern = Map::default();
         self.compact_name_intern = None;
+        self.declared_bits = None;
+        self.name_flags = None;
     }
     pub(crate) fn replace_view_declaration(&mut self, d: Arc<Decl>) {
+        let name = d.name;
         self.checking_cache = None;
         assert!(!self.decls_held(), "shared module environment");
         self.decls_ledger.label = fresh_label(&mut self.last_label);
-        arc_exclusive_mut(&mut self.decls).insert(d.name, d);
+        arc_exclusive_mut(&mut self.decls).insert(name, d);
+        if let Some(bits) = &mut self.declared_bits {
+            bits.set(name);
+        }
+    }
+    fn decls_mut_internal(&mut self) -> &mut Map<Name, Arc<Decl>> {
+        self.checking_cache = None;
+        self.decls_ledger.label = fresh_label(&mut self.last_label);
+        Arc::make_mut(&mut self.decls)
     }
     /// The declarations for a write: under a fresh label, so the checking cache and the holders of the map as it was
     /// keep to it; when a holder still shares the allocation, the write goes to a copy.
     pub(crate) fn decls_mut(&mut self) -> &mut Map<Name, Arc<Decl>> {
-        self.checking_cache = None;
-        self.decls_ledger.label = fresh_label(&mut self.last_label);
-        Arc::make_mut(&mut self.decls)
+        self.declared_bits = None;
+        self.decls_mut_internal()
     }
     /// The display-name map for a write, as `decls_mut`.
     pub(crate) fn name_map_mut(&mut self) -> &mut Map<Arc<str>, Name> {
@@ -867,6 +1158,9 @@ impl Environment {
     }
     /// The declarations as they are, kept while a nested generation writes its own (`restore_decls`, `discard_decls`).
     pub(crate) fn save_decls(&mut self) -> SavedDecls {
+        if let Some(bits) = &mut self.declared_bits {
+            bits.begin();
+        }
         if let Some(decls) = Arc::get_mut(&mut self.decls) {
             decls.begin();
             self.saved_decls_undo += 1;
@@ -880,6 +1174,9 @@ impl Environment {
     pub(crate) fn restore_decls(&mut self, saved: SavedDecls) {
         let SavedDecls { map, label } = saved;
         self.checking_cache = None;
+        if let Some(bits) = &mut self.declared_bits {
+            bits.rollback();
+        }
         match map {
             Some(map) => {
                 self.decls = map;
@@ -897,6 +1194,9 @@ impl Environment {
     /// Release a save, keeping the declarations as they are now.
     pub(crate) fn discard_decls(&mut self, saved: SavedDecls) {
         let SavedDecls { map, label } = saved;
+        if let Some(bits) = &mut self.declared_bits {
+            bits.commit();
+        }
         match map {
             Some(map) => {
                 drop(map);
@@ -940,6 +1240,19 @@ fn format_str_display(names: &crate::arena::Arena<Arc<str>>, pre: Name, part: &A
     }
 }
 
+/// Format the display text of a `u64` numeric-component name.
+#[inline]
+fn format_num_u64_display(names: &crate::arena::Arena<Arc<str>>, pre: Name, i: u64, buf: &mut String) -> Arc<str> {
+    buf.clear();
+    if pre != 0 {
+        buf.push_str(&names[pre as usize]);
+        buf.push('.');
+    }
+    buf.push('#');
+    push_decimal(buf, i);
+    Arc::from(buf.as_str())
+}
+
 /// Format the display text of a numeric-component name.
 #[inline]
 fn format_num_display(names: &crate::arena::Arena<Arc<str>>, pre: Name, i: &BigUint, buf: &mut String) -> Arc<str> {
@@ -954,11 +1267,19 @@ fn format_num_display(names: &crate::arena::Arena<Arc<str>>, pre: Name, i: &BigU
 }
 
 /// Append the canonical decimal digits of a 64-bit unsigned integer.
-pub(crate) fn push_decimal(text: &mut String, n: u64) {
-    if n >= 10 {
-        push_decimal(text, n / 10);
+#[inline]
+pub(crate) fn push_decimal(text: &mut String, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
     }
-    push_digit(text, (n % 10) as usize);
+    text.push_str(std::str::from_utf8(&buf[pos..]).expect("ascii digits"));
 }
 
 /// Append the canonical decimal digits of an arbitrary-size name component.
@@ -1395,6 +1716,143 @@ mod tests {
         assert!(!env.contains_decl(d));
         drop(snap);
         env.retire_snapshot(lease);
+    }
+    #[test]
+    fn declared_bits_tracks_all_mutations_undo_frames_and_invalidation() {
+        let mut env = Environment::new();
+        assert!(env.declared_bits.is_some());
+        let axiom = |name| Decl { name, params: vec![], ty: 0, kind: Kind::Axiom, unsafe_: false, partial: false, identity: None };
+        let assert_parity = |env: &Environment, upto: Name| {
+            for n in 0..=upto {
+                assert_eq!(env.contains_decl(n), env.decls.contains_key(&n), "parity mismatch for name {n}");
+            }
+        };
+        // Intern > 70 names so bitset spans multiple u64 words.
+        let mut ids = Vec::new();
+        for i in 0..75u32 {
+            ids.push(env.name(&format!("D{i}")));
+        }
+        let max_id = *ids.last().unwrap() + 5;
+        assert_parity(&env, max_id);
+
+        env.insert(axiom(ids[0])).unwrap();
+        env.insert(axiom(ids[65])).unwrap();
+        assert!(env.declared_bits.is_some());
+        assert_parity(&env, max_id);
+
+        // Remove and re-insert inside a save_decls frame, then rollback.
+        let s = env.save_decls();
+        assert!(env.remove_decl(ids[0]));
+        assert!(!env.remove_decl(ids[0]));
+        env.put(Arc::new(axiom(ids[10])));
+        env.put(Arc::new(axiom(ids[65]))); // overwrite existing
+        assert_parity(&env, max_id);
+        env.restore_decls(s);
+        assert!(env.declared_bits.is_some());
+        assert_parity(&env, max_id);
+        assert!(env.contains_decl(ids[0]) && !env.contains_decl(ids[10]) && env.contains_decl(ids[65]));
+
+        // Transaction with nested remove/insert + rollback.
+        let cp = env.begin_transaction().unwrap();
+        env.insert(axiom(ids[70])).unwrap();
+        env.remove_decl(ids[65]);
+        assert_parity(&env, max_id);
+        env.rollback_transaction(cp);
+        assert!(env.declared_bits.is_some());
+        assert_parity(&env, max_id);
+
+        // Snapshot + shared save_decls + restore keeps declared_bits intact on owner, None on snapshot.
+        let (snap, lease) = env.snapshot_for_checking();
+        assert!(snap.declared_bits.is_none());
+        let s_shared = env.save_decls();
+        env.insert(axiom(ids[72])).unwrap();
+        assert_parity(&env, max_id);
+        assert!(!snap.contains_decl(ids[72]));
+        env.restore_decls(s_shared);
+        assert!(env.declared_bits.is_some());
+        assert_parity(&env, max_id);
+        drop(snap);
+        env.retire_snapshot(lease);
+
+        // Direct `decls_mut()` invalidates `declared_bits` so arbitrary removals remain sound.
+        assert!(env.decls_mut().remove(&ids[65]));
+        assert!(env.declared_bits.is_none());
+        assert_parity(&env, max_id);
+    }
+    #[test]
+    fn name_flags_matches_exact_predicates_and_rollback_truncation() {
+        let mut env = Environment::new();
+        assert!(env.name_flags.is_some());
+        // Verify every spelling and every reserved/quotient name sets `may_be_special_decl`.
+        for &sp in &crate::synthetic::SPELLINGS {
+            let n = env.name(sp);
+            assert!(env.may_be_special_decl(n), "spelling {sp} must be flagged special");
+            assert!(!env.has_root_nested(n), "spelling {sp} must not be flagged _nested");
+        }
+        for reserved in [
+            "False", "True", "True.intro", "Eq", "Eq.refl", "Nat", "Nat.zero", "Nat.succ",
+            "Bool", "Bool.false", "Bool.true", "Nonempty", "Nonempty.intro", "Iff", "Iff.intro",
+            "propext", "Classical.choice", "Quot.sound", "Lean.trustCompiler",
+            "Quot", "Quot.mk", "Quot.lift", "Quot.ind",
+        ] {
+            let n = env.name(reserved);
+            assert!(env.may_be_special_decl(n), "reserved {reserved} must be flagged special");
+        }
+        // Ordinary name is neither nested nor special.
+        let plain = env.name("Foo.Bar.baz");
+        assert!(!env.has_root_nested(plain));
+        assert!(!env.may_be_special_decl(plain));
+        // Recursor candidates set special but not nested; children of rec do not set special.
+        let rec = env.str_name(plain, "rec");
+        let rec1 = env.str_name(plain, "rec_1");
+        let rec_child = env.str_name(rec, "aux");
+        assert!(env.may_be_special_decl(rec) && !env.has_root_nested(rec));
+        assert!(env.may_be_special_decl(rec1) && !env.has_root_nested(rec1));
+        assert!(!env.may_be_special_decl(rec_child) && !env.has_root_nested(rec_child));
+        // `_nested` root and its string/numeric descendants set both nested and special.
+        let nested_root = env.str_name(0, "_nested");
+        let nested_str = env.str_name(nested_root, "aux");
+        let nested_num = env.num_name(nested_str, BigUint::from(7u32));
+        for n in [nested_root, nested_str, nested_num] {
+            assert!(env.has_root_nested(n));
+            assert!(env.may_be_special_decl(n));
+        }
+        // Rollback truncation across a 32-name word boundary clears stale bits for newly interned names.
+        let cp = env.begin_transaction().unwrap();
+        for i in 0..40u32 {
+            let _ = env.str_name(nested_root, &format!("tmp_{i}"));
+        }
+        env.rollback_transaction(cp);
+        for i in 0..40u32 {
+            let clean = env.str_name(plain, &format!("clean_{i}"));
+            assert!(!env.has_root_nested(clean), "stale nested bit at {clean}");
+            assert!(!env.may_be_special_decl(clean), "stale special bit at {clean}");
+        }
+    }
+    #[test]
+    fn push_decimal_and_num_name_u64_match_biguint_interning() {
+        for &v in &[0u64, 1, 9, 10, 42, 99, 100, 1234567890, u64::MAX] {
+            let mut s = String::new();
+            push_decimal(&mut s, v);
+            assert_eq!(s, v.to_string());
+        }
+        let mut env = Environment::new();
+        env.enable_compact_name_intern(64);
+        let pre = env.str_name(0, "M");
+        let mut buf = String::new();
+        for &v in &[0u64, 1, 42, u64::MAX] {
+            let a = env.num_name_u64_in(pre, v, &mut buf, false);
+            let b = env.num_name_in(pre, BigUint::from(v), &mut buf, false);
+            let c = env.num_name_u64_in(pre, v, &mut buf, false);
+            assert_eq!(a, b);
+            assert_eq!(a, c);
+            assert_eq!(env.names()[a as usize].as_ref(), format!("M.#{v}"));
+        }
+        let huge = (BigUint::from(1u64) << 100) + BigUint::from(7u64);
+        let h1 = env.num_name_in(pre, huge.clone(), &mut buf, false);
+        let h2 = env.num_name_in(pre, huge.clone(), &mut buf, false);
+        assert_eq!(h1, h2);
+        assert_eq!(env.names()[h1 as usize].as_ref(), format!("M.#{huge}"));
     }
 }
 

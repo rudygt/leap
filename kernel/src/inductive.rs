@@ -2137,9 +2137,10 @@ fn verify_recs(input: &mut Input, recs: &[Rec], generated: &[Decl], names: &[Nam
     declare_supplied(input, recs, generated);
     // An omitted recursor's terms are such scratch expressions: it is not declared. Its name stays reserved for
     // the block (`Environment::recursor_family`).
-    let decls = input.env.decls_mut();
-    for n in &omitted {
-        decls.remove(n);
+    if !omitted.is_empty() {
+        for &n in &omitted {
+            input.env.remove_decl(n);
+        }
     }
     Ok(())
 }

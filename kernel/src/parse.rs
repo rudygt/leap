@@ -1307,7 +1307,7 @@ impl Input {
                     c.literal(b"}}")?;
                     let more = c.end_of_line()?;
                     self.names.fresh(id)?;
-                    (self.env.num_name_in(pre, BigUint::from(i), name_buf, track_all_displays), more)
+                    (self.env.num_name_u64_in(pre, i, name_buf, track_all_displays), more)
                 };
                 self.names.push_fresh(n);
                 more
@@ -1641,7 +1641,7 @@ impl Input {
         // A nested block's auxiliaries are declared under the root `_nested` only
         // while it is admitted, so no other declaration has it, and no term names
         // one: its dependencies are declared constants.
-        if self.env.has_root(d.name, "_nested") {
+        if self.env.has_root_nested(d.name) {
             return Err(format!("invalid declaration '{}', it uses the reserved prefix '_nested'", self.env.names()[d.name as usize]).into());
         }
         if self.env.taken(d.name) {
@@ -1686,7 +1686,9 @@ impl Input {
         }
         // The reference checks a declaration before adding it, so its check resolves spellings without it.
         let context = self.context();
-        validate_signature(&mut self.t, &self.env, &context, &d)?;
+        if self.env.may_be_special_decl(d.name) {
+            validate_signature(&mut self.t, &self.env, &context, &d)?;
+        }
         if uninterpreted {
             self.insert_decl(d)?;
             self.count += 1;
@@ -2638,7 +2640,7 @@ impl Input {
     pub(crate) fn insert_decl_arc(&mut self, d: std::sync::Arc<Decl>) -> Result<()> {
         let name = d.name;
         self.env.insert_arc(d)?;
-        if crate::synthetic::is_spelling(&self.env, name) {
+        if self.env.may_be_special_decl(name) && crate::synthetic::is_spelling(&self.env, name) {
             self.refresh_context(false);
         }
         Ok(())
