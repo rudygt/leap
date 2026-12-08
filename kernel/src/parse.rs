@@ -830,6 +830,8 @@ impl Input {
         self.level_masks = NodeMemo::default();
         self.param_mask_table = Vec::new();
         self.param_mask_ids = FxHashMap::default();
+        self.expr_param_ok = NodeMemo::default();
+        self.stream_memo.param_ok = Vec::new();
         self.t.clear_hints();
         self.env.drop_intern_for_checking();
     }
