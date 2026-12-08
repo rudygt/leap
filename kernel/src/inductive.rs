@@ -3100,7 +3100,7 @@ impl Nested {
             &self.skip_containers,
             |param_args| has_occ_any(&input.t, &input.env, param_args, &self.ind_names),
         ) {
-            let d = Arc::clone(d);
+            let d = std::sync::Arc::clone(d);
             let Kind::Inductive { all, .. } = &d.kind else {
                 unreachable!()
             };
@@ -3532,7 +3532,7 @@ fn nested_container_hit<'a>(
     e: Expr,
     skip_containers: &[Name],
     mentions_block: impl FnOnce(&[Expr]) -> bool,
-) -> Option<(Expr, Name, bool, &'a Arc<Decl>, usize, Vec<Expr>)> {
+) -> Option<(Expr, Name, bool, &'a std::sync::Arc<Decl>, usize, crate::small_args::Arguments)> {
     let (f, args) = t.spine(e);
     let crate::term::NodeView::Const(n, empty) = t.view_node(f) else {
         return None;
