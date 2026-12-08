@@ -2,8 +2,8 @@
 # REMOTE_VM=VM land BRANCH: land branch BRANCH, pushed to origin (with or without `origin/`), on origin/main, building and
 # testing on VM, the caller's own Boat VM, with no checkout of it on the host: the merge of origin/main into it is made in
 # the shared checkout's repository (~/code/leap) without a working tree (git merge-tree), and every step that builds or
-# reads its tree runs on a VM at that commit (remote-run's REMOTE_COMMIT: the compile check on VM, the CI on the gate
-# VMs). Runs the CI on the merge (bench/gate/gate.sh, on two gate VMs: Lean core's slice and the Lean tests, and the
+# reads its tree runs on a VM at that commit (remote-run's REMOTE_COMMIT: the compile check on VM, the CI on fresh
+# ephemeral VMs). Runs the CI on the merge (bench/gate/gate.sh, on two stateless xlarge VMs: Lean core's slice and the Lean tests, and the
 # projects' guard modules over their published dependency sets, nothing of which may fail; a change of the module exports'
 # or artifacts' format runs the compatibility guard, guards.sh, instead), and pushes the merge to main. What
 # needs building once per main head (the full suites: all of Mathlib and Lean core, every Lean test, the elaborator's
@@ -122,7 +122,7 @@ check() {
   REMOTE_COMMIT=$head REMOTE_BUILD=check "$remote/remote-run" true ||
     { echo "land: the merged tree does not compile (above); fix it, push and run land again" >&2; exit 1; }
 }
-# guard: the CI on the merged candidate (bench/gate/gate.sh, on the gate VMs), none for one that changes only documentation
+# guard: the CI on the merged candidate (bench/gate/gate.sh, on stateless ephemeral VMs), none for one that changes only documentation
 # (docs): it lands only when nothing in the CI's scope fails. A main that moves after it passed merges again without it,
 # when the merge is clean (below).
 # A landing that changes the module exports' or the artifacts' format runs the compatibility guard (guards.sh) instead:

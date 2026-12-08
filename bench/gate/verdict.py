@@ -326,7 +326,7 @@ def main():
     lines += [f'measurement {name} exited {status} (see {name}.log); not part of the verdict' for name, status in measured]
     commands = reruns(failures)
     if commands:
-        lines += ['To run the failing items again in a built checkout (on a gate VM: REMOTE_TYPE=xlarge remote-run COMMAND):']
+        lines += ['To run the failing items again in a built checkout (on your VM or with REMOTE_TYPE=xlarge remote-run COMMAND):']
         lines += [f'  {c}' for c in commands]
     (out / 'verdict.txt').write_text('\n'.join(lines) + '\n')
     print('\n'.join(lines[:60]))

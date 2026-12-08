@@ -298,7 +298,7 @@ vm_setup() {
 # lease_min_gb ID: the disk a lease of VM ID needs free, in GB: a whole-VM job's builds and outputs (a validation
 # lane's take about 25 GB), a slot's on a shared VM, whose other slot's job writes its outputs meanwhile, or a kernel
 # job's (a focused Lake build of the proof; the kernel session's cache and checkouts fill the rest of the disk).
-lease_min_gb() { case $(awk -v id="$1" '$1 == id {print $2; exit}' "$R/pool.tsv") in shared|kernel) echo 25 ;; gate) echo 80 ;; worker-xl|validate) echo 60 ;; *) echo 40 ;; esac; }
+lease_min_gb() { case $(awk -v id="$1" '$1 == id {print $2; exit}' "$R/pool.tsv") in shared|kernel) echo 25 ;; worker-xl|validate) echo 60 ;; *) echo 40 ;; esac; }
 
 vm_disk_has_room() {
   local id=$1 free min
@@ -538,9 +538,6 @@ stop_idle() {
     # Until $R/idle-short-until (Unix seconds, for a day's spend), every VM it stops stops after 2 minutes idle: the
     # pool's, the kernel team's and the workers' own (a job resumes its VM in minutes, on the same machine).
     [ "$(date +%s)" -ge "$(cat "$R/idle-short-until" 2>/dev/null || echo 0)" ] || quiet=120
-    # A gate VM stops after 30 minutes idle, whatever the day's spend: one stopped for more than 10 minutes resumes on
-    # a new machine whose disk restores for 5-40 minutes, which the CI then waits out, cold.
-    [ "$role" != gate ] || quiet=1800
     # A VM outside the pool (a worker's own, the kernel team's) stops for no less idle time than four times its last
     # resume took (vm_resume's R/resume-seconds/ID), up to an hour: the restore of a disk of many files runs (and is
     # paid) for longer than the idle time a stop would save, and its owner's next job, often minutes after the last,
@@ -570,17 +567,6 @@ stop_idle() {
       fi
     fi
     for fd in "${fds[@]}"; do [ "$fd" = busy ] || exec {fd}>&-; done
-  done
-}
-
-# gate_warm: resume the stopped gate VMs in the background, so that the CI of a landing just submitted finds them up
-# (remote-job's submit-land); within 20 minutes of the last warm it does nothing.
-gate_warm() {
-  local id
-  [ -z "$(find "$R/gate-warm" -mmin -20 2> /dev/null)" ] || return 0
-  touch "$R/gate-warm"
-  for id in $(awk '$2 == "gate" {print $1}' "$R/pool.tsv"); do
-    [ ! -e "$R/stopped/$id" ] || (vm_resume "$id" > /dev/null 2>&1 &)
   done
 }
 
@@ -1326,6 +1312,10 @@ shared_commit() {
     echo "$new" > "$R/shared-generation.tmp" && mv "$R/shared-generation.tmp" "$R/shared-generation" || { exec {fd}>&-; return 1; }
   exec {fd}>&-
   shared_gc
+  # Pre-pack the stateless CI shard archives for this generation in the background.
+  if [ -x "$REMOTE_DIR/../gate/stateless-archives.sh" ]; then
+    ( "$REMOTE_DIR/../gate/stateless-archives.sh" "$new" >/dev/null 2>&1 & )
+  fi
 }
 
 # budget_warn: when the compute credit left is below BUDGET_WARN, one line to stderr and to $R/budget-warning (written
