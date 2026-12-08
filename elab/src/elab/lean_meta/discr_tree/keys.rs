@@ -91,7 +91,7 @@ pub(super) fn key_args_in<C: Core>(
                 return Ok(result(Obj::<lean::DiscrKey>::other(), Vec::new()));
             }
             if m.ctx.keyed_config().config().is_def_eq_stuck_ex() {
-                return Ok(result(Obj::star(), Vec::new()));
+                return Ok(result(Obj::<lean::DiscrKey>::star(), Vec::new()));
             }
             let mvar_id = v.mvar_id(rt)?.to_owned();
             let answer = meta_call!(rt, calls::is_read_only_or_synthetic_opaque, m, mvar_id)?;
@@ -102,7 +102,7 @@ pub(super) fn key_args_in<C: Core>(
                 if value.obj_tag() != 0 {
                     Obj::<lean::DiscrKey>::other()
                 } else {
-                    Obj::star()
+                    Obj::<lean::DiscrKey>::star()
                 },
                 Vec::new(),
             ));
@@ -117,7 +117,7 @@ pub(super) fn key_args_in<C: Core>(
         }
         ExprView::ForallE(binder) => {
             return Ok(result(
-                Obj::arrow(),
+                Obj::<lean::DiscrKey>::arrow(),
                 vec![binder.binder_type(rt)?],
             ));
         }

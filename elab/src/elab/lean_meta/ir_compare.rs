@@ -1,9 +1,62 @@
 //! Module IR equality, with a bijection after valid folds of stock's duplicate helpers.
-use lean_rt::{name::NameKey, obj::*};
+#![forbid(unsafe_code)]
+use lean_rt::obj::*;
+use lean_rt::views::{Name as LeanName, NameView};
 use rustc_hash::{FxHashMap, FxHashSet};
+use super::env::{environment, ensure_module_cold_entries_by_id, ensure_module_entries_by_id, ensure_module_ir_by_id, est_value_obj, helper_obj, lookup_entry_part};
+use super::lend::Lend;
+use super::syntax::{lean_name_owned, native_name_ref};
+use crate::core::Core;
+use crate::name::Name;
+use lean_rt::images::Images;
+use lean_rt::interp::Rt;
+
+type H<C> = super::MetaHost<C>;
 
 mod name_constants;
 use name_constants::Constants;
+
+/// A name in the IR, compared and hashed structurally.
+#[derive(Clone, Copy)]
+pub(super) struct Sym<'a>(Ref<'a, LeanName>);
+
+impl<'a> Sym<'a> {
+    /// The name an IR field holds.
+    fn of(n: Ref<'a>) -> Self {
+        Self(n.downcast().expect("a name"))
+    }
+    fn view(self) -> NameView<'a> {
+        self.0.view()
+    }
+    /// The name without its last component; none for the anonymous name.
+    fn pre(self) -> Option<Self> {
+        match self.view() {
+            NameView::Anonymous => None,
+            NameView::Str(x) => Some(Self(x.pre())),
+            NameView::Num(x) => Some(Self(x.pre())),
+        }
+    }
+    /// The last component of a name that ends in a string.
+    fn last_str(self) -> Option<&'a str> {
+        match self.view() {
+            NameView::Str(x) => Some(x.str().as_str()),
+            _ => None,
+        }
+    }
+}
+
+impl std::hash::Hash for Sym<'_> {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) { h.write_u64(self.0.hash()) }
+}
+impl PartialEq for Sym<'_> {
+    fn eq(&self, o: &Self) -> bool { self.0.eq(o.0) }
+}
+impl Eq for Sym<'_> {}
+
+/// The value `m` maps `k` to, at the lifetime both share.
+fn mapped<'s, V: Copy>(m: &FxHashMap<Sym<'s>, V>, k: Sym<'s>) -> Option<V> {
+    m.get(&k).copied()
+}
 
 /// Symbol references occupy specific fields of Lean.Compiler.IR.Basic.
 #[derive(Clone, Copy)]
@@ -59,136 +112,125 @@ impl Role {
 
 /// Compare the code including scalar fields, which carry borrow and reference-count flags.
 /// Only successful comparisons of plain data are memoized.
-fn objects(
-    a: O, b: O, role: Role, name_literal: bool, equal_data: &mut FxHashSet<(usize, usize)>,
-    symbol: &mut impl FnMut(Role, NameKey, NameKey) -> bool,
+fn objects<'a>(
+    a: Ref<'a>, b: Ref<'a>, role: Role, name_literal: bool, equal_data: &mut FxHashSet<(usize, usize)>,
+    symbol: &mut impl FnMut(Role, Sym<'a>, Sym<'a>) -> bool,
 ) -> bool {
     if role.is_symbol() {
-        return symbol(role, NameKey(a), NameKey(b));
+        return symbol(role, Sym::of(a), Sym::of(b));
     }
     let data = matches!(role, Role::Data);
-    let key = (a as usize, b as usize);
-    if a == b && (data || is_scalar(a)) || data && equal_data.contains(&key) {
+    let key = (a.addr(), b.addr());
+    if a.same(b) && (data || a.is_scalar()) || data && equal_data.contains(&key) {
         return true;
     }
-    if is_scalar(a) || is_scalar(b) {
+    if a.is_scalar() || b.is_scalar() {
         return false;
     }
-    let equal = unsafe {
-        let t = tag(a);
-        if t != tag(b) { return false; }
-        if t <= MAX_CTOR_TAG {
-            let n = ctor_num_objs(a);
-            if n != ctor_num_objs(b) { return false; }
+    let big = |n: Ref<'_>| n.downcast::<lean_rt::view::Nat>().expect("a number").big();
+    let equal = match (a.object_kind(), b.object_kind()) {
+        (ObjKind::Ctor(t), ObjKind::Ctor(u)) => {
+            let n = a.num_objs();
+            if t != u || n != b.num_objs() { return false; }
             // Ignore allocator padding outside the smaller allocation.
-            let bytes = ((*a).cs_sz as usize).min((*b).cs_sz as usize) - 8 - 8 * n;
-            let scalars = |o| std::slice::from_raw_parts(ctor_scalar(o, n, 0) as *const u8, bytes);
-            scalars(a) == scalars(b) && (name_literal && matches!(role, Role::Literal)
-                || (0..n).all(|i| {
-                    objects(ctor_get(a, i), ctor_get(b, i), role.field(t, i, n), name_literal, equal_data, symbol)
-                }))
-        } else {
-            match t {
-                ARRAY => {
-                    let item = role.item();
-                    array_size(a) == array_size(b) && (0..array_size(a)).all(|i| {
-                        objects(array_get(a, i), array_get(b, i), item, name_literal, equal_data, symbol)
-                    })
-                }
-                STRING => str_bytes(a) == str_bytes(b),
-                SCALAR_ARRAY => {
-                    let bytes = |o: O| std::slice::from_raw_parts(sarray_data(o) as *const u8, array_size(o) * (*o).other as usize);
-                    (*a).other == (*b).other && bytes(a) == bytes(b)
-                }
-                MPZ => mpz_value(a) == mpz_value(b),
-                _ => false,
-            }
+            let (x, y) = (a.scalars(), b.scalars());
+            let bytes = x.len().min(y.len());
+            x[..bytes] == y[..bytes] && (name_literal && matches!(role, Role::Literal)
+                || (0..n).all(|i| objects(a.field(i), b.field(i), role.field(t, i, n), name_literal, equal_data, symbol)))
         }
+        (s, t) if s != t => return false,
+        (ObjKind::Array, _) => {
+            let item = role.item();
+            a.array_size() == b.array_size()
+                && (0..a.array_size()).all(|i| objects(a.array_get(i), b.array_get(i), item, name_literal, equal_data, symbol))
+        }
+        (ObjKind::String, _) => a.bytes() == b.bytes(),
+        (ObjKind::ScalarArray, _) => a.scalar_array() == b.scalar_array(),
+        (ObjKind::BigNum, _) => big(a) == big(b),
+        _ => false,
     };
     if equal && data { equal_data.insert(key); }
     equal
 }
 
-pub(super) fn same(a: O, b: O) -> bool {
+pub(super) fn same(a: Ref<'_>, b: Ref<'_>) -> bool {
     objects(a, b, Role::Data, false, &mut FxHashSet::default(), &mut |_, _, _| unreachable!())
 }
 
 /// ReduceArity uses `Name.append`, which inserts `_redArg` before macro scopes.
 /// Recover the declaration name with its full scope suffix intact.
-fn without_red_arg(name: NameKey) -> Option<Obj> {
-    let mut prefix = name.0;
-    let mut scopes = smallvec::SmallVec::<[O; 12]>::new();
-    unsafe {
-        while !is_scalar(prefix) && tag(prefix) == 2 {
-            scopes.push(prefix);
-            prefix = ctor_get(prefix, 0);
-        }
-        if !scopes.is_empty() {
-            if is_scalar(prefix) || str_bytes(ctor_get(prefix, 1)) != b"_hyg" {
-                return None;
-            }
-            loop {
-                if is_scalar(prefix) { return None; }
-                scopes.push(prefix);
-                let marker = tag(prefix) == 1 && str_bytes(ctor_get(prefix, 1)) == b"_@";
-                prefix = ctor_get(prefix, 0);
-                if marker { break; }
-            }
-        }
-        if is_scalar(prefix) || tag(prefix) != 1 || str_bytes(ctor_get(prefix, 1)) != b"_redArg" {
+fn without_red_arg(name: Sym<'_>) -> Option<Obj<LeanName>> {
+    let mut prefix = name;
+    let mut scopes = smallvec::SmallVec::<[Sym<'_>; 12]>::new();
+    while let NameView::Num(x) = prefix.view() {
+        scopes.push(prefix);
+        prefix = Sym(x.pre());
+    }
+    if !scopes.is_empty() {
+        if prefix.last_str() != Some("_hyg") {
             return None;
         }
-        let mut base = ctor_get(prefix, 0);
-        inc(base);
-        for node in scopes.into_iter().rev() {
-            let component = ctor_get(node, 1);
-            inc(component);
-            base = lean_rt::name::name_node(base, component, tag(node));
+        loop {
+            if matches!(prefix.view(), NameView::Anonymous) { return None; }
+            scopes.push(prefix);
+            let marker = prefix.last_str() == Some("_@");
+            prefix = prefix.pre()?;
+            if marker { break; }
         }
-        Some(Obj::from_raw(base))
     }
+    if prefix.last_str() != Some("_redArg") {
+        return None;
+    }
+    let mut base = prefix.pre()?.0.to_owned();
+    for node in scopes.into_iter().rev() {
+        base = match node.view() {
+            NameView::Str(x) => Obj::<LeanName>::str(base, x.str().to_owned()),
+            NameView::Num(x) => Obj::<LeanName>::num(base, x.i().to_owned()),
+            NameView::Anonymous => unreachable!("a scope's component"),
+        };
+    }
+    Some(base)
 }
 
 /// An imported declaration's known renaming applies through the same enclosing name
 /// components, including the outer `_boxed` added by `Name.mkStr`.
-pub(super) fn same_import(mut ours: NameKey, mut stock: NameKey, map: &FxHashMap<NameKey, NameKey>) -> bool {
+pub(super) fn same_import<'a>(mut ours: Sym<'a>, mut stock: Sym<'a>, map: &FxHashMap<Sym<'a>, Sym<'a>>) -> bool {
     if map.is_empty() { return ours == stock; }
     loop {
-        if let Some(&expected) = map.get(&stock) {
+        if let Some(expected) = mapped(map, stock) {
             return expected == ours;
         }
-        if is_scalar(ours.0) || is_scalar(stock.0) {
+        if ours.0.is_scalar() || stock.0.is_scalar() {
             return ours == stock;
         }
-        unsafe {
-            if (tag(stock.0) == 2 || tag(ours.0) == 2)
-                && let Some(base) = without_red_arg(stock)
-                && let Some(&expected) = map.get(&NameKey(base.borrow().raw()))
-            {
-                return without_red_arg(ours).is_some_and(|name| NameKey(name.borrow().raw()) == expected);
-            }
-            if tag(ours.0) != tag(stock.0) || !same(ctor_get(ours.0, 1), ctor_get(stock.0, 1)) {
-                return false;
-            }
-            ours = NameKey(ctor_get(ours.0, 0));
-            stock = NameKey(ctor_get(stock.0, 0));
+        let num = |n: Sym<'_>| matches!(n.view(), NameView::Num(_));
+        if (num(stock) || num(ours))
+            && let Some(base) = without_red_arg(stock)
+            && let Some(expected) = mapped(map, Sym(base.borrow()))
+        {
+            return without_red_arg(ours).is_some_and(|name| Sym(name.borrow()) == expected);
         }
+        let (o, s) = (ours.0.erase(), stock.0.erase());
+        if o.obj_tag() != s.obj_tag() || !same(o.field(1), s.field(1)) {
+            return false;
+        }
+        (ours, stock) = (ours.pre().expect("a name with components"), stock.pre().expect("a name with components"));
     }
 }
 
-pub(super) fn same_init(a: O, b: O, mut symbol: impl FnMut(NameKey, NameKey) -> bool) -> bool {
+pub(super) fn same_init<'a>(a: Ref<'a>, b: Ref<'a>, mut symbol: impl FnMut(Sym<'a>, Sym<'a>) -> bool) -> bool {
     objects(a, b, Role::InitEntry, false, &mut FxHashSet::default(), &mut |_, a, b| symbol(a, b))
 }
 
-pub(super) fn decl_name(d: O) -> NameKey {
-    NameKey(unsafe { ctor_get(d, 0) })
+pub(super) fn decl_name(d: Ref<'_>) -> Sym<'_> {
+    Sym::of(d.field(0))
 }
 
-fn lifted_name(mut name: NameKey) -> Option<NameKey> {
-    while !is_scalar(name.0) && unsafe { tag(name.0) } == 1 {
-        let suffix = unsafe { str_ref(ctor_get(name.0, 1)) };
+fn lifted_name(mut name: Sym<'_>) -> Option<Sym<'_>> {
+    while let NameView::Str(x) = name.view() {
+        let suffix = x.str().as_str();
         if matches!(suffix, "_boxed" | "_redArg") {
-            name = NameKey(unsafe { ctor_get(name.0, 0) });
+            name = Sym(x.pre());
             continue;
         }
         let index = suffix.strip_prefix("_lam_").or_else(|| suffix.strip_prefix("_elam_"))?;
@@ -197,90 +239,86 @@ fn lifted_name(mut name: NameKey) -> Option<NameKey> {
     None
 }
 
-fn boxed_base(name: NameKey) -> Option<NameKey> {
-    unsafe {
-        (!is_scalar(name.0) && tag(name.0) == 1 && str_bytes(ctor_get(name.0, 1)) == b"_boxed")
-            .then(|| NameKey(ctor_get(name.0, 0)))
+fn boxed_base(name: Sym<'_>) -> Option<Sym<'_>> {
+    match name.view() {
+        NameView::Str(x) if x.str().bytes() == b"_boxed" => Some(Sym(x.pre())),
+        _ => None,
     }
 }
 
 /// ExplicitBoxing's wrapper calls its own unboxed declaration and returns its result.
 /// Argument and result casts and reference-count operations adapt the wrapper's ABI.
-fn boxed_forward(d: O) -> Option<NameKey> {
+fn boxed_forward(d: Ref<'_>) -> Option<Sym<'_>> {
     let callee = boxed_base(decl_name(d))?;
-    unsafe {
-        if tag(d) != 0 { return None; }
-        let mut body = ctor_get(d, 3);
-        let mut result = None;
-        while !is_scalar(body) {
-            match tag(body) {
-                0 => {
-                    let expression = ctor_get(body, 2);
-                    if is_scalar(expression) { return None; }
-                    match tag(expression) {
-                        10 if result.is_none() => {}
-                        6 if result.is_none() && NameKey(ctor_get(expression, 0)) == callee => {
-                            result = Some(ctor_get(body, 0));
-                        }
-                        9 if result == Some(ctor_get(expression, 1)) => {
-                            result = Some(ctor_get(body, 0));
-                        }
-                        _ => return None,
+    if d.obj_tag() != 0 { return None; }
+    let mut body = d.field(3);
+    // The variable holding the call's result, by its index's word.
+    let mut result = None;
+    while !body.is_scalar() {
+        match body.obj_tag() {
+            0 => {
+                let expression = body.field(2);
+                if expression.is_scalar() { return None; }
+                match expression.obj_tag() {
+                    10 if result.is_none() => {}
+                    6 if result.is_none() && Sym::of(expression.field(0)) == callee => {
+                        result = Some(body.field(0).addr());
                     }
-                    body = ctor_get(body, 3);
+                    9 if result == Some(expression.field(1).addr()) => {
+                        result = Some(body.field(0).addr());
+                    }
+                    _ => return None,
                 }
-                6 | 7 => body = ctor_get(body, 2),
-                10 => {
-                    let arg = ctor_get(body, 0);
-                    return (!is_scalar(arg) && result == Some(ctor_get(arg, 0))).then_some(callee);
-                }
-                _ => return None,
+                body = body.field(3);
             }
+            6 | 7 => body = body.field(2),
+            10 => {
+                let arg = body.field(0);
+                return (!arg.is_scalar() && result == Some(arg.field(0).addr())).then_some(callee);
+            }
+            _ => return None,
         }
-        None
     }
+    None
 }
 
 /// Compiler-generated closures whose calls are confined to this module. A public
 /// signature, a Lean declaration, or linker/initializer metadata fixes the ABI of
 /// the corresponding function and its wrappers.
-pub(super) fn closure_candidates(decls: &[O], protected: impl IntoIterator<Item = NameKey>) -> Obj {
+pub(super) fn closure_candidates<'a>(decls: &[Ref<'a>], protected: impl IntoIterator<Item = Sym<'a>>) -> Obj {
     let protected: FxHashSet<_> = protected.into_iter().filter_map(lifted_name).collect();
     let eligible: Vec<_> = decls.iter().copied()
-        .filter(|&d| unsafe { tag(d) } == 0)
+        .filter(|d| d.obj_tag() == 0)
         .map(decl_name)
         .filter(|&name| lifted_name(name).is_some_and(|base| !protected.contains(&base)))
-        .map(|name| {
-            inc(name.0);
-            unsafe { Obj::from_raw(name.0) }
-        }).collect();
+        .map(|name| name.0.to_owned().erase()).collect();
     Obj::array(eligible.into_iter())
 }
 
 /// The functions in one image. Functions without a generated name retain that name.
-pub(super) struct Symbols {
-    pub decls: Vec<O>,
+pub(super) struct Symbols<'a> {
+    pub decls: Vec<Ref<'a>>,
     aux: Vec<bool>,
-    index: FxHashMap<NameKey, usize>,
+    index: FxHashMap<Sym<'a>, usize>,
 }
 
-impl Symbols {
-    pub fn new(decls: Vec<O>, mut is_aux: impl FnMut(NameKey) -> bool) -> Self {
+impl<'a> Symbols<'a> {
+    pub fn new(decls: Vec<Ref<'a>>, mut is_aux: impl FnMut(Sym<'a>) -> bool) -> Self {
         let index = decls.iter().enumerate().map(|(i, &d)| (decl_name(d), i)).collect();
         let aux = decls.iter().map(|&d| is_aux(decl_name(d))).collect();
         Self { decls, aux, index }
     }
 
-    pub fn find(&self, n: NameKey) -> Option<usize> { self.index.get(&n).copied() }
+    pub fn find(&self, n: Sym<'_>) -> Option<usize> { mapped(&self.index, n) }
 
     /// A helper referred to as a value, in a type or in a constructed `Name` retains its identity.
-    fn copy_use_sites(&self, candidates: &[NameKey]) -> (Vec<usize>, Vec<usize>) {
+    fn copy_use_sites(&self, candidates: &[Sym<'_>]) -> (Vec<usize>, Vec<usize>) {
         let mut eligible = vec![false; self.decls.len()];
         let mut referenced = vec![false; self.decls.len()];
         for &name in candidates {
             if let Some(i) = self.find(name) {
                 // A nullary reference can read a module's cached value, whose identity is observable.
-                eligible[i] = self.aux[i] && unsafe { array_size(ctor_get(self.decls[i], 1)) != 0 };
+                eligible[i] = self.aux[i] && self.decls[i].field(1).array_size() != 0;
             }
         }
         let mut names = Constants::new(self);
@@ -310,32 +348,32 @@ pub(super) enum Side { Ours, Stock }
 
 /// A fingerprint of canonical code without symbol names, used to reject impossible candidates.
 /// Only a decoded Name that refers to a local auxiliary can vary with the symbol pairing.
-fn shape(d: O, name_literal: bool) -> u64 {
+fn shape(d: Ref<'_>, name_literal: bool) -> u64 {
     use std::hash::{Hash, Hasher};
-    fn visit(o: O, role: Role, name_literal: bool, hash: &mut impl Hasher) {
+    fn visit(o: Ref<'_>, role: Role, name_literal: bool, hash: &mut impl Hasher) {
         if role.is_symbol() { return; }
-        is_scalar(o).hash(hash);
-        if is_scalar(o) {
-            unbx(o).hash(hash);
+        o.is_scalar().hash(hash);
+        if o.is_scalar() {
+            o.unbox().hash(hash);
             return;
         }
-        unsafe {
-            let t = tag(o);
-            t.hash(hash);
-            if t <= MAX_CTOR_TAG {
-                let n = ctor_num_objs(o);
+        o.obj_tag().hash(hash);
+        match o.object_kind() {
+            ObjKind::Ctor(t) => {
+                let n = o.num_objs();
                 n.hash(hash);
                 if !name_literal || !matches!(role, Role::Literal) {
-                    for i in 0..n { visit(ctor_get(o, i), role.field(t, i, n), name_literal, hash); }
+                    for i in 0..n { visit(o.field(i), role.field(t, i, n), name_literal, hash); }
                 }
-            } else if t == ARRAY {
-                let item = role.item();
-                let n = array_size(o);
-                n.hash(hash);
-                for i in 0..n { visit(array_get(o, i), item, name_literal, hash); }
-            } else if t == STRING {
-                str_bytes(o).hash(hash);
             }
+            ObjKind::Array => {
+                let item = role.item();
+                let n = o.array_size();
+                n.hash(hash);
+                for i in 0..n { visit(o.array_get(i), item, name_literal, hash); }
+            }
+            ObjKind::String => o.bytes().hash(hash),
+            _ => {}
         }
     }
     let mut hash = rustc_hash::FxHasher::default();
@@ -344,27 +382,27 @@ fn shape(d: O, name_literal: bool) -> u64 {
     hash.finish()
 }
 
-struct Match<'a, Code, Global> {
-    ours: &'a Symbols,
-    stock: &'a Symbols,
+struct Match<'a, 'f, Code, Global> {
+    ours: &'a Symbols<'a>,
+    stock: &'a Symbols<'a>,
     ours_constants: Constants<'a>,
     stock_constants: Constants<'a>,
     forward: Vec<Option<usize>>,
     reverse: Vec<Option<usize>>,
     pairs: Vec<(usize, usize)>,
     names_in_code: Vec<(usize, usize, usize)>,
-    foldable: [&'a [usize]; 2],
-    unused_stock_boxes: &'a [usize],
+    foldable: [&'f [usize]; 2],
+    unused_stock_boxes: &'f [usize],
     code: Code,
     global: Global,
 }
 
-impl<Code, Global> Match<'_, Code, Global>
+impl<'a, Code, Global> Match<'a, '_, Code, Global>
 where
-    Code: FnMut(Side, usize) -> O,
-    Global: Fn(NameKey, NameKey) -> bool,
+    Code: FnMut(Side, usize) -> Ref<'a>,
+    Global: Fn(Sym<'a>, Sym<'a>) -> bool,
 {
-    fn name(&self, ours: NameKey, stock: NameKey) -> bool {
+    fn name(&self, ours: Sym<'a>, stock: Sym<'a>) -> bool {
         match (self.ours.find(ours), self.stock.find(stock)) {
             (Some(a), Some(b)) => self.reverse[b] == Some(a),
             (None, None) => (self.global)(ours, stock),
@@ -430,7 +468,7 @@ where
                 }
                 (None, None) => {
                     if let (Some(x), Some(y)) = (ours_name, stock_name) {
-                        if !lean_rt::name::name_eq(x.value.borrow(), y.value.borrow()) { return false; }
+                        if !x.value.borrow().eq(y.value.borrow()) { return false; }
                     }
                     if !equal(false) { return false; }
                 }
@@ -475,7 +513,7 @@ where
         None
     }
 
-    fn remaining_stock(&mut self, finish: &mut impl FnMut(&dyn Fn(NameKey, NameKey) -> bool) -> bool) -> bool {
+    fn remaining_stock(&mut self, finish: &mut impl FnMut(&dyn Fn(Sym<'a>, Sym<'a>) -> bool) -> bool) -> bool {
         if self.pairs.len() == self.stock.decls.len() {
             return finish(&|a, b| self.name(a, b));
         }
@@ -507,7 +545,7 @@ where
     /// auxiliaries. Undo that choice if later code or metadata requires a different pairing.
     fn remaining(
         &mut self, from: usize, shapes: &[u64], candidates: &FxHashMap<u64, Vec<usize>>,
-        finish: &mut impl FnMut(&dyn Fn(NameKey, NameKey) -> bool) -> bool,
+        finish: &mut impl FnMut(&dyn Fn(Sym<'a>, Sym<'a>) -> bool) -> bool,
     ) -> bool {
         let Some(a) = (from..self.ours.decls.len()).find(|&i| self.forward[i].is_none()) else {
             return self.remaining_stock(finish);
@@ -526,46 +564,46 @@ where
 }
 
 /// The public API and initializer roots fix their descendants before we match disconnected helpers.
-pub(super) fn bijection(
-    ours: &Symbols, stock: &Symbols,
-    code: impl FnMut(Side, usize) -> O,
-    global: impl Fn(NameKey, NameKey) -> bool,
-    roots: &[(NameKey, NameKey)],
-    finish: impl FnMut(&dyn Fn(NameKey, NameKey) -> bool) -> bool,
-) -> Option<Vec<(NameKey, NameKey)>> {
+pub(super) fn bijection<'a>(
+    ours: &'a Symbols<'a>, stock: &'a Symbols<'a>,
+    code: impl FnMut(Side, usize) -> Ref<'a>,
+    global: impl Fn(Sym<'a>, Sym<'a>) -> bool,
+    roots: &[(Sym<'a>, Sym<'a>)],
+    finish: impl FnMut(&dyn Fn(Sym<'a>, Sym<'a>) -> bool) -> bool,
+) -> Option<Vec<(Sym<'a>, Sym<'a>)>> {
     if ours.decls.len() != stock.decls.len() { return None; }
     match_module(ours, stock, code, global, roots, finish, [&[], &[]], &[])
 }
 
 /// Match compiler-generated copies with the larger declaration set on the right.
-pub(super) fn fold_duplicates(
-    ours: &Symbols, stock: &Symbols,
-    mut code: impl FnMut(Side, usize) -> O,
-    global: impl Fn(NameKey, NameKey) -> bool,
-    roots: &[(NameKey, NameKey)],
-    mut finish: impl FnMut(&dyn Fn(NameKey, NameKey) -> bool) -> bool,
-    candidates: [&[NameKey]; 2],
-) -> Option<Vec<(NameKey, NameKey)>> {
+pub(super) fn fold_duplicates<'a>(
+    ours: &'a Symbols<'a>, stock: &'a Symbols<'a>,
+    mut code: impl FnMut(Side, usize) -> Ref<'a>,
+    global: impl Fn(Sym<'a>, Sym<'a>) -> bool,
+    roots: &[(Sym<'a>, Sym<'a>)],
+    mut finish: impl FnMut(&dyn Fn(Sym<'a>, Sym<'a>) -> bool) -> bool,
+    candidates: [&[Sym<'a>]; 2],
+) -> Option<Vec<(Sym<'a>, Sym<'a>)>> {
     if ours.decls.len() <= stock.decls.len() {
         return fold_right_duplicates(ours, stock, code, global, roots, finish, candidates);
     }
     let reversed_roots: Vec<_> = roots.iter().map(|&(a, b)| (b, a)).collect();
     let reversed_code = |side, i| code(match side { Side::Ours => Side::Stock, Side::Stock => Side::Ours }, i);
     let reversed_global = |b, a| global(a, b);
-    let reversed_finish = |paired: &dyn Fn(NameKey, NameKey) -> bool| finish(&|a, b| paired(b, a));
+    let reversed_finish = |paired: &dyn Fn(Sym<'a>, Sym<'a>) -> bool| finish(&|a, b| paired(b, a));
     fold_right_duplicates(stock, ours, reversed_code, reversed_global, &reversed_roots, reversed_finish,
         [candidates[1], candidates[0]])
         .map(|pairs| pairs.into_iter().map(|(b, a)| (a, b)).collect())
 }
 
-fn fold_right_duplicates(
-    ours: &Symbols, stock: &Symbols,
-    code: impl FnMut(Side, usize) -> O,
-    global: impl Fn(NameKey, NameKey) -> bool,
-    roots: &[(NameKey, NameKey)],
-    finish: impl FnMut(&dyn Fn(NameKey, NameKey) -> bool) -> bool,
-    candidates: [&[NameKey]; 2],
-) -> Option<Vec<(NameKey, NameKey)>> {
+fn fold_right_duplicates<'a>(
+    ours: &'a Symbols<'a>, stock: &'a Symbols<'a>,
+    code: impl FnMut(Side, usize) -> Ref<'a>,
+    global: impl Fn(Sym<'a>, Sym<'a>) -> bool,
+    roots: &[(Sym<'a>, Sym<'a>)],
+    finish: impl FnMut(&dyn Fn(Sym<'a>, Sym<'a>) -> bool) -> bool,
+    candidates: [&[Sym<'a>]; 2],
+) -> Option<Vec<(Sym<'a>, Sym<'a>)>> {
     let excess = stock.decls.len().checked_sub(ours.decls.len()).filter(|&n| n != 0)?;
     let (ours_foldable, _) = ours.copy_use_sites(candidates[0]);
     let (stock_foldable, unused_stock_boxes) = stock.copy_use_sites(candidates[1]);
@@ -575,15 +613,15 @@ fn fold_right_duplicates(
     match_module(ours, stock, code, global, roots, finish, [&ours_foldable, &stock_foldable], &unused_stock_boxes)
 }
 
-fn match_module(
-    ours: &Symbols, stock: &Symbols,
-    code: impl FnMut(Side, usize) -> O,
-    global: impl Fn(NameKey, NameKey) -> bool,
-    roots: &[(NameKey, NameKey)],
-    mut finish: impl FnMut(&dyn Fn(NameKey, NameKey) -> bool) -> bool,
-    foldable: [&[usize]; 2],
-    unused_stock_boxes: &[usize],
-) -> Option<Vec<(NameKey, NameKey)>> {
+fn match_module<'a, 'f>(
+    ours: &'a Symbols<'a>, stock: &'a Symbols<'a>,
+    code: impl FnMut(Side, usize) -> Ref<'a>,
+    global: impl Fn(Sym<'a>, Sym<'a>) -> bool,
+    roots: &[(Sym<'a>, Sym<'a>)],
+    mut finish: impl FnMut(&dyn Fn(Sym<'a>, Sym<'a>) -> bool) -> bool,
+    foldable: [&'f [usize]; 2],
+    unused_stock_boxes: &'f [usize],
+) -> Option<Vec<(Sym<'a>, Sym<'a>)>> {
     let mut m = Match {
         ours, stock, forward: vec![None; ours.decls.len()], reverse: vec![None; stock.decls.len()],
         ours_constants: Constants::new(ours),
@@ -624,13 +662,293 @@ fn match_module(
     }).collect())
 }
 
+/// Whether the by-name metadata `metadata` (each extension's entries, ours and stock's) agrees under the symbol
+/// pairing `name`: the initializers' entries pairwise, the others as sets.
+fn compatible_metadata<'a>(metadata: &[(&str, Vec<Ref<'a>>, Vec<Ref<'a>>)], name: &dyn Fn(Sym<'a>, Sym<'a>) -> bool) -> bool {
+    const INIT: &str = "Lean.regularInitAttr";
+    const BUILTIN_INIT: &str = "Lean.builtinInitAttr";
+    metadata.iter().all(|(ext, a, b)| {
+        if matches!(*ext, INIT | BUILTIN_INIT) {
+            a.iter().zip(b).all(|(&x, &y)| same_init(x, y, name))
+        } else {
+            a.iter().all(|&x| b.iter().any(|&y| name(Sym::of(x.field(0)), Sym::of(y.field(0))) && same(x.field(1), y.field(1))))
+        }
+    })
+}
+
+/// The renamed functions of the pairing `pairs`, from stock's names to ours, sorted.
+fn renamed(pairs: Vec<(Sym<'_>, Sym<'_>)>) -> Vec<(String, String)> {
+    let mut renamed: Vec<_> = pairs.into_iter().map(|(ours, stock)| (stock.0.to_string(), ours.0.to_string())).collect();
+    renamed.sort();
+    renamed
+}
+
+/// Whether the symbol pairing `name` pairs each eligible closure of ours with one of stock's and the other way round.
+fn closures_paired<'a>(eligible: &[Vec<Sym<'a>>; 2], name: &dyn Fn(Sym<'a>, Sym<'a>) -> bool) -> bool {
+    eligible[0].iter().all(|&x| eligible[1].iter().any(|&y| name(x, y)))
+        && eligible[1].iter().all(|&y| eligible[0].iter().any(|&x| name(x, y)))
+}
+
+/// The module's full difference from the toolchain IR. A successful rename has no
+/// differences and records the function pairs, from stock's names to ours.
+#[derive(Default, serde::Serialize)]
+pub struct IrDifference {
+    pub missing: Vec<String>,
+    pub extra: Vec<String>,
+    pub differ: Vec<String>,
+    pub extensions: Vec<String>,
+    pub renamed: Vec<(String, String)>,
+    /// Canonical code for the first five differing functions.
+    pub shown: Vec<(String, String, String)>,
+}
+
+impl IrDifference {
+    pub fn is_empty(&self) -> bool {
+        self.missing.is_empty() && self.extra.is_empty() && self.differ.is_empty() && self.extensions.is_empty()
+    }
+}
+
+pub fn ir_difference<C: Core>(
+    rt: &mut Rt<H<C>>, module: &str, known: &[(Name, Name)],
+) -> Result<IrDifference, String> {
+    let id = rt.host.exts.module_names.ids.get(module).copied()
+        .ok_or_else(|| format!("no IR entries of {module}"))?;
+    ensure_module_ir_by_id(rt, id);
+    let mut ours: FxHashMap<String, Ref<'static>> = rt.host.exts.module_ir_entries.get(&id)
+        .ok_or_else(|| format!("no IR entries of {module}"))?
+        .iter()
+        .map(|&(ext_id, arr)| (rt.host.exts.ext_names.name(ext_id).to_owned(), arr))
+        .collect();
+    let olean = rt.host.im.find_olean(module).map_err(|e| format!("{e}"))?
+        .ok_or_else(|| format!("stock's .olean of {module} is not on the search path"))?;
+    let stock_ir = rt.host.im.find_ir(module).map_err(|e| format!("{e}"))?;
+    let stock_root = stock_ir.as_ref().map_or(olean[2].root(), |ir| ir.root());
+    let mut stock = Images::index_entries(stock_root.field(lean_rt::region::module_data::ENTRIES));
+    const INIT: &str = "Lean.regularInitAttr";
+    const BUILTIN_INIT: &str = "Lean.builtinInitAttr";
+    const EXPORT: &str = "Lean.exportAttr";
+    const EXTERN: &str = "Lean.externAttr";
+    // Some code-generation metadata is in the private module data, not in the .ir entries.
+    if let Some(id) = rt.host.exts.module_names.ids.get(module).copied() {
+        ensure_module_entries_by_id(rt, id);
+    }
+    if stock_ir.is_some() {
+        let private = Images::index_entries(olean[2].root().field(lean_rt::region::module_data::ENTRIES));
+        for attr in [BUILTIN_INIT, EXPORT, EXTERN] {
+            if let Some(&a) = private.get(attr) { stock.insert(attr.to_owned(), a); }
+            if let Some(ext_id) = rt.host.exts.ext_names.get(attr)
+                && let Some(a) = rt.host.exts.module_names.ids.get(module)
+                    .and_then(|id| rt.host.exts.module_entries.get(id))
+                    .and_then(|p| lookup_entry_part(&p[2], ext_id))
+            {
+                ours.insert(attr.to_owned(), a);
+            }
+        }
+    } else if let Some(id) = rt.host.exts.module_names.ids.get(module).copied() {
+        ensure_module_cold_entries_by_id(rt, id);
+        // Legacy module: `Section::Ir` holds `Lean.IR.declMapExt`, while other private entries live in `Section::Entries`/`Section::ColdEntries`.
+        if let Some(private) = rt.host.exts.module_entries.get(&id).map(|p| &p[2]) {
+            for &(ext_id, a) in private.iter() {
+                ours.entry(rt.host.exts.ext_names.name(ext_id).to_owned()).or_insert(a);
+            }
+        }
+        if let Some(private) = rt.host.exts.module_cold_entries.get(&id).map(|p| &p[2]) {
+            for &(ext_id, a) in private.iter() {
+                ours.entry(rt.host.exts.ext_names.name(ext_id).to_owned()).or_insert(a);
+            }
+        }
+    }
+    let entries = |m: &FxHashMap<String, Ref<'static>>, k: &str| -> Vec<Ref<'static>> {
+        m.get(k).map_or(Vec::new(), |&a| (0..a.array_size()).map(|i| a.array_get(i)).collect())
+    };
+    let ir = "Lean.IR.declMapExt";
+    let [left, right] = [&ours, &stock].map(|m| entries(m, ir));
+    let names: FxHashMap<_, _> = right.iter().map(|&d| (decl_name(d), d)).collect();
+    let ours_names: FxHashSet<_> = left.iter().map(|&d| decl_name(d)).collect();
+    let mut out = IrDifference::default();
+    let canon = rt.find_str("Leap.canonIRDecl").expect("Leap.canonIRDecl");
+    let canonical = |rt: &mut Rt<H<C>>, d: Ref<'_>| -> Result<Obj, String> {
+        rt.call_objs(canon, vec![d.to_owned()]).map_err(|lean_rt::interp::Trap(t)| t)
+    };
+    for &d in &left {
+        let n = decl_name(d);
+        let Some(&e) = names.get(&n) else {
+            out.extra.push(n.0.to_string());
+            continue;
+        };
+        if same(d, e) { continue; }
+        let a = canonical(rt, d)?;
+        let b = canonical(rt, e)?;
+        if same(a.borrow(), b.borrow()) { continue; }
+        let name = n.0.to_string();
+        if out.shown.len() < 5 {
+            let f = rt.find_str("Lean.IR.declToString").expect("Lean.IR.declToString");
+            let mut show = |o: Obj| -> Result<String, String> {
+                let s = rt.call_objs(f, vec![o]).map_err(|lean_rt::interp::Trap(t)| t)?;
+                Ok(s.borrow().str().to_owned())
+            };
+            out.shown.push((name.clone(), show(a)?, show(b)?));
+        }
+        out.differ.push(name);
+    }
+    out.missing = right.iter().map(|&d| decl_name(d)).filter(|n| !ours_names.contains(n)).map(|n| n.0.to_string()).collect();
+
+    let mut exts: Vec<_> = ours.keys().chain(stock.keys()).filter(|k| k.as_str() != ir).collect();
+    exts.sort();
+    exts.dedup();
+    let mut metadata = Vec::new();
+    let mut fixed_difference = false;
+    for ext in exts {
+        let a = entries(&ours, ext);
+        let b = entries(&stock, ext);
+        let by_name = matches!(ext.as_str(), INIT | BUILTIN_INIT | EXPORT | EXTERN);
+        let equal = a.len() == b.len() && a.iter().zip(&b).all(|(&x, &y)| same(x, y));
+        if by_name {
+            if !equal { out.extensions.push(ext.clone()); }
+            fixed_difference |= a.len() != b.len();
+            metadata.push((ext.as_str(), a, b));
+            continue;
+        }
+        if equal { continue; }
+        if matches!(ext.as_str(), "Lean.Compiler.LCNF.baseExt" | "Lean.Compiler.LCNF.monoExt" | "Lean.Compiler.LCNF.impureSigExt")
+            && a.len() == b.len()
+        {
+            let mod_name = rt.elab().module;
+            let env = environment(rt, mod_name).map_err(|lean_rt::interp::Trap(t)| t)?;
+            let f = rt.find_str("Leap.sameLCNFEntries").expect("Leap.sameLCNFEntries");
+            let name = rt.elab().n(ext);
+            let n = lean_name_owned(&mut rt.host, name).erase();
+            let (left, right) = (ours[ext].to_owned(), stock[ext].to_owned());
+            let value = helper_obj(rt, f, [env.into_obj(), n, left, right, Obj::scalar(0)]).map_err(|lean_rt::interp::Trap(t)| t)?;
+            let same = est_value_obj(rt, value, "LCNF comparison").map_err(|lean_rt::interp::Trap(t)| t)?;
+            if same.borrow().unbox() != 0 { continue; }
+        }
+        out.extensions.push(ext.clone());
+        fixed_difference = true;
+    }
+    if out.is_empty() || fixed_difference {
+        return Ok(out);
+    }
+
+    let make_symbols = |rt: &mut Rt<H<C>>, decls| Symbols::new(decls, |key: Sym<'_>| {
+        let n = native_name_ref(&mut rt.host, key.0);
+        let names = &rt.elab().m.st_ref().names;
+        crate::build::equiv::auxiliary(names, n)
+    });
+    let [left, right] = [left, right].map(|ds| make_symbols(rt, ds));
+    let mut roots = Vec::new();
+    for (_, a, b) in metadata.iter().filter(|(ext, _, _)| matches!(*ext, INIT | BUILTIN_INIT)) {
+        for (&a, &b) in a.iter().zip(b) {
+            same_init(a, b, |a, b| { roots.push((a, b)); true });
+        }
+    }
+    let known: Vec<_> = known.iter().map(|&(a, b)| [a, b].map(|n| lean_name_owned(&mut rt.host, n))).collect();
+    let mut mappings: FxHashMap<_, _> = known.iter().map(|[a, b]| (Sym(a.borrow()), Sym(b.borrow()))).collect();
+    // Imported renames and declaration-derived roots must be injective. Local IR copies are checked
+    // from their code and use sites below.
+    let mut unique = FxHashSet::default();
+    let shared: FxHashSet<_> = mappings.values().copied().filter(|n| !unique.insert(*n)).collect();
+    mappings.retain(|_, ours| !shared.contains(ours));
+    for (&stock, &ours) in &mappings {
+        if left.find(ours).is_some() && right.find(stock).is_some() {
+            roots.push((ours, stock));
+        }
+    }
+    let left_code: Vec<std::cell::OnceCell<Obj>> = (0..left.decls.len()).map(|_| Default::default()).collect();
+    let right_code: Vec<std::cell::OnceCell<Obj>> = (0..right.decls.len()).map(|_| Default::default()).collect();
+    let mut error = None;
+    let pairs = bijection(&left, &right, |side, i| {
+        let (cache, source) = match side {
+            Side::Ours => (&left_code[i], left.decls[i]),
+            Side::Stock => (&right_code[i], right.decls[i]),
+        };
+        if cache.get().is_none() {
+            match canonical(rt, source) {
+                Ok(d) => { let _ = cache.set(d); }
+                Err(e) => error = Some(e),
+            }
+        }
+        cache.get().map_or(source, Obj::borrow)
+    }, |a, b| same_import(a, b, &mappings), &roots, |name| compatible_metadata(&metadata, name)).map(renamed);
+    if let Some(error) = error { return Err(error); }
+    let current = rt.elab().module;
+    let module_names: Vec<_> = rt.elab().m.module_constants(current, true).into_iter().map(|n| lean_name_owned(&mut rt.host, n)).collect();
+    let pairs = if pairs.is_none() && stock_ir.is_some() {
+        let array = |a: Ref<'static>| (0..a.array_size()).map(move |i| a.array_get(i));
+        let mut protected = [Vec::new(), Vec::new()];
+        // The olean's IR entries include the compiler's public signatures, even
+        // when the corresponding bodies live in the separate IR image.
+        for level in &olean {
+            if let Some(ds) = Images::entries(level.root(), ir) {
+                protected[1].extend(array(ds).map(decl_name));
+            }
+            protected[1].extend(array(level.root().field(lean_rt::region::module_data::CONST_NAMES)).map(Sym::of));
+        }
+        if let Some(id) = rt.host.exts.module_names.ids.get(module).copied() {
+            ensure_module_entries_by_id(rt, id);
+            if let Some(ext_id) = rt.host.exts.ext_names.get(ir)
+                && let Some(levels) = rt.host.exts.module_entries.get(&id)
+            {
+                for level in levels {
+                    if let Some(ds) = lookup_entry_part(level, ext_id) {
+                        protected[0].extend(array(ds).map(decl_name));
+                    }
+                }
+            }
+        }
+        protected[0].extend(module_names.iter().map(|n| Sym(n.borrow())));
+        for (ext, ours, stock) in &metadata {
+            for (out, entries) in protected.iter_mut().zip([ours, stock]) {
+                for &entry in entries {
+                    out.push(Sym::of(entry.field(0)));
+                    if matches!(*ext, INIT | BUILTIN_INIT) {
+                        out.push(Sym::of(entry.field(1)));
+                    }
+                }
+            }
+        }
+        let [ours, stock] = protected;
+        let allowed = [closure_candidates(&left.decls, ours), closure_candidates(&right.decls, stock)];
+        let [ours_count, stock_count] = allowed.each_ref().map(|a| a.borrow().array_size());
+        if ours_count.min(stock_count) > 0 && left.decls.len() - ours_count == right.decls.len() - stock_count {
+            let canon = rt.find_str("Leap.canonIRClosures").expect("Leap.canonIRClosures");
+            let canonical = |rt: &mut Rt<H<C>>, symbols: &Symbols<'_>, allowed: &Obj| {
+                let decls = Obj::array(symbols.decls.iter().map(|&d| d.to_owned()));
+                rt.call_objs(canon, vec![decls, allowed.clone()]).map_err(|lean_rt::interp::Trap(t)| t)
+            };
+            let a = canonical(rt, &left, &allowed[0])?;
+            let b = canonical(rt, &right, &allowed[1])?;
+            let eligible = allowed.each_ref().map(|names| {
+                let names = names.borrow();
+                (0..names.array_size()).map(|i| Sym::of(names.array_get(i))).collect::<Vec<_>>()
+            });
+            let code = |side, i| match side { Side::Ours => a.borrow().array_get(i), Side::Stock => b.borrow().array_get(i) };
+            let global = |a, b| same_import(a, b, &mappings);
+            let finish = |name: &dyn Fn(_, _) -> bool| compatible_metadata(&metadata, name) && closures_paired(&eligible, name);
+            if left.decls.len() == right.decls.len() {
+                bijection(&left, &right, code, global, &roots, finish).map(renamed)
+            } else {
+                fold_duplicates(&left, &right, code, global, &roots, finish, [&eligible[0], &eligible[1]]).map(renamed)
+            }
+        } else {
+            None
+        }
+    } else {
+        pairs
+    };
+    if let Some(renamed) = pairs {
+        return Ok(IrDifference { renamed, ..IrDifference::default() });
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lean_rt::name::name_string;
+    use lean_rt::view::{Nat, Str};
 
     fn name(n: &str) -> Obj {
-        unsafe { Obj::from_raw(lean_rt::images::mk_name(n)) }
+        Obj::<LeanName>::of_str(n).erase()
     }
 
     fn decl(name: Obj, value: Obj) -> Obj {
@@ -653,11 +971,11 @@ mod tests {
     fn a_public_signature_keeps_the_lifted_function_and_its_boxed_wrapper_fixed() {
         let decls = ["make._lam_0", "make._lam_0._boxed", "make._lam_1", "made_by_user"]
             .map(|n| constant(name(n), 0));
-        let raw = decls.each_ref().map(|d| d.borrow().raw());
-        let allowed = closure_candidates(&raw, [decl_name(raw[1])]);
-        let allowed = allowed.borrow().raw();
-        assert_eq!(unsafe { array_size(allowed) }, 1);
-        assert!(NameKey(unsafe { array_get(allowed, 0) }) == decl_name(raw[2]));
+        let decls = decls.each_ref().map(|d| d.borrow());
+        let allowed = closure_candidates(&decls, [decl_name(decls[1])]);
+        let allowed = allowed.borrow();
+        assert_eq!(allowed.array_size(), 1);
+        assert!(Sym::of(allowed.array_get(0)) == decl_name(decls[2]));
     }
 
     fn call(n: &str, target: Obj) -> Obj {
@@ -665,18 +983,18 @@ mod tests {
     }
 
     fn compare_copies(a: &[Obj], b: &[Obj]) -> Option<Vec<(String, String)>> {
-        let symbols = |decls: &[Obj]| Symbols::new(decls.iter().map(|d| d.borrow().raw()).collect(), |name| {
-            lifted_name(name).is_some()
-        });
+        fn symbols(decls: &[Obj]) -> Symbols<'_> {
+            Symbols::new(decls.iter().map(Obj::borrow).collect(), |name| lifted_name(name).is_some())
+        }
         let (a, b) = (symbols(a), symbols(b));
         let allowed = [&a, &b].map(|s| closure_candidates(&s.decls, []));
         let names = allowed.each_ref().map(|a| {
-            let raw = a.borrow().raw();
-            (0..unsafe { array_size(raw) }).map(|i| NameKey(unsafe { array_get(raw, i) })).collect::<Vec<_>>()
+            let a = a.borrow();
+            (0..a.array_size()).map(|i| Sym::of(a.array_get(i))).collect::<Vec<_>>()
         });
         fold_duplicates(&a, &b, |side, i| match side { Side::Ours => a.decls[i], Side::Stock => b.decls[i] },
             |x, y| x == y, &[], |_| true, [&names[0], &names[1]])
-            .map(|pairs| pairs.into_iter().map(|(a, b)| (name_string(a.0), name_string(b.0))).collect())
+            .map(|pairs| pairs.into_iter().map(|(a, b)| (a.0.to_string(), b.0.to_string())).collect())
     }
 
     fn unary_copy(n: &str, value: Obj) -> Obj {
@@ -781,17 +1099,20 @@ mod tests {
     }
 
     fn numeric_name(prefix: &str, suffix: usize) -> Obj {
-        unsafe { Obj::from_raw(lean_rt::name::mk_name_num(lean_rt::name::mk_name_str(bx(0), prefix), suffix)) }
+        let prefix = Obj::<LeanName>::str(Obj::<LeanName>::anonymous_impl(), Obj::<Str>::string_of(prefix));
+        Obj::<LeanName>::num(prefix, Obj::<Nat>::small(suffix)).erase()
     }
 
     fn compare(a: &[Obj], b: &[Obj]) -> Option<Vec<(String, String)>> {
-        let symbols = |ds: &[Obj]| Symbols::new(ds.iter().map(|d| d.borrow().raw()).collect(), |n| {
-            let name = name_string(n.0);
-            name.contains("._closed_") || name.starts_with("_aux_")
-        });
+        fn symbols(ds: &[Obj]) -> Symbols<'_> {
+            Symbols::new(ds.iter().map(Obj::borrow).collect(), |n| {
+                let name = n.0.to_string();
+                name.contains("._closed_") || name.starts_with("_aux_")
+            })
+        }
         let (a, b) = (symbols(a), symbols(b));
         bijection(&a, &b, |side, i| match side { Side::Ours => a.decls[i], Side::Stock => b.decls[i] }, |a, b| a == b, &[], |_| true)
-            .map(|pairs| pairs.into_iter().map(|(a, b)| (name_string(a.0), name_string(b.0))).collect())
+            .map(|pairs| pairs.into_iter().map(|(a, b)| (a.0.to_string(), b.0.to_string())).collect())
     }
 
     #[test]
@@ -803,7 +1124,7 @@ mod tests {
         assert_eq!(compare(&ours, &stock), Some(vec![("f._closed_3".into(), "f._closed_1".into())]));
         assert_eq!(compare(&stock, &ours), Some(vec![("f._closed_1".into(), "f._closed_3".into())]));
         let imported = [name("g.match_1"), name("g.match_2"), name("g.match_1._redArg"), name("g.match_2._redArg")];
-        let [old, new, old_wrapper, new_wrapper] = imported.each_ref().map(|n| NameKey(n.borrow().raw()));
+        let [old, new, old_wrapper, new_wrapper] = imported.each_ref().map(|n| Sym::of(n.borrow()));
         let aliases = FxHashMap::from_iter([(old, new)]);
         assert!(same_import(new_wrapper, old_wrapper, &aliases));
         assert!(!same_import(old_wrapper, old_wrapper, &aliases));
@@ -820,14 +1141,15 @@ mod tests {
 
     #[test]
     fn ir_imported_reduced_arity_with_macro_scopes() {
-        use lean_rt::name::{mk_name_num, mk_name_str};
+        let num = |p, n| Obj::<LeanName>::num(p, Obj::<Nat>::small(n));
+        let string = |p, s| Obj::<LeanName>::str(p, Obj::<Str>::string_of(s));
         let scoped = |base, context, scope, boxed| {
-            let scope_tail = mk_name_num(mk_name_num(lean_rt::images::mk_name(base), context), 4);
-            let scope_tail = mk_name_str(mk_name_str(scope_tail, "B"), "_hyg");
-            let symbol = mk_name_num(scope_tail, scope);
-            unsafe { Obj::from_raw(if boxed { mk_name_str(symbol, "_boxed") } else { symbol }) }
+            let scope_tail = num(num(Obj::<LeanName>::of_str(base), context), 4);
+            let scope_tail = string(string(scope_tail, "B"), "_hyg");
+            let symbol = num(scope_tail, scope);
+            if boxed { string(symbol, "_boxed") } else { symbol }.erase()
         };
-        let key = |n: &Obj| NameKey(n.borrow().raw());
+        fn key(n: &Obj) -> Sym<'_> { Sym::of(n.borrow()) }
         let old = scoped("f._@.A", 20, 1, false);
         let new = scoped("f._@.A", 32, 2, false);
         let aliases = FxHashMap::from_iter([(key(&old), key(&new))]);
@@ -858,9 +1180,9 @@ mod tests {
         let wrong_ctor = make("Packet._hyg.2.other", 0);
         let old_packet = name("Packet._hyg.1");
         let new_packet = name("Packet._hyg.2");
-        let aliases = FxHashMap::from_iter([(NameKey(old_packet.borrow().raw()), NameKey(new_packet.borrow().raw()))]);
+        let aliases = FxHashMap::from_iter([(Sym::of(old_packet.borrow()), Sym::of(new_packet.borrow()))]);
         let equal = |other: &Obj| {
-            objects(other.borrow().raw(), stock.borrow().raw(), Role::Decl, false, &mut FxHashSet::default(), &mut |_, a, b| same_import(a, b, &aliases))
+            objects(other.borrow(), stock.borrow(), Role::Decl, false, &mut FxHashSet::default(), &mut |_, a, b| same_import(a, b, &aliases))
         };
         assert!(equal(&ours));
         assert!(!equal(&changed_tag));
@@ -928,7 +1250,7 @@ mod tests {
         ours.push(name_constant("f._closed_5", "ours", 0, None));
         stock.push(name_constant("f._closed_5", "stock", 0, None));
 
-        let symbols = |ds: &[Obj]| Symbols::new(ds.iter().map(|d| d.borrow().raw()).collect(), |_| true);
+        fn symbols(ds: &[Obj]) -> Symbols<'_> { Symbols::new(ds.iter().map(Obj::borrow).collect(), |_| true) }
         let (ours, stock) = (symbols(&ours), symbols(&stock));
         let mut reads = 0;
         let pairs = bijection(&ours, &stock, |side, i| {

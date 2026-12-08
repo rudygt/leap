@@ -365,6 +365,51 @@ pub(crate) fn yield_to_zygote() {
     }
 }
 
+/// A process [`fork_child`] made, as each side sees it.
+pub(crate) enum Forked {
+    Child,
+    /// The child's pid, and a pidfd that turns readable when it exits.
+    Parent(libc::pid_t, std::os::fd::OwnedFd),
+}
+
+/// Fork this process (`what` names the child in a failure), the child dying with it: fork() copies only the calling
+/// thread, so no other may run: the process's main thread waits for this one (the stack thread, `crate::stack::run`)
+/// to end and holds no lock meanwhile, and the event loop of Lean's tasks, whose file descriptors the children would
+/// share, does not exist.
+pub(crate) fn fork_child(what: &str) -> Forked {
+    let main = std::process::id() as libc::pid_t;
+    let me: libc::pid_t = fs::read_link("/proc/thread-self").expect("this thread's id").file_name()
+        .and_then(|t| t.to_str()?.parse().ok()).expect("this thread's id");
+    let threads: Vec<libc::pid_t> = fs::read_dir("/proc/self/task").expect("this process's threads").flatten()
+        .filter_map(|t| t.file_name().to_str()?.parse().ok()).collect();
+    assert!(threads.iter().all(|&t| t == me || t == main), "threads besides the main one when forking {what}: {threads:?}");
+    assert!(!lean_rt::prims::uv::used(), "the event loop exists when forking {what}");
+    match unsafe { libc::fork() } {
+        -1 => panic!("fork {what}: {}", std::io::Error::last_os_error()),
+        0 => {
+            if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 || unsafe { libc::getppid() } != main {
+                unsafe { libc::_exit(1) };
+            }
+            Forked::Child
+        }
+        pid => {
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+            assert!(fd >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+            Forked::Parent(pid, unsafe { std::os::fd::FromRawFd::from_raw_fd(fd as i32) })
+        }
+    }
+}
+
+/// Whether the child whose pidfd is `pidfd` ([`fork_child`]) ended, which reaps it.
+pub(crate) fn exited(pidfd: &std::os::fd::OwnedFd) -> bool {
+    let fd = std::os::fd::AsRawFd::as_raw_fd(pidfd);
+    // SAFETY: a zeroed siginfo_t is valid, and `waitid` writes it; without a child that ended it leaves `si_pid` 0.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(libc::P_PIDFD, fd as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG) == 0 && info.si_pid() != 0
+    }
+}
+
 static IN_LANE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// In a lane's process: the write end of the pipe on which it tells its parent it is done ([`end_lane`]).
@@ -387,8 +432,7 @@ pub(crate) fn in_lane() -> bool { IN_LANE.load(std::sync::atomic::Ordering::Rela
 /// samples the memory of the whole build into OUT. `startup` is the shared load's instructions and cycles, the build's
 /// first unit.
 pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), zygote: &mut super::checkpoint::Zygote) -> Fork {
-    let me = unsafe { libc::gettid() };
-    let main = std::process::id() as libc::pid_t;
+    let main = std::process::id();
     let unit = serde_json::json!({"unit": "startup", "module": null, "stage": "startup", "instructions": startup.0,
         "cycles": startup.1, "after": [], "resource": null});
     fs::write(lanes.root.join("startup.jsonl"), format!("{unit}\n")).expect("write the lanes' startup unit");
@@ -411,26 +455,17 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), zygote:
     // In the lane: its index; in the parent: none, with the lane running.
     let fork = |i: usize, module: usize, kernel: Option<(String, crate::kernel::worker::EndpointId)>, failures: &Failures,
                 running: &mut rustc_hash::FxHashMap<libc::pid_t, LaneProcess>, watch: &mut Watch| -> Option<usize> {
-        // fork() copies only the calling thread, so no other may run: the process's main thread waits for this one (the
-        // stack thread, `crate::stack::run`) to end and holds no lock meanwhile, and the event loop of Lean's tasks,
-        // whose file descriptors the lanes would share, does not exist.
-        let threads: Vec<libc::pid_t> = fs::read_dir("/proc/self/task").expect("this process's threads").flatten()
-            .filter_map(|t| t.file_name().to_str()?.parse().ok()).collect();
-        assert!(threads.iter().all(|&t| t == me || t == main), "threads besides the main one when forking a lane: {threads:?}");
-        assert!(!lean_rt::prims::uv::used(), "the event loop exists when forking a lane");
         let work = &works[i];
         for f in ["active.json", "panic.txt"] { remove_if_present(&work.join(f)).expect("clear a lane's position"); }
-        fs::write(work.join("skips.json"), serde_json::to_vec(failures).expect("serialize skips")).expect("write a lane's skips");
+        let skips = work.join("skips.json");
+        if !failures.is_empty() || !skips.exists() {
+            fs::write(&skips, serde_json::to_vec(failures).expect("serialize skips")).expect("write a lane's skips");
+        }
         *watch = Watch { oom_before: oom_kills(), kernel: kernel.as_ref().map(|k| k.1), ..Watch::default() };
         let (done_read, done_write) = std::io::pipe().expect("a lane's pipe");
         super::memory::collapse_heap();
-        match unsafe { libc::fork() } {
-            -1 => panic!("fork a lane: {}", std::io::Error::last_os_error()),
-            0 => {
-                // A lane must not outlive the build.
-                if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 || unsafe { libc::getppid() } != main {
-                    unsafe { libc::_exit(1) };
-                }
+        match fork_child("a lane") {
+            Forked::Child => {
                 IN_LANE.store(true, std::sync::atomic::Ordering::Relaxed);
                 drop(done_read);
                 *LANE_DONE.lock().unwrap_or_else(|e| e.into_inner()) = Some(done_write);
@@ -451,28 +486,49 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), zygote:
                 }
                 Some(i)
             }
-            pid => {
-                let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-                assert!(fd >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+            Forked::Parent(pid, pidfd) => {
                 drop(done_write);
-                running.insert(pid, LaneProcess { lane: i, pidfd: unsafe { std::os::fd::FromRawFd::from_raw_fd(fd as i32) },
-                    done: Some(done_read) });
+                running.insert(pid, LaneProcess { lane: i, pidfd, done: Some(done_read) });
                 None
             }
         }
+    };
+    let try_wait_pid = |pid: libc::pid_t| -> Option<libc::c_int> {
+        let mut status = 0;
+        match unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } {
+            0 => None,
+            p if p < 0 => panic!("wait for lane {pid}: {}", std::io::Error::last_os_error()),
+            _ => Some(status),
+        }
+    };
+    let reap_leaving = |leaving: &mut rustc_hash::FxHashMap<libc::pid_t, LaneProcess>, idle: &mut std::collections::BTreeSet<usize>| -> bool {
+        if leaving.is_empty() { return false; }
+        let done_pids: Vec<(libc::pid_t, libc::c_int)> = leaving.keys().filter_map(|&pid| Some((pid, try_wait_pid(pid)?))).collect();
+        let any = !done_pids.is_empty();
+        for (pid, status) in done_pids {
+            let process = leaving.remove(&pid).expect("a leaving lane process");
+            if !(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == NEXT_MODULE) {
+                eprintln!("lane {}'s process ended after its module with status {status:#x}", process.lane);
+            }
+            idle.insert(process.lane);
+        }
+        any
     };
     let mut held_back = false;
     let mut next_sample = std::time::Instant::now();
     let (census, mut installs) = (super::census::file(), 0usize);
     loop {
-        // Between processes: take what the ended lanes learned and fork a lane for each ready module the memory admits
-        // whose imports are installed; then install what the lanes published, and fork for the modules that readies.
+        // Between processes: take what the ended lanes learned, reap any exiting lanes that finished, and fork a lane
+        // for each ready module the memory admits whose imports are installed; then install what the lanes published,
+        // pausing immediately whenever an exiting lane is reaped or another finishes.
         zygote.drain();
         zygote.emit_progress();
         zygote.absorb();
+        reap_leaving(&mut leaving, &mut idle);
+        let mut install_paused = false;
         for round in 0..2 {
             if round == 1 {
-                zygote.install();
+                install_paused = zygote.install(&mut || reap_leaving(&mut leaving, &mut idle));
                 if let Some(path) = &census {
                     if installs % 1000 == 0 { zygote.census(path, installs); }
                     installs += 1;
@@ -480,8 +536,9 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), zygote:
                 // The modules the user's cache has, the zygote publishes itself: only the modules to build fork a lane.
                 while zygote.publish_cached() {
                     zygote.emit_progress();
-                    zygote.install();
+                    install_paused |= zygote.install(&mut || reap_leaving(&mut leaving, &mut idle));
                 }
+                reap_leaving(&mut leaving, &mut idle);
             }
             while let Some(&i) = idle.first() {
                 if !super::checkpoint::admits_another(running.len()) {
@@ -496,6 +553,9 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), zygote:
                 if let Some(i) = fork(i, zygote.module_of(i), kernel, &failures[i], &mut running, &mut watch[i]) { return Fork::Lane(i); }
             }
         }
+        if install_paused && !idle.is_empty() && !held_back {
+            continue;
+        }
         // Every lane between processes with none ready, or ended for good: what is left unpublished, no lane can build.
         // The processes that said they are done are reaped first.
         if running.is_empty() && leaving.is_empty() {
@@ -507,7 +567,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), zygote:
         }
         if std::time::Instant::now() >= next_sample {
             next_sample += super::memory::SAMPLE_INTERVAL;
-            recorder.sample(main as u32);
+            recorder.sample(main);
             // A lane that computes past the limit between two module boundaries is stopped and replays without the
             // module it was in.
             for (&pid, process) in &running {
@@ -559,14 +619,8 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), zygote:
             }
         }
         // Each lane by its pid: the zygote's other children (kernel workers it replaced) are their owner's to reap.
-        let ended: Vec<(libc::pid_t, libc::c_int)> = running.keys().chain(leaving.keys()).filter_map(|&pid| {
-            let mut status = 0;
-            match unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } {
-                0 => None,
-                p if p < 0 => panic!("wait for lane {pid}: {}", std::io::Error::last_os_error()),
-                _ => Some((pid, status)),
-            }
-        }).collect();
+        let ended: Vec<(libc::pid_t, libc::c_int)> = running.keys().chain(leaving.keys())
+            .filter_map(|&pid| Some((pid, try_wait_pid(pid)?))).collect();
         for (pid, status) in ended {
             if let Some(process) = leaving.remove(&pid) {
                 if !(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == NEXT_MODULE) {

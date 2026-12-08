@@ -1,5 +1,6 @@
 //! Building the environment snapshot from the binary lean4export streams of its modules (`leapexport --modules`,
 //! see `bench/term-elab/export/LeapExport/Binary.lean`): their records in order, each a tag byte and its fields.
+#![forbid(unsafe_code)]
 use crate::env::{Block, Const, Env, Hints, Kind, ModuleRec, RecRule, Store};
 use crate::expr::{self, E, Expr, Node, BI};
 use crate::level::{LNode, Level, LevelStore};
@@ -366,8 +367,7 @@ pub fn build(dir: &std::path::Path, snap: &std::path::Path) -> (Store, Env, Vec<
         if file.metadata().unwrap_or_else(|e| panic!("{}: {e}", path.display())).len() == 0 {
             return None;
         }
-        // SAFETY: exports are immutable inputs, replaced by rename. The decoder owns every retained value.
-        Some(unsafe { memmap2::Mmap::map(&file) }.expect("map module export"))
+        Some(crate::artifact::map_immutable(&file).expect("map module export"))
     };
     let hashes: Vec<u64> = (0..n).map(|i| hash(export(i).as_deref().unwrap_or(&[]))).collect();
     let mut recs = if crate::env::export_format(dir).expect("export format") == crate::env::export_format(snap).expect("snapshot export format") {

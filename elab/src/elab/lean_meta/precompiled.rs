@@ -4,11 +4,12 @@
 //! library (which the binary, its compiler and the functions it replaces key): the first process that imports the
 //! module builds it, its compile charged to that process's work as stock's build pays it, and every importer loads it. A dependency's module that Lake precompiled (stock's shared library for it beside its olean) gets its native code
 //! the same way in the processes that import it. No other module gets native code beyond the toolchain's library.
+#![forbid(unsafe_code)]
 use super::{MetaHost, NativeMode, cache_dir, native_mode};
 use crate::core::Core;
 use lean_rt::interp::Rt;
 use lean_rt::native::ModuleSource;
-use lean_rt::obj::{Any, O, Ref};
+use lean_rt::obj::{Any, Ref};
 use lean_rt::view::Array;
 use lean_rt::views::Name;
 use rustc_hash::FxHashSet;
@@ -38,12 +39,7 @@ pub fn set_natives(files: impl IntoIterator<Item = (String, std::path::PathBuf)>
 fn load_natives(module: &str) {
     let Some(file) = NATIVES.with(|n| n.borrow().get(module).cloned()) else { return };
     if !NATIVES_LOADED.with(|l| l.borrow_mut().insert(file.clone())) { return; }
-    let path = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).expect("a library path");
-    // SAFETY: dlopen of a library the build linked; its initializers are the link inputs' own.
-    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_GLOBAL) };
-    if handle.is_null() {
-        // SAFETY: dlerror's message is valid until the next dl call on this thread.
-        let error = unsafe { std::ffi::CStr::from_ptr(libc::dlerror()) }.to_string_lossy().into_owned();
+    if let Err(error) = lean_rt::capi::load_global_lazy(&file) {
         panic!("loading the link inputs of {module}'s library ({}): {error}", file.display());
     }
     if std::env::var_os("LEAP_NATIVE_REPORT").is_some() {
@@ -63,16 +59,18 @@ pub(super) fn is_precompiled(module: &str) -> bool {
 
 /// Give the runtime the native code of build module `module`, of IR declarations `decls` (an array, borrowed), when
 /// Lake precompiles it.
-pub(super) fn load<C: Core>(rt: &mut Rt<MetaHost<C>>, module: &str, name: Ref<'_, Name>, decls: Ref<'_, Array<Any>>, exports: &[(O, String)], content: [u8; 32]) {
+pub(super) fn load<C: Core>(rt: &mut Rt<MetaHost<C>>, module: &str, name: Ref<'_, Name>, decls: Ref<'_, Array<Any>>, exports: &[(Ref<'_, Name>, String)], content: [u8; 32]) {
     if PRECOMPILED.with(|p| p.borrow().contains(module)) { install(rt, module, name, decls, exports, content); }
 }
 
 /// The `@[export]` declarations of a module's IR entries `entries` (`Lean.exportAttr`'s, borrowed), with their symbols.
-pub(super) fn exports(entries: Option<O>) -> Vec<(O, String)> {
+pub(super) fn exports<'a>(entries: Option<Ref<'a>>) -> Vec<(Ref<'a, Name>, String)> {
     let Some(es) = entries else { return Vec::new() };
-    (0..unsafe { lean_rt::obj::array_size(es) }).map(|k| unsafe {
-        let p = lean_rt::obj::array_get(es, k);
-        (lean_rt::obj::ctor_get(p, 0), lean_rt::name::name_string(lean_rt::obj::ctor_get(p, 1)))
+    (0..es.array_size()).map(|k| {
+        let p = es.array_get(k);
+        let decl = p.field(0).downcast::<Name>().expect("export declaration name");
+        let sym = p.field(1).downcast::<Name>().expect("export symbol name");
+        (decl, lean_rt::name::to_string(sym))
     }).collect()
 }
 
@@ -115,7 +113,7 @@ fn lib_path(toolchain: &std::path::Path, module: &str, content: [u8; 32]) -> (st
 }
 
 fn emit_code(name: Ref<'_, Name>, decls: &[Ref<'_, lean_rt::views::IrDecl>], indirect: FxHashSet<String>) -> lean_native::ModuleCode {
-    lean_native::module_code(name.raw(), decls, indirect)
+    lean_native::module_code(name, decls, indirect)
 }
 
 /// Outcome of starting background native compilation for a hot interpreted module.
@@ -209,7 +207,7 @@ pub(super) fn start_hot_image<C: Core>(rt: &mut Rt<MetaHost<C>>, module: &str) -
         return HotNative::Skip;
     }
     let Some(idx) = rt.host.im.modules().iter().enumerate().find_map(|(i, m)| {
-        (!rt.host.core_modules.contains(&i) && lean_rt::name::name_string(m.name) == module).then_some(i)
+        (!rt.host.core_modules.contains(&i) && lean_rt::name::to_string(rt.host.im.module_name(i)) == module).then_some(i)
     }) else {
         return HotNative::Skip;
     };
@@ -229,7 +227,7 @@ pub(super) fn start_hot_image<C: Core>(rt: &mut Rt<MetaHost<C>>, module: &str) -
     }
     // Skip images with @[export] declarations (precompiled::install handles stock-precompiled modules with C shims).
     if let Ok(parts) = rt.host.im.olean(idx)
-        && parts.iter().any(|p| !exports(lean_rt::images::Images::entries(p.root, "Lean.exportAttr")).is_empty())
+        && parts.iter().any(|p| !exports(lean_rt::images::Images::entries(p.root(), "Lean.exportAttr")).is_empty())
     {
         return HotNative::Skip;
     }
@@ -295,7 +293,7 @@ pub fn compile_native(args: &[String]) {
 
 /// Give the runtime the native code of module `module`, of IR declarations `decls` (an array, borrowed) in entries of
 /// content hash `content`: once per process, building its library first when no process has.
-pub(super) fn install<C: Core>(rt: &mut Rt<MetaHost<C>>, module: &str, name: Ref<'_, Name>, decls: Ref<'_, Array<Any>>, exports: &[(O, String)], content: [u8; 32]) {
+pub(super) fn install<C: Core>(rt: &mut Rt<MetaHost<C>>, module: &str, name: Ref<'_, Name>, decls: Ref<'_, Array<Any>>, exports: &[(Ref<'_, Name>, String)], content: [u8; 32]) {
     let Some(toolchain) = rt.host.native_lib.clone() else { return };
     if native_mode() == NativeMode::Off || LOADED.with(|l| l.borrow().contains(module)) { return; }
     LOADED.with(|l| l.borrow_mut().insert(module.to_string()));
@@ -305,7 +303,7 @@ pub(super) fn install<C: Core>(rt: &mut Rt<MetaHost<C>>, module: &str, name: Ref
         let own = crate::instr::raw();
         let ((), tools) = crate::instr::charged_tools(|| {
             let decls: Vec<_> = decls.iter().map(|d| d.downcast::<lean_rt::views::IrDecl>().expect("an IR declaration")).collect();
-            let code = emit_code(name, &decls, rt.not_from_ir().into_iter().collect());
+            let code = lean_native::module_code(name, &decls, rt.not_from_ir().into_iter().collect());
             lean_native::build_module(&code, &dir, &lib).unwrap_or_else(|e| panic!("native code for {module}: {e}"));
         });
         if std::env::var_os("LEAP_NATIVE_REPORT").is_some() {

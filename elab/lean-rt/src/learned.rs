@@ -10,8 +10,9 @@
 //! processes forked after would resolve again, writing the tables they share. A learning process saves neither its
 //! prepared code nor its resolved slots for later runs: the zygote, which holds them all, saves them once.
 use crate::interp::{Host, Kind, Rt};
-use crate::native::{decode_name_temp, encode_name, encode_raw_name};
-use crate::obj::*;
+use crate::native::{decode_name_obj, encode_name};
+use crate::obj::Ref;
+use crate::views::{IrDecl, IrDeclView};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -25,8 +26,8 @@ pub(crate) struct Learning {
     coded: Vec<u32>,
     /// The constants whose values it computed.
     computed: Vec<u32>,
-    /// The declarations it added, with their functions.
-    decls: Vec<(u32, O)>,
+    /// The declarations it added, with their functions and object addresses.
+    decls: Vec<(u32, usize)>,
     /// Sampled call/loop counts of interpreted IR functions (`f -> samples`).
     pub(crate) ir_samples: rustc_hash::FxHashMap<u32, u32>,
     /// The slots resolved before the fork: those after are its own ([`Rt::learned_slots`]).
@@ -35,12 +36,18 @@ pub(crate) struct Learning {
 
 /// Whether this process is learning ([`Rt::begin_learning`]): signatures decoded since are recorded in [`DECODED`].
 static LEARNING: AtomicBool = AtomicBool::new(false);
-/// The declarations (their addresses) whose signatures a learning process decoded, on any thread.
-static DECODED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// The encoded names of declarations whose signatures a learning process decoded, on any thread.
+static DECODED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
 /// A signature decoded from declaration `decl` (`Head`'s first `Deref`): recorded while learning.
-pub(crate) fn note_decoded(decl: O) {
-    if LEARNING.load(Ordering::Relaxed) { DECODED.lock().unwrap().push(decl as usize); }
+pub(crate) fn note_decoded(decl: Ref<'_, IrDecl>) {
+    if LEARNING.load(Ordering::Relaxed) {
+        let name = match decl.view() {
+            IrDeclView::Fdecl(x) => x.f(),
+            IrDeclView::Extern(x) => x.f(),
+        };
+        DECODED.lock().unwrap().push(encode_name(name));
+    }
 }
 
 /// A function a process learned: its encoded name, the address of the declaration it added (0 for none), and whether
@@ -68,7 +75,7 @@ impl<H: Host> Rt<H> {
                 if count == 0 || !matches!(fun.kind, Kind::Ir) || fun.host || fun.native.is_some() {
                     return None;
                 }
-                let addr = fun.head.as_ref().map_or(0, |h| h.source() as usize);
+                let addr = fun.head.as_ref().and_then(|h| h.source()).map_or(0, |s| s.addr());
                 Some((self.name_of(f), addr, count))
             })
             .collect()
@@ -80,8 +87,8 @@ impl<H: Host> Rt<H> {
     }
 
     /// A declaration added: kept while learning.
-    pub(crate) fn learn_decl(&mut self, f: u32, d: O) {
-        if let Some(l) = &mut self.learning { l.decls.push((f, d)); }
+    pub(crate) fn learn_decl(&mut self, f: u32, addr: usize) {
+        if let Some(l) = &mut self.learning { l.decls.push((f, addr)); }
     }
 
     /// Code prepared for function `f`: kept while learning.
@@ -104,16 +111,14 @@ impl<H: Host> Rt<H> {
         let mut out = Vec::new();
         for &(f, d) in &l.decls {
             let name = encode_name(self.fns[f as usize].name);
-            if seen.insert(name.clone()) { out.push((name, d as usize, computed.contains(&f))); }
+            if seen.insert(name.clone()) { out.push((name, d, computed.contains(&f))); }
         }
         for &f in l.coded.iter().filter(|&&f| self.preparable(f)).chain(&l.computed) {
             let name = encode_name(self.fns[f as usize].name);
             if seen.insert(name.clone()) { out.push((name, 0, computed.contains(&f))); }
         }
-        // A declaration's first field is its name, in both of its constructors.
-        let decoded: Vec<usize> = std::mem::take(&mut *DECODED.lock().unwrap());
-        for &d in &decoded {
-            let name = encode_raw_name(unsafe { ctor_get(d as O, 0) });
+        let decoded = std::mem::take(&mut *DECODED.lock().unwrap());
+        for name in decoded {
             if seen.insert(name.clone()) { out.push((name, 0, false)); }
         }
         out
@@ -135,19 +140,20 @@ impl<H: Host> Rt<H> {
     pub fn absorb(&mut self, learned: &[Learned]) -> (usize, usize) {
         let (mut added, mut prepared) = (0, 0);
         for (name, addr, computed) in learned {
-            let d = *addr as O;
-            let f = if *addr != 0 && unsafe { tag(d) <= 1 && crate::native::encoded_is(name.as_ptr(), crate::interp::name_of(ctor_get(d, 0))) } {
-                let f = self.fun_id(unsafe { ctor_get(d, 0) });
+            let f = if *addr != 0
+                // SAFETY: `save_learned` keeps only addresses in images or build regions inherited from this process at fork.
+                && let Ok(decl) = unsafe { Ref::from_word(*addr as u64) }.downcast::<IrDecl>()
+                && let decl_name = match decl.view() { IrDeclView::Fdecl(x) => x.f(), IrDeclView::Extern(x) => x.f() }
+                && crate::native::encoded_is(name, decl_name)
+            {
+                let f = self.fun_id_of(decl_name);
                 if self.fns[f as usize].head.is_none() {
-                    self.add_decl(d);
+                    self.add_ir_decl(decl);
                     added += 1;
                 }
                 f
             } else {
-                let n = unsafe { decode_name_temp(name.as_ptr()) };
-                let f = self.find(n);
-                dec(n);
-                let Some(f) = f else { continue };
+                let Some(f) = self.find_name(decode_name_obj(name).borrow()) else { continue };
                 f
             };
             // Decode the signature (`Head`'s `Deref`) here, before the fork, rather than in each process.

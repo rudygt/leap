@@ -465,7 +465,7 @@ impl Info {
 impl SimpSet {
     /// The record with the same proof at the same keys in the same tree as `thm`, an added one's or else a mapped one
     /// of `flat`, by view index.
-    fn find_equal(&self, flat: Option<&FlatSet<'_>>, thm: &SimpThm) -> Option<u32> {
+    fn find_equal(&self, flat: Option<FlatSet<'_>>, thm: &SimpThm) -> Option<u32> {
         let n = flat.map_or(0, |f| f.len());
         let trie = if thm.post { &self.post } else { &self.pre };
         let added = trie_leaf(trie, &thm.keys).and_then(|leaf| trie.vals(leaf).iter().copied().find(|&j| self.thms[j as usize].thm.proof == thm.proof));
@@ -474,7 +474,7 @@ impl SimpSet {
     /// Lean's `addSimpTheorem`, recorded: `thm` gets a record of its own in its tree, joined to the chain of the
     /// records with its proof at its keys (`insertVal`), and to the add events of its declaration when it has some or
     /// now has records in both directions (`eraseFwdIfBwd`).
-    fn add_thm(&mut self, flat: Option<&FlatSet<'_>>, thm: SimpThm) {
+    fn add_thm(&mut self, flat: Option<FlatSet<'_>>, thm: SimpThm) {
         let n = flat.map_or(0, |f| f.len());
         let j = self.thms.len() as u32;
         let chain = match self.find_equal(flat, &thm) {
@@ -521,7 +521,7 @@ impl SimpSet {
         self.thms.push_back(SetSlot { thm, chain, prev });
     }
     /// The events of declaration `origin`, made from its records so far when it has none yet.
-    fn events_mut(&mut self, flat: Option<&FlatSet<'_>>, origin: Name) -> &mut Vec<DirEvent> {
+    fn events_mut(&mut self, flat: Option<FlatSet<'_>>, origin: Name) -> &mut Vec<DirEvent> {
         if !self.events.contains_key(&origin) {
             let mut events = match flat.and_then(|f| f.events_of(origin)) {
                 Some(ev) => ev.to_vec(),
@@ -543,7 +543,7 @@ impl SimpSet {
         self.events.get_mut(&origin).expect("the events just made")
     }
     /// Lean's `eraseCore` of declaration `o.0` in direction `o.1` by module `module`: erased, and no longer unfolded.
-    fn erase(&mut self, flat: Option<&FlatSet<'_>>, o: (Name, bool), module: u32) {
+    fn erase(&mut self, flat: Option<FlatSet<'_>>, o: (Name, bool), module: u32) {
         self.events_mut(flat, o.0).push(DirEvent { module, flags: ERASE | o.1 as u32 * INV });
         self.erase_events += 1;
         self.unfold.push_back(UnfoldEntry { name: o.0, scope: None, module, erase: true });

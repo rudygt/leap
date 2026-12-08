@@ -144,17 +144,22 @@ struct Writer<'a> {
 
     expr_map: FxHashMap<Expr, u32>,
     nodes: Vec<Node>,
+    name_chain: Vec<Name>,
+    level_stack: Vec<(Level, bool)>,
+    expr_stack: Vec<(Expr, bool)>,
 }
 
 impl<'a> Writer<'a> {
-    fn new(st: &'a Store) -> Self {
+    fn new(st: &'a Store, const_hint: usize) -> Self {
+        let name_cap = const_hint.saturating_mul(4).max(32);
+        let expr_cap = const_hint.saturating_mul(16).max(64);
         let mut w = Self {
             st,
-            name_map: FxHashMap::default(),
-            names: vec![LocalName { pre: 0, num: 0, val: 0 }],
-            sym_map: FxHashMap::default(),
-            sym_ends: Vec::new(),
-            sym_bytes: Vec::new(),
+            name_map: FxHashMap::with_capacity_and_hasher(name_cap, Default::default()),
+            names: { let mut v = Vec::with_capacity(name_cap); v.push(LocalName { pre: 0, num: 0, val: 0 }); v },
+            sym_map: FxHashMap::with_capacity_and_hasher(name_cap, Default::default()),
+            sym_ends: Vec::with_capacity(name_cap),
+            sym_bytes: Vec::with_capacity(name_cap * 8),
             level_map: FxHashMap::default(),
             levels: vec![LocalLevel { tag: 0, a: 0, b: 0 }],
             level_list_map: FxHashMap::default(),
@@ -169,8 +174,11 @@ impl<'a> Writer<'a> {
             kv_map: FxHashMap::default(),
             kv_offsets: Vec::new(),
             kv_bytes: Vec::new(),
-            expr_map: FxHashMap::default(),
-            nodes: Vec::new(),
+            expr_map: FxHashMap::with_capacity_and_hasher(expr_cap, Default::default()),
+            nodes: Vec::with_capacity(expr_cap),
+            name_chain: Vec::with_capacity(16),
+            level_stack: Vec::with_capacity(16),
+            expr_stack: Vec::with_capacity(256),
         };
         w.name_map.insert(Name::ANON, 0);
         w.level_map.insert(LevelStore::ZERO, 0);
@@ -194,14 +202,17 @@ impl<'a> Writer<'a> {
         if let Some(&local) = self.name_map.get(&n) {
             return local;
         }
-        let mut chain = Vec::new();
+        let base = self.name_chain.len();
         let mut cur = n;
-        while !self.name_map.contains_key(&cur) {
-            chain.push(cur);
+        let mut pre = loop {
+            if let Some(&p) = self.name_map.get(&cur) {
+                break p;
+            }
+            self.name_chain.push(cur);
             cur = self.st.names.prefix(cur);
-        }
-        let mut pre = self.name_map[&cur];
-        for cur in chain.into_iter().rev() {
+        };
+        while self.name_chain.len() > base {
+            let cur = self.name_chain.pop().unwrap();
             let entry = match self.st.names.part(cur) {
                 Part::Str(s) => LocalName { pre, num: 0, val: u64::from(self.sym(s)) },
                 Part::Num(k) => LocalName { pre, num: 1, val: k },
@@ -218,24 +229,30 @@ impl<'a> Writer<'a> {
         if let Some(&local) = self.level_map.get(&l) {
             return local;
         }
-        let mut stack = vec![(l, false)];
-        while let Some((x, ready)) = stack.pop() {
+        let base = self.level_stack.len();
+        self.level_stack.push((l, false));
+        while self.level_stack.len() > base {
+            let (x, ready) = self.level_stack.pop().unwrap();
             if self.level_map.contains_key(&x) {
                 continue;
             }
             let node = self.st.lv.get(x);
             if !ready {
-                stack.push((x, true));
                 match node {
-                    LNode::Succ(a) => stack.push((a, false)),
+                    LNode::Succ(a) => {
+                        self.level_stack.push((x, true));
+                        self.level_stack.push((a, false));
+                        continue;
+                    }
                     LNode::Max(a, b) | LNode::IMax(a, b) => {
-                        stack.push((b, false));
-                        stack.push((a, false));
+                        self.level_stack.push((x, true));
+                        self.level_stack.push((b, false));
+                        self.level_stack.push((a, false));
+                        continue;
                     }
                     LNode::Zero | LNode::Param(_) => {}
                     LNode::MVar(_) => panic!("a module's output mentions a universe metavariable"),
                 }
-                continue;
             }
             let entry = match node {
                 LNode::Zero => unreachable!("zero is level 0"),
@@ -352,22 +369,41 @@ impl<'a> Writer<'a> {
         if let Some(&local) = self.expr_map.get(&e) {
             return local;
         }
-        let mut stack = vec![(e, false)];
-        while let Some((x, ready)) = stack.pop() {
+        self.expr_stack.clear();
+        self.expr_stack.push((e, false));
+        while let Some((x, ready)) = self.expr_stack.pop() {
             if self.expr_map.contains_key(&x) {
                 continue;
             }
             let node = self.st.ex.get(x);
             if !ready {
-                stack.push((x, true));
                 match node {
-                    E::App(f, a) => { stack.push((a, false)); stack.push((f, false)); }
-                    E::Lam(_, _, t, b) | E::Pi(_, _, t, b) => { stack.push((b, false)); stack.push((t, false)); }
-                    E::Let(_, t, v, b, _) => { stack.push((b, false)); stack.push((v, false)); stack.push((t, false)); }
-                    E::Proj(_, _, y) | E::MData(_, y) => stack.push((y, false)),
+                    E::App(f, a) => {
+                        self.expr_stack.push((x, true));
+                        self.expr_stack.push((a, false));
+                        self.expr_stack.push((f, false));
+                        continue;
+                    }
+                    E::Lam(_, _, t, b) | E::Pi(_, _, t, b) => {
+                        self.expr_stack.push((x, true));
+                        self.expr_stack.push((b, false));
+                        self.expr_stack.push((t, false));
+                        continue;
+                    }
+                    E::Let(_, t, v, b, _) => {
+                        self.expr_stack.push((x, true));
+                        self.expr_stack.push((b, false));
+                        self.expr_stack.push((v, false));
+                        self.expr_stack.push((t, false));
+                        continue;
+                    }
+                    E::Proj(_, _, y) | E::MData(_, y) => {
+                        self.expr_stack.push((x, true));
+                        self.expr_stack.push((y, false));
+                        continue;
+                    }
                     _ => {}
                 }
-                continue;
             }
             let local_e = match node {
                 E::BVar(i) => E::BVar(i),
@@ -437,7 +473,7 @@ fn pad(out: &mut Vec<u8>, align: usize) {
 
 /// Encode a module's constants, `wf`, and `structural` equation sources into the random-access binary layout.
 pub(crate) fn write(st: &Store, cs: &[&Const], env: &Env) -> Vec<u8> {
-    let mut w = Writer::new(st);
+    let mut w = Writer::new(st, cs.len());
 
     // Pass 0: intern declaration, wf, and structural names first so `Zygote::install` touches only the name prefix.
     let const_meta: Vec<[u32; 2]> = cs.iter().map(|c| [w.name(c.name), c.lparams.len() as u32]).collect();
@@ -704,10 +740,9 @@ pub(crate) fn write(st: &Store, cs: &[&Const], env: &Env) -> Vec<u8> {
     out
 }
 
-/// Zero-copy view over a mapped `Section::Constants` payload.
+/// Validated header offsets of a mapped `Section::Constants` payload, cached once per mapped module.
 #[derive(Clone, Copy)]
-pub(crate) struct ConstSection<'a> {
-    bytes: &'a [u8],
+pub(crate) struct ConstSectionLayout {
     num_consts: usize,
     num_wf: usize,
     num_structural: usize,
@@ -739,49 +774,8 @@ pub(crate) struct ConstSection<'a> {
     off_nodes: usize,
 }
 
-struct Cursor<'a>(&'a [u8], usize);
-
-/// A constant record's head ([`ConstSection::record_head`]).
-struct RecordHead<'a> {
-    name: u32,
-    lparams: Cursor<'a>,
-    ty: u32,
-    flags: u32,
-    rest: Cursor<'a>,
-}
-
-impl<'a> Cursor<'a> {
-    #[inline]
-    fn u32(&mut self) -> u32 {
-        let x = u32::from_le_bytes(self.0[self.1..self.1 + 4].try_into().unwrap());
-        self.1 += 4;
-        x
-    }
-    #[inline]
-    fn byte(&mut self) -> u8 {
-        let x = self.0[self.1];
-        self.1 += 1;
-        x
-    }
-    #[inline]
-    fn take(&mut self, n: usize) -> &'a [u8] {
-        let s = &self.0[self.1..self.1 + n];
-        self.1 += n;
-        s
-    }
-    fn u32s(&mut self) -> Vec<u32> {
-        let n = self.u32() as usize;
-        (0..n).map(|_| self.u32()).collect()
-    }
-    fn fixed_params(&mut self) -> (Vec<Vec<Option<u32>>>, Vec<Vec<Vec<u32>>>) {
-        let perms = (0..self.u32()).map(|_| (0..self.u32()).map(|_| self.u32().checked_sub(1)).collect()).collect();
-        let rev_deps = (0..self.u32()).map(|_| (0..self.u32()).map(|_| (0..self.u32()).map(|_| self.u32()).collect()).collect()).collect();
-        (perms, rev_deps)
-    }
-}
-
-impl<'a> ConstSection<'a> {
-    pub(crate) fn parse(bytes: &'a [u8]) -> Result<Self, String> {
+impl ConstSectionLayout {
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() < HEADER_LEN || &bytes[..8] != MAGIC {
             return Err("not a random-access constants section".into());
         }
@@ -794,7 +788,6 @@ impl<'a> ConstSection<'a> {
             return Err(format!("constants section version {}, expected {VERSION}", w[0]));
         }
         let s = Self {
-            bytes,
             num_consts: w[1] as usize,
             num_wf: w[2] as usize,
             num_structural: w[3] as usize,
@@ -847,6 +840,73 @@ impl<'a> ConstSection<'a> {
             return Err("non_proof_nodes exceeds total_nodes".into());
         }
         Ok(s)
+    }
+}
+
+/// Zero-copy view over a mapped `Section::Constants` payload.
+#[derive(Clone, Copy)]
+pub(crate) struct ConstSection<'a> {
+    bytes: &'a [u8],
+    layout: ConstSectionLayout,
+}
+
+impl std::ops::Deref for ConstSection<'_> {
+    type Target = ConstSectionLayout;
+    #[inline]
+    fn deref(&self) -> &ConstSectionLayout {
+        &self.layout
+    }
+}
+
+struct Cursor<'a>(&'a [u8], usize);
+
+/// A constant record's head ([`ConstSection::record_head`]).
+struct RecordHead<'a> {
+    name: u32,
+    lparams: Cursor<'a>,
+    ty: u32,
+    flags: u32,
+    rest: Cursor<'a>,
+}
+
+impl<'a> Cursor<'a> {
+    #[inline]
+    fn u32(&mut self) -> u32 {
+        let x = u32::from_le_bytes(self.0[self.1..self.1 + 4].try_into().unwrap());
+        self.1 += 4;
+        x
+    }
+    #[inline]
+    fn byte(&mut self) -> u8 {
+        let x = self.0[self.1];
+        self.1 += 1;
+        x
+    }
+    #[inline]
+    fn take(&mut self, n: usize) -> &'a [u8] {
+        let s = &self.0[self.1..self.1 + n];
+        self.1 += n;
+        s
+    }
+    fn u32s(&mut self) -> Vec<u32> {
+        let n = self.u32() as usize;
+        (0..n).map(|_| self.u32()).collect()
+    }
+    fn fixed_params(&mut self) -> (Vec<Vec<Option<u32>>>, Vec<Vec<Vec<u32>>>) {
+        let perms = (0..self.u32()).map(|_| (0..self.u32()).map(|_| self.u32().checked_sub(1)).collect()).collect();
+        let rev_deps = (0..self.u32()).map(|_| (0..self.u32()).map(|_| (0..self.u32()).map(|_| self.u32()).collect()).collect()).collect();
+        (perms, rev_deps)
+    }
+}
+
+impl<'a> ConstSection<'a> {
+    pub(crate) fn parse(bytes: &'a [u8]) -> Result<Self, String> {
+        Ok(Self { bytes, layout: ConstSectionLayout::parse(bytes)? })
+    }
+
+    #[inline]
+    pub(crate) fn from_layout(bytes: &'a [u8], layout: ConstSectionLayout) -> Self {
+        Self { bytes, layout }
     }
 
     pub(crate) fn const_count(&self) -> usize { self.num_consts }
@@ -1103,6 +1163,64 @@ impl<'a> ConstSection<'a> {
         (self.record_head(idx).flags & 0xff) as u8
     }
 
+    /// Constant `idx`'s undecoded type node id and flags word, without decoding its names or terms.
+    pub(crate) fn const_type_and_flags(&self, idx: usize) -> (u32, u32) {
+        let head = self.record_head(idx);
+        (head.ty, head.flags)
+    }
+
+    /// View expression node `id` in place without decoding into a [`Store`].
+    #[inline]
+    pub(crate) fn expr_view(&self, id: u32) -> E {
+        self.expr_node(id).view()
+    }
+
+    /// Whether level node `id` might evaluate to `Level.zero` (`0`, `Max`, or `IMax`).
+    #[inline]
+    pub(crate) fn level_maybe_zero(&self, id: u32) -> bool {
+        id == 0 || matches!(self.level_node(id).tag, 2 | 3)
+    }
+
+    /// Look up already-interned name node `id` in `names` without mutating `names`.
+    pub(crate) fn find_name(&self, id: u32, names: &crate::name::Names) -> Option<Name> {
+        if id == 0 { return Some(Name::ANON); }
+        let mut chain = [0u32; 32];
+        let mut len = 0usize;
+        let mut cur = id;
+        while cur != 0 {
+            if len == chain.len() {
+                let mut vec = chain.to_vec();
+                while cur != 0 {
+                    vec.push(cur);
+                    cur = self.name_node(cur).pre;
+                }
+                let mut pre = Name::ANON;
+                for c in vec.into_iter().rev() {
+                    let ln = self.name_node(c);
+                    pre = if ln.num == 0 {
+                        names.find_str(pre, self.sym_str(ln.val as u32))?
+                    } else {
+                        names.find(pre, crate::name::Part::Num(ln.val))?
+                    };
+                }
+                return Some(pre);
+            }
+            chain[len] = cur;
+            len += 1;
+            cur = self.name_node(cur).pre;
+        }
+        let mut pre = Name::ANON;
+        for &c in chain[..len].iter().rev() {
+            let ln = self.name_node(c);
+            pre = if ln.num == 0 {
+                names.find_str(pre, self.sym_str(ln.val as u32))?
+            } else {
+                names.find(pre, crate::name::Part::Num(ln.val))?
+            };
+        }
+        Some(pre)
+    }
+
     /// Constant `idx`'s record up to its kind's fields: its name's id, a cursor at its universe parameters' ids (a
     /// count, then the ids), its type's node and its flags word (kind in the low byte), and a cursor after them.
     fn record_head(&self, idx: usize) -> RecordHead<'_> {
@@ -1120,7 +1238,7 @@ impl<'a> ConstSection<'a> {
     /// Decode constant `idx`. When `lazy_module` is `Some(mod_idx)`, a theorem's proof value is NOT decoded and is
     /// returned as `LazyExpr::lazy(mod_idx, proof_node_id)`.
     pub(crate) fn decode_const(&self, idx: usize, lazy_module: Option<u32>, sink: &mut impl InternSink, memo: &mut DecodeMemo) -> Const {
-        self.decode_const_with(idx, lazy_module, true, None, sink, memo)
+        self.decode_const_with(idx, lazy_module, true, None, None, sink, memo)
     }
 
     /// [`ConstSection::decode_const`] with a definition's or opaque's value left to its node, which it gives, and, unless
@@ -1128,14 +1246,24 @@ impl<'a> ConstSection<'a> {
     /// lazy value root stands for the value).
     pub(crate) fn decode_const_shell(&self, idx: usize, lazy_module: Option<u32>, typed: bool, sink: &mut impl InternSink, memo: &mut DecodeMemo) -> (Const, Option<u32>) {
         let mut value = None;
-        let c = self.decode_const_with(idx, lazy_module, typed, Some(&mut value), sink, memo);
+        let c = self.decode_const_with(idx, lazy_module, typed, None, Some(&mut value), sink, memo);
         (c, value)
     }
 
+    /// [`ConstSection::decode_const_shell`] with `typed = false`, also returning the constant type's artifact node id so
+    /// the caller can wrap it in a lazy root without decoding the type expression.
+    pub(crate) fn decode_lazy_shell(&self, idx: usize, lazy_module: Option<u32>, sink: &mut impl InternSink, memo: &mut DecodeMemo) -> (Const, u32, Option<u32>) {
+        let mut ty_node = 0;
+        let mut value = None;
+        let c = self.decode_const_with(idx, lazy_module, false, Some(&mut ty_node), Some(&mut value), sink, memo);
+        (c, ty_node, value)
+    }
+
     /// `typed`: the type is decoded; `value_node`: a definition's or opaque's value is not decoded, its node given there.
-    fn decode_const_with(&self, idx: usize, lazy_module: Option<u32>, typed: bool, mut value_node: Option<&mut Option<u32>>,
+    fn decode_const_with(&self, idx: usize, lazy_module: Option<u32>, typed: bool, mut type_node: Option<&mut u32>, mut value_node: Option<&mut Option<u32>>,
                          sink: &mut impl InternSink, memo: &mut DecodeMemo) -> Const {
         let RecordHead { name, mut lparams, ty, flags, rest: mut c } = self.record_head(idx);
+        if let Some(slot) = type_node.as_deref_mut() { *slot = ty; }
         let name = self.decode_decl_name(name, sink, memo);
         let lparams: Vec<Name> = lparams.u32s().into_iter().map(|id| self.decode_name(id, sink, memo)).collect();
         let ty = if typed { self.decode_expr(ty, sink, memo) } else { UNDECODED_TYPE };

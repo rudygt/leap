@@ -2,38 +2,37 @@
 //! `lean-rt dump LEAN_PATH MODULE... -- NAME...`: print the IR of the named declarations.
 //! `lean-rt own LEAN_PATH MODULE... -- NAME...`: check the ownership discipline of the named declarations (all
 //! without names), print the violations.
-use lean_rt::images::{Images, mk_name};
+#![forbid(unsafe_code)]
+use lean_rt::images::Images;
 use lean_rt::ir::*;
-use lean_rt::name::name_string;
+use lean_rt::name::to_string as name_to_string;
 use lean_rt::obj::*;
-use lean_rt::views::IrDeclView;
+use lean_rt::typed::Value;
+use lean_rt::views::{IrDeclView, Name};
 
 struct NoHost;
 impl lean_rt::interp::Host for NoHost {
     fn can_hold_local_handles(&self) -> bool { false }
-    fn ext_tag(_: &mut lean_rt::interp::Rt<Self>, _: O) -> lean_rt::interp::R<usize> {
+    fn ext_tag(_: &mut lean_rt::interp::Rt<Self>, _: Ref<'_>) -> lean_rt::interp::R<usize> {
         lean_rt::interp::trap("external object")
     }
-    fn ext_proj(_: &mut lean_rt::interp::Rt<Self>, _: O, _: usize) -> lean_rt::interp::R<O> {
+    fn ext_proj<'a>(_: &mut lean_rt::interp::Rt<Self>, _: Ref<'a>, _: usize) -> lean_rt::interp::R<Ref<'a>> {
         lean_rt::interp::trap("external object")
     }
-    fn ext_sproj(_: &mut lean_rt::interp::Rt<Self>, _: O, _: usize, _: usize) -> lean_rt::interp::R<u64> {
+    fn ext_sproj(_: &mut lean_rt::interp::Rt<Self>, _: Ref<'_>, _: usize, _: usize) -> lean_rt::interp::R<u64> {
         lean_rt::interp::trap("external object")
     }
 }
 
-fn show(o: O) -> String {
-    unsafe {
-        if is_scalar(o) {
-            format!("{}", unbx(o))
-        } else if tag(o) == STRING {
-            format!("{:?}", str_ref(o))
-        } else if tag(o) <= MAX_CTOR_TAG {
-            let fs: Vec<String> = (0..ctor_num_objs(o)).map(|i| show(ctor_get(o, i))).collect();
-            format!("(#{} {})", tag(o), fs.join(" "))
-        } else {
-            format!("<tag {}>", tag(o))
+fn show(o: Ref<'_>) -> String {
+    match o.object_kind() {
+        ObjKind::Scalar => format!("{}", o.unbox()),
+        ObjKind::String => format!("{:?}", o.str()),
+        ObjKind::Ctor(t) => {
+            let fs: Vec<String> = o.children().map(show).collect();
+            format!("(#{t} {})", fs.join(" "))
         }
+        _ => format!("<tag {}>", o.tag()),
     }
 }
 
@@ -57,18 +56,19 @@ fn main() {
             }
             return;
         }
-        let f = rt.find(mk_name(&rest[split + 1])).expect("no such function");
-        let vs: Vec<u64> = rest[split + 2..]
+        let target = Obj::<Name>::of_str(&rest[split + 1]);
+        let f = rt.find_name(target.borrow()).expect("no such function");
+        let vs: Vec<Value> = rest[split + 2..]
             .iter()
             .map(|a| match a.parse::<usize>() {
-                Ok(n) => bx(n) as u64,
-                Err(_) if a == "_" => bx(0) as u64,
-                Err(_) => mk_string(a) as u64,
+                Ok(n) => Value::Obj(Obj::scalar(n)),
+                Err(_) if a == "_" => Value::Obj(Obj::scalar(0)),
+                Err(_) => Value::Obj(Obj::string(a)),
             })
             .collect();
         let t = std::time::Instant::now();
-        match rt.call(f, &vs) {
-            Ok(r) => println!("{}", show(r as O)),
+        match rt.call_values(f, vs) {
+            Ok(r) => println!("{}", show(r.borrow())),
             Err(e) => println!("trap: {}", e.0),
         }
         eprintln!("finished in {:?}", t.elapsed());
@@ -99,17 +99,18 @@ fn main() {
     eprintln!("{} modules, {decls} IR declarations ({externs} extern) in {:?}", im.modules().len(), t.elapsed());
     if args[1] == "entries" {
         let i = im.modules().len() - 1;
-        let show = |root: O, what: &str| unsafe {
-            let es = ctor_get(root, 4);
-            for k in 0..array_size(es) {
-                let p = array_get(es, k);
-                println!("{what} {} {}", name_string(ctor_get(p, 0)), array_size(ctor_get(p, 1)));
+        let show = |root: Ref<'_>, what: &str| {
+            let es = root.field(4);
+            for k in 0..es.array_size() {
+                let p = es.array_get(k);
+                let name = p.field(0).downcast::<Name>().expect("extension name");
+                println!("{what} {} {}", name_to_string(name), p.field(1).array_size());
             }
         };
-        show(im.modules()[i].ir.root, "ir");
+        show(im.modules()[i].ir.root(), "ir");
         let parts = im.olean(i).unwrap();
         for (k, p) in parts.iter().enumerate() {
-            show(p.root, ["olean", "server", "private"][k]);
+            show(p.root(), ["olean", "server", "private"][k]);
         }
     }
     if args[1] == "externs" {
@@ -123,7 +124,7 @@ fn main() {
     if args[1] == "decode" {
         struct R;
         impl Resolve for R {
-            fn fun(&mut self, _: O) -> u32 {
+            fn fun(&mut self, _: Ref<'_, Name>) -> u32 {
                 0
             }
         }
@@ -157,8 +158,8 @@ fn main() {
     if args[1] == "own" {
         struct Names(Vec<String>, std::collections::HashMap<String, u32>);
         impl Resolve for Names {
-            fn fun(&mut self, name: O) -> u32 {
-                let n = name_string(name);
+            fn fun(&mut self, name: Ref<'_, Name>) -> u32 {
+                let n = name_to_string(name);
                 if let Some(&i) = self.1.get(&n) { return i; }
                 self.0.push(n.clone());
                 self.1.insert(n, self.0.len() as u32 - 1);
@@ -196,7 +197,7 @@ fn main() {
                     if h.ext.is_none() {
                         struct R;
                         impl Resolve for R {
-                            fn fun(&mut self, _: O) -> u32 {
+                            fn fun(&mut self, _: Ref<'_, lean_rt::views::Name>) -> u32 {
                                 0
                             }
                         }

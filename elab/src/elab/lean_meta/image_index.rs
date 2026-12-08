@@ -1,7 +1,6 @@
 //! The locations of each extension's exported arrays in the immutable dependency images.
 use lean_rt::images::{ImageEntries, Images};
-use lean_rt::name::name_string;
-use lean_rt::obj::O;
+use lean_rt::obj::Persistent;
 use lean_rt::region::Region;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -51,38 +50,33 @@ impl Location {
     }
 
     #[cfg(test)]
-    fn new(module: usize, private: bool, parts: &[Region; 3], cold: Option<&[Region; 3]>, array: O) -> Option<Self> {
+    fn new(module: usize, private: bool, parts: &[Region; 3], cold: Option<&[Region; 3]>, array: usize) -> Option<Self> {
         let p = parts.map(|r| (r.begin, r.size));
         let c = cold.map(|c| c.map(|r| (r.begin, r.size)));
-        Self::from_bounds(module, private, &p, c.as_ref(), array as usize)
+        Self::from_bounds(module, private, &p, c.as_ref(), array)
     }
 
     #[cfg(test)]
-    fn new_ir(module: usize, ir: &Region, ir_sig: Option<&Region>, array: O) -> Option<Self> {
-        Self::from_ir_bounds(module, (ir.begin, ir.size), ir_sig.map(|r| (r.begin, r.size)), array as usize)
+    fn new_ir(module: usize, ir: &Region, ir_sig: Option<&Region>, array: usize) -> Option<Self> {
+        Self::from_ir_bounds(module, (ir.begin, ir.size), ir_sig.map(|r| (r.begin, r.size)), array)
     }
 
-    fn ir_array(&self, ir: &Region, ir_sig: Option<&Region>) -> Option<O> {
+    fn ir_array(&self, ir: &Region, ir_sig: Option<&Region>) -> Option<Persistent> {
         let r = match self.part {
             0 => ir,
             1 => ir_sig?,
             _ => return None,
         };
-        let offset = usize::try_from(self.offset).ok()?;
-        if offset < 96 || offset % 8 != 0 || offset.checked_add(24)? > r.size { return None; }
-        Some(std::ptr::with_exposed_provenance_mut(r.begin + offset))
+        Images::entry_at(r, self.offset)
     }
 
-    fn array(&self, parts: &[Region; 3], cold: Option<&[Region; 3]>) -> Option<O> {
+    fn array(&self, parts: &[Region; 3], cold: Option<&[Region; 3]>) -> Option<Persistent> {
         let r = if self.part < 3 {
             parts.get(self.part as usize)?
         } else {
             cold?.get((self.part - 3) as usize)?
         };
-        let offset = usize::try_from(self.offset).ok()?;
-        // The first object follows the region header and root word. An array includes its two size words.
-        if offset < 96 || offset % 8 != 0 || offset.checked_add(24)? > r.size { return None; }
-        Some((r.begin + offset) as O)
+        Images::entry_at(r, self.offset)
     }
 }
 
@@ -107,8 +101,8 @@ fn module_fingerprints(images: &Images, regions: &[([Region; 3], Option<[Region;
 fn key(images: &Images, regions: &[([Region; 3], Option<[Region; 3]>)]) -> blake3::Hash {
     let mut h = blake3::Hasher::new();
     h.update(env!("LEAP_IMAGE_CACHE_ID").as_bytes());
-    for (m, (parts, cold)) in images.modules().iter().zip(regions) {
-        let name = name_string(m.name);
+    for (i, (m, (parts, cold))) in images.modules().iter().zip(regions).enumerate() {
+        let name = lean_rt::name::to_string(images.module_name(i));
         h.update(&(name.len() as u64).to_le_bytes());
         h.update(name.as_bytes());
         h.update(&m.ir.fingerprint);
@@ -127,10 +121,10 @@ fn resolve_directory(directory: &Directory, regions: &[([Region; 3], Option<[Reg
             let (parts, cold) = regions.get(i)?;
             let array = loc.array(parts, cold.as_ref())?;
             if rows.last().is_some_and(|r| r.0 > i) { return None; }
-            if rows.last().is_none_or(|r| r.0 != i) { rows.push((i, [std::ptr::null_mut(); 2])); }
+            if rows.last().is_none_or(|r| r.0 != i) { rows.push((i, [None; 2])); }
             let slot = &mut rows.last_mut()?.1[usize::from(loc.private)];
-            if !slot.is_null() { return None; }
-            *slot = array;
+            if slot.is_some() { return None; }
+            *slot = Some(array);
         }
     }
     Some(indices)
@@ -145,7 +139,7 @@ fn resolve_ir_directory(directory: &Directory, ir_regions: &[(Region, Option<Reg
             let (ir, ir_sig) = ir_regions.get(i)?;
             let array = loc.ir_array(ir, ir_sig.as_ref())?;
             if rows.last().is_some_and(|r| r.0 >= i) { return None; }
-            rows.push((i, [array, std::ptr::null_mut()]));
+            rows.push((i, [Some(array), None]));
         }
     }
     Some(indices)
@@ -309,8 +303,7 @@ fn populate(images: &mut Images) -> Result<(), lean_rt::region::Error> {
     if let Ok(raw) = std::fs::read(path)
         && let Some((indices, ir_indices)) = decode(&raw, key, &regions, &ir_regions)
     {
-        // SAFETY: decode resolves all entries to the permanent mapped regions.
-        unsafe { images.set_entry_directory(indices, ir_indices); }
+        images.set_entry_directory(indices, ir_indices);
         return Ok(());
     }
     let fps = module_fingerprints(images, &regions);
@@ -364,9 +357,9 @@ fn populate(images: &mut Images) -> Result<(), lean_rt::region::Error> {
                                             let locations = sub_dir.entry(name.clone()).or_default();
                                             for &(i, arrays) in rows {
                                                 for (side, array) in arrays.into_iter().enumerate() {
-                                                    if array.is_null() { continue; }
+                                                    let Some(array) = array else { continue };
                                                     locations.push(
-                                                        Location::from_bounds(i, side == 1, &eb[i].0, eb[i].1.as_ref(), array as usize)
+                                                        Location::from_bounds(i, side == 1, &eb[i].0, eb[i].1.as_ref(), array.get().addr())
                                                             .ok_or_else(|| lean_rt::region::Error::Format(format!("extension {name} outside its compacted image")))?,
                                                     );
                                                 }
@@ -377,10 +370,9 @@ fn populate(images: &mut Images) -> Result<(), lean_rt::region::Error> {
                                         for (name, rows) in &ir_scanned {
                                             let locations = sub_ir_dir.entry(name.clone()).or_default();
                                             for &(i, arrays) in rows {
-                                                let array = arrays[0];
-                                                if array.is_null() { continue; }
+                                                let Some(array) = arrays[0] else { continue };
                                                 locations.push(
-                                                    Location::from_ir_bounds(i, ib[i].0, ib[i].1, array as usize)
+                                                    Location::from_ir_bounds(i, ib[i].0, ib[i].1, array.get().addr())
                                                         .ok_or_else(|| lean_rt::region::Error::Format(format!("IR extension {name} outside its compacted image")))?,
                                                 );
                                             }
@@ -439,8 +431,7 @@ fn populate(images: &mut Images) -> Result<(), lean_rt::region::Error> {
         }
     }
     if let (Some(indices), Some(ir_indices)) = (resolve_directory(&directory, &regions), resolve_ir_directory(&ir_directory, &ir_regions)) {
-        // SAFETY: resolve_directory and resolve_ir_directory resolve all entries to the permanent mapped regions.
-        unsafe { images.set_entry_directory(indices, ir_indices); }
+        images.set_entry_directory(indices, ir_indices);
     }
     let cached = CachedIndex {
         build_id: env!("LEAP_IMAGE_CACHE_ID").to_string(),
@@ -497,19 +488,18 @@ mod tests {
         let new = [region(16384), region(20480), region(24576)];
         let cold_old = [region(32768), region(36864), region(40960)];
         let cold_new = [region(49152), region(53248), region(57344)];
-        let ptr = |addr: usize| std::ptr::with_exposed_provenance_mut(addr);
-        let loc = Location::new(0, true, &old, Some(&cold_old), ptr(old[0].begin + 128)).unwrap();
+        let loc = Location::new(0, true, &old, Some(&cold_old), old[0].begin + 128).unwrap();
         assert_eq!(loc.part, 0);
-        assert_eq!(loc.array(&new, Some(&cold_new)), Some(ptr(new[0].begin + 128)));
-        let cold_loc = Location::new(0, true, &old, Some(&cold_old), ptr(cold_old[2].begin + 128)).unwrap();
+        assert_eq!(loc.array(&new, Some(&cold_new)).map(|p| p.get().addr()), Some(new[0].begin + 128));
+        let cold_loc = Location::new(0, true, &old, Some(&cold_old), cold_old[2].begin + 128).unwrap();
         assert_eq!(cold_loc.part, 5);
-        assert_eq!(cold_loc.array(&new, Some(&cold_new)), Some(ptr(cold_new[2].begin + 128)));
-        assert_eq!(cold_loc.array(&new, None), None);
+        assert_eq!(cold_loc.array(&new, Some(&cold_new)).map(|p| p.get().addr()), Some(cold_new[2].begin + 128));
+        assert!(cold_loc.array(&new, None).is_none());
         let ir_old = region(65536);
         let ir_new = region(81920);
-        let ir_loc = Location::new_ir(0, &ir_old, None, ptr(ir_old.begin + 128)).unwrap();
+        let ir_loc = Location::new_ir(0, &ir_old, None, ir_old.begin + 128).unwrap();
         assert_eq!(ir_loc.part, 0);
-        assert_eq!(ir_loc.ir_array(&ir_new, None), Some(ptr(ir_new.begin + 128)));
+        assert_eq!(ir_loc.ir_array(&ir_new, None).map(|p| p.get().addr()), Some(ir_new.begin + 128));
         let key = blake3::hash(b"images");
         let serialize = |offset| {
             let loc = Location { offset, ..loc };
@@ -527,10 +517,10 @@ mod tests {
         let mut raw = serialize(128);
         let (indices, ir_indices) = decode(&raw, key, &[(new, None)], &[(ir_new, None)]).unwrap();
         assert_eq!(indices["ext"][0].0, 0);
-        assert!(indices["ext"][0].1[0].is_null());
-        assert_eq!(indices["ext"][0].1[1] as usize, new[0].begin + 128);
+        assert!(indices["ext"][0].1[0].is_none());
+        assert_eq!(indices["ext"][0].1[1].unwrap().get().addr(), new[0].begin + 128);
         assert_eq!(ir_indices["Lean.IR.declMapExt"][0].0, 0);
-        assert_eq!(ir_indices["Lean.IR.declMapExt"][0].1[0] as usize, ir_new.begin + 128);
+        assert_eq!(ir_indices["Lean.IR.declMapExt"][0].1[0].unwrap().get().addr(), ir_new.begin + 128);
         assert!(decode(&raw, blake3::hash(b"replacement"), &[(new, None)], &[(ir_new, None)]).is_none());
         *raw.last_mut().unwrap() ^= 1;
         assert!(decode(&raw, key, &[(new, None)], &[(ir_new, None)]).is_none());

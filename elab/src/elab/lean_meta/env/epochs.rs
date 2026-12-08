@@ -16,6 +16,7 @@
 //! A process builds modules one after another in the one tree. The epochs up to the one the current module began at
 //! (`begin_module`) are earlier modules', their branches' included: what those added is the current module's imports,
 //! which every environment of the current module sees.
+#![forbid(unsafe_code)]
 
 use std::rc::Rc;
 

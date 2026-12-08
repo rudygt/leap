@@ -364,7 +364,7 @@ fn bootstrap_scopes_independent_realizations() {
             let Kind::Definition { value, .. } = input.env.get(use_name).unwrap().kind else {
                 panic!("expected realization consumer");
             };
-            assert!(matches!(input.t.nodes[value as usize], Node::Const(n, _) if n == copy), "{consumer}");
+            assert!(matches!(input.t.view_node(value), crate::term::NodeView::Const(n, _) if n == copy), "{consumer}");
         }
     }
 }
@@ -725,11 +725,11 @@ fn committed_sections_replay_over_relocated_imports() {
     else {
         panic!("lost definition")
     };
-    let Node::Const(claim, _) = &consumer.t.nodes[value as usize] else {
+    let crate::term::NodeView::Const(claim, _) = consumer.t.view_node(value) else {
         panic!("lost constant reference")
     };
-    assert_ne!(*claim, other_claim);
-    assert_eq!(consumer.committed_display_name(*claim), other_claim);
+    assert_ne!(claim, other_claim);
+    assert_eq!(consumer.committed_display_name(claim), other_claim);
     let recursor = consumer.env.name("Witness.rec");
     assert!(
         matches!(&consumer.env.get(recursor).unwrap().kind, Kind::Recursor { rules, .. } if rules.len() == 1)
@@ -971,7 +971,7 @@ fn shared_universe_dag_does_not_require_recursive_validation() {
     assert!(rows.is_owned(), "replay should own its tables");
     assert_eq!(rows.table_len(Table::Levels), levels);
     assert_eq!(rows.table_len(Table::Terms), 1);
-    assert!(!input.t.meta[rows.get(Table::Terms, 0).unwrap() as usize].polymorphic);
+    assert!(!input.t.polymorphic_at(rows.get(Table::Terms, 0).unwrap()));
 }
 
 #[test]
@@ -1024,7 +1024,7 @@ fn replay_keeps_same_block_references_and_provenance() {
             panic!("lost definition")
         };
         assert!(
-            matches!(reader.t.nodes[value as usize], Node::Const(other, _) if other == expected)
+            matches!(reader.t.view_node(value), crate::term::NodeView::Const(other, _) if other == expected)
         );
     }
 }
@@ -1491,7 +1491,7 @@ fn bootstrap_replay_resolves_literal_support_from_earlier_blocks() {
     let Kind::Definition { value, .. } = literal.kind else {
         panic!("the literal declaration is a definition");
     };
-    assert!(matches!(&reader.t.nodes[value as usize], Node::Str(s) if s.as_str() == "abc"));
+    assert!(matches!(reader.t.unpack(value), Node::Str(s) if s.as_str() == "abc"));
 }
 
 #[test]
@@ -1627,7 +1627,7 @@ fn pinned_nat_add_authorizes_with_its_helper_under_a_copy_name() {
 fn contents(input: &Input) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>, String) {
     let names = (0..input.env.names().len()).map(|i| format!("{:?} {}", input.env.name_keys()[i], input.env.names()[i])).collect();
     let levels = (0..input.t.u.levels.len()).map(|i| format!("{:?}", input.t.u.levels[i])).collect();
-    let nodes = (0..input.t.nodes.len()).map(|i| format!("{:?}", input.t.nodes[i])).collect();
+    let nodes = (0..input.t.node_len()).map(|i| format!("{:?}", input.t.unpack(i as u32))).collect();
     let mut decls: Vec<String> = input.env.decls().iter().map(|(n, d)| format!("{n} {d:?}")).collect();
     decls.sort();
     (names, levels, nodes, decls, format!("{:?}", input.copies()))
@@ -2691,7 +2691,7 @@ fn quotients_of_two_packages_do_not_reduce_across() {
     // The same redex with the prelude's `Quot.lift` and `Quot.mk`: it reduces within the prelude's package.
     let swap = |root: &mut Input, e: Expr, from: Name, to: Name| -> Expr {
         fn go(root: &mut Input, e: Expr, from: Name, to: Name) -> Expr {
-            match root.t.nodes[e as usize].clone() {
+            match root.t.unpack(e) {
                 Node::App(f, a) => { let (f, a) = (go(root, f, from, to), go(root, a, from, to)); root.t.node(Node::App(f, a)) }
                 Node::Const(c, us) if c == from => root.t.node(Node::Const(to, us)),
                 _ => e,

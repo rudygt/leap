@@ -162,7 +162,7 @@ fn compiled_code_is_independent_of_earlier_runs() {
     let (header, rest) = source.split_once('\n').unwrap();
     let ir = |runs: usize| {
         let project = check_project(&[("AeneasMeta", &format!("{header}\n{}{rest}", "run_cmd pure ()\n".repeat(runs)))]);
-        ir_decls(&project, "AeneasMeta", |d| (lean_rt::name::name_string(unsafe { lean_rt::obj::ctor_get(d, 0) }), object_text(d)))
+        ir_decls(&project, "AeneasMeta", |d| (d.field(0).downcast::<lean_rt::views::Name>().unwrap().to_string(), object_text(d)))
     };
     let plain = ir(0);
     assert!(plain.iter().any(|(n, _)| n == "postDefaultCopy"), "{plain:?}");

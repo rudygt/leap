@@ -2,6 +2,7 @@
 //! (`evalTactic`, `elabTerm`, `synthInstance`, …): the entries Lean code added to the extensions, global, scoped or
 //! local, and the instance view (`Leap.envOverlay`, `instances::view_change`). The native elaborator's
 //! records and scope come back when the run returns, whatever it returns.
+#![forbid(unsafe_code)]
 use crate::elab::lean_meta::lend::Lend as _;
 use super::{env::State, MetaHost};
 use crate::core::{Core, EntriesSaved};
@@ -39,11 +40,11 @@ pub(super) struct Cache {
 pub(super) struct Entered(Option<(EntriesSaved, usize)>);
 
 /// Bring what `env` (borrowed) has beyond the module environment into force for a native run.
-pub(super) fn enter<C: Core>(rt: &mut Rt<H<C>>, env: O) -> R<Entered> {
+pub(super) fn enter<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>) -> R<Entered> {
     let _meter = super::meters::enter(super::meters::Kind::Overlay);
     let module = rt.elab().module;
     let env0 = super::env::environment(rt, module)?;
-    if env == env0.0 {
+    if env.same(env0.ref_handle()) {
         return Ok(Entered(None));
     }
     let additions = additions(rt, env0, env)?;
@@ -71,35 +72,38 @@ pub(super) fn leave<C: Core>(rt: &mut Rt<H<C>>, entered: Entered) {
     }
 }
 
-/// Run `f` with what `env` (borrowed) has beyond the module environment in force, on every way out of `f`.
-pub(super) fn with<C: Core, T>(rt: &mut Rt<H<C>>, env: O, f: impl FnOnce(&mut Rt<H<C>>) -> R<T>) -> R<T> {
-    let entered = enter(rt, env)?;
+/// Run `f` with what `env` has beyond the module environment in force, on every way out of `f`.
+/// Drops `env` before `f` runs so `f` does not see an extra reference on the caller's environment.
+pub(super) fn with<C: Core, T>(rt: &mut Rt<H<C>>, env: Obj, f: impl FnOnce(&mut Rt<H<C>>) -> R<T>) -> R<T> {
+    let entered = enter(rt, env.borrow())?;
+    drop(env);
     let r = f(rt);
     leave(rt, entered);
     r
 }
 
 /// The additions of `env` (borrowed) to `env0`, the module environment: cached while the module environment stays.
-fn additions<C: Core>(rt: &mut Rt<H<C>>, env0: State, env: O) -> R<Rc<Additions>> {
+fn additions<C: Core>(rt: &mut Rt<H<C>>, env0: State, env: Ref<'_>) -> R<Rc<Additions>> {
     let cache = &mut rt.host.overlays;
-    if cache.module_env.as_ref().is_none_or(|m| m.0 != env0.0) {
+    if cache.module_env.as_ref().is_none_or(|m| m != &env0) {
         cache.entries.clear();
         cache.module_env = Some(env0.clone());
     }
-    if let Some((_, a)) = cache.entries.iter().find(|(e, _)| e.0 == env) {
+    if let Some((_, a)) = cache.entries.iter().find(|(e, _)| e.ref_handle().same(env)) {
         return Ok(a.clone());
     }
-    let changed = super::env::changed_overlay_extensions(rt, env0.0, env)?;
+    let checked = super::env::Env::of(env)?;
+    let changed = super::env::changed_overlay_extensions(rt, env0.ref_handle(), checked)?;
     // Only the simp sets whose states the two environments may read differently are compared: comparing builds them.
     let sets = simp_set_indices(rt)?;
-    let compare = super::env::differing_extension_states(rt, env0.0, env, &sets)?;
+    let compare = super::env::differing_extension_states(rt, env0.ref_handle(), checked, &sets)?;
     let names = changed.iter().map(|(_, n, _)| n.ref_handle().downcast::<lean::Name>().map(|n| n.to_owned()).map_err(Trap))
         .collect::<R<Vec<_>>>()?;
     let names = Obj::array_of(names.into_iter());
     let since = rt.elab().command_records;
-    let (recent, held) = super::env::recent_entries(rt, since, env)?;
+    let (recent, held) = super::env::recent_entries(rt, since, checked)?;
     let compare = Obj::array_of(compare.iter().map(|&i| Obj::<Nat>::small(i)));
-    let env = State::retain(env);
+    let env = State::of(env);
     let out = calls::env_overlay(rt, env0.ref_handle().to_owned(), env.ref_handle().to_owned(), names.borrow(),
         record_entries(recent)?, record_entries(held)?, super::file_build(), compare.borrow(), Erased)?;
     let out = super::io_value(rt, out, "Leap.envOverlay")?;
@@ -172,7 +176,7 @@ pub(super) fn take_up_local_simp<C: Core>(rt: &mut Rt<H<C>>, env0: Ref<'_>, env:
     // Comparing a simp set's states would build them, from all the imports, in every module: only the sets the two
     // environments may read differently are compared.
     let sets = simp_set_indices(rt)?;
-    let compare = super::env::differing_extension_states(rt, env0.raw(), env.raw(), &sets)?;
+    let compare = super::env::differing_extension_states(rt, env0, super::env::Env::of(env)?, &sets)?;
     if compare.is_empty() { return Ok(()); }
     let compare = Obj::array_of(compare.iter().map(|&i| Obj::<Nat>::small(i)));
     let out = calls::local_simp_records(rt, env0.to_owned(), env.to_owned(), compare.borrow(), Erased)?;

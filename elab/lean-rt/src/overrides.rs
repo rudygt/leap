@@ -4261,3 +4261,161 @@ impl Signature for LeapRealizeValueIsolated {
     fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), ) }
 }
 
+/// `_private.Lean.Environment.0.Lean.Environment.evalConstCore : (α : Type u_1) → Lean.Environment → Lean.Options → Lean.Name → Except String α`
+pub enum EnvironmentEvalConstCore {}
+
+impl ParamAt<1> for EnvironmentEvalConstCore { type T = Any; }
+impl ParamAt<2> for EnvironmentEvalConstCore { type T = Options; }
+impl ParamAt<3> for EnvironmentEvalConstCore { type T = Name; }
+impl Signature for EnvironmentEvalConstCore {
+    const NAME: &'static str = "_private.Lean.Environment.0.Lean.Environment.evalConstCore";
+    const SIG: &'static Sig = &Sig { params: &[<Erased as Param>::PASS, <Ref<'static, Any> as Param>::PASS, <Ref<'static, Options> as Param>::PASS, <Ref<'static, Name> as Param>::PASS], result: <Obj<Except<Str, Any>> as Give>::PASS };
+    type Params<'a> = (Erased, Ref<'a, Any>, Ref<'a, Options>, Ref<'a, Name>, );
+    type Result = Obj<Except<Str, Any>>;
+    #[inline(always)]
+    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), ) }
+}
+
+/// `Lean.addDecl : Lean.Declaration → optParam Bool Bool.false → Lean.Core.CoreM Unit`
+pub enum AddDecl {}
+
+impl ParamAt<0> for AddDecl { type T = Any; }
+impl ParamAt<2> for AddDecl { type T = CoreContext; }
+impl ParamAt<3> for AddDecl { type T = StRef<CoreState>; }
+impl Signature for AddDecl {
+    const NAME: &'static str = "Lean.addDecl";
+    const SIG: &'static Sig = &Sig { params: &[<Obj<Any> as Param>::PASS, <bool as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Any>> as Give>::PASS };
+    type Params<'a> = (Obj<Any>, bool, Ref<'a, CoreContext>, Ref<'a, StRef<CoreState>>, Erased, );
+    type Result = Obj<EstOut<Any, Any, Any>>;
+    #[inline(always)]
+    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), ) }
+}
+
+/// `Lean.Meta.realizeConst : Lean.Name → Lean.Name → Lean.Meta.MetaM Unit → Lean.Meta.MetaM Unit`
+pub enum MetaRealizeConst {}
+
+impl ParamAt<0> for MetaRealizeConst { type T = Name; }
+impl ParamAt<1> for MetaRealizeConst { type T = Name; }
+impl ParamAt<2> for MetaRealizeConst { type T = Any; }
+impl ParamAt<3> for MetaRealizeConst { type T = MetaContext; }
+impl ParamAt<4> for MetaRealizeConst { type T = StRef<MetaState>; }
+impl ParamAt<5> for MetaRealizeConst { type T = CoreContext; }
+impl ParamAt<6> for MetaRealizeConst { type T = StRef<CoreState>; }
+impl Signature for MetaRealizeConst {
+    const NAME: &'static str = "Lean.Meta.realizeConst";
+    const SIG: &'static Sig = &Sig { params: &[<Obj<Name> as Param>::PASS, <Obj<Name> as Param>::PASS, <Obj<Any> as Param>::PASS, <Ref<'static, MetaContext> as Param>::PASS, <Ref<'static, StRef<MetaState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Any>> as Give>::PASS };
+    type Params<'a> = (Obj<Name>, Obj<Name>, Obj<Any>, Ref<'a, MetaContext>, Ref<'a, StRef<MetaState>>, Ref<'a, CoreContext>, Ref<'a, StRef<CoreState>>, Erased, );
+    type Result = Obj<EstOut<Any, Any, Any>>;
+    #[inline(always)]
+    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), args.get(5), args.get(6), args.get(7), ) }
+}
+
+/// `Lean.getOriginalConstKind? : Lean.Environment → Lean.Name → Option Lean.ConstantKind`
+pub enum GetOriginalConstKind {}
+
+impl ParamAt<0> for GetOriginalConstKind { type T = Any; }
+impl ParamAt<1> for GetOriginalConstKind { type T = Name; }
+impl Signature for GetOriginalConstKind {
+    const NAME: &'static str = "Lean.getOriginalConstKind?";
+    const SIG: &'static Sig = &Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <Obj<Opt<Any>> as Give>::PASS };
+    type Params<'a> = (Obj<Any>, Obj<Name>, );
+    type Result = Obj<Opt<Any>>;
+    #[inline(always)]
+    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), ) }
+}
+
+/// `Lean.Kernel.whnf : Lean.Environment → Lean.LocalContext → Lean.Expr → Except Lean.Kernel.Exception Lean.Expr`
+pub enum KernelWhnf {}
+
+impl ParamAt<0> for KernelWhnf { type T = Any; }
+impl ParamAt<1> for KernelWhnf { type T = LocalContext; }
+impl ParamAt<2> for KernelWhnf { type T = Expr; }
+impl Signature for KernelWhnf {
+    const NAME: &'static str = "Lean.Kernel.whnf";
+    const SIG: &'static Sig = &Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<LocalContext> as Param>::PASS, <Obj<Expr> as Param>::PASS], result: <Obj<Except<Any, Expr>> as Give>::PASS };
+    type Params<'a> = (Obj<Any>, Obj<LocalContext>, Obj<Expr>, );
+    type Result = Obj<Except<Any, Expr>>;
+    #[inline(always)]
+    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), ) }
+}
+
+/// `Lean.Kernel.isDefEq : Lean.Environment → Lean.LocalContext → Lean.Expr → Lean.Expr → Except Lean.Kernel.Exception Bool`
+pub enum KernelIsDefEq {}
+
+impl ParamAt<0> for KernelIsDefEq { type T = Any; }
+impl ParamAt<1> for KernelIsDefEq { type T = LocalContext; }
+impl ParamAt<2> for KernelIsDefEq { type T = Expr; }
+impl ParamAt<3> for KernelIsDefEq { type T = Expr; }
+impl Signature for KernelIsDefEq {
+    const NAME: &'static str = "Lean.Kernel.isDefEq";
+    const SIG: &'static Sig = &Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<LocalContext> as Param>::PASS, <Obj<Expr> as Param>::PASS, <Obj<Expr> as Param>::PASS], result: <Obj<Except<Any, Any>> as Give>::PASS };
+    type Params<'a> = (Obj<Any>, Obj<LocalContext>, Obj<Expr>, Obj<Expr>, );
+    type Result = Obj<Except<Any, Any>>;
+    #[inline(always)]
+    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), ) }
+}
+
+/// `Lean.Kernel.check : Lean.Environment → Lean.LocalContext → Lean.Expr → Except Lean.Kernel.Exception Lean.Expr`
+pub enum KernelCheck {}
+
+impl ParamAt<0> for KernelCheck { type T = Any; }
+impl ParamAt<1> for KernelCheck { type T = LocalContext; }
+impl ParamAt<2> for KernelCheck { type T = Expr; }
+impl Signature for KernelCheck {
+    const NAME: &'static str = "Lean.Kernel.check";
+    const SIG: &'static Sig = &Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<LocalContext> as Param>::PASS, <Obj<Expr> as Param>::PASS], result: <Obj<Except<Any, Expr>> as Give>::PASS };
+    type Params<'a> = (Obj<Any>, Obj<LocalContext>, Obj<Expr>, );
+    type Result = Obj<Except<Any, Expr>>;
+    #[inline(always)]
+    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), ) }
+}
+
+/// `Lean.runInit : Lean.Environment → Lean.Options → Lean.Name → Lean.Name → IO Unit`
+pub enum RunInit {}
+
+impl ParamAt<0> for RunInit { type T = Any; }
+impl ParamAt<1> for RunInit { type T = Options; }
+impl ParamAt<2> for RunInit { type T = Name; }
+impl ParamAt<3> for RunInit { type T = Name; }
+impl Signature for RunInit {
+    const NAME: &'static str = "Lean.runInit";
+    const SIG: &'static Sig = &Sig { params: &[<Ref<'static, Any> as Param>::PASS, <Ref<'static, Options> as Param>::PASS, <Ref<'static, Name> as Param>::PASS, <Ref<'static, Name> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Any>> as Give>::PASS };
+    type Params<'a> = (Ref<'a, Any>, Ref<'a, Options>, Ref<'a, Name>, Ref<'a, Name>, Erased, );
+    type Result = Obj<EstOut<Any, Any, Any>>;
+    #[inline(always)]
+    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), ) }
+}
+
+/// `Lean.Meta.LibrarySearch.libSearchFindDecls : Lean.Expr → Lean.Meta.MetaM (Array (Prod Lean.Name Lean.Meta.LibrarySearch.DeclMod))`
+pub enum LibrarySearchFindDecls {}
+
+impl ParamAt<0> for LibrarySearchFindDecls { type T = Expr; }
+impl ParamAt<1> for LibrarySearchFindDecls { type T = MetaContext; }
+impl ParamAt<2> for LibrarySearchFindDecls { type T = StRef<MetaState>; }
+impl ParamAt<3> for LibrarySearchFindDecls { type T = CoreContext; }
+impl ParamAt<4> for LibrarySearchFindDecls { type T = StRef<CoreState>; }
+impl Signature for LibrarySearchFindDecls {
+    const NAME: &'static str = "Lean.Meta.LibrarySearch.libSearchFindDecls";
+    const SIG: &'static Sig = &Sig { params: &[<Obj<Expr> as Param>::PASS, <Ref<'static, MetaContext> as Param>::PASS, <Ref<'static, StRef<MetaState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Array<Prod<Name, Any>>>> as Give>::PASS };
+    type Params<'a> = (Obj<Expr>, Ref<'a, MetaContext>, Ref<'a, StRef<MetaState>>, Ref<'a, CoreContext>, Ref<'a, StRef<CoreState>>, Erased, );
+    type Result = Obj<EstOut<Any, Any, Array<Prod<Name, Any>>>>;
+    #[inline(always)]
+    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), args.get(5), ) }
+}
+
+/// `Lean.Meta.LibrarySearch.getStarLemmas : Lean.Meta.MetaM (Array (Prod Lean.Name Lean.Meta.LibrarySearch.DeclMod))`
+pub enum LibrarySearchGetStarLemmas {}
+
+impl ParamAt<0> for LibrarySearchGetStarLemmas { type T = MetaContext; }
+impl ParamAt<1> for LibrarySearchGetStarLemmas { type T = StRef<MetaState>; }
+impl ParamAt<2> for LibrarySearchGetStarLemmas { type T = CoreContext; }
+impl ParamAt<3> for LibrarySearchGetStarLemmas { type T = StRef<CoreState>; }
+impl Signature for LibrarySearchGetStarLemmas {
+    const NAME: &'static str = "Lean.Meta.LibrarySearch.getStarLemmas";
+    const SIG: &'static Sig = &Sig { params: &[<Ref<'static, MetaContext> as Param>::PASS, <Ref<'static, StRef<MetaState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Array<Prod<Name, Any>>>> as Give>::PASS };
+    type Params<'a> = (Ref<'a, MetaContext>, Ref<'a, StRef<MetaState>>, Ref<'a, CoreContext>, Ref<'a, StRef<CoreState>>, Erased, );
+    type Result = Obj<EstOut<Any, Any, Array<Prod<Name, Any>>>>;
+    #[inline(always)]
+    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), ) }
+}
+

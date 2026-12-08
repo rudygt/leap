@@ -1,5 +1,5 @@
 //! The simp trie root's `PersistentHashMap.alterAux` specialization.
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 use super::*;
 use lean_rt::views::{PhmEntry, PhmEntryMut, PhmEntryView, PhmNode, PhmNodeMut, PhmNodeView, MetaSimpEntryMut, MetaSimpEntryView, SimpOriginView, SimpOriginMut};
 use crate::elab::lean_meta::phm::{self, Keys};
@@ -319,5 +319,4 @@ pub(super) fn register<C: Core>(rt: &mut Rt<H<C>>) {
 }
 
 #[cfg(test)]
-#[allow(unsafe_code)]
 mod tests;

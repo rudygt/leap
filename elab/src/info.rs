@@ -1,4 +1,5 @@
 //! Elaboration data beyond kernel terms, from `TermElab.lean meta`.
+#![forbid(unsafe_code)]
 mod load;
 use crate::expr::BI;
 use crate::meta::discr::{FlatNode, FlatStream, FlatTrie, FlattenScratch, Key, KeyRec, TrieRead, flatten_merged_stream};
@@ -824,7 +825,7 @@ fn trie_leaf(trie: &impl TrieRead, keys: &[Key]) -> Option<u32> {
 /// mapped set's into the added ones.
 #[derive(Clone, Copy)]
 pub struct SimpSetView<'a> {
-    flat: Option<&'a FlatSet<'a>>,
+    flat: Option<FlatSet<'a>>,
     added: Option<&'a SimpSet>,
     sees: &'a dyn SeesEntry,
 }
@@ -1028,18 +1029,54 @@ impl<'a> SimpSetView<'a> {
 }
 
 /// The simp sets by name, mapped from `simp.bin` (or a zygote restaged file). Owns its `Mmap` so restaging
-/// unmaps superseded files cleanly; `sets` is declared before `backing` so it drops first.
+/// unmaps superseded files cleanly.
 #[derive(Clone, Default)]
 pub struct SimpSets {
-    sets: FxHashMap<Name, FlatSet<'static>>,
+    sets: FxHashMap<Name, SetRec>,
+    ranges: [(usize, usize); 14],
     backing: Option<std::sync::Arc<memmap2::Mmap>>,
     stamp: u64,
 }
 
 impl SimpSets {
     #[inline]
-    pub fn get<'a>(&'a self, n: &Name) -> Option<&'a FlatSet<'a>> {
-        self.sets.get(n)
+    pub fn get<'a>(&'a self, n: &Name) -> Option<FlatSet<'a>> {
+        let r = self.sets.get(n)?;
+        let data: &'a [u8] = self.backing.as_deref()?;
+        let slice = |i: usize| -> &'a [u8] {
+            let (off, len) = self.ranges[i];
+            &data[off..off + len]
+        };
+        let thms: &'a [ThmRec] = bytemuck::cast_slice(slice(0));
+        let keys: &'a [KeyRec] = bytemuck::cast_slice(slice(1));
+        let nodes: &'a [FlatNode] = bytemuck::cast_slice(slice(2));
+        let vals: &'a [u32] = bytemuck::cast_slice(slice(3));
+        let kids = bytemuck::cast_slice(slice(4));
+        let table: &'a [u32] = bytemuck::cast_slice(slice(5));
+        let unfold: &'a [UnfoldRec] = bytemuck::cast_slice(slice(6));
+        let unfold_thms: &'a [UnfoldThms] = bytemuck::cast_slice(slice(7));
+        let unfold_names: &'a [Name] = bytemuck::cast_slice(slice(8));
+        let chains: &'a [ChainRec] = bytemuck::cast_slice(slice(9));
+        let chain_members: &'a [u32] = bytemuck::cast_slice(slice(10));
+        let origins: &'a [OriginRec] = bytemuck::cast_slice(slice(11));
+        let events: &'a [EventsRec] = bytemuck::cast_slice(slice(12));
+        let dir_events: &'a [DirEvent] = bytemuck::cast_slice(slice(13));
+        let range = |x: [u32; 2]| x[0] as usize..(x[0] + x[1]) as usize;
+        let trie = |x: [u32; 2]| FlatTrie { nodes: &nodes[range(x)], vals, kids, table };
+        Some(FlatSet {
+            thms: &thms[range(r.thms)],
+            keys,
+            pre: trie(r.pre),
+            post: trie(r.post),
+            unfold: &unfold[range(r.unfold)],
+            unfold_thms: &unfold_thms[range(r.unfold_thms)],
+            unfold_names,
+            chains: &chains[range(r.chains)],
+            chain_members,
+            origins: &origins[range(r.origins)],
+            events: &events[range(r.events)],
+            dir_events,
+        })
     }
     /// Write `base` merged with `sets` to `path`, after `stamp` and [`SCHEMA`]: a header, a directory of the arrays
     /// below as byte ranges, then the arrays. Streams each array directly into the output file so restaging leaves
@@ -1048,7 +1085,7 @@ impl SimpSets {
         use std::io::{Seek, SeekFrom, Write};
 
         fn for_each_merged_chain<'a>(
-            flat: Option<&'a FlatSet<'a>>,
+            flat: Option<FlatSet<'a>>,
             added: Option<&'a SimpSet>,
             mut f: impl FnMut(&[u32]) -> std::io::Result<()>,
         ) -> std::io::Result<()> {
@@ -1070,7 +1107,7 @@ impl SimpSets {
         }
 
         fn for_each_merged_unfold_thms<'a>(
-            flat: Option<&'a FlatSet<'a>>,
+            flat: Option<FlatSet<'a>>,
             added: Option<&'a SimpSet>,
             added_ut: &mut Vec<(Name, &'a [(Vec<Name>, u32)])>,
             mut f: impl FnMut(Name, &[Name], u32) -> std::io::Result<()>,
@@ -1109,7 +1146,7 @@ impl SimpSets {
         }
 
         fn for_each_merged_events<'a>(
-            flat: Option<&'a FlatSet<'a>>,
+            flat: Option<FlatSet<'a>>,
             added: Option<&'a SimpSet>,
             added_ev: &mut Vec<(Name, &'a [DirEvent])>,
             mut f: impl FnMut(Name, &[DirEvent]) -> std::io::Result<()>,
@@ -1499,53 +1536,53 @@ impl SimpSets {
     /// The sets `save` wrote to `path`, for the snapshot with `stamp`, mapped.
     fn map(path: &std::path::Path, stamp: u64) -> SimpSets {
         let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        // SAFETY: `simp.bin` and zygote restaged simp files are written via atomic rename and never mutated in place.
-        let mmap = unsafe { memmap2::Mmap::map(&file) }.unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let mmap = crate::artifact::map_immutable(&file).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         mmap.advise(memmap2::Advice::Random).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let mmap = std::sync::Arc::new(mmap);
-        // SAFETY: `mmap` lives inside the returned `SimpSets::backing` and is never mutated; `SimpSets::get` only
-        // hands out references tied to `&self`, never `'static`.
-        let data: &'static [u8] = unsafe { std::slice::from_raw_parts(mmap.as_ptr(), mmap.len()) };
+        let data: &[u8] = &mmap;
         let word = |i: usize| u64::from_le_bytes(data[8 * i..8 * i + 8].try_into().unwrap());
         assert_eq!(word(0), stamp, "{} was built against another name table; rebuild the snapshot with build-env", path.display());
         assert_eq!(word(1), SCHEMA, "{} was written by an elaborator with other data types; rebuild it with build-meta", path.display());
-        let array = |i: usize| -> &'static [u8] {
+        let array_range = |i: usize| -> (usize, usize) {
             let off = u32::from_le_bytes(data[16 + 8 * i..16 + 8 * i + 4].try_into().unwrap()) as usize;
             let len = u32::from_le_bytes(data[16 + 8 * i + 4..16 + 8 * i + 8].try_into().unwrap()) as usize;
+            let _ = &data[off..off + len];
+            (off, len)
+        };
+        let (recs_off, recs_len) = array_range(0);
+        let recs: &[SetRec] = bytemuck::cast_slice(&data[recs_off..recs_off + recs_len]);
+        let ranges = std::array::from_fn(|i| array_range(i + 1));
+        let slice = |i: usize| -> &[u8] {
+            let (off, len) = ranges[i];
             &data[off..off + len]
         };
-        let recs: &[SetRec] = bytemuck::cast_slice(array(0));
-        let thms: &[ThmRec] = bytemuck::cast_slice(array(1));
-        let keys: &[KeyRec] = bytemuck::cast_slice(array(2));
-        let nodes: &[FlatNode] = bytemuck::cast_slice(array(3));
-        let vals = bytemuck::cast_slice(array(4));
-        let kids = bytemuck::cast_slice(array(5));
-        let table = bytemuck::cast_slice(array(6));
-        let unfold: &[UnfoldRec] = bytemuck::cast_slice(array(7));
-        let unfold_thms: &[UnfoldThms] = bytemuck::cast_slice(array(8));
-        let unfold_names: &[Name] = bytemuck::cast_slice(array(9));
-        let chains: &[ChainRec] = bytemuck::cast_slice(array(10));
-        let chain_members: &[u32] = bytemuck::cast_slice(array(11));
-        let origins: &[OriginRec] = bytemuck::cast_slice(array(12));
-        let events: &[EventsRec] = bytemuck::cast_slice(array(13));
-        let dir_events: &[DirEvent] = bytemuck::cast_slice(array(14));
-        let range = |r: [u32; 2]| r[0] as usize..(r[0] + r[1]) as usize;
-        let trie = |r: [u32; 2]| FlatTrie { nodes: &nodes[range(r)], vals, kids, table };
-        let sets = recs.iter().map(|r| (Name(r.name), FlatSet {
-            thms: &thms[range(r.thms)],
-            keys,
-            pre: trie(r.pre),
-            post: trie(r.post),
-            unfold: &unfold[range(r.unfold)],
-            unfold_thms: &unfold_thms[range(r.unfold_thms)],
-            unfold_names,
-            chains: &chains[range(r.chains)],
-            chain_members,
-            origins: &origins[range(r.origins)],
-            events: &events[range(r.events)],
-            dir_events,
-        })).collect();
-        SimpSets { sets, backing: Some(mmap), stamp }
+        let thms: &[ThmRec] = bytemuck::cast_slice(slice(0));
+        let _: &[KeyRec] = bytemuck::cast_slice(slice(1));
+        let nodes: &[FlatNode] = bytemuck::cast_slice(slice(2));
+        let _: &[u32] = bytemuck::cast_slice(slice(3));
+        let _: &[crate::meta::discr::Kid] = bytemuck::cast_slice(slice(4));
+        let _: &[u32] = bytemuck::cast_slice(slice(5));
+        let unfold: &[UnfoldRec] = bytemuck::cast_slice(slice(6));
+        let unfold_thms: &[UnfoldThms] = bytemuck::cast_slice(slice(7));
+        let _: &[Name] = bytemuck::cast_slice(slice(8));
+        let chains: &[ChainRec] = bytemuck::cast_slice(slice(9));
+        let _: &[u32] = bytemuck::cast_slice(slice(10));
+        let origins: &[OriginRec] = bytemuck::cast_slice(slice(11));
+        let events: &[EventsRec] = bytemuck::cast_slice(slice(12));
+        let _: &[DirEvent] = bytemuck::cast_slice(slice(13));
+        let check = |r: [u32; 2], len: usize| assert!((r[0] as usize) + (r[1] as usize) <= len);
+        let sets = recs.iter().map(|&r| {
+            check(r.thms, thms.len());
+            check(r.pre, nodes.len());
+            check(r.post, nodes.len());
+            check(r.unfold, unfold.len());
+            check(r.unfold_thms, unfold_thms.len());
+            check(r.chains, chains.len());
+            check(r.origins, origins.len());
+            check(r.events, events.len());
+            (Name(r.name), r)
+        }).collect();
+        SimpSets { sets, ranges, backing: Some(mmap), stamp }
     }
 }
 

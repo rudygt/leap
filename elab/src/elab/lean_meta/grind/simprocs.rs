@@ -42,6 +42,11 @@ impl SimprocTable {
 }
 
 impl Simprocs {
+    #[inline(always)]
+    pub fn is_reading(&self) -> bool {
+        self.reading.is_some()
+    }
+
     pub fn clear(&mut self) {
         self.last = None;
     }

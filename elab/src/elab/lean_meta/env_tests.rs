@@ -1,9 +1,12 @@
+#![forbid(unsafe_code)]
 use super::*;
+use super::super::test_util::{call_prim_scalar, force_ir};
 use crate::elab::Elab;
 use crate::env::{Const, Env, Store};
 use crate::expr::BI;
 use crate::info::Info;
 use crate::modules::Exported;
+use lean_rt::typed::Value;
 
 #[test]
 #[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
@@ -21,62 +24,55 @@ fn wide_inductive_parameter_counts_cannot_wrap() {
 
 #[test]
 fn persistent_registry_retains_its_source_and_tracks_replacements() {
-    let descriptor = |index, value| mk(0, &[mk(0, &[bx(index)], 0), mk_string(value)], 0);
+    let descriptor = |index, value| Obj::ctor(0, [Obj::ctor(0, [Obj::scalar(index)], 0), Obj::string(value)], 0);
     let first = descriptor(4, "first");
     let duplicate = descriptor(4, "duplicate");
-    let input = lean_rt::prims::array::mk_array(&[first, duplicate]);
+    let input: Obj<lean_rt::view::Array<Any>> = Obj::array([first.clone(), duplicate.clone()].into_iter()).downcast().unwrap();
     let mut exts = Exts::default();
-    assert_eq!(exts.persistent_descriptor(input, 4), Some(first));
-    assert_eq!(exts.persistent_descriptor(input, 5), None);
-    assert_eq!(unsafe { ref_count(input) }, 2);
+    assert!(exts.persistent_descriptor(input.borrow().erase(), 4).is_some_and(|p| p.ref_handle().same(first.borrow())));
+    assert!(exts.persistent_descriptor(input.borrow().erase(), 5).is_none());
+    assert_eq!(input.borrow().ref_count(), 2);
     // Copy-on-write replacement at the same length must invalidate even a cached absence.
     let replacement = descriptor(5, "replacement");
-    let next = unsafe { lean_rt::containers::exclusive_array(input, 0) };
-    assert_ne!(input, next);
-    unsafe {
-        dec(*array_data(next));
-        *array_data(next) = replacement;
-    }
-    assert_eq!(exts.persistent_descriptor(next, 4), Some(duplicate));
-    assert_eq!(exts.persistent_descriptor(next, 5), Some(replacement));
-    let empty = lean_rt::prims::array::mk_array(&[]);
-    assert_eq!(exts.persistent_descriptor(empty, 4), None);
-    dec(next);
-    dec(empty);
+    let next = input.clone().set(0, replacement.clone());
+    assert_ne!(input.borrow().addr(), next.borrow().addr());
+    assert!(exts.persistent_descriptor(next.borrow().erase(), 4).is_some_and(|p| p.ref_handle().same(duplicate.borrow())));
+    assert!(exts.persistent_descriptor(next.borrow().erase(), 5).is_some_and(|p| p.ref_handle().same(replacement.borrow())));
+    let empty = Obj::array(std::iter::empty());
+    assert!(exts.persistent_descriptor(empty.borrow(), 4).is_none());
+    drop((next, empty, input));
 }
 
 #[test]
 fn extension_versions_live_with_their_environments_and_release_nested_branches() {
     let mut exts = Exts::default();
-    let state = mk_string("shared extension state");
-    inc(state);
+    let state = Obj::string("shared extension state");
     let mut states = ExtensionStates::default();
-    states.insert(0, State(state));
+    states.insert(0, State::from(state.clone()));
     let first = exts.push_version(states.clone(), 0);
-    let first_index = exts_version(first).unwrap();
+    let first_index = exts_version(first.borrow()).unwrap();
     let second = exts.push_version(states, 0);
-    let second_index = exts_version(second).unwrap();
-    inc(first);
-    dec(first);
+    let second_index = exts_version(second.borrow()).unwrap();
+    drop(first.clone());
     exts.end_declaration();
-    assert_eq!(exts.versions[first_index - 1][&0].0, state);
-    dec(first);
+    assert!(exts.versions[first_index - 1][&0].ref_handle().same(state.borrow()));
+    drop(first);
     exts.collect_versions();
     assert!(exts.versions[first_index - 1].is_empty());
-    assert_eq!(exts.versions[second_index - 1][&0].0, state);
+    assert!(exts.versions[second_index - 1][&0].ref_handle().same(state.borrow()));
     let mut nested = ExtensionStates::default();
-    nested.insert(1, State(mk(0, &[second], 0)));
+    nested.insert(1, State::from(Obj::ctor(0, [second], 0)));
     let outer = exts.push_version(nested, 0);
-    let outer_index = exts_version(outer).unwrap();
+    let outer_index = exts_version(outer.borrow()).unwrap();
     exts.collect_versions();
     assert!(!exts.versions[second_index - 1].is_empty());
-    dec(outer);
+    drop(outer);
     exts.collect_versions();
     assert!(exts.versions[outer_index - 1].is_empty());
     assert!(exts.versions[second_index - 1].is_empty());
     assert!(exts.versions.iter().all(|v| v.ptr_eq(&exts.empty_version)));
-    assert_eq!(unsafe { ref_count(state) }, 1);
-    dec(state);
+    assert_eq!(state.borrow().ref_count(), 1);
+    drop(state);
 }
 
 #[test]
@@ -94,33 +90,38 @@ fn owned_extension_updates_reuse_unique_versions_and_preserve_shared_branches() 
             assert!(p[1].borrow);
             assert!(!p[2].borrow && !p[3].borrow);
         }
-        let ext = mk(0, &[bx(7), bx(0), bx(0)], 0);
-        let first = mk_string("first"); inc(first);
-        let mut states = ExtensionStates::default(); states.insert(7, State(first));
+        let ext = Obj::ctor(0, [Obj::scalar(7), Obj::scalar(0), Obj::scalar(0)], 0);
+        let first = Obj::string("first");
+        let mut states = ExtensionStates::default();
+        states.insert(7, State::from(first.clone()));
         let original = rt.host.exts.push_version(states, 0);
-        let next = mk_string("next"); inc(next);
-        let unique = rt.call(set, &[bx(0) as u64, ext as u64, original as u64, next as u64]).unwrap() as O;
-        assert_eq!(unique, original);
-        assert_eq!(unsafe { ref_count(first) }, 1);
-        inc(unique);
-        let branch = rt.call(set, &[bx(0) as u64, ext as u64, unique as u64, bx(19) as u64]).unwrap() as O;
-        assert_ne!(branch, unique);
-        assert_eq!(state(rt, ext, exts_version(unique).unwrap()).unwrap().0, next);
-        assert_eq!(state(rt, ext, exts_version(branch).unwrap()).unwrap().0, bx(19));
-        fn identity(_: &mut Rt<H<Native>>, args: &[u64]) -> R<u64> {
-            assert_eq!(unsafe { ref_count(args[0] as O) }, 2);
-            Ok(args[0])
+        let original_addr = original.borrow().addr();
+        let next = Obj::string("next");
+        let unique = rt.call_objs(set, vec![Obj::scalar(0), ext.clone(), original, next.clone()]).unwrap();
+        assert_eq!(unique.borrow().addr(), original_addr);
+        assert_eq!(first.borrow().ref_count(), 1);
+        let branch = rt.call_objs(set, vec![Obj::scalar(0), ext.clone(), unique.clone(), Obj::scalar(19)]).unwrap();
+        assert_ne!(branch.borrow().addr(), unique.borrow().addr());
+        assert!(state(rt, ext.borrow(), exts_version(unique.borrow()).unwrap()).unwrap().ref_handle().same(next.borrow()));
+        assert!(state(rt, ext.borrow(), exts_version(branch.borrow()).unwrap()).unwrap().ref_handle().same(Ref::scalar(19)));
+        lean_rt::prim! {
+            fn identity(_rt, arg: Obj) -> Obj {
+                assert_eq!(arg.borrow().ref_count(), 2);
+                Ok(arg)
+            }
         }
-        let identity_id = rt.fun_id(lean_rt::images::mk_name("extensionTestIdentity"));
-        rt.fns[identity_id as usize].kind = lean_rt::interp::Kind::Prim(identity, Own::Decl);
-        let closure = unsafe { alloc_closure(identity_id as usize, 1, 0) };
-        let modified = rt.call(modify, &[bx(0) as u64, ext as u64, unique as u64, closure as u64]).unwrap() as O;
-        assert_eq!(modified, unique);
-        assert_eq!(state(rt, ext, exts_version(modified).unwrap()).unwrap().0, next);
-        dec(modified); dec(branch);
+        let identity_id = rt.fun_id_of(Obj::<lean::Name>::of_str("extensionTestIdentity").borrow());
+        let h = identity::<H<Native>>();
+        rt.fns[identity_id as usize].kind = lean_rt::interp::Kind::Prim(h.imp, Own::Typed(h.sig));
+        let closure = Obj::closure_of(identity_id, 1, Vec::new());
+        let unique_addr = unique.borrow().addr();
+        let modified = rt.call_objs(modify, vec![Obj::scalar(0), ext.clone(), unique, closure]).unwrap();
+        assert_eq!(modified.borrow().addr(), unique_addr);
+        assert!(state(rt, ext.borrow(), exts_version(modified.borrow()).unwrap()).unwrap().ref_handle().same(next.borrow()));
+        drop((modified, branch));
         rt.host.exts.collect_versions();
-        assert_eq!(unsafe { ref_count(next) }, 1);
-        dec(next); dec(first); dec(ext);
+        assert_eq!(next.borrow().ref_count(), 1);
+        drop((next, first, ext));
     }).unwrap().join().unwrap();
 }
 
@@ -135,45 +136,45 @@ fn tag_attributes_match_lean_for_present_absent_and_local_names() {
         layer.rt.host.set_test_elab(&mut elab);
         let rt = &mut layer.rt;
         let env_root = environment(rt, Name::ANON).unwrap();
-        let env = env_root.0;
         let f = super::super::fun(rt, "Lean.TagAttribute.hasTag");
+        force_ir(rt, f);
         let srcs = imported(rt, Name::ANON).unwrap().srcs.clone();
-        let absent = lean_rt::images::mk_name("TagAttributeTest.absent");
-        let local = lean_rt::images::mk_name("TagAttributeTest.local");
+        let absent = Obj::<lean::Name>::of_str("TagAttributeTest.absent").erase();
+        let local = Obj::<lean::Name>::of_str("TagAttributeTest.local").erase();
         let mut present = 0;
-        for attr in ["Lean.Compiler.nospecializeAttr", "Lean.Compiler.weakSpecializeAttr", "Lean.matchPatternAttr"] {
-            let init = super::super::fun(rt, attr);
-            let attr = rt.call(init, &[]).unwrap() as O;
-            let ext = unsafe { ctor_get(ctor_get(attr, 1), 0) };
-            let s = state(rt, ext, exts_version(env_exts(env).unwrap()).unwrap()).unwrap();
-            let entries = unsafe { ctor_get(s.0, 0) };
-            let mut names = vec![local];
+        for attr_name in ["Lean.Compiler.nospecializeAttr", "Lean.Compiler.weakSpecializeAttr", "Lean.matchPatternAttr"] {
+            let init = super::super::fun(rt, attr_name);
+            let attr = rt.call_objs(init, Vec::new()).unwrap();
+            let ext = attr.borrow().field(1).field(0);
+            let ver = exts_version(crate::elab::lean_meta::env::Env::of(env_root.ref_handle()).unwrap().exts()).unwrap();
+            let s = state(rt, ext, ver).unwrap();
+            let entries = s.ref_handle().field(0);
+            let mut names = vec![local.clone()];
             for (position, (src, _)) in srcs.iter().enumerate() {
                 let Src::Image(image) = src else { continue };
-                let module = unsafe { array_get(entries, position) };
-                for i in 0..unsafe { array_size(module) }.min(2) {
-                    let name = unsafe { array_get(module, i) };
-                    rt.host.exts.extra_owners.insert(NameKey(name), *image as usize);
-                    names.push(name);
+                let module = entries.array_get(position);
+                for i in 0..module.array_size().min(2) {
+                    let name = module.array_get(i);
+                    rt.host.exts.extra_owners.insert(NameKey::of(name), *image as usize);
+                    names.push(name.to_owned());
                     present += 1;
                 }
             }
-            rt.host.exts.extra_owners.insert(NameKey(absent), 0);
-            names.push(absent);
+            rt.host.exts.extra_owners.insert(NameKey::of(absent.borrow()), 0);
+            names.push(absent.clone());
             for name in names {
-                let args = [attr as u64, env as u64, name as u64];
-                rt.fns[f as usize].kind = lean_rt::interp::Kind::Ir;
-                rt.fns[f as usize].host = false;
-                let expected = rt.call_borrowing(f, &args).unwrap();
-                let typed = attribute_has_tag::<Native>();
-                rt.fns[f as usize].kind = lean_rt::interp::Kind::Prim(typed.imp, Own::Typed(typed.sig));
-                rt.fns[f as usize].host = true;
-                assert_eq!(rt.call_borrowing(f, &args).unwrap(), expected, "{}", lean_rt::name::name_string(name));
+                let mk_args = || vec![
+                    Value::Obj(attr.clone()),
+                    Value::Obj(env_root.ref_handle().to_owned()),
+                    Value::Obj(name.clone()),
+                ];
+                let expected = rt.call_values_scalar(f, mk_args()).unwrap();
+                let actual = call_prim_scalar(rt, f, attribute_has_tag::<Native>(), mk_args());
+                assert_eq!(actual, expected, "{}", name_text(name.borrow()));
             }
-            dec(attr);
         }
         assert!(present > 0);
-        dec(absent); dec(local);
+        drop((absent, local));
         rt.host.set_test_elab(std::ptr::null_mut());
     }).unwrap().join().unwrap();
 }
@@ -208,53 +209,42 @@ fn check_attribute_declarations() {
     elab.m.add_const(Const { name: parent, lparams: vec![], ty, kind: Kind::Def { value, hints: Hints::Abbrev, all: crate::env::Block::Alone, partial: false }, unsafe_: false }, Exported::AsIs);
     // Its elaborator gives the definition a realization context, which its attribute's realizations need.
     elab.enable_realizations(parent);
-    let cv = mk(0, &[lean_name(&mut rt.host, theorem), bx(0), expr(&mut rt.host, ty).into_raw()], 0);
-    let val = mk(0, &[cv, expr(&mut rt.host, value).into_raw(), bx(0)], 0);
-    let decl = mk(2, &[val], 0);
+    let cv = Obj::ctor(0, [super::super::syntax::lean_name_owned(&mut rt.host, theorem).erase(), Obj::scalar(0), expr(&mut rt.host, ty)], 0);
+    let val = Obj::ctor(0, [cv, expr(&mut rt.host, value), Obj::scalar(0)], 0);
+    let decl = Obj::ctor(2, [val], 0);
     // A command's Core context and state, the state in the module's environment.
-    let spec = State(super::super::frame::spec(rt, super::super::frame::FrameIn {
+    let spec = super::super::frame::spec(rt, super::super::frame::FrameIn {
         lctx: crate::meta::Ctx(0), roots: &[], ref_stx: Obj::<lean_rt::views::Syntax>::missing(), command: true,
-    }).unwrap().into_raw());
-    let f = super::super::fun(rt, "Leap.FrameSpec.coreContext");
-    let out = rt.call_borrowing(f, &[spec.0 as u64, bx(0) as u64]).unwrap() as O;
-    let core_ctx = State(est_value(rt, out, "core context").unwrap());
-    let f = super::super::fun(rt, "Leap.FrameSpec.coreState");
-    let core = rt.call_borrowing(f, &[spec.0 as u64, bx(0) as u64]).unwrap() as O;
+    }).unwrap();
+    let out = lean_rt::calls::frame_spec_core_context(rt, spec.clone(), Erased).unwrap();
+    let core_ctx: Obj<lean::CoreContext> = est_value_obj(rt, out.erase(), "core context").unwrap().downcast().unwrap();
+    let mut core = lean_rt::calls::frame_spec_core_state(rt, spec.borrow(), Erased).unwrap().erase().unshared();
     let env_root = environment(rt, Name(0)).unwrap();
-    let core = unsafe {
-        let copy = if is_exclusive(core) { core } else { let c = copy_ctor(core); dec(core); c };
-        dec(ctor_get(copy, 0));
-        inc(env_root.0);
-        ctor_set(copy, 0, env_root.0);
-        copy
-    };
-    let state = unsafe { alloc_cell(REF, core, bx(0)) };
-    let args = [decl as u64, 0, core_ctx.0 as u64, state as u64, bx(0) as u64];
+    core.set(0, env_root.ref_handle().to_owned());
+    let state: Obj<lean_rt::view::StRef<lean::CoreState>> = Obj::unattached(core.downcast().unwrap());
+    let args = AddDecl { decl: decl.borrow(), force_expose: false, ctx: core_ctx.borrow(), state: state.borrow() };
     rt.host.adds_native = Some("grind".into());
     rt.host.command = true;
     // A realization for a declaration the current command hides is the native elaborator's.
     for context in [vec![None], vec![Some(parent), None]] {
         rt.host.realizing = context;
-        let result = add_decl_in(rt, &args).unwrap() as O;
-        assert_eq!(unsafe { tag(result) }, 1);
-        dec(result);
+        let result = add_decl_in(rt, args).unwrap();
+        assert_eq!(result.borrow().tag(), 1);
         assert!(elab.m.find(theorem).is_none());
         assert!(elab.effects.consts.is_empty());
         assert_eq!(rt.host.exts.newest_epoch(), 0);
     }
     rt.host.realizing = vec![Some(parent)];
-    let result = add_decl_in(rt, &args).unwrap() as O;
-    assert_eq!(unsafe { tag(result) }, 0);
-    dec(result);
+    let result = add_decl_in(rt, args).unwrap();
+    assert_eq!(result.borrow().tag(), 0);
     assert!(matches!(elab.m.find(theorem).unwrap().kind, Kind::Thm { value: ref v, .. } if v.get_ready() == Some(value)));
     assert_eq!(elab.effects.consts.len(), 1);
     assert_eq!(elab.effects.consts[0].name, theorem);
     assert_eq!(rt.host.exts.added_at.get(&theorem.0).map(|b| b.epoch), Some(1));
-    let current = unsafe { ctor_get(*cell_val(state), 0) };
-    let name = lean_name(&mut rt.host, theorem);
-    assert_eq!(environment_contains(rt, current, name, false).unwrap(), 1);
-    dec(state);
-    dec(decl);
+    let current = state.borrow().get_owned().borrow().env().to_owned();
+    let name = super::super::syntax::lean_name_ref(&mut rt.host, theorem);
+    assert_eq!(environment_contains(rt, crate::elab::lean_meta::env::Env::lean(current.borrow().erase()), name.erase(), false).unwrap(), 1);
+    drop((current, state, core_ctx, spec, decl));
     rt.host.hs.end_declaration();
     rt.host.set_test_elab(std::ptr::null_mut());
 }
@@ -262,72 +252,70 @@ fn check_attribute_declarations() {
 #[test]
 fn declaration_reset_releases_only_dead_extension_versions() {
     // Keep a reference outside the environment so the last map release is observable.
-    let root = mk(0, &[lean_rt::prims::array::mk_array(&[bx(7); 64])], 0);
-    inc(root);
+    let root = Obj::ctor(0, [Obj::array((0..64).map(|_| Obj::scalar(7)))], 0);
     let mut first = ExtensionStates::default();
-    first.insert(3, State(root));
+    first.insert(3, State::from(root.clone()));
     let mut exts = Exts::default();
     let dead = exts.push_version(first.clone(), 0);
     let live = exts.push_version(first, 0);
-    dec(dead);
+    drop(dead);
     exts.end_declaration();
     assert!(exts.versions[0].is_empty());
-    assert_eq!(exts.versions[1][&3].0, root);
-    unsafe { assert!(!is_persistent(root)); assert_eq!(ref_count(root), 2); }
-    let next = mk(0, &[bx(8)], 0);
-    inc(next);
+    assert!(exts.versions[1][&3].ref_handle().same(root.borrow()));
+    assert!(!root.borrow().is_persistent());
+    assert_eq!(root.borrow().ref_count(), 2);
+    let next = Obj::ctor(0, [Obj::scalar(8)], 0);
     let mut branch = exts.versions[1].clone();
-    branch.insert(3, State(next));
+    branch.insert(3, State::from(next.clone()));
     let dead = exts.push_version(branch, 0);
-    let dead_index = exts_version(dead).unwrap();
-    dec(dead);
+    let dead_index = exts_version(dead.borrow()).unwrap();
+    drop(dead);
     exts.end_declaration();
     assert!(exts.versions[dead_index - 1].is_empty());
-    unsafe { assert_eq!(ref_count(next), 1); assert_eq!(ref_count(root), 2); }
-    dec(live);
+    assert_eq!(next.borrow().ref_count(), 1);
+    assert_eq!(root.borrow().ref_count(), 2);
+    drop(live);
     exts.end_declaration();
-    unsafe { assert_eq!(ref_count(root), 1); }
-    dec(root); dec(next);
+    assert_eq!(root.borrow().ref_count(), 1);
+    drop((root, next));
 }
 
 #[test]
 fn extension_version_slots_are_reused_only_after_the_last_reference_dies() {
     let mut exts = Exts::default();
     let live = exts.push_version(ExtensionStates::default(), 0);
-    let live_index = exts_version(live).unwrap();
+    let live_index = exts_version(live.borrow()).unwrap();
     for _ in 0..1000 {
         let version = exts.push_version(ExtensionStates::default(), 0);
-        let index = exts_version(version).unwrap();
+        let index = exts_version(version.borrow()).unwrap();
         assert_ne!(index, live_index);
         assert_eq!(exts.version_scopes[index - 1], 0);
-        inc(version);
-        dec(version);
+        drop(version.clone());
         exts.collect_versions();
         assert!(!exts.free_versions.contains(&index));
-        dec(version);
+        drop(version);
         exts.collect_versions();
         assert!(exts.free_versions.contains(&index));
         assert_eq!(exts.versions.len(), 2);
     }
-    dec(live);
+    drop(live);
     exts.collect_versions();
     assert_eq!(exts.free_versions.len(), 2);
 }
 
 #[test]
 fn reset_releases_auxiliary_constant_objects_and_keeps_imported_constant_versions() {
-    let local = mk_string("local constant");
-    let imported = mk_string("imported constant");
+    let local = Obj::string("local constant");
+    let imported = Obj::string("imported constant");
+    let imported_addr = imported.borrow().addr();
     let mut exts = Exts::default();
-    inc(local);
-    exts.consts.insert(1, (ConstVersion { kind: 2, ty: crate::expr::Expr(0), value: None }, local));
-    exts.imported_consts.insert((2, false), imported);
+    exts.consts.insert(1, (ConstVersion { kind: 2, ty: crate::expr::Expr(0), value: None }, State::from(local.clone())));
+    exts.imported_consts.insert((2, false), State::from(imported));
     exts.forget_terms();
     assert!(exts.consts.is_empty());
-    assert_eq!(unsafe { ref_count(local) }, 1);
-    assert_eq!(exts.imported_consts[&(2, false)], imported);
-    dec(local);
-    dec(imported);
+    assert_eq!(local.borrow().ref_count(), 1);
+    assert_eq!(exts.imported_consts[&(2, false)].ref_handle().addr(), imported_addr);
+    drop(local);
 }
 
 #[test]
@@ -341,56 +329,64 @@ fn parametric_attribute_queries_match_lean_for_both_export_orders() {
         layer.rt.host.set_test_elab(&mut elab);
         let rt = &mut layer.rt;
         let env_root = environment(rt, Name::ANON).unwrap();
-        let env = env_root.0;
         let sources = imported(rt, Name::ANON).unwrap().srcs.clone();
         let full = super::super::fun(rt, "Lean.ParametricAttribute.getParamFromExt?");
         let reduced = super::super::fun(rt, "Lean.ParametricAttribute.getParamFromExt?._redArg");
-        let absent = lean_rt::images::mk_name("ParametricAttributeTest.absent");
-        let local = lean_rt::images::mk_name("ParametricAttributeTest.local");
+        let absent = Obj::<lean::Name>::of_str("ParametricAttributeTest.absent").erase();
+        let local = Obj::<lean::Name>::of_str("ParametricAttributeTest.local").erase();
         let mut present = 0;
         for attr_name in ["Lean.builtinInitAttr", "Lean.regularInitAttr"] {
             let init = super::super::fun(rt, attr_name);
-            let attr = rt.call(init, &[]).unwrap() as O;
-            let ext = unsafe { ctor_get(attr, 1) };
-            let state = state(rt, unsafe { ctor_get(ext, 0) }, exts_version(env_exts(env).unwrap()).unwrap()).unwrap();
-            let modules = unsafe { ctor_get(state.0, 0) };
-            let mut names = vec![local, absent];
-            rt.host.exts.extra_owners.insert(NameKey(absent), 0);
+            let attr = rt.call_objs(init, Vec::new()).unwrap();
+            let ext = attr.borrow().field(1).to_owned();
+            let ver = exts_version(crate::elab::lean_meta::env::Env::of(env_root.ref_handle()).unwrap().exts()).unwrap();
+            let st = state(rt, ext.borrow().field(0), ver).unwrap();
+            let modules = st.ref_handle().field(0);
+            let mut names = vec![local.clone(), absent.clone()];
+            rt.host.exts.extra_owners.insert(NameKey::of(absent.borrow()), 0);
             for (position, (source, _)) in sources.iter().enumerate() {
                 let Src::Image(image) = source else { continue };
-                let entries = unsafe { array_get(modules, position) };
-                for i in 0..unsafe { array_size(entries) }.min(2) {
-                    let name = unsafe { ctor_get(array_get(entries, i), 0) };
-                    rt.host.exts.extra_owners.insert(NameKey(name), *image as usize);
-                    names.push(name);
+                let entries = modules.array_get(position);
+                for i in 0..entries.array_size().min(2) {
+                    let name = entries.array_get(i).field(0);
+                    rt.host.exts.extra_owners.insert(NameKey::of(name), *image as usize);
+                    names.push(name.to_owned());
                     present += 1;
                 }
             }
             for f in [full, reduced] {
-                for preserve_order in [0, 1] {
-                    for &name in &names {
-                        let mut args = vec![bx(0) as u64, ext as u64, preserve_order, env as u64, name as u64];
-                        if f == full { args.insert(0, 0); }
+                for preserve_order in [0u64, 1u64] {
+                    for name in &names {
+                        let mk_args = || {
+                            let mut args = vec![
+                                Value::Obj(Obj::scalar(0)),
+                                Value::Obj(ext.clone()),
+                                Value::Scalar(preserve_order),
+                                Value::Obj(env_root.ref_handle().to_owned()),
+                                Value::Obj(name.clone()),
+                            ];
+                            if f == full {
+                                args.insert(0, Value::Scalar(0));
+                            }
+                            args
+                        };
                         for id in [full, reduced] {
-                            rt.fns[id as usize].kind = lean_rt::interp::Kind::Ir;
-                            rt.fns[id as usize].host = false;
+                            force_ir(rt, id);
                         }
-                        let expected = rt.call_borrowing(f, &args).unwrap() as O;
+                        let expected = rt.call_values(f, mk_args()).unwrap();
                         rt.fns[f as usize].kind = lean_rt::interp::Kind::Prim(parametric_attribute_get, Own::Borrow);
                         rt.fns[f as usize].host = true;
-                        let actual = rt.call_borrowing(f, &args).unwrap() as O;
-                        assert_eq!(is_scalar(actual), is_scalar(expected), "{attr_name}");
-                        if !is_scalar(actual) {
-                            assert!(unsafe { lean_rt::name::name_eq(Ref::from_raw(ctor_get(actual, 0)), Ref::from_raw(ctor_get(expected, 0))) });
+                        let actual = rt.call_values(f, mk_args()).unwrap();
+                        assert_eq!(actual.borrow().is_scalar(), expected.borrow().is_scalar(), "{attr_name}");
+                        if !actual.borrow().is_scalar() {
+                            assert!(lean_rt::name::eq(actual.borrow().field(0).downcast().unwrap(), expected.borrow().field(0).downcast().unwrap()));
                         }
-                        dec(expected); dec(actual);
                     }
                 }
             }
-            dec(attr);
         }
         assert!(present > 0);
-        dec(local); dec(absent);
+        drop((local, absent));
         rt.host.set_test_elab(std::ptr::null_mut());
     }).unwrap().join().unwrap();
 }
@@ -398,63 +394,64 @@ fn parametric_attribute_queries_match_lean_for_both_export_orders() {
 #[test]
 fn ordered_entries_release_each_project_field_when_the_last_reader_leaves() {
     for keep_reader in [false, true] {
-        let project = State(lean_rt::prims::array::mk_array(&[bx(3)]));
-        let fields = [empty_array_literal(), project.0, project.0];
-        let cached = OrderedEntries::new(&fields, vec![project.0, project.0], false);
-        let reader = keep_reader.then(|| cached.array.clone());
-        assert_eq!(unsafe { ref_count(project.0) }, 3);
+        let project = Obj::array([Obj::scalar(3)].into_iter());
+        let field = project.borrow();
+        let fields = [LastingField::Persistent(Persistent::empty_array()), LastingField::Lasting(field), LastingField::Lasting(field)];
+        let cached = OrderedEntries::new(fields.to_vec(), false);
+        let reader = keep_reader.then(|| cached.array.to_obj());
+        assert_eq!(project.borrow().ref_count(), 3);
         drop(cached);
         if let Some(reader) = reader {
-            assert_eq!(unsafe { array_size(reader.0) }, fields.len());
+            assert_eq!(reader.borrow().array_size(), fields.len());
             for (i, field) in fields.into_iter().enumerate() {
-                assert_eq!(unsafe { array_get(reader.0, i) }, field);
+                assert!(reader.borrow().array_get(i).same(field.get()));
             }
-            assert_eq!(unsafe { ref_count(project.0) }, 3);
+            assert_eq!(project.borrow().ref_count(), 3);
             drop(reader);
         }
-        assert_eq!(unsafe { ref_count(project.0) }, 1);
+        assert_eq!(project.borrow().ref_count(), 1);
     }
 }
 
 #[test]
 fn ordered_entries_share_only_closed_empty_fields_and_preserve_reader_updates() {
-    let literal = empty_array_literal();
+    let literal = LastingField::Persistent(Persistent::empty_array());
     let mut cache = None;
-    let left = OrderedEntries::in_view(&[literal; 3], Vec::new(), true, &mut cache);
-    let right = OrderedEntries::in_view(&[literal; 3], Vec::new(), true, &mut cache);
-    assert_eq!(left.array.0, right.array.0);
-    let reader: Obj<lean_rt::view::Array<Any>> = unsafe { Obj::from_raw(left.array.clone().into_object()).cast() };
+    let left = OrderedEntries::in_view(vec![literal; 3], true, &mut cache);
+    let right = OrderedEntries::in_view(vec![literal; 3], true, &mut cache);
+    assert!(left.array.array().same(right.array.array()));
+    let reader: Obj<lean_rt::view::Array<Any>> = left.array.to_obj().downcast().unwrap();
     let changed = reader.set(1, Obj::scalar(3));
-    assert_eq!(unsafe { array_get(changed.borrow().raw(), 1) }, bx(3));
-    assert_eq!(unsafe { array_get(right.array.0, 1) }, literal);
+    assert!(changed.borrow().erase().array_get(1).same(Ref::scalar(3)));
+    assert!(right.array.array().array_get(1).same(literal.get()));
 
-    let short = OrderedEntries::in_view(&[literal; 2], Vec::new(), true, &mut cache);
-    assert_eq!(unsafe { array_size(short.array.0) }, 2);
-    assert_eq!(unsafe { array_size(right.array.0) }, 3);
-    let local = State(lean_rt::prims::array::mk_array(&[]));
-    let mixed = OrderedEntries::in_view(&[literal, local.0], vec![local.0], false, &mut cache);
-    assert_ne!(short.array.0, mixed.array.0);
-    assert_eq!(unsafe { array_get(mixed.array.0, 1) }, local.0);
+    let short = OrderedEntries::in_view(vec![literal; 2], true, &mut cache);
+    assert_eq!(short.array.len(), 2);
+    assert_eq!(right.array.len(), 3);
+    let local = Obj::array(std::iter::empty());
+    let mixed = OrderedEntries::in_view(vec![literal, LastingField::Lasting(local.borrow())], false, &mut cache);
+    assert!(!short.array.array().same(mixed.array.array()));
+    assert!(mixed.array.array().array_get(1).same(local.borrow()));
     drop(mixed);
-    assert_eq!(unsafe { ref_count(local.0) }, 1);
+    assert_eq!(local.borrow().ref_count(), 1);
 }
 
 #[test]
 fn forwarding_an_installation_keeps_the_inner_snapshot_and_reuse_gets_a_new_binding() {
     let mut exts = Exts::default();
     let name = Name(42);
-    let root = State(constants_object(&exts, 0, &exts.added_at));
+    let root = State::from(constants_object(&exts, 0, &exts.added_at));
     let inner_epoch = exts.enter_constants_epoch(Name(2), 0, &[(name, None)]);
-    let inner = State(constants_object(&exts, inner_epoch, &exts.added_at));
+    let inner = State::from(constants_object(&exts, inner_epoch, &exts.added_at));
     let inner_binding = exts.added_at[&name.0].clone();
     let outer_epoch = exts.enter_constants_epoch(Name(2), 0, &[(name, None)]);
-    let outer = State(constants_object(&exts, outer_epoch, &exts.added_at));
+    let outer = State::from(constants_object(&exts, outer_epoch, &exts.added_at));
     let outer_binding = exts.added_at.remove(name.0).unwrap();
     assert!(std::rc::Rc::ptr_eq(&inner_binding.retired, &outer_binding.retired));
     let reused = exts.enter_constants_epoch(Name(2), 0, &[(name, None)]);
-    assert!(exts.hidden_at(root.0, name));
-    assert!(!exts.hidden_at(inner.0, name));
-    assert!(!exts.hidden_at(outer.0, name));
+    assert!(exts.hidden_at(root.ref_handle(), name));
+    assert!(!exts.hidden_at(inner.ref_handle(), name));
+    assert!(!exts.hidden_at(outer.ref_handle(), name));
     assert!(!exts.sees_epoch(reused, outer_epoch));
     assert!(!std::rc::Rc::ptr_eq(&inner_binding.retired, &exts.added_at[&name.0].retired));
 }
@@ -468,13 +465,13 @@ fn an_earlier_modules_branch_binding_is_not_hidden_from_the_next_module() {
     let main = exts.enter_constants_epoch(earlier, 0, &[]);
     let branch = exts.enter_constants_epoch(earlier, 0, &[(name, Some(7))]);
     let end = exts.enter_constants_epoch(earlier, main, &[]);
-    assert!(exts.hidden_at(State(constants_object(&exts, end, &exts.added_at)).0, name));
+    assert!(exts.hidden_at(constants_object(&exts, end, &exts.added_at).borrow(), name));
     assert!(exts.hidden_from(end).get(&name).is_some());
     exts.epochs.begin_module();
     let start = exts.enter_constants_epoch(next, end, &[]);
     let fork = exts.enter_constants_epoch(next, end, &[]);
     for epoch in [start, fork] {
-        assert!(!exts.hidden_at(State(constants_object(&exts, epoch, &exts.added_at)).0, name));
+        assert!(!exts.hidden_at(constants_object(&exts, epoch, &exts.added_at).borrow(), name));
         assert!(exts.hidden_from(epoch).get(&name).is_none());
     }
     assert!(!exts.sees_epoch(fork, start) && exts.sees_epoch(fork, branch));
@@ -485,22 +482,22 @@ fn discarding_realization_aliases_preserves_live_installations() {
     let mut exts = Exts::default();
     let module = Name(2);
     let (native, earlier, speculative) = (Name(10), Name(11), Name(12));
-    let root = State(constants_object(&exts, 0, &exts.added_at));
-    let restored = unsafe { &*(external_data(root.0) as *const Constants) };
+    let root = State::from(constants_object(&exts, 0, &exts.added_at));
+    let restored = root.ref_handle().external::<Constants>().unwrap().get();
     let prior = exts.enter_constants_epoch(module, 0, &[(earlier, None)]);
     let fork = exts.enter_constants_epoch_with_ownership(
         module, 0, [(native, false, None), (earlier, false, None), (speculative, true, None)],
     );
-    let branch = State(constants_object(&exts, fork, &exts.added_at));
-    assert!(!exts.hidden_at(branch.0, native));
-    assert!(exts.hidden_at(root.0, native));
+    let branch = State::from(constants_object(&exts, fork, &exts.added_at));
+    assert!(!exts.hidden_at(branch.ref_handle(), native));
+    assert!(exts.hidden_at(root.ref_handle(), native));
     assert!(exts.retract_binding(native.0, prior, restored).is_none());
     assert!(!exts.added_at.contains_key(&native.0));
-    assert!(!exts.hidden_at(root.0, native));
+    assert!(!exts.hidden_at(root.ref_handle(), native));
 
     assert!(exts.retract_binding(earlier.0, prior, restored).is_none());
     assert_eq!(exts.added_at[&earlier.0].epoch, prior);
-    assert!(exts.hidden_at(root.0, earlier));
+    assert!(exts.hidden_at(root.ref_handle(), earlier));
     assert!(exts.retract_binding(speculative.0, prior, restored).is_some());
     assert!(!exts.added_at.contains_key(&speculative.0));
 }
@@ -519,7 +516,7 @@ fn retracting_unseen_bindings_matches_a_full_scan() {
     let module = Name(2);
     let mut exts = Exts::default();
     // The constants of the environment at each epoch, by epoch.
-    let mut envs = vec![State(constants_object(&exts, 0, &exts.added_at))];
+    let mut envs = vec![State::from(constants_object(&exts, 0, &exts.added_at))];
     for _ in 0..4000 {
         let last = exts.newest_epoch();
         let recent = |below: &mut dyn FnMut(usize) -> usize| match below(4) {
@@ -531,7 +528,7 @@ fn retracting_unseen_bindings_matches_a_full_scan() {
             // A frame or command ends in an environment Lean code restored.
             let seen = recent(&mut below);
             let epoch0 = if below(2) == 0 { 0 } else { below(last + 1) };
-            let restored = unsafe { &*(external_data(envs[seen].0) as *const Constants) };
+            let restored = envs[seen].ref_handle().external::<Constants>().unwrap().get();
             let unseen: rustc_hash::FxHashSet<u32> = exts.added_at.iter()
                 .filter(|(_, b)| b.epoch > epoch0 && !exts.sees_epoch(seen, b.epoch)).map(|(&n, _)| n).collect();
             let before = exts.added_at.map.clone();
@@ -546,7 +543,7 @@ fn retracting_unseen_bindings_matches_a_full_scan() {
             let names: Vec<Name> = (0..1 + below(3)).map(|_| Name(10 + below(300) as u32)).collect();
             let names: Vec<(Name, Option<u32>)> = names.into_iter().map(|n| (n, None)).collect();
             let epoch = exts.enter_constants_epoch(module, parent, &names);
-            envs.push(State(constants_object(&exts, epoch, &exts.added_at)));
+            envs.push(State::from(constants_object(&exts, epoch, &exts.added_at)));
         }
     }
 }
@@ -602,15 +599,13 @@ fn check_diagnostic_records(outside: bool) {
         let name = rt.elab().m.st_ref().names.display(module).to_string();
         super::super::log_record(|| name, r, crate::record::MODULE_LAYER);
     };
-    let holds = |rt: &mut Rt<H<Native>>, env: O, name: &str| {
-        let name = lean_rt::images::mk_name(name);
-        let held = rt.call_borrowing(is_aux, &[env as u64, name as u64]).unwrap();
-        dec(name);
-        held
+    let holds = |rt: &mut Rt<H<Native>>, env: Ref<'_>, name: &str| {
+        let name = Obj::<lean::Name>::of_str(name).erase();
+        rt.call_values_scalar(is_aux, vec![Value::Obj(env.to_owned()), Value::Obj(name)]).unwrap()
     };
     // The module's state of `auxRecExt`, built.
     let env_root = environment(rt, module).unwrap();
-    let absent = holds(rt, env_root.0, "DiagnosticRecords.absent");
+    let absent = holds(rt, env_root.ref_handle(), "DiagnosticRecords.absent");
     let early = recursor(rt, "DiagnosticRecords.early");
     let late = recursor(rt, "DiagnosticRecords.late");
     if !outside { log(rt, &early); }
@@ -619,18 +614,16 @@ fn check_diagnostic_records(outside: bool) {
     let env = own_diagnostic_environment(rt, pinned, module, &[]).unwrap();
     if outside {
         let i = rt.host.exts.applied.keys().copied().find(|&i| {
-            let p = rt.host.exts.applied[&i].0;
-            lean_rt::name::name_string(unsafe { ctor_get(p, 1) }) == "Lean.auxRecExt"
+            name_text(rt.host.exts.applied[&i].0.ref_handle().field(1)) == "Lean.auxRecExt"
         }).expect("the module's state of auxRecExt");
-        let (p, _) = rt.host.exts.applied.remove(&i).unwrap();
-        dec(p);
+        rt.host.exts.applied.remove(&i).unwrap();
         rt.host.exts.base.remove(&i);
         log(rt, &late);
     }
     let name = if outside { "DiagnosticRecords.late" } else { "DiagnosticRecords.early" };
-    let in_diagnostic = holds(rt, env.0, name);
+    let in_diagnostic = holds(rt, env.ref_handle(), name);
     let module_env = environment(rt, module).unwrap();
-    let present = holds(rt, module_env.0, name);
+    let present = holds(rt, module_env.ref_handle(), name);
     assert_ne!(present, absent);
     assert_eq!(in_diagnostic, present, "{name} in the diagnostic's environment");
     rt.host.set_test_elab(std::ptr::null_mut());
@@ -660,49 +653,45 @@ fn check_replaced_descriptor() {
         let module = rt.elab().m.st_ref().names.display(module).to_string();
         super::super::log_record(|| module, &r, crate::record::MODULE_LAYER);
     };
-    let holds = |rt: &mut Rt<H<Native>>, env: O, name: &str| {
-        let name = lean_rt::images::mk_name(name);
-        let held = rt.call_borrowing(is_aux, &[env as u64, name as u64]).unwrap();
-        dec(name);
-        held
+    let holds = |rt: &mut Rt<H<Native>>, env: Ref<'_>, name: &str| {
+        let name = Obj::<lean::Name>::of_str(name).erase();
+        rt.call_values_scalar(is_aux, vec![Value::Obj(env.to_owned()), Value::Obj(name)]).unwrap()
     };
     // The registry's descriptor of extension `i` replaced by a copy only the registry holds, and the registry's array
     // before released.
-    let replace = |rt: &mut Rt<H<Native>>, i: usize| unsafe {
-        let r = rt.call(rt.host.fns.pexts_ref, &[]).unwrap() as O;
-        let registry = *cell_val(r);
-        let k = (0..array_size(registry)).find(|&k| ext_idx(ctor_get(array_get(registry, k), 0)) == i).expect("the descriptor");
-        let old = array_get(registry, k);
-        let fields: Vec<O> = (0..ctor_num_objs(old)).map(|f| { let o = ctor_get(old, f); inc(o); o }).collect();
-        let copy = mk(tag(old), &fields, 0);
-        inc(registry);
-        let next = lean_rt::containers::exclusive_array(registry, 0);
-        assert_ne!(next, registry);
-        dec(*array_data(next).add(k));
-        *array_data(next).add(k) = copy;
-        *cell_val(r) = next;
-        dec(registry);
+    let replace = |rt: &mut Rt<H<Native>>, i: usize| {
+        let r = rt.call_objs(rt.host.fns.pexts_ref, Vec::new()).unwrap();
+        let cell = r.borrow().as_any_ref().unwrap();
+        let registry: Obj<lean_rt::view::Array<Any>> = cell.get_owned().downcast().unwrap();
+        let k = (0..registry.borrow().erase().array_size())
+            .find(|&k| ext_idx(registry.borrow().erase().array_get(k).field(0)) == i)
+            .expect("the descriptor");
+        let copy = registry.borrow().erase().array_get(k).copy_ctor();
+        let copy_addr = copy.borrow().addr();
+        let next = registry.clone().set(k, copy);
+        assert_ne!(next.borrow().addr(), registry.borrow().addr());
+        drop(cell.swap(rt, next.erase()).unwrap());
+        drop(registry);
         // The registry the extensions' descriptors are read from now, which releases the one before.
-        assert_eq!(persistent_ext(rt, i).unwrap(), Some(copy));
+        assert_eq!(persistent_ext(rt, i).unwrap().map(|p| p.ref_handle().addr()), Some(copy_addr));
     };
     let env_root = environment(rt, module).unwrap();
-    let absent = holds(rt, env_root.0, "DescriptorRecords.absent");
+    let absent = holds(rt, env_root.ref_handle(), "DescriptorRecords.absent");
     let i = rt.host.exts.applied.keys().copied().find(|&i| {
-        lean_rt::name::name_string(unsafe { ctor_get(rt.host.exts.applied[&i].0, 1) }) == "Lean.auxRecExt"
+        name_text(rt.host.exts.applied[&i].0.ref_handle().field(1)) == "Lean.auxRecExt"
     }).expect("the module's state of auxRecExt");
     replace(rt, i);
     let pinned = capture_diagnostic_environment(rt, module).unwrap();
     let env = own_diagnostic_environment(rt, pinned, module, &[]).unwrap();
     // The version's state, not the module's, takes the records.
-    let (p, _) = rt.host.exts.applied.remove(&i).unwrap();
-    dec(p);
+    rt.host.exts.applied.remove(&i).unwrap();
     rt.host.exts.base.remove(&i);
     log(rt, "DescriptorRecords.first");
-    let first = holds(rt, env.0, "DescriptorRecords.first");
+    let first = holds(rt, env.ref_handle(), "DescriptorRecords.first");
     assert_ne!(first, absent);
     replace(rt, i);
     log(rt, "DescriptorRecords.second");
-    assert_eq!(holds(rt, env.0, "DescriptorRecords.second"), first);
+    assert_eq!(holds(rt, env.ref_handle(), "DescriptorRecords.second"), first);
     rt.host.set_test_elab(std::ptr::null_mut());
 }
 
@@ -750,25 +739,26 @@ fn stage_two_order_is_the_trie_fold() {
 #[test]
 fn constants_extra_overlay_is_persistent_and_retires_on_drop() {
     let exts = Exts::default();
-    let base = State(constants_object(&exts, 0, &exts.added_at));
-    let v1 = mk(0, &[], 0);
-    let v2 = mk(1, &[], 0);
+    let base = State::from(constants_object(&exts, 0, &exts.added_at));
+    let v1 = Obj::ctor(0, [], 0);
+    let v2 = Obj::ctor(1, [], 0);
+    let (a1, a2) = (v1.borrow().addr(), v2.borrow().addr());
     let mut map1 = ExtraConsts::default();
-    map1.insert(10, std::rc::Rc::new(ExtraConst(v1, exts.retired_objects.clone())));
-    let c1 = State(constants_object_with_extra(&exts, 0, &exts.added_at, Some(map1.clone())));
+    map1.insert(10, std::rc::Rc::new(ExtraConst(Some(v1), exts.retired_objects.clone())));
+    let c1 = State::from(constants_object_with_extra(&exts, 0, &exts.added_at, Some(map1.clone())));
     let mut map2 = map1;
-    map2.insert(20, std::rc::Rc::new(ExtraConst(v2, exts.retired_objects.clone())));
-    let c2 = State(constants_object_with_extra(&exts, 0, &exts.added_at, Some(map2)));
-    assert_eq!(extra_constant(base.0, Name(10)), None);
-    assert_eq!(extra_constant(c1.0, Name(10)), Some(v1));
-    assert_eq!(extra_constant(c1.0, Name(20)), None);
-    assert_eq!(extra_constant(c2.0, Name(10)), Some(v1));
-    assert_eq!(extra_constant(c2.0, Name(20)), Some(v2));
+    map2.insert(20, std::rc::Rc::new(ExtraConst(Some(v2), exts.retired_objects.clone())));
+    let c2 = State::from(constants_object_with_extra(&exts, 0, &exts.added_at, Some(map2)));
+    assert_eq!(extra_constant(base.ref_handle(), Name(10)).map(|s| s.ref_handle().addr()), None);
+    assert_eq!(extra_constant(c1.ref_handle(), Name(10)).map(|s| s.ref_handle().addr()), Some(a1));
+    assert_eq!(extra_constant(c1.ref_handle(), Name(20)).map(|s| s.ref_handle().addr()), None);
+    assert_eq!(extra_constant(c2.ref_handle(), Name(10)).map(|s| s.ref_handle().addr()), Some(a1));
+    assert_eq!(extra_constant(c2.ref_handle(), Name(20)).map(|s| s.ref_handle().addr()), Some(a2));
     assert!(exts.retired_objects.borrow().is_empty());
     drop(c2);
-    assert_eq!(exts.retired_objects.borrow().as_slice(), &[v2]);
+    assert_eq!(exts.retired_objects.borrow().iter().map(|o| o.ref_handle().addr()).collect::<Vec<_>>(), [a2]);
     drop(c1);
-    assert_eq!(exts.retired_objects.borrow().as_slice(), &[v2, v1]);
+    assert_eq!(exts.retired_objects.borrow().iter().map(|o| o.ref_handle().addr()).collect::<Vec<_>>(), [a2, a1]);
     drop(base);
     drop(exts);
 }

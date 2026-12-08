@@ -1,4 +1,5 @@
 //! A proof worker's Lean runtime, linked to the command thread's initialized imports.
+#![forbid(unsafe_code)]
 use super::{IMPORTS, Meta, MetaHost, STAGE0, env, lend};
 use crate::elab::Elab;
 use crate::meta::Meta as NativeMeta;
@@ -387,7 +388,6 @@ mod tests {
                 use crate::elab::{Elab, proof_worker::ProofWorker};
                 use crate::meta::Meta as NativeMeta;
                 use crate::name::Name;
-                use lean_rt::obj::{ctor_get, task_result};
 
                 let snapshot = std::env::var("LEAP_PROOF_SNAPSHOT").unwrap();
                 super::super::set_imports(&["Lean".into()]);
@@ -402,8 +402,7 @@ mod tests {
                     let mut layer = super::super::Meta::<NativeMeta>::enter(e).unwrap();
                     states.install(&mut layer.rt).unwrap();
                     let environment = super::env::environment(&mut layer.rt, Name::ANON).unwrap();
-                    let checked = unsafe { task_result(ctor_get(environment.0, 2)) };
-                    assert!(!checked.is_null());
+                    assert!(environment.ref_handle().field(2).task_result_owned().is_some());
                 }).unwrap().recv().unwrap();
             })
             .unwrap()

@@ -1,12 +1,19 @@
 //! Completion of work on another thread is delivered by the owner's event loop.
+#![forbid(unsafe_code)]
 use super::{block, complete, pending_task, running, spawn};
 use crate::interp::{Host, R, Rt, trap};
 use crate::prims::uv::UvHandle;
 use crate::obj::Obj;
-use std::cell::Cell;
+use rustc_hash::FxHashMap;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+
+thread_local! {
+    /// Completion flags owned by pending libuv async handles on this thread, keyed by handle address.
+    static PENDING_WORK: RefCell<FxHashMap<usize, Rc<Cell<bool>>>> = RefCell::new(FxHashMap::default());
+}
 
 enum Outcome<T> {
     Finished(std::thread::Result<T>),
@@ -71,9 +78,9 @@ impl<T> WorkReceiver<T> {
 
 extern "C" fn on_ended(handle: *mut c_void) {
     let handle = UvHandle::of_callback(handle);
-    // SAFETY: `background_work` gave the handle its reference to the flag, taken back once.
-    let delivered = unsafe { Rc::from_raw(handle.data().cast::<Cell<bool>>()) };
-    delivered.set(true);
+    if let Some(delivered) = PENDING_WORK.with(|p| p.borrow_mut().remove(&handle.addr())) {
+        delivered.set(true);
+    }
     handle.close();
 }
 
@@ -86,8 +93,7 @@ pub fn background_work<T: Send + 'static>() -> R<(WorkSender<T>, WorkReceiver<T>
     };
     let outcome = Arc::new(Mutex::new(None));
     let delivered = Rc::new(Cell::new(false));
-    let sent = Rc::into_raw(Rc::clone(&delivered));
-    handle.set_data(sent.cast_mut().cast());
+    PENDING_WORK.with(|p| p.borrow_mut().insert(handle.addr(), Rc::clone(&delivered)));
     Ok((
         WorkSender { outcome: Arc::clone(&outcome), handle: Some(handle.addr()) },
         WorkReceiver { outcome, delivered },
@@ -110,11 +116,11 @@ pub fn background_task<H: Host, T: Send + 'static>(
     rt.background_tasks.push(Completion {
         delivered: Rc::clone(&receive.delivered),
         publish: Box::new(move |rt| {
-            let task = holding.borrow().raw();
+            let task = holding.clone();
             spawn(rt, holding, host, move |rt| {
                 let result = receive.wait(rt)?;
                 let value = value(rt, result)?;
-                complete(rt, task, value.into_raw())
+                complete(rt, task.borrow(), value)
             });
         }),
     });

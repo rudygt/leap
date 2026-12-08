@@ -1,21 +1,24 @@
 //! An interpreter for an import closure: every IR declaration, externs resolved to primitives or to their
 //! `@[export]` implementations, and `[init]` declarations bound to their initializers.
+#![deny(unsafe_code)]
 use crate::images::Images;
 use crate::interp::{Host, Rt, SharedImports};
-use crate::name::name_string;
+use crate::name::to_string as name_to_string;
 mod directory;
 pub(crate) use directory::FunctionIndex;
 use crate::obj::*;
 use crate::region;
+use crate::views as lean;
 use rustc_hash::FxHashMap;
 
 /// The `ParametricAttribute` entries `(declName, value)` of extension `ext` in modules `range` of `im`.
-fn parametric_range(im: &Images, ext: &str, range: std::ops::Range<usize>) -> Result<Vec<(usize, O, O)>, region::Error> {
+fn parametric_range(im: &Images, ext: &str, range: std::ops::Range<usize>) -> Result<Vec<(usize, Ref<'static, lean::Name>, Ref<'static>)>, region::Error> {
     let mut v = Vec::new();
     for (i, es) in im.ir_extension_entries_range(ext, range)? {
-        for k in 0..unsafe { array_size(es) } {
-            let p = unsafe { array_get(es, k) };
-            v.push(unsafe { (i, ctor_get(p, 0), ctor_get(p, 1)) });
+        for k in 0..es.array_size() {
+            let p = es.array_get(k);
+            let decl = p.field(0).downcast::<lean::Name>().map_err(region::Error::Format)?;
+            v.push((i, decl, p.field(1)));
         }
     }
     Ok(v)
@@ -52,9 +55,9 @@ pub fn load<H: Host>(host: H, im: Images, first: &[bool], setup: impl FnOnce(&mu
     for pass in [true, false] {
         for (i, m) in im.modules().iter().enumerate().skip(start_mod) {
             if marked(i) != pass { continue; }
-            if let Some(ds) = Images::entries(m.ir.root, "Lean.IR.declMapExt") {
-                for k in 0..unsafe { array_size(ds) } {
-                    rt.add_decl(unsafe { array_get(ds, k) });
+            if let Some(ds) = Images::ir_decls(m) {
+                for d in ds.iter() {
+                    rt.add_ir_decl(d);
                 }
             }
         }
@@ -69,8 +72,8 @@ pub fn load<H: Host>(host: H, im: Images, first: &[bool], setup: impl FnOnce(&mu
     }
     let mut new_exports: FxHashMap<String, u32> = FxHashMap::default();
     for (_, decl, sym) in parametric_range(&im, "Lean.exportAttr", start_mod..im.modules().len())? {
-        if let Some(id) = rt.find(decl) {
-            let sym = name_string(sym);
+        if let Some(id) = rt.find_name(decl) {
+            let sym = name_to_string(sym.downcast::<lean::Name>().map_err(region::Error::Format)?);
             exports.insert(sym.clone(), id);
             new_exports.insert(sym, id);
         }
@@ -103,13 +106,14 @@ pub fn load<H: Host>(host: H, im: Images, first: &[bool], setup: impl FnOnce(&mu
     }
     // An initializer's declaration, and its initializing function, have IR in the image that declares them: one
     // without is a broken image, on which stock's import fails too.
-    let missing = |what: &str, ext: &str, d: O| region::Error::Format(format!("{ext}: {what} {} has no IR declaration", name_string(d)));
+    let missing = |what: &str, ext: &str, d: Ref<'_, lean::Name>| region::Error::Format(format!("{ext}: {what} {} has no IR declaration", name_to_string(d)));
     let mut new_builtin_order = Vec::new();
     let mut new_builtin_origins = Vec::new();
     for (image, decl, init) in parametric_range(&im, "Lean.builtinInitAttr", start_mod..im.modules().len())? {
-        let d = rt.find(decl).ok_or_else(|| missing("the declaration", "Lean.builtinInitAttr", decl))?;
-        if !is_scalar(init) {
-            let i = rt.find(init).ok_or_else(|| missing("the initializer", "Lean.builtinInitAttr", init))?;
+        let d = rt.find_name(decl).ok_or_else(|| missing("the declaration", "Lean.builtinInitAttr", decl))?;
+        if !init.is_scalar() {
+            let init = init.downcast::<lean::Name>().map_err(region::Error::Format)?;
+            let i = rt.find_name(init).ok_or_else(|| missing("the initializer", "Lean.builtinInitAttr", init))?;
             rt.inits.insert(d, i);
         }
         new_builtin_order.push(d);
@@ -121,9 +125,10 @@ pub fn load<H: Host>(host: H, im: Images, first: &[bool], setup: impl FnOnce(&mu
         rt.init_origins.splice(split..split, new_builtin_origins);
     }
     for (image, decl, init) in parametric_range(&im, "Lean.regularInitAttr", start_mod..im.modules().len())? {
-        let d = rt.find(decl).ok_or_else(|| missing("the declaration", "Lean.regularInitAttr", decl))?;
-        if !is_scalar(init) {
-            let i = rt.find(init).ok_or_else(|| missing("the initializer", "Lean.regularInitAttr", init))?;
+        let d = rt.find_name(decl).ok_or_else(|| missing("the declaration", "Lean.regularInitAttr", decl))?;
+        if !init.is_scalar() {
+            let init = init.downcast::<lean::Name>().map_err(region::Error::Format)?;
+            let i = rt.find_name(init).ok_or_else(|| missing("the initializer", "Lean.regularInitAttr", init))?;
             rt.inits.insert(d, i);
         }
         rt.init_order.push(d);

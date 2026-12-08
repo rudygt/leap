@@ -44,23 +44,28 @@ fn copy_levels(t: &mut Terms, e: Expr, ps: &[Name], ls: &[Level]) -> Result<Expr
         if let Some(&r) = cache.get(&e) {
             return r;
         }
-        let n = match t.nodes[e as usize].clone() {
-            Node::Sort(l) => Node::Sort(copy.level(t, l).0),
-            Node::Const(c, us) => {
-                let mut out = Vec::with_capacity(us.as_slice().len());
-                for &l in us.as_slice() {
-                    out.push(copy.level(t, l).0);
+        let n = match t.view_node(e) {
+            crate::term::NodeView::Sort(l) => Node::Sort(copy.level(t, l).0),
+            crate::term::NodeView::Const(c, empty) => {
+                if empty {
+                    Node::Const(c, crate::expr_ast::UniverseArgs::new(Vec::new()))
+                } else {
+                    let us = t.const_universe_args(e);
+                    let mut out = Vec::with_capacity(us.len());
+                    for &l in &us {
+                        out.push(copy.level(t, l).0);
+                    }
+                    Node::Const(c, crate::expr_ast::UniverseArgs::new(out))
                 }
-                Node::Const(c, crate::expr_ast::UniverseArgs::new(out))
             }
-            Node::App(a, b) => Node::App(go(t, a, copy, cache), go(t, b, copy, cache)),
-            Node::Pi(a, b) => Node::Pi(go(t, a, copy, cache), go(t, b, copy, cache)),
-            Node::Lam(a, b) => Node::Lam(go(t, a, copy, cache), go(t, b, copy, cache)),
-            Node::Let(a, b, c) => Node::Let(go(t, a, copy, cache), go(t, b, copy, cache), go(t, c, copy, cache)),
-            Node::Proj(n, i, a) => Node::Proj(n, i, go(t, a, copy, cache)),
-            n => n,
+            crate::term::NodeView::App(a, b) => Node::App(go(t, a, copy, cache), go(t, b, copy, cache)),
+            crate::term::NodeView::Pi(a, b) => Node::Pi(go(t, a, copy, cache), go(t, b, copy, cache)),
+            crate::term::NodeView::Lam(a, b) => Node::Lam(go(t, a, copy, cache), go(t, b, copy, cache)),
+            crate::term::NodeView::Let(a, b, c) => Node::Let(go(t, a, copy, cache), go(t, b, copy, cache), go(t, c, copy, cache)),
+            crate::term::NodeView::Proj(n, i, a) => Node::Proj(n, i, go(t, a, copy, cache)),
+            _ => return e,
         };
-        let r = if crate::verified_node_eq::same(&t.nodes[e as usize], &n) { e } else { t.node(n) };
+        let r = if t.same_node(e, &n) { e } else { t.node(n) };
         cache.insert(e, r);
         r
     }
@@ -224,20 +229,30 @@ fn has_occ(t: &Terms, env: &Environment, e: Expr, names: &[Name]) -> bool {
         if !seen.insert(e) {
             continue;
         }
-        match t.nodes[e as usize] {
-            Node::Const(n, _) | Node::Proj(n, _, _) if names.contains(&n) => return true,
-            Node::Nat(_) if literal_has_occ(env, &NAT_LITERAL_NAMES, names) => return true,
-            Node::Str(_) if literal_has_occ(env, &STRING_LITERAL_NAMES, names) => return true,
-            Node::App(a, b) | Node::Pi(a, b) | Node::Lam(a, b) => {
+        match t.view_node(e) {
+            crate::term::NodeView::Const(n, _) | crate::term::NodeView::Proj(n, _, _)
+                if names.contains(&n) =>
+            {
+                return true;
+            }
+            crate::term::NodeView::Nat if literal_has_occ(env, &NAT_LITERAL_NAMES, names) => {
+                return true;
+            }
+            crate::term::NodeView::Str if literal_has_occ(env, &STRING_LITERAL_NAMES, names) => {
+                return true;
+            }
+            crate::term::NodeView::App(a, b)
+            | crate::term::NodeView::Pi(a, b)
+            | crate::term::NodeView::Lam(a, b) => {
                 todo.push(a);
                 todo.push(b);
             }
-            Node::Let(a, b, c) => {
+            crate::term::NodeView::Let(a, b, c) => {
                 todo.push(a);
                 todo.push(b);
                 todo.push(c);
             }
-            Node::Proj(_, _, a) => todo.push(a),
+            crate::term::NodeView::Proj(_, _, a) => todo.push(a),
             _ => {}
         }
     }
@@ -248,30 +263,32 @@ pub(crate) fn params_within(t: &Terms, e: Expr, ps: &[Name]) -> bool {
     let mut todo = vec![e];
     let mut seen = FxHashSet::default();
     while let Some(e) = todo.pop() {
-        if !t.meta[e as usize].polymorphic || !seen.insert(e) {
+        if !t.polymorphic_at(e) || !seen.insert(e) {
             continue;
         }
-        match &t.nodes[e as usize] {
-            Node::Sort(l) => {
-                if !t.u.level_allowed(*l, ps) {
+        match t.view_node(e) {
+            crate::term::NodeView::Sort(l) => {
+                if !t.u.level_allowed(l, ps) {
                     return false;
                 }
             }
-            Node::Const(_, us) => {
-                if us.as_slice().iter().any(|&l| !t.u.level_allowed(l, ps)) {
+            crate::term::NodeView::Const(_, empty) => {
+                if !empty && t.with_const_universe_args(e, |us| us.iter().any(|&l| !t.u.level_allowed(l, ps))) {
                     return false;
                 }
             }
-            Node::App(a, b) | Node::Pi(a, b) | Node::Lam(a, b) => {
-                todo.push(*a);
-                todo.push(*b);
+            crate::term::NodeView::App(a, b)
+            | crate::term::NodeView::Pi(a, b)
+            | crate::term::NodeView::Lam(a, b) => {
+                todo.push(a);
+                todo.push(b);
             }
-            Node::Let(a, b, c) => {
-                todo.push(*a);
-                todo.push(*b);
-                todo.push(*c);
+            crate::term::NodeView::Let(a, b, c) => {
+                todo.push(a);
+                todo.push(b);
+                todo.push(c);
             }
-            Node::Proj(_, _, a) => todo.push(*a),
+            crate::term::NodeView::Proj(_, _, a) => todo.push(a),
             _ => {}
         }
     }
@@ -283,22 +300,19 @@ fn same_term(t: &Terms, a: Expr, b: Expr, seen: &mut FxHashSet<(Expr, Expr)>) ->
     if a == b || seen.contains(&(a, b)) {
         return true;
     }
-    let same = match (&t.nodes[a as usize], &t.nodes[b as usize]) {
-        (Node::App(x, y), Node::App(u, v))
-        | (Node::Lam(x, y), Node::Lam(u, v))
-        | (Node::Pi(x, y), Node::Pi(u, v)) => {
-            let (x, y, u, v) = (*x, *y, *u, *v);
+    let same = match (t.view_node(a), t.view_node(b)) {
+        (crate::term::NodeView::App(x, y), crate::term::NodeView::App(u, v))
+        | (crate::term::NodeView::Lam(x, y), crate::term::NodeView::Lam(u, v))
+        | (crate::term::NodeView::Pi(x, y), crate::term::NodeView::Pi(u, v)) => {
             same_term(t, x, u, seen) && same_term(t, y, v, seen)
         }
-        (Node::Let(x, y, z), Node::Let(u, v, w)) => {
-            let (x, y, z, u, v, w) = (*x, *y, *z, *u, *v, *w);
+        (crate::term::NodeView::Let(x, y, z), crate::term::NodeView::Let(u, v, w)) => {
             same_term(t, x, u, seen) && same_term(t, y, v, seen) && same_term(t, z, w, seen)
         }
-        (Node::Proj(n, i, x), Node::Proj(m, j, y)) => {
-            let (x, y) = (*x, *y);
+        (crate::term::NodeView::Proj(n, i, x), crate::term::NodeView::Proj(m, j, y)) => {
             n == m && i == j && same_term(t, x, y, seen)
         }
-        (l, r) => l == r,
+        _ => t.nodes_equal(a, b),
     };
     if same {
         seen.insert((a, b));
@@ -322,44 +336,49 @@ fn uniform(
         return Ok(());
     }
     let (f, args) = t.spine(e);
-    if let Node::Const(n, us) = &t.nodes[f as usize]
-        && names.contains(n)
+    if let crate::term::NodeView::Const(n, empty) = t.view_node(f)
+        && names.contains(&n)
         && args.len() <= np
     {
-        if args.len() != np || us.as_ref() != levels || depth < np as u32 {
-            return Err(format!("invalid occurrence of datatype '{}' being declared: it must be applied to the parameters and universe levels of the mutual declaration", env.names()[*n as usize]).into());
+        let levels_match = if empty {
+            levels.is_empty()
+        } else {
+            t.with_const_universe_args(f, |us| us == levels)
+        };
+        if args.len() != np || !levels_match || depth < np as u32 {
+            return Err(format!("invalid occurrence of datatype '{}' being declared: it must be applied to the parameters and universe levels of the mutual declaration", env.names()[n as usize]).into());
         }
         for (i, &a) in args.iter().enumerate() {
-            if t.nodes[a as usize] != Node::Bound(depth - 1 - i as u32) {
-                return Err(format!("invalid occurrence of datatype '{}' being declared: it must be applied to the parameters and universe levels of the mutual declaration", env.names()[*n as usize]).into());
+            if t.view_node(a) != crate::term::NodeView::Bound(depth - 1 - i as u32) {
+                return Err(format!("invalid occurrence of datatype '{}' being declared: it must be applied to the parameters and universe levels of the mutual declaration", env.names()[n as usize]).into());
             }
         }
         return Ok(());
     }
-    match t.nodes[e as usize] {
-        Node::Nat(_) if literal_has_occ(env, &NAT_LITERAL_NAMES, names) => {
+    match t.view_node(e) {
+        crate::term::NodeView::Nat if literal_has_occ(env, &NAT_LITERAL_NAMES, names) => {
             return Err("inductive occurrence in literal expansion".into());
         }
-        Node::Str(_) if literal_has_occ(env, &STRING_LITERAL_NAMES, names) => {
+        crate::term::NodeView::Str if literal_has_occ(env, &STRING_LITERAL_NAMES, names) => {
             return Err("inductive occurrence in literal expansion".into());
         }
-        Node::Proj(n, _, _) if names.contains(&n) => {
+        crate::term::NodeView::Proj(n, _, _) if names.contains(&n) => {
             return Err("inductive occurrence in projection owner".into());
         }
-        Node::Pi(a, b) | Node::Lam(a, b) => {
+        crate::term::NodeView::Pi(a, b) | crate::term::NodeView::Lam(a, b) => {
             uniform(t, env, a, names, levels, np, depth, seen)?;
             uniform(t, env, b, names, levels, np, depth + 1, seen)?;
         }
-        Node::App(a, b) => {
+        crate::term::NodeView::App(a, b) => {
             uniform(t, env, a, names, levels, np, depth, seen)?;
             uniform(t, env, b, names, levels, np, depth, seen)?;
         }
-        Node::Let(a, b, c) => {
+        crate::term::NodeView::Let(a, b, c) => {
             uniform(t, env, a, names, levels, np, depth, seen)?;
             uniform(t, env, b, names, levels, np, depth, seen)?;
             uniform(t, env, c, names, levels, np, depth + 1, seen)?;
         }
-        Node::Proj(_, _, a) => uniform(t, env, a, names, levels, np, depth, seen)?,
+        crate::term::NodeView::Proj(_, _, a) => uniform(t, env, a, names, levels, np, depth, seen)?,
         _ => {}
     }
     Ok(())
@@ -372,11 +391,16 @@ fn ind_app(
     levels: &[Level],
 ) -> Option<(usize, Vec<Expr>)> {
     let (f, args) = ck.en.t.spine(e);
-    let Node::Const(n, us) = &ck.en.t.nodes[f as usize] else {
+    let crate::term::NodeView::Const(n, empty) = ck.en.t.view_node(f) else {
         return None;
     };
-    let i = inds.iter().position(|i| i.d.name == *n)?;
-    if us.as_ref() != levels
+    let i = inds.iter().position(|i| i.d.name == n)?;
+    let levels_match = if empty {
+        levels.is_empty()
+    } else {
+        ck.en.t.with_const_universe_args(f, |us| us == levels)
+    };
+    if !levels_match
         || args.len() != params.len() + inds[i].indices
         || args[..params.len()] != *params
     {
@@ -420,7 +444,7 @@ fn positive(
             e = contractum;
             continue;
         }
-        if let Node::Pi(a, b) = ck.en.t.nodes[e as usize] {
+        if let crate::term::NodeView::Pi(a, b) = ck.en.t.view_node(e) {
             if has_occ(&ck.en.t, ck.en.env, a, &names) {
                 return Err(format!("arg #{} of '{}' has a non positive occurrence of the datatypes being declared",
                     argument.1 + 1, ck.en.env.names()[argument.0 as usize]).into());
@@ -456,21 +480,25 @@ fn positive(
 fn expose_head(ck: &mut Checker<'_>, e: Expr) -> Option<Expr> {
     let t = &mut ck.en.t;
     let (f, args) = t.spine(e);
-    let (head, rest) = match t.nodes[f as usize].clone() {
-        Node::Lam(_, body) => {
+    let (head, rest) = match t.view_node(f) {
+        crate::term::NodeView::Lam(_, body) => {
             let (&arg, rest) = args.split_first()?;
             (t.subst(body, arg), rest)
         }
-        Node::Let(_, value, body) => (t.subst(body, value), &args[..]),
-        Node::Const(n, us) => {
+        crate::term::NodeView::Let(_, value, body) => (t.subst(body, value), &args[..]),
+        crate::term::NodeView::Const(n, empty) => {
             let d = ck.en.env.decls().get(&n)?;
             let Kind::Definition { value, .. } = d.kind else {
                 return None;
             };
+            let us = if empty {
+                smallvec::SmallVec::new()
+            } else {
+                t.const_universe_args(f)
+            };
             if d.unsafe_ || d.partial || d.params.len() != us.len() {
                 return None;
             }
-            let us = us.to_vec();
             (t.instantiate_levels(value, &d.params, &us), &args[..])
         }
         _ => return None,
@@ -482,9 +510,9 @@ fn expose_head(ck: &mut Checker<'_>, e: Expr) -> Option<Expr> {
 fn computed_head(ck: &Checker<'_>, e: Expr) -> bool {
     let t = &ck.en.t;
     let (f, _) = t.spine(e);
-    match &t.nodes[f as usize] {
-        Node::Proj(..) => true,
-        Node::Const(n, _) => ck.en.env.decls().get(n).is_some_and(|d| match &d.kind {
+    match t.view_node(f) {
+        crate::term::NodeView::Proj(..) => true,
+        crate::term::NodeView::Const(n, _) => ck.en.env.decls().get(&n).is_some_and(|d| match &d.kind {
             Kind::Recursor { .. } => true,
             Kind::Quot(k) => matches!(k.as_str(), "lift" | "ind"),
             _ => false,
@@ -503,7 +531,7 @@ fn recursive_argument(
     let mut xs = Vec::new();
     loop {
         e = ck.whnf(e)?;
-        let Node::Pi(a, b) = ck.en.t.nodes[e as usize] else {
+        let crate::term::NodeView::Pi(a, b) = ck.en.t.view_node(e) else {
             return Ok(ind_app(ck, e, inds, params, levels).map(|_| (e, xs)));
         };
         let a = unannotated(ck, a);
@@ -531,23 +559,23 @@ impl Gadgets {
             if d.unsafe_ || d.partial || d.params.len() != 1 {
                 return None;
             }
-            let Node::Lam(sort, mut body) = t.nodes[value as usize] else {
+            let crate::term::NodeView::Lam(sort, mut body) = t.view_node(value) else {
                 return None;
             };
-            let Node::Sort(l) = t.nodes[sort as usize] else {
+            let crate::term::NodeView::Sort(l) = t.view_node(sort) else {
                 return None;
             };
             if !matches!(t.u.levels[l as usize], Univ::Param(p) if p == d.params[0]) {
                 return None;
             }
             if binary {
-                let Node::Lam(_, b) = t.nodes[body as usize] else {
+                let crate::term::NodeView::Lam(_, b) = t.view_node(body) else {
                     return None;
                 };
                 body = b;
             }
             let first = u32::from(binary);
-            matches!(t.nodes[body as usize], Node::Bound(i) if i == first).then_some(n)
+            matches!(t.view_node(body), crate::term::NodeView::Bound(i) if i == first).then_some(n)
         };
         Self {
             unary: [canonical("outParam", false), canonical("semiOutParam", false)],
@@ -572,11 +600,11 @@ fn unannotated(ck: &mut Checker<'_>, ty: Expr) -> Expr {
     };
     let t = &ck.en.t;
     let mut e = ty;
-    while let Node::App(f, a) = t.nodes[e as usize] {
-        e = match t.nodes[f as usize] {
-            Node::Const(n, _) if gadgets.unary.contains(&Some(n)) => a,
-            Node::App(g, b) => match t.nodes[g as usize] {
-                Node::Const(n, _) if gadgets.binary.contains(&Some(n)) => b,
+    while let crate::term::NodeView::App(f, a) = t.view_node(e) {
+        e = match t.view_node(f) {
+            crate::term::NodeView::Const(n, _) if gadgets.unary.contains(&Some(n)) => a,
+            crate::term::NodeView::App(g, b) => match t.view_node(g) {
+                crate::term::NodeView::Const(n, _) if gadgets.binary.contains(&Some(n)) => b,
                 _ => break,
             },
             _ => break,
@@ -588,8 +616,8 @@ fn unannotated(ck: &mut Checker<'_>, ty: Expr) -> Expr {
 fn independent(t: &Terms, e: Expr, fields: &[Expr]) -> Result<()> {
     let indices = fields
         .iter()
-        .map(|&x| match t.nodes[x as usize] {
-            Node::Free(i) => i,
+        .map(|&x| match t.view_node(x) {
+            crate::term::NodeView::Free(i) => i,
             _ => unreachable!(),
         })
         .collect::<Vec<_>>();
@@ -600,23 +628,25 @@ fn independent(t: &Terms, e: Expr, fields: &[Expr]) -> Result<()> {
     let mut seen = FxHashSet::default();
     while let Some(e) = todo.pop() {
         // `free` is one more than the greatest local `e` mentions.
-        if t.meta[e as usize].free <= first || !seen.insert(e) {
+        if t.free_at(e) <= first || !seen.insert(e) {
             continue;
         }
-        match t.nodes[e as usize] {
-            Node::Free(i) if indices.contains(&i) => {
+        match t.view_node(e) {
+            crate::term::NodeView::Free(i) if indices.contains(&i) => {
                 return Err("constructor field depends on an earlier recursive field".into());
             }
-            Node::App(a, b) | Node::Pi(a, b) | Node::Lam(a, b) => {
+            crate::term::NodeView::App(a, b)
+            | crate::term::NodeView::Pi(a, b)
+            | crate::term::NodeView::Lam(a, b) => {
                 todo.push(a);
                 todo.push(b);
             }
-            Node::Let(a, b, c) => {
+            crate::term::NodeView::Let(a, b, c) => {
                 todo.push(a);
                 todo.push(b);
                 todo.push(c);
             }
-            Node::Proj(_, _, a) => todo.push(a),
+            crate::term::NodeView::Proj(_, _, a) => todo.push(a),
             _ => {}
         }
     }
@@ -1057,20 +1087,24 @@ fn reject_nested_names(input: &Input, name: Name, e: Expr) -> Result<()> {
         if !seen.insert(e) {
             continue;
         }
-        match input.t.nodes[e as usize] {
-            Node::Const(n, _) | Node::Proj(n, _, _) if input.env.has_root(n, "_nested") => {
+        match input.t.view_node(e) {
+            crate::term::NodeView::Const(n, _) | crate::term::NodeView::Proj(n, _, _)
+                if input.env.has_root(n, "_nested") =>
+            {
                 return Err(format!("invalid declaration '{}', it uses the reserved prefix '_nested'", input.env.names()[name as usize]).into());
             }
-            Node::App(a, b) | Node::Pi(a, b) | Node::Lam(a, b) => {
+            crate::term::NodeView::App(a, b)
+            | crate::term::NodeView::Pi(a, b)
+            | crate::term::NodeView::Lam(a, b) => {
                 todo.push(a);
                 todo.push(b);
             }
-            Node::Let(a, b, c) => {
+            crate::term::NodeView::Let(a, b, c) => {
                 todo.push(a);
                 todo.push(b);
                 todo.push(c);
             }
-            Node::Proj(_, _, a) => todo.push(a),
+            crate::term::NodeView::Proj(_, _, a) => todo.push(a),
             _ => {}
         }
     }
@@ -1084,7 +1118,7 @@ fn constructor_field_origins(t: &Terms, c: &Ctor, error: &mut Error) {
     let mut origins = FxHashMap::default();
     let mut ty = c.d.ty;
     let mut position = 0u32;
-    while let Node::Pi(_, body) = t.nodes[ty as usize] {
+    while let crate::term::NodeView::Pi(_, body) = t.view_node(ty) {
         if position as usize >= c.params {
             origins.insert(ty, (c.d.name, position));
         }
@@ -1371,7 +1405,7 @@ fn has_recursive_ctor(t: &Terms, env: &Environment, ctors: &[Ctor], names: &[Nam
     false
 }
 fn has_recursive_binder(t: &Terms, env: &Environment, mut ty: Expr, names: &[Name]) -> bool {
-    while let Node::Pi(a, b) = t.nodes[ty as usize] {
+    while let crate::term::NodeView::Pi(a, b) = t.view_node(ty) {
         if has_occ(t, env, a, names) {
             return true;
         }
@@ -1522,7 +1556,7 @@ fn check_ctor(
                 positive(ck, a, inds, params, levels, &recursive_fields, Vec::new(), (c.d.name, count))?
             }
         };
-        if matches!(ck.en.t.nodes[a as usize], Node::Pi(..)) && has_occ(&ck.en.t, ck.en.env, a, names) {
+        if matches!(ck.en.t.view_node(a), crate::term::NodeView::Pi(..)) && has_occ(&ck.en.t, ck.en.env, a, names) {
             reflexive = true;
         }
         let a = unannotated(ck, a);
@@ -1600,7 +1634,7 @@ fn type_former_telescope(
     let mut ty = ck.whnf(ty)?;
     let mut count = 0;
     let mut index_level = None;
-    while let Node::Pi(a, b) = ck.en.t.nodes[ty as usize] {
+    while let crate::term::NodeView::Pi(a, b) = ck.en.t.view_node(ty) {
         let x = if count < np {
             if first {
                 let a = unannotated(ck, a);
@@ -1666,7 +1700,7 @@ fn index_locals(ck: &mut Checker<'_>, mut ty: Expr) -> Result<Vec<Expr>> {
     let mut indices = Vec::new();
     loop {
         ty = ck.whnf(ty)?;
-        let Node::Pi(a, b) = ck.en.t.nodes[ty as usize] else {
+        let crate::term::NodeView::Pi(a, b) = ck.en.t.view_node(ty) else {
             return Ok(indices);
         };
         let a = unannotated(ck, a);
@@ -1972,8 +2006,13 @@ fn recursor_rules_preserve_types(ck: &mut Checker<'_>, d: &Decl) -> Result<()> {
     prefix.truncate(params + motives + minors);
     let (_, major_ty, _) = ck.pi(rest)?;
     let (major_fn, major_args) = ck.en.t.spine(major_ty);
-    let Node::Const(major_name, cls) = ck.en.t.nodes[major_fn as usize].clone() else {
+    let crate::term::NodeView::Const(major_name, empty) = ck.en.t.view_node(major_fn) else {
         return Err("recursor major is not inductive".into());
+    };
+    let cls = if empty {
+        smallvec::SmallVec::new()
+    } else {
+        ck.en.t.const_universe_args(major_fn)
     };
     let app = RecursorApp {
         name: d.name,
@@ -2058,7 +2097,7 @@ fn whnf_fields(ck: &mut Checker<'_>, mut cty: Expr) -> Result<(Vec<Expr>, Expr)>
         })?;
         fields.extend(fs);
         cty = ck.whnf(rest)?;
-        if !matches!(ck.en.t.nodes[cty as usize], Node::Pi(..)) {
+        if !matches!(ck.en.t.view_node(cty), crate::term::NodeView::Pi(..)) {
             return Ok((fields, cty));
         }
     }
@@ -2208,8 +2247,8 @@ fn verify_rec(input: &mut Input, actual: &Rec, generated: &[Decl], names: &[Name
 fn pi_arity(t: &Terms, mut e: Expr) -> usize {
     let mut arity = 0;
     loop {
-        e = match t.nodes[e as usize] {
-            Node::Pi(_, b) => b,
+        e = match t.view_node(e) {
+            crate::term::NodeView::Pi(_, b) => b,
             _ => return arity,
         };
         arity += 1;
@@ -2219,7 +2258,7 @@ fn pi_arity(t: &Terms, mut e: Expr) -> usize {
 fn param_locals(ck: &mut Checker<'_>, mut ty: Expr, np: usize) -> Result<Vec<Expr>> {
     let mut params = Vec::new();
     for _ in 0..np {
-        let Node::Pi(a, b) = ck.en.t.nodes[ty as usize] else {
+        let crate::term::NodeView::Pi(a, b) = ck.en.t.view_node(ty) else {
             return Err("invalid inductive datatype declaration, incorrect number of parameters".into());
         };
         let a = unannotated(ck, a);
@@ -2238,45 +2277,42 @@ fn signature_binder_origins(t: &Terms, original: Option<Expr>, translated: Expr,
     let mut seen = FxHashSet::default();
     while let Some((original, translated)) = todo.pop() {
         if !seen.insert((original, translated)) { continue; }
-        let node = t.nodes[translated as usize].clone();
-        let source = match original {
-            Some(e) => Some(t.nodes[e as usize].clone()),
-            None => None,
-        };
+        let node = t.view_node(translated);
+        let source = original.map(|e| t.view_node(e));
         match (node, source) {
-            (Node::Pi(a, b), Some(Node::Pi(x, y)))
-            | (Node::Lam(a, b), Some(Node::Lam(x, y))) => {
+            (crate::term::NodeView::Pi(a, b), Some(crate::term::NodeView::Pi(x, y)))
+            | (crate::term::NodeView::Lam(a, b), Some(crate::term::NodeView::Lam(x, y))) => {
                 origins.insert(translated, original);
                 todo.push((Some(x), a));
                 todo.push((Some(y), b));
             }
-            (Node::Let(a, v, b), Some(Node::Let(x, w, y))) => {
+            (crate::term::NodeView::Let(a, v, b), Some(crate::term::NodeView::Let(x, w, y))) => {
                 origins.insert(translated, original);
                 todo.push((Some(x), a));
                 todo.push((Some(w), v));
                 todo.push((Some(y), b));
             }
-            (Node::App(a, b), Some(Node::App(x, y))) => {
+            (crate::term::NodeView::App(a, b), Some(crate::term::NodeView::App(x, y))) => {
                 todo.push((Some(x), a));
                 todo.push((Some(y), b));
             }
-            (Node::Proj(_, _, a), Some(Node::Proj(_, _, x))) => todo.push((Some(x), a)),
-            (Node::Pi(a, b) | Node::Lam(a, b), _) => {
+            (crate::term::NodeView::Proj(_, _, a), Some(crate::term::NodeView::Proj(_, _, x))) => todo.push((Some(x), a)),
+            (crate::term::NodeView::Pi(a, b) | crate::term::NodeView::Lam(a, b), _) => {
                 if !origins.contains_key(&translated) { origins.insert(translated, None); }
                 todo.push((None, a));
                 todo.push((None, b));
             }
-            (Node::Let(a, v, b), _) => {
+            (crate::term::NodeView::Let(a, v, b), _) => {
                 if !origins.contains_key(&translated) { origins.insert(translated, None); }
                 todo.push((None, a));
                 todo.push((None, v));
                 todo.push((None, b));
             }
-            (Node::App(a, b), _) => {
+            (crate::term::NodeView::App(a, b), _) => {
                 todo.push((None, a));
                 todo.push((None, b));
             }
-            (Node::Proj(_, _, a), _) => todo.push((None, a)),
+            (crate::term::NodeView::Proj(_, _, a), _) => todo.push((None, a)),
             _ => {}
         }
     }
@@ -2409,7 +2445,7 @@ impl Nested {
     fn has_own_prefix(t: &Terms, members: &[Name], params: &[Expr]) -> bool {
         for &param in params {
             let (head, prefix) = t.spine(param);
-            if let Node::Const(name, _) = t.nodes[head as usize]
+            if let crate::term::NodeView::Const(name, _) = t.view_node(head)
                 && members.contains(&name)
                 && prefix.len() < params.len()
             {
@@ -2438,7 +2474,7 @@ impl Nested {
         while g < self.groups.len() {
             let occ = self.mapping[self.groups[g]].1;
             let (head, _) = input.t.spine(occ);
-            if let Node::Const(c, _) = input.t.nodes[head as usize]
+            if let crate::term::NodeView::Const(c, _) = input.t.view_node(head)
                 && let Some(d) = input.env.decls().get(&c)
                 && matches!(d.kind, Kind::Inductive { nested, .. } if nested > 0)
             {
@@ -2474,10 +2510,14 @@ impl Nested {
             let occ = self.mapping[self.groups[g]].1;
             let (head, p_args_buf) = input.t.spine(occ);
             let p_args: Vec<Expr> = p_args_buf.as_slice().to_vec();
-            let Node::Const(container, us_buf) = input.t.nodes[head as usize].clone() else {
+            let crate::term::NodeView::Const(container, empty) = input.t.view_node(head) else {
                 return Err("nested occurrence is not headed by its container".into());
             };
-            let us: Vec<Level> = us_buf.as_slice().to_vec();
+            let us: Vec<Level> = if empty {
+                Vec::new()
+            } else {
+                input.t.const_universe_args(head).to_vec()
+            };
             let cd = input.env.get(container)?.clone();
             let Kind::Inductive { params: k_np, all: k_all, nested: k_nested, .. } = cd.kind else {
                 return Err("nested mutual group is not inductive".into());
@@ -2613,14 +2653,14 @@ impl Nested {
                     let b_ctor = &block_ctors[cidx];
                     let mut cur_t = tmpl_tys[cidx];
                     for _ in 0..*np_tmpl {
-                        let Node::Pi(_, b) = input.t.nodes[cur_t as usize] else {
+                        let crate::term::NodeView::Pi(_, b) = input.t.view_node(cur_t) else {
                             return Err("zero-capable nested inductive template constructor arity mismatch".into());
                         };
                         cur_t = b;
                     }
                     let mut t_domains = Vec::with_capacity(b_ctor.fields);
                     for _ in 0..b_ctor.fields {
-                        let Node::Pi(dom, b) = input.t.nodes[cur_t as usize] else {
+                        let crate::term::NodeView::Pi(dom, b) = input.t.view_node(cur_t) else {
                             return Err("zero-capable nested inductive template field count mismatch".into());
                         };
                         t_domains.push(dom);
@@ -2628,14 +2668,14 @@ impl Nested {
                     }
                     let mut cur_b = b_ctor.d.ty;
                     for _ in 0..self.np {
-                        let Node::Pi(_, b) = input.t.nodes[cur_b as usize] else {
+                        let crate::term::NodeView::Pi(_, b) = input.t.view_node(cur_b) else {
                             return Err("zero-capable nested inductive constructor arity mismatch".into());
                         };
                         cur_b = b;
                     }
                     let mut b_domains = Vec::with_capacity(b_ctor.fields);
                     for _ in 0..b_ctor.fields {
-                        let Node::Pi(dom, b) = input.t.nodes[cur_b as usize] else {
+                        let crate::term::NodeView::Pi(dom, b) = input.t.view_node(cur_b) else {
                             return Err("zero-capable nested inductive constructor field count mismatch".into());
                         };
                         b_domains.push(dom);
@@ -2645,24 +2685,24 @@ impl Nested {
                         let ti = t_domains[fidx];
                         let bi = b_domains[fidx];
                         let mut t_tail = ti;
-                        while let Node::Pi(_, b) = input.t.nodes[t_tail as usize] {
+                        while let crate::term::NodeView::Pi(_, b) = input.t.view_node(t_tail) {
                             t_tail = b;
                         }
                         let (th, _) = input.t.spine(t_tail);
-                        let expected_aux = match input.t.nodes[th as usize] {
-                            Node::Const(tau, _) => target_map.get(&tau).copied(),
+                        let expected_aux = match input.t.view_node(th) {
+                            crate::term::NodeView::Const(tau, _) => target_map.get(&tau).copied(),
                             _ => None,
                         };
                         let mut pi_doms = Vec::new();
                         let mut b_tail = bi;
-                        while let Node::Pi(dom, b) = input.t.nodes[b_tail as usize] {
+                        while let crate::term::NodeView::Pi(dom, b) = input.t.view_node(b_tail) {
                             pi_doms.push(dom);
                             b_tail = b;
                         }
                         let (bh, b_args) = input.t.spine(b_tail);
                         let matched = matches!(
-                            (expected_aux, &input.t.nodes[bh as usize]),
-                            (Some(exp), Node::Const(h, _)) if *h == exp
+                            (expected_aux, input.t.view_node(bh)),
+                            (Some(exp), crate::term::NodeView::Const(h, _)) if h == exp
                         );
                         let mut todo = if matched {
                             let mut v = pi_doms;
@@ -2676,8 +2716,8 @@ impl Nested {
                             if !seen.insert(e) {
                                 continue;
                             }
-                            match input.t.nodes[e as usize] {
-                                Node::Const(n, _) => {
+                            match input.t.view_node(e) {
+                                crate::term::NodeView::Const(n, _) => {
                                     if let Some(&g_prime) = group_of.get(&n) {
                                         if g_prime == g {
                                             return Err("zero-capable nested inductive group depends on itself".into());
@@ -2685,16 +2725,18 @@ impl Nested {
                                         edges.insert((g_prime, g));
                                     }
                                 }
-                                Node::App(a, b) | Node::Pi(a, b) | Node::Lam(a, b) => {
+                                crate::term::NodeView::App(a, b)
+                                | crate::term::NodeView::Pi(a, b)
+                                | crate::term::NodeView::Lam(a, b) => {
                                     todo.push(a);
                                     todo.push(b);
                                 }
-                                Node::Let(a, b, c) => {
+                                crate::term::NodeView::Let(a, b, c) => {
                                     todo.push(a);
                                     todo.push(b);
                                     todo.push(c);
                                 }
-                                Node::Proj(_, _, a) => todo.push(a),
+                                crate::term::NodeView::Proj(_, _, a) => todo.push(a),
                                 _ => {}
                             }
                         }
@@ -2749,7 +2791,7 @@ impl Nested {
                 k += 1;
             }
             let (head, params) = input.t.spine(self.mapping[self.groups[g]].1);
-            let Node::Const(container, _) = input.t.nodes[head as usize] else {
+            let crate::term::NodeView::Const(container, _) = input.t.view_node(head) else {
                 return Err("nested occurrence is not headed by its container".into());
             };
             let Kind::Inductive { nested, all, .. } = &input.env.get(container)?.kind else {
@@ -2776,8 +2818,8 @@ impl Nested {
                 if !seen.insert(e) {
                     continue;
                 }
-                match input.t.nodes[e as usize] {
-                    Node::Const(n, _) => {
+                match input.t.view_node(e) {
+                    crate::term::NodeView::Const(n, _) => {
                         if let Some(&to) = group_of.get(&n)
                             && to != from
                             && ordinary[to]
@@ -2786,16 +2828,18 @@ impl Nested {
                             users[to].push(from);
                         }
                     }
-                    Node::App(a, b) | Node::Pi(a, b) | Node::Lam(a, b) => {
+                    crate::term::NodeView::App(a, b)
+                    | crate::term::NodeView::Pi(a, b)
+                    | crate::term::NodeView::Lam(a, b) => {
                         todo.push(a);
                         todo.push(b);
                     }
-                    Node::Let(a, b, c) => {
+                    crate::term::NodeView::Let(a, b, c) => {
                         todo.push(a);
                         todo.push(b);
                         todo.push(c);
                     }
-                    Node::Proj(_, _, a) => todo.push(a),
+                    crate::term::NodeView::Proj(_, _, a) => todo.push(a),
                     _ => {}
                 }
             }
@@ -2948,7 +2992,7 @@ impl Nested {
     }
     fn instantiate_params(&self, input: &mut Input, mut e: Expr, params: &[Expr]) -> Result<Expr> {
         for &p in params {
-            let Node::Pi(_, b) = input.t.nodes[e as usize] else {
+            let crate::term::NodeView::Pi(_, b) = input.t.view_node(e) else {
                 return Err("invalid nested inductive datatype, ill-formed declaration".into());
             };
             e = input.t.subst(b, p);
@@ -3029,7 +3073,7 @@ impl Nested {
     }
     fn replace_uncached(&mut self, input: &mut Input, e: Expr) -> Result<Expr> {
         let (f, args) = input.t.spine(e);
-        if let Node::Const(n, us) = input.t.nodes[f as usize].clone()
+        if let crate::term::NodeView::Const(n, empty) = input.t.view_node(f)
             && !self.skip_containers.contains(&n)
             && let Some(d) = input.env.decls().get(&n).cloned()
             && let Kind::Inductive { params, all, .. } = &d.kind
@@ -3037,9 +3081,14 @@ impl Nested {
             let np = *params;
             let names: Vec<Name> = self.inds.iter().map(|i| i.d.name).collect();
             if args.len() >= np && has_occ_any(&input.t, &input.env, &args[..np], &names) {
-                if args[..np].iter().any(|&a| input.t.meta[a as usize].short_bound() > 0) {
+                if args[..np].iter().any(|&a| input.t.short_bound_at(a) > 0) {
                     return Err(format!("invalid nested inductive datatype '{}', nested inductive datatypes parameters cannot contain local variables.", input.env.names()[n as usize]).into());
                 }
+                let us = if empty {
+                    smallvec::SmallVec::new()
+                } else {
+                    input.t.const_universe_args(f)
+                };
                 let nested = input.t.apps(f, &args[..np]);
                 if let Some(&(aux, _)) = self
                     .mapping
@@ -3066,17 +3115,17 @@ impl Nested {
                 return result.ok_or_else(|| "nested mutual group missing its member".into());
             }
         }
-        let node = match input.t.nodes[e as usize].clone() {
-            Node::App(a, b) => Node::App(self.replace(input, a)?, self.replace(input, b)?),
-            Node::Pi(a, b) => Node::Pi(self.replace(input, a)?, self.replace(input, b)?),
-            Node::Lam(a, b) => Node::Lam(self.replace(input, a)?, self.replace(input, b)?),
-            Node::Let(a, b, c) => Node::Let(
+        let node = match input.t.view_node(e) {
+            crate::term::NodeView::App(a, b) => Node::App(self.replace(input, a)?, self.replace(input, b)?),
+            crate::term::NodeView::Pi(a, b) => Node::Pi(self.replace(input, a)?, self.replace(input, b)?),
+            crate::term::NodeView::Lam(a, b) => Node::Lam(self.replace(input, a)?, self.replace(input, b)?),
+            crate::term::NodeView::Let(a, b, c) => Node::Let(
                 self.replace(input, a)?,
                 self.replace(input, b)?,
                 self.replace(input, c)?,
             ),
-            Node::Proj(n, i, a) => Node::Proj(n, i, self.replace(input, a)?),
-            n => n,
+            crate::term::NodeView::Proj(n, i, a) => Node::Proj(n, i, self.replace(input, a)?),
+            _ => input.t.unpack(e),
         };
         Ok(input.t.node(node))
     }
@@ -3144,11 +3193,16 @@ impl Nested {
     fn check_container_levels(&self, input: &mut Input, result: Level, index_levels: &[Level]) -> Result<()> {
         for (aux, occurrence) in &self.mapping {
             let mut head = *occurrence;
-            while let Node::App(f, _) = &input.t.nodes[head as usize] {
-                head = *f;
+            while let crate::term::NodeView::App(f, _) = input.t.view_node(head) {
+                head = f;
             }
-            let Node::Const(container, us) = input.t.nodes[head as usize].clone() else {
+            let crate::term::NodeView::Const(container, empty) = input.t.view_node(head) else {
                 return Err("nested occurrence is not headed by its container".into());
+            };
+            let us = if empty {
+                smallvec::SmallVec::new()
+            } else {
+                input.t.const_universe_args(head)
             };
             let (level, index, params) = {
                 let d = input.env.get(container)?;
@@ -3235,8 +3289,13 @@ impl Nested {
     }
     fn restore(&self, input: &mut Input, e: Expr, recmap: &[(Name, Name)]) -> Result<Expr> {
         let (f, args) = input.t.spine(e);
-        if let Node::Const(n, us) = input.t.nodes[f as usize].clone() {
+        if let crate::term::NodeView::Const(n, empty) = input.t.view_node(f) {
             if let Some(&(_, new)) = recmap.iter().find(|(old, _)| *old == n) {
+                let us = if empty {
+                    smallvec::SmallVec::new()
+                } else {
+                    input.t.const_universe_args(f)
+                };
                 let nf = input.t.constant(new, &us);
                 let args = self.restore_all(input, &args, recmap)?;
                 return Ok(input.t.apps(nf, &args));
@@ -3254,8 +3313,13 @@ impl Nested {
                     .ok_or("missing nested mapping")?
                     .1;
                 let (f, args) = input.t.spine(base);
-                let Node::Const(_, us) = input.t.nodes[f as usize].clone() else {
+                let crate::term::NodeView::Const(_, base_empty) = input.t.view_node(f) else {
                     unreachable!()
+                };
+                let us = if base_empty {
+                    smallvec::SmallVec::new()
+                } else {
+                    input.t.const_universe_args(f)
                 };
                 let cf = input.t.constant(old, &us);
                 (aux, input.t.apps(cf, &args))
@@ -3271,7 +3335,7 @@ impl Nested {
                 let template = self.bind(input, nf, true);
                 let mut nf = template;
                 for &a in &args[..self.np] {
-                    let Node::Lam(_, body) = input.t.nodes[nf as usize] else {
+                    let crate::term::NodeView::Lam(_, body) = input.t.view_node(nf) else {
                         return Err("invalid nested restoration template".into());
                     };
                     let a = self.restore(input, a, recmap)?;
@@ -3281,26 +3345,26 @@ impl Nested {
                 return Ok(input.t.apps(nf, &extra));
             }
         }
-        let node = match input.t.nodes[e as usize].clone() {
-            Node::App(a, b) => Node::App(
+        let node = match input.t.view_node(e) {
+            crate::term::NodeView::App(a, b) => Node::App(
                 self.restore(input, a, recmap)?,
                 self.restore(input, b, recmap)?,
             ),
-            Node::Pi(a, b) => Node::Pi(
+            crate::term::NodeView::Pi(a, b) => Node::Pi(
                 self.restore(input, a, recmap)?,
                 self.restore(input, b, recmap)?,
             ),
-            Node::Lam(a, b) => Node::Lam(
+            crate::term::NodeView::Lam(a, b) => Node::Lam(
                 self.restore(input, a, recmap)?,
                 self.restore(input, b, recmap)?,
             ),
-            Node::Let(a, b, c) => Node::Let(
+            crate::term::NodeView::Let(a, b, c) => Node::Let(
                 self.restore(input, a, recmap)?,
                 self.restore(input, b, recmap)?,
                 self.restore(input, c, recmap)?,
             ),
-            Node::Proj(n, i, a) => Node::Proj(n, i, self.restore(input, a, recmap)?),
-            n => n,
+            crate::term::NodeView::Proj(n, i, a) => Node::Proj(n, i, self.restore(input, a, recmap)?),
+            _ => input.t.unpack(e),
         };
         Ok(input.t.node(node))
     }
@@ -3349,7 +3413,7 @@ impl Nested {
                 .find(|(aux, _)| *aux == induct)
                 .map_or(induct, |(_, e)| {
                     let (f, _) = input.t.head_arity(*e);
-                    if let Node::Const(n, _) = input.t.nodes[f as usize] {
+                    if let crate::term::NodeView::Const(n, _) = input.t.view_node(f) {
                         n
                     } else {
                         unreachable!()
@@ -3379,10 +3443,10 @@ impl Nested {
         mut e: Expr,
         recmap: &[(Name, Name)],
     ) -> Result<Expr> {
-        let lambda = matches!(input.t.nodes[e as usize], Node::Lam(..));
+        let lambda = matches!(input.t.view_node(e), crate::term::NodeView::Lam(..));
         for &p in &self.params {
-            let body = match input.t.nodes[e as usize] {
-                Node::Pi(_, b) | Node::Lam(_, b) => b,
+            let body = match input.t.view_node(e) {
+                crate::term::NodeView::Pi(_, b) | crate::term::NodeView::Lam(_, b) => b,
                 _ => return Err("failed to restore nested inductive types, fewer binders than parameters".into()),
             };
             e = input.t.subst(body, p);
@@ -3832,7 +3896,7 @@ mod tests {
             let mut block = negative_block(&mut input, true);
             let datatype = &mut block.types[0];
             let ctor = &mut datatype.constructors[0];
-            let Node::Pi(field, family) = input.t.nodes[ctor.signature.ty as usize] else {
+            let crate::term::NodeView::Pi(field, family) = input.t.view_node(ctor.signature.ty) else {
                 unreachable!()
             };
             let ty = datatype.signature.ty;
@@ -4010,7 +4074,7 @@ mod tests {
         let mut domains = Vec::new();
         let mut body = rule.rhs;
         for _ in 0..4 {
-            let Node::Lam(a, b) = input.t.nodes[body as usize] else {
+            let crate::term::NodeView::Lam(a, b) = input.t.view_node(body) else {
                 panic!("rule binder expected");
             };
             domains.push(a);
@@ -4285,10 +4349,10 @@ mod tests {
             };
             self.input.declare(Declaration::Inductive(block)).and_then(|()| self.input.flush())?;
             let rec = self.input.env.str_name(n, "rec");
-            let Node::Pi(_, minors) = self.input.t.nodes[self.input.env.get(rec).unwrap().ty as usize] else { unreachable!() };
-            let Node::Pi(mut minor, _) = self.input.t.nodes[minors as usize] else { unreachable!() };
+            let crate::term::NodeView::Pi(_, minors) = self.input.t.view_node(self.input.env.get(rec).unwrap().ty) else { unreachable!() };
+            let crate::term::NodeView::Pi(mut minor, _) = self.input.t.view_node(minors) else { unreachable!() };
             let mut binders = 0;
-            while let Node::Pi(_, b) = self.input.t.nodes[minor as usize] {
+            while let crate::term::NodeView::Pi(_, b) = self.input.t.view_node(minor) {
                 binders += 1;
                 minor = b;
             }
@@ -4887,7 +4951,7 @@ mod group_order_tests {
                 .iter()
                 .map(|&k| {
                     let (head, _) = input.t.head_arity(nested.mapping[k].1);
-                    let Node::Const(n, _) = input.t.nodes[head as usize] else { unreachable!() };
+                    let crate::term::NodeView::Const(n, _) = input.t.view_node(head) else { unreachable!() };
                     input.env.names()[n as usize].to_string()
                 })
                 .collect();

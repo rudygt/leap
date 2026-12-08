@@ -1,7 +1,13 @@
-//! The generated native code's data layout and calling convention.
+//! The generated native code's data layout and calling convention, and the runtime's side of it: the native tier's
+//! unsafe code. A library is leap's own output (`lean-native`), trusted as the interpreter trusts the IR it runs: its
+//! descriptors hold what [`Desc`] says, its code keeps the calling convention, and its names are [`encode_name`]'s.
+#![allow(unsafe_code)]
 
-use crate::name::{mk_cached_name_num, mk_cached_name_str};
-use crate::obj::{O, Obj, Ref, bx};
+use super::{Module, State};
+use crate::interp::{Host, Kind, Rt, Trap};
+use crate::name::Comp;
+use crate::obj::*;
+use crate::views::Name;
 
 /// The bit in a slot's function word (fid + 1) that identifies a runtime or host primitive.
 /// Native code calls that primitive through `call` at the call site, without the slot's stub.
@@ -70,7 +76,7 @@ pub struct NativeCtx {
     /// The runtime's name and expression helpers of the host forms (`Bi::for_host`): `name_node(parent, component,
     /// kind)`, `name_cmp(a, b)` (`Name.quickCmp` as 0, 1, 2), `app_data(f, a)` (`Expr.mkAppData`).
     pub name_node: unsafe extern "C" fn(Obj, Obj, u64) -> Obj,
-    pub name_cmp: unsafe extern "C" fn(Ref<'_>, Ref<'_>) -> u64,
+    pub name_cmp: unsafe extern "C" fn(Ref<'_, Name>, Ref<'_, Name>) -> u64,
     pub app_data: unsafe extern "C" fn(u64, u64) -> u64,
     /// The runtime thread's small-object free lists and heartbeat count (`obj::small_lists`), which native code pops
     /// and counts as `alloc_ctor` does, calling it when a list is empty.
@@ -83,7 +89,7 @@ pub struct NativeCtx {
     pub live: unsafe extern "C" fn(Ref<'_>),
     /// `name_eq(a, b)`: `Name.beq` of two names of the same cached hash, which the code of the form compares inline
     /// otherwise.
-    pub name_eq: unsafe extern "C" fn(Ref<'_>, Ref<'_>) -> u64,
+    pub name_eq: unsafe extern "C" fn(Ref<'_, Name>, Ref<'_, Name>) -> u64,
     /// `pop_check(cell, class)`: under [`HEAP_CHECK`], that the cell of `8 * class` bytes native code takes from its
     /// free list holds what freeing it left (`obj::heap_check`).
     pub pop_check: unsafe extern "C" fn(u64, u64),
@@ -96,8 +102,15 @@ pub struct NativeCtx {
 /// adapter of its arity the interpreter calls it through (the context, that entry and a pointer to the argument words).
 #[derive(Clone, Copy)]
 pub struct NativeFn {
-    pub direct: *const (),
-    pub adapter: Adapter,
+    direct: *const (),
+    adapter: Adapter,
+}
+
+impl NativeFn {
+    /// The entry native code calls, as a table's word.
+    pub(crate) fn direct(self) -> u64 {
+        self.direct as u64
+    }
 }
 
 pub type Adapter = unsafe extern "C" fn(*mut NativeCtx, *const (), *const u64) -> u64;
@@ -149,14 +162,14 @@ pub struct FunDesc {
     pub name: i32,
 }
 
-/// The address a self-relative offset at `p` refers to (null for offset 0).
-pub unsafe fn rel(p: *const i64) -> *const u8 {
-    unsafe { if *p == 0 { std::ptr::null() } else { (p as *const u8).offset(*p as isize) } }
+/// The address the self-relative offset `*p` refers to (null for offset 0).
+fn rel(p: &i64) -> *const u8 {
+    if *p == 0 { std::ptr::null() } else { (p as *const i64 as *const u8).wrapping_offset(*p as isize) }
 }
 
 /// [`rel`] of a 32-bit offset.
-pub unsafe fn rel32(p: *const i32) -> *const u8 {
-    unsafe { if *p == 0 { std::ptr::null() } else { (p as *const u8).offset(*p as isize) } }
+fn rel32(p: &i32) -> *const u8 {
+    if *p == 0 { std::ptr::null() } else { (p as *const i32 as *const u8).wrapping_offset(*p as isize) }
 }
 
 /// A function native code runs inline in its common case, and how it must take its arguments: by argument, `b`
@@ -181,12 +194,6 @@ pub struct LitDesc {
 /// plus one and its UTF-8 text, or 0 and the number.
 pub fn encode_name(n: Ref<'_, crate::views::Name>) -> Vec<u8> {
     encode_components(crate::name::name_components(n))
-}
-
-/// [`encode_name`] of a raw name.
-pub fn encode_raw_name(n: O) -> Vec<u8> {
-    // SAFETY: the caller lends a name.
-    encode_components(unsafe { crate::name::components(n) })
 }
 
 fn encode_components(cs: Vec<crate::name::Comp<'_>>) -> Vec<u8> {
@@ -216,43 +223,43 @@ fn put_uleb(v: &mut Vec<u8>, mut x: u64) {
     }
 }
 
-unsafe fn get_uleb(p: &mut *const u8) -> u64 {
+/// The LEB128 number at `bytes[*at..]`, `*at` moved past it.
+fn get_uleb(bytes: &[u8], at: &mut usize) -> u64 {
     let (mut x, mut shift) = (0u64, 0);
     loop {
-        let b = unsafe { **p };
-        *p = unsafe { p.add(1) };
+        let b = bytes[*at];
+        *at += 1;
         x |= ((b & 0x7f) as u64) << shift;
         if b & 0x80 == 0 { return x; }
         shift += 7;
     }
 }
 
-/// The components of [`encode_name`]'s bytes at `p`, from the root, and the bytes' end.
-pub unsafe fn encoded_components<'a>(mut p: *const u8) -> (smallvec::SmallVec<[crate::name::Comp<'a>; 8]>, *const u8) {
-    unsafe {
-        let count = get_uleb(&mut p);
-        let mut cs = smallvec::SmallVec::new();
-        for _ in 0..count {
-            let h = get_uleb(&mut p);
-            if h & 1 == 1 {
-                let len = (h >> 1) as usize;
-                cs.push(crate::name::Comp::Str(std::str::from_utf8_unchecked(std::slice::from_raw_parts(p, len))));
-                p = p.add(len);
-            } else {
-                cs.push(crate::name::Comp::Num(get_uleb(&mut p)));
-            }
+/// The components of [`encode_name`]'s `bytes`, from the root, and the length of the encoding.
+pub fn encoded_components(bytes: &[u8]) -> (smallvec::SmallVec<[Comp<'_>; 8]>, usize) {
+    let mut at = 0;
+    let count = get_uleb(bytes, &mut at);
+    let mut cs = smallvec::SmallVec::new();
+    for _ in 0..count {
+        let h = get_uleb(bytes, &mut at);
+        if h & 1 == 1 {
+            let len = (h >> 1) as usize;
+            cs.push(Comp::Str(std::str::from_utf8(&bytes[at..at + len]).expect("a name component in UTF-8")));
+            at += len;
+        } else {
+            cs.push(Comp::Num(get_uleb(bytes, &mut at)));
         }
-        (cs, p)
     }
+    (cs, at)
 }
 
 /// A call slot's callee name, as native code passes it on the slot's first use: `1`, the name's Lean hash
 /// (little-endian) and [`encode_name`]'s bytes, so that the runtime finds the callee without hashing its components;
 /// or, for a name in the IR image a module is compiled from, [`encode_image_slot_name`].
-pub fn encode_slot_name(n: O) -> Vec<u8> {
+pub fn encode_slot_name_of(name: Ref<'_, Name>) -> Vec<u8> {
     let mut v = vec![1];
-    v.extend(unsafe { crate::name::name_hash_raw(n) }.to_le_bytes());
-    v.extend(encode_raw_name(n));
+    v.extend(crate::name::hash(name).to_le_bytes());
+    v.extend(encode_name(name));
     v
 }
 
@@ -264,14 +271,450 @@ pub fn encode_image_slot_name(offset: u64) -> Vec<u8> {
     v
 }
 
-/// The persistent name of [`encode_name`]'s bytes at `p`.
-pub unsafe fn decode_name(p: *const u8) -> O {
-    let mut n = bx(0);
-    for c in unsafe { encoded_components(p) }.0 {
+/// The persistent name of [`encode_name`]'s `bytes`.
+pub fn decode_name(bytes: &[u8]) -> Ref<'static, Name> {
+    let mut n = crate::name::anonymous();
+    for c in encoded_components(bytes).0 {
         n = match c {
-            crate::name::Comp::Str(s) => mk_cached_name_str(n, s),
-            crate::name::Comp::Num(k) => mk_cached_name_num(n, k as usize),
+            Comp::Str(s) => crate::name::cached_name_str(n, s),
+            Comp::Num(k) => crate::name::cached_name_num(n, k as usize),
         };
     }
     n
+}
+
+/// [`decode_name`] as an ordinary (owned, releasable) object, for lookups.
+pub(crate) fn decode_name_obj(bytes: &[u8]) -> Obj<Name> {
+    let mut n = Obj::<Name>::anonymous_impl();
+    for c in encoded_components(bytes).0 {
+        n = match c {
+            Comp::Str(s) => crate::name::mk_str(n, s),
+            Comp::Num(k) => crate::name::mk_num(n, k),
+        };
+    }
+    n
+}
+
+/// Whether [`encode_name`]'s `bytes` are `name`. Components arrive in root-first order, while Lean names link toward
+/// the root: they are compared in Lean's order.
+pub(crate) fn encoded_is(bytes: &[u8], mut name: Ref<'_, Name>) -> bool {
+    use crate::views::NameView;
+    enum RawComp<'a> { Str(&'a [u8]), Num(u64) }
+    let mut at = 0;
+    let count = get_uleb(bytes, &mut at);
+    let mut cs: smallvec::SmallVec<[RawComp<'_>; 8]> = smallvec::SmallVec::new();
+    for _ in 0..count {
+        let h = get_uleb(bytes, &mut at);
+        if h & 1 == 1 {
+            let len = (h >> 1) as usize;
+            cs.push(RawComp::Str(&bytes[at..at + len]));
+            at += len;
+        } else {
+            cs.push(RawComp::Num(get_uleb(bytes, &mut at)));
+        }
+    }
+    for component in cs.iter().rev() {
+        name = match (component, name.view()) {
+            (RawComp::Str(text), NameView::Str(x)) if x.str().bytes() == *text => x.pre(),
+            (RawComp::Num(number), NameView::Num(x)) if x.i().to_machine::<u64>() == Some(*number) => x.pre(),
+            _ => return false,
+        };
+    }
+    name.is_scalar()
+}
+
+/// The bytes of [`encode_name`]'s encoding at `p`, in a library's data.
+///
+/// # Safety
+/// `p` points to an encoding in data that stays mapped.
+pub(crate) unsafe fn encoded_at(p: *const u8) -> &'static [u8] {
+    // An encoding is self-delimiting: read its length with a prefix of a bound it never exceeds, then take it whole.
+    let mut at = 0;
+    let byte = |i: usize| unsafe { *p.add(i) };
+    let mut uleb = |at: &mut usize| {
+        let (mut x, mut shift) = (0u64, 0);
+        loop {
+            let b = byte(*at);
+            *at += 1;
+            x |= ((b & 0x7f) as u64) << shift;
+            if b & 0x80 == 0 { return x; }
+            shift += 7;
+        }
+    };
+    for _ in 0..uleb(&mut at) {
+        let h = uleb(&mut at);
+        if h & 1 == 1 { at += (h >> 1) as usize; } else { uleb(&mut at); }
+    }
+    // SAFETY: the caller's: the `at` bytes of the encoding.
+    unsafe { std::slice::from_raw_parts(p, at) }
+}
+
+/// Have the kernel read the pages of the library holding `addr` only as they are touched: a build runs a small part of
+/// a library's code, scattered over it, and read-around would bring most of the file into the page cache.
+fn read_on_touch(addr: *const u8) {
+    unsafe extern "C" fn each(info: *mut libc::dl_phdr_info, _: usize, addr: *mut libc::c_void) -> libc::c_int {
+        // SAFETY: `dl_iterate_phdr` passes a loaded object's program headers, valid during the call.
+        let (info, phdrs) = unsafe { (&*info, std::slice::from_raw_parts((*info).dlpi_phdr, (*info).dlpi_phnum as usize)) };
+        let at = addr as usize;
+        let loads = || phdrs.iter().filter(|h| h.p_type == libc::PT_LOAD);
+        if !loads().any(|h| (info.dlpi_addr as usize + h.p_vaddr as usize..info.dlpi_addr as usize + (h.p_vaddr + h.p_memsz) as usize).contains(&at)) {
+            return 0;
+        }
+        for h in loads() {
+            let begin = (info.dlpi_addr as usize + h.p_vaddr as usize) & !4095;
+            let end = info.dlpi_addr as usize + (h.p_vaddr + h.p_memsz) as usize;
+            // SAFETY: advice on the object's own mapped segments, which changes no contents.
+            unsafe { libc::madvise(begin as *mut libc::c_void, end - begin, libc::MADV_RANDOM) };
+        }
+        1
+    }
+    // SAFETY: `each` reads the headers it is passed and stops at the object holding `addr`.
+    unsafe { libc::dl_iterate_phdr(Some(each), addr as *mut libc::c_void) };
+}
+
+impl Index {
+    /// The index of the native library at `lib`, loaded for good (a library is never unloaded), of this [`VERSION`].
+    pub(crate) fn load(lib: &std::path::Path) -> Result<&'static Index, String> {
+        let path = std::ffi::CString::new(lib.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
+        // SAFETY: a library leap compiled, whose initializers are the runtime's own.
+        let h = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if h.is_null() {
+            // SAFETY: dlerror's message, valid until the next dl call on this thread.
+            let e = unsafe { std::ffi::CStr::from_ptr(libc::dlerror()) }.to_string_lossy().into_owned();
+            return Err(format!("loading {}: {e}", lib.display()));
+        }
+        let sym = std::ffi::CString::new(INDEX_SYMBOL).unwrap();
+        // SAFETY: a symbol lookup in the handle just opened.
+        let p = unsafe { libc::dlsym(h, sym.as_ptr()) } as *const Index;
+        if p.is_null() {
+            return Err(format!("{} has no {INDEX_SYMBOL}", lib.display()));
+        }
+        read_on_touch(p as *const u8);
+        // SAFETY: a native library's index symbol is an `Index`, whose version comes first in every version.
+        let index = unsafe { &*p };
+        if index.version != VERSION {
+            return Err(format!("{} is of native version {}, not {VERSION}", lib.display(), index.version));
+        }
+        Ok(index)
+    }
+
+    /// The library's module descriptors.
+    pub(crate) fn modules(&self) -> impl ExactSizeIterator<Item = &'static Desc> + '_ {
+        // SAFETY: the index holds `n` descriptors of its library, which stays loaded.
+        (0..self.n as usize).map(|i| unsafe { &**self.modules.add(i) })
+    }
+}
+
+impl Desc {
+    /// The module's name, [`encode_name`]'s bytes.
+    pub(crate) fn name(&self) -> &'static [u8] {
+        // SAFETY: a descriptor's name is an encoding in its library's data.
+        unsafe { encoded_at(self.name) }
+    }
+    /// The hash of the IR image the module was compiled from; none for one compiled from its declarations.
+    pub(crate) fn image_hash(&self) -> Option<&'static [u8; 32]> {
+        // SAFETY: null or the hash in the library's data.
+        unsafe { self.image_hash.as_ref() }
+    }
+    /// Record the module's index in the process, which its code reads.
+    pub(crate) fn set_index(&self, index: u64) {
+        // SAFETY: the descriptor's index word, in its library's writable data, which no code reads before the module
+        // is loaded.
+        unsafe { *self.index = index };
+    }
+    pub(crate) fn funs(&self) -> &'static [FunDesc] {
+        // SAFETY: the descriptor's `nfuns` functions, in its library's data.
+        unsafe { std::slice::from_raw_parts(self.funs, self.nfuns as usize) }
+    }
+    pub(crate) fn nslots(&self) -> usize {
+        self.nslots as usize
+    }
+    /// The stub of slot `k`, as a table's word.
+    pub(crate) fn slot_stub(&self, k: usize) -> u64 {
+        assert!(k < self.nslots as usize, "a slot of the module");
+        // SAFETY: the descriptor's stub offsets, one per slot.
+        rel(unsafe { &*self.slot_stubs.add(k) }) as u64
+    }
+    pub(crate) fn lits(&self) -> &'static [LitDesc] {
+        // SAFETY: the descriptor's `nlits` literals, in its library's data.
+        unsafe { std::slice::from_raw_parts(self.lits, self.nlits as usize) }
+    }
+    pub(crate) fn prims(&self) -> &'static [PrimDesc] {
+        // SAFETY: the descriptor's `nprims` inline primitives, in its library's data.
+        unsafe { std::slice::from_raw_parts(self.prims, self.nprims as usize) }
+    }
+    /// In a profiling build, whether function `k` ran.
+    pub(crate) fn ran(&self, k: usize) -> Option<bool> {
+        if self.hits.is_null() { return None; }
+        assert!(k < self.nfuns as usize, "a function of the module");
+        // SAFETY: a profiling build's byte per function, which its code sets with plain stores on this thread.
+        Some(unsafe { std::ptr::read_volatile(self.hits.add(k)) } != 0)
+    }
+}
+
+impl FunDesc {
+    /// The function's native code.
+    pub(crate) fn native(&self) -> NativeFn {
+        let adapter = rel32(&self.adapter);
+        assert!(!adapter.is_null(), "a function's adapter");
+        // SAFETY: the adapter of the function's arity, which `lean-native` emits with the `Adapter` signature.
+        NativeFn { direct: rel32(&self.direct) as *const (), adapter: unsafe { std::mem::transmute::<*const u8, Adapter>(adapter) } }
+    }
+    /// The function's name, in a module compiled from its declarations.
+    pub(crate) fn name(&self) -> Option<&'static [u8]> {
+        let p = rel32(&self.name);
+        // SAFETY: a function's name is an encoding in its library's data.
+        (!p.is_null()).then(|| unsafe { encoded_at(p) })
+    }
+}
+
+impl LitDesc {
+    /// The bytes of a literal made from them (kinds 0 and 1).
+    pub(crate) fn bytes(&self) -> &'static [u8] {
+        // SAFETY: the literal's `len` bytes, in its library's data.
+        unsafe { std::slice::from_raw_parts(rel(&self.bytes), self.len as usize) }
+    }
+}
+
+impl PrimDesc {
+    pub(crate) fn name(&self) -> &'static [u8] {
+        // SAFETY: an inline primitive's name is an encoding in its library's data.
+        unsafe { encoded_at(rel(&self.name)) }
+    }
+    pub(crate) fn rule(&self) -> &'static [u8] {
+        // SAFETY: a NUL-terminated rule in its library's data.
+        unsafe { std::ffi::CStr::from_ptr(rel(&self.rule) as *const std::ffi::c_char) }.to_bytes()
+    }
+}
+
+impl Module {
+    /// The object at `offset` in the module's IR image, which stays mapped while its native code is loaded.
+    pub(super) fn image_object(&self, offset: usize) -> Ref<'_> {
+        assert!(self.begin != 0, "a module compiled from an image");
+        // SAFETY: an offset the module's code or descriptor gives into the image its native code was compiled from.
+        unsafe { Ref::from_raw((self.begin + offset) as O) }
+    }
+}
+
+/// A slot's callee name as native code passes it ([`encode_slot_name`], [`encode_image_slot_name`]).
+pub(crate) enum SlotName {
+    /// The object at an offset of the module's IR image.
+    Image(usize),
+    /// A name, its Lean hash and its encoding.
+    Named(u64, &'static [u8]),
+}
+
+impl SlotName {
+    /// # Safety
+    /// `p` is the name native code passes for a slot, in its library's data.
+    unsafe fn at(p: *const u8) -> SlotName {
+        // SAFETY: the caller's: a tag byte, then an offset or a hash, then for a hash an encoding.
+        unsafe {
+            let word = |p: *const u8| u64::from_le(p.cast::<u64>().read_unaligned());
+            if *p == 0 { SlotName::Image(word(p.add(1)) as usize) } else { SlotName::Named(word(p.add(1)), encoded_at(p.add(9))) }
+        }
+    }
+}
+
+/// The runtime of the native code running with `ctx`.
+///
+/// # Safety
+/// `ctx` is the context native code was entered with ([`Rt::call_native`]), whose `rt` is the innermost live runtime.
+unsafe fn rt<'a, H: Host>(ctx: *mut NativeCtx) -> &'a mut Rt<H> {
+    // SAFETY: the caller's.
+    unsafe { &mut *((*ctx).rt as *mut Rt<H>) }
+}
+
+/// Raise trap `t` for native code: 0, with `ctx.trapped` set.
+#[cold]
+#[inline(never)]
+fn raise<H: Host>(rt: &mut Rt<H>, ctx: *mut NativeCtx, t: Trap) -> u64 {
+    let st = rt.native.as_mut().expect("native state");
+    if st.trap.is_none() { st.trap = Some(t); }
+    // SAFETY: the context the runtime's native state owns.
+    unsafe { (*ctx).trapped = 1 };
+    0
+}
+
+/// The word native code gets from a runtime call: its value, or 0 after raising its trap. A call with an object result
+/// (never 0) shows a trap by its result alone, so a value never comes with the trap flag set.
+fn ok<H: Host>(rt: &mut Rt<H>, ctx: *mut NativeCtx, r: Result<u64, Trap>) -> u64 {
+    match r {
+        Ok(v) => {
+            // SAFETY: the context the runtime's native state owns.
+            assert_eq!(unsafe { (*ctx).trapped }, 0, "a runtime call's value with a trap raised");
+            v
+        }
+        Err(t) => raise(rt, ctx, t),
+    }
+}
+
+pub(super) unsafe extern "C" fn n_call<H: Host>(ctx: *mut NativeCtx, f: u64, args: *const u64, n: u64) -> u64 {
+    // SAFETY: native code's context, and its `n` argument words.
+    let (rt, a) = unsafe { (rt::<H>(ctx), std::slice::from_raw_parts(args, n as usize)) };
+    let r = rt.call_from_native(f as u32, a);
+    ok(rt, ctx, r)
+}
+
+pub(super) unsafe extern "C" fn n_apply<H: Host>(ctx: *mut NativeCtx, c: Obj, args: *const Obj, n: u64) -> u64 {
+    // SAFETY: native code's context, and its `n` owned arguments, which `Rt::apply` takes over with the closure.
+    let (rt, a) = unsafe { (rt::<H>(ctx), std::slice::from_raw_parts(args as *const O, n as usize)) };
+    let r = rt.apply(c.into_raw(), a).map(|v| v as u64);
+    ok(rt, ctx, r)
+}
+
+pub(super) unsafe extern "C" fn n_constant<H: Host>(ctx: *mut NativeCtx, slot: *mut u64, name: *const u8) -> u64 {
+    // SAFETY: native code's context, a slot of its module's table and the slot's callee name.
+    let (rt, f) = unsafe { (rt::<H>(ctx), slot_fun::<H>(ctx, slot, name)) };
+    let r = rt.call(f, &[]);
+    if let Ok(v) = r && rt.is_constant(f) {
+        rt.cache_constant(slot as usize, v);
+    }
+    ok(rt, ctx, r)
+}
+
+pub(super) unsafe extern "C" fn n_pap<H: Host>(ctx: *mut NativeCtx, slot: *mut u64, name: *const u8, args: *const Obj, n: u64) -> u64 {
+    // SAFETY: as `n_constant`; and the `n` owned arguments, which the closure takes over.
+    let (rt, f, a) = unsafe { (rt::<H>(ctx), slot_fun::<H>(ctx, slot, name), std::slice::from_raw_parts(args as *const u64, n as usize)) };
+    let r = rt.partial_application(f, a);
+    ok(rt, ctx, r)
+}
+
+pub(super) unsafe extern "C" fn n_first<H: Host>(ctx: *mut NativeCtx, slot: *mut u64, name: *const u8) -> u64 {
+    // SAFETY: as `n_constant`.
+    let (rt, f) = unsafe { (rt::<H>(ctx), slot_fun::<H>(ctx, slot, name)) };
+    let fun = &rt.fns[f as usize];
+    if matches!(fun.kind, Kind::Prim(..)) {
+        if fun.head.as_ref().is_some_and(|h| h.ext.is_some()) {
+            rt.externs_reached.insert(f);
+        }
+        rt.mark_prim_slot(slot as usize);
+    }
+    f as u64
+}
+
+/// The function of a slot, resolved on its first use ([`Rt::resolve_slot`]).
+///
+/// # Safety
+/// As [`rt`], and `slot` and `name` are a slot of a loaded module's table and its callee name.
+unsafe fn slot_fun<H: Host>(ctx: *mut NativeCtx, slot: *mut u64, name: *const u8) -> u32 {
+    // SAFETY: the caller's: the slot's function word.
+    let w = unsafe { *slot.add(1) };
+    if w != 0 {
+        return ((w & !PRIM_BIT) - 1) as u32;
+    }
+    // SAFETY: the caller's.
+    unsafe { rt::<H>(ctx).resolve_slot(slot as usize, SlotName::at(name)) }
+}
+
+pub(super) unsafe extern "C" fn n_alloc_ctor(tag: u64, objs: u64, scalars: u64) -> Obj {
+    // SAFETY: a constructor of the shape native code asks for, which it initializes.
+    unsafe { Obj::from_raw(alloc_ctor(tag as u8, objs as usize, scalars as usize)) }
+}
+
+pub(super) extern "C" fn n_free(o: Obj) {
+    drop(o)
+}
+
+pub(super) extern "C" fn n_live(o: Ref<'_>) {
+    check_live(o.raw(), "native code's use")
+}
+
+pub(super) unsafe extern "C" fn n_pop_check(cell: u64, class: u64) {
+    #[cfg(feature = "heap-check")]
+    // SAFETY: a cell native code took from the free list of its class.
+    unsafe { crate::obj::heap_check::taking(cell as *mut u8, class as usize) }
+    #[cfg(not(feature = "heap-check"))]
+    let _ = (cell, class);
+}
+
+pub(super) unsafe extern "C" fn n_free_cell(o: u64) {
+    // SAFETY: a cell whose fields native code took over.
+    unsafe { free_cell(o as O) }
+}
+
+pub(super) unsafe extern "C" fn n_ext_tag<H: Host>(ctx: *mut NativeCtx, o: Ref<'_>) -> u64 {
+    // SAFETY: native code's context.
+    let rt = unsafe { rt::<H>(ctx) };
+    let r = H::ext_tag(rt, o).map(|t| t as u64);
+    ok(rt, ctx, r)
+}
+
+pub(super) unsafe extern "C" fn n_ext_proj<H: Host>(ctx: *mut NativeCtx, o: Ref<'_>, i: u64) -> u64 {
+    // SAFETY: native code's context.
+    let rt = unsafe { rt::<H>(ctx) };
+    let r = H::ext_proj(rt, o, i as usize).map(|v| v.addr() as u64);
+    ok(rt, ctx, r)
+}
+
+pub(super) unsafe extern "C" fn n_expr_app<H: Host>(ctx: *mut NativeCtx, f: Obj, a: Obj) -> u64 {
+    // SAFETY: native code's context.
+    let rt = unsafe { rt::<H>(ctx) };
+    // Rt::expr_app takes both arguments over.
+    let r = rt.expr_app(f, a).map(|v| v.into_raw() as u64);
+    ok(rt, ctx, r)
+}
+
+pub(super) unsafe extern "C" fn n_ext_sproj<H: Host>(ctx: *mut NativeCtx, o: Ref<'_>, n: u64, off: u64) -> u64 {
+    // SAFETY: native code's context.
+    let rt = unsafe { rt::<H>(ctx) };
+    let r = H::ext_sproj(rt, o, n as usize, off as usize);
+    ok(rt, ctx, r)
+}
+
+pub(super) unsafe extern "C" fn n_trap<H: Host>(ctx: *mut NativeCtx, msg: *const u8, len: u64) {
+    // SAFETY: native code's context and its message's `len` bytes.
+    let (rt, m) = unsafe { (rt::<H>(ctx), std::slice::from_raw_parts(msg, len as usize)) };
+    raise(rt, ctx, Trap(String::from_utf8_lossy(m).into_owned()));
+}
+
+pub(super) unsafe extern "C" fn n_name_node(p: Obj, c: Obj, kind: u64) -> Obj {
+    // SAFETY: native code hands over a `Name` and, for `kind == 1`, a `Str`, else a `Nat`.
+    unsafe {
+        if kind == 1 { crate::name::str_node(p.cast(), c.cast()) } else { crate::name::num_node(p.cast(), c.cast()) }.erase()
+    }
+}
+
+pub(super) extern "C" fn n_name_cmp(a: Ref<'_, Name>, b: Ref<'_, Name>) -> u64 {
+    match crate::name::quick_cmp(a, b) {
+        std::cmp::Ordering::Less => 0,
+        std::cmp::Ordering::Equal => 1,
+        std::cmp::Ordering::Greater => 2,
+    }
+}
+
+pub(super) extern "C" fn n_name_eq(a: Ref<'_, Name>, b: Ref<'_, Name>) -> u64 {
+    u64::from(crate::name::eq(a, b))
+}
+
+pub(super) extern "C" fn n_app_data(f: u64, a: u64) -> u64 {
+    crate::prog::expr_app_data(f, a)
+}
+
+impl<H: Host> Rt<H> {
+    /// Run native code through its adapter on `args`, as the interpreter calls a function. Native code reaches the
+    /// runtime through `ctx.rt`, which holds a pointer derived from this call's `&mut self` while it runs and the outer
+    /// native call's again once it returns: the callbacks of native code always use the innermost live reference.
+    #[inline]
+    pub(crate) fn call_native(&mut self, n: NativeFn, args: &[u64]) -> Result<u64, Trap> {
+        let context = H::cell_context(self) as *const usize;
+        let me = self as *mut Rt<H> as *mut ();
+        let st: &mut State = self.native.as_mut().expect("native state");
+        let ctx = &mut *st.ctx as *mut NativeCtx;
+        // SAFETY: native code of a loaded library, through the adapter of its arity, on the argument words of its
+        // declaration; the context is the native state's, which outlives the call.
+        unsafe {
+            let outer = std::mem::replace(&mut (*ctx).rt, me);
+            let outer_context = std::mem::replace(&mut (*ctx).cell_context, context);
+            let r = (n.adapter)(ctx, n.direct, args.as_ptr());
+            (*ctx).rt = outer;
+            (*ctx).cell_context = outer_context;
+            if (*ctx).trapped != 0 {
+                (*ctx).trapped = 0;
+                let st = self.native.as_mut().expect("native state");
+                return Err(st.trap.take().unwrap_or_else(|| Trap("trap in native code".into())));
+            }
+            Ok(r)
+        }
+    }
 }

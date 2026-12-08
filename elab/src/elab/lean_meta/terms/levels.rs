@@ -1,4 +1,5 @@
 //! Lean's universe-parameter substitution, on expression objects and native handles.
+#![forbid(unsafe_code)]
 use super::*;
 use lean_rt::view::Array;
 
@@ -292,11 +293,8 @@ pub(super) fn constant_val(info: Ref<lean::ConstantInfo>) -> Ref<lean::ConstantV
         V::DefnInfo(v) => v.val().to_constant_val(),
         V::ThmInfo(v) => {
             let val = v.val();
-            if val.is_external() {
-                unsafe {
-                    let cv = *((val.raw() as *const u8).add(lean_rt::layout::EXTERNAL_FIELDS as usize) as *const lean_rt::obj::O);
-                    Ref::from_raw(cv).cast()
-                }
+            if let Some(cv) = val.erase().external_field(0) {
+                cv.downcast().expect("TheoremVal.toConstantVal")
             } else {
                 val.to_constant_val()
             }

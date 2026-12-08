@@ -1,5 +1,5 @@
 //! Hashing and equality for the congruence table, in the E-graph named by its key type.
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 use super::*;
 use lean_rt::name::mix_hash;
 use lean_rt::views::NameView;
@@ -126,5 +126,4 @@ pub(super) fn register<C: Core>(rt: &mut Rt<H<C>>) {
 }
 
 #[cfg(test)]
-#[allow(unsafe_code)]
 mod tests;

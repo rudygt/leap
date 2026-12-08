@@ -165,8 +165,9 @@ impl Store {
     pub fn cnst_l(&mut self, n: Name, us: Levels) -> Expr {
         self.mk(E::Const(n, us))
     }
+    #[inline]
     pub fn app(&mut self, f: Expr, a: Expr) -> Expr {
-        self.mk(E::App(f, a))
+        self.ex.intern(&self.lv, Node { tag: T_APP, a: f.0, b: a.0, c: 0, d: 0 })
     }
     pub fn apps(&mut self, mut f: Expr, args: &[Expr]) -> Expr {
         for &a in args {
@@ -356,9 +357,14 @@ impl Store {
     }
     /// Head and arguments of an application.
     pub fn app_args(&self, mut e: Expr) -> (Expr, Args) {
+        let Some((fun, arg)) = self.ex.app_children(e) else {
+            return (e, Args::new());
+        };
         // Walk towards the head and fill the inline arguments from the end.
         let mut inline = [Expr(0); 8];
-        let mut begin = inline.len();
+        inline[7] = arg;
+        e = fun;
+        let mut begin = 7;
         loop {
             let Some((fun, arg)) = self.ex.app_children(e) else {
                 return (e, Args::from_slice(&inline[begin..]));
@@ -480,10 +486,9 @@ impl Store {
     fn inst_children(&mut self, e: Expr, mut node: Node, off: u32, subst: &[Expr], cache: &mut TCache) -> Expr {
         match node.tag & 0xff {
             T_APP => {
-                node.a = self.inst_go(Expr(node.a), off, subst, cache).0;
-                node.b = self.inst_go(Expr(node.b), off, subst, cache).0;
-                node.c = 0;
-                node.d = 0;
+                let f = self.inst_go(Expr(node.a), off, subst, cache);
+                let a = self.inst_go(Expr(node.b), off, subst, cache);
+                return self.ex.intern(&self.lv, Node { tag: T_APP, a: f.0, b: a.0, c: 0, d: 0 });
             }
             T_LAM | T_PI => {
                 node.b = self.inst_go(Expr(node.b), off, subst, cache).0;
@@ -751,10 +756,10 @@ impl Store {
             e
         } else {
             if node.tag == T_APP {
-                updated.c = 0;
-                updated.d = 0;
+                self.ex.intern(&self.lv, updated)
+            } else {
+                self.ex.intern(&self.lv, updated)
             }
-            self.ex.intern(&self.lv, updated)
         };
         cache.put(e, context, result);
         result

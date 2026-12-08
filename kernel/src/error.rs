@@ -271,7 +271,7 @@ impl Diagnostic {
                 if legacy_nodes.contains_key(&e) {
                     continue;
                 }
-                let node = terms.nodes[e as usize].clone();
+                let node = terms.unpack(e);
                 match node {
                     Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => {
                         todo.push(a);
@@ -494,7 +494,7 @@ impl Importer<'_> {
             if self.exprs.contains_key(&e) {
                 continue;
             }
-            let node = self.source.nodes[e as usize].clone();
+            let node = self.source.unpack(e);
             if !ready {
                 todo.push((e, true));
                 match node {
@@ -608,8 +608,8 @@ mod tests {
             unreachable!()
         };
         assert_ne!(*arg_type, collision);
-        assert_eq!(input.nodes[collision as usize], Node::Free(77));
-        let Node::Sort(level) = input.nodes[*arg_type as usize] else {
+        assert_eq!(input.unpack(collision), Node::Free(77));
+        let Node::Sort(level) = input.unpack(*arg_type) else {
             panic!("read-back type")
         };
         assert_eq!(input.u.levels[level as usize], Univ::Succ(0));
@@ -622,15 +622,15 @@ mod tests {
         assert_eq!(provisional[0].params, [parameter]);
         assert_eq!(provisional[0].ty, *arg_type);
         assert_eq!(
-            input.nodes[*fn_type as usize],
+            input.unpack(*fn_type),
             Node::Pi(*arg_type, *arg_type)
         );
-        let Node::App(function, arg) = input.nodes[*app as usize] else {
+        let Node::App(function, arg) = input.unpack(*app) else {
             panic!("application")
         };
         assert_eq!(arg, prop);
         assert!(
-            matches!(&input.nodes[function as usize], Node::Const(n, us) if *n == name && us.as_ref() == [level])
+            matches!(input.unpack(function), Node::Const(n, us) if n == name && us.as_ref() == [level])
         );
     }
 }

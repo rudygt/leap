@@ -3,126 +3,107 @@
 //! `IO` actions take the world token (an erased argument) and return `EST.Out.ok a` (tag 0) or
 //! `EST.Out.error e` (tag 1);
 //! `BaseIO` actions, which cannot fail, return their value directly.
-use super::num::mk_nat_u64;
 use crate::interp::{Host, R, Rt};
 use crate::obj::*;
-use crate::containers::{External, ExternalKind};
+use crate::containers::{ByteArray, External, ExternalKind};
 use crate::typed::Erased;
-use crate::view::{Opt, Str};
+use crate::view::{Nat, Opt, Str};
 
 #[path = "sharecommon.rs"]
 mod sharecommon;
 
-/// A new value, owned by the caller.
-fn o(x: O) -> R<Obj> {
-    Ok(unsafe { Obj::from_raw(x) })
-}
 /// `EST.Out.ok v`, the result of an `IO`, `EIO` or `CoreM` primitive. A `BaseIO` primitive returns `v` itself (`Unit`
-/// as `bx(0)`): Lean would take the wrapper for its value.
-pub fn io_ok(v: O) -> O {
-    unsafe {
-        let r = alloc_ctor(0, 1, 0);
-        ctor_set(r, 0, v);
-        r
-    }
+/// as `Obj::scalar(0)`): Lean would take the wrapper for its value.
+pub fn io_ok(v: Obj) -> Obj {
+    Obj::ctor(0, [v], 0)
 }
-pub fn io_error_msg(msg: &str) -> O {
+pub fn io_error_msg(msg: &str) -> Obj {
     // `IO.Error.userError (msg : String)` is constructor 18 of `IO.Error`.
-    Obj::ctor(1, [Obj::ctor(18, [Obj::string(msg)], 0)], 0).into_raw()
+    Obj::ctor(1, [Obj::ctor(18, [Obj::string(msg)], 0)], 0)
 }
 
 /// Allocate a cell owned by this native invocation. Images and escaped cells have no owner.
-pub(crate) fn cell<H: Host>(rt: &mut Rt<H>, tag: u8, value: O, function: O) -> O {
-    let context = *H::cell_context(rt);
-    unsafe {
-        let result = alloc_cell(tag, value, function);
-        set_cell_context(result, context);
-        result
-    }
+pub(crate) fn cell<H: Host>(rt: &mut Rt<H>, tag: u8, value: Obj, function: Obj) -> Obj {
+    Obj::new_cell_in(tag, value, function, *H::cell_context(rt))
+}
+
+/// A forced `Thunk` holding `value`, in no native context.
+pub fn pure_thunk(value: Obj) -> Obj {
+    Obj::new_cell_in(THUNK, value, Obj::scalar(0), 0)
 }
 
 /// Consume a value for storage in a cell that can outlive this native invocation.
-pub(crate) fn stored<H: Host>(rt: &mut Rt<H>, target: O, value: O) -> R<O> {
-    if unsafe { tag(target) == TASK } { return retain_stored(rt, value, bx(0)); }
+pub(crate) fn stored<H: Host>(rt: &mut Rt<H>, target: Ref<'_>, value: Obj) -> R<Obj> {
+    if target.object_kind() == ObjKind::Task { return retain_stored(rt, value, bx(0) as usize); }
     // A cell reachable from a cached global constant outlives every native invocation.
-    if unsafe { !is_persistent(target) && cell_context(target) == *H::cell_context(rt) } { return Ok(value); }
-    let previous = unsafe { *cell_val(target) };
+    if !target.is_persistent() && target.cell_context() == *H::cell_context(rt) { return Ok(value); }
+    let previous = target.cell_value_addr();
     // An emptied cell (`ST.Ref.take`) replaces what was taken from it.
-    let previous = if previous.is_null() { rt.taken.remove(&(target as usize)).unwrap_or(bx(0)) } else { previous };
+    let previous = if previous == 0 { rt.taken.remove(&target.addr()).unwrap_or(bx(0) as usize) } else { previous };
     let result = retain_stored(rt, value, previous);
-    unsafe { set_cell_context(target, ESCAPED_CONTEXT); }
+    target.set_cell_context(ESCAPED_CONTEXT);
     result
 }
 
 /// Convert an owned value for storage outside its current native context.
-fn retain_stored<H: Host>(rt: &mut Rt<H>, value: O, previous: O) -> R<O> {
-    let result = H::retain_cell_value(rt, value, previous);
-    dec(value);
-    result
+fn retain_stored<H: Host>(rt: &mut Rt<H>, value: Obj, previous: usize) -> R<Obj> {
+    H::retain_cell_value(rt, value.borrow(), previous)
 }
 
 // `ST.Ref`: `(σ α : erased) (r : @& Ref) ... (world)`.
 crate::prim! {
     pub(crate) fn ref_mk(rt, _s: Erased, _t: Erased, v: Obj, _w: Erased) -> Obj {
-        o(cell(rt, REF, v.into_raw(), bx(0)))
+        Ok(cell(rt, REF, v, Obj::scalar(0)))
     }
 }
 crate::prim! {
     pub(crate) fn ref_get(rt, _s: Erased, _t: Erased, r: Ref, _w: Erased) -> Obj {
-        o(unsafe { read_ref(r.raw(), false) })
+        Ok(r.read_ref_cell(false))
     }
 }
 crate::prim! {
     pub(crate) fn ref_put(rt, _s: Erased, _t: Erased, r: Ref, v: Obj, _w: Erased) -> Obj {
-        ref_set(rt, r.raw(), v.into_raw())?;
+        ref_set(rt, r, v)?;
         Ok(Obj::scalar(0))
     }
 }
 
 /// Store an owned value with the same escaped-cell handling as `ST.Prim.Ref.put`.
-pub fn ref_set<H: Host>(rt: &mut Rt<H>, reference: O, value: O) -> R<()> {
-    if unsafe { shared_ref(reference) } {
-        let previous = rt.taken.remove(&(reference as usize)).unwrap_or(bx(0));
+pub fn ref_set<H: Host>(rt: &mut Rt<H>, reference: Ref<'_>, value: Obj) -> R<()> {
+    if reference.is_shared_cell() {
+        let previous = rt.taken.remove(&reference.addr()).unwrap_or(bx(0) as usize);
         let value = retain_stored(rt, value, previous)?;
-        unsafe { put_shared_ref(reference, value); }
+        reference.put_shared_ref(value);
         return Ok(());
     }
     let value = stored(rt, reference, value)?;
-    unsafe {
-        let p = cell_val(reference);
-        let old = *p;
-        *p = value;
-        if !old.is_null() { dec(old); }
-    }
+    reference.set_local_ref(value);
     Ok(())
 }
 /// Replace a cell's value, transferring its previous reference to the caller.
-pub fn swap_ref<H: Host>(rt: &mut Rt<H>, reference: O, value: Obj) -> R<Obj> {
-    if unsafe { shared_ref(reference) } {
-        let previous = unsafe { Obj::from_raw(read_ref(reference, false)) };
-        let value = retain_stored(rt, value.into_raw(), previous.borrow().raw())?;
-        return o(unsafe { swap_shared_ref(reference, value) });
+pub fn swap_ref<H: Host>(rt: &mut Rt<H>, reference: Ref<'_>, value: Obj) -> R<Obj> {
+    if reference.is_shared_cell() {
+        let previous = reference.read_ref_cell(false);
+        let value = retain_stored(rt, value, previous.borrow().addr())?;
+        return Ok(reference.swap_shared_ref(value));
     }
-    let value = stored(rt, reference, value.into_raw())?;
-    unsafe {
-        let previous = std::mem::replace(&mut *cell_val(reference), value);
-        assert!(!previous.is_null(), "an empty reference");
-        o(previous)
-    }
+    let value = stored(rt, reference, value)?;
+    Ok(reference.swap_local_ref(value))
 }
 
 crate::prim! {
     pub(crate) fn ref_swap(rt, _s: Erased, _t: Erased, r: Ref, v: Obj, _w: Erased) -> Obj {
-        swap_ref(rt, r.raw(), v)
+        swap_ref(rt, r, v)
     }
 }
 crate::prim! {
     pub(crate) fn ref_take(rt, _s: Erased, _t: Erased, r: Ref, _w: Erased) -> Obj {
-        let cell = r.raw();
-        let value = unsafe { read_ref(cell, true) };
+        let value = r.read_ref_cell(true);
         // A converted cell's next write replaces what this takes (`Ref.modify` takes, then puts).
-        if unsafe { shared_ref(cell) || cell_context(cell) == ESCAPED_CONTEXT } { rt.taken.insert(cell as usize, value); }
-        o(value)
+        if r.is_shared_cell() || r.cell_context() == ESCAPED_CONTEXT {
+            rt.taken.insert(r.addr(), value.borrow().addr());
+        }
+        Ok(value)
     }
 }
 crate::prim! {
@@ -134,53 +115,38 @@ crate::prim! {
 // Thunks: the value, or null while the closure (taking `Unit`) has not run.
 crate::prim! {
     pub(crate) fn thunk_mk(rt, _t: Erased, f: Obj) -> Obj {
-        o(cell(rt, THUNK, std::ptr::null_mut(), f.into_raw()))
+        Ok(Obj::new_thunk_in(f, *H::cell_context(rt)))
     }
 }
 crate::prim! {
     pub(crate) fn thunk_pure(rt, _t: Erased, v: Obj) -> Obj {
-        o(cell(rt, THUNK, v.into_raw(), bx(0)))
+        Ok(cell(rt, THUNK, v, Obj::scalar(0)))
     }
 }
-pub fn thunk_force<H: Host>(rt: &mut Rt<H>, t: O) -> R<O> {
-    unsafe {
-        if ref_count(t) <= 0 { return force_shared_thunk(rt, t); }
-        let v = *cell_val(t);
-        if !v.is_null() {
-            return Ok(v);
-        }
-        let f = *cell_fun(t);
-        *cell_fun(t) = bx(0);
-        let v = rt.apply(f, &[bx(0)])?;
-        let v = stored(rt, t, v)?;
-        *cell_val(t) = v;
-        Ok(v)
-    }
+pub fn thunk_force<H: Host>(rt: &mut Rt<H>, t: Ref<'_>) -> R<Obj> {
+    if t.is_shared_cell() { return force_shared_thunk(rt, t); }
+    if let Some(v) = t.thunk_value_owned() { return Ok(v); }
+    let f = t.thunk_take_local_closure();
+    let v = rt.apply_obj::<Obj>(f, [Obj::scalar(0)])?;
+    let v = stored(rt, t, v)?;
+    Ok(t.thunk_set_local_value(v))
 }
 
 #[cold]
-fn force_shared_thunk<H: Host>(rt: &mut Rt<H>, thunk: O) -> R<O> {
-    use std::sync::atomic::Ordering::{Acquire, Release};
-    let closure = unsafe { shared_thunk_closure(thunk) };
+fn force_shared_thunk<H: Host>(rt: &mut Rt<H>, thunk: Ref<'_>) -> R<Obj> {
     loop {
-        let value = unsafe { thunk_value(thunk) };
-        if !value.is_null() { return Ok(value); }
-        let function = closure.swap(std::ptr::null_mut(), Acquire);
-        if function.is_null() {
+        if let Some(v) = thunk.thunk_value_owned() { return Ok(v); }
+        let Some(function) = thunk.thunk_take_shared_closure() else {
             std::thread::yield_now();
             continue;
-        }
+        };
         // The application consumes its reference to the closure. Keep one to restore on a runtime trap.
-        inc(function);
-        let result = rt.apply(function, &[bx(0)]).and_then(|value| retain_stored(rt, value, bx(0)));
+        let result = rt.apply_obj::<Obj>(function.clone(), [Obj::scalar(0)])
+            .and_then(|value| retain_stored(rt, value, bx(0) as usize));
         match result {
-            Ok(value) => {
-                unsafe { publish_thunk_value(thunk, value); }
-                dec(function);
-                return Ok(value);
-            }
+            Ok(value) => return Ok(thunk.thunk_publish_shared_value(value)),
             Err(error) => {
-                closure.store(function, Release);
+                thunk.thunk_restore_shared_closure(function);
                 return Err(error);
             }
         }
@@ -188,9 +154,7 @@ fn force_shared_thunk<H: Host>(rt: &mut Rt<H>, thunk: O) -> R<O> {
 }
 crate::prim! {
     pub(crate) fn thunk_get(rt, _t: Erased, t: Ref) -> Obj {
-        let v = thunk_force(rt, t.raw())?;
-        inc(v);
-        o(v)
+        thunk_force(rt, t)
     }
 }
 
@@ -198,7 +162,7 @@ crate::prim! {
     /// `IO.getRandomBytes (n)`: deterministic bytes (they seed `IO.stdGenRef`), so that runs repeat.
     pub(crate) fn random_bytes(rt, n: usize, _w: Erased) -> Obj {
         let bytes: Vec<u8> = (0..n).map(|i| (i as u8).wrapping_mul(151).wrapping_add(17)).collect();
-        o(io_ok(super::string::mk_byte_array(&bytes)))
+        Ok(io_ok(Obj::<ByteArray>::of_slice(&bytes).erase()))
     }
 }
 /// `f (u : Unit) : Nat`, a constant.
@@ -207,7 +171,7 @@ macro_rules! konst {
         crate::prim! {
             $(#[$m])*
             pub(crate) fn $name(rt, _u: Obj) -> Obj {
-                o(mk_nat_u64($n))
+                Ok(Obj::<Nat>::of_u64($n).erase())
             }
         }
     };
@@ -249,7 +213,7 @@ crate::prim! {
 // `IO`.
 crate::prim! {
     pub(crate) fn heartbeats(rt, _w: Erased) -> Obj {
-        o(mk_nat_u64(crate::obj::heartbeats()))
+        Ok(Obj::<Nat>::of_u64(crate::obj::heartbeats()).erase())
     }
 }
 crate::prim! {
@@ -267,12 +231,12 @@ pub fn nanos() -> u64 {
 }
 crate::prim! {
     pub(crate) fn mono_nanos(rt, _w: Erased) -> Obj {
-        o(mk_nat_u64(nanos()))
+        Ok(Obj::<Nat>::of_u64(nanos()).erase())
     }
 }
 crate::prim! {
     pub(crate) fn mono_ms(rt, _w: Erased) -> Obj {
-        o(mk_nat_u64(nanos() / 1_000_000))
+        Ok(Obj::<Nat>::of_u64(nanos() / 1_000_000).erase())
     }
 }
 crate::prim! {
@@ -296,7 +260,7 @@ crate::prim! {
     /// `dbgTrace (msg) (f)`: `msg` on the standard error stream, then `f ()`.
     pub(crate) fn dbg_trace(rt, _t: Erased, msg: Obj, f: Obj) -> Obj {
         super::io::eprintln(rt, msg.borrow().str())?;
-        o(rt.apply(f.into_raw(), &[bx(0)])?)
+        rt.apply_obj(f, [Obj::scalar(0)])
     }
 }
 crate::prim! {
@@ -310,12 +274,12 @@ crate::prim! {
 }
 crate::prim! {
     pub(crate) fn dbg_stack_trace(rt, _t: Erased, f: Obj) -> Obj {
-        o(rt.apply(f.into_raw(), &[bx(0)])?)
+        rt.apply_obj(f, [Obj::scalar(0)])
     }
 }
 crate::prim! {
     pub(crate) fn ptr_addr(rt, _t: Erased, a: Ref) -> usize {
-        Ok(a.raw() as usize)
+        Ok(a.addr())
     }
 }
 crate::prim! {
@@ -368,17 +332,17 @@ crate::prim! {
 }
 crate::prim! {
     pub(crate) fn githash(rt, _u: Obj) -> Obj {
-        o(mk_string(env!("LEAN_GITHASH")))
+        Ok(Obj::string(env!("LEAN_GITHASH")))
     }
 }
 crate::prim! {
     pub(crate) fn empty_string(rt, _u: Obj) -> Obj {
-        o(mk_string(""))
+        Ok(Obj::string(""))
     }
 }
 crate::prim! {
     pub(crate) fn max_small_nat(rt, _u: Obj) -> Obj {
-        o(bx(super::num::MAX_SMALL_NAT as usize))
+        Ok(Obj::scalar(super::num::MAX_SMALL_NAT as usize))
     }
 }
 crate::prim! {
@@ -388,7 +352,7 @@ crate::prim! {
             let name = category.str().to_owned();
             (name, (p.clock)(), rt.meter.as_ref().map_or([0; 2], |m| m.totals()))
         });
-        let result = rt.apply(f.into_raw(), &[bx(0)]);
+        let result = rt.apply_obj(f, [Obj::scalar(0)]);
         if let Some((name, start, before)) = start {
             let after = rt.meter.as_ref().map_or([0; 2], |m| m.totals());
             let profile = rt.categories.as_mut().expect("category profile");
@@ -398,7 +362,7 @@ crate::prim! {
             total[1] += elapsed;
             for i in 0..2 { total[i + 2] += after[i] - before[i]; }
         }
-        o(result?)
+        result
     }
 }
 crate::prim! {
@@ -430,7 +394,7 @@ crate::prim! {
 crate::prim! {
     /// `Runtime.markPersistent (a)`: `a`, never released.
     pub(crate) fn runtime_mark_persistent(rt, _t: Erased, a: Obj, _w: Erased) -> Obj {
-        crate::obj::mark_persistent(a.borrow().raw());
+        a.mark_persistent();
         Ok(a)
     }
 }
@@ -484,19 +448,19 @@ crate::prim! {
     /// `Lean.Internal.getOptionOverrides`: the options given on the command line, none.
     pub(crate) fn option_overrides(rt, _u: Obj) -> Obj {
         let empty = rt.find_str("Lean.Options.empty").ok_or_else(|| crate::interp::Trap("Lean.Options.empty is not loaded".into()))?;
-        o(rt.call(empty, &[])? as O)
+        rt.call_values(empty, vec![])
     }
 }
 crate::prim! {
     /// `System.Platform.Internal.getHardwareConcurrency`: the processors online.
     pub(crate) fn hardware_concurrency(rt, _u: Obj) -> u32 {
-        Ok(unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as u32)
+        Ok(std::thread::available_parallelism().map_or(1, |n| n.get()) as u32)
     }
 }
 crate::prim! {
     /// `Lean.libUVVersionFn`.
     pub(crate) fn libuv_version(rt, _u: Obj) -> Obj {
-        o(mk_nat_u64(leap_sys::uv::version() as u64))
+        Ok(Obj::<Nat>::of_u64(leap_sys::uv::version() as u64).erase())
     }
 }
 crate::prim! {
@@ -515,7 +479,7 @@ crate::prim! {
     /// `Lean.runModInitCore (sym : @&)`: whether the executable has module initializer `sym`, which runs; none here,
     /// so the initializers are interpreted.
     pub(crate) fn run_mod_init_core(rt, _sym: Ref, _w: Erased) -> Obj {
-        o(io_ok(bx(0)))
+        Ok(io_ok(Obj::scalar(0)))
     }
 }
 /// `f (u : Unit) : String`, a constant of stock's build.
@@ -524,7 +488,7 @@ macro_rules! konst_str {
         crate::prim! {
             $(#[$m])*
             pub(crate) fn $name(rt, _u: Obj) -> Obj {
-                o(mk_string($s))
+                Ok(Obj::string($s))
             }
         }
     };
@@ -552,7 +516,7 @@ konst_str!(
 crate::prim! {
     /// `Lean.Compiler.FFI.getBuiltinLinkerFlags (linkStatic)`.
     pub(crate) fn linker_flags(rt, link_static: u8) -> Obj {
-        o(mk_string(if link_static != 0 {
+        Ok(Obj::string(if link_static != 0 {
             "  -Wl,--start-group -lleancpp -lLean -Wl,--end-group -lStd -Wl,--start-group -lInit -lleanrt -Wl,--end-group -Wl,-Bstatic -lc++ -lc++abi -Wl,-Bdynamic -lLake -lLeanExport -Wl,--as-needed -lgmp -luv -lssl -lcrypto -lpthread -ldl -lrt -Wl,--no-as-needed -Wl,--gc-sections -lm -ldl -pthread"
         } else {
             "  -Wl,-Bstatic -lc++ -lc++abi -Wl,-Bdynamic -Wl,--as-needed -lLake_shared -Wl,--no-as-needed -Wl,-Bsymbolic -Wl,--as-needed -lgmp -luv -lssl -lcrypto -lpthread -ldl -lrt -Wl,--no-as-needed -Wl,--gc-sections -lm -ldl -pthread"
@@ -592,9 +556,9 @@ crate::prim! {
         if h.is_null() {
             // SAFETY: the message of the failed `dlopen`.
             let e = unsafe { std::ffi::CStr::from_ptr(libc::dlerror()) }.to_string_lossy().into_owned();
-            return o(io_error_msg(&format!("error loading library, {e}")));
+            return Ok(io_error_msg(&format!("error loading library, {e}")));
         }
-        o(io_ok(Obj::<External<Dynlib>>::new(Dynlib(h)).into_raw()))
+        Ok(io_ok(Obj::<External<Dynlib>>::new(Dynlib(h)).erase()))
     }
 }
 crate::prim! {

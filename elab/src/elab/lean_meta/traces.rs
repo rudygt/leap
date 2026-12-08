@@ -215,9 +215,9 @@ pub(super) fn emit_meta<C: Core>(
     if events.is_empty() { return Ok(()); }
     let entries = events.into_iter().map(|event| meta_entry(rt, reference, event))
         .collect::<lean_rt::interp::R<Vec<_>>>()?;
-    if let Some(messages::Caller::Core(cell)) = rt.host.message_scope {
+    if let Some(messages::Caller::Core(cell)) = rt.host.message_scope.clone() {
         let entries = Obj::array_of(entries.into_iter());
-        super::boundary::lent_cell::<lean_rt::views::CoreState>(cell)
+        cell.borrow()
             .take_with(rt, |rt, state| Ok((lean_rt::calls::append_native_meta_traces(rt, state, entries.borrow())?, ())))?;
     } else {
         let captured = rt.elab().traces.0.get_or_insert_with(Default::default);

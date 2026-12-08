@@ -101,6 +101,114 @@ pub(super) fn mk_let<C: Core>(rt: &mut Rt<H<C>>, n: Obj<lean::Name>, ty: Obj<lea
     Ok(Obj::<lean::Expr>::let_e_impl(data, n, ty, value, body, nondep))
 }
 
+/// Instantiate loose bound variables `s..s+subst.len()` in store expression `root` directly from the native store,
+/// keeping subterms without loose variables in range as native handles and constructing changed nodes as plain Lean
+/// `Expr` objects without projecting intermediate handles.
+pub(in crate::elab::lean_meta) fn instantiate_native_expr<C: Core>(
+    rt: &mut Rt<H<C>>,
+    root: crate::expr::Expr,
+    s: u32,
+    subst: &[E<'_>],
+    rev: bool,
+) -> R<Obj<lean::Expr>> {
+    use crate::expr::E as Node;
+    let n = subst.len();
+    if n == 0 || s >= rt.elab().m.st_ref().ex.lbr(root) {
+        return Ok(super::super::handles::term(&mut rt.host, root));
+    }
+    let mut cache: FxHashMap<(u32, u32), Obj<lean::Expr>> = FxHashMap::default();
+    let mut stack = vec![(root, 0u32, false)];
+    while let Some((x, off, ready)) = stack.pop() {
+        let key = (x.0, off);
+        if cache.contains_key(&key) {
+            continue;
+        }
+        let s1 = s.checked_add(off);
+        let lbr = rt.elab().m.st_ref().ex.lbr(x);
+        if s1.is_none_or(|s1| s1 >= lbr) {
+            let o = super::super::handles::term(&mut rt.host, x);
+            cache.insert(key, o);
+            continue;
+        }
+        let s1 = s1.unwrap();
+        let node = rt.elab().m.st_ref().get(x);
+        if !ready {
+            match node {
+                Node::BVar(i) => {
+                    let k = (i - s1) as usize;
+                    let o = if k < n {
+                        let v = if rev { subst[n - 1 - k] } else { subst[k] };
+                        if off == 0 { v.to_owned() } else { lift(rt, v, 0, off)? }
+                    } else {
+                        mk_bvar(rt, i as usize - n)?
+                    };
+                    cache.insert(key, o);
+                }
+                Node::App(f, a) => {
+                    stack.push((x, off, true));
+                    stack.push((a, off, false));
+                    stack.push((f, off, false));
+                }
+                Node::Lam(_, _, t, b) | Node::Pi(_, _, t, b) => {
+                    stack.push((x, off, true));
+                    stack.push((b, off + 1, false));
+                    stack.push((t, off, false));
+                }
+                Node::Let(_, t, v, b, _) => {
+                    stack.push((x, off, true));
+                    stack.push((b, off + 1, false));
+                    stack.push((v, off, false));
+                    stack.push((t, off, false));
+                }
+                Node::Proj(_, _, y) | Node::MData(_, y) => {
+                    stack.push((x, off, true));
+                    stack.push((y, off, false));
+                }
+                _ => unreachable!("expression with loose bvars must be BVar or compound"),
+            }
+            continue;
+        }
+        let o = match node {
+            Node::App(f, a) => {
+                let (f, a) = (cache[&(f.0, off)].clone(), cache[&(a.0, off)].clone());
+                let data = app_data(rt, f.borrow(), a.borrow())?;
+                Obj::<lean::Expr>::app_impl(data, f, a)
+            }
+            Node::Lam(y, bi, t, b) | Node::Pi(y, bi, t, b) => {
+                let kind = if matches!(node, Node::Lam(..)) { LAM } else { FORALL };
+                let y = super::super::syntax::lean_name_owned(&mut rt.host, y);
+                let (t, b) = (cache[&(t.0, off)].clone(), cache[&(b.0, off + 1)].clone());
+                mk_binding(rt, kind, y, t, b, super::super::handles::bi_byte(bi) as u8)?
+            }
+            Node::Let(y, t, v, b, nondep) => {
+                let y = super::super::syntax::lean_name_owned(&mut rt.host, y);
+                let (t, v, b) = (
+                    cache[&(t.0, off)].clone(),
+                    cache[&(v.0, off)].clone(),
+                    cache[&(b.0, off + 1)].clone(),
+                );
+                mk_let(rt, y, t, v, b, nondep)?
+            }
+            Node::MData(kv, y) => {
+                let kv = super::super::handles::kvmap(&mut rt.host, kv)
+                    .borrow().downcast::<lean::KVMap>().expect("a KVMap").to_owned();
+                let y = cache[&(y.0, off)].clone();
+                mk_mdata(rt, kv, y)?
+            }
+            Node::Proj(s_name, j, y) => {
+                let s_name = super::super::syntax::lean_name_owned(&mut rt.host, s_name);
+                let j = super::super::handles::projection_index(&mut rt.host, j)
+                    .borrow().downcast::<Nat>().expect("a projection index").to_owned();
+                let y = cache[&(y.0, off)].clone();
+                mk_proj(rt, s_name, j, y)?
+            }
+            _ => unreachable!("leaf already resolved in pre-order"),
+        };
+        cache.insert(key, o);
+    }
+    Ok(cache[&(root.0, 0)].clone())
+}
+
 /// `Level.data` from its hash, depth and flags, refusing a depth `mkData` refuses.
 fn level_data_word(hash: u64, depth: u64, flags: u64) -> R<u64> {
     if depth >= 1 << 24 { return lean_rt::interp::trap("universe level depth is too big"); }
@@ -665,6 +773,50 @@ mod tests {
                     assert_eq!(v.nondep(rt).unwrap(), nondep);
                 }
             }
+            rt.host.set_test_elab(std::ptr::null_mut());
+        }).unwrap().join().unwrap();
+    }
+    #[test]
+    #[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
+    fn instantiate_native_expr_matches_terms_instantiate_without_local_handles() {
+        std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| {
+            super::super::super::set_imports(&["Lean".into()]);
+            let mut layer = super::super::super::Meta::<Native>::load().expect("meta image");
+            let mut elab = crate::elab::Elab::new(Native::new(crate::env::Store::empty(), crate::env::Env::new(Vec::new()), crate::info::Info::default()));
+            let closed = {
+                let n = elab.m.st().names.of("Inst.closed");
+                let c = elab.m.st().cnst(n, &[]);
+                elab.m.st().persist(c).unwrap()
+            };
+            let b0 = elab.m.st().bvar(0);
+            let b1 = elab.m.st().bvar(1);
+            let b2 = elab.m.st().bvar(2);
+            let app0 = elab.m.st().app(closed, b0);
+            let app1 = elab.m.st().app(app0, b1);
+            let binder = elab.m.st().names.of("x");
+            // Under one binder: b0 stays bound, b1 -> subst[0], b2 -> subst[1], b3 -> bvar(1) lowered.
+            let b3 = elab.m.st().bvar(3);
+            let lhs = elab.m.st().app(b0, b1);
+            let rhs = elab.m.st().app(b2, b3);
+            let inner = elab.m.st().app(lhs, rhs);
+            let lam = elab.m.st().lam(binder, crate::expr::BI::Default, app1, inner);
+            let root = elab.m.st().persist(lam).unwrap();
+            layer.rt.host.set_test_elab(&mut elab);
+            let rt = &mut layer.rt;
+            let f0 = mk_fvar(Obj::<lean::Name>::str(Obj::anonymous_impl(), Obj::<Str>::string_of("_f0")));
+            let f1 = mk_fvar(Obj::<lean::Name>::str(Obj::anonymous_impl(), Obj::<Str>::string_of("_f1")));
+            let handle = super::super::super::handles::term(&mut rt.host, root);
+            let subst = [f0.borrow(), f1.borrow()];
+            for rev in [false, true] {
+                let local_before = rt.host.hs.local_count();
+                let actual = instantiate_native_expr(rt, root, 0, &subst, rev).unwrap();
+                assert_eq!(rt.host.hs.local_count(), local_before, "native instantiation must not allocate local handles");
+                let expected = super::instantiate(rt, handle.borrow(), 0, &subst, rev).unwrap();
+                assert!(super::eq(rt, actual.borrow(), expected.borrow(), false).unwrap());
+                assert_eq!(expr_data(rt, actual.borrow()).unwrap(), expr_data(rt, expected.borrow()).unwrap());
+            }
+            drop((handle, f0, f1));
+            rt.host.hs.end_declaration();
             rt.host.set_test_elab(std::ptr::null_mut());
         }).unwrap().join().unwrap();
     }

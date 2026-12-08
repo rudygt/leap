@@ -17,6 +17,10 @@ pub struct Layout {
     pub module: Vec<bool>,
     /// The number of dependencies, which come first; the project's own modules follow.
     pub deps: usize,
+    /// End index (`>= deps`) of non-root dependency modules placed right after `0..deps` in canonical order
+    /// (matching [`crate::cli`]`::Workspace::dependency_set`), so a completed dependency build's kernel image
+    /// has the exact module indices the project build's dependency set will use.
+    pub dep_end: usize,
     /// The project's modules that cannot be built, each with why: it imports a module that is neither a project module
     /// before it nor in the dependency set, or one of these. They are not in the layout; a build that selects one fails.
     pub unbuildable: rustc_hash::FxHashMap<String, String>,
@@ -95,7 +99,8 @@ impl Layout {
             sourceless.push(!has_source);
         }
         let oleans = vec![None; names.len()];
-        Layout { deps: deps.modules.len(), names, imports, stock, files, module, unbuildable, sourceless, oleans }
+        let deps_len = deps.modules.len();
+        Layout { deps: deps_len, dep_end: deps_len, names, imports, stock, files, module, unbuildable, sourceless, oleans }
     }
 
     /// The layout of a build of the Lake plan `plan` over the dependency set `deps`: the set's modules in its order, then
@@ -113,7 +118,28 @@ impl Layout {
         for m in plan.modules.iter().filter(|m| in_set.contains(m.name.as_str())) {
             files[index[&m.name]] = m.file.clone();
         }
-        for m in plan.modules.iter().filter(|m| !in_set.contains(m.name.as_str())) {
+        // Place non-root dependency modules first in canonical order (matching `Workspace::dependency_set`) when none
+        // imports a root module, so the dependency build's kernel image has the exact module indices of the dependency set.
+        let remaining: Vec<&super::plan::Module> = plan.modules.iter().filter(|m| !in_set.contains(m.name.as_str())).collect();
+        let dep_mods: Vec<&super::plan::Module> = remaining.iter().copied().filter(|m| m.package != plan.root).collect();
+        let root_mods: Vec<&super::plan::Module> = remaining.iter().copied().filter(|m| m.package == plan.root).collect();
+        let root_names: rustc_hash::FxHashSet<&str> = root_mods.iter().map(|m| m.name.as_str()).collect();
+        let canonical_deps = !dep_mods.is_empty()
+            && dep_mods.iter().all(|m| m.imports.iter().all(|i| !root_names.contains(i.module.as_str())));
+        let ordered: Vec<&super::plan::Module> = if canonical_deps {
+            let dep_index: rustc_hash::FxHashMap<&str, usize> = dep_mods.iter().enumerate().map(|(k, m)| (m.name.as_str(), k)).collect();
+            let order = crate::artifact::canonical_order(
+                &(0..dep_mods.len()).collect::<Vec<_>>(),
+                &|k| dep_mods[k].imports.iter().filter_map(|i| dep_index.get(i.module.as_str()).copied()).collect(),
+                &|k| dep_mods[k].name.clone(),
+            );
+            order.into_iter().map(|k| dep_mods[k]).chain(root_mods).collect()
+        } else {
+            remaining
+        };
+        let mut dep_end = deps.modules.len();
+        let mut dep_all_buildable = canonical_deps;
+        for (pos, m) in ordered.into_iter().enumerate() {
             let own: Result<Vec<_>, String> = m.imports.iter().map(|i| match (index.get(&i.module), unbuildable.get(&i.module)) {
                 (Some(&j), _) => Ok((j, i.flags())),
                 (None, Some(why)) => Err(format!("{} imports {}, which cannot be built: {why}", m.name, i.module)),
@@ -129,11 +155,18 @@ impl Layout {
                     module.push(m.module);
                     sourceless.push(false);
                     oleans.push(m.olean.clone());
+                    if dep_all_buildable && pos < dep_mods.len() {
+                        dep_end = names.len();
+                    }
                 }
-                Err(why) => { unbuildable.insert(m.name.clone(), why); }
+                Err(why) => {
+                    if pos < dep_mods.len() { dep_all_buildable = false; }
+                    unbuildable.insert(m.name.clone(), why);
+                }
             }
         }
-        Layout { deps: deps.modules.len(), names, imports, stock, files, module, unbuildable, sourceless, oleans }
+        if !dep_all_buildable { dep_end = deps.modules.len(); }
+        Layout { deps: deps.modules.len(), dep_end, names, imports, stock, files, module, unbuildable, sourceless, oleans }
     }
 
     /// Stock's visibility rows of the project's modules (the stock export's `visibility.jsonl`), by stock index, to

@@ -112,29 +112,30 @@ impl Reading {
             return Err(Outside::TooLarge);
         }
         *fuel -= 1;
-        match &t.nodes[e as usize] {
-            Node::Sort(0) => Ok(self.prop),
-            Node::Sort(_) => Err(Outside::HigherUniverse),
-            Node::Bound(i) => ctx
+        let view = t.view_node(e);
+        match view {
+            crate::term::NodeView::Sort(0) => Ok(self.prop),
+            crate::term::NodeView::Sort(_) => Err(Outside::HigherUniverse),
+            crate::term::NodeView::Bound(i) => ctx
                 .len()
-                .checked_sub(*i as usize + 1)
+                .checked_sub(i as usize + 1)
                 .map(|i| ctx[i])
                 .ok_or(Outside::Unknown),
-            Node::Const(n, _) => self.constants.get(n).copied().ok_or(Outside::Unknown),
-            Node::App(f, a) => {
-                let f = self.eval(t, *f, ctx, fuel)?;
-                let a = self.eval(t, *a, ctx, fuel)?;
+            crate::term::NodeView::Const(n, _) => self.constants.get(&n).copied().ok_or(Outside::Unknown),
+            crate::term::NodeView::App(f, a) => {
+                let f = self.eval(t, f, ctx, fuel)?;
+                let a = self.eval(t, a, ctx, fuel)?;
                 self.application(f, a)
             }
-            Node::Let(_, v, b) => {
-                let v = self.eval(t, *v, ctx, fuel)?;
+            crate::term::NodeView::Let(_, v, b) => {
+                let v = self.eval(t, v, ctx, fuel)?;
                 ctx.push(v);
-                let result = self.eval(t, *b, ctx, fuel);
+                let result = self.eval(t, b, ctx, fuel);
                 ctx.pop();
                 result
             }
-            Node::Lam(a, b) | Node::Pi(a, b) => {
-                let a = self.eval(t, *a, ctx, fuel)?;
+            crate::term::NodeView::Lam(a, b) | crate::term::NodeView::Pi(a, b) => {
+                let a = self.eval(t, a, ctx, fuel)?;
                 let domain = self.sets.elements[a].clone();
                 if domain.len() > 6 {
                     return Err(Outside::TooLarge);
@@ -142,11 +143,11 @@ impl Reading {
                 let mut fibres = Vec::new();
                 for &x in &domain {
                     ctx.push(x);
-                    let y = self.eval(t, *b, ctx, fuel);
+                    let y = self.eval(t, b, ctx, fuel);
                     ctx.pop();
                     fibres.push(y?);
                 }
-                if matches!(t.nodes[e as usize], Node::Lam(..)) {
+                if matches!(view, crate::term::NodeView::Lam(..)) {
                     if fibres.iter().all(|&s| s == self.proof) {
                         return Ok(self.proof);
                     }

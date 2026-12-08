@@ -191,7 +191,7 @@ fn build_diagnostic(engine: &mut Engine<'_>, kind: DiagnosticKind) -> Result<Err
             let fn_type = engine.quote(ft)?;
             let mut prefix = m.e;
             for _ in 0..m.remaining {
-                if let Node::App(function, _) = *engine.view().node(prefix) {
+                if let NodeView::App(function, _) = engine.view().view_node(prefix) {
                     prefix = function;
                 }
             }

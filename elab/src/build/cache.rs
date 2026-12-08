@@ -1,4 +1,5 @@
 //! Build artifacts are keyed by the compiler build and immutable input-file identities.
+#![forbid(unsafe_code)]
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -645,7 +646,7 @@ mod tests {
         let mapped_path = project.0.join("mapped/data");
         std::fs::write(&mapped_path, b"snapshot").unwrap();
         let file = File::open(&mapped_path).unwrap();
-        let map = unsafe { memmap2::Mmap::map(&file).unwrap() };
+        let map = crate::artifact::map_immutable(&file).unwrap();
         drop(file);
         assert!(process_holds(&project.0.join("open")).unwrap());
         assert!(process_holds(&project.0.join("mapped")).unwrap());

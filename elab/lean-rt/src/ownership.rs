@@ -460,8 +460,8 @@ impl<H: crate::interp::Host> crate::interp::Rt<H> {
     pub(crate) fn check_function(&mut self, f: u32) {
         struct Res<'a, H: crate::interp::Host>(&'a mut crate::interp::Rt<H>, Vec<u32>);
         impl<H: crate::interp::Host> Resolve for Res<'_, H> {
-            fn fun(&mut self, name: crate::obj::O) -> u32 {
-                let g = self.0.fun_id(name);
+            fn fun(&mut self, name: crate::obj::Ref<'_, crate::views::Name>) -> u32 {
+                let g = self.0.fun_id_of(name);
                 self.1.push(g);
                 g
             }

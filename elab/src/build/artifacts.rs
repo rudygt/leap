@@ -46,6 +46,26 @@ impl Artifacts {
             dep_artifacts, direct, rank, present: vec![None; n], kernel: vec![None; n], partial_axioms }
     }
 
+    /// Drop the per-module graph tables (`names`, `direct`, `rank`, `dep_artifacts`) in a template before forking:
+    /// every forked worker rebuilds them from its extended layout in [`Artifacts::extended`], so keeping them in the
+    /// template only holds dead memory and causes workers to free inherited pages on replace.
+    pub(super) fn trim_for_template(&mut self) {
+        self.names = Vec::new();
+        self.direct = Vec::new();
+        self.rank = Vec::new();
+        self.dep_artifacts = Vec::new();
+    }
+
+    /// The artifacts over `layout`, which extends the layout these are over by modules after the same dependencies,
+    /// with the dependencies' environment and kernel entries these hold.
+    pub(super) fn extended(&self, set: &super::deps::DependencySet, layout: &Layout) -> Self {
+        assert_eq!(layout.deps, self.deps, "an extended layout has the same dependencies");
+        let mut a = Artifacts::new(self.dir.clone(), set, layout, self.partial_axioms.clone());
+        a.present[..self.deps].clone_from_slice(&self.present[..self.deps]);
+        a.kernel[..self.deps].clone_from_slice(&self.kernel[..self.deps]);
+        a
+    }
+
     /// Module `k` is in the environment, from the artifact `hash` of origin `origin`.
     pub(super) fn set(&mut self, k: usize, hash: Hash, origin: Origin) {
         self.present[k] = Some((hash, origin == Origin::StandIn));
@@ -54,6 +74,10 @@ impl Artifacts {
     /// Module `k`'s kernel section, of hash `hash`, is installed in the kernel.
     pub(super) fn set_kernel(&mut self, k: usize, hash: Hash) {
         self.kernel[k] = Some(hash);
+    }
+
+    pub(super) fn kernel_hash(&self, k: usize) -> Option<Hash> {
+        self.kernel[k]
     }
 
     pub(super) fn record_partial_axioms<'a>(&mut self, k: usize, st: &crate::env::Store,
@@ -198,8 +222,14 @@ pub(crate) fn seen_as_axioms(all: &[(u32, WireName)], modules: &crate::modules::
 
 /// The indices in `all` of the exported partial axioms a module of view `view` sees as axioms ([`seen_as_axioms`]).
 fn seen<'a>(all: &'a [(u32, WireName)], modules: &'a crate::modules::Modules, view: &'a crate::modules::ModuleSet) -> impl Iterator<Item = usize> + 'a {
+    let mut last: Option<(u32, bool)> = None;
     all.iter().enumerate().filter(move |&(_, &(owner, _))| {
+        if let Some((prev, vis)) = last && prev == owner {
+            return vis;
+        }
         let m = modules.index(modules.name(owner)).expect("known partial axiom owner");
-        view.contains(m) && !view.private(m)
+        let vis = view.contains(m) && !view.private(m);
+        last = Some((owner, vis));
+        vis
     }).map(|(i, _)| i)
 }

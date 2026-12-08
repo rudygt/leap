@@ -3,6 +3,7 @@
 //! and `bind` built directly, join points where branches share a continuation, `mut` variables rebound as `let`s and
 //! carried through loops and handlers in state tuples. The elements' terms are expanded as Lean's `do` elaborator
 //! expands them, after lifting their nested actions (`expand_term_macros`).
+#![forbid(unsafe_code)]
 mod control;
 mod control_info;
 mod do_match;
@@ -34,13 +35,13 @@ pub struct FixedScope {
 impl FixedScope {
     pub(super) fn from_lean(array: lean_rt::obj::Ref<'_>) -> Self {
         Self {
-            interpreted: (unsafe { lean_rt::obj::array_size(array.raw()) } != 0).then(|| array.to_owned()),
+            interpreted: (array.array_size() != 0).then(|| array.to_owned()),
             native: None,
         }
     }
 
     fn interpreted_len(&self) -> usize {
-        self.interpreted.as_ref().map_or(0, |a| unsafe { lean_rt::obj::array_size(a.borrow().raw()) })
+        self.interpreted.as_ref().map_or(0, |a| a.borrow().array_size())
     }
 
     pub(super) fn native_ids(&self) -> &[usize] {

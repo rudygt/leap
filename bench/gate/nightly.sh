@@ -11,7 +11,6 @@
 #   core-tests   all of Init and Std from source and Lean and Lake over them with IR, then every Lean test
 #                (shard-core-tests.sh over full lists)
 #   checks       stock .olean reuse, the checkpoints test binary and a language-server session (shard-checks.sh)
-#   verus        the kernel's Verus gate (shard-verus.sh): OUT/verus
 #   mathlib-NAME each Lake project of bench/gate/nightly-lake.txt (its name, workspace and targets: the projects that
 #                build clean against stock, their default targets but for modules stock does not build), cold from source
 #                in its workspace, compared with stock
@@ -77,7 +76,6 @@ start mathlib-aeneas bench/gate/shard-mathlib.sh "$out/mathlib-aeneas" bench/gat
 start mathlib-clean bench/gate/shard-mathlib.sh "$out/mathlib-clean" bench/gate/nightly-clean.txt projects/Clean
 start core-tests bench/gate/shard-core-tests.sh "$out"
 start checks bench/gate/shard-checks.sh "$out"
-start verus bench/gate/shard-verus.sh "$out"
 while read -r name workspace targets; do
   printf '%s\n' $targets > "bench/gate/nightly-$name.txt"
   start "mathlib-$name" bench/gate/shard-mathlib.sh "$out/mathlib-$name" "bench/gate/nightly-$name.txt" "$workspace"

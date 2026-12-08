@@ -1,11 +1,14 @@
+#![forbid(unsafe_code)]
 use super::*;
+use super::super::super as boundary;
+use super::super::super::test_util::{call_prim_obj, call_prim_scalar, empty_phm, force_ir};
+use lean_rt::typed::Value;
 
 #[test]
 #[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
 fn node_index_matches_ir_across_shared_goals() {
-    std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| unsafe {
+    std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| {
         type Native = crate::meta::Meta;
-        use super::super::super as boundary;
         boundary::set_imports(&["Lean".into()]);
         let mut layer = boundary::Meta::<Native>::load().expect("meta image");
         let rt = &mut layer.rt;
@@ -14,57 +17,43 @@ fn node_index_matches_ir_across_shared_goals() {
             "Lean.PersistentHashMap.find?._at_._private.Lean.Meta.Tactic.Grind.Types.0.Lean.Meta.Grind.hashRoot.spec_0._redArg",
             "_private.Lean.Meta.Tactic.Grind.Types.0.Lean.Meta.Grind.hashRoot",
             "_private.Lean.Meta.Tactic.Grind.Types.0.Lean.Meta.Grind.hasSameRoot",
-        ].map(|name| boundary::fun(rt, name));
-        for f in reference {
-            rt.fns[f as usize].kind = lean_rt::interp::Kind::Ir;
-            rt.fns[f as usize].host = false;
-        }
-        let empty = alloc_ctor(0, 1, 0);
-        ctor_set(empty, 0, lean_rt::prims::array::mk_array(&[bx(2); 32]));
-        let mut maps = [empty, empty];
-        inc(empty);
+        ].map(|name| {
+            let f = boundary::fun(rt, name);
+            force_ir(rt, f);
+            f
+        });
+        let empty = empty_phm();
+        let mut maps = [empty.clone(), empty];
         // Each separately allocated variable has pointer identity even for repeated names.
-        let exprs: Vec<_> = (0..64).map(|i| {
-            let var = alloc_ctor(1, 1, 8);
-            ctor_set(var, 0, lean_rt::images::mk_name(&format!("x{}", i % 5)));
-            var
+        let exprs: Vec<Obj> = (0..64).map(|i| {
+            Obj::ctor(1, [Obj::<lean_rt::views::Name>::of_str(&format!("x{}", i % 5)).erase()], 8)
         }).collect();
         let mut versions = Vec::new();
         for i in 0..128 {
-            let key = exprs[i % 62];
-            let rep = exprs[(i / 3) % 11];
-            let node = alloc_ctor(0, 3, 0);
-            for (j, e) in [key, key, rep].into_iter().enumerate() {
-                inc(e);
-                ctor_set(node, j, e);
-            }
-            inc(key);
-            inc(node);
-            maps[0] = rt.call(reference[0], &[maps[0] as u64, key as u64, node as u64]).unwrap() as O;
-            inc(key);
-            maps[1] = (insert::<Native>().typed().imp)(rt, &[maps[1] as u64, key as u64, node as u64]).unwrap() as O;
+            let key = &exprs[i % 62];
+            let rep = &exprs[(i / 3) % 11];
+            let node = Obj::ctor(0, [key.clone(), key.clone(), rep.clone()], 0);
+            maps[0] = rt.call_values(reference[0], vec![Value::Obj(maps[0].clone()), Value::Obj(key.clone()), Value::Obj(node.clone())]).unwrap();
+            maps[1] = call_prim_obj(rt, reference[0], insert::<Native>().typed(), vec![Value::Obj(maps[1].clone()), Value::Obj(key.clone()), Value::Obj(node)]);
             if i % 9 == 0 {
-                for map in maps { inc(map); }
-                versions.push(maps);
+                versions.push(maps.clone());
             }
         }
         versions.push(maps);
         for [expected, actual] in versions {
-            for (i, &e) in exprs.iter().enumerate() {
-                let lookup = rt.call_borrowing(reference[1], &[expected as u64, e as u64]).unwrap() as O;
-                let value = if is_scalar(lookup) { None } else { Some(ctor_get(lookup, 0)) };
-                assert_eq!(entry::<GrindENode>(Ref::from_raw(actual).cast(), Ref::from_raw(e).cast()).map(Ref::raw), value);
-                dec(lookup);
-                let hash = rt.call_borrowing(reference[2], &[expected as u64, e as u64]).unwrap();
-                assert_eq!((hash_root::<Native>().typed().imp)(rt, &[actual as u64, e as u64]).unwrap(), hash);
-                for &other in &[e, exprs[(i + 1) % exprs.len()], exprs[63]] {
-                    let same = rt.call_borrowing(reference[3], &[expected as u64, e as u64, other as u64]).unwrap();
-                    assert_eq!((same_root::<Native>().typed().imp)(rt, &[actual as u64, e as u64, other as u64]).unwrap(), same);
+            let actual_map: Ref<'_, PhmNode<Expr, GrindENode>> = actual.borrow().downcast().unwrap();
+            for (i, e) in exprs.iter().enumerate() {
+                let lookup = rt.call_values(reference[1], vec![Value::Obj(expected.clone()), Value::Obj(e.clone())]).unwrap();
+                let value = (!lookup.borrow().is_scalar()).then(|| lookup.borrow().field(0).addr());
+                let e_typed: Ref<'_, Expr> = e.borrow().downcast().unwrap();
+                assert_eq!(entry::<GrindENode>(actual_map, e_typed).map(Ref::addr), value);
+                let hash = rt.call_values_scalar(reference[2], vec![Value::Obj(expected.clone()), Value::Obj(e.clone())]).unwrap();
+                assert_eq!(call_prim_scalar(rt, reference[2], hash_root::<Native>().typed(), vec![Value::Obj(actual.clone()), Value::Obj(e.clone())]), hash);
+                for other in [e, &exprs[(i + 1) % exprs.len()], &exprs[63]] {
+                    let same = rt.call_values_scalar(reference[3], vec![Value::Obj(expected.clone()), Value::Obj(e.clone()), Value::Obj(other.clone())]).unwrap();
+                    assert_eq!(call_prim_scalar(rt, reference[3], same_root::<Native>().typed(), vec![Value::Obj(actual.clone()), Value::Obj(e.clone()), Value::Obj(other.clone())]), same);
                 }
             }
-            dec(expected);
-            dec(actual);
         }
-        for e in exprs { dec(e); }
     }).unwrap().join().unwrap();
 }

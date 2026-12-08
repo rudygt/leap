@@ -199,8 +199,8 @@ impl Input {
         Ok(())
     }
     fn valid_expr(&self, expr: Expr) -> Result<()> {
-        if self.t.nodes.try_get(expr as usize).is_none()
-            || self.t.meta.try_get(expr as usize).is_none()
+        if self.t.try_view_node(expr).is_none()
+            || self.t.try_meta_at(expr).is_none()
         {
             return Err("unknown expression handle".into());
         }

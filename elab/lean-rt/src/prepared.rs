@@ -11,10 +11,10 @@
 //! by operation indices, and literal objects by an image and an offset in it. The file's images are checked and its
 //! names resolved once per process; an entry is decoded when its function first runs. A function whose code is not in
 //! the store is prepared as before, and its entry is written by [`Rt::save_prepared`].
+#![forbid(unsafe_code)]
 use crate::interp::{Host, Kind, Rt};
 use crate::ir::*;
-use crate::native::{decode_name_temp, encode_name};
-use crate::obj::*;
+use crate::native::{decode_name_obj, encode_name};
 use crate::prog::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -213,7 +213,7 @@ impl<H: Host> Rt<H> {
     /// The image of `f`'s declaration.
     fn prepared_image(&self, f: u32) -> Option<u32> {
         let st = self.prepared.as_ref()?;
-        st.image_of(self.fns[f as usize].head.as_ref()?.source() as usize)
+        st.image_of(self.fns[f as usize].head.as_ref()?.source_addr())
     }
 
     /// `f`'s code from the store, if it has it for the images loaded.
@@ -287,7 +287,7 @@ impl<H: Host> Rt<H> {
         let mut images: Vec<u32> = vec![i];
         for &g in callees.iter().chain(inlined) {
             if let Some(h) = &self.fns[g as usize].head
-                && let Some(j) = st.image_of(h.source() as usize)
+                && let Some(j) = st.image_of(h.source_addr())
             {
                 index_of(&mut images, j);
             }
@@ -326,7 +326,7 @@ impl<H: Host> Rt<H> {
             // that none drops what another added meanwhile.
             let lock = std::fs::File::create(st.path(i).with_extension("lock")).ok();
             if let Some(l) = &lock {
-                unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(l), libc::LOCK_EX) };
+                let _ = l.lock();
             }
             let mut file = st.read(i);
             // A file written for other versions of the images it depends on starts over; one this process has not loaded
@@ -384,13 +384,10 @@ impl<H: Host> Rt<H> {
 
     /// The function of an encoded name, registered if it is new.
     fn fun_by_encoded(&mut self, p: &[u8]) -> u32 {
-        let n = unsafe { decode_name_temp(p.as_ptr()) };
-        match self.find(n) {
-            Some(f) => {
-                dec(n);
-                f
-            }
-            None => self.fun_id(n),
+        let n = decode_name_obj(p);
+        match self.find_name(n.borrow()) {
+            Some(f) => f,
+            None => self.fun_id_of(n.borrow()),
         }
     }
 }

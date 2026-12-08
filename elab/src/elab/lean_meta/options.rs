@@ -1,4 +1,5 @@
 //! Options at native/Lean entry points and re-entry: source scopes extend the enclosing Lean snapshot.
+#![forbid(unsafe_code)]
 use crate::elab::lean_meta::lend::Lend as _;
 use super::{MetaHost, env};
 use crate::core::Core;
@@ -72,11 +73,9 @@ impl BranchScopeOptions {
     pub(in crate::elab) fn capture<C: Core>(rt: &mut Rt<MetaHost<C>>) -> R<Self> {
         let scope = rt.elab().scope.options.clone();
         let mut publish = |value: Ref<'_, lean::Options>| -> R<PublishedObj<lean_rt::views::Options>> {
-            let lasting = <MetaHost<C> as Host>::retain_cell_value(rt, value.raw(), bx(0))?;
-            // Options contain DataValues, with no local handles or runtime-specific payloads. Conversion certifies
-            // the object before shared reference counting is enabled.
-            let shared = unsafe { PublishedObj::new(Obj::from_raw(lasting).cast()) };
-            Ok(shared)
+            let lasting = <MetaHost<C> as Host>::retain_cell_value(rt, value.erase(), bx(0) as usize)?;
+            let lasting = lasting.downcast::<lean_rt::views::Options>().map_err(lean_rt::interp::Trap)?;
+            PublishedObj::pure(lasting).map_err(lean_rt::interp::Trap)
         };
         let snapshot = scope.snapshot.as_ref().map(|(value, prefix, seq)| {
             publish(value.borrow()).map(|shared| (shared, *prefix, *seq))
@@ -139,7 +138,7 @@ impl ScopeOptions {
 fn find<'a, V>(mut tree: Ref<'a, lean::TreeImpl<lean::Name, V>>, key: Ref<'_, lean::Name>) -> Option<Ref<'a, V>> {
     loop {
         let lean::TreeImplView::Inner(node) = tree.view() else { return None };
-        match lean_rt::name::name_quick_cmp(key.erase(), node.k().erase()) {
+        match lean_rt::name::quick_cmp(key, node.k()) {
             std::cmp::Ordering::Less => tree = node.l(),
             std::cmp::Ordering::Greater => tree = node.r(),
             std::cmp::Ordering::Equal => return Some(node.v()),
@@ -168,13 +167,6 @@ pub(super) fn bool_in(opts: Ref<'_, lean::Options>, name: Ref<'_, lean::Name>, d
         Some(lean::DataValueView::OfBool(b)) => b.v(),
         _ => default,
     }
-}
-
-/// [`bool_in`] of raw options and name, both borrowed, for env.rs's raw callers.
-pub(super) fn bool_value(opts: O, name: O, default: u64) -> u64 {
-    // SAFETY: the caller's options and option name, borrowed.
-    let (opts, name) = unsafe { (Ref::from_raw(opts).cast(), Ref::from_raw(name).cast()) };
-    bool_in(opts, name, default != 0) as u64
 }
 
 /// `Option.get opts opt` of a `Nat` option: its value in `opts`, else its default.
@@ -261,10 +253,10 @@ pub(super) fn apply_module<C: Core>(rt: &mut Rt<MetaHost<C>>, environment: &env:
 /// Set the package supplied by Lake in the current module's environment.
 pub(super) fn install_package<C: Core>(rt: &mut Rt<MetaHost<C>>, environment: env::State) -> R<env::State> {
     let setup = rt.host.file_setup.as_ref().expect("prepared file setup").1.clone();
-    let output = env::State(lean_rt::calls::install_module_package(rt, environment.ref_handle().to_owned(), setup)?.into_raw());
-    let changed = env::changed_extensions(rt, environment.0, output.0)?;
+    let output = env::State::from(lean_rt::calls::install_module_package(rt, environment.ref_handle().to_owned(), setup)?.erase());
+    let changed = env::changed_extensions(rt, environment.ref_handle(), super::env::Env::of(output.ref_handle())?)?;
     let indices: Vec<_> = changed.into_iter().map(|(_, _, index)| index).collect();
-    env::carry(rt, output.0, &indices)?;
+    env::carry(rt, super::env::Env::of(output.ref_handle())?, &indices)?;
     Ok(output)
 }
 
@@ -416,29 +408,34 @@ pub(super) fn with_core<C: Core, T>(rt: &mut Rt<MetaHost<C>>, ctx: Ref<'_, lean:
 }
 
 pub(super) fn with_core_rt<C: Core, T>(rt: &mut Rt<MetaHost<C>>, ctx: Ref<'_, lean::CoreContext>, csref: Ref<'_, lean_rt::view::StRef<lean::CoreState>>, f: impl FnOnce(&mut Rt<MetaHost<C>>) -> R<T>) -> R<T> {
-    let state = csref.raw();
     // The records of what Lean code dropped with an environment the caller went back from (`SavedState.restore`) leave
     // before the work, which takes its records in a layer of its own; the engine does not see its constants
     // (`enter_caller`).
-    let env = super::boundary::state_env(csref);
-    let engine = env::engine_environment(env);
+    let (engine, epoch) = {
+        let env = super::boundary::state_env(csref);
+        let e = super::env::Env::of(env.borrow())?;
+        (e.engine(), e.epoch())
+    };
     if engine {
-        super::layers::select_environment(rt, env, super::layers::Selection::After(0)).map_err(lean_rt::interp::Trap)?;
-        super::take_up_before_native(rt, state)?;
+        super::layers::select_environment(rt, epoch, super::layers::Selection::After(0)).map_err(lean_rt::interp::Trap)?;
+        super::take_up_before_native(rt, csref)?;
     }
     let opts = lean_rt::calls::core_options(rt, ctx)?;
-    let outer = rt.host.core_state.replace(Some(state));
+    let outer = rt.host.replace_core_state(Some(csref.to_owned()));
     // The native elaborator names auxiliary declarations with the caller's generator, and gives it back advanced.
     super::boundary::decl_ngen_from_core(&mut rt.host, csref)?;
-    super::frame::take_macro_scope(state)?;
+    super::frame::take_macro_scope(csref)?;
     // In the environment of the caller's Core state.
     let env = super::boundary::state_env(csref);
-    if engine {
-        env::select_constants_epoch(rt, env);
-    }
-    let exporting = rt.elab().replace_exporting(env::exporting(env));
-    let caller = super::messages::Caller::Core(state);
-    let scope = (rt.host.message_scope != Some(caller)).then(|| super::messages::enter(rt, caller));
+    let exporting = {
+        let checked = super::env::Env::of(env.borrow())?;
+        if engine {
+            env::select_constants_epoch(rt, checked);
+        }
+        rt.elab().replace_exporting(checked.exporting())
+    };
+    let caller = super::messages::Caller::Core(csref.to_owned());
+    let scope = (rt.host.message_scope.as_ref() != Some(&caller)).then(|| super::messages::enter(rt, caller));
     let outer_frames = std::mem::take(&mut rt.host.exts.frames_epoch);
     let layer = engine.then(|| super::layers::enter(rt));
     let depth = super::boundary::core_recursion_depth(ctx);
@@ -454,21 +451,19 @@ pub(super) fn with_core_rt<C: Core, T>(rt: &mut Rt<MetaHost<C>>, ctx: Ref<'_, le
     });
     // Lean code inside a term elaborator and a command shares the caller's environment with native work.
     let share_extensions = engine && super::file_build();
-    let view = super::enter_caller(rt, state);
-    let result = super::overlay::with(rt, env, |rt| if share_extensions { env::with_caller_extensions(rt, state, run) } else { run(rt) });
+    let view = super::enter_caller(rt, csref);
+    let result = super::overlay::with(rt, env, |rt| if share_extensions { env::with_caller_extensions(rt, csref, run) } else { run(rt) });
     super::leave_caller(rt, view);
-    if engine {
-        env::adopt_frames_epoch(rt, state);
-    }
-    if let Some(layer) = layer {
-        super::layers::leave_into(rt, layer, state);
-    }
+    let adopted = if engine { env::adopt_frames_epoch(rt, csref) } else { Ok(()) };
+    let left = match layer { Some(layer) => super::layers::leave_into(rt, layer, csref), None => Ok(()) };
     rt.host.exts.frames_epoch = outer_frames;
     let messages = scope.map(|s| super::messages::leave(rt, s)).transpose();
     rt.elab().set_exporting(exporting);
     let ngen = super::boundary::decl_ngen_to_core(rt, csref);
-    let scope = ngen.and_then(|()| super::frame::give_macro_scope(rt, state));
-    rt.host.core_state.set(outer);
+    let scope = ngen.and_then(|()| super::frame::give_macro_scope(rt, csref));
+    rt.host.replace_core_state(outer);
+    adopted?;
+    left?;
     messages?;
     scope?;
     result?

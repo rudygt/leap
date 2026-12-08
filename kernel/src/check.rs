@@ -69,7 +69,7 @@ fn declaration_error(error: Error, terms: &Terms, d: &Decl, value: Option<Expr>)
     if !error.is_unknown_local() {
         return error;
     }
-    let expr = if terms.meta[d.ty as usize].free != 0 {
+    let expr = if terms.has_free_at(d.ty) {
         d.ty
     } else {
         value.unwrap_or(d.ty)
@@ -227,16 +227,16 @@ impl<'a> Checker<'a> {
             return format!("#{e}");
         }
         let sub = |e| self.show(e, depth - 1);
-        match &self.en.t.nodes[e as usize] {
+        match self.en.t.unpack(e) {
             Node::Bound(i) => format!("b{i}"),
             Node::Free(i) => format!("x{i}"),
-            Node::Sort(l) => format!("Sort({:?})", self.en.t.u.levels[*l as usize]),
-            Node::Const(n, us) => format!("{}.{us:?}", self.en.env.names()[*n as usize]),
-            Node::App(f, a) => format!("({} {})", sub(*f), sub(*a)),
-            Node::Pi(a, b) => format!("(Pi {} {})", sub(*a), sub(*b)),
-            Node::Lam(a, b) => format!("(fun {} {})", sub(*a), sub(*b)),
-            Node::Let(a, v, b) => format!("(let {} := {}; {})", sub(*a), sub(*v), sub(*b)),
-            Node::Proj(n, i, a) => format!("{}.{}({})", self.en.env.names()[*n as usize], i, sub(*a)),
+            Node::Sort(l) => format!("Sort({:?})", self.en.t.u.levels[l as usize]),
+            Node::Const(n, us) => format!("{}.{us:?}", self.en.env.names()[n as usize]),
+            Node::App(f, a) => format!("({} {})", sub(f), sub(a)),
+            Node::Pi(a, b) => format!("(Pi {} {})", sub(a), sub(b)),
+            Node::Lam(a, b) => format!("(fun {} {})", sub(a), sub(b)),
+            Node::Let(a, v, b) => format!("(let {} := {}; {})", sub(a), sub(v), sub(b)),
+            Node::Proj(n, i, a) => format!("{}.{}({})", self.en.env.names()[n as usize], i, sub(a)),
             Node::Nat(n) => n.to_string(),
             Node::Str(s) => format!("{s:?}"),
         }
@@ -263,8 +263,8 @@ impl<'a> Checker<'a> {
     }
     /// The index of local `v`.
     fn free(&self, v: Expr) -> u32 {
-        match self.en.t.nodes[v as usize] {
-            Node::Free(i) => i,
+        match self.en.t.view_node(v) {
+            NodeView::Free(i) => i,
             _ => unreachable!(),
         }
     }
@@ -303,7 +303,7 @@ impl<'a> Checker<'a> {
             return body;
         }
         for &v in vars.iter().rev() {
-            let Node::Free(i) = self.en.t.nodes[v as usize] else {
+            let NodeView::Free(i) = self.en.t.view_node(v) else {
                 unreachable!()
             };
             body = self.en.t.abstract_free(body, i, 0);
@@ -327,7 +327,7 @@ impl<'a> Checker<'a> {
     ) -> Result<(Vec<Expr>, Expr)> {
         let mut values = Vec::new();
         let mut body = e;
-        while let Node::Pi(a, b) = self.en.t.nodes[body as usize] {
+        while let NodeView::Pi(a, b) = self.en.t.view_node(body) {
             let domain = self.en.t.subst_many(a, &values);
             let Some(v) = next(self, values.len(), domain, body)? else {
                 break;
@@ -355,7 +355,7 @@ impl<'a> Checker<'a> {
     /// head normal form must be a literal `Sort`, as in Lean's `ensure_sort`.
     pub(crate) fn ensure_sort(&mut self, e: Expr) -> Result<Level> {
         let w = self.whnf(e)?;
-        if let Node::Sort(l) = self.en.t.nodes[w as usize] {
+        if let NodeView::Sort(l) = self.en.t.view_node(w) {
             Ok(l)
         } else {
             let lctx = self.local_context();
@@ -368,7 +368,7 @@ impl<'a> Checker<'a> {
     /// The source node, domain and body (with loose bound variable 0) of a function type.
     pub(crate) fn pi(&mut self, e: Expr) -> Result<(Expr, Expr, Expr)> {
         let w = self.whnf(e)?;
-        if let Node::Pi(a, b) = self.en.t.nodes[w as usize] {
+        if let NodeView::Pi(a, b) = self.en.t.view_node(w) {
             Ok((w, a, b))
         } else {
             let lctx = self.local_context();
@@ -430,12 +430,12 @@ impl<'a> Checker<'a> {
     /// or literal, or an application of a constant that neither unfolds nor
     /// eliminates, or of a local without a value.
     fn is_whnf(&self, e: Expr) -> bool {
-        match self.en.t.nodes[e as usize] {
-            Node::Pi(..) | Node::Lam(..) | Node::Sort(_) | Node::Nat(_) | Node::Str(_) => true,
-            Node::App(..) | Node::Const(..) | Node::Free(_) => {
+        match self.en.t.view_node(e) {
+            NodeView::Pi(..) | NodeView::Lam(..) | NodeView::Sort(_) | NodeView::Nat | NodeView::Str => true,
+            NodeView::App(..) | NodeView::Const(..) | NodeView::Free(_) => {
                 let (head, _) = self.en.t.head_arity(e);
-                match self.en.t.nodes[head as usize] {
-                    Node::Const(n, _) => matches!(
+                match self.en.t.view_node(head) {
+                    NodeView::Const(n, _) => matches!(
                         self.en.env.decls().get(&n).map(|d| &d.kind),
                         Some(
                             Kind::Inductive { .. }
@@ -444,7 +444,7 @@ impl<'a> Checker<'a> {
                                 | Kind::Opaque
                         )
                     ),
-                    Node::Free(i) => self
+                    NodeView::Free(i) => self
                         .en
                         .locals()
                         .get(i as usize)

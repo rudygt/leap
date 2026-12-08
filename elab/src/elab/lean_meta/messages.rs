@@ -1,5 +1,6 @@
 //! A callback sees its caller's persistent Lean message log, including edits and captures.
 //! Native checkpoints retain that same value and the rendered diagnostics for the module.
+#![forbid(unsafe_code)]
 use super::*;
 use crate::elab::log::{Message, MessageLog, Severity};
 use crate::expr::Expr;
@@ -168,7 +169,7 @@ pub(super) enum Action {
 
 impl Action {
     fn retain<C: Core>(self, rt: &mut Rt<MetaHost<C>>) -> RuntimeResult<Self> {
-        let mut keep = |value: env::State| env::retain_value(rt, value.ref_handle()).map(|v| env::State(v.into_raw()));
+        let mut keep = |value: env::State| env::retain_value(rt, value.ref_handle()).map(env::State::from);
         Ok(match self {
             Self::Throw(action) => Self::Throw(keep(action)?),
             Self::Ambiguity(causes) => Self::Ambiguity(causes),
@@ -183,7 +184,7 @@ impl Action {
             Self::Throw(action) => Ok(action.clone()),
             Self::Ambiguity(causes) => boundary::ambiguity_action(rt, causes),
             Self::Rewrite { cause, function, arguments } => {
-                let cause = env::State(cause.data(rt)?.into_raw());
+                let cause = env::State::from(cause.data(rt)?);
                 let action = boundary::meta_action(rt, "Leap.raiseDiagnostic", &mut vec![cause])?;
                 let mut fixed = vec![action];
                 fixed.extend(arguments.iter().cloned());
@@ -407,54 +408,66 @@ pub(in crate::elab) struct LeanMessageLog(Obj<lean::MessageLog>);
 pub(in crate::elab) struct LeanSnapshotTasks(Obj<Tasks>);
 
 /// The suspended Lean caller owns the state reference for the duration of the native call.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Caller { Core(O), Command(O) }
+#[derive(Clone)]
+pub(super) enum Caller {
+    Core(Obj<lean_rt::view::StRef<lean::CoreState>>),
+    Command(Obj<lean_rt::view::StRef<lean::CommandState>>),
+}
+
+impl PartialEq for Caller {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Core(a), Self::Core(b)) => a.borrow().same(b.borrow()),
+            (Self::Command(a), Self::Command(b)) => a.borrow().same(b.borrow()),
+            _ => false,
+        }
+    }
+}
+impl Eq for Caller {}
 
 impl Caller {
-    pub(super) fn cell(self) -> O { match self { Self::Core(cell) | Self::Command(cell) => cell } }
-
-    fn get<C: Core>(self, rt: &mut Rt<MetaHost<C>>) -> RuntimeResult<Obj<lean::MessageLog>> {
+    fn get<C: Core>(&self, rt: &mut Rt<MetaHost<C>>) -> RuntimeResult<Obj<lean::MessageLog>> {
         // The suspended caller keeps its state reference alive for the native call.
         let log = match self {
             Self::Core(cell) => {
-                let state = super::boundary::lent_cell::<lean::CoreState>(cell).get_owned();
+                let state = cell.borrow().get_owned();
                 lean_rt::calls::core_state_messages(rt, state.borrow())?
             }
             Self::Command(cell) => {
-                let state = super::boundary::lent_cell::<lean::CommandState>(cell).get_owned();
+                let state = cell.borrow().get_owned();
                 lean_rt::calls::command_state_messages(rt, state.borrow())?
             }
         };
         Ok(log)
     }
 
-    fn set<C: Core>(self, rt: &mut Rt<MetaHost<C>>, log: LeanMessageLog) -> RuntimeResult<()> {
+    fn set<C: Core>(&self, rt: &mut Rt<MetaHost<C>>, log: LeanMessageLog) -> RuntimeResult<()> {
         let log = log.0;
         match self {
-            Self::Core(cell) => super::boundary::lent_cell::<lean::CoreState>(cell).take_with(rt, |rt, state| Ok((lean_rt::calls::set_core_messages(rt, state, log)?, ()))),
-            Self::Command(cell) => super::boundary::lent_cell::<lean::CommandState>(cell).take_with(rt, |rt, state| Ok((lean_rt::calls::set_command_messages(rt, state, log)?, ()))),
+            Self::Core(cell) => cell.borrow().take_with(rt, |rt, state| Ok((lean_rt::calls::set_core_messages(rt, state, log)?, ()))),
+            Self::Command(cell) => cell.borrow().take_with(rt, |rt, state| Ok((lean_rt::calls::set_command_messages(rt, state, log)?, ()))),
         }
     }
 
-    fn get_tasks<C: Core>(self, rt: &mut Rt<MetaHost<C>>) -> RuntimeResult<Obj<Tasks>> {
+    fn get_tasks<C: Core>(&self, rt: &mut Rt<MetaHost<C>>) -> RuntimeResult<Obj<Tasks>> {
         let tasks = match self {
             Self::Core(cell) => {
-                let state = super::boundary::lent_cell::<lean::CoreState>(cell).get_owned();
+                let state = cell.borrow().get_owned();
                 lean_rt::calls::core_state_snapshot_tasks(rt, state.borrow())?
             }
             Self::Command(cell) => {
-                let state = super::boundary::lent_cell::<lean::CommandState>(cell).get_owned();
+                let state = cell.borrow().get_owned();
                 lean_rt::calls::command_state_snapshot_tasks(rt, state.borrow())?
             }
         };
         Ok(tasks)
     }
 
-    fn set_tasks<C: Core>(self, rt: &mut Rt<MetaHost<C>>, tasks: LeanSnapshotTasks) -> RuntimeResult<()> {
+    fn set_tasks<C: Core>(&self, rt: &mut Rt<MetaHost<C>>, tasks: LeanSnapshotTasks) -> RuntimeResult<()> {
         let tasks = tasks.0;
         match self {
-            Self::Core(cell) => super::boundary::lent_cell::<lean::CoreState>(cell).take_with(rt, |rt, state| Ok((lean_rt::calls::set_core_snapshot_tasks(rt, state, tasks)?, ()))),
-            Self::Command(cell) => super::boundary::lent_cell::<lean::CommandState>(cell).take_with(rt, |rt, state| Ok((lean_rt::calls::set_command_snapshot_tasks(rt, state, tasks)?, ()))),
+            Self::Core(cell) => cell.borrow().take_with(rt, |rt, state| Ok((lean_rt::calls::set_core_snapshot_tasks(rt, state, tasks)?, ()))),
+            Self::Command(cell) => cell.borrow().take_with(rt, |rt, state| Ok((lean_rt::calls::set_command_snapshot_tasks(rt, state, tasks)?, ()))),
         }
     }
 }
@@ -479,13 +492,13 @@ pub(super) fn leave<C: Core>(rt: &mut Rt<MetaHost<C>>, saved: SavedScope) -> Run
 /// The command's snapshot tasks as Lean code running now sees them: the native elaborator's, else its Lean caller's.
 pub(super) fn current_snapshot_tasks<C: Core>(rt: &mut Rt<MetaHost<C>>) -> RuntimeResult<Obj<Tasks>> {
     if let Some(tasks) = &rt.elab().messages.snapshot_tasks { return Ok(tasks.0.clone()); }
-    if let Some(caller) = rt.host.message_scope { return caller.get_tasks(rt); }
+    if let Some(caller) = rt.host.message_scope.clone() { return caller.get_tasks(rt); }
     Ok(Obj::array_of(std::iter::empty()))
 }
 
 pub(super) fn current<C: Core>(rt: &mut Rt<MetaHost<C>>) -> RuntimeResult<Obj<lean::MessageLog>> {
     if let Some(log) = &rt.elab().messages.lean { return Ok(log.0.clone()); }
-    if let Some(caller) = rt.host.message_scope { return caller.get(rt); }
+    if let Some(caller) = rt.host.message_scope.clone() { return caller.get(rt); }
     lean_rt::calls::message_log_empty(rt)
 }
 
@@ -501,25 +514,26 @@ pub(super) fn current_logs<C: Core>(rt: &mut Rt<MetaHost<C>>) -> RuntimeResult<R
 }
 
 /// Expose native writes before re-entering a suspended Lean callback on its original state cell.
-pub(super) fn resume_core<C: Core>(rt: &mut Rt<MetaHost<C>>, cell: O) -> RuntimeResult<Resumed> {
-    let caller = Caller::Core(cell);
+pub(super) fn resume_core<C: Core>(rt: &mut Rt<MetaHost<C>>, cell: Ref<'_, lean_rt::view::StRef<lean::CoreState>>) -> RuntimeResult<Resumed> {
+    let caller = Caller::Core(cell.to_owned());
     let messages = current(rt)?;
-    if rt.host.message_scope != Some(caller) || rt.elab().messages.lean.is_some() {
+    if rt.host.message_scope.as_ref() != Some(&caller) || rt.elab().messages.lean.is_some() {
         caller.set(rt, LeanMessageLog(messages.clone()))?;
     }
     let tasks = current_snapshot_tasks(rt)?;
-    if rt.host.message_scope != Some(caller) || rt.elab().messages.snapshot_tasks.is_some() {
+    if rt.host.message_scope.as_ref() != Some(&caller) || rt.elab().messages.snapshot_tasks.is_some() {
         caller.set_tasks(rt, LeanSnapshotTasks(tasks.clone()))?;
     }
     Ok(Resumed { messages, tasks })
 }
 
-pub(super) fn finish_core<C: Core>(rt: &mut Rt<MetaHost<C>>, initial: Resumed, cell: O) -> RuntimeResult<()> {
-    let log = Caller::Core(cell).get(rt)?;
+pub(super) fn finish_core<C: Core>(rt: &mut Rt<MetaHost<C>>, initial: Resumed, cell: Ref<'_, lean_rt::view::StRef<lean::CoreState>>) -> RuntimeResult<()> {
+    let caller = Caller::Core(cell.to_owned());
+    let log = caller.get(rt)?;
     if !log.borrow().same(initial.messages.borrow()) {
         install(rt, log.borrow())?;
     }
-    let tasks = Caller::Core(cell).get_tasks(rt)?;
+    let tasks = caller.get_tasks(rt)?;
     if !tasks.borrow().same(initial.tasks.borrow()) {
         rt.elab().messages.snapshot_tasks = Some(LeanSnapshotTasks(tasks));
     }
@@ -538,7 +552,7 @@ pub(super) fn run_frame<C: Core, T>(
         let epoch0 = rt.host.exts.newest_epoch();
         let spec = frame::current_scope_spec(rt, frame::FrameIn { lctx, roots, ref_stx, command: false })?;
         let out = run(rt, spec.clone())?;
-        let env0 = env::State(spec.borrow().env().to_owned().into_raw());
+        let env0 = env::State::of(spec.borrow().env());
         let mut ran = frame::finish(rt, &env0, out, epoch0)?;
         Ok(ran.check().map(|()| ran.value().to_owned()))
     })();
@@ -690,7 +704,7 @@ lean_rt::prim! {
 pub(in crate::elab) fn has_errors<C: Core>(el: &mut Elab<C>) -> R<bool> {
     if el.messages.lean.is_some() { return Ok(el.messages.has_errors()); }
     if Meta::<C>::loaded() && let Some(mut meta) = Meta::enter(el)
-        && meta.reentered() && let Some(caller) = meta.rt.host.message_scope
+        && meta.reentered() && let Some(caller) = meta.rt.host.message_scope.clone()
     {
         let rt = &mut meta.rt;
         let result = caller.get(rt).and_then(|log| lean_rt::calls::message_log_has_errors(rt, log.borrow()));
@@ -1170,9 +1184,9 @@ mod tests {
             }).unwrap();
             let state = lean_rt::calls::frame_spec_core_state(rt, spec.borrow(), Erased).unwrap();
             let cell = rt.new_ref(state);
-            let caller = Caller::Core(cell.borrow().raw());
+            let caller = Caller::Core(cell.clone());
             let before = current(rt).unwrap();
-            let saved = enter(rt, caller);
+            let saved = enter(rt, Caller::Core(cell.clone()));
             assert!(current(rt).unwrap().borrow().same(before.borrow()));
             assert!(rt.elab().has_errors().unwrap());
             let rows = lean_rt::calls::message_log_to_array(rt, before.borrow()).unwrap();

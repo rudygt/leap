@@ -116,7 +116,7 @@ impl<C: Core> Elab<C> {
             }
             E::FVar(x) => {
                 todo.extend(args.iter().rev());
-                Key::FVar(x, args.len() as u32)
+                Key::FVar(self.m.st_ref().fvar_root(x), args.len() as u32)
             }
             _ => Key::Other,
         }
@@ -128,7 +128,7 @@ impl<C: Core> Elab<C> {
         match self.m.st_ref().get(f) {
             E::Nat(_) | E::BigNat(_) | E::Str(_) => self.lit_key(f).expect("a literal"),
             E::Const(c, _) => Key::Const(c, n),
-            E::FVar(x) => Key::FVar(x, n),
+            E::FVar(x) => Key::FVar(self.m.st_ref().fvar_root(x), n),
             E::Pi(..) => Key::Arrow,
             _ => Key::Other,
         }

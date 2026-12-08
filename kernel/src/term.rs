@@ -5,7 +5,7 @@ use crate::arena::{Arena, Interner};
 use rustc_hash::FxHashMap;
 
 pub type Expr = u32;
-pub(crate) use crate::scope_backend::{ALL_VARIABLES, Meta};
+pub(crate) use crate::scope_backend::{ALL_VARIABLES, Meta, NodeView};
 pub type Level = u32;
 pub type Name = u32;
 
@@ -129,10 +129,6 @@ impl Terms {
     pub(crate) fn leased(&self) -> bool {
         self.scope.nodes.leased()
     }
-    /// The frozen node prefix, lent for the duration of a borrow.
-    pub(crate) fn base_nodes(&self) -> &crate::storage::Base<Node> {
-        self.scope.nodes.base()
-    }
     pub(crate) fn new() -> Self {
         Self::default()
     }
@@ -169,7 +165,7 @@ impl Terms {
         self.u.freeze();
     }
     pub(crate) fn checkpoint(&self) -> (usize, usize) {
-        (self.nodes.len(), self.u.levels.len())
+        (self.node_len(), self.u.levels.len())
     }
     pub(crate) fn rewind(&mut self, (nodes, levels): (usize, usize)) {
         self.rewind_nodes(nodes);
@@ -189,36 +185,23 @@ impl Terms {
             .expect("expression construction exhausted its representation or used an invalid child")
     }
     pub(crate) fn import_node(&mut self, n: Node) -> Expr {
-        let e = self
-            .scope
-            .import(n, &self.u.levels)
-            .expect("expression import exhausted its representation or used an invalid child");
-        e
+        self.import_node_with_hints(n, true)
+    }
+    pub(crate) fn import_node_with_hints(&mut self, n: Node, use_hints: bool) -> Expr {
+        self.scope
+            .import(n, &self.u.levels, use_hints)
+            .expect("expression import exhausted its representation or used an invalid child")
     }
     /// Append an imported application or binder whose children are stored,
     /// with the metadata `import_node` computes for it. Unlike leaves, such
     /// nodes are not shared with equal ones.
     #[inline(always)]
     pub(crate) fn import_compound(&mut self, n: Node) -> Expr {
-        let (a, b, binder) = match n {
-            Node::App(a, b) => (a, b, false),
-            Node::Lam(a, b) | Node::Pi(a, b) => (a, b, true),
-            _ => unreachable!("import_compound of a leaf"),
-        };
-        let tail = self.scope.meta.unfrozen_tail();
-        let (a, b) = if !tail.is_empty() {
-            (tail[a as usize], tail[b as usize])
-        } else {
-            (self.scope.meta[a as usize], self.scope.meta[b as usize])
-        };
-        // Exports have no locals.
-        let meta = a.combine(b, binder, 0);
-        self.scope.append(n, meta)
+        self.scope.import_compound(n)
     }
     /// Make room for `n` more nodes.
     pub(crate) fn reserve(&mut self, n: usize) {
-        self.scope.nodes.reserve(n);
-        self.scope.meta.reserve(n);
+        self.scope.reserve(n);
     }
     /// Release mutable interning hint tables (lossless; hints have no semantic invariant).
     pub(crate) fn clear_hints(&mut self) {
@@ -282,7 +265,7 @@ impl Terms {
         scope_adapter::single(self, e, val, depth)
     }
     pub(crate) fn abstract_free(&mut self, e: Expr, var: u32, depth: u32) -> Expr {
-        if self.meta[e as usize].free <= var {
+        if self.free_at(e) <= var {
             return e;
         }
         scope_adapter::close(self, e, var, depth)
@@ -298,34 +281,34 @@ impl Terms {
             depth: u32,
             cache: &mut FxHashMap<(Expr, u32), Expr>,
         ) -> Expr {
-            if t.meta[e as usize].free <= lo {
+            if t.free_at(e) <= lo {
                 return e;
             }
             if let Some(&r) = cache.get(&(e, depth)) {
                 return r;
             }
-            let n = match t.nodes[e as usize].clone() {
-                Node::Free(i) if i <= hi => {
+            let n = match t.view_node(e) {
+                NodeView::Free(i) if i <= hi => {
                     Node::Bound(depth.checked_add(hi - i).expect("abstracted bound variable index overflow"))
                 }
-                Node::App(a, b) => Node::App(
+                NodeView::App(a, b) => Node::App(
                     go(t, a, (lo, hi), depth, cache),
                     go(t, b, (lo, hi), depth, cache),
                 ),
-                Node::Lam(a, b) => Node::Lam(
+                NodeView::Lam(a, b) => Node::Lam(
                     go(t, a, (lo, hi), depth, cache),
                     go(t, b, (lo, hi), depth.checked_add(1).expect("binder depth overflow"), cache),
                 ),
-                Node::Pi(a, b) => Node::Pi(
+                NodeView::Pi(a, b) => Node::Pi(
                     go(t, a, (lo, hi), depth, cache),
                     go(t, b, (lo, hi), depth.checked_add(1).expect("binder depth overflow"), cache),
                 ),
-                Node::Let(a, v, b) => Node::Let(
+                NodeView::Let(a, v, b) => Node::Let(
                     go(t, a, (lo, hi), depth, cache),
                     go(t, v, (lo, hi), depth, cache),
                     go(t, b, (lo, hi), depth.checked_add(1).expect("binder depth overflow"), cache),
                 ),
-                Node::Proj(n, i, a) => Node::Proj(n, i, go(t, a, (lo, hi), depth, cache)),
+                NodeView::Proj(n, i, a) => Node::Proj(n, i, go(t, a, (lo, hi), depth, cache)),
                 _ => return e,
             };
             let r = t.node(n);
@@ -342,27 +325,35 @@ impl Terms {
             us: &[Level],
             cache: &mut FxHashMap<Expr, Expr>,
         ) -> Expr {
-            if !t.meta[e as usize].polymorphic {
+            if !t.polymorphic_at(e) {
                 return e;
             }
             if let Some(&r) = cache.get(&e) {
                 return r;
             }
-            let n = match t.nodes[e as usize].clone() {
-                Node::Sort(l) => Node::Sort(t.subst_level(l, ps, us)),
-                Node::Const(n, ls) => Node::Const(n, subst_levels(t, &ls, ps, us)),
-                Node::App(a, b) => Node::App(go(t, a, ps, us, cache), go(t, b, ps, us, cache)),
-                Node::Pi(a, b) => Node::Pi(go(t, a, ps, us, cache), go(t, b, ps, us, cache)),
-                Node::Lam(a, b) => Node::Lam(go(t, a, ps, us, cache), go(t, b, ps, us, cache)),
-                Node::Let(a, b, c) => Node::Let(
+            let n = match t.view_node(e) {
+                NodeView::Sort(l) => Node::Sort(t.subst_level(l, ps, us)),
+                NodeView::Const(n, empty) => {
+                    let ls = if empty {
+                        crate::expr_ast::UniverseArgs::new(Vec::new())
+                    } else {
+                        let args = t.const_universe_args(e);
+                        subst_levels(t, &args, ps, us)
+                    };
+                    Node::Const(n, ls)
+                }
+                NodeView::App(a, b) => Node::App(go(t, a, ps, us, cache), go(t, b, ps, us, cache)),
+                NodeView::Pi(a, b) => Node::Pi(go(t, a, ps, us, cache), go(t, b, ps, us, cache)),
+                NodeView::Lam(a, b) => Node::Lam(go(t, a, ps, us, cache), go(t, b, ps, us, cache)),
+                NodeView::Let(a, b, c) => Node::Let(
                     go(t, a, ps, us, cache),
                     go(t, b, ps, us, cache),
                     go(t, c, ps, us, cache),
                 ),
-                Node::Proj(n, i, a) => Node::Proj(n, i, go(t, a, ps, us, cache)),
-                n => n,
+                NodeView::Proj(n, i, a) => Node::Proj(n, i, go(t, a, ps, us, cache)),
+                _ => return e,
             };
-            let r = if crate::verified_node_eq::same(&t.nodes[e as usize], &n) {
+            let r = if t.same_node(e, &n) {
                 e
             } else {
                 t.node(n)
@@ -383,7 +374,7 @@ impl Terms {
             crate::expr_ast::UniverseArgs::new(out)
         }
         if ps.is_empty()
-            || !self.meta[e as usize].polymorphic
+            || !self.polymorphic_at(e)
             || crate::verified_level_subst::identity(&self.u.levels, ps, us)
         {
             e
@@ -512,10 +503,10 @@ mod tests {
             (vec![17], vec![0], vec![0, v]),
         ] {
             let result = t.instantiate_levels(source, &params, &values);
-            let Node::Const(name, levels) = &t.nodes[result as usize] else {
+            let Node::Const(name, levels) = t.unpack(result) else {
                 panic!("wrong syntax")
             };
-            assert_eq!(*name, 7);
+            assert_eq!(name, 7);
             assert_eq!(levels.as_slice(), expected);
         }
         let checkpoint = t.checkpoint();
@@ -526,7 +517,7 @@ mod tests {
         assert_eq!(temporary, replacement);
         let actual = t.instantiate_levels(replacement, &[17], &[0]);
         assert!(
-            matches!(&t.nodes[actual as usize],Node::Const(9,levels) if levels.as_slice()==[0])
+            matches!(t.unpack(actual), Node::Const(9, levels) if levels.as_slice() == [0])
         );
     }
     #[test]
@@ -537,21 +528,21 @@ mod tests {
         t.freeze();
         let (worker, lease) = t.fork_leased();
         let second = t.import_node(Node::Lam(sort, first));
-        assert_eq!(worker.nodes.len(), 2);
-        assert!(matches!(worker.nodes[first as usize],Node::Pi(a,b) if a==sort && b==sort));
+        assert_eq!(worker.node_len(), 2);
+        assert!(matches!(worker.view_node(first), NodeView::Pi(a, b) if a == sort && b == sort));
         drop(worker);
         t.retire(lease);
         t.freeze();
         let (worker, lease) = t.fork_leased();
-        assert!(matches!(worker.nodes[second as usize],Node::Lam(a,b) if a==sort && b==first));
+        assert!(matches!(worker.view_node(second), NodeView::Lam(a, b) if a == sort && b == first));
         let checkpoint = t.checkpoint();
         let _temporary = t.node(Node::Free(40));
         t.rewind(checkpoint);
-        assert_eq!(t.nodes.len(), 3);
+        assert_eq!(t.node_len(), 3);
         drop(worker);
         t.retire(lease);
         t.freeze();
-        assert_eq!(t.nodes.len(), 3);
+        assert_eq!(t.node_len(), 3);
     }
     #[test]
     fn rewind_preserves_free_names_and_discards_removed_nodes() {
@@ -572,12 +563,12 @@ mod tests {
             assert_eq!(terms.free_names.get(&(100, 0, 0)), Some(retained));
             assert_eq!(terms.free_names.get(&(1, 0, 0)), None);
             assert_eq!(terms.free_variable(100).unwrap(), retained);
-            assert_eq!(terms.nodes.len(), checkpoint.0);
+            assert_eq!(terms.node_len(), checkpoint.0);
             assert_eq!(terms.free_variable(2).unwrap(), removed);
             assert_eq!(terms.free_names.get(&(1, 0, 0)), None);
             let recreated = terms.free_variable(1).unwrap();
             assert_ne!(recreated, removed);
-            assert!(matches!(terms.nodes[recreated as usize], Node::Free(1)));
+            assert!(matches!(terms.view_node(recreated), NodeView::Free(1)));
             drop(terms);
             if let (Some(owner), Some(lease)) = (owner.as_mut(), lease) {
                 owner.retire(lease);
@@ -612,8 +603,8 @@ mod tests {
         let domain = terms.node(Node::Sort(0));
         let variable = terms.node(Node::Bound(u32::MAX));
         let body = terms.node(Node::Lam(domain, variable));
-        assert_eq!(terms.meta[variable as usize].loose(), u64::from(u32::MAX) + 1);
-        assert_eq!(terms.meta[body as usize].loose(), u64::from(u32::MAX));
+        assert_eq!(terms.meta_at(variable).loose(), u64::from(u32::MAX) + 1);
+        assert_eq!(terms.meta_at(body).loose(), u64::from(u32::MAX));
         let result = terms.subst_at(body, domain, u32::MAX - 1);
         let expected = terms.node(Node::Lam(domain, domain));
         assert_eq!(result, expected);
@@ -639,13 +630,13 @@ mod tests {
         let a = left.node(Node::Free(5));
         let b = right.node(Node::Free(8));
         assert_eq!(a, b);
-        assert_ne!(left.nodes[a as usize], right.nodes[b as usize]);
+        assert_ne!(left.unpack(a), right.unpack(b));
         drop(right);
         input.retire(right_lease);
         left.rewind(checkpoint);
         assert_eq!(left.node(Node::Sort(0)), sort);
         drop(left);
         input.retire(left_lease);
-        assert_eq!(input.nodes.len(), 1);
+        assert_eq!(input.node_len(), 1);
     }
 }

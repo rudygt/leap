@@ -695,7 +695,7 @@ fn annotated_parameter_recursor_binder(canonical: bool) -> (bool, bool) {
         panic!("{e}");
     }
     let rec = input.env.str_name(b, "rec");
-    let Node::Pi(first, _) = input.t.nodes[input.env.get(rec).unwrap().ty as usize] else {
+    let crate::term::NodeView::Pi(first, _) = input.t.view_node(input.env.get(rec).unwrap().ty) else {
         panic!("recursor type is not a Π");
     };
     (first == ty, first == annotated)

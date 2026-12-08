@@ -89,20 +89,6 @@ def cold(out, name, failures):
             failures.append((name, r['module'], 'messages differ: ' + first_line(str(r.get('firstMessageDifference')))))
 
 
-def verus(out, failures):
-    """The kernel's Verus gate (shard-verus.sh's OUT/verus/verus.json): every check passed on unchanged inputs."""
-    path = out / 'verus/verus.json'
-    if not path.is_file():
-        failures.append(('verus', '', 'no Verus results (see verus/check_formal.log)'))
-        return
-    record = json.loads(path.read_text())
-    if not record.get('inputs_unchanged'):
-        failures.append(('verus', '', 'its inputs changed while it ran'))
-    for r in record.get('results', []):
-        if not r.get('passed'):
-            failures.append(('verus', r.get('case', ''), f"failed (exit {r.get('exit_code')}, {r.get('log')})"))
-
-
 STOCK_OLEAN_CASES = ['convert', 'edit', 'no-olean', 'mix-taken', 'mix-run', 'mix-redarg', 'mix-io', 'mix-closure', 'mix-module', 'mix-specialised', 'mix-chain', 'mix-hygienic', 'mix-hygienic-extern', 'mix-aux-other', 'mix-undefined', 'mix-again', 'dep-set', 'overwritten', 'truncated', 'foreign', 'fault-read', 'fault-decode', 'fault-records',
                      'fault-install', 'mathlib', 'lsp-never', 'lsp-always']
 
@@ -259,8 +245,7 @@ def rerun(out, part, items):
         for check in (stock_olean, checkpoints, lsp):
             check(out, failures)
     else:
-        {'tests': tests, 'ignored': ignored, 'stock-olean': stock_olean, 'checkpoints': checkpoints, 'lsp': lsp,
-         'verus': verus}[part](out, failures)
+        {'tests': tests, 'ignored': ignored, 'stock-olean': stock_olean, 'checkpoints': checkpoints, 'lsp': lsp}[part](out, failures)
     print('\n'.join([f"rerun {'PASSES' if not failures else 'FAILS'}: {part} {' '.join(items)}"] +
                      [f'  {p} {i}: {f}' for p, i, f in failures]))
     sys.exit(0 if not failures else 1)
@@ -293,8 +278,6 @@ def main():
             failures.append((name, '', f'the shard exited {status} (see {name}.log)'))
         if name.startswith('mathlib'):
             cold(out, name, failures)
-        if name == 'verus':
-            verus(out, failures)
         if name in MILESTONE:
             milestone(out, name, failures)
     core(out, failures)

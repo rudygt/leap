@@ -2237,7 +2237,17 @@ impl Workspace {
                 }
             }
         }
+        let out = self.state.join("build");
+        let all_wanted: Vec<&crate::build::plan::Module> = plan.modules.iter().collect();
         if base.is_none() && !dependencies.is_empty() {
+            // Cold build: build dependencies and workspace targets together in one process over `self.base`
+            // so the workspace modules reuse the hot zygote instead of rebuilding a cold dependency snapshot
+            // and kernel image (~61s serial) in a second process. The dependency set is still packed from
+            // UserCache afterwards for subsequent incremental builds and LSP sessions.
+            if first.exists() {
+                std::fs::remove_dir_all(&first).expect("remove the earlier build");
+            }
+            let _ = std::fs::remove_file(first.with_extension("log"));
             let pkgs = format_dep_packages(&dependencies);
             let n = dependencies.len();
             let noun = if n == 1 { "module" } else { "modules" };
@@ -2245,10 +2255,16 @@ impl Workspace {
                 cfg,
                 &format!("Building dependency set ({n} {noun}{pkgs}; one-time build, cached across projects)..."),
             );
-            let names: Vec<String> = dependencies.iter().map(|m| m.name.clone()).collect();
-            let dep_failed = self.run(plan, &self.base, &first, &names, &dependencies, cfg, true);
-            failed.extend(dep_failed);
+            let mut all_targets: Vec<String> = dependencies.iter().map(|m| m.name.clone()).collect();
+            let dep_names: rustc_hash::FxHashSet<&str> = dependencies.iter().map(|m| m.name.as_str()).collect();
+            for m in modules {
+                if !dep_names.contains(m.as_str()) {
+                    all_targets.push(m.clone());
+                }
+            }
+            failed = self.run(plan, &self.base, &out, &all_targets, &all_wanted, cfg, true);
             base = self.dependency_set(plan, cfg.no_olean);
+            if base.is_some() { self.keep(&dependencies); }
         } else {
             if !dependencies.is_empty() {
                 let n = dependencies.len();
@@ -2259,20 +2275,21 @@ impl Workspace {
                 std::fs::remove_dir_all(&first).expect("remove the earlier build");
             }
             let _ = std::fs::remove_file(first.with_extension("log"));
-        }
-        if base.is_some() || dependencies.is_empty() { self.keep(&dependencies); }
-        let base = base.unwrap_or_else(|| self.base.clone());
-        let out = self.state.join("build");
-        let all_wanted: Vec<&crate::build::plan::Module> = plan.modules.iter().collect();
-        let own_failed = self.run(plan, &base, &out, modules, &all_wanted, cfg, false);
-        for m in own_failed {
-            if !failed.contains(&m) {
-                failed.push(m);
+            if base.is_some() || dependencies.is_empty() { self.keep(&dependencies); }
+            let base_dir = base.as_deref().unwrap_or(self.base.as_path());
+            let own_failed = self.run(plan, base_dir, &out, modules, &all_wanted, cfg, false);
+            for m in own_failed {
+                if !failed.contains(&m) {
+                    failed.push(m);
+                }
             }
         }
+        let base = base.unwrap_or_else(|| self.base.clone());
         if update_set {
             let base_set = load_set(&base);
-            let made = self.with_earlier(&base_set, &out, built_modules(&out));
+            let in_base: rustc_hash::FxHashSet<&str> = base_set.names().collect();
+            let built: Vec<_> = built_modules(&out).into_iter().filter(|(m, _)| !in_base.contains(m.as_str())).collect();
+            let made = self.with_earlier(&base_set, &out, built);
             crate::build::deps::DependencySet::update(&self.set(), &base_set, &out.join("artifacts"), &made, &base.join("head.jsonl"));
         }
         // The modules converted from stock's `.olean` files, in this build's parts.
@@ -3748,12 +3765,64 @@ const TERM_ELAB: &str = include_str!("../../bench/term-elab/TermElab.lean");
 /// dependency set SET, from its artifacts: the elaboration data of the MODULEs' import closure (of the modules after
 /// `--` if given) as Lean's `importModules` reads it from the modules SET has, in stock's metadata format. The
 /// program's exit status.
+fn meta_export_program(set: &Path) -> PathBuf {
+    let toolchain = toolchain_set();
+    use_toolchain(&toolchain);
+    let (base_set, dir) = program_set_dir(set, "term-elab", TERM_ELAB);
+    if dir.join("set/modules.txt").is_file() {
+        return dir.join("set");
+    }
+    let tc_canon = std::fs::canonicalize(&toolchain).unwrap_or_else(|_| toolchain.clone());
+    if set != tc_canon {
+        let tc_set = load_set(&tc_canon);
+        if base_set.toolchain_key() == tc_set.key() {
+            let tc_program = program_set(&tc_canon, "term-elab", "Leap.TermElab", TERM_ELAB, &[]);
+            let tc_prog_set = load_set(&tc_program);
+            let built: Vec<(String, crate::artifact::Hash)> = tc_prog_set.modules[tc_set.modules.len()..]
+                .iter()
+                .map(|m| (m.header.module.clone(), m.hash))
+                .collect();
+            if !built.is_empty() {
+                let work = dir.with_extension(format!("{}.tmp", std::process::id()));
+                let _ = std::fs::remove_dir_all(&work);
+                std::fs::create_dir_all(&work).unwrap_or_else(|e| fail(&format!("{}: {e}", work.display())));
+                crate::build::deps::DependencySet::write(
+                    &work.join("set"),
+                    &base_set,
+                    &tc_program.join("artifacts"),
+                    &built,
+                    &set.join("head.jsonl"),
+                    Some(crate::build::deps::Layers::over(&base_set)),
+                );
+                if let Some(parent) = dir.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::rename(&work, &dir).is_err() {
+                    let _ = std::fs::remove_dir_all(&work);
+                }
+                if dir.join("set/modules.txt").is_file() {
+                    return dir.join("set");
+                }
+            }
+        }
+    }
+    program_set(set, "term-elab", "Leap.TermElab", TERM_ELAB, &[])
+}
+
 pub fn meta_export(args: &[String]) -> i32 {
+    if let [flag, set] = args && flag == "--prepare" {
+        let set = std::fs::canonicalize(set).unwrap_or_else(|e| fail(&format!("{set}: {e}")));
+        let program = meta_export_program(&set);
+        let prog_set = load_set(&program);
+        let temp = TempDir::new("leap-meta-snap");
+        let cache = crate::elab::lean_meta::cache_dir();
+        let _lease = crate::build::driver::deps_snapshot(&prog_set, &temp.path().join("snap"), &cache);
+        return 0;
+    }
     let [set, out, rest @ ..] = args else { fail("expected `meta-export SET OUT MODULE... [-- MODULE...]`") };
     let set = std::fs::canonicalize(set).unwrap_or_else(|e| fail(&format!("{set}: {e}")));
     let out = std::path::absolute(out).expect("the export's directory");
-    use_toolchain(&toolchain_set());
-    let program = program_set(&set, "term-elab", "Leap.TermElab", TERM_ELAB, &[]);
+    let program = meta_export_program(&set);
     let mut run = vec![String::from("meta"), out.display().to_string()];
     run.extend(rest.iter().cloned());
     let leap = std::env::current_exe().expect("this executable");
@@ -4233,6 +4302,9 @@ fn plan_src_search_path(plan: Option<&Plan>) -> String {
                 }
             }
         }
+        // By path, whatever the order of the plan's modules: every file over the same packages has the same path (its
+        // language server's template is keyed by it), and a module's source is under one of them only.
+        dirs.sort();
     }
     for d in default_lean_src_dirs() {
         if seen.insert(d.clone()) {

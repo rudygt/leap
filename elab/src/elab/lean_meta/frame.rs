@@ -1,6 +1,7 @@
 //! One frame for every entry into Lean code: the contexts and states the native elaborator gives a run of Lean code
 //! (`Leap.FrameSpec`, from which Lean makes its Core, Meta, Term and Command contexts and states), and one account of
 //! what the run leaves (`Leap.Out`).
+#![forbid(unsafe_code)]
 use crate::elab::lean_meta::lend::Lend as _;
 use super::{state, syntax, MetaHost};
 use crate::core::Core;
@@ -210,29 +211,24 @@ impl<T> Ran<T> {
     }
 }
 
-/// An owned Lean object, released when dropped.
-pub(super) struct Owned(pub O);
-
-impl Drop for Owned {
-    fn drop(&mut self) {
-        dec(self.0);
-    }
-}
-
 /// The `_uniq` indices of each Lean run: run `R` names from `R * RUN_NAMES`.
 pub(super) const RUN_NAMES: usize = 1 << 32;
 
 /// Share `Core.State.nextMacroScope` with the native elaborator across a callback.
-pub(super) fn take_macro_scope(state: O) -> R<()> {
-    super::advance_macro_scope(super::boundary::lent_cell::<lean::CoreState>(state).get_owned().borrow().next_macro_scope())
+pub(super) fn take_macro_scope(state: Ref<'_, lean_rt::view::StRef<lean::CoreState>>) -> R<()> {
+    super::advance_macro_scope(state.get_owned().borrow().next_macro_scope())
 }
 
-pub(super) fn give_macro_scope<C: Core>(rt: &mut Rt<H<C>>, state: O) -> R<()> {
-    let next = Obj::scalar(crate::elab::hygiene::next_scope() as usize);
-    if super::boundary::lent_cell(state).get_owned().borrow().field(1).same(next.borrow()) {
+pub(super) fn give_macro_scope<C: Core>(rt: &mut Rt<H<C>>, state: Ref<'_, lean_rt::view::StRef<lean::CoreState>>) -> R<()> {
+    let next = Obj::<lean_rt::view::Nat>::small(crate::elab::hygiene::next_scope() as usize);
+    if state.get_owned().borrow().next_macro_scope().same(next.borrow()) {
         return Ok(());
     }
-    super::boundary::set_state_field(rt, state, 1, next)
+    state.modify(rt, |st| {
+        let mut st = st.into_mut();
+        st.set_next_macro_scope(next);
+        (st.into_obj(), ())
+    })
 }
 
 /// Take up the `EST.Out.ok (Out α)` a runner returns (`r`, owned) of a run that started in environment `env0` and at
@@ -256,8 +252,8 @@ pub(super) fn finish<C: Core, T>(
     drop(r);
     let out_ref = out.borrow();
     super::advance_macro_scope(out_ref.next_macro_scope())?;
-    finish_environment(rt, env0, out_ref.env().raw(), epoch0)?;
-    state::sync(rt, out_ref.mctx().raw())?;
+    finish_environment(rt, env0, out_ref.env(), epoch0)?;
+    state::sync(rt, out_ref.mctx())?;
     let levels = super::postponed::decode(rt, out_ref.postponed())?;
     rt.elab().m.replace_postponed_levels(levels);
     super::diagnostics::collect(rt, out_ref.diagnostics())?;
@@ -274,18 +270,20 @@ pub(super) fn finish<C: Core, T>(
 }
 
 /// Publish the constants and extension entries a Lean frame's final environment retains.
-pub(super) fn finish_environment<C: Core>(rt: &mut Rt<H<C>>, env0: &super::env::State, env: O, epoch0: usize) -> R<()> {
-    super::env::frame_ended(rt, env);
+pub(super) fn finish_environment<C: Core>(rt: &mut Rt<H<C>>, env0: &super::env::State, env: Ref<'_>, epoch0: usize) -> R<()> {
+    super::env::frame_ended(rt, super::env::Env::of(env)?)?;
     // Drop constants removed by `withoutModifyingEnv` before a later kernel request can publish them.
     if rt.host.exts.newest_epoch() != epoch0 {
         super::forget_unseen(rt, epoch0, env).map_err(lean_rt::interp::Trap)?;
-        let caller = rt.host.core_state.get().map_or(env, |state| super::boundary::lent_cell::<lean_rt::views::CoreState>(state).with_value(rt, |s| s.env().raw()));
-        if super::env::engine_environment(caller) {
-            let view = super::env::hidden_constants(rt, caller);
+        let caller = rt.host.core_state().map(|state| state.borrow().with_value(rt, |s| s.env().to_owned()));
+        let caller = caller.as_ref().map_or(env, Obj::borrow);
+        let checked = super::env::Env::of(caller)?;
+        if checked.engine() {
+            let view = super::env::hidden_constants(rt, checked.epoch());
             rt.elab().m.engine().refresh_branch_view(view);
         }
     }
-    if super::file_build() && rt.host.realizing.is_empty() && env0.0 != env {
+    if super::file_build() && rt.host.realizing.is_empty() && !env0.ref_handle().same(env) {
         let recs = super::take_up_environment(rt, env0, env).map_err(lean_rt::interp::Trap)?;
         rt.elab().take_records(recs).map_err(|x| lean_rt::interp::Trap(format!("{x:?}")))?;
     }
@@ -354,9 +352,9 @@ mod tests {
             let mut el = Elab::new(crate::meta::Meta::new(Store::empty(), Env::new(Vec::new()), Default::default()));
             let mut meta = super::super::Meta::enter(&mut el).expect("Lean runtime");
             let rt = &mut meta.rt;
-            let error = lean_rt::prims::sys::io_error_msg("frame runner failed");
-            let error: Obj<EstOut<Any, Any, FrameOut<Any>>> = unsafe { Obj::from_raw(error).cast() };
-            let initial = super::super::env::State(bx(0));
+            let error = calls::io_user_error(rt, Obj::string_of("frame runner failed")).unwrap();
+            let error: Obj<EstOut<Any, Any, FrameOut<Any>>> = Obj::<EstOut<Any, Any, FrameOut<Any>>>::error(error);
+            let initial = super::super::env::State::from(Obj::scalar(0));
             let Err(lean_rt::interp::Trap(message)) = finish(rt, &initial, error, 0) else { panic!("an IO error must trap") };
             assert!(message.contains("frame runner failed"), "{message}");
         }).unwrap().join().unwrap();

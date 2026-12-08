@@ -277,15 +277,26 @@ impl From<O> for Word {
     fn from(o: O) -> Word { Word(o as u64) }
 }
 
-/// Load the C definitions of `@[export]` declarations at `lib` (`lean_native::build_exports`), their symbols global so
-/// that the C code a build's native libraries hold resolves them.
-pub fn load_exports(lib: &std::path::Path) -> Result<(), String> {
+/// Load a shared library with global symbol visibility (`RTLD_GLOBAL`), lazily when `lazy` is true.
+fn load_library(lib: &std::path::Path, lazy: bool) -> Result<(), String> {
     let path = std::ffi::CString::new(lib.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
-    if unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) }.is_null() {
+    let flags = (if lazy { libc::RTLD_LAZY } else { libc::RTLD_NOW }) | libc::RTLD_GLOBAL;
+    if unsafe { libc::dlopen(path.as_ptr(), flags) }.is_null() {
         let e = unsafe { CStr::from_ptr(libc::dlerror()) }.to_string_lossy().into_owned();
         return Err(format!("loading {}: {e}", lib.display()));
     }
     Ok(())
+}
+
+/// Load the C definitions of `@[export]` declarations at `lib` (`lean_native::build_exports`), their symbols global so
+/// that the C code a build's native libraries hold resolves them.
+pub fn load_exports(lib: &std::path::Path) -> Result<(), String> {
+    load_library(lib, false)
+}
+
+/// Load a shared library of link inputs with global lazy symbol binding (`RTLD_LAZY | RTLD_GLOBAL`).
+pub fn load_global_lazy(lib: &std::path::Path) -> Result<(), String> {
+    load_library(lib, true)
 }
 
 #[unsafe(no_mangle)]

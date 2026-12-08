@@ -136,6 +136,93 @@ impl Meta {
     }
 }
 
+/// Allocation-free copy projection of a stored expression node.
+/// Allocation-free copy projection of a stored expression node.
+/// Avoids cloning `UniverseArgs`, `BigUint`, or `String` on hot traversal paths
+/// while staying independent of how nodes are packed in `Storage`.
+///
+/// Projection invariant: for every valid handle `e`,
+/// `view_node(e) == NodeView::from_node(&unpack(e))`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NodeView {
+    Bound(u32),
+    Free(u32),
+    Sort(u32),
+    /// Constant name and whether its universe argument list is empty.
+    Const(u32, bool),
+    App(u32, u32),
+    Lam(u32, u32),
+    Pi(u32, u32),
+    Let(u32, u32, u32),
+    Proj(u32, u32, u32),
+    Nat,
+    Str,
+}
+
+impl NodeView {
+    #[inline(always)]
+    pub(crate) fn from_node(node: &Node) -> Self {
+        match node {
+            Node::Bound(i) => Self::Bound(*i),
+            Node::Free(i) => Self::Free(*i),
+            Node::Sort(l) => Self::Sort(*l),
+            Node::Const(n, us) => Self::Const(*n, us.is_empty()),
+            Node::App(f, a) => Self::App(*f, *a),
+            Node::Lam(d, b) => Self::Lam(*d, *b),
+            Node::Pi(d, b) => Self::Pi(*d, *b),
+            Node::Let(t, v, b) => Self::Let(*t, *v, *b),
+            Node::Proj(n, i, s) => Self::Proj(*n, *i, *s),
+            Node::Nat(_) => Self::Nat,
+            Node::Str(_) => Self::Str,
+        }
+    }
+}
+
+/// Fast read-only slice view over `Storage` for hot traversals.
+/// Reads directly from a contiguous frozen base or unfrozen tail slice when in bounds
+/// and falls back to `Storage` otherwise.
+#[derive(Clone, Copy)]
+pub(crate) struct StorageView<'a> {
+    storage: &'a Storage,
+    nodes: &'a [Node],
+    meta: &'a [Meta],
+}
+
+impl<'a> StorageView<'a> {
+    #[inline(always)]
+    fn node_ref(self, e: u32) -> &'a Node {
+        let idx = e as usize;
+        if idx < self.nodes.len() {
+            &self.nodes[idx]
+        } else {
+            &self.storage.nodes[idx]
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn view_node(self, e: u32) -> NodeView {
+        NodeView::from_node(self.node_ref(e))
+    }
+
+    #[inline(always)]
+    pub(crate) fn polymorphic_at(self, e: u32) -> bool {
+        let idx = e as usize;
+        if idx < self.meta.len() {
+            self.meta[idx].polymorphic
+        } else {
+            self.storage.polymorphic_at(e)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn with_const_universe_args<R>(self, e: u32, f: impl FnOnce(&[u32]) -> R) -> R {
+        let Node::Const(_, us) = self.node_ref(e) else {
+            unreachable!("universe arguments of a non-constant")
+        };
+        f(us.as_slice())
+    }
+}
+
 pub(crate) struct Storage {
     pub nodes: Arena<Node>,
     pub meta: Arena<Meta>,
@@ -328,6 +415,159 @@ impl Default for Storage {
 }
 
 impl Storage {
+    /// Total node read decoding the stored entry at `e` into a `Node`.
+    #[inline]
+    pub(crate) fn unpack(&self, e: u32) -> Node {
+        self.nodes[e as usize].clone()
+    }
+
+    /// Allocation-free copy projection of the stored entry at `e`.
+    #[inline(always)]
+    pub(crate) fn view_node(&self, e: u32) -> NodeView {
+        NodeView::from_node(&self.nodes[e as usize])
+    }
+
+    /// Checked allocation-free projection of the stored entry at `e`.
+    #[inline]
+    pub(crate) fn try_view_node(&self, e: u32) -> Option<NodeView> {
+        self.nodes.try_get(e as usize).map(NodeView::from_node)
+    }
+
+    /// Owned copy of the universe arguments of `Node::Const` at `e`.
+    /// Used when the caller mutates `Terms` while iterating over the levels;
+    /// read-only hot loops use [`Self::with_const_universe_args`] to avoid copying.
+    #[inline]
+    pub(crate) fn const_universe_args(&self, e: u32) -> smallvec::SmallVec<[u32; 4]> {
+        let Node::Const(_, us) = &self.nodes[e as usize] else {
+            unreachable!("universe arguments of a non-constant")
+        };
+        smallvec::SmallVec::from_slice(us)
+    }
+
+    /// Natural literal value of `Node::Nat` at `e`.
+    #[inline]
+    pub(crate) fn nat_literal(&self, e: u32) -> &num_bigint::BigUint {
+        let Node::Nat(n) = &self.nodes[e as usize] else {
+            unreachable!("nat literal of a non-nat")
+        };
+        n
+    }
+
+    /// String literal value of `Node::Str` at `e`.
+    #[inline]
+    pub(crate) fn str_literal(&self, e: u32) -> &str {
+        let Node::Str(s) = &self.nodes[e as usize] else {
+            unreachable!("string literal of a non-string")
+        };
+        s
+    }
+
+    /// Total metadata read at `e`.
+    #[inline(always)]
+    pub(crate) fn meta_at(&self, e: u32) -> Meta {
+        self.meta[e as usize]
+    }
+
+    /// Checked metadata read returning `None` when `e` is out of bounds.
+    #[inline]
+    pub(crate) fn try_meta_at(&self, e: u32) -> Option<Meta> {
+        self.meta.try_get(e as usize).copied()
+    }
+
+    #[inline(always)]
+    pub(crate) fn node_len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[inline(always)]
+    pub(crate) fn base_node_len(&self) -> usize {
+        self.nodes.base_len()
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_free_at(&self, e: u32) -> bool {
+        self.meta[e as usize].free != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn free_at(&self, e: u32) -> u32 {
+        self.meta[e as usize].free
+    }
+
+    #[inline(always)]
+    pub(crate) fn polymorphic_at(&self, e: u32) -> bool {
+        self.meta[e as usize].polymorphic
+    }
+
+    #[inline(always)]
+    pub(crate) fn short_bound_at(&self, e: u32) -> u16 {
+        self.meta[e as usize].short_bound()
+    }
+
+    /// Borrow the universe arguments of `Node::Const` at `e` without copying into a `SmallVec`.
+    /// Used in read-only hot loops (`parse.rs` stream checks, `inductive.rs` predicates).
+    #[inline(always)]
+    pub(crate) fn with_const_universe_args<R>(&self, e: u32, f: impl FnOnce(&[u32]) -> R) -> R {
+        let Node::Const(_, us) = &self.nodes[e as usize] else {
+            unreachable!("universe arguments of a non-constant")
+        };
+        f(us.as_slice())
+    }
+
+    #[inline(always)]
+    pub(crate) fn same_node(&self, e: u32, other: &Node) -> bool {
+        crate::verified_node_eq::same(&self.nodes[e as usize], other)
+    }
+
+    #[inline(always)]
+    pub(crate) fn nodes_equal(&self, a: u32, b: u32) -> bool {
+        crate::verified_node_eq::same(&self.nodes[a as usize], &self.nodes[b as usize])
+    }
+
+    #[inline(always)]
+    pub(crate) fn unfrozen_view(&self) -> StorageView<'_> {
+        StorageView {
+            storage: self,
+            nodes: self.nodes.unfrozen_tail(),
+            meta: self.meta.unfrozen_tail(),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn base_view(&self) -> StorageView<'_> {
+        StorageView {
+            storage: self,
+            nodes: self.nodes.base().contiguous(),
+            meta: self.meta.base().contiguous(),
+        }
+    }
+
+    /// Append an imported application or binder whose children are stored,
+    /// with the metadata `import` computes for it.
+    #[inline(always)]
+    pub(crate) fn import_compound(&mut self, n: Node) -> u32 {
+        let (a, b, binder) = match n {
+            Node::App(a, b) => (a, b, false),
+            Node::Lam(a, b) | Node::Pi(a, b) => (a, b, true),
+            _ => unreachable!("import_compound of a leaf"),
+        };
+        let tail = self.meta.unfrozen_tail();
+        let (a, b) = if !tail.is_empty() {
+            (tail[a as usize], tail[b as usize])
+        } else {
+            (self.meta[a as usize], self.meta[b as usize])
+        };
+        // Exports have no locals.
+        let meta = a.combine(b, binder, 0);
+        self.append(n, meta)
+    }
+
+    /// Make room for `n` more nodes.
+    pub(crate) fn reserve(&mut self, n: usize) {
+        self.nodes.reserve(n);
+        self.meta.reserve(n);
+    }
+
     pub(crate) fn set_arguments(&mut self, values: Vec<u32>) {
         if crate::verified_node_eq::same_indices(self.values.as_slice(), values.as_slice()) {
             return;
@@ -486,15 +726,16 @@ impl Storage {
     pub(crate) fn construct_artifact(&mut self, node: Node, polymorphic_leaf: bool) -> Option<u32> {
         self.node(node, polymorphic_leaf, true)
     }
-    pub(crate) fn import(&mut self, node: Node, levels: &Arena<crate::level_ast::Univ>) -> Option<u32> {
+    pub(crate) fn import(&mut self, node: Node, levels: &Arena<crate::level_ast::Univ>, use_hints: bool) -> Option<u32> {
         if !crate::verified_leaf_scope::levels_before(&node, levels.len()) {
             return None;
         }
         let leaf = crate::verified_leaf_scope::parameters(&node, levels);
-        let hints = matches!(
-            node,
-            Node::Bound(_) | Node::Sort(_) | Node::Const(..) | Node::Nat(_) | Node::Str(_)
-        );
+        let hints = use_hints
+            && matches!(
+                node,
+                Node::Bound(_) | Node::Sort(_) | Node::Const(..) | Node::Nat(_) | Node::Str(_)
+            );
         self.node(node, leaf, hints)
     }
     pub(crate) fn freeze(&mut self) -> bool {

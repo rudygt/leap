@@ -46,6 +46,16 @@ pub(crate) fn is_protected(env: &Environment, n: Name) -> bool {
     })
 }
 
+/// Whether `text` is any display string that checking, builtins, literals, quotients, or native
+/// operations ever look up in `Environment::name_map` by string spelling.
+/// Used only as the fast-path tracking filter in consuming one-shot CLI mode (`drop_ingest`);
+/// every protected name is at most 18 bytes (`"Lean.trustCompiler"`), so long names reject in O(1).
+#[inline(always)]
+pub(crate) fn is_tracked_display(text: &str) -> bool {
+    text.len() <= 18
+        && (crate::builtins::fixed_artifact_name(text) || position(text).is_some())
+}
+
 /// Whether installing declaration `n` can change how a spelling resolves: it is spelled as one. A spelling resolves
 /// only to the declaration spelled exactly so, never to a copy, and the routes of the module views have their own
 /// generation (`Input::context`).
@@ -176,6 +186,8 @@ mod tests {
         assert_eq!(protected.len(), 50);
         let mut env = Environment::new();
         for &text in &protected {
+            assert!(text.len() <= 18, "tracked display length bound exceeded by {text}");
+            assert!(is_tracked_display(text), "{text}");
             let n = env.name(text);
             assert!(is_protected(&env, n), "{text}");
             let recursor = text.rsplit_once('.').filter(|(_, last)| *last == "rec" || last.strip_prefix("rec_").is_some_and(|k| k.parse::<u32>().is_ok()));

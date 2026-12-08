@@ -102,9 +102,7 @@ fn trace(out: &std::path::Path) -> Vec<serde_json::Value> {
 }
 
 /// `f` of each IR declaration of `module` in the build of `project`.
-fn ir_decls<T>(project: &Project, module: &str, f: impl Fn(lean_rt::obj::O) -> T) -> Vec<T> {
-    use lean_rt::obj::{array_get, array_size};
-
+fn ir_decls<T>(project: &Project, module: &str, f: impl Fn(lean_rt::obj::Ref<'_>) -> T) -> Vec<T> {
     let out = project.0.join("out");
     let row = std::fs::read_to_string(out.join("status.jsonl")).unwrap().lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()).find(|row| row["module"] == module).unwrap();
@@ -112,32 +110,28 @@ fn ir_decls<T>(project: &Project, module: &str, f: impl Fn(lean_rt::obj::O) -> T
     let artifact = leap_elab::artifact::Artifact::open(&out.join("artifacts"), &hash).unwrap();
     let (offset, len, digest) = artifact.place(leap_elab::artifact::Section::Ir).unwrap();
     let region = lean_rt::region::map_section(&artifact.path, &artifact.file, offset, len, &digest).unwrap();
-    lean_rt::images::Images::index_entries(region.root).get("Lean.IR.declMapExt")
-        .map_or_else(Vec::new, |&decls| unsafe { (0..array_size(decls)).map(|k| f(array_get(decls, k))).collect() })
+    lean_rt::images::Images::index_entries(region.root()).get("Lean.IR.declMapExt")
+        .map_or_else(Vec::new, |&decls| (0..decls.array_size()).map(|k| f(decls.array_get(k))).collect())
 }
 
 fn ir_names(project: &Project, module: &str) -> Vec<String> {
-    ir_decls(project, module, |d| lean_rt::name::name_string(unsafe { lean_rt::obj::ctor_get(d, 0) }))
+    ir_decls(project, module, |d| d.field(0).downcast::<lean_rt::views::Name>().unwrap().to_string())
 }
 
 /// Lean object `o` written out whole: constructors with their tags, scalar fields and fields, arrays, strings and
 /// scalar arrays.
-fn object_text(o: lean_rt::obj::O) -> String {
-    use lean_rt::obj::*;
-    if is_scalar(o) { return format!("#{}", unbx(o)); }
-    unsafe {
-        match tag(o) {
-            t if t <= MAX_CTOR_TAG => {
-                let n = ctor_num_objs(o);
-                let scalars = std::slice::from_raw_parts(ctor_scalar(o, n, 0) as *const u8, (*o).cs_sz as usize - 8 - 8 * n);
-                let fields: Vec<String> = (0..n).map(|i| object_text(ctor_get(o, i))).collect();
-                format!("{t}{scalars:?}({})", fields.join(" "))
-            }
-            ARRAY => format!("[{}]", (0..array_size(o)).map(|i| object_text(array_get(o, i))).collect::<Vec<_>>().join(" ")),
-            STRING => format!("{:?}", str_ref(o)),
-            SCALAR_ARRAY => format!("{:?}", std::slice::from_raw_parts(sarray_data(o) as *const u8, array_size(o) * (*o).other as usize)),
-            t => panic!("an object with tag {t} in IR"),
+fn object_text(o: lean_rt::obj::Ref<'_>) -> String {
+    use lean_rt::obj::ObjKind;
+    if o.is_scalar() { return format!("#{}", o.unbox()); }
+    match o.object_kind() {
+        ObjKind::Ctor(t) => {
+            let fields: Vec<String> = (0..o.num_objs()).map(|i| object_text(o.field(i))).collect();
+            format!("{t}{:?}({})", o.scalars(), fields.join(" "))
         }
+        ObjKind::Array => format!("[{}]", (0..o.array_size()).map(|i| object_text(o.array_get(i))).collect::<Vec<_>>().join(" ")),
+        ObjKind::String => format!("{:?}", o.str()),
+        ObjKind::ScalarArray => format!("{:?}", o.scalar_array().1),
+        kind => panic!("an object of kind {kind:?} in IR"),
     }
 }
 

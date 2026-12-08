@@ -5,7 +5,6 @@
 pub mod emit;
 
 use lean_rt::images::Images;
-use lean_rt::name::name_string;
 use lean_rt::obj::*;
 use lean_rt::views::IrDecl;
 use std::path::{Path, PathBuf};
@@ -44,9 +43,10 @@ pub fn build_env(images: &Images, image_hash: &dyn Fn(&str, &Path) -> Result<[u8
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let id = compiler_id();
     let bin = tools();
-    let modules: Vec<(String, O, std::path::PathBuf, (usize, usize), Vec<Ref<'_, IrDecl>>)> = images.modules().iter().filter_map(|m| {
+    let modules: Vec<(String, Ref<'_, lean_rt::views::Name>, std::path::PathBuf, (usize, usize), Vec<Ref<'_, IrDecl>>)> = images.modules().iter().enumerate().filter_map(|(i, m)| {
         let decls: Vec<Ref<'_, IrDecl>> = Images::ir_decls(m)?.iter().collect();
-        (!decls.is_empty()).then(|| (name_string(m.name), m.name, m.path.clone(), (m.ir.begin, m.ir.size), decls))
+        let name = images.module_name(i);
+        (!decls.is_empty()).then(|| (lean_rt::name::to_string(name), name, m.path.clone(), (m.ir.begin, m.ir.size), decls))
     }).collect();
     let exported = emit::exported(&modules.iter().map(|m| (m.4.clone(), m.3)).collect::<Vec<_>>(), &indirect);
     let layout = emit::Layout { profile, hot: if profile { Default::default() } else { HOT.lines().map(String::from).collect() }, indirect, exported };
@@ -113,8 +113,8 @@ impl ModuleCode {
 
 /// Module `name`'s code from its IR declarations `decls`, the functions the runtime does not run from their IR
 /// (`indirect`) called through its table.
-pub fn module_code(name: O, decls: &[Ref<'_, IrDecl>], indirect: rustc_hash::FxHashSet<String>) -> ModuleCode {
-    let symbol = format!("leap_desc_{}", hex(&blake3::hash(name_string(name).as_bytes()).as_bytes()[..16]));
+pub fn module_code(name: Ref<'_, lean_rt::views::Name>, decls: &[Ref<'_, IrDecl>], indirect: rustc_hash::FxHashSet<String>) -> ModuleCode {
+    let symbol = format!("leap_desc_{}", hex(&blake3::hash(lean_rt::name::to_string(name).as_bytes()).as_bytes()[..16]));
     let layout = emit::Layout { profile: false, hot: Default::default(), indirect, exported: Default::default() };
     let ll = emit::emit_module(name, &[0; 32], emit::Source::Declarations, decls, &symbol, &layout);
     let mut h = blake3::Hasher::new();
@@ -168,7 +168,7 @@ pub fn build_module_from_ll(ll: &Path, key: &str, symbol: &str, dir: &Path, lib:
     let bin = tools();
     let obj = objects_dir.join(format!("{key}.o"));
     if !used(&obj) {
-        compile(&bin, ll, &obj, false)?;
+        compile_in(&bin, ll, &obj, false, true)?;
     }
     link_in(&bin, &work, &[symbol.to_string()], &[obj], lib, false, true)?;
     let _ = std::fs::remove_file(&lock_path);
@@ -184,7 +184,7 @@ pub struct ExportCode {
 
 /// The C definitions of the `@[export]` declarations `exports` (each a declaration and its symbol), of IR declarations
 /// among `decls`.
-pub fn export_code(decls: &[Ref<'_, IrDecl>], exports: &[(O, String)]) -> Result<ExportCode, String> {
+pub fn export_code(decls: &[Ref<'_, IrDecl>], exports: &[(Ref<'_, lean_rt::views::Name>, String)]) -> Result<ExportCode, String> {
     let ll = emit::emit_exports(decls, exports)?;
     let mut h = blake3::Hasher::new();
     h.update(&compiler_id());
@@ -283,6 +283,8 @@ pub fn compiler_id() -> [u8; 32] {
 
 const OPT: &[&str] = &["-O3", "-mtriple=x86_64-unknown-linux-gnu", "-mcpu=x86-64-v3"];
 const LLC: &[&str] = &["-O3", "-mtriple=x86_64-unknown-linux-gnu", "-mcpu=x86-64-v3", "-relocation-model=pic", "-filetype=obj"];
+const OPT_JIT: &[&str] = &["-O1", "-mtriple=x86_64-unknown-linux-gnu", "-mcpu=x86-64-v3"];
+const LLC_JIT: &[&str] = &["-O1", "-mtriple=x86_64-unknown-linux-gnu", "-mcpu=x86-64-v3", "-relocation-model=pic", "-filetype=obj"];
 
 /// Where the toolchain's LLVM tools are, found once per process.
 pub fn tools() -> PathBuf {
@@ -305,10 +307,15 @@ pub fn run(cmd: &mut Command) -> Result<(), String> {
 /// Compile LLVM IR `ll` to the object file `obj`, through a temporary next to it, keeping frame pointers with
 /// `frame_pointers` (a profiling library's, for perf's call graphs through native code).
 pub fn compile(bin: &Path, ll: &Path, obj: &Path, frame_pointers: bool) -> Result<(), String> {
+    compile_in(bin, ll, obj, frame_pointers, false)
+}
+
+fn compile_in(bin: &Path, ll: &Path, obj: &Path, frame_pointers: bool, fast_jit: bool) -> Result<(), String> {
     let bc = ll.with_extension("bc");
     let tmp = obj.with_extension(format!("o.tmp{}", std::process::id()));
-    run(Command::new(bin.join("opt")).args(OPT).arg(ll).arg("-o").arg(&bc))?;
-    run(Command::new(bin.join("llc")).args(LLC).args(frame_pointers.then_some("-frame-pointer=all")).arg(&bc).arg("-o").arg(&tmp))?;
+    let (opt, llc) = if fast_jit { (OPT_JIT, LLC_JIT) } else { (OPT, LLC) };
+    run(Command::new(bin.join("opt")).args(opt).arg(ll).arg("-o").arg(&bc))?;
+    run(Command::new(bin.join("llc")).args(llc).args(frame_pointers.then_some("-frame-pointer=all")).arg(&bc).arg("-o").arg(&tmp))?;
     std::fs::rename(&tmp, obj).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&bc);
     let _ = std::fs::remove_file(ll);

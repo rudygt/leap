@@ -31,11 +31,10 @@ fn encode<C: Core>(rt: &mut Rt<MetaHost<C>>, events: Reduction) -> lean_rt::inte
     Ok(Obj::<lean_rt::views::LeapNativeDiagnostics>::new(unfolded, axioms, heuristics, instances, Obj::array_of(pending.into_iter())))
 }
 
-pub(super) fn publish<C: Core>(rt: &mut Rt<MetaHost<C>>, cell: O, reduction: Reduction) -> lean_rt::interp::R<()> {
+pub(super) fn publish<C: Core>(rt: &mut Rt<MetaHost<C>>, cell: Ref<'_, lean_rt::view::StRef<lean_rt::views::MetaState>>, reduction: Reduction) -> lean_rt::interp::R<()> {
     if reduction.is_empty() { return Ok(()); }
     let events = encode(rt, reduction)?;
-    super::boundary::lent_cell::<lean_rt::views::MetaState>(cell)
-        .take_with(rt, |rt, st| Ok((lean_rt::calls::add_native_diagnostics(rt, st, events.borrow())?, ())))
+    cell.take_with(rt, |rt, st| Ok((lean_rt::calls::add_native_diagnostics(rt, st, events.borrow())?, ())))
 }
 
 /// A fresh interpreted frame carries its unreported events back to the enclosing native state.
@@ -80,9 +79,9 @@ impl<C: Core> Elab<C> {
         let result = (|| -> R<()> {
             let env = env::environment(rt, module).map_err(crate::meta::Ex::trap)?;
             let native_name = name;
-            let name = syntax::lean_name(&mut rt.host, name);
+            let name = syntax::lean_name_owned(&mut rt.host, name);
             let lookup = fun(rt, "Leap.isDeprecatedDecl");
-            if rt.call_borrowing(lookup, &[env.0 as u64, name as u64]).map_err(crate::meta::Ex::trap)? == 0 { return Ok(()); }
+            if rt.call_values_scalar(lookup, vec![lean_rt::typed::Value::Obj(env.clone().into_obj()), lean_rt::typed::Value::Obj(name.erase())]).map_err(crate::meta::Ex::trap)? == 0 { return Ok(()); }
             let component = match component {
                 None => Obj::none(),
                 Some(component) => {

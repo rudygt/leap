@@ -9,11 +9,12 @@
 //! from the frame's base to the current one, and the others Lean code still holds, which it can restore at any time.
 //! What the engine adds during a call is written back as Lean's `MetavarContext` updates would make it
 //! ([`write_back`]).
+#![forbid(unsafe_code)]
 use crate::elab::lean_meta::lend::Lend as _;
 use super::MetaHost;
 use super::handles::{expr, fvar_name, mvar_name, to_expr};
 use super::phm::Keys as _;
-use super::syntax::{lean_name, native_name_ref};
+use super::syntax::native_name_ref;
 use crate::core::Core;
 use crate::expr::{E, Expr};
 use crate::level::LNode;
@@ -160,7 +161,7 @@ impl<P: Clone> Version<P> {
         self.obj.as_ref().expect("a live synchronized context").borrow()
     }
 
-    fn raw(&self) -> O { self.context().raw() }
+    fn addr(&self) -> usize { self.context().addr() }
 
     /// Whether the version skips the engine's metavariable `j` (`declared`).
     fn skipped(&self, j: u32) -> bool {
@@ -289,8 +290,8 @@ pub struct Sync<C: Core> {
 struct LevelExtension {
     /// The addresses of the version's universe maps (`lDecls`, `lAssignment`) it extends.
     base: (usize, usize),
-    l_decls: Obj,
-    l_assignment: Obj,
+    l_decls: Obj<lean::PersistentHashMap<lean::LevelMVarId, Any>>,
+    l_assignment: Obj<lean::PersistentHashMap<lean::LevelMVarId, lean::Level>>,
     lmvars: IdSet,
     lopen: IdSet,
     llog: usize,
@@ -303,7 +304,7 @@ struct LevelExtension {
 
 /// The addresses of context `m`'s universe maps (`lDecls`, `lAssignment`).
 fn level_maps(m: Ref<lean::MetavarContext>) -> (usize, usize) {
-    (m.l_decls().raw() as usize, m.l_assignment().raw() as usize)
+    (m.l_decls().addr(), m.l_assignment().addr())
 }
 
 /// Lean gives a metavariable the index its context's counter has when it declares it
@@ -634,8 +635,8 @@ impl<C: Core> Sync<C> {
     fn release_above(&mut self, n: usize) {
         self.scanned_revision = None;
         for v in self.versions.drain(n..) {
-            if v.obj.as_ref().is_some_and(|o| held(o.borrow().raw())) {
-                let other = self.held.insert(v.raw() as usize, v);
+            if v.obj.as_ref().is_some_and(|o| held(o.borrow().erase())) {
+                let other = self.held.insert(v.addr(), v);
                 debug_assert!(other.is_none(), "a context is one version");
             } else {
                 self.level_extensions.remove(&v.seq);
@@ -645,10 +646,10 @@ impl<C: Core> Sync<C> {
 
     /// Put the context a callback left back on the path. The engine already extends it.
     fn continue_version(&mut self, v: Version<C::Point>) {
-        if self.versions.last().is_some_and(|last| last.raw() == v.raw()) {
+        if self.versions.last().is_some_and(|last| last.addr() == v.addr()) {
             return;
         }
-        self.held.remove(&(v.raw() as usize));
+        self.held.remove(&v.addr());
         self.versions.push(v);
         self.scanned_revision = None;
     }
@@ -669,7 +670,7 @@ impl<C: Core> Sync<C> {
     fn collect_versions(&mut self) {
         let last = self.versions.len().saturating_sub(1);
         for v in self.versions.iter_mut().take(last).skip(1) {
-            if v.obj.as_ref().is_none_or(|o| held(o.borrow().raw())) { continue; }
+            if v.obj.as_ref().is_none_or(|o| held(o.borrow().erase())) { continue; }
             self.level_extensions.remove(&v.seq);
             v.obj = None;
             v.point = None;
@@ -680,7 +681,7 @@ impl<C: Core> Sync<C> {
         }
         let extensions = &mut self.level_extensions;
         self.held.retain(|_, v| {
-            let kept = held(v.raw());
+            let kept = held(v.context().erase());
             if !kept { extensions.remove(&v.seq); }
             kept
         });
@@ -714,8 +715,8 @@ fn nat_of<T: TryFrom<u64>>(n: Ref<'_, lean_rt::view::Nat>, message: &str) -> R<T
 }
 
 /// Whether Lean code holds the context `obj` besides the version's reference.
-pub(super) fn held(obj: O) -> bool {
-    !is_scalar(obj) && unsafe { ref_count(obj) != 1 }
+pub(super) fn held(obj: Ref<'_>) -> bool {
+    !obj.is_scalar() && obj.ref_count() != 1
 }
 
 fn kind_byte(k: MKind) -> u64 {
@@ -731,10 +732,6 @@ fn kind_of(b: u8) -> MKind {
         1 => MKind::Synthetic,
         _ => MKind::SyntheticOpaque,
     }
-}
-
-fn call<C: Core>(rt: &mut Rt<MetaHost<C>>, f: u32, args: &[u64]) -> R<O> {
-    rt.call(f, args).map(|r| r as O)
 }
 
 /// The Lean `LocalContext` of engine context `c`, owned independently of the cache.
@@ -818,7 +815,7 @@ pub fn lean_insts<C: Core>(rt: &mut Rt<MetaHost<C>>, c: Ctx) -> R<Obj<Array<lean
         // A local instance's class: `isClass?` answered when the local was declared one.
         let Ok(Some(cls)) = cls else { continue };
         let fv = rt.elab().m.st().fvar(x);
-        v.push(Obj::<lean::LocalInstance>::new(super::syntax::lean_name_owned(&mut rt.host, cls), unsafe { expr(&mut rt.host, fv).cast() }));
+        v.push(Obj::<lean::LocalInstance>::new(super::syntax::lean_name_owned(&mut rt.host, cls), super::handles::term(&mut rt.host, fv)));
     }
     let a = Obj::<Array<lean::LocalInstance>>::array_of(v.into_iter());
     rt.host.sync.insts_of.insert(c.0, a.clone());
@@ -919,8 +916,14 @@ fn local_kind<C: Core>(rt: &mut Rt<MetaHost<C>>, l: Ref<'_, lean::LocalContext>,
 /// engine's. A context whose declarations extend those of a converted one extends its engine context, and one that
 /// starts with a subsequence of an engine context shares that context's nodes.
 pub fn to_ctx<C: Core>(rt: &mut Rt<MetaHost<C>>, l: Ref<'_>) -> R<Ctx> {
-    // SAFETY: the caller's value is a `LocalContext`.
-    let l: Ref<'_, lean::LocalContext> = unsafe { l.cast() };
+    if let Some(&(_, c)) = rt.host.sync.ctx_of.get(&l.addr()) {
+        name_alternatives(rt, c);
+        return Ok(c);
+    }
+    let l: Ref<'_, lean::LocalContext> = l.downcast().map_err(Trap)?;
+    to_ctx_typed(rt, l)
+}
+pub fn to_ctx_typed<C: Core>(rt: &mut Rt<MetaHost<C>>, l: Ref<'_, lean::LocalContext>) -> R<Ctx> {
     if let Some(&(_, c)) = rt.host.sync.ctx_of.get(&l.addr()) {
         name_alternatives(rt, c);
         return Ok(c);
@@ -955,7 +958,7 @@ fn name_alternatives<C: Core>(rt: &mut Rt<MetaHost<C>>, c: Ctx) {
             let here: FxHashSet<u32> = have.iter().copied().collect();
             let mut ids = FxHashSet::default();
             have.iter().filter_map(|x| {
-                let id = NameKey(*rt.host.hs.fvar_name.get(x)?);
+                let id = *rt.host.hs.fvar_name.get(x)?;
                 let y = *alts.get(&id)?.iter().find(|y| here.contains(y))?;
                 ids.insert(id).then_some((id, y))
             }).collect()
@@ -1073,7 +1076,7 @@ fn extend_ctx<C: Core>(rt: &mut Rt<MetaHost<C>>, l: Ref<'_, lean::LocalContext>,
         let fv = rt.elab().m.push_lean_local(un, ty, val, bi, nondep, kind);
         let x = rt.elab().m.fvar_id(fv);
         rt.host.hs.retain_variable_name(id.erase());
-        rt.host.hs.fvar_name.insert(x, key.0);
+        rt.host.hs.fvar_name.insert(x, key);
         // Lean replaced the declaration of a known ID (`replaceLocalDeclDefEq`): both stay, each in its contexts.
         if let Some(old) = rt.host.hs.map_fvar(key, x) {
             rt.host.hs.add_fvar_alt(key, old, x);
@@ -1452,16 +1455,16 @@ fn reachable<C: Core>(rt: &mut Rt<MetaHost<C>>, roots: &[Expr], fresh: &[u32]) -
 struct IdKeys;
 impl super::phm::Keys<lean::Name> for IdKeys {
     type Error = std::convert::Infallible;
-    fn hash(&mut self, key: Ref<lean::Name>) -> Result<u64, Self::Error> { Ok(lean_rt::name::mix_hash(0, lean_rt::name::name_hash(key.erase()))) }
-    fn equal(&mut self, a: Ref<lean::Name>, b: Ref<lean::Name>) -> Result<bool, Self::Error> { Ok(lean_rt::name::name_eq(a.erase(), b.erase())) }
+    fn hash(&mut self, key: Ref<lean::Name>) -> Result<u64, Self::Error> { Ok(lean_rt::name::mix_hash(0, lean_rt::name::hash(key))) }
+    fn equal(&mut self, a: Ref<lean::Name>, b: Ref<lean::Name>) -> Result<bool, Self::Error> { Ok(lean_rt::name::eq(a, b)) }
 }
 
 /// `Name` keys (`userNames`).
 struct NameKeys;
 impl super::phm::Keys<lean::Name> for NameKeys {
     type Error = std::convert::Infallible;
-    fn hash(&mut self, key: Ref<lean::Name>) -> Result<u64, Self::Error> { Ok(lean_rt::name::name_hash(key.erase())) }
-    fn equal(&mut self, a: Ref<lean::Name>, b: Ref<lean::Name>) -> Result<bool, Self::Error> { Ok(lean_rt::name::name_eq(a.erase(), b.erase())) }
+    fn hash(&mut self, key: Ref<lean::Name>) -> Result<u64, Self::Error> { Ok(lean_rt::name::hash(key)) }
+    fn equal(&mut self, a: Ref<lean::Name>, b: Ref<lean::Name>) -> Result<bool, Self::Error> { Ok(lean_rt::name::eq(a, b)) }
 }
 
 fn insert_map<K, V, S: super::phm::Keys<K, Error = std::convert::Infallible>>(
@@ -1646,8 +1649,8 @@ fn continue_levels<C: Core>(rt: &mut Rt<MetaHost<C>>, seq: u64, m: Obj<lean::Met
     written.declared.extend_from_slice(&x.declared);
     written.assigned.extend_from_slice(&x.assigned);
     let mut m = m.into_mut();
-    m.set_l_decls(unsafe { x.l_decls.clone().cast() });
-    m.set_l_assignment(unsafe { x.l_assignment.clone().cast() });
+    m.set_l_decls(x.l_decls.clone());
+    m.set_l_assignment(x.l_assignment.clone());
     ((m.into_obj()), (x.lmvars.clone(), x.lopen.clone(), x.llog), fresh)
 }
 
@@ -1875,14 +1878,14 @@ fn base_of<'m, C: Core>(rt: &mut Rt<MetaHost<C>>, m: Ref<'m, lean::MetavarContex
 
 /// Lean declaration `d`'s context, type (with the metavariables `moved` maps replaced), user name and kind.
 fn declared_as<C: Core>(rt: &mut Rt<MetaHost<C>>, d: Ref<'_, lean::MetavarDecl>, moved: &FxHashMap<Expr, Expr>) -> R<(Ctx, Expr, crate::name::Name, MKind)> {
-    let c = to_ctx(rt, d.lctx().erase())?;
+    let c = to_ctx_typed(rt, d.lctx())?;
     let ty = to_expr_moved(rt, c, d.type_().erase(), moved)?;
     let user_name = native_name_ref(&mut rt.host, d.user_name());
     Ok((c, ty, user_name, kind_of(d.kind())))
 }
 
 /// Bring the engine in line with Lean's metavariable context `m` (borrowed).
-pub fn sync<C: Core>(rt: &mut Rt<MetaHost<C>>, m: O) -> R<()> {
+pub fn sync<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Ref<'_, lean::MetavarContext>) -> R<()> {
     if rt.profile.is_none() { return sync_go(rt, m); }
     let t = crate::instr::count();
     let r = sync_go(rt, m);
@@ -1890,9 +1893,7 @@ pub fn sync<C: Core>(rt: &mut Rt<MetaHost<C>>, m: O) -> R<()> {
     r
 }
 
-fn sync_go<C: Core>(rt: &mut Rt<MetaHost<C>>, m: O) -> R<()> {
-    // SAFETY: the caller's borrowed context, alive through the synchronization.
-    let mc: Ref<'_, lean::MetavarContext> = unsafe { Ref::from_raw(m).cast() };
+fn sync_go<C: Core>(rt: &mut Rt<MetaHost<C>>, mc: Ref<'_, lean::MetavarContext>) -> R<()> {
     {
         let counter = meta_index(mc.mvar_counter())?;
         let lcounter = meta_index(mc.lmvar_counter())?;
@@ -1910,10 +1911,11 @@ fn sync_go<C: Core>(rt: &mut Rt<MetaHost<C>>, m: O) -> R<()> {
         drop(record_base(rt)?);
     }
     let top = rt.host.sync.versions.len() - 1;
-    if rt.host.sync.versions[top].raw() == m {
+    let addr = mc.addr();
+    if rt.host.sync.versions[top].addr() == addr {
         return Ok(());
     }
-    if let Some(i) = rt.host.sync.versions.iter().rposition(|v| v.obj.as_ref().is_some_and(|o| o.borrow().raw() == m)) {
+    if let Some(i) = rt.host.sync.versions.iter().rposition(|v| v.obj.as_ref().is_some_and(|o| o.borrow().addr() == addr)) {
         if rt.trace_frames {
             eprintln!("[sync] restore version {i} of {top}");
         }
@@ -1921,7 +1923,7 @@ fn sync_go<C: Core>(rt: &mut Rt<MetaHost<C>>, m: O) -> R<()> {
         with_postponed(rt, |rt| restore_version(rt, i));
         return Ok(());
     }
-    if let Some(v) = rt.host.sync.held.remove(&(m as usize)) {
+    if let Some(v) = rt.host.sync.held.remove(&addr) {
         if rt.trace_frames {
             eprintln!("[sync] restore a held version ({} others held)", rt.host.sync.held.len());
         }
@@ -1968,8 +1970,8 @@ fn sync_go<C: Core>(rt: &mut Rt<MetaHost<C>>, m: O) -> R<()> {
         eprintln!("[sync] base {i} of {top}: {} decls, {} assignments, {} universe decls, {} universe assignments, depth {depth}", expr_decls.len(), assigns.len(), level_decls.len(), lassigns.len());
     }
     for (key, index, lean_depth) in level_decls {
-        let k = key.raw();
-        if let Some(&j) = rt.host.hs.lmvar_bindings().get(&NameKey(k)) {
+        let k = NameKey::of(key);
+        if let Some(&j) = rt.host.hs.lmvar_bindings().get(&k) {
             let engine = &mut rt.elab().m;
             if engine.lmvar_depth(j) == lean_depth || engine.lassignment(j).is_none() {
                 if engine.lmvar_depth(j) != lean_depth {
@@ -2001,7 +2003,7 @@ fn sync_go<C: Core>(rt: &mut Rt<MetaHost<C>>, m: O) -> R<()> {
             lopen.insert(j);
             continue;
         }
-        let lean_name = super::syntax::native_name(&mut rt.host, k);
+        let lean_name = super::syntax::native_name_ref(&mut rt.host, key);
         let order = super::handles::lmvar_order(&mut rt.host, lean_name);
         set_depth(rt, lean_depth as usize);
         let l = rt.elab().m.new_lean_lmvar(order);
@@ -2031,8 +2033,8 @@ fn sync_go<C: Core>(rt: &mut Rt<MetaHost<C>>, m: O) -> R<()> {
     // Engine metavariables of names declared anew, and theirs now.
     let mut moved: FxHashMap<Expr, Expr> = FxHashMap::default();
     for (key, d, old, lean_index, mdepth) in expr_decls {
-        let k = key.raw();
-        let before = rt.host.hs.mvar_bindings().get(&NameKey(k)).copied();
+        let k = NameKey::of(key);
+        let before = rt.host.hs.mvar_bindings().get(&k).copied();
         let undeclared = before.is_some_and(|j| !rt.elab().m.mdecl(j).declared());
         if let Some(j) = before
             && let Some(old) = old
@@ -2042,7 +2044,7 @@ fn sync_go<C: Core>(rt: &mut Rt<MetaHost<C>>, m: O) -> R<()> {
         {
             let md = rt.elab().m.mdecl(j).clone();
             let same_ctx = old.lctx().same(d.lctx());
-            let ctx = if same_ctx { md.lctx } else { to_ctx(rt, d.lctx().erase())? };
+            let ctx = if same_ctx { md.lctx } else { to_ctx_typed(rt, d.lctx())? };
             let ty = if ctx == md.lctx && old.type_().same(d.type_()) {
                 md.ty
             } else {
@@ -2064,7 +2066,7 @@ fn sync_go<C: Core>(rt: &mut Rt<MetaHost<C>>, m: O) -> R<()> {
         // assignment of its name's previous binding stays with that binding.
         if let Some(j) = before
             && (old.is_some() || (rt.elab().m.assignment(j).is_none() && rt.elab().m.delayed(j).is_none()))
-            && (undeclared || rt.host.hs.generated_mvar_name(j, key.erase()) || rt.host.sync.expr_indices.get(j) == Some(lean_index))
+            && (undeclared || rt.host.hs.generated_mvar_name(j, key) || rt.host.sync.expr_indices.get(j) == Some(lean_index))
         {
             let (c, ty, user_name, kind) = declared_as(rt, d, &moved)?;
             rt.elab().m.redeclare_mvar(j, ty, c, kind, mdepth, user_name);
@@ -2129,8 +2131,8 @@ fn sync_go<C: Core>(rt: &mut Rt<MetaHost<C>>, m: O) -> R<()> {
         rt.host.hs.release_conversions();
     }
     for (key, v, _) in assigns {
-        let k = key.raw();
-        let Some(&j) = rt.host.hs.mvar_bindings().get(&NameKey(k)) else {
+        let k = NameKey::of(key);
+        let Some(&j) = rt.host.hs.mvar_bindings().get(&k) else {
             if super::info::is_fvar_only_mvar(key) {
                 continue;
             }
@@ -2250,7 +2252,7 @@ pub fn write_back<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Obj<lean::MetavarContext
     // give the caller a fresh `MetavarContext` wrapper so later syncs do not revert the unexported assignments.
     let (el, sync) = rt.host.elab_and_sync();
     let last = sync.versions.last().expect("synchronized context");
-    let changed = last.raw() != r.borrow().raw();
+    let changed = last.addr() != r.borrow().addr();
     let meta_changed = !last.point.as_ref().is_some_and(|p| el.m.at_point(p))
         || last.depth != el.m.mctx_depth() as usize;
     let r = if changed || meta_changed {
@@ -2369,7 +2371,7 @@ fn write_back_go<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Obj<lean::MetavarContext>
     };
     let (m, lmvars, lopen, llog) = add_levels(rt, m, lv, lfresh, &mut lcounter, &mut written)?;
     if extends_version {
-        let x = LevelExtension { base, l_decls: m.borrow().l_decls().to_owned().erase(), l_assignment: m.borrow().l_assignment().to_owned().erase(),
+        let x = LevelExtension { base, l_decls: m.borrow().l_decls().to_owned(), l_assignment: m.borrow().l_assignment().to_owned(),
             lmvars: lmvars.clone(), lopen: lopen.clone(), llog, lcounter, declared: written.declared, assigned: written.assigned };
         rt.host.sync.level_extensions.insert(seq, x);
     }
@@ -2466,7 +2468,7 @@ mod prefix_tests {
             let c0 = rt.elab().m.lctx;
             let persistent = |s: &str| {
                 let n = Obj::<lean::Name>::of_str(s);
-                mark_persistent(n.borrow().raw());
+                n.mark_persistent();
                 n
             };
             // Lean code declares new variables in the converted context, past the persistent array's first tail.

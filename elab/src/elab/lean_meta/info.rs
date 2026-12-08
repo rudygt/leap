@@ -3,6 +3,7 @@
 //! and local contexts are materialized as Lean objects, so that the trees outlive the declaration; a tree Lean code
 //! recorded is made so too (`Leap.freezeInfoTree`, whose primitives this module implements). The engine's free
 //! variables and metavariables get names of the conversion's own, distinct from every other conversion's.
+#![forbid(unsafe_code)]
 use crate::elab::lean_meta::lend::Lend as _;
 use super::{MetaHost, boundary, env, handles, parser, state, syntax};
 use crate::core::Core;
@@ -50,7 +51,7 @@ pub struct Conv {
     raw_lctxs: FxHashMap<u32, Obj<lean::LocalContext>>,
     tactic_history: History,
     tactic_contexts: FxHashMap<TacticVersion, usize>,
-    pending_contexts: Vec<(TacticVersion, TacticRoots, Obj<MetavarContext>)>,
+    pending_contexts: Vec<(TacticVersion, TacticRoots, Shell, Obj<MetavarContext>)>,
     last_projection: Option<Projection>,
     /// Children of a tactic use its after context, up to another tactic or command context.
     tactic_roots: Option<TacticRoots>,
@@ -76,6 +77,7 @@ pub struct Conv {
     /// The conversion's metavariable context, made empty and given its declarations once the trees are made; for a
     /// live conversion, the Lean caller's.
     mctx: Option<Obj<MetavarContext>>,
+    mctx_shell: Option<Shell>,
     /// A conversion for Lean code running in the declaration: the engine's terms, local contexts and variables as
     /// the meta layer gives them to Lean code, which the trees are frozen with when the declaration ends.
     live: bool,
@@ -150,10 +152,10 @@ fn with_conv<C: Core, T>(rt: &mut Rt<H<C>>, f: impl FnOnce(&mut Conv, &mut Rt<H<
 }
 
 impl Conv {
-    fn new([fvar_prefix, mvar_prefix, lmvar_prefix, ngen_prefix]: [Obj<lean::Name>; 4], var_bases: [u64; 3], env: Obj, mctx: Option<Obj<MetavarContext>>, live: bool, keep_var_names: bool) -> Self {
+    fn new([fvar_prefix, mvar_prefix, lmvar_prefix, ngen_prefix]: [Obj<lean::Name>; 4], var_bases: [u64; 3], env: Obj, mctx: Option<Obj<MetavarContext>>, mctx_shell: Option<Shell>, live: bool, keep_var_names: bool) -> Self {
         let fvar_only_prefix = Obj::<lean::Name>::of_str("_leap_fvar");
         Self {
-            fvar_prefix, mvar_prefix, lmvar_prefix, fvar_only_prefix, var_bases, ngen_prefix, env, mctx, live, keep_var_names,
+            fvar_prefix, mvar_prefix, lmvar_prefix, fvar_only_prefix, var_bases, ngen_prefix, env, mctx, mctx_shell, live, keep_var_names,
             exprs: Default::default(), levels: Default::default(), lctxs: Default::default(),
             raw_lctxs: Default::default(), tactic_history: History::default(),
             tactic_contexts: Default::default(), pending_contexts: Vec::new(), last_projection: None,
@@ -645,15 +647,16 @@ impl Conv {
             Some(&i) => i,
             None => {
                 let empty = lean_rt::calls::info_empty_mctx(rt, Obj::scalar(0))?;
-                let target = empty.borrow().copy_ctor();
+                let shell = Shell::of(empty.borrow().erase());
+                let target = shell.object().downcast::<MetavarContext>().expect("MetavarContext shell");
                 drop(empty);
                 let i = self.pending_contexts.len();
-                self.pending_contexts.push((point.version.clone(), TacticRoots::default(), target));
+                self.pending_contexts.push((point.version.clone(), TacticRoots::default(), shell, target));
                 self.tactic_contexts.insert(point.version.clone(), i);
                 i
             }
         };
-        let (_, pending, target) = &mut self.pending_contexts[i];
+        let (_, pending, _, target) = &mut self.pending_contexts[i];
         pending.terms.extend(point.goals.iter().chain(extra_goals).map(|&g| rt.elab().m.st().mvar(g)));
         pending.terms.extend(roots.terms);
         pending.locals.extend(roots.locals);
@@ -664,15 +667,15 @@ impl Conv {
     /// that state. Fill its context before handing the trees to Lean.
     fn finish_tactics<C: Core>(&mut self, rt: &mut Rt<H<C>>) -> R<()> {
         let mut pending = std::mem::take(&mut self.pending_contexts);
-        pending.sort_by_key(|(version, _, _)| version.order());
-        for (version, mut roots, target) in pending {
+        pending.sort_by_key(|(version, _, _, _)| version.order());
+        for (version, mut roots, shell, target) in pending {
             roots.terms.sort_unstable();
             roots.terms.dedup();
             roots.locals.sort_unstable_by_key(|c| c.0);
             roots.locals.dedup();
             let projection = Rc::new(rt.elab().m.project_tactic_version(&version, &mut self.tactic_history, roots.terms, &roots.locals));
             let built = self.projected_context(rt, projection.clone())?;
-            fill_context(target.borrow(), built.borrow());
+            fill_context(shell, built.borrow());
             let storage = if self.live { ContextStorage::Tactic(projection) } else { ContextStorage::Frozen };
             rt.host.frozen_mctxs.insert(target.borrow(), storage);
         }
@@ -913,8 +916,9 @@ impl Conv {
         }
         // The context every object of the conversion shares, which no one has read yet, takes the declarations; later
         // conversions keep it as it is (`frozen_mctx_in`).
+        let shell = self.mctx_shell.take().expect("conversion shell");
         let target = self.trees_mctx();
-        fill_context(target.borrow(), m.borrow());
+        fill_context(shell, m.borrow());
         rt.host.frozen_mctxs.insert(target.borrow(), ContextStorage::Frozen);
         Ok(())
     }
@@ -1066,16 +1070,16 @@ impl Conv {
 
 /// Represent a rejected declaration's preliminary terms as Lean objects that outlive their metavariable context.
 pub(super) fn preliminary_terms<C: Core>(rt: &mut Rt<H<C>>, ty: Expr, value: Option<Expr>) -> R<(env::State, Option<env::State>)> {
-    let mut conv = Conv::new(std::array::from_fn(|_| Obj::<lean::Name>::anonymous_impl()), [0; 3], Obj::scalar(0), None, false, true);
-    let ty = env::State(conv.expr(rt, ty)?.into_raw());
-    let value = value.map(|e| conv.expr(rt, e).map(|e| env::State(e.into_raw()))).transpose()?;
+    let mut conv = Conv::new(std::array::from_fn(|_| Obj::<lean::Name>::anonymous_impl()), [0; 3], Obj::scalar(0), None, None, false, true);
+    let ty = env::State::from(conv.expr(rt, ty)?.erase());
+    let value = value.map(|e| conv.expr(rt, e).map(|e| env::State::from(e.erase()))).transpose()?;
     Ok((ty, value))
 }
 
 /// Lean code's term `o` as a frozen info tree holds it, through a conversion that is not live ([`Conv::lean_expr`]).
 #[cfg(test)]
 pub(super) fn frozen_term<C: Core>(rt: &mut Rt<H<C>>, o: Obj<lean::Expr>) -> R<Obj<lean::Expr>> {
-    let mut conv = Conv::new(std::array::from_fn(|_| Obj::<lean::Name>::anonymous_impl()), [0; 3], Obj::scalar(0), None, false, true);
+    let mut conv = Conv::new(std::array::from_fn(|_| Obj::<lean::Name>::anonymous_impl()), [0; 3], Obj::scalar(0), None, None, false, true);
     conv.lean_expr(rt, o.borrow())
 }
 
@@ -1132,17 +1136,11 @@ fn projection_delta<'a, T: PartialEq>(
 }
 
 /// Install completed fields in a context whose readers have yet to receive it.
-fn fill_context(target: Ref<'_, MetavarContext>, source: Ref<'_, MetavarContext>) {
-    let (target, source) = (target.raw(), source.raw());
-    // SAFETY: `target` is a context the conversion made empty and no reader has read, of `source`'s fields.
-    unsafe {
-        for k in 0..ctor_num_objs(source) {
-            let (a, b) = (ctor_get(target, k), ctor_get(source, k));
-            inc(b);
-            ctor_set(target, k, b);
-            dec(a);
-        }
+fn fill_context(mut target: Shell, source: Ref<'_, MetavarContext>) {
+    for (k, field) in source.erase().children().enumerate() {
+        target.set(k, field.to_owned());
     }
+    drop(target.finish());
 }
 
 /// The Lean tree of `t`.
@@ -1220,15 +1218,16 @@ pub(super) fn snapshot_command_context<C: Core>(rt: &mut Rt<H<C>>) -> R<LeanCont
 pub(super) fn convert<C: Core>(rt: &mut Rt<H<C>>, ts: &[Tree], holes: &InfoAssignment) -> R<Vec<LeanTree>> {
     let beats = rt.elab().m.heartbeats();
     let empty = lean_rt::calls::info_empty_mctx(rt, Obj::scalar(0))?;
-    let mctx = empty.borrow().copy_ctor();
+    let shell = Shell::of(empty.borrow().erase());
+    let mctx = shell.object().downcast::<MetavarContext>().expect("MetavarContext shell");
     drop(empty);
-    let r = convert_with(rt, ts, holes, mctx, false);
+    let r = convert_with(rt, ts, holes, mctx, Some(shell), false);
     rt.elab().m.heartbeats();
     lean_rt::obj::set_heartbeats(beats);
     r
 }
 
-fn convert_with<C: Core>(rt: &mut Rt<H<C>>, ts: &[Tree], holes: &InfoAssignment, mctx: Obj<MetavarContext>, live: bool) -> R<Vec<LeanTree>> {
+fn convert_with<C: Core>(rt: &mut Rt<H<C>>, ts: &[Tree], holes: &InfoAssignment, mctx: Obj<MetavarContext>, mctx_shell: Option<Shell>, live: bool) -> R<Vec<LeanTree>> {
     rt.host.info_epoch += 1;
     let epoch = rt.host.info_epoch;
     let module = rt.elab().module;
@@ -1239,7 +1238,7 @@ fn convert_with<C: Core>(rt: &mut Rt<H<C>>, ts: &[Tree], holes: &InfoAssignment,
     let uniq = Obj::<lean::Name>::of_str("_uniq");
     let base = |kind: u64| (1u64 << 62) | (kind << 60) | ((epoch as u64 & ((1 << 28) - 1)) << 32);
     let ngen = lean_rt::name::mk_num(Obj::<lean::Name>::of_str("_leap_info_uniq"), epoch as u64);
-    let mut conv = Box::new(Conv::new([uniq.clone(), uniq.clone(), uniq, ngen], [base(0), base(1), base(2)], env, Some(mctx), live, false));
+    let mut conv = Box::new(Conv::new([uniq.clone(), uniq.clone(), uniq, ngen], [base(0), base(1), base(2)], env, Some(mctx), mctx_shell, live, false));
     // A live conversion continues the declaration's last tactic context and projection history: it names the
     // variables by their handles, so each context shares the unchanged entries of the one before, as Lean's tactic
     // infos share its one context, and the terms' and local contexts' references stay those of the declaration's
@@ -1290,9 +1289,9 @@ fn convert_all<C: Core>(rt: &mut Rt<H<C>>, ts: &[Tree], holes: &InfoAssignment) 
 
 /// Hand the trees the native elaborator recorded for a command Lean code had it elaborate to the command state
 /// `s_ref` (`Command.State` in a reference) of that Lean code.
-pub(super) fn push_command_trees<C: Core>(rt: &mut Rt<H<C>>, s_ref: O, ts: &[Tree], holes: &InfoAssignment) -> R<()> {
+pub(super) fn push_command_trees<C: Core>(rt: &mut Rt<H<C>>, s_ref: Ref<'_, lean_rt::view::StRef<lean_rt::views::CommandState>>, ts: &[Tree], holes: &InfoAssignment) -> R<()> {
     let ts = tree_array(&convert(rt, ts, holes)?);
-    super::boundary::lent_cell::<lean_rt::views::CommandState>(s_ref).take_with(rt, |rt, st| Ok((lean_rt::calls::push_command_info_trees(rt, st, ts.borrow())?, ())))
+    s_ref.take_with(rt, |rt, st| Ok((lean_rt::calls::push_command_info_trees(rt, st, ts.borrow())?, ())))
 }
 
 /// The trees of a Lean `Array InfoTree` (borrowed).
@@ -1441,7 +1440,7 @@ pub(super) fn push_core_trees<C: Core>(rt: &mut Rt<H<C>>, s_ref: Ref<'_, lean_rt
         return Ok(());
     }
     let all: Vec<Tree> = ts.iter().cloned().chain(filled.iter().map(|(_, t)| (**t).clone())).collect();
-    let converted = convert_with(rt, &all, &InfoAssignment::default(), mctx, true)?;
+    let converted = convert_with(rt, &all, &InfoAssignment::default(), mctx, None, true)?;
     let (trees, vals) = converted.split_at(ts.len());
     let ids: Vec<_> = filled.iter().map(|&(m, _)| handles::mvar_name(&mut rt.host, m)).collect();
     let (trees, ids, vals) = (tree_array(trees), Obj::array_of(ids.into_iter()), tree_array(vals));
@@ -1453,8 +1452,7 @@ pub(super) fn push_core_trees<C: Core>(rt: &mut Rt<H<C>>, s_ref: Ref<'_, lean_rt
 /// The trees in the info state of the command state `s_ref` (`Command.State` in a reference) of Lean code, which can
 /// hold the trees the native elaborator gave it live, frozen (`Leap.freezeInfoTree`) before a command the code has
 /// the native elaborator elaborate ends the declaration their terms are of.
-pub(super) fn freeze_command_trees<C: Core>(rt: &mut Rt<H<C>>, s_ref: O) -> R<()> {
-    let cell = super::boundary::lent_cell::<lean_rt::views::CommandState>(s_ref);
+pub(super) fn freeze_command_trees<C: Core>(rt: &mut Rt<H<C>>, cell: Ref<'_, lean_rt::view::StRef<lean_rt::views::CommandState>>) -> R<()> {
     let trees = cell.with_value(rt, |st| st.to_owned());
     let a = lean_rt::calls::command_info_trees(rt, trees.borrow())?;
     drop(trees);
@@ -1463,7 +1461,7 @@ pub(super) fn freeze_command_trees<C: Core>(rt: &mut Rt<H<C>>, s_ref: O) -> R<()
         return Ok(());
     }
     let frozen = tree_array(&convert(rt, &ts, &InfoAssignment::default())?);
-    super::boundary::lent_cell::<lean_rt::views::CommandState>(s_ref).take_with(rt, |rt, st| Ok((lean_rt::calls::set_command_info_trees(rt, st, frozen.borrow())?, ())))
+    cell.take_with(rt, |rt, st| Ok((lean_rt::calls::set_command_info_trees(rt, st, frozen.borrow())?, ())))
 }
 
 #[cfg(test)]

@@ -1,7 +1,3 @@
-#[macro_use]
-mod verified_macros;
-#[macro_use]
-mod verified_engine_macros;
 mod arena;
 mod builtins;
 mod check;

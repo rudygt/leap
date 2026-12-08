@@ -186,7 +186,7 @@ impl Builder<'_> {
             if self.terms.contains_key(&x) {
                 continue;
             }
-            let node = self.k.get_node(x).clone();
+            let node = self.k.get_node(x);
             let kids: Vec<kt::Expr> = match &node {
                 Node::App(f, a) | Node::Lam(f, a) | Node::Pi(f, a) => vec![*f, *a],
                 Node::Let(t, v, b) => vec![*t, *v, *b],

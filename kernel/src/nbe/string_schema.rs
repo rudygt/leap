@@ -42,17 +42,17 @@ fn of_list_shape(t: &Terms, env: &Environment, of_list: &Decl) -> bool {
     let Kind::Definition { value, .. } = of_list.kind else {
         return false;
     };
-    let Node::Lam(_, body) = t.nodes[value as usize] else {
+    let crate::term::NodeView::Lam(_, body) = t.view_node(value) else {
         return false;
     };
     let mut head = body;
-    while let Node::App(f, _) = t.nodes[head as usize] {
+    while let crate::term::NodeView::App(f, _) = t.view_node(head) {
         head = f;
     }
-    let Node::Const(c, _) = &t.nodes[head as usize] else {
+    let crate::term::NodeView::Const(c, _) = t.view_node(head) else {
         return false;
     };
-    let Some(constructor) = env.decls().get(c) else {
+    let Some(constructor) = env.decls().get(&c) else {
         return false;
     };
     if !matches!(constructor.kind, Kind::Constructor { .. }) {
@@ -69,10 +69,13 @@ fn ground(t: &Terms, e: Expr, budget: &mut u32) -> bool {
         return false;
     }
     *budget -= 1;
-    match &t.nodes[e as usize] {
-        Node::Bound(i) => *i == 0,
-        Node::Const(_, ls) => {
-            let ls: &[Level] = ls.as_ref();
+    match t.view_node(e) {
+        crate::term::NodeView::Bound(i) => i == 0,
+        crate::term::NodeView::Const(_, empty) => {
+            if empty {
+                return true;
+            }
+            let ls = t.const_universe_args(e);
             let mut i = 0;
             while i < ls.len() {
                 if !closed_level(t, ls[i], budget) {
@@ -82,10 +85,7 @@ fn ground(t: &Terms, e: Expr, budget: &mut u32) -> bool {
             }
             true
         }
-        Node::App(f, a) => {
-            let (f, a) = (*f, *a);
-            ground(t, f, budget) && ground(t, a, budget)
-        }
+        crate::term::NodeView::App(f, a) => ground(t, f, budget) && ground(t, a, budget),
         _ => false,
     }
 }
@@ -217,19 +217,23 @@ impl Syntax<'_> {
         matches!(self.0.u.levels[l as usize], Univ::Succ(a) if f(a))
     }
     fn sort(&self, e: Expr, f: impl FnOnce(Level) -> bool) -> bool {
-        matches!(self.0.nodes[e as usize], Node::Sort(l) if f(l))
+        matches!(self.0.view_node(e), crate::term::NodeView::Sort(l) if f(l))
     }
     fn bound(&self, e: Expr, i: u32) -> bool {
-        matches!(self.0.nodes[e as usize], Node::Bound(j) if i == j)
+        matches!(self.0.view_node(e), crate::term::NodeView::Bound(j) if i == j)
     }
     fn constant(&self, e: Expr, n: Name, f: impl FnOnce(&[Level]) -> bool) -> bool {
-        matches!(&self.0.nodes[e as usize], Node::Const(m, ls) if *m == n && f(ls.as_ref()))
+        match self.0.view_node(e) {
+            crate::term::NodeView::Const(m, true) if m == n => f(&[]),
+            crate::term::NodeView::Const(m, false) if m == n => f(&self.0.const_universe_args(e)),
+            _ => false,
+        }
     }
     fn pi(&self, e: Expr, a: impl FnOnce(Expr) -> bool, b: impl FnOnce(Expr) -> bool) -> bool {
-        matches!(self.0.nodes[e as usize], Node::Pi(x, y) if a(x) && b(y))
+        matches!(self.0.view_node(e), crate::term::NodeView::Pi(x, y) if a(x) && b(y))
     }
     fn app(&self, e: Expr, f: impl FnOnce(Expr) -> bool, a: impl FnOnce(Expr) -> bool) -> bool {
-        matches!(self.0.nodes[e as usize], Node::App(x, y) if f(x) && a(y))
+        matches!(self.0.view_node(e), crate::term::NodeView::App(x, y) if f(x) && a(y))
     }
 }
 
@@ -328,7 +332,7 @@ mod tests {
     fn of_list_with(i: &mut Input, body: impl FnOnce(&mut Input) -> Expr) {
         let n = i.env.name("String.ofList");
         let mut d = i.env.get(n).unwrap().clone();
-        let Node::Pi(list_ty, _) = i.t.nodes[d.ty as usize] else {
+        let crate::term::NodeView::Pi(list_ty, _) = i.t.view_node(d.ty) else {
             unreachable!()
         };
         let body = body(i);
@@ -456,16 +460,16 @@ mod tests {
             let cons = i.env.name("List.cons");
             let list = i.env.name("List");
             let mut d = i.env.get(cons).unwrap().clone();
-            let Node::Pi(domain, body) = i.t.nodes[d.ty as usize] else {
+            let crate::term::NodeView::Pi(domain, body) = i.t.view_node(d.ty) else {
                 unreachable!()
             };
-            let Node::Pi(head, body) = i.t.nodes[body as usize] else {
+            let crate::term::NodeView::Pi(head, body) = i.t.view_node(body) else {
                 unreachable!()
             };
-            let Node::Pi(tail, result) = i.t.nodes[body as usize] else {
+            let crate::term::NodeView::Pi(tail, result) = i.t.view_node(body) else {
                 unreachable!()
             };
-            let Node::App(former, _) = i.t.nodes[result as usize] else {
+            let crate::term::NodeView::App(former, _) = i.t.view_node(result) else {
                 unreachable!()
             };
             let (mut domain, mut head, mut tail, mut result) = (domain, head, tail, result);
@@ -609,7 +613,7 @@ mod tests {
             i.env.decls_mut().insert(string, Arc::new(d));
             let of_list = i.env.name("String.ofList");
             let mut d = i.env.get(of_list).unwrap().clone();
-            let Node::Pi(list_ty, _) = i.t.nodes[d.ty as usize] else {
+            let crate::term::NodeView::Pi(list_ty, _) = i.t.view_node(d.ty) else {
                 unreachable!()
             };
             let zero = i.t.constant(i.env.name("Nat.zero"), &[]);

@@ -302,20 +302,22 @@ impl Closure {
                 if !exprs.insert(e) {
                     continue;
                 }
-                match &t.nodes[e as usize] {
-                    Node::Const(c, _) => todo.push(*c),
-                    Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => {
-                        terms.push(*a);
-                        terms.push(*b);
+                match t.view_node(e) {
+                    crate::term::NodeView::Const(c, _) => todo.push(c),
+                    crate::term::NodeView::App(a, b)
+                    | crate::term::NodeView::Lam(a, b)
+                    | crate::term::NodeView::Pi(a, b) => {
+                        terms.push(a);
+                        terms.push(b);
                     }
-                    Node::Let(a, b, c) => {
-                        terms.push(*a);
-                        terms.push(*b);
-                        terms.push(*c);
+                    crate::term::NodeView::Let(a, b, c) => {
+                        terms.push(a);
+                        terms.push(b);
+                        terms.push(c);
                     }
-                    Node::Proj(s, _, a) => {
-                        todo.push(*s);
-                        terms.push(*a);
+                    crate::term::NodeView::Proj(s, _, a) => {
+                        todo.push(s);
+                        terms.push(a);
                     }
                     _ => {}
                 }
@@ -2010,7 +2012,7 @@ fn fix_functional(t: &Terms, env: &Environment, unary: Name, over_function: bool
     let mut domain = None;
     let mut body = value;
     if over_function {
-        let Node::Lam(d, b) = t.nodes[value as usize] else {
+        let crate::term::NodeView::Lam(d, b) = t.view_node(value) else {
             return None;
         };
         domain = Some(d);
@@ -2028,11 +2030,11 @@ fn bitwise_function(t: &Terms, env: &Environment, op: Name, bitwise: Name) -> Op
     let Kind::Definition { value, .. } = env.decls().get(&op)?.kind else {
         return None;
     };
-    let Node::App(head, f) = t.nodes[value as usize] else {
+    let crate::term::NodeView::App(head, f) = t.view_node(value) else {
         return None;
     };
-    match &t.nodes[head as usize] {
-        Node::Const(c, _) if *c == bitwise => Some(f),
+    match t.view_node(head) {
+        crate::term::NodeView::Const(c, _) if c == bitwise => Some(f),
         _ => None,
     }
 }
@@ -2088,7 +2090,7 @@ mod tests {
     fn constant_body(t: &mut Terms, decl: &mut crate::env::Decl, body: Expr) {
         let mut domains = Vec::new();
         let mut ty = decl.ty;
-        while let Node::Pi(d, b) = t.nodes[ty as usize] {
+        while let crate::term::NodeView::Pi(d, b) = t.view_node(ty) {
             domains.push(d);
             ty = b;
         }
@@ -2153,9 +2155,9 @@ mod tests {
         let mut input = init();
         replace(&mut input, "Nat.gcd", |t, d| {
             let Kind::Definition { value, hints } = d.kind else { panic!() };
-            let Node::Lam(a, inner) = t.nodes[value as usize] else { panic!() };
-            let Node::Lam(b, body) = t.nodes[inner as usize] else { panic!() };
-            let Node::App(unary, pair) = t.nodes[body as usize] else { panic!() };
+            let crate::term::NodeView::Lam(a, inner) = t.view_node(value) else { panic!() };
+            let crate::term::NodeView::Lam(b, body) = t.view_node(inner) else { panic!() };
+            let crate::term::NodeView::App(unary, pair) = t.view_node(body) else { panic!() };
             let (mk, args) = t.spine(pair);
             let args: Vec<Expr> = args.to_vec();
             let x = t.node(Node::Bound(1));

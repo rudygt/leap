@@ -519,24 +519,23 @@ pub(crate) struct Walk {
 }
 
 struct MappedSlice {
-    _mmap: memmap2::Mmap,
-    /// Slice of `Section::Constants` inside `_mmap`.
-    /// SAFETY: `_mmap` owns the mapping at a fixed address and outlives `data`.
-    data: &'static [u8],
+    mmap: memmap2::Mmap,
+    prefix: usize,
+    len: usize,
+}
+
+impl MappedSlice {
+    #[inline]
+    fn data(&self) -> &[u8] {
+        &self.mmap[self.prefix..self.prefix + self.len]
+    }
 }
 
 fn map_const_slice(file: &std::fs::File, offset: usize, len: usize) -> std::io::Result<MappedSlice> {
     assert!(len > 0, "empty constants section");
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    assert!(page > 0, "OS page size");
-    let page = page as usize;
-    let aligned = (offset / page) * page;
-    let prefix = offset - aligned;
-    // SAFETY: artifacts are immutable files written atomically by rename.
-    let mmap = unsafe { memmap2::MmapOptions::new().offset(aligned as u64).len(prefix + len).map(file)? };
+    let (mmap, prefix) = crate::artifact::map_immutable_range(file, offset, len)?;
     let _ = mmap.advise(memmap2::Advice::Random);
-    let data: &'static [u8] = unsafe { std::slice::from_raw_parts(mmap.as_ptr().add(prefix), len) };
-    Ok(MappedSlice { _mmap: mmap, data })
+    Ok(MappedSlice { mmap, prefix, len })
 }
 
 enum MappedBacking {
@@ -549,11 +548,41 @@ enum MappedBacking {
     },
 }
 
+/// Process-wide table interning artifact hashes to compact `u32` ids for [`MappedModule`] and lazy expression roots.
+struct ArtifactTable {
+    hashes: Vec<crate::artifact::Hash>,
+    by_hash: rustc_hash::FxHashMap<crate::artifact::Hash, u32>,
+}
+
+fn artifact_table() -> &'static std::sync::Mutex<ArtifactTable> {
+    static TABLE: OnceLock<std::sync::Mutex<ArtifactTable>> = OnceLock::new();
+    TABLE.get_or_init(|| std::sync::Mutex::new(ArtifactTable { hashes: Vec::new(), by_hash: Default::default() }))
+}
+
+fn intern_artifact(hash: crate::artifact::Hash) -> u32 {
+    let mut t = artifact_table().lock().expect("artifact table");
+    if let Some(&id) = t.by_hash.get(&hash) {
+        return id;
+    }
+    let id = u32::try_from(t.hashes.len()).expect("artifact table overflow");
+    t.hashes.push(hash);
+    t.by_hash.insert(hash, id);
+    id
+}
+
+pub(crate) fn artifact_hash(id: u32) -> crate::artifact::Hash {
+    artifact_table().lock().expect("artifact table").hashes[id as usize]
+}
+
 /// A mapped artifact's `Section::Constants`, held for on-demand constant, `wf`, `structural`, and proof decoding.
 pub struct MappedModule {
     backing: MappedBacking,
     /// The hash naming the artifact the section is part of.
     artifact: crate::artifact::Hash,
+    /// Compact process-wide id for `artifact` (shared with lazy expression roots).
+    artifact_id: u32,
+    /// Validated `ConstSection` header offsets, parsed once on first access.
+    layout: OnceLock<crate::build::const_section::ConstSectionLayout>,
     /// Per-module decode memo in this process (lane), allocated on first constant decode.
     memo: std::cell::RefCell<Option<Box<crate::build::const_section::DecodeMemo>>>,
 }
@@ -562,7 +591,13 @@ impl MappedModule {
     /// Map `Section::Constants` (`offset..offset+len`) from `file` with `MADV_RANDOM` so sparse lookups do not
     /// trigger sequential readahead of unused constants or theorem proofs.
     pub fn open(file: &std::fs::File, offset: usize, len: usize, artifact: crate::artifact::Hash) -> std::io::Result<Self> {
-        Ok(Self { backing: MappedBacking::Eager(map_const_slice(file, offset, len)?), artifact, memo: std::cell::RefCell::new(None) })
+        Ok(Self {
+            backing: MappedBacking::Eager(map_const_slice(file, offset, len)?),
+            artifact,
+            artifact_id: intern_artifact(artifact),
+            layout: OnceLock::new(),
+            memo: std::cell::RefCell::new(None),
+        })
     }
 
     /// Defer opening and mapping `Section::Constants` at `path[offset..offset+len]` until the first constant, proof,
@@ -571,18 +606,20 @@ impl MappedModule {
         Self {
             backing: MappedBacking::Deferred { path, offset, len, slice: OnceLock::new() },
             artifact,
+            artifact_id: intern_artifact(artifact),
+            layout: OnceLock::new(),
             memo: std::cell::RefCell::new(None),
         }
     }
 
     fn data(&self) -> &[u8] {
         match &self.backing {
-            MappedBacking::Eager(s) => s.data,
+            MappedBacking::Eager(s) => s.data(),
             MappedBacking::Deferred { path, offset, len, slice } => {
                 slice.get_or_init(|| {
                     let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("open lazy dependency artifact {}: {e}", path.display()));
                     map_const_slice(&file, *offset, *len).unwrap_or_else(|e| panic!("map lazy dependency artifact {}: {e}", path.display()))
-                }).data
+                }).data()
             }
         }
     }
@@ -594,12 +631,16 @@ impl MappedModule {
             MappedBacking::Deferred { slice, .. } => slice.get(),
         };
         if let Some(s) = slice {
-            let _ = crate::expr::release_mmap_pages(&s._mmap);
+            let _ = crate::expr::release_mmap_pages(&s.mmap);
         }
     }
 
     pub(crate) fn section(&self) -> crate::build::const_section::ConstSection<'_> {
-        crate::build::const_section::ConstSection::parse(self.data()).expect("mapped constants section")
+        let data = self.data();
+        let layout = *self.layout.get_or_init(|| {
+            crate::build::const_section::ConstSectionLayout::parse(data).expect("mapped constants section")
+        });
+        crate::build::const_section::ConstSection::from_layout(data, layout)
     }
 
     fn kind_tag(&self, const_idx: u32) -> u8 {
@@ -611,6 +652,12 @@ impl MappedModule {
         &self.artifact
     }
 
+    /// Compact process-wide id for [`MappedModule::artifact`].
+    #[inline]
+    pub fn artifact_id(&self) -> u32 {
+        self.artifact_id
+    }
+
     /// Constant `const_idx` with its definition's or opaque's value left to its node, and unless `typed` its type too
     /// ([`crate::build::const_section::ConstSection::decode_const_shell`]): nothing of it is kept here.
     fn decode_const_shell(&self, mod_idx: u32, const_idx: u32, typed: bool, st: &Store) -> (Const, Option<u32>) {
@@ -619,6 +666,15 @@ impl MappedModule {
         let memo = guard.get_or_insert_with(|| Box::new(crate::build::const_section::DecodeMemo::default()));
         let mut sink = crate::build::const_section::SharedStoreSink { st };
         sec.decode_const_shell(const_idx as usize, Some(mod_idx), typed, &mut sink, memo)
+    }
+
+    /// Constant `const_idx` without decoding its type or definition/opaque value, returning their artifact node ids.
+    fn decode_lazy_shell(&self, mod_idx: u32, const_idx: u32, st: &Store) -> (Const, u32, Option<u32>) {
+        let sec = self.section();
+        let mut guard = self.memo.borrow_mut();
+        let memo = guard.get_or_insert_with(|| Box::new(crate::build::const_section::DecodeMemo::default()));
+        let mut sink = crate::build::const_section::SharedStoreSink { st };
+        sec.decode_lazy_shell(const_idx as usize, Some(mod_idx), &mut sink, memo)
     }
 
     fn decode_const(&self, mod_idx: u32, const_idx: u32, st: &Store) -> Const {
@@ -929,56 +985,64 @@ impl PublishedConstants {
 /// Append-only per-lane side cache for lazily decoded entries, avoiding writes into inherited zygote
 /// `AtomicPtr`/`OnceLock` pages after `fork()`.
 struct LaneCache<K, V> {
-    map: std::cell::RefCell<rustc_hash::FxHashMap<K, Box<V>>>,
+    entries: crate::expr::ChunkedArena<V, 8>,
+    map: std::cell::RefCell<rustc_hash::FxHashMap<K, usize>>,
 }
 
 impl<K: Eq + std::hash::Hash, V> LaneCache<K, V> {
-    fn new() -> Self { Self { map: Default::default() } }
+    fn new() -> Self { Self { entries: crate::expr::ChunkedArena::new(), map: Default::default() } }
 
     #[inline]
     fn get(&self, key: &K) -> Option<&V> {
-        let map = self.map.borrow();
-        let entry = map.get(key)?;
-        let ptr: *const V = &**entry;
-        // SAFETY: `Box<V>` has a stable heap address and entries are never removed or replaced while `self` lives.
-        Some(unsafe { &*ptr })
+        let slot = *self.map.borrow().get(key)?;
+        Some(self.entries.get(slot))
     }
 
     fn get_or_init(&self, key: K, init: impl FnOnce() -> V) -> &V {
         if let Some(v) = self.get(&key) {
             return v;
         }
-        let val = Box::new(init());
-        let mut map = self.map.borrow_mut();
-        let entry = map.entry(key).or_insert(val);
-        let ptr: *const V = &**entry;
-        // SAFETY: `Box<V>` has a stable heap address and entries are never removed or replaced while `self` lives.
-        unsafe { &*ptr }
+        let val = init();
+        if let Some(v) = self.get(&key) {
+            return v;
+        }
+        let slot = self.entries.push_shared(val);
+        self.map.borrow_mut().insert(key, slot);
+        self.entries.get(slot)
     }
 }
 
 /// Two-level sparse pointer table (512 slots / 4 KiB per touched block) for per-lane lazy constant decoding:
 /// O(1) array lookup without hashing, and zero writes into inherited zygote slot pages after `fork()`.
 struct LaneSlotCache<V> {
-    pages: std::cell::UnsafeCell<Vec<Option<Box<[*mut V; 512]>>>>,
+    pages: Box<[std::cell::OnceCell<Box<[std::cell::OnceCell<Box<V>>; 512]>>]>,
+    overflow: LaneCache<usize, V>,
     /// The slots filled.
     filled: std::cell::Cell<usize>,
 }
 
 impl<V> LaneSlotCache<V> {
-    fn new() -> Self { Self { pages: std::cell::UnsafeCell::new(Vec::new()), filled: std::cell::Cell::new(0) } }
+    fn with_len(len: usize) -> Self {
+        let page_count = len.div_ceil(512);
+        Self {
+            pages: (0..page_count).map(|_| std::cell::OnceCell::new()).collect(),
+            overflow: LaneCache::new(),
+            filled: std::cell::Cell::new(0),
+        }
+    }
 
     #[inline]
     fn get(&self, i: usize) -> Option<&V> {
-        // SAFETY: `pages` is only mutated on the cold `get_or_init` path when no reference into `pages` is live;
-        // each non-null pointer owns a `Box<V>` that stays at a fixed heap address until `Drop`.
-        let ptr = unsafe {
-            (&*self.pages.get())
-                .get(i >> 9)
-                .and_then(|p| p.as_deref())
-                .map_or(std::ptr::null_mut(), |p| p[i & 511])
-        };
-        (!ptr.is_null()).then(|| unsafe { &*ptr })
+        if let Some(page) = self.pages.get(i >> 9) {
+            return page.get()?[i & 511].get().map(|b| &**b);
+        }
+        self.get_overflow(i)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn get_overflow(&self, i: usize) -> Option<&V> {
+        self.overflow.get(&i)
     }
 
     #[cold]
@@ -987,39 +1051,22 @@ impl<V> LaneSlotCache<V> {
         if let Some(v) = self.get(i) {
             return v;
         }
-        // Compute before borrowing `pages` mutably so recursive lookups during `init` are safe.
-        let val = Box::new(init());
-        let page_idx = i >> 9;
-        let slot_idx = i & 511;
-        // SAFETY: no other reference into `pages` is live across this block.
-        let ptr = unsafe {
-            let pages = &mut *self.pages.get();
-            if pages.len() <= page_idx {
-                pages.resize_with(page_idx + 1, || None);
-            }
-            let page = pages[page_idx].get_or_insert_with(|| Box::new([std::ptr::null_mut(); 512]));
-            let slot = &mut page[slot_idx];
-            if slot.is_null() {
-                *slot = Box::into_raw(val);
+        if let Some(page_cell) = self.pages.get(i >> 9) {
+            // Compute before populating the slot so recursive lookups during `init` are safe.
+            let val = Box::new(init());
+            let page = page_cell.get_or_init(|| Box::new([const { std::cell::OnceCell::new() }; 512]));
+            let slot = &page[i & 511];
+            if slot.set(val).is_ok() {
                 self.filled.set(self.filled.get() + 1);
             }
-            *slot
-        };
-        // SAFETY: `ptr` points to a heap-allocated `Box<V>` owned by `self` until `Drop`.
-        unsafe { &*ptr }
-    }
-}
-
-impl<V> Drop for LaneSlotCache<V> {
-    fn drop(&mut self) {
-        for page in self.pages.get_mut().iter_mut().flatten() {
-            for &ptr in page.iter() {
-                if !ptr.is_null() {
-                    // SAFETY: every non-null slot was populated with `Box::into_raw` and is freed once here.
-                    drop(unsafe { Box::from_raw(ptr) });
-                }
-            }
+            return slot.get().unwrap();
         }
+        let before = self.overflow.entries.len();
+        let v = self.overflow.get_or_init(i, init);
+        if self.overflow.entries.len() > before {
+            self.filled.set(self.filled.get() + 1);
+        }
+        v
     }
 }
 
@@ -1091,7 +1138,7 @@ impl Env {
         for m in &self.mapped {
             if let Some(memo) = m.memo.borrow_mut().as_mut() { memo.freeze_for_lane(); }
         }
-        self.lane_decoded = Some(LaneSlotCache::new());
+        self.lane_decoded = Some(LaneSlotCache::with_len(self.len()));
         self.lane_wf = Some(LaneCache::new());
         self.lane_structural = Some(LaneCache::new());
     }
@@ -1340,7 +1387,7 @@ impl Env {
     }
     pub(crate) fn publish(&self) -> PublishedConstants {
         // SAFETY: the journal only appends. Selecting a branch changes the current index and cursor.
-        let revisions = unsafe { self.revisions.publish_prefix(self.revisions.len()) };
+        let revisions = self.revisions.publish_prefix(self.revisions.len());
         PublishedConstants { imported: self.imported.clone(), local: self.consts.prefix.clone(),
             base: self.index_base.clone(), revisions, revision: self.revision }
     }
@@ -1482,7 +1529,12 @@ impl Env {
     pub(crate) fn decode_shell(&self, st: &Store, (m, row): (u32, u32)) -> (Const, Option<u32>) {
         self.mapped[m as usize].decode_const_shell(m, row, false, st)
     }
+    /// [`Env::decode_shell`] returning both the undecoded type's artifact node and the optional value node.
+    pub(crate) fn decode_lazy_shell(&self, st: &Store, (m, row): (u32, u32)) -> (Const, u32, Option<u32>) {
+        self.mapped[m as usize].decode_lazy_shell(m, row, st)
+    }
     /// [`Env::decode_shell`] with the type decoded (into `st`'s persistent segment): only the value left to its node.
+    #[allow(dead_code)]
     pub(crate) fn decode_typed_shell(&self, st: &Store, (m, row): (u32, u32)) -> (Const, Option<u32>) {
         self.mapped[m as usize].decode_const_shell(m, row, true, st)
     }
@@ -1951,8 +2003,7 @@ fn snapshot_mapping(path: &Path) -> Option<memmap2::Mmap> {
     if f.metadata().unwrap_or_else(|e| panic!("{}: {e}", path.display())).len() == 0 {
         return None;
     }
-    // SAFETY: snapshot files are only ever replaced (`replace`), never modified in place.
-    let m = unsafe { memmap2::Mmap::map(&f) }.expect("mmap");
+    let m = crate::artifact::map_immutable(&f).expect("mmap");
     // Lookups read a snapshot's tables scattered over them: readahead around each fault would read most of each file.
     m.advise(memmap2::Advice::Random).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     Some(m)

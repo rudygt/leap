@@ -6,16 +6,6 @@ use std::hash::{Hash, Hasher};
 use crate::view::{Nat, Str};
 use crate::views::{Name, NameView};
 
-/// The name `n` (a raw object the caller lends) at its type.
-///
-/// # Safety
-/// `n` is a `Name` that lives while the result is used.
-#[inline(always)]
-unsafe fn named<'a>(n: O) -> Ref<'a, Name> {
-    // SAFETY: the caller's.
-    unsafe { Ref::from_raw(n).cast() }
-}
-
 /// The hash a numeric component adds to a name: its value when it fits 64 bits, else 17.
 fn nat_hash(i: Ref<'_, Nat>) -> u64 {
     match i.small() {
@@ -24,15 +14,6 @@ fn nat_hash(i: Ref<'_, Nat>) -> u64 {
             let n = i.big();
             if n.bits() <= 64 { n.iter_u64_digits().next().unwrap_or(0) } else { 17 }
         }
-    }
-}
-
-/// `Name.str p s` or `Name.num p n` (by `kind`), consuming its parent and component, with Lean's computed hash.
-pub fn name_node(parent: O, component: O, kind: u8) -> O {
-    // SAFETY: the caller hands over a name and, for `kind` 1, a string, else a natural number.
-    unsafe {
-        let (p, c) = (Obj::from_raw(parent).cast::<Name>(), Obj::from_raw(component));
-        if kind == 1 { str_node(p, c.cast()) } else { num_node(p, c.cast()) }.into_raw()
     }
 }
 
@@ -46,13 +27,6 @@ pub fn str_node(p: Obj<Name>, s: Obj<Str>) -> Obj<Name> {
 pub fn num_node(p: Obj<Name>, i: Obj<Nat>) -> Obj<Name> {
     let h = mix_hash(hash(p.borrow()), nat_hash(i.borrow()));
     Obj::<Name>::num_impl(h, p, i)
-}
-
-/// `Name.appendCore`, borrowing both names. The suffix's components retain their exact Nat values.
-pub fn name_append(prefix: O, suffix: O) -> O {
-    // SAFETY: the caller lends two names.
-    let (prefix, suffix) = unsafe { (named(prefix), named(suffix)) };
-    append(prefix, suffix).into_raw()
 }
 
 /// `Name.appendCore`.
@@ -89,28 +63,8 @@ pub fn hash(n: Ref<'_, Name>) -> u64 {
     }
 }
 
-/// [`hash`] of a raw name.
-///
-/// # Safety
-/// `n` is a name.
-pub unsafe fn name_hash_raw(n: O) -> u64 {
-    hash(unsafe { named(n) })
-}
-
-/// Lean's `Name.hash` of `n`.
-pub fn name_hash(n: Ref<'_>) -> u64 {
-    // SAFETY: the caller lends a name.
-    hash(unsafe { n.cast() })
-}
-
-/// Lean's `Name.beq`.
-#[inline(always)]
-pub fn name_eq(a: Ref<'_>, b: Ref<'_>) -> bool {
-    // SAFETY: the caller lends two names.
-    unsafe { eq(a.cast(), b.cast()) }
-}
-
 /// Lean's `Name.quickCmp`: hash first, then components from the last component to the prefix.
+#[inline(always)]
 pub fn name_quick_cmp(a: Ref<'_>, b: Ref<'_>) -> std::cmp::Ordering {
     // SAFETY: the caller lends two names.
     unsafe { quick_cmp(a.cast(), b.cast()) }
@@ -174,14 +128,6 @@ pub fn quick_cmp(mut a: Ref<'_, Name>, mut b: Ref<'_, Name>) -> std::cmp::Orderi
     }
 }
 
-/// Lean's `Name.cmp` of raw names.
-///
-/// # Safety
-/// `a` and `b` are names.
-pub unsafe fn name_cmp(a: O, b: O) -> std::cmp::Ordering {
-    unsafe { cmp(named(a), named(b)) }
-}
-
 /// Lean's `Name.cmp`: equal constructor kinds compare their prefixes before their components.
 /// A deeper unequal prefix replaces the component's ordering, so no traversal stack is needed.
 pub fn cmp(mut a: Ref<'_, Name>, mut b: Ref<'_, Name>) -> std::cmp::Ordering {
@@ -208,14 +154,6 @@ pub enum Comp<'a> {
     Num(u64),
 }
 
-/// The components of a raw name, outermost last.
-///
-/// # Safety
-/// `n` is a name that lives for `'a`.
-pub unsafe fn components<'a>(n: O) -> Vec<Comp<'a>> {
-    name_components(unsafe { named(n) })
-}
-
 /// A numeric component as `name_components` and `to_string` give it: its value, or `u64::MAX` when it is big.
 fn num_component(i: Ref<'_, Nat>) -> u64 {
     i.small().map_or(u64::MAX, |k| k as u64)
@@ -233,12 +171,6 @@ pub fn name_components<'a>(mut n: Ref<'a, Name>) -> Vec<Comp<'a>> {
     }
     v.reverse();
     v
-}
-
-/// The name as Lean prints it without escaping: components joined by dots.
-pub fn name_string(n: O) -> String {
-    // SAFETY: the caller lends a name.
-    to_string(unsafe { named(n) })
 }
 
 /// The name as Lean prints it without escaping: components joined by dots.
@@ -284,24 +216,32 @@ pub fn to_string(n: Ref<'_, Name>) -> String {
 
 /// A name as a hash-map key, compared structurally.
 #[derive(Clone, Copy)]
-pub struct NameKey(pub O);
+pub struct NameKey(Ref<'static, Name>);
 impl Hash for NameKey {
+    #[inline(always)]
     fn hash<H: Hasher>(&self, h: &mut H) {
-        // SAFETY: a key holds a name its owner keeps alive.
-        h.write_u64(hash(unsafe { named(self.0) }))
+        h.write_u64(hash(self.0))
     }
 }
 impl PartialEq for NameKey {
+    #[inline(always)]
     fn eq(&self, o: &Self) -> bool {
-        // SAFETY: a key holds a name its owner keeps alive.
-        unsafe { eq(named(self.0), named(o.0)) }
+        eq(self.0, o.0)
     }
 }
 impl Eq for NameKey {}
 impl NameKey {
-    /// The key of the name `n`, its lifetime erased: whoever keeps the key (a map's owner) keeps `n` alive.
-    pub fn of(n: Ref<'_, Name>) -> NameKey {
-        NameKey(n.raw())
+    /// The key of the name `n` (at its view's type or erased), its lifetime erased: whoever keeps the key (a map's
+    /// owner) keeps `n` alive.
+    #[inline(always)]
+    pub fn of<T>(n: Ref<'_, T>) -> NameKey {
+        // SAFETY: `Ref<'a, T>` is `#[repr(transparent)]` over `O`; whoever keeps the key keeps `n` alive as a `Name`.
+        NameKey(unsafe { std::mem::transmute::<Ref<'_, T>, Ref<'static, Name>>(n) })
+    }
+    /// The name, borrowed as long as the key: whoever keeps the key keeps the name alive.
+    #[inline(always)]
+    pub fn name(&self) -> Ref<'_, Name> {
+        self.0
     }
 }
 
@@ -365,42 +305,24 @@ pub fn mk_num(p: Obj<Name>, k: u64) -> Obj<Name> {
     Obj::<Name>::num_impl(mix_hash(hash(p.borrow()), k), p, Obj::<Nat>::of_u64(k))
 }
 
-/// [`mk_str`] of a raw name, which it consumes.
-pub fn mk_name_str(p: O, s: &str) -> O {
-    // SAFETY: the caller hands over a name.
-    mk_str(unsafe { Obj::from_raw(p).cast() }, s).into_raw()
+/// The anonymous name.
+pub fn anonymous() -> Ref<'static, Name> {
+    Ref::scalar(0).downcast().expect("the anonymous name")
 }
 
-/// [`mk_num`] of a raw name, which it consumes.
-pub fn mk_name_num(p: O, k: usize) -> O {
-    // SAFETY: the caller hands over a name.
-    mk_num(unsafe { Obj::from_raw(p).cast() }, k as u64).into_raw()
+/// `Name.str p s` in immutable-cache storage.
+pub fn cached_name_str(p: Ref<'static, Name>, s: &str) -> Ref<'static, Name> {
+    let h = mix_hash(hash(p), string_hash(s.as_bytes()));
+    // SAFETY: a `Name.str` constructor in permanent immutable-cache storage.
+    unsafe { cached_ctor_u64(1, p.erase(), cached_string(s), h).cast() }
 }
 
-/// `Name.str` in immutable-cache storage, consuming its prefix.
-pub fn mk_cached_name_str(p: O, s: &str) -> O {
-    // SAFETY: the caller hands over a name; a cached constructor of a name's layout (two fields and the hash).
-    unsafe {
-        let h = mix_hash(hash(named(p)), string_hash(s.as_bytes()));
-        let o = alloc_cached_ctor(1, 2, 8);
-        ctor_set(o, 0, p);
-        ctor_set(o, 1, mk_cached_string(s));
-        *(ctor_scalar(o, 2, 0) as *mut u64) = h;
-        o
-    }
-}
-
-/// `Name.num` in immutable-cache storage, consuming its prefix.
-pub fn mk_cached_name_num(p: O, k: usize) -> O {
-    // SAFETY: the caller hands over a name; a cached constructor of a name's layout (two fields and the hash).
-    unsafe {
-        let h = mix_hash(hash(named(p)), k as u64);
-        let o = alloc_cached_ctor(2, 2, 8);
-        ctor_set(o, 0, p);
-        ctor_set(o, 1, crate::prims::num::mk_nat_u64(k as u64));
-        *(ctor_scalar(o, 2, 0) as *mut u64) = h;
-        o
-    }
+/// `Name.num p k` in immutable-cache storage.
+pub fn cached_name_num(p: Ref<'static, Name>, k: usize) -> Ref<'static, Name> {
+    let h = mix_hash(hash(p), k as u64);
+    let num = if k <= usize::MAX >> 1 { Ref::scalar(k) } else { Obj::<Nat>::of_u64(k as u64).persist().erase() };
+    // SAFETY: a `Name.num` constructor in permanent immutable-cache storage.
+    unsafe { cached_ctor_u64(2, p.erase(), num, h).cast() }
 }
 
 #[cfg(test)]
@@ -421,68 +343,60 @@ mod tests {
                 (NameView::Num(x), NameView::Num(y)) => reference(x.pre(), y.pre()).then_with(|| x.i().big().cmp(&y.i().big())),
             }
         }
-        let mut names = vec![bx(0)];
+        let mut names = vec![Obj::<Name>::anonymous_impl()];
         for i in 0..128 {
-            let parent = names[i / 4];
-            inc(parent);
+            let parent = names[i / 4].clone();
             names.push(match i % 4 {
-                0 => mk_name_str(parent, "α"),
-                1 => mk_name_str(parent, "a"),
-                2 => mk_name_num(parent, i),
-                _ => name_node(parent, crate::prims::num::mk_nat(num_bigint::BigInt::from(i) << 96), 2),
+                0 => mk_str(parent, "α"),
+                1 => mk_str(parent, "a"),
+                2 => mk_num(parent, i as u64),
+                _ => num_node(parent, Obj::<Nat>::of_big(num_bigint::BigInt::from(i) << 96)),
             });
         }
-        for &a in &names {
-            for &b in &names { assert_eq!(unsafe { name_cmp(a, b) }, reference(unsafe { named(a) }, unsafe { named(b) })); }
+        for a in &names {
+            for b in &names { assert_eq!(cmp(a.borrow(), b.borrow()), reference(a.borrow(), b.borrow())); }
         }
-        for name in names { dec(name); }
     }
 
     #[test]
     fn name_text_matches_component_formatting() {
-        fn reference(n: O) -> String {
-            let parts: Vec<String> = unsafe { components(n) }.iter().map(|part| match part {
+        fn reference(n: Ref<'_, Name>) -> String {
+            let parts: Vec<String> = name_components(n).iter().map(|part| match part {
                 Comp::Str(s) => (*s).into(), Comp::Num(n) => n.to_string(),
             }).collect();
             let text = parts.join(".");
             if text.is_empty() { "[anonymous]".into() } else { text }
         }
-        let mut n = bx(0);
-        assert_eq!(name_string(n), reference(n));
+        let mut n = Obj::<Name>::anonymous_impl();
+        assert_eq!(to_string(n.borrow()), reference(n.borrow()));
         for k in 0..256 {
             n = match k % 5 {
-                0 => mk_name_str(n, ""),
-                1 => mk_name_str(n, "α.日本語"),
-                2 => mk_name_num(n, 0),
-                3 => mk_name_num(n, usize::MAX >> 1),
-                _ => mk_name_str(n, "component"),
+                0 => mk_str(n, ""),
+                1 => mk_str(n, "α.日本語"),
+                2 => mk_num(n, 0),
+                3 => mk_num(n, (usize::MAX >> 1) as u64),
+                _ => mk_str(n, "component"),
             };
-            assert_eq!(name_string(n), reference(n));
+            assert_eq!(to_string(n.borrow()), reference(n.borrow()));
         }
-        n = name_node(n, crate::prims::num::mk_nat(num_bigint::BigInt::from(1u64) << 96), 2);
-        assert_eq!(name_string(n), reference(n));
-        dec(n);
+        n = num_node(n, Obj::<Nat>::of_big(num_bigint::BigInt::from(1u64) << 96));
+        assert_eq!(to_string(n.borrow()), reference(n.borrow()));
     }
 
     #[test]
     fn equality_checks_components_after_hash_collisions() {
-        unsafe {
-            let a = mk_name_str(mk_name_num(bx(0), 17), "a");
-            let same = mk_name_str(mk_name_num(bx(0), 17), "a");
-            let different_parent = mk_name_str(mk_name_num(bx(0), 18), "a");
-            let different_component = mk_name_str(mk_name_num(bx(0), 17), "b");
-            let different_tag = mk_name_num(mk_name_num(bx(0), 17), 1);
-            for n in [different_parent, different_component, different_tag] {
-                *(ctor_scalar(n, 2, 0) as *mut u64) = name_hash_raw(a);
+        let a = mk_str(mk_num(Obj::<Name>::anonymous_impl(), 17), "a");
+        let h = hash(a.borrow());
+        let same = mk_str(mk_num(Obj::<Name>::anonymous_impl(), 17), "a");
+        let different_parent = Obj::<Name>::str_impl(h, mk_num(Obj::<Name>::anonymous_impl(), 18), Obj::<Str>::string_of("a"));
+        let different_component = Obj::<Name>::str_impl(h, mk_num(Obj::<Name>::anonymous_impl(), 17), Obj::<Str>::string_of("b"));
+        let different_tag = Obj::<Name>::num_impl(h, mk_num(Obj::<Name>::anonymous_impl(), 17), Obj::<Nat>::of_u64(1));
+        let names = [Obj::<Name>::anonymous_impl(), a, same, different_parent, different_component, different_tag];
+        for (i, left) in names.iter().enumerate() {
+            for (j, right) in names.iter().enumerate() {
+                let expected = i == j || (i == 1 && j == 2) || (i == 2 && j == 1);
+                assert_eq!(eq(left.borrow(), right.borrow()), expected, "{i}, {j}");
             }
-            let names = [bx(0), a, same, different_parent, different_component, different_tag];
-            for (i, &left) in names.iter().enumerate() {
-                for (j, &right) in names.iter().enumerate() {
-                    let expected = i == j || (i == 1 && j == 2) || (i == 2 && j == 1);
-                    assert_eq!(eq(named(left), named(right)), expected, "{i}, {j}");
-                }
-            }
-            for n in names { dec(n); }
         }
     }
 }

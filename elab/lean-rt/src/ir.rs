@@ -2,24 +2,27 @@
 //!
 //! A body is a block of instructions ending in a terminator (`case`, `ret`, `jmp`, `unreachable`). Join
 //! points become numbered blocks of their function, so `jmp` is a jump to a block with parameters.
+#![forbid(unsafe_code)]
 use crate::obj::*;
-use crate::view::{Array, Nat};
+use crate::view::{Array, Nat, Str};
 use crate::views::{IrAltView, IrArgView, IrDeclView, IrExprView, IrFnBodyView, IrLitValView, IrTypeView, NameView};
 use crate::views as lean;
 
-/// An IR instruction borrows its literal on every execution.
-unsafe fn lasting_literal(value: O, string: bool) -> O {
-    if is_scalar(value) || unsafe { is_persistent(value) } { return value; }
-    if unsafe { ref_count(value) } > 0 {
-        mark_persistent(value);
-        return value;
-    }
-    if string {
-        mk_cached_string(unsafe { str_ref(value) })
+/// An IR string literal made persistent: an instruction borrows it on every execution.
+fn lasting_str(value: Ref<'_, Str>) -> Ref<'static, Str> {
+    if value.is_persistent() || value.ref_count() > 0 {
+        value.lasting()
     } else {
-        let value = crate::prims::num::mk_nat(unsafe { mpz_value(value) });
-        mark_persistent(value);
-        value
+        Obj::<Str>::string_of(value.as_str()).persist()
+    }
+}
+
+/// An IR natural-number literal made persistent: an instruction borrows it on every execution.
+fn lasting_nat(value: Ref<'_, Nat>) -> Ref<'static, Nat> {
+    if value.is_scalar() || value.is_persistent() || value.ref_count() > 0 {
+        value.lasting()
+    } else {
+        Obj::<Nat>::of_big(value.big()).persist()
     }
 }
 
@@ -56,7 +59,6 @@ pub enum Arg {
 
 #[derive(Clone, Debug)]
 pub struct CtorInfo {
-    pub name: O,
     pub cidx: u32,
     pub size: u32,
     pub usize: u32,
@@ -82,15 +84,11 @@ impl std::fmt::Debug for Lit {
 impl Lit {
     /// The string literal `s`.
     pub fn string(s: &str) -> Lit {
-        // SAFETY: a persistent string, alive for the process.
-        Lit::Str(unsafe { Ref::from_raw(mk_cached_string(s)).cast() })
+        Lit::Str(Obj::<Str>::string_of(s).persist())
     }
     /// The natural-number literal `n`.
     pub fn number(n: u64) -> Lit {
-        let o = crate::prims::num::mk_nat_u64(n);
-        mark_persistent(o);
-        // SAFETY: a persistent natural number, alive for the process.
-        Lit::Num(unsafe { Ref::from_raw(o).cast() })
+        Lit::Num(Obj::<Nat>::of_u64(n).persist())
     }
     /// The literal's object.
     pub fn object(self) -> Ref<'static> {
@@ -130,15 +128,26 @@ pub enum Instr {
     Del(u32),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum Term {
     /// The inductive type cased on (from an alternative's constructor; else the IR's type name, which the impure phase
     /// can leave as `obj` or `tobj`), the scrutinee and its type, and the alternatives: a constructor index (and
     /// whether the constructor has no fields, so that its value is a scalar) or the default.
-    Case(O, u32, Ty, Vec<(Option<u32>, bool, Block)>),
+    Case(Obj<lean::Name>, u32, Ty, Vec<(Option<u32>, bool, Block)>),
     Ret(Arg),
     Jmp(u32, Vec<Arg>),
     Unreachable,
+}
+
+impl std::fmt::Debug for Term {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Term::Case(n, x, ty, alts) => f.debug_tuple("Case").field(&crate::name::to_string(n.borrow())).field(x).field(ty).field(alts).finish(),
+            Term::Ret(a) => f.debug_tuple("Ret").field(a).finish(),
+            Term::Jmp(j, a) => f.debug_tuple("Jmp").field(j).field(a).finish(),
+            Term::Unreachable => f.write_str("Unreachable"),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -208,14 +217,14 @@ impl DeclHead {
         }
     }
 
-    pub fn name(&self) -> O {
+    pub fn name(&self) -> Ref<'_, lean::Name> {
         let Parts::Given { name } = self.parts else {
             return match self.decl().expect("a declaration Lean defines").view() {
-                IrDeclView::Fdecl(x) => x.f().raw(),
-                IrDeclView::Extern(x) => x.f().raw(),
+                IrDeclView::Fdecl(x) => x.f(),
+                IrDeclView::Extern(x) => x.f(),
             };
         };
-        name.raw()
+        name
     }
 
     /// The body of a declaration Lean defines (none for an `extern` one or one the host implements).
@@ -260,12 +269,12 @@ impl DeclHead {
 
     /// The signature [`DeclHead::pack`] wrote at `record`, of the image declaration `decl`, whose name and body are
     /// read from it when asked.
-    ///
-    /// # Safety
-    /// `record` points to a whole packed signature in memory that lives for the process.
-    pub unsafe fn unpack(record: *const u8, decl: O) -> Self {
-        let mut at = record;
-        let mut take = |n: usize| unsafe { let s = std::slice::from_raw_parts(at, n); at = at.add(n); s };
+    pub fn unpack(mut record: &[u8], decl: Ref<'static, lean::IrDecl>) -> Self {
+        let mut take = |n: usize| {
+            let (head, tail) = record.split_at(n);
+            record = tail;
+            head
+        };
         let (ext, ret) = { let b = take(2); (b[0] != 0, ty_of_code(b[1])) };
         let n = u16::from_le_bytes(take(2).try_into().unwrap());
         let params = (0..n).map(|_| {
@@ -279,8 +288,7 @@ impl DeclHead {
                 String::from_utf8(take(len).to_vec()).expect("a packed extern symbol")
             }).collect()
         });
-        // SAFETY: the caller's: `decl` is the image declaration the signature was packed from.
-        Self { params, ret, ext, parts: Parts::Lasting(unsafe { Ref::from_raw(decl).cast() }) }
+        Self { params, ret, ext, parts: Parts::Lasting(decl) }
     }
 }
 
@@ -295,72 +303,115 @@ fn ty_of_code(c: u8) -> Ty {
     TYS[c as usize]
 }
 
+const MAX_PACKED_TABLES: usize = 64;
+static PACKED_TABLES: [std::sync::OnceLock<&'static [u8]>; MAX_PACKED_TABLES] = [const { std::sync::OnceLock::new() }; MAX_PACKED_TABLES];
+static PACKED_TABLE_LOCK: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+/// Register a mapped packed-signatures table for the rest of the process and return its handle.
+pub(crate) fn register_packed_signatures(bytes: &'static [u8]) -> u16 {
+    let mut count = PACKED_TABLE_LOCK.lock().unwrap();
+    for i in 0..*count {
+        if let Some(existing) = PACKED_TABLES[i].get()
+            && std::ptr::eq(existing.as_ptr(), bytes.as_ptr())
+            && existing.len() == bytes.len()
+        {
+            return i as u16;
+        }
+    }
+    let id = *count;
+    assert!(id < MAX_PACKED_TABLES, "too many packed signature tables");
+    PACKED_TABLES[id].set(bytes).expect("unused packed signature slot");
+    *count = id + 1;
+    id as u16
+}
+
+#[inline(always)]
+fn packed_slice(table: u16, offset: u32) -> &'static [u8] {
+    &PACKED_TABLES[table as usize].get().expect("packed signatures table")[offset as usize..]
+}
+
+#[derive(Clone)]
+enum HeadSource {
+    Given,
+    Held(Obj<lean::IrDecl>),
+    Image(Ref<'static, lean::IrDecl>),
+    Packed { decl: Ref<'static, lean::IrDecl>, offset: u32, table: u16 },
+}
+
 /// A declaration signature decoded on first use. Imported declarations stay in their image;
 /// generated declarations retain their source object while the interpreter can call them.
+#[derive(Clone)]
 pub struct Head {
-    // Bit zero distinguishes immutable image sources and the already-decoded signature (the scalar zero).
-    source: std::num::NonZeroUsize,
-    /// An image declaration's packed signature ([`DeclHead::pack`]), which decoding reads instead of the
-    /// declaration (0 for none).
-    packed: usize,
+    source: HeadSource,
     decoded: std::sync::OnceLock<std::sync::Arc<DeclHead>>,
 }
 
 impl Head {
-    pub unsafe fn new(source: O) -> Self {
-        inc(source);
-        Self { source: std::num::NonZeroUsize::new(source as usize).unwrap(), packed: 0, decoded: Default::default() }
+    pub fn new(source: Obj<lean::IrDecl>) -> Self {
+        Self { source: HeadSource::Held(source), decoded: Default::default() }
     }
 
-    /// A validated address in a compacted image, which owns the declaration for the process lifetime.
-    pub(crate) unsafe fn from_image(source: O) -> Self {
-        debug_assert!(!source.is_null() && !is_scalar(source));
-        Self { source: std::num::NonZeroUsize::new(source as usize | 1).unwrap(), packed: 0, decoded: Default::default() }
+    /// A validated declaration in a compacted image, which owns it for the process lifetime.
+    pub(crate) fn from_image(source: Ref<'static, lean::IrDecl>) -> Self {
+        Self { source: HeadSource::Image(source), decoded: Default::default() }
     }
 
-    /// [`Head::from_image`] with the declaration's signature packed at `packed` ([`DeclHead::unpack`]'s record), so
+    /// [`Head::from_image`] with the declaration's signature packed in `table` at `offset`, so
     /// that decoding it reads no page of the image.
-    pub(crate) unsafe fn from_image_packed(source: O, packed: *const u8) -> Self {
-        debug_assert!(!source.is_null() && !is_scalar(source));
-        Self { source: std::num::NonZeroUsize::new(source as usize | 1).unwrap(), packed: packed as usize, decoded: Default::default() }
+    pub(crate) fn from_image_packed(source: Ref<'static, lean::IrDecl>, table: u16, offset: u32) -> Self {
+        Self { source: HeadSource::Packed { decl: source, offset, table }, decoded: Default::default() }
     }
 
     pub fn is_extern(&self) -> bool {
-        match self.decoded.get() {
-            Some(h) => h.ext.is_some(),
-            None if self.packed != 0 => unsafe { *(self.packed as *const u8) != 0 },
-            None => unsafe { tag(self.source()) != 0 },
+        if let Some(h) = self.decoded.get() {
+            return h.ext.is_some();
+        }
+        match &self.source {
+            HeadSource::Given => false,
+            HeadSource::Held(d) => d.borrow().tag() != 0,
+            HeadSource::Packed { table, offset, .. } => packed_slice(*table, *offset)[0] != 0,
+            HeadSource::Image(d) => d.tag() != 0,
         }
     }
 
-    /// The declaration object the signature is decoded from (the box of 0 for one given decoded).
-    pub fn source(&self) -> O {
-        let address = self.source.get();
-        if address == 1 { bx(0) } else { (address & !1) as O }
+    /// The declaration object the signature is decoded from, or `None` for one given decoded.
+    pub fn source(&self) -> Option<Ref<'_, lean::IrDecl>> {
+        match &self.source {
+            HeadSource::Given => None,
+            HeadSource::Held(d) => Some(d.borrow()),
+            HeadSource::Image(d) | HeadSource::Packed { decl: d, .. } => Some(*d),
+        }
+    }
+
+    /// The address of [`Head::source`], or `0` for one given decoded.
+    pub fn source_addr(&self) -> usize {
+        self.source().map_or(0, |d| d.addr())
     }
 
     /// Make the declaration backing this signature safe to decode from another runtime.
     pub(crate) fn mark_shared(&self) {
-        if self.source.get() & 1 == 0 {
-            mark_mt(self.source());
-        } else if self.source.get() == 1 {
-            let decoded = self.decoded.get().expect("a decoded signature");
-            mark_mt(decoded.name());
-            if let Some(body) = decoded.body() { mark_mt(body.raw()); }
+        match &self.source {
+            HeadSource::Held(d) => d.mark_mt(),
+            HeadSource::Given => {
+                let decoded = self.decoded.get().expect("a decoded signature");
+                decoded.name().mark_mt();
+                if let Some(body) = decoded.body() { body.mark_mt(); }
+            }
+            HeadSource::Image(_) | HeadSource::Packed { .. } => {}
         }
     }
 
     pub(crate) fn needs_sharing(&self) -> bool {
-        self.source.get() & 1 == 0 || self.source.get() == 1
+        matches!(self.source, HeadSource::Held(_) | HeadSource::Given)
     }
 
     /// Decode the signature without storing it in `self.decoded`.
     fn decode_uncached(&self) -> DeclHead {
-        if self.packed != 0 {
-            unsafe { DeclHead::unpack(self.packed as *const u8, self.source()) }
-        } else {
-            // SAFETY: the head holds its source declaration for as long as its decoded signature lives.
-            decode_lasting(unsafe { Ref::from_raw(self.source()).cast() })
+        match &self.source {
+            HeadSource::Packed { decl, offset, table } => DeclHead::unpack(packed_slice(*table, *offset), *decl),
+            HeadSource::Image(d) => decode_lasting(*d),
+            HeadSource::Held(d) => decode_head(d.borrow()),
+            HeadSource::Given => unreachable!("a given head is always decoded"),
         }
     }
 
@@ -380,14 +431,7 @@ impl Head {
 
 impl From<DeclHead> for Head {
     fn from(head: DeclHead) -> Self {
-        Self { source: std::num::NonZeroUsize::MIN, packed: 0, decoded: std::sync::OnceLock::from(std::sync::Arc::new(head)) }
-    }
-}
-
-impl Clone for Head {
-    fn clone(&self) -> Self {
-        if self.source.get() & 1 == 0 { inc(self.source()); }
-        Self { source: self.source, packed: self.packed, decoded: self.decoded.clone() }
+        Self { source: HeadSource::Given, decoded: std::sync::OnceLock::from(std::sync::Arc::new(head)) }
     }
 }
 
@@ -395,7 +439,9 @@ impl std::ops::Deref for Head {
     type Target = DeclHead;
     fn deref(&self) -> &DeclHead {
         self.decoded.get_or_init(|| {
-            crate::learned::note_decoded(self.source());
+            if let Some(d) = self.source() {
+                crate::learned::note_decoded(d);
+            }
             std::sync::Arc::new(self.decode_uncached())
         })
     }
@@ -405,12 +451,6 @@ impl std::ops::DerefMut for Head {
     fn deref_mut(&mut self) -> &mut DeclHead {
         let _ = std::ops::Deref::deref(self);
         std::sync::Arc::make_mut(self.decoded.get_mut().expect("decoded signature"))
-    }
-}
-
-impl Drop for Head {
-    fn drop(&mut self) {
-        if self.source.get() & 1 == 0 { dec(self.source()); }
     }
 }
 
@@ -469,7 +509,7 @@ fn signature(d: Ref<'_, lean::IrDecl>) -> (Vec<Param>, Ty, Option<Vec<String>>) 
 
 /// Resolves function names to function ids while decoding.
 pub trait Resolve {
-    fn fun(&mut self, name: O) -> u32;
+    fn fun(&mut self, name: Ref<'_, lean::Name>) -> u32;
 }
 
 struct Dec<'a, R: Resolve> {
@@ -478,12 +518,6 @@ struct Dec<'a, R: Resolve> {
     /// The join points in scope: Lean's index and ours.
     scope: Vec<(u32, u32)>,
     nvars: u32,
-}
-
-/// A literal made persistent: an instruction borrows it on every execution.
-fn lasting<T>(v: Ref<'_, T>, string: bool) -> Ref<'static, T> {
-    // SAFETY: a string or a natural number, as `string` says; `lasting_literal` gives a persistent one.
-    unsafe { Ref::from_raw(lasting_literal(v.raw(), string)).cast() }
 }
 
 impl<R: Resolve> Dec<'_, R> {
@@ -502,8 +536,8 @@ impl<R: Resolve> Dec<'_, R> {
         a.iter().map(|x| self.arg(x)).collect()
     }
     fn ctor_info(&mut self, o: Ref<'_, lean::IrCtorInfo>) -> CtorInfo {
-        let info = CtorInfo { name: o.name().raw(), cidx: idx(o.cidx()), size: idx(o.size()), usize: idx(o.usize()), ssize: idx(o.ssize()) };
-        crate::view::check_layout(&info);
+        let info = CtorInfo { cidx: idx(o.cidx()), size: idx(o.size()), usize: idx(o.usize()), ssize: idx(o.ssize()) };
+        crate::view::check_layout(o.name(), &info);
         info
     }
     fn expr(&mut self, e: Ref<'_, lean::IrExpr>) -> Expr {
@@ -519,14 +553,14 @@ impl<R: Resolve> Dec<'_, R> {
             IrExprView::Proj(x) => Expr::Proj(idx(x.i()), self.var(x.x())),
             IrExprView::Uproj(x) => Expr::UProj(idx(x.i()), self.var(x.x())),
             IrExprView::Sproj(x) => Expr::SProj(idx(x.n()), idx(x.offset()), self.var(x.x())),
-            IrExprView::Fap(x) => Expr::Fap(self.r.fun(x.c().raw()), self.args(x.ys())),
-            IrExprView::Pap(x) => Expr::Pap(self.r.fun(x.c().raw()), self.args(x.ys())),
+            IrExprView::Fap(x) => Expr::Fap(self.r.fun(x.c()), self.args(x.ys())),
+            IrExprView::Pap(x) => Expr::Pap(self.r.fun(x.c()), self.args(x.ys())),
             IrExprView::Ap(x) => Expr::Ap(self.var(x.x()), self.args(x.ys())),
             IrExprView::Box(x) => Expr::Box(decode_ty(x.ty()), self.var(x.x())),
             IrExprView::Unbox(x) => Expr::Unbox(self.var(x.x())),
             IrExprView::Lit(x) => Expr::Lit(match x.v().view() {
-                IrLitValView::Num(n) => Lit::Num(lasting(n.v(), false)),
-                IrLitValView::Str(t) => Lit::Str(lasting(t.v(), true)),
+                IrLitValView::Num(n) => Lit::Num(lasting_nat(n.v())),
+                IrLitValView::Str(t) => Lit::Str(lasting_str(t.v())),
             }),
             IrExprView::IsShared(x) => Expr::IsShared(self.var(x.x())),
         }
@@ -611,7 +645,7 @@ impl<R: Resolve> Dec<'_, R> {
                             IrAltView::Default(d) => alts.push((None, false, self.block(d.b()))),
                         }
                     }
-                    break Term::Case(tid.raw(), v, ty, alts);
+                    break Term::Case(tid.to_owned(), v, ty, alts);
                 }
                 IrFnBodyView::Ret(x) => break Term::Ret(self.arg(x.x())),
                 IrFnBodyView::Jmp(x) => {
@@ -658,7 +692,7 @@ pub fn ty_string(t: &Ty) -> &'static str {
 }
 
 pub fn head_string(h: &DeclHead) -> String {
-    let mut s = format!("def {}", crate::name::name_string(h.name()));
+    let mut s = format!("def {}", crate::name::to_string(h.name()));
     for p in &h.params {
         s += &format!(" (x_{} : {}{})", p.x, if p.borrow { "@& " } else { "" }, ty_string(&p.ty));
     }
@@ -668,87 +702,94 @@ pub fn head_string(h: &DeclHead) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn a_packed_signature_unpacks_to_the_one_packed() {
         let params = vec![Param { x: 0, borrow: true, ty: Ty::Object }, Param { x: 7, borrow: false, ty: Ty::U64 },
             Param { x: 70_000, borrow: false, ty: Ty::Struct }];
+        let dummy = Obj::<lean::IrDecl>::fdecl(
+            Obj::<lean::Name>::anonymous_impl(),
+            Obj::<Array<lean::IrParam>>::empty(),
+            Obj::<lean::IrType>::object(),
+            Obj::<lean::IrFnBody>::unreachable(),
+            Obj::<lean::IrDeclInfo>::none(),
+        ).persist();
         for (ret, ext) in [(Ty::Tagged, None), (Ty::Void, Some(vec!["lean_io_prim".to_string(), String::new()]))] {
             let head = DeclHead::new(Obj::<lean::Name>::anonymous_impl().persist(), params.clone(), ret, ext.clone());
             let mut packed = Vec::new();
             head.pack(&mut packed);
             packed.push(0xff);
-            let back = unsafe { DeclHead::unpack(packed.as_ptr(), bx(0)) };
+            let back = DeclHead::unpack(&packed, dummy);
             assert_eq!(back.ret, ret);
             assert_eq!(back.ext, ext);
             assert_eq!(back.params.iter().map(|p| (p.x, p.borrow, p.ty)).collect::<Vec<_>>(),
                 params.iter().map(|p| (p.x, p.borrow, p.ty)).collect::<Vec<_>>());
-            let head = unsafe { Head::from_image_packed(16 as O, packed.as_ptr()) };
+            let leaked: &'static [u8] = Box::leak(packed.into_boxed_slice());
+            let table = register_packed_signatures(leaked);
+            let head = Head::from_image_packed(dummy, table, 0);
             assert_eq!(head.is_extern(), ext.is_some());
         }
     }
 
-    use super::*;
-
     #[test]
     fn signatures_decode_on_use_and_keep_generated_sources_alive() {
-        unsafe {
-            let name = crate::images::mk_name("Deferred.signature");
-            let params = crate::prims::array::mk_array(&[]);
-            let declaration = alloc_ctor(0, 4, 0);
-            for (i, value) in [name, params, bx(7), bx(0)].into_iter().enumerate() {
-                ctor_set(declaration, i, value);
-            }
-            let mut head = Head::new(declaration);
-            dec(declaration);
-            assert!(head.decoded.get().is_none());
-            assert!(!head.is_extern());
-            assert!(head.extern_symbols().is_none());
-            assert!(head.decoded.get().is_none());
-            let mut packed_uncached = Vec::new();
-            head.pack_uncached(&mut packed_uncached);
-            assert!(head.decoded.get().is_none(), "pack_uncached must not populate decoded cache");
-            assert!(head.params.is_empty());
-            let mut packed_cached = Vec::new();
-            head.pack(&mut packed_cached);
-            assert_eq!(packed_uncached, packed_cached);
-            assert_eq!(crate::name::name_string(head.name()), "Deferred.signature");
-            assert!(head.ret.is_obj());
-            let decoded = &**head.decoded.get().unwrap() as *const DeclHead;
-            head.ret = Ty::Erased;
-            assert_eq!(decoded, &*head as *const DeclHead);
-            assert!(!head.ret.is_obj());
-            let mut changed = head.clone();
-            changed.ret = Ty::Object;
-            assert!(changed.ret.is_obj());
-            assert!(!head.ret.is_obj());
-        }
+        let declaration = Obj::<lean::IrDecl>::fdecl(
+            Obj::<lean::Name>::of_str("Deferred.signature"),
+            Obj::<Array<lean::IrParam>>::empty(),
+            Obj::<lean::IrType>::object(),
+            Obj::<lean::IrFnBody>::unreachable(),
+            Obj::<lean::IrDeclInfo>::none(),
+        );
+        let mut head = Head::new(declaration);
+        assert!(head.decoded.get().is_none());
+        assert!(!head.is_extern());
+        assert!(head.extern_symbols().is_none());
+        assert!(head.decoded.get().is_none());
+        let mut packed_uncached = Vec::new();
+        head.pack_uncached(&mut packed_uncached);
+        assert!(head.decoded.get().is_none(), "pack_uncached must not populate decoded cache");
+        assert!(head.params.is_empty());
+        let mut packed_cached = Vec::new();
+        head.pack(&mut packed_cached);
+        assert_eq!(packed_uncached, packed_cached);
+        assert_eq!(crate::name::to_string(head.name()), "Deferred.signature");
+        assert!(head.ret.is_obj());
+        let decoded = &**head.decoded.get().unwrap() as *const DeclHead;
+        head.ret = Ty::Erased;
+        assert_eq!(decoded, &*head as *const DeclHead);
+        assert!(!head.ret.is_obj());
+        let mut changed = head.clone();
+        changed.ret = Ty::Object;
+        assert!(changed.ret.is_obj());
+        assert!(!head.ret.is_obj());
     }
 
     #[test]
     fn heap_ir_literals_survive_repeated_owned_uses() {
-        unsafe {
-            let local = mk_string("local");
-            assert_eq!(lasting_literal(local, true), local);
-            assert!(is_persistent(local));
+        let local = Obj::<Str>::string_of("local");
+        let local_addr = local.borrow().addr();
+        let lit = lasting_str(local.borrow());
+        assert_eq!(lit.addr(), local_addr);
+        assert!(lit.is_persistent());
 
-            let shared = mk_string(" ");
-            mark_mt(shared);
-            let literal = lasting_literal(shared, true);
-            assert_ne!(literal, shared);
-            assert!(is_persistent(literal));
-            dec(shared);
-            for _ in 0..8 { inc(literal); dec(literal); }
-            assert_eq!(str_ref(literal), " ");
+        let shared = Obj::<Str>::string_of(" ");
+        shared.mark_mt();
+        let literal = lasting_str(shared.borrow());
+        assert_ne!(literal.addr(), shared.borrow().addr());
+        assert!(literal.is_persistent());
+        drop(shared);
+        for _ in 0..8 { drop(literal.to_owned()); }
+        assert_eq!(literal.as_str(), " ");
 
-            let shared_num = crate::prims::num::mk_nat(num_bigint::BigInt::from(u64::MAX));
-            mark_mt(shared_num);
-            let number = lasting_literal(shared_num, false);
-            assert_ne!(number, shared_num);
-            assert!(is_persistent(number));
-            dec(shared_num);
-            for _ in 0..8 { inc(number); dec(number); }
-            assert_eq!(mpz_value(number), num_bigint::BigInt::from(u64::MAX));
-        }
+        let shared_num = Obj::<Nat>::of_big(num_bigint::BigInt::from(u64::MAX));
+        shared_num.mark_mt();
+        let number = lasting_nat(shared_num.borrow());
+        assert_ne!(number.addr(), shared_num.borrow().addr());
+        assert!(number.is_persistent());
+        drop(shared_num);
+        for _ in 0..8 { drop(number.to_owned()); }
+        assert_eq!(number.big(), num_bigint::BigInt::from(u64::MAX));
     }
 
     #[test]

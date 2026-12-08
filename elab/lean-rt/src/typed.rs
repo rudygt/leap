@@ -80,7 +80,7 @@ impl<T> Param for Ref<'_, T> {
     const PASS: Pass = Pass::Borrowed;
     #[inline(always)]
     unsafe fn take(x: u64) -> Self {
-        unsafe { Ref::from_raw(x as O).cast() }
+        unsafe { Ref::from_word(x).cast() }
     }
 }
 
@@ -88,22 +88,8 @@ impl<T> Param for Obj<T> {
     const PASS: Pass = Pass::Owned;
     #[inline(always)]
     unsafe fn take(x: u64) -> Self {
-        unsafe { Obj::from_raw(x as O).cast() }
+        unsafe { Obj::from_word(x).cast() }
     }
-}
-
-/// Argument `i` of a raw primitive's argument words `args`, borrowed while they are. The caller asserts that it is an
-/// object the call lends: a borrowed parameter, or an owned one the interpreter releases after the call.
-#[inline(always)]
-pub unsafe fn arg(args: &[u64], i: usize) -> Ref<'_> {
-    unsafe { Ref::from_raw(args[i] as O) }
-}
-
-/// Argument `i` of a raw primitive's argument words `args`, taken over. The caller asserts that it is an object the call
-/// passes owned and that it takes it once.
-#[inline(always)]
-pub unsafe fn take(args: &[u64], i: usize) -> Obj {
-    unsafe { Obj::from_raw(args[i] as O) }
 }
 
 /// A parameter type of a plain primitive (`prim!` without a signature): decoding an argument checks that it is one, so
@@ -245,12 +231,12 @@ impl<T> Give for Obj<T> {
 }
 
 /// A borrowed result (the runtime's `_borrowed` accessors): a value its caller borrows from an argument it lends.
-pub struct Lent(O);
+pub struct Lent(usize);
 
 impl Lent {
     #[inline(always)]
     pub fn of<T>(r: Ref<'_, T>) -> Lent {
-        Lent(r.raw())
+        Lent(r.addr())
     }
 }
 
@@ -329,7 +315,7 @@ pub trait Arg: Param {
 impl<T> Arg for Ref<'_, T> {
     #[inline(always)]
     fn word(self) -> u64 {
-        self.raw() as u64
+        self.addr() as u64
     }
 }
 
@@ -613,6 +599,13 @@ impl<H: Host> crate::interp::Rt<H> {
         self.fallback_given(words.as_ref()).map(result)
     }
 
+    /// [`Rt::fallback`] on `args` lent, the running function's arguments the caller keeps: a parameter its declaration
+    /// takes owned gets a reference of its own.
+    pub fn fallback_lent<A: Args, T: Param>(&mut self, args: A) -> crate::interp::R<T> {
+        let words = args.words();
+        self.fallback(words.as_ref()).map(result)
+    }
+
     /// The closure `f` applied to `args`, all given.
     pub fn apply_obj<T: Param>(&mut self, f: Obj, args: impl IntoIterator<Item = Obj>) -> crate::interp::R<T> {
         let args: smallvec::SmallVec<[O; 4]> = args.into_iter().map(Obj::into_raw).collect();
@@ -659,20 +652,59 @@ impl<H: Host> crate::interp::Rt<H> {
     /// object or a scalar) or the result is a scalar. Its result, owned (a nullary function's value, which the runtime
     /// holds, with a reference of its own).
     pub fn call_values(&mut self, f: u32, values: Vec<Value>) -> crate::interp::R<Obj> {
+        self.values_call(f, values, false)
+    }
+
+    /// [`Rt::call_values`] of `f`'s IR, not the host's replacement of it.
+    pub fn call_ir_values(&mut self, f: u32, values: Vec<Value>) -> crate::interp::R<Obj> {
+        self.values_call_iter(f, values.into_iter(), true)
+    }
+
+    /// [`Rt::call_ir_values`] from a fixed-length iterator without a `Vec` allocation.
+    #[inline]
+    pub fn call_ir_values_iter(&mut self, f: u32, values: impl ExactSizeIterator<Item = Value>) -> crate::interp::R<Obj> {
+        self.values_call_iter(f, values, true)
+    }
+
+    /// Function `f` returning a scalar (`bool`, `u8`, `usize`, …), called with `values`.
+    pub fn call_values_scalar(&mut self, f: u32, values: Vec<Value>) -> crate::interp::R<u64> {
+        self.values_call_scalar(f, values, false)
+    }
+
+    /// [`Rt::call_values_scalar`] of `f`'s IR, not the host's replacement of it.
+    pub fn call_ir_values_scalar(&mut self, f: u32, values: Vec<Value>) -> crate::interp::R<u64> {
+        self.values_call_scalar(f, values, true)
+    }
+
+    /// Lean's `Expr.app f a` object (never a host's handle), taking over `f` and `a`.
+    #[inline(always)]
+    pub fn expr_app_obj(&mut self, f: Obj, a: Obj) -> crate::interp::R<Obj> {
+        self.expr_app_object(f, a)
+    }
+
+    fn value_matches(ty: crate::ir::Ty, v: &Value) -> bool {
+        match ty {
+            crate::ir::Ty::Erased | crate::ir::Ty::Void => {
+                matches!(v, Value::Scalar(_)) || matches!(v, Value::Obj(o) if o.borrow().is_scalar())
+            }
+            _ => ty.is_obj() == matches!(v, Value::Obj(_)),
+        }
+    }
+
+    fn values_call_scalar(&mut self, f: u32, values: Vec<Value>, ir: bool) -> crate::interp::R<u64> {
         let Some(head) = self.fns[f as usize].head.as_ref() else {
             return crate::interp::trap(format!("{} has no declaration", self.name_of(f)));
         };
         if head.params.len() != values.len() {
             return crate::interp::trap(format!("{} takes {} parameters, not {}", self.name_of(f), head.params.len(), values.len()));
         }
-        let kinds_match = head.params.iter().zip(&values).all(|(p, v)| p.ty.is_obj() == matches!(v, Value::Obj(_)));
-        if !head.ret.is_obj() || !kinds_match {
-            return crate::interp::trap(format!("{} takes or gives a value of another kind than call_values passes", self.name_of(f)));
+        let kinds_match = head.params.iter().zip(&values).all(|(p, v)| Self::value_matches(p.ty, v));
+        if head.ret.is_obj() || !kinds_match {
+            return crate::interp::trap(format!("{} takes or gives a value of another kind than call_values_scalar passes", self.name_of(f)));
         }
-        let nullary = head.params.is_empty();
-        let borrowed: Vec<bool> = head.params.iter().map(|p| p.borrow).collect();
-        let mut words = Vec::with_capacity(values.len());
-        let mut lent = Vec::new();
+        let borrowed: smallvec::SmallVec<[bool; 8]> = head.params.iter().map(|p| p.borrow).collect();
+        let mut words: smallvec::SmallVec<[u64; 8]> = smallvec::SmallVec::with_capacity(values.len());
+        let mut lent: smallvec::SmallVec<[Obj; 8]> = smallvec::SmallVec::new();
         for (v, borrow) in values.into_iter().zip(borrowed) {
             match v {
                 Value::Scalar(w) => words.push(w),
@@ -683,12 +715,45 @@ impl<H: Host> crate::interp::Rt<H> {
                 Value::Obj(v) => words.push(v.word()),
             }
         }
-        let r = self.call(f, &words)?;
+        let r = if ir { self.call_ir(f, &words)? } else { self.call(f, &words)? };
         drop(lent);
-        let r = r as O;
-        if nullary { inc(r); }
-        // SAFETY: `f`'s result, an object (its declaration says), owned.
-        Ok(unsafe { Obj::from_raw(r) })
+        Ok(r)
+    }
+
+    fn values_call(&mut self, f: u32, values: Vec<Value>, ir: bool) -> crate::interp::R<Obj> {
+        self.values_call_iter(f, values.into_iter(), ir)
+    }
+
+    fn values_call_iter(&mut self, f: u32, values: impl ExactSizeIterator<Item = Value>, ir: bool) -> crate::interp::R<Obj> {
+        let values: smallvec::SmallVec<[Value; 8]> = values.collect();
+        let Some(head) = self.fns[f as usize].head.as_ref() else {
+            return crate::interp::trap(format!("{} has no declaration", self.name_of(f)));
+        };
+        if head.params.len() != values.len() {
+            return crate::interp::trap(format!("{} takes {} parameters, not {}", self.name_of(f), head.params.len(), values.len()));
+        }
+        let kinds_match = head.params.iter().zip(&values).all(|(p, v)| Self::value_matches(p.ty, v));
+        if !head.ret.is_obj() || !kinds_match {
+            return crate::interp::trap(format!("{} takes or gives a value of another kind than call_values passes", self.name_of(f)));
+        }
+        let nullary = head.params.is_empty();
+        let borrowed: smallvec::SmallVec<[bool; 8]> = head.params.iter().map(|p| p.borrow).collect();
+        let mut words: smallvec::SmallVec<[u64; 8]> = smallvec::SmallVec::with_capacity(values.len());
+        let mut lent: smallvec::SmallVec<[Obj; 8]> = smallvec::SmallVec::new();
+        for (v, borrow) in values.into_iter().zip(borrowed) {
+            match v {
+                Value::Scalar(w) => words.push(w),
+                Value::Obj(v) if borrow => {
+                    words.push(v.borrow().word());
+                    lent.push(v);
+                }
+                Value::Obj(v) => words.push(v.word()),
+            }
+        }
+        let r = if ir { self.call_ir(f, &words)? } else { self.call(f, &words)? };
+        drop(lent);
+        // SAFETY: `f`'s result, an object (its declaration says); nullary functions lend their cached constant.
+        Ok(if nullary { unsafe { Ref::from_word(r) }.to_owned() } else { unsafe { Obj::from_word(r) } })
     }
 
     /// [`Rt::call_fn`] of `f`'s IR, not the host's replacement of it: a replacement's path for the cases it leaves to
@@ -809,9 +874,9 @@ mod tests {
     struct ReturnHost;
     impl Host for ReturnHost {
         fn can_hold_local_handles(&self) -> bool { false }
-        fn ext_tag(_: &mut Rt<Self>, _: O) -> R<usize> { unreachable!() }
-        fn ext_proj(_: &mut Rt<Self>, _: O, _: usize) -> R<O> { unreachable!() }
-        fn ext_sproj(_: &mut Rt<Self>, _: O, _: usize, _: usize) -> R<u64> { unreachable!() }
+        fn ext_tag(_: &mut Rt<Self>, _: Ref<'_>) -> R<usize> { unreachable!() }
+        fn ext_proj<'a>(_: &mut Rt<Self>, _: Ref<'a>, _: usize) -> R<Ref<'a>> { unreachable!() }
+        fn ext_sproj(_: &mut Rt<Self>, _: Ref<'_>, _: usize, _: usize) -> R<u64> { unreachable!() }
         fn est_return<T>(_: &mut Rt<Self>, r: Obj<crate::view::IoResult<T>>) -> R<Obj<crate::view::IoResult<T>>> {
             SEEN.with(|s| s.set(s.get() + 1));
             Ok(r)

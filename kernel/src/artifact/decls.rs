@@ -5,7 +5,7 @@ use super::wire::{Reader, Row, SELF_SLOT, Writer, index32};
 use crate::check::Result;
 use crate::env::{Decl, Hints, Identity, Kind, NameKey, Rule};
 use crate::parse::Input;
-use crate::term::{Expr, NAT_LITERAL_NAMES, Name, Node, STRING_LITERAL_NAMES, Univ};
+use crate::term::{Expr, NAT_LITERAL_NAMES, Name, STRING_LITERAL_NAMES, Univ};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 
@@ -409,7 +409,7 @@ impl BlockReader<'_> {
                 input.literal_dependencies(&STRING_LITERAL_NAMES)?;
             }
         }
-        let metadata = input.t.meta[expr as usize];
+        let metadata = input.t.meta_at(expr);
         if metadata.free != 0 || metadata.loose() != 0 {
             return Err("kernel artifact declaration contains an unbound variable".into());
         }
@@ -622,17 +622,19 @@ fn valid_universes(
     }
     let mut visited = FxHashSet::default();
     while let Some(expr) = terms.pop() {
-        if !input.t.meta[expr as usize].polymorphic || !visited.insert(expr) {
+        if !input.t.polymorphic_at(expr) || !visited.insert(expr) {
             continue;
         }
-        match &input.t.nodes[expr as usize] {
-            Node::Sort(level) => levels.push(*level),
-            Node::Const(_, universes) => levels.extend_from_slice(universes.as_slice()),
-            Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => {
-                terms.extend_from_slice(&[*a, *b])
+        match input.t.view_node(expr) {
+            crate::term::NodeView::Sort(level) => levels.push(level),
+            crate::term::NodeView::Const(_, false) => {
+                levels.extend_from_slice(&input.t.const_universe_args(expr));
             }
-            Node::Let(a, b, c) => terms.extend_from_slice(&[*a, *b, *c]),
-            Node::Proj(_, _, child) => terms.push(*child),
+            crate::term::NodeView::App(a, b)
+            | crate::term::NodeView::Lam(a, b)
+            | crate::term::NodeView::Pi(a, b) => terms.extend_from_slice(&[a, b]),
+            crate::term::NodeView::Let(a, b, c) => terms.extend_from_slice(&[a, b, c]),
+            crate::term::NodeView::Proj(_, _, child) => terms.push(child),
             _ => {}
         }
     }

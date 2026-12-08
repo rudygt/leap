@@ -1351,7 +1351,7 @@ impl Meta {
                 return Ok(r);
             }
         }
-        let (k, r, ep, generation, t) = self.whnf_memo.slots[slot];
+        let super::WhnfSlot(k, r, ep, generation, t) = self.whnf_memo.slots[slot];
         if !variant && k == e.0 && generation == self.whnf_memo.generation && t == self.transparency && ep == self.state_id() {
             // A syntactically metavariable-free term reaches this memo through a let value. Its callers must
             // retain that dependency rather than putting their result in the permanent cache.
@@ -1384,7 +1384,7 @@ impl Meta {
                 self.caches.whnf.insert((e, self.transparency, bits), r);
             }
         } else if !variant {
-            self.whnf_memo.slots[slot] = (e.0, r.0, self.state_id(), self.whnf_memo.generation, self.transparency);
+            self.whnf_memo.slots[slot] = super::WhnfSlot(e.0, r.0, self.state_id(), self.whnf_memo.generation, self.transparency);
         }
         Ok(r)
     }

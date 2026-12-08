@@ -4,7 +4,7 @@
 #![allow(unsafe_code)]
 use crate::containers::{External, ExternalKind};
 use crate::interp::{Host, R, Rt, Trap};
-use crate::obj::{O, Obj, Ref};
+use crate::obj::{Obj, Ref};
 use leap_sys::uv::{UvHandle, uv_buf_t, uv_handle_t};
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_int, c_void};
@@ -68,7 +68,7 @@ pub(crate) fn new_handle<T: UvState>(state: T) -> Obj<Handle<T>> {
     let uv = state.handle();
     let obj = Obj::<Handle<T>>::new(Uv(state));
     // The handle's data slot names its object, which owns the handle.
-    uv.set_data(obj.borrow().raw() as *mut c_void);
+    uv.set_data(obj.borrow().addr() as *mut c_void);
     obj
 }
 
@@ -83,7 +83,7 @@ impl<'a, T: UvState> Ref<'a, Handle<T>> {
 /// alive.
 pub(crate) fn handle_ref<'a, T: UvState>(h: *mut uv_handle_t) -> Ref<'a, Handle<T>> {
     // SAFETY: `new_handle` set the handle's data to its object.
-    unsafe { Ref::from_raw(UvHandle::of_callback(h).data() as O).cast() }
+    unsafe { Ref::from_word(UvHandle::of_callback(h).data() as u64).cast() }
 }
 
 /// The buffers of an `Array ByteArray`, valid while it lives.

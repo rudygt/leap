@@ -272,3 +272,13 @@ String.ofList as StringOfList
 Lean.Name.beq as NameBeq
 Lean.Json.compress as JsonCompress
 Leap.realizeValueIsolated as LeapRealizeValueIsolated
+_private.Lean.Environment.0.Lean.Environment.evalConstCore as EnvironmentEvalConstCore
+Lean.addDecl as AddDecl
+Lean.Meta.realizeConst as MetaRealizeConst
+Lean.getOriginalConstKind? as GetOriginalConstKind
+Lean.Kernel.whnf as KernelWhnf
+Lean.Kernel.isDefEq as KernelIsDefEq
+Lean.Kernel.check as KernelCheck
+Lean.runInit as RunInit
+Lean.Meta.LibrarySearch.libSearchFindDecls as LibrarySearchFindDecls
+Lean.Meta.LibrarySearch.getStarLemmas as LibrarySearchGetStarLemmas

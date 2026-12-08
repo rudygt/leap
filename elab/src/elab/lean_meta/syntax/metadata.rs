@@ -1,4 +1,5 @@
 //! Syntax-valued expression annotations keep the substrings which Lean code can inspect after the source file changes.
+#![forbid(unsafe_code)]
 use super::*;
 use crate::expr::syntax_value::{
     Resolved, Source, Substring, SyntaxName, SyntaxValue, Tree, intern_source,
@@ -40,8 +41,8 @@ pub(in crate::elab::lean_meta) fn metadata_syntax<C: Core>(
                 at(x.end_pos().erase())?,
             ),
             SourceInfoView::Synthetic(x) => Source::Synthetic(
-                super::synth_pos_of_lean(x.pos().raw())? as usize,
-                super::synth_pos_of_lean(x.end_pos().raw())? as usize,
+                super::synth_pos_of_lean(x.pos().erase())? as usize,
+                super::synth_pos_of_lean(x.end_pos().erase())? as usize,
                 x.canonical() != 0,
             ),
         })
@@ -92,74 +93,46 @@ pub(in crate::elab::lean_meta) fn metadata_syntax<C: Core>(
 pub(in crate::elab::lean_meta) fn lean_metadata_syntax<C: Core>(
     h: &mut MetaHost<C>,
     stx: &SyntaxValue,
-) -> O {
-    fn name<C: Core>(h: &mut MetaHost<C>, n: &SyntaxName) -> O {
+) -> Obj {
+    fn name<C: Core>(h: &mut MetaHost<C>, n: &SyntaxName) -> Obj {
         let n = n.intern(&mut h.elab_held().m.st().names);
-        lean_name(h, n)
+        lean_name_owned(h, n).erase()
     }
-    fn span(s: &Substring, strings: &[O]) -> O {
-        let text = strings[s.source];
-        inc(text);
-        mk(0, &[text, bx(s.start), bx(s.end)])
+    fn span(s: &Substring, strings: &[Obj]) -> Obj {
+        Obj::ctor(0, [strings[s.source].clone(), Obj::scalar(s.start), Obj::scalar(s.end)], 0)
     }
-    fn info(i: &Source, strings: &[O]) -> O {
+    fn info(i: &Source, strings: &[Obj]) -> Obj {
         match i {
-            Source::None => bx(NO_INFO),
-            Source::Original(lead, pos, trail, end) => mk(
-                0,
-                &[
-                    span(lead, strings),
-                    bx(*pos),
-                    span(trail, strings),
-                    bx(*end),
-                ],
-            ),
-            Source::Synthetic(pos, end, canonical) => unsafe {
-                let o = alloc_ctor(1, 2, 1);
-                ctor_set(o, 0, super::synth_pos_to_lean(*pos as u32));
-                ctor_set(o, 1, super::synth_pos_to_lean(*end as u32));
-                *ctor_scalar(o, 2, 0) = *canonical as u8;
-                o
-            },
+            Source::None => Obj::scalar(NO_INFO),
+            Source::Original(lead, pos, trail, end) => {
+                Obj::ctor(0, [span(lead, strings), Obj::scalar(*pos), span(trail, strings), Obj::scalar(*end)], 0)
+            }
+            Source::Synthetic(pos, end, canonical) => super::synthetic_info(*pos as u32, *end as u32, *canonical),
         }
     }
-    fn tree<C: Core>(h: &mut MetaHost<C>, s: &Tree, strings: &[O]) -> O {
+    fn list(xs: Vec<Obj>) -> Obj {
+        xs.into_iter().rev().fold(Obj::scalar(0), |l, x| Obj::ctor(1, [x, l], 0))
+    }
+    fn tree<C: Core>(h: &mut MetaHost<C>, s: &Tree, strings: &[Obj]) -> Obj {
         match s {
-            Tree::Missing => bx(0),
-            Tree::Atom(i, a) => mk(2, &[info(i, strings), mk_string(a)]),
+            Tree::Missing => Obj::scalar(0),
+            Tree::Atom(i, a) => Obj::ctor(2, [info(i, strings), Obj::string(a)], 0),
             Tree::Node(i, k, args) => {
-                let args: Vec<_> = args.iter().map(|s| tree(h, s, strings)).collect();
-                mk(
-                    1,
-                    &[
-                        info(i, strings),
-                        name(h, k),
-                        lean_rt::prims::array::mk_array(&args),
-                    ],
-                )
+                let args: Vec<Obj> = args.iter().map(|s| tree(h, s, strings)).collect();
+                Obj::ctor(1, [info(i, strings), name(h, k), Obj::array(args.into_iter())], 0)
             }
             Tree::Ident(i, raw, n, ps) => {
                 let ps = ps
                     .iter()
                     .map(|p| match p {
-                        Resolved::Namespace(n) => mk(0, &[name(h, n)]),
-                        Resolved::Decl(n, fs) => mk(
-                            1,
-                            &[name(h, n), list(fs.iter().map(|s| mk_string(s)).collect())],
-                        ),
+                        Resolved::Namespace(n) => Obj::ctor(0, [name(h, n)], 0),
+                        Resolved::Decl(n, fs) => Obj::ctor(1, [name(h, n), list(fs.iter().map(|s| Obj::string(s)).collect())], 0),
                     })
                     .collect();
-                mk(
-                    3,
-                    &[info(i, strings), span(raw, strings), name(h, n), list(ps)],
-                )
+                Obj::ctor(3, [info(i, strings), span(raw, strings), name(h, n), list(ps)], 0)
             }
         }
     }
-    let strings: Vec<O> = stx.sources.iter().map(|s| mk_string(s)).collect();
-    let out = tree(h, &stx.tree, &strings);
-    for s in strings {
-        dec(s);
-    }
-    out
+    let strings: Vec<Obj> = stx.sources.iter().map(|s| Obj::string(s)).collect();
+    tree(h, &stx.tree, &strings)
 }

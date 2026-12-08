@@ -188,7 +188,7 @@ impl Rn {
             });
         }
         let term = match &*b.term {
-            Term::Case(t, x, ty, alts) => Term::Case(*t, self.var(*x)?, ty.clone(), alts.iter().map(|(c, s, b)| Some((*c, *s, self.block(b)?))).collect::<Option<Vec<_>>>()?),
+            Term::Case(t, x, ty, alts) => Term::Case(t.clone(), self.var(*x)?, ty.clone(), alts.iter().map(|(c, s, b)| Some((*c, *s, self.block(b)?))).collect::<Option<Vec<_>>>()?),
             Term::Ret(a) => match self.ret {
                 Some(k) => Term::Jmp(k, vec![self.arg(a)]),
                 None => Term::Ret(self.arg(a)),

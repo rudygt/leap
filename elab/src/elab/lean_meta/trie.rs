@@ -164,7 +164,7 @@ pub fn register<C: Core>(rt: &mut Rt<H<C>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lean_rt::{images::mk_name, interp::{Kind, Own}, ir::{DeclHead, Param, Ty}};
+    use lean_rt::{interp::{Kind, Own}, ir::{DeclHead, Param, Ty}};
 
     /// Whether the tries `a` and `b` have the same shape and the same values.
     fn same(a: Ref<'_, Trie>, b: Ref<'_, Trie>) -> bool {
@@ -200,7 +200,7 @@ mod tests {
             let rt = &mut layer.rt;
             let upsert_ir = rt.ir_fn::<lean_rt::overrides::TrieUpsertRedArg>().unwrap();
             let find_ir = rt.ir_fn::<lean_rt::overrides::TrieFindRedArg>().unwrap();
-            let callback = rt.fun_id(mk_name("trieTestUpdate"));
+            let callback = rt.fun_id_of(Obj::<lean_rt::views::Name>::of_str("trieTestUpdate").borrow());
             rt.fns[callback as usize].head = Some(DeclHead::new(rt.fns[callback as usize].name,
                 vec![Param { x: 0, borrow: true, ty: Ty::Object }], Ty::Object, None).into());
             rt.fns[callback as usize].kind = Kind::Prim(update::<Native>().imp, Own::Borrow);

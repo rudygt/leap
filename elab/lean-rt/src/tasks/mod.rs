@@ -47,11 +47,6 @@ pub(crate) fn notify_shared_completion() {
     changed.notify_all();
 }
 
-/// A new value, owned by the caller.
-fn o(x: O) -> R<Obj> {
-    Ok(unsafe { Obj::from_raw(x) })
-}
-
 /// The host's own state of a task (see [`Host::switch_task`]).
 #[derive(Default)]
 pub struct HostState(pub Option<Box<dyn std::any::Any>>);
@@ -108,14 +103,14 @@ struct Scheduler {
 #[derive(Default)]
 pub struct Tasks {
     id: usize,
-    /// The tasks (owned) waiting on each pending task, by its address.
-    dependents: rustc_hash::FxHashMap<usize, Vec<Obj>>,
+    /// The tasks (owned) waiting on each pending task, by its address (with the source task kept alive).
+    dependents: rustc_hash::FxHashMap<usize, (Obj, Vec<Obj>)>,
     /// Tasks that can start, owned by the scheduler.
     ready: [VecDeque<Obj>; DEDICATED],
     /// Promise results published by the event loop. Their dependents can run once the callbacks return.
     event_completions: VecDeque<Obj>,
-    /// The fibers waiting on each pending task, by its address.
-    waiters: rustc_hash::FxHashMap<usize, Vec<usize>>,
+    /// The fibers waiting on each pending task, by its address (with the waited-on task kept alive).
+    waiters: rustc_hash::FxHashMap<usize, (Obj, Vec<usize>)>,
     seen_completion: u64,
     /// The tasks `IO.cancel` cancelled (owned), by address.
     canceled: rustc_hash::FxHashMap<usize, Obj>,
@@ -275,14 +270,14 @@ extern "C" fn fiber_entry<H: Host>(arg: usize) -> ! {
 /// Start a fiber running `run` for task `t` (owned by the fiber) from the host's state `host`, before the running
 /// fiber continues. A failure of `run` is the task's: the waits on it fail with it.
 fn spawn<H: Host>(rt: &mut Rt<H>, task: Obj, host: HostState, run: impl FnOnce(&mut Rt<H>) -> R<()> + 'static) {
-    let t = task.borrow().raw();
+    let failed_task = task.clone();
     let cur = current(rt);
     let (stack, interp) = rt.tasks.sched.pool.pop().unwrap_or_else(|| (fiber::Stack::new(), crate::interp::Stack::new()));
     let sp = fiber::prepare(&stack, fiber_entry::<H>, rt as *mut Rt<H> as usize);
     let start: Box<dyn FnOnce(*mut c_void)> = Box::new(move |rt: *mut c_void| {
         let rt = unsafe { &mut *(rt as *mut Rt<H>) };
         if let Err(e) = run(rt) {
-            fail_task(rt, t, e);
+            fail_task(rt, failed_task.borrow(), e);
         }
     });
     let s = &mut rt.tasks.sched;
@@ -304,23 +299,25 @@ fn spawn<H: Host>(rt: &mut Rt<H>, task: Obj, host: HostState, run: impl FnOnce(&
 }
 
 /// Give task `t` (borrowed) value `v` (consumed) and run what waits on it.
-fn complete<H: Host>(rt: &mut Rt<H>, t: O, v: O) -> R<()> {
-    unsafe {
-        let lasting = lasting_without_conversion(rt, v);
-        if task_try_publish_local(t, v).expect("a task resolves once") {
-            if lasting { task_mark_result_converted(t); }
-        } else {
-            let v = stored(rt, t, v)?;
-            mark_mt(v);
-            task_mark_result_converted(t);
-            if task_publish(t, v) { notify_shared_completion(); }
+fn complete<H: Host>(rt: &mut Rt<H>, t: Ref<'_>, v: Obj) -> R<()> {
+    let lasting = lasting_without_conversion(rt, v.borrow());
+    match t.task_try_publish_local(v) {
+        TaskLocalPublish::Published => {
+            if lasting { t.task_mark_result_converted(); }
         }
+        TaskLocalPublish::Observed(v) => {
+            let v = stored(rt, t, v)?;
+            v.mark_mt();
+            t.task_mark_result_converted();
+            if t.task_publish(v) { notify_shared_completion(); }
+        }
+        TaskLocalPublish::AlreadyResolved => panic!("a task resolves once"),
     }
     run_dependents(rt, t)
 }
 
-fn lasting_without_conversion<H: Host>(rt: &Rt<H>, value: O) -> bool {
-    !rt.host.can_hold_local_handles() || is_scalar(value) || (!value.is_null() && unsafe { is_persistent(value) })
+fn lasting_without_conversion<H: Host>(rt: &Rt<H>, value: Ref<'_>) -> bool {
+    !rt.host.can_hold_local_handles() || value.is_scalar() || value.is_persistent()
 }
 
 /// Suspend the running fiber until something wakes it, running the others meanwhile and the event loop when none can
@@ -395,8 +392,8 @@ pub(crate) fn running<H: Host>(rt: &mut Rt<H>) -> usize {
     current(rt)
 }
 
-fn wake_waiters<H: Host>(rt: &mut Rt<H>, t: O) {
-    if let Some(ws) = rt.tasks.waiters.remove(&(t as usize)) {
+fn wake_waiters<H: Host>(rt: &mut Rt<H>, t: Ref<'_>) {
+    if let Some((_, ws)) = rt.tasks.waiters.remove(&t.addr()) {
         for w in ws {
             wake(rt, w);
         }
@@ -409,28 +406,27 @@ fn process_shared_completions<H: Host>(rt: &mut Rt<H>, force: bool) -> R<bool> {
     if !force && rt.tasks.seen_completion == generation { return Ok(false); }
     rt.tasks.seen_completion = generation;
     let mut changed = false;
-    let sources: Vec<usize> = rt.tasks.dependents.keys().copied().collect();
-    for address in sources {
-        let task = address as O;
-        match value(rt, task) {
+    let sources: Vec<Obj> = rt.tasks.dependents.values().map(|(t, _)| t.clone()).collect();
+    for task in sources {
+        match value(rt, task.borrow()) {
             Ok(Some(_)) => {
-                run_dependents(rt, task)?;
+                run_dependents(rt, task.borrow())?;
                 changed = true;
             }
             Err(error) => {
-                wake_waiters(rt, task);
-                for dependent in rt.tasks.dependents.remove(&address).unwrap_or_default() {
-                    fail_task(rt, dependent.borrow().raw(), Trap(error.0.clone()));
+                wake_waiters(rt, task.borrow());
+                for dependent in rt.tasks.dependents.remove(&task.borrow().addr()).map_or_else(Vec::new, |(_, deps)| deps) {
+                    fail_task(rt, dependent.borrow(), Trap(error.0.clone()));
                 }
                 changed = true;
             }
             Ok(None) => {}
         }
     }
-    let waiters: Vec<usize> = rt.tasks.waiters.keys().copied().collect();
-    for address in waiters {
-        if !matches!(value(rt, address as O), Ok(None)) {
-            wake_waiters(rt, address as O);
+    let waiters: Vec<Obj> = rt.tasks.waiters.values().map(|(t, _)| t.clone()).collect();
+    for task in waiters {
+        if !matches!(value(rt, task.borrow()), Ok(None)) {
+            wake_waiters(rt, task.borrow());
             changed = true;
         }
     }
@@ -451,16 +447,17 @@ impl Drop for Tasks {
 fn shared_pending<H: Host>(rt: &Rt<H>) -> bool {
     let runtimes = RUNTIMES.lock().unwrap();
     let here = std::process::id();
-    rt.tasks.waiters.keys().chain(rt.tasks.dependents.keys()).any(|&address| unsafe {
-        let task = address as O;
-        let owner = task_owner(task);
-        task_has_foreign_observer(task)
-            && if owner == rt.tasks.id {
-                is_scalar(task_action(task))
-            } else {
-                owner == ESCAPED_CONTEXT || runtimes.get(&owner) == Some(&here)
-            }
-    })
+    rt.tasks.waiters.values().map(|(t, _)| t.borrow())
+        .chain(rt.tasks.dependents.values().map(|(t, _)| t.borrow()))
+        .any(|task| {
+            let owner = task.task_owner();
+            task.task_has_foreign_observer()
+                && if owner == rt.tasks.id {
+                    task.task_action_scalar().is_some()
+                } else {
+                    owner == ESCAPED_CONTEXT || runtimes.get(&owner) == Some(&here)
+                }
+        })
 }
 
 // Tasks.
@@ -499,105 +496,86 @@ fn priority(value: Obj) -> usize {
 }
 
 fn action(kind: u8, source: Obj, function: Obj, priority: usize) -> Obj {
-    unsafe {
-        let a = alloc_ctor(kind, 3, 0);
-        ctor_set(a, 0, source.into_raw());
-        ctor_set(a, 1, function.into_raw());
-        ctor_set(a, 2, bx(priority));
-        Obj::from_raw(a)
-    }
+    Obj::ctor(kind, [source, function, Obj::scalar(priority)], 0)
 }
 
 /// A pending task is shared from creation, as its result may be awaited or resolved by another runtime.
 pub(super) fn pending_task<H: Host>(rt: &mut Rt<H>, action: Obj) -> Obj {
-    mark_mt_task_action(action.borrow().raw());
-    let task = cell(rt, TASK, std::ptr::null_mut(), action.into_raw());
-    unsafe {
-        (*task).rc = -1;
-        set_cell_context(task, rt.tasks.id << 2);
-        Obj::from_raw(task)
-    }
+    Obj::pending_task(action, rt.tasks.id)
 }
 
-fn pure_task<H: Host>(rt: &mut Rt<H>, result: O) -> O {
-    let task = unsafe { completed_task(result, rt.tasks.id) };
-    unsafe {
-        if lasting_without_conversion(rt, result) { task_mark_result_converted(task); }
-    }
+fn pure_task<H: Host>(rt: &mut Rt<H>, result: Obj) -> Obj {
+    let lasting = lasting_without_conversion(rt, result.borrow());
+    let task = Obj::completed_task(result, rt.tasks.id);
+    if lasting { task.borrow().task_mark_result_converted(); }
     task
 }
 
-fn value<H: Host>(_rt: &Rt<H>, task: O) -> R<Option<O>> {
-    let value = unsafe { task_result(task) };
-    if !value.is_null() {
-        if unsafe { task_action(task) } == bx(FAILED_ACTION) {
-            return Err(Trap(unsafe { str_ref(value) }.to_owned()));
+fn value<H: Host>(_rt: &Rt<H>, task: Ref<'_>) -> R<Option<Obj>> {
+    if let Some(val) = task.task_result_owned() {
+        if task.task_action_scalar() == Some(FAILED_ACTION) {
+            return Err(Trap(val.borrow().str().to_owned()));
         }
-        return Ok(Some(value));
+        return Ok(Some(val));
     }
     Ok(None)
 }
 
 /// Execute a ready action. For a bind whose resulting task is pending, the next action forwards its value.
-fn advance<H: Host>(rt: &mut Rt<H>, task: O) -> R<()> {
-    let raw = unsafe { task_replace_action(task, bx(0)) };
-    let state = unsafe { Obj::from_raw(raw) };
+fn advance<H: Host>(rt: &mut Rt<H>, task: Ref<'_>) -> R<()> {
+    let state = task.task_replace_action(Obj::scalar(0));
     let a = state.borrow();
     let kind = a.tag();
     let argument = if kind & START != 0 {
-        bx(0)
+        Obj::scalar(0)
     } else {
-        let value = unsafe { task_result(a.field(0).raw()) };
-        inc(value);
-        value
+        a.field(0).task_result_owned().expect("completed source task")
     };
     let result = if kind & FORWARD != 0 {
         argument
     } else {
-        let f = a.field(1).to_owned().into_raw();
+        let f = a.field(1).to_owned();
         with_task(rt, kind & SYNC == 0, |rt| {
-            if kind & (START | IO) == IO { rt.apply(f, &[argument, bx(0)]) } else { rt.apply(f, &[argument]) }
+            if kind & (START | IO) == IO { rt.apply_obj(f, [argument, Obj::scalar(0)]) } else { rt.apply_obj(f, [argument]) }
         })?
     };
     if kind & BIND == 0 {
         return complete(rt, task, result);
     }
-    let inner = unsafe { Obj::from_raw(result) };
-    let source = inner.borrow().raw();
-    if let Some(result) = value(rt, source)? {
-        inc(result);
-        return complete(rt, task, result);
+    let inner = result;
+    if let Some(res) = value(rt, inner.borrow())? {
+        return complete(rt, task, res);
     }
-    let forward = action(FORWARD | (kind & (SYNC | IO)), inner, Obj::scalar(0), a.field(2).unbox());
-    unsafe { dec(task_replace_action(task, forward.into_raw())); }
-    wait_on(rt, source, task);
+    let forward = action(FORWARD | (kind & (SYNC | IO)), inner.clone(), Obj::scalar(0), a.field(2).unbox());
+    drop(task.task_replace_action(forward));
+    wait_on(rt, inner.borrow(), task);
     process_shared_completions(rt, false)?;
     Ok(())
 }
 
 /// Keep the pending task until its source completes. The action holds the source alive.
-fn wait_on<H: Host>(rt: &mut Rt<H>, source: O, task: O) {
-    if unsafe { task_result(source).is_null() && task_owner(source) != rt.tasks.id } {
-        unsafe { task_observe(source); }
+fn wait_on<H: Host>(rt: &mut Rt<H>, source: Ref<'_>, task: Ref<'_>) {
+    if source.task_result().is_none() && source.task_owner() != rt.tasks.id {
+        source.task_observe();
     }
-    let task = unsafe { Ref::from_raw(task) }.to_owned();
-    rt.tasks.dependents.entry(source as usize).or_default().push(task);
+    rt.tasks.dependents.entry(source.addr()).or_insert_with(|| (source.to_owned(), Vec::new())).1.push(task.to_owned());
     rt.tasks.seen_completion = u64::MAX;
 }
 
-fn fail_task<H: Host>(rt: &mut Rt<H>, task: O, error: Trap) {
-    let mut failed = vec![unsafe { Ref::from_raw(task) }.to_owned()];
+fn fail_task<H: Host>(rt: &mut Rt<H>, task: Ref<'_>, error: Trap) {
+    let mut failed = vec![task.to_owned()];
     while let Some(task) = failed.pop() {
-        let t = task.borrow().raw();
-        rt.tasks.contexts.remove(&(t as usize));
-        let message = mk_string(&error.0);
-        mark_mt(message);
-        let old = unsafe { task_replace_action(t, bx(FAILED_ACTION)) };
-        unsafe { task_mark_result_converted(t); }
-        let observed = unsafe { task_publish(t, message) };
-        dec(old);
+        let t = task.borrow();
+        rt.tasks.contexts.remove(&t.addr());
+        let message = Obj::string(&error.0);
+        message.mark_mt();
+        drop(t.task_replace_action(Obj::scalar(FAILED_ACTION)));
+        t.task_mark_result_converted();
+        let observed = t.task_publish(message);
         wake_waiters(rt, t);
-        failed.extend(rt.tasks.dependents.remove(&(t as usize)).unwrap_or_default());
+        if let Some((_, deps)) = rt.tasks.dependents.remove(&t.addr()) {
+            failed.extend(deps);
+        }
         if observed { notify_shared_completion(); }
     }
 }
@@ -605,15 +583,14 @@ fn fail_task<H: Host>(rt: &mut Rt<H>, task: O, error: Trap) {
 /// Schedule a dependent after its source gets its value. Synchronous continuations, and a bind's step forwarding
 /// the value of the task its function returned (which runs no Lean code), run in the resolver.
 fn schedule<H: Host>(rt: &mut Rt<H>, task: Obj) -> R<()> {
-    let t = task.borrow().raw();
-    let action = unsafe { Ref::from_raw(task_action(t)) };
-    let kind = action.tag();
-    if kind & IO == 0 && unsafe { sole_reference(t) } {
-        rt.tasks.contexts.remove(&(t as usize));
+    let action = task.borrow().task_action_owned();
+    let kind = action.borrow().tag();
+    if kind & IO == 0 && task.borrow().is_sole_reference() {
+        rt.tasks.contexts.remove(&task.borrow().addr());
         return Ok(());
     }
     if kind & (SYNC | FORWARD) == 0 {
-        let priority = action.field(2).unbox();
+        let priority = action.borrow().field(2).unbox();
         if priority == DEDICATED {
             start_task(rt, task);
         } else {
@@ -621,22 +598,22 @@ fn schedule<H: Host>(rt: &mut Rt<H>, task: Obj) -> R<()> {
         }
         return Ok(());
     }
-    if let Err(error) = advance(rt, t) {
-        fail_task(rt, t, Trap(error.0.clone()));
+    if let Err(error) = advance(rt, task.borrow()) {
+        fail_task(rt, task.borrow(), Trap(error.0.clone()));
         return Err(error);
     }
     Ok(())
 }
 
-fn run_dependents<H: Host>(rt: &mut Rt<H>, task: O) -> R<()> {
+fn run_dependents<H: Host>(rt: &mut Rt<H>, task: Ref<'_>) -> R<()> {
     wake_waiters(rt, task);
-    let ready = rt.tasks.dependents.remove(&(task as usize)).unwrap_or_default();
-    let cancelled = rt.tasks.canceled.remove(&(task as usize)).is_some();
+    let ready = rt.tasks.dependents.remove(&task.addr()).map_or_else(Vec::new, |(_, deps)| deps);
+    let cancelled = rt.tasks.canceled.remove(&task.addr()).is_some();
     let mut error = None;
     // Stock links dependents at the head of each task's list.
     for t in ready.into_iter().rev() {
         if cancelled {
-            cancel(rt, t.borrow().raw());
+            cancel(rt, t.borrow());
         }
         if let Err(e) = schedule(rt, t) {
             error.get_or_insert(e);
@@ -648,10 +625,10 @@ fn run_dependents<H: Host>(rt: &mut Rt<H>, task: O) -> R<()> {
 fn run_dropped_promises<H: Host>(rt: &mut Rt<H>) -> R<()> {
     for address in take_dropped_promises() {
         // A waiter or dependent owns the task. The address alone may refer to a freed cell.
-        if (rt.tasks.dependents.contains_key(&address) || rt.tasks.waiters.contains_key(&address))
-            && unsafe { !task_result(address as O).is_null() }
-        {
-            run_dependents(rt, address as O)?;
+        let task = rt.tasks.dependents.get(&address).map(|(t, _)| t.clone())
+            .or_else(|| rt.tasks.waiters.get(&address).map(|(t, _)| t.clone()));
+        if let Some(task) = task && task.borrow().task_result().is_some() {
+            run_dependents(rt, task.borrow())?;
         }
     }
     Ok(())
@@ -659,12 +636,12 @@ fn run_dropped_promises<H: Host>(rt: &mut Rt<H>) -> R<()> {
 
 /// A pure task whose only reference is the queue entry can be dropped.
 fn start_task<H: Host>(rt: &mut Rt<H>, task: Obj) -> bool {
-    let t = task.borrow().raw();
-    let host = rt.tasks.contexts.remove(&(t as usize)).expect("a scheduled task's host state");
-    if unsafe { sole_reference(t) && tag(task_action(t)) & IO == 0 } {
+    let host = rt.tasks.contexts.remove(&task.borrow().addr()).expect("a scheduled task's host state");
+    if task.borrow().is_sole_reference() && task.borrow().task_action_owned().borrow().tag() & IO == 0 {
         return false;
     }
-    spawn(rt, task, host, move |rt| advance(rt, t));
+    let running = task.clone();
+    spawn(rt, task, host, move |rt| advance(rt, running.borrow()));
     true
 }
 
@@ -682,7 +659,7 @@ pub(crate) fn run_event_completions<H: Host>(rt: &mut Rt<H>) -> R<bool> {
     }
     while let Some(task) = rt.tasks.event_completions.pop_front() {
         dispatched = true;
-        run_dependents(rt, task.borrow().raw())?;
+        run_dependents(rt, task.borrow())?;
     }
     Ok(dispatched)
 }
@@ -701,17 +678,17 @@ fn run_ready<H: Host>(rt: &mut Rt<H>) -> R<bool> {
 }
 
 fn task_value<H: Host>(rt: &mut Rt<H>, task: Obj) -> R<Obj> {
-    let t = task.borrow().raw();
     loop {
-        if let Some(result) = value(rt, t)? {
-            return Ok(unsafe { Ref::from_raw(result) }.to_owned());
+        if let Some(result) = value(rt, task.borrow())? {
+            return Ok(result);
         }
         if run_ready(rt)? {
             continue;
         }
         let me = running(rt);
-        rt.tasks.waiters.entry(t as usize).or_default().push(me);
-        if unsafe { task_owner(t) != rt.tasks.id } { unsafe { task_observe(t); } }
+        let t = task.borrow();
+        rt.tasks.waiters.entry(t.addr()).or_insert_with(|| (task.clone(), Vec::new())).1.push(me);
+        if t.task_owner() != rt.tasks.id { t.task_observe(); }
         if !matches!(value(rt, t), Ok(None)) {
             unwatch(rt, t, me);
             continue;
@@ -722,9 +699,9 @@ fn task_value<H: Host>(rt: &mut Rt<H>, task: Obj) -> R<Obj> {
     }
 }
 
-fn unwatch<H: Host>(rt: &mut Rt<H>, task: O, fiber: usize) {
-    let key = task as usize;
-    if let Some(waiters) = rt.tasks.waiters.get_mut(&key) {
+fn unwatch<H: Host>(rt: &mut Rt<H>, task: Ref<'_>, fiber: usize) {
+    let key = task.addr();
+    if let Some((_, waiters)) = rt.tasks.waiters.get_mut(&key) {
         waiters.retain(|&w| w != fiber);
         if waiters.is_empty() {
             rt.tasks.waiters.remove(&key);
@@ -734,8 +711,8 @@ fn unwatch<H: Host>(rt: &mut Rt<H>, task: O, fiber: usize) {
 
 /// Queue an action, or attach it to its source until that task completes.
 fn submit<H: Host>(rt: &mut Rt<H>, kind: u8, source: Obj, f: Obj, priority: usize) -> R<Obj> {
-    let source_raw = source.borrow().raw();
-    let ready = kind & START != 0 || value(rt, source_raw)?.is_some();
+    let ready = kind & START != 0 || value(rt, source.borrow())?.is_some();
+    let wait_source = (!ready).then(|| source.clone());
     let action = action(kind, source, f, priority);
     let task = pending_task(rt, action);
     // A scheduled task starts from what its creator has now, whenever it runs; a synchronous continuation runs in
@@ -744,32 +721,30 @@ fn submit<H: Host>(rt: &mut Rt<H>, kind: u8, source: Obj, f: Obj, priority: usiz
         let host = H::task_context(rt);
         rt.tasks.contexts.insert(task.borrow().addr(), host);
     }
-    if ready {
-        schedule(rt, task.clone())?;
-    } else {
-        wait_on(rt, source_raw, task.borrow().raw());
+    if let Some(src) = wait_source {
+        wait_on(rt, src.borrow(), task.borrow());
         process_shared_completions(rt, false)?;
+    } else {
+        schedule(rt, task.clone())?;
     }
     Ok(task)
 }
 
 fn map_or_bind<H: Host>(rt: &mut Rt<H>, kind: u8, source: Obj, f: Obj, prio: Obj, sync: u8) -> R<Obj> {
-    if sync != 0 && let Some(value) = value(rt, source.borrow().raw())? {
-        inc(value);
-        let f = f.into_raw();
+    if sync != 0 && let Some(val) = value(rt, source.borrow())? {
         let result = if kind & IO == 0 {
-            rt.apply(f, &[value])?
+            rt.apply_obj(f, [val])?
         } else {
-            with_task(rt, false, |rt| rt.apply(f, &[value, bx(0)]))?
+            with_task(rt, false, |rt| rt.apply_obj(f, [val, Obj::scalar(0)]))?
         };
-        return if kind & BIND == 0 { o(pure_task(rt, result)) } else { o(result) };
+        return Ok(if kind & BIND == 0 { pure_task(rt, result) } else { result });
     }
     submit(rt, kind | if sync == 0 { 0 } else { SYNC }, source, f, priority(prio))
 }
 
 crate::prim! {
     pub(crate) fn task_pure(rt, _t: Erased, v: Obj) -> Obj {
-        o(pure_task(rt, v.into_raw()))
+        Ok(pure_task(rt, v))
     }
 }
 crate::prim! {
@@ -825,9 +800,8 @@ crate::prim! {
         loop {
             let mut l = tasks;
             while !l.is_scalar() {
-                let t = l.field(0).raw();
-                if let Some(v) = value(rt, t)? {
-                    return Ok(unsafe { Ref::from_raw(v) }.to_owned());
+                if let Some(v) = value(rt, l.field(0))? {
+                    return Ok(v);
                 }
                 l = l.field(1);
             }
@@ -837,22 +811,21 @@ crate::prim! {
             let me = running(rt);
             let mut l = tasks;
             while !l.is_scalar() {
-                rt.tasks.waiters.entry(l.field(0).addr()).or_default().push(me);
-                if unsafe { task_owner(l.field(0).raw()) != rt.tasks.id } {
-                    unsafe { task_observe(l.field(0).raw()); }
-                }
+                let t = l.field(0);
+                rt.tasks.waiters.entry(t.addr()).or_insert_with(|| (t.to_owned(), Vec::new())).1.push(me);
+                if t.task_owner() != rt.tasks.id { t.task_observe(); }
                 l = l.field(1);
             }
             let mut complete = false;
             l = tasks;
             while !l.is_scalar() {
-                complete |= !matches!(value(rt, l.field(0).raw()), Ok(None));
+                complete |= !matches!(value(rt, l.field(0)), Ok(None));
                 l = l.field(1);
             }
             if complete {
                 l = tasks;
                 while !l.is_scalar() {
-                    unwatch(rt, l.field(0).raw(), me);
+                    unwatch(rt, l.field(0), me);
                     l = l.field(1);
                 }
                 continue;
@@ -860,7 +833,7 @@ crate::prim! {
             let result = block(rt);
             l = tasks;
             while !l.is_scalar() {
-                unwatch(rt, l.field(0).raw(), me);
+                unwatch(rt, l.field(0), me);
                 l = l.field(1);
             }
             result?;
@@ -870,22 +843,21 @@ crate::prim! {
 crate::prim! {
     /// `IO.getTaskState (t : @&)`: waiting (0), running (1) or finished (2).
     pub(crate) fn io_task_state(rt, _t: Erased, t: Ref, _w: Erased) -> u8 {
-        if value(rt, t.raw())?.is_some() {
+        if value(rt, t)?.is_some() {
             return Ok(2);
         }
-        let has_action = unsafe { !is_scalar(task_action(t.raw())) };
-        Ok(if has_action { 0 } else { 1 })
+        Ok(if t.task_action_scalar().is_none() { 0 } else { 1 })
     }
 }
 /// Mark task `t` cancelled.
-fn cancel<H: Host>(rt: &mut Rt<H>, t: O) {
-    rt.tasks.canceled.entry(t as usize).or_insert_with(|| unsafe { Ref::from_raw(t) }.to_owned());
+fn cancel<H: Host>(rt: &mut Rt<H>, t: Ref<'_>) {
+    rt.tasks.canceled.entry(t.addr()).or_insert_with(|| t.to_owned());
 }
 crate::prim! {
     /// `IO.cancel (t : @&)`: the task, and the tasks that come to depend on it, see `IO.checkCanceled` true.
     pub(crate) fn io_cancel(rt, _t: Erased, t: Ref, _w: Erased) -> Obj {
-        if value(rt, t.raw())?.is_none() {
-            cancel(rt, t.raw());
+        if value(rt, t)?.is_none() {
+            cancel(rt, t);
         }
         Ok(Obj::scalar(0))
     }
@@ -907,9 +879,9 @@ pub enum Promise {}
 /// A new promise. A promise owns its pending result task. Dropping the promise resolves an unfulfilled result to
 /// `none`.
 pub fn new_promise<H: Host>(rt: &mut Rt<H>) -> Obj<Promise> {
-    let task = pending_task(rt, Obj::scalar(0)).into_raw();
+    let task = pending_task(rt, Obj::scalar(0));
     // SAFETY: a promise cell holding its result task.
-    unsafe { Obj::from_raw(cell(rt, PROMISE, task, bx(0))).cast() }
+    unsafe { cell(rt, PROMISE, task, Obj::scalar(0)).cast() }
 }
 
 /// A promise argument of a plain primitive: a promise cell, which holds its result task.
@@ -921,53 +893,44 @@ impl<'a> crate::typed::Plain for Ref<'a, Promise> {
 impl<'a> Ref<'a, Promise> {
     /// The promise's result task.
     pub fn task(self) -> Ref<'a> {
-        debug_assert_eq!(self.object_kind(), ObjKind::Promise, "a promise");
-        // SAFETY: a promise cell holds its result task for as long as it lives.
-        unsafe { Ref::from_raw(*cell_val(self.raw())) }
+        self.erase().promise_task_ref()
     }
     /// Whether the promise is resolved.
     pub fn is_resolved(self) -> bool {
-        // SAFETY: a task's result slot, null while it is pending.
-        unsafe { !task_result(self.task().raw()).is_null() }
+        self.task().task_result().is_some()
     }
 }
 
 /// Resolve promise `p` with `v`, unless it is resolved already, and run the tasks waiting on it.
 pub fn resolve<H: Host>(rt: &mut Rt<H>, p: Ref<'_, Promise>, v: Obj) -> R<()> {
-    let v = v.into_raw();
-    unsafe {
-        let task = p.task().raw();
-        if task_owner(task) != rt.tasks.id { task_observe(task); }
-        if !task_result(task).is_null() {
-            dec(v);
-            return Ok(());
+    let task = p.task();
+    if task.task_owner() != rt.tasks.id { task.task_observe(); }
+    if task.task_result().is_some() {
+        return Ok(());
+    }
+    let lasting = lasting_without_conversion(rt, v.borrow());
+    let r = Obj::ctor(1, [v], 0);
+    match task.task_try_publish_local(r) {
+        TaskLocalPublish::Published => {
+            if lasting { task.task_mark_result_converted(); }
         }
-        let r = alloc_ctor(1, 1, 0);
-        let lasting = lasting_without_conversion(rt, v);
-        ctor_set(r, 0, v);
-        match task_try_publish_local(task, r) {
-            Some(true) => {
-                if lasting { task_mark_result_converted(task); }
-            }
-            Some(false) => {
-                let result = stored(rt, task, r)?;
-                mark_mt(result);
-                task_mark_result_converted(task);
-                let Some(observed) = task_try_publish(task, result) else {
-                    dec(result);
-                    return Ok(());
-                };
-                if observed { notify_shared_completion(); }
-            }
-            None => { dec(r); return Ok(()); }
+        TaskLocalPublish::Observed(r) => {
+            let result = stored(rt, task, r)?;
+            result.mark_mt();
+            task.task_mark_result_converted();
+            let Some(observed) = task.task_try_publish(result) else {
+                return Ok(());
+            };
+            if observed { notify_shared_completion(); }
         }
-        if crate::prims::uv::inside_run() {
-            // Keep Lean code outside the callback's foreign stack and its borrows of libuv objects.
-            rt.tasks.event_completions.push_back(Ref::from_raw(task).to_owned());
-            Ok(())
-        } else {
-            run_dependents(rt, task)
-        }
+        TaskLocalPublish::AlreadyResolved => return Ok(()),
+    }
+    if crate::prims::uv::inside_run() {
+        // Keep Lean code outside the callback's foreign stack and its borrows of libuv objects.
+        rt.tasks.event_completions.push_back(task.to_owned());
+        Ok(())
+    } else {
+        run_dependents(rt, task)
     }
 }
 crate::prim! {
@@ -999,16 +962,15 @@ crate::prim! {
 
 // Sleeping.
 
-/// A sleeping fiber's wake-up: the fiber and whether its timer fired.
-struct Alarm {
-    fiber: usize,
-    fired: bool,
+thread_local! {
+    /// Active sleep timers on this thread: `(fiber, fired)` keyed by libuv timer handle address.
+    static ALARMS: std::cell::RefCell<rustc_hash::FxHashMap<usize, (usize, std::rc::Rc<std::cell::Cell<bool>>)>> = std::cell::RefCell::new(Default::default());
 }
+
 extern "C" fn on_alarm<H: Host>(h: *mut c_void) {
-    // SAFETY: `sleep` gave the timer its alarm, which outlives the timer.
-    let alarm = unsafe { &mut *(crate::prims::uv::UvHandle::of_callback(h).data() as *mut Alarm) };
-    alarm.fired = true;
-    let f = alarm.fiber;
+    let addr = crate::prims::uv::UvHandle::of_callback(h).addr();
+    let Some((f, fired)) = ALARMS.with(|a| a.borrow_mut().remove(&addr)) else { return };
+    fired.set(true);
     crate::prims::uv::in_callback::<H>(|rt| {
         wake(rt, f);
         Ok(())
@@ -1020,17 +982,19 @@ pub fn sleep<H: Host>(rt: &mut Rt<H>, ms: u64) -> R<()> {
         Ok(h) => h,
         Err(initialized) => return trap(format!("initializing sleep timer: {initialized}")),
     };
-    let mut alarm = Box::new(Alarm { fiber: running(rt), fired: false });
-    h.set_data(&mut *alarm as *mut Alarm as *mut c_void);
+    let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+    ALARMS.with(|a| a.borrow_mut().insert(h.addr(), (running(rt), std::rc::Rc::clone(&fired))));
     let started = h.timer_start(on_alarm::<H>, ms, 0);
     if started != 0 {
+        ALARMS.with(|a| a.borrow_mut().remove(&h.addr()));
         h.close();
         return trap(format!("starting sleep timer: {started}"));
     }
     let mut r = Ok(());
-    while !alarm.fired && r.is_ok() {
+    while !fired.get() && r.is_ok() {
         r = block(rt);
     }
+    ALARMS.with(|a| a.borrow_mut().remove(&h.addr()));
     h.timer_stop();
     h.close();
     r
@@ -1039,7 +1003,7 @@ crate::prim! {
     /// `dbgSleep (ms) (f)`: `IO.sleep`'s implementation; the task sleeps, the others run.
     pub(crate) fn dbg_sleep(rt, _t: Erased, ms: u32, f: Obj) -> Obj {
         sleep(rt, ms as u64)?;
-        o(rt.apply(f.into_raw(), &[bx(0)])?)
+        rt.apply_obj(f, [Obj::scalar(0)])
     }
 }
 
@@ -1052,9 +1016,9 @@ mod tests {
     struct NoHost;
     impl Host for NoHost {
         fn can_hold_local_handles(&self) -> bool { false }
-        fn ext_tag(_: &mut Rt<Self>, _: O) -> R<usize> { unreachable!() }
-        fn ext_proj(_: &mut Rt<Self>, _: O, _: usize) -> R<O> { unreachable!() }
-        fn ext_sproj(_: &mut Rt<Self>, _: O, _: usize, _: usize) -> R<u64> { unreachable!() }
+        fn ext_tag(_: &mut Rt<Self>, _: Ref<'_>) -> R<usize> { unreachable!() }
+        fn ext_proj<'a>(_: &mut Rt<Self>, _: Ref<'a>, _: usize) -> R<Ref<'a>> { unreachable!() }
+        fn ext_sproj(_: &mut Rt<Self>, _: Ref<'_>, _: usize, _: usize) -> R<u64> { unreachable!() }
     }
 
     /// A lane forked from the zygote waits on a task of a runtime whose thread the fork did not copy; a runtime that
@@ -1065,12 +1029,12 @@ mod tests {
             let mut ended = Rt::new(NoHost);
             // The promise stays unresolved: it is never released.
             let promise = new_promise(&mut ended);
-            let task = promise.borrow().task().to_owned().into_raw();
+            let task = promise.borrow().task().to_owned();
             std::mem::forget(promise);
             task
         };
         let mut rt = Rt::new(NoHost);
-        assert!(task_value(&mut rt, unsafe { Obj::from_raw(task) }).is_err());
+        assert!(task_value(&mut rt, task).is_err());
     }
 
     /// A pending task of the waiting runtime that has an action and that another runtime observes completes only
@@ -1078,8 +1042,8 @@ mod tests {
     #[test]
     fn waiting_on_an_observed_task_of_this_runtime_with_an_action_fails() {
         let mut rt = Rt::new(NoHost);
-        let task = pending_task(&mut rt, unsafe { Obj::from_raw(mk_string("action")) }).into_raw();
-        unsafe { task_observe(task) };
-        assert!(task_value(&mut rt, unsafe { Obj::from_raw(task) }).is_err());
+        let task = pending_task(&mut rt, Obj::string("action"));
+        task.borrow().task_observe();
+        assert!(task_value(&mut rt, task).is_err());
     }
 }

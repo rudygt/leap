@@ -1,4 +1,5 @@
 //! Interned universe levels and level lists.
+#![forbid(unsafe_code)]
 use crate::name::{MapPrefix, MapVec, Name, Names, Part};
 use rustc_hash::FxHashMap;
 
@@ -276,23 +277,19 @@ impl LevelStore {
     }
     pub(crate) fn publish(&self) -> PublishedLevels {
         let (nodes, lists, data) = self.base;
-        // SAFETY: rewind reaches only the checkpoint, which advances monotonically.
-        // The persisted region only appends.
-        unsafe {
-            PublishedLevels {
-                base: LevelPrefix {
-                    nodes: self.nodes.publish_prefix(nodes), flags: self.flags.publish_prefix(nodes),
-                    lists: self.lists.publish_prefix(lists), list_data: self.list_data.publish_prefix(data),
-                    list_flags: self.list_flags.publish_prefix(lists),
-                },
-                persisted: LevelPrefix {
-                    nodes: self.pnodes.publish_prefix(self.pnodes.len()),
-                    flags: self.pflags.publish_prefix(self.pflags.len()),
-                    lists: self.plists.publish_prefix(self.plists.len()),
-                    list_data: self.plist_data.publish_prefix(self.plist_data.len()),
-                    list_flags: self.plist_flags.publish_prefix(self.plist_flags.len()),
-                },
-            }
+        PublishedLevels {
+            base: LevelPrefix {
+                nodes: self.nodes.publish_prefix(nodes), flags: self.flags.publish_prefix(nodes),
+                lists: self.lists.publish_prefix(lists), list_data: self.list_data.publish_prefix(data),
+                list_flags: self.list_flags.publish_prefix(lists),
+            },
+            persisted: LevelPrefix {
+                nodes: self.pnodes.publish_prefix(self.pnodes.len()),
+                flags: self.pflags.publish_prefix(self.pflags.len()),
+                lists: self.plists.publish_prefix(self.plists.len()),
+                list_data: self.plist_data.publish_prefix(self.plist_data.len()),
+                list_flags: self.plist_flags.publish_prefix(self.plist_flags.len()),
+            },
         }
     }
 

@@ -91,13 +91,13 @@ mod tests {
     pub(super) struct NoHost;
     impl crate::interp::Host for NoHost {
         fn can_hold_local_handles(&self) -> bool { false }
-        fn ext_tag(_: &mut crate::interp::Rt<Self>, _: O) -> crate::interp::R<usize> {
+        fn ext_tag(_: &mut crate::interp::Rt<Self>, _: Ref<'_>) -> crate::interp::R<usize> {
             crate::interp::trap("external object")
         }
-        fn ext_proj(_: &mut crate::interp::Rt<Self>, _: O, _: usize) -> crate::interp::R<O> {
+        fn ext_proj<'a>(_: &mut crate::interp::Rt<Self>, _: Ref<'a>, _: usize) -> crate::interp::R<Ref<'a>> {
             crate::interp::trap("external object")
         }
-        fn ext_sproj(_: &mut crate::interp::Rt<Self>, _: O, _: usize, _: usize) -> crate::interp::R<u64> {
+        fn ext_sproj(_: &mut crate::interp::Rt<Self>, _: Ref<'_>, _: usize, _: usize) -> crate::interp::R<u64> {
             crate::interp::trap("external object")
         }
     }

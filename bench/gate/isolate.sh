@@ -7,7 +7,7 @@
 set -uo pipefail
 batch=$1
 repo=$HOME/code/leap
-bdir=$HOME/code/leap-scratch/gates/batch-$batch
+bdir=$HOME/code/leap-scratch/remote/gate-queue/batches/$batch
 [ -s "$bdir/candidates" ] && [ -s "$bdir/run/verdict.json" ] || { echo "isolate: no failed run in $bdir" >&2; exit 2; }
 mapfile -t commands < <(cd "$repo/bench/gate" && python3 -B -c '
 import json, sys, verdict
@@ -22,7 +22,7 @@ for c in $(cat "$bdir/candidates"); do
   trees+=("$wt")
   for k in "${!commands[@]}"; do
     log=$bdir/isolate/${c:0:12}-$k
-    (cd "$wt" && REMOTE_TYPE=xlarge "$repo/bench/remote/remote-run" ${commands[$k]} > "$log.log" 2>&1; echo $? > "$log.status") &
+    (cd "$wt" && env -u REMOTE_VM REMOTE_TYPE=xlarge "$repo/bench/remote/remote-run" ${commands[$k]} > "$log.log" 2>&1; echo $? > "$log.status") &
   done
 done
 wait

@@ -1,6 +1,7 @@
 //! The fixtures of the artifact encodings `FORMAT` records, each written by its production writer: every case of the
 //! encoding, so that a change to the bytes any of them writes is a change to the format. The kernel section's are the
 //! kernel worker's (`kernel::worker`'s tests).
+#![forbid(unsafe_code)]
 use crate::artifact::{DirectImport, Header, Import, Origin, Section, assert_format, path, store};
 use crate::env::{Block, Const, Env, Hints, Kind, RecRule, Store};
 use crate::expr::{BI, E, KVal};
@@ -30,27 +31,19 @@ fn container() {
 #[test]
 fn entries() {
     use lean_rt::obj::*;
-    let name = lean_rt::name::mk_name_num(lean_rt::name::mk_name_str(lean_rt::name::mk_name_str(bx(0), "Format"), "entries"), 3);
-    let bytes = unsafe {
-        let b = alloc_sarray(1, 3, 8);
-        std::ptr::copy_nonoverlapping([1u8, 2, 3].as_ptr(), sarray_data(b), 3);
-        b
-    };
-    let fields = unsafe {
-        let o = alloc_ctor(2, 3, 12);
-        inc(name);
-        ctor_set(o, 0, name);
-        ctor_set(o, 1, mk_string("λ entry"));
-        ctor_set(o, 2, alloc_mpz(num_bigint::BigInt::from(-3) << 90));
-        *(ctor_scalar(o, 3, 0) as *mut u64) = 0x0123_4567_89ab_cdef;
-        *(ctor_scalar(o, 3, 8) as *mut u32) = 77;
-        o
-    };
-    let thunk = unsafe { alloc_cell(THUNK, mk_string("forced"), bx(0)) };
-    let cell = unsafe { alloc_cell(REF, bx(4), bx(0)) };
-    let root = lean_rt::prims::array::mk_array(&[fields, bytes, thunk, cell, bx(7), name, mk_string("")]);
-    let compacted = lean_rt::region::compact(root, 0x5a5a_0000_0000, &mut |_| unreachable!("no externals")).unwrap();
-    dec(root);
+    let name = lean_rt::name::mk_num(Obj::<lean_rt::views::Name>::of_str("Format.entries"), 3).erase();
+    let bytes = Obj::<lean_rt::containers::ByteArray>::of_slice(&[1u8, 2, 3]).erase();
+    let mut fields = Obj::ctor(
+        2,
+        [name.clone(), Obj::string("λ entry"), Obj::<lean_rt::containers::Int>::of_int(num_bigint::BigInt::from(-3) << 90).erase()],
+        12,
+    );
+    fields.set_scalar_field::<u64>(3, 0, 0x0123_4567_89ab_cdef);
+    fields.set_scalar_field::<u32>(3, 8, 77);
+    let thunk = lean_rt::prims::sys::pure_thunk(Obj::string("forced"));
+    let cell = Obj::new_cell(Obj::scalar(4));
+    let root = Obj::array([fields, bytes, thunk, cell, Obj::scalar(7), name, Obj::string("")].into_iter());
+    let compacted = lean_rt::region::compact(root.borrow(), 0x5a5a_0000_0000, &mut |_| unreachable!("no externals")).unwrap();
     assert_format("entries", &compacted.bytes);
 }
 

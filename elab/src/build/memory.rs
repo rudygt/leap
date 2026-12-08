@@ -329,6 +329,7 @@ impl Tracker {
             let mut s = lock.lock().expect("memory sampler");
             while !s.stopping {
                 s = wake.wait_timeout(s, SAMPLE_INTERVAL).expect("memory sampler wait").0;
+                if s.stopping { break; }
                 s.recorder.sample(std::process::id());
             }
             s.recorder.save(None);

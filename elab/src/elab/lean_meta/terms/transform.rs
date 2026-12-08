@@ -117,7 +117,7 @@ mod tests {
             m.rt.host.set_test_elab(&mut elab);
             let rt = &mut m.rt;
             let visitor: Fun<VisitArgs<'static>, Obj<IoResult<lean::Expr>>> = { let f = fun(rt, VISIT); rt.typed_fn(f) };
-            let callback = rt.fun_id(lean_rt::name::mk_name_str(bx(0), "transformFixturePre"));
+            let callback = rt.fun_id_of(Obj::<lean::Name>::of_str("transformFixturePre").borrow());
             let primitive = pre::<Native>();
             rt.fns[callback as usize].kind = Kind::Prim(primitive.imp, Own::Typed(primitive.sig));
             rt.fns[callback as usize].host = true;

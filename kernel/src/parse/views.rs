@@ -16,6 +16,7 @@
 use super::{DeclarationIdentity, Input, ModuleIdentity};
 use crate::check::Result;
 use crate::env::{Decl, Environment, Identity, Kind, NameKey};
+#[cfg(test)]
 use crate::expr_ast::Node;
 use crate::storage::{Base, Map};
 use crate::term::{Expr, Name, Terms};
@@ -493,23 +494,23 @@ fn subsumes(t: &Terms, env: &Environment, a: Name, b: Name) -> bool {
 /// Stock's `isPropCheap`: `ty = ∀ ..., p xs...` where `p : ∀ args..., Prop` has as many binders as `xs`.
 fn prop_cheap(t: &Terms, env: &Environment, ty: Expr) -> bool {
     let mut e = ty;
-    while let Node::Pi(_, body) = t.nodes[e as usize] {
+    while let crate::term::NodeView::Pi(_, body) = t.view_node(e) {
         e = body;
     }
     let mut args = 0usize;
-    while let Node::App(f, _) = t.nodes[e as usize] {
+    while let crate::term::NodeView::App(f, _) = t.view_node(e) {
         e = f;
         args += 1;
     }
-    let Node::Const(p, _) = t.nodes[e as usize] else { return false };
+    let crate::term::NodeView::Const(p, _) = t.view_node(e) else { return false };
     let Ok(p) = env.get(p) else { return false };
     let mut p = p.ty;
     while args > 0 {
-        let Node::Pi(_, body) = t.nodes[p as usize] else { return false };
+        let crate::term::NodeView::Pi(_, body) = t.view_node(p) else { return false };
         p = body;
         args -= 1;
     }
-    matches!(t.nodes[p as usize], Node::Sort(0))
+    matches!(t.view_node(p), crate::term::NodeView::Sort(0))
 }
 
 /// Whether some component of `n` is the reserved [`COPY`].

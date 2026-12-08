@@ -1,5 +1,6 @@
 //! Lean's `Sym.LitValues` and `Sym.Offset`: literal values read off terms in canonical form (no reduction), and
 //! `Nat` terms as a base plus a constant offset.
+#![forbid(unsafe_code)]
 use super::SymState;
 use crate::core::Core;
 use crate::elab::Elab;
@@ -15,7 +16,7 @@ pub enum Offset {
 }
 
 impl Offset {
-    fn inc(self, k: BigUint) -> Offset {
+    fn add(self, k: BigUint) -> Offset {
         match self {
             Offset::Num(n) => Offset::Num(n + k),
             Offset::Add(e, n) => Offset::Add(e, n + k),
@@ -177,14 +178,14 @@ impl<C: Core> Elab<C> {
     /// Lean's `isOffset?`: `Nat.succ a` or `a + k` (at `Nat`) for a numeral `k`.
     pub(in crate::elab) fn sym_is_offset(&mut self, s: &SymState, e: Expr) -> Option<Offset> {
         if let Some(a) = self.match_app(e, s.ns.nat_succ, 1) {
-            return Some(self.sym_offset_get(s, a[0]).inc(BigUint::from(1u32)));
+            return Some(self.sym_offset_get(s, a[0]).add(BigUint::from(1u32)));
         }
         if let Some(a) = self.match_app(e, s.ns.hadd, 6) {
             if !self.m.st_ref().is_const_of(a[0], s.ns.nat) {
                 return None;
             }
             let n = self.sym_eval_nat(s, a[5])?;
-            return Some(self.sym_offset_get(s, a[4]).inc(n));
+            return Some(self.sym_offset_get(s, a[4]).add(n));
         }
         None
     }
@@ -215,11 +216,11 @@ impl<C: Core> Elab<C> {
     /// Lean's `toOffset`.
     pub(in crate::elab) fn sym_to_offset(&mut self, s: &SymState, e: Expr) -> Offset {
         if let Some(a) = self.match_app(e, s.ns.nat_succ, 1) {
-            return self.sym_to_offset(s, a[0]).inc(BigUint::from(1u32));
+            return self.sym_to_offset(s, a[0]).add(BigUint::from(1u32));
         }
         if let Some(a) = self.match_app(e, s.ns.hadd, 6) {
             let Some(n) = self.sym_nat_value(s, a[5]) else { return Offset::Add(e, BigUint::zero()) };
-            return self.sym_to_offset(s, a[4]).inc(n);
+            return self.sym_to_offset(s, a[4]).add(n);
         }
         if let Some(a) = self.match_app(e, s.ns.of_nat, 3) {
             return match self.sym_raw_nat(a[1]) {

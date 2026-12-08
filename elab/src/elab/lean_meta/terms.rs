@@ -2,6 +2,7 @@
 //! mention free variables or metavariables Lean code made and the engine does not know yet. Nodes are rebuilt
 //! with Lean's constructors (`Lean.Expr.app._override`, ...), so their `data` is Lean's; subterms may be
 //! handles, read through the same views as the interpreter's `case` and `proj`.
+#![forbid(unsafe_code)]
 use crate::elab::lean_meta::lend::Lend as _;
 use super::MetaHost;
 use super::handles::term as expr;
@@ -134,42 +135,51 @@ fn io_ok<T>(v: Obj<T>) -> Obj<lean_rt::view::IoResult<T>> {
     Obj::<lean_rt::view::IoResult<T>>::ok(v)
 }
 
-/// A replacement callback: a subterm and its binder depth, and the replacement or `None` to visit its children.
-type Replace<'f, C> = dyn FnMut(&mut Rt<H<C>>, E, u32) -> R<Option<Obj<lean::Expr>>> + 'f;
+/// Decision returned by a replacement callback: `Keep` prunes in O(1) without caching, `Replace` returns a
+/// replacement term, and `Recurse` visits the node's children.
+enum Step {
+    Keep,
+    Replace(Obj<lean::Expr>),
+    Recurse,
+}
+
+/// A replacement callback: a subterm and its binder depth, and the replacement or `Recurse` to visit its children.
+type Replace<'f, C> = dyn FnMut(&mut Rt<H<C>>, E, u32) -> R<Step> + 'f;
 
 /// `replace`: the term with `f`'s replacements, `f` seeing each subterm and its binder depth.
 fn replace<C: Core>(rt: &mut Rt<H<C>>, e: E, f: &mut Replace<C>) -> R<Obj<lean::Expr>> {
     let mut cache: FxHashMap<(usize, u32), Obj<lean::Expr>> = FxHashMap::default();
-    go(rt, e, 0, f, &mut cache, true)
+    go(rt, e, 0, f, &mut cache, true, true)
 }
 
 /// [`replace`] for an `f` whose replacements do not depend on the binder depth: a shared subterm is visited once
 /// wherever it occurs, as Lean's `instantiateMVars` caches by the term alone.
 fn replace_at_any_depth<C: Core>(rt: &mut Rt<H<C>>, e: E, f: &mut Replace<C>) -> R<Obj<lean::Expr>> {
     let mut cache: FxHashMap<(usize, u32), Obj<lean::Expr>> = FxHashMap::default();
-    go(rt, e, 0, f, &mut cache, false)
+    go(rt, e, 0, f, &mut cache, false, true)
 }
 
-fn go<C: Core>(rt: &mut Rt<H<C>>, e: E, off: u32, f: &mut Replace<C>, cache: &mut FxHashMap<(usize, u32), Obj<lean::Expr>>, by_depth: bool) -> R<Obj<lean::Expr>> {
-    let shared = e.is_shared();
+fn go<C: Core>(rt: &mut Rt<H<C>>, e: E, off: u32, f: &mut Replace<C>, cache: &mut FxHashMap<(usize, u32), Obj<lean::Expr>>, by_depth: bool, root: bool) -> R<Obj<lean::Expr>> {
+    let shared = !root && e.is_shared();
     let key = (e.addr(), if by_depth { off } else { 0 });
     if shared && let Some(r) = cache.get(&key) {
         return Ok(r.clone());
     }
     let r = match f(rt, e, off)? {
-        Some(r) => r,
-        None => match e.view(rt)? {
+        Step::Keep => return Ok(e.to_owned()),
+        Step::Replace(r) => r,
+        Step::Recurse => match e.view(rt)? {
             ExprView::App(v) => {
                 let (x, y) = (v.fn_(rt)?, v.arg(rt)?);
-                let a = go(rt, x, off, f, cache, by_depth)?;
-                let b = go(rt, y, off, f, cache, by_depth)?;
+                let a = go(rt, x, off, f, cache, by_depth, false)?;
+                let b = go(rt, y, off, f, cache, by_depth, false)?;
                 if a.borrow().same(x) && b.borrow().same(y) { drop((a, b)); e.to_owned() }
                 else { mk_app(rt, a, b)? }
             }
             ExprView::Lam(v) => {
                 let (x, y) = (v.binder_type(rt)?, v.body(rt)?);
-                let ty = go(rt, x, off, f, cache, by_depth)?;
-                let b = go(rt, y, off + 1, f, cache, by_depth)?;
+                let ty = go(rt, x, off, f, cache, by_depth, false)?;
+                let b = go(rt, y, off + 1, f, cache, by_depth, false)?;
                 if ty.borrow().same(x) && b.borrow().same(y) { drop((ty, b)); e.to_owned() }
                 else {
                     let n = v.binder_name(rt)?.to_owned();
@@ -179,8 +189,8 @@ fn go<C: Core>(rt: &mut Rt<H<C>>, e: E, off: u32, f: &mut Replace<C>, cache: &mu
             }
             ExprView::ForallE(v) => {
                 let (x, y) = (v.binder_type(rt)?, v.body(rt)?);
-                let ty = go(rt, x, off, f, cache, by_depth)?;
-                let b = go(rt, y, off + 1, f, cache, by_depth)?;
+                let ty = go(rt, x, off, f, cache, by_depth, false)?;
+                let b = go(rt, y, off + 1, f, cache, by_depth, false)?;
                 if ty.borrow().same(x) && b.borrow().same(y) { drop((ty, b)); e.to_owned() }
                 else {
                     let n = v.binder_name(rt)?.to_owned();
@@ -190,9 +200,9 @@ fn go<C: Core>(rt: &mut Rt<H<C>>, e: E, off: u32, f: &mut Replace<C>, cache: &mu
             }
             ExprView::LetE(v) => {
                 let (x, y, z) = (v.type_(rt)?, v.value(rt)?, v.body(rt)?);
-                let ty = go(rt, x, off, f, cache, by_depth)?;
-                let val = go(rt, y, off, f, cache, by_depth)?;
-                let b = go(rt, z, off + 1, f, cache, by_depth)?;
+                let ty = go(rt, x, off, f, cache, by_depth, false)?;
+                let val = go(rt, y, off, f, cache, by_depth, false)?;
+                let b = go(rt, z, off + 1, f, cache, by_depth, false)?;
                 if ty.borrow().same(x) && val.borrow().same(y) && b.borrow().same(z) { drop((ty, val, b)); e.to_owned() }
                 else {
                     let n = v.decl_name(rt)?.to_owned();
@@ -202,17 +212,17 @@ fn go<C: Core>(rt: &mut Rt<H<C>>, e: E, off: u32, f: &mut Replace<C>, cache: &mu
             }
             ExprView::Mdata(v) => {
                 let old = v.expr(rt)?;
-                let x = go(rt, old, off, f, cache, by_depth)?;
+                let x = go(rt, old, off, f, cache, by_depth, false)?;
                 if x.borrow().same(old) { drop(x); e.to_owned() }
                 else { let d = v.data(rt)?.to_owned(); mk_mdata(rt, d, x)? }
             }
             ExprView::Proj(v) => {
                 let old = v.struct_(rt)?;
-                let x = go(rt, old, off, f, cache, by_depth)?;
+                let x = go(rt, old, off, f, cache, by_depth, false)?;
                 if x.borrow().same(old) { drop(x); e.to_owned() }
                 else { let s = v.type_name(rt)?.to_owned(); let i = v.idx(rt)?.to_owned(); mk_proj(rt, s, i, x)? }
             }
-            _ => e.to_owned(),
+            _ => return Ok(e.to_owned()),
         },
     };
     if shared {
@@ -221,8 +231,9 @@ fn go<C: Core>(rt: &mut Rt<H<C>>, e: E, off: u32, f: &mut Replace<C>, cache: &mu
     Ok(r)
 }
 
-fn keep(e: E) -> R<Option<Obj<lean::Expr>>> {
-    Ok(Some(e.to_owned()))
+#[inline(always)]
+fn keep(_e: E) -> R<Step> {
+    Ok(Step::Keep)
 }
 
 
@@ -260,12 +271,12 @@ pub fn abstract_<C: Core>(rt: &mut Rt<H<C>>, e: E, xs: &[E]) -> R<Obj<lean::Expr
         }
         if let Some((t, id)) = variable(rt, m)? {
             for i in (0..n).rev() {
-                if keys[i].is_some_and(|(k, x)| k == t && lean_rt::name::name_eq(x.erase(), id.erase())) {
-                    return Ok(Some(mk_bvar(rt, off as usize + n - i - 1)?));
+                if keys[i].is_some_and(|(k, x)| k == t && lean_rt::name::eq(x, id)) {
+                    return Ok(Step::Replace(mk_bvar(rt, off as usize + n - i - 1)?));
                 }
             }
         }
-        Ok(None)
+        Ok(Step::Recurse)
     })
 }
 
@@ -297,7 +308,7 @@ pub fn level_eq<C: Core>(rt: &mut Rt<H<C>>, a: Ref<lean::Level>, b: Ref<lean::Le
         return Ok(false);
     }
     match (fa, fb) {
-        (LevelFields::Name(x), LevelFields::Name(y)) => Ok(lean_rt::name::name_eq(x.erase(), y.erase())),
+        (LevelFields::Name(x), LevelFields::Name(y)) => Ok(lean_rt::name::eq(x, y)),
         (LevelFields::Levels(xs), LevelFields::Levels(ys)) => {
             for (x, y) in xs.into_iter().zip(ys) {
                 if !level_eq(rt, x, y)? {
@@ -325,15 +336,25 @@ fn levels_eq<C: Core>(rt: &mut Rt<H<C>>, mut a: Ref<List<lean::Level>>, mut b: R
 }
 
 fn name_eq(x: Ref<lean::Name>, y: Ref<lean::Name>) -> bool {
-    lean_rt::name::name_eq(x.erase(), y.erase())
+    lean_rt::name::eq(x, y)
 }
 
 /// Structural equality of terms on Lean objects: `Expr.equal` with `binders`, `Expr.eqv` (binder names and
 /// infos ignored) without.
 pub fn eq<C: Core>(rt: &mut Rt<H<C>>, a: E, b: E, binders: bool) -> R<bool> {
-    let mut todo = vec![(a, b)];
+    if a.same(b) {
+        return Ok(true);
+    }
+    let mut todo: smallvec::SmallVec<[(E, E); 8]> = smallvec::smallvec![(a, b)];
     while let Some((a, b)) = todo.pop() {
         if a.same(b) {
+            continue;
+        }
+        if a.is_external() && b.is_external()
+            && let Some(xa) = super::handles::handle_expr(&mut rt.host, a.erase())?
+            && let Some(xb) = super::handles::handle_expr(&mut rt.host, b.erase())?
+            && xa == xb
+        {
             continue;
         }
         if expr_data(rt, a)? as u32 != expr_data(rt, b)? as u32 {
@@ -706,32 +727,39 @@ fn spine<'a, C: Core>(rt: &mut Rt<H<C>>, e: E<'a>) -> R<(E<'a>, Vec<E<'a>>)> {
 
 /// `instantiateMVars e`: each largest subterm with metavariables that the engine knows instantiated by the engine.
 pub fn instantiate_mvars<C: Core>(rt: &mut Rt<H<C>>, e: E) -> R<Obj<lean::Expr>> {
+    if (expr_flags(rt, e)? >> 41) & 3 == 0 {
+        return Ok(e.to_owned());
+    }
+    if let Some(x) = known_expr(&mut rt.host, e)? {
+        let r = rt.elab().m.instantiate_mvars(x);
+        return Ok(expr(&mut rt.host, r));
+    }
     replace_at_any_depth(rt, e, &mut |rt, m, _| {
         if (expr_flags(rt, m)? >> 41) & 3 == 0 {
             return keep(m);
         }
         if let Some(x) = known_expr(&mut rt.host, m)? {
             let r = rt.elab().m.instantiate_mvars(x);
-            return Ok(Some(expr(&mut rt.host, r)));
+            return Ok(Step::Replace(expr(&mut rt.host, r)));
         }
         // An application of a metavariable the engine assigned, over terms of Lean code's own: the value applied to
         // the instantiated arguments, beta-reduced (`instantiateMVars`' `betaRev`).
         if !matches!(m.view(rt)?, ExprView::App(_)) {
-            return Ok(None);
+            return Ok(Step::Recurse);
         }
         let (h, args) = spine(rt, m)?;
         if !matches!(h.view(rt)?, ExprView::Mvar(_)) {
-            return Ok(None);
+            return Ok(Step::Recurse);
         }
-        let Some(x) = known_expr(&mut rt.host, h)? else { return Ok(None) };
+        let Some(x) = known_expr(&mut rt.host, h)? else { return Ok(Step::Recurse) };
         let r = rt.elab().m.instantiate_mvars(x);
         if r == x {
-            return Ok(None);
+            return Ok(Step::Recurse);
         }
         let head = expr(&mut rt.host, r);
         let args = args.iter().map(|&a| instantiate_mvars(rt, a)).collect::<R<Vec<Obj<lean::Expr>>>>()?;
         let args: Vec<E> = args.iter().map(Obj::borrow).collect();
-        beta(rt, head.borrow(), &args).map(Some)
+        beta(rt, head.borrow(), &args).map(Step::Replace)
     })
 }
 
@@ -756,9 +784,9 @@ pub fn lift<C: Core>(rt: &mut Rt<H<C>>, e: E, s: u32, d: u32) -> R<Obj<lean::Exp
         }
         if let Some(i) = bvar_index(rt, m)? {
             let index = i.checked_add(d).ok_or_else(|| Trap("too many bound variables".into()))?;
-            return Ok(Some(mk_bvar(rt, index as usize)?));
+            return Ok(Step::Replace(mk_bvar(rt, index as usize)?));
         }
-        Ok(None)
+        Ok(Step::Recurse)
     })
 }
 
@@ -773,9 +801,9 @@ pub fn lower<C: Core>(rt: &mut Rt<H<C>>, e: E, s: u32, d: u32) -> R<Obj<lean::Ex
             return keep(m);
         }
         if let Some(i) = bvar_index(rt, m)? {
-            return Ok(Some(mk_bvar(rt, (i - d) as usize)?));
+            return Ok(Step::Replace(mk_bvar(rt, (i - d) as usize)?));
         }
-        Ok(None)
+        Ok(Step::Recurse)
     })
 }
 
@@ -795,11 +823,11 @@ pub fn instantiate<C: Core>(rt: &mut Rt<H<C>>, e: E, s: u32, subst: &[E], rev: b
             let k = (i - s1) as usize;
             if k < n {
                 let v = if rev { subst[n - 1 - k] } else { subst[k] };
-                return Ok(Some(lift(rt, v, 0, off)?));
+                return Ok(Step::Replace(lift(rt, v, 0, off)?));
             }
-            return Ok(Some(mk_bvar(rt, i as usize - n)?));
+            return Ok(Step::Replace(mk_bvar(rt, i as usize - n)?));
         }
-        Ok(None)
+        Ok(Step::Recurse)
     })
 }
 
@@ -831,7 +859,10 @@ pub fn has_loose_bvar<C: Core>(rt: &mut Rt<H<C>>, e: E, i: u32) -> R<bool> {
 pub fn replace_with<C: Core>(rt: &mut Rt<H<C>>, e: E, f: Ref) -> R<Obj<lean::Expr>> {
     replace(rt, e, &mut |rt, m, _| {
         let r = rt.apply_obj::<Obj<Opt<lean::Expr>>>(f.to_owned(), [m.to_owned().erase()])?;
-        Ok(r.borrow().get().map(Ref::to_owned))
+        Ok(match r.borrow().get() {
+            Some(v) => Step::Replace(v.to_owned()),
+            None => Step::Recurse,
+        })
     })
 }
 
@@ -863,19 +894,34 @@ struct Instantiated {
 }
 
 fn instantiate_assignments<C: Core, const FROZEN: bool>(rt: &mut Rt<H<C>>, mctx: Ref<lean::MetavarContext>, e: E) -> R<Obj<lean::Expr>> {
-    instantiate_assignments_in::<C, FROZEN>(rt, mctx, e, &mut Instantiated::default())
+    let flags = expr_flags(rt, e)?;
+    if (flags >> 41) & 3 == 0 {
+        return Ok(e.to_owned());
+    }
+    if !FROZEN {
+        let e2 = instantiate_mvars(rt, e)?;
+        if expr_flags(rt, e2.borrow())? & (1 << 41) == 0 {
+            return Ok(e2);
+        }
+        return instantiate_assignments_in::<C, FROZEN>(rt, mctx, e2.borrow(), &mut Instantiated::default(), true);
+    }
+    instantiate_assignments_in::<C, FROZEN>(rt, mctx, e, &mut Instantiated::default(), true)
 }
 
-fn instantiate_assignments_in<C: Core, const FROZEN: bool>(rt: &mut Rt<H<C>>, mctx: Ref<lean::MetavarContext>, e: E, done: &mut Instantiated) -> R<Obj<lean::Expr>> {
-    if let Some((_, r)) = done.terms.get(&e.addr()) {
+fn instantiate_assignments_in<C: Core, const FROZEN: bool>(rt: &mut Rt<H<C>>, mctx: Ref<lean::MetavarContext>, e: E, done: &mut Instantiated, already_instantiated: bool) -> R<Obj<lean::Expr>> {
+    if !already_instantiated && let Some((_, r)) = done.terms.get(&e.addr()) {
         return Ok(r.clone());
     }
     let instantiated;
     let given = e;
-    let e = if FROZEN { e } else {
+    let e = if FROZEN || already_instantiated { e } else {
         instantiated = instantiate_mvars(rt, e)?;
         instantiated.borrow()
     };
+    let flags = expr_flags(rt, e)?;
+    if flags & (1 << 41) == 0 && !(FROZEN && flags & (1 << 42) != 0) {
+        return Ok(e.to_owned());
+    }
     let r = replace_at_any_depth(rt, e, &mut |rt, m, _| {
         let flags = expr_flags(rt, m)?;
         let expr_mvars = flags & (1 << 41) != 0;
@@ -889,7 +935,7 @@ fn instantiate_assignments_in<C: Core, const FROZEN: bool>(rt: &mut Rt<H<C>>, mc
                     let old = v.u(rt)?;
                     let level = instantiate_frozen_level(rt, mctx, old)?;
                     return if level.borrow().same(old) { keep(m) }
-                    else { constructors::mk_sort(rt, level).map(Some) };
+                    else { constructors::mk_sort(rt, level).map(Step::Replace) };
                 }
                 ExprView::Const(v) => {
                     let mut changed = false;
@@ -901,36 +947,36 @@ fn instantiate_assignments_in<C: Core, const FROZEN: bool>(rt: &mut Rt<H<C>>, mc
                     }
                     return if changed {
                         let name = v.decl_name(rt)?.to_owned();
-                        constructors::mk_const(rt, name, Obj::list_of(levels.into_iter())).map(Some)
+                        constructors::mk_const(rt, name, Obj::list_of(levels.into_iter())).map(Step::Replace)
                     } else { keep(m) };
                 }
                 _ => {}
             }
         }
-        if !expr_mvars { return Ok(None); }
+        if !expr_mvars { return Ok(Step::Recurse); }
         if !matches!(m.view(rt)?, ExprView::Mvar(_) | ExprView::App(_)) {
-            return Ok(None);
+            return Ok(Step::Recurse);
         }
         let (h, args) = spine(rt, m)?;
-        let ExprView::Mvar(v) = h.view(rt)? else { return Ok(None) };
+        let ExprView::Mvar(v) = h.view(rt)? else { return Ok(Step::Recurse) };
         let name = v.mvar_id(rt)?;
         if let Some(value) = super::phm::id_value(mctx.e_assignment(), name) {
-            let value = instantiate_assignments_in::<C, FROZEN>(rt, mctx, value, done)?;
-            let args = args.iter().map(|&a| instantiate_assignments_in::<C, FROZEN>(rt, mctx, a, done)).collect::<R<Vec<Obj<lean::Expr>>>>()?;
+            let value = instantiate_assignments_in::<C, FROZEN>(rt, mctx, value, done, false)?;
+            let args = args.iter().map(|&a| instantiate_assignments_in::<C, FROZEN>(rt, mctx, a, done, false)).collect::<R<Vec<Obj<lean::Expr>>>>()?;
             let args: Vec<E> = args.iter().map(Obj::borrow).collect();
-            return beta(rt, value.borrow(), &args).map(Some);
+            return beta(rt, value.borrow(), &args).map(Step::Replace);
         }
-        let Some(a) = super::phm::id_value(mctx.d_assignment(), name) else { return Ok(None) };
+        let Some(a) = super::phm::id_value(mctx.d_assignment(), name) else { return Ok(Step::Recurse) };
         let (fvars, pending) = (a.fvars(), a.mvar_id_pending());
         let n = fvars.len();
         if args.len() < n {
-            return Ok(None);
+            return Ok(Step::Recurse);
         }
         let value = match done.pending.get(&a.addr()) {
             Some((_, value)) => value.clone(),
             None => {
                 let pending = mk_mvar(pending.to_owned());
-                let value = instantiate_assignments_in::<C, FROZEN>(rt, mctx, pending.borrow(), done);
+                let value = instantiate_assignments_in::<C, FROZEN>(rt, mctx, pending.borrow(), done, false);
                 drop(pending);
                 let value = value?;
                 done.pending.insert(a.addr(), (a.to_owned(), value.clone()));
@@ -940,19 +986,21 @@ fn instantiate_assignments_in<C: Core, const FROZEN: bool>(rt: &mut Rt<H<C>>, mc
         // Whether the pending value is substituted, and for how many of the occurrence's arguments, is the
         // occurrence's.
         if has_mvar(rt, value.borrow())? {
-            return Ok(None);
+            return Ok(Step::Recurse);
         }
         let xs: Vec<E> = fvars.iter().collect();
         let body = abstract_(rt, value.borrow(), &xs);
         drop(xs);
         drop(value);
         let body = body?;
-        let args = args.iter().map(|&a| instantiate_assignments_in::<C, FROZEN>(rt, mctx, a, done)).collect::<R<Vec<Obj<lean::Expr>>>>()?;
+        let args = args.iter().map(|&a| instantiate_assignments_in::<C, FROZEN>(rt, mctx, a, done, false)).collect::<R<Vec<Obj<lean::Expr>>>>()?;
         let args: Vec<E> = args.iter().map(Obj::borrow).collect();
         let r = instantiate(rt, body.borrow(), 0, &args[..n], true)?;
-        apply(rt, r, &args[n..]).map(Some)
+        apply(rt, r, &args[n..]).map(Step::Replace)
     })?;
-    done.terms.insert(given.addr(), (given.to_owned(), r.clone()));
+    if !already_instantiated {
+        done.terms.insert(given.addr(), (given.to_owned(), r.clone()));
+    }
     Ok(r)
 }
 
@@ -1035,7 +1083,7 @@ mod tests {
             for node in &nodes {
                 for shared in [false, true] {
                     let extra = shared.then(|| node.clone());
-                    let replaced = replace(rt, node.borrow(), &mut |_, _, _| Ok(None)).unwrap();
+                    let replaced = replace(rt, node.borrow(), &mut |_, _, _| Ok(Step::Recurse)).unwrap();
                     assert!(replaced.borrow().same(node.borrow()));
                     drop((replaced, extra));
                 }
@@ -1053,9 +1101,9 @@ mod tests {
 
     impl Host for FindHost {
         fn can_hold_local_handles(&self) -> bool { false }
-        fn ext_tag(_: &mut Rt<Self>, _: O) -> R<usize> { unreachable!() }
-        fn ext_proj(_: &mut Rt<Self>, _: O, _: usize) -> R<O> { unreachable!() }
-        fn ext_sproj(_: &mut Rt<Self>, _: O, _: usize, _: usize) -> R<u64> { unreachable!() }
+        fn ext_tag(_: &mut Rt<Self>, _: Ref<'_>) -> R<usize> { unreachable!() }
+        fn ext_proj<'a>(_: &mut Rt<Self>, _: Ref<'a>, _: usize) -> R<Ref<'a>> { unreachable!() }
+        fn ext_sproj(_: &mut Rt<Self>, _: Ref<'_>, _: usize, _: usize) -> R<u64> { unreachable!() }
     }
 
     lean_rt::prim! {
@@ -1073,7 +1121,7 @@ mod tests {
 
     fn setup(target: Ref<lean::Expr>) -> (Rt<FindHost>, Obj) {
         let mut rt = Rt::new(FindHost { target: target.addr(), skip: 0, extended: false, visited: Vec::new() });
-        let f = rt.fun_id(lean_rt::name::mk_name_str(bx(0), "findPredicate"));
+        let f = rt.fun_id_of(Obj::<lean::Name>::of_str("findPredicate").borrow());
         let typed = predicate();
         rt.fns[f as usize].kind = Kind::Prim(typed.imp, Own::Decl);
         let p = Obj::closure(f, 1);

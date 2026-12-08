@@ -183,3 +183,13 @@ Leap.StructureTracePart
 Leap.NativeTraceNode
 Leap.InstanceViewChange
 Lean.Data.Trie as DataTrie
+Lean.Kernel.Environment as KernelEnvironment
+Lean.EnvironmentHeader
+Lean.Meta.LazyDiscrTree.Key as LazyDiscrKey
+Lean.Meta.LazyDiscrTree.MatchResult as LazyMatchResult
+Lean.Meta.LazyDiscrTree.PreDiscrTree as LazyPreDiscrTree
+Lean.Meta.LazyDiscrTree.ImportData as LazyImportData
+Lean.Meta.LazyDiscrTree.Cache as LazyImportCache
+Lean.Meta.LazyDiscrTree.ImportFailure as LazyImportFailure
+Lean.Meta.LazyDiscrTree as LazyDiscrTree
+Lean.EffectiveImport

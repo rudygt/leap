@@ -1,4 +1,5 @@
 //! Run source-defined do element handlers with the enclosing term elaborator's state.
+#![forbid(unsafe_code)]
 use crate::elab::lean_meta::lend::Lend as _;
 use super::{Elab, InternalException, Meta, MetaHost, StructuredMessage, boundary, env, frame, handles, register_pending, syntax};
 use crate::core::Core;
@@ -51,8 +52,8 @@ impl<C: Core> Elab<C> {
         let transparency = self.m.transparency();
         let mut meta = Meta::enter(self).ok_or_else(|| Ex::error("do element handler requires the Lean runtime"))?;
         let rt = &mut meta.rt;
-        let core_state = rt.host.core_state.get();
-        if let Some(cell) = core_state { frame::take_macro_scope(cell).map_err(|Trap(s)| Ex::error(s))?; }
+        let core_state = rt.host.core_state();
+        if let Some(cell) = &core_state { frame::take_macro_scope(cell.borrow()).map_err(|Trap(s)| Ex::error(s))?; }
         let versions = rt.host.sync.suspend();
         let trap = |Trap(s)| Ex::error(s);
         let result = (|| {
@@ -62,7 +63,7 @@ impl<C: Core> Elab<C> {
             let mark = rt.host.term_states.roots();
             let out = run(rt, spec.clone());
             boundary::end_term_state_roots(rt, mark);
-            let env0 = env::State::retain(spec.borrow().env().raw());
+            let env0 = env::State::of(spec.borrow().env().erase());
             let out = out.map_err(trap)?;
             let mut ran = frame::finish(rt, &env0, out, epoch0).map_err(trap)?;
             let levels = frame::decode_levels(rt, ran.out.borrow().level_names());
@@ -76,7 +77,7 @@ impl<C: Core> Elab<C> {
         let el = rt.elab();
         el.m.set_lctx(ctx);
         el.m.set_transparency(transparency);
-        let scope = core_state.map_or(Ok(()), |cell| frame::give_macro_scope(rt, cell));
+        let scope = core_state.as_ref().map_or(Ok(()), |cell| frame::give_macro_scope(rt, cell.borrow()));
         rt.host.sync.resume(versions);
         scope.map_err(trap)?;
         result
@@ -269,8 +270,8 @@ fn decode_reader<C: Core>(rt: &mut Rt<MetaHost<C>>, reader: Ref) -> RuntimeResul
     let muts = reader.field(1).downcast::<lean_rt::view::Array<lean_rt::obj::Any>>().map_err(Trap)?.iter().map(|mv| {
         let ident = syntax::of_lean(&mut rt.host, mv.field(0))?;
         let name = ident.ident_name().ok_or_else(|| Trap("do mutable binding is missing its identifier".into()))?;
-        let base_id = mv.field(1);
-        let base = match rt.host.hs.fvar_of.get(&super::NameKey(base_id.raw())) {
+        let base_id = mv.field(1).downcast::<lean_rt::views::Name>().map_err(Trap)?;
+        let base = match rt.host.hs.fvar_of.get(&super::NameKey::of(base_id)) {
             Some(&id) => id,
             None => {
                 let e = handles::undeclared_fvar(&mut rt.host, base_id);

@@ -5,7 +5,6 @@
 //! the mapping's start. A `Compactor` is an external object of kind [`K_COMPACTOR`] owning a [`Compactor`].
 #![forbid(unsafe_code)]
 use super::io::{ok, unit, user_fail};
-use crate::interp::R;
 use crate::obj::*;
 use crate::region::{CompactedMapping, Compactor, Region};
 use crate::containers::{External, ExternalKind};
@@ -36,7 +35,8 @@ crate::prim! {
         let path = fname.str().to_string();
         let compactor: Obj<External<CompactorObj>> = match prev.borrow().get() {
             None => {
-                let base = ((crate::name::name_hash(key) as usize) % 0x7f00_0000_0000) & !(ALIGN - 1);
+                let key = key.downcast::<crate::views::Name>().map_err(crate::interp::Trap)?;
+                let base = ((crate::name::hash(key) as usize) % 0x7f00_0000_0000) & !(ALIGN - 1);
                 Obj::<External<CompactorObj>>::new(CompactorObj(RefCell::new(Compactor::new(base, regions(deps)))))
             }
             Some(c) => c.external::<CompactorObj>().ok_or_else(|| crate::interp::Trap("a compactor".into()))?.to_owned(),

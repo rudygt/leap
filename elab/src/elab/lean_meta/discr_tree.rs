@@ -147,6 +147,9 @@ fn reduce_step_in<C: Core>(
     m: MetaArgs<'_>,
 ) -> R<Obj<IoResult<lean::Expr>>> {
     loop {
+        if super::boundary::discr_step_unchanged(rt, e.borrow(), m)? {
+            return Ok(Obj::<IoResult<lean::Expr>>::ok(e));
+        }
         let normalized = meta_call!(rt, calls::whnf_core, m, e)?;
         let Some(value) = normalized.borrow().ok() else {
             return Ok(normalized.rethrow());
@@ -205,19 +208,24 @@ fn reduce_nested_in<C: Core>(
     m: MetaArgs<'_>,
 ) -> R<Obj<IoResult<lean::Expr>>> {
     loop {
-        let normalized = meta_call!(rt, calls::whnf_core, m, e)?;
-        let Some(value) = normalized.borrow().ok() else {
-            return Ok(normalized.rethrow());
-        };
-        e = value.to_owned();
-        drop(normalized);
-        let unfolded = meta_call!(rt, calls::unfold_definition, m, e.clone(), false)?;
-        let Some(option) = unfolded.borrow().ok() else {
-            return Ok(unfolded.rethrow());
-        };
-        if let Some(next) = option.get() {
-            e = next.to_owned();
-            continue;
+        if !super::boundary::discr_step_unchanged(rt, e.borrow(), m)? {
+            let normalized = meta_call!(rt, calls::whnf_core, m, e)?;
+            let Some(value) = normalized.borrow().ok() else {
+                return Ok(normalized.rethrow());
+            };
+            e = value.to_owned();
+            drop(normalized);
+            let unfolded = meta_call!(rt, calls::unfold_definition, m, e.clone(), false)?;
+            let Some(option) = unfolded.borrow().ok() else {
+                return Ok(unfolded.rethrow());
+            };
+            if let Some(next) = option.get() {
+                e = next.to_owned();
+                continue;
+            }
+        }
+        if !matches!(e.borrow().view(rt)?, ExprView::Lam(_)) {
+            return Ok(Obj::<IoResult<lean::Expr>>::ok(e));
         }
         let expanded = calls::eta_expanded_strict(rt, e.clone())?;
         let Some(next) = expanded.borrow().get() else {

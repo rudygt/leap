@@ -1,4 +1,5 @@
 //! The lexical part of a term reader across postponement and native/interpreted calls.
+#![forbid(unsafe_code)]
 use crate::elab::lean_meta::lend::Lend as _;
 use super::{MetaHost, frame, options, syntax};
 use crate::core::Core;
@@ -75,7 +76,8 @@ pub(super) fn with_caller<C: Core, T>(rt: &mut Rt<MetaHost<C>>, term: Ref<'_, le
     let name = decl_name(&mut rt.host, fields.borrow().fst());
     let opens = open_decls(&mut rt.host, pair.fst());
     let reader = TermReader::from_lean(rest.fst(), fixed_and_flags.fst());
-    let flags = super::nat::<u8>(fixed_and_flags.snd().raw(), "term reader flags out of range")?;
+    let flags = fixed_and_flags.snd().downcast::<lean_rt::view::Nat>().map_err(lean_rt::interp::Trap)?.to_machine::<u8>()
+        .ok_or_else(|| lean_rt::interp::Trap("term reader flags out of range".into()))?;
     let check = lean_rt::calls::term_checks_deprecation(rt, term)?;
     // `Core.Context.currNamespace`: the caller's names resolve in its namespace, as its `openDecls` do.
     let ns = lean_rt::calls::core_namespace(rt, core)?;

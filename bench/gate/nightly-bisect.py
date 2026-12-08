@@ -115,7 +115,9 @@ def probe(out, commit, part, items, again):
                 # The milestone builds with the measured build, as nightly.sh's shard does.
                 env['REMOTE_BUILD'] = 'measure'
             with open(f'{d}.log', 'w') as log:
-                subprocess.run(['bench/remote/remote-run', 'bench/gate/shard-probe.sh', *args], cwd=tree, stdout=log,
+                # Main's remote-run, whose pool and seed rules are current, on the probed commit's tree: an older
+                # commit's own would ask the VMs for shared data the pool no longer keeps.
+                subprocess.run([str(HERE.parent / 'remote/remote-run'), 'bench/gate/shard-probe.sh', *args], cwd=tree, stdout=log,
                                stderr=subprocess.STDOUT, env=env)
         finally:
             git('worktree', 'remove', '--force', tree)

@@ -342,6 +342,23 @@ impl<'a> R<'a> {
     }
 }
 
+/// Map an immutable file read-only: callers only pass files that are written atomically by rename and never mutated
+/// in place.
+pub fn map_immutable(file: &std::fs::File) -> io::Result<memmap2::Mmap> {
+    // SAFETY: leap's artifacts, snapshots, exports, and caches are replaced only by atomic rename, never written in place.
+    unsafe { memmap2::Mmap::map(file) }
+}
+
+/// Map a byte range of an immutable file read-only, page-aligning the mapping offset and returning `(mmap, prefix)`
+/// where `&mmap[prefix..prefix + len]` is the requested slice.
+pub fn map_immutable_range(file: &std::fs::File, offset: usize, len: usize) -> io::Result<(memmap2::Mmap, usize)> {
+    let aligned = (offset / PAGE) * PAGE;
+    let prefix = offset - aligned;
+    // SAFETY: callers only pass immutable files replaced atomically by rename, never mutated in place.
+    let mmap = unsafe { memmap2::MmapOptions::new().offset(aligned as u64).len(prefix + len).map(file)? };
+    Ok((mmap, prefix))
+}
+
 /// An artifact's mapping reads only the pages its readers touch: a build maps a dependency's artifact to read a few of
 /// its sections, so readahead around each fault would read most of the artifact into the page cache. A section read
 /// whole is requested whole ([`Artifact::section`]).
@@ -360,8 +377,7 @@ impl Artifact {
     pub fn map(path: &Path, hash: &Hash) -> Result<Artifact, String> {
         let fail = |e: String| format!("{}: {e}", path.display());
         let file = std::fs::File::open(path).map_err(|e| fail(e.to_string()))?;
-        // SAFETY: artifacts are replaced only by rename, never written in place.
-        let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| fail(e.to_string()))?;
+        let map = map_immutable(&file).map_err(|e| fail(e.to_string()))?;
         advise(&map).map_err(|e| fail(e.to_string()))?;
         let (header, manifest_at, entries, header_len) = Self::read_header(&map, &map, 0, map.len()).map_err(fail)?;
         Ok(Artifact { path: path.to_path_buf(), file, map, hash: *hash, header, directory: Directory { manifest_at, header_len, entries } })
@@ -402,8 +418,7 @@ impl Artifact {
     pub fn remap(path: &Path, hash: &Hash, header: &Header, directory: &Directory) -> Result<Artifact, String> {
         let fail = |e: String| format!("{}: {e}", path.display());
         let file = std::fs::File::open(path).map_err(|e| fail(e.to_string()))?;
-        // SAFETY: artifacts are replaced only by rename, never written in place.
-        let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| fail(e.to_string()))?;
+        let map = map_immutable(&file).map_err(|e| fail(e.to_string()))?;
         advise(&map).map_err(|e| fail(e.to_string()))?;
         let end = directory.entries.last().map_or(directory.header_len, |e| e.offset + e.len);
         if map.len() != end { return Err(fail(format!("{} bytes, not the {end} its directory names", map.len()))); }

@@ -55,11 +55,6 @@ impl Part {
     /// Whether an object starts at offset `off`.
     fn starts(&self, off: usize) -> bool { self.starts[off / 8 / 64] & (1 << (off / 8 % 64)) != 0 }
 
-    fn bytes(&self) -> &[u8] {
-        // SAFETY: `len` is at most the words' size in bytes, and any byte pattern is a valid `u8`.
-        unsafe { std::slice::from_raw_parts(self.words.as_ptr() as *const u8, self.len) }
-    }
-
     /// Where the part's bytes are.
     fn at(&self) -> usize { self.words.as_ptr() as usize }
 }
@@ -100,7 +95,7 @@ impl Image {
         let root = self.parts[i].root;
         let p = self.parts.iter().find(|p| root >= p.base && root < p.base + p.len).expect("a verified root");
         // SAFETY: an object of the image's parts, which live as long as `self`.
-        unsafe { crate::obj::Ref::from_raw((p.at() + (root - p.base)) as O) }
+        unsafe { crate::obj::Ref::from_word((p.at() + (root - p.base)) as u64) }
     }
     /// The root of part `i`, the `ModuleData` an `.olean` part holds, checked with all it holds.
     pub fn module_data(&self, i: usize) -> Result<crate::obj::Ref<'_, crate::views::ModuleData>, String> {
@@ -269,6 +264,7 @@ pub enum Ctor {
 
 impl Ctor {
     /// The value `o` of a verified image, as a constructor's.
+    #[inline(always)]
     pub fn of(o: O) -> Ctor {
         if crate::obj::is_scalar(o) { return Ctor::Scalar(crate::obj::unbx(o)); }
         // SAFETY: a verified image's pointers are to whole objects of it.
@@ -295,44 +291,71 @@ pub trait Shape {
 }
 
 /// The values still to check, each with its type's check, and those checked (a value shared by several holders, at
-/// one type, is checked once).
+/// one type, is checked once). `None` when checking the outermost object alone ([`Shapes::outermost`]): 8 bytes, no
+/// stack work or drop glue.
 #[derive(Default)]
 pub struct Shapes {
+    inner: Option<Box<ShapesInner>>,
+}
+
+#[derive(Default)]
+struct ShapesInner {
     todo: Vec<(O, fn(O, &mut Shapes) -> Result<(), String>)>,
     seen: rustc_hash::FxHashSet<(usize, usize)>,
 }
 
 impl Shapes {
     /// Queue object field `i` of the checked constructor `o` for a check as a `T`.
+    #[inline(always)]
     pub fn push<T: Shape>(&mut self, o: O, i: usize) {
+        if self.inner.is_none() { return; }
         // SAFETY: `o` is a constructor checked to hold more than `i` object fields.
-        let f = unsafe { crate::obj::ctor_get(o, i) };
+        let f = unsafe { *crate::obj::ctor_objs(o).add(i) };
         self.queue::<T>(f);
     }
 
+    #[cold]
     fn queue<T: Shape>(&mut self, f: O) {
+        let Some(inner) = self.inner.as_deref_mut() else { return; };
         let check = T::shape as fn(O, &mut Shapes) -> Result<(), String>;
-        if self.seen.insert((f as usize, check as usize)) { self.todo.push((f, check)); }
+        if inner.seen.insert((f as usize, check as usize)) { inner.todo.push((f, check)); }
+    }
+
+    /// Check that the value `o` is a `T` in its outermost object, what it holds unchecked.
+    #[inline(always)]
+    pub(crate) fn outermost<T: Shape>(o: O) -> Result<(), String> {
+        T::shape(o, &mut Shapes { inner: None })
     }
 
     /// Check that the value `o` of a verified image is a `T`, and so are the values it holds, as far as their types are
     /// known.
     pub(crate) fn check<T: Shape>(o: O) -> Result<(), String> {
-        let mut shapes = Shapes::default();
+        let mut shapes = Shapes { inner: Some(Box::default()) };
         shapes.queue::<T>(o);
-        while let Some((o, check)) = shapes.todo.pop() { check(o, &mut shapes)?; }
+        while let Some((o, check)) = shapes.inner.as_deref_mut().and_then(|i| i.todo.pop()) {
+            check(o, &mut shapes)?;
+        }
         Ok(())
     }
 }
 
+#[cold]
+#[inline(never)]
+pub(crate) fn bad_shape(expected: &'static str, c: Ctor) -> String {
+    format!("{expected}: {c}")
+}
+
 /// A value of a type the views do not know: not checked, and not read through a view.
 impl Shape for crate::obj::Any {
+    #[inline(always)]
     fn shape(_: O, _: &mut Shapes) -> Result<(), String> { Ok(()) }
 }
 
 impl<T: Shape> Shape for crate::view::Array<T> {
+    #[inline]
     fn shape(o: O, todo: &mut Shapes) -> Result<(), String> {
-        if !matches!(Ctor::of(o), Ctor::Other(ARRAY)) { return Err(format!("an array: {}", Ctor::of(o))); }
+        if !matches!(Ctor::of(o), Ctor::Other(ARRAY)) { return Err(bad_shape("an array", Ctor::of(o))); }
+        if todo.inner.is_none() { return Ok(()); }
         // SAFETY: a verified array's elements are within it.
         for i in 0..unsafe { crate::obj::array_size(o) } { todo.queue::<T>(unsafe { crate::obj::array_get(o, i) }); }
         Ok(())
@@ -340,6 +363,7 @@ impl<T: Shape> Shape for crate::view::Array<T> {
 }
 
 impl<T: Shape> Shape for crate::view::List<T> {
+    #[inline]
     fn shape(o: O, todo: &mut Shapes) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0) => Ok(()),
@@ -348,60 +372,66 @@ impl<T: Shape> Shape for crate::view::List<T> {
                 todo.push::<crate::view::List<T>>(o, 1);
                 Ok(())
             }
-            c => Err(format!("a list: {c}")),
+            c => Err(bad_shape("a list", c)),
         }
     }
 }
 
 impl<T: Shape> Shape for crate::view::Opt<T> {
+    #[inline]
     fn shape(o: O, todo: &mut Shapes) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0) => Ok(()),
             Ctor::Heap { tag: 1, objs: 1, size } if size >= 16 => { todo.push::<T>(o, 0); Ok(()) }
-            c => Err(format!("an option: {c}")),
+            c => Err(bad_shape("an option", c)),
         }
     }
 }
 
 impl<A: Shape, B: Shape> Shape for crate::view::Prod<A, B> {
+    #[inline]
     fn shape(o: O, todo: &mut Shapes) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<A>(o, 0); todo.push::<B>(o, 1); Ok(()) }
-            c => Err(format!("a pair: {c}")),
+            c => Err(bad_shape("a pair", c)),
         }
     }
 }
 
 impl Shape for crate::view::Nat {
+    #[inline]
     fn shape(o: O, _: &mut Shapes) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(_) | Ctor::Other(MPZ) => Ok(()),
-            c => Err(format!("a natural number: {c}")),
+            c => Err(bad_shape("a natural number", c)),
         }
     }
 }
 
 impl Shape for crate::view::Str {
+    #[inline]
     fn shape(o: O, _: &mut Shapes) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Other(STRING) => Ok(()),
-            c => Err(format!("a string: {c}")),
+            c => Err(bad_shape("a string", c)),
         }
     }
 }
 
 impl Shape for crate::view::Bool {
+    #[inline]
     fn shape(o: O, _: &mut Shapes) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0 | 1) => Ok(()),
-            c => Err(format!("a Bool: {c}")),
+            c => Err(bad_shape("a Bool", c)),
         }
     }
 }
 
 /// An image holds no mutable cell.
 impl<T> Shape for crate::view::StRef<T> {
-    fn shape(o: O, _: &mut Shapes) -> Result<(), String> { Err(format!("a reference: {}", Ctor::of(o))) }
+    #[inline]
+    fn shape(o: O, _: &mut Shapes) -> Result<(), String> { Err(bad_shape("a reference", Ctor::of(o))) }
 }
 
 #[cfg(test)]
@@ -414,14 +444,11 @@ mod tests {
     /// An image as stock writes it: a constructor holding a string, an array of a boxed scalar and the string again,
     /// and a scalar array.
     fn image() -> Vec<u8> {
-        let s = mk_string("Nat.succ_le ∀");
-        inc(s);
-        let array = crate::prims::array::mk_array(&[bx(7), s]);
-        let bytes = crate::prims::string::mk_byte_array(&[1, 2, 3]);
-        let root = unsafe { alloc_ctor(1, 3, 0) };
-        unsafe { ctor_set(root, 0, s); ctor_set(root, 1, array); ctor_set(root, 2, bytes); }
-        let mut out = crate::region::compact(root, 0x7a00_0000_0000, &mut |_| Err("no externals".into())).unwrap().bytes;
-        dec(root);
+        let s = Obj::string("Nat.succ_le ∀");
+        let array = Obj::array([Obj::scalar(7), s.clone()].into_iter());
+        let bytes = Obj::<crate::containers::ByteArray>::of_slice(&[1, 2, 3]).erase();
+        let root = Obj::ctor(1, [s, array, bytes], 0);
+        let mut out = crate::region::compact(root.borrow(), 0x7a00_0000_0000, &mut |_| Err("no externals".into())).unwrap().bytes;
         out[6] = GMP;
         out[40..80].copy_from_slice(TOOLCHAIN.githash.as_bytes());
         out

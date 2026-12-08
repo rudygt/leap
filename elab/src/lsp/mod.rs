@@ -5,10 +5,12 @@
 //!   per-file `leap-elab lsp-worker` process supervision, request routing, and clean shutdown.
 //! - Worker (`worker.rs`): per-file process owning a `FileMap`, incremental elaboration session
 //!   (`build::lsp_env::LspSession`), per-command snapshots, diagnostics, and `$/lean/fileProgress`.
+//! - Template (`template.rs`): per-dependency-set process that loads the set once and forks each file's worker.
 pub mod file_map;
 pub mod jsonrpc;
 pub mod protocol;
 pub mod refs;
+pub mod template;
 pub mod watchdog;
 pub mod worker;
 

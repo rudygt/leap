@@ -1,5 +1,6 @@
 //! Re-entry for the declarations Lean realizes on demand (reserved names and unfolding equations): the native
 //! elaborator holds the recursion metadata of the build's own modules, which Lean's extension states lack.
+#![forbid(unsafe_code)]
 use crate::elab::lean_meta::lend::Lend as _;
 use super::MetaHost;
 use super::syntax::{lean_name_owned, native_name_ref};
@@ -53,10 +54,10 @@ pub(super) fn realize<C: Core, T>(rt: &mut Rt<MetaHost<C>>, ctx: Ref<'_, lean_rt
         added.extend(e.aux_decls[aux..].iter().map(|c| c.name));
         added
     };
-    super::env::added_constants(rt, &added, csref.raw());
+    super::env::added_constants(rt, &added, csref)?;
     // What the realizations found made already, in the caller's environment too (`realizeConst`'s replay).
     let replays: Vec<Name> = { let e = rt.elab(); let at = replayed.min(e.replayed.len()); e.replayed.drain(at..).collect() };
-    super::env::replayed_constants(rt, &replays, csref.raw());
+    super::env::replayed_constants(rt, &replays, csref)?;
     Ok(r)
 }
 
@@ -93,9 +94,11 @@ lean_rt::prim! {
     fn execute_reserved_name_action[C: Core](rt: MetaHost<C>) for lean_rt::overrides::ExecuteReservedNameAction => (lname, cctx, csref, w) -> Obj<IoResult<Any>> {
         let name = native_name_ref(&mut rt.host, lname.borrow());
         let core_env = super::boundary::state_env(csref);
-        if let Some(made) = rt.elab().realization_of(name) && super::env::hidden(rt, core_env, name) {
-            super::layers::prepare_caller(rt, csref.raw())?;
-            super::env::replayed_constants(rt, &made, csref.raw());
+        let checked_env = super::env::Env::of(core_env.borrow())?;
+        if let Some(made) = rt.elab().realization_of(name) && super::env::hidden(rt, checked_env, name) {
+            drop(core_env);
+            super::layers::prepare_caller(rt, csref)?;
+            super::env::replayed_constants(rt, &made, csref)?;
             publish_congr_kinds(rt, csref, name)?;
             return Ok(Obj::<IoResult<_>>::ok(Obj::scalar(0)));
         }
@@ -104,9 +107,11 @@ lean_rt::prim! {
             e.m.find(name).is_none() && e.reserved_name(name).is_some()
         };
         let parent = rt.elab().m.st_ref().names.prefix(name);
-        if !native || super::env::hidden(rt, core_env, parent) {
+        if !native || super::env::hidden(rt, checked_env, parent) {
+            drop(core_env);
             return rt.fallback_fn((lname, cctx, csref, w));
         }
+        drop(core_env);
         match realize(rt, cctx, csref, |e| e.realize_reserved(name))? {
             Ok(()) => {
                 publish_congr_kinds(rt, csref, name)?;
@@ -123,20 +128,21 @@ lean_rt::prim! {
 fn publish_congr_kinds<C: Core>(rt: &mut Rt<MetaHost<C>>, csref: CoreRef<'_>, name: Name) -> R<()> {
     // `congrKindsExt` holds exactly the congruence theorems' kinds: a name it has no entry for needs none published.
     let Some(kinds) = rt.elab().m.info().congr_kinds.get(&name).cloned() else { return Ok(()) };
-    super::env::publish_congr_kinds(rt, csref.raw(), name, &kinds)
+    super::env::publish_congr_kinds(rt, csref, name, &kinds)
 }
 
 /// Whether a native unfolding query of `name` runs natively in the calling environment, including the declarations
 /// that the pointwise and constant equations realize on this branch.
 fn unfolds_natively<C: Core>(rt: &mut Rt<MetaHost<C>>, name: Name, csref: CoreRef<'_>) -> bool {
-    let core_env = super::boundary::state_env(csref);
-    rt.elab().m.find(name).is_some() && !super::env::hidden(rt, core_env, name)
+    rt.elab().m.find(name).is_some() && !csref.with_value(rt, |st| super::env::hidden(rt, super::env::Env::lean(st.env()), name))
 }
 
 /// Whether the engine answers an equation query of `name` in the caller's environment.
 fn eqns_natively<C: Core>(rt: &mut Rt<MetaHost<C>>, name: Name, csref: CoreRef<'_>) -> bool {
-    let env = super::boundary::state_env(csref);
-    super::file_build() && super::env::engine_environment(env) && !super::env::hidden(rt, env, name)
+    super::file_build() && csref.with_value(rt, |st| {
+        let env = super::env::Env::lean(st.env());
+        env.engine() && !super::env::hidden(rt, env, name)
+    })
 }
 
 lean_rt::prim! {
@@ -192,8 +198,7 @@ lean_rt::prim! {
 /// (`eqnsExt`'s `mapInv`, the engine's registry), in an environment the engine's `getEqnsFor?` serves; `None` there
 /// for Lean's own reading.
 fn eqn_thm_owner<C: Core>(rt: &mut Rt<MetaHost<C>>, thm: Ref<'_, LName>, csref: CoreRef<'_>) -> Option<Option<Name>> {
-    let env = super::boundary::state_env(csref);
-    if !super::file_build() || !super::env::engine_environment(env) {
+    if !super::file_build() || !csref.with_value(rt, |st| super::env::Env::lean(st.env()).engine()) {
         return None;
     }
     let thm = native_name_ref(&mut rt.host, thm);
@@ -253,7 +258,7 @@ lean_rt::prim! {
     fn is_reserved_name[C: Core](rt: MetaHost<C>) for lean_rt::overrides::IsReservedName => (env, lname) -> bool {
         let name = native_name_ref(&mut rt.host, lname.borrow());
         let parent = rt.elab().m.st_ref().names.prefix(name);
-        if rt.elab().reserved_name(name).is_some() && !super::env::hidden(rt, env.borrow().raw(), parent) {
+        if rt.elab().reserved_name(name).is_some() && !super::env::hidden(rt, super::env::Env::of(env.borrow())?, parent) {
             return Ok(true);
         }
         rt.fallback_fn((env, lname))

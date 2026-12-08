@@ -1,6 +1,7 @@
 //! Name-keyed staged maps: imported hash buckets and a persistent map of local entries.
+#![forbid(unsafe_code)]
 use super::*;
-use lean_rt::name::{name_eq, name_hash};
+use lean_rt::name::{eq as name_eq, hash as name_hash};
 
 const CONTAINS: &str = "Lean.SMap.contains._at_.Lean.isClass.spec_0";
 const FIND: [&str; 2] = [
@@ -8,150 +9,176 @@ const FIND: [&str; 2] = [
     "Lean.SMap.find?._at_.Lean.Compiler.LCNF.Simp.ConstantFold.applyFolders.spec_0",
 ];
 
-unsafe fn imported(map: O, key: O, hash: u64) -> Option<O> {
-    unsafe {
-        let buckets = ctor_get(map, 1);
-        let fold = hash ^ (hash >> 32);
-        let index = ((fold ^ (fold >> 16)) as usize) & (array_size(buckets) - 1);
-        let mut list = array_get(buckets, index);
-        while !is_scalar(list) {
-            if name_eq(Ref::from_raw(ctor_get(list, 0)), Ref::from_raw(key)) { return Some(ctor_get(list, 1)); }
-            list = ctor_get(list, 2);
-        }
-        None
+#[inline]
+fn imported<'a>(map: Ref<'a, lean::HashMapRaw<lean::Name, Any>>, key: Ref<'_, lean::Name>, hash: u64) -> Option<Ref<'a>> {
+    let buckets = map.buckets();
+    let fold = hash ^ (hash >> 32);
+    let index = ((fold ^ (fold >> 16)) as usize) & (buckets.len() - 1);
+    let Some(mut list) = buckets.get(index) else { return None };
+    while let lean::AssocListView::Cons(c) = list.view() {
+        if name_eq(c.key(), key) { return Some(c.value()); }
+        list = c.tail();
     }
+    None
 }
 
-unsafe fn local(map: O, key: O, hash: u64) -> Option<O> {
-    unsafe {
-        let key = Ref::from_raw(key);
-        super::super::phm::phm_find::<Any, Any, _>(unsafe { Ref::from_raw(map).cast() }, hash, |other| Ok::<_, std::convert::Infallible>(name_eq(key, other)))
-            .unwrap().map(|(_, value)| value.raw())
-    }
+#[inline]
+fn local<'a>(map: Ref<'a, lean::PersistentHashMap<lean::Name, Any>>, key: Ref<'_, lean::Name>, hash: u64) -> Option<Ref<'a>> {
+    super::super::phm::phm_find(map, hash, |other| Ok::<_, std::convert::Infallible>(name_eq(key, other)))
+        .unwrap().map(|(_, value)| value)
 }
 
-unsafe fn lookup(map: O, key: O) -> Option<O> {
-    unsafe {
-        let hash = name_hash(Ref::from_raw(key));
-        if *ctor_scalar(map, 2, 0) != 0 {
-            imported(ctor_get(map, 0), key, hash)
-        } else {
-            local(ctor_get(map, 1), key, hash).or_else(|| imported(ctor_get(map, 0), key, hash))
-        }
+#[inline]
+fn lookup<'a>(map: Ref<'a, lean::SMap<lean::Name, Any>>, key: Ref<'_, lean::Name>) -> Option<Ref<'a>> {
+    let hash = name_hash(key);
+    if map.field0() {
+        imported(map.field1(), key, hash)
+    } else {
+        local(map.field2(), key, hash).or_else(|| imported(map.field1(), key, hash))
     }
 }
 
 /// Lean's class queries read the state of this environment, including local extension versions: `f` of the entry for
 /// `name` in map `map` (0: classes, 1: out-level parameters) of the class extension's state in `env` (both borrowed).
-fn class_entry<C: Core>(rt: &mut Rt<H<C>>, env: O, name: O, map: usize, f: impl FnOnce(Option<O>) -> u64) -> R<u64> {
-    if !engine_environment(env) {
-        return rt.fallback(&[env as u64, name as u64]);
+fn class_entry<C: Core, T>(
+    rt: &mut Rt<H<C>>,
+    env: Ref<'_>,
+    name: Ref<'_>,
+    map: usize,
+    f: impl FnOnce(Option<Ref<'_>>) -> T,
+) -> R<Option<T>> {
+    let checked = super::Env::resolve(rt, env)?;
+    if !checked.engine() {
+        return Ok(None);
     }
-    let p = if let Some(p) = rt.host.exts.class_extension { p } else {
-        let f = rt.find_str("Lean.classExtension").expect("class extension");
-        let p = rt.call(f, &[])? as O;
-        rt.host.exts.class_extension = Some(p);
-        p
+    let p = match rt.host.exts.class_extension {
+        Some(p) => p,
+        None => {
+            let f = rt.find_str("Lean.classExtension").expect("class extension");
+            let p = rt.call_values(f, Vec::new())?.persist();
+            rt.host.exts.class_extension = Some(p);
+            p
+        }
     };
-    let mode = unsafe { ctor_get(ctor_get(p, 0), 2) };
-    let s = State(super::simple_state_in(rt, &[bx(0) as u64, p as u64, env as u64, mode as u64, bx(0) as u64])? as O);
-    let value = unsafe { lookup(ctor_get(s.0, map), name) };
-    Ok(f(value))
+    let mode = p.field(0).field(2);
+    let key = name.downcast::<lean::Name>().map_err(Trap)?;
+    super::with_simple_state(rt, p, checked, mode, |s| {
+        let smap = s.field(map).downcast::<lean::SMap<lean::Name, Any>>().map_err(Trap)?;
+        Ok(Some(f(lookup(smap, key))))
+    })
 }
 
 /// An entry's positions, an `Option`.
-fn positions(value: Option<O>) -> u64 {
-    value.map_or(bx(0), |value| { inc(value); some(value) }) as u64
+fn positions(value: Option<Ref<'_>>) -> Obj {
+    value.map_or_else(|| Obj::scalar(0), |value| some_obj(value.to_owned()))
 }
 
 /// Whether an entry has out-parameters.
-fn has_out(value: Option<O>) -> bool {
-    value.is_some_and(|value| unsafe { array_size(value) != 0 })
+fn has_out(value: Option<Ref<'_>>) -> bool {
+    value.is_some_and(|value| value.array_size() != 0)
 }
 
 lean_rt::prim! {
     /// `isClass (env) (n : @&)`.
     fn is_class[C: Core](rt: H<C>, env: Obj, name: Ref) -> bool {
-        Ok(class_entry(rt, env.borrow().raw(), name.raw(), 0, |v| v.is_some() as u64)? != 0)
+        match class_entry(rt, env.borrow(), name, 0, |v| v.is_some())? {
+            Some(v) => Ok(v),
+            None => rt.fallback_fn((env, name)),
+        }
     }
 }
 lean_rt::prim! {
     fn is_class_boxed[C: Core](rt: H<C>, env: Obj, name: Obj) -> Obj {
-        owned(class_entry(rt, env.borrow().raw(), name.borrow().raw(), 0, |v| bx(v.is_some() as usize) as u64))
+        match class_entry(rt, env.borrow(), name.borrow(), 0, |v| Obj::scalar(v.is_some() as usize))? {
+            Some(v) => Ok(v),
+            None => rt.fallback_fn((env, name)),
+        }
     }
 }
 lean_rt::prim! {
     /// `getOutParamPositions? (env) (n : @&)`.
     fn out_params[C: Core](rt: H<C>, env: Obj, name: Ref) -> Obj {
-        owned(class_entry(rt, env.borrow().raw(), name.raw(), 0, positions))
+        match class_entry(rt, env.borrow(), name, 0, positions)? {
+            Some(v) => Ok(v),
+            None => rt.fallback_fn((env, name)),
+        }
     }
 }
 lean_rt::prim! {
     /// `getOutLevelParamPositions? (env) (n : @&)`.
     fn out_level_params[C: Core](rt: H<C>, env: Obj, name: Ref) -> Obj {
-        owned(class_entry(rt, env.borrow().raw(), name.raw(), 1, positions))
+        match class_entry(rt, env.borrow(), name, 1, positions)? {
+            Some(v) => Ok(v),
+            None => rt.fallback_fn((env, name)),
+        }
     }
 }
 lean_rt::prim! {
     /// `hasOutParams (env) (n : @&)`.
     fn has_out_params[C: Core](rt: H<C>, env: Obj, name: Ref) -> bool {
-        Ok(class_entry(rt, env.borrow().raw(), name.raw(), 0, |v| has_out(v) as u64)? != 0)
+        match class_entry(rt, env.borrow(), name, 0, has_out)? {
+            Some(v) => Ok(v),
+            None => rt.fallback_fn((env, name)),
+        }
     }
 }
 lean_rt::prim! {
     fn has_out_params_boxed[C: Core](rt: H<C>, env: Obj, name: Obj) -> Obj {
-        owned(class_entry(rt, env.borrow().raw(), name.borrow().raw(), 0, |v| bx(has_out(v) as usize) as u64))
+        match class_entry(rt, env.borrow(), name.borrow(), 0, |v| Obj::scalar(has_out(v) as usize))? {
+            Some(v) => Ok(v),
+            None => rt.fallback_fn((env, name)),
+        }
     }
 }
 
-fn find<C: Core>(_: &mut Rt<H<C>>, a: &[u64]) -> R<u64> {
-    unsafe {
-        let (map, key) = (a[a.len() - 2] as O, a[a.len() - 1] as O);
-        let value = lookup(map, key);
-        Ok(value.map_or(bx(0), |value| { inc(value); some(value) }) as u64)
-    }
+fn find<C: Core>(rt: &mut Rt<H<C>>, a: &[u64]) -> R<u64> {
+    let n = a.len();
+    let Some([map, key]) = rt.object_args(a, [n - 2, n - 1]) else {
+        return rt.fallback(a);
+    };
+    let map = map.downcast::<lean::SMap<lean::Name, Any>>().map_err(Trap)?;
+    let key = key.downcast::<lean::Name>().map_err(Trap)?;
+    Ok(positions(lookup(map, key)).into_raw() as u64)
 }
 
-fn contains<C: Core, const BOXED: bool>(_: &mut Rt<H<C>>, a: &[u64]) -> R<u64> {
-    unsafe {
-        let (map, key) = (a[a.len() - 2] as O, a[a.len() - 1] as O);
-        let hash = name_hash(Ref::from_raw(key));
-        let found = imported(ctor_get(map, 0), key, hash).is_some()
-            || (*ctor_scalar(map, 2, 0) == 0 && local(ctor_get(map, 1), key, hash).is_some());
-        Ok(if BOXED { bx(found as usize) as u64 } else { found as u64 })
-    }
+fn contains<C: Core, const BOXED: bool>(rt: &mut Rt<H<C>>, a: &[u64]) -> R<u64> {
+    let n = a.len();
+    let Some([map, key]) = rt.object_args(a, [n - 2, n - 1]) else {
+        return rt.fallback(a);
+    };
+    let map = map.downcast::<lean::SMap<lean::Name, Any>>().map_err(Trap)?;
+    let key = key.downcast::<lean::Name>().map_err(Trap)?;
+    let hash = name_hash(key);
+    let found = imported(map.field1(), key, hash).is_some()
+        || (!map.field0() && local(map.field2(), key, hash).is_some());
+    Ok(if BOXED { Obj::scalar(found as usize).into_raw() as u64 } else { found as u64 })
 }
 
 lean_rt::prim! {
     /// `getAliases (env) (a : @&) (skipProtected)`.
     fn get_aliases[C: Core](rt: H<C>, _env: Obj, name: Ref, skip_protected: u8) -> Obj {
-        Ok(aliases(rt, name.raw(), skip_protected & 1 != 0))
+        Ok(aliases(rt, name, skip_protected & 1 != 0))
     }
 }
 lean_rt::prim! {
     fn get_aliases_boxed[C: Core](rt: H<C>, _env: Obj, name: Obj, skip_protected: Obj) -> Obj {
-        Ok(aliases(rt, name.borrow().raw(), skip_protected.borrow().unbox() != 0))
+        Ok(aliases(rt, name.borrow(), skip_protected.borrow().unbox() != 0))
     }
 }
 
 /// The aliases of `name` (borrowed), a `List Name`.
-fn aliases<C: Core>(rt: &mut Rt<H<C>>, name: O, skip_protected: bool) -> Obj {
-    let key = super::native_name(&mut rt.host, name);
+fn aliases<C: Core>(rt: &mut Rt<H<C>>, name: Ref<'_>, skip_protected: bool) -> Obj {
+    let key = super::super::syntax::native_name_ref(&mut rt.host, name);
     let targets: Vec<crate::name::Name> = {
         let info = rt.elab().m.info();
         info.alias_targets(key).into_iter().filter(|t| !skip_protected || !info.protected.contains(t)).collect()
     };
-    let mut list = bx(0);
+    let mut list = Obj::scalar(0);
     for t in targets.into_iter().rev() {
-        let head = super::super::syntax::lean_name(&mut rt.host, t);
-        let cell = unsafe { alloc_ctor(1, 2, 0) };
-        unsafe {
-            ctor_set(cell, 0, head);
-            ctor_set(cell, 1, list);
-        }
-        list = cell;
+        let head = super::super::syntax::lean_name_owned(&mut rt.host, t).erase();
+        list = Obj::ctor(1, [head, list], 0);
     }
-    unsafe { Obj::from_raw(list) }
+    list
 }
 
 pub(super) fn register<C: Core>(rt: &mut Rt<H<C>>) {
@@ -176,12 +203,13 @@ pub(super) fn register<C: Core>(rt: &mut Rt<H<C>>) {
 mod tests {
     use super::*;
     use super::super::super::phm::{Keys, phm_insert};
+    use lean_rt::typed::Value;
 
     struct Names;
-    impl Keys<Any> for Names {
+    impl Keys<lean::Name> for Names {
         type Error = std::convert::Infallible;
-        fn hash(&mut self, key: Ref) -> Result<u64, Self::Error> { Ok(name_hash(key)) }
-        fn equal(&mut self, a: Ref, b: Ref) -> Result<bool, Self::Error> { Ok(name_eq(a, b)) }
+        fn hash(&mut self, key: Ref<'_, lean::Name>) -> Result<u64, Self::Error> { Ok(name_hash(key)) }
+        fn equal(&mut self, a: Ref<'_, lean::Name>, b: Ref<'_, lean::Name>) -> Result<bool, Self::Error> { Ok(name_eq(a, b)) }
     }
 
     #[test]
@@ -194,73 +222,73 @@ mod tests {
             let mut elab = crate::elab::Elab::new(Native::new(crate::env::Store::empty(), crate::env::Env::new(Vec::new()), crate::info::Info::default()));
             layer.rt.host.set_test_elab(&mut elab);
             let rt = &mut layer.rt;
-            let initial_root = super::super::environment(rt, Name::ANON).unwrap();
-            let initial = initial_root.0;
+            let initial = super::super::environment(rt, Name::ANON).unwrap().into_obj();
             let extension = rt.find_str("Lean.classExtension").unwrap();
-            let p = rt.call(extension, &[]).unwrap() as O;
-            let ext = unsafe { ctor_get(p, 0) };
+            let p = rt.call_values(extension, Vec::new()).unwrap();
+            let ext = p.borrow().field(0);
             let base = super::super::state(rt, ext, 0).unwrap();
-            let payload = unsafe { ctor_get(base.0, 1) };
+            let payload = base.ref_handle().field(1);
             let add = super::super::super::fun(rt, "Lean.ClassState.addEntry");
-            let name = lean_rt::images::mk_name("ClassTest.C");
+            let name = Obj::<lean::Name>::of_str("ClassTest.C").erase();
             let mut branches = Vec::new();
-            for out_params in [vec![], vec![bx(0), bx(2)]] {
-                inc(name);
-                let entry = mk(0, &[name, lean_rt::prims::array::mk_array(&out_params), lean_rt::prims::array::mk_array(&[bx(1)])], 0);
-                let value = rt.call_borrowing(add, &[unsafe { ctor_get(payload, 1) } as u64, entry as u64]).unwrap() as O;
-                dec(entry);
-                let (imported, entries) = unsafe { (ctor_get(base.0, 0), ctor_get(payload, 0)) };
-                inc(imported); inc(entries);
-                let updated = State(mk(0, &[imported, mk(0, &[entries, value], 0)], 0));
+            for out_params in [vec![], vec![0usize, 2]] {
+                let entry = Obj::ctor(0, [
+                    name.clone(),
+                    Obj::array(out_params.into_iter().map(Obj::scalar)),
+                    Obj::array([Obj::scalar(1)].into_iter()),
+                ], 0);
+                let value = rt.call_values(add, vec![Value::Obj(payload.field(1).to_owned()), Value::Obj(entry)]).unwrap();
+                let updated = State::from(Obj::ctor(0, [
+                    base.ref_handle().field(0).to_owned(),
+                    Obj::ctor(0, [payload.field(0).to_owned(), value], 0),
+                ], 0));
                 let mut states = ExtensionStates::default();
                 states.insert(super::super::ext_idx(ext), updated);
                 let version = rt.host.exts.push_version(states, 0);
-                unsafe {
-                    let kernel = copy_ctor(ctor_get(ctor_get(initial, 0), 0));
-                    dec(ctor_get(kernel, 3)); ctor_set(kernel, 3, version);
-                    inc(kernel); inc(kernel);
-                    let env = copy_ctor(initial);
-                    dec(ctor_get(env, 0)); ctor_set(env, 0, mk(0, &[kernel, kernel], 0));
-                    dec(ctor_get(env, 2)); ctor_set(env, 2, completed_task(kernel, rt.tasks.owner_id()));
-                    branches.push(env);
-                }
+                let mut kernel = initial.borrow().field(0).field(0).copy_ctor();
+                kernel.set(3, version);
+                let checked = Obj::completed_task(kernel.clone(), rt.tasks.owner_id());
+                let mut env = initial.borrow().copy_ctor();
+                env.set(0, Obj::ctor(0, [kernel.clone(), kernel], 0));
+                env.set(2, checked);
+                branches.push(env);
             }
-            let queries: [(&str, lean_rt::typed::Typed<H<Native>>); 6] = [
-                ("Lean.isClass", is_class::<Native>()),
-                ("Lean.isClass._boxed", is_class_boxed::<Native>()),
-                ("Lean.getOutParamPositions?", out_params::<Native>()),
-                ("Lean.getOutLevelParamPositions?", out_level_params::<Native>()),
-                ("Lean.hasOutParams", has_out_params::<Native>()),
-                ("Lean.hasOutParams._boxed", has_out_params_boxed::<Native>()),
-            ];
-            let names = [name, lean_rt::images::mk_name("Inhabited"), lean_rt::images::mk_name("ClassTest.absent")];
-            for (query, native) in queries {
+            let names = [name, Obj::<lean::Name>::of_str("Inhabited").erase(), Obj::<lean::Name>::of_str("ClassTest.absent").erase()];
+            for (query, returns_obj) in [
+                ("Lean.isClass", false),
+                ("Lean.isClass._boxed", true),
+                ("Lean.getOutParamPositions?", true),
+                ("Lean.getOutLevelParamPositions?", true),
+                ("Lean.hasOutParams", false),
+                ("Lean.hasOutParams._boxed", true),
+            ] {
                 let f = super::super::super::fun(rt, query);
-                rt.fns[f as usize].kind = lean_rt::interp::Kind::Ir;
-                rt.fns[f as usize].host = false;
-                for source in [initial, branches[0], branches[1], branches[0], initial] {
-                    for n in names {
-                        let args = [source as u64, n as u64];
-                        rt.fns[f as usize].kind = lean_rt::interp::Kind::Ir;
-                        rt.fns[f as usize].host = false;
-                        let expected = rt.call_borrowing(f, &args).unwrap();
-                        rt.fns[f as usize].kind = lean_rt::interp::Kind::Prim(native.imp, Own::Typed(native.sig));
-                        rt.fns[f as usize].host = true;
-                        let actual = rt.call_borrowing(f, &args).unwrap();
-                        if query.ends_with('?') {
-                            assert_eq!(is_scalar(actual as O), is_scalar(expected as O), "{query}");
-                            if is_scalar(expected as O) { assert_eq!(actual, expected); } else { unsafe {
-                                let (a, e) = (ctor_get(actual as O, 0), ctor_get(expected as O, 0));
-                                assert_eq!(array_size(a), array_size(e));
-                                for i in 0..array_size(a) { assert_eq!(array_get(a, i), array_get(e, i)); }
-                            }}
-                            dec(actual as O); dec(expected as O);
-                        } else { assert_eq!(actual, expected, "{query}"); }
+                for source in [&initial, &branches[0], &branches[1], &branches[0], &initial] {
+                    for n in &names {
+                        let args = || vec![Value::Obj(source.clone()), Value::Obj(n.clone())];
+                        if returns_obj {
+                            let expected = rt.call_ir_values(f, args()).unwrap();
+                            let actual = rt.call_values(f, args()).unwrap();
+                            if query.ends_with('?') {
+                                assert_eq!(actual.borrow().is_scalar(), expected.borrow().is_scalar(), "{query}");
+                                if expected.borrow().is_scalar() {
+                                    assert!(actual.borrow().same(expected.borrow()));
+                                } else {
+                                    let (a, e) = (actual.borrow().field(0), expected.borrow().field(0));
+                                    assert_eq!(a.array_size(), e.array_size());
+                                    for i in 0..a.array_size() { assert!(a.array_get(i).same(e.array_get(i))); }
+                                }
+                            } else {
+                                assert!(actual.borrow().same(expected.borrow()), "{query}");
+                            }
+                        } else {
+                            let expected = rt.call_ir_values_scalar(f, args()).unwrap();
+                            let actual = rt.call_values_scalar(f, args()).unwrap();
+                            assert_eq!(actual, expected, "{query}");
+                        }
                     }
                 }
             }
-            for branch in branches { dec(branch); }
-            for name in names { dec(name); }
             rt.host.set_test_elab(std::ptr::null_mut());
         }).unwrap().join().unwrap();
     }
@@ -273,54 +301,54 @@ mod tests {
             super::super::super::set_imports(&["Lean".into()]);
             let mut layer = super::super::super::Meta::<Native>::load().expect("meta image");
             let rt = &mut layer.rt;
-            let names: Vec<_> = (0..128).map(|i| lean_rt::images::mk_name(&format!("keys.κ{i}"))).collect();
-            unsafe {
-                let mut buckets = vec![bx(0); 16];
-                for (i, &key) in names.iter().enumerate().take(96) {
-                    let hash = name_hash(Ref::from_raw(key));
-                    let fold = hash ^ (hash >> 32);
-                    let index = ((fold ^ (fold >> 16)) as usize) & 15;
-                    inc(key);
-                    buckets[index] = mk(1, &[key, bx(i), buckets[index]], 0);
-                }
-                let imported = mk(0, &[bx(96), lean_rt::prims::array::mk_array(&buckets)], 0);
-                let mut local = mk(0, &[lean_rt::prims::array::mk_array(&[bx(2); 32])], 0);
-                for (i, &key) in names.iter().enumerate().take(112).skip(64) {
-                    inc(key);
-                    local = phm_insert::<Any, Any, _>(&mut Names, Obj::from_raw(local).cast(), name_hash(Ref::from_raw(key)), 1, Obj::from_raw(key), Obj::scalar(i + 200)).map(Obj::into_raw).unwrap();
-                }
-                for stage in [false, true] {
-                    inc(imported); inc(local);
-                    let map = mk(0, &[imported, local], 1);
-                    *ctor_scalar(map, 2, 0) = stage as u8;
-                    for suffix in ["", "._redArg", "._boxed", "._redArg._boxed"] {
-                        for (name, contains_) in FIND.into_iter().map(|n| (n, false)).chain([(CONTAINS, true)]) {
-                            let f = super::super::super::fun(rt, &format!("{name}{suffix}"));
-                            rt.fns[f as usize].kind = lean_rt::interp::Kind::Ir;
-                            rt.fns[f as usize].host = false;
-                            for &key in &names {
-                                let mut args = vec![map as u64, key as u64];
-                                if !suffix.starts_with("._redArg") { args.insert(0, bx(0) as u64); }
-                                // Calling the IR directly consumes the boxed wrappers' arguments.
-                                for (p, &arg) in rt.fns[f as usize].head.as_ref().unwrap().params.iter().zip(&args) {
-                                    if p.ty.is_obj() && !p.borrow { inc(arg as O); }
+            let names: Vec<Obj<lean::Name>> = (0..128).map(|i| Obj::<lean::Name>::of_str(&format!("keys.κ{i}"))).collect();
+            let mut buckets: Vec<Obj<lean::AssocList<lean::Name, Any>>> = (0..16).map(|_| Obj::<lean::AssocList<_, _>>::nil()).collect();
+            for (i, key) in names.iter().enumerate().take(96) {
+                let hash = name_hash(key.borrow());
+                let fold = hash ^ (hash >> 32);
+                let index = ((fold ^ (fold >> 16)) as usize) & 15;
+                let tail = std::mem::replace(&mut buckets[index], Obj::<lean::AssocList<_, _>>::nil());
+                buckets[index] = Obj::<lean::AssocList<_, _>>::cons(key.clone(), Obj::scalar(i), tail);
+            }
+            let imported = Obj::<lean::HashMapRaw<lean::Name, Any>>::new(
+                Obj::small(96),
+                Obj::<lean_rt::view::Array<_>>::array_of(buckets.into_iter()),
+            );
+            let mut local = Obj::ctor(0, [Obj::array((0..32).map(|_| Obj::scalar(2)))], 0)
+                .downcast::<lean::PersistentHashMap<lean::Name, Any>>().unwrap();
+            for (i, key) in names.iter().enumerate().take(112).skip(64) {
+                local = phm_insert(&mut Names, local, name_hash(key.borrow()), 1, key.clone(), Obj::scalar(i + 200)).unwrap();
+            }
+            for stage in [false, true] {
+                let map = Obj::<lean::SMap<lean::Name, Any>>::new(stage, imported.clone(), local.clone()).erase();
+                for suffix in ["", "._redArg", "._boxed", "._redArg._boxed"] {
+                    for (name, contains_) in FIND.into_iter().map(|n| (n, false)).chain([(CONTAINS, true)]) {
+                        let f = super::super::super::fun(rt, &format!("{name}{suffix}"));
+                        let returns_obj = !contains_ || suffix.ends_with("._boxed");
+                        for key in &names {
+                            let args = || {
+                                let mut a = vec![Value::Obj(map.clone()), Value::Obj(key.clone().erase())];
+                                if !suffix.starts_with("._redArg") { a.insert(0, Value::Obj(Obj::scalar(0))); }
+                                a
+                            };
+                            if returns_obj {
+                                let expected = rt.call_ir_values(f, args()).unwrap();
+                                let actual = rt.call_values(f, args()).unwrap();
+                                if contains_ || expected.borrow().is_scalar() {
+                                    assert!(actual.borrow().same(expected.borrow()));
+                                } else {
+                                    assert!(!actual.borrow().is_scalar());
+                                    assert!(actual.borrow().field(0).same(expected.borrow().field(0)));
                                 }
-                                let expected = rt.call_ir(f, &args).unwrap() as O;
-                                let actual = if contains_ {
-                                    if suffix.ends_with("._boxed") { contains::<Native, true>(rt, &args) }
-                                    else { contains::<Native, false>(rt, &args) }
-                                } else { find(rt, &args) }.unwrap() as O;
-                                if contains_ || is_scalar(expected) { assert_eq!(actual, expected); }
-                                else { assert!(!is_scalar(actual)); assert_eq!(ctor_get(actual, 0), ctor_get(expected, 0)); }
-                                if !contains_ || suffix.ends_with("._boxed") { dec(expected); dec(actual); }
+                            } else {
+                                let expected = rt.call_ir_values_scalar(f, args()).unwrap();
+                                let actual = rt.call_values_scalar(f, args()).unwrap();
+                                assert_eq!(actual, expected);
                             }
                         }
                     }
-                    dec(map);
                 }
-                dec(imported); dec(local);
             }
-            for key in names { dec(key); }
         }).unwrap().join().unwrap();
     }
 }

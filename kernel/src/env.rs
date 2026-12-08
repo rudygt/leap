@@ -331,16 +331,19 @@ impl Environment {
         e
     }
     /// Pre-size name and declaration tables for a fresh export of `nodes` expressions.
-    pub(crate) fn reserve_for_export(&mut self, nodes: usize) {
+    pub(crate) fn reserve_for_export(&mut self, nodes: usize, track_all_displays: bool) {
         if self.names.len() > 1 || self.decls.len() > 0 {
             return;
         }
-        let names_est = (nodes / 64).max(64);
+        // Mathlib has ~1 name per 25 expressions and ~1 declaration per 148 expressions.
+        let names_est = (nodes / 24).max(64);
         let decls_est = (nodes / 128).max(64);
         self.names.reserve(names_est);
         self.name_keys.reserve(names_est);
         self.name_intern.reserve(names_est);
-        self.name_map_mut().reserve(names_est);
+        if track_all_displays {
+            self.name_map_mut().reserve(names_est);
+        }
         self.decls_mut().reserve(decls_est);
     }
 
@@ -454,61 +457,91 @@ impl Environment {
         n
     }
     pub(crate) fn str_name(&mut self, pre: Name, part: &str) -> Name {
-        self.intern_name(NameKey::Str(pre, part.into()))
+        let mut buf = String::new();
+        self.str_name_in(pre, part, &mut buf, true)
+    }
+    pub(crate) fn str_name_in(&mut self, pre: Name, part: &str, buf: &mut String, track_all_displays: bool) -> Name {
+        self.intern_name_in(NameKey::Str(pre, part.into()), buf, track_all_displays)
     }
     pub(crate) fn num_name(&mut self, pre: Name, num: BigUint) -> Name {
-        self.intern_name(NameKey::Num(pre, num))
+        let mut buf = String::new();
+        self.num_name_in(pre, num, &mut buf, true)
+    }
+    pub(crate) fn num_name_in(&mut self, pre: Name, num: BigUint, buf: &mut String, track_all_displays: bool) -> Name {
+        self.intern_name_in(NameKey::Num(pre, num), buf, track_all_displays)
     }
     /// The structural form of `n`: its prefix and last component.
     pub(crate) fn name_key(&self, n: Name) -> &NameKey {
         &self.name_keys[n as usize]
     }
-    fn intern_name(&mut self, key: NameKey) -> Name {
+    fn intern_name_in(&mut self, key: NameKey, buf: &mut String, track_all_displays: bool) -> Name {
         let n = Name::try_from(self.names.len()).expect("name arena exhausted its index type");
         let entry = match self.name_intern.entry(key) {
             crate::storage::Entry::Occupied(found) => return found,
             crate::storage::Entry::Vacant(entry) => entry,
         };
         let (key, entry) = entry.with_key();
-        let (pre, part) = match &key {
+        let display: Arc<str> = match &key {
             NameKey::Root => return 0,
-            NameKey::Str(pre, part) => (
-                *pre,
+            NameKey::Str(0, part) => {
                 if needs_escape(part) {
-                    let mut text = String::new();
-                    text.push_str("«");
-                    text.push_str(part);
-                    text.push_str("»");
-                    Arc::<str>::from(text)
+                    buf.clear();
+                    buf.push('«');
+                    buf.push_str(part);
+                    buf.push('»');
+                    Arc::from(buf.as_str())
                 } else {
-                    part.clone()
-                },
-            ),
-            NameKey::Num(pre, i) => {
-                let mut text = String::from("#");
-                push_big_decimal(&mut text, i);
-                (*pre, Arc::<str>::from(text))
+                    Arc::clone(part)
+                }
             }
-        };
-        let display: Arc<str> = if pre == 0 {
-            part
-        } else {
-            let prefix = &self.names[pre as usize];
-            let mut text = String::with_capacity(prefix.len() + 1 + part.len());
-            text.push_str(prefix);
-            text.push('.');
-            text.push_str(&part);
-            text.into()
+            NameKey::Str(pre, part) => {
+                let prefix = &self.names[*pre as usize];
+                buf.clear();
+                buf.push_str(prefix);
+                buf.push('.');
+                if needs_escape(part) {
+                    buf.push('«');
+                    buf.push_str(part);
+                    buf.push('»');
+                } else {
+                    buf.push_str(part);
+                }
+                Arc::from(buf.as_str())
+            }
+            NameKey::Num(pre, i) => {
+                buf.clear();
+                if *pre != 0 {
+                    buf.push_str(&self.names[*pre as usize]);
+                    buf.push('.');
+                }
+                buf.push('#');
+                push_big_decimal(buf, i);
+                Arc::from(buf.as_str())
+            }
         };
         assert!(n as usize != usize::MAX, "name arena length overflow");
         entry.insert(n);
         self.name_keys.push(key);
-        self.names.push(display.clone());
         self.checking_cache = None;
         // A display string names the first structural name interned with it: `«»` quoting does not escape `«` and `»`
         // inside a part, so two names can share a display, and a later one never takes over a spelling.
-        if !self.name_map.contains_key(&display) {
-            self.name_map_mut().insert(display, n);
+        // In one-shot CLI mode (`!track_all_displays`), only strings the kernel resolves by spelling are tracked in
+        // `name_map`; `self.names` still holds every display string for diagnostics and metadata checks.
+        if track_all_displays || crate::synthetic::is_tracked_display(display.as_ref()) {
+            self.names.push(Arc::clone(&display));
+            if !self.names_ledger.held() {
+                if let Some(map) = Arc::get_mut(&mut self.name_map) {
+                    if map.insert_if_absent(display, n) {
+                        self.names_ledger.label = fresh_label(&mut self.last_label);
+                    }
+                } else if !self.name_map.contains_key(&display) {
+                    self.name_map_mut().insert(display, n);
+                }
+            } else if !self.name_map.contains_key(&display) {
+                self.name_map_mut().insert(display, n);
+            }
+        } else {
+            self.names.push(display);
         }
         n
     }
@@ -654,6 +687,20 @@ impl Environment {
     pub(crate) fn insert_arc(&mut self, d: Arc<Decl>) -> crate::check::Result<()> {
         if d.name == 0 {
             return Err("a declaration cannot have the anonymous name".into());
+        }
+        if !self.decls_ledger.held() && self.written.is_none() {
+            let name = d.name;
+            if let Some(decls) = Arc::get_mut(&mut self.decls) {
+                if !decls.insert_if_absent(name, d) {
+                    return Err(crate::error::Error::structured(
+                        crate::error::KernelException::AlreadyDeclared { name },
+                        format!("duplicate declaration {}", self.names[name as usize]),
+                    ));
+                }
+                self.checking_cache = None;
+                self.decls_ledger.label = fresh_label(&mut self.last_label);
+                return Ok(());
+            }
         }
         if self.decls.contains_key(&d.name) {
             return Err(crate::error::Error::structured(crate::error::KernelException::AlreadyDeclared { name: d.name }, format!("duplicate declaration {}", self.names[d.name as usize])));

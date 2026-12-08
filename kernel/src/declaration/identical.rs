@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     env::{Environment, Identity, NameKey},
     parse::ModuleIdentity,
-    term::{Level, Node, Terms, Univ},
+    term::{Level, Terms, Univ},
 };
 use num_bigint::BigUint;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -53,45 +53,60 @@ impl Equal {
             if a == b || !self.exprs.insert((a, b)) {
                 continue;
             }
-            let (Some(a), Some(b)) = (t.nodes.try_get(a as usize), t.nodes.try_get(b as usize))
-            else {
+            let (Some(va), Some(vb)) = (t.try_view_node(a), t.try_view_node(b)) else {
                 return false;
             };
-            match (a, b) {
-                (Node::Bound(a), Node::Bound(b)) | (Node::Free(a), Node::Free(b)) if a == b => {}
-                (Node::Sort(a), Node::Sort(b)) => {
-                    if !self.level(t, *a, *b) {
+            match (va, vb) {
+                (crate::term::NodeView::Bound(x), crate::term::NodeView::Bound(y))
+                | (crate::term::NodeView::Free(x), crate::term::NodeView::Free(y))
+                    if x == y => {}
+                (crate::term::NodeView::Sort(x), crate::term::NodeView::Sort(y)) => {
+                    if !self.level(t, x, y) {
                         return false;
                     }
                 }
-                (Node::Const(a, us), Node::Const(b, vs)) => {
-                    if a != b || us.len() != vs.len() {
+                (
+                    crate::term::NodeView::Const(na, empty_a),
+                    crate::term::NodeView::Const(nb, empty_b),
+                ) => {
+                    if na != nb || empty_a != empty_b {
                         return false;
                     }
-                    let mut i = 0;
-                    while i < us.len() {
-                        if !self.level(t, us[i], vs[i]) {
+                    if !empty_a {
+                        let us = t.const_universe_args(a);
+                        let vs = t.const_universe_args(b);
+                        if us.len() != vs.len() {
                             return false;
                         }
-                        i += 1;
+                        let mut i = 0;
+                        while i < us.len() {
+                            if !self.level(t, us[i], vs[i]) {
+                                return false;
+                            }
+                            i += 1;
+                        }
                     }
                 }
-                (Node::App(a, b), Node::App(c, d))
-                | (Node::Lam(a, b), Node::Lam(c, d))
-                | (Node::Pi(a, b), Node::Pi(c, d)) => {
-                    todo.push((*a, *c));
-                    todo.push((*b, *d));
+                (crate::term::NodeView::App(a, b), crate::term::NodeView::App(c, d))
+                | (crate::term::NodeView::Lam(a, b), crate::term::NodeView::Lam(c, d))
+                | (crate::term::NodeView::Pi(a, b), crate::term::NodeView::Pi(c, d)) => {
+                    todo.push((a, c));
+                    todo.push((b, d));
                 }
-                (Node::Let(a, b, c), Node::Let(d, e, f)) => {
-                    todo.push((*a, *d));
-                    todo.push((*b, *e));
-                    todo.push((*c, *f));
+                (crate::term::NodeView::Let(a, b, c), crate::term::NodeView::Let(d, e, f)) => {
+                    todo.push((a, d));
+                    todo.push((b, e));
+                    todo.push((c, f));
                 }
-                (Node::Proj(n, i, a), Node::Proj(m, j, b)) if n == m && i == j => {
-                    todo.push((*a, *b))
+                (crate::term::NodeView::Proj(n, i, a), crate::term::NodeView::Proj(m, j, b))
+                    if n == m && i == j =>
+                {
+                    todo.push((a, b))
                 }
-                (Node::Nat(a), Node::Nat(b)) if a == b => {}
-                (Node::Str(a), Node::Str(b)) if a == b => {}
+                (crate::term::NodeView::Nat, crate::term::NodeView::Nat)
+                    if t.nat_literal(a) == t.nat_literal(b) => {}
+                (crate::term::NodeView::Str, crate::term::NodeView::Str)
+                    if t.str_literal(a) == t.str_literal(b) => {}
                 _ => return false,
             }
         }
@@ -287,43 +302,52 @@ impl Fingerprints {
             if self.exprs.contains_key(&e) {
                 continue;
             }
-            let Some(node) = t.nodes.try_get(e as usize) else {
+            let Some(view) = t.try_view_node(e) else {
                 return Err("unknown expression handle".into());
             };
             if !ready {
                 todo.push((e, true));
-                match node {
-                    Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => {
-                        todo.push((*a, false));
-                        todo.push((*b, false));
+                match view {
+                    crate::term::NodeView::App(a, b)
+                    | crate::term::NodeView::Lam(a, b)
+                    | crate::term::NodeView::Pi(a, b) => {
+                        todo.push((a, false));
+                        todo.push((b, false));
                     }
-                    Node::Let(a, b, c) => {
-                        todo.push((*a, false));
-                        todo.push((*b, false));
-                        todo.push((*c, false));
+                    crate::term::NodeView::Let(a, b, c) => {
+                        todo.push((a, false));
+                        todo.push((b, false));
+                        todo.push((c, false));
                     }
-                    Node::Proj(_, _, a) => todo.push((*a, false)),
+                    crate::term::NodeView::Proj(_, _, a) => todo.push((a, false)),
                     _ => {}
                 }
                 continue;
             }
-            let h = match node {
-                Node::Bound(i) => absorb(absorb(SEED, 10), *i as u64),
-                Node::Free(i) => absorb(absorb(SEED, 11), *i as u64),
-                Node::Sort(l) => absorb_wide(absorb(SEED, 12), self.level(t, env, *l)),
-                Node::Const(n, us) => self.constant_expr(input, *n, us.as_slice())?,
-                Node::App(a, b) => absorb_wide(absorb_wide(absorb(SEED, 14), self.exprs[a]), self.exprs[b]),
-                Node::Lam(a, b) => absorb_wide(absorb_wide(absorb(SEED, 15), self.exprs[a]), self.exprs[b]),
-                Node::Pi(a, b) => absorb_wide(absorb_wide(absorb(SEED, 16), self.exprs[a]), self.exprs[b]),
-                Node::Let(a, b, c) => absorb_wide(
-                    absorb_wide(absorb_wide(absorb(SEED, 17), self.exprs[a]), self.exprs[b]),
-                    self.exprs[c],
-                ),
-                Node::Proj(n, i, a) => {
-                    absorb_wide(absorb(absorb_wide(absorb(SEED, 18), self.constant(input, *n)?), *i as u64), self.exprs[a])
+            let h = match view {
+                crate::term::NodeView::Bound(i) => absorb(absorb(SEED, 10), i as u64),
+                crate::term::NodeView::Free(i) => absorb(absorb(SEED, 11), i as u64),
+                crate::term::NodeView::Sort(l) => absorb_wide(absorb(SEED, 12), self.level(t, env, l)),
+                crate::term::NodeView::Const(n, empty) => {
+                    if empty {
+                        self.constant_expr(input, n, &[])?
+                    } else {
+                        let us = t.const_universe_args(e);
+                        self.constant_expr(input, n, &us)?
+                    }
                 }
-                Node::Nat(n) => absorb_nat(absorb(SEED, 19), n),
-                Node::Str(s) => absorb_bytes(absorb(SEED, 20), s.as_str().as_bytes()),
+                crate::term::NodeView::App(a, b) => absorb_wide(absorb_wide(absorb(SEED, 14), self.exprs[&a]), self.exprs[&b]),
+                crate::term::NodeView::Lam(a, b) => absorb_wide(absorb_wide(absorb(SEED, 15), self.exprs[&a]), self.exprs[&b]),
+                crate::term::NodeView::Pi(a, b) => absorb_wide(absorb_wide(absorb(SEED, 16), self.exprs[&a]), self.exprs[&b]),
+                crate::term::NodeView::Let(a, b, c) => absorb_wide(
+                    absorb_wide(absorb_wide(absorb(SEED, 17), self.exprs[&a]), self.exprs[&b]),
+                    self.exprs[&c],
+                ),
+                crate::term::NodeView::Proj(n, i, a) => {
+                    absorb_wide(absorb(absorb_wide(absorb(SEED, 18), self.constant(input, n)?), i as u64), self.exprs[&a])
+                }
+                crate::term::NodeView::Nat => absorb_nat(absorb(SEED, 19), t.nat_literal(e)),
+                crate::term::NodeView::Str => absorb_bytes(absorb(SEED, 20), t.str_literal(e).as_bytes()),
             };
             self.exprs.insert(e, h);
         }

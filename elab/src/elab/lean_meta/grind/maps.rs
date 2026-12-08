@@ -1,5 +1,5 @@
 //! Grind's persistent origin maps. Origin equality and hashing use its name, across all four constructors.
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 use super::*;
 use super::super::phm::{self, Keys};
 use lean_rt::view::{Array, Bool, List, Opt, Prod};
@@ -161,5 +161,4 @@ pub(super) fn register<C: Core>(rt: &mut Rt<H<C>>) {
 }
 
 #[cfg(test)]
-#[allow(unsafe_code)]
 mod tests;

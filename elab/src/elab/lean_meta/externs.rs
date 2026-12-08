@@ -1,6 +1,7 @@
 //! The externs the meta layer implements, in one table of [`lean_rt::externs::Extern`] rows: Lean's runtime and
 //! kernel functions on terms, metavariables and the environment that the engine provides. They are registered from
 //! here only, as the host's functions.
+#![forbid(unsafe_code)]
 use super::{MetaHost, boundary, env};
 use crate::core::Core;
 use lean_rt::externs::{Extern, Model, t, ts};
@@ -31,9 +32,9 @@ pub fn table<C: Core>() -> Vec<Extern<MetaHost<C>>> {
         ts("lean_expr_mk_data", Opaque, boundary::mk_data::<C>()),
         ts("lean_expr_quick_lt", Opaque, boundary::expr_quick_lt::<C>()),
         ts("lean_replace_expr", Opaque, boundary::replace::<C>()),
-        t("lean_kernel_check", "Lean.Kernel.check", Opaque, env::kernel_check::<C>()),
-        t("lean_kernel_whnf", "Lean.Kernel.whnf", Opaque, env::kernel_whnf::<C>()),
-        t("lean_kernel_is_def_eq", "Lean.Kernel.isDefEq", Opaque, env::kernel_is_def_eq::<C>()),
+        ts("lean_kernel_check", Opaque, env::kernel_check::<C>()),
+        ts("lean_kernel_whnf", Opaque, env::kernel_whnf::<C>()),
+        ts("lean_kernel_is_def_eq", Opaque, env::kernel_is_def_eq::<C>()),
         t("lean_elab_add_decl", "_private.Lean.Environment.0.Lean.Environment.addDeclCheck", Opaque, env::add_decl_check::<C>()),
         t("lean_elab_add_decl_without_checking", "_private.Lean.Environment.0.Lean.Environment.addDeclWithoutChecking", Opaque, env::add_decl_without_checking::<C>()),
         t("lean_add_decl", "Lean.Kernel.Environment.addDeclCore", Opaque, env::kernel_add_decl::<C>()),
@@ -49,9 +50,9 @@ pub fn table<C: Core>() -> Vec<Extern<MetaHost<C>>> {
         ts("lean_instantiate_expr_mvars", Opaque, boundary::instantiate_mvars::<C>()),
         ts("lean_instantiate_level_mvars", Opaque, boundary::instantiate_lmvars::<C>()),
         t("lean_eval_check_meta", "_private.Lean.Environment.0.Lean.Environment.evalCheckMeta", Opaque, env::eval_check_meta::<C>()),
-        t("lean_eval_const", "_private.Lean.Environment.0.Lean.Environment.evalConstCore", Opaque, env::eval_const::<C>()),
+        ts("lean_eval_const", Opaque, env::eval_const::<C>()),
         t("lean_eval_main", "_private.Lean.Shell.0.Lean.runMain", Opaque, env::run_main::<C>()),
-        t("lean_run_init", "Lean.runInit", Opaque, env::run_init::<C>()),
+        ts("lean_run_init", Opaque, env::run_init::<C>()),
     ]
 }
 
@@ -66,10 +67,8 @@ pub fn register<C: Core>(rt: &mut Rt<MetaHost<C>>) {
 #[cfg(test)]
 mod tests {
     use lean_rt::externs::Model;
-    use lean_rt::images::{Images, mk_name};
+    use lean_rt::images::Images;
     use lean_rt::interp::Own;
-    use lean_rt::name::name_string;
-    use lean_rt::obj::*;
     use lean_rt::region::module_data;
     use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -110,23 +109,21 @@ mod tests {
             if let Some(ds) = Images::ir_decls(&im.modules()[i]) {
                 for d in ds.iter() {
                     let h = lean_rt::ir::decode_head(d);
-                    let name = name_string(h.name());
+                    let name = lean_rt::name::to_string(h.name());
                     if let Some(syms) = &h.ext {
                         externs.insert(name.clone(), syms.clone());
                     }
                     heads.insert(name, h);
                 }
             }
-            let root = im.olean(i).expect("an .olean")[2].root;
-            unsafe {
-                let (ns, cs) = (ctor_get(root, module_data::CONST_NAMES), ctor_get(root, module_data::CONSTANTS));
-                for k in 0..array_size(ns) {
-                    kinds.insert(name_string(array_get(ns, k)), tag(array_get(cs, k)));
-                }
+            let root = im.olean(i).expect("an .olean")[2].root();
+            let (ns, cs) = (root.field(module_data::CONST_NAMES), root.field(module_data::CONSTANTS));
+            for k in 0..ns.array_size() {
+                kinds.insert(lean_rt::name::to_string(ns.array_get(k).downcast().expect("const name")), cs.array_get(k).tag());
             }
             if let Some(es) = Images::entries(root, "Lean.exportAttr") {
-                for k in 0..unsafe { array_size(es) } {
-                    exported.insert(name_string(unsafe { ctor_get(array_get(es, k), 1) }));
+                for k in 0..es.array_size() {
+                    exported.insert(lean_rt::name::to_string(es.array_get(k).field(1).downcast().expect("export name")));
                 }
             }
         }

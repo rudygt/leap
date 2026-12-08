@@ -69,6 +69,8 @@ pub(crate) struct MapVec<T: Copy, const CAP: usize = MAPVEC_CAP> {
     mapping: Arc<MapAllocation<T>>,
     ptr: *mut T,
     len: std::cell::Cell<usize>,
+    /// High-water mark of elements published via [`Self::publish_prefix`]: cells below this index stay immutable.
+    published: std::cell::Cell<usize>,
 }
 
 struct MapAllocation<T: Copy> { ptr: *mut T, bytes: usize }
@@ -129,7 +131,7 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
             };
             assert!(p == ptr as *mut libc::c_void, "mapping a snapshot array");
         }
-        Self { mapping, ptr, len: std::cell::Cell::new(bytes / size_of::<T>()) }
+        Self { mapping, ptr, len: std::cell::Cell::new(bytes / size_of::<T>()), published: std::cell::Cell::new(0) }
     }
     #[inline]
     pub(crate) fn len(&self) -> usize {
@@ -166,20 +168,21 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len.get()) }
     }
     /// Keep a prefix initialized and immutable for the lifetime of the returned view.
-    pub(crate) unsafe fn publish_prefix(&self, len: usize) -> MapPrefix<T> {
+    pub(crate) fn publish_prefix(&self, len: usize) -> MapPrefix<T> {
         assert!(len <= self.len.get());
+        self.published.set(self.published.get().max(len));
         MapPrefix { mapping: self.mapping.clone(), len }
     }
 
     pub(crate) fn truncate(&mut self, len: usize) {
-        debug_assert!(len <= self.len.get());
+        assert!(len >= self.published.get() && len <= self.len.get(), "truncating past published prefix or length");
         self.len.set(len);
     }
 
     /// Replace the `i`-th value (a mapped file's page is copied on the first write).
     pub(crate) fn set(&mut self, i: usize, x: T) {
-        assert!(i < self.len.get(), "setting past the end");
-        // SAFETY: inside the written or mapped values.
+        assert!(i >= self.published.get() && i < self.len.get(), "setting published or past the end");
+        // SAFETY: inside the written or mapped values, and strictly past any published immutable prefix.
         unsafe { self.ptr.add(i).write(x) };
     }
 }
@@ -188,7 +191,7 @@ impl<T: Copy, const CAP: usize> Default for MapVec<T, CAP> {
     fn default() -> Self {
         let mapping = Self::reserve();
         let ptr = mapping.ptr;
-        Self { mapping, ptr, len: std::cell::Cell::new(0) }
+        Self { mapping, ptr, len: std::cell::Cell::new(0), published: std::cell::Cell::new(0) }
     }
 }
 
@@ -278,8 +281,7 @@ fn map(path: &Path) -> &'static [u8] {
     if f.metadata().unwrap_or_else(|e| panic!("{}: {e}", path.display())).len() == 0 {
         return &ALIGNED_EMPTY.0[..0];
     }
-    // SAFETY: snapshot files are only ever replaced (`env::replace`), never modified in place.
-    let m = unsafe { memmap2::Mmap::map(&f) }.expect("mmap");
+    let m = crate::artifact::map_immutable(&f).expect("mmap");
     m.advise(memmap2::Advice::Random).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let m: &'static memmap2::Mmap = Box::leak(Box::new(m));
     &m[..]
@@ -308,11 +310,10 @@ impl Names {
         self.zygote_lean_hashes = std::mem::take(self.lean_hashes.get_mut());
     }
     pub(crate) fn publish(&self) -> PublishedNames {
-        // SAFETY: names, symbol bytes and symbol ends are append-only.
-        unsafe {
-            PublishedNames { nodes: self.nodes.publish_prefix(self.nodes.len()),
-                bytes: self.sym_bytes.publish_prefix(self.sym_bytes.len()),
-                ends: self.sym_end.publish_prefix(self.sym_end.len()) }
+        PublishedNames {
+            nodes: self.nodes.publish_prefix(self.nodes.len()),
+            bytes: self.sym_bytes.publish_prefix(self.sym_bytes.len()),
+            ends: self.sym_end.publish_prefix(self.sym_end.len()),
         }
     }
 
@@ -795,30 +796,28 @@ mod tests {
 
     #[test]
     fn lean_hash_matches_runtime_computed_fields_across_name_extensions() {
-        use lean_rt::{name::{name_hash, name_node}, obj::{bx, dec, inc, mk_string}};
+        use lean_rt::name::{anonymous, hash, mk_num, mk_str};
         let mut names = Names::new();
         let mut prefix = Name::ANON;
-        let mut object = bx(0);
-        for i in 0..64 {
-            let (part, component, kind) = if i % 3 == 0 {
-                (Part::Num(i), bx(i as usize), 2)
+        let mut object = anonymous().to_owned();
+        for i in 0..64u64 {
+            let prefix_hash = names.lean_hash(prefix);
+            if i % 3 == 0 {
+                prefix = names.mk(prefix, Part::Num(i));
+                object = mk_num(object, i);
             } else {
                 let text = format!("α_component_{i}");
-                (Part::Str(names.sym(&text)), mk_string(&text), 1)
-            };
-            let prefix_hash = names.lean_hash(prefix);
-            prefix = names.mk(prefix, part);
-            object = name_node(object, component, kind);
-            assert_eq!(names.lean_hash(prefix), unsafe { name_hash(lean_rt::obj::Ref::from_raw(object)) });
+                let sym = names.sym(&text);
+                prefix = names.mk(prefix, Part::Str(sym));
+                object = mk_str(object, &text);
+            }
+            assert_eq!(names.lean_hash(prefix), hash(object.borrow()));
             assert_eq!(names.lean_hash(names.prefix(prefix)), prefix_hash);
-            assert_eq!(names.lean_hash(prefix), unsafe { name_hash(lean_rt::obj::Ref::from_raw(object)) });
-            inc(object);
+            assert_eq!(names.lean_hash(prefix), hash(object.borrow()));
             let sibling = names.str(prefix, "sibling");
-            let sibling_object = name_node(object, mk_string("sibling"), 1);
-            assert_eq!(names.lean_hash(sibling), unsafe { name_hash(lean_rt::obj::Ref::from_raw(sibling_object)) });
-            dec(sibling_object);
+            let sibling_object = mk_str(object.clone(), "sibling");
+            assert_eq!(names.lean_hash(sibling), hash(sibling_object.borrow()));
         }
-        dec(object);
         assert_eq!(names.lean_hash(Name::ANON), 1723);
     }
 

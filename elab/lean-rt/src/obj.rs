@@ -635,12 +635,21 @@ pub unsafe fn alloc_ctor(tag: u8, num_objs: usize, scalar_sz: usize) -> O {
     unsafe { let o = raw_alloc(sz); init_ctor(o, tag, num_objs, sz); o }
 }
 
-/// A persistent constructor for process-lifetime, context-independent caches. Fields consume their values as in `alloc_ctor`.
+/// A persistent 2-field constructor with one `u64` scalar for process-lifetime, context-independent caches.
 /// Not counted: whether a cache already holds an object depends on what the process did before, and the cache is the
 /// runtime's own, not an allocation of the Lean code it serves.
-pub unsafe fn alloc_cached_ctor(tag: u8, num_objs: usize, scalar_sz: usize) -> O {
-    let sz = align8(8 + 8 * num_objs + scalar_sz);
-    unsafe { let o = permanent_alloc(sz); init_ctor(o, tag, num_objs, sz); (*o).rc = 0; o }
+pub fn cached_ctor_u64(tag: u8, a: Ref<'static>, b: Ref<'static>, scalar: u64) -> Ref<'static> {
+    let sz = align8(8 + 16 + 8);
+    let o = unsafe {
+        let o = permanent_alloc(sz);
+        init_ctor(o, tag, 2, sz);
+        (*o).rc = 0;
+        ctor_set(o, 0, a.0);
+        ctor_set(o, 1, b.0);
+        *(ctor_scalar(o, 2, 0) as *mut u64) = scalar;
+        o
+    };
+    Ref(o, std::marker::PhantomData)
 }
 
 #[inline(always)]
@@ -688,8 +697,14 @@ pub unsafe fn ctor_scalar(o: O, n: usize, off: usize) -> *mut u8 {
     unsafe { (o as *mut u8).add(8 + 8 * n + off) }
 }
 
+/// [`empty_array_literal`], borrowed for good.
+#[inline(always)]
+pub fn empty_array() -> Ref<'static> {
+    Ref(empty_array_literal(), std::marker::PhantomData)
+}
+
 /// The closed Lean literal `#[]`. Like an array in a compacted image, it is shared and updates copy it.
-#[inline]
+#[inline(always)]
 pub fn empty_array_literal() -> O {
     #[repr(C)]
     struct EmptyArray { header: std::cell::UnsafeCell<Header>, size: usize, capacity: usize }
@@ -780,6 +795,11 @@ pub fn mk_cached_string(s: &str) -> O {
     }
 }
 
+/// A persistent string in immutable-cache storage, borrowed for the rest of the process.
+pub fn cached_string(s: &str) -> Ref<'static> {
+    Ref(mk_cached_string(s), std::marker::PhantomData)
+}
+
 /// The bytes of a string object, without the terminator.
 #[inline(always)]
 pub unsafe fn str_bytes<'a>(o: O) -> &'a [u8] {
@@ -841,7 +861,7 @@ pub const ESCAPED_CONTEXT: usize = usize::MAX;
 
 /// A one-field cell: `ST.Ref`, or a thunk or task (value, and for a thunk the closure computing it).
 /// The runtime's allocation appends a native context identity to Lean's cell layout.
-pub unsafe fn alloc_cell(tag: u8, v: O, f: O) -> O {
+unsafe fn alloc_cell(tag: u8, v: O, f: O) -> O {
     count_object();
     unsafe {
         let o = raw_alloc(32);
@@ -853,14 +873,14 @@ pub unsafe fn alloc_cell(tag: u8, v: O, f: O) -> O {
     }
 }
 #[inline(always)]
-pub unsafe fn cell_context(o: O) -> usize {
+unsafe fn cell_context(o: O) -> usize {
     unsafe {
         if (*o).other == CELL_CONTEXT_MARK { *((o as *mut u8).add(layout::CELL_CONTEXT as usize) as *const usize) }
         else { ESCAPED_CONTEXT }
     }
 }
 #[inline(always)]
-pub unsafe fn set_cell_context(o: O, context: usize) {
+unsafe fn set_cell_context(o: O, context: usize) {
     unsafe {
         if (*o).other == CELL_CONTEXT_MARK { *((o as *mut u8).add(layout::CELL_CONTEXT as usize) as *mut usize) = context; }
     }
@@ -922,26 +942,8 @@ pub(crate) unsafe fn put_shared_ref(o: O, value: O) {
         "put on a shared reference requires taking its old value");
 }
 
-/// Replace a full shared cell, transferring its reference to the caller.
-pub(crate) unsafe fn swap_shared_ref(o: O, value: O) -> O {
-    mark_mt(value);
-    let slot = unsafe { published_cell_value(o) };
-    let mut previous = slot.load(Ordering::Relaxed);
-    loop {
-        if !previous.is_null() {
-            match slot.compare_exchange_weak(previous, value, Ordering::AcqRel, Ordering::Relaxed) {
-                Ok(value) => return value,
-                Err(current) => previous = current,
-            }
-        } else {
-            std::hint::spin_loop();
-            previous = slot.load(Ordering::Relaxed);
-        }
-    }
-}
-
 #[inline(always)]
-pub unsafe fn cell_fun(o: O) -> *mut O {
+unsafe fn cell_fun(o: O) -> *mut O {
     unsafe { (o as *mut u8).add(layout::CELL_FUN as usize) as *mut O }
 }
 
@@ -961,100 +963,6 @@ pub unsafe fn task_result(o: O) -> O {
     if result == OBSERVED_PENDING_TASK { ptr::null_mut() } else { result }
 }
 
-/// Publish a scheduled task's result; return whether a foreign scheduler must be woken.
-pub unsafe fn task_publish(o: O, value: O) -> bool {
-    let previous = unsafe { AtomicPtr::from_ptr(cell_val(o)).swap(value, Ordering::AcqRel) };
-    assert!(previous.is_null() || previous == OBSERVED_PENDING_TASK, "a task resolves once");
-    previous == OBSERVED_PENDING_TASK
-}
-
-/// Publish a local result only if nobody has observed the pending task. A failed CAS leaves the caller owning value.
-pub unsafe fn task_try_publish_local(o: O, value: O) -> Option<bool> {
-    let slot = unsafe { AtomicPtr::from_ptr(cell_val(o)) };
-    match slot.compare_exchange(ptr::null_mut(), value, Ordering::Release, Ordering::Acquire) {
-        Ok(_) => Some(true),
-        Err(current) if current == OBSERVED_PENDING_TASK => Some(false),
-        Err(_) => None,
-    }
-}
-
-/// Resolve a promise's result once; return whether a foreign scheduler must be woken, or `None` if resolved.
-pub unsafe fn task_try_publish(o: O, value: O) -> Option<bool> {
-    let slot = unsafe { AtomicPtr::from_ptr(cell_val(o)) };
-    loop {
-        let previous = slot.load(Ordering::Acquire);
-        if !previous.is_null() && previous != OBSERVED_PENDING_TASK { return None; }
-        if slot.compare_exchange(previous, value, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            return Some(previous == OBSERVED_PENDING_TASK);
-        }
-    }
-}
-
-pub unsafe fn task_action(o: O) -> O {
-    unsafe { AtomicPtr::from_ptr(cell_fun(o)).load(Ordering::Acquire) }
-}
-
-pub unsafe fn task_replace_action(o: O, value: O) -> O {
-    unsafe { AtomicPtr::from_ptr(cell_fun(o)).swap(value, Ordering::AcqRel) }
-}
-
-/// A task's context word holds its owning runtime and whether its completed result is a lasting host value.
-pub unsafe fn task_owner(o: O) -> usize {
-    unsafe { task_context(o).map_or(ESCAPED_CONTEXT, |context| context.load(Ordering::Relaxed) >> 2) }
-}
-
-pub unsafe fn task_result_converted(o: O) -> bool {
-    let result = unsafe { task_result(o) };
-    !result.is_null() && (is_scalar(result) || unsafe {
-        task_context(o).is_none_or(|context| context.load(Ordering::Acquire) & CONVERTED_TASK_RESULT != 0)
-    })
-}
-
-pub unsafe fn task_mark_result_converted(o: O) {
-    unsafe { task_context(o).expect("a local task has a context").fetch_or(CONVERTED_TASK_RESULT, Ordering::Release); }
-}
-
-/// A completed task with a result owned by the runtime that created it.
-pub unsafe fn completed_task(value: O, owner: usize) -> O {
-    assert!(owner > 0 && owner < usize::MAX / 4, "a completed task has a runtime owner");
-    let task = unsafe { alloc_cell(TASK, value, bx(0)) };
-    unsafe {
-        set_cell_context(task, owner << 2);
-        if is_scalar(value) || (!value.is_null() && is_persistent(value)) { task_mark_result_converted(task); }
-    }
-    task
-}
-
-pub unsafe fn task_result_stable(o: O) -> bool {
-    let result = unsafe { task_result(o) };
-    !result.is_null() && (is_scalar(result) || unsafe {
-        task_context(o).is_some_and(|context| context.load(Ordering::Acquire) & STABLE_TASK_RESULT != 0)
-    })
-}
-
-/// Replace the result of a completed task that its owning runtime has not published to another runtime.
-pub unsafe fn task_convert_local_result(o: O, owner: usize, value: O, stable: bool) {
-    assert_eq!(unsafe { task_owner(o) }, owner, "a task result is converted on its owning runtime");
-    let slot = unsafe { AtomicPtr::from_ptr(cell_val(o)) };
-    let old = slot.load(Ordering::Acquire);
-    assert!(!old.is_null() && old != OBSERVED_PENDING_TASK, "a completed task has a result");
-    assert!(!unsafe { task_result_converted(o) }, "a task result is converted once");
-    inc(value);
-    assert!(slot.compare_exchange(old, value, Ordering::AcqRel, Ordering::Acquire).is_ok(), "an unpublished task has one writer");
-    let flags = CONVERTED_TASK_RESULT | if stable { STABLE_TASK_RESULT } else { 0 };
-    unsafe { task_context(o).unwrap().fetch_or(flags, Ordering::Release); }
-    dec(old);
-}
-
-pub unsafe fn task_observe(o: O) {
-    let slot = unsafe { AtomicPtr::from_ptr(cell_val(o)) };
-    let _ = slot.compare_exchange(ptr::null_mut(), OBSERVED_PENDING_TASK, Ordering::AcqRel, Ordering::Acquire);
-}
-
-pub unsafe fn task_has_foreign_observer(o: O) -> bool {
-    unsafe { AtomicPtr::from_ptr(cell_val(o)).load(Ordering::Acquire) == OBSERVED_PENDING_TASK }
-}
-
 /// Read a thunk's published value. Once a thunk has a value, it owns it for the remainder of its lifetime.
 pub unsafe fn thunk_value(o: O) -> O {
     unsafe {
@@ -1062,15 +970,11 @@ pub unsafe fn thunk_value(o: O) -> O {
     }
 }
 
-/// The closure of a shared thunk. A thread takes it before evaluating the thunk.
-pub(crate) unsafe fn shared_thunk_closure<'a>(o: O) -> &'a AtomicPtr<Header> {
-    unsafe { AtomicPtr::from_ptr(cell_fun(o)) }
-}
-
-/// Publish a shared thunk's computed value.
-pub(crate) unsafe fn publish_thunk_value(o: O, value: O) {
-    mark_mt(value);
-    unsafe { published_cell_value(o).store(value, Ordering::Release); }
+/// Result of attempting to publish a local task result before another runtime observes the task.
+pub enum TaskLocalPublish {
+    Published,
+    Observed(Obj),
+    AlreadyResolved,
 }
 
 /// An external object: a kind and a payload, both chosen by the host (store handles).
@@ -1148,13 +1052,20 @@ pub unsafe fn alloc_external_owned(kind: usize, data: usize, finalize: unsafe fn
     unsafe { (*o).other = EXTERNAL_OWNED; }
     o
 }
+/// An external object's kind word. A host may rewrite it while other threads hold the object ([`ExternalEntry`]):
+/// the load acquires what the rewrite released.
 #[inline(always)]
 pub unsafe fn external_kind(o: O) -> usize {
-    unsafe { *((o as *mut u8).add(layout::EXTERNAL_KIND as usize) as *const usize) }
+    unsafe { external_word_at(o, layout::EXTERNAL_KIND).load(Ordering::Acquire) }
 }
+/// An external object's data word, which a host may rewrite after its kind ([`external_kind`]).
 #[inline(always)]
 pub unsafe fn external_data(o: O) -> usize {
-    unsafe { *((o as *mut u8).add(layout::EXTERNAL_DATA as usize) as *const usize) }
+    unsafe { external_word_at(o, layout::EXTERNAL_DATA).load(Ordering::Relaxed) }
+}
+#[inline(always)]
+unsafe fn external_word_at<'a>(o: O, offset: u64) -> &'a std::sync::atomic::AtomicUsize {
+    unsafe { std::sync::atomic::AtomicUsize::from_ptr((o as *mut u8).add(offset as usize) as *mut usize) }
 }
 
 /// A big number (`Nat` beyond `2^63 - 1`, `Int` beyond 32 bits).
@@ -1248,6 +1159,22 @@ impl<T> PublishedObj<T> {
         Self(object)
     }
 
+    /// Prepare a pure value (no externals, closures, cells, thunks, promises, or tasks) to cross a thread boundary.
+    pub fn pure(object: Obj<T>) -> Result<Self, String> {
+        let mut stack = vec![object.borrow().erase()];
+        let mut seen = rustc_hash::FxHashSet::default();
+        while let Some(o) = stack.pop() {
+            if o.is_scalar() || o.is_persistent() || !seen.insert(o.addr()) { continue; }
+            match o.object_kind() {
+                ObjKind::Ctor(_) | ObjKind::Array => stack.extend(o.children()),
+                ObjKind::String | ObjKind::ScalarArray | ObjKind::BigNum => {}
+                k => return Err(format!("cannot publish {k:?} across runtimes")),
+            }
+        }
+        mark_mt(object.0);
+        Ok(Self(object))
+    }
+
     pub fn into_obj(self) -> Obj<T> { self.0 }
 }
 
@@ -1256,6 +1183,11 @@ impl Obj {
     #[inline(always)]
     pub unsafe fn from_raw(o: O) -> Obj {
         Obj(o, std::marker::PhantomData)
+    }
+    /// Take over an owned reference encoded as a machine word.
+    #[inline(always)]
+    pub unsafe fn from_word(w: u64) -> Obj {
+        Obj(std::ptr::with_exposed_provenance_mut(w as usize), std::marker::PhantomData)
     }
     /// The scalar `n`, boxed.
     #[inline(always)]
@@ -1275,13 +1207,13 @@ impl Obj {
             for (i, v) in fields.enumerate() {
                 ctor_set(o, i, v.into_raw());
             }
-            Obj::from_raw(o)
+            Obj(o, std::marker::PhantomData)
         }
     }
     /// A string object for `s`.
     #[inline(always)]
     pub fn string(s: &str) -> Obj {
-        unsafe { Obj::from_raw(mk_string(s)) }
+        Obj(mk_string(s), std::marker::PhantomData)
     }
     /// An array of `items`, which it takes over.
     pub fn array(items: impl ExactSizeIterator<Item = Obj>) -> Obj {
@@ -1291,12 +1223,70 @@ impl Obj {
             for (i, v) in items.enumerate() {
                 *array_data(o).add(i) = v.into_raw();
             }
-            Obj::from_raw(o)
+            Obj(o, std::marker::PhantomData)
         }
     }
     /// The `List` of `items` in order (`nil` the scalar 0, `cons` constructor 1), which it takes over.
     pub fn list(items: impl DoubleEndedIterator<Item = Obj>) -> Obj {
         items.rev().fold(Obj::scalar(0), |tail, head| Obj::ctor(1, [head, tail], 0))
+    }
+    /// An external object of the host's kind `kind` holding the word `data`, which it does not own: a marker whose
+    /// kind and word the host reads back ([`Ref::external_word`]).
+    pub fn external_word(kind: usize, data: usize) -> Obj {
+        // SAFETY: an external object owning nothing, so nothing to finalize.
+        Obj(unsafe { alloc_external(kind, data) }, std::marker::PhantomData)
+    }
+    /// An `EXTERNAL_FIELDS` external object of the host's kind `kind` and word `data`, standing for a constructor of tag
+    /// `tag` whose fields it records ([`Ref::record_external_field`]).
+    pub fn external_fields(kind: usize, data: usize, tag: usize) -> Obj {
+        // SAFETY: an external object with no fields recorded yet.
+        Obj(unsafe { alloc_external_fields(kind, data, tag) }, std::marker::PhantomData)
+    }
+    /// A completed task of `value`, owned by the runtime `owner`.
+    pub fn completed_task(value: Obj, owner: usize) -> Obj {
+        assert!(owner > 0 && owner < usize::MAX / 4, "a completed task has a runtime owner");
+        let v = value.into_raw();
+        // SAFETY: the task takes over the value's reference.
+        let task = unsafe {
+            let task = alloc_cell(TASK, v, bx(0));
+            set_cell_context(task, owner << 2);
+            if is_scalar(v) || (!v.is_null() && is_persistent(v)) {
+                task_context(task).expect("a local task has a context").fetch_or(CONVERTED_TASK_RESULT, Ordering::Release);
+            }
+            task
+        };
+        Obj(task, std::marker::PhantomData)
+    }
+    /// A pending task holding `action`, owned by `owner` and marked shared from creation.
+    pub fn pending_task(action: Obj, owner: usize) -> Obj {
+        mark_mt_task_action(action.0);
+        // SAFETY: a fresh shared task cell taking over `action`.
+        let task = unsafe {
+            let task = alloc_cell(TASK, ptr::null_mut(), action.into_raw());
+            (*task).rc = -1;
+            set_cell_context(task, owner << 2);
+            task
+        };
+        Obj(task, std::marker::PhantomData)
+    }
+    /// A new cell (`REF`, `THUNK`, `PROMISE`) in native `context`.
+    pub fn new_cell_in(tag: u8, value: Obj, fun: Obj, context: usize) -> Obj {
+        assert!(matches!(tag, REF | THUNK | PROMISE), "a cell tag");
+        let cell = unsafe {
+            let cell = alloc_cell(tag, value.into_raw(), fun.into_raw());
+            set_cell_context(cell, context);
+            cell
+        };
+        Obj(cell, std::marker::PhantomData)
+    }
+    /// An unevaluated thunk holding closure `fun` in native `context`.
+    pub fn new_thunk_in(fun: Obj, context: usize) -> Obj {
+        let cell = unsafe {
+            let cell = alloc_cell(THUNK, ptr::null_mut(), fun.into_raw());
+            set_cell_context(cell, context);
+            cell
+        };
+        Obj(cell, std::marker::PhantomData)
     }
     /// A closure of function `fun` of `arity` parameters, none of them applied.
     pub fn closure(fun: u32, arity: u16) -> Obj {
@@ -1311,20 +1301,20 @@ impl Obj {
             for (i, a) in fixed.into_iter().enumerate() {
                 *closure_args(c).add(i) = a.into_raw();
             }
-            Obj::from_raw(c)
+            Obj(c, std::marker::PhantomData)
         }
     }
     /// The constructor itself when exclusive, else a copy sharing its fields.
     #[inline]
     #[track_caller]
     pub fn unshared(self) -> Obj {
-        if is_scalar(self.0) || unsafe { tag(self.0) } > MAX_CTOR_TAG { misuse("making a constructor exclusive", self.0); }
+        if !self.borrow().is_ctor() { misuse("making a constructor exclusive", self.0); }
         if self.is_exclusive() {
             return self;
         }
         let copy = unsafe { copy_ctor(self.0) };
         drop(self);
-        unsafe { Obj::from_raw(copy) }
+        Obj(copy, std::marker::PhantomData)
     }
     /// Replace field `i` of an exclusive constructor by `v`, releasing the old value.
     #[inline(always)]
@@ -1341,7 +1331,7 @@ impl Obj {
         unsafe {
             let old = ctor_get(self.0, i);
             ctor_set(self.0, i, v.into_raw());
-            Obj::from_raw(old)
+            Obj(old, std::marker::PhantomData)
         }
     }
     /// Replace element `i` of an exclusive array by `v`, giving back the old value.
@@ -1350,7 +1340,7 @@ impl Obj {
     pub fn array_replace<F>(&mut self, i: usize, v: Obj<F>) -> Obj {
         if self.borrow().array_len().is_none_or(|n| i >= n) || !self.is_exclusive() { misuse("replacing an element", self.0); }
         // SAFETY: element `i` of an exclusive array.
-        unsafe { Obj::from_raw(std::mem::replace(&mut *array_data(self.0).add(i), v.into_raw())) }
+        Obj(unsafe { std::mem::replace(&mut *array_data(self.0).add(i), v.into_raw()) }, std::marker::PhantomData)
     }
     /// Replace element `i` of an exclusive array by `v`, releasing the old value.
     #[inline(always)]
@@ -1402,6 +1392,18 @@ impl Drop for AbortOnUnwind {
         eprintln!("a panic while a field held no value of its type");
         std::process::abort();
     }
+}
+
+/// Single-dispatch classification of a heap object for graph walks, returning compound children directly.
+#[derive(Clone, Copy)]
+pub enum GraphNode<'a> {
+    Compound(&'a [Ref<'a>]),
+    Promise,
+    Ref,
+    Thunk,
+    Task,
+    External,
+    Leaf,
 }
 
 /// What an erased value is, read from its header: the kind of object, or a boxed scalar.
@@ -1459,12 +1461,12 @@ impl<T> Obj<T> {
     }
     #[inline(always)]
     pub fn is_exclusive(&self) -> bool {
-        unsafe { is_exclusive(self.0) }
+        self.borrow().ref_count() == 1
     }
     /// The same reference, its Lean type forgotten.
     #[inline(always)]
     pub fn erase(self) -> Obj {
-        unsafe { Obj::from_raw(self.into_raw()) }
+        Obj(self.into_raw(), std::marker::PhantomData)
     }
     /// The same reference as a value of type `U`, which it is.
     #[inline(always)]
@@ -1518,6 +1520,193 @@ impl<T> std::hash::Hash for Identity<T> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) { state.write_usize(self.borrow().addr()) }
 }
 
+/// An owned object held as its raw word, for host code that has not moved to [`Obj`]: the word is the reference its
+/// holder owns, released on drop. New code uses [`Obj`].
+/// The non-null address identity of a Lean object (`Root` / `Ref`), usable as a `HashSet<Root>` lookup key.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ObjId(std::ptr::NonNull<Header>);
+
+impl ObjId {
+    /// Wrap a non-zero object address (without dereferencing it) for set/map lookup.
+    #[inline(always)]
+    pub fn from_addr(addr: usize) -> Option<Self> {
+        std::ptr::NonNull::new(std::ptr::without_provenance_mut(addr)).map(Self)
+    }
+    #[inline(always)]
+    pub fn addr(self) -> usize {
+        self.0.as_ptr() as usize
+    }
+}
+
+#[repr(transparent)]
+#[derive(PartialEq, Eq, Hash)]
+pub struct Root(ObjId);
+
+const _: () = assert!(std::mem::size_of::<Option<Root>>() == 8);
+
+impl std::borrow::Borrow<ObjId> for Root {
+    #[inline(always)]
+    fn borrow(&self) -> &ObjId {
+        &self.0
+    }
+}
+
+impl Root {
+    /// Wrap an already-owned non-null Lean object pointer.
+    #[inline(always)]
+    pub fn adopt(o: O) -> Self {
+        Self(ObjId(std::ptr::NonNull::new(o).expect("a non-null Lean value")))
+    }
+    /// The raw pointer of this root.
+    #[inline(always)]
+    pub fn raw(&self) -> O {
+        self.0.0.as_ptr()
+    }
+    /// The address of this root's object.
+    #[inline(always)]
+    pub fn addr(&self) -> usize {
+        self.0.addr()
+    }
+    /// The object's non-null address identity.
+    #[inline(always)]
+    pub fn id(&self) -> ObjId {
+        self.0
+    }
+    /// The object, borrowed while the root holds it.
+    #[inline(always)]
+    pub fn ref_handle(&self) -> Ref<'_> {
+        Ref(self.0.0.as_ptr(), std::marker::PhantomData)
+    }
+    /// A root of another reference to `o`.
+    #[inline(always)]
+    pub fn of(o: Ref<'_>) -> Self { Self::adopt(o.to_owned().into_raw()) }
+    /// The root's reference, handed over.
+    #[inline(always)]
+    pub fn into_object(self) -> O { let o = self.0.0.as_ptr(); std::mem::forget(self); o }
+    /// The root's reference as an [`Obj`].
+    #[inline(always)]
+    pub fn into_obj(self) -> Obj {
+        Obj(self.into_object(), std::marker::PhantomData)
+    }
+}
+
+impl std::fmt::Debug for Root {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Root({:p})", self.0.0) }
+}
+
+impl<T> From<Obj<T>> for Root {
+    #[inline(always)]
+    fn from(o: Obj<T>) -> Self { Self::adopt(o.into_raw()) }
+}
+
+impl Clone for Root {
+    #[inline(always)]
+    fn clone(&self) -> Self { inc(self.0.0.as_ptr()); Self(self.0) }
+}
+
+impl Drop for Root {
+    #[inline(always)]
+    fn drop(&mut self) { dec(self.0.0.as_ptr()); }
+}
+
+/// A persistent object that lives for the rest of the process: a mapped image's, or a static literal. Its count is
+/// never read or changed, so holding one leaves its page untouched.
+#[derive(Clone, Copy)]
+pub struct Persistent(Ref<'static>);
+
+// SAFETY: a `Persistent` points into permanent immutable storage (a mapped image or static literal)
+// whose reference count is never mutated.
+unsafe impl Send for Persistent {}
+unsafe impl Sync for Persistent {}
+
+impl Persistent {
+    /// `o` when it is persistent, which reads its header.
+    pub fn of(o: Ref<'static>) -> Option<Self> { o.is_persistent().then_some(Self(o)) }
+    /// [`empty_array`].
+    #[inline(always)]
+    pub fn empty_array() -> Self { Self(empty_array()) }
+    /// Object `o` of a mapped image, which is never unmapped.
+    ///
+    /// # Safety
+    /// `o` is an object of a mapped image, whose objects are persistent.
+    #[inline(always)]
+    pub(crate) unsafe fn image_ref(o: Ref<'static>) -> Self {
+        Self(o)
+    }
+    /// The object.
+    #[inline(always)]
+    pub fn get(self) -> Ref<'static> { self.0 }
+}
+
+/// A field of a [`LastingArray`].
+#[derive(Clone, Copy)]
+pub enum LastingField<'a> {
+    /// Taken without reading its header.
+    Persistent(Persistent),
+    /// Counted by the array unless it is a scalar or persistent.
+    Lasting(Ref<'a>),
+}
+
+impl<'a> LastingField<'a> {
+    /// The object.
+    pub fn get(self) -> Ref<'a> {
+        match self { Self::Persistent(p) => p.get(), Self::Lasting(o) => o }
+    }
+}
+
+/// An array of objects that live for the rest of the process. It holds a reference to each of its fields that is not
+/// persistent, so that Lean can release it as any array; released here as the last holder, it releases those fields
+/// without reading its persistent fields' headers.
+#[derive(Clone)]
+pub struct LastingArray {
+    array: Root,
+    counted: Vec<O>,
+}
+
+impl LastingArray {
+    #[inline]
+    pub fn repeated(field: Persistent, len: usize) -> Self {
+        let o = field.0.0;
+        let array = Obj::<crate::view::Array<Any>>::array_of((0..len).map(|_| Obj(o, std::marker::PhantomData))).erase();
+        Self { array: Root::from(array), counted: Vec::new() }
+    }
+    #[inline]
+    pub fn new<'a>(fields: impl ExactSizeIterator<Item = LastingField<'a>>) -> Self {
+        let mut counted = Vec::new();
+        let items = fields.map(|field| {
+            let o = match field {
+                LastingField::Persistent(p) => p.0,
+                LastingField::Lasting(o) => {
+                    if !o.is_scalar() && !o.is_persistent() {
+                        inc(o.0);
+                        counted.push(o.0);
+                    }
+                    o
+                }
+            };
+            Obj(o.0, std::marker::PhantomData)
+        });
+        let array = Obj::<crate::view::Array<Any>>::array_of(items).erase();
+        Self { array: Root::from(array), counted }
+    }
+    /// The array.
+    pub fn array(&self) -> Ref<'_> { self.array.ref_handle() }
+    /// Another reference to the array.
+    pub fn to_obj(&self) -> Obj { self.array.ref_handle().to_owned() }
+    pub fn len(&self) -> usize { self.array.ref_handle().array_size() }
+}
+
+impl Drop for LastingArray {
+    fn drop(&mut self) {
+        let o = self.array.raw();
+        // SAFETY: the root's array, emptied as its only reference before the root releases it.
+        if unsafe { is_exclusive(o) && { set_array_size(o, 0); true } } {
+            for &field in &self.counted { dec(field); }
+        }
+    }
+}
+
 /// A Lean value of type `T` borrowed for `'a`: neither released nor kept past it.
 #[repr(transparent)]
 pub struct Ref<'a, T = Any>(O, std::marker::PhantomData<(&'a Obj, fn() -> T)>);
@@ -1538,26 +1727,57 @@ impl<'a> Ref<'a> {
         // SAFETY: an external object's kind and data words.
         self.is_external().then(|| unsafe { (external_kind(self.0), external_data(self.0)) })
     }
+    /// What the value is in a single tag dispatch, returning a compound's child slice directly.
+    #[inline(always)]
+    pub fn graph_node(self) -> GraphNode<'a> {
+        if is_scalar(self.0) { return GraphNode::Leaf; }
+        // SAFETY: `self.0` is a live Lean object for `'a`; `Ref<'a>` is `#[repr(transparent)]` over `O`,
+        // and each compound stores its object children contiguously at its payload pointer.
+        unsafe {
+            let t = tag(self.0);
+            let (ptr, len) = if t <= MAX_CTOR_TAG {
+                (ctor_objs(self.0) as *const Ref<'a>, ctor_num_objs(self.0))
+            } else if t == ARRAY {
+                (array_data(self.0) as *const Ref<'a>, array_size(self.0))
+            } else if t == CLOSURE {
+                (closure_args(self.0) as *const Ref<'a>, closure_fixed(self.0))
+            } else {
+                return match t {
+                    PROMISE => GraphNode::Promise,
+                    REF => GraphNode::Ref,
+                    THUNK => GraphNode::Thunk,
+                    TASK => GraphNode::Task,
+                    EXTERNAL => GraphNode::External,
+                    _ => GraphNode::Leaf,
+                };
+            };
+            GraphNode::Compound(if len == 0 { &[] } else { std::slice::from_raw_parts(ptr, len) })
+        }
+    }
+    /// The values an immutable compound holds, in order: a constructor's object fields, an array's elements and a
+    /// closure's held arguments; empty for another value.
+    #[inline(always)]
+    pub fn children_slice(self) -> &'a [Ref<'a>] {
+        match self.graph_node() {
+            GraphNode::Compound(fields) => fields,
+            _ => &[],
+        }
+    }
     /// The values an immutable compound holds, in order: a constructor's object fields, an array's elements and a
     /// closure's held arguments; none for another value.
-    pub fn children(self) -> impl DoubleEndedIterator<Item = Ref<'a>> + ExactSizeIterator {
-        let kind = self.object_kind();
-        let n = match kind {
-            ObjKind::Ctor(_) => self.num_objs(),
-            ObjKind::Array => self.array_size(),
-            ObjKind::Closure => self.closure().map_or(0, |c| c.fixed()),
-            _ => 0,
-        };
-        (0..n).map(move |i| match kind {
-            ObjKind::Ctor(_) => self.field(i),
-            ObjKind::Array => self.array_get(i),
-            _ => self.closure().and_then(|c| c.arg(i)).expect("a closure's held argument"),
-        })
+    #[inline(always)]
+    pub fn children(self) -> std::iter::Copied<std::slice::Iter<'a, Ref<'a>>> {
+        self.children_slice().iter().copied()
     }
     /// Borrow `o` for `'a`, during which its owner keeps it.
     #[inline(always)]
     pub unsafe fn from_raw(o: O) -> Ref<'a> {
         Ref(o, std::marker::PhantomData)
+    }
+    /// Borrow a reference encoded as a machine word for `'a`, during which its owner keeps it.
+    #[inline(always)]
+    pub unsafe fn from_word(w: u64) -> Ref<'a> {
+        Ref(std::ptr::with_exposed_provenance_mut(w as usize), std::marker::PhantomData)
     }
     /// The boxed scalar `n`, which no owner keeps.
     #[inline(always)]
@@ -1574,51 +1794,83 @@ impl<'a> Ref<'a> {
     pub fn index(self) -> usize {
         if is_scalar(self.0) { unbx(self.0) } else { usize::MAX }
     }
+    /// Field `i` an `EXTERNAL_FIELDS` external object records (`set_external_field`): `None` for another object or a
+    /// field it has not recorded.
+    #[inline(always)]
+    pub fn external_field(self, i: usize) -> Option<Ref<'a>> {
+        if !self.is_external() || i >= crate::native::EXTERNAL_FIELD_COUNT { return None; }
+        // SAFETY: an external's header, and an `EXTERNAL_FIELDS` one's recorded field slots, which hold objects it keeps.
+        unsafe {
+            if (*self.0).other != crate::native::EXTERNAL_FIELDS { return None; }
+            let v = *((self.0 as *const u8).add(layout::EXTERNAL_FIELDS as usize + 8 * i) as *const O);
+            (!v.is_null()).then_some(Ref(v, std::marker::PhantomData))
+        }
+    }
+    /// Record `v`, a persistent object, as field `i` of the `EXTERNAL_FIELDS` external object `self` (no-op for
+    /// another object).
+    pub fn record_external_field(self, i: usize, v: Ref<'static>) {
+        // SAFETY: `set_external_field` checks the object's kind; `v` is never freed.
+        unsafe { set_external_field(self.0, i, v.0) }
+    }
+    /// The result of a task, `None` while it is pending: a completed task keeps its result as long as it lives.
+    #[inline(always)]
+    #[track_caller]
+    pub fn task_result(self) -> Option<Ref<'a>> {
+        // SAFETY: a task's header and result slot, which once set stays.
+        let r = unsafe {
+            if is_scalar(self.0) || tag(self.0) != TASK { misuse("reading a task", self.0); }
+            task_result(self.0)
+        };
+        (!r.is_null()).then_some(Ref(r, std::marker::PhantomData))
+    }
     /// Field `i` of a constructor.
     #[inline(always)]
     #[track_caller]
     pub fn field(self, i: usize) -> Ref<'a> {
-        if self.ctor_layout().is_none_or(|(objs, _)| i >= objs) { misuse("reading a field", self.0); }
-        Ref(unsafe { ctor_get(self.0, i) }, std::marker::PhantomData)
+        // SAFETY: the header of an object, and field `i` of a constructor of more object fields.
+        unsafe {
+            if is_scalar(self.0) || tag(self.0) > MAX_CTOR_TAG || i >= ctor_num_objs(self.0) { misuse("reading a field", self.0); }
+            Ref(ctor_get(self.0, i), std::marker::PhantomData)
+        }
     }
     /// Element `i` of an array.
     #[inline(always)]
     #[track_caller]
     pub fn array_get(self, i: usize) -> Ref<'a> {
-        if self.array_len().is_none_or(|n| i >= n) { misuse("reading an element", self.0); }
-        Ref(unsafe { array_get(self.0, i) }, std::marker::PhantomData)
+        // SAFETY: the header of an object, and element `i` of an array of more elements.
+        unsafe {
+            if is_scalar(self.0) || tag(self.0) != ARRAY || i >= array_size(self.0) { misuse("reading an element", self.0); }
+            Ref(array_get(self.0, i), std::marker::PhantomData)
+        }
     }
     /// The size of an array.
     #[inline(always)]
     #[track_caller]
     pub fn array_size(self) -> usize {
         // A scalar array keeps its size where an array does.
-        match self.object_kind() {
-            ObjKind::Array | ObjKind::ScalarArray => unsafe { array_size(self.0) },
+        match self.heap_tag() {
+            Some(ARRAY | SCALAR_ARRAY) => unsafe { array_size(self.0) },
             _ => misuse("reading an array's size", self.0),
         }
     }
     #[inline(always)]
     #[track_caller]
     pub fn str(self) -> &'a str {
-        if self.object_kind() != ObjKind::String { misuse("reading a string", self.0); }
+        if self.heap_tag() != Some(STRING) { misuse("reading a string", self.0); }
         unsafe { str_ref(self.0) }
     }
     /// The bytes of a string, without the terminator.
     #[inline(always)]
     #[track_caller]
     pub fn bytes(self) -> &'a [u8] {
-        if self.object_kind() != ObjKind::String { misuse("reading a string", self.0); }
+        if self.heap_tag() != Some(STRING) { misuse("reading a string", self.0); }
         unsafe { str_bytes(self.0) }
     }
     /// The object fields of a constructor.
     #[inline(always)]
     #[track_caller]
     pub fn num_objs(self) -> usize {
-        match self.ctor_layout() {
-            Some((objs, _)) => objs,
-            None => misuse("counting the fields", self.0),
-        }
+        self.ctor_layout().unwrap_or_else(|| misuse("counting the fields", self.0)).0
     }
     /// The scalar at byte `off` past the first `n` words of a constructor (the IR's `sproj[n, off]`).
     #[inline(always)]
@@ -1633,23 +1885,44 @@ impl<'a> Ref<'a> {
     pub(crate) fn scalar_in_bounds(self, n: usize, off: usize, len: usize) -> bool {
         self.ctor_layout().is_some_and(|(objs, bytes)| n >= objs && 8 + 8 * n + off + len <= bytes)
     }
+    /// The scalar bytes of a constructor: those past its object fields, within its size.
+    #[track_caller]
+    pub fn scalars(self) -> &'a [u8] {
+        let Some((objs, bytes)) = self.ctor_layout() else { misuse("reading a constructor's scalars", self.0) };
+        // SAFETY: the constructor's bytes past its header and object fields.
+        unsafe { std::slice::from_raw_parts(ctor_scalar(self.0, objs, 0) as *const u8, bytes - 8 - 8 * objs) }
+    }
+    /// A scalar array's element size and its elements' bytes.
+    #[track_caller]
+    pub fn scalar_array(self) -> (usize, &'a [u8]) {
+        if self.heap_tag() != Some(SCALAR_ARRAY) { misuse("reading a scalar array", self.0); }
+        // SAFETY: a scalar array's elements, its size of them, each of its element size.
+        unsafe {
+            let elem = sarray_elem(self.0);
+            (elem, std::slice::from_raw_parts(sarray_data(self.0) as *const u8, array_size(self.0) * elem))
+        }
+    }
     /// The object fields and byte size of a constructor; none for another value.
     #[inline(always)]
     pub(crate) fn ctor_layout(self) -> Option<(usize, usize)> {
-        // SAFETY: the header of a constructor.
-        matches!(self.object_kind(), ObjKind::Ctor(_)).then(|| unsafe { (ctor_num_objs(self.0), (*self.0).cs_sz as usize) })
+        // SAFETY: the header of an object, and a constructor's field count and size.
+        unsafe { (!is_scalar(self.0) && tag(self.0) <= MAX_CTOR_TAG).then(|| (ctor_num_objs(self.0), (*self.0).cs_sz as usize)) }
+    }
+    /// Whether the value is a constructor object.
+    #[inline(always)]
+    fn is_ctor(self) -> bool {
+        self.heap_tag().is_some_and(|t| t <= MAX_CTOR_TAG)
     }
     /// The size of an array; none for another value.
     #[inline(always)]
     pub(crate) fn array_len(self) -> Option<usize> {
-        // SAFETY: the size word of an array.
-        (self.object_kind() == ObjKind::Array).then(|| unsafe { array_size(self.0) })
+        (self.heap_tag() == Some(ARRAY)).then(|| self.array_size())
     }
     /// Borrow the value of a cell that the runtime can keep unchanged.
     #[inline(always)]
     #[track_caller]
     pub fn cell<'r, H: crate::interp::Host>(self, _rt: &'r crate::interp::Rt<H>) -> Ref<'r> where 'a: 'r {
-        if !matches!(self.object_kind(), ObjKind::Thunk | ObjKind::Task | ObjKind::Ref | ObjKind::Promise) { misuse("reading a cell", self.0); }
+        if !matches!(self.heap_tag(), Some(THUNK | TASK | REF | PROMISE)) { misuse("reading a cell", self.0); }
         unsafe {
             let value = match tag(self.0) {
                 THUNK => thunk_value(self.0),
@@ -1680,8 +1953,7 @@ impl<'a, T> Ref<'a, T> {
     /// A fresh exclusive copy of a borrowed constructor, sharing its fields.
     #[inline(always)]
     pub fn copy_ctor(self) -> Obj<T> {
-        assert!(!is_scalar(self.0) && unsafe { tag(self.0) } <= MAX_CTOR_TAG,
-            "copying a borrowed constructor of another object kind");
+        assert!(self.erase().is_ctor(), "copying a borrowed constructor of another object kind");
         Obj(unsafe { copy_ctor(self.0) }, std::marker::PhantomData)
     }
     /// The same value, its Lean type forgotten.
@@ -1703,6 +1975,14 @@ impl<'a, T> Ref<'a, T> {
     pub fn is_scalar(self) -> bool {
         is_scalar(self.0)
     }
+    /// Make the counts of the object and of every object it reaches atomic, for references on other threads.
+    pub fn mark_mt(self) {
+        mark_mt(self.0)
+    }
+    /// [`mark_persistent`] this value and everything it reaches.
+    pub fn mark_persistent(self) {
+        mark_persistent(self.0)
+    }
     /// The header tag of an object.
     #[inline(always)]
     #[track_caller]
@@ -1710,9 +1990,15 @@ impl<'a, T> Ref<'a, T> {
         if is_scalar(self.0) { misuse("reading a tag", self.0); }
         unsafe { tag(self.0) }
     }
+    /// The value as the `U` that `typed` is, when it is the same object: typed by identity, with no check of its own.
+    #[inline(always)]
+    pub fn as_same<U>(self, typed: Ref<'_, U>) -> Option<Ref<'a, U>> {
+        (self.0 == typed.0).then_some(Ref(self.0, std::marker::PhantomData))
+    }
     /// The value as a `U`, checked to be one in its outermost object: what it holds keeps its types unchecked.
+    #[inline(always)]
     pub fn downcast<U: crate::verified::Shape>(self) -> Result<Ref<'a, U>, String> {
-        U::shape(self.0, &mut crate::verified::Shapes::default())?;
+        crate::verified::Shapes::outermost::<U>(self.0)?;
         Ok(Ref(self.0, std::marker::PhantomData))
     }
     /// The value as a `U`, checked to be one with all it holds, as far as their types are known: for values leap did
@@ -1721,11 +2007,16 @@ impl<'a, T> Ref<'a, T> {
         crate::verified::Shapes::check::<U>(self.0)?;
         Ok(Ref(self.0, std::marker::PhantomData))
     }
+    /// The raw header tag of a heap object, `None` for a scalar.
+    #[inline(always)]
+    fn heap_tag(self) -> Option<u8> {
+        if is_scalar(self.0) { None } else { Some(unsafe { tag(self.0) }) }
+    }
     /// What the value is: a boxed scalar or the kind of object, read from its header.
     #[inline(always)]
     pub fn object_kind(self) -> ObjKind {
-        if is_scalar(self.0) { return ObjKind::Scalar; }
-        match unsafe { tag(self.0) } {
+        let Some(t) = self.heap_tag() else { return ObjKind::Scalar };
+        match t {
             t if t <= MAX_CTOR_TAG => ObjKind::Ctor(t),
             PROMISE => ObjKind::Promise,
             CLOSURE => ObjKind::Closure,
@@ -1757,22 +2048,39 @@ impl<'a, T> Ref<'a, T> {
     /// Whether the value is an external object.
     #[inline(always)]
     pub fn is_external(self) -> bool {
-        !is_scalar(self.0) && unsafe { tag(self.0) } == EXTERNAL
+        self.heap_tag() == Some(EXTERNAL)
+    }
+    /// The object's reference count: 0 for a persistent object, negative for a multi-threaded one's references.
+    #[inline(always)]
+    pub fn ref_count(self) -> i32 {
+        if self.is_scalar() { return 0; }
+        // SAFETY: the header of a live object, read atomically.
+        unsafe { ref_count(self.0) }
+    }
+    /// Whether this object is shared between threads (atomic negative reference count).
+    #[inline(always)]
+    pub fn is_mt(self) -> bool {
+        self.ref_count() < 0
     }
     /// More than one reference (persistent objects count as shared).
     #[inline(always)]
     pub fn is_shared(self) -> bool {
-        unsafe { is_shared(self.0) }
+        self.ref_count() != 1
     }
     /// Whether this heap object lives for the process lifetime.
     #[inline(always)]
     pub fn is_persistent(self) -> bool {
-        !self.is_scalar() && unsafe { is_persistent(self.0) }
+        !self.is_scalar() && self.ref_count() == 0
     }
     /// The object's address, which identifies it while it lives.
     #[inline(always)]
     pub fn addr(self) -> usize {
         self.0 as usize
+    }
+    /// The object's non-null address identity, usable as a lookup key in `HashSet<Root>`.
+    #[inline(always)]
+    pub fn id(self) -> ObjId {
+        ObjId(std::ptr::NonNull::new(self.0).expect("a non-null Lean value"))
     }
 }
 
@@ -1957,7 +2265,7 @@ fn mark_mt_inner(o: O, observe_tasks: bool) {
                 TASK => {
                     if observe_tasks { mark_task_result(o, &mut todo, &mut seen_tasks); }
                     else { todo.push(task_result(o)); }
-                    todo.push(task_action(o));
+                    todo.push(AtomicPtr::from_ptr(cell_fun(o)).load(Ordering::Acquire));
                 }
                 EXTERNAL => retire_external_fields(o),
                 _ => {}
@@ -1970,11 +2278,12 @@ fn mark_mt_inner(o: O, observe_tasks: bool) {
 
 unsafe fn mark_task_result(o: O, todo: &mut Vec<O>, seen: &mut rustc_hash::FxHashSet<usize>) {
     if !seen.insert(o as usize) { return; }
+    let r = Ref(o, std::marker::PhantomData);
     let result = unsafe { task_result(o) };
     if result.is_null() {
-        unsafe { task_observe(o); }
+        r.task_observe();
     } else {
-        assert!(unsafe { task_result_converted(o) }, "a completed task is converted before sharing");
+        assert!(r.task_state().converted, "a completed task is converted before sharing");
         todo.push(result);
     }
 }
@@ -2025,7 +2334,7 @@ pub fn mark_persistent(o: O) {
             }
             if tag(o) == TASK {
                 mark_task_result(o, &mut todo, &mut seen_tasks);
-                todo.push(task_action(o));
+                todo.push(AtomicPtr::from_ptr(cell_fun(o)).load(Ordering::Acquire));
             } else {
                 children(o, &mut todo);
             }
@@ -2059,7 +2368,7 @@ pub unsafe fn children(o: O, out: &mut Vec<O>) {
                 THUNK if ref_count(o) <= 0 => out.push(thunk_value(o)),
                 TASK => {
                     out.push(task_result(o));
-                    out.push(task_action(o));
+                    out.push(AtomicPtr::from_ptr(cell_fun(o)).load(Ordering::Acquire));
                 }
                 PROMISE | REF | THUNK => {
                     out.push(*cell_val(o));
@@ -2162,13 +2471,13 @@ unsafe fn release_children(o: O, todo: &mut Vec<O>) {
                 PROMISE | REF | THUNK | TASK => {
                     if t == PROMISE {
                         let task = *cell_val(o);
-                        if let Some(observed) = task_try_publish(task, bx(0)) {
+                        if let Some(observed) = Ref(task, std::marker::PhantomData).task_try_publish(Obj::scalar(0)) {
                             DROPPED_PROMISES.with(|d| d.borrow_mut().push(task as usize));
                             if observed { crate::tasks::notify_shared_completion(); }
                         }
                     }
                     rel(if t == TASK { task_result(o) } else { *cell_val(o) }, todo);
-                    rel(if t == TASK { task_action(o) } else { *cell_fun(o) }, todo);
+                    rel(if t == TASK { AtomicPtr::from_ptr(cell_fun(o)).load(Ordering::Acquire) } else { *cell_fun(o) }, todo);
                 }
                 _ => {}
             }
@@ -2417,8 +2726,7 @@ mod tests {
     #[test]
     fn cached_names_preserve_layout_uncounted_while_scratch_chunks_are_reclaimed() {
         std::thread::spawn(|| {
-            use crate::name::{mk_cached_name_str, mk_cached_name_num, mk_name_str, mk_name_num, name_hash_raw};
-            use crate::interp::name_of;
+            use crate::name::{anonymous, cached_name_num, cached_name_str, eq, hash, mk_num, mk_str};
             assert_eq!(small_object_reserved(), 0);
             let mut saved = Vec::new();
             for i in 0..8192 {
@@ -2428,25 +2736,24 @@ mod tests {
                     _ => "long".repeat(160),
                 };
                 let start = heartbeats();
-                let cached = mk_cached_name_str(bx(0), &text);
+                let cached = cached_name_str(anonymous(), &text);
                 // The runtime's own cache is not counted.
                 assert_eq!(heartbeats() - start, 0);
-                let ordinary = mk_name_str(bx(0), &text);
-                unsafe {
-                    assert!(crate::name::eq(name_of(cached), name_of(ordinary)));
-                    assert_eq!(name_hash_raw(cached), name_hash_raw(ordinary));
-                    assert_eq!(ref_count(cached), 0);
-                    assert_eq!(ref_count(ctor_get(cached, 1)), 0);
-                    assert_eq!(str_bytes(ctor_get(cached, 1)), text.as_bytes());
-                    assert_eq!(tag(ctor_get(cached, 1)), STRING);
-                }
-                dec(ordinary);
+                let ordinary = mk_str(Obj::<crate::views::Name>::anonymous_impl(), &text);
+                assert!(eq(cached, ordinary.borrow()));
+                assert_eq!(hash(cached), hash(ordinary.borrow()));
+                assert_eq!(cached.ref_count(), 0);
+                let field = cached.erase().field(1);
+                assert_eq!(field.ref_count(), 0);
+                assert_eq!(field.str().as_bytes(), text.as_bytes());
+                assert_eq!(field.tag(), STRING);
+                drop(ordinary);
                 let start = heartbeats();
-                let cached_num = mk_cached_name_num(cached, i);
+                let cached_num = cached_name_num(cached, i);
                 assert_eq!(heartbeats() - start, 0);
-                let ordinary_num = mk_name_num(cached, i);
-                assert!(crate::name::eq(name_of(cached_num), name_of(ordinary_num)));
-                dec(ordinary_num);
+                let ordinary_num = mk_num(cached.to_owned(), i as u64);
+                assert!(eq(cached_num, ordinary_num.borrow()));
+                drop(ordinary_num);
                 saved.push(cached_num);
             }
             let released = FREE.with(|f| unsafe { release_empty_chunks(&mut *f.get()) });
@@ -2455,11 +2762,9 @@ mod tests {
             let (reserved, live) = small_object_memory();
             assert!(reserved >= live && live > 8192 * 32);
             for (i, cached) in saved.into_iter().enumerate() {
-                unsafe {
-                    assert_eq!(ref_count(cached), 0);
-                    assert_eq!(unbx(ctor_get(cached, 1)), i);
-                    assert_eq!(ref_count(ctor_get(cached, 0)), 0);
-                }
+                assert_eq!(cached.ref_count(), 0);
+                assert_eq!(cached.erase().field(1).unbox(), i);
+                assert_eq!(cached.erase().field(0).ref_count(), 0);
             }
         }).join().unwrap();
     }
@@ -2666,8 +2971,8 @@ mod tests {
                         let previous = Obj::from_raw(read_ref(reference, true));
                         assert!(matches!(str_ref(previous.borrow().raw()), "first" | "third"));
                         put_shared_ref(reference, mk_string("second"));
-                        let previous = Obj::from_raw(swap_shared_ref(reference, mk_string("third")));
-                        assert_eq!(str_ref(previous.borrow().raw()), "second");
+                        let previous = Ref::from_raw(reference).swap_shared_ref(Obj::string("third"));
+                        assert_eq!(previous.borrow().str(), "second");
                     }
                 }
             });
@@ -2698,6 +3003,43 @@ mod tests {
             mark_persistent(shared);
             assert_eq!(ref_count(shared), -2);
         }
+    }
+
+    #[test]
+    fn an_external_entry_carries_only_the_fields_it_owns() {
+        use crate::layout::{EXTERNAL_FIELDS as FIELDS, EXTERNAL_TAG as TAG};
+        let carried = |o: Ref<'_>| [TAG, FIELDS, FIELDS + 8].map(|off| unsafe { *((o.0 as *mut u8).add(off as usize) as *const usize) });
+        let child = Obj::ctor(0, [], 8);
+        let mut entry = ExternalEntry::new(7, 1, 2);
+        entry.set_field(1, child.clone());
+        let held = entry.object().to_owned();
+        assert_eq!(carried(held.borrow()), [3, 0, child.borrow().addr()]);
+        assert!(entry.field_of(held.borrow(), 1).is_some_and(|field| field.same(child.borrow())));
+        // A moved object carries its new entry's fields, none yet; the new entry keeps the old one's.
+        let mut moved = entry.move_to(8, 2);
+        assert_eq!(held.borrow().external_word(), Some((8, 2)));
+        assert_eq!(carried(held.borrow()), [3, 0, 0]);
+        assert!(moved.field_of(held.borrow(), 1).is_none());
+        moved.set_field(0, child.clone());
+        assert_eq!(carried(held.borrow()), [3, child.borrow().addr(), 0]);
+        assert_eq!(child.borrow().ref_count(), 3);
+        // A retired entry keeps its fields while others hold the object, and releases them once it holds it alone.
+        moved.retire(99);
+        assert_eq!(held.borrow().external_word().map(|(kind, _)| kind), Some(99));
+        assert_eq!(carried(held.borrow()), [0, 0, 0]);
+        assert_eq!(child.borrow().ref_count(), 3);
+        assert!(!moved.is_unused());
+        drop(held);
+        assert!(moved.is_unused());
+        drop(moved);
+        assert_eq!(child.borrow().ref_count(), 1);
+        // An entry dropped while others hold its object leaves its fields, which borrows may still read.
+        let mut kept = ExternalEntry::new(7, 0, 0);
+        kept.set_field(0, child.clone());
+        let object = kept.object().to_owned();
+        drop(kept);
+        assert_eq!(child.borrow().ref_count(), 2);
+        assert_eq!(carried(object.borrow()), [1, 0, 0]);
     }
 
     #[test]
@@ -2849,6 +3191,19 @@ impl<'a> Ref<'a> {
     #[inline(always)]
     pub fn as_array(self) -> Option<Ref<'a, crate::view::Array<Any>>> {
         (self.object_kind() == ObjKind::Array).then_some(Ref(self.0, std::marker::PhantomData))
+    }
+
+    /// The value as an `ST.Ref σ Any`, when it is a mutable cell.
+    #[inline(always)]
+    pub fn as_any_ref(self) -> Option<Ref<'a, crate::view::StRef<Any>>> {
+        (self.object_kind() == ObjKind::Ref).then_some(Ref(self.0, std::marker::PhantomData))
+    }
+
+    /// The value as an `ST.Ref σ T`, checking that it is a cell whose current value has shape `T`.
+    pub fn as_st_ref<T: crate::verified::Shape>(self) -> Result<Ref<'a, crate::view::StRef<T>>, String> {
+        let cell = self.as_any_ref().ok_or_else(|| format!("an ST.Ref: {:?}", self.object_kind()))?;
+        cell.get_owned().borrow().downcast::<T>()?;
+        Ok(Ref(self.0, std::marker::PhantomData))
     }
 }
 
@@ -3020,5 +3375,655 @@ impl<'a> Ref<'a> {
             }
         };
         Obj(copy, std::marker::PhantomData)
+    }
+}
+
+impl Obj {
+    /// The value as a `U`, checked as [`Ref::downcast`] checks it.
+    #[inline(always)]
+    pub fn downcast<U: crate::verified::Shape>(self) -> Result<Obj<U>, String> {
+        self.borrow().downcast::<U>()?;
+        Ok(Obj(self.into_raw(), std::marker::PhantomData))
+    }
+}
+
+impl Ref<'_> {
+    /// Whether one reference keeps the value, an object (`sole_reference`): its holder's. False for a scalar.
+    #[inline(always)]
+    pub fn is_sole_reference(self) -> bool {
+        // SAFETY: an object's count, read atomically.
+        !is_scalar(self.0) && unsafe { sole_reference(self.0) }
+    }
+}
+
+/// A host table's entry for an `EXTERNAL_FIELDS` object ([`alloc_external_fields`]): a reference to the object and the
+/// fields it carries for native code, which the entry owns. The object carries no field but its entry's, and stops
+/// carrying them before the entry lets them go, so native code never reads a freed field. A field is borrowed as long as
+/// the object ([`ExternalEntry::field_of`]): the entry lets its fields go only once it holds the object's last reference
+/// (a host keeps the entries of objects it retired ([`ExternalEntry::retire`]) until then); dropping an entry whose object
+/// others hold leaks them. The host rewrites the object's kind and data words while other threads may hold it, with release stores that
+/// [`external_kind`] acquires. Six words (handle tables hold one entry per term): the object, its low bit set once it is
+/// retired ([`ExternalEntry::retire`]); the fields, 0 for one not set; and the fields of the entry the object had before
+/// [`ExternalEntry::move_to`], kept as long as the object's own.
+pub struct ExternalEntry {
+    object: std::ptr::NonNull<Header>,
+    fields: [O; EXTERNAL_FIELD_COUNT],
+    prior: Option<Box<[O; EXTERNAL_FIELD_COUNT]>>,
+}
+
+const MOVED: usize = 1;
+const _: () = assert!(std::mem::size_of::<Option<ExternalEntry>>() == 8 * (2 + EXTERNAL_FIELD_COUNT));
+
+impl ExternalEntry {
+    /// A new object of kind word `kind` and data word `data`, standing for a constructor of tag `tag`, with no fields.
+    pub fn new(kind: usize, data: usize, tag: usize) -> Self {
+        // SAFETY: a fresh object, carrying no fields.
+        let object = unsafe { alloc_external_fields(kind, data, tag) };
+        Self { object: std::ptr::NonNull::new(object).expect("an allocated object"), fields: [std::ptr::null_mut(); EXTERNAL_FIELD_COUNT], prior: None }
+    }
+    #[inline(always)]
+    fn ptr(&self) -> O {
+        self.object.as_ptr().map_addr(|a| a & !MOVED)
+    }
+    #[inline(always)]
+    fn carries(&self) -> bool {
+        self.object.as_ptr() as usize & MOVED == 0
+    }
+    fn set_moved(&mut self) {
+        let moved = self.object.as_ptr().map_addr(|a| a | MOVED);
+        self.object = std::ptr::NonNull::new(moved).expect("a tagged object");
+    }
+    #[inline(always)]
+    pub fn object(&self) -> Ref<'_> {
+        Ref(self.ptr(), std::marker::PhantomData)
+    }
+    /// Whether the entry holds the object's only reference.
+    #[inline(always)]
+    pub fn is_unused(&self) -> bool {
+        self.object().is_sole_reference()
+    }
+    /// Whether the entry owns any projected fields (current or prior) that borrows might still read.
+    #[inline(always)]
+    pub fn has_fields(&self) -> bool {
+        self.prior.is_some() || self.fields.iter().any(|f| !f.is_null())
+    }
+    /// Field `i` of `object`, the entry's, once set: borrowed as long as the object.
+    #[inline(always)]
+    pub fn field_of<'a>(&self, object: Ref<'a>, i: usize) -> Option<Ref<'a>> {
+        assert!(object.0 == self.ptr(), "a field of another entry's object");
+        let v = *self.fields.get(i)?;
+        // The entry keeps `v` while `object` lives (see the type).
+        (!v.is_null()).then(|| Ref(v, std::marker::PhantomData))
+    }
+    /// Own `v` as field `i` (below `EXTERNAL_FIELD_COUNT`, not set yet), which the object carries from now on (unless
+    /// it is shared between threads: `set_external_field`).
+    pub fn set_field(&mut self, i: usize, v: Obj) {
+        assert!(self.fields[i].is_null(), "setting a field twice");
+        let v = v.into_raw();
+        if self.carries() {
+            // SAFETY: the entry's object, which carries a field the entry owns.
+            unsafe { set_external_field(self.ptr(), i, v) };
+        }
+        self.fields[i] = v;
+    }
+    /// The entry's fields and its prior entry's, which it no longer owns.
+    fn release_fields(&mut self) -> [Option<Obj>; 2 * EXTERNAL_FIELD_COUNT] {
+        let fields = std::mem::replace(&mut self.fields, [std::ptr::null_mut(); EXTERNAL_FIELD_COUNT]);
+        let prior = self.prior.take().map_or([std::ptr::null_mut(); EXTERNAL_FIELD_COUNT], |p| *p);
+        let mut all = [std::ptr::null_mut(); 2 * EXTERNAL_FIELD_COUNT];
+        all[..EXTERNAL_FIELD_COUNT].copy_from_slice(&fields);
+        all[EXTERNAL_FIELD_COUNT..].copy_from_slice(&prior);
+        all.map(|f| (!f.is_null()).then(|| Obj(f, std::marker::PhantomData)))
+    }
+    /// The fields of an unused entry ([`ExternalEntry::is_unused`]), its prior entry's too, which the object stops
+    /// carrying.
+    pub fn take_fields(&mut self) -> [Option<Obj>; 2 * EXTERNAL_FIELD_COUNT] {
+        assert!(self.is_unused(), "taking the fields of an object others hold");
+        self.uncarry();
+        self.release_fields()
+    }
+    /// The entry of the object from now on, without fields, its kind and data words `kind` and `data`: it keeps this
+    /// entry's fields, which the object no longer carries, as long as its own.
+    pub fn move_to(mut self, kind: usize, data: usize) -> ExternalEntry {
+        assert!(self.carries() && self.prior.is_none(), "moving a retired or moved object");
+        self.uncarry();
+        let o = self.ptr();
+        // SAFETY: an external object's words, which every reader loads atomically.
+        unsafe {
+            external_word_at(o, layout::EXTERNAL_DATA).store(data, Ordering::Relaxed);
+            external_word_at(o, layout::EXTERNAL_KIND).store(kind, Ordering::Release);
+        }
+        let fields = std::mem::replace(&mut self.fields, [std::ptr::null_mut(); EXTERNAL_FIELD_COUNT]);
+        let object = self.object;
+        // The new entry takes this one's reference over.
+        std::mem::forget(self);
+        ExternalEntry { object, fields: [std::ptr::null_mut(); EXTERNAL_FIELD_COUNT], prior: Some(Box::new(fields)) }
+    }
+    /// Retire the object, when it is still this entry's: it carries nothing from now on, its tag neither, and its kind
+    /// word becomes `kind`. The entry keeps its fields, which borrows may still read, until it holds the object's last
+    /// reference.
+    pub fn retire(&mut self, kind: usize) {
+        if self.carries() {
+            let o = self.ptr();
+            // SAFETY: the entry's object, whose words every reader loads atomically; one shared between threads
+            // carries nothing (`mark_mt`).
+            unsafe {
+                if !is_mt(o) { retire_external_fields(o); }
+                external_word_at(o, layout::EXTERNAL_KIND).store(kind, Ordering::Release);
+            }
+            self.set_moved();
+        }
+    }
+    /// Retire the object when others still hold it; otherwise release its fields and object in one check.
+    /// Returns `Some(self)` only when the entry still has holders AND owns projected fields that must be retained.
+    #[inline]
+    pub fn retire_if_used(mut self, kind: usize) -> Option<Self> {
+        if self.is_unused() {
+            for f in self.fields {
+                if !f.is_null() { dec(f); }
+            }
+            if let Some(prior) = self.prior.take() {
+                for f in *prior {
+                    if !f.is_null() { dec(f); }
+                }
+            }
+            let o = self.ptr();
+            std::mem::forget(self);
+            dec(o);
+            return None;
+        }
+        self.retire(kind);
+        if !self.is_unused() && self.has_fields() {
+            Some(self)
+        } else {
+            None
+        }
+    }
+    fn uncarry(&mut self) {
+        let o = self.ptr();
+        // SAFETY: the entry's object; one shared between threads carries nothing (`mark_mt`).
+        if self.carries() {
+            unsafe { if !is_mt(o) { clear_external_fields(o); } }
+        }
+    }
+}
+
+impl Drop for ExternalEntry {
+    #[inline]
+    fn drop(&mut self) {
+        if self.is_unused() {
+            // Sole reference: no other thread or Lean code holds `self.ptr()`, and freeing it does not read fields.
+            for f in self.fields {
+                if !f.is_null() { dec(f); }
+            }
+            if let Some(prior) = self.prior.take() {
+                for f in *prior {
+                    if !f.is_null() { dec(f); }
+                }
+            }
+        } else {
+            self.uncarry();
+        }
+        // Otherwise the fields stay: borrows of them may last as long as the object, which others hold.
+        dec(self.ptr());
+    }
+}
+
+/// The state of a task: whether it completed, and whether its result was converted ([`Ref::convert_task_result`]) and
+/// is stable.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TaskState {
+    pub completed: bool,
+    pub converted: bool,
+    pub stable: bool,
+    pub owner: usize,
+}
+
+impl<'a> Ref<'a> {
+    /// A mutable cell's value and function (an `ST.Ref`'s or an unevaluated thunk's; either can be empty), owned, when
+    /// no other thread shares the cell; `None` for another value.
+    pub fn cell_contents(self) -> Option<(Option<Obj>, Option<Obj>)> {
+        if !matches!(self.object_kind(), ObjKind::Ref | ObjKind::Thunk) || self.ref_count() <= 0 { return None; }
+        // SAFETY: an unshared cell's two slots, read on its thread.
+        let parts = unsafe { [*cell_val(self.0), *cell_fun(self.0)] };
+        let [v, f] = parts.map(|p| (!p.is_null()).then(|| { inc(p); Obj(p, std::marker::PhantomData) }));
+        Some((v, f))
+    }
+    /// Let the unshared cell escape its context ([`ESCAPED_CONTEXT`]), its value and function `value` and `fun` from
+    /// now on (an empty one stays empty).
+    pub fn escape_cell(self, value: Option<Obj>, fun: Option<Obj>) {
+        assert!(matches!(self.object_kind(), ObjKind::Ref | ObjKind::Thunk) && self.ref_count() > 0, "an unshared cell");
+        // SAFETY: an unshared cell, written on its thread; what it held was lent only as owned copies
+        // ([`Ref::cell_contents`]).
+        unsafe {
+            set_cell_context(self.0, ESCAPED_CONTEXT);
+            for (slot, new) in [cell_val(self.0), cell_fun(self.0)].into_iter().zip([value, fun]) {
+                let old = std::mem::replace(&mut *slot, new.map_or(std::ptr::null_mut(), Obj::into_raw));
+                if !old.is_null() { dec(old); }
+            }
+        }
+    }
+    /// Whether this cell is shared across threads or persistent.
+    #[inline(always)]
+    pub fn is_shared_cell(self) -> bool {
+        self.ref_count() <= 0
+    }
+    /// Read a `REF` cell's value (`ST.Ref.get` or `ST.Ref.take`), handling both local and shared cells.
+    #[inline(always)]
+    pub fn read_ref_cell(self, take: bool) -> Obj {
+        assert!(matches!(self.object_kind(), ObjKind::Ref), "a reference cell");
+        Obj(unsafe { read_ref(self.0, take) }, std::marker::PhantomData)
+    }
+    /// Store `value` into an empty shared `REF` cell after `take`.
+    pub fn put_shared_ref(self, value: Obj) {
+        assert!(matches!(self.object_kind(), ObjKind::Ref), "a reference cell");
+        unsafe { put_shared_ref(self.0, value.into_raw()); }
+    }
+    /// Atomically replace a full shared `REF` cell's value, transferring the previous reference to the caller.
+    pub fn swap_shared_ref(self, value: Obj) -> Obj {
+        assert!(matches!(self.object_kind(), ObjKind::Ref), "a reference cell");
+        let v = value.into_raw();
+        mark_mt(v);
+        let prev = unsafe {
+            let slot = published_cell_value(self.0);
+            let mut previous = slot.load(Ordering::Relaxed);
+            loop {
+                if !previous.is_null() {
+                    match slot.compare_exchange_weak(previous, v, Ordering::AcqRel, Ordering::Relaxed) {
+                        Ok(old) => break old,
+                        Err(current) => previous = current,
+                    }
+                } else {
+                    std::hint::spin_loop();
+                    previous = slot.load(Ordering::Relaxed);
+                }
+            }
+        };
+        Obj(prev, std::marker::PhantomData)
+    }
+    /// Replace a local `REF` cell's value, releasing the previous one if present.
+    #[inline(always)]
+    pub fn set_local_ref(self, value: Obj) {
+        assert!(matches!(self.object_kind(), ObjKind::Ref) && !self.is_shared_cell(), "a local reference cell");
+        unsafe {
+            let p = cell_val(self.0);
+            let old = *p;
+            *p = value.into_raw();
+            if !old.is_null() { dec(old); }
+        }
+    }
+    /// Replace a full local `REF` cell's value, returning the previous reference.
+    #[inline(always)]
+    pub fn swap_local_ref(self, value: Obj) -> Obj {
+        assert!(matches!(self.object_kind(), ObjKind::Ref) && !self.is_shared_cell(), "a local reference cell");
+        let previous = unsafe { std::mem::replace(&mut *cell_val(self.0), value.into_raw()) };
+        assert!(!previous.is_null(), "an empty reference");
+        Obj(previous, std::marker::PhantomData)
+    }
+    /// Move the value out of a local `REF` cell, leaving it empty until [`Ref::restore_local_ref`].
+    #[inline(always)]
+    pub fn take_local_ref(self) -> Obj {
+        assert!(matches!(self.object_kind(), ObjKind::Ref) && !self.is_shared_cell(), "a local reference cell");
+        let previous = unsafe { std::mem::replace(&mut *cell_val(self.0), ptr::null_mut()) };
+        assert!(!previous.is_null(), "an empty reference");
+        Obj(previous, std::marker::PhantomData)
+    }
+    /// Put `value` back into a local `REF` cell emptied by [`Ref::take_local_ref`].
+    #[inline(always)]
+    pub fn restore_local_ref(self, value: Obj) {
+        assert!(matches!(self.object_kind(), ObjKind::Ref) && !self.is_shared_cell(), "a local reference cell");
+        unsafe { *cell_val(self.0) = value.into_raw(); }
+    }
+    /// Borrow a local `REF` cell's value while its runtime is borrowed.
+    #[inline(always)]
+    pub fn local_ref_borrow(self) -> Ref<'a> {
+        assert!(matches!(self.object_kind(), ObjKind::Ref) && !self.is_shared_cell(), "a shared reference requires an owning read");
+        Ref(unsafe { *cell_val(self.0) }, std::marker::PhantomData)
+    }
+    /// The address currently stored in a local `REF` or `THUNK` cell's value slot (`0` when empty).
+    #[inline(always)]
+    pub fn cell_value_addr(self) -> usize {
+        assert!(matches!(self.object_kind(), ObjKind::Ref | ObjKind::Thunk), "a cell");
+        unsafe { *cell_val(self.0) as usize }
+    }
+    /// Read a boxed scalar word stored in a cooperative sync `REF` cell (mutex/condvar state).
+    #[inline(always)]
+    pub fn read_scalar_cell(self) -> usize {
+        assert!(matches!(self.object_kind(), ObjKind::Ref), "a sync cell");
+        unbx(unsafe { *cell_val(self.0) })
+    }
+    /// Write a boxed scalar word into a cooperative sync `REF` cell (mutex/condvar state).
+    #[inline(always)]
+    pub fn write_scalar_cell(self, value: usize) {
+        assert!(matches!(self.object_kind(), ObjKind::Ref), "a sync cell");
+        unsafe { *cell_val(self.0) = bx(value); }
+    }
+    /// Read a thunk's evaluated value, owned, if it has already been forced.
+    #[inline(always)]
+    pub fn thunk_value_owned(self) -> Option<Obj> {
+        assert!(matches!(self.object_kind(), ObjKind::Thunk), "a thunk");
+        let v = unsafe { thunk_value(self.0) };
+        (!v.is_null()).then(|| { inc(v); Obj(v, std::marker::PhantomData) })
+    }
+    /// Take the closure out of an unforced local thunk, leaving its closure slot as `Unit`.
+    #[inline(always)]
+    pub fn thunk_take_local_closure(self) -> Obj {
+        assert!(matches!(self.object_kind(), ObjKind::Thunk) && !self.is_shared_cell(), "a local thunk");
+        let f = unsafe { std::mem::replace(&mut *cell_fun(self.0), bx(0)) };
+        Obj(f, std::marker::PhantomData)
+    }
+    /// Store an evaluated local thunk's value and return an owned reference to it.
+    #[inline(always)]
+    pub fn thunk_set_local_value(self, value: Obj) -> Obj {
+        assert!(matches!(self.object_kind(), ObjKind::Thunk) && !self.is_shared_cell(), "a local thunk");
+        let copy = value.clone();
+        unsafe { *cell_val(self.0) = value.into_raw(); }
+        copy
+    }
+    /// Atomically claim a shared thunk's closure for evaluation; `None` while another thread is evaluating it.
+    pub fn thunk_take_shared_closure(self) -> Option<Obj> {
+        assert!(matches!(self.object_kind(), ObjKind::Thunk), "a thunk");
+        let f = unsafe { AtomicPtr::from_ptr(cell_fun(self.0)).swap(ptr::null_mut(), Ordering::Acquire) };
+        (!f.is_null()).then(|| Obj(f, std::marker::PhantomData))
+    }
+    /// Restore a shared thunk's closure after an evaluation trap.
+    pub fn thunk_restore_shared_closure(self, fun: Obj) {
+        assert!(matches!(self.object_kind(), ObjKind::Thunk), "a thunk");
+        unsafe { AtomicPtr::from_ptr(cell_fun(self.0)).store(fun.into_raw(), Ordering::Release); }
+    }
+    /// Publish a shared thunk's evaluated value and return an owned reference to it.
+    pub fn thunk_publish_shared_value(self, value: Obj) -> Obj {
+        assert!(matches!(self.object_kind(), ObjKind::Thunk), "a thunk");
+        let v = value.into_raw();
+        mark_mt(v);
+        inc(v);
+        unsafe { published_cell_value(self.0).store(v, Ordering::Release); }
+        Obj(v, std::marker::PhantomData)
+    }
+    /// The task a promise resolves, owned, when it has one.
+    pub fn promise_task(self) -> Option<Obj> {
+        assert!(matches!(self.object_kind(), ObjKind::Promise), "a promise");
+        // SAFETY: a promise's task slot.
+        let t = unsafe { *cell_val(self.0) };
+        (!t.is_null()).then(|| { inc(t); Obj(t, std::marker::PhantomData) })
+    }
+    /// The task a promise resolves, borrowed for as long as the promise lives.
+    #[inline(always)]
+    pub fn promise_task_ref(self) -> Ref<'a> {
+        assert!(matches!(self.object_kind(), ObjKind::Promise), "a promise");
+        Ref(unsafe { *cell_val(self.0) }, std::marker::PhantomData)
+    }
+    /// A task's owning runtime id (`ESCAPED_CONTEXT` if persistent/escaped).
+    #[inline(always)]
+    pub fn task_owner(self) -> usize {
+        assert!(matches!(self.object_kind(), ObjKind::Task), "a task");
+        unsafe { task_context(self.0).map_or(ESCAPED_CONTEXT, |c| c.load(Ordering::Relaxed) >> 2) }
+    }
+    /// A task's state.
+    pub fn task_state(self) -> TaskState {
+        assert!(matches!(self.object_kind(), ObjKind::Task), "a task");
+        // SAFETY: a task's result slot and flags, read atomically.
+        unsafe {
+            let result = task_result(self.0);
+            let completed = !result.is_null();
+            let converted = completed && (is_scalar(result) || task_context(self.0).is_none_or(|c| c.load(Ordering::Acquire) & CONVERTED_TASK_RESULT != 0));
+            let stable = completed && (is_scalar(result) || task_context(self.0).is_some_and(|c| c.load(Ordering::Acquire) & STABLE_TASK_RESULT != 0));
+            let owner = task_context(self.0).map_or(ESCAPED_CONTEXT, |c| c.load(Ordering::Relaxed) >> 2);
+            TaskState { completed, converted, stable, owner }
+        }
+    }
+    /// A completed task's result, owned.
+    pub fn task_result_owned(self) -> Option<Obj> {
+        assert!(matches!(self.object_kind(), ObjKind::Task), "a task");
+        // SAFETY: a task's result slot, read atomically; a completed task keeps its result until it is converted.
+        let r = unsafe { task_result(self.0) };
+        (!r.is_null()).then(|| { inc(r); Obj(r, std::marker::PhantomData) })
+    }
+    /// Whether this task's action slot holds a scalar (including `Unit` or a failure marker).
+    #[inline(always)]
+    pub fn task_action_scalar(self) -> Option<usize> {
+        assert!(matches!(self.object_kind(), ObjKind::Task), "a task");
+        let a = unsafe { AtomicPtr::from_ptr(cell_fun(self.0)).load(Ordering::Acquire) };
+        is_scalar(a).then(|| unbx(a))
+    }
+    /// An owned handle to this task's current action object.
+    pub fn task_action_owned(self) -> Obj {
+        assert!(matches!(self.object_kind(), ObjKind::Task), "a task");
+        let a = unsafe { AtomicPtr::from_ptr(cell_fun(self.0)).load(Ordering::Acquire) };
+        inc(a);
+        Obj(a, std::marker::PhantomData)
+    }
+    /// Atomically replace this task's action with `action`, returning the previous one.
+    pub fn task_replace_action(self, action: Obj) -> Obj {
+        assert!(matches!(self.object_kind(), ObjKind::Task), "a task");
+        let prev = unsafe { AtomicPtr::from_ptr(cell_fun(self.0)).swap(action.into_raw(), Ordering::AcqRel) };
+        Obj(prev, std::marker::PhantomData)
+    }
+    /// Publish a scheduled task's result; return whether a foreign scheduler must be woken.
+    pub fn task_publish(self, value: Obj) -> bool {
+        assert!(matches!(self.object_kind(), ObjKind::Task), "a task");
+        let previous = unsafe { AtomicPtr::from_ptr(cell_val(self.0)).swap(value.into_raw(), Ordering::AcqRel) };
+        assert!(previous.is_null() || previous == OBSERVED_PENDING_TASK, "a task resolves once");
+        previous == OBSERVED_PENDING_TASK
+    }
+    /// Publish a local result only if nobody has observed the pending task.
+    pub fn task_try_publish_local(self, value: Obj) -> TaskLocalPublish {
+        assert!(matches!(self.object_kind(), ObjKind::Task), "a task");
+        let v = value.into_raw();
+        let res = unsafe { AtomicPtr::from_ptr(cell_val(self.0)).compare_exchange(ptr::null_mut(), v, Ordering::Release, Ordering::Acquire) };
+        match res {
+            Ok(_) => TaskLocalPublish::Published,
+            Err(current) if current == OBSERVED_PENDING_TASK => TaskLocalPublish::Observed(Obj(v, std::marker::PhantomData)),
+            Err(_) => { dec(v); TaskLocalPublish::AlreadyResolved }
+        }
+    }
+    /// Resolve a promise's result once; return whether a foreign scheduler must be woken, or `None` if resolved.
+    pub fn task_try_publish(self, value: Obj) -> Option<bool> {
+        assert!(self.heap_tag() == Some(TASK), "a task");
+        let v = value.into_raw();
+        let published = unsafe {
+            let slot = AtomicPtr::from_ptr(cell_val(self.0));
+            loop {
+                let previous = slot.load(Ordering::Acquire);
+                if !previous.is_null() && previous != OBSERVED_PENDING_TASK { break None; }
+                if slot.compare_exchange(previous, v, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                    break Some(previous == OBSERVED_PENDING_TASK);
+                }
+            }
+        };
+        if published.is_none() { dec(v); }
+        published
+    }
+    /// Mark a local task's result as converted to a lasting host value.
+    pub fn task_mark_result_converted(self) {
+        assert!(self.heap_tag() == Some(TASK), "a task");
+        unsafe { task_context(self.0).expect("a local task has a context").fetch_or(CONVERTED_TASK_RESULT, Ordering::Release); }
+    }
+    /// Mark a pending task as observed by a foreign runtime.
+    pub fn task_observe(self) {
+        assert!(self.heap_tag() == Some(TASK), "a task");
+        unsafe {
+            let _ = AtomicPtr::from_ptr(cell_val(self.0)).compare_exchange(ptr::null_mut(), OBSERVED_PENDING_TASK, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+    /// Whether this pending task has been observed by a foreign runtime.
+    pub fn task_has_foreign_observer(self) -> bool {
+        assert!(self.heap_tag() == Some(TASK), "a task");
+        unsafe { AtomicPtr::from_ptr(cell_val(self.0)).load(Ordering::Acquire) == OBSERVED_PENDING_TASK }
+    }
+    /// Replace the result of the completed, unconverted task of runtime `owner` (its only writer) with its conversion
+    /// `value`, stable or not: the result is lent only as owned copies ([`Ref::task_result_owned`]).
+    pub fn convert_task_result(self, owner: usize, value: Obj, stable: bool) {
+        assert!(self.heap_tag() == Some(TASK), "a task");
+        assert_eq!(self.task_owner(), owner, "a task result is converted on its owning runtime");
+        assert!(!self.task_state().converted, "a task result is converted once");
+        let v = value.into_raw();
+        unsafe {
+            let slot = AtomicPtr::from_ptr(cell_val(self.0));
+            let old = slot.load(Ordering::Acquire);
+            assert!(!old.is_null() && old != OBSERVED_PENDING_TASK, "a completed task has a result");
+            assert!(slot.compare_exchange(old, v, Ordering::AcqRel, Ordering::Acquire).is_ok(), "an unpublished task has one writer");
+            let flags = CONVERTED_TASK_RESULT | if stable { STABLE_TASK_RESULT } else { 0 };
+            task_context(self.0).unwrap().fetch_or(flags, Ordering::Release);
+            dec(old);
+        }
+    }
+}
+
+/// A new compound object of another's shape (a constructor's tag, size and scalars, an array's size, a closure's
+/// function and arity) whose object fields are set one by one ([`Shell::set`]), each a scalar until then: the shell can
+/// be shared while it is filled (a cycle through a mutable cell refers to it), and setting a field never releases an
+/// object another holder may be reading.
+pub struct Shell(Obj);
+
+impl Shell {
+    /// A shell of `r`'s shape, a constructor with object fields, an array or a closure.
+    #[inline]
+    pub fn of(r: Ref<'_>) -> Shell {
+        let o = r.0;
+        // SAFETY: a fresh object of `o`'s kind and size, its object fields scalars.
+        let copy = unsafe {
+            match r.heap_tag() {
+                Some(t) if t <= MAX_CTOR_TAG => {
+                    let size = (*o).cs_sz as usize;
+                    let n = ctor_num_objs(o);
+                    let scalar_off = layout::HEADER as usize + n * 8;
+                    let scalar_sz = size - scalar_off;
+                    let copy = alloc_ctor(t, n, scalar_sz);
+                    for i in 0..n { ctor_set(copy, i, bx(0)); }
+                    if scalar_sz > 0 {
+                        ptr::copy_nonoverlapping(o.cast::<u8>().add(scalar_off), copy.cast::<u8>().add(scalar_off), scalar_sz);
+                    }
+                    copy
+                }
+                Some(ARRAY) => {
+                    let n = array_size(o);
+                    let copy = alloc_array(n, n);
+                    for i in 0..n { *array_data(copy).add(i) = bx(0); }
+                    copy
+                }
+                Some(CLOSURE) => {
+                    let copy = alloc_closure(closure_fun(o), closure_arity(o) as u16, closure_fixed(o) as u16);
+                    for i in 0..closure_fixed(o) { *closure_args(copy).add(i) = bx(0); }
+                    copy
+                }
+                _ => misuse(&format!("a shell of {:?}", r.object_kind()), o),
+            }
+        };
+        Shell(Obj(copy, std::marker::PhantomData))
+    }
+    /// A reference to the shell, for holders that refer to it while it is filled.
+    #[inline(always)]
+    pub fn object(&self) -> Obj {
+        self.0.clone()
+    }
+    /// Set object field `i` (a constructor's, an array element, a closure's argument), a scalar until now, to `v`.
+    #[inline(always)]
+    pub fn set(&mut self, i: usize, v: Obj) {
+        let o = self.0.0;
+        // SAFETY: field `i` of the shell, within its size, a scalar so far: no object is released.
+        unsafe {
+            let t = tag(o);
+            let slot = if t <= MAX_CTOR_TAG {
+                assert!(i < ctor_num_objs(o));
+                ctor_objs(o).add(i)
+            } else if t == ARRAY {
+                assert!(i < array_size(o));
+                array_data(o).add(i)
+            } else {
+                assert!(i < closure_fixed(o));
+                closure_args(o).add(i)
+            };
+            assert!(is_scalar(*slot), "a shell's field is set once");
+            *slot = v.into_raw();
+        }
+    }
+    /// The filled object.
+    #[inline(always)]
+    pub fn finish(self) -> Obj {
+        self.0
+    }
+}
+
+/// References kept until the holder is dropped: what it holds stays alive as long as it, and so does what that holds
+/// through immutable edges (a held object has an owner besides the holder, so no code updates it in place), so both
+/// are borrowed for the holder's lifetime. Each object is held once ([`Holder::hold`]).
+#[derive(Default)]
+pub struct Holder {
+    held: std::cell::RefCell<rustc_hash::FxHashMap<usize, Obj>>,
+}
+
+impl Holder {
+    /// `o`, held from now on (once, however often it is given).
+    pub fn hold<'s>(&'s self, o: Ref<'_>) -> Ref<'s> {
+        if !o.is_scalar() {
+            self.held.borrow_mut().entry(o.0 as usize).or_insert_with(|| o.to_owned());
+        }
+        Ref(o.0, std::marker::PhantomData)
+    }
+    /// `o`, which the holder takes over (or drops, when it holds the object already).
+    pub fn keep<'s>(&'s self, o: Obj) -> Ref<'s> {
+        let r = o.0;
+        if !is_scalar(r) {
+            self.held.borrow_mut().entry(r as usize).or_insert(o);
+        }
+        Ref(r, std::marker::PhantomData)
+    }
+    /// Whether the holder holds `o`.
+    pub fn holds(&self, o: Ref<'_>) -> bool {
+        self.held.borrow().contains_key(&(o.0 as usize))
+    }
+    /// The held object at address `addr`, if the holder holds it.
+    pub fn get(&self, addr: usize) -> Option<Ref<'_>> {
+        self.held.borrow().get(&addr).map(|o| Ref(o.0, std::marker::PhantomData))
+    }
+    /// Release all held objects into an iterator (for deferred drop outside finalizers).
+    pub fn drain_objects(&mut self) -> impl Iterator<Item = Obj> + '_ {
+        self.held.get_mut().drain().map(|(_, o)| o)
+    }
+}
+
+impl Obj {
+    /// A new mutable cell (`ST.Ref`) of value `value`.
+    pub fn new_cell(value: Obj) -> Obj {
+        // SAFETY: a fresh cell, which takes the value over.
+        Obj(unsafe { alloc_cell(REF, value.into_raw(), bx(0)) }, std::marker::PhantomData)
+    }
+}
+
+impl Ref<'_> {
+    /// Set the unshared cell's value to `value` (`ST.Ref.set`); what it held was lent only as owned copies.
+    pub fn set_cell(self, value: Obj) {
+        assert!(self.heap_tag() == Some(REF) && self.ref_count() > 0, "an unshared cell");
+        // SAFETY: an unshared cell's value slot, written on its thread.
+        unsafe {
+            let old = std::mem::replace(&mut *cell_val(self.0), value.into_raw());
+            if !old.is_null() { dec(old); }
+        }
+    }
+    /// A cell's context (`set_cell_context`).
+    pub fn cell_context(self) -> usize {
+        assert!(matches!(self.heap_tag(), Some(REF | THUNK | PROMISE | TASK)), "a cell");
+        // SAFETY: a cell's context word.
+        unsafe { cell_context(self.0) }
+    }
+    /// Set a cell's context to `context`.
+    pub fn set_cell_context(self, context: usize) {
+        assert!(matches!(self.heap_tag(), Some(REF | THUNK)), "a cell");
+        // SAFETY: a cell's context word, written on its thread.
+        unsafe { set_cell_context(self.0, context) };
+    }
+}
+
+/// The types whose values include any external object: a host's handles stand for them ([`ExternalEntry::object_as`]).
+pub trait Hosted {}
+impl Hosted for crate::views::Expr {}
+impl Hosted for crate::views::Level {}
+
+impl ExternalEntry {
+    /// The entry's object as a `T`, which it is: an external object.
+    #[inline(always)]
+    pub fn object_as<T: Hosted>(&self) -> Ref<'_, T> {
+        Ref(self.ptr(), std::marker::PhantomData)
     }
 }

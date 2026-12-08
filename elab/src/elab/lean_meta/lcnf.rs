@@ -24,31 +24,28 @@ thread_local! {
 
 /// The name of declaration `d` (`d.name`: `Decl` extends `Signature`, whose first field is the name), unless a field
 /// is a host object or the field read is not a name (another layout of `Decl`), for which the loop's body compares.
-fn decl_name(d: Ref<'_>) -> Option<Ref<'_>> {
+fn decl_name(d: Ref<'_>) -> Option<Ref<'_, Name>> {
     let is_ctor = |o: Ref<'_>| matches!(o.object_kind(), ObjKind::Ctor(_));
     if !is_ctor(d) || d.num_objs() == 0 { return None; }
     let signature = d.field(0);
     if !is_ctor(signature) || signature.num_objs() == 0 { return None; }
-    let name = signature.field(0);
-    // `Name.anonymous` is the scalar 0; `.str` and `.num` are constructors 1 and 2 with two fields and the hash.
-    let is_name = if name.is_scalar() { name.unbox() == 0 } else { matches!(name.object_kind(), ObjKind::Ctor(1 | 2)) && name.num_objs() == 2 };
-    is_name.then_some(name)
+    signature.field(0).downcast::<Name>().ok()
 }
 
 /// The positions `k` in `start..size` of `decls` whose declaration is named `name`, in order, or `None` when a
 /// declaration has a field the index cannot read.
-fn matching(index: &mut Option<Index>, decls: Ref<'_, Array<Any>>, name: Ref<'_>, start: usize, size: usize) -> Option<SmallVec<[u32; 1]>> {
+fn matching(index: &mut Option<Index>, decls: Ref<'_, Array<Any>>, name: Ref<'_, Name>, start: usize, size: usize) -> Option<SmallVec<[u32; 1]>> {
     if index.as_ref().is_none_or(|i| !i.decls.borrow().same(decls)) {
         let mut by_hash: FxHashMap<u64, SmallVec<[u32; 1]>> = FxHashMap::default();
         for (k, d) in decls.iter().enumerate() {
-            by_hash.entry(lean_rt::name::name_hash(decl_name(d)?)).or_default().push(k as u32);
+            by_hash.entry(lean_rt::name::hash(decl_name(d)?)).or_default().push(k as u32);
         }
         *index = Some(Index { decls: decls.to_owned(), by_hash });
     }
     let index = index.as_ref().unwrap();
-    let candidates = index.by_hash.get(&lean_rt::name::name_hash(name)).map_or(&[][..], |c| &c[..]);
+    let candidates = index.by_hash.get(&lean_rt::name::hash(name)).map_or(&[][..], |c| &c[..]);
     Some(candidates.iter().copied().filter(|&k| {
-        (start..size).contains(&(k as usize)) && decls.get(k as usize).and_then(decl_name).is_some_and(|n| lean_rt::name::name_eq(name, n))
+        (start..size).contains(&(k as usize)) && decls.get(k as usize).and_then(decl_name).is_some_and(|n| lean_rt::name::eq(name, n))
     }).collect())
 }
 
@@ -58,7 +55,7 @@ lean_rt::prim! {
     /// the loop's own body (its IR, from that position to the next), and the others leave the state as the body would.
     fn eval_app_loop[C: Core](rt: MetaHost<C>) for lean_rt::overrides::LcnfFixedParamsEvalAppLoop => (name, args, decls, size, start, b, ctx, state) -> Obj<StateResult<Any, Any, Any>> {
         // Without an index, each position runs the body, which compares the names itself.
-        let found = INDEX.with(|i| matching(&mut i.borrow_mut(), decls, name.borrow().erase(), start, size))
+        let found = INDEX.with(|i| matching(&mut i.borrow_mut(), decls, name.borrow(), start, size))
             .unwrap_or_else(|| (start as u32..size.max(start) as u32).collect());
         let mut state = state;
         for k in found {

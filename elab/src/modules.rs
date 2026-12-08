@@ -3,6 +3,7 @@
 //!
 //! `importModulesCore` loads private data throughout the import graph of a legacy file. A module-system file
 //! sees an import's private declarations only through an uninterrupted chain of `import all` edges.
+#![forbid(unsafe_code)]
 use crate::env::{Const, Env, Kind};
 use crate::name::{Name, Names, NameDelta};
 use rustc_hash::FxHashMap;
@@ -832,7 +833,7 @@ mod tests {
         lane.push_lazy_const(ma, 1, Exported::Axiom);
         let ax_lane = lane.as_seen(&view, 1, &c_bar).expect("lane axiom");
         assert_eq!(ax_lane.name, bar);
-        assert!(left.axioms.cache.borrow().by_idx.get(&1).is_none());
+        assert!(left.axioms.cache.by_idx.borrow().get(&1).is_none());
     }
 }
 
@@ -942,13 +943,14 @@ pub enum Exported {
     Absent,
 }
 
-/// Append-only cache of materialized axiom views (`Box<Const>` has a stable heap address while the cache lives).
-/// Entries are keyed by constant index; if sibling branches reuse the same index for distinct constants,
-/// mismatches fall back to `overflow` rather than returning another branch's axiom view.
+/// Append-only cache of materialized axiom views. Entries are keyed by constant index; if sibling branches
+/// reuse the same index for distinct constants, mismatches fall back to `overflow` rather than returning
+/// another branch's axiom view.
 #[derive(Default)]
 struct AxiomCache {
-    by_idx: FxHashMap<u32, Box<Const>>,
-    overflow: Vec<Box<Const>>,
+    entries: crate::expr::ChunkedArena<Const, 8>,
+    by_idx: std::cell::RefCell<FxHashMap<u32, usize>>,
+    overflow: std::cell::RefCell<Vec<usize>>,
 }
 
 impl AxiomCache {
@@ -958,30 +960,32 @@ impl AxiomCache {
             && cached.lparams == c.lparams
     }
     #[inline]
-    fn get_matching(&self, i: u32, c: &Const) -> Option<*const Const> {
-        if let Some(entry) = self.by_idx.get(&i) && Self::matches(entry, c) {
-            return Some(&**entry);
+    fn get_matching(&self, i: u32, c: &Const) -> Option<&Const> {
+        if let Some(&slot) = self.by_idx.borrow().get(&i) {
+            let entry = self.entries.get(slot);
+            if Self::matches(entry, c) {
+                return Some(entry);
+            }
         }
-        self.overflow.iter().find(|entry| Self::matches(entry, c)).map(|entry| &**entry as *const Const)
+        let slot = self.overflow.borrow().iter().copied().find(|&slot| Self::matches(self.entries.get(slot), c))?;
+        Some(self.entries.get(slot))
     }
-    fn get_or_insert(&mut self, i: u32, c: &Const) -> *const Const {
-        match self.by_idx.entry(i) {
-            std::collections::hash_map::Entry::Occupied(e) => {
-                let entry = e.into_mut();
-                if Self::matches(entry, c) {
-                    return &**entry;
-                }
-            }
+    fn get_or_insert(&self, i: u32, c: &Const) -> &Const {
+        if let Some(entry) = self.get_matching(i, c) {
+            return entry;
+        }
+        let slot = self.entries.push_shared(c.exported_axiom());
+        let mut by_idx = self.by_idx.borrow_mut();
+        match by_idx.entry(i) {
             std::collections::hash_map::Entry::Vacant(e) => {
-                let entry = e.insert(Box::new(c.exported_axiom()));
-                return &**entry;
+                e.insert(slot);
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {
+                drop(by_idx);
+                self.overflow.borrow_mut().push(slot);
             }
         }
-        if let Some(entry) = self.overflow.iter().find(|entry| Self::matches(entry, c)) {
-            return &**entry;
-        }
-        self.overflow.push(Box::new(c.exported_axiom()));
-        &**self.overflow.last().unwrap()
+        self.entries.get(slot)
     }
 }
 
@@ -992,9 +996,9 @@ impl AxiomCache {
 struct Axioms {
     base: crate::shared::Shared<FxHashMap<u32, Const>>,
     deferred: Option<crate::shared::Shared<AxiomViews>>,
-    cache: std::rc::Rc<std::cell::RefCell<AxiomCache>>,
+    cache: std::rc::Rc<AxiomCache>,
     /// Per-lane side cache for deferred axiom views so forked lanes do not write into inherited pages.
-    lane: Option<std::rc::Rc<std::cell::RefCell<AxiomCache>>>,
+    lane: Option<std::rc::Rc<AxiomCache>>,
 }
 
 /// Dependency constant positions are dense; the index holds only positions exported as axioms.
@@ -1069,17 +1073,14 @@ impl Axioms {
     #[cold]
     #[inline(never)]
     fn materialize_cached(&self, i: u32, c: &Const) -> &Const {
-        let ptr: *const Const = if let Some(lane) = &self.lane {
-            if let Some(p) = self.cache.borrow().get_matching(i, c) {
-                p
-            } else {
-                lane.borrow_mut().get_or_insert(i, c)
+        if let Some(lane) = &self.lane {
+            if let Some(v) = self.cache.get_matching(i, c) {
+                return v;
             }
+            lane.get_or_insert(i, c)
         } else {
-            self.cache.borrow_mut().get_or_insert(i, c)
-        };
-        // SAFETY: `Box<Const>` has a stable heap address and entries are never removed or replaced while `self` lives.
-        unsafe { &*ptr }
+            self.cache.get_or_insert(i, c)
+        }
     }
     fn keys(&self) -> impl Iterator<Item = u32> {
         self.base.keys().copied().chain(self.deferred.iter().flat_map(|views| views.keys()))

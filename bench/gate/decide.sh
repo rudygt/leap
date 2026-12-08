@@ -7,7 +7,7 @@
 set -euo pipefail
 batch=$1 what=$2
 shift 2
-bdir=$HOME/code/leap-scratch/gates/batch-$batch
+bdir=$HOME/code/leap-scratch/remote/gate-queue/batches/$batch
 [ -s "$bdir/candidates" ] || { echo "decide: no batch $batch" >&2; exit 2; }
 full() { grep -m1 "^$1" "$bdir/candidates" || { echo "decide: $1 is no candidate of batch $batch" >&2; exit 2; }; }
 case $what in

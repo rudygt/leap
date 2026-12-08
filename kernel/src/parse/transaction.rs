@@ -97,9 +97,9 @@ mod tests {
             }],
         })).unwrap();
         i.flush().unwrap();
-        let (old, var) = (0..i.t.nodes.len()).find_map(|index| {
-            match i.t.nodes[index] {
-                Node::Free(var) => Some((index, var)),
+        let (old, var) = (0..i.t.node_len()).find_map(|index| {
+            match i.t.view_node(index as u32) {
+                crate::term::NodeView::Free(var) => Some((index, var)),
                 _ => None,
             }
         }).expect("constructor checking retains opened local syntax");
@@ -107,13 +107,13 @@ mod tests {
         let checkpoint = i.checkpoint().unwrap();
         i.rollback(checkpoint).unwrap();
         assert_eq!(i.t.checkpoint(), saved);
-        assert!(matches!(i.t.nodes[old], Node::Free(found) if found == var));
+        assert!(matches!(i.t.view_node(old as u32), crate::term::NodeView::Free(found) if found == var));
         assert_eq!(i.t.free_names.get(&(var, 0, 0)), Some(old as u32));
         let fresh = i.t.node(Node::Free(var));
         assert_eq!(fresh as usize, old);
         assert_eq!(i.t.checkpoint(), saved);
-        assert!(matches!(i.t.nodes[old], Node::Free(found) if found == var));
-        assert!(matches!(i.t.nodes[fresh as usize], Node::Free(found) if found == var));
+        assert!(matches!(i.t.view_node(old as u32), crate::term::NodeView::Free(found) if found == var));
+        assert!(matches!(i.t.view_node(fresh), crate::term::NodeView::Free(found) if found == var));
         assert!(i.env.get(name).is_ok() && i.env.get(ctor).is_ok());
     }
 
@@ -133,7 +133,7 @@ mod tests {
         assert_eq!(i.t.free_names.get(&(2, 0, 0)), None);
         assert_eq!(i.t.free_variable(3).unwrap(), outer_local);
         assert_eq!(i.t.free_variable(2).unwrap(), inner_local);
-        assert!(matches!(i.t.nodes[inner_local as usize], Node::Free(2)));
+        assert!(matches!(i.t.view_node(inner_local), crate::term::NodeView::Free(2)));
     }
 
     #[test]
@@ -306,9 +306,9 @@ mod tests {
         i.names.insert(Index::Small(5), 55);
         i.names.insert(Index::Small(100), 100);
         i.rollback(cp).unwrap();
-        assert_eq!(i.names.dense, vec![0]);
+        assert_eq!(i.names.dense_values(), vec![0]);
         assert_eq!(i.names.sparse.len(), 1);
-        assert_eq!(i.names.get(&Index::Small(5)), Some(&50));
+        assert_eq!(i.names.get(&Index::Small(5)), Some(50));
     }
 
     #[test]
@@ -340,10 +340,10 @@ mod tests {
         assert_eq!((i.t.checkpoint(), i.env.names().len(), i.dependencies.values()), prefix);
         assert_eq!(i.count, 0);
         assert_eq!(i.env.decls().len(), 0);
-        assert_eq!(i.names.dense, vec![0]);
-        assert_eq!(i.names.get(&Index::Small(9)), Some(&90));
-        assert_eq!(i.levels.dense, vec![0]);
-        assert!(i.exprs.dense.is_empty());
+        assert_eq!(i.names.dense_values(), vec![0]);
+        assert_eq!(i.names.get(&Index::Small(9)), Some(90));
+        assert_eq!(i.levels.dense_values(), vec![0]);
+        assert_eq!(i.exprs.len(), 0);
         assert!(i.transaction.is_none());
     }
 
@@ -365,7 +365,7 @@ mod tests {
         i.names.insert(Index::Small(2), 20);
         i.rollback(inner).unwrap();
         assert_eq!((i.t.checkpoint(), i.env.names().len(), i.dependencies.values()), prefix);
-        assert_eq!(i.names.dense, vec![0, 10]);
+        assert_eq!(i.names.dense_values(), vec![0, 10]);
         assert!(i.env.name_map().get("B").is_none());
         let c = i.env.name("C");
         i.declare(definition(c, ty, prop)).unwrap();
@@ -597,6 +597,9 @@ impl Input {
         }
         self.dependencies.truncate(checkpoint.dependencies);
         self.expr_param_ok.clear();
+        self.stream_memo.param_ok.clear();
+        self.stream_memo.deps_ok.clear();
+        self.recording_deps = false;
         self.level_masks.clear();
         self.count = checkpoint.count;
         self.string_package = checkpoint.string_package;

@@ -342,10 +342,10 @@ fn generated_recursors_are_readable_through_public_handles() {
     assert_eq!(rules.len(), 1);
     assert_eq!((rules[0].ctor, rules[0].nfields), (mk, 0));
     assert!(matches!(
-        *input.get_node(rules[0].rhs),
+        input.get_node(rules[0].rhs),
         Node::Lam(..)
     ));
-    assert!(matches!(*input.get_node(d.ty), Node::Pi(..)));
+    assert!(matches!(input.get_node(d.ty), Node::Pi(..)));
 }
 
 #[test]

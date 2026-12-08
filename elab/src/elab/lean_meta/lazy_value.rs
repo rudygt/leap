@@ -24,16 +24,19 @@ pub(in crate::elab::lean_meta) const K_LAZY_EXPR: usize = 20;
 pub(in crate::elab::lean_meta) const DEFINITION: usize = 0;
 pub(in crate::elab::lean_meta) const OPAQUE: usize = 1;
 pub(in crate::elab::lean_meta) const THEOREM: usize = 2;
+pub(in crate::elab::lean_meta) const TYPE: usize = 3;
 
-/// A lazy value: the artifact node of mapped module `source.0` it decodes from, and Lean's own persistent `Expr` of it
-/// once something observed it.
+/// A lazy value or type: the artifact node of mapped module `source.0` it decodes from, and Lean's own persistent
+/// `Expr` of it once something observed it (values; types delegate to the runtime's lasting `K_EXPR` handle).
 pub(in crate::elab::lean_meta) struct LazyValue {
-    /// The mapped module's index where the root was made, and the node of the value in its constants section.
+    /// The mapped module's index where the root was made, and the node of the expression in its constants section.
     source: (u32, u32),
-    /// The artifact of that section: another runtime's environment finds its own mapped module of it by this.
-    artifact: crate::artifact::Hash,
-    kind: usize,
-    built: std::sync::OnceLock<Ref<'static>>,
+    /// Compact process-wide id of that section's artifact hash: another runtime finds its mapped module by this.
+    artifact_id: u32,
+    kind: u8,
+    /// `(owner_id, persisted_ref)`: `0` for a runtime-independent genuine `Expr` (values), or the creating
+    /// runtime's `tasks.owner_id()` for a persistent lasting `K_EXPR` handle (types).
+    built: std::sync::OnceLock<(usize, Ref<'static>)>,
 }
 
 impl ExternalKind for LazyValue {
@@ -44,44 +47,70 @@ impl StandIn for LazyValue {
     type For = lean_rt::views::Expr;
 }
 
-/// Probe: roots made by value kind; values decoded for native use, and Lean objects built, inside a declaration or not;
+/// Probe: roots made by kind; expressions decoded for native use, and Lean objects built, inside a declaration or not;
 /// persisted rows those decodes inserted.
 #[derive(Default, Debug, Clone, Copy, serde::Serialize)]
 pub(in crate::elab::lean_meta) struct LazyValues {
-    pub made: [usize; 3],
-    pub decoded: [usize; 3],
-    pub decoded_in_declaration: [usize; 3],
-    pub built: [usize; 3],
-    pub rows: [usize; 3],
+    pub made: [usize; 4],
+    pub decoded: [usize; 4],
+    pub decoded_in_declaration: [usize; 4],
+    pub built: [usize; 4],
+    pub rows: [usize; 4],
 }
 
-/// A lazy root for the value at node `node` of mapped module `m`, of kind `kind` ([`DEFINITION`], [`OPAQUE`],
-/// [`THEOREM`]): owned.
+/// A lazy root for the expression at node `node` of mapped module `m`, of kind `kind` ([`DEFINITION`], [`OPAQUE`],
+/// [`THEOREM`], [`TYPE`]): owned.
 pub(in crate::elab::lean_meta) fn make<C: Core>(h: &mut H<C>, (m, node): (u32, u32), kind: usize) -> Obj {
     h.exts.lazy_values.made[kind] += 1;
-    let artifact = *h.elab_ref().m.env().mapped_module(m).artifact();
-    Obj::<External<LazyValue>>::new_persistent(LazyValue { source: (m, node), artifact, kind, built: Default::default() }).to_owned().erase()
+    let artifact_id = h.elab_ref().m.env().mapped_module(m).artifact_id();
+    Obj::<External<LazyValue>>::new_persistent(LazyValue {
+        source: (m, node),
+        artifact_id,
+        kind: kind as u8,
+        built: Default::default(),
+    }).to_owned().erase()
 }
 
 /// The index of this runtime's mapped module of the root's artifact: the one it was made with when that is still it,
-/// else found by the artifact's hash.
+/// else found by the artifact's id.
 fn module<C: Core>(h: &mut H<C>, l: &LazyValue) -> u32 {
     let env = h.elab_ref().m.env();
     let m = l.source.0;
-    if (m as usize) < env.mapped_len() && *env.mapped_module(m).artifact() == l.artifact {
+    if (m as usize) < env.mapped_len() && env.mapped_module(m).artifact_id() == l.artifact_id {
         return m;
     }
-    (0..env.mapped_len() as u32).find(|&k| *env.mapped_module(k).artifact() == l.artifact)
-        .unwrap_or_else(|| panic!("a lazy value of artifact {}, which this process has not loaded", crate::artifact::hex(&l.artifact)))
+    (0..env.mapped_len() as u32).find(|&k| env.mapped_module(k).artifact_id() == l.artifact_id)
+        .unwrap_or_else(|| panic!(
+            "a lazy value of artifact {}, which this process has not loaded",
+            crate::artifact::hex(&crate::env::artifact_hash(l.artifact_id)),
+        ))
 }
 
-/// The store term of the value lazy root `o` stands for, decoded into the shared persisted store; `None` for another
-/// object.
+/// Whether `o` is a lazy constant-type root (`TYPE`), which resolves through the runtime's lasting `K_EXPR` handle
+/// rather than materializing a plain Lean `Expr` graph.
+#[inline(always)]
+pub(in crate::elab::lean_meta) fn is_type(o: Ref) -> bool {
+    o.external::<LazyValue>().is_some_and(|l| l.get().kind == TYPE as u8)
+}
+
+/// The store term of a lazy constant-type root `o`, decoded into the shared persisted store; `None` for any other
+/// object (including lazy value roots).
+#[inline(always)]
+pub(in crate::elab::lean_meta) fn type_term<C: Core>(h: &mut H<C>, o: Ref) -> Option<Expr> {
+    let l = o.external::<LazyValue>()?.get();
+    (l.kind == TYPE as u8).then(|| decode(h, l))
+}
+
+/// The store term of the lazy expression root `o` stands for, decoded into the shared persisted store; `None` for
+/// another object.
+#[inline(always)]
 pub(in crate::elab::lean_meta) fn term<C: Core>(h: &mut H<C>, o: Ref) -> Option<Expr> {
     let l = o.external::<LazyValue>()?;
     Some(decode(h, l.get()))
 }
 
+#[cold]
+#[inline(never)]
 fn decode<C: Core>(h: &mut H<C>, l: &LazyValue) -> Expr {
     let (m, node) = (module(h, l), l.source.1);
     let (e, rows, inside) = {
@@ -93,34 +122,62 @@ fn decode<C: Core>(h: &mut H<C>, l: &LazyValue) -> Expr {
     };
     let stats = &mut h.exts.lazy_values;
     if rows > 0 {
-        stats.decoded[l.kind] += 1;
-        stats.rows[l.kind] += rows;
+        let kind = l.kind as usize;
+        stats.decoded[kind] += 1;
+        stats.rows[kind] += rows;
         if inside {
-            stats.decoded_in_declaration[l.kind] += 1;
+            stats.decoded_in_declaration[kind] += 1;
         }
     }
     e
 }
 
-/// `o`, or, for a lazy value root, Lean's own persistent `Expr` of its value, built on first use and kept by the root.
+/// `o`, or for a lazy value root Lean's own persistent `Expr`, or for a lazy constant-type root a persistent lasting
+/// `K_EXPR` handle owned by this runtime (kept alive by the root so `collect_lasting` never sweeps its slot).
+#[inline(always)]
 pub(in crate::elab::lean_meta) fn resolve<'a, C: Core>(rt: &mut Rt<H<C>>, o: Ref<'a>) -> R<Ref<'a>> {
     match o.external::<LazyValue>() {
-        Some(l) => built(rt, l.get()),
+        Some(l) => built(rt, o.addr(), l.get()),
         None => Ok(o),
     }
 }
 
-fn built<'a, C: Core>(rt: &mut Rt<H<C>>, l: &'a LazyValue) -> R<Ref<'a>> {
-    if let Some(&b) = l.built.get() {
+#[inline(never)]
+fn built<'a, C: Core>(rt: &mut Rt<H<C>>, addr: usize, l: &'a LazyValue) -> R<Ref<'a>> {
+    if l.kind == TYPE as u8 {
+        let owner = rt.tasks.owner_id();
+        if let Some(&(cached_owner, b)) = l.built.get() {
+            if cached_owner == owner {
+                return Ok(b);
+            }
+            if let Some(&b) = rt.host.exts.foreign_lazy_types.get(&addr) {
+                return Ok(b);
+            }
+            let e = decode(&mut rt.host, l);
+            let b = handles::term(&mut rt.host, e).erase().persist();
+            rt.host.exts.foreign_lazy_types.insert(addr, b);
+            return Ok(b);
+        }
+        let e = decode(&mut rt.host, l);
+        let mut handle = Some(handles::term(&mut rt.host, e).erase());
+        let &(cached_owner, b) = l.built.get_or_init(|| (owner, handle.take().expect("a handle").persist()));
+        if cached_owner == owner {
+            return Ok(b);
+        }
+        let b = handle.take().unwrap_or_else(|| handles::term(&mut rt.host, e).erase()).persist();
+        rt.host.exts.foreign_lazy_types.insert(addr, b);
+        return Ok(b);
+    }
+    if let Some(&(_, b)) = l.built.get() {
         return Ok(b);
     }
     let e = decode(&mut rt.host, l);
     let mut graph = Some(genuine(rt, e)?);
     // Only the initialization that wins makes its graph persistent: another thread's graph of the same value, built
     // meanwhile, stays owned and is dropped here.
-    let b = *l.built.get_or_init(|| graph.take().expect("a graph").persist());
+    let &(_, b) = l.built.get_or_init(|| (0, graph.take().expect("a graph").persist()));
     if graph.is_none() {
-        rt.host.exts.lazy_values.built[l.kind] += 1;
+        rt.host.exts.lazy_values.built[l.kind as usize] += 1;
     }
     Ok(b)
 }
@@ -229,4 +286,105 @@ fn level_list<C: Core>(rt: &mut Rt<H<C>>, levels: &mut rustc_hash::FxHashMap<u32
     let us = rt.elab().m.st_ref().lv.list_get(us).to_vec();
     let items = us.into_iter().map(|u| level(rt, levels, u)).collect::<R<Vec<_>>>()?;
     Ok(items.into_iter().rev().fold(Obj::scalar(0), |tail, u| Obj::ctor(1, [u, tail], 0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meta::Meta as Native;
+
+    #[test]
+    #[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
+    fn lazy_type_roots_decode_on_demand_and_match_lasting_handles() {
+        std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| {
+            super::super::set_imports(&["Lean".into()]);
+            let mut layer = super::super::Meta::<Native>::load().expect("meta image");
+            let mut elab = crate::elab::Elab::new(Native::new(
+                crate::env::Store::empty(),
+                crate::env::Env::new(Vec::new()),
+                crate::info::Info::default(),
+            ));
+            let nat_name = elab.m.st().names.of("Nat");
+            let nat = elab.m.st().cnst(nat_name, &[]);
+            let x_name = elab.m.st().names.of("x");
+            let b0 = elab.m.st().bvar(0);
+            let f_name = elab.m.st().names.of("LazyType.F");
+            let f_const = elab.m.st().cnst(f_name, &[]);
+            let body = elab.m.st().app(f_const, b0);
+            let pi_ty = elab.m.st().pi(x_name, crate::expr::BI::Implicit, nat, body);
+            let untouched_name = elab.m.st().names.of("LazyType.Untouched");
+            let untouched_ty = elab.m.st().cnst(untouched_name, &[]);
+            let c1 = crate::env::Const {
+                name: elab.m.st().names.of("LazyType.decl1"),
+                lparams: vec![],
+                ty: pi_ty,
+                unsafe_: false,
+                kind: crate::env::Kind::Axiom,
+            };
+            let c2 = crate::env::Const {
+                name: elab.m.st().names.of("LazyType.decl2"),
+                lparams: vec![],
+                ty: untouched_ty,
+                unsafe_: false,
+                kind: crate::env::Kind::Axiom,
+            };
+            let bytes = crate::build::const_section::write(&elab.m.st, &[&c1, &c2], &crate::env::Env::new(Vec::new()));
+            let dir = std::env::temp_dir().join(format!("lazy-type-test-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("types.section");
+            std::fs::write(&path, &bytes).unwrap();
+            let m = elab.m.env.add_mapped_module(crate::env::MappedModule::deferred(path.clone(), 0, bytes.len(), [7u8; 32]));
+            // Decode into a fresh store so neither type is already persisted.
+            let mut reader = crate::elab::Elab::new(Native::new(
+                crate::env::Store::empty(),
+                crate::env::Env::new(Vec::new()),
+                crate::info::Info::default(),
+            ));
+            let rm = reader.m.env.add_mapped_module(crate::env::MappedModule::deferred(path, 0, bytes.len(), [7u8; 32]));
+            let persisted_before = reader.m.st.ex.persisted_len();
+            let (_, ty1_node, _) = reader.m.env.decode_lazy_shell(&reader.m.st, (rm, 0));
+            let (_, ty2_node, _) = reader.m.env.decode_lazy_shell(&reader.m.st, (rm, 1));
+            assert_eq!(reader.m.st.ex.persisted_len(), persisted_before, "decode_lazy_shell must not decode types");
+            let _ = m;
+
+            layer.rt.host.set_test_elab(&mut reader);
+            let rt = &mut layer.rt;
+            let root1 = make(&mut rt.host, (rm, ty1_node), TYPE);
+            let root2 = make(&mut rt.host, (rm, ty2_node), TYPE);
+            assert_eq!(rt.elab().m.st_ref().ex.persisted_len(), persisted_before, "creating lazy type roots must not decode");
+            assert_eq!(rt.host.exts.lazy_values.decoded[TYPE], 0);
+
+            // Inspect root1 through every handle path; root2 stays untouched.
+            assert_eq!(handles::case_tag(rt, root1.borrow()).unwrap(), handles::tags::FORALL);
+            assert_eq!(rt.host.exts.lazy_values.decoded[TYPE], 1);
+            assert_eq!(rt.host.exts.lazy_values.built[TYPE], 0, "lazy type must not build genuine Lean Expr");
+            let e1 = handles::expr_handle(&mut rt.host, root1.borrow()).unwrap().expect("decoded type");
+            let handle1 = handles::term(&mut rt.host, e1);
+            assert_eq!(handles::expr_flags(rt, root1.borrow()).unwrap(), handles::expr_flags(rt, handle1.borrow().erase()).unwrap());
+            assert_eq!(handles::expr_range(rt, root1.borrow()).unwrap(), handles::expr_range(rt, handle1.borrow().erase()).unwrap());
+            assert_eq!(handles::sproj(rt, root1.borrow(), 3, 8).unwrap(), handles::sproj(rt, handle1.borrow().erase(), 3, 8).unwrap());
+            assert_eq!(handles::expr_data(rt, root1.borrow()).unwrap(), handles::expr_data(rt, handle1.borrow().erase()).unwrap());
+            let dom_lazy = handles::proj(rt, root1.borrow(), 1).unwrap().to_owned();
+            let dom_handle = handles::proj(rt, handle1.borrow().erase(), 1).unwrap().to_owned();
+            assert_eq!(handles::to_expr(&mut rt.host, dom_lazy.borrow()).unwrap(), handles::to_expr(&mut rt.host, dom_handle.borrow()).unwrap());
+            // The TYPE root keeps its persistent lasting handle alive across `collect_lasting`.
+            drop(handle1);
+            rt.host.hs.collect_lasting();
+            let dom_after_gc = handles::proj(rt, root1.borrow(), 1).unwrap().to_owned();
+            assert_eq!(handles::to_expr(&mut rt.host, dom_after_gc.borrow()).unwrap(), handles::to_expr(&mut rt.host, dom_lazy.borrow()).unwrap());
+            let handle1 = handles::term(&mut rt.host, e1);
+            let body_lazy = handles::proj(rt, root1.borrow(), 2).unwrap().to_owned();
+            let body_handle = handles::proj(rt, handle1.borrow().erase(), 2).unwrap().to_owned();
+            assert_eq!(handles::to_expr(&mut rt.host, body_lazy.borrow()).unwrap(), handles::to_expr(&mut rt.host, body_handle.borrow()).unwrap());
+            let native1 = handles::native_term(rt, root1.borrow()).unwrap();
+            assert!(!native1.borrow().is_external());
+            assert_eq!(rt.host.exts.lazy_values.built[TYPE], 0, "lazy type must stay handle-backed");
+            // Untouched root2 still never decoded.
+            assert_eq!(rt.host.exts.lazy_values.decoded[TYPE], 1);
+            drop((root1, root2, handle1, dom_lazy, dom_handle, body_lazy, body_handle, native1));
+            rt.host.hs.end_declaration();
+            rt.host.set_test_elab(std::ptr::null_mut());
+            let _ = std::fs::remove_dir_all(&dir);
+        }).unwrap().join().unwrap();
+    }
 }

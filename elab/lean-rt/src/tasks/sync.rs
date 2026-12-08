@@ -2,6 +2,7 @@
 //! `std::mutex` and friends in stock). Each is a reference cell whose value is its state: a mutex its holder, a
 //! recursive one its holder and depth, a shared one its writer or its number of readers. A task that cannot take one
 //! waits ([`super::block`]); a release wakes the tasks waiting on it.
+#![forbid(unsafe_code)]
 use super::{block, running, wake};
 use crate::interp::{Host, R, Rt};
 use crate::obj::*;
@@ -20,10 +21,10 @@ impl Waits {
 }
 
 fn state(m: Ref) -> usize {
-    unsafe { unbx(*cell_val(m.raw())) }
+    m.read_scalar_cell()
 }
 fn set_state(m: Ref, v: usize) {
-    unsafe { *cell_val(m.raw()) = bx(v) }
+    m.write_scalar_cell(v);
 }
 /// The running fiber as a holder: never 0, the state of a free mutex.
 fn me<H: Host>(rt: &mut Rt<H>) -> usize {
@@ -32,7 +33,7 @@ fn me<H: Host>(rt: &mut Rt<H>) -> usize {
 /// Wait until something wakes the running task, as one of `m`'s waiters.
 fn wait_on<H: Host>(rt: &mut Rt<H>, m: Ref) -> R<()> {
     let f = running(rt);
-    let address = m.raw() as usize;
+    let address = m.addr();
     rt.tasks.sync.0.entry(address).or_default().push_back(f);
     let result = block(rt);
     if let Some(waiters) = rt.tasks.sync.0.get_mut(&address) {
@@ -45,7 +46,7 @@ fn wait_on<H: Host>(rt: &mut Rt<H>, m: Ref) -> R<()> {
 }
 /// Wake the first task waiting on `m`, or all of them.
 fn wake_waiting<H: Host>(rt: &mut Rt<H>, m: Ref, all: bool) {
-    let key = m.raw() as usize;
+    let key = m.addr();
     let woken: Vec<usize> = match rt.tasks.sync.0.get_mut(&key) {
         Some(q) if all => q.drain(..).collect(),
         Some(q) => q.pop_front().into_iter().collect(),
@@ -62,7 +63,7 @@ fn wake_waiting<H: Host>(rt: &mut Rt<H>, m: Ref, all: bool) {
 crate::prim! {
     /// `Std.BaseMutex.new`, `Std.BaseRecursiveMutex.new`, `Std.BaseSharedMutex.new` and `Std.Condvar.new`: free.
     pub(crate) fn mutex_new(rt, _w: Erased) -> Obj {
-        Ok(unsafe { Obj::from_raw(cell(rt, REF, bx(0), bx(0))) })
+        Ok(cell(rt, REF, Obj::scalar(0), Obj::scalar(0)))
     }
 }
 pub(crate) use mutex_new as condvar_new;

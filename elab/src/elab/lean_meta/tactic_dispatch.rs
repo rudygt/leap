@@ -32,8 +32,8 @@ impl<C: Core> Meta<C> {
     }
 
     fn tactic_handler(&mut self, kind: &str, f: u32, core: bool, stx: &Stx, goals: &mut Goals) -> R<Option<R<()>>> {
-        let core_state = self.rt.host.core_state.get();
-        if let Some(s) = core_state { frame::take_macro_scope(s).map_err(|Trap(s)| Ex::error(s))?; }
+        let core_state = self.rt.host.core_state();
+        if let Some(s) = &core_state { frame::take_macro_scope(s.borrow()).map_err(|Trap(s)| Ex::error(s))?; }
         let caller = self.rt.host.sync.suspend();
         let tactic = syntax::to_lean_owned(&mut self.rt.host, stx);
         let reference = if stx.head_pos().is_some() {
@@ -49,7 +49,7 @@ impl<C: Core> Meta<C> {
         let el = self.rt.elab();
         el.m.set_transparency(transparency);
         el.m.set_lctx(lctx);
-        if let Some(s) = core_state { frame::give_macro_scope(&mut self.rt, s).map_err(crate::meta::Ex::trap)?; }
+        if let Some(s) = &core_state { frame::give_macro_scope(&mut self.rt, s.borrow()).map_err(crate::meta::Ex::trap)?; }
         Ok(result?.map(|out| {
             *goals = out.goals;
             out.result
@@ -61,7 +61,7 @@ impl<C: Core> Meta<C> {
     /// Lean's tactic handler search for `stx` (`evalTactic`'s `expandEval`): the macros, then the tactic elaborators
     /// of its kind, each tried in order on the elaborator the layer works for.
     pub(super) fn lean_meta_tactic_go(&mut self, kind: &str, stx: &Stx, goals: &mut Goals) -> Option<R<()>> {
-        let key = NameKey(syntax::lean_name(&mut self.rt.host, stx.kind()));
+        let key = NameKey::of(syntax::lean_name_ref(&mut self.rt.host, stx.kind()));
         let locals = self.rt.elab().module_macros_for(stx.kind());
         let mut entries = Vec::new();
         let table = std::mem::take(&mut self.rt.host.macros);

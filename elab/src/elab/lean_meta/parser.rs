@@ -9,7 +9,7 @@
 //! enclosing parse and the cacheable fields from the context supplied by Lean.
 #![forbid(unsafe_code)]
 use super::lend::Lend;
-use super::syntax::{lean_name, native_name_ref};
+use super::syntax::{lean_name_ref, native_name_ref};
 use super::{Meta, MetaHost};
 use crate::core::Core;
 use crate::elab::Elab;
@@ -111,10 +111,10 @@ pub fn eval_parser<C: Core>(e: &mut Elab<C>, parser: LeanParser, args: &[Obj]) -
     let rt = &mut m.rt;
     let obj = match parser {
         LeanParser::Declaration(decl) => {
-            let n = lean_name(&mut rt.host, decl);
-            let f = rt.fun_id(n);
+            let n = lean_name_ref(&mut rt.host, decl);
+            let f = rt.fun_id_of(n);
             if rt.arity(f).is_none() && !H::<C>::resolve(rt, f).map_err(msg)? {
-                return Err(format!("no IR for parser {}", lean_rt::name::name_string(n)));
+                return Err(format!("no IR for parser {}", lean_rt::name::to_string(n)));
             }
             rt.call_objs(f, args.to_vec()).map_err(msg)?
         }

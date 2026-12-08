@@ -6,8 +6,9 @@ pub(super) struct ImageRanges {
     generation: usize,
     exports: Vec<(usize, usize)>,
     ranges: Vec<(usize, usize)>,
-    hit: (usize, usize),
-    miss: (usize, usize),
+    /// Cached `(lo, len)` hit and miss intervals: `address.wrapping_sub(lo) < len` is a single branch.
+    hit: [(usize, usize); 2],
+    miss: [(usize, usize); 2],
 }
 
 impl ImageRanges {
@@ -21,31 +22,82 @@ impl ImageRanges {
 
     /// A build module's published entry region contains only immutable serialized data.
     pub(super) fn insert_export(&mut self, begin: usize, size: usize) {
-        let range = (begin, begin + size);
+        if size == 0 { return; }
+        let end = begin + size;
+        let range = (begin, end);
         self.exports.push(range);
         let pos = self.ranges.partition_point(|r| r.0 < begin);
-        self.ranges.insert(pos, range);
-        self.miss = (0, 0);
+        if pos > 0 && begin <= self.ranges[pos - 1].1 {
+            self.ranges[pos - 1].1 = self.ranges[pos - 1].1.max(end);
+            while pos < self.ranges.len() && self.ranges[pos].0 <= self.ranges[pos - 1].1 {
+                self.ranges[pos - 1].1 = self.ranges[pos - 1].1.max(self.ranges[pos].1);
+                self.ranges.remove(pos);
+            }
+        } else if pos < self.ranges.len() && end >= self.ranges[pos].0 {
+            self.ranges[pos].0 = begin;
+            self.ranges[pos].1 = self.ranges[pos].1.max(end);
+            while pos + 1 < self.ranges.len() && self.ranges[pos + 1].0 <= self.ranges[pos].1 {
+                self.ranges[pos].1 = self.ranges[pos].1.max(self.ranges[pos + 1].1);
+                self.ranges.remove(pos + 1);
+            }
+        } else {
+            self.ranges.insert(pos, range);
+        }
+        self.miss = [(0, 0); 2];
     }
 
     fn sort_ranges(&mut self) {
         self.ranges.extend_from_slice(&self.exports);
         self.ranges.sort_unstable();
-        self.ranges.dedup();
-        self.hit = (0, 0);
-        self.miss = (0, 0);
+        let mut out = 0usize;
+        for i in 0..self.ranges.len() {
+            let r = self.ranges[i];
+            if r.0 >= r.1 { continue; }
+            if out > 0 && r.0 <= self.ranges[out - 1].1 {
+                self.ranges[out - 1].1 = self.ranges[out - 1].1.max(r.1);
+            } else {
+                self.ranges[out] = r;
+                out += 1;
+            }
+        }
+        self.ranges.truncate(out);
+        self.hit = [(0, 0); 2];
+        self.miss = [(0, 0); 2];
     }
 
+    #[inline(always)]
     pub(super) fn contains(&mut self, address: usize) -> bool {
-        if self.miss.0 <= address && address < self.miss.1 { return false; }
-        if self.hit.0 <= address && address < self.hit.1 { return true; }
+        let m0 = self.miss[0];
+        if address.wrapping_sub(m0.0) < m0.1 { return false; }
+        let h0 = self.hit[0];
+        if address.wrapping_sub(h0.0) < h0.1 { return true; }
+        self.contains_slow(address)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn contains_slow(&mut self, address: usize) -> bool {
+        let m1 = self.miss[1];
+        if address.wrapping_sub(m1.0) < m1.1 {
+            self.miss.swap(0, 1);
+            return false;
+        }
+        let h1 = self.hit[1];
+        if address.wrapping_sub(h1.0) < h1.1 {
+            self.hit.swap(0, 1);
+            return true;
+        }
         let i = self.ranges.partition_point(|r| r.0 <= address);
         if i > 0 && address < self.ranges[i - 1].1 {
-            self.hit = self.ranges[i - 1];
+            let r = self.ranges[i - 1];
+            self.hit[1] = self.hit[0];
+            self.hit[0] = (r.0, r.1 - r.0);
             true
         } else {
-            self.miss = (if i == 0 { 0 } else { self.ranges[i - 1].1 },
-                self.ranges.get(i).map_or(usize::MAX, |r| r.0));
+            let lo = if i == 0 { 0 } else { self.ranges[i - 1].1 };
+            let hi = self.ranges.get(i).map_or(usize::MAX, |r| r.0);
+            self.miss[1] = self.miss[0];
+            self.miss[0] = (lo, hi - lo);
             false
         }
     }

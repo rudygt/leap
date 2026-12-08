@@ -1,13 +1,12 @@
 //! LCNF declaration/signature lookup, in `findExtEntry?`'s IR, exported, local order.
+#![forbid(unsafe_code)]
 use super::*;
 
 struct Index {
-    array: O,
-    names: FxHashMap<NameKey, O>,
-}
-
-impl Drop for Index {
-    fn drop(&mut self) { dec(self.array); }
+    /// Held so that its address stays the cache's key.
+    array: State,
+    /// Each name's entry, by its position in the array.
+    names: FxHashMap<NameKey, usize>,
 }
 
 /// Imported entry arrays are immutable. Retaining them also makes their addresses stable cache keys.
@@ -15,42 +14,41 @@ impl Drop for Index {
 pub(super) struct Entries(FxHashMap<(usize, bool), Index>);
 
 impl Entries {
-    fn find(&mut self, array: O, name: O, signature: bool) -> Option<O> {
-        if unsafe { array_size(array) } == 0 { return None; }
-        let index = self.0.entry((array as usize, signature)).or_insert_with(|| {
+    fn find(&mut self, array: Ref<'_>, name: Ref<'_>, signature: bool) -> Option<Obj> {
+        if array.array_size() == 0 { return None; }
+        let index = self.0.entry((array.addr(), signature)).or_insert_with(|| {
             let mut names = FxHashMap::default();
-            unsafe {
-                for i in 0..array_size(array) {
-                    let entry = array_get(array, i);
-                    let sig = if signature { entry } else { ctor_get(entry, 0) };
-                    names.insert(NameKey(ctor_get(sig, 0)), entry);
-                }
+            for i in 0..array.array_size() {
+                let entry = array.array_get(i);
+                let sig = if signature { entry } else { entry.field(0) };
+                names.insert(NameKey::of(sig.field(0)), i);
             }
-            inc(array);
-            Index { array, names }
+            Index { array: State::of(array), names }
         });
-        index.names.get(&NameKey(name)).copied()
+        let &i = index.names.get(&NameKey::of(name))?;
+        Some(index.array.ref_handle().array_get(i).to_owned())
     }
 }
 
-fn module_entry<C: Core>(rt: &mut Rt<H<C>>, state: O, module: usize, name: O, sig: bool) -> Option<O> {
-    let modules = unsafe { ctor_get(state, 0) };
-    if module >= unsafe { array_size(modules) } { return None; }
-    rt.host.exts.compiler_entries.find(unsafe { array_get(modules, module) }, name, sig)
+fn module_entry<C: Core>(rt: &mut Rt<H<C>>, state: Ref<'_>, module: usize, name: Ref<'_>, sig: bool) -> Option<Obj> {
+    let modules = state.field(0);
+    if module >= modules.array_size() { return None; }
+    rt.host.exts.compiler_entries.find(modules.array_get(module), name, sig)
 }
 
 fn lookup<C: Core>(rt: &mut Rt<H<C>>, a: &[u64], sig: bool) -> R<u64> {
     let _meter = super::super::meters::enter(super::super::meters::Kind::Environment);
-    let original = a;
-    let a = &a[a.len() - 3..];
-    let (env, ext, name) = (a[0] as O, a[1] as O, a[2] as O);
-    if !engine_environment(env) { return rt.fallback(original); }
-    check_env(env)?;
+    let n = a.len();
+    let Some([env, ext, name]) = rt.object_args(a, [n - 3, n - 2, n - 1]) else {
+        return rt.fallback(a);
+    };
+    let checked_env = super::Env::of(env)?;
+    if !checked_env.engine() { return rt.fallback(a); }
     let kind = 5 + sig as u8;
-    let env_ext = unsafe { ctor_get(ext, 0) };
+    let env_ext = ext.field(0);
     // Imported entries belong to the base of the environment and are ready even when its checked
     // branch has work pending.
-    let imported_entry = |rt: &mut Rt<H<C>>| -> R<u64> {
+    let imported_entry = |rt: &mut Rt<H<C>>| -> R<Obj> {
         if let Some(module) = lean_module_idx(rt, name)? {
             let current = rt.elab().module;
             let found = if let Some((ir_arr, exp_arr)) = single_module_imported_entries(rt, current, env_ext, module)? {
@@ -59,50 +57,51 @@ fn lookup<C: Core>(rt: &mut Rt<H<C>>, a: &[u64], sig: bool) -> R<u64> {
                     .or_else(|| exp_arr.and_then(|arr| rt.host.exts.compiler_entries.find(arr, name, sig)))
             } else {
                 let ir = ir_state(rt, current, env_ext)?;
-                match module_entry(rt, ir, module, name, sig) {
+                match module_entry(rt, ir.ref_handle(), module, name, sig) {
                     Some(entry) => Some(entry),
                     None => {
-                        let exported = exts_version(env_exts(env)?)?;
+                        let exported = exts_version(checked_env.exts())?;
                         let imported = state(rt, env_ext, exported)?;
-                        module_entry(rt, imported.0, module, name, sig)
+                        module_entry(rt, imported.ref_handle(), module, name, sig)
                     }
                 }
             };
             if let Some(entry) = found {
-                inc(entry);
-                return Ok(some(entry) as u64);
+                return Ok(some_obj(entry));
             }
         }
-        Ok(bx(0) as u64)
+        Ok(Obj::scalar(0))
     };
-    let imported = kept_query(rt, env, kind, ext, name, 0, 0, true, |rt| imported_entry(rt).map(Some), imported_entry)?;
-    if !is_scalar(imported as O) { return Ok(imported); }
+    let imported: Obj = kept_query(rt, checked_env, kind, ext, name, 0, 0, |rt| imported_entry(rt).map(Some), imported_entry)?;
+    if !imported.borrow().is_scalar() { return Ok(imported.into_raw() as u64); }
 
-    let mode = unsafe { ctor_get(env_ext, 2) };
-    if !is_scalar(mode) { return realize::with_environment(rt, env, |rt| rt.fallback(original)); }
-    let sync = unbx(mode) == 0;
-    let checked = if sync { exts_version(State(checked_exts(rt, env)?).0)? } else { 0 };
-    kept_query(rt, env, kind, ext, name, 1, checked, true, |_| Ok(None), |rt| {
-        let version = if sync { checked } else { exts_version(env_exts(env)?)? };
+    let mode = env_ext.field(2);
+    if !mode.is_scalar() { return realize::with_environment(rt, checked_env, |rt| rt.fallback(a)); }
+    let sync = mode.unbox() == 0;
+    let checked = if sync { checked_exts_version(rt, env)? } else { 0 };
+    let local: Obj = kept_query(rt, checked_env, kind, ext, name, 1, checked, |_| Ok(None), |rt| {
+        let version = if sync { checked } else { exts_version(checked_env.exts())? };
         if !may_have_local_ext_state(rt, env_ext, version)? {
-            return Ok(bx(0) as u64);
+            return Ok(Obj::scalar(0));
         }
         let state = state(rt, env_ext, version)?;
-        let local = unsafe { ctor_get(state.0, 1) };
-        let name = unsafe { Ref::from_raw(name) };
-        let entry = super::super::phm::phm_find::<Any, Any, _>(unsafe { Ref::from_raw(local).cast() }, lean_rt::name::name_hash(name), |other| {
-            Ok::<_, lean_rt::interp::Trap>(lean_rt::name::name_eq(name, other))
-        })?;
+        let local = state.ref_handle().field(1).downcast::<lean::PersistentHashMap<lean::Name, Any>>().map_err(Trap)?;
+        let name_typed = name.downcast::<lean::Name>().map_err(Trap)?;
+        let entry = super::super::phm::phm_find(local, lean_rt::name::hash(name_typed), |other| {
+            Ok::<_, std::convert::Infallible>(lean_rt::name::eq(name_typed, other))
+        }).unwrap();
         Ok(match entry {
-            Some((_, value)) => some(value.to_owned().into_raw()),
-            None => bx(0),
-        } as u64)
-    })
+            Some((_, value)) => some_obj(value.to_owned()),
+            None => Obj::scalar(0),
+        })
+    })?;
+    Ok(local.into_raw() as u64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lean_rt::typed::Value;
 
     #[test]
     #[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
@@ -117,11 +116,12 @@ mod tests {
             let imports = super::super::super::load_images(&path, vec!["Batteries".into()]);
             let mut main = Layer::from_images(&path, imports.clone());
             let expected = extension_names(&mut main.rt).unwrap();
-            let registry = main.rt.call(main.rt.host.fns.pexts_ref, &[]).unwrap() as usize;
+            let registry = lean_rt::calls::pexts_ref(&mut main.rt).unwrap().borrow().addr();
             let ignore = "Batteries.Linter.UnreachableTactic.ignoreTacticKindsRef";
             let ignore_fn = main.rt.find_str(ignore).unwrap();
-            let ignore_ref = main.rt.call(ignore_fn, &[]).unwrap() as usize;
-            let ignore_value = State::reference_value(ignore_ref as O).0 as usize;
+            let ignore_ref = main.rt.call_values(ignore_fn, Vec::new()).unwrap();
+            let ignore_ref_addr = ignore_ref.borrow().addr();
+            let ignore_value = ignore_ref.borrow().as_any_ref().expect("ST.Ref").get_owned().borrow().addr();
             assert!(!expected.is_empty());
             let modules = imports.modules().as_ptr() as usize;
             let worker = super::super::super::compiler_worker::CompilerWorker::start(&mut main.rt).unwrap();
@@ -129,10 +129,11 @@ mod tests {
             let (finish, release) = std::sync::mpsc::channel();
             let task = worker.submit(&mut main.rt, move |rt| {
                 assert_eq!(rt.host.im.modules().as_ptr() as usize, modules);
-                assert_eq!(rt.call(rt.host.fns.pexts_ref, &[]).unwrap() as usize, registry);
+                assert_eq!(lean_rt::calls::pexts_ref(rt).unwrap().borrow().addr(), registry);
                 let ignore_fn = rt.find_str(ignore).unwrap();
-                assert_eq!(rt.call(ignore_fn, &[]).unwrap() as usize, ignore_ref);
-                assert_eq!(State::reference_value(ignore_ref as O).0 as usize, ignore_value);
+                let worker_ref = rt.call_values(ignore_fn, Vec::new()).unwrap();
+                assert_eq!(worker_ref.borrow().addr(), ignore_ref_addr);
+                assert_eq!(worker_ref.borrow().as_any_ref().expect("ST.Ref").get_owned().borrow().addr(), ignore_value);
                 started.send(()).unwrap();
                 release.recv().unwrap();
                 extension_names(rt)
@@ -143,8 +144,8 @@ mod tests {
             running.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
             finish.send(()).unwrap();
             let get = main.rt.find_str("Task.get").unwrap();
-            let count = main.rt.call_borrowing(get, &[bx(0) as u64, task.borrow().raw() as u64]).unwrap();
-            assert_ne!(count as O, bx(0));
+            let count = main.rt.call_values(get, vec![Value::Obj(Obj::scalar(0)), Value::Obj(task)]).unwrap();
+            assert!(!count.borrow().same(Ref::scalar(0)));
         }).unwrap().join().unwrap();
     }
 
@@ -159,30 +160,24 @@ mod tests {
                 crate::env::Env::new(Vec::new()), crate::info::Info::default()));
             layer.rt.host.set_test_elab(&mut elab);
             let rt = &mut layer.rt;
-            let env = environment(rt, Name::ANON).unwrap();
-            let attribute = State(rt.call(rt.host.fns.never_extract_attr, &[]).unwrap() as O);
-            let ext = unsafe { ctor_get(ctor_get(attribute.0, 1), 0) };
-            let s = state(rt, ext, exts_version(env_exts(env.0).unwrap()).unwrap()).unwrap();
-            let tagged = State(lean_rt::images::mk_name("NeverExtractFixture.tagged"));
-            let mut set = unsafe { ctor_get(s.0, 1) };
-            inc(set); inc(tagged.0);
+            let env = environment(rt, Name::ANON).unwrap().into_obj();
+            let attribute = lean_rt::calls::never_extract_attr(rt).unwrap();
+            let ext = attribute.borrow().field(1).field(0);
+            let exts_ref = super::Env::of(env.borrow()).unwrap().exts();
+            let s = state(rt, ext, exts_version(exts_ref).unwrap()).unwrap();
+            let tagged = Obj::<lean::Name>::of_str("NeverExtractFixture.tagged").erase();
             let insert = super::super::super::fun(rt, "Lean.NameSet.insert");
-            set = rt.call(insert, &[set as u64, tagged.0 as u64]).unwrap() as O;
-            let imported = unsafe { ctor_get(s.0, 0) }; inc(imported);
-            let next = mk(0, &[imported, set], 0);
-            let version = set_version(rt, env_exts(env.0).unwrap(), ext, next).unwrap();
-            let branch = State(unsafe {
-                let kernel = copy_ctor(ctor_get(ctor_get(env.0, 0), 0));
-                dec(ctor_get(kernel, 3)); ctor_set(kernel, 3, version);
-                inc(kernel);
-                let checked = completed_task(kernel, rt.tasks.owner_id());
-                let base = copy_ctor(ctor_get(env.0, 0));
-                dec(ctor_get(base, 0)); ctor_set(base, 0, kernel);
-                let branch = copy_ctor(env.0);
-                dec(ctor_get(branch, 0)); ctor_set(branch, 0, base);
-                dec(ctor_get(branch, 2)); ctor_set(branch, 2, checked);
-                branch
-            });
+            let set = rt.call_values(insert, vec![Value::Obj(s.ref_handle().field(1).to_owned()), Value::Obj(tagged)]).unwrap();
+            let next = Obj::ctor(0, [s.ref_handle().field(0).to_owned(), set], 0);
+            let version = set_version(rt, exts_ref, ext, next).unwrap();
+            let mut kernel = env.borrow().field(0).field(0).copy_ctor();
+            kernel.set(3, version);
+            let checked = Obj::completed_task(kernel.clone(), rt.tasks.owner_id());
+            let mut base = env.borrow().field(0).copy_ctor();
+            base.set(0, kernel);
+            let mut branch = env.borrow().copy_ctor();
+            branch.set(0, base);
+            branch.set(2, checked);
             let visit = super::super::super::fun(rt, "_private.Lean.Compiler.NeverExtractAttr.0.Lean.hasNeverExtractAttribute.visit");
             for (text, inherits) in [
                 ("NeverExtractFixture.tagged", true),
@@ -195,14 +190,10 @@ mod tests {
                 ("NeverExtractFixture", false),
                 ("", false),
             ] {
-                let name = State(lean_rt::images::mk_name(text));
-                for (env, tagged) in [(env.0, false), (branch.0, true)] {
-                    let args = [env as u64, name.0 as u64];
-                    for (p, &arg) in rt.fns[visit as usize].head.as_ref().unwrap().params.iter().zip(&args) {
-                        if p.ty.is_obj() && !p.borrow { inc(arg as O); }
-                    }
-                    let expected = rt.call_ir(visit, &args).unwrap();
-                    let actual = has_never_extract(rt, env, name.0).unwrap() as u64;
+                let name = Obj::<lean::Name>::of_str(text).erase();
+                for (env, tagged) in [&env, &branch].into_iter().zip([false, true]) {
+                    let expected = rt.call_ir_values_scalar(visit, vec![Value::Obj(env.clone()), Value::Obj(name.clone())]).unwrap();
+                    let actual = has_never_extract(rt, env.borrow(), name.borrow()).unwrap() as u64;
                     assert_eq!(actual, expected, "{text}");
                     assert_eq!(actual != 0, tagged && inherits, "{text}");
                 }
@@ -222,99 +213,87 @@ mod tests {
                 crate::env::Env::new(Vec::new()), crate::info::Info::default()));
             layer.rt.host.set_test_elab(&mut elab);
             let rt = &mut layer.rt;
-            let env_root = environment(rt, Name::ANON).unwrap();
-            let env = env_root.0;
+            let env = environment(rt, Name::ANON).unwrap().into_obj();
             let sources = imported(rt, Name::ANON).unwrap().srcs.clone();
             for (ext_name, sig) in [("baseExt", false), ("monoExt", false), ("impureSigExt", true)] {
                 let init = super::super::super::fun(rt, &format!("Lean.Compiler.LCNF.{ext_name}"));
-                let ext = rt.call(init, &[]).unwrap() as O;
-                let envext = unsafe { ctor_get(ext, 0) };
+                let ext = rt.call_values(init, Vec::new()).unwrap();
+                let envext = ext.borrow().field(0);
                 let ir = { let module = rt.elab().module; ir_state(rt, module, envext).unwrap() };
-                let exported = state(rt, envext, exts_version(env_exts(env).unwrap()).unwrap()).unwrap();
-                let mut names = Vec::new();
-                for s in [ir, exported.0] {
-                    let modules = unsafe { ctor_get(s, 0) };
+                let exts_ref = super::Env::of(env.borrow()).unwrap().exts();
+                let exported = state(rt, envext, exts_version(exts_ref).unwrap()).unwrap();
+                let mut names: Vec<(Obj, Option<Obj>)> = Vec::new();
+                for s in [ir.ref_handle(), exported.ref_handle()] {
+                    let modules = s.field(0);
                     for (i, (src, _)) in sources.iter().enumerate() {
                         let Src::Image(image) = src else { continue };
-                        let entries = unsafe { array_get(modules, i) };
-                        if unsafe { array_size(entries) } == 0 { continue; }
-                        let entry = unsafe { array_get(entries, 0) };
-                        let signature = if sig { entry } else { unsafe { ctor_get(entry, 0) } };
-                        let name = unsafe { ctor_get(signature, 0) };
-                        rt.host.exts.extra_owners.insert(NameKey(name), *image as usize);
-                        names.push((name, Some(entry)));
+                        let entries = modules.array_get(i);
+                        if entries.array_size() == 0 { continue; }
+                        let entry = entries.array_get(0);
+                        let signature = if sig { entry } else { entry.field(0) };
+                        let name = signature.field(0);
+                        rt.host.exts.extra_owners.insert(NameKey::of(name), *image as usize);
+                        names.push((name.to_owned(), Some(entry.to_owned())));
                         if names.len() >= 40 { break; }
                     }
                 }
                 assert!(!names.is_empty(), "{ext_name}");
-                let local = lean_rt::images::mk_name("CompilerLookup.local");
-                let absent = lean_rt::images::mk_name("CompilerLookup.absent");
-                names.extend([(local, None), (absent, None)]);
+                let local = Obj::<lean::Name>::of_str("CompilerLookup.local").erase();
+                let absent = Obj::<lean::Name>::of_str("CompilerLookup.absent").erase();
+                names.extend([(local.clone(), None), (absent, None)]);
                 let f = super::super::super::fun(rt, if sig { "Lean.Compiler.LCNF.getSigCore?._redArg" }
                     else { "Lean.Compiler.LCNF.getDeclCore?._redArg" });
-                let check = |rt: &mut Rt<H<Native>>, env: O, name: O| {
-                    let args = [env as u64, ext as u64, name as u64];
-                    rt.fns[f as usize].kind = lean_rt::interp::Kind::Ir;
-                    rt.fns[f as usize].host = false;
-                    let expected = rt.call_borrowing(f, &args).unwrap() as O;
-                    let actual = lookup(rt, &args, sig).unwrap() as O;
-                    assert_eq!(is_scalar(actual), is_scalar(expected), "{ext_name}: {}", lean_rt::name::name_string(name));
-                    if !is_scalar(actual) { assert_eq!(unsafe { ctor_get(actual, 0) }, unsafe { ctor_get(expected, 0) }); }
-                    dec(actual); dec(expected);
+                let check = |rt: &mut Rt<H<Native>>, env: &Obj, name: &Obj| {
+                    let args = || vec![Value::Obj(env.clone()), Value::Obj(ext.clone()), Value::Obj(name.clone())];
+                    let expected = rt.call_ir_values(f, args()).unwrap();
+                    let actual = rt.call_values(f, args()).unwrap();
+                    assert_eq!(actual.borrow().is_scalar(), expected.borrow().is_scalar(), "{ext_name}: {}", name_text(name.borrow()));
+                    if !actual.borrow().is_scalar() { assert!(actual.borrow().field(0).same(expected.borrow().field(0))); }
                 };
-                for &(name, _) in &names { check(rt, env, name); }
+                for (name, _) in &names { check(rt, &env, name); }
                 // A successful imported lookup does not need the checked task to be resolved.
                 let pending = lean_rt::tasks::new_promise(rt);
-                let with_pending = unsafe {
-                    let task = pending.borrow().task().to_owned().into_raw();
-                    let branch = copy_ctor(env);
-                    dec(ctor_get(branch, 2)); ctor_set(branch, 2, task);
-                    State(branch)
-                };
-                let ready = lookup(rt, &[with_pending.0 as u64, ext as u64, names[0].0 as u64], sig).unwrap() as O;
-                assert!(!is_scalar(ready));
+                let mut with_pending = env.borrow().copy_ctor();
+                with_pending.set(2, pending.borrow().task().to_owned());
+                let ready = rt.call_values(f, vec![Value::Obj(with_pending), Value::Obj(ext.clone()), Value::Obj(names[0].0.clone())]).unwrap();
+                assert!(!ready.borrow().is_scalar());
                 assert!(!pending.borrow().is_resolved());
-                dec(ready);
-                drop(with_pending);
                 // Add a local entry into a new environment branch; the original stays absent.
-                let entry = names[0].1.unwrap();
+                let entry = names[0].1.clone().unwrap();
                 // The payload is a PHashMap. Build the local binding directly using Lean's insertion.
-                let local_state = unsafe { ctor_get(exported.0, 1) };
+                let local_state = exported.ref_handle().field(1).to_owned().downcast::<lean::PersistentHashMap<Any, Any>>().unwrap();
                 struct Names;
                 impl super::super::super::phm::Keys<Any> for Names {
                     type Error = lean_rt::interp::Trap;
-                    fn hash(&mut self, n: Ref) -> R<u64> { Ok(lean_rt::name::name_hash(n)) }
-                    fn equal(&mut self, a: Ref, b: Ref) -> R<bool> { Ok(lean_rt::name::name_eq(a, b)) }
+                    fn hash(&mut self, n: Ref) -> R<u64> { Ok(lean_rt::name::hash(n.downcast().map_err(Trap)?)) }
+                    fn equal(&mut self, a: Ref, b: Ref) -> R<bool> {
+                        Ok(lean_rt::name::eq(a.downcast().map_err(Trap)?, b.downcast().map_err(Trap)?))
+                    }
                 }
-                inc(local_state); inc(local); inc(entry);
-                let map = unsafe { super::super::super::phm::phm_insert::<Any, Any, _>(&mut Names, Obj::from_raw(local_state).cast(), lean_rt::name::name_hash(Ref::from_raw(local)), 1, Obj::from_raw(local), Obj::from_raw(entry)).map(Obj::into_raw) }.unwrap();
-                let modules = unsafe { ctor_get(exported.0, 0) }; inc(modules);
-                let next = mk(0, &[modules, map], 0);
-                let version = set_version(rt, env_exts(env).unwrap(), envext, next).unwrap();
-                let branch = unsafe {
-                    let kernel = copy_ctor(ctor_get(ctor_get(env, 0), 0));
-                    dec(ctor_get(kernel, 3)); ctor_set(kernel, 3, version);
-                    inc(kernel);
-                    let checked = completed_task(kernel, rt.tasks.owner_id());
-                    let base = copy_ctor(ctor_get(env, 0));
-                    dec(ctor_get(base, 0)); ctor_set(base, 0, kernel);
-                    let branch = copy_ctor(env);
-                    dec(ctor_get(branch, 0)); ctor_set(branch, 0, base);
-                    dec(ctor_get(branch, 2)); ctor_set(branch, 2, checked);
-                    branch
-                };
-                check(rt, branch, local); check(rt, env, local);
-                let present = lookup(rt, &[branch as u64, ext as u64, local as u64], sig).unwrap() as O;
-                assert!(!is_scalar(present)); dec(present);
+                let local_hash = lean_rt::name::hash(local.borrow().downcast::<lean::Name>().unwrap());
+                let map = super::super::super::phm::phm_insert::<Any, Any, _>(&mut Names, local_state, local_hash, 1, local.clone(), entry).unwrap().erase();
+                let next = Obj::ctor(0, [exported.ref_handle().field(0).to_owned(), map], 0);
+                let version = set_version(rt, exts_ref, envext, next).unwrap();
+                let mut kernel = env.borrow().field(0).field(0).copy_ctor();
+                kernel.set(3, version);
+                let checked = Obj::completed_task(kernel.clone(), rt.tasks.owner_id());
+                let mut base = env.borrow().field(0).copy_ctor();
+                base.set(0, kernel);
+                let mut branch = env.borrow().copy_ctor();
+                branch.set(0, base);
+                branch.set(2, checked);
+                check(rt, &branch, &local);
+                check(rt, &env, &local);
+                let present = rt.call_values(f, vec![Value::Obj(branch.clone()), Value::Obj(ext.clone()), Value::Obj(local.clone())]).unwrap();
+                assert!(!present.borrow().is_scalar());
                 // Live environment branches keep their states when the importing module releases its
                 // lookup caches. Rebuilding those tables preserves imported and branch-local entries.
                 rt.host.exts.imported_states.clear();
                 rt.host.exts.ir_states.clear();
-                for &(name, _) in &names { check(rt, env, name); }
-                check(rt, branch, local);
-                let present = lookup(rt, &[branch as u64, ext as u64, local as u64], sig).unwrap() as O;
-                assert!(!is_scalar(present)); dec(present);
-                dec(branch); dec(local); dec(absent); dec(ext);
+                for (name, _) in &names { check(rt, &env, name); }
+                check(rt, &branch, &local);
+                let present = rt.call_values(f, vec![Value::Obj(branch), Value::Obj(ext), Value::Obj(local)]).unwrap();
+                assert!(!present.borrow().is_scalar());
             }
             rt.host.set_test_elab(std::ptr::null_mut());
         }).unwrap().join().unwrap();
@@ -327,40 +306,42 @@ fn signature<C: Core>(rt: &mut Rt<H<C>>, a: &[u64]) -> R<u64> { lookup(rt, a, tr
 lean_rt::prim! {
     /// `hasNeverExtractAttribute (env) (n)`, and its `visit`.
     fn never_extract[C: Core](rt: H<C>, env: Obj, name: Obj) -> bool {
-        has_never_extract(rt, env.borrow().raw(), name.borrow().raw())
+        has_never_extract(rt, env.borrow(), name.borrow())
     }
 }
 
 /// `hasNeverExtractAttribute` of `env` and `name` (both borrowed) checks the name, then its prefixes while the name
 /// is internal. The first internal component bounds that walk, including its parent as the last candidate.
-fn has_never_extract<C: Core>(rt: &mut Rt<H<C>>, env: O, mut name: O) -> R<bool> {
+fn has_never_extract<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, mut name: Ref<'_>) -> R<bool> {
     let mut stop = name;
     let mut prefix = name;
-    unsafe {
-        while !is_scalar(prefix) {
-            let parent = ctor_get(prefix, 0);
-            if tag(prefix) == 1 && str_bytes(ctor_get(prefix, 1)).first() == Some(&b'_') { stop = parent; }
-            prefix = parent;
-        }
+    while !prefix.is_scalar() {
+        let parent = prefix.field(0);
+        if prefix.tag() == 1 && prefix.field(1).bytes().first() == Some(&b'_') { stop = parent; }
+        prefix = parent;
     }
-    let (attribute, has_tag) = (rt.host.fns.never_extract_attr, rt.host.fns.has_tag);
-    let attribute = State(rt.call(attribute, &[])? as O);
+    let attribute = lean_rt::calls::never_extract_attr(rt)?;
     loop {
-        if rt.call_borrowing(has_tag, &[attribute.0 as u64, env as u64, name as u64])? != 0 { return Ok(true); }
-        if name == stop { return Ok(false); }
-        name = unsafe { ctor_get(name, 0) };
+        let n = name.downcast::<lean::Name>().map_err(Trap)?.to_owned();
+        if lean_rt::calls::has_tag(rt, attribute.borrow(), env.to_owned(), n)? { return Ok(true); }
+        if name.same(stop) { return Ok(false); }
+        name = name.field(0);
     }
 }
 
 /// The optional result preserves Lean's original per-step tracing when requested.
 fn run_worklist<C: Core>(rt: &mut Rt<H<C>>, args: &[u64], entry: &str) -> R<u64> {
     let f = super::super::fun(rt, entry);
-    let out = State(rt.call_borrowing(f, args)? as O);
-    if unsafe { tag(out.0) } != 0 { return Ok(out.into_object() as u64); }
-    let result = unsafe { ctor_get(out.0, 0) };
-    if is_scalar(result) { return rt.fallback(args); }
-    let value = State::retain(unsafe { ctor_get(result, 0) });
-    Ok(lean_rt::prims::sys::io_ok(value.into_object()) as u64)
+    let values: Vec<lean_rt::typed::Value> = args.iter().enumerate().map(|(i, &w)| match rt.object_arg(args, i) {
+        Some(o) => lean_rt::typed::Value::Obj(o.to_owned()),
+        None => lean_rt::typed::Value::Scalar(w),
+    }).collect();
+    let out = rt.call_values(f, values)?;
+    if out.borrow().tag() != 0 { return Ok(out.into_raw() as u64); }
+    let result = out.borrow().field(0);
+    if result.is_scalar() { return rt.fallback(args); }
+    let value = result.field(0).to_owned();
+    Ok(Obj::ctor(0, [value], 0).into_raw() as u64)
 }
 
 fn borrow_worklist<C: Core>(rt: &mut Rt<H<C>>, args: &[u64]) -> R<u64> {

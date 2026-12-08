@@ -1,4 +1,5 @@
 //! A mapped dependency index with hash fingerprints in the unused bits of each term ID.
+#![forbid(unsafe_code)]
 use super::{Info, replace_with};
 use crate::expr;
 use memmap2::Mmap;
@@ -15,8 +16,7 @@ const MAGIC: &[u8; 8] = b"LEXIDX03";
 const SOURCE: usize = 192;
 
 fn mapped(file: &File) -> std::io::Result<Mmap> {
-    // SAFETY: snapshot and derived-index files are immutable and replaced by rename.
-    let map = unsafe { Mmap::map(file) }?;
+    let map = crate::artifact::map_immutable(file)?;
     // Lookups probe the table and read nodes' properties scattered over the file: readahead around each fault would
     // read all of it.
     map.advise(memmap2::Advice::Random)?;

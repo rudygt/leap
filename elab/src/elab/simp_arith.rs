@@ -5,6 +5,7 @@
 //! On integers (`Arith/Int`, over `Init/Data/Int/Linear`): equalities, inequalities, divisibility constraints and
 //! terms reflected as `Int.Internal.Linear` expressions over atoms in decreasing order, normalized to `Poly`s with
 //! unbounded coefficients exactly as `Expr.norm` computes them, and rewritten with `norm_eq`, `norm_le` and friends.
+#![forbid(unsafe_code)]
 use super::Elab;
 use super::simp::{SRes, SimpCtx, Step};
 use crate::core::Core;
@@ -89,7 +90,7 @@ struct LCnstr {
 }
 
 impl LExpr {
-    fn inc(self) -> LExpr {
+    fn add_one(self) -> LExpr {
         LExpr::Add(Box::new(self), Box::new(LExpr::Num(Coeff::Small(1))))
     }
 
@@ -410,7 +411,7 @@ impl<C: Core> Elab<C> {
                 }
                 self.add_as_var(e, atoms)
             }
-            ("Nat.succ", 1) => self.to_linear_expr(args[0], atoms).inc(),
+            ("Nat.succ", 1) => self.to_linear_expr(args[0], atoms).add_one(),
             ("Nat.add", 2) => LExpr::Add(Box::new(self.to_linear_expr(args[0], atoms)), Box::new(self.to_linear_expr(args[1], atoms))),
             ("Add.add", 4) => {
                 let i = self.nat_inst("add");
@@ -463,7 +464,7 @@ impl<C: Core> Elab<C> {
         let mk = |me: &mut Self, eq: bool, a: Expr, b: Expr, inc: bool, atoms: &mut Vec<Expr>| {
             let l = me.to_linear_expr(a, atoms);
             let r = me.to_linear_expr(b, atoms);
-            LCnstr { eq, lhs: if inc { l.inc() } else { l }, rhs: r }
+            LCnstr { eq, lhs: if inc { l.add_one() } else { l }, rhs: r }
         };
         match (h.as_str(), args.len()) {
             ("Eq", 3) if self.is_const_named(args[0], "Nat") => Some(mk(self, true, args[1], args[2], false, atoms)),
@@ -1182,7 +1183,7 @@ impl<C: Core> Elab<C> {
     /// `Int`'s `ToLinear.leCnstr?`: `a ≤ b` (`a < b` as `a + 1 ≤ b`) over `Int`.
     fn int_le_cnstr(&mut self, e: Expr, atoms: &mut Vec<Expr>) -> R<Option<(IExpr, IExpr)>> {
         let (h, args) = self.int_head(e);
-        let inc = |a: IExpr| IExpr::Add(Box::new(a), Box::new(IExpr::Num(BigInt::one())));
+        let add_one = |a: IExpr| IExpr::Add(Box::new(a), Box::new(IExpr::Num(BigInt::one())));
         let (a, b, lt) = match (h.as_str(), args.len()) {
             ("Int.le", 2) => (args[0], args[1], false),
             ("Int.lt", 2) => (args[0], args[1], true),
@@ -1194,7 +1195,7 @@ impl<C: Core> Elab<C> {
         };
         let a = self.int_to_linear(a, atoms)?;
         let b = self.int_to_linear(b, atoms)?;
-        Ok(Some((if lt { inc(a) } else { a }, b)))
+        Ok(Some((if lt { add_one(a) } else { a }, b)))
     }
 
     /// `Int`'s `ToLinear.dvdCnstr?`: `k ∣ b` over `Int` with a numeral `k`.

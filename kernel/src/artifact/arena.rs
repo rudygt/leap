@@ -224,32 +224,34 @@ impl<'a> Encoder<'a> {
             if self.term_ids.contains_key(&expr) {
                 continue;
             }
-            let node = &self.input.t.nodes[expr as usize];
+            let view = self.input.t.view_node(expr);
             if !ready {
                 pending.push((expr, true));
-                match *node {
-                    Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => {
+                match view {
+                    crate::term::NodeView::App(a, b)
+                    | crate::term::NodeView::Lam(a, b)
+                    | crate::term::NodeView::Pi(a, b) => {
                         pending.push((b, false));
                         pending.push((a, false));
                     }
-                    Node::Let(a, b, c) => {
+                    crate::term::NodeView::Let(a, b, c) => {
                         pending.push((c, false));
                         pending.push((b, false));
                         pending.push((a, false));
                     }
-                    Node::Proj(_, _, child) => pending.push((child, false)),
-                    Node::Bound(_)
-                    | Node::Sort(_)
-                    | Node::Const(..)
-                    | Node::Nat(_)
-                    | Node::Str(_) => {}
-                    Node::Free(_) => {
+                    crate::term::NodeView::Proj(_, _, child) => pending.push((child, false)),
+                    crate::term::NodeView::Bound(_)
+                    | crate::term::NodeView::Sort(_)
+                    | crate::term::NodeView::Const(..)
+                    | crate::term::NodeView::Nat
+                    | crate::term::NodeView::Str => {}
+                    crate::term::NodeView::Free(_) => {
                         return Err("kernel artifact declaration reaches a free local".into());
                     }
                 }
                 continue;
             }
-            let key = self.term_key(node);
+            let key = self.term_key(expr, view);
             let id = self.record_term(expr, key)?;
             self.term_ids.insert(expr, id);
         }
@@ -267,15 +269,15 @@ impl<'a> Encoder<'a> {
         Ok(id)
     }
 
-    fn term_key(&self, node: &Node) -> Node {
+    fn term_key(&self, expr: Expr, view: crate::term::NodeView) -> Node {
         let index = |expr| self.term_ids[&expr];
-        match *node {
-            Node::App(a, b) => Node::App(index(a), index(b)),
-            Node::Lam(a, b) => Node::Lam(index(a), index(b)),
-            Node::Pi(a, b) => Node::Pi(index(a), index(b)),
-            Node::Let(a, b, c) => Node::Let(index(a), index(b), index(c)),
-            Node::Proj(name, field, child) => Node::Proj(name, field, index(child)),
-            _ => node.clone(),
+        match view {
+            crate::term::NodeView::App(a, b) => Node::App(index(a), index(b)),
+            crate::term::NodeView::Lam(a, b) => Node::Lam(index(a), index(b)),
+            crate::term::NodeView::Pi(a, b) => Node::Pi(index(a), index(b)),
+            crate::term::NodeView::Let(a, b, c) => Node::Let(index(a), index(b), index(c)),
+            crate::term::NodeView::Proj(name, field, child) => Node::Proj(name, field, index(child)),
+            _ => self.input.t.unpack(expr),
         }
     }
 

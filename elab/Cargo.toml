@@ -18,7 +18,7 @@ rustc-hash = "2"
 hashbrown = "0.15"
 im = { version = "15", features = ["serde"] }
 memmap2 = "0.9"
-bytemuck = { version = "1", features = ["derive"] }
+bytemuck = { version = "1", features = ["derive", "extern_crate_alloc"] }
 smallvec = "1"
 mimalloc = { version = "0.1", default-features = false }
 libmimalloc-sys = { version = "0.1", default-features = false }

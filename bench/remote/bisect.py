@@ -168,7 +168,7 @@ measured = {}  # (commit, item): the probe's performance Change
 
 
 def percent(change):
-    return 100 * (change.increase - change.allowed) / change.before
+    return 100 * change.increase / change.before
 
 
 def slowed(commit, item):

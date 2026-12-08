@@ -45,24 +45,24 @@ impl DependencyWalk<'_> {
             if !self.seen.insert(e) {
                 continue;
             }
-            match &self.terms.nodes[e as usize] {
-                Node::Const(n, _) => self.names.push(*n),
-                Node::Proj(n, _, a) => {
-                    self.names.push(*n);
-                    self.terms_todo.push(*a);
+            match self.terms.view_node(e) {
+                NodeView::Const(n, _) => self.names.push(n),
+                NodeView::Proj(n, _, a) => {
+                    self.names.push(n);
+                    self.terms_todo.push(a);
                 }
-                Node::App(a, b) | Node::Pi(a, b) | Node::Lam(a, b) => {
-                    self.terms_todo.push(*a);
-                    self.terms_todo.push(*b);
+                NodeView::App(a, b) | NodeView::Pi(a, b) | NodeView::Lam(a, b) => {
+                    self.terms_todo.push(a);
+                    self.terms_todo.push(b);
                 }
-                Node::Let(a, b, c) => {
-                    self.terms_todo.push(*a);
-                    self.terms_todo.push(*b);
-                    self.terms_todo.push(*c);
+                NodeView::Let(a, b, c) => {
+                    self.terms_todo.push(a);
+                    self.terms_todo.push(b);
+                    self.terms_todo.push(c);
                 }
-                Node::Str(s) => {
+                NodeView::Str => {
                     append_known_names(&mut self.names, &self.string_names);
-                    if s.as_str().len() != 0 {
+                    if !self.terms.str_literal(e).is_empty() {
                         append_known_names(&mut self.names, &self.character_names);
                     }
                 }

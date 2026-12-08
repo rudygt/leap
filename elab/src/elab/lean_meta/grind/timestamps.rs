@@ -1,5 +1,5 @@
 //! Propagate the E-matching modification time after merging congruence classes.
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 use super::*;
 use lean_rt::view::{IoResult, StRef};
 
@@ -73,5 +73,4 @@ pub(super) fn register<C: Core>(rt: &mut Rt<H<C>>) {
 }
 
 #[cfg(test)]
-#[allow(unsafe_code)]
 mod tests;

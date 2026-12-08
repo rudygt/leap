@@ -1,6 +1,6 @@
 //! The E-graph index is shared with Lean's internalizer, congruence closure and E-matcher.
 //! Keys are the addresses of hash-consed expressions. Saved goals retain their own map roots.
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 use super::*;
 use super::super::phm;
 use lean_rt::view::{IoResult, Opt};
@@ -40,7 +40,7 @@ lean_rt::prim! {
 }
 
 /// Insert an owned key and value into an owned E-graph map.
-pub(super) fn insert_entry(map: Obj<NodeMap>, key: Obj<Expr>, value: Obj<GrindENode>) -> Obj<NodeMap> {
+pub(super) fn insert_entry<V>(map: Obj<PhmNode<Expr, V>>, key: Obj<Expr>, value: Obj<V>) -> Obj<PhmNode<Expr, V>> {
     phm::phm_insert(&mut ExprKeys, map, key_hash(key.borrow()), 1, key, value).unwrap()
 }
 
@@ -86,5 +86,4 @@ pub(super) fn register<C: Core>(rt: &mut Rt<H<C>>) {
 }
 
 #[cfg(test)]
-#[allow(unsafe_code)]
 mod tests;

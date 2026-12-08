@@ -1,6 +1,7 @@
 //! A kernel refusal as Lean reports it: the kernel's structured exception ([`Report`]) read back into the engine's
 //! terms, in the local context of the exception's locals, and logged through Lean's
 //! `Kernel.Exception.toMessageData` (`LeapMeta.logKernelException`), whose text `#guard_msgs` compares.
+#![forbid(unsafe_code)]
 use crate::elab::lean_meta::lend::Lend as _;
 use super::{MetaHost, env, handles, state, syntax};
 use crate::core::Core;
@@ -247,9 +248,7 @@ fn release<C: Core>(rt: &mut Rt<H<C>>, r: Read) {
     rt.elab().m.set_lctx(r.saved);
     rt.elab().m.truncate_aux(r.aux);
     for n in r.provisional {
-        if let Some((_, o)) = rt.host.exts.consts.remove(&n.0) {
-            dec(o);
-        }
+        rt.host.exts.consts.remove(&n.0);
     }
 }
 
@@ -282,23 +281,20 @@ pub(super) fn log<C: Core>(rt: &mut Rt<H<C>>, stx: Ref<'_, lean_rt::views::Synta
 fn lean_exception<C: Core>(
     rt: &mut Rt<H<C>>, env_root: env::State, lctx: Obj<lean_rt::views::LocalContext>, kind: usize,
     names: Vec<Obj<lean_rt::views::Name>>, exprs: Vec<Obj<lean_rt::views::Expr>>, msg: &str,
-) -> R<O> {
+) -> R<Obj> {
     let (names, exprs) = (Obj::array_of(names.into_iter()), Obj::array_of(exprs.into_iter()));
     let kind = Obj::<lean_rt::view::Nat>::small(kind);
-    let ex = lean_rt::calls::kernel_exception(rt, env_root.into_obj(), lctx, kind.borrow(), names.borrow(), exprs.borrow(), Obj::string_of(msg))?;
-    Ok(ex.into_raw())
+    lean_rt::calls::kernel_exception(rt, env_root.into_obj(), lctx, kind.borrow(), names.borrow(), exprs.borrow(), Obj::string_of(msg))
 }
 
 /// `Leap.kernelError` of the kernel exception `ex` (owned) under the options `opts` (borrowed).
-fn lean_error<C: Core>(rt: &mut Rt<H<C>>, ex: O, opts: O) -> R<Obj> {
-    // SAFETY: an exception `lean_exception` gave, owned, and the caller's `Options`, borrowed for the call.
-    let (ex, opts) = unsafe { (Obj::from_raw(ex), Ref::from_raw(opts).cast::<lean_rt::views::Options>().to_owned()) };
-    lean_rt::calls::kernel_error(rt, ex, opts)
+fn lean_error<C: Core>(rt: &mut Rt<H<C>>, ex: Obj, opts: Ref<'_, lean_rt::views::Options>) -> R<Obj> {
+    lean_rt::calls::kernel_error(rt, ex, opts.to_owned())
 }
 
 /// The Lean `Kernel.Exception` of `rep` (`Leap.kernelException`), or of the kernel's message `text` when it has no
 /// structured exception (`Kernel.Exception.other`).
-pub(super) fn exception_object<C: Core>(rt: &mut Rt<H<C>>, rep: Option<&Report>, text: &str) -> R<O> {
+pub(super) fn exception_object<C: Core>(rt: &mut Rt<H<C>>, rep: Option<&Report>, text: &str) -> R<Obj> {
     // The kernel's view of the environment, as stock's exception carries `Environment.checked`.
     let env_root = env::checked_environment(rt)?;
     let Some(rep) = rep else {
@@ -319,17 +315,15 @@ pub(super) fn exception_object<C: Core>(rt: &mut Rt<H<C>>, rep: Option<&Report>,
 
 /// The kernel's `invalidProj` exception for the Lean projection `proj` in the Lean local context `lctx` (both borrowed):
 /// `Leap.kernelException`, owned.
-pub(super) fn invalid_projection<C: Core>(rt: &mut Rt<H<C>>, lctx: O, proj: O) -> R<O> {
+pub(super) fn invalid_projection<C: Core>(rt: &mut Rt<H<C>>, lctx: Ref<'_, lean_rt::views::LocalContext>, proj: Obj<lean_rt::views::Expr>) -> R<Obj> {
     // The kernel's view of the environment, as stock's exception carries `Environment.checked`.
     let env_root = env::checked_environment(rt)?;
-    // SAFETY: the caller's local context and projection, borrowed for the call.
-    let (lctx, proj) = unsafe { (Ref::from_raw(lctx).cast().to_owned(), Ref::from_raw(proj).cast().to_owned()) };
-    lean_exception(rt, env_root, lctx, 10, Vec::new(), vec![proj], "")
+    lean_exception(rt, env_root, lctx.to_owned(), 10, Vec::new(), vec![proj], "")
 }
 
 /// The kernel's exception for a declaration `name` whose term `e` has metavariables (`declHasMVars`, `kind` 3) or free
 /// variables (`declHasFVars`, 4): `Leap.kernelException`, owned.
-pub(super) fn decl_term_exception<C: Core>(rt: &mut Rt<H<C>>, kind: usize, name: Name, e: Expr) -> R<O> {
+pub(super) fn decl_term_exception<C: Core>(rt: &mut Rt<H<C>>, kind: usize, name: Name, e: Expr) -> R<Obj> {
     // The kernel's view of the environment, as stock's exception carries `Environment.checked`.
     let env_root = env::checked_environment(rt)?;
     let lctx_native = rt.elab().m.lctx();
@@ -340,7 +334,7 @@ pub(super) fn decl_term_exception<C: Core>(rt: &mut Rt<H<C>>, kind: usize, name:
 
 /// The text of the kernel's refusal of `name` for its term `e` (`decl_term_exception`), as `addDecl`'s error prints it
 /// under the options `opts` (borrowed), without its `(kernel) ` lead, which the refusal's report adds.
-pub(super) fn decl_term_text<C: Core>(rt: &mut Rt<H<C>>, kind: usize, name: Name, e: Expr, opts: O) -> R<String> {
+pub(super) fn decl_term_text<C: Core>(rt: &mut Rt<H<C>>, kind: usize, name: Name, e: Expr, opts: Ref<'_, lean_rt::views::Options>) -> R<String> {
     let ex = decl_term_exception(rt, kind, name, e)?;
     let err = lean_error(rt, ex, opts)?;
     let Ok(text) = lean_rt::calls::exception_to_string(rt, err, lean_rt::typed::Erased)?.into_result() else {
@@ -353,20 +347,20 @@ pub(super) fn decl_term_text<C: Core>(rt: &mut Rt<H<C>>, kind: usize, name: Name
 /// The error result of Lean's `addDecl` for a declaration `name` whose term `e` the kernel refuses for its
 /// metavariables (`declHasMVars`, `kind` 3) or its free variables (`declHasFVars`, 4), under the options `opts`
 /// (borrowed): `throwKernelException`'s error, `Leap.kernelError`.
-pub(super) fn decl_term_error<C: Core>(rt: &mut Rt<H<C>>, kind: usize, name: Name, e: Expr, opts: O) -> R<u64> {
+pub(super) fn decl_term_error<C: Core>(rt: &mut Rt<H<C>>, kind: usize, name: Name, e: Expr, opts: Ref<'_, lean_rt::views::Options>) -> R<Obj> {
     let ex = decl_term_exception(rt, kind, name, e)?;
     let err = lean_error(rt, ex, opts)?;
-    Ok(Obj::<lean_rt::view::IoResult<Any>>::error(err).into_raw() as u64)
+    Ok(Obj::<lean_rt::view::IoResult<Any>>::error(err).erase())
 }
 
 /// The error result of Lean's `addDecl` for the kernel's refusal `rep` (or its message `text`) under the options
 /// `opts` (borrowed): `throwKernelException`'s error, `Leap.kernelError`.
-pub(super) fn kernel_error<C: Core>(rt: &mut Rt<H<C>>, rep: Option<&Report>, text: &str, opts: O) -> R<u64> {
-    kernel_result::<C, Any>(rt, rep, text, opts).map(|r| r.into_raw() as u64)
+pub(super) fn kernel_error<C: Core>(rt: &mut Rt<H<C>>, rep: Option<&Report>, text: &str, opts: Ref<'_, lean_rt::views::Options>) -> R<Obj> {
+    kernel_result::<C, Any>(rt, rep, text, opts).map(Obj::erase)
 }
 
 /// [`kernel_error`] at the result type `T`.
-pub(super) fn kernel_result<C: Core, T>(rt: &mut Rt<H<C>>, rep: Option<&Report>, text: &str, opts: O) -> R<Obj<lean_rt::view::IoResult<T>>> {
+pub(super) fn kernel_result<C: Core, T>(rt: &mut Rt<H<C>>, rep: Option<&Report>, text: &str, opts: Ref<'_, lean_rt::views::Options>) -> R<Obj<lean_rt::view::IoResult<T>>> {
     let ex = exception_object(rt, rep, text)?;
     let err = lean_error(rt, ex, opts)?;
     Ok(Obj::<lean_rt::view::IoResult<T>>::error(err))
@@ -401,6 +395,8 @@ pub(in crate::elab) fn log_refusal<C: Core>(e: &mut crate::elab::Elab<C>, refere
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lean_rt::typed::Value;
+    use lean_rt::view::StRef;
 
     #[test]
     #[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
@@ -413,60 +409,56 @@ mod tests {
                 crate::env::Env::new(Vec::new()), crate::info::Info::default()));
             layer.rt.host.set_test_elab(&mut elab);
             let rt = &mut layer.rt;
-            let spec = env::State(super::super::frame::spec(rt, super::super::frame::FrameIn {
+            let spec = super::super::frame::spec(rt, super::super::frame::FrameIn {
                 lctx: crate::meta::Ctx(0), roots: &[], ref_stx: Obj::<lean_rt::views::Syntax>::missing(), command: false,
-            }).unwrap().into_raw());
+            }).unwrap().erase();
             let f = super::super::fun(rt, "Leap.FrameSpec.coreContext");
-            let out = rt.call_borrowing(f, &[spec.0 as u64, bx(0) as u64]).unwrap() as O;
-            let core_ctx = env::State(env::est_value(rt, out, "core context").unwrap());
+            let out = rt.call_values(f, vec![Value::Obj(spec.clone()), Value::Obj(Obj::scalar(0))]).unwrap();
+            let core_ctx = env::est_value_obj(rt, out, "core context").unwrap().downcast::<lean_rt::views::CoreContext>().unwrap();
             let f = super::super::fun(rt, "Leap.FrameSpec.coreState");
-            let state = rt.call_borrowing(f, &[spec.0 as u64, bx(0) as u64]).unwrap() as O;
-            let core_ref = env::State(unsafe { alloc_cell(REF, state, bx(0)) });
-            let references = unsafe { ref_count(core_ctx.0) };
+            let state = rt.call_values(f, vec![Value::Obj(spec.clone()), Value::Obj(Obj::scalar(0))]).unwrap();
+            let core_ref = Obj::<StRef<lean_rt::views::CoreState>>::unattached(state.downcast().unwrap());
+            let references = core_ctx.borrow().ref_count();
             for _ in 0..3 {
-                super::super::options::with_core(rt, super::super::boundary::lent_core_context(core_ctx.0), super::super::boundary::lent_cell(core_ref.0), |_| Ok(())).unwrap().unwrap();
-                assert_eq!(unsafe { ref_count(core_ctx.0) }, references, "an option query must borrow its context");
+                super::super::options::with_core(rt, core_ctx.borrow(), core_ref.borrow(), |_| Ok(())).unwrap().unwrap();
+                assert_eq!(core_ctx.borrow().ref_count(), references, "an option query must borrow its context");
             }
             let f = super::super::fun(rt, "Leap.FrameSpec.command");
-            let out = rt.call_borrowing(f, &[spec.0 as u64, bx(0) as u64]).unwrap() as O;
-            let pair = env::State(env::est_value(rt, out, "command state").unwrap());
-            let (ctx, state) = unsafe { (ctor_get(pair.0, 0), ctor_get(pair.0, 1)) };
-            let reference = env::State(unsafe { inc(state); alloc_cell(REF, state, bx(0)) });
-            let args = [bx(0) as u64, ctx as u64, reference.0 as u64, bx(0) as u64];
-            let references = unsafe { ref_count(ctx) };
+            let out = rt.call_values(f, vec![Value::Obj(spec.clone()), Value::Obj(Obj::scalar(0))]).unwrap();
+            let pair = env::est_value_obj(rt, out, "command state").unwrap();
+            let (ctx, state) = (pair.borrow().field(0), pair.borrow().field(1));
+            let reference = Obj::<StRef<lean_rt::views::CommandState>>::unattached(state.to_owned().downcast().unwrap());
+            let references = ctx.ref_count();
             for _ in 0..3 {
                 let f = super::super::fun(rt, "Leap.parserEntriesCommand._boxed");
-                let closure = super::super::closure(rt, f).unwrap().into_raw();
-                inc(ctx); inc(reference.0);
-                let empty = lean_rt::prims::array::mk_array(&[]);
-                let out = env::State(rt.apply(closure, &[empty, bx(0), ctx, reference.0, bx(0)]).unwrap());
-                assert_eq!(unsafe { tag(out.0) }, 0);
-                assert_eq!(unsafe { ref_count(reference.0) }, 1, "a command closure must consume its arguments");
-                assert_eq!(unsafe { ref_count(ctx) }, references);
+                let closure = super::super::closure(rt, f).unwrap();
+                let empty = Obj::array(std::iter::empty());
+                let out: Obj = rt.apply_obj(closure, [empty, Obj::scalar(0), ctx.to_owned(), reference.clone().erase(), Obj::scalar(0)]).unwrap();
+                assert_eq!(out.borrow().tag(), 0);
+                assert_eq!(reference.borrow().ref_count(), 1, "a command closure must consume its arguments");
+                assert_eq!(ctx.ref_count(), references);
             }
             let environment = env::environment(rt, crate::name::Name::ANON).unwrap();
             for name in ["Leap.commandOptions", "Lean.Name.isAnonymous"] {
-                let name = env::State(lean_rt::images::mk_name(name));
-                let result = env::State(env::eval_const_at(rt, environment.0, name.0).unwrap() as O);
-                assert_eq!(unsafe { tag(result.0) }, 1);
-                let closure = unsafe { ctor_get(result.0, 0) };
-                inc(closure);
-                let input = if lean_rt::name::name_string(name.0) == "Leap.commandOptions" { state } else { name.0 };
-                let references = unsafe { ref_count(input) };
-                inc(input);
-                let value = env::State(rt.apply(closure, &[input]).unwrap());
-                assert_eq!(unsafe { ref_count(input) }, references, "evalConst closures consume their arguments");
-                if input == name.0 { assert_eq!(value.0, bx(0)); }
+                let name_obj = Obj::<lean_rt::views::Name>::of_str(name);
+                let result = env::eval_const_at(rt, environment.ref_handle(), name_obj.borrow()).unwrap();
+                assert_eq!(result.borrow().tag(), 1);
+                let closure = result.borrow().field(0).to_owned();
+                let input = if name == "Leap.commandOptions" { state } else { name_obj.borrow().erase() };
+                let references = input.ref_count();
+                let value: Obj = rt.apply_obj(closure, [input.to_owned()]).unwrap();
+                assert_eq!(input.ref_count(), references, "evalConst closures consume their arguments");
+                if input.same(name_obj.borrow().erase()) { assert!(value.borrow().same(Ref::scalar(0))); }
             }
             drop(environment);
             let report = Report { names: Vec::new(), levels: Vec::new(), terms: Vec::new(),
                 locals: Vec::new(), bound: 0, provisional: Vec::new(), exception: Exception::Other("a kernel error".into()) };
+            let cctx = pair.borrow().field(0).downcast::<lean_rt::views::CommandContext>().unwrap();
+            let csref = reference.borrow();
             for _ in 0..3 {
-                // SAFETY: the command's context and state reference the test holds.
-                let (cctx, csref) = unsafe { (pair.ref_handle().field(0).cast(), reference.ref_handle().cast()) };
                 let out = log(rt, Obj::<lean_rt::views::Syntax>::missing().borrow(), cctx, csref, &report).unwrap();
                 assert_eq!(out.borrow().tag(), 0);
-                assert_eq!(unsafe { ref_count(reference.0) }, 1, "logging must borrow the command reference");
+                assert_eq!(reference.borrow().ref_count(), 1, "logging must borrow the command reference");
             }
             drop(reference);
             drop(pair);

@@ -184,27 +184,69 @@ pub type Change<'a, 'b, K, V> = (Ref<'a, K>, Ref<'a, V>, Option<Ref<'b, V>>);
 
 /// The entries of node `new` that node `old` lacks or maps to another value, skipping subtrees the two share;
 /// `removed` when `old` has keys `new` lacks.
+fn phm_all_added<'a, 'b, K, V>(n: Ref<'a, PhmNode<K, V>>, out: &mut Vec<Change<'a, 'b, K, V>>) {
+    match n.view() {
+        PhmNodeView::Entries(e) => for entry in e.es().iter() {
+            match entry.view() {
+                PhmEntryView::Null => {}
+                PhmEntryView::Entry(x) => out.push((x.key(), x.val(), None)),
+                PhmEntryView::Ref(r) => phm_all_added(r.node(), out),
+            }
+        },
+        PhmNodeView::Collision(c) => {
+            for (k, v) in c.ks().iter().zip(c.vs().iter()) {
+                out.push((k, v, None));
+            }
+        }
+    }
+}
+
 pub fn phm_diff<'a, 'b, K, V>(old: Option<Ref<'b, PhmNode<K, V>>>, new: Ref<'a, PhmNode<K, V>>, eq: &impl Fn(Ref<K>, Ref<K>) -> bool, out: &mut Vec<Change<'a, 'b, K, V>>, removed: &mut bool) {
-    if old.is_some_and(|o| o.same(new)) { return; }
-    if let Some(o) = old
-        && let (PhmNodeView::Entries(eo), PhmNodeView::Entries(en)) = (o.view(), new.view())
+    let Some(o) = old else {
+        phm_all_added(new, out);
+        return;
+    };
+    if o.same(new) { return; }
+    if let (PhmNodeView::Entries(eo), PhmNodeView::Entries(en)) = (o.view(), new.view())
         && eo.es().len() == en.es().len()
     {
         for (a, b) in eo.es().iter().zip(en.es().iter()) {
             if a.same(b) { continue; }
-            if let (PhmEntryView::Ref(x), PhmEntryView::Ref(y)) = (a.view(), b.view()) {
-                phm_diff(Some(x.node()), y.node(), eq, out, removed);
-                continue;
+            match (a.view(), b.view()) {
+                (PhmEntryView::Ref(x), PhmEntryView::Ref(y)) => {
+                    phm_diff(Some(x.node()), y.node(), eq, out, removed);
+                }
+                (PhmEntryView::Null, PhmEntryView::Entry(y)) => {
+                    out.push((y.key(), y.val(), None));
+                }
+                (PhmEntryView::Null, PhmEntryView::Ref(y)) => {
+                    phm_all_added(y.node(), out);
+                }
+                (PhmEntryView::Entry(_), PhmEntryView::Null) => {
+                    *removed = true;
+                }
+                (PhmEntryView::Entry(x), PhmEntryView::Entry(y)) => {
+                    if eq(x.key(), y.key()) {
+                        if !x.val().same(y.val()) {
+                            out.push((y.key(), y.val(), Some(x.val())));
+                        }
+                    } else {
+                        *removed = true;
+                        out.push((y.key(), y.val(), None));
+                    }
+                }
+                _ => {
+                    let (mut xa, mut xb) = (Vec::new(), Vec::new());
+                    entry_all(a, &mut xa);
+                    entry_all(b, &mut xb);
+                    diff_lists(&xa, &xb, eq, out, removed);
+                }
             }
-            let (mut xa, mut xb) = (Vec::new(), Vec::new());
-            entry_all(a, &mut xa);
-            entry_all(b, &mut xb);
-            diff_lists(&xa, &xb, eq, out, removed);
         }
         return;
     }
     let (mut xa, mut xb) = (Vec::new(), Vec::new());
-    if let Some(o) = old { phm_all(o, &mut xa); }
+    phm_all(o, &mut xa);
     phm_all(new, &mut xb);
     diff_lists(&xa, &xb, eq, out, removed);
 }

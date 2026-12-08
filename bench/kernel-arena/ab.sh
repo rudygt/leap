@@ -17,20 +17,24 @@
 #   whose hypervisor steal exceeds STEAL_MAX% (default 15) is retried up to STEAL_RETRIES times (default 2), keeping the
 #   lowest-steal attempt;
 # - the Lean Kernel Arena's test archive with both binaries, every good/ test to be accepted and every bad/ test
-#   rejected: OUT/{base,cand}-tests.tsv (expected, exit, verdict, seconds, test) and OUT/tests.sha256;
+#   rejected: OUT/{base,cand}-tests.tsv (expected, exit, verdict, seconds, test, instructions:u) and OUT/tests.sha256;
 # - the candidate's unit tests (`cargo test --release`) and the regression oracle (tests/regress.py) on both binaries:
-#   OUT/test.txt, OUT/{base,cand}-regress.log, OUT/regress.txt;
+#   OUT/test.txt, OUT/{base,cand}-regress.log, OUT/{base,cand}-regress.tsv, OUT/regress-confirm.tsv, OUT/regress.txt;
 # - OUT/summary.json and OUT/summary.txt (plus OUT/lscpu.txt and OUT/binaries.sha256): per side the median instructions,
 #   median CPU time (task-clock), median and minimum wall time, median/max steal %, and median peak RSS, the candidate's
 #   changes in each, the test counts, every test whose verdict differs between the sides, and the verdict (exits 0 on
-#   pass, 1 on fail): pass when the candidate accepted Mathlib in every round, its unit tests passed, the regression
-#   oracle has no new or changed failures over base, the arena test list is non-empty and matches base with no wrong or
-#   worsened tests, user instructions rose at most 0.1% (primary gate) and median peak RSS at most 3%. CPU time
+#   pass, 1 on fail): pass when the candidate accepted Mathlib in every round, its unit tests passed, both regression
+#   oracle runs completed with no new or changed failures over base and no expected-pass/reject cases timing out or
+#   OOMing on both sides, the arena test list is non-empty and matches base with no wrong or
+#   worsened tests, user instructions rose at most 0.1% (primary gate), every arena test and completed regress case
+#   recorded a positive instructions:u count and no arena test or regress case with >= 50M base user instructions rose
+#   more than 2% (or regressed from a completed base verdict to timeout/OOM on candidate; flagged cases are rerun over
+#   3 alternating rounds comparing medians before failing), and median peak RSS at most 3%. CPU time
 #   (task-clock), steal % and wall time are recorded next to each round and in the summary, not gated.
 #
 # Measurement policy:
-# 1. Every kernel item runs this VM gate (instructions:u <= 0.1%, peak RSS <= 3%; task-clock, steal and wall
-#    recorded per round, not gated).
+# 1. Every kernel item runs this VM gate (instructions:u <= 0.1%, per-test >= 50M instructions:u <= 2%, peak RSS <= 3%;
+#    task-clock, steal and wall recorded per round, not gated).
 # 2. Host wall-time runs only where an item changes parallelism or I/O overlap (e.g. checking-while-reading) and for one
 #    final comparison before freeze: under a dedicated systemd user slice (`systemd-run --user --unit=kernel-ab-host
 #    --slice=kernel-ab.slice -p CPUWeight=1000 ...`), only when host load < 2 and outside the midnight CET nightly
@@ -184,23 +188,110 @@ for side in base cand; do
   : > "$out/$side-tests.tsv"
   (cd "$tests" && find good bad -name '*.ndjson' | sort) | while read -r f; do
     start=$(date +%s.%N)
-    KERNEL_THREADS=4 timeout 600 "$bin/$side" < "$tests/$f" > /dev/null 2>&1
+    rm -f "$out/test.perf"
+    KERNEL_THREADS=4 perf stat -x, -e instructions:u -o "$out/test.perf" -- \
+      timeout 600 "$bin/$side" < "$tests/$f" > /dev/null 2>&1
     code=$?
     secs=$(echo "$(date +%s.%N) - $start" | bc)
+    insns=$(awk -F, '$3 == "instructions:u" && $1 ~ /^[0-9]+$/ { print $1; exit }' "$out/test.perf" 2>/dev/null || true)
+    [ -n "$insns" ] || insns=0
     expect=${f%%/*}
     case $code in 0) got=good ;; 1) got=bad ;; 2) got=declined ;; 124) got=timeout ;; *) got=error ;; esac
     if [ "$got" = "$expect" ]; then v=correct; elif [ "$got" = declined ]; then v=declined; else v=wrong; fi
-    printf '%s\t%s\t%s\t%.2f\t%s\n' "$expect" "$code" "$v" "$secs" "$f" >> "$out/$side-tests.tsv"
+    printf '%s\t%s\t%s\t%.2f\t%s\t%s\n' "$expect" "$code" "$v" "$secs" "$f" "$insns" >> "$out/$side-tests.tsv"
   done
 done
+rm -f "$out/test.perf"
+
+# Confirm any single arena test (>= 50M base instructions:u) that exceeded +2% on the first pass by rerunning
+# just that test for 3 alternating rounds and comparing median instructions:u, eliminating 4-thread single-run jitter.
+: > "$out/tests-confirm.tsv"
+python3 - "$out" <<'PY' | while read -r f; do
+import sys
+out = sys.argv[1]
+def load(side):
+    d = {}
+    for l in open(f'{out}/{side}-tests.tsv'):
+        r = l.rstrip('\n').split('\t')
+        if len(r) > 5:
+            try:
+                d[r[4]] = float(r[5])
+            except ValueError:
+                pass
+    return d
+bt, ct = load('base'), load('cand')
+for k in sorted(ct):
+    b, c = bt.get(k, 0.0), ct.get(k, 0.0)
+    if b >= 50_000_000 and c > 0 and c / b - 1 > 0.02:
+        print(k)
+PY
+  for r in 1 2 3; do
+    if [ $((r % 2)) -eq 1 ]; then pair="base cand"; else pair="cand base"; fi
+    for side in $pair; do
+      rm -f "$out/test.perf"
+      KERNEL_THREADS=4 perf stat -x, -e instructions:u -o "$out/test.perf" -- \
+        timeout 600 "$bin/$side" < "$tests/$f" > /dev/null 2>&1 || true
+      insns=$(awk -F, '$3 == "instructions:u" && $1 ~ /^[0-9]+$/ { print $1; exit }' "$out/test.perf" 2>/dev/null || true)
+      [ -n "$insns" ] || insns=0
+      printf '%s\t%s\t%s\t%s\n' "$f" "$r" "$side" "$insns" >> "$out/tests-confirm.tsv"
+    done
+  done
+done
+rm -f "$out/test.perf"
 
 (cd "$tree/kernel" && cargo test --release 2>&1 | grep -E 'test result|FAILED|panicked|^error' | sort | uniq -c) \
   > "$out/test.txt"
 for side in base cand; do
-  (cd "$tree/kernel" && CHECKER=$bin/$side CONLECHE=/home/agent/code/con-leche python3 tests/regress.py > "$out/$side-regress.log" 2>&1;
+  : > "$out/$side-regress.tsv"
+  (cd "$tree/kernel" && CHECKER=$bin/$side CONLECHE=/home/agent/code/con-leche REGRESS_PERF_TSV="$out/$side-regress.tsv" \
+    python3 tests/regress.py > "$out/$side-regress.log" 2>&1;
     echo "exit $?" >> "$out/$side-regress.log")
 done
 tail -4 "$out/cand-regress.log" > "$out/regress.txt"
+
+# Confirm any regress case that exceeded +2% on the first pass (when >= 50M base instructions:u),
+# or regressed from any completed base verdict to timeout/out-of-memory on the candidate, by
+# rerunning just that exact case for 3 alternating rounds and comparing median instructions:u.
+: > "$out/regress-confirm.tsv"
+python3 - "$out" <<'PY' | while read -r name; do
+import sys
+out = sys.argv[1]
+def load(side):
+    d = {}
+    for l in open(f'{out}/{side}-regress.tsv'):
+        r = l.rstrip('\n').split('\t')
+        if len(r) >= 3:
+            try:
+                v = float(r[2])
+            except ValueError:
+                v = 0.0
+            d[r[0]] = (r[1], v)
+    return d
+br, cr = load('base'), load('cand')
+for k in sorted(cr):
+    if k not in br:
+        continue
+    b_act, b = br[k]
+    c_act, c = cr[k]
+    if b_act in ('timeout', 'out-of-memory'):
+        continue
+    if c_act in ('timeout', 'out-of-memory') or (b >= 50_000_000 and c > 0 and c / b - 1 > 0.02):
+        print(k)
+PY
+  for r in 1 2 3; do
+    if [ $((r % 2)) -eq 1 ]; then pair="base cand"; else pair="cand base"; fi
+    for side in $pair; do
+      rm -f "$out/regress-confirm-one.tsv"
+      (cd "$tree/kernel" && CHECKER=$bin/$side CONLECHE=/home/agent/code/con-leche \
+        REGRESS_JOBS=1 REGRESS_EXACT=1 REGRESS_PERF_TSV="$out/regress-confirm-one.tsv" \
+        python3 tests/regress.py "$name" > /dev/null 2>&1 || true)
+      insns=$(awk -F'\t' -v k="$name" '$1 == k && $2 != "timeout" && $2 != "out-of-memory" { print $3; exit }' "$out/regress-confirm-one.tsv" 2>/dev/null || true)
+      [ -n "$insns" ] || insns=0
+      printf '%s\t%s\t%s\t%s\n' "$name" "$r" "$side" "$insns" >> "$out/regress-confirm.tsv"
+    done
+  done
+done
+rm -f "$out/regress-confirm-one.tsv"
 
 python3 - "$out" "$rounds" <<'PY'
 import json, re, statistics, sys
@@ -234,6 +325,23 @@ def regress_fails(side):
         fails[m.group(1)] = f'expected {m.group(2)}, got {m.group(3)}'
     done = bool(re.search(r'^\d+/\d+ as expected$', text, re.M))
     return done, fails
+def test_insns(row):
+    try:
+        v = float(row[5]) if len(row) > 5 else 0.0
+        return v if v > 0 else None
+    except ValueError:
+        return None
+def regress_perf(side):
+    rows = {}
+    for l in open(f'{out}/{side}-regress.tsv'):
+        r = l.rstrip('\n').split('\t')
+        if len(r) >= 3:
+            try:
+                v = float(r[2])
+            except ValueError:
+                v = 0.0
+            rows[r[0]] = (r[1], v if v > 0 else None)
+    return rows
 s = {}
 for side in ('base', 'cand'):
     runs = [counters(side, r) for r in range(1, rounds + 1)]
@@ -248,7 +356,9 @@ for side in ('base', 'cand'):
                'steal_max': max(r['steal_pct'] for r in runs),
                'rss_kib': statistics.median(r['rss_kib'] for r in runs),
                'accepted': all(r['exit'] == 0 for r in runs),
-               'tests': {v: verdicts.count(v) for v in sorted(set(verdicts))}, 'test_seconds': sum(float(r[3]) for r in t.values())}
+               'tests': {v: verdicts.count(v) for v in sorted(set(verdicts))},
+               'test_seconds': sum(float(r[3]) for r in t.values()),
+               'test_instructions:u': sum(test_insns(r) or 0.0 for r in t.values())}
 bt, ct = tests('base'), tests('cand')
 rank = {'correct': 2, 'declined': 1, 'wrong': 0}
 changed = [f'{k}: {bt[k][2]} -> {ct[k][2]}' for k in sorted(ct) if k in bt and bt[k][2] != ct[k][2]]
@@ -256,6 +366,74 @@ worse = [f'{k}: {bt[k][2]} -> {ct[k][2]}' for k in sorted(ct)
          if k in bt and rank.get(ct[k][2], 0) < rank.get(bt[k][2], 0)]
 slower = [f'{k}: {bt[k][3]} s -> {ct[k][3]} s' for k in sorted(ct)
           if k in bt and float(ct[k][3]) > 1 and float(ct[k][3]) > 2 * float(bt[k][3])]
+missing_insns = [f'{side}:{k}' for side, tbl in (('base', bt), ('cand', ct))
+                 for k in sorted(tbl) if test_insns(tbl[k]) is None]
+# Gate single arena tests >= 50M base user instructions (above ~3ms startup noise) at +2%,
+# using 3-round confirmation medians when a test exceeded +2% on the first pass.
+confirm = {}
+for line in open(f'{out}/tests-confirm.tsv'):
+    k, _r, side, val = line.rstrip('\n').split('\t')
+    try:
+        v = float(val)
+    except ValueError:
+        v = 0.0
+    confirm.setdefault(k, {'base': [], 'cand': []})[side].append(v)
+more_insns = []
+for k in sorted(ct):
+    if k not in bt:
+        continue
+    bi, ci = test_insns(bt[k]), test_insns(ct[k])
+    if bi is None or ci is None or bi < 50_000_000 or ci / bi - 1 <= 0.02:
+        continue
+    if k in confirm and confirm[k]['base'] and confirm[k]['cand']:
+        if any(v <= 0 for v in confirm[k]['base']) or any(v <= 0 for v in confirm[k]['cand']):
+            missing_insns.append(f'confirm:{k}')
+            continue
+        bi = statistics.median(confirm[k]['base'])
+        ci = statistics.median(confirm[k]['cand'])
+    if bi >= 50_000_000 and ci / bi - 1 > 0.02:
+        more_insns.append(f'{k}: {bi/1e6:.1f} M -> {ci/1e6:.1f} M ({ci/bi - 1:+.2%})')
+br, cr = regress_perf('base'), regress_perf('cand')
+for side, tbl in (('base', br), ('cand', cr)):
+    s[side]['regress_instructions:u'] = sum(
+        v for act, v in tbl.values() if act not in ('timeout', 'out-of-memory') and v is not None
+    )
+missing_reg_insns = [
+    f'{side}:{k}'
+    for side, tbl in (('base', br), ('cand', cr))
+    for k, (actual, val) in sorted(tbl.items())
+    if actual not in ('timeout', 'out-of-memory') and val is None
+]
+reg_confirm = {}
+for line in open(f'{out}/regress-confirm.tsv'):
+    k, _r, side, val = line.rstrip('\n').split('\t')
+    try:
+        v = float(val)
+    except ValueError:
+        v = 0.0
+    reg_confirm.setdefault(k, {'base': [], 'cand': []})[side].append(v)
+more_reg_insns = []
+for k in sorted(cr):
+    if k not in br:
+        continue
+    b_act, bi = br[k]
+    c_act, ci = cr[k]
+    if b_act in ('timeout', 'out-of-memory') or bi is None:
+        continue
+    cand_no_verdict = c_act in ('timeout', 'out-of-memory')
+    if not cand_no_verdict and (bi < 50_000_000 or ci is None or ci / bi - 1 <= 0.02):
+        continue
+    if k in reg_confirm and reg_confirm[k]['base'] and reg_confirm[k]['cand']:
+        if any(v <= 0 for v in reg_confirm[k]['base']) or any(v <= 0 for v in reg_confirm[k]['cand']):
+            missing_reg_insns.append(f'confirm:{k}')
+            continue
+        bi = statistics.median(reg_confirm[k]['base'])
+        ci = statistics.median(reg_confirm[k]['cand'])
+    elif cand_no_verdict:
+        missing_reg_insns.append(f'cand:{k}({c_act})')
+        continue
+    if bi >= 50_000_000 and ci / bi - 1 > 0.02:
+        more_reg_insns.append(f'{k}: {bi/1e6:.1f} M -> {ci/1e6:.1f} M ({ci/bi - 1:+.2%})')
 delta = {k: s['cand'][k] / s['base'][k] - 1 for k in ('instructions:u', 'instructions', 'cpu', 'rss_kib', 'wall', 'wall_min')}
 delta['wall_paired'] = statistics.median(
     c['wall'] / b['wall'] - 1 for b, c in zip(s['base']['runs'], s['cand']['runs'])
@@ -268,21 +446,40 @@ new_or_changed_reg = sorted(
     for k, v in cand_reg_fails.items()
     if base_reg_fails.get(k) != v
 )
+both_no_verdict_reg = sorted(
+    f'{k} ({v})'
+    for k, v in cand_reg_fails.items()
+    if base_reg_fails.get(k) == v and (v.endswith(', got timeout') or v.endswith(', got out-of-memory'))
+)
 failures = []
 if not s['base']['accepted']: failures.append('the base did not accept Mathlib in every round')
 if not s['cand']['accepted']: failures.append('the candidate did not accept Mathlib in every round')
 if 'FAILED' in test_txt or 'panicked' in test_txt or 'error' in test_txt or 'test result' not in test_txt: failures.append('unit tests')
-if not cand_reg_ok or new_or_changed_reg:
-    failures.append('regression oracle' + (f" ({len(new_or_changed_reg)} regressed: {', '.join(new_or_changed_reg[:5])})" if new_or_changed_reg else ' (did not complete)'))
+if not base_reg_ok or not cand_reg_ok or new_or_changed_reg or both_no_verdict_reg:
+    reg_parts = []
+    if not base_reg_ok: reg_parts.append('base did not complete')
+    if not cand_reg_ok: reg_parts.append('cand did not complete')
+    if new_or_changed_reg: reg_parts.append(f"{len(new_or_changed_reg)} regressed: {', '.join(new_or_changed_reg[:5])}")
+    if both_no_verdict_reg: reg_parts.append(f"{len(both_no_verdict_reg)} timed out/OOM on both sides: {', '.join(both_no_verdict_reg[:5])}")
+    failures.append(f"regression oracle ({'; '.join(reg_parts)})")
 if not ct: failures.append('no arena tests ran')
 elif set(ct) != set(bt): failures.append(f"arena test list mismatch (base {len(bt)}, cand {len(ct)})")
 if s['cand']['tests'].get('wrong'): failures.append(f"{s['cand']['tests']['wrong']} wrong arena tests")
 if worse: failures.append(f"{len(worse)} worse arena tests: {', '.join(worse[:5])}")
 if delta['instructions:u'] > 0.001: failures.append(f"instructions:u {delta['instructions:u']:+.3%}")
+if missing_insns: failures.append(f"{len(missing_insns)} arena test(s) missing instructions:u: {', '.join(missing_insns[:5])}")
+if more_insns: failures.append(f"{len(more_insns)} arena test(s) >+2% instructions:u: {', '.join(more_insns[:5])}")
+if not cr: failures.append('no regress perf rows recorded')
+elif set(cr) != set(br): failures.append(f"regress perf list mismatch (base {len(br)}, cand {len(cr)})")
+if missing_reg_insns: failures.append(f"{len(missing_reg_insns)} regress case(s) missing instructions:u: {', '.join(missing_reg_insns[:5])}")
+if more_reg_insns: failures.append(f"{len(more_reg_insns)} regress case(s) >+2% instructions:u: {', '.join(more_reg_insns[:5])}")
 if delta['rss_kib'] > 0.03: failures.append(f"peak RSS {delta['rss_kib']:+.2%}")
 summary = {'base': open(f'{out}/base').read().strip(), 'cand': open(f'{out}/cand').read().strip(), 'rounds': rounds,
            'sides': s, 'delta': delta, 'verdict_changes': changed, 'worse_verdicts': worse, 'much_slower_tests': slower,
-           'regress': {'base_fails': base_reg_fails, 'cand_fails': cand_reg_fails, 'regressed': new_or_changed_reg},
+           'missing_instructions_tests': missing_insns, 'more_instructions_tests': more_insns,
+           'missing_instructions_regress': missing_reg_insns, 'more_instructions_regress': more_reg_insns,
+           'regress': {'base_fails': base_reg_fails, 'cand_fails': cand_reg_fails, 'regressed': new_or_changed_reg,
+                       'both_no_verdict': both_no_verdict_reg},
            'verdict': 'pass' if not failures else 'fail', 'failures': failures}
 json.dump(summary, open(f'{out}/summary.json', 'w'), indent=1)
 lines = [f"base {summary['base'][:10]}  cand {summary['cand'][:10]}  {rounds} rounds, arena Mathlib, 4 threads"]
@@ -294,7 +491,9 @@ for side in ('base', 'cand'):
 lines.append('delta: ' + '  '.join(f'{k} {v:+.2%}' for k, v in delta.items()))
 if new_or_changed_reg:
     lines.append(f"regress regressed: {', '.join(new_or_changed_reg)}")
-lines += [f'verdict change: {c}' for c in changed] + [f'much slower: {c}' for c in slower]
+if both_no_verdict_reg:
+    lines.append(f"regress both timeout/oom: {', '.join(both_no_verdict_reg)}")
+lines += [f'verdict change: {c}' for c in changed] + [f'much slower: {c}' for c in slower] + [f'more instructions: {c}' for c in more_insns] + [f'regress more instructions: {c}' for c in more_reg_insns]
 lines.append(f"verdict: {summary['verdict']}" + (f" ({'; '.join(failures)})" if failures else ''))
 open(f'{out}/summary.txt', 'w').write('\n'.join(lines) + '\n')
 print('\n'.join(lines))

@@ -1,5 +1,6 @@
 //! The discrimination tree of global instances (Lean's `DiscrTree`), with
 //! instance keys from the export and query keys computed as Lean does.
+#![forbid(unsafe_code)]
 use super::{Ex, MKind, Meta, R, Transparency as T};
 use crate::expr::{E, Expr};
 use crate::name::{Name, Names};
@@ -683,20 +684,26 @@ impl Trie {
 const INST_TRIE_MAGIC: &[u8; 8] = b"LEAPINST";
 
 /// A file-backed flat discrimination tree mapped read-only from disk.
-/// Slice fields are declared before `backing` so they drop before the `Mmap`.
 #[derive(Clone)]
 struct MappedFlatTrie {
-    nodes: &'static [FlatNode],
-    vals: &'static [u32],
-    kids: &'static [Kid],
-    table: &'static [u32],
+    nodes: std::ops::Range<usize>,
+    vals: std::ops::Range<usize>,
+    kids: std::ops::Range<usize>,
+    table: std::ops::Range<usize>,
+    node_count: usize,
     backing: std::sync::Arc<memmap2::Mmap>,
 }
 
 impl MappedFlatTrie {
     #[inline]
     fn flat(&self) -> FlatTrie<'_> {
-        FlatTrie { nodes: self.nodes, vals: self.vals, kids: self.kids, table: self.table }
+        let data: &[u8] = &self.backing;
+        FlatTrie {
+            nodes: bytemuck::cast_slice(&data[self.nodes.clone()]),
+            vals: bytemuck::cast_slice(&data[self.vals.clone()]),
+            kids: bytemuck::cast_slice(&data[self.kids.clone()]),
+            table: bytemuck::cast_slice(&data[self.table.clone()]),
+        }
     }
 
     fn save(base: Option<FlatTrie<'_>>, added: &Trie, path: &std::path::Path, stamp: u64, schema: u64) -> std::io::Result<()> {
@@ -728,28 +735,29 @@ impl MappedFlatTrie {
 
     fn map(path: &std::path::Path, stamp: u64, schema: u64) -> Self {
         let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        // SAFETY: instance trie files are written via atomic rename and never mutated in place.
-        let mmap = unsafe { memmap2::Mmap::map(&file) }.unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let mmap = crate::artifact::map_immutable(&file).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         mmap.advise(memmap2::Advice::Random).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let mmap = std::sync::Arc::new(mmap);
-        // SAFETY: `mmap` lives in `self.backing` and `flat()` ties returned references to `&self`.
-        let data: &'static [u8] = unsafe { std::slice::from_raw_parts(mmap.as_ptr(), mmap.len()) };
+        let data: &[u8] = &mmap;
         assert!(data.len() >= 56 && &data[..8] == INST_TRIE_MAGIC, "{}: invalid inst trie file", path.display());
         let saved_stamp = u64::from_le_bytes(data[8..16].try_into().unwrap());
         let saved_schema = u64::from_le_bytes(data[16..24].try_into().unwrap());
         assert_eq!(saved_stamp, stamp, "{} was built against another name table; rebuild the snapshot with build-env", path.display());
         assert_eq!(saved_schema, schema, "{} was written by an elaborator with other data types; rebuild it with build-meta", path.display());
-        let array = |i: usize| -> &'static [u8] {
+        let array = |i: usize| -> std::ops::Range<usize> {
             let off = u32::from_le_bytes(data[24 + 8 * i..28 + 8 * i].try_into().unwrap()) as usize;
             let len = u32::from_le_bytes(data[28 + 8 * i..32 + 8 * i].try_into().unwrap()) as usize;
-            &data[off..off + len]
+            off..off + len
         };
-        let nodes = bytemuck::cast_slice(array(0));
-        let vals = bytemuck::cast_slice(array(1));
-        let kids = bytemuck::cast_slice(array(2));
-        let table = bytemuck::cast_slice(array(3));
-        let _ = &mmap;
-        Self { nodes, vals, kids, table, backing: mmap }
+        let nodes = array(0);
+        let vals = array(1);
+        let kids = array(2);
+        let table = array(3);
+        let node_count = bytemuck::cast_slice::<u8, FlatNode>(&data[nodes.clone()]).len();
+        let _: &[u32] = bytemuck::cast_slice(&data[vals.clone()]);
+        let _: &[Kid] = bytemuck::cast_slice(&data[kids.clone()]);
+        let _: &[u32] = bytemuck::cast_slice(&data[table.clone()]);
+        Self { nodes, vals, kids, table, node_count, backing: mmap }
     }
 }
 
@@ -775,7 +783,7 @@ impl InstTrie {
     }
 
     pub fn node_count(&self) -> usize {
-        self.base.as_ref().map_or(0, |b| b.nodes.len()) + self.added.node_count()
+        self.base.as_ref().map_or(0, |b| b.node_count) + self.added.node_count()
     }
 
     pub fn added_node_count(&self) -> usize {
@@ -793,8 +801,8 @@ impl InstTrie {
         for &k in keys {
             node = if k == Key::Star { flat.star(node)? } else { flat.child(node, k)? };
         }
-        let x = &base.nodes[node as usize];
-        Some(&base.vals[x.vals_start as usize..(x.vals_start + x.vals_len) as usize])
+        let x = &flat.nodes[node as usize];
+        Some(&flat.vals[x.vals_start as usize..(x.vals_start + x.vals_len) as usize])
     }
 
     pub(crate) fn edit_leaf<V>(&mut self, keys: &[Key], edit: impl FnOnce(&mut Vec<u32>) -> V) -> V {
@@ -1416,7 +1424,7 @@ impl Meta {
                 }
                 Ok((Key::Const(c, args.len() as u32), rev))
             }
-            E::FVar(x) => Ok((Key::FVar(x, args.len() as u32), rev)),
+            E::FVar(x) => Ok((Key::FVar(self.st.fvar_root(x), args.len() as u32), rev)),
             E::MVar(m) => {
                 if is_match {
                     return Ok((Key::Other, Vec::new()));
@@ -2182,6 +2190,37 @@ mod tests {
         assert_eq!(std::fs::read(&p_save).unwrap(), expected_file);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn fvar_key_uses_canonical_fvar_root_for_aliased_locals() {
+        let st = crate::env::Store::empty();
+        let mut m = Meta::new(st, crate::env::Env::new(Vec::new()), crate::info::Info::default());
+        let u1 = m.st.lv.succ(crate::level::LevelStore::ZERO);
+        let type0 = m.st.sort(u1);
+        let a_name = m.st.names.of("A");
+        let a_ty = m.push_local(a_name, type0, None, crate::expr::BI::Default, false);
+        let x_name = m.st.names.of("x");
+        let root_e = m.push_local(x_name, a_ty, None, crate::expr::BI::Default, false);
+        let root_id = m.fvar_id(root_e);
+        let alias_e = m.push_local(x_name, a_ty, None, crate::expr::BI::Default, false);
+        let alias_id = m.fvar_id(alias_e);
+        m.st.fvar_alias.insert(alias_id, root_id);
+
+        let f_name = m.st.names.of("f");
+        let f_ty = m.st.pi(x_name, crate::expr::BI::Default, a_ty, a_ty);
+        let f_e = m.push_local(f_name, f_ty, None, crate::expr::BI::Default, false);
+        let root_app = m.st.app(f_e, root_e);
+        let alias_app = m.st.app(f_e, alias_e);
+
+        let mut trie = Trie::new();
+        let root_keys = m.dt_path(root_app).unwrap();
+        let alias_keys = m.dt_path(alias_app).unwrap();
+        assert_eq!(root_keys, alias_keys);
+        assert!(root_keys.contains(&Key::FVar(root_id, 0)));
+
+        trie.insert(&root_keys, 7);
+        assert_eq!(m.dt_get_match(&trie, alias_app).unwrap(), vec![7]);
+        assert_eq!(m.dt_get_match(&trie, root_app).unwrap(), vec![7]);
     }
 }
 
