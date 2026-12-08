@@ -3093,47 +3093,49 @@ impl Nested {
         Ok(r)
     }
     fn replace_uncached(&mut self, input: &mut Input, e: Expr) -> Result<Expr> {
-        let (f, args) = input.t.spine(e);
-        if let crate::term::NodeView::Const(n, empty) = input.t.view_node(f)
-            && !self.skip_containers.contains(&n)
-            && let Some(d) = input.env.decls().get(&n).cloned()
-            && let Kind::Inductive { params, all, .. } = &d.kind
-        {
-            let np = *params;
-            if args.len() >= np && has_occ_any(&input.t, &input.env, &args[..np], &self.ind_names) {
-                if args[..np].iter().any(|&a| input.t.short_bound_at(a) > 0) {
-                    return Err(format!("invalid nested inductive datatype '{}', nested inductive datatypes parameters cannot contain local variables.", input.env.names()[n as usize]).into());
-                }
-                let us = if empty {
-                    smallvec::SmallVec::new()
-                } else {
-                    input.t.const_universe_args(f)
-                };
-                let nested = input.t.apps(f, &args[..np]);
-                if let Some(&(aux, _)) = self
-                    .mapping
-                    .iter()
-                    .find(|(_, x)| input.t.same_nested_key(*x, nested))
-                {
+        if let Some((f, n, empty, d, np, args)) = nested_container_hit(
+            &input.t,
+            &input.env,
+            e,
+            &self.skip_containers,
+            |param_args| has_occ_any(&input.t, &input.env, param_args, &self.ind_names),
+        ) {
+            let d = Arc::clone(d);
+            let Kind::Inductive { all, .. } = &d.kind else {
+                unreachable!()
+            };
+            if args[..np].iter().any(|&a| input.t.short_bound_at(a) > 0) {
+                return Err(format!("invalid nested inductive datatype '{}', nested inductive datatypes parameters cannot contain local variables.", input.env.names()[n as usize]).into());
+            }
+            let us = if empty {
+                smallvec::SmallVec::new()
+            } else {
+                input.t.const_universe_args(f)
+            };
+            let nested = input.t.apps(f, &args[..np]);
+            if let Some(&(aux, _)) = self
+                .mapping
+                .iter()
+                .find(|(_, x)| input.t.same_nested_key(*x, nested))
+            {
+                let aux = input.t.constant(aux, &self.levels);
+                let aux = input.t.apps(aux, &self.params);
+                return Ok(input.t.apps(aux, &args[np..]));
+            }
+            self.groups.push(self.mapping.len());
+            let mut result = None;
+            let mut at = 0;
+            while at < all.len() {
+                let j = all[at];
+                let aux = self.add_auxiliary(input, j, &us, &args[..np])?;
+                if j == n {
                     let aux = input.t.constant(aux, &self.levels);
                     let aux = input.t.apps(aux, &self.params);
-                    return Ok(input.t.apps(aux, &args[np..]));
+                    result = Some(input.t.apps(aux, &args[np..]));
                 }
-                self.groups.push(self.mapping.len());
-                let mut result = None;
-                let mut at = 0;
-                while at < all.len() {
-                    let j = all[at];
-                    let aux = self.add_auxiliary(input, j, &us, &args[..np])?;
-                    if j == n {
-                        let aux = input.t.constant(aux, &self.levels);
-                        let aux = input.t.apps(aux, &self.params);
-                        result = Some(input.t.apps(aux, &args[np..]));
-                    }
-                    at += 1;
-                }
-                return result.ok_or_else(|| "nested mutual group missing its member".into());
+                at += 1;
             }
+            return result.ok_or_else(|| "nested mutual group missing its member".into());
         }
         let node = match input.t.view_node(e) {
             crate::term::NodeView::App(a, b) => Node::App(self.replace(input, a)?, self.replace(input, b)?),
@@ -3521,6 +3523,35 @@ fn generate_auxiliary(
         .map_err(|error| generation_error(input, &nested.inds, &nested.ctors, auxrecnames, error))?;
     Ok((recursive, reflexive, result, index_levels, restored))
 }
+/// Match an application `C a_0 ... a_{np-1} ...` whose head `C` is an installed inductive
+/// container (not in `skip_containers`) with `np > 0` parameters, at least `np` arguments, and
+/// a block mention in its parameter prefix. Shared by `may_have_nested` and `Nested::replace_uncached`.
+fn nested_container_hit<'a>(
+    t: &crate::term::Terms,
+    env: &'a Environment,
+    e: Expr,
+    skip_containers: &[Name],
+    mentions_block: impl FnOnce(&[Expr]) -> bool,
+) -> Option<(Expr, Name, bool, &'a Arc<Decl>, usize, Vec<Expr>)> {
+    let (f, args) = t.spine(e);
+    let crate::term::NodeView::Const(n, empty) = t.view_node(f) else {
+        return None;
+    };
+    if skip_containers.contains(&n) {
+        return None;
+    }
+    let d = env.decls().get(&n)?;
+    let Kind::Inductive { params, .. } = &d.kind else {
+        return None;
+    };
+    let np = *params;
+    if np > 0 && args.len() >= np && mentions_block(&args[..np]) {
+        Some((f, n, empty, d, np, args))
+    } else {
+        None
+    }
+}
+
 /// Conservative read-only check for whether `Nested::new` + `replace_ctors`
 /// can find a nested occurrence (`nnested > 0`) or fail before `generate`
 /// (syntactic parameter arity or mismatched export `numNested`).
@@ -3602,17 +3633,17 @@ fn may_have_nested(
                 let m = match input.t.view_node(e) {
                     crate::term::NodeView::App(a, b) => {
                         let m = mentions[&a] || mentions[&b];
-                        if m {
-                            let (f, args) = input.t.spine(e);
-                            if let crate::term::NodeView::Const(n, _) = input.t.view_node(f)
-                                && let Some(d) = input.env.decls().get(&n)
-                                && let Kind::Inductive { params: k_np, .. } = d.kind
-                                && k_np > 0
-                                && args.len() >= k_np
-                                && args[..k_np].iter().any(|arg| mentions[arg])
-                            {
-                                return true;
-                            }
+                        if m
+                            && nested_container_hit(
+                                &input.t,
+                                &input.env,
+                                e,
+                                &[],
+                                |param_args| param_args.iter().any(|arg| mentions[arg]),
+                            )
+                            .is_some()
+                        {
+                            return true;
                         }
                         m
                     }
@@ -3654,9 +3685,7 @@ fn generate_nested(
         }
     }
     if nnested == 0 {
-        let (generated, recursive, reflexive, result, index_levels) =
-            generate(input, checks, inds, ctors, recnames)?;
-        return Ok((generated, recursive, reflexive, nnested, result, index_levels));
+        return Err("nested inductive block had no nested occurrences".into());
     }
     nested.set_nested_count(nnested);
     let (auxrecnames, recmap) = nested.recursor_names(input, inds, recnames)?;
