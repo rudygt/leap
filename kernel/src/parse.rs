@@ -674,8 +674,14 @@ impl Input {
             let active = self.dispatch_batch(jobs, stream_store_bytes, workers, true, self.recording_deps)?;
             *stream_batches += 1;
             *in_flight = Some(active);
-        } else if just_settled {
+        } else if just_settled
+            || (self.t.nodes.base_len() > 0
+                && self.t.nodes.len() - self.t.nodes.base_len() >= MAX_TAIL_NODES)
+        {
             self.t.freeze();
+            if self.t.nodes.allocation_counts().1 > MAX_TAIL_NODES {
+                self.t.shrink_tails();
+            }
         }
         Ok(())
     }
@@ -751,7 +757,10 @@ impl Input {
                     && (self.jobs.len() != last_jobs
                         || in_flight.as_ref().is_some_and(|a| {
                             a.is_done() || self.t.nodes.len() - self.t.nodes.base_len() >= self.stream_tail_limit()
-                        }))
+                        })
+                        || (in_flight.is_none()
+                            && self.t.nodes.base_len() > 0
+                            && self.t.nodes.len() - self.t.nodes.base_len() >= MAX_TAIL_NODES))
                 {
                     if let Err(err) = self.poll_stream(
                         in_flight,
