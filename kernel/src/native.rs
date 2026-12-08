@@ -168,7 +168,7 @@ fn verify(t: &mut Terms, env: &Environment, context: &Context, verdicts: &mut Fx
     let Some(op) = Op::of(&spelling(env, n)) else {
         return false;
     };
-    let Some(decl) = env.decls().get(&n) else {
+    let Ok(decl) = env.get(n) else {
         return false;
     };
     if !decl.params.is_empty() || decl.unsafe_ || decl.partial || !matches!(decl.kind, Kind::Definition { .. }) {
@@ -209,10 +209,10 @@ fn verify(t: &mut Terms, env: &Environment, context: &Context, verdicts: &mut Fx
 /// `Bool`, `Bool.false` and `Bool.true`, when the builtins resolve both constructors of one type.
 fn boolean(env: &Environment, known: &Known) -> Option<(Name, Name, Name)> {
     let (no, yes) = (known.bool_false?, known.bool_true?);
-    let Kind::Constructor { induct, .. } = env.decls().get(&yes)?.kind else {
+    let Kind::Constructor { induct, .. } = env.get(yes).ok()?.kind else {
         return None;
     };
-    let Kind::Constructor { induct: other, .. } = env.decls().get(&no)?.kind else {
+    let Kind::Constructor { induct: other, .. } = env.get(no).ok()?.kind else {
         return None;
     };
     if induct != other {
@@ -291,7 +291,7 @@ impl Closure {
             } else {
                 constants.insert(text, Some(n));
             }
-            let Some(decl) = env.decls().get(&n) else {
+            let Ok(decl) = env.get(n) else {
                 continue;
             };
             let Kind::Definition { value, .. } = decl.kind else {
@@ -2004,7 +2004,7 @@ impl Verifier<'_> {
 /// The functional `G` of `WellFounded.Nat.fix α motive μ G`, the value of `unary`; for `Nat.bitwise._unary`, whose
 /// value abstracts the boolean function first (`over_function`), `G` under that binder and the binder's domain.
 fn fix_functional(t: &Terms, env: &Environment, unary: Name, over_function: bool) -> Option<(Option<Expr>, Expr)> {
-    let Kind::Definition { value, .. } = env.decls().get(&unary)?.kind else {
+    let Kind::Definition { value, .. } = env.get(unary).ok()?.kind else {
         return None;
     };
     let mut domain = None;
@@ -2025,7 +2025,7 @@ fn fix_functional(t: &Terms, env: &Environment, unary: Name, over_function: bool
 
 /// The boolean function `f` of a bitwise operation whose value is `bitwise f`.
 fn bitwise_function(t: &Terms, env: &Environment, op: Name, bitwise: Name) -> Option<Expr> {
-    let Kind::Definition { value, .. } = env.decls().get(&op)?.kind else {
+    let Kind::Definition { value, .. } = env.get(op).ok()?.kind else {
         return None;
     };
     let Node::App(head, f) = t.nodes[value as usize] else {

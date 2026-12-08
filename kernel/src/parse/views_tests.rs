@@ -945,7 +945,7 @@ fn a_check_refuses_a_numeral_under_a_route_to_a_copy() {
     .unwrap();
     input.t.freeze();
     let (env, env_lease) = input.env.snapshot_for_checking();
-    let nat = env.name_map()["Nat"];
+    let nat = env.spelling_name("Nat").unwrap();
     let (base, lease) = input.t.fork_leased();
     let (_, _, r) = crate::parse::check_job(base.fork(), &env, crate::nbe::Store::default(), &job.unwrap());
     drop(base);
