@@ -2854,7 +2854,7 @@ const STORE_BYTES: usize = 216 << 20;
 /// ingest tables are released at EOF), keeping mid-stream RSS within the EOF peak.
 const STREAM_STORE_BYTES: usize = 160 << 20;
 /// Minimum queued declarations before dispatching a streaming batch during `read_inner`.
-const STREAM_BATCH: usize = 160_000;
+const STREAM_BATCH: usize = 200_000;
 /// Maximum number of streaming batches dispatched during ingest so heavy late-Mathlib
 /// declarations stay intact in one coherent `ns_lex_order` EOF batch.
 const MAX_STREAM_BATCHES: usize = 1;
