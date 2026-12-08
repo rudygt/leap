@@ -203,64 +203,79 @@ const FIXED_NON_DYNAMIC_EXTS: &[&str] = &[
     "Lean.Meta.completionBlackListExt",
 ];
 
+/// Number of record target buckets: one per `FIXED_NON_DYNAMIC_EXTS` entry plus one dynamic simp/grind bucket.
+pub(super) const RECORD_BUCKET_COUNT: usize = 45;
+const DYNAMIC_RECORD_BUCKET: u8 = 44;
+
+/// Map a persistent extension name to its record target bucket (`0..44` for fixed extensions, `44` for dynamic simp/grind).
+pub(super) fn ext_record_bucket(ext: &str) -> u8 {
+    let ext = ext.rsplit_once(".0.").map_or(ext, |(_, tail)| tail);
+    match FIXED_NON_DYNAMIC_EXTS.iter().position(|&e| e == ext) {
+        Some(idx) => idx as u8,
+        None => DYNAMIC_RECORD_BUCKET,
+    }
+}
+
+/// Bitmask of record target buckets that `native(rt, env, r)` can produce entries for.
+pub(super) fn record_bucket_mask(r: &Record) -> u64 {
+    match r {
+        Record::DeclRanges { .. } => 1u64 << 0,
+        Record::Instance { .. } => 1u64 << 1,
+        Record::Reducibility { .. } => (1u64 << 2) | (1u64 << 3),
+        Record::Ext { .. } => 1u64 << 4,
+        Record::Coe { .. } => 1u64 << 5,
+        Record::GrindSymbolPrio { .. } => 1u64 << 6,
+        Record::Eqns { .. } => 1u64 << 7,
+        Record::Refl { .. } => 1u64 << 8,
+        Record::PartialFixpointMonotone { .. } => 1u64 << 9,
+        Record::Congr { .. } => 1u64 << 10,
+        Record::DefaultInstance { .. } => 1u64 << 11,
+        Record::Alias { .. } => 1u64 << 12,
+        Record::ExtraModUse { .. } => 1u64 << 13,
+        Record::IndirectModUse { .. } => 1u64 << 14,
+        Record::StructuralRec { .. } => 1u64 << 15,
+        Record::CustomEliminator { .. } => 1u64 << 18,
+        Record::UnificationHint { .. } => 1u64 << 19,
+        Record::NoConfusion { .. } => 1u64 << 20,
+        Record::SparseCasesOn { .. } => (1u64 << 21) | (1u64 << 22),
+        Record::CongrKinds { .. } => 1u64 << 23,
+        Record::FunIndInfo { .. } => 1u64 << 24,
+        Record::Structure { .. } => 1u64 << 25,
+        Record::Matcher { .. } => 1u64 << 26,
+        Record::Class { .. } => 1u64 << 27,
+        Record::AuxParentProjection { .. } => 1u64 << 28,
+        Record::Projection { .. } => 1u64 << 29,
+        Record::Tag(tag, _) => match tag {
+            Tag::Meta => 1u64 << 30,
+            Tag::Noncomputable => 1u64 << 31,
+            Tag::AuxRecursor => 1u64 << 32,
+            Tag::CtorElim => 1u64 << 21,
+            Tag::MatcherLike => 1u64 << 33,
+            Tag::Defeq => 1u64 << 34,
+            Tag::BackwardDefeq => 1u64 << 35,
+            Tag::Protected => 1u64 << 36,
+            Tag::Namespace => 1u64 << 37,
+            Tag::ElabAsElim => 1u64 << 38,
+            Tag::MatchPattern => 1u64 << 39,
+            Tag::ElabWithoutExpectedType => 1u64 << 40,
+            Tag::Recursive => 1u64 << 41,
+            Tag::CoeDecl => 1u64 << 42,
+            Tag::CompletionBlackList => 1u64 << 43,
+            Tag::WfRec => 1u64 << 16,
+            Tag::PartialFixpoint => 1u64 << 17,
+            _ => 0,
+        },
+        Record::NoIndex { .. } | Record::Macro { .. } | Record::TermElab { .. } | Record::DeprecatedArg { .. } => 0,
+        Record::SimpThm { .. } | Record::SimpUnfold { .. } | Record::SimpUnfoldThms { .. } | Record::Simproc { .. }
+        | Record::GrindCases { .. } | Record::GrindExt { .. } | Record::GrindFunCC { .. } | Record::GrindInj { .. }
+        | Record::GrindEmatch { .. } => 1u64 << DYNAMIC_RECORD_BUCKET,
+    }
+}
+
 /// Conservative filter: whether `native(rt, env, r)` can produce any `RecordEntry` targeting extension `ext`.
 /// Used by `env::catch_up`, `env::retired_view`, and `env::sync_version` to skip decoding unrelated native records.
 pub(super) fn record_could_target(r: &Record, ext: &str) -> bool {
-    let ext = ext.rsplit_once(".0.").map_or(ext, |(_, tail)| tail);
-    match r {
-        Record::DeclRanges { .. } => ext == "Lean.declRangeExt",
-        Record::Instance { .. } => ext == "Lean.Meta.instanceExtension",
-        Record::Reducibility { .. } => matches!(ext, "reducibilityCore" | "reducibilityExtra"),
-        Record::Ext { .. } => ext == "Lean.Meta.Ext.extExtension",
-        Record::Coe { .. } => ext == "Lean.Meta.coeExt",
-        Record::GrindSymbolPrio { .. } => ext == "Lean.Meta.Grind.symbolPrioExt",
-        Record::Eqns { .. } => ext == "eqnsAttribute",
-        Record::Refl { .. } => ext == "Lean.Meta.Rfl.reflExt",
-        Record::PartialFixpointMonotone { .. } => ext == "Lean.Meta.Monotonicity.monotoneExt",
-        Record::Congr { .. } => ext == "Lean.Meta.congrExtension",
-        Record::DefaultInstance { .. } => ext == "Lean.Meta.defaultInstanceExtension",
-        Record::Alias { .. } => ext == "Lean.aliasExtension",
-        Record::ExtraModUse { .. } => ext == "Lean.extraModUses",
-        Record::IndirectModUse { .. } => ext == "Lean.indirectModUseExt",
-        Record::StructuralRec { .. } => ext == "Lean.Elab.Structural.eqnInfoExt",
-        Record::CustomEliminator { .. } => ext == "Lean.Meta.customEliminatorExt",
-        Record::UnificationHint { .. } => ext == "Lean.Meta.unificationHintExtension",
-        Record::NoConfusion { .. } => ext == "Lean.noConfusionExt",
-        Record::SparseCasesOn { .. } => matches!(ext, "Lean.sparseCasesOnExt" | "Lean.Meta.sparseCasesOnInfoExt"),
-        Record::CongrKinds { .. } => ext == "Lean.Meta.congrKindsExt",
-        Record::FunIndInfo { .. } => ext == "Lean.Meta.funIndInfoExt",
-        Record::Structure { .. } => ext == "Lean.structureExt",
-        Record::Matcher { .. } => ext == "Lean.Meta.Match.Extension.extension",
-        Record::Class { .. } => ext == "Lean.classExtension",
-        Record::AuxParentProjection { .. } => ext == "Lean.auxParentProjInfoExt",
-        Record::Projection { .. } => ext == "Lean.projectionFnInfoExt",
-        Record::Tag(tag, _) => match tag {
-            Tag::Meta => ext == "Lean.metaExt",
-            Tag::Noncomputable => ext == "Lean.noncomputableExt",
-            Tag::AuxRecursor => ext == "Lean.auxRecExt",
-            Tag::CtorElim => ext == "Lean.sparseCasesOnExt",
-            Tag::MatcherLike => ext == "Lean.Meta.matcherLikeExt",
-            Tag::Defeq => ext == "Lean.defeqAttr",
-            Tag::BackwardDefeq => ext == "Lean.backwardDefeqAttr",
-            Tag::Protected => ext == "Lean.protectedExt",
-            Tag::Namespace => ext == "Lean.namespacesExt",
-            Tag::ElabAsElim => ext == "Lean.Elab.Term.elabAsElim",
-            Tag::MatchPattern => ext == "Lean.matchPatternAttr",
-            Tag::ElabWithoutExpectedType => ext == "Lean.Elab.Term.elabWithoutExpectedTypeAttr",
-            Tag::Recursive => ext == "recExt",
-            Tag::CoeDecl => ext == "Lean.Meta.coeDeclAttr",
-            Tag::CompletionBlackList => ext == "Lean.Meta.completionBlackListExt",
-            Tag::WfRec => ext == "Lean.Elab.WF.eqnInfoExt",
-            Tag::PartialFixpoint => ext == "Lean.Elab.PartialFixpoint.eqnInfoExt",
-            _ => false,
-        },
-        Record::NoIndex { .. } | Record::Macro { .. } | Record::TermElab { .. } | Record::DeprecatedArg { .. } => false,
-        Record::SimpThm { .. } | Record::SimpUnfold { .. } | Record::SimpUnfoldThms { .. } | Record::Simproc { .. }
-        | Record::GrindCases { .. } | Record::GrindExt { .. } | Record::GrindFunCC { .. } | Record::GrindInj { .. }
-        | Record::GrindEmatch { .. } => {
-            !FIXED_NON_DYNAMIC_EXTS.contains(&ext)
-        }
-    }
+    (record_bucket_mask(r) & (1u64 << ext_record_bucket(ext))) != 0
 }
 
 /// The `RecordEntry`s of native record `r`, made in `env`, and whether they are final: those of a declaration `env`
@@ -633,6 +648,7 @@ mod tests {
                 for e in es.borrow().iter() {
                     let ext = e.field(0).downcast::<LName>().expect("an extension's name").to_string();
                     assert!(super::super::env::decoded(rt, &ext).unwrap(), "{ext} of {v}");
+                    assert!(record_could_target(&r, &ext), "record_could_target missed {ext} of {v}");
                 }
             }
             // Records of a declaration the environment lacks (the test's has no constants): made again once it has it.

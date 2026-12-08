@@ -76,6 +76,10 @@ impl Artifacts {
         self.kernel[k] = Some(hash);
     }
 
+    pub(super) fn kernel_hash(&self, k: usize) -> Option<Hash> {
+        self.kernel[k]
+    }
+
     pub(super) fn record_partial_axioms<'a>(&mut self, k: usize, st: &crate::env::Store,
         consts: impl IntoIterator<Item = &'a crate::env::Const>, visibility: &serde_json::Value,
     ) {
@@ -218,8 +222,14 @@ pub(crate) fn seen_as_axioms(all: &[(u32, WireName)], modules: &crate::modules::
 
 /// The indices in `all` of the exported partial axioms a module of view `view` sees as axioms ([`seen_as_axioms`]).
 fn seen<'a>(all: &'a [(u32, WireName)], modules: &'a crate::modules::Modules, view: &'a crate::modules::ModuleSet) -> impl Iterator<Item = usize> + 'a {
+    let mut last: Option<(u32, bool)> = None;
     all.iter().enumerate().filter(move |&(_, &(owner, _))| {
+        if let Some((prev, vis)) = last && prev == owner {
+            return vis;
+        }
         let m = modules.index(modules.name(owner)).expect("known partial axiom owner");
-        view.contains(m) && !view.private(m)
+        let vis = view.contains(m) && !view.private(m);
+        last = Some((owner, vis));
+        vis
     }).map(|(i, _)| i)
 }

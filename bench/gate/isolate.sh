@@ -22,7 +22,7 @@ for c in $(cat "$bdir/candidates"); do
   trees+=("$wt")
   for k in "${!commands[@]}"; do
     log=$bdir/isolate/${c:0:12}-$k
-    (cd "$wt" && REMOTE_TYPE=xlarge "$repo/bench/remote/remote-run" ${commands[$k]} > "$log.log" 2>&1; echo $? > "$log.status") &
+    (cd "$wt" && env -u REMOTE_VM REMOTE_TYPE=xlarge "$repo/bench/remote/remote-run" ${commands[$k]} > "$log.log" 2>&1; echo $? > "$log.status") &
   done
 done
 wait

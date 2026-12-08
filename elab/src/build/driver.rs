@@ -590,6 +590,7 @@ fn build_with(
     let out: &Path = if let Some(lanes) = lanes {
         assert!(memory.is_none(), "the lanes' parent forks before starting a sampler");
         // Hot scoped extensions' states for the dependency-image imports every lane's target starts with, folded once here.
+        crate::elab::lean_meta::plan_build_warm_layers(&cx.e, &planned_modules);
         let mut entered_target = None;
         for (ext_name, target, layer) in crate::elab::lean_meta::scoped_prefixes(&cx.e, &planned_modules) {
             if entered_target != Some(target) {
@@ -597,6 +598,8 @@ fn build_with(
                 let name = cx.e.m.st.names.display(modules.name(target)).to_string();
                 enter_module(&mut cx, &name);
                 entered_target = Some(target);
+                cx.e.lean_meta_warm_image_parser_decodes();
+                cx.e.lean_meta_warm_source_map_base();
             }
             cx.e.lean_meta_warm_scoped_prefix(ext_name, layer);
         }
@@ -624,6 +627,9 @@ fn build_with(
             recovery::Fork::Parent(code) => {
                 // The lanes handed the zygote what they prepared and resolved: it keeps them for later runs.
                 zygote.save_persisted_learned(&crate::artifact::hex(&set.key()));
+                if code == 0 && matches!(inputs, super::Inputs::Plan { .. }) && !toolchain && parser_bootstrap.is_none() {
+                    zygote.save_dependency_kernel_image(&set, cache_source, layout.dep_end);
+                }
                 crate::elab::lean_meta::finish_run::<crate::meta::Meta>();
                 drop(zygote);
                 drop(cx.e.m.kernel.take());
@@ -640,6 +646,8 @@ fn build_with(
         crate::instr::after_fork();
         // Small objects from chunks of the lane's own: a lane that filled the inherited chunks' free cells would copy them.
         lean_rt::obj::after_fork();
+        // Isolate post-fork mimalloc allocations in a fresh arena so lanes do not CoW-dirty inherited zygote slabs.
+        crate::elab::allocator_after_fork();
         cx.e.m.info.layer_for_lane();
         cx.e.m.xcache.freeze_for_lane();
         cx.e.m.env.layer_for_lane();
@@ -655,7 +663,8 @@ fn build_with(
         std::fs::create_dir_all(&lane_out).expect("create the lane's output directory");
         cx.out = lane_out.clone();
         recovery = Recovery::start();
-        memory = Some(super::memory::Tracker::start_after_fork(&lane_out));
+        let track_lane_mem = std::env::var_os("LEAP_PROFILE_BUILD").is_some() || !matches!(inputs, super::Inputs::Plan { .. });
+        memory = track_lane_mem.then(|| super::memory::Tracker::start_after_fork(&lane_out));
         // The zygote's kernel worker stays the zygote's: the lane takes the one it forked for this process.
         if let Some(zygote_kernel) = cx.e.m.kernel.take() {
             std::mem::forget(zygote_kernel);
@@ -728,7 +737,7 @@ fn build_with(
         }
         built_module = Some(m.clone());
         let wall_start = std::time::Instant::now();
-        let memory_before = memory.as_ref().expect("the build's sampler").begin_module(m);
+        let memory_before = memory.as_ref().map(|tr| tr.begin_module(m));
         let meta_start = meta_instructions();
         let module_start = crate::instr::count_with_workers();
         let parts_start = InstructionParts::now();
@@ -919,16 +928,18 @@ fn build_with(
         if let Some(reference) = &mut cx.reference { reference.visibility.remove(&layout.stock[k]); }
         // Completed module outputs and extension entries own their persistent terms. Discard the final
         // command's scratch state before retaining the module or starting its successor.
-        let meta0 = meta_instructions();
-        let workers0 = (crate::instr::background(), crate::instr::tools());
-        let i0 = crate::instr::raw();
-        cx.e.reset();
-        // The module's discarded terms: their pages, reused by each declaration of the module, go back at its end.
-        cx.e.m.st.ex.release_unused_pages();
-        cx.e.m.st.ex.release_file_pages();
-        // Module exports own their live allocations; return the completed command's free pages.
-        crate::elab::return_freed_memory();
-        stages.elaborated(i0, meta0, workers0);
+        if !(recovery::in_lane() && memory.is_none()) {
+            let meta0 = meta_instructions();
+            let workers0 = (crate::instr::background(), crate::instr::tools());
+            let i0 = crate::instr::raw();
+            cx.e.reset();
+            // The module's discarded terms: their pages, reused by each declaration of the module, go back at its end.
+            cx.e.m.st.ex.release_unused_pages();
+            cx.e.m.st.ex.release_file_pages();
+            // Module exports own their live allocations; return the completed command's free pages.
+            crate::elab::return_freed_memory();
+            stages.elaborated(i0, meta0, workers0);
+        }
         if recovery.replaying() && !matches!(s, Status::Built { .. }) {
             recovery::remove_outputs(out, m).expect("remove incomplete module outputs");
         }
@@ -978,9 +989,11 @@ fn build_with(
             line["elaborationRuns"] = json!({"native": stages.meta[0], "irRuntime": stages.meta[1]});
             line["compileRuns"] = json!({"native": stages.compile_meta[0], "irRuntime": stages.compile_meta[1]});
         }
-        let (memory_after, peak_private) = memory.as_ref().expect("the build's sampler").end_module();
-        let growth = memory_after.total().zip(memory_before.total()).map(|(after, before)| after as i64 - before as i64);
-        line["memory"] = json!({"before": memory_before, "after": memory_after, "peakPrivate": peak_private, "growth": growth});
+        if let (Some(tr), Some(memory_before)) = (memory.as_ref(), memory_before) {
+            let (memory_after, peak_private) = tr.end_module();
+            let growth = memory_after.total().zip(memory_before.total()).map(|(after, before)| after as i64 - before as i64);
+            line["memory"] = json!({"before": memory_before, "after": memory_after, "peakPrivate": peak_private, "growth": growth});
+        }
         if profiling {
             line["memory"]["terms"] = json!({"total": cx.e.m.st.ex.len(), "persistent": cx.e.m.st.ex.persisted_len(), "local": cx.e.m.st.ex.local_len(), "constants": cx.e.m.env.len(), "names": cx.e.m.st.names.len()});
             line["memory"]["meta"] = crate::elab::lean_meta::memory_counts::<crate::meta::Meta>();
@@ -1019,21 +1032,28 @@ fn build_with(
     crate::elab::lean_meta::finish_run::<crate::meta::Meta>();
     // A compiled program's report: the unverified externs the build's interpreted code reached.
     let mut externs = crate::elab::lean_meta::unverified_externs_reached::<crate::meta::Meta>();
-    // A lane's processes report the externs their modules reached: the lane's are their union.
-    if stripe.is_some() && let Ok(text) = std::fs::read_to_string(out.join("externs.json")) {
-        let earlier: serde_json::Value = serde_json::from_str(&text).expect("a lane's externs.json");
-        let list = externs.as_array_mut().expect("the externs reached");
-        for e in earlier.as_array().expect("a lane's externs").iter() {
-            if !list.contains(e) { list.push(e.clone()); }
+    let externs_path = out.join("externs.json");
+    let skip_externs = stripe.is_some() && externs.as_array().is_some_and(|a| a.is_empty()) && externs_path.is_file();
+    if !skip_externs {
+        // A lane's processes report the externs their modules reached: the lane's are their union.
+        if stripe.is_some() && let Ok(text) = std::fs::read_to_string(&externs_path) {
+            let earlier: serde_json::Value = serde_json::from_str(&text).expect("a lane's externs.json");
+            let list = externs.as_array_mut().expect("the externs reached");
+            for e in earlier.as_array().expect("a lane's externs").iter() {
+                if !list.contains(e) { list.push(e.clone()); }
+            }
         }
+        eprintln!("unverified externs reached: {}", externs.as_array().map_or(0, |a| a.len()));
+        std::fs::write(&externs_path, format!("{externs}\n")).expect("write externs.json");
     }
-    eprintln!("unverified externs reached: {}", externs.as_array().map_or(0, |a| a.len()));
-    std::fs::write(out.join("externs.json"), format!("{externs}\n")).expect("write externs.json");
     let teardown = crate::instr::count_with_workers();
     if recovery::in_lane() && let (Some(path), Some(m)) = (super::census::file(), &built_module) {
         super::census::append(&path, &cx.e.m, &cx.ps, "lane", m);
     }
-    if recovery::in_lane() || !profiling {
+    if recovery::in_lane() {
+        // `_exit` closes the lane's kernel session socket and the zygote cancels it immediately: skip the synchronous `Quit` RPC.
+        std::mem::forget(cx);
+    } else if !profiling {
         // The process ends here and the OS reclaims its memory: only shut its kernel worker down rather than walk
         // and free the loaded environment.
         drop(cx.e.m.kernel.take());
@@ -1334,16 +1354,56 @@ pub(crate) fn deps_snapshot_with_progress(
     lease
 }
 
-const KERNEL_SECTIONS_FILE: &str = "sections.bin";
+pub(super) const KERNEL_SECTIONS_FILE: &str = "sections.bin";
 
-/// Encode `(index: u32 LE, hash: [u8; 32])` for every module in replay order so later sets can detect prefix kernel images.
-fn encode_kernel_sections(placed: &[crate::kernel::worker::SectionAt]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(placed.len() * 36);
-    for (k, at) in placed.iter().enumerate() {
-        out.extend_from_slice(&(k as u32).to_le_bytes());
-        out.extend_from_slice(&at.hash);
+/// Encode `(index: u32 LE, hash: [u8; 32])` for every module in replay order so later sets can load or extend the image.
+pub(super) fn encode_kernel_sections_pairs(sections: &[(u32, crate::artifact::Hash)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(sections.len() * 36);
+    for &(k, hash) in sections {
+        out.extend_from_slice(&k.to_le_bytes());
+        out.extend_from_slice(&hash);
     }
     out
+}
+
+/// Decode `sections.bin` into `(index, hash)` pairs in the image's recorded replay order.
+fn decode_kernel_sections(bytes: &[u8]) -> Option<Vec<(u32, crate::artifact::Hash)>> {
+    if bytes.len() % 36 != 0 { return None; }
+    let mut out = Vec::with_capacity(bytes.len() / 36);
+    for chunk in bytes.chunks_exact(36) {
+        let k = u32::from_le_bytes(chunk[..4].try_into().ok()?);
+        let hash: crate::artifact::Hash = chunk[4..36].try_into().ok()?;
+        out.push((k, hash));
+    }
+    Some(out)
+}
+
+/// Whether `recorded` is a bijection onto `(0..n)` matching `placed[k].hash` for every `k < n`.
+fn matches_kernel_prefix(recorded: &[(u32, crate::artifact::Hash)], placed: &[crate::kernel::worker::SectionAt], n: usize) -> bool {
+    if recorded.len() != n { return false; }
+    let mut seen = vec![false; n];
+    for &(k, hash) in recorded {
+        let idx = k as usize;
+        if idx >= n || std::mem::replace(&mut seen[idx], true) || placed[idx].hash != hash {
+            return false;
+        }
+    }
+    true
+}
+
+/// Read the recorded replay order of a published kernel image directory covering `placed[..n]`, falling back
+/// to sequential `0..n` when an older image has no `sections.bin`.
+fn read_kernel_sections(dir: &Path, placed: &[crate::kernel::worker::SectionAt], n: usize) -> Option<Vec<(u32, crate::artifact::Hash)>> {
+    match std::fs::read(dir.join(KERNEL_SECTIONS_FILE)) {
+        Ok(bytes) => {
+            let secs = decode_kernel_sections(&bytes)?;
+            matches_kernel_prefix(&secs, placed, n).then_some(secs)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Some((0..n).map(|k| (k as u32, placed[k].hash)).collect())
+        }
+        Err(_) => None,
+    }
 }
 
 /// Find the longest already-published prefix `kernel.image` covering `set.modules[..n]` (`0 < n < total`) in `source`'s
@@ -1353,18 +1413,20 @@ fn find_base_kernel_image(
     set: &super::deps::DependencySet,
     source: &Path,
     abi: &str,
-    expected_sections: &[u8],
-) -> Option<(std::path::PathBuf, usize, Option<std::fs::File>)> {
+    placed: &[crate::kernel::worker::SectionAt],
+) -> Option<(std::path::PathBuf, Vec<(u32, crate::artifact::Hash)>, Option<std::fs::File>)> {
     let total = set.modules.len();
     if total <= 1 {
         return None;
     }
     let root = super::cache::cache_root(source);
     let suffix = format!("-image-{abi}");
-    let mut best: Option<(std::path::PathBuf, usize, Option<std::fs::File>)> = None;
-    let consider = |best: &mut Option<(std::path::PathBuf, usize, Option<std::fs::File>)>, path: std::path::PathBuf, n: usize, lease: Option<std::fs::File>| {
-        if n > 0 && n < total && path.is_file() && best.as_ref().is_none_or(|(_, bn, _)| n > *bn) {
-            *best = Some((path, n, lease));
+    let mut best: Option<(std::path::PathBuf, Vec<(u32, crate::artifact::Hash)>, Option<std::fs::File>)> = None;
+    let consider = |best: &mut Option<(std::path::PathBuf, Vec<(u32, crate::artifact::Hash)>, Option<std::fs::File>)>,
+                    path: std::path::PathBuf, secs: Vec<(u32, crate::artifact::Hash)>, lease: Option<std::fs::File>| {
+        let n = secs.len();
+        if n > 0 && n < total && path.is_file() && best.as_ref().is_none_or(|(_, b, _)| n > b.len()) {
+            *best = Some((path, secs, lease));
         }
     };
     if let Some(layers) = set.layers {
@@ -1378,15 +1440,19 @@ fn find_base_kernel_image(
                     set.modules[..layer_len].iter().map(|m| &m.hash),
                 )),
             );
-            if let Some((dir, lease)) = super::cache::try_lease_existing(&root, &layer_key) {
-                consider(&mut best, dir.join("kernel.image"), layer_len, Some(lease));
+            if let Some((dir, lease)) = super::cache::try_lease_existing(&root, &layer_key)
+                && let Some(secs) = read_kernel_sections(&dir, placed, layer_len)
+            {
+                consider(&mut best, dir.join("kernel.image"), secs, Some(lease));
             }
             if layer_len == layers.toolchain
                 && let Some(tc) = std::env::var_os("LEAP_TOOLCHAIN")
             {
                 let tc_dir = std::path::PathBuf::from(tc).join("snapshots").join(&layer_key);
-                if super::cache::snapshot_complete(&tc_dir, &layer_key) {
-                    consider(&mut best, tc_dir.join("kernel.image"), layer_len, None);
+                if super::cache::snapshot_complete(&tc_dir, &layer_key)
+                    && let Some(secs) = read_kernel_sections(&tc_dir, placed, layer_len)
+                {
+                    consider(&mut best, tc_dir.join("kernel.image"), secs, None);
                 }
             }
         }
@@ -1406,13 +1472,14 @@ fn find_base_kernel_image(
                 continue;
             }
             let n = byte_len / 36;
-            if n >= total || best.as_ref().is_some_and(|(_, bn, _)| n <= *bn) {
+            if n >= total || best.as_ref().is_some_and(|(_, b, _)| n <= b.len()) {
                 continue;
             }
             if let Ok(bytes) = std::fs::read(&sections_path)
-                && bytes.as_slice() == &expected_sections[..byte_len]
+                && let Some(secs) = decode_kernel_sections(&bytes)
+                && matches_kernel_prefix(&secs, placed, n)
             {
-                consider(&mut best, dir.join("kernel.image"), n, Some(lease));
+                consider(&mut best, dir.join("kernel.image"), secs, Some(lease));
             }
         }
     }
@@ -1438,27 +1505,33 @@ pub(super) fn prepare_dependencies(cx: &mut Cx, set: &super::deps::DependencySet
     lease.prepare_snapshot(|staging| {
         let modules = cx.e.m.modules.as_ref().expect("the build's modules");
         let sections = cx.artifacts.bootstrap_sections(&placed, modules);
-        let section_bytes = encode_kernel_sections(&placed);
-        let base = find_base_kernel_image(set, source, &abi, &section_bytes);
+        let base = find_base_kernel_image(set, source, &abi, &placed);
         if std::env::var_os("LEAP_LOG_STARTUP").is_some() {
-            let prefix = base.as_ref().map_or(0, |(_, n, _)| *n);
+            let prefix = base.as_ref().map_or(0, |(_, secs, _)| secs.len());
             eprintln!("  kernel.image: replaying {}/{} modules (prefix {prefix})", placed.len() - prefix, placed.len());
         }
         // Return freed startup allocations before the replay worker starts using memory.
         crate::elab::return_freed_memory();
         let mut kernel = crate::kernel::worker::BuildKernel::start()
             .unwrap_or_else(|e| panic!("a kernel worker for the dependencies' kernel image: {e}"));
+        let mut recorded_order: Vec<(u32, crate::artifact::Hash)> = placed.iter().enumerate().map(|(k, at)| (k as u32, at.hash)).collect();
+        if let Some((_, ref base_secs, _)) = base {
+            recorded_order[..base_secs.len()].copy_from_slice(base_secs);
+        }
         kernel.write_bootstrap_image(
             &staging.join("kernel.image"),
             sections,
-            base.as_ref().map(|(p, n, _)| (p.clone(), *n)),
+            base.as_ref().map(|(p, secs, _)| (p.clone(), secs.clone())),
         ).unwrap_or_else(|e| panic!("writing the dependencies' kernel image: {e}"));
         drop(base);
+        let section_bytes = encode_kernel_sections_pairs(&recorded_order);
         std::fs::write(staging.join(KERNEL_SECTIONS_FILE), &section_bytes)
             .unwrap_or_else(|e| panic!("writing the dependencies' kernel section index: {e}"));
     }).expect("prepare the dependencies' kernel image");
     lease.published();
-    DependencyImage { lease, sections: placed.iter().enumerate().map(|(k, at)| (k as u32, at.hash)).collect() }
+    let sections = read_kernel_sections(&lease.path, &placed, placed.len())
+        .unwrap_or_else(|| placed.iter().enumerate().map(|(k, at)| (k as u32, at.hash)).collect());
+    DependencyImage { lease, sections }
 }
 
 /// The dependencies' kernel image in the build cache and the kernel sections it replays.

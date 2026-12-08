@@ -226,22 +226,22 @@ pub fn map_section_cached(
     map_file(path, file, offset, size, fingerprint, &[])
 }
 
-fn map_region_bytes(
-    path: &std::path::Path, f: &File, offset: usize, size: usize,
-    base: usize, unrelocated_root: O, fingerprint: [u8; 32], deps: &[Region],
-) -> Result<Region, Error> {
+fn map_file_range(f: &File, offset: usize, size: usize, base: usize, readonly_shared: bool) -> Result<usize, Error> {
     let fd = f.as_raw_fd();
-    let prot = libc::PROT_READ | libc::PROT_WRITE;
+    let prot = if readonly_shared { libc::PROT_READ } else { libc::PROT_READ | libc::PROT_WRITE };
+    let flags = if readonly_shared { libc::MAP_SHARED } else { libc::MAP_PRIVATE };
     let at = offset as libc::off_t;
-    // SAFETY: `fd` is an open immutable image file; mapping at `base` (or relocating on displacement)
-    // and marking `MADV_RANDOM` match `Region`'s process-lifetime invariant.
-    let begin = unsafe {
-        let mut begin = libc::mmap(base as *mut libc::c_void, size, prot, libc::MAP_PRIVATE | libc::MAP_FIXED_NOREPLACE, fd, at);
+    // SAFETY: `fd` is an open file descriptor; `mmap` + `MADV_RANDOM` establishes a process-lifetime mapping.
+    unsafe {
+        let mut begin = libc::mmap(base as *mut libc::c_void, size, prot, flags | libc::MAP_FIXED_NOREPLACE, fd, at);
         if begin == libc::MAP_FAILED || begin as usize != base {
             if begin != libc::MAP_FAILED {
                 libc::munmap(begin, size);
             }
-            begin = libc::mmap(std::ptr::null_mut(), size, prot, libc::MAP_PRIVATE, fd, at);
+            if readonly_shared {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            begin = libc::mmap(std::ptr::null_mut(), size, prot, flags, fd, at);
             if begin == libc::MAP_FAILED {
                 return Err(std::io::Error::last_os_error().into());
             }
@@ -253,18 +253,139 @@ fn map_region_bytes(
             libc::munmap(begin, size);
             return Err(e.into());
         }
-        begin as usize
-    };
+        Ok(begin as usize)
+    }
+}
+
+fn map_region_bytes(
+    path: &std::path::Path, f: &File, offset: usize, size: usize,
+    base: usize, unrelocated_root: O, fingerprint: [u8; 32], deps: &[Region],
+) -> Result<Region, Error> {
+    let begin = map_file_range(f, offset, size, base, false)?;
     let mut r = Region { base, begin, size, root: std::ptr::null_mut(), fingerprint };
     if begin == base && deps.iter().all(|d| d.begin == d.base) {
         // The root word follows the header. Using the header/cached root leaves unused
         // image parts (including relocation dependencies) out of the resident set.
         r.root = unrelocated_root;
     } else {
-        r.root = unsafe { relocate(&r, deps) }.map_err(|e| Error::Format(format!("{}: {e}", path.display())))?;
+        r.root = relocate_to(&r, deps, r.begin).map_err(|e| Error::Format(format!("{}: {e}", path.display())))?;
     }
     crate::obj::register_immutable_range(r.begin, r.size);
     Ok(r)
+}
+
+/// Map a pre-relocated packed region file read-only (`PROT_READ | MAP_SHARED`) at fixed address `base`
+/// and register the whole range once as an immutable compacted region.
+pub fn map_pack_readonly(f: &File, base: usize, size: usize) -> Result<usize, Error> {
+    let begin = map_file_range(f, 0, size, base, true)?;
+    crate::obj::register_immutable_range(begin, size);
+    Ok(begin)
+}
+
+/// Construct a [`Region`] view over an already-mapped packed section at `begin` (pre-relocated to `begin`).
+pub fn packed_region(begin: usize, size: usize, root_rel: usize, content: &[u8; 32]) -> Option<Region> {
+    let mut hash = blake3::Hasher::new();
+    hash.update(content);
+    hash.update(&0u64.to_le_bytes());
+    let fingerprint = *hash.finalize().as_bytes();
+    let probe = Region { base: begin, begin, size, root: std::ptr::null_mut(), fingerprint };
+    let root = decode_ptr(&probe, root_rel)?;
+    Some(Region { root, ..probe })
+}
+
+/// Validate and relocate a self-contained compacted section in `buf` in place so its internal pointers target
+/// `target_base`. Returns `Ok(None)` for closure regions or regions holding mutable cells (`Ref`, `Thunk`, `Task`),
+/// and `Ok(Some((root_rel, parts_rel)))` for immutable regions ready to be written into a read-only packed file.
+pub fn prepare_packed_section(buf: &mut [u8], target_base: usize) -> Result<Option<(usize, [usize; 4])>, Error> {
+    if buf.len() < HEADER + 8 {
+        return Err(Error::Format("packed region too short".into()));
+    }
+    if &buf[0..5] != b"olean" || buf[5] != 2 {
+        return Ok(None);
+    }
+    if &buf[7..7 + LEAN_VERSION.len()] != LEAN_VERSION.as_bytes() || buf[7 + LEAN_VERSION.len()] != 0 {
+        return Ok(None);
+    }
+    let old_base = usize::from_le_bytes(buf[80..88].try_into().unwrap());
+    let tmp = Region {
+        base: old_base,
+        begin: buf.as_ptr() as usize,
+        size: buf.len(),
+        root: std::ptr::null_mut(),
+        fingerprint: [0; 32],
+    };
+    if holds_mutable_cells(&tmp) {
+        return Ok(None);
+    }
+    let root = relocate_to(&tmp, &[], target_base).map_err(Error::Format)?;
+    let root_addr = root as usize;
+    buf[80..88].copy_from_slice(&target_base.to_le_bytes());
+    buf[HEADER..HEADER + 8].copy_from_slice(&root_addr.to_le_bytes());
+    let root_rel = if root_addr & 1 == 1 {
+        root_addr
+    } else {
+        let Some(rel) = root_addr.checked_sub(target_base) else {
+            return Err(Error::Format("relocated root outside target region".into()));
+        };
+        rel
+    };
+    let mut parts_rel = [0usize; 4];
+    if root_rel & 1 == 0 && root_rel + 8 <= buf.len() {
+        let tag_byte = buf[root_rel + 7];
+        let num_objs = buf[root_rel + 6] as usize;
+        if tag_byte <= MAX_CTOR_TAG {
+            for k in 0..num_objs.min(4) {
+                let off = root_rel + 8 + k * 8;
+                if off + 8 <= buf.len() {
+                    let word = usize::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+                    if word & 1 == 1 {
+                        parts_rel[k] = word;
+                    } else if let Some(rel) = word.checked_sub(target_base) && rel >= HEADER + 8 && rel < buf.len() {
+                        parts_rel[k] = rel;
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some((root_rel, parts_rel)))
+}
+
+/// An append-only unlinked read-only mapped file (`PROT_READ | MAP_SHARED`) holding immutable compacted sections
+/// appended during a zygote build, collapsing thousands of per-module VMAs into one mapping.
+pub struct RegionArena {
+    file: File,
+    base: usize,
+    cap: usize,
+    cursor: usize,
+}
+
+impl RegionArena {
+    pub fn open(dir: &std::path::Path, base: usize, cap: usize) -> Result<Self, Error> {
+        std::fs::create_dir_all(dir)?;
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = dir.join(format!(".zygote-pack-{}-{id}.tmp", std::process::id()));
+        let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
+        let _ = std::fs::remove_file(&path);
+        let begin = map_pack_readonly(&file, base, cap)?;
+        Ok(Self { file, base: begin, cap, cursor: 0 })
+    }
+
+    pub fn append_section(&mut self, src: &File, offset: usize, len: usize, content: &[u8; 32]) -> Result<Option<Region>, Error> {
+        let aligned = len.next_multiple_of(4096);
+        if aligned == 0 || self.cursor.saturating_add(aligned) > self.cap {
+            return Ok(None);
+        }
+        let mut buf = vec![0u8; len];
+        src.read_exact_at(&mut buf, offset as u64)?;
+        let target_base = self.base + self.cursor;
+        let Some((root_rel, _)) = prepare_packed_section(&mut buf, target_base)? else {
+            return Ok(None);
+        };
+        self.file.write_all_at(&buf, self.cursor as u64)?;
+        self.cursor += aligned;
+        Ok(packed_region(target_base, len, root_rel, content))
+    }
 }
 
 fn map_file(path: &std::path::Path, f: &File, offset: usize, size: usize, fingerprint: [u8; 32], deps: &[Region]) -> Result<Region, Error> {
@@ -303,13 +424,13 @@ pub fn file_identity(metadata: &std::fs::Metadata) -> [u8; 56] {
     bytes
 }
 
-fn fix(p: O, own: &Region, deps: &[Region]) -> Result<O, String> {
+fn fix(p: O, own: &Region, deps: &[Region], target_base: usize) -> Result<O, String> {
     if is_scalar(p) {
         return Ok(p);
     }
     let a = p as usize;
     if a >= own.base && a < own.base + own.size {
-        return Ok(std::ptr::with_exposed_provenance_mut(own.begin + (a - own.base)));
+        return Ok(std::ptr::with_exposed_provenance_mut(target_base + (a - own.base)));
     }
     for d in deps {
         if a >= d.base && a < d.base + d.size {
@@ -320,9 +441,9 @@ fn fix(p: O, own: &Region, deps: &[Region]) -> Result<O, String> {
 }
 
 /// The walk of `region_reader::read`: objects follow the root slot back to back, 8-byte aligned.
-unsafe fn relocate(r: &Region, deps: &[Region]) -> Result<O, String> {
+fn relocate_to(r: &Region, deps: &[Region], target_base: usize) -> Result<O, String> {
     unsafe {
-        let root = fix(std::ptr::with_exposed_provenance_mut(*((r.begin + HEADER) as *const usize)), r, deps)?;
+        let root = fix(std::ptr::with_exposed_provenance_mut(*((r.begin + HEADER) as *const usize)), r, deps, target_base)?;
         let mut next = r.begin + HEADER + 8;
         let end = r.begin + r.size;
         while next < end {
@@ -332,14 +453,14 @@ unsafe fn relocate(r: &Region, deps: &[Region]) -> Result<O, String> {
             if t <= MAX_CTOR_TAG {
                 let fields = (o as *mut O).add(1);
                 for i in 0..ctor_num_objs(o) {
-                    *fields.add(i) = fix(*fields.add(i), r, deps)?;
+                    *fields.add(i) = fix(*fields.add(i), r, deps, target_base)?;
                 }
                 sz = (*o).cs_sz as usize;
             } else {
                 match t {
                     ARRAY => {
                         for i in 0..array_size(o) {
-                            *array_data(o).add(i) = fix(array_get(o, i), r, deps)?;
+                            *array_data(o).add(i) = fix(array_get(o, i), r, deps, target_base)?;
                         }
                         sz = 24 + 8 * array_cap(o);
                     }
@@ -348,18 +469,18 @@ unsafe fn relocate(r: &Region, deps: &[Region]) -> Result<O, String> {
                     MPZ => {
                         let p = o as *mut u8;
                         let n = (*(p.add(12) as *const i32)).unsigned_abs() as usize;
-                        *(p.add(16) as *mut usize) = p.add(24) as usize;
+                        *(p.add(16) as *mut usize) = target_base + (p as usize - r.begin) + 24;
                         sz = 24 + 8 * n;
                     }
                     THUNK | REF | TASK => {
-                        *cell_val(o) = fix(*cell_val(o), r, deps)?;
+                        *cell_val(o) = fix(*cell_val(o), r, deps, target_base)?;
                         sz = if t == REF { 16 } else { 24 };
                     }
                     CLOSURE => {
                         let fun = (o as *mut u8).add(crate::layout::CLOSURE_FUN as usize) as *mut usize;
-                        *fun = fix(std::ptr::with_exposed_provenance_mut(*fun), r, deps)? as usize;
+                        *fun = fix(std::ptr::with_exposed_provenance_mut(*fun), r, deps, target_base)? as usize;
                         for i in 0..closure_fixed(o) {
-                            *closure_args(o).add(i) = fix(*closure_args(o).add(i), r, deps)?;
+                            *closure_args(o).add(i) = fix(*closure_args(o).add(i), r, deps, target_base)?;
                         }
                         sz = 24 + 8 * closure_fixed(o);
                     }
@@ -916,6 +1037,8 @@ mod tests {
         drop(cell);
         let initial = read(&path, &[]).unwrap();
         assert!(holds_mutable_cells(&initial));
+        let mut ref_bytes = std::fs::read(&path).unwrap();
+        assert!(prepare_packed_section(&mut ref_bytes, 0x5a5d_0000_0000).unwrap().is_none());
         let updated = dir.join("updated.olean");
         assert!(initial.root().is_shared_cell());
         assert_eq!(initial.root().read_ref_cell(true).borrow().unbox(), 42);
@@ -955,6 +1078,46 @@ mod tests {
         assert_eq!(c.arg(1).unwrap().unbox(), 5);
         unmap(image);
         unsafe { libc::munmap(blocker, 1 << 16); }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn packed_sections_and_region_arena_relocate_immutable_regions() {
+        let dir = std::env::temp_dir().join(format!("leap-region-pack-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let imm_path = dir.join("imm.olean");
+        let pair = Obj::ctor(0, [Obj::string("hello packed"), Obj::string("world")], 0);
+        Compactor::new(0x5a5b_1000_0000, Vec::new())
+            .save(&imm_path, pair.borrow(), &mut |_| unreachable!(), None).unwrap();
+        drop(pair);
+
+        // Test prepare_packed_section + map_pack_readonly + packed_region
+        let mut imm_bytes = std::fs::read(&imm_path).unwrap();
+        let target_base = 0x5a5c_0000_0000usize;
+        let (root_rel, _parts) = prepare_packed_section(&mut imm_bytes, target_base).unwrap().expect("immutable section");
+        let pack_file_path = dir.join("single.pack");
+        std::fs::write(&pack_file_path, &imm_bytes).unwrap();
+        let pack_file = std::fs::File::open(&pack_file_path).unwrap();
+        let mapped_base = map_pack_readonly(&pack_file, target_base, imm_bytes.len()).unwrap();
+        assert_eq!(mapped_base, target_base);
+        let reg = packed_region(mapped_base, imm_bytes.len(), root_rel, &[1u8; 32]).unwrap();
+        assert_eq!(reg.root().field(0).str(), "hello packed");
+        assert_eq!(reg.root().field(1).str(), "world");
+
+        // Test RegionArena append_section
+        let mut arena = RegionArena::open(&dir, 0x5a5e_0000_0000, 1 << 24).unwrap();
+        let imm_f = std::fs::File::open(&imm_path).unwrap();
+        let imm_len = imm_f.metadata().unwrap().len() as usize;
+        let a_reg = arena.append_section(&imm_f, 0, imm_len, &[2u8; 32]).unwrap().expect("arena immutable");
+        assert_eq!(a_reg.root().field(0).str(), "hello packed");
+        assert_eq!(a_reg.root().field(1).str(), "world");
+
+        unsafe {
+            crate::obj::unregister_immutable_range(mapped_base, imm_bytes.len());
+            libc::munmap(mapped_base as *mut libc::c_void, imm_bytes.len());
+            crate::obj::unregister_immutable_range(0x5a5e_0000_0000, 1 << 24);
+            libc::munmap(0x5a5e_0000_0000 as *mut libc::c_void, 1 << 24);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

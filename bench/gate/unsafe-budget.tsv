@@ -10,7 +10,7 @@ elab/lean-rt/src/obj.rs	356	107
 elab/lean-rt/src/prims/sys.rs	4	0
 elab/lean-rt/src/prims/uv/handles.rs	2	0
 elab/lean-rt/src/prog.rs	14	0
-elab/lean-rt/src/region.rs	19	0
+elab/lean-rt/src/region.rs	18	0
 elab/lean-rt/src/segv.rs	11	0
 elab/lean-rt/src/tasks/fiber.rs	9	0
 elab/lean-rt/src/tasks/mod.rs	4	0

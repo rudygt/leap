@@ -15,7 +15,8 @@
 # (bench/gate/rerun.sh, verdict.py's commands, on gate VMs): its own CI's results stand for everything else, and a
 # failure of its own beyond those items stays its own. A batch ahead that drops out with no failure recorded (its
 # leader died) leaves nothing to rerun selectively: the CI runs again.
-# A failing batch of one refuses its candidate with the verdict. A failing batch of several decides nothing itself: it
+# A failure the batch's base fails alone too (its items run again there) is not the batch's. A failing batch of one
+# refuses its candidate with the verdict. A failing batch of several decides nothing itself: it
 # wakes the queue's owner (the infra agent, whose T3 thread $R/queue-owner names) with an event of kind `batch` and holds
 # its candidates until the owner's decision, $BDIR/decision (bench/gate/decide.sh, after bench/gate/isolate.sh): which
 # candidate's change failed which tests (refused, its verdict naming only its own failures) and which pass; the batch's
@@ -95,7 +96,7 @@ progress "batch $batch leads ${#riders[@]} candidates: its runs in $bdir"
 tree=$(mktemp -d /tmp/batch.XXXXXX)
 git -C "$repo" worktree add -q --detach "$tree" origin/main
 ci=
-trap 'git -C "$repo" worktree remove --force "$tree"; rm -f "$ticket" "$ticket".*' EXIT
+trap 'git -C "$repo" worktree remove --force "$tree"; [ ! -d "$tree.base" ] || git -C "$repo" worktree remove --force "$tree.base"; rm -f "$ticket" "$ticket".*' EXIT
 # in_flight BATCH: whether batch BATCH's head is still to land: not on main, and its leader running, or its candidates
 # passed and still pushing.
 in_flight() {
@@ -207,21 +208,28 @@ ci() {
   GATE_SLOT=$batch GATE_ASKED=$asked GATE_STARTED=$(date +%s) bash "$tree/bench/gate/gate.sh" "$head" "$dir" > "$dir.log" 2>&1 || status=$?
   return "$status"
 }
-# rerun FAILURES: the items of FAILURES (a verdict.json's failures) run again on $head (bench/gate/rerun.sh, on gate VMs,
-# all at once) into a new run directory (DIR), whose verdict.json gets the items that failed again; its status.
+# rerun FAILURES [REV]: the items of FAILURES (a file of a verdict.json's failures) run again on $head, or on REV (the
+# base alone, in a checkout of its own), with bench/gate/rerun.sh on gate VMs, all at once, into a new run directory
+# (DIR), whose verdict.json gets the items that failed again; its status.
 rerun() {
-  local commands k status=0
+  local commands k status=0 at=$tree rev=${2:-$head}
   newdir
+  if [ -n "${2:-}" ]; then
+    at=$tree.base
+    [ -d "$at" ] || git -C "$repo" worktree add -q --detach "$at" "$rev"
+    git -C "$at" checkout -q -f --detach "$rev"
+  fi
   mapfile -t commands < <(cd "$repo/bench/gate" && python3 -B -c '
 import json, sys, verdict
 for c in verdict.reruns([(f["part"], f["item"], f["first"]) for f in json.load(open(sys.argv[1]))]): print(c)' "$1")
-  progress "run-$runs: the failing items of the batches that dropped out ahead (${#commands[@]} reruns) on ${#merging[@]} candidates at ${head:0:12} on ${base:0:12}, in $dir"
+  progress "run-$runs: failing items (${#commands[@]} reruns) at ${rev:0:12}$([ "$rev" != "$head" ] || echo ", ${#merging[@]} candidates on ${base:0:12}"), in $dir"
+  # On the gate VMs whoever submitted the landing that leads the batch (its REMOTE_VM is the landing's).
   for k in "${!commands[@]}"; do
-    (cd "$tree" && REMOTE_TYPE=xlarge "$repo/bench/remote/remote-run" ${commands[$k]} > "$dir/rerun-$k.log" 2>&1; echo $? > "$dir/rerun-$k.status") &
+    (cd "$at" && env -u REMOTE_VM REMOTE_TYPE=xlarge "$repo/bench/remote/remote-run" ${commands[$k]} > "$dir/rerun-$k.log" 2>&1; echo $? > "$dir/rerun-$k.status") &
   done
   wait
   for k in "${!commands[@]}"; do [ "$(cat "$dir/rerun-$k.status")" = 0 ] || status=1; done
-  { printf 'gate %s at %s: the failing items of the batches ahead, run again on this batch\n' "$([ "$status" = 0 ] && echo PASSES || echo FAILS)" "${head:0:12}"
+  { printf 'gate %s at %s: failing items run again\n' "$([ "$status" = 0 ] && echo PASSES || echo FAILS)" "${rev:0:12}"
     for k in "${!commands[@]}"; do echo "  ${commands[$k]}"; grep -A30 '^rerun \(PASSES\|FAILS\)' "$dir/rerun-$k.log" | sed 's/^/  /'; done; } > "$dir/verdict.txt"
   python3 - "$dir" "${#commands[@]}" <<'PY'
 import json, re, sys
@@ -275,18 +283,47 @@ deliverable() {
     sleep 30
   done
 }
-# own FAILURES: whether the last run failed beyond FAILURES (the dropped batches' items): a failure of its own.
+# own FAILURES: whether the last run failed beyond FAILURES (a file: the dropped batches' items): a failure of its own.
 own() {
   python3 - "$dir/verdict.json" "$1" <<'PY'
 import json, sys
 ran = json.load(open(sys.argv[1]))
-ahead = {(f['part'], f['item']) for f in json.loads(sys.argv[2])}
+ahead = {(f['part'], f['item']) for f in json.load(open(sys.argv[2]))}
 sys.exit(0 if not ran.get('pass') and any((f['part'], f['item']) not in ahead for f in ran['failures']) else 1)
 PY
 }
 # decide: a failed run's verdict for the batch: a batch of one refuses its candidate; one of several waits for the
 # owner's decision, then goes on with the candidates that pass. Returns 1 when no candidate remains.
 decide() {
+  # Failures the base fails alone are not the batch's: its failing items run again on the base, and those that fail
+  # there too go from its verdict. A batch left with none passes.
+  local failed=$dir
+  python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["failures"]))' "$failed/verdict.json" > "$bdir/check.json"
+  if [ "$(cat "$bdir/check.json")" != "[]" ]; then
+    rerun "$bdir/check.json" "$base" || true
+    left=$(python3 - "$failed" "$dir/verdict.json" "${base:0:12}" <<'PY'
+import json, sys
+from pathlib import Path
+failed, base, rev = Path(sys.argv[1]), json.load(open(sys.argv[2])), sys.argv[3]
+fails = {(f['part'], f['item']) for f in base['failures']} | {(f['part'], '') for f in base['failures']}
+ran = json.loads((failed / 'verdict.json').read_text())
+own = [f for f in ran['failures'] if (f['part'], f['item']) not in fails and (f['part'], '') not in fails]
+if len(own) < len(ran['failures']):
+    (failed / 'verdict.json').write_text(json.dumps({'pass': not own, 'failures': own}) + '\n')
+    text = (failed / 'verdict.txt').read_text().splitlines()
+    (failed / 'verdict.txt').write_text('\n'.join([f"gate {'PASSES' if not own else 'FAILS'}: {len(own)} failures of its own; "
+        f"{len(ran['failures']) - len(own)} more fail on its base {rev} alone too"] + [f"  {f['part']} {f['item']}: {f['first']}" for f in own]
+        + [l for l in text if l.startswith(('To run', '  bench/gate/rerun.sh'))]) + '\n')
+print(len(own))
+PY
+)
+    dir=$failed
+    if [ "$left" = 0 ]; then
+      progress "its failures fail on its base alone too: none is its own"
+      status=0
+      return 0
+    fi
+  fi
   cp "$dir/verdict.json" "$bdir/failures.json.tmp" 2> /dev/null && python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["failures"]))' "$bdir/failures.json.tmp" > "$bdir/failures.json"
   rm -f "$bdir/failures.json.tmp"
   if [ ${#merging[@]} = 1 ]; then
@@ -354,7 +391,7 @@ if [ ${#merging[@]} != 0 ]; then
     if [ "$items" = none ]; then
       status=0
       ci || status=$?
-    elif [ "$status" = 0 ] || ! own "$items"; then
+    elif [ "$status" = 0 ] || ! own "$bdir/rerun-items.json"; then
       status=0
       rerun "$bdir/rerun-items.json" || status=$?
     fi

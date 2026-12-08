@@ -457,7 +457,10 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), zygote:
                 running: &mut rustc_hash::FxHashMap<libc::pid_t, LaneProcess>, watch: &mut Watch| -> Option<usize> {
         let work = &works[i];
         for f in ["active.json", "panic.txt"] { remove_if_present(&work.join(f)).expect("clear a lane's position"); }
-        fs::write(work.join("skips.json"), serde_json::to_vec(failures).expect("serialize skips")).expect("write a lane's skips");
+        let skips = work.join("skips.json");
+        if !failures.is_empty() || !skips.exists() {
+            fs::write(&skips, serde_json::to_vec(failures).expect("serialize skips")).expect("write a lane's skips");
+        }
         *watch = Watch { oom_before: oom_kills(), kernel: kernel.as_ref().map(|k| k.1), ..Watch::default() };
         let (done_read, done_write) = std::io::pipe().expect("a lane's pipe");
         super::memory::collapse_heap();
@@ -490,18 +493,42 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), zygote:
             }
         }
     };
+    let try_wait_pid = |pid: libc::pid_t| -> Option<libc::c_int> {
+        let mut status = 0;
+        match unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } {
+            0 => None,
+            p if p < 0 => panic!("wait for lane {pid}: {}", std::io::Error::last_os_error()),
+            _ => Some(status),
+        }
+    };
+    let reap_leaving = |leaving: &mut rustc_hash::FxHashMap<libc::pid_t, LaneProcess>, idle: &mut std::collections::BTreeSet<usize>| -> bool {
+        if leaving.is_empty() { return false; }
+        let done_pids: Vec<(libc::pid_t, libc::c_int)> = leaving.keys().filter_map(|&pid| Some((pid, try_wait_pid(pid)?))).collect();
+        let any = !done_pids.is_empty();
+        for (pid, status) in done_pids {
+            let process = leaving.remove(&pid).expect("a leaving lane process");
+            if !(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == NEXT_MODULE) {
+                eprintln!("lane {}'s process ended after its module with status {status:#x}", process.lane);
+            }
+            idle.insert(process.lane);
+        }
+        any
+    };
     let mut held_back = false;
     let mut next_sample = std::time::Instant::now();
     let (census, mut installs) = (super::census::file(), 0usize);
     loop {
-        // Between processes: take what the ended lanes learned and fork a lane for each ready module the memory admits
-        // whose imports are installed; then install what the lanes published, and fork for the modules that readies.
+        // Between processes: take what the ended lanes learned, reap any exiting lanes that finished, and fork a lane
+        // for each ready module the memory admits whose imports are installed; then install what the lanes published,
+        // pausing immediately whenever an exiting lane is reaped or another finishes.
         zygote.drain();
         zygote.emit_progress();
         zygote.absorb();
+        reap_leaving(&mut leaving, &mut idle);
+        let mut install_paused = false;
         for round in 0..2 {
             if round == 1 {
-                zygote.install();
+                install_paused = zygote.install(&mut || reap_leaving(&mut leaving, &mut idle));
                 if let Some(path) = &census {
                     if installs % 1000 == 0 { zygote.census(path, installs); }
                     installs += 1;
@@ -509,8 +536,9 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), zygote:
                 // The modules the user's cache has, the zygote publishes itself: only the modules to build fork a lane.
                 while zygote.publish_cached() {
                     zygote.emit_progress();
-                    zygote.install();
+                    install_paused |= zygote.install(&mut || reap_leaving(&mut leaving, &mut idle));
                 }
+                reap_leaving(&mut leaving, &mut idle);
             }
             while let Some(&i) = idle.first() {
                 if !super::checkpoint::admits_another(running.len()) {
@@ -524,6 +552,9 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), zygote:
                 let kernel = zygote.fork_kernel(i);
                 if let Some(i) = fork(i, zygote.module_of(i), kernel, &failures[i], &mut running, &mut watch[i]) { return Fork::Lane(i); }
             }
+        }
+        if install_paused && !idle.is_empty() && !held_back {
+            continue;
         }
         // Every lane between processes with none ready, or ended for good: what is left unpublished, no lane can build.
         // The processes that said they are done are reaped first.
@@ -588,14 +619,8 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), zygote:
             }
         }
         // Each lane by its pid: the zygote's other children (kernel workers it replaced) are their owner's to reap.
-        let ended: Vec<(libc::pid_t, libc::c_int)> = running.keys().chain(leaving.keys()).filter_map(|&pid| {
-            let mut status = 0;
-            match unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } {
-                0 => None,
-                p if p < 0 => panic!("wait for lane {pid}: {}", std::io::Error::last_os_error()),
-                _ => Some((pid, status)),
-            }
-        }).collect();
+        let ended: Vec<(libc::pid_t, libc::c_int)> = running.keys().chain(leaving.keys())
+            .filter_map(|&pid| Some((pid, try_wait_pid(pid)?))).collect();
         for (pid, status) in ended {
             if let Some(process) = leaving.remove(&pid) {
                 if !(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == NEXT_MODULE) {

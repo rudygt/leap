@@ -166,7 +166,7 @@ enum Request {
     ImportSection(NativeModule, SectionAt),
     /// Write the dependencies' kernel image to the path: a fresh kernel's replay of their bootstrap sections, in order,
     /// optionally extending a prefix bootstrap image `(base_path, prefix_len)`.
-    WriteBootstrapImage(std::path::PathBuf, BootstrapSections, Option<(std::path::PathBuf, usize)>),
+    WriteBootstrapImage(std::path::PathBuf, BootstrapSections, Option<(std::path::PathBuf, Vec<(u32, crate::artifact::Hash)>)>),
     /// Take the dependencies' kernel image at the path, of their bootstrap sections `(index, hash)` in replay order, as
     /// the kernel: before any other module.
     LoadBootstrapImage(std::path::PathBuf, Vec<(u32, crate::artifact::Hash)>),
@@ -760,12 +760,12 @@ impl BuildKernel {
     }
 
     /// Write the dependencies' kernel image to `path` from their bootstrap sections, in replay order,
-    /// optionally extending an existing prefix image `(base_path, prefix_len)`.
+    /// optionally extending an existing prefix image `(base_path, base_sections)`.
     pub fn write_bootstrap_image(
         &mut self,
         path: &std::path::Path,
         sections: BootstrapSections,
-        base: Option<(std::path::PathBuf, usize)>,
+        base: Option<(std::path::PathBuf, Vec<(u32, crate::artifact::Hash)>)>,
     ) -> Result<(), String> {
         match self {
             Self::Background(w) => {
@@ -776,6 +776,25 @@ impl BuildKernel {
             #[cfg(test)]
             Self::Local(_) => unreachable!("file builds use the kernel process"),
         }
+    }
+
+    /// The `(module_index, section_hash)` pairs installed in this kernel, in exact replay order.
+    pub fn installed_sections(&self) -> &[(u32, crate::artifact::Hash)] {
+        match self {
+            Self::Background(w) => &w.installed,
+            #[cfg(test)]
+            Self::Local(_) => &[],
+        }
+    }
+
+    /// Write a bootstrap image of all currently installed sections to `path`, without replacing or retiring this worker.
+    pub fn write_image(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let Self::Background(w) = self else { unreachable!("file builds use the kernel process") };
+        w.finish()?;
+        assert!(w.pending.is_none() && w.deferred_failure.is_none() && w.refused.is_empty() && w.refused_before.is_empty()
+            && w.branch.is_none() && w.revision.is_none(), "writing a kernel image while checking declarations");
+        w.request(&Request::WriteImage(path.to_path_buf(), w.installed.clone()));
+        w.answer()?.map(|_| ())
     }
 
     /// Take the dependencies' kernel image at `path`, of their bootstrap sections in replay order, as the kernel.
@@ -1576,16 +1595,16 @@ fn run(input: Box<dyn Read>, output: Box<dyn Write>) -> Result<(), String> {
     release_checking_memory(k)?;
     // The base's input as the sessions start from it, frozen again once a request changed it.
     let mut frozen: Option<std::sync::Arc<leap_kernel::snapshot::Frozen>> = None;
-    send(&mut output, &endpoint.response(Ok(endpoint.id.bytes()), None))?;
+    send(&mut output, &endpoint.response(Ok(endpoint.id.bytes()), None, false))?;
     loop {
         match requests(kernel.as_mut().unwrap(), &mut input, &mut output, &mut endpoint)? {
             Stop::Fork(name) => {
                 let session = open_session(kernel.as_mut().unwrap(), &mut frozen, &mut endpoint.changed, &name);
-                send(&mut output, &endpoint.response(session.map(|id| id.bytes()), None))?;
+                send(&mut output, &endpoint.response(session.map(|id| id.bytes()), None, false))?;
             }
             Stop::Quit => {
                 std::mem::forget(kernel);
-                return send(&mut output, &endpoint.response(Ok(Vec::new()), None));
+                return send(&mut output, &endpoint.response(Ok(Vec::new()), None, true));
             }
             Stop::Retire => {
                 drop(frozen);
@@ -1859,10 +1878,10 @@ fn serve_session(slot: &'static Slot, session: Session) -> Result<(), String> {
     let mut input = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut output = BufWriter::new(stream);
     let mut endpoint = Endpoint::begin(id);
-    send(&mut output, &endpoint.response(Ok(id.bytes()), None))?;
+    send(&mut output, &endpoint.response(Ok(id.bytes()), None, false))?;
     match requests(&mut kernel, &mut input, &mut output, &mut endpoint)? {
         Stop::Closed => Ok(()),
-        Stop::Quit => send(&mut output, &endpoint.response(Ok(Vec::new()), None)),
+        Stop::Quit => send(&mut output, &endpoint.response(Ok(Vec::new()), None, true)),
         Stop::Fork(_) | Stop::Retire => Err("a session opens no sessions and is not retired".into()),
     }
 }
@@ -1881,6 +1900,7 @@ struct Endpoint {
     instructions: u64,
     cycles: u64,
     cpu: [u64; 2],
+    last_cpu: [u64; 2],
     /// The base's: whether a request changed its input since the last session's freeze.
     changed: bool,
     /// The base worker's mapped bootstrap/restage image, retained for periodic and post-WriteImage `MADV_DONTNEED`.
@@ -1896,19 +1916,23 @@ impl Endpoint {
             instructions: crate::instr::count_with_threads(),
             cycles: crate::instr::cycles_with_threads(),
             cpu: id.cpu_times(),
+            last_cpu: [0; 2],
             changed: true,
             image: None,
             imports_since_image_trim: 0,
         }
     }
 
-    fn response(&self, result: Result<Vec<u8>, String>, report: Option<super::report::Report>) -> Response {
-        let cpu = self.id.cpu_times();
+    fn response(&mut self, result: Result<Vec<u8>, String>, report: Option<super::report::Report>, sample_cpu: bool) -> Response {
+        if sample_cpu {
+            let cpu = self.id.cpu_times();
+            self.last_cpu = [cpu[0].saturating_sub(self.cpu[0]), cpu[1].saturating_sub(self.cpu[1])];
+        }
         Response {
             result,
             report,
             instructions: crate::instr::count_with_threads() - self.instructions,
-            cpu: [cpu[0].saturating_sub(self.cpu[0]), cpu[1].saturating_sub(self.cpu[1])],
+            cpu: self.last_cpu,
             cycles: crate::instr::cycles_with_threads() - self.cycles,
         }
     }
@@ -1955,6 +1979,17 @@ fn requests(kernel: &mut Kernel, input: &mut impl Read, output: &mut impl Write,
         cancel_flag().store(false, std::sync::atomic::Ordering::Relaxed);
         if settles(&request) { tentative.settle(kernel)?; }
         if !matches!(request, Request::Fork(_)) { endpoint.changed = true; }
+        let sample_cpu = matches!(
+            request,
+            Request::BeginModule(_)
+                | Request::CommitModule(_)
+                | Request::RollbackModule
+                | Request::LoadBootstrapImage(..)
+                | Request::LoadRootImage(..)
+                | Request::WriteBootstrapImage(..)
+                | Request::WriteImage(..)
+                | Request::Quit
+        );
         let result = match request {
             Request::RegisterModule { index, name } => kernel.input.name_native_module(index, &name).map(|()| Vec::new()).map_err(|e| e.to_string()),
             Request::ImportSection(m, at) => import_section(kernel, &m, &at).and_then(|()| {
@@ -1974,7 +2009,7 @@ fn requests(kernel: &mut Kernel, input: &mut impl Read, output: &mut impl Write,
                 }
                 Ok(Vec::new())
             }),
-            Request::WriteBootstrapImage(path, set, base) => write_bootstrap_image(&path, &set, base.as_ref().map(|(p, n)| (p.as_path(), *n))).map(|()| Vec::new()),
+            Request::WriteBootstrapImage(path, set, base) => write_bootstrap_image(&path, &set, base.as_ref().map(|(p, secs)| (p.as_path(), secs.as_slice()))).map(|()| Vec::new()),
             Request::LoadBootstrapImage(path, sections) => load_bootstrap_image(&path, &sections)
                 .map(|(input, map)| {
                     imports_since_trim = 0;
@@ -2067,8 +2102,9 @@ fn requests(kernel: &mut Kernel, input: &mut impl Read, output: &mut impl Write,
             Request::Fork(name) => {
                 if module.0.is_some() { return Err("opening a kernel session inside a module".into()); }
                 if imports_since_trim > 0 {
-                    imports_since_trim = 0;
-                    release_checking_memory(kernel)?;
+                    // Trim decoded snapshot pages if over budget without forcing a global mimalloc purge on every fork;
+                    // `ImportSection` runs the full `release_checking_memory` (including `mi_collect(true)`) every 32 imports.
+                    kernel.input.release_checking_memory().map_err(|e| e.to_string())?;
                 }
                 return Ok(Stop::Fork(name));
             }
@@ -2091,7 +2127,7 @@ fn requests(kernel: &mut Kernel, input: &mut impl Read, output: &mut impl Write,
         if kernel.input.take_large_checking_release() {
             collect_pages();
         }
-        send(output, &endpoint.response(result, report))?;
+        send(output, &endpoint.response(result, report, sample_cpu))?;
         cancel_flag().store(false, std::sync::atomic::Ordering::Relaxed);
         if retiring { return Ok(Stop::Retire); }
     }
@@ -2381,7 +2417,7 @@ const BOOTSTRAP_REPLAY_BYTES: u64 = 224 << 20;
 fn write_bootstrap_image(
     path: &std::path::Path,
     set: &BootstrapSections,
-    base: Option<(&std::path::Path, usize)>,
+    base: Option<(&std::path::Path, &[(u32, crate::artifact::Hash)])>,
 ) -> Result<(), String> {
     write_bootstrap_image_bounded(path, set, base, BOOTSTRAP_REPLAY_BYTES)
 }
@@ -2389,18 +2425,22 @@ fn write_bootstrap_image(
 fn write_bootstrap_image_bounded(
     path: &std::path::Path,
     set: &BootstrapSections,
-    base: Option<(&std::path::Path, usize)>,
+    base: Option<(&std::path::Path, &[(u32, crate::artifact::Hash)])>,
     replay_bytes: u64,
 ) -> Result<(), String> {
     let sections = &set.sections[..];
-    let order: Vec<_> = sections.iter().map(|(module, at)| (module.index, at.hash)).collect();
+    let mut order: Vec<_> = sections.iter().map(|(module, at)| (module.index, at.hash)).collect();
     // The encoder streams the mapped prefix into the next image.
     let load = |path: &std::path::Path, order: &[(u32, crate::artifact::Hash)]| {
         load_bootstrap_image_with(path, order, memmap2::Advice::Sequential)
             .map(|(input, _)| Kernel { input, to: super::ToKernel::new() })
     };
-    let (mut kernel, mut start) = base.filter(|&(_, len)| 0 < len && len < sections.len())
-        .and_then(|(path, len)| load(path, &order[..len]).ok().map(|kernel| (kernel, len)))
+    let (mut kernel, mut start) = base.filter(|&(_, secs)| !secs.is_empty() && secs.len() < sections.len())
+        .and_then(|(path, secs)| {
+            let kernel = load(path, secs).ok()?;
+            order[..secs.len()].copy_from_slice(secs);
+            Some((kernel, secs.len()))
+        })
         .unwrap_or_else(|| (Kernel::empty(std::num::NonZeroUsize::MIN), 0));
     let save = |kernel: &Kernel, path: &std::path::Path, end| {
         leap_kernel::snapshot::write_bootstrap(&kernel.input, path, &order[..end], crate::artifact::toolchain())
@@ -3548,18 +3588,18 @@ mod tests {
                 (NativeModule { index: m.index, name: m.name.clone(), imports: m.imports.clone(), partial_axioms: Vec::new() }, at.clone())
             }).collect(),
         };
+        let order: Vec<(u32, crate::artifact::Hash)> = all_sections.iter().map(|(m, a)| (m.index, a.hash)).collect();
         // Write a prefix image for module 0 alone, then extend it with modules 1..18 (17 modules -> parallel path).
         let img_prefix = dir.join("prefix.image");
         write_bootstrap_image(&img_prefix, &bootstrap(1), None).unwrap();
         let img_full = dir.join("full.image");
-        write_bootstrap_image(&img_full, &bootstrap(all_sections.len()), Some((&img_prefix, 1))).unwrap();
+        write_bootstrap_image(&img_full, &bootstrap(all_sections.len()), Some((&img_prefix, &order[..1]))).unwrap();
 
         // Replay with a checkpoint after every module, including the prefix holding A that b references.
         let img_bounded = dir.join("bounded.image");
         write_bootstrap_image_bounded(&img_bounded, &bootstrap(all_sections.len()), None, 1).unwrap();
 
         // Both images resolve declarations from the prefix and the later replay.
-        let order: Vec<(u32, crate::artifact::Hash)> = all_sections.iter().map(|(m, a)| (m.index, a.hash)).collect();
         for image in [&img_full, &img_bounded] {
             let mut verify = Vec::new();
             for request in [Request::LoadBootstrapImage(image.clone(), order.clone()),
@@ -3575,7 +3615,7 @@ mod tests {
 
         // Also verify clean fallback when the base image path is missing.
         let img_fallback = dir.join("fallback.image");
-        write_bootstrap_image(&img_fallback, &bootstrap(2), Some((&dir.join("missing.image"), 1))).unwrap();
+        write_bootstrap_image(&img_fallback, &bootstrap(2), Some((&dir.join("missing.image"), &order[..1]))).unwrap();
         let (_input, map) = load_bootstrap_image(&img_fallback, &order[..2]).unwrap();
         crate::expr::release_mmap_pages(&map).unwrap();
 
@@ -3599,6 +3639,30 @@ mod tests {
         assert_eq!(receive::<Response>(&mut outr).unwrap().result.unwrap(), vec![1]);
         assert!(receive::<Response>(&mut outr).unwrap().result.unwrap().is_empty());
         assert!(img_restaged.is_file());
+
+        // A prefix image whose sections were installed in completion order (permuted topological order, e.g. 0, 2, 1)
+        // can be loaded and extended into a larger bootstrap image.
+        let mut perm_reqs = Vec::new();
+        for request in [
+            register(0), register(1), register(2),
+            Request::ImportSection(all_sections[0].0.clone(), all_sections[0].1.clone()),
+            Request::ImportSection(all_sections[2].0.clone(), all_sections[2].1.clone()),
+            Request::ImportSection(all_sections[1].0.clone(), all_sections[1].1.clone()),
+            Request::WriteImage(dir.join("perm-prefix.image"), vec![order[0], order[2], order[1]]),
+            Request::Quit,
+        ] {
+            send(&mut perm_reqs, &request).unwrap();
+        }
+        let outp = run(perm_reqs);
+        let mut outp = outp.as_slice();
+        for _ in 0..8 { assert!(receive::<Response>(&mut outp).unwrap().result.unwrap().is_empty()); }
+        let perm_order = vec![order[0], order[2], order[1]];
+        let img_perm_ext = dir.join("perm-ext.image");
+        write_bootstrap_image(&img_perm_ext, &bootstrap(5), Some((&dir.join("perm-prefix.image"), &perm_order))).unwrap();
+        let mut expected_ext = order[..5].to_vec();
+        expected_ext[..3].copy_from_slice(&perm_order);
+        let (_input, map) = load_bootstrap_image(&img_perm_ext, &expected_ext).unwrap();
+        crate::expr::release_mmap_pages(&map).unwrap();
 
         std::fs::remove_dir_all(dir).unwrap();
     }

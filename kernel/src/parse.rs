@@ -3030,15 +3030,14 @@ fn ns_lex_order(jobs: &[Job], env: &Environment) -> Vec<usize> {
 fn reorder_jobs(jobs: &[Job], t: &Terms) -> Vec<usize> {
     let n = jobs.len();
     assert!(n < CHECKED_UNOWNED as usize, "too many queued jobs");
-    let nodes_len = t.nodes.len();
-    let contiguous = t.base_nodes().contiguous();
     let mut name_to_job: FxHashMap<Name, u32> = FxHashMap::default();
     for (i, job) in jobs.iter().enumerate() {
         name_to_job.insert(job.decl.name, i as u32);
     }
+    let contiguous = t.base_nodes().contiguous();
     // The job that reached each node first, plus one: 0 for none.
     let mut owner: NodeMemo<u32> = NodeMemo::default();
-    owner.cover(nodes_len);
+    owner.cover(t.nodes.len());
     let mut dep_stamp = vec![u32::MAX; n];
     let mut in_deg = vec![0u32; n];
     let mut out_deg = vec![0u32; n];
@@ -3048,10 +3047,10 @@ fn reorder_jobs(jobs: &[Job], t: &Terms) -> Vec<usize> {
     for (i, job) in jobs.iter().enumerate() {
         let iu = i as u32;
         todo.clear();
+        todo.push(job.decl.ty);
         if let Some(v) = job.value {
             todo.push(v);
         }
-        todo.push(job.decl.ty);
         while let Some(e) = todo.pop() {
             let idx = e as usize;
             let prev = owner.get(idx).wrapping_sub(1);

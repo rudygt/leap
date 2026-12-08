@@ -694,8 +694,35 @@ pub(crate) struct Logged {
     pub(super) lean_entries: std::cell::OnceCell<env::State>,
 }
 /// A module's records in the order they were logged (by increasing id), with the id of the latest, or 0.
-#[derive(Clone, Default)]
-struct RecordLog { key: RecordKey, last: usize, entries: im::Vector<std::rc::Rc<Logged>> }
+#[derive(Clone)]
+struct RecordLog {
+    key: RecordKey,
+    last: usize,
+    last_by_bucket: [usize; records::RECORD_BUCKET_COUNT],
+    entries: im::Vector<std::rc::Rc<Logged>>,
+}
+
+impl Default for RecordLog {
+    fn default() -> Self {
+        Self {
+            key: RecordKey::default(),
+            last: 0,
+            last_by_bucket: [0; records::RECORD_BUCKET_COUNT],
+            entries: im::Vector::new(),
+        }
+    }
+}
+
+impl RecordLog {
+    fn note_record(&mut self, rec: &crate::record::Record, id: usize) {
+        let mut m = records::record_bucket_mask(rec);
+        while m != 0 {
+            let b = m.trailing_zeros() as usize;
+            if id > self.last_by_bucket[b] { self.last_by_bucket[b] = id; }
+            m &= m - 1;
+        }
+    }
+}
 type Records = im::HashMap<String, RecordLog, rustc_hash::FxBuildHasher>;
 
 /// Persistent extension states and record logs at a native backtracking point. Runtime handles and fresh-name
@@ -871,6 +898,7 @@ fn push_record(module: String, rec: &crate::record::Record, layer: crate::record
         log.entries.push_back(entry.clone());
         log.key = RecordKey { count: log.entries.len(), revision };
         log.last = revision;
+        log.note_record(rec, revision);
         entry
     })
 }
@@ -885,7 +913,17 @@ fn drop_logged(module: &str, dropped: &impl Fn(crate::record::RecordLayer) -> bo
         let revision = RECORD_REVISION.get() + 1;
         RECORD_REVISION.set(revision);
         let last = kept.last().map_or(0, |l| l.id as usize);
-        *log = RecordLog { key: RecordKey { count: kept.len(), revision }, last, entries: kept };
+        let mut next = RecordLog { key: RecordKey { count: kept.len(), revision }, last, last_by_bucket: [0; records::RECORD_BUCKET_COUNT], entries: kept };
+        for l in &next.entries {
+            let mut m = records::record_bucket_mask(&l.record);
+            let id = l.id as usize;
+            while m != 0 {
+                let b = m.trailing_zeros() as usize;
+                if id > next.last_by_bucket[b] { next.last_by_bucket[b] = id; }
+                m &= m - 1;
+            }
+        }
+        *log = next;
         removed
     })
 }
@@ -899,6 +937,7 @@ fn resume_logged(module: &str, restored: &[std::rc::Rc<Logged>]) {
         for record in restored {
             if let Err(index) = log.entries.binary_search_by(|r| r.id.cmp(&record.id)) {
                 log.entries.insert(index, record.clone());
+                log.note_record(&record.record, record.id as usize);
             }
         }
         let revision = RECORD_REVISION.get() + 1;
@@ -915,7 +954,7 @@ pub fn drop_records(module: &str) {
         if let Some(log) = r.borrow_mut().get_mut(module) {
             let revision = RECORD_REVISION.get() + 1;
             RECORD_REVISION.set(revision);
-            *log = RecordLog { key: RecordKey { count: 0, revision }, last: 0, entries: im::Vector::new() };
+            *log = RecordLog { key: RecordKey { count: 0, revision }, last: 0, last_by_bucket: [0; records::RECORD_BUCKET_COUNT], entries: im::Vector::new() };
         }
     });
 }
@@ -1153,6 +1192,11 @@ pub(crate) fn record_revision() -> usize {
 /// The revision that logged the latest record `module`'s log holds, or 0.
 fn last_record(module: &str) -> usize {
     RECORDS.with(|r| r.borrow().get(module).map_or(0, |log| log.last))
+}
+
+/// The revision that logged the latest record in `module`'s log targeting bucket `bucket`, or 0.
+fn last_record_for_bucket(module: &str, bucket: u8) -> usize {
+    RECORDS.with(|r| r.borrow().get(module).map_or(0, |log| log.last_by_bucket[bucket as usize]))
 }
 
 /// The records of `module` logged after revision `revision` that its log still holds, in order: a slice sharing the
@@ -1495,10 +1539,221 @@ fn prefault_artifact_headers(roots: &[String]) {
     });
 }
 
+const STARTUP_PACK_BASE: usize = 0x5000_0000_0000;
+const REGION_PACK_MAGIC: &[u8; 8] = b"LEAPPK01";
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct PackedSection {
+    offset: usize,
+    size: usize,
+    root_rel: usize,
+    parts_rel: [usize; 4],
+}
+
+struct StartupPack {
+    key: [u8; 32],
+    base: usize,
+    entries: FxHashMap<[u8; 32], PackedSection>,
+}
+
+thread_local! {
+    static STARTUP_PACK: std::cell::RefCell<Option<StartupPack>> = const { std::cell::RefCell::new(None) };
+}
+
+fn lookup_startup_pack(hash: &[u8; 32]) -> Option<(lean_rt::region::Region, [usize; 4])> {
+    STARTUP_PACK.with(|cell| {
+        let guard = cell.borrow();
+        let pack = guard.as_ref()?;
+        let entry = pack.entries.get(hash)?;
+        let reg = lean_rt::region::packed_region(pack.base + entry.offset, entry.size, entry.root_rel, hash)?;
+        Some((reg, entry.parts_rel))
+    })
+}
+
+/// Pack all immutable reachable artifact sections (`Entries`, `ColdEntries`, `Ir`) into a single cached read-only
+/// `MAP_SHARED` file at `STARTUP_PACK_BASE`, collapsing thousands of per-module `rw-p` VMAs into one VMA.
+fn prune_region_packs(dir: &std::path::Path, keep_stem: &str, max_packs: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let now = std::time::SystemTime::now();
+    let mut packs: Vec<(std::time::SystemTime, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        if name.contains(".tmp.") {
+            if let Ok(meta) = entry.metadata()
+                && let Ok(mtime) = meta.modified()
+                && now.duration_since(mtime).is_ok_and(|d| d.as_secs() > 3600)
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        if let Some(stem) = name.strip_suffix(".pack") {
+            let mtime = entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            packs.push((mtime, stem.to_string()));
+        }
+    }
+    if packs.len() <= max_packs { return; }
+    packs.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut kept = 0usize;
+    for (_, stem) in packs {
+        if stem == keep_stem || kept + 1 < max_packs {
+            kept += 1;
+            continue;
+        }
+        let _ = std::fs::remove_file(dir.join(format!("{stem}.pack")));
+        let _ = std::fs::remove_file(dir.join(format!("{stem}.idx")));
+    }
+}
+
+fn prepare_startup_pack(roots: &[String]) -> bool {
+    use std::io::Write;
+    use std::os::unix::fs::FileExt;
+    if std::env::var_os("LEAP_NO_REGION_PACK").is_some() { return false; }
+    // Only pack when building enough modules that lane forking amortizes the pack (skip native.sh, lakefile, 1-2 file builds).
+    if running_program() || BUILD_MODULES.with(|b| b.borrow().len() < 16) { return false; }
+    let toolchain = toolchain_set();
+    let complete = toolchain.as_ref().is_some_and(|t| t.contains_key("LeapMeta"));
+    let mut raw: Vec<([u8; 32], std::path::PathBuf, usize, usize)> = Vec::new();
+    let mut seen_hashes = rustc_hash::FxHashSet::default();
+    let mut mod_count = 0usize;
+    DEPENDENCY_IMAGES.with(|deps| {
+        let deps = deps.borrow();
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut stack: Vec<String> = roots.to_vec();
+        while let Some(name) = stack.pop() {
+            if !seen.insert(name.clone()) { continue; }
+            let d = deps.get(&name).or_else(|| toolchain.as_ref().and_then(|t| t.get(&name)));
+            let Some(d) = d else { continue };
+            mod_count += 1;
+            for imp in &d.header.direct {
+                if !seen.contains(&imp.module) { stack.push(imp.module.clone()); }
+            }
+            for sec in [crate::artifact::Section::Entries, crate::artifact::Section::ColdEntries, crate::artifact::Section::Ir] {
+                if sec == crate::artifact::Section::ColdEntries && !d.directory.has_section(sec) { continue; }
+                if sec == crate::artifact::Section::Ir {
+                    let want_ir = complete || toolchain.as_ref().is_some_and(|t| t.contains_key(&name)) || !toolchain_module(&name);
+                    if !want_ir || !d.directory.has_section(sec) { continue; }
+                }
+                if let Ok((off, len, hash)) = d.directory.place(sec)
+                    && len >= 96
+                    && seen_hashes.insert(hash)
+                {
+                    raw.push((hash, d.path.clone(), off, len));
+                }
+            }
+        }
+    });
+    if mod_count < 32 || raw.is_empty() { return false; }
+    raw.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut h = blake3::Hasher::new();
+    h.update(REGION_PACK_MAGIC);
+    h.update(lean_rt::region::lean_version().as_bytes());
+    h.update(&STARTUP_PACK_BASE.to_le_bytes());
+    for (hash, _, _, len) in &raw {
+        h.update(hash);
+        h.update(&(*len as u64).to_le_bytes());
+    }
+    let key = *h.finalize().as_bytes();
+    if STARTUP_PACK.with(|cell| cell.borrow().as_ref().is_some_and(|p| p.key == key)) {
+        return true;
+    }
+    if STARTUP_PACK.with(|cell| cell.borrow().is_some()) {
+        return false;
+    }
+    let dir = cache_dir().join("region-packs");
+    let _ = std::fs::create_dir_all(&dir);
+    let stem = lean_rt::native::hex(&key[..16]);
+    let pack_path = dir.join(format!("{stem}.pack"));
+    let idx_path = dir.join(format!("{stem}.idx"));
+    let try_load = || -> Option<StartupPack> {
+        let idx_bytes = std::fs::read(&idx_path).ok()?;
+        let (stored_key, pack_len, entries): ([u8; 32], usize, Vec<([u8; 32], PackedSection)>) = bincode::deserialize(&idx_bytes).ok()?;
+        if stored_key != key || pack_len == 0 { return None; }
+        let file = std::fs::File::open(&pack_path).ok()?;
+        if file.metadata().ok()?.len() as usize != pack_len { return None; }
+        let base = lean_rt::region::map_pack_readonly(&file, STARTUP_PACK_BASE, pack_len).ok()?;
+        let _ = file.set_modified(std::time::SystemTime::now());
+        Some(StartupPack { key, base, entries: entries.into_iter().collect() })
+    };
+    if let Some(pack) = try_load() {
+        STARTUP_PACK.with(|cell| *cell.borrow_mut() = Some(pack));
+        return true;
+    }
+    // Build the packed file: assign page-aligned offsets, relocate each immutable section in parallel, stream to disk.
+    let mut planned: Vec<([u8; 32], std::path::PathBuf, usize, usize, usize)> = Vec::with_capacity(raw.len());
+    let mut cursor = 0usize;
+    for (hash, path, off, len) in raw {
+        planned.push((hash, path, off, len, cursor));
+        cursor += len.next_multiple_of(4096);
+    }
+    let pack_tmp = dir.join(format!("{stem}.pack.tmp.{}", std::process::id()));
+    let idx_tmp = dir.join(format!("{stem}.idx.tmp.{}", std::process::id()));
+    let Ok(out_file) = std::fs::File::create(&pack_tmp) else { return false; };
+    let mut writer = std::io::BufWriter::with_capacity(4 << 20, out_file);
+    let mut entries: Vec<([u8; 32], PackedSection)> = Vec::with_capacity(planned.len());
+    let mut written = 0usize;
+    let zeros = [0u8; 4096];
+    const CHUNK: usize = 256;
+    for chunk in planned.chunks(CHUNK) {
+        let prepared = crate::build::par::map(chunk, |(hash, path, off, len, pack_off)| {
+            let file = std::fs::File::open(path).ok()?;
+            let mut buf = vec![0u8; *len];
+            file.read_exact_at(&mut buf, *off as u64).ok()?;
+            let (root_rel, parts_rel) = lean_rt::region::prepare_packed_section(&mut buf, STARTUP_PACK_BASE + *pack_off).ok()??;
+            Some((*hash, *pack_off, buf, root_rel, parts_rel))
+        });
+        for item in prepared {
+            let Some((hash, pack_off, buf, root_rel, parts_rel)) = item else { continue };
+            if pack_off > written {
+                let mut gap = pack_off - written;
+                while gap > 0 {
+                    let step = gap.min(zeros.len());
+                    if writer.write_all(&zeros[..step]).is_err() { let _ = std::fs::remove_file(&pack_tmp); return false; }
+                    gap -= step;
+                }
+                written = pack_off;
+            }
+            if writer.write_all(&buf).is_err() { let _ = std::fs::remove_file(&pack_tmp); return false; }
+            written += buf.len();
+            let aligned = buf.len().next_multiple_of(4096);
+            if aligned > buf.len() {
+                if writer.write_all(&zeros[..aligned - buf.len()]).is_err() { let _ = std::fs::remove_file(&pack_tmp); return false; }
+                written += aligned - buf.len();
+            }
+            entries.push((hash, PackedSection { offset: pack_off, size: buf.len(), root_rel, parts_rel }));
+        }
+    }
+    if written == 0 || writer.flush().is_err() {
+        let _ = std::fs::remove_file(&pack_tmp);
+        return false;
+    }
+    drop(writer);
+    if std::fs::rename(&pack_tmp, &pack_path).is_err() {
+        let _ = std::fs::remove_file(&pack_tmp);
+        return false;
+    }
+    if let Ok(idx_bytes) = bincode::serialize(&(key, written, &entries))
+        && std::fs::write(&idx_tmp, idx_bytes).is_ok()
+    {
+        let _ = std::fs::rename(&idx_tmp, &idx_path);
+    } else {
+        let _ = std::fs::remove_file(&idx_tmp);
+    }
+    prune_region_packs(&dir, &stem, 2);
+    if let Some(pack) = try_load() {
+        STARTUP_PACK.with(|cell| *cell.borrow_mut() = Some(pack));
+        return true;
+    }
+    false
+}
+
 /// The images of the requested modules, `LeapMeta` and their imports, found on the Lean path.
 fn load_images(path: &str, mut names: Vec<String>) -> Images {
     names.push("LeapMeta".to_string());
-    prefault_artifact_headers(&names);
+    if !prepare_startup_pack(&names) {
+        prefault_artifact_headers(&names);
+    }
     let roots: Vec<_> = names.iter().map(|n| Obj::<lean_rt::views::Name>::of_str(n).persist()).collect();
     let images = image_index::imported(path.split(':').map(Into::into).collect(), &roots, &mut artifact_image);
     save_region_headers();
@@ -2539,6 +2794,11 @@ pub fn partial_fixpoint_eqn_info<C: Core>(
 
 /// The planned target and scoped layer through which a zygote folds each hot scoped extension's imported state for its
 /// lanes ([`env::lifetimes::scoped_prefixes`]).
+pub fn plan_build_warm_layers(e: &Elab<crate::meta::Meta>, targets: &[u32]) {
+    let Some(mut meta) = Meta::<crate::meta::Meta>::enter_alone() else { return };
+    env::lifetimes::plan_build_warm_layers(&mut meta.rt, e, targets);
+}
+
 pub fn scoped_prefixes(e: &Elab<crate::meta::Meta>, targets: &[u32]) -> Vec<(&'static str, u32, usize)> {
     let Some(mut meta) = Meta::<crate::meta::Meta>::enter_alone() else { return Vec::new() };
     env::lifetimes::scoped_prefixes(&mut meta.rt, e, targets).unwrap_or_else(|Trap(t)| {
@@ -2649,11 +2909,14 @@ pub fn begin_learning() {
 /// Leave what this forked process learned, building `module`, in `dir` for its zygote ([`absorb_learned`]).
 pub fn save_learned(dir: &std::path::Path, module: &str) {
     let Some(meta) = Meta::<crate::meta::Meta>::enter_alone() else { return };
+    let raw_learned = meta.rt.learned();
+    let slots = meta.rt.learned_slots();
+    if raw_learned.is_empty() && slots.is_empty() { return; }
     // Only a declaration in an image or build region present at the fork is the zygote's object at the same address.
     let (images, regions) = INHERITED.get();
     let ranges = inherited_ranges(&meta.rt.host.im.modules()[..images], &meta.rt.host.exts.mapped_build_regions()[..regions]);
-    let learned: Vec<_> = meta.rt.learned().into_iter().map(|(n, a, c)| (n, inherited_address(&ranges, a), c)).collect();
-    let bytes = bincode::serialize(&(learned, meta.rt.learned_slots())).expect("encode what a process learned");
+    let learned: Vec<_> = raw_learned.into_iter().map(|(n, a, c)| (n, inherited_address(&ranges, a), c)).collect();
+    let bytes = bincode::serialize(&(learned, slots)).expect("encode what a process learned");
     std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
     let path = dir.join(format!("{module}.bin"));
     let tmp = dir.join(format!("{module}.tmp"));
@@ -3782,10 +4045,18 @@ fn artifact_image(module: &str) -> Option<lean_rt::images::Provided> {
         (None, None) if complete => panic!("{module}: no artifact in the toolchain or the dependency set"),
         (None, None) => return None,
     };
-    let file = std::fs::File::open(&d.path).unwrap_or_else(|e| panic!("{module}: {}: {e}", d.path.display()));
-    let (region, entries_hash) = map_region(module, crate::artifact::Section::Entries, &d.path, &file, &d.directory).unwrap_or_else(|e| panic!("{e}"));
-    let cached_entries = cached_region_header(&entries_hash);
-    let mut parts_rel = cached_entries.map_or([0; 4], |c| c.parts_rel);
+    let mut file_slot: Option<std::fs::File> = None;
+    fn open_file<'a>(slot: &'a mut Option<std::fs::File>, module: &str, path: &std::path::Path) -> &'a std::fs::File {
+        slot.get_or_insert_with(|| std::fs::File::open(path).unwrap_or_else(|e| panic!("{module}: {}: {e}", path.display())))
+    }
+    let (_, _, entries_hash) = d.directory.place(crate::artifact::Section::Entries).unwrap_or_else(|e| panic!("{module}: {e}"));
+    let (region, mut parts_rel, entries_packed) = if let Some((reg, prels)) = lookup_startup_pack(&entries_hash) {
+        (reg, prels, true)
+    } else {
+        let (reg, _) = map_region(module, crate::artifact::Section::Entries, &d.path, open_file(&mut file_slot, module, &d.path), &d.directory).unwrap_or_else(|e| panic!("{e}"));
+        let cached_entries = cached_region_header(&entries_hash);
+        (reg, cached_entries.map_or([0; 4], |c| c.parts_rel), false)
+    };
     let imports = Obj::array(d.header.direct.iter().map(|i| env::import_obj(Obj::<lean_rt::views::Name>::of_str(&i.module).erase(), i.all, i.public, i.meta)).collect::<Vec<_>>().into_iter()).persist();
     let empty = Obj::array(std::iter::empty()).persist();
     let wrap_entries = |reg: lean_rt::region::Region, entries: Ref<'static>| {
@@ -3812,15 +4083,20 @@ fn artifact_image(module: &str) -> Option<lean_rt::images::Provided> {
     };
     let olean = [part(region, &mut parts_rel, 0), part(region, &mut parts_rel, 1), part(region, &mut parts_rel, 2)];
     let cold_olean = d.directory.has_section(crate::artifact::Section::ColdEntries).then(|| {
-        let (cold_region, cold_hash) = map_region(module, crate::artifact::Section::ColdEntries, &d.path, &file, &d.directory)
-            .unwrap_or_else(|e| panic!("{e}"));
-        let mut cold_parts = cached_region_header(&cold_hash).map_or([0; 4], |c| c.parts_rel);
+        let (_, _, cold_hash) = d.directory.place(crate::artifact::Section::ColdEntries).unwrap_or_else(|e| panic!("{module}: {e}"));
+        let (cold_region, mut cold_parts, cold_packed) = if let Some((reg, prels)) = lookup_startup_pack(&cold_hash) {
+            (reg, prels, true)
+        } else {
+            let (reg, _) = map_region(module, crate::artifact::Section::ColdEntries, &d.path, open_file(&mut file_slot, module, &d.path), &d.directory)
+                .unwrap_or_else(|e| panic!("{e}"));
+            (reg, cached_region_header(&cold_hash).map_or([0; 4], |c| c.parts_rel), false)
+        };
         let out = [
             part(cold_region, &mut cold_parts, 0),
             part(cold_region, &mut cold_parts, 1),
             part(cold_region, &mut cold_parts, 2),
         ];
-        if cold_region.begin == cold_region.base
+        if !cold_packed && cold_region.begin == cold_region.base
             && let Some(root_rel) = cold_region.encode_ref(cold_region.root())
         {
             record_region_header(cold_hash, CachedSectionMeta { base: cold_region.base, root_rel, parts_rel: cold_parts });
@@ -3829,9 +4105,15 @@ fn artifact_image(module: &str) -> Option<lean_rt::images::Provided> {
     });
     let ir = (complete || artifact_ir(module)).then(|| {
         if d.directory.has_section(crate::artifact::Section::Ir) {
-            let (ir_region, ir_hash) = map_region(module, crate::artifact::Section::Ir, &d.path, &file, &d.directory)
-                .unwrap_or_else(|e| panic!("{e}"));
-            if ir_region.begin == ir_region.base
+            let (_, _, ir_hash) = d.directory.place(crate::artifact::Section::Ir).unwrap_or_else(|e| panic!("{module}: {e}"));
+            let (ir_region, ir_packed) = if let Some((reg, _)) = lookup_startup_pack(&ir_hash) {
+                (reg, true)
+            } else {
+                let (reg, _) = map_region(module, crate::artifact::Section::Ir, &d.path, open_file(&mut file_slot, module, &d.path), &d.directory)
+                    .unwrap_or_else(|e| panic!("{e}"));
+                (reg, false)
+            };
+            if !ir_packed && ir_region.begin == ir_region.base
                 && cached_region_header(&ir_hash).is_none()
                 && let Some(root_rel) = ir_region.encode_ref(ir_region.root())
             {
@@ -3842,7 +4124,7 @@ fn artifact_image(module: &str) -> Option<lean_rt::images::Provided> {
             part(region, &mut parts_rel, 3)
         }
     });
-    if region.begin == region.base
+    if !entries_packed && region.begin == region.base
         && let Some(root_rel) = region.encode_ref(region.root())
     {
         record_region_header(entries_hash, CachedSectionMeta { base: region.base, root_rel, parts_rel });
@@ -4805,16 +5087,44 @@ impl<C: Core> Elab<C> {
     /// meet its error where stock does.
     pub(crate) fn lean_meta_warm_scoped_prefix(&mut self, ext_name: &str, layer: usize) {
         let Some(mut meta) = Meta::enter(self) else { return };
-        let r = env::lifetimes::warm_scoped_prefix(&mut meta.rt, ext_name, layer);
+        let r = env::lifetimes::warm_scoped_prefix(&mut meta.rt, ext_name, layer, true);
         drop(meta);
         if let Err(Trap(t)) = r { eprintln!("the lanes' {ext_name} prefix: {t}"); }
     }
 
     /// Pre-decode `Lean.Parser.parserExtension` `OLeanEntry.parser` entries of a restored build module once in the
-    /// zygote ([`env::lifetimes::warm_module_parser_decodes`]).
-    pub(crate) fn lean_meta_warm_module_parser_decodes(&mut self, module: &str, has_parser_entries: bool) {
+    /// zygote ([`env::lifetimes::warm_module_parser_decodes`]). Returns true when any entry was warmed.
+    pub(crate) fn lean_meta_warm_module_parser_decodes(&mut self, module: &str, has_parser_entries: bool) -> bool {
+        let Some(mut meta) = Meta::enter(self) else { return false };
+        env::lifetimes::warm_module_parser_decodes(&mut meta.rt, module, has_parser_entries).unwrap_or(false)
+    }
+
+    /// Pre-decode `Lean.Parser.parserExtension` `OLeanEntry.parser` entries of dependency images visible in the
+    /// current view once in the zygote ([`env::lifetimes::warm_image_parser_decodes`]).
+    pub(crate) fn lean_meta_warm_image_parser_decodes(&mut self) {
         let Some(mut meta) = Meta::enter(self) else { return };
-        let _ = env::lifetimes::warm_module_parser_decodes(&mut meta.rt, module, has_parser_entries);
+        let _ = env::lifetimes::warm_image_parser_decodes(&mut meta.rt);
+    }
+
+    /// Fold hot `source_map` extensions (`Lean.classExtension`, `Lean.Meta.Match.Extension.extension`) over the
+    /// current dependency-image layer once in the zygote so lanes share them without CoW.
+    pub(crate) fn lean_meta_warm_source_map_base(&mut self) {
+        let Some(mut meta) = Meta::enter(self) else { return };
+        let _ = env::lifetimes::warm_source_map_base(&mut meta.rt);
+    }
+
+    /// Check whether claiming `module` in the zygote unlocks a shared build-module scoped layer to warm.
+    pub(crate) fn lean_meta_claim_warm_build_layer(&mut self, module: &str) -> Option<usize> {
+        let Some(mut meta) = Meta::enter(self) else { return None };
+        env::lifetimes::claim_warm_build_layer(&mut meta.rt, module)
+    }
+
+    /// Fold all hot build-module scoped extensions through shared layer `layer` in the zygote.
+    pub(crate) fn lean_meta_warm_build_scoped_layer(&mut self, layer: usize) {
+        let Some(mut meta) = Meta::enter(self) else { return };
+        for &ext_name in env::lifetimes::WARMED_BUILD_EXTENSIONS {
+            let _ = env::lifetimes::warm_scoped_prefix(&mut meta.rt, ext_name, layer, false);
+        }
     }
 
     /// Lean's parser extension takes up the parser entries a command registered (each global, scoped or local), as
