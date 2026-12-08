@@ -639,7 +639,9 @@ impl Input {
         let result = self.read_inner(input, size, true);
         (result, self.count)
     }
-    fn release_ingest_tables(&mut self) {
+    /// Release ingest-only maps and scratch tables that are never leased to checking workers.
+    /// Safe to call while a streaming batch holds `TermsLease` and `SnapshotLease`.
+    fn release_ingest_maps(&mut self) {
         self.names = IndexMap::default();
         self.levels = IndexMap::default();
         self.exprs = IndexMap::default();
@@ -648,17 +650,133 @@ impl Input {
         self.level_masks = NodeMemo::default();
         self.param_mask_table = Vec::new();
         self.param_mask_ids = FxHashMap::default();
-        self.t.clear_hints();
+        self.expr_param_ok = NodeMemo::default();
+        self.param_todo = Vec::new();
+        self.param_marked = Vec::new();
+        self.dep_todo = Vec::new();
+        self.stream_memo = StreamMemo::default();
         self.env.drop_intern_for_checking();
     }
+    /// Release ingest-only term interning hints and empty tail capacity after all streaming
+    /// workers have joined and retired their `TermsLease`s.
+    fn release_ingest_hints(&mut self) {
+        self.t.clear_hints();
+        self.t.freeze();
+        self.t.shrink_tails();
+    }
     fn read_inner(&mut self, input: impl Read + Send, size: Option<u64>, drop_ingest: bool) -> Result<()> {
+        self.read_inner_with(input, size, drop_ingest, STREAM_BATCH, STREAM_STORE_BYTES)
+    }
+    fn read_inner_with(
+        &mut self,
+        input: impl Read + Send,
+        size: Option<u64>,
+        drop_ingest: bool,
+        stream_batch: usize,
+        stream_store_bytes: usize,
+    ) -> Result<()> {
         self.ensure_reads()?;
+        let mut in_flight: Option<InFlightBatch> = None;
+        let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.read_loop(input, size, drop_ingest, stream_batch, stream_store_bytes, &mut in_flight)
+        }));
+        match body {
+            Ok(result) => {
+                debug_assert!(in_flight.is_none(), "read_loop left a batch in flight");
+                if let Some(active) = in_flight {
+                    self.abort_in_flight(active);
+                }
+                result
+            }
+            Err(payload) => {
+                if let Some(active) = in_flight {
+                    self.abort_in_flight(active);
+                }
+                self.transaction_failed = true;
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
+    /// Settle a finished (or tail-capped) streaming batch and dispatch all queued jobs in
+    /// `self.jobs`. Called exclusively from the top of `read_loop`'s line callback, strictly
+    /// between whole records and never inside an open mutual clique or record rewind.
+    fn poll_stream(
+        &mut self,
+        in_flight: &mut Option<InFlightBatch>,
+        stream_batch: usize,
+        stream_store_bytes: usize,
+        stream_batches: &mut usize,
+        max_stream_batches: usize,
+    ) -> Result<()> {
+        if self.clique.is_some() {
+            return Ok(());
+        }
+        let mut just_settled = false;
+        if let Some(active) = in_flight.as_ref() {
+            let done = active.is_done();
+            let tail_limit = self.stream_tail_limit();
+            let tail_nodes = self.t.nodes.len() - self.t.nodes.base_len();
+            if !done && tail_nodes < tail_limit {
+                return Ok(());
+            }
+            if done {
+                self.settle_in_flight(in_flight, None)?;
+            } else {
+                // Tail hit the memory cap while workers are still busy: join as a helper worker
+                // rather than blocking idle until the batch drains.
+                self.finish_in_flight_with_helper(in_flight)?;
+            }
+            just_settled = true;
+            // Freeze accumulated tail into base and release oversized early-stream tail capacity
+            // back to the OS before `base` grows toward EOF peak RSS.
+            self.t.freeze();
+            if self.t.nodes.allocation_counts().1 > MAX_TAIL_NODES {
+                self.t.shrink_tails();
+            }
+        }
+        if *stream_batches < max_stream_batches && self.jobs.len() >= stream_batch {
+            let jobs = std::mem::take(&mut self.jobs);
+            let workers = self.threads.get().saturating_sub(1).max(1);
+            let active = self.dispatch_batch(jobs, stream_store_bytes, workers, true, self.recording_deps)?;
+            *stream_batches += 1;
+            *in_flight = Some(active);
+        } else if just_settled
+            || (self.t.nodes.base_len() > 0
+                && self.t.nodes.len() - self.t.nodes.base_len() >= MAX_TAIL_NODES)
+        {
+            self.t.freeze();
+            if self.t.nodes.allocation_counts().1 > MAX_TAIL_NODES {
+                self.t.shrink_tails();
+            }
+        }
+        Ok(())
+    }
+    #[inline]
+    fn stream_tail_limit(&self) -> usize {
+        if self.t.nodes.base_len() < EARLY_BASE_LIMIT {
+            EARLY_MAX_TAIL_NODES
+        } else {
+            MAX_TAIL_NODES
+        }
+    }
+    fn read_loop(
+        &mut self,
+        input: impl Read + Send,
+        size: Option<u64>,
+        drop_ingest: bool,
+        stream_batch: usize,
+        stream_store_bytes: usize,
+        in_flight: &mut Option<InFlightBatch>,
+    ) -> Result<()> {
         if let Some(size) = size {
             // Real exports spend ~54–56 bytes per expression record (Init 54.1, Mathlib 55.3).
             let nodes = usize::try_from(size / 54).unwrap_or(usize::MAX);
             self.t.reserve(nodes);
             self.env.reserve_for_export(nodes, !drop_ingest);
         }
+        let streaming = self.threads.get() > 1
+            && self.transaction.is_none()
+            && self.env.decls().is_local_only();
         let mut lines = 0u64;
         let mut doc = crate::json::Document::default();
         let mut name_buf = String::with_capacity(128);
@@ -689,6 +807,10 @@ impl Input {
             let nodes = usize::try_from(size / 54).unwrap_or(0);
             self.stream_memo.deps_ok.reserve(nodes / 64 + 1);
         }
+        let mut stream_batches = 0usize;
+        let max_stream_batches = if stream_batch < 1024 { usize::MAX } else { MAX_STREAM_BATCHES };
+        let mut last_jobs = self.jobs.len();
+        let mut batch_err: Option<crate::error::Error> = None;
         let read_result = crate::ingest::blocks(input, |bytes| {
             let mut rest = bytes;
             if lines == 0 {
@@ -702,6 +824,27 @@ impl Input {
                 rest = &rest[len + 1..];
             }
             loop {
+                if streaming
+                    && (self.jobs.len() != last_jobs
+                        || in_flight.as_ref().is_some_and(|a| {
+                            a.is_done() || self.t.nodes.len() - self.t.nodes.base_len() >= self.stream_tail_limit()
+                        })
+                        || (in_flight.is_none()
+                            && self.t.nodes.base_len() > 0
+                            && self.t.nodes.len() - self.t.nodes.base_len() >= MAX_TAIL_NODES))
+                {
+                    if let Err(err) = self.poll_stream(
+                        in_flight,
+                        stream_batch,
+                        stream_store_bytes,
+                        &mut stream_batches,
+                        max_stream_batches,
+                    ) {
+                        batch_err = Some(err);
+                        return Err("streaming batch failed".into());
+                    }
+                    last_jobs = self.jobs.len();
+                }
                 if self.fast_lines_block(&mut rest, &mut lines, use_hints, track_all_displays, &mut name_buf) {
                     return Ok(());
                 }
@@ -729,14 +872,22 @@ impl Input {
             }
         });
         self.recording_deps = false;
+        if let Some(err) = batch_err {
+            self.stream_memo = StreamMemo::default();
+            return Err(err);
+        }
         if let Err(late_err) = read_result {
             self.stream_memo = StreamMemo::default();
-            if !self.jobs.is_empty() {
-                if drop_ingest {
-                    self.release_ingest_tables();
-                }
-                self.check_queued_with_order(STORE_BYTES, monotonic_deps)?;
+            if drop_ingest {
+                self.release_ingest_maps();
             }
+            if in_flight.is_some() {
+                self.finish_in_flight_with_helper(in_flight)?;
+            }
+            if drop_ingest {
+                self.release_ingest_hints();
+            }
+            self.check_queued_with_order(STORE_BYTES, monotonic_deps)?;
             return Err(late_err);
         }
         if lines == 0 {
@@ -768,7 +919,7 @@ impl Input {
                 self.t.hints.previous.allocation_counts()
             );
         }
-        // Release ingest-only scratch tables before spawning checking workers.
+        // Release ingest-only scratch tables before finishing/spawning checking workers.
         self.expr_param_ok = NodeMemo::default();
         self.param_todo = Vec::new();
         self.param_marked = Vec::new();
@@ -776,9 +927,16 @@ impl Input {
         self.stream_memo.param_ok = Vec::new();
         self.stream_memo.deps_ok = Vec::new();
         if drop_ingest {
-            self.release_ingest_tables();
+            self.release_ingest_maps();
         }
-        self.flush_with_order(monotonic_deps)
+        if in_flight.is_some() {
+            self.finish_in_flight_with_helper(in_flight)?;
+        }
+        if drop_ingest {
+            self.release_ingest_hints();
+        }
+        self.check_queued_with_order(STORE_BYTES, monotonic_deps)
+            .and_then(|()| self.clique_complete())
     }
     /// Read a line with the general reader and commit it; the first line is
     /// the metadata.
@@ -2101,8 +2259,8 @@ impl Input {
     }
     /// `check_dependencies` on its worklist `todo`.
     fn check_dependencies_loop(&mut self, todo: &mut Vec<Expr>) -> Result<()> {
+        let transactional = self.transaction.is_some();
         while let Some(e) = todo.pop() {
-            let transactional = self.transaction.is_some();
             match self.t.nodes[e as usize] {
                 Node::Pi(a, b) | Node::Lam(a, b) | Node::App(a, b) => {
                     if !self.dependencies.replace(a as usize, true) {
@@ -2152,9 +2310,9 @@ impl Input {
     }
     /// Forget memoized dependency walks after the set of visible names changes.
     fn clear_dependencies(&mut self) {
-        self.dependencies.clear();
         self.recording_deps = false;
         self.stream_memo.deps_ok.clear();
+        self.dependencies.clear();
         self.string_package = false;
     }
     fn literal_dependencies(&self, names: &[&str]) -> Result<()> {
@@ -2210,18 +2368,79 @@ impl Input {
         }
         Ok(())
     }
-    /// Join a batch's workers and decide it: `Ok` only when every worker returned normally without a
-    /// failure and together covered every job exactly once. A panic or a dead worker is reported over
-    /// any ordinary failure.
-    fn settle_batch(&mut self, dispatched: Vec<Dispatched>, batch: Batch) -> Result<()> {
-        let job_count = batch.jobs.len();
+    /// Join any running workers and retire all leases of an in-flight batch on unwind or abort.
+    fn abort_in_flight(&mut self, in_flight: InFlightBatch) {
+        let InFlightBatch { dispatched, helper_fork, batch, .. } = in_flight;
+        if let Some((terms, lease)) = helper_fork {
+            drop(terms);
+            if self.t.leased() {
+                self.t.retire(lease);
+            }
+        }
+        for Dispatched { handle, lease } in dispatched {
+            let _ = handle.wait();
+            if self.t.leased() {
+                self.t.retire(lease);
+            }
+        }
+        self.release_batch(batch);
+    }
+    /// Help finish an in-flight streaming batch at EOF on the commit thread (stealing from active
+    /// worker queues so all `T` cores stay busy) and then settle the batch.
+    fn finish_in_flight_with_helper(&mut self, in_flight: &mut Option<InFlightBatch>) -> Result<()> {
+        let helper_outcome = if let Some(active) = in_flight.as_mut() {
+            if !active.is_done() {
+                if let (Some(queues), Some((helper_terms, helper_lease))) =
+                    (active.queues.clone(), active.helper_fork.take())
+                {
+                    let helper_store = self.pooled_store();
+                    let worker_id = queues.len() - 1;
+                    let (outcome, _) = worker_entry(
+                        helper_terms,
+                        &active.batch.env,
+                        helper_store,
+                        &active.batch.jobs,
+                        &active.batch.order,
+                        Shared { queues: &queues, worker_id },
+                        active.batch.store_budget,
+                    );
+                    self.t.retire(helper_lease);
+                    Some(outcome)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.settle_in_flight(in_flight, helper_outcome)
+    }
+    /// Join an in-flight batch's workers (plus an optional EOF helper outcome) and decide the batch:
+    /// `Ok` only when every worker returned normally without a failure and together covered every
+    /// job in the batch exactly once. A panic or a dead worker is reported over any ordinary failure.
+    fn settle_in_flight(
+        &mut self,
+        in_flight: &mut Option<InFlightBatch>,
+        helper: Option<Outcome>,
+    ) -> Result<()> {
+        let Some(active) = in_flight.as_mut() else {
+            return Ok(());
+        };
+        if let Some((terms, lease)) = active.helper_fork.take() {
+            drop(terms);
+            self.t.retire(lease);
+        }
+        let job_count = active.batch.jobs.len();
         // The original indices some worker returned as checked.
         let mut seen = vec![false; job_count];
         let mut covered_count = 0usize;
         let mut coverage_ok = true;
         let mut earliest: Option<(usize, crate::error::Error)> = None;
         let mut panic: Option<(usize, crate::error::Error)> = None;
-        for Dispatched { handle, lease } in dispatched {
+        while !active.dispatched.is_empty() {
+            let Dispatched { handle, lease } = active.dispatched.remove(0);
             let received = handle.wait().ok();
             // The worker's value or disconnect came: its fork is gone.
             self.t.retire(lease);
@@ -2233,7 +2452,21 @@ impl Input {
             if let Some(failure) = failure {
                 keep_earliest(if lost { &mut panic } else { &mut earliest }, failure);
             }
-            match covered_indices(&batch.order, &covered, &mut seen) {
+            match covered_indices(&active.batch.order, &covered, &mut seen) {
+                Some(n) => covered_count += n,
+                None => coverage_ok = false,
+            }
+        }
+        if let Some(helper_outcome) = helper {
+            let (failure, maybe_store, large_release, lost, covered) = settle_worker_outcome(Some(helper_outcome));
+            self.large_checking_release |= large_release;
+            if let Some(store) = maybe_store {
+                self.stores.push(store);
+            }
+            if let Some(failure) = failure {
+                keep_earliest(if lost { &mut panic } else { &mut earliest }, failure);
+            }
+            match covered_indices(&active.batch.order, &covered, &mut seen) {
                 Some(n) => covered_count += n,
                 None => coverage_ok = false,
             }
@@ -2247,16 +2480,17 @@ impl Input {
                     Err("batch coverage mismatch: not every queued declaration was verified exactly once".into())
                 }
             }
-            (None, Some((err_idx, err))) => Err(if batch.reordered && err_idx > 0 {
+            (None, Some((err_idx, err))) => Err(if active.batch.reordered && err_idx > 0 {
                 // Cold path: re-check any unverified job preceding `err_idx` in original submission order so the
                 // reported error is independent of the reordered schedule and thread count.
-                self.recheck(&batch, &seen, err_idx).unwrap_or(err)
+                self.recheck(&active.batch, &seen, err_idx).unwrap_or(err)
             } else {
                 err
             }),
         };
         // The one exit: the batch, with its checking environment, is gone on every verdict.
-        self.release_batch(batch);
+        let active = in_flight.take().expect("in-flight batch");
+        self.release_batch(active.batch);
         verdict.map_err(|mut err| {
             err.import(&mut self.t);
             err
@@ -2265,6 +2499,8 @@ impl Input {
     /// The cold re-check of the jobs of `batch` before `before` that no worker covered, under [`catch_worker`]: the first
     /// failure it finds, a panic included.
     fn recheck(&mut self, batch: &Batch, seen: &[bool], before: usize) -> Option<crate::error::Error> {
+        // The parser may have built terms since the batch was submitted; its workers are joined, so they freeze.
+        self.t.freeze();
         let (terms, lease) = self.t.fork_leased();
         let base = terms.checkpoint();
         let store = self.pooled_store();
@@ -2379,11 +2615,8 @@ impl Input {
     /// block begun by NDJSON records to be complete. After failure, roll back
     /// the active checkpoint or discard the input.
     pub fn flush(&mut self) -> Result<()> {
-        self.flush_with_order(false)
-    }
-    fn flush_with_order(&mut self, use_ns_lex: bool) -> Result<()> {
         self.transaction_ready()?;
-        let result = self.check_queued_with_order(STORE_BYTES, use_ns_lex).and_then(|()| self.clique_complete());
+        let result = self.check_queued(STORE_BYTES).and_then(|()| self.clique_complete());
         self.transaction_result(result)
     }
     /// Every mutual definition block that was begun has all its members.
@@ -2396,37 +2629,65 @@ impl Input {
             }
         }
     }
-    /// Check all queued jobs synchronously using a stack-local batch: all workers are joined and
-    /// every term and environment lease is retired before returning.
-    #[cfg(test)]
+    /// Check all queued jobs synchronously using a stack-local `InFlightBatch`: all workers are
+    /// joined and every term/environment lease is retired before returning (and on unwind).
     fn check_queued(&mut self, store_budget: usize) -> Result<()> {
         self.check_queued_with_order(store_budget, false)
     }
-    fn check_queued_with_order(&mut self, store_budget: usize, use_ns_lex: bool) -> Result<()> {
+    fn check_queued_with_order(&mut self, store_budget: usize, use_ns_order: bool) -> Result<()> {
         if self.jobs.is_empty() {
             return Ok(());
         }
-        self.guarded(|input| {
-            let (dispatched, batch) = input.dispatch_batch(store_budget, use_ns_lex)?;
-            input.settle_batch(dispatched, batch)
-        })
+        let jobs = std::mem::take(&mut self.jobs);
+        self.stream_memo = StreamMemo::default();
+        let failed = std::mem::replace(&mut self.transaction_failed, true);
+        let mut in_flight: Option<InFlightBatch> = None;
+        let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let active = self.dispatch_batch(jobs, store_budget, self.threads.get(), false, use_ns_order)?;
+            in_flight = Some(active);
+            self.settle_in_flight(&mut in_flight, None)
+        }));
+        match body {
+            Ok(result) => {
+                debug_assert!(in_flight.is_none(), "check_queued left a batch in flight");
+                if let Some(active) = in_flight {
+                    self.abort_in_flight(active);
+                }
+                self.transaction_failed = failed;
+                result
+            }
+            Err(payload) => {
+                if let Some(active) = in_flight {
+                    self.abort_in_flight(active);
+                }
+                std::panic::resume_unwind(payload);
+            }
+        }
     }
-    /// Dispatch the queued jobs as a stack-local batch (`check_queued`).
-    fn dispatch_batch(&mut self, store_budget: usize, use_ns_lex: bool) -> Result<(Vec<Dispatched>, Batch)> {
+    /// Freeze the term arenas, snapshot the environment, and dispatch `jobs` to up to `max_workers`
+    /// pool threads. When `with_helper` is true, reserves an extra empty work-stealing queue slot
+    /// and a frozen-base term fork so the commit thread can join as a helper worker at EOF.
+    fn dispatch_batch(
+        &mut self,
+        jobs: Vec<Job>,
+        store_budget: usize,
+        max_workers: usize,
+        with_helper: bool,
+        use_ns_order: bool,
+    ) -> Result<InFlightBatch> {
         self.t.freeze();
         // Schedule declarations for worker Store cache locality: stable lexicographical
         // namespace order on the monotonic one-shot path (O(n log n) over job names, zero
         // expression-DAG walk), or LIFO topological dependency order otherwise.
-        let jobs = std::sync::Arc::new(std::mem::take(&mut self.jobs));
-        self.stream_memo = StreamMemo::default();
+        let jobs = std::sync::Arc::new(jobs);
         let reordered = jobs.len() >= REORDER_MIN_JOBS;
         let order = std::sync::Arc::new(if reordered {
-            if use_ns_lex && jobs.len() >= NS_LEX_MIN_JOBS {
+            if use_ns_order && jobs.len() >= NS_LEX_MIN_JOBS {
                 ns_lex_order(&jobs, &self.env)
             } else {
                 let mut order = reorder_jobs(&jobs, &self.t, self.env.names().len());
                 // Jobs of one context generation run together, as a store serves one generation. Generations grow in
-                // submission order, so the order stays topological.
+                // submission order, so the order stays grouped by generation.
                 order.sort_by_key(|&i| jobs[i].context.generation);
                 order
             }
@@ -2444,32 +2705,50 @@ impl Input {
             snapshot,
         };
         let env = &batch.env;
-        let workers = crate::verified_driver::workers(self.threads.get(), jobs.len());
+        let workers = crate::verified_driver::workers(max_workers, jobs.len());
         let total = order.len();
-        let dispatched = if workers == 1 {
+        let remaining = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(workers));
+        let (queues, dispatched) = if workers == 1 && !with_helper {
             // Nobody to share the schedule with: one pass over it.
-            self.dispatch(1, |_, terms, store| {
-                let (env, jobs, order) = (env.clone(), jobs.clone(), order.clone());
-                move || worker_entry(terms, &env, store, &jobs, &order, Cursor { next: 0, end: total }, store_budget)
-            })
+            let dispatched = self.dispatch(1, |_, terms, store| {
+                let (env, jobs, order, done) =
+                    (env.clone(), jobs.clone(), order.clone(), FinishFlag(remaining.clone()));
+                move || {
+                    let _done = done;
+                    worker_entry(terms, &env, store, &jobs, &order, Cursor { next: 0, end: total }, store_budget)
+                }
+            });
+            (None, dispatched)
         } else {
             // Partition the reordered schedule into contiguous ranges, one per
             // worker, so each worker walks a single coherent dependency cluster
             // without jumping across other workers' ranges. Idle workers steal
             // from the back of the largest remaining range for load balance.
-            let queues: std::sync::Arc<Vec<std::sync::Mutex<(usize, usize)>>> = std::sync::Arc::new(
-                (0..workers)
-                    .map(|w| {
-                        let s = w * total / workers;
-                        let e = (w + 1) * total / workers;
-                        std::sync::Mutex::new((s, e))
-                    })
-                    .collect(),
-            );
-            self.dispatch(workers, |worker_id, terms, store| {
-                let (env, jobs, order, queues) = (env.clone(), jobs.clone(), order.clone(), queues.clone());
-                move || worker_entry(terms, &env, store, &jobs, &order, Shared { queues: &queues, worker_id }, store_budget)
-            })
+            let queue_count = if with_helper { workers + 1 } else { workers };
+            let mut queue_vec = Vec::with_capacity(queue_count);
+            for w in 0..workers {
+                let s = w * total / workers;
+                let e = (w + 1) * total / workers;
+                queue_vec.push(std::sync::Mutex::new((s, e)));
+            }
+            if with_helper {
+                queue_vec.push(std::sync::Mutex::new((0, 0)));
+            }
+            let queues = std::sync::Arc::new(queue_vec);
+            let dispatched = self.dispatch(workers, |worker_id, terms, store| {
+                let (env, jobs, order, queues, done) = (
+                    env.clone(),
+                    jobs.clone(),
+                    order.clone(),
+                    queues.clone(),
+                    FinishFlag(remaining.clone()),
+                );
+                move || {
+                    let _done = done;
+                    worker_entry(terms, &env, store, &jobs, &order, Shared { queues: &queues, worker_id }, store_budget)
+                }
+            });
+            (Some(queues), dispatched)
         };
         let dispatched = match dispatched {
             Ok(dispatched) => dispatched,
@@ -2478,7 +2757,8 @@ impl Input {
                 return Err(e.into());
             }
         };
-        Ok((dispatched, batch))
+        let helper_fork = if with_helper { Some(self.t.fork_leased()) } else { None };
+        Ok(InFlightBatch { dispatched, queues, remaining, helper_fork, batch })
     }
     /// Start `workers` checking threads, the `i`-th running `work(i, fork, store)` on a fork of the terms and a pooled
     /// store. When a thread cannot start, the pool has disposed of its work and the threads already started are joined
@@ -2570,6 +2850,21 @@ pub(crate) const STACK_BYTES: usize = 1 << 30;
 /// Size of the entries at which a worker starts its value store afresh: large
 /// enough that little is recomputed, small enough to bound each worker's memory.
 const STORE_BYTES: usize = 216 << 20;
+/// Smaller per-worker store budget while streaming concurrently with ingest (before
+/// ingest tables are released at EOF), keeping mid-stream RSS within the EOF peak.
+const STREAM_STORE_BYTES: usize = 160 << 20;
+/// Minimum queued declarations before dispatching a streaming batch during `read_inner`.
+const STREAM_BATCH: usize = 160_000;
+/// Maximum number of streaming batches dispatched during ingest so heavy late-Mathlib
+/// declarations stay intact in one coherent `ns_lex_order` EOF batch.
+const MAX_STREAM_BATCHES: usize = 2;
+/// While `base` holds fewer than `EARLY_BASE_LIMIT` nodes, allow a larger temporary tail
+/// (released via `shrink_tails` once the early batch settles) so early streaming overlaps
+/// without tail-cap stalls and stays well below EOF peak RSS.
+const EARLY_BASE_LIMIT: usize = 35_000_000;
+const EARLY_MAX_TAIL_NODES: usize = 24_000_000;
+/// Hard cap on un-frozen expression tail nodes once `base` is large.
+const MAX_TAIL_NODES: usize = 4_000_000;
 /// Minimum batch size to reorder by dependencies.
 const REORDER_MIN_JOBS: usize = 256;
 /// Minimum one-shot batch size to use lexicographical namespace order instead of DAG walking.
@@ -2580,14 +2875,39 @@ const REORDER_FLAT_MAX_NODES: usize = 2_000_000;
 const LOCAL_CHUNK: usize = 64;
 const STEAL_MAX: usize = 512;
 
+/// Decrements a batch's active worker count when a worker closure returns or unwinds.
+struct FinishFlag(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for FinishFlag {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// A dispatched worker and the lease of its term fork, retired once its handle has delivered.
 struct Dispatched {
     handle: checkers::Handle<Outcome>,
     lease: crate::term::TermsLease,
 }
 
+/// Stack-local state of a batch currently being checked inside `check_queued` or `read_inner`.
+struct InFlightBatch {
+    dispatched: Vec<Dispatched>,
+    queues: Option<std::sync::Arc<Vec<std::sync::Mutex<(usize, usize)>>>>,
+    remaining: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    helper_fork: Option<(Terms, crate::term::TermsLease)>,
+    batch: Batch,
+}
+
+impl InFlightBatch {
+    #[inline]
+    fn is_done(&self) -> bool {
+        self.remaining.load(std::sync::atomic::Ordering::Relaxed) == 0
+    }
+}
+
 struct Batch {
-    /// The leases of `env`'s name arenas.
+    /// The leases of `env`'s name arenas (and optional map leases on non-local snapshots).
     snapshot: crate::env::SnapshotLease,
     jobs: std::sync::Arc<Vec<Job>>,
     env: std::sync::Arc<Environment>,
@@ -3549,7 +3869,7 @@ mod tests {
         input.flush().unwrap();
         input.t.freeze();
         let (env, env_lease) = input.env.snapshot_for_checking();
-        let nat = env.name_map()["Nat"];
+        let nat = env.spelling_name("Nat").unwrap();
         let (base, lease) = input.t.fork_leased();
         let (_, _, r) = check_job(base.fork(), &env, Store::default(), &early);
         assert_eq!(r.map_err(|e| e.to_string()), Err(env.unknown_constant(nat).to_string()));
@@ -4004,7 +4324,7 @@ mod tests {
         }
     }
 
-    /// Run `settle_batch` on `input`'s queued jobs using a single synthetic worker that yields
+    /// Run `settle_in_flight` on `input`'s queued jobs using a single synthetic worker that yields
     /// `outcome`, or panics when it is `None`, updating `transaction_failed` via `transaction_result`.
     fn settle_synthetic(input: &mut Input, outcome: Option<Outcome>) -> Result<()> {
         let jobs = std::sync::Arc::new(std::mem::take(&mut input.jobs));
@@ -4019,17 +4339,37 @@ mod tests {
             Some(outcome) => (outcome, true),
             None => panic!("a dead checking worker"),
         }).unwrap();
-        let r = input.settle_batch(vec![Dispatched { handle, lease }], batch);
+        let mut in_flight = Some(InFlightBatch {
+            dispatched: vec![Dispatched { handle, lease }],
+            queues: None,
+            remaining: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            helper_fork: None,
+            batch,
+        });
+        let r = input.settle_in_flight(&mut in_flight, None);
         input.transaction_result(r)
     }
 
     /// A batch whose workers all return normally without a failure but leave a job uncovered is
-    /// rejected with an error, retires all leases, and leaves the input failed.
+    /// rejected with an error (never accepted), retires all leases, and leaves the input failed.
     #[test]
     fn a_batch_missing_a_position_leaves_the_input_failed() {
         let mut input = input_with(1);
         queue_identities(&mut input, &["first", "second"]);
         let err = settle_synthetic(&mut input, Some((Ok(()), Store::default(), false, false, vec![(0, 1)])))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("coverage mismatch"), "{err}");
+        assert!(!input.t.leased() && !input.env.held());
+        assert!(input.flush().is_err());
+    }
+
+    /// A batch whose workers report overlapping coverage for a position is rejected with an error.
+    #[test]
+    fn a_batch_covering_a_position_twice_fails() {
+        let mut input = input_with(1);
+        queue_identities(&mut input, &["first", "second"]);
+        let err = settle_synthetic(&mut input, Some((Ok(()), Store::default(), false, false, vec![(0, 1), (0, 2)])))
             .unwrap_err()
             .to_string();
         assert!(err.contains("coverage mismatch"), "{err}");
@@ -4133,6 +4473,37 @@ mod tests {
         let error = input.flush().unwrap_err().to_string();
         assert!(error.contains("cov_wrong"), "{error}");
         assert_eq!([checks_of("cov_first"), checks_of("cov_a"), checks_of("cov_late"), checks_of("cov_wrong")], [1, 1, 1, 1]);
+    }
+
+    /// A reordered batch submitted while the stream goes on (`declare`'s submit at `BATCH` declarations) reports its
+    /// earliest failure through the cold re-check, though the parser built terms after the submit: `cov2_wrong`, which
+    /// the schedule never reaches.
+    #[test]
+    fn the_cold_recheck_follows_terms_built_after_the_submit() {
+        use crate::declaration::{Declaration, Safety, Signature};
+        use crate::env::Hints;
+        let mut input = input_with(1);
+        let prop = input.t.node(Node::Sort(0));
+        let bound = input.t.node(Node::Bound(0));
+        let identity = input.t.node(Node::Lam(prop, bound));
+        let arrow = input.t.node(Node::Pi(prop, prop));
+        let a = input.env.name("cov2_a");
+        let uses_a = input.t.constant(a, &[]);
+        let mut batch = vec![("cov2_first", arrow, identity), ("cov2_a", arrow, identity), ("cov2_wrong", prop, identity), ("cov2_late", prop, uses_a)];
+        let fillers: Vec<String> = (batch.len()..REORDER_MIN_JOBS).map(|i| format!("cov2_ok{i}")).collect();
+        batch.extend(fillers.iter().map(|n| (n.as_str(), arrow, identity)));
+        for (name, ty, value) in batch {
+            let name = input.env.name(name);
+            input.declare(Declaration::Definition {
+                signature: Signature { name, params: vec![], ty }, value, hints: Hints::Abbrev, safety: Safety::Safe,
+            }).unwrap();
+        }
+        let jobs = std::mem::take(&mut input.jobs);
+        let mut in_flight = Some(input.dispatch_batch(jobs, STORE_BYTES, 1, false, false).unwrap());
+        input.t.node(Node::Pi(arrow, arrow));
+        let error = input.settle_in_flight(&mut in_flight, None).unwrap_err().to_string();
+        assert!(error.contains("cov2_wrong"), "{error}");
+        assert!(!input.t.leased() && !input.env.held());
     }
 
     /// A reordered batch over context generations serves each check a store of its job's generation, in the worker
@@ -4290,15 +4661,16 @@ mod tests {
     fn lease_operations_are_called_only_from_the_reviewed_owners() {
         const OPS: [&str; 9] = ["fork_leased", "retire", "retire_snapshot", "snapshot_for_checking", "save_decls",
             "restore_decls", "discard_decls", "shared_base", "arc_exclusive_mut"];
-        const REVIEWED: [(&str, &str, &str, usize); 31] = [
+        const REVIEWED: [(&str, &str, &str, usize); 34] = [
             ("env.rs", "begin_transaction", "arc_exclusive_mut", 2), ("env.rs", "commit_transaction", "arc_exclusive_mut", 2),
             ("env.rs", "replace_view_declaration", "arc_exclusive_mut", 1), ("env.rs", "retire_snapshot", "retire", 2),
             ("env.rs", "rollback_transaction", "arc_exclusive_mut", 2), ("env.rs", "snapshot_for_checking", "fork_leased", 2),
-            ("parse.rs", "dispatch", "fork_leased", 1),
-            ("parse.rs", "dispatch", "retire", 1), ("parse.rs", "dispatch_batch", "snapshot_for_checking", 1),
+            ("parse.rs", "abort_in_flight", "retire", 2), ("parse.rs", "dispatch", "fork_leased", 1),
+            ("parse.rs", "dispatch", "retire", 1), ("parse.rs", "dispatch_batch", "fork_leased", 1),
+            ("parse.rs", "dispatch_batch", "snapshot_for_checking", 1), ("parse.rs", "finish_in_flight_with_helper", "retire", 1),
             ("parse.rs", "join_abandoned", "retire", 1), ("parse.rs", "recheck", "fork_leased", 1),
             ("parse.rs", "recheck", "retire", 1), ("parse.rs", "release_batch", "retire_snapshot", 1),
-            ("parse.rs", "settle_batch", "retire", 1), ("parse.rs", "with_saved_decls", "discard_decls", 1),
+            ("parse.rs", "settle_in_flight", "retire", 2), ("parse.rs", "with_saved_decls", "discard_decls", 1),
             ("parse.rs", "with_saved_decls", "restore_decls", 1), ("parse.rs", "with_saved_decls", "save_decls", 1),
             ("scope_backend.rs", "fork_leased", "fork_leased", 5), ("scope_backend.rs", "retire", "retire", 5),
             ("term.rs", "fork_leased", "fork_leased", 4), ("term.rs", "frozen", "shared_base", 2),
@@ -4372,12 +4744,14 @@ mod tests {
         input.checkpoint().unwrap();
     }
 
-    /// The declarations saved for a nested generation come back on `Ok` under their own label,
-    /// and stay as the generation left them on `Err`; queued checks then flush and a checkpoint opens.
+    /// The declarations saved for a nested generation, while a streaming batch is in flight, come back on `Ok`
+    /// under their own label, and stay as the generation left them on `Err`; the batch then settles and a checkpoint opens.
     #[test]
-    fn saved_declarations_return_on_ok_with_queued_jobs() {
+    fn saved_declarations_return_on_ok_with_a_batch_in_flight() {
         let mut input = input_with(1);
         declare_identities(&mut input, "sv_", 4);
+        let jobs = std::mem::take(&mut input.jobs);
+        let mut in_flight = Some(input.dispatch_batch(jobs, STORE_BYTES, 1, false, false).unwrap());
         let label = input.env.decls_label();
         let first = input.env.name_map()["fd_sv_0"];
         let template = (**input.env.decls().get(&first).unwrap()).clone();
@@ -4396,8 +4770,42 @@ mod tests {
         });
         assert!(refused.is_err());
         assert!(input.env.decls().get(&extra).is_some());
-        input.flush().unwrap();
+        input.settle_in_flight(&mut in_flight, None).unwrap();
+        assert!(!input.t.leased() && !input.env.held());
         input.checkpoint().unwrap();
+    }
+
+    /// Aborting an in-flight batch while `input.t` is a stand-in (an unwind between a take of the terms
+    /// and their return leaves one) joins its workers and retires the snapshot without panicking.
+    #[test]
+    fn abort_in_flight_with_stand_in_terms_joins_quietly() {
+        let mut input = input_with(1);
+        declare_identities(&mut input, "si_", 4);
+        let jobs = std::mem::take(&mut input.jobs);
+        let active = input.dispatch_batch(jobs, STORE_BYTES, 1, true, false).unwrap();
+        let terms = std::mem::take(&mut input.t);
+        input.abort_in_flight(active);
+        assert!(!input.env.held());
+        drop(input);
+        drop(terms);
+    }
+
+    /// The streaming reader, for measurement: reads `LEAP_BENCH_EXPORT` with `KERNEL_THREADS` workers.
+    #[test]
+    #[ignore]
+    fn bench_incremental_overlap() {
+        let path = std::env::var("LEAP_BENCH_EXPORT").expect("LEAP_BENCH_EXPORT names an export");
+        let threads = std::env::var("KERNEL_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or(4);
+        let mut input = input_with(threads);
+        let file = std::fs::File::open(path).unwrap();
+        let size = file.metadata().ok().map(|m| m.len());
+        input.read(std::io::BufReader::with_capacity(1 << 22, file), size).unwrap();
+        eprintln!("checked {} declarations", input.count);
+        #[cfg(feature = "diagnostic")]
+        {
+            let (held, released, merged) = crate::diagnostic::lease_counts();
+            eprintln!("leased inserts to the tail: {held} while held, {released} after release; merged entries {merged}");
+        }
     }
 
     /// A caught panic and a dead worker are failures that stand for a panic, an ordinary diagnostic is not, whatever
@@ -4829,7 +5237,7 @@ mod tests {
     }
 
     #[test]
-    fn monotonic_deps_ok_and_ns_lex_order_behave_soundly() {
+    fn monotonic_deps_ok_and_ns_order_fast_behave_soundly() {
         // 1. Undeclared Const is rejected even in one-shot monotonic mode.
         let undeclared_const = "\
 {\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}
@@ -5452,17 +5860,21 @@ mod tests {
         with_dup.push_str(
             "{\"def\":{\"name\":1,\"levelParams\":[],\"type\":1,\"value\":0,\"hints\":\"abbrev\",\"safety\":\"safe\",\"all\":[1]}}\n",
         );
-        let err = input_with(1).read(with_dup.as_bytes(), None).unwrap_err();
-        assert_eq!(crate::verified_driver::status(Some(&err)), 1);
-        let error = err.to_string();
-        assert!(error.starts_with("Bad: "), "expected earlier type error for Bad, got: {error}");
+        for threads in [1, 2, 4] {
+            let err = input_with(threads).read_inner_with(with_dup.as_bytes(), None, false, 8, STREAM_STORE_BYTES).unwrap_err();
+            assert_eq!(crate::verified_driver::status(Some(&err)), 1);
+            let error = err.to_string();
+            assert!(error.starts_with("Bad: "), "threads={threads}: expected earlier type error for Bad, got: {error}");
+        }
 
         let mut with_parse = prefix.clone();
         with_parse.push_str("{not valid json\n");
-        let err = input_with(1).read(with_parse.as_bytes(), None).unwrap_err();
-        assert_eq!(crate::verified_driver::status(Some(&err)), 1);
-        let error = err.to_string();
-        assert!(error.starts_with("Bad: "), "expected earlier type error for Bad, got: {error}");
+        for threads in [1, 2, 4] {
+            let err = input_with(threads).read_inner_with(with_parse.as_bytes(), None, false, 8, STREAM_STORE_BYTES).unwrap_err();
+            assert_eq!(crate::verified_driver::status(Some(&err)), 1);
+            let error = err.to_string();
+            assert!(error.starts_with("Bad: "), "threads={threads}: expected earlier type error for Bad, got: {error}");
+        }
 
         // Exit code preservation: earlier exit-code-1 type error beats a later exit-code-2 decline.
         // An inductive whose type reduces `Nat.pow 2 (2^32)` declines with exit code 2 on its own.
@@ -5514,10 +5926,70 @@ mod tests {
             with_decline.push_str(line);
             with_decline.push('\n');
         }
-        let err = input_with(1).read(with_decline.as_bytes(), None).unwrap_err();
-        assert_eq!(crate::verified_driver::status(Some(&err)), 1);
-        let error = err.to_string();
-        assert!(error.starts_with("Bad: "), "expected earlier type error for Bad, got: {error}");
+        for threads in [1, 4] {
+            let err = input_with(threads).read_inner_with(with_decline.as_bytes(), None, false, 8, STREAM_STORE_BYTES).unwrap_err();
+            assert_eq!(crate::verified_driver::status(Some(&err)), 1);
+            let error = err.to_string();
+            assert!(error.starts_with("Bad: "), "threads={threads}: expected earlier type error for Bad, got: {error}");
+        }
+    }
+
+    /// Streaming batches across multiple record types (definitions, inductives, errors in later batches
+    /// and trailing queued jobs before `late_err`) match single-threaded results and retire all leases.
+    #[test]
+    fn streaming_batches_match_single_threaded_and_retire_all_leases() {
+        let nat_ref = include_str!("../tests/nat-init-4.35.0.ndjson");
+        let mut valid = String::from(nat_ref);
+        valid.push_str("{\"il\":2000001,\"succ\":0}\n{\"ie\":2000000,\"sort\":0}\n{\"ie\":2000001,\"sort\":2000001}\n");
+        for i in 0..48 {
+            let id = 2000002 + i;
+            valid.push_str(&format!(
+                "{{\"in\":{id},\"str\":{{\"pre\":0,\"str\":\"StreamOk{i}\"}}}}\n{{\"def\":{{\"name\":{id},\"levelParams\":[],\"type\":2000001,\"value\":2000000,\"hints\":\"abbrev\",\"safety\":\"safe\",\"all\":[{id}]}}}}\n"
+            ));
+        }
+        for threads in [1, 2, 4] {
+            for drop_ingest in [false, true] {
+                let mut input = input_with(threads);
+                input.read_inner_with(valid.as_bytes(), None, drop_ingest, 8, STREAM_STORE_BYTES).unwrap();
+                assert!(!input.t.leased() && !input.env.held());
+            }
+        }
+        // Error in a later batch (after several valid streaming batches) beats a trailing parse error.
+        let mut later_bad = valid.clone();
+        later_bad.push_str(
+            "{\"in\":2000900,\"str\":{\"pre\":0,\"str\":\"LateBad\"}}\n{\"def\":{\"name\":2000900,\"levelParams\":[],\"type\":2000000,\"value\":2000000,\"hints\":\"abbrev\",\"safety\":\"safe\",\"all\":[2000900]}}\n{not valid json\n",
+        );
+        let expected = input_with(1).read(later_bad.as_bytes(), None).unwrap_err().to_string();
+        assert!(expected.starts_with("LateBad: "), "{expected}");
+        for threads in [2, 4] {
+            for drop_ingest in [false, true] {
+                let mut input = input_with(threads);
+                let err = input.read_inner_with(later_bad.as_bytes(), None, drop_ingest, 8, STREAM_STORE_BYTES).unwrap_err().to_string();
+                assert_eq!(err, expected, "threads={threads}, drop_ingest={drop_ingest}");
+                assert!(!input.t.leased() && !input.env.held());
+            }
+        }
+    }
+
+    /// A dense checking snapshot panics on `decls()`, `name_map()`, and non-spelling `spelling_name()`.
+    #[test]
+    fn dense_checking_snapshot_forbids_direct_map_and_non_spelling_reads() {
+        let mut input = input_with(1);
+        declare_identities(&mut input, "ds_", 2);
+        let (snapshot, lease) = input.env.snapshot_for_checking();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = snapshot.decls();
+        })).is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = snapshot.name_map();
+        })).is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = snapshot.spelling_name("NotAKernelSpelling");
+        })).is_err());
+        assert_eq!(snapshot.spelling_name("Nat"), None);
+        drop(snapshot);
+        input.env.retire_snapshot(lease);
+        assert!(!input.env.held());
     }
 }
 

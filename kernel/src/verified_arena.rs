@@ -73,6 +73,12 @@ impl<T> Arena<T> {
             }
         }
     }
+    /// Release unused capacity of an empty private suffix.
+    pub(crate) fn shrink_tail(&mut self) {
+        if self.tail.is_empty() && self.tail.capacity() > 0 {
+            self.tail = Vec::new();
+        }
+    }
 }
 
 pub struct Arena<T> {
