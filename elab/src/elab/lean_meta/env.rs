@@ -923,6 +923,9 @@ pub struct Exts {
     /// The visible modules in the order of the current module's imports (Lean's `header.moduleNames`), with whether
     /// each one's private part is visible.
     order: crate::shared::Shared<Vec<(ModuleId, bool)>>,
+    /// Cached filtered `order` (current module removed) for `freeze_context(imported = true)`, keyed by
+    /// `(current_id, source_order)` so repeated realizations share the `Shared` allocation and hit `ImportView::same`.
+    imported_order: Option<(ModuleId, crate::shared::Shared<Vec<(ModuleId, bool)>>, crate::shared::Shared<Vec<(ModuleId, bool)>>)>,
     /// The layers of the scoped extensions, which fold every module's entries in that order (the build's modules
     /// among the dependencies): of the dependencies' entries alone, and with the build's modules' exported entries.
     scoped_dependency_layer: usize,
@@ -6378,6 +6381,7 @@ pub fn on_zygote_restore<C: Core>(rt: &mut Rt<H<C>>, module: &str, warmed_parser
     rt.host.exts.server_states.clear();
     rt.host.exts.main_module = None;
     rt.host.exts.order = Default::default();
+    rt.host.exts.imported_order = None;
     rt.host.exts.visible = None;
     rt.host.exts.project = Default::default();
     rt.host.exts.project_ext_index = None;
@@ -6455,6 +6459,7 @@ fn enter_module_resolved<C: Core>(
     rt.host.exts.server_states.clear();
     rt.host.exts.main_module = compact_order.last().map(|&(m, _)| m);
     rt.host.exts.order = compact_order.into();
+    rt.host.exts.imported_order = None;
     rt.host.exts.visible = Some(visible.into());
     rt.host.exts.project = project.into();
     rt.host.exts.project_ext_index = None;

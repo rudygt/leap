@@ -32,8 +32,10 @@ import concurrent.futures
 import gzip
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import tempfile
 
 import yaml
 
@@ -49,6 +51,7 @@ TIMEOUT = int(os.environ.get("REGRESS_TIMEOUT", "30"))
 # lightly provisioned VMs do not turn borderline cases into spurious timeouts.
 VERDICT_TIMEOUT = int(os.environ.get("REGRESS_VERDICT_TIMEOUT", str(max(TIMEOUT, 120))))
 MEMORY = os.environ.get("REGRESS_MEMORY", "8G")
+PERF_TSV = os.environ.get("REGRESS_PERF_TSV", "")
 
 # Running out of time or memory gives no verdict, as a decline does.
 ACCEPT, REJECT, DECLINE, NO_VERDICT = {"0"}, {"1"}, {"2"}, {"2", "timeout", "out-of-memory"}
@@ -147,21 +150,66 @@ def reserved_cases():
         yield ACCEPT if path.name == "prelude.ndjson" else REJECT, f"reserved/{path.name}", path, TIMEOUT
 
 
+def parse_insns(perf_path):
+    try:
+        for line in Path(perf_path).read_text(errors="replace").splitlines():
+            cols = line.split(",")
+            if len(cols) >= 3 and cols[2] == "instructions:u" and cols[0].isdigit():
+                return int(cols[0])
+    except OSError:
+        pass
+    return 0
+
+
+def check_with_insns(path, timeout, threads, count_insns=False):
+    """Check the input at `path` with `threads` checking threads: the outcome (an exit code,
+    "timeout" or "out-of-memory"), stderr text, and user instructions when `count_insns` is set."""
+    data = gzip.decompress(path.read_bytes()) if path.suffix == ".gz" else path.read_bytes()
+    cmd = ["systemd-run", "--user", "--scope", "-q", "-p", f"MemoryMax={MEMORY}", "-p", "MemorySwapMax=0"]
+    perf_path = None
+    if count_insns:
+        fd, perf_path = tempfile.mkstemp(prefix="regress-perf-")
+        os.close(fd)
+        # Run BINARY via /bin/sh with `; exit $?` so both dash and bash fork rather than execing
+        # the last command, turning a signal kill (e.g. cgroup OOM SIGKILL -> 137, or a crash
+        # SIGSEGV -> 139) into a normal exit status that `perf stat` forwards instead of 0.
+        cmd += ["perf", "stat", "-x,", "-e", "instructions:u", "-o", perf_path, "--", "/bin/sh", "-c", '"$1"; exit $?', "_", str(BINARY)]
+    else:
+        cmd.append(str(BINARY))
+    insns = 0
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        env={**os.environ, "KERNEL_THREADS": str(threads)},
+        start_new_session=True,
+    )
+    try:
+        _, stderr = proc.communicate(input=data, timeout=timeout)
+        actual, detail = str(proc.returncode), stderr.decode(errors="replace").strip()
+        if proc.returncode in (-9, 137):
+            actual = "out-of-memory"
+        if perf_path is not None:
+            insns = parse_insns(perf_path)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        actual, detail = "timeout", ""
+    finally:
+        if perf_path is not None:
+            try:
+                os.unlink(perf_path)
+            except OSError:
+                pass
+    return actual, detail, insns
+
+
 def check(path, timeout, threads):
     """Check the input at `path` with `threads` checking threads: the outcome (an exit code,
     "timeout" or "out-of-memory") and what the checker wrote to standard error."""
-    data = gzip.decompress(path.read_bytes()) if path.suffix == ".gz" else path.read_bytes()
-    try:
-        process = subprocess.run(
-            ["systemd-run", "--user", "--scope", "-q", "-p", f"MemoryMax={MEMORY}", "-p", "MemorySwapMax=0", str(BINARY)],
-            input=data, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-            timeout=timeout, env={**os.environ, "KERNEL_THREADS": str(threads)},
-        )
-        actual, detail = str(process.returncode), process.stderr.decode(errors="replace").strip()
-        if process.returncode in (-9, 137):
-            actual = "out-of-memory"
-    except subprocess.TimeoutExpired:
-        actual, detail = "timeout", ""
+    actual, detail, _ = check_with_insns(path, timeout, threads, count_insns=False)
     return actual, detail
 
 
@@ -178,19 +226,29 @@ def cases():
 
 def run(case):
     expected, name, path, timeout = case
-    actual, detail = check(path, timeout, 2)
-    return actual in expected, "/".join(sorted(expected)), actual, name, detail.splitlines()[-1][:200] if detail else ""
+    actual, detail, insns = check_with_insns(path, timeout, 2, count_insns=bool(PERF_TSV))
+    return actual in expected, "/".join(sorted(expected)), actual, name, detail.splitlines()[-1][:200] if detail else "", insns
 
 
 def main():
-    selected = [c for c in cases() if len(sys.argv) == 1 or any(f in c[1] for f in sys.argv[1:])]
+    exact = os.environ.get("REGRESS_EXACT") == "1"
+    if len(sys.argv) == 1:
+        selected = cases()
+    elif exact:
+        wanted = set(sys.argv[1:])
+        selected = [c for c in cases() if c[1] in wanted]
+    else:
+        selected = [c for c in cases() if any(f in c[1] for f in sys.argv[1:])]
     # Each case runs with KERNEL_THREADS=2; cap default concurrency to half the vCPUs so small VMs
     # do not oversubscribe and push borderline cases over the wall-clock cap.
     default_jobs = max(1, min(4, (os.cpu_count() or 4) // 2))
     with concurrent.futures.ThreadPoolExecutor(max_workers=int(os.environ.get("REGRESS_JOBS", str(default_jobs)))) as pool:
         results = list(pool.map(run, selected))
+    if PERF_TSV:
+        lines = [f"{name}\t{actual}\t{insns}\n" for _, _, actual, name, _, insns in sorted(results, key=lambda r: r[3])]
+        Path(PERF_TSV).write_text("".join(lines))
     failures = [r for r in results if not r[0]]
-    for _, expected, actual, name, detail in failures:
+    for _, expected, actual, name, detail, _ in failures:
         print(f"FAIL {name}: expected {expected}, got {actual}  {detail}")
     print(f"{len(results) - len(failures)}/{len(results)} as expected")
     sys.exit(1 if failures else 0)

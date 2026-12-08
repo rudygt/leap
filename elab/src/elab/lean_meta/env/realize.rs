@@ -479,6 +479,7 @@ fn freeze_kernel<C: Core>(rt: &mut Rt<H<C>>, kenv: Ref<'_>, template: State) -> 
 /// A context of the current branch for environment `env` (an `Environment` or a `Kernel.Environment`, borrowed), at
 /// the constants epoch of `env`: the registry holds it weakly, so the caller keeps it until an environment does.
 fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: bool, template: State) -> R<Rc<Context>> {
+    ensure_import_layers(rt);
     let module = rt.elab().module;
     let native = rt.elab().m.realization_environment(imported);
     let module_file = rt.elab().module_file;
@@ -518,23 +519,60 @@ fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: boo
     let mut records = super::super::RECORDS.with(|r| r.borrow().clone());
     if imported {
         let current = rt.elab().m.st_ref().names.display(module);
-        if let Some(&image) = rt.host.exts.module_indices.get(&current) {
-            if let Some(visible) = &mut view.visible { visible.remove(&image); }
+        let is_image = rt.host.exts.module_indices.get(&current).copied();
+        let mut changed_visible = false;
+        if let Some(image) = is_image {
+            if let Some(visible) = &mut view.visible {
+                if visible.contains_key(&image) {
+                    visible.remove(&image);
+                    changed_visible = true;
+                }
+            }
         }
         let current_id = rt.host.exts.module_names.ids.get(current.as_str()).copied();
-        view.project.retain(|(m, _)| Some(*m) != current_id);
-        view.order.retain(|(m, _)| Some(*m) != current_id);
+        let mut changed_project = false;
+        if let Some(cid) = current_id {
+            if view.project.iter().any(|(m, _)| *m == cid) {
+                view.project.retain(|(m, _)| *m != cid);
+                changed_project = true;
+            }
+        }
+        let mut changed_order = false;
+        if let Some(cid) = current_id {
+            if let Some((cached_id, cached_src, cached_dst)) = &rt.host.exts.imported_order
+                && *cached_id == cid
+                && Shared::ptr_eq(cached_src, &view.order)
+            {
+                changed_order = !Shared::ptr_eq(cached_src, cached_dst);
+                view.order = cached_dst.clone();
+            } else {
+                let src_order = view.order.clone();
+                if view.order.iter().any(|(m, _)| *m == cid) {
+                    view.order.retain(|(m, _)| *m != cid);
+                    changed_order = true;
+                }
+                rt.host.exts.imported_order = Some((cid, src_order, view.order.clone()));
+            }
+        }
         records.remove(&current);
         view.base.clear();
         view.initial = Default::default();
         view.replay_local = Default::default();
         view.applied = Default::default();
         view.carried = Default::default();
-        view.layers_ready = false;
-        view.dependency_layer = 0;
-        view.entries_layer = 0;
-        view.scoped_dependency_layer = 0;
-        view.scoped_entries_layer = 0;
+        // `ensure_import_layers` already skips non-image `main_module` entries in `order`, so removing
+        // the current non-image main module from `order` leaves all four import layers identical.
+        let layers_valid = view.layers_ready
+            && !changed_visible
+            && !changed_project
+            && (!changed_order || (is_image.is_none() && current_id == view.main_module));
+        if !layers_valid {
+            view.layers_ready = false;
+            view.dependency_layer = 0;
+            view.entries_layer = 0;
+            view.scoped_dependency_layer = 0;
+            view.scoped_entries_layer = 0;
+        }
     }
     let epoch = env.epoch();
     let realization_barriers = if imported { Vec::new() } else { rt.elab().realization_barriers.clone() };

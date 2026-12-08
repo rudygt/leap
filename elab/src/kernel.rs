@@ -151,15 +151,21 @@ impl ToKernel {
         h
     }
 
+    #[inline]
     fn get(&self, st: &Store, e: Expr) -> Option<kt::Expr> {
         if self.rename.is_empty() && st.ex.is_lasting(e) {
-            self.exprs.get(e).or_else(|| self.local_exprs.get(&e).copied())
+            self.exprs.get(e).or_else(|| {
+                if self.local_exprs.is_empty() { None } else { self.local_exprs.get(&e).copied() }
+            })
+        } else if self.local_exprs.is_empty() {
+            None
         } else {
             self.local_exprs.get(&e).copied()
         }
     }
+    #[inline]
     fn put(&mut self, st: &Store, e: Expr, h: kt::Expr) {
-        if self.rename.is_empty() && st.ex.is_lasting(e) && !self.view_terms.contains(&e) {
+        if self.rename.is_empty() && st.ex.is_lasting(e) && (self.view_terms.is_empty() || !self.view_terms.contains(&e)) {
             self.exprs.insert(e, h);
             self.log.push(Logged::Expr(e));
         } else {
@@ -186,39 +192,65 @@ impl ToKernel {
             return h;
         }
         // Children first, iteratively, to bound the native stack.
-        let mut stack = vec![(e, false)];
+        let mut stack: smallvec::SmallVec<[(Expr, bool); 64]> = smallvec::smallvec![(e, false)];
         while let Some((x, done)) = stack.pop() {
             if self.get(st, x).is_some() {
                 continue;
             }
-            let kids: [Option<Expr>; 3] = match st.get(x) {
-                E::App(f, a) => [Some(f), Some(a), None],
-                E::Lam(_, _, t, b) | E::Pi(_, _, t, b) => [Some(t), Some(b), None],
-                E::Let(_, t, v, b, _) => [Some(t), Some(v), Some(b)],
-                E::Proj(_, _, y) | E::MData(_, y) => [Some(y), None, None],
-                _ => [None; 3],
-            };
-            if !done && kids.iter().flatten().any(|&c| self.get(st, c).is_none()) {
+            let node = st.get(x);
+            if !done {
+                let mark = stack.len();
                 stack.push((x, true));
-                stack.extend(kids.iter().flatten().filter(|&&c| self.get(st, c).is_none()).map(|&c| (c, false)));
-                continue;
+                match node {
+                    E::App(f, a) => {
+                        if self.get(st, f).is_none() { stack.push((f, false)); }
+                        if self.get(st, a).is_none() { stack.push((a, false)); }
+                    }
+                    E::Lam(_, _, t, b) | E::Pi(_, _, t, b) => {
+                        if self.get(st, t).is_none() { stack.push((t, false)); }
+                        if self.get(st, b).is_none() { stack.push((b, false)); }
+                    }
+                    E::Let(_, t, v, b, _) => {
+                        if self.get(st, t).is_none() { stack.push((t, false)); }
+                        if self.get(st, v).is_none() { stack.push((v, false)); }
+                        if self.get(st, b).is_none() { stack.push((b, false)); }
+                    }
+                    E::Proj(_, _, y) | E::MData(_, y) => {
+                        if self.get(st, y).is_none() { stack.push((y, false)); }
+                    }
+                    _ => {}
+                }
+                if stack.len() > mark + 1 {
+                    continue;
+                }
+                stack.pop();
             }
             let at = |me: &Self, c: Expr| me.get(st, c).expect("child converted first");
             // The kernel sees through metadata (the borrowed annotations): the annotated term.
-            if let E::MData(_, y) = st.get(x) {
+            if let E::MData(_, y) = node {
                 let h = at(self, y);
                 self.put(st, x, h);
                 continue;
             }
-            let mut view = kids.iter().flatten().any(|c| self.view_terms.contains(c));
-            let n = match st.get(x) {
+            let mut view = !self.view_terms.is_empty() && match node {
+                E::App(f, a) => self.view_terms.contains(&f) || self.view_terms.contains(&a),
+                E::Lam(_, _, t, b) | E::Pi(_, _, t, b) => self.view_terms.contains(&t) || self.view_terms.contains(&b),
+                E::Let(_, t, v, b, _) => self.view_terms.contains(&t) || self.view_terms.contains(&v) || self.view_terms.contains(&b),
+                E::Proj(_, _, y) => self.view_terms.contains(&y),
+                _ => false,
+            };
+            let n = match node {
                 E::BVar(i) => Node::Bound(i),
                 E::Sort(l) => Node::Sort(self.level(st, k, l)),
                 E::Const(c, us) => {
                     let (c, repeated) = self.constant(st, k, c);
                     view |= repeated;
-                    let us: Vec<kt::Level> = st.lv.list_get(us).to_vec().into_iter().map(|l| self.level(st, k, l)).collect();
-                    Node::Const(c, kt::universe_args(&us))
+                    let lvls = st.lv.list_get(us);
+                    let mut k_us: smallvec::SmallVec<[kt::Level; 8]> = smallvec::SmallVec::with_capacity(lvls.len());
+                    for &l in lvls {
+                        k_us.push(self.level(st, k, l));
+                    }
+                    Node::Const(c, kt::universe_args(&k_us))
                 }
                 E::App(f, a) => Node::App(at(self, f), at(self, a)),
                 E::Lam(_, _, t, b) => Node::Lam(at(self, t), at(self, b)),

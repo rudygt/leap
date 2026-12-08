@@ -19,16 +19,17 @@
 # - the Lean Kernel Arena's test archive with both binaries, every good/ test to be accepted and every bad/ test
 #   rejected: OUT/{base,cand}-tests.tsv (expected, exit, verdict, seconds, test, instructions:u) and OUT/tests.sha256;
 # - the candidate's unit tests (`cargo test --release`) and the regression oracle (tests/regress.py) on both binaries:
-#   OUT/test.txt, OUT/{base,cand}-regress.log, OUT/regress.txt;
+#   OUT/test.txt, OUT/{base,cand}-regress.log, OUT/{base,cand}-regress.tsv, OUT/regress-confirm.tsv, OUT/regress.txt;
 # - OUT/summary.json and OUT/summary.txt (plus OUT/lscpu.txt and OUT/binaries.sha256): per side the median instructions,
 #   median CPU time (task-clock), median and minimum wall time, median/max steal %, and median peak RSS, the candidate's
 #   changes in each, the test counts, every test whose verdict differs between the sides, and the verdict (exits 0 on
 #   pass, 1 on fail): pass when the candidate accepted Mathlib in every round, its unit tests passed, both regression
 #   oracle runs completed with no new or changed failures over base and no expected-pass/reject cases timing out or
 #   OOMing on both sides, the arena test list is non-empty and matches base with no wrong or
-#   worsened tests, user instructions rose at most 0.1% (primary gate), every arena test recorded a positive
-#   instructions:u count and no arena test with >= 50M base user instructions rose more than 2% (flagged tests are
-#   rerun over 3 alternating rounds comparing medians before failing), and median peak RSS at most 3%. CPU time
+#   worsened tests, user instructions rose at most 0.1% (primary gate), every arena test and completed regress case
+#   recorded a positive instructions:u count and no arena test or regress case with >= 50M base user instructions rose
+#   more than 2% (or regressed from a completed base verdict to timeout/OOM on candidate; flagged cases are rerun over
+#   3 alternating rounds comparing medians before failing), and median peak RSS at most 3%. CPU time
 #   (task-clock), steal % and wall time are recorded next to each round and in the summary, not gated.
 #
 # Measurement policy:
@@ -241,10 +242,56 @@ rm -f "$out/test.perf"
 (cd "$tree/kernel" && cargo test --release 2>&1 | grep -E 'test result|FAILED|panicked|^error' | sort | uniq -c) \
   > "$out/test.txt"
 for side in base cand; do
-  (cd "$tree/kernel" && CHECKER=$bin/$side CONLECHE=/home/agent/code/con-leche python3 tests/regress.py > "$out/$side-regress.log" 2>&1;
+  : > "$out/$side-regress.tsv"
+  (cd "$tree/kernel" && CHECKER=$bin/$side CONLECHE=/home/agent/code/con-leche REGRESS_PERF_TSV="$out/$side-regress.tsv" \
+    python3 tests/regress.py > "$out/$side-regress.log" 2>&1;
     echo "exit $?" >> "$out/$side-regress.log")
 done
 tail -4 "$out/cand-regress.log" > "$out/regress.txt"
+
+# Confirm any regress case that exceeded +2% on the first pass (when >= 50M base instructions:u),
+# or regressed from any completed base verdict to timeout/out-of-memory on the candidate, by
+# rerunning just that exact case for 3 alternating rounds and comparing median instructions:u.
+: > "$out/regress-confirm.tsv"
+python3 - "$out" <<'PY' | while read -r name; do
+import sys
+out = sys.argv[1]
+def load(side):
+    d = {}
+    for l in open(f'{out}/{side}-regress.tsv'):
+        r = l.rstrip('\n').split('\t')
+        if len(r) >= 3:
+            try:
+                v = float(r[2])
+            except ValueError:
+                v = 0.0
+            d[r[0]] = (r[1], v)
+    return d
+br, cr = load('base'), load('cand')
+for k in sorted(cr):
+    if k not in br:
+        continue
+    b_act, b = br[k]
+    c_act, c = cr[k]
+    if b_act in ('timeout', 'out-of-memory'):
+        continue
+    if c_act in ('timeout', 'out-of-memory') or (b >= 50_000_000 and c > 0 and c / b - 1 > 0.02):
+        print(k)
+PY
+  for r in 1 2 3; do
+    if [ $((r % 2)) -eq 1 ]; then pair="base cand"; else pair="cand base"; fi
+    for side in $pair; do
+      rm -f "$out/regress-confirm-one.tsv"
+      (cd "$tree/kernel" && CHECKER=$bin/$side CONLECHE=/home/agent/code/con-leche \
+        REGRESS_JOBS=1 REGRESS_EXACT=1 REGRESS_PERF_TSV="$out/regress-confirm-one.tsv" \
+        python3 tests/regress.py "$name" > /dev/null 2>&1 || true)
+      insns=$(awk -F'\t' -v k="$name" '$1 == k && $2 != "timeout" && $2 != "out-of-memory" { print $3; exit }' "$out/regress-confirm-one.tsv" 2>/dev/null || true)
+      [ -n "$insns" ] || insns=0
+      printf '%s\t%s\t%s\t%s\n' "$name" "$r" "$side" "$insns" >> "$out/regress-confirm.tsv"
+    done
+  done
+done
+rm -f "$out/regress-confirm-one.tsv"
 
 python3 - "$out" "$rounds" <<'PY'
 import json, re, statistics, sys
@@ -284,6 +331,17 @@ def test_insns(row):
         return v if v > 0 else None
     except ValueError:
         return None
+def regress_perf(side):
+    rows = {}
+    for l in open(f'{out}/{side}-regress.tsv'):
+        r = l.rstrip('\n').split('\t')
+        if len(r) >= 3:
+            try:
+                v = float(r[2])
+            except ValueError:
+                v = 0.0
+            rows[r[0]] = (r[1], v if v > 0 else None)
+    return rows
 s = {}
 for side in ('base', 'cand'):
     runs = [counters(side, r) for r in range(1, rounds + 1)]
@@ -335,6 +393,47 @@ for k in sorted(ct):
         ci = statistics.median(confirm[k]['cand'])
     if bi >= 50_000_000 and ci / bi - 1 > 0.02:
         more_insns.append(f'{k}: {bi/1e6:.1f} M -> {ci/1e6:.1f} M ({ci/bi - 1:+.2%})')
+br, cr = regress_perf('base'), regress_perf('cand')
+for side, tbl in (('base', br), ('cand', cr)):
+    s[side]['regress_instructions:u'] = sum(
+        v for act, v in tbl.values() if act not in ('timeout', 'out-of-memory') and v is not None
+    )
+missing_reg_insns = [
+    f'{side}:{k}'
+    for side, tbl in (('base', br), ('cand', cr))
+    for k, (actual, val) in sorted(tbl.items())
+    if actual not in ('timeout', 'out-of-memory') and val is None
+]
+reg_confirm = {}
+for line in open(f'{out}/regress-confirm.tsv'):
+    k, _r, side, val = line.rstrip('\n').split('\t')
+    try:
+        v = float(val)
+    except ValueError:
+        v = 0.0
+    reg_confirm.setdefault(k, {'base': [], 'cand': []})[side].append(v)
+more_reg_insns = []
+for k in sorted(cr):
+    if k not in br:
+        continue
+    b_act, bi = br[k]
+    c_act, ci = cr[k]
+    if b_act in ('timeout', 'out-of-memory') or bi is None:
+        continue
+    cand_no_verdict = c_act in ('timeout', 'out-of-memory')
+    if not cand_no_verdict and (bi < 50_000_000 or ci is None or ci / bi - 1 <= 0.02):
+        continue
+    if k in reg_confirm and reg_confirm[k]['base'] and reg_confirm[k]['cand']:
+        if any(v <= 0 for v in reg_confirm[k]['base']) or any(v <= 0 for v in reg_confirm[k]['cand']):
+            missing_reg_insns.append(f'confirm:{k}')
+            continue
+        bi = statistics.median(reg_confirm[k]['base'])
+        ci = statistics.median(reg_confirm[k]['cand'])
+    elif cand_no_verdict:
+        missing_reg_insns.append(f'cand:{k}({c_act})')
+        continue
+    if bi >= 50_000_000 and ci / bi - 1 > 0.02:
+        more_reg_insns.append(f'{k}: {bi/1e6:.1f} M -> {ci/1e6:.1f} M ({ci/bi - 1:+.2%})')
 delta = {k: s['cand'][k] / s['base'][k] - 1 for k in ('instructions:u', 'instructions', 'cpu', 'rss_kib', 'wall', 'wall_min')}
 delta['wall_paired'] = statistics.median(
     c['wall'] / b['wall'] - 1 for b, c in zip(s['base']['runs'], s['cand']['runs'])
@@ -370,10 +469,15 @@ if worse: failures.append(f"{len(worse)} worse arena tests: {', '.join(worse[:5]
 if delta['instructions:u'] > 0.001: failures.append(f"instructions:u {delta['instructions:u']:+.3%}")
 if missing_insns: failures.append(f"{len(missing_insns)} arena test(s) missing instructions:u: {', '.join(missing_insns[:5])}")
 if more_insns: failures.append(f"{len(more_insns)} arena test(s) >+2% instructions:u: {', '.join(more_insns[:5])}")
+if not cr: failures.append('no regress perf rows recorded')
+elif set(cr) != set(br): failures.append(f"regress perf list mismatch (base {len(br)}, cand {len(cr)})")
+if missing_reg_insns: failures.append(f"{len(missing_reg_insns)} regress case(s) missing instructions:u: {', '.join(missing_reg_insns[:5])}")
+if more_reg_insns: failures.append(f"{len(more_reg_insns)} regress case(s) >+2% instructions:u: {', '.join(more_reg_insns[:5])}")
 if delta['rss_kib'] > 0.03: failures.append(f"peak RSS {delta['rss_kib']:+.2%}")
 summary = {'base': open(f'{out}/base').read().strip(), 'cand': open(f'{out}/cand').read().strip(), 'rounds': rounds,
            'sides': s, 'delta': delta, 'verdict_changes': changed, 'worse_verdicts': worse, 'much_slower_tests': slower,
            'missing_instructions_tests': missing_insns, 'more_instructions_tests': more_insns,
+           'missing_instructions_regress': missing_reg_insns, 'more_instructions_regress': more_reg_insns,
            'regress': {'base_fails': base_reg_fails, 'cand_fails': cand_reg_fails, 'regressed': new_or_changed_reg,
                        'both_no_verdict': both_no_verdict_reg},
            'verdict': 'pass' if not failures else 'fail', 'failures': failures}
@@ -389,7 +493,7 @@ if new_or_changed_reg:
     lines.append(f"regress regressed: {', '.join(new_or_changed_reg)}")
 if both_no_verdict_reg:
     lines.append(f"regress both timeout/oom: {', '.join(both_no_verdict_reg)}")
-lines += [f'verdict change: {c}' for c in changed] + [f'much slower: {c}' for c in slower] + [f'more instructions: {c}' for c in more_insns]
+lines += [f'verdict change: {c}' for c in changed] + [f'much slower: {c}' for c in slower] + [f'more instructions: {c}' for c in more_insns] + [f'regress more instructions: {c}' for c in more_reg_insns]
 lines.append(f"verdict: {summary['verdict']}" + (f" ({'; '.join(failures)})" if failures else ''))
 open(f'{out}/summary.txt', 'w').write('\n'.join(lines) + '\n')
 print('\n'.join(lines))

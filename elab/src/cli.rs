@@ -2237,7 +2237,17 @@ impl Workspace {
                 }
             }
         }
+        let out = self.state.join("build");
+        let all_wanted: Vec<&crate::build::plan::Module> = plan.modules.iter().collect();
         if base.is_none() && !dependencies.is_empty() {
+            // Cold build: build dependencies and workspace targets together in one process over `self.base`
+            // so the workspace modules reuse the hot zygote instead of rebuilding a cold dependency snapshot
+            // and kernel image (~61s serial) in a second process. The dependency set is still packed from
+            // UserCache afterwards for subsequent incremental builds and LSP sessions.
+            if first.exists() {
+                std::fs::remove_dir_all(&first).expect("remove the earlier build");
+            }
+            let _ = std::fs::remove_file(first.with_extension("log"));
             let pkgs = format_dep_packages(&dependencies);
             let n = dependencies.len();
             let noun = if n == 1 { "module" } else { "modules" };
@@ -2245,10 +2255,16 @@ impl Workspace {
                 cfg,
                 &format!("Building dependency set ({n} {noun}{pkgs}; one-time build, cached across projects)..."),
             );
-            let names: Vec<String> = dependencies.iter().map(|m| m.name.clone()).collect();
-            let dep_failed = self.run(plan, &self.base, &first, &names, &dependencies, cfg, true);
-            failed.extend(dep_failed);
+            let mut all_targets: Vec<String> = dependencies.iter().map(|m| m.name.clone()).collect();
+            let dep_names: rustc_hash::FxHashSet<&str> = dependencies.iter().map(|m| m.name.as_str()).collect();
+            for m in modules {
+                if !dep_names.contains(m.as_str()) {
+                    all_targets.push(m.clone());
+                }
+            }
+            failed = self.run(plan, &self.base, &out, &all_targets, &all_wanted, cfg, true);
             base = self.dependency_set(plan, cfg.no_olean);
+            if base.is_some() { self.keep(&dependencies); }
         } else {
             if !dependencies.is_empty() {
                 let n = dependencies.len();
@@ -2259,20 +2275,21 @@ impl Workspace {
                 std::fs::remove_dir_all(&first).expect("remove the earlier build");
             }
             let _ = std::fs::remove_file(first.with_extension("log"));
-        }
-        if base.is_some() || dependencies.is_empty() { self.keep(&dependencies); }
-        let base = base.unwrap_or_else(|| self.base.clone());
-        let out = self.state.join("build");
-        let all_wanted: Vec<&crate::build::plan::Module> = plan.modules.iter().collect();
-        let own_failed = self.run(plan, &base, &out, modules, &all_wanted, cfg, false);
-        for m in own_failed {
-            if !failed.contains(&m) {
-                failed.push(m);
+            if base.is_some() || dependencies.is_empty() { self.keep(&dependencies); }
+            let base_dir = base.as_deref().unwrap_or(self.base.as_path());
+            let own_failed = self.run(plan, base_dir, &out, modules, &all_wanted, cfg, false);
+            for m in own_failed {
+                if !failed.contains(&m) {
+                    failed.push(m);
+                }
             }
         }
+        let base = base.unwrap_or_else(|| self.base.clone());
         if update_set {
             let base_set = load_set(&base);
-            let made = self.with_earlier(&base_set, &out, built_modules(&out));
+            let in_base: rustc_hash::FxHashSet<&str> = base_set.names().collect();
+            let built: Vec<_> = built_modules(&out).into_iter().filter(|(m, _)| !in_base.contains(m.as_str())).collect();
+            let made = self.with_earlier(&base_set, &out, built);
             crate::build::deps::DependencySet::update(&self.set(), &base_set, &out.join("artifacts"), &made, &base.join("head.jsonl"));
         }
         // The modules converted from stock's `.olean` files, in this build's parts.

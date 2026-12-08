@@ -119,7 +119,7 @@ ahead() {
 # stack_base: the head of the newest batch ahead of this one still in flight, or origin/main.
 stack_base() {
   local first
-  first=$(ahead | head -1)
+  first=$(ahead | sed -n 1p)
   if [ -n "$first" ]; then echo "${first#* }"; else git -C "$repo" rev-parse --verify origin/main^{commit}; fi
 }
 # finish T STATUS [VERDICT]: rider T's results are the last run's (DIR), its verdict VERDICT (a file) when given, the

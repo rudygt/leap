@@ -1550,6 +1550,20 @@ pub fn level_data<C: Core>(rt: &mut Rt<MetaHost<C>>, o: Ref) -> R<u64> {
 
 /// The store term of a Lean `Expr` (a handle or Lean's object, borrowed). `mdata` is dropped: the engine
 /// has no metadata, and Lean's `whnf`, `isDefEq` and `inferType` look through it.
+/// The engine's expression for `o` in O(1) if `o` is already a `K_EXPR` handle or lazy-value root,
+/// without converting ordinary Lean expression objects.
+pub fn handle_expr<C: Core>(h: &mut MetaHost<C>, o: Ref) -> R<Option<Expr>> {
+    if let Some(e) = super::lazy_value::term(h, o) { return Ok(Some(e)); }
+    if o.is_external() {
+        let (kind, slot) = live(o)?;
+        if kind == K_EXPR {
+            let id = h.hs.slot(slot).id;
+            return Ok(Some(remap_external_expr(h, Expr(id))));
+        }
+    }
+    Ok(None)
+}
+
 pub fn to_expr<C: Core>(h: &mut MetaHost<C>, o: Ref) -> R<Expr> {
     let _meter = super::meters::enter(super::meters::Kind::Terms);
     if let Some(e) = super::lazy_value::term(h, o) { return Ok(e); }
