@@ -1848,7 +1848,7 @@ mod tests {
             assert_eq!(a, c);
             assert_eq!(env.names()[a as usize].as_ref(), format!("M.#{v}"));
         }
-        let huge = (BigUint::from(1u64) << 100) + BigUint::from(7u64);
+        let huge: BigUint = (BigUint::from(1u64) << 100u32) + BigUint::from(7u64);
         let h1 = env.num_name_in(pre, huge.clone(), &mut buf, false);
         let h2 = env.num_name_in(pre, huge.clone(), &mut buf, false);
         assert_eq!(h1, h2);
