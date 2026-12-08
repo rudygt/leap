@@ -9,16 +9,39 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::io::Read;
 use std::num::NonZeroUsize;
 
-/// Exporters normally number records consecutively from zero, and almost every
-/// export index maps to the identical internal handle. Keep that identity
-/// prefix implicitly, any non-identity dense suffix in `dense`, and arbitrary
-/// sparse/unbounded keys in `sparse`. No input index controls an allocation.
-#[derive(Default)]
+/// Maximum number of piecewise-linear runs kept in [`IndexMap`] before
+/// materializing into a flat `dense` vector (~512 KiB cap at 8 bytes/run).
+const MAX_INDEX_RUNS: usize = 65_536;
+
+/// Exporters normally number records consecutively from zero, and internal
+/// handles advance by `+1` across long stretches between non-export allocations
+/// (such as generated recursors). Keep those piecewise-linear runs `(start, bias)`
+/// where `value(i) = (i as u32).wrapping_add(bias)` compactly in `runs`,
+/// materialize into `dense` on in-place overwrites or if runs exceed
+/// [`MAX_INDEX_RUNS`], and store arbitrary sparse/unbounded keys in `sparse`.
+/// No input index controls an allocation.
 struct IndexMap {
-    identity: usize,
+    len: usize,
+    /// Start index of the final run when run-encoded, or `usize::MAX` when empty or materialized.
+    last_start: usize,
+    last_bias: u32,
+    runs: Vec<(u32, u32)>,
     dense: Vec<u32>,
     sparse: FxHashMap<Index, u32>,
     undo: Option<IndexUndo>,
+}
+impl Default for IndexMap {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            last_start: usize::MAX,
+            last_bias: 0,
+            runs: Vec::new(),
+            dense: Vec::new(),
+            sparse: FxHashMap::default(),
+            undo: None,
+        }
+    }
 }
 #[derive(Default)]
 struct IndexUndo {
@@ -30,33 +53,34 @@ struct IndexUndo {
 impl IndexMap {
     #[inline(always)]
     fn len(&self) -> usize {
-        self.identity + self.dense.len()
+        self.len
     }
     #[cold]
-    fn materialize_identity(&mut self) {
-        if self.identity == 0 {
+    fn materialize(&mut self) {
+        if !self.dense.is_empty() || self.len == 0 {
             return;
         }
-        let mut dense = Vec::with_capacity(self.identity + self.dense.len());
-        let mut i = 0usize;
-        while i < self.identity {
-            dense.push(i as u32);
-            i += 1;
+        let mut dense = Vec::with_capacity(self.len);
+        for i in 0..self.runs.len() {
+            let (start, bias) = self.runs[i];
+            let end = self.runs.get(i + 1).map_or(self.len, |&(next, _)| next as usize);
+            let mut idx = start as usize;
+            while idx < end {
+                dense.push((idx as u32).wrapping_add(bias));
+                idx += 1;
+            }
         }
-        dense.extend_from_slice(&self.dense);
+        debug_assert_eq!(dense.len(), self.len);
         self.dense = dense;
-        self.identity = 0;
+        self.runs.clear();
+        self.last_start = usize::MAX;
+        self.last_bias = 0;
     }
     fn get(&self, index: &Index) -> Option<u32> {
         if let Index::Small(n) = index
-            && let Ok(n) = usize::try_from(*n)
+            && let Some(value) = self.next(*n)
         {
-            if n < self.identity {
-                return Some(n as u32);
-            }
-            if let Some(&value) = self.dense.get(n - self.identity) {
-                return Some(value);
-            }
+            return Some(value);
         }
         self.sparse.get(index).copied()
     }
@@ -65,35 +89,59 @@ impl IndexMap {
     }
     #[inline(always)]
     fn push_fresh(&mut self, value: u32) {
-        if self.dense.is_empty() && value as usize == self.identity {
-            self.identity += 1;
-        } else {
-            self.dense.push(value);
+        let len = self.len;
+        if len > self.last_start
+            && value == (len as u32).wrapping_add(self.last_bias)
+            && len < u32::MAX as usize
+        {
+            self.len = len + 1;
+            return;
         }
+        self.push_fresh_slow(value);
+    }
+    #[cold]
+    fn push_fresh_slow(&mut self, value: u32) {
+        let len = self.len;
+        if self.dense.is_empty() {
+            if len < u32::MAX as usize && self.runs.len() < MAX_INDEX_RUNS {
+                let bias = value.wrapping_sub(len as u32);
+                self.runs.push((len as u32, bias));
+                self.last_start = len;
+                self.last_bias = bias;
+                self.len = len + 1;
+                return;
+            }
+            self.materialize();
+        }
+        self.dense.push(value);
+        self.len = len + 1;
     }
     fn insert(&mut self, index: Index, value: u32) {
         if let Index::Small(n) = &index
             && let Ok(n) = usize::try_from(*n)
         {
-            let len = self.len();
+            let len = self.len;
             if n < len {
-                if n < self.identity {
-                    if value as usize == n {
+                if self.dense.is_empty() {
+                    if self.next(n as u64) == Some(value) {
                         return;
                     }
-                    self.materialize_identity();
+                    self.materialize();
                 }
-                let off = n - self.identity;
                 if let Some(undo) = &mut self.undo {
-                    if n < undo.dense { undo.replacements.push((n, self.dense[off])); }
+                    if n < undo.dense {
+                        undo.replacements.push((n, self.dense[n]));
+                    }
                 }
-                self.dense[off] = value;
+                self.dense[n] = value;
                 return;
             }
             if n == len {
                 let old = self.sparse.remove(&index);
                 if let Some(undo) = &mut self.undo {
-                    if old.is_some() { undo.sparse.push((index, old)); }
+                    if old.is_some() {
+                        undo.sparse.push((index, old));
+                    }
                 }
                 self.push_fresh(value);
                 return;
@@ -106,7 +154,7 @@ impl IndexMap {
         }
     }
     fn begin(&mut self) {
-        let len = self.len();
+        let len = self.len;
         if let Some(undo) = &mut self.undo {
             undo.checkpoints.push((undo.dense, undo.replacements.len(), undo.sparse.len()));
             undo.dense = len;
@@ -129,13 +177,22 @@ impl IndexMap {
         let (parent_dense, replacements, sparse) = checkpoint.unwrap_or((0, 0, 0));
         while undo.replacements.len() > replacements {
             let (n, value) = undo.replacements.pop().unwrap();
-            self.dense[n - self.identity] = value;
+            self.dense[n] = value;
         }
-        if dense <= self.identity {
-            self.dense.clear();
-            self.identity = dense;
+        self.len = dense;
+        if !self.dense.is_empty() {
+            self.dense.truncate(dense);
         } else {
-            self.dense.truncate(dense - self.identity);
+            while self.runs.last().is_some_and(|&(start, _)| start as usize >= dense) {
+                self.runs.pop();
+            }
+            if let Some(&(start, bias)) = self.runs.last() {
+                self.last_start = start as usize;
+                self.last_bias = bias;
+            } else {
+                self.last_start = usize::MAX;
+                self.last_bias = 0;
+            }
         }
         while undo.sparse.len() > sparse {
             let (key, old) = undo.sparse.pop().unwrap();
@@ -152,13 +209,17 @@ impl IndexMap {
     }
     #[cfg(test)]
     fn dense_values(&self) -> Vec<u32> {
-        let mut out = Vec::with_capacity(self.len());
-        let mut i = 0usize;
-        while i < self.identity {
-            out.push(i as u32);
-            i += 1;
+        if !self.dense.is_empty() {
+            return self.dense.clone();
         }
-        out.extend_from_slice(&self.dense);
+        let mut out = Vec::with_capacity(self.len);
+        for i in 0..self.runs.len() {
+            let (start, bias) = self.runs[i];
+            let end = self.runs.get(i + 1).map_or(self.len, |&(next, _)| next as usize);
+            for idx in start as usize..end {
+                out.push((idx as u32).wrapping_add(bias));
+            }
+        }
         out
     }
 }
@@ -167,11 +228,23 @@ impl IndexMap {
     #[inline(always)]
     fn next(&self, n: u64) -> Option<u32> {
         let n = usize::try_from(n).ok()?;
-        if n < self.identity {
-            Some(n as u32)
-        } else {
-            self.dense.get(n - self.identity).copied()
+        if n >= self.len {
+            return None;
         }
+        if n >= self.last_start {
+            return Some((n as u32).wrapping_add(self.last_bias));
+        }
+        self.next_slow(n)
+    }
+    #[cold]
+    fn next_slow(&self, n: usize) -> Option<u32> {
+        if !self.dense.is_empty() {
+            return self.dense.get(n).copied();
+        }
+        let n32 = n as u32;
+        let pos = self.runs.partition_point(|&(start, _)| start <= n32);
+        let (_, bias) = self.runs[pos - 1];
+        Some(n32.wrapping_add(bias))
     }
     /// Whether `n` is the next index of the dense prefix and no other index
     /// is mapped.
@@ -4704,27 +4777,67 @@ mod tests {
             assert!(map.fresh(u64::from(i)).is_some());
             map.push_fresh(i);
         }
-        assert_eq!(map.identity, 4);
+        assert_eq!(map.runs, vec![(0, 0)]);
         assert!(map.dense.is_empty());
         assert_eq!(map.dense_values(), vec![0, 1, 2, 3]);
         assert_eq!(map.next(2), Some(2));
         assert_eq!(map.next(4), None);
 
-        // Diverging entry appends to dense without materializing identity prefix.
+        // Diverging monotonic runs stay run-encoded without materializing `dense`.
         map.begin();
         map.push_fresh(99);
-        assert_eq!(map.identity, 4);
-        assert_eq!(map.dense, vec![99]);
+        map.push_fresh(100);
+        map.push_fresh(2); // negative wrapping bias (value < index)
+        map.push_fresh(3);
+        assert!(map.dense.is_empty());
+        assert_eq!(map.runs.len(), 3);
+        assert_eq!(map.next(0), Some(0));
         assert_eq!(map.next(4), Some(99));
-        // Overwriting inside identity prefix materializes and still rolls back.
+        assert_eq!(map.next(5), Some(100));
+        assert_eq!(map.next(6), Some(2));
+        assert_eq!(map.next(7), Some(3));
+        // Overwriting inside a run materializes and still rolls back cleanly.
         map.begin();
         map.insert(Index::Small(1), 77);
-        assert_eq!(map.identity, 0);
+        assert!(map.runs.is_empty());
+        assert_eq!(map.dense.len(), 8);
         assert_eq!(map.get(&Index::Small(1)), Some(77));
         map.rollback();
-        assert_eq!(map.dense_values(), vec![0, 1, 2, 3, 99]);
+        assert_eq!(map.dense_values(), vec![0, 1, 2, 3, 99, 100, 2, 3]);
         map.rollback();
         assert_eq!(map.dense_values(), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn index_map_runs_materialize_above_cap_and_rollback_runs_in_place() {
+        let mut map = IndexMap::default();
+        map.begin();
+        for i in 0..10u32 {
+            map.push_fresh(i + 10);
+        }
+        map.begin();
+        for i in 0..5u32 {
+            map.push_fresh(i + 100);
+        }
+        assert!(map.dense.is_empty() && map.runs.len() == 2);
+        map.rollback();
+        assert!(map.dense.is_empty() && map.runs.len() == 1);
+        assert_eq!(map.next(9), Some(19));
+        assert_eq!(map.next(10), None);
+        map.rollback();
+        assert!(map.dense.is_empty() && map.runs.is_empty() && map.len() == 0);
+        assert_eq!(map.next(0), None);
+
+        // Exceed MAX_INDEX_RUNS by pushing non-consecutive values and verify seamless materialization.
+        for i in 0..(MAX_INDEX_RUNS + 16) {
+            let v = (i as u32).wrapping_mul(3);
+            map.push_fresh(v);
+        }
+        assert!(!map.dense.is_empty() && map.runs.is_empty());
+        assert_eq!(map.len(), MAX_INDEX_RUNS + 16);
+        for i in [0usize, 1, MAX_INDEX_RUNS - 1, MAX_INDEX_RUNS, MAX_INDEX_RUNS + 15] {
+            assert_eq!(map.next(i as u64), Some((i as u32).wrapping_mul(3)));
+        }
     }
 
     #[test]
@@ -4742,7 +4855,7 @@ mod tests {
             state ^= state << 17;
             state
         };
-        let mut saw_identity = false;
+        let mut saw_runs = false;
         let mut saw_materialized = false;
         for _ in 0..4000 {
             let r = next_rand();
@@ -4762,9 +4875,9 @@ mod tests {
                     reference = stack.pop().unwrap();
                     table.rollback();
                 }
-                // Sequential dense append via fresh/push_fresh, mostly identity values.
+                // Sequential dense append via fresh/push_fresh, mostly identity or +1 runs.
                 3..=6 => {
-                    let next_k = (table.identity + table.dense.len()) as u64;
+                    let next_k = table.len() as u64;
                     if next_k < 64 && table.fresh(next_k).is_some() {
                         let value = if (r >> 8) % 5 != 0 {
                             next_k as u32
@@ -4777,7 +4890,7 @@ mod tests {
                         table.push_fresh(value);
                     }
                 }
-                // Arbitrary key insert (in-range, identity-prefix overwrite, gap, or sparse).
+                // Arbitrary key insert (in-range, run overwrite, gap, or sparse).
                 _ => {
                     let k_idx = (r >> 8) as usize % keys.len();
                     let key = keys[k_idx].clone();
@@ -4790,10 +4903,10 @@ mod tests {
                     table.insert(key, value);
                 }
             }
-            if table.identity > 0 {
-                saw_identity = true;
+            if !table.runs.is_empty() {
+                saw_runs = true;
             }
-            if table.identity == 0 && !table.dense.is_empty() {
+            if table.runs.is_empty() && !table.dense.is_empty() {
                 saw_materialized = true;
             }
             for key in &keys {
@@ -4810,7 +4923,7 @@ mod tests {
             }
             // Check dense_values agrees with the dense prefix of the reference map.
             let dense_vals = table.dense_values();
-            assert_eq!(dense_vals.len(), table.identity + table.dense.len());
+            assert_eq!(dense_vals.len(), table.len());
             for (i, &v) in dense_vals.iter().enumerate() {
                 assert_eq!(reference.get(&Index::Small(i as u64)).copied(), Some(v));
             }
@@ -4823,7 +4936,7 @@ mod tests {
                 assert_eq!(table.contains_key(key), reference.contains_key(key));
             }
         }
-        assert!(saw_identity && saw_materialized);
+        assert!(saw_runs && saw_materialized);
     }
 
     #[test]
