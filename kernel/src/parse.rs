@@ -2830,8 +2830,8 @@ fn level_mask_of(levels: &crate::arena::Arena<Univ>, masks: &mut NodeMemo<Option
 
 /// Extract the namespace prefix of `s` (everything before its last `.`), stripping any
 /// `_private.<module>.0.` wrapper so private helper lemmas sort beside the public
-/// declarations in the same namespace. Root-level names with no `.` share the empty
-/// namespace `""` and therefore stay in submission order.
+/// declarations in the same namespace. A root-level name without a `.` (e.g. `Nat`,
+/// `String`) uses itself as its key so it sorts beside its `Nat.*` / `String.*` methods.
 #[inline]
 fn ns_key(s: &str) -> &str {
     let trimmed = if let Some(rest) = s.strip_prefix("_private.") {
@@ -2841,7 +2841,7 @@ fn ns_key(s: &str) -> &str {
     };
     match trimmed.rfind('.') {
         Some(dot) => &trimmed[..dot],
-        None => "",
+        None => trimmed,
     }
 }
 
@@ -4989,22 +4989,21 @@ mod tests {
         assert!(res.is_err(), "Nat literal without Nat must be rejected");
 
         // 5. ns_lex_order sorts by (generation, stripped namespace, original index),
-        // keeping root-level names (empty namespace) in submission order ahead of dotted namespaces.
+        // keeping root-level names beside their dotted children (e.g. `Alpha` beside `Alpha.x`).
         let mut input = input_with(1);
         let prop = input.t.node(Node::Sort(0));
         for name in [
             "Beta.Two.x",
-            "root_b",
             "Alpha.One.Sub.c",
             "Alpha.One.a",
             "_private.Foo.Bar.0.Alpha.One.b",
-            "root_a",
+            "Alpha",
             "Beta.Two.y",
         ] {
             axiom_named(&mut input, name, prop);
         }
         let order = ns_lex_order(&input.jobs, &input.env);
-        assert_eq!(order, vec![1, 5, 3, 4, 2, 0, 6]);
+        assert_eq!(order, vec![4, 2, 3, 1, 0, 5]);
     }
 
     #[test]
