@@ -464,8 +464,14 @@ struct Continuation {
 /// itself. None when it does not (or `old` is absent: the whole subtree is new).
 fn continuation(old: Option<Ref<SimpTrie>>, new: Ref<SimpTrie>) -> Option<Continuation> {
     let n = new.external::<LazyTrie<SimpTheorem>>()?.get();
-    let pending = n.pending.borrow().clone();
-    let p = pending.borrow();
+    let n_frozen = n.frozen_pending.get();
+    let n_live = if n_frozen.is_none() { Some(n.pending.borrow().clone()) } else { None };
+    let n_guard = n_live.as_ref().map(|rc| rc.borrow());
+    let n_entries: &[Entry<lean::MetaSimpTheorem>] = match (n_frozen, &n_guard) {
+        (Some(fp), _) => &fp.entries,
+        (None, Some(g)) => &g.entries,
+        _ => unreachable!(),
+    };
     let new_len = n.len.get();
     let same_base = |b: Option<Ref<'static, SimpTrie>>| match (b, n.base) {
         (None, None) => true,
@@ -478,17 +484,33 @@ fn continuation(old: Option<Ref<SimpTrie>>, new: Ref<SimpTrie>) -> Option<Contin
             let o = o.get();
             let len = o.len.get();
             if !same_base(o.base) || len > new_len { return None; }
-            let op = o.pending.borrow().clone();
-            if !Rc::ptr_eq(&op, &pending) {
-                let q = op.borrow();
-                if !q.entries[..len].iter().zip(&p.entries[..len]).all(|(a, b)| a.0.same(b.0) && a.1.same(b.1)) { return None; }
+            let o_frozen = o.frozen_pending.get();
+            if let (Some(ofp), Some(nfp)) = (o_frozen, n_frozen) {
+                if !std::ptr::eq(ofp, nfp)
+                    && !ofp.entries[..len].iter().zip(&n_entries[..len]).all(|(a, b)| a.0.same(b.0) && a.1.same(b.1))
+                {
+                    return None;
+                }
+            } else if let Some(ofp) = o_frozen {
+                if !ofp.entries[..len].iter().zip(&n_entries[..len]).all(|(a, b)| a.0.same(b.0) && a.1.same(b.1)) {
+                    return None;
+                }
+            } else {
+                let op = o.pending.borrow().clone();
+                let same_rc = n_live.as_ref().is_some_and(|np| Rc::ptr_eq(&op, np));
+                if !same_rc {
+                    let q = op.borrow();
+                    if !q.entries[..len].iter().zip(&n_entries[..len]).all(|(a, b)| a.0.same(b.0) && a.1.same(b.1)) {
+                        return None;
+                    }
+                }
             }
             len
         }
         None if n.base.is_some_and(|b| b.same(old)) => 0,
         None => return None,
     };
-    Some(Continuation { base: n.base, entries: p.entries[..new_len].to_vec(), old_len })
+    Some(Continuation { base: n.base, entries: n_entries[..new_len].to_vec(), old_len })
 }
 
 /// A theorem's key path below the root key.

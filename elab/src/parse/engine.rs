@@ -601,50 +601,66 @@ impl Graph {
         i
     }
     fn compute_info(&mut self, id: Pid) -> Shared<PInfo> {
-        let p = self.node(id).clone();
-        let same = |g: &mut Graph, q: Pid| (*g.info(q)).clone();
-        let info = match p {
+        enum Recurse {
+            Forward(Pid),
+            Node(Name, Pid),
+            Seq(Pid, Pid),
+            Alt(Pid, Pid),
+            Optional(Pid),
+            Many(Pid),
+            SepBy(Pid, Pid, bool),
+        }
+        let rec = match self.node(id) {
             P::Hole(n) => panic!("parser info of {n:?} while it is being defined"),
-            P::Lean(_, _, i) | P::Mk(_, i) => return Shared::from((*i).clone()),
-            P::Pp(_) => PInfo::eps(),
-            P::PpWrap(_, q) | P::SepByIndent { inner: q, .. } | P::LeadingNode { inner: q, .. } | P::TrailingNode { inner: q, .. } => return self.info(q),
-            P::Node(n, q) | P::TrailingNodeAux(n, q) => same(self, q).node(n),
-            P::Alias(q) | P::Atomic(q) | P::Lookahead(q) | P::Many1NoAntiquot(q) | P::TokenWithAntiquot(q) | P::WithPosition(q) | P::WithPositionAfterLinebreak(q) | P::AddQuotDepth(_, q) | P::SuppressInsideQuot(q) | P::WithoutPosition(q) | P::WithForbidden(_, q) | P::WithoutForbidden(q) | P::WithCache(_, q) | P::WithResetCache(q) | P::SetExpected(_, q) | P::Recover(q, _) | P::WithForbiddens(_, q) | P::WithoutVerso(q) | P::WithSetOption(q, _) | P::WithOpen(q, _) => return self.info(q),
-            P::AndThen(a, b) | P::WithAntiquotSuffixSplice(_, a, b) => {
+            P::Lean(_, _, i) | P::Mk(_, i) => return Shared::from((**i).clone()),
+            P::Pp(_) => return Shared::from(PInfo::eps()),
+            P::PpWrap(_, q) | P::SepByIndent { inner: q, .. } | P::LeadingNode { inner: q, .. } | P::TrailingNode { inner: q, .. } => Recurse::Forward(*q),
+            P::Node(n, q) | P::TrailingNodeAux(n, q) => Recurse::Node(*n, *q),
+            P::Alias(q) | P::Atomic(q) | P::Lookahead(q) | P::Many1NoAntiquot(q) | P::TokenWithAntiquot(q) | P::WithPosition(q) | P::WithPositionAfterLinebreak(q) | P::AddQuotDepth(_, q) | P::SuppressInsideQuot(q) | P::WithoutPosition(q) | P::WithForbidden(_, q) | P::WithoutForbidden(q) | P::WithCache(_, q) | P::WithResetCache(q) | P::SetExpected(_, q) | P::Recover(q, _) | P::WithForbiddens(_, q) | P::WithoutVerso(q) | P::WithSetOption(q, _) | P::WithOpen(q, _) => Recurse::Forward(*q),
+            P::AndThen(a, b) | P::WithAntiquotSuffixSplice(_, a, b) => Recurse::Seq(*a, *b),
+            P::OrElse(a, b) | P::WithAntiquot(a, b, _) => Recurse::Alt(*a, *b),
+            P::OptionalNoAntiquot(q) => Recurse::Optional(*q),
+            P::ManyNoAntiquot(q) | P::Many1Unbox(q) => Recurse::Many(*q),
+            P::SepByNoAntiquot { p, sep, one, .. } => Recurse::SepBy(*p, *sep, *one),
+            P::Error(_) | P::CheckPrec(_) | P::CheckLhsPrec(_) | P::SetLhsPrec(_) | P::CheckWsBefore(_) | P::CheckNoWsBefore(_) | P::CheckLinebreakBefore(_) | P::CheckColGe(_) | P::Skip => return Shared::from(PInfo::eps()),
+            // `nodeInfo hygieneInfoKind epsilonInfo`.
+            P::HygieneInfoNoAntiquot(k) => return Shared::from(PInfo::eps().node(*k)),
+            P::SymbolNoAntiquot(s) => return Shared::from(PInfo::new(First::Tokens(vec![*s]), vec![*s])),
+            P::NonReservedSymbolNoAntiquot(s, include_ident) => {
+                let s = TokenStr::new(s);
+                return Shared::from(PInfo::new(First::Tokens(if *include_ident { vec![s, "ident".into()] } else { vec![s] }), Vec::new()));
+            }
+            P::UnicodeSymbolNoAntiquot(pair) => {
+                let (s, a) = (TokenStr::new(&pair.0), TokenStr::new(&pair.1));
+                return Shared::from(PInfo::new(First::Tokens(vec![s, a]), vec![s, a]));
+            }
+            P::Lit(lit) => return Shared::from(PInfo::atomic(&lit.key)),
+            P::HexnumNoAntiquot => return Shared::from(PInfo::atomic("hexnum")),
+            P::IdentNoAntiquot | P::IdentEq(_) => return Shared::from(PInfo::atomic("ident")),
+            P::FieldIdxFn => return Shared::from(PInfo::atomic("fieldIdx")),
+            P::WithoutInfo(_) | P::RawIdentNoAntiquot | P::ErrorAtSavedPos(..) | P::NotFollowedBy(..) | P::CheckColEq(_) | P::CheckColGt(_) | P::CheckLineEq(_) | P::CheckNoImmediateColon | P::Eoi | P::Category(..) | P::PushNone | P::CommentBody | P::Unsupported(_) | P::IfVerso(..) | P::TakeUntil(_) | P::TakeWhile(_) | P::Ch(..) | P::Raw(..) | P::FinishCommentBlock(..) | P::CheckStackTop(..) | P::InterpolatedStr(_) | P::ParserOfStack(..) => return Shared::from(PInfo::unknown()),
+        };
+        let same = |g: &mut Graph, q: Pid| (*g.info(q)).clone();
+        let info = match rec {
+            Recurse::Forward(q) => return self.info(q),
+            Recurse::Node(n, q) => same(self, q).node(n),
+            Recurse::Seq(a, b) => {
                 let (a, b) = (same(self, a), same(self, b));
                 PInfo { first: a.first.seq(b.first), tokens: cat(a.tokens, b.tokens), kinds: cat(b.kinds, a.kinds) }
             }
-            P::OrElse(a, b) | P::WithAntiquot(a, b, _) => {
+            Recurse::Alt(a, b) => {
                 let (a, b) = (same(self, a), same(self, b));
                 PInfo { first: a.first.merge(b.first), tokens: cat(a.tokens, b.tokens), kinds: cat(b.kinds, a.kinds) }
             }
-            P::OptionalNoAntiquot(q) => {
+            Recurse::Optional(q) => {
                 let i = same(self, q);
                 PInfo { first: i.first.to_optional(), ..i }
             }
-            P::ManyNoAntiquot(q) | P::Many1Unbox(q) => PInfo { first: First::Unknown, ..same(self, q) },
-            P::SepByNoAntiquot { p, sep, one, .. } => {
+            Recurse::Many(q) => PInfo { first: First::Unknown, ..same(self, q) },
+            Recurse::SepBy(p, sep, one) => {
                 let (a, b) = (same(self, p), same(self, sep));
                 PInfo { first: if one { a.first } else { First::Unknown }, tokens: cat(a.tokens, b.tokens), kinds: cat(b.kinds, a.kinds) }
             }
-            P::Error(_) | P::CheckPrec(_) | P::CheckLhsPrec(_) | P::SetLhsPrec(_) | P::CheckWsBefore(_) | P::CheckNoWsBefore(_) | P::CheckLinebreakBefore(_) | P::CheckColGe(_) | P::Skip => PInfo::eps(),
-            // `nodeInfo hygieneInfoKind epsilonInfo`.
-            P::HygieneInfoNoAntiquot(k) => PInfo::eps().node(k),
-            P::SymbolNoAntiquot(s) => PInfo::new(First::Tokens(vec![s]), vec![s]),
-            P::NonReservedSymbolNoAntiquot(s, include_ident) => {
-                let s = TokenStr::new(&s);
-                PInfo::new(First::Tokens(if include_ident { vec![s, "ident".into()] } else { vec![s] }), Vec::new())
-            }
-            P::UnicodeSymbolNoAntiquot(pair) => {
-                let (s, a) = pair;
-                let (s, a) = (TokenStr::new(&s), TokenStr::new(&a));
-                PInfo::new(First::Tokens(vec![s, a]), vec![s, a])
-            }
-            P::Lit(lit) => PInfo::atomic(&lit.key),
-            P::HexnumNoAntiquot => PInfo::atomic("hexnum"),
-            P::IdentNoAntiquot | P::IdentEq(_) => PInfo::atomic("ident"),
-            P::FieldIdxFn => PInfo::atomic("fieldIdx"),
-            P::WithoutInfo(_) | P::RawIdentNoAntiquot | P::ErrorAtSavedPos(..) | P::NotFollowedBy(..) | P::CheckColEq(_) | P::CheckColGt(_) | P::CheckLineEq(_) | P::CheckNoImmediateColon | P::Eoi | P::Category(..) | P::PushNone | P::CommentBody | P::Unsupported(_) | P::IfVerso(..) | P::TakeUntil(_) | P::TakeWhile(_) | P::Ch(..) | P::Raw(..) | P::FinishCommentBlock(..) | P::CheckStackTop(..) | P::InterpolatedStr(_) | P::ParserOfStack(..) => PInfo::unknown(),
         };
         Shared::from(info)
     }

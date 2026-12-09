@@ -55,6 +55,16 @@ impl<C: Core + 'static> Default for Parsing<C> {
     }
 }
 
+impl<C: Core + 'static> Parsing<C> {
+    pub(super) fn layer_for_lane(&mut self) {
+        let old_native = std::mem::replace(&mut self.native, Rc::default());
+        let old_ctxs = std::mem::take(&mut self.ctxs);
+        let old_tokens = self.tokens.take();
+        let old_aliases = self.aliases.take();
+        std::mem::forget((old_native, old_ctxs, old_tokens, old_aliases));
+    }
+}
+
 lean_rt::prim! {
     /// `Leap.nativeParserFn (id : @&) (c : @&) (s : @&)`.
     fn native_parser_fn[C: Core](rt: H<C>) for lean_rt::overrides::LeapNativeParserFn => (id, c, s) -> Obj {

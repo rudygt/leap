@@ -359,6 +359,98 @@ pub fn before_fork() {
         }
     }
 
+    // Also exclude populated 64 KiB level-2 `_mi_page_map` submaps covering the high Linux `mmap`
+    // region (`>= 0x4000_0000_0000`), where fresh lane OS mappings register their pages. All
+    // zygote arenas (`0x2000...`) and their submaps remain watched.
+    let mut pm_base = 0usize;
+    for line in maps.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(range), Some(perms)) = (parts.next(), parts.next()) else { continue };
+        if perms != "rw-p" { continue; }
+        let (_off, _dev, _ino) = (parts.next(), parts.next(), parts.next());
+        let path = parts.next().unwrap_or("");
+        if path != "[anon:mimalloc]" { continue; }
+        let Some((a, b)) = range.split_once('-') else { continue };
+        let (Ok(s), Ok(e)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)) else { continue };
+        let l = e.saturating_sub(s);
+        if l >= 0x21_0000 && s >= 0x4000_0000_0000 {
+            let mut off = 0usize;
+            while off + 0x21_0000 <= l {
+                let pm = s + off;
+                // SAFETY: `pm..pm + 8` lies within a readable `rw-p` VMA owned by this process.
+                if unsafe { *(pm as *const usize) } == pm.wrapping_add(0x20_0000) {
+                    pm_base = pm;
+                    break;
+                }
+                off += 0x1_0000;
+            }
+        }
+        if pm_base != 0 { break; }
+    }
+    if pm_base != 0 {
+        // Use `mincore` on the 2 MiB `_mi_page_map` (512 pages) so we only inspect already-resident
+        // pages without faulting in demand-zero pages, and collect every populated 64 KiB level-2
+        // submap covering the high Linux `mmap` region (`>= 0x4000_0000_0000`, `idx >= 0x20000`).
+        const PM_PAGES: usize = 0x20_0000 / PAGE_SIZE;
+        const HIGH_START_PAGE: usize = ((0x4000_0000_0000usize >> 29) * size_of::<usize>()) / PAGE_SIZE;
+        let mut vec = [0u8; PM_PAGES];
+        // SAFETY: `pm_base..pm_base + 0x20_0000` is a valid page-aligned VMA of `PM_PAGES` pages.
+        let rc = unsafe { libc::mincore(pm_base as *mut libc::c_void, 0x20_0000, vec.as_mut_ptr()) };
+        let mut submaps: Vec<(usize, usize)> = Vec::new();
+        if rc == 0 {
+            for page in HIGH_START_PAGE..PM_PAGES {
+                if (vec[page] & 1) == 0 {
+                    continue;
+                }
+                let base_ptr = (pm_base + page * PAGE_SIZE) as *const usize;
+                for slot in 0..(PAGE_SIZE / size_of::<usize>()) {
+                    // SAFETY: `base_ptr.add(slot)` lies within a resident page of `_mi_page_map`.
+                    let sub = unsafe { *base_ptr.add(slot) };
+                    if sub != 0 {
+                        submaps.push((sub, sub + 0x1_0000));
+                    }
+                }
+            }
+        }
+        submaps.sort_unstable();
+        submaps.dedup();
+        for (ex_lo, ex_hi) in submaps {
+            let mut i = 0;
+            while i < nranges {
+                let r = state.ranges[i];
+                if r.kind == 0 && overlaps(r.start, r.end, ex_lo, ex_hi) {
+                    let cut_lo = r.start.max(ex_lo);
+                    let cut_hi = r.end.min(ex_hi);
+                    watched_bytes = watched_bytes.saturating_sub(cut_hi - cut_lo);
+                    excluded_bytes += cut_hi - cut_lo;
+                    let left = (r.start, cut_lo);
+                    let right = (cut_hi, r.end);
+                    match (left.1 > left.0, right.1 > right.0) {
+                        (true, true) => {
+                            state.ranges[i] = WatchedRange { start: left.0, end: left.1, kind: r.kind, _pad: [0; 7] };
+                            if nranges < MAX_RANGES {
+                                state.ranges[nranges] = WatchedRange { start: right.0, end: right.1, kind: r.kind, _pad: [0; 7] };
+                                nranges += 1;
+                            }
+                        }
+                        (true, false) => {
+                            state.ranges[i] = WatchedRange { start: left.0, end: left.1, kind: r.kind, _pad: [0; 7] };
+                        }
+                        (false, true) => {
+                            state.ranges[i] = WatchedRange { start: right.0, end: right.1, kind: r.kind, _pad: [0; 7] };
+                        }
+                        (false, false) => {
+                            nranges -= 1;
+                            state.ranges[i] = state.ranges[nranges];
+                            continue;
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+
     state.nranges = nranges;
     state.watched_bytes = watched_bytes;
 

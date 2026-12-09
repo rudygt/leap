@@ -20,7 +20,7 @@ im = { version = "15", features = ["serde"] }
 memmap2 = "0.9"
 bytemuck = { version = "1", features = ["derive", "extern_crate_alloc"] }
 smallvec = "1"
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "0.1", default-features = false, features = ["override"] }
 libc = "0.2"
 sha2 = "0.10"
 tar = "0.4"

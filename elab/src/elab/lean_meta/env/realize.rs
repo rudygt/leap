@@ -19,6 +19,8 @@ pub(super) enum Kept {
 
 #[derive(Default)]
 pub(super) struct Scopes {
+    /// Inherited zygote contexts in a forked lane (read-only; always empty in the zygote).
+    zygote_contexts: Vec<Weak<Context>>,
     contexts: Vec<Weak<Context>>,
     free_contexts: Vec<usize>,
     expired: Rc<std::cell::RefCell<Vec<usize>>>,
@@ -352,8 +354,7 @@ pub(super) fn certify_imported_pair<C: Core>(rt: &mut Rt<H<C>>, entries: Ref<'_>
 impl Scopes {
     pub(super) fn layer_for_lane(&mut self) {
         self.objects.layer_for_lane();
-        let fresh_contexts = self.contexts.clone();
-        let old_contexts = std::mem::replace(&mut self.contexts, fresh_contexts);
+        let old_contexts = std::mem::replace(&mut self.zygote_contexts, std::mem::take(&mut self.contexts));
         let old_free = std::mem::take(&mut self.free_contexts);
         let old_expired = std::mem::replace(&mut self.expired, Rc::new(std::cell::RefCell::new(Vec::new())));
         let old_retired = std::mem::replace(&mut self.retired, Rc::new(std::cell::RefCell::new(Vec::new())));
@@ -368,7 +369,9 @@ impl Scopes {
     }
 
     pub(super) fn objects_mut(&mut self) -> &mut super::super::handles::Objects { &mut self.objects }
-    pub(super) fn retained_contexts(&self) -> usize { self.contexts.iter().filter(|c| c.strong_count() > 0).count() }
+    pub(super) fn retained_contexts(&self) -> usize {
+        self.zygote_contexts.iter().chain(&self.contexts).filter(|c| c.strong_count() > 0).count()
+    }
     pub(super) fn end_declaration(&mut self) { self.objects.end_declaration(); }
     pub(super) fn active(&self) -> usize { self.active }
     pub(super) fn finish_initializers(&mut self, module: Name) { self.imported.remove(&module.0); }
@@ -394,10 +397,14 @@ impl Scopes {
                 self.queries.retain(|k, _| k.0 != id);
             }
             for id in expired {
-                debug_assert_eq!(self.contexts[id - 1].strong_count(), 0);
+                if id <= self.zygote_contexts.len() {
+                    continue;
+                }
+                let local = id - 1 - self.zygote_contexts.len();
+                debug_assert_eq!(self.contexts[local].strong_count(), 0);
                 // Weak references keep the entire Context allocation reserved after its fields die.
                 // No native environment field can refer to the slot once the last context owner dies.
-                self.contexts[id - 1] = Weak::new();
+                self.contexts[local] = Weak::new();
                 self.free_contexts.push(id);
             }
             let retired = std::mem::take(&mut *self.retired.borrow_mut());
@@ -427,7 +434,12 @@ impl Scopes {
         Root { id, context: Some(self.context(id)), const2modidx: std::cell::OnceCell::new(), retired: Some(self.retired.clone()), retired_objects: None }
     }
     fn context(&self, id: usize) -> Rc<Context> {
-        self.contexts[id - 1].upgrade().expect("a referenced realization context")
+        let slot = if id <= self.zygote_contexts.len() {
+            &self.zygote_contexts[id - 1]
+        } else {
+            &self.contexts[id - 1 - self.zygote_contexts.len()]
+        };
+        slot.upgrade().expect("a referenced realization context")
     }
     fn modules(&self, id: usize, retired_objects: &Rc<std::cell::RefCell<Vec<State>>>) -> Obj {
         if id == 0 {
@@ -641,10 +653,13 @@ fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: boo
 /// A new context in a free slot of the registry, which holds it weakly.
 fn register_context<C: Core>(rt: &mut Rt<H<C>>, context: impl FnOnce(ContextSlot) -> Context) -> Rc<Context> {
     let scopes = &mut rt.host.exts.realizations;
-    let id = scopes.free_contexts.pop().unwrap_or(scopes.contexts.len() + 1);
+    let base = scopes.zygote_contexts.len();
+    let id = scopes.free_contexts.pop().unwrap_or(base + scopes.contexts.len() + 1);
     let context = Rc::new(context(ContextSlot { id, expired: scopes.expired.clone() }));
-    if id <= scopes.contexts.len() {
-        scopes.contexts[id - 1] = Rc::downgrade(&context);
+    debug_assert!(id > base, "lane reusing a zygote context slot");
+    let local = id - 1 - base;
+    if local < scopes.contexts.len() {
+        scopes.contexts[local] = Rc::downgrade(&context);
     } else {
         scopes.contexts.push(Rc::downgrade(&context));
     }
