@@ -24,8 +24,8 @@ Thread ids are `thread:delegated-task:command%3Amcp%3A<parent>%3Adelegate-task%3
 |---|---|---|---|
 | Reviewer Fable | claude-fable-5-2 | `37d3bf6e…/ac4f0e30-22fd-4a3a-9353-10cdcc6cda79` | — |
 | Reviewer Astra | antigravity-2 gemini-4-neon high | `37d3bf6e…/c951782d-757b-4386-bc1c-f81319039fb7` | — |
-| Writer 2a (stateful layer, host) | antigravity-2 gemini-4-neon high | `3e86102d…/2d108207-60dc-4605-8802-e31317c6ef5b` | `bx_t6mds7jz` |
-| Prover 2b (term store, Rep) | Claude Opus 5.5 | `3e86102d…/91bedd99-97f4-4aea-80a5-cbb33e86d9e9` | `bx_t6mds7jz` |
+| Writer 2a (stateful layer, host) | antigravity-2 gemini-4-neon high | `3e86102d…/2d108207-60dc-4605-8802-e31317c6ef5b` | `bx_zux2amrd` (xlarge) |
+| Prover 2b (term store, Rep) | Claude Opus 5.5 | `3e86102d…/91bedd99-97f4-4aea-80a5-cbb33e86d9e9` | `bx_zux2amrd` (xlarge) |
 | Writer wave 1 (inductive, M3) | antigravity-2 gemini-4-neon high | `a7c380e0…/9ae44238-92bc-4f94-892c-b46a366ff5aa` | `bx_68r2wyua` |
 | Prover 1c | Claude Opus 5.5 | `5eba6058…/752ed2ad-4113-42d1-a9be-f4273344924a` | `bx_68r2wyua` |
 | W3 (extraction, host generator, gates) | Claude | `46c6e8ad…/9963b1db-b438-4f26-a2aa-9b0ec7e94696` | `bx_uuagwf4u`, `bx_by5gqtzm` |
