@@ -2409,8 +2409,8 @@ impl<'a> Internalizer<'a> {
                 LinearPrefix::Uset(fv, i, y) => Obj::<LcnfCode>::uset(fv, i, y, tail),
                 LinearPrefix::Sset(fv, i, off, y, ty) => Obj::<LcnfCode>::sset(fv, i, off, y, ty, tail),
                 LinearPrefix::SetTag(fv, cidx) => Obj::<LcnfCode>::set_tag(fv, cidx, tail),
-                LinearPrefix::Inc(fv, n, chk, per) => Obj::<LcnfCode>::inc(fv, n, chk, per, tail),
-                LinearPrefix::Dec(fv, n, chk, per, objs) => Obj::<LcnfCode>::dec(fv, n, chk, per, objs, tail),
+                LinearPrefix::Inc(fv, n, chk, per) => (Obj::<LcnfCode>::inc)(fv, n, chk, per, tail),
+                LinearPrefix::Dec(fv, n, chk, per, objs) => (Obj::<LcnfCode>::dec)(fv, n, chk, per, objs, tail),
                 LinearPrefix::Del(fv) => Obj::<LcnfCode>::del(fv, tail),
             };
         }
@@ -2453,11 +2453,11 @@ impl<'a> Internalizer<'a> {
             }
             LcnfCodeDeclView::Inc(x) => {
                 let Some(fv) = self.norm_fvar(x.fvar_id()) else { return Ok(None); };
-                Obj::<LcnfCodeDecl>::inc(fv, x.n().to_owned(), x.check(), x.persistent())
+                (Obj::<LcnfCodeDecl>::inc)(fv, x.n().to_owned(), x.check(), x.persistent())
             }
             LcnfCodeDeclView::Dec(x) => {
                 let Some(fv) = self.norm_fvar(x.fvar_id()) else { return Ok(None); };
-                Obj::<LcnfCodeDecl>::dec(fv, x.n().to_owned(), x.check(), x.persistent(), x.objs().to_owned())
+                (Obj::<LcnfCodeDecl>::dec)(fv, x.n().to_owned(), x.check(), x.persistent(), x.objs().to_owned())
             }
             LcnfCodeDeclView::Del(x) => {
                 let Some(fv) = self.norm_fvar(x.fvar_id()) else { return Ok(None); };
@@ -3673,7 +3673,7 @@ impl ElimDeadCtx {
                     cur = if cur.borrow().same(c.k()) {
                         orig
                     } else {
-                        Obj::<LcnfCode>::inc(
+                        (Obj::<LcnfCode>::inc)(
                             c.fvar_id().to_owned(),
                             c.n().to_owned(),
                             c.check(),
@@ -3688,7 +3688,7 @@ impl ElimDeadCtx {
                     cur = if cur.borrow().same(c.k()) {
                         orig
                     } else {
-                        Obj::<LcnfCode>::dec(
+                        (Obj::<LcnfCode>::dec)(
                             c.fvar_id().to_owned(),
                             c.n().to_owned(),
                             c.check(),
@@ -5328,8 +5328,8 @@ impl IrNormCtx {
                 Frame::Uset { x, i, y } => Obj::<IrFnBody>::uset(x, i, y, cur),
                 Frame::Sset { x, i, offset, y, ty } => Obj::<IrFnBody>::sset(x, i, offset, y, ty, cur),
                 Frame::SetTag { x, cidx } => Obj::<IrFnBody>::set_tag(x, cidx, cur),
-                Frame::Inc { x, n, c, persistent } => Obj::<IrFnBody>::inc(x, n, c, persistent, cur),
-                Frame::Dec { x, n, c, persistent } => Obj::<IrFnBody>::dec(x, n, c, persistent, cur),
+                Frame::Inc { x, n, c, persistent } => (Obj::<IrFnBody>::inc)(x, n, c, persistent, cur),
+                Frame::Dec { x, n, c, persistent } => (Obj::<IrFnBody>::dec)(x, n, c, persistent, cur),
                 Frame::Del { x } => Obj::<IrFnBody>::del(x, cur),
             };
         }
@@ -8456,7 +8456,7 @@ impl ExplicitRcCtx {
         }
         let info = self.var_map[id as usize].as_ref()?;
         let fv = self.id_to_fvar[id as usize].clone();
-        Some(Obj::<LcnfCode>::inc(fv, Obj::of_u64(n), !info.is_definite_ref, info.persistent, k))
+        Some((Obj::<LcnfCode>::inc)(fv, Obj::of_u64(n), !info.is_definite_ref, info.persistent, k))
     }
 
     #[inline]
@@ -8466,7 +8466,7 @@ impl ExplicitRcCtx {
         match &info.ctor_info {
             Some(ci) => {
                 if !ctor_info_is_scalar(ci.borrow()) {
-                    Some(Obj::<LcnfCode>::dec(
+                    Some((Obj::<LcnfCode>::dec)(
                         fv,
                         Obj::of_u64(1),
                         false,
@@ -8478,7 +8478,7 @@ impl ExplicitRcCtx {
                     Some(k)
                 }
             }
-            None => Some(Obj::<LcnfCode>::dec(
+            None => Some((Obj::<LcnfCode>::dec)(
                 fv,
                 Obj::of_u64(1),
                 !info.is_definite_ref,
@@ -9104,8 +9104,8 @@ impl PushItem {
             PushItem::Oset(fv, i, y) => Obj::<LcnfCode>::oset(fv, i, y, k),
             PushItem::Uset(fv, i, y) => Obj::<LcnfCode>::uset(fv, i, y, k),
             PushItem::Sset(fv, i, off, y, ty) => Obj::<LcnfCode>::sset(fv, i, off, y, ty, k),
-            PushItem::Inc(fv, n, chk, pers) => Obj::<LcnfCode>::inc(fv, n, chk, pers, k),
-            PushItem::Dec(fv, n, chk, pers, objs) => Obj::<LcnfCode>::dec(fv, n, chk, pers, objs, k),
+            PushItem::Inc(fv, n, chk, pers) => (Obj::<LcnfCode>::inc)(fv, n, chk, pers, k),
+            PushItem::Dec(fv, n, chk, pers, objs) => (Obj::<LcnfCode>::dec)(fv, n, chk, pers, objs, k),
             PushItem::Del(fv) => Obj::<LcnfCode>::del(fv, k),
             PushItem::SetTag(fv, cidx) => Obj::<LcnfCode>::set_tag(fv, cidx, k),
         }

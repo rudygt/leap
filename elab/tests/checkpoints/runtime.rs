@@ -325,13 +325,14 @@ fn lazy_value_roots_preserve_identity_across_app_spine_and_grind() {
 /// depth reached.
 #[test]
 fn a_typeclass_loop_stops_at_its_budget_in_bounded_memory() {
-    let project = fixture(&[("CompPoly", include_str!("../fixtures/typeclass_loop_stops_at_its_budget.lean"))]);
+    let module = "CompPoly.Data.Classes.LawfulBEq";
+    let project = fixture_on_stock(&[(module, include_str!("../fixtures/typeclass_loop_stops_at_its_budget.lean"))], &[module]);
     let out = project.0.join("out");
-    let stderr = run_build(&project, &out, "CompPoly", &[]);
-    let messages = std::fs::read_to_string(out.join("CompPoly.messages")).unwrap_or_default();
+    let stderr = run_build(&project, &out, module, &[]);
+    let messages = std::fs::read_to_string(out.join(format!("{module}.messages"))).unwrap_or_default();
     assert!(messages.contains("(deterministic) timeout at `typeclass`, maximum number of heartbeats (20000) has been reached"),
         "{messages}\n{stderr}");
-    let row = rows(&out).into_iter().find(|r| r["module"] == "CompPoly").unwrap_or_else(|| panic!("no status row\n{stderr}"));
+    let row = rows(&out).into_iter().find(|r| r["module"] == module).unwrap_or_else(|| panic!("no status row\n{stderr}"));
     let peak = row["memory"]["peakPrivate"].as_u64().unwrap_or_else(|| panic!("no peak memory: {row}"));
     assert!(peak < 2 << 30, "peak private memory {peak} bytes\n{row}");
 }
