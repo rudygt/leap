@@ -291,7 +291,14 @@ impl Cache {
                 Binding::Missing => (Kind::Missing, false),
                 Binding::Alias(g) if valid(&g) => (Kind::Alias(g), false),
                 Binding::Expand(g) if valid(&g) => (Kind::Expand(g), false),
-                Binding::Registered => rt.registered_kind(name),
+                Binding::Registered => {
+                    let (kind, host) = rt.registered_kind(name);
+                    if matches!(kind, Kind::Missing) && source.erase().tag() == 0 {
+                        (Kind::Ir, false)
+                    } else {
+                        (kind, host)
+                    }
+                },
                 Binding::Alias(_) | Binding::Expand(_) => return Ok(None),
             };
             // These immutable mappings outlive the interpreter.
@@ -329,7 +336,9 @@ impl Cache {
         let mut rows = Vec::with_capacity(rt.fns.len());
         for (id, f) in rt.fns.iter().enumerate() {
             let binding = match f.kind {
-                Kind::Ir => Binding::Ir, Kind::Prim(..) => Binding::Registered,
+                Kind::Ir => Binding::Ir,
+                Kind::Prim(..) if rt.is_guarded(f.name) => Binding::Ir,
+                Kind::Prim(..) => Binding::Registered,
                 // A C function's address is this process's: the next one finds it again.
                 Kind::Missing | Kind::Foreign(_) => Binding::Missing,
                 Kind::Alias(g) => Binding::Alias(g), Kind::Expand(g) => Binding::Expand(g),
