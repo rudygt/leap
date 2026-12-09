@@ -1607,6 +1607,12 @@ impl<H: Host> Rt<H> {
     }
 
     /// A locally added or replaced constant whose value this runtime has already computed.
+    /// Whether 0-arity function `f` already has a cached constant value in `self.entry`.
+    #[inline(always)]
+    pub fn is_cached_const(&self, f: u32) -> bool {
+        matches!(self.entry.get(f as usize), Some(Entry::Const(_) | Entry::ConstShared(_)))
+    }
+
     pub fn has_local_constant_value(&self, f: u32) -> bool {
         let id = f as usize;
         self.is_constant(f) && (id >= self.fns.imported_len() || self.fns.is_changed(id))

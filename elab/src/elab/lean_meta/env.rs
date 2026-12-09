@@ -241,9 +241,11 @@ struct StateReadMemo {
     versions_gen: u64,
     checked_views_len: usize,
     frozen_lsp_len: usize,
+    version_record_rev: usize,
     version_is_plain: bool,
     version_has_overflow: bool,
     version_present: [u64; STATE_MEMO_WORDS],
+    version_slots: Vec<Option<State>>,
 }
 
 impl Default for StateReadMemo {
@@ -260,9 +262,11 @@ impl Default for StateReadMemo {
             versions_gen: u64::MAX,
             checked_views_len: usize::MAX,
             frozen_lsp_len: usize::MAX,
+            version_record_rev: usize::MAX,
             version_is_plain: false,
             version_has_overflow: true,
             version_present: [0; STATE_MEMO_WORDS],
+            version_slots: Vec::new(),
         }
     }
 }
@@ -273,6 +277,8 @@ impl StateReadMemo {
         self.base_slots.clear();
         self.version = usize::MAX;
         self.versions_gen = u64::MAX;
+        self.version_record_rev = usize::MAX;
+        self.version_slots.clear();
     }
 }
 
@@ -1309,6 +1315,8 @@ pub struct Exts {
     /// avoiding repeated string/table lookups and `project` scans in `LCNF.getDeclCore?`.
     compiler_entries_mod: Option<Name>,
     compiler_entries_cache: FxHashMap<(usize, usize), (Option<Ref<'static>>, Option<Ref<'static>>)>,
+    eval_const_by_addr: FxHashMap<usize, (u32, Obj)>,
+    eval_const_by_fn: FxHashMap<u32, Obj>,
     /// The shared static closure `ofOLeanEntry := fun _ a => return a` of `registerSimpleScopedEnvExtension`,
     /// self-verified at registration time so `scoped_state` skips identity `rt.apply` round-trips.
     simple_scoped_decode: Option<usize>,
@@ -7956,6 +7964,8 @@ pub fn on_zygote_restore<C: Core>(rt: &mut Rt<H<C>>, module: &str, warmed_parser
     rt.host.exts.compiler_entries.clear_module_cache();
     rt.host.exts.compiler_entries_mod = None;
     rt.host.exts.compiler_entries_cache.clear();
+    rt.host.exts.eval_const_by_addr.clear();
+    rt.host.exts.eval_const_by_fn.clear();
     rt.host.exts.ir_states.clear();
     rt.host.exts.import_states.clear();
     rt.host.exts.server_states.clear();
@@ -8037,6 +8047,8 @@ fn enter_module_resolved<C: Core>(
     rt.host.exts.compiler_entries.clear_module_cache();
     rt.host.exts.compiler_entries_mod = None;
     rt.host.exts.compiler_entries_cache.clear();
+    rt.host.exts.eval_const_by_addr.clear();
+    rt.host.exts.eval_const_by_fn.clear();
     rt.host.exts.ir_states.clear();
     rt.host.exts.import_states.clear();
     rt.host.exts.server_states.clear();
@@ -8105,6 +8117,8 @@ fn forget_states<C: Core>(rt: &mut Rt<H<C>>) {
     rt.host.exts.compiler_entries.clear_module_cache();
     rt.host.exts.compiler_entries_mod = None;
     rt.host.exts.compiler_entries_cache.clear();
+    rt.host.exts.eval_const_by_addr.clear();
+    rt.host.exts.eval_const_by_fn.clear();
     rt.host.exts.retired.clear();
     rt.host.exts.retired_views.clear();
     rt.host.exts.discarded.clear();
@@ -9713,6 +9727,8 @@ fn single_module_imported_entries<C: Core>(
     let i = ext_idx(ext);
     if rt.host.exts.compiler_entries_mod != Some(current_mod) {
         rt.host.exts.compiler_entries_cache.clear();
+    rt.host.exts.eval_const_by_addr.clear();
+    rt.host.exts.eval_const_by_fn.clear();
         rt.host.exts.compiler_entries_mod = Some(current_mod);
     }
     if let Some(&cached) = rt.host.exts.compiler_entries_cache.get(&(i, module_idx)) {
@@ -10257,20 +10273,34 @@ lean_rt::prim! {
 }
 
 #[inline]
-fn ensure_state_memo_version(exts: &mut Exts, v: usize, active: usize) {
+fn ensure_state_memo_version(exts: &mut Exts, v: usize, active: usize, now: usize) {
     let cv_len = exts.checked_views.len();
     let fl_len = exts.frozen_lsp_versions.len();
     let m = &mut exts.state_read_memo;
     if m.version == v
         && m.versions_gen == exts.versions_gen
+        && m.version_record_rev == now
         && m.active_scope == active
         && m.checked_views_len == cv_len
         && m.frozen_lsp_len == fl_len
     {
         return;
     }
+    // Clear previously populated version_slots using the old bitset.
+    for (w, &bits) in m.version_present.iter().enumerate() {
+        let mut b = bits;
+        while b != 0 {
+            let tz = b.trailing_zeros() as usize;
+            let idx = (w << 6) | tz;
+            if let Some(slot) = m.version_slots.get_mut(idx) {
+                *slot = None;
+            }
+            b &= b - 1;
+        }
+    }
     m.version = v;
     m.versions_gen = exts.versions_gen;
+    m.version_record_rev = now;
     m.checked_views_len = cv_len;
     m.frozen_lsp_len = fl_len;
     m.version_present = [0; STATE_MEMO_WORDS];
@@ -10288,10 +10318,17 @@ fn ensure_state_memo_version(exts: &mut Exts, v: usize, active: usize) {
             m.version_is_plain = false;
             return;
         }
-        for &k in exts.versions[v - 1].keys() {
+        let check_rec = scope == active && exts.version_records[v - 1].earliest < now;
+        for (&k, s) in exts.versions[v - 1].iter() {
             let word = k >> 6;
             if word < STATE_MEMO_WORDS {
                 m.version_present[word] |= 1u64 << (k & 63);
+                if !check_rec || exts.version_records[v - 1].of(k) >= now {
+                    if m.version_slots.len() <= k {
+                        m.version_slots.resize(k + 1, None);
+                    }
+                    m.version_slots[k] = Some(s.clone());
+                }
             } else {
                 m.version_has_overflow = true;
             }
@@ -10332,12 +10369,17 @@ fn with_persistent_state_fast<C: Core, T>(
         && exts.base.ptr_eq(&exts.state_read_memo.base_snap)
         && crate::shared::Shared::ptr_eq(&exts.scope_log, &exts.state_read_memo.scope_log_snap);
     if base_ok {
-        ensure_state_memo_version(exts, v, active);
+        ensure_state_memo_version(exts, v, active, now);
         let m = &exts.state_read_memo;
         if m.version_is_plain && !m.version_has_overflow {
             let word = i >> 6;
-            if word < STATE_MEMO_WORDS && (m.version_present[word] & (1u64 << (i & 63))) == 0 {
-                if let Some(Some(s)) = m.base_slots.get(i) {
+            if word < STATE_MEMO_WORDS {
+                if (m.version_present[word] & (1u64 << (i & 63))) == 0 {
+                    if let Some(Some(s)) = m.base_slots.get(i) {
+                        let r = s.ref_handle().field(1);
+                        return Some(f(if simple { r.field(1) } else { r }));
+                    }
+                } else if let Some(Some(s)) = m.version_slots.get(i) {
                     let r = s.ref_handle().field(1);
                     return Some(f(if simple { r.field(1) } else { r }));
                 }
@@ -10623,7 +10665,9 @@ fn declaration_entry<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>, env: Env<'_>, nam
         let ei = ext_idx(ext.field(0));
         if rt.host.exts.decl_entries_mod != Some(module) {
             rt.host.exts.decl_entries_cache.clear();
-    rt.host.exts.compiler_entries.clear_module_cache();
+            rt.host.exts.compiler_entries.clear_module_cache();
+            rt.host.exts.eval_const_by_addr.clear();
+            rt.host.exts.eval_const_by_fn.clear();
             rt.host.exts.decl_entries_mod = Some(module);
         }
         if let Some(cached) = rt.host.exts.decl_entries_cache.get(&(ei, i)) {
@@ -11111,6 +11155,33 @@ lean_rt::prim! {
 /// `evalConstCore` of `n` in `env` (both borrowed). Evaluation errors are `Except.error` values;
 /// interpreter failures remain traps.
 pub(super) fn eval_const_at<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, n: Ref<'_, lean::Name>) -> R<Obj> {
+    if super::file_build() && rt.host.has_elab() && rt.elab().module != Name::ANON {
+        let checked = Env::resolve(rt, env)?;
+        let id = checked.scope();
+        let env_ok = checked.engine()
+            && !lean_states(checked.exts())
+            && (id == 0
+                || rt.host.exts.realizations.active() == id
+                || realize::context_module(rt, id) == rt.elab().module);
+        if env_ok {
+            if n.erase().is_persistent()
+                && let Some(&(f, ref v)) = rt.host.exts.eval_const_by_addr.get(&n.addr())
+                && (rt.host.exts.lane_mode || !rt.host.exts.resolved_ir.contains_key(&f))
+            {
+                return Ok(some_obj(v.clone()));
+            }
+            if let Some(f) = rt.find_name(n)
+                && (rt.host.exts.lane_mode || !rt.host.exts.resolved_ir.contains_key(&f))
+                && let Some(v) = rt.host.exts.eval_const_by_fn.get(&f)
+            {
+                let v = v.clone();
+                if n.erase().is_persistent() {
+                    rt.host.exts.eval_const_by_addr.insert(n.addr(), (f, v.clone()));
+                }
+                return Ok(some_obj(v));
+            }
+        }
+    }
     // The functions it runs take their IR from `env` when the runtime lacks it (`Host::resolve`).
     rt.host.eval_envs.push(State::of(env));
     let r = eval_const_in(rt, env, n);
@@ -11381,9 +11452,10 @@ fn is_imported_for_eval<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, n: Ref<'_, lea
 
 fn eval_const_in<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, n: Ref<'_, lean::Name>) -> R<Obj> {
     let found_f = rt.find_name(n);
-    let direct = super::file_build()
-        && (rt.host.exts.lane_mode || found_f.is_none_or(|f| !rt.host.exts.resolved_ir.contains_key(&f)))
-        && (is_imported_for_eval(rt, env, n)? || same_ir_decl_map_as_base(rt, env)?);
+    let can_direct = super::file_build()
+        && (rt.host.exts.lane_mode || found_f.is_none_or(|f| !rt.host.exts.resolved_ir.contains_key(&f)));
+    let imported_direct = can_direct && is_imported_for_eval(rt, env, n)?;
+    let direct = imported_direct || (can_direct && same_ir_decl_map_as_base(rt, env)?);
     let f = if direct {
         match found_f {
             Some(f) if rt.fns[f as usize].head.is_some() => f,
@@ -11438,9 +11510,19 @@ fn eval_const_in<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, n: Ref<'_, lean::Name
                 let name = rt.fns[boxed as usize].name;
                 load_reachable(rt, env, name)?;
             }
-            super::closure(rt, boxed)?
+            let arity = rt.arity(boxed).ok_or_else(|| Trap(format!("closure of {} without a declaration", rt.name_of(boxed))))?;
+            Obj::closure_of(boxed, arity, Vec::new())
         }
     };
+    if imported_direct
+        && (rt.host.exts.lane_mode || !rt.host.exts.resolved_ir.contains_key(&f))
+        && (rt.arity(f).unwrap_or(0) > 0 || rt.is_cached_const(f))
+    {
+        if n.erase().is_persistent() {
+            rt.host.exts.eval_const_by_addr.insert(n.addr(), (f, v.clone()));
+        }
+        rt.host.exts.eval_const_by_fn.insert(f, v.clone());
+    }
     Ok(some_obj(v))
 }
 /// `runInitAttrForMod` for image `image`, imported as `import` (an `EffectiveImport`, borrowed) into `env` (borrowed)
