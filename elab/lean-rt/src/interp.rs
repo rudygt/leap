@@ -1400,6 +1400,16 @@ impl<H: Host> Rt<H> {
         result
     }
 
+    /// The native function of `f` if its entry dispatches directly to native code.
+    #[inline(always)]
+    pub(crate) fn native_entry(&self, f: u32) -> Option<crate::native::NativeFn> {
+        #[cfg(not(feature = "rc-check"))]
+        if let Some(&Entry::Native(n)) = self.entry.get(f as usize) {
+            return Some(n);
+        }
+        None
+    }
+
     /// Whether `f`'s value is computed and cached (a constant).
     pub(crate) fn is_constant(&self, f: u32) -> bool {
         matches!(self.entry[f as usize], Entry::Const(_) | Entry::ConstShared(_))

@@ -700,7 +700,7 @@ impl<H: Host> Rt<H> {
         for m in &mut st.modules {
             let (d, table) = (m.desc, &mut m.table);
             for k in 0..d.nslots() {
-                let w = table[SLOT_WORDS * k + 1] & !PRIM_BIT;
+                let w = table[SLOT_WORDS * k + 1] & 0xffff_ffff;
                 if w == 0 { continue; }
                 let next = self.fns[w as usize - 1].native.map_or(d.slot_stub(k), NativeFn::direct);
                 if table[SLOT_WORDS * k] != next {

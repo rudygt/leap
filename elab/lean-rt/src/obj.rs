@@ -4002,7 +4002,7 @@ impl<T> Obj<crate::view::Array<T>> {
                 dst_ah.size = n;
                 src_ah.size = 0;
             }
-            drop(self);
+            self.erase().del();
             dst
         } else {
             if marked {
