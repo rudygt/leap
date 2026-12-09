@@ -138,6 +138,9 @@ struct GNode {
     /// Pre-allocated universe metavariables when tracing is enabled; empty when allocated lazily in `tc_generate`.
     levels: Vec<SmallVec<[Level; 8]>>,
     type_has_mvars: bool,
+    /// The generators with no instances left directly below this one, which Lean keeps on its stack until it pops
+    /// each in a step of its own: only their number is kept.
+    pops_below: u32,
 }
 
 #[derive(Clone)]
@@ -177,6 +180,8 @@ struct Search {
     hit_max_size: bool,
     result: Option<Cached>,
     gstack: Vec<GNode>,
+    /// The generators with no instances left above the top of `gstack` (see [`GNode::pops_below`]).
+    pops_top: u32,
     rstack: Vec<(CNode, Rc<Answer>)>,
     table: FxHashMap<Expr, Entry>,
 }
@@ -1170,6 +1175,7 @@ impl Meta {
             hit_max_size: false,
             result: None,
             gstack: Vec::new(),
+            pops_top: 0,
             rstack: Vec::new(),
             table: FxHashMap::default(),
         };
@@ -1186,7 +1192,7 @@ impl Meta {
             }
             if let Some((cn, ans)) = s.rstack.pop() {
                 self.tc_resume(&mut s, cn, ans)?;
-            } else if !s.gstack.is_empty() {
+            } else if s.pops_top > 0 || !s.gstack.is_empty() {
                 self.tc_generate(&mut s)?;
             } else {
                 if !s.hit_max_size {
@@ -1380,7 +1386,7 @@ impl Meta {
         if self.trace_tc {
             eprintln!("TC new goal [{}] {} ({} instances)", s.table.len(), crate::pp::pp(self, mt, 5), insts.len());
         }
-        s.gstack.push(GNode { mvar, key, snap, insts, levels, type_has_mvars: has });
+        s.gstack.push(GNode { mvar, key, snap, insts, levels, type_has_mvars: has, pops_below: std::mem::take(&mut s.pops_top) });
         s.table.insert(key, Entry { waiters: vec![w], answers: Vec::new(), subgoal_cache_key, subgoal_xkey });
         Ok(())
     }
@@ -1393,9 +1399,14 @@ impl Meta {
     }
 
     fn tc_generate(&mut self, s: &mut Search) -> R<()> {
+        // Lean's step popping a generator with no instances left.
+        if s.pops_top > 0 {
+            s.pops_top -= 1;
+            return Ok(());
+        }
         let top = s.gstack.len() - 1;
         if s.gstack[top].insts.is_empty() {
-            s.gstack.pop();
+            s.pops_top = s.gstack.pop().expect("the top generator").pops_below;
             return Ok(());
         }
         let key = s.gstack[top].key;
@@ -1403,13 +1414,22 @@ impl Meta {
             && let Some(e) = s.table.get(&key)
             && e.answers.iter().any(|a| a.res.num_mvars == 0)
         {
-            s.gstack.pop();
+            s.pops_top = s.gstack.pop().expect("the top generator").pops_below;
             return Ok(());
         }
         let inst = s.gstack[top].insts.pop().unwrap();
         let pre_us = s.gstack[top].levels.pop();
         let mvar = s.gstack[top].mvar;
-        self.goto(&s.base, &s.gstack[top].snap);
+        // A generator whose last instance is taken is dropped, its later pop step counted in `pops_top`: the search holds
+        // only the generators with instances left, not one for every goal of a deep chain.
+        let snap = if s.gstack[top].insts.is_empty() {
+            let g = s.gstack.pop().expect("the top generator");
+            s.pops_top = 1 + g.pops_below;
+            g.snap
+        } else {
+            s.gstack[top].snap.clone()
+        };
+        self.goto(&s.base, &snap);
         let us: SmallVec<[Level; 8]> = match pre_us {
             Some(u) => u,
             None => match inst.val {

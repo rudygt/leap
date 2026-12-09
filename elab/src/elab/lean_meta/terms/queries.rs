@@ -728,29 +728,52 @@ pub(super) fn alpha_eq_of<C: Core>(rt: &mut Rt<H<C>>, x: E, y: E) -> R<bool> {
     if !rx.is_external() && !ry.is_external() {
         let tx = rx.obj_tag();
         if tx != ry.obj_tag() { return Ok(false); }
-        return match tx {
-            5 => Ok(rx.field(0).same(ry.field(0)) && rx.field(1).same(ry.field(1))),
-            6 | 7 => Ok(rx.field(1).same(ry.field(1)) && rx.field(2).same(ry.field(2))),
-            8 => Ok(rx.scalar_field::<u8>(4, 8) == ry.scalar_field::<u8>(4, 8)
-                && rx.field(2).same(ry.field(2))
-                && rx.field(3).same(ry.field(3))),
-            10 => {
-                if !rx.field(1).same(ry.field(1)) { return Ok(false); }
-                lean_rt::calls::kvmap_eqv(
-                    rt,
-                    rx.field(0).downcast().map_err(Trap)?,
-                    ry.field(0).downcast().map_err(Trap)?,
-                )
+        return match (x.view(rt)?, y.view(rt)?) {
+            (ExprView::App(a), ExprView::App(b)) => Ok(a.fn_(rt)?.same(b.fn_(rt)?) && a.arg(rt)?.same(b.arg(rt)?)),
+            (ExprView::Lam(a), ExprView::Lam(b)) => Ok(a.binder_type(rt)?.same(b.binder_type(rt)?) && a.body(rt)?.same(b.body(rt)?)),
+            (ExprView::ForallE(a), ExprView::ForallE(b)) => Ok(a.binder_type(rt)?.same(b.binder_type(rt)?) && a.body(rt)?.same(b.body(rt)?)),
+            (ExprView::LetE(a), ExprView::LetE(b)) => Ok(a.nondep(rt)? == b.nondep(rt)?
+                && a.value(rt)?.same(b.value(rt)?)
+                && a.body(rt)?.same(b.body(rt)?)),
+            (ExprView::Mdata(a), ExprView::Mdata(b)) => {
+                if !a.expr(rt)?.same(b.expr(rt)?) { return Ok(false); }
+                let (p, q) = (a.data(rt)?, b.data(rt)?);
+                lean_rt::calls::kvmap_eqv(rt, p, q)
             }
-            11 => Ok(rx.field(2).same(ry.field(2))
-                && rx.field(0).downcast::<lean::Name>().map_err(Trap)?.eq(ry.field(0).downcast::<lean::Name>().map_err(Trap)?)
-                && rx.field(1).downcast::<Nat>().map_err(Trap)?.eq(ry.field(1).downcast::<Nat>().map_err(Trap)?)),
-            _ => {
-                if rx.scalar_field::<u64>(rx.num_objs(), 0) as u32 != ry.scalar_field::<u64>(ry.num_objs(), 0) as u32 {
+            (ExprView::Proj(a), ExprView::Proj(b)) => Ok(a.struct_(rt)?.same(b.struct_(rt)?)
+                && lean_rt::name::eq(a.type_name(rt)?, b.type_name(rt)?)
+                && a.idx(rt)?.eq(b.idx(rt)?)),
+            (ExprView::Bvar(a), ExprView::Bvar(b)) => {
+                let (ia, ib) = (a.de_bruijn_index(rt)?, b.de_bruijn_index(rt)?);
+                Ok(ia.same(ib) || ia.eq(ib))
+            }
+            (ExprView::Fvar(a), ExprView::Fvar(b)) => Ok(lean_rt::name::eq(a.fvar_id(rt)?, b.fvar_id(rt)?)),
+            (ExprView::Mvar(a), ExprView::Mvar(b)) => Ok(lean_rt::name::eq(a.mvar_id(rt)?, b.mvar_id(rt)?)),
+            (ExprView::Const(a), ExprView::Const(b)) => {
+                if rx.scalar_field::<u64>(2, 0) as u32 != ry.scalar_field::<u64>(2, 0) as u32 {
+                    return Ok(false);
+                }
+                if !lean_rt::name::eq(a.decl_name(rt)?, b.decl_name(rt)?) {
+                    return Ok(false);
+                }
+                let (ua, ub) = (a.us(rt)?, b.us(rt)?);
+                if ua.same(ub) { return Ok(true); }
+                levels_eq(rt, ua, ub)
+            }
+            (ExprView::Sort(a), ExprView::Sort(b)) => {
+                if rx.scalar_field::<u64>(1, 0) as u32 != ry.scalar_field::<u64>(1, 0) as u32 {
+                    return Ok(false);
+                }
+                let (la, lb) = (a.u(rt)?, b.u(rt)?);
+                level_eq(rt, la, lb)
+            }
+            (ExprView::Lit(_), ExprView::Lit(_)) => {
+                if rx.scalar_field::<u64>(1, 0) as u32 != ry.scalar_field::<u64>(1, 0) as u32 {
                     return Ok(false);
                 }
                 eq(rt, x, y, false)
             }
+            _ => Ok(false),
         };
     }
     // Fast pre-check when at least one side is a K_EXPR handle: compare tags and native child IDs
@@ -769,7 +792,7 @@ pub(super) fn alpha_eq_of<C: Core>(rt: &mut Rt<H<C>>, x: E, y: E) -> R<bool> {
                 {
                     return Ok(false);
                 }
-                return super::eq_native_lean(rt, eh, p_ref.downcast().map_err(Trap)?, false);
+                return super::eq_native_lean(rt, eh, if xe { y } else { x }, false);
             }
             // A K_EXPR handle's projected child is always a K_EXPR handle with the native child's store ID.
             // If the plain Lean Expr's corresponding child is not an external K_EXPR handle with that exact ID,
@@ -959,59 +982,65 @@ fn unfold_target<C: Core>(rt: &mut Rt<H<C>>, root: E, state: Ref<StRef<lean::Cor
     while let Some(e) = todo.pop() {
         let er = e.erase();
         if !er.is_external() {
-            let tag = er.obj_tag();
-            match tag {
-                0 | 1 | 2 | 3 | 9 => continue,
-                4 => {
+            match e.view(rt)? {
+                ExprView::Bvar(_) | ExprView::Fvar(_) | ExprView::Mvar(_) | ExprView::Sort(_) | ExprView::Lit(_) => continue,
+                ExprView::Const(c) => {
                     if e.is_shared() {
                         steps += 1;
                         if steps > 8 && !seen.get_or_insert_with(FxHashSet::default).insert(e.addr()) { continue; }
                     }
-                    let name = er.field(0).downcast::<lean::Name>().map_err(Trap)?;
+                    let name = c.decl_name(rt)?;
                     if is_unfold_reducible_candidate(rt, env.borrow(), name)? {
                         return Ok(true);
                     }
                 }
-                5 => {
+                ExprView::App(a) => {
                     if e.is_shared() {
                         steps += 1;
                         if steps > 8 && !seen.get_or_insert_with(FxHashSet::default).insert(e.addr()) { continue; }
                     }
-                    todo.push(er.field(1).downcast().map_err(Trap)?);
-                    todo.push(er.field(0).downcast().map_err(Trap)?);
+                    todo.push(a.arg(rt)?);
+                    todo.push(a.fn_(rt)?);
                 }
-                6 | 7 => {
+                ExprView::Lam(b) => {
                     if e.is_shared() {
                         steps += 1;
                         if steps > 8 && !seen.get_or_insert_with(FxHashSet::default).insert(e.addr()) { continue; }
                     }
-                    todo.push(er.field(2).downcast().map_err(Trap)?);
-                    todo.push(er.field(1).downcast().map_err(Trap)?);
+                    todo.push(b.body(rt)?);
+                    todo.push(b.binder_type(rt)?);
                 }
-                8 => {
+                ExprView::ForallE(b) => {
                     if e.is_shared() {
                         steps += 1;
                         if steps > 8 && !seen.get_or_insert_with(FxHashSet::default).insert(e.addr()) { continue; }
                     }
-                    todo.push(er.field(3).downcast().map_err(Trap)?);
-                    todo.push(er.field(2).downcast().map_err(Trap)?);
-                    todo.push(er.field(1).downcast().map_err(Trap)?);
+                    todo.push(b.body(rt)?);
+                    todo.push(b.binder_type(rt)?);
                 }
-                10 => {
+                ExprView::LetE(l) => {
                     if e.is_shared() {
                         steps += 1;
                         if steps > 8 && !seen.get_or_insert_with(FxHashSet::default).insert(e.addr()) { continue; }
                     }
-                    todo.push(er.field(1).downcast().map_err(Trap)?);
+                    todo.push(l.body(rt)?);
+                    todo.push(l.value(rt)?);
+                    todo.push(l.type_(rt)?);
                 }
-                11 => {
+                ExprView::Mdata(m) => {
                     if e.is_shared() {
                         steps += 1;
                         if steps > 8 && !seen.get_or_insert_with(FxHashSet::default).insert(e.addr()) { continue; }
                     }
-                    todo.push(er.field(2).downcast().map_err(Trap)?);
+                    todo.push(m.expr(rt)?);
                 }
-                _ => {}
+                ExprView::Proj(p) => {
+                    if e.is_shared() {
+                        steps += 1;
+                        if steps > 8 && !seen.get_or_insert_with(FxHashSet::default).insert(e.addr()) { continue; }
+                    }
+                    todo.push(p.struct_(rt)?);
+                }
             }
             continue;
         }

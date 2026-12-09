@@ -1650,7 +1650,7 @@ impl crate::meta::Meta {
             if !pending.is_empty() || kernel.has_parked() {
                 kernel.check_tentative(&self.st, &self.env, &pending, &[], false, &crate::kernel::worker::Limits::NONE).map_err(Ex::error)?;
             }
-            kernel.query(&mut self.st, &params, &aux, &closed, xs.len(), op).map_err(Ex::error)
+            kernel.query(&mut self.st, &self.env, &params, &aux, &closed, xs.len(), op).map_err(Ex::error)
         })();
         self.kernel = Some(kernel);
         match result? {

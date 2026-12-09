@@ -52,6 +52,17 @@ impl Input {
     /// reaches a binary Nat operation without a native verdict stops; the operation's verdict is recorded and the
     /// query asked again.
     fn query(&mut self, params: Vec<Name>, query: Query, n: usize) -> Result<Answer> {
+        // Every handle is one of this input's, as a declaration's are (`Signature::into_decl`).
+        for &param in &params {
+            self.valid_name(param)?;
+        }
+        match query {
+            Query::Whnf(e) | Query::Infer(e) => self.valid_expr(e)?,
+            Query::DefEq(a, b) => {
+                self.valid_expr(a)?;
+                self.valid_expr(b)?;
+            }
+        }
         self.flush()?;
         if params.len() > 1 && super::has_duplicates(&params) {
             return Err(crate::error::duplicate_universe(&self.env, &params));

@@ -1010,11 +1010,13 @@ sync_kernel_data() {
 # current one and not pinned by a live process.
 
 # shared_root TOOLCHAIN: the host working copy of the shared-data series for Lean toolchain TOOLCHAIN
-# (leanprover/lean4:vX.Y.Z): main's (LEAN_TOOLCHAIN) ~/code/leap-scratch, next's (origin/next's) ~/code/leap-scratch-next.
-# Fails, saying so, for any other.
+# (leanprover/lean4:vX.Y.Z): main's (LEAN_TOOLCHAIN) ~/code/leap-scratch, next's (origin/next's) ~/code/leap-scratch-next,
+# and an earlier version's, kept after main moved on, ~/code/leap-scratch-X.Y. Fails, saying so, for any other.
 shared_root() {
+  local old=$HOME/code/leap-scratch-$(sed -n 's/.*:v\([0-9]*\.[0-9]*\)\..*/\1/p' <<< "$1")
   if [ "$1" = "$LEAN_TOOLCHAIN" ]; then echo "$HOME/code/leap-scratch"
   elif [ "$1" = "$(git -C "$HOME/code/leap" show origin/next:elab/lean-meta/lean-toolchain 2> /dev/null)" ]; then echo "$HOME/code/leap-scratch-next"
+  elif [ -d "$old" ]; then echo "$old"
   else say "no shared-data series for Lean toolchain '$1' (main's is $LEAN_TOOLCHAIN)"; return 1
   fi
 }

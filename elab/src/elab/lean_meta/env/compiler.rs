@@ -135,7 +135,7 @@ impl Entries {
             }
             Index { array: State::of(array), names }
         });
-        let &i = index.names.get(&NameRef::from_any(name))?;
+        let &i = index.names.get(&lean_rt::name::AnyNameRef(name))?;
         Some(index.array.ref_handle().array_get(i).to_owned())
     }
 
@@ -164,7 +164,7 @@ impl Entries {
             }
             Index { array: State::of(array), names }
         });
-        let &i = index.names.get(&NameRef::from_any(name))?;
+        let &i = index.names.get(&lean_rt::name::AnyNameRef(name))?;
         Some(index.array.ref_handle().array_get(i).to_owned())
     }
 }

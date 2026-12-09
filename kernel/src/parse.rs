@@ -5832,6 +5832,31 @@ mod tests {
         }
     }
 
+    /// A query refuses a universe parameter or a term that is not one of the input's handles, before anything else,
+    /// as a declaration does.
+    #[test]
+    fn a_query_refuses_unknown_handles() {
+        let mut input = input_with(1);
+        let prop = input.node(Node::Sort(0));
+        let (name, expr) = (u32::MAX, u32::MAX);
+        for error in [
+            input.whnf_under(vec![name], prop, 0).unwrap_err(),
+            input.infer_under(vec![name], prop, 0).unwrap_err(),
+            input.is_def_eq_under(vec![name], prop, prop, 0).unwrap_err(),
+        ] {
+            assert_eq!(error.to_string(), "unknown name handle");
+        }
+        for error in [
+            input.whnf_under(vec![], expr, 0).unwrap_err(),
+            input.infer_under(vec![], expr, 0).unwrap_err(),
+            input.is_def_eq_under(vec![], prop, expr, 0).unwrap_err(),
+            input.is_def_eq_under(vec![], expr, prop, 0).unwrap_err(),
+        ] {
+            assert_eq!(error.to_string(), "unknown expression handle");
+        }
+        assert_eq!(input.whnf_under(vec![], prop, 0).unwrap(), prop);
+    }
+
     #[test]
     fn string_literals_do_not_reduce_through_parameterized_list_constructors() {
         let source = include_str!("../verification/counterexamples/string-ordinary.ndjson");

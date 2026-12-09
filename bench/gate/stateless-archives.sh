@@ -75,6 +75,7 @@ tar -C "$src" -cf - \
   deps/ours \
   deps/lean \
   "deps/leap/$lmkey" \
+  lean4-src/src/Init/Prelude.lean \
   lean4-src/tests \
   lean4-src/doc/examples \
   lean-tests/inputs \

@@ -334,5 +334,5 @@ fn a_typeclass_loop_stops_at_its_budget_in_bounded_memory() {
         "{messages}\n{stderr}");
     let row = rows(&out).into_iter().find(|r| r["module"] == module).unwrap_or_else(|| panic!("no status row\n{stderr}"));
     let peak = row["memory"]["peakPrivate"].as_u64().unwrap_or_else(|| panic!("no peak memory: {row}"));
-    assert!(peak < 2 << 30, "peak private memory {peak} bytes\n{row}");
+    assert!(peak < 1 << 30, "peak private memory {peak} bytes\n{row}");
 }

@@ -153,11 +153,13 @@ run_once() {
   }
   trap cleanup_vm EXIT
 
-  # 1. Create fresh ephemeral xlarge VM from leap-ci-base with --no-snapshots
+  # 1. Create fresh ephemeral xlarge VM from leap-ci-base with --no-snapshots, alive for 6 hours (Boat's default is one,
+  # which a nightly's Mathlib shards and a milestone shard that also builds stock's run past); the shard deletes it when
+  # it ends.
   local t0=$(now_ms)
   local vm_name="leap-ci-${name}-$$"
   [[ $name != nightly-* ]] || vm_name="leap-${name}-$$"
-  vm=$(bo_retry new --from "$SNAP" --type xlarge --no-snapshots --name "$vm_name" \
+  vm=$(bo_retry new --from "$SNAP" --type xlarge --no-snapshots --ttl 21600 --name "$vm_name" \
     | jq -r 'select(.event == "created") | .id' | head -1)
   [ -n "$vm" ] || { echo "stateless-run: boat new failed for $name" >&2; return 254; }
   t_created=$(now_ms)

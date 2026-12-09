@@ -439,11 +439,15 @@ impl BuildKernel {
     }
 
     /// Have this kernel's worker open a session for another process, which takes it with [`BuildKernel::connect`] at
-    /// the abstract socket `name`: the session's endpoint.
+    /// the abstract socket `name`: the session's endpoint. It forks outside a module, where the kernel holds no declaration its environment lacks (`Worker::absent` is
+    /// empty): the session's client starts knowing none.
     pub fn fork(&mut self, name: &str) -> Result<EndpointId, String> {
         match self {
             Self::Background(w) => {
                 w.finish()?;
+                if !w.absent.is_empty() {
+                    return Err(format!("{} declarations the selected environment does not have are still in the kernel", w.absent.len()));
+                }
                 w.request(&Request::Fork(name.to_owned()));
                 EndpointId::from_bytes(&w.answer()??)
             }
@@ -482,6 +486,7 @@ impl BuildKernel {
         match self {
             Self::Background(w) => {
                 w.finish()?;
+                w.settle_absent(st, env, &[pending, candidates].concat(), &[]);
                 if (limits.cancelled)() {
                     w.report = Some(super::report::Report::without_terms(super::report::Exception::Interrupted));
                     return Err("interrupted".into());
@@ -523,6 +528,7 @@ impl BuildKernel {
         match self {
             Self::Background(w) => {
                 w.finish()?;
+                w.settle_absent(st, env, &[pending, staged, candidates].concat(), &[]);
                 let env = Declarations::branch(env, w.branch.as_ref(), w.own_from);
                 w.kept.resolve(env);
                 let pending = w.kept.with_parked(st, env, pending);
@@ -557,9 +563,9 @@ impl BuildKernel {
     }
 
     /// Select the next request's native installations, parking layers the new branch no longer sees.
-    pub fn select_branch(&mut self, env: &Env, branch: Option<&crate::meta::BranchView>) {
+    pub fn select_branch(&mut self, st: &Store, env: &Env, branch: Option<&crate::meta::BranchView>) {
         if let Self::Background(w) = self {
-            w.select_branch(env, branch);
+            w.select_branch(st, env, branch);
         }
     }
 
@@ -684,10 +690,11 @@ impl BuildKernel {
 
     /// Lean's `Kernel.whnf`, `Kernel.isDefEq` or `Kernel.check` (`Kernel::query`): the auxiliary declarations `aux` in a transaction
     /// rolled back after, then the `queries` closed over `nlocals` leading local binders.
-    pub fn query(&mut self, st: &mut Store, params: &[Name], aux: &[Const], queries: &[Expr], nlocals: usize, op: super::Op) -> Result<super::Answer, String> {
+    pub fn query(&mut self, st: &mut Store, env: &Env, params: &[Name], aux: &[Const], queries: &[Expr], nlocals: usize, op: super::Op) -> Result<super::Answer, String> {
         match self {
             Self::Background(w) => {
                 w.finish()?;
+                w.settle_absent(st, env, &aux.iter().collect::<Vec<_>>(), queries);
                 // The packet keeps one constant per name: each query has a name of its own, which no constant has.
                 let prefix = st.names.of("_leap_kernel_query");
                 let qs: Vec<Const> = queries.iter().enumerate().map(|(i, &value)| Const {
@@ -1018,6 +1025,7 @@ impl BuildKernel {
                 w.request(&Request::BeginModule(module));
                 w.done()?;
                 w.kept.begin_module();
+                w.absent.clear();
                 w.branch = None;
                 w.revision = None;
                 Ok(())
@@ -1027,11 +1035,16 @@ impl BuildKernel {
         }
     }
 
-    /// Commit the entered module: its kernel section's BLAKE3 and bytes.
+    /// Commit the entered module: its kernel section's BLAKE3 and bytes. The module's last submission selected its
+    /// environment, which has every declaration the kernel holds (`Worker::absent` is empty): a section never holds a
+    /// declaration the module's environment does not have.
     pub fn commit_module(&mut self, provenance: Provenance) -> Result<(crate::artifact::Hash, Vec<u8>), String> {
         match self {
             Self::Background(w) => {
                 w.finish()?;
+                if !w.absent.is_empty() {
+                    return Err(format!("{} declarations the module's environment does not have are still in the kernel", w.absent.len()));
+                }
                 w.request(&Request::CommitModule(provenance));
                 let mut bytes = w.done()?;
                 w.kept.commit_module();
@@ -1054,6 +1067,7 @@ impl BuildKernel {
                 w.request(&Request::RollbackModule);
                 w.done()?;
                 w.kept.rollback_module();
+                w.absent.clear();
                 w.limits.clear();
                 Ok(())
             }
@@ -1065,6 +1079,10 @@ impl BuildKernel {
     pub fn declared(&mut self, st: &Store, n: Name) -> bool {
         match self {
             Self::Background(w) => {
+                // An absent name's declaration is installed, but not in the view's environment.
+                if w.absent.contains(&n) {
+                    return false;
+                }
                 let response = (|| {
                     w.finish()?;
                     w.request(&Request::Declared(name(st, n)));
@@ -1077,10 +1095,11 @@ impl BuildKernel {
         }
     }
 
-    pub fn inductive(&mut self, st: &mut Store, block: &[Const]) -> Result<Vec<Const>, String> {
+    pub fn inductive(&mut self, st: &mut Store, env: &Env, block: &[Const]) -> Result<Vec<Const>, String> {
         match self {
             Self::Background(w) => {
                 w.finish()?;
+                w.settle_absent(st, env, &block.iter().collect::<Vec<_>>(), &[]);
                 w.request(&Request::Inductive(Writer::transport(st, &block.iter().collect::<Vec<_>>())));
                 let bytes = w.done()?;
                 let old = std::mem::replace(st, Store::empty());
@@ -1122,6 +1141,12 @@ pub struct Worker {
     /// Why the kernel process can no longer be reached, once a request or an answer failed.
     lost: Option<String>,
     kept: Kept,
+    /// Names the kernel holds in open layers that the selected branch view does not have. They stay installed until a
+    /// request in that view declares one or a term of its mentions one (`Self::settle_absent`): a check that neither
+    /// names nor uses a declaration has the same verdict with it installed. Every other name an open layer holds is
+    /// installed as the view's own declaration of it (`select_branch` retracts it otherwise), and the kernel finds no
+    /// absent declaration by spelling (`leap_kernel::is_special_name`).
+    absent: FxHashSet<Name>,
     branch: Option<crate::meta::BranchView>,
     /// The native constant index selected for the worker's tentative layers.
     revision: Option<usize>,
@@ -1231,10 +1256,35 @@ impl Worker {
         let Some(depth) = self.kept.layer_holding(names) else { return Vec::new() };
         self.request(&Request::Retract(depth as u32));
         self.done().expect("retract kernel layers");
-        self.kept.retract(env, depth)
+        let retracted = self.kept.retract(env, depth);
+        // What the kernel no longer has is no longer absent.
+        let open = &self.kept.tentative;
+        self.absent.retain(|n| open.iter().any(|layer| layer.names.contains(n)));
+        retracted
     }
 
-    fn select_branch(&mut self, env: &Env, branch: Option<&crate::meta::BranchView>) {
+    /// Retract the absent names (`Self::absent`) once a request in this view for `cs` declares one, or mentions one in
+    /// what it can send or in `terms` (`mentions_any`): the kernel then checks without the declarations the view lacks.
+    /// A request sends at most `cs`, the parked declarations it replays (`Kept::with_parked`) and the forms the kernel
+    /// holds or is to hold instead of them (`Self::kernel_forms`, `Worker::refused_before`).
+    fn settle_absent(&mut self, st: &Store, env: &Env, cs: &[&Const], terms: &[Expr]) {
+        if self.absent.is_empty() {
+            return;
+        }
+        let view = Declarations::branch(env, self.branch.as_ref(), self.own_from);
+        let replayed = self.kept.with_parked(st, view, cs);
+        let forms = self.kernel_forms(st, view, &replayed);
+        let replacements = replayed.iter().filter_map(|c| self.refused_before.get(&c.name).and_then(|(_, _, r)| r.as_ref()));
+        let sent: Vec<&Const> = cs.iter().chain(replayed.iter()).copied().chain(forms.iter().flatten()).chain(replacements).collect();
+        if !mentions_any(st, env, &sent, terms, &self.absent) {
+            return;
+        }
+        let names: Vec<Name> = self.absent.drain().collect();
+        let retracted = self.retract(env, &names);
+        self.kept.parked.extend(retracted);
+    }
+
+    fn select_branch(&mut self, st: &Store, env: &Env, branch: Option<&crate::meta::BranchView>) {
         let branch = branch.filter(|v| !v.is_empty());
         let same_overlay = match (&self.branch, branch) {
             (Some(previous), Some(next)) => std::sync::Arc::ptr_eq(previous, next) || previous == next,
@@ -1251,9 +1301,23 @@ impl Worker {
             changed.extend(names.copied().filter(|n| previous.and_then(|v| v.get(n)) != branch.and_then(|v| v.get(n))));
         }
         let selected = Declarations::branch(env, branch, self.own_from);
+        // A name the new selection has again is the kernel's as before.
+        self.absent.retain(|&n| selected.index_of(n).is_none());
         changed.retain(|&n| selected.index_of(n).is_none_or(|i| {
             !self.kept.confirmed.contains(&Confirmed::At(i)) && !self.kept.confirmed.contains(&Confirmed::Held(i))
         }));
+        // A name the new selection lacks stays installed until a request needs it gone (`absent`), unless the kernel
+        // looks its declaration up by spelling (`leap_kernel::is_special_name`): that one can change how the kernel
+        // checks declarations that never mention it. A name no open layer holds is not the kernel's.
+        changed.retain(|&n| {
+            if selected.index_of(n).is_some() || leap_kernel::is_special_name(&st.names.display(n)) {
+                return true;
+            }
+            if self.kept.tentative.iter().any(|layer| layer.names.contains(&n)) {
+                self.absent.insert(n);
+            }
+            false
+        });
         if !changed.is_empty() {
             let retracted = self.retract(env, &changed);
             self.kept.parked.extend(retracted);
@@ -1270,6 +1334,7 @@ impl Worker {
 
     fn submit(&mut self, st: &Store, env: &Env, cs: &[&Const]) -> Result<(), String> {
         self.finish()?;
+        self.settle_absent(st, env, cs, &[]);
         let env = Declarations::branch(env, self.branch.as_ref(), self.own_from);
         self.kept.resolve(env);
         if let Some(branch) = env.branch {
@@ -1311,7 +1376,7 @@ impl Worker {
     fn ready(child: Option<Child>, input: Box<dyn Write + Send>, output: Box<dyn Read + Send>, fd: std::os::fd::RawFd) -> Result<BuildKernel, String> {
         let mut worker = Worker {
             output: BufReader::new(output), input: BufWriter::new(input), fd, endpoint: EndpointId { pid: 0, slot: 0, serial: 0 }, child, pending: None, pending_imports: 0, deferred_failure: None, lost: None,
-            kept: Kept::default(), branch: None, revision: None, own_from: 0, report: None, refused: Vec::new(), refused_before: Default::default(), limits: Default::default(),
+            kept: Kept::default(), absent: FxHashSet::default(), branch: None, revision: None, own_from: 0, report: None, refused: Vec::new(), refused_before: Default::default(), limits: Default::default(),
             installed: Vec::new(), replayed: 0, registered: Vec::new(), retired: Vec::new(), ended: false,
             reported: Totals::default(), earlier: Totals::default(),
         };
@@ -1598,6 +1663,53 @@ fn settles(request: &Request) -> bool {
     matches!(request, Request::RegisterModule { .. } | Request::RegisterModules(..) | Request::ImportSection(..) | Request::WriteBootstrapImage(..) | Request::LoadBootstrapImage(..)
         | Request::LoadRootImage(..) | Request::NewRoot | Request::EnterRoot { .. } | Request::BeginModule(_) | Request::CommitModule(_) | Request::RollbackModule | Request::Fork(_)
         | Request::WriteImage(..) | Request::Retire | Request::Quit)
+}
+
+/// Whether the constants `cs` or the terms `terms` declare or mention a name of `names`: a constant's name, the names
+/// its kind carries, the names the kernel generates for an inductive type (its recursors, under the type's name), and
+/// each constant and projected structure its type, value (through `env` for a theorem's lazy proof) and recursor rules
+/// mention.
+fn mentions_any(st: &Store, env: &Env, cs: &[&Const], terms: &[Expr], names: &FxHashSet<Name>) -> bool {
+    let mut todo: Vec<Expr> = terms.to_vec();
+    for c in cs {
+        if names.contains(&c.name) {
+            return true;
+        }
+        match &c.kind {
+            Kind::Induct { all, ctors, .. }
+                if all.iter().chain(ctors).any(|n| names.contains(n)) || names.iter().any(|&n| all.contains(&st.names.prefix(n))) => return true,
+            Kind::Ctor { induct, .. } if names.contains(induct) => return true,
+            Kind::Rec { all, rules, .. } => {
+                if all.iter().chain(rules.iter().map(|r| &r.ctor)).any(|n| names.contains(n)) {
+                    return true;
+                }
+                todo.extend(rules.iter().map(|r| r.rhs));
+            }
+            _ => {}
+        }
+        todo.push(c.ty);
+        todo.extend(env.value(st, c));
+    }
+    let mut seen = FxHashSet::default();
+    while let Some(e) = todo.pop() {
+        if !seen.insert(e) {
+            continue;
+        }
+        match st.ex.get(e) {
+            crate::expr::E::Const(n, _) if names.contains(&n) => return true,
+            crate::expr::E::Proj(n, _, x) => {
+                if names.contains(&n) {
+                    return true;
+                }
+                todo.push(x);
+            }
+            crate::expr::E::App(a, b) | crate::expr::E::Lam(_, _, a, b) | crate::expr::E::Pi(_, _, a, b) => todo.extend([a, b]),
+            crate::expr::E::Let(_, t, v, b, _) => todo.extend([t, v, b]),
+            crate::expr::E::MData(_, x) => todo.push(x),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Keep unconfirmed declarations, retaining a whole inductive block when any of its members is needed by the
@@ -3767,5 +3879,40 @@ mod tests {
         crate::expr::release_mmap_pages(&map).unwrap();
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_request_mentions_the_names_it_declares_uses_or_has_the_kernel_generate() {
+        let mut st = Store::empty();
+        let prop = st.prop();
+        let one = st.lv.succ(crate::level::LevelStore::ZERO);
+        let type0 = st.sort(one);
+        let root = st.names.of("Absent.T");
+        let ctor = st.names.str(root, "mk");
+        let unit = st.cnst(root, &[]);
+        let block = Const { name: root, lparams: vec![], ty: type0,
+            kind: Kind::Induct { nparams: 0, nindices: 0, all: vec![root], ctors: vec![ctor],
+                is_rec: false, reflexive: false, nnested: 0 }, unsafe_: false };
+        let constructor = Const { name: ctor, lparams: vec![], ty: unit,
+            kind: Kind::Ctor { induct: root, cidx: 0, nparams: 0, nfields: 0 }, unsafe_: false };
+        let structure = st.names.of("Absent.S");
+        let used = st.names.of("Absent.used");
+        let operand = st.cnst(used, &[]);
+        let projection = st.proj(structure, 0, operand);
+        let axiom = Const { name: st.names.of("Absent.ax"), lparams: vec![], ty: projection, kind: Kind::Axiom, unsafe_: false };
+        let env = Env::new(vec![block.clone(), constructor.clone(), axiom.clone()]);
+        let set = |names: &[&str], st: &mut Store| names.iter().map(|n| st.names.of(n)).collect::<FxHashSet<Name>>();
+        for generated in ["Absent.T.rec", "Absent.T.rec_1"] {
+            let names = set(&[generated], &mut st);
+            assert!(mentions_any(&st, &env, &[&block, &constructor], &[], &names), "{generated}");
+            assert!(!mentions_any(&st, &env, &[&axiom], &[], &names), "{generated}");
+        }
+        for mentioned in ["Absent.S", "Absent.used"] {
+            let names = set(&[mentioned], &mut st);
+            assert!(mentions_any(&st, &env, &[&axiom], &[], &names), "{mentioned}");
+            assert!(mentions_any(&st, &env, &[], &[projection], &names), "{mentioned}");
+        }
+        let unrelated = set(&["Absent.other", "Absent.ax.rec"], &mut st);
+        assert!(!mentions_any(&st, &env, &[&block, &constructor, &axiom], &[prop], &unrelated));
     }
 }

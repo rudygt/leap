@@ -163,7 +163,8 @@ fn alpha_hash_of<C: Core>(rt: &mut Rt<H<C>>, e: E) -> R<u64> {
     use lean_rt::name::mix_hash;
     let r = e.erase();
     if !r.is_external() {
-        let ch = |rt: &mut Rt<H<C>>, f: Ref<'_>| -> R<u64> {
+        let ch = |rt: &mut Rt<H<C>>, child: E| -> R<u64> {
+            let f = child.erase();
             if !f.is_external() {
                 let t = f.obj_tag();
                 Ok(if t <= 4 || t == 9 {
@@ -172,21 +173,36 @@ fn alpha_hash_of<C: Core>(rt: &mut Rt<H<C>>, e: E) -> R<u64> {
                     (f.addr() >> 3) as u64
                 })
             } else {
-                child_hash(rt, f.downcast().map_err(Trap)?)
+                child_hash(rt, child)
             }
         };
-        return Ok(match r.obj_tag() {
-            5 => mix_hash(ch(rt, r.field(0))?, ch(rt, r.field(1))?),
-            6 | 7 => mix_hash(ch(rt, r.field(1))?, ch(rt, r.field(2))?),
-            8 => mix_hash(
-                if r.scalar_field::<u8>(4, 8) != 0 { 17 } else { 19 },
-                mix_hash(ch(rt, r.field(2))?, ch(rt, r.field(3))?),
-            ),
-            10 => mix_hash(13, ch(rt, r.field(1))?),
-            11 => {
-                if let Some(idx) = r.field(1).downcast::<Nat>().map_err(Trap)?.to_machine::<u64>() {
-                    let nh = r.field(0).downcast::<lean::Name>().map_err(Trap)?.hash();
-                    mix_hash(mix_hash(nh, idx), ch(rt, r.field(2))?)
+        return Ok(match e.view(rt)? {
+            ExprView::App(v) => {
+                let (a, b) = (v.fn_(rt)?, v.arg(rt)?);
+                mix_hash(ch(rt, a)?, ch(rt, b)?)
+            }
+            ExprView::Lam(v) => {
+                let (a, b) = (v.binder_type(rt)?, v.body(rt)?);
+                mix_hash(ch(rt, a)?, ch(rt, b)?)
+            }
+            ExprView::ForallE(v) => {
+                let (a, b) = (v.binder_type(rt)?, v.body(rt)?);
+                mix_hash(ch(rt, a)?, ch(rt, b)?)
+            }
+            ExprView::LetE(v) => {
+                let nd = v.nondep(rt)?;
+                let (a, b) = (v.value(rt)?, v.body(rt)?);
+                mix_hash(if nd { 17 } else { 19 }, mix_hash(ch(rt, a)?, ch(rt, b)?))
+            }
+            ExprView::Mdata(v) => {
+                let a = v.expr(rt)?;
+                mix_hash(13, ch(rt, a)?)
+            }
+            ExprView::Proj(v) => {
+                if let Some(idx) = v.idx(rt)?.to_machine::<u64>() {
+                    let nh = v.type_name(rt)?.hash();
+                    let s = v.struct_(rt)?;
+                    mix_hash(mix_hash(nh, idx), ch(rt, s)?)
                 } else {
                     let f = fns(rt).sharing.hash;
                     return rt.call_fn_ir(f, (e,));

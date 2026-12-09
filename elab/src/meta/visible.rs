@@ -212,7 +212,7 @@ impl Meta {
         let before: Vec<Const> = self.kernel_pending.iter().filter_map(|&n| self.env.get(&self.st, n).cloned()).collect();
         kernel.check(&self.st, &self.env, &before.iter().collect::<Vec<_>>())?;
         // Raw inductive blocks take addDecl’s synchronous path and retain their kernel form in the export.
-        let mut checked = kernel.inductive(&mut self.st, block)?;
+        let mut checked = kernel.inductive(&mut self.st, &self.env, block)?;
         self.name_inductive_recursors(&mut checked)?;
         for c in checked {
             let kernel_only = nested == NestedRecursors::Kernel && matches!(c.kind, Kind::Rec { .. })
