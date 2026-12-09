@@ -1983,7 +1983,13 @@ impl Meta {
         let old_undone = std::mem::take(&mut self.undone);
         let old_hint = std::mem::take(&mut self.hint_index);
         let old_uhs = std::mem::take(&mut self.unification_hint_scope);
-        std::mem::forget(old_uhs);
+        let fresh_bv = std::sync::Arc::new((*self.branch_view).clone());
+        let old_bv = std::mem::replace(&mut self.branch_view, fresh_bv);
+        let old_ho = self.hint_overlay.take();
+        let old_oe = std::mem::take(&mut self.overlay_entries);
+        let fresh_ej = crate::shared::Shared::from((*self.entry_journals).clone());
+        let old_ej = std::mem::replace(&mut self.entry_journals, fresh_ej);
+        std::mem::forget((old_uhs, old_bv, old_ho, old_oe, old_ej));
         let old_caches = std::mem::replace(&mut self.caches, Box::default());
         let old_whnf = std::mem::replace(&mut self.whnf_memo, empty_whnf_memo());
         let old_infer = std::mem::replace(&mut self.infer_memo, empty_infer_memo());

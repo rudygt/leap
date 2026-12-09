@@ -27,6 +27,18 @@ thread_local! {
     static PARSED: std::cell::RefCell<rustc_hash::FxHashMap<usize, Rc<T>>> = Default::default();
 }
 
+/// Touch `PARSED` TLS in the zygote before `fork()`.
+pub fn touch_tls() {
+    PARSED.with(|_| {});
+}
+
+/// Detach `PARSED` from the zygote's heap in a forked lane so lookups do not bump zygote `Rc<T>` counts.
+pub fn layer_for_lane() {
+    PARSED.with(|m| {
+        std::mem::forget(std::mem::take(&mut *m.borrow_mut()));
+    });
+}
+
 fn parse(src: &str) -> T {
     let mut chars = src.chars().peekable();
     let t = parse_tree(&mut chars);

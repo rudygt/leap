@@ -4,8 +4,15 @@
 // and are defined by `allocator.c` and `libmimalloc-sys`.
 unsafe extern "C" {
     safe fn leap_configure_build_allocator();
+    safe fn leap_allocator_seal_meta();
     safe fn leap_allocator_after_fork();
     safe fn mi_collect(force: bool);
+}
+
+/// Seal the zygote's active mimalloc meta-page before forking lanes so forked lanes allocate their
+/// own subproc/heap/theap metadata on fresh OS pages rather than writing into the zygote's meta-page.
+pub fn seal_meta_for_fork() {
+    leap_allocator_seal_meta();
 }
 
 /// Tune mimalloc's purge delay for build, kernel, and LSP processes.

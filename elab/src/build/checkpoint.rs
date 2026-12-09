@@ -582,8 +582,11 @@ impl<'a> Zygote<'a> {
         crate::elab::hygiene::touch_tls();
         crate::tactic_dump::touch_tls();
         crate::meta::touch_ex_tls();
+        crate::env::touch_tls();
+        crate::elab::stx_tmpl::touch_tls();
         lean_rt::obj::freeze_tls_for_fork();
         leap_sys::allocator::collect(true);
+        leap_sys::allocator::seal_meta_for_fork();
     }
 
     pub(super) fn build_image_caches(&mut self) {

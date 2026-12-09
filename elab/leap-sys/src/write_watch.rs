@@ -324,7 +324,35 @@ pub fn before_fork() {
             3u8
         };
 
-        if nranges < MAX_RANGES {
+        // Mimalloc v3's global VA-to-page radix directory (`_mi_page_map`: 2 MiB top-level table +
+        // 64 KiB null submap at `pm + 0x200000`, with `*(usize*)pm == pm + 0x200000`). Linux often
+        // merges adjacent 64 KiB `[anon:mimalloc]` submaps into the same VMA, so we split out only
+        // the 2 MiB `[pm, pm + 0x200000)` directory and keep `sub0` and all adjacent submaps watched.
+        let mut page_map_range: Option<(usize, usize)> = None;
+        if path == "[anon:mimalloc]" && len >= 0x21_0000 && start >= 0x4000_0000_0000 {
+            let mut off = 0usize;
+            while off + 0x21_0000 <= len {
+                let pm = start + off;
+                // SAFETY: `pm..pm + 8` lies within a readable `rw-p` VMA owned by this process.
+                if unsafe { *(pm as *const usize) } == pm.wrapping_add(0x20_0000) {
+                    page_map_range = Some((pm, pm + 0x20_0000));
+                    break;
+                }
+                off += 0x1_0000;
+            }
+        }
+
+        if let Some((pm_start, pm_end)) = page_map_range {
+            excluded_vmas += 1;
+            excluded_bytes += pm_end - pm_start;
+            for (seg_start, seg_end) in [(start, pm_start), (pm_end, end)] {
+                if seg_end > seg_start && nranges < MAX_RANGES {
+                    state.ranges[nranges] = WatchedRange { start: seg_start, end: seg_end, kind, _pad: [0; 7] };
+                    nranges += 1;
+                    watched_bytes += seg_end - seg_start;
+                }
+            }
+        } else if nranges < MAX_RANGES {
             state.ranges[nranges] = WatchedRange { start, end, kind, _pad: [0; 7] };
             nranges += 1;
             watched_bytes += len;

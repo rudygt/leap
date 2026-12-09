@@ -89,7 +89,7 @@ pub mod tactic;
 pub mod tactic_basic;
 pub mod unsafe_partial;
 mod wrap_instance;
-mod stx_tmpl;
+pub(crate) mod stx_tmpl;
 
 use crate::core::Core;
 use crate::expr::{E, Expr, BI};

@@ -330,86 +330,88 @@ fn packed_slice(table: u16, offset: u32) -> &'static [u8] {
     &PACKED_TABLES[table as usize].get().expect("packed signatures table")[offset as usize..]
 }
 
-#[derive(Clone)]
-enum HeadSource {
-    Given,
-    Held(Obj<lean::IrDecl>),
-    Image(Ref<'static, lean::IrDecl>),
-    Packed { decl: Ref<'static, lean::IrDecl>, offset: u32, table: u16 },
-}
-
 /// A declaration signature decoded on first use. Imported declarations stay in their image;
 /// generated declarations retain their source object while the interpreter can call them.
+///
+/// Flattened into a single enum so `Option<Head>` stays 32 bytes (keeping `Fun<H>` compact at <= 96 B)
+/// while frozen variants hold `&'static DeclHead` with zero refcount writes on clone/drop in lanes.
 #[derive(Clone)]
-enum SharedDeclHead {
-    Live(std::sync::Arc<DeclHead>),
-    Frozen(&'static DeclHead),
-}
-
-impl SharedDeclHead {
-    fn make_mut(&mut self) -> &mut DeclHead {
-        match self {
-            Self::Live(a) => std::sync::Arc::make_mut(a),
-            Self::Frozen(r) => {
-                *self = Self::Live(std::sync::Arc::new((*r).clone()));
-                let Self::Live(a) = self else { unreachable!() };
-                std::sync::Arc::make_mut(a)
-            }
-        }
-    }
-}
-
-impl std::ops::Deref for SharedDeclHead {
-    type Target = DeclHead;
-    #[inline]
-    fn deref(&self) -> &DeclHead {
-        match self {
-            Self::Live(a) => a,
-            Self::Frozen(r) => r,
-        }
-    }
+enum HeadInner {
+    Given(std::sync::Arc<DeclHead>),
+    GivenFrozen(&'static DeclHead),
+    Held(Obj<lean::IrDecl>, std::sync::OnceLock<std::sync::Arc<DeclHead>>),
+    FrozenHeld(Obj<lean::IrDecl>, &'static DeclHead),
+    Image(Ref<'static, lean::IrDecl>, std::sync::OnceLock<std::sync::Arc<DeclHead>>),
+    FrozenImage(Ref<'static, lean::IrDecl>, &'static DeclHead),
+    Packed {
+        decl: Ref<'static, lean::IrDecl>,
+        decoded: std::sync::OnceLock<std::sync::Arc<DeclHead>>,
+        offset: u32,
+        table: u16,
+    },
+    FrozenPacked {
+        decl: Ref<'static, lean::IrDecl>,
+        decoded: &'static DeclHead,
+        offset: u32,
+        table: u16,
+    },
 }
 
 #[derive(Clone)]
-pub struct Head {
-    source: HeadSource,
-    decoded: std::sync::OnceLock<SharedDeclHead>,
-}
+pub struct Head(HeadInner);
 
 impl Head {
     pub fn new(source: Obj<lean::IrDecl>) -> Self {
-        Self { source: HeadSource::Held(source), decoded: Default::default() }
+        Self(HeadInner::Held(source, Default::default()))
     }
 
     /// A validated declaration in a compacted image, which owns it for the process lifetime.
     pub(crate) fn from_image(source: Ref<'static, lean::IrDecl>) -> Self {
-        Self { source: HeadSource::Image(source), decoded: Default::default() }
+        Self(HeadInner::Image(source, Default::default()))
     }
 
     /// [`Head::from_image`] with the declaration's signature packed in `table` at `offset`, so
     /// that decoding it reads no page of the image.
     pub(crate) fn from_image_packed(source: Ref<'static, lean::IrDecl>, table: u16, offset: u32) -> Self {
-        Self { source: HeadSource::Packed { decl: source, offset, table }, decoded: Default::default() }
+        Self(HeadInner::Packed { decl: source, decoded: Default::default(), offset, table })
+    }
+
+    fn decoded_ref(&self) -> Option<&DeclHead> {
+        match &self.0 {
+            HeadInner::Given(a) => Some(a),
+            HeadInner::GivenFrozen(r)
+            | HeadInner::FrozenHeld(_, r)
+            | HeadInner::FrozenImage(_, r)
+            | HeadInner::FrozenPacked { decoded: r, .. } => Some(r),
+            HeadInner::Held(_, d)
+            | HeadInner::Image(_, d)
+            | HeadInner::Packed { decoded: d, .. } => d.get().map(|a| &**a),
+        }
     }
 
     pub fn is_extern(&self) -> bool {
-        if let Some(h) = self.decoded.get() {
+        if let Some(h) = self.decoded_ref() {
             return h.ext.is_some();
         }
-        match &self.source {
-            HeadSource::Given => false,
-            HeadSource::Held(d) => d.borrow().tag() != 0,
-            HeadSource::Packed { table, offset, .. } => packed_slice(*table, *offset)[0] != 0,
-            HeadSource::Image(d) => d.tag() != 0,
+        match &self.0 {
+            HeadInner::Given(_) | HeadInner::GivenFrozen(_) => false,
+            HeadInner::Held(d, _) | HeadInner::FrozenHeld(d, _) => d.borrow().tag() != 0,
+            HeadInner::Packed { table, offset, .. } | HeadInner::FrozenPacked { table, offset, .. } => {
+                packed_slice(*table, *offset)[0] != 0
+            }
+            HeadInner::Image(d, _) | HeadInner::FrozenImage(d, _) => d.tag() != 0,
         }
     }
 
     /// The declaration object the signature is decoded from, or `None` for one given decoded.
     pub fn source(&self) -> Option<Ref<'_, lean::IrDecl>> {
-        match &self.source {
-            HeadSource::Given => None,
-            HeadSource::Held(d) => Some(d.borrow()),
-            HeadSource::Image(d) | HeadSource::Packed { decl: d, .. } => Some(*d),
+        match &self.0 {
+            HeadInner::Given(_) | HeadInner::GivenFrozen(_) => None,
+            HeadInner::Held(d, _) | HeadInner::FrozenHeld(d, _) => Some(d.borrow()),
+            HeadInner::Image(d, _)
+            | HeadInner::FrozenImage(d, _)
+            | HeadInner::Packed { decl: d, .. }
+            | HeadInner::FrozenPacked { decl: d, .. } => Some(*d),
         }
     }
 
@@ -420,34 +422,42 @@ impl Head {
 
     /// Make the declaration backing this signature safe to decode from another runtime.
     pub(crate) fn mark_shared(&self) {
-        match &self.source {
-            HeadSource::Held(d) => d.mark_mt(),
-            HeadSource::Given => {
-                let decoded = self.decoded.get().expect("a decoded signature");
-                decoded.name().mark_mt();
-                if let Some(body) = decoded.body() { body.mark_mt(); }
+        match &self.0 {
+            HeadInner::Held(d, _) | HeadInner::FrozenHeld(d, _) => d.mark_mt(),
+            HeadInner::Given(a) => {
+                a.name().mark_mt();
+                if let Some(body) = a.body() { body.mark_mt(); }
             }
-            HeadSource::Image(_) | HeadSource::Packed { .. } => {}
+            HeadInner::GivenFrozen(r) => {
+                r.name().mark_mt();
+                if let Some(body) = r.body() { body.mark_mt(); }
+            }
+            HeadInner::Image(_, _)
+            | HeadInner::FrozenImage(_, _)
+            | HeadInner::Packed { .. }
+            | HeadInner::FrozenPacked { .. } => {}
         }
     }
 
     pub(crate) fn needs_sharing(&self) -> bool {
-        matches!(self.source, HeadSource::Held(_) | HeadSource::Given)
+        matches!(self.0, HeadInner::Held(_, _) | HeadInner::FrozenHeld(_, _) | HeadInner::Given(_) | HeadInner::GivenFrozen(_))
     }
 
-    /// Decode the signature without storing it in `self.decoded`.
+    /// Decode the signature without storing it in `self`.
     fn decode_uncached(&self) -> DeclHead {
-        match &self.source {
-            HeadSource::Packed { decl, offset, table } => DeclHead::unpack(packed_slice(*table, *offset), *decl),
-            HeadSource::Image(d) => decode_lasting(*d),
-            HeadSource::Held(d) => decode_head(d.borrow()),
-            HeadSource::Given => unreachable!("a given head is always decoded"),
+        match &self.0 {
+            HeadInner::Packed { decl, offset, table, .. } | HeadInner::FrozenPacked { decl, offset, table, .. } => {
+                DeclHead::unpack(packed_slice(*table, *offset), *decl)
+            }
+            HeadInner::Image(d, _) | HeadInner::FrozenImage(d, _) => decode_lasting(*d),
+            HeadInner::Held(d, _) | HeadInner::FrozenHeld(d, _) => decode_head(d.borrow()),
+            HeadInner::Given(_) | HeadInner::GivenFrozen(_) => unreachable!("a given head is always decoded"),
         }
     }
 
     /// Pack this signature into `out` without retaining a decoded `DeclHead` on `self`.
     pub(crate) fn pack_uncached(&self, out: &mut Vec<u8>) {
-        if let Some(h) = self.decoded.get() {
+        if let Some(h) = self.decoded_ref() {
             h.pack(out);
         } else {
             self.decode_uncached().pack(out);
@@ -459,16 +469,31 @@ impl Head {
     }
 
     pub fn freeze_for_fork(&mut self) {
-        if let Some(SharedDeclHead::Live(a)) = self.decoded.get() {
-            let leaked: &'static std::sync::Arc<DeclHead> = Box::leak(Box::new(std::sync::Arc::clone(a)));
-            self.decoded = std::sync::OnceLock::from(SharedDeclHead::Frozen(&**leaked));
+        let leaked = |a: &std::sync::Arc<DeclHead>| -> &'static DeclHead {
+            let b: &'static std::sync::Arc<DeclHead> = Box::leak(Box::new(std::sync::Arc::clone(a)));
+            &**b
+        };
+        let next = match &self.0 {
+            HeadInner::Given(a) => Some(HeadInner::GivenFrozen(leaked(a))),
+            HeadInner::Held(d, cell) => cell.get().map(|a| HeadInner::FrozenHeld(d.clone(), leaked(a))),
+            HeadInner::Image(d, cell) => cell.get().map(|a| HeadInner::FrozenImage(*d, leaked(a))),
+            HeadInner::Packed { decl, decoded, offset, table } => {
+                decoded.get().map(|a| HeadInner::FrozenPacked { decl: *decl, decoded: leaked(a), offset: *offset, table: *table })
+            }
+            HeadInner::GivenFrozen(_)
+            | HeadInner::FrozenHeld(_, _)
+            | HeadInner::FrozenImage(_, _)
+            | HeadInner::FrozenPacked { .. } => None,
+        };
+        if let Some(n) = next {
+            self.0 = n;
         }
     }
 }
 
 impl From<DeclHead> for Head {
     fn from(head: DeclHead) -> Self {
-        Self { source: HeadSource::Given, decoded: std::sync::OnceLock::from(SharedDeclHead::Live(std::sync::Arc::new(head))) }
+        Self(HeadInner::Given(std::sync::Arc::new(head)))
     }
 }
 
@@ -478,7 +503,7 @@ thread_local! {
         std::cell::RefCell::new(rustc_hash::FxHashMap::default());
 }
 
-/// Freeze inherited `Head::decoded` `OnceLock`s in a forked lane so lazy signature decodes go into a
+/// Freeze inherited `Head` `OnceLock`s in a forked lane so lazy signature decodes go into a
 /// lane-local side cache instead of writing into inherited zygote pages.
 pub(crate) fn touch_lane_head_cache() {
     LANE_HEAD_CACHE.with(|c| { let _ = c.borrow().len(); });
@@ -495,11 +520,11 @@ pub(crate) fn freeze_heads_for_lane() {
 impl std::ops::Deref for Head {
     type Target = DeclHead;
     fn deref(&self) -> &DeclHead {
-        if let Some(h) = self.decoded.get() {
+        if let Some(h) = self.decoded_ref() {
             return h;
         }
         if LANE_FROZEN_HEADS.get()
-            && let HeadSource::Image(d) | HeadSource::Packed { decl: d, .. } = &self.source
+            && let HeadInner::Image(d, _) | HeadInner::Packed { decl: d, .. } = &self.0
         {
             let key = d.addr();
             return LANE_HEAD_CACHE.with(|cache| {
@@ -512,21 +537,52 @@ impl std::ops::Deref for Head {
                 leaked
             });
         }
-        self.decoded.get_or_init(|| {
+        let cell = match &self.0 {
+            HeadInner::Held(_, d) | HeadInner::Image(_, d) | HeadInner::Packed { decoded: d, .. } => d,
+            _ => unreachable!("already handled by decoded_ref"),
+        };
+        cell.get_or_init(|| {
             if let Some(d) = self.source() {
                 crate::learned::note_decoded(d);
             }
-            SharedDeclHead::Live(std::sync::Arc::new(self.decode_uncached()))
+            std::sync::Arc::new(self.decode_uncached())
         })
     }
 }
 
 impl std::ops::DerefMut for Head {
     fn deref_mut(&mut self) -> &mut DeclHead {
-        if self.decoded.get().is_none() {
-            let _ = self.decoded.set(SharedDeclHead::Live(std::sync::Arc::new(self.decode_uncached())));
+        let thawed = match &self.0 {
+            HeadInner::GivenFrozen(r) => Some(HeadInner::Given(std::sync::Arc::new((*r).clone()))),
+            HeadInner::FrozenHeld(d, r) => Some(HeadInner::Held(d.clone(), std::sync::OnceLock::from(std::sync::Arc::new((*r).clone())))),
+            HeadInner::FrozenImage(d, r) => Some(HeadInner::Image(*d, std::sync::OnceLock::from(std::sync::Arc::new((*r).clone())))),
+            HeadInner::FrozenPacked { decl, decoded, offset, table } => Some(HeadInner::Packed {
+                decl: *decl,
+                decoded: std::sync::OnceLock::from(std::sync::Arc::new((*decoded).clone())),
+                offset: *offset,
+                table: *table,
+            }),
+            _ => None,
+        };
+        if let Some(t) = thawed {
+            self.0 = t;
         }
-        self.decoded.get_mut().expect("decoded signature").make_mut()
+        if self.decoded_ref().is_none() {
+            let decoded = std::sync::Arc::new(self.decode_uncached());
+            match &mut self.0 {
+                HeadInner::Held(_, d) | HeadInner::Image(_, d) | HeadInner::Packed { decoded: d, .. } => {
+                    let _ = d.set(decoded);
+                }
+                _ => unreachable!(),
+            }
+        }
+        match &mut self.0 {
+            HeadInner::Given(a) => std::sync::Arc::make_mut(a),
+            HeadInner::Held(_, d) | HeadInner::Image(_, d) | HeadInner::Packed { decoded: d, .. } => {
+                std::sync::Arc::make_mut(d.get_mut().expect("decoded signature"))
+            }
+            _ => unreachable!(),
+        }
     }
 }
 
@@ -818,20 +874,20 @@ mod tests {
             Obj::<lean::IrDeclInfo>::none(),
         );
         let mut head = Head::new(declaration);
-        assert!(head.decoded.get().is_none());
+        assert!(head.decoded_ref().is_none());
         assert!(!head.is_extern());
         assert!(head.extern_symbols().is_none());
-        assert!(head.decoded.get().is_none());
+        assert!(head.decoded_ref().is_none());
         let mut packed_uncached = Vec::new();
         head.pack_uncached(&mut packed_uncached);
-        assert!(head.decoded.get().is_none(), "pack_uncached must not populate decoded cache");
+        assert!(head.decoded_ref().is_none(), "pack_uncached must not populate decoded cache");
         assert!(head.params.is_empty());
         let mut packed_cached = Vec::new();
         head.pack(&mut packed_cached);
         assert_eq!(packed_uncached, packed_cached);
         assert_eq!(crate::name::to_string(head.name()), "Deferred.signature");
         assert!(head.ret.is_obj());
-        let decoded = &**head.decoded.get().unwrap() as *const DeclHead;
+        let decoded = head.decoded_ref().unwrap() as *const DeclHead;
         head.ret = Ty::Erased;
         assert_eq!(decoded, &*head as *const DeclHead);
         assert!(!head.ret.is_obj());

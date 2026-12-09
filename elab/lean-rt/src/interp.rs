@@ -1698,8 +1698,9 @@ impl<H: Host> Rt<H> {
         let old_ib = std::mem::take(&mut self.inline_bodies);
         let old_se = std::mem::take(&mut self.signature_errors);
         let old_taken = std::mem::take(&mut self.taken);
-        if let Some(st) = &mut self.prepared {
-            st.layer_for_lane();
+        if let Some(st) = self.prepared.as_deref() {
+            let fresh = Box::new(st.clone_for_lane());
+            std::mem::forget(self.prepared.replace(fresh));
         }
         let (inits, uninit, red_orig, exp_orig, calls) = (
             self.inits.clone(), self.uninitialized.clone(), self.reduced_original.clone(),

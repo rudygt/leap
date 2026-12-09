@@ -675,6 +675,13 @@ thread_local! {
     static LANE_MAPPED_LAYOUTS: std::cell::RefCell<rustc_hash::FxHashMap<usize, crate::build::const_section::ConstSectionLayout>> = std::cell::RefCell::new(rustc_hash::FxHashMap::default());
 }
 
+/// Touch lazy TLS destructors in the zygote before `fork()` so forked lanes do not call
+/// `__cxa_thread_atexit_impl` on first use.
+pub fn touch_tls() {
+    LANE_MAPPED_SLICES.with(|_| {});
+    LANE_MAPPED_LAYOUTS.with(|_| {});
+}
+
 pub struct MappedModule {
     backing: MappedBacking,
     /// The hash naming the artifact the section is part of.

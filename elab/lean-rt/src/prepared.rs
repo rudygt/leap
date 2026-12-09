@@ -20,6 +20,7 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 /// A module's IR image as the runtime loaded it.
+#[derive(Clone)]
 pub struct PreparedImage {
     pub name: String,
     pub begin: usize,
@@ -222,8 +223,18 @@ fn hex(b: &[u8]) -> String {
 }
 
 impl Store {
-    pub(crate) fn layer_for_lane(&mut self) {
-        std::mem::forget(std::mem::take(&mut self.pending));
+    /// Fresh lane-local `Store` sharing no mutable heap buffers with the zygote's `Box<Store>`.
+    pub(crate) fn clone_for_lane(&self) -> Self {
+        Self {
+            dir: self.dir.clone(),
+            fingerprint: self.fingerprint,
+            images: self.images.clone(),
+            by_name: self.by_name.clone(),
+            files: (0..self.files.len()).map(|_| None).collect(),
+            pending: FxHashMap::default(),
+            hits: 0,
+            recorded: 0,
+        }
     }
     fn image_of(&self, a: usize) -> Option<u32> {
         let i = self.images.partition_point(|m| m.begin <= a);

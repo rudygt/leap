@@ -707,6 +707,7 @@ fn build_with(
         cx.ps.layer_for_lane();
         crate::parse::tokens::TokenStr::layer_for_lane();
         crate::elab::hygiene::layer_for_lane();
+        crate::elab::stx_tmpl::layer_for_lane();
         crate::elab::lean_meta::layer_for_lane(&mut cx.e);
         cx.artifacts.layer_for_lane();
         let fresh_present = held.present.clone();
