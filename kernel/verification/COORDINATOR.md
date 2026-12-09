@@ -8,7 +8,7 @@ Coordinator-only notes for the leap-kernel correctness proof, kept current-state
 - Wall time is the speed goal.
 - The kernel is frozen at `fd7185ea7f` (main `5871502385`). Kernel changes land only as proof-fix trains: both reviewers accept, an A/B runs at the exact landing SHA, then W3 re-extracts.
 - Gregor decides only human-level matters: weakening or narrowing the end statement, additions to the trusted base, budget and worker count. Strengthening the theorem is never a question for him. Present decisions in plain terms (trust, scope, budget), not proof internals.
-- Writers (Neon) write statements and drill into the riskiest parts of their blueprint ("rest of the owl"); provers (Claude Opus) prove. Writers never get proof tasks, provers never write statements.
+- Writers (Neon) write statements and drill into the riskiest parts of their blueprint ("rest of the owl"), decomposing every obligation until its proof is mechanical. Provers (Claude Opus) prove. A prover pushes back to its writer any obligation that isn't mechanical (it needs a new idea, route, invariant or design choice), and an undecomposable step is a finding for the reviewers. Writers never get proof tasks, provers never write statements.
 - Each writer/prover pair shares one VM and builds in parallel in separate worktrees.
 - Neon is reserved for the highest-impact work: statement writers and the Astra reviewer. GPT/Codex is usage-limited. Before any provider switch, confirm which instance actually threw the error and move only that thread.
 - Don't grow the workforce or start sub-agents without asking.
