@@ -323,6 +323,8 @@ pub trait Core: 'static {
     fn project_tactic_version(&mut self, version: &crate::meta::projection::TacticVersion, history: &mut crate::meta::projection::History, roots: Vec<Expr>, locals: &[Ctx]) -> crate::meta::projection::Metavariables;
     fn lctx(&self) -> Ctx;
     fn set_lctx(&mut self, c: Ctx);
+    /// Re-enter an existing local declaration `fvar` in the current context (Lean's `withExistingLocalDecls`).
+    fn push_existing_local(&mut self, fvar: u32) -> Ctx;
     fn fdecl(&self, x: u32) -> &FVarDecl;
     /// Mark free variable `x` as an implementation detail (Lean's `LocalDeclKind.implDetail`).
     fn set_local_kind(&mut self, x: u32, kind: crate::meta::LocalKind);
@@ -1368,6 +1370,11 @@ impl Core for Meta {
     }
     fn set_lctx(&mut self, c: Ctx) {
         self.lctx = c;
+    }
+    fn push_existing_local(&mut self, fvar: u32) -> Ctx {
+        let prev = self.lctx;
+        self.lctx = self.push_node_pub(prev, fvar);
+        prev
     }
     fn set_local_kind(&mut self, x: u32, kind: crate::meta::LocalKind) {
         Meta::set_local_kind(self, x, kind)

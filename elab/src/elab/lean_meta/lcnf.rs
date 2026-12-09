@@ -1704,12 +1704,12 @@ fn fun_decl_info_update_impl<C: Core>(
                         LcnfLetValueView::Fvar(f) => {
                             if let Some(fid) = find_pure_fun_decl_id(fun_decls, let_decls, f.fvar_id()) {
                                 apply(fid, 0);
-                            }
-                            for arg in f.args().iter() {
-                                if let LcnfArgView::Fvar(v) = arg.view()
-                                    && let Some(fid) = find_pure_fun_decl_id(fun_decls, let_decls, v.fvar_id())
-                                {
-                                    apply(fid, 1);
+                                for arg in f.args().iter() {
+                                    if let LcnfArgView::Fvar(v) = arg.view()
+                                        && let Some(afid) = find_pure_fun_decl_id(fun_decls, let_decls, v.fvar_id())
+                                    {
+                                        apply(afid, 1);
+                                    }
                                 }
                             }
                         }
@@ -2756,7 +2756,7 @@ impl<V> LeanOrderFVarMap<V> {
 
     fn insert(&mut self, id: Obj<FVarId>, val: V) {
         if self.buckets.is_empty() {
-            self.buckets = (0..8).map(|_| SmallVec::new()).collect();
+            self.buckets = (0..16).map(|_| SmallVec::new()).collect();
         }
         let idx_h = fvar_hash_index(id.borrow());
         let mask = self.buckets.len() - 1;
@@ -2769,7 +2769,7 @@ impl<V> LeanOrderFVarMap<V> {
         }
         b.push((idx_h, id, val));
         self.size += 1;
-        if self.size * 4 > self.buckets.len() * 3 {
+        if (self.size * 4) / 3 > self.buckets.len() {
             let new_cap = self.buckets.len() * 2;
             let new_mask = new_cap - 1;
             let mut new_buckets: Vec<SmallVec<[(usize, Obj<FVarId>, V); 1]>> =
@@ -4051,6 +4051,9 @@ struct JpExtendCtx {
 
 impl JpExtendCtx {
     fn get_type(&self, fv: Ref<'_, FVarId>) -> Option<Obj<Expr>> {
+        if let Some(ty) = self.pending_param_types.get(fv) {
+            return Some(ty.clone());
+        }
         let lctx = self.lctx.borrow();
         if let Some(d) = fvar_hashmap_find(lctx.let_decls_pure(), fv) {
             return Some(d.type_().to_owned());
@@ -4061,7 +4064,7 @@ impl JpExtendCtx {
         if let Some(d) = fvar_hashmap_find(lctx.fun_decls_pure(), fv) {
             return Some(d.type_().to_owned());
         }
-        self.pending_param_types.get(fv).cloned()
+        None
     }
 
     fn mk_aux_param(&mut self, typ: Obj<Expr>) -> Obj<LcnfParam> {
@@ -4118,9 +4121,13 @@ impl JpExtendCtx {
         Some(self.replace_fvar(fv))
     }
 
-    fn map_args(&mut self, args: Ref<'_, Array<LcnfArg>>) -> Option<Obj<Array<LcnfArg>>> {
+    fn map_args<C: Core>(
+        &mut self,
+        rt: &mut Rt<MetaHost<C>>,
+        args: Ref<'_, Array<LcnfArg>>,
+    ) -> R<Option<Obj<Array<LcnfArg>>>> {
         if self.current_jp.is_none() {
-            return Some(args.to_owned());
+            return Ok(Some(args.to_owned()));
         }
         let n = args.len();
         let mut out: Option<Vec<Obj<LcnfArg>>> = None;
@@ -4129,14 +4136,20 @@ impl JpExtendCtx {
             let changed_arg = match arg.view() {
                 LcnfArgView::Fvar(f) => {
                     let old_fv = f.fvar_id();
-                    let new_fv = self.go_fvar(old_fv)?;
+                    let Some(new_fv) = self.go_fvar(old_fv) else { return Ok(None); };
                     if new_fv.borrow().same(old_fv) {
                         None
                     } else {
                         Some(Obj::<LcnfArg>::fvar(new_fv))
                     }
                 }
-                LcnfArgView::Erased | LcnfArgView::Type(_) => None,
+                LcnfArgView::Type(t) => {
+                    if has_fvar(rt, t.expr())? {
+                        return Ok(None);
+                    }
+                    None
+                }
+                LcnfArgView::Erased => None,
             };
             if let Some(na) = changed_arg {
                 let vec = out.get_or_insert_with(|| (0..i).map(|j| args.get(j).unwrap().to_owned()).collect());
@@ -4145,54 +4158,58 @@ impl JpExtendCtx {
                 vec.push(arg.to_owned());
             }
         }
-        Some(match out {
+        Ok(Some(match out {
             Some(vec) => Obj::array_of(vec.into_iter()),
             None => args.to_owned(),
-        })
+        }))
     }
 
-    fn map_let_value(&mut self, val: Ref<'_, LcnfLetValue>) -> Option<Obj<LcnfLetValue>> {
+    fn map_let_value<C: Core>(
+        &mut self,
+        rt: &mut Rt<MetaHost<C>>,
+        val: Ref<'_, LcnfLetValue>,
+    ) -> R<Option<Obj<LcnfLetValue>>> {
         if self.current_jp.is_none() {
-            return Some(val.to_owned());
+            return Ok(Some(val.to_owned()));
         }
         match val.view() {
-            LcnfLetValueView::Lit(_) | LcnfLetValueView::Erased => Some(val.to_owned()),
+            LcnfLetValueView::Lit(_) | LcnfLetValueView::Erased => Ok(Some(val.to_owned())),
             LcnfLetValueView::Proj(p) => {
                 let old_fv = p.struct_();
-                let new_fv = self.go_fvar(old_fv)?;
+                let Some(new_fv) = self.go_fvar(old_fv) else { return Ok(None); };
                 if new_fv.borrow().same(old_fv) {
-                    Some(val.to_owned())
+                    Ok(Some(val.to_owned()))
                 } else {
-                    Some(Obj::<LcnfLetValue>::proj(
+                    Ok(Some(Obj::<LcnfLetValue>::proj(
                         p.type_name().to_owned(),
                         p.idx().to_owned(),
                         new_fv,
-                    ))
+                    )))
                 }
             }
             LcnfLetValueView::Const(c) => {
-                let new_args = self.map_args(c.args())?;
+                let Some(new_args) = self.map_args(rt, c.args())? else { return Ok(None); };
                 if new_args.borrow().same(c.args()) {
-                    Some(val.to_owned())
+                    Ok(Some(val.to_owned()))
                 } else {
-                    Some(Obj::<LcnfLetValue>::const_(
+                    Ok(Some(Obj::<LcnfLetValue>::const_(
                         c.decl_name().to_owned(),
                         c.us().to_owned(),
                         new_args,
-                    ))
+                    )))
                 }
             }
             LcnfLetValueView::Fvar(f) => {
                 let old_fv = f.fvar_id();
-                let new_fv = self.go_fvar(old_fv)?;
-                let new_args = self.map_args(f.args())?;
+                let Some(new_fv) = self.go_fvar(old_fv) else { return Ok(None); };
+                let Some(new_args) = self.map_args(rt, f.args())? else { return Ok(None); };
                 if new_fv.borrow().same(old_fv) && new_args.borrow().same(f.args()) {
-                    Some(val.to_owned())
+                    Ok(Some(val.to_owned()))
                 } else {
-                    Some(Obj::<LcnfLetValue>::fvar(new_fv, new_args))
+                    Ok(Some(Obj::<LcnfLetValue>::fvar(new_fv, new_args)))
                 }
             }
-            _ => None,
+            _ => Ok(None),
         }
     }
 
@@ -4223,7 +4240,7 @@ impl JpExtendCtx {
             let next = match code.borrow().view() {
                 LcnfCodeView::Let(c) => {
                     let decl = c.decl();
-                    let Some(new_val) = self.map_let_value(decl.value()) else {
+                    let Some(new_val) = self.map_let_value(rt, decl.value())? else {
                         return Ok(None);
                     };
                     let new_decl = if new_val.borrow().same(decl.value()) {
@@ -4306,6 +4323,7 @@ impl JpExtendCtx {
                         for i in 0..ps.len() {
                             all_params.push(ps.get(i).unwrap().to_owned());
                         }
+                        self.pending_param_types.insert(jp_id.clone(), new_ty.clone());
                         let d = Obj::<LcnfFunDecl>::new(
                             jp_id.clone(),
                             decl.binder_name().to_owned(),
@@ -4449,7 +4467,7 @@ impl JpExtendCtx {
                 LcnfCodeView::Jmp(j) => {
                     let fn_id = j.fvar_id();
                     let old_args = j.args();
-                    let Some(mapped_args) = self.map_args(old_args) else {
+                    let Some(mapped_args) = self.map_args(rt, old_args)? else {
                         return Ok(None);
                     };
                     let Some(jp_trans) = self.fvar_map.get(fn_id) else {
