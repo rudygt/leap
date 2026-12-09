@@ -43,7 +43,7 @@ The reviewers decide technical questions jointly: each derives independently, th
 
 - Metatheory axioms: `propext`, `Classical.choice`, `Quot.sound`; `K_consistent` adds `Cardinal.exists_inaccessibles`.
 - `ExtractionAndHostPremises`: `kernelImage`; `platform64` (`numBits = 64`; scope, Gregor informed); `sizeOfTotal` and `sizeOfUsize` (Gregor approved).
-- Standard-library models: `Arc.get_mut`; generic `OnceLock`/`Mutex`/`MutexGuard` rows (Gregor's condition: minimal and generic to the method, nothing about leap's use); the backward `Chars::next_back` and forward `Chars::next` models.
+- Standard-library models: `Arc.get_mut`; generic `OnceLock`/`Mutex`/`MutexGuard` rows (Gregor's condition: minimal and generic to the method, nothing about leap's use); the backward `Chars::next_back` and forward `Chars::next` models (patch `b9be8a80bd`, signed by both).
 - Extraction externals are uninterpreted non-`Prop` symbols; proof devices are refused in generated cores.
 
 ## Open items
