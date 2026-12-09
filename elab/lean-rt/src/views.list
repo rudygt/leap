@@ -23,7 +23,7 @@ Std.DHashMap.Raw as HashMapRaw
 Lean.KVMap
 Lean.DataValue
 Lean.DelayedMetavarAssignment
-Lean.MetavarContext
+Lean.MetavarContext hosted
 Lean.LocalInstance
 Lean.PersistentArray as PersistentArray
 Lean.Meta.DefEqContext as DefEqContext

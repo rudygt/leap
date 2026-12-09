@@ -303,8 +303,8 @@ struct LevelExtension {
 }
 
 /// The addresses of context `m`'s universe maps (`lDecls`, `lAssignment`).
-fn level_maps(m: Ref<lean::MetavarContext>) -> (usize, usize) {
-    (m.l_decls().addr(), m.l_assignment().addr())
+fn level_maps<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Ref<lean::MetavarContext>) -> R<(usize, usize)> {
+    Ok((m.l_decls(rt)?.addr(), m.l_assignment(rt)?.addr()))
 }
 
 /// Lean gives a metavariable the index its context's counter has when it declares it
@@ -1384,8 +1384,8 @@ pub(super) fn captured_context<C: Core>(rt: &mut Rt<MetaHost<C>>, ctx: &crate::m
     m.set_depth(Obj::<lean_rt::view::Nat>::of_u64(ctx.depth as u64));
     let mut m = m.into_obj();
     let (mut counter, mut lcounter) = (
-        nat_of(m.borrow().mvar_counter(), "metavariable index out of range")?,
-        nat_of(m.borrow().lmvar_counter(), "metavariable index out of range")?,
+        nat_of(m.borrow().mvar_counter(rt)?, "metavariable index out of range")?,
+        nat_of(m.borrow().lmvar_counter(rt)?, "metavariable index out of range")?,
     );
     for &(i, depth, value) in &ctx.levels {
         let id = super::handles::lmvar_name(&mut rt.host, i);
@@ -1408,7 +1408,7 @@ pub(super) fn captured_context<C: Core>(rt: &mut Rt<MetaHost<C>>, ctx: &crate::m
             m = assign_expr(m, id.borrow(), value);
         }
     }
-    Ok(with_counters(m, counter, lcounter))
+    with_counters(rt, m, counter, lcounter)
 }
 
 /// The counters of a frame's base context: every native metavariable made so far has its index.
@@ -1433,8 +1433,8 @@ fn empty_context<C: Core>(rt: &mut Rt<MetaHost<C>>) -> R<Obj<lean::MetavarContex
     let (exprs, levels) = projection_counters(rt);
     let empty = rt.host.sync.f.empty_mctx();
     let depth = rt.elab().m.mctx_depth() as usize;
-    let m = with_counters(empty, exprs, levels);
-    if m.borrow().depth().to_machine::<usize>() == Some(depth) { return Ok(m); }
+    let m = with_counters(rt, empty, exprs, levels)?;
+    if m.borrow().depth(rt)?.to_machine::<usize>() == Some(depth) { return Ok(m); }
     let mut m = m.into_mut();
     m.set_depth(Obj::<lean_rt::view::Nat>::of_u64(depth as u64));
     Ok(m.into_obj())
@@ -1519,9 +1519,10 @@ pub(super) fn stash_callback<C: Core>(rt: &mut Rt<MetaHost<C>>, caller: FrameVer
 /// attempt continue. Also returns the synchronized depth before, which the caller's frame goes back to when the
 /// callback ends.
 fn at_engine_depth<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Obj<lean::MetavarContext>) -> R<(Obj<lean::MetavarContext>, usize)> {
+    let m = super::info::resolve_mctx(rt, m.borrow())?;
     let before = rt.host.sync.depth;
     let depth = rt.elab().m.mctx_depth() as usize;
-    let current: u32 = nat_of(m.borrow().depth(), "metavariable depth out of range")?;
+    let current: u32 = nat_of(m.borrow().depth(rt)?, "metavariable depth out of range")?;
     let current = current as usize;
     if current >= depth {
         rt.host.sync.depth = depth;
@@ -1545,17 +1546,19 @@ fn at_engine_depth<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Obj<lean::MetavarContex
 /// it gives it as a context made from nothing, as with a frame of its own.
 pub fn callback_context<C: Core>(rt: &mut Rt<MetaHost<C>>, roots: &[Expr]) -> R<Obj<lean::MetavarContext>> {
     debug_assert!(rt.host.sync.versions.is_empty(), "a callback's frame starts in a suspended caller's");
-    let (el, sync) = rt.host.elab_and_sync();
-    let Some(last) = sync.callbacks.newest(&el.m) else { return initial(rt, roots) };
+    let last = {
+        let (el, sync) = rt.host.elab_and_sync();
+        let Some(last) = sync.callbacks.newest(&el.m) else { return initial(rt, roots) };
+        last.retained()
+    };
     let last_ctx = last.context();
     let (exprs, levels) = (
-        nat_of(last_ctx.mvar_counter(), "metavariable index out of range")?,
-        nat_of(last_ctx.lmvar_counter(), "metavariable index out of range")?,
+        nat_of(last_ctx.mvar_counter(rt)?, "metavariable index out of range")?,
+        nat_of(last_ctx.lmvar_counter(rt)?, "metavariable index out of range")?,
     );
-    let last = last.retained();
     let depth = last.depth;
     let empty = rt.host.sync.f.empty_mctx();
-    let mut base = with_counters(empty, exprs, levels).into_mut();
+    let mut base = with_counters(rt, empty, exprs, levels)?.into_mut();
     base.set_depth(Obj::<lean_rt::view::Nat>::of_u64(depth as u64));
     let base = base.into_obj();
     let point = rt.elab().m.point();
@@ -1701,7 +1704,7 @@ pub fn initial<C: Core>(rt: &mut Rt<MetaHost<C>>, roots: &[Expr]) -> R<Obj<lean:
 pub(super) fn record_base<C: Core>(rt: &mut Rt<MetaHost<C>>) -> R<Obj<lean::MetavarContext>> {
     // Each saved base has an identity of its own, even at depth zero with both counters zero.
     let m = empty_context(rt)?.into_mut().into_obj();
-    let depth: u32 = nat_of(m.borrow().depth(), "metavariable depth out of range")?;
+    let depth: u32 = nat_of(m.borrow().depth(rt)?, "metavariable depth out of range")?;
     let depth = depth as usize;
     rt.host.sync.depth = depth;
     let n = rt.elab().m.num_mvars();
@@ -1798,17 +1801,18 @@ pub(super) fn add_user_name(m: Obj<lean::MetavarContext>, user_name: Obj<lean::N
 }
 
 /// Use the user-name table of `source` in `m` (owned).
-pub(super) fn with_user_names(m: Obj<lean::MetavarContext>, source: Ref<'_, lean::MetavarContext>) -> Obj<lean::MetavarContext> {
+pub(super) fn with_user_names<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Obj<lean::MetavarContext>, source: Ref<'_, lean::MetavarContext>) -> R<Obj<lean::MetavarContext>> {
+    let un = source.user_names(rt)?.to_owned();
     let mut m = m.into_mut();
-    m.set_user_names(source.user_names().to_owned());
-    m.into_obj()
+    m.set_user_names(un);
+    Ok(m.into_obj())
 }
 
-pub(super) fn with_depth(m: Obj<lean::MetavarContext>, depth: u32) -> Obj<lean::MetavarContext> {
-    if m.borrow().depth().to_machine::<u32>() == Some(depth) { return m; }
+pub(super) fn with_depth<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Obj<lean::MetavarContext>, depth: u32) -> R<Obj<lean::MetavarContext>> {
+    if m.borrow().depth(rt)?.to_machine::<u32>() == Some(depth) { return Ok(m); }
     let mut m = m.into_mut();
     m.set_depth(Obj::<lean_rt::view::Nat>::of_u64(depth as u64));
-    m.into_obj()
+    Ok(m.into_obj())
 }
 
 /// Insert the level declaration of `id` (borrowed) into `m` (owned) at its original depth and index.
@@ -1909,7 +1913,7 @@ struct LevelWrites {
 /// from the version added ([`LevelExtension`]), when the engine still has what it wrote.
 fn continue_levels<C: Core>(rt: &mut Rt<MetaHost<C>>, seq: u64, m: Obj<lean::MetavarContext>, v: (IdSet, IdSet, usize), fresh: Vec<u32>,
     counter: &mut usize, written: &mut LevelWrites) -> (Obj<lean::MetavarContext>, (IdSet, IdSet, usize), Vec<u32>) {
-    let base = level_maps(m.borrow());
+    let Ok(base) = level_maps(rt, m.borrow()) else { return (m, v, fresh) };
     let logged = rt.host.hs.named_levels.log.len();
     let (el, sync) = rt.host.elab_and_sync();
     let Some(x) = sync.level_extensions.get(&seq) else { return (m, v, fresh) };
@@ -2087,22 +2091,32 @@ struct Added<'m> {
 
 /// Whether context `m` is a context made from nothing: its counters at zero and its maps empty. Every declaration
 /// counts, so a context with a nonzero counter is decided at once, and a non-empty map at its first entry.
-fn is_empty(m: Ref<'_, lean::MetavarContext>) -> bool {
+fn is_empty<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Ref<'_, lean::MetavarContext>) -> R<bool> {
     use super::phm::phm_empty as none;
-    m.mvar_counter().to_machine::<u64>() == Some(0) && m.lmvar_counter().to_machine::<u64>() == Some(0)
-        && none(m.decls()) && none(m.e_assignment()) && none(m.d_assignment()) && none(m.l_decls()) && none(m.l_assignment())
+    Ok(m.mvar_counter(rt)?.to_machine::<u64>() == Some(0)
+        && m.lmvar_counter(rt)?.to_machine::<u64>() == Some(0)
+        && none(m.decls(rt)?)
+        && none(m.e_assignment(rt)?)
+        && none(m.d_assignment(rt)?)
+        && none(m.l_decls(rt)?)
+        && none(m.l_assignment(rt)?))
 }
 
 /// What `m` adds to the version context `base`, when `m` extends it: it has every entry `base` has.
-fn extension<'m>(base: Ref<'_, lean::MetavarContext>, m: Ref<'m, lean::MetavarContext>) -> Option<Added<'m>> {
+fn extension<'m, C: Core>(rt: &mut Rt<MetaHost<C>>, base: Ref<'_, lean::MetavarContext>, m: Ref<'m, lean::MetavarContext>) -> R<Option<Added<'m>>> {
     let mut a = Added { decls: Vec::new(), assigns: Vec::new(), delayed: Vec::new(), ldecls: Vec::new(), lassigns: Vec::new() };
     let mut removed = false;
-    phm_added(base.decls(), m.decls(), &mut a.decls, &mut removed);
-    phm_added(base.e_assignment(), m.e_assignment(), &mut a.assigns, &mut removed);
-    phm_added(base.d_assignment(), m.d_assignment(), &mut a.delayed, &mut removed);
-    phm_added(base.l_decls(), m.l_decls(), &mut a.ldecls, &mut removed);
-    phm_added(base.l_assignment(), m.l_assignment(), &mut a.lassigns, &mut removed);
-    (!removed).then_some(a)
+    let (bd, md) = (base.decls(rt)?, m.decls(rt)?);
+    phm_added(bd, md, &mut a.decls, &mut removed);
+    let (be, me) = (base.e_assignment(rt)?, m.e_assignment(rt)?);
+    phm_added(be, me, &mut a.assigns, &mut removed);
+    let (bda, mda) = (base.d_assignment(rt)?, m.d_assignment(rt)?);
+    phm_added(bda, mda, &mut a.delayed, &mut removed);
+    let (bl, ml) = (base.l_decls(rt)?, m.l_decls(rt)?);
+    phm_added(bl, ml, &mut a.ldecls, &mut removed);
+    let (bla, mla) = (base.l_assignment(rt)?, m.l_assignment(rt)?);
+    phm_added(bla, mla, &mut a.lassigns, &mut removed);
+    Ok((!removed).then_some(a))
 }
 
 impl Added<'_> {
@@ -2119,35 +2133,37 @@ impl Added<'_> {
 /// a version whose assignments it keeps. That is the newest such one on the path after the frame's empty base, which
 /// the caller restores; else the newest such held one, restored here; else the frame's base, restored here for a
 /// context that extends a later version, and kept for a context made from nothing, which extends only the base.
-fn base_of<'m, C: Core>(rt: &mut Rt<MetaHost<C>>, m: Ref<'m, lean::MetavarContext>, top: usize) -> Option<(usize, Added<'m>)> {
+fn base_of<'m, C: Core>(rt: &mut Rt<MetaHost<C>>, m: Ref<'m, lean::MetavarContext>, top: usize) -> R<Option<(usize, Added<'m>)>> {
     let mut sibling = false;
     for i in (1..=top).rev() {
-        let Some(base) = rt.host.sync.versions[i].obj.as_ref() else { continue };
+        let Some(base) = rt.host.sync.versions[i].obj.clone() else { continue };
         // Every context extends an empty one: only the frame's base stands for a context made from nothing.
-        if is_empty(base.borrow()) { continue; }
-        let Some(a) = extension(base.borrow(), m) else { continue };
+        if is_empty(rt, base.borrow())? { continue; }
+        let Some(a) = extension(rt, base.borrow(), m)? else { continue };
         if !a.reassigns() {
-            return Some((i, a));
+            return Ok(Some((i, a)));
         }
         sibling = true;
     }
-    let root = extension(rt.host.sync.versions[0].context(), m)?;
+    let root_obj = rt.host.sync.versions[0].context().to_owned();
+    let Some(root) = extension(rt, root_obj.borrow(), m)? else { return Ok(None); };
     if !sibling {
-        return Some((0, root));
+        return Ok(Some((0, root)));
     }
     let mut held: Vec<(u64, usize)> = rt.host.sync.held.iter().map(|(&k, v)| (v.seq, k)).collect();
     held.sort_unstable_by(|a, b| b.cmp(a));
     for (_, k) in held {
-        if let Some(a) = extension(rt.host.sync.held[&k].context(), m)
+        let held_obj = rt.host.sync.held[&k].context().to_owned();
+        if let Some(a) = extension(rt, held_obj.borrow(), m)?
             && !a.reassigns()
         {
             let v = rt.host.sync.held.remove(&k).expect("a held version");
             with_postponed(rt, |rt| restore_held(rt, v));
-            return Some((rt.host.sync.versions.len() - 1, a));
+            return Ok(Some((rt.host.sync.versions.len() - 1, a)));
         }
     }
     with_postponed(rt, |rt| restore_version(rt, 0));
-    Some((0, root))
+    Ok(Some((0, root)))
 }
 
 /// Lean declaration `d`'s context, type (with the metavariables `moved` maps replaced), user name and kind.
@@ -2168,9 +2184,11 @@ pub fn sync<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Ref<'_, lean::MetavarContext>)
 }
 
 fn sync_go<C: Core>(rt: &mut Rt<MetaHost<C>>, mc: Ref<'_, lean::MetavarContext>) -> R<()> {
+    let mc_obj = super::info::resolve_mctx(rt, mc)?;
+    let mc = mc_obj.borrow();
     {
-        let counter = meta_index(mc.mvar_counter())?;
-        let lcounter = meta_index(mc.lmvar_counter())?;
+        let counter = meta_index(mc.mvar_counter(rt)?)?;
+        let lcounter = meta_index(mc.lmvar_counter(rt)?)?;
         let sync = &mut rt.host.sync;
         sync.expr_indices.next = sync.expr_indices.next.max(counter);
         sync.level_indices.next = sync.level_indices.next.max(lcounter);
@@ -2205,11 +2223,11 @@ fn sync_go<C: Core>(rt: &mut Rt<MetaHost<C>>, mc: Ref<'_, lean::MetavarContext>)
         with_postponed(rt, |rt| restore_held(rt, v));
         return Ok(());
     }
-    let Some((i, added)) = base_of(rt, mc, top) else {
+    let Some((i, added)) = base_of(rt, mc, top)? else {
         return trap("a metavariable context that extends none synchronized before");
     };
     let Added { decls, ldecls, assigns, delayed, lassigns } = added;
-    let depth = meta_depth(mc.depth())? as usize;
+    let depth = meta_depth(mc.depth(rt)?)? as usize;
     // A declaration's type may mention an earlier metavariable.
     let mut expr_decls = decls.iter().map(|(k, d, old)| Ok((*k, *d, old.as_ref().map(Obj::borrow), meta_index(d.index_())?, meta_depth(d.depth())?)))
         .collect::<R<Vec<_>>>()?;
@@ -2251,7 +2269,8 @@ fn sync_go<C: Core>(rt: &mut Rt<MetaHost<C>>, mc: Ref<'_, lean::MetavarContext>)
                     engine.redeclare_lmvar(j, lean_depth);
                 }
                 // The native caller may have assigned this universe since Lean captured the declaration.
-                let binding = super::phm::id_value(mc.l_assignment(), key);
+                let l_assign = mc.l_assignment(rt)?;
+                let binding = super::phm::id_value(l_assign, key);
                 let value = binding.map(|v| super::handles::to_level(&mut rt.host, v.erase())).transpose()?;
                 rt.elab().m.set_level_assignment(j, value);
                 rt.host.sync.level_indices.set(j, index);
@@ -2475,7 +2494,7 @@ pub fn hand_over<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Obj<lean::MetavarContext>
 fn record_now<C: Core>(rt: &mut Rt<MetaHost<C>>, c: Ref<lean::MetavarContext>) -> R<()> {
     let top = rt.host.sync.versions.last().expect("synchronized context");
     let (open, lmvars, lopen, llog, declared) = (top.open.clone(), top.lmvars.clone(), top.lopen.clone(), top.llog, top.declared.clone());
-    let depth: u32 = nat_of(c.depth(), "metavariable depth out of range")?;
+    let depth: u32 = nat_of(c.depth(rt)?, "metavariable depth out of range")?;
     let depth = depth as usize;
     let n = rt.elab().m.num_mvars();
     let point = rt.elab().m.point();
@@ -2487,18 +2506,18 @@ fn record_now<C: Core>(rt: &mut Rt<MetaHost<C>>, c: Ref<lean::MetavarContext>) -
 }
 
 /// `m` (consumed) with the counters `exprs` and `levels`.
-pub(super) fn with_counters(m: Obj<lean::MetavarContext>, exprs: usize, levels: usize) -> Obj<lean::MetavarContext> {
-    let current = m.borrow();
-    if current.mvar_counter().to_machine::<usize>() == Some(exprs)
-        && current.lmvar_counter().to_machine::<usize>() == Some(levels) { return m; }
+pub(super) fn with_counters<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Obj<lean::MetavarContext>, exprs: usize, levels: usize) -> R<Obj<lean::MetavarContext>> {
+    if m.borrow().mvar_counter(rt)?.to_machine::<usize>() == Some(exprs)
+        && m.borrow().lmvar_counter(rt)?.to_machine::<usize>() == Some(levels) { return Ok(m); }
     let mut m = m.into_mut();
     m.set_mvar_counter(Obj::<lean_rt::view::Nat>::of_u64(exprs as u64));
     m.set_lmvar_counter(Obj::<lean_rt::view::Nat>::of_u64(levels as u64));
-    m.into_obj()
+    Ok(m.into_obj())
 }
 
 /// After an engine call, add what the caller reaches while retaining each declaration's index.
 pub fn write_back<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Obj<lean::MetavarContext>, roots: &[Expr]) -> R<Obj<lean::MetavarContext>> {
+    let m = super::info::resolve_mctx(rt, m.borrow())?;
     let t = rt.profile.is_some().then(crate::instr::count);
     // Fast path: when the engine made no metavariable/level/assignment/depth changes since the synchronized
     // version `m`, and `roots` cannot introduce an undeclared metavariable, `write_back_go` is a no-op.
@@ -2530,12 +2549,17 @@ pub fn write_back<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Obj<lean::MetavarContext
     let m = if exprs <= sync.expr_indices.reserved && levels <= sync.level_indices.reserved {
         m
     } else {
-        let last = sync.versions.last().expect("synchronized context").context();
-        let counter = nat_of::<usize>(m.borrow().mvar_counter(), "metavariable index out of range")?.max(nat_of(last.mvar_counter(), "metavariable index out of range")?);
-        let lcounter = nat_of::<usize>(m.borrow().lmvar_counter(), "metavariable index out of range")?.max(nat_of(last.lmvar_counter(), "metavariable index out of range")?);
-        let (el, sync) = rt.host.elab_and_sync();
-        with_counters(m, sync.expr_indices.reserve(exprs, counter, |i| el.m.undone_mvar(i)),
-            sync.level_indices.reserve(levels, lcounter, |i| el.m.undone_lmvar(i)))
+        let last = sync.versions.last().expect("synchronized context").context().to_owned();
+        let counter = nat_of::<usize>(m.borrow().mvar_counter(rt)?, "metavariable index out of range")?
+            .max(nat_of(last.borrow().mvar_counter(rt)?, "metavariable index out of range")?);
+        let lcounter = nat_of::<usize>(m.borrow().lmvar_counter(rt)?, "metavariable index out of range")?
+            .max(nat_of(last.borrow().lmvar_counter(rt)?, "metavariable index out of range")?);
+        let (next_expr, next_level) = {
+            let (el, sync) = rt.host.elab_and_sync();
+            (sync.expr_indices.reserve(exprs, counter, |i| el.m.undone_mvar(i)),
+             sync.level_indices.reserve(levels, lcounter, |i| el.m.undone_lmvar(i)))
+        };
+        with_counters(rt, m, next_expr, next_level)?
     };
     let r = write_back_go(rt, m, roots)?;
     // A version stands for the full native metavariable state, including metavariables not exported in Lean's
@@ -2627,8 +2651,8 @@ fn write_back_go<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Obj<lean::MetavarContext>
     }
     let mut m = m;
     let (mut counter, mut lcounter) = (
-        nat_of(m.borrow().mvar_counter(), "metavariable index out of range")?,
-        nat_of(m.borrow().lmvar_counter(), "metavariable index out of range")?,
+        nat_of(m.borrow().mvar_counter(rt)?, "metavariable index out of range")?,
+        nat_of(m.borrow().lmvar_counter(rt)?, "metavariable index out of range")?,
     );
     for &i in &decls {
         let index = rt.host.sync.expr_indices.declare(i, &mut counter);
@@ -2653,8 +2677,12 @@ fn write_back_go<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Obj<lean::MetavarContext>
         m = assign_expr(m, name.borrow(), v);
     }
     let seq = rt.host.sync.versions[top].seq;
-    let base = level_maps(m.borrow());
-    let extends_version = rt.host.sync.versions[top].obj.as_ref().is_some_and(|o| level_maps(o.borrow()) == base);
+    let base = level_maps(rt, m.borrow())?;
+    let top_obj = rt.host.sync.versions[top].obj.clone();
+    let extends_version = match top_obj {
+        Some(o) => level_maps(rt, o.borrow())? == base,
+        None => false,
+    };
     let mut written = LevelWrites::default();
     let (m, lv, lfresh) = if extends_version {
         continue_levels(rt, seq, m, lv, lfresh, &mut lcounter, &mut written)
@@ -2663,11 +2691,13 @@ fn write_back_go<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Obj<lean::MetavarContext>
     };
     let (m, lmvars, lopen, llog) = add_levels(rt, m, lv, lfresh, &mut lcounter, &mut written)?;
     if extends_version {
-        let x = LevelExtension { base, l_decls: m.borrow().l_decls().to_owned(), l_assignment: m.borrow().l_assignment().to_owned(),
+        let l_decls = m.borrow().l_decls(rt)?.to_owned();
+        let l_assignment = m.borrow().l_assignment(rt)?.to_owned();
+        let x = LevelExtension { base, l_decls, l_assignment,
             lmvars: lmvars.clone(), lopen: lopen.clone(), llog, lcounter, declared: written.declared, assigned: written.assigned };
         rt.host.sync.level_extensions.insert(seq, x);
     }
-    let m = with_counters(m, counter, lcounter);
+    let m = with_counters(rt, m, counter, lcounter)?;
     let depth = rt.host.sync.versions[top].depth;
     let point = rt.elab().m.point();
     let retained = m.clone();

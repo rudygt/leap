@@ -1210,8 +1210,12 @@ pub fn case_tag<C: Core>(rt: &mut Rt<MetaHost<C>>, o: Ref) -> R<usize> {
         return trap("use of an engine term from an earlier declaration");
     }
     match k {
-        // `ModuleData`'s one constructor, and a lazy simp trie's.
-        super::env::K_MODULE_DATA | super::simp::trie::lazy::K_LAZY_TRIE | super::simp::trie::lazy::K_LAZY_INST_TRIE => Ok(0),
+        // `ModuleData`'s one constructor, a lazy simp trie's, and a lazy tactic MetavarContext's.
+        super::env::K_MODULE_DATA
+        | super::simp::trie::lazy::K_LAZY_TRIE
+        | super::simp::trie::lazy::K_LAZY_INST_TRIE
+        | super::info::K_LAZY_MCTX => Ok(0),
+        super::info::K_LAZY_EASSIGNMENT => super::info::lazy_eassignment_tag(rt, o),
         _ => trap(format!("case on an external object of kind {k}")),
     }
 }
@@ -1248,6 +1252,12 @@ fn proj_other<'a, C: Core>(rt: &mut Rt<MetaHost<C>>, o: Ref<'a>, i: usize, k: us
     // A lazy simp or instance trie's fields are made on first projection.
     if k == super::simp::trie::lazy::K_LAZY_TRIE || k == super::simp::trie::lazy::K_LAZY_INST_TRIE {
         return super::simp::trie::lazy::field(rt, o, i);
+    }
+    if k == super::info::K_LAZY_MCTX {
+        return super::info::lazy_mctx_field(rt, o, i);
+    }
+    if k == super::info::K_LAZY_EASSIGNMENT {
+        return super::info::lazy_eassignment_field(rt, o, i);
     }
     super::env::handle_field(rt, o, i, k)
 }

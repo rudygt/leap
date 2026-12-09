@@ -3369,6 +3369,7 @@ impl Shape for MetavarContext {
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 11, size } if size >= 96 => { todo.push::<Nat>(o, 0); todo.push::<Nat>(o, 1); todo.push::<Nat>(o, 2); todo.push::<Nat>(o, 3); todo.push::<PersistentHashMap<LevelMVarId, Any>>(o, 4); todo.push::<PersistentHashMap<MVarId, MetavarDecl>>(o, 5); todo.push::<PersistentHashMap<Name, MVarId>>(o, 6); todo.push::<PersistentHashMap<LevelMVarId, Level>>(o, 7); todo.push::<PersistentHashMap<MVarId, Expr>>(o, 8); todo.push::<PersistentHashMap<MVarId, DelayedMetavarAssignment>>(o, 9); todo.push::<PersistentHashMap<MVarId, Any>>(o, 10); Ok(()) }
+            Ctor::Other(crate::obj::EXTERNAL) => Ok(()),
             c => Err(crate::verified::bad_shape("a Lean.MetavarContext", c)),
         }
     }
@@ -3377,37 +3378,37 @@ impl Shape for MetavarContext {
 impl<'a> Ref<'a, MetavarContext> {
     /// `depth : Nat`
     #[inline(always)]
-    pub fn depth(self) -> Ref<'a, Nat> { unsafe { self.obj_field(0, 11, 0) } }
+    pub fn depth<H: Host>(self, rt: &mut Rt<H>) -> R<Ref<'a, Nat>> { unsafe { self.hosted_field(rt, 0, 11, 0) } }
     /// `level_assign_depth : Nat`
     #[inline(always)]
-    pub fn level_assign_depth(self) -> Ref<'a, Nat> { unsafe { self.obj_field(0, 11, 1) } }
+    pub fn level_assign_depth<H: Host>(self, rt: &mut Rt<H>) -> R<Ref<'a, Nat>> { unsafe { self.hosted_field(rt, 0, 11, 1) } }
     /// `lmvar_counter : Nat`
     #[inline(always)]
-    pub fn lmvar_counter(self) -> Ref<'a, Nat> { unsafe { self.obj_field(0, 11, 2) } }
+    pub fn lmvar_counter<H: Host>(self, rt: &mut Rt<H>) -> R<Ref<'a, Nat>> { unsafe { self.hosted_field(rt, 0, 11, 2) } }
     /// `mvar_counter : Nat`
     #[inline(always)]
-    pub fn mvar_counter(self) -> Ref<'a, Nat> { unsafe { self.obj_field(0, 11, 3) } }
+    pub fn mvar_counter<H: Host>(self, rt: &mut Rt<H>) -> R<Ref<'a, Nat>> { unsafe { self.hosted_field(rt, 0, 11, 3) } }
     /// `l_decls : Lean.PersistentHashMap Lean.LMVarId Lean.LevelMetavarDecl`
     #[inline(always)]
-    pub fn l_decls(self) -> Ref<'a, PersistentHashMap<LevelMVarId, Any>> { unsafe { self.obj_field(0, 11, 4) } }
+    pub fn l_decls<H: Host>(self, rt: &mut Rt<H>) -> R<Ref<'a, PersistentHashMap<LevelMVarId, Any>>> { unsafe { self.hosted_field(rt, 0, 11, 4) } }
     /// `decls : Lean.PersistentHashMap Lean.MVarId Lean.MetavarDecl`
     #[inline(always)]
-    pub fn decls(self) -> Ref<'a, PersistentHashMap<MVarId, MetavarDecl>> { unsafe { self.obj_field(0, 11, 5) } }
+    pub fn decls<H: Host>(self, rt: &mut Rt<H>) -> R<Ref<'a, PersistentHashMap<MVarId, MetavarDecl>>> { unsafe { self.hosted_field(rt, 0, 11, 5) } }
     /// `user_names : Lean.PersistentHashMap Lean.Name Lean.MVarId`
     #[inline(always)]
-    pub fn user_names(self) -> Ref<'a, PersistentHashMap<Name, MVarId>> { unsafe { self.obj_field(0, 11, 6) } }
+    pub fn user_names<H: Host>(self, rt: &mut Rt<H>) -> R<Ref<'a, PersistentHashMap<Name, MVarId>>> { unsafe { self.hosted_field(rt, 0, 11, 6) } }
     /// `l_assignment : Lean.PersistentHashMap Lean.LMVarId Lean.Level`
     #[inline(always)]
-    pub fn l_assignment(self) -> Ref<'a, PersistentHashMap<LevelMVarId, Level>> { unsafe { self.obj_field(0, 11, 7) } }
+    pub fn l_assignment<H: Host>(self, rt: &mut Rt<H>) -> R<Ref<'a, PersistentHashMap<LevelMVarId, Level>>> { unsafe { self.hosted_field(rt, 0, 11, 7) } }
     /// `e_assignment : Lean.PersistentHashMap Lean.MVarId Lean.Expr`
     #[inline(always)]
-    pub fn e_assignment(self) -> Ref<'a, PersistentHashMap<MVarId, Expr>> { unsafe { self.obj_field(0, 11, 8) } }
+    pub fn e_assignment<H: Host>(self, rt: &mut Rt<H>) -> R<Ref<'a, PersistentHashMap<MVarId, Expr>>> { unsafe { self.hosted_field(rt, 0, 11, 8) } }
     /// `d_assignment : Lean.PersistentHashMap Lean.MVarId Lean.DelayedMetavarAssignment`
     #[inline(always)]
-    pub fn d_assignment(self) -> Ref<'a, PersistentHashMap<MVarId, DelayedMetavarAssignment>> { unsafe { self.obj_field(0, 11, 9) } }
+    pub fn d_assignment<H: Host>(self, rt: &mut Rt<H>) -> R<Ref<'a, PersistentHashMap<MVarId, DelayedMetavarAssignment>>> { unsafe { self.hosted_field(rt, 0, 11, 9) } }
     /// `instance_typed_m_vars : Lean.PersistentHashMap Lean.MVarId Unit`
     #[inline(always)]
-    pub fn instance_typed_m_vars(self) -> Ref<'a, PersistentHashMap<MVarId, Any>> { unsafe { self.obj_field(0, 11, 10) } }
+    pub fn instance_typed_m_vars<H: Host>(self, rt: &mut Rt<H>) -> R<Ref<'a, PersistentHashMap<MVarId, Any>>> { unsafe { self.hosted_field(rt, 0, 11, 10) } }
 }
 
 impl Obj<MetavarContext> {

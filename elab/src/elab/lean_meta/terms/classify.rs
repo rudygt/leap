@@ -491,7 +491,8 @@ fn atom_in<C: Core, const PROOF: bool>(
         ExprView::Mvar(v) => {
             let id = v.mvar_id(rt)?;
             let st = ctx.state.get_owned();
-            super::super::phm::id_value(st.borrow().mctx().decls(), id).map(|d| d.type_().to_owned())
+            let decls = st.borrow().mctx().decls(rt)?;
+            super::super::phm::id_value(decls, id).map(|d| d.type_().to_owned())
         }
         _ => unreachable!("an atomic expression"),
     };
@@ -1007,7 +1008,8 @@ pub(super) fn grind_proof_in_session<C: Core>(
         ExprView::Mvar(v) => {
             let id = v.mvar_id(rt)?;
             let st = ctx.state.get_owned();
-            super::super::phm::id_value(st.borrow().mctx().decls(), id).map(|d| d.type_().to_owned())
+            let decls = st.borrow().mctx().decls(rt)?;
+            super::super::phm::id_value(decls, id).map(|d| d.type_().to_owned())
         }
         _ => None,
     };

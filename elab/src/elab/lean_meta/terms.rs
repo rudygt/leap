@@ -2119,7 +2119,10 @@ fn try_subst_mvar_head<C: Core, const FROZEN: bool>(
     let Some(h) = head_mvar(rt, m)? else { return Ok(None) };
     let ExprView::Mvar(v) = h.view(rt)? else { unreachable!("head_mvar returns Mvar") };
     let name = v.mvar_id(rt)?;
-    if let Some(value) = super::phm::id_value(mctx.e_assignment(), name) {
+    let mctx_obj = super::info::resolve_mctx(rt, mctx)?;
+    let mctx = mctx_obj.borrow();
+    let e_assign = mctx.e_assignment(rt)?;
+    if let Some(value) = super::phm::id_value(e_assign, name) {
         let value = instantiate_assignments_in::<C, FROZEN>(rt, mctx, value, done)?;
         if h.same(m) {
             return Ok(Some(value));
@@ -2129,7 +2132,8 @@ fn try_subst_mvar_head<C: Core, const FROZEN: bool>(
         let args: smallvec::SmallVec<[E; 8]> = args.iter().map(Obj::borrow).collect();
         return beta(rt, value.borrow(), &args).map(Some);
     }
-    let Some(a) = super::phm::id_value(mctx.d_assignment(), name) else { return Ok(None) };
+    let d_assign = mctx.d_assignment(rt)?;
+    let Some(a) = super::phm::id_value(d_assign, name) else { return Ok(None) };
     let (fvars, pending) = (a.fvars(), a.mvar_id_pending());
     let n = fvars.len();
     let args = spine_args(rt, m)?;

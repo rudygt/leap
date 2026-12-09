@@ -7,11 +7,12 @@ use crate::env::{Env, Store};
 use crate::info::Info;
 
 /// The one declaration of context `m`.
-fn declaration(m: Ref<'_, lean::MetavarContext>) -> Ref<'_, lean::MetavarDecl> {
+fn declaration<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Ref<'_, lean::MetavarContext>) -> Obj<lean::MetavarDecl> {
     let mut entries = Vec::new();
-    super::super::phm::phm_all(m.decls(), &mut entries);
+    let decls = m.decls(rt).unwrap();
+    super::super::phm::phm_all(decls, &mut entries);
     assert_eq!(entries.len(), 1);
-    entries[0].1
+    entries[0].1.to_owned()
 }
 
 /// Synchronize the engine with context `m`.
@@ -24,6 +25,7 @@ fn with_decl<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Ref<'_, lean::MetavarContext>
     let f = rt.host.sync.f;
     let beq = rt.call_objs(f.beq_mvar, Vec::new()).unwrap();
     let hash = rt.call_objs(f.hash_mvar, Vec::new()).unwrap();
+    let decls = m.decls(rt).unwrap().to_owned().erase();
     let map = rt.call_objs(
         f.phm_insert,
         vec![
@@ -31,7 +33,7 @@ fn with_decl<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Ref<'_, lean::MetavarContext>
             Obj::scalar(0),
             beq,
             hash,
-            m.decls().to_owned().erase(),
+            decls,
             name.to_owned().erase(),
             decl.erase(),
         ],
@@ -118,7 +120,7 @@ fn check_goal_tags() {
         let local_name = rt.elab().n("p");
         let _local = rt.elab().m.push_local_raw(local_name, ty, None, crate::expr::BI::Default);
         let extended = rt.elab().m.lctx();
-        let mut decl = declaration(fresh.borrow()).to_owned().into_mut();
+        let mut decl = declaration(rt, fresh.borrow()).into_mut();
         decl.set_lctx(lean_lctx(rt, extended).unwrap());
         let context_only = add_decl_of(fresh.clone(), name, decl.into_obj());
         sync_to(rt, context_only.borrow()).unwrap();
@@ -129,7 +131,7 @@ fn check_goal_tags() {
 
         // Replace the type at the same Lean name and declaration index, as a restored context may do.
         let y = rt.elab().n("branch.y");
-        let mut decl = declaration(fresh.borrow()).to_owned().into_mut();
+        let mut decl = declaration(rt, fresh.borrow()).into_mut();
         decl.set_user_name(super::super::syntax::lean_name_owned(&mut rt.host, y));
         decl.set_type(super::super::handles::term(&mut rt.host, other_ty));
         let changed = with_decl(rt, fresh.borrow(), name, decl.into_obj());
@@ -143,15 +145,15 @@ fn check_goal_tags() {
         // Re-emit native declarations into a new Lean context, rather than reusing Lean's original records.
         let goal = rt.elab().m.st.mvar(second);
         let round_trip = initial(rt, &[goal]).unwrap();
-        assert_eq!(declaration(round_trip.borrow()).user_name().to_string(), "branch.y");
-        assert!(declaration(round_trip.borrow()).index_().same(declaration(fresh.borrow()).index_()));
+        assert_eq!(declaration(rt, round_trip.borrow()).borrow().user_name().to_string(), "branch.y");
+        assert!(declaration(rt, round_trip.borrow()).borrow().index_().same(declaration(rt, fresh.borrow()).borrow().index_()));
         restore_version(rt, first_version);
         assert_eq!(rt.host.hs.mvar_bindings()[&NameRef(name)], first);
         assert_eq!(rt.elab().m.mdecl(first).user_name, x);
         assert_eq!(rt.elab().m.mdecl(first).ty, ty);
 
         // Another index at the same name is another metavariable (a restarted name generator's): a new engine one.
-        let mut decl = declaration(changed.borrow()).to_owned().into_mut();
+        let mut decl = declaration(rt, changed.borrow()).into_mut();
         let index = decl.get().index_().small().expect("a small declaration index");
         decl.set_index(Obj::<Nat>::small(index + 1000));
         let other = with_decl(rt, changed.borrow(), name, decl.into_obj());
@@ -396,18 +398,20 @@ fn declaration_indices_survive_partial_and_nested_projections() {
                 let caller = rt.host.sync.suspend();
                 let ctx = initial(rt, &[holes[index]]).unwrap();
                 let c = ctx.borrow();
-                let expr_decl = declaration(c);
+                let expr_decl = declaration(rt, c);
+                let expr_decl = expr_decl.borrow();
+                let l_decls = c.l_decls(rt).unwrap();
                 let key = &rt.host.hs.lmvar_name[&native_id];
                 let id: Ref<'_, lean::Name> = key.name();
-                let level_decl = super::super::phm::id_value(c.l_decls(), id).unwrap();
+                let level_decl = super::super::phm::id_value(l_decls, id).unwrap();
                 let small = |n: Ref<'_, Nat>| n.small().unwrap();
-                assert_eq!(meta_depth(c.depth()).unwrap(), 1);
+                assert_eq!(meta_depth(c.depth(rt).unwrap()).unwrap(), 1);
                 assert_eq!(small(expr_decl.depth()), index);
                 assert_eq!(small(nat_field(level_decl, 0).unwrap()), index);
                 assert_eq!(small(expr_decl.index_()), index);
                 assert_eq!(small(nat_field(level_decl, 1).unwrap()), index);
-                assert_eq!(small(c.mvar_counter()), 2);
-                assert_eq!(small(c.lmvar_counter()), 2);
+                assert_eq!(small(c.mvar_counter(rt).unwrap()), 2);
+                assert_eq!(small(c.lmvar_counter(rt).unwrap()), 2);
                 drop(ctx);
                 rt.host.sync.resume(caller);
             }
@@ -674,7 +678,7 @@ fn check_native_updates() {
             let lid = Obj::<lean::Name>::of_str(&format!("native.lmvar{i}")).persist();
             lean = rt.call_objs(f.add_lmvar_decl, vec![lean, lid.to_owned().erase()]).unwrap();
             native = add_level_decl(native, lid, 0, i);
-            native = with_counters(native, i + 1, i + 1);
+            native = with_counters(rt, native, i + 1, i + 1).unwrap();
             if i % 2 == 0 {
                 lean = rt.call_objs(f.assign, vec![lean, id.to_owned().erase(), ty.clone().erase()]).unwrap();
                 native = assign_expr(native, id, ty.clone());

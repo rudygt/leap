@@ -2538,10 +2538,10 @@ impl Fun<'_> {
 /// index's `HashMap` (its `DHashMap.Raw` at run time) and `AsyncConsts`; and the impure phase's `obj` and `tobj` of a
 /// `case` with only a default, which stand for any type. A `case` on any other type reads its object's tag, and the
 /// projections of its alternatives read their fields.
-const HOST_CASED: [&str; 8] = ["Lean.Expr", "Lean.Level", "Lean.SMap", "Std.DHashMap.Raw", "Std.HashMap.Raw", "Lean.AsyncConsts", "obj", "tobj"];
+const HOST_CASED: [&str; 10] = ["Lean.Expr", "Lean.Level", "Lean.SMap", "Std.DHashMap.Raw", "Std.HashMap.Raw", "Lean.AsyncConsts", "Lean.PersistentHashMap.Node", "Lean.MetavarContext", "obj", "tobj"];
 
 /// Variables in `code` that can never hold a host external object: created by constructor/closure/box expressions,
-/// mutated in place as constructors, or projected beyond any host external layout (`ModuleData` has 5 object fields;
+/// mutated in place as constructors, or projected beyond any host external layout (`MetavarContext` has 11 object fields;
 /// `Expr` has scalar offsets 0 and 8; no host external has `USize` fields).
 fn collect_plain(code: &Code) -> FxHashSet<u32> {
     let mut jp_params = FxHashSet::default();
@@ -2560,13 +2560,13 @@ fn collect_plain(code: &Code) -> FxHashSet<u32> {
                             plain.insert(*x);
                         }
                     }
-                    Expr::Proj(i, y) if *i >= 5 => {
+                    Expr::Proj(i, y) if *i >= 11 => {
                         plain.insert(*y);
                     }
                     Expr::UProj(_, y) => {
                         plain.insert(*y);
                     }
-                    Expr::SProj(n, off, y) if *n > 5 || *off > 8 => {
+                    Expr::SProj(n, off, y) if *n > 11 || *off > 8 => {
                         plain.insert(*y);
                     }
                     _ => {}

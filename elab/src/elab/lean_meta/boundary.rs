@@ -1327,7 +1327,8 @@ pub(super) fn infer_type_of<C: Core>(rt: &mut Rt<H<C>>, e: Ref<'_, lean::Expr>, 
         ExprView::Mvar(v) => {
             let id = v.mvar_id(rt)?;
             let st = m.sref.get_owned();
-            super::phm::id_value(st.borrow().mctx().decls(), id).map(|d| d.type_().to_owned())
+            let decls = st.borrow().mctx().decls(rt)?;
+            super::phm::id_value(decls, id).map(|d| d.type_().to_owned())
         }
         ExprView::Sort(v) => {
             let u = v.u(rt)?.to_owned();
@@ -1765,7 +1766,9 @@ fn instantiate_mvars_of<C: Core>(rt: &mut Rt<H<C>>, mctx: Ref<'_, lean::MetavarC
     if (handles::expr_flags(rt, e.erase())? >> 41) & 3 == 0 {
         return Ok(Obj::pair(mctx.to_owned(), e.to_owned()));
     }
-    let h = if rt.host.frozen_mctxs.is_snapshot(mctx) {
+    let mctx_obj = super::info::resolve_mctx(rt, mctx)?;
+    let mctx = mctx_obj.borrow();
+    let h = if rt.host.frozen_mctxs.is_frozen_or_linter(mctx) {
         terms::instantiate_frozen_mvars(rt, mctx, e)?
     } else {
         state::sync(rt, mctx)?;
@@ -1796,7 +1799,7 @@ fn instantiate_mvars_of<C: Core>(rt: &mut Rt<H<C>>, mctx: Ref<'_, lean::MetavarC
             },
         }
     };
-    Ok(Obj::pair(mctx.to_owned(), h))
+    Ok(Obj::pair(mctx_obj, h))
 }
 
 /// `instantiateLevelMVarsImp mctx l`: `(mctx, l')`.
@@ -1807,7 +1810,9 @@ fn instantiate_lmvars_of<C: Core>(rt: &mut Rt<H<C>>, mctx: Ref<'_, lean::Metavar
     if data & (1 << 32) == 0 {
         return Ok(Obj::pair(mctx.to_owned(), l.to_owned()));
     }
-    let h = if rt.host.frozen_mctxs.is_snapshot(mctx) {
+    let mctx_obj = super::info::resolve_mctx(rt, mctx)?;
+    let mctx = mctx_obj.borrow();
+    let h = if rt.host.frozen_mctxs.is_frozen_or_linter(mctx) {
         terms::instantiate_frozen_level(rt, mctx, l)?
     } else {
         state::sync(rt, mctx)?;
@@ -1815,7 +1820,7 @@ fn instantiate_lmvars_of<C: Core>(rt: &mut Rt<H<C>>, mctx: Ref<'_, lean::Metavar
         let r = rt.elab().m.instantiate_level(x);
         level(&mut rt.host, r)
     };
-    Ok(Obj::pair(mctx.to_owned(), h))
+    Ok(Obj::pair(mctx_obj, h))
 }
 
 // Term primitives (all arguments borrowed).

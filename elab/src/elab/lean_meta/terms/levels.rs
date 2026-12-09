@@ -17,7 +17,8 @@ pub(in crate::elab::lean_meta) fn instantiate_frozen_level<C: Core>(
         let (imax, lhs, rhs) = match u.view(rt)? {
             LevelView::Mvar(v) => {
                 let id = v.field0(rt)?;
-                let value = match crate::elab::lean_meta::phm::id_value(mctx.l_assignment(), id) {
+                let l_assign = mctx.l_assignment(rt)?;
+                let value = match crate::elab::lean_meta::phm::id_value(l_assign, id) {
                     Some(level) => visit(rt, mctx, level, cache)?,
                     None => u.to_owned(),
                 };

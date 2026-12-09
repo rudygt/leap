@@ -493,14 +493,16 @@ mod hosted_sealed {
     impl Sealed for crate::views::Level {}
     impl Sealed for crate::views::Expr {}
     impl<T> Sealed for crate::views::DiscrTrie<T> {}
+    impl Sealed for crate::views::MetavarContext {}
 }
 
 /// A generated view type whose accessors check [`Ref::is_external`] and dispatch through `Host::ext_*` (and whose
-/// mutators check `is_ctor`), so a persistent external object may safely stand in for it.
+/// mutators check `is_ctor`), so an external object marked persistent or multi-threaded may safely stand in for it.
 pub trait Hosted: hosted_sealed::Sealed {}
 impl Hosted for crate::views::Level {}
 impl Hosted for crate::views::Expr {}
 impl<T> Hosted for crate::views::DiscrTrie<T> {}
+impl Hosted for crate::views::MetavarContext {}
 
 /// An external object that Lean code sees as a value of `For`: it reads its constructor and fields through the host's
 /// projection protocol (`Host::ext_tag`, `Host::ext_proj`).
@@ -508,11 +510,16 @@ pub trait StandIn: ExternalKind {
     type For: Hosted;
 }
 
-impl<T: StandIn> Ref<'static, External<T>> {
-    /// The object as the hosted `T::For` it stands in for.
-    pub fn stand_in(self) -> Ref<'static, T::For> {
+impl<'a, T: StandIn> Ref<'a, External<T>> {
+    /// The object as the hosted `T::For` it stands in for. Non-persistent externals are marked multi-threaded
+    /// (`rc < 0`) so Lean's `Reset` (`rc == 1`) never reuses them as an exclusive constructor.
+    pub fn stand_in(self) -> Ref<'a, T::For> {
+        if !self.is_persistent() {
+            self.mark_mt();
+        }
         // SAFETY: `T::For: Hosted` guarantees every view accessor checks `is_external()` and dispatches through
-        // `Host::ext_tag`/`ext_proj`/`ext_sproj`, and `into_mut` checks `is_ctor()`.
+        // `Host::ext_tag`/`ext_proj`/`ext_sproj`, `into_mut` checks `is_ctor()`, and persistent or multi-threaded
+        // refcounts ensure `rc != 1` so `Reset` never reuses this external object as a constructor.
         unsafe { self.cast() }
     }
 }

@@ -27,6 +27,414 @@ type H<C> = MetaHost<C>;
 /// A tactic's projected metavariable context, as Lean's.
 pub(super) type Projection = (Rc<Metavariables>, Obj<MetavarContext>);
 
+/// External object kinds for lazy tactic `MetavarContext` stand-ins (and their lazy `eAssignment` field)
+/// handed to file-build frontend linters. `UnusedVariables` collects every `ti.mctxAfter.eAssignment`
+/// (`proj[8]`) and inspects it only when a declaration has an unused binder; keeping both the context
+/// and its `eAssignment` lazy avoids building per-tactic metavariable projections unless a linter
+/// actually reads them.
+pub(super) const K_LAZY_MCTX: usize = 22;
+pub(super) const K_LAZY_EASSIGNMENT: usize = 23;
+
+enum LazyMctxSpec {
+    Tactic(TacticVersion, TacticRoots),
+    Command(Vec<u32>, Vec<u32>),
+}
+
+struct LazyTacticMctxInner {
+    epoch: usize,
+    spec: std::cell::RefCell<Option<LazyMctxSpec>>,
+    materialized: std::cell::OnceCell<Obj<MetavarContext>>,
+}
+
+struct LazyTacticMctx {
+    inner: Rc<LazyTacticMctxInner>,
+    /// Lazy wrapper for `mctx.eAssignment` (`state::mctx::EASSIGNMENT`), initialized on first `proj[8]`
+    /// so `ext_proj` returns a borrow without creating a reference cycle back to `LazyTacticMctx`.
+    lazy_e_assignment: std::cell::OnceCell<Obj>,
+}
+
+impl lean_rt::containers::ExternalKind for LazyTacticMctx {
+    const KIND: usize = K_LAZY_MCTX;
+}
+
+impl lean_rt::containers::StandIn for LazyTacticMctx {
+    type For = MetavarContext;
+}
+
+struct LazyEAssignment {
+    inner: Rc<LazyTacticMctxInner>,
+}
+
+impl lean_rt::containers::ExternalKind for LazyEAssignment {
+    const KIND: usize = K_LAZY_EASSIGNMENT;
+}
+
+fn fvar_only_prefix_obj() -> Obj<lean::Name> {
+    Obj::<lean::Name>::of_str("_leap_fvar")
+}
+
+fn insts_live<C: Core>(
+    rt: &mut Rt<H<C>>,
+    c: Ctx,
+    cache: &mut FxHashMap<u32, Obj<Array<lean::LocalInstance>>>,
+) -> Obj<Array<lean::LocalInstance>> {
+    if let Some(o) = cache.get(&c.0) {
+        return o.clone();
+    }
+    let mut v = Vec::new();
+    for x in rt.elab().m.ctx_insts(c) {
+        let d = rt.elab().m.fdecl(x).clone();
+        if !d.inst {
+            continue;
+        }
+        let saved = rt.elab().m.lctx();
+        rt.elab().m.set_lctx(c);
+        let cls = rt.elab().m.is_class(d.ty);
+        rt.elab().m.set_lctx(saved);
+        let Ok(Some(cls)) = cls else { continue };
+        let fv = rt.elab().m.st().fvar(x);
+        let fv = boundary::lean_expr(&mut rt.host, fv);
+        v.push(Obj::<lean::LocalInstance>::new(syntax::lean_name_owned(&mut rt.host, cls), fv));
+    }
+    let a = Obj::array_of(v.into_iter().rev());
+    cache.insert(c.0, a.clone());
+    a
+}
+
+fn projected_context_live<C: Core>(
+    rt: &mut Rt<H<C>>,
+    projection: Rc<Metavariables>,
+) -> R<Obj<MetavarContext>> {
+    let last = rt.host.info_projection.take();
+    let empty_fvars = im::OrdMap::new();
+    let (old_exprs, old_levels, old_fvars, mut m) = match &last {
+        Some((old, m)) => (old.exprs.as_slice(), old.levels.as_slice(), &old.fvar_assignments, m.clone()),
+        None => (&[][..], &[][..], &empty_fvars, empty_mctx_obj(rt)?),
+    };
+    let mut insts_cache: FxHashMap<u32, Obj<Array<lean::LocalInstance>>> = FxHashMap::default();
+    let fvar_only_prefix = fvar_only_prefix_obj();
+    m = state::with_depth(rt, m, projection.depth)?;
+    for (old, new) in projection_delta(old_exprs, &projection.exprs, |d| d.0) {
+        let i = new.or(old).expect("a declaration to update").0;
+        let id = handles::mvar_name(&mut rt.host, i);
+        let name = id.borrow();
+        let old_decl = old.map(|(_, d, _, _)| d);
+        let decl = new.map(|(_, d, _, _)| d);
+        if decl != old_decl {
+            m = if let Some(d) = decl {
+                let user = syntax::lean_name_owned(&mut rt.host, d.user_name);
+                let lctx = state::lean_lctx(rt, d.lctx)?;
+                let insts = insts_live(rt, d.lctx, &mut insts_cache);
+                let ty = boundary::lean_expr(&mut rt.host, d.ty);
+                let kind = match d.kind {
+                    crate::meta::MKind::Natural => 0,
+                    crate::meta::MKind::Synthetic => 1,
+                    crate::meta::MKind::SyntheticOpaque => 2,
+                };
+                let d = state::expr_decl(user, lctx, insts, ty, kind, d.num_scope_args as usize, d.depth, i as usize);
+                state::add_decl_of(m, name, d)
+            } else {
+                state::erase_field(m, state::mctx::DECLS, name)
+            };
+        }
+        let value = new.and_then(|d| d.2);
+        if value != old.and_then(|d| d.2) {
+            let value = value.map(|e| boundary::lean_expr(&mut rt.host, e));
+            m = match value {
+                Some(v) => state::assign_expr(m, name, v),
+                None => state::erase_field(m, state::mctx::EASSIGNMENT, name),
+            };
+        }
+        let delayed = new.and_then(|d| d.3.as_ref());
+        if delayed != old.and_then(|d| d.3.as_ref()) {
+            let value = if let Some(delayed) = delayed {
+                let fvars = delayed.fvars.iter().map(|&i| {
+                    let e = rt.elab().m.st().fvar(i);
+                    boundary::lean_expr(&mut rt.host, e)
+                }).collect::<Vec<_>>();
+                let pending = handles::mvar_name(&mut rt.host, delayed.pending);
+                Some(Obj::<lean::DelayedMetavarAssignment>::new(Obj::array_of(fvars.into_iter()), pending))
+            } else {
+                None
+            };
+            m = match value {
+                Some(v) => state::assign_delayed(m, name, v),
+                None => state::erase_field(m, state::mctx::DASSIGNMENT, name),
+            };
+        }
+    }
+    if !(old_fvars.ptr_eq(&projection.fvar_assignments)
+        || (old_fvars.is_empty() && projection.fvar_assignments.is_empty()))
+    {
+        for diff in old_fvars.diff(&projection.fvar_assignments) {
+            let (i, value) = match diff {
+                im::ordmap::DiffItem::Add(i, e) | im::ordmap::DiffItem::Update { new: (i, e), .. } => (*i, Some(*e)),
+                im::ordmap::DiffItem::Remove(i, _) => (*i, None),
+            };
+            let id = Conv::var(&fvar_only_prefix, 0, i);
+            let value = value.map(|e| boundary::lean_expr(&mut rt.host, e));
+            m = match value {
+                Some(v) => state::assign_expr(m, id.borrow(), v),
+                None => state::erase_field(m, state::mctx::EASSIGNMENT, id.borrow()),
+            };
+        }
+    }
+    for (old, new) in projection_delta(old_levels, &projection.levels, |d| d.0) {
+        let i = new.or(old).expect("a universe declaration to update").0;
+        let id = handles::lmvar_name(&mut rt.host, i);
+        let name = id.borrow();
+        if new.map(|d| d.1) != old.map(|d| d.1) {
+            m = if let Some(&(_, depth, _)) = new {
+                state::add_level_decl(m, name, depth, i as usize)
+            } else {
+                state::erase_field(m, state::mctx::LDECLS, name)
+            };
+        }
+        let value = new.and_then(|d| d.2);
+        if value != old.and_then(|d| d.2) {
+            let value = value.map(|l| handles::level(&mut rt.host, l));
+            m = match value {
+                Some(v) => state::assign_level(m, name, v),
+                None => state::erase_field(m, state::mctx::LASSIGNMENT, name),
+            };
+        }
+    }
+    let old_names = old_exprs.iter().filter(|d| !d.1.user_name.is_anon()).map(|d| (d.0, d.1.user_name));
+    let new_names = projection.exprs.iter().filter(|d| !d.1.user_name.is_anon()).map(|d| (d.0, d.1.user_name));
+    if !old_names.eq(new_names.clone()) {
+        let empty = empty_mctx_obj(rt)?;
+        m = state::with_user_names(rt, m, empty.borrow())?;
+        for (i, name) in new_names {
+            let id = handles::mvar_name(&mut rt.host, i);
+            let name = syntax::lean_name_owned(&mut rt.host, name);
+            m = state::add_user_name(m, name, id.borrow());
+        }
+    }
+    let next_expr = projection.exprs.last().map_or(0, |d| d.0 as usize + 1);
+    let next_level = projection.levels.last().map_or(0, |d| d.0 as usize + 1);
+    m = state::with_counters(rt, m, next_expr, next_level)?;
+    rt.host.info_projection = Some((projection, m.clone()));
+    Ok(m)
+}
+
+fn declare_live<C: Core>(
+    rt: &mut Rt<H<C>>,
+    mut mvars: Vec<u32>,
+    lmvars: Vec<u32>,
+) -> R<Obj<MetavarContext>> {
+    if mvars.is_empty() && lmvars.is_empty() {
+        return empty_mctx_obj(rt);
+    }
+    struct DeclParts {
+        un: Obj<lean::Name>,
+        lctx: Obj<lean::LocalContext>,
+        insts: Obj<Array<lean::LocalInstance>>,
+        ty: Obj<lean::Expr>,
+        kind: u8,
+        num_scope_args: usize,
+    }
+    let mut mvars_seen: rustc_hash::FxHashSet<u32> = mvars.iter().copied().collect();
+    let mut insts_cache: FxHashMap<u32, Obj<Array<lean::LocalInstance>>> = FxHashMap::default();
+    let mut decls = Vec::new();
+    let mut assigns = Vec::new();
+    let mut delays = Vec::new();
+    let mut i = 0;
+    while i < mvars.len() {
+        let x = mvars[i];
+        i += 1;
+        let d = rt.elab().m.mdecl(x).clone();
+        if !d.declared() {
+            continue;
+        }
+        let un = syntax::lean_name_owned(&mut rt.host, d.user_name);
+        let lctx = state::lean_lctx(rt, d.lctx)?;
+        let insts = insts_live(rt, d.lctx, &mut insts_cache);
+        let ty = boundary::lean_expr(&mut rt.host, d.ty);
+        let kind = match d.kind {
+            crate::meta::MKind::Natural => 0,
+            crate::meta::MKind::Synthetic => 1,
+            crate::meta::MKind::SyntheticOpaque => 2,
+        };
+        decls.push((x, DeclParts { un, lctx, insts, ty, kind, num_scope_args: d.num_scope_args as usize }));
+        if let Some(v) = rt.elab().m.assignment(x) {
+            let v = rt.elab().m.instantiate_mvars(v);
+            let v = boundary::lean_expr(&mut rt.host, v);
+            assigns.push((x, v));
+        }
+        if let Some(d) = rt.elab().m.delayed(x).cloned() {
+            let mut fvars = Vec::with_capacity(d.fvars.len());
+            for &fi in &d.fvars {
+                let e = rt.elab().m.st().fvar(fi);
+                fvars.push(boundary::lean_expr(&mut rt.host, e));
+            }
+            if mvars_seen.insert(d.pending) {
+                mvars.push(d.pending);
+            }
+            delays.push((x, fvars, d.pending));
+        }
+    }
+    let declared: rustc_hash::FxHashSet<u32> = decls.iter().map(|(x, _)| *x).collect();
+    let mut deps: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+    for &(x, _) in &decls {
+        let d = rt.elab().m.mdecl(x).clone();
+        let mut terms = vec![d.ty];
+        for y in rt.elab().m.ctx_fvars(d.lctx) {
+            let fd = rt.elab().m.fdecl(y).clone();
+            terms.push(fd.ty);
+            terms.extend(fd.val);
+        }
+        let mut ds = Vec::new();
+        for t in terms {
+            let t = rt.elab().m.instantiate_mvars(t);
+            ds.extend(rt.elab().m.collect_mvars(t).into_iter().filter(|y| *y != x && declared.contains(y)));
+        }
+        deps.insert(x, ds);
+    }
+    let mut order = Vec::with_capacity(decls.len());
+    let mut done = rustc_hash::FxHashSet::default();
+    let mut open = rustc_hash::FxHashSet::default();
+    let mut ids: Vec<u32> = decls.iter().map(|(x, _)| *x).collect();
+    ids.sort();
+    for x in ids {
+        let mut stack = vec![(x, false)];
+        while let Some((y, ready)) = stack.pop() {
+            if done.contains(&y) { continue; }
+            if ready { done.insert(y); order.push(y); continue; }
+            if !open.insert(y) { continue; }
+            stack.push((y, true));
+            stack.extend(deps[&y].iter().filter(|z| !done.contains(z)).map(|&z| (z, false)));
+        }
+    }
+    let mut by_id: FxHashMap<u32, DeclParts> = decls.into_iter().collect();
+    let mut m = empty_mctx_obj(rt)?;
+    let num_exprs = order.len();
+    for (idx, x) in order.into_iter().enumerate() {
+        let parts = by_id.remove(&x).expect("a collected metavariable declaration");
+        let name = handles::mvar_name(&mut rt.host, x);
+        let d = state::expr_decl(parts.un.clone(), parts.lctx, parts.insts, parts.ty, parts.kind, parts.num_scope_args, 0, idx);
+        m = state::add_decl_of(m, name.borrow(), d);
+        if !parts.un.borrow().is_scalar() {
+            m = state::add_user_name(m, parts.un, name.borrow());
+        }
+    }
+    let mut lmvars_sorted = lmvars;
+    lmvars_sorted.sort_unstable();
+    lmvars_sorted.dedup();
+    let num_levels = lmvars_sorted.len();
+    for (idx, l) in lmvars_sorted.into_iter().enumerate() {
+        let name = handles::lmvar_name(&mut rt.host, l);
+        m = state::add_level_decl(m, name.borrow(), 0, idx);
+    }
+    m = state::with_counters(rt, m, num_exprs, num_levels)?;
+    for (x, v) in assigns {
+        let name = handles::mvar_name(&mut rt.host, x);
+        m = state::assign_expr(m, name.borrow(), v);
+    }
+    for (x, fvars, pending) in delays {
+        let name = handles::mvar_name(&mut rt.host, x);
+        let pending = handles::mvar_name(&mut rt.host, pending);
+        m = state::assign_delayed(m, name.borrow(), Obj::<lean::DelayedMetavarAssignment>::new(Obj::array_of(fvars.into_iter()), pending));
+    }
+    Ok(m)
+}
+
+fn materialize_lazy_inner<'a, C: Core>(
+    rt: &mut Rt<H<C>>,
+    inner: &'a LazyTacticMctxInner,
+) -> R<Ref<'a, MetavarContext>> {
+    if let Some(m) = inner.materialized.get() {
+        return Ok(m.borrow());
+    }
+    if inner.epoch != rt.host.info_epoch {
+        return Err(Trap("stale lazy tactic context materialized after its declaration ended".into()));
+    }
+    let spec = inner
+        .spec
+        .borrow_mut()
+        .take()
+        .ok_or_else(|| Trap("lazy tactic context materialized before finish or re-entrantly".into()))?;
+    let built = match spec {
+        LazyMctxSpec::Tactic(version, mut roots) => {
+            roots.terms.sort_unstable();
+            roots.terms.dedup();
+            roots.locals.sort_unstable_by_key(|c| c.0);
+            roots.locals.dedup();
+            let mut history = std::mem::take(&mut rt.host.info_history);
+            let projection = Rc::new(rt.elab().m.project_tactic_version(&version, &mut history, roots.terms, &roots.locals));
+            rt.host.info_history = history;
+            projected_context_live(rt, projection)?
+        }
+        LazyMctxSpec::Command(mvars, lmvars) => declare_live(rt, mvars, lmvars)?,
+    };
+    rt.host.frozen_mctxs.insert(built.borrow(), ContextStorage::Linter);
+    Ok(inner.materialized.get_or_init(|| built).borrow())
+}
+
+/// Concrete `MetavarContext` for `m`: itself when already a Lean constructor, or materialized when it is
+/// a lazy tactic stand-in (`K_LAZY_MCTX`).
+pub(super) fn resolve_mctx<C: Core>(
+    rt: &mut Rt<H<C>>,
+    m: Ref<'_, MetavarContext>,
+) -> R<Obj<MetavarContext>> {
+    if let Some(ext) = m.external::<LazyTacticMctx>() {
+        return Ok(materialize_lazy_inner(rt, &ext.get().inner)?.to_owned());
+    }
+    Ok(m.to_owned())
+}
+
+/// `proj[i]` on a `K_LAZY_MCTX` stand-in. Field `state::mctx::EASSIGNMENT` returns a `K_LAZY_EASSIGNMENT`
+/// wrapper without materializing the context until its entries are actually inspected.
+pub(super) fn lazy_mctx_field<'a, C: Core>(
+    rt: &mut Rt<H<C>>,
+    o: Ref<'a>,
+    i: usize,
+) -> R<Ref<'a>> {
+    let ext = o
+        .external::<LazyTacticMctx>()
+        .ok_or_else(|| Trap("lazy_mctx_field on non-LazyTacticMctx".into()))?;
+    let data = ext.get();
+    if i == state::mctx::EASSIGNMENT {
+        if let Some(m) = data.inner.materialized.get() {
+            return Ok(m.borrow().erase().field(state::mctx::EASSIGNMENT));
+        }
+        let wrapped = data.lazy_e_assignment.get_or_init(|| {
+            let e = Obj::<lean_rt::containers::External<LazyEAssignment>>::new(LazyEAssignment {
+                inner: Rc::clone(&data.inner),
+            });
+            e.mark_mt();
+            e.erase()
+        });
+        return Ok(wrapped.borrow());
+    }
+    let m = materialize_lazy_inner(rt, &data.inner)?;
+    Ok(m.erase().field(i))
+}
+
+/// `case` tag on a `K_LAZY_EASSIGNMENT` stand-in: materializes its `MetavarContext` and returns the
+/// `PhmNode` constructor tag (`Entries` / `Collision`).
+pub(super) fn lazy_eassignment_tag<C: Core>(rt: &mut Rt<H<C>>, o: Ref<'_>) -> R<usize> {
+    let ext = o
+        .external::<LazyEAssignment>()
+        .ok_or_else(|| Trap("lazy_eassignment_tag on non-LazyEAssignment".into()))?;
+    let m = materialize_lazy_inner(rt, &ext.get().inner)?;
+    Ok(m.erase().field(state::mctx::EASSIGNMENT).obj_tag() as usize)
+}
+
+/// `proj[i]` on a `K_LAZY_EASSIGNMENT` stand-in: materializes its `MetavarContext` and returns field `i`
+/// of its `eAssignment` `PhmNode`.
+pub(super) fn lazy_eassignment_field<'a, C: Core>(
+    rt: &mut Rt<H<C>>,
+    o: Ref<'a>,
+    i: usize,
+) -> R<Ref<'a>> {
+    let ext = o
+        .external::<LazyEAssignment>()
+        .ok_or_else(|| Trap("lazy_eassignment_field on non-LazyEAssignment".into()))?;
+    let m = materialize_lazy_inner(rt, &ext.get().inner)?;
+    Ok(m.erase().field(state::mctx::EASSIGNMENT).field(i))
+}
+
+
 /// One conversion: its materialized objects, each map holding one reference.
 pub struct Conv {
     /// `_uniq`, the prefix of the names the conversion gives the engine's free variables, metavariables and
@@ -50,7 +458,9 @@ pub struct Conv {
     raw_lctxs: FxHashMap<u32, Obj<lean::LocalContext>>,
     tactic_history: History,
     tactic_contexts: FxHashMap<TacticVersion, usize>,
+    epoch: usize,
     pending_contexts: Vec<(TacticVersion, TacticRoots, Shell, Obj<MetavarContext>)>,
+    pending_lazy: Vec<(TacticVersion, TacticRoots, Rc<LazyTacticMctxInner>, Obj<MetavarContext>)>,
     last_projection: Option<Projection>,
     /// Children of a tactic use its after context, up to another tactic or command context.
     tactic_roots: Option<TacticRoots>,
@@ -77,6 +487,7 @@ pub struct Conv {
     /// live conversion, the Lean caller's.
     mctx: Option<Obj<MetavarContext>>,
     mctx_shell: Option<Shell>,
+    mctx_lazy: Option<Rc<LazyTacticMctxInner>>,
     /// A conversion for Lean code running in the declaration: the engine's terms, local contexts and variables as
     /// the meta layer gives them to Lean code, which the trees are frozen with when the declaration ends.
     live: bool,
@@ -117,18 +528,18 @@ impl FrozenContexts {
         matches!(self.owned.get(&m.addr()), Some((_, ContextStorage::Frozen)))
     }
 
-    /// Whether `m` is a recorded snapshot context (frozen, tactic, or linter) whose own assignment
-    /// maps are authoritative instead of the engine's live assignment table.
-    pub(super) fn is_snapshot(&self, m: Ref<'_, MetavarContext>) -> bool {
-        self.owned.contains_key(&m.addr())
+    /// Whether `m` is a frozen or linter snapshot context whose own assignment maps are authoritative
+    /// instead of the engine's live assignment table (excludes live `Tactic` contexts during tactic elaboration).
+    pub(super) fn is_frozen_or_linter(&self, m: Ref<'_, MetavarContext>) -> bool {
+        matches!(self.owned.get(&m.addr()), Some((_, ContextStorage::Frozen | ContextStorage::Linter)))
     }
 
-    /// Take the instantiation memo cached for frozen context `m`, if `m` is frozen.
+    /// Take the instantiation memo cached for frozen/linter context `m`, if so.
     pub(super) fn take_inst_cache(&mut self, m: Ref<'_, MetavarContext>) -> Option<super::terms::Instantiated> {
-        let addr = m.addr();
-        if !self.owned.contains_key(&addr) {
+        if !self.is_frozen_or_linter(m) {
             return None;
         }
+        let addr = m.addr();
         if let Some(cache) = self.inst_caches.remove(&addr) {
             self.inst_entries = self.inst_entries.saturating_sub(cache.len());
             Some(cache)
@@ -140,10 +551,10 @@ impl FrozenContexts {
     /// Return the instantiation memo for frozen context `m`, enforcing a deterministic entry cap.
     pub(super) fn put_inst_cache(&mut self, m: Ref<'_, MetavarContext>, cache: super::terms::Instantiated) {
         const MAX_FROZEN_INST_ENTRIES: usize = 8_192;
-        let addr = m.addr();
-        if !self.owned.contains_key(&addr) {
+        if !self.is_frozen_or_linter(m) {
             return;
         }
+        let addr = m.addr();
         let n = cache.len();
         if n == 0 || n > MAX_FROZEN_INST_ENTRIES {
             return;
@@ -261,13 +672,13 @@ fn is_name_path(mut cur: Ref<'_, lean::Name>, parts: &[&[u8]]) -> bool {
 }
 
 impl Conv {
-    fn new([fvar_prefix, mvar_prefix, lmvar_prefix, ngen_prefix]: [Obj<lean::Name>; 4], var_bases: [u64; 3], env: Obj, mctx: Option<Obj<MetavarContext>>, mctx_shell: Option<Shell>, live: bool, declare_mctx: bool, keep_var_names: bool) -> Self {
+    fn new([fvar_prefix, mvar_prefix, lmvar_prefix, ngen_prefix]: [Obj<lean::Name>; 4], var_bases: [u64; 3], env: Obj, mctx: Option<Obj<MetavarContext>>, mctx_shell: Option<Shell>, live: bool, declare_mctx: bool, keep_var_names: bool, epoch: usize) -> Self {
         let fvar_only_prefix = Obj::<lean::Name>::of_str("_leap_fvar");
         Self {
-            fvar_prefix, mvar_prefix, lmvar_prefix, fvar_only_prefix, var_bases, ngen_prefix, env, mctx, mctx_shell, live, declare_mctx, keep_var_names, fvar_spines: Default::default(),
+            fvar_prefix, mvar_prefix, lmvar_prefix, fvar_only_prefix, var_bases, ngen_prefix, env, mctx, mctx_shell, mctx_lazy: None, live, declare_mctx, keep_var_names, fvar_spines: Default::default(),
             exprs: Default::default(), levels: Default::default(), lctxs: Default::default(),
             raw_lctxs: Default::default(), tactic_history: History::default(),
-            tactic_contexts: Default::default(), pending_contexts: Vec::new(), last_projection: None,
+            tactic_contexts: Default::default(), epoch, pending_contexts: Vec::new(), pending_lazy: Vec::new(), last_projection: None,
             tactic_roots: None,
             stxs: Default::default(), elaborators: Default::default(), lean_levels: Default::default(), lean_exprs: Default::default(), lean_mctxs: Default::default(), lean_lctxs: Default::default(),
             mvars: Vec::new(), mvars_seen: Default::default(), lmvars: Vec::new(), lmvars_seen: Default::default(),
@@ -535,11 +946,13 @@ impl Conv {
     }
 
     fn recorded_term<C: Core>(&mut self, rt: &mut Rt<H<C>>, e: Expr) -> R<Obj<lean::Expr>> {
-        for &reference in self.tactic_history.term_references(&rt.elab().m, e) {
-            match reference {
-                Reference::Expr(i) if self.mvars_seen.insert(i) => self.mvars.push(i),
-                Reference::Level(i) if self.lmvars_seen.insert(i) => self.lmvars.push(i),
-                _ => {}
+        if rt.elab().m.st_ref().ex.has_any_mvar(e) {
+            for &reference in self.tactic_history.term_references(&rt.elab().m, e) {
+                match reference {
+                    Reference::Expr(i) if self.mvars_seen.insert(i) => self.mvars.push(i),
+                    Reference::Level(i) if self.lmvars_seen.insert(i) => self.lmvars.push(i),
+                    _ => {}
+                }
             }
         }
         self.expr(rt, e)
@@ -892,6 +1305,32 @@ impl Conv {
     }
 
     fn tactic_context<C: Core>(&mut self, rt: &mut Rt<H<C>>, point: &TacticState, extra_goals: &[u32], roots: TacticRoots) -> R<Obj<MetavarContext>> {
+        if self.live && self.declare_mctx {
+            let i = match self.tactic_contexts.get(&point.version) {
+                Some(&i) => i,
+                None => {
+                    let inner = Rc::new(LazyTacticMctxInner {
+                        epoch: self.epoch,
+                        spec: std::cell::RefCell::new(None),
+                        materialized: std::cell::OnceCell::new(),
+                    });
+                    let ext = Obj::<lean_rt::containers::External<LazyTacticMctx>>::new(LazyTacticMctx {
+                        inner: Rc::clone(&inner),
+                        lazy_e_assignment: std::cell::OnceCell::new(),
+                    });
+                    let target = ext.borrow().stand_in().to_owned();
+                    let i = self.pending_lazy.len();
+                    self.pending_lazy.push((point.version.clone(), TacticRoots::default(), inner, target));
+                    self.tactic_contexts.insert(point.version.clone(), i);
+                    i
+                }
+            };
+            let (_, pending, _, target) = &mut self.pending_lazy[i];
+            pending.terms.extend(point.goals.iter().chain(extra_goals).map(|&g| rt.elab().m.st().mvar(g)));
+            pending.terms.extend(roots.terms);
+            pending.locals.extend(roots.locals);
+            return Ok(target.clone());
+        }
         let i = match self.tactic_contexts.get(&point.version) {
             Some(&i) => i,
             None => {
@@ -913,8 +1352,11 @@ impl Conv {
     }
 
     /// Each recorded state shares one projection of everything the converted trees read in
-    /// that state. Fill its context before handing the trees to Lean.
+    /// that state. Fill its context before handing the trees to Lean (or commit lazy specs for linters).
     fn finish_tactics<C: Core>(&mut self, rt: &mut Rt<H<C>>) -> R<()> {
+        for (version, roots, inner, _) in std::mem::take(&mut self.pending_lazy) {
+            *inner.spec.borrow_mut() = Some(LazyMctxSpec::Tactic(version, roots));
+        }
         let mut pending = std::mem::take(&mut self.pending_contexts);
         pending.sort_by_key(|(version, _, _, _)| version.order());
         for (version, mut roots, shell, target) in pending {
@@ -941,7 +1383,7 @@ impl Conv {
                 (&[][..], &[][..], &empty_fvars, empty_mctx_obj(rt)?)
             }
         };
-        m = state::with_depth(m, projection.depth);
+        m = state::with_depth(rt, m, projection.depth)?;
         for (old, new) in projection_delta(old_exprs, &projection.exprs, |d| d.0) {
             let i = new.or(old).expect("a declaration to update").0;
             let id = self.mvar(rt, i);
@@ -1028,7 +1470,7 @@ impl Conv {
         let new_names = projection.exprs.iter().filter(|d| !d.1.user_name.is_anon()).map(|d| (d.0, d.1.user_name));
         if !old_names.eq(new_names.clone()) {
             let empty = empty_mctx_obj(rt)?;
-            m = state::with_user_names(m, empty.borrow());
+            m = state::with_user_names(rt, m, empty.borrow())?;
             for (i, name) in new_names {
                 let id = self.mvar(rt, i);
                 let name = syntax::lean_name_owned(&mut rt.host, name);
@@ -1037,7 +1479,7 @@ impl Conv {
         }
         let next_expr = projection.exprs.last().map_or(0, |d| d.0 as usize + 1);
         let next_level = projection.levels.last().map_or(0, |d| d.0 as usize + 1);
-        m = state::with_counters(m, next_expr, next_level);
+        m = state::with_counters(rt, m, next_expr, next_level)?;
         self.last_projection = Some((projection, m.clone()));
         Ok(m)
     }
@@ -1045,6 +1487,13 @@ impl Conv {
     /// The conversion's metavariable context given the declarations of the metavariables its objects mention,
     /// and of those their declarations mention in turn.
     fn declare<C: Core>(&mut self, rt: &mut Rt<H<C>>) -> R<()> {
+        if let Some(lazy) = self.mctx_lazy.take() {
+            *lazy.spec.borrow_mut() = Some(LazyMctxSpec::Command(
+                std::mem::take(&mut self.mvars),
+                std::mem::take(&mut self.lmvars),
+            ));
+            return Ok(());
+        }
         struct DeclParts {
             un: Obj<lean::Name>,
             lctx: Obj<lean::LocalContext>,
@@ -1163,7 +1612,7 @@ impl Conv {
             };
             m = state::add_level_decl(m, name.borrow(), 0, idx);
         }
-        m = state::with_counters(m, num_exprs, num_levels);
+        m = state::with_counters(rt, m, num_exprs, num_levels)?;
         for (x, v) in assigns {
             let name = self.mvar(rt, x);
             m = state::assign_expr(m, name.borrow(), v);
@@ -1345,7 +1794,7 @@ impl Conv {
 
 /// Represent a rejected declaration's preliminary terms as Lean objects that outlive their metavariable context.
 pub(super) fn preliminary_terms<C: Core>(rt: &mut Rt<H<C>>, ty: Expr, value: Option<Expr>) -> R<(env::State, Option<env::State>)> {
-    let mut conv = Conv::new(std::array::from_fn(|_| Obj::<lean::Name>::anonymous_impl()), [0; 3], Obj::scalar(0), None, None, false, false, true);
+    let mut conv = Conv::new(std::array::from_fn(|_| Obj::<lean::Name>::anonymous_impl()), [0; 3], Obj::scalar(0), None, None, false, false, true, 0);
     let ty = env::State::from(conv.expr(rt, ty)?.erase());
     let value = value.map(|e| conv.expr(rt, e).map(|e| env::State::from(e.erase()))).transpose()?;
     Ok((ty, value))
@@ -1354,7 +1803,7 @@ pub(super) fn preliminary_terms<C: Core>(rt: &mut Rt<H<C>>, ty: Expr, value: Opt
 /// Lean code's term `o` as a frozen info tree holds it, through a conversion that is not live ([`Conv::lean_expr`]).
 #[cfg(test)]
 pub(super) fn frozen_term<C: Core>(rt: &mut Rt<H<C>>, o: Obj<lean::Expr>) -> R<Obj<lean::Expr>> {
-    let mut conv = Conv::new(std::array::from_fn(|_| Obj::<lean::Name>::anonymous_impl()), [0; 3], Obj::scalar(0), None, None, false, true);
+    let mut conv = Conv::new(std::array::from_fn(|_| Obj::<lean::Name>::anonymous_impl()), [0; 3], Obj::scalar(0), None, None, false, false, true, 0);
     conv.lean_expr(rt, o.borrow())
 }
 
@@ -1505,16 +1954,27 @@ pub(super) fn convert<C: Core>(rt: &mut Rt<H<C>>, ts: &[Tree], holes: &InfoAssig
 /// handles materialized on demand when a linter inspects them.
 pub(super) fn convert_for_linters<C: Core>(rt: &mut Rt<H<C>>, ts: &[Tree], holes: &InfoAssignment) -> R<Vec<LeanTree>> {
     let mark = rt.elab().m.import_work_begin();
-    let empty = empty_mctx_obj(rt)?;
-    let shell = Shell::of(empty.borrow().erase());
-    let mctx = shell.object().downcast::<MetavarContext>().expect("MetavarContext shell");
-    drop(empty);
-    let r = convert_with(rt, ts, holes, mctx, Some(shell), true, true);
+    let epoch = rt.host.info_epoch + 1;
+    let inner = Rc::new(LazyTacticMctxInner {
+        epoch,
+        spec: std::cell::RefCell::new(None),
+        materialized: std::cell::OnceCell::new(),
+    });
+    let ext = Obj::<lean_rt::containers::External<LazyTacticMctx>>::new(LazyTacticMctx {
+        inner: Rc::clone(&inner),
+        lazy_e_assignment: std::cell::OnceCell::new(),
+    });
+    let mctx = ext.borrow().stand_in().to_owned();
+    let r = convert_with_lazy(rt, ts, holes, mctx, None, Some(inner), true, true);
     rt.elab().m.import_work_end(mark);
     r
 }
 
 fn convert_with<C: Core>(rt: &mut Rt<H<C>>, ts: &[Tree], holes: &InfoAssignment, mctx: Obj<MetavarContext>, mctx_shell: Option<Shell>, live: bool, declare_mctx: bool) -> R<Vec<LeanTree>> {
+    convert_with_lazy(rt, ts, holes, mctx, mctx_shell, None, live, declare_mctx)
+}
+
+fn convert_with_lazy<C: Core>(rt: &mut Rt<H<C>>, ts: &[Tree], holes: &InfoAssignment, mctx: Obj<MetavarContext>, mctx_shell: Option<Shell>, mctx_lazy: Option<Rc<LazyTacticMctxInner>>, live: bool, declare_mctx: bool) -> R<Vec<LeanTree>> {
     rt.host.info_epoch += 1;
     let epoch = rt.host.info_epoch;
     let module = rt.elab().module;
@@ -1525,7 +1985,8 @@ fn convert_with<C: Core>(rt: &mut Rt<H<C>>, ts: &[Tree], holes: &InfoAssignment,
     let uniq = Obj::<lean::Name>::of_str("_uniq");
     let base = |kind: u64| (1u64 << 62) | (kind << 60) | ((epoch as u64 & ((1 << 28) - 1)) << 32);
     let ngen = lean_rt::name::mk_num(Obj::<lean::Name>::of_str("_leap_info_uniq"), epoch as u64);
-    let mut conv = Box::new(Conv::new([uniq.clone(), uniq.clone(), uniq, ngen], [base(0), base(1), base(2)], env, Some(mctx), mctx_shell, live, declare_mctx, false));
+    let mut conv = Box::new(Conv::new([uniq.clone(), uniq.clone(), uniq, ngen], [base(0), base(1), base(2)], env, Some(mctx), mctx_shell, live, declare_mctx, false, epoch));
+    conv.mctx_lazy = mctx_lazy;
     // A live conversion continues the declaration's last tactic context and projection history: it names the
     // variables by their handles, so each context shares the unchanged entries of the one before, as Lean's tactic
     // infos share its one context, and the terms' and local contexts' references stay those of the declaration's
@@ -1668,6 +2129,8 @@ fn freeze_var_in<const MVAR: bool, C: Core>(rt: &mut Rt<H<C>>, x: Ref<'_, lean::
 /// The context a frozen tree's `m` stands for: a context a conversion made, itself; any other (Lean code's own, or one
 /// Lean code made from a frozen context, which can declare and assign more since), the conversion's.
 fn frozen_mctx_in<C: Core>(rt: &mut Rt<H<C>>, m: Ref<'_, MetavarContext>) -> R<Obj<MetavarContext>> {
+    let m_obj = resolve_mctx(rt, m)?;
+    let m = m_obj.borrow();
     let Some(c) = rt.host.info_conv.as_ref() else {
         return Ok(m.to_owned());
     };
@@ -2046,7 +2509,9 @@ lean_rt::prim! {
     /// `Leap.instantiateInContext (mctx : @&) (e : @&)`: `e` read in Lean's metavariable context `mctx`, which need
     /// not be a context the engine synchronized (a tree's context, once its declaration's frames ended).
     fn instantiate_in_context[C: Core](rt: H<C>) for lean_rt::overrides::LeapInstantiateInContext => (mctx, e) -> Obj<lean::Expr> {
-        if rt.host.frozen_mctxs.is_snapshot(mctx) { super::terms::instantiate_frozen_mvars(rt, mctx, e) }
+        let mctx_obj = resolve_mctx(rt, mctx)?;
+        let mctx = mctx_obj.borrow();
+        if rt.host.frozen_mctxs.is_frozen_or_linter(mctx) { super::terms::instantiate_frozen_mvars(rt, mctx, e) }
         else { super::terms::instantiate_mvars_in(rt, mctx, e) }
     }
 }
@@ -2304,7 +2769,7 @@ mod tests {
                 let uniq = Obj::<lean::Name>::of_str("_uniq");
                 let ngen = Obj::<lean::Name>::of_str("_leap_test_ngen");
                 let mctx_for_conv = empty_m.clone();
-                let conv = Box::new(Conv::new([uniq.clone(), uniq.clone(), uniq, ngen], [1000, 2000, 3000], Obj::scalar(0), Some(mctx_for_conv), None, false, false));
+                let conv = Box::new(Conv::new([uniq.clone(), uniq.clone(), uniq, ngen], [1000, 2000, 3000], Obj::scalar(0), Some(mctx_for_conv), None, false, false, false, 0));
                 rt.host.info_conv = Some(conv);
                 let rust_frozen = freeze_info_tree_in(rt, None, tree_orig.borrow()).unwrap();
                 let lean_frozen = lean_rt::calls::freeze_info_tree(rt, tree_orig.clone()).unwrap();
