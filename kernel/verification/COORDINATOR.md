@@ -10,7 +10,7 @@ Coordinator-only notes for the leap-kernel correctness proof, kept current-state
 - Gregor decides only human-level matters: weakening or narrowing the end statement, additions to the trusted base, budget and worker count. Strengthening the theorem is never a question for him. Present decisions in plain terms (trust, scope, budget), not proof internals.
 - Writers (Neon) write statements and drill into the riskiest parts of their blueprint ("rest of the owl"), decomposing every obligation until its proof is mechanical. Provers (Claude Opus) prove. A prover pushes back to its writer any obligation that isn't mechanical (it needs a new idea, route, invariant or design choice), and an undecomposable step is a finding for the reviewers. Writers never get proof tasks, provers never write statements.
 - Each writer/prover pair shares one VM and builds in parallel in separate worktrees. If parallel builds run out of memory, move the pair to a bigger VM (fork with `--type`); never serialise or split them.
-- Neon is reserved for the highest-impact work: statement writers and the Astra reviewer. GPT/Codex is usage-limited. Before any provider switch, confirm which instance actually threw the error and move only that thread.
+- Neon credits are running low (Gregor, 12-09): Astra stays on Neon as the one Neon advisor; wave 1 moved to Claude Opus; pair 2 (2a on Neon, 2b) finishes M2 (Rep layer plus the term/NbE port it needs), hands over in SORRIES.md, and pauses. Pair 1 then owns all areas. GPT/Codex is usage-limited. Before any provider switch, confirm which instance actually threw the error and move only that thread.
 - Don't grow the workforce or start sub-agents without asking.
 - Standard-library trust is a standing rule, not a per-case question for Gregor: the proof may assume the behaviour of Rust's std, as long as each assumption is minimal and stated generally, so any project relying on std could reuse it, and is not tailored to what leap needs from the method. The reviewers apply this rule and decide; Gregor only hears about trust that falls outside it, such as in-house code or narrowing the theorem.
 - Use `leap build` for Lean work once leap supports Lean 4.36. The proof projects are on v4.36.0-rc2.
@@ -24,9 +24,9 @@ Thread ids are `thread:delegated-task:command%3Amcp%3A<parent>%3Adelegate-task%3
 |---|---|---|---|
 | Reviewer Fable | claude-fable-5-2 | `37d3bf6e…/ac4f0e30-22fd-4a3a-9353-10cdcc6cda79` | — |
 | Reviewer Astra | antigravity-2 gemini-4-neon high | `37d3bf6e…/c951782d-757b-4386-bc1c-f81319039fb7` | — |
-| Writer 2a — pair 2 (host, terms/NbE/Rep port, images) | antigravity-2 gemini-4-neon high | `3e86102d…/2d108207-60dc-4605-8802-e31317c6ef5b` | `bx_zux2amrd` (xlarge) |
-| Prover 2b — pair 2 | Claude Opus 5.5 | `3e86102d…/91bedd99-97f4-4aea-80a5-cbb33e86d9e9` | `bx_zux2amrd` (xlarge) |
-| Writer wave 1 — pair 1 (stateful step layer, assembly) | antigravity-2 gemini-4-neon high | `a7c380e0…/9ae44238-92bc-4f94-892c-b46a366ff5aa` | `bx_68r2wyua` |
+| Writer 2a — pair 2 (host, terms/NbE/Rep port, images; pauses after M2) | antigravity-2 gemini-4-neon high | `3e86102d…/2d108207-60dc-4605-8802-e31317c6ef5b` | `bx_zux2amrd` (xlarge) |
+| Prover 2b — pair 2 (pauses after M2) | Claude Opus 5.5 | `3e86102d…/91bedd99-97f4-4aea-80a5-cbb33e86d9e9` | `bx_zux2amrd` (xlarge) |
+| Writer wave 1 — pair 1 (stateful step layer, assembly) | Claude Opus 5.5 high | `a7c380e0…/9ae44238-92bc-4f94-892c-b46a366ff5aa` | `bx_68r2wyua` |
 | Prover 1c — pair 1 | Claude Opus 5.5 | `5eba6058…/752ed2ad-4113-42d1-a9be-f4273344924a` | `bx_68r2wyua` |
 | W3 (extraction, host generator, gates) | Claude | `46c6e8ad…/9963b1db-b438-4f26-a2aa-9b0ec7e94696` | `bx_uuagwf4u`, `bx_by5gqtzm` |
 | Lead (kernel speed on leap entry points) | Claude Opus 5.5 | `46c6e8ad…/92aa38f9-ba2b-4998-9351-c6708e810dca` | `bx_fugsrjxd` |
