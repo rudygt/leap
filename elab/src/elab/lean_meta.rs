@@ -3001,6 +3001,10 @@ pub fn freeze_for_fork<C: Core>(e: &mut Elab<C>) {
         let mut visited = rustc_hash::FxHashSet::default();
         meta.rt.freeze_for_fork(&mut visited);
         meta.rt.host.exts.freeze_for_fork(&mut visited);
+        lean_rt::obj::freeze_ref(meta.rt.host.source.borrow(), &mut visited);
+        if let Some(o) = &meta.rt.host.info_empty_mctx { lean_rt::obj::freeze_ref(o.borrow(), &mut visited); }
+        if let Some(o) = &meta.rt.host.info_body_name { lean_rt::obj::freeze_ref(o.borrow(), &mut visited); }
+        for o in meta.rt.host.info_elaborators.values() { lean_rt::obj::freeze_ref(o.borrow(), &mut visited); }
     }
 }
 
@@ -3024,7 +3028,12 @@ pub fn layer_for_lane<C: Core>(e: &mut Elab<C>) {
             &mut meta.rt.host.ident_raws,
             vec![(0, None); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
         );
-        std::mem::forget((old_pnm, old_nm, old_ir));
+        let old_bfc = std::mem::take(&mut meta.rt.host.boxed_fn_cache);
+        let old_ie = std::mem::take(&mut meta.rt.host.info_elaborators);
+        let old_iek = meta.rt.host.info_elaborators_key.take();
+        let old_ic = meta.rt.host.info_conv.take();
+        let old_df = meta.rt.host.diagnostic_file.take();
+        std::mem::forget((old_pnm, old_nm, old_ir, old_bfc, old_ie, old_iek, old_ic, old_df));
         meta.rt.host.hs.layer_for_lane();
         meta.rt.host.exts.layer_for_lane();
     }

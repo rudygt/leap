@@ -341,7 +341,7 @@ impl Kinds {
 pub struct Graph {
     pub(super) nodes: Vec<P>,
     #[serde(with = "info_cache")]
-    infos: FxHashMap<Pid, Rc<PInfo>>,
+    infos: FxHashMap<Pid, Shared<PInfo>>,
     /// The Lean functions parsers take as arguments.
     #[serde(skip)]
     pub(super) closures: Vec<V>,
@@ -366,7 +366,7 @@ pub struct Graph {
     #[serde(skip)]
     lane_overrides: FxHashMap<Pid, P>,
     #[serde(skip)]
-    lane_infos: FxHashMap<Pid, Option<Rc<PInfo>>>,
+    lane_infos: FxHashMap<Pid, Option<Shared<PInfo>>>,
     #[serde(skip)]
     lane_closures: Vec<V>,
     #[serde(skip)]
@@ -384,6 +384,11 @@ pub struct Graph {
 }
 
 impl Graph {
+    pub fn freeze_for_fork(&mut self) {
+        for info in self.infos.values_mut() {
+            info.freeze();
+        }
+    }
     pub fn layer_for_lane(&mut self) {
         self.lane_mode = true;
     }
@@ -561,14 +566,14 @@ impl Graph {
         self.infos.shrink_to_fit();
     }
     /// The info of a parser whose info was computed.
-    pub fn info_cached(&self, id: Pid) -> Rc<PInfo> {
+    pub fn info_cached(&self, id: Pid) -> Shared<PInfo> {
         if !self.lane_infos.is_empty() && let Some(slot) = self.lane_infos.get(&id) {
             return slot.clone().expect("parser info computed");
         }
         self.infos.get(&id).cloned().expect("parser info computed")
     }
     /// The parser's info, as Lean's combinators compute it.
-    pub fn info(&mut self, id: Pid) -> Rc<PInfo> {
+    pub fn info(&mut self, id: Pid) -> Shared<PInfo> {
         if self.lane_mode {
             if !self.lane_infos.is_empty() {
                 match self.lane_infos.get(&id) {
@@ -595,12 +600,12 @@ impl Graph {
         self.infos.insert(id, i.clone());
         i
     }
-    fn compute_info(&mut self, id: Pid) -> Rc<PInfo> {
+    fn compute_info(&mut self, id: Pid) -> Shared<PInfo> {
         let p = self.node(id).clone();
         let same = |g: &mut Graph, q: Pid| (*g.info(q)).clone();
         let info = match p {
             P::Hole(n) => panic!("parser info of {n:?} while it is being defined"),
-            P::Lean(_, _, i) | P::Mk(_, i) => return i,
+            P::Lean(_, _, i) | P::Mk(_, i) => return Shared::from((*i).clone()),
             P::Pp(_) => PInfo::eps(),
             P::PpWrap(_, q) | P::SepByIndent { inner: q, .. } | P::LeadingNode { inner: q, .. } | P::TrailingNode { inner: q, .. } => return self.info(q),
             P::Node(n, q) | P::TrailingNodeAux(n, q) => same(self, q).node(n),
@@ -641,7 +646,7 @@ impl Graph {
             P::FieldIdxFn => PInfo::atomic("fieldIdx"),
             P::WithoutInfo(_) | P::RawIdentNoAntiquot | P::ErrorAtSavedPos(..) | P::NotFollowedBy(..) | P::CheckColEq(_) | P::CheckColGt(_) | P::CheckLineEq(_) | P::CheckNoImmediateColon | P::Eoi | P::Category(..) | P::PushNone | P::CommentBody | P::Unsupported(_) | P::IfVerso(..) | P::TakeUntil(_) | P::TakeWhile(_) | P::Ch(..) | P::Raw(..) | P::FinishCommentBlock(..) | P::CheckStackTop(..) | P::InterpolatedStr(_) | P::ParserOfStack(..) => PInfo::unknown(),
         };
-        Rc::new(info)
+        Shared::from(info)
     }
 }
 
@@ -650,11 +655,11 @@ mod info_cache {
     use super::*;
     use serde::{Deserialize, Serialize};
 
-    pub fn serialize<S: serde::Serializer>(infos: &FxHashMap<Pid, Rc<PInfo>>, serializer: S) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: serde::Serializer>(infos: &FxHashMap<Pid, Shared<PInfo>>, serializer: S) -> Result<S::Ok, S::Error> {
         let mut ids = FxHashMap::default();
         let mut values = Vec::new();
         let mut entries: Vec<(Pid, u32)> = infos.iter().map(|(&pid, info)| {
-            let id = *ids.entry(Rc::as_ptr(info)).or_insert_with(|| {
+            let id = *ids.entry(std::ptr::from_ref::<PInfo>(&**info)).or_insert_with(|| {
                 let id = u32::try_from(values.len()).expect("parser info index");
                 values.push(&**info);
                 id
@@ -665,8 +670,8 @@ mod info_cache {
         (values, entries).serialize(serializer)
     }
 
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<FxHashMap<Pid, Rc<PInfo>>, D::Error> {
-        let (values, entries): (Vec<Rc<PInfo>>, Vec<(Pid, u32)>) = Deserialize::deserialize(deserializer)?;
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<FxHashMap<Pid, Shared<PInfo>>, D::Error> {
+        let (values, entries): (Vec<Shared<PInfo>>, Vec<(Pid, u32)>) = Deserialize::deserialize(deserializer)?;
         let mut out = FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
         for (pid, id) in entries {
             let info = values.get(id as usize).cloned()

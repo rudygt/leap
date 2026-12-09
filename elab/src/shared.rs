@@ -41,6 +41,11 @@ impl<T: 'static> From<T> for Shared<T> {
 impl<T: 'static> Shared<T> {
     /// Whether `a` and `b` are the same value, not copies: no change made through either since one was cloned from
     /// the other.
+    #[inline]
+    pub fn make_mut(&mut self) -> &mut T where T: Clone {
+        &mut **self
+    }
+
     #[inline(always)]
     pub fn ptr_eq(a: &Self, b: &Self) -> bool { std::ptr::eq(&**a as *const T, &**b as *const T) }
     /// The identity of this value, which does not keep it: a change made through the value's only owner makes it
@@ -192,6 +197,23 @@ impl<T: Clone + 'static> AppendVec<T> {
             None
         }
     }
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Shared::ptr_eq(&self.base, &other.base)
+            && Shared::ptr_eq(&self.chunks, &other.chunks)
+            && Shared::ptr_eq(&self.tail, &other.tail)
+    }
+
+    #[inline]
+    pub fn push_back(&mut self, value: T) {
+        self.push(value);
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
     #[inline]
     pub fn push(&mut self, value: T) {
         self.tail.push(value);

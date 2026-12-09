@@ -1334,12 +1334,50 @@ impl Exts {
         self.module_entries_content.layer_for_lane();
         self.module_ir_entries.layer_for_lane();
         self.pending_module_ir.layer_for_lane();
-        self.realizations.objects_mut().layer_for_lane();
+        self.realizations.layer_for_lane();
         self.compiler_entries.layer_for_lane();
+        let old_retired_objects = std::mem::replace(&mut self.retired_objects, std::rc::Rc::new(std::cell::RefCell::new(Vec::new())));
+        let old_live_epochs = std::mem::replace(&mut self.live_epochs, std::rc::Rc::new(std::cell::RefCell::new(FxHashMap::default())));
+        let old_envs = std::mem::take(&mut self.envs);
+        let old_consts = std::mem::take(&mut self.consts);
+        let old_ordered = std::mem::take(&mut self.ordered_entries);
+        let old_server = std::mem::take(&mut self.server_states);
+        let old_ir_states = std::mem::take(&mut self.ir_states);
+        let old_pinned = std::mem::take(&mut self.pinned_catch_ups);
+        let old_vundo = std::mem::take(&mut self.version_undo);
+        let old_imp_st = std::mem::take(&mut self.import_states);
+        let old_chk_views = std::mem::take(&mut self.checked_views);
+        let old_async = std::mem::take(&mut self.async_views);
+        let old_free_ver = std::mem::take(&mut self.free_versions);
+        let fresh_versions = self.versions.clone();
+        let old_versions = std::mem::replace(&mut self.versions, fresh_versions);
+        let old_prelim = std::mem::take(&mut self.preliminary_consts);
+        let old_pub_ax = std::mem::take(&mut self.public_axioms);
+        let old_decl_cache = std::mem::take(&mut self.decl_entries_cache);
+        let old_comp_cache = std::mem::take(&mut self.compiler_entries_cache);
+        let old_ret = std::mem::take(&mut self.retired);
+        let old_ret_views = std::mem::take(&mut self.retired_views);
+        let old_disc = std::mem::take(&mut self.discarded);
+        let old_found = std::mem::take(&mut self.found);
+        let old_carried = std::mem::take(&mut self.carried);
+        let old_scope_log = std::mem::take(&mut self.scope_log);
+        let old_scope_seen = std::mem::take(&mut self.scope_seen);
+        let old_base = std::mem::take(&mut self.base);
+        let old_nri = std::mem::take(&mut self.not_regular_init);
+        let old_initial = std::mem::take(&mut self.initial);
+        let old_applied = std::mem::take(&mut self.applied);
+        let old_replay_local = std::mem::take(&mut self.replay_local);
         let old_foreign = std::mem::take(&mut self.foreign_lazy_types);
         let old_lane_lazy = std::mem::take(&mut self.lane_lazy_values);
-        std::mem::forget((old_foreign, old_lane_lazy));
-        std::mem::forget(self.library_search.take());
+        std::mem::forget((
+            old_retired_objects, old_live_epochs, old_envs, old_consts, old_ordered,
+            old_server, old_ir_states, old_pinned, old_vundo, old_imp_st, old_chk_views,
+            old_async, old_free_ver, old_versions, old_prelim, old_pub_ax,
+            old_decl_cache, old_comp_cache, old_ret, old_ret_views, old_disc, old_found,
+            old_carried, old_scope_log, old_scope_seen, old_base, old_nri, old_initial,
+            old_applied, old_replay_local, old_foreign, old_lane_lazy,
+            self.library_search.take(),
+        ));
     }
 
     #[inline(always)]

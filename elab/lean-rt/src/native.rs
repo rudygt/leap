@@ -209,6 +209,7 @@ pub struct State {
     /// only inspects newly resolved slots instead of scanning every loaded module's table.
     newly_resolved: Vec<(usize, u32)>,
     lane_mode: bool,
+    inherited: Option<&'static State>,
     lane_tables: rustc_hash::FxHashMap<usize, Box<[u64]>>,
     lane_by_table: std::collections::BTreeMap<usize, usize>,
 }
@@ -245,7 +246,7 @@ impl State {
             cell_context: std::cell::Cell::new(&ESCAPED_CONTEXT),
             addr_uses: crate::obj::addr_uses_cell(),
         });
-        Box::new(State { ctx, tables, libraries: Vec::new(), modules: Vec::new(), by_index: Default::default(), by_table: Default::default(), trap: None, pending: Default::default(), pending_named: Default::default(), by_decl: Default::default(), newly_resolved: Vec::new(), lane_mode: false, lane_tables: Default::default(), lane_by_table: Default::default() })
+        Box::new(State { ctx, tables, libraries: Vec::new(), modules: Vec::new(), by_index: Default::default(), by_table: Default::default(), trap: None, pending: Default::default(), pending_named: Default::default(), by_decl: Default::default(), newly_resolved: Vec::new(), lane_mode: false, inherited: None, lane_tables: Default::default(), lane_by_table: Default::default() })
     }
 }
 
@@ -390,15 +391,21 @@ impl<H: Host> Rt<H> {
                     _ => { self.native.as_mut().unwrap().pending.insert(decl, (n, fd.nparams > 0)); }
                 }
             }
-            if !self.native.as_ref().unwrap().by_index.contains_key(&mi) {
+            let known = {
+                let st = self.native.as_ref().unwrap();
+                st.by_index.contains_key(&mi) || st.inherited.is_some_and(|b| b.by_index.contains_key(&mi))
+            };
+            if !known {
                 let begin = im.as_ref().map_or(0, |im| im.begin);
                 let st = self.native.as_ref().unwrap();
                 let resolved = st.libraries[library].resolved.get(position).filter(|r| !r.is_empty()).map(|r| &r[..]);
                 let mut table = make_table(self, d, begin, resolved);
                 let st = self.native.as_mut().unwrap();
+                let base_n = st.inherited.map_or(0, |b| b.modules.len());
+                let idx = base_n + st.modules.len();
                 st.tables[mi as usize].set(table.as_mut_ptr());
-                st.by_table.insert(table.as_ptr() as usize, st.modules.len());
-                st.by_index.insert(mi, st.modules.len());
+                st.by_table.insert(table.as_ptr() as usize, idx);
+                st.by_index.insert(mi, idx);
                 st.modules.push(Module { desc: d, begin, table, library, position, index: mi });
             }
             loaded.modules += 1;
@@ -418,8 +425,14 @@ impl<H: Host> Rt<H> {
     pub(crate) fn native_for_added(&mut self, f: u32, d_addr: usize) {
         let Some(st) = self.native.as_mut() else { return };
         let fun = &self.fns[f as usize];
+        let take_pending_named = |st: &mut State| {
+            st.pending_named.remove(&f).or_else(|| st.inherited.and_then(|b| b.pending_named.get(&f).copied()))
+        };
+        let take_pending = |st: &mut State| {
+            st.pending.remove(&d_addr).or_else(|| st.inherited.and_then(|b| b.pending.get(&d_addr).copied()))
+        };
         if fun.host || matches!(fun.kind, Kind::Expand(_)) {
-            if let Some((n, _)) = st.pending_named.remove(&f).or_else(|| st.pending.remove(&d_addr)) {
+            if let Some((n, _)) = take_pending_named(st).or_else(|| take_pending(st)) {
                 self.set_fallback_native(f, n);
             } else {
                 st.by_decl.insert(d_addr, f);
@@ -429,11 +442,11 @@ impl<H: Host> Rt<H> {
         if !matches!(fun.kind, Kind::Ir) {
             return;
         }
-        if let Some((n, params)) = st.pending_named.remove(&f) {
+        if let Some((n, params)) = take_pending_named(st) {
             self.set_native(f, n, params);
             return;
         }
-        let Some((n, params)) = st.pending.remove(&d_addr) else {
+        let Some((n, params)) = take_pending(st) else {
             st.by_decl.insert(d_addr, f);
             return;
         };
@@ -476,10 +489,11 @@ impl<H: Host> Rt<H> {
     /// Freeze inherited native state in a forked lane so slot/constant writes and `NativeCtx` updates
     /// never dirty inherited zygote pages.
     pub(crate) fn layer_native_for_lane(&mut self) {
-        let Some(st) = self.native.as_mut() else { return };
+        let Some(old_st) = self.native.take() else { return };
+        let inherited: &'static State = Box::leak(old_st);
         let new_tables: std::rc::Rc<[std::cell::Cell<*mut u64>]> =
-            st.tables.iter().map(|c| std::cell::Cell::new(c.get())).collect();
-        let old_ctx = &*st.ctx;
+            inherited.tables.iter().map(|c| std::cell::Cell::new(c.get())).collect();
+        let old_ctx = &*inherited.ctx;
         let new_ctx = std::rc::Rc::new(NativeCtx {
             trapped: std::cell::Cell::new(0),
             rt: std::cell::Cell::new(std::ptr::null_mut()),
@@ -508,22 +522,54 @@ impl<H: Host> Rt<H> {
             cell_context: std::cell::Cell::new(old_ctx.cell_context.get()),
             addr_uses: crate::obj::addr_uses_cell(),
         });
-        let old_ctx_rc = std::mem::replace(&mut st.ctx, new_ctx);
-        let old_tables_rc = std::mem::replace(&mut st.tables, new_tables);
-        let old_newly = std::mem::take(&mut st.newly_resolved);
-        std::mem::forget((old_ctx_rc, old_tables_rc, old_newly));
-        st.lane_mode = true;
+        self.native = Some(Box::new(State {
+            ctx: new_ctx,
+            tables: new_tables,
+            libraries: Vec::new(),
+            modules: Vec::new(),
+            by_index: rustc_hash::FxHashMap::default(),
+            by_table: std::collections::BTreeMap::new(),
+            trap: None,
+            pending: rustc_hash::FxHashMap::default(),
+            pending_named: rustc_hash::FxHashMap::default(),
+            by_decl: rustc_hash::FxHashMap::default(),
+            newly_resolved: Vec::new(),
+            lane_mode: true,
+            inherited: Some(inherited),
+            lane_tables: rustc_hash::FxHashMap::default(),
+            lane_by_table: std::collections::BTreeMap::new(),
+        }));
+    }
+
+    #[inline]
+    fn state_module(st: &State, idx: usize) -> &Module {
+        if let Some(base) = st.inherited {
+            let n = base.modules.len();
+            if idx < n {
+                return &base.modules[idx];
+            }
+            return &st.modules[idx - n];
+        }
+        &st.modules[idx]
     }
 
     fn find_slot_module(st: &State, slot: usize) -> (usize, usize) {
         if st.lane_mode
             && let Some((&at, &m)) = st.lane_by_table.range(..=slot).next_back()
-            && slot < at + 8 * st.modules[m].table.len()
+            && slot < at + 8 * Self::state_module(st, m).table.len()
         {
             return (at, m);
         }
-        let (&at, &m) = st.by_table.range(..=slot).next_back().expect("a slot of a module's table");
-        (at, m)
+        if let Some((&at, &m)) = st.by_table.range(..=slot).next_back()
+            && slot < at + 8 * Self::state_module(st, m).table.len()
+        {
+            return (at, m);
+        }
+        if let Some(base) = st.inherited {
+            let (&at, &m) = base.by_table.range(..=slot).next_back().expect("a slot of a module's table");
+            return (at, m);
+        }
+        panic!("a slot of a module's table")
     }
 
     /// The mutable table slice, word index, and zygote slot address of the slot at `slot`.
@@ -531,17 +577,19 @@ impl<H: Host> Rt<H> {
         let st = self.native.as_mut().expect("native state");
         let (at, m_idx) = Self::find_slot_module(st, slot);
         let offset = slot - at;
-        debug_assert!(offset % (8 * SLOT_WORDS) == 0 && offset < 8 * st.modules[m_idx].table.len());
-        let zygote_slot = st.modules[m_idx].table.as_ptr() as usize + offset;
+        let mod_ref = Self::state_module(st, m_idx);
+        debug_assert!(offset % (8 * SLOT_WORDS) == 0 && offset < 8 * mod_ref.table.len());
+        let zygote_slot = mod_ref.table.as_ptr() as usize + offset;
         if st.lane_mode {
-            let entry = st.lane_tables.entry(m_idx).or_insert_with(|| {
-                let mut cloned = st.modules[m_idx].table.clone();
+            if !st.lane_tables.contains_key(&m_idx) {
+                let mod_index = mod_ref.index as usize;
+                let mut cloned = mod_ref.table.clone();
                 let ptr = cloned.as_mut_ptr();
-                st.tables[st.modules[m_idx].index as usize].set(ptr);
+                st.tables[mod_index].set(ptr);
                 st.lane_by_table.insert(ptr as usize, m_idx);
-                cloned
-            });
-            return (entry.as_mut(), offset / 8, zygote_slot);
+                st.lane_tables.insert(m_idx, cloned);
+            }
+            return (st.lane_tables.get_mut(&m_idx).unwrap().as_mut(), offset / 8, zygote_slot);
         }
         (&mut st.modules[m_idx].table, offset / 8, zygote_slot)
     }
@@ -553,7 +601,7 @@ impl<H: Host> Rt<H> {
             SlotName::Image(offset) => {
                 let st = self.native.as_ref().expect("native state");
                 let (_, m) = Self::find_slot_module(st, slot);
-                let name = st.modules[m].image_object(offset).downcast::<crate::views::Name>().expect("a slot's callee name");
+                let name = Self::state_module(st, m).image_object(offset).downcast::<crate::views::Name>().expect("a slot's callee name");
                 match self.find_name(name) {
                     Some(f) => f,
                     None => {

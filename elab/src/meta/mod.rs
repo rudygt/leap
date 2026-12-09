@@ -1925,13 +1925,41 @@ impl Meta {
         let old_seen = std::mem::replace(&mut self.seen_cache, Box::new([const { std::cell::Cell::new((0, 0, 0)) }; 4096]));
         self.seen_cache_stamp.set((0, 0, 0, 0, 0, 0));
         self.seen_cache_gen.set(1);
+        let local_base = self.local.base;
+        let old_local = std::mem::take(&mut self.local);
+        self.local.base = local_base;
+        let old_inst_trie = std::mem::take(&mut self.inst_trie);
+        let old_active_ns = std::mem::take(&mut self.active_ns);
+        let old_local_insts = std::mem::take(&mut self.local_insts);
+        let old_erased_insts = std::mem::take(&mut self.erased_insts);
         let old_found = std::mem::take(&mut self.found);
         let old_mp = std::mem::take(&mut self.memo_pool);
         let old_lasting = std::mem::take(&mut self.lasting);
         let old_fv = std::mem::take(&mut self.fvbound);
         let old_xc = std::mem::take(&mut self.xcands);
         let old_iam = std::mem::take(&mut self.import_all_modules);
-        std::mem::forget((old_seen, old_found, old_mp, old_lasting, old_fv, old_xc, old_iam));
+        let (fvars, ctx_nodes, mvars, massign, lmvars, lassign) = (
+            self.fvars.clone(), self.ctx_nodes.clone(), self.mvars.clone(),
+            self.massign.clone(), self.lmvars.clone(), self.lassign.clone(),
+        );
+        let old_fvars = std::mem::replace(&mut self.fvars, fvars);
+        let old_ctx_nodes = std::mem::replace(&mut self.ctx_nodes, ctx_nodes);
+        let old_ctx_names = std::mem::take(&mut self.ctx_names);
+        let old_ctx_bis = std::mem::take(&mut self.ctx_bis);
+        let old_ctx_rk = std::mem::take(&mut self.ctx_remap_keys);
+        let old_ctx_ri = std::mem::take(&mut self.ctx_remap_ids);
+        let old_mvars = std::mem::replace(&mut self.mvars, mvars);
+        let old_massign = std::mem::replace(&mut self.massign, massign);
+        let old_dassign = std::mem::take(&mut self.dassign);
+        let old_lmvars = std::mem::replace(&mut self.lmvars, lmvars);
+        let old_lassign = std::mem::replace(&mut self.lassign, lassign);
+        let old_trail = std::mem::take(&mut self.trail);
+        std::mem::forget((
+            old_seen, old_local, old_inst_trie, old_active_ns, old_local_insts, old_erased_insts,
+            old_found, old_mp, old_lasting, old_fv, old_xc, old_iam,
+            old_fvars, old_ctx_nodes, old_ctx_names, old_ctx_bis, old_ctx_rk, old_ctx_ri,
+            old_mvars, old_massign, old_dassign, old_lmvars, old_lassign, old_trail,
+        ));
     }
     /// Lean's `withIncRecDepth`: `f` one level deeper, or the `maxRecDepth` error at the limit.
     #[inline]

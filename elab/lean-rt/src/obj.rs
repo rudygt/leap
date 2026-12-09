@@ -333,19 +333,85 @@ fn with_free<T>(k: impl FnOnce(&mut Free) -> T) -> T {
 /// them, or counting their cells to release empty ones, would write their pages and so copy them.
 static SINGLE_THREADED_LANE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+thread_local! {
+    static RELEASES_FORKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LANE_REF_OVERRIDES: std::cell::RefCell<rustc_hash::FxHashMap<usize, Option<Obj>>> =
+        std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+    static LANE_THUNK_OVERRIDES: std::cell::RefCell<rustc_hash::FxHashMap<usize, Obj>> =
+        std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+}
+
+#[inline]
+pub(crate) fn single_threaded_lane() -> bool {
+    SINGLE_THREADED_LANE.load(Ordering::Relaxed)
+}
+
+pub(crate) fn lane_thunk_set(addr: usize, value: Obj) -> Obj {
+    let copy = value.clone();
+    LANE_THUNK_OVERRIDES.with(|m| {
+        m.borrow_mut().insert(addr, value);
+    });
+    copy
+}
+
+/// Touch lane thread-locals with destructors once in the zygote before `fork()` so glibc
+/// registers their TLS destructors once in the parent and lanes incur zero TLS-dtor CoW faults.
+pub fn freeze_tls_for_fork() {
+    crate::ir::touch_lane_head_cache();
+    DROPPED_PROMISES.with(|v| { let _ = v.borrow().len(); });
+    LANE_REF_OVERRIDES.with(|m| { let _ = m.borrow().len(); });
+    LANE_THUNK_OVERRIDES.with(|m| { let _ = m.borrow().len(); });
+}
+
 /// Mark that a background Lean task thread has been spawned, disabling the single-threaded lane ref-read fast path.
 #[inline]
 pub(crate) fn note_multithreaded() {
-    SINGLE_THREADED_LANE.store(false, Ordering::Release);
+    if SINGLE_THREADED_LANE.swap(false, Ordering::AcqRel) {
+        LANE_REF_OVERRIDES.with(|m| {
+            let entries = std::mem::take(&mut *m.borrow_mut());
+            for (addr, val) in entries {
+                let r = Ref::<Any>(addr as O, std::marker::PhantomData);
+                let new_raw = match val {
+                    Some(v) => { v.mark_mt(); v.into_raw() }
+                    None => ptr::null_mut(),
+                };
+                let old = r.cell_val_atomic().swap(new_raw, Ordering::AcqRel);
+                if !old.is_null() {
+                    drop(Obj::<Any>(old, std::marker::PhantomData));
+                }
+            }
+        });
+        LANE_THUNK_OVERRIDES.with(|m| {
+            let entries = std::mem::take(&mut *m.borrow_mut());
+            for (addr, val) in entries {
+                let r = Ref::<Any>(addr as O, std::marker::PhantomData);
+                let _ = r.thunk_publish_shared_value(val);
+            }
+        });
+    }
 }
 
 pub fn after_fork() {
     SINGLE_THREADED_LANE.store(true, Ordering::Relaxed);
+    RELEASES_FORKED.set(true);
+    DROPPED_PROMISES.with(|v| {
+        let old = std::mem::take(&mut *v.borrow_mut());
+        std::mem::forget(old);
+    });
+    LANE_REF_OVERRIDES.with(|m| {
+        let old = std::mem::take(&mut *m.borrow_mut());
+        std::mem::forget(old);
+    });
+    LANE_THUNK_OVERRIDES.with(|m| {
+        let old = std::mem::take(&mut *m.borrow_mut());
+        std::mem::forget(old);
+    });
     with_free(|f| {
         f.heads = [ptr::null_mut(); SMALL / 8 + 1];
         f.next = ptr::null_mut();
         f.end = ptr::null_mut();
-        f.chunks = Vec::new();
+        let old_chunks = std::mem::take(&mut f.chunks);
+        std::mem::forget(old_chunks);
         f.reserved = 0;
         f.tails = 0;
         f.reclaim_at = 64 << 20;
@@ -3219,6 +3285,10 @@ unsafe fn destroy(mut o: O) {
         // SAFETY: `RELEASES` is thread-local; `stack[..len]` is initialized; no Rust reference into `RELEASES`
         // spans `free_cell(o)` (which may run an external finalizer that reenters `destroy`).
         unsafe {
+            if RELEASES_FORKED.replace(false) {
+                let old = std::mem::take(&mut (*releases).pending);
+                std::mem::forget(old);
+            }
             if len > 0 {
                 let pending = &mut (*releases).pending;
                 pending.reserve(len + overflow.len());
@@ -4609,6 +4679,20 @@ impl ExternalEntry {
     pub fn has_fields(&self) -> bool {
         self.prior.is_some() || self.fields.iter().any(|f| !f.is_null())
     }
+    /// Clone an inherited lasting entry into a forked lane overlay without mutating the inherited object.
+    pub fn clone_for_lane(&self) -> Self {
+        let p = self.ptr();
+        inc_n(p, 1);
+        for &f in &self.fields {
+            if !f.is_null() { inc_n(f, 1); }
+        }
+        let moved = p.map_addr(|a| a | MOVED);
+        Self {
+            object: std::ptr::NonNull::new(moved).expect("a tagged object"),
+            fields: self.fields,
+            prior: None,
+        }
+    }
     /// Field `i` of `object`, the entry's, once set: borrowed as long as the object.
     #[inline(always)]
     pub fn field_of<'a>(&self, object: Ref<'a>, i: usize) -> Option<Ref<'a>> {
@@ -4757,7 +4841,7 @@ impl<'a> Ref<'a> {
     }
     /// Atomic view of a thunk, task, or 24+/32-byte cell's function/action slot.
     #[inline(always)]
-    fn cell_fun_atomic(self) -> &'a AtomicPtr<Header> {
+    pub(crate) fn cell_fun_atomic(self) -> &'a AtomicPtr<Header> {
         assert!(matches!(self.heap_tag(), Some(REF | THUNK | TASK | PROMISE)), "a cell with fun slot");
         // SAFETY: `self` is a live 24+/32-byte cell with `CellFunHeader`.
         unsafe { &(*(self.0 as *const CellFunHeader)).fun }
@@ -4843,6 +4927,32 @@ impl<'a> Ref<'a> {
     fn read_shared_ref_cell(self, take: bool) -> Obj {
         mark_impure();
         let payload = self.cell_val_atomic();
+        if SINGLE_THREADED_LANE.load(Ordering::Relaxed) && self.is_persistent() {
+            let addr = self.addr();
+            if let Some(res) = LANE_REF_OVERRIDES.with(|m| {
+                let mut m = m.borrow_mut();
+                if let Some(slot) = m.get_mut(&addr) {
+                    if take {
+                        Some(slot.take().expect("an empty reference"))
+                    } else {
+                        Some(slot.as_ref().expect("an empty reference").clone())
+                    }
+                } else {
+                    None
+                }
+            }) {
+                return res;
+            }
+            let value = payload.load(Ordering::Acquire);
+            assert!(!value.is_null(), "an empty reference");
+            inc_n(value, 1);
+            if take {
+                LANE_REF_OVERRIDES.with(|m| {
+                    m.borrow_mut().insert(addr, None);
+                });
+            }
+            return Obj(value, std::marker::PhantomData);
+        }
         if !take && SINGLE_THREADED_LANE.load(Ordering::Relaxed) {
             let value = payload.load(Ordering::Acquire);
             if !value.is_null() {
@@ -4867,6 +4977,15 @@ impl<'a> Ref<'a> {
     /// Store `value` into an empty shared `REF` cell after `take`.
     pub fn put_shared_ref(self, value: Obj) {
         assert!(matches!(self.object_kind(), ObjKind::Ref), "a reference cell");
+        if SINGLE_THREADED_LANE.load(Ordering::Relaxed) && self.is_persistent() {
+            let addr = self.addr();
+            LANE_REF_OVERRIDES.with(|m| {
+                let mut m = m.borrow_mut();
+                let prev = m.insert(addr, Some(value));
+                assert!(matches!(prev, Some(None)), "put on a shared reference requires taking its old value");
+            });
+            return;
+        }
         value.mark_mt();
         assert!(self.cell_val_atomic().compare_exchange(ptr::null_mut(), value.into_raw(), Ordering::Release, Ordering::Relaxed).is_ok(),
             "put on a shared reference requires taking its old value");
@@ -4875,6 +4994,22 @@ impl<'a> Ref<'a> {
     pub fn swap_shared_ref(self, value: Obj) -> Obj {
         mark_impure();
         assert!(matches!(self.object_kind(), ObjKind::Ref), "a reference cell");
+        if SINGLE_THREADED_LANE.load(Ordering::Relaxed) && self.is_persistent() {
+            let addr = self.addr();
+            let prev = LANE_REF_OVERRIDES.with(|m| {
+                let mut m = m.borrow_mut();
+                if let Some(slot) = m.get_mut(&addr) {
+                    slot.replace(value).expect("an empty reference")
+                } else {
+                    let old = self.cell_val_atomic().load(Ordering::Acquire);
+                    assert!(!old.is_null(), "an empty reference");
+                    inc_n(old, 1);
+                    m.insert(addr, Some(value));
+                    Obj(old, std::marker::PhantomData)
+                }
+            });
+            return prev;
+        }
         let v = value.into_raw();
         mark_mt(v);
         let slot = self.cell_val_atomic();
@@ -4931,6 +5066,20 @@ impl<'a> Ref<'a> {
     #[inline(always)]
     pub fn cell_value_addr(self) -> usize {
         assert!(matches!(self.object_kind(), ObjKind::Ref | ObjKind::Thunk), "a cell");
+        if SINGLE_THREADED_LANE.load(Ordering::Relaxed) && self.is_persistent() {
+            let addr = self.addr();
+            if matches!(self.object_kind(), ObjKind::Ref) {
+                if let Some(res) = LANE_REF_OVERRIDES.with(|m| {
+                    m.borrow().get(&addr).map(|opt| opt.as_ref().map_or(0, |o| o.borrow().addr()))
+                }) {
+                    return res;
+                }
+            } else if let Some(res) = LANE_THUNK_OVERRIDES.with(|m| {
+                m.borrow().get(&addr).map(|o| o.borrow().addr())
+            }) {
+                return res;
+            }
+        }
         self.cell_val_atomic().load(Ordering::Relaxed) as usize
     }
     /// Read a boxed scalar word stored in a cooperative sync `REF` cell (mutex/condvar state).
@@ -4947,8 +5096,19 @@ impl<'a> Ref<'a> {
     }
     /// Read a thunk's evaluated value, owned, if it has already been forced.
     #[inline(always)]
+    pub(crate) fn thunk_closure_owned(self) -> Option<Obj> {
+        assert!(matches!(self.object_kind(), ObjKind::Thunk), "a thunk");
+        let f = self.cell_fun_atomic().load(Ordering::Acquire);
+        (!f.is_null()).then(|| Ref(f, std::marker::PhantomData).to_owned())
+    }
     pub fn thunk_value_owned(self) -> Option<Obj> {
         assert!(matches!(self.object_kind(), ObjKind::Thunk), "a thunk");
+        if SINGLE_THREADED_LANE.load(Ordering::Relaxed) && self.is_persistent() {
+            let addr = self.addr();
+            if let Some(v) = LANE_THUNK_OVERRIDES.with(|m| m.borrow().get(&addr).cloned()) {
+                return Some(v);
+            }
+        }
         let v = self.thunk_value_raw();
         (!v.is_null()).then(|| Ref(v, std::marker::PhantomData).to_owned())
     }

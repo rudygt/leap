@@ -698,6 +698,9 @@ fn build_with(
         cx.export.layer_for_lane();
         cx.ps.layer_for_lane();
         crate::elab::lean_meta::layer_for_lane(&mut cx.e);
+        let fresh_present = held.present.clone();
+        let old_present = std::mem::replace(&mut held.present, fresh_present);
+        std::mem::forget(old_present);
         if save_lane_learning {
             crate::elab::lean_meta::begin_learning();
         }
@@ -821,7 +824,7 @@ fn build_with(
         } else if layout.sourceless[k] {
             Status::Failed { stage: "stand-in", command: None, line: None, kind: None, reason: "a probe's import without source: stock's".into() }
         } else {
-            let settings = settings.remove(m);
+            let settings = settings.get(m);
             // The module's key in the user's cache, and the cache's artifact of it.
             let key = cache.as_ref().and_then(|_| {
                 cache_key(&layout, &base, &set_hashes, k, settings.as_deref().map_or("", |raw| raw.get()), |j| cx.artifacts.artifact(j))
@@ -2856,7 +2859,7 @@ pub(super) struct CommandParser {
     ps: Box<crate::parse::parsers::Parsers>,
     entries: Vec<(Option<Name>, crate::parse::state::Entry)>,
     boot: Option<std::rc::Rc<(crate::expr::Exprs, crate::env::Env)>>,
-    aliases: std::rc::Rc<FxHashMap<Name, crate::parse::parsers::AliasInfo>>,
+    aliases: crate::shared::Shared<FxHashMap<Name, crate::parse::parsers::AliasInfo>>,
     text: std::rc::Rc<str>,
     journal: Option<ParserJournal>,
 }
@@ -2874,7 +2877,7 @@ impl CommandParser {
         ps: Box<crate::parse::parsers::Parsers>,
         entries: Vec<(Option<Name>, crate::parse::state::Entry)>,
         boot: Option<std::rc::Rc<(crate::expr::Exprs, crate::env::Env)>>,
-        aliases: std::rc::Rc<FxHashMap<Name, crate::parse::parsers::AliasInfo>>,
+        aliases: crate::shared::Shared<FxHashMap<Name, crate::parse::parsers::AliasInfo>>,
         text: std::rc::Rc<str>,
     ) -> Self {
         Self { fe, ps, entries, boot, aliases, text, journal: None }

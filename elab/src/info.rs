@@ -93,7 +93,7 @@ pub struct RedScopeEvent {
     pub change: RedScopeChange,
 }
 
-pub type RedScope = std::rc::Rc<Vec<RedScopeEvent>>;
+pub type RedScope = crate::shared::Shared<Vec<RedScopeEvent>>;
 
 /// A persistent entry in `reducibilityExtraExt`.
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -109,7 +109,7 @@ pub struct Reducibility {
     entries: SharedMap<Name, Option<Red>>,
     imported: RedIndex,
     sources: crate::shared::Shared<Vec<u64>>,
-    extra: im::Vector<RedExtra>,
+    extra: crate::shared::AppendVec<RedExtra>,
     #[serde(skip)]
     scope: RedScope,
     #[serde(skip)]
@@ -151,6 +151,9 @@ impl Reducibility {
     pub fn freeze(&mut self) {
         self.entries.freeze();
         self.imported.freeze();
+        self.sources.freeze();
+        self.extra.freeze();
+        self.scope.freeze();
         self.overrides.freeze();
     }
     pub fn same_view(&self, other: &Self) -> bool {
@@ -182,7 +185,7 @@ impl Reducibility {
 
     /// Install the local state of `reducibilityExtraExt` in the current lexical scope.
     pub(crate) fn set_scope(&mut self, scope: &RedScope) -> bool {
-        if std::rc::Rc::ptr_eq(&self.scope, scope) {
+        if crate::shared::Shared::ptr_eq(&self.scope, scope) {
             return false;
         }
         self.scope.clone_from(scope);
@@ -352,7 +355,7 @@ pub struct InstanceScopeEvent {
     pub action: InstanceScopeAction,
 }
 
-pub type InstanceScope = std::rc::Rc<Vec<InstanceScopeEvent>>;
+pub type InstanceScope = crate::shared::Shared<Vec<InstanceScopeEvent>>;
 
 /// The module of entries every declaration sees (Lean's builtin ones).
 pub const ALWAYS: u32 = u32::MAX;
@@ -1698,14 +1701,17 @@ pub enum UnificationHintAction {
     View(std::rc::Rc<UnificationHintView>),
 }
 
-pub type UnificationHintScopes = std::rc::Rc<Vec<UnificationHintScope>>;
+pub type UnificationHintScopes = crate::shared::Shared<Vec<UnificationHintScope>>;
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct UnificationHints {
-    pub(crate) entries: im::Vector<UnificationHintEntry>,
+    pub(crate) entries: crate::shared::AppendVec<UnificationHintEntry>,
 }
 
 impl UnificationHints {
+    fn freeze(&mut self) {
+        self.entries.freeze();
+    }
     fn push(&mut self, entry: UnificationHintEntry) {
         self.entries.push_back(entry);
     }
@@ -1848,13 +1854,13 @@ pub struct Info {
     #[serde(skip)]
     pub entry_rank: EntryRank,
     /// `@[ext]` theorems (Lean's `extExtension`) with their modules, in load order.
-    pub ext_theorems: im::Vector<(ExtEntry, u32)>,
+    pub ext_theorems: crate::shared::AppendVec<(ExtEntry, u32)>,
     /// `@[refl]` lemmas (Lean's `reflExt`) with the discrimination tree keys of their relation and their modules, in
     /// load order.
-    pub refl_lemmas: im::Vector<(Name, Vec<crate::meta::discr::Key>, u32)>,
+    pub refl_lemmas: crate::shared::AppendVec<(Name, Vec<crate::meta::discr::Key>, u32)>,
     /// `@[partial_fixpoint_monotone]` theorems (Lean's `monotoneExt`) with the discrimination tree keys of the body
     /// of the function they prove monotone, and their modules, in load order.
-    pub monotone_lemmas: im::Vector<(Name, Vec<crate::meta::discr::Key>, u32)>,
+    pub monotone_lemmas: crate::shared::AppendVec<(Name, Vec<crate::meta::discr::Key>, u32)>,
     /// The entries from Lean's `unificationHintExtension`.
     pub unification_hints: UnificationHints,
     /// `@[congr]` theorems (Lean's `congrExtension`) by the function they are for, with their modules, in load order;
@@ -1980,10 +1986,10 @@ struct View {
     red: Reducibility,
     default_instances: SharedMap<Name, Vec<(Name, u32, u32)>>,
     custom_eliminators: SharedMap<(bool, Vec<Name>), Vec<(u32, Name)>>,
-    ext_theorems: im::Vector<(ExtEntry, u32)>,
+    ext_theorems: crate::shared::AppendVec<(ExtEntry, u32)>,
     congr_thms: SharedMap<Name, Vec<(CongrThm, u32)>>,
-    refl_lemmas: im::Vector<(Name, Vec<crate::meta::discr::Key>, u32)>,
-    monotone_lemmas: im::Vector<(Name, Vec<crate::meta::discr::Key>, u32)>,
+    refl_lemmas: crate::shared::AppendVec<(Name, Vec<crate::meta::discr::Key>, u32)>,
+    monotone_lemmas: crate::shared::AppendVec<(Name, Vec<crate::meta::discr::Key>, u32)>,
     unification_hints: UnificationHints,
     match_patterns: crate::name::NameSet,
     coes: SharedMap<Name, CoeInfo>,
@@ -1998,7 +2004,11 @@ impl View {
         self.red.freeze();
         self.default_instances.freeze();
         self.custom_eliminators.freeze();
+        self.ext_theorems.freeze();
         self.congr_thms.freeze();
+        self.refl_lemmas.freeze();
+        self.monotone_lemmas.freeze();
+        self.unification_hints.freeze();
         self.match_patterns.freeze();
         self.coes.freeze();
         self.aliases.freeze();
@@ -2254,7 +2264,12 @@ impl Info {
         self.coes.freeze();
         self.aliases.freeze();
         self.custom_eliminators.freeze();
+        self.ext_theorems.freeze();
         self.congr_thms.freeze();
+        self.refl_lemmas.freeze();
+        self.monotone_lemmas.freeze();
+        self.unification_hints.freeze();
+        self.match_patterns.freeze();
         self.eqns.freeze();
         self.views.freeze_with(Views::freeze);
     }
@@ -2832,7 +2847,7 @@ mod tests {
         let (n, ns) = (Name(1), Name(2));
         red.insert(n, Red::Irreducible);
         let open = RedScopeEvent { after: 0, change: RedScopeChange::Open(ns) };
-        red.set_scope(&std::rc::Rc::new(vec![open.clone()]));
+        red.set_scope(&crate::shared::Shared::from(vec![open.clone()]));
         assert_eq!(red.lookup(n), Red::Irreducible);
         red.add_extra(Some(ns), n, Red::Semireducible);
         assert_eq!(red.lookup(n), Red::Semireducible);
@@ -2848,7 +2863,7 @@ mod tests {
         red.set_scope(&Default::default());
         assert_eq!(red.lookup(n), Red::ImplicitReducible);
         let open_again = RedScopeEvent { after: 2, change: RedScopeChange::Open(ns) };
-        red.set_scope(&std::rc::Rc::new(vec![open_again]));
+        red.set_scope(&crate::shared::Shared::from(vec![open_again]));
         assert_eq!(red.lookup(n), Red::Semireducible);
         red.set_scope(&Default::default());
         assert_eq!(red.lookup(n), Red::ImplicitReducible);

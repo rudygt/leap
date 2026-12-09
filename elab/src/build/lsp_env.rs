@@ -140,7 +140,7 @@ impl ParsedHeaderKey {
 pub(crate) struct LspSession {
     cx: Cx,
     fe: Lent<Frontend>,
-    aliases: Rc<FxHashMap<Name, AliasInfo>>,
+    aliases: crate::shared::Shared<FxHashMap<Name, AliasInfo>>,
     native_module: crate::kernel::worker::NativeModule,
     consts: Vec<crate::env::Const>,
     parser_entries: Vec<(Option<Name>, ParserEntry)>,

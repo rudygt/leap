@@ -785,7 +785,47 @@ impl<C: Core> Elab<C> {
     pub fn layer_for_lane(&mut self) {
         let fi = self.fun_ind_infos.clone();
         let old_fi = std::mem::replace(&mut self.fun_ind_infos, fi);
-        std::mem::forget(old_fi);
+        let old_scope = std::mem::take(&mut self.scope);
+        let old_scopes = std::mem::take(&mut self.scopes);
+        let old_decl_refs = std::mem::take(&mut self.decl_refs);
+        let old_suppressed = std::mem::take(&mut self.suppressed_decls);
+        let old_file_ns = std::mem::take(&mut self.file_namespaces);
+        let old_new_ns = std::mem::take(&mut self.new_namespaces);
+        let old_aux_rec = std::mem::take(&mut self.aux_rec_decls);
+        let old_mod_rec = std::mem::take(&mut self.module_records);
+        let old_dropped = std::mem::take(&mut self.dropped_realized);
+        let old_branch_decls = std::mem::take(&mut self.branch_decls);
+        let old_proof_starts = std::mem::take(&mut self.proof_branch_starts);
+        let old_branch_real = std::mem::take(&mut self.branch_realized);
+        let old_real_undo = std::mem::take(&mut self.realized_undo);
+        let old_replayed = std::mem::take(&mut self.replayed);
+        let old_pending = std::mem::take(&mut self.pending);
+        let old_lvl_err = std::mem::take(&mut self.level_errors);
+        let old_synth = std::mem::take(&mut self.synth);
+        let old_synth_refs = std::mem::take(&mut self.synth_refs);
+        let old_lvl_names = std::mem::take(&mut self.level_names);
+        let old_extra_lvl = std::mem::take(&mut self.extra_level_names);
+        let old_mvar_err = std::mem::take(&mut self.mvar_errors);
+        let old_errors = std::mem::take(&mut self.errors);
+        let old_expr_stx = std::mem::take(&mut self.expr_stx);
+        let old_fixed = std::mem::take(&mut self.fixed_elabs);
+        let old_do_act = std::mem::take(&mut self.do_actions);
+        let old_sec_fvars = std::mem::take(&mut self.section_fvars);
+        let old_let_recs = std::mem::take(&mut self.let_recs_to_lift);
+        let old_auto_forb = std::mem::take(&mut self.auto_bound_forbidden);
+        let old_simp_uf = std::mem::take(&mut self.simp_unify_failed);
+        let old_simp_ct = std::mem::take(&mut self.simp_const_thms_decl);
+        let old_omega = std::mem::take(&mut self.omega_heads);
+        let old_simp_pd = std::mem::take(&mut self.simp_param_deps);
+        let old_mod_macros = std::mem::take(&mut self.module_macros);
+        std::mem::forget((
+            old_fi, old_scope, old_scopes, old_decl_refs, old_suppressed, old_file_ns, old_new_ns,
+            old_aux_rec, old_mod_rec, old_dropped, old_branch_decls, old_proof_starts, old_branch_real,
+            old_real_undo, old_replayed, old_pending, old_lvl_err, old_synth, old_synth_refs,
+            old_lvl_names, old_extra_lvl, old_mvar_err, old_errors, old_expr_stx, old_fixed,
+            old_do_act, old_sec_fvars, old_let_recs, old_auto_forb, old_simp_uf,
+            old_simp_ct, old_omega, old_simp_pd, old_mod_macros,
+        ));
     }
     /// Roll the auxiliary declarations, auxiliary lemmas and module matchers back to these lengths.
     pub(crate) fn truncate_module_lists(&mut self, aux_decls: usize, aux_lemmas: usize, matchers: usize) {

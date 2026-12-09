@@ -23,7 +23,7 @@ pub(super) struct Index {
     /// Each name's position in the order the import added its hint (`EntryRank`), the scope's own last.
     ranks: Rc<Vec<u32>>,
     rank: crate::info::EntryRank,
-    entries: im::Vector<UnificationHintEntry>,
+    entries: crate::shared::AppendVec<UnificationHintEntry>,
     scope: UnificationHintScopes,
     overlay: Option<Rc<Overlay>>,
     big_lits: Shared<FxHashMap<num_bigint::BigUint, u32>>,
@@ -31,7 +31,7 @@ pub(super) struct Index {
 
 impl Index {
     fn new(
-        generation: u64, entries: &im::Vector<UnificationHintEntry>, rank: &crate::info::EntryRank,
+        generation: u64, entries: &crate::shared::AppendVec<UnificationHintEntry>, rank: &crate::info::EntryRank,
         scope: &UnificationHintScopes, overlay: Option<Rc<Overlay>>, names_table: &mut crate::name::Names,
         big_lits: &mut Shared<FxHashMap<num_bigint::BigUint, u32>>,
     ) -> Self {

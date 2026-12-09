@@ -577,6 +577,8 @@ impl<'a> Zygote<'a> {
         self.cx.e.m.env.freeze_for_fork();
         if let Some(m) = self.cx.e.m.modules.as_mut() { m.freeze_for_fork(); }
         crate::elab::lean_meta::freeze_for_fork(&mut self.cx.e);
+        lean_rt::obj::freeze_tls_for_fork();
+        leap_sys::allocator::collect(true);
     }
 
     pub(super) fn build_image_caches(&mut self) {

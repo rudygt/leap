@@ -90,7 +90,7 @@ impl Meta {
     pub(crate) fn enter_instance_view_change(&mut self, change: Rc<InstanceViewChange>) {
         self.promote_simp_only();
         let mut scope = self.local.scope.clone();
-        Rc::make_mut(&mut scope).push(InstanceScopeEvent {
+        scope.make_mut().push(InstanceScopeEvent {
             after: self.info.instance_record_count(),
             action: InstanceScopeAction::View(change.clone()),
         });
@@ -609,7 +609,7 @@ mod tests {
         m.initialize_instance_view();
         let local = m.n("localInst");
         m.env.push(Const { name: local, lparams: vec![], ty, kind: Kind::Axiom, unsafe_: false });
-        m.set_instance_scope(&Rc::new(vec![InstanceScopeEvent {
+        m.set_instance_scope(&crate::shared::Shared::from(vec![InstanceScopeEvent {
             after: m.info.instance_record_count(),
             action: InstanceScopeAction::Local(local, 1000),
         }]));
@@ -711,7 +711,7 @@ impl Meta {
             && self.info.classes.len() == saved.info.classes.len()
             && self.local.base == saved.local.base
             && self.local.local_count == saved.local.local_count
-            && Rc::ptr_eq(&self.local.scope, &saved.local.scope)
+            && crate::shared::Shared::ptr_eq(&self.local.scope, &saved.local.scope)
             && self.active_ns == saved.active
             && self.local_insts == saved.local_insts
             && self.erased_insts == saved.erased;

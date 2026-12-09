@@ -118,7 +118,7 @@ pub struct Parsers {
     #[serde(skip)]
     pub(super) aliases: FxHashMap<Name, V>,
     /// Each alias's `ParserAliasInfo` and arity (`registerAlias`).
-    pub alias_info: Rc<FxHashMap<Name, AliasInfo>>,
+    pub alias_info: Shared<FxHashMap<Name, AliasInfo>>,
     /// Parser declarations compiled so far, with whether they are leading.
     decls: FxHashMap<Name, (bool, Pid)>,
     /// The entries of the modules read so far.
@@ -399,7 +399,7 @@ impl Parsers {
             memo: Memo::default(),
             builtin: Scope { tokens: TokenTable::default(), cats: Default::default(), scoped: Default::default(), active: Default::default(), kinds: Default::default() },
             aliases: FxHashMap::default(),
-            alias_info: Rc::default(),
+            alias_info: Shared::default(),
             decls: FxHashMap::default(),
             modules: FxHashMap::default(),
             scopes: FxHashMap::default(),
@@ -424,6 +424,8 @@ impl Parsers {
     /// Freeze all cached parser scopes in the zygote before `fork()` so cloned scopes in lanes
     /// never mutate inherited `Rc` / HAMT refcounts.
     pub fn freeze_for_fork(&mut self) {
+        self.g.freeze_for_fork();
+        self.alias_info.freeze();
         self.builtin.freeze();
         self.header_tokens.freeze();
         for scope in self.bases.values_mut() {
@@ -626,7 +628,7 @@ impl Parsers {
             if let V::App(Head::Ctor(ac), _) = &v {
                 info.arity = *self.c.alias_ctors.get(ac).ok_or("parser alias value")?;
             }
-            Rc::make_mut(&mut self.alias_info).insert(n, info);
+            self.alias_info.make_mut().insert(n, info);
             // A parser alias (`AliasValue.const`) is also a parser `parserOfStack` may name.
             let parser = if let V::App(Head::Ctor(ac), args) = &v
                 && self.c.alias_ctors.get(ac) == Some(&0)
@@ -669,7 +671,7 @@ impl Parsers {
     /// Import the metadata used by syntax declarations that apply the runtime's aliases.
     pub fn import_aliases(&mut self, aliases: Vec<(Name, AliasInfo)>) {
         if aliases.iter().any(|(name, _)| !self.alias_info.contains_key(name)) {
-            let infos = Rc::make_mut(&mut self.alias_info);
+            let infos = self.alias_info.make_mut();
             for (name, info) in aliases {
                 infos.entry(name).or_insert(info);
             }

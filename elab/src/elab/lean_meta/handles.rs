@@ -207,6 +207,8 @@ pub struct Handles {
     /// releasing them.
     slots: Vec<Slot>,
     entries: Vec<Option<ExternalEntry>>,
+    lane_mode: bool,
+    lane_entries: FxHashMap<usize, Option<ExternalEntry>>,
     free_lasting_slots: Vec<usize>,
     /// The handles of ended declarations that Lean values still hold, with the fields they lent: released once their
     /// holders are ([`Handles::sweep_retired`]).
@@ -287,9 +289,11 @@ impl Handles {
         let old_lentries = std::mem::take(&mut self.local_entries);
         let old_fslots = std::mem::take(&mut self.free_slots);
         let old_retired = std::mem::take(&mut self.retired);
-        let (edc, ldc, nhc, lasting, lasting_lv, slots, fls) = (
+        self.lane_mode = true;
+        let old_lane_entries = std::mem::take(&mut self.lane_entries);
+        let (edc, ldc, nhc, lasting, lasting_lv, slots) = (
             self.expr_data_cache.clone(), self.level_data_cache.clone(), self.name_hash_cache.clone(),
-            self.lasting.clone(), self.lasting_lv.clone(), self.slots.clone(), self.free_lasting_slots.clone(),
+            self.lasting.clone(), self.lasting_lv.clone(), self.slots.clone(),
         );
         let old_edc = std::mem::replace(&mut self.expr_data_cache, edc);
         let old_ldc = std::mem::replace(&mut self.level_data_cache, ldc);
@@ -297,9 +301,10 @@ impl Handles {
         let old_lasting = std::mem::replace(&mut self.lasting, lasting);
         let old_lasting_lv = std::mem::replace(&mut self.lasting_lv, lasting_lv);
         let old_slots = std::mem::replace(&mut self.slots, slots);
-        let old_fls = std::mem::replace(&mut self.free_lasting_slots, fls);
+        // Leave inherited free_lasting_slots untouched so new lasting handles allocate at fresh indices.
+        let old_fls = std::mem::take(&mut self.free_lasting_slots);
         std::mem::forget((
-            old_ld, old_apps, old_local, old_local_lv, old_conv, old_conv_held, old_alpha,
+            old_lane_entries, old_ld, old_apps, old_local, old_local_lv, old_conv, old_conv_held, old_alpha,
             old_lslots, old_lentries, old_fslots, old_retired, old_edc, old_ldc, old_nhc,
             old_lasting, old_lasting_lv, old_slots, old_fls,
         ));
@@ -756,14 +761,25 @@ impl Handles {
         let entry = if d & LOCAL != 0 {
             lean_rt::obj::mark_impure();
             &self.local_entries[d & !LOCAL]
+        } else if self.lane_mode {
+            self.lane_entries.get(&d).unwrap_or_else(|| &self.entries[d])
         } else {
             &self.entries[d]
         };
         entry.as_ref().expect("a live handle's slot")
     }
     fn entry_mut(&mut self, d: usize) -> &mut ExternalEntry {
-        let entry = if d & LOCAL != 0 { &mut self.local_entries[d & !LOCAL] } else { &mut self.entries[d] };
-        entry.as_mut().expect("a live handle's slot")
+        if d & LOCAL != 0 {
+            return self.local_entries[d & !LOCAL].as_mut().expect("a live handle's slot");
+        }
+        if self.lane_mode {
+            let entries = &self.entries;
+            return self.lane_entries.entry(d)
+                .or_insert_with(|| entries.get(d).and_then(|e| e.as_ref().map(ExternalEntry::clone_for_lane)))
+                .as_mut()
+                .expect("a live handle's slot");
+        }
+        self.entries[d].as_mut().expect("a live handle's slot")
     }
     /// A new slot of store id `id` and Lean's constructor index `tag`, with the handle `entry` makes for its index.
     fn new_slot(&mut self, lasting: bool, id: u32, tag: usize, entry: impl FnOnce(&mut Self, usize) -> ExternalEntry) -> usize {
@@ -774,7 +790,9 @@ impl Handles {
                 i
             } else {
                 self.slots.push(s);
-                self.entries.push(None);
+                if !self.lane_mode {
+                    self.entries.push(None);
+                }
                 self.slots.len() - 1
             }
         } else if let Some(i) = self.free_slots.pop() {
@@ -786,7 +804,13 @@ impl Handles {
             (self.local_slots.len() - 1) | LOCAL
         };
         let entry = entry(self, d);
-        if d & LOCAL != 0 { self.local_entries[d & !LOCAL] = Some(entry) } else { self.entries[d] = Some(entry) }
+        if d & LOCAL != 0 {
+            self.local_entries[d & !LOCAL] = Some(entry);
+        } else if self.lane_mode {
+            self.lane_entries.insert(d, Some(entry));
+        } else {
+            self.entries[d] = Some(entry);
+        }
         d
     }
 }
@@ -970,7 +994,7 @@ pub fn term<C: Core>(h: &mut MetaHost<C>, e: Expr) -> Obj<lean_rt::views::Expr> 
             Some(&d) => d,
             None => expr_uncached(h, e, true),
         };
-        h.hs.entries[d].as_ref().expect("a live handle's slot").object_as::<lean_rt::views::Expr>().to_owned()
+        h.hs.entry(d).object_as::<lean_rt::views::Expr>().to_owned()
     } else {
         lean_rt::obj::mark_impure();
         let d = match h.hs.local.get(&e.0) {

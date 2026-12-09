@@ -350,6 +350,23 @@ pub(super) fn certify_imported_pair<C: Core>(rt: &mut Rt<H<C>>, entries: Ref<'_>
 }
 
 impl Scopes {
+    pub(super) fn layer_for_lane(&mut self) {
+        self.objects.layer_for_lane();
+        let fresh_contexts = self.contexts.clone();
+        let old_contexts = std::mem::replace(&mut self.contexts, fresh_contexts);
+        let old_free = std::mem::take(&mut self.free_contexts);
+        let old_expired = std::mem::replace(&mut self.expired, Rc::new(std::cell::RefCell::new(Vec::new())));
+        let old_retired = std::mem::replace(&mut self.retired, Rc::new(std::cell::RefCell::new(Vec::new())));
+        let old_imported = std::mem::take(&mut self.imported);
+        let old_declared = std::mem::take(&mut self.declared);
+        let old_lookups = std::mem::take(&mut self.lookups);
+        let old_queries = std::mem::take(&mut self.queries);
+        std::mem::forget((
+            old_contexts, old_free, old_expired, old_retired,
+            old_imported, old_declared, old_lookups, old_queries,
+        ));
+    }
+
     pub(super) fn objects_mut(&mut self) -> &mut super::super::handles::Objects { &mut self.objects }
     pub(super) fn retained_contexts(&self) -> usize { self.contexts.iter().filter(|c| c.strong_count() > 0).count() }
     pub(super) fn end_declaration(&mut self) { self.objects.end_declaration(); }

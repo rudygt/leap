@@ -443,6 +443,10 @@ thread_local! {
 
 /// Freeze inherited `Head::decoded` `OnceLock`s in a forked lane so lazy signature decodes go into a
 /// lane-local side cache instead of writing into inherited zygote pages.
+pub(crate) fn touch_lane_head_cache() {
+    LANE_HEAD_CACHE.with(|c| { let _ = c.borrow().len(); });
+}
+
 pub(crate) fn freeze_heads_for_lane() {
     LANE_FROZEN_HEADS.set(true);
     LANE_HEAD_CACHE.with(|c| {

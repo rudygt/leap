@@ -29,7 +29,7 @@ pub struct SyntaxRanges {
 #[derive(Clone)]
 pub struct ParserView {
     pub scope: Rc<Scope>,
-    pub aliases: Rc<FxHashMap<Name, AliasInfo>>,
+    pub aliases: crate::shared::Shared<FxHashMap<Name, AliasInfo>>,
     pub src: Rc<str>,
 }
 
