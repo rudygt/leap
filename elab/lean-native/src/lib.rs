@@ -234,6 +234,108 @@ const OPT: &[&str] = &["-O3", "-mtriple=x86_64-unknown-linux-gnu", "-mcpu=x86-64
 const LLC: &[&str] = &["-O3", "-mtriple=x86_64-unknown-linux-gnu", "-mcpu=x86-64-v3", "-relocation-model=pic", "-filetype=obj"];
 
 /// Where the toolchain's LLVM tools are, found once per process.
+const OPT_BATCH: &[&str] = &["-O2", "-mtriple=x86_64-unknown-linux-gnu", "-mcpu=x86-64-v3"];
+const LLC_BATCH: &[&str] = &["-O2", "-mtriple=x86_64-unknown-linux-gnu", "-mcpu=x86-64-v3", "-relocation-model=pic", "-filetype=obj"];
+
+/// One emitted chunk of an auto-native batch (`emit_batch`).
+pub struct BatchChunk {
+    pub symbol: String,
+    pub ll: String,
+}
+
+/// Emit `decls` partitioned into `chunks` compilation units (`Source::Declarations`) with direct
+/// cross-chunk calls (`emit::exported_decls`), sorted by name so same-module functions share chunks.
+pub fn emit_batch(batch_id: usize, decls: &[Ref<'_, IrDecl>], indirect: rustc_hash::FxHashSet<String>, chunks: usize) -> Vec<BatchChunk> {
+    if decls.is_empty() { return Vec::new(); }
+    let mut keyed: Vec<(String, Ref<'_, IrDecl>)> = decls.iter().map(|&d| {
+        let name = match d.view() {
+            lean_rt::views::IrDeclView::Fdecl(x) => x.f(),
+            lean_rt::views::IrDeclView::Extern(x) => x.f(),
+        };
+        (lean_rt::name::to_string(name), d)
+    }).collect();
+    keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let nchunks = chunks.clamp(1, keyed.len());
+    let per = keyed.len().div_ceil(nchunks);
+    let groups: Vec<Vec<Ref<'_, IrDecl>>> = keyed.chunks(per).map(|c| c.iter().map(|(_, d)| *d).collect()).collect();
+    let exported = emit::exported_decls(&groups, &indirect);
+    let layout = emit::Layout { profile: false, hot: Default::default(), indirect, exported };
+    groups.iter().enumerate().map(|(i, group)| {
+        let mod_name = Obj::<lean_rt::views::Name>::of_str(&format!("leap.auto.b{batch_id}_c{i}"));
+        let symbol = format!("leap_desc_auto_{batch_id}_{i}");
+        let ll = emit::emit_module(mod_name.borrow(), &[0; 32], emit::Source::Declarations, group, &symbol, &layout);
+        BatchChunk { symbol, ll }
+    }).collect()
+}
+
+/// Compile and link a batch described by `manifest` (written by `auto_native`).
+pub fn run_batch(manifest: &Path) -> Result<(), String> {
+    let bin = tools_opt().ok_or_else(|| "LLVM tools (opt/llc/rust-lld) unavailable".to_string())?;
+    let text = std::fs::read_to_string(manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    let mut lines = text.lines();
+    let header = lines.next().ok_or("empty batch manifest")?;
+    let mut h = header.split('\t');
+    let workers: usize = h.next().ok_or("missing workers")?.parse().map_err(|e| format!("workers: {e}"))?;
+    let lib = PathBuf::from(h.next().ok_or("missing lib path")?);
+    let work = PathBuf::from(h.next().ok_or("missing work dir")?);
+    let mut symbols = Vec::new();
+    let mut objects = Vec::new();
+    let mut jobs = Vec::new();
+    for line in lines {
+        if line.is_empty() { continue; }
+        let mut parts = line.split('\t');
+        let sym = parts.next().ok_or("missing symbol")?.to_string();
+        let ll = PathBuf::from(parts.next().ok_or("missing ll path")?);
+        let obj = PathBuf::from(parts.next().ok_or("missing obj path")?);
+        symbols.push(sym);
+        objects.push(obj.clone());
+        jobs.push((ll, obj));
+    }
+    if jobs.is_empty() { return Ok(()); }
+    let jobs = std::sync::Mutex::new(jobs);
+    let failed = std::sync::Mutex::new(Vec::new());
+    let nworkers = workers.clamp(1, 8);
+    std::thread::scope(|s| {
+        for _ in 0..nworkers {
+            s.spawn(|| loop {
+                let Some((ll, obj)) = jobs.lock().unwrap().pop() else { break };
+                let bc = ll.with_extension("bc");
+                let tmp = obj.with_extension(format!("o.tmp{}", std::process::id()));
+                let res = run(Command::new(bin.join("opt")).args(OPT_BATCH).arg(&ll).arg("-o").arg(&bc))
+                    .and_then(|_| run(Command::new(bin.join("llc")).args(LLC_BATCH).arg(&bc).arg("-o").arg(&tmp)))
+                    .and_then(|_| std::fs::rename(&tmp, &obj).map_err(|e| e.to_string()));
+                let _ = std::fs::remove_file(&bc);
+                let _ = std::fs::remove_file(&ll);
+                if let Err(e) = res {
+                    let _ = std::fs::remove_file(&tmp);
+                    failed.lock().unwrap().push(e);
+                }
+            });
+        }
+    });
+    let failed = failed.into_inner().unwrap();
+    if !failed.is_empty() {
+        return Err(failed.join("\n"));
+    }
+    link(&bin, &work, &symbols, &objects, &lib, false)?;
+    for obj in &objects {
+        let _ = std::fs::remove_file(obj);
+    }
+    Ok(())
+}
+
+/// Like [`tools`], returning `None` when `rustc` or its `llvm-tools` are unavailable.
+pub fn tools_opt() -> Option<PathBuf> {
+    static TOOLS_OPT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    TOOLS_OPT.get_or_init(|| {
+        let out = Command::new("rustc").args(["--print", "sysroot"]).output().ok()?;
+        if !out.status.success() { return None; }
+        let sysroot = String::from_utf8(out.stdout).ok()?;
+        let bin = PathBuf::from(sysroot.trim()).join("lib/rustlib/x86_64-unknown-linux-gnu/bin");
+        (bin.join("opt").is_file() && bin.join("llc").is_file() && bin.join("rust-lld").is_file()).then_some(bin)
+    }).clone()
+}
+
 pub fn tools() -> PathBuf {
     static TOOLS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     TOOLS.get_or_init(|| {

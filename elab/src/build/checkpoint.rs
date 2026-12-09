@@ -417,6 +417,8 @@ pub(super) struct Zygote<'a> {
     needs_verify: Vec<bool>,
     /// Whether `info` has received installs since the last `prepare_for_fork`.
     info_dirty: bool,
+    /// Demand-driven batched native compiler for hot non-toolchain IR functions.
+    auto_native: crate::elab::lean_meta::auto_native::AutoNative,
 }
 
 impl<'a> Zygote<'a> {
@@ -439,7 +441,11 @@ impl<'a> Zygote<'a> {
             simp_restages: 0, last_simp_file: None, inst_restages: 0, last_inst_file: None, installed_count: 0,
             learned: Default::default(), persisted_learned: Default::default(), prepared_since_ir_release: 0, cache,
             uncached: vec![false; n], published: vec![None; n], parser_reports: Default::default(), lane_module: vec![None; lanes.count],
-            ended: Vec::new(), absorbed_directory: false, uncached_count: 0, install_stamp: (u64::MAX, 0), progress, reported: vec![false; n], needs_verify, info_dirty: true };
+            ended: Vec::new(), absorbed_directory: false, uncached_count: 0, install_stamp: (u64::MAX, 0), progress, reported: vec![false; n], needs_verify, info_dirty: true,
+            auto_native: crate::elab::lean_meta::auto_native::AutoNative::new(
+                lanes.checkpoints.clone(),
+                std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 4)),
+            ) };
         zygote.restage_inst();
         zygote
     }
@@ -452,7 +458,9 @@ impl<'a> Zygote<'a> {
             simp_restages: _, last_simp_file, inst_restages: _, last_inst_file, installed_count: _, learned, persisted_learned, prepared_since_ir_release: _, parser_reports, cache: _,
             lane_module, ended, absorbed_directory: _, uncached_count: _, install_stamp: _, uncached, published, progress, reported, needs_verify,
             info_dirty: _,
+            auto_native,
         } = self;
+        std::mem::forget(auto_native);
         drop(trace);
         drop(progress);
         let Lane { selected, priority, importers, unpublished_imports, newly_published, newly_ready, changes: _, owned, local, queue, deps: _, imports,
@@ -784,21 +792,28 @@ impl<'a> Zygote<'a> {
         if modules.is_empty() { return; }
         let start = (crate::instr::count_with_workers(), crate::instr::cycles_with_workers());
         let mut fresh_learned = Vec::new();
+        let mut pending_flags: Vec<(Vec<u8>, u8)> = Vec::new();
         for (name, addr, computed) in learned {
             let need = 1u8 | if computed { 2 } else { 0 } | if addr != 0 { 4 } else { 0 };
-            let eff_computed = if let Some(flags) = self.persisted_learned.get_mut(name.as_slice()) {
-                if (*flags & need) == need {
+            let eff_computed = if let Some(&flags) = self.persisted_learned.get(name.as_slice()) {
+                if (flags & need) == need {
                     continue;
                 }
-                *flags |= need;
-                (*flags & 2) != 0
+                ((flags | need) & 2) != 0
             } else {
-                self.persisted_learned.insert(name.clone(), need);
                 computed
             };
+            pending_flags.push((name.clone(), need));
             fresh_learned.push((name, addr, eff_computed));
         }
         let (added, prepared, resolved) = crate::elab::lean_meta::absorb_learned(&mut self.cx.e, &fresh_learned, &slots);
+        // Only record a learned entry as persisted once its IR declaration is present in the zygote:
+        // a lane's own newly-defined functions arrive in `learned` before the module is installed.
+        for (name, need) in pending_flags {
+            if crate::elab::lean_meta::has_ir_decl(&mut self.cx.e, &name) {
+                *self.persisted_learned.entry(name).or_default() |= need;
+            }
+        }
         self.prepared_since_ir_release += prepared;
         if self.prepared_since_ir_release >= 64 {
             self.prepared_since_ir_release = 0;
@@ -934,15 +949,30 @@ impl<'a> Zygote<'a> {
                 self.ended.clear();
                 fs::read_dir(&dir).map_or_else(|_| Vec::new(), |files| files.map(|f| f.expect("a learned file").path()).collect())
             };
-            if !files.is_empty() && self.remaining_unpublished() > 1 {
+            let remaining = self.remaining_unpublished();
+            if !files.is_empty() && remaining > 1 {
                 self.absorb_learned(&files);
                 self.absorb_parser_reports(&files);
+                self.auto_native.step(&mut self.cx.e, remaining);
+            } else {
+                self.auto_native.poll(&mut self.cx.e, remaining);
             }
         }
         if self.info_dirty {
             self.cx.e.m.info.prepare_for_fork(&self.cx.e.m.st.names);
             self.info_dirty = false;
         }
+    }
+
+    /// Poll any completed background native-compilation batch and load it into the zygote.
+    pub(super) fn poll_auto_native(&mut self) {
+        let remaining = self.remaining_unpublished();
+        self.auto_native.poll(&mut self.cx.e, remaining);
+    }
+
+    /// Stop any in-flight auto-native compilation and clean up its temporary directory.
+    pub(super) fn shutdown_auto_native(&mut self) {
+        self.auto_native.shutdown();
     }
 
     /// Lane `lane`'s process ended: what it learned about its module, [`Zygote::absorb`] takes.

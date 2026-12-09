@@ -63,6 +63,7 @@ mod proof_runtime;
 mod proof_graph;
 pub(super) use proof_runtime::ProofRuntime;
 mod postponed;
+pub mod auto_native;
 pub mod precompiled;
 mod records;
 mod scopes;
@@ -646,10 +647,23 @@ impl<C: Core> Host for MetaHost<C> {
     /// module's.
     fn resolve(rt: &mut Rt<Self>, f: u32) -> lean_rt::interp::R<bool> {
         let work = |rt: &mut Rt<Self>| -> lean_rt::interp::R<bool> {
-            let env = match rt.host.eval_envs.last() {
-                Some(env) => env.clone(),
+            let eval_env = rt.host.eval_envs.last().cloned();
+            let env = match eval_env {
+                Some(env) => env,
                 // No module is being elaborated (the runtime's initializers).
                 None if !rt.host.has_elab() => return Ok(false),
+                None if rt.elab().module == Name::ANON => {
+                    let n = rt.fns[f as usize].name.erase();
+                    return match env::build_ir_decl(rt, n) {
+                        Some(decl) => {
+                            let ir = decl.downcast::<lean_rt::views::IrDecl>().map_err(Trap)?;
+                            rt.add_ir_decl(ir);
+                            rt.refuse_signature_errors();
+                            Ok(true)
+                        }
+                        None => Ok(false),
+                    };
+                }
                 None => {
                     let module = rt.elab().module;
                     env::environment(rt, module)?
@@ -3039,8 +3053,30 @@ pub type Learned = (Vec<lean_rt::learned::Learned>, Vec<(usize, u32)>);
 /// build regions are only released with `MADV_DONTNEED`.
 pub fn absorb_learned<C: Core>(e: &mut Elab<C>, learned: &[lean_rt::learned::Learned], slots: &[(usize, u32)]) -> (usize, usize, usize) {
     let Some(mut meta) = Meta::enter(e) else { return (0, 0, 0) };
+    let mut build_added = 0usize;
+    for (name, addr, _) in learned {
+        if *addr != 0 { continue; }
+        if meta.rt.find_encoded(name).is_some_and(|f| meta.rt.fns[f as usize].head.is_some()) {
+            continue;
+        }
+        let decoded = lean_rt::native::decode_name_obj(name);
+        if let Some(decl) = env::build_ir_decl(&mut meta.rt, decoded.borrow().erase())
+            && let Ok(ir) = decl.downcast::<lean_rt::views::IrDecl>()
+        {
+            meta.rt.add_ir_decl(ir);
+            build_added += 1;
+        }
+    }
     let (added, prepared) = meta.rt.absorb(learned);
-    (added, prepared, meta.rt.absorb_slots(slots))
+    (build_added + added, prepared, meta.rt.absorb_slots(slots))
+}
+
+pub fn has_ir_decl<C: Core>(e: &mut Elab<C>, encoded_name: &[u8]) -> bool {
+    Meta::enter(e).is_some_and(|meta| meta.rt.find_encoded(encoded_name).is_some_and(|f| meta.rt.fns[f as usize].head.is_some()))
+}
+
+pub fn native_batch(args: &[String]) {
+    auto_native::run_batch_cmd(args);
 }
 
 /// Count the images and mapped build regions a lane's process inherited from its zygote, for [`save_learned`]: its first

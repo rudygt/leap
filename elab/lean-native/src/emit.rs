@@ -1970,6 +1970,19 @@ pub struct Layout {
 /// from their IR (not in `indirect`), of a name declared once in the library. A function gets native code only from
 /// its module's image, and the library is loaded only with all its modules' images, so a caller's code is installed
 /// only with its callee's.
+/// Like [`exported`], for chunks compiled from declarations (`Source::Declarations`).
+pub fn exported_decls(chunks: &[Vec<Ref<'_, IrDecl>>], indirect: &FxHashSet<String>) -> FxHashMap<String, usize> {
+    let mut declared: FxHashMap<String, (usize, usize)> = FxHashMap::default();
+    for decls in chunks {
+        for &d in decls {
+            let head = decode_head(d);
+            if head.ext.is_some() { continue; }
+            declared.entry(name_string(head.name())).or_insert((0, head.params.len())).0 += 1;
+        }
+    }
+    declared.into_iter().filter(|(n, (count, _))| *count == 1 && !indirect.contains(n)).map(|(n, (_, arity))| (n, arity)).collect()
+}
+
 pub fn exported(modules: &[(Vec<Ref<'_, IrDecl>>, (usize, usize))], indirect: &FxHashSet<String>) -> FxHashMap<String, usize> {
     let mut declared: FxHashMap<String, (usize, usize)> = FxHashMap::default();
     for (decls, image) in modules {

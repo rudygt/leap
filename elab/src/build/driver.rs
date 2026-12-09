@@ -732,6 +732,11 @@ fn build_with(
     let mut sequential = if stripe.is_some() && lane.is_some() { Vec::new() } else { order.clone() }.into_iter();
     // The module this process built last: a lane's process leaves what it learned under its name.
     let mut built_module: Option<String> = None;
+    let mut seq_auto_native = stripe.is_none().then(|| crate::elab::lean_meta::auto_native::AutoNative::new(
+        out.to_path_buf(),
+        2,
+    ));
+    let mut seq_built = 0usize;
     while let Some(k) = match (&stripe, &mut lane) { (Some(stripe), Some(lane)) => lane.next(stripe), _ => sequential.next() } {
         let m = &layout.names[k];
         let project_imports = || layout.imports[k].iter().map(|&(j, _)| j).filter(|&j| j >= layout.deps);
@@ -1062,6 +1067,13 @@ fn build_with(
         if profiling { profile_module(m, false); }
         // `LEAP_PROFILE_META`'s profile of the module's interpreted Lean code.
         crate::elab::lean_meta::report_profile::<crate::meta::Meta>();
+        seq_built += 1;
+        if let Some(auto) = &mut seq_auto_native {
+            auto.step(&mut cx.e, order.len().saturating_sub(seq_built));
+        }
+    }
+    if let Some(auto) = &mut seq_auto_native {
+        auto.shutdown();
     }
     status.flush().expect("write status");
     drop(status);

@@ -537,6 +537,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
         zygote.drain();
         zygote.emit_progress();
         zygote.absorb();
+        zygote.poll_auto_native();
         reap_leaving(&mut leaving, &mut idle);
         let mut install_paused = false;
         let mut oom_batch: Option<Option<u64>> = None;
@@ -580,6 +581,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
             zygote.emit_progress();
             assert!(idle.is_empty() || zygote.done(), "no lane running and no module ready while some are unpublished");
             for i in idle { codes[i].get_or_insert(0); }
+            zygote.shutdown_auto_native();
             zygote.report_restores();
             if let Some(recorder) = &recorder { recorder.save(None); }
             return Fork::Parent(codes.into_iter().flatten().find(|&c| c != 0).unwrap_or(0));

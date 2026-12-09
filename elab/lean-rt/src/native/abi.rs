@@ -289,7 +289,7 @@ pub fn decode_name(bytes: &[u8]) -> Ref<'static, Name> {
 }
 
 /// [`decode_name`] as an ordinary (owned, releasable) object, for lookups.
-pub(crate) fn decode_name_obj(bytes: &[u8]) -> Obj<Name> {
+pub fn decode_name_obj(bytes: &[u8]) -> Obj<Name> {
     let mut n = Obj::<Name>::anonymous_impl();
     for c in encoded_components(bytes).0 {
         n = match c {

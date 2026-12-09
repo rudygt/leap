@@ -520,7 +520,7 @@ impl<H: Host> Rt<H> {
     }
 
     /// Look up a function by [`encode_name`]'s bytes without allocating a temporary `Name`.
-    pub(crate) fn find_encoded(&self, bytes: &[u8]) -> Option<u32> {
+    pub fn find_encoded(&self, bytes: &[u8]) -> Option<u32> {
         let mut lean_hash = 1723u64;
         for c in encoded_components(bytes).0 {
             let k = match c {

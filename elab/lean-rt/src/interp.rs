@@ -60,7 +60,7 @@ pub type Prim<H> = fn(&mut Rt<H>, &[u64]) -> R<u64>;
 
 /// How a call from IR runs a function. (`rc-check` builds call through [`Rt::call`], which checks borrowed arguments.)
 #[cfg_attr(feature = "rc-check", allow(dead_code))]
-enum Entry<H: Host> {
+pub(crate) enum Entry<H: Host> {
     /// Through [`Rt::call`].
     Slow,
     /// From its body.
@@ -1550,6 +1550,47 @@ impl<H: Host> Rt<H> {
             Err(_) => crate::name::mk_str(n, c),
         });
         self.find_name(name.borrow())
+    }
+
+    /// All function names the runtime does not run from their IR, including primitives and host
+    /// overrides not yet instantiated in `self.fns`.
+    pub fn all_not_from_ir(&self) -> rustc_hash::FxHashSet<String> {
+        let mut set: rustc_hash::FxHashSet<String> = self.not_from_ir().into_iter().collect();
+        set.extend(self.prims.0.values().flatten().map(|(s, _, _)| s.to_string()));
+        set.extend(self.overrides.0.values().flatten().map(|(s, _, _)| s.to_string()));
+        set.extend(self.specialized.0.values().flatten().map(|(s, _, _)| s.to_string()));
+        set
+    }
+
+    /// Newly-prepared interpreted IR function IDs eligible for demand-driven native compilation.
+    pub fn auto_native_candidates(&self, seen: &mut rustc_hash::FxHashSet<u32>) -> Vec<u32> {
+        let mut out = Vec::new();
+        for (i, fun) in self.fns.iter().enumerate() {
+            let f = i as u32;
+            if fun.native.is_some() || fun.host || !matches!(fun.kind, Kind::Ir) {
+                continue;
+            }
+            if !matches!(self.entry[i], Entry::Ir(_)) {
+                continue;
+            }
+            let Some(head) = fun.head.as_ref() else { continue };
+            if head.is_extern() || !head.source().is_some_and(|d| d.erase().is_persistent()) {
+                continue;
+            }
+            if seen.insert(f) {
+                out.push(f);
+            }
+        }
+        out
+    }
+
+    /// The persistent `IrDecl` of function `f`, if any.
+    pub fn ir_decl_of(&self, f: u32) -> Option<Ref<'_, crate::views::IrDecl>> {
+        let idx = f as usize;
+        if idx >= self.fns.len() { return None; }
+        let head = self.fns[idx].head.as_ref()?;
+        if head.is_extern() { return None; }
+        head.source().filter(|d| d.erase().is_persistent())
     }
 
     pub fn name_of(&self, f: u32) -> String {
