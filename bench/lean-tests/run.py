@@ -306,8 +306,19 @@ def stat_run(args, cwd, env=None, stdin=None, program=False):
     os.close(fd)
     wrapper = [sys.executable, '-I', '-c', EXIT_THROUGH] if program else []
     # Standard output and error in the order written, as the runner's `> FILE 2>&1` has them.
-    r = subprocess.run(['perf', 'stat', '-e', 'instructions:u', '-x,', '-o', stat, *wrapper, *map(str, args)], cwd=cwd, env=env,
-                       stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=900)
+    proc = subprocess.Popen(['perf', 'stat', '-e', 'instructions:u', '-x,', '-o', stat, *wrapper, *map(str, args)],
+                            cwd=cwd, env=env, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            start_new_session=True)
+    try:
+        out_bytes, _ = proc.communicate(timeout=180)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        os.remove(stat)
+        return 124, 'timeout', None
     instr = None
     try:
         for line in open(stat):
@@ -316,7 +327,7 @@ def stat_run(args, cwd, env=None, stdin=None, program=False):
     except (OSError, ValueError):
         pass
     os.remove(stat)
-    return r.returncode, r.stdout.decode(errors='replace'), instr
+    return proc.returncode, out_bytes.decode(errors='replace'), instr
 
 
 def normalize_measurements(out):
@@ -340,11 +351,18 @@ def run_stock(item):
     return {'dir': d, 'name': name, 'exit': status, 'pass': ok, 'instructions': instr, 'output': out[:4000]}
 
 
+def make_writable(root):
+    for p in (root, *root.rglob('*')):
+        if not p.is_symlink():
+            os.chmod(p, p.stat().st_mode | 0o200)
+
+
 def scratch_pile(d, tmp):
     """A copy of run pile `d`'s directory in `tmp`, which a run reads and writes as its directory: a program writes files
     beside it (`compact_closure`'s olean, the `incr_*` tests' sources), which must not reach the pinned source."""
     copy = Path(tmp) / d
     shutil.copytree(pile_dir(d), copy, symlinks=True)
+    make_writable(copy)
     return copy
 
 
@@ -365,6 +383,7 @@ def run_package(d, name, env):
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp) / name
         shutil.copytree(pile_dir(d) / name, copy, symlinks=True)
+        make_writable(copy)
         shutil.rmtree(copy / '.lake', ignore_errors=True)
         # Lean's in-tree tests/pkg/* carry relative `../../../build/release/stage*` toolchains (or none);
         # point the copied package at the v4.35.0 toolchain this lane tests.

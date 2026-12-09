@@ -443,6 +443,19 @@ impl Store {
         }
         self.inst_root(e, subst)
     }
+    /// `instantiate_rev` under `off` enclosing binders (replacing `BVar(off + i)` with `lift(subst[n - 1 - i], 0, off)`).
+    pub fn instantiate_rev_at(&mut self, e: Expr, off: u32, subst: &[Expr]) -> Expr {
+        if off == 0 {
+            return self.instantiate_rev(e, subst);
+        }
+        if subst.is_empty() || self.ex.lbr(e) <= off {
+            return e;
+        }
+        let mut cache = self.pool.take();
+        let r = self.inst_go(e, off, subst, &mut cache);
+        self.pool.give(cache);
+        r
+    }
     /// Replace `#0` by `v`.
     pub fn instantiate1(&mut self, e: Expr, v: Expr) -> Expr {
         if self.ex.lbr(e) == 0 {
@@ -665,6 +678,10 @@ impl Store {
     /// Abstract the free variables `xs`: `xs[j]` becomes `#(n - 1 - j)`
     /// at binder depth 0.
     pub fn abstract_fvars(&mut self, e: Expr, xs: &[u32]) -> Expr {
+        self.abstract_fvars_at(e, 0, xs)
+    }
+    /// Abstract the free variables `xs` under `off` enclosing binders: `xs[j]` becomes `#(off + n - 1 - j)`.
+    pub fn abstract_fvars_at(&mut self, e: Expr, off: u32, xs: &[u32]) -> Expr {
         if xs.is_empty() || !self.ex.has_fvar(e) {
             return e;
         }
@@ -673,7 +690,7 @@ impl Store {
             return e;
         }
         let mut cache = self.pool.take();
-        let r = self.abs_go(e, 0, xs, lower_bound, &mut cache);
+        let r = self.abs_go(e, off, xs, lower_bound, &mut cache);
         self.pool.give(cache);
         r
     }

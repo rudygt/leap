@@ -1017,10 +1017,7 @@ impl Storage {
                 || bound < u32::from(FREE_SAT)
                 || prev_id.is_some_and(|prev| id <= prev)
             {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "invalid free_bounds entry",
-                ));
+                return Err(crate::flat::bad("invalid free_bounds entry"));
             }
             storage.free_bounds.push([id, bound]);
             prev_id = Some(id);
@@ -1071,7 +1068,7 @@ impl Storage {
     }
 
     pub(crate) fn packed_uncached(&self, i: usize) -> PackedNode {
-        self.packed.with_uncached(i, |p| *p)
+        *self.packed.get_uncached(i).as_ref()
     }
 
     pub(crate) fn extra_len(&self) -> usize {
@@ -1079,7 +1076,7 @@ impl Storage {
     }
 
     pub(crate) fn extra_uncached(&self, i: usize) -> [u32; 2] {
-        self.extra.with_uncached(i, |&p| p)
+        *self.extra.get_uncached(i).as_ref()
     }
 
     pub(crate) fn level_args_len(&self) -> usize {
@@ -1087,7 +1084,7 @@ impl Storage {
     }
 
     pub(crate) fn level_args_uncached(&self, i: usize) -> u32 {
-        self.level_args.with_uncached(i, |&w| w)
+        *self.level_args.get_uncached(i).as_ref()
     }
 
     pub(crate) fn wide_masks_len(&self) -> usize {
@@ -1095,23 +1092,23 @@ impl Storage {
     }
 
     pub(crate) fn wide_masks_uncached(&self, i: usize) -> u64 {
-        self.wide_masks.with_uncached(i, |&w| w)
+        *self.wide_masks.get_uncached(i).as_ref()
     }
 
     pub(crate) fn nats_len(&self) -> usize {
         self.nats.len()
     }
 
-    pub(crate) fn with_nat_uncached<R>(&self, i: usize, f: impl FnOnce(&BigUint) -> R) -> R {
-        self.nats.with_uncached(i, |n| f(n))
+    pub(crate) fn nat_uncached(&self, i: usize) -> crate::storage::EntryRef<'_, Arc<BigUint>> {
+        self.nats.get_uncached(i)
     }
 
     pub(crate) fn strs_len(&self) -> usize {
         self.strs.len()
     }
 
-    pub(crate) fn with_str_uncached<R>(&self, i: usize, f: impl FnOnce(&str) -> R) -> R {
-        self.strs.with_uncached(i, |s| f(s))
+    pub(crate) fn str_uncached(&self, i: usize) -> crate::storage::EntryRef<'_, Arc<String>> {
+        self.strs.get_uncached(i)
     }
 
     #[cfg(test)]
@@ -1272,8 +1269,8 @@ impl Storage {
 
     /// Uncached total node read for snapshot encoding without populating decoded page caches.
     pub(crate) fn unpack_uncached(&self, e: u32) -> Node {
-        let p = self.packed.with_uncached(e as usize, |p| *p);
-        match p.decode_view(|idx| self.extra.with_uncached(idx as usize, |&x| x)) {
+        let p = *self.packed.get_uncached(e as usize).as_ref();
+        match p.decode_view(|idx| *self.extra.get_uncached(idx as usize).as_ref()) {
             NodeView::Bound(i) => Node::Bound(i),
             NodeView::Free(i) => Node::Free(i),
             NodeView::Sort(l) => Node::Sort(l),
@@ -1282,11 +1279,11 @@ impl Storage {
                     ConstLevelsTag::Empty => Vec::new(),
                     ConstLevelsTag::Single(l) => vec![l],
                     ConstLevelsTag::Pooled(off) => {
-                        let len = self.level_args.with_uncached(off, |&n| n) as usize;
+                        let len = *self.level_args.get_uncached(off).as_ref() as usize;
                         let mut out = Vec::with_capacity(len);
                         let mut i = 0;
                         while i < len {
-                            out.push(self.level_args.with_uncached(off + 1 + i, |&l| l));
+                            out.push(*self.level_args.get_uncached(off + 1 + i).as_ref());
                             i += 1;
                         }
                         out
@@ -1299,8 +1296,8 @@ impl Storage {
             NodeView::Pi(d, b) => Node::Pi(d, b),
             NodeView::Let(t, v, b) => Node::Let(t, v, b),
             NodeView::Proj(n, i, s) => Node::Proj(n, i, s),
-            NodeView::Nat => Node::Nat(self.nats.with_uncached(p.a as usize, Arc::clone)),
-            NodeView::Str => Node::Str(self.strs.with_uncached(p.a as usize, Arc::clone)),
+            NodeView::Nat => Node::Nat(Arc::clone(self.nats.get_uncached(p.a as usize).as_ref())),
+            NodeView::Str => Node::Str(Arc::clone(self.strs.get_uncached(p.a as usize).as_ref())),
         }
     }
 
@@ -2084,11 +2081,11 @@ impl Storage {
         let include_base = self.base_len == 0
             || ((a as usize) < self.base_len && (b as usize) < self.base_len);
         let mut next = if include_base {
-            self.hints.heads.get(&tag)
+            self.hints.heads.get(&tag).copied()
         } else {
-            self.hints.heads.get_local(&tag)
+            self.hints.heads.get_local(&tag).copied()
         };
-        while let Some(&id) = next {
+        while let Some(id) = next {
             if let Some(&p) = self.packed.try_get(id as usize)
                 && p.kind == kind
                 && p.a == a
@@ -2096,7 +2093,7 @@ impl Storage {
             {
                 return Some(id);
             }
-            next = self.hints.previous.get(&id);
+            next = self.hints.previous.get(&id).copied();
         }
         if include_base && let Some(packed_hints) = self.hints.packed.as_ref() {
             let node = match kind {
@@ -2134,15 +2131,15 @@ impl Storage {
     fn intern_bound(&mut self, i: u32) -> Option<u32> {
         let hash = crate::verified_node_eq::mix_hint(1, u64::from(i));
         let tag = hash as u32;
-        let mut next = self.hints.heads.get(&tag);
-        while let Some(&id) = next {
+        let mut next = self.hints.heads.get(&tag).copied();
+        while let Some(id) = next {
             if let Some(&p) = self.packed.try_get(id as usize)
                 && p.kind == PackedKind::Bound
                 && p.a == i
             {
                 return Some(id);
             }
-            next = self.hints.previous.get(&id);
+            next = self.hints.previous.get(&id).copied();
         }
         if let Some(packed_hints) = self.hints.packed.as_ref() {
             let node = Node::Bound(i);

@@ -1,13 +1,12 @@
 //! The in-memory side of a snapshot: freezing a quiescent input into a [`Frozen`] base, thawing inputs from one,
 //! and the input a loaded image gives.
-use super::decode::*;
 use crate::{
     arena::{Arena, Interner},
     env::{Decl, Environment, NameKey},
     flat::{Image, *},
     parse::Input,
     scope_backend::{FrozenStorage, Storage},
-    storage::{Base, Decoder, Map},
+    storage::{Base, Map, PageRecord},
     term::{Terms, Univ, Universes},
 };
 use std::{io, num::NonZeroUsize, sync::Arc};
@@ -92,7 +91,7 @@ pub(super) fn freeze_within(mut input: Input, budget: usize) -> Result<Arc<Froze
 }
 
 /// A refused freeze's error.
-fn refused(message: &str) -> io::Error {
+pub(crate) fn refused(message: &str) -> io::Error {
     io::Error::other(message)
 }
 
@@ -150,16 +149,16 @@ pub fn thaw(base: &Arc<Frozen>, threads: NonZeroUsize) -> Input {
 
 /// The input over a loaded image: its records read through the image's pages, its maps over the image's tables.
 pub(super) fn from_image(image: Arc<Image>, threads: NonZeroUsize) -> io::Result<Input> {
-    let packed = Arena::from_base(base::<_, PackedNodes>(image.clone(), image.records(PACKED_NODES)));
-    let extra = Arena::from_base(base::<_, Extras>(image.clone(), image.records(EXTRA)));
-    let level_args = Arena::from_base(base::<_, LevelArgs>(image.clone(), image.records(LEVEL_ARGS)));
-    let wide_masks = Arena::from_base(base::<_, WideMasks>(image.clone(), image.records(WIDE_MASKS)));
-    let nats = Arena::from_base(base::<_, Nats>(image.clone(), image.records(NATS)));
-    let strs = Arena::from_base(base::<_, Strs>(image.clone(), image.records(STRS)));
+    let packed = Arena::from_base(base(image.clone(), image.records(PACKED_NODES)));
+    let extra = Arena::from_base(base(image.clone(), image.records(EXTRA)));
+    let level_args = Arena::from_base(base(image.clone(), image.records(LEVEL_ARGS)));
+    let wide_masks = Arena::from_base(base(image.clone(), image.records(WIDE_MASKS)));
+    let nats = Arena::from_base(base(image.clone(), image.records(NATS)));
+    let strs = Arena::from_base(base(image.clone(), image.records(STRS)));
     let hints = crate::hint_index::HintIndex::new(image.clone());
-    let levels = Arena::from_base(base::<_, Levels>(image.clone(), image.records(LEVELS)));
+    let levels = Arena::from_base(base(image.clone(), image.records(LEVELS)));
     let level_map = Map::from_mapped_hash(
-        base::<_, LevelEntries>(image.clone(), image.records(LEVELS)),
+        base(image.clone(), image.records(LEVELS)),
         crate::storage::packed::HashSlots::new(&image, LEVEL_TABLE),
     );
     let mut terms = Terms::new();
@@ -178,18 +177,18 @@ pub(super) fn from_image(image: Arc<Image>, threads: NonZeroUsize) -> io::Result
         levels,
         map: Interner::from_base(level_map),
     };
-    let names = Arena::from_base(base::<_, Displays>(image.clone(), image.records(NAMES)));
-    let name_keys = Arena::from_base(base::<_, NameKeys>(image.clone(), image.records(NAMES)));
+    let names = Arena::from_base(base(image.clone(), image.records(NAMES)));
+    let name_keys = Arena::from_base(base(image.clone(), image.records(NAMES)));
     let name_map = Map::from_mapped_hash(
-        base::<_, DisplayEntries>(image.clone(), image.records(NAMES)),
+        base(image.clone(), image.records(NAMES)),
         crate::storage::packed::HashSlots::new(&image, DISPLAY_TABLE),
     );
     let name_intern = Map::from_mapped_hash(
-        base::<_, NameEntries>(image.clone(), image.records(NAMES)),
+        base(image.clone(), image.records(NAMES)),
         crate::storage::packed::HashSlots::new(&image, NAME_TABLE),
     );
     let decls = Map::from_mapped_dense(
-        base::<_, DeclEntries>(image.clone(), image.records(DECLS)),
+        base(image.clone(), image.records(DECLS)),
         crate::storage::packed::DenseIndex::new(&image, DECL_INDEX),
     );
     let mut input = Input::new(threads);
@@ -200,7 +199,7 @@ pub(super) fn from_image(image: Arc<Image>, threads: NonZeroUsize) -> io::Result
     Ok(input)
 }
 
-/// The `len` records of `image` that `D` decodes, as a base.
-pub(super) fn base<T, D: Decoder<T>>(image: Arc<Image>, len: usize) -> Base<T> {
-    Base::from_packed(len, crate::storage::page_cache::Pages::new::<D>(image, len))
+/// The `len` records of `image` that `T::decode` reads, as a base.
+pub(super) fn base<T: PageRecord>(image: Arc<Image>, len: usize) -> Base<T> {
+    Base::from_packed(len, crate::storage::page_cache::Pages::new(image, len))
 }

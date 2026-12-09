@@ -28,7 +28,8 @@ cd "$tree"
 # One generation of the shared data for every shard, pinned for this process: the newest one the revision reads
 # (shared_newest_for: a landing that changed the formats after the candidate merged main publishes a generation it
 # cannot read).
-gen=$(source "$lib" && REMOTE_SHARED_GENERATION=$(shared_newest_for "$sha") && shared_pin > /dev/null && echo "$SHARED_PINNED")
+gen=$(source "$lib" && shared_series "$HOME/code/leap" "$sha" && REMOTE_SHARED_GENERATION=$(shared_newest_for "$sha") && shared_pin > /dev/null &&
+  echo "$SHARED_PINNED")
 # Ensure pre-packed shard archives exist once before both shards launch in parallel.
 "$here/stateless-archives.sh" "$sha" "$gen" > "$out/archives.log" 2>&1
 shard() {

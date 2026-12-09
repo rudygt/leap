@@ -51,6 +51,18 @@ fn record_name(
     }
 }
 
+fn record_known_name(
+    walk_names: &mut Vec<Name>,
+    seen_names: &mut FxHashSet<Name>,
+    needed: &mut FxHashSet<Name>,
+    missing: &mut usize,
+    slot: Option<Name>,
+) {
+    if let Some(name) = slot {
+        record_name(walk_names, seen_names, needed, missing, name);
+    }
+}
+
 fn record_known_names(
     walk_names: &mut Vec<Name>,
     seen_names: &mut FxHashSet<Name>,
@@ -60,9 +72,7 @@ fn record_known_names(
 ) {
     let mut i = 0;
     while i < slots.len() && *missing != 0 {
-        if let Some(name) = slots[i] {
-            record_name(walk_names, seen_names, needed, missing, name);
-        }
+        record_known_name(walk_names, seen_names, needed, missing, slots[i]);
         i += 1;
     }
 }

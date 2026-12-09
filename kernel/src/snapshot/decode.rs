@@ -5,35 +5,34 @@ use crate::scope_backend::{
     ALL_VARIABLES, ConstLevelsTag, MaskTag, PackedKind, PackedNode,
 };
 
-/// One page-cache decoder per base `from_image` makes: `Site` decodes records of type `T` with `decode` and
-/// charges their footprint.
-macro_rules! decoders {
-    ($($site:ident: $t:ty = $decode:ident;)*) => {$(
-        pub(super) struct $site;
-        impl Decoder<$t> for $site {
-            fn decode(image: &Image, i: usize) -> $t {
+/// Page-cache record decoding for each base `from_image` constructs: `T` decodes records of its section with `decode`
+/// and charges their footprint.
+macro_rules! page_records {
+    ($($t:ty = $decode:ident;)*) => {$(
+        impl PageRecord for $t {
+            fn decode(image: &Image, i: usize) -> Self {
                 $decode(image, i)
             }
-            fn decoded_bytes(page: &[$t]) -> usize {
+            fn decoded_bytes(page: &[Self]) -> usize {
                 pages::decoded_bytes(page)
             }
         }
     )*};
 }
-decoders! {
-    PackedNodes: PackedNode = decode_packed_node;
-    Extras: [u32; 2] = decode_extra;
-    LevelArgs: u32 = decode_level_arg;
-    WideMasks: u64 = decode_wide_mask;
-    Nats: Arc<BigUint> = decode_nat;
-    Strs: Arc<String> = decode_str;
-    Levels: Univ = decode_level;
-    LevelEntries: (Univ, u32) = decode_level_entry;
-    Displays: Arc<str> = decode_display;
-    NameKeys: NameKey = decode_name;
-    DisplayEntries: (Arc<str>, u32) = decode_display_entry;
-    NameEntries: (NameKey, u32) = decode_name_entry;
-    DeclEntries: (u32, Arc<Decl>) = decode_decl_entry;
+page_records! {
+    PackedNode = decode_packed_node;
+    [u32; 2] = decode_extra;
+    u32 = decode_level_arg;
+    u64 = decode_wide_mask;
+    Arc<BigUint> = decode_nat;
+    Arc<String> = decode_str;
+    Univ = decode_level;
+    (Univ, u32) = decode_level_entry;
+    Arc<str> = decode_display;
+    NameKey = decode_name;
+    (Arc<str>, u32) = decode_display_entry;
+    (NameKey, u32) = decode_name_entry;
+    (u32, Arc<Decl>) = decode_decl_entry;
 }
 
 fn record(image: &Image, section: usize, width: usize, i: usize) -> &[u32] {

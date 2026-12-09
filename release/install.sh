@@ -4,10 +4,12 @@
 #   curl -fsSL https://leap.mitscha-baude.at/install.sh | sh -s -- v0.1.0
 # A release is a leap toolchain for one Lean version (LEAN, e.g. 4.35.0, from the site's tags.txt). It downloads the
 # release's tarball, checks it against the release's SHA256SUMS, unpacks it into $LEAP_HOME/toolchains/LEAN/TAG, makes
-# it $LEAP_HOME/current, links its toolchain set where leap reads it (~/.cache/leap/toolchains/leanprover--lean4---vLEAN),
-# puts `leap` in $LEAP_HOME/bin and that directory on PATH in new shells (the user's POSIX shell profiles, and fish's
-# conf.d), and, with elan installed and a release that has `lean` and `lake`, links it as the elan toolchain `leap`.
-# Then `leap build` in a project on that Lean version builds it, as `lake build` does. Releases an earlier install put
+# it $LEAP_HOME/current when LEAN is the newest line installed, and links its toolchain set where leap reads it
+# (~/.cache/leap/toolchains/leanprover--lean4---vLEAN). It installs the site's version-free front (front.sh) as
+# $LEAP_HOME/bin/leap, which runs each project's Lean version's toolchain, and as the `lean`, `lake` and `leap` of
+# $LEAP_HOME/front/bin; puts $LEAP_HOME/bin on PATH in new shells (the user's POSIX shell profiles, and fish's conf.d),
+# and, with elan installed, links $LEAP_HOME/front as the elan toolchain `leap`. Then `leap build` in a project on a
+# Lean version leap has builds it, as `lake build` does. Releases an earlier install put
 # in $LEAP_HOME/releases/TAG (all of Lean 4.35.0) move to $LEAP_HOME/toolchains/4.35.0/TAG.
 # leap needs Linux on x86_64 with AVX2 (x86-64-v3), git, a C compiler (`cc`, for projects with C code) and `nm`.
 set -eu
@@ -63,10 +65,22 @@ tar -C "$dir.tmp" -xzf "$tmp/$name.tar.gz"
 rm -rf "$dir"
 mv "$dir.tmp/$name" "$dir"
 rmdir "$dir.tmp"
-ln -sfn "toolchains/$lean/$tag" "$home/current"
-ln -sfn ../current/bin/leap "$home/bin/leap"
+# current is the newest line installed: it moves to this release unless that is of an older Lean version.
+current_lean=$(readlink "$home/current" 2> /dev/null | cut -d/ -f2)
+if [ -z "$current_lean" ] || [ "$(printf '%s\n%s\n' "$current_lean" "$lean" | sort -V | tail -n 1)" = "$lean" ]; then
+  ln -sfn "toolchains/$lean/$tag" "$home/current"
+fi
 mkdir -p "$HOME/.cache/leap/toolchains"
 ln -sfn "$dir/toolchain" "$HOME/.cache/leap/toolchains/$toolchain"
+
+# The front, written beside its place and renamed into it (an earlier install's bin/leap was a link into current).
+curl -fsSL -o "$home/bin/leap.tmp" "$url/front.sh" || fail "could not download $url/front.sh"
+chmod 755 "$home/bin/leap.tmp"
+mv -f "$home/bin/leap.tmp" "$home/bin/leap"
+mkdir -p "$home/front/bin"
+for command in leap lean lake; do
+  ln -sfn ../../bin/leap "$home/front/bin/$command"
+done
 
 # leap's bin on PATH in new shells: a line in each POSIX shell profile the user has (~/.profile only when there is no
 # other profile and no fish), and fish's own conf.d file when fish is the login shell or configured.
@@ -91,8 +105,8 @@ if [ -z "$changed" ]; then
 fi
 case ${SHELL:-} in *fish) now="fish_add_path $home/bin" ;; *) now=$line ;; esac
 
-# A release with `lean` and `lake` is an elan toolchain: linked as `leap`, so that editors run leap's language server
-# in a project whose active elan toolchain is `leap`.
+# The front is an elan toolchain: linked as `leap`, so that editors run leap's language server, of the project's Lean
+# version, in a project whose active elan toolchain is `leap`.
 # `leap update` runs this under leap's launcher, whose ELAN_HOME is the release's own elan directory (for Lake): the
 # user's elan is the one outside $LEAP_HOME.
 case ${ELAN_HOME:-} in "$home"/*) unset ELAN_HOME ;; esac
@@ -100,10 +114,10 @@ elan=$(command -v elan 2> /dev/null || true)
 if [ -z "$elan" ] && [ -x "${ELAN_HOME:-$HOME/.elan}/bin/elan" ]; then
   elan="${ELAN_HOME:-$HOME/.elan}/bin/elan"
 fi
-if [ -n "$elan" ] && [ -x "$home/current/bin/lean" ]; then
+if [ -n "$elan" ]; then
   # An earlier install's link (an upgrade, a re-run) is replaced: elan refuses to link over one.
   "$elan" toolchain uninstall leap > /dev/null 2>&1 || true
-  "$elan" toolchain link leap "$home/current" > /dev/null
+  "$elan" toolchain link leap "$home/front" > /dev/null
   echo "Linked it as the elan toolchain \`leap\`: \`elan override set leap\` in a project makes its editor use leap."
 fi
 echo "Installed leap $tag in $dir: \`leap build\` in a Lean $lean project builds it."

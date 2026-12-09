@@ -1137,7 +1137,7 @@ impl Store {
             generation: _,
             verdict_known: _,
         } = self;
-        let (um_base_len, _, um_tail_len, _) = u.map.allocation_counts();
+        let (um_base_len, um_tail_len) = u.map.entry_counts();
         u.levels.len() * std::mem::size_of::<crate::term::Univ>()
             + (um_base_len + um_tail_len) * (std::mem::size_of::<(crate::term::Univ, Level)>() + 1)
             + map(level_eqs)
@@ -2544,7 +2544,7 @@ impl<'a> Engine<'a> {
                     _ => {}
                 }
             }
-            self.s.sparse_bytes += vars.capacity() * std::mem::size_of::<u32>();
+            self.s.sparse_bytes += vars.len() * std::mem::size_of::<u32>();
             self.s.exact_vars.insert(e, vars);
         }
     }
@@ -2646,7 +2646,7 @@ impl<'a> Engine<'a> {
         let canonical = match self.s.sparse_envs.get(&key) {
             Some(&canonical) => canonical,
             None => {
-                self.s.sparse_bytes += key.1.capacity() * std::mem::size_of::<(u32, V)>();
+                self.s.sparse_bytes += key.1.len() * std::mem::size_of::<(u32, V)>();
                 let canonical = self.prune_sparse(env, &key.1);
                 self.s.sparse_envs.insert(key, canonical);
                 canonical
@@ -3894,7 +3894,7 @@ impl<'a> Engine<'a> {
         let Val::Str(e) = self.view().val(s) else {
             unreachable!("string_list of a non-string")
         };
-        let text = self.view().str_literal(e).to_owned();
+        let chars: Vec<char> = self.view().str_literal(e).chars().collect();
         let (char_, nil, cons, of_nat, _) = self.string_parts()?;
         let char_ty = self.named(char_, &[]);
         let nil = self.named(nil, &[0]);
@@ -3902,8 +3902,10 @@ impl<'a> Engine<'a> {
         let of_nat = self.named(of_nat, &[]);
         let mut list = self.apply(nil, char_ty)?;
         let cons = self.apply(cons, char_ty)?;
-        for c in text.chars().rev() {
-            let code = self.nat(BigUint::from(c as u32));
+        let mut i = chars.len();
+        while i > 0 {
+            i -= 1;
+            let code = self.nat(BigUint::from(chars[i] as u32));
             let ch = self.apply(of_nat, code)?;
             let partial = self.apply(cons, ch)?;
             list = self.apply(partial, list)?;
@@ -4018,7 +4020,7 @@ impl<'a> Engine<'a> {
     fn observe_whnf(&mut self, v: V, name: Name, start: usize) -> Result<V> {
         if self.admission.head == Some(name)
             && start >= self.admission.observe_at.saturating_add(128 * 1024)
-            && start < 1024 * 1024 && self.s.size() < 160 * 1024 * 1024
+            && start < 1024 * 1024 && self.s.live_size() < 100 * 1024 * 1024
         {
             return self.scoped_whnf(v);
         }
@@ -6748,53 +6750,53 @@ impl<'a> Engine<'a> {
             return self.conv_types(vt, tv);
         }
         let saved_d = self.d;
-        let mut env = ROOT;
-        let mut v = value;
-        let mut t = ty;
-        let mut all_same = true;
-        let mut doms = SmallVec::<[(V, EnvId, Expr); 8]>::new();
-        let res = (|| -> Result<bool> {
-            loop {
-                let (a, body, b, tb) = {
-                    let pv = self.view().packed(v);
-                    let pt = self.view().packed(t);
-                    if pv.kind() != PackedKind::Lam || pt.kind() != PackedKind::Pi {
-                        break;
-                    }
-                    let (a, body) = pv.binary();
-                    let (b, tb) = pt.binary();
-                    (a, body, b, tb)
-                };
-                if self.depth + (self.d - saved_d) >= self.depth_limit {
-                    return Err(self.fail_depth_limit());
-                }
-                if !all_same || a != b {
-                    let dt = self.infer(true, env, a)?;
-                    self.source_sort_level(dt, env, a)?;
-                }
-                let dv = self.eval(env, a)?;
-                if a != b {
-                    all_same = false;
-                    doms.push((dv, env, b));
-                }
-                let x = self.fresh(self.d, dv);
-                self.d += 1;
-                env = self.extend(env, x);
-                v = body;
-                t = tb;
-            }
-            let vt = self.infer(true, env, v)?;
-            for &(dv, denv, b) in &doms {
-                let bv = self.eval(denv, b)?;
-                if !self.conv_types(dv, bv)? {
-                    return Ok(false);
-                }
-            }
-            let tv = self.eval(env, t)?;
-            self.conv_types(vt, tv)
-        })();
+        let res = self.check_value_binders(value, ty, saved_d);
         self.d = saved_d;
         res
+    }
+
+    fn check_value_binders(&mut self, mut v: Expr, mut t: Expr, saved_d: u32) -> Result<bool> {
+        let mut env = ROOT;
+        let mut all_same = true;
+        let mut doms = SmallVec::<[(V, EnvId, Expr); 8]>::new();
+        loop {
+            let (a, body, b, tb) = {
+                let pv = self.view().packed(v);
+                let pt = self.view().packed(t);
+                if pv.kind() != PackedKind::Lam || pt.kind() != PackedKind::Pi {
+                    break;
+                }
+                let (a, body) = pv.binary();
+                let (b, tb) = pt.binary();
+                (a, body, b, tb)
+            };
+            if self.depth + (self.d - saved_d) >= self.depth_limit {
+                return Err(self.fail_depth_limit());
+            }
+            if !all_same || a != b {
+                let dt = self.infer(true, env, a)?;
+                self.source_sort_level(dt, env, a)?;
+            }
+            let dv = self.eval(env, a)?;
+            if a != b {
+                all_same = false;
+                doms.push((dv, env, b));
+            }
+            let x = self.fresh(self.d, dv);
+            self.d += 1;
+            env = self.extend(env, x);
+            v = body;
+            t = tb;
+        }
+        let vt = self.infer(true, env, v)?;
+        for &(dv, denv, b) in &doms {
+            let bv = self.eval(denv, b)?;
+            if !self.conv_types(dv, bv)? {
+                return Ok(false);
+            }
+        }
+        let tv = self.eval(env, t)?;
+        self.conv_types(vt, tv)
     }
 
     /// Whether a store level is definitionally zero.
@@ -7661,7 +7663,7 @@ mod tests {
         let before = engine.s.size();
         engine.key_env(env, term).ok().unwrap();
         assert!(engine.s.size() >= before + engine.s.sparse_bytes);
-        let expected_sparse_bytes = engine.s.exact_vars[&term].capacity() * std::mem::size_of::<u32>()
+        let expected_sparse_bytes = engine.s.exact_vars[&term].len() * std::mem::size_of::<u32>()
             + std::mem::size_of::<(u32, V)>();
         assert_eq!(engine.s.sparse_bytes, expected_sparse_bytes);
         assert!(!engine.s.exact_vars.is_empty());

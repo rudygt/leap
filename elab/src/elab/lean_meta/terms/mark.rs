@@ -60,6 +60,12 @@ fn cache<C: Core>(rt: &mut Rt<H<C>>, cell: Ref<StRef<Map>>, e: E, value: Obj<lea
 
 /// Native `Lean.Meta.Grind.isMarkedSubsingletonApp`: `App (App (Const `Lean.Grind.nestedProof|`Lean.Grind.nestedDecidable _) _) _`.
 fn is_marked_subsingleton_app<C: Core>(rt: &mut Rt<H<C>>, e: E) -> R<bool> {
+    let er = e.erase();
+    if !er.is_external() {
+        if er.obj_tag() != APP { return Ok(false); }
+    } else if let Some((k, _)) = er.external_word() && k & 0xff == super::super::handles::K_EXPR {
+        if super::super::handles::handle_tag(k) != APP { return Ok(false); }
+    }
     let ExprView::App(a) = e.view(rt)? else { return Ok(false); };
     let f1 = a.fn_(rt)?;
     let ExprView::App(b) = f1.view(rt)? else { return Ok(false); };

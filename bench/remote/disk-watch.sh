@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # disk-watch.sh: the free disk of every running Boat VM (the pool's, and the workers' own and the kernel team's, which
-# remote/vms.tsv lists with their owners), run every 10 minutes by disk-watch.timer. A full disk fails every job on the VM and stops Boat's
+# remote/vms.tsv lists with their owners and threads), run every 10 minutes by disk-watch.timer. A full disk fails every job on the VM and stops Boat's
 # snapshots of it, so a VM below its low line of free GB is reported (low: by its cores, so by its machine type and disk: 8 GB on
 # a default VM (79 GB disk), 12 on a large one (147 GB), 25 on an xlarge (294 GB); near a full disk, where a job's
-# scratch has run it down past what the lease's trim to 40-60 GB free leaves): a POST of its owner (the worker, or pool, or kernel), free GB
-# and biggest directories to the infra agent's webhook (~/.config/leap-disk-watch/webhook), which messages the owner.
+# scratch has run it down past what the lease's trim to 40-60 GB free leaves), with its free GB and biggest directories: a
+# pool VM to the infra agent's webhook (~/.config/leap-disk-watch/webhook), which frees it, and any other VM to the thread
+# that uses it (vms.tsv's third column; an event in its inbox and a wake, lib.sh's thread_event), which prunes its own disk.
 # Before that, the watch clears leap-elab's rebuildable caches there itself (CACHES: whole directories, made again on
 # use; its native objects stay, whose compilation takes minutes), between jobs: while it holds every slot's lease lock
 # of the VM (a pool VM's slots, a worker's own VM's) and no leap or leap-elab runs there. A VM it cleared is reported
@@ -75,9 +76,16 @@ for id in $( { awk '$1 ~ /^bx_/ {print $1}' "$R/pool.tsv"; worker_vms; cat "$IDL
   [ -z "$(find "$R/disk-watch/$id" -newermt "-$REPEAT seconds" 2>/dev/null)" ] || continue
   top=$(vm_ssh_for 180 "$id" 'du -xh --max-depth=3 /home/agent /tmp 2> /dev/null | sort -h | tail -12' 2>/dev/null)
   touch "$R/disk-watch/$id"
-  alerts+=("$(jq -nc --arg vm "$id" --arg owner "$(owner "$id")" --argjson free "$free" --arg cleared "$cleared" --arg top "$top" \
+  alert=$(jq -nc --arg vm "$id" --arg owner "$(owner "$id")" --argjson free "$free" --arg cleared "$cleared" --arg top "$top" \
     --argjson used "$used" --arg note "$([ "$cores" -le 8 ] && [ "$used" -gt "$LARGE_USED" ] && [ "$(owner "$id")" != pool ] && echo "a large VM above $LARGE_USED GB used cannot resume after an idle stop, so it stays up (paid) until pruned below")" \
-    '{vm: $vm, owner: $owner, freeGB: $free, usedGB: $used, note: $note, clearedCaches: $cleared, biggest: $top}')")
+    '{vm: $vm, owner: $owner, freeGB: $free, usedGB: $used, note: $note, clearedCaches: $cleared, biggest: $top}')
+  if [ "$(owner "$id")" = pool ]; then
+    alerts+=("$alert")
+  else
+    thread=$(awk -F'\t' -v id="$id" '$1 == id {print $3; exit}' "$VMS")
+    [ -z "$thread" ] || thread_event "$thread" "disk-$id" "$(jq -c '{job: "disk-watch", kind: "lowDisk"} + . + {message: ("Your VM " + .vm +
+      " is low on disk (" + (.freeGB | tostring) + " GB free, " + (.usedGB | tostring) + " GB used): free what you no longer need among its biggest directories (biggest; clearedCaches: the rebuildable leap-elab caches the watch removed). ~/code/leap-scratch'"'"'s shared roots (verif-elab, snap, deps, …) are synced shared data your jobs need, not your own files.")}' <<< "$alert")"
+  fi
 done
 [ ${#alerts[@]} = 0 ] || printf '%s\n' "${alerts[@]}" | jq -sc '{lowDisk: .}' |
   curl -sS -o /dev/null -X POST -H 'content-type: application/json' --data-binary @- "$hook"

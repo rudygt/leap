@@ -57,7 +57,7 @@ impl Meta {
                 }
                 self.seen_cache_gen.set(epoch);
             }
-            let idx = (n.0.wrapping_mul(0x9E37_79B9) >> 22) as usize;
+            let idx = (n.0.wrapping_mul(0x9E37_79B9) >> 20) as usize;
             let slot = &self.seen_cache[idx];
             let (k, g, packed) = slot.get();
             if k == n.0 && g == epoch {

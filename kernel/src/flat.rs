@@ -41,6 +41,13 @@ pub(crate) type Backing = Arc<dyn AsRef<[u8]> + Send + Sync>;
 #[derive(Clone)]
 pub(crate) struct Mapped(Backing);
 
+impl Mapped {
+    /// Wrap a caller-supplied backing at the OS boundary.
+    pub(crate) fn new(backing: Backing) -> Self {
+        Self(backing)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum Data {
     U32(Arc<Vec<u32>>),
@@ -284,7 +291,7 @@ impl Image {
     /// Validate a base's envelope and section directory. Its sections are
     /// ranges of `backing`, which must start 8-byte aligned and must not change.
     pub(crate) fn load(backing: Backing, source: (u64, u64)) -> io::Result<Arc<Self>> {
-        Self::from_mapped(Mapped(backing), source)
+        Self::from_mapped(Mapped::new(backing), source)
     }
     /// `load`'s checks and assembly over the backing as the sections hold it.
     fn from_mapped(mapped: Mapped, source: (u64, u64)) -> io::Result<Arc<Self>> {

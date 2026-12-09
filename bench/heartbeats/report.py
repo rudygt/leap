@@ -14,6 +14,7 @@ side has and the other lacks, per module; and the modules whose commands' lines 
 divergence, not joined). G3: the rows whose heartbeats differ between the duper shard (the default lanes) and the
 heartbeat-lanes shard (the same build in one lane)."""
 import json
+import os
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -22,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from stock_key import key  # noqa: E402
 
 out = Path(sys.argv[1])
-S = Path.home() / 'code/leap-scratch'
+S = Path(os.environ.get('SCRATCH', Path.home() / 'code/leap-scratch'))
 STOCK = S / 'hb-stock'
 TIMEOUTS = ('timeout', 'tc-timeout')
 

@@ -421,12 +421,10 @@ function series() {
     const xs = PS.map(s => get(r, s.key));
     return xs.every(x => x != null && isFinite(x)) ? { ...at(r), v: geomean(xs), per: xs } : null;
   }).filter(Boolean);
-  // Wall times: each validation's full builds (files[P].wall), and the earlier daily ground-truth runs.
-  const wallRows = [...DATA.validate, ...DATA.wall].sort((a, b) => a.time < b.time ? -1 : 1);
+  // Wall times: each validation's full builds (files[P].wall), against stock's on the same CPU and VM type.
   const spanOf = (r, k) => r.files[k] && r.files[k].span && r.files[k].stockSpan / r.files[k].span;
-  const wallOf = (r, k) => { const w = r.source === 'validate' ? r.files[k] && r.files[k].wall && { ours: r.files[k].wall.ours, stock: r.files[k].wall.stock }
-    : r.projects[k] && { ours: r.projects[k].oursWall, stock: r.projects[k].stockWall }; return w && w.ours && w.stock ? w.stock / w.ours : null; };
-  const wallNote = (r, k) => r.source === 'validate' ? (r.files[k] && r.files[k].wall && r.files[k].wall.machine) || '' : 'daily run';
+  const wallOf = (r, k) => { const w = r.files[k] && r.files[k].wall; return w && w.ours && w.stock ? w.stock / w.ours : null; };
+  const wallNote = (r, k) => (r.files[k] && r.files[k].wall && r.files[k].wall.machine) || '';
   const memOf = (r, k) => r.files[k] && r.files[k].peakAnon && r.files[k].stockPeakAnon && r.files[k].peakAnon / r.files[k].stockPeakAnon;
   // The memory milestone (bench/memory-milestone/run.sh): leap's cold all-Mathlib build against stock's on the same VM type.
   // Every cold all-Mathlib run of main on the timeline, each with its method and shape (root: Mathlib as the workspace;
@@ -444,8 +442,8 @@ function series() {
     const leap = ps.reduce((a, x) => a + x.leap, 0), stock = ps.reduce((a, x) => a + x.stock, 0);
     return stock ? { ...at(r), r, v: leap / stock, over: ps.reduce((a, x) => a + x.over, 0), commands: ps.reduce((a, x) => a + x.commands, 0) } : null;
   }).filter(Boolean);
-  return { e2e, projects, core, mathlib, span: ratio(DATA.validate, spanOf), wall: ratio(wallRows, wallOf), memory: ratio(DATA.validate, memOf),
-    spanOf, wallOf, wallNote, memOf, wallRows, milestone: ms, msAll, msAnon: mk('anon'), msPss: mk('pss'), msWall: mk('wall'), hb };
+  return { e2e, projects, core, mathlib, span: ratio(DATA.validate, spanOf), wall: ratio(DATA.validate, wallOf), memory: ratio(DATA.validate, memOf),
+    spanOf, wallOf, wallNote, memOf, milestone: ms, msAll, msAnon: mk('anon'), msPss: mk('pss'), msWall: mk('wall'), hb };
 }
 
 function render() {
@@ -547,8 +545,8 @@ function render() {
   c = card(sp, '8-core span, stock ÷ leap', 'Simulated makespan of a full project build on 8 cores, stock\'s over leap\'s; higher is faster.');
   lineChart(c, DATA.validate.map(r => ({ ...at(r), values: Object.fromEntries(PS.map(s => [s.key, S.spanOf(r, s.key) || null])) })), PS,
     { ...ratio, steps: stepsOf('span', PS.map(s => s.key)) });
-  c = card(sp, 'Wall time on 8 CPUs, stock ÷ leap', 'Full project builds, stock\'s time over leap\'s on the same machine; higher is faster.');
-  lineChart(c, S.wallRows.map(r => ({ ...at(r), values: Object.fromEntries(PS.map(s => [s.key, S.wallOf(r, s.key) || null])),
+  c = card(sp, 'Wall time on 8 CPUs, stock ÷ leap', 'Full project builds, stock\'s time over leap\'s on the same CPU and VM type; higher is faster.');
+  lineChart(c, DATA.validate.map(r => ({ ...at(r), values: Object.fromEntries(PS.map(s => [s.key, S.wallOf(r, s.key) || null])),
     note: Object.fromEntries(PS.map(s => [s.key, S.wallNote(r, s.key)])) })), PS, { ...ratio, steps: stepsOf('wall', PS.map(s => s.key)) });
 
   more(sp, '8-core span in instructions and cycles', d => {

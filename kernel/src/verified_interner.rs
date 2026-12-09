@@ -1,6 +1,6 @@
 //! Interning maps used as hints by the scope backend.
 #![allow(clippy::manual_map, clippy::question_mark)]
-use crate::storage::{Map, StableHash};
+use crate::storage::{Map, PageRecord, StableHash};
 use crate::verified_exclusive::arc_exclusive_mut;
 use rustc_hash::FxHashMap;
 use std::{hash::Hash, sync::Arc};
@@ -29,16 +29,32 @@ impl<K: Hash + Eq + StableHash, V> Interner<K, V> {
     where
         K: Copy,
         V: Clone,
+        (K, V): PageRecord,
     {
         if self.private || self.leases > 0 || !self.freeze() {
             return None;
         }
         Some((*self.base).clone())
     }
-    pub(crate) fn entries(&self) -> Vec<(&K, &V)> {
-        let mut entries = self.base.iter().filter(|(key, _)| !self.tail.contains_key(*key)).collect::<Vec<_>>();
-        entries.extend(self.tail.iter());
+    pub(crate) fn entries(&self) -> Vec<(K, V)>
+    where
+        K: Clone,
+        V: Clone,
+        (K, V): PageRecord,
+    {
+        let mut entries = Vec::new();
+        for (key, value) in self.base.entries_cloned() {
+            if !self.tail.contains_key(&key) {
+                entries.push((key, value));
+            }
+        }
+        for (key, value) in &self.tail {
+            entries.push((key.clone(), value.clone()));
+        }
         entries
+    }
+    pub fn entry_counts(&self) -> (usize, usize) {
+        (self.base.len(), self.tail.len())
     }
     pub fn allocation_counts(&self) -> (usize, usize, usize, usize) {
         (
@@ -72,7 +88,10 @@ impl<K, V> Default for Interner<K, V> {
 
 impl<K: Hash + Eq + StableHash + Clone, V> Interner<K, V> {
     #[inline]
-    pub fn get(&self, key: &K) -> Option<&V> {
+    pub fn get(&self, key: &K) -> Option<&V>
+    where
+        (K, V): PageRecord,
+    {
         if let Some(value) = self.tail.get(key) {
             Some(value)
         } else {
@@ -95,7 +114,10 @@ impl<K: Hash + Eq + StableHash + Clone, V> Interner<K, V> {
 
     // While forks are outstanding, or the tail is already in use, a key goes to the tail.
     #[inline]
-    pub fn insert(&mut self, key: K, value: V) {
+    pub fn insert(&mut self, key: K, value: V)
+    where
+        (K, V): PageRecord,
+    {
         #[cfg(feature = "diagnostic")]
         if !self.private && self.tail.is_empty() && self.leases > 0 {
             crate::diagnostic::leased_insert(Arc::strong_count(&self.base) > 1);
@@ -107,7 +129,10 @@ impl<K: Hash + Eq + StableHash + Clone, V> Interner<K, V> {
         }
     }
 
-    pub fn remove(&mut self, key: &K) -> bool {
+    pub fn remove(&mut self, key: &K) -> bool
+    where
+        (K, V): PageRecord,
+    {
         if self.tail.remove(key).is_some() {
             true
         } else if self.private || self.leases > 0 {
@@ -121,7 +146,10 @@ impl<K: Hash + Eq + StableHash + Clone, V> Interner<K, V> {
     // Remove both bindings when the base is the owner's alone. Otherwise only a
     // tail-only key can be removed while preserving the inherited base.
     #[inline]
-    pub fn remove_exact(&mut self, key: &K) -> bool {
+    pub fn remove_exact(&mut self, key: &K) -> bool
+    where
+        (K, V): PageRecord,
+    {
         if !self.private && self.leases == 0 {
             self.tail.remove(key);
             arc_exclusive_mut(&mut self.base).remove(key);
@@ -158,7 +186,10 @@ impl<K: Hash + Eq + StableHash + Clone, V> Interner<K, V> {
     }
 }
 
-impl<K: Hash + Eq + StableHash + Copy, V: Clone> Interner<K, V> {
+impl<K: Hash + Eq + StableHash + Copy, V: Clone> Interner<K, V>
+where
+    (K, V): PageRecord,
+{
     pub fn freeze(&mut self) -> bool {
         if self.tail.is_empty() {
             return true;

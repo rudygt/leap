@@ -181,7 +181,7 @@ def guards(out, sha):
 
 def wall(out, files):
     """Each project's full build's wall time on 8 CPUs (files-P's wall.json, with its lanes and machine) into
-    FILES[P]['wall'], with stock's wall time on the same CPU model and VM type (stock-wall/MACHINE/P.json)."""
+    FILES[P]['wall'], with stock's wall time on the same CPU (cpu-id.sh) and VM type (stock-wall/MACHINE/P.json)."""
     for p in PROJECTS:
         w = text(out / 'files' / p / 'wall.json')
         if not w:
@@ -542,7 +542,7 @@ def main():
                 {k: c[k] for k in ('validation', 'revision', 'sources', 'roots')}, indent=1) + '\n')
         records.sort(key=lambda r: (r['time'], r['source'], r['run']))
         data = {s: [r for r in records if r['source'] == s] for s in
-                ('validate', 'deps', 'lean-core', 'mathlib-check', 'tests', 'wall', 'e2e', 'arena', 'leaderboard', 'agents',
+                ('validate', 'deps', 'lean-core', 'mathlib-check', 'tests', 'e2e', 'arena', 'leaderboard', 'agents',
                  'heartbeats')}
         data['milestone'] = sorted(milestone_runs(), key=lambda r: r['time'])
         # Steps in a series that a change of what is measured made, not a change of speed (steps.json).

@@ -7,10 +7,11 @@ modules its export lists (DependencySet::within) from their artifacts only when 
 header's origin Built; a stand-in's stock declarations are left out), unless the complete artifact toolchain set the
 set names (its `toolchain` file) has them, all built. A module the export lists that neither set has is missing unless
 it is the project's own (its source in the project's checkout, as bench/validate-part.sh's file builds read it)."""
-import sys
+import os, sys
 from pathlib import Path
 
-SCRATCH = Path.home() / 'code/leap-scratch'
+SCRATCH = Path(os.environ.get('SHARED', Path.home() / 'code/leap-scratch'))
+VM_SCRATCH = '/home/agent/code/leap-scratch/'
 MAGIC = b'leapmod\0'
 # The origin byte follows the magic, the format version and header length (u32 each) and the Lean version (8 bytes).
 ORIGIN_AT = 24
@@ -34,7 +35,12 @@ def main():
         set_dir = out / part / 'set'
         listed = set(export.read_text().split())
         toolchain_file = set_dir / 'toolchain'
-        toolchain = set(names(Path(toolchain_file.read_text().strip()))) if toolchain_file.exists() else set()
+        if toolchain_file.exists():
+            tc_raw = toolchain_file.read_text().strip()
+            tc_path = SCRATCH / tc_raw[len(VM_SCRATCH):] if tc_raw.startswith(VM_SCRATCH) else Path(tc_raw)
+            toolchain = set(names(tc_path))
+        else:
+            toolchain = set()
         in_set = set(names(set_dir))
         for module in sorted(listed - in_set - toolchain):
             if not (CHECKOUTS[project] / (module.replace('.', '/') + '.lean')).is_file():

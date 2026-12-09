@@ -2553,244 +2553,113 @@ impl Nested {
                 target_map.insert(k_all[pos], aux);
             }
             // Family members: (tmpl_np, tmpl_ctor_tys, block_ctors).
-            let mut family: Vec<(usize, Vec<Expr>, Vec<Ctor>)> = Vec::new();
-            if k_nested == 0 {
-                for pos in 0..k_all.len() {
-                    let j = k_all[pos];
-                    let block_aux = g_auxs[pos];
-                    let jd = input.env.get(j)?.clone();
-                    let Kind::Inductive { ctors: cs, .. } = jd.kind else {
-                        return Err("nested mutual group is not inductive".into());
-                    };
-                    let mut tmpl_tys = Vec::with_capacity(cs.len());
-                    for cn in cs {
-                        tmpl_tys.push(input.env.get(cn)?.ty);
-                    }
-                    let mut block_ctors = Vec::new();
-                    for c in &self.ctors {
-                        if c.induct == block_aux {
-                            block_ctors.push(c.clone());
-                        }
-                    }
-                    family.push((k_np, tmpl_tys, block_ctors));
-                }
+            let family = if k_nested == 0 {
+                self.zero_rank_ordinary_family(input, k_np, &k_all, &g_auxs)?
             } else {
-                // R1: run discovery on K's stored constructors with K's own block excluded as containers.
-                let mut k_inds = Vec::with_capacity(k_all.len());
-                let mut k_ctors = Vec::new();
-                for &j in &k_all {
-                    let jd = input.env.get(j)?.clone();
-                    let Kind::Inductive { params, indices, ctors, .. } = &jd.kind else {
-                        return Err("nested mutual group is not inductive".into());
-                    };
-                    let (params, indices, cs) = (*params, *indices, ctors.clone());
-                    for cidx in 0..cs.len() {
-                        let cn = cs[cidx];
-                        let cnd = input.env.get(cn)?.clone();
-                        let Kind::Constructor { fields, .. } = cnd.kind else {
-                            return Err("nested container member is not a constructor".into());
-                        };
-                        k_ctors.push(Ctor {
-                            d: cnd,
-                            induct: j,
-                            index: cidx,
-                            params,
-                            fields,
-                        });
-                    }
-                    k_inds.push(Ind {
-                        d: jd,
-                        params,
-                        indices,
-                        ctors: cs,
-                        nested: 0,
-                        recursive: false,
-                        reflexive: false,
-                        all: k_all.clone(),
-                    });
-                }
-                let mut tmpl_checks = Store::default();
-                let mut tmpl = Nested::new_template(input, &mut tmpl_checks, &k_inds, &k_ctors, k_all.clone())?;
-                tmpl.replace_ctors(input)?;
-                // R2: instantiate each template auxiliary at G's levels and parameters and look it up.
-                let mut found_pairs: Vec<(Name, Name)> = Vec::with_capacity(tmpl.mapping.len());
-                for &(t_aux, t_occ) in &tmpl.mapping {
-                    let inst = copy_levels(&mut input.t, t_occ, &tmpl.ps, &us)?;
-                    let closed = tmpl.bind(input, inst, false);
-                    let inst_occ = self.instantiate_params(input, closed, &p_args[..k_np])?;
-                    let mut found_aux: Option<Name> = None;
-                    for &(cand_aux, cand_occ) in &self.mapping {
-                        if input.t.same_nested_key(cand_occ, inst_occ) {
-                            found_aux = Some(cand_aux);
-                            break;
-                        }
-                    }
-                    let Some(b_aux) = found_aux else {
-                        return Err("zero-capable nested inductive block is missing a template auxiliary instance".into());
-                    };
-                    target_map.insert(t_aux, b_aux);
-                    found_pairs.push((t_aux, b_aux));
-                }
-                for pos in 0..k_all.len() {
-                    let j = k_all[pos];
-                    let block_aux = g_auxs[pos];
-                    let mut tmpl_tys = Vec::new();
-                    for c in &tmpl.ctors {
-                        if c.induct == j {
-                            tmpl_tys.push(c.d.ty);
-                        }
-                    }
-                    let mut block_ctors = Vec::new();
-                    for c in &self.ctors {
-                        if c.induct == block_aux {
-                            block_ctors.push(c.clone());
-                        }
-                    }
-                    family.push((tmpl.np, tmpl_tys, block_ctors));
-                }
-                for &(t_aux, b_aux) in &found_pairs {
-                    let mut tmpl_tys = Vec::new();
-                    for c in &tmpl.ctors {
-                        if c.induct == t_aux {
-                            tmpl_tys.push(c.d.ty);
-                        }
-                    }
-                    let mut block_ctors = Vec::new();
-                    for c in &self.ctors {
-                        if c.induct == b_aux {
-                            block_ctors.push(c.clone());
-                        }
-                    }
-                    family.push((tmpl.np, tmpl_tys, block_ctors));
-                }
-            }
+                self.zero_rank_nested_family(input, k_np, &k_all, &g_auxs, &us, &p_args, &mut target_map)?
+            };
             // R3 & R4: find matched head mentions and record unmatched auxiliary mentions as constraints.
-            for (np_tmpl, tmpl_tys, block_ctors) in &family {
-                if tmpl_tys.len() != block_ctors.len() {
-                    return Err("zero-capable nested inductive template constructor count mismatch".into());
-                }
-                for cidx in 0..block_ctors.len() {
-                    let b_ctor = &block_ctors[cidx];
-                    let mut cur_t = tmpl_tys[cidx];
-                    for _ in 0..*np_tmpl {
-                        let crate::term::NodeView::Pi(_, b) = input.t.view_node(cur_t) else {
-                            return Err("zero-capable nested inductive template constructor arity mismatch".into());
-                        };
-                        cur_t = b;
-                    }
-                    let mut t_domains = Vec::with_capacity(b_ctor.fields);
-                    for _ in 0..b_ctor.fields {
-                        let crate::term::NodeView::Pi(dom, b) = input.t.view_node(cur_t) else {
-                            return Err("zero-capable nested inductive template field count mismatch".into());
-                        };
-                        t_domains.push(dom);
-                        cur_t = b;
-                    }
-                    let mut cur_b = b_ctor.d.ty;
-                    for _ in 0..self.np {
-                        let crate::term::NodeView::Pi(_, b) = input.t.view_node(cur_b) else {
-                            return Err("zero-capable nested inductive constructor arity mismatch".into());
-                        };
-                        cur_b = b;
-                    }
-                    let mut b_domains = Vec::with_capacity(b_ctor.fields);
-                    for _ in 0..b_ctor.fields {
-                        let crate::term::NodeView::Pi(dom, b) = input.t.view_node(cur_b) else {
-                            return Err("zero-capable nested inductive constructor field count mismatch".into());
-                        };
-                        b_domains.push(dom);
-                        cur_b = b;
-                    }
-                    for fidx in 0..t_domains.len() {
-                        let ti = t_domains[fidx];
-                        let bi = b_domains[fidx];
-                        let mut t_tail = ti;
-                        while let crate::term::NodeView::Pi(_, b) = input.t.view_node(t_tail) {
-                            t_tail = b;
-                        }
-                        let (th, _) = input.t.spine(t_tail);
-                        let expected_aux = match input.t.view_node(th) {
-                            crate::term::NodeView::Const(tau, _) => target_map.get(&tau).copied(),
-                            _ => None,
-                        };
-                        let mut pi_doms = Vec::new();
-                        let mut b_tail = bi;
-                        while let crate::term::NodeView::Pi(dom, b) = input.t.view_node(b_tail) {
-                            pi_doms.push(dom);
-                            b_tail = b;
-                        }
-                        let (bh, b_args) = input.t.spine(b_tail);
-                        let matched = matches!(
-                            (expected_aux, input.t.view_node(bh)),
-                            (Some(exp), crate::term::NodeView::Const(h, _)) if h == exp
-                        );
-                        let mut todo = if matched {
-                            let mut v = pi_doms;
-                            v.extend_from_slice(b_args.as_slice());
-                            v
-                        } else {
-                            vec![bi]
-                        };
-                        let mut seen = FxHashSet::default();
-                        while let Some(e) = todo.pop() {
-                            if !seen.insert(e) {
-                                continue;
-                            }
-                            match input.t.view_node(e) {
-                                crate::term::NodeView::Const(n, _) => {
-                                    if let Some(&g_prime) = group_of.get(&n) {
-                                        if g_prime == g {
-                                            return Err("zero-capable nested inductive group depends on itself".into());
-                                        }
-                                        edges.insert((g_prime, g));
-                                    }
-                                }
-                                crate::term::NodeView::App(a, b)
-                                | crate::term::NodeView::Pi(a, b)
-                                | crate::term::NodeView::Lam(a, b) => {
-                                    todo.push(a);
-                                    todo.push(b);
-                                }
-                                crate::term::NodeView::Let(a, b, c) => {
-                                    todo.push(a);
-                                    todo.push(b);
-                                    todo.push(c);
-                                }
-                                crate::term::NodeView::Proj(_, _, a) => todo.push(a),
-                                _ => {}
-                            }
-                        }
-                    }
-                }
+            zero_rank_scan_family(&input.t, self.np, g, &family, &target_map, &group_of, &mut edges)?;
+        }
+        zero_rank_check_acyclic(ngroups, &edges)
+    }
+
+    fn zero_rank_ordinary_family(
+        &self,
+        input: &Input,
+        k_np: usize,
+        k_all: &[Name],
+        g_auxs: &[Name],
+    ) -> Result<Vec<(usize, Vec<Expr>, Vec<Ctor>)>> {
+        let mut family = Vec::with_capacity(k_all.len());
+        for pos in 0..k_all.len() {
+            let j = k_all[pos];
+            let block_aux = g_auxs[pos];
+            let jd = input.env.get(j)?.clone();
+            let Kind::Inductive { ctors: cs, .. } = jd.kind else {
+                return Err("nested mutual group is not inductive".into());
+            };
+            let mut tmpl_tys = Vec::with_capacity(cs.len());
+            for cn in cs {
+                tmpl_tys.push(input.env.get(cn)?.ty);
             }
+            let block_ctors = collect_block_ctors(&self.ctors, block_aux);
+            family.push((k_np, tmpl_tys, block_ctors));
         }
-        let mut waiting = vec![0usize; ngroups];
-        let mut users = vec![Vec::new(); ngroups];
-        for &(from, to) in &edges {
-            waiting[to] += 1;
-            users[from].push(to);
-        }
-        let mut order = Vec::with_capacity(ngroups);
-        for g in 0..ngroups {
-            if waiting[g] == 0 {
-                order.push(g);
+        Ok(family)
+    }
+
+    fn zero_rank_nested_family(
+        &self,
+        input: &mut Input,
+        k_np: usize,
+        k_all: &[Name],
+        g_auxs: &[Name],
+        us: &[Level],
+        p_args: &[Expr],
+        target_map: &mut FxHashMap<Name, Name>,
+    ) -> Result<Vec<(usize, Vec<Expr>, Vec<Ctor>)>> {
+        // R1: run discovery on K's stored constructors with K's own block excluded as containers.
+        let mut k_inds = Vec::with_capacity(k_all.len());
+        let mut k_ctors = Vec::new();
+        for &j in k_all {
+            let jd = input.env.get(j)?.clone();
+            let Kind::Inductive { params, indices, ctors, .. } = &jd.kind else {
+                return Err("nested mutual group is not inductive".into());
+            };
+            let (params, indices, cs) = (*params, *indices, ctors.clone());
+            for cidx in 0..cs.len() {
+                let cn = cs[cidx];
+                let cnd = input.env.get(cn)?.clone();
+                let Kind::Constructor { fields, .. } = cnd.kind else {
+                    return Err("nested container member is not a constructor".into());
+                };
+                k_ctors.push(Ctor {
+                    d: cnd,
+                    induct: j,
+                    index: cidx,
+                    params,
+                    fields,
+                });
             }
+            k_inds.push(Ind {
+                d: jd,
+                params,
+                indices,
+                ctors: cs,
+                nested: 0,
+                recursive: false,
+                reflexive: false,
+                all: k_all.to_vec(),
+            });
         }
-        let mut at = 0;
-        while at < order.len() {
-            let h = order[at];
-            at += 1;
-            for &u in &users[h] {
-                waiting[u] -= 1;
-                if waiting[u] == 0 {
-                    order.push(u);
-                }
-            }
+        let mut tmpl_checks = Store::default();
+        let mut tmpl = Nested::new_template(input, &mut tmpl_checks, &k_inds, &k_ctors, k_all.to_vec())?;
+        tmpl.replace_ctors(input)?;
+        // R2: instantiate each template auxiliary at G's levels and parameters and look it up.
+        let mut found_pairs: Vec<(Name, Name)> = Vec::with_capacity(tmpl.mapping.len());
+        for &(t_aux, t_occ) in &tmpl.mapping {
+            let inst = copy_levels(&mut input.t, t_occ, &tmpl.ps, us)?;
+            let closed = tmpl.bind(input, inst, false);
+            let inst_occ = self.instantiate_params(input, closed, &p_args[..k_np])?;
+            let Some(b_aux) = find_nested_key(&self.mapping, &input.t, inst_occ) else {
+                return Err("zero-capable nested inductive block is missing a template auxiliary instance".into());
+            };
+            target_map.insert(t_aux, b_aux);
+            found_pairs.push((t_aux, b_aux));
         }
-        if order.len() != ngroups {
-            return Err("zero-capable nested inductive groups have a cycle".into());
+        let mut family = Vec::with_capacity(k_all.len() + found_pairs.len());
+        for pos in 0..k_all.len() {
+            let tmpl_tys = collect_tmpl_ctor_tys(&tmpl.ctors, k_all[pos]);
+            let block_ctors = collect_block_ctors(&self.ctors, g_auxs[pos]);
+            family.push((tmpl.np, tmpl_tys, block_ctors));
         }
-        Ok(())
+        for &(t_aux, b_aux) in &found_pairs {
+            let tmpl_tys = collect_tmpl_ctor_tys(&tmpl.ctors, t_aux);
+            let block_ctors = collect_block_ctors(&self.ctors, b_aux);
+            family.push((tmpl.np, tmpl_tys, block_ctors));
+        }
+        Ok(family)
     }
     /// Order the ordinary groups, whose container is not nested itself, so
     /// that each comes after every other ordinary group its auxiliaries'
@@ -3477,6 +3346,226 @@ impl Nested {
         Ok(self.bind(input, e, lambda))
     }
 }
+
+fn collect_tmpl_ctor_tys(ctors: &[Ctor], induct: Name) -> Vec<Expr> {
+    let mut tmpl_tys = Vec::new();
+    for c in ctors {
+        if c.induct == induct {
+            tmpl_tys.push(c.d.ty);
+        }
+    }
+    tmpl_tys
+}
+
+fn collect_block_ctors(ctors: &[Ctor], induct: Name) -> Vec<Ctor> {
+    let mut block_ctors = Vec::new();
+    for c in ctors {
+        if c.induct == induct {
+            block_ctors.push(c.clone());
+        }
+    }
+    block_ctors
+}
+
+fn zero_rank_scan_family(
+    t: &crate::term::Terms,
+    block_np: usize,
+    g: usize,
+    family: &[(usize, Vec<Expr>, Vec<Ctor>)],
+    target_map: &FxHashMap<Name, Name>,
+    group_of: &FxHashMap<Name, usize>,
+    edges: &mut FxHashSet<(usize, usize)>,
+) -> Result<()> {
+    for (np_tmpl, tmpl_tys, block_ctors) in family {
+        if tmpl_tys.len() != block_ctors.len() {
+            return Err("zero-capable nested inductive template constructor count mismatch".into());
+        }
+        for cidx in 0..block_ctors.len() {
+            zero_rank_scan_ctor(
+                t,
+                *np_tmpl,
+                block_np,
+                g,
+                tmpl_tys[cidx],
+                &block_ctors[cidx],
+                target_map,
+                group_of,
+                edges,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn find_nested_key(mapping: &[(Name, Expr)], t: &crate::term::Terms, inst_occ: Expr) -> Option<Name> {
+    let mut i = 0;
+    while i < mapping.len() {
+        let (cand_aux, cand_occ) = mapping[i];
+        if t.same_nested_key(cand_occ, inst_occ) {
+            return Some(cand_aux);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn zero_rank_peel_domains(
+    t: &crate::term::Terms,
+    mut cur: Expr,
+    skip: usize,
+    fields: usize,
+    arity_msg: &'static str,
+    field_msg: &'static str,
+) -> Result<Vec<Expr>> {
+    for _ in 0..skip {
+        let crate::term::NodeView::Pi(_, b) = t.view_node(cur) else {
+            return Err(arity_msg.into());
+        };
+        cur = b;
+    }
+    let mut domains = Vec::with_capacity(fields);
+    for _ in 0..fields {
+        let crate::term::NodeView::Pi(dom, b) = t.view_node(cur) else {
+            return Err(field_msg.into());
+        };
+        domains.push(dom);
+        cur = b;
+    }
+    Ok(domains)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn zero_rank_scan_ctor(
+    t: &crate::term::Terms,
+    np_tmpl: usize,
+    block_np: usize,
+    g: usize,
+    tmpl_ty: Expr,
+    b_ctor: &Ctor,
+    target_map: &FxHashMap<Name, Name>,
+    group_of: &FxHashMap<Name, usize>,
+    edges: &mut FxHashSet<(usize, usize)>,
+) -> Result<()> {
+    let t_domains = zero_rank_peel_domains(
+        t,
+        tmpl_ty,
+        np_tmpl,
+        b_ctor.fields,
+        "zero-capable nested inductive template constructor arity mismatch",
+        "zero-capable nested inductive template field count mismatch",
+    )?;
+    let b_domains = zero_rank_peel_domains(
+        t,
+        b_ctor.d.ty,
+        block_np,
+        b_ctor.fields,
+        "zero-capable nested inductive constructor arity mismatch",
+        "zero-capable nested inductive constructor field count mismatch",
+    )?;
+    for fidx in 0..t_domains.len() {
+        zero_rank_scan_field(t, g, t_domains[fidx], b_domains[fidx], target_map, group_of, edges)?;
+    }
+    Ok(())
+}
+
+fn zero_rank_scan_field(
+    t: &crate::term::Terms,
+    g: usize,
+    ti: Expr,
+    bi: Expr,
+    target_map: &FxHashMap<Name, Name>,
+    group_of: &FxHashMap<Name, usize>,
+    edges: &mut FxHashSet<(usize, usize)>,
+) -> Result<()> {
+    let mut t_tail = ti;
+    while let crate::term::NodeView::Pi(_, b) = t.view_node(t_tail) {
+        t_tail = b;
+    }
+    let (th, _) = t.spine(t_tail);
+    let expected_aux = match t.view_node(th) {
+        crate::term::NodeView::Const(tau, _) => target_map.get(&tau).copied(),
+        _ => None,
+    };
+    let mut pi_doms = Vec::new();
+    let mut b_tail = bi;
+    while let crate::term::NodeView::Pi(dom, b) = t.view_node(b_tail) {
+        pi_doms.push(dom);
+        b_tail = b;
+    }
+    let (bh, b_args) = t.spine(b_tail);
+    let matched = matches!(
+        (expected_aux, t.view_node(bh)),
+        (Some(exp), crate::term::NodeView::Const(h, _)) if h == exp
+    );
+    let mut todo = if matched {
+        let mut v = pi_doms;
+        v.extend_from_slice(b_args.as_slice());
+        v
+    } else {
+        vec![bi]
+    };
+    let mut seen = FxHashSet::default();
+    while let Some(e) = todo.pop() {
+        if !seen.insert(e) {
+            continue;
+        }
+        match t.view_node(e) {
+            crate::term::NodeView::Const(n, _) => {
+                if let Some(&g_prime) = group_of.get(&n) {
+                    if g_prime == g {
+                        return Err("zero-capable nested inductive group depends on itself".into());
+                    }
+                    edges.insert((g_prime, g));
+                }
+            }
+            crate::term::NodeView::App(a, b)
+            | crate::term::NodeView::Pi(a, b)
+            | crate::term::NodeView::Lam(a, b) => {
+                todo.push(a);
+                todo.push(b);
+            }
+            crate::term::NodeView::Let(a, b, c) => {
+                todo.push(a);
+                todo.push(b);
+                todo.push(c);
+            }
+            crate::term::NodeView::Proj(_, _, a) => todo.push(a),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn zero_rank_check_acyclic(ngroups: usize, edges: &FxHashSet<(usize, usize)>) -> Result<()> {
+    let mut waiting = vec![0usize; ngroups];
+    let mut users = vec![Vec::new(); ngroups];
+    for &(from, to) in edges {
+        waiting[to] += 1;
+        users[from].push(to);
+    }
+    let mut order = Vec::with_capacity(ngroups);
+    for g in 0..ngroups {
+        if waiting[g] == 0 {
+            order.push(g);
+        }
+    }
+    let mut at = 0;
+    while at < order.len() {
+        let h = order[at];
+        at += 1;
+        for &u in &users[h] {
+            waiting[u] -= 1;
+            if waiting[u] == 0 {
+                order.push(u);
+            }
+        }
+    }
+    if order.len() != ngroups {
+        return Err("zero-capable nested inductive groups have a cycle".into());
+    }
+    Ok(())
+}
+
 /// Check the type and rule right-hand sides of a restored recursor.
 fn check_restored(input: &mut Input, checks: &mut Store, d: &Decl) -> Result<()> {
     let context = input.context();

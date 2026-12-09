@@ -41,7 +41,7 @@ Your own stream (from the orchestrator) says which of these you're driving. Spee
 
 ## Your VM
 
-Every worker has a Boat VM of its own (see the boat skill). Develop directly on it over `boat ssh`: keep your checkout there, edit, build, test and commit on the VM, and push your branch to origin. Run anything long as a systemd unit (`systemd-run --user --unit=NAME …`) so a dropped ssh or a 2-hour shell limit doesn't kill it. Toolchains and data live under `/home/agent`: run with `HOME=/home/agent`. Fetch newer shared data from the host (`~/code/leap-scratch/generations/N`) when you need it. Keep the VM under 100 GB used so it can stop when idle: delete an experiment's checkout and build output once you've read its result. Ask the orchestrator for a new or bigger VM.
+Every worker has a Boat VM of its own (see the boat skill). Develop directly on it over `boat ssh`: keep your checkouts there, not on the host, edit, build, test and commit on the VM, and push your branch to origin. Run anything long as a systemd unit (`systemd-run --user --unit=NAME …`) so a dropped ssh or a 2-hour shell limit doesn't kill it. Toolchains and data live under `/home/agent`: run with `HOME=/home/agent`. Fetch newer shared data from the host (`~/code/leap-scratch/generations/N`) when you need it. Keep the VM under 100 GB used so it can stop when idle: delete an experiment's checkout and build output once you've read its result. Ask the orchestrator for a new or bigger VM.
 
 When a unit you started on your VM with `systemd-run --user` ends, an event lands in your inbox (`kind: unit`: its state, exit status and journal tail) and your webhook task wakes you, as for a submitted job. The thread it wakes is the last one that ran remote-run with that VM as `REMOTE_VM` (`vms.tsv`'s third column).
 
@@ -65,9 +65,7 @@ Message another worker with `t3_thread_send` to its thread below. Send with `mod
 - Mathlib and heartbeats: thread:delegated-task:command%3Amcp%3A85b67c49-6848-42be-a3ae-98c7091f793e%3Adelegate-task%3A5d01e2a2-fc10-4c1d-a9e2-cd06ab29135a
 - Lean package, releases and Lean versions: thread:delegated-task:command%3Amcp%3A606ea925-4daf-46c8-91a3-41a56e5f4392%3Adelegate-task%3A47a2b5de-f347-48d5-b0d1-5ec3aab93d2d
 - module artifacts and memory: thread:delegated-task:command%3Amcp%3Ab9099e6c-f58f-4296-9c82-5e65c6a4affa%3Adelegate-task%3A9fe577a1-5223-47fc-a672-f4c92cd5f98f
-- runtime safety: thread:delegated-task:command%3Amcp%3A09ada4f1-b73d-4c3c-a997-9304601cb402%3Adelegate-task%3A7771967a-fb8c-41b9-83b4-21ac2c5ffdb3
-- runtime safety, second worker: thread:delegated-task:command%3Amcp%3A72da7fc8-0ee7-4fad-8203-2f157f2074a4%3Adelegate-task%3A714d7c36-ecd5-4fd5-a9d6-129db70ad1a3
-- infra (land and the CI): thread:delegated-task:command%3Amcp%3Ab667ea6c-5a23-458e-903d-2170cc9f63cb%3Adelegate-task%3A8d8dfe71-881a-45f8-b5c5-64d5be98292b
+- infra (land and the CI): thread:delegated-task:command%3Amcp%3A2aa1cfcb-ab8a-4536-adba-4cd531137ea7%3Adelegate-task%3Ac4d20a47-8da1-4433-baa3-bd5e44dcf63c
 
 ## Checked by land
 

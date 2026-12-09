@@ -109,7 +109,7 @@ impl Meta {
             }
             E::MVar(m) => {
                 self.infer_dep_mvar = true;
-                Ok(self.mvars[m as usize].ty)
+                Ok(self.mvar_ty(m))
             }
             E::Sort(l) => {
                 let l2 = self.st.lv.succ(l);
@@ -448,7 +448,7 @@ impl Meta {
                 (ps.len() == us.len()).then_some((ty, LSub(ps, us)))
             }
             E::FVar(x) if self.fvars[x as usize].home != super::UNDECLARED => Some((self.fvars[x as usize].ty, LSub::default())),
-            E::MVar(m) if self.mvars[m as usize].declared() => Some((self.mvars[m as usize].ty, LSub::default())),
+            E::MVar(m) if self.mvars[m as usize].declared() => Some((self.mvar_ty(m), LSub::default())),
             _ => None,
         }
     }

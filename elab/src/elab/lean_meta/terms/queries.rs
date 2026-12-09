@@ -662,11 +662,22 @@ pub(in super::super) fn expr_eq<C: Core>(rt: &mut Rt<H<C>>, a: E, b: E, binders:
         if xa == xb {
             return Ok(true);
         }
+        if super::super::handles::handle_tag(ka) != super::super::handles::handle_tag(kb) {
+            return Ok(false);
+        }
         if expr_data(rt, a)? as u32 != expr_data(rt, b)? as u32 {
             return Ok(false);
         }
         if rt.host.hs.fvar_alts().is_empty() {
             return Ok(rt.elab().m.st_ref().expr_equal(xa, xb, binders));
+        }
+    } else if ae.is_external() != be.is_external() {
+        let (h_side, p_side) = if ae.is_external() { (ae, be) } else { (be, ae) };
+        if let Some((kh, _)) = h_side.external_word()
+            && kh & 0xff == super::super::handles::K_EXPR
+            && super::super::handles::handle_tag(kh) != p_side.obj_tag()
+        {
+            return Ok(false);
         }
     }
     // Lean rejects unequal cached hashes before traversing either expression.
@@ -929,20 +940,87 @@ pub(super) fn is_unfold_reducible_candidate<C: Core>(rt: &mut Rt<H<C>>, env: Ref
 /// `Sym.isUnfoldReducibleTarget`: a constant's status is independent of its universe arguments.
 fn unfold_target<C: Core>(rt: &mut Rt<H<C>>, root: E, state: Ref<StRef<lean::CoreState>>) -> R<bool> {
     let env = state.get(rt).env().to_owned();
-    let mut seen = FxHashSet::default();
-    let mut todo = vec![root];
+    let mut seen: Option<FxHashSet<usize>> = None;
+    let mut todo: smallvec::SmallVec<[E; 32]> = smallvec::smallvec![root];
+    let mut steps: usize = 0;
     while let Some(e) = todo.pop() {
-        if !seen.insert(e.addr()) { continue; }
-        let v = e.view(rt)?;
-        if let ExprView::Const(c) = v {
-            let name = c.decl_name(rt)?;
-            if is_unfold_reducible_candidate(rt, env.borrow(), name)? {
-                return Ok(true);
+        let er = e.erase();
+        if !er.is_external() {
+            let tag = er.obj_tag();
+            match tag {
+                0 | 1 | 2 | 3 | 9 => continue,
+                4 => {
+                    if e.is_shared() {
+                        steps += 1;
+                        if steps > 8 && !seen.get_or_insert_with(FxHashSet::default).insert(e.addr()) { continue; }
+                    }
+                    let name = er.field(0).downcast::<lean::Name>().map_err(Trap)?;
+                    if is_unfold_reducible_candidate(rt, env.borrow(), name)? {
+                        return Ok(true);
+                    }
+                }
+                5 => {
+                    if e.is_shared() {
+                        steps += 1;
+                        if steps > 8 && !seen.get_or_insert_with(FxHashSet::default).insert(e.addr()) { continue; }
+                    }
+                    todo.push(er.field(1).downcast().map_err(Trap)?);
+                    todo.push(er.field(0).downcast().map_err(Trap)?);
+                }
+                6 | 7 => {
+                    if e.is_shared() {
+                        steps += 1;
+                        if steps > 8 && !seen.get_or_insert_with(FxHashSet::default).insert(e.addr()) { continue; }
+                    }
+                    todo.push(er.field(2).downcast().map_err(Trap)?);
+                    todo.push(er.field(1).downcast().map_err(Trap)?);
+                }
+                8 => {
+                    if e.is_shared() {
+                        steps += 1;
+                        if steps > 8 && !seen.get_or_insert_with(FxHashSet::default).insert(e.addr()) { continue; }
+                    }
+                    todo.push(er.field(3).downcast().map_err(Trap)?);
+                    todo.push(er.field(2).downcast().map_err(Trap)?);
+                    todo.push(er.field(1).downcast().map_err(Trap)?);
+                }
+                10 => {
+                    if e.is_shared() {
+                        steps += 1;
+                        if steps > 8 && !seen.get_or_insert_with(FxHashSet::default).insert(e.addr()) { continue; }
+                    }
+                    todo.push(er.field(1).downcast().map_err(Trap)?);
+                }
+                11 => {
+                    if e.is_shared() {
+                        steps += 1;
+                        if steps > 8 && !seen.get_or_insert_with(FxHashSet::default).insert(e.addr()) { continue; }
+                    }
+                    todo.push(er.field(2).downcast().map_err(Trap)?);
+                }
+                _ => {}
             }
             continue;
         }
-        // Children in reverse, so that the walk visits them in order.
-        todo.extend(children(rt, v)?.into_iter().rev());
+        if e.is_shared() {
+            steps += 1;
+            if steps > 8 && !seen.get_or_insert_with(FxHashSet::default).insert(e.addr()) { continue; }
+        }
+        match e.view(rt)? {
+            ExprView::Const(c) => {
+                let name = c.decl_name(rt)?;
+                if is_unfold_reducible_candidate(rt, env.borrow(), name)? {
+                    return Ok(true);
+                }
+            }
+            ExprView::App(v) => { let f = v.fn_(rt)?; let a = v.arg(rt)?; todo.extend([a, f]); }
+            ExprView::Lam(v) => { let t = v.binder_type(rt)?; let b = v.body(rt)?; todo.extend([b, t]); }
+            ExprView::ForallE(v) => { let t = v.binder_type(rt)?; let b = v.body(rt)?; todo.extend([b, t]); }
+            ExprView::LetE(v) => { let t = v.type_(rt)?; let val = v.value(rt)?; let b = v.body(rt)?; todo.extend([b, val, t]); }
+            ExprView::Mdata(v) => { todo.push(v.expr(rt)?); }
+            ExprView::Proj(v) => { todo.push(v.struct_(rt)?); }
+            _ => {}
+        }
     }
     Ok(false)
 }

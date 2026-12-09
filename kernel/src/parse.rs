@@ -692,13 +692,15 @@ impl Input {
     /// A reader a snapshot may be taken of: no check pending, no transaction or mutual block open, and no failed check
     /// outside a transaction, whose rejected declarations the reader still holds.
     pub(crate) fn ensure_quiescent(&self) -> std::io::Result<()> {
-        self.ensure_publishes().map_err(|e| std::io::Error::other(e.to_string()))?;
+        if let Err(e) = self.ensure_publishes() {
+            return Err(crate::snapshot::refused(&e.to_string()));
+        }
         if self.jobs.is_empty() && self.transaction.is_none() && self.clique.is_none()
             && !self.transaction_failed
         {
             Ok(())
         } else {
-            Err(std::io::Error::other("snapshot requires a reader without pending or failed checks"))
+            Err(crate::snapshot::refused("snapshot requires a reader without pending or failed checks"))
         }
     }
     pub fn new(threads: NonZeroUsize) -> Self {
@@ -2376,51 +2378,53 @@ impl Input {
         todo.clear();
         self.stream_memo.set_deps_ok(root);
         todo.push(root);
-        let res = (|| -> Result<()> {
-            while let Some(e) = todo.pop() {
-                match self.t.view_node(e) {
-                    crate::term::NodeView::Pi(a, b)
-                    | crate::term::NodeView::Lam(a, b)
-                    | crate::term::NodeView::App(a, b) => {
-                        if !self.stream_memo.test_and_set_deps_ok(a) {
-                            todo.push(a);
-                        }
-                        if !self.stream_memo.test_and_set_deps_ok(b) {
-                            todo.push(b);
-                        }
-                    }
-                    crate::term::NodeView::Let(a, b, c) => {
-                        if !self.stream_memo.test_and_set_deps_ok(a) {
-                            todo.push(a);
-                        }
-                        if !self.stream_memo.test_and_set_deps_ok(b) {
-                            todo.push(b);
-                        }
-                        if !self.stream_memo.test_and_set_deps_ok(c) {
-                            todo.push(c);
-                        }
-                    }
-                    crate::term::NodeView::Proj(n, _, a) => {
-                        if !self.stream_memo.test_and_set_deps_ok(a) {
-                            todo.push(a);
-                        }
-                        self.get_dependency(n)?;
-                    }
-                    crate::term::NodeView::Const(n, _) => {
-                        self.get_dependency(n)?;
-                    }
-                    crate::term::NodeView::Nat => self.literal_dependencies(&NAT_LITERAL_NAMES)?,
-                    crate::term::NodeView::Str => self.string_literal_support()?,
-                    _ => {}
-                }
-            }
-            Ok(())
-        })();
+        let res = self.check_dependencies_monotonic_loop(&mut todo);
         if res.is_err() {
             self.stream_memo.deps_ok.clear();
         }
         self.dep_todo = todo;
         res
+    }
+    /// `check_dependencies_monotonic` on its worklist `todo`.
+    fn check_dependencies_monotonic_loop(&mut self, todo: &mut Vec<Expr>) -> Result<()> {
+        while let Some(e) = todo.pop() {
+            match self.t.view_node(e) {
+                crate::term::NodeView::Pi(a, b)
+                | crate::term::NodeView::Lam(a, b)
+                | crate::term::NodeView::App(a, b) => {
+                    if !self.stream_memo.test_and_set_deps_ok(a) {
+                        todo.push(a);
+                    }
+                    if !self.stream_memo.test_and_set_deps_ok(b) {
+                        todo.push(b);
+                    }
+                }
+                crate::term::NodeView::Let(a, b, c) => {
+                    if !self.stream_memo.test_and_set_deps_ok(a) {
+                        todo.push(a);
+                    }
+                    if !self.stream_memo.test_and_set_deps_ok(b) {
+                        todo.push(b);
+                    }
+                    if !self.stream_memo.test_and_set_deps_ok(c) {
+                        todo.push(c);
+                    }
+                }
+                crate::term::NodeView::Proj(n, _, a) => {
+                    if !self.stream_memo.test_and_set_deps_ok(a) {
+                        todo.push(a);
+                    }
+                    self.get_dependency(n)?;
+                }
+                crate::term::NodeView::Const(n, _) => {
+                    self.get_dependency(n)?;
+                }
+                crate::term::NodeView::Nat => self.literal_dependencies(&NAT_LITERAL_NAMES)?,
+                crate::term::NodeView::Str => self.string_literal_support()?,
+                _ => {}
+            }
+        }
+        Ok(())
     }
     /// `check_dependencies` on its worklist `todo`.
     fn check_dependencies_loop(&mut self, todo: &mut Vec<Expr>) -> Result<()> {
@@ -3031,21 +3035,61 @@ fn level_mask_of(levels: &crate::arena::Arena<Univ>, masks: &mut NodeMemo<Option
     masks.get(l as usize).expect("a computed level mask")
 }
 
+#[inline]
+fn bytes_start_with(bytes: &[u8], prefix: &[u8]) -> bool {
+    if bytes.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if bytes[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Strip a leading `_private.<module>.0.` wrapper from `bytes`, returning the starting byte offset.
+#[inline]
+fn ns_key_start(bytes: &[u8]) -> usize {
+    const PRIVATE: &[u8] = b"_private.";
+    if !bytes_start_with(bytes, PRIVATE) {
+        return 0;
+    }
+    let mut i = PRIVATE.len();
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'.' && bytes[i + 1] == b'0' && bytes[i + 2] == b'.' {
+            return i + 3;
+        }
+        i += 1;
+    }
+    PRIVATE.len()
+}
+
+/// Byte offset of the last `.` at or after `start`, or `bytes.len()` if none.
+#[inline]
+fn ns_key_end(bytes: &[u8], start: usize) -> usize {
+    let mut j = bytes.len();
+    while j > start {
+        j -= 1;
+        if bytes[j] == b'.' {
+            return j;
+        }
+    }
+    bytes.len()
+}
+
 /// Extract the namespace prefix of `s` (everything before its last `.`), stripping any
 /// `_private.<module>.0.` wrapper so private helper lemmas sort beside the public
 /// declarations in the same namespace. A root-level name without a `.` (e.g. `Nat`,
 /// `String`) uses itself as its key so it sorts beside its `Nat.*` / `String.*` methods.
 #[inline]
 fn ns_key(s: &str) -> &str {
-    let trimmed = if let Some(rest) = s.strip_prefix("_private.") {
-        rest.find(".0.").map_or(rest, |i| &rest[i + 3..])
-    } else {
-        s
-    };
-    match trimmed.rfind('.') {
-        Some(dot) => &trimmed[..dot],
-        None => trimmed,
-    }
+    let bytes = s.as_bytes();
+    let start = ns_key_start(bytes);
+    let end = ns_key_end(bytes, start);
+    &s[start..end]
 }
 
 /// Schedule `jobs` grouped by context generation and then in stable lexicographical
@@ -6119,6 +6163,30 @@ mod redeclaration_tests {
             let mut dup_adj = unique.clone();
             dup_adj[len - 1] = unique[len - 2];
             assert!(has_duplicates(&dup_adj));
+        }
+    }
+
+    #[test]
+    fn ns_key_strips_private_prefix_and_last_segment() {
+        for (input, expected) in [
+            ("", ""),
+            ("Nat", "Nat"),
+            ("Nat.add", "Nat"),
+            ("Mathlib.Data.Nat.add", "Mathlib.Data.Nat"),
+            (".leading", ""),
+            ("trailing.", "trailing"),
+            ("_private.Mod.0.Nat.add", "Nat"),
+            ("_private.Mod.0.Nat", "Nat"),
+            ("_private.Mod.0.A.B.c", "A.B"),
+            ("_private.Mod.foo", "Mod"),
+            ("_private.Mod", "Mod"),
+            ("_private.", ""),
+            ("_private..0.", ""),
+            ("_private..0.Nat.add", "Nat"),
+            ("_private.α.0.β.γ", "β"),
+            ("α.β.γ", "α.β"),
+        ] {
+            assert_eq!(ns_key(input), expected, "input={input:?}");
         }
     }
 }

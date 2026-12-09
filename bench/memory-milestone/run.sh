@@ -167,16 +167,15 @@ counters > "$work/after"
 steal > "$work/steal-after"
 calibrated="$calibrated $(calibrate)"
 python3 - "$out" "$side" "$shape" "$revision" "$mathlib" "$status" "$wall" "$work/before" "$work/after" "$calibrated" \
-  "$work/steal-before" "$work/steal-after" <<'RESULT'
+  "$work/steal-before" "$work/steal-after" "$("$repo/bench/cpu-id.sh")" <<'RESULT'
 import json, sys
 from pathlib import Path
-out, side, shape, revision, mathlib, status, wall, before, after, calibrated, steal_before, steal_after = sys.argv[1:]
+out, side, shape, revision, mathlib, status, wall, before, after, calibrated, steal_before, steal_after, cpu = sys.argv[1:]
 (s0, t0), (s1, t1) = (map(int, Path(p).read_text().split()) for p in (steal_before, steal_after))
 out = Path(out)
 peak = [int(x) for x in (out / 'peak').read_text().split()]
 read = lambda p: {k: int(v) for k, v in (l.split() for l in Path(p).read_text().splitlines())}
 a, b = read(before), read(after)
-cpu = next((l.split(':', 1)[1].strip() for l in Path('/proc/cpuinfo').read_text().splitlines() if l.startswith('model name')), '')
 (out / 'result.json').write_text(json.dumps({
     'side': side, 'shape': shape, 'revision': revision, 'mathlib': mathlib, 'exit': int(status), 'wallSeconds': int(wall),
     'peakCgroup': peak[0], 'peakCgroupPrivate': peak[6], 'peakCgroupShmem': peak[7], 'peakCgroupMapped': peak[8],

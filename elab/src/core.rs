@@ -1286,7 +1286,7 @@ impl Core for Meta {
     }
     fn reset_command_caches(&mut self) {
         self.view_epoch += 1;
-        self.synth.cache.clear();
+        self.synth.clear_answers();
         self.caches.diagnostic_whnf.clear();
     }
     fn enter_smart_unfolding(&mut self, enabled: bool) -> Option<Box<crate::meta::SmartUnfoldingSaved>> {

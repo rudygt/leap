@@ -40,7 +40,7 @@ wait
 for p in "${parts[@]}"; do
   [ -e "$out/$p.done" ] || { echo "deps-sets.sh: part $p did not complete; its log: $out/$p.remote.log" >&2; exit 1; }
 done
-unusable=$(deps_sets | python3 -B "$REMOTE_DIR/deps-usable.py" "$out") ||
+unusable=$(deps_sets | SHARED="$SHARED" python3 -B "$REMOTE_DIR/deps-usable.py" "$out") ||
   { echo "deps-sets.sh: the projects' builds over these sets would have no usable artifact for:" >&2; echo "$unusable" >&2; exit 1; }
 rm -rf "$out/checkpoints" "$out/deps"
 mkdir "$out/deps"

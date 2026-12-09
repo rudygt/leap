@@ -11,7 +11,7 @@ use crate::{
         Input,
         artifact::{Digest, decode_bootstrap_registry, encode_bootstrap_registry},
     },
-    storage::{Decoder, StableHash, table},
+    storage::{PageRecord, StableHash, table},
     term::{Univ, level_record},
 };
 use num_bigint::BigUint;
@@ -34,6 +34,7 @@ mod thaw;
 use encode::encode;
 use thaw::from_image;
 pub use thaw::{Frozen, freeze, thaw};
+pub(crate) use thaw::refused;
 
 /// The base file path for `export` keyed by this kernel build's ABI fingerprint,
 /// so binaries of different kernel builds keep separate images.
@@ -105,8 +106,10 @@ pub fn write_bootstrap(
     toolchain: Digest,
 ) -> io::Result<()> {
     input.ensure_quiescent()?;
-    let registry = encode_bootstrap_registry(input, sections, toolchain)
-        .map_err(|error| io::Error::other(error.to_string()))?;
+    let registry = match encode_bootstrap_registry(input, sections, toolchain) {
+        Ok(registry) => registry,
+        Err(error) => return Err(thaw::refused(&error.to_string())),
+    };
     write_staged(destination, input, &registry, BOOTSTRAP_SOURCE)?.rename(destination)
 }
 
@@ -120,9 +123,12 @@ pub fn load_bootstrap_mapped(
 ) -> io::Result<Input> {
     let image = Image::load(backing, BOOTSTRAP_SOURCE)?;
     let mut input = from_image(image.clone(), threads)?;
-    decode_bootstrap_registry(&mut input, &image, sections, toolchain)
-        .and_then(|()| input.check_quotient_members())
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    if let Err(error) = decode_bootstrap_registry(&mut input, &image, sections, toolchain) {
+        return Err(flat::bad(&error.to_string()));
+    }
+    if let Err(error) = input.check_quotient_members() {
+        return Err(flat::bad(&error.to_string()));
+    }
     Ok(input)
 }
 

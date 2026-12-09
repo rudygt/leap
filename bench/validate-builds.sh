@@ -63,10 +63,10 @@ files_part() {
   file_build "$bin" "$p" "$dest" "$@"
   wall=$(( $(date +%s%N) - start ))
   if [ -d "$dest" ]; then
-    python3 - "$dest/wall.json" "$wall" "$(find "$dest/lanes" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' 2>/dev/null | wc -l)" <<'PY'
+    python3 - "$dest/wall.json" "$wall" "$(find "$dest/lanes" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' 2>/dev/null | wc -l)" \
+      "$("$(dirname "$0")/cpu-id.sh")" <<'PY'
 import json, sys
-path, wall, lanes = sys.argv[1:]
-cpu = next(l.split(':', 1)[1].strip() for l in open('/proc/cpuinfo') if l.startswith('model name'))
+path, wall, lanes, cpu = sys.argv[1:]
 json.dump({'wall': int(wall) / 1e9, 'lanes': int(lanes), 'cpu': cpu}, open(path, 'w'))
 PY
   fi

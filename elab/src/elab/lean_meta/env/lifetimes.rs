@@ -119,14 +119,6 @@ pub(in crate::elab::lean_meta) fn plan<C: Core>(rt: &mut Rt<H<C>>, e: &crate::el
 
 /// The hot scoped extensions whose common dependency-image prefix a zygote folds once for its lanes
 /// ([`scoped_prefixes`], [`warm_scoped_prefix`]).
-/// Hot scoped extensions checkpointed incrementally in the zygote across shared build-module prefixes.
-pub(in crate::elab::lean_meta) const WARMED_BUILD_EXTENSIONS: &[&str] = &[
-    "Lean.Parser.parserExtension",
-    "Lean.Meta.simpExtension",
-    "Lean.Meta.instanceExtension",
-    "Lean.Meta.Grind.grindExt",
-];
-
 const WARMED_SOURCE_MAP_EXTENSIONS: &[&str] = &[
     "Lean.classExtension",
     "Lean.Meta.Match.Extension.extension",
@@ -267,7 +259,7 @@ pub(in crate::elab::lean_meta) fn scoped_prefixes<C: Core>(rt: &mut Rt<H<C>>, e:
 /// before its lanes fork, in the view of a target whose chain it is. Its states are kept as the fold's checkpoints
 /// (`ScopedImports`), made persistent and published, so that a lane continues from them without writing their counts
 /// and its publication stops at them.
-pub(in crate::elab::lean_meta) fn warm_scoped_prefix<C: Core>(rt: &mut Rt<H<C>>, ext_name: &str, layer: usize, do_finalize: bool) -> R<()> {
+pub(in crate::elab::lean_meta) fn warm_scoped_prefix<C: Core>(rt: &mut Rt<H<C>>, ext_name: &str, layer: usize) -> R<()> {
     let Some(i) = extension_names(rt)?.into_iter().find_map(|(i, name)| (name == ext_name).then_some(i)) else {
         return Ok(());
     };
@@ -282,10 +274,9 @@ pub(in crate::elab::lean_meta) fn warm_scoped_prefix<C: Core>(rt: &mut Rt<H<C>>,
     let before: FxHashSet<usize> = rt.host.exts.scoped_imports.get(&i)
         .map(|im| im.states.keys().copied().collect())
         .unwrap_or_default();
-    let (fin, _) = import_work(rt, |rt| scoped_state(rt, p.ref_handle(), descr.ref_handle(), ctx.ref_handle(), layer, do_finalize, |_, m, private| {
+    let (fin, _) = import_work(rt, |rt| scoped_state(rt, p.ref_handle(), descr.ref_handle(), ctx.ref_handle(), layer, true, |_, m, private| {
         Ok(table.get(m, private).unwrap_or_else(Persistent::empty_array).get())
     }))?;
-    let fin_state = do_finalize.then_some(fin);
     if let Some(last) = rt.host.exts.import_plan.last_reader(layer) {
         if let Some(imports) = rt.host.exts.scoped_imports.get_mut(&i) && imports.lifetime.planned {
             for &k in imports.states.keys() {
@@ -302,127 +293,16 @@ pub(in crate::elab::lean_meta) fn warm_scoped_prefix<C: Core>(rt: &mut Rt<H<C>>,
         .filter(|&(k, _)| !before.contains(k))
         .flat_map(|(_, (s, scoped))| [s.clone(), scoped.clone()])
         .collect();
-    if let Some(fs) = fin_state {
-        roots.extend(imports.finalized.values().cloned());
-        roots.push(fs);
-    }
+    roots.extend(imports.finalized.values().cloned());
+    roots.push(fin);
     for o in &roots { o.ref_handle().lasting(); }
     for o in roots {
         drop(realize::imported_state(rt, o.ref_handle(), Ref::scalar(0))?);
     }
-    if do_finalize {
-        if let Some(imports) = rt.host.exts.scoped_imports.get_mut(&i) {
-            imports.published_layer = Some(layer);
-        }
+    if let Some(imports) = rt.host.exts.scoped_imports.get_mut(&i) {
+        imports.published_layer = Some(layer);
     }
     Ok(())
-}
-
-/// Select up to `MAX_BUILD_LAYERS` high-fanout shared build-module prefixes for lazy zygote warming using a
-/// temporary trie that is dropped immediately, avoiding `ImportPlan`/`ImportLayers` memory bloat in parallel builds.
-pub(in crate::elab::lean_meta) fn plan_build_warm_layers<C: Core>(
-    rt: &mut Rt<H<C>>, e: &crate::elab::Elab<crate::meta::Meta>, targets: &[u32],
-) {
-    const MAX_BUILD_LAYERS: usize = 4;
-    if targets.len() < 32 {
-        return;
-    }
-    let min_readers = (targets.len() / 48).clamp(20, 48);
-    let names = &e.m.st.names;
-    let images: FxHashMap<_, _> = module_indices(rt).iter().filter_map(|(text, &image)| {
-        let mut native = Name::ANON;
-        for component in text.split('.') { native = names.find_str(native, component)?; }
-        Some((native, image))
-    }).collect();
-    let modules = e.m.modules.as_ref().expect("the build's modules");
-    struct Node {
-        parent: usize,
-        source: Option<ImportSource>,
-        count: usize,
-        entries_depth: usize,
-        is_entry: bool,
-        children: FxHashMap<ImportSource, usize>,
-    }
-    let mut nodes = vec![Node {
-        parent: 0, source: None, count: 0, entries_depth: 0, is_entry: false, children: FxHashMap::default(),
-    }];
-    let mut target_nodes: Vec<(String, usize)> = Vec::with_capacity(targets.len());
-    for &target in targets {
-        let visible = modules.visible(target);
-        let tname = modules.name(target);
-        let mut cur = 0usize;
-        for (module, private) in modules.import_order(target, &visible) {
-            if module == tname { continue; }
-            let src = if let Some(&img) = images.get(&module) {
-                ImportSource::Image(img, private)
-            } else {
-                let id = rt.host.exts.intern_module(&names.display(module));
-                ImportSource::Entries(id, private)
-            };
-            let next = if let Some(&c) = nodes[cur].children.get(&src) {
-                c
-            } else {
-                let id = nodes.len();
-                let is_entry = matches!(src, ImportSource::Entries(..));
-                let entries_depth = nodes[cur].entries_depth + usize::from(is_entry);
-                nodes.push(Node {
-                    parent: cur, source: Some(src), count: 0, entries_depth, is_entry, children: FxHashMap::default(),
-                });
-                nodes[cur].children.insert(src, id);
-                id
-            };
-            nodes[next].count += 1;
-            cur = next;
-        }
-        target_nodes.push((names.display(tname), cur));
-    }
-    let mut candidates: Vec<(usize, usize)> = Vec::new();
-    for (id, node) in nodes.iter().enumerate().skip(1) {
-        if !node.is_entry || node.count < min_readers { continue; }
-        if node.children.values().any(|&c| nodes[c].count >= min_readers) { continue; }
-        candidates.push((node.count * node.entries_depth, id));
-    }
-    candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-    candidates.truncate(MAX_BUILD_LAYERS);
-    if candidates.is_empty() {
-        return;
-    }
-    let mut chosen: FxHashMap<usize, usize> = FxHashMap::default();
-    for (_, id) in candidates {
-        let mut path = Vec::new();
-        let mut cur = id;
-        while cur != 0 {
-            path.push(nodes[cur].source.expect("non-root trie node"));
-            cur = nodes[cur].parent;
-        }
-        let mut layer = 0usize;
-        for src in path.into_iter().rev() {
-            layer = rt.host.exts.imports.extend(layer, src);
-        }
-        chosen.insert(id, layer);
-    }
-    rt.host.exts.build_warm_triggers.clear();
-    for (name, mut cur) in target_nodes {
-        while cur != 0 {
-            if let Some(&layer) = chosen.get(&cur) {
-                rt.host.exts.build_warm_triggers.insert(name, layer);
-                break;
-            }
-            cur = nodes[cur].parent;
-        }
-    }
-}
-
-/// Return the planned shared build-module layer unlocked when `module` is claimed in the zygote, if not yet warmed.
-pub(in crate::elab::lean_meta) fn claim_warm_build_layer<C: Core>(rt: &mut Rt<H<C>>, module: &str) -> Option<usize> {
-    if rt.host.exts.lane_mode || crate::build::recovery::in_lane() {
-        return None;
-    }
-    let layer = rt.host.exts.build_warm_triggers.remove(module)?;
-    if !rt.host.exts.warmed_build_layers.insert(layer) {
-        return None;
-    }
-    Some(layer)
 }
 
 /// Fold hot `source_map` extensions over the current dependency-image layer once in the zygote so lanes inherit

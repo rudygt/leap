@@ -116,8 +116,8 @@ impl PartialEq for Node {
 pub(crate) const T_BVAR: u32 = 0;
 pub(crate) const T_FVAR: u32 = 1;
 const T_MVAR: u32 = 2;
-const T_SORT: u32 = 3;
-const T_CONST: u32 = 4;
+pub(crate) const T_SORT: u32 = 3;
+pub(crate) const T_CONST: u32 = 4;
 pub(crate) const T_APP: u32 = 5;
 pub(crate) const T_LAM: u32 = 6;
 pub(crate) const T_PI: u32 = 7;

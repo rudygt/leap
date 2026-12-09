@@ -64,6 +64,15 @@ pub(super) struct Installed {
     rows: InstalledRows,
 }
 
+impl crate::storage::PageRecord for (u32, Arc<Installed>) {
+    fn decode(_: &crate::flat::Image, _: usize) -> Self {
+        unreachable!("imageless base has no packed pages")
+    }
+    fn decoded_bytes(_: &[Self]) -> usize {
+        unreachable!("imageless base has no packed pages")
+    }
+}
+
 pub(super) struct InstalledRows(pub(super) MappedArtifactRows);
 
 impl InstalledRows {

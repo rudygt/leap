@@ -58,19 +58,24 @@ part() {
   fi
   # The parts after the run's own leap part (they wait for it through their inputs) run on its set.
   [ "$p" = leap ] || [ ! -e "$out/leap.done" ] || leap=$out/leap/set
-  # Every part needs the artifact toolchain set of the run's revision: the leap programs its build starts run on it
-  # (deps-part.sh installs it), and a part over our own Lean core builds on it.
-  if [ ! -s "$(on_host "$leap")/format" ]; then
-    echo "$p: not built, no artifact toolchain set $leap" >> "$out/timing.txt"
-    touch "$out/$p.ended"
-    return 0
-  fi
+  # Every part outside the core/toolchain bootstrap needs the artifact toolchain set of the run's revision: the leap
+  # programs its build starts run on it (deps-part.sh installs it), and a part over our own Lean core builds on it.
+  case $p in
+    toolchain|core|lean|leap) ;;
+    *)
+      if [ ! -s "$(on_host "$leap")/format" ]; then
+        echo "$p: not built, no artifact toolchain set $leap" >> "$out/timing.txt"
+        touch "$out/$p.ended"
+        return 0
+      fi
+      ;;
+  esac
   [ "$deps" != leap ] && [ ! -s "$(on_host "$input")/toolchain" ] || toolchain=$leap
   # The run's own toolchain set reaches the VM as the run's sets do, as an input.
   case $toolchain in "$out"/*) [ "$toolchain" = "$input" ] || set -- "$@" "REMOTE_INPUT=$input:$toolchain" ;; esac
   local bootstrap=
-  # A format rebuild's own stock seed is the first set of that format.
-  if [ -s "$out/format-key" ] && [[ "$p" = core || "$p" = lean ]]; then
+  # A format rebuild's or new series' own stock seed is the first set of that format/version.
+  if [[ "$p" = core || "$p" = lean ]] && { [ -s "$out/format-key" ] || { [ ! -s "$SHARED/deps/ours/format" ] && grep -qx toolchain "$out/parts.txt"; }; }; then
     while [ ! -e "$out/toolchain.ended" ]; do sleep 60; done
     if [ ! -e "$out/toolchain.done" ]; then
       echo "$p: not built, toolchain seed incomplete" >> "$out/timing.txt"

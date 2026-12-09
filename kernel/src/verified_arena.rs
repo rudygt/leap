@@ -177,11 +177,17 @@ impl<T> Arena<T> {
         self.leases = self.leases - 1;
     }
 
-    pub fn get(&self, i: usize) -> &T {
+    pub fn get(&self, i: usize) -> &T
+    where
+        T: crate::storage::PageRecord,
+    {
         self.base.get_with_tail(i, &self.tail).expect("arena index out of bounds")
     }
 
-    pub fn try_get(&self, i: usize) -> Option<&T> {
+    pub fn try_get(&self, i: usize) -> Option<&T>
+    where
+        T: crate::storage::PageRecord,
+    {
         self.base.get_with_tail(i, &self.tail)
     }
 }
@@ -209,7 +215,7 @@ mod tests {
     }
 }
 
-impl<T> std::ops::Index<usize> for Arena<T> {
+impl<T: crate::storage::PageRecord> std::ops::Index<usize> for Arena<T> {
     type Output = T;
 
     fn index(&self, i: usize) -> &Self::Output {

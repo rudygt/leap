@@ -16,7 +16,7 @@ shared_series "$HOME/code/leap" "$(cat "$out/revision")"
 d=$SHARED/deps
 mkdir -p "$d"
 source "$here/deps-lib.sh"
-refused=$(deps_sets | python3 -B "$here/deps-usable.py" "$out") || [ -n "$refused" ]
+refused=$(deps_sets | SHARED="$SHARED" python3 -B "$here/deps-usable.py" "$out") || [ -n "$refused" ]
 if [ -n "$refused" ]; then printf '%s\n' "$refused"; fi > "$out/refused.txt"
 held=
 if grep -qsx leap "$out/parts.txt"; then

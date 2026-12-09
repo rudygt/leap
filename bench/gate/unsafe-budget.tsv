@@ -1,5 +1,5 @@
 elab/lean-rt/src/capi.rs	81	0
-elab/lean-rt/src/containers.rs	8	0
+elab/lean-rt/src/containers.rs	9	0
 elab/lean-rt/src/images.rs	3	0
 elab/lean-rt/src/interp.rs	91	0
 elab/lean-rt/src/learned.rs	1	0
@@ -15,11 +15,13 @@ elab/lean-rt/src/tasks/mod.rs	3	0
 elab/lean-rt/src/typed.rs	12	0
 elab/lean-rt/src/verified.rs	1	0
 elab/lean-rt/src/view.rs	23	0
-elab/leap-sys/src/fs.rs	2	0
-elab/leap-sys/src/lent.rs	5	0
+elab/leap-sys/src/allocator.rs	1	0
+elab/leap-sys/src/fs.rs	3	0
+elab/leap-sys/src/lent.rs	9	0
 elab/leap-sys/src/libm.rs	1	0
-elab/leap-sys/src/perf.rs	1	0
-elab/leap-sys/src/process.rs	11	0
+elab/leap-sys/src/mmap.rs	16	0
+elab/leap-sys/src/perf.rs	5	0
+elab/leap-sys/src/process.rs	25	1
 elab/leap-sys/src/stdio.rs	15	0
 elab/leap-sys/src/uv.rs	62	1
 elab/src/artifact.rs	2	0

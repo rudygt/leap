@@ -21,7 +21,6 @@ sha=$(git -C "$HOME/code/leap" rev-parse --verify "$1^{commit}")
 mkdir -p "$2"
 out=$(cd "$2" && pwd)
 R=$HOME/code/leap-scratch/remote
-S=$HOME/code/leap-scratch
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 echo "$sha" > "$out/revision"
 started=$(date +%s)
@@ -35,10 +34,15 @@ exec {semfd}<>"$sem"
 rm -f "$sem"
 trap '(source "$lib" 2> /dev/null && shared_series "$HOME/code/leap" "$sha" && shared_unpin) || true; git -C "$HOME/code/leap" worktree remove --force "$tree"' EXIT
 cd "$tree"
+# The revision's series of the shared data (shared_series, by its Lean version): the lists, the stock sides and the
+# heartbeat report read it (SCRATCH for the Python ones).
+S=$(source "$lib" && shared_series "$HOME/code/leap" "$sha" && echo "$SHARED")
+export SCRATCH=$S
 # One generation of the shared data for every shard, pinned for this process: the newest one the revision reads
 # (shared_newest_for: a landing that changed the formats after the candidate merged main publishes a generation it
 # cannot read).
-gen=$(source "$lib" && REMOTE_SHARED_GENERATION=$(shared_newest_for "$sha") && shared_pin > /dev/null && echo "$SHARED_PINNED")
+gen=$(source "$lib" && shared_series "$HOME/code/leap" "$sha" && REMOTE_SHARED_GENERATION=$(shared_newest_for "$sha") && shared_pin > /dev/null &&
+  echo "$SHARED_PINNED")
 # Ensure pre-packed archives exist before shards launch.
 "$here/stateless-archives.sh" "$sha" "$gen" > "$out/archives.log" 2>&1
 # The nightly's lists, every module and test, in place of select.py's: each project's own
@@ -112,11 +116,11 @@ for shape in root user; do
   if ! ls "$milestone"/*/result.json > /dev/null 2>&1 && ! systemctl --user is-active -q "memory-milestone-stock-$shape"; then
     mkdir -p "$milestone"
     systemd-run --user --unit="memory-milestone-stock-$shape" --collect -E PATH="$PATH" -E HOME="$HOME" --working-directory="$HOME/code/leap" \
-      bash -c 'env -u REMOTE_VM REMOTE_TYPE=xlarge bench/remote/remote-run bench/memory-milestone/run.sh stock "$2" "$1/$(date -u +%m%d-%H%M)-stock" > "$1/job.log" 2>&1' _ "$milestone" "$shape"
+      bash -c 'env -u REMOTE_VM REMOTE_TYPE=xlarge REMOTE_COMMIT="$3" bench/remote/remote-run bench/memory-milestone/run.sh stock "$2" "$1/$(date -u +%m%d-%H%M)-stock" > "$1/job.log" 2>&1' _ "$milestone" "$shape" "$sha"
   fi
 done
 # The heartbeat report (a report, not part of the verdict), and stock's rows for the projects that lack them for their
-# inputs, each made on a pool VM by a unit of its own from the main checkout, for the next nightly.
+# inputs, each made on a pool VM by a unit of its own (the revision's commit), for the next nightly.
 python3 -B bench/heartbeats/report.py "$out" || echo "the heartbeat report failed" >&2
 while read -r name workspace targets key; do
   [ -n "$name" ] || continue
@@ -125,8 +129,8 @@ while read -r name workspace targets key; do
   cp "$targets" "$dir/targets.txt"
   systemctl --user is-active -q "hb-stock-$name" ||
     systemd-run --user --unit="hb-stock-$name" --collect -E PATH="$PATH" -E HOME="$HOME" --working-directory="$HOME/code/leap" \
-      bash -c 'env -u REMOTE_VM REMOTE_TYPE=xlarge REMOTE_INPUT="$2" bench/remote/remote-run bench/heartbeats/stock-rows.sh "$1" "$2/targets.txt" "$2" > "$2/job.log" 2>&1' \
-      _ "$workspace" "$dir"
+      bash -c 'env -u REMOTE_VM REMOTE_TYPE=xlarge REMOTE_INPUT="$2" REMOTE_COMMIT="$3" bench/remote/remote-run bench/heartbeats/stock-rows.sh "$1" "$2/targets.txt" "$2" > "$2/job.log" 2>&1' \
+      _ "$workspace" "$dir" "$sha"
 done < "$out/heartbeats/pending.txt"
 ended=$(date +%s)
 read -r seconds dollars < <(python3 - "$out" <<'PY'

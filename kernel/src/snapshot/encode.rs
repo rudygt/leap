@@ -392,7 +392,8 @@ fn write_nats<W: Write + Seek>(
         None => 0,
     };
     for i in start..input.t.scope.nats_len() {
-        let rec = input.t.scope.with_nat_uncached(i, |n| pool.bytes(&n.to_bytes_le()));
+        let nat = input.t.scope.nat_uncached(i);
+        let rec = pool.bytes(&nat.as_ref().to_bytes_le());
         out.u32s(NATS, &rec)?;
     }
     Ok(())
@@ -413,7 +414,8 @@ fn write_strs<W: Write + Seek>(
         None => 0,
     };
     for i in start..input.t.scope.strs_len() {
-        let rec = input.t.scope.with_str_uncached(i, |s| pool.bytes(s.as_bytes()));
+        let text = input.t.scope.str_uncached(i);
+        let rec = pool.bytes(text.as_ref().as_bytes());
         out.u32s(STRS, &rec)?;
     }
     Ok(())
@@ -435,7 +437,7 @@ fn write_levels<W: Write + Seek>(
         None => (0, vec![0u32; total_levels]),
     };
     for i in levels_start..total_levels {
-        let level = input.t.u.levels.with_uncached(i, |l| *l);
+        let level = *input.t.u.levels.get_uncached(i).as_ref();
         out.u32s(LEVELS, &level_record(level))?;
         level_hashes[i] = level.stable_hash();
     }
@@ -464,33 +466,27 @@ fn write_names<W: Write + Seek>(
         None => (0, vec![0u32; total_names], vec![0u32; total_names]),
     };
     for i in names_start..total_names {
-        let (record, name_hash, display_hash) = input.env.name_keys().with_uncached(i, |key| {
-            input.env.names().with_uncached(i, |display_str| {
-                let (tag, pre, component) = match key {
-                    NameKey::Root => (0, 0, [0, 0, 0]),
-                    NameKey::Str(pre, s) => (1, *pre, pool.bytes(s.as_bytes())),
-                    NameKey::Num(pre, n) => (2, *pre, pool.bytes(&n.to_bytes_le())),
-                };
-                let display = pool.bytes(display_str.as_bytes());
-                (
-                    [
-                        tag,
-                        pre,
-                        component[0],
-                        component[1],
-                        component[2],
-                        display[0],
-                        display[1],
-                        display[2],
-                    ],
-                    key.stable_hash(),
-                    display_str.stable_hash(),
-                )
-            })
-        });
+        let key = input.env.name_keys().get_uncached(i);
+        let display_str = input.env.names().get_uncached(i);
+        let (tag, pre, component) = match key.as_ref() {
+            NameKey::Root => (0, 0, [0, 0, 0]),
+            NameKey::Str(pre, s) => (1, *pre, pool.bytes(s.as_bytes())),
+            NameKey::Num(pre, n) => (2, *pre, pool.bytes(&n.to_bytes_le())),
+        };
+        let display = pool.bytes(display_str.as_ref().as_bytes());
+        let record = [
+            tag,
+            pre,
+            component[0],
+            component[1],
+            component[2],
+            display[0],
+            display[1],
+            display[2],
+        ];
         out.u32s(NAMES, &record)?;
-        name_hashes[i] = name_hash;
-        display_hashes[i] = display_hash;
+        name_hashes[i] = key.as_ref().stable_hash();
+        display_hashes[i] = display_str.as_ref().stable_hash();
     }
     Ok((name_hashes, display_hashes))
 }
@@ -531,12 +527,14 @@ fn write_decls<W: Write + Seek>(
             }
         }
     } else {
-        input.env.decls().try_for_each_sorted_uncached(|name, d| -> io::Result<()> {
-            let rec = encode_decl_record(*name, d, pool);
+        let decls = input.env.decls();
+        for (name, source) in decls.sorted_sources_uncached() {
+            let d = decls.get_sorted_value_uncached(&name, source);
+            let rec = encode_decl_record(name, d.as_ref(), pool);
             written += 1;
-            decl_index[*name as usize] = narrow(written);
-            out.u32s(DECLS, &rec)
-        })?;
+            decl_index[name as usize] = narrow(written);
+            out.u32s(DECLS, &rec)?;
+        }
     }
     Ok(decl_index)
 }
@@ -556,7 +554,7 @@ fn write_hints_extending<W: Write + Seek>(
     let old_dir = img.u32s(HINT_TABLE);
     let old_hints = img.u32s(HINTS);
     let mut new_entries: Vec<(u32, u64, u32)> = Vec::new();
-    for (_, &head) in input.t.hints.heads.entries() {
+    for (_, head) in input.t.hints.heads.entries() {
         let mut next = Some(head);
         while let Some(id) = next {
             let node = input.t.unpack_uncached(id);
@@ -671,7 +669,7 @@ fn write_hints_fresh<W: Write + Seek>(
     total_keys: u32,
 ) -> io::Result<()> {
     let mut ids: Vec<u32> = input.t.hints.packed.as_ref().map_or_else(Vec::new, |packed| packed.ids().collect());
-    for (_, &head) in input.t.hints.heads.entries() {
+    for (_, head) in input.t.hints.heads.entries() {
         let mut next = Some(head);
         while let Some(id) = next {
             ids.push(id);

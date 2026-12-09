@@ -190,6 +190,10 @@ impl ImvMemo {
             max_ep: 0,
         }
     }
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
     #[cfg(test)]
     pub(crate) fn slots_ptr(&self) -> *const () {
         self.slots.as_ptr().cast()

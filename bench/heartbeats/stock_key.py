@@ -3,11 +3,12 @@
 workspace's commit (relative to the shared data), its manifest and toolchain, the targets file, its options (options.py)
 and the stock side's scripts. A row set made for a key stays valid until one of these changes."""
 import hashlib
+import os
 import subprocess
 import sys
 from pathlib import Path
 
-S = Path.home() / 'code/leap-scratch'
+S = Path(os.environ.get('SCRATCH', Path.home() / 'code/leap-scratch'))
 here = Path(__file__).resolve().parent
 
 

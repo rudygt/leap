@@ -120,6 +120,7 @@ struct XAnswer {
     expr: Vec<u32>,
     num_mvars: u32,
     lparams: Vec<Name>,
+    size: u32,
 }
 
 /// A problem's key, and its variables in key order: free variables and metavariables (`true` for free
@@ -307,8 +308,9 @@ impl Meta {
                     self.ser_key(v, toks, vars, lvars, extra)?;
                 }
             } else {
+                let ty = self.mvar_ty(i);
                 let d = &self.mvars[i as usize];
-                let (ty, kind, depth) = (d.ty, d.kind, d.depth);
+                let (kind, depth) = (d.kind, d.depth);
                 let ty = self.instantiate_mvars(ty);
                 toks.push(kind as u32);
                 toks.push(self.depth.saturating_sub(depth));
@@ -323,6 +325,10 @@ impl Meta {
     }
 
     pub(crate) fn xcache_get(&mut self, k: &XKey) -> Option<Option<Cached>> {
+        self.xcache_get_sized(k).map(|o| o.map(|(c, _)| c))
+    }
+
+    pub(crate) fn xcache_get_sized(&mut self, k: &XKey) -> Option<Option<(Cached, u32)>> {
         if k.generation != self.xcache.shape_generation {
             return None;
         }
@@ -336,11 +342,15 @@ impl Meta {
         Some(a.map(|a| {
             let mut p = 0;
             let expr = self.deser(&a.expr, &mut p, &k.vars, &k.lvars);
-            Cached { expr, num_mvars: a.num_mvars, lparams: a.lparams }
+            (Cached { expr, num_mvars: a.num_mvars, lparams: a.lparams }, a.size)
         }))
     }
 
     pub(crate) fn xcache_put(&mut self, k: XKey, v: &Option<Cached>) {
+        self.xcache_put_sized(k, v, 1);
+    }
+
+    pub(crate) fn xcache_put_sized(&mut self, k: XKey, v: &Option<Cached>, size: u32) {
         // A key made before the answers were cleared names forgotten shapes, which later ones may have taken.
         if k.generation != self.xcache.shape_generation {
             return;
@@ -360,13 +370,18 @@ impl Meta {
                 if self.ser(c.expr, &mut toks, &mut vars, &mut lvars, MAX_KEY_TOKENS).is_none() || vars.len() > n || lvars.len() > ln {
                     return;
                 }
-                Some(XAnswer { expr: toks, num_mvars: c.num_mvars, lparams: c.lparams.clone() })
+                Some(XAnswer { expr: toks, num_mvars: c.num_mvars, lparams: c.lparams.clone(), size })
             }
         };
         self.xcache.stores += 1;
         let found = self.found.clone();
         let consts = self.env.len() as u32;
         self.xcache.map.insert(k.toks, (a, found, consts));
+    }
+
+    #[inline]
+    pub(crate) fn xcache_len(&self) -> usize {
+        self.xcache.map.len()
     }
 
     /// `e` in a key: its shape, then the numbers in `vars` and `lvars` of its variables and universe metavariables

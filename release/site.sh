@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # release/site.sh ROOT: the release site's own files from this directory into the web root ROOT: ROOT/install.sh,
-# ROOT/CHANGELOG.md, and ROOT/README.md with ROOT/index.html rendering it (pandoc). README.md's sizes are the measured
-# release's (ROOT/footprint.json, release/footprint.sh's report on a published release, its tag in tags.txt): @TAG@,
-# @COMPRESSED@ (its tarball), @UNPACKED@ (its installation), @DOWNLOAD@ (the binary cache archive a Mathlib project's
-# first build downloads) and @CACHE@ (~/.cache/leap after that build), in decimal units.
+# ROOT/front.sh (the version-free `leap` that install.sh installs), ROOT/CHANGELOG.md, and ROOT/README.md with
+# ROOT/index.html rendering it (pandoc). README.md's sizes are the measured release's (ROOT/footprint.json,
+# release/footprint.sh's report on a published release, its tag in tags.txt): @TAG@, @COMPRESSED@ (its tarball),
+# @UNPACKED@ (its installation), @DOWNLOAD@ (the binary cache archive a Mathlib project's first build downloads) and
+# @CACHE@ (~/.cache/leap after that build), in decimal units.
 set -euo pipefail
 root=$(realpath "$1")
 here=$(cd "$(dirname "$0")" && pwd)
 # Each site file is written beside its place and renamed into it.
 put() { chmod 644 "$root/$1.tmp" && mv "$root/$1.tmp" "$root/$1"; }
 cp "$here/install.sh" "$root/install.sh.tmp" && put install.sh
+cp "$here/front.sh" "$root/front.sh.tmp" && put front.sh
 cp "$here/CHANGELOG.md" "$root/CHANGELOG.md.tmp" && put CHANGELOG.md
 python3 - "$root" "$here/README.md" > "$root/README.md.tmp" <<'SIZES'
 import json, os, sys

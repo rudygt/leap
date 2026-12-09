@@ -7,10 +7,8 @@
 //! Maps compare complete keys after probing and overlays shadow base entries,
 //! including deletions. Hashes affect lookup speed, never key equality.
 //!
-//! The page cache forms the opaque checking-path boundary for Aeneas:
 //! `page_cache::Pages<T>` denotes a fixed sequence and `get(i)` returns its ith
-//! value, record `i` as the `Decoder` its construction names decodes it. Base
-//! selection, overlay reads and table probing are translated. Whole-map enumeration is an opaque trusted-producer operation.
+//! value, record `i` as `T::decode` (`PageRecord`) decodes it.
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     borrow::Borrow,
@@ -24,14 +22,36 @@ pub(crate) mod packed;
 pub(crate) mod page_cache;
 #[path = "storage/producer.rs"]
 mod producer;
+pub(crate) use producer::EntryRef;
 
-/// How a page cache reads the records of an image: each place that makes a cache names an instance of its own.
-pub(crate) trait Decoder<T> {
+/// How a page cache reads records of type `Self` from an image.
+pub(crate) trait PageRecord: Sized {
     /// Record `i` of `image`.
-    fn decode(image: &crate::flat::Image, i: usize) -> T;
+    fn decode(image: &crate::flat::Image, i: usize) -> Self;
     /// The bytes a decoded page of records charges against the cache budget.
-    fn decoded_bytes(page: &[T]) -> usize;
+    fn decoded_bytes(page: &[Self]) -> usize;
 }
+
+macro_rules! imageless_records {
+    ($($t:ty),* $(,)?) => {$(
+        impl PageRecord for $t {
+            fn decode(_: &crate::flat::Image, _: usize) -> Self {
+                unreachable!("imageless base has no packed pages")
+            }
+            fn decoded_bytes(_: &[Self]) -> usize {
+                unreachable!("imageless base has no packed pages")
+            }
+        }
+    )*};
+}
+imageless_records!(
+    (u32, u32),
+    Vec<u32>,
+    Vec<u64>,
+    (u32, Arc<str>),
+    Option<Arc<str>>,
+    (u32, Vec<u32>),
+);
 
 pub(crate) struct Base<T> {
     values: Vec<T>,
@@ -65,7 +85,10 @@ impl<T> Base<T> {
             flat: None,
         }
     }
-    pub(crate) fn from_packed(len: usize, pages: page_cache::Pages<T>) -> Self {
+    pub(crate) fn from_packed(len: usize, pages: page_cache::Pages<T>) -> Self
+    where
+        T: PageRecord,
+    {
         Self {
             values: Vec::new(),
             len,
@@ -143,7 +166,10 @@ impl<T> Base<T> {
         &self.values
     }
     #[inline(always)]
-    pub(crate) fn get(&self, i: usize) -> Option<&T> {
+    pub(crate) fn get(&self, i: usize) -> Option<&T>
+    where
+        T: PageRecord,
+    {
         if let Some(value) = self.values.get(i) { return Some(value); }
         if self.flat.is_none() { return None; }
         self.get_packed(i)
@@ -153,13 +179,19 @@ impl<T> Base<T> {
     /// suffix bounds check before the cold lookup; a well-formed arena cannot
     /// span that wrap.
     #[inline(always)]
-    pub(crate) fn get_with_tail<'a>(&'a self, i: usize, tail: &'a [T]) -> Option<&'a T> {
+    pub(crate) fn get_with_tail<'a>(&'a self, i: usize, tail: &'a [T]) -> Option<&'a T>
+    where
+        T: PageRecord,
+    {
         if let Some(value) = self.values.get(i) { return Some(value); }
         if let Some(value) = tail.get(i.wrapping_sub(self.len)) { return Some(value); }
         self.get_packed(i)
     }
     #[cold]
-    fn get_packed(&self, i: usize) -> Option<&T> {
+    fn get_packed(&self, i: usize) -> Option<&T>
+    where
+        T: PageRecord,
+    {
         let flat = self.flat.as_ref()?;
         if i >= flat.sealed_len { return flat.tail.get(i - flat.sealed_len); }
         if i < flat.prefix_len { return Some(flat.pages.as_ref()?.get(i)); }
@@ -234,7 +266,10 @@ impl<T> Base<T> {
         result
     }
     #[cfg(test)]
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &T>
+    where
+        T: PageRecord,
+    {
         (0..self.len()).map(|i| &self[i])
     }
     #[cfg(test)]
@@ -254,7 +289,7 @@ impl<T> Base<T> {
         &self.values
     }
 }
-impl<T> Index<usize> for Base<T> {
+impl<T: PageRecord> Index<usize> for Base<T> {
     type Output = T;
     #[inline(always)]
     fn index(&self, i: usize) -> &T {
@@ -448,14 +483,20 @@ impl<K: Hash + Eq + StableHash + Clone, V> VacantEntry<'_, K, V> {
             Self::Overlay(map, key) => (key.clone(), Self::Overlay(map, key)),
         }
     }
-    pub(crate) fn insert(self, value: V) {
+    pub(crate) fn insert(self, value: V)
+    where
+        (K, V): PageRecord,
+    {
         match self {
             Self::Local(entry) => { entry.insert(value); }
             Self::Overlay(map, key) => map.insert(key, value),
         }
     }
 }
-impl<K: Hash + Eq + StableHash + Clone, V: Clone> Map<K, V> {
+impl<K: Hash + Eq + StableHash + Clone, V: Clone> Map<K, V>
+where
+    (K, V): PageRecord,
+{
     #[inline]
     pub(crate) fn entry(&mut self, key: K) -> Entry<'_, K, V> {
         if self.flat.is_none() && self.undo.is_none() {
@@ -544,6 +585,7 @@ impl<K: Hash + Eq + StableHash, V> Map<K, V> {
     pub(crate) fn get<Q: Hash + Eq + StableHash + ?Sized>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
+        (K, V): PageRecord,
     {
         if let Some(value) = self.local.get(key) {
             return Some(value);
@@ -557,6 +599,7 @@ impl<K: Hash + Eq + StableHash, V> Map<K, V> {
     fn get_base<Q: Hash + Eq + StableHash + ?Sized>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
+        (K, V): PageRecord,
     {
         let flat = self.flat.as_ref()?;
         let slots = match &flat.lookup {
@@ -594,11 +637,16 @@ impl<K: Hash + Eq + StableHash, V> Map<K, V> {
     pub(crate) fn contains_key<Q: Hash + Eq + StableHash + ?Sized>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
+        (K, V): PageRecord,
     {
         self.get(key).is_some()
     }
     #[inline]
-    pub(crate) fn insert(&mut self, key: K, value: V) where K: Clone {
+    pub(crate) fn insert(&mut self, key: K, value: V)
+    where
+        K: Clone,
+        (K, V): PageRecord,
+    {
         if self.flat.is_none() && self.undo.is_none() {
             self.local.insert(key, value);
             return;
@@ -616,7 +664,11 @@ impl<K: Hash + Eq + StableHash, V> Map<K, V> {
     /// Insert `(key, value)` if `key` is absent, returning `true` when inserted.
     /// In the unshared local non-transactional fast path this does a single hash probe.
     #[inline]
-    pub(crate) fn insert_if_absent(&mut self, key: K, value: V) -> bool where K: Clone {
+    pub(crate) fn insert_if_absent(&mut self, key: K, value: V) -> bool
+    where
+        K: Clone,
+        (K, V): PageRecord,
+    {
         if self.flat.is_none() && self.undo.is_none() {
             return match self.local.entry(key) {
                 std::collections::hash_map::Entry::Occupied(_) => false,
@@ -635,6 +687,7 @@ impl<K: Hash + Eq + StableHash, V> Map<K, V> {
     pub(crate) fn remove(&mut self, key: &K) -> bool
     where
         K: Clone,
+        (K, V): PageRecord,
     {
         if self.flat.is_none() && self.undo.is_none() {
             return self.local.remove(key).is_some();
@@ -689,13 +742,17 @@ impl<K: Hash + Eq + StableHash, V> Map<K, V> {
 impl<K: Hash + Eq + StableHash, Q: Hash + Eq + StableHash + ?Sized, V> Index<&Q> for Map<K, V>
 where
     K: Borrow<Q>,
+    (K, V): PageRecord,
 {
     type Output = V;
     fn index(&self, key: &Q) -> &V {
         self.get(key).expect("missing map key")
     }
 }
-impl<K: Hash + Eq + StableHash + Clone, V> FromIterator<(K, V)> for Map<K, V> {
+impl<K: Hash + Eq + StableHash + Clone, V> FromIterator<(K, V)> for Map<K, V>
+where
+    (K, V): PageRecord,
+{
     fn from_iter<I: IntoIterator<Item = (K, V)>>(entries: I) -> Self {
         let mut map = Self::default();
         for (key, value) in entries {
@@ -713,6 +770,14 @@ mod tests {
     impl StableHash for Key {
         fn stable_hash(&self) -> u32 {
             7
+        }
+    }
+    impl PageRecord for (Key, i32) {
+        fn decode(_: &crate::flat::Image, _: usize) -> Self {
+            unreachable!("imageless test map has no packed pages")
+        }
+        fn decoded_bytes(_: &[Self]) -> usize {
+            unreachable!("imageless test map has no packed pages")
         }
     }
     #[test]
@@ -830,35 +895,36 @@ mod tests {
     fn sealed_bases_share_their_prefix_and_keep_private_tails() {
         use crate::flat::Image;
         /// Record `i` is `i`.
-        struct Ordinal;
-        impl Decoder<u64> for Ordinal {
-            fn decode(_: &Image, i: usize) -> u64 {
-                i as u64
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct Ordinal(u64);
+        impl PageRecord for Ordinal {
+            fn decode(_: &Image, i: usize) -> Self {
+                Self(i as u64)
             }
-            fn decoded_bytes(page: &[u64]) -> usize {
+            fn decoded_bytes(page: &[Self]) -> usize {
                 std::mem::size_of_val(page)
             }
         }
         let image = std::sync::Arc::new(Image { count: 0, sections: Vec::new() });
-        let mut base = Base::from_packed(100, page_cache::Pages::new::<Ordinal>(image, 100));
-        base.append(&mut (100..110).collect());
+        let mut base = Base::from_packed(100, page_cache::Pages::<Ordinal>::new(image, 100));
+        base.append(&mut (100..110).map(Ordinal).collect());
         base.seal();
         let mut shared = base.share();
-        base.append(&mut (110..120).collect());
+        base.append(&mut (110..120).map(Ordinal).collect());
         base.seal();
-        base.append(&mut vec![999]);
-        shared.append(&mut vec![555, 556]);
+        base.append(&mut vec![Ordinal(999)]);
+        shared.append(&mut vec![Ordinal(555), Ordinal(556)]);
         assert_eq!((base.len(), shared.len()), (121, 112));
         for i in 0..110 {
-            assert_eq!((base[i], shared[i]), (i as u64, i as u64));
+            assert_eq!((base[i], shared[i]), (Ordinal(i as u64), Ordinal(i as u64)));
         }
-        assert_eq!((base[110], base[119], base[120]), (110, 119, 999));
-        assert_eq!((shared[110], shared[111], shared.get(112)), (555, 556, None));
+        assert_eq!((base[110], base[119], base[120]), (Ordinal(110), Ordinal(119), Ordinal(999)));
+        assert_eq!((shared[110], shared[111], shared.get(112)), (Ordinal(555), Ordinal(556), None));
         assert_eq!(std::ptr::from_ref(&base[3]), std::ptr::from_ref(&shared[3]));
         assert_eq!(std::ptr::from_ref(&base[105]), std::ptr::from_ref(&shared[105]));
         assert!(!shared.can_rewind(109) && shared.can_rewind(110));
         shared.truncate(111);
-        assert_eq!((shared.len(), shared[110]), (111, 555));
+        assert_eq!((shared.len(), shared[110]), (111, Ordinal(555)));
 
         let mut imageless = Base::new();
         imageless.append(&mut vec![7u64, 8, 9]);

@@ -55,7 +55,8 @@ Commands:
   lint [-- ARG...]              Run the root package's lint driver
   check-test, check-lint        Exit 0 when a test or lint driver is configured, 1 otherwise
   lean [OPTIONS] FILE           Build a workspace or standalone Lean file
-  update [OPTIONS] [TAG]        Update leap to the latest release (alias: self-update)
+  update [OPTIONS] [TAG]        Update leap to the newest releases (alias: self-update)
+  toolchain <subcommand>        Manage leap's toolchains, one per Lean version
   cache <get|status|clean>      Manage leap's dependency and build caches
   serve [-- ARGS...]            Run the Lean language server
   clean                         Remove .lake/leap and .lake/build
@@ -97,13 +98,14 @@ fn print_update_help() {
 Usage: leap update [OPTIONS] [TAG]
        leap self-update [OPTIONS] [TAG]
 
-Update leap to the latest published release (or a specific TAG like v0.1.1),
-keeping the elan `leap` toolchain link and editor setup up to date.
+Install the newest release for each Lean version leap has installed and for the
+latest release's Lean version (or the release TAG, like v0.1.1), keeping the elan
+`leap` toolchain link and editor setup up to date.
 
 Options:
-  --check             Check for a newer release without installing
-  --force             Reinstall even if already on the target version
-  --prune             Remove the installed releases other than the active one
+  --check             Check for newer releases without installing
+  --force             Reinstall even the releases already installed
+  --prune             Remove the installed releases older than their Lean version's newest
   -h, --help          Print this help message"
     );
 }
@@ -855,6 +857,7 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
                 Some(kind @ ("test" | "lint")) => print_driver_help(kind),
                 Some("lean") => print_lean_help(),
                 Some("update" | "self-update") => print_update_help(),
+                Some("toolchain") => print_toolchain_help(),
                 Some("cache") => print_cache_help(),
                 Some("serve") => print_serve_help(),
                 Some("clean") => print_clean_help(),
@@ -907,6 +910,7 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
             0
         }
         "update" | "self-update" => run_self_update(&args[i..], &opts),
+        "toolchain" => run_toolchain(&args[i..], &opts),
         "exe" | "exec" => {
             if let Err(e) = opts.parse_leading(args, &mut i) {
                 fail_usage(&e);
@@ -1322,39 +1326,158 @@ fn write_latest_check(latest: &str) {
     }
 }
 
-fn fetch_latest_tag(url: &str) -> Result<String, String> {
-    let latest_url = format!("{url}/latest");
+/// A Lean version's ordering key: its numeric components, then a release after its prereleases (`4.36.0-rc1`).
+fn lean_version_key(version: &str) -> (Vec<u64>, bool, String) {
+    let (core, pre) = version.split_once('-').unwrap_or((version, ""));
+    (core.split('.').map(|p| p.parse().unwrap_or(0)).collect(), pre.is_empty(), pre.to_owned())
+}
+
+/// A Lean version as `leap toolchain` takes it, `4.35.0`, `v4.35.0` or `leanprover/lean4:v4.35.0`, as the release
+/// site and `$LEAP_HOME/toolchains` name it: `4.35.0`.
+fn parse_lean_version(arg: &str) -> Result<String, String> {
+    let version = arg.rsplit(':').next().unwrap_or(arg);
+    let version = version.strip_prefix('v').unwrap_or(version);
+    let core = version.split_once('-').map_or(version, |(core, _)| core);
+    let numeric = core.split('.').count() == 3 && core.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    if numeric && version.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')) {
+        Ok(version.to_owned())
+    } else {
+        Err(format!("not a Lean version: `{arg}` (expected e.g. `4.35.0`)"))
+    }
+}
+
+/// A line of the release site's `versions.txt`: a Lean version leap has releases for, its newest release, and its
+/// status (`active` for the latest release's Lean version, `maintenance` for the others).
+#[derive(Debug, PartialEq, Eq)]
+struct SiteLine {
+    lean: String,
+    tag: String,
+    status: String,
+}
+
+fn parse_versions(text: &str) -> Result<Vec<SiteLine>, String> {
+    let mut out = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        match line.split_whitespace().collect::<Vec<_>>()[..] {
+            [lean, tag, status] if parse_lean_version(lean).as_deref() == Ok(lean) && is_valid_release_tag(tag) => {
+                out.push(SiteLine { lean: lean.to_owned(), tag: tag.to_owned(), status: status.to_owned() });
+            }
+            _ => return Err(format!("unexpected line in the release site's versions.txt: `{line}`")),
+        }
+    }
+    Ok(out)
+}
+
+/// The release site's file `name`.
+fn fetch_site_file(url: &str, name: &str) -> Result<String, String> {
+    let file_url = format!("{url}/{name}");
     let out = Command::new("curl")
-        .args(["-fsSL", "--max-time", "15", &latest_url])
+        .args(["-fsSL", "--max-time", "15", &file_url])
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("failed to run `curl`: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         return Err(if err.is_empty() {
-            format!("failed to fetch {latest_url} ({})", out.status)
+            format!("failed to fetch {file_url} ({})", out.status)
         } else {
-            format!("failed to fetch {latest_url}: {err}")
+            format!("failed to fetch {file_url}: {err}")
         });
     }
-    let tag = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if !is_valid_release_tag(&tag) {
-        return Err(format!("unexpected release tag `{tag}` from {latest_url}"));
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The Lean versions leap has releases for, from the release site; the active one's tag is the latest release.
+fn fetch_versions(url: &str) -> Result<Vec<SiteLine>, String> {
+    let lines = parse_versions(&fetch_site_file(url, "versions.txt")?)?;
+    if let Some(active) = lines.iter().find(|l| l.status == "active") {
+        write_latest_check(&active.tag);
     }
-    write_latest_check(&tag);
-    Ok(tag)
+    Ok(lines)
 }
 
-/// Remove the installed releases other than the active one: each `$LEAP_HOME/toolchains/LEAN/TAG` (and each
-/// `$LEAP_HOME/releases/TAG` of the layout before the Lean version was in it) but the release `current` points to,
-/// or, when `current` resolves to none of them, but `keep_tag`. A Lean version left without releases goes with its
-/// last one, and so do the toolchain links in `~/.cache/leap/toolchains` that pointed into what was removed.
+/// The installed releases, each `$LEAP_HOME/toolchains/LEAN/TAG` holding `bin/leap`: per Lean version, oldest first,
+/// its tags, oldest first.
+fn installed_toolchains(home: &Path) -> Vec<(String, Vec<String>)> {
+    let names = |dir: &Path| -> Vec<String> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect()
+    };
+    let root = home.join("toolchains");
+    let mut out: Vec<(String, Vec<String>)> = names(&root)
+        .into_iter()
+        .filter(|lean| parse_lean_version(lean).as_deref() == Ok(lean.as_str()))
+        .filter_map(|lean| {
+            let dir = root.join(&lean);
+            let mut tags: Vec<String> = names(&dir)
+                .into_iter()
+                .filter(|t| parse_semver(t).is_some() && dir.join(t).join("bin/leap").is_file())
+                .collect();
+            tags.sort_by_key(|t| parse_semver(t));
+            (!tags.is_empty()).then_some((lean, tags))
+        })
+        .collect();
+    out.sort_by_key(|(lean, _)| lean_version_key(lean));
+    out
+}
+
+/// Install the release `tag` with the release site's `install.sh`, which keeps download, SHA256 check, layout,
+/// `current`, the toolchain link, the front and the elan link in one place.
+fn run_installer(url: &str, home: &Path, tag: &str) -> Result<(), String> {
+    let tmp = TempDir::new("leap-update");
+    let script = tmp.path().join("install.sh");
+    let install_url = format!("{url}/install.sh");
+    let dl = Command::new("curl")
+        .args(["-fsSL", "--max-time", "30", "-o"])
+        .arg(&script)
+        .arg(&install_url)
+        .stdin(Stdio::null())
+        .status()
+        .map_err(|e| format!("failed to run `curl`: {e}"))?;
+    if !dl.success() {
+        return Err(format!("failed to download {install_url} ({dl})"));
+    }
+    let status = Command::new("sh")
+        .arg(&script)
+        .arg(tag)
+        .env("LEAP_HOME", home)
+        .env("LEAP_RELEASE_URL", url)
+        .stdin(Stdio::null())
+        .status()
+        .map_err(|e| format!("failed to run installer: {e}"))?;
+    if !status.success() {
+        return Err(format!("installing leap {tag} failed ({status})"));
+    }
+    Ok(())
+}
+
+/// Remove the links in `toolchain_links` that point into one of `removed` and dangle now.
+fn remove_links_into(toolchain_links: &Path, removed: &[PathBuf]) -> Result<(), String> {
+    for entry in std::fs::read_dir(toolchain_links).into_iter().flatten().flatten() {
+        let link = entry.path();
+        if let Ok(target) = std::fs::read_link(&link) {
+            let target = if target.is_absolute() { target } else { toolchain_links.join(target) };
+            if removed.iter().any(|d| target.starts_with(d)) && !link.exists() {
+                std::fs::remove_file(&link).map_err(|e| format!("{}: {e}", link.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Remove the installed releases that are neither the newest of their Lean version nor the one `current` points to:
+/// each other `$LEAP_HOME/toolchains/LEAN/TAG`, and each `$LEAP_HOME/releases/TAG` of the layout before the Lean
+/// version was in it but current's, with the toolchain links in `~/.cache/leap/toolchains` that pointed into them.
 /// Returns `(count_removed, bytes_freed)`.
-fn prune_old_releases(home: &Path, keep_tag: &str) -> Result<(usize, u64), String> {
-    prune_old_releases_in(home, keep_tag, &crate::elab::lean_meta::cache_dir().join("toolchains"))
+fn prune_old_releases(home: &Path) -> Result<(usize, u64), String> {
+    prune_old_releases_in(home, &crate::elab::lean_meta::cache_dir().join("toolchains"))
 }
 
-fn prune_old_releases_in(home: &Path, keep_tag: &str, toolchain_links: &Path) -> Result<(usize, u64), String> {
+fn prune_old_releases_in(home: &Path, toolchain_links: &Path) -> Result<(usize, u64), String> {
     let current = std::fs::canonicalize(home.join("current")).ok();
     let read = |dir: &Path| -> Result<Vec<PathBuf>, String> {
         if !dir.is_dir() {
@@ -1367,48 +1490,141 @@ fn prune_old_releases_in(home: &Path, keep_tag: &str, toolchain_links: &Path) ->
         out.sort();
         Ok(out)
     };
-    // The release directories: `toolchains/LEAN/TAG`, then the old layout's `releases/TAG`.
-    let mut releases = Vec::new();
-    let mut versions = Vec::new();
+    let tag_of = |path: &Path| path.file_name().and_then(|n| n.to_str()).and_then(parse_semver);
+    let is_release = |path: &Path| path.is_dir() && !path.is_symlink() && tag_of(path).is_some();
+    let is_current = |path: &Path| current.is_some() && std::fs::canonicalize(path).ok() == current;
+    let mut doomed = Vec::new();
     for version in read(&home.join("toolchains"))? {
-        if version.is_dir() && !version.is_symlink() {
-            releases.extend(read(&version)?);
-            versions.push(version);
+        if !version.is_dir() || version.is_symlink() {
+            continue;
         }
+        let releases: Vec<PathBuf> = read(&version)?.into_iter().filter(|r| is_release(r)).collect();
+        let newest = releases.iter().max_by_key(|r| tag_of(r)).cloned();
+        doomed.extend(releases.into_iter().filter(|r| Some(r) != newest.as_ref() && !is_current(r)));
     }
-    releases.extend(read(&home.join("releases"))?);
-    let is_release = |path: &Path| {
-        path.is_dir() && !path.is_symlink() && path.file_name().and_then(|n| n.to_str()).is_some_and(is_valid_release_tag)
-    };
-    let active = |path: &Path| match &current {
-        Some(current) if releases.iter().any(|r| std::fs::canonicalize(r).ok().as_ref() == Some(current)) => {
-            std::fs::canonicalize(path).ok().as_ref() == Some(current)
-        }
-        _ => path.file_name().and_then(|n| n.to_str()) == Some(keep_tag),
-    };
-    let doomed: Vec<PathBuf> = releases.iter().filter(|r| is_release(r) && !active(r)).cloned().collect();
-    let mut removed = 0usize;
+    doomed.extend(read(&home.join("releases"))?.into_iter().filter(|r| is_release(r) && !is_current(r)));
     let mut freed = 0u64;
     for path in &doomed {
         freed = freed.saturating_add(freed_by(std::slice::from_ref(path)));
         std::fs::remove_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        removed += 1;
     }
-    for dir in versions.iter().chain(std::iter::once(&home.join("releases"))) {
-        if dir.is_dir() && read(dir)?.is_empty() {
-            std::fs::remove_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
+    let releases_dir = home.join("releases");
+    if releases_dir.is_dir() && read(&releases_dir)?.is_empty() {
+        std::fs::remove_dir(&releases_dir).map_err(|e| format!("{}: {e}", releases_dir.display()))?;
     }
-    // Toolchain links into a removed release dangle now: they go too.
-    for link in read(toolchain_links)? {
-        if let Ok(target) = std::fs::read_link(&link) {
-            let target = if target.is_absolute() { target } else { toolchain_links.join(target) };
-            if doomed.iter().any(|d| target.starts_with(d)) && !link.exists() {
-                std::fs::remove_file(&link).map_err(|e| format!("{}: {e}", link.display()))?;
+    remove_links_into(toolchain_links, &doomed)?;
+    Ok((doomed.len(), freed))
+}
+
+/// Remove the leap toolchain of Lean version `lean`, all its releases, with the toolchain links that pointed into it.
+/// When `current` is one of them, it moves to the newest release of the newest Lean version left; the only Lean
+/// version installed is not removed. Returns the bytes freed.
+fn remove_toolchain_in(home: &Path, lean: &str, toolchain_links: &Path) -> Result<u64, String> {
+    let dir = home.join("toolchains").join(lean);
+    if !dir.is_dir() {
+        return Err(format!("no leap toolchain for Lean {lean} is installed in {}", home.display()));
+    }
+    let canonical = std::fs::canonicalize(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if std::fs::canonicalize(home.join("current")).is_ok_and(|c| c.starts_with(&canonical)) {
+        let Some((other, tags)) = installed_toolchains(home).into_iter().filter(|(l, _)| l != lean).next_back() else {
+            return Err(format!(
+                "Lean {lean} is the only Lean version leap has installed: to uninstall leap, delete {}",
+                home.display()
+            ));
+        };
+        let newest = tags.last().expect("installed_toolchains lists Lean versions with releases");
+        let tmp = home.join("current.tmp");
+        let _ = std::fs::remove_file(&tmp);
+        std::os::unix::fs::symlink(format!("toolchains/{other}/{newest}"), &tmp)
+            .and_then(|()| std::fs::rename(&tmp, home.join("current")))
+            .map_err(|e| format!("{}: {e}", home.join("current").display()))?;
+    }
+    let freed = freed_by(std::slice::from_ref(&dir));
+    std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    remove_links_into(toolchain_links, &[dir])?;
+    Ok(freed)
+}
+
+fn print_toolchain_help() {
+    println!(
+        "\
+Usage: leap toolchain <subcommand>
+
+leap has a toolchain per Lean version, in ~/.leap/toolchains/VERSION; `leap` runs the one of the project's
+`lean-toolchain`, installing it first when it is missing.
+
+Subcommands:
+  list                List the installed toolchains and the Lean versions leap has releases for
+  install VERSION     Install the newest release for Lean VERSION (e.g. 4.35.0)
+  remove VERSION      Remove the toolchain for Lean VERSION, all its releases"
+    );
+}
+
+fn run_toolchain(args: &[String], leading: &CliOptions) -> i32 {
+    if leading.wants_help || args.iter().any(|a| a == "-h" || a == "--help") {
+        print_toolchain_help();
+        return 0;
+    }
+    let url = release_url();
+    let home = leap_home();
+    let version = |arg: &String| parse_lean_version(arg).unwrap_or_else(|e| fail_usage(&e));
+    match args {
+        [sub] if sub == "list" => {
+            let installed = installed_toolchains(&home);
+            let current = std::fs::canonicalize(home.join("current")).ok();
+            if installed.is_empty() {
+                println!("No leap toolchain is installed in {}.", home.display());
+            } else {
+                println!("Installed in {}:", home.join("toolchains").display());
+                for (lean, tags) in &installed {
+                    let tags: Vec<String> = tags
+                        .iter()
+                        .map(|t| {
+                            let path = std::fs::canonicalize(home.join("toolchains").join(lean).join(t)).ok();
+                            if path.is_some() && path == current { format!("{t} (current)") } else { t.clone() }
+                        })
+                        .collect();
+                    println!("  Lean {lean}: {}", tags.join(", "));
+                }
+            }
+            match fetch_versions(&url) {
+                Ok(site) => {
+                    println!("Released at {url}:");
+                    for line in &site {
+                        println!("  Lean {}: {} ({})", line.lean, line.tag, line.status);
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    1
+                }
             }
         }
+        [sub, arg] if sub == "install" => {
+            let lean = version(arg);
+            let site = fetch_versions(&url).unwrap_or_else(|e| fail(&e));
+            let Some(line) = site.iter().find(|l| l.lean == lean) else {
+                let supported: Vec<&str> = site.iter().map(|l| l.lean.as_str()).collect();
+                fail(&format!("leap has no release for Lean {lean}: it supports Lean {}", supported.join(", ")));
+            };
+            let installed = installed_toolchains(&home);
+            if installed.iter().any(|(l, tags)| *l == lean && tags.last() == Some(&line.tag)) {
+                println!("leap {} for Lean {lean} is installed.", line.tag);
+                return 0;
+            }
+            run_installer(&url, &home, &line.tag).unwrap_or_else(|e| fail(&e));
+            0
+        }
+        [sub, arg] if sub == "remove" => {
+            let lean = version(arg);
+            let links = crate::elab::lean_meta::cache_dir().join("toolchains");
+            let freed = remove_toolchain_in(&home, &lean, &links).unwrap_or_else(|e| fail(&e));
+            println!("Removed the leap toolchain for Lean {lean} ({}).", format_bytes(freed));
+            0
+        }
+        _ => fail_usage("expected `leap toolchain list`, `leap toolchain install VERSION` or `leap toolchain remove VERSION`"),
     }
-    Ok((removed, freed))
 }
 
 fn elan_leap_linked() -> bool {
@@ -1417,8 +1633,20 @@ fn elan_leap_linked() -> bool {
     elan.join("toolchains/leap").exists()
 }
 
+fn print_pruned(result: Result<(usize, u64), String>) {
+    match result {
+        Ok((0, _)) => {}
+        Ok((n, bytes)) => {
+            let noun = if n == 1 { "release" } else { "releases" };
+            println!("Pruned {n} older {noun} ({}).", format_bytes(bytes));
+        }
+        Err(e) => eprintln!("warning: could not prune older releases: {e}"),
+    }
+}
+
+/// `leap update`: the newest release of each installed Lean version and of the latest release's, or the release TAG.
 fn run_self_update(args: &[String], leading: &CliOptions) -> i32 {
-    let mut parsed = match parse_update_args(args) {
+    let parsed = match parse_update_args(args) {
         Ok(p) => p,
         Err(e) => fail_usage(&e),
     };
@@ -1428,92 +1656,77 @@ fn run_self_update(args: &[String], leading: &CliOptions) -> i32 {
     }
     let url = release_url();
     let home = leap_home();
-    let current = installed_release_tag(&home);
-    let target = match parsed.tag.take() {
-        Some(tag) => tag,
-        None => match fetch_latest_tag(&url) {
-            Ok(tag) => tag,
-            Err(e) => fail(&e),
-        },
-    };
+    let installed = installed_toolchains(&home);
+    let newest_installed = |lean: &str| installed.iter().find(|(l, _)| l == lean).and_then(|(_, tags)| tags.last());
 
-    if parsed.check {
-        match current.as_deref() {
-            Some(cur) if cur == target => println!("leap is up to date ({cur})."),
-            Some(cur) if is_newer_release(&target, cur) => {
-                println!("leap {target} is available (currently {cur}). Run `leap update` to upgrade.");
+    if let Some(tag) = &parsed.tag {
+        let have = installed.iter().any(|(_, tags)| tags.contains(tag));
+        if parsed.check {
+            if have {
+                println!("leap {tag} is installed.");
+            } else {
+                println!("leap {tag} is not installed: `leap update {tag}` installs it.");
             }
-            Some(cur) => println!("Installed leap {cur} (target release: {target})."),
-            None => println!("Latest leap release is {target}. Run `leap update` to install."),
+            return 0;
         }
-        return 0;
-    }
-
-    if !parsed.force && current.as_deref() == Some(target.as_str()) {
-        println!("leap is already up to date ({target}).");
+        if have && !parsed.force {
+            println!("leap {tag} is already installed.");
+        } else {
+            run_installer(&url, &home, tag).unwrap_or_else(|e| fail(&e));
+            println!("Installed leap {tag}.");
+        }
         if parsed.prune {
-            match prune_old_releases(&home, &target) {
-                Ok((0, _)) => println!("No older releases to remove in {}.", home.join("toolchains").display()),
-                Ok((n, bytes)) => {
-                    let noun = if n == 1 { "release" } else { "releases" };
-                    println!("Pruned {n} older {noun} ({}).", format_bytes(bytes));
-                }
-                Err(e) => fail(&e),
-            }
+            print_pruned(prune_old_releases(&home));
         }
         return 0;
     }
 
-    // Delegate the install step to the site's idempotent `install.sh` so download, SHA256 verification,
-    // layout, toolchain symlink, and `elan toolchain link leap` stay in one place.
-    let tmp = TempDir::new("leap-update");
-    let script = tmp.path().join("install.sh");
-    let install_url = format!("{url}/install.sh");
-    let dl = Command::new("curl")
-        .args(["-fsSL", "--max-time", "30", "-o"])
-        .arg(&script)
-        .arg(&install_url)
-        .stdin(Stdio::null())
-        .status()
-        .unwrap_or_else(|e| fail(&format!("failed to run `curl`: {e}")));
-    if !dl.success() {
-        fail(&format!("failed to download {install_url} ({dl})"));
-    }
-
-    let status = Command::new("sh")
-        .arg(&script)
-        .arg(&target)
-        .env("LEAP_HOME", &home)
-        .env("LEAP_RELEASE_URL", &url)
-        .stdin(Stdio::null())
-        .status()
-        .unwrap_or_else(|e| fail(&format!("failed to run installer: {e}")));
-    if !status.success() {
-        fail(&format!("update to {target} failed ({status})"));
-    }
-
-    match current.as_deref() {
-        Some(old) if old == target => println!("Reinstalled leap {target}."),
-        Some(old) if is_newer_release(&target, old) => println!("Updated leap from {old} to {target}."),
-        Some(old) => println!("Switched leap from {old} to {target}."),
-        None => println!("Installed leap {target}."),
-    }
-
-    if parsed.prune {
-        match prune_old_releases(&home, &target) {
-            Ok((0, _)) => {}
-            Ok((n, bytes)) => {
-                let noun = if n == 1 { "release" } else { "releases" };
-                println!("Pruned {n} older {noun} ({}).", format_bytes(bytes));
-            }
-            Err(e) => eprintln!("warning: could not prune older releases: {e}"),
+    let site = fetch_versions(&url).unwrap_or_else(|e| fail(&e));
+    for (lean, tags) in &installed {
+        if !site.iter().any(|l| l.lean == *lean) {
+            let tag = tags.last().expect("installed_toolchains lists Lean versions with releases");
+            println!("Lean {lean}: leap {tag} (the release site has no releases for Lean {lean}).");
         }
     }
-
-    if elan_leap_linked() {
-        println!("If VS Code is open, run \"Lean 4: Restart Server\" to pick up {target}.");
+    let targets = site.iter().filter(|l| l.status == "active" || newest_installed(&l.lean).is_some());
+    let mut changed = false;
+    let mut failed = false;
+    for SiteLine { lean, tag, .. } in targets {
+        let have = newest_installed(lean);
+        if parsed.check {
+            match have {
+                Some(h) if h == tag => println!("Lean {lean}: leap is up to date ({tag})."),
+                Some(h) => println!("Lean {lean}: leap {tag} is available (installed: {h}). Run `leap update` to upgrade."),
+                None => println!("Lean {lean}: leap {tag} is available. Run `leap update` to install it."),
+            }
+            continue;
+        }
+        if have == Some(tag) && !parsed.force {
+            println!("Lean {lean}: leap is up to date ({tag}).");
+            continue;
+        }
+        if let Err(e) = run_installer(&url, &home, tag) {
+            eprintln!("error: Lean {lean}: {e}");
+            failed = true;
+            continue;
+        }
+        changed = true;
+        match have {
+            Some(h) if h == tag => println!("Lean {lean}: reinstalled leap {tag}."),
+            Some(h) => println!("Lean {lean}: updated leap from {h} to {tag}."),
+            None => println!("Lean {lean}: installed leap {tag}."),
+        }
     }
-    0
+    if parsed.check {
+        return 0;
+    }
+    if parsed.prune {
+        print_pruned(prune_old_releases(&home));
+    }
+    if changed && elan_leap_linked() {
+        println!("If VS Code is open, run \"Lean 4: Restart Server\" to pick up the update.");
+    }
+    i32::from(failed)
 }
 
 /// Non-intrusive, zero-latency check for a newer release: reads `~/.cache/leap/latest-check.json` and prints
@@ -5188,50 +5401,100 @@ mod tests {
         let on_disk = { use std::os::unix::fs::MetadataExt; std::fs::metadata(r0.join("bin")).unwrap().blocks() * 512 };
         let links = tmp.path().join("cache-toolchains");
         std::fs::create_dir_all(&links).unwrap();
-        let (removed, freed) = super::prune_old_releases_in(tmp.path(), "v0.1.1", &links).unwrap();
+        let (removed, freed) = super::prune_old_releases_in(tmp.path(), &links).unwrap();
         assert_eq!(removed, 1);
         assert_eq!(freed, on_disk);
         assert!(!r0.exists());
         assert!(r1.exists());
     }
 
-    /// `--prune` in the layout with the Lean version in it keeps the release `current` points to, whatever the tag
-    /// the update targeted, removes the others across Lean versions (and the old layout's `releases/`), a Lean version
-    /// left empty, and the cache's toolchain links that pointed into a removed release.
+    /// `--prune` keeps the newest release of each Lean version and the release `current` points to, and removes the
+    /// others (and the old layout's `releases/`, but for current's), with the cache's toolchain links that pointed into
+    /// a removed release.
     #[cfg(unix)]
     #[test]
-    fn prune_keeps_the_release_current_points_to() {
+    fn prune_keeps_each_lean_versions_newest_and_current() {
         let tmp = super::TempDir::new("leap-prune-versions");
         let home = tmp.path();
         let release = |rel: &str| {
             let dir = home.join(rel);
             std::fs::create_dir_all(dir.join("toolchain")).unwrap();
-            std::fs::write(dir.join("metadata.json"), "{}").unwrap();
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            std::fs::write(dir.join("bin/leap"), "").unwrap();
             dir
         };
         let old = release("toolchains/4.35.0/v0.1.3");
-        let active = release("toolchains/4.35.0/v0.1.4");
-        let other_line = release("toolchains/4.37.0/v0.2.0");
+        let pinned = release("toolchains/4.35.0/v0.1.9");
+        let newest = release("toolchains/4.35.0/v0.1.10");
+        let other_old = release("toolchains/4.37.0/v0.2.0-rc1");
+        let other_newest = release("toolchains/4.37.0/v0.2.0");
         let legacy = release("releases/v0.1.2");
-        std::os::unix::fs::symlink("toolchains/4.35.0/v0.1.4", home.join("current")).unwrap();
+        std::os::unix::fs::symlink("toolchains/4.35.0/v0.1.9", home.join("current")).unwrap();
         let links = home.join("cache-toolchains");
         std::fs::create_dir_all(&links).unwrap();
-        std::os::unix::fs::symlink(active.join("toolchain"), links.join("leanprover--lean4---v4.35.0")).unwrap();
-        std::os::unix::fs::symlink(other_line.join("toolchain"), links.join("leanprover--lean4---v4.37.0")).unwrap();
+        std::os::unix::fs::symlink(old.join("toolchain"), links.join("leanprover--lean4---v4.35.0")).unwrap();
+        std::os::unix::fs::symlink(other_newest.join("toolchain"), links.join("leanprover--lean4---v4.37.0")).unwrap();
         std::os::unix::fs::symlink(home.join("elsewhere"), links.join("leanprover--lean4---v4.34.0")).unwrap();
 
-        assert_eq!(super::installed_release_tag(home), Some("v0.1.4".into()));
-        // The update's target tag does not decide what stays: `current` does.
-        let (removed, _) = super::prune_old_releases_in(home, "v9.9.9", &links).unwrap();
+        assert_eq!(super::installed_toolchains(home), [
+            ("4.35.0".to_owned(), vec!["v0.1.3".to_owned(), "v0.1.9".to_owned(), "v0.1.10".to_owned()]),
+            ("4.37.0".to_owned(), vec!["v0.2.0-rc1".to_owned(), "v0.2.0".to_owned()]),
+        ]);
+        let (removed, _) = super::prune_old_releases_in(home, &links).unwrap();
         assert_eq!(removed, 3);
-        assert!(active.exists());
-        assert!(!old.exists() && !other_line.exists() && !legacy.exists());
-        assert!(!home.join("toolchains/4.37.0").exists() && !home.join("releases").exists());
-        assert!(links.join("leanprover--lean4---v4.35.0").exists());
-        assert!(std::fs::symlink_metadata(links.join("leanprover--lean4---v4.37.0")).is_err());
+        assert!(pinned.exists() && newest.exists() && other_newest.exists());
+        assert!(!old.exists() && !other_old.exists() && !legacy.exists() && !home.join("releases").exists());
+        assert!(std::fs::symlink_metadata(links.join("leanprover--lean4---v4.35.0")).is_err());
+        assert!(links.join("leanprover--lean4---v4.37.0").exists());
         // A link that pointed elsewhere is not the pruning's.
         assert!(std::fs::symlink_metadata(links.join("leanprover--lean4---v4.34.0")).is_ok());
-        assert_eq!(super::prune_old_releases_in(home, "v0.1.4", &links).unwrap().0, 0);
+        assert_eq!(super::prune_old_releases_in(home, &links).unwrap().0, 0);
+    }
+
+    /// `leap toolchain remove` takes a Lean version's releases and toolchain link; `current` moves to the newest
+    /// release of the newest Lean version left, and the only Lean version installed stays.
+    #[cfg(unix)]
+    #[test]
+    fn toolchain_remove_moves_current() {
+        let tmp = super::TempDir::new("leap-toolchain-remove");
+        let home = tmp.path();
+        for rel in ["toolchains/4.35.0/v0.1.7", "toolchains/4.36.0/v0.2.0", "toolchains/4.36.0/v0.2.1", "toolchains/4.37.0/v0.3.0"] {
+            std::fs::create_dir_all(home.join(rel).join("bin")).unwrap();
+            std::fs::create_dir_all(home.join(rel).join("toolchain")).unwrap();
+            std::fs::write(home.join(rel).join("bin/leap"), "").unwrap();
+        }
+        std::os::unix::fs::symlink("toolchains/4.37.0/v0.3.0", home.join("current")).unwrap();
+        let links = home.join("cache-toolchains");
+        std::fs::create_dir_all(&links).unwrap();
+        std::os::unix::fs::symlink(home.join("toolchains/4.37.0/v0.3.0/toolchain"), links.join("leanprover--lean4---v4.37.0")).unwrap();
+
+        super::remove_toolchain_in(home, "4.37.0", &links).unwrap();
+        assert!(!home.join("toolchains/4.37.0").exists());
+        assert_eq!(std::fs::read_link(home.join("current")).unwrap(), std::path::Path::new("toolchains/4.36.0/v0.2.1"));
+        assert!(std::fs::symlink_metadata(links.join("leanprover--lean4---v4.37.0")).is_err());
+        // Another Lean version than current's goes without moving it.
+        super::remove_toolchain_in(home, "4.35.0", &links).unwrap();
+        assert_eq!(std::fs::read_link(home.join("current")).unwrap(), std::path::Path::new("toolchains/4.36.0/v0.2.1"));
+        assert!(super::remove_toolchain_in(home, "4.36.0", &links).is_err());
+        assert!(home.join("toolchains/4.36.0/v0.2.1").exists());
+        assert!(super::remove_toolchain_in(home, "4.35.0", &links).is_err());
+    }
+
+    #[test]
+    fn lean_versions_and_the_site_index() {
+        assert_eq!(super::parse_lean_version("4.35.0").as_deref(), Ok("4.35.0"));
+        assert_eq!(super::parse_lean_version("v4.36.0-rc1").as_deref(), Ok("4.36.0-rc1"));
+        assert_eq!(super::parse_lean_version("leanprover/lean4:v4.35.0").as_deref(), Ok("4.35.0"));
+        assert!(super::parse_lean_version("4.35").is_err());
+        assert!(super::parse_lean_version("../4.35.0").is_err());
+        assert!(super::parse_lean_version("nightly-2026-11-01").is_err());
+        assert!(super::lean_version_key("4.36.0-rc1") < super::lean_version_key("4.36.0"));
+        assert!(super::lean_version_key("4.9.0") < super::lean_version_key("4.10.0"));
+
+        let site = super::parse_versions("4.35.0 v0.1.9 maintenance\n4.36.0 v0.2.0 active\n").unwrap();
+        assert_eq!(site[1], super::SiteLine { lean: "4.36.0".into(), tag: "v0.2.0".into(), status: "active".into() });
+        assert!(super::parse_versions("4.35.0 v0.1.9\n").is_err());
+        assert!(super::parse_versions("v4.35.0 v0.1.9 active\n").is_err());
     }
 
     #[test]

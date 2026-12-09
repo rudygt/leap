@@ -328,8 +328,11 @@ EOF
         local paths=()
         paths+=("$git_root")
         [ "$ref" = mathlib ] || { paths+=("verif-elab/${ref}-env" "parse/stock/${ref}/export.jsonl"); }
+        # The comparison with stock reads CompPoly's packages for every workspace (mathlib-compare.sh's sources: the
+        # shared Mathlib pin and its packages' revisions).
+        paths+=(projects/CompPoly/.lake/packages)
         if [ "$shared_ml" = 1 ]; then
-          paths+=(term-elab/mathlib-modules term-elab/meta verif-elab/comppoly-env/lean-path.txt projects/CompPoly/.lake/packages)
+          paths+=(term-elab/mathlib-modules term-elab/meta verif-elab/comppoly-env/lean-path.txt)
         fi
         # Stream workspace + references excluding bulky .lake/build trees
         tar -C "$src" --exclude='*/.lake/build' --exclude='.lake/build' -cf - "${paths[@]}" \

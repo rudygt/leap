@@ -552,10 +552,13 @@ impl Meta {
             return Ok(false);
         }
         let fi = self.fun_info(f, a1.len())?;
-        let mut post_impl = Vec::new();
-        let mut post_ho = Vec::new();
+        let mut post_impl: SmallVec<[usize; 8]> = SmallVec::new();
+        let mut post_ho: SmallVec<[usize; 8]> = SmallVec::new();
         for (i, info) in fi.iter().enumerate() {
             let (x, y) = (a1[i], a2[i]);
+            if x == y && !self.st.has_mvar(x) {
+                continue;
+            }
             if info.dep_ho_out || info.ho_out {
                 post_ho.push(i);
             } else if info.bi.is_explicit() {
@@ -700,7 +703,7 @@ impl Meta {
             self.trace_leaf(super::trace::Class::AssignCheckTypes, |_| "metavariable expected".into());
             return Ok(false);
         };
-        let mt = self.mvars[m as usize].ty;
+        let mt = self.mvar_ty(m);
         if self.opts.respect_instance_search_types && self.mvars[m as usize].instance_typed {
             // The value must have the instance's type up to instances transparency, or be the synthesized
             // instance (`backward.isDefEq.respectTransparency.instanceSearchTypes`).
@@ -878,7 +881,7 @@ impl Meta {
         }
         let ms = self.st.expr_mvars([v]);
         for n in ms {
-            let t = self.mvars[n as usize].ty;
+            let t = self.mvar_ty(n);
             if self.occurs_mvar(m, t) {
                 return true;
             }
@@ -1041,7 +1044,7 @@ impl Meta {
             }
         }
         let new_lctx = self.ctx_erase(nl, &erase);
-        let nt = self.mvars[n as usize].ty;
+        let nt = self.mvar_ty(n);
         let nt = self.ca_check(m, lctx, fvars, hcl, nt, cache)?;
         let nm = self.new_mvar_in(nt, new_lctx, MKind::Natural, Name::ANON);
         let nsa = self.mvars[n as usize].num_scope_args;
@@ -1124,7 +1127,7 @@ impl Meta {
     }
     fn assign_to_const_fun(&mut self, mvar: Expr, nargs: usize, v: Expr) -> R<bool> {
         let E::MVar(m) = self.st.get(mvar) else { return Ok(false) };
-        let mt = self.mvars[m as usize].ty;
+        let mt = self.mvar_ty(m);
         let saved = self.lctx;
         let r = (|| {
             let xs = self.forall_bounded(mt, nargs)?;
@@ -1200,7 +1203,7 @@ impl Meta {
     }
     pub(crate) fn assign_const(&mut self, mvar: Expr, nargs: usize, v: Expr) -> R<bool> {
         let E::MVar(m) = self.st.get(mvar) else { return Ok(false) };
-        let mt = self.mvars[m as usize].ty;
+        let mt = self.mvar_ty(m);
         let saved = self.lctx;
         let r = (|| {
             let xs = self.forall_bounded(mt, nargs)?;
@@ -1226,7 +1229,7 @@ impl Meta {
             return self.assign_const(mvar, args.len(), v);
         }
         // Abstract the pattern prefix, then the suffix as constant.
-        let mt = self.mvars[m as usize].ty;
+        let mt = self.mvar_ty(m);
         let saved = self.lctx;
         let r = (|| {
             let t = self.instantiate_forall(mt, &args[..prefix])?;
@@ -2304,17 +2307,7 @@ impl Meta {
     }
 
     fn packed_instance_of(&mut self, c: Name, e: Expr, target: Name) -> R<Option<Expr>> {
-        let p = *crate::or_none!(self.info.projections.get(&c));
-        if !p.from_class {
-            return Ok(None);
-        }
-        let e = crate::or_none!(self.unfold_definition(e)?);
-        let e = self.whnf_core(e)?;
-        if self.st.head_const(e) == Some(target) {
-            return Ok(Some(e));
-        }
-        let c2 = crate::or_none!(self.st.head_const(e));
-        self.packed_instance_of(c2, e, target)
+        self.eval_packed_instance_of(c, e, target)
     }
 
     fn unfold_non_proj(&mut self, tc: Name, th: Hints, sc: Name, sh: Hints, t: Expr, s: Expr) -> R<LB> {

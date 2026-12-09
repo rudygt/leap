@@ -1150,11 +1150,8 @@ pub struct Exts {
     warmed_parser_images: rustc_hash::FxHashSet<(usize, bool)>,
     /// Dependency images where at least one `OLeanEntry.parser` entry failed pre-decoding before pending initializers ran.
     unwarmable_parser_images: rustc_hash::FxHashSet<usize>,
-    /// Build-module import layers already warmed in the zygote for shared scoped-extension checkpoints.
-    warmed_build_layers: rustc_hash::FxHashSet<usize>,
     /// Cached initial payload states for `ignores_imported_entries` extensions in file builds.
     empty_import_states: crate::shared::LaneMap<usize, State>,
-    build_warm_triggers: FxHashMap<String, usize>,
     /// Cached extension index of `Lean.Parser.parserExtension` once seen.
     parser_ext_idx: Option<usize>,
     ir_decl_map_ext_idx: Option<usize>,

@@ -2,9 +2,9 @@
 """stock-wall.py P OUT.json: stock's wall time for a full build of project P on this machine's CPUs 0-7 (the 8-core
 build validation measures ours on, validate-part.sh's files-P): a cold `lake build` of the pinned project against its
 built dependencies from cold caches (the page cache dropped before each, as file_build drops it before ours), three
-times, into OUT.json (each run's wall seconds and their median, with the CPU model).
+times, into OUT.json (each run's wall seconds and their median, with the CPU, cpu-id.sh's).
 Stock's time changes only with its inputs (the toolchain and the project's manifest), so validation measures it once
-per CPU model and VM type (validate.sh's stock baseline)."""
+per CPU (cpu-id.sh: VMs of one type run on different chips, up to 2x apart in speed) and VM type (validate.sh's stock baseline)."""
 import json
 import os
 from pathlib import Path
@@ -34,5 +34,5 @@ for n in range(RUNS):
                        cwd=tmp, env=env, check=True)
         walls.append(time.monotonic() - start)
         print(f'stock {p} run {n}: {walls[-1]:.1f} s', flush=True)
-cpu = next(line.split(':', 1)[1].strip() for line in open('/proc/cpuinfo') if line.startswith('model name'))
+cpu = subprocess.run([Path(__file__).parent / 'cpu-id.sh'], capture_output=True, text=True, check=True).stdout.strip()
 out.write_text(json.dumps({'project': p, 'cpu': cpu, 'walls': walls, 'wall': statistics.median(walls)}) + '\n')

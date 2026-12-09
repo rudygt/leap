@@ -280,8 +280,19 @@ impl ShareState for AlphaSet {
 
 type VisitResult<S> = Result<(Obj<lean::Expr>, Obj<S>), Obj<ShareResult<S>>>;
 
-fn visit<C: Core, S: ShareState>(rt: &mut Rt<H<C>>, e: Obj<lean::Expr>, ctx: Ref<lean::AlphaShareContext>, mut state: Obj<S>) -> R<VisitResult<S>> {
+fn visit<C: Core, S: ShareState>(
+    rt: &mut Rt<H<C>>,
+    e: Obj<lean::Expr>,
+    ctx: Ref<lean::AlphaShareContext>,
+    mut state: Obj<S>,
+    local: &mut FxHashMap<usize, (Obj<lean::Expr>, Obj<lean::Expr>)>,
+) -> R<VisitResult<S>> {
     let term = e.borrow();
+    let addr = term.addr();
+    let shared_uncached = !S::CACHED && term.is_shared();
+    if shared_uncached && !local.is_empty() && let Some((_, cached)) = local.get(&addr) {
+        return Ok(Ok((cached.clone(), state)));
+    }
     let view = term.view(rt)?;
     let composite = matches!(view, ExprView::App(_) | ExprView::Lam(_) | ExprView::ForallE(_) | ExprView::LetE(_) | ExprView::Mdata(_) | ExprView::Proj(_));
     if composite && let Some(term) = S::cached(state.borrow(), term) {
@@ -292,6 +303,7 @@ fn visit<C: Core, S: ShareState>(rt: &mut Rt<H<C>>, e: Obj<lean::Expr>, ctx: Ref
     // child handles to hash `term`: each subterm finds the key it found then, inserting and throwing nothing.
     let handle = composite && term.is_external() && !ctx.check_proj();
     if handle && let Some(form) = rt.host.hs.alpha_shared(term).map(Ref::to_owned) && is_key(rt, S::set(state.borrow()), form.borrow())? {
+        if shared_uncached { local.insert(addr, (e.clone(), form.clone())); }
         let state = S::found(state, e, form.clone());
         return Ok(Ok((form, state)));
     }
@@ -326,13 +338,15 @@ fn visit<C: Core, S: ShareState>(rt: &mut Rt<H<C>>, e: Obj<lean::Expr>, ctx: Ref
     if !skip_lookup {
         let hash = alpha_hash_of(rt, term)?;
         if let Some(term) = shared_key(rt, S::set(state.borrow()), hash, term, !S::CACHED || composite)? {
-            return Ok(Ok((term.to_owned(), state)));
+            let owned = term.to_owned();
+            if shared_uncached { local.insert(addr, (e.clone(), owned.clone())); }
+            return Ok(Ok((owned, state)));
         }
     }
     macro_rules! child {
         ($old:expr) => {{
             let old = $old?;
-            match visit(rt, old.to_owned(), ctx, state)? {
+            match visit(rt, old.to_owned(), ctx, state, local)? {
                 Ok((term, next)) => { state = next; (old, term) }
                 Err(error) => return Ok(Err(error)),
             }
@@ -417,6 +431,9 @@ fn visit<C: Core, S: ShareState>(rt: &mut Rt<H<C>>, e: Obj<lean::Expr>, ctx: Ref
     };
     let rebuilt = rebuilt.unwrap_or_else(|| e.clone());
     let (form, state) = S::save(rt, state, e.clone(), rebuilt)?;
+    if shared_uncached {
+        local.insert(addr, (e.clone(), form.clone()));
+    }
     if handle && !form.borrow().same(e.borrow()) {
         rt.host.hs.set_alpha_shared(e.erase(), form.clone());
     }
@@ -430,7 +447,8 @@ fn is_key<C: Core>(rt: &mut Rt<H<C>>, set: Ref<AlphaSet>, e: E) -> R<bool> {
 }
 
 fn run<C: Core, S: ShareState>(rt: &mut Rt<H<C>>, e: Obj<lean::Expr>, ctx: Ref<lean::AlphaShareContext>, state: Obj<S>) -> R<Obj<ShareResult<S>>> {
-    Ok(match visit(rt, e, ctx, state)? {
+    let mut local = FxHashMap::default();
+    Ok(match visit(rt, e, ctx, state, &mut local)? {
         Ok((e, state)) => Obj::<ShareResult<_>>::ok(e, state),
         Err(error) => error,
     })

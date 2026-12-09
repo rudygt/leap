@@ -142,8 +142,14 @@ SH
   export PATH=$H/.elan/bin:$PATH
   # A kernel VM or a worker VM with partial shared-roots may have no ml-check.
   if [ -f "$s/ml-check/lake-manifest.json" ]; then
-    [ -e "$s/ml-check/.lake/build/lib/lean/Mathlib.olean" ] || (cd "$s/ml-check" && lake exe cache get > /dev/null 2>&1)
     ml_rev=$(git -C "$s/ml-check" rev-parse HEAD)
+    if [ ! -e "$s/ml-check/.lake/build/lib/lean/Mathlib.olean" ] ||
+        [ "$(cat "$s/ml-check/.lake/build/.cache-rev" 2>/dev/null)" != "$ml_rev" ]; then
+      rm -rf "$s/ml-check/.lake/build" "$s/ml-check/.lake/packages"/*/.lake/build
+      (cd "$s/ml-check" && lake exe cache get > /dev/null 2>&1)
+      [ ! -e "$s/ml-check/.lake/build/lib/lean/Mathlib.olean" ] ||
+        printf '%s\n' "$ml_rev" > "$s/ml-check/.lake/build/.cache-rev"
+    fi
     for d in projects/CompPoly projects/CompStark aeneas-lib/backends/lean; do
       [ -f "$s/$d/lake-manifest.json" ] || continue
       CACHED_PACKAGES=${CACHED_PACKAGES:-} python3 - "$s/ml-check" "$s/$d" "$ml_rev" <<'PY'
@@ -166,7 +172,15 @@ for p in json.load(open(f'{project}/lake-manifest.json'))['packages']:
         shutil.rmtree(own)
     os.symlink(common, own)
 PY
-      [ -e "$s/$d/.lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean" ] || (cd "$s/$d" && lake exe cache get > /dev/null 2>&1)
+      d_ml_rev=$(python3 -c "import json,sys; print(next((p['rev'] for p in json.load(open(sys.argv[1]))['packages'] if p['name']=='mathlib'), ''))" "$s/$d/lake-manifest.json" 2>/dev/null || true)
+      d_ml_build="$s/$d/.lake/packages/mathlib/.lake/build"
+      if [ ! -L "$d_ml_build" ] && { [ ! -e "$d_ml_build/lib/lean/Mathlib.olean" ] ||
+          { [ -n "$d_ml_rev" ] && [ "$(cat "$d_ml_build/.cache-rev" 2>/dev/null)" != "$d_ml_rev" ]; }; }; then
+        rm -rf "$d_ml_build"
+        (cd "$s/$d" && lake exe cache get > /dev/null 2>&1)
+        [ ! -e "$d_ml_build/lib/lean/Mathlib.olean" ] || [ -z "$d_ml_rev" ] ||
+          printf '%s\n' "$d_ml_rev" > "$d_ml_build/.cache-rev"
+      fi
     done
   fi
 ) || true

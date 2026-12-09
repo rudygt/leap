@@ -399,24 +399,240 @@ fn variable<'a, C: Core>(rt: &mut Rt<H<C>>, e: E<'a>) -> R<Option<(usize, Ref<'a
 /// `abstract e xs`: occurrences of the free variables or metavariables `xs[i]` become loose bound variables,
 /// `xs[n - 1]` the innermost.
 pub fn abstract_<C: Core>(rt: &mut Rt<H<C>>, e: E, xs: &[E]) -> R<Obj<lean::Expr>> {
-    if expr_flags(rt, e)? & (3 << 40) == 0 {
+    if xs.is_empty() {
         return Ok(e.to_owned());
     }
-    let mut keys: smallvec::SmallVec<[Option<(usize, Ref<'_, lean::Name>)>; 8]> = smallvec::SmallVec::with_capacity(xs.len());
+    let mut keys: smallvec::SmallVec<[Option<(usize, u64, Ref<'_, lean::Name>)>; 8]> = smallvec::SmallVec::with_capacity(xs.len());
+    let mut need_mask: u64 = 0;
+    let mut all_fvars = true;
     for &x in xs {
-        keys.push(variable(rt, x)?);
-    }
-    let n = xs.len();
-    replace_pruned(rt, e, |rt, m, _| Ok(expr_flags(rt, m)? & (3 << 40) == 0), &mut |rt, m, off| {
-        if let Some((t, id)) = variable(rt, m)? {
-            for i in (0..n).rev() {
-                if keys[i].is_some_and(|(k, x)| k == t && lean_rt::name::eq(x, id)) {
-                    return Ok(Step::Replace(mk_bvar(rt, off as usize + n - i - 1)?));
-                }
+        match variable(rt, x)? {
+            Some((k, id)) => {
+                if k == FVAR { need_mask |= 1 << 40; } else { need_mask |= 1 << 41; all_fvars = false; }
+                keys.push(Some((k, id.hash(), id)));
+            }
+            None => {
+                all_fvars = false;
+                keys.push(None);
             }
         }
-        Ok(Step::Recurse)
-    })
+    }
+    if need_mask == 0 || expr_flags(rt, e)? & need_mask == 0 {
+        return Ok(e.to_owned());
+    }
+    // Pre-resolve native FVar IDs when all abstracted variables are known engine FVars, so any K_EXPR handle
+    // subtree can run directly in Store::abstract_fvars_at without projecting handles into Lean heap objects.
+    let known_fvars: Option<smallvec::SmallVec<[u32; 8]>> = if all_fvars {
+        let mut ids = smallvec::SmallVec::with_capacity(xs.len());
+        let mut ok = true;
+        for &x in xs {
+            match known_expr(&mut rt.host, x)? {
+                Some(ex) => match rt.elab().m.st_ref().get(ex) {
+                    crate::expr::E::FVar(i) => ids.push(i),
+                    _ => { ok = false; break; }
+                },
+                None => { ok = false; break; }
+            }
+        }
+        ok.then_some(ids)
+    } else {
+        None
+    };
+    let mut cache: FxHashMap<(usize, u32), Obj<lean::Expr>> = FxHashMap::default();
+    abstract_go(rt, e, 0, need_mask, &keys, known_fvars.as_deref(), &mut cache, true)
+}
+
+fn abstract_go<C: Core>(
+    rt: &mut Rt<H<C>>,
+    e: E,
+    off: u32,
+    need_mask: u64,
+    keys: &[Option<(usize, u64, Ref<'_, lean::Name>)>],
+    known_fvars: Option<&[u32]>,
+    cache: &mut FxHashMap<(usize, u32), Obj<lean::Expr>>,
+    root: bool,
+) -> R<Obj<lean::Expr>> {
+    let er = e.erase();
+    if !er.is_external() {
+        let data = er.scalar_field::<u64>(er.num_objs(), 0);
+        if data & need_mask == 0 {
+            return Ok(e.to_owned());
+        }
+        let tag = er.obj_tag();
+        if tag == FVAR || tag == MVAR {
+            let id = er.field(0).downcast::<lean::Name>().map_err(Trap)?;
+            let h = id.hash();
+            let n = keys.len();
+            for i in (0..n).rev() {
+                if let Some((k, kh, kn)) = keys[i] && k == tag && kh == h && lean_rt::name::eq(kn, id) {
+                    return mk_bvar(rt, off as usize + n - i - 1);
+                }
+            }
+            return Ok(e.to_owned());
+        }
+        let shared = !root && e.is_shared();
+        let key = (e.addr(), off);
+        if shared && !cache.is_empty() && let Some(r) = cache.get(&key) {
+            return Ok(r.clone());
+        }
+        let r = match tag {
+            APP => {
+                let x: E = er.field(0).downcast().map_err(Trap)?;
+                let y: E = er.field(1).downcast().map_err(Trap)?;
+                let a = abstract_go(rt, x, off, need_mask, keys, known_fvars, cache, false)?;
+                let b = abstract_go(rt, y, off, need_mask, keys, known_fvars, cache, false)?;
+                if a.borrow().same(x) && b.borrow().same(y) { drop((a, b)); e.to_owned() }
+                else { mk_app(rt, a, b)? }
+            }
+            LAM | FORALL => {
+                let x: E = er.field(1).downcast().map_err(Trap)?;
+                let y: E = er.field(2).downcast().map_err(Trap)?;
+                let ty = abstract_go(rt, x, off, need_mask, keys, known_fvars, cache, false)?;
+                let b = abstract_go(rt, y, off + 1, need_mask, keys, known_fvars, cache, false)?;
+                if ty.borrow().same(x) && b.borrow().same(y) { drop((ty, b)); e.to_owned() }
+                else {
+                    let n = er.field(0).downcast::<lean::Name>().map_err(Trap)?.to_owned();
+                    let bi = er.scalar_field::<u8>(3, 8);
+                    mk_binding(rt, tag, n, ty, b, bi)?
+                }
+            }
+            LET => {
+                let x: E = er.field(1).downcast().map_err(Trap)?;
+                let y: E = er.field(2).downcast().map_err(Trap)?;
+                let z: E = er.field(3).downcast().map_err(Trap)?;
+                let ty = abstract_go(rt, x, off, need_mask, keys, known_fvars, cache, false)?;
+                let val = abstract_go(rt, y, off, need_mask, keys, known_fvars, cache, false)?;
+                let b = abstract_go(rt, z, off + 1, need_mask, keys, known_fvars, cache, false)?;
+                if ty.borrow().same(x) && val.borrow().same(y) && b.borrow().same(z) { drop((ty, val, b)); e.to_owned() }
+                else {
+                    let n = er.field(0).downcast::<lean::Name>().map_err(Trap)?.to_owned();
+                    let nd = er.scalar_field::<u8>(4, 8) != 0;
+                    mk_let(rt, n, ty, val, b, nd)?
+                }
+            }
+            MDATA => {
+                let old: E = er.field(1).downcast().map_err(Trap)?;
+                let x = abstract_go(rt, old, off, need_mask, keys, known_fvars, cache, false)?;
+                if x.borrow().same(old) { drop(x); e.to_owned() }
+                else { let d = er.field(0).downcast::<lean::KVMap>().map_err(Trap)?.to_owned(); mk_mdata(rt, d, x)? }
+            }
+            PROJ => {
+                let old: E = er.field(2).downcast().map_err(Trap)?;
+                let x = abstract_go(rt, old, off, need_mask, keys, known_fvars, cache, false)?;
+                if x.borrow().same(old) { drop(x); e.to_owned() }
+                else {
+                    let s = er.field(0).downcast::<lean::Name>().map_err(Trap)?.to_owned();
+                    let i = er.field(1).downcast::<Nat>().map_err(Trap)?.to_owned();
+                    mk_proj(rt, s, i, x)?
+                }
+            }
+            _ => return Ok(e.to_owned()),
+        };
+        if shared {
+            cache.insert(key, r.clone());
+        }
+        return Ok(r);
+    }
+    if expr_flags(rt, e)? & need_mask == 0 {
+        return Ok(e.to_owned());
+    }
+    if let Some(ids) = known_fvars
+        && let Some(native) = super::handles::expr_handle(&mut rt.host, er)?
+    {
+        let r = rt.elab().m.st().abstract_fvars_at(native, off, ids);
+        return Ok(if r == native { e.to_owned() } else { expr(&mut rt.host, r) });
+    }
+    let shared = !root && e.is_shared();
+    let key = (e.addr(), off);
+    if shared && !cache.is_empty() && let Some(r) = cache.get(&key) {
+        return Ok(r.clone());
+    }
+    let r = match e.view(rt)? {
+        ExprView::Fvar(v) => {
+            let id = v.fvar_id(rt)?;
+            let h = id.hash();
+            let n = keys.len();
+            let mut found = None;
+            for i in (0..n).rev() {
+                if let Some((k, kh, kn)) = keys[i] && k == FVAR && kh == h && lean_rt::name::eq(kn, id) {
+                    found = Some(mk_bvar(rt, off as usize + n - i - 1)?);
+                    break;
+                }
+            }
+            match found { Some(b) => b, None => return Ok(e.to_owned()) }
+        }
+        ExprView::Mvar(v) => {
+            let id = v.mvar_id(rt)?;
+            let h = id.hash();
+            let n = keys.len();
+            let mut found = None;
+            for i in (0..n).rev() {
+                if let Some((k, kh, kn)) = keys[i] && k == MVAR && kh == h && lean_rt::name::eq(kn, id) {
+                    found = Some(mk_bvar(rt, off as usize + n - i - 1)?);
+                    break;
+                }
+            }
+            match found { Some(b) => b, None => return Ok(e.to_owned()) }
+        }
+        ExprView::App(v) => {
+            let (x, y) = (v.fn_(rt)?, v.arg(rt)?);
+            let a = abstract_go(rt, x, off, need_mask, keys, known_fvars, cache, false)?;
+            let b = abstract_go(rt, y, off, need_mask, keys, known_fvars, cache, false)?;
+            if a.borrow().same(x) && b.borrow().same(y) { drop((a, b)); e.to_owned() }
+            else { mk_app(rt, a, b)? }
+        }
+        ExprView::Lam(v) => {
+            let (x, y) = (v.binder_type(rt)?, v.body(rt)?);
+            let ty = abstract_go(rt, x, off, need_mask, keys, known_fvars, cache, false)?;
+            let b = abstract_go(rt, y, off + 1, need_mask, keys, known_fvars, cache, false)?;
+            if ty.borrow().same(x) && b.borrow().same(y) { drop((ty, b)); e.to_owned() }
+            else {
+                let n = v.binder_name(rt)?.to_owned();
+                let bi = v.binder_info(rt)?;
+                mk_binding(rt, LAM, n, ty, b, bi)?
+            }
+        }
+        ExprView::ForallE(v) => {
+            let (x, y) = (v.binder_type(rt)?, v.body(rt)?);
+            let ty = abstract_go(rt, x, off, need_mask, keys, known_fvars, cache, false)?;
+            let b = abstract_go(rt, y, off + 1, need_mask, keys, known_fvars, cache, false)?;
+            if ty.borrow().same(x) && b.borrow().same(y) { drop((ty, b)); e.to_owned() }
+            else {
+                let n = v.binder_name(rt)?.to_owned();
+                let bi = v.binder_info(rt)?;
+                mk_binding(rt, FORALL, n, ty, b, bi)?
+            }
+        }
+        ExprView::LetE(v) => {
+            let (x, y, z) = (v.type_(rt)?, v.value(rt)?, v.body(rt)?);
+            let ty = abstract_go(rt, x, off, need_mask, keys, known_fvars, cache, false)?;
+            let val = abstract_go(rt, y, off, need_mask, keys, known_fvars, cache, false)?;
+            let b = abstract_go(rt, z, off + 1, need_mask, keys, known_fvars, cache, false)?;
+            if ty.borrow().same(x) && val.borrow().same(y) && b.borrow().same(z) { drop((ty, val, b)); e.to_owned() }
+            else {
+                let n = v.decl_name(rt)?.to_owned();
+                let nd = v.nondep(rt)?;
+                mk_let(rt, n, ty, val, b, nd)?
+            }
+        }
+        ExprView::Mdata(v) => {
+            let old = v.expr(rt)?;
+            let x = abstract_go(rt, old, off, need_mask, keys, known_fvars, cache, false)?;
+            if x.borrow().same(old) { drop(x); e.to_owned() }
+            else { let d = v.data(rt)?.to_owned(); mk_mdata(rt, d, x)? }
+        }
+        ExprView::Proj(v) => {
+            let old = v.struct_(rt)?;
+            let x = abstract_go(rt, old, off, need_mask, keys, known_fvars, cache, false)?;
+            if x.borrow().same(old) { drop(x); e.to_owned() }
+            else { let s = v.type_name(rt)?.to_owned(); let i = v.idx(rt)?.to_owned(); mk_proj(rt, s, i, x)? }
+        }
+        _ => return Ok(e.to_owned()),
+    };
+    if shared {
+        cache.insert(key, r.clone());
+    }
+    Ok(r)
 }
 
 
@@ -1604,7 +1820,91 @@ fn instantiate_go<C: Core>(
     cache: &mut FxHashMap<(usize, u32), Obj<lean::Expr>>, root: bool,
 ) -> R<Obj<lean::Expr>> {
     let Some(s1) = s.checked_add(off) else { return Ok(e.to_owned()) };
-    if s1 >= expr_lbr(rt, e)? {
+    let er = e.erase();
+    if !er.is_external() {
+        let lbr = (er.scalar_field::<u64>(er.num_objs(), 0) >> 44) as u32;
+        if s1 >= lbr {
+            return Ok(e.to_owned());
+        }
+        let tag = er.obj_tag();
+        if tag == BVAR {
+            let idx = er.field(0).downcast::<Nat>().map_err(Trap)?;
+            if let Some(i) = idx.to_machine::<u32>() && i >= s1 {
+                let n = subst.len();
+                let k = (i - s1) as usize;
+                return if k < n {
+                    let sv = if rev { subst[n - 1 - k] } else { subst[k] };
+                    if off == 0 { Ok(sv.to_owned()) } else { lift(rt, sv, 0, off) }
+                } else {
+                    mk_bvar(rt, i as usize - n)
+                };
+            }
+            return Ok(e.to_owned());
+        }
+        let shared = !root && e.is_shared();
+        let key = (e.addr(), off);
+        if shared && !cache.is_empty() && let Some(r) = cache.get(&key) {
+            return Ok(r.clone());
+        }
+        let r = match tag {
+            APP => {
+                let x: E = er.field(0).downcast().map_err(Trap)?;
+                let y: E = er.field(1).downcast().map_err(Trap)?;
+                let a = instantiate_go(rt, x, s, off, subst, rev, cache, false)?;
+                let b = instantiate_go(rt, y, s, off, subst, rev, cache, false)?;
+                if a.borrow().same(x) && b.borrow().same(y) { drop((a, b)); e.to_owned() }
+                else { mk_app(rt, a, b)? }
+            }
+            LAM | FORALL => {
+                let x: E = er.field(1).downcast().map_err(Trap)?;
+                let y: E = er.field(2).downcast().map_err(Trap)?;
+                let ty = instantiate_go(rt, x, s, off, subst, rev, cache, false)?;
+                let b = instantiate_go(rt, y, s, off + 1, subst, rev, cache, false)?;
+                if ty.borrow().same(x) && b.borrow().same(y) { drop((ty, b)); e.to_owned() }
+                else {
+                    let name = er.field(0).downcast::<lean::Name>().map_err(Trap)?.to_owned();
+                    let bi = er.scalar_field::<u8>(3, 8);
+                    mk_binding(rt, tag, name, ty, b, bi)?
+                }
+            }
+            LET => {
+                let x: E = er.field(1).downcast().map_err(Trap)?;
+                let y: E = er.field(2).downcast().map_err(Trap)?;
+                let z: E = er.field(3).downcast().map_err(Trap)?;
+                let ty = instantiate_go(rt, x, s, off, subst, rev, cache, false)?;
+                let val = instantiate_go(rt, y, s, off, subst, rev, cache, false)?;
+                let b = instantiate_go(rt, z, s, off + 1, subst, rev, cache, false)?;
+                if ty.borrow().same(x) && val.borrow().same(y) && b.borrow().same(z) { drop((ty, val, b)); e.to_owned() }
+                else {
+                    let name = er.field(0).downcast::<lean::Name>().map_err(Trap)?.to_owned();
+                    let nd = er.scalar_field::<u8>(4, 8) != 0;
+                    mk_let(rt, name, ty, val, b, nd)?
+                }
+            }
+            MDATA => {
+                let old: E = er.field(1).downcast().map_err(Trap)?;
+                let x = instantiate_go(rt, old, s, off, subst, rev, cache, false)?;
+                if x.borrow().same(old) { drop(x); e.to_owned() }
+                else { let d = er.field(0).downcast::<lean::KVMap>().map_err(Trap)?.to_owned(); mk_mdata(rt, d, x)? }
+            }
+            PROJ => {
+                let old: E = er.field(2).downcast().map_err(Trap)?;
+                let x = instantiate_go(rt, old, s, off, subst, rev, cache, false)?;
+                if x.borrow().same(old) { drop(x); e.to_owned() }
+                else {
+                    let sn = er.field(0).downcast::<lean::Name>().map_err(Trap)?.to_owned();
+                    let i = er.field(1).downcast::<Nat>().map_err(Trap)?.to_owned();
+                    mk_proj(rt, sn, i, x)?
+                }
+            }
+            _ => return Ok(e.to_owned()),
+        };
+        if shared {
+            cache.insert(key, r.clone());
+        }
+        return Ok(r);
+    }
+    if s1 >= range(rt, e)? {
         return Ok(e.to_owned());
     }
     let shared = !root && e.is_shared();
@@ -1742,12 +2042,19 @@ pub(super) use levels::instantiate_frozen_level;
 
 /// What one instantiation has made of the terms it instantiated (Lean's `instantiateMVars` cache): by each term's
 /// address, the term itself (held, so that the address stays its own) and its instantiation; and of each delayed
-/// assignment's pending metavariable, by the assignment's. An assigned metavariable's value, the arguments it is applied
-/// to and a delayed assignment's pending value are instantiated once however often they occur.
+/// assignment's pending metavariable, by the assignment's (plus its abstracted body once computed). An assigned
+/// metavariable's value, the arguments it is applied to and a delayed assignment's pending value are instantiated
+/// once however often they occur.
 #[derive(Default)]
-struct Instantiated {
+pub(super) struct Instantiated {
     terms: FxHashMap<usize, (Obj<lean::Expr>, Obj<lean::Expr>)>,
-    pending: FxHashMap<usize, (Obj<lean::DelayedMetavarAssignment>, Obj<lean::Expr>)>,
+    pending: FxHashMap<usize, (Obj<lean::DelayedMetavarAssignment>, Obj<lean::Expr>, Option<Obj<lean::Expr>>)>,
+}
+
+impl Instantiated {
+    pub(super) fn len(&self) -> usize {
+        self.terms.len() + self.pending.len()
+    }
 }
 
 fn instantiate_assignments<C: Core, const FROZEN: bool>(rt: &mut Rt<H<C>>, mctx: Ref<lean::MetavarContext>, e: E) -> R<Obj<lean::Expr>> {
@@ -1760,105 +2067,300 @@ fn instantiate_assignments<C: Core, const FROZEN: bool>(rt: &mut Rt<H<C>>, mctx:
         if expr_flags(rt, e2.borrow())? & (1 << 41) == 0 {
             return Ok(e2);
         }
-        return instantiate_assignments_in::<C, FROZEN>(rt, mctx, e2.borrow(), &mut Instantiated::default(), true);
+        let mut done = Instantiated::default();
+        return inst_assign_go::<C, false>(rt, mctx, e2.borrow(), &mut done, false, true);
     }
-    instantiate_assignments_in::<C, FROZEN>(rt, mctx, e, &mut Instantiated::default(), true)
+    if let Some(mut done) = rt.host.frozen_mctxs.take_inst_cache(mctx) {
+        if let Some((_, r)) = done.terms.get(&e.addr()) {
+            let r = r.clone();
+            rt.host.frozen_mctxs.put_inst_cache(mctx, done);
+            return Ok(r);
+        }
+        let res = inst_assign_go::<C, true>(rt, mctx, e, &mut done, false, true);
+        rt.host.frozen_mctxs.put_inst_cache(mctx, done);
+        return res;
+    }
+    let mut done = Instantiated::default();
+    inst_assign_go::<C, true>(rt, mctx, e, &mut done, false, true)
 }
 
-fn instantiate_assignments_in<C: Core, const FROZEN: bool>(rt: &mut Rt<H<C>>, mctx: Ref<lean::MetavarContext>, e: E, done: &mut Instantiated, already_instantiated: bool) -> R<Obj<lean::Expr>> {
-    if !already_instantiated && let Some((_, r)) = done.terms.get(&e.addr()) {
+fn instantiate_assignments_in<C: Core, const FROZEN: bool>(rt: &mut Rt<H<C>>, mctx: Ref<lean::MetavarContext>, e: E, done: &mut Instantiated) -> R<Obj<lean::Expr>> {
+    if let Some((_, r)) = done.terms.get(&e.addr()) {
         return Ok(r.clone());
     }
     let instantiated;
     let given = e;
-    let e = if FROZEN || already_instantiated { e } else {
+    let e = if FROZEN { e } else {
         instantiated = instantiate_mvars(rt, e)?;
         instantiated.borrow()
     };
     let flags = expr_flags(rt, e)?;
     if flags & (1 << 41) == 0 && !(FROZEN && flags & (1 << 42) != 0) {
-        return Ok(e.to_owned());
+        let out = e.to_owned();
+        done.terms.insert(given.addr(), (given.to_owned(), out.clone()));
+        return Ok(out);
     }
-    let r = replace_at_any_depth(rt, e, &mut |rt, m, _| {
-        let flags = expr_flags(rt, m)?;
-        let expr_mvars = flags & (1 << 41) != 0;
-        let level_mvars = FROZEN && flags & (1 << 42) != 0;
-        if !expr_mvars && !level_mvars {
-            return keep(m);
+    let r = inst_assign_go::<C, FROZEN>(rt, mctx, e, done, false, false)?;
+    done.terms.insert(given.addr(), (given.to_owned(), r.clone()));
+    Ok(r)
+}
+
+/// Try substituting `m` when it is an assigned or delayed-assigned `MVar` or an application spine headed by one.
+/// Called at `MVar` nodes and at outermost `App` nodes (`!in_app_head`), avoiding O(arity^2) `head_mvar` scans.
+fn try_subst_mvar_head<C: Core, const FROZEN: bool>(
+    rt: &mut Rt<H<C>>,
+    mctx: Ref<lean::MetavarContext>,
+    m: E,
+    done: &mut Instantiated,
+) -> R<Option<Obj<lean::Expr>>> {
+    let Some(h) = head_mvar(rt, m)? else { return Ok(None) };
+    let ExprView::Mvar(v) = h.view(rt)? else { unreachable!("head_mvar returns Mvar") };
+    let name = v.mvar_id(rt)?;
+    if let Some(value) = super::phm::id_value(mctx.e_assignment(), name) {
+        let value = instantiate_assignments_in::<C, FROZEN>(rt, mctx, value, done)?;
+        if h.same(m) {
+            return Ok(Some(value));
         }
-        if level_mvars {
-            match m.view(rt)? {
-                ExprView::Sort(v) => {
-                    let old = v.u(rt)?;
-                    let level = instantiate_frozen_level(rt, mctx, old)?;
-                    return if level.borrow().same(old) { keep(m) }
-                    else { constructors::mk_sort(rt, level).map(Step::Replace) };
-                }
-                ExprView::Const(v) => {
-                    let mut changed = false;
-                    let mut levels = Vec::new();
-                    for old in v.us(rt)?.iter() {
-                        let level = instantiate_frozen_level(rt, mctx, old)?;
-                        changed |= !level.borrow().same(old);
-                        levels.push(level);
-                    }
-                    return if changed {
-                        let name = v.decl_name(rt)?.to_owned();
-                        constructors::mk_const(rt, name, Obj::list_of(levels.into_iter())).map(Step::Replace)
-                    } else { keep(m) };
-                }
-                _ => {}
-            }
-        }
-        if !expr_mvars { return Ok(Step::Recurse); }
-        let Some(h) = head_mvar(rt, m)? else { return Ok(Step::Recurse) };
-        let ExprView::Mvar(v) = h.view(rt)? else { unreachable!("head_mvar returns Mvar") };
-        let name = v.mvar_id(rt)?;
-        if let Some(value) = super::phm::id_value(mctx.e_assignment(), name) {
-            let value = instantiate_assignments_in::<C, FROZEN>(rt, mctx, value, done, false)?;
-            if h.same(m) {
-                return Ok(Step::Replace(value));
-            }
-            let args = spine_args(rt, m)?;
-            let args = args.iter().map(|&a| instantiate_assignments_in::<C, FROZEN>(rt, mctx, a, done, false)).collect::<R<smallvec::SmallVec<[Obj<lean::Expr>; 8]>>>()?;
-            let args: smallvec::SmallVec<[E; 8]> = args.iter().map(Obj::borrow).collect();
-            return beta(rt, value.borrow(), &args).map(Step::Replace);
-        }
-        let Some(a) = super::phm::id_value(mctx.d_assignment(), name) else { return Ok(Step::Recurse) };
-        let (fvars, pending) = (a.fvars(), a.mvar_id_pending());
-        let n = fvars.len();
         let args = spine_args(rt, m)?;
-        if args.len() < n {
-            return Ok(Step::Recurse);
-        }
-        let value = match done.pending.get(&a.addr()) {
-            Some((_, value)) => value.clone(),
-            None => {
-                let pending = mk_mvar(pending.to_owned());
-                let value = instantiate_assignments_in::<C, FROZEN>(rt, mctx, pending.borrow(), done, false);
-                drop(pending);
-                let value = value?;
-                done.pending.insert(a.addr(), (a.to_owned(), value.clone()));
-                value
-            }
-        };
-        // Whether the pending value is substituted, and for how many of the occurrence's arguments, is the
-        // occurrence's.
-        if has_mvar(rt, value.borrow())? {
-            return Ok(Step::Recurse);
-        }
-        let xs: smallvec::SmallVec<[E; 8]> = fvars.iter().collect();
-        let body = abstract_(rt, value.borrow(), &xs);
-        drop(xs);
-        drop(value);
-        let body = body?;
-        let args = args.iter().map(|&a| instantiate_assignments_in::<C, FROZEN>(rt, mctx, a, done, false)).collect::<R<smallvec::SmallVec<[Obj<lean::Expr>; 8]>>>()?;
+        let args = args.iter().map(|&a| instantiate_assignments_in::<C, FROZEN>(rt, mctx, a, done)).collect::<R<smallvec::SmallVec<[Obj<lean::Expr>; 8]>>>()?;
         let args: smallvec::SmallVec<[E; 8]> = args.iter().map(Obj::borrow).collect();
-        let r = instantiate(rt, body.borrow(), 0, &args[..n], true)?;
-        apply(rt, r, &args[n..]).map(Step::Replace)
-    })?;
-    if !already_instantiated {
-        done.terms.insert(given.addr(), (given.to_owned(), r.clone()));
+        return beta(rt, value.borrow(), &args).map(Some);
+    }
+    let Some(a) = super::phm::id_value(mctx.d_assignment(), name) else { return Ok(None) };
+    let (fvars, pending) = (a.fvars(), a.mvar_id_pending());
+    let n = fvars.len();
+    let args = spine_args(rt, m)?;
+    if args.len() < n {
+        return Ok(None);
+    }
+    let (value, cached_body) = match done.pending.get(&a.addr()) {
+        Some((_, value, body)) => (value.clone(), body.clone()),
+        None => {
+            let pending = mk_mvar(pending.to_owned());
+            let value = instantiate_assignments_in::<C, FROZEN>(rt, mctx, pending.borrow(), done);
+            drop(pending);
+            let value = value?;
+            done.pending.insert(a.addr(), (a.to_owned(), value.clone(), None));
+            (value, None)
+        }
+    };
+    if has_mvar(rt, value.borrow())? {
+        return Ok(None);
+    }
+    let body = match cached_body {
+        Some(b) => b,
+        None => {
+            let xs: smallvec::SmallVec<[E; 8]> = fvars.iter().collect();
+            let b = abstract_(rt, value.borrow(), &xs);
+            drop(xs);
+            let b = b?;
+            if let Some(entry) = done.pending.get_mut(&a.addr()) {
+                entry.2 = Some(b.clone());
+            }
+            b
+        }
+    };
+    drop(value);
+    let args = args.iter().map(|&a| instantiate_assignments_in::<C, FROZEN>(rt, mctx, a, done)).collect::<R<smallvec::SmallVec<[Obj<lean::Expr>; 8]>>>()?;
+    let args: smallvec::SmallVec<[E; 8]> = args.iter().map(Obj::borrow).collect();
+    let r = instantiate(rt, body.borrow(), 0, &args[..n], true)?;
+    apply(rt, r, &args[n..]).map(Some)
+}
+
+fn inst_assign_go<C: Core, const FROZEN: bool>(
+    rt: &mut Rt<H<C>>,
+    mctx: Ref<lean::MetavarContext>,
+    m: E,
+    done: &mut Instantiated,
+    in_app_head: bool,
+    root: bool,
+) -> R<Obj<lean::Expr>> {
+    let er = m.erase();
+    let flags = if !er.is_external() {
+        er.scalar_field::<u64>(er.num_objs(), 0)
+    } else {
+        expr_flags(rt, m)?
+    };
+    let expr_mvars = flags & (1 << 41) != 0;
+    let level_mvars = FROZEN && flags & (1 << 42) != 0;
+    if !expr_mvars && !level_mvars {
+        return Ok(m.to_owned());
+    }
+    // Cache shared subterms (plus frozen roots so repeated linter calls hit in O(1)) without bloating the map with unshared nodes.
+    let cacheable = (FROZEN && root) || (!root && m.is_shared());
+    if cacheable && !done.terms.is_empty() && let Some((_, r)) = done.terms.get(&m.addr()) {
+        return Ok(r.clone());
+    }
+    let r = if !er.is_external() {
+        let tag = er.obj_tag();
+        match tag {
+            SORT if level_mvars => {
+                let old = er.field(0).downcast::<lean::Level>().map_err(Trap)?;
+                let level = instantiate_frozen_level(rt, mctx, old)?;
+                if level.borrow().same(old) { m.to_owned() } else { constructors::mk_sort(rt, level)? }
+            }
+            CONST if level_mvars => {
+                let us = er.field(1).downcast::<List<lean::Level>>().map_err(Trap)?;
+                let mut changed = false;
+                let mut levels = Vec::new();
+                for old in us.iter() {
+                    let level = instantiate_frozen_level(rt, mctx, old)?;
+                    changed |= !level.borrow().same(old);
+                    levels.push(level);
+                }
+                if changed {
+                    let name = er.field(0).downcast::<lean::Name>().map_err(Trap)?.to_owned();
+                    constructors::mk_const(rt, name, Obj::list_of(levels.into_iter()))?
+                } else { m.to_owned() }
+            }
+            MVAR if expr_mvars => {
+                if let Some(sub) = try_subst_mvar_head::<C, FROZEN>(rt, mctx, m, done)? { sub } else { m.to_owned() }
+            }
+            APP => {
+                if expr_mvars && !in_app_head
+                    && let Some(sub) = try_subst_mvar_head::<C, FROZEN>(rt, mctx, m, done)?
+                {
+                    sub
+                } else {
+                    let x: E = er.field(0).downcast().map_err(Trap)?;
+                    let y: E = er.field(1).downcast().map_err(Trap)?;
+                    let a = inst_assign_go::<C, FROZEN>(rt, mctx, x, done, true, false)?;
+                    let b = inst_assign_go::<C, FROZEN>(rt, mctx, y, done, false, false)?;
+                    if a.borrow().same(x) && b.borrow().same(y) { drop((a, b)); m.to_owned() }
+                    else { mk_app(rt, a, b)? }
+                }
+            }
+            LAM | FORALL => {
+                let x: E = er.field(1).downcast().map_err(Trap)?;
+                let y: E = er.field(2).downcast().map_err(Trap)?;
+                let ty = inst_assign_go::<C, FROZEN>(rt, mctx, x, done, false, false)?;
+                let b = inst_assign_go::<C, FROZEN>(rt, mctx, y, done, false, false)?;
+                if ty.borrow().same(x) && b.borrow().same(y) { drop((ty, b)); m.to_owned() }
+                else {
+                    let n = er.field(0).downcast::<lean::Name>().map_err(Trap)?.to_owned();
+                    let bi = er.scalar_field::<u8>(3, 8);
+                    mk_binding(rt, tag, n, ty, b, bi)?
+                }
+            }
+            LET => {
+                let x: E = er.field(1).downcast().map_err(Trap)?;
+                let y: E = er.field(2).downcast().map_err(Trap)?;
+                let z: E = er.field(3).downcast().map_err(Trap)?;
+                let ty = inst_assign_go::<C, FROZEN>(rt, mctx, x, done, false, false)?;
+                let val = inst_assign_go::<C, FROZEN>(rt, mctx, y, done, false, false)?;
+                let b = inst_assign_go::<C, FROZEN>(rt, mctx, z, done, false, false)?;
+                if ty.borrow().same(x) && val.borrow().same(y) && b.borrow().same(z) { drop((ty, val, b)); m.to_owned() }
+                else {
+                    let n = er.field(0).downcast::<lean::Name>().map_err(Trap)?.to_owned();
+                    let nd = er.scalar_field::<u8>(4, 8) != 0;
+                    mk_let(rt, n, ty, val, b, nd)?
+                }
+            }
+            MDATA => {
+                let old: E = er.field(1).downcast().map_err(Trap)?;
+                let x = inst_assign_go::<C, FROZEN>(rt, mctx, old, done, false, false)?;
+                if x.borrow().same(old) { drop(x); m.to_owned() }
+                else { let d = er.field(0).downcast::<lean::KVMap>().map_err(Trap)?.to_owned(); mk_mdata(rt, d, x)? }
+            }
+            PROJ => {
+                let old: E = er.field(2).downcast().map_err(Trap)?;
+                let x = inst_assign_go::<C, FROZEN>(rt, mctx, old, done, false, false)?;
+                if x.borrow().same(old) { drop(x); m.to_owned() }
+                else {
+                    let s = er.field(0).downcast::<lean::Name>().map_err(Trap)?.to_owned();
+                    let i = er.field(1).downcast::<Nat>().map_err(Trap)?.to_owned();
+                    mk_proj(rt, s, i, x)?
+                }
+            }
+            _ => m.to_owned(),
+        }
+    } else {
+        match m.view(rt)? {
+            ExprView::Sort(v) if level_mvars => {
+                let old = v.u(rt)?;
+                let level = instantiate_frozen_level(rt, mctx, old)?;
+                if level.borrow().same(old) { m.to_owned() } else { constructors::mk_sort(rt, level)? }
+            }
+            ExprView::Const(v) if level_mvars => {
+                let mut changed = false;
+                let mut levels = Vec::new();
+                for old in v.us(rt)?.iter() {
+                    let level = instantiate_frozen_level(rt, mctx, old)?;
+                    changed |= !level.borrow().same(old);
+                    levels.push(level);
+                }
+                if changed {
+                    let name = v.decl_name(rt)?.to_owned();
+                    constructors::mk_const(rt, name, Obj::list_of(levels.into_iter()))?
+                } else { m.to_owned() }
+            }
+            ExprView::Mvar(_) if expr_mvars => {
+                if let Some(sub) = try_subst_mvar_head::<C, FROZEN>(rt, mctx, m, done)? { sub } else { m.to_owned() }
+            }
+            ExprView::App(v) => {
+                if expr_mvars && !in_app_head
+                    && let Some(sub) = try_subst_mvar_head::<C, FROZEN>(rt, mctx, m, done)?
+                {
+                    sub
+                } else {
+                    let (x, y) = (v.fn_(rt)?, v.arg(rt)?);
+                    let a = inst_assign_go::<C, FROZEN>(rt, mctx, x, done, true, false)?;
+                    let b = inst_assign_go::<C, FROZEN>(rt, mctx, y, done, false, false)?;
+                    if a.borrow().same(x) && b.borrow().same(y) { drop((a, b)); m.to_owned() }
+                    else { mk_app(rt, a, b)? }
+                }
+            }
+            ExprView::Lam(v) => {
+                let (x, y) = (v.binder_type(rt)?, v.body(rt)?);
+                let ty = inst_assign_go::<C, FROZEN>(rt, mctx, x, done, false, false)?;
+                let b = inst_assign_go::<C, FROZEN>(rt, mctx, y, done, false, false)?;
+                if ty.borrow().same(x) && b.borrow().same(y) { drop((ty, b)); m.to_owned() }
+                else {
+                    let n = v.binder_name(rt)?.to_owned();
+                    let bi = v.binder_info(rt)?;
+                    mk_binding(rt, LAM, n, ty, b, bi)?
+                }
+            }
+            ExprView::ForallE(v) => {
+                let (x, y) = (v.binder_type(rt)?, v.body(rt)?);
+                let ty = inst_assign_go::<C, FROZEN>(rt, mctx, x, done, false, false)?;
+                let b = inst_assign_go::<C, FROZEN>(rt, mctx, y, done, false, false)?;
+                if ty.borrow().same(x) && b.borrow().same(y) { drop((ty, b)); m.to_owned() }
+                else {
+                    let n = v.binder_name(rt)?.to_owned();
+                    let bi = v.binder_info(rt)?;
+                    mk_binding(rt, FORALL, n, ty, b, bi)?
+                }
+            }
+            ExprView::LetE(v) => {
+                let (x, y, z) = (v.type_(rt)?, v.value(rt)?, v.body(rt)?);
+                let ty = inst_assign_go::<C, FROZEN>(rt, mctx, x, done, false, false)?;
+                let val = inst_assign_go::<C, FROZEN>(rt, mctx, y, done, false, false)?;
+                let b = inst_assign_go::<C, FROZEN>(rt, mctx, z, done, false, false)?;
+                if ty.borrow().same(x) && val.borrow().same(y) && b.borrow().same(z) { drop((ty, val, b)); m.to_owned() }
+                else {
+                    let n = v.decl_name(rt)?.to_owned();
+                    let nd = v.nondep(rt)?;
+                    mk_let(rt, n, ty, val, b, nd)?
+                }
+            }
+            ExprView::Mdata(v) => {
+                let old = v.expr(rt)?;
+                let x = inst_assign_go::<C, FROZEN>(rt, mctx, old, done, false, false)?;
+                if x.borrow().same(old) { drop(x); m.to_owned() }
+                else { let d = v.data(rt)?.to_owned(); mk_mdata(rt, d, x)? }
+            }
+            ExprView::Proj(v) => {
+                let old = v.struct_(rt)?;
+                let x = inst_assign_go::<C, FROZEN>(rt, mctx, old, done, false, false)?;
+                if x.borrow().same(old) { drop(x); m.to_owned() }
+                else { let s = v.type_name(rt)?.to_owned(); let i = v.idx(rt)?.to_owned(); mk_proj(rt, s, i, x)? }
+            }
+            _ => m.to_owned(),
+        }
+    };
+    if cacheable {
+        done.terms.insert(m.addr(), (m.to_owned(), r.clone()));
     }
     Ok(r)
 }

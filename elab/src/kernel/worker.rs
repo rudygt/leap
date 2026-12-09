@@ -2057,7 +2057,7 @@ enum Stop {
 
 /// Imports on the base kernel worker between periodic `MADV_DONTNEED` trims of its mapped `kernel-*.image`,
 /// dropping cold file-backed pages touched by finished sessions while leaving hot pages in the OS page cache.
-const IMAGE_TRIM_IMPORTS: u32 = 192;
+const IMAGE_TRIM_IMPORTS: u32 = 32;
 
 /// Serve requests until `Quit`, `Retire` (answered), clean EOF between requests (`Closed`), or a `Fork`, whose socket
 /// name it answers.

@@ -24,6 +24,7 @@ pub mod trace;
 pub mod synth;
 pub mod synth_order;
 pub(crate) mod unification_hint;
+mod eval;
 pub mod whnf;
 pub mod xcache;
 mod memo;
@@ -651,6 +652,63 @@ impl CtxNode {
         let j = nodes[p.jump.0 as usize];
         let jj = nodes[j.jump.0 as usize];
         self.jump = if p.len - j.len == j.len - jj.len { j.jump } else { self.prev };
+    }
+}
+
+/// Sentinel high range in `MVarDecl::ty` encoding an index into `Meta::lazy_mvar_tys` for
+/// deferred typeclass-candidate binder-type instantiation (`synth::try_resolve`).
+pub(super) const LAZY_TY_BASE: u32 = 0xF000_0000;
+
+#[derive(Clone, Copy)]
+pub(super) struct LazyMVarTy {
+    pub(super) raw_ty: Expr,
+    pub(super) apps_start: u32,
+    pub(super) apps_len: u32,
+    pub(super) lparams_start: u32,
+    pub(super) lparams_len: u32,
+}
+
+#[derive(Default)]
+pub(super) struct LazyMVarTys {
+    pub(super) entries: Vec<LazyMVarTy>,
+    pub(super) apps: Vec<Expr>,
+    pub(super) lparams: Vec<(Name, Level)>,
+}
+
+impl LazyMVarTys {
+    #[inline(always)]
+    pub(super) fn mark(&self) -> (usize, usize, usize) {
+        (self.entries.len(), self.apps.len(), self.lparams.len())
+    }
+    #[inline(always)]
+    pub(super) fn truncate(&mut self, (e, a, l): (usize, usize, usize)) {
+        self.entries.truncate(e);
+        self.apps.truncate(a);
+        self.lparams.truncate(l);
+    }
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.apps.clear();
+        self.lparams.clear();
+        if self.entries.capacity() > 1 << 14 { self.entries.shrink_to_fit(); }
+        if self.apps.capacity() > 1 << 15 { self.apps.shrink_to_fit(); }
+        if self.lparams.capacity() > 1 << 13 { self.lparams.shrink_to_fit(); }
+    }
+    #[inline]
+    pub(super) fn push_lparams(&mut self, ps: &[Name], us: &[Level]) -> (u32, u32) {
+        let start = self.lparams.len() as u32;
+        for (&p, &u) in ps.iter().zip(us.iter()) {
+            self.lparams.push((p, u));
+        }
+        (start, ps.len() as u32)
+    }
+    #[inline]
+    pub(super) fn push_entry(&mut self, raw_ty: Expr, apps: &[Expr], lparams_start: u32, lparams_len: u32) -> Expr {
+        let apps_start = self.apps.len() as u32;
+        self.apps.extend_from_slice(apps);
+        let idx = self.entries.len() as u32;
+        self.entries.push(LazyMVarTy { raw_ty, apps_start, apps_len: apps.len() as u32, lparams_start, lparams_len });
+        Expr(LAZY_TY_BASE + idx)
     }
 }
 
@@ -1605,6 +1663,8 @@ pub struct Meta {
     ctx_bis: FxHashMap<u32, BI>,
     pub lctx: Ctx,
     pub mvars: Vec<MVarDecl>,
+    pub(super) lazy_mvar_tys: LazyMVarTys,
+    pub(super) eval_arena: eval::EvalArena,
     /// Lean's MetavarContext.userNames, including assigned metavariables.
     user_names: MVarNames,
     pub massign: Vec<Option<Expr>>,
@@ -1806,7 +1866,7 @@ pub struct Meta {
     /// Validated in O(1) against `(env.revision, env.len, env.kernel_only_len, modules.seen_stamp, visible_id, view_flags)`.
     pub(super) seen_cache_stamp: std::cell::Cell<(usize, usize, usize, u64, u64, u8)>,
     pub(super) seen_cache_gen: std::cell::Cell<u32>,
-    pub(super) seen_cache: Box<[std::cell::Cell<(u32, u32, u32)>; 1024]>, 
+    pub(super) seen_cache: Box<[std::cell::Cell<(u32, u32, u32)>; 4096]>,
     /// While positive, an instance search is running; `searched_hidden` notes a lookup of the hidden target in it.
     pub searching: u32,
     pub searched_hidden: std::cell::Cell<bool>,
@@ -1934,6 +1994,8 @@ impl Meta {
             ctx_bis: Default::default(),
             lctx: Ctx(0),
             mvars: Vec::new(),
+            lazy_mvar_tys: LazyMVarTys::default(),
+            eval_arena: eval::EvalArena::default(),
             user_names: Default::default(),
             massign: Vec::new(),
             dassign: FxHashMap::default(),
@@ -2045,7 +2107,7 @@ impl Meta {
             recent_finds: [const { std::cell::Cell::new(Name::ANON) }; 256],
             seen_cache_stamp: std::cell::Cell::new((usize::MAX, 0, 0, 0, 0, 0)),
             seen_cache_gen: std::cell::Cell::new(0),
-            seen_cache: vec![std::cell::Cell::new((0, 0, 0)); 1024].into_boxed_slice().try_into().unwrap(),
+            seen_cache: vec![std::cell::Cell::new((0, 0, 0)); 4096].into_boxed_slice().try_into().unwrap(),
             searching: 0,
             searched_hidden: Default::default(),
             environment_limit: usize::MAX,
@@ -2073,6 +2135,8 @@ impl Meta {
         crate::shared::clear_map(&mut self.ctx_bis);
         self.lctx = Ctx(0);
         crate::shared::clear_vec(&mut self.mvars);
+        self.lazy_mvar_tys.clear();
+        self.eval_arena.clear();
         self.user_names = Default::default();
         crate::shared::clear_vec(&mut self.massign);
         crate::shared::clear_map(&mut self.dassign);
@@ -2173,7 +2237,7 @@ impl Meta {
         self.config_stash = [const { None }; 8];
         crate::shared::clear_map(&mut self.dq.transient);
         crate::shared::clear_map(&mut self.dq.fun_info);
-        self.synth.cache.clear();
+        self.synth.clear_answers();
         self.synth.clear_scope_caches();
     }
 
@@ -2372,7 +2436,7 @@ impl Meta {
         if changed || (!saved.view.is_empty() && saved.aux_revision != self.branch_aux_revision) {
             self.environment_generation += 1;
             self.branch_view_changes += 1;
-            self.synth.cache.clear();
+            self.synth.clear_answers();
             self.synth.clear_scope_caches();
         }
         self.branch_viewing = !saved.view.is_empty();
@@ -2766,9 +2830,10 @@ impl Meta {
     }
 
     pub fn instantiate_mvar_decl_mvars(&mut self, m: u32) {
+        let mty = self.mvar_ty(m);
         let d = self.mdecl(m).clone();
         let (ctx, changes) = self.instantiate_lctx_mvars(d.lctx);
-        let ty = self.instantiate_mvars_in(ctx, d.ty);
+        let ty = self.instantiate_mvars_in(ctx, mty);
         let ty = self.st.remap_fvars(ty, &changes);
         if ctx != d.lctx || ty != d.ty {
             self.redeclare_mvar(m, ty, ctx, d.kind, d.depth, d.user_name);
@@ -2904,6 +2969,40 @@ impl Meta {
     }
 
     // Metavariables.
+
+    /// Type of metavariable `m`, materializing deferred typeclass-candidate binder types on first read.
+    #[inline(always)]
+    pub(super) fn mvar_ty(&mut self, m: u32) -> Expr {
+        let ty = self.mvars[m as usize].ty;
+        if ty.0 < LAZY_TY_BASE {
+            return ty;
+        }
+        self.materialize_mvar_ty(m, ty)
+    }
+
+    #[inline(never)]
+    fn materialize_mvar_ty(&mut self, m: u32, encoded: Expr) -> Expr {
+        let entry = self.lazy_mvar_tys.entries[(encoded.0 - LAZY_TY_BASE) as usize];
+        let as_ = entry.apps_start as usize;
+        let ae = as_ + entry.apps_len as usize;
+        let apps: smallvec::SmallVec<[Expr; 16]> = smallvec::SmallVec::from_slice(&self.lazy_mvar_tys.apps[as_..ae]);
+        let ty = if entry.lparams_len == 0 {
+            self.st.instantiate_rev(entry.raw_ty, &apps)
+        } else {
+            let ls = entry.lparams_start as usize;
+            let le = ls + entry.lparams_len as usize;
+            let mut ps: smallvec::SmallVec<[Name; 8]> = smallvec::SmallVec::with_capacity(le - ls);
+            let mut us: smallvec::SmallVec<[Level; 8]> = smallvec::SmallVec::with_capacity(le - ls);
+            for i in ls..le {
+                let (p, u) = self.lazy_mvar_tys.lparams[i];
+                ps.push(p);
+                us.push(u);
+            }
+            self.st.instantiate_rev_lparams(entry.raw_ty, &apps, &ps, &us)
+        };
+        self.mvars[m as usize].ty = ty;
+        ty
+    }
 
     pub fn new_mvar_in(&mut self, ty: Expr, lctx: Ctx, kind: MKind, user_name: Name) -> Expr {
         let id = self.mvars.len() as u32;

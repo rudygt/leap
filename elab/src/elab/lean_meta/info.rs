@@ -94,6 +94,8 @@ struct TacticRoots {
 pub struct FrozenContexts {
     owned: FxHashMap<usize, (Obj<MetavarContext>, ContextStorage)>,
     live_after_sweep: usize,
+    inst_caches: FxHashMap<usize, super::terms::Instantiated>,
+    inst_entries: usize,
 }
 
 enum ContextStorage {
@@ -108,10 +110,45 @@ impl FrozenContexts {
         matches!(self.owned.get(&m.addr()), Some((_, ContextStorage::Frozen)))
     }
 
+    /// Take the instantiation memo cached for frozen context `m`, if `m` is frozen.
+    pub(super) fn take_inst_cache(&mut self, m: Ref<'_, MetavarContext>) -> Option<super::terms::Instantiated> {
+        let addr = m.addr();
+        if !matches!(self.owned.get(&addr), Some((_, ContextStorage::Frozen))) {
+            return None;
+        }
+        if let Some(cache) = self.inst_caches.remove(&addr) {
+            self.inst_entries = self.inst_entries.saturating_sub(cache.len());
+            Some(cache)
+        } else {
+            Some(super::terms::Instantiated::default())
+        }
+    }
+
+    /// Return the instantiation memo for frozen context `m`, enforcing a deterministic entry cap.
+    pub(super) fn put_inst_cache(&mut self, m: Ref<'_, MetavarContext>, cache: super::terms::Instantiated) {
+        const MAX_FROZEN_INST_ENTRIES: usize = 8_192;
+        let addr = m.addr();
+        if !matches!(self.owned.get(&addr), Some((_, ContextStorage::Frozen))) {
+            return;
+        }
+        let n = cache.len();
+        if n == 0 || n > MAX_FROZEN_INST_ENTRIES {
+            return;
+        }
+        if self.inst_entries + n > MAX_FROZEN_INST_ENTRIES {
+            self.inst_caches.clear();
+            self.inst_entries = 0;
+        }
+        self.inst_entries += n;
+        self.inst_caches.insert(addr, cache);
+    }
+
     /// Release the module's indexed contexts.
     pub(super) fn clear(&mut self) {
         self.owned.clear();
         self.live_after_sweep = 0;
+        self.inst_caches.clear();
+        self.inst_entries = 0;
     }
 
     fn insert(&mut self, m: Ref<'_, MetavarContext>, storage: ContextStorage) {
@@ -120,15 +157,27 @@ impl FrozenContexts {
         if self.owned.len() >= self.live_after_sweep.saturating_mul(2).max(64) {
             self.owned.retain(|_, (o, _)| !o.is_exclusive());
             self.live_after_sweep = self.owned.len();
+            let owned = &self.owned;
+            self.inst_caches.retain(|k, _| owned.contains_key(k));
+            self.inst_entries = self.inst_caches.values().map(|c| c.len()).sum();
         }
         match self.owned.get_mut(&m.addr()) {
-            Some(entry) => entry.1 = storage,
+            Some(entry) => {
+                if !matches!(storage, ContextStorage::Frozen) {
+                    if let Some(old) = self.inst_caches.remove(&m.addr()) {
+                        self.inst_entries = self.inst_entries.saturating_sub(old.len());
+                    }
+                }
+                entry.1 = storage;
+            }
             None => { self.owned.insert(m.addr(), (m.to_owned(), storage)); }
         }
     }
 
     pub(super) fn forget_tactics(&mut self) {
         self.owned.retain(|_, (_, storage)| matches!(storage, ContextStorage::Frozen));
+        self.inst_caches.clear();
+        self.inst_entries = 0;
     }
 }
 

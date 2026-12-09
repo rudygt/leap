@@ -10,7 +10,7 @@ This is an internal preview. Expect rough edges and tell Gregor what breaks.
 curl -fsSL https://leap.mitscha-baude.at/install.sh | sh
 ```
 
-This installs the latest release into `~/.leap` and puts `leap` on your PATH (open a new shell afterwards). To install a specific release: `curl -fsSL https://leap.mitscha-baude.at/install.sh | sh -s -- v0.1.0`.
+This installs the latest release into `~/.leap` and puts `leap` on your PATH (open a new shell afterwards). leap has a toolchain per Lean version it supports, in `~/.leap/toolchains/VERSION`: `leap` runs the one of the project's `lean-toolchain`, and installs it first when it is missing. To install a specific release: `curl -fsSL https://leap.mitscha-baude.at/install.sh | sh -s -- v0.1.0`.
 
 Requirements: Linux on x86_64 with AVX2 (x86-64-v3), `git`, a C compiler (`cc`) and `nm`. You don't need Lean, elan or Rust: the release brings everything leap reads, including its own build of Lean core and the LLVM tools it compiles native code with. A release is @COMPRESSED@ compressed and @UNPACKED@ installed; a Mathlib project's first build downloads Mathlib's prebuilt dependencies (@DOWNLOAD@), and `~/.cache/leap` then takes @CACHE@ (measured for @TAG@).
 
@@ -21,7 +21,8 @@ In a project whose `lean-toolchain` is `leanprover/lean4:v4.35.0`:
 - `leap build [TARGET…]`: builds the targets (the default targets when none is named), as `lake build` does. Targets can be library/executable names, custom Lake targets, module names, or `.lean` file paths. Dependencies, Mathlib included, come from leap's prebuilt cache when it has them; otherwise leap converts the up-to-date `.olean` files that stock Lean 4.35.0 built or `lake exe cache get` fetched (see What works), and builds the rest from source. Either way they are kept in `~/.cache/leap`. `leap build --no-olean` takes no stock `.olean` file: leap builds every module itself. Messages print as Lake prints them, and the exit status is 1 when a module fails.
 - `leap exe NAME [ARG…]`: builds the executable NAME and runs it with the arguments.
 - `leap lean FILE`: builds a workspace module or standalone `.lean` file and prints its messages.
-- `leap update` (alias `leap self-update`): installs the latest release, updates the `elan` `leap` toolchain link, and reports the version change (`--check` checks without installing, `--prune` removes older releases, `leap update vX.Y.Z` installs a specific release).
+- `leap update` (alias `leap self-update`): installs the newest release for each Lean version installed and for the latest release's, and reports each version change (`--check` checks without installing, `--prune` removes the releases older than their Lean version's newest, `leap update vX.Y.Z` installs a specific release).
+- `leap toolchain list|install VERSION|remove VERSION`: lists the installed toolchains and the Lean versions leap has releases for, installs the toolchain for a Lean version, or removes one.
 - `leap cache status` / `leap cache clean`: inspect or clear cached build data under `~/.cache/leap` (keeping installed toolchains).
 - `leap -d DIR …`: runs the command in the project at DIR instead of the current directory.
 
@@ -33,10 +34,10 @@ A new Mathlib project: `lake new NAME math` takes Mathlib's master, which needs 
 
 leap ships `lean` and `lake` entry points and a Lean 4.35 language server that works with the standard VS Code extension (`leanprover.lean4` / `vscode-lean4`) and other LSP clients.
 
-1. **Link leap as an elan toolchain.** If `elan` is installed when you run `install.sh`, the installer links `~/.leap/current` as the `leap` toolchain automatically. If you installed `elan` later or unpacked a release tarball manually, link it once:
+1. **Link leap as an elan toolchain.** If `elan` is installed when you run `install.sh`, the installer links `~/.leap/front` as the `leap` toolchain automatically: its `lean` and `lake` run the leap toolchain of the project's Lean version. If you installed `elan` later, link it once:
 
    ```sh
-   elan toolchain link leap ~/.leap/current
+   elan toolchain link leap ~/.leap/front
    ```
 
 2. **Build the project once with leap** so leap's module artifacts for the project's imports are ready:
@@ -63,7 +64,7 @@ elan override unset
 
 Then run `Lean 4: Restart Server` in VS Code.
 
-Because `elan` links `leap` to `~/.leap/current`, `elan update` does not update leap; run `leap update` instead (then `Lean 4: Restart Server` if VS Code is open).
+Because `elan` links `leap` to `~/.leap/front`, `elan update` does not update leap; run `leap update` instead (then `Lean 4: Restart Server` if VS Code is open).
 
 ## What works
 

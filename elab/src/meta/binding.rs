@@ -53,6 +53,7 @@ impl Meta {
         let mut cache = self.take_map();
         let res = (|| {
             let mut r = self.abstract_range(xs, fvars, first_mvar, xs.len(), e, &mut cache)?;
+            let mut dropped: u32 = 0;
             for i in (0..xs.len()).rev() {
                 if !cache.is_empty() {
                     cache.clear();
@@ -64,18 +65,26 @@ impl Meta {
                         let name = names[k];
                         match d.val {
                             Some(v) if !(o.generalize_nondep && d.nondep) => {
-                                if o.used_let_only && !self.st.has_loose_bvar(r, 0) {
-                                    r = self.st.lower_loose(r, 1, 1);
+                                if o.used_let_only && !self.st.has_loose_bvar(r, dropped) {
+                                    dropped += 1;
                                     continue;
+                                }
+                                if dropped != 0 {
+                                    r = self.st.lower_loose(r, dropped, dropped);
+                                    dropped = 0;
                                 }
                                 let t = self.abstract_range(xs, fvars, first_mvar, i, d.ty, &mut cache)?;
                                 let v = self.abstract_range(xs, fvars, first_mvar, i, v, &mut cache)?;
                                 r = self.st.mk(E::Let(name, t, v, r, d.nondep));
                             }
                             _ => {
-                                if o.used_only && !self.st.has_loose_bvar(r, 0) {
-                                    r = self.st.lower_loose(r, 1, 1);
+                                if o.used_only && !self.st.has_loose_bvar(r, dropped) {
+                                    dropped += 1;
                                     continue;
+                                }
+                                if dropped != 0 {
+                                    r = self.st.lower_loose(r, dropped, dropped);
+                                    dropped = 0;
                                 }
                                 let t = self.st.head_beta(d.ty);
                                 let t = self.abstract_range(xs, fvars, first_mvar, i, t, &mut cache)?;
@@ -85,8 +94,13 @@ impl Meta {
                         }
                     }
                     Bound::MVar(m) => {
+                        if dropped != 0 {
+                            r = self.st.lower_loose(r, dropped, dropped);
+                            dropped = 0;
+                        }
+                        let mty = self.mvar_ty(m);
                         let d = self.mvars[m as usize].clone();
-                        let t = self.st.head_beta(d.ty);
+                        let t = self.st.head_beta(mty);
                         let t = self.abstract_range(xs, fvars, first_mvar, i, t, &mut cache)?;
                         let name = if d.user_name == Name::ANON {
                             fresh.next().expect("a fresh binder name for each anonymous metavariable bound")
@@ -96,6 +110,9 @@ impl Meta {
                         r = self.mk_binder(o, name, o.mvar_bi, t, r);
                     }
                 }
+            }
+            if dropped != 0 {
+                r = self.st.lower_loose(r, dropped, dropped);
             }
             Ok(r)
         })();

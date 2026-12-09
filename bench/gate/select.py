@@ -11,10 +11,10 @@ lane's parts, the cold Mathlib parity runs, the CI's and the nightly's runs), as
 its modules' builds (the newest all-of-Mathlib part's counts), takes the causes the earlier shards left, the cheapest
 addition first, and then its projects' (pick: the better of two greedy choices); a cause one of its modules covers already costs nothing. Rerun it when the history grows
 (a failure the nightly found and the CI missed)."""
-import glob, json, re, sys
+import glob, json, os, re, sys
 from pathlib import Path
 
-S = Path.home() / 'code/leap-scratch'
+S = Path(os.environ.get('SCRATCH', Path.home() / 'code/leap-scratch'))
 HERE = Path(__file__).resolve().parent
 # The core and test parts share a gate VM's ~15 minutes: the core slice at Init and Std's ~2.8 G/s, the tests capped at
 # 600 G (~95% of historical failure causes, ~5 minutes across two shards; the slow tail stays with the nightly).

@@ -51,20 +51,20 @@ up() {
   native_objects_get "$id" >> "$out/vm-$id.log" 2>&1 || return 1
   vm_ssh "$id" "touch /home/agent/validate/.native-marker" || return 1
   # The parts script and its memory sampler are the lane's, so any commit can be validated.
-  vm_rsync "$id" "$repo/bench/validate-part.sh" "$repo/bench/validate-builds.sh" "$repo/bench/project-set.sh" "$repo/bench/leap-toolchain.sh" "$repo/bench/cgroup-anon-peak.py" "$repo/bench/stock-wall.py" "$id:/home/agent/validate/" || return 1
+  vm_rsync "$id" "$repo/bench/validate-part.sh" "$repo/bench/validate-builds.sh" "$repo/bench/project-set.sh" "$repo/bench/leap-toolchain.sh" "$repo/bench/cgroup-anon-peak.py" "$repo/bench/stock-wall.py" "$repo/bench/cpu-id.sh" "$id:/home/agent/validate/" || return 1
 }
 
 # Stock's wall time for a full build of each project, the baseline of the files parts' wall times, changes only with
-# its inputs (stock_key: the toolchain, the project's manifest and the measuring script) and the machine: it is measured once per CPU model
-# and VM type (a files part with STOCK_WALL=1, on the VM it runs on) and kept in $stock_store/MACHINE/P.json.
+# its inputs (stock_key: the toolchain, the project's manifest and the measuring script) and the machine: it is measured once per CPU
+# (cpu-id.sh) and VM type (a files part with STOCK_WALL=1, on the VM it runs on) and kept in $stock_store/MACHINE/P.json.
 stock_store=$HOME/code/leap-scratch/stock-wall
 declare -A stock_project=([comppoly]=$HOME/code/leap-scratch/projects/CompPoly [compstark]=$HOME/code/leap-scratch/projects/CompStark
   [aeneas]=$HOME/code/leap-scratch/aeneas-lib/backends/lean)
 stock_key() { cat "${stock_project[$1]}/lean-toolchain" "${stock_project[$1]}/lake-manifest.json" "$repo/bench/stock-wall.py" | sha256sum | cut -c1-16; }
-# machine ID: VM ID's CPU model and type, as a directory name.
+# machine ID: VM ID's CPU (cpu-id.sh) and type, as a directory name.
 machine() {
   local cpu type
-  cpu=$(vm_ssh "$1" "grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-") && type=$(bo info "$1" | jq -r .sandbox.type) &&
+  cpu=$(vm_ssh "$1" /home/agent/validate/cpu-id.sh) && type=$(bo info "$1" | jq -r .sandbox.type) &&
     echo "$cpu $type" | sed 's/^ *//; s/[^A-Za-z0-9]\+/-/g; s/-$//'
 }
 
@@ -167,7 +167,7 @@ lane() {
       [ "$status" != 255 ] || vm_failed "$id" "validation part $part lost its connection"
       why=$(part_incomplete "$id" "$part" "$status") || why="its completeness check failed"
       state=$(bo info "$id" | jq -r .sandbox.state) || state=unknown
-      cpu=$(sed -n 's/^model name[[:space:]]*: //p' "$out/part-$part.log" | head -1)
+      cpu=$(sed -n 's/^cpu: //p' "$out/part-$part.log" | head -1)
       echo "$part on $id ($cpu, $vtype): $(elapsed $t), exit $status, VM $state${why:+, incomplete: $why}" >> "$out/timing.txt"
       echo "$part $cpu, $vtype" >> "$out/cpus.txt"
       if [ -n "$oom" ] && oom_after=$(vm_ssh "$id" "awk '\$1 == \"oom_kill\" {print \$2}' /proc/vmstat"); then
@@ -317,7 +317,7 @@ run_part() {
     targets=$(awk -v p="${part#perf-}" '$1 == p {print $2}' "$repo/bench/file-build/guards.txt" | paste -sd ' ' -)
   fi
   [ "$part" != selfhost ] || targets=$("$repo/bench/lean-tests/sample.sh" | paste -sd ' ' -)
-  vm_ssh "$id" "rm -f $f.*; setsid nohup bash -c 'echo \$\$ > $f.pgid; . /home/agent/.remote-env; grep -m1 \"model name\" /proc/cpuinfo; /usr/bin/time -f \"peak %M KB, %e s\" env LEAP_BUILD_LANES=$lanes $stock $partsh $checkout $out $part $targets; echo \$? > $f.status.tmp; mv $f.status.tmp $f.status' > $f.log 2>&1 < /dev/null &" || { echo 255; return; }
+  vm_ssh "$id" "rm -f $f.*; setsid nohup bash -c 'echo \$\$ > $f.pgid; . /home/agent/.remote-env; /home/agent/validate/cpu-id.sh | sed \"s/^/cpu: /\"; /usr/bin/time -f \"peak %M KB, %e s\" env LEAP_BUILD_LANES=$lanes $stock $partsh $checkout $out $part $targets; echo \$? > $f.status.tmp; mv $f.status.tmp $f.status' > $f.log 2>&1 < /dev/null &" || { echo 255; return; }
   t=$(date +%s)
   while :; do
     sleep 15

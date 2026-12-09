@@ -154,9 +154,134 @@ impl Meta {
         {
             return Expr(v);
         }
+        if self.imv_memo.len() < 262_144 {
+            return self.imv_direct_uncached(e);
+        }
         let mut cache = self.st.pool.take();
         let r = self.imv_uncached(e, &mut cache);
         self.st.pool.give(cache);
+        r
+    }
+    #[inline]
+    fn imv_direct(&mut self, e: Expr) -> Expr {
+        if !self.st.ex.has_any_mvar(e) {
+            return e;
+        }
+        if let Some((v, epoch, undo)) = self.imv_memo.get(e.0)
+            && ((epoch == self.assign_epoch && undo == self.undo_epoch)
+                || (epoch >= self.last_lassign_change && !self.st.ex.has_mvar(e)))
+        {
+            return Expr(v);
+        }
+        if self.imv_memo.len() >= 500_000 {
+            let mut cache = self.st.pool.take();
+            let r = self.imv_uncached(e, &mut cache);
+            self.st.pool.give(cache);
+            return r;
+        }
+        self.imv_direct_uncached(e)
+    }
+    fn instantiate_assignment_direct(&mut self, m: u32, v: Expr) -> Expr {
+        let value = self.imv_direct(v);
+        if value == v { return v; }
+        let value = self.fvars_in_context(self.mdecl(m).lctx, value);
+        self.reassign_pub(m, value);
+        value
+    }
+    fn imv_direct_uncached(&mut self, e: Expr) -> Expr {
+        let r = match self.st.get(e) {
+            E::Sort(l) => {
+                let l2 = self.instantiate_level(l);
+                if l2 == l { e } else { self.st.sort(l2) }
+            }
+            E::Const(c, us) => {
+                let us2 = self.instantiate_levels(us);
+                if us2 == us { e } else { self.st.cnst_l(c, us2) }
+            }
+            E::MVar(m) => match self.assignment(m) {
+                Some(v) => self.instantiate_assignment_direct(m, v),
+                None => e,
+            },
+            E::App(f, a) if !self.st.ex.has_mvar(f) || !matches!(self.st.get(self.st.app_fn(e)), E::MVar(_)) => {
+                let f2 = self.imv_direct(f);
+                let a2 = self.imv_direct(a);
+                if f2 == f && a2 == a { e } else { self.st.app(f2, a2) }
+            }
+            E::App(..) => {
+                let (f, mut args) = self.st.app_args(e);
+                match self.st.get(f) {
+                    E::MVar(m) => {
+                        let mut changed = false;
+                        for arg in &mut args {
+                            let value = self.imv_direct(*arg);
+                            changed |= *arg != value;
+                            *arg = value;
+                        }
+                        let rebuild = |st: &mut crate::env::Store| if changed { st.apps(f, &args) } else { e };
+                        if let Some(v) = self.assignment(m) {
+                            let v2 = self.instantiate_assignment_direct(m, v);
+                            let r = self.st.beta_zeta(v2, &args);
+                            if self.st.ex.has_any_mvar(r) { self.imv_direct(r) } else { r }
+                        } else if let Some(d) = self.dassign.get(&m).cloned() {
+                            if d.fvars.len() > args.len() {
+                                rebuild(&mut self.st)
+                            } else {
+                                let pm = self.st.mvar(d.pending);
+                                let pv = self.imv_direct(pm);
+                                if self.st.has_mvar(pv) {
+                                    rebuild(&mut self.st)
+                                } else {
+                                    let ab = self.abstract_fvars_newer(pv, &d.fvars);
+                                    let n = d.fvars.len();
+                                    let body = self.st.instantiate_rev(ab, &args[..n]);
+                                    self.st.beta_zeta(body, &args[n..])
+                                }
+                            }
+                        } else {
+                            rebuild(&mut self.st)
+                        }
+                    }
+                    _ => {
+                        let f2 = self.imv_direct(f);
+                        let args2: crate::term::Args = args.iter().map(|&a| self.imv_direct(a)).collect();
+                        if f2 == f && args2 == args {
+                            e
+                        } else {
+                            self.st.apps(f2, &args2)
+                        }
+                    }
+                }
+            }
+            E::Lam(x, bi, t, b) => {
+                let t2 = self.imv_direct(t);
+                let b2 = self.imv_direct(b);
+                if t2 == t && b2 == b { e } else { self.st.lam(x, bi, t2, b2) }
+            }
+            E::Pi(x, bi, t, b) => {
+                let t2 = self.imv_direct(t);
+                let b2 = self.imv_direct(b);
+                if t2 == t && b2 == b { e } else { self.st.pi(x, bi, t2, b2) }
+            }
+            E::Let(x, t, v, b, nd) => {
+                let t2 = self.imv_direct(t);
+                let v2 = self.imv_direct(v);
+                let b2 = self.imv_direct(b);
+                if t2 == t && v2 == v && b2 == b { e } else { self.st.mk(E::Let(x, t2, v2, b2, nd)) }
+            }
+            E::Proj(s, i, x) => {
+                let x2 = self.imv_direct(x);
+                if x2 == x { e } else { self.st.mk(E::Proj(s, i, x2)) }
+            }
+            E::MData(kv, x) => {
+                let x2 = self.imv_direct(x);
+                if x2 == x { e } else { self.st.mk(E::MData(kv, x2)) }
+            }
+            _ => e,
+        };
+        self.imv_memo.put(e.0, r.0, self.assign_epoch, self.undo_epoch);
+        if r != e && self.st.ex.has_any_mvar(r) {
+            self.imv_memo.put(r.0, r.0, self.assign_epoch, self.undo_epoch);
+        }
         r
     }
     /// Expand an assignment in its declaration's local context. A nested goal may have
@@ -389,7 +514,7 @@ impl Meta {
                     }
                     out.push(m);
                 }
-                let t = self.mvars[m as usize].ty;
+                let t = self.mvar_ty(m);
                 let t = self.instantiate_mvars(t);
                 self.collect_mvars_go(t, out, seen);
             }

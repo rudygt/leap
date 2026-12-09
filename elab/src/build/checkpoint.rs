@@ -1008,14 +1008,6 @@ impl<'a> Zygote<'a> {
             self.lane.claimed[k] = true;
             if self.stripe.claim_for(k, lane) {
                 self.lane_module[lane] = Some(k);
-                let m = &self.layout.names[k];
-                if let Some(layer) = self.cx.e.lean_meta_claim_warm_build_layer(m) {
-                    super::driver::enter_module_restore(self.cx, m);
-                    super::driver::enter_module_lean_meta(self.cx);
-                    self.cx.e.lean_meta_warm_build_scoped_layer(layer);
-                    self.cx.e.m.root_kernels.close();
-                    crate::elab::lean_meta::on_zygote_restore(&self.cx.e, "", true);
-                }
                 return true;
             }
         }

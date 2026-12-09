@@ -983,6 +983,8 @@ sync_shared() {
   [ -z "$absent" ] || vm_ssh "$id" "cd /home/agent/code/leap-scratch && chmod -R u+w $(tr '\n' ' ' <<< "$absent") 2> /dev/null; rm -rf $(tr '\n' ' ' <<< "$absent")" || return 1
   [ -z "$present" ] || (cd "$src" && xargs -P 6 -I{} rsync -e "ssh -F $R/ssh/$id -o ControlPath=none" -aHR --chmod=u+w --delete --no-owner \
       --no-group --filter="merge $REMOTE_DIR/shared.filter" "./{}" "$id:/home/agent/code/leap-scratch/" <<< "$present") || return 1
+  # Refresh Mathlib's cached builds and project symlinks after syncing shared data (e.g. across Lean version series).
+  vm_setup "$id" || return 1
   echo "$synced" > "$R/shared/$id"
 }
 

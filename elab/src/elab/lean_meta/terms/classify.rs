@@ -589,6 +589,12 @@ fn is_prop<C: Core>(rt: &mut Rt<H<C>>, e: Obj<lean::Expr>, ctx: MetaArgs<'_>) ->
         LBoolView::True => return Ok(io_ok(Obj::bool_of(true).erase())),
         LBoolView::Undef => {}
     }
+    let mrefs = super::super::boundary::MetaRefs {
+        ctx: ctx.ctx, sref: ctx.state, cctx: ctx.core_ctx, csref: ctx.core_state,
+    };
+    if let Some(res) = super::super::boundary::is_prop_slow_native(rt, e.borrow(), mrefs)? {
+        return Ok(res);
+    }
     let ty = meta_call!(owned rt, calls::infer_type, ctx, e)?;
     let Some(value) = ty.borrow().ok() else { return Ok(ty.rethrow()); };
     let normalized = meta_call!(rt, calls::whnf_d, ctx, value.to_owned())?;
@@ -606,6 +612,12 @@ fn is_proof<C: Core>(rt: &mut Rt<H<C>>, e: Obj<lean::Expr>, ctx: MetaArgs<'_>) -
         LBoolView::False => return Ok(io_ok(Obj::bool_of(false).erase())),
         LBoolView::True => return Ok(io_ok(Obj::bool_of(true).erase())),
         LBoolView::Undef => {}
+    }
+    let mrefs = super::super::boundary::MetaRefs {
+        ctx: ctx.ctx, sref: ctx.state, cctx: ctx.core_ctx, csref: ctx.core_state,
+    };
+    if let Some(res) = super::super::boundary::is_proof_slow_native(rt, e.borrow(), mrefs)? {
+        return Ok(res);
     }
     let ty = meta_call!(owned rt, calls::infer_type, ctx, e)?;
     let Some(value) = ty.borrow().ok() else { return Ok(ty.rethrow()); };
@@ -771,16 +783,30 @@ pub(super) fn grind_proof_in<C: Core>(rt: &mut Rt<H<C>>, e: E, ctx: MetaArgs<'_>
     let mrefs = super::super::boundary::MetaRefs {
         ctx: ctx.ctx, sref: ctx.state, cctx: ctx.core_ctx, csref: ctx.core_state,
     };
+    let er = e.erase();
+    let tag = if !er.is_external() {
+        er.obj_tag()
+    } else if let Some((k, _)) = er.external_word() && k & 0xff == super::super::handles::K_EXPR {
+        super::super::handles::handle_tag(k)
+    } else {
+        usize::MAX
+    };
+    // Compound expressions (App, Proj, Lam, Let, MData) do not have a hash-consed declared type in lctx/mctx,
+    // so infer + isProp + isDecidable can run in one native Meta entry without Lean IR round-trips.
+    if matches!(tag, APP | LAM | FORALL | LET | MDATA | PROJ) {
+        if let Some(res) = super::super::boundary::grind_proof_native(rt, e, matches!(kind, QuickResultView::Proof), mrefs)? {
+            return Ok(res);
+        }
+    }
     let typed = super::super::boundary::infer_type_of(rt, e, mrefs)?;
     let Some(ty) = typed.borrow().ok() else { return Ok(typed.rethrow()); };
     if matches!(kind, QuickResultView::Proof) { return Ok(io_ok(Obj::<Result>::proof(ty.to_owned()))); }
-    let prop = is_prop(rt, ty.to_owned(), ctx)?;
-    let Some(value) = prop.borrow().ok() else { return Ok(prop.rethrow()); };
-    if value.obj_tag() != 0 { return Ok(io_ok(Obj::<Result>::proof(ty.to_owned()))); }
-    // Fast-path `isDecidable (ty)` (`match_expr (← whnfCore ty) with | Decidable p => some p | _ => none`).
+    // Fast syntactic checks on `ty` before entering Meta.
     match ty.view(rt)? {
         ExprView::Sort(_) | ExprView::ForallE(_) | ExprView::Lam(_) | ExprView::Lit(_) => {
-            return Ok(io_ok(Obj::<Result>::no()));
+            let prop = is_prop(rt, ty.to_owned(), ctx)?;
+            let Some(value) = prop.borrow().ok() else { return Ok(prop.rethrow()); };
+            return Ok(io_ok(if value.obj_tag() != 0 { Obj::<Result>::proof(ty.to_owned()) } else { Obj::<Result>::no() }));
         }
         ExprView::App(a) => {
             let f = a.fn_(rt)?;
@@ -791,6 +817,12 @@ pub(super) fn grind_proof_in<C: Core>(rt: &mut Rt<H<C>>, e: E, ctx: MetaArgs<'_>
         }
         _ => {}
     }
+    if let Some(res) = super::super::boundary::grind_classify_type_native(rt, ty, mrefs)? {
+        return Ok(res);
+    }
+    let prop = is_prop(rt, ty.to_owned(), ctx)?;
+    let Some(value) = prop.borrow().ok() else { return Ok(prop.rethrow()); };
+    if value.obj_tag() != 0 { return Ok(io_ok(Obj::<Result>::proof(ty.to_owned()))); }
     let decidable = meta_call!(rt, calls::grind_is_decidable, ctx, ty.to_owned())?;
     let Some(value) = decidable.borrow().ok() else { return Ok(decidable.rethrow()); };
     Ok(io_ok(value.get().map_or_else(Obj::<Result>::no, |p| Obj::<Result>::decidable(p.to_owned()))))

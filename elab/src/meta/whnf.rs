@@ -24,7 +24,7 @@ enum DirectVal {
 }
 
 impl Meta {
-    fn whnf_cache_bits(&self) -> u32 {
+    pub(super) fn whnf_cache_bits(&self) -> u32 {
         self.cfg.whnf_bits() | ((!self.opts.reducible_class_field as u32) << 31) | ((self.at_matcher as u32) << 30)
     }
 
@@ -177,7 +177,7 @@ impl Meta {
     /// Whether the let variable `x` unfolds (`zetaDelta`, or `x` in `zetaDeltaSet`), noted when tracked
     /// (`trackZetaDelta`). A declaration of the same Lean free variable as a member is that member: a context that
     /// retyped or re-created a local (an alias) still names the let variable a `simp` argument put in the set.
-    fn unfolds_let(&mut self, x: u32) -> bool {
+    pub(super) fn unfolds_let(&mut self, x: u32) -> bool {
         let member = if self.zeta_delta_set.contains(&x) {
             Some(x)
         } else if self.st.fvar_alias.is_empty() {
@@ -348,7 +348,7 @@ impl Meta {
         }
     }
 
-    fn whnf_delayed(&mut self, f: Expr, args: &[Expr]) -> Option<Expr> {
+    pub(super) fn whnf_delayed(&mut self, f: Expr, args: &[Expr]) -> Option<Expr> {
         let E::MVar(m) = self.st.get(f) else { return None };
         let d = self.dassign.get(&m)?.clone();
         if d.fvars.len() > args.len() {
@@ -439,7 +439,7 @@ impl Meta {
         }
     }
 
-    fn reduce_rec<const BETA: bool>(&mut self, rec: Name, us: crate::level::Levels, args: &[Expr]) -> R<Option<Expr>> {
+    pub(super) fn reduce_rec<const BETA: bool>(&mut self, rec: Name, us: crate::level::Levels, args: &[Expr]) -> R<Option<Expr>> {
         let ci = crate::or_none!(self.find(rec));
         let Kind::Rec { nparams, nindices, nmotives, nminors, k, .. } = ci.kind else { return Ok(None) };
         let nlp = ci.lparams.len();
@@ -700,7 +700,7 @@ impl Meta {
         }
     }
 
-    fn reduce_quot(&mut self, kind: u8, args: &[Expr]) -> R<Option<Expr>> {
+    pub(super) fn reduce_quot(&mut self, kind: u8, args: &[Expr]) -> R<Option<Expr>> {
         let (major_pos, arg_pos) = match kind {
             2 => (5, 3),
             3 => (4, 3),
@@ -1723,7 +1723,7 @@ impl Meta {
         r
     }
     /// Check the heartbeat budget and stack at `whnf` entry: throws a spent budget, returns `Ok(false)` at stack/cancel.
-    fn check_whnf_budget(&mut self) -> R<bool> {
+    pub(super) fn check_whnf_budget(&mut self) -> R<bool> {
         if !self.tick() {
             // `whnfImp`'s `checkSystem "whnf"` throws a spent budget; at the recursion limit the term stays unreduced
             // for the caller's next step to raise it.
@@ -1815,21 +1815,26 @@ impl Meta {
         }
         Ok(r)
     }
-    /// `whnfImp`'s step: `whnfCore`, then `Nat` reduction or an unfolding and `whnf` again.
+    /// `whnfImp`'s step: explicit-substitution WHNF closure evaluation.
     fn whnf_steps(&mut self, e: Expr) -> R<Expr> {
-        let e1 = self.whnf_core(e)?;
-        let reduced = e1 != e;
-        if let Some(v) = self.reduce_nat(e1)? {
-            crate::units::unit(crate::units::Path::Whnf);
-            Ok(v)
-        } else if let Some(e2) = self.unfold_definition(e1)? {
-            crate::units::unit(crate::units::Path::Whnf);
-            self.whnf(e2)
-        } else {
-            if reduced {
+        let (e1, kind) = self.eval_whnf_to_expr(e)?;
+        match kind {
+            super::eval::WhnfKind::Nat => {
                 crate::units::unit(crate::units::Path::Whnf);
+                Ok(e1)
             }
-            Ok(e1)
+            super::eval::WhnfKind::Unfolded(n) => {
+                for _ in 0..n {
+                    crate::units::unit(crate::units::Path::Whnf);
+                }
+                Ok(e1)
+            }
+            super::eval::WhnfKind::Core => {
+                if e1 != e {
+                    crate::units::unit(crate::units::Path::Whnf);
+                }
+                Ok(e1)
+            }
         }
     }
     /// `whnfForall`: `e` in weak head normal form if that is a binder, `e` otherwise.
