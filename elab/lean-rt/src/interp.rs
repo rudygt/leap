@@ -936,6 +936,8 @@ pub struct Rt<H: Host> {
     pub(crate) taken: rustc_hash::FxHashMap<usize, usize>,
     /// What this forked process learns for its parent ([`crate::learned`]).
     pub(crate) learning: Option<Box<crate::learned::Learning>>,
+    /// Accumulated interpreted call counts per function ID, for demand-driven native compilation.
+    pub(crate) ir_calls: FxHashMap<u32, u32>,
     /// The key of the function directory the imports were numbered by, when they come from or go to the directory
     /// cache: runs under the same key number every imported function alike.
     pub(crate) directory_key: Option<blake3::Hash>,
@@ -943,7 +945,7 @@ pub struct Rt<H: Host> {
 
 impl<H: Host> Rt<H> {
     pub fn new(host: H) -> Self {
-        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Vec::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None }
+        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Vec::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, ir_calls: FxHashMap::default(), directory_key: None }
     }
 
     /// Replace the temporary cold-load name hash map with a compact imported `FunctionIndex` and trim slack.
@@ -1562,11 +1564,17 @@ impl<H: Host> Rt<H> {
         set
     }
 
-    /// Newly-prepared interpreted IR function IDs eligible for demand-driven native compilation.
-    pub fn auto_native_candidates(&self, seen: &mut rustc_hash::FxHashSet<u32>) -> Vec<u32> {
-        let mut out = Vec::new();
-        for (i, fun) in self.fns.iter().enumerate() {
-            let f = i as u32;
+    /// Hot interpreted IR function IDs (with `>= min_calls` executions and at least one parameter)
+    /// eligible for demand-driven native compilation, ordered hottest first.
+    pub fn auto_native_candidates(&self, seen: &mut rustc_hash::FxHashSet<u32>, min_calls: u32) -> Vec<u32> {
+        let mut ranked: Vec<(u32, u32)> = Vec::new();
+        for (&f, &calls) in &self.ir_calls {
+            if calls < min_calls || seen.contains(&f) {
+                continue;
+            }
+            let i = f as usize;
+            if i >= self.fns.len() { continue; }
+            let fun = &self.fns[i];
             if fun.native.is_some() || fun.host || !matches!(fun.kind, Kind::Ir) {
                 continue;
             }
@@ -1574,14 +1582,15 @@ impl<H: Host> Rt<H> {
                 continue;
             }
             let Some(head) = fun.head.as_ref() else { continue };
-            if head.is_extern() || !head.source().is_some_and(|d| d.erase().is_persistent()) {
+            if head.is_extern() || head.params.is_empty() || !head.source().is_some_and(|d| d.erase().is_persistent()) {
                 continue;
             }
             if seen.insert(f) {
-                out.push(f);
+                ranked.push((calls, f));
             }
         }
-        out
+        ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        ranked.into_iter().map(|(_, f)| f).collect()
     }
 
     /// The persistent `IrDecl` of function `f`, if any.
@@ -2058,6 +2067,13 @@ impl<H: Host> Rt<H> {
 
     /// Run `f`'s flattened body on arguments `args`, in a new frame.
     fn enter(&mut self, f: u32, code: &'static Prog, args: &[u64]) -> R<u64> {
+        if let Some(l) = &mut self.learning {
+            let c = l.called.entry(f).or_insert(0);
+            *c = c.saturating_add(1);
+        } else {
+            let c = self.ir_calls.entry(f).or_insert(0);
+            *c = c.saturating_add(1);
+        }
         let base = self.frames.len();
         let fp = self.stack.frame(code, 0)?;
         for (i, &a) in args.iter().enumerate() {

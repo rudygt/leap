@@ -3035,7 +3035,7 @@ pub fn save_learned(dir: &std::path::Path, module: &str) {
     let (images, regions) = INHERITED.get();
     let region_bounds: Vec<(usize, usize)> = meta.rt.host.exts.mapped_build_regions()[..regions].iter().map(|r| (r.begin, r.size)).collect();
     let ranges = inherited_ranges(&meta.rt.host.im.modules()[..images], &region_bounds);
-    let learned: Vec<_> = raw_learned.into_iter().map(|(n, a, c)| (n, inherited_address(&ranges, a), c)).collect();
+    let learned: Vec<_> = raw_learned.into_iter().map(|(n, a, c, calls)| (n, inherited_address(&ranges, a), c, calls)).collect();
     let bytes = bincode::serialize(&(learned, slots)).expect("encode what a process learned");
     std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
     let path = dir.join(format!("{module}.bin"));
@@ -3054,7 +3054,7 @@ pub type Learned = (Vec<lean_rt::learned::Learned>, Vec<(usize, u32)>);
 pub fn absorb_learned<C: Core>(e: &mut Elab<C>, learned: &[lean_rt::learned::Learned], slots: &[(usize, u32)]) -> (usize, usize, usize) {
     let Some(mut meta) = Meta::enter(e) else { return (0, 0, 0) };
     let mut build_added = 0usize;
-    for (name, addr, _) in learned {
+    for (name, addr, _, _) in learned {
         if *addr != 0 { continue; }
         if meta.rt.find_encoded(name).is_some_and(|f| meta.rt.fns[f as usize].head.is_some()) {
             continue;
@@ -3115,7 +3115,7 @@ pub fn load_persisted_learned(key: &str) -> Vec<lean_rt::learned::Learned> {
     let path = cache_dir().join("learned").join(format!("{key}.bin"));
     let Ok(bytes) = std::fs::read(&path) else { return Vec::new() };
     let Ok(rows) = bincode::deserialize::<Vec<(Vec<u8>, bool)>>(&bytes) else { return Vec::new() };
-    rows.into_iter().map(|(n, c)| (n, 0, c)).collect()
+    rows.into_iter().map(|(n, c)| (n, 0, c, 0)).collect()
 }
 
 /// Merge process-independent `(encoded_name, computed)` entries into `cache_dir()/learned/{key}.bin`

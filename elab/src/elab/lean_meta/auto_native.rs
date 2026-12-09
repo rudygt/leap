@@ -18,17 +18,19 @@ use std::time::Instant;
 
 /// Minimum remaining unpublished modules to justify starting a new native batch.
 const MIN_REMAINING: usize = 64;
+/// Minimum interpreted executions before a function is compiled natively.
+const HOT_CALLS: u32 = 8;
 /// Queue size that triggers an immediate batch compile.
-const BATCH_IMMEDIATE: usize = 128;
+const BATCH_IMMEDIATE: usize = 64;
 /// Smaller queue size that triggers a batch compile once several steps have passed without one.
 const BATCH_DELAYED: usize = 16;
 /// Steps since last batch before `BATCH_DELAYED` fires.
-const DELAYED_STEPS: usize = 12;
+const DELAYED_STEPS: usize = 8;
 /// Maximum functions per batch, keeping each LLVM compilation unit small so `opt`/`llc` stays fast
 /// and bounded in memory.
-const MAX_BATCH_FUNS: usize = 384;
+const MAX_BATCH_FUNS: usize = 256;
 /// Target functions per LLVM IR chunk inside a batch.
-const CHUNK_FUNS: usize = 96;
+const CHUNK_FUNS: usize = 128;
 
 struct InFlight {
     child: Child,
@@ -54,7 +56,7 @@ impl AutoNative {
     pub fn new(work_root: PathBuf, workers: usize) -> Self {
         Self {
             work_root,
-            workers: workers.clamp(1, 4),
+            workers: workers.clamp(1, 2),
             seen: FxHashSet::default(),
             pending: Vec::new(),
             in_flight: None,
@@ -120,7 +122,7 @@ impl AutoNative {
         self.steps_since_spawn += 1;
         {
             let Some(meta) = Meta::enter(e) else { return };
-            let newly = meta.rt.auto_native_candidates(&mut self.seen);
+            let newly = meta.rt.auto_native_candidates(&mut self.seen, HOT_CALLS);
             self.pending.extend(newly);
         }
         if self.in_flight.is_some() {

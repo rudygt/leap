@@ -25,6 +25,8 @@ pub(crate) struct Learning {
     computed: Vec<u32>,
     /// The declarations it added, with their functions and object addresses.
     decls: Vec<(u32, usize)>,
+    /// Interpreted call counts since fork, for demand-driven native compilation of hot functions.
+    pub(crate) called: rustc_hash::FxHashMap<u32, u32>,
     /// The slots resolved before the fork: those after are its own ([`Rt::learned_slots`]).
     pub(crate) slots_at_fork: usize,
 }
@@ -45,9 +47,9 @@ pub(crate) fn note_decoded(decl: Ref<'_, IrDecl>) {
     }
 }
 
-/// A function a process learned: its encoded name, the address of the declaration it added (0 for none), and whether
-/// it computed the function's value (a constant).
-pub type Learned = (Vec<u8>, usize, bool);
+/// A function a process learned: its encoded name, the address of the declaration it added (0 for none), whether
+/// it computed the function's value (a constant), and how many times the interpreter executed it.
+pub type Learned = (Vec<u8>, usize, bool, u32);
 
 impl<H: Host> Rt<H> {
     /// Start recording what this process learns: call right after the fork.
@@ -87,17 +89,23 @@ impl<H: Host> Rt<H> {
         let computed: rustc_hash::FxHashSet<u32> = l.computed.iter().copied().collect();
         let mut seen = rustc_hash::FxHashSet::default();
         let mut out = Vec::new();
+        let calls = |f: u32| l.called.get(&f).copied().unwrap_or(0);
         for &(f, d) in &l.decls {
             let name = encode_name(self.fns[f as usize].name);
-            if seen.insert(name.clone()) { out.push((name, d, computed.contains(&f))); }
+            if seen.insert(name.clone()) { out.push((name, d, computed.contains(&f), calls(f))); }
         }
         for &f in l.coded.iter().filter(|&&f| self.preparable(f)).chain(&l.computed) {
             let name = encode_name(self.fns[f as usize].name);
-            if seen.insert(name.clone()) { out.push((name, 0, computed.contains(&f))); }
+            if seen.insert(name.clone()) { out.push((name, 0, computed.contains(&f), calls(f))); }
+        }
+        for (&f, &count) in &l.called {
+            if count == 0 || !self.preparable(f) { continue; }
+            let name = encode_name(self.fns[f as usize].name);
+            if seen.insert(name.clone()) { out.push((name, 0, computed.contains(&f), count)); }
         }
         let decoded = std::mem::take(&mut *DECODED.lock().unwrap());
         for name in decoded {
-            if seen.insert(name.clone()) { out.push((name, 0, false)); }
+            if seen.insert(name.clone()) { out.push((name, 0, false, 0)); }
         }
         out
     }
@@ -117,7 +125,7 @@ impl<H: Host> Rt<H> {
     /// of a function never called may not terminate. Returns the declarations added and the functions prepared.
     pub fn absorb(&mut self, learned: &[Learned]) -> (usize, usize) {
         let (mut added, mut prepared) = (0, 0);
-        for (name, addr, computed) in learned {
+        for (name, addr, computed, calls) in learned {
             let f = if *addr != 0
                 // SAFETY: `save_learned` keeps only addresses in images or build regions inherited from this process at fork.
                 && let Ok(decl) = unsafe { Ref::from_word(*addr as u64) }.downcast::<IrDecl>()
@@ -136,6 +144,10 @@ impl<H: Host> Rt<H> {
             };
             // Decode the signature (`Head`'s `Deref`) here, before the fork, rather than in each process.
             if let Some(h) = &self.fns[f as usize].head { let _: &crate::ir::DeclHead = h; }
+            if *calls > 0 {
+                let c = self.ir_calls.entry(f).or_insert(0);
+                *c = c.saturating_add(*calls);
+            }
             if self.fns[f as usize].code.is_none() && self.preparable(f) {
                 self.code_of(f);
                 prepared += 1;

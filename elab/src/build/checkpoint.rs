@@ -444,7 +444,7 @@ impl<'a> Zygote<'a> {
             ended: Vec::new(), absorbed_directory: false, uncached_count: 0, install_stamp: (u64::MAX, 0), progress, reported: vec![false; n], needs_verify, info_dirty: true,
             auto_native: crate::elab::lean_meta::auto_native::AutoNative::new(
                 lanes.checkpoints.clone(),
-                std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 4)),
+                std::thread::available_parallelism().map_or(1, |n| (n.get() / 4).clamp(1, 2)),
             ) };
         zygote.restage_inst();
         zygote
@@ -793,10 +793,13 @@ impl<'a> Zygote<'a> {
         let start = (crate::instr::count_with_workers(), crate::instr::cycles_with_workers());
         let mut fresh_learned = Vec::new();
         let mut pending_flags: Vec<(Vec<u8>, u8)> = Vec::new();
-        for (name, addr, computed) in learned {
+        for (name, addr, computed, calls) in learned {
             let need = 1u8 | if computed { 2 } else { 0 } | if addr != 0 { 4 } else { 0 };
             let eff_computed = if let Some(&flags) = self.persisted_learned.get(name.as_slice()) {
                 if (flags & need) == need {
+                    if calls > 0 {
+                        fresh_learned.push((name, 0, false, calls));
+                    }
                     continue;
                 }
                 ((flags | need) & 2) != 0
@@ -804,7 +807,7 @@ impl<'a> Zygote<'a> {
                 computed
             };
             pending_flags.push((name.clone(), need));
-            fresh_learned.push((name, addr, eff_computed));
+            fresh_learned.push((name, addr, eff_computed, calls));
         }
         let (added, prepared, resolved) = crate::elab::lean_meta::absorb_learned(&mut self.cx.e, &fresh_learned, &slots);
         // Only record a learned entry as persisted once its IR declaration is present in the zygote:
