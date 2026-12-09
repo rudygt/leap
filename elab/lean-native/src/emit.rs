@@ -2406,7 +2406,7 @@ fn scalar_ty(t: &Ty) -> &'static str {
 
 /// The runtime's functions called through thunks ([`Fun::cold`]): name, offset in the context, result and parameters
 /// after the context (`alloc_ctor` takes none).
-const COLD: [(&str, u32, &str, &[&str]); 7] = [
+const COLD: [(&str, u32, &str, &[&str]); 8] = [
     ("ext_tag", EXT_TAG, "i64", &["i64"]),
     ("ext_proj", EXT_PROJ, "i64", &["i64", "i64"]),
     ("ext_sproj", EXT_SPROJ, "i64", &["i64", "i64", "i64"]),
@@ -2414,6 +2414,7 @@ const COLD: [(&str, u32, &str, &[&str]); 7] = [
     ("constant", CONSTANT, "i64", &["ptr", "ptr"]),
     ("alloc_ctor", ALLOC_CTOR, "i64", &["i64", "i64", "i64"]),
     ("free_cell", FREE_CELL, "void", &["i64"]),
+    ("free", FREE, "void", &["i64"]),
 ];
 
 /// Native code never unwinds: the runtime's functions it calls are `extern "C"`, which abort on a panic, so every
@@ -2625,9 +2626,7 @@ pub fn emit_module(name: Ref<'_, lean_rt::views::Name>, image_hash: &[u8; 32], s
 define internal i1 @lean_dec_child(i64 %c) alwaysinline nounwind {{
   %s = and i64 %c, 1
   %is_sc = icmp ne i64 %s, 0
-  %is_null = icmp eq i64 %c, 0
-  %skip = or i1 %is_sc, %is_null
-  br i1 %skip, label %keep, label %obj
+  br i1 %is_sc, label %keep, label %obj
 obj:
   %p = inttoptr i64 %c to ptr
   %rc = load atomic i32, ptr %p monotonic, align 4
@@ -2807,9 +2806,7 @@ both_push:
   %slen_b = add nuw nsw i32 %slen, 1
   br label %go2
 both_slow:
-  %fp_b = getelementptr i8, ptr %ctx, i64 {FREE}
-  %f_b = load ptr, ptr %fp_b
-  call void %f_b(i64 %f20)
+  call preserve_mostcc void @cold.free(ptr %ctx, i64 %f20)
   br label %go2
 many:
   %n_ext = zext i8 %n8 to i64
@@ -2839,9 +2836,7 @@ many_push:
   %m_slen_p = add nuw nsw i32 %m_slen, 1
   br label %many_step
 many_slow:
-  %fp_m = getelementptr i8, ptr %ctx, i64 {FREE}
-  %f_m = load ptr, ptr %fp_m
-  call void %f_m(i64 %fi)
+  call preserve_mostcc void @cold.free(ptr %ctx, i64 %fi)
   br label %many_step
 many_step:
   %first_dead_next = phi i64 [ %first_dead, %many_loop ], [ %fi, %many_dead ], [ %first_dead, %many_push ], [ %first_dead, %many_slow ]
@@ -2860,9 +2855,7 @@ many_done:
 go_many:
   br label %loop
 slow:
-  %fp = getelementptr i8, ptr %ctx, i64 {FREE}
-  %f = load ptr, ptr %fp
-  call void %f(i64 %cur)
+  call preserve_mostcc void @cold.free(ptr %ctx, i64 %cur)
   br label %pop
 pop:
   %slen_cur = phi i32 [ %slen, %ext_push ], [ %slen, %str_push ], [ %slen, %clos_zero ], [ %slen, %arr_zero ], [ %slen, %n0 ], [ %slen, %n1 ], [ %slen, %d20_no ], [ %slen_many_end, %many_done ], [ %slen, %slow ]
@@ -2946,9 +2939,9 @@ ask:
             continue;
         }
         let ps: Vec<String> = params.iter().enumerate().map(|(i, t)| format!("{t} %p{i}")).collect();
-        // `alloc_ctor` and `free_cell` take no context.
+        // `alloc_ctor`, `free_cell`, and `free` take no context.
         let mut args = ps.clone();
-        if name != "alloc_ctor" && name != "free_cell" { args.insert(0, "ptr %ctx".into()); }
+        if name != "alloc_ctor" && name != "free_cell" && name != "free" { args.insert(0, "ptr %ctx".into()); }
         let (bind, value) = if ret == "void" { ("", String::new()) } else { ("%r = ", " %r".to_string()) };
         let _ = writeln!(out, "define linkonce_odr hidden preserve_mostcc {ret} @cold.{name}(ptr %ctx{}{}) cold noinline nounwind {{\n  %fp = getelementptr i8, ptr %ctx, i64 {off}\n  %f = load ptr, ptr %fp\n  {bind}call {ret} %f({})\n  ret {ret}{value}\n}}\n",
             if ps.is_empty() { "" } else { ", " }, ps.join(", "), args.join(", "));
@@ -3051,7 +3044,7 @@ ask:
         for i in 0..n {
             let _ = writeln!(out, "  %p{i} = getelementptr i64, ptr %buf, i64 {i}\n  store i64 %a{i}, ptr %p{i}");
         }
-        let _ = writeln!(out, "  %tab = call ptr @lean_table(ptr %ctx)\n  %slot = getelementptr i64, ptr %tab, i64 %k\n  %ran.p = getelementptr i64, ptr %slot, i64 3\n  %ran = load i64, ptr %ran.p\n  %first = icmp eq i64 %ran, 0\n  br i1 %first, label %mark, label %known\nmark:\n  store i64 1, ptr %ran.p\n  %rp = getelementptr i8, ptr %ctx, i64 {FIRST}\n  %rf = load ptr, ptr %rp\n  %fid0 = call i64 %rf(ptr %ctx, ptr %slot, ptr %name)\n  br label %call\nknown:\n  %fid.p = getelementptr i64, ptr %slot, i64 1\n  %fid.w = load i64, ptr %fid.p\n  %fid.m = and i64 %fid.w, {}\n  %fid1 = sub i64 %fid.m, 1\n  br label %call\ncall:\n  %fid = phi i64 [ %fid0, %mark ], [ %fid1, %known ]\n  %fp = getelementptr i8, ptr %ctx, i64 {CALL}\n  %f = load ptr, ptr %fp\n  %r = call i64 %f(ptr %ctx, i64 %fid, ptr %buf, i64 {n})\n  ret i64 %r\n}}\n", !lean_rt::native::PRIM_BIT as i64);
+        let _ = writeln!(out, "  %tab = call ptr @lean_table(ptr %ctx)\n  %slot = getelementptr i64, ptr %tab, i64 %k\n  %ran.p = getelementptr i64, ptr %slot, i64 3\n  %ran = load i64, ptr %ran.p\n  %first = icmp eq i64 %ran, 0\n  br i1 %first, label %mark, label %known\nmark:\n  store i64 1, ptr %ran.p\n  %rp = getelementptr i8, ptr %ctx, i64 {FIRST}\n  %rf = load ptr, ptr %rp\n  %fid0 = call i64 %rf(ptr %ctx, ptr %slot, ptr %name)\n  br label %call\nknown:\n  %fid.p = getelementptr i64, ptr %slot, i64 1\n  %fid.w = load i64, ptr %fid.p\n  %fid.m = and i64 %fid.w, 4294967295\n  %fid1 = sub i64 %fid.m, 1\n  br label %call\ncall:\n  %fid = phi i64 [ %fid0, %mark ], [ %fid1, %known ]\n  %fp = getelementptr i8, ptr %ctx, i64 {CALL}\n  %f = load ptr, ptr %fp\n  %r = call i64 %f(ptr %ctx, i64 %fid, ptr %buf, i64 {n})\n  ret i64 %r\n}}\n");
     }
     // The descriptor.
     // The descriptor's data is grouped by when the runtime reads it, so that each group fills its own pages across
