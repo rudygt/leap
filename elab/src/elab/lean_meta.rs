@@ -2994,12 +2994,36 @@ pub fn release_image_pages<C: Core>(e: &mut Elab<C>) {
 /// In a lane just forked from the zygote: the tables it interns names and terms into become read-only layers under
 /// fresh ones of its own (`Names`, `Exprs` and the meta layer's name maps), so that interning writes no page the lane
 /// shares with the zygote.
+/// Freeze immutable Lean objects reachable from the single-threaded zygote runtime to `rc == 0`
+/// (`PERSISTENT`) before `fork()`, so forked lanes never CoW-dirty inherited pages on `lean_inc`/`lean_dec`.
+pub fn freeze_for_fork<C: Core>(e: &mut Elab<C>) {
+    if let Some(mut meta) = Meta::<C>::enter(e) {
+        let mut visited = rustc_hash::FxHashSet::default();
+        meta.rt.freeze_for_fork(&mut visited);
+        meta.rt.host.exts.freeze_for_fork(&mut visited);
+    }
+}
+
 pub fn layer_for_lane<C: Core>(e: &mut Elab<C>) {
     e.m.st().names.layer_for_lane();
     e.m.st().ex.layer_for_lane();
     if let Some(mut meta) = Meta::<C>::enter(e) {
+        meta.rt.layer_for_lane();
         meta.rt.host.names.layer_for_lane();
         meta.rt.host.native_names.layer_for_lane();
+        let old_pnm = std::mem::replace(
+            &mut meta.rt.host.persistent_name_memo,
+            vec![(0, crate::name::Name::ANON); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
+        );
+        let old_nm = std::mem::replace(
+            &mut meta.rt.host.name_memo,
+            vec![(0, crate::name::Name::ANON); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
+        );
+        let old_ir = std::mem::replace(
+            &mut meta.rt.host.ident_raws,
+            vec![(0, None); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
+        );
+        std::mem::forget((old_pnm, old_nm, old_ir));
         meta.rt.host.exts.layer_for_lane();
     }
 }

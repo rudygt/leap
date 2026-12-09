@@ -155,6 +155,7 @@ struct Module {
     table: Box<[u64]>,
     library: usize,
     position: usize,
+    index: u64,
 }
 
 /// A loaded library and the callees of its slots that earlier runs under the same function directory resolved to
@@ -207,6 +208,9 @@ pub struct State {
     /// Slots resolved during this process (`(slot_address, fn_id + 1)`), so `save_resolved_slots`
     /// only inspects newly resolved slots instead of scanning every loaded module's table.
     newly_resolved: Vec<(usize, u32)>,
+    lane_mode: bool,
+    lane_tables: rustc_hash::FxHashMap<usize, Box<[u64]>>,
+    lane_by_table: std::collections::BTreeMap<usize, usize>,
 }
 
 impl State {
@@ -241,7 +245,7 @@ impl State {
             cell_context: std::cell::Cell::new(&ESCAPED_CONTEXT),
             addr_uses: crate::obj::addr_uses_cell(),
         });
-        Box::new(State { ctx, tables, libraries: Vec::new(), modules: Vec::new(), by_index: Default::default(), by_table: Default::default(), trap: None, pending: Default::default(), pending_named: Default::default(), by_decl: Default::default(), newly_resolved: Vec::new() })
+        Box::new(State { ctx, tables, libraries: Vec::new(), modules: Vec::new(), by_index: Default::default(), by_table: Default::default(), trap: None, pending: Default::default(), pending_named: Default::default(), by_decl: Default::default(), newly_resolved: Vec::new(), lane_mode: false, lane_tables: Default::default(), lane_by_table: Default::default() })
     }
 }
 
@@ -395,7 +399,7 @@ impl<H: Host> Rt<H> {
                 st.tables[mi as usize].set(table.as_mut_ptr());
                 st.by_table.insert(table.as_ptr() as usize, st.modules.len());
                 st.by_index.insert(mi, st.modules.len());
-                st.modules.push(Module { desc: d, begin, table, library, position });
+                st.modules.push(Module { desc: d, begin, table, library, position, index: mi });
             }
             loaded.modules += 1;
         }
@@ -469,13 +473,77 @@ impl<H: Host> Rt<H> {
     }
 
 
-    /// The module and slot of the table word at `slot`.
-    fn slot_at(&mut self, slot: usize) -> (&mut Module, usize) {
-        let st = self.native.as_mut().expect("native state");
+    /// Freeze inherited native state in a forked lane so slot/constant writes and `NativeCtx` updates
+    /// never dirty inherited zygote pages.
+    pub(crate) fn layer_native_for_lane(&mut self) {
+        let Some(st) = self.native.as_mut() else { return };
+        let new_tables: std::rc::Rc<[std::cell::Cell<*mut u64>]> =
+            st.tables.iter().map(|c| std::cell::Cell::new(c.get())).collect();
+        let old_ctx = &*st.ctx;
+        let new_ctx = std::rc::Rc::new(NativeCtx {
+            trapped: std::cell::Cell::new(0),
+            rt: std::cell::Cell::new(std::ptr::null_mut()),
+            tables: new_tables.as_ptr() as *mut *mut u64,
+            call: old_ctx.call,
+            apply: old_ctx.apply,
+            constant: old_ctx.constant,
+            pap: old_ctx.pap,
+            alloc_ctor: old_ctx.alloc_ctor,
+            free: old_ctx.free,
+            free_cell: old_ctx.free_cell,
+            ext_tag: old_ctx.ext_tag,
+            ext_proj: old_ctx.ext_proj,
+            ext_sproj: old_ctx.ext_sproj,
+            trap: old_ctx.trap,
+            first: old_ctx.first,
+            name_node: old_ctx.name_node,
+            name_cmp: old_ctx.name_cmp,
+            app_data: old_ctx.app_data,
+            heads: small_lists().0,
+            beats: small_lists().1,
+            expr_app: old_ctx.expr_app,
+            live: old_ctx.live,
+            name_eq: old_ctx.name_eq,
+            pop_check: old_ctx.pop_check,
+            cell_context: std::cell::Cell::new(old_ctx.cell_context.get()),
+            addr_uses: crate::obj::addr_uses_cell(),
+        });
+        let old_ctx_rc = std::mem::replace(&mut st.ctx, new_ctx);
+        let old_tables_rc = std::mem::replace(&mut st.tables, new_tables);
+        let old_newly = std::mem::take(&mut st.newly_resolved);
+        std::mem::forget((old_ctx_rc, old_tables_rc, old_newly));
+        st.lane_mode = true;
+    }
+
+    fn find_slot_module(st: &State, slot: usize) -> (usize, usize) {
+        if st.lane_mode
+            && let Some((&at, &m)) = st.lane_by_table.range(..=slot).next_back()
+            && slot < at + 8 * st.modules[m].table.len()
+        {
+            return (at, m);
+        }
         let (&at, &m) = st.by_table.range(..=slot).next_back().expect("a slot of a module's table");
+        (at, m)
+    }
+
+    /// The mutable table slice, word index, and zygote slot address of the slot at `slot`.
+    fn slot_table_mut(&mut self, slot: usize) -> (&mut [u64], usize, usize) {
+        let st = self.native.as_mut().expect("native state");
+        let (at, m_idx) = Self::find_slot_module(st, slot);
         let offset = slot - at;
-        debug_assert!(offset % (8 * SLOT_WORDS) == 0 && offset < 8 * st.modules[m].table.len());
-        (&mut st.modules[m], offset / 8)
+        debug_assert!(offset % (8 * SLOT_WORDS) == 0 && offset < 8 * st.modules[m_idx].table.len());
+        let zygote_slot = st.modules[m_idx].table.as_ptr() as usize + offset;
+        if st.lane_mode {
+            let entry = st.lane_tables.entry(m_idx).or_insert_with(|| {
+                let mut cloned = st.modules[m_idx].table.clone();
+                let ptr = cloned.as_mut_ptr();
+                st.tables[st.modules[m_idx].index as usize].set(ptr);
+                st.lane_by_table.insert(ptr as usize, m_idx);
+                cloned
+            });
+            return (entry.as_mut(), offset / 8, zygote_slot);
+        }
+        (&mut st.modules[m_idx].table, offset / 8, zygote_slot)
     }
 
     /// Resolve the slot at `slot` on its first use from its callee's `name`: the callee is registered if new, and the
@@ -484,7 +552,7 @@ impl<H: Host> Rt<H> {
         let f = match name {
             SlotName::Image(offset) => {
                 let st = self.native.as_ref().expect("native state");
-                let (_, &m) = st.by_table.range(..=slot).next_back().expect("a slot of a module's table");
+                let (_, m) = Self::find_slot_module(st, slot);
                 let name = st.modules[m].image_object(offset).downcast::<crate::views::Name>().expect("a slot's callee name");
                 match self.find_name(name) {
                     Some(f) => f,
@@ -501,12 +569,12 @@ impl<H: Host> Rt<H> {
             }
         };
         let native = self.fns[f as usize].native;
-        let (m, i) = self.slot_at(slot);
-        m.table[i + 1] = f as u64 + 1;
+        let (table, i, zygote_slot) = self.slot_table_mut(slot);
+        table[i + 1] = f as u64 + 1;
         if let Some(n) = native {
-            m.table[i] = n.direct();
+            table[i] = n.direct();
         }
-        self.native.as_mut().expect("native state").newly_resolved.push((slot, f + 1));
+        self.native.as_mut().expect("native state").newly_resolved.push((zygote_slot, f + 1));
         f
     }
 
@@ -540,15 +608,15 @@ impl<H: Host> Rt<H> {
 
     /// Cache the constant value `v` of the slot at `slot`'s function.
     pub(crate) fn cache_constant(&mut self, slot: usize, v: u64) {
-        let (m, i) = self.slot_at(slot);
-        m.table[i + 2] = v;
-        m.table[i + 3] = 1;
+        let (table, i, _) = self.slot_table_mut(slot);
+        table[i + 2] = v;
+        table[i + 3] = 1;
     }
 
     /// Mark the slot at `slot` as calling a primitive ([`PRIM_BIT`]).
     pub(crate) fn mark_prim_slot(&mut self, slot: usize) {
-        let (m, i) = self.slot_at(slot);
-        m.table[i + 1] |= PRIM_BIT;
+        let (table, i, _) = self.slot_table_mut(slot);
+        table[i + 1] |= PRIM_BIT;
     }
 
     /// Check each distinct name and inline rule once per library load. Installing native code
@@ -697,6 +765,17 @@ impl<H: Host> Rt<H> {
     /// Point every resolved slot at its callee's native code, or at the slot's stub.
     pub(crate) fn link_native(&mut self) {
         let Some(st) = self.native.as_mut() else { return };
+        if st.lane_mode {
+            for (&m_idx, table) in &mut st.lane_tables {
+                let d = st.modules[m_idx].desc;
+                for k in 0..d.nslots() {
+                    let w = table[SLOT_WORDS * k + 1] & !PRIM_BIT;
+                    if w == 0 { continue; }
+                    table[SLOT_WORDS * k] = self.fns[w as usize - 1].native.map_or(d.slot_stub(k), NativeFn::direct);
+                }
+            }
+            return;
+        }
         for m in &mut st.modules {
             let (d, table) = (m.desc, &mut m.table);
             for k in 0..d.nslots() {

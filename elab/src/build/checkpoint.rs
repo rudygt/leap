@@ -570,6 +570,10 @@ impl<'a> Zygote<'a> {
 
     /// Build shared image entry tables before forking multiple lanes, then release clean dependency
     /// `Section::Ir`, `Section::Entries`, and `Section::Constants` pages so only pages lanes actually touch stay mapped.
+    pub(super) fn freeze_for_fork(&mut self) {
+        crate::elab::lean_meta::freeze_for_fork(&mut self.cx.e);
+    }
+
     pub(super) fn build_image_caches(&mut self) {
         crate::elab::lean_meta::build_image_caches(&mut self.cx.e);
         crate::elab::lean_meta::assert_initializers_pending(&mut self.cx.e);

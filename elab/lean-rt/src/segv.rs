@@ -110,6 +110,9 @@ fn write_stderr(bytes: &[u8]) {
 extern "C" fn handler(_: libc::c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
     use std::fmt::Write as _;
     let (code, addr) = unsafe { ((*info).si_code, (*info).si_addr() as usize) };
+    if code == 2 && leap_sys::write_watch::handle_segv(addr, context) {
+        return;
+    }
     // A positive code is a fault the kernel raised; a signal another process sent has none.
     if code > 0 {
         let (low, high) = GUARD.get();

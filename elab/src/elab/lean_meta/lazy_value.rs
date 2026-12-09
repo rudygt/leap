@@ -160,6 +160,17 @@ fn built<'a, C: Core>(rt: &mut Rt<H<C>>, addr: usize, l: &'a LazyValue) -> R<Ref
                 Ok(b)
             });
         }
+        if rt.host.exts.in_lane_mode() {
+            if let Some(&b) = rt.host.exts.foreign_lazy_types.get(&addr) {
+                return Ok(b);
+            }
+            return super::env::import_work(rt, |rt| {
+                let e = decode(&mut rt.host, l);
+                let b = handles::term(&mut rt.host, e).erase().persist();
+                rt.host.exts.foreign_lazy_types.insert(addr, b);
+                Ok(b)
+            });
+        }
         return super::env::import_work(rt, |rt| {
             let e = decode(&mut rt.host, l);
             let mut handle = Some(handles::term(&mut rt.host, e).erase());
@@ -177,6 +188,19 @@ fn built<'a, C: Core>(rt: &mut Rt<H<C>>, addr: usize, l: &'a LazyValue) -> R<Ref
     }
     if let Some(&(_, b)) = l.built.get() {
         return Ok(b.get());
+    }
+    if rt.host.exts.in_lane_mode() {
+        if let Some(&b) = rt.host.exts.lane_lazy_values.get(&addr) {
+            return Ok(b.get());
+        }
+        return super::env::import_work(rt, |rt| {
+            let e = decode(&mut rt.host, l);
+            let persisted = genuine(rt, e)?.persist();
+            let b = Persistent::of(persisted).expect("persistent graph");
+            rt.host.exts.lane_lazy_values.insert(addr, b);
+            rt.host.exts.lazy_values.built[l.kind as usize] += 1;
+            Ok(b.get())
+        });
     }
     super::env::import_work(rt, |rt| {
         let e = decode(&mut rt.host, l);

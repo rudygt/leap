@@ -343,7 +343,14 @@ pub fn after_fork() {
         // Inherited chunks belong to another owner: this thread neither counts nor releases them.
         f.owner = NEXT_OWNER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         f.permanent = Permanent::new();
-    })
+    });
+    // Clone IMMUTABLE_RANGES into the lane's fresh arena and forget the inherited buffer so
+    // registering lazy cold/IR sections in the lane never memmoves inherited zygote pages.
+    if let Ok(mut ranges) = IMMUTABLE_RANGES.write() {
+        let fresh = ranges.clone();
+        let old = std::mem::replace(&mut *ranges, fresh);
+        std::mem::forget(old);
+    }
 }
 
 /// A small object's shape in the structure census: its tag; for a constructor, its object fields, its scalar bytes and
@@ -2848,6 +2855,76 @@ fn mark_task_result(r: Ref<'_>, todo: &mut smallvec::SmallVec<[O; 32]>, seen: &m
         todo.push(result);
     }
 }
+/// Single-threaded zygote freeze before `fork()`: convert every immutable Lean object reachable from `o`
+/// (including `rc < 0` MT objects and objects underneath `rc == 0` parents) to persistent (`rc == 0`) so
+/// forked lanes and native code never dirty inherited pages with `inc`/`dec` reference-count updates.
+/// Mutable cells (`REF`, `THUNK`, `TASK`, `PROMISE`) and `EXTERNAL` objects keep their own headers while
+/// immutable values reachable through them are still frozen.
+pub fn freeze_root(r: &Root, visited: &mut rustc_hash::FxHashSet<usize>) {
+    freeze_persistent(r.0.0.as_ptr(), visited);
+}
+
+pub fn freeze_ref<T>(r: Ref<'_, T>, visited: &mut rustc_hash::FxHashSet<usize>) {
+    freeze_persistent(r.0, visited);
+}
+
+pub fn freeze_persistent(o: O, visited: &mut rustc_hash::FxHashSet<usize>) {
+    if is_scalar(o) || o.is_null() { return; }
+    let mut imm = SpanLookup::new();
+    if imm.is_immutable(o as usize) { return; }
+    let mut todo: Vec<O> = vec![o];
+    while let Some(cur) = todo.pop() {
+        if is_scalar(cur) || cur.is_null() { continue; }
+        let addr = cur as usize;
+        if imm.is_immutable(addr) || !visited.insert(addr) { continue; }
+        let r = Ref(cur, std::marker::PhantomData::<(&Obj, fn() -> Any)>);
+        let Some(h) = r.header() else { continue };
+        let tag = h.tag;
+        match tag {
+            t if t <= MAX_CTOR_TAG => {
+                if let GraphNode::Compound(fields) = r.graph_node() {
+                    for &c in fields {
+                        if !is_scalar(c.0) && !c.0.is_null() { todo.push(c.0); }
+                    }
+                }
+                h.rc.store(0, Ordering::Relaxed);
+            }
+            STRING | MPZ | SCALAR_ARRAY => {
+                h.rc.store(0, Ordering::Relaxed);
+            }
+            ARRAY | STRUCT_ARRAY | CLOSURE => {
+                if let GraphNode::Compound(fields) = r.graph_node() {
+                    for &c in fields {
+                        if !is_scalar(c.0) && !c.0.is_null() { todo.push(c.0); }
+                    }
+                }
+                h.rc.store(0, Ordering::Relaxed);
+            }
+            REF | THUNK => {
+                let v = r.cell_val_atomic().load(Ordering::Acquire);
+                if !is_scalar(v) && !v.is_null() { todo.push(v); }
+                if tag == THUNK {
+                    let f = r.cell_fun_atomic().load(Ordering::Acquire);
+                    if !is_scalar(f) && !f.is_null() { todo.push(f); }
+                }
+                h.rc.store(0, Ordering::Relaxed);
+            }
+            EXTERNAL => {
+                h.rc.store(0, Ordering::Relaxed);
+            }
+            PROMISE => {
+                let v = r.cell_val_atomic().load(Ordering::Acquire);
+                if !is_scalar(v) && !v.is_null() { todo.push(v); }
+            }
+            TASK => {
+                let result = r.task_result_raw();
+                if !is_scalar(result) && !result.is_null() { todo.push(result); }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Make `o` and everything it reaches persistent (cached constants). An object shared between threads keeps its
 /// atomic count, which other threads may be changing, and stays alive instead through one reference never released.
 pub fn mark_persistent(o: O) {

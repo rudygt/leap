@@ -239,6 +239,7 @@ impl<K: Eq + std::hash::Hash, V> LaneMap<K, V> {
     }
     pub fn len(&self) -> usize { self.zygote.len() + self.own.len() }
     pub fn keys(&self) -> impl Iterator<Item = &K> { self.zygote.keys().chain(self.own.keys()) }
+    pub fn values(&self) -> impl Iterator<Item = &V> { self.zygote.values().chain(self.own.values()) }
     /// In a lane just forked from the zygote: the entries so far become the zygote's layer.
     pub fn layer_for_lane(&mut self) {
         assert!(self.zygote.is_empty(), "a lane forked from a lane");

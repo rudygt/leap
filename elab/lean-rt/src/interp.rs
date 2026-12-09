@@ -497,13 +497,32 @@ unsafe impl<H: Host> Send for SharedFunctions<H> {}
 pub struct Functions<H: Host> {
     imported: std::sync::Arc<ImportedFunctions<H>>,
     changed_bits: Box<[u64]>,
+    zygote_changed: FxHashMap<u32, Box<Fun<H>>>,
     changed: FxHashMap<u32, Box<Fun<H>>>,
+    zygote_added: Vec<Fun<H>>,
     added: Vec<Fun<H>>,
+    lane_frozen: bool,
 }
 
 impl<H: Host> Functions<H> {
     fn new() -> Self { Self { imported: std::sync::Arc::new(ImportedFunctions { fns: Box::default(), shared_heads: Vec::new() }),
-        changed_bits: Box::default(), changed: FxHashMap::default(), added: Vec::new() } }
+        changed_bits: Box::default(), zygote_changed: FxHashMap::default(), changed: FxHashMap::default(),
+        zygote_added: Vec::new(), added: Vec::new(), lane_frozen: false } }
+
+    fn layer_for_lane(&mut self) {
+        self.lane_frozen = true;
+        let fresh_bits = self.changed_bits.clone();
+        let old_bits = std::mem::replace(&mut self.changed_bits, fresh_bits);
+        std::mem::forget(old_bits);
+        if !self.changed.is_empty() {
+            assert!(self.zygote_changed.is_empty(), "a lane forked from a lane");
+            self.zygote_changed = std::mem::take(&mut self.changed);
+        }
+        if !self.added.is_empty() {
+            assert!(self.zygote_added.is_empty(), "a lane forked from a lane");
+            self.zygote_added = std::mem::take(&mut self.added);
+        }
+    }
 
     /// End the imports: the functions added so far become the imported directory.
     pub(crate) fn finish_imports(&mut self) {
@@ -515,7 +534,7 @@ impl<H: Host> Functions<H> {
         self.imported = std::sync::Arc::new(ImportedFunctions { fns, shared_heads });
     }
 
-    pub fn len(&self) -> usize { self.imported.fns.len() + self.added.len() }
+    pub fn len(&self) -> usize { self.imported.fns.len() + self.zygote_added.len() + self.added.len() }
     /// The imported functions are the first this many.
     pub(crate) fn imported_len(&self) -> usize { self.imported.fns.len() }
     #[inline(always)]
@@ -523,7 +542,7 @@ impl<H: Host> Functions<H> {
 
     #[inline(always)]
     fn is_changed(&self, id: usize) -> bool {
-        !self.changed.is_empty() && (self.changed_bits[id >> 6] & (1u64 << (id & 63))) != 0
+        (!self.changed.is_empty() || !self.zygote_changed.is_empty()) && (self.changed_bits[id >> 6] & (1u64 << (id & 63))) != 0
     }
 
     /// Give function `id` native code `n`. An imported function of a directory no other runtime shares yet takes it in
@@ -531,7 +550,7 @@ impl<H: Host> Functions<H> {
     /// dense array instead of a copy of each function. A shared directory's function takes it as a change of this
     /// runtime's.
     fn set_native(&mut self, id: usize, n: crate::native::NativeFn) {
-        if id < self.imported_len() && !self.is_changed(id)
+        if !self.lane_frozen && id < self.imported_len() && !self.is_changed(id)
             && let Some(imported) = std::sync::Arc::get_mut(&mut self.imported)
         {
             imported.fns[id].native = Some(n);
@@ -543,7 +562,7 @@ impl<H: Host> Functions<H> {
     /// Give function `id` compiled bytecode `c`, writing directly into the imported directory when unshared so the
     /// zygote keeps `changed` empty across `absorb_learned` and forked lanes share the compiled entry.
     fn set_code(&mut self, id: usize, c: &'static Prog) {
-        if id < self.imported_len() && !self.is_changed(id)
+        if !self.lane_frozen && id < self.imported_len() && !self.is_changed(id)
             && let Some(imported) = std::sync::Arc::get_mut(&mut self.imported)
         {
             imported.fns[id].code = Some(c);
@@ -551,9 +570,9 @@ impl<H: Host> Functions<H> {
         }
         self[id].code = Some(c);
     }
-    pub fn is_empty(&self) -> bool { self.imported.fns.is_empty() && self.added.is_empty() }
+    pub fn is_empty(&self) -> bool { self.imported.fns.is_empty() && self.zygote_added.is_empty() && self.added.is_empty() }
     pub fn iter(&self) -> impl Iterator<Item = &Fun<H>> {
-        (0..self.imported_len()).map(|id| &self[id]).chain(self.added.iter())
+        (0..self.len()).map(|id| &self[id])
     }
 
     fn share_imported(&self) -> SharedFunctions<H> {
@@ -587,11 +606,23 @@ impl<H: Host> std::ops::Index<usize> for Functions<H> {
         if id < n {
             if !self.is_changed(id) {
                 &self.imported.fns[id]
+            } else if let Some(f) = self.changed.get(&(id as u32)) {
+                f.as_ref()
             } else {
-                self.changed[&(id as u32)].as_ref()
+                self.zygote_changed[&(id as u32)].as_ref()
             }
         } else {
-            &self.added[id - n]
+            let off = id - n;
+            let za = self.zygote_added.len();
+            if off < za {
+                if let Some(f) = self.changed.get(&(id as u32)) {
+                    f.as_ref()
+                } else {
+                    &self.zygote_added[off]
+                }
+            } else {
+                &self.added[off - za]
+            }
         }
     }
 }
@@ -604,10 +635,25 @@ impl<H: Host> std::ops::IndexMut<usize> for Functions<H> {
             self.changed_bits[id >> 6] |= 1u64 << (id & 63);
             self.changed
                 .entry(id as u32)
-                .or_insert_with(|| Box::new(self.imported.fns[id].clone()))
+                .or_insert_with(|| {
+                    if let Some(z) = self.zygote_changed.get(&(id as u32)) {
+                        Box::new((**z).clone())
+                    } else {
+                        Box::new(self.imported.fns[id].clone())
+                    }
+                })
                 .as_mut()
         } else {
-            &mut self.added[id - n]
+            let off = id - n;
+            let za = self.zygote_added.len();
+            if off < za {
+                self.changed
+                    .entry(id as u32)
+                    .or_insert_with(|| Box::new(self.zygote_added[off].clone()))
+                    .as_mut()
+            } else {
+                &mut self.added[off - za]
+            }
         }
     }
 }
@@ -876,6 +922,80 @@ fn core_builtin(n: Ref<'_, crate::views::Name>) -> Option<Bi> {
 /// The id of a function the host calls that is not loaded.
 pub(crate) const UNRESOLVED: u32 = u32::MAX;
 
+/// Dispatch entry table: flat `Vec` in the zygote, layered with a read-only `base` plus per-lane
+/// `overrides` and `own` tail in forked lanes so constant/bytecode updates never dirty inherited pages.
+struct EntryTable<H: Host> {
+    base: Vec<Entry<H>>,
+    own: Vec<Entry<H>>,
+    overrides: FxHashMap<u32, Entry<H>>,
+    overridden_non_slow: bool,
+}
+
+impl<H: Host> EntryTable<H> {
+    fn new() -> Self {
+        Self { base: Vec::new(), own: Vec::new(), overrides: FxHashMap::default(), overridden_non_slow: false }
+    }
+    fn is_empty(&self) -> bool { self.base.is_empty() && self.own.is_empty() }
+    fn shrink_to_fit(&mut self) { self.own.shrink_to_fit(); }
+    fn push(&mut self, e: Entry<H>) { self.own.push(e); }
+    fn resize_slow(&mut self, len: usize) {
+        assert!(self.base.is_empty());
+        self.own.resize_with(len, || Entry::Slow);
+    }
+    fn layer_for_lane(&mut self) {
+        assert!(self.base.is_empty(), "a lane forked from a lane");
+        self.base = std::mem::take(&mut self.own);
+        self.overrides = FxHashMap::default();
+        self.overridden_non_slow = false;
+    }
+    #[inline(always)]
+    fn get_copy(&self, id: usize) -> Entry<H> {
+        let b = self.base.len();
+        if id < b {
+            let e = self.base[id];
+            if (matches!(e, Entry::Slow) || self.overridden_non_slow) && !self.overrides.is_empty() {
+                if let Some(&ov) = self.overrides.get(&(id as u32)) {
+                    return ov;
+                }
+            }
+            e
+        } else {
+            self.own[id - b]
+        }
+    }
+    #[inline]
+    fn set(&mut self, id: usize, val: Entry<H>) {
+        let b = self.base.len();
+        if id < b {
+            if !matches!(self.base[id], Entry::Slow) {
+                self.overridden_non_slow = true;
+            }
+            self.overrides.insert(id as u32, val);
+        } else {
+            self.own[id - b] = val;
+        }
+    }
+}
+
+impl<H: Host> std::ops::Index<usize> for EntryTable<H> {
+    type Output = Entry<H>;
+    #[inline(always)]
+    fn index(&self, id: usize) -> &Entry<H> {
+        let b = self.base.len();
+        if id < b {
+            let e = &self.base[id];
+            if (matches!(e, Entry::Slow) || self.overridden_non_slow) && !self.overrides.is_empty() {
+                if let Some(ov) = self.overrides.get(&(id as u32)) {
+                    return ov;
+                }
+            }
+            e
+        } else {
+            &self.own[id - b]
+        }
+    }
+}
+
 pub struct Rt<H: Host> {
     pub fns: Functions<H>,
     /// Typed primitives whose signatures disagree with the declarations added since [`Rt::refuse_signature_errors`].
@@ -907,7 +1027,7 @@ pub struct Rt<H: Host> {
     pub uninitialized: FxHashMap<u32, u32>,
     pub(crate) stack: Stack,
     /// By function id, how a call from IR runs it, once known.
-    entry: Vec<Entry<H>>,
+    entry: EntryTable<H>,
     pub host: H,
     /// The externs a primitive implements that the functions run so far call (Lean's `@[extern]` declarations, by
     /// function id), as a compiled program's code references them.
@@ -962,7 +1082,7 @@ pub struct Rt<H: Host> {
 
 impl<H: Host> Rt<H> {
     pub fn new(host: H) -> Self {
-        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Vec::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None }
+        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: EntryTable::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None }
     }
 
     /// Replace the temporary cold-load name hash map with a compact imported `FunctionIndex` and trim slack.
@@ -1044,7 +1164,7 @@ impl<H: Host> Rt<H> {
     /// Install a linked directory without decoding its image declarations again.
     pub(crate) fn install_shared_imports(&mut self, shared: SharedImports<H>) {
         assert!(self.entry.is_empty(), "shared imports require a fresh runtime");
-        self.entry.resize_with(shared.functions.0.fns.len(), || Entry::Slow);
+        self.entry.resize_slow(shared.functions.0.fns.len());
         self.fns.install_shared_empty(shared.functions);
         self.imported_names = shared.names;
         self.reduced_original = shared.reduced;
@@ -1062,8 +1182,8 @@ impl<H: Host> Rt<H> {
     /// Take the imported constants' process-wide initialized values for another runtime.
     pub fn initialized_constants(&self) -> InitializedConstants {
         let imported = self.fns.imported_len();
-        let values = self.entry[..imported].iter().enumerate().filter_map(|(id, entry)| {
-            let value = match *entry {
+        let values = (0..imported).filter_map(|id| {
+            let value = match self.entry.get_copy(id) {
                 Entry::Const(value) => {
                     let head = self.fns[id].head.as_ref().expect("an initialized constant's declaration");
                     if head.ret.is_obj() && value & 1 == 0 {
@@ -1090,10 +1210,10 @@ impl<H: Host> Rt<H> {
         assert_eq!(self.directory_key, initialized.directory_key, "compiler function directory differs");
         for (id, name, value) in initialized.values {
             assert_eq!(self.fns[id as usize].name.addr(), name, "compiler function numbering differs");
-            self.entry[id as usize] = match value {
+            self.entry.set(id as usize, match value {
                 InitializedValue::Persistent(value) => Entry::Const(value),
                 InitializedValue::Shared(value) => Entry::ConstShared(value),
-            };
+            });
         }
         self.init_order.clear();
         self.init_origins.clear();
@@ -1305,7 +1425,7 @@ impl<H: Host> Rt<H> {
                 && !matches!(self.fns[r as usize].kind, Kind::Prim(..))
             {
                 self.fns[r as usize].kind = Kind::Expand(f as u32);
-                self.entry[r as usize] = Entry::Slow;
+                self.entry.set(r as usize, Entry::Slow);
                 self.reduced_original.insert(f as u32, r);
             }
         }
@@ -1357,7 +1477,7 @@ impl<H: Host> Rt<H> {
         f.code = None;
         let native = f.native.take().is_some();
         self.fallback_native.remove(&id);
-        self.entry[id as usize] = Entry::Slow;
+        self.entry.set(id as usize, Entry::Slow);
         self.inline_bodies.remove(&id);
         self.primitive_builtins.borrow_mut().remove(&id);
         self.add_ir_decl(d);
@@ -1372,7 +1492,7 @@ impl<H: Host> Rt<H> {
         assert!(matches!(fun.kind, Kind::Ir) && !fun.host, "native code for {}, which the host replaces", fun.name.to_string());
         self.fns.set_native(f as usize, n);
         if params {
-            self.entry[f as usize] = Entry::Native(n);
+            self.entry.set(f as usize, Entry::Native(n));
         }
     }
 
@@ -1515,12 +1635,58 @@ impl<H: Host> Rt<H> {
     /// Install a complete directory of validated function heads.
     pub(crate) fn install_imports(&mut self, functions: Vec<Fun<H>>) {
         debug_assert!(self.fns.is_empty() && self.entry.is_empty());
-        self.entry.resize_with(functions.len(), || Entry::Slow);
+        self.entry.resize_slow(functions.len());
         self.fns.added = functions;
     }
 
     /// Keep the names registered so far as the inherited ones, which a forked process reads but does not write: its
     /// own go to a table of its own ([`Rt::find`] reads both).
+    /// In the single-threaded zygote before `fork()`: freeze all immutable Lean objects reachable from
+    /// initialized constants and runtime tables to `rc == 0` (persistent) so lanes never CoW-dirty them.
+    pub fn freeze_for_fork(&mut self, visited: &mut rustc_hash::FxHashSet<usize>) {
+        let len = self.fns.len();
+        for id in 0..len {
+            match self.entry.get_copy(id) {
+                Entry::Const(v) => {
+                    if v != 0 && v & 1 == 0 {
+                        let is_obj = self.fns[id].head.as_ref().is_some_and(|h| h.ret.is_obj());
+                        if is_obj {
+                            crate::obj::freeze_persistent(std::ptr::with_exposed_provenance_mut(v as usize), visited);
+                        }
+                    }
+                }
+                Entry::ConstShared(v) => {
+                    if v != 0 && v & 1 == 0 {
+                        let ptr = std::ptr::with_exposed_provenance_mut(v as usize);
+                        crate::obj::freeze_persistent(ptr, visited);
+                        // SAFETY: `Entry::ConstShared` holds a live heap Lean object.
+                        if unsafe { Ref::from_word(v) }.is_persistent() {
+                            self.entry.set(id, Entry::Const(v));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Freeze inherited runtime tables in a forked lane so lazy signature decodes, constant/bytecode
+    /// caching, native slot tables, and scratch vectors never dirty inherited zygote pages.
+    pub fn layer_for_lane(&mut self) {
+        crate::ir::freeze_heads_for_lane();
+        self.fns.layer_for_lane();
+        self.entry.layer_for_lane();
+        self.layer_native_for_lane();
+        // Replace scratch/per-run containers with fresh lane-local allocations without freeing inherited buffers.
+        let old_frames = std::mem::take(&mut self.frames);
+        let old_trapped = std::mem::take(&mut self.trapped_frames);
+        let old_externs = std::mem::take(&mut self.externs_reached);
+        let old_init_order = std::mem::take(&mut self.init_order);
+        let old_init_origins = std::mem::take(&mut self.init_origins);
+        let old_pb = std::mem::take(&mut *self.primitive_builtins.borrow_mut());
+        std::mem::forget((old_frames, old_trapped, old_externs, old_init_order, old_init_origins, old_pb));
+    }
+
     pub(crate) fn inherit_names(&mut self) {
         let own = std::mem::take(&mut self.by_name);
         if self.inherited_by_name.is_empty() {
@@ -1613,7 +1779,7 @@ impl<H: Host> Rt<H> {
             self.fns.set_code(f as usize, c);
             let fun = &self.fns[f as usize];
             if matches!(fun.kind, Kind::Ir) && c.np > 0 && fun.native.is_none() {
-                self.entry[f as usize] = Entry::Ir(c);
+                self.entry.set(f as usize, Entry::Ir(c));
             }
             self.learn_code(f);
             return c;
@@ -1654,7 +1820,7 @@ impl<H: Host> Rt<H> {
         self.fns.set_code(f as usize, c);
         let fun = &self.fns[f as usize];
         if matches!(fun.kind, Kind::Ir) && c.np > 0 && fun.native.is_none() {
-            self.entry[f as usize] = Entry::Ir(c);
+            self.entry.set(f as usize, Entry::Ir(c));
         }
         if self.prepared.is_some() {
             self.record_prepared(f, c, &decoded, &inlined, &lits);
@@ -2000,7 +2166,7 @@ impl<H: Host> Rt<H> {
                 }
             }
         }
-        self.entry[f as usize] = Entry::Prim(p, owned);
+        self.entry.set(f as usize, Entry::Prim(p, owned));
     }
 
     /// Resolve what the first call of each primitive would: its entry and its inline form. A process forks its lanes
@@ -2337,7 +2503,7 @@ impl<H: Host> Rt<H> {
             shared = obj.borrow().is_mt();
             v = obj.into_raw() as u64;
         }
-        self.entry[f as usize] = if shared { Entry::ConstShared(v) } else { Entry::Const(v) };
+        self.entry.set(f as usize, if shared { Entry::ConstShared(v) } else { Entry::Const(v) });
         self.learn_constant(f);
         Ok(Ok(v))
     }
@@ -2357,7 +2523,7 @@ impl<H: Host> Rt<H> {
     fn invoke(&mut self, g: u32, fp: *mut u64, a: &[u32]) -> R<u64> {
         #[cfg(not(feature = "rc-check"))]
         // SAFETY: `g` is a registered function id in `self.entry`.
-        match unsafe { *self.entry.get_unchecked(g as usize) } {
+        match self.entry.get_copy(g as usize) {
             Entry::Ir(p) if !self.trace => {
                 if let Some(pr) = &mut self.profile { pr.call(&self.frames); }
                 let nfp = self.stack.frame(p, 0)?;
@@ -2594,7 +2760,7 @@ impl<H: Host> Rt<H> {
         macro_rules! entry_of {
             ($g:expr) => {{
                 // SAFETY: function ids emitted by `flatten` are registered in `self.entry`.
-                unsafe { *self.entry.get_unchecked($g as usize) }
+                self.entry.get_copy($g as usize)
             }};
         }
         macro_rules! return_value {
@@ -3033,7 +3199,7 @@ impl<H: Host> Rt<H> {
         #[cfg(not(feature = "rc-check"))]
         if !self.trace && self.profile.is_none() {
             // SAFETY: `f` is a registered function id in `self.entry`.
-            match unsafe { *self.entry.get_unchecked(f as usize) } {
+            match self.entry.get_copy(f as usize) {
                 Entry::Ir(code) => {
                     let metered = self.meter_switch(1);
                     let result = self.enter(f, code, args);
@@ -3539,7 +3705,7 @@ mod tests {
         rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name, (0..np).map(|x| Param { x, borrow: true, ty: Ty::U64 }).collect(), Ty::U64, None).into());
         rt.fns[f as usize].kind = Kind::Ir;
         rt.fns[f as usize].code = Some(p);
-        if np > 0 { rt.entry[f as usize] = Entry::Ir(p); }
+        if np > 0 { rt.entry.set(f as usize, Entry::Ir(p)); }
         f
     }
 
@@ -3572,7 +3738,7 @@ mod tests {
                     _ => assert!(p.ops.iter().any(|op| matches!(op, Op::Jmp { .. }))),
                 }
                 rt.fns[f as usize].code = Some(p);
-                rt.entry[f as usize] = Entry::Ir(p);
+                rt.entry.set(f as usize, Entry::Ir(p));
                 let value = rt.call(f, &[branch, 11, 22, 33]).unwrap();
                 assert_eq!(value, if arity == 0 { branch } else if branch == 0 { 11 } else { 33 });
             }
@@ -3640,7 +3806,7 @@ mod tests {
                 let p = Box::leak(Box::new(flatten(f, code, &|g| rt.builtin(g))));
                 assert!(matches!(p.ops[0], Op::RefRead { .. }));
                 rt.fns[f as usize].code = Some(p);
-                rt.entry[f as usize] = Entry::Ir(p);
+                rt.entry.set(f as usize, Entry::Ir(p));
                 let value = Obj::string("cell value");
                 let value_addr = value.borrow().addr();
                 let cell = Obj::new_cell(value);
@@ -3708,7 +3874,7 @@ mod tests {
         let p = Box::leak(Box::new(flatten(f, code, &|g| rt.builtin(g))));
         assert!(matches!(p.ops[0], Op::RefWrite { swap: true, .. }));
         rt.fns[f as usize].code = Some(p);
-        rt.entry[f as usize] = Entry::Ir(p);
+        rt.entry.set(f as usize, Entry::Ir(p));
 
         let old = Obj::string("old");
         let next = Obj::string("new");
@@ -3768,7 +3934,7 @@ mod tests {
                     let p = Box::leak(Box::new(flatten(f, code, &|g| rt.builtin(g))));
                     assert!(matches!(p.ops[0], Op::RefWrite { .. }));
                     rt.fns[f as usize].code = Some(p);
-                    rt.entry[f as usize] = Entry::Ir(p);
+                    rt.entry.set(f as usize, Entry::Ir(p));
                     let (old, value) = (Obj::string("old"), Obj::string("new"));
                     let (old_addr, value_addr) = (old.borrow().addr(), value.borrow().addr());
                     let cell = Obj::new_cell_in(REF, old.clone(), Obj::scalar(0), context);
@@ -3822,7 +3988,7 @@ mod tests {
                     assert_eq!(p.ops.len(), 1);
                     assert!(matches!(p.ops[0], Op::ValRet { v } if v == value));
                     rt.fns[leaf as usize].code = Some(p);
-                    rt.entry[leaf as usize] = Entry::Ir(p);
+                    rt.entry.set(leaf as usize, Entry::Ir(p));
                     let caller = ir(&mut rt, "literal_caller", 1, vec![
                         Op::Fap { x: 1, f: leaf, a: 0, n: 1 }, Op::Ret { y: 1 }], vec![0]);
                     for f in [leaf, caller] { rt.fns[f as usize].head.as_mut().unwrap().ret = ty.clone(); }
@@ -3858,7 +4024,7 @@ mod tests {
                             assert_eq!(p.ops.len(), 2);
                             assert!(matches!(p.ops[1], Op::CtorRet { cidx: 7, size, .. } if size == fields));
                             rt.fns[leaf as usize].code = Some(p);
-                            rt.entry[leaf as usize] = Entry::Ir(p);
+                            rt.entry.set(leaf as usize, Entry::Ir(p));
                         }
                         let caller = ir(&mut rt, "constructor_caller", 1, vec![
                             Op::Fap { x: 1, f: leaf, a: 0, n: 1 }, Op::Ret { y: 1 }], vec![0]);
@@ -3891,7 +4057,7 @@ mod tests {
                 rt.trace = trace;
                 let native = ir(&mut rt, "tail_identity", 1, vec![Op::Ret { y: 0 }], vec![]);
                 rt.fns[native as usize].kind = Kind::Prim(identity, Own::Decl);
-                rt.entry[native as usize] = Entry::Slow;
+                rt.entry.set(native as usize, Entry::Slow);
                 let tail = ir(&mut rt, "primitive_tail", 1, vec![
                     Op::Tail { x: 1, f: native, a: 0, n: 1 }, Op::Unreachable], vec![0]);
                 let caller = ir(&mut rt, "primitive_tail_caller", 1, vec![
@@ -4097,7 +4263,7 @@ mod tests {
         }
         rt.fns[full as usize].head.as_mut().unwrap().params[0].ty = Ty::Erased;
         rt.fns[full as usize].kind = Kind::Prim(fallback, Own::Borrow);
-        rt.entry[full as usize] = Entry::Slow;
+        rt.entry.set(full as usize, Entry::Slow);
         rt.link_reduced();
         let value = Obj::string("retained");
         for f in [full, red] {
@@ -4159,7 +4325,7 @@ mod tests {
                 assert!(rt.frames.is_empty());
             }
             rt.fns[f as usize].kind = Kind::Prim(fail, Own::Borrow);
-            rt.entry[f as usize] = Entry::Slow;
+            rt.entry.set(f as usize, Entry::Slow);
             for _ in 0..3 {
                 assert_eq!(rt.call(f, &[parent.clone().into_raw() as u64]).unwrap_err().0, "borrowed failure");
                 assert_eq!(parent.borrow().ref_count(), 1);
@@ -4181,7 +4347,7 @@ mod tests {
                 let target = ir(&mut rt, "failed_native", 1, vec![], vec![]);
                 rt.fns[target as usize].kind = Kind::Prim(fail, Own::Borrow);
                 rt.fns[target as usize].host = true;
-                rt.entry[target as usize] = Entry::Slow;
+                rt.entry.set(target as usize, Entry::Slow);
                 let param = &mut rt.fns[target as usize].head.as_mut().unwrap().params[0];
                 param.ty = Ty::Object;
                 param.borrow = adapter != 0;
@@ -4191,7 +4357,7 @@ mod tests {
                     param.ty = Ty::Object;
                     param.borrow = false;
                     rt.fns[f as usize].kind = if adapter == 1 { Kind::Alias(target) } else { Kind::Expand(target) };
-                    rt.entry[f as usize] = Entry::Slow;
+                    rt.entry.set(f as usize, Entry::Slow);
                     f
                 };
                 let caller = ir(&mut rt, "failed_ir_caller", 1, vec![
@@ -4234,7 +4400,7 @@ mod tests {
                             assert!(matches!(p.ops[0], Op::TakeProj { .. }));
                             assert_eq!(p.ops.len(), 2);
                             rt.fns[f as usize].code = Some(p);
-                            rt.entry[f as usize] = Entry::Ir(p);
+                            rt.entry.set(f as usize, Entry::Ir(p));
                         }
                         let value = Obj::string("field");
                         // Both fields alias `value`, whose caller also keeps a reference.
@@ -4375,7 +4541,7 @@ mod tests {
         rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name, vec![Param { x: 0, borrow: false, ty: Ty::U8 }], Ty::U8, None).into());
         rt.fns[f as usize].kind = Kind::Ir;
         rt.fns[f as usize].code = Some(p);
-        rt.entry[f as usize] = Entry::Ir(p);
+        rt.entry.set(f as usize, Entry::Ir(p));
         for branch in [0, 1, 0, 1] { assert_eq!(rt.call(f, &[branch]).unwrap(), branch); }
     }
 
@@ -4421,7 +4587,7 @@ mod tests {
                     rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name, vec![Param { x: 0, borrow: true, ty: Ty::TObject }], Ty::U32, None).into());
                     rt.fns[f as usize].kind = Kind::Ir;
                     rt.fns[f as usize].code = Some(p);
-                    rt.entry[f as usize] = Entry::Ir(p);
+                    rt.entry.set(f as usize, Entry::Ir(p));
                     for (is_ext, input) in [(false, root.borrow()), (true, external.borrow())] {
                         rt.host.0.clear();
                         assert_eq!(rt.call_borrowing(f, &[input.addr() as u64]).unwrap(), if dependent { 7 } else { 9 });
@@ -4454,7 +4620,7 @@ mod tests {
                 let p = Box::leak(Box::new(flatten(f, code, &|_| None)));
                 assert!(matches!(p.ops[0], Op::SharedCase { .. }));
                 rt.fns[f as usize].code = Some(p);
-                rt.entry[f as usize] = Entry::Ir(p);
+                rt.entry.set(f as usize, Entry::Ir(p));
                 let value = Obj::string("shared input");
                 for shared in [false, true] {
                     let held = shared.then(|| value.clone());
@@ -4494,7 +4660,7 @@ mod tests {
             let p = Box::leak(Box::new(flatten(f, code, &|g| (g == cmp).then_some(Bi::NatLt))));
             assert!(matches!(p.ops[0], Op::BiCase { .. }));
             rt.fns[f as usize].code = Some(p);
-            rt.entry[f as usize] = Entry::Ir(p);
+            rt.entry.set(f as usize, Entry::Ir(p));
             let inputs = [Ref::scalar(0), Ref::scalar(1), Ref::scalar(2), big.borrow()];
             for a in inputs {
                 for b in inputs {
@@ -4594,7 +4760,7 @@ mod tests {
                 let target = ir(&mut rt, "captured_tail_target", 2, vec![], vec![]);
                 let p = Box::leak(Box::new(Prog { ops: vec![Op::Ret { y: 0 }], args: vec![], tables: vec![], nvars: 8, np: 2, erased: false }));
                 rt.fns[target as usize].code = Some(p);
-                rt.entry[target as usize] = Entry::Ir(p);
+                rt.entry.set(target as usize, Entry::Ir(p));
                 let tail = ir(&mut rt, "captured_tail_apply", 2, vec![], vec![]);
                 let code = Code { params: vec![0, 1], nvars: 3, jps: vec![], body: Block {
                     instrs: vec![Instr::VDecl(2, Ty::Object, Expr::Ap(0, vec![Arg::Var(1)]))],
@@ -4603,7 +4769,7 @@ mod tests {
                 let p = Box::leak(Box::new(flatten(tail, code, &|_| None)));
                 assert!(matches!(p.ops[0], Op::TailAp { .. }));
                 rt.fns[tail as usize].code = Some(p);
-                rt.entry[tail as usize] = Entry::Ir(p);
+                rt.entry.set(tail as usize, Entry::Ir(p));
                 let parent = ir(&mut rt, "captured_tail_parent", 2, vec![
                     Op::Fap { x: 0, f: tail, a: 0, n: 2 }, Op::Ret { y: 0 },
                 ], vec![0, 1]);
@@ -4661,7 +4827,7 @@ mod tests {
             program.tables = vec![5, 1];
             let p = Box::leak(Box::new(program));
             rt.fns[f as usize].code = Some(p);
-            rt.entry[f as usize] = Entry::Ir(p);
+            rt.entry.set(f as usize, Entry::Ir(p));
             let parent = ir(&mut rt, "tail_closure_parent", 2, vec![
                 Op::Fap { x: 0, f, a: 0, n: 2 }, Op::Ret { y: 0 },
             ], vec![0, 1]);
@@ -4700,7 +4866,7 @@ mod tests {
                     head.ret = Ty::Object;
                     for param in &mut head.params { param.ty = Ty::Object; param.borrow = false; }
                     rt.fns[target as usize].kind = Kind::Prim(if borrowed { collect_borrowed } else { collect }, if borrowed { Own::Borrow } else { Own::Decl });
-                    rt.entry[target as usize] = Entry::Slow;
+                    rt.entry.set(target as usize, Entry::Slow);
                     let caller = ir(&mut rt, "apply_native_closure", count + 1, vec![], vec![]);
                     let caller_head = rt.fns[caller as usize].head.as_mut().unwrap();
                     caller_head.ret = Ty::Object;
@@ -4709,7 +4875,7 @@ mod tests {
                         else { Op::Ap { x: count + 1, c: 0, a: 0, n: count } };
                     let code = Box::leak(Box::new(Prog { ops: vec![op, Op::Ret { y: count + 1 }], args: (1..=count).collect(), tables: vec![], nvars: count + 2, np: count + 1, erased: false }));
                     rt.fns[caller as usize].code = Some(code);
-                    rt.entry[caller as usize] = Entry::Ir(code);
+                    rt.entry.set(caller as usize, Entry::Ir(code));
                     for _ in 0..2 {
                         let values: Vec<Obj> = (0..fixed + count).map(|i| Obj::string(&format!("value {i}"))).collect();
                         let closure = if count == 0 {
@@ -4754,7 +4920,7 @@ mod tests {
                     args: (0..n).collect(), tables: vec![], nvars: n + 2, np: n + 1, erased: false,
                 }));
                 rt.fns[caller as usize].code = Some(p);
-                rt.entry[caller as usize] = Entry::Ir(p);
+                rt.entry.set(caller as usize, Entry::Ir(p));
                 for extra in [1, 3] {
                     let target_head = rt.fns[target as usize].head.as_mut().unwrap();
                     target_head.params.resize((n + extra) as usize, Param { x: 0, borrow: false, ty: Ty::Object });
@@ -4807,7 +4973,7 @@ mod tests {
             program.tables = vec![5, 1];
             let p = Box::leak(Box::new(program));
             rt.fns[f as usize].code = Some(p);
-            rt.entry[f as usize] = Entry::Ir(p);
+            rt.entry.set(f as usize, Entry::Ir(p));
         }
         let root = ir(&mut rt, "tail_root", 1, vec![
             Op::Fap { x: 0, f: a, a: 0, n: 1 },
@@ -4834,7 +5000,7 @@ mod tests {
         }
         let leaf = ir(&mut rt, "tail_owned_check", 3, vec![], vec![]);
         rt.fns[leaf as usize].kind = Kind::Prim(check, Own::Borrow);
-        rt.entry[leaf as usize] = Entry::Slow;
+        rt.entry.set(leaf as usize, Entry::Slow);
         let b = ir(&mut rt, "tail_owned_b", 3, vec![
             Op::Fap { x: 6, f: leaf, a: 0, n: 3 },
             Op::Ret { y: 6 },
@@ -4842,7 +5008,7 @@ mod tests {
         let old = rt.fns[b as usize].code.unwrap();
         let p = Box::leak(Box::new(Prog { nvars: 7, erased: true, ops: old.ops.clone(), args: old.args.clone(), tables: vec![], np: 3 }));
         rt.fns[b as usize].code = Some(p);
-        rt.entry[b as usize] = Entry::Ir(p);
+        rt.entry.set(b as usize, Entry::Ir(p));
         let a = ir(&mut rt, "tail_owned_a", 1, vec![
             Op::Val { x: 1, v: 17 },
             Op::Tail { x: 0, f: b, a: 0, n: 3 },
@@ -4851,7 +5017,7 @@ mod tests {
         let old = rt.fns[a as usize].code.unwrap();
         let p = Box::leak(Box::new(Prog { erased: true, ops: old.ops.clone(), args: old.args.clone(), tables: vec![], nvars: 3, np: 1 }));
         rt.fns[a as usize].code = Some(p);
-        rt.entry[a as usize] = Entry::Ir(p);
+        rt.entry.set(a as usize, Entry::Ir(p));
         let root = ir(&mut rt, "tail_owned_root", 1, vec![
             Op::Fap { x: 0, f: a, a: 0, n: 1 },
             Op::Ret { y: 0 },
@@ -4997,7 +5163,7 @@ mod tests {
         let value = Obj::ctor::<0>(0, [], 0);
         value.mark_mt();
         let value_addr = value.into_raw() as u64;
-        owner.entry[f as usize] = Entry::ConstShared(value_addr);
+        owner.entry.set(f as usize, Entry::ConstShared(value_addr));
         let initialized = owner.initialized_constants();
 
         let mut reader = Rt::new(TestHost);
@@ -5326,7 +5492,7 @@ mod tests {
                     }};
                     let p = Box::leak(Box::new(flatten(f, code, &|_| None)));
                     rt.fns[f as usize].code = Some(p);
-                    rt.entry[f as usize] = Entry::Ir(p);
+                    rt.entry.set(f as usize, Entry::Ir(p));
                     for tag in [0, 1, 2, 255] {
                         let input = if object { bx(tag) as u64 } else { tag as u64 };
                         let result = rt.call(f, &[input]);
@@ -5356,7 +5522,7 @@ mod tests {
         rt.prim("sparse_sum", sum, Own::Borrow);
         let add = ir(&mut rt, "sparse_sum", 3, vec![], vec![]);
         rt.fns[add as usize].kind = Kind::Prim(sum, Own::Borrow);
-        rt.entry[add as usize] = Entry::Slow;
+        rt.entry.set(add as usize, Entry::Slow);
         let f = ir(&mut rt, "sparse_arguments", 2, vec![], vec![]);
         let code = Code {
             params: vec![100_000, 400_000], nvars: 1_000_000,
@@ -5373,7 +5539,7 @@ mod tests {
         };
         let p = Box::leak(Box::new(flatten(f, code, &|_| None)));
         rt.fns[f as usize].code = Some(p);
-        rt.entry[f as usize] = Entry::Ir(p);
+        rt.entry.set(f as usize, Entry::Ir(p));
         assert_eq!(rt.call(f, &[17, 25]).unwrap(), 42);
         assert_eq!(rt.stack.top, 0);
     }
@@ -5468,7 +5634,7 @@ mod tests {
         let target_prog = Box::leak(Box::new(flatten(target, target_code, &|_| None)));
         rt.fns[target as usize].kind = Kind::Ir;
         rt.fns[target as usize].code = Some(target_prog);
-        rt.entry[target as usize] = Entry::Ir(target_prog);
+        rt.entry.set(target as usize, Entry::Ir(target_prog));
 
         // Caller IR function: `caller(x, c) = c x` (closure `c` lives in slot 1, which `target`'s 2nd arg overwrites).
         let caller_name = Obj::<crate::views::Name>::of_str("Test.tailApCaller").persist();
@@ -5491,7 +5657,7 @@ mod tests {
         let caller_prog = Box::leak(Box::new(flatten(caller, caller_code, &|_| None)));
         rt.fns[caller as usize].kind = Kind::Ir;
         rt.fns[caller as usize].code = Some(caller_prog);
-        rt.entry[caller as usize] = Entry::Ir(caller_prog);
+        rt.entry.set(caller as usize, Entry::Ir(caller_prog));
 
         let closure = Obj::closure_of(target, 2, vec![Obj::scalar(11)]);
         let arg = Obj::scalar(42);

@@ -166,6 +166,9 @@ impl<T: Copy> MapPrefix<T> {
 /// A growable array of plain values in one reserved mapping, starting with a snapshot file's values mapped
 /// copy-on-write: the file is not copied, and appending never moves the values.
 pub struct MapVec<T: Copy, const CAP: usize = MAPVEC_CAP> {
+    base: Option<Arc<MapAllocation<T>>>,
+    base_ptr: *const T,
+    base_len: usize,
     mapping: Arc<MapAllocation<T>>,
     ptr: *mut T,
     len: Cell<usize>,
@@ -190,7 +193,27 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         let mapping = MapAllocation::reserve(CAP);
         let ptr = mapping.ptr;
         let len = mapping.map_file(file, CAP);
-        Self { mapping, ptr, len: Cell::new(len), published: Cell::new(0) }
+        Self { base: None, base_ptr: std::ptr::null(), base_len: 0, mapping, ptr, len: Cell::new(len), published: Cell::new(0) }
+    }
+
+    /// Freeze the inherited prefix as read-only and switch appends to a fresh per-lane mapping.
+    pub fn layer_for_lane(&mut self) {
+        assert!(self.base.is_none(), "a lane forked from a lane");
+        let base_len = self.len.get();
+        let own_cap = CAP.saturating_sub(base_len).max(1);
+        let fresh = MapAllocation::reserve(own_cap);
+        let fresh_ptr = fresh.ptr;
+        let old = std::mem::replace(&mut self.mapping, fresh);
+        self.base_ptr = old.ptr;
+        self.base = Some(old);
+        self.base_len = base_len;
+        self.ptr = fresh_ptr;
+        self.published.set(self.published.get().max(base_len));
+    }
+
+    #[inline]
+    pub fn base_len(&self) -> usize {
+        self.base_len
     }
 
     #[inline]
@@ -210,8 +233,10 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
 
     #[inline(always)]
     fn write_at(&self, start: usize, xs: &[T]) {
-        // SAFETY: every caller verifies `start..start + xs.len()` lies within `0..CAP` and does not alias live borrows.
-        unsafe { std::ptr::copy_nonoverlapping(xs.as_ptr(), self.ptr.add(start), xs.len()) };
+        debug_assert!(start >= self.base_len);
+        let off = start - self.base_len;
+        // SAFETY: every caller verifies `start..start + xs.len()` lies within `base_len..CAP` and does not alias live borrows.
+        unsafe { std::ptr::copy_nonoverlapping(xs.as_ptr(), self.ptr.add(off), xs.len()) };
     }
 
     /// Append `x` through a shared reference. Sound because the backing mmap reservation never moves
@@ -234,13 +259,42 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
     }
 
     #[inline(always)]
+    pub fn get(&self, i: usize) -> Option<&T> {
+        if i >= self.len.get() {
+            return None;
+        }
+        if i < self.base_len {
+            // SAFETY: `0..self.base_len` is initialized and immutable in `self.base`.
+            Some(unsafe { &*self.base_ptr.add(i) })
+        } else {
+            // SAFETY: `self.base_len..self.len.get()` is initialized in `self.mapping`.
+            Some(unsafe { &*self.ptr.add(i - self.base_len) })
+        }
+    }
+
+    #[inline(always)]
+    pub fn slice_range(&self, start: usize, end: usize) -> &[T] {
+        assert!(start <= end && end <= self.len.get());
+        if end <= self.base_len {
+            // SAFETY: `start..end` lies within the immutable `base` prefix.
+            unsafe { std::slice::from_raw_parts(self.base_ptr.add(start), end - start) }
+        } else {
+            assert!(start >= self.base_len, "slice crosses MapVec lane boundary ({start}..{end}, base={})", self.base_len);
+            // SAFETY: `start - base_len .. end - base_len` lies within initialized `self.mapping`.
+            unsafe { std::slice::from_raw_parts(self.ptr.add(start - self.base_len), end - start) }
+        }
+    }
+
+    #[inline(always)]
     pub fn as_slice(&self) -> &[T] {
+        assert_eq!(self.base_len, 0, "as_slice called on lane-layered MapVec");
         // SAFETY: `0..self.len.get()` has been initialized and is never moved.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len.get()) }
     }
 
     /// Keep a prefix initialized and immutable for the lifetime of the returned view.
     pub fn publish_prefix(&self, len: usize) -> MapPrefix<T> {
+        assert_eq!(self.base_len, 0, "publish_prefix called on lane-layered MapVec");
         assert!(len <= self.len.get());
         self.published.set(self.published.get().max(len));
         MapPrefix { mapping: self.mapping.clone(), len }
@@ -262,15 +316,15 @@ impl<T: Copy, const CAP: usize> Default for MapVec<T, CAP> {
     fn default() -> Self {
         let mapping = MapAllocation::reserve(CAP);
         let ptr = mapping.ptr;
-        Self { mapping, ptr, len: Cell::new(0), published: Cell::new(0) }
+        Self { base: None, base_ptr: std::ptr::null(), base_len: 0, mapping, ptr, len: Cell::new(0), published: Cell::new(0) }
     }
 }
 
 impl<T: Copy, const CAP: usize> std::ops::Index<usize> for MapVec<T, CAP> {
     type Output = T;
-    #[inline]
+    #[inline(always)]
     fn index(&self, i: usize) -> &T {
-        &self.as_slice()[i]
+        self.get(i).expect("MapVec index out of bounds")
     }
 }
 
@@ -278,6 +332,9 @@ impl<T: Copy, const CAP: usize> std::ops::Index<usize> for MapVec<T, CAP> {
 /// reclaimed, and an append-only persistent segment starting at `LOCAL_CAP`, so one index space
 /// covers both.
 pub struct Slab<T: Copy, const LOCAL_CAP: usize> {
+    base_mapping: Option<Arc<MapAllocation<T>>>,
+    base_ptr: *const T,
+    base_plen: usize,
     mapping: Arc<MapAllocation<T>>,
     ptr: *mut T,
     len: usize,
@@ -305,7 +362,33 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         let cap = LOCAL_CAP.checked_add(persistent_capacity).expect("slab capacity overflow");
         let mapping = MapAllocation::reserve(cap);
         let ptr = mapping.ptr;
-        Self { mapping, ptr, len: 0, plen: Cell::new(0), persistent_capacity, truncated: 0 }
+        Self { base_mapping: None, base_ptr: std::ptr::null(), base_plen: 0, mapping, ptr, len: 0, plen: Cell::new(0), persistent_capacity, truncated: 0 }
+    }
+
+    /// Freeze the inherited persisted segment as read-only and switch both the local segment and
+    /// new persisted entries to a fresh per-lane mapping.
+    pub fn layer_for_lane(&mut self) {
+        assert!(self.base_mapping.is_none(), "a lane forked from a lane");
+        let base_plen = self.plen.get();
+        let own_pcap = self.persistent_capacity.saturating_sub(base_plen).max(1);
+        let cap = LOCAL_CAP.checked_add(own_pcap).expect("lane slab capacity overflow");
+        let fresh = MapAllocation::reserve(cap);
+        let fresh_ptr = fresh.ptr;
+        let old = std::mem::replace(&mut self.mapping, fresh);
+        if self.len > 0 {
+            // SAFETY: `self.len <= LOCAL_CAP` elements are initialized in `old` and fit in `fresh`.
+            unsafe { std::ptr::copy_nonoverlapping(old.ptr, fresh_ptr, self.len); }
+        }
+        self.base_ptr = old.ptr;
+        self.base_mapping = Some(old);
+        self.base_plen = base_plen;
+        self.ptr = fresh_ptr;
+        self.truncated = 0;
+    }
+
+    #[inline(always)]
+    pub fn base_plen(&self) -> usize {
+        self.base_plen
     }
 
     #[inline(always)]
@@ -323,7 +406,19 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
     #[inline(always)]
     pub fn at(&self, i: usize) -> &T {
         debug_assert!(i < self.len || (i >= LOCAL_CAP && i < LOCAL_CAP + self.plen.get()));
-        &self.slice(i, 1)[0]
+        if i < LOCAL_CAP {
+            // SAFETY: `i < self.len` in the lane/local mapping.
+            unsafe { &*self.ptr.add(i) }
+        } else {
+            let p = i - LOCAL_CAP;
+            if p < self.base_plen {
+                // SAFETY: `p < self.base_plen` in the immutable base mapping.
+                unsafe { &*self.base_ptr.add(LOCAL_CAP + p) }
+            } else {
+                // SAFETY: `p - self.base_plen < self.plen - self.base_plen` in the own mapping.
+                unsafe { &*self.ptr.add(LOCAL_CAP + (p - self.base_plen)) }
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -373,10 +468,38 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
 
     #[inline(always)]
     pub fn persisted(&self) -> &[T] {
+        assert_eq!(self.base_plen, 0, "persisted() called on lane-layered Slab");
         self.slice(LOCAL_CAP, self.plen.get())
     }
 
+    #[inline(always)]
+    pub fn zygote_persisted(&self) -> &[T] {
+        if self.base_plen == 0 {
+            &[]
+        } else {
+            // SAFETY: `0..self.base_plen` is initialized and immutable in `self.base_mapping`.
+            unsafe { std::slice::from_raw_parts(self.base_ptr.add(LOCAL_CAP), self.base_plen) }
+        }
+    }
+
+    #[inline(always)]
+    pub fn own_persisted(&self) -> &[T] {
+        self.slice(LOCAL_CAP, self.plen.get() - self.base_plen)
+    }
+
+    /// A slice covering persisted entries starting at global persisted index `from`, lying wholly in either
+    /// the frozen zygote segment (`from < base_plen`) or the lane's own segment (`from >= base_plen`).
+    #[inline(always)]
+    pub fn persisted_from(&self, from: usize) -> &[T] {
+        if from < self.base_plen {
+            &self.zygote_persisted()[from..]
+        } else {
+            &self.own_persisted()[from - self.base_plen..]
+        }
+    }
+
     pub fn persisted_prefix(&self) -> PersistedSlab<T, LOCAL_CAP> {
+        assert_eq!(self.base_plen, 0, "persisted_prefix() called on lane-layered Slab");
         PersistedSlab { mapping: self.mapping.clone(), len: self.plen.get() }
     }
 
@@ -385,12 +508,12 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
     }
 
     /// Append `x` to the persistent segment through `&self`. Sound because the slab is a fixed
-    /// mmap reservation and writes occur strictly past `LOCAL_CAP + plen`.
+    /// mmap reservation and writes occur strictly past `LOCAL_CAP + (plen - base_plen)`.
     #[inline(always)]
     pub fn persist_shared(&self, x: T) {
         let plen = self.plen.get();
         debug_assert!(plen < self.persistent_capacity);
-        self.write_one(LOCAL_CAP + plen, x);
+        self.write_one(LOCAL_CAP + (plen - self.base_plen), x);
         self.plen.set(plen + 1);
     }
 }
@@ -447,9 +570,18 @@ impl StrTable {
         self.ends.is_empty()
     }
 
+    pub fn layer_for_lane(&mut self) {
+        self.bytes.layer_for_lane();
+        self.ends.layer_for_lane();
+    }
+
     #[inline(always)]
     pub fn get(&self, id: u32) -> &str {
-        unchecked_entry(self.bytes.as_slice(), self.ends.as_slice(), id)
+        let start = if id == 0 { 0 } else { self.ends[id as usize - 1] } as usize;
+        let end = self.ends[id as usize] as usize;
+        let bytes = self.bytes.slice_range(start, end);
+        // SAFETY: every entry in `StrTable` is pushed from `&str` or validated on load.
+        unsafe { std::str::from_utf8_unchecked(bytes) }
     }
 
     /// Append `s` and return its new id.

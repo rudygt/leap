@@ -435,9 +435,42 @@ impl From<DeclHead> for Head {
     }
 }
 
+thread_local! {
+    static LANE_FROZEN_HEADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LANE_HEAD_CACHE: std::cell::RefCell<rustc_hash::FxHashMap<usize, &'static DeclHead>> =
+        std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+}
+
+/// Freeze inherited `Head::decoded` `OnceLock`s in a forked lane so lazy signature decodes go into a
+/// lane-local side cache instead of writing into inherited zygote pages.
+pub(crate) fn freeze_heads_for_lane() {
+    LANE_FROZEN_HEADS.set(true);
+    LANE_HEAD_CACHE.with(|c| {
+        let old = std::mem::take(&mut *c.borrow_mut());
+        std::mem::forget(old);
+    });
+}
+
 impl std::ops::Deref for Head {
     type Target = DeclHead;
     fn deref(&self) -> &DeclHead {
+        if let Some(h) = self.decoded.get() {
+            return h;
+        }
+        if LANE_FROZEN_HEADS.get()
+            && let HeadSource::Image(d) | HeadSource::Packed { decl: d, .. } = &self.source
+        {
+            let key = d.addr();
+            return LANE_HEAD_CACHE.with(|cache| {
+                if let Some(&h) = cache.borrow().get(&key) {
+                    return h;
+                }
+                crate::learned::note_decoded(*d);
+                let leaked: &'static DeclHead = Box::leak(Box::new(self.decode_uncached()));
+                cache.borrow_mut().insert(key, leaked);
+                leaked
+            });
+        }
         self.decoded.get_or_init(|| {
             if let Some(d) = self.source() {
                 crate::learned::note_decoded(d);
@@ -449,7 +482,9 @@ impl std::ops::Deref for Head {
 
 impl std::ops::DerefMut for Head {
     fn deref_mut(&mut self) -> &mut DeclHead {
-        let _ = std::ops::Deref::deref(self);
+        if self.decoded.get().is_none() {
+            let _ = self.decoded.set(std::sync::Arc::new(self.decode_uncached()));
+        }
         std::sync::Arc::make_mut(self.decoded.get_mut().expect("decoded signature"))
     }
 }

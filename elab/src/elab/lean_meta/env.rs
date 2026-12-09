@@ -115,16 +115,24 @@ pub(super) struct ModuleNames {
 /// Interned persistent extension names for compact per-module entry tables (`Exts::module_entries`).
 #[derive(Default)]
 pub(super) struct ExtNames {
+    zygote_ids: FxHashMap<Box<str>, u16>,
+    zygote_names: Vec<Box<str>>,
     ids: FxHashMap<Box<str>, u16>,
     names: Vec<Box<str>>,
 }
 
 impl ExtNames {
+    fn layer_for_lane(&mut self) {
+        assert!(self.zygote_names.is_empty(), "a lane forked from a lane");
+        self.zygote_ids = std::mem::take(&mut self.ids);
+        self.zygote_names = std::mem::take(&mut self.names);
+    }
+
     fn intern(&mut self, name: &str) -> u16 {
-        if let Some(&id) = self.ids.get(name) {
+        if let Some(&id) = self.zygote_ids.get(name).or_else(|| self.ids.get(name)) {
             return id;
         }
-        let id = u16::try_from(self.names.len()).expect("extension name id fits in u16");
+        let id = u16::try_from(self.zygote_names.len() + self.names.len()).expect("extension name id fits in u16");
         let owned: Box<str> = name.into();
         self.ids.insert(owned.clone(), id);
         self.names.push(owned);
@@ -133,17 +141,22 @@ impl ExtNames {
 
     #[inline]
     pub(super) fn get(&self, name: &str) -> Option<u16> {
-        self.ids.get(name).copied()
+        self.zygote_ids.get(name).or_else(|| self.ids.get(name)).copied()
     }
 
     #[inline]
     pub(super) fn name(&self, id: u16) -> &str {
-        &self.names[id as usize]
+        let i = id as usize;
+        if i < self.zygote_names.len() {
+            &self.zygote_names[i]
+        } else {
+            &self.names[i - self.zygote_names.len()]
+        }
     }
 
     #[inline]
     pub(super) fn len(&self) -> usize {
-        self.names.len()
+        self.zygote_names.len() + self.names.len()
     }
 }
 
@@ -1056,6 +1069,7 @@ pub struct Exts {
     pub(super) lazy_values: super::lazy_value::LazyValues,
     /// Persistent lasting `K_EXPR` handles for lazy constant-type roots first resolved in another runtime.
     pub(super) foreign_lazy_types: FxHashMap<usize, lean_rt::obj::Ref<'static>>,
+    pub(super) lane_lazy_values: FxHashMap<usize, lean_rt::obj::Persistent>,
     /// The simp theorem tries' lazy root subtrees (`K_LAZY_TRIE`).
     pub(in crate::elab::lean_meta) lazy_tries: super::simp::trie::lazy::LazyTries,
     /// Two-level lazy-bucket cache for `Lean.Meta.LibrarySearch`.
@@ -1238,9 +1252,68 @@ impl Exts {
         &self.mapped_build_regions
     }
 
+    pub fn freeze_for_fork(&mut self, visited: &mut rustc_hash::FxHashSet<usize>) {
+        use lean_rt::obj::{freeze_ref, freeze_root};
+        self.realizations.objects_mut().freeze_for_fork(visited);
+        for v in self.base.values() { freeze_root(v, visited); }
+        for ver in &self.versions {
+            for v in ver.values() { freeze_root(v, visited); }
+        }
+        for v in self.empty_import_states.values() { freeze_root(v, visited); }
+        for v in self.dependency_states.values() { freeze_root(v, visited); }
+        for v in self.source_map_states.values() { freeze_root(v, visited); }
+        for v in self.imported_states.values() { freeze_root(v, visited); }
+        for sc in self.scoped_imports.values() {
+            freeze_root(&sc.descr, visited);
+            freeze_root(&sc.template, visited);
+            for (a, b) in sc.states.values() {
+                freeze_root(a, visited);
+                freeze_root(b, visited);
+            }
+            for f in sc.finalized.values() { freeze_root(f, visited); }
+        }
+        if let Some(m) = &self.scoped_descrs {
+            for (a, b) in m.values() {
+                freeze_root(a, visited);
+                freeze_root(b, visited);
+            }
+        }
+        for entry in self.record_takers.values().flatten() {
+            freeze_root(&entry.0, visited);
+        }
+        for v in self.cached_parser_decodes.values() { freeze_root(v, visited); }
+        if let Some((_, a, b, c)) = &self.zygote_parser_decode {
+            freeze_root(a, visited);
+            freeze_root(b, visited);
+            freeze_root(c, visited);
+        }
+        for v in self.build_data.values() { freeze_root(v, visited); }
+        for v in self.ir_states.values() { freeze_root(v, visited); }
+        for v in self.server_states.values() { freeze_root(v, visited); }
+        for (_, v) in self.consts.values() { freeze_root(v, visited); }
+        for v in self.imported_consts.values() { freeze_root(v, visited); }
+        for v in self.public_axioms.values() { freeze_root(v, visited); }
+        for &r in self.module_data_objects.values() { freeze_ref(r, visited); }
+        for &(_, r, _) in &self.entry_sources { freeze_ref(r, visited); }
+        for &r in self.imported_modules.values() { freeze_ref(r, visited); }
+        for &r in self.build_ir_cache.values() { freeze_ref(r, visited); }
+        for parts in self.module_entries.values() {
+            for part in parts {
+                for &(_, r) in part.iter() { freeze_ref(r, visited); }
+            }
+        }
+        for v in &self.async_views { freeze_root(v, visited); }
+        if let Some(r) = self.class_extension { freeze_ref(r, visited); }
+        for &r in self.eval_scoped.values() { freeze_ref(r, visited); }
+    }
+
     pub fn layer_for_lane(&mut self) {
         self.lane_mode = true;
         std::mem::forget(self.project_ext_index.take());
+        self.ext_names.layer_for_lane();
+        self.lazy_tries.layer_for_lane();
+        let old_imp_states = std::mem::take(&mut self.imported_states);
+        std::mem::forget(old_imp_states);
         self.ir_owners.layer_for_lane();
         self.imported_modules.layer_for_lane();
         self.build_data.layer_for_lane();
@@ -1256,6 +1329,10 @@ impl Exts {
         self.module_ir_entries.layer_for_lane();
         self.pending_module_ir.layer_for_lane();
         self.realizations.objects_mut().layer_for_lane();
+        self.compiler_entries.layer_for_lane();
+        let old_foreign = std::mem::take(&mut self.foreign_lazy_types);
+        let old_lane_lazy = std::mem::take(&mut self.lane_lazy_values);
+        std::mem::forget((old_foreign, old_lane_lazy));
         std::mem::forget(self.library_search.take());
     }
 
@@ -10791,10 +10868,17 @@ pub fn run_initializers<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<Result<()
     // Extensions the initializers registered (`registerSimpleScopedEnvExtension`, `register_simp_attr`'s simp and
     // simproc sets) are recorded, decoded and layered as those registered at startup.
     if registered_extensions(rt)? != registered {
-        rt.host.record_exts = None;
-        rt.host.exts.decoded = None;
-        rt.host.exts.scoped_descrs = None;
-        rt.host.exts.record_takers.clear();
+        if rt.host.exts.lane_mode {
+            std::mem::forget(rt.host.record_exts.take());
+            std::mem::forget(rt.host.exts.decoded.take());
+            std::mem::forget(rt.host.exts.scoped_descrs.take());
+            std::mem::forget(std::mem::take(&mut rt.host.exts.record_takers));
+        } else {
+            rt.host.record_exts = None;
+            rt.host.exts.decoded = None;
+            rt.host.exts.scoped_descrs = None;
+            rt.host.exts.record_takers.clear();
+        }
     }
     // `updateEnvAttributes`: the attributes they registered join `attributeExtension`'s state, which its
     // `addImportedFn` takes from `attributeMapRef`.

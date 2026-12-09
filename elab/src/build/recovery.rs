@@ -454,8 +454,10 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
         *watch = Watch { oom_before, kernel: kernel.as_ref().map(|k| k.1), ..Watch::default() };
         let (done_read, done_write) = std::io::pipe().expect("a lane's pipe");
         super::memory::collapse_heap();
+        leap_sys::write_watch::before_fork();
         match fork_child("a lane") {
             Forked::Child => {
+                leap_sys::write_watch::in_child_reset();
                 IN_LANE.store(true, std::sync::atomic::Ordering::Relaxed);
                 if externs_stale {
                     crate::elab::lean_meta::mark_externs_stale();
@@ -478,6 +480,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
             }
             Forked::Parent(pid, pidfd) => {
                 drop(done_write);
+                leap_sys::write_watch::arm_zygote();
                 running.insert(pid, LaneProcess { lane: i, pidfd, done: Some(done_read) });
                 None
             }
@@ -509,6 +512,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
         // Between processes: take what the ended lanes learned, reap any exiting lanes that finished, and fork a lane
         // for each ready module the memory admits whose imports are installed; then install what the lanes published,
         // pausing immediately whenever an exiting lane is reaped or another finishes.
+        leap_sys::write_watch::set_phase(1);
         zygote.drain();
         zygote.poll_restages();
         zygote.emit_progress();
@@ -518,6 +522,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
         let mut oom_batch: Option<Option<u64>> = None;
         for round in 0..2 {
             if round == 1 {
+                leap_sys::write_watch::set_phase(2);
                 install_paused = zygote.install(&mut || reap_leaving(&mut leaving, &mut idle));
                 if let Some(path) = &census {
                     if installs % 1000 == 0 { zygote.census(path, installs); }
@@ -530,6 +535,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                 }
                 reap_leaving(&mut leaving, &mut idle);
             }
+            leap_sys::write_watch::set_phase(3);
             while let Some(&i) = idle.first() {
                 if !super::checkpoint::admits_another(running.len()) {
                     if !held_back { eprintln!("the build holds lanes back: memory is short"); }
@@ -554,6 +560,9 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
         // Every lane between processes with none ready, or ended for good: what is left unpublished, no lane can build.
         // The processes that said they are done are reaped first.
         if running.is_empty() && leaving.is_empty() {
+            if leap_sys::write_watch::mode().watch_zygote() {
+                leap_sys::write_watch::finish_and_append_jsonl(&lanes.root.join("write-watch-zygote.jsonl"), "zygote");
+            }
             zygote.emit_progress();
             assert!(idle.is_empty() || zygote.done(), "no lane running and no module ready while some are unpublished");
             for i in idle { codes[i].get_or_insert(0); }

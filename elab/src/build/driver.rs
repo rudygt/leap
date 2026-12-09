@@ -660,6 +660,7 @@ fn build_with(
             return Some(0);
         }
         let track_mem = std::env::var_os("LEAP_PROFILE_BUILD").is_some() || !matches!(inputs, super::Inputs::Plan { .. });
+        zygote.freeze_for_fork();
         let index = match recovery::fork_lanes(lanes, out, shared, track_mem, &mut zygote) {
             recovery::Fork::Parent(code) => {
                 // The lanes handed the zygote what they prepared and resolved: it keeps them for later runs.
@@ -681,10 +682,13 @@ fn build_with(
         zygote.forget_in_lane();
         // The lane: its own counters, persisted terms, recovery state, sampler and kernel worker, and its plan.
         crate::instr::after_fork();
+        // Isolate post-fork mimalloc allocations in a fresh heap first so every subsequent lane allocation
+        // (including `obj::after_fork()`'s fresh `IMMUTABLE_RANGES` copy) lands on fresh OS pages.
+        crate::elab::allocator_after_fork();
         // Small objects from chunks of the lane's own: a lane that filled the inherited chunks' free cells would copy them.
         lean_rt::obj::after_fork();
-        // Isolate post-fork mimalloc allocations in a fresh arena so lanes do not CoW-dirty inherited zygote slabs.
-        crate::elab::allocator_after_fork();
+        leap_sys::write_watch::set_phase(0);
+        leap_sys::write_watch::arm_lane();
         cx.e.m.info.layer_for_lane();
         cx.e.m.xcache.freeze_for_lane();
         cx.e.m.env.layer_for_lane();
@@ -709,11 +713,12 @@ fn build_with(
             match crate::kernel::worker::BuildKernel::connect(&name) {
                 Ok(mut kernel) => {
                     let extra = std::mem::take(&mut cx.e.m.kernel_lane_extra);
-                    for (native, at) in extra {
-                        kernel.import_section(native, at).unwrap_or_else(|reason| {
+                    for (native, at) in &extra {
+                        kernel.import_section(native.clone(), at.clone()).unwrap_or_else(|reason| {
                             panic!("{}: replaying pending kernel import: {reason}", crate::kernel::worker::LOST_IDLE);
                         });
                     }
+                    std::mem::forget(extra);
                     cx.e.m.kernel = Some(kernel);
                 }
                 Err(reason) => panic!("{}: {reason}", crate::kernel::worker::LOST_IDLE),
@@ -739,6 +744,7 @@ fn build_with(
     let mut sequential = if stripe.is_some() && lane.is_some() { Vec::new() } else { order.clone() }.into_iter();
     // The module this process built last: a lane's process leaves what it learned under its name.
     let mut built_module: Option<String> = None;
+    leap_sys::write_watch::set_phase(1);
     while let Some(k) = match (&stripe, &mut lane) { (Some(stripe), Some(lane)) => lane.next(stripe), _ => sequential.next() } {
         let m = &layout.names[k];
         let project_imports = || layout.imports[k].iter().map(|&(j, _)| j).filter(|&j| j >= layout.deps);
@@ -1070,6 +1076,7 @@ fn build_with(
         // `LEAP_PROFILE_META`'s profile of the module's interpreted Lean code.
         crate::elab::lean_meta::report_profile::<crate::meta::Meta>();
     }
+    leap_sys::write_watch::set_phase(2);
     status.flush().expect("write status");
     drop(status);
     if save_lane_learning && recovery::in_lane() && let (Some(stripe), Some(m)) = (&stripe, &built_module) {
@@ -1129,6 +1136,9 @@ fn build_with(
         eprintln!("runtime small objects: {reserved} bytes reserved, {live} bytes live");
     }
     // A lane's process builds the one module its zygote claimed for it: the lane's next runs in a process forked afresh.
+    if recovery::in_lane() && leap_sys::write_watch::mode().watch_lane() {
+        leap_sys::write_watch::finish_and_append_jsonl(&out.join("write-watch.jsonl"), built_module.as_deref().unwrap_or("lane"));
+    }
     if recovery::in_lane() { recovery::end_lane(recovery::NEXT_MODULE); }
     None
 }

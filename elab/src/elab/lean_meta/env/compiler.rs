@@ -60,7 +60,7 @@ impl CompilerMemo {
 /// Imported entry arrays are immutable. Retaining them also makes their addresses stable cache keys.
 #[derive(Default)]
 pub(super) struct Entries {
-    by_array: FxHashMap<(usize, bool), Index>,
+    by_array: crate::shared::LaneMap<(usize, bool), Index>,
     mod_key: Option<Name>,
     arrays: Vec<State>,
     by_mod: FxHashMap<(usize, usize), (Option<u32>, Option<u32>)>,
@@ -68,6 +68,15 @@ pub(super) struct Entries {
 }
 
 impl Entries {
+    pub(super) fn layer_for_lane(&mut self) {
+        self.by_array.layer_for_lane();
+        self.mod_key = None;
+        let old_arrays = std::mem::take(&mut self.arrays);
+        let old_by_mod = std::mem::take(&mut self.by_mod);
+        let old_memo = std::mem::replace(&mut self.imported_memo, CompilerMemo::default());
+        std::mem::forget((old_arrays, old_by_mod, old_memo));
+    }
+
     pub(super) fn clear_module_cache(&mut self) {
         self.mod_key = None;
         self.arrays.clear();
@@ -95,15 +104,17 @@ impl Entries {
             }
             return None;
         }
-        let index = self.by_array.entry((array.addr(), signature)).or_insert_with(|| {
+        let key = (array.addr(), signature);
+        if self.by_array.get(&key).is_none() {
             let mut names = NameMap::default();
             for i in 0..len {
                 let entry = array.array_get(i);
                 let sig = if signature { entry } else { entry.field(0) };
                 names.insert(NameKey::from_any(sig.field(0)), i);
             }
-            Index { array: State::of(array), names }
-        });
+            self.by_array.insert(key, Index { array: State::of(array), names });
+        }
+        let index = self.by_array.get(&key).unwrap();
         let &i = index.names.get(&NameRef::from_any(name))?;
         Some(index.array.ref_handle().array_get(i).to_owned())
     }
@@ -121,15 +132,17 @@ impl Entries {
             }
             return None;
         }
-        let index = self.by_array.entry((array.addr(), signature)).or_insert_with(|| {
+        let key = (array.addr(), signature);
+        if self.by_array.get(&key).is_none() {
             let mut names = NameMap::default();
             for i in 0..len {
                 let entry = array.array_get(i);
                 let sig = if signature { entry } else { entry.field(0) };
                 names.insert(NameKey::from_any(sig.field(0)), i);
             }
-            Index { array: State::of(array), names }
-        });
+            self.by_array.insert(key, Index { array: State::of(array), names });
+        }
+        let index = self.by_array.get(&key).unwrap();
         let &i = index.names.get(&NameRef::from_any(name))?;
         Some(index.array.ref_handle().array_get(i).to_owned())
     }

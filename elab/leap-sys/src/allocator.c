@@ -7,22 +7,10 @@ void leap_configure_build_allocator(void) {
 }
 
 void leap_allocator_after_fork(void) {
-    mi_arena_id_t arena = 0;
-    mi_heap_t* h = NULL;
-    static const size_t sizes[] = {
-        8ULL * 1024 * 1024 * 1024,
-        4ULL * 1024 * 1024 * 1024,
-        1ULL * 1024 * 1024 * 1024,
-    };
-    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
-        if (mi_reserve_os_memory_ex(sizes[i], false, false, true, &arena) == 0) {
-            h = mi_heap_new_in_arena(arena);
-            if (h != NULL) break;
-        }
-    }
-    if (h == NULL) {
-        h = mi_heap_new();
-    }
+    // Disallow carving new pages from inherited zygote arenas so post-fork allocations and
+    // internal allocator metadata come from fresh OS mappings with zero CoW faults on the zygote heap.
+    mi_option_set(mi_option_disallow_arena_alloc, 1);
+    mi_heap_t* h = mi_heap_new();
     if (h != NULL) {
         mi_theap_t* t = mi_heap_theap(h);
         if (t != NULL) {

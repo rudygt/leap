@@ -669,6 +669,12 @@ pub(crate) fn artifact_hash(id: u32) -> crate::artifact::Hash {
 /// A mapped artifact's `Section::Constants`, held for on-demand constant, `wf`, `structural`, and proof decoding.
 type LaneMemos = std::cell::RefCell<rustc_hash::FxHashMap<u32, Box<crate::build::const_section::DecodeMemo>>>;
 
+thread_local! {
+    static LANE_MAPPED_FROZEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LANE_MAPPED_SLICES: std::cell::RefCell<rustc_hash::FxHashMap<usize, &'static MappedSlice>> = std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+    static LANE_MAPPED_LAYOUTS: std::cell::RefCell<rustc_hash::FxHashMap<usize, crate::build::const_section::ConstSectionLayout>> = std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+}
+
 pub struct MappedModule {
     backing: MappedBacking,
     /// The hash naming the artifact the section is part of.
@@ -710,6 +716,21 @@ impl MappedModule {
         match &self.backing {
             MappedBacking::Eager(s) => s.data(),
             MappedBacking::Deferred { path, offset, len, slice } => {
+                if let Some(s) = slice.get() {
+                    return s.data();
+                }
+                if LANE_MAPPED_FROZEN.with(|f| f.get()) {
+                    let key = self as *const Self as usize;
+                    let s: &'static MappedSlice = LANE_MAPPED_SLICES.with(|m| {
+                        let mut m = m.borrow_mut();
+                        *m.entry(key).or_insert_with(|| {
+                            let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("open lazy dependency artifact {}: {e}", path.display()));
+                            let mapped = map_const_slice(&file, *offset, *len).unwrap_or_else(|e| panic!("map lazy dependency artifact {}: {e}", path.display()));
+                            Box::leak(Box::new(mapped))
+                        })
+                    });
+                    return s.data();
+                }
                 slice.get_or_init(|| {
                     let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("open lazy dependency artifact {}: {e}", path.display()));
                     map_const_slice(&file, *offset, *len).unwrap_or_else(|e| panic!("map lazy dependency artifact {}: {e}", path.display()))
@@ -731,9 +752,20 @@ impl MappedModule {
 
     pub(crate) fn section(&self) -> crate::build::const_section::ConstSection<'_> {
         let data = self.data();
-        let layout = *self.layout.get_or_init(|| {
-            crate::build::const_section::ConstSectionLayout::parse(data).expect("mapped constants section")
-        });
+        let layout = if let Some(&l) = self.layout.get() {
+            l
+        } else if LANE_MAPPED_FROZEN.with(|f| f.get()) {
+            let key = self as *const Self as usize;
+            LANE_MAPPED_LAYOUTS.with(|m| {
+                *m.borrow_mut().entry(key).or_insert_with(|| {
+                    crate::build::const_section::ConstSectionLayout::parse(data).expect("mapped constants section")
+                })
+            })
+        } else {
+            *self.layout.get_or_init(|| {
+                crate::build::const_section::ConstSectionLayout::parse(data).expect("mapped constants section")
+            })
+        };
         crate::build::const_section::ConstSection::from_layout(data, layout)
     }
 
@@ -1247,6 +1279,7 @@ impl Env {
 
     /// Enable per-lane side caches for lazy decoding after `fork()` so lanes do not CoW inherited zygote slot arrays.
     pub fn layer_for_lane(&mut self) {
+        LANE_MAPPED_FROZEN.with(|f| f.set(true));
         self.lane_decoded = Some(LaneSlotCache::with_len(self.len()));
         self.lane_memos = Some(Default::default());
         self.lane_wf = Some(LaneCache::new());

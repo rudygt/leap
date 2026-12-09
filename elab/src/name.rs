@@ -156,6 +156,9 @@ impl Names {
     /// under fresh ones the lane adds to, so that its interning writes no page it shares with the zygote.
     pub(crate) fn layer_for_lane(&mut self) {
         assert!(self.zygote_map.is_empty() && self.zygote_str_map.is_empty(), "a lane forked from a lane");
+        self.nodes.layer_for_lane();
+        self.depth.layer_for_lane();
+        self.syms.layer_for_lane();
         self.zygote_map = std::mem::take(self.map.get_mut());
         self.zygote_str_map = std::mem::take(self.str_map.get_mut());
         self.of_map.layer_for_lane();

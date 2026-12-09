@@ -116,6 +116,9 @@ impl Published {
     fn layer_for_lane(&mut self) {
         assert!(self.zygote_nodes.is_empty(), "a lane forked from a lane");
         self.zygote_nodes = std::mem::take(&mut self.nodes);
+        let old_path = std::mem::take(&mut self.path);
+        let old_open = std::mem::take(&mut self.open);
+        std::mem::forget((old_path, old_open));
         self.live_after_sweep = 0;
     }
 
@@ -486,8 +489,21 @@ impl Objects {
         }
     }
 
+    pub(crate) fn freeze_for_fork(&self, visited: &mut rustc_hash::FxHashSet<usize>) {
+        for r in self.published.zygote_nodes.iter().chain(self.published.nodes.iter()) {
+            lean_rt::obj::freeze_root(r, visited);
+        }
+    }
+
     pub(crate) fn layer_for_lane(&mut self) {
+        self.persistent.layer_for_lane();
         self.published.layer_for_lane();
+        let old_stable = std::mem::take(&mut self.stable);
+        let old_versions = std::mem::take(&mut self.versions);
+        let old_owned_versions = std::mem::take(&mut self.owned_versions);
+        let old_owned_states = std::mem::take(&mut self.owned_states);
+        let old_handoff = std::mem::take(&mut self.handoff_pure);
+        std::mem::forget((old_stable, old_versions, old_owned_versions, old_owned_states, old_handoff));
     }
 
     pub(crate) fn end_declaration(&mut self) {
