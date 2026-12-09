@@ -104,6 +104,8 @@ pub struct NativeCtx {
     /// The runtime thread's `impure_epoch` counter (`obj::impure_epoch`), which native code increments when
     /// allocating an `ST.Ref` inline.
     pub impure: *mut u64,
+    /// `alloc_closure(fun, arity, fixed)`: allocate a closure cell with header/fun/arity/fixed initialized.
+    pub alloc_closure: extern "C" fn(u64, u64, u64) -> u64,
 }
 
 /// A function's native code: the entry native code calls (`tailcc`, the context then the arguments as words) and the
@@ -568,12 +570,10 @@ pub(super) unsafe extern "C" fn n_apply<H: Host>(ctx: *mut NativeCtx, c: Obj, ar
         let a = std::slice::from_raw_parts(args as *const u64, n as usize);
         #[cfg(not(feature = "rc-check"))]
         if !c.borrow().is_scalar()
-            && !rt.trace
-            && rt.profile.is_none()
+            && rt.is_fast_dispatch()
             && let Some((fun, arity, fixed)) = c.borrow().closure_info()
             && fixed + a.len() == arity
             && arity <= 16
-            && let Some(nf) = rt.native_entry(fun)
         {
             let mut buf = [0u64; 16];
             if fixed == 0 {
@@ -582,7 +582,11 @@ pub(super) unsafe extern "C" fn n_apply<H: Host>(ctx: *mut NativeCtx, c: Obj, ar
                 c.take_closure_captures(&mut buf[..fixed]);
             }
             buf[fixed..arity].copy_from_slice(a);
-            return (nf.adapter)(ctx, nf.direct, buf.as_ptr());
+            if let Some(nf) = rt.native_entry(fun) {
+                return (nf.adapter)(ctx, nf.direct, buf.as_ptr());
+            }
+            let r = rt.call_applied(fun, &buf[..arity]);
+            return ok(rt, r);
         }
         let r = rt.apply_words(c, a).map(|v| v.into_raw() as u64);
         (rt, r)
@@ -606,17 +610,22 @@ pub(super) unsafe extern "C" fn n_constant<H: Host>(ctx: *mut NativeCtx, slot: *
 
 pub(super) unsafe extern "C" fn n_pap<H: Host>(ctx: *mut NativeCtx, slot: *mut u64, name: *const u8, args: *const Obj, n: u64) -> u64 {
     // SAFETY: as `n_constant`; and the `n` owned arguments, which the closure takes over.
-    let (rt, a, f) = unsafe {
+    let (rt, a, f, arity_cached) = unsafe {
         let rt = rt::<H>(ctx);
         let a = std::slice::from_raw_parts(args as *const u64, n as usize);
         let f = slot_fun(rt, slot, name);
-        (rt, a, f)
+        let cached = ((*slot.add(1) >> 32) & 0xffff) != 0;
+        (rt, a, f, cached)
     };
     let r = rt.partial_application(f, a);
-    if r.is_ok() && let Some(arity) = rt.arity(f) {
+    if !arity_cached && r.is_ok() && let Some(arity) = rt.arity(f) {
         rt.cache_pap_arity(slot as usize, arity);
     }
     ok(rt, r)
+}
+
+pub(super) extern "C" fn n_alloc_closure(fun: u64, arity: u64, fixed: u64) -> u64 {
+    crate::obj::alloc_closure_cell(fun as usize, arity as u16, fixed as u16)
 }
 
 pub(super) unsafe extern "C" fn n_first<H: Host>(ctx: *mut NativeCtx, slot: *mut u64, name: *const u8) -> u64 {

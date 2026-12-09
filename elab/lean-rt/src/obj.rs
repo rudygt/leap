@@ -900,6 +900,11 @@ pub fn cached_string(s: &str) -> Ref<'static> {
 }
 
 /// Allocate a closure header with `fixed` uninitialized argument slots.
+/// Allocate a closure cell with header, function id, arity, and fixed count initialized; captured slots are uninitialized.
+pub(crate) fn alloc_closure_cell(fun: usize, arity: u16, fixed: u16) -> u64 {
+    alloc_closure_raw(fun, arity, fixed) as u64
+}
+
 fn alloc_closure_raw(fun: usize, arity: u16, fixed: u16) -> *mut ClosureHeader {
     let p = raw_alloc(24 + 8 * fixed as usize) as *mut ClosureHeader;
     // SAFETY: `p` is a fresh 8-byte aligned cell of `24 + 8 * fixed` bytes.
@@ -4091,8 +4096,10 @@ impl<T> Obj<crate::view::Array<T>> {
     /// Exclusive mutable slice of an array's elements.
     #[inline]
     pub(crate) fn array_slice_mut(&mut self) -> &mut [Obj<T>] {
-        let a = std::mem::replace(self, Obj::empty_array()).array_reserve(0);
-        *self = a;
+        if !self.is_exclusive() {
+            let a = std::mem::replace(self, Obj::empty_array()).array_reserve(0);
+            *self = a;
+        }
         let (_, init, _) = self.array_parts_mut();
         // SAFETY: `Obj<T>` is `#[repr(transparent)]` over `O`, and every initialized element of `Array<T>` is an owned `T`.
         unsafe { std::slice::from_raw_parts_mut(init.as_mut_ptr() as *mut Obj<T>, init.len()) }

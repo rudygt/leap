@@ -1550,7 +1550,7 @@ impl<H: Host> Rt<H> {
     }
 
     /// Call `f` from native code, as the interpreter's `invoke` calls a primitive whose entry is resolved.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn call_from_native(&mut self, f: u32, args: &[u64]) -> R<u64> {
         #[cfg(not(feature = "rc-check"))]
         if let Entry::Prim(pf, mut owned) = self.entry[f as usize]
@@ -1562,16 +1562,23 @@ impl<H: Host> Rt<H> {
             } else {
                 self.call_metered_native_primitive(f, pf, args)
             };
-            while owned != 0 {
-                // SAFETY: `owned` marks parameters passed owned to an `Own::Borrow` primitive.
-                drop(unsafe { Obj::from_word(args[owned.trailing_zeros() as usize]) });
-                owned &= owned - 1;
+            if owned != 0 {
+                while owned != 0 {
+                    // SAFETY: `owned` marks parameters passed owned to an `Own::Borrow` primitive.
+                    drop(unsafe { Obj::from_word(args[owned.trailing_zeros() as usize]) });
+                    owned &= owned - 1;
+                }
             }
             let r = result?;
             self.frames.pop();
             return Ok(r);
         }
         self.call(f, args)
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_fast_dispatch(&self) -> bool {
+        !self.trace && self.profile.is_none()
     }
 
     #[cfg(not(feature = "rc-check"))]
@@ -3206,12 +3213,16 @@ impl<H: Host> Rt<H> {
 
     /// A saturated closure's arguments follow its declaration's ownership. Resolved primitives need no IR decoding
     /// or ownership scan, but retain their frame for native re-entry and trap attribution.
-    fn call_applied(&mut self, f: u32, args: &[u64]) -> R<u64> {
+    #[inline]
+    pub(crate) fn call_applied(&mut self, f: u32, args: &[u64]) -> R<u64> {
         #[cfg(not(feature = "rc-check"))]
         if !self.trace && self.profile.is_none() {
             // SAFETY: `f` is a registered function id in `self.entry`.
             match unsafe { *self.entry.get_unchecked(f as usize) } {
                 Entry::Ir(code) => {
+                    if self.meter.is_none() {
+                        return self.enter(f, code, args);
+                    }
                     let metered = self.meter_switch(1);
                     let result = self.enter(f, code, args);
                     self.meter_switch(metered);
@@ -3220,14 +3231,22 @@ impl<H: Host> Rt<H> {
                 Entry::Prim(p, mut owned) => {
                     let base = self.frames.len();
                     self.frames.push(f);
-                    let metered = self.meter_switch(if self.fns[f as usize].host { 2 } else { 1 });
-                    let result = p(self, args);
-                    self.meter_switch(metered);
-                    self.unwind_frames(base, result.is_err());
-                    while owned != 0 {
-                        // SAFETY: owned argument bit from `resolve_primitive_entry` for an `Own::Borrow` primitive.
-                        drop(unsafe { Obj::from_word(args[owned.trailing_zeros() as usize]) });
-                        owned &= owned - 1;
+                    let result = if self.meter.is_none() {
+                        p(self, args)
+                    } else {
+                        self.call_metered_native_primitive(f, p, args)
+                    };
+                    if result.is_ok() {
+                        self.frames.pop();
+                    } else {
+                        self.unwind_frames(base, true);
+                    }
+                    if owned != 0 {
+                        while owned != 0 {
+                            // SAFETY: owned argument bit from `resolve_primitive_entry` for an `Own::Borrow` primitive.
+                            drop(unsafe { Obj::from_word(args[owned.trailing_zeros() as usize]) });
+                            owned &= owned - 1;
+                        }
                     }
                     return result;
                 }

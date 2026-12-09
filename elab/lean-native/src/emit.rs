@@ -35,6 +35,7 @@ const APPLY: u32 = std::mem::offset_of!(NativeCtx, apply) as u32;
 const CONSTANT: u32 = std::mem::offset_of!(NativeCtx, constant) as u32;
 const PAP: u32 = std::mem::offset_of!(NativeCtx, pap) as u32;
 const ALLOC_CTOR: u32 = std::mem::offset_of!(NativeCtx, alloc_ctor) as u32;
+const ALLOC_CLOSURE: u32 = std::mem::offset_of!(NativeCtx, alloc_closure) as u32;
 const FREE: u32 = std::mem::offset_of!(NativeCtx, free) as u32;
 const FREE_CELL: u32 = std::mem::offset_of!(NativeCtx, free_cell) as u32;
 const EXT_TAG: u32 = std::mem::offset_of!(NativeCtx, ext_tag) as u32;
@@ -2320,7 +2321,7 @@ impl Fun<'_> {
                 let vs: Vec<String> = ys.iter().map(|a| self.arg(a)).collect();
                 let n = vs.len();
                 let sz = 24 + 8 * n;
-                if CHECKED || lean_rt::native::HEAP_CHECK || sz > SMALL_BYTES {
+                if CHECKED || lean_rt::native::HEAP_CHECK {
                     self.fill_buf(&vs);
                     let slot = self.table(SLOT_WORDS * *g as usize);
                     let f = self.rt_fn(PAP);
@@ -2339,41 +2340,61 @@ impl Fun<'_> {
                     self.line(&format!("{ar} = and i64 {ar_sh}, 65535"));
                     let ok_ar = self.t();
                     self.line(&format!("{ok_ar} = icmp ugt i64 {ar}, {n}"));
-                    let (try_pop, alloc_fast, slow, done) = (self.l(), self.l(), self.l(), self.l());
-                    self.line(&format!("br i1 {ok_ar}, label %{try_pop}, label %{slow}, !prof !2"));
-                    self.begin(&try_pop);
-                    let hp = self.t();
-                    self.line(&format!("{hp} = getelementptr i8, ptr %ctx, i64 {HEADS}"));
-                    let heads = self.t();
-                    self.line(&format!("{heads} = load ptr, ptr {hp}, !invariant.load !3"));
-                    let cls = sz / 8;
-                    let hslot = self.t();
-                    self.line(&format!("{hslot} = getelementptr ptr, ptr {heads}, i64 {cls}"));
-                    let cell = self.t();
-                    self.line(&format!("{cell} = load ptr, ptr {hslot}"));
-                    let non_null = self.t();
-                    self.line(&format!("{non_null} = icmp ne ptr {cell}, null"));
-                    self.line(&format!("br i1 {non_null}, label %{alloc_fast}, label %{slow}, !prof !2"));
-                    self.begin(&alloc_fast);
-                    let next = self.t();
-                    self.line(&format!("{next} = load ptr, ptr {cell}"));
-                    self.line(&format!("store ptr {next}, ptr {hslot}"));
-                    let hdr = layout::header_word(1, 0, 0, CLOSURE);
-                    self.line(&format!("store i64 {hdr}, ptr {cell}"));
+                    let (have_ar, slow, done) = (self.l(), self.l(), self.l());
+                    self.line(&format!("br i1 {ok_ar}, label %{have_ar}, label %{slow}, !prof !2"));
+                    self.begin(&have_ar);
                     let fid_m = self.t();
                     self.line(&format!("{fid_m} = and i64 {w}, 4294967295"));
                     let fid = self.t();
                     self.line(&format!("{fid} = sub i64 {fid_m}, 1"));
-                    let fun_p = self.t();
-                    self.line(&format!("{fun_p} = getelementptr i8, ptr {cell}, i64 {}", layout::CLOSURE_FUN));
-                    self.line(&format!("store i64 {fid}, ptr {fun_p}"));
-                    let ar32 = self.t();
-                    self.line(&format!("{ar32} = trunc i64 {ar} to i32"));
-                    let af = self.t();
-                    self.line(&format!("{af} = or i32 {ar32}, {}", (n as u32) << 16));
-                    let af_p = self.t();
-                    self.line(&format!("{af_p} = getelementptr i8, ptr {cell}, i64 {}", layout::CLOSURE_ARITY));
-                    self.line(&format!("store i32 {af}, ptr {af_p}"));
+                    let cell = if sz <= SMALL_BYTES {
+                        let hp = self.t();
+                        self.line(&format!("{hp} = getelementptr i8, ptr %ctx, i64 {HEADS}"));
+                        let heads = self.t();
+                        self.line(&format!("{heads} = load ptr, ptr {hp}, !invariant.load !3"));
+                        let cls = sz / 8;
+                        let hslot = self.t();
+                        self.line(&format!("{hslot} = getelementptr ptr, ptr {heads}, i64 {cls}"));
+                        let popped = self.t();
+                        self.line(&format!("{popped} = load ptr, ptr {hslot}"));
+                        let non_null = self.t();
+                        self.line(&format!("{non_null} = icmp ne ptr {popped}, null"));
+                        let (alloc_fast, alloc_miss, fill) = (self.l(), self.l(), self.l());
+                        self.line(&format!("br i1 {non_null}, label %{alloc_fast}, label %{alloc_miss}, !prof !2"));
+                        self.begin(&alloc_fast);
+                        let next = self.t();
+                        self.line(&format!("{next} = load ptr, ptr {popped}"));
+                        self.line(&format!("store ptr {next}, ptr {hslot}"));
+                        let hdr = layout::header_word(1, 0, 0, CLOSURE);
+                        self.line(&format!("store i64 {hdr}, ptr {popped}"));
+                        let fun_p = self.t();
+                        self.line(&format!("{fun_p} = getelementptr i8, ptr {popped}, i64 {}", layout::CLOSURE_FUN));
+                        self.line(&format!("store i64 {fid}, ptr {fun_p}"));
+                        let ar32 = self.t();
+                        self.line(&format!("{ar32} = trunc i64 {ar} to i32"));
+                        let af = self.t();
+                        self.line(&format!("{af} = or i32 {ar32}, {}", (n as u32) << 16));
+                        let af_p = self.t();
+                        self.line(&format!("{af_p} = getelementptr i8, ptr {popped}, i64 {}", layout::CLOSURE_ARITY));
+                        self.line(&format!("store i32 {af}, ptr {af_p}"));
+                        let fast_end = self.cur();
+                        self.line(&format!("br label %{fill}"));
+                        self.begin(&alloc_miss);
+                        let raw_miss = self.cold("alloc_closure", "i64", &format!("i64 {fid}, i64 {ar}, i64 {n}")).unwrap();
+                        let ptr_miss = self.t();
+                        self.line(&format!("{ptr_miss} = inttoptr i64 {raw_miss} to ptr"));
+                        let miss_end = self.cur();
+                        self.line(&format!("br label %{fill}"));
+                        self.begin(&fill);
+                        let c = self.t();
+                        self.line(&format!("{c} = phi ptr [ {popped}, %{fast_end} ], [ {ptr_miss}, %{miss_end} ]"));
+                        c
+                    } else {
+                        let raw_miss = self.cold("alloc_closure", "i64", &format!("i64 {fid}, i64 {ar}, i64 {n}")).unwrap();
+                        let c = self.t();
+                        self.line(&format!("{c} = inttoptr i64 {raw_miss} to ptr"));
+                        c
+                    };
                     for (i, v) in vs.iter().enumerate() {
                         let ap = self.t();
                         self.line(&format!("{ap} = getelementptr i8, ptr {cell}, i64 {}", layout::CLOSURE_ARGS as usize + 8 * i));
@@ -2620,13 +2641,14 @@ fn scalar_ty(t: &Ty) -> &'static str {
 
 /// The runtime's functions called through thunks ([`Fun::cold`]): name, offset in the context, result and parameters
 /// after the context (`alloc_ctor` takes none).
-const COLD: [(&str, u32, &str, &[&str]); 8] = [
+const COLD: [(&str, u32, &str, &[&str]); 9] = [
     ("ext_tag", EXT_TAG, "i64", &["i64"]),
     ("ext_proj", EXT_PROJ, "i64", &["i64", "i64"]),
     ("ext_sproj", EXT_SPROJ, "i64", &["i64", "i64", "i64"]),
     ("trap", TRAP, "void", &["ptr", "i64"]),
     ("constant", CONSTANT, "i64", &["ptr", "ptr"]),
     ("alloc_ctor", ALLOC_CTOR, "i64", &["i64", "i64", "i64"]),
+    ("alloc_closure", ALLOC_CLOSURE, "i64", &["i64", "i64", "i64"]),
     ("free_cell", FREE_CELL, "void", &["i64"]),
     ("free", FREE, "void", &["i64"]),
 ];
@@ -3142,7 +3164,7 @@ ask:
         let ps: Vec<String> = params.iter().enumerate().map(|(i, t)| format!("{t} %p{i}")).collect();
         // `alloc_ctor`, `free_cell`, and `free` take no context.
         let mut args = ps.clone();
-        if name != "alloc_ctor" && name != "free_cell" && name != "free" { args.insert(0, "ptr %ctx".into()); }
+        if name != "alloc_ctor" && name != "alloc_closure" && name != "free_cell" && name != "free" { args.insert(0, "ptr %ctx".into()); }
         let (bind, value) = if ret == "void" { ("", String::new()) } else { ("%r = ", " %r".to_string()) };
         let _ = writeln!(out, "define linkonce_odr hidden preserve_mostcc {ret} @cold.{name}(ptr %ctx{}{}) cold noinline nounwind {{\n  %fp = getelementptr i8, ptr %ctx, i64 {off}\n  %f = load ptr, ptr %fp\n  {bind}call {ret} %f({})\n  ret {ret}{value}\n}}\n",
             if ps.is_empty() { "" } else { ", " }, ps.join(", "), args.join(", "));
