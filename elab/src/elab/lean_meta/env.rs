@@ -1107,6 +1107,10 @@ pub struct Exts {
     state_read_memo: StateReadMemo,
     /// Direct-mapped cache for `Lean.isClass`.
     class_cache: maps::ClassCache,
+    /// Per-extension cached imported `NameMapExtension` tables keyed by imported-entries array identity.
+    pub(super) name_map_ext_cache: FxHashMap<lean_rt::obj::ObjId, (lean_rt::obj::Identity<lean_rt::obj::Any>, lean_rt::name::NameMap<Obj>)>,
+    /// Verified function IDs for guarded dependency overrides.
+    pub(super) dep_fn_ids: super::deps::DepFnIds,
     /// Slots whose last environment reference has been released.
     free_versions: Vec<usize>,
     /// Retired version slots share one empty trie.
@@ -1620,6 +1624,8 @@ impl Exts {
         self.pinned_catch_ups.clear();
         self.checked_env = None;
         self.find_memo.clear();
+        self.name_map_ext_cache.clear();
+        self.dep_fn_ids.clear();
         if let Some(cache) = &mut self.library_search {
             cache.clear_query_trees();
         }
@@ -8091,6 +8097,7 @@ fn forget_states<C: Core>(rt: &mut Rt<H<C>>) {
     rt.host.exts.base.clear();
     rt.host.exts.state_read_memo.clear();
     rt.host.exts.class_cache.clear();
+    rt.host.exts.name_map_ext_cache.clear();
     rt.host.exts.not_regular_init_key = None;
     rt.host.exts.not_regular_init.clear();
     rt.host.exts.initial.clear();
@@ -9913,7 +9920,7 @@ fn state_from_array<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>, exts: Ref<'_>) -> 
 }
 
 /// Environments created by Lean code store their own extension states in Lean arrays.
-fn lean_states(exts: Ref<'_>) -> bool {
+pub(super) fn lean_states(exts: Ref<'_>) -> bool {
     !exts.is_scalar() && exts.tag() == ARRAY
 }
 

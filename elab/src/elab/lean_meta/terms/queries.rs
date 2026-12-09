@@ -67,7 +67,7 @@ const TREE_DELTA: usize = 3;
 const TREE_RATIO: usize = 2;
 
 #[inline(always)]
-fn tree_leaf<K, V>() -> Obj<TreeImpl<K, V>> {
+pub(in crate::elab::lean_meta) fn tree_leaf<K, V>() -> Obj<TreeImpl<K, V>> {
     Obj::<TreeImpl<K, V>>::leaf()
 }
 

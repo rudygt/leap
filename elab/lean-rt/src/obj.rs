@@ -2213,6 +2213,14 @@ impl<'a> Ref<'a> {
         let r = self.thunk_value_raw();
         (!r.is_null()).then_some(Ref(r, std::marker::PhantomData))
     }
+    /// The unevaluated closure of a local (unshared) thunk, `None` if already evaluated or shared across threads.
+    #[inline(always)]
+    pub fn thunk_closure_ref(self) -> Option<Ref<'a>> {
+        if self.heap_tag() != Some(THUNK) || self.is_shared_cell() { return None; }
+        if !self.local_cell_val().get().is_null() { return None; }
+        let f = self.local_cell_fun().get();
+        (!f.is_null()).then_some(Ref(f, std::marker::PhantomData))
+    }
     /// Field `i` of a constructor.
     #[inline(always)]
     #[track_caller]
@@ -2452,7 +2460,7 @@ impl<'a, T> Ref<'a, T> {
     }
     /// The bytes the allocator gave the object (its cell): the allocation size from its header, so an array's or a
     /// string's capacity, not its length, rounded to the allocator's 8-byte classes; 0 for a boxed scalar.
-    #[inline]
+    #[inline(always)]
     pub fn cell_size(self) -> usize {
         let r = self.erase();
         let Some(h) = r.header() else { return 0; };
@@ -3026,9 +3034,6 @@ unsafe fn destroy(mut o: O) {
         // finalizer; `stack[..len]` is initialized; `with_free` ends before any finalizer in `RELEASES` runs.
         unsafe {
             loop {
-                if is_scalar(o) {
-                    return Some(o);
-                }
                 let h = &*o;
                 let tag = h.tag;
                 let size = h.cs_sz as usize;
@@ -3110,6 +3115,15 @@ unsafe fn destroy(mut o: O) {
                     }
                 };
                 if let Some(sz) = free_sz {
+                    #[cfg(not(any(feature = "rc-check", feature = "heap-check")))]
+                    if sz <= SMALL {
+                        let c = (sz + 7) >> 3;
+                        *(o as *mut *mut u8) = free.heads[c];
+                        free.heads[c] = o as *mut u8;
+                    } else {
+                        raw_free(o, sz, Some(free));
+                    }
+                    #[cfg(any(feature = "rc-check", feature = "heap-check"))]
                     raw_free(o, sz, Some(free));
                     if !next.is_null() {
                         o = next;
@@ -3965,6 +3979,11 @@ impl<'a> Ref<'a> {
     #[inline(always)]
     pub fn closure_info(self) -> Option<(u32, usize, usize)> {
         self.closure_parts().map(|(ch, _)| (ch.fun as u32, ch.arity as usize, ch.fixed as usize))
+    }
+    /// A closure's `(fun_id, captures)` if this value is a closure.
+    #[inline(always)]
+    pub fn closure_captures(self) -> Option<(u32, &'a [Ref<'a>])> {
+        self.closure_parts().map(|(ch, args)| (ch.fun as u32, args))
     }
 }
 

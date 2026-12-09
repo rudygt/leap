@@ -11,6 +11,7 @@ mod compiler_worker;
 mod diagnostics;
 mod do_handlers;
 pub(in crate::elab) use do_handlers::DoOp;
+mod deps;
 mod env;
 pub(crate) mod stock;
 pub(super) use env::State as PreliminaryConstant;
@@ -1944,6 +1945,7 @@ fn load_rt<C: Core>(images: Images, shared: Option<lean_rt::interp::SharedImport
         fun_ind::register(rt);
         reserved::register(rt);
         lcnf::register(rt);
+        deps::register(rt);
         config::register(rt);
         info::register(rt);
         options::register(rt);

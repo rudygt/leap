@@ -301,6 +301,7 @@ impl Cache {
         }
         rt.install_imports(functions);
         rt.imported_names = dir.names;
+        rt.bind_guarded_imports();
         rt.inits = dir.inits;
         rt.init_order = dir.init_order;
         rt.init_origins = dir.init_origins;

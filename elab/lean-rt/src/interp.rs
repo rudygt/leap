@@ -704,6 +704,88 @@ pub trait Host: Sized {
 
 /// Primitives by the text of their name, as `name_string` prints it, found from a name object without building the
 /// text: keyed by a hash of its bytes. Collision checks walk components from the end.
+/// Structural blake3 fingerprint of a Lean IR declaration (`Lean.IR.Decl`), independent of heap addresses.
+pub fn decl_hash(decl: Ref<'_, crate::views::IrDecl>) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    let mut stack: Vec<Ref<'_>> = vec![decl.erase()];
+    while let Some(o) = stack.pop() {
+        if o.is_scalar() {
+            hasher.update(&[0u8]);
+            hasher.update(&(o.unbox() as u64).to_le_bytes());
+            continue;
+        }
+        match o.object_kind() {
+            ObjKind::Ctor(tag) => {
+                let n_objs = o.num_objs();
+                let sc_bytes = o.scalars();
+                hasher.update(&[1u8, tag, n_objs as u8]);
+                hasher.update(&(sc_bytes.len() as u32).to_le_bytes());
+                hasher.update(sc_bytes);
+                for i in (0..n_objs).rev() {
+                    stack.push(o.field(i));
+                }
+            }
+            ObjKind::String => {
+                let b = o.str().as_bytes();
+                hasher.update(&[2u8]);
+                hasher.update(&(b.len() as u64).to_le_bytes());
+                hasher.update(b);
+            }
+            ObjKind::Array => {
+                let n = o.array_size();
+                hasher.update(&[3u8]);
+                hasher.update(&(n as u64).to_le_bytes());
+                for i in (0..n).rev() {
+                    stack.push(o.array_get(i));
+                }
+            }
+            ObjKind::ScalarArray => {
+                let (elem_sz, b) = o.scalar_array();
+                hasher.update(&[4u8]);
+                hasher.update(&(elem_sz as u64).to_le_bytes());
+                hasher.update(&(b.len() as u64).to_le_bytes());
+                hasher.update(b);
+            }
+            ObjKind::BigNum => {
+                let s = o.big_number().map_or_else(String::new, |n| n.to_string());
+                hasher.update(&[5u8]);
+                hasher.update(&(s.len() as u64).to_le_bytes());
+                hasher.update(s.as_bytes());
+            }
+            _ => {
+                hasher.update(&[6u8, o.tag()]);
+            }
+        }
+    }
+    *hasher.finalize().as_bytes()
+}
+
+struct ByGuarded<H: Host>(FxHashMap<u64, Vec<(Box<str>, [u8; 32], Prim<H>, Own)>>);
+
+impl<H: Host> ByGuarded<H> {
+    fn insert(&mut self, s: &str, expected: [u8; 32], f: Prim<H>, own: Own) {
+        let v = self.0.entry(hash_bytes(s.bytes())).or_default();
+        v.retain(|e| &*e.0 != s);
+        v.push((s.into(), expected, f, own));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn get(&self, h: u64, n: Ref<'_, crate::views::Name>) -> Option<([u8; 32], Prim<H>, Own)> {
+        let v = self.0.get(&h)?;
+        v.iter()
+            .find(|e| {
+                let mut s = e.0.bytes().rev();
+                let mut eq = true;
+                rev_text(n, |b| eq &= s.next() == Some(b));
+                eq && s.next().is_none()
+            })
+            .map(|e| (e.1, e.2, e.3))
+    }
+}
+
 struct ByText<H: Host>(FxHashMap<u64, Vec<(Box<str>, Prim<H>, Own)>>);
 
 impl<H: Host> ByText<H> {
@@ -896,6 +978,7 @@ pub struct Rt<H: Host> {
     overrides: ByText<H>,
     /// Overrides of a function together with its specializations (`f._at_.g.spec_i`, their `_redArg` variants).
     specialized: ByText<H>,
+    guarded: ByGuarded<H>,
     /// Original reduced bodies behind full-arity overrides, without the adapter back to the override.
     pub(crate) reduced_original: FxHashMap<u32, u32>,
     pub(crate) exported_original: FxHashMap<u32, u32>,
@@ -962,7 +1045,7 @@ pub struct Rt<H: Host> {
 
 impl<H: Host> Rt<H> {
     pub fn new(host: H) -> Self {
-        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Vec::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None }
+        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), guarded: ByGuarded(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Vec::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None }
     }
 
     /// Replace the temporary cold-load name hash map with a compact imported `FunctionIndex` and trim slack.
@@ -1170,6 +1253,77 @@ impl<H: Host> Rt<H> {
         self.specialized.insert(name, f, own);
     }
 
+    /// Replace the non-core function `name` by `f` ONLY when its loaded `Lean.IR.Decl` hashes to `expected`
+    /// ([`decl_hash`]). Does not affect `unbound_registrations` and falls back to the original Lean IR if the
+    /// dependency's declaration changes.
+    pub fn over_if_matches(&mut self, name: &str, expected: [u8; 32], f: Prim<H>, own: Own) {
+        assert!(self.fns.is_empty(), "guarded override {name} registered after the IR");
+        self.register_suffixes(name);
+        self.guarded.insert(name, expected, f, own);
+    }
+
+    /// Typed form of [`Rt::over_if_matches`]: checks both the structural `decl_hash` and the typed signature
+    /// before binding; falls back silently to Lean IR on any mismatch.
+    pub fn over_typed_if_matches(&mut self, name: &str, expected: [u8; 32], f: crate::typed::Typed<H>) {
+        self.over_if_matches(name, expected, f.imp, Own::Typed(f.sig));
+    }
+
+    /// Structural IR fingerprint of loaded function `f`, if it has an IR declaration.
+    pub fn decl_hash_of(&self, f: u32) -> Option<[u8; 32]> {
+        if (f as usize) >= self.fns.len() { return None; }
+        let src = self.fns[f as usize].head.as_ref()?.source()?;
+        Some(decl_hash(src))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_bind_guarded(&mut self, f: u32) -> bool {
+        let name = self.fns[f as usize].name;
+        if !self.may_be_registered(name) {
+            return false;
+        }
+        let mut prefixes = smallvec::SmallVec::new();
+        let h = text_hashes(name, &mut prefixes);
+        let Some((expected, prim, own)) = self.guarded.get(h, name) else {
+            return false;
+        };
+        let Some(actual) = self.decl_hash_of(f) else {
+            return false;
+        };
+        if actual != expected {
+            return false;
+        }
+        if let Own::Typed(sig) = own {
+            let Some(head) = self.fns[f as usize].head.as_ref() else {
+                return false;
+            };
+            if sig.check(head).is_err() {
+                return false;
+            }
+        }
+        let fun = &mut self.fns[f as usize];
+        fun.kind = Kind::Prim(prim, own);
+        fun.host = true;
+        self.entry[f as usize] = Entry::Slow;
+        true
+    }
+
+    /// Bind any guarded overrides whose names are present in the loaded directory.
+    pub(crate) fn bind_guarded_imports(&mut self) {
+        if self.guarded.is_empty() {
+            return;
+        }
+        let names: Vec<Box<str>> = self.guarded.0.values().flatten().map(|e| e.0.clone()).collect();
+        for name in names {
+            if let Some(id) = self.find_str(&name)
+                && matches!(self.fns[id as usize].kind, Kind::Ir)
+                && !self.fns[id as usize].host
+            {
+                self.try_bind_guarded(id);
+            }
+        }
+    }
+
     /// The names registered as primitives and overrides ([`Rt::prim`], [`Rt::over`], [`Rt::over_typed`],
     /// [`Rt::over_specialized`]) that no loaded function has: a registration that binds nothing. A specialized
     /// override binds the function of its name or a specialization named under it.
@@ -1339,6 +1493,9 @@ impl<H: Host> Rt<H> {
             && let Err(e) = sig.check(f.head.as_ref().unwrap())
         {
             self.signature_errors.push(format!("primitive {}: {e}", name.to_string()));
+        }
+        if !self.guarded.is_empty() && matches!(self.fns[id as usize].kind, Kind::Ir) && !self.fns[id as usize].host {
+            self.try_bind_guarded(id);
         }
         self.native_for_added(id, d.addr());
         self.learn_decl(id, d.addr());
@@ -2150,7 +2307,7 @@ impl<H: Host> Rt<H> {
                     return self.call_native(n, args);
                 }
                 if self.trace {
-                    eprintln!("[ir] {} {:x?}", fun.name.to_string(), args);
+                    eprintln!("[ir] {} {:x?}", self.fns[f as usize].name.to_string(), args);
                 }
                 let code = self.code(f);
                 self.enter(f, code, args)
@@ -5509,6 +5666,59 @@ mod tests {
         assert_eq!(out, Obj::scalar(42).into_raw() as u64);
     }
 
+
+    #[test]
+    fn guarded_override_binds_only_on_exact_decl_hash() {
+        use crate::views::{IrArg, IrDecl, IrExpr, IrFnBody, IrLitVal, IrParam, IrType};
+        fn make_decl(name: &str, ret_lit: u64) -> Obj<IrDecl> {
+            let n = Obj::<crate::views::Name>::of_str(name);
+            let p0 = Obj::<IrParam>::new(Obj::small(0), true, Obj::<IrType>::tobject());
+            let params = Obj::array_of(std::iter::once(p0));
+            let expr = Obj::<IrExpr>::lit(Obj::<IrLitVal>::num_(Obj::small(ret_lit as usize)));
+            let ret = Obj::<IrFnBody>::ret(Obj::<IrArg>::var(Obj::small(1)));
+            let body = Obj::<IrFnBody>::vdecl(Obj::small(1), Obj::<IrType>::tobject(), expr, ret);
+            Obj::<IrDecl>::fdecl(n, params, Obj::<IrType>::tobject(), body, Obj::none())
+        }
+        crate::prim! {
+            fn fast_fn[H: Host](_rt: H, _x: Ref) -> Obj {
+                Ok(Obj::<crate::view::Nat>::of_u64(999).erase())
+            }
+        }
+        crate::prim! {
+            fn wrong_sig_fn[H: Host](_rt: H, _x: Obj) -> Obj {
+                Ok(Obj::<crate::view::Nat>::of_u64(888).erase())
+            }
+        }
+        let d1 = make_decl("Dep.f", 42);
+        let d2 = make_decl("Dep.f", 43);
+        let h1 = decl_hash(d1.borrow());
+        let h2 = decl_hash(d2.borrow());
+        assert_ne!(h1, h2, "changing a literal must change decl_hash");
+        let arg = Obj::<crate::view::Nat>::of_u64(0).into_raw() as u64;
+
+        // Matching hash + matching signature binds the guarded override.
+        let mut rt = Rt::new(TestHost);
+        rt.over_typed_if_matches("Dep.f", h1, fast_fn::<TestHost>());
+        assert!(rt.unbound_registrations().is_empty(), "guarded override must not appear unbound");
+        rt.add_ir_decl(d1.borrow());
+        let fid = rt.find_str("Dep.f").unwrap();
+        assert_eq!(rt.call(fid, &[arg]).unwrap(), Obj::<crate::view::Nat>::of_u64(999).into_raw() as u64);
+
+        // Mismatched hash leaves the original Lean IR untouched.
+        let mut rt2 = Rt::new(TestHost);
+        rt2.over_typed_if_matches("Dep.f", h1, fast_fn::<TestHost>());
+        rt2.add_ir_decl(d2.borrow());
+        let fid2 = rt2.find_str("Dep.f").unwrap();
+        assert_eq!(rt2.call(fid2, &[arg]).unwrap(), Obj::<crate::view::Nat>::of_u64(43).into_raw() as u64);
+
+        // Matching hash + mismatched signature falls back safely to Lean IR.
+        let mut rt3 = Rt::new(TestHost);
+        rt3.over_typed_if_matches("Dep.f", h1, wrong_sig_fn::<TestHost>());
+        rt3.add_ir_decl(d1.borrow());
+        let fid3 = rt3.find_str("Dep.f").unwrap();
+        assert_eq!(rt3.call(fid3, &[arg]).unwrap(), Obj::<crate::view::Nat>::of_u64(42).into_raw() as u64);
+    }
+
 }
 
 /// `lean_apply_n` from C code that this runtime called ([`Rt::call_foreign`]): `c` and `args` owned.
@@ -5521,6 +5731,7 @@ unsafe fn apply_from_c<H: Host>(rt: *mut (), c: O, args: &[O]) -> R<O> {
         let words = std::slice::from_raw_parts(args.as_ptr() as *const u64, args.len());
         (*(rt as *mut Rt<H>)).apply_words(Obj::from_word(c as u64), words).map(Obj::into_raw)
     }
+
 }
 
 /// Call, for C code, the declaration named by `name` (`native::encode_name`'s bytes): an `@[export]` one, whose C
@@ -5538,5 +5749,5 @@ unsafe fn call_export_from_c<H: Host>(rt: *mut (), name: *const u8, args: &[u64]
         return trap(format!("C code called {what}, an `@[export]` declaration of no module this process imported"));
     };
     rt.call(f, args)
-}
 
+}
