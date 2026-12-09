@@ -185,7 +185,7 @@ mod tests {
             let upsert_ir = rt.ir_fn::<lean_rt::overrides::TrieUpsertRedArg>().unwrap();
             let find_ir = rt.ir_fn::<lean_rt::overrides::TrieFindRedArg>().unwrap();
             let callback = rt.fun_id_of(Obj::<lean_rt::views::Name>::of_str("trieTestUpdate").borrow());
-            rt.fns[callback as usize].head = Some(DeclHead::new(rt.fns[callback as usize].name,
+            rt.fns[callback as usize].head = Some(DeclHead::new(rt.fns[callback as usize].name(),
                 vec![Param { x: 0, borrow: true, ty: Ty::Object }], Ty::Object, None).into());
             rt.fns[callback as usize].kind = Kind::Prim(update::<Native>().imp, Own::Borrow);
             let callback = lean_rt::obj::Obj::closure_of(callback, 1, Vec::new());

@@ -198,8 +198,9 @@ enum Parts {
     /// A declaration the signature holds.
     Held(Obj<lean::IrDecl>),
     /// A declaration that outlives the signature: an image's, or its [`Head`]'s source. Reading it writes no
-    /// reference count, so a lane decoding the heads it inherited copies none of their pages.
-    Lasting(Ref<'static, lean::IrDecl>),
+    /// reference count, so a lane decoding the heads it inherited copies none of their pages. Stored untyped so
+    /// unpacking a packed signature validates and faults the declaration page only when its body or name is read.
+    Lasting(Ref<'static>),
 }
 
 impl DeclHead {
@@ -213,7 +214,7 @@ impl DeclHead {
         match &self.parts {
             Parts::Given { .. } => None,
             Parts::Held(d) => Some(d.borrow()),
-            Parts::Lasting(d) => Some(*d),
+            Parts::Lasting(d) => Some(d.downcast().expect("IR decl")),
         }
     }
 
@@ -269,7 +270,7 @@ impl DeclHead {
 
     /// The signature [`DeclHead::pack`] wrote at `record`, of the image declaration `decl`, whose name and body are
     /// read from it when asked.
-    pub fn unpack(mut record: &[u8], decl: Ref<'static, lean::IrDecl>) -> Self {
+    pub fn unpack(mut record: &[u8], decl: Ref<'static>) -> Self {
         let mut take = |n: usize| {
             let (head, tail) = record.split_at(n);
             record = tail;
@@ -335,7 +336,7 @@ enum HeadSource {
     Given,
     Held(Obj<lean::IrDecl>),
     Image(Ref<'static, lean::IrDecl>),
-    Packed { decl: Ref<'static, lean::IrDecl>, offset: u32, table: u16 },
+    Packed { decl: Ref<'static>, offset: u32, table: u16 },
 }
 
 /// A declaration signature decoded on first use. Imported declarations stay in their image;
@@ -357,8 +358,8 @@ impl Head {
     }
 
     /// [`Head::from_image`] with the declaration's signature packed in `table` at `offset`, so
-    /// that decoding it reads no page of the image.
-    pub(crate) fn from_image_packed(source: Ref<'static, lean::IrDecl>, table: u16, offset: u32) -> Self {
+    /// that installing or decoding its signature reads no page of the image.
+    pub(crate) fn from_image_packed(source: Ref<'static>, table: u16, offset: u32) -> Self {
         Self { source: HeadSource::Packed { decl: source, offset, table }, decoded: Default::default() }
     }
 
@@ -379,13 +380,19 @@ impl Head {
         match &self.source {
             HeadSource::Given => None,
             HeadSource::Held(d) => Some(d.borrow()),
-            HeadSource::Image(d) | HeadSource::Packed { decl: d, .. } => Some(*d),
+            HeadSource::Image(d) => Some(*d),
+            HeadSource::Packed { decl, .. } => Some(decl.downcast().expect("IR decl")),
         }
     }
 
-    /// The address of [`Head::source`], or `0` for one given decoded.
+    /// The address of [`Head::source`], or `0` for one given decoded, without faulting a packed image page.
     pub fn source_addr(&self) -> usize {
-        self.source().map_or(0, |d| d.addr())
+        match &self.source {
+            HeadSource::Given => 0,
+            HeadSource::Held(d) => d.borrow().addr(),
+            HeadSource::Image(d) => d.addr(),
+            HeadSource::Packed { decl, .. } => decl.addr(),
+        }
     }
 
     /// Make the declaration backing this signature safe to decode from another runtime.
@@ -439,7 +446,9 @@ impl std::ops::Deref for Head {
     type Target = DeclHead;
     fn deref(&self) -> &DeclHead {
         self.decoded.get_or_init(|| {
-            if let Some(d) = self.source() {
+            if crate::learned::is_learning()
+                && let Some(d) = self.source()
+            {
                 crate::learned::note_decoded(d);
             }
             std::sync::Arc::new(self.decode_uncached())
@@ -491,7 +500,7 @@ pub fn decode_head(d: Ref<'_, lean::IrDecl>) -> DeclHead {
 /// The signature of declaration `d`, which outlives it.
 fn decode_lasting(d: Ref<'static, lean::IrDecl>) -> DeclHead {
     let (params, ret, ext) = signature(d);
-    DeclHead { params, ret, ext, parts: Parts::Lasting(d) }
+    DeclHead { params, ret, ext, parts: Parts::Lasting(d.erase()) }
 }
 
 /// The parameters, result type and `extern` symbols of declaration `d`.
@@ -720,14 +729,14 @@ mod tests {
             let mut packed = Vec::new();
             head.pack(&mut packed);
             packed.push(0xff);
-            let back = DeclHead::unpack(&packed, dummy);
+            let back = DeclHead::unpack(&packed, dummy.erase());
             assert_eq!(back.ret, ret);
             assert_eq!(back.ext, ext);
             assert_eq!(back.params.iter().map(|p| (p.x, p.borrow, p.ty)).collect::<Vec<_>>(),
                 params.iter().map(|p| (p.x, p.borrow, p.ty)).collect::<Vec<_>>());
             let leaked: &'static [u8] = Box::leak(packed.into_boxed_slice());
             let table = register_packed_signatures(leaked);
-            let head = Head::from_image_packed(dummy, table, 0);
+            let head = Head::from_image_packed(dummy.erase(), table, 0);
             assert_eq!(head.is_extern(), ext.is_some());
         }
     }

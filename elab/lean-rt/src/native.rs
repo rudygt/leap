@@ -332,7 +332,7 @@ impl<H: Host> Rt<H> {
             let mut st = State::new::<H>();
             st.by_decl.reserve(self.fns.len());
             st.by_decl.extend(self.fns.iter().enumerate()
-                .filter(|(f, fun)| fun.native.is_none() && !self.fallback_native.contains_key(&(*f as u32))
+                .filter(|(f, fun)| !self.fallback_native.contains_key(&(*f as u32))
                     && (matches!(fun.kind, Kind::Ir) || fun.host || matches!(fun.kind, Kind::Expand(_))))
                 .filter_map(|(f, fun)| Some((fun.head.as_ref()?.source_addr(), f as u32))));
             self.native = Some(st);
@@ -443,7 +443,7 @@ impl<H: Host> Rt<H> {
     /// expansions of replaced functions), by name, sorted: native code calls them through its module's table.
     pub fn not_from_ir(&self) -> Vec<String> {
         let mut v: Vec<String> = self.fns.iter().filter(|f| f.head.is_some() && (f.host || !matches!(f.kind, Kind::Ir)))
-            .map(|f| f.name.to_string()).collect();
+            .map(|f| f.name().to_string()).collect();
         v.sort_unstable();
         v
     }
@@ -467,7 +467,7 @@ impl<H: Host> Rt<H> {
     /// of their declaration and whether they have native code now (installed after they ran).
     pub fn ran_from_ir(&self) -> Vec<(String, usize, bool)> {
         self.fns.iter().filter(|f| f.code.is_some() && matches!(f.kind, Kind::Ir) && !f.host)
-            .map(|f| (f.name.to_string(), f.head.as_ref().map_or(0, |h| h.source_addr()), f.native.is_some())).collect()
+            .map(|f| (f.name().to_string(), f.head.as_ref().map_or(0, |h| h.source_addr()), f.native.is_some())).collect()
     }
 
 

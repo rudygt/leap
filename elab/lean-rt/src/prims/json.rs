@@ -125,9 +125,9 @@ mod tests {
         // Keep all recursive calls on the reference IR, including when the builtin is installed: its code is decoded,
         // its calls resolved by name, before it is renamed out of the builtin's reach.
         rt.code_of(f);
-        let saved_name = rt.fns[f as usize].name;
+        let saved_name = rt.fns[f as usize].name();
         let reference_name = Obj::<crate::views::Name>::of_str("JsonStringReference").persist();
-        rt.fns[f as usize].name = reference_name;
+        rt.fns[f as usize].set_name(reference_name);
         let mut cases: Vec<String> = ["", "\"tail", "abc\"tail", "α😀\"", "a\n", "a\0", "\\q", "\\u0Z00", "\\u123", "\\", "\\\"\\\\\\/\\b\\f\\n\\r\\t\""]
             .into_iter().map(str::to_owned).collect();
         for value in [0, 1, 0x1f, 0x7f, 0xd7ff, 0xd800, 0xdbff, 0xdc00, 0xdfff, 0xe000, 0xffff] {
@@ -147,7 +147,7 @@ mod tests {
                 assert_eq!(state.borrow().field(1).unbox(), prefix.len(), "shared input was mutated");
             }
         }
-        rt.fns[f as usize].name = saved_name;
+        rt.fns[f as usize].set_name(saved_name);
         let wrapper = rt.find_str("Lean.Json.Parser.str").unwrap();
         for source in ["abc\"rest", "\\ud800\\u0061\"", "\\q", "", "α😀\""] {
             let dispatched = rt.call_values(wrapper, vec![Value::Obj(input(source, 0))]).unwrap();

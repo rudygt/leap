@@ -5623,7 +5623,7 @@ fn extra_owner<C: Core>(rt: &mut Rt<H<C>>, n: Ref<'_>) -> Option<usize> {
     if let Some(&i) = rt.host.exts.extra_owners.get(&NameRef(n_name)) { return Some(i); }
     let id = rt.find_name(n_name)? as usize;
     let fun = &rt.fns[id];
-    let (name, declaration) = (fun.name, fun.head.as_ref()?.source_addr());
+    let (name, declaration) = (fun.name(), fun.head.as_ref()?.source_addr());
     if rt.host.exts.ir_regions.is_empty() {
         let mut regions: Vec<_> = rt.host.im.modules().iter().enumerate()
             .flat_map(|(i, m)| [Some(m.ir), m.ir_sig].into_iter().flatten().map(move |r| (r.begin, r.begin + r.size, i)))
@@ -11507,7 +11507,7 @@ fn eval_const_in<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, n: Ref<'_, lean::Name
             // Isolated evaluations may compile a fresh wrapper under a name the runtime has used before.
             let boxed = super::boxed_function(rt, f)?;
             if !direct && boxed != f {
-                let name = rt.fns[boxed as usize].name;
+                let name = rt.fns[boxed as usize].name();
                 load_reachable(rt, env, name)?;
             }
             let arity = rt.arity(boxed).ok_or_else(|| Trap(format!("closure of {} without a declaration", rt.name_of(boxed))))?;
@@ -11537,7 +11537,7 @@ fn run_image_initializers<C: Core>(rt: &mut Rt<H<C>>, image: usize, env: Ref<'_>
     let names = Obj::<lean_rt::view::Array<lean::Name>>::array_of(std::iter::once(name.to_owned()));
     let out = lean_rt::calls::mark_mod_inits_run(rt, names.borrow(), Erased)?;
     est_value_obj(rt, out.erase(), "the imported modules' initializers")?;
-    let decls = Obj::<lean_rt::view::Array<lean::Name>>::array_of(inits.iter().map(|&f| rt.fns[f as usize].name.to_owned()));
+    let decls = Obj::<lean_rt::view::Array<lean::Name>>::array_of(inits.iter().map(|&f| rt.fns[f as usize].name().to_owned()));
     let runs = lean_rt::calls::inits_to_run(rt, env.to_owned(), opts, import, decls)?;
     for (k, f) in inits.into_iter().enumerate() {
         if runs.borrow().get(k).is_none_or(|r| r.unbox() == 0) { continue; }

@@ -177,7 +177,7 @@ mod tests {
         let (mut rt, _images) = load(|_| {});
         let (mut native_rt, _native_images) = load(register);
         let go_name = "_private.Lean.Data.Json.Printer.0.Lean.Json.compress.go";
-        let go_of = |rt: &Rt<_>| rt.fns.iter().position(|f| f.name.to_string() == go_name).unwrap() as u32;
+        let go_of = |rt: &Rt<_>| rt.fns.iter().position(|f| f.name().to_string() == go_name).unwrap() as u32;
         let (reference, go) = (rt.find_str("Lean.Json.compress").unwrap(), go_of(&rt));
         let (public, native_go) = (native_rt.find_str("Lean.Json.compress").unwrap(), go_of(&native_rt));
         assert_eq!(rt.fns[go as usize].head.as_ref().unwrap().params.len(), 2);

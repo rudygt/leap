@@ -655,13 +655,13 @@ impl<C: Core> Host for MetaHost<C> {
                     env::environment(rt, module)?
                 }
             };
-            let n = rt.fns[f as usize].name.to_owned();
+            let n = rt.fns[f as usize].name().to_owned();
             let d = rt.call_values(rt.host.fns.find_ir_decl, vec![lean_rt::typed::Value::Obj(env.into_obj()), lean_rt::typed::Value::Obj(n.erase())])?;
             // Code a finished build module compiled may be absent from the calling environment's declarations: a closure
             // an earlier module's initializers registered in the build's process, which its later modules call.
             let found = !d.borrow().is_scalar();
             let decl = if !found {
-                match env::build_ir_decl(rt, rt.fns[f as usize].name.erase()) {
+                match env::build_ir_decl(rt, rt.fns[f as usize].name_raw()) {
                     Some(decl) => decl,
                     None => return Ok(false),
                 }
@@ -1389,7 +1389,7 @@ fn boxed_function<C: Core>(rt: &mut Rt<MetaHost<C>>, f: u32) -> lean_rt::interp:
         }
         return Ok(f);
     }
-    let boxed = lean_rt::name::mk_str(rt.fns[f as usize].name.to_owned(), "_boxed");
+    let boxed = lean_rt::name::mk_str(rt.fns[f as usize].name().to_owned(), "_boxed");
     let g = match rt.find_name(boxed.borrow()) {
         Some(g) if rt.fns[g as usize].head.is_some() => Some(g),
         _ => {
@@ -1413,7 +1413,7 @@ pub(super) fn closure<C: Core>(rt: &mut Rt<MetaHost<C>>, f: u32) -> lean_rt::int
 
 /// The name of runtime function `f`, owned.
 fn function_name<C: Core>(rt: &Rt<MetaHost<C>>, f: u32) -> Obj<lean_rt::views::Name> {
-    rt.fns[f as usize].name.to_owned()
+    rt.fns[f as usize].name().to_owned()
 }
 
 const REGION_HEADER_MAGIC: &[u8; 8] = b"LREGHDR1";
@@ -2267,7 +2267,7 @@ impl<C: Core> Meta<C> {
     /// The entries of `table` for `kind` whose scope is active, newest first.
     /// The declaration of the function `f`, from its Lean name's components (its text may not parse back).
     pub(super) fn decl_name(&mut self, f: u32) -> crate::name::Name {
-        let o = self.rt.fns[f as usize].name;
+        let o = self.rt.fns[f as usize].name();
         syntax::native_name_ref(&mut self.rt.host, o)
     }
 
@@ -2967,7 +2967,7 @@ pub fn assert_initializers_pending<C: Core>(e: &mut Elab<C>) {
     let pending: usize = rt.host.pending_inits.values().map(Vec::len).sum();
     assert_eq!(pending, rt.host.pending_at_start, "the zygote ran a dependency's initializer");
     if let Some(&f) = rt.uninitialized.keys().find(|&&f| rt.has_value(f)) {
-        panic!("the zygote initialized the dependency's declaration {}", rt.fns[f as usize].name.to_string());
+        panic!("the zygote initialized the dependency's declaration {}", rt.fns[f as usize].name().to_string());
     }
 }
 

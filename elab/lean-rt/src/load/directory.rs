@@ -21,7 +21,7 @@ pub(crate) struct FunctionIndex {
 
 impl FunctionIndex {
     pub(crate) fn new_prefix<H: Host>(fns: &Functions<H>, count: usize) -> Self {
-        let hashes: Vec<u64> = fns.iter().take(count).map(|fun| FxBuildHasher.hash_one(crate::name::hash(fun.name))).collect();
+        let hashes: Vec<u64> = fns.iter().take(count).map(|fun| FxBuildHasher.hash_one(crate::name::hash(fun.name()))).collect();
         Self::from_hashes(&hashes)
     }
 
@@ -281,19 +281,17 @@ impl Cache {
         for Row { name, declaration, binding, signature, name_hash } in dir.rows {
             let (Some(name), Some(source)) = (regions.resolve(&name), regions.resolve(&declaration)) else { return Ok(None) };
             if source.is_scalar() { return Ok(None); }
-            // SAFETY: validated locations of a mapped image's `Name` and `IrDecl`, without faulting their pages.
-            let (name, source): (Ref<'static, crate::views::Name>, Ref<'static, crate::views::IrDecl>) = (
-                name.downcast().expect("IR decl name"),
-                source.downcast().expect("IR decl"),
-            );
+            // Keep `name` and `source` untyped here so installing the directory faults no mapped `.ir` pages;
+            // only registered overrides read their own name, and every other entry validates lazily on access.
             let (kind, host) = match binding {
                 Binding::Ir => (Kind::Ir, false),
                 Binding::Missing => (Kind::Missing, false),
                 Binding::Alias(g) if valid(&g) => (Kind::Alias(g), false),
                 Binding::Expand(g) if valid(&g) => (Kind::Expand(g), false),
                 Binding::Registered => {
-                    let (kind, host) = rt.registered_kind(name);
-                    if matches!(kind, Kind::Missing) && source.erase().tag() == 0 {
+                    let typed_name: Ref<'static, crate::views::Name> = name.downcast().expect("IR decl name");
+                    let (kind, host) = rt.registered_kind(typed_name);
+                    if matches!(kind, Kind::Missing) && source.tag() == 0 {
                         (Kind::Ir, false)
                     } else {
                         (kind, host)
@@ -302,7 +300,7 @@ impl Cache {
                 Binding::Alias(_) | Binding::Expand(_) => return Ok(None),
             };
             // These immutable mappings outlive the interpreter.
-            functions.push(Fun::new(name, Some(Head::from_image_packed(source, sig_table, signature)), kind, host));
+            functions.push(Fun::new_packed(name, Some(Head::from_image_packed(source, sig_table, signature)), kind, host));
             name_hashes.push(name_hash);
             row_sig_offsets.push(signature);
         }
@@ -337,7 +335,7 @@ impl Cache {
         for (id, f) in rt.fns.iter().enumerate() {
             let binding = match f.kind {
                 Kind::Ir => Binding::Ir,
-                Kind::Prim(..) if rt.is_guarded(f.name) => Binding::Ir,
+                Kind::Prim(..) if rt.is_guarded(f.name()) => Binding::Ir,
                 Kind::Prim(..) => Binding::Registered,
                 // A C function's address is this process's: the next one finds it again.
                 Kind::Missing | Kind::Foreign(_) => Binding::Missing,
@@ -352,9 +350,9 @@ impl Cache {
             } else {
                 let sig = u32::try_from(packed.len()).expect("packed signatures below 4 GiB");
                 head.pack_uncached(&mut packed);
-                (sig, FxBuildHasher.hash_one(crate::name::hash(f.name)))
+                (sig, FxBuildHasher.hash_one(crate::name::hash(f.name())))
             };
-            let (Some(name), Some(declaration)) = (regions.locate(f.name.addr()), regions.locate(head.source_addr())) else {
+            let (Some(name), Some(declaration)) = (regions.locate(f.name_addr()), regions.locate(head.source_addr())) else {
                 return Err(Error::Format("imported IR function outside its compacted images".into()));
             };
             all_hashes.push(name_hash);
