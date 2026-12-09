@@ -6,6 +6,7 @@ unsafe extern "C" {
     safe fn leap_configure_build_allocator();
     safe fn leap_allocator_seal_meta();
     safe fn leap_allocator_after_fork();
+    safe fn leap_allocator_zygote_after_first_fork();
     safe fn mi_collect(force: bool);
 }
 
@@ -24,6 +25,12 @@ pub fn configure_build_allocator() {
 /// inherited slabs.
 pub fn after_fork() {
     leap_allocator_after_fork();
+}
+
+/// Switch the zygote to a fresh subproc/heap once after its first fork so post-fork allocations
+/// stay disjoint from the frozen base.
+pub fn zygote_after_first_fork() {
+    leap_allocator_zygote_after_first_fork();
 }
 
 /// Return freed allocator pages to the OS (`mi_collect`).

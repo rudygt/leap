@@ -480,6 +480,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
             }
             Forked::Parent(pid, pidfd) => {
                 drop(done_write);
+                leap_sys::allocator::zygote_after_first_fork();
                 leap_sys::write_watch::arm_zygote();
                 running.insert(pid, LaneProcess { lane: i, pidfd, done: Some(done_read) });
                 None
