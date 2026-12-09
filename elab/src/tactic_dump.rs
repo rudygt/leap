@@ -17,6 +17,10 @@ struct Recorder {
 
 thread_local! { static RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) }; }
 
+pub fn touch_tls() {
+    RECORDER.with(|r| { let _ = r.borrow().is_some(); });
+}
+
 pub fn init(source: &Path, out: &Path, start: u32, end: u32, traces: &[String]) {
     std::fs::create_dir_all(out).expect("probe output directory");
     let state:serde_json::Value=serde_json::from_slice(&std::fs::read(out.parent().expect("probe parent").join("command.json")).expect("prefix state")).expect("prefix state JSON");

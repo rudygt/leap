@@ -424,7 +424,15 @@ impl Parsers {
     /// Freeze all cached parser scopes in the zygote before `fork()` so cloned scopes in lanes
     /// never mutate inherited `Rc` / HAMT refcounts.
     pub fn freeze_for_fork(&mut self) {
+        let mut th_memo = FxHashMap::default();
         self.g.freeze_for_fork();
+        for v in &mut self.g.closures {
+            v.freeze(&mut th_memo);
+        }
+        self.memo.freeze_for_fork(&mut th_memo);
+        for v in self.aliases.values_mut() {
+            v.freeze(&mut th_memo);
+        }
         self.alias_info.freeze();
         self.builtin.freeze();
         self.header_tokens.freeze();
@@ -593,7 +601,7 @@ impl Parsers {
     }
 
     fn builtin_registration(&mut self, src: &mut Src, head: Name, args: &[Expr]) -> R<()> {
-        let empty = Rc::new(Vec::new());
+        let empty = Shared::from(Vec::new());
         if head == self.c.register_category {
             let decl = self.eval(src, |e| e.eval(&empty, args[1]).and_then(|v| e.name(&Eval::thunk(v))))?;
             let behavior = self.eval(src, |e| e.eval(&empty, args[2]))?;
@@ -740,19 +748,19 @@ impl Parsers {
                 let descr = if in_boot {
                     let mut bsrc = src.builtin();
                     let mut e = Eval::new(&mut bsrc, &mut self.g, &self.k, &mut self.memo);
-                    let r = e.eval(&Rc::new(Vec::new()), val).and_then(|v| Self::force_descr(&self.c.descr_ctors, &mut e, v));
+                    let r = e.eval(&Shared::from(Vec::new()), val).and_then(|v| Self::force_descr(&self.c.descr_ctors, &mut e, v));
                     self.failures.append(&mut e.failures);
                     r?
                 } else {
                     let mut memo = Memo::default();
                     let mut e = Eval::new(src, &mut self.g, &self.k, &mut memo);
-                    let r = e.eval(&Rc::new(Vec::new()), val).and_then(|v| Self::force_descr(&self.c.descr_ctors, &mut e, v));
+                    let r = e.eval(&Shared::from(Vec::new()), val).and_then(|v| Self::force_descr(&self.c.descr_ctors, &mut e, v));
                     self.failures.append(&mut e.failures);
                     r?
                 };
                 self.compile_descr(src, cats, descr)?
             } else {
-                let v = self.eval(src, |e| e.eval(&Rc::new(Vec::new()), val))?;
+                let v = self.eval(src, |e| e.eval(&Shared::from(Vec::new()), val))?;
                 self.compile(src, cats, v)?
             };
             (ty == self.c.descr, p)
@@ -814,7 +822,7 @@ impl Parsers {
                 let mut bsrc = src.builtin();
                 self.eval(&mut bsrc, |e| {
                     let t = e.of_bool_v(true);
-                    let q = e.apply_parser(f, vec![V::Str(name), V::Name(kind), V::P(p), t])?;
+                    let q = e.apply_parser(f, vec![V::Str(name.into()), V::Name(kind), V::P(p), t])?;
                     e.apply_parser(wc, vec![V::Name(kind), V::P(q)])
                 })
             }
@@ -825,7 +833,7 @@ impl Parsers {
                 let mut bsrc = src.builtin();
                 self.eval(&mut bsrc, |e| {
                     let allow = e.of_bool_v(allow_trailing);
-                    e.apply_parser(f, vec![V::P(p), V::Str(sep), V::P(psep), allow])
+                    e.apply_parser(f, vec![V::P(p), V::Str(sep.into()), V::P(psep), allow])
                 })
             }
             Descr::TrailingNode(kind, prec, lhs_prec, p) => {
@@ -837,14 +845,14 @@ impl Parsers {
             Descr::Symbol(s) => {
                 let f = self.c.symbol;
                 let mut bsrc = src.builtin();
-                self.eval(&mut bsrc, |e| e.apply_parser(f, vec![V::Str(s)]))
+                self.eval(&mut bsrc, |e| e.apply_parser(f, vec![V::Str(s.into())]))
             }
             Descr::NonReservedSymbol(s, include_ident) => {
                 let f = self.c.non_reserved_symbol;
                 let mut bsrc = src.builtin();
                 self.eval(&mut bsrc, |e| {
                     let b = e.of_bool_v(include_ident);
-                    e.apply_parser(f, vec![V::Str(s), b])
+                    e.apply_parser(f, vec![V::Str(s.into()), b])
                 })
             }
             Descr::UnicodeSymbol(s, ascii, preserve) => {
@@ -852,7 +860,7 @@ impl Parsers {
                 let mut bsrc = src.builtin();
                 self.eval(&mut bsrc, |e| {
                     let b = e.of_bool_v(preserve);
-                    e.apply_parser(f, vec![V::Str(s), V::Str(ascii), b])
+                    e.apply_parser(f, vec![V::Str(s.into()), V::Str(ascii.into()), b])
                 })
             }
             Descr::Parser(n) => Ok(self.parser_of_decl(src, cats, n)?.1),

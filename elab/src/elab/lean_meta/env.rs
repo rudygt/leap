@@ -1460,6 +1460,12 @@ impl Exts {
         let old_decl_mod = self.decl_entries_mod.take();
         let old_comp_mod = self.compiler_entries_mod.take();
         let old_import_built = self.import_built.take();
+        let old_mim = self.module_idx_memo.take();
+        let fresh_bic = self.build_ir_cache.clone();
+        let old_bic = std::mem::replace(&mut self.build_ir_cache, fresh_bic);
+        let fresh_ce = self.checked_extensions.clone();
+        let old_ce = std::mem::replace(&mut self.checked_extensions, fresh_ce);
+        std::mem::forget((old_mim, old_bic, old_ce));
         let old_foreign = std::mem::take(&mut self.foreign_lazy_types);
         let old_lane_lazy = std::mem::take(&mut self.lane_lazy_values);
         std::mem::forget((

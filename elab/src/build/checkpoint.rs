@@ -574,9 +574,13 @@ impl<'a> Zygote<'a> {
         self.cx.e.freeze_for_fork();
         self.cx.ps.freeze_for_fork();
         self.cx.e.m.info.freeze_for_fork();
+        self.cx.e.m.xcache.freeze_for_fork();
         self.cx.e.m.env.freeze_for_fork();
         if let Some(m) = self.cx.e.m.modules.as_mut() { m.freeze_for_fork(); }
         crate::elab::lean_meta::freeze_for_fork(&mut self.cx.e);
+        crate::parse::tokens::TokenStr::touch_tls();
+        crate::elab::hygiene::touch_tls();
+        crate::tactic_dump::touch_tls();
         lean_rt::obj::freeze_tls_for_fork();
         leap_sys::allocator::collect(true);
     }

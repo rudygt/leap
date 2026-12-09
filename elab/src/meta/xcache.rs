@@ -31,7 +31,7 @@ use std::rc::Rc;
 /// (`XCache::environment`) or mutating in a forked lane never clones or CoWs the inherited base table.
 #[derive(Clone, Default)]
 struct LayeredSet {
-    base: Rc<rustc_hash::FxHashSet<Name>>,
+    base: crate::shared::Shared<rustc_hash::FxHashSet<Name>>,
     own: rustc_hash::FxHashSet<Name>,
     frozen: bool,
 }
@@ -45,15 +45,25 @@ impl LayeredSet {
     #[inline]
     fn insert(&mut self, key: Name) {
         if self.contains(&key) { return; }
-        if !self.frozen && self.own.is_empty() && let Some(base) = Rc::get_mut(&mut self.base) {
+        if !self.frozen && self.own.is_empty() && let Some(base) = self.base.unique_mut() {
             base.insert(key);
         } else {
             self.own.insert(key);
         }
     }
 
+    fn freeze_for_fork(&mut self) {
+        if !self.own.is_empty() {
+            let own = std::mem::take(&mut self.own);
+            let base = &mut *self.base;
+            base.extend(own);
+        }
+        self.base.freeze();
+    }
+
     fn freeze_for_lane(&mut self) {
         self.frozen = true;
+        std::mem::forget(std::mem::take(&mut self.own));
     }
 }
 
@@ -775,9 +785,23 @@ fn bi_code(bi: BI) -> u32 {
 }
 
 impl XCache {
+    pub(crate) fn freeze_for_fork(&mut self) {
+        self.inst_prefixes.freeze_for_fork();
+        self.scoped.freeze_for_fork();
+    }
     pub(crate) fn freeze_for_lane(&mut self) {
         self.inst_prefixes.freeze_for_lane();
         self.scoped.freeze_for_lane();
+        let old = (
+            std::mem::take(&mut self.map),
+            std::mem::take(&mut self.inst_blocks),
+            std::mem::take(&mut self.shaped),
+            std::mem::take(&mut self.blocks_of),
+            std::mem::take(&mut self.shapes),
+            std::mem::take(&mut self.shape_info),
+            std::mem::take(&mut self.shape_toks),
+        );
+        std::mem::forget(old);
     }
     pub(super) fn environment(&self) -> Self {
         Self { inst_prefixes: self.inst_prefixes.clone(), scoped: self.scoped.clone(), ..Self::default() }

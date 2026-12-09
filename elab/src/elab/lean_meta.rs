@@ -3015,6 +3015,19 @@ pub fn freeze_for_fork<C: Core>(e: &mut Elab<C>) {
         if let Some(o) = &meta.rt.host.info_empty_mctx { lean_rt::obj::freeze_ref(o.borrow(), &mut visited); }
         if let Some(o) = &meta.rt.host.info_body_name { lean_rt::obj::freeze_ref(o.borrow(), &mut visited); }
         for o in meta.rt.host.info_elaborators.values() { lean_rt::obj::freeze_ref(o.borrow(), &mut visited); }
+        if let Some((_, o)) = &meta.rt.host.file_setup { lean_rt::obj::freeze_ref(o.borrow(), &mut visited); }
+        lean_rt::obj::freeze_ref(meta.rt.host.macro_methods.borrow(), &mut visited);
+        if let Some(o) = &meta.rt.host.do_builtins { lean_rt::obj::freeze_ref(o.borrow(), &mut visited); }
+        if let Some(r) = &meta.rt.host.macro_extension { lean_rt::obj::freeze_root(r, &mut visited); }
+        if let Some(r) = &meta.rt.host.macro_state { lean_rt::obj::freeze_root(r, &mut visited); }
+        for o in &meta.rt.host.lean_parsers { lean_rt::obj::freeze_ref(o.borrow(), &mut visited); }
+        for o in meta.rt.host.options_memo.values() { lean_rt::obj::freeze_ref(o.borrow(), &mut visited); }
+        for (a, b) in &meta.rt.host.frame_options {
+            lean_rt::obj::freeze_ref(a.borrow(), &mut visited);
+            lean_rt::obj::freeze_ref(b.borrow(), &mut visited);
+        }
+        for o in meta.rt.host.keyed_configs.values() { lean_rt::obj::freeze_ref(o.borrow(), &mut visited); }
+        if let Some((_, o)) = &meta.rt.host.outer_scopes { lean_rt::obj::freeze_ref(o.borrow(), &mut visited); }
     }
 }
 
@@ -3058,6 +3071,64 @@ pub fn layer_for_lane<C: Core>(e: &mut Elab<C>) {
         let old_gs = std::mem::take(&mut meta.rt.host.grind_simprocs);
         let old_ov = std::mem::take(&mut meta.rt.host.overlays);
         let old_su = meta.rt.host.smart_unfolding_cache.take();
+        let old_cs = std::mem::replace(&mut meta.rt.host.core_state, std::rc::Rc::new(std::cell::RefCell::new(None)));
+        let old_ee = std::mem::take(&mut meta.rt.host.eval_envs);
+        let old_eeh = std::mem::take(&mut meta.rt.host.eval_envs_held);
+        let old_tasks = std::mem::take(&mut meta.rt.host.tasks);
+        let old_fmarks = std::mem::take(&mut meta.rt.host.fresh_marks);
+        let old_real = std::mem::take(&mut meta.rt.host.realizing);
+        let old_fpe = std::mem::take(&mut meta.rt.host.forwarded_parser_entries);
+        let old_emd = std::mem::take(&mut meta.rt.host.expanded_macro_decls);
+        let old_rlc = std::mem::take(&mut meta.rt.host.run_lmvar_counts);
+        let old_ct = std::mem::take(&mut meta.rt.host.core_tactics);
+        let old_da = std::mem::take(&mut meta.rt.host.deprecated_args);
+        let old_ile = std::mem::take(&mut meta.rt.host.info_lasting_exprs);
+        let old_ip = meta.rt.host.info_projection.take();
+        let old_ih = std::mem::take(&mut meta.rt.host.info_history);
+        let old_rsnap = std::mem::take(&mut meta.rt.host.realization_snapshots);
+        let old_odc = meta.rt.host.option_diff_cache.take();
+        let old_srcc = meta.rt.host.simp_reducible_cfg_cache.take();
+        let old_smcc = std::mem::take(&mut meta.rt.host.simp_method_const_cache);
+        let old_pc = meta.rt.host.postponed_cache.take();
+        let old_sbc = meta.rt.host.simp_bases_cache.take();
+        let old_scc = std::mem::take(&mut meta.rt.host.simp_closest_cache);
+        let old_spbc = meta.rt.host.simproc_bases_cache.take();
+        let old_spc = std::mem::take(&mut meta.rt.host.simprocs_cache);
+        let old_scgc = meta.rt.host.simp_congr_cache.take();
+        let old_ssc = meta.rt.host.simp_state_caches.take();
+        let old_sv = meta.rt.host.section_vars.take();
+        let old_os = meta.rt.host.outer_scopes.take();
+        let old_sf = meta.rt.host.scope_frame.take();
+        let old_ms = meta.rt.host.message_scope.take();
+        let old_te = meta.rt.host.thrown_environment.take();
+        let old_fo = std::mem::take(&mut meta.rt.host.frame_options);
+        let old_kc = std::mem::take(&mut meta.rt.host.keyed_configs);
+        let old_om = std::mem::take(&mut meta.rt.host.options_memo);
+        let fresh_pi = meta.rt.host.pending_inits.clone();
+        let old_pi = std::mem::replace(&mut meta.rt.host.pending_inits, fresh_pi);
+        let fresh_iri = meta.rt.host.imported_regular_inits.clone();
+        let old_iri = std::mem::replace(&mut meta.rt.host.imported_regular_inits, fresh_iri);
+        let fresh_lp = meta.rt.host.lean_parsers.clone();
+        let old_lp = std::mem::replace(&mut meta.rt.host.lean_parsers, fresh_lp);
+        let fresh_fs = meta.rt.host.file_setup.clone();
+        let old_fs = std::mem::replace(&mut meta.rt.host.file_setup, fresh_fs);
+        let fresh_macros = meta.rt.host.macros.clone();
+        let old_macros = std::mem::replace(&mut meta.rt.host.macros, fresh_macros);
+        let fresh_tactics = meta.rt.host.tactics.clone();
+        let old_tactics = std::mem::replace(&mut meta.rt.host.tactics, fresh_tactics);
+        let fresh_cmds = meta.rt.host.commands.clone();
+        let old_cmds = std::mem::replace(&mut meta.rt.host.commands, fresh_cmds);
+        let fresh_terms = meta.rt.host.terms.clone();
+        let old_terms = std::mem::replace(&mut meta.rt.host.terms, fresh_terms);
+        let fresh_cmk = meta.rt.host.core_macro_kinds.clone();
+        let old_cmk = std::mem::replace(&mut meta.rt.host.core_macro_kinds, fresh_cmk);
+        std::mem::forget((
+            old_cs, old_ee, old_eeh, old_tasks, old_fmarks, old_real, old_fpe, old_emd,
+            old_rlc, old_ct, old_da, old_ile, old_ip, old_ih, old_rsnap, old_odc, old_srcc,
+            old_smcc, old_pc, old_sbc, old_scc, old_spbc, old_spc, old_scgc, old_ssc,
+            old_sv, old_os, old_sf, old_ms, old_te, old_fo, old_kc, old_om,
+        ));
+        std::mem::forget((old_pi, old_iri, old_lp, old_fs, old_macros, old_tactics, old_cmds, old_terms, old_cmk));
         std::mem::forget((old_pnm, old_nm, old_ir, old_bfc, old_ie, old_iek, old_ic, old_df, old_ci, old_fm, old_gs, old_ov, old_su));
         meta.rt.host.sync.layer_for_lane();
         meta.rt.host.hs.layer_for_lane();

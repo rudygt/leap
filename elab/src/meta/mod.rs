@@ -1977,14 +1977,26 @@ impl Meta {
         let old_zds = std::mem::take(&mut self.zeta_delta_set);
         let old_un = std::mem::take(&mut self.user_names);
         let old_dv = std::mem::take(&mut self.diagnostic_versions);
-        let old_dqt = std::mem::take(&mut self.dq.transient);
+        let old_dq = std::mem::take(&mut self.dq);
+        let old_aux = std::mem::take(&mut self.aux);
+        let old_undone = std::mem::take(&mut self.undone);
+        let old_hint = std::mem::take(&mut self.hint_index);
+        let old_caches = std::mem::replace(&mut self.caches, Box::default());
+        let old_whnf = std::mem::replace(&mut self.whnf_memo, empty_whnf_memo());
+        let old_infer = std::mem::replace(&mut self.infer_memo, empty_infer_memo());
+        let old_imv = std::mem::replace(&mut self.imv_memo, memo::ImvMemo::new());
+        let old_fwm = std::mem::take(&mut self.free_whnf_memos);
+        let old_fim = std::mem::take(&mut self.free_infer_memos);
+        let old_dm = std::mem::take(&mut self.dirty_m);
+        std::mem::forget((old_imv, old_fwm, old_fim, old_dm));
         let old_ref = std::mem::replace(&mut self.reference, crate::syntax::Syntax::missing());
         let old_ct = std::mem::replace(&mut self.checkpoint_tables, std::cell::RefCell::new(None));
         let old_syn = std::mem::replace(&mut self.syntactic, Box::default());
+        std::mem::forget((old_aux, old_undone, old_hint, old_caches, old_whnf, old_infer));
         std::mem::forget((
             old_synth, old_kp, old_ir, old_loaded, old_vc, old_vis, old_sids, old_uf,
             old_pts, old_sp, old_pp, old_nms, old_rs, old_rm, old_memp, old_sv, old_cs,
-            old_clth, old_zds, old_un, old_dv, old_dqt, old_ref, old_ct, old_syn,
+            old_clth, old_zds, old_un, old_dv, old_dq, old_ref, old_ct, old_syn,
         ));
         std::mem::forget((
             old_seen, old_local, old_inst_trie, old_active_ns, old_local_insts, old_erased_insts,

@@ -92,7 +92,7 @@ impl<'a> Encoder<'a> {
     fn env(&mut self, env: &[Th]) -> Vec<u32> {
         env.iter().map(|t| {
             let next = self.pending.len() as u32;
-            *self.ids.entry(Rc::as_ptr(t) as usize).or_insert_with(|| {
+            *self.ids.entry(t.identity_key()).or_insert_with(|| {
                 self.pending.push(t.clone());
                 next
             })
@@ -100,7 +100,7 @@ impl<'a> Encoder<'a> {
     }
     fn value(&mut self, v: &V) -> Value {
         match v {
-            V::Nat(n) => Value::Nat(*n), V::Str(s) => Value::Str(s.clone()), V::Name(n) => Value::Name(*n),
+            V::Nat(n) => Value::Nat(*n), V::Str(s) => Value::Str(Rc::from(s.as_str())), V::Name(n) => Value::Name(*n),
             V::P(p) => Value::P(*p), V::Fn(p) => Value::Fn(*p), V::PInfo(p) => Value::PInfo(*p),
             V::Stx(s) => Value::Stx(s.clone()), V::Erased => Value::Erased,
             V::Clo(env, e) => Value::Clo(self.env(env), self.expr(*e)), V::App(h, env) => Value::App(*h, self.env(env)),
@@ -110,10 +110,14 @@ impl<'a> Encoder<'a> {
         let mut out = Vec::new();
         while out.len() < self.pending.len() {
             let t = self.pending[out.len()].clone();
-            out.push(match &*t.borrow() {
-                Thunk::Val(v) => Suspended::Val(self.value(v)),
-                Thunk::Lazy(env, e) => Suspended::Lazy(self.env(env), self.expr(*e)),
-                Thunk::Busy => Suspended::Busy,
+            out.push(match &t {
+                Th::FrozenVal(v) => Suspended::Val(self.value(v)),
+                Th::FrozenLazy(env, e) => Suspended::Lazy(self.env(env), self.expr(*e)),
+                Th::Live(rc) => match &*rc.borrow() {
+                    Thunk::Val(v) => Suspended::Val(self.value(v)),
+                    Thunk::Lazy(env, e) => Suspended::Lazy(self.env(env), self.expr(*e)),
+                    Thunk::Busy => Suspended::Busy,
+                },
             });
         }
         out
@@ -128,9 +132,9 @@ fn resolve_expr(e: StoredExpr, exprs: &[Expr]) -> Expr {
 }
 
 fn value(v: Value, thunks: &[Th], exprs: &[Expr]) -> V {
-    let env = |ids: Vec<u32>| Rc::new(ids.into_iter().map(|i| thunks[i as usize].clone()).collect());
+    let env = |ids: Vec<u32>| crate::shared::Shared::from(ids.into_iter().map(|i| thunks[i as usize].clone()).collect::<Vec<_>>());
     match v {
-        Value::Nat(n) => V::Nat(n), Value::Str(s) => V::Str(s), Value::Name(n) => V::Name(n),
+        Value::Nat(n) => V::Nat(n), Value::Str(s) => V::Str(s.into()), Value::Name(n) => V::Name(n),
         Value::P(p) => V::P(p), Value::Fn(p) => V::Fn(p), Value::PInfo(p) => V::PInfo(p),
         Value::Stx(s) => V::Stx(s), Value::Erased => V::Erased,
         Value::Clo(ids, e) => V::Clo(env(ids), resolve_expr(e, exprs)), Value::App(h, ids) => V::App(h, env(ids)),
@@ -182,11 +186,12 @@ pub fn load(path: &Path, st: &mut Store) -> Option<Parsers> {
         let (consts, _, _) = crate::build::const_section::read_all(st, 0, &saved.exprs, &FxHashMap::default(), true);
         consts.into_iter().map(|c| c.ty).collect()
     };
-    let thunks: Vec<Th> = saved.thunks.iter().map(|_| Rc::new(RefCell::new(Thunk::Busy))).collect();
+    let thunks: Vec<Th> = saved.thunks.iter().map(|_| Th::live(Thunk::Busy)).collect();
     for (t, saved) in thunks.iter().zip(saved.thunks) {
-        *t.borrow_mut() = match saved {
+        let Th::Live(rc) = t else { unreachable!() };
+        *rc.borrow_mut() = match saved {
             Suspended::Val(v) => Thunk::Val(value(v, &thunks, &exprs)),
-            Suspended::Lazy(ids, e) => Thunk::Lazy(Rc::new(ids.into_iter().map(|i| thunks[i as usize].clone()).collect()), resolve_expr(e, &exprs)),
+            Suspended::Lazy(ids, e) => Thunk::Lazy(crate::shared::Shared::from(ids.into_iter().map(|i| thunks[i as usize].clone()).collect::<Vec<_>>()), resolve_expr(e, &exprs)),
             Suspended::Busy => Thunk::Busy,
         };
     }

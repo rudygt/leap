@@ -26,6 +26,16 @@ impl TokenStr {
     pub fn as_str(self) -> &'static str {
         self.0
     }
+    pub fn touch_tls() {
+        TOKENS.with(|set| { let _ = set.borrow().len(); });
+    }
+    pub fn layer_for_lane() {
+        TOKENS.with(|set| {
+            let fresh = set.borrow().clone();
+            let old = set.replace(fresh);
+            std::mem::forget(old);
+        });
+    }
 }
 
 impl std::ops::Deref for TokenStr {

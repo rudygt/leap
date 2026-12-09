@@ -164,6 +164,22 @@ impl<T: 'static> Shared<T> {
     /// Whether `a` and `b` are the same value, not copies: no change made through either since one was cloned from
     /// the other.
     #[inline]
+    pub fn into_inner(self) -> T where T: Clone {
+        match self {
+            Self::Live(r) => Rc::try_unwrap(r).unwrap_or_else(|r| (*r).clone()),
+            Self::Frozen(r) => r.clone(),
+        }
+    }
+
+    #[inline]
+    pub fn frozen_ref(&self) -> Option<&'static T> {
+        match self {
+            Self::Frozen(r) => Some(*r),
+            Self::Live(_) => None,
+        }
+    }
+
+    #[inline]
     pub fn make_mut(&mut self) -> &mut T where T: Clone {
         &mut **self
     }
@@ -474,6 +490,7 @@ impl<K: Eq + std::hash::Hash, V> LaneMap<K, V> {
     pub fn len(&self) -> usize { self.zygote.len() + self.own.len() }
     pub fn keys(&self) -> impl Iterator<Item = &K> { self.zygote.keys().chain(self.own.keys()) }
     pub fn values(&self) -> impl Iterator<Item = &V> { self.zygote.values().chain(self.own.values()) }
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> { self.zygote.values_mut().chain(self.own.values_mut()) }
     /// In a lane just forked from the zygote: the entries so far become the zygote's layer.
     pub fn layer_for_lane(&mut self) {
         assert!(self.zygote.is_empty(), "a lane forked from a lane");

@@ -1097,9 +1097,6 @@ impl Axioms {
     #[inline(never)]
     fn materialize_cached(&self, i: u32, c: &Const) -> &Const {
         if let Some(lane) = &self.lane {
-            if let Some(v) = self.cache.get_matching(i, c) {
-                return v;
-            }
             lane.get_or_insert(i, c)
         } else {
             self.cache.get_or_insert(i, c)

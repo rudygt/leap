@@ -56,6 +56,10 @@ pub(crate) fn next_scope() -> u64 {
     QUOT.with(|q| q.borrow().next.max(FIRST_SCOPE))
 }
 
+pub(crate) fn touch_tls() {
+    QUOT.with(|q| { let _ = q.borrow().next; });
+}
+
 /// A Lean entry's current scope and its share of the fresh scope supply.
 #[derive(Clone, Copy)]
 pub(super) enum QuotationScope {

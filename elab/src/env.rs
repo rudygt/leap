@@ -895,6 +895,31 @@ impl ConstantPrefix {
     fn at(&self, index: usize) -> &Const {
         self.get_slot(index).and_then(|s| s.get()).expect("published constant")
     }
+    fn layer_for_lane(&mut self) {
+        let mut fresh_chunks: Vec<OnceLock<Arc<[OnceLock<Box<Const>>]>>> = self.chunks.iter().map(|cell| {
+            let next = OnceLock::new();
+            if let Some(chunk) = cell.get() {
+                let _ = next.set(Arc::clone(chunk));
+            }
+            next
+        }).collect();
+        let rem = self.len % CONSTANT_CHUNK;
+        if rem > 0 {
+            let last_idx = self.len / CONSTANT_CHUNK;
+            if let Some(old_chunk) = fresh_chunks[last_idx].get() {
+                let new_chunk: Arc<[OnceLock<Box<Const>>]> = (0..CONSTANT_CHUNK).map(|i| {
+                    let slot = OnceLock::new();
+                    if i < rem && let Some(c) = old_chunk[i].get() {
+                        let _ = slot.set(Box::new((**c).clone()));
+                    }
+                    slot
+                }).collect::<Vec<_>>().into();
+                fresh_chunks[last_idx] = OnceLock::from(new_chunk);
+            }
+        }
+        let old = std::mem::replace(&mut self.chunks, Arc::new(fresh_chunks));
+        std::mem::forget(old);
+    }
 }
 
 const LOCAL_META_CHUNK: usize = 4096;
@@ -942,6 +967,15 @@ struct LocalConstants {
 }
 
 impl LocalConstants {
+    fn layer_for_lane(&mut self) {
+        self.prefix.layer_for_lane();
+        let fresh_meta: Vec<Vec<LocalMeta>> = self.meta_chunks.clone();
+        let old_meta = std::mem::replace(&mut self.meta_chunks, fresh_meta);
+        let fresh_wide = self.wide_lparams.clone();
+        let old_wide = std::mem::replace(&mut self.wide_lparams, fresh_wide);
+        std::mem::forget((old_meta, old_wide));
+    }
+
     fn reserve_slot(&mut self) -> usize {
         let index = self.prefix.len;
         if index % CONSTANT_CHUNK == 0 {
@@ -1312,6 +1346,7 @@ impl Env {
 
     pub fn layer_for_lane(&mut self) {
         LANE_MAPPED_FROZEN.with(|f| f.set(true));
+        self.consts.layer_for_lane();
         self.index.layer_for_lane();
         self.revisions.layer_for_lane();
         let mapped = self.mapped.clone();
