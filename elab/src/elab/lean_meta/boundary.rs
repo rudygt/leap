@@ -1765,7 +1765,7 @@ fn instantiate_mvars_of<C: Core>(rt: &mut Rt<H<C>>, mctx: Ref<'_, lean::MetavarC
     if (handles::expr_flags(rt, e.erase())? >> 41) & 3 == 0 {
         return Ok(Obj::pair(mctx.to_owned(), e.to_owned()));
     }
-    let h = if rt.host.frozen_mctxs.is_frozen(mctx) {
+    let h = if rt.host.frozen_mctxs.is_snapshot(mctx) {
         terms::instantiate_frozen_mvars(rt, mctx, e)?
     } else {
         state::sync(rt, mctx)?;
@@ -1807,7 +1807,7 @@ fn instantiate_lmvars_of<C: Core>(rt: &mut Rt<H<C>>, mctx: Ref<'_, lean::Metavar
     if data & (1 << 32) == 0 {
         return Ok(Obj::pair(mctx.to_owned(), l.to_owned()));
     }
-    let h = if rt.host.frozen_mctxs.is_frozen(mctx) {
+    let h = if rt.host.frozen_mctxs.is_snapshot(mctx) {
         terms::instantiate_frozen_level(rt, mctx, l)?
     } else {
         state::sync(rt, mctx)?;

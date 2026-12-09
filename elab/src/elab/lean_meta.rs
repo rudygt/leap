@@ -4997,7 +4997,7 @@ impl<C: Core> Elab<C> {
 
     /// Run stock's command linters on the info trees collected by the file frontend.
     pub(crate) fn lean_meta_frontend_linters(&mut self, stx: &crate::syntax::Syntax) -> R<()> {
-        let _ = self.lean_meta_frontend_linters_with_trees(stx)?;
+        let _ = self.lean_meta_frontend_linters_inner(stx, false)?;
         Ok(())
     }
 
@@ -5006,6 +5006,14 @@ impl<C: Core> Elab<C> {
     pub(crate) fn lean_meta_frontend_linters_with_trees(
         &mut self,
         stx: &crate::syntax::Syntax,
+    ) -> R<Vec<crate::elab::info_tree::LeanTree>> {
+        self.lean_meta_frontend_linters_inner(stx, true)
+    }
+
+    fn lean_meta_frontend_linters_inner(
+        &mut self,
+        stx: &crate::syntax::Syntax,
+        keep_frozen: bool,
     ) -> R<Vec<crate::elab::info_tree::LeanTree>> {
         // The frontend's trees stay the elaborator's; the conversion reads them while the elaborator is the runtime's.
         let (trees, holes) = (std::mem::take(&mut self.info.trees), std::mem::take(&mut self.info.assignment));
@@ -5017,7 +5025,11 @@ impl<C: Core> Elab<C> {
         let result = (|| {
             let prof_linters = meta.rt.profile.is_some() || meta.rt.categories.is_some();
             let timing = prof_linters.then(|| (crate::instr::count(), std::time::Instant::now()));
-            let converted = info::convert(&mut meta.rt, &trees, &holes);
+            let converted = if keep_frozen {
+                info::convert(&mut meta.rt, &trees, &holes)
+            } else {
+                info::convert_for_linters(&mut meta.rt, &trees, &holes)
+            };
             let converted_timing = timing.map(|(start, started)| {
                 let (at, now) = (crate::instr::count(), std::time::Instant::now());
                 meta.rt.host.linter_instructions[0] += at - start;
@@ -5028,7 +5040,7 @@ impl<C: Core> Elab<C> {
             (el.info.trees, el.info.assignment) = (trees, holes);
             let trees = converted.map_err(|Trap(t)| format!("linter info trees: {t}"))?;
             let array = info::tree_array(&trees);
-            kept_trees = trees;
+            if keep_frozen { kept_trees = trees; }
             let stx = syntax::to_lean_owned(&mut meta.rt.host, stx);
             let outer = meta.rt.elab().begin_lint_realized();
             let r = meta.run_lean_command(stx.clone(), |rt, spec| lean_rt::calls::run_frontend_linters(rt, spec, stx, array, lean_rt::typed::Erased));
