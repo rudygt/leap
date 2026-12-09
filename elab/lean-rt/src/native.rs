@@ -545,6 +545,16 @@ impl<H: Host> Rt<H> {
         m.table[i + 3] = 1;
     }
 
+    /// Cache the callee's arity in bits 32..47 of `slot[1]` for inline `Pap`.
+    pub(crate) fn cache_pap_arity(&mut self, slot: usize, arity: usize) {
+        if arity > 0 && arity <= 0xffff {
+            let (m, i) = self.slot_at(slot);
+            if ((m.table[i + 1] >> 32) & 0xffff) == 0 {
+                m.table[i + 1] |= (arity as u64) << 32;
+            }
+        }
+    }
+
     /// Mark the slot at `slot` as calling a primitive ([`PRIM_BIT`]).
     pub(crate) fn mark_prim_slot(&mut self, slot: usize) {
         let (m, i) = self.slot_at(slot);

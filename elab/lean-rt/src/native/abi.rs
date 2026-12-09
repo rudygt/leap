@@ -610,15 +610,8 @@ pub(super) unsafe extern "C" fn n_pap<H: Host>(ctx: *mut NativeCtx, slot: *mut u
         (rt, a, f)
     };
     let r = rt.partial_application(f, a);
-    if r.is_ok() && let Some(arity) = rt.arity(f) && arity > 0 && arity <= 0xffff {
-        // SAFETY: `slot` is a resolved slot in a loaded module's table; bits 32..47 cache the callee's arity for inline `Pap`.
-        unsafe {
-            let p = slot.add(1);
-            let w = *p;
-            if ((w >> 32) & 0xffff) == 0 {
-                *p = w | ((arity as u64) << 32);
-            }
-        }
+    if r.is_ok() && let Some(arity) = rt.arity(f) {
+        rt.cache_pap_arity(slot as usize, arity);
     }
     ok(rt, r)
 }
