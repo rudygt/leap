@@ -256,6 +256,11 @@ pub fn before_fork() {
     if state.active.swap(false, Ordering::AcqRel) {
         set_prot_ranges(state, libc::PROT_READ | libc::PROT_WRITE);
     }
+    if mode() == Mode::Zygote && state.nranges > 0 {
+        // Keep the frozen-base snapshot from the first fork (unprotected across `fork()` so the
+        // child never inherits `PROT_READ`, then re-armed in the parent by `arm_zygote()`).
+        return;
+    }
 
     let state_lo = ptr as usize;
     let state_hi = state_lo + state_alloc_len();
@@ -451,6 +456,7 @@ pub fn before_fork() {
         }
     }
 
+    state.ranges[..nranges].sort_unstable_by_key(|r| r.start);
     state.nranges = nranges;
     state.watched_bytes = watched_bytes;
 
