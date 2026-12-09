@@ -2202,7 +2202,8 @@ fn build_imported<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<Imported> {
     let (mut modules, mut all, mut data) = (Vec::with_capacity(cap), Vec::new(), Vec::with_capacity(cap));
     let mut srcs: Vec<(Src, Option<OLeanLevel>)> = Vec::with_capacity(cap);
     let mut image_pos = FxHashMap::with_capacity_and_hasher(cap, Default::default());
-    let mut build_pos = FxHashMap::with_capacity_and_hasher(cap.saturating_sub(rt.host.im.modules().len()), Default::default());
+    let build_cap = if known.is_some() { cap.saturating_sub(rt.host.im.modules().len()).max(64) } else { 0 };
+    let mut build_pos = FxHashMap::with_capacity_and_hasher(build_cap, Default::default());
     let mut by_native_module = FxHashMap::with_capacity_and_hasher(cap, Default::default());
     let mut images_without_data = Vec::new();
     let mut builds_without_data = Vec::new();

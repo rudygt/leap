@@ -35,12 +35,23 @@ pub fn pure_thunk(value: Obj) -> Obj {
 
 /// Consume a value for storage in a cell that can outlive this native invocation.
 pub(crate) fn stored<H: Host>(rt: &mut Rt<H>, target: Ref<'_>, value: Obj) -> R<Obj> {
-    if target.object_kind() == ObjKind::Task { return retain_stored(rt, value, bx(0) as usize); }
+    if target.object_kind() == ObjKind::Task {
+        if value.borrow().is_scalar() { return Ok(value); }
+        return retain_stored(rt, value, bx(0) as usize);
+    }
     // A cell reachable from a cached global constant outlives every native invocation.
     if !target.is_persistent() && target.cell_context() == *H::cell_context(rt) { return Ok(value); }
+    if value.borrow().is_scalar() {
+        target.set_cell_context(ESCAPED_CONTEXT);
+        return Ok(value);
+    }
     let previous = target.cell_value_addr();
-    // An emptied cell (`ST.Ref.take`) replaces what was taken from it.
-    let previous = if previous == 0 { rt.taken.remove(&target.addr()).unwrap_or(bx(0) as usize) } else { previous };
+    // An emptied cell (`ST.Ref.take`) or scalar-swapped cell (`ST.Ref.modify`) replaces what was taken from it.
+    let previous = if previous == 0 || (previous & 1) != 0 {
+        rt.taken.remove(&target.addr()).unwrap_or(previous)
+    } else {
+        previous
+    };
     let result = retain_stored(rt, value, previous);
     target.set_cell_context(ESCAPED_CONTEXT);
     result
@@ -73,7 +84,7 @@ crate::prim! {
 pub fn ref_set<H: Host>(rt: &mut Rt<H>, reference: Ref<'_>, value: Obj) -> R<()> {
     if reference.is_shared_cell() {
         let previous = rt.taken.remove(&reference.addr()).unwrap_or(bx(0) as usize);
-        let value = retain_stored(rt, value, previous)?;
+        let value = if value.borrow().is_scalar() { value } else { retain_stored(rt, value, previous)? };
         reference.put_shared_ref(value);
         return Ok(());
     }
@@ -84,12 +95,29 @@ pub fn ref_set<H: Host>(rt: &mut Rt<H>, reference: Ref<'_>, value: Obj) -> R<()>
 /// Replace a cell's value, transferring its previous reference to the caller.
 pub fn swap_ref<H: Host>(rt: &mut Rt<H>, reference: Ref<'_>, value: Obj) -> R<Obj> {
     if reference.is_shared_cell() {
+        if value.borrow().is_scalar() {
+            let old = reference.swap_shared_ref(value);
+            let oa = old.borrow().addr();
+            if oa != 0 && (oa & 1) == 0 {
+                rt.taken.insert(reference.addr(), oa);
+            }
+            return Ok(old);
+        }
         let previous = reference.read_ref_cell(false);
         let value = retain_stored(rt, value, previous.borrow().addr())?;
         return Ok(reference.swap_shared_ref(value));
     }
+    let is_scalar = value.borrow().is_scalar();
+    let track_taken = is_scalar && (reference.is_persistent() || reference.cell_context() == ESCAPED_CONTEXT);
     let value = stored(rt, reference, value)?;
-    Ok(reference.swap_local_ref(value))
+    let old = reference.swap_local_ref(value);
+    if track_taken {
+        let oa = old.borrow().addr();
+        if oa != 0 && (oa & 1) == 0 {
+            rt.taken.insert(reference.addr(), oa);
+        }
+    }
+    Ok(old)
 }
 
 crate::prim! {
@@ -101,7 +129,7 @@ crate::prim! {
     pub(crate) fn ref_take(rt, _s: Erased, _t: Erased, r: Ref, _w: Erased) -> Obj {
         let value = r.read_ref_cell(true);
         // A converted cell's next write replaces what this takes (`Ref.modify` takes, then puts).
-        if r.is_shared_cell() || r.cell_context() == ESCAPED_CONTEXT {
+        if r.is_shared_cell() || r.is_persistent() || r.cell_context() == ESCAPED_CONTEXT {
             rt.taken.insert(r.addr(), value.borrow().addr());
         }
         Ok(value)

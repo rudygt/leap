@@ -163,219 +163,251 @@ impl Published {
     }
 
     #[inline(always)]
-    fn child_needs_visit(&self, field: Ref<'_>, images: &mut super::ImageRanges, persistent: &mut super::persistent::Persistent) -> bool {
-        if field.is_scalar() { return false; }
+    fn classify_node<'a>(&self, field: Ref<'a>, images: &mut super::ImageRanges, persistent: &mut super::persistent::Persistent) -> ChildState<'a> {
+        if field.is_scalar() { return ChildState::Skip; }
         let fa = field.addr();
-        if images.contains(fa) { return false; }
+        if images.contains(fa) { return ChildState::Skip; }
         let frc = field.ref_count();
-        if frc == 0 && persistent.contains(fa) { return false; }
-        if frc != 1 && self.contains_id(field.id()) { return false; }
+        if frc == 0 && persistent.contains(fa) { return ChildState::Skip; }
+        // The index owns a reference to each node, so an indexed node is never exclusive: its count is above 1, or
+        // negative for one shared between threads (as a value published through a shared reference is).
+        if frc != 1 && self.contains_id(field.id()) { return ChildState::Skip; }
         match field.graph_node() {
-            lean_rt::obj::GraphNode::Leaf => false,
-            lean_rt::obj::GraphNode::Compound(fs) => !fs.is_empty(),
-            lean_rt::obj::GraphNode::Ref | lean_rt::obj::GraphNode::Thunk => frc > 0,
-            lean_rt::obj::GraphNode::External => extensions(field) || local_handle(field),
-            lean_rt::obj::GraphNode::Promise | lean_rt::obj::GraphNode::Task => true,
+            lean_rt::obj::GraphNode::Leaf => ChildState::Skip,
+            lean_rt::obj::GraphNode::Compound(fs) => {
+                if fs.is_empty() { ChildState::Skip } else { ChildState::Compound(fs, frc) }
+            }
+            lean_rt::obj::GraphNode::Ref | lean_rt::obj::GraphNode::Thunk => {
+                if frc <= 0 { ChildState::Skip } else { ChildState::Bad }
+            }
+            lean_rt::obj::GraphNode::External => {
+                if extensions(field) || local_handle(field) { ChildState::Bad } else { ChildState::Skip }
+            }
+            lean_rt::obj::GraphNode::Promise => ChildState::Bad,
+            lean_rt::obj::GraphNode::Task => {
+                let state = field.task_state();
+                if state.completed && state.converted && state.stable {
+                    ChildState::Skip
+                } else {
+                    ChildState::Bad
+                }
+            }
         }
     }
 
-    fn immutable_fresh(&mut self, root: Ref<'_>, images: &mut super::ImageRanges, persistent: &mut super::persistent::Persistent) -> bool {
-        if root.is_scalar() || images.contains(root.addr()) { return true; }
+    fn immutable_fresh<'a>(&mut self, root: Ref<'a>, images: &mut super::ImageRanges, persistent: &mut super::persistent::Persistent) -> bool {
+        let (root_fields, root_rc) = match self.classify_node(root, images, persistent) {
+            ChildState::Skip => return true,
+            ChildState::Bad => return false,
+            ChildState::Compound(fs, rc) => (fs, rc),
+        };
+        enum FreshItem<'a> {
+            Visit { o: Ref<'a>, fields: &'a [Ref<'a>], rc: i32 },
+            Close { o: Ref<'a>, persistent: bool },
+        }
         self.path.clear();
         self.open.clear();
-        let mut pending: smallvec::SmallVec<[Ref<'_>; 64]> = smallvec::SmallVec::new();
-        pending.push(root);
+        let mut pending: smallvec::SmallVec<[FreshItem<'a>; 64]> = smallvec::SmallVec::new();
+        pending.push(FreshItem::Visit { o: root, fields: root_fields, rc: root_rc });
         let mut root_ok = true;
-        while let Some(o) = pending.pop() {
-            if o.is_scalar() {
-                let closing = pending.pop().expect("open node");
-                self.path.pop(closing.addr());
-                let ok = self.open.pop().expect("open immutability frame");
-                if ok {
-                    if closing.is_persistent() {
-                        persistent.insert(closing.addr());
+        while let Some(item) = pending.pop() {
+            match item {
+                FreshItem::Close { o, persistent: is_pers } => {
+                    self.path.pop(o.addr());
+                    let ok = self.open.pop().expect("open immutability frame");
+                    if ok {
+                        if is_pers {
+                            persistent.insert(o.addr());
+                        } else {
+                            self.nodes.insert(Root::of(o));
+                        }
+                    } else if let Some(top) = self.open.last_mut() {
+                        *top = false;
                     } else {
-                        self.nodes.insert(Root::of(closing));
+                        root_ok = false;
                     }
-                } else if let Some(top) = self.open.last_mut() {
-                    *top = false;
-                } else {
-                    root_ok = false;
                 }
-                continue;
-            }
-            let addr = o.addr();
-            let rc = o.ref_count();
-            if rc == 0 && persistent.contains(addr) { continue; }
-            // The index owns a reference to each node, so an indexed node is never exclusive: its count is above 1, or
-            // negative for one shared between threads (as a value published through a shared reference is).
-            if rc != 1 && self.contains_id(o.id()) { continue; }
-            let fields = match o.graph_node() {
-                lean_rt::obj::GraphNode::Compound(fields) => fields,
-                lean_rt::obj::GraphNode::Ref | lean_rt::obj::GraphNode::Thunk if rc <= 0 => continue,
-                lean_rt::obj::GraphNode::Promise | lean_rt::obj::GraphNode::Ref | lean_rt::obj::GraphNode::Thunk => {
-                    if let Some(top) = self.open.last_mut() { *top = false; } else { root_ok = false; }
-                    continue;
-                }
-                lean_rt::obj::GraphNode::Task => {
-                    let state = o.task_state();
-                    if !(state.completed && state.converted && state.stable) {
+                FreshItem::Visit { o, fields, rc } => {
+                    let addr = o.addr();
+                    // A shared sibling popped earlier in the same traversal may have certified `o` since push.
+                    if rc != 1 {
+                        if rc == 0 && persistent.contains(addr) { continue; }
+                        if self.contains_id(o.id()) { continue; }
+                    }
+                    let track = rc != 1 || o.same(root);
+                    let mark = pending.len();
+                    if track {
+                        pending.push(FreshItem::Close { o, persistent: rc == 0 });
+                    }
+                    let after_sentinel = pending.len();
+                    let mut child_bad = false;
+                    for &field in fields.iter().rev() {
+                        match self.classify_node(field, images, persistent) {
+                            ChildState::Skip => {}
+                            ChildState::Bad => child_bad = true,
+                            ChildState::Compound(cfs, frc) => {
+                                pending.push(FreshItem::Visit { o: field, fields: cfs, rc: frc });
+                            }
+                        }
+                    }
+                    if track {
+                        if pending.len() == after_sentinel {
+                            pending.truncate(mark);
+                            if !child_bad {
+                                if rc == 0 {
+                                    persistent.insert(addr);
+                                } else {
+                                    self.nodes.insert(Root::of(o));
+                                }
+                            } else if let Some(top) = self.open.last_mut() {
+                                *top = false;
+                            } else {
+                                root_ok = false;
+                            }
+                        } else {
+                            if !self.path.push(addr) { return false; }
+                            self.open.push(!child_bad);
+                        }
+                    } else if child_bad {
                         if let Some(top) = self.open.last_mut() { *top = false; } else { root_ok = false; }
                     }
-                    continue;
-                }
-                lean_rt::obj::GraphNode::External if extensions(o) || local_handle(o) => {
-                    if let Some(top) = self.open.last_mut() { *top = false; } else { root_ok = false; }
-                    continue;
-                }
-                _ => continue,
-            };
-            if fields.is_empty() { continue; }
-            let track = o.same(root) || rc != 1;
-            let mark = pending.len();
-            if track {
-                pending.push(o);
-                pending.push(Ref::scalar(0));
-            }
-            let after_sentinel = pending.len();
-            for &field in fields.iter().rev() {
-                if self.child_needs_visit(field, images, persistent) {
-                    pending.push(field);
-                }
-            }
-            if track {
-                if pending.len() == after_sentinel {
-                    pending.truncate(mark);
-                    if rc == 0 {
-                        persistent.insert(addr);
-                    } else {
-                        self.nodes.insert(Root::of(o));
-                    }
-                } else {
-                    if !self.path.push(addr) { return false; }
-                    self.open.push(true);
                 }
             }
         }
         root_ok
     }
 
-    fn immutable_delta(&mut self, root: Ref<'_>, previous: Ref<'_>, images: &mut super::ImageRanges, persistent: &mut super::persistent::Persistent) -> bool {
-        if root.same(previous) || root.is_scalar() || images.contains(root.addr()) { return true; }
+    fn immutable_delta<'a>(&mut self, root: Ref<'a>, previous: Ref<'a>, images: &mut super::ImageRanges, persistent: &mut super::persistent::Persistent) -> bool {
+        if root.same(previous) { return true; }
+        let (root_fields, root_rc) = match self.classify_node(root, images, persistent) {
+            ChildState::Skip => return true,
+            ChildState::Bad => return false,
+            ChildState::Compound(fs, rc) => (fs, rc),
+        };
+        enum DeltaItem<'a> {
+            Visit { o: Ref<'a>, prior: Ref<'a>, fields: &'a [Ref<'a>], rc: i32 },
+            Close { o: Ref<'a>, persistent: bool },
+        }
         self.path.clear();
         self.open.clear();
-        // `(o, prior)`: when `o` is scalar, `prior` is the node whose open immutability frame is closing.
-        let mut pending: smallvec::SmallVec<[(Ref<'_>, Ref<'_>); 64]> = smallvec::SmallVec::new();
-        pending.push((root, previous));
+        let mut pending: smallvec::SmallVec<[DeltaItem<'a>; 64]> = smallvec::SmallVec::new();
+        pending.push(DeltaItem::Visit { o: root, prior: previous, fields: root_fields, rc: root_rc });
         let mut root_ok = true;
-        while let Some((o, prior)) = pending.pop() {
-            if o.is_scalar() {
-                let closing = prior;
-                self.path.pop(closing.addr());
-                let ok = self.open.pop().expect("open immutability frame");
-                if ok {
-                    if closing.is_persistent() {
-                        persistent.insert(closing.addr());
-                    } else {
-                        self.nodes.insert(Root::of(closing));
-                    }
-                } else if let Some(top) = self.open.last_mut() {
-                    *top = false;
-                } else {
-                    root_ok = false;
-                }
-                continue;
-            }
-            let addr = o.addr();
-            let rc = o.ref_count();
-            if rc == 0 && persistent.contains(addr) { continue; }
-            if rc != 1 && self.contains_id(o.id()) { continue; }
-            let fields = match o.graph_node() {
-                lean_rt::obj::GraphNode::Compound(fields) => fields,
-                lean_rt::obj::GraphNode::Ref | lean_rt::obj::GraphNode::Thunk if rc <= 0 => continue,
-                lean_rt::obj::GraphNode::Promise | lean_rt::obj::GraphNode::Ref | lean_rt::obj::GraphNode::Thunk => {
-                    if let Some(top) = self.open.last_mut() { *top = false; } else { root_ok = false; }
-                    continue;
-                }
-                lean_rt::obj::GraphNode::Task => {
-                    let state = o.task_state();
-                    if !(state.completed && state.converted && state.stable) {
-                        if let Some(top) = self.open.last_mut() { *top = false; } else { root_ok = false; }
-                    }
-                    continue;
-                }
-                lean_rt::obj::GraphNode::External if extensions(o) || local_handle(o) => {
-                    if let Some(top) = self.open.last_mut() { *top = false; } else { root_ok = false; }
-                    continue;
-                }
-                _ => continue,
-            };
-            if fields.is_empty() { continue; }
-            if prior.is_scalar() {
-                let track = o.same(root) || rc != 1;
-                let mark = pending.len();
-                if track {
-                    pending.push((Ref::scalar(0), o));
-                }
-                let after_sentinel = pending.len();
-                for &field in fields.iter().rev() {
-                    if self.child_needs_visit(field, images, persistent) {
-                        pending.push((field, Ref::scalar(0)));
-                    }
-                }
-                if track {
-                    if pending.len() == after_sentinel {
-                        pending.truncate(mark);
-                        if rc == 0 {
-                            persistent.insert(addr);
+        while let Some(item) = pending.pop() {
+            match item {
+                DeltaItem::Close { o, persistent: is_pers } => {
+                    self.path.pop(o.addr());
+                    let ok = self.open.pop().expect("open immutability frame");
+                    if ok {
+                        if is_pers {
+                            persistent.insert(o.addr());
                         } else {
                             self.nodes.insert(Root::of(o));
                         }
+                    } else if let Some(top) = self.open.last_mut() {
+                        *top = false;
                     } else {
-                        if !self.path.push(addr) { return false; }
-                        self.open.push(true);
+                        root_ok = false;
                     }
                 }
-                continue;
-            }
-            let prior_fields = prior.children_slice();
-            if !o.same(root) && prior_fields.len() <= 4 && prior_fields.iter().any(|&pf| o.same(pf)) {
-                continue;
-            }
-            let track = o.same(root) || rc != 1;
-            let mark = pending.len();
-            if track {
-                pending.push((Ref::scalar(0), o));
-            }
-            let after_sentinel = pending.len();
-            let same_tag = o.tag() == prior.tag();
-            for (index, &field) in fields.iter().enumerate().rev() {
-                if field.is_scalar() || field.same(prior) { continue; }
-                let old = prior_fields.get(index).copied().unwrap_or(Ref::scalar(0));
-                if field.same(old) { continue; }
-                if prior_fields.len() <= 4 && prior_fields.iter().any(|&pf| field.same(pf)) { continue; }
-                if self.child_needs_visit(field, images, persistent) {
-                    let next_prior = if !old.is_scalar() {
-                        old
-                    } else if same_tag {
-                        prior
-                    } else {
-                        Ref::scalar(0)
-                    };
-                    pending.push((field, next_prior));
-                }
-            }
-            if track {
-                if pending.len() == after_sentinel {
-                    pending.truncate(mark);
-                    if rc == 0 {
-                        persistent.insert(addr);
-                    } else {
-                        self.nodes.insert(Root::of(o));
+                DeltaItem::Visit { o, prior, fields, rc } => {
+                    let addr = o.addr();
+                    if rc != 1 {
+                        if rc == 0 && persistent.contains(addr) { continue; }
+                        if self.contains_id(o.id()) { continue; }
                     }
-                } else {
-                    if !self.path.push(addr) { return false; }
-                    self.open.push(true);
+                    let track = rc != 1 || o.same(root);
+                    if prior.is_scalar() {
+                        let mark = pending.len();
+                        if track {
+                            pending.push(DeltaItem::Close { o, persistent: rc == 0 });
+                        }
+                        let after_sentinel = pending.len();
+                        let mut child_bad = false;
+                        for &field in fields.iter().rev() {
+                            match self.classify_node(field, images, persistent) {
+                                ChildState::Skip => {}
+                                ChildState::Bad => child_bad = true,
+                                ChildState::Compound(cfs, frc) => {
+                                    pending.push(DeltaItem::Visit { o: field, prior: Ref::scalar(0), fields: cfs, rc: frc });
+                                }
+                            }
+                        }
+                        if track {
+                            if pending.len() == after_sentinel {
+                                pending.truncate(mark);
+                                if !child_bad {
+                                    if rc == 0 {
+                                        persistent.insert(addr);
+                                    } else {
+                                        self.nodes.insert(Root::of(o));
+                                    }
+                                } else if let Some(top) = self.open.last_mut() {
+                                    *top = false;
+                                } else {
+                                    root_ok = false;
+                                }
+                            } else {
+                                if !self.path.push(addr) { return false; }
+                                self.open.push(!child_bad);
+                            }
+                        } else if child_bad {
+                            if let Some(top) = self.open.last_mut() { *top = false; } else { root_ok = false; }
+                        }
+                        continue;
+                    }
+                    let prior_fields = prior.children_slice();
+                    if !o.same(root) && prior_fields.len() <= 4 && prior_fields.iter().any(|&pf| o.same(pf)) {
+                        continue;
+                    }
+                    let mark = pending.len();
+                    if track {
+                        pending.push(DeltaItem::Close { o, persistent: rc == 0 });
+                    }
+                    let after_sentinel = pending.len();
+                    let same_tag = o.tag() == prior.tag();
+                    let mut child_bad = false;
+                    for (index, &field) in fields.iter().enumerate().rev() {
+                        if field.is_scalar() || field.same(prior) { continue; }
+                        let old = prior_fields.get(index).copied().unwrap_or(Ref::scalar(0));
+                        if field.same(old) { continue; }
+                        if prior_fields.len() <= 4 && prior_fields.iter().any(|&pf| field.same(pf)) { continue; }
+                        match self.classify_node(field, images, persistent) {
+                            ChildState::Skip => {}
+                            ChildState::Bad => child_bad = true,
+                            ChildState::Compound(cfs, frc) => {
+                                let next_prior = if !old.is_scalar() {
+                                    old
+                                } else if same_tag {
+                                    prior
+                                } else {
+                                    Ref::scalar(0)
+                                };
+                                pending.push(DeltaItem::Visit { o: field, prior: next_prior, fields: cfs, rc: frc });
+                            }
+                        }
+                    }
+                    if track {
+                        if pending.len() == after_sentinel {
+                            pending.truncate(mark);
+                            if !child_bad {
+                                if rc == 0 {
+                                    persistent.insert(addr);
+                                } else {
+                                    self.nodes.insert(Root::of(o));
+                                }
+                            } else if let Some(top) = self.open.last_mut() {
+                                *top = false;
+                            } else {
+                                root_ok = false;
+                            }
+                        } else {
+                            if !self.path.push(addr) { return false; }
+                            self.open.push(!child_bad);
+                        }
+                    } else if child_bad {
+                        if let Some(top) = self.open.last_mut() { *top = false; } else { root_ok = false; }
+                    }
                 }
             }
         }
@@ -420,6 +452,12 @@ impl Published {
         }
         self.live_after_sweep = self.nodes.len();
     }
+}
+
+enum ChildState<'a> {
+    Skip,
+    Bad,
+    Compound(&'a [Ref<'a>], i32),
 }
 
 enum Shape {
@@ -646,6 +684,7 @@ impl Objects {
     /// have been freed unless certified). A value the cell kept without converting it (written before the cell escaped)
     /// can hold local handles, so the previous value is a predecessor only with a certificate.
     pub(crate) fn copy_cell<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, root: Ref, previous: usize) -> R<Obj> {
+        if root.is_scalar() { return Ok(root.to_owned()); }
         let previous = self.published.get(previous);
         self.copy_delta(rt, root, previous.as_ref().map_or_else(|| Ref::scalar(0), Obj::borrow)).map(|(value, _)| value)
     }

@@ -3073,7 +3073,7 @@ impl<H: Host> Rt<H> {
                     if inline {
                         let r = ref_at!(reference);
                         let value = r.read_ref_cell(take).into_raw();
-                        if take && (r.is_shared_cell() || r.cell_context() == crate::obj::ESCAPED_CONTEXT) {
+                        if take && (r.is_shared_cell() || r.is_persistent() || r.cell_context() == crate::obj::ESCAPED_CONTEXT) {
                             self.taken.insert(r.addr(), value as usize);
                         }
                         wr!(x, value as u64);
