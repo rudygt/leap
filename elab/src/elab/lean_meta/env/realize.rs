@@ -354,6 +354,7 @@ impl Scopes {
     pub(super) fn retained_contexts(&self) -> usize { self.contexts.iter().filter(|c| c.strong_count() > 0).count() }
     pub(super) fn end_declaration(&mut self) { self.objects.end_declaration(); }
     pub(super) fn active(&self) -> usize { self.active }
+    pub(super) fn invocation(&self) -> usize { self.invocation }
     pub(super) fn finish_initializers(&mut self, module: Name) { self.imported.remove(&module.0); }
     pub(super) fn retain_declared(&mut self, mut keep: impl FnMut(u32) -> bool) {
         self.declared.retain(|&n, _| keep(n));
@@ -431,6 +432,16 @@ pub(super) fn active_environment<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> Op
 /// The module of context `id`'s environments: the build's current one for none (0).
 pub(super) fn context_module<C: Core>(rt: &mut Rt<H<C>>, id: usize) -> Name {
     if id == 0 { rt.elab().module } else { rt.host.exts.realizations.context(id).module }
+}
+
+/// Whether context `id` is for the current module with the exact same import view (`project`),
+/// so its import-header `ModuleIdx` answers are identical to the current module's.
+#[inline]
+pub(super) fn context_same_project<C: Core>(rt: &mut Rt<H<C>>, id: usize) -> bool {
+    if id == 0 { return true; }
+    let module = rt.elab().module;
+    let ctx = rt.host.exts.realizations.context(id);
+    ctx.module == module && crate::shared::Shared::ptr_eq(&ctx.view.project, &rt.host.exts.project)
 }
 
 /// Whether context `id` is of an import root's environment ([`import_root_environment`]): the root's own, or a branch

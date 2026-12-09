@@ -11,6 +11,39 @@ const FIND: [&str; 2] = [
     "Lean.SMap.find?._at_.Lean.Compiler.LCNF.Simp.ConstantFold.applyFolders.spec_0",
 ];
 
+const CLASS_CACHE_SLOTS: usize = 512;
+
+pub(super) struct ClassCache {
+    smap_imported_addr: usize,
+    smap_local_addr: usize,
+    base_snap: ExtensionStates,
+    versions_gen: u64,
+    slots: Box<[(Option<Obj<lean::Name>>, bool); CLASS_CACHE_SLOTS]>,
+}
+
+impl Default for ClassCache {
+    fn default() -> Self {
+        Self {
+            smap_imported_addr: 0,
+            smap_local_addr: 0,
+            base_snap: ExtensionStates::default(),
+            versions_gen: u64::MAX,
+            slots: Box::new(std::array::from_fn(|_| (None, false))),
+        }
+    }
+}
+
+impl ClassCache {
+    pub(super) fn clear(&mut self) {
+        self.smap_imported_addr = 0;
+        self.smap_local_addr = 0;
+        self.versions_gen = u64::MAX;
+        for slot in self.slots.iter_mut() {
+            slot.0 = None;
+        }
+    }
+}
+
 #[inline]
 fn imported<'a>(map: Ref<'a, lean::HashMapRaw<lean::Name, Any>>, key: Ref<'_, lean::Name>, hash: u64) -> Option<Ref<'a>> {
     let buckets = map.buckets();
@@ -18,7 +51,10 @@ fn imported<'a>(map: Ref<'a, lean::HashMapRaw<lean::Name, Any>>, key: Ref<'_, le
     let index = ((fold ^ (fold >> 16)) as usize) & (buckets.len() - 1);
     let Some(mut list) = buckets.get(index) else { return None };
     while let lean::AssocListView::Cons(c) = list.view() {
-        if name_eq(c.key(), key) { return Some(c.value()); }
+        let k = c.key();
+        if k.same(key) || (super::name_raw_hash(k.erase()) == hash && name_eq(k, key)) {
+            return Some(c.value());
+        }
         list = c.tail();
     }
     None
@@ -81,19 +117,98 @@ fn has_out(value: Option<Ref<'_>>) -> bool {
 }
 
 
+/// Fast `isClass` lookup with a direct-mapped `Name` pointer cache keyed on the `SMap` roots.
+fn is_class_fast<C: Core>(
+    rt: &mut Rt<H<C>>,
+    env: Ref<'_>,
+    name: Ref<'_>,
+) -> R<Option<bool>> {
+    let checked = super::Env::resolve(rt, env)?;
+    if !checked.engine() {
+        return Ok(None);
+    }
+    let p = match rt.host.exts.class_extension {
+        Some(p) => p,
+        None => {
+            let f = rt.find_str("Lean.classExtension").expect("class extension");
+            let p = rt.call_values(f, Vec::new())?.persist();
+            rt.host.exts.class_extension = Some(p);
+            p
+        }
+    };
+    let mode = p.field(0).field(2);
+    let key = name.downcast::<lean::Name>().map_err(Trap)?;
+    // Fast path: if `class_cache` matches current `(smap_imp, smap_loc)` via `base_snap` + `versions_gen`,
+    // avoid even `SMap::lookup`!
+    let name_addr = if !key.is_scalar() { key.addr() } else { 0 };
+    if name_addr != 0 {
+        let exts = &rt.host.exts;
+        let cc = &exts.class_cache;
+        if cc.smap_imported_addr != 0
+            && cc.versions_gen == exts.versions_gen
+            && exts.base.ptr_eq(&cc.base_snap)
+        {
+            // Verify `classExtension` state in this `env` is the same SMap via fast state check.
+            let v_opt = if mode.unbox() == 0 {
+                checked.get().field(2).task_result().and_then(|k| exts_version(k.field(3)).ok())
+            } else {
+                exts_version(checked.exts()).ok()
+            };
+            if let Some(v) = v_opt {
+                if let Some((imp_a, loc_a)) = super::peek_simple_smap0_addrs(rt, p.field(0), v, checked) {
+                    let cc = &rt.host.exts.class_cache;
+                    if imp_a == cc.smap_imported_addr && loc_a == cc.smap_local_addr {
+                        let slot = &cc.slots[(name_addr >> 4) & (CLASS_CACHE_SLOTS - 1)];
+                        if let Some(cached_k) = slot.0.as_ref()
+                            && cached_k.borrow().same(key)
+                        {
+                            return Ok(Some(slot.1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut smap_addrs = (0usize, 0usize);
+    let ans = super::with_simple_state(rt, p, checked, mode, |s| {
+        let smap = s.field(0).downcast::<lean::SMap<lean::Name, Any>>().map_err(Trap)?;
+        smap_addrs = (smap.field1().addr(), smap.field2().addr());
+        Ok(lookup(smap, key).is_some())
+    })?;
+    if name_addr != 0 && smap_addrs.0 != 0 {
+        let exts = &mut rt.host.exts;
+        let cc = &mut exts.class_cache;
+        if cc.smap_imported_addr != smap_addrs.0
+            || cc.smap_local_addr != smap_addrs.1
+            || cc.versions_gen != exts.versions_gen
+            || !exts.base.ptr_eq(&cc.base_snap)
+        {
+            for slot in cc.slots.iter_mut() {
+                slot.0 = None;
+            }
+            cc.smap_imported_addr = smap_addrs.0;
+            cc.smap_local_addr = smap_addrs.1;
+            cc.base_snap = exts.base.clone();
+            cc.versions_gen = exts.versions_gen;
+        }
+        cc.slots[(name_addr >> 4) & (CLASS_CACHE_SLOTS - 1)] = (Some(key.to_owned()), ans);
+    }
+    Ok(Some(ans))
+}
+
 /// Whether `name` is a registered type class in `env` (`None` when `env` is not an engine environment).
 pub(in crate::elab::lean_meta) fn is_class_in_env<C: Core>(
     rt: &mut Rt<H<C>>,
     env: Ref<'_>,
     name: Ref<'_, lean::Name>,
 ) -> R<Option<bool>> {
-    class_entry(rt, env, name.erase(), 0, |v| v.is_some())
+    is_class_fast(rt, env, name.erase())
 }
 
 lean_rt::prim! {
     /// `isClass (env) (n : @&)`.
     fn is_class[C: Core](rt: H<C>, env: Obj, name: Ref) -> bool {
-        match class_entry(rt, env.borrow(), name, 0, |v| v.is_some())? {
+        match is_class_fast(rt, env.borrow(), name)? {
             Some(v) => Ok(v),
             None => rt.fallback_fn((env, name)),
         }
@@ -101,8 +216,8 @@ lean_rt::prim! {
 }
 lean_rt::prim! {
     fn is_class_boxed[C: Core](rt: H<C>, env: Obj, name: Obj) -> Obj {
-        match class_entry(rt, env.borrow(), name.borrow(), 0, |v| Obj::scalar(v.is_some() as usize))? {
-            Some(v) => Ok(v),
+        match is_class_fast(rt, env.borrow(), name.borrow())? {
+            Some(v) => Ok(Obj::scalar(v as usize)),
             None => rt.fallback_fn((env, name)),
         }
     }

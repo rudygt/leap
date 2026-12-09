@@ -679,6 +679,10 @@ pub trait Core: 'static {
     /// those that realized it independently (an auxiliary declaration such as `Ne.eq_def` that several imports made),
     /// over every copy of the name the module loads; none for one of the current module.
     fn module_holders(&self, n: Name) -> Vec<Name>;
+    /// Fast path for `module_holders` when the constant has a single uncopied, unadopted holder:
+    /// `Some(Some(m))` for one imported holder `m`, `Some(None)` for none (current module or unloaded),
+    /// `None` to fall back to `module_holders`.
+    fn single_module_holder(&self, _n: Name) -> Option<Option<Name>> { None }
     /// Module `module`'s direct imports in source order, when the modules are known.
     fn module_imports(&self, module: Name) -> Option<(bool, Vec<(Name, bool, bool, bool)>)>;
     /// The header Lean's import gives module `module`, when the modules are known.
@@ -2117,6 +2121,22 @@ impl Core for Meta {
         let i = self.env.index_of(n)?;
         let m = modules.of_const(i);
         (Some(m) != modules.current).then(|| modules.name(m))
+    }
+    fn single_module_holder(&self, n: Name) -> Option<Option<Name>> {
+        let modules = self.modules.as_ref()?;
+        let Some(i) = self.env.index_of(n) else { return Some(None); };
+        if self.env.copies(n).is_some() || modules.has_adopted(i) {
+            return None;
+        }
+        let m = modules.of_const(i);
+        if Some(m) != modules.current
+            && self.loads_module_data(m)
+            && self.visible_constants.as_ref().is_none_or(|v| v.contains(m))
+        {
+            Some(Some(modules.name(m)))
+        } else {
+            Some(None)
+        }
     }
     fn module_holders(&self, n: Name) -> Vec<Name> {
         let Some(modules) = self.modules.as_ref() else { return Vec::new() };

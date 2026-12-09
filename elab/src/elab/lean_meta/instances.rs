@@ -38,47 +38,314 @@ fn added_instances_of<C: Core>(rt: &mut Rt<H<C>>, env0: Ref<'_>, env: Ref<'_>) -
     Ok(added_names(top.borrow(), top0.borrow()))
 }
 
+/// The state stack of `Lean.Meta.instanceExtension` in `env` (`ScopedEnvExtension.StateStack.stateStack`), newest first.
+fn instance_state_stack<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>) -> R<Obj<lean_rt::view::List<lean::ScopedState<lean::MetaInstances>>>> {
+    let extension = calls::instance_extension(rt)?;
+    let persistent = extension.borrow().ext().erase().downcast::<lean::PersistentEnvExtension<Any, Any, Any>>().map_err(lean_rt::interp::Trap)?;
+    let mode = persistent.to_env_extension().async_mode();
+    let state = calls::pext_get_state(rt, Obj::scalar(0), persistent, env.to_owned(), mode, Obj::<lean::Name>::anonymous_impl())?;
+    let stack = state.borrow().field(0).downcast::<lean_rt::view::List<lean::ScopedState<lean::MetaInstances>>>().map_err(lean_rt::interp::Trap)?;
+    Ok(stack.to_owned())
+}
+
+fn format_discr_key<C: Core>(rt: &mut Rt<H<C>>, key: Ref<'_, lean::DiscrKey>) -> R<String> {
+    use lean_rt::views::{DiscrKeyView, LiteralView};
+    match key.view() {
+        DiscrKeyView::Star => Ok("*".into()),
+        DiscrKeyView::Other => Ok("other".into()),
+        DiscrKeyView::Arrow => Ok("arrow".into()),
+        DiscrKeyView::Fvar(_) => Ok("fvar".into()),
+        DiscrKeyView::Lit(l) => match l.field0().view() {
+            LiteralView::NatVal(n) => {
+                if let Some(v) = n.val().to_machine::<u64>() {
+                    Ok(format!("lit:{v}"))
+                } else {
+                    Ok(calls::key_to_string(rt, key.to_owned())?.borrow().as_str().to_owned())
+                }
+            }
+            LiteralView::StrVal(_) => Ok(calls::key_to_string(rt, key.to_owned())?.borrow().as_str().to_owned()),
+        },
+        DiscrKeyView::Const(_) | DiscrKeyView::Proj(_) => {
+            Ok(calls::key_to_string(rt, key.to_owned())?.borrow().as_str().to_owned())
+        }
+    }
+}
+
+fn find_child<'a>(
+    children: Ref<'a, Array<Prod<lean::DiscrKey, lean::DiscrTrie<Any>>>>,
+    key: Ref<'_, lean::DiscrKey>,
+) -> Option<Ref<'a, lean::DiscrTrie<Any>>> {
+    let n = children.len();
+    if n == 0 { return None; }
+    children.bin_search(0, n - 1, |entry| {
+        let other = entry.fst();
+        if super::simp::trie::key_lt_typed(other, key) {
+            std::cmp::Ordering::Less
+        } else if super::simp::trie::key_lt_typed(key, other) {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    }).map(|e| e.snd())
+}
+
+fn instance_leaf_changes<C: Core>(
+    rt: &mut Rt<H<C>>,
+    keys: &mut Vec<Obj<lean::DiscrKey>>,
+    before: Option<Ref<'_, lean::DiscrTrie<Any>>>,
+    after: Option<Ref<'_, lean::DiscrTrie<Any>>>,
+    changes: &mut Vec<crate::info::InstanceLeafChange>,
+) -> R<()> {
+    if let (Some(b), Some(a)) = (before, after)
+        && b.same(a)
+    {
+        return Ok(());
+    }
+    let b_res = match before {
+        Some(b) => Some(super::simp::trie::lazy::resolved_any(rt, b)?.to_owned()),
+        None => None,
+    };
+    let a_res = match after {
+        Some(a) => Some(super::simp::trie::lazy::resolved_any(rt, a)?.to_owned()),
+        None => None,
+    };
+    if let (Some(b), Some(a)) = (b_res.as_ref(), a_res.as_ref())
+        && b.borrow().same(a.borrow())
+    {
+        return Ok(());
+    }
+    let empty_vals = Obj::<Array<Any>>::empty();
+    let empty_children = Obj::<Array<Prod<lean::DiscrKey, lean::DiscrTrie<Any>>>>::empty();
+    let old_vals = match b_res.as_ref() {
+        Some(b) => b.borrow().vs(rt)?,
+        None => empty_vals.borrow(),
+    };
+    let vals = match a_res.as_ref() {
+        Some(a) => a.borrow().vs(rt)?,
+        None => empty_vals.borrow(),
+    };
+    if (!old_vals.is_empty() || !vals.is_empty()) && !old_vals.same(vals) {
+        let mut key_strs = Vec::with_capacity(keys.len());
+        for k in keys.iter() {
+            key_strs.push(format_discr_key(rt, k.borrow())?);
+        }
+        let mut values = Vec::with_capacity(vals.len());
+        for raw in vals.iter() {
+            let entry = raw.downcast::<lean::MetaInstanceEntry>().map_err(lean_rt::interp::Trap)?;
+            if let Some(gname) = entry.global_name().get() {
+                let name = super::syntax::native_name_ref(&mut rt.host, gname);
+                let priority = small(entry.priority(), "instance priority out of range")?;
+                let order = entry.synth_order().iter()
+                    .map(|i| small(i, "instance argument index out of range"))
+                    .collect::<R<Vec<_>>>()?;
+                values.push((name, priority, order));
+            }
+        }
+        changes.push(crate::info::InstanceLeafChange { keys: key_strs, values });
+    }
+    let old_children = match b_res.as_ref() {
+        Some(b) => b.borrow().children(rt)?,
+        None => empty_children.borrow(),
+    };
+    let children = match a_res.as_ref() {
+        Some(a) => a.borrow().children(rt)?,
+        None => empty_children.borrow(),
+    };
+    for pair in children.iter() {
+        let k = pair.fst();
+        let child = pair.snd();
+        let old_child = find_child(old_children, k);
+        keys.push(k.to_owned());
+        instance_leaf_changes(rt, keys, old_child, Some(child), changes)?;
+        keys.pop();
+    }
+    for pair in old_children.iter() {
+        let k = pair.fst();
+        if find_child(children, k).is_none() {
+            keys.push(k.to_owned());
+            instance_leaf_changes(rt, keys, Some(pair.snd()), None, changes)?;
+            keys.pop();
+        }
+    }
+    Ok(())
+}
+
+fn name_set_contains(mut tree: Ref<'_, lean::TreeImpl<lean::Name, Any>>, key: Ref<'_, lean::Name>) -> bool {
+    while let lean::TreeImplView::Inner(n) = tree.view() {
+        match lean_rt::name::name_quick_cmp(key.erase(), n.k().erase()) {
+            std::cmp::Ordering::Less => tree = n.l(),
+            std::cmp::Ordering::Greater => tree = n.r(),
+            std::cmp::Ordering::Equal => return true,
+        }
+    }
+    false
+}
+
+fn name_set_diff<C: Core>(
+    rt: &mut Rt<H<C>>,
+    src: Ref<'_, lean::TreeImpl<lean::Name, Any>>,
+    other: Ref<'_, lean::TreeImpl<lean::Name, Any>>,
+    out: &mut Vec<crate::name::Name>,
+) {
+    if src.same(other) { return; }
+    if let lean::TreeImplView::Inner(n) = src.view() {
+        name_set_diff(rt, n.l(), other, out);
+        let k = n.k();
+        if !name_set_contains(other, k) {
+            out.push(super::syntax::native_name_ref(&mut rt.host, k));
+        }
+        name_set_diff(rt, n.r(), other, out);
+    }
+}
+
+fn phm_name_set_diff<C: Core>(
+    rt: &mut Rt<H<C>>,
+    old: Ref<'_, PhmNode<lean::Name, Any>>,
+    new: Ref<'_, PhmNode<lean::Name, Any>>,
+) -> (Vec<crate::name::Name>, Vec<crate::name::Name>) {
+    if old.same(new) {
+        return (Vec::new(), Vec::new());
+    }
+    let mut added_changes = Vec::new();
+    let mut has_removed = false;
+    super::phm::phm_diff(Some(old), new, &|a, b| lean_rt::name::eq(a, b), &mut added_changes, &mut has_removed);
+    let added: Vec<crate::name::Name> = added_changes.into_iter()
+        .filter(|(_, _, prev)| prev.is_none())
+        .map(|(k, _, _)| super::syntax::native_name_ref(&mut rt.host, k))
+        .collect();
+    let removed = if has_removed {
+        let mut rem_changes = Vec::new();
+        let mut dummy = false;
+        super::phm::phm_diff(Some(new), old, &|a, b| lean_rt::name::eq(a, b), &mut rem_changes, &mut dummy);
+        rem_changes.into_iter()
+            .filter(|(_, _, prev)| prev.is_none())
+            .map(|(k, _, _)| super::syntax::native_name_ref(&mut rt.host, k))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (added, removed)
+}
+
+fn changed_instance_view<C: Core>(
+    rt: &mut Rt<H<C>>,
+    before: Ref<'_, lean::ScopedState<lean::MetaInstances>>,
+    after: Ref<'_, lean::ScopedState<lean::MetaInstances>>,
+) -> R<Option<crate::info::InstanceViewChange>> {
+    if before.same(after) {
+        return Ok(None);
+    }
+    let before_inst = before.state();
+    let after_inst = after.state();
+    let old_root = before_inst.discr_tree().erase()
+        .downcast::<PhmNode<lean::DiscrKey, lean::DiscrTrie<Any>>>()
+        .map_err(lean_rt::interp::Trap)?;
+    let root = after_inst.discr_tree().erase()
+        .downcast::<PhmNode<lean::DiscrKey, lean::DiscrTrie<Any>>>()
+        .map_err(lean_rt::interp::Trap)?;
+
+    let mut leaves = Vec::new();
+    if !old_root.same(root) {
+        let mut changed = Vec::new();
+        let mut has_removed = false;
+        super::phm::phm_diff(
+            Some(old_root),
+            root,
+            &|a, b| super::simp::trie::key_eq_typed(a, b),
+            &mut changed,
+            &mut has_removed,
+        );
+        let changed_owned: Vec<(Obj<lean::DiscrKey>, Obj<lean::DiscrTrie<Any>>, Option<Obj<lean::DiscrTrie<Any>>>)> =
+            changed.into_iter().map(|(k, new_v, old_v)| (k.to_owned(), new_v.to_owned(), old_v.map(Ref::to_owned))).collect();
+        let removed_owned: Vec<(Obj<lean::DiscrKey>, Obj<lean::DiscrTrie<Any>>)> = if has_removed {
+            let mut rem = Vec::new();
+            let mut dummy = false;
+            super::phm::phm_diff(
+                Some(root),
+                old_root,
+                &|a, b| super::simp::trie::key_eq_typed(a, b),
+                &mut rem,
+                &mut dummy,
+            );
+            rem.into_iter()
+                .filter(|(_, _, in_new)| in_new.is_none())
+                .map(|(k, old_v, _)| (k.to_owned(), old_v.to_owned()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut keys = Vec::with_capacity(8);
+        for (k, new_child, old_child) in &changed_owned {
+            keys.push(k.clone());
+            instance_leaf_changes(rt, &mut keys, old_child.as_ref().map(Obj::borrow), Some(new_child.borrow()), &mut leaves)?;
+            keys.pop();
+        }
+        for (k, old_child) in &removed_owned {
+            keys.push(k.clone());
+            instance_leaf_changes(rt, &mut keys, Some(old_child.borrow()), None, &mut leaves)?;
+            keys.pop();
+        }
+    }
+
+    let before_scopes = before.active_scopes();
+    let after_scopes = after.active_scopes();
+    let mut opened = Vec::new();
+    let mut closed = Vec::new();
+    if !before_scopes.same(after_scopes) {
+        name_set_diff(rt, after_scopes, before_scopes, &mut opened);
+        name_set_diff(rt, before_scopes, after_scopes, &mut closed);
+    }
+
+    let before_erased = before_inst.erased().erase()
+        .downcast::<PhmNode<lean::Name, Any>>()
+        .map_err(lean_rt::interp::Trap)?;
+    let after_erased = after_inst.erased().erase()
+        .downcast::<PhmNode<lean::Name, Any>>()
+        .map_err(lean_rt::interp::Trap)?;
+    let (erased, restored) = phm_name_set_diff(rt, before_erased, after_erased);
+
+    if leaves.is_empty() && opened.is_empty() && closed.is_empty() && erased.is_empty() && restored.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(crate::info::InstanceViewChange { leaves, opened, closed, erased, restored }))
+}
+
 /// The changed instance leaves and scope sets of Lean's caller environment `env` over `env0` (both borrowed).
 pub(super) fn view_change<C: Core>(rt: &mut Rt<H<C>>, env0: Ref<'_>, env: Ref<'_>) -> R<Option<crate::info::InstanceViewChange>> {
-    let change = calls::instance_view_change(rt, env0.to_owned(), env.to_owned())?;
-    change.borrow().get().map(|c| decode_view_change(rt, c)).transpose()
+    let stack0 = instance_state_stack(rt, env0)?;
+    let stack = instance_state_stack(rt, env)?;
+    let (Some((top0, _)), Some((top, _))) = (stack0.borrow().uncons(), stack.borrow().uncons()) else {
+        return Ok(None);
+    };
+    changed_instance_view(rt, top0, top)
 }
 
 /// Changes to the enclosing scopes a forwarded command returned, outermost first.
 pub(super) fn scope_changes<C: Core>(rt: &mut Rt<H<C>>, env0: Ref<'_>, env: Ref<'_>) -> R<Vec<(usize, crate::info::InstanceViewChange)>> {
-    let changes = calls::instance_scope_changes(rt, env0.to_owned(), env.to_owned())?;
-    changes.borrow().iter().map(|change| {
-        let depth = small(change.fst(), "instance scope depth out of range")?;
-        Ok((depth, decode_view_change(rt, change.snd())?))
-    }).collect()
+    let stack0 = instance_state_stack(rt, env0)?;
+    let stack = instance_state_stack(rt, env)?;
+    let mut before: Vec<Obj<lean::ScopedState<lean::MetaInstances>>> = stack0.borrow().iter().map(Ref::to_owned).collect();
+    let mut after: Vec<Obj<lean::ScopedState<lean::MetaInstances>>> = stack.borrow().iter().map(Ref::to_owned).collect();
+    before.reverse();
+    after.reverse();
+    let mut changes = Vec::new();
+    for i in 0..after.len() {
+        let old = if i < before.len() {
+            before[i].borrow()
+        } else if i > 0 {
+            after[i - 1].borrow()
+        } else {
+            continue;
+        };
+        if let Some(change) = changed_instance_view(rt, old, after[i].borrow())? {
+            changes.push((i, change));
+        }
+    }
+    Ok(changes)
 }
 
 fn small<T: TryFrom<u64>>(n: Ref<'_, Nat>, what: &str) -> R<T> {
     n.to_machine().ok_or_else(|| lean_rt::interp::Trap(what.into()))
-}
-
-fn decode_names<C: Core>(rt: &mut Rt<H<C>>, names: Ref<'_, Array<lean::Name>>) -> Vec<crate::name::Name> {
-    names.iter().map(|n| super::syntax::native_name_ref(&mut rt.host, n)).collect()
-}
-
-fn decode_view_change<C: Core>(rt: &mut Rt<H<C>>, change: Ref<'_, lean::LeapInstanceViewChange>) -> R<crate::info::InstanceViewChange> {
-    use crate::info::{InstanceLeafChange, InstanceViewChange};
-    let opened = decode_names(rt, change.opened());
-    let closed = decode_names(rt, change.closed());
-    let erased = decode_names(rt, change.erased());
-    let restored = decode_names(rt, change.restored());
-    let leaves = change.leaves().iter().map(|leaf| {
-        let keys = leaf.fst().iter().map(|k| k.as_str().to_owned()).collect();
-        let values = leaf.snd().iter().map(|value| {
-            let name = super::syntax::native_name_ref(&mut rt.host, value.fst());
-            let data = value.snd();
-            let priority = small(data.fst(), "instance priority out of range")?;
-            let order = data.snd().iter().map(|i| small(i, "instance argument index out of range")).collect::<R<_>>()?;
-            Ok((name, priority, order))
-        }).collect::<R<_>>()?;
-        Ok(InstanceLeafChange { keys, values })
-    }).collect::<R<_>>()?;
-    Ok(InstanceViewChange { leaves, opened, closed, erased, restored })
 }
 
 lean_rt::prim! {

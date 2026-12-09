@@ -158,6 +158,124 @@ fn ir_name_key_str(name: &str) -> u128 {
     u128::from_le_bytes(hash.as_bytes()[..16].try_into().expect("blake3 16-byte prefix"))
 }
 
+/// Zero-allocation equivalent of `ir_name_key_str(&name_text(n))` for plain ASCII `Lean.Name`s,
+/// falling back to `name_text(n)` for anonymous or escapable components.
+fn ir_name_key_ref(n: Ref<'_>) -> u128 {
+    let Ok(mut cur) = n.downcast::<lean::Name>() else {
+        return ir_name_key_str(&name_text(n));
+    };
+    if cur.is_scalar() {
+        return ir_name_key_str(&name_text(n));
+    }
+    let mut parts: smallvec::SmallVec<[Ref<'_, lean::Name>; 8]> = smallvec::SmallVec::new();
+    while !cur.is_scalar() {
+        match cur.view() {
+            lean::NameView::Str(v) => {
+                let s = v.str().as_str();
+                if s.is_empty() || s.as_bytes()[0].is_ascii_digit()
+                    || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'\'' || b == b'?' || b == b'!')
+                {
+                    return ir_name_key_str(&name_text(n));
+                }
+                parts.push(cur);
+                cur = v.pre();
+            }
+            lean::NameView::Num(v) => {
+                if v.i().to_machine::<u64>().is_some() {
+                    parts.push(cur);
+                    cur = v.pre();
+                } else {
+                    return ir_name_key_str(&name_text(n));
+                }
+            }
+            lean::NameView::Anonymous => break,
+        }
+    }
+    let mut hasher = blake3::Hasher::new();
+    let mut first = true;
+    for part in parts.iter().rev() {
+        if !first {
+            hasher.update(b".");
+        }
+        first = false;
+        match part.view() {
+            lean::NameView::Str(v) => { hasher.update(v.str().as_str().as_bytes()); }
+            lean::NameView::Num(v) => {
+                let mut buf = [0u8; 24];
+                let mut val = v.i().to_machine::<u64>().unwrap();
+                let mut i = buf.len();
+                if val == 0 {
+                    i -= 1;
+                    buf[i] = b'0';
+                } else {
+                    while val > 0 {
+                        i -= 1;
+                        buf[i] = b'0' + (val % 10) as u8;
+                        val /= 10;
+                    }
+                }
+                hasher.update(&buf[i..]);
+            }
+            lean::NameView::Anonymous => {}
+        }
+    }
+    let hash = hasher.finalize();
+    u128::from_le_bytes(hash.as_bytes()[..16].try_into().expect("blake3 16-byte prefix"))
+}
+
+const STATE_MEMO_WORDS: usize = 8; // covers extension indices 0..512
+
+/// Flat direct-indexed cache for unmodified `exts.base` states, validated in O(1) without
+/// taking any extra reference on `exts.versions[v - 1]` entries (preserving FBIP exclusivity).
+struct StateReadMemo {
+    base_snap: ExtensionStates,
+    scope_log_snap: Shared<Vec<ScopeOp>>,
+    record_rev: usize,
+    active_scope: usize,
+    invocation: usize,
+    base_valid: bool,
+    /// Cached base states indexed by extension index (only populated after checking scope & records).
+    base_slots: Vec<Option<State>>,
+    /// Cached version summary for `version` at `versions_gen`.
+    version: usize,
+    versions_gen: u64,
+    checked_views_len: usize,
+    frozen_lsp_len: usize,
+    version_is_plain: bool,
+    version_has_overflow: bool,
+    version_present: [u64; STATE_MEMO_WORDS],
+}
+
+impl Default for StateReadMemo {
+    fn default() -> Self {
+        Self {
+            base_snap: ExtensionStates::default(),
+            scope_log_snap: Shared::default(),
+            record_rev: usize::MAX,
+            active_scope: usize::MAX,
+            invocation: usize::MAX,
+            base_valid: false,
+            base_slots: Vec::new(),
+            version: usize::MAX,
+            versions_gen: u64::MAX,
+            checked_views_len: usize::MAX,
+            frozen_lsp_len: usize::MAX,
+            version_is_plain: false,
+            version_has_overflow: true,
+            version_present: [0; STATE_MEMO_WORDS],
+        }
+    }
+}
+
+impl StateReadMemo {
+    fn clear(&mut self) {
+        self.base_valid = false;
+        self.base_slots.clear();
+        self.version = usize::MAX;
+        self.versions_gen = u64::MAX;
+    }
+}
+
 enum IrOwnerSlice<'a> {
     One([ModuleId; 1]),
     Many(&'a [ModuleId]),
@@ -983,6 +1101,12 @@ pub struct Exts {
     /// The header-sized table shared by extensions with no entries in any import.
     empty_import_entries: Option<LastingArray>,
     versions: Vec<ExtensionStates>,
+    /// Monotonically incremented on every mutation to `versions` (preserving FBIP exclusivity on version maps).
+    versions_gen: u64,
+    /// Flat direct-indexed read cache for unmodified `base` extension states.
+    state_read_memo: StateReadMemo,
+    /// Direct-mapped cache for `Lean.isClass`.
+    class_cache: maps::ClassCache,
     /// Slots whose last environment reference has been released.
     free_versions: Vec<usize>,
     /// Retired version slots share one empty trie.
@@ -1457,11 +1581,13 @@ impl Exts {
         if collect { self.collect_versions(); }
         let index = if let Some(index) = self.free_versions.pop() {
             self.versions[index - 1] = states;
+            self.versions_gen = self.versions_gen.wrapping_add(1);
             self.version_scopes[index - 1] = scope;
             self.version_records[index - 1] = records;
             index
         } else {
             self.versions.push(states);
+            self.versions_gen = self.versions_gen.wrapping_add(1);
             self.version_scopes.push(scope);
             self.version_records.push(records);
             self.versions.len()
@@ -1476,6 +1602,7 @@ impl Exts {
             if dead.is_empty() { break; }
             for version in dead {
                 self.versions[version - 1] = self.empty_version.clone();
+                self.versions_gen = self.versions_gen.wrapping_add(1);
                 self.checked_views.remove(&version);
                 self.frozen_lsp_versions.remove(&version);
                 self.version_undo.retain(|u| u.version != version);
@@ -4908,7 +5035,7 @@ lean_rt::prim! {
         }
         let _meter = super::meters::enter(super::meters::Kind::Environment);
         let id = checked.scope();
-        if id == 0 || rt.host.exts.realizations.active() == id {
+        if id == 0 || rt.host.exts.realizations.active() == id || realize::context_same_project(rt, id) {
             return Ok(match lean_module_idx(rt, decl_name)? {
                 Some(k) => some_obj(Obj::scalar(k)),
                 None => Obj::scalar(0),
@@ -4929,6 +5056,8 @@ lean_rt::prim! {
     }
 }
 
+const MODULE_IDX_ADDR_SLOTS: usize = 1024;
+
 /// The `ModuleIdx` of the module that declares constant `n` (a Lean name, borrowed) among the current module's
 /// imports, as Lean's `getModuleIdxFor?` gives it: `None` for one of the current module.
 /// What `lean_module_idx`'s answers depend on besides the name: the current module (its header and imports), the view's
@@ -4937,22 +5066,50 @@ struct ModuleIdxMemo {
     module: Name,
     project: crate::shared::Shared<Vec<(ModuleId, bool)>>,
     owners_revision: usize,
+    /// Direct-mapped cache of `(name_obj, answer)` keyed by `(n.addr() >> 4) & (SLOTS - 1)`.
+    /// Retains the `Obj` so heap addresses cannot be reused while cached.
+    addr_cache: Box<[(Option<Obj>, Option<usize>); MODULE_IDX_ADDR_SLOTS]>,
     answers: FxHashMap<u32, Option<usize>>,
 }
 
 fn lean_module_idx<C: Core>(rt: &mut Rt<H<C>>, n: Ref<'_>) -> R<Option<usize>> {
     let module = rt.elab().module;
-    let c = super::syntax::native_name_ref(&mut rt.host, n);
     let exts = &mut rt.host.exts;
     if exts.module_idx_memo.as_ref().is_none_or(|m| m.module != module || m.owners_revision != exts.owners_revision
         || !crate::shared::Shared::ptr_eq(&m.project, &exts.project))
     {
-        exts.module_idx_memo = Some(ModuleIdxMemo { module, project: exts.project.clone(), owners_revision: exts.owners_revision,
-            answers: FxHashMap::default() });
+        exts.module_idx_memo = Some(ModuleIdxMemo {
+            module,
+            project: exts.project.clone(),
+            owners_revision: exts.owners_revision,
+            addr_cache: Box::new(std::array::from_fn(|_| (None, None))),
+            answers: FxHashMap::default(),
+        });
     }
-    if let Some(&r) = exts.module_idx_memo.as_ref().expect("the memo").answers.get(&c.0) { return Ok(r); }
+    let addr = if !n.is_scalar() { n.addr() } else { 0 };
+    if addr != 0 {
+        let memo = exts.module_idx_memo.as_ref().expect("the memo");
+        let slot = &memo.addr_cache[(addr >> 4) & (MODULE_IDX_ADDR_SLOTS - 1)];
+        if let Some(cached) = slot.0.as_ref()
+            && cached.borrow().same(n)
+        {
+            return Ok(slot.1);
+        }
+    }
+    let c = super::syntax::native_name_ref(&mut rt.host, n);
+    if let Some(&r) = rt.host.exts.module_idx_memo.as_ref().expect("the memo").answers.get(&c.0) {
+        if addr != 0 {
+            let memo = rt.host.exts.module_idx_memo.as_mut().expect("the memo");
+            memo.addr_cache[(addr >> 4) & (MODULE_IDX_ADDR_SLOTS - 1)] = (Some(n.to_owned()), r);
+        }
+        return Ok(r);
+    }
     let r = module_idx_of(rt, module, n, c)?;
-    rt.host.exts.module_idx_memo.as_mut().expect("the memo").answers.insert(c.0, r);
+    let memo = rt.host.exts.module_idx_memo.as_mut().expect("the memo");
+    memo.answers.insert(c.0, r);
+    if addr != 0 {
+        memo.addr_cache[(addr >> 4) & (MODULE_IDX_ADDR_SLOTS - 1)] = (Some(n.to_owned()), r);
+    }
     Ok(r)
 }
 
@@ -4962,11 +5119,22 @@ fn module_idx_of<C: Core>(rt: &mut Rt<H<C>>, module: Name, n: Ref<'_>, c: Name) 
     // (`finalizeImport`'s `const2ModIdx.insertIfNew` over the imports' constants), which for a constant several
     // imports realized independently need not be the module that declared it first in the build.
     if let Some(owner) = rt.elab().m.module_of(c) {
-        let holders = rt.elab().m.module_holders(c);
-        let positions = &rt.host.exts.headers[&module.0].by_native_module;
-        if let Some(p) = holders.iter().filter_map(|m| positions.get(m).copied()).min() { return Ok(Some(p)); }
-        if owner == module && holders.iter().all(|&m| m == module) {
-            return Ok(None);
+        if let Some(single) = rt.elab().m.single_module_holder(c) {
+            if let Some(m) = single {
+                let positions = &rt.host.exts.headers[&module.0].by_native_module;
+                if let Some(&p) = positions.get(&m) {
+                    return Ok(Some(p));
+                }
+            } else if owner == module {
+                return Ok(None);
+            }
+        } else {
+            let holders = rt.elab().m.module_holders(c);
+            let positions = &rt.host.exts.headers[&module.0].by_native_module;
+            if let Some(p) = holders.iter().filter_map(|m| positions.get(m).copied()).min() { return Ok(Some(p)); }
+            if owner == module && holders.iter().all(|&m| m == module) {
+                return Ok(None);
+            }
         }
     }
     // A name no import whose data the module loads has: the module whose IR declares it (`extraConstNames`), an
@@ -5041,7 +5209,7 @@ fn build_ir_owner<C: Core>(rt: &mut Rt<H<C>>, module: Name, n: Ref<'_>) -> Optio
     if rt.host.exts.ir_owners.is_empty() && !rt.host.exts.has_unresolved_ir_unknown() {
         return None;
     }
-    let key = ir_name_key_str(&name_text(n));
+    let key = ir_name_key_ref(n);
     if rt.host.exts.ir_owners.get(key).is_none() && rt.host.exts.has_unresolved_ir_unknown() {
         ensure_ir_for_name(rt, n, key, Some(module));
     }
@@ -6528,6 +6696,7 @@ fn sync_version<C: Core>(rt: &mut Rt<H<C>>, v: usize) -> R<()> {
             let caught_up = import_work(rt, |rt| catch_up(rt, i, s))?;
             undo.replaced(&rt.host.exts.versions[v - 1], i);
             rt.host.exts.versions[v - 1].insert(i, caught_up);
+            rt.host.exts.versions_gen = rt.host.exts.versions_gen.wrapping_add(1);
             through = rt.host.exts.applied[&i].1;
         } else if marks.is_behind(i) && let Some(c) = rt.host.exts.pinned_catch_ups.get(&i)
             && c.caught_up == s && c.applied == Some(through) {
@@ -6536,6 +6705,7 @@ fn sync_version<C: Core>(rt: &mut Rt<H<C>>, v: usize) -> R<()> {
             if let Some((with_records, last)) = c.with_records.clone() {
                 undo.replaced(&rt.host.exts.versions[v - 1], i);
                 rt.host.exts.versions[v - 1].insert(i, with_records);
+                rt.host.exts.versions_gen = rt.host.exts.versions_gen.wrapping_add(1);
                 through = last;
             }
             scoped.push((i, s));
@@ -6586,6 +6756,7 @@ fn sync_version<C: Core>(rt: &mut Rt<H<C>>, v: usize) -> R<()> {
             let s = realize::version_state_value(rt, v, Obj::ctor(0, [s.ref_handle().field(0).to_owned(), st], 0))?;
             undo.replaced(&rt.host.exts.versions[v - 1], *i);
             rt.host.exts.versions[v - 1].insert(*i, s);
+            rt.host.exts.versions_gen = rt.host.exts.versions_gen.wrapping_add(1);
         }
     }
     keep_scoped(rt, scoped);
@@ -6613,6 +6784,7 @@ pub(super) fn rewind_versions(exts: &mut Exts, from_id: usize) {
         let u = exts.version_undo.pop().expect("an undo entry");
         for (i, s) in u.states {
             exts.versions[u.version - 1].insert(i, s);
+            exts.versions_gen = exts.versions_gen.wrapping_add(1);
         }
         exts.version_records[u.version - 1] = u.marks;
     }
@@ -7917,6 +8089,8 @@ fn forget_states<C: Core>(rt: &mut Rt<H<C>>) {
     rt.host.exts.scope_log.clear();
     rt.host.exts.scope_seen.clear();
     rt.host.exts.base.clear();
+    rt.host.exts.state_read_memo.clear();
+    rt.host.exts.class_cache.clear();
     rt.host.exts.not_regular_init_key = None;
     rt.host.exts.not_regular_init.clear();
     rt.host.exts.initial.clear();
@@ -9824,6 +9998,7 @@ pub(crate) fn own_extension_version<C: Core>(rt: &mut Rt<H<C>>, objects: &mut su
             states.insert(index, State::from(state));
         }
         rt.host.exts.versions[version - 1] = states;
+        rt.host.exts.versions_gen = rt.host.exts.versions_gen.wrapping_add(1);
         Ok(())
     })();
     objects.versions.remove(&version);
@@ -9850,6 +10025,7 @@ fn set_owned_version<C: Core>(rt: &mut Rt<H<C>>, exts: Obj, ext: Ref<'_>, s: Obj
         let mode = ext.field(2);
         if !mode.is_scalar() || mode.unbox() == 0 { rt.host.exts.checked_extensions.insert(ext_idx(ext)); }
         rt.host.exts.versions[v - 1].insert(ext_idx(ext), State::from(s));
+        rt.host.exts.versions_gen = rt.host.exts.versions_gen.wrapping_add(1);
         return Ok(exts);
     }
     set_version(rt, exts.borrow(), ext, s)
@@ -10054,6 +10230,62 @@ lean_rt::prim! {
     }
 }
 
+#[inline]
+fn ensure_state_memo_version(exts: &mut Exts, v: usize, active: usize) {
+    let cv_len = exts.checked_views.len();
+    let fl_len = exts.frozen_lsp_versions.len();
+    let m = &mut exts.state_read_memo;
+    if m.version == v
+        && m.versions_gen == exts.versions_gen
+        && m.active_scope == active
+        && m.checked_views_len == cv_len
+        && m.frozen_lsp_len == fl_len
+    {
+        return;
+    }
+    m.version = v;
+    m.versions_gen = exts.versions_gen;
+    m.checked_views_len = cv_len;
+    m.frozen_lsp_len = fl_len;
+    m.version_present = [0; STATE_MEMO_WORDS];
+    m.version_has_overflow = false;
+    if v & (1 << 63) != 0
+        || (v != 0 && cv_len != 0 && exts.checked_views.contains_key(&v))
+        || (v != 0 && fl_len != 0 && exts.frozen_lsp_versions.contains(&v))
+    {
+        m.version_is_plain = false;
+        return;
+    }
+    if v != 0 {
+        let scope = exts.version_scopes[v - 1];
+        if scope != 0 && scope != active {
+            m.version_is_plain = false;
+            return;
+        }
+        for &k in exts.versions[v - 1].keys() {
+            let word = k >> 6;
+            if word < STATE_MEMO_WORDS {
+                m.version_present[word] |= 1u64 << (k & 63);
+            } else {
+                m.version_has_overflow = true;
+            }
+        }
+    }
+    m.version_is_plain = true;
+}
+
+/// Peek `(smap.field1().addr(), smap.field2().addr())` of a `SimplePersistentEnvExtension` whose state's field 0
+/// is an `SMap` (`classExtension`), without invoking `with_simple_state` when fast-cached.
+#[inline]
+pub(super) fn peek_simple_smap0_addrs<C: Core>(
+    rt: &mut Rt<H<C>>, ext_base: Ref<'_>, v: usize, env: Env<'_>,
+) -> Option<(usize, usize)> {
+    with_persistent_state_fast(rt, ext_base, v, env, true, |val| {
+        let smap = val.field(0);
+        (smap.field(0).addr(), smap.field(1).addr())
+    })
+}
+
 /// Direct read of a persistent or simple persistent extension's payload without intermediate `State` clones on the
 /// common path (no checked/frozen LSP views, no pending records or scope ops, no retired records).
 #[inline]
@@ -10062,6 +10294,30 @@ fn with_persistent_state_fast<C: Core, T>(
     f: impl FnOnce(Ref<'_>) -> T,
 ) -> Option<T> {
     let i = ext_idx(ext_base);
+    let now = super::record_revision();
+    let exts = &mut rt.host.exts;
+    let active = exts.realizations.active();
+    let invocation = exts.realizations.invocation();
+    let base_ok = exts.retired.is_empty()
+        && exts.state_read_memo.base_valid
+        && exts.state_read_memo.record_rev == now
+        && exts.state_read_memo.active_scope == active
+        && exts.state_read_memo.invocation == invocation
+        && exts.base.ptr_eq(&exts.state_read_memo.base_snap)
+        && crate::shared::Shared::ptr_eq(&exts.scope_log, &exts.state_read_memo.scope_log_snap);
+    if base_ok {
+        ensure_state_memo_version(exts, v, active);
+        let m = &exts.state_read_memo;
+        if m.version_is_plain && !m.version_has_overflow {
+            let word = i >> 6;
+            if word < STATE_MEMO_WORDS && (m.version_present[word] & (1u64 << (i & 63))) == 0 {
+                if let Some(Some(s)) = m.base_slots.get(i) {
+                    let r = s.ref_handle().field(1);
+                    return Some(f(if simple { r.field(1) } else { r }));
+                }
+            }
+        }
+    }
     {
         let exts = &rt.host.exts;
         if v & (1 << 63) != 0
@@ -10072,11 +10328,10 @@ fn with_persistent_state_fast<C: Core, T>(
         }
         if v != 0 {
             let scope = exts.version_scopes[v - 1];
-            let active = exts.realizations.active();
             if let Some(s) = exts.versions[v - 1].get(&i) {
                 if scope == active
-                    && exts.version_records[v - 1].earliest < super::record_revision()
-                    && exts.version_records[v - 1].of(i) < super::record_revision()
+                    && exts.version_records[v - 1].earliest < now
+                    && exts.version_records[v - 1].of(i) < now
                 {
                     return None;
                 }
@@ -10097,7 +10352,31 @@ fn with_persistent_state_fast<C: Core, T>(
     if pending_records(rt, i) {
         return None;
     }
-    let s = rt.host.exts.base.get(&i)?;
+    let s = rt.host.exts.base.get(&i)?.clone();
+    // Populate `state_read_memo` for unmodified base reads when `retired` is empty.
+    if rt.host.exts.retired.is_empty() && i < STATE_MEMO_WORDS * 64 {
+        let exts = &mut rt.host.exts;
+        let m = &mut exts.state_read_memo;
+        if !m.base_valid
+            || m.record_rev != now
+            || m.active_scope != active
+            || m.invocation != invocation
+            || !exts.base.ptr_eq(&m.base_snap)
+            || !crate::shared::Shared::ptr_eq(&exts.scope_log, &m.scope_log_snap)
+        {
+            m.base_slots.fill(None);
+            m.base_snap = exts.base.clone();
+            m.scope_log_snap = exts.scope_log.clone();
+            m.record_rev = now;
+            m.active_scope = active;
+            m.invocation = invocation;
+            m.base_valid = true;
+        }
+        if m.base_slots.len() <= i {
+            m.base_slots.resize(i + 1, None);
+        }
+        m.base_slots[i] = Some(s.clone());
+    }
     let r = s.ref_handle().field(1);
     Some(f(if simple { r.field(1) } else { r }))
 }
@@ -10758,7 +11037,7 @@ fn modify_state<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>, exts: Obj, f: Obj) -> 
     // `Array.modify` transfers a unique array's element into the callback. Removing the map entry
     // also lets a unique persistent-map path transfer its state without an extra reference.
     let s = if v != 0 && v & (1 << 63) == 0 && exts.is_exclusive() {
-        rt.host.exts.versions[v - 1].remove(&ext_idx(ext))
+        { rt.host.exts.versions_gen = rt.host.exts.versions_gen.wrapping_add(1); rt.host.exts.versions[v - 1].remove(&ext_idx(ext)) }
     } else { None };
     let s = match s { Some(s) => s, None => state(rt, ext, v)? };
     let s2 = {
