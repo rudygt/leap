@@ -1558,8 +1558,45 @@ impl Fun<'_> {
                 let (del, done) = (self.l(), self.l());
                 self.line(&format!("br i1 {s}, label %{done}, label %{del}"));
                 self.begin(&del);
-                let f = self.rt_fn(FREE_CELL);
-                self.line(&format!("call void {f}(i64 {o})"));
+                if CHECKED || lean_rt::native::HEAP_CHECK {
+                    let f = self.rt_fn(FREE_CELL);
+                    self.line(&format!("call void {f}(i64 {o})"));
+                } else {
+                    let tg = self.load("i8", &o, layout::TAG);
+                    let is_c = self.t();
+                    self.line(&format!("{is_c} = icmp ule i64 {tg}, {MAX_CTOR_TAG}"));
+                    let sz = self.load("i16", &o, layout::CS_SZ);
+                    let sz_nz = self.t();
+                    self.line(&format!("{sz_nz} = icmp ne i64 {sz}, 0"));
+                    let sz_sm = self.t();
+                    self.line(&format!("{sz_sm} = icmp ule i64 {sz}, {SMALL_BYTES}"));
+                    let ok1 = self.t();
+                    self.line(&format!("{ok1} = and i1 {is_c}, {sz_nz}"));
+                    let ok = self.t();
+                    self.line(&format!("{ok} = and i1 {ok1}, {sz_sm}"));
+                    let (fast, slow) = (self.l(), self.l());
+                    self.line(&format!("br i1 {ok}, label %{fast}, label %{slow}, !prof !2"));
+                    self.begin(&fast);
+                    let hp = self.t();
+                    self.line(&format!("{hp} = getelementptr i8, ptr %ctx, i64 {HEADS}"));
+                    let heads = self.t();
+                    self.line(&format!("{heads} = load ptr, ptr {hp}, !invariant.load !3"));
+                    let sz7 = self.t();
+                    self.line(&format!("{sz7} = add i64 {sz}, 7"));
+                    let cls = self.t();
+                    self.line(&format!("{cls} = lshr i64 {sz7}, 3"));
+                    let slot = self.t();
+                    self.line(&format!("{slot} = getelementptr ptr, ptr {heads}, i64 {cls}"));
+                    let prev = self.t();
+                    self.line(&format!("{prev} = load ptr, ptr {slot}"));
+                    let p = self.t();
+                    self.line(&format!("{p} = inttoptr i64 {o} to ptr"));
+                    self.line(&format!("store ptr {prev}, ptr {p}"));
+                    self.line(&format!("store ptr {p}, ptr {slot}"));
+                    self.line(&format!("br label %{done}"));
+                    self.begin(&slow);
+                    self.cold("free_cell", "void", &format!("i64 {o}"));
+                }
                 self.line(&format!("br label %{done}"));
                 self.begin(&done);
             }
@@ -1860,13 +1897,14 @@ fn scalar_ty(t: &Ty) -> &'static str {
 
 /// The runtime's functions called through thunks ([`Fun::cold`]): name, offset in the context, result and parameters
 /// after the context (`alloc_ctor` takes none).
-const COLD: [(&str, u32, &str, &[&str]); 6] = [
+const COLD: [(&str, u32, &str, &[&str]); 7] = [
     ("ext_tag", EXT_TAG, "i64", &["i64"]),
     ("ext_proj", EXT_PROJ, "i64", &["i64", "i64"]),
     ("ext_sproj", EXT_SPROJ, "i64", &["i64", "i64", "i64"]),
     ("trap", TRAP, "void", &["ptr", "i64"]),
     ("constant", CONSTANT, "i64", &["ptr", "ptr"]),
     ("alloc_ctor", ALLOC_CTOR, "i64", &["i64", "i64", "i64"]),
+    ("free_cell", FREE_CELL, "void", &["i64"]),
 ];
 
 /// Native code never unwinds: the runtime's functions it calls are `extern "C"`, which abort on a panic, so every
@@ -1932,13 +1970,12 @@ free_mt:
   store i32 1, ptr %p
   br label %free
 free:
-  %fp = getelementptr i8, ptr %ctx, i64 FREE_OFF
-  %f = load ptr, ptr %fp
-  call void %f(i64 %o)
+  FREE_CALL
   br label %done
 done:
   ret void
 }
+FREE_SMALL_DEF
 "#;
 
 /// What a module's code is compiled from: its IR image (where it is mapped and its size), whose declarations and
@@ -2067,7 +2104,161 @@ pub fn emit_module(name: Ref<'_, lean_rt::views::Name>, image_hash: &[u8; 32], s
     let mut lits = Lits { items: Vec::new(), by_text: FxHashMap::default() };
     let mut prims = Vec::new();
     let mut out = String::new();
-    out.push_str(&PRELUDE.replace("FREE_OFF", &FREE.to_string()));
+    let (free_call, free_small_def) = if CHECKED || lean_rt::native::HEAP_CHECK {
+        (
+            format!("%fp = getelementptr i8, ptr %ctx, i64 {FREE}\n  %f = load ptr, ptr %fp\n  call void %f(i64 %o)"),
+            String::new(),
+        )
+    } else {
+        (
+            "call preserve_mostcc void @lean_free_small(ptr %ctx, i64 %o)".to_string(),
+            format!(r#"
+define internal i1 @lean_dec_child(i64 %c) alwaysinline nounwind {{
+  %s = and i64 %c, 1
+  %is_sc = icmp ne i64 %s, 0
+  %is_null = icmp eq i64 %c, 0
+  %skip = or i1 %is_sc, %is_null
+  br i1 %skip, label %keep, label %obj
+obj:
+  %p = inttoptr i64 %c to ptr
+  %rc = load atomic i32, ptr %p monotonic, align 4
+  %many = icmp sgt i32 %rc, 1
+  br i1 %many, label %drop, label %last
+drop:
+  %rc1 = sub i32 %rc, 1
+  store i32 %rc1, ptr %p
+  ret i1 false
+last:
+  %one = icmp eq i32 %rc, 1
+  br i1 %one, label %dead, label %shared
+shared:
+  %mt = icmp slt i32 %rc, 0
+  br i1 %mt, label %atomic, label %keep, !prof !0
+atomic:
+  %old = atomicrmw add ptr %p, i32 1 acq_rel
+  %d = icmp eq i32 %old, -1
+  br i1 %d, label %dead_mt, label %keep, !prof !0
+dead_mt:
+  store i32 1, ptr %p
+  ret i1 true
+dead:
+  ret i1 true
+keep:
+  ret i1 false
+}}
+
+define linkonce_odr hidden preserve_mostcc void @lean_free_small(ptr %ctx, i64 %o) cold noinline nounwind {{
+entry:
+  %heads_p = getelementptr i8, ptr %ctx, i64 {HEADS}
+  %heads = load ptr, ptr %heads_p, !invariant.load !3
+  br label %loop
+loop:
+  %cur = phi i64 [ %o, %entry ], [ %f10, %go1 ], [ %f21, %go2 ], [ %f20, %go3 ], [ %first_dead_end, %go_many ]
+  %p = inttoptr i64 %cur to ptr
+  %tag_p = getelementptr i8, ptr %p, i64 {TAG}
+  %tag = load i8, ptr %tag_p
+  %is_ctor = icmp ule i8 %tag, {MAX_CTOR_TAG}
+  br i1 %is_ctor, label %ctor, label %slow, !prof !2
+ctor:
+  %sz_p = getelementptr i8, ptr %p, i64 {CS_SZ}
+  %sz16 = load i16, ptr %sz_p
+  %sz = zext i16 %sz16 to i64
+  %sz_lo = icmp ne i64 %sz, 0
+  %sz_hi = icmp ule i64 %sz, {SMALL_BYTES}
+  %sz_ok = and i1 %sz_lo, %sz_hi
+  br i1 %sz_ok, label %small, label %slow, !prof !2
+small:
+  %n_p = getelementptr i8, ptr %p, i64 {OTHER}
+  %n8 = load i8, ptr %n_p
+  %sz7 = add i64 %sz, 7
+  %cls = lshr i64 %sz7, 3
+  %slot = getelementptr ptr, ptr %heads, i64 %cls
+  switch i8 %n8, label %many [ i8 0, label %n0 i8 1, label %n1 i8 2, label %n2 ]
+n0:
+  %h0 = load ptr, ptr %slot
+  store ptr %h0, ptr %p
+  store ptr %p, ptr %slot
+  ret void
+n1:
+  %f10_p = getelementptr i8, ptr %p, i64 8
+  %f10 = load i64, ptr %f10_p
+  %h1 = load ptr, ptr %slot
+  store ptr %h1, ptr %p
+  store ptr %p, ptr %slot
+  %d10 = call i1 @lean_dec_child(i64 %f10)
+  br i1 %d10, label %go1, label %done
+go1:
+  br label %loop
+n2:
+  %f20_p = getelementptr i8, ptr %p, i64 8
+  %f20 = load i64, ptr %f20_p
+  %f21_p = getelementptr i8, ptr %p, i64 16
+  %f21 = load i64, ptr %f21_p
+  %h2 = load ptr, ptr %slot
+  store ptr %h2, ptr %p
+  store ptr %p, ptr %slot
+  %d20 = call i1 @lean_dec_child(i64 %f20)
+  %d21 = call i1 @lean_dec_child(i64 %f21)
+  br i1 %d20, label %d20_yes, label %d20_no
+d20_no:
+  br i1 %d21, label %go2, label %done
+go2:
+  br label %loop
+d20_yes:
+  br i1 %d21, label %both, label %go3
+go3:
+  br label %loop
+both:
+  %fp_b = getelementptr i8, ptr %ctx, i64 {FREE}
+  %f_b = load ptr, ptr %fp_b
+  call void %f_b(i64 %f20)
+  br label %go2
+many:
+  %n_ext = zext i8 %n8 to i64
+  br label %many_loop
+many_loop:
+  %idx = phi i64 [ 0, %many ], [ %idx_next, %many_step ]
+  %first_dead = phi i64 [ 0, %many ], [ %first_dead_next, %many_step ]
+  %off = shl i64 %idx, 3
+  %off8 = add i64 %off, 8
+  %fp_i = getelementptr i8, ptr %p, i64 %off8
+  %fi = load i64, ptr %fp_i
+  %di = call i1 @lean_dec_child(i64 %fi)
+  br i1 %di, label %many_dead, label %many_step
+many_dead:
+  %has_first = icmp ne i64 %first_dead, 0
+  br i1 %has_first, label %many_extra, label %many_step
+many_extra:
+  %fp_m = getelementptr i8, ptr %ctx, i64 {FREE}
+  %f_m = load ptr, ptr %fp_m
+  call void %f_m(i64 %fi)
+  br label %many_step
+many_step:
+  %first_dead_next = phi i64 [ %first_dead, %many_loop ], [ %fi, %many_dead ], [ %first_dead, %many_extra ]
+  %idx_next = add i64 %idx, 1
+  %more = icmp ult i64 %idx_next, %n_ext
+  br i1 %more, label %many_loop, label %many_done
+many_done:
+  %first_dead_end = add i64 %first_dead_next, 0
+  %hm = load ptr, ptr %slot
+  store ptr %hm, ptr %p
+  store ptr %p, ptr %slot
+  %any_dead = icmp ne i64 %first_dead_end, 0
+  br i1 %any_dead, label %go_many, label %done
+go_many:
+  br label %loop
+slow:
+  %fp = getelementptr i8, ptr %ctx, i64 {FREE}
+  %f = load ptr, ptr %fp
+  call void %f(i64 %cur)
+  ret void
+done:
+  ret void
+}}
+"#, TAG = layout::TAG, CS_SZ = layout::CS_SZ, OTHER = layout::OTHER)
+        )
+    };
+    out.push_str(&PRELUDE.replace("FREE_CALL", &free_call).replace("FREE_SMALL_DEF", &free_small_def));
     out.push_str("@modidx = internal global i64 0\n\n");
     for (sym, arity) in &externs {
         let _ = writeln!(out, "declare hidden tailcc i64 {sym}(ptr{})", ", i64".repeat(*arity));
@@ -2080,7 +2271,7 @@ pub fn emit_module(name: Ref<'_, lean_rt::views::Name>, image_hash: &[u8; 32], s
         let ps: Vec<String> = params.iter().enumerate().map(|(i, t)| format!("{t} %p{i}")).collect();
         // `alloc_ctor` is the one that takes no context.
         let mut args = ps.clone();
-        if name != "alloc_ctor" { args.insert(0, "ptr %ctx".into()); }
+        if name != "alloc_ctor" && name != "free_cell" { args.insert(0, "ptr %ctx".into()); }
         let (bind, value) = if ret == "void" { ("", String::new()) } else { ("%r = ", " %r".to_string()) };
         let _ = writeln!(out, "define internal preserve_mostcc {ret} @cold.{name}(ptr %ctx{}{}) cold noinline nounwind {{\n  %fp = getelementptr i8, ptr %ctx, i64 {off}\n  %f = load ptr, ptr %fp\n  {bind}call {ret} %f({})\n  ret {ret}{value}\n}}\n",
             if ps.is_empty() { "" } else { ", " }, ps.join(", "), args.join(", "));
