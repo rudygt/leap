@@ -17,20 +17,22 @@ use std::process::{Child, Command, Stdio};
 use std::time::Instant;
 
 /// Minimum remaining unpublished modules to justify starting a new native batch.
-const MIN_REMAINING: usize = 64;
-/// Minimum interpreted executions before a function is compiled natively.
-const HOT_CALLS: u32 = 8;
+const MIN_REMAINING: usize = 32;
+/// Minimum interpreted executions before a function seeds demand-driven native compilation.
+const HOT_CALLS: u32 = 4;
 /// Queue size that triggers an immediate batch compile.
-const BATCH_IMMEDIATE: usize = 64;
+const BATCH_IMMEDIATE: usize = 32;
 /// Smaller queue size that triggers a batch compile once several steps have passed without one.
-const BATCH_DELAYED: usize = 16;
+const BATCH_DELAYED: usize = 8;
 /// Steps since last batch before `BATCH_DELAYED` fires.
-const DELAYED_STEPS: usize = 8;
+const DELAYED_STEPS: usize = 4;
 /// Maximum functions per batch, keeping each LLVM compilation unit small so `opt`/`llc` stays fast
 /// and bounded in memory.
 const MAX_BATCH_FUNS: usize = 256;
+/// Maximum transitive `IrDecl` callees pulled in per hot seed so one large call graph cannot starve others.
+const PER_SEED_CALLEES: usize = 48;
 /// Target functions per LLVM IR chunk inside a batch.
-const CHUNK_FUNS: usize = 128;
+const CHUNK_FUNS: usize = 64;
 
 struct InFlight {
     child: Child,
@@ -45,7 +47,10 @@ struct InFlight {
 pub struct AutoNative {
     work_root: PathBuf,
     workers: usize,
-    seen: FxHashSet<u32>,
+    /// Functions already queued into `pending` or compiled into a batch.
+    queued: FxHashSet<u32>,
+    /// Functions already dispatched for compilation in a batch.
+    compiled: FxHashSet<u32>,
     pending: Vec<u32>,
     in_flight: Option<InFlight>,
     next_batch: usize,
@@ -56,8 +61,9 @@ impl AutoNative {
     pub fn new(work_root: PathBuf, workers: usize) -> Self {
         Self {
             work_root,
-            workers: workers.clamp(1, 2),
-            seen: FxHashSet::default(),
+            workers: workers.clamp(1, 3),
+            queued: FxHashSet::default(),
+            compiled: FxHashSet::default(),
             pending: Vec::new(),
             in_flight: None,
             next_batch: 0,
@@ -122,7 +128,7 @@ impl AutoNative {
         self.steps_since_spawn += 1;
         {
             let Some(meta) = Meta::enter(e) else { return };
-            let newly = meta.rt.auto_native_candidates(&mut self.seen, HOT_CALLS);
+            let newly = meta.rt.auto_native_candidates(&mut self.queued, HOT_CALLS);
             self.pending.extend(newly);
         }
         if self.in_flight.is_some() {
@@ -137,23 +143,37 @@ impl AutoNative {
     }
 
     fn spawn_batch<C: Core>(&mut self, e: &mut Elab<C>) {
-        let take = self.pending.len().min(MAX_BATCH_FUNS);
-        let ids: Vec<u32> = self.pending.drain(..take).collect();
-        let batch_id = self.next_batch;
-        self.next_batch += 1;
-        self.steps_since_spawn = 0;
-
         let emit_start = Instant::now();
-        let chunks = {
+        let (ids, chunks) = {
             let Some(meta) = Meta::enter(e) else { return };
+            self.pending.retain(|&f| !self.compiled.contains(&f) && meta.rt.auto_native_eligible(f));
+            if self.pending.is_empty() {
+                return;
+            }
+            // Always compile the hottest functions first, regardless of when they first became candidates.
+            self.pending.sort_unstable_by(|&a, &b| {
+                meta.rt.ir_call_count(b).cmp(&meta.rt.ir_call_count(a)).then_with(|| a.cmp(&b))
+            });
+            let ids = meta.rt.expand_batch_callees(&self.pending, &mut self.compiled, MAX_BATCH_FUNS, PER_SEED_CALLEES);
+            if ids.is_empty() {
+                return;
+            }
+            for &f in &ids {
+                self.queued.insert(f);
+            }
+            self.pending.retain(|f| !self.compiled.contains(f));
             let decls: Vec<_> = ids.iter().filter_map(|&f| meta.rt.ir_decl_of(f)).collect();
             if decls.is_empty() {
                 return;
             }
+            let batch_id = self.next_batch;
             let indirect = meta.rt.all_not_from_ir();
             let nchunks = decls.len().div_ceil(CHUNK_FUNS).clamp(1, self.workers);
-            lean_native::emit_batch(batch_id, &decls, indirect, nchunks)
+            (ids, lean_native::emit_batch(batch_id, &decls, indirect, nchunks))
         };
+        let batch_id = self.next_batch;
+        self.next_batch += 1;
+        self.steps_since_spawn = 0;
         // Release clean file-backed IR pages faulted in while emitting this batch.
         super::release_ir_pages(e);
         if chunks.is_empty() {

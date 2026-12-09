@@ -937,7 +937,9 @@ pub struct Rt<H: Host> {
     /// What this forked process learns for its parent ([`crate::learned`]).
     pub(crate) learning: Option<Box<crate::learned::Learning>>,
     /// Accumulated interpreted call counts per function ID, for demand-driven native compilation.
-    pub(crate) ir_calls: FxHashMap<u32, u32>,
+    pub(crate) ir_calls: Vec<u32>,
+    /// Function IDs with `ir_calls[f] > 0`.
+    pub(crate) ir_calls_touched: Vec<u32>,
     /// The key of the function directory the imports were numbered by, when they come from or go to the directory
     /// cache: runs under the same key number every imported function alike.
     pub(crate) directory_key: Option<blake3::Hash>,
@@ -945,7 +947,7 @@ pub struct Rt<H: Host> {
 
 impl<H: Host> Rt<H> {
     pub fn new(host: H) -> Self {
-        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Vec::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, ir_calls: FxHashMap::default(), directory_key: None }
+        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Vec::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, ir_calls: Vec::new(), ir_calls_touched: Vec::new(), directory_key: None }
     }
 
     /// Replace the temporary cold-load name hash map with a compact imported `FunctionIndex` and trim slack.
@@ -1574,25 +1576,63 @@ impl<H: Host> Rt<H> {
         set
     }
 
+    /// Record `delta` interpreted executions of `f` in the zygote's accumulated counts.
+    #[inline(always)]
+    pub(crate) fn add_ir_calls(&mut self, f: u32, delta: u32) {
+        let i = f as usize;
+        if i >= self.ir_calls.len() {
+            self.ir_calls.resize(i + 1, 0);
+        }
+        let c = &mut self.ir_calls[i];
+        if *c == 0 {
+            self.ir_calls_touched.push(f);
+        }
+        *c = c.saturating_add(delta);
+    }
+
+    /// Record one interpreted execution of `f` (in a learning worker or in the zygote).
+    #[inline(always)]
+    fn note_ir_call(&mut self, f: u32) {
+        let i = f as usize;
+        if let Some(l) = &mut self.learning {
+            if i >= l.call_counts.len() {
+                l.call_counts.resize(i + 1, 0);
+            }
+            let c = &mut l.call_counts[i];
+            if *c == 0 {
+                l.touched.push(f);
+            }
+            *c = c.saturating_add(1);
+        } else {
+            self.add_ir_calls(f, 1);
+        }
+    }
+
+    /// Accumulated interpreted call count for function `f`.
+    #[inline(always)]
+    pub fn ir_call_count(&self, f: u32) -> u32 {
+        self.ir_calls.get(f as usize).copied().unwrap_or(0)
+    }
+
+    /// Whether `f` is an eligible non-nullary interpreted IR function for `auto-native`.
+    pub fn auto_native_eligible(&self, f: u32) -> bool {
+        let i = f as usize;
+        if i >= self.fns.len() { return false; }
+        let fun = &self.fns[i];
+        if fun.native.is_some() || fun.host || !matches!(fun.kind, Kind::Ir) {
+            return false;
+        }
+        let Some(head) = fun.head.as_ref() else { return false };
+        !head.is_extern() && !head.params.is_empty() && head.source().is_some_and(|d| d.erase().is_persistent())
+    }
+
     /// Hot interpreted IR function IDs (with `>= min_calls` executions and at least one parameter)
     /// eligible for demand-driven native compilation, ordered hottest first.
     pub fn auto_native_candidates(&self, seen: &mut rustc_hash::FxHashSet<u32>, min_calls: u32) -> Vec<u32> {
         let mut ranked: Vec<(u32, u32)> = Vec::new();
-        for (&f, &calls) in &self.ir_calls {
-            if calls < min_calls || seen.contains(&f) {
-                continue;
-            }
-            let i = f as usize;
-            if i >= self.fns.len() { continue; }
-            let fun = &self.fns[i];
-            if fun.native.is_some() || fun.host || !matches!(fun.kind, Kind::Ir) {
-                continue;
-            }
-            if !matches!(self.entry[i], Entry::Ir(_)) {
-                continue;
-            }
-            let Some(head) = fun.head.as_ref() else { continue };
-            if head.is_extern() || head.params.is_empty() || !head.source().is_some_and(|d| d.erase().is_persistent()) {
+        for &f in &self.ir_calls_touched {
+            let calls = self.ir_calls[f as usize];
+            if calls < min_calls || seen.contains(&f) || !self.auto_native_eligible(f) {
                 continue;
             }
             if seen.insert(f) {
@@ -1601,6 +1641,86 @@ impl<H: Host> Rt<H> {
         }
         ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         ranked.into_iter().map(|(_, f)| f).collect()
+    }
+
+    /// Expand a prioritized list of `seeds` with their transitive non-nullary `IrDecl` callees
+    /// (up to `per_seed_cap` callees per seed and `max_batch` total functions), so hot tactics,
+    /// loops, and their helpers compile together in one batch with direct calls and inlining.
+    pub fn expand_batch_callees(
+        &self,
+        seeds: &[u32],
+        compiled: &mut rustc_hash::FxHashSet<u32>,
+        max_batch: usize,
+        per_seed_cap: usize,
+    ) -> Vec<u32> {
+        let mut batch = Vec::with_capacity(max_batch);
+        let mut queue = std::collections::VecDeque::new();
+        let mut callees = Vec::new();
+        for &seed in seeds {
+            if batch.len() >= max_batch { break; }
+            if !self.auto_native_eligible(seed) || !compiled.insert(seed) { continue; }
+            batch.push(seed);
+            queue.clear();
+            queue.push_back(seed);
+            let mut added_for_seed = 0usize;
+            while let Some(cur) = queue.pop_front() {
+                if batch.len() >= max_batch || added_for_seed >= per_seed_cap { break; }
+                let Some(decl) = self.ir_decl_of(cur) else { continue };
+                callees.clear();
+                Self::collect_ir_callees(decl, &mut callees);
+                for &callee_name in &callees {
+                    if batch.len() >= max_batch || added_for_seed >= per_seed_cap { break; }
+                    let Some(g) = self.find_name(callee_name) else { continue };
+                    if !self.auto_native_eligible(g) || !compiled.insert(g) { continue; }
+                    batch.push(g);
+                    added_for_seed += 1;
+                    queue.push_back(g);
+                }
+            }
+        }
+        batch
+    }
+
+    /// Collect all `Fap`/`Pap` callee names referenced by `decl`'s body.
+    fn collect_ir_callees<'a>(decl: Ref<'a, crate::views::IrDecl>, out: &mut Vec<Ref<'a, crate::views::Name>>) {
+        use crate::views::{IrAltView, IrDeclView, IrExprView, IrFnBodyView};
+        let IrDeclView::Fdecl(fd) = decl.view() else { return };
+        let mut stack = vec![fd.body()];
+        while let Some(mut body) = stack.pop() {
+            loop {
+                match body.view() {
+                    IrFnBodyView::Vdecl(v) => {
+                        match v.e().view() {
+                            IrExprView::Fap(x) => out.push(x.c()),
+                            IrExprView::Pap(x) => out.push(x.c()),
+                            _ => {}
+                        }
+                        body = v.b();
+                    }
+                    IrFnBodyView::Jdecl(j) => {
+                        stack.push(j.v());
+                        body = j.b();
+                    }
+                    IrFnBodyView::Set(x) => body = x.b(),
+                    IrFnBodyView::SetTag(x) => body = x.b(),
+                    IrFnBodyView::Uset(x) => body = x.b(),
+                    IrFnBodyView::Sset(x) => body = x.b(),
+                    IrFnBodyView::Inc(x) => body = x.b(),
+                    IrFnBodyView::Dec(x) => body = x.b(),
+                    IrFnBodyView::Del(x) => body = x.b(),
+                    IrFnBodyView::Case(c) => {
+                        for alt in c.cs().iter() {
+                            match alt.view() {
+                                IrAltView::Ctor(a) => stack.push(a.b()),
+                                IrAltView::Default(a) => stack.push(a.b()),
+                            }
+                        }
+                        break;
+                    }
+                    IrFnBodyView::Ret(_) | IrFnBodyView::Jmp(_) | IrFnBodyView::Unreachable => break,
+                }
+            }
+        }
     }
 
     /// The persistent `IrDecl` of function `f`, if any.
@@ -2077,13 +2197,7 @@ impl<H: Host> Rt<H> {
 
     /// Run `f`'s flattened body on arguments `args`, in a new frame.
     fn enter(&mut self, f: u32, code: &'static Prog, args: &[u64]) -> R<u64> {
-        if let Some(l) = &mut self.learning {
-            let c = l.called.entry(f).or_insert(0);
-            *c = c.saturating_add(1);
-        } else {
-            let c = self.ir_calls.entry(f).or_insert(0);
-            *c = c.saturating_add(1);
-        }
+        self.note_ir_call(f);
         let base = self.frames.len();
         let fp = self.stack.frame(code, 0)?;
         for (i, &a) in args.iter().enumerate() {
@@ -2534,6 +2648,7 @@ impl<H: Host> Rt<H> {
                         if fixed + n as usize == arity
                             && let Entry::Ir(q) = entry_of!(g)
                         {
+                            self.note_ir_call(g);
                             if let Some(pr) = &mut self.profile { pr.call(&self.frames); }
                             let co = obj_at!(c);
                             let nfp = if tail {
@@ -2600,6 +2715,7 @@ impl<H: Host> Rt<H> {
                     if let Entry::Ir(q) = entry_of!(g)
                         && !self.trace
                     {
+                        self.note_ir_call(g);
                         if let Some(pr) = &mut self.profile { pr.call(&self.frames); }
                         // Arguments can overlap the replacement frame. Its return words remain below fp.
                         // SAFETY: `sl!(a, n)` indices lie in `fp`; `nfp` has room for `q.np == n` arguments.
@@ -2624,6 +2740,7 @@ impl<H: Host> Rt<H> {
                     if let Entry::Ir(q) = ent
                         && !self.trace
                     {
+                        self.note_ir_call(g);
                         if let Some(pr) = &mut self.profile { pr.call(&self.frames); }
                         let nfp = self.stack.frame(q, RET)?;
                         // SAFETY: `nfp` has room for `n` parameters and `sl!(a, n)` indices lie in `fp`.
