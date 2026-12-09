@@ -86,6 +86,10 @@ impl<C: Core> Meta<C> {
         SLOT.with(MutualSlot::loaded)
     }
 
+    pub(super) fn rebox_for_lane() {
+        MutualSlot::rebox_for_lane::<Self>(&SLOT);
+    }
+
     /// The layer whose runtime `rt` is (a primitive's runtime is the layer's).
     pub(super) fn of(rt: &mut Rt<MetaHost<C>>) -> &mut Meta<C> {
         Meta::wrap_mut(rt)

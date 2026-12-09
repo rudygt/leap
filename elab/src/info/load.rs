@@ -517,6 +517,11 @@ impl Info {
 }
 
 impl SimpSet {
+    pub(crate) fn freeze(&mut self) {
+        self.pre.freeze();
+        self.post.freeze();
+    }
+
     /// The record with the same proof at the same keys in the same tree as `thm`, an added one's or else a mapped one
     /// of `flat`, by view index.
     fn find_equal(&self, flat: Option<FlatSet<'_>>, thm: &SimpThm) -> Option<u32> {

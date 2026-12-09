@@ -275,6 +275,12 @@ struct ScopedAliases {
 }
 
 impl Handles {
+    pub(super) fn freeze_for_fork(&self, visited: &mut rustc_hash::FxHashSet<usize>) {
+        for entry in self.entries.iter().flatten() {
+            entry.freeze_for_fork(visited);
+        }
+    }
+
     pub(super) fn layer_for_lane(&mut self) {
         self.images.layer_for_lane();
         self.durable.layer_for_lane();

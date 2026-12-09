@@ -315,7 +315,7 @@ pub struct InstEntry {
 #[derive(Clone, Default)]
 pub(crate) struct InstanceView {
     len: usize,
-    bits: std::rc::Rc<Vec<u64>>,
+    bits: crate::shared::Shared<Vec<u64>>,
 }
 
 impl InstanceView {
@@ -1808,7 +1808,7 @@ pub struct Info {
     pub(crate) inst_view: InstanceView,
     /// Which of the first `inst_private.0` instances have a private name.
     #[serde(skip)]
-    inst_private: (usize, std::rc::Rc<Vec<u64>>),
+    inst_private: (usize, crate::shared::Shared<Vec<u64>>),
     /// Visible registrations in each namespace, in the order the import view added them.
     pub(crate) scoped_instances: SharedMap<Name, crate::shared::AppendVec<u32>>,
     /// Lean's `defaultInstanceExtension`: each class's default instances with their priorities and modules, in load
@@ -2215,7 +2215,7 @@ impl Info {
         let n = self.instances.len();
         let (known, private) = &mut self.inst_private;
         if *known < n {
-            let bits = std::rc::Rc::make_mut(private);
+            let bits = private.make_mut();
             bits.resize(n.div_ceil(64), 0);
             for (i, e) in self.instances.iter().enumerate().skip(*known) {
                 if names.is_private(e.name) { bits[i / 64] |= 1 << (i % 64); }
@@ -2228,6 +2228,18 @@ impl Info {
     /// view caches read-only so the lane neither mutates nor retires zygote pages.
     /// Freeze inherited elaboration tables in the single-threaded zygote before `fork()`.
     pub fn freeze_for_fork(&mut self) {
+        self.big_lits.freeze();
+        self.simp_sets.freeze();
+        self.simp_data.freeze_with(|m| {
+            for s in m.values_mut() {
+                s.freeze_with(SimpSet::freeze);
+            }
+        });
+        self.saved_simp.freeze();
+        self.simprocs.freeze();
+        self.added.freeze();
+        self.namespace_links.freeze();
+        self.source_order.freeze();
         self.red.freeze();
         self.namespace_heads.freeze_for_fork();
         self.classes.freeze_for_fork();
@@ -2259,6 +2271,8 @@ impl Info {
         }
         self.instances.freeze();
         self.inst_trie.freeze();
+        self.inst_view.bits.freeze();
+        self.inst_private.1.freeze();
         self.scoped_instances.freeze_values(|v| v.freeze());
         self.default_instances.freeze();
         self.coes.freeze();
@@ -2276,6 +2290,8 @@ impl Info {
 
     pub fn layer_for_lane(&mut self) {
         self.in_lane = true;
+        std::mem::forget(std::mem::take(&mut self.simp_entries));
+        std::mem::forget(std::mem::take(&mut self.entry_rank));
         self.simp_restage_delta = None;
         self.inst_restage_delta = None;
         self.namespace_heads.freeze_for_lane();
@@ -2628,7 +2644,7 @@ impl Info {
         let n = self.instances.len();
         let (known, private) = &mut self.inst_private;
         if *known < n {
-            let bits = std::rc::Rc::make_mut(private);
+            let bits = private.make_mut();
             bits.resize(n.div_ceil(64), 0);
             for (i, e) in self.instances.iter().enumerate().skip(*known) {
                 if names.is_private(e.name) { bits[i / 64] |= 1 << (i % 64); }
@@ -2666,7 +2682,7 @@ impl Info {
                 bits[i / 64] |= 1 << (i % 64);
             }
         }
-        self.inst_view = InstanceView { len: n, bits: std::rc::Rc::new(bits) };
+        self.inst_view = InstanceView { len: n, bits: crate::shared::Shared::from(bits) };
     }
     /// Retain the shared branch points of the build's dependency import sequences. Sources between two
     /// branch points can update one view without retaining their intermediate persistent-map roots.
@@ -2804,7 +2820,7 @@ impl Info {
         let n = self.instances.len();
         let (known, private) = &mut self.inst_private;
         if *known < n {
-            let bits = std::rc::Rc::make_mut(private);
+            let bits = private.make_mut();
             bits.resize(n.div_ceil(64), 0);
             for (i, e) in self.instances.iter().enumerate().skip(*known) {
                 if names.is_private(e.name) { bits[i / 64] |= 1 << (i % 64); }
@@ -2832,7 +2848,7 @@ impl Info {
             };
             if seen { bits[i / 64] |= 1 << (i % 64); }
         }
-        self.inst_view = InstanceView { len: n, bits: std::rc::Rc::new(bits) };
+        self.inst_view = InstanceView { len: n, bits: crate::shared::Shared::from(bits) };
     }
 }
 

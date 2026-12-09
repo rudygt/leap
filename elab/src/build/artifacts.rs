@@ -66,6 +66,14 @@ impl Artifacts {
         a
     }
 
+    pub(super) fn layer_for_lane(&mut self) {
+        let fresh_present = self.present.clone();
+        let fresh_kernel = self.kernel.clone();
+        let old_present = std::mem::replace(&mut self.present, fresh_present);
+        let old_kernel = std::mem::replace(&mut self.kernel, fresh_kernel);
+        std::mem::forget((old_present, old_kernel));
+    }
+
     /// Module `k` is in the environment, from the artifact `hash` of origin `origin`.
     pub(super) fn set(&mut self, k: usize, hash: Hash, origin: Origin) {
         self.present[k] = Some((hash, origin == Origin::StandIn));

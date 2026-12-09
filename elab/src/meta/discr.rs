@@ -713,19 +713,41 @@ const INST_TRIE_MAGIC: &[u8; 8] = b"LEAPINST";
 
 /// A file-backed flat discrimination tree mapped read-only from disk.
 #[derive(Clone)]
+enum TrieBacking {
+    Live(std::sync::Arc<memmap2::Mmap>),
+    Frozen(&'static [u8]),
+}
+
+impl TrieBacking {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Live(m) => m,
+            Self::Frozen(s) => s,
+        }
+    }
+    fn freeze(&mut self) {
+        if let Self::Live(m) = self {
+            let leaked: &'static std::sync::Arc<memmap2::Mmap> = Box::leak(Box::new(std::sync::Arc::clone(m)));
+            *self = Self::Frozen(&leaked[..]);
+        }
+    }
+}
+
+#[derive(Clone)]
 struct MappedFlatTrie {
     nodes: std::ops::Range<usize>,
     vals: std::ops::Range<usize>,
     kids: std::ops::Range<usize>,
     table: std::ops::Range<usize>,
     node_count: usize,
-    backing: std::sync::Arc<memmap2::Mmap>,
+    backing: TrieBacking,
 }
 
 impl MappedFlatTrie {
     #[inline]
     fn flat(&self) -> FlatTrie<'_> {
-        let data: &[u8] = &self.backing;
+        let data: &[u8] = self.backing.as_bytes();
         FlatTrie {
             nodes: bytemuck::cast_slice(&data[self.nodes.clone()]),
             vals: bytemuck::cast_slice(&data[self.vals.clone()]),
@@ -785,7 +807,7 @@ impl MappedFlatTrie {
         let _: &[u32] = bytemuck::cast_slice(&data[vals.clone()]);
         let _: &[Kid] = bytemuck::cast_slice(&data[kids.clone()]);
         let _: &[u32] = bytemuck::cast_slice(&data[table.clone()]);
-        Self { nodes, vals, kids, table, node_count, backing: mmap }
+        Self { nodes, vals, kids, table, node_count, backing: TrieBacking::Live(mmap) }
     }
 }
 
@@ -803,6 +825,9 @@ pub struct InstTrie {
 
 impl InstTrie {
     pub fn freeze(&mut self) {
+        if let Some(base) = &mut self.base {
+            base.backing.freeze();
+        }
         self.added.freeze();
         self.overridden.freeze();
     }

@@ -107,9 +107,32 @@ pub(super) struct ModuleId(u32);
 
 #[derive(Default)]
 pub(super) struct ModuleNames {
-    pub(super) ids: FxHashMap<std::rc::Rc<str>, ModuleId>,
-    names: Vec<std::rc::Rc<str>>,
+    pub(super) ids: FxHashMap<crate::shared::SharedStr, ModuleId>,
+    names: Vec<crate::shared::SharedStr>,
     images: Vec<Option<usize>>,
+}
+
+impl ModuleNames {
+    pub(super) fn freeze_for_fork(&mut self) {
+        let mut rebuilt = FxHashMap::with_capacity_and_hasher(self.ids.len(), Default::default());
+        for (i, name) in self.names.iter_mut().enumerate() {
+            name.freeze();
+            rebuilt.insert(name.clone(), ModuleId(i as u32));
+        }
+        self.ids = rebuilt;
+    }
+
+    pub(super) fn layer_for_lane(&mut self) {
+        let fresh_ids = self.ids.clone();
+        let fresh_names = self.names.clone();
+        let fresh_images = self.images.clone();
+        let old = (
+            std::mem::replace(&mut self.ids, fresh_ids),
+            std::mem::replace(&mut self.names, fresh_names),
+            std::mem::replace(&mut self.images, fresh_images),
+        );
+        std::mem::forget(old);
+    }
 }
 
 /// Interned persistent extension names for compact per-module entry tables (`Exts::module_entries`).
@@ -455,6 +478,7 @@ pub(super) fn freeze_import_layers<C: Core>(rt: &mut Rt<H<C>>) {
 
 /// The accumulator of `ScopedEnvExtension.addImportedFn`, before `finalizeImport` runs. Keeping the raw
 /// accumulator makes sharing valid even for extensions whose finalization changes the state.
+#[derive(Clone)]
 struct ScopedImports {
     descr: State,
     template: State,
@@ -477,12 +501,14 @@ struct CheckedEnvironment {
     exporting: bool,
 }
 
+#[derive(Clone)]
 struct RegistryArray {
     source: u32,
     input: State,
     output: State,
 }
 
+#[derive(Clone)]
 struct PersistentRegistry {
     input: State,
     /// The index in `input` of each extension's descriptor.
@@ -1236,14 +1262,14 @@ impl Exts {
     fn intern_module(&mut self, name: &str) -> ModuleId {
         if let Some(&id) = self.module_names.ids.get(name) { return id; }
         let id = ModuleId(u32::try_from(self.module_names.names.len()).expect("module name index"));
-        let name: std::rc::Rc<str> = name.into();
+        let name: crate::shared::SharedStr = name.into();
         self.module_names.names.push(name.clone());
         self.module_names.images.push(self.module_indices.get(name.as_ref()).copied());
         self.module_names.ids.insert(name, id);
         id
     }
 
-    fn module_name(&self, id: ModuleId) -> std::rc::Rc<str> { self.module_names.names[id.0 as usize].clone() }
+    fn module_name(&self, id: ModuleId) -> crate::shared::SharedStr { self.module_names.names[id.0 as usize].clone() }
 
     #[inline]
     pub(super) fn in_lane_mode(&self) -> bool { self.lane_mode }
@@ -1309,6 +1335,37 @@ impl Exts {
             t.0.freeze();
             t.1.freeze();
         }
+        for v in self.envs.values() { freeze_root(v, visited); }
+        if let Some(v) = &self.forwarded_exts { freeze_root(v, visited); }
+        for (v, _) in self.preliminary_consts.values() { freeze_root(v, visited); }
+        if let Some((_, _, _, v)) = &self.module_constant_map { freeze_root(v, visited); }
+        if let Some((_, v)) = &self.imported_constant_map { freeze_root(v, visited); }
+        if let Some((_, v)) = &self.imported_const2modidx { freeze_root(v, visited); }
+        for oe in self.ordered_entries.values() { freeze_ref(oe.array.array(), visited); }
+        if let Some(ea) = &self.empty_import_entries { freeze_ref(ea.array(), visited); }
+        for parts in self.module_cold_entries.values() {
+            for part in parts {
+                for &(_, r) in part.iter() { freeze_ref(r, visited); }
+            }
+        }
+        for (_, r) in self.module_ir_entries.values().flat_map(|v| v.iter()) { freeze_ref(*r, visited); }
+        for r in self.registries.values() {
+            freeze_root(&r.input, visited);
+            freeze_root(&r.output, visited);
+        }
+        if let Some(pr) = &self.persistent_registry {
+            freeze_root(&pr.input, visited);
+        }
+        self.module_names.freeze_for_fork();
+        self.order.freeze();
+        self.project.freeze();
+        if let Some(v) = &mut self.visible { v.freeze(); }
+        if let Some((_, a, b)) = &mut self.imported_order {
+            a.freeze();
+            b.freeze();
+        }
+        self.scope_log.freeze();
+        self.scope_seen.freeze();
     }
 
     pub fn layer_for_lane(&mut self) {
@@ -1367,8 +1424,49 @@ impl Exts {
         let old_initial = std::mem::take(&mut self.initial);
         let old_applied = std::mem::take(&mut self.applied);
         let old_replay_local = std::mem::take(&mut self.replay_local);
+        let fresh_iet = self.image_entry_tables.clone();
+        let old_iet = std::mem::replace(&mut self.image_entry_tables, fresh_iet);
+        let fresh_si = self.scoped_imports.clone();
+        let old_si = std::mem::replace(&mut self.scoped_imports, fresh_si);
+        std::mem::forget((old_iet, old_si));
+        self.module_names.layer_for_lane();
+        let old_dead_versions = std::mem::replace(&mut self.dead_versions, std::rc::Rc::new(std::cell::RefCell::new(Vec::new())));
+        let old_empty_version = std::mem::replace(&mut self.empty_version, ExtensionStates::default());
+        let old_headers = std::mem::take(&mut self.headers);
+        let fresh_registries = self.registries.clone();
+        let old_registries = std::mem::replace(&mut self.registries, fresh_registries);
+        let fresh_pr = self.persistent_registry.clone();
+        let old_pr = std::mem::replace(&mut self.persistent_registry, fresh_pr);
+        let fresh_vscopes = self.version_scopes.clone();
+        let old_vscopes = std::mem::replace(&mut self.version_scopes, fresh_vscopes);
+        let fresh_vrecords = self.version_records.clone();
+        let old_vrecords = std::mem::replace(&mut self.version_records, fresh_vrecords);
+        let fresh_flsp = self.frozen_lsp_versions.clone();
+        let old_flsp = std::mem::replace(&mut self.frozen_lsp_versions, fresh_flsp);
+        let mut fresh_added_at = BoundConstants::default();
+        for (&k, v) in self.added_at.map.iter() {
+            fresh_added_at.map.insert(k, v.clone());
+        }
+        for &entry in self.added_at.log.iter() {
+            fresh_added_at.log.push_back(entry);
+        }
+        fresh_added_at.seen_by = self.added_at.seen_by;
+        let old_added_at = std::mem::replace(&mut self.added_at, fresh_added_at);
+        let old_diag_env = self.diagnostic_env.take();
+        let old_realized_view = self.realized_view.take();
+        let old_forwarded = std::mem::take(&mut self.forwarded);
+        let old_async_cache = std::mem::take(&mut self.async_cache);
+        let old_mod_cmap = self.module_constant_map.take();
+        let old_decl_mod = self.decl_entries_mod.take();
+        let old_comp_mod = self.compiler_entries_mod.take();
+        let old_import_built = self.import_built.take();
         let old_foreign = std::mem::take(&mut self.foreign_lazy_types);
         let old_lane_lazy = std::mem::take(&mut self.lane_lazy_values);
+        std::mem::forget((
+            old_dead_versions, old_empty_version, old_headers, old_registries, old_pr,
+            old_vscopes, old_vrecords, old_flsp, old_added_at, old_diag_env, old_realized_view,
+            old_forwarded, old_async_cache, old_mod_cmap, old_decl_mod, old_comp_mod, old_import_built,
+        ));
         std::mem::forget((
             old_retired_objects, old_live_epochs, old_envs, old_consts, old_ordered,
             old_server, old_ir_states, old_pinned, old_vundo, old_imp_st, old_chk_views,

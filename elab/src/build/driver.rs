@@ -645,6 +645,13 @@ fn build_with(
             cx.e.m.root_kernels.close();
         }
         crate::elab::lean_meta::freeze_import_layers();
+        for k in full_deps..layout.files.len() {
+            if selected[k] && !layout.files[k].as_os_str().is_empty()
+                && let Ok(canon) = std::fs::canonicalize(&layout.files[k])
+            {
+                layout.files[k] = canon;
+            }
+        }
         let cached = cache.as_ref().map(|cache| super::checkpoint::CacheInputs { cache, base, set_hashes: &set_hashes, settings: &settings, leap_only });
         let mut zygote = super::checkpoint::Zygote::new(&mut cx, &layout, &selected, lanes, &mut held, cached);
         zygote.publish_cached();
@@ -696,21 +703,27 @@ fn build_with(
         cx.e.m.env.layer_for_lane();
         if let Some(m) = cx.e.m.modules.as_mut() { m.layer_for_lane(); }
         cx.export.layer_for_lane();
+        if let Some(b) = cx.ps.0.as_mut() { leap_sys::lent::rebox_for_lane(b); }
         cx.ps.layer_for_lane();
         crate::elab::lean_meta::layer_for_lane(&mut cx.e);
+        cx.artifacts.layer_for_lane();
         let fresh_present = held.present.clone();
+        let fresh_on_si = held.on_stand_ins.clone();
+        let fresh_si = held.stand_in.clone();
         let old_present = std::mem::replace(&mut held.present, fresh_present);
-        std::mem::forget(old_present);
+        let old_on_si = std::mem::replace(&mut held.on_stand_ins, fresh_on_si);
+        let old_si = std::mem::replace(&mut held.stand_in, fresh_si);
+        std::mem::forget((old_present, old_on_si, old_si));
         if save_lane_learning {
             crate::elab::lean_meta::begin_learning();
         }
         startup = crate::instr::count_with_workers();
         startup_cycles = crate::instr::cycles_with_workers();
         lane_out = lanes.root.join(index.to_string());
-        cx.out = lane_out.clone();
-        recovery = Recovery::start();
+        std::mem::forget(std::mem::replace(&mut cx.out, lane_out.clone()));
+        std::mem::forget(std::mem::replace(&mut recovery, Recovery::start()));
         let track_lane_mem = std::env::var_os("LEAP_PROFILE_BUILD").is_some() || !matches!(inputs, super::Inputs::Plan { .. });
-        memory = track_lane_mem.then(|| super::memory::Tracker::start_after_fork(&lane_out));
+        std::mem::forget(std::mem::replace(&mut memory, track_lane_mem.then(|| super::memory::Tracker::start_after_fork(&lane_out))));
         // The zygote's kernel worker stays the zygote's: the lane takes the one it forked for this process.
         if let Some(zygote_kernel) = cx.e.m.kernel.take() {
             std::mem::forget(zygote_kernel);
@@ -731,7 +744,7 @@ fn build_with(
             }
             kernel_setup = crate::instr::count_with_workers() - kernel_start;
         }
-        stripe = Stripe::from_env();
+        std::mem::forget(std::mem::replace(&mut stripe, Stripe::from_env()));
         let module = std::env::var("LEAP_BUILD_MODULE").expect("the lane's module").parse().expect("a module index");
         lane = Some(stripe.as_ref().expect("a lane's stripe").forked(&layout, module, &held.present));
         &lane_out
@@ -1776,7 +1789,7 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
     let i0 = crate::instr::raw();
     // Package graphs map module names to their source files with symlinks. Lean's file path also
     // supplies the base directory for `include_str` and other source-relative reads.
-    let file = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+    let file = if recovery::in_lane() { file.to_path_buf() } else { file.canonicalize().unwrap_or_else(|_| file.to_path_buf()) };
     // `lean` reads its file as bytes and decodes them lossily (`decodeLossyUTF8`); `mkInputContext` normalizes its line
     // endings (`String.crlfToLf`, which keeps every character's line and column).
     let text = std::fs::read(&file).map(|b| crlf_to_lf(decode_lossy_utf8(&b)));

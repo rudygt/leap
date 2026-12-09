@@ -21,6 +21,12 @@ thread_local! {
     static SMART_UNFOLDING: Obj<lean::Name> = Obj::<lean::Name>::of_str("smartUnfolding");
 }
 
+pub(super) fn freeze_tls_for_fork(visited: &mut rustc_hash::FxHashSet<usize>) {
+    INHERITED.with(|i| { let _ = i.borrow().is_some(); });
+    let _ = SNAPSHOTS.get();
+    SMART_UNFOLDING.with(|k| lean_rt::obj::freeze_ref(k.borrow(), visited));
+}
+
 /// The options Lean code's snapshot installs while native work runs, with where its source scope starts.
 fn inherited() -> Option<(Obj<lean::Options>, usize, u64)> {
     INHERITED.with_borrow(|i| i.clone())

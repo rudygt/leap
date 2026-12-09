@@ -1954,6 +1954,38 @@ impl Meta {
         let old_lmvars = std::mem::replace(&mut self.lmvars, lmvars);
         let old_lassign = std::mem::replace(&mut self.lassign, lassign);
         let old_trail = std::mem::take(&mut self.trail);
+        let old_synth = std::mem::take(&mut self.synth);
+        let old_kp = std::mem::take(&mut self.kernel_pending);
+        let old_ir = std::mem::take(&mut self.import_rank);
+        let old_loaded = self.loaded.take();
+        let old_vc = self.visible_constants.take();
+        let old_vis = self.visible.take();
+        let fresh_sids = self.state_ids.clone();
+        let old_sids = std::mem::replace(&mut self.state_ids, fresh_sids);
+        let fresh_uf = self.undo_floors.clone();
+        let old_uf = std::mem::replace(&mut self.undo_floors, fresh_uf);
+        let old_pts = std::mem::take(&mut self.points);
+        let old_sp = std::mem::take(&mut self.snap_path.1);
+        let old_pp = std::mem::take(&mut self.postponed);
+        let old_nms = std::mem::take(&mut self.native_mctx_scopes);
+        let old_rs = std::mem::take(&mut self.realization_stores);
+        let old_rm = std::mem::take(&mut self.realization_memos);
+        let old_memp = std::mem::take(&mut self.membership_pool);
+        let old_sv = std::mem::take(&mut self.stashed_views);
+        let old_cs = std::mem::take(&mut self.config_stash);
+        let old_clth = std::mem::take(&mut self.closed_let_to_have);
+        let old_zds = std::mem::take(&mut self.zeta_delta_set);
+        let old_un = std::mem::take(&mut self.user_names);
+        let old_dv = std::mem::take(&mut self.diagnostic_versions);
+        let old_dqt = std::mem::take(&mut self.dq.transient);
+        let old_ref = std::mem::replace(&mut self.reference, crate::syntax::Syntax::missing());
+        let old_ct = std::mem::replace(&mut self.checkpoint_tables, std::cell::RefCell::new(None));
+        let old_syn = std::mem::replace(&mut self.syntactic, Box::default());
+        std::mem::forget((
+            old_synth, old_kp, old_ir, old_loaded, old_vc, old_vis, old_sids, old_uf,
+            old_pts, old_sp, old_pp, old_nms, old_rs, old_rm, old_memp, old_sv, old_cs,
+            old_clth, old_zds, old_un, old_dv, old_dqt, old_ref, old_ct, old_syn,
+        ));
         std::mem::forget((
             old_seen, old_local, old_inst_trie, old_active_ns, old_local_insts, old_erased_insts,
             old_found, old_mp, old_lasting, old_fv, old_xc, old_iam,

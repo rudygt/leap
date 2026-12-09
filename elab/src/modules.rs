@@ -1014,7 +1014,7 @@ impl AxiomCache {
 struct Axioms {
     base: crate::shared::Shared<FxHashMap<u32, Const>>,
     deferred: Option<crate::shared::Shared<AxiomViews>>,
-    cache: std::rc::Rc<AxiomCache>,
+    cache: crate::shared::Shared<AxiomCache>,
     /// Per-lane side cache for deferred axiom views so forked lanes do not write into inherited pages.
     lane: Option<std::rc::Rc<AxiomCache>>,
 }
@@ -1061,6 +1061,11 @@ impl From<FxHashMap<u32, Const>> for Axioms {
 impl Axioms {
     fn from_indices(indices: impl IntoIterator<Item = u32>) -> Self {
         Self { deferred: Some(AxiomViews::from_indices(indices).into()), ..Self::default() }
+    }
+    fn freeze_for_fork(&mut self) {
+        self.base.freeze();
+        if let Some(d) = &mut self.deferred { d.freeze(); }
+        self.cache.freeze();
     }
     fn layer_for_lane(&mut self) {
         self.lane = Some(Default::default());
@@ -1722,14 +1727,19 @@ impl Modules {
     /// Isolate deferred axiom-view materialization and closure cache in a forked lane to avoid CoW.
     /// Freeze persistent module maps and vectors in the zygote before `fork()`.
     pub fn freeze_for_fork(&mut self) {
+        self.server.freeze();
         self.by_module.freeze_values(|v| v.freeze());
         self.names.freeze();
         self.by_name.freeze();
-        self.imports.freeze();
+        self.imports.freeze_with(|v| {
+            for imp in v.iter_mut() { imp.freeze(); }
+        });
         self.is_module.freeze();
         self.of_const.freeze();
         self.form.freeze();
+        self.axioms.freeze_for_fork();
         self.adopted.freeze();
+        self.adopted_bits.freeze();
     }
 
     pub fn layer_for_lane(&mut self) {

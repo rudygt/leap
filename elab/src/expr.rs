@@ -572,6 +572,23 @@ impl<T, const BASE: usize> ChunkedArena<T, BASE> {
         self.len.set(idx + 1);
         idx
     }
+    pub(crate) fn layer_for_lane(&mut self) where T: Clone {
+        let len = self.len.get();
+        if len == 0 { return; }
+        let (c, off) = Self::chunk_pos(len);
+        if off > 0 && let Some(chunk) = self.chunks[c].get() {
+            let cap = BASE << c;
+            let fresh: Box<[std::cell::OnceCell<T>]> = (0..cap).map(|i| {
+                let cell = std::cell::OnceCell::new();
+                if i < off {
+                    let _ = cell.set(chunk[i].get().expect("arena slot").clone());
+                }
+                cell
+            }).collect();
+            let old = std::mem::replace(&mut self.chunks[c], std::cell::OnceCell::from(fresh));
+            std::mem::forget(old);
+        }
+    }
     #[inline]
     pub(crate) fn get(&self, idx: usize) -> &T {
         assert!(idx < self.len.get(), "persisted pool index out of bounds");
@@ -593,6 +610,16 @@ pub struct Pool<T> {
 }
 
 impl<T> Pool<T> {
+    pub(crate) fn layer_for_lane(&mut self) where T: Clone {
+        if self.local.capacity() > 0 {
+            let fresh = self.local.clone();
+            let old = std::mem::replace(&mut self.local, fresh);
+            std::mem::forget(old);
+        }
+        self.persisted.layer_for_lane();
+        let old_index = self.index.get_mut().take();
+        std::mem::forget(old_index);
+    }
     fn value<'a>(local: &'a [T], persisted: &'a ChunkedArena<T>, i: u32) -> &'a T {
         if i >= PERSIST_BASE { persisted.get((i - PERSIST_BASE) as usize) } else { &local[i as usize] }
     }
@@ -699,10 +726,40 @@ impl<'a, T> IntoIterator for &'a Pool<T> {
     }
 }
 
+/// Shared or permanently frozen dependency nodes (avoids post-fork Arc refcount writes).
+#[derive(Clone)]
+pub(crate) enum SharedBaseNodes {
+    Live(std::sync::Arc<BaseNodes>),
+    Frozen(&'static BaseNodes),
+}
+
+impl SharedBaseNodes {
+    fn from_base(nodes: BaseNodes) -> Self {
+        Self::Live(std::sync::Arc::new(nodes))
+    }
+    pub(crate) fn freeze(&mut self) {
+        if let Self::Live(arc) = self {
+            let leaked: &'static std::sync::Arc<BaseNodes> = Box::leak(Box::new(arc.clone()));
+            *self = Self::Frozen(&**leaked);
+        }
+    }
+}
+
+impl std::ops::Deref for SharedBaseNodes {
+    type Target = BaseNodes;
+    #[inline(always)]
+    fn deref(&self) -> &BaseNodes {
+        match self {
+            Self::Live(a) => a,
+            Self::Frozen(b) => b,
+        }
+    }
+}
+
 /// The expressions available to a reader at publication. Persistent IDs keep the same meaning
 /// while the writer elaborates later declarations.
 pub(crate) struct PublishedExpressions {
-    base: std::sync::Arc<BaseNodes>,
+    base: SharedBaseNodes,
     base_info: &'static [Info],
     base_properties: &'static [u16],
     persisted: PersistedSlab<StoredNode>,
@@ -739,7 +796,7 @@ struct FrontEntry {
 const FRONT_MIN_BITS: u32 = 8;
 
 pub struct Exprs {
-    base_nodes: std::sync::Arc<BaseNodes>,
+    base_nodes: SharedBaseNodes,
     base_info: &'static [Info],
     base_properties: &'static [u16],
     base_table: &'static [u32],
@@ -809,7 +866,7 @@ impl Exprs {
         let persistent_capacity = (EXPR_ID_END - first_persisted) as usize;
         assert!(persistent_capacity > 0, "space for persistent expression IDs");
         let mut e = Exprs {
-            base_nodes: std::sync::Arc::new(base.nodes),
+            base_nodes: SharedBaseNodes::from_base(base.nodes),
             base_info: base.info,
             base_properties: base.properties,
             base_table: base.table,
@@ -1647,10 +1704,16 @@ impl Exprs {
     }
     /// In a lane just forked from the zygote: the persisted index becomes a read-only layer under a fresh one for the
     /// terms the lane persists, so that the lane's interning writes no page of the zygote's index.
+    pub(crate) fn freeze_for_fork(&mut self) {
+        self.base_nodes.freeze();
+    }
     pub(crate) fn layer_for_lane(&mut self) {
         assert!(self.zygote_index.is_none(), "a lane forked from a lane");
         self.nodes.layer_for_lane();
         self.properties.layer_for_lane();
+        self.bignats.layer_for_lane();
+        self.strs.layer_for_lane();
+        self.kvs.layer_for_lane();
         let own = PersistedIndex::new(self.nodes.plen());
         self.zygote_index = Some(std::mem::replace(self.pindex.get_mut(), own));
         let fresh_hashes = self.local_hashes[..self.nodes.len()].to_vec();
@@ -1793,7 +1856,9 @@ impl Exprs {
     }
 
     pub(crate) fn release_file_pages(&mut self) {
-        if let Some(base) = std::sync::Arc::get_mut(&mut self.base_nodes) {
+        if let SharedBaseNodes::Live(arc) = &mut self.base_nodes
+            && let Some(base) = std::sync::Arc::get_mut(arc)
+        {
             base.release_pages();
         }
     }

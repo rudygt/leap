@@ -32,6 +32,128 @@ impl<T: 'static> Clone for Shared<T> {
         }
     }
 }
+/// Copy-on-read string that drops all reference-count writes once frozen before `fork()`.
+pub enum SharedStr {
+    Live(Rc<str>),
+    Frozen(&'static str),
+}
+
+impl SharedStr {
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Live(r) => r,
+            Self::Frozen(s) => s,
+        }
+    }
+
+    pub fn freeze(&mut self) {
+        if let Self::Live(r) = self {
+            let leaked: &'static str = Box::leak(Box::<str>::from(&**r));
+            *self = Self::Frozen(leaked);
+        }
+    }
+}
+
+impl Clone for SharedStr {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self {
+            Self::Live(r) => Self::Live(Rc::clone(r)),
+            Self::Frozen(s) => Self::Frozen(*s),
+        }
+    }
+}
+
+impl Default for SharedStr {
+    #[inline]
+    fn default() -> Self {
+        Self::Frozen("")
+    }
+}
+
+impl std::ops::Deref for SharedStr {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str { self.as_str() }
+}
+
+impl AsRef<str> for SharedStr {
+    #[inline]
+    fn as_ref(&self) -> &str { self.as_str() }
+}
+
+impl std::borrow::Borrow<str> for SharedStr {
+    #[inline]
+    fn borrow(&self) -> &str { self.as_str() }
+}
+
+impl PartialEq for SharedStr {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool { self.as_str() == other.as_str() }
+}
+impl Eq for SharedStr {}
+
+impl PartialEq<str> for SharedStr {
+    #[inline]
+    fn eq(&self, other: &str) -> bool { self.as_str() == other }
+}
+impl PartialEq<&str> for SharedStr {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool { self.as_str() == *other }
+}
+impl PartialOrd for SharedStr {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }
+}
+impl Ord for SharedStr {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering { self.as_str().cmp(other.as_str()) }
+}
+
+impl std::hash::Hash for SharedStr {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) { self.as_str().hash(state); }
+}
+
+impl std::fmt::Debug for SharedStr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { std::fmt::Debug::fmt(self.as_str(), f) }
+}
+
+impl std::fmt::Display for SharedStr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { std::fmt::Display::fmt(self.as_str(), f) }
+}
+
+impl From<&str> for SharedStr {
+    #[inline]
+    fn from(s: &str) -> Self { Self::Live(Rc::from(s)) }
+}
+impl From<String> for SharedStr {
+    #[inline]
+    fn from(s: String) -> Self { Self::Live(Rc::from(s)) }
+}
+impl From<Rc<str>> for SharedStr {
+    #[inline]
+    fn from(r: Rc<str>) -> Self { Self::Live(r) }
+}
+impl From<Box<str>> for SharedStr {
+    #[inline]
+    fn from(b: Box<str>) -> Self { Self::Live(Rc::from(b)) }
+}
+
+impl serde::Serialize for SharedStr {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SharedStr {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Ok(Self::from(s))
+    }
+}
+
 impl<T: Default + 'static> Default for Shared<T> {
     fn default() -> Self { Self::Live(Rc::new(T::default())) }
 }
@@ -364,7 +486,7 @@ impl<K: Eq + std::hash::Hash, V> LaneMap<K, V> {
 #[derive(Clone)]
 pub struct LayeredMap<K: 'static, V: 'static> {
     base: Shared<rustc_hash::FxHashMap<K, V>>,
-    changes: im::HashMap<K, Option<Rc<V>>, rustc_hash::FxBuildHasher>,
+    changes: Option<im::HashMap<K, Option<Rc<V>>, rustc_hash::FxBuildHasher>>,
     /// 64-bit two-bit Bloom filter over keys in `changes`, avoiding `im::HashMap` lookups on the
     /// common miss path when a frozen lane records a handful of local updates.
     bloom: u64,
@@ -388,7 +510,7 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> Default for 
 
 impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> From<rustc_hash::FxHashMap<K, V>> for LayeredMap<K, V> {
     fn from(base: rustc_hash::FxHashMap<K, V>) -> Self {
-        Self { len: base.len(), base: Shared::from(base), changes: Default::default(), bloom: 0, frozen: false }
+        Self { len: base.len(), base: Shared::from(base), changes: None, bloom: 0, frozen: false }
     }
 }
 
@@ -396,28 +518,28 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
     /// The structure census's entries: the base's (a lane's inherited) and the changes' (a lane's own); and the bytes
     /// of an entry of each.
     pub fn census_layers(&self) -> ([usize; 2], [usize; 2]) {
-        ([self.base.len(), self.changes.len()], [std::mem::size_of::<(K, V)>(), std::mem::size_of::<(K, Option<Rc<V>>)>()])
+        ([self.base.len(), self.changes.as_ref().map_or(0, im::HashMap::len)], [std::mem::size_of::<(K, V)>(), std::mem::size_of::<(K, Option<Rc<V>>)>()])
     }
 
     /// Leave spare buckets for failed lookups before sharing imported metadata.
     pub fn reserve_imported(&mut self) {
-        assert!(self.changes.is_empty());
+        assert!(self.changes.as_ref().is_none_or(im::HashMap::is_empty));
         let base = self.base.unique_mut().expect("unshared imported metadata");
         base.reserve(base.len());
     }
 
-    /// Freeze `base` for a forked lane so writes go into `changes` without touching inherited zygote pages.
     /// Flatten and freeze the base map in the single-threaded zygote before `fork()`.
     pub fn freeze_for_fork(&mut self) {
-        if !self.changes.is_empty() {
-            let base = &mut *self.base;
-            for (k, v) in self.changes.iter() {
-                match v {
-                    Some(v) => { base.insert(k.clone(), (**v).clone()); }
-                    None => { base.remove(k); }
+        if let Some(changes) = self.changes.take() {
+            if !changes.is_empty() {
+                let base = &mut *self.base;
+                for (k, v) in changes.iter() {
+                    match v {
+                        Some(v) => { base.insert(k.clone(), (**v).clone()); }
+                        None => { base.remove(k); }
+                    }
                 }
             }
-            self.changes.clear();
             self.bloom = 0;
         }
         self.base.freeze();
@@ -432,7 +554,7 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
         if self.bloom == 0 { return self.base.get(key); }
         let mask = bloom_mask(key);
         if (self.bloom & mask) != mask { return self.base.get(key); }
-        if let Some(value) = self.changes.get(key) { value.as_deref() }
+        if let Some(value) = self.changes.as_ref().and_then(|c| c.get(key)) { value.as_deref() }
         else { self.base.get(key) }
     }
 
@@ -440,7 +562,7 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
     pub fn contains_key(&self, key: &K) -> bool { self.get(key).is_some() }
 
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-        if !self.frozen && self.changes.is_empty() && let Some(base) = self.base.unique_mut() {
+        if !self.frozen && self.changes.as_ref().is_none_or(im::HashMap::is_empty) && let Some(base) = self.base.unique_mut() {
             let old = base.insert(key, value);
             self.len += usize::from(old.is_none());
             return old;
@@ -448,12 +570,12 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
         let old = self.get(&key).cloned();
         self.len += usize::from(old.is_none());
         self.bloom |= bloom_mask(&key);
-        self.changes.insert(key, Some(Rc::new(value)));
+        self.changes.get_or_insert_with(Default::default).insert(key, Some(Rc::new(value)));
         old
     }
 
     pub fn remove(&mut self, key: &K) -> Option<V> {
-        if !self.frozen && self.changes.is_empty() && let Some(base) = self.base.unique_mut() {
+        if !self.frozen && self.changes.as_ref().is_none_or(im::HashMap::is_empty) && let Some(base) = self.base.unique_mut() {
             let old = base.remove(key);
             self.len -= usize::from(old.is_some());
             return old;
@@ -461,17 +583,17 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
         let old = self.get(key)?.clone();
         if self.base.contains_key(key) {
             self.bloom |= bloom_mask(key);
-            self.changes.insert(key.clone(), None);
-        } else {
-            self.changes.remove(key);
+            self.changes.get_or_insert_with(Default::default).insert(key.clone(), None);
+        } else if let Some(changes) = &mut self.changes {
+            changes.remove(key);
         }
         self.len -= 1;
         Some(old)
     }
 
     fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
-        self.base.iter().filter(|(key, _)| !self.changes.contains_key(*key))
-            .chain(self.changes.iter().filter_map(|(key, value)| value.as_deref().map(|value| (key, value))))
+        self.base.iter().filter(|(key, _)| !self.changes.as_ref().is_some_and(|c| c.contains_key(*key)))
+            .chain(self.changes.iter().flat_map(|c| c.iter()).filter_map(|(key, value)| value.as_deref().map(|value| (key, value))))
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &K> { self.iter().map(|(key, _)| key) }
@@ -485,7 +607,7 @@ pub struct LayeredSet<K: 'static>(LayeredMap<K, ()>);
 
 pub struct LayeredSetIdentity<K: Clone + Eq + std::hash::Hash + 'static> {
     base: Identity<rustc_hash::FxHashMap<K, ()>>,
-    changes: im::HashMap<K, Option<Rc<()>>, rustc_hash::FxBuildHasher>,
+    changes: Option<im::HashMap<K, Option<Rc<()>>, rustc_hash::FxBuildHasher>>,
     len: usize,
 }
 
@@ -510,7 +632,11 @@ impl<K: Clone + Eq + std::hash::Hash + 'static> LayeredSet<K> {
         }
     }
     pub fn same_identity(&self, id: &LayeredSetIdentity<K>) -> bool {
-        self.0.len == id.len && id.base.is(&self.0.base) && self.0.changes.ptr_eq(&id.changes)
+        self.0.len == id.len && id.base.is(&self.0.base) && match (&self.0.changes, &id.changes) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.ptr_eq(b),
+            _ => false,
+        }
     }
     /// Leave spare buckets for failed lookups before sharing imported metadata.
     pub fn reserve_imported(&mut self) { self.0.reserve_imported(); }
@@ -1013,12 +1139,28 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
     }
 
     #[inline]
-    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+    pub fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
+        let mut to_remove = Vec::new();
+        for (k, v) in self.iter() {
+            if !keep(k, v) {
+                to_remove.push(k.clone());
+            }
+        }
+        for k in to_remove {
+            self.remove(&k);
+        }
+    }
+
+    pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: ?Sized + std::hash::Hash + Eq,
+    {
         let base = self.base;
         let ov = self.ov_mut();
         if !ov.contains_key(key) {
-            let v = base.and_then(|b| b.get(key))?.clone();
-            ov.insert(key.clone(), Some(v));
+            let (orig_k, orig_v) = base.and_then(|b| b.get_key_value(key))?;
+            ov.insert(orig_k.clone(), Some(orig_v.clone()));
         }
         ov.get_mut(key).and_then(Option::as_mut)
     }

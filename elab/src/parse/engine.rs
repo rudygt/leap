@@ -932,8 +932,8 @@ impl Error {
             expected: cat(self.expected.clone(), e2.expected.clone()),
         }
     }
-    fn expected(m: &Rc<str>) -> Error {
-        Error::new("".into(), vec![m.clone()])
+    fn expected(m: &str) -> Error {
+        Error::new("".into(), vec![Rc::from(m)])
     }
 
     /// `mkErrorMessage` (`Lean/Parser/Module.lean`) of the error at `pos`, with `trailing` the trailing whitespace of
@@ -1086,7 +1086,7 @@ impl St {
     fn set_error(&mut self, e: Error) {
         self.err = Some(e);
     }
-    fn mk_error(&mut self, msg: &Rc<str>) {
+    fn mk_error(&mut self, msg: &str) {
         self.set_error(Error::expected(msg));
         self.stack.push(Stx::Missing);
     }
@@ -1350,7 +1350,7 @@ impl<'a> Engine<'a> {
             }
             P::IdentNoAntiquot => {
                 let (ini, pos) = (s.size(), s.pos);
-                self.expect_token(self.k.ident, &"identifier".into(), c, s);
+                self.expect_token(self.k.ident, "identifier", c, s);
                 if !c.forbidden.is_empty()
                     && !s.has_error()
                     && let Stx::Ident(_, (a, b), _, _) = s.back()
@@ -1499,7 +1499,7 @@ impl<'a> Engine<'a> {
                     self.run(*p, c, s);
                 } else {
                     let mut f = (*c.forbidden).clone();
-                    f.push(tk.clone());
+                    f.push(Rc::from(&**tk));
                     let c2 = Ctx { forbidden: Rc::new(f), ..c.clone() };
                     self.run(*p, &c2, s);
                 }
@@ -1510,7 +1510,7 @@ impl<'a> Engine<'a> {
             }
             P::Eoi => {
                 if !self.at_end(s.pos) {
-                    s.mk_error(&"expected end of file".into());
+                    s.mk_error("expected end of file");
                 }
             }
             P::Category(cat, prec) => {
@@ -1531,7 +1531,7 @@ impl<'a> Engine<'a> {
             P::SetExpected(ex, p) => {
                 self.run(*p, c, s);
                 if let Some(e) = &mut s.err {
-                    e.expected = ex.to_vec();
+                    e.expected = ex.iter().map(|t| Rc::from(&**t)).collect();
                 }
             }
             P::PushNone => s.stack.push(Stx::node(self.k.null, Vec::new())),
@@ -1556,13 +1556,13 @@ impl<'a> Engine<'a> {
             P::Mk(f, _) => self.run(*f, c, s),
             P::WithForbiddens(tks, p) => {
                 let f = if c.forbidden.is_empty() {
-                    tks.to_vec()
+                    tks.iter().map(|t| Rc::from(&**t)).collect()
                 } else {
                     let mut f = (*c.forbidden).clone();
                     let n = f.len();
                     for t in tks.iter() {
                         if !f[..n].contains(t) {
-                            f.push(t.clone());
+                            f.push(Rc::from(&**t));
                         }
                     }
                     f
@@ -1818,14 +1818,14 @@ impl<'a> Engine<'a> {
             return;
         }
         if self.get(start) != '"' {
-            s.mk_error(&"interpolated string".into());
+            s.mk_error("interpolated string");
             return;
         }
         s.pos = self.next(start);
         loop {
             let i = s.pos;
             if self.at_end(i) {
-                s.mk_error(&"unterminated string literal".into());
+                s.mk_error("unterminated string literal");
                 s.mk_node(kind, size);
                 return;
             }
@@ -1851,7 +1851,7 @@ impl<'a> Engine<'a> {
                     s.pos = self.next(i);
                     start = i;
                 } else {
-                    s.mk_error(&"'}'".into());
+                    s.mk_error("'}'");
                     s.mk_node(kind, size);
                     return;
                 }
@@ -2025,10 +2025,10 @@ impl<'a> Engine<'a> {
         s.mk_unexpected_token(ex, ini);
     }
 
-    fn expect_token(&mut self, k: Name, desc: &Rc<str>, c: &Ctx, s: &mut St) {
-        self.token(vec![desc.clone()], c, s);
+    fn expect_token(&mut self, k: Name, desc: &str, c: &Ctx, s: &mut St) {
+        self.token(vec![Rc::from(desc)], c, s);
         if !s.has_error() && !self.is_of_kind(&s.back(), k) {
-            s.mk_unexpected_token(vec![desc.clone()], 0);
+            s.mk_unexpected_token(vec![Rc::from(desc)], 0);
         }
     }
 
@@ -2051,14 +2051,14 @@ impl<'a> Engine<'a> {
         let steps: [&dyn Fn(&mut Self, &Ctx, &mut St); 5] = [
             &|e, _, s| {
                 if !e.check_tail(&pick_non_none(s, e.k.null), |t, _| t.0 == t.1) {
-                    s.mk_error(&"".into());
+                    s.mk_error("");
                 }
             },
             &|e, c, s| e.satisfy_symbol(|v| &**v == "%", vec!["'%'".into()], c, s),
             &|e, c, s| e.satisfy_symbol(|v| &**v == "$", vec!["'$'".into()], c, s),
             &|e, _, s| {
                 if !e.check_tail(&pick_non_none(s, e.k.null), |t, _| t.0 == t.1) {
-                    s.mk_error(&"".into());
+                    s.mk_error("");
                 }
             },
             &|e, c, s| e.run(e.antiquot_expr, c, s),
@@ -2228,14 +2228,14 @@ impl<'a> Engine<'a> {
             s.shrink(start);
             s.stack.push(Stx::Missing);
         } else {
-            s.mk_error(&"longestMatch parsers must generate exactly one Syntax node".into());
+            s.mk_error("longestMatch parsers must generate exactly one Syntax node");
         }
     }
 
     /// `longestMatchFn`.
     fn longest_match(&mut self, left: Option<Stx>, ps: &[(Pid, u32)], c: &Ctx, s: &mut St) {
         match ps {
-            [] => s.mk_error(&"longestMatch: empty list".into()),
+            [] => s.mk_error("longestMatch: empty list"),
             [(p, _)] => self.run_longest(&left, s.lhs_prec, *p, c, s),
             [(p, prio), rest @ ..] => {
                 let (start, start_lhs, start_pos) = (s.size(), s.lhs_prec, s.pos);

@@ -488,6 +488,31 @@ impl<H: Host> Rt<H> {
 
     /// Freeze inherited native state in a forked lane so slot/constant writes and `NativeCtx` updates
     /// never dirty inherited zygote pages.
+    /// Freeze every cached native constant Lean object in loaded module tables before `fork()`.
+    pub(crate) fn freeze_native_for_fork(&self, visited: &mut rustc_hash::FxHashSet<usize>) {
+        let Some(st) = self.native.as_ref() else { return };
+        for m in &st.modules {
+            let ns = m.desc.nslots();
+            for k in 0..ns {
+                let base = SLOT_WORDS * k;
+                if m.table[base + 3] == 1 {
+                    let w = (m.table[base + 1] & !PRIM_BIT) as usize;
+                    if w > 0 {
+                        let id = w - 1;
+                        let is_obj = id < self.fns.len()
+                            && self.fns[id].head.as_ref().map_or(true, |h| h.ret.is_obj());
+                        if is_obj {
+                            let v = m.table[base + 2];
+                            if v != 0 && v & 1 == 0 {
+                                crate::obj::freeze_persistent(std::ptr::with_exposed_provenance_mut(v as usize), visited);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn layer_native_for_lane(&mut self) {
         let Some(old_st) = self.native.take() else { return };
         let inherited: &'static State = Box::leak(old_st);
@@ -661,10 +686,13 @@ impl<H: Host> Rt<H> {
         table[i + 3] = 1;
     }
 
-    /// Mark the slot at `slot` as calling a primitive ([`PRIM_BIT`]).
-    pub(crate) fn mark_prim_slot(&mut self, slot: usize) {
+    /// Mark the slot at `slot` as having run its stub once, and optionally as calling a primitive ([`PRIM_BIT`]).
+    pub(crate) fn mark_slot_ran(&mut self, slot: usize, is_prim: bool) {
         let (table, i, _) = self.slot_table_mut(slot);
-        table[i + 1] |= PRIM_BIT;
+        table[i + 3] = 1;
+        if is_prim {
+            table[i + 1] |= PRIM_BIT;
+        }
     }
 
     /// Check each distinct name and inline rule once per library load. Installing native code

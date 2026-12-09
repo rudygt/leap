@@ -4679,6 +4679,18 @@ impl ExternalEntry {
     pub fn has_fields(&self) -> bool {
         self.prior.is_some() || self.fields.iter().any(|f| !f.is_null())
     }
+    /// Freeze this entry object and any projected fields to persistent (`rc == 0`) before `fork()`.
+    pub fn freeze_for_fork(&self, visited: &mut rustc_hash::FxHashSet<usize>) {
+        freeze_persistent(self.ptr(), visited);
+        for &f in &self.fields {
+            if !f.is_null() { freeze_persistent(f, visited); }
+        }
+        if let Some(p) = &self.prior {
+            for &f in p.iter() {
+                if !f.is_null() { freeze_persistent(f, visited); }
+            }
+        }
+    }
     /// Clone an inherited lasting entry into a forked lane overlay without mutating the inherited object.
     pub fn clone_for_lane(&self) -> Self {
         let p = self.ptr();
@@ -4927,7 +4939,7 @@ impl<'a> Ref<'a> {
     fn read_shared_ref_cell(self, take: bool) -> Obj {
         mark_impure();
         let payload = self.cell_val_atomic();
-        if SINGLE_THREADED_LANE.load(Ordering::Relaxed) && self.is_persistent() {
+        if SINGLE_THREADED_LANE.load(Ordering::Relaxed) && self.is_shared_cell() {
             let addr = self.addr();
             if let Some(res) = LANE_REF_OVERRIDES.with(|m| {
                 let mut m = m.borrow_mut();
@@ -4977,7 +4989,7 @@ impl<'a> Ref<'a> {
     /// Store `value` into an empty shared `REF` cell after `take`.
     pub fn put_shared_ref(self, value: Obj) {
         assert!(matches!(self.object_kind(), ObjKind::Ref), "a reference cell");
-        if SINGLE_THREADED_LANE.load(Ordering::Relaxed) && self.is_persistent() {
+        if SINGLE_THREADED_LANE.load(Ordering::Relaxed) && self.is_shared_cell() {
             let addr = self.addr();
             LANE_REF_OVERRIDES.with(|m| {
                 let mut m = m.borrow_mut();
@@ -4994,7 +5006,7 @@ impl<'a> Ref<'a> {
     pub fn swap_shared_ref(self, value: Obj) -> Obj {
         mark_impure();
         assert!(matches!(self.object_kind(), ObjKind::Ref), "a reference cell");
-        if SINGLE_THREADED_LANE.load(Ordering::Relaxed) && self.is_persistent() {
+        if SINGLE_THREADED_LANE.load(Ordering::Relaxed) && self.is_shared_cell() {
             let addr = self.addr();
             let prev = LANE_REF_OVERRIDES.with(|m| {
                 let mut m = m.borrow_mut();
@@ -5066,7 +5078,7 @@ impl<'a> Ref<'a> {
     #[inline(always)]
     pub fn cell_value_addr(self) -> usize {
         assert!(matches!(self.object_kind(), ObjKind::Ref | ObjKind::Thunk), "a cell");
-        if SINGLE_THREADED_LANE.load(Ordering::Relaxed) && self.is_persistent() {
+        if SINGLE_THREADED_LANE.load(Ordering::Relaxed) && self.is_shared_cell() {
             let addr = self.addr();
             if matches!(self.object_kind(), ObjKind::Ref) {
                 if let Some(res) = LANE_REF_OVERRIDES.with(|m| {
@@ -5103,7 +5115,7 @@ impl<'a> Ref<'a> {
     }
     pub fn thunk_value_owned(self) -> Option<Obj> {
         assert!(matches!(self.object_kind(), ObjKind::Thunk), "a thunk");
-        if SINGLE_THREADED_LANE.load(Ordering::Relaxed) && self.is_persistent() {
+        if SINGLE_THREADED_LANE.load(Ordering::Relaxed) && self.is_shared_cell() {
             let addr = self.addr();
             if let Some(v) = LANE_THUNK_OVERRIDES.with(|m| m.borrow().get(&addr).cloned()) {
                 return Some(v);

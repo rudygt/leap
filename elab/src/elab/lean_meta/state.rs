@@ -709,6 +709,29 @@ impl<C: Core> Sync<C> {
         });
     }
 
+    pub fn layer_for_lane(&mut self) {
+        let old = (
+            std::mem::take(&mut self.versions),
+            std::mem::take(&mut self.held),
+            std::mem::take(&mut self.runs),
+            std::mem::take(&mut self.expr_indices),
+            std::mem::take(&mut self.level_indices),
+            std::mem::take(&mut self.lctx_of),
+            std::mem::take(&mut self.ctx_of),
+            std::mem::take(&mut self.by_last_slot),
+            std::mem::take(&mut self.alternatives),
+            std::mem::take(&mut self.converted),
+            std::mem::take(&mut self.converted_step),
+            std::mem::take(&mut self.converted_ctx),
+            std::mem::take(&mut self.insts_of),
+            std::mem::take(&mut self.callbacks.entries),
+            std::mem::take(&mut self.level_extensions),
+        );
+        self.scanned_revision = None;
+        self.until_collection = 0;
+        std::mem::forget(old);
+    }
+
     /// Forget everything of the declaration.
     pub fn end_declaration(&mut self) {
         debug_assert!(self.runs.is_empty(), "a native simp run's callback context outlives its run");

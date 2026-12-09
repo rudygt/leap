@@ -1668,6 +1668,7 @@ impl<H: Host> Rt<H> {
                 _ => {}
             }
         }
+        self.freeze_native_for_fork(visited);
     }
 
     /// Freeze inherited runtime tables in a forked lane so lazy signature decodes, constant/bytecode
@@ -1677,9 +1678,11 @@ impl<H: Host> Rt<H> {
         self.fns.layer_for_lane();
         self.entry.layer_for_lane();
         self.layer_native_for_lane();
+        self.inherit_names();
         // Replace scratch/per-run containers with fresh lane-local allocations without freeing inherited buffers.
         if self.stack.top == 0 {
-            let _old_stack = std::mem::replace(&mut self.stack, Stack::new());
+            let old_stack = std::mem::replace(&mut self.stack, Stack::new());
+            std::mem::forget(old_stack);
         }
         let old_frames = std::mem::take(&mut self.frames);
         let old_trapped = std::mem::take(&mut self.trapped_frames);
@@ -1687,7 +1690,22 @@ impl<H: Host> Rt<H> {
         let old_init_order = std::mem::take(&mut self.init_order);
         let old_init_origins = std::mem::take(&mut self.init_origins);
         let old_pb = std::mem::take(&mut *self.primitive_builtins.borrow_mut());
-        std::mem::forget((old_frames, old_trapped, old_externs, old_init_order, old_init_origins, old_pb));
+        let old_ib = std::mem::take(&mut self.inline_bodies);
+        let old_se = std::mem::take(&mut self.signature_errors);
+        let old_taken = std::mem::take(&mut self.taken);
+        let (inits, uninit, red_orig, exp_orig, calls) = (
+            self.inits.clone(), self.uninitialized.clone(), self.reduced_original.clone(),
+            self.exported_original.clone(), self.calls.clone(),
+        );
+        let old_inits = std::mem::replace(&mut self.inits, inits);
+        let old_uninit = std::mem::replace(&mut self.uninitialized, uninit);
+        let old_red_orig = std::mem::replace(&mut self.reduced_original, red_orig);
+        let old_exp_orig = std::mem::replace(&mut self.exported_original, exp_orig);
+        let old_calls = std::mem::replace(&mut self.calls, calls);
+        std::mem::forget((
+            old_frames, old_trapped, old_externs, old_init_order, old_init_origins, old_pb,
+            old_ib, old_se, old_taken, old_inits, old_uninit, old_red_orig, old_exp_orig, old_calls,
+        ));
     }
 
     pub(crate) fn inherit_names(&mut self) {

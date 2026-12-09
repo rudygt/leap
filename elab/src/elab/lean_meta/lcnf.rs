@@ -22,6 +22,10 @@ thread_local! {
     static INDEX: RefCell<Option<Index>> = const { RefCell::new(None) };
 }
 
+pub(super) fn touch_tls() {
+    INDEX.with(|i| { let _ = i.borrow().is_some(); });
+}
+
 /// The name of declaration `d` (`d.name`: `Decl` extends `Signature`, whose first field is the name), unless a field
 /// is a host object or the field read is not a name (another layout of `Decl`), for which the loop's body compares.
 fn decl_name(d: Ref<'_>) -> Option<Ref<'_, Name>> {

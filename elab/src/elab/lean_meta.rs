@@ -763,7 +763,7 @@ impl RecordLog {
         }
     }
 }
-type Records = im::HashMap<String, RecordLog, rustc_hash::FxBuildHasher>;
+type Records = crate::shared::FrozenMap<String, RecordLog>;
 
 /// Persistent extension states and record logs at a native backtracking point. Runtime handles and fresh-name
 /// counters remain live when its environment is restored.
@@ -937,7 +937,7 @@ pub fn log_record(module: impl FnOnce() -> String, r: &crate::record::Record, la
 fn push_record(module: String, rec: &crate::record::Record, layer: crate::record::RecordLayer) -> std::rc::Rc<Logged> {
     RECORDS.with(|r| {
         let mut records = r.borrow_mut();
-        let log = records.entry(module).or_default();
+        let log = records.entry_or_default(module);
         let revision = RECORD_REVISION.get() + 1;
         RECORD_REVISION.set(revision);
         let entry = std::rc::Rc::new(Logged {
@@ -2997,9 +2997,19 @@ pub fn release_image_pages<C: Core>(e: &mut Elab<C>) {
 /// Freeze immutable Lean objects reachable from the single-threaded zygote runtime to `rc == 0`
 /// (`PERSISTENT`) before `fork()`, so forked lanes never CoW-dirty inherited pages on `lean_inc`/`lean_dec`.
 pub fn freeze_for_fork<C: Core>(e: &mut Elab<C>) {
+    e.m.st().ex.freeze_for_fork();
+    RECORDS.with(|r| r.borrow_mut().freeze());
+    DEPENDENCY_IMAGES.with(|m| { let _ = m.borrow().len(); });
+    TERM_ELAB_KINDS.with(|m| { let _ = m.borrow().len(); });
+    TERM_ELAB_KIND_CACHE.with(|m| { let _ = m.borrow().len(); });
+    REGION_HEADERS.with(|m| { let _ = m.borrow().is_some(); });
+    STARTUP_PACK.with(|m| { let _ = m.borrow().is_some(); });
+    lcnf::touch_tls();
     if let Some(mut meta) = Meta::<C>::enter(e) {
         let mut visited = rustc_hash::FxHashSet::default();
+        options::freeze_tls_for_fork(&mut visited);
         meta.rt.freeze_for_fork(&mut visited);
+        meta.rt.host.hs.freeze_for_fork(&mut visited);
         meta.rt.host.exts.freeze_for_fork(&mut visited);
         lean_rt::obj::freeze_ref(meta.rt.host.source.borrow(), &mut visited);
         if let Some(o) = &meta.rt.host.info_empty_mctx { lean_rt::obj::freeze_ref(o.borrow(), &mut visited); }
@@ -3009,6 +3019,16 @@ pub fn freeze_for_fork<C: Core>(e: &mut Elab<C>) {
 }
 
 pub fn layer_for_lane<C: Core>(e: &mut Elab<C>) {
+    Meta::<C>::rebox_for_lane();
+    TERM_ELAB_KINDS.with(|m| {
+        let fresh = m.borrow().clone();
+        let old = m.replace(fresh);
+        std::mem::forget(old);
+    });
+    TERM_ELAB_KIND_CACHE.with(|m| {
+        let old = std::mem::take(&mut *m.borrow_mut());
+        std::mem::forget(old);
+    });
     e.m.st().names.layer_for_lane();
     e.m.st().lv.layer_for_lane();
     e.m.st().ex.layer_for_lane();
@@ -3033,7 +3053,13 @@ pub fn layer_for_lane<C: Core>(e: &mut Elab<C>) {
         let old_iek = meta.rt.host.info_elaborators_key.take();
         let old_ic = meta.rt.host.info_conv.take();
         let old_df = meta.rt.host.diagnostic_file.take();
-        std::mem::forget((old_pnm, old_nm, old_ir, old_bfc, old_ie, old_iek, old_ic, old_df));
+        let old_ci = std::mem::take(&mut meta.rt.host.const_inits);
+        let old_fm = std::mem::take(&mut meta.rt.host.frozen_mctxs);
+        let old_gs = std::mem::take(&mut meta.rt.host.grind_simprocs);
+        let old_ov = std::mem::take(&mut meta.rt.host.overlays);
+        let old_su = meta.rt.host.smart_unfolding_cache.take();
+        std::mem::forget((old_pnm, old_nm, old_ir, old_bfc, old_ie, old_iek, old_ic, old_df, old_ci, old_fm, old_gs, old_ov, old_su));
+        meta.rt.host.sync.layer_for_lane();
         meta.rt.host.hs.layer_for_lane();
         meta.rt.host.exts.layer_for_lane();
     }

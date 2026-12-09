@@ -785,6 +785,12 @@ impl<C: Core> Elab<C> {
     pub fn layer_for_lane(&mut self) {
         let fi = self.fun_ind_infos.clone();
         let old_fi = std::mem::replace(&mut self.fun_ind_infos, fi);
+        let old_messages = std::mem::take(&mut self.messages);
+        let old_mod_messages = std::mem::take(&mut self.module_messages);
+        let old_task_logs = std::mem::take(&mut self.task_logs);
+        let old_traces = std::mem::take(&mut self.traces);
+        let old_pdiag = std::mem::take(&mut self.pending_diagnostics);
+        std::mem::forget((old_messages, old_mod_messages, old_task_logs, old_traces, old_pdiag));
         let old_scope = std::mem::take(&mut self.scope);
         let old_scopes = std::mem::take(&mut self.scopes);
         let old_decl_refs = std::mem::take(&mut self.decl_refs);
@@ -818,6 +824,18 @@ impl<C: Core> Elab<C> {
         let old_omega = std::mem::take(&mut self.omega_heads);
         let old_simp_pd = std::mem::take(&mut self.simp_param_deps);
         let old_mod_macros = std::mem::take(&mut self.module_macros);
+        let old_ft = std::mem::replace(&mut self.file_text, "".into());
+        let old_fl = std::mem::replace(&mut self.file_lines, vec![0]);
+        let old_eto = std::mem::take(&mut self.eqn_thm_owner);
+        let fresh_marks = ModuleMarks::default();
+        let old_ad = std::mem::replace(&mut self.aux_decls, ModuleList::new(&fresh_marks, ListKind::Declarations));
+        let old_mm = std::mem::replace(&mut self.module_matchers, ModuleList::new(&fresh_marks, ListKind::Matchers));
+        let old_mal = std::mem::replace(&mut self.module_aux_lemmas, ModuleList::new(&fresh_marks, ListKind::Lemmas));
+        let old_marks = std::mem::replace(&mut self.module_marks, fresh_marks);
+        let old_rc = std::mem::take(&mut self.refused_consts);
+        let old_sct = std::mem::take(&mut self.simp_const_thms);
+        let old_po = std::mem::take(&mut self.project_options);
+        std::mem::forget((old_ft, old_fl, old_eto, old_ad, old_mm, old_mal, old_marks, old_rc, old_sct, old_po));
         std::mem::forget((
             old_fi, old_scope, old_scopes, old_decl_refs, old_suppressed, old_file_ns, old_new_ns,
             old_aux_rec, old_mod_rec, old_dropped, old_branch_decls, old_proof_starts, old_branch_real,

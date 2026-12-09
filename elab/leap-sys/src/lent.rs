@@ -144,6 +144,18 @@ impl<E> PeerSlot<E> {
 }
 
 /// Thread-local holder of a [`MutualLayer`] and its active fork scopes.
+/// Reallocate a `Box<T>` onto a fresh lane heap after `fork()`, deliberately leaking the
+/// inherited zygote allocation so its page is neither mutated nor freed.
+pub fn rebox_for_lane<T>(slot: &mut Box<T>) {
+    let old = std::mem::replace(slot, unsafe {
+        // SAFETY: we immediately replace `*slot` with a freshly allocated `Box<T>` containing
+        // a shallow bitwise copy of the old `T`, and `forget` the old `Box<T>` without dropping
+        // or freeing it.
+        Box::new(std::ptr::read(&**slot as *const T))
+    });
+    std::mem::forget(old);
+}
+
 pub struct MutualSlot {
     layer: Cell<*mut ()>,
     ty: Cell<Option<TypeId>>,
@@ -166,6 +178,21 @@ impl MutualSlot {
     /// Whether a layer is installed or loaded on this thread.
     pub fn loaded(&self) -> bool {
         !self.layer.get().is_null()
+    }
+
+    /// Reallocate the thread layer `Box<L>` onto a fresh lane heap after `fork()` without
+    /// writing to or freeing the inherited zygote `Box<L>`.
+    pub fn rebox_for_lane<L: MutualLayer>(key: &'static LocalKey<MutualSlot>) {
+        key.with(|s| {
+            let p = s.layer.get();
+            if p.is_null() || p == HELD { return; }
+            s.check_type::<L>();
+            // SAFETY: `p` points to a live `L` owned by this slot; in a forked lane we
+            // move its shallow shell into a lane-local `Box<L>` and leak `p` so the inherited
+            // zygote page is neither mutated nor freed.
+            let fresh = Box::into_raw(Box::new(unsafe { std::ptr::read(p.cast::<L>()) }));
+            s.layer.set(fresh.cast::<()>());
+        });
     }
 
     fn check_type<L: 'static>(&self) {

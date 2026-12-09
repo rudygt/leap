@@ -75,7 +75,7 @@ impl ImportPlan {
     pub(super) fn branches_at(&self, layer: usize) -> bool { self.branches.contains(&layer) }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ScopedPlan {
     planned: bool,
     last: FxHashMap<usize, usize>,

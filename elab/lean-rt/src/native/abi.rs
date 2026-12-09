@@ -602,13 +602,18 @@ pub(super) unsafe extern "C" fn n_first<H: Host>(ctx: *mut NativeCtx, slot: *mut
         let f = slot_fun(rt, slot, name);
         (rt, f)
     };
-    let fun = &rt.fns[f as usize];
-    if matches!(fun.kind, Kind::Prim(..)) {
-        if fun.head.as_ref().is_some_and(|h| h.ext.is_some()) {
-            rt.externs_reached.insert(f);
+    let is_prim = {
+        let fun = &rt.fns[f as usize];
+        if matches!(fun.kind, Kind::Prim(..)) {
+            if fun.head.as_ref().is_some_and(|h| h.ext.is_some()) {
+                rt.externs_reached.insert(f);
+            }
+            true
+        } else {
+            false
         }
-        rt.mark_prim_slot(slot as usize);
-    }
+    };
+    rt.mark_slot_ran(slot as usize, is_prim);
     f as u64
 }
 
