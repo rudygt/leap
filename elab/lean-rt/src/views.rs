@@ -12,12 +12,13 @@ use std::marker::PhantomData;
 pub enum Name {}
 
 impl Shape for Name {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0) => Ok(()),
             Ctor::Heap { tag: 1, objs: 2, size } if size >= 32 => { todo.push::<Name>(o, 0); todo.push::<Str>(o, 1); Ok(()) }
             Ctor::Heap { tag: 2, objs: 2, size } if size >= 32 => { todo.push::<Name>(o, 0); todo.push::<Nat>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Name: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Name", c)),
         }
     }
 }
@@ -120,10 +121,11 @@ impl Obj<Name> {
 pub enum Options {}
 
 impl Shape for Options {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 17 => { todo.push::<TreeImpl<Name, DataValue>>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.Options: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Options", c)),
         }
     }
 }
@@ -179,11 +181,12 @@ impl Obj<Options> {
 pub enum OpenDecl {}
 
 impl Shape for OpenDecl {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Name>(o, 0); todo.push::<List<Name>>(o, 1); Ok(()) }
             Ctor::Heap { tag: 1, objs: 2, size } if size >= 24 => { todo.push::<Name>(o, 0); todo.push::<Name>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.OpenDecl: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.OpenDecl", c)),
         }
     }
 }
@@ -355,10 +358,11 @@ impl Obj<OpenDecl> {
 pub enum CommandScope {}
 
 impl Shape for CommandScope {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 10, size } if size >= 91 => { todo.push::<Str>(o, 0); todo.push::<Options>(o, 1); todo.push::<Name>(o, 2); todo.push::<List<OpenDecl>>(o, 3); todo.push::<List<Name>>(o, 4); todo.push::<Array<Syntax>>(o, 5); todo.push::<Array<Name>>(o, 6); todo.push::<List<Name>>(o, 7); todo.push::<List<Name>>(o, 8); todo.push::<List<Syntax>>(o, 9); Ok(()) }
-            c => Err(format!("a Lean.Elab.Command.Scope: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.Command.Scope", c)),
         }
     }
 }
@@ -552,6 +556,7 @@ impl Obj<CommandScope> {
 pub enum Level {}
 
 impl Shape for Level {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0) => Ok(()),
@@ -561,7 +566,7 @@ impl Shape for Level {
             Ctor::Heap { tag: 4, objs: 1, size } if size >= 24 => { todo.push::<Name>(o, 0); Ok(()) }
             Ctor::Heap { tag: 5, objs: 1, size } if size >= 24 => { todo.push::<LevelMVarId>(o, 0); Ok(()) }
             Ctor::Other(crate::obj::EXTERNAL) => Ok(()),
-            c => Err(format!("a Lean.Level: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Level", c)),
         }
     }
 }
@@ -751,6 +756,7 @@ impl Obj<Level> {
 pub enum Expr {}
 
 impl Shape for Expr {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 24 => { todo.push::<Nat>(o, 0); Ok(()) }
@@ -766,7 +772,7 @@ impl Shape for Expr {
             Ctor::Heap { tag: 10, objs: 2, size } if size >= 32 => { todo.push::<KVMap>(o, 0); todo.push::<Expr>(o, 1); Ok(()) }
             Ctor::Heap { tag: 11, objs: 3, size } if size >= 40 => { todo.push::<Name>(o, 0); todo.push::<Nat>(o, 1); todo.push::<Expr>(o, 2); Ok(()) }
             Ctor::Other(crate::obj::EXTERNAL) => Ok(()),
-            c => Err(format!("a Lean.Expr: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Expr", c)),
         }
     }
 }
@@ -1195,13 +1201,14 @@ impl Obj<Expr> {
 pub enum BinderInfo {}
 
 impl Shape for BinderInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, _todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0) => Ok(()),
             Ctor::Scalar(1) => Ok(()),
             Ctor::Scalar(2) => Ok(()),
             Ctor::Scalar(3) => Ok(()),
-            c => Err(format!("a Lean.BinderInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.BinderInfo", c)),
         }
     }
 }
@@ -1252,11 +1259,12 @@ impl Obj<BinderInfo> {
 pub enum Literal {}
 
 impl Shape for Literal {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<Nat>(o, 0); Ok(()) }
             Ctor::Heap { tag: 1, objs: 1, size } if size >= 16 => { todo.push::<Str>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.Literal: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Literal", c)),
         }
     }
 }
@@ -1409,10 +1417,11 @@ pub type LevelMVarId = Name;
 pub enum ConstantVal {}
 
 impl Shape for ConstantVal {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<Name>(o, 0); todo.push::<List<Name>>(o, 1); todo.push::<Expr>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.ConstantVal: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.ConstantVal", c)),
         }
     }
 }
@@ -1490,6 +1499,7 @@ impl Obj<ConstantVal> {
 pub enum ConstantInfo {}
 
 impl Shape for ConstantInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<AxiomVal>(o, 0); Ok(()) }
@@ -1500,7 +1510,7 @@ impl Shape for ConstantInfo {
             Ctor::Heap { tag: 5, objs: 1, size } if size >= 16 => { todo.push::<InductiveVal>(o, 0); Ok(()) }
             Ctor::Heap { tag: 6, objs: 1, size } if size >= 16 => { todo.push::<ConstructorVal>(o, 0); Ok(()) }
             Ctor::Heap { tag: 7, objs: 1, size } if size >= 16 => { todo.push::<RecursorVal>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.ConstantInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.ConstantInfo", c)),
         }
     }
 }
@@ -1938,10 +1948,11 @@ impl Obj<ConstantInfo> {
 pub enum CoreState {}
 
 impl Shape for CoreState {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 9, size } if size >= 80 => { todo.push::<Any>(o, 0); todo.push::<Nat>(o, 1); todo.push::<NameGenerator>(o, 2); todo.push::<DeclNameGenerator>(o, 3); todo.push::<Any>(o, 4); todo.push::<CoreCache>(o, 5); todo.push::<MessageLog>(o, 6); todo.push::<InfoState>(o, 7); todo.push::<Array<Any>>(o, 8); Ok(()) }
-            c => Err(format!("a Lean.Core.State: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Core.State", c)),
         }
     }
 }
@@ -2103,10 +2114,11 @@ impl Obj<CoreState> {
 pub enum CoreCache {}
 
 impl Shape for CoreCache {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<PersistentHashMap<Name, Prod<List<Level>, Expr>>>(o, 0); todo.push::<PersistentHashMap<Name, Prod<List<Level>, Expr>>>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Core.Cache: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Core.Cache", c)),
         }
     }
 }
@@ -2173,11 +2185,12 @@ pub type PersistentHashMap<T0, T1> = PhmNode<T0, T1>;
 pub struct PhmNode<T0, T1>(PhantomData<fn() -> (T0, T1, )>);
 
 impl<T0: Shape, T1: Shape> Shape for PhmNode<T0, T1> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<Array<PhmEntry<T0, T1, PhmNode<T0, T1>>>>(o, 0); Ok(()) }
             Ctor::Heap { tag: 1, objs: 2, size } if size >= 24 => { todo.push::<Array<T0>>(o, 0); todo.push::<Array<T1>>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.PersistentHashMap.Node: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.PersistentHashMap.Node", c)),
         }
     }
 }
@@ -2335,12 +2348,13 @@ impl<T0, T1> Obj<PhmNode<T0, T1>> {
 pub struct PhmEntry<T0, T1, T2>(PhantomData<fn() -> (T0, T1, T2, )>);
 
 impl<T0: Shape, T1: Shape, T2: Shape> Shape for PhmEntry<T0, T1, T2> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<T0>(o, 0); todo.push::<T1>(o, 1); Ok(()) }
             Ctor::Heap { tag: 1, objs: 1, size } if size >= 16 => { todo.push::<T2>(o, 0); Ok(()) }
             Ctor::Scalar(2) => Ok(()),
-            c => Err(format!("a Lean.PersistentHashMap.Entry: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.PersistentHashMap.Entry", c)),
         }
     }
 }
@@ -2506,6 +2520,7 @@ impl<T0, T1, T2> Obj<PhmEntry<T0, T1, T2>> {
 pub enum ReducibilityStatus {}
 
 impl Shape for ReducibilityStatus {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, _todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0) => Ok(()),
@@ -2513,7 +2528,7 @@ impl Shape for ReducibilityStatus {
             Ctor::Scalar(2) => Ok(()),
             Ctor::Scalar(3) => Ok(()),
             Ctor::Scalar(4) => Ok(()),
-            c => Err(format!("a Lean.ReducibilityStatus: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.ReducibilityStatus", c)),
         }
     }
 }
@@ -2570,11 +2585,12 @@ impl Obj<ReducibilityStatus> {
 pub struct TreeImpl<T0, T1>(PhantomData<fn() -> (T0, T1, )>);
 
 impl<T0: Shape, T1: Shape> Shape for TreeImpl<T0, T1> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 5, size } if size >= 48 => { todo.push::<Nat>(o, 0); todo.push::<T0>(o, 1); todo.push::<T1>(o, 2); todo.push::<TreeImpl<T0, T1>>(o, 3); todo.push::<TreeImpl<T0, T1>>(o, 4); Ok(()) }
             Ctor::Scalar(1) => Ok(()),
-            c => Err(format!("a Std.DTreeMap.Internal.Impl: {c}")),
+            c => Err(crate::verified::bad_shape("a Std.DTreeMap.Internal.Impl", c)),
         }
     }
 }
@@ -2733,11 +2749,12 @@ impl<T0, T1> Obj<TreeImpl<T0, T1>> {
 pub struct AssocList<T0, T1>(PhantomData<fn() -> (T0, T1, )>);
 
 impl<T0: Shape, T1: Shape> Shape for AssocList<T0, T1> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0) => Ok(()),
             Ctor::Heap { tag: 1, objs: 3, size } if size >= 32 => { todo.push::<T0>(o, 0); todo.push::<T1>(o, 1); todo.push::<AssocList<T0, T1>>(o, 2); Ok(()) }
-            c => Err(format!("a Std.DHashMap.Internal.AssocList: {c}")),
+            c => Err(crate::verified::bad_shape("a Std.DHashMap.Internal.AssocList", c)),
         }
     }
 }
@@ -2868,10 +2885,11 @@ impl<T0, T1> Obj<AssocList<T0, T1>> {
 pub struct HashMapRaw<T0, T1>(PhantomData<fn() -> (T0, T1, )>);
 
 impl<T0: Shape, T1: Shape> Shape for HashMapRaw<T0, T1> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Nat>(o, 0); todo.push::<Array<AssocList<T0, T1>>>(o, 1); Ok(()) }
-            c => Err(format!("a Std.DHashMap.Raw: {c}")),
+            c => Err(crate::verified::bad_shape("a Std.DHashMap.Raw", c)),
         }
     }
 }
@@ -2938,6 +2956,7 @@ pub type KVMap = List<Prod<Name, DataValue>>;
 pub enum DataValue {}
 
 impl Shape for DataValue {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<Str>(o, 0); Ok(()) }
@@ -2946,7 +2965,7 @@ impl Shape for DataValue {
             Ctor::Heap { tag: 3, objs: 1, size } if size >= 16 => { todo.push::<Nat>(o, 0); Ok(()) }
             Ctor::Heap { tag: 4, objs: 1, size } if size >= 16 => { todo.push::<Any>(o, 0); Ok(()) }
             Ctor::Heap { tag: 5, objs: 1, size } if size >= 16 => { todo.push::<Syntax>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.DataValue: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.DataValue", c)),
         }
     }
 }
@@ -3278,10 +3297,11 @@ impl Obj<DataValue> {
 pub enum DelayedMetavarAssignment {}
 
 impl Shape for DelayedMetavarAssignment {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Array<Expr>>(o, 0); todo.push::<MVarId>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.DelayedMetavarAssignment: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.DelayedMetavarAssignment", c)),
         }
     }
 }
@@ -3345,10 +3365,11 @@ impl Obj<DelayedMetavarAssignment> {
 pub enum MetavarContext {}
 
 impl Shape for MetavarContext {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 11, size } if size >= 96 => { todo.push::<Nat>(o, 0); todo.push::<Nat>(o, 1); todo.push::<Nat>(o, 2); todo.push::<Nat>(o, 3); todo.push::<PersistentHashMap<LevelMVarId, Any>>(o, 4); todo.push::<PersistentHashMap<MVarId, MetavarDecl>>(o, 5); todo.push::<PersistentHashMap<Name, MVarId>>(o, 6); todo.push::<PersistentHashMap<LevelMVarId, Level>>(o, 7); todo.push::<PersistentHashMap<MVarId, Expr>>(o, 8); todo.push::<PersistentHashMap<MVarId, DelayedMetavarAssignment>>(o, 9); todo.push::<PersistentHashMap<MVarId, Any>>(o, 10); Ok(()) }
-            c => Err(format!("a Lean.MetavarContext: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.MetavarContext", c)),
         }
     }
 }
@@ -3538,10 +3559,11 @@ impl Obj<MetavarContext> {
 pub enum LocalInstance {}
 
 impl Shape for LocalInstance {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Name>(o, 0); todo.push::<Expr>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.LocalInstance: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.LocalInstance", c)),
         }
     }
 }
@@ -3605,10 +3627,11 @@ impl Obj<LocalInstance> {
 pub struct PersistentArray<T0>(PhantomData<fn() -> (T0, )>);
 
 impl<T0: Shape> Shape for PersistentArray<T0> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 4, size } if size >= 48 => { todo.push::<PersistentArrayNode<T0>>(o, 0); todo.push::<Array<T0>>(o, 1); todo.push::<Nat>(o, 2); todo.push::<Nat>(o, 3); Ok(()) }
-            c => Err(format!("a Lean.PersistentArray: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.PersistentArray", c)),
         }
     }
 }
@@ -3706,10 +3729,11 @@ impl<T0> Obj<PersistentArray<T0>> {
 pub enum DefEqContext {}
 
 impl Shape for DefEqContext {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 4, size } if size >= 40 => { todo.push::<Expr>(o, 0); todo.push::<Expr>(o, 1); todo.push::<LocalContext>(o, 2); todo.push::<Array<LocalInstance>>(o, 3); Ok(()) }
-            c => Err(format!("a Lean.Meta.DefEqContext: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.DefEqContext", c)),
         }
     }
 }
@@ -3801,10 +3825,11 @@ impl Obj<DefEqContext> {
 pub enum PostponedEntry {}
 
 impl Shape for PostponedEntry {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 4, size } if size >= 40 => { todo.push::<Syntax>(o, 0); todo.push::<Level>(o, 1); todo.push::<Level>(o, 2); todo.push::<Opt<DefEqContext>>(o, 3); Ok(()) }
-            c => Err(format!("a Lean.Meta.PostponedEntry: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.PostponedEntry", c)),
         }
     }
 }
@@ -3896,10 +3921,11 @@ impl Obj<PostponedEntry> {
 pub enum AxiomVal {}
 
 impl Shape for AxiomVal {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 17 => { todo.push::<ConstantVal>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.AxiomVal: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.AxiomVal", c)),
         }
     }
 }
@@ -3955,10 +3981,11 @@ impl Obj<AxiomVal> {
 pub enum DefinitionVal {}
 
 impl Shape for DefinitionVal {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 4, size } if size >= 41 => { todo.push::<ConstantVal>(o, 0); todo.push::<Expr>(o, 1); todo.push::<ReducibilityHints>(o, 2); todo.push::<List<Name>>(o, 3); Ok(()) }
-            c => Err(format!("a Lean.DefinitionVal: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.DefinitionVal", c)),
         }
     }
 }
@@ -4056,10 +4083,11 @@ impl Obj<DefinitionVal> {
 pub enum TheoremVal {}
 
 impl Shape for TheoremVal {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<ConstantVal>(o, 0); todo.push::<Expr>(o, 1); todo.push::<List<Name>>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.TheoremVal: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.TheoremVal", c)),
         }
     }
 }
@@ -4137,10 +4165,11 @@ impl Obj<TheoremVal> {
 pub enum OpaqueVal {}
 
 impl Shape for OpaqueVal {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 33 => { todo.push::<ConstantVal>(o, 0); todo.push::<Expr>(o, 1); todo.push::<List<Name>>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.OpaqueVal: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.OpaqueVal", c)),
         }
     }
 }
@@ -4224,10 +4253,11 @@ impl Obj<OpaqueVal> {
 pub enum QuotVal {}
 
 impl Shape for QuotVal {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 17 => { todo.push::<ConstantVal>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.QuotVal: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.QuotVal", c)),
         }
     }
 }
@@ -4283,10 +4313,11 @@ impl Obj<QuotVal> {
 pub enum InductiveVal {}
 
 impl Shape for InductiveVal {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 6, size } if size >= 59 => { todo.push::<ConstantVal>(o, 0); todo.push::<Nat>(o, 1); todo.push::<Nat>(o, 2); todo.push::<List<Name>>(o, 3); todo.push::<List<Name>>(o, 4); todo.push::<Nat>(o, 5); Ok(()) }
-            c => Err(format!("a Lean.InductiveVal: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.InductiveVal", c)),
         }
     }
 }
@@ -4424,10 +4455,11 @@ impl Obj<InductiveVal> {
 pub enum ConstructorVal {}
 
 impl Shape for ConstructorVal {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 5, size } if size >= 49 => { todo.push::<ConstantVal>(o, 0); todo.push::<Name>(o, 1); todo.push::<Nat>(o, 2); todo.push::<Nat>(o, 3); todo.push::<Nat>(o, 4); Ok(()) }
-            c => Err(format!("a Lean.ConstructorVal: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.ConstructorVal", c)),
         }
     }
 }
@@ -4539,10 +4571,11 @@ impl Obj<ConstructorVal> {
 pub enum RecursorVal {}
 
 impl Shape for RecursorVal {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 7, size } if size >= 66 => { todo.push::<ConstantVal>(o, 0); todo.push::<List<Name>>(o, 1); todo.push::<Nat>(o, 2); todo.push::<Nat>(o, 3); todo.push::<Nat>(o, 4); todo.push::<Nat>(o, 5); todo.push::<List<RecursorRule>>(o, 6); Ok(()) }
-            c => Err(format!("a Lean.RecursorVal: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.RecursorVal", c)),
         }
     }
 }
@@ -4688,10 +4721,11 @@ impl Obj<RecursorVal> {
 pub enum MetaContext {}
 
 impl Shape for MetaContext {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 7, size } if size >= 68 => { todo.push::<MetaConfigWithKey>(o, 0); todo.push::<TreeImpl<FVarId, Any>>(o, 1); todo.push::<LocalContext>(o, 2); todo.push::<Array<LocalInstance>>(o, 3); todo.push::<Opt<DefEqContext>>(o, 4); todo.push::<Nat>(o, 5); todo.push::<Opt<Any>>(o, 6); Ok(()) }
-            c => Err(format!("a Lean.Meta.Context: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Context", c)),
         }
     }
 }
@@ -4849,10 +4883,11 @@ impl Obj<MetaContext> {
 pub enum MetaState {}
 
 impl Shape for MetaState {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 5, size } if size >= 48 => { todo.push::<MetavarContext>(o, 0); todo.push::<Any>(o, 1); todo.push::<TreeImpl<FVarId, Any>>(o, 2); todo.push::<PersistentArray<PostponedEntry>>(o, 3); todo.push::<Any>(o, 4); Ok(()) }
-            c => Err(format!("a Lean.Meta.State: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.State", c)),
         }
     }
 }
@@ -4958,10 +4993,11 @@ impl Obj<MetaState> {
 pub enum CoreContext {}
 
 impl Shape for CoreContext {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 34 => { todo.push::<CoreColdContext>(o, 0); todo.push::<Nat>(o, 1); todo.push::<Syntax>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.Core.Context: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Core.Context", c)),
         }
     }
 }
@@ -5051,10 +5087,11 @@ impl Obj<CoreContext> {
 pub enum CoreColdContext {}
 
 impl Shape for CoreColdContext {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 12, size } if size >= 104 => { todo.push::<Str>(o, 0); todo.push::<FileMap>(o, 1); todo.push::<Options>(o, 2); todo.push::<Nat>(o, 3); todo.push::<Name>(o, 4); todo.push::<List<OpenDecl>>(o, 5); todo.push::<Nat>(o, 6); todo.push::<Nat>(o, 7); todo.push::<Name>(o, 8); todo.push::<Nat>(o, 9); todo.push::<Opt<IOCancelToken>>(o, 10); todo.push::<HashMapRaw<Name, Any>>(o, 11); Ok(()) }
-            c => Err(format!("a Lean.Core.Context.Cold: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Core.Context.Cold", c)),
         }
     }
 }
@@ -5258,12 +5295,13 @@ impl Obj<CoreColdContext> {
 pub enum TransformStep {}
 
 impl Shape for TransformStep {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<Expr>(o, 0); Ok(()) }
             Ctor::Heap { tag: 1, objs: 1, size } if size >= 16 => { todo.push::<Expr>(o, 0); Ok(()) }
             Ctor::Heap { tag: 2, objs: 1, size } if size >= 16 => { todo.push::<Opt<Expr>>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.TransformStep: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.TransformStep", c)),
         }
     }
 }
@@ -5456,10 +5494,11 @@ impl Obj<TransformStep> {
 pub enum AlphaShareContext {}
 
 impl Shape for AlphaShareContext {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 18 => { todo.push::<Any>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.Meta.Sym.AlphaShareCommon.Context: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Sym.AlphaShareCommon.Context", c)),
         }
     }
 }
@@ -5521,10 +5560,11 @@ impl Obj<AlphaShareContext> {
 pub enum AlphaShareState {}
 
 impl Shape for AlphaShareState {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<HashMapRaw<ExprPtr, Expr>>(o, 0); todo.push::<PersistentHashMap<Expr, Any>>(o, 1); Ok(()) }
-            c => Err(format!("a _private.Lean.Meta.Sym.AlphaShareCommon.0.Lean.Meta.Sym.State: {c}")),
+            c => Err(crate::verified::bad_shape("a _private.Lean.Meta.Sym.AlphaShareCommon.0.Lean.Meta.Sym.State", c)),
         }
     }
 }
@@ -5588,12 +5628,13 @@ impl Obj<AlphaShareState> {
 pub enum ProofOrDecidableResult {}
 
 impl Shape for ProofOrDecidableResult {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0) => Ok(()),
             Ctor::Heap { tag: 1, objs: 1, size } if size >= 16 => { todo.push::<Expr>(o, 0); Ok(()) }
             Ctor::Heap { tag: 2, objs: 1, size } if size >= 16 => { todo.push::<Expr>(o, 0); Ok(()) }
-            c => Err(format!("a _private.Lean.Meta.Tactic.Grind.MarkNestedSubsingletons.0.Lean.Meta.Grind.ProofOrDecidableResult: {c}")),
+            c => Err(crate::verified::bad_shape("a _private.Lean.Meta.Tactic.Grind.MarkNestedSubsingletons.0.Lean.Meta.Grind.ProofOrDecidableResult", c)),
         }
     }
 }
@@ -5745,11 +5786,12 @@ impl Obj<ProofOrDecidableResult> {
 pub struct StateResult<T0, T1, T2>(PhantomData<fn() -> (T0, T1, T2, )>);
 
 impl<T0: Shape, T1: Shape, T2: Shape> Shape for StateResult<T0, T1, T2> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<T2>(o, 0); todo.push::<T1>(o, 1); Ok(()) }
             Ctor::Heap { tag: 1, objs: 2, size } if size >= 24 => { todo.push::<T0>(o, 0); todo.push::<T1>(o, 1); Ok(()) }
-            c => Err(format!("a EStateM.Result: {c}")),
+            c => Err(crate::verified::bad_shape("a EStateM.Result", c)),
         }
     }
 }
@@ -5921,10 +5963,11 @@ impl<T0, T1, T2> Obj<StateResult<T0, T1, T2>> {
 pub enum MatcherInfo {}
 
 impl Shape for MatcherInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 6, size } if size >= 56 => { todo.push::<Nat>(o, 0); todo.push::<Nat>(o, 1); todo.push::<Array<Any>>(o, 2); todo.push::<Opt<Nat>>(o, 3); todo.push::<Array<Opt<Name>>>(o, 4); todo.push::<HashMapRaw<Nat, TreeImpl<Nat, Any>>>(o, 5); Ok(()) }
-            c => Err(format!("a Lean.Meta.Match.MatcherInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Match.MatcherInfo", c)),
         }
     }
 }
@@ -6044,6 +6087,7 @@ impl Obj<MatcherInfo> {
 pub enum MatchPattern {}
 
 impl Shape for MatchPattern {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<Expr>(o, 0); Ok(()) }
@@ -6052,7 +6096,7 @@ impl Shape for MatchPattern {
             Ctor::Heap { tag: 3, objs: 1, size } if size >= 16 => { todo.push::<Expr>(o, 0); Ok(()) }
             Ctor::Heap { tag: 4, objs: 2, size } if size >= 24 => { todo.push::<Expr>(o, 0); todo.push::<List<MatchPattern>>(o, 1); Ok(()) }
             Ctor::Heap { tag: 5, objs: 3, size } if size >= 32 => { todo.push::<FVarId>(o, 0); todo.push::<MatchPattern>(o, 1); todo.push::<FVarId>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.Meta.Match.Pattern: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Match.Pattern", c)),
         }
     }
 }
@@ -6476,10 +6520,11 @@ impl Obj<MatchPattern> {
 pub enum MatchAlt {}
 
 impl Shape for MatchAlt {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 7, size } if size >= 64 => { todo.push::<Syntax>(o, 0); todo.push::<Nat>(o, 1); todo.push::<Expr>(o, 2); todo.push::<List<LocalDecl>>(o, 3); todo.push::<List<MatchPattern>>(o, 4); todo.push::<List<Prod<Expr, Expr>>>(o, 5); todo.push::<Array<Nat>>(o, 6); Ok(()) }
-            c => Err(format!("a Lean.Meta.Match.Alt: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Match.Alt", c)),
         }
     }
 }
@@ -6613,6 +6658,7 @@ impl Obj<MatchAlt> {
 pub enum MatchExample {}
 
 impl Shape for MatchExample {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<FVarId>(o, 0); Ok(()) }
@@ -6620,7 +6666,7 @@ impl Shape for MatchExample {
             Ctor::Heap { tag: 2, objs: 2, size } if size >= 24 => { todo.push::<Name>(o, 0); todo.push::<List<MatchExample>>(o, 1); Ok(()) }
             Ctor::Heap { tag: 3, objs: 1, size } if size >= 16 => { todo.push::<Expr>(o, 0); Ok(()) }
             Ctor::Heap { tag: 4, objs: 1, size } if size >= 16 => { todo.push::<List<MatchExample>>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.Meta.Match.Example: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Match.Example", c)),
         }
     }
 }
@@ -6884,10 +6930,11 @@ impl Obj<MatchExample> {
 pub enum MatchProblem {}
 
 impl Shape for MatchProblem {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 4, size } if size >= 40 => { todo.push::<MVarId>(o, 0); todo.push::<List<Expr>>(o, 1); todo.push::<List<MatchAlt>>(o, 2); todo.push::<List<MatchExample>>(o, 3); Ok(()) }
-            c => Err(format!("a Lean.Meta.Match.Problem: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Match.Problem", c)),
         }
     }
 }
@@ -6979,12 +7026,13 @@ impl Obj<MatchProblem> {
 pub enum TermMVarErrorKind {}
 
 impl Shape for TermMVarErrorKind {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<LocalContext>(o, 0); todo.push::<Expr>(o, 1); Ok(()) }
             Ctor::Scalar(1) => Ok(()),
             Ctor::Heap { tag: 2, objs: 1, size } if size >= 16 => { todo.push::<MessageData>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.Elab.Term.MVarErrorKind: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.Term.MVarErrorKind", c)),
         }
     }
 }
@@ -7150,10 +7198,11 @@ impl Obj<TermMVarErrorKind> {
 pub enum TermMVarErrorInfo {}
 
 impl Shape for TermMVarErrorInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<MVarId>(o, 0); todo.push::<Syntax>(o, 1); todo.push::<TermMVarErrorKind>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.Elab.Term.MVarErrorInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.Term.MVarErrorInfo", c)),
         }
     }
 }
@@ -7231,10 +7280,11 @@ impl Obj<TermMVarErrorInfo> {
 pub enum TermLevelMVarErrorInfo {}
 
 impl Shape for TermLevelMVarErrorInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 4, size } if size >= 40 => { todo.push::<LocalContext>(o, 0); todo.push::<Expr>(o, 1); todo.push::<Syntax>(o, 2); todo.push::<Opt<MessageData>>(o, 3); Ok(()) }
-            c => Err(format!("a Lean.Elab.Term.LevelMVarErrorInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.Term.LevelMVarErrorInfo", c)),
         }
     }
 }
@@ -7326,10 +7376,11 @@ impl Obj<TermLevelMVarErrorInfo> {
 pub enum TermSavedContext {}
 
 impl Shape for TermSavedContext {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 6, size } if size >= 57 => { todo.push::<Opt<Name>>(o, 0); todo.push::<Options>(o, 1); todo.push::<List<OpenDecl>>(o, 2); todo.push::<List<ElabMacroStackElem>>(o, 3); todo.push::<List<Name>>(o, 4); todo.push::<Array<Any>>(o, 5); Ok(()) }
-            c => Err(format!("a Lean.Elab.Term.SavedContext: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.Term.SavedContext", c)),
         }
     }
 }
@@ -7455,10 +7506,11 @@ impl Obj<TermSavedContext> {
 pub enum TermContext {}
 
 impl Shape for TermContext {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 8, size } if size >= 83 => { todo.push::<Opt<Name>>(o, 0); todo.push::<List<ElabMacroStackElem>>(o, 1); todo.push::<Opt<ElabAutoBoundImplicitContext>>(o, 2); todo.push::<Any>(o, 3); todo.push::<TreeImpl<Name, Name>>(o, 4); todo.push::<TreeImpl<Name, Expr>>(o, 5); todo.push::<Opt<Any>>(o, 6); todo.push::<Array<Any>>(o, 7); Ok(()) }
-            c => Err(format!("a Lean.Elab.Term.Context: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.Term.Context", c)),
         }
     }
 }
@@ -7672,10 +7724,11 @@ impl Obj<TermContext> {
 pub enum ElabMacroStackElem {}
 
 impl Shape for ElabMacroStackElem {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Syntax>(o, 0); todo.push::<Syntax>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Elab.MacroStackElem: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.MacroStackElem", c)),
         }
     }
 }
@@ -7739,12 +7792,13 @@ impl Obj<ElabMacroStackElem> {
 pub enum LBool {}
 
 impl Shape for LBool {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, _todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0) => Ok(()),
             Ctor::Scalar(1) => Ok(()),
             Ctor::Scalar(2) => Ok(()),
-            c => Err(format!("a Lean.LBool: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.LBool", c)),
         }
     }
 }
@@ -7789,10 +7843,11 @@ impl Obj<LBool> {
 pub enum NameGenerator {}
 
 impl Shape for NameGenerator {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Name>(o, 0); todo.push::<Nat>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.NameGenerator: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.NameGenerator", c)),
         }
     }
 }
@@ -7856,10 +7911,11 @@ impl Obj<NameGenerator> {
 pub enum CompilerMState {}
 
 impl Shape for CompilerMState {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Any>(o, 0); todo.push::<Nat>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Compiler.LCNF.CompilerM.State: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Compiler.LCNF.CompilerM.State", c)),
         }
     }
 }
@@ -7923,13 +7979,14 @@ impl Obj<CompilerMState> {
 pub enum QuickResult {}
 
 impl Shape for QuickResult {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, _todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0) => Ok(()),
             Ctor::Scalar(1) => Ok(()),
             Ctor::Scalar(2) => Ok(()),
             Ctor::Scalar(3) => Ok(()),
-            c => Err(format!("a _private.Lean.Meta.Tactic.Grind.MarkNestedSubsingletons.0.Lean.Meta.Grind.QuickResult: {c}")),
+            c => Err(crate::verified::bad_shape("a _private.Lean.Meta.Tactic.Grind.MarkNestedSubsingletons.0.Lean.Meta.Grind.QuickResult", c)),
         }
     }
 }
@@ -7980,10 +8037,11 @@ impl Obj<QuickResult> {
 pub enum MetaConfig {}
 
 impl Shape for MetaConfig {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, _todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 0, size } if size >= 28 => { Ok(()) }
-            c => Err(format!("a Lean.Meta.Config: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Config", c)),
         }
     }
 }
@@ -8139,10 +8197,11 @@ impl Obj<MetaConfig> {
 pub enum MetaConfigWithKey {}
 
 impl Shape for MetaConfigWithKey {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 24 => { todo.push::<MetaConfig>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.Meta.ConfigWithKey: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.ConfigWithKey", c)),
         }
     }
 }
@@ -8198,6 +8257,7 @@ impl Obj<MetaConfigWithKey> {
 pub enum DiscrKey {}
 
 impl Shape for DiscrKey {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0) => Ok(()),
@@ -8207,7 +8267,7 @@ impl Shape for DiscrKey {
             Ctor::Heap { tag: 4, objs: 2, size } if size >= 24 => { todo.push::<Name>(o, 0); todo.push::<Nat>(o, 1); Ok(()) }
             Ctor::Scalar(5) => Ok(()),
             Ctor::Heap { tag: 6, objs: 3, size } if size >= 32 => { todo.push::<Name>(o, 0); todo.push::<Nat>(o, 1); todo.push::<Nat>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.Meta.DiscrTree.Key: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.DiscrTree.Key", c)),
         }
     }
 }
@@ -8529,10 +8589,11 @@ impl Obj<DiscrKey> {
 pub struct DiscrTrie<T0>(PhantomData<fn() -> (T0, )>);
 
 impl<T0: Shape> Shape for DiscrTrie<T0> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Array<T0>>(o, 0); todo.push::<Array<Prod<DiscrKey, DiscrTrie<T0>>>>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Meta.DiscrTree.Trie: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.DiscrTree.Trie", c)),
         }
     }
 }
@@ -8599,10 +8660,11 @@ pub type DiscrTree<T0> = PersistentHashMap<DiscrKey, DiscrTrie<T0>>;
 pub enum GrindENode {}
 
 impl Shape for GrindENode {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 12, size } if size >= 110 => { todo.push::<Expr>(o, 0); todo.push::<Expr>(o, 1); todo.push::<Expr>(o, 2); todo.push::<Expr>(o, 3); todo.push::<Opt<Expr>>(o, 4); todo.push::<Opt<Expr>>(o, 5); todo.push::<Nat>(o, 6); todo.push::<Nat>(o, 7); todo.push::<Nat>(o, 8); todo.push::<Nat>(o, 9); todo.push::<Any>(o, 10); todo.push::<Any>(o, 11); Ok(()) }
-            c => Err(format!("a Lean.Meta.Grind.ENode: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Grind.ENode", c)),
         }
     }
 }
@@ -8842,10 +8904,11 @@ impl Obj<GrindENode> {
 pub enum GrindGoalState {}
 
 impl Shape for GrindGoalState {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 17, size } if size >= 145 => { todo.push::<Nat>(o, 0); todo.push::<PersistentHashMap<ExprPtr, GrindENode>>(o, 1); todo.push::<PersistentArray<Expr>>(o, 2); todo.push::<PersistentHashMap<ExprPtr, GrindParentSet>>(o, 3); todo.push::<PersistentHashMap<Expr, Any>>(o, 4); todo.push::<PersistentHashMap<HeadIndex, List<Expr>>>(o, 5); todo.push::<PersistentHashMap<HeadIndex, Any>>(o, 6); todo.push::<Array<Any>>(o, 7); todo.push::<Nat>(o, 8); todo.push::<Any>(o, 9); todo.push::<PersistentArray<Expr>>(o, 10); todo.push::<PersistentHashMap<ExprPtr, Array<Any>>>(o, 11); todo.push::<GrindEMatchState>(o, 12); todo.push::<Any>(o, 13); todo.push::<Any>(o, 14); todo.push::<Any>(o, 15); todo.push::<Array<Any>>(o, 16); Ok(()) }
-            c => Err(format!("a Lean.Meta.Grind.GoalState: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Grind.GoalState", c)),
         }
     }
 }
@@ -9125,10 +9188,11 @@ impl Obj<GrindGoalState> {
 pub enum GrindGoal {}
 
 impl Shape for GrindGoal {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<GrindGoalState>(o, 0); todo.push::<MVarId>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Meta.Grind.Goal: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Grind.Goal", c)),
         }
     }
 }
@@ -9192,10 +9256,11 @@ impl Obj<GrindGoal> {
 pub enum GrindEMatchState {}
 
 impl Shape for GrindEMatchState {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 11, size } if size >= 96 => { todo.push::<Array<GrindTheorems<GrindEMatchTheorem>>>(o, 0); todo.push::<Nat>(o, 1); todo.push::<PersistentArray<GrindEMatchTheorem>>(o, 2); todo.push::<PersistentArray<GrindEMatchTheorem>>(o, 3); todo.push::<Nat>(o, 4); todo.push::<Nat>(o, 5); todo.push::<Nat>(o, 6); todo.push::<PersistentHashMap<Any, Any>>(o, 7); todo.push::<Nat>(o, 8); todo.push::<PersistentHashMap<Name, Any>>(o, 9); todo.push::<PersistentHashMap<ExprPtr, List<Any>>>(o, 10); Ok(()) }
-            c => Err(format!("a Lean.Meta.Grind.EMatch.State: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Grind.EMatch.State", c)),
         }
     }
 }
@@ -9385,12 +9450,13 @@ impl Obj<GrindEMatchState> {
 pub enum GrindEMatchCnstr {}
 
 impl Shape for GrindEMatchCnstr {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<Opt<Any>>(o, 0); todo.push::<Expr>(o, 1); todo.push::<Expr>(o, 2); Ok(()) }
             Ctor::Heap { tag: 1, objs: 4, size } if size >= 40 => { todo.push::<Opt<Any>>(o, 0); todo.push::<Expr>(o, 1); todo.push::<Nat>(o, 2); todo.push::<Expr>(o, 3); Ok(()) }
             Ctor::Heap { tag: 2, objs: 1, size } if size >= 16 => { todo.push::<Expr>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.Meta.Grind.EMatch.Cnstr: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Grind.EMatch.Cnstr", c)),
         }
     }
 }
@@ -9653,10 +9719,11 @@ impl Obj<GrindEMatchCnstr> {
 pub enum GrindEMatchChoice {}
 
 impl Shape for GrindEMatchChoice {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 4, size } if size >= 40 => { todo.push::<List<GrindEMatchCnstr>>(o, 0); todo.push::<Nat>(o, 1); todo.push::<Array<Expr>>(o, 2); todo.push::<PersistentHashMap<Any, Any>>(o, 3); Ok(()) }
-            c => Err(format!("a Lean.Meta.Grind.EMatch.Choice: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Grind.EMatch.Choice", c)),
         }
     }
 }
@@ -9748,6 +9815,7 @@ impl Obj<GrindEMatchChoice> {
 pub enum HeadIndex {}
 
 impl Shape for HeadIndex {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<FVarId>(o, 0); Ok(()) }
@@ -9758,7 +9826,7 @@ impl Shape for HeadIndex {
             Ctor::Scalar(5) => Ok(()),
             Ctor::Scalar(6) => Ok(()),
             Ctor::Scalar(7) => Ok(()),
-            c => Err(format!("a Lean.HeadIndex: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.HeadIndex", c)),
         }
     }
 }
@@ -10087,13 +10155,14 @@ impl Obj<HeadIndex> {
 pub enum GrindOrigin {}
 
 impl Shape for GrindOrigin {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<Name>(o, 0); Ok(()) }
             Ctor::Heap { tag: 1, objs: 1, size } if size >= 16 => { todo.push::<FVarId>(o, 0); Ok(()) }
             Ctor::Heap { tag: 2, objs: 2, size } if size >= 24 => { todo.push::<Name>(o, 0); todo.push::<Syntax>(o, 1); Ok(()) }
             Ctor::Heap { tag: 3, objs: 1, size } if size >= 16 => { todo.push::<Name>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.Meta.Grind.Origin: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Grind.Origin", c)),
         }
     }
 }
@@ -10349,10 +10418,11 @@ impl Obj<GrindOrigin> {
 pub enum GrindEMatchTheorem {}
 
 impl Shape for GrindEMatchTheorem {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 8, size } if size >= 73 => { todo.push::<Array<Name>>(o, 0); todo.push::<Expr>(o, 1); todo.push::<Nat>(o, 2); todo.push::<List<Expr>>(o, 3); todo.push::<List<HeadIndex>>(o, 4); todo.push::<GrindOrigin>(o, 5); todo.push::<Any>(o, 6); todo.push::<List<Any>>(o, 7); Ok(()) }
-            c => Err(format!("a Lean.Meta.Grind.EMatchTheorem: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Grind.EMatchTheorem", c)),
         }
     }
 }
@@ -10506,10 +10576,11 @@ impl Obj<GrindEMatchTheorem> {
 pub struct GrindTheorems<T0>(PhantomData<fn() -> (T0, )>);
 
 impl<T0: Shape> Shape for GrindTheorems<T0> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 4, size } if size >= 40 => { todo.push::<PersistentHashMap<Name, List<T0>>>(o, 0); todo.push::<PersistentHashMap<GrindOrigin, Any>>(o, 1); todo.push::<PersistentHashMap<GrindOrigin, Any>>(o, 2); todo.push::<PersistentHashMap<GrindOrigin, List<T0>>>(o, 3); Ok(()) }
-            c => Err(format!("a Lean.Meta.Grind.Theorems: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Grind.Theorems", c)),
         }
     }
 }
@@ -10607,10 +10678,11 @@ pub type GrindParentSet = List<Expr>;
 pub enum MetaSimpTheorem {}
 
 impl Shape for MetaSimpTheorem {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 5, size } if size >= 52 => { todo.push::<Array<DiscrKey>>(o, 0); todo.push::<Array<Name>>(o, 1); todo.push::<Expr>(o, 2); todo.push::<Nat>(o, 3); todo.push::<SimpOrigin>(o, 4); Ok(()) }
-            c => Err(format!("a Lean.Meta.SimpTheorem: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.SimpTheorem", c)),
         }
     }
 }
@@ -10740,10 +10812,11 @@ impl Obj<MetaSimpTheorem> {
 pub enum MetaSimpTheorems {}
 
 impl Shape for MetaSimpTheorems {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 6, size } if size >= 56 => { todo.push::<DiscrTree<MetaSimpTheorem>>(o, 0); todo.push::<DiscrTree<MetaSimpTheorem>>(o, 1); todo.push::<PersistentHashMap<SimpOrigin, Any>>(o, 2); todo.push::<PersistentHashMap<Name, Any>>(o, 3); todo.push::<PersistentHashMap<SimpOrigin, Any>>(o, 4); todo.push::<PersistentHashMap<Name, Array<Name>>>(o, 5); Ok(()) }
-            c => Err(format!("a Lean.Meta.SimpTheorems: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.SimpTheorems", c)),
         }
     }
 }
@@ -10863,13 +10936,14 @@ impl Obj<MetaSimpTheorems> {
 pub enum SimpOrigin {}
 
 impl Shape for SimpOrigin {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 18 => { todo.push::<Name>(o, 0); Ok(()) }
             Ctor::Heap { tag: 1, objs: 1, size } if size >= 16 => { todo.push::<FVarId>(o, 0); Ok(()) }
             Ctor::Heap { tag: 2, objs: 2, size } if size >= 24 => { todo.push::<Name>(o, 0); todo.push::<Syntax>(o, 1); Ok(()) }
             Ctor::Heap { tag: 3, objs: 1, size } if size >= 16 => { todo.push::<Name>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.Meta.Origin: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Origin", c)),
         }
     }
 }
@@ -11137,12 +11211,13 @@ impl Obj<SimpOrigin> {
 pub enum MetaSimpEntry {}
 
 impl Shape for MetaSimpEntry {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<MetaSimpTheorem>(o, 0); Ok(()) }
             Ctor::Heap { tag: 1, objs: 1, size } if size >= 16 => { todo.push::<Name>(o, 0); Ok(()) }
             Ctor::Heap { tag: 2, objs: 2, size } if size >= 24 => { todo.push::<Name>(o, 0); todo.push::<Array<Name>>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Meta.SimpEntry: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.SimpEntry", c)),
         }
     }
 }
@@ -11349,10 +11424,11 @@ impl Obj<MetaSimpEntry> {
 pub enum MetaSimpSimprocOLeanEntry {}
 
 impl Shape for MetaSimpSimprocOLeanEntry {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 25 => { todo.push::<Name>(o, 0); todo.push::<Array<DiscrKey>>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Meta.Simp.SimprocOLeanEntry: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Simp.SimprocOLeanEntry", c)),
         }
     }
 }
@@ -11422,10 +11498,11 @@ impl Obj<MetaSimpSimprocOLeanEntry> {
 pub enum MetaSimpSimprocEntry {}
 
 impl Shape for MetaSimpSimprocEntry {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<MetaSimpSimprocOLeanEntry>(o, 0); todo.push::<Any>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Meta.Simp.SimprocEntry: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Simp.SimprocEntry", c)),
         }
     }
 }
@@ -11489,10 +11566,11 @@ impl Obj<MetaSimpSimprocEntry> {
 pub enum MetaSimpSimprocs {}
 
 impl Shape for MetaSimpSimprocs {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 4, size } if size >= 40 => { todo.push::<DiscrTree<MetaSimpSimprocEntry>>(o, 0); todo.push::<DiscrTree<MetaSimpSimprocEntry>>(o, 1); todo.push::<PersistentHashMap<Name, Any>>(o, 2); todo.push::<PersistentHashMap<Name, Any>>(o, 3); Ok(()) }
-            c => Err(format!("a Lean.Meta.Simp.Simprocs: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Simp.Simprocs", c)),
         }
     }
 }
@@ -11584,10 +11662,11 @@ impl Obj<MetaSimpSimprocs> {
 pub enum MetaSimpConfig {}
 
 impl Shape for MetaSimpConfig {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 61 => { todo.push::<Nat>(o, 0); todo.push::<Nat>(o, 1); todo.push::<Opt<Nat>>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.Meta.Simp.Config: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Simp.Config", c)),
         }
     }
 }
@@ -11839,10 +11918,11 @@ impl Obj<MetaSimpConfig> {
 pub enum MetaSimpContext {}
 
 impl Shape for MetaSimpContext {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 10, size } if size >= 97 => { todo.push::<MetaSimpConfig>(o, 0); todo.push::<Options>(o, 1); todo.push::<TreeImpl<FVarId, Any>>(o, 2); todo.push::<TreeImpl<FVarId, Any>>(o, 3); todo.push::<MetaConfigWithKey>(o, 4); todo.push::<MetaConfigWithKey>(o, 5); todo.push::<Array<MetaSimpTheorems>>(o, 6); todo.push::<SMap<Name, List<MetaSimpCongrTheorem>>>(o, 7); todo.push::<Opt<Expr>>(o, 8); todo.push::<Nat>(o, 9); Ok(()) }
-            c => Err(format!("a Lean.Meta.Simp.Context: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Simp.Context", c)),
         }
     }
 }
@@ -12036,10 +12116,11 @@ impl Obj<MetaSimpContext> {
 pub enum MetaSimpMethods {}
 
 impl Shape for MetaSimpMethods {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 5, size } if size >= 49 => { todo.push::<Any>(o, 0); todo.push::<Any>(o, 1); todo.push::<Any>(o, 2); todo.push::<Any>(o, 3); todo.push::<Any>(o, 4); Ok(()) }
-            c => Err(format!("a Lean.Meta.Simp.Methods: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Simp.Methods", c)),
         }
     }
 }
@@ -12151,10 +12232,11 @@ impl Obj<MetaSimpMethods> {
 pub enum MetaSimpResult {}
 
 impl Shape for MetaSimpResult {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 25 => { todo.push::<Expr>(o, 0); todo.push::<Opt<Expr>>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Meta.Simp.Result: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Simp.Result", c)),
         }
     }
 }
@@ -12224,12 +12306,13 @@ impl Obj<MetaSimpResult> {
 pub enum MetaSimpStep {}
 
 impl Shape for MetaSimpStep {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<MetaSimpResult>(o, 0); Ok(()) }
             Ctor::Heap { tag: 1, objs: 1, size } if size >= 16 => { todo.push::<MetaSimpResult>(o, 0); Ok(()) }
             Ctor::Heap { tag: 2, objs: 1, size } if size >= 16 => { todo.push::<Opt<MetaSimpResult>>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.Meta.Simp.Step: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Simp.Step", c)),
         }
     }
 }
@@ -12422,10 +12505,11 @@ impl Obj<MetaSimpStep> {
 pub enum MetaSimpState {}
 
 impl Shape for MetaSimpState {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 6, size } if size >= 56 => { todo.push::<SMap<Expr, MetaSimpResult>>(o, 0); todo.push::<HashMapRaw<Expr, Opt<Any>>>(o, 1); todo.push::<HashMapRaw<Expr, Expr>>(o, 2); todo.push::<Any>(o, 3); todo.push::<Nat>(o, 4); todo.push::<Any>(o, 5); Ok(()) }
-            c => Err(format!("a Lean.Meta.Simp.State: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Simp.State", c)),
         }
     }
 }
@@ -12545,10 +12629,11 @@ impl Obj<MetaSimpState> {
 pub enum MetaSimpStats {}
 
 impl Shape for MetaSimpStats {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Any>(o, 0); todo.push::<Any>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Meta.Simp.Stats: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Simp.Stats", c)),
         }
     }
 }
@@ -12612,10 +12697,11 @@ impl Obj<MetaSimpStats> {
 pub enum MetaInstanceEntry {}
 
 impl Shape for MetaInstanceEntry {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 5, size } if size >= 49 => { todo.push::<Array<DiscrKey>>(o, 0); todo.push::<Expr>(o, 1); todo.push::<Nat>(o, 2); todo.push::<Opt<Name>>(o, 3); todo.push::<Array<Nat>>(o, 4); Ok(()) }
-            c => Err(format!("a Lean.Meta.InstanceEntry: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.InstanceEntry", c)),
         }
     }
 }
@@ -12727,10 +12813,11 @@ impl Obj<MetaInstanceEntry> {
 pub enum MetaInstances {}
 
 impl Shape for MetaInstances {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<DiscrTree<MetaInstanceEntry>>(o, 0); todo.push::<PersistentHashMap<Name, MetaInstanceEntry>>(o, 1); todo.push::<PersistentHashMap<Name, Any>>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.Meta.Instances: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Instances", c)),
         }
     }
 }
@@ -12808,10 +12895,11 @@ impl Obj<MetaInstances> {
 pub enum FrameSpec {}
 
 impl Shape for FrameSpec {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 29, size } if size >= 260 => { todo.push::<Any>(o, 0); todo.push::<Options>(o, 1); todo.push::<List<Name>>(o, 2); todo.push::<Name>(o, 3); todo.push::<Name>(o, 4); todo.push::<List<OpenDecl>>(o, 5); todo.push::<Nat>(o, 6); todo.push::<Nat>(o, 7); todo.push::<Name>(o, 8); todo.push::<Nat>(o, 9); todo.push::<Syntax>(o, 10); todo.push::<LocalContext>(o, 11); todo.push::<Array<LocalInstance>>(o, 12); todo.push::<MetavarContext>(o, 13); todo.push::<Opt<Name>>(o, 14); todo.push::<List<Name>>(o, 15); todo.push::<Opt<Array<Expr>>>(o, 16); todo.push::<Array<Prod<Name, Expr>>>(o, 17); todo.push::<Array<Syntax>>(o, 18); todo.push::<Array<Name>>(o, 19); todo.push::<List<ElabMacroStackElem>>(o, 20); todo.push::<Array<Any>>(o, 21); todo.push::<Str>(o, 22); todo.push::<List<Name>>(o, 23); todo.push::<List<Name>>(o, 24); todo.push::<List<CommandScope>>(o, 25); todo.push::<Nat>(o, 26); todo.push::<Opt<Nat>>(o, 27); todo.push::<Array<PostponedEntry>>(o, 28); Ok(()) }
-            c => Err(format!("a Leap.FrameSpec: {c}")),
+            c => Err(crate::verified::bad_shape("a Leap.FrameSpec", c)),
         }
     }
 }
@@ -13331,10 +13419,11 @@ impl Obj<FrameSpec> {
 pub enum ScopeParts {}
 
 impl Shape for ScopeParts {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 10, size } if size >= 92 => { todo.push::<Str>(o, 0); todo.push::<Options>(o, 1); todo.push::<Array<Prod<Str, Str>>>(o, 2); todo.push::<Name>(o, 3); todo.push::<List<OpenDecl>>(o, 4); todo.push::<List<Name>>(o, 5); todo.push::<Array<Syntax>>(o, 6); todo.push::<Array<Name>>(o, 7); todo.push::<List<Name>>(o, 8); todo.push::<List<Name>>(o, 9); Ok(()) }
-            c => Err(format!("a Leap.ScopeParts: {c}")),
+            c => Err(crate::verified::bad_shape("a Leap.ScopeParts", c)),
         }
     }
 }
@@ -13534,10 +13623,11 @@ impl Obj<ScopeParts> {
 pub struct FrameOut<T0>(PhantomData<fn() -> (T0, )>);
 
 impl<T0: Shape> Shape for FrameOut<T0> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 10, size } if size >= 88 => { todo.push::<Except<Any, T0>>(o, 0); todo.push::<Any>(o, 1); todo.push::<MetavarContext>(o, 2); todo.push::<Nat>(o, 3); todo.push::<List<Name>>(o, 4); todo.push::<Array<PendingOut>>(o, 5); todo.push::<Array<InfoTree>>(o, 6); todo.push::<Array<PostponedEntry>>(o, 7); todo.push::<Opt<LeapNativeDiagnostics>>(o, 8); todo.push::<Array<TraceElem>>(o, 9); Ok(()) }
-            c => Err(format!("a Leap.Out: {c}")),
+            c => Err(crate::verified::bad_shape("a Leap.Out", c)),
         }
     }
 }
@@ -13713,11 +13803,12 @@ impl<T0> Obj<FrameOut<T0>> {
 pub struct EstOut<T0, T1, T2>(PhantomData<fn() -> (T0, T1, T2, )>);
 
 impl<T0: Shape, T1: Shape, T2: Shape> Shape for EstOut<T0, T1, T2> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<T2>(o, 0); Ok(()) }
             Ctor::Heap { tag: 1, objs: 1, size } if size >= 16 => { todo.push::<T0>(o, 0); Ok(()) }
-            c => Err(format!("a EST.Out: {c}")),
+            c => Err(crate::verified::bad_shape("a EST.Out", c)),
         }
     }
 }
@@ -13861,11 +13952,12 @@ impl<T0, T1, T2> Obj<EstOut<T0, T1, T2>> {
 pub struct Except<T0, T1>(PhantomData<fn() -> (T0, T1, )>);
 
 impl<T0: Shape, T1: Shape> Shape for Except<T0, T1> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<T0>(o, 0); Ok(()) }
             Ctor::Heap { tag: 1, objs: 1, size } if size >= 16 => { todo.push::<T1>(o, 0); Ok(()) }
-            c => Err(format!("a Except: {c}")),
+            c => Err(crate::verified::bad_shape("a Except", c)),
         }
     }
 }
@@ -14009,10 +14101,11 @@ impl<T0, T1> Obj<Except<T0, T1>> {
 pub enum ModuleData {}
 
 impl Shape for ModuleData {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 5, size } if size >= 49 => { todo.push::<Array<Import>>(o, 0); todo.push::<Array<Name>>(o, 1); todo.push::<Array<ConstantInfo>>(o, 2); todo.push::<Array<Name>>(o, 3); todo.push::<Array<Prod<Name, Array<Any>>>>(o, 4); Ok(()) }
-            c => Err(format!("a Lean.ModuleData: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.ModuleData", c)),
         }
     }
 }
@@ -14124,10 +14217,11 @@ impl Obj<ModuleData> {
 pub enum Import {}
 
 impl Shape for Import {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 19 => { todo.push::<Name>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.Import: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Import", c)),
         }
     }
 }
@@ -14195,10 +14289,11 @@ impl Obj<Import> {
 pub enum WfEqnInfo {}
 
 impl Shape for WfEqnInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 8, size } if size >= 72 => { todo.push::<Name>(o, 0); todo.push::<List<Name>>(o, 1); todo.push::<Expr>(o, 2); todo.push::<Expr>(o, 3); todo.push::<Array<Name>>(o, 4); todo.push::<Name>(o, 5); todo.push::<Array<Array<Name>>>(o, 6); todo.push::<ElabFixedParamPerms>(o, 7); Ok(()) }
-            c => Err(format!("a Lean.Elab.WF.EqnInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.WF.EqnInfo", c)),
         }
     }
 }
@@ -14346,10 +14441,11 @@ impl Obj<WfEqnInfo> {
 pub enum StructuralEqnInfo {}
 
 impl Shape for StructuralEqnInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 7, size } if size >= 64 => { todo.push::<Name>(o, 0); todo.push::<List<Name>>(o, 1); todo.push::<Expr>(o, 2); todo.push::<Expr>(o, 3); todo.push::<Nat>(o, 4); todo.push::<Array<Name>>(o, 5); todo.push::<ElabFixedParamPerms>(o, 6); Ok(()) }
-            c => Err(format!("a Lean.Elab.Structural.EqnInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.Structural.EqnInfo", c)),
         }
     }
 }
@@ -14483,13 +14579,14 @@ impl Obj<StructuralEqnInfo> {
 pub enum ParserOLeanEntry {}
 
 impl Shape for ParserOLeanEntry {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<Str>(o, 0); Ok(()) }
             Ctor::Heap { tag: 1, objs: 1, size } if size >= 16 => { todo.push::<Name>(o, 0); Ok(()) }
             Ctor::Heap { tag: 2, objs: 2, size } if size >= 25 => { todo.push::<Name>(o, 0); todo.push::<Name>(o, 1); Ok(()) }
             Ctor::Heap { tag: 3, objs: 3, size } if size >= 32 => { todo.push::<Name>(o, 0); todo.push::<Name>(o, 1); todo.push::<Nat>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.Parser.ParserExtension.OLeanEntry: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Parser.ParserExtension.OLeanEntry", c)),
         }
     }
 }
@@ -14779,12 +14876,13 @@ impl Obj<ParserOLeanEntry> {
 pub enum ReducibilityHints {}
 
 impl Shape for ReducibilityHints {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, _todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0) => Ok(()),
             Ctor::Scalar(1) => Ok(()),
             Ctor::Heap { tag: 2, objs: 0, size } if size >= 12 => { Ok(()) }
-            c => Err(format!("a Lean.ReducibilityHints: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.ReducibilityHints", c)),
         }
     }
 }
@@ -14887,11 +14985,12 @@ impl Obj<ReducibilityHints> {
 pub struct ScopedEntry<T0>(PhantomData<fn() -> (T0, )>);
 
 impl<T0: Shape> Shape for ScopedEntry<T0> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<T0>(o, 0); Ok(()) }
             Ctor::Heap { tag: 1, objs: 2, size } if size >= 24 => { todo.push::<Name>(o, 0); todo.push::<T0>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.ScopedEnvExtension.Entry: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.ScopedEnvExtension.Entry", c)),
         }
     }
 }
@@ -15049,10 +15148,11 @@ impl<T0> Obj<ScopedEntry<T0>> {
 pub enum ElabFixedParamPerms {}
 
 impl Shape for ElabFixedParamPerms {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<Nat>(o, 0); todo.push::<Array<Array<Opt<Nat>>>>(o, 1); todo.push::<Array<Array<Array<Nat>>>>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.Elab.FixedParamPerms: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.FixedParamPerms", c)),
         }
     }
 }
@@ -15130,12 +15230,13 @@ impl Obj<ElabFixedParamPerms> {
 pub enum DefinitionSafety {}
 
 impl Shape for DefinitionSafety {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, _todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0) => Ok(()),
             Ctor::Scalar(1) => Ok(()),
             Ctor::Scalar(2) => Ok(()),
-            c => Err(format!("a Lean.DefinitionSafety: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.DefinitionSafety", c)),
         }
     }
 }
@@ -15180,10 +15281,11 @@ impl Obj<DefinitionSafety> {
 pub enum RecursorRule {}
 
 impl Shape for RecursorRule {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<Name>(o, 0); todo.push::<Nat>(o, 1); todo.push::<Expr>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.RecursorRule: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.RecursorRule", c)),
         }
     }
 }
@@ -15261,10 +15363,11 @@ impl Obj<RecursorRule> {
 pub enum LocalContext {}
 
 impl Shape for LocalContext {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<PersistentHashMap<FVarId, LocalDecl>>(o, 0); todo.push::<PersistentArray<Opt<LocalDecl>>>(o, 1); todo.push::<TreeImpl<FVarId, Name>>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.LocalContext: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.LocalContext", c)),
         }
     }
 }
@@ -15342,11 +15445,12 @@ impl Obj<LocalContext> {
 pub enum LocalDecl {}
 
 impl Shape for LocalDecl {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 4, size } if size >= 42 => { todo.push::<Nat>(o, 0); todo.push::<FVarId>(o, 1); todo.push::<Name>(o, 2); todo.push::<Expr>(o, 3); Ok(()) }
             Ctor::Heap { tag: 1, objs: 5, size } if size >= 50 => { todo.push::<Nat>(o, 0); todo.push::<FVarId>(o, 1); todo.push::<Name>(o, 2); todo.push::<Expr>(o, 3); todo.push::<Expr>(o, 4); Ok(()) }
-            c => Err(format!("a Lean.LocalDecl: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.LocalDecl", c)),
         }
     }
 }
@@ -15612,12 +15716,13 @@ impl Obj<LocalDecl> {
 pub enum LocalDeclKind {}
 
 impl Shape for LocalDeclKind {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, _todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0) => Ok(()),
             Ctor::Scalar(1) => Ok(()),
             Ctor::Scalar(2) => Ok(()),
-            c => Err(format!("a Lean.LocalDeclKind: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.LocalDeclKind", c)),
         }
     }
 }
@@ -15662,10 +15767,11 @@ impl Obj<LocalDeclKind> {
 pub enum MetavarDecl {}
 
 impl Shape for MetavarDecl {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 7, size } if size >= 65 => { todo.push::<Name>(o, 0); todo.push::<LocalContext>(o, 1); todo.push::<Expr>(o, 2); todo.push::<Nat>(o, 3); todo.push::<Array<LocalInstance>>(o, 4); todo.push::<Nat>(o, 5); todo.push::<Nat>(o, 6); Ok(()) }
-            c => Err(format!("a Lean.MetavarDecl: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.MetavarDecl", c)),
         }
     }
 }
@@ -15805,12 +15911,13 @@ impl Obj<MetavarDecl> {
 pub enum MetavarKind {}
 
 impl Shape for MetavarKind {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, _todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0) => Ok(()),
             Ctor::Scalar(1) => Ok(()),
             Ctor::Scalar(2) => Ok(()),
-            c => Err(format!("a Lean.MetavarKind: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.MetavarKind", c)),
         }
     }
 }
@@ -15855,11 +15962,12 @@ impl Obj<MetavarKind> {
 pub struct PersistentArrayNode<T0>(PhantomData<fn() -> (T0, )>);
 
 impl<T0: Shape> Shape for PersistentArrayNode<T0> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<Array<PersistentArrayNode<T0>>>(o, 0); Ok(()) }
             Ctor::Heap { tag: 1, objs: 1, size } if size >= 16 => { todo.push::<Array<T0>>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.PersistentArrayNode: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.PersistentArrayNode", c)),
         }
     }
 }
@@ -16003,10 +16111,11 @@ impl<T0> Obj<PersistentArrayNode<T0>> {
 pub enum MessageLog {}
 
 impl Shape for MessageLog {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<PersistentArray<BaseMessage<MessageData>>>(o, 0); todo.push::<PersistentArray<BaseMessage<MessageData>>>(o, 1); todo.push::<TreeImpl<Name, Any>>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.MessageLog: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.MessageLog", c)),
         }
     }
 }
@@ -16084,10 +16193,11 @@ impl Obj<MessageLog> {
 pub struct BaseMessage<T0>(PhantomData<fn() -> (T0, )>);
 
 impl<T0: Shape> Shape for BaseMessage<T0> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 5, size } if size >= 51 => { todo.push::<Str>(o, 0); todo.push::<Position>(o, 1); todo.push::<Opt<Position>>(o, 2); todo.push::<Str>(o, 3); todo.push::<T0>(o, 4); Ok(()) }
-            c => Err(format!("a Lean.BaseMessage: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.BaseMessage", c)),
         }
     }
 }
@@ -16211,6 +16321,7 @@ impl<T0> Obj<BaseMessage<T0>> {
 pub enum MessageData {}
 
 impl Shape for MessageData {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<Any>(o, 0); Ok(()) }
@@ -16225,7 +16336,7 @@ impl Shape for MessageData {
             Ctor::Heap { tag: 9, objs: 3, size } if size >= 32 => { todo.push::<Any>(o, 0); todo.push::<MessageData>(o, 1); todo.push::<Array<MessageData>>(o, 2); Ok(()) }
             Ctor::Heap { tag: 10, objs: 2, size } if size >= 24 => { todo.push::<Any>(o, 0); todo.push::<Any>(o, 1); Ok(()) }
             Ctor::Heap { tag: 11, objs: 2, size } if size >= 24 => { todo.push::<Syntax>(o, 0); todo.push::<MessageData>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.MessageData: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.MessageData", c)),
         }
     }
 }
@@ -16999,10 +17110,11 @@ impl Obj<MessageData> {
 pub enum Position {}
 
 impl Shape for Position {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Nat>(o, 0); todo.push::<Nat>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Position: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Position", c)),
         }
     }
 }
@@ -17066,10 +17178,11 @@ impl Obj<Position> {
 pub enum FileMap {}
 
 impl Shape for FileMap {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Str>(o, 0); todo.push::<Array<Nat>>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.FileMap: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.FileMap", c)),
         }
     }
 }
@@ -17133,12 +17246,13 @@ impl Obj<FileMap> {
 pub enum SourceInfo {}
 
 impl Shape for SourceInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 4, size } if size >= 40 => { todo.push::<SubstringRaw>(o, 0); todo.push::<Nat>(o, 1); todo.push::<SubstringRaw>(o, 2); todo.push::<Nat>(o, 3); Ok(()) }
             Ctor::Heap { tag: 1, objs: 2, size } if size >= 25 => { todo.push::<Nat>(o, 0); todo.push::<Nat>(o, 1); Ok(()) }
             Ctor::Scalar(2) => Ok(()),
-            c => Err(format!("a Lean.SourceInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.SourceInfo", c)),
         }
     }
 }
@@ -17352,13 +17466,14 @@ impl Obj<SourceInfo> {
 pub enum Syntax {}
 
 impl Shape for Syntax {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0) => Ok(()),
             Ctor::Heap { tag: 1, objs: 3, size } if size >= 32 => { todo.push::<SourceInfo>(o, 0); todo.push::<Name>(o, 1); todo.push::<Array<Syntax>>(o, 2); Ok(()) }
             Ctor::Heap { tag: 2, objs: 2, size } if size >= 24 => { todo.push::<SourceInfo>(o, 0); todo.push::<Str>(o, 1); Ok(()) }
             Ctor::Heap { tag: 3, objs: 4, size } if size >= 40 => { todo.push::<SourceInfo>(o, 0); todo.push::<SubstringRaw>(o, 1); todo.push::<Name>(o, 2); todo.push::<List<Preresolved>>(o, 3); Ok(()) }
-            c => Err(format!("a Lean.Syntax: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Syntax", c)),
         }
     }
 }
@@ -17643,11 +17758,12 @@ impl Obj<Syntax> {
 pub enum Preresolved {}
 
 impl Shape for Preresolved {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<Name>(o, 0); Ok(()) }
             Ctor::Heap { tag: 1, objs: 2, size } if size >= 24 => { todo.push::<Name>(o, 0); todo.push::<List<Str>>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Syntax.Preresolved: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Syntax.Preresolved", c)),
         }
     }
 }
@@ -17805,13 +17921,14 @@ impl Obj<Preresolved> {
 pub enum FirstTokens {}
 
 impl Shape for FirstTokens {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0) => Ok(()),
             Ctor::Scalar(1) => Ok(()),
             Ctor::Heap { tag: 2, objs: 1, size } if size >= 16 => { todo.push::<List<Str>>(o, 0); Ok(()) }
             Ctor::Heap { tag: 3, objs: 1, size } if size >= 16 => { todo.push::<List<Str>>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.Parser.FirstTokens: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Parser.FirstTokens", c)),
         }
     }
 }
@@ -17971,11 +18088,12 @@ impl Obj<FirstTokens> {
 pub enum IrDecl {}
 
 impl Shape for IrDecl {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 5, size } if size >= 48 => { todo.push::<Name>(o, 0); todo.push::<Array<IrParam>>(o, 1); todo.push::<IrType>(o, 2); todo.push::<IrFnBody>(o, 3); todo.push::<IrDeclInfo>(o, 4); Ok(()) }
             Ctor::Heap { tag: 1, objs: 4, size } if size >= 40 => { todo.push::<Name>(o, 0); todo.push::<Array<IrParam>>(o, 1); todo.push::<IrType>(o, 2); todo.push::<List<Any>>(o, 3); Ok(()) }
-            c => Err(format!("a Lean.IR.Decl: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.IR.Decl", c)),
         }
     }
 }
@@ -18217,10 +18335,11 @@ impl Obj<IrDecl> {
 pub enum IrParam {}
 
 impl Shape for IrParam {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 25 => { todo.push::<Nat>(o, 0); todo.push::<IrType>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.IR.Param: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.IR.Param", c)),
         }
     }
 }
@@ -18290,6 +18409,7 @@ impl Obj<IrParam> {
 pub enum IrType {}
 
 impl Shape for IrType {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0) => Ok(()),
@@ -18306,7 +18426,7 @@ impl Shape for IrType {
             Ctor::Heap { tag: 11, objs: 2, size } if size >= 24 => { todo.push::<Name>(o, 0); todo.push::<Array<IrType>>(o, 1); Ok(()) }
             Ctor::Scalar(12) => Ok(()),
             Ctor::Scalar(13) => Ok(()),
-            c => Err(format!("a Lean.IR.IRType: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.IR.IRType", c)),
         }
     }
 }
@@ -18574,6 +18694,7 @@ impl Obj<IrType> {
 pub enum IrFnBody {}
 
 impl Shape for IrFnBody {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 4, size } if size >= 40 => { todo.push::<Nat>(o, 0); todo.push::<IrType>(o, 1); todo.push::<IrExpr>(o, 2); todo.push::<IrFnBody>(o, 3); Ok(()) }
@@ -18589,7 +18710,7 @@ impl Shape for IrFnBody {
             Ctor::Heap { tag: 10, objs: 1, size } if size >= 16 => { todo.push::<IrArg>(o, 0); Ok(()) }
             Ctor::Heap { tag: 11, objs: 2, size } if size >= 24 => { todo.push::<Nat>(o, 0); todo.push::<Array<IrArg>>(o, 1); Ok(()) }
             Ctor::Scalar(12) => Ok(()),
-            c => Err(format!("a Lean.IR.FnBody: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.IR.FnBody", c)),
         }
     }
 }
@@ -19647,6 +19768,7 @@ impl Obj<IrFnBody> {
 pub enum IrExpr {}
 
 impl Shape for IrExpr {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<IrCtorInfo>(o, 0); todo.push::<Array<IrArg>>(o, 1); Ok(()) }
@@ -19662,7 +19784,7 @@ impl Shape for IrExpr {
             Ctor::Heap { tag: 10, objs: 1, size } if size >= 16 => { todo.push::<Nat>(o, 0); Ok(()) }
             Ctor::Heap { tag: 11, objs: 1, size } if size >= 16 => { todo.push::<IrLitVal>(o, 0); Ok(()) }
             Ctor::Heap { tag: 12, objs: 1, size } if size >= 16 => { todo.push::<Nat>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.IR.Expr: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.IR.Expr", c)),
         }
     }
 }
@@ -20519,11 +20641,12 @@ impl Obj<IrExpr> {
 pub enum IrArg {}
 
 impl Shape for IrArg {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<Nat>(o, 0); Ok(()) }
             Ctor::Scalar(1) => Ok(()),
-            c => Err(format!("a Lean.IR.Arg: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.IR.Arg", c)),
         }
     }
 }
@@ -20626,10 +20749,11 @@ impl Obj<IrArg> {
 pub enum IrCtorInfo {}
 
 impl Shape for IrCtorInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 5, size } if size >= 48 => { todo.push::<Name>(o, 0); todo.push::<Nat>(o, 1); todo.push::<Nat>(o, 2); todo.push::<Nat>(o, 3); todo.push::<Nat>(o, 4); Ok(()) }
-            c => Err(format!("a Lean.IR.CtorInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.IR.CtorInfo", c)),
         }
     }
 }
@@ -20735,11 +20859,12 @@ impl Obj<IrCtorInfo> {
 pub enum IrLitVal {}
 
 impl Shape for IrLitVal {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<Nat>(o, 0); Ok(()) }
             Ctor::Heap { tag: 1, objs: 1, size } if size >= 16 => { todo.push::<Str>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.IR.LitVal: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.IR.LitVal", c)),
         }
     }
 }
@@ -20883,11 +21008,12 @@ impl Obj<IrLitVal> {
 pub enum IrAlt {}
 
 impl Shape for IrAlt {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<IrCtorInfo>(o, 0); todo.push::<IrFnBody>(o, 1); Ok(()) }
             Ctor::Heap { tag: 1, objs: 1, size } if size >= 16 => { todo.push::<IrFnBody>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.IR.Alt: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.IR.Alt", c)),
         }
     }
 }
@@ -21048,10 +21174,11 @@ pub type IrDeclInfo = Opt<Name>;
 pub enum JsonNumber {}
 
 impl Shape for JsonNumber {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Any>(o, 0); todo.push::<Nat>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.JsonNumber: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.JsonNumber", c)),
         }
     }
 }
@@ -21115,6 +21242,7 @@ impl Obj<JsonNumber> {
 pub enum Json {}
 
 impl Shape for Json {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0) => Ok(()),
@@ -21123,7 +21251,7 @@ impl Shape for Json {
             Ctor::Heap { tag: 3, objs: 1, size } if size >= 16 => { todo.push::<Str>(o, 0); Ok(()) }
             Ctor::Heap { tag: 4, objs: 1, size } if size >= 16 => { todo.push::<Array<Json>>(o, 0); Ok(()) }
             Ctor::Heap { tag: 5, objs: 1, size } if size >= 16 => { todo.push::<TreeImpl<Str, Json>>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.Json: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Json", c)),
         }
     }
 }
@@ -21414,10 +21542,11 @@ impl Obj<Json> {
 pub enum MetaSimpCongrTheorem {}
 
 impl Shape for MetaSimpCongrTheorem {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 4, size } if size >= 40 => { todo.push::<Name>(o, 0); todo.push::<Name>(o, 1); todo.push::<Array<Nat>>(o, 2); todo.push::<Nat>(o, 3); Ok(()) }
-            c => Err(format!("a Lean.Meta.SimpCongrTheorem: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.SimpCongrTheorem", c)),
         }
     }
 }
@@ -21509,10 +21638,11 @@ impl Obj<MetaSimpCongrTheorem> {
 pub enum MetaMatchMatchEqns {}
 
 impl Shape for MetaMatchMatchEqns {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<Array<Name>>(o, 0); todo.push::<Name>(o, 1); todo.push::<MatcherInfo>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.Meta.Match.MatchEqns: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Match.MatchEqns", c)),
         }
     }
 }
@@ -21590,10 +21720,11 @@ impl Obj<MetaMatchMatchEqns> {
 pub enum DeclNameGenerator {}
 
 impl Shape for DeclNameGenerator {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<Name>(o, 0); todo.push::<Nat>(o, 1); todo.push::<List<Nat>>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.DeclNameGenerator: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.DeclNameGenerator", c)),
         }
     }
 }
@@ -21671,10 +21802,11 @@ impl Obj<DeclNameGenerator> {
 pub enum IOCancelToken {}
 
 impl Shape for IOCancelToken {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Any>(o, 0); todo.push::<StRef<Any>>(o, 1); Ok(()) }
-            c => Err(format!("a IO.CancelToken: {c}")),
+            c => Err(crate::verified::bad_shape("a IO.CancelToken", c)),
         }
     }
 }
@@ -21738,10 +21870,11 @@ impl Obj<IOCancelToken> {
 pub enum TermState {}
 
 impl Shape for TermState {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 7, size } if size >= 64 => { todo.push::<List<Name>>(o, 0); todo.push::<TreeImpl<MVarId, Any>>(o, 1); todo.push::<List<MVarId>>(o, 2); todo.push::<List<TermMVarErrorInfo>>(o, 3); todo.push::<List<TermLevelMVarErrorInfo>>(o, 4); todo.push::<TreeImpl<MVarId, Name>>(o, 5); todo.push::<List<Any>>(o, 6); Ok(()) }
-            c => Err(format!("a Lean.Elab.Term.State: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.Term.State", c)),
         }
     }
 }
@@ -21875,10 +22008,11 @@ impl Obj<TermState> {
 pub enum TacticContext {}
 
 impl Shape for TacticContext {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 17 => { todo.push::<Name>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.Elab.Tactic.Context: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.Tactic.Context", c)),
         }
     }
 }
@@ -21934,10 +22068,11 @@ impl Obj<TacticContext> {
 pub enum CommandContext {}
 
 impl Shape for CommandContext {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 10, size } if size >= 89 => { todo.push::<Str>(o, 0); todo.push::<FileMap>(o, 1); todo.push::<Nat>(o, 2); todo.push::<Nat>(o, 3); todo.push::<List<ElabMacroStackElem>>(o, 4); todo.push::<Opt<Name>>(o, 5); todo.push::<Nat>(o, 6); todo.push::<Syntax>(o, 7); todo.push::<Opt<Any>>(o, 8); todo.push::<Opt<IOCancelToken>>(o, 9); Ok(()) }
-            c => Err(format!("a Lean.Elab.Command.Context: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.Command.Context", c)),
         }
     }
 }
@@ -22119,10 +22254,11 @@ impl Obj<CommandContext> {
 pub enum CommandState {}
 
 impl Shape for CommandState {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 13, size } if size >= 112 => { todo.push::<Any>(o, 0); todo.push::<MessageLog>(o, 1); todo.push::<List<CommandScope>>(o, 2); todo.push::<TreeImpl<Name, Any>>(o, 3); todo.push::<Nat>(o, 4); todo.push::<Nat>(o, 5); todo.push::<NameGenerator>(o, 6); todo.push::<DeclNameGenerator>(o, 7); todo.push::<InfoState>(o, 8); todo.push::<Any>(o, 9); todo.push::<Array<Any>>(o, 10); todo.push::<Opt<Any>>(o, 11); todo.push::<Array<Any>>(o, 12); Ok(()) }
-            c => Err(format!("a Lean.Elab.Command.State: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.Command.State", c)),
         }
     }
 }
@@ -22340,10 +22476,11 @@ impl Obj<CommandState> {
 pub enum ElabAutoBoundImplicitContext {}
 
 impl Shape for ElabAutoBoundImplicitContext {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 17 => { todo.push::<PersistentArray<Expr>>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.Elab.AutoBoundImplicitContext: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.AutoBoundImplicitContext", c)),
         }
     }
 }
@@ -22399,10 +22536,11 @@ impl Obj<ElabAutoBoundImplicitContext> {
 pub enum LeapNativeLetRec {}
 
 impl Shape for LeapNativeLetRec {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 15, size } if size >= 128 => { todo.push::<Syntax>(o, 0); todo.push::<Expr>(o, 1); todo.push::<Array<Syntax>>(o, 2); todo.push::<Name>(o, 3); todo.push::<Name>(o, 4); todo.push::<Opt<Name>>(o, 5); todo.push::<LocalContext>(o, 6); todo.push::<Array<LocalInstance>>(o, 7); todo.push::<Expr>(o, 8); todo.push::<Expr>(o, 9); todo.push::<Expr>(o, 10); todo.push::<Syntax>(o, 11); todo.push::<Nat>(o, 12); todo.push::<Syntax>(o, 13); todo.push::<Opt<Syntax>>(o, 14); Ok(()) }
-            c => Err(format!("a Leap.NativeLetRec: {c}")),
+            c => Err(crate::verified::bad_shape("a Leap.NativeLetRec", c)),
         }
     }
 }
@@ -22648,10 +22786,11 @@ impl Obj<LeapNativeLetRec> {
 pub enum TermSavedState {}
 
 impl Shape for TermSavedState {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<MetaSavedState>(o, 0); todo.push::<TermState>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Elab.Term.SavedState: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.Term.SavedState", c)),
         }
     }
 }
@@ -22715,10 +22854,11 @@ impl Obj<TermSavedState> {
 pub enum MetaSavedState {}
 
 impl Shape for MetaSavedState {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Any>(o, 0); todo.push::<MetaState>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Meta.SavedState: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.SavedState", c)),
         }
     }
 }
@@ -22782,13 +22922,14 @@ impl Obj<MetaSavedState> {
 pub enum PendingOut {}
 
 impl Shape for PendingOut {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<Expr>(o, 0); todo.push::<Syntax>(o, 1); todo.push::<Opt<MessageData>>(o, 2); Ok(()) }
             Ctor::Heap { tag: 1, objs: 5, size } if size >= 48 => { todo.push::<Expr>(o, 0); todo.push::<Expr>(o, 1); todo.push::<Expr>(o, 2); todo.push::<Opt<Str>>(o, 3); todo.push::<Opt<Expr>>(o, 4); Ok(()) }
             Ctor::Heap { tag: 2, objs: 4, size } if size >= 41 => { todo.push::<Expr>(o, 0); todo.push::<Syntax>(o, 1); todo.push::<TacticMVarKind>(o, 2); todo.push::<TermSavedContext>(o, 3); Ok(()) }
             Ctor::Heap { tag: 3, objs: 3, size } if size >= 32 => { todo.push::<Expr>(o, 0); todo.push::<Syntax>(o, 1); todo.push::<TermSavedContext>(o, 2); Ok(()) }
-            c => Err(format!("a Leap.PendingOut: {c}")),
+            c => Err(crate::verified::bad_shape("a Leap.PendingOut", c)),
         }
     }
 }
@@ -23190,12 +23331,13 @@ impl Obj<PendingOut> {
 pub enum TacticMVarKind {}
 
 impl Shape for TacticMVarKind {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0) => Ok(()),
             Ctor::Heap { tag: 1, objs: 1, size } if size >= 16 => { todo.push::<Name>(o, 0); Ok(()) }
             Ctor::Heap { tag: 2, objs: 2, size } if size >= 24 => { todo.push::<Name>(o, 0); todo.push::<Name>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Elab.Term.TacticMVarKind: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.Term.TacticMVarKind", c)),
         }
     }
 }
@@ -23361,10 +23503,11 @@ impl Obj<TacticMVarKind> {
 pub enum PartialFixpointEqnInfo {}
 
 impl Shape for PartialFixpointEqnInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 8, size } if size >= 72 => { todo.push::<Name>(o, 0); todo.push::<List<Name>>(o, 1); todo.push::<Expr>(o, 2); todo.push::<Expr>(o, 3); todo.push::<Array<Name>>(o, 4); todo.push::<Name>(o, 5); todo.push::<ElabFixedParamPerms>(o, 6); todo.push::<Array<ElabPartialFixpointType>>(o, 7); Ok(()) }
-            c => Err(format!("a Lean.Elab.PartialFixpoint.EqnInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.PartialFixpoint.EqnInfo", c)),
         }
     }
 }
@@ -23512,12 +23655,13 @@ impl Obj<PartialFixpointEqnInfo> {
 pub enum ElabPartialFixpointType {}
 
 impl Shape for ElabPartialFixpointType {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, _todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0) => Ok(()),
             Ctor::Scalar(1) => Ok(()),
             Ctor::Scalar(2) => Ok(()),
-            c => Err(format!("a Lean.Elab.PartialFixpointType: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.PartialFixpointType", c)),
         }
     }
 }
@@ -23562,10 +23706,11 @@ impl Obj<ElabPartialFixpointType> {
 pub struct KeyedDeclsAttribute<T0>(PhantomData<fn() -> (T0, )>);
 
 impl<T0: Shape> Shape for KeyedDeclsAttribute<T0> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<Any>(o, 0); todo.push::<StRef<SMap<Name, List<KeyedAttributeEntry<T0>>>>>(o, 1); todo.push::<ScopedEnvExtension<KeyedOLeanEntry, KeyedAttributeEntry<T0>, Any>>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.KeyedDeclsAttribute: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.KeyedDeclsAttribute", c)),
         }
     }
 }
@@ -23643,10 +23788,11 @@ impl<T0> Obj<KeyedDeclsAttribute<T0>> {
 pub struct KeyedAttributeEntry<T0>(PhantomData<fn() -> (T0, )>);
 
 impl<T0: Shape> Shape for KeyedAttributeEntry<T0> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 25 => { todo.push::<KeyedOLeanEntry>(o, 0); todo.push::<T0>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.KeyedDeclsAttribute.AttributeEntry: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.KeyedDeclsAttribute.AttributeEntry", c)),
         }
     }
 }
@@ -23716,10 +23862,11 @@ impl<T0> Obj<KeyedAttributeEntry<T0>> {
 pub enum KeyedOLeanEntry {}
 
 impl Shape for KeyedOLeanEntry {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Name>(o, 0); todo.push::<Name>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.KeyedDeclsAttribute.OLeanEntry: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.KeyedDeclsAttribute.OLeanEntry", c)),
         }
     }
 }
@@ -23783,10 +23930,11 @@ impl Obj<KeyedOLeanEntry> {
 pub struct SMap<T0, T1>(PhantomData<fn() -> (T0, T1, )>);
 
 impl<T0: Shape, T1: Shape> Shape for SMap<T0, T1> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 25 => { todo.push::<HashMapRaw<T0, T1>>(o, 0); todo.push::<PersistentHashMap<T0, T1>>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.SMap: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.SMap", c)),
         }
     }
 }
@@ -23856,10 +24004,11 @@ impl<T0, T1> Obj<SMap<T0, T1>> {
 pub struct ScopedEnvExtension<T0, T1, T2>(PhantomData<fn() -> (T0, T1, T2, )>);
 
 impl<T0: Shape, T1: Shape, T2: Shape> Shape for ScopedEnvExtension<T0, T1, T2> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Any>(o, 0); todo.push::<PersistentEnvExtension<ScopedEntry<T0>, ScopedEntry<T1>, ScopedStateStack<T0, T1, T2>>>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.ScopedEnvExtension: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.ScopedEnvExtension", c)),
         }
     }
 }
@@ -23923,10 +24072,11 @@ impl<T0, T1, T2> Obj<ScopedEnvExtension<T0, T1, T2>> {
 pub struct PersistentEnvExtension<T0, T1, T2>(PhantomData<fn() -> (T0, T1, T2, )>);
 
 impl<T0: Shape, T1: Shape, T2: Shape> Shape for PersistentEnvExtension<T0, T1, T2> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 6, size } if size >= 56 => { todo.push::<EnvExtension<PersistentEnvExtensionState<T0, T2>>>(o, 0); todo.push::<Name>(o, 1); todo.push::<Any>(o, 2); todo.push::<Any>(o, 3); todo.push::<Any>(o, 4); todo.push::<Any>(o, 5); Ok(()) }
-            c => Err(format!("a Lean.PersistentEnvExtension: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.PersistentEnvExtension", c)),
         }
     }
 }
@@ -24046,6 +24196,7 @@ impl<T0, T1, T2> Obj<PersistentEnvExtension<T0, T1, T2>> {
 pub enum MetaTransparencyMode {}
 
 impl Shape for MetaTransparencyMode {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, _todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0) => Ok(()),
@@ -24054,7 +24205,7 @@ impl Shape for MetaTransparencyMode {
             Ctor::Scalar(3) => Ok(()),
             Ctor::Scalar(4) => Ok(()),
             Ctor::Scalar(5) => Ok(()),
-            c => Err(format!("a Lean.Meta.TransparencyMode: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.TransparencyMode", c)),
         }
     }
 }
@@ -24117,12 +24268,13 @@ impl Obj<MetaTransparencyMode> {
 pub enum MetaOccurrences {}
 
 impl Shape for MetaOccurrences {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0) => Ok(()),
             Ctor::Heap { tag: 1, objs: 1, size } if size >= 16 => { todo.push::<List<Nat>>(o, 0); Ok(()) }
             Ctor::Heap { tag: 2, objs: 1, size } if size >= 16 => { todo.push::<List<Nat>>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.Meta.Occurrences: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.Occurrences", c)),
         }
     }
 }
@@ -24274,10 +24426,11 @@ impl Obj<MetaOccurrences> {
 pub enum LeapNativeDiagnostics {}
 
 impl Shape for LeapNativeDiagnostics {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 5, size } if size >= 48 => { todo.push::<Array<Prod<Name, Nat>>>(o, 0); todo.push::<Array<Prod<Name, Nat>>>(o, 1); todo.push::<Array<Prod<Name, Nat>>>(o, 2); todo.push::<Array<Prod<Name, Nat>>>(o, 3); todo.push::<Array<Prod<Expr, MessageData>>>(o, 4); Ok(()) }
-            c => Err(format!("a Leap.NativeDiagnostics: {c}")),
+            c => Err(crate::verified::bad_shape("a Leap.NativeDiagnostics", c)),
         }
     }
 }
@@ -24383,10 +24536,11 @@ impl Obj<LeapNativeDiagnostics> {
 pub enum MacroContext {}
 
 impl Shape for MacroContext {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 6, size } if size >= 56 => { todo.push::<Any>(o, 0); todo.push::<Name>(o, 1); todo.push::<Nat>(o, 2); todo.push::<Nat>(o, 3); todo.push::<Nat>(o, 4); todo.push::<Syntax>(o, 5); Ok(()) }
-            c => Err(format!("a Lean.Macro.Context: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Macro.Context", c)),
         }
     }
 }
@@ -24506,10 +24660,11 @@ impl Obj<MacroContext> {
 pub enum MacroState {}
 
 impl Shape for MacroState {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<Nat>(o, 0); todo.push::<List<Prod<Name, Str>>>(o, 1); todo.push::<List<Name>>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.Macro.State: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Macro.State", c)),
         }
     }
 }
@@ -24587,11 +24742,12 @@ impl Obj<MacroState> {
 pub enum MacroException {}
 
 impl Shape for MacroException {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Syntax>(o, 0); todo.push::<Str>(o, 1); Ok(()) }
             Ctor::Scalar(1) => Ok(()),
-            c => Err(format!("a Lean.Macro.Exception: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Macro.Exception", c)),
         }
     }
 }
@@ -24708,10 +24864,11 @@ impl Obj<MacroException> {
 pub enum LeapDoControlResult {}
 
 impl Shape for LeapDoControlResult {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 28 => { todo.push::<Nat>(o, 0); todo.push::<Array<Name>>(o, 1); Ok(()) }
-            c => Err(format!("a Leap.DoControlResult: {c}")),
+            c => Err(crate::verified::bad_shape("a Leap.DoControlResult", c)),
         }
     }
 }
@@ -24799,13 +24956,14 @@ impl Obj<LeapDoControlResult> {
 pub enum LeapDoElemResult {}
 
 impl Shape for LeapDoElemResult {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Scalar(0) => Ok(()),
             Ctor::Scalar(1) => Ok(()),
             Ctor::Heap { tag: 2, objs: 1, size } if size >= 16 => { todo.push::<Expr>(o, 0); Ok(()) }
             Ctor::Heap { tag: 3, objs: 1, size } if size >= 16 => { todo.push::<KeyedAttributeEntry<Any>>(o, 0); Ok(()) }
-            c => Err(format!("a Leap.DoElemResult: {c}")),
+            c => Err(crate::verified::bad_shape("a Leap.DoElemResult", c)),
         }
     }
 }
@@ -24965,12 +25123,13 @@ impl Obj<LeapDoElemResult> {
 pub enum InfoTree {}
 
 impl Shape for InfoTree {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<PartialContextInfo>(o, 0); todo.push::<InfoTree>(o, 1); Ok(()) }
             Ctor::Heap { tag: 1, objs: 2, size } if size >= 24 => { todo.push::<Info>(o, 0); todo.push::<PersistentArray<InfoTree>>(o, 1); Ok(()) }
             Ctor::Heap { tag: 2, objs: 1, size } if size >= 16 => { todo.push::<MVarId>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.Elab.InfoTree: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.InfoTree", c)),
         }
     }
 }
@@ -25191,10 +25350,11 @@ impl Obj<InfoTree> {
 pub enum InfoState {}
 
 impl Shape for InfoState {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 33 => { todo.push::<PersistentHashMap<MVarId, InfoTree>>(o, 0); todo.push::<PersistentHashMap<MVarId, Any>>(o, 1); todo.push::<PersistentArray<InfoTree>>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.Elab.InfoState: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.InfoState", c)),
         }
     }
 }
@@ -25278,10 +25438,11 @@ impl Obj<InfoState> {
 pub enum SubstringRaw {}
 
 impl Shape for SubstringRaw {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<Str>(o, 0); todo.push::<Nat>(o, 1); todo.push::<Nat>(o, 2); Ok(()) }
-            c => Err(format!("a Substring.Raw: {c}")),
+            c => Err(crate::verified::bad_shape("a Substring.Raw", c)),
         }
     }
 }
@@ -25359,10 +25520,11 @@ impl Obj<SubstringRaw> {
 pub enum ParserError {}
 
 impl Shape for ParserError {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<Syntax>(o, 0); todo.push::<Str>(o, 1); todo.push::<List<Str>>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.Parser.Error: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Parser.Error", c)),
         }
     }
 }
@@ -25440,10 +25602,11 @@ impl Obj<ParserError> {
 pub enum SyntaxStack {}
 
 impl Shape for SyntaxStack {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Array<Syntax>>(o, 0); todo.push::<Nat>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Parser.SyntaxStack: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Parser.SyntaxStack", c)),
         }
     }
 }
@@ -25507,10 +25670,11 @@ impl Obj<SyntaxStack> {
 pub struct EnvExtension<T0>(PhantomData<fn() -> (T0, )>);
 
 impl<T0: Shape> Shape for EnvExtension<T0> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 4, size } if size >= 40 => { todo.push::<Nat>(o, 0); todo.push::<Any>(o, 1); todo.push::<Any>(o, 2); todo.push::<Opt<Any>>(o, 3); Ok(()) }
-            c => Err(format!("a Lean.EnvExtension: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.EnvExtension", c)),
         }
     }
 }
@@ -25602,10 +25766,11 @@ impl<T0> Obj<EnvExtension<T0>> {
 pub struct PersistentEnvExtensionState<T0, T1>(PhantomData<fn() -> (T0, T1, )>);
 
 impl<T0: Shape, T1: Shape> Shape for PersistentEnvExtensionState<T0, T1> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Array<Array<T0>>>(o, 0); todo.push::<T1>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.PersistentEnvExtensionState: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.PersistentEnvExtensionState", c)),
         }
     }
 }
@@ -25669,10 +25834,11 @@ impl<T0, T1> Obj<PersistentEnvExtensionState<T0, T1>> {
 pub struct ScopedStateStack<T0, T1, T2>(PhantomData<fn() -> (T0, T1, T2, )>);
 
 impl<T0: Shape, T1: Shape, T2: Shape> Shape for ScopedStateStack<T0, T1, T2> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<List<ScopedState<T2>>>(o, 0); todo.push::<SMap<Name, PersistentArray<T1>>>(o, 1); todo.push::<List<ScopedEntry<T0>>>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.ScopedEnvExtension.StateStack: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.ScopedEnvExtension.StateStack", c)),
         }
     }
 }
@@ -25750,10 +25916,11 @@ impl<T0, T1, T2> Obj<ScopedStateStack<T0, T1, T2>> {
 pub struct ScopedState<T0>(PhantomData<fn() -> (T0, )>);
 
 impl<T0: Shape> Shape for ScopedState<T0> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 25 => { todo.push::<T0>(o, 0); todo.push::<TreeImpl<Name, Any>>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.ScopedEnvExtension.State: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.ScopedEnvExtension.State", c)),
         }
     }
 }
@@ -25823,10 +25990,11 @@ impl<T0> Obj<ScopedState<T0>> {
 pub struct LeanOption<T0>(PhantomData<fn() -> (T0, )>);
 
 impl<T0: Shape> Shape for LeanOption<T0> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Name>(o, 0); todo.push::<T0>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Option: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Option", c)),
         }
     }
 }
@@ -25890,10 +26058,11 @@ impl<T0> Obj<LeanOption<T0>> {
 pub enum LeapLakeSetup {}
 
 impl Shape for LeapLakeSetup {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<Array<Any>>(o, 0); todo.push::<Options>(o, 1); todo.push::<Opt<Str>>(o, 2); Ok(()) }
-            c => Err(format!("a Leap.LakeSetup: {c}")),
+            c => Err(crate::verified::bad_shape("a Leap.LakeSetup", c)),
         }
     }
 }
@@ -25971,10 +26140,11 @@ impl Obj<LeapLakeSetup> {
 pub enum TraceElem {}
 
 impl Shape for TraceElem {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Syntax>(o, 0); todo.push::<MessageData>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.TraceElem: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.TraceElem", c)),
         }
     }
 }
@@ -26038,11 +26208,12 @@ impl Obj<TraceElem> {
 pub enum StructFieldDefault {}
 
 impl Shape for StructFieldDefault {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<Expr>(o, 0); Ok(()) }
             Ctor::Heap { tag: 1, objs: 1, size } if size >= 16 => { todo.push::<Expr>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.Elab.Command.Structure.StructFieldDefault: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.Command.Structure.StructFieldDefault", c)),
         }
     }
 }
@@ -26186,13 +26357,14 @@ impl Obj<StructFieldDefault> {
 pub enum LeapTraceField {}
 
 impl Shape for LeapTraceField {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<Syntax>(o, 0); Ok(()) }
             Ctor::Heap { tag: 1, objs: 3, size } if size >= 32 => { todo.push::<Syntax>(o, 0); todo.push::<Name>(o, 1); todo.push::<Name>(o, 2); Ok(()) }
             Ctor::Heap { tag: 2, objs: 1, size } if size >= 16 => { todo.push::<Expr>(o, 0); Ok(()) }
             Ctor::Heap { tag: 3, objs: 2, size } if size >= 24 => { todo.push::<Syntax>(o, 0); todo.push::<Array<Expr>>(o, 1); Ok(()) }
-            c => Err(format!("a Leap.TraceField: {c}")),
+            c => Err(crate::verified::bad_shape("a Leap.TraceField", c)),
         }
     }
 }
@@ -26476,6 +26648,7 @@ impl Obj<LeapTraceField> {
 pub enum LeapStructureTracePart {}
 
 impl Shape for LeapStructureTracePart {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<Str>(o, 0); Ok(()) }
@@ -26496,7 +26669,7 @@ impl Shape for LeapStructureTracePart {
             Ctor::Heap { tag: 15, objs: 1, size } if size >= 16 => { todo.push::<Any>(o, 0); Ok(()) }
             Ctor::Heap { tag: 16, objs: 1, size } if size >= 16 => { todo.push::<Array<Syntax>>(o, 0); Ok(()) }
             Ctor::Heap { tag: 17, objs: 1, size } if size >= 16 => { todo.push::<Expr>(o, 0); Ok(()) }
-            c => Err(format!("a Leap.StructureTracePart: {c}")),
+            c => Err(crate::verified::bad_shape("a Leap.StructureTracePart", c)),
         }
     }
 }
@@ -27444,10 +27617,11 @@ impl Obj<LeapStructureTracePart> {
 pub enum LeapNativeTraceNode {}
 
 impl Shape for LeapNativeTraceNode {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 4, size } if size >= 41 => { todo.push::<Opt<Expr>>(o, 0); todo.push::<Nat>(o, 1); todo.push::<Nat>(o, 2); todo.push::<Array<TraceElem>>(o, 3); Ok(()) }
-            c => Err(format!("a Leap.NativeTraceNode: {c}")),
+            c => Err(crate::verified::bad_shape("a Leap.NativeTraceNode", c)),
         }
     }
 }
@@ -27545,10 +27719,11 @@ impl Obj<LeapNativeTraceNode> {
 pub enum LeapInstanceViewChange {}
 
 impl Shape for LeapInstanceViewChange {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 5, size } if size >= 48 => { todo.push::<Array<Prod<Array<Str>, Array<Prod<Name, Prod<Nat, Array<Nat>>>>>>>(o, 0); todo.push::<Array<Name>>(o, 1); todo.push::<Array<Name>>(o, 2); todo.push::<Array<Name>>(o, 3); todo.push::<Array<Name>>(o, 4); Ok(()) }
-            c => Err(format!("a Leap.InstanceViewChange: {c}")),
+            c => Err(crate::verified::bad_shape("a Leap.InstanceViewChange", c)),
         }
     }
 }
@@ -27654,12 +27829,13 @@ impl Obj<LeapInstanceViewChange> {
 pub struct DataTrie<T0>(PhantomData<fn() -> (T0, )>);
 
 impl<T0: Shape> Shape for DataTrie<T0> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<Opt<T0>>(o, 0); Ok(()) }
             Ctor::Heap { tag: 1, objs: 2, size } if size >= 25 => { todo.push::<Opt<T0>>(o, 0); todo.push::<DataTrie<T0>>(o, 1); Ok(()) }
             Ctor::Heap { tag: 2, objs: 3, size } if size >= 32 => { todo.push::<Opt<T0>>(o, 0); todo.push::<crate::containers::ByteArray>(o, 1); todo.push::<Array<DataTrie<T0>>>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.Data.Trie: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Data.Trie", c)),
         }
     }
 }
@@ -27900,10 +28076,11 @@ impl<T0> Obj<DataTrie<T0>> {
 pub enum KernelEnvironment {}
 
 impl Shape for KernelEnvironment {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 6, size } if size >= 57 => { todo.push::<SMap<Name, ConstantInfo>>(o, 0); todo.push::<Any>(o, 1); todo.push::<HashMapRaw<Name, Nat>>(o, 2); todo.push::<Array<Any>>(o, 3); todo.push::<Array<Any>>(o, 4); todo.push::<EnvironmentHeader>(o, 5); Ok(()) }
-            c => Err(format!("a Lean.Kernel.Environment: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Kernel.Environment", c)),
         }
     }
 }
@@ -28029,10 +28206,11 @@ impl Obj<KernelEnvironment> {
 pub enum EnvironmentHeader {}
 
 impl Shape for EnvironmentHeader {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 7, size } if size >= 69 => { todo.push::<Name>(o, 0); todo.push::<Array<Import>>(o, 1); todo.push::<Array<Any>>(o, 2); todo.push::<Array<EffectiveImport>>(o, 3); todo.push::<HashMapRaw<Name, Nat>>(o, 4); todo.push::<Array<EffectiveImport>>(o, 5); todo.push::<Array<ModuleData>>(o, 6); Ok(()) }
-            c => Err(format!("a Lean.EnvironmentHeader: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.EnvironmentHeader", c)),
         }
     }
 }
@@ -28178,6 +28356,7 @@ impl Obj<EnvironmentHeader> {
 pub enum LazyDiscrKey {}
 
 impl Shape for LazyDiscrKey {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Name>(o, 0); todo.push::<Nat>(o, 1); Ok(()) }
@@ -28187,7 +28366,7 @@ impl Shape for LazyDiscrKey {
             Ctor::Scalar(4) => Ok(()),
             Ctor::Scalar(5) => Ok(()),
             Ctor::Heap { tag: 6, objs: 3, size } if size >= 32 => { todo.push::<Name>(o, 0); todo.push::<Nat>(o, 1); todo.push::<Nat>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.Meta.LazyDiscrTree.Key: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.LazyDiscrTree.Key", c)),
         }
     }
 }
@@ -28512,10 +28691,11 @@ pub type LazyMatchResult<T0> = Array<Array<Array<T0>>>;
 pub struct LazyPreDiscrTree<T0>(PhantomData<fn() -> (T0, )>);
 
 impl<T0: Shape> Shape for LazyPreDiscrTree<T0> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<HashMapRaw<LazyDiscrKey, Nat>>(o, 0); todo.push::<Array<Array<Prod<Array<Expr>, Prod<Prod<LocalContext, Array<LocalInstance>>, T0>>>>>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Meta.LazyDiscrTree.PreDiscrTree: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.LazyDiscrTree.PreDiscrTree", c)),
         }
     }
 }
@@ -28582,10 +28762,11 @@ pub type LazyImportData = StRef<Array<LazyImportFailure>>;
 pub enum LazyImportCache {}
 
 impl Shape for LazyImportCache {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<NameGenerator>(o, 0); todo.push::<CoreCache>(o, 1); todo.push::<Any>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.Meta.LazyDiscrTree.Cache: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.LazyDiscrTree.Cache", c)),
         }
     }
 }
@@ -28663,10 +28844,11 @@ impl Obj<LazyImportCache> {
 pub enum LazyImportFailure {}
 
 impl Shape for LazyImportFailure {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<Name>(o, 0); todo.push::<Name>(o, 1); todo.push::<Any>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.Meta.LazyDiscrTree.ImportFailure: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.LazyDiscrTree.ImportFailure", c)),
         }
     }
 }
@@ -28744,10 +28926,11 @@ impl Obj<LazyImportFailure> {
 pub struct LazyDiscrTree<T0>(PhantomData<fn() -> (T0, )>);
 
 impl<T0: Shape> Shape for LazyDiscrTree<T0> {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Array<Any>>(o, 0); todo.push::<HashMapRaw<LazyDiscrKey, Nat>>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Meta.LazyDiscrTree: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Meta.LazyDiscrTree", c)),
         }
     }
 }
@@ -28811,10 +28994,11 @@ impl<T0> Obj<LazyDiscrTree<T0>> {
 pub enum EffectiveImport {}
 
 impl Shape for EffectiveImport {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 18 => { todo.push::<Import>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.EffectiveImport: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.EffectiveImport", c)),
         }
     }
 }
@@ -28876,10 +29060,11 @@ impl Obj<EffectiveImport> {
 pub enum ParserExtensionState {}
 
 impl Shape for ParserExtensionState {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<DataTrie<Str>>(o, 0); todo.push::<PersistentHashMap<Name, Any>>(o, 1); todo.push::<PersistentHashMap<Name, ParserCategory>>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.Parser.ParserExtension.State: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Parser.ParserExtension.State", c)),
         }
     }
 }
@@ -28957,13 +29142,14 @@ impl Obj<ParserExtensionState> {
 pub enum ParserExtensionEntry {}
 
 impl Shape for ParserExtensionEntry {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<Str>(o, 0); Ok(()) }
             Ctor::Heap { tag: 1, objs: 1, size } if size >= 16 => { todo.push::<Name>(o, 0); Ok(()) }
             Ctor::Heap { tag: 2, objs: 2, size } if size >= 25 => { todo.push::<Name>(o, 0); todo.push::<Name>(o, 1); Ok(()) }
             Ctor::Heap { tag: 3, objs: 4, size } if size >= 41 => { todo.push::<Name>(o, 0); todo.push::<Name>(o, 1); todo.push::<Any>(o, 2); todo.push::<Nat>(o, 3); Ok(()) }
-            c => Err(format!("a Lean.Parser.ParserExtension.Entry: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Parser.ParserExtension.Entry", c)),
         }
     }
 }
@@ -29273,10 +29459,11 @@ impl Obj<ParserExtensionEntry> {
 pub enum ParserCategory {}
 
 impl Shape for ParserCategory {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 33 => { todo.push::<Name>(o, 0); todo.push::<PersistentHashMap<Name, Any>>(o, 1); todo.push::<PrattParsingTables>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.Parser.ParserCategory: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Parser.ParserCategory", c)),
         }
     }
 }
@@ -29360,10 +29547,11 @@ impl Obj<ParserCategory> {
 pub enum PrattParsingTables {}
 
 impl Shape for PrattParsingTables {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 4, size } if size >= 40 => { todo.push::<TreeImpl<Name, List<Prod<Any, Nat>>>>(o, 0); todo.push::<List<Prod<Any, Nat>>>(o, 1); todo.push::<TreeImpl<Name, List<Prod<Any, Nat>>>>(o, 2); todo.push::<List<Prod<Any, Nat>>>(o, 3); Ok(()) }
-            c => Err(format!("a Lean.Parser.PrattParsingTables: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Parser.PrattParsingTables", c)),
         }
     }
 }
@@ -29455,6 +29643,7 @@ impl Obj<PrattParsingTables> {
 pub enum Info {}
 
 impl Shape for Info {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<TacticInfo>(o, 0); Ok(()) }
@@ -29474,7 +29663,7 @@ impl Shape for Info {
             Ctor::Heap { tag: 14, objs: 1, size } if size >= 16 => { todo.push::<ElabInfo>(o, 0); Ok(()) }
             Ctor::Heap { tag: 15, objs: 1, size } if size >= 16 => { todo.push::<ElabInfo>(o, 0); Ok(()) }
             Ctor::Heap { tag: 16, objs: 1, size } if size >= 16 => { todo.push::<Any>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.Elab.Info: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.Info", c)),
         }
     }
 }
@@ -30353,10 +30542,11 @@ impl Obj<Info> {
 pub enum TermInfo {}
 
 impl Shape for TermInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 4, size } if size >= 42 => { todo.push::<ElabInfo>(o, 0); todo.push::<LocalContext>(o, 1); todo.push::<Opt<Expr>>(o, 2); todo.push::<Expr>(o, 3); Ok(()) }
-            c => Err(format!("a Lean.Elab.TermInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.TermInfo", c)),
         }
     }
 }
@@ -30460,10 +30650,11 @@ impl Obj<TermInfo> {
 pub enum PartialTermInfo {}
 
 impl Shape for PartialTermInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<ElabInfo>(o, 0); todo.push::<LocalContext>(o, 1); todo.push::<Opt<Expr>>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.Elab.PartialTermInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.PartialTermInfo", c)),
         }
     }
 }
@@ -30544,10 +30735,11 @@ pub type CommandInfo = ElabInfo;
 pub enum TacticInfo {}
 
 impl Shape for TacticInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 5, size } if size >= 48 => { todo.push::<ElabInfo>(o, 0); todo.push::<MetavarContext>(o, 1); todo.push::<List<MVarId>>(o, 2); todo.push::<MetavarContext>(o, 3); todo.push::<List<MVarId>>(o, 4); Ok(()) }
-            c => Err(format!("a Lean.Elab.TacticInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.TacticInfo", c)),
         }
     }
 }
@@ -30653,10 +30845,11 @@ impl Obj<TacticInfo> {
 pub enum MacroExpansionInfo {}
 
 impl Shape for MacroExpansionInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<LocalContext>(o, 0); todo.push::<Syntax>(o, 1); todo.push::<Syntax>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.Elab.MacroExpansionInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.MacroExpansionInfo", c)),
         }
     }
 }
@@ -30734,10 +30927,11 @@ impl Obj<MacroExpansionInfo> {
 pub enum FieldInfo {}
 
 impl Shape for FieldInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 5, size } if size >= 48 => { todo.push::<Name>(o, 0); todo.push::<Name>(o, 1); todo.push::<LocalContext>(o, 2); todo.push::<Expr>(o, 3); todo.push::<Syntax>(o, 4); Ok(()) }
-            c => Err(format!("a Lean.Elab.FieldInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.FieldInfo", c)),
         }
     }
 }
@@ -30846,6 +31040,7 @@ pub type FieldRedeclInfo = Syntax;
 pub enum CompletionInfo {}
 
 impl Shape for CompletionInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<TermInfo>(o, 0); todo.push::<Opt<Expr>>(o, 1); Ok(()) }
@@ -30857,7 +31052,7 @@ impl Shape for CompletionInfo {
             Ctor::Heap { tag: 6, objs: 2, size } if size >= 24 => { todo.push::<Syntax>(o, 0); todo.push::<Syntax>(o, 1); Ok(()) }
             Ctor::Heap { tag: 7, objs: 3, size } if size >= 33 => { todo.push::<Syntax>(o, 0); todo.push::<Opt<Name>>(o, 1); todo.push::<List<Str>>(o, 2); Ok(()) }
             Ctor::Heap { tag: 8, objs: 1, size } if size >= 16 => { todo.push::<Syntax>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.Elab.CompletionInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.CompletionInfo", c)),
         }
     }
 }
@@ -31538,10 +31733,11 @@ impl Obj<CompletionInfo> {
 pub enum ErrorNameInfo {}
 
 impl Shape for ErrorNameInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Syntax>(o, 0); todo.push::<Name>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Elab.ErrorNameInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.ErrorNameInfo", c)),
         }
     }
 }
@@ -31605,10 +31801,11 @@ impl Obj<ErrorNameInfo> {
 pub enum FVarAliasInfo {}
 
 impl Shape for FVarAliasInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<Name>(o, 0); todo.push::<FVarId>(o, 1); todo.push::<FVarId>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.Elab.FVarAliasInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.FVarAliasInfo", c)),
         }
     }
 }
@@ -31686,10 +31883,11 @@ impl Obj<FVarAliasInfo> {
 pub enum CustomInfo {}
 
 impl Shape for CustomInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Syntax>(o, 0); todo.push::<Any>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Elab.CustomInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.CustomInfo", c)),
         }
     }
 }
@@ -31753,10 +31951,11 @@ impl Obj<CustomInfo> {
 pub enum UserWidgetInfo {}
 
 impl Shape for UserWidgetInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<WidgetInstance>(o, 0); todo.push::<Syntax>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Elab.UserWidgetInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.UserWidgetInfo", c)),
         }
     }
 }
@@ -31820,10 +32019,11 @@ impl Obj<UserWidgetInfo> {
 pub enum DelabTermInfo {}
 
 impl Shape for DelabTermInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 33 => { todo.push::<TermInfo>(o, 0); todo.push::<Opt<Any>>(o, 1); todo.push::<Opt<Any>>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.Elab.DelabTermInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.DelabTermInfo", c)),
         }
     }
 }
@@ -31907,12 +32107,13 @@ impl Obj<DelabTermInfo> {
 pub enum PartialContextInfo {}
 
 impl Shape for PartialContextInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<CommandContextInfo>(o, 0); Ok(()) }
             Ctor::Heap { tag: 1, objs: 1, size } if size >= 16 => { todo.push::<Name>(o, 0); Ok(()) }
             Ctor::Heap { tag: 2, objs: 1, size } if size >= 16 => { todo.push::<Array<Expr>>(o, 0); Ok(()) }
-            c => Err(format!("a Lean.Elab.PartialContextInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.PartialContextInfo", c)),
         }
     }
 }
@@ -32105,10 +32306,11 @@ impl Obj<PartialContextInfo> {
 pub enum ContextInfo {}
 
 impl Shape for ContextInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<CommandContextInfo>(o, 0); todo.push::<Opt<Name>>(o, 1); todo.push::<Array<Expr>>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.Elab.ContextInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.ContextInfo", c)),
         }
     }
 }
@@ -32189,10 +32391,11 @@ pub type BodyInfo = Opt<Expr>;
 pub enum InlayHint {}
 
 impl Shape for InlayHint {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<Any>(o, 0); todo.push::<LocalContext>(o, 1); todo.push::<Any>(o, 2); Ok(()) }
-            c => Err(format!("a Lean.Elab.InlayHint: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.InlayHint", c)),
         }
     }
 }
@@ -32270,10 +32473,11 @@ impl Obj<InlayHint> {
 pub enum ElabInfo {}
 
 impl Shape for ElabInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<Name>(o, 0); todo.push::<Syntax>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Elab.ElabInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.ElabInfo", c)),
         }
     }
 }
@@ -32337,10 +32541,11 @@ impl Obj<ElabInfo> {
 pub enum CommandContextInfo {}
 
 impl Shape for CommandContextInfo {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 8, size } if size >= 72 => { todo.push::<Any>(o, 0); todo.push::<Opt<Any>>(o, 1); todo.push::<FileMap>(o, 2); todo.push::<MetavarContext>(o, 3); todo.push::<Options>(o, 4); todo.push::<Name>(o, 5); todo.push::<List<OpenDecl>>(o, 6); todo.push::<NameGenerator>(o, 7); Ok(()) }
-            c => Err(format!("a Lean.Elab.CommandContextInfo: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Elab.CommandContextInfo", c)),
         }
     }
 }
@@ -32488,10 +32693,11 @@ impl Obj<CommandContextInfo> {
 pub enum WidgetInstance {}
 
 impl Shape for WidgetInstance {
+    #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
             Ctor::Heap { tag: 0, objs: 2, size } if size >= 32 => { todo.push::<Name>(o, 0); todo.push::<Any>(o, 1); Ok(()) }
-            c => Err(format!("a Lean.Widget.WidgetInstance: {c}")),
+            c => Err(crate::verified::bad_shape("a Lean.Widget.WidgetInstance", c)),
         }
     }
 }

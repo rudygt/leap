@@ -132,6 +132,20 @@ enum Form {
     ExprIs(u8),
     /// `Lean.Expr.isAtomic` on non-external expressions.
     ExprIsAtomic,
+    /// `Lean.Expr.mkData` for small `looseBVarRange`.
+    ExprMkData,
+    /// `Lean.Level.mkData` for small `depth`.
+    LevelMkData,
+    /// `Lean.Level.beq`: pointer equality and non-external hash/zero inequality inline.
+    LevelBeq,
+    /// `Lean.Expr.hasLooseBVar`: fast reject when `i >= looseBVarRange` on non-external expressions.
+    ExprHasLooseBVar,
+    /// `Array.pop` on an exclusive array.
+    ArrayPop,
+    /// `Array.mkEmpty` / `Array.emptyWithCapacity` for small capacities (`<= 61`).
+    ArrayMkEmpty,
+    /// `ST.Prim.Ref.ptrEq`: pointer equality.
+    RefPtrEq,
     /// A form that runs in place of a host replacement (`Bi::for_host`), as the interpreter runs it.
     Host(Bi),
 }
@@ -148,8 +162,12 @@ impl Form {
             Form::Bi(Bi::ArraySize | Bi::ArrayUSize | Bi::Get { .. }) | Form::PtrAddr | Form::NameEq | Form::ExprEqv | Form::StrEq
             | Form::StrNext | Form::StrGet | Form::StrAtEnd | Form::RefGet | Form::RefTake | Form::GetD { .. }
             | Form::BytesSize { .. } | Form::ByteGet { string: false, .. }
-            | Form::NameHash { .. } | Form::ExprHash | Form::ExprHas { .. } | Form::ExprIs(_) | Form::ExprIsAtomic => "B",
+            | Form::NameHash { .. } | Form::ExprHash | Form::ExprHas { .. } | Form::ExprIs(_) | Form::ExprIsAtomic
+            | Form::LevelBeq | Form::ExprHasLooseBVar | Form::ArrayMkEmpty | Form::RefPtrEq => "B",
             Form::ByteGet { string: true, .. } => "bo-",
+            Form::ExprMkData => "-o-----",
+            Form::LevelMkData => "-o--",
+            Form::ArrayPop => "-o",
             Form::Push => "-oo",
             Form::RefPut | Form::RefSwap => "--bo-",
             Form::Set { .. } => "-o-o",
@@ -190,6 +208,13 @@ fn inline_form(name: &str, nargs: usize) -> Option<Form> {
         "Lean.Expr.isMData" if nargs == 1 => return Some(Form::ExprIs(10)),
         "Lean.Expr.isProj" if nargs == 1 => return Some(Form::ExprIs(11)),
         "Lean.Expr.isAtomic" if nargs == 1 => return Some(Form::ExprIsAtomic),
+        "Lean.Expr.mkData" if nargs == 7 => return Some(Form::ExprMkData),
+        "Lean.Level.mkData" if nargs == 4 => return Some(Form::LevelMkData),
+        "Lean.Level.beq" if nargs == 2 => return Some(Form::LevelBeq),
+        "Lean.Expr.hasLooseBVar" if nargs == 2 => return Some(Form::ExprHasLooseBVar),
+        "Array.pop" if nargs == 2 => return Some(Form::ArrayPop),
+        "Array.mkEmpty" | "Array.emptyWithCapacity" if nargs == 2 && !CHECKED && !lean_rt::native::HEAP_CHECK => return Some(Form::ArrayMkEmpty),
+        "ST.Prim.Ref.ptrEq" if nargs == 5 => return Some(Form::RefPtrEq),
         "Lean.Expr.eqv" | "Lean.Expr.equal" if nargs == 2 => return Some(Form::ExprEqv),
         "String.Pos.Raw.next" | "String.Internal.next" if nargs == 2 => return Some(Form::StrNext),
         "String.Pos.Raw.next'" | "String.Pos.next" if nargs == 3 => return Some(Form::StrNext),
@@ -895,7 +920,7 @@ impl Fun<'_> {
     /// An inline form on objects (or `mixHash`) on argument words `vs`, calling slot `k` where it does not apply.
     fn inline_obj(&mut self, form: Form, k: u32, vs: &[String]) -> String {
         match form {
-            Form::Push | Form::Set { .. } => self.checked_array(&vs[1]),
+            Form::Push | Form::Set { .. } | Form::ArrayPop => self.checked_array(&vs[1]),
             Form::GetD { .. } => self.checked_array(&vs[2]),
             _ => {}
         }
@@ -1183,6 +1208,247 @@ impl Fun<'_> {
                 return v;
             }
             Form::MixHash => return self.mix_hash(&vs[0], &vs[1]),
+            Form::RefPtrEq => {
+                let c = self.t();
+                self.line(&format!("{c} = icmp eq i64 {}, {}", vs[2], vs[3]));
+                let r = self.t();
+                self.line(&format!("{r} = zext i1 {c} to i64"));
+                return r;
+            }
+            Form::LevelBeq => {
+                let (a, b) = (&vs[0], &vs[1]);
+                let (check_sc, one_sc, check_ext, hashes, call, done) = (self.l(), self.l(), self.l(), self.l(), self.l(), self.l());
+                let entry = self.cur();
+                let same = self.t();
+                self.line(&format!("{same} = icmp eq i64 {a}, {b}"));
+                self.line(&format!("br i1 {same}, label %{done}, label %{check_sc}"));
+                self.begin(&check_sc);
+                let ab = self.t();
+                self.line(&format!("{ab} = or i64 {a}, {b}"));
+                let any_sc = self.is_scalar(&ab);
+                self.line(&format!("br i1 {any_sc}, label %{one_sc}, label %{check_ext}"));
+                self.begin(&one_sc);
+                let a_sc = self.is_scalar(a);
+                let other = self.t();
+                self.line(&format!("{other} = select i1 {a_sc}, i64 {b}, i64 {a}"));
+                let o_ext = self.is_external(&other);
+                let one_sc_end = self.cur();
+                self.line(&format!("br i1 {o_ext}, label %{call}, label %{done}"));
+                self.begin(&check_ext);
+                let ea = self.is_external(a);
+                let eb = self.is_external(b);
+                let either_ext = self.t();
+                self.line(&format!("{either_ext} = or i1 {ea}, {eb}"));
+                self.line(&format!("br i1 {either_ext}, label %{call}, label %{hashes}"));
+                self.begin(&hashes);
+                let da = self.expr_data(a);
+                let db = self.expr_data(b);
+                let ha = self.t();
+                let hb = self.t();
+                self.line(&format!("{ha} = trunc i64 {da} to i32"));
+                self.line(&format!("{hb} = trunc i64 {db} to i32"));
+                let equal = self.t();
+                self.line(&format!("{equal} = icmp eq i32 {ha}, {hb}"));
+                let hashes_end = self.cur();
+                self.line(&format!("br i1 {equal}, label %{call}, label %{done}"));
+                self.begin(&call);
+                let r = self.call_slot(k, vs, false);
+                let call_end = self.cur();
+                self.line(&format!("br label %{done}"));
+                self.begin(&done);
+                let v = self.t();
+                self.line(&format!("{v} = phi i64 [ 1, %{entry} ], [ 0, %{one_sc_end} ], [ 0, %{hashes_end} ], [ {r}, %{call_end} ]"));
+                return v;
+            }
+            Form::ExprHasLooseBVar => {
+                let (e, idx) = (&vs[0], &vs[1]);
+                let (check_ext, check_range, call, done) = (self.l(), self.l(), self.l(), self.l());
+                let is_sc = self.is_scalar(idx);
+                self.line(&format!("br i1 {is_sc}, label %{check_ext}, label %{call}, !prof !2"));
+                self.begin(&check_ext);
+                let ext = self.is_external(e);
+                self.line(&format!("br i1 {ext}, label %{call}, label %{check_range}, !prof !1"));
+                self.begin(&check_range);
+                let d = self.expr_data(e);
+                let range = self.t();
+                self.line(&format!("{range} = lshr i64 {d}, 44"));
+                let i = self.unbx(idx);
+                let oob = self.t();
+                self.line(&format!("{oob} = icmp uge i64 {i}, {range}"));
+                let range_end = self.cur();
+                self.line(&format!("br i1 {oob}, label %{done}, label %{call}"));
+                self.begin(&call);
+                let r = self.call_slot(k, vs, false);
+                let call_end = self.cur();
+                self.line(&format!("br label %{done}"));
+                self.begin(&done);
+                return self.phi(("0", &range_end), (&r, &call_end));
+            }
+            Form::ExprMkData => {
+                let (h, range, depth, fvar, mvar, lmvar, param) = (&vs[0], &vs[1], &vs[2], &vs[3], &vs[4], &vs[5], &vs[6]);
+                let (check_r, fast, slow, done) = (self.l(), self.l(), self.l(), self.l());
+                let is_sc = self.is_scalar(range);
+                self.line(&format!("br i1 {is_sc}, label %{check_r}, label %{slow}, !prof !2"));
+                self.begin(&check_r);
+                let r = self.unbx(range);
+                let ok_r = self.t();
+                self.line(&format!("{ok_r} = icmp ule i64 {r}, 1048575"));
+                self.line(&format!("br i1 {ok_r}, label %{fast}, label %{slow}, !prof !2"));
+                self.begin(&fast);
+                let h32 = self.t();
+                self.line(&format!("{h32} = and i64 {h}, 4294967295"));
+                let d32 = self.t();
+                self.line(&format!("{d32} = and i64 {depth}, 4294967295"));
+                let dgt = self.t();
+                self.line(&format!("{dgt} = icmp ugt i64 {d32}, 255"));
+                let dcap = self.t();
+                self.line(&format!("{dcap} = select i1 {dgt}, i64 255, i64 {d32}"));
+                let ds = self.t();
+                self.line(&format!("{ds} = shl i64 {dcap}, 32"));
+                let fs = self.t();
+                self.line(&format!("{fs} = shl i64 {fvar}, 40"));
+                let ms = self.t();
+                self.line(&format!("{ms} = shl i64 {mvar}, 41"));
+                let lms = self.t();
+                self.line(&format!("{lms} = shl i64 {lmvar}, 42"));
+                let ps = self.t();
+                self.line(&format!("{ps} = shl i64 {param}, 43"));
+                let rs = self.t();
+                self.line(&format!("{rs} = shl i64 {r}, 44"));
+                let o1 = self.t();
+                let o2 = self.t();
+                let o3 = self.t();
+                let o4 = self.t();
+                let o5 = self.t();
+                let o6 = self.t();
+                self.line(&format!("{o1} = or i64 {h32}, {ds}"));
+                self.line(&format!("{o2} = or i64 {o1}, {fs}"));
+                self.line(&format!("{o3} = or i64 {o2}, {ms}"));
+                self.line(&format!("{o4} = or i64 {o3}, {lms}"));
+                self.line(&format!("{o5} = or i64 {o4}, {ps}"));
+                self.line(&format!("{o6} = or i64 {o5}, {rs}"));
+                self.line(&format!("br label %{done}"));
+                self.begin(&slow);
+                let s = self.call_slot(k, vs, false);
+                let slow_end = self.cur();
+                self.line(&format!("br label %{done}"));
+                self.begin(&done);
+                return self.phi((&o6, &fast), (&s, &slow_end));
+            }
+            Form::LevelMkData => {
+                let (h, depth, mvar, param) = (&vs[0], &vs[1], &vs[2], &vs[3]);
+                let (check_d, fast, slow, done) = (self.l(), self.l(), self.l(), self.l());
+                let is_sc = self.is_scalar(depth);
+                self.line(&format!("br i1 {is_sc}, label %{check_d}, label %{slow}, !prof !2"));
+                self.begin(&check_d);
+                let d = self.unbx(depth);
+                let ok_d = self.t();
+                self.line(&format!("{ok_d} = icmp ult i64 {d}, 16777216"));
+                self.line(&format!("br i1 {ok_d}, label %{fast}, label %{slow}, !prof !2"));
+                self.begin(&fast);
+                let h32 = self.t();
+                self.line(&format!("{h32} = and i64 {h}, 4294967295"));
+                let ms = self.t();
+                self.line(&format!("{ms} = shl i64 {mvar}, 32"));
+                let ps = self.t();
+                self.line(&format!("{ps} = shl i64 {param}, 33"));
+                let ds = self.t();
+                self.line(&format!("{ds} = shl i64 {d}, 40"));
+                let o1 = self.t();
+                let o2 = self.t();
+                let o3 = self.t();
+                self.line(&format!("{o1} = or i64 {h32}, {ms}"));
+                self.line(&format!("{o2} = or i64 {o1}, {ps}"));
+                self.line(&format!("{o3} = or i64 {o2}, {ds}"));
+                self.line(&format!("br label %{done}"));
+                self.begin(&slow);
+                let s = self.call_slot(k, vs, false);
+                let slow_end = self.cur();
+                self.line(&format!("br label %{done}"));
+                self.begin(&done);
+                return self.phi((&o3, &fast), (&s, &slow_end));
+            }
+            Form::ArrayMkEmpty => {
+                let c = &vs[1];
+                let (check_cap, try_pop, fast, slow, done) = (self.l(), self.l(), self.l(), self.l(), self.l());
+                let is_sc = self.is_scalar(c);
+                self.line(&format!("br i1 {is_sc}, label %{check_cap}, label %{slow}, !prof !2"));
+                self.begin(&check_cap);
+                let cap = self.unbx(c);
+                let ok_cap = self.t();
+                self.line(&format!("{ok_cap} = icmp ule i64 {cap}, 61"));
+                self.line(&format!("br i1 {ok_cap}, label %{try_pop}, label %{slow}, !prof !2"));
+                self.begin(&try_pop);
+                let hp = self.t();
+                self.line(&format!("{hp} = getelementptr i8, ptr %ctx, i64 {HEADS}"));
+                let heads = self.t();
+                self.line(&format!("{heads} = load ptr, ptr {hp}, !invariant.load !3"));
+                let cls = self.t();
+                self.line(&format!("{cls} = add i64 {cap}, 3"));
+                let slot = self.t();
+                self.line(&format!("{slot} = getelementptr ptr, ptr {heads}, i64 {cls}"));
+                let cell = self.t();
+                self.line(&format!("{cell} = load ptr, ptr {slot}"));
+                let none = self.t();
+                self.line(&format!("{none} = icmp eq ptr {cell}, null"));
+                self.line(&format!("br i1 {none}, label %{slow}, label %{fast}, !prof !0"));
+                self.begin(&fast);
+                let next = self.t();
+                self.line(&format!("{next} = load ptr, ptr {cell}"));
+                self.line(&format!("store ptr {next}, ptr {slot}"));
+                let hdr_word: u64 = ((ARRAY as u64) << 56) | 1;
+                self.line(&format!("store i64 {hdr_word}, ptr {cell}"));
+                let sz_p = self.t();
+                self.line(&format!("{sz_p} = getelementptr i8, ptr {cell}, i64 {}", layout::ARRAY_SIZE));
+                self.line(&format!("store i64 0, ptr {sz_p}"));
+                let cap_p = self.t();
+                self.line(&format!("{cap_p} = getelementptr i8, ptr {cell}, i64 {}", layout::ARRAY_CAPACITY));
+                self.line(&format!("store i64 {cap}, ptr {cap_p}"));
+                let w = self.t();
+                self.line(&format!("{w} = ptrtoint ptr {cell} to i64"));
+                self.line(&format!("br label %{done}"));
+                self.begin(&slow);
+                let s = self.call_slot(k, vs, false);
+                let slow_end = self.cur();
+                self.line(&format!("br label %{done}"));
+                self.begin(&done);
+                return self.phi((&w, &fast), (&s, &slow_end));
+            }
+            Form::ArrayPop => {
+                let a = &vs[1];
+                let (fast, nonempty, slow, done) = (self.l(), self.l(), self.l(), self.l());
+                let rc = self.load_rc(a);
+                let excl = self.t();
+                self.line(&format!("{excl} = icmp eq i32 {rc}, 1"));
+                self.line(&format!("br i1 {excl}, label %{fast}, label %{slow}, !prof !2"));
+                self.begin(&fast);
+                let n = self.load("i64", a, layout::ARRAY_SIZE);
+                let has = self.t();
+                self.line(&format!("{has} = icmp ne i64 {n}, 0"));
+                self.line(&format!("br i1 {has}, label %{nonempty}, label %{done}, !prof !2"));
+                self.begin(&nonempty);
+                let n1 = self.t();
+                self.line(&format!("{n1} = sub i64 {n}, 1"));
+                self.store("i64", a, layout::ARRAY_SIZE, &n1);
+                let off = self.t();
+                self.line(&format!("{off} = shl i64 {n1}, 3"));
+                let base = self.at(a, layout::ARRAY_DATA);
+                let p = self.t();
+                self.line(&format!("{p} = getelementptr i8, ptr {base}, i64 {off}"));
+                let old = self.t();
+                self.line(&format!("{old} = load i64, ptr {p}"));
+                self.dec_obj(&old);
+                let nonempty_end = self.cur();
+                self.line(&format!("br label %{done}"));
+                self.begin(&slow);
+                let s = self.call_slot(k, vs, false);
+                let slow_end = self.cur();
+                self.line(&format!("br label %{done}"));
+                self.begin(&done);
+                let v = self.t();
+                self.line(&format!("{v} = phi i64 [ {a}, %{fast} ], [ {a}, %{nonempty_end} ], [ {s}, %{slow_end} ]"));
+                return v;
+            }
             _ => {}
         }
         let (fast, slow, done) = (self.l(), self.l(), self.l());
@@ -2377,11 +2643,13 @@ keep:
 
 define linkonce_odr hidden preserve_mostcc void @lean_free_small(ptr %ctx, i64 %o) cold noinline nounwind {{
 entry:
+  %stk = alloca [16 x i64], align 8
   %heads_p = getelementptr i8, ptr %ctx, i64 {HEADS}
   %heads = load ptr, ptr %heads_p, !invariant.load !3
   br label %loop
 loop:
-  %cur = phi i64 [ %o, %entry ], [ %f10, %go1 ], [ %f21, %go2 ], [ %f20, %go3 ], [ %first_dead_end, %go_many ]
+  %cur = phi i64 [ %o, %entry ], [ %f10, %go1 ], [ %f21, %go2 ], [ %f20, %go3 ], [ %first_dead_end, %go_many ], [ %pop_v, %pop_next ]
+  %slen = phi i32 [ 0, %entry ], [ %slen, %go1 ], [ %slen_go2, %go2 ], [ %slen, %go3 ], [ %slen_many_end, %go_many ], [ %slen_dec, %pop_next ]
   %p = inttoptr i64 %cur to ptr
   %tag_p = getelementptr i8, ptr %p, i64 {TAG}
   %tag = load i8, ptr %tag_p
@@ -2409,7 +2677,7 @@ ext_push:
   %eh = load ptr, ptr %eslot
   store ptr %eh, ptr %p
   store ptr %p, ptr %eslot
-  ret void
+  br label %pop
 str:
   %scap_p = getelementptr i8, ptr %p, i64 16
   %scap = load i64, ptr %scap_p
@@ -2423,7 +2691,7 @@ str_push:
   %sh = load ptr, ptr %sslot
   store ptr %sh, ptr %p
   store ptr %p, ptr %sslot
-  ret void
+  br label %pop
 clos:
   %cfix_p = getelementptr i8, ptr %p, i64 18
   %cfix16 = load i16, ptr %cfix_p
@@ -2441,7 +2709,7 @@ clos_zero:
   %ch0 = load ptr, ptr %cslot
   store ptr %ch0, ptr %p
   store ptr %p, ptr %cslot
-  ret void
+  br label %pop
 many_enter_clos:
   br label %many_loop
 arr:
@@ -2462,7 +2730,7 @@ arr_zero:
   %ah0 = load ptr, ptr %aslot
   store ptr %ah0, ptr %p
   store ptr %p, ptr %aslot
-  ret void
+  br label %pop
 many_enter_arr:
   br label %many_loop
 ctor:
@@ -2484,7 +2752,7 @@ n0:
   %h0 = load ptr, ptr %slot
   store ptr %h0, ptr %p
   store ptr %p, ptr %slot
-  ret void
+  br label %pop
 n1:
   %f10_p = getelementptr i8, ptr %p, i64 8
   %f10 = load i64, ptr %f10_p
@@ -2492,7 +2760,7 @@ n1:
   store ptr %h1, ptr %p
   store ptr %p, ptr %slot
   %d10 = call i1 @lean_dec_child(i64 %f10)
-  br i1 %d10, label %go1, label %done
+  br i1 %d10, label %go1, label %pop
 go1:
   br label %loop
 n2:
@@ -2507,14 +2775,23 @@ n2:
   %d21 = call i1 @lean_dec_child(i64 %f21)
   br i1 %d20, label %d20_yes, label %d20_no
 d20_no:
-  br i1 %d21, label %go2, label %done
+  br i1 %d21, label %go2, label %pop
 go2:
+  %slen_go2 = phi i32 [ %slen, %d20_no ], [ %slen_b, %both_push ], [ %slen, %both_slow ]
   br label %loop
 d20_yes:
   br i1 %d21, label %both, label %go3
 go3:
   br label %loop
 both:
+  %room_b = icmp ult i32 %slen, 16
+  br i1 %room_b, label %both_push, label %both_slow, !prof !2
+both_push:
+  %bp = getelementptr [16 x i64], ptr %stk, i32 0, i32 %slen
+  store i64 %f20, ptr %bp
+  %slen_b = add nuw nsw i32 %slen, 1
+  br label %go2
+both_slow:
   %fp_b = getelementptr i8, ptr %ctx, i64 {FREE}
   %f_b = load ptr, ptr %fp_b
   call void %f_b(i64 %f20)
@@ -2528,6 +2805,7 @@ many_loop:
   %m_slot = phi ptr [ %slot, %many ], [ %cslot, %many_enter_clos ], [ %aslot, %many_enter_arr ], [ %m_slot, %many_step ]
   %idx = phi i64 [ 0, %many ], [ 0, %many_enter_clos ], [ 0, %many_enter_arr ], [ %idx_next, %many_step ]
   %first_dead = phi i64 [ 0, %many ], [ 0, %many_enter_clos ], [ 0, %many_enter_arr ], [ %first_dead_next, %many_step ]
+  %m_slen = phi i32 [ %slen, %many ], [ %slen, %many_enter_clos ], [ %slen, %many_enter_arr ], [ %m_slen_next, %many_step ]
   %off = shl i64 %idx, 3
   %offb = add i64 %off, %m_base
   %fp_i = getelementptr i8, ptr %p, i64 %offb
@@ -2538,29 +2816,48 @@ many_dead:
   %has_first = icmp ne i64 %first_dead, 0
   br i1 %has_first, label %many_extra, label %many_step
 many_extra:
+  %room_m = icmp ult i32 %m_slen, 16
+  br i1 %room_m, label %many_push, label %many_slow, !prof !2
+many_push:
+  %mp = getelementptr [16 x i64], ptr %stk, i32 0, i32 %m_slen
+  store i64 %fi, ptr %mp
+  %m_slen_p = add nuw nsw i32 %m_slen, 1
+  br label %many_step
+many_slow:
   %fp_m = getelementptr i8, ptr %ctx, i64 {FREE}
   %f_m = load ptr, ptr %fp_m
   call void %f_m(i64 %fi)
   br label %many_step
 many_step:
-  %first_dead_next = phi i64 [ %first_dead, %many_loop ], [ %fi, %many_dead ], [ %first_dead, %many_extra ]
+  %first_dead_next = phi i64 [ %first_dead, %many_loop ], [ %fi, %many_dead ], [ %first_dead, %many_push ], [ %first_dead, %many_slow ]
+  %m_slen_next = phi i32 [ %m_slen, %many_loop ], [ %m_slen, %many_dead ], [ %m_slen_p, %many_push ], [ %m_slen, %many_slow ]
   %idx_next = add i64 %idx, 1
   %more = icmp ult i64 %idx_next, %m_cnt
   br i1 %more, label %many_loop, label %many_done
 many_done:
   %first_dead_end = add i64 %first_dead_next, 0
+  %slen_many_end = add i32 %m_slen_next, 0
   %hm = load ptr, ptr %m_slot
   store ptr %hm, ptr %p
   store ptr %p, ptr %m_slot
   %any_dead = icmp ne i64 %first_dead_end, 0
-  br i1 %any_dead, label %go_many, label %done
+  br i1 %any_dead, label %go_many, label %pop
 go_many:
   br label %loop
 slow:
   %fp = getelementptr i8, ptr %ctx, i64 {FREE}
   %f = load ptr, ptr %fp
   call void %f(i64 %cur)
-  ret void
+  br label %pop
+pop:
+  %slen_cur = phi i32 [ %slen, %ext_push ], [ %slen, %str_push ], [ %slen, %clos_zero ], [ %slen, %arr_zero ], [ %slen, %n0 ], [ %slen, %n1 ], [ %slen, %d20_no ], [ %slen_many_end, %many_done ], [ %slen, %slow ]
+  %has_stk = icmp ne i32 %slen_cur, 0
+  br i1 %has_stk, label %pop_next, label %done, !prof !0
+pop_next:
+  %slen_dec = sub nuw nsw i32 %slen_cur, 1
+  %pop_p = getelementptr [16 x i64], ptr %stk, i32 0, i32 %slen_dec
+  %pop_v = load i64, ptr %pop_p
+  br label %loop
 done:
   ret void
 }}

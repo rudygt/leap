@@ -22,7 +22,7 @@ pub const CHECKED: bool = cfg!(feature = "rc-check");
 pub const HEAP_CHECK: bool = cfg!(feature = "heap-check");
 
 /// The version of the descriptor layout and of the native calling convention; a library of another is refused.
-pub const VERSION: u64 = 17;
+pub const VERSION: u64 = 19;
 
 /// The symbol of a library's index of module descriptors.
 pub const INDEX_SYMBOL: &str = "leap_native_index";
@@ -544,7 +544,7 @@ fn raise<H: Host>(rt: &mut Rt<H>, t: Trap) -> u64 {
 fn ok<H: Host>(rt: &mut Rt<H>, r: Result<u64, Trap>) -> u64 {
     match r {
         Ok(v) => {
-            assert_eq!(rt.native.as_ref().expect("native state").ctx.trapped.get(), 0, "a runtime call's value with a trap raised");
+            debug_assert_eq!(rt.native.as_ref().expect("native state").ctx.trapped.get(), 0, "a runtime call's value with a trap raised");
             v
         }
         Err(t) => raise(rt, t),
@@ -569,10 +569,10 @@ pub(super) unsafe extern "C" fn n_apply<H: Host>(ctx: *mut NativeCtx, c: Obj, ar
             && rt.profile.is_none()
             && let Some((fun, arity, fixed)) = c.borrow().closure_info()
             && fixed + a.len() == arity
-            && arity <= 8
+            && arity <= 16
             && let Some(nf) = rt.native_entry(fun)
         {
-            let mut buf = [0u64; 8];
+            let mut buf = [0u64; 16];
             if fixed == 0 {
                 if c.is_exclusive() { c.del(); } else { drop(c); }
             } else {
