@@ -1397,6 +1397,9 @@ fn boxed_function<C: Core>(rt: &mut Rt<MetaHost<C>>, f: u32) -> lean_rt::interp:
     let needs_boxed = head.params.len() > 16 || (!head.params.is_empty() && (scalar(&head.ret) || head.is_extern()
         || head.params.iter().any(|p| p.borrow || scalar(&p.ty) || p.ty == lean_rt::ir::Ty::Void)));
     if !needs_boxed {
+        if !rt.host.exts.resolved_ir.contains_key(&f) {
+            rt.host.boxed_fn_cache.insert(f, f);
+        }
         return Ok(f);
     }
     let boxed = lean_rt::name::mk_str(rt.fns[f as usize].name.to_owned(), "_boxed");

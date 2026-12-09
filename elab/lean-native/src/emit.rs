@@ -2388,7 +2388,28 @@ loop:
   %is_ctor = icmp ule i8 %tag, {MAX_CTOR_TAG}
   br i1 %is_ctor, label %ctor, label %non_ctor, !prof !2
 non_ctor:
-  switch i8 %tag, label %slow [ i8 {CLOSURE}, label %clos i8 {ARRAY}, label %arr i8 {STRING}, label %str ]
+  switch i8 %tag, label %slow [ i8 {CLOSURE}, label %clos i8 {ARRAY}, label %arr i8 {STRING}, label %str i8 {EXTERNAL}, label %ext ]
+ext:
+  %eoth_p = getelementptr i8, ptr %p, i64 {OTHER}
+  %eoth = load i8, ptr %eoth_p
+  %is_ef = icmp eq i8 %eoth, {EXTERNAL_FIELDS}
+  br i1 %is_ef, label %ext_sz, label %slow, !prof !2
+ext_sz:
+  %esz_p = getelementptr i8, ptr %p, i64 {CS_SZ}
+  %esz16 = load i16, ptr %esz_p
+  %esz = zext i16 %esz16 to i64
+  %esz_lo = icmp ne i64 %esz, 0
+  %esz_hi = icmp ule i64 %esz, {SMALL_BYTES}
+  %esz_ok = and i1 %esz_lo, %esz_hi
+  br i1 %esz_ok, label %ext_push, label %slow, !prof !2
+ext_push:
+  %esz7 = add i64 %esz, 7
+  %ecls = lshr i64 %esz7, 3
+  %eslot = getelementptr ptr, ptr %heads, i64 %ecls
+  %eh = load ptr, ptr %eslot
+  store ptr %eh, ptr %p
+  store ptr %p, ptr %eslot
+  ret void
 str:
   %scap_p = getelementptr i8, ptr %p, i64 16
   %scap = load i64, ptr %scap_p

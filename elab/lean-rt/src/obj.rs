@@ -3051,7 +3051,7 @@ unsafe fn destroy(mut o: O) {
                     }
                 } else {
                     let r = Ref(o, std::marker::PhantomData::<(&Obj, fn() -> Any)>);
-                    if tag == STRING || tag == SCALAR_ARRAY {
+                    if tag == STRING || tag == SCALAR_ARRAY || (tag == EXTERNAL && h.other == EXTERNAL_FIELDS) {
                         Some(r.cell_size())
                     } else if tag == ARRAY {
                         let elems = r.array_parts().expect("array").1;

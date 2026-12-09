@@ -7557,7 +7557,12 @@ fn scope_catch_up<C: Core>(rt: &mut Rt<H<C>>, i: usize, s: State) -> R<State> {
     let env_root = environment(rt, module)?;
     let env1 = lean_rt::calls::scope_ops(rt, env_root.into_obj(), ext, ops)?;
     let v = exts_version(Env::of(env1.borrow()).map(|e| e.exts())?)?;
-    let s = rt.host.exts.versions[v - 1][&i].clone();
+    if v == 0 || v & realize::FROZEN != 0 {
+        return Ok(s);
+    }
+    let Some(s) = rt.host.exts.versions[v - 1].get(&i).cloned() else {
+        return Ok(s);
+    };
     install_state(rt, i, s, "scope")
 }
 
@@ -10569,12 +10574,30 @@ fn is_regular_init_cached<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, f: u32, n: R
     regular_init_fn(rt, env, n)
 }
 
+/// Whether `n` is an imported constant of `env`'s module (whose IR comes solely from immutable imports,
+/// unaffected by local `Lean.IR.declMapExt` entries).
+fn is_imported_for_eval<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, n: Ref<'_, lean::Name>) -> R<bool> {
+    if !rt.host.has_elab() || rt.elab().module == Name::ANON {
+        return Ok(false);
+    }
+    let checked = Env::resolve(rt, env)?;
+    if !checked.engine() || lean_states(checked.exts()) {
+        return Ok(false);
+    }
+    let id = checked.scope();
+    if id != 0 && rt.host.exts.realizations.active() != id && realize::context_module(rt, id) != rt.elab().module {
+        return Ok(false);
+    }
+    Ok(lean_module_idx(rt, n.erase())?.is_some())
+}
+
 fn eval_const_in<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, n: Ref<'_, lean::Name>) -> R<Obj> {
+    let found_f = rt.find_name(n);
     let direct = super::file_build()
-        && same_ir_decl_map_as_base(rt, env)?
-        && (rt.host.exts.lane_mode || rt.find_name(n).is_none_or(|f| !rt.host.exts.resolved_ir.contains_key(&f)));
+        && (rt.host.exts.lane_mode || found_f.is_none_or(|f| !rt.host.exts.resolved_ir.contains_key(&f)))
+        && (is_imported_for_eval(rt, env, n)? || same_ir_decl_map_as_base(rt, env)?);
     let f = if direct {
-        match rt.find_name(n) {
+        match found_f {
             Some(f) if rt.fns[f as usize].head.is_some() => f,
             _ => {
                 let n = n.to_owned().persist();
