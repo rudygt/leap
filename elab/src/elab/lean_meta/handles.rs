@@ -355,9 +355,9 @@ impl Handles {
     }
 
     /// Undo bindings outside the shared history, then replay the target's bindings oldest first.
-    pub(super) fn rename_to(&mut self, to: &Renames) {
+    pub(super) fn rename_to(&mut self, to: &Renames) -> bool {
         let (mut from, mut target) = (self.renames(), to.clone());
-        if from.same(&target) { return; }
+        if from.same(&target) { return false; }
         let mut rebound = false;
         let mut redo = Vec::new();
         while !from.same(&target) {
@@ -392,6 +392,7 @@ impl Handles {
         self.rebound_names |= rebound;
         self.invalidate_aliases();
         self.release_conversions();
+        true
     }
 
     /// The binding of a Lean metavariable name changed. An external handle made under an earlier binding may still

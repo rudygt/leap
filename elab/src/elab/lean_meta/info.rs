@@ -37,10 +37,10 @@ pub(super) const K_LAZY_EASSIGNMENT: usize = 23;
 
 enum LazyMctxSpec {
     Tactic(TacticVersion, TacticRoots),
-    Command(Vec<u32>, Vec<u32>),
+    Command(Vec<u32>, Vec<u32>, Vec<Ctx>),
 }
 
-struct LazyTacticMctxInner {
+pub(super) struct LazyTacticMctxInner {
     epoch: usize,
     spec: std::cell::RefCell<Option<LazyMctxSpec>>,
     materialized: std::cell::OnceCell<Obj<MetavarContext>>,
@@ -217,12 +217,100 @@ fn projected_context_live<C: Core>(
     Ok(m)
 }
 
+fn collect_expr_refs<C: Core>(
+    m: &C,
+    history: &mut History,
+    e: Expr,
+    mvars: &mut Vec<u32>,
+    mvars_seen: &mut rustc_hash::FxHashSet<u32>,
+    lmvars: &mut Vec<u32>,
+    lmvars_seen: &mut rustc_hash::FxHashSet<u32>,
+) {
+    if !m.st_ref().ex.has_any_mvar(e) {
+        return;
+    }
+    for &reference in history.term_references(m, e) {
+        match reference {
+            Reference::Expr(i) if mvars_seen.insert(i) => mvars.push(i),
+            Reference::Level(i) if lmvars_seen.insert(i) => lmvars.push(i),
+            _ => {}
+        }
+    }
+}
+
+fn collect_ctx_refs<C: Core>(
+    m: &mut C,
+    history: &mut History,
+    mut c: Ctx,
+    ctxs_seen: &mut rustc_hash::FxHashSet<u32>,
+    mvars: &mut Vec<u32>,
+    mvars_seen: &mut rustc_hash::FxHashSet<u32>,
+    lmvars: &mut Vec<u32>,
+    lmvars_seen: &mut rustc_hash::FxHashSet<u32>,
+) {
+    while ctxs_seen.insert(c.0) {
+        let Some((prev, x)) = m.ctx_tail(c) else { break };
+        let (ty, val) = {
+            let fd = m.fdecl(x);
+            (fd.ty, fd.val)
+        };
+        collect_expr_refs(m, history, ty, mvars, mvars_seen, lmvars, lmvars_seen);
+        if m.st_ref().ex.has_any_mvar(ty) {
+            let inst = m.instantiate_mvars(ty);
+            collect_expr_refs(m, history, inst, mvars, mvars_seen, lmvars, lmvars_seen);
+        }
+        if let Some(v) = val {
+            collect_expr_refs(m, history, v, mvars, mvars_seen, lmvars, lmvars_seen);
+            if m.st_ref().ex.has_any_mvar(v) {
+                let inst = m.instantiate_mvars(v);
+                collect_expr_refs(m, history, inst, mvars, mvars_seen, lmvars, lmvars_seen);
+            }
+        }
+        c = prev;
+    }
+}
+
+fn collect_level_lmvars(
+    st: &crate::env::Store,
+    l: Level,
+    lmvars: &mut Vec<u32>,
+    lmvars_seen: &mut rustc_hash::FxHashSet<u32>,
+) {
+    if !st.lv.has_mvar(l) {
+        return;
+    }
+    let mut stack = vec![l];
+    while let Some(u) = stack.pop() {
+        if !st.lv.has_mvar(u) { continue; }
+        match st.lv.get(u) {
+            crate::level::LNode::MVar(i) => {
+                if lmvars_seen.insert(i) { lmvars.push(i); }
+            }
+            crate::level::LNode::Succ(a) => stack.push(a),
+            crate::level::LNode::Max(a, b) | crate::level::LNode::IMax(a, b) => {
+                stack.push(a);
+                stack.push(b);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn declare_live<C: Core>(
     rt: &mut Rt<H<C>>,
     mut mvars: Vec<u32>,
-    lmvars: Vec<u32>,
+    mut lmvars: Vec<u32>,
+    local_ctxs: Vec<Ctx>,
 ) -> R<Obj<MetavarContext>> {
+    let mut mvars_seen: rustc_hash::FxHashSet<u32> = mvars.iter().copied().collect();
+    let mut lmvars_seen: rustc_hash::FxHashSet<u32> = lmvars.iter().copied().collect();
+    let mut ctxs_seen: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
+    let mut history = std::mem::take(&mut rt.host.info_history);
+    for c in local_ctxs {
+        collect_ctx_refs(&mut rt.elab().m, &mut history, c, &mut ctxs_seen, &mut mvars, &mut mvars_seen, &mut lmvars, &mut lmvars_seen);
+    }
     if mvars.is_empty() && lmvars.is_empty() {
+        rt.host.info_history = history;
         return empty_mctx_obj(rt);
     }
     struct DeclParts {
@@ -233,7 +321,6 @@ fn declare_live<C: Core>(
         kind: u8,
         num_scope_args: usize,
     }
-    let mut mvars_seen: rustc_hash::FxHashSet<u32> = mvars.iter().copied().collect();
     let mut insts_cache: FxHashMap<u32, Obj<Array<lean::LocalInstance>>> = FxHashMap::default();
     let mut decls = Vec::new();
     let mut assigns = Vec::new();
@@ -246,10 +333,17 @@ fn declare_live<C: Core>(
         if !d.declared() {
             continue;
         }
+        collect_ctx_refs(&mut rt.elab().m, &mut history, d.lctx, &mut ctxs_seen, &mut mvars, &mut mvars_seen, &mut lmvars, &mut lmvars_seen);
         let un = syntax::lean_name_owned(&mut rt.host, d.user_name);
         let lctx = state::lean_lctx(rt, d.lctx)?;
         let insts = insts_live(rt, d.lctx, &mut insts_cache);
-        let ty = boundary::lean_expr(&mut rt.host, d.ty);
+        let ty_e = if rt.elab().m.st_ref().ex.has_any_mvar(d.ty) {
+            rt.elab().m.instantiate_mvars(d.ty)
+        } else {
+            d.ty
+        };
+        collect_expr_refs(&rt.elab().m, &mut history, ty_e, &mut mvars, &mut mvars_seen, &mut lmvars, &mut lmvars_seen);
+        let ty = boundary::lean_expr(&mut rt.host, ty_e);
         let kind = match d.kind {
             crate::meta::MKind::Natural => 0,
             crate::meta::MKind::Synthetic => 1,
@@ -258,6 +352,7 @@ fn declare_live<C: Core>(
         decls.push((x, DeclParts { un, lctx, insts, ty, kind, num_scope_args: d.num_scope_args as usize }));
         if let Some(v) = rt.elab().m.assignment(x) {
             let v = rt.elab().m.instantiate_mvars(v);
+            collect_expr_refs(&rt.elab().m, &mut history, v, &mut mvars, &mut mvars_seen, &mut lmvars, &mut lmvars_seen);
             let v = boundary::lean_expr(&mut rt.host, v);
             assigns.push((x, v));
         }
@@ -273,6 +368,7 @@ fn declare_live<C: Core>(
             delays.push((x, fvars, d.pending));
         }
     }
+    rt.host.info_history = history;
     let declared: rustc_hash::FxHashSet<u32> = decls.iter().map(|(x, _)| *x).collect();
     let mut deps: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
     for &(x, _) in &decls {
@@ -317,6 +413,17 @@ fn declare_live<C: Core>(
             m = state::add_user_name(m, parts.un, name.borrow());
         }
     }
+    let mut lassigns = Vec::new();
+    let mut j = 0;
+    while j < lmvars.len() {
+        let l = lmvars[j];
+        j += 1;
+        if let Some(lv) = rt.elab().m.lassignment(l) {
+            let lv = rt.elab().m.instantiate_level(lv);
+            collect_level_lmvars(rt.elab().m.st_ref(), lv, &mut lmvars, &mut lmvars_seen);
+            lassigns.push((l, handles::level(&mut rt.host, lv)));
+        }
+    }
     let mut lmvars_sorted = lmvars;
     lmvars_sorted.sort_unstable();
     lmvars_sorted.dedup();
@@ -326,6 +433,10 @@ fn declare_live<C: Core>(
         m = state::add_level_decl(m, name.borrow(), 0, idx);
     }
     m = state::with_counters(rt, m, num_exprs, num_levels)?;
+    for (l, lv) in lassigns {
+        let name = handles::lmvar_name(&mut rt.host, l);
+        m = state::assign_level(m, name.borrow(), lv);
+    }
     for (x, v) in assigns {
         let name = handles::mvar_name(&mut rt.host, x);
         m = state::assign_expr(m, name.borrow(), v);
@@ -364,10 +475,33 @@ fn materialize_lazy_inner<'a, C: Core>(
             rt.host.info_history = history;
             projected_context_live(rt, projection)?
         }
-        LazyMctxSpec::Command(mvars, lmvars) => declare_live(rt, mvars, lmvars)?,
+        LazyMctxSpec::Command(mvars, lmvars, local_ctxs) => declare_live(rt, mvars, lmvars, local_ctxs)?,
     };
     rt.host.frozen_mctxs.insert(built.borrow(), ContextStorage::Linter);
     Ok(inner.materialized.get_or_init(|| built).borrow())
+}
+
+/// Materialize every still-pending lazy linter `MetavarContext` of the current command before
+/// `state::sync` mutates `rt.elab().m`.
+#[inline(always)]
+pub(super) fn materialize_all_lazy_mctxs<C: Core>(rt: &mut Rt<H<C>>) -> R<()> {
+    if rt.host.pending_lazy_mctxs.is_empty() {
+        return Ok(());
+    }
+    materialize_all_lazy_mctxs_slow(rt)
+}
+
+#[cold]
+#[inline(never)]
+fn materialize_all_lazy_mctxs_slow<C: Core>(rt: &mut Rt<H<C>>) -> R<()> {
+    let pending = std::mem::take(&mut rt.host.pending_lazy_mctxs);
+    let epoch = rt.host.info_epoch;
+    for inner in pending {
+        if inner.epoch == epoch && inner.materialized.get().is_none() && inner.spec.borrow().is_some() {
+            let _ = materialize_lazy_inner(rt, &inner)?;
+        }
+    }
+    Ok(())
 }
 
 /// Concrete `MetavarContext` for `m`: itself when already a Lean constructor, or materialized when it is
@@ -496,6 +630,9 @@ pub struct Conv {
     declare_mctx: bool,
     /// Compact `FVar`-only `Expr` spines for unreachable `fvar_assignments` in frozen conversions.
     fvar_spines: FxHashMap<u32, Obj<lean::Expr>>,
+    /// Local contexts visited during a live linter conversion, scanned lazily if the command `MetavarContext`
+    /// is materialized.
+    local_ctxs: Vec<Ctx>,
 }
 
 #[derive(Default)]
@@ -675,7 +812,7 @@ impl Conv {
     fn new([fvar_prefix, mvar_prefix, lmvar_prefix, ngen_prefix]: [Obj<lean::Name>; 4], var_bases: [u64; 3], env: Obj, mctx: Option<Obj<MetavarContext>>, mctx_shell: Option<Shell>, live: bool, declare_mctx: bool, keep_var_names: bool, epoch: usize) -> Self {
         let fvar_only_prefix = Obj::<lean::Name>::of_str("_leap_fvar");
         Self {
-            fvar_prefix, mvar_prefix, lmvar_prefix, fvar_only_prefix, var_bases, ngen_prefix, env, mctx, mctx_shell, mctx_lazy: None, live, declare_mctx, keep_var_names, fvar_spines: Default::default(),
+            fvar_prefix, mvar_prefix, lmvar_prefix, fvar_only_prefix, var_bases, ngen_prefix, env, mctx, mctx_shell, mctx_lazy: None, live, declare_mctx, keep_var_names, fvar_spines: Default::default(), local_ctxs: Vec::new(),
             exprs: Default::default(), levels: Default::default(), lctxs: Default::default(),
             raw_lctxs: Default::default(), tactic_history: History::default(),
             tactic_contexts: Default::default(), epoch, pending_contexts: Vec::new(), pending_lazy: Vec::new(), last_projection: None,
@@ -976,6 +1113,9 @@ impl Conv {
 
     fn local_context<C: Core>(&mut self, rt: &mut Rt<H<C>>, c: Ctx, raw: bool) -> R<Obj<lean::LocalContext>> {
         if self.live {
+            if self.declare_mctx && !raw {
+                self.local_ctxs.push(c);
+            }
             return super::state::lean_lctx(rt, c);
         }
         let lookup = if raw { &self.raw_lctxs } else { &self.lctxs };
@@ -1270,7 +1410,7 @@ impl Conv {
         let known = if mvar { hs.mvar_bindings().get(&NameRef(n)) } else { hs.fvar_of.get(&NameRef(n)) };
         match known {
             Some(&i) if mvar => {
-                if !self.live && self.mvars_seen.insert(i) { self.mvars.push(i); }
+                if self.declare_mctx && self.mvars_seen.insert(i) { self.mvars.push(i); }
                 self.mvar(rt, i)
             }
             Some(&i) => self.fvar(rt, i),
@@ -1356,6 +1496,7 @@ impl Conv {
     fn finish_tactics<C: Core>(&mut self, rt: &mut Rt<H<C>>) -> R<()> {
         for (version, roots, inner, _) in std::mem::take(&mut self.pending_lazy) {
             *inner.spec.borrow_mut() = Some(LazyMctxSpec::Tactic(version, roots));
+            rt.host.pending_lazy_mctxs.push(inner);
         }
         let mut pending = std::mem::take(&mut self.pending_contexts);
         pending.sort_by_key(|(version, _, _, _)| version.order());
@@ -1491,7 +1632,9 @@ impl Conv {
             *lazy.spec.borrow_mut() = Some(LazyMctxSpec::Command(
                 std::mem::take(&mut self.mvars),
                 std::mem::take(&mut self.lmvars),
+                std::mem::take(&mut self.local_ctxs),
             ));
+            rt.host.pending_lazy_mctxs.push(lazy);
             return Ok(());
         }
         struct DeclParts {
@@ -1910,7 +2053,7 @@ fn tree<C: Core>(rt: &mut Rt<H<C>>, t: &Tree) -> R<Obj<lean::InfoTree>> {
         }
         Tree::Lean(t) => {
             let t = t.0.clone();
-            if rt.host.info_conv.as_ref().is_some_and(|c| c.live) {
+            if rt.host.info_conv.as_ref().is_some_and(|c| !c.declare_mctx) {
                 return Ok(t);
             }
             let frozen = freeze_info_tree_in(rt, None, t.borrow())?;
@@ -2136,6 +2279,7 @@ fn frozen_mctx_in<C: Core>(rt: &mut Rt<H<C>>, m: Ref<'_, MetavarContext>) -> R<O
     };
     match rt.host.frozen_mctxs.owned.get(&m.addr()) {
         Some((_, ContextStorage::Frozen)) => Ok(m.to_owned()),
+        Some((_, ContextStorage::Tactic(_))) if c.live => Ok(m.to_owned()),
         Some((_, ContextStorage::Tactic(projection))) => {
             if let Some((_, frozen)) = c.lean_mctxs.get(&m.addr()) {
                 return Ok(frozen.clone());

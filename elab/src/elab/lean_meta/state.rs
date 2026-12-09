@@ -646,6 +646,12 @@ impl<C: Core> Sync<C> {
         }
         None
     }
+    /// Drop cached `Lean.LocalContext -> Ctx` conversions when metavariable name bindings change.
+    fn invalidate_ctx_conversions(&mut self) {
+        self.ctx_of.clear();
+        self.by_last_slot.clear();
+    }
+
     /// Drop every version.
     pub(super) fn clear(&mut self) {
         self.versions.clear();
@@ -2064,7 +2070,9 @@ fn enter_version<C: Core>(rt: &mut Rt<MetaHost<C>>, i: usize) {
         rt.host.sync.versions[i].point = Some(point);
     }
     set_depth(rt, depth);
-    rt.host.hs.rename_to(&renamed);
+    if rt.host.hs.rename_to(&renamed) {
+        rt.host.sync.invalidate_ctx_conversions();
+    }
     rt.host.sync.scanned_revision = None;
 }
 
@@ -2184,6 +2192,7 @@ pub fn sync<C: Core>(rt: &mut Rt<MetaHost<C>>, m: Ref<'_, lean::MetavarContext>)
 }
 
 fn sync_go<C: Core>(rt: &mut Rt<MetaHost<C>>, mc: Ref<'_, lean::MetavarContext>) -> R<()> {
+    super::info::materialize_all_lazy_mctxs(rt)?;
     let mc_obj = super::info::resolve_mctx(rt, mc)?;
     let mc = mc_obj.borrow();
     {
@@ -2411,6 +2420,7 @@ fn sync_go<C: Core>(rt: &mut Rt<MetaHost<C>>, mc: Ref<'_, lean::MetavarContext>)
         let prev = rt.host.hs.bind_lean_mvar(k, idx, false);
         if let Some(prev) = prev {
             let (a, b) = (rt.elab().m.st().mvar(prev), rt.elab().m.st().mvar(idx));
+            rt.host.sync.invalidate_ctx_conversions();
             moved.insert(a, b);
         }
         open.insert(idx);

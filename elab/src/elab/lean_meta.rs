@@ -175,6 +175,9 @@ pub struct MetaHost<C: Core> {
     /// next live conversion continues.
     info_projection: Option<info::Projection>,
     info_history: crate::meta::projection::History,
+    /// Unmaterialized lazy linter `MetavarContext` stand-ins for the current command, materialized before
+    /// `state::sync` mutates `rt.elab().m` so later stand-ins still see the pristine post-elaboration state.
+    pending_lazy_mctxs: Vec<std::rc::Rc<info::LazyTacticMctxInner>>,
     /// Lazy imported-declaration index for fast LSP `textDocument/completion`.
     completion_index: Option<lsp_server::CompletionIndex>,
     /// The `[deprecated_arg]` entries of the declarations whose applications named arguments so far in the module.
@@ -1851,6 +1854,7 @@ fn load_rt<C: Core>(images: Images, shared: Option<lean_rt::interp::SharedImport
         frozen_mctxs: Default::default(),
         info_projection: None,
         info_history: Default::default(),
+        pending_lazy_mctxs: Vec::new(),
         completion_index: None,
         deprecated_args: FxHashMap::default(),
         info_lasting_exprs: FxHashMap::default(),
@@ -3346,6 +3350,7 @@ pub(crate) fn restore_frontend_linters<C: Core>(e: &mut Elab<C>, saved: &Fronten
     rt.host.frozen_mctxs.clear();
     rt.host.info_projection = None;
     rt.host.info_history = Default::default();
+    rt.host.pending_lazy_mctxs.clear();
     rt.host.deprecated_args.clear();
     rt.host.realization_snapshots.clear();
     // A native restore replaces the references' values: Lean code has taken none of them (`ref_set`'s protocol on a
@@ -3396,6 +3401,7 @@ pub fn begin_module<C: Core>(e: &mut Elab<C>, file: &str, text: &str, settings: 
     rt.host.frozen_mctxs.clear();
     rt.host.info_projection = None;
     rt.host.info_history = Default::default();
+    rt.host.pending_lazy_mctxs.clear();
     rt.host.deprecated_args.clear();
     rt.host.realization_snapshots.clear();
     rt.host.info_lasting_exprs.clear();
@@ -4523,6 +4529,7 @@ pub fn forget_terms<C: Core>() {
         m.rt.host.frozen_mctxs.forget_tactics();
         m.rt.host.info_projection = None;
         m.rt.host.info_history = Default::default();
+        m.rt.host.pending_lazy_mctxs.clear();
         m.rt.host.term_states.clear();
         m.rt.host.macro_stacks.clear();
         m.rt.host.smart_unfolding_cache = None;
