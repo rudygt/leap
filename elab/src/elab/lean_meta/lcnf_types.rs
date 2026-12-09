@@ -760,6 +760,9 @@ lean_rt::prim! {
         let Some(s_ty) = lcnf::pure_lctx_fvar_type(rt, c_st, p.struct_()) else {
             return rt.fallback_fn((e, s_ctx, s_st, d_ctx, c_ctx, c_st, core_ctx, core_st, w));
         };
+        if !lcnf::pure_proj_inst_chain_is_const(rt, c_st, p.struct_()) {
+            return Ok(Obj::<EstOut<Any, Any, Opt<Prod<Array<LcnfCodeDecl>, lean::Name>>>>::ok(Obj::none()));
+        }
         let env_obj = core_st.with_value(rt, |st| st.env().to_owned());
         let checked_env = Env::resolve(rt, env_obj.borrow())?;
         if let Some(s_head_const) = expr_head_const_lean(rt, s_ty.borrow())? {

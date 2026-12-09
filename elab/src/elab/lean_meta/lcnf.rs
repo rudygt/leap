@@ -1,7 +1,8 @@
 //! Faster equivalents of the compiler's own (LCNF) helpers: each computes what its Lean code computes, by the same
 //! algorithm, and runs the Lean code itself for the work it does not replace.
 #![forbid(unsafe_code)]
-use super::terms::{fvar_hash_index, fvar_hashmap_find, fvar_hashmap_find_hashed, has_fvar, name_set_insert_obj, name_tree_value};
+use super::handles::tags::{FORALL, LAM};
+use super::terms::{self, fvar_hash_index, fvar_hashmap_find, fvar_hashmap_find_hashed, has_fvar, name_set_insert_obj, name_tree_value};
 use super::{MetaHost, Rt};
 use crate::core::Core;
 use hashbrown::HashTable;
@@ -2015,11 +2016,15 @@ struct Internalizer<'a> {
     next_idx: u64,
     old_subst: Ref<'a, HashMapRaw<FVarId, LcnfArg>>,
     old_subst_size: usize,
+    old_params: Option<Ref<'a, HashMapRaw<FVarId, LcnfParam>>>,
     new_subst: Vec<(u64, usize, Obj<FVarId>, Obj<LcnfArg>)>,
     subst_by_name: HashTable<usize>,
     new_params: Vec<(usize, Obj<FVarId>, Obj<LcnfParam>)>,
+    new_param_by_name: HashTable<usize>,
     new_lets: Vec<(usize, Obj<FVarId>, Obj<LcnfLetDecl>)>,
     new_funs: Vec<(usize, Obj<FVarId>, Obj<LcnfFunDecl>)>,
+    any_expr: Option<Obj<Expr>>,
+    erased_expr: Option<Obj<Expr>>,
 }
 
 enum LinearPrefix {
@@ -2107,61 +2112,167 @@ impl<'a> Internalizer<'a> {
         }
     }
 
-    /// Check if `e` contains any `FVarId` present in `subst`.
-    fn expr_needs_subst<C: Core>(&self, rt: &mut Rt<MetaHost<C>>, root: Ref<'_, Expr>) -> R<bool> {
-        if !has_fvar(rt, root)? {
-            return Ok(false);
+    #[inline]
+    fn has_param(&self, fv: Ref<'_, FVarId>) -> bool {
+        let h = lean_rt::name::hash(fv);
+        if self.new_param_by_name.find(h, |&j| {
+            let k = self.new_params[j].1.borrow();
+            k.same(fv) || lean_rt::name::eq(k, fv)
+        }).is_some() {
+            return true;
         }
-        if self.new_subst.is_empty() && self.old_subst_size == 0 {
-            return Ok(false);
+        if let Some(old_params) = self.old_params {
+            let mixed = lean_rt::name::mix_hash(0, h);
+            let fold = mixed ^ (mixed >> 32);
+            let idx_h = (fold ^ (fold >> 16)) as usize;
+            return fvar_hashmap_find_hashed(old_params, fv, idx_h).is_some();
         }
-        let mut seen: FxHashSet<usize> = FxHashSet::default();
-        let mut todo: SmallVec<[Ref<'_, Expr>; 16]> = SmallVec::new();
-        todo.push(root);
-        while let Some(e) = todo.pop() {
-            if !seen.insert(e.addr()) || !has_fvar(rt, e)? {
-                continue;
-            }
+        false
+    }
+
+    fn any_expr<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>) -> R<Obj<Expr>> {
+        if let Some(ref e) = self.any_expr {
+            return Ok(e.clone());
+        }
+        let n = Obj::<Name>::of_str("lcAny");
+        let e = terms::mk_const(rt, n, Obj::list_of(std::iter::empty::<Obj<Level>>()))?;
+        self.any_expr = Some(e.clone());
+        Ok(e)
+    }
+
+    fn erased_expr<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>) -> R<Obj<Expr>> {
+        if let Some(ref e) = self.erased_expr {
+            return Ok(e.clone());
+        }
+        let n = Obj::<Name>::of_str("lcErased");
+        let e = terms::mk_const(rt, n, Obj::list_of(std::iter::empty::<Obj<Level>>()))?;
+        self.erased_expr = Some(e.clone());
+        Ok(e)
+    }
+
+    fn is_head_lam<C: Core>(rt: &mut Rt<MetaHost<C>>, mut e: Ref<'_, Expr>) -> R<bool> {
+        loop {
             match e.view(rt)? {
-                ExprView::Fvar(x) => {
-                    if self.lookup_subst(x.fvar_id(rt)?).is_some() {
-                        return Ok(true);
-                    }
-                }
-                ExprView::App(a) => {
-                    todo.push(a.arg(rt)?);
-                    todo.push(a.fn_(rt)?);
-                }
-                ExprView::Lam(b) => {
-                    todo.push(b.body(rt)?);
-                    todo.push(b.binder_type(rt)?);
-                }
-                ExprView::ForallE(b) => {
-                    todo.push(b.body(rt)?);
-                    todo.push(b.binder_type(rt)?);
-                }
-                ExprView::Mdata(m) => todo.push(m.expr(rt)?),
-                ExprView::Proj(p) => todo.push(p.struct_(rt)?),
-                ExprView::LetE(_) => return Ok(true),
-                _ => {}
+                ExprView::App(a) => e = a.fn_(rt)?,
+                ExprView::Lam(_) => return Ok(true),
+                _ => return Ok(false),
             }
         }
-        Ok(false)
+    }
+
+    fn internalize_expr_go_app<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, e: Ref<'_, Expr>) -> R<Option<Obj<Expr>>> {
+        if !has_fvar(rt, e)? {
+            return Ok(Some(e.to_owned()));
+        }
+        if let ExprView::App(a) = e.view(rt)? {
+            let f = a.fn_(rt)?;
+            let arg = a.arg(rt)?;
+            let Some(nf) = self.internalize_expr_go_app(rt, f)? else { return Ok(None); };
+            let Some(na) = self.internalize_expr_go(rt, arg)? else { return Ok(None); };
+            if nf.borrow().same(f) && na.borrow().same(arg) {
+                return Ok(Some(e.to_owned()));
+            }
+            return Ok(Some(terms::mk_app(rt, nf, na)?));
+        }
+        self.internalize_expr_go(rt, e)
+    }
+
+    fn internalize_expr_go<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, e: Ref<'_, Expr>) -> R<Option<Obj<Expr>>> {
+        if !has_fvar(rt, e)? {
+            return Ok(Some(e.to_owned()));
+        }
+        match e.view(rt)? {
+            ExprView::Fvar(x) => {
+                let fv = x.fvar_id(rt)?;
+                match self.lookup_subst(fv) {
+                    Some(arg) => match arg.view() {
+                        LcnfArgView::Fvar(v) => {
+                            let fv2 = v.fvar_id().to_owned();
+                            if self.has_param(fv2.borrow()) {
+                                Ok(Some(terms::mk_fvar(fv2)))
+                            } else {
+                                Ok(Some(self.any_expr(rt)?))
+                            }
+                        }
+                        LcnfArgView::Erased => Ok(Some(self.erased_expr(rt)?)),
+                        LcnfArgView::Type(v) => Ok(Some(v.expr().to_owned())),
+                    },
+                    None => Ok(Some(e.to_owned())),
+                }
+            }
+            ExprView::App(a) => {
+                let f = a.fn_(rt)?;
+                let arg = a.arg(rt)?;
+                let Some(nf) = self.internalize_expr_go_app(rt, f)? else { return Ok(None); };
+                let Some(na) = self.internalize_expr_go(rt, arg)? else { return Ok(None); };
+                let updated = if nf.borrow().same(f) && na.borrow().same(arg) {
+                    e.to_owned()
+                } else {
+                    terms::mk_app(rt, nf, na)?
+                };
+                if Self::is_head_lam(rt, updated.borrow())? {
+                    return Ok(None);
+                }
+                Ok(Some(updated))
+            }
+            ExprView::Mdata(m) => {
+                let b = m.expr(rt)?;
+                let Some(nb) = self.internalize_expr_go(rt, b)? else { return Ok(None); };
+                if nb.borrow().same(b) {
+                    Ok(Some(e.to_owned()))
+                } else {
+                    let d = m.data(rt)?.to_owned(); Ok(Some(terms::mk_mdata(rt, d, nb)?))
+                }
+            }
+            ExprView::Proj(p) => {
+                let b = p.struct_(rt)?;
+                let Some(nb) = self.internalize_expr_go(rt, b)? else { return Ok(None); };
+                if nb.borrow().same(b) {
+                    Ok(Some(e.to_owned()))
+                } else {
+                    let tn = p.type_name(rt)?.to_owned(); let idx = p.idx(rt)?.to_owned(); Ok(Some(terms::mk_proj(rt, tn, idx, nb)?))
+                }
+            }
+            ExprView::ForallE(b) => {
+                let d = b.binder_type(rt)?;
+                let body = b.body(rt)?;
+                let Some(nd) = self.internalize_expr_go(rt, d)? else { return Ok(None); };
+                let Some(nb) = self.internalize_expr_go(rt, body)? else { return Ok(None); };
+                if nd.borrow().same(d) && nb.borrow().same(body) {
+                    Ok(Some(e.to_owned()))
+                } else {
+                    let bn = b.binder_name(rt)?.to_owned(); let bi = b.binder_info(rt)?; Ok(Some(terms::mk_binding(rt, FORALL, bn, nd, nb, bi)?))
+                }
+            }
+            ExprView::Lam(b) => {
+                let d = b.binder_type(rt)?;
+                let body = b.body(rt)?;
+                let Some(nd) = self.internalize_expr_go(rt, d)? else { return Ok(None); };
+                let Some(nb) = self.internalize_expr_go(rt, body)? else { return Ok(None); };
+                if nd.borrow().same(d) && nb.borrow().same(body) {
+                    Ok(Some(e.to_owned()))
+                } else {
+                    let bn = b.binder_name(rt)?.to_owned(); let bi = b.binder_info(rt)?; Ok(Some(terms::mk_binding(rt, LAM, bn, nd, nb, bi)?))
+                }
+            }
+            ExprView::LetE(_) => Ok(None),
+            _ => Ok(Some(e.to_owned())),
+        }
     }
 
     #[inline]
-    fn internalize_expr<C: Core>(&self, rt: &mut Rt<MetaHost<C>>, e: Ref<'_, Expr>) -> R<Option<Obj<Expr>>> {
+    fn internalize_expr<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, e: Ref<'_, Expr>) -> R<Option<Obj<Expr>>> {
         if self.pu != 0 || !has_fvar(rt, e)? {
             return Ok(Some(e.to_owned()));
         }
-        if !self.expr_needs_subst(rt, e)? {
+        if self.new_subst.is_empty() && self.old_subst_size == 0 {
             return Ok(Some(e.to_owned()));
         }
-        Ok(None)
+        self.internalize_expr_go(rt, e)
     }
 
     #[inline]
-    fn internalize_arg<C: Core>(&self, rt: &mut Rt<MetaHost<C>>, arg: Ref<'_, LcnfArg>) -> R<Option<Obj<LcnfArg>>> {
+    fn internalize_arg<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, arg: Ref<'_, LcnfArg>) -> R<Option<Obj<LcnfArg>>> {
         match arg.view() {
             LcnfArgView::Erased => Ok(Some(Obj::<LcnfArg>::erased())),
             LcnfArgView::Fvar(v) => match self.lookup_subst(v.fvar_id()) {
@@ -2182,7 +2293,7 @@ impl<'a> Internalizer<'a> {
     }
 
     #[inline]
-    fn internalize_args<C: Core>(&self, rt: &mut Rt<MetaHost<C>>, args: Ref<'_, Array<LcnfArg>>) -> R<Option<Obj<Array<LcnfArg>>>> {
+    fn internalize_args<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, args: Ref<'_, Array<LcnfArg>>) -> R<Option<Obj<Array<LcnfArg>>>> {
         let mut out = Vec::with_capacity(args.len());
         for a in args.iter() {
             let Some(na) = self.internalize_arg(rt, a)? else { return Ok(None); };
@@ -2191,7 +2302,7 @@ impl<'a> Internalizer<'a> {
         Ok(Some(Obj::array_of(out.into_iter())))
     }
 
-    fn internalize_let_value<C: Core>(&self, rt: &mut Rt<MetaHost<C>>, e: Ref<'_, LcnfLetValue>) -> R<Option<Obj<LcnfLetValue>>> {
+    fn internalize_let_value<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, e: Ref<'_, LcnfLetValue>) -> R<Option<Obj<LcnfLetValue>>> {
         Ok(Some(match e.view() {
             LcnfLetValueView::Erased | LcnfLetValueView::Lit(_) => e.to_owned(),
             LcnfLetValueView::Proj(x) => match self.norm_fvar(x.struct_()) {
@@ -2264,7 +2375,11 @@ impl<'a> Internalizer<'a> {
         let Some(ty) = self.internalize_expr(rt, p.type_())? else { return Ok(None); };
         let Some((fvar_id, idx_h)) = self.mk_new_fvar_id(p.fvar_id()) else { return Ok(None); };
         let np = Obj::<LcnfParam>::new(fvar_id.clone(), binder_name, ty, p.borrow());
+        let pos = self.new_params.len();
+        let nh = lean_rt::name::hash(fvar_id.borrow());
         self.new_params.push((idx_h, fvar_id, np.clone()));
+        let nps = &self.new_params;
+        self.new_param_by_name.insert_unique(nh, pos, |&j| lean_rt::name::hash(nps[j].1.borrow()));
         Ok(Some(np))
     }
 
@@ -2536,6 +2651,7 @@ fn run_internalize_with_ref<C: Core, T>(
     if old_cap == 0 || !old_cap.is_power_of_two() {
         return Ok(None);
     }
+    let old_params_obj = (pu == 0).then(|| c_st.with_value(rt, |st| st.lctx().params_pure().to_owned()));
     let (res, ngen_idx, next_idx, new_subst, subst_by_name, new_params, new_lets, new_funs) = {
         let mut intr = Internalizer {
             pu,
@@ -2545,15 +2661,20 @@ fn run_internalize_with_ref<C: Core, T>(
             next_idx,
             old_subst: old_subst_obj.borrow(),
             old_subst_size,
+            old_params: old_params_obj.as_ref().map(|o| o.borrow()),
             new_subst: Vec::new(),
             subst_by_name: HashTable::new(),
             new_params: Vec::new(),
+            new_param_by_name: HashTable::new(),
             new_lets: Vec::new(),
             new_funs: Vec::new(),
+            any_expr: None,
+            erased_expr: None,
         };
         let res = walk(&mut intr, rt)?;
         (res, intr.ngen_idx, intr.next_idx, intr.new_subst, intr.subst_by_name, intr.new_params, intr.new_lets, intr.new_funs)
     };
+    drop(old_params_obj);
     drop(old_subst_obj);
     let Some(val) = res else {
         return Ok(None);
@@ -2576,6 +2697,7 @@ lean_rt::prim! {
             && let Some((ngen_prefix, ngen_idx)) = core_st.with_value(rt, |st| Some((st.ngen().name_prefix().to_owned(), st.ngen().idx().to_machine::<u64>()?)))
             && let Some(next_idx) = c_st.with_value(rt, |st| st.next_idx().to_machine::<u64>())
         {
+            let old_params_obj = (pu == 0).then(|| c_st.with_value(rt, |st| st.lctx().params_pure().to_owned()));
             let (res, ngen_idx, next_idx, new_params, new_lets, new_funs) = {
                 let mut intr = Internalizer {
                     pu,
@@ -2585,15 +2707,20 @@ lean_rt::prim! {
                     next_idx,
                     old_subst: subst_obj.borrow(),
                     old_subst_size,
+                    old_params: old_params_obj.as_ref().map(|o| o.borrow()),
                     new_subst: Vec::new(),
                     subst_by_name: HashTable::new(),
                     new_params: Vec::new(),
+                    new_param_by_name: HashTable::new(),
                     new_lets: Vec::new(),
                     new_funs: Vec::new(),
+                    any_expr: None,
+                    erased_expr: None,
                 };
                 let res = intr.internalize_code(rt, code.borrow())?;
                 (res, intr.ngen_idx, intr.next_idx, intr.new_params, intr.new_lets, intr.new_funs)
             };
+            drop(old_params_obj);
             drop(subst_obj);
             if let Some(out) = res {
                 commit_internalize_states(rt, pu, ngen_idx, next_idx, new_params, new_lets, new_funs, c_st, core_st)?;
@@ -4059,6 +4186,31 @@ lean_rt::prim! {
         }
         Ok(Obj::<EstOut<Any, Any, Any>>::ok(Obj::scalar(0)))
     }
+}
+
+/// Follow `.proj` links through `CompilerM.State.lctx.letDecls` (pure phase). Returns `false` if the
+/// chain definitely cannot end in a `.const` let-value (e.g. hits a param, funDecl, `.fvar`, `.lit`,
+/// or `.erased`), in which case `Simp.inlineProjInst?` always returns `none`.
+pub(super) fn pure_proj_inst_chain_is_const<C: Core>(
+    rt: &Rt<MetaHost<C>>,
+    c_st: Ref<'_, StRef<CompilerMState>>,
+    start: Ref<'_, FVarId>,
+) -> bool {
+    c_st.with_value(rt, |st| {
+        let lets = st.lctx().let_decls_pure();
+        let mut cur = start;
+        for _ in 0..64 {
+            let Some(d) = fvar_hashmap_find(lets, cur) else {
+                return false;
+            };
+            match d.value().view() {
+                LcnfLetValueView::Proj(p) => cur = p.struct_(),
+                LcnfLetValueView::Const(_) => return true,
+                _ => return false,
+            }
+        }
+        true
+    })
 }
 
 pub(super) fn pure_lctx_fvar_type<C: Core>(
