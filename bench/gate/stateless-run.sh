@@ -130,7 +130,7 @@ run_once() {
   cleanup_vm() {
     [ "${cleaned:-0}" = 0 ] || return 0
     cleaned=1
-    [ -z "${ssh_cfg:-}" ] || rm -f "$ssh_cfg" "$ssh_cfg.ctl"
+    [ -z "${ssh_cfg:-}" ] || { [ -z "${vm:-}" ] || ssh -F "$ssh_cfg" -O exit "$vm" 2> /dev/null || true; rm -f "$ssh_cfg"; }
     if [ -n "${vm:-}" ]; then
       local usage_json
       usage_json=$(timeout 30 boat usage "$vm" --json 2>/dev/null || true)
@@ -199,7 +199,9 @@ Host $vm
   ServerAliveInterval 30
   ServerAliveCountMax 6
   ControlMaster auto
-  ControlPath $ssh_cfg.ctl
+  # A short socket path: ssh adds a random suffix while it sets the master up, and a Unix socket's path is at most
+  # 108 bytes, which the state directory and a long part name together exceed.
+  ControlPath /tmp/leap-ssh-%C
   ControlPersist 300
 EOF
   echo "TIMING $name ssh_ready $(sec "$t0" "$(now_ms)")s"
