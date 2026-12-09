@@ -24,12 +24,14 @@ Thread ids are `thread:delegated-task:command%3Amcp%3A<parent>%3Adelegate-task%3
 |---|---|---|---|
 | Reviewer Fable | claude-fable-5-2 | `37d3bf6e…/ac4f0e30-22fd-4a3a-9353-10cdcc6cda79` | — |
 | Reviewer Astra | antigravity-2 gemini-4-neon high | `37d3bf6e…/c951782d-757b-4386-bc1c-f81319039fb7` | — |
-| Writer 2a (stateful layer, host) | antigravity-2 gemini-4-neon high | `3e86102d…/2d108207-60dc-4605-8802-e31317c6ef5b` | `bx_zux2amrd` (xlarge) |
-| Prover 2b (term store, Rep) | Claude Opus 5.5 | `3e86102d…/91bedd99-97f4-4aea-80a5-cbb33e86d9e9` | `bx_zux2amrd` (xlarge) |
-| Writer wave 1 (inductive, M3) | antigravity-2 gemini-4-neon high | `a7c380e0…/9ae44238-92bc-4f94-892c-b46a366ff5aa` | `bx_68r2wyua` |
-| Prover 1c | Claude Opus 5.5 | `5eba6058…/752ed2ad-4113-42d1-a9be-f4273344924a` | `bx_68r2wyua` |
+| Writer 2a — pair 2 (host, terms/NbE/Rep port, images) | antigravity-2 gemini-4-neon high | `3e86102d…/2d108207-60dc-4605-8802-e31317c6ef5b` | `bx_zux2amrd` (xlarge) |
+| Prover 2b — pair 2 | Claude Opus 5.5 | `3e86102d…/91bedd99-97f4-4aea-80a5-cbb33e86d9e9` | `bx_zux2amrd` (xlarge) |
+| Writer wave 1 — pair 1 (stateful step layer, assembly) | antigravity-2 gemini-4-neon high | `a7c380e0…/9ae44238-92bc-4f94-892c-b46a366ff5aa` | `bx_68r2wyua` |
+| Prover 1c — pair 1 | Claude Opus 5.5 | `5eba6058…/752ed2ad-4113-42d1-a9be-f4273344924a` | `bx_68r2wyua` |
 | W3 (extraction, host generator, gates) | Claude | `46c6e8ad…/9963b1db-b438-4f26-a2aa-9b0ec7e94696` | `bx_uuagwf4u`, `bx_by5gqtzm` |
 | Lead (kernel speed on leap entry points) | Claude Opus 5.5 | `46c6e8ad…/92aa38f9-ba2b-4998-9351-c6708e810dca` | `bx_fugsrjxd` |
+
+Pairs own areas end to end (Gregor, 12-09). Pair 1 (wave 1 + 1c prover): Layered/Stateful/{Inductive, InductiveZeroRank, Declare, Flush, StepSim, Module, ModuleImport, DagSim, Query, Marks, HostBridge, Native/*}, Statement/NonVacuous and the top-level assembly. Pair 2 (2a + 2b): Host/* (including the worker-pool contracts and std rows), Layered/Terms/*, Layered/Nbe/*, the Rep layer (RepModel, Phys, EngineFrame, Rep), Image/* and the writer chain. A prover proves only its own writer's statements and pushes back only to that writer.
 
 The reviewers decide technical questions jointly: each derives independently, then they compare and send one answer. Hard conceptual questions go to them; the rest is settled within the team. The stall watcher is scheduled task `scheduled-task:2e901586…` with state in `~/code/leap-scratch/stallwatch-kernel` (`paused` lists parked threads). VM alerts go to the thread recorded in `~/code/leap-scratch/remote/vms.tsv`.
 
