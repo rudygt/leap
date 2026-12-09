@@ -1308,6 +1308,16 @@ impl<H: Host> Rt<H> {
         true
     }
 
+    /// Whether `name` is registered as a guarded override ([`Rt::over_if_matches`]).
+    pub(crate) fn is_guarded(&self, name: Ref<'_, crate::views::Name>) -> bool {
+        if self.guarded.is_empty() || !self.may_be_registered(name) {
+            return false;
+        }
+        let mut prefixes = smallvec::SmallVec::new();
+        let h = text_hashes(name, &mut prefixes);
+        self.guarded.get(h, name).is_some()
+    }
+
     /// Bind any guarded overrides whose names are present in the loaded directory.
     pub(crate) fn bind_guarded_imports(&mut self) {
         if self.guarded.is_empty() {
