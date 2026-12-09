@@ -38,6 +38,7 @@ pub fn load<H: Host>(host: H, im: Images, first: &[bool], setup: impl FnOnce(&mu
     rt.directory_key = cache.as_ref().map(|c| c.key);
     if let Some(cache) = &cache && cache.restore(&mut rt, &im)? {
         rt.fns.finish_imports();
+        rt.bind_guarded_imports();
         return Ok((rt, im));
     }
     let prefix = if let Some(cache) = &cache { cache.restore_prefix(&mut rt, &im)? } else { None };
@@ -47,6 +48,7 @@ pub fn load<H: Host>(host: H, im: Images, first: &[bool], setup: impl FnOnce(&mu
             let _ = cache.save(&rt, &im, Some(p), p.exports.clone())?;
         }
         rt.fns.finish_imports();
+        rt.bind_guarded_imports();
         return Ok((rt, im));
     }
     let start_mod = prefix.as_ref().map_or(0, |p| p.modules);
@@ -138,6 +140,7 @@ pub fn load<H: Host>(host: H, im: Images, first: &[bool], setup: impl FnOnce(&mu
     let saved_names = if let Some(cache) = cache { cache.save(&rt, &im, prefix.as_ref(), exports_vec)? } else { None };
     rt.fns.finish_imports();
     rt.compact_imported_index(saved_names);
+    rt.bind_guarded_imports();
     Ok((rt, im))
 }
 
@@ -147,5 +150,6 @@ pub fn load_shared<H: Host>(host: H, im: Images, shared: SharedImports<H>, setup
     crate::prims::register(&mut rt);
     setup(&mut rt);
     rt.install_shared_imports(shared);
+    rt.bind_guarded_imports();
     (rt, im)
 }
