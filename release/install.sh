@@ -1,7 +1,7 @@
 #!/bin/sh
 # install.sh [TAG]: install leap, the release TAG (the latest one by default), into $LEAP_HOME (~/.leap):
 #   curl -fsSL https://leap.mitscha-baude.at/install.sh | sh
-#   curl -fsSL https://leap.mitscha-baude.at/install.sh | sh -s -- v0.1.0
+#   curl -fsSL https://leap.mitscha-baude.at/install.sh | sh -s -- 4.35-0.6
 # A release is a leap toolchain for one Lean version (LEAN, e.g. 4.35.0, from the site's tags.txt). It downloads the
 # release's tarball, checks it against the release's SHA256SUMS, unpacks it into $LEAP_HOME/toolchains/LEAN/TAG, makes
 # it $LEAP_HOME/current when LEAN is the newest line installed, and links its toolchain set where leap reads it
@@ -24,7 +24,7 @@ for tool in curl tar sha256sum git cc nm; do
 done
 
 tag=${1:-$(curl -fsSL "$url/latest")}
-case $tag in v[0-9]*) ;; *) fail "not a release tag: $tag" ;; esac
+case $tag in v[0-9]* | [0-9]*.*-[0-9]*.*) ;; *) fail "not a release tag: $tag" ;; esac
 lean=$(curl -fsSL "$url/tags.txt" | awk -v t="$tag" '$1 == t {print $2; exit}')
 [ -n "$lean" ] || fail "no release $tag at $url (its tags.txt)"
 toolchain=leanprover--lean4---v$lean

@@ -99,7 +99,7 @@ Usage: leap update [OPTIONS] [TAG]
        leap self-update [OPTIONS] [TAG]
 
 Install the newest release for each Lean version leap has installed and for the
-latest release's Lean version (or the release TAG, like v0.1.1), keeping the elan
+latest release's Lean version (or the release TAG, like 4.35-0.6), keeping the elan
 `leap` toolchain link and editor setup up to date.
 
 Options:
@@ -1209,35 +1209,49 @@ fn release_url() -> String {
     }
 }
 
-fn is_valid_release_tag(tag: &str) -> bool {
-    let mut chars = tag.chars();
-    matches!(chars.next(), Some('v'))
-        && chars.next().is_some_and(|c| c.is_ascii_digit())
-        && tag
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-}
-
-/// Parse a release tag like `v0.1.1` or `v0.2.0-rc1` for ordering.
-/// Stable releases sort after prereleases of the same `(major, minor, patch)`.
-fn parse_semver(tag: &str) -> Option<(u64, u64, u64, bool, String)> {
-    let rest = tag.strip_prefix('v')?;
-    let (core, pre) = match rest.split_once('-') {
-        Some((c, p)) => (c, p.to_owned()),
+/// Parse a release tag for ordering: either legacy `v<major>.<minor>.<patch>[-<pre>]` (epoch 0) or
+/// `<lean>-<leap>[-<pre>]` such as `4.35-0.6`, `4.36-0.6` or `4.36-0.7-rc1` (epoch 1).
+/// Stable releases sort after prereleases of the same version.
+fn parse_release_tag(tag: &str) -> Option<(u8, Vec<u64>, Vec<u64>, bool, String)> {
+    let valid_pre = |p: &str| {
+        !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    };
+    let parse_nums = |s: &str, min_parts: usize| -> Option<Vec<u64>> {
+        let parts: Vec<u64> = s
+            .split('.')
+            .map(|p| (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())).then(|| p.parse().ok()).flatten())
+            .collect::<Option<Vec<_>>>()?;
+        (parts.len() >= min_parts).then_some(parts)
+    };
+    if let Some(rest) = tag.strip_prefix('v') {
+        let (core, pre) = match rest.split_once('-') {
+            Some((c, p)) if valid_pre(p) => (c, p.to_owned()),
+            Some(_) => return None,
+            None => (rest, String::new()),
+        };
+        let nums = parse_nums(core, 3)?;
+        if nums.len() != 3 {
+            return None;
+        }
+        return Some((0, Vec::new(), nums, pre.is_empty(), pre));
+    }
+    let (lean, rest) = tag.split_once('-')?;
+    let lean_nums = parse_nums(lean, 2)?;
+    let (leap, pre) = match rest.split_once('-') {
+        Some((c, p)) if valid_pre(p) => (c, p.to_owned()),
+        Some(_) => return None,
         None => (rest, String::new()),
     };
-    let mut parts = core.split('.');
-    let major: u64 = parts.next()?.parse().ok()?;
-    let minor: u64 = parts.next()?.parse().ok()?;
-    let patch: u64 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((major, minor, patch, pre.is_empty(), pre))
+    let leap_nums = parse_nums(leap, 2)?;
+    Some((1, lean_nums, leap_nums, pre.is_empty(), pre))
+}
+
+fn is_valid_release_tag(tag: &str) -> bool {
+    parse_release_tag(tag).is_some()
 }
 
 fn is_newer_release(candidate: &str, current: &str) -> bool {
-    match (parse_semver(candidate), parse_semver(current)) {
+    match (parse_release_tag(candidate), parse_release_tag(current)) {
         (Some(c), Some(cur)) => c > cur,
         _ => false,
     }
@@ -1291,7 +1305,7 @@ fn parse_update_args(args: &[String]) -> Result<UpdateArgs, String> {
                     return Err("expected at most one release TAG for `leap update`".to_owned());
                 }
                 if !is_valid_release_tag(tag) {
-                    return Err(format!("invalid release tag `{tag}` (expected e.g. `v0.1.1`)"));
+                    return Err(format!("invalid release tag `{tag}` (expected e.g. `4.35-0.6`)"));
                 }
                 out.tag = Some(tag.to_owned());
             }
@@ -1412,9 +1426,9 @@ fn installed_toolchains(home: &Path) -> Vec<(String, Vec<String>)> {
             let dir = root.join(&lean);
             let mut tags: Vec<String> = names(&dir)
                 .into_iter()
-                .filter(|t| parse_semver(t).is_some() && dir.join(t).join("bin/leap").is_file())
+                .filter(|t| parse_release_tag(t).is_some() && dir.join(t).join("bin/leap").is_file())
                 .collect();
-            tags.sort_by_key(|t| parse_semver(t));
+            tags.sort_by_key(|t| parse_release_tag(t));
             (!tags.is_empty()).then_some((lean, tags))
         })
         .collect();
@@ -1487,7 +1501,7 @@ fn prune_old_releases_in(home: &Path, toolchain_links: &Path) -> Result<(usize, 
         out.sort();
         Ok(out)
     };
-    let tag_of = |path: &Path| path.file_name().and_then(|n| n.to_str()).and_then(parse_semver);
+    let tag_of = |path: &Path| path.file_name().and_then(|n| n.to_str()).and_then(parse_release_tag);
     let is_release = |path: &Path| path.is_dir() && !path.is_symlink() && tag_of(path).is_some();
     let is_current = |path: &Path| current.is_some() && std::fs::canonicalize(path).ok() == current;
     let mut doomed = Vec::new();
@@ -1767,7 +1781,7 @@ fn maybe_hint_update(as_lake: bool, quiet: bool, offline: bool) {
         let _ = Command::new("sh")
             .args([
                 "-c",
-                "tag=$(curl -fsSL --max-time 3 \"$1\" 2>/dev/null | tr -d '\\r\\n') && case \"$tag\" in v[0-9]*) printf '{\"checked_at\":%s,\"latest\":\"%s\"}\\n' \"$(date +%s)\" \"$tag\" > \"$2\" && mv -f \"$2\" \"$3\" ;; esac",
+                "tag=$(curl -fsSL --max-time 3 \"$1\" 2>/dev/null | tr -d '\\r\\n') && case \"$tag\" in v[0-9]*|[0-9]*.*-[0-9]*.*) printf '{\"checked_at\":%s,\"latest\":\"%s\"}\\n' \"$(date +%s)\" \"$tag\" > \"$2\" && mv -f \"$2\" \"$3\" ;; esac",
                 "sh",
             ])
             .arg(&url)
@@ -5331,21 +5345,34 @@ mod tests {
     fn self_update_version_helpers_and_prune() {
         assert!(super::is_valid_release_tag("v0.1.0"));
         assert!(super::is_valid_release_tag("v0.1.1-rc1"));
+        assert!(super::is_valid_release_tag("4.35-0.6"));
+        assert!(super::is_valid_release_tag("4.36-0.6"));
+        assert!(super::is_valid_release_tag("4.36-0.10"));
+        assert!(super::is_valid_release_tag("4.36-0.7-rc1"));
         assert!(!super::is_valid_release_tag("0.1.0"));
+        assert!(!super::is_valid_release_tag("4.35-6"));
+        assert!(!super::is_valid_release_tag("4-0.6"));
         assert!(!super::is_valid_release_tag("dev"));
         assert!(!super::is_valid_release_tag("v0.1.0;rm -rf /"));
+        assert!(!super::is_valid_release_tag("4.35-0.6;rm -rf /"));
 
         assert!(super::is_newer_release("v0.1.1", "v0.1.0"));
         assert!(super::is_newer_release("v0.2.0", "v0.1.9"));
         assert!(super::is_newer_release("v0.1.1", "v0.1.1-rc1"));
-        assert!(!super::is_newer_release("v0.1.0", "v0.1.0"));
-        assert!(!super::is_newer_release("v0.1.0", "v0.1.1"));
+        assert!(super::is_newer_release("4.35-0.6", "v0.1.5"));
+        assert!(super::is_newer_release("4.35-0.7", "4.35-0.6"));
+        assert!(super::is_newer_release("4.35-0.10", "4.35-0.7"));
+        assert!(super::is_newer_release("4.36-0.6", "4.35-0.10"));
+        assert!(super::is_newer_release("4.36-0.7", "4.36-0.7-rc1"));
+        assert!(!super::is_newer_release("v0.1.5", "4.35-0.6"));
+        assert!(!super::is_newer_release("4.35-0.6", "4.35-0.6"));
+        assert!(!super::is_newer_release("4.35-0.6", "4.36-0.6"));
 
         let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
-        let parsed = super::parse_update_args(&s(&["--check", "--prune", "v0.1.2"])).unwrap();
+        let parsed = super::parse_update_args(&s(&["--check", "--prune", "4.36-0.6"])).unwrap();
         assert_eq!(
             parsed,
-            super::UpdateArgs { help: false, check: true, force: false, prune: true, tag: Some("v0.1.2".into()) }
+            super::UpdateArgs { help: false, check: true, force: false, prune: true, tag: Some("4.36-0.6".into()) }
         );
         assert!(super::parse_update_args(&s(&["--bogus"])).is_err());
         assert!(super::parse_update_args(&s(&["not-a-tag"])).is_err());
@@ -5388,13 +5415,13 @@ mod tests {
             std::fs::write(dir.join("bin/leap"), "").unwrap();
             dir
         };
-        let old = release("toolchains/4.35.0/v0.1.3");
-        let pinned = release("toolchains/4.35.0/v0.1.9");
-        let newest = release("toolchains/4.35.0/v0.1.10");
-        let other_old = release("toolchains/4.37.0/v0.2.0-rc1");
-        let other_newest = release("toolchains/4.37.0/v0.2.0");
+        let old = release("toolchains/4.35.0/v0.1.5");
+        let pinned = release("toolchains/4.35.0/4.35-0.6");
+        let newest = release("toolchains/4.35.0/4.35-0.10");
+        let other_old = release("toolchains/4.37.0/4.37-0.7-rc1");
+        let other_newest = release("toolchains/4.37.0/4.37-0.7");
         let legacy = release("releases/v0.1.2");
-        std::os::unix::fs::symlink("toolchains/4.35.0/v0.1.9", home.join("current")).unwrap();
+        std::os::unix::fs::symlink("toolchains/4.35.0/4.35-0.6", home.join("current")).unwrap();
         let links = home.join("cache-toolchains");
         std::fs::create_dir_all(&links).unwrap();
         std::os::unix::fs::symlink(old.join("toolchain"), links.join("leanprover--lean4---v4.35.0")).unwrap();
@@ -5402,8 +5429,8 @@ mod tests {
         std::os::unix::fs::symlink(home.join("elsewhere"), links.join("leanprover--lean4---v4.34.0")).unwrap();
 
         assert_eq!(super::installed_toolchains(home), [
-            ("4.35.0".to_owned(), vec!["v0.1.3".to_owned(), "v0.1.9".to_owned(), "v0.1.10".to_owned()]),
-            ("4.37.0".to_owned(), vec!["v0.2.0-rc1".to_owned(), "v0.2.0".to_owned()]),
+            ("4.35.0".to_owned(), vec!["v0.1.5".to_owned(), "4.35-0.6".to_owned(), "4.35-0.10".to_owned()]),
+            ("4.37.0".to_owned(), vec!["4.37-0.7-rc1".to_owned(), "4.37-0.7".to_owned()]),
         ]);
         let (removed, _) = super::prune_old_releases_in(home, &links).unwrap();
         assert_eq!(removed, 3);
@@ -5423,25 +5450,25 @@ mod tests {
     fn toolchain_remove_moves_current() {
         let tmp = super::TempDir::new("leap-toolchain-remove");
         let home = tmp.path();
-        for rel in ["toolchains/4.35.0/v0.1.7", "toolchains/4.36.0/v0.2.0", "toolchains/4.36.0/v0.2.1", "toolchains/4.37.0/v0.3.0"] {
+        for rel in ["toolchains/4.35.0/4.35-0.6", "toolchains/4.36.0/4.36-0.6", "toolchains/4.36.0/4.36-0.7", "toolchains/4.37.0/4.37-0.7"] {
             std::fs::create_dir_all(home.join(rel).join("bin")).unwrap();
             std::fs::create_dir_all(home.join(rel).join("toolchain")).unwrap();
             std::fs::write(home.join(rel).join("bin/leap"), "").unwrap();
         }
-        std::os::unix::fs::symlink("toolchains/4.37.0/v0.3.0", home.join("current")).unwrap();
+        std::os::unix::fs::symlink("toolchains/4.37.0/4.37-0.7", home.join("current")).unwrap();
         let links = home.join("cache-toolchains");
         std::fs::create_dir_all(&links).unwrap();
-        std::os::unix::fs::symlink(home.join("toolchains/4.37.0/v0.3.0/toolchain"), links.join("leanprover--lean4---v4.37.0")).unwrap();
+        std::os::unix::fs::symlink(home.join("toolchains/4.37.0/4.37-0.7/toolchain"), links.join("leanprover--lean4---v4.37.0")).unwrap();
 
         super::remove_toolchain_in(home, "4.37.0", &links).unwrap();
         assert!(!home.join("toolchains/4.37.0").exists());
-        assert_eq!(std::fs::read_link(home.join("current")).unwrap(), std::path::Path::new("toolchains/4.36.0/v0.2.1"));
+        assert_eq!(std::fs::read_link(home.join("current")).unwrap(), std::path::Path::new("toolchains/4.36.0/4.36-0.7"));
         assert!(std::fs::symlink_metadata(links.join("leanprover--lean4---v4.37.0")).is_err());
         // Another Lean version than current's goes without moving it.
         super::remove_toolchain_in(home, "4.35.0", &links).unwrap();
-        assert_eq!(std::fs::read_link(home.join("current")).unwrap(), std::path::Path::new("toolchains/4.36.0/v0.2.1"));
+        assert_eq!(std::fs::read_link(home.join("current")).unwrap(), std::path::Path::new("toolchains/4.36.0/4.36-0.7"));
         assert!(super::remove_toolchain_in(home, "4.36.0", &links).is_err());
-        assert!(home.join("toolchains/4.36.0/v0.2.1").exists());
+        assert!(home.join("toolchains/4.36.0/4.36-0.7").exists());
         assert!(super::remove_toolchain_in(home, "4.35.0", &links).is_err());
     }
 
@@ -5456,10 +5483,12 @@ mod tests {
         assert!(super::lean_version_key("4.36.0-rc1") < super::lean_version_key("4.36.0"));
         assert!(super::lean_version_key("4.9.0") < super::lean_version_key("4.10.0"));
 
-        let site = super::parse_versions("4.35.0 v0.1.9 maintenance\n4.36.0 v0.2.0 active\n").unwrap();
-        assert_eq!(site[1], super::SiteLine { lean: "4.36.0".into(), tag: "v0.2.0".into(), status: "active".into() });
-        assert!(super::parse_versions("4.35.0 v0.1.9\n").is_err());
-        assert!(super::parse_versions("v4.35.0 v0.1.9 active\n").is_err());
+        let site = super::parse_versions("4.35.0 4.35-0.6 maintenance\n4.36.0 4.36-0.6 active\n").unwrap();
+        assert_eq!(site[0], super::SiteLine { lean: "4.35.0".into(), tag: "4.35-0.6".into(), status: "maintenance".into() });
+        assert_eq!(site[1], super::SiteLine { lean: "4.36.0".into(), tag: "4.36-0.6".into(), status: "active".into() });
+        assert!(super::parse_versions("4.35.0 v0.1.5 active\n").is_ok());
+        assert!(super::parse_versions("4.35.0 4.35-0.6\n").is_err());
+        assert!(super::parse_versions("v4.35.0 4.35-0.6 active\n").is_err());
     }
 
     #[test]
