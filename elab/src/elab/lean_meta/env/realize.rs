@@ -815,6 +815,7 @@ fn isolated_scope<C: Core, T>(rt: &mut Rt<H<C>>, id: usize, query: bool, f: impl
     elab.realization_barriers.clone_from(&ctx.realization_barriers);
     // The realization's work is a command of its own: the records logged from now on are its.
     elab.begin_command_records();
+    super::super::info::materialize_all_lazy_mctxs(rt)?;
     let result = rt.with_replaced_elab(&mut elab, |rt| {
         let mut view = query.then(|| ctx.query_view.borrow_mut().take()).flatten().unwrap_or_else(|| ctx.view.clone());
         if !view.layers_ready && let Some([dep, ent, sdep, sent]) = ctx.cached_layers.get() {

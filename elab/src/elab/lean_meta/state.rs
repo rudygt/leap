@@ -1458,6 +1458,7 @@ pub(super) fn isolated_metavariables<C: Core, T>(rt: &mut Rt<MetaHost<C>>, f: im
 }
 
 fn isolate<C: Core, T>(rt: &mut Rt<MetaHost<C>>, swap: fn(&mut super::handles::Handles, &mut super::handles::Handles), f: impl FnOnce(&mut Rt<MetaHost<C>>) -> R<T>) -> R<T> {
+    super::info::materialize_all_lazy_mctxs(rt)?;
     let el = rt.elab();
     let (saved, lctx, depth) = (el.m.save(), el.m.lctx(), el.m.mctx_depth());
     let pending = el.pending.clone();

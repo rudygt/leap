@@ -431,6 +431,7 @@ impl<C: Core> TaskContext<C> {
     /// The context of a task the running one creates now: the running task's world, settings, synchronized contexts
     /// and the command it runs in, with none of its native calls.
     fn created(rt: &mut Rt<MetaHost<C>>) -> Self {
+        let _ = info::materialize_all_lazy_mctxs(rt);
         let mut c = Self::fork(rt);
         let m = &mut rt.elab().m;
         let origin = m.origin();
@@ -480,6 +481,7 @@ impl<C: Core> TaskContext<C> {
     /// Outside elaboration (the runtime's initializers) a task has no elaboration state.
     fn switch(rt: &mut Rt<MetaHost<C>>, theirs: Option<Box<Self>>, finished: bool, task: bool) -> Option<Box<Self>> {
         if !rt.host.has_elab() { return None; }
+        let _ = info::materialize_all_lazy_mctxs(rt);
         let generation = rt.elab().reset_generation;
         let mut next = match theirs {
             Some(c) if c.generation == generation => c,
@@ -5053,6 +5055,8 @@ impl<C: Core> Elab<C> {
             let outer = meta.rt.elab().begin_lint_realized();
             let r = meta.run_lean_command(stx.clone(), |rt, spec| lean_rt::calls::run_frontend_linters(rt, spec, stx, array, lean_rt::typed::Erased));
             meta.rt.elab().end_lint_realized(outer);
+            meta.rt.host.pending_lazy_mctxs.clear();
+            meta.rt.host.info_epoch += 1;
             if let Some((converted_at, converted_time)) = converted_timing {
                 meta.rt.host.linter_instructions[1] += crate::instr::count() - converted_at;
                 meta.rt.host.linter_time[1] += converted_time.elapsed();

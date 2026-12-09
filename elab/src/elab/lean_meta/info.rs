@@ -464,7 +464,8 @@ fn materialize_lazy_inner<'a, C: Core>(
         .borrow_mut()
         .take()
         .ok_or_else(|| Trap("lazy tactic context materialized before finish or re-entrantly".into()))?;
-    let built = match spec {
+    let log_len = rt.host.hs.named_levels.log.len();
+    let built_res = match spec {
         LazyMctxSpec::Tactic(version, mut roots) => {
             roots.terms.sort_unstable();
             roots.terms.dedup();
@@ -473,10 +474,15 @@ fn materialize_lazy_inner<'a, C: Core>(
             let mut history = std::mem::take(&mut rt.host.info_history);
             let projection = Rc::new(rt.elab().m.project_tactic_version(&version, &mut history, roots.terms, &roots.locals));
             rt.host.info_history = history;
-            projected_context_live(rt, projection)?
+            projected_context_live(rt, projection)
         }
-        LazyMctxSpec::Command(mvars, lmvars, local_ctxs) => declare_live(rt, mvars, lmvars, local_ctxs)?,
+        LazyMctxSpec::Command(mvars, lmvars, local_ctxs) => declare_live(rt, mvars, lmvars, local_ctxs),
     };
+    for &i in &rt.host.hs.named_levels.log[log_len..] {
+        rt.host.hs.named_levels.seen.remove(&i);
+    }
+    rt.host.hs.named_levels.log.truncate(log_len);
+    let built = built_res?;
     rt.host.frozen_mctxs.insert(built.borrow(), ContextStorage::Linter);
     Ok(inner.materialized.get_or_init(|| built).borrow())
 }
