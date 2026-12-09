@@ -127,7 +127,7 @@ impl<T> Obj<Array<T>> {
     }
     /// `Array.replicate n v`.
     pub fn replicate(n: usize, v: Obj<T>) -> Self {
-        Self::array_of(std::iter::repeat_n(v, n))
+        Self::array_replicate(n, v)
     }
     /// The elements of `values` appended, reserving room for all of them first.
     pub fn extend_from(self, values: Ref<'_, Array<T>>) -> Self {

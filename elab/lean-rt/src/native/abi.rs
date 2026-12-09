@@ -22,7 +22,7 @@ pub const CHECKED: bool = cfg!(feature = "rc-check");
 pub const HEAP_CHECK: bool = cfg!(feature = "heap-check");
 
 /// The version of the descriptor layout and of the native calling convention; a library of another is refused.
-pub const VERSION: u64 = 21;
+pub const VERSION: u64 = 22;
 
 /// The symbol of a library's index of module descriptors.
 pub const INDEX_SYMBOL: &str = "leap_native_index";
@@ -101,6 +101,9 @@ pub struct NativeCtx {
     /// The runtime thread's count of objects whose address Lean code took (`obj::addr_uses`), which native code's
     /// inline `ptrAddrUnsafe` increments.
     pub addr_uses: *mut u64,
+    /// The runtime thread's `impure_epoch` counter (`obj::impure_epoch`), which native code increments when
+    /// allocating an `ST.Ref` inline.
+    pub impure: *mut u64,
 }
 
 /// A function's native code: the entry native code calls (`tailcc`, the context then the arguments as words) and the

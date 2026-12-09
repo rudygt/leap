@@ -287,6 +287,8 @@ struct Free {
     beats: u64,
     /// The objects whose address Lean code took (`ptrAddrUnsafe`), whatever path ran it ([`addr_uses`]).
     addr_uses: u64,
+    /// Monotonic counter bumped on impure operations (cell allocation, shared-cell read, thunk force, task/promise read, etc.).
+    impure_epoch: u64,
     /// Bytes in the small-object arena and the unused tails of its completed chunks.
     reserved: usize,
     tails: usize,
@@ -299,7 +301,7 @@ struct Free {
 
 impl Free {
     const fn new() -> Self {
-        Self { heads: [ptr::null_mut(); SMALL / 8 + 1], next: ptr::null_mut(), end: ptr::null_mut(), beats: 0, addr_uses: 0, reserved: 0, tails: 0,
+        Self { heads: [ptr::null_mut(); SMALL / 8 + 1], next: ptr::null_mut(), end: ptr::null_mut(), beats: 0, addr_uses: 0, impure_epoch: 0, reserved: 0, tails: 0,
             chunks: Vec::new(), chunk_size: 0, owner: 0, reclaim_at: 64 << 20, permanent: Permanent::new() }
     }
 }
@@ -949,23 +951,24 @@ pub const CELL_CONTEXT_MARK: u8 = 0xc7;
 /// A cell whose contents may be read outside the native context that created it.
 pub const ESCAPED_CONTEXT: usize = usize::MAX;
 
-thread_local! {
-    /// Monotonic counter bumped whenever the current thread allocates a cell, reads a shared/persistent cell,
-    /// forces a thunk, reads a task or promise, initializes a global constant, or mints/returns a local handle
-    /// or extension version handle. Used to certify pure immutable fold outputs in O(1).
-    static IMPURE_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
 static GLOBAL_HAS_IMPURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Monotonic counter bumped whenever the current thread allocates a cell, reads a shared/persistent cell,
+/// forces a thunk, reads a task or promise, initializes a global constant, or mints/returns a local handle
+/// or extension version handle. Used to certify pure immutable fold outputs in O(1).
 #[inline(always)]
 pub fn impure_epoch() -> u64 {
-    IMPURE_EPOCH.with(|c| c.get())
+    with_free(|f| f.impure_epoch)
 }
 
 #[inline(always)]
 pub fn mark_impure() {
-    IMPURE_EPOCH.with(|c| c.set(c.get().wrapping_add(1)));
+    with_free(|f| f.impure_epoch = f.impure_epoch.wrapping_add(1));
+}
+
+/// [`impure_epoch`]'s cell, which native code increments when allocating a cell inline.
+pub fn impure_epoch_cell() -> *mut u64 {
+    with_free(|f| &mut f.impure_epoch as *mut u64)
 }
 
 #[inline(always)]
@@ -3981,6 +3984,26 @@ impl<T> Obj<crate::view::Array<T>> {
     /// An empty array with room for `capacity` elements.
     pub(crate) fn array_with_capacity(capacity: usize) -> Self {
         Obj(alloc_array_raw(0, capacity).cast(), std::marker::PhantomData)
+    }
+    /// `Array.replicate n v`: an array of `n` copies of `v` with a single `inc_n` for the extra `n - 1` references.
+    pub(crate) fn array_replicate(n: usize, v: Obj<T>) -> Self {
+        if n == 0 {
+            return Obj::empty_array();
+        }
+        let mut a = Self::array_with_capacity(n);
+        let raw = v.into_raw();
+        if n > 1 {
+            let mut rem = n - 1;
+            while rem > 0 {
+                let step = rem.min(i32::MAX as usize) as u32;
+                inc_n(raw, step);
+                rem -= step as usize;
+            }
+        }
+        let (ah, _, spare) = a.array_parts_mut();
+        spare[..n].fill(std::mem::MaybeUninit::new(raw));
+        ah.size = n;
+        a
     }
     /// The array, exclusive, with room for `extra` more elements. A shared array is copied, reporting nonlinear use.
     #[inline]

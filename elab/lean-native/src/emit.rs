@@ -49,6 +49,7 @@ const CELL_CONTEXT: u32 = std::mem::offset_of!(NativeCtx, cell_context) as u32;
 const HEADS: u32 = std::mem::offset_of!(NativeCtx, heads) as u32;
 const BEATS: u32 = std::mem::offset_of!(NativeCtx, beats) as u32;
 const ADDR_USES: u32 = std::mem::offset_of!(NativeCtx, addr_uses) as u32;
+const IMPURE: u32 = std::mem::offset_of!(NativeCtx, impure) as u32;
 const EXPR_APP: u32 = std::mem::offset_of!(NativeCtx, expr_app) as u32;
 const LIVE: u32 = std::mem::offset_of!(NativeCtx, live) as u32;
 const POP_CHECK: u32 = std::mem::offset_of!(NativeCtx, pop_check) as u32;
@@ -146,6 +147,16 @@ enum Form {
     ArrayMkEmpty,
     /// `ST.Prim.Ref.ptrEq`: pointer equality.
     RefPtrEq,
+    /// `ST.Prim.mkRef`: inline 32-byte `REF` cell allocation.
+    RefMk,
+    /// `Array.propagateMark`: fast no-op when source array is not marked linear.
+    ArrayPropagateMark,
+    /// `Lean.Expr.fvar._override` / `Lean.mkFVar` / `Lean.Expr.mvar._override` / `Lean.mkMVar`.
+    ExprVar { tag: u8, salt: u64, flag_bit: u32 },
+    /// `Lean.Expr.const._override` / `Lean.mkConst` for empty universe level list (`List.nil`).
+    ExprConst,
+    /// `Lean.Expr.lam._override` (tag 6) and `Lean.Expr.forallE._override` (tag 7) on plain `Expr` children.
+    ExprBinding(u8),
     /// A form that runs in place of a host replacement (`Bi::for_host`), as the interpreter runs it.
     Host(Bi),
 }
@@ -170,6 +181,11 @@ impl Form {
             Form::ArrayPop => "-o",
             Form::Push => "-oo",
             Form::RefPut | Form::RefSwap => "--bo-",
+            Form::RefMk => "--o-",
+            Form::ArrayPropagateMark => "--bo",
+            Form::ExprVar { .. } => "o",
+            Form::ExprConst => "oo",
+            Form::ExprBinding(_) => "ooo-",
             Form::Set { .. } => "-o-o",
             Form::ArraySwap => "-o--",
             _ => return None,
@@ -214,7 +230,24 @@ fn inline_form(name: &str, nargs: usize) -> Option<Form> {
         "Lean.Expr.hasLooseBVar" if nargs == 2 => return Some(Form::ExprHasLooseBVar),
         "Array.pop" if nargs == 2 => return Some(Form::ArrayPop),
         "Array.mkEmpty" | "Array.emptyWithCapacity" if nargs == 2 && !CHECKED && !lean_rt::native::HEAP_CHECK => return Some(Form::ArrayMkEmpty),
+        "Array.propagateMark" if nargs == 4 => return Some(Form::ArrayPropagateMark),
         "ST.Prim.Ref.ptrEq" if nargs == 5 => return Some(Form::RefPtrEq),
+        "ST.Prim.mkRef" if nargs == 4 && !CHECKED && !lean_rt::native::HEAP_CHECK => return Some(Form::RefMk),
+        "Lean.Expr.fvar._override" | "Lean.mkFVar" if nargs == 1 && !CHECKED && !lean_rt::native::HEAP_CHECK => {
+            return Some(Form::ExprVar { tag: 1, salt: 13, flag_bit: 40 });
+        }
+        "Lean.Expr.mvar._override" | "Lean.mkMVar" if nargs == 1 && !CHECKED && !lean_rt::native::HEAP_CHECK => {
+            return Some(Form::ExprVar { tag: 2, salt: 17, flag_bit: 41 });
+        }
+        "Lean.Expr.const._override" | "Lean.mkConst" if nargs == 2 && !CHECKED && !lean_rt::native::HEAP_CHECK => {
+            return Some(Form::ExprConst);
+        }
+        "Lean.Expr.lam._override" if nargs == 4 && !CHECKED && !lean_rt::native::HEAP_CHECK => {
+            return Some(Form::ExprBinding(6));
+        }
+        "Lean.Expr.forallE._override" if nargs == 4 && !CHECKED && !lean_rt::native::HEAP_CHECK => {
+            return Some(Form::ExprBinding(7));
+        }
         "Lean.Expr.eqv" | "Lean.Expr.equal" if nargs == 2 => return Some(Form::ExprEqv),
         "String.Pos.Raw.next" | "String.Internal.next" if nargs == 2 => return Some(Form::StrNext),
         "String.Pos.Raw.next'" | "String.Pos.next" if nargs == 3 => return Some(Form::StrNext),
@@ -886,7 +919,7 @@ impl Fun<'_> {
     fn inline_obj(&mut self, form: Form, k: u32, vs: &[String]) -> String {
         match form {
             Form::Push | Form::Set { .. } | Form::ArrayPop => self.checked_array(&vs[1]),
-            Form::GetD { .. } => self.checked_array(&vs[2]),
+            Form::GetD { .. } | Form::ArrayPropagateMark => self.checked_array(&vs[2]),
             _ => {}
         }
         match form {
@@ -1413,6 +1446,187 @@ impl Fun<'_> {
                 let v = self.t();
                 self.line(&format!("{v} = phi i64 [ {a}, %{fast} ], [ {a}, %{nonempty_end} ], [ {s}, %{slow_end} ]"));
                 return v;
+            }
+            Form::ArrayPropagateMark => {
+                let (xs, ys) = (&vs[2], &vs[3]);
+                let other = self.load("i8", xs, layout::OTHER);
+                let masked = self.t();
+                self.line(&format!("{masked} = and i64 {other}, {}", LINEAR_MARK));
+                let unmarked = self.t();
+                self.line(&format!("{unmarked} = icmp eq i64 {masked}, 0"));
+                let entry = self.cur();
+                let (slow, done) = (self.l(), self.l());
+                self.line(&format!("br i1 {unmarked}, label %{done}, label %{slow}, !prof !2"));
+                self.begin(&slow);
+                let s = self.call_slot(k, vs, false);
+                let slow_end = self.cur();
+                self.line(&format!("br label %{done}"));
+                self.begin(&done);
+                return self.phi((ys, &entry), (&s, &slow_end));
+            }
+            Form::RefMk => {
+                let o = self.alloc_ctor(REF as u32, 3, 0);
+                self.store("i8", &o, layout::OTHER, &CELL_CONTEXT_MARK.to_string());
+                let ip = self.t();
+                self.line(&format!("{ip} = getelementptr i8, ptr %ctx, i64 {IMPURE}"));
+                let imp = self.t();
+                self.line(&format!("{imp} = load ptr, ptr {ip}, !invariant.load !3"));
+                let iv = self.t();
+                self.line(&format!("{iv} = load i64, ptr {imp}"));
+                let iv1 = self.t();
+                self.line(&format!("{iv1} = add i64 {iv}, 1"));
+                self.line(&format!("store i64 {iv1}, ptr {imp}"));
+                self.store("i64", &o, layout::CELL_VALUE, &vs[2]);
+                self.store("i64", &o, layout::CELL_FUN, "1");
+                let cp = self.t();
+                self.line(&format!("{cp} = getelementptr i8, ptr %ctx, i64 {CELL_CONTEXT}"));
+                let cur_p = self.t();
+                self.line(&format!("{cur_p} = load ptr, ptr {cp}"));
+                let cur = self.t();
+                self.line(&format!("{cur} = load i64, ptr {cur_p}"));
+                self.store("i64", &o, layout::CELL_CONTEXT, &cur);
+                return o;
+            }
+            Form::ExprVar { tag, salt, flag_bit } => {
+                let n = &vs[0];
+                let s = self.is_scalar(n);
+                let (sc, ob, got_h) = (self.l(), self.l(), self.l());
+                self.line(&format!("br i1 {s}, label %{sc}, label %{ob}, !prof !0"));
+                self.begin(&sc);
+                self.line(&format!("br label %{got_h}"));
+                self.begin(&ob);
+                let h_raw = self.load("i64", n, layout::ctor_scalar(2, 0));
+                self.line(&format!("br label %{got_h}"));
+                self.begin(&got_h);
+                let nh = self.phi(("1723", &sc), (&h_raw, &ob));
+                let h1 = self.mix_hash("0", &nh);
+                let h2 = self.mix_hash(&salt.to_string(), &h1);
+                let h32 = self.t();
+                self.line(&format!("{h32} = and i64 {h2}, 4294967295"));
+                let data = self.t();
+                self.line(&format!("{data} = or i64 {h32}, {}", 1u64 << flag_bit));
+                let o = self.alloc_ctor(tag as u32, 1, 8);
+                self.store("i64", &o, layout::ctor_word(0), n);
+                self.store("i64", &o, layout::ctor_scalar(1, 0), &data);
+                return o;
+            }
+            Form::ExprConst => {
+                let (n, us) = (&vs[0], &vs[1]);
+                let is_nil = self.t();
+                self.line(&format!("{is_nil} = icmp eq i64 {us}, 1"));
+                let (fast, slow, done) = (self.l(), self.l(), self.l());
+                self.line(&format!("br i1 {is_nil}, label %{fast}, label %{slow}, !prof !2"));
+                self.begin(&fast);
+                let s = self.is_scalar(n);
+                let (sc, ob, got_h) = (self.l(), self.l(), self.l());
+                self.line(&format!("br i1 {s}, label %{sc}, label %{ob}, !prof !0"));
+                self.begin(&sc);
+                self.line(&format!("br label %{got_h}"));
+                self.begin(&ob);
+                let h_raw = self.load("i64", n, layout::ctor_scalar(2, 0));
+                self.line(&format!("br label %{got_h}"));
+                self.begin(&got_h);
+                let nh = self.phi(("1723", &sc), (&h_raw, &ob));
+                let h1 = self.mix_hash(&nh, "7");
+                let h2 = self.mix_hash("5", &h1);
+                let data = self.t();
+                self.line(&format!("{data} = and i64 {h2}, 4294967295"));
+                let o = self.alloc_ctor(4, 2, 8);
+                self.store("i64", &o, layout::ctor_word(0), n);
+                self.store("i64", &o, layout::ctor_word(1), "1");
+                self.store("i64", &o, layout::ctor_scalar(2, 0), &data);
+                let fast_end = self.cur();
+                self.line(&format!("br label %{done}"));
+                self.begin(&slow);
+                let sl = self.call_slot(k, vs, false);
+                let slow_end = self.cur();
+                self.line(&format!("br label %{done}"));
+                self.begin(&done);
+                return self.phi((&o, &fast_end), (&sl, &slow_end));
+            }
+            Form::ExprBinding(tag) => {
+                let (bn, ty, body, bi) = (&vs[0], &vs[1], &vs[2], &vs[3]);
+                let tg1 = self.load("i8", ty, layout::TAG);
+                let tg2 = self.load("i8", body, layout::TAG);
+                let e1 = self.t();
+                self.line(&format!("{e1} = icmp eq i64 {tg1}, {EXTERNAL}"));
+                let e2 = self.t();
+                self.line(&format!("{e2} = icmp eq i64 {tg2}, {EXTERNAL}"));
+                let any_ext = self.t();
+                self.line(&format!("{any_ext} = or i1 {e1}, {e2}"));
+                let (fast, slow, done) = (self.l(), self.l(), self.l());
+                self.line(&format!("br i1 {any_ext}, label %{slow}, label %{fast}, !prof !1"));
+                self.begin(&fast);
+                let td = self.expr_data(ty);
+                let bd = self.expr_data(body);
+                let dt_s = self.t();
+                self.line(&format!("{dt_s} = lshr i64 {td}, 32"));
+                let dt = self.t();
+                self.line(&format!("{dt} = and i64 {dt_s}, 255"));
+                let db_s = self.t();
+                self.line(&format!("{db_s} = lshr i64 {bd}, 32"));
+                let db = self.t();
+                self.line(&format!("{db} = and i64 {db_s}, 255"));
+                let dcmp = self.t();
+                self.line(&format!("{dcmp} = icmp ugt i64 {dt}, {db}"));
+                let dmax = self.t();
+                self.line(&format!("{dmax} = select i1 {dcmp}, i64 {dt}, i64 {db}"));
+                let depth = self.t();
+                self.line(&format!("{depth} = add i64 {dmax}, 1"));
+                let th = self.t();
+                self.line(&format!("{th} = and i64 {td}, 4294967295"));
+                let bh = self.t();
+                self.line(&format!("{bh} = and i64 {bd}, 4294967295"));
+                let h1 = self.mix_hash(&th, &bh);
+                let h2 = self.mix_hash(&depth, &h1);
+                let h = self.t();
+                self.line(&format!("{h} = and i64 {h2}, 4294967295"));
+                let dcap = self.t();
+                self.line(&format!("{dcap} = icmp ugt i64 {depth}, 255"));
+                let dclamped = self.t();
+                self.line(&format!("{dclamped} = select i1 {dcap}, i64 255, i64 {depth}"));
+                let dsh = self.t();
+                self.line(&format!("{dsh} = shl i64 {dclamped}, 32"));
+                let rt_v = self.t();
+                self.line(&format!("{rt_v} = lshr i64 {td}, 44"));
+                let rb_v = self.t();
+                self.line(&format!("{rb_v} = lshr i64 {bd}, 44"));
+                let rb_nz = self.t();
+                self.line(&format!("{rb_nz} = icmp ne i64 {rb_v}, 0"));
+                let rb_m1 = self.t();
+                self.line(&format!("{rb_m1} = sub i64 {rb_v}, 1"));
+                let rb_sat = self.t();
+                self.line(&format!("{rb_sat} = select i1 {rb_nz}, i64 {rb_m1}, i64 0"));
+                let rcmp = self.t();
+                self.line(&format!("{rcmp} = icmp ugt i64 {rt_v}, {rb_sat}"));
+                let rmax = self.t();
+                self.line(&format!("{rmax} = select i1 {rcmp}, i64 {rt_v}, i64 {rb_sat}"));
+                let rsh = self.t();
+                self.line(&format!("{rsh} = shl i64 {rmax}, 44"));
+                let flags_or = self.t();
+                self.line(&format!("{flags_or} = or i64 {td}, {bd}"));
+                let flags = self.t();
+                self.line(&format!("{flags} = and i64 {flags_or}, 16492674416640"));
+                let d1 = self.t();
+                self.line(&format!("{d1} = or i64 {h}, {dsh}"));
+                let d2 = self.t();
+                self.line(&format!("{d2} = or i64 {d1}, {flags}"));
+                let data = self.t();
+                self.line(&format!("{data} = or i64 {d2}, {rsh}"));
+                let o = self.alloc_ctor(tag as u32, 3, 9);
+                self.store("i64", &o, layout::ctor_word(0), bn);
+                self.store("i64", &o, layout::ctor_word(1), ty);
+                self.store("i64", &o, layout::ctor_word(2), body);
+                self.store("i64", &o, layout::ctor_scalar(3, 0), &data);
+                self.store("i8", &o, layout::ctor_scalar(3, 8), bi);
+                let fast_end = self.cur();
+                self.line(&format!("br label %{done}"));
+                self.begin(&slow);
+                let sl = self.call_slot(k, vs, false);
+                let slow_end = self.cur();
+                self.line(&format!("br label %{done}"));
+                self.begin(&done);
+                return self.phi((&o, &fast_end), (&sl, &slow_end));
             }
             _ => {}
         }
