@@ -44,7 +44,7 @@ The reviewers decide technical questions jointly: each derives independently, th
 ## Trusted base (approved)
 
 - Metatheory axioms: `propext`, `Classical.choice`, `Quot.sound`; `K_consistent` adds `Cardinal.exists_inaccessibles`.
-- `ExtractionAndHostPremises`: `kernelImage`; `platform64` (`numBits = 64`; scope, Gregor informed); `sizeOfTotal` and `sizeOfUsize` (Gregor approved).
+- `ExtractionAndHostPremises`: `kernelImage`; `platform64` (`numBits = 64`; scope, Gregor informed); `sizeOfTotal` and `sizeOfUsize` (Gregor approved); `sortUnstableByKeyLaw` and `sortUnstableByLaw` (generic sorted-permutation contracts under a lawful order, no stability; std rule, co-signed as flag 2a-14).
 - Standard-library models: `Arc.get_mut`; generic `OnceLock`/`Mutex`/`MutexGuard` rows (Gregor's condition: minimal and generic to the method, nothing about leap's use); the backward `Chars::next_back` and forward `Chars::next` models (patch `b9be8a80bd`, signed by both).
 - Extraction externals are uninterpreted non-`Prop` symbols; proof devices are refused in generated cores.
 
@@ -63,6 +63,7 @@ The reviewers decide technical questions jointly: each derives independently, th
 - **Wave 1 bridge findings:** neither is a kernel bug. Finding 1 is fixed by `RowRefsClosed` inside `Model.Checks`, co-signed by both with conditions: no end statement changes meaning, the prefix closure is a proved lemma, `checks_rename` gets `hrefBack`, and the builtin-slot masking is handled. Finding 2 uses the masked world in HostBridge. The native verifier bridge (NativeVerifySound, `d6c9c8e5e5`) needs changes from both reviewers (Fable: 4 DecideFuel defects; Astra: N1–N5). Std sorts (2a-14) are co-signed under the std rule.
 - **Extraction design (Gregor's aeneas-pp question):** stay with one Aeneas extraction plus the Lean deriver; no switch now (joint verdict of Fable, Astra and W3). Revisit only if the nbe mutual block can't be derived. Owed regardless: W3's syntactic one-read-per-host-call check, run with the gate, failing closed, with controls; the reviewers audit it. The recovery theorems don't certify read multiplicity.
 - **M2 scope (measured by 2a):** remaining are 6 Terms files, 3 NbE leaves plus 8 assembly modules, and the Rep layer (RepModel, Phys, EngineFrame, Rep). The Rep layer still uses pre-freeze fields and transitively imports ~90 unported Layered.Check/Session modules; wave 1 decides whether to decouple or port them. Asked Gregor how far 2b goes: (a) the Terms/NbE port only, or (b) all of M2.
+- **Chain frontier (wave 1):** every reachable Check/Session/Rep module of the `kernel_sound_assembled` chain builds on the port branch; 59 reopened proofs are listed in SORRIES.md for the 1c prover. The frontier is only 2b's: EvalApp (88 chain modules behind it), StoreBuilders (79), Substitute (30), Import (14).
 - **Known kernel bug, not fixed under the freeze:** the image writer allows `2^31 - 1` wide masks and the loader refuses that count (`flat.rs:222`, `>=` should be `>`).
 
 ## Performance reference (frozen kernel)
