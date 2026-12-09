@@ -60,6 +60,13 @@ pub(crate) fn touch_tls() {
     QUOT.with(|q| { let _ = q.borrow().next; });
 }
 
+pub(crate) fn layer_for_lane() {
+    QUOT.with(|q| {
+        let old = q.replace(Quot::default());
+        std::mem::forget(old);
+    });
+}
+
 /// A Lean entry's current scope and its share of the fresh scope supply.
 #[derive(Clone, Copy)]
 pub(super) enum QuotationScope {

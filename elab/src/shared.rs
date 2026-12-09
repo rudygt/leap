@@ -1519,6 +1519,10 @@ impl<T: Clone + 'static> FrozenVec<T> {
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         (0..self.len).map(move |i| &self[i])
     }
+    pub fn freeze(&mut self) {
+        self.freeze_values(|_| {});
+    }
+
     pub fn freeze_values(&mut self, mut f: impl FnMut(&mut T)) {
         if self.overlay.as_ref().is_none_or(|ov| ov.is_empty()) {
             self.overlay = None;

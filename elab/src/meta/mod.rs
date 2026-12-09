@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 pub mod aux;
 mod ex;
+pub fn touch_ex_tls() { ex::touch_tls(); }
 pub use ex::{catch, none_on_error, raise_pending, swap_pending, take_deferred, take_pending, take_swallowed, has_pending, Pending, Caught, Ex, Runtime, RuntimeLimit, RuntimeParts, R};
 pub mod binding;
 pub(crate) mod branch;
@@ -1981,6 +1982,8 @@ impl Meta {
         let old_aux = std::mem::take(&mut self.aux);
         let old_undone = std::mem::take(&mut self.undone);
         let old_hint = std::mem::take(&mut self.hint_index);
+        let old_uhs = std::mem::take(&mut self.unification_hint_scope);
+        std::mem::forget(old_uhs);
         let old_caches = std::mem::replace(&mut self.caches, Box::default());
         let old_whnf = std::mem::replace(&mut self.whnf_memo, empty_whnf_memo());
         let old_infer = std::mem::replace(&mut self.infer_memo, empty_infer_memo());

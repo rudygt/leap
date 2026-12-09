@@ -581,6 +581,7 @@ impl<'a> Zygote<'a> {
         crate::parse::tokens::TokenStr::touch_tls();
         crate::elab::hygiene::touch_tls();
         crate::tactic_dump::touch_tls();
+        crate::meta::touch_ex_tls();
         lean_rt::obj::freeze_tls_for_fork();
         leap_sys::allocator::collect(true);
     }

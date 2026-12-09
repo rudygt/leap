@@ -222,6 +222,9 @@ fn hex(b: &[u8]) -> String {
 }
 
 impl Store {
+    pub(crate) fn layer_for_lane(&mut self) {
+        std::mem::forget(std::mem::take(&mut self.pending));
+    }
     fn image_of(&self, a: usize) -> Option<u32> {
         let i = self.images.partition_point(|m| m.begin <= a);
         let m = self.images.get(i.checked_sub(1)?)?;

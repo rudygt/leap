@@ -600,28 +600,28 @@ fn fold_events(events: &[DirEvent], origin: Name, sees: &dyn SeesEntry, scope_of
 #[derive(Clone, Default)]
 pub struct SimpSet {
     /// Every theorem record, in load order, each in the tree of its phase.
-    thms: im::Vector<SetSlot>,
+    thms: crate::shared::FrozenVec<SetSlot>,
     pub(crate) pre: crate::meta::discr::Trie,
     pub(crate) post: crate::meta::discr::Trie,
     /// The records with the same proof at the same keys of the same tree, by view index in load order: Lean's
     /// `insertVal` keeps the first one's place at the leaf and gives it the last one's content. Only chains of two or
     /// more records.
-    chains: im::Vector<Vec<u32>>,
+    chains: crate::shared::FrozenVec<Vec<u32>>,
     /// The chains of `chains` that mapped theorems are in, by their index.
-    flat_chains: im::HashMap<u32, u32, rustc_hash::FxBuildHasher>,
+    flat_chains: crate::shared::FrozenMap<u32, u32>,
     /// The last record of each declaration in `thms`, which starts its list through `SetSlot::prev`, and the
     /// directions of its records (bit `inv`).
-    last_of: im::HashMap<Name, (u32, u8), rustc_hash::FxBuildHasher>,
+    last_of: crate::shared::FrozenMap<Name, (u32, u8)>,
     /// The adds and erasures, in load order and the mapped set's included, of the declarations added in both
     /// directions or erased: what their `lemmaNames` and `erased` are folded from (`fold_events`).
-    events: im::HashMap<Name, Vec<DirEvent>, rustc_hash::FxBuildHasher>,
+    events: crate::shared::FrozenMap<Name, Vec<DirEvent>>,
     /// How many of `events` are erasures.
     erase_events: u32,
     /// The declarations to unfold added and erased, in load order.
-    unfold: im::Vector<UnfoldEntry>,
+    unfold: crate::shared::FrozenVec<UnfoldEntry>,
     /// The equation lemmas registered for definitions of the set (`toUnfoldThms`), in load order, with the module
     /// that registered them.
-    pub(crate) unfold_thms: im::HashMap<Name, Vec<(Vec<Name>, u32)>, rustc_hash::FxBuildHasher>,
+    pub(crate) unfold_thms: crate::shared::FrozenMap<Name, Vec<(Vec<Name>, u32)>>,
 }
 
 /// The first word of a snapshot's `consts.bin`: the layout of the constant records `env::write_const` writes, changed
@@ -1035,7 +1035,7 @@ impl<'a> SimpSetView<'a> {
         };
         let erased_after = move |p: Option<usize>, n: Name| erasures.iter().any(|&(q, m)| m == n && p.is_none_or(|p| q > p));
         let flat = self.flat.into_iter().flat_map(|f| f.unfold.iter()).map(|u| (None, u.name, (u.scope != u32::MAX).then_some(Name(u.scope)), u.module));
-        let added = added.into_iter().flatten().enumerate().filter(|(_, u)| !u.erase).map(|(p, u)| (Some(p), u.name, u.scope, u.module));
+        let added = added.into_iter().flat_map(|v| v.iter()).enumerate().filter(|(_, u)| !u.erase).map(|(p, u)| (Some(p), u.name, u.scope, u.module));
         flat.chain(added).filter(move |&(p, n, _, m)| sees.sees_entry(m, n) && !erased_after(p, n)).map(|(_, n, s, _)| (n, s))
     }
     /// Lean's `isDeclToUnfold`, the namespaces that scope a declaration aside.
@@ -1149,7 +1149,7 @@ impl SimpSets {
                 }
             }
             if let Some(s) = added {
-                for c in &s.chains {
+                for c in s.chains.iter() {
                     f(c)?;
                 }
             }
@@ -1327,7 +1327,7 @@ impl SimpSets {
                     }
                 }
                 if let Some(s) = added {
-                    for slot in &s.thms {
+                    for slot in s.thms.iter() {
                         let t = &slot.thm;
                         let flags = (t.inv as u32 * INV) | (t.post as u32 * POST) | (t.perm as u32 * PERM) | (t.rfl as u32 * RFL);
                         let scope = t.scope.map_or(u32::MAX, |n| n.0);
@@ -1359,7 +1359,7 @@ impl SimpSets {
                     }
                 }
                 if let Some(s) = added {
-                    for slot in &s.thms {
+                    for slot in s.thms.iter() {
                         for k in &slot.thm.keys {
                             let kr = k.rec();
                             w.write_all(bytemuck::bytes_of(&kr))?;
@@ -1404,7 +1404,7 @@ impl SimpSets {
                     unfold_count = unfold_count.checked_add(f.unfold.len() as u32).expect("simp unfold fits in u32");
                 }
                 if let Some(s) = added {
-                    for u in &s.unfold {
+                    for u in s.unfold.iter() {
                         let rec = UnfoldRec { name: u.name, scope: u.scope.map_or(u32::MAX, |s| s.0), module: u.module };
                         w.write_all(bytemuck::bytes_of(&rec))?;
                         unfold_count = unfold_count.checked_add(1).expect("simp unfold fits in u32");
@@ -2394,7 +2394,7 @@ impl Info {
                     self.simp_data.entry(set).or_default().unfold.push_back(entry);
                 }
                 SimpDelta::UnfoldThms(set, unfold, thms, module) => {
-                    self.simp_data.entry(set).or_default().unfold_thms.entry(unfold).or_default().push((thms, module));
+                    self.simp_data.entry(set).or_default().unfold_thms.entry_or_default(unfold).push((thms, module));
                 }
             }
         }

@@ -368,7 +368,7 @@ impl Info {
                     delta.push(SimpDelta::UnfoldThms(*set, *unfold, thms.clone(), module));
                 }
                 self.update_simp_set(*set, local_depth, (thms.clone(), module), |s, entry| {
-                    s.unfold_thms.entry(*unfold).or_default().push(entry);
+                    s.unfold_thms.entry_or_default(*unfold).push(entry);
                 });
             }
             Record::Simproc { name, set, post, keys: ks, scope, .. } => {
@@ -518,8 +518,15 @@ impl Info {
 
 impl SimpSet {
     pub(crate) fn freeze(&mut self) {
+        self.thms.freeze();
         self.pre.freeze();
         self.post.freeze();
+        self.chains.freeze();
+        self.flat_chains.freeze();
+        self.last_of.freeze();
+        self.events.freeze();
+        self.unfold.freeze();
+        self.unfold_thms.freeze();
     }
 
     /// The record with the same proof at the same keys in the same tree as `thm`, an added one's or else a mapped one

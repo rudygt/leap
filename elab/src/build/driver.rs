@@ -706,6 +706,7 @@ fn build_with(
         if let Some(b) = cx.ps.0.as_mut() { leap_sys::lent::rebox_for_lane(b); }
         cx.ps.layer_for_lane();
         crate::parse::tokens::TokenStr::layer_for_lane();
+        crate::elab::hygiene::layer_for_lane();
         crate::elab::lean_meta::layer_for_lane(&mut cx.e);
         cx.artifacts.layer_for_lane();
         let fresh_present = held.present.clone();

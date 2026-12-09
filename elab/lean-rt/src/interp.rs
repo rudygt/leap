@@ -1668,6 +1668,11 @@ impl<H: Host> Rt<H> {
                 _ => {}
             }
         }
+        for id in 0..self.fns.len() {
+            if let Some(h) = self.fns[id].head.as_mut() {
+                h.freeze_for_fork();
+            }
+        }
         self.freeze_native_for_fork(visited);
     }
 
@@ -1693,6 +1698,9 @@ impl<H: Host> Rt<H> {
         let old_ib = std::mem::take(&mut self.inline_bodies);
         let old_se = std::mem::take(&mut self.signature_errors);
         let old_taken = std::mem::take(&mut self.taken);
+        if let Some(st) = &mut self.prepared {
+            st.layer_for_lane();
+        }
         let (inits, uninit, red_orig, exp_orig, calls) = (
             self.inits.clone(), self.uninitialized.clone(), self.reduced_original.clone(),
             self.exported_original.clone(), self.calls.clone(),

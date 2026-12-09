@@ -18,8 +18,9 @@
 //! which every environment of the current module sees.
 #![forbid(unsafe_code)]
 
-use std::rc::Rc;
+use crate::shared::Shared;
 
+#[derive(Clone)]
 struct Segment {
     depth: usize,
     /// The parent segment and the epoch in it that is this segment's first epoch's parent; none for the root.
@@ -30,25 +31,37 @@ struct Segment {
 
 #[derive(Clone)]
 struct Link {
-    segment: Rc<Segment>,
+    segment: Shared<Segment>,
     entry: usize,
 }
 
 pub(super) struct EpochTree {
     /// The segment of each epoch, by epoch.
-    by_epoch: Vec<Rc<Segment>>,
+    by_epoch: Vec<Shared<Segment>>,
     /// The newest epoch when the current module began: it and every older epoch are earlier modules'.
     module_start: usize,
 }
 
 impl Default for EpochTree {
     fn default() -> Self {
-        Self { by_epoch: vec![Rc::new(Segment { depth: 0, parent: None, jump: None })], module_start: 0 }
+        Self { by_epoch: vec![Shared::from(Segment { depth: 0, parent: None, jump: None })], module_start: 0 }
     }
 }
 
 impl EpochTree {
-    fn segment(&self, epoch: usize) -> &Rc<Segment> {
+    pub(super) fn freeze_for_fork(&mut self) {
+        for seg in &mut self.by_epoch {
+            seg.freeze();
+        }
+    }
+
+    pub(super) fn layer_for_lane(&mut self) {
+        let fresh = self.by_epoch.clone();
+        let old = std::mem::replace(&mut self.by_epoch, fresh);
+        std::mem::forget(old);
+    }
+
+    fn segment(&self, epoch: usize) -> &Shared<Segment> {
         &self.by_epoch[epoch]
     }
 
@@ -68,7 +81,7 @@ impl EpochTree {
                 (Some(j), Some(jj)) if p.depth - j.segment.depth == j.segment.depth - jj.segment.depth => jj.clone(),
                 _ => up.clone(),
             };
-            Rc::new(Segment { depth: p.depth + 1, parent: Some(up), jump: Some(jump) })
+            Shared::from(Segment { depth: p.depth + 1, parent: Some(up), jump: Some(jump) })
         };
         self.by_epoch.push(segment);
         last + 1
@@ -90,7 +103,7 @@ impl EpochTree {
         }
         let target = self.segment(added);
         let mut at = self.segment(seen);
-        if Rc::ptr_eq(at, target) {
+        if Shared::ptr_eq(at, target) {
             return true;
         }
         if at.depth <= target.depth {
@@ -103,13 +116,13 @@ impl EpochTree {
             at = &link.segment;
             entry = link.entry;
         }
-        Rc::ptr_eq(at, target) && added <= entry
+        Shared::ptr_eq(at, target) && added <= entry
     }
 
     /// How many segments the tree holds besides the root.
     #[cfg(test)]
     pub(super) fn forks(&self) -> usize {
-        (1..self.by_epoch.len()).filter(|&e| !Rc::ptr_eq(&self.by_epoch[e], &self.by_epoch[e - 1])).count()
+        (1..self.by_epoch.len()).filter(|&e| !Shared::ptr_eq(&self.by_epoch[e], &self.by_epoch[e - 1])).count()
     }
 }
 

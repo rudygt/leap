@@ -869,15 +869,32 @@ pub struct LazyStructural {
 
 const CONSTANT_CHUNK: usize = 256;
 
+#[derive(Clone)]
+enum ConstChunk {
+    Live(Arc<[OnceLock<Box<Const>>]>),
+    Frozen(&'static [OnceLock<Box<Const>>]),
+}
+
+impl std::ops::Deref for ConstChunk {
+    type Target = [OnceLock<Box<Const>>];
+    #[inline]
+    fn deref(&self) -> &[OnceLock<Box<Const>>] {
+        match self {
+            Self::Live(a) => a,
+            Self::Frozen(s) => s,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct ConstantPrefix {
-    chunks: Arc<Vec<OnceLock<Arc<[OnceLock<Box<Const>>]>>>>,
+    chunks: Arc<Vec<OnceLock<ConstChunk>>>,
     len: usize,
 }
 
 impl ConstantPrefix {
-    fn alloc_chunk() -> Arc<[OnceLock<Box<Const>>]> {
-        (0..CONSTANT_CHUNK).map(|_| OnceLock::new()).collect::<Vec<_>>().into()
+    fn alloc_chunk() -> ConstChunk {
+        ConstChunk::Live((0..CONSTANT_CHUNK).map(|_| OnceLock::new()).collect::<Vec<_>>().into())
     }
     #[inline]
     fn get_slot(&self, index: usize) -> Option<&OnceLock<Box<Const>>> {
@@ -895,11 +912,20 @@ impl ConstantPrefix {
     fn at(&self, index: usize) -> &Const {
         self.get_slot(index).and_then(|s| s.get()).expect("published constant")
     }
+    fn freeze_for_fork(&mut self) {
+        let chunks = Arc::make_mut(&mut self.chunks);
+        for cell in chunks.iter_mut() {
+            if let Some(ConstChunk::Live(a)) = cell.get() {
+                let leaked: &'static Arc<[OnceLock<Box<Const>>]> = Box::leak(Box::new(Arc::clone(a)));
+                *cell = OnceLock::from(ConstChunk::Frozen(&leaked[..]));
+            }
+        }
+    }
     fn layer_for_lane(&mut self) {
-        let mut fresh_chunks: Vec<OnceLock<Arc<[OnceLock<Box<Const>>]>>> = self.chunks.iter().map(|cell| {
+        let mut fresh_chunks: Vec<OnceLock<ConstChunk>> = self.chunks.iter().map(|cell| {
             let next = OnceLock::new();
             if let Some(chunk) = cell.get() {
-                let _ = next.set(Arc::clone(chunk));
+                let _ = next.set(chunk.clone());
             }
             next
         }).collect();
@@ -914,7 +940,7 @@ impl ConstantPrefix {
                     }
                     slot
                 }).collect::<Vec<_>>().into();
-                fresh_chunks[last_idx] = OnceLock::from(new_chunk);
+                fresh_chunks[last_idx] = OnceLock::from(ConstChunk::Live(new_chunk));
             }
         }
         let old = std::mem::replace(&mut self.chunks, Arc::new(fresh_chunks));
@@ -1316,6 +1342,7 @@ impl Env {
     /// Enable per-lane side caches for lazy decoding after `fork()` so lanes do not CoW inherited zygote slot arrays.
     /// Freeze shared metadata maps in the zygote before `fork()`.
     pub fn freeze_for_fork(&mut self) {
+        self.consts.prefix.freeze_for_fork();
         for m in &mut self.mapped {
             m.freeze();
         }

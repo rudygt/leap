@@ -341,9 +341,39 @@ enum HeadSource {
 /// A declaration signature decoded on first use. Imported declarations stay in their image;
 /// generated declarations retain their source object while the interpreter can call them.
 #[derive(Clone)]
+enum SharedDeclHead {
+    Live(std::sync::Arc<DeclHead>),
+    Frozen(&'static DeclHead),
+}
+
+impl SharedDeclHead {
+    fn make_mut(&mut self) -> &mut DeclHead {
+        match self {
+            Self::Live(a) => std::sync::Arc::make_mut(a),
+            Self::Frozen(r) => {
+                *self = Self::Live(std::sync::Arc::new((*r).clone()));
+                let Self::Live(a) = self else { unreachable!() };
+                std::sync::Arc::make_mut(a)
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for SharedDeclHead {
+    type Target = DeclHead;
+    #[inline]
+    fn deref(&self) -> &DeclHead {
+        match self {
+            Self::Live(a) => a,
+            Self::Frozen(r) => r,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct Head {
     source: HeadSource,
-    decoded: std::sync::OnceLock<std::sync::Arc<DeclHead>>,
+    decoded: std::sync::OnceLock<SharedDeclHead>,
 }
 
 impl Head {
@@ -427,11 +457,18 @@ impl Head {
     pub fn extern_symbols(&self) -> Option<&[String]> {
         if self.is_extern() { self.ext.as_deref() } else { None }
     }
+
+    pub fn freeze_for_fork(&mut self) {
+        if let Some(SharedDeclHead::Live(a)) = self.decoded.get() {
+            let leaked: &'static std::sync::Arc<DeclHead> = Box::leak(Box::new(std::sync::Arc::clone(a)));
+            self.decoded = std::sync::OnceLock::from(SharedDeclHead::Frozen(&**leaked));
+        }
+    }
 }
 
 impl From<DeclHead> for Head {
     fn from(head: DeclHead) -> Self {
-        Self { source: HeadSource::Given, decoded: std::sync::OnceLock::from(std::sync::Arc::new(head)) }
+        Self { source: HeadSource::Given, decoded: std::sync::OnceLock::from(SharedDeclHead::Live(std::sync::Arc::new(head))) }
     }
 }
 
@@ -479,7 +516,7 @@ impl std::ops::Deref for Head {
             if let Some(d) = self.source() {
                 crate::learned::note_decoded(d);
             }
-            std::sync::Arc::new(self.decode_uncached())
+            SharedDeclHead::Live(std::sync::Arc::new(self.decode_uncached()))
         })
     }
 }
@@ -487,9 +524,9 @@ impl std::ops::Deref for Head {
 impl std::ops::DerefMut for Head {
     fn deref_mut(&mut self) -> &mut DeclHead {
         if self.decoded.get().is_none() {
-            let _ = self.decoded.set(std::sync::Arc::new(self.decode_uncached()));
+            let _ = self.decoded.set(SharedDeclHead::Live(std::sync::Arc::new(self.decode_uncached())));
         }
-        std::sync::Arc::make_mut(self.decoded.get_mut().expect("decoded signature"))
+        self.decoded.get_mut().expect("decoded signature").make_mut()
     }
 }
 

@@ -96,6 +96,11 @@ pub struct Pending(Option<RuntimeParts>);
 
 /// Exchange the running fiber's swallowed runtime exception with `other`'s: at a switch between fibers, so that a
 /// swallow is raised in the fiber that made it.
+pub fn touch_tls() {
+    PENDING.with(|p| { let _ = p.borrow().is_some(); });
+    let _ = HAS_PENDING.get();
+}
+
 pub fn swap_pending(other: &mut Pending) {
     PENDING.with(|p| std::mem::swap(&mut *p.borrow_mut(), &mut other.0));
     HAS_PENDING.with(|h| h.set(PENDING.with(|p| p.borrow().is_some())));

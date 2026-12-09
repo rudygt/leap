@@ -1366,6 +1366,9 @@ impl Exts {
         }
         self.scope_log.freeze();
         self.scope_seen.freeze();
+        self.record_layers.freeze();
+        self.layered_bases.freeze();
+        self.epochs.freeze_for_fork();
     }
 
     pub fn layer_for_lane(&mut self) {
@@ -1465,7 +1468,26 @@ impl Exts {
         let old_bic = std::mem::replace(&mut self.build_ir_cache, fresh_bic);
         let fresh_ce = self.checked_extensions.clone();
         let old_ce = std::mem::replace(&mut self.checked_extensions, fresh_ce);
-        std::mem::forget((old_mim, old_bic, old_ce));
+        self.epochs.layer_for_lane();
+        let old_rl = std::mem::take(&mut self.record_layers);
+        let old_lb = std::mem::take(&mut self.layered_bases);
+        let fresh_rt = self.record_takers.clone();
+        let old_rt = std::mem::replace(&mut self.record_takers, fresh_rt);
+        let fresh_pen = self.persistent_ext_names.clone();
+        let old_pen = std::mem::replace(&mut self.persistent_ext_names, fresh_pen);
+        let fresh_mdv = self.module_data_views.clone();
+        let old_mdv = std::mem::replace(&mut self.module_data_views, fresh_mdv);
+        let fresh_upi = self.unwarmable_parser_images.clone();
+        let old_upi = std::mem::replace(&mut self.unwarmable_parser_images, fresh_upi);
+        let fresh_uki = self.unwarmable_keyed_images.clone();
+        let old_uki = std::mem::replace(&mut self.unwarmable_keyed_images, fresh_uki);
+        let fresh_uee = self.unmodified_export_empty.clone();
+        let old_uee = std::mem::replace(&mut self.unmodified_export_empty, fresh_uee);
+        let fresh_pek = self.project_entry_keys.clone();
+        let old_pek = std::mem::replace(&mut self.project_entry_keys, fresh_pek);
+        let old_lid = std::mem::take(&mut self.lane_invalidated_deps);
+        let old_lpek = std::mem::take(&mut self.lane_project_entry_keys);
+        std::mem::forget((old_mim, old_bic, old_ce, old_rl, old_lb, old_rt, old_pen, old_mdv, old_upi, old_uki, old_uee, old_pek, old_lid, old_lpek));
         let old_foreign = std::mem::take(&mut self.foreign_lazy_types);
         let old_lane_lazy = std::mem::take(&mut self.lane_lazy_values);
         std::mem::forget((
@@ -5127,6 +5149,7 @@ pub const K_MODULE_DATA: usize = 13;
 
 /// A `ModuleData` at a level: its module, whether the level is the private one, its root (an artifact image's part,
 /// or a build module's fields but its constants) and the fields made so far (null until made).
+#[derive(Clone)]
 struct ModuleDataView {
     source: ModuleDataSource,
     private: bool,
@@ -5226,7 +5249,9 @@ pub(super) fn module_data_field<C: Core>(rt: &mut Rt<H<C>>, o: Ref<'_>, i: usize
     Ok(field)
     })?;
     rt.host.exts.module_data_views[k].fields[i] = Some(field);
-    o.record_external_field(i, field);
+    if !rt.host.exts.lane_mode {
+        o.record_external_field(i, field);
+    }
     Ok(field)
 }
 
