@@ -702,7 +702,10 @@ impl<H: Host> Rt<H> {
             for k in 0..d.nslots() {
                 let w = table[SLOT_WORDS * k + 1] & !PRIM_BIT;
                 if w == 0 { continue; }
-                table[SLOT_WORDS * k] = self.fns[w as usize - 1].native.map_or(d.slot_stub(k), NativeFn::direct);
+                let next = self.fns[w as usize - 1].native.map_or(d.slot_stub(k), NativeFn::direct);
+                if table[SLOT_WORDS * k] != next {
+                    table[SLOT_WORDS * k] = next;
+                }
             }
         }
     }

@@ -110,7 +110,7 @@ impl AutoNative {
     /// Poll any completed batch, collect newly-prepared interpreted functions, and start a background
     /// batch compile when enough hot functions have accumulated and enough work remains.
     pub fn step<C: Core>(&mut self, e: &mut Elab<C>, remaining: usize) {
-        if native_mode() == NativeMode::Off {
+        if native_mode() != NativeMode::On {
             return;
         }
         self.poll(e, remaining);
