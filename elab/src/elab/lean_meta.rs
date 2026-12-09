@@ -3006,6 +3006,7 @@ pub fn freeze_for_fork<C: Core>(e: &mut Elab<C>) {
 
 pub fn layer_for_lane<C: Core>(e: &mut Elab<C>) {
     e.m.st().names.layer_for_lane();
+    e.m.st().lv.layer_for_lane();
     e.m.st().ex.layer_for_lane();
     if let Some(mut meta) = Meta::<C>::enter(e) {
         meta.rt.layer_for_lane();
@@ -3024,6 +3025,7 @@ pub fn layer_for_lane<C: Core>(e: &mut Elab<C>) {
             vec![(0, None); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
         );
         std::mem::forget((old_pnm, old_nm, old_ir));
+        meta.rt.host.hs.layer_for_lane();
         meta.rt.host.exts.layer_for_lane();
     }
 }

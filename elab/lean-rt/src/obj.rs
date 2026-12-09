@@ -331,7 +331,16 @@ fn with_free<T>(k: impl FnOnce(&mut Free) -> T) -> T {
 /// In a forked process: this thread's small objects come from chunks of its own. The inherited chunks, their free cells
 /// and the current chunk's unused rest are left as they are, shared with the processes forked alike: allocating into
 /// them, or counting their cells to release empty ones, would write their pages and so copy them.
+static SINGLE_THREADED_LANE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Mark that a background Lean task thread has been spawned, disabling the single-threaded lane ref-read fast path.
+#[inline]
+pub(crate) fn note_multithreaded() {
+    SINGLE_THREADED_LANE.store(false, Ordering::Release);
+}
+
 pub fn after_fork() {
+    SINGLE_THREADED_LANE.store(true, Ordering::Relaxed);
     with_free(|f| {
         f.heads = [ptr::null_mut(); SMALL / 8 + 1];
         f.next = ptr::null_mut();
@@ -4834,6 +4843,13 @@ impl<'a> Ref<'a> {
     fn read_shared_ref_cell(self, take: bool) -> Obj {
         mark_impure();
         let payload = self.cell_val_atomic();
+        if !take && SINGLE_THREADED_LANE.load(Ordering::Relaxed) {
+            let value = payload.load(Ordering::Acquire);
+            if !value.is_null() {
+                inc_n(value, 1);
+                return Obj(value, std::marker::PhantomData);
+            }
+        }
         loop {
             // Taking the cell's reference keeps the object alive until we can duplicate it.
             let value = payload.swap(ptr::null_mut(), Ordering::Acquire);

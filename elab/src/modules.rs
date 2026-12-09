@@ -1149,7 +1149,7 @@ pub struct Modules {
     /// The module of each constant, in the environment's order.
     of_const: crate::shared::AppendVec<u32>,
     /// Constants by owning module, in environment order, shared across realization branches.
-    by_module: im::HashMap<u32, crate::shared::AppendVec<u32>, rustc_hash::FxBuildHasher>,
+    by_module: crate::shared::FrozenMap<u32, crate::shared::AppendVec<u32>>,
     form: crate::shared::AppendVec<Exported>,
     /// The axiom form of the constants exported as axioms.
     axioms: Axioms,
@@ -1284,7 +1284,7 @@ impl Modules {
         let by_module = Self::index_constants(of_const.iter().copied());
         Modules { current: None, closures: Default::default(), headers: Default::default(), server: Default::default(), names: module_names.into(), by_name, imports: imports.into(), is_module: is_module.into(), of_const: of_const.into(), by_module, form: form.into(), axioms: Axioms::from_indices(deferred_axioms), adopted_bits: build_adopted_bits(&adopted), adopted: adopted.into(), state_gen: next_module_id() }
     }
-    fn index_constants(owners: impl Iterator<Item = u32>) -> im::HashMap<u32, crate::shared::AppendVec<u32>, rustc_hash::FxBuildHasher> {
+    fn index_constants(owners: impl Iterator<Item = u32>) -> crate::shared::FrozenMap<u32, crate::shared::AppendVec<u32>> {
         let mut by_module = FxHashMap::<u32, Vec<u32>>::default();
         for (i, m) in owners.enumerate() {
             if m != crate::info::ALWAYS { by_module.entry(m).or_default().push(i as u32); }
@@ -1350,7 +1350,7 @@ impl Modules {
         assert!(i >= self.of_const.len(), "constants noted out of order");
         self.reserve_constants(i);
         self.of_const.push(m);
-        self.by_module.entry(m).or_default().push(i as u32);
+        self.by_module.entry_or_default(m).push(i as u32);
         self.form.push(export);
         self.state_gen = next_module_id();
     }
@@ -1360,7 +1360,7 @@ impl Modules {
         assert!(i >= self.of_const.len(), "constants noted out of order");
         self.reserve_constants(i);
         self.of_const.push(m);
-        self.by_module.entry(m).or_default().push(i as u32);
+        self.by_module.entry_or_default(m).push(i as u32);
         self.form.push(export);
         self.state_gen = next_module_id();
     }
@@ -1720,6 +1720,18 @@ impl Modules {
     /// Drop cached import closures (for example after startup planning).
     pub fn clear_closures(&self) { self.closures.borrow_mut().clear(); }
     /// Isolate deferred axiom-view materialization and closure cache in a forked lane to avoid CoW.
+    /// Freeze persistent module maps and vectors in the zygote before `fork()`.
+    pub fn freeze_for_fork(&mut self) {
+        self.by_module.freeze_values(|v| v.freeze());
+        self.names.freeze();
+        self.by_name.freeze();
+        self.imports.freeze();
+        self.is_module.freeze();
+        self.of_const.freeze();
+        self.form.freeze();
+        self.adopted.freeze();
+    }
+
     pub fn layer_for_lane(&mut self) {
         self.axioms.layer_for_lane();
         std::mem::forget(std::mem::take(&mut self.closures));

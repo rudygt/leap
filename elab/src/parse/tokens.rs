@@ -1,7 +1,6 @@
 //! The token table: Lean's `TokenTable`, a trie of the declared tokens, matched by longest prefix; and [`TokenStr`], a token
 //! as parser data holds it.
-use im::HashSet;
-use std::rc::Rc;
+use crate::shared::{FrozenSet, Shared};
 
 /// A token, interned for the thread: its text is held once and never freed, so that a token is copied without a write
 /// (no reference count), and parser data a lanes build's zygote made stays in the pages its lanes share. Tokens compare
@@ -71,31 +70,44 @@ impl<'de> serde::Deserialize<'de> for TokenStr {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct TrieNode {
     /// Children by byte, sorted.
-    next: Vec<(u8, Rc<TrieNode>)>,
+    next: Vec<(u8, Shared<TrieNode>)>,
     /// Whether a token ends here.
     end: bool,
+}
+
+impl TrieNode {
+    fn freeze_rec(&mut self) {
+        for (_, child) in &mut self.next {
+            child.freeze_with(TrieNode::freeze_rec);
+        }
+    }
 }
 
 #[derive(Clone)]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct TokenTable {
-    set: HashSet<TokenStr>,
-    root: Rc<TrieNode>,
+    set: FrozenSet<TokenStr>,
+    root: Shared<TrieNode>,
 }
 
 impl Default for TokenTable {
     fn default() -> TokenTable {
-        TokenTable { set: HashSet::default(), root: Rc::new(TrieNode::default()) }
+        TokenTable { set: FrozenSet::default(), root: Shared::default() }
     }
 }
 
 impl TokenTable {
+    pub fn freeze(&mut self) {
+        self.set.freeze();
+        self.root.freeze_with(TrieNode::freeze_rec);
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &str> {
         self.set.iter().map(|t| t.as_str())
     }
 
     pub fn shares_root(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.root, &other.root)
+        Shared::ptr_eq(&self.root, &other.root)
     }
 
     pub fn insert(&mut self, tk: &str) {
@@ -103,16 +115,16 @@ impl TokenTable {
             return;
         }
         self.set.insert(TokenStr::new(tk));
-        let mut node = Rc::make_mut(&mut self.root);
+        let mut node: &mut TrieNode = &mut self.root;
         for &b in tk.as_bytes() {
             let i = match node.next.binary_search_by_key(&b, |&(c, _)| c) {
                 Ok(i) => i,
                 Err(i) => {
-                    node.next.insert(i, (b, Rc::new(TrieNode::default())));
+                    node.next.insert(i, (b, Shared::default()));
                     i
                 }
             };
-            node = Rc::make_mut(&mut node.next[i].1);
+            node = &mut node.next[i].1;
         }
         node.end = true;
     }
@@ -122,7 +134,10 @@ impl TokenTable {
         self.set.contains(tk)
     }
     pub fn remove(&mut self, tk: &str) {
-        if self.set.remove(tk).is_none() {
+        if !self.set.contains(tk) {
+            return;
+        }
+        if !self.set.remove(&TokenStr::new(tk)) {
             return;
         }
         let all: Vec<TokenStr> = self.set.iter().copied().collect();

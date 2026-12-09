@@ -41,6 +41,8 @@ pub struct Export {
     /// The builtin state as `ParseExport.lean` writes it: Lean's builtin initializers and stock's tables.
     pub builtin: Value,
     pub modules: FxHashMap<String, Module>,
+    lane_mode: bool,
+    lane_modules: FxHashMap<String, Option<Module>>,
     graph: ImportGraph,
 }
 
@@ -49,8 +51,13 @@ pub struct Export {
 struct ImportGraph {
     index: FxHashMap<String, usize>,
     nodes: Vec<ImportNode>,
+    lane_mode: bool,
+    lane_index: FxHashMap<String, usize>,
+    lane_nodes: Vec<ImportNode>,
+    lane_overrides: FxHashMap<usize, ImportNode>,
 }
 
+#[derive(Clone)]
 struct ImportNode {
     name: String,
     imports: Vec<Import<usize>>,
@@ -59,11 +66,61 @@ struct ImportNode {
 }
 
 impl ImportGraph {
+    fn layer_for_lane(&mut self) {
+        self.lane_mode = true;
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.nodes.len() + self.lane_nodes.len()
+    }
+
+    #[inline]
+    fn index_of(&self, name: &str) -> Option<usize> {
+        if self.lane_mode
+            && let Some(&i) = self.lane_index.get(name)
+        {
+            return Some(i);
+        }
+        self.index.get(name).copied()
+    }
+
+    #[inline]
+    fn node(&self, i: usize) -> &ImportNode {
+        let base = self.nodes.len();
+        if i >= base {
+            return &self.lane_nodes[i - base];
+        }
+        if self.lane_mode
+            && let Some(ov) = self.lane_overrides.get(&i)
+        {
+            return ov;
+        }
+        &self.nodes[i]
+    }
+
+    fn node_mut(&mut self, i: usize) -> &mut ImportNode {
+        let base = self.nodes.len();
+        if i >= base {
+            return &mut self.lane_nodes[i - base];
+        }
+        if self.lane_mode {
+            return self.lane_overrides.entry(i).or_insert_with(|| self.nodes[i].clone());
+        }
+        &mut self.nodes[i]
+    }
+
     fn intern(&mut self, name: &str) -> usize {
-        if let Some(&i) = self.index.get(name) { return i; }
-        let i = self.nodes.len();
-        self.nodes.push(ImportNode { name: name.into(), imports: Vec::new(), empty_dependency: false });
-        self.index.insert(name.into(), i);
+        if let Some(i) = self.index_of(name) { return i; }
+        let i = self.len();
+        let node = ImportNode { name: name.into(), imports: Vec::new(), empty_dependency: false };
+        if self.lane_mode {
+            self.lane_nodes.push(node);
+            self.lane_index.insert(name.into(), i);
+        } else {
+            self.nodes.push(node);
+            self.index.insert(name.into(), i);
+        }
         i
     }
 
@@ -72,13 +129,14 @@ impl ImportGraph {
         let imports = module.imports.iter().map(|edge| Import {
             module: self.intern(&edge.module), exported: edge.exported, all: edge.all,
         }).collect();
-        self.nodes[i].imports = imports;
-        self.nodes[i].empty_dependency = false;
+        let n = self.node_mut(i);
+        n.imports = imports;
+        n.empty_dependency = false;
     }
 
     fn post_order(&self, i: usize, done: &mut [bool], out: &mut Vec<usize>) {
         if std::mem::replace(&mut done[i], true) { return; }
-        for edge in &self.nodes[i].imports { self.post_order(edge.module, done, out); }
+        for edge in &self.node(i).imports { self.post_order(edge.module, done, out); }
         out.push(i);
     }
 }
@@ -129,7 +187,20 @@ impl Export {
     pub fn from_modules(builtin: Value, modules: FxHashMap<String, Module>) -> Self {
         let mut graph = ImportGraph::default();
         for (name, module) in &modules { graph.set(name, module); }
-        Self { builtin, modules, graph }
+        Self { builtin, modules, lane_mode: false, lane_modules: FxHashMap::default(), graph }
+    }
+    pub fn layer_for_lane(&mut self) {
+        self.lane_mode = true;
+        self.graph.layer_for_lane();
+    }
+    #[inline]
+    pub fn get(&self, name: &str) -> Option<&Module> {
+        if self.lane_mode
+            && let Some(entry) = self.lane_modules.get(name)
+        {
+            return entry.as_ref();
+        }
+        self.modules.get(name)
     }
     pub fn load(path: &str, names: &mut Names) -> Export {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
@@ -154,44 +225,66 @@ impl Export {
     /// Add a module, or replace the one of that name.
     pub fn add(&mut self, name: String, m: Module) {
         self.graph.set(&name, &m);
-        self.modules.insert(name, m);
+        if self.lane_mode {
+            self.lane_modules.insert(name, Some(m));
+        } else {
+            self.modules.insert(name, m);
+        }
     }
     pub fn remove(&mut self, name: &str) -> Option<Module> {
-        let module = self.modules.remove(name)?;
-        let node = &mut self.graph.nodes[self.graph.index[name]];
-        node.imports.clear();
-        node.empty_dependency = false;
+        let module = if self.lane_mode {
+            let prev = self.lane_modules.insert(name.to_owned(), None);
+            match prev {
+                Some(opt) => opt?,
+                None => {
+                    if !self.modules.contains_key(name) {
+                        self.lane_modules.remove(name);
+                        return None;
+                    }
+                    Module::default()
+                }
+            }
+        } else {
+            self.modules.remove(name)?
+        };
+        if let Some(idx) = self.graph.index_of(name) {
+            let node = self.graph.node_mut(idx);
+            node.imports.clear();
+            node.empty_dependency = false;
+        }
         Some(module)
     }
     /// Project modules delimit the dependency prefix even when stock exported no parser entries for
     /// them. Their own builds can introduce categories used when later parser entries are compiled.
     pub fn omit_empty_dependencies(&mut self, dependencies: &[String]) {
         for name in dependencies {
-            if self.modules.get(name).is_some_and(|m| m.entries.is_empty()) {
-                self.graph.nodes[self.graph.index[name]].empty_dependency = true;
+            if self.get(name).is_some_and(|m| m.entries.is_empty())
+                && let Some(idx) = self.graph.index_of(name)
+            {
+                self.graph.node_mut(idx).empty_dependency = true;
             }
         }
     }
     /// Mark a finished build module with no parser entries so `parser_sources` omits it just like empty dependencies.
     pub fn mark_empty_built(&mut self, name: &str) {
-        if self.modules.get(name).is_some_and(|m| m.entries.is_empty())
-            && let Some(&idx) = self.graph.index.get(name)
+        if self.get(name).is_some_and(|m| m.entries.is_empty())
+            && let Some(idx) = self.graph.index_of(name)
         {
-            self.graph.nodes[idx].empty_dependency = true;
+            self.graph.node_mut(idx).empty_dependency = true;
         }
     }
 
     /// The modules every importer of module `m` sees before it: those `m` imports publicly, and theirs, transitively.
     pub fn public_closure(&self, m: &str) -> Vec<&str> {
         let graph = &self.graph;
-        let Some(&root) = graph.index.get(m) else { return Vec::new() };
-        let mut seen = vec![false; graph.nodes.len()];
-        let mut stack: Vec<usize> = graph.nodes[root].imports.iter().filter(|e| e.exported).map(|e| e.module).collect();
+        let Some(root) = graph.index_of(m) else { return Vec::new() };
+        let mut seen = vec![false; graph.len()];
+        let mut stack: Vec<usize> = graph.node(root).imports.iter().filter(|e| e.exported).map(|e| e.module).collect();
         let mut out = Vec::new();
         while let Some(i) = stack.pop() {
             if std::mem::replace(&mut seen[i], true) { continue; }
-            out.push(graph.nodes[i].name.as_str());
-            stack.extend(graph.nodes[i].imports.iter().filter(|e| e.exported).map(|e| e.module));
+            out.push(graph.node(i).name.as_str());
+            stack.extend(graph.node(i).imports.iter().filter(|e| e.exported).map(|e| e.module));
         }
         out
     }
@@ -201,23 +294,23 @@ impl Export {
         let graph = &self.graph;
         // An ordinary import exposes public imports. An `import all` exposes every direct
         // import, with private access continuing only across further `import all` edges.
-        let mut access = vec![0u8; graph.nodes.len()];
-        let mut stack: Vec<_> = imports.iter().filter_map(|e| Some((*graph.index.get(&e.module)?, e.all))).collect();
+        let mut access = vec![0u8; graph.len()];
+        let mut stack: Vec<_> = imports.iter().filter_map(|e| Some((graph.index_of(&e.module)?, e.all))).collect();
         while let Some((i, all)) = stack.pop() {
             let level = if all { 2 } else { 1 };
             if access[i] >= level { continue; }
             access[i] = level;
-            stack.extend(graph.nodes[i].imports.iter().filter(|e| e.exported || all).map(|e| (e.module, all && e.all)));
+            stack.extend(graph.node(i).imports.iter().filter(|e| e.exported || all).map(|e| (e.module, all && e.all)));
         }
         let mut order = Vec::new();
-        let mut done = vec![false; graph.nodes.len()];
+        let mut done = vec![false; graph.len()];
         let mut missing = FxHashSet::default();
         let mut out = Vec::new();
         for edge in imports {
             let m = &edge.module;
-            if let Some(&i) = graph.index.get(m) {
+            if let Some(i) = graph.index_of(m) {
                 graph.post_order(i, &mut done, &mut order);
-                out.extend(order.drain(..).filter(|&j| access[j] != 0 && !graph.nodes[j].empty_dependency).map(|j| graph.nodes[j].name.as_str()));
+                out.extend(order.drain(..).filter(|&j| access[j] != 0 && !graph.node(j).empty_dependency).map(|j| graph.node(j).name.as_str()));
             } else if missing.insert(m.as_str()) {
                 out.push(m.as_str());
             }

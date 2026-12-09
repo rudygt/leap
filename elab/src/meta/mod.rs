@@ -1920,6 +1920,19 @@ impl FoundSet {
 }
 
 impl Meta {
+    /// Replace per-process scratch caches in a forked lane so reads/updates never dirty inherited pages.
+    pub fn layer_for_lane(&mut self) {
+        let old_seen = std::mem::replace(&mut self.seen_cache, Box::new([const { std::cell::Cell::new((0, 0, 0)) }; 4096]));
+        self.seen_cache_stamp.set((0, 0, 0, 0, 0, 0));
+        self.seen_cache_gen.set(1);
+        let old_found = std::mem::take(&mut self.found);
+        let old_mp = std::mem::take(&mut self.memo_pool);
+        let old_lasting = std::mem::take(&mut self.lasting);
+        let old_fv = std::mem::take(&mut self.fvbound);
+        let old_xc = std::mem::take(&mut self.xcands);
+        let old_iam = std::mem::take(&mut self.import_all_modules);
+        std::mem::forget((old_seen, old_found, old_mp, old_lasting, old_fv, old_xc, old_iam));
+    }
     /// Lean's `withIncRecDepth`: `f` one level deeper, or the `maxRecDepth` error at the limit.
     #[inline]
     pub fn with_inc_rec_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {

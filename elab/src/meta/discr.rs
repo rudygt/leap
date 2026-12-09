@@ -72,14 +72,28 @@ impl Key {
     }
 }
 
+use crate::shared::{FrozenMap, FrozenSet, FrozenVec, Shared};
+
+static EMPTY_NODE_VALS: Vec<u32> = Vec::new();
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Node {
     #[serde(deserialize_with = "node_values")]
-    vals: Rc<Vec<u32>>,
+    vals: Shared<Vec<u32>>,
     star: Option<u32>,
     children: Children,
     /// `children` by key, kept for nodes with many children.
-    index: Option<Rc<im::HashMap<Key, u32, rustc_hash::FxBuildHasher>>>,
+    index: Option<Shared<FrozenMap<Key, u32>>>,
+}
+
+impl Node {
+    fn freeze(&mut self) {
+        self.vals.freeze();
+        self.children.freeze();
+        if let Some(idx) = &mut self.index {
+            idx.freeze_with(FrozenMap::freeze);
+        }
+    }
 }
 
 impl Default for Node {
@@ -88,14 +102,13 @@ impl Default for Node {
     }
 }
 
-fn empty_values() -> Rc<Vec<u32>> {
-    thread_local! { static EMPTY: Rc<Vec<u32>> = Rc::new(Vec::new()); }
-    EMPTY.with(Clone::clone)
+fn empty_values() -> Shared<Vec<u32>> {
+    Shared::Frozen(&EMPTY_NODE_VALS)
 }
 
-fn node_values<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Rc<Vec<u32>>, D::Error> {
+fn node_values<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Shared<Vec<u32>>, D::Error> {
     let values = <Vec<u32> as serde::Deserialize>::deserialize(deserializer)?;
-    Ok(if values.is_empty() { empty_values() } else { Rc::new(values) })
+    Ok(if values.is_empty() { empty_values() } else { Shared::from(values) })
 }
 
 /// Short edge lists share one flat allocation. Branching nodes use persistent append storage.
@@ -103,11 +116,18 @@ fn node_values<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Rc<V
 enum Children {
     #[default]
     Empty,
-    Small(Rc<Vec<(Key, u32)>>),
-    Large(Rc<crate::shared::AppendVec<(Key, u32)>>),
+    Small(Shared<Vec<(Key, u32)>>),
+    Large(Shared<crate::shared::AppendVec<(Key, u32)>>),
 }
 
 impl Children {
+    fn freeze(&mut self) {
+        match self {
+            Self::Empty => {}
+            Self::Small(xs) => xs.freeze(),
+            Self::Large(xs) => xs.freeze_with(|v| v.freeze()),
+        }
+    }
     fn len(&self) -> usize {
         match self { Self::Empty => 0, Self::Small(xs) => xs.len(), Self::Large(xs) => xs.len() }
     }
@@ -125,21 +145,21 @@ impl Children {
         *self = if edges.is_empty() {
             Self::Empty
         } else if edges.len() < INDEX_MIN {
-            Self::Small(Rc::new(edges))
+            Self::Small(Shared::from(edges))
         } else {
-            Self::Large(Rc::new(edges.into()))
+            Self::Large(Shared::from(crate::shared::AppendVec::from(edges)))
         };
     }
     fn push(&mut self, value: (Key, u32)) {
         match self {
-            Self::Empty => *self = Self::Small(Rc::new(vec![value])),
-            Self::Small(xs) if xs.len() + 1 < INDEX_MIN => Rc::make_mut(xs).push(value),
+            Self::Empty => *self = Self::Small(Shared::from(vec![value])),
+            Self::Small(xs) if xs.len() + 1 < INDEX_MIN => (&mut **xs).push(value),
             Self::Small(xs) => {
                 let mut edges = crate::shared::AppendVec::from((**xs).clone());
                 edges.push(value);
-                *self = Self::Large(Rc::new(edges));
+                *self = Self::Large(Shared::from(edges));
             }
-            Self::Large(xs) => Rc::make_mut(xs).push(value),
+            Self::Large(xs) => (&mut **xs).push(value),
         }
     }
 }
@@ -156,8 +176,8 @@ impl<'de> serde::Deserialize<'de> for Children {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let xs = <Vec<(Key, u32)> as serde::Deserialize>::deserialize(deserializer)?;
         Ok(if xs.is_empty() { Self::Empty }
-            else if xs.len() < INDEX_MIN { Self::Small(Rc::new(xs)) }
-            else { Self::Large(Rc::new(xs.into())) })
+            else if xs.len() < INDEX_MIN { Self::Small(Shared::from(xs)) }
+            else { Self::Large(Shared::from(crate::shared::AppendVec::from(xs))) })
     }
 }
 
@@ -401,10 +421,10 @@ impl TrieRead for FlatTrie<'_> {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Trie {
-    nodes: im::Vector<Rc<Node>>,
+    nodes: FrozenVec<Shared<Node>>,
     /// A replay's contiguous read index, updated with the persistent tree on edits.
     #[serde(skip)]
-    reads: Option<Rc<Vec<Node>>>,
+    reads: Option<Shared<Vec<Node>>>,
 }
 
 impl Default for Trie {
@@ -493,17 +513,25 @@ pub fn parse_key(names: &mut Names, big_lits: &mut FxHashMap<num_bigint::BigUint
 }
 
 impl Trie {
-    pub fn new() -> Trie {
-        thread_local! {
-            static EMPTY: Trie = Trie { nodes: std::iter::once(Rc::new(Node::default())).collect(), reads: None };
+    pub fn freeze(&mut self) {
+        self.nodes.freeze_values(|n| n.freeze_with(Node::freeze));
+        if let Some(reads) = &mut self.reads {
+            reads.freeze_with(|v| {
+                for n in v.iter_mut() { n.freeze(); }
+            });
         }
-        EMPTY.with(Clone::clone)
+    }
+
+    pub fn new() -> Trie {
+        let mut nodes = FrozenVec::default();
+        nodes.push_back(Shared::from(Node::default()));
+        Trie { nodes, reads: None }
     }
     /// Materialize node-number reads for declaration replay, which reuses one module view for many queries.
     /// File builds keep the shared pages so entering a module costs only its additions.
     pub fn prepare_reads(&mut self) {
         if self.reads.is_none() {
-            self.reads = Some(Rc::new(self.nodes.iter().map(|node| (**node).clone()).collect()));
+            self.reads = Some(Shared::from(self.nodes.iter().map(|node| (**node).clone()).collect::<Vec<_>>()));
         }
     }
     #[inline]
@@ -515,15 +543,15 @@ impl Trie {
     }
     fn edit<R>(&mut self, n: u32, f: impl FnOnce(&mut Node) -> R) -> R {
         self.own_reads();
-        let node = Rc::make_mut(&mut self.nodes[n as usize]);
+        let node: &mut Node = &mut self.nodes[n as usize];
         let result = f(node);
-        if let Some(reads) = &mut self.reads { Rc::get_mut(reads).expect("owned read index")[n as usize] = node.clone(); }
+        if let Some(reads) = &mut self.reads { reads.unique_mut().expect("owned read index")[n as usize] = node.clone(); }
         result
     }
     /// Before an edit: a read index a copy of the trie shares (a saved state) stays that copy's, and this trie reads
     /// its persistent nodes instead of copying the whole index.
     fn own_reads(&mut self) {
-        if self.reads.as_mut().is_some_and(|r| Rc::get_mut(r).is_none()) {
+        if self.reads.as_mut().is_some_and(|r| r.unique_mut().is_none()) {
             self.reads = None;
         }
     }
@@ -531,18 +559,18 @@ impl Trie {
         let n = self.nodes.len() as u32;
         let node = Node::default();
         self.own_reads();
-        if let Some(reads) = &mut self.reads { Rc::get_mut(reads).expect("owned read index").push(node.clone()); }
-        self.nodes.push_back(Rc::new(node));
+        if let Some(reads) = &mut self.reads { reads.unique_mut().expect("owned read index").push(node.clone()); }
+        self.nodes.push_back(Shared::from(node));
         n
     }
     pub fn insert(&mut self, keys: &[Key], v: u32) {
         let n = self.ensure_leaf(keys);
-        self.edit(n, |node| Rc::make_mut(&mut node.vals).push(v));
+        self.edit(n, |node| (&mut *node.vals).push(v));
     }
 
     pub(crate) fn edit_leaf<V>(&mut self, keys: &[Key], edit: impl FnOnce(&mut Vec<u32>) -> V) -> V {
         let node = self.ensure_leaf(keys);
-        self.edit(node, |node| edit(Rc::make_mut(&mut node.vals)))
+        self.edit(node, |node| edit((&mut *node.vals)))
     }
 
     /// Replace a caller's changed instance leaf, pruning paths with no values or descendants.
@@ -565,7 +593,7 @@ impl Trie {
             parents.push((node, key));
             node = next;
         }
-        self.edit(node, |leaf| Rc::make_mut(&mut leaf.vals).clear());
+        self.edit(node, |leaf| leaf.vals.clear());
         for (parent, key) in parents.into_iter().rev() {
             if keep(node) || !self.is_leaf(node) || !self.vals(node).is_empty() {
                 break;
@@ -578,7 +606,7 @@ impl Trie {
                     if entry.children.len() < INDEX_MIN {
                         entry.index = None;
                     } else if let Some(index) = &mut entry.index {
-                        Rc::make_mut(index).remove(&key);
+                        (&mut **index).remove(&key);
                     }
                 }
             });
@@ -599,7 +627,7 @@ impl Trie {
         for &k in keys {
             n = if k == Key::Star { self.nodes[n as usize].star } else { self.child(n, k) }.expect("inserted keys");
         }
-        self.edit(n, |node| Rc::make_mut(&mut node.vals).retain(|&x| x != v));
+        self.edit(n, |node| (&mut *node.vals).retain(|&x| x != v));
     }
     /// Remove `v`, the last value inserted at the leaf of `keys`.
     pub fn pop(&mut self, keys: &[Key], v: u32) {
@@ -607,7 +635,7 @@ impl Trie {
         for &k in keys {
             n = if k == Key::Star { self.nodes[n as usize].star } else { self.child(n, k) }.expect("inserted keys");
         }
-        assert_eq!(self.edit(n, |node| Rc::make_mut(&mut node.vals).pop()), Some(v));
+        assert_eq!(self.edit(n, |node| (&mut *node.vals).pop()), Some(v));
     }
     fn child_or_new(&mut self, n: u32, k: Key) -> u32 {
         if k == Key::Star {
@@ -625,9 +653,9 @@ impl Trie {
         self.edit(n, |node| {
             node.children.push((k, c));
             if node.children.len() == INDEX_MIN {
-                node.index = Some(Rc::new(node.children.iter().copied().collect()));
+                node.index = Some(Shared::from(node.children.iter().copied().collect::<FrozenMap<Key, u32>>()));
             } else if let Some(index) = &mut node.index {
-                Rc::make_mut(index).insert(k, c);
+                (&mut **index).insert(k, c);
             }
         });
         c
@@ -642,7 +670,7 @@ impl Trie {
     /// Append the trie to `out`, its root first: the range of `out.nodes` it takes.
     pub fn flatten(&self, out: &mut FlatArrays) -> (u32, u32) {
         let start = out.nodes.len() as u32;
-        for node in &self.nodes {
+        for node in self.nodes.iter() {
             let kids_start = out.kids.len() as u32;
             out.kids.extend(node.children.iter().map(|&(k, c)| Kid { key: k.rec(), node: c }));
             let table_start = out.table.len() as u32;
@@ -770,10 +798,15 @@ pub struct InstTrie {
     added: Trie,
     /// Overlay node indices whose leaf values replace (rather than extend) `base`'s leaf at the same path.
     #[serde(skip)]
-    overridden: im::HashSet<u32, rustc_hash::FxBuildHasher>,
+    overridden: FrozenSet<u32>,
 }
 
 impl InstTrie {
+    pub fn freeze(&mut self) {
+        self.added.freeze();
+        self.overridden.freeze();
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -811,7 +844,7 @@ impl InstTrie {
             if let Some(base_vals) = self.base_vals_at(keys) && !base_vals.is_empty() {
                 let base_copy = base_vals.to_vec();
                 self.added.edit(node, |entry| {
-                    let vals = Rc::make_mut(&mut entry.vals);
+                    let vals: &mut Vec<u32> = &mut entry.vals;
                     let mut merged = Vec::with_capacity(base_copy.len() + vals.len());
                     merged.extend_from_slice(&base_copy);
                     merged.extend_from_slice(vals);
@@ -820,14 +853,14 @@ impl InstTrie {
                 self.overridden.insert(node);
             }
         }
-        self.added.edit(node, |entry| edit(Rc::make_mut(&mut entry.vals)))
+        self.added.edit(node, |entry| edit(&mut entry.vals))
     }
 
     pub(crate) fn replace_leaf(&mut self, keys: &[Key], values: Vec<u32>) {
         let has_base = self.base_vals_at(keys).is_some_and(|v| !v.is_empty());
         if has_base {
             let node = self.added.ensure_leaf(keys);
-            self.added.edit(node, |entry| *Rc::make_mut(&mut entry.vals) = values);
+            self.added.edit(node, |entry| *entry.vals = values);
             self.overridden.insert(node);
         } else if self.overridden.is_empty() {
             self.added.replace_leaf(keys, values);
@@ -1175,7 +1208,7 @@ pub(crate) fn flatten_merged_stream<W: std::io::Write>(
         (None, Some(a)) => {
             assert_eq!(added_from, 0, "added_from without a mapped base");
             let start = stream.nodes_len;
-            for node in &a.nodes {
+            for node in a.nodes.iter() {
                 let kids_start = stream.kids_len;
                 for &(k, c) in node.children.iter() {
                     stream.push_kid(Kid { key: k.rec(), node: c })?;

@@ -550,7 +550,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                 let cur_len = crate::elab::lean_meta::externs_reached_len();
                 let externs_stale = lane_externs_len[i] != cur_len;
                 lane_externs_len[i] = cur_len;
-                if let Some(i) = fork(i, zygote.module_of(i), kernel, &failures[i], &mut lane_dirty[i], externs_stale, oom, &mut running, &mut watch[i]) { return Fork::Lane(i); }
+                zygote.freeze_for_fork(); if let Some(i) = fork(i, zygote.module_of(i), kernel, &failures[i], &mut lane_dirty[i], externs_stale, oom, &mut running, &mut watch[i]) { return Fork::Lane(i); }
                 zygote.clear_kernel_lane_extra();
             }
         }
@@ -666,7 +666,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                     let externs_stale = lane_externs_len[i] != cur_len;
                     lane_externs_len[i] = cur_len;
                     let kernel = zygote.fork_kernel(i);
-                    if let Some(i) = fork(i, zygote.module_of(i), kernel, &failures[i], &mut lane_dirty[i], externs_stale, oom, &mut running, &mut watch[i]) { return Fork::Lane(i); }
+                    zygote.freeze_for_fork(); if let Some(i) = fork(i, zygote.module_of(i), kernel, &failures[i], &mut lane_dirty[i], externs_stale, oom, &mut running, &mut watch[i]) { return Fork::Lane(i); }
                     zygote.clear_kernel_lane_extra();
                 }
             }

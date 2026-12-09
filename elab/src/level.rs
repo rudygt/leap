@@ -320,14 +320,35 @@ impl LevelStore {
         rustc_hash::FxBuildHasher.hash_one(ls)
     }
     #[inline]
-    fn list_slice<'a>(lists: &[(u32, u32)], list_data: &'a [Level], plists: &[(u32, u32)], plist_data: &'a [Level], id: Levels) -> &'a [Level] {
+    fn list_slice<'a>(lists: &LevelVec<(u32, u32)>, list_data: &'a LevelVec<Level>, plists: &LevelVec<(u32, u32)>, plist_data: &'a LevelVec<Level>, id: Levels) -> &'a [Level] {
         if id.0 < PERSIST_BASE {
             let (s, n) = lists[id.0 as usize];
-            &list_data[s as usize..(s + n) as usize]
+            list_data.slice_range(s as usize, (s + n) as usize)
         } else {
             let (s, n) = plists[(id.0 - PERSIST_BASE) as usize];
-            &plist_data[s as usize..(s + n) as usize]
+            plist_data.slice_range(s as usize, (s + n) as usize)
         }
+    }
+
+    /// Freeze inherited level mappings and clone scratch tables in a forked lane.
+    pub(crate) fn layer_for_lane(&mut self) {
+        self.nodes.layer_for_lane();
+        self.flags.layer_for_lane();
+        self.lists.layer_for_lane();
+        self.list_data.layer_for_lane();
+        self.list_flags.layer_for_lane();
+        self.pnodes.layer_for_lane();
+        self.pflags.layer_for_lane();
+        self.plists.layer_for_lane();
+        self.plist_data.layer_for_lane();
+        self.plist_flags.layer_for_lane();
+        let m = self.map.get_mut().clone();
+        let lm = self.list_map.get_mut().clone();
+        let old_map = std::mem::replace(self.map.get_mut(), m);
+        let old_lmap = std::mem::replace(self.list_map.get_mut(), lm);
+        let old_front = std::mem::replace(&mut self.front, vec![LevelFront::default(); 1 << LEVEL_FRONT_BITS].into_boxed_slice());
+        self.front_epoch.set(1);
+        std::mem::forget((old_map, old_lmap, old_front));
     }
     /// A level list copied into the persistent segment, as `persist`.
     pub fn persist_list(&mut self, ls: Levels) -> Option<Levels> {
@@ -344,7 +365,7 @@ impl LevelStore {
         }
         let h = Self::hash_levels(&pv);
         if let Some(&p) = self.list_map.get_mut().find(h, |&id| {
-            Self::list_slice(self.lists.as_slice(), self.list_data.as_slice(), self.plists.as_slice(), self.plist_data.as_slice(), id) == pv.as_slice()
+            Self::list_slice(&self.lists, &self.list_data, &self.plists, &self.plist_data, id) == pv.as_slice()
         }) && ((p.0 as usize) < self.base.1 || p.0 >= PERSIST_BASE)
         {
             return Some(p);
@@ -357,7 +378,7 @@ impl LevelStore {
         self.plists.push((start, len));
         let f = pv.iter().fold(0, |f, &l| f | self.flags(l));
         self.plist_flags.push(f);
-        let (lists, list_data, plists, plist_data) = (self.lists.as_slice(), self.list_data.as_slice(), self.plists.as_slice(), self.plist_data.as_slice());
+        let (lists, list_data, plists, plist_data) = (&self.lists, &self.list_data, &self.plists, &self.plist_data);
         match self.list_map.get_mut().entry(
             h,
             |&k| Self::list_slice(lists, list_data, plists, plist_data, k) == pv.as_slice(),
@@ -375,7 +396,7 @@ impl LevelStore {
         }
         let h = Self::hash_levels(ls);
         if let Some(&p) = self.list_map.borrow().find(h, |&id| {
-            Self::list_slice(self.lists.as_slice(), self.list_data.as_slice(), self.plists.as_slice(), self.plist_data.as_slice(), id) == ls
+            Self::list_slice(&self.lists, &self.list_data, &self.plists, &self.plist_data, id) == ls
         }) && self.list_is_lasting(p)
         {
             return Some(p);
@@ -388,7 +409,7 @@ impl LevelStore {
         self.plists.push_shared((start, len));
         let f = ls.iter().fold(0, |f, &l| f | self.flags(l));
         self.plist_flags.push_shared(f);
-        let (lists, list_data, plists, plist_data) = (self.lists.as_slice(), self.list_data.as_slice(), self.plists.as_slice(), self.plist_data.as_slice());
+        let (lists, list_data, plists, plist_data) = (&self.lists, &self.list_data, &self.plists, &self.plist_data);
         match self.list_map.borrow_mut().entry(
             h,
             |&k| Self::list_slice(lists, list_data, plists, plist_data, k) == ls,
@@ -577,7 +598,7 @@ impl LevelStore {
         }
         let h = Self::hash_levels(ls);
         if let Some(&l) = self.list_map.get_mut().find(h, |&id| {
-            Self::list_slice(self.lists.as_slice(), self.list_data.as_slice(), self.plists.as_slice(), self.plist_data.as_slice(), id) == ls
+            Self::list_slice(&self.lists, &self.list_data, &self.plists, &self.plist_data, id) == ls
         }) {
             return l;
         }
@@ -590,7 +611,7 @@ impl LevelStore {
         self.lists.push((start, ls.len() as u32));
         let f = ls.iter().fold(0, |f, &l| f | self.flags(l));
         self.list_flags.push(f);
-        let (lists, list_data, plists, plist_data) = (self.lists.as_slice(), self.list_data.as_slice(), self.plists.as_slice(), self.plist_data.as_slice());
+        let (lists, list_data, plists, plist_data) = (&self.lists, &self.list_data, &self.plists, &self.plist_data);
         self.list_map.get_mut().insert_unique(h, id, |&k| Self::hash_levels(Self::list_slice(lists, list_data, plists, plist_data, k)));
         id
     }
@@ -619,13 +640,13 @@ impl LevelStore {
             return self.plist_get(l);
         }
         let (s, n) = self.lists[l.0 as usize];
-        &self.list_data.as_slice()[s as usize..(s + n) as usize]
+        self.list_data.slice_range(s as usize, (s + n) as usize)
     }
     #[cold]
     #[inline(never)]
     fn plist_get(&self, l: Levels) -> &[Level] {
         let (s, n) = self.plists[(l.0 - PERSIST_BASE) as usize];
-        &self.plist_data.as_slice()[s as usize..(s + n) as usize]
+        self.plist_data.slice_range(s as usize, (s + n) as usize)
     }
     #[inline]
     pub fn list_flags(&self, l: Levels) -> u8 {
@@ -714,10 +735,9 @@ impl LevelStore {
         }
         if l < self.lists.len() {
             let list_map = self.list_map.get_mut();
-            let data = self.list_data.as_slice();
             for i in l..self.lists.len() {
                 let (s, k) = self.lists[i];
-                let key = &data[s as usize..(s + k) as usize];
+                let key = self.list_data.slice_range(s as usize, (s + k) as usize);
                 let h = Self::hash_levels(key);
                 if let Ok(entry) = list_map.find_entry(h, |&id| id == Levels(i as u32)) {
                     entry.remove();

@@ -101,15 +101,15 @@ impl Info {
                 self.red.insert(n, r);
             }
             Added::ScopedRed { name, status, scope } => self.red.add_extra(Some(scope), name, status),
-            Added::DefaultInstance { class, inst, prio } => self.default_instances.entry(class).or_default().push((inst, prio, m)),
+            Added::DefaultInstance { class, inst, prio } => self.default_instances.entry_or_default(class).push((inst, prio, m)),
             Added::CustomEliminator(b) => {
                 let (induction, types, elim) = *b;
-                self.custom_eliminators.entry((induction, types)).or_default().push((m, elim));
+                self.custom_eliminators.entry_or_default((induction, types)).push((m, elim));
             }
             Added::Ext(e) => self.ext_theorems.push_back((*e, m)),
             Added::Congr(b) => {
                 let (fun, thm) = *b;
-                self.congr_thms.entry(fun).or_default().push((thm, m));
+                self.congr_thms.entry_or_default(fun).push((thm, m));
             }
             Added::Refl(b) => {
                 let (n, keys) = *b;
@@ -128,7 +128,7 @@ impl Info {
             }
             Added::Alias(a, t) => {
                 // As Lean's `addAliasEntry`: a new target goes first.
-                let ts = self.aliases.entry(a).or_default();
+                let ts = self.aliases.entry_or_default(a);
                 if !ts.iter().any(|&(x, _)| x == t) {
                     ts.insert(0, (t, m));
                 }
@@ -378,7 +378,7 @@ impl Info {
             Record::Instance { name, class, priority, synth_order, scope, keys: ks } => {
                 let e = InstEntry {
                     name: *name, class: class.unwrap_or(Name::ANON), prio: *priority,
-                    synth_order: std::rc::Rc::new(synth_order.clone()), scope: *scope, module,
+                    synth_order: crate::shared::Shared::from(synth_order.clone()), scope: *scope, module,
                 };
                 let idx = self.instances.len() as u32;
                 let keys = keys(names, &mut self.big_lits, ks);

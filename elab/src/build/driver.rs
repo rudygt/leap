@@ -689,10 +689,13 @@ fn build_with(
         lean_rt::obj::after_fork();
         leap_sys::write_watch::set_phase(0);
         leap_sys::write_watch::arm_lane();
+        cx.e.layer_for_lane();
+        cx.e.m.layer_for_lane();
         cx.e.m.info.layer_for_lane();
         cx.e.m.xcache.freeze_for_lane();
         cx.e.m.env.layer_for_lane();
         if let Some(m) = cx.e.m.modules.as_mut() { m.layer_for_lane(); }
+        cx.export.layer_for_lane();
         cx.ps.layer_for_lane();
         crate::elab::lean_meta::layer_for_lane(&mut cx.e);
         if save_lane_learning {

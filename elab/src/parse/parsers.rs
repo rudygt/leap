@@ -11,6 +11,7 @@ use crate::env::Env;
 use crate::expr::{E, Expr, Exprs};
 use crate::name::{Name, Names};
 use rustc_hash::{FxHashMap, FxHashSet};
+use crate::shared::Shared;
 use std::rc::Rc;
 
 type R<T> = Result<T, String>;
@@ -121,7 +122,7 @@ pub struct Parsers {
     /// Parser declarations compiled so far, with whether they are leading.
     decls: FxHashMap<Name, (bool, Pid)>,
     /// The entries of the modules read so far.
-    modules: FxHashMap<String, Rc<Vec<(Option<Name>, Scoped)>>>,
+    modules: FxHashMap<String, Shared<Vec<(Option<Name>, Scoped)>>>,
     /// Import-order prefixes, shared by files whose parser environments overlap.
     #[serde(skip)]
     scopes: FxHashMap<(usize, String), usize>,
@@ -149,9 +150,11 @@ pub struct Parsers {
     #[serde(skip)]
     lane_decls: FxHashMap<Name, Option<(bool, Pid)>>,
     #[serde(skip)]
-    lane_modules: FxHashMap<String, Rc<Vec<(Option<Name>, Scoped)>>>,
+    lane_modules: FxHashMap<String, Shared<Vec<(Option<Name>, Scoped)>>>,
     #[serde(skip)]
     lane_aliases: FxHashMap<Name, V>,
+    #[serde(skip)]
+    lane_bases: FxHashMap<Vec<String>, Scope>,
 }
 
 /// What parsers are read from and run in: an environment's names, expressions and constants, the namespace scope
@@ -367,7 +370,7 @@ impl Parsers {
     /// The structure census's parser entries of the modules read: the zygote's (a lane's inherited) and the lane's
     /// own; and the bytes of an entry.
     pub fn census_module_entries(&self) -> ([usize; 2], usize) {
-        let count = |m: &FxHashMap<String, Rc<Vec<(Option<Name>, Scoped)>>>| m.values().map(|v| v.len()).sum();
+        let count = |m: &FxHashMap<String, Shared<Vec<(Option<Name>, Scoped)>>>| m.values().map(|v| v.len()).sum();
         ([count(&self.modules), count(&self.lane_modules)], std::mem::size_of::<(Option<Name>, Scoped)>())
     }
 
@@ -414,6 +417,29 @@ impl Parsers {
             lane_decls: FxHashMap::default(),
             lane_modules: FxHashMap::default(),
             lane_aliases: FxHashMap::default(),
+            lane_bases: FxHashMap::default(),
+        }
+    }
+
+    /// Freeze all cached parser scopes in the zygote before `fork()` so cloned scopes in lanes
+    /// never mutate inherited `Rc` / HAMT refcounts.
+    pub fn freeze_for_fork(&mut self) {
+        self.builtin.freeze();
+        self.header_tokens.freeze();
+        for scope in self.bases.values_mut() {
+            scope.freeze();
+        }
+        for scope in self.layers.iter_mut().flatten() {
+            scope.freeze();
+        }
+        for entries in self.modules.values_mut() {
+            entries.freeze_with(|vec| {
+                for (_, scoped) in vec.iter_mut() {
+                    if let Scoped::Category(_, cat) = scoped {
+                        cat.freeze_with(Category::freeze);
+                    }
+                }
+            });
         }
     }
 
@@ -422,6 +448,12 @@ impl Parsers {
         self.lane_mode = true;
         self.g.layer_for_lane();
         self.memo.layer_for_lane();
+        let old_scopes = std::mem::take(&mut self.scopes);
+        let old_layers = std::mem::take(&mut self.layers);
+        let old_base_layers = std::mem::take(&mut self.base_layers);
+        let old_failures = std::mem::take(&mut self.failures);
+        let old_read_cats = std::mem::take(&mut self.read_cats);
+        std::mem::forget((old_scopes, old_layers, old_base_layers, old_failures, old_read_cats));
     }
 
     fn decl_get(&self, decl: &Name) -> Option<(bool, Pid)> {
@@ -441,7 +473,7 @@ impl Parsers {
         }
     }
 
-    fn module_get(&self, m: &str) -> Option<&Rc<Vec<(Option<Name>, Scoped)>>> {
+    fn module_get(&self, m: &str) -> Option<&Shared<Vec<(Option<Name>, Scoped)>>> {
         if self.lane_mode
             && let Some(es) = self.lane_modules.get(m)
         {
@@ -450,7 +482,7 @@ impl Parsers {
         self.modules.get(m)
     }
 
-    fn module_insert(&mut self, m: String, entries: Rc<Vec<(Option<Name>, Scoped)>>) {
+    fn module_insert(&mut self, m: String, entries: Shared<Vec<(Option<Name>, Scoped)>>) {
         if self.lane_mode {
             self.lane_modules.insert(m, entries);
         } else {
@@ -630,7 +662,7 @@ impl Parsers {
     fn add_category(&mut self, src: &mut Src, cat: Name, decl: Name, behavior: Behavior) -> R<()> {
         let f = self.c.mk_category_antiquot;
         let antiquot = self.eval(src, |e| e.apply_parser(f, vec![V::Name(cat)]))?;
-        self.builtin.cats.entry(cat).or_insert_with(|| Category { decl, behavior, tables: Tables::default(), antiquot, decls: Default::default() }.into());
+        self.builtin.cats.entry_or_insert_with(cat, || Category { decl, behavior, tables: Tables::default(), antiquot, decls: Default::default() }.into());
         Ok(())
     }
 
@@ -906,7 +938,7 @@ impl Parsers {
         let split = order.iter().position(|m| !self.bases_dependency(m)).unwrap_or(order.len());
         let prefix: Vec<String> = order[..split].iter().map(|m| m.to_string()).collect();
         if self.lane_mode {
-            let mut scope = if let Some(s) = self.bases.get(&prefix) {
+            let mut scope = if let Some(s) = (if self.lane_mode { self.lane_bases.get(&prefix) } else { None }).or_else(|| self.bases.get(&prefix)) {
                 s.clone()
             } else {
                 let mut scope = self.builtin.clone();
@@ -958,7 +990,7 @@ impl Parsers {
         // By layer: whether its scope went through a module not all of whose entries read.
         let mut tainted = vec![false];
         if let Some(prefix) = finished.get(&0) {
-            self.bases.insert(prefix.to_vec(), self.builtin.clone());
+            if self.lane_mode { self.lane_bases.insert(prefix.to_vec(), self.builtin.clone()); } else { self.bases.insert(prefix.to_vec(), self.builtin.clone()); }
         }
         for (index, (parent, module)) in paths.into_iter().enumerate() {
             children[parent] -= 1;
@@ -974,7 +1006,7 @@ impl Parsers {
             let layer = index + 1;
             tainted.push(tainted[parent] || !complete);
             if !tainted[layer] && let Some(prefix) = finished.get(&layer) {
-                self.bases.insert(prefix.to_vec(), scope.clone());
+                if self.lane_mode { self.lane_bases.insert(prefix.to_vec(), scope.clone()); } else { self.bases.insert(prefix.to_vec(), scope.clone()); }
             }
             if children[layer] != 0 { live.insert(layer, scope); }
         }
@@ -992,13 +1024,14 @@ impl Parsers {
     fn base(&mut self, src: &mut Src, export: &Export, prefix: &[String]) -> usize {
         if let Some(&layer) = self.base_layers.get(prefix) { return layer; }
         if self.layers.is_empty() { self.layers.push(Some(Box::new(self.builtin.clone()))); }
-        let layer = if let Some(scope) = self.bases.get(prefix) {
+        let layer = if let Some(scope) = (if self.lane_mode { self.lane_bases.get(prefix) } else { None }).or_else(|| self.bases.get(prefix)) {
             let layer = self.layers.len();
             self.layers.push(Some(Box::new(scope.clone())));
             layer
         } else {
             let layer = self.extend_scope(src, export, 0, prefix);
-            self.bases.insert(prefix.to_vec(), self.checkpoint(layer).clone());
+            let cloned = self.checkpoint(layer).clone();
+            if self.lane_mode { self.lane_bases.insert(prefix.to_vec(), cloned); } else { self.bases.insert(prefix.to_vec(), cloned); }
             layer
         };
         self.base_layers.insert(prefix.to_vec(), layer);
@@ -1047,14 +1080,14 @@ impl Parsers {
 
     /// Apply module `module`'s entries to `scope`: whether all of them read.
     fn apply_module(&mut self, src: &mut Src, export: &Export, scope: &mut Scope, module: &str, failures: Failures) -> bool {
-        if export.modules[module].entries.is_empty() {
+        if export.get(module).is_none_or(|m| m.entries.is_empty()) {
             return true;
         }
         let (entries, complete) = self.module_entries(src, export, scope, module, failures);
         for (ns, entry) in entries.iter() {
             match ns {
                 None => scope.apply(entry),
-                Some(ns) => scope.scoped.entry(*ns).or_default().push_back(entry.clone()),
+                Some(ns) => scope.scoped.entry_or_default(*ns).push(entry.clone()),
             }
         }
         complete
@@ -1068,11 +1101,11 @@ impl Parsers {
     /// with their own categories ([`Failures::Keep`]).
     pub fn compile_module(&mut self, src: &mut Src, export: &Export, m: &str) {
         assert!(!self.lane_mode, "a lane's parser entries are its own");
-        let Some(em) = export.modules.get(m) else { return };
+        let Some(em) = export.get(m) else { return };
         if em.entries.is_empty() || self.modules.contains_key(m) { return; }
         let mut cats: FxHashSet<Name> = self.builtin.cats.keys().copied().collect();
         for n in export.public_closure(m) {
-            cats.extend(export.modules.get(n).into_iter().flat_map(|im| &im.entries).filter_map(|(ns, e)| match e {
+            cats.extend(export.get(n).into_iter().flat_map(|im| &im.entries).filter_map(|(ns, e)| match e {
                 Entry::Category { cat, .. } if ns.is_none() => Some(*cat),
                 _ => None,
             }));
@@ -1088,7 +1121,7 @@ impl Parsers {
             Err(_) => false,
         });
         self.failures.truncate(failures);
-        if complete { self.modules.insert(m.to_string(), Rc::new(out)); }
+        if complete { self.modules.insert(m.to_string(), Shared::from(out)); }
     }
 
     /// Read the parser entries of every module of `export` ([`Parsers::compile_module`]), a lanes build's zygote's
@@ -1102,7 +1135,7 @@ impl Parsers {
 
     /// A module's entries, with the namespace each scoped one is scoped to, read once, and whether all of them read:
     /// with [`Failures::Retry`], a module not all of whose entries read is read again the next time.
-    fn module_entries(&mut self, src: &mut Src, export: &Export, scope: &Scope, m: &str, failures: Failures) -> (Rc<Vec<(Option<Name>, Scoped)>>, bool) {
+    fn module_entries(&mut self, src: &mut Src, export: &Export, scope: &Scope, m: &str, failures: Failures) -> (Shared<Vec<(Option<Name>, Scoped)>>, bool) {
         if let Some(es) = self.module_get(m) {
             return (es.clone(), true);
         }
@@ -1110,7 +1143,7 @@ impl Parsers {
         let mut out = Vec::new();
         // The categories syntax may refer to: those in scope, and those the module declares before.
         let mut cats: FxHashSet<Name> = scope.cats.keys().copied().collect();
-        for (ns, e) in &export.modules[m].entries {
+        for (ns, e) in &export.get(m).expect("parser export module").entries {
             match self.read(src, &cats, e) {
                 Ok(x) => {
                     if let Scoped::Category(c, _) = &x {
@@ -1124,7 +1157,7 @@ impl Parsers {
                 }
             }
         }
-        let out = Rc::new(out);
+        let out = Shared::from(out);
         if complete || failures == Failures::Keep { self.module_insert(m.to_string(), out.clone()); }
         (out, complete)
     }
@@ -1222,7 +1255,7 @@ pub fn remove_parser(scope: &mut Scope, cat: Name, decl: Name) {
     let t = &mut ct.tables;
     for table in [&mut t.leading_table, &mut t.trailing_table] {
         let replacements: Vec<_> = table.iter().filter(|(_, row)| row.iter().any(|&(parser, _)| parser == p))
-            .map(|(key, row)| (key.clone(), row.iter().copied().filter(|&(parser, _)| parser != p).collect()))
+            .map(|(key, row)| (key.clone(), crate::shared::Shared::from(row.iter().copied().filter(|&(parser, _)| parser != p).collect::<Vec<_>>())))
             .collect();
         for (key, candidates) in replacements {
             table.insert(key, candidates);

@@ -260,8 +260,8 @@ impl<'a, 'b> Parenthesizer<'a, 'b> {
                 if self.is_token(&sym) { self.visit_token() } else { Err(Fail::Backtrack) }
             }
             P::UnicodeSymbolNoAntiquot(pair) => {
-                let (sym, ascii) = &*pair;
-                if self.is_token(sym) || self.is_token(ascii) { self.visit_token() } else { Err(Fail::Backtrack) }
+                let (sym, ascii) = pair;
+                if self.is_token(sym.as_str()) || self.is_token(ascii.as_str()) { self.visit_token() } else { Err(Fail::Backtrack) }
             }
             P::Ch(..) | P::Lit(..) | P::HexnumNoAntiquot | P::FieldIdxFn | P::CommentBody | P::RawIdentNoAntiquot | P::IdentEq(_) => self.visit_token(),
             P::IdentNoAntiquot => {

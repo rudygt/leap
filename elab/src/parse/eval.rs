@@ -1094,7 +1094,7 @@ impl<'a, 'b> Eval<'a, 'b> {
             }
             UnicodeSymbolNoAntiquot => {
                 let (s, t, keep) = (self.str(&a[0])?, self.str(&a[1])?, self.bool(&a[2])?);
-                let id = self.g.add(P::UnicodeSymbolNoAntiquot(Box::new((s.trim_ascii().into(), t.trim_ascii().into()))));
+                let id = self.g.add(P::UnicodeSymbolNoAntiquot((s.trim_ascii().into(), t.trim_ascii().into())));
                 self.g.symbol_insert(id, super::engine::Written { sym: s, ascii: Some(t), preserve: keep });
                 V::P(id)
             }

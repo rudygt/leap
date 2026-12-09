@@ -273,6 +273,37 @@ struct ScopedAliases {
 }
 
 impl Handles {
+    pub(super) fn layer_for_lane(&mut self) {
+        self.images.layer_for_lane();
+        self.durable.layer_for_lane();
+        let old_ld = std::mem::take(&mut self.local_durable);
+        let old_apps = std::mem::take(&mut self.applications);
+        let old_local = std::mem::take(&mut self.local);
+        let old_local_lv = std::mem::take(&mut self.local_lv);
+        let old_conv = std::mem::take(&mut self.conv);
+        let old_conv_held = std::mem::take(&mut self.conv_held);
+        let old_alpha = std::mem::take(&mut self.alpha_shared);
+        let old_lslots = std::mem::take(&mut self.local_slots);
+        let old_lentries = std::mem::take(&mut self.local_entries);
+        let old_fslots = std::mem::take(&mut self.free_slots);
+        let old_retired = std::mem::take(&mut self.retired);
+        let (edc, ldc, nhc, lasting, lasting_lv, slots, fls) = (
+            self.expr_data_cache.clone(), self.level_data_cache.clone(), self.name_hash_cache.clone(),
+            self.lasting.clone(), self.lasting_lv.clone(), self.slots.clone(), self.free_lasting_slots.clone(),
+        );
+        let old_edc = std::mem::replace(&mut self.expr_data_cache, edc);
+        let old_ldc = std::mem::replace(&mut self.level_data_cache, ldc);
+        let old_nhc = std::mem::replace(&mut self.name_hash_cache, nhc);
+        let old_lasting = std::mem::replace(&mut self.lasting, lasting);
+        let old_lasting_lv = std::mem::replace(&mut self.lasting_lv, lasting_lv);
+        let old_slots = std::mem::replace(&mut self.slots, slots);
+        let old_fls = std::mem::replace(&mut self.free_lasting_slots, fls);
+        std::mem::forget((
+            old_ld, old_apps, old_local, old_local_lv, old_conv, old_conv_held, old_alpha,
+            old_lslots, old_lentries, old_fslots, old_retired, old_edc, old_ldc, old_nhc,
+            old_lasting, old_lasting_lv, old_slots, old_fls,
+        ));
+    }
     pub(super) fn register_export(&mut self, region: lean_rt::region::Region) {
         self.images.insert_export(region.begin, region.size);
     }

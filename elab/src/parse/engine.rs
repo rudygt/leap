@@ -66,9 +66,9 @@ pub enum P {
     Many1NoAntiquot(Pid),
     Many1Unbox(Pid),
     SepByNoAntiquot { p: Pid, sep: Pid, trailing: bool, one: bool },
-    SymbolNoAntiquot(Rc<str>),
-    NonReservedSymbolNoAntiquot(Rc<str>, bool),
-    UnicodeSymbolNoAntiquot(Box<(Rc<str>, Rc<str>)>),
+    SymbolNoAntiquot(TokenStr),
+    NonReservedSymbolNoAntiquot(TokenStr, bool),
+    UnicodeSymbolNoAntiquot((TokenStr, TokenStr)),
     TokenWithAntiquot(Pid),
     /// A literal token of the kind (`numLitNoAntiquot`, `strLitNoAntiquot`, ...), with its first-token key and
     /// the description its errors expect.
@@ -625,13 +625,13 @@ impl Graph {
             P::Error(_) | P::CheckPrec(_) | P::CheckLhsPrec(_) | P::SetLhsPrec(_) | P::CheckWsBefore(_) | P::CheckNoWsBefore(_) | P::CheckLinebreakBefore(_) | P::CheckColGe(_) | P::Skip => PInfo::eps(),
             // `nodeInfo hygieneInfoKind epsilonInfo`.
             P::HygieneInfoNoAntiquot(k) => PInfo::eps().node(k),
-            P::SymbolNoAntiquot(s) => PInfo::new(First::Tokens(vec![TokenStr::new(&s)]), vec![TokenStr::new(&s)]),
+            P::SymbolNoAntiquot(s) => PInfo::new(First::Tokens(vec![s]), vec![s]),
             P::NonReservedSymbolNoAntiquot(s, include_ident) => {
                 let s = TokenStr::new(&s);
                 PInfo::new(First::Tokens(if include_ident { vec![s, "ident".into()] } else { vec![s] }), Vec::new())
             }
             P::UnicodeSymbolNoAntiquot(pair) => {
-                let (s, a) = *pair;
+                let (s, a) = pair;
                 let (s, a) = (TokenStr::new(&s), TokenStr::new(&a));
                 PInfo::new(First::Tokens(vec![s, a]), vec![s, a])
             }
@@ -778,10 +778,17 @@ pub enum Behavior {
 #[derive(Clone, Default)]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Tables {
-    pub leading_table: im::HashMap<TokenStr, Rc<[(Pid, u32)]>>,
+    pub leading_table: crate::shared::FrozenMap<TokenStr, Shared<Vec<(Pid, u32)>>>,
     pub leading_parsers: Vec<(Pid, u32)>,
-    pub trailing_table: im::HashMap<TokenStr, Rc<[(Pid, u32)]>>,
+    pub trailing_table: crate::shared::FrozenMap<TokenStr, Shared<Vec<(Pid, u32)>>>,
     pub trailing_parsers: Vec<(Pid, u32)>,
+}
+
+impl Tables {
+    pub fn freeze(&mut self) {
+        self.leading_table.freeze_values(|v| v.freeze());
+        self.trailing_table.freeze_values(|v| v.freeze());
+    }
 }
 
 #[derive(Clone)]
@@ -793,7 +800,14 @@ pub struct Category {
     /// The category's antiquotation parser (`mkCategoryAntiquotParser`).
     pub antiquot: Pid,
     /// The parser of each declaration added to the category.
-    pub decls: im::HashMap<Name, Pid>,
+    pub decls: crate::shared::FrozenMap<Name, Pid>,
+}
+
+impl Category {
+    pub fn freeze(&mut self) {
+        self.tables.freeze();
+        self.decls.freeze();
+    }
 }
 
 /// What parsing a command sees of the environment: the token table and the categories.
@@ -801,9 +815,9 @@ pub struct Category {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Scope {
     pub tokens: TokenTable,
-    pub cats: im::HashMap<Name, Shared<Category>>,
+    pub cats: crate::shared::FrozenMap<Name, Shared<Category>>,
     /// The scoped entries of the visible modules by namespace, and the namespaces whose entries are active.
-    pub scoped: im::HashMap<Name, im::Vector<Scoped>>,
+    pub scoped: crate::shared::FrozenMap<Name, crate::shared::AppendVec<Scoped>>,
     pub active: FxHashSet<Name>,
     /// The syntax node kinds (`isValidSyntaxNodeKind`).
     pub kinds: crate::name::NameSet,
@@ -820,13 +834,26 @@ pub enum Scoped {
 }
 
 impl Scope {
+    pub fn freeze(&mut self) {
+        self.tokens.freeze();
+        self.cats.freeze_values(|c| c.freeze_with(Category::freeze));
+        self.scoped.freeze_values(|v| {
+            for i in 0..v.len() {
+                if let Scoped::Category(_, cat) = &mut v[i] {
+                    cat.freeze_with(Category::freeze);
+                }
+            }
+            v.freeze();
+        });
+        self.kinds.freeze();
+    }
     /// `activateScoped`: add the entries scoped to `ns`.
     pub fn activate(&mut self, ns: Name) {
         if !self.active.insert(ns) {
             return;
         }
         let scoped = self.scoped.clone();
-        for e in scoped.get(&ns).into_iter().flatten() {
+        for e in scoped.get(&ns).into_iter().flat_map(|v| v.iter()) {
             self.apply(e);
         }
     }
@@ -840,7 +867,7 @@ impl Scope {
                 }
             }
             Scoped::Category(c, ct) => {
-                self.cats.entry(*c).or_insert_with(|| ct.clone());
+                self.cats.entry_or_insert_with(*c, || ct.clone());
             }
             Scoped::Parser { cat, decl, leading, p, prio, first } => {
                 if let Some(ct) = self.cats.get_mut(cat) {
@@ -864,9 +891,9 @@ impl Category {
                 for tk in tks {
                     if !seen.contains(&tk) {
                         seen.push(tk);
-                        let previous = table.get(tk).map_or(&[][..], Rc::as_ref);
-                        let candidates = std::iter::once((p, prio)).chain(previous.iter().copied()).collect();
-                        table.insert(tk.clone(), candidates);
+                        let previous = table.get(tk).map_or(&[][..], |v| v.as_slice());
+                        let candidates: Vec<(Pid, u32)> = std::iter::once((p, prio)).chain(previous.iter().copied()).collect();
+                        table.insert(tk.clone(), Shared::from(candidates));
                     }
                 }
             }
@@ -1277,12 +1304,12 @@ impl<'a> Engine<'a> {
                 self.sep_by(*p, *sep, *trailing, ini, !*one, c, s);
             }
             P::SymbolNoAntiquot(sym) => {
-                let sym = sym.clone();
+                let sym = *sym;
                 let ex: Rc<str> = format!("'{sym}'").into();
                 self.satisfy_symbol(|v| **v == *sym, vec![ex], c, s);
             }
             P::UnicodeSymbolNoAntiquot(pair) => {
-                let (sym, ascii) = (pair.0.clone(), pair.1.clone());
+                let (sym, ascii) = *pair;
                 let ex: Rc<str> = format!("'{sym}', '{ascii}'").into();
                 self.satisfy_symbol(|v| **v == *sym || **v == *ascii, vec![ex], c, s);
             }
@@ -1296,7 +1323,7 @@ impl<'a> Engine<'a> {
                     Stx::Atom(_, v) if *v == **sym => {}
                     Stx::Ident(info, (a, b), _, _) if self.src[a as usize..b as usize] == **sym => {
                         s.pop();
-                        s.stack.push(Stx::Atom(info, sym.clone()));
+                        s.stack.push(Stx::Atom(info, Rc::from(sym.as_str())));
                     }
                     _ => s.mk_unexpected_token(vec![ex], 0),
                 }
@@ -2142,7 +2169,7 @@ impl<'a> Engine<'a> {
     }
 
     /// `indexed`: the parsers for the next token, or `None` with the error state when there is no token.
-    fn indexed(&mut self, map: &im::HashMap<TokenStr, Rc<[(Pid, u32)]>>, b: Behavior, c: &Ctx, s: &mut St) -> Option<Vec<(Pid, u32)>> {
+    fn indexed(&mut self, map: &crate::shared::FrozenMap<TokenStr, Shared<Vec<(Pid, u32)>>>, b: Behavior, c: &Ctx, s: &mut St) -> Option<Vec<(Pid, u32)>> {
         let tk = if s.tk_cache.start == s.pos {
             s.tk_cache.token.clone()
         } else {

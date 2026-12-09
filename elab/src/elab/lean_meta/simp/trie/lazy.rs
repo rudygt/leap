@@ -81,6 +81,8 @@ pub(super) struct LazyTrie<V: LazyValue> {
     built: Cell<Option<Ref<'static, DiscrTrie<V::Lean>>>>,
     /// Check mode only: the subtree as the eager fold builds it.
     eager: Cell<Option<Ref<'static, DiscrTrie<V::Lean>>>>,
+    /// Frozen zygote snapshot of `pending` set on `seal()` so forked lanes read without touching `RefCell`.
+    frozen_pending: Cell<Option<&'static Pending<V::Lean>>>,
     /// Whether this object was allocated in a forked lane (safe to mutate in place).
     lane_owned: bool,
 }
@@ -211,15 +213,21 @@ pub(super) fn defer<C: Core, V: LazyValue>(rt: &mut Rt<H<C>>, child: Option<Obj<
                 t.eager.set(eager);
                 None
             } else {
-                let pending = continued(&t.pending.borrow(), len, !can_mutate);
+                let pending = if !can_mutate && let Some(p) = t.frozen_pending.get() {
+                    let entries = p.entries[..len].to_vec();
+                    let built = p.built.iter().filter(|(n, _)| *n <= len).copied().collect();
+                    Rc::new(RefCell::new(Pending { entries, built }))
+                } else {
+                    continued(&t.pending.borrow(), len, !can_mutate)
+                };
                 pending.borrow_mut().entries.push(entry);
-                Some(LazyTrie { base: t.base, pending: RefCell::new(pending), len: Cell::new(len + 1), open: Cell::new(open), built: Cell::new(None), eager: Cell::new(eager), lane_owned: lane_mode })
+                Some(LazyTrie { base: t.base, pending: RefCell::new(pending), len: Cell::new(len + 1), open: Cell::new(open), built: Cell::new(None), eager: Cell::new(eager), frozen_pending: Cell::new(None), lane_owned: lane_mode })
             }
         }
         None => {
             let pending = Rc::new(RefCell::new(Pending { entries: vec![entry], built: Vec::new() }));
             let base = child.as_ref().map(|c| c.clone().persist());
-            Some(LazyTrie { base, pending: RefCell::new(pending), len: Cell::new(1), open: Cell::new(open), built: Cell::new(None), eager: Cell::new(eager), lane_owned: lane_mode })
+            Some(LazyTrie { base, pending: RefCell::new(pending), len: Cell::new(1), open: Cell::new(open), built: Cell::new(None), eager: Cell::new(eager), frozen_pending: Cell::new(None), lane_owned: lane_mode })
         }
     };
     let Some(next) = next else {
@@ -278,8 +286,27 @@ fn continued<T>(pending: &Rc<RefCell<Pending<T>>>, len: usize, force_copy: bool)
 pub(in crate::elab::lean_meta) fn seal<C: Core>(rt: &mut Rt<H<C>>) -> R<()> {
     let sealed_simp: Vec<Lazy<'static, SimpTheorem>> = rt.host.exts.lazy_tries.open_simp.drain(..).collect();
     let sealed_inst: Vec<Lazy<'static, InstanceEntry>> = rt.host.exts.lazy_tries.open_inst.drain(..).collect();
-    for l in &sealed_simp { l.get().open.set(false); }
-    for l in &sealed_inst { l.get().open.set(false); }
+    let in_lane = rt.host.exts.lazy_tries.lane_mode;
+    for l in &sealed_simp {
+        let t = l.get();
+        t.open.set(false);
+        if !in_lane && t.frozen_pending.get().is_none() {
+            let p = t.pending.borrow();
+            let pb = p.borrow();
+            let snap = Pending { entries: pb.entries.clone(), built: pb.built.clone() };
+            t.frozen_pending.set(Some(Box::leak(Box::new(snap))));
+        }
+    }
+    for l in &sealed_inst {
+        let t = l.get();
+        t.open.set(false);
+        if !in_lane && t.frozen_pending.get().is_none() {
+            let p = t.pending.borrow();
+            let pb = p.borrow();
+            let snap = Pending { entries: pb.entries.clone(), built: pb.built.clone() };
+            t.frozen_pending.set(Some(Box::leak(Box::new(snap))));
+        }
+    }
     if checking(rt) {
         for l in sealed_simp { compare::<C, SimpTheorem>(rt, l)?; }
         for l in sealed_inst { compare::<C, InstanceEntry>(rt, l)?; }
@@ -292,7 +319,7 @@ fn compare<C: Core, V: LazyValue>(rt: &mut Rt<H<C>>, l: Lazy<'static, V>) -> R<(
     let t = l.get();
     let (len, eager) = (t.len.get(), t.eager.get().expect("check mode's eager subtree"));
     // A fresh object for the same entries, which the check builds without building `l`.
-    let probe = LazyTrie::<V> { base: t.base, pending: RefCell::new(t.pending.borrow().clone()), len: Cell::new(len), open: Cell::new(false), built: Cell::new(None), eager: Cell::new(None), lane_owned: false };
+    let probe = LazyTrie::<V> { base: t.base, pending: RefCell::new(t.pending.borrow().clone()), len: Cell::new(len), open: Cell::new(false), built: Cell::new(None), eager: Cell::new(None), frozen_pending: Cell::new(None), lane_owned: false };
     let probe = rt.host.exts.lazy_tries.make(probe);
     let built = force::<C, V>(rt, probe)?;
     if let Some(diff) = differ(built, eager) {
@@ -329,15 +356,20 @@ fn force<C: Core, V: LazyValue>(rt: &mut Rt<H<C>>, l: Lazy<'_, V>) -> R<Ref<'sta
         }
     }
     let len = t.len.get();
-    let (start, entries) = {
+    let (start, entries) = if inherited && let Some(p) = t.frozen_pending.get() {
+        let (from, start) = match p.built.iter().filter(|(n, _)| *n <= len).max_by_key(|(n, _)| *n) {
+            Some(&(n, b)) => (n, Some(b)),
+            None => (0, t.base),
+        };
+        (start, p.entries[from..len].to_vec())
+    } else {
         let pending_rc = t.pending.borrow();
         let p = pending_rc.borrow();
         let (from, start) = match p.built.iter().filter(|(n, _)| *n <= len).max_by_key(|(n, _)| *n) {
             Some(&(n, b)) => (n, Some(b)),
             None => (0, t.base),
         };
-        let entries: Vec<Entry<V::Lean>> = p.entries[from..len].to_vec();
-        (start, entries)
+        (start, p.entries[from..len].to_vec())
     };
     let folding = std::mem::replace(&mut rt.host.exts.lazy_tries.folding, false);
     let built = super::super::super::env::import_work(rt, |rt| -> R<Obj<DiscrTrie<V::Lean>>> {

@@ -645,12 +645,12 @@ pub struct Elab<C: Core> {
     pub module_aux_lemmas: ModuleList<AuxLemma>,
     /// The structural and well-founded recursive definitions the file made (Lean's `Structural.eqnInfoExt` and
     /// `WF.eqnInfoExt`), under each function of their clique.
-    pub(in crate::elab) rec_eqn_infos: rustc_hash::FxHashMap<Name, std::rc::Rc<predef::fun_ind::RecEqnInfo>>,
+    pub(in crate::elab) rec_eqn_infos: crate::shared::FrozenMap<Name, crate::shared::Shared<predef::fun_ind::RecEqnInfo>>,
     /// The fresh names Lean's `mkAppM` would have drawn in the engine's application builder (`app_builder.rs`).
     pub(in crate::elab) app_builder_fresh: u64,
     /// The fixpoint information of the functions defined by `partial_fixpoint` and its lattice variants
     /// (`PartialFixpoint.eqnInfoExt`).
-    pub(in crate::elab) pf_eqn_infos: rustc_hash::FxHashMap<Name, std::rc::Rc<predef::partial_fixpoint::EqnInfo>>,
+    pub(in crate::elab) pf_eqn_infos: crate::shared::FrozenMap<Name, crate::shared::Shared<predef::partial_fixpoint::EqnInfo>>,
     /// The argument correspondences of native functional principles.
     pub(in crate::elab) fun_ind_infos: rustc_hash::FxHashMap<Name, predef::fun_ind::FunIndInfo>,
     /// The declaration being elaborated, which auxiliary declarations are named after (Lean's `declName?`).
@@ -777,6 +777,16 @@ pub struct Elab<C: Core> {
 
 
 impl<C: Core> Elab<C> {
+    pub fn freeze_for_fork(&mut self) {
+        self.rec_eqn_infos.freeze_values(|v| v.freeze());
+        self.pf_eqn_infos.freeze_values(|v| v.freeze());
+    }
+
+    pub fn layer_for_lane(&mut self) {
+        let fi = self.fun_ind_infos.clone();
+        let old_fi = std::mem::replace(&mut self.fun_ind_infos, fi);
+        std::mem::forget(old_fi);
+    }
     /// Roll the auxiliary declarations, auxiliary lemmas and module matchers back to these lengths.
     pub(crate) fn truncate_module_lists(&mut self, aux_decls: usize, aux_lemmas: usize, matchers: usize) {
         self.aux_decls.truncate(aux_decls);

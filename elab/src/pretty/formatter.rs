@@ -297,9 +297,9 @@ impl<'a, 'b> Formatter<'a, 'b> {
                 self.symbol(&sym, &written)
             }
             P::UnicodeSymbolNoAntiquot(pair) => {
-                let (sym, ascii) = &*pair;
-                let w = self.g().symbol_get(p).cloned().unwrap_or(Written { sym: sym.clone(), ascii: Some(ascii.clone()), preserve: false });
-                self.unicode_symbol(sym, ascii, &w)
+                let (sym, ascii) = pair;
+                let w = self.g().symbol_get(p).cloned().unwrap_or(Written { sym: std::rc::Rc::from(sym.as_str()), ascii: Some(std::rc::Rc::from(ascii.as_str())), preserve: false });
+                self.unicode_symbol(sym.as_str(), ascii.as_str(), &w)
             }
             P::TokenWithAntiquot(q) => {
                 if self.cur_kind() == "token_antiquot" { self.visit_args(|f| f.run(q)) } else { self.run(q) }

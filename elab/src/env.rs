@@ -545,7 +545,7 @@ impl ImportedConstants {
 
     #[cold]
     #[inline(never)]
-    fn decode_value(&self, i: usize, mapped: &[Rc<MappedModule>], st: &Store, lane_memos: Option<&LaneMemos>) -> Const {
+    fn decode_value(&self, i: usize, mapped: &[crate::shared::Shared<MappedModule>], st: &Store, lane_memos: Option<&LaneMemos>) -> Const {
         match &self.lazy {
             Some(l) => {
                 let meta = l[i];
@@ -556,7 +556,7 @@ impl ImportedConstants {
     }
 
     #[inline]
-    fn get_with(&self, i: usize, mapped: &[Rc<MappedModule>], st: &Store) -> &Const {
+    fn get_with(&self, i: usize, mapped: &[crate::shared::Shared<MappedModule>], st: &Store) -> &Const {
         self.decoded[i].get_or_init(|| Box::new(self.decode_value(i, mapped, st, None)))
     }
 
@@ -1005,14 +1005,14 @@ impl LocalConstants {
 
     #[cold]
     #[inline(never)]
-    fn decode_value(&self, index: usize, mapped: &[Rc<MappedModule>], st: &Store, lane_memos: Option<&LaneMemos>) -> Const {
+    fn decode_value(&self, index: usize, mapped: &[crate::shared::Shared<MappedModule>], st: &Store, lane_memos: Option<&LaneMemos>) -> Const {
         let (mod_idx, const_idx) = self.meta_at(index).source();
         assert!(mod_idx != u32::MAX, "uninitialized eager constant slot {index}");
         mapped[mod_idx as usize].decode_const(mod_idx, const_idx, st, lane_memos)
     }
 
     #[inline]
-    fn at(&self, index: usize, mapped: &[Rc<MappedModule>], st: &Store) -> &Const {
+    fn at(&self, index: usize, mapped: &[crate::shared::Shared<MappedModule>], st: &Store) -> &Const {
         let slot = self.prefix.slot(index);
         if let Some(c) = slot.get() {
             return c;
@@ -1022,13 +1022,13 @@ impl LocalConstants {
 
     #[cold]
     #[inline(never)]
-    fn decode_lazy<'a>(&self, index: usize, slot: &'a OnceLock<Box<Const>>, mapped: &[Rc<MappedModule>], st: &Store) -> &'a Const {
+    fn decode_lazy<'a>(&self, index: usize, slot: &'a OnceLock<Box<Const>>, mapped: &[crate::shared::Shared<MappedModule>], st: &Store) -> &'a Const {
         let (mod_idx, const_idx) = self.meta_at(index).source();
         assert!(mod_idx != u32::MAX, "uninitialized eager constant slot {index}");
         slot.get_or_init(|| Box::new(mapped[mod_idx as usize].decode_const(mod_idx, const_idx, st, None))).as_ref()
     }
 
-    fn iter<'a>(&'a self, mapped: &'a [Rc<MappedModule>], st: &'a Store) -> impl Iterator<Item = &'a Const> {
+    fn iter<'a>(&'a self, mapped: &'a [crate::shared::Shared<MappedModule>], st: &'a Store) -> impl Iterator<Item = &'a Const> {
         (0..self.len()).map(move |i| self.at(i, mapped, st))
     }
 }
@@ -1217,7 +1217,7 @@ pub struct Env {
     imported: Arc<ImportedConstants>,
     consts: LocalConstants,
     /// Mapped artifact `Section::Constants` backing lazy constants, `wf`, `structural`, and theorem proofs.
-    mapped: Vec<Rc<MappedModule>>,
+    mapped: Vec<crate::shared::Shared<MappedModule>>,
     /// The constant of each name id, `u32::MAX` for names without one: the snapshot's, mapped, then those
     /// [`Env::push`] adds.
     index: MapVec<u32>,
@@ -1233,6 +1233,7 @@ pub struct Env {
     lane_memos: Option<LaneMemos>,
     lane_wf: Option<LaneCache<Name, WfEqnInfo>>,
     lane_structural: Option<LaneCache<Name, StructuralEqnInfo>>,
+    lane_index_overrides: rustc_hash::FxHashMap<usize, u32>,
     revisions: MapVec<ConstantRevision>,
     revision: usize,
     /// The latest walk [`Env::enter`] took, which the next entry with the same revisions takes again.
@@ -1273,13 +1274,54 @@ impl Env {
         Env { imported: Arc::default(), consts: consts.into_iter().collect(), mapped: Vec::new(), index, index_base,
             wf: Default::default(), structural: Default::default(), wf_lazy: Default::default(),
             structural_lazy: Default::default(), lane_decoded: None, lane_memos: None, lane_wf: None, lane_structural: None,
+            lane_index_overrides: Default::default(),
             revisions: MapVec::default(), revision: 0, last_walk: None, repeated,
             kernel_only: Default::default() }
     }
 
     /// Enable per-lane side caches for lazy decoding after `fork()` so lanes do not CoW inherited zygote slot arrays.
+    /// Freeze shared metadata maps in the zygote before `fork()`.
+    pub fn freeze_for_fork(&mut self) {
+        for m in &mut self.mapped {
+            m.freeze();
+        }
+        self.wf.freeze();
+        self.structural.freeze();
+        self.wf_lazy.freeze();
+        self.structural_lazy.freeze();
+    }
+
+    #[inline]
+    fn index_get(&self, n: usize) -> Option<u32> {
+        if !self.lane_index_overrides.is_empty()
+            && let Some(&v) = self.lane_index_overrides.get(&n)
+        {
+            return Some(v);
+        }
+        self.index.get(n).copied()
+    }
+
+    #[inline]
+    fn index_set(&mut self, n: usize, value: u32) {
+        if n < self.index.base_len() {
+            self.lane_index_overrides.insert(n, value);
+        } else {
+            self.index.set(n, value);
+        }
+    }
+
     pub fn layer_for_lane(&mut self) {
         LANE_MAPPED_FROZEN.with(|f| f.set(true));
+        self.index.layer_for_lane();
+        self.revisions.layer_for_lane();
+        let mapped = self.mapped.clone();
+        let repeated = self.repeated.clone();
+        let ko = self.kernel_only.clone();
+        let old_mapped = std::mem::replace(&mut self.mapped, mapped);
+        let old_rep = std::mem::replace(&mut self.repeated, repeated);
+        let old_ko = std::mem::replace(&mut self.kernel_only, ko);
+        let old_lw = std::mem::take(&mut self.last_walk);
+        std::mem::forget((old_mapped, old_rep, old_ko, old_lw));
         self.lane_decoded = Some(LaneSlotCache::with_len(self.len()));
         self.lane_memos = Some(Default::default());
         self.lane_wf = Some(LaneCache::new());
@@ -1288,7 +1330,7 @@ impl Env {
 
     pub(crate) fn add_mapped_module(&mut self, module: MappedModule) -> u32 {
         let idx = u32::try_from(self.mapped.len()).expect("mapped module count fits in u32");
-        self.mapped.push(Rc::new(module));
+        self.mapped.push(crate::shared::Shared::from(module));
         idx
     }
 
@@ -1350,7 +1392,7 @@ impl Env {
         while self.index.len() <= n {
             self.index.push(u32::MAX);
         }
-        assert!(self.index[n] == u32::MAX, "a second constant of one name");
+        assert!(self.index_get(n) == Some(u32::MAX), "a second constant of one name");
         self.revise(name, i as u32);
         self.consts.push_lazy(name, source, lparams);
         i
@@ -1426,7 +1468,7 @@ impl Env {
         while self.index.len() <= n {
             self.index.push(u32::MAX);
         }
-        assert!(self.index[n] == u32::MAX, "a second constant of one name");
+        assert!(self.index_get(n) == Some(u32::MAX), "a second constant of one name");
         self.revise(c.name, i as u32);
         self.consts.push(c);
         i
@@ -1554,13 +1596,13 @@ impl Env {
         self.revise(n, u32::MAX);
     }
     fn revise(&mut self, n: Name, value: u32) {
-        let old = self.index[n.0 as usize];
+        let old = self.index_get(n.0 as usize).expect("index in bounds");
         let parent = u32::try_from(self.revision).expect("constant revision count fits in u32");
-        let depth = u32::try_from(constant_depth(self.revisions.as_slice(), self.revision) + 1)
+        let depth = u32::try_from(constant_depth(&self.revisions, self.revision) + 1)
             .expect("constant revision depth fits in u32");
         self.revisions.push(ConstantRevision { parent, depth, name: n, old, value });
         self.revision = self.revisions.len();
-        self.index.set(n.0 as usize, value);
+        self.index_set(n.0 as usize, value);
     }
     /// The constant index's persistent branch. Constants themselves remain immutable in the store.
     pub(crate) fn revision(&self) -> usize { self.revision }
@@ -1568,7 +1610,7 @@ impl Env {
     /// every earlier installation selected.
     pub(crate) fn unselected_since(&self, mut previous: usize) -> Vec<Name> {
         let mut current = self.revision;
-        let revisions = self.revisions.as_slice();
+        let revisions = &self.revisions;
         let mut names = Vec::new();
         while previous != current {
             if constant_depth(revisions, previous) >= constant_depth(revisions, current) {
@@ -1591,20 +1633,19 @@ impl Env {
     /// Select an earlier branch, retaining both branches for declaration-time realization environments.
     pub(crate) fn select(&mut self, mut target: usize) {
         let mut forward = Vec::new();
-        let revisions = self.revisions.as_slice();
         while self.revision != target {
-            if constant_depth(revisions, self.revision) >= constant_depth(revisions, target) {
-                let ConstantRevision { parent, name, old, .. } = revisions[self.revision - 1];
-                self.index.set(name.0 as usize, old);
+            if constant_depth(&self.revisions, self.revision) >= constant_depth(&self.revisions, target) {
+                let ConstantRevision { parent, name, old, .. } = self.revisions[self.revision - 1];
+                self.index_set(name.0 as usize, old);
                 self.revision = parent as usize;
             } else {
                 forward.push(target);
-                target = revisions[target - 1].parent as usize;
+                target = self.revisions[target - 1].parent as usize;
             }
         }
         for v in forward.into_iter().rev() {
-            let ConstantRevision { name, value, .. } = revisions[v - 1];
-            self.index.set(name.0 as usize, value);
+            let ConstantRevision { name, value, .. } = self.revisions[v - 1];
+            self.index_set(name.0 as usize, value);
             self.revision = v;
         }
     }
@@ -1620,7 +1661,7 @@ impl Env {
             }
         };
         for &(n, value, _) in walk.steps.iter() {
-            self.index.set(n.0 as usize, value);
+            self.index_set(n.0 as usize, value);
         }
         self.revision = target;
         walk
@@ -1629,13 +1670,13 @@ impl Env {
     pub(crate) fn leave(&mut self, walk: &Walk) {
         self.select(walk.to);
         for &(n, _, old) in walk.steps.iter().rev() {
-            self.index.set(n.0 as usize, old);
+            self.index_set(n.0 as usize, old);
         }
         self.revision = walk.from;
     }
     /// The writes `select(target)` makes from the current revision.
     fn walk(&self, target: usize) -> Walk {
-        constant_walk(self.revisions.as_slice(), self.revision, target)
+        constant_walk(&self.revisions, self.revision, target)
     }
     #[inline]
     pub fn get(&self, st: &Store, n: Name) -> Option<&Const> {
@@ -1700,7 +1741,7 @@ impl Env {
     }
     #[inline]
     pub fn index_of(&self, n: Name) -> Option<usize> {
-        let i = *self.index.as_slice().get(n.0 as usize)?;
+        let i = self.index_get(n.0 as usize)?;
         (i != u32::MAX).then_some(i as usize)
     }
     #[inline]
@@ -1709,11 +1750,11 @@ impl Env {
     }
 }
 
-fn constant_depth(revisions: &[ConstantRevision], revision: usize) -> usize {
+fn constant_depth<R: std::ops::Index<usize, Output = ConstantRevision> + ?Sized>(revisions: &R, revision: usize) -> usize {
     if revision == 0 { 0 } else { revisions[revision - 1].depth as usize }
 }
 
-fn constant_walk(revisions: &[ConstantRevision], from: usize, to: usize) -> Walk {
+fn constant_walk<R: std::ops::Index<usize, Output = ConstantRevision> + ?Sized>(revisions: &R, from: usize, to: usize) -> Walk {
     let (mut at, mut target) = (from, to);
     let (mut back, mut forward) = (Vec::new(), Vec::new());
     while at != target {
@@ -2274,7 +2315,7 @@ pub fn save_lazy_deps(dir: &Path, names: &Names, env_names: u32, spec: &LazyDeps
 fn read_lazy_deps(
     path: &Path,
     artifacts_dir: Option<&Path>,
-) -> (ImportedConstants, Vec<Rc<MappedModule>>, rustc_hash::FxHashMap<Name, LazyWf>, rustc_hash::FxHashMap<Name, LazyStructural>) {
+) -> (ImportedConstants, Vec<crate::shared::Shared<MappedModule>>, rustc_hash::FxHashMap<Name, LazyWf>, rustc_hash::FxHashMap<Name, LazyStructural>) {
     let data = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     assert!(data.len() >= 8 && &data[..8] == LAZY_DEPS_MAGIC, "{}: bad lazy_deps header", path.display());
     let mut r = R(&data, 8);
@@ -2290,7 +2331,7 @@ fn read_lazy_deps(
         r.1 += 8;
         let len = u64::from_le_bytes(r.0[r.1..r.1 + 8].try_into().unwrap()) as usize;
         r.1 += 8;
-        mapped.push(Rc::new(MappedModule::deferred(crate::artifact::path(store_dir, &hash), offset, len, hash)));
+        mapped.push(crate::shared::Shared::from(MappedModule::deferred(crate::artifact::path(store_dir, &hash), offset, len, hash)));
     }
     let n_consts = r.u32() as usize;
     let mut consts = Vec::with_capacity(n_consts);
@@ -2367,7 +2408,7 @@ pub fn load_in(dir: &Path, artifacts_dir: Option<&Path>) -> (Store, Env, u64) {
     let env = Env { imported, consts: LocalConstants::default(),
         mapped, index, index_base: Arc::new(IndexBase::File(index_file)), wf: read_wf(dir).expect("wf.bin").into(),
         structural: read_structural(dir).expect("structural.bin").into(), wf_lazy,
-        structural_lazy, lane_decoded: None, lane_memos: None, lane_wf: None, lane_structural: None, revisions: MapVec::default(),
+        structural_lazy, lane_decoded: None, lane_memos: None, lane_wf: None, lane_structural: None, lane_index_overrides: Default::default(), revisions: MapVec::default(),
         revision: 0, last_walk: None, repeated: Default::default(), kernel_only: Default::default() };
     (Store { names, lv, ex, pool: MapPool::default(), fvar_alias: Default::default(), aliased_roots: Default::default(), fvar_alias_ver: 0 }, env, stamp)
 }

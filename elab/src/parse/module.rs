@@ -279,7 +279,7 @@ impl Frontend {
                 match kind {
                     Kind::Global => s.apply(&x),
                     Kind::Scoped(ns) => {
-                        s.scoped.entry(ns).or_default().push_back(x.clone());
+                        s.scoped.entry_or_default(ns).push(x.clone());
                         if s.active.contains(&ns) {
                             s.apply(&x);
                         }

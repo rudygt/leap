@@ -84,7 +84,7 @@ impl State {
 #[derive(Clone)]
 pub(crate) struct Cand {
     pub(crate) val: CandVal,
-    pub(crate) synth_order: Rc<Vec<u32>>,
+    pub(crate) synth_order: crate::shared::Shared<Vec<u32>>,
 }
 
 /// An instance candidate: a constant (with its number of universe parameters) or a local instance.
@@ -987,7 +987,7 @@ impl Meta {
                     continue;
                 }
                 let order = self.inst_binder_positions(xt)?;
-                local_cands.push(Cand { val: CandVal::FVar(x), synth_order: Rc::new(order) });
+                local_cands.push(Cand { val: CandVal::FVar(x), synth_order: crate::shared::Shared::from(order) });
             }
             Ok(CandList { globals: cands, global_len, locals: local_cands })
         })();

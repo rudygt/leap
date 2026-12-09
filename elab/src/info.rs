@@ -7,7 +7,7 @@ use crate::name::{Name, Names};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use serde_json::Value;
 
-type SharedMap<K, V> = im::HashMap<K, V, FxBuildHasher>;
+type SharedMap<K, V> = crate::shared::FrozenMap<K, V>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Red {
@@ -40,6 +40,10 @@ struct RedIndex {
 }
 
 impl RedIndex {
+    fn freeze(&mut self) {
+        self.heads.freeze();
+        self.links.freeze();
+    }
     fn ptr_eq(&self, other: &Self) -> bool {
         self.heads.ptr_eq(&other.heads) && self.links.len() == other.links.len()
     }
@@ -144,6 +148,11 @@ impl Clone for Reducibility {
 }
 
 impl Reducibility {
+    pub fn freeze(&mut self) {
+        self.entries.freeze();
+        self.imported.freeze();
+        self.overrides.freeze();
+    }
     pub fn same_view(&self, other: &Self) -> bool {
         self.entries.ptr_eq(&other.entries) && self.imported.ptr_eq(&other.imported)
             && crate::shared::Shared::ptr_eq(&self.sources, &other.sources)
@@ -293,7 +302,7 @@ pub struct InstEntry {
     pub name: Name,
     pub class: Name,
     pub prio: u32,
-    pub synth_order: std::rc::Rc<Vec<u32>>,
+    pub synth_order: crate::shared::Shared<Vec<u32>>,
     pub scope: Option<Name>,
     /// The module that added it ([`ALWAYS`] for none).
     pub module: u32,
@@ -1795,7 +1804,7 @@ pub struct Info {
     #[serde(skip)]
     inst_private: (usize, std::rc::Rc<Vec<u64>>),
     /// Visible registrations in each namespace, in the order the import view added them.
-    pub(crate) scoped_instances: SharedMap<Name, im::Vector<u32>>,
+    pub(crate) scoped_instances: SharedMap<Name, crate::shared::AppendVec<u32>>,
     /// Lean's `defaultInstanceExtension`: each class's default instances with their priorities and modules, in load
     /// order; `Meta::default_instances` orders them as the current module's import adds them.
     pub default_instances: SharedMap<Name, Vec<(Name, u32, u32)>>,
@@ -1981,7 +1990,22 @@ struct View {
     aliases: SharedMap<Name, Vec<(Name, u32)>>,
     namespaces: crate::name::NameSet,
     eqns: SharedMap<Name, Vec<Name>>,
-    scoped_instances: SharedMap<Name, im::Vector<u32>>,
+    scoped_instances: SharedMap<Name, crate::shared::AppendVec<u32>>,
+}
+
+impl View {
+    fn freeze(&mut self) {
+        self.red.freeze();
+        self.default_instances.freeze();
+        self.custom_eliminators.freeze();
+        self.congr_thms.freeze();
+        self.match_patterns.freeze();
+        self.coes.freeze();
+        self.aliases.freeze();
+        self.namespaces.freeze();
+        self.eqns.freeze();
+        self.scoped_instances.freeze_values(|v| v.freeze());
+    }
 }
 
 /// Increasing indices, as runs of consecutive ones: a module's entries are loaded together.
@@ -2037,6 +2061,12 @@ struct Views {
 const MAX_PROJECT_VIEWS: usize = 256;
 
 impl Views {
+    fn freeze(&mut self) {
+        self.red.freeze();
+        for layer in self.layers.iter_mut().flatten() {
+            layer.freeze();
+        }
+    }
     fn alloc_layer(&mut self, view: Box<View>) -> usize {
         if let Some(slot) = self.free_layers.pop() {
             debug_assert!(self.layers[slot].is_none());
@@ -2186,6 +2216,49 @@ impl Info {
 
     /// Mark this `Info` as belonging to a forked single-module lane: freeze layered base maps and keep inherited
     /// view caches read-only so the lane neither mutates nor retires zygote pages.
+    /// Freeze inherited elaboration tables in the single-threaded zygote before `fork()`.
+    pub fn freeze_for_fork(&mut self) {
+        self.red.freeze();
+        self.namespace_heads.freeze_for_fork();
+        self.classes.freeze_for_fork();
+        self.structures.freeze_for_fork();
+        self.aux_parent_projections.freeze_for_fork();
+        self.projections.freeze_for_fork();
+        self.matchers.freeze_for_fork();
+        self.inst_keys.freeze_for_fork();
+        self.sparse_cases_on.freeze_for_fork();
+        self.congr_kinds.freeze_for_fork();
+        self.structural_rec.freeze_for_fork();
+        self.no_index_keys.freeze_for_fork();
+        self.extra_mod_uses.freeze_for_fork();
+        self.indirect_mod_uses.freeze_for_fork();
+        self.aux_recursors.freeze_for_fork();
+        self.no_confusion.freeze_for_fork();
+        self.elab_as_elim.freeze_for_fork();
+        self.elab_without_expected_type.freeze_for_fork();
+        self.coe_decls.freeze_for_fork();
+        self.protected.freeze_for_fork();
+        self.defeq.freeze_for_fork();
+        self.backward_defeq.freeze_for_fork();
+        self.wf_rec.freeze_for_fork();
+        self.partial_fixpoint.freeze_for_fork();
+        self.namespaces.freeze();
+        self.recursive.freeze();
+        for i in 0..self.instances.len() {
+            self.instances[i].synth_order.freeze();
+        }
+        self.instances.freeze();
+        self.inst_trie.freeze();
+        self.scoped_instances.freeze_values(|v| v.freeze());
+        self.default_instances.freeze();
+        self.coes.freeze();
+        self.aliases.freeze();
+        self.custom_eliminators.freeze();
+        self.congr_thms.freeze();
+        self.eqns.freeze();
+        self.views.freeze_with(Views::freeze);
+    }
+
     pub fn layer_for_lane(&mut self) {
         self.in_lane = true;
         self.simp_restage_delta = None;
@@ -2701,7 +2774,7 @@ impl Info {
     /// unscoped one through `inst_view`.
     pub(crate) fn register_instance_in_view(&mut self, index: u32) {
         if let Some(namespace) = self.instances[index as usize].scope {
-            self.scoped_instances.entry(namespace).or_default().push_back(index);
+            self.scoped_instances.entry_or_default(namespace).push(index);
         }
     }
 

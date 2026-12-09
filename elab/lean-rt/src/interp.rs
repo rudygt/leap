@@ -1678,6 +1678,9 @@ impl<H: Host> Rt<H> {
         self.entry.layer_for_lane();
         self.layer_native_for_lane();
         // Replace scratch/per-run containers with fresh lane-local allocations without freeing inherited buffers.
+        if self.stack.top == 0 {
+            let _old_stack = std::mem::replace(&mut self.stack, Stack::new());
+        }
         let old_frames = std::mem::take(&mut self.frames);
         let old_trapped = std::mem::take(&mut self.trapped_frames);
         let old_externs = std::mem::take(&mut self.externs_reached);

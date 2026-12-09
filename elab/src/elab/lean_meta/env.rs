@@ -26,7 +26,7 @@ type H<C> = MetaHost<C>;
 
 /// Image entries, by module and exported/private part. With the modules that have entries, in the directory's order.
 #[derive(Clone)]
-struct ImageEntryTable(std::rc::Rc<[[Option<Persistent>; 2]]>, std::rc::Rc<[usize]>);
+struct ImageEntryTable(Shared<Box<[[Option<Persistent>; 2]]>>, Shared<Box<[usize]>>);
 
 impl ImageEntryTable {
     fn get(&self, module: usize, private: bool) -> Option<Persistent> {
@@ -994,7 +994,7 @@ pub struct Exts {
     /// `lookup_constant`'s answers for constants of imported modules in the current declaration.
     find_memo: FindMemo,
     /// Constant versions in the native environment, separately for original and axiom export forms.
-    imported_consts: FxHashMap<(usize, bool), State>,
+    imported_consts: crate::shared::LaneMap<(usize, bool), State>,
     /// A rejected declaration's preliminary elaboration info, keyed by its installation.
     preliminary_consts: FxHashMap<usize, (State, Exported)>,
     /// The axiom forms the public environment has of constants without an exposed value, by constant name.
@@ -1305,6 +1305,10 @@ impl Exts {
         for v in &self.async_views { freeze_root(v, visited); }
         if let Some(r) = self.class_extension { freeze_ref(r, visited); }
         for &r in self.eval_scoped.values() { freeze_ref(r, visited); }
+        for t in self.image_entry_tables.values_mut() {
+            t.0.freeze();
+            t.1.freeze();
+        }
     }
 
     pub fn layer_for_lane(&mut self) {
@@ -1313,7 +1317,9 @@ impl Exts {
         self.ext_names.layer_for_lane();
         self.lazy_tries.layer_for_lane();
         let old_imp_states = std::mem::take(&mut self.imported_states);
-        std::mem::forget(old_imp_states);
+        let old_find_memo = std::mem::take(&mut self.find_memo);
+        std::mem::forget((old_imp_states, old_find_memo));
+        self.imported_consts.layer_for_lane();
         self.ir_owners.layer_for_lane();
         self.imported_modules.layer_for_lane();
         self.build_data.layer_for_lane();
@@ -5229,7 +5235,7 @@ fn image_entry_table<C: Core>(rt: &mut Rt<H<C>>, name: &str) -> R<ImageEntryTabl
                 table[module] = arrays;
                 present.push(module);
             }
-            Ok(e.insert(ImageEntryTable(table.into(), present.into())).clone())
+            Ok(e.insert(ImageEntryTable(Shared::from(table.into_boxed_slice()), Shared::from(present.into_boxed_slice()))).clone())
         }
     }
 }

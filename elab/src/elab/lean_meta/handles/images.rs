@@ -12,6 +12,13 @@ pub(super) struct ImageRanges {
 }
 
 impl ImageRanges {
+    pub(super) fn layer_for_lane(&mut self) {
+        let exp = self.exports.clone();
+        let rng = self.ranges.clone();
+        let old_exports = std::mem::replace(&mut self.exports, exp);
+        let old_ranges = std::mem::replace(&mut self.ranges, rng);
+        std::mem::forget((old_exports, old_ranges));
+    }
     pub(super) fn update(&mut self, images: &lean_rt::images::Images) {
         let generation = images.generation();
         if self.generation == generation { return; }

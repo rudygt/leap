@@ -604,7 +604,7 @@ pub trait Core: 'static {
     /// Lean's `SynthInstance.getInstances`: the instances that may solve the class goal `ty`, in the order the
     /// search tries them last to first, each a constant at fresh universe metavariables (or a local) with the
     /// positions of the arguments the search synthesizes (`synthOrder`).
-    fn instance_candidates(&mut self, ty: Expr) -> R<Vec<(Expr, std::rc::Rc<Vec<u32>>)>>;
+    fn instance_candidates(&mut self, ty: Expr) -> R<Vec<(Expr, crate::shared::Shared<Vec<u32>>)>>;
 
     // Abstraction and telescopes.
     fn mk_lambda(&mut self, xs: &[Expr], e: Expr) -> R<Expr>;
@@ -1945,7 +1945,7 @@ impl Core for Meta {
         self.synth.pending_depth = outer;
         r
     }
-    fn instance_candidates(&mut self, ty: Expr) -> R<Vec<(Expr, std::rc::Rc<Vec<u32>>)>> {
+    fn instance_candidates(&mut self, ty: Expr) -> R<Vec<(Expr, crate::shared::Shared<Vec<u32>>)>> {
         let cands = self.get_instances(ty)?;
         let mut out = Vec::with_capacity(cands.len());
         for c in cands {

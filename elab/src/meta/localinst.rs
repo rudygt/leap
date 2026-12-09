@@ -7,7 +7,7 @@ use crate::name::Name;
 use rustc_hash::FxHashMap;
 use std::rc::Rc;
 
-type ScopedRegistrations = im::HashMap<Name, im::Vector<u32>, rustc_hash::FxBuildHasher>;
+type ScopedRegistrations = crate::shared::FrozenMap<Name, crate::shared::AppendVec<u32>>;
 type InstanceOrder = (bool, u32, u32);
 
 /// Memoized result of applying a prefix of `Open` events (before any module registrations or local/erase/view events)
@@ -299,7 +299,7 @@ impl Meta {
 
     fn apply_instance_registration(&mut self, index: u32, scoped: &mut ScopedRegistrations) {
         if let Some(namespace) = self.info.instances[index as usize].scope {
-            scoped.entry(namespace).or_default().push_back(index);
+            scoped.entry_or_default(namespace).push(index);
             if !self.active_ns.contains(&namespace) { return; }
         }
         self.activate_instance(index);
@@ -355,7 +355,7 @@ impl Meta {
     fn allocate_instance(&mut self, name: Name, class: Name, prio: u32, order: Vec<u32>) -> u32 {
         let index = self.info.instances.len() as u32;
         self.info.instances.push(crate::info::InstEntry {
-            name, class, prio, synth_order: Rc::new(order), scope: None, module: crate::info::ALWAYS,
+            name, class, prio, synth_order: crate::shared::Shared::from(order), scope: None, module: crate::info::ALWAYS,
         });
         self.push_instance_lparams(name);
         self.local.local_count += 1;

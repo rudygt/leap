@@ -42,7 +42,7 @@ impl<C: Core> Elab<C> {
         let name = |n| crate::record::name_json(names, n);
         let mut seen = rustc_hash::FxHashSet::default();
         let cliques = env.since(self.m.st_ref(), first).filter_map(|c| self.rec_eqn_infos.get(&c.name))
-            .filter(|info| seen.insert(std::rc::Rc::as_ptr(info)));
+            .filter(|info| seen.insert(std::ptr::from_ref::<RecEqnInfo>(&**info)));
         let perms_json = |p: &FixedParamPerms| json!({"numFixed": p.num_fixed, "perms": p.perms, "revDeps": p.rev_deps});
         cliques.into_iter().map(|info| match &**info {
             RecEqnInfo::Structural { decl_names, rec_arg_pos, perms } => json!({
@@ -72,7 +72,7 @@ impl<C: Core> Elab<C> {
                 let non_rec = crate::info::name(names, &clique["nonRec"]);
                 RecEqnInfo::Wf { decl_names, non_rec, ap: ArgsPacker { var_namess }, perms }
             };
-            let info = std::rc::Rc::new(info);
+            let info = crate::shared::Shared::from(info);
             let (RecEqnInfo::Structural { decl_names, .. } | RecEqnInfo::Wf { decl_names, .. }) = &*info;
             for &n in decl_names {
                 self.rec_eqn_infos.insert(n, info.clone());
@@ -1905,7 +1905,7 @@ mod reserved_tests {
         let mut e = Elab::new(Meta::new(st, Env::new(consts), Default::default()));
         let first = e.m.n("first");
         let second = e.m.n("second");
-        let info = std::rc::Rc::new(RecEqnInfo::Structural {
+        let info = crate::shared::Shared::from(RecEqnInfo::Structural {
             decl_names: vec![first, second], rec_arg_pos: vec![0, 0],
             perms: FixedParamPerms { num_fixed: 0, perms: vec![], rev_deps: vec![] },
         });
