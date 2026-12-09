@@ -754,36 +754,177 @@ lean_rt::prim! {
 
 lean_rt::prim! {
     fn lcnf_simp_inline_proj_inst[C: Core](rt: H<C>) for lean_rt::overrides::LcnfSimpInlineProjInst => (e, s_ctx, s_st, d_ctx, c_ctx, c_st, core_ctx, core_st, w) -> Obj<EstOut<Any, Any, Opt<Prod<Array<LcnfCodeDecl>, lean::Name>>>> {
+        let none_ok = || Obj::<EstOut<Any, Any, Opt<Prod<Array<LcnfCodeDecl>, lean::Name>>>>::ok(Obj::none());
         let LcnfLetValueView::Proj(p) = e.borrow().view() else {
-            return Ok(Obj::<EstOut<Any, Any, Opt<Prod<Array<LcnfCodeDecl>, lean::Name>>>>::ok(Obj::none()));
+            return Ok(none_ok());
         };
-        let Some(s_ty) = lcnf::pure_lctx_fvar_type(rt, c_st, p.struct_()) else {
+        let Some(idx_u) = p.idx().to_machine::<usize>() else {
             return rt.fallback_fn((e, s_ctx, s_st, d_ctx, c_ctx, c_st, core_ctx, core_st, w));
         };
-        if !lcnf::pure_proj_inst_chain_is_const(rt, c_st, p.struct_()) {
-            return Ok(Obj::<EstOut<Any, Any, Opt<Prod<Array<LcnfCodeDecl>, lean::Name>>>>::ok(Obj::none()));
-        }
+        // Fast reject FIRST: if `p.struct_()` is not a let-decl whose `.proj` chain reaches `.const`,
+        // `visit` will fail without side effects (assuming `s` is in lctx).
+        let s_ty = match lcnf::pure_proj_inst_start_type_if_const(rt, c_st, p.struct_()) {
+            Some(Some(ty)) => ty,
+            Some(None) => return Ok(none_ok()),
+            None => {
+                // `p.struct_()` is not a let-decl; check if it is in lctx (param/funDecl) -> definitely returns none.
+                if lcnf::pure_lctx_fvar_type(rt, c_st, p.struct_()).is_some() {
+                    return Ok(none_ok());
+                }
+                return rt.fallback_fn((e, s_ctx, s_st, d_ctx, c_ctx, c_st, core_ctx, core_st, w));
+            }
+        };
         let env_obj = core_st.with_value(rt, |st| st.env().to_owned());
         let checked_env = Env::resolve(rt, env_obj.borrow())?;
-        if let Some(s_head_const) = expr_head_const_lean(rt, s_ty.borrow())? {
-            if let Some(false) = env::is_class_in_env(rt, env_obj.borrow(), s_head_const.borrow())? {
-                return Ok(Obj::<EstOut<Any, Any, Opt<Prod<Array<LcnfCodeDecl>, lean::Name>>>>::ok(Obj::none()));
-            }
-        } else {
-            return Ok(Obj::<EstOut<Any, Any, Opt<Prod<Array<LcnfCodeDecl>, lean::Name>>>>::ok(Obj::none()));
+        let Some(s_head_const) = expr_head_const_lean(rt, s_ty.borrow())? else {
+            return Ok(none_ok());
+        };
+        match env::is_class_in_env(rt, env_obj.borrow(), s_head_const.borrow())? {
+            Some(false) => return Ok(none_ok()),
+            Some(true) => {}
+            None => return rt.fallback_fn((e, s_ctx, s_st, d_ctx, c_ctx, c_st, core_ctx, core_st, w)),
         }
-        if c_ctx.phase() == 0
-            && let Some(idx_u) = p.idx().to_machine::<usize>()
-            && let Some(e_ty) = infer_proj_type_native(rt, checked_env, s_ty.borrow(), idx_u)?
-        {
-            if let Some(e_head) = rt.elab().m.st_ref().head_const(e_ty) {
-                let e_head_lean = syntax::lean_name_owned(&mut rt.host, e_head);
-                if let Some(true) = env::is_class_in_env(rt, env_obj.borrow(), e_head_lean.borrow())? {
-                    return Ok(Obj::<EstOut<Any, Any, Opt<Prod<Array<LcnfCodeDecl>, lean::Name>>>>::ok(Obj::none()));
+        let phase = c_ctx.phase();
+        if phase != 0 {
+            return rt.fallback_fn((e, s_ctx, s_st, d_ctx, c_ctx, c_st, core_ctx, core_st, w));
+        }
+        let Some(e_ty) = infer_proj_type_native(rt, checked_env, s_ty.borrow(), idx_u)? else {
+            return rt.fallback_fn((e, s_ctx, s_st, d_ctx, c_ctx, c_st, core_ctx, core_st, w));
+        };
+        if let Some(e_head) = rt.elab().m.st_ref().head_const(e_ty) {
+            let e_head_lean = syntax::lean_name_owned(&mut rt.host, e_head);
+            match env::is_class_in_env(rt, env_obj.borrow(), e_head_lean.borrow())? {
+                Some(true) => return Ok(none_ok()),
+                Some(false) => {}
+                None => return rt.fallback_fn((e, s_ctx, s_st, d_ctx, c_ctx, c_st, core_ctx, core_st, w)),
+            }
+        }
+        // Full native `visit` + `visitCode` loop (mirrors `Lean.Compiler.LCNF.Simp.inlineProjInst?`):
+        // `projs` is stored as a stack (top = innermost projection to apply next, matching Lean's `i :: projs`).
+        let mut projs: smallvec::SmallVec<[usize; 4]> = smallvec::smallvec![idx_u];
+        let mut cur_fv = p.struct_().to_owned();
+        let mut decls: Vec<Obj<LcnfCodeDecl>> = Vec::new();
+        loop {
+            let Some((decl_name, us, args)) = lcnf::pure_follow_proj_chain_to_const(rt, c_st, cur_fv.borrow(), &mut projs) else {
+                if !decls.is_empty() {
+                    lcnf::erase_pure_code_and_decls(rt, None, &decls, c_st)?;
+                }
+                return Ok(none_ok());
+            };
+            match env::ctor_num_params_in_env(rt, env_obj.borrow(), decl_name.borrow())? {
+                Some(Some(num_params)) => {
+                    let Some(proj_i) = projs.pop() else {
+                        if !decls.is_empty() {
+                            lcnf::erase_pure_code_and_decls(rt, None, &decls, c_st)?;
+                        }
+                        return rt.fallback_fn((e, s_ctx, s_st, d_ctx, c_ctx, c_st, core_ctx, core_st, w));
+                    };
+                    let arg_idx = num_params + proj_i;
+                    if arg_idx >= args.borrow().len() {
+                        if !decls.is_empty() {
+                            lcnf::erase_pure_code_and_decls(rt, None, &decls, c_st)?;
+                        }
+                        return rt.fallback_fn((e, s_ctx, s_st, d_ctx, c_ctx, c_st, core_ctx, core_st, w));
+                    }
+                    let next_fv = match args.borrow().get(arg_idx).unwrap().view() {
+                        lean::LcnfArgView::Fvar(fv) => fv.fvar_id().to_owned(),
+                        lean::LcnfArgView::Erased | lean::LcnfArgView::Type(_) => {
+                            let Some(aux_decl) = lcnf::mk_let_decl_erased_pure(rt, c_st, core_st)? else {
+                                if !decls.is_empty() {
+                                    lcnf::erase_pure_code_and_decls(rt, None, &decls, c_st)?;
+                                }
+                                return rt.fallback_fn((e, s_ctx, s_st, d_ctx, c_ctx, c_st, core_ctx, core_st, w));
+                            };
+                            let fv = aux_decl.borrow().fvar_id().to_owned();
+                            decls.push(Obj::<LcnfCodeDecl>::let_(aux_decl));
+                            fv
+                        }
+                    };
+                    if projs.is_empty() {
+                        let out = Obj::<Prod<Array<LcnfCodeDecl>, lean::Name>>::pair(
+                            Obj::array_of(decls.into_iter()),
+                            next_fv,
+                        );
+                        return Ok(Obj::<EstOut<Any, Any, Opt<Prod<Array<LcnfCodeDecl>, lean::Name>>>>::ok(
+                            Obj::some(out),
+                        ));
+                    }
+                    cur_fv = next_fv;
+                }
+                Some(None) => {
+                    let Some(decl_opt) = env::compiler::lookup_base_decl_in_env(rt, env_obj.borrow(), decl_name.borrow())? else {
+                        if !decls.is_empty() {
+                            lcnf::erase_pure_code_and_decls(rt, None, &decls, c_st)?;
+                        }
+                        return rt.fallback_fn((e, s_ctx, s_st, d_ctx, c_ctx, c_st, core_ctx, core_st, w));
+                    };
+                    let Some(decl) = decl_opt.borrow().get() else {
+                        if !decls.is_empty() {
+                            lcnf::erase_pure_code_and_decls(rt, None, &decls, c_st)?;
+                        }
+                        return Ok(none_ok());
+                    };
+                    let lean::LcnfDeclValueView::Code(code_wrap) = decl.value().view() else {
+                        if !decls.is_empty() {
+                            lcnf::erase_pure_code_and_decls(rt, None, &decls, c_st)?;
+                        }
+                        return Ok(none_ok());
+                    };
+                    let sig = decl.to_signature();
+                    if decl.recursive() || sig.params().len() != args.borrow().len() {
+                        if !decls.is_empty() {
+                            lcnf::erase_pure_code_and_decls(rt, None, &decls, c_st)?;
+                        }
+                        return Ok(none_ok());
+                    }
+                    let Some(reduced) = lcnf::beta_reduce_inline_proj(
+                        rt,
+                        sig.params(),
+                        code_wrap.code(),
+                        args.borrow(),
+                        sig.level_params(),
+                        us.borrow(),
+                        s_st,
+                        c_st,
+                        core_st,
+                    )? else {
+                        if !decls.is_empty() {
+                            lcnf::erase_pure_code_and_decls(rt, None, &decls, c_st)?;
+                        }
+                        return rt.fallback_fn((e, s_ctx, s_st, d_ctx, c_ctx, c_st, core_ctx, core_st, w));
+                    };
+                    // `visitCode`: collect leading `.let` and `.fun` until `.return fvarId`.
+                    let mut code_cur = reduced.borrow();
+                    let ret_fv = loop {
+                        match code_cur.view() {
+                            lean::LcnfCodeView::Let(x) => {
+                                decls.push(Obj::<LcnfCodeDecl>::let_(x.decl().to_owned()));
+                                code_cur = x.k();
+                            }
+                            lean::LcnfCodeView::Fun(x) => {
+                                decls.push(Obj::<LcnfCodeDecl>::fun(x.decl().to_owned()));
+                                code_cur = x.k();
+                            }
+                            lean::LcnfCodeView::Return(r) => break Some(r.fvar_id().to_owned()),
+                            _ => {
+                                lcnf::erase_pure_code_and_decls(rt, Some(code_cur), &decls, c_st)?;
+                                break None;
+                            }
+                        }
+                    };
+                    let Some(next_fv) = ret_fv else {
+                        return Ok(none_ok());
+                    };
+                    cur_fv = next_fv;
+                }
+                None => {
+                    if !decls.is_empty() {
+                        lcnf::erase_pure_code_and_decls(rt, None, &decls, c_st)?;
+                    }
+                    return rt.fallback_fn((e, s_ctx, s_st, d_ctx, c_ctx, c_st, core_ctx, core_st, w));
                 }
             }
         }
-        rt.fallback_fn((e, s_ctx, s_st, d_ctx, c_ctx, c_st, core_ctx, core_st, w))
     }
 }
 

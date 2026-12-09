@@ -4419,6 +4419,55 @@ pub(super) fn is_ctor_in_env<C: Core>(
     Ok(Some(!b.is_scalar() && b.field(0).obj_tag() == 6))
 }
 
+/// `ConstructorVal.numParams` if `name` is a constructor in `env`: `Some(Some(n))` for a constructor,
+/// `Some(None)` for non-constructor or missing, `None` for non-engine environments.
+pub(super) fn ctor_num_params_in_env<C: Core>(
+    rt: &mut Rt<H<C>>,
+    env: Ref<'_>,
+    name: Ref<'_, lean::Name>,
+) -> R<Option<Option<usize>>> {
+    let checked_env = match rt.host.exts.checked_env.as_ref().and_then(|c| Env::of_checked(env, c)) {
+        Some(checked) => checked,
+        None => {
+            let checked = Env::of(env)?;
+            if !checked.engine() {
+                return Ok(None);
+            }
+            checked
+        }
+    };
+    let name_any = name.erase();
+    if checked_env.engine() && checked_env.full() && !name_any.is_scalar() {
+        let id = checked_env.scope();
+        let consts = checked_env.constants();
+        if (id == 0 || rt.host.exts.realizations.active() == id) && constants_ref(consts).extra.is_none() {
+            let public = checked_env.exporting();
+            let generation = memo_generation(&mut rt.host);
+            let bindings = &constants_ref(consts).bindings;
+            if let Some(i) = rt.host.exts.find_memo.get(name_any, bindings, public, generation) {
+                let entry = &rt.host.exts.find_memo.entries[i];
+                let v = entry.value.ref_handle();
+                if v.is_scalar() || v.obj_tag() != 6 {
+                    return Ok(Some(None));
+                }
+                let Ok(cv) = v.field(0).downcast::<lean::ConstructorVal>() else {
+                    return Ok(None);
+                };
+                return Ok(Some(cv.num_params().to_machine::<usize>()));
+            }
+        }
+    }
+    let res = find_constant(rt, checked_env, name_any)?;
+    let b = res.borrow();
+    if b.is_scalar() || b.field(0).obj_tag() != 6 {
+        return Ok(Some(None));
+    }
+    let Ok(cv) = b.field(0).field(0).downcast::<lean::ConstructorVal>() else {
+        return Ok(None);
+    };
+    Ok(Some(cv.num_params().to_machine::<usize>()))
+}
+
 /// Whether `name` exists in `env` (`None` for non-engine environments).
 pub(super) fn const_exists_in_env<C: Core>(
     rt: &mut Rt<H<C>>,

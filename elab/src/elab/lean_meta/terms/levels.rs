@@ -306,11 +306,37 @@ impl<'a, const CACHE: bool> Subst<'a, CACHE> {
 }
 
 /// `instantiateLevelParams e ps us` on the lists `ps` and `us`.
-pub(super) fn instantiate_list<C: Core, const CACHE: bool>(rt: &mut Rt<H<C>>, e: E, ps: Ref<List<lean::Name>>, us: Ref<List<lean::Level>>) -> R<Obj<lean::Expr>> {
+pub(in crate::elab::lean_meta) fn instantiate_list<C: Core, const CACHE: bool>(rt: &mut Rt<H<C>>, e: E, ps: Ref<List<lean::Name>>, us: Ref<List<lean::Level>>) -> R<Obj<lean::Expr>> {
     if ps.is_scalar() || us.is_scalar() || (expr_flags(rt, e)? >> 43) & 1 == 0 {
         return Ok(e.to_owned());
     }
     substitute::<C, CACHE>(rt, e, ps.iter().zip(us.iter()).collect())
+}
+
+/// `ls.mapMono (·.instantiateParams ps us)` on Lean level lists, zero-copy when unchanged.
+pub(in crate::elab::lean_meta) fn instantiate_level_list<C: Core>(
+    rt: &mut Rt<H<C>>,
+    ls: Ref<List<lean::Level>>,
+    ps: Ref<List<lean::Name>>,
+    us: Ref<List<lean::Level>>,
+) -> R<Obj<List<lean::Level>>> {
+    if ls.is_scalar() || ps.is_scalar() || us.is_scalar() {
+        return Ok(ls.to_owned());
+    }
+    let mut subst = Subst::<false>::new(ps.iter().zip(us.iter()).collect());
+    let mut out: smallvec::SmallVec<[Obj<lean::Level>; 4]> = smallvec::SmallVec::new();
+    let mut changed = false;
+    for l in ls.iter() {
+        let nl = subst.level(rt, l)?;
+        if !nl.borrow().same(l) {
+            changed = true;
+        }
+        out.push(nl);
+    }
+    if !changed {
+        return Ok(ls.to_owned());
+    }
+    Ok(Obj::list_of(out.into_iter()))
 }
 
 /// `instantiateLevelParamsArray e ps us` on the arrays `ps` and `us`.

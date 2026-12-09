@@ -15,7 +15,7 @@ use lean_rt::view::{List, Nat, Opt};
 use lean_rt::views::{self as lean, DataValueView, ExprView, LevelView, LiteralView};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-mod levels;
+pub(super) mod levels;
 pub(super) mod constructors;
 pub(super) mod queries;
 mod sharing;
@@ -2267,6 +2267,26 @@ fn beta<C: Core>(rt: &mut Rt<H<C>>, f: E, args: &[E]) -> R<Obj<lean::Expr>> {
     }
     let r = instantiate(rt, body, 0, &args[..k], true)?;
     apply(rt, r, &args[k..])
+}
+
+/// Lean's `Expr.headBeta`: peel leading `App`s and beta-reduce leading `Lam`s iteratively.
+pub(super) fn head_beta<C: Core>(rt: &mut Rt<H<C>>, mut e: Obj<lean::Expr>) -> R<Obj<lean::Expr>> {
+    loop {
+        let mut cur = e.borrow();
+        let mut rev_args: smallvec::SmallVec<[Obj<lean::Expr>; 4]> = smallvec::SmallVec::new();
+        while let ExprView::App(a) = cur.view(rt)? {
+            rev_args.push(a.arg(rt)?.to_owned());
+            cur = a.fn_(rt)?;
+        }
+        if rev_args.is_empty() || !matches!(cur.view(rt)?, ExprView::Lam(_)) {
+            return Ok(e);
+        }
+        rev_args.reverse();
+        let refs: smallvec::SmallVec<[E; 4]> = rev_args.iter().map(Obj::borrow).collect();
+        let reduced = beta(rt, cur, &refs)?;
+        drop(refs);
+        e = reduced;
+    }
 }
 
 /// Running a host replacement and the Lean code it replaces on the same arguments.

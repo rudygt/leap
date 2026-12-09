@@ -1381,12 +1381,27 @@ fn code_decl_fvar_id(decl: Ref<'_, LcnfCodeDecl>) -> Ref<'_, FVarId> {
 // Lean.Compiler.LCNF.Simp.simpCtorDiscr?, Simp.findFunDecl'?, isArrowClass?
 // ---------------------------------------------------------------------------
 
+static EMPTY_PHM_ADDR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 #[inline]
 pub(super) fn is_phm_empty<K, V>(map: Ref<'_, PersistentHashMap<K, V>>) -> bool {
-    match map.view() {
-        PhmNodeView::Entries(e) => e.es().iter().all(|entry| entry.erase().is_scalar()),
-        PhmNodeView::Collision(c) => c.ks().is_empty(),
+    let raw = map.erase();
+    if !raw.is_scalar() {
+        let addr = raw.addr();
+        let cached = EMPTY_PHM_ADDR.load(std::sync::atomic::Ordering::Relaxed);
+        if cached != 0 && addr == cached {
+            return true;
+        }
+        let empty = match map.view() {
+            PhmNodeView::Entries(e) => e.es().iter().all(|entry| entry.erase().is_scalar()),
+            PhmNodeView::Collision(c) => c.ks().is_empty(),
+        };
+        if empty && cached == 0 && raw.is_persistent() {
+            EMPTY_PHM_ADDR.store(addr, std::sync::atomic::Ordering::Relaxed);
+        }
+        return empty;
     }
+    false
 }
 
 fn simp_ctor_discr_fast<C: Core>(
@@ -2014,9 +2029,10 @@ struct Internalizer<'a> {
     ngen_prefix: Obj<Name>,
     ngen_idx: u64,
     next_idx: u64,
-    old_subst: Ref<'a, HashMapRaw<FVarId, LcnfArg>>,
+    old_subst: Option<Ref<'a, HashMapRaw<FVarId, LcnfArg>>>,
     old_subst_size: usize,
     old_params: Option<Ref<'a, HashMapRaw<FVarId, LcnfParam>>>,
+    level_subst: Option<(Ref<'a, List<Name>>, Ref<'a, List<Level>>)>,
     new_subst: Vec<(u64, usize, Obj<FVarId>, Obj<LcnfArg>)>,
     subst_by_name: HashTable<usize>,
     new_params: Vec<(usize, Obj<FVarId>, Obj<LcnfParam>)>,
@@ -2092,11 +2108,11 @@ impl<'a> Internalizer<'a> {
         }) {
             return Some(self.new_subst[pos].3.borrow());
         }
-        if self.old_subst_size > 0 {
+        if self.old_subst_size > 0 && let Some(old_subst) = self.old_subst {
             let mixed = lean_rt::name::mix_hash(0, h);
             let fold = mixed ^ (mixed >> 32);
             let idx_h = (fold ^ (fold >> 16)) as usize;
-            return fvar_hashmap_find_hashed(self.old_subst, fv, idx_h);
+            return fvar_hashmap_find_hashed(old_subst, fv, idx_h);
         }
         None
     }
@@ -2148,6 +2164,28 @@ impl<'a> Internalizer<'a> {
         let e = terms::mk_const(rt, n, Obj::list_of(std::iter::empty::<Obj<Level>>()))?;
         self.erased_expr = Some(e.clone());
         Ok(e)
+    }
+
+    fn mk_let_decl_erased<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>) -> R<Option<Obj<LcnfLetDecl>>> {
+        let Some(next) = self.next_idx.checked_add(1) else { return Ok(None); };
+        let b_idx = self.next_idx;
+        self.next_idx = next;
+        let Some(next_g) = self.ngen_idx.checked_add(1) else { return Ok(None); };
+        let g_idx = self.ngen_idx;
+        self.ngen_idx = next_g;
+        let binder_name = lean_rt::name::mk_num(Obj::<Name>::of_str("_x"), b_idx);
+        let fvar_id = lean_rt::name::mk_num(self.ngen_prefix.clone(), g_idx);
+        let idx_h = fvar_hash_index(fvar_id.borrow());
+        let ty = self.erased_expr(rt)?;
+        let decl = Obj::<LcnfLetDecl>::new(fvar_id.clone(), binder_name, ty, Obj::<LcnfLetValue>::erased());
+        self.new_lets.push((idx_h, fvar_id, decl.clone()));
+        Ok(Some(decl))
+    }
+
+    fn mk_return_erased<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>) -> R<Option<Obj<LcnfCode>>> {
+        let Some(decl) = self.mk_let_decl_erased(rt)? else { return Ok(None); };
+        let fv = decl.borrow().fvar_id().to_owned();
+        Ok(Some(Obj::<LcnfCode>::let_(decl, Obj::<LcnfCode>::return_(fv))))
     }
 
     fn is_head_lam<C: Core>(rt: &mut Rt<MetaHost<C>>, mut e: Ref<'_, Expr>) -> R<bool> {
@@ -2211,7 +2249,7 @@ impl<'a> Internalizer<'a> {
                     terms::mk_app(rt, nf, na)?
                 };
                 if Self::is_head_lam(rt, updated.borrow())? {
-                    return Ok(None);
+                    return Ok(Some(terms::head_beta(rt, updated)?));
                 }
                 Ok(Some(updated))
             }
@@ -2262,13 +2300,19 @@ impl<'a> Internalizer<'a> {
 
     #[inline]
     fn internalize_expr<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, e: Ref<'_, Expr>) -> R<Option<Obj<Expr>>> {
-        if self.pu != 0 || !has_fvar(rt, e)? {
+        if self.pu != 0 {
             return Ok(Some(e.to_owned()));
         }
-        if self.new_subst.is_empty() && self.old_subst_size == 0 {
-            return Ok(Some(e.to_owned()));
+        let inst_obj = if let Some((ps, us)) = self.level_subst {
+            Some(super::terms::levels::instantiate_list::<C, false>(rt, e, ps, us)?)
+        } else {
+            None
+        };
+        let cur = inst_obj.as_ref().map_or(e, Obj::borrow);
+        if !has_fvar(rt, cur)? || (self.new_subst.is_empty() && self.old_subst_size == 0) {
+            return Ok(Some(inst_obj.unwrap_or_else(|| e.to_owned())));
         }
-        self.internalize_expr_go(rt, e)
+        self.internalize_expr_go(rt, cur)
     }
 
     #[inline]
@@ -2322,8 +2366,13 @@ impl<'a> Internalizer<'a> {
                 None => Obj::<LcnfLetValue>::erased(),
             },
             LcnfLetValueView::Const(x) => {
+                let us = if let Some((ps, us)) = self.level_subst {
+                    super::terms::levels::instantiate_level_list(rt, x.us(), ps, us)?
+                } else {
+                    x.us().to_owned()
+                };
                 let Some(args) = self.internalize_args(rt, x.args())? else { return Ok(None); };
-                Obj::<LcnfLetValue>::const_(x.decl_name().to_owned(), x.us().to_owned(), args)
+                Obj::<LcnfLetValue>::const_(x.decl_name().to_owned(), us, args)
             }
             LcnfLetValueView::Fap(x) => {
                 let Some(args) = self.internalize_args(rt, x.args())? else { return Ok(None); };
@@ -2428,11 +2477,17 @@ impl<'a> Internalizer<'a> {
                     cur = x.k();
                 }
                 LcnfCodeView::Return(x) => {
-                    let Some(fv) = self.norm_fvar(x.fvar_id()) else { return Ok(None); };
+                    let Some(fv) = self.norm_fvar(x.fvar_id()) else {
+                        let Some(erased) = self.mk_return_erased(rt)? else { return Ok(None); };
+                        break erased;
+                    };
                     break Obj::<LcnfCode>::return_(fv);
                 }
                 LcnfCodeView::Jmp(x) => {
-                    let Some(fv) = self.norm_fvar(x.fvar_id()) else { return Ok(None); };
+                    let Some(fv) = self.norm_fvar(x.fvar_id()) else {
+                        let Some(erased) = self.mk_return_erased(rt)? else { return Ok(None); };
+                        break erased;
+                    };
                     let Some(args) = self.internalize_args(rt, x.args())? else { return Ok(None); };
                     break Obj::<LcnfCode>::jmp(fv, args);
                 }
@@ -2442,7 +2497,10 @@ impl<'a> Internalizer<'a> {
                 }
                 LcnfCodeView::Cases(x) => {
                     let c = x.cases();
-                    let Some(discr) = self.norm_fvar(c.discr()) else { return Ok(None); };
+                    let Some(discr) = self.norm_fvar(c.discr()) else {
+                        let Some(erased) = self.mk_return_erased(rt)? else { return Ok(None); };
+                        break erased;
+                    };
                     let Some(result_ty) = self.internalize_expr(rt, c.result_type())? else { return Ok(None); };
                     let mut alts = Vec::with_capacity(c.alts().len());
                     for alt in c.alts().iter() {
@@ -2475,41 +2533,68 @@ impl<'a> Internalizer<'a> {
                     ));
                 }
                 LcnfCodeView::Sset(x) => {
-                    let Some(fv) = self.norm_fvar(x.fvar_id()) else { return Ok(None); };
-                    let Some(y) = self.norm_fvar(x.y()) else { return Ok(None); };
+                    let Some(fv) = self.norm_fvar(x.fvar_id()) else {
+                        let Some(erased) = self.mk_return_erased(rt)? else { return Ok(None); };
+                        break erased;
+                    };
+                    let Some(y) = self.norm_fvar(x.y()) else {
+                        let Some(erased) = self.mk_return_erased(rt)? else { return Ok(None); };
+                        break erased;
+                    };
                     let Some(ty) = self.internalize_expr(rt, x.ty())? else { return Ok(None); };
                     prefix.push(LinearPrefix::Sset(fv, x.i().to_owned(), x.offset().to_owned(), y, ty));
                     cur = x.k();
                 }
                 LcnfCodeView::Uset(x) => {
-                    let Some(fv) = self.norm_fvar(x.fvar_id()) else { return Ok(None); };
-                    let Some(y) = self.norm_fvar(x.y()) else { return Ok(None); };
+                    let Some(fv) = self.norm_fvar(x.fvar_id()) else {
+                        let Some(erased) = self.mk_return_erased(rt)? else { return Ok(None); };
+                        break erased;
+                    };
+                    let Some(y) = self.norm_fvar(x.y()) else {
+                        let Some(erased) = self.mk_return_erased(rt)? else { return Ok(None); };
+                        break erased;
+                    };
                     prefix.push(LinearPrefix::Uset(fv, x.i().to_owned(), y));
                     cur = x.k();
                 }
                 LcnfCodeView::Oset(x) => {
-                    let Some(fv) = self.norm_fvar(x.fvar_id()) else { return Ok(None); };
+                    let Some(fv) = self.norm_fvar(x.fvar_id()) else {
+                        let Some(erased) = self.mk_return_erased(rt)? else { return Ok(None); };
+                        break erased;
+                    };
                     let Some(y) = self.internalize_arg(rt, x.y())? else { return Ok(None); };
                     prefix.push(LinearPrefix::Oset(fv, x.i().to_owned(), y));
                     cur = x.k();
                 }
                 LcnfCodeView::SetTag(x) => {
-                    let Some(fv) = self.norm_fvar(x.fvar_id()) else { return Ok(None); };
+                    let Some(fv) = self.norm_fvar(x.fvar_id()) else {
+                        let Some(erased) = self.mk_return_erased(rt)? else { return Ok(None); };
+                        break erased;
+                    };
                     prefix.push(LinearPrefix::SetTag(fv, x.cidx().to_owned()));
                     cur = x.k();
                 }
                 LcnfCodeView::Inc(x) => {
-                    let Some(fv) = self.norm_fvar(x.fvar_id()) else { return Ok(None); };
+                    let Some(fv) = self.norm_fvar(x.fvar_id()) else {
+                        let Some(erased) = self.mk_return_erased(rt)? else { return Ok(None); };
+                        break erased;
+                    };
                     prefix.push(LinearPrefix::Inc(fv, x.n().to_owned(), x.check(), x.persistent()));
                     cur = x.k();
                 }
                 LcnfCodeView::Dec(x) => {
-                    let Some(fv) = self.norm_fvar(x.fvar_id()) else { return Ok(None); };
+                    let Some(fv) = self.norm_fvar(x.fvar_id()) else {
+                        let Some(erased) = self.mk_return_erased(rt)? else { return Ok(None); };
+                        break erased;
+                    };
                     prefix.push(LinearPrefix::Dec(fv, x.n().to_owned(), x.check(), x.persistent(), x.objs().to_owned()));
                     cur = x.k();
                 }
                 LcnfCodeView::Del(x) => {
-                    let Some(fv) = self.norm_fvar(x.fvar_id()) else { return Ok(None); };
+                    let Some(fv) = self.norm_fvar(x.fvar_id()) else {
+                        let Some(erased) = self.mk_return_erased(rt)? else { return Ok(None); };
+                        break erased;
+                    };
                     prefix.push(LinearPrefix::Del(fv));
                     cur = x.k();
                 }
@@ -2659,9 +2744,10 @@ fn run_internalize_with_ref<C: Core, T>(
             ngen_prefix,
             ngen_idx,
             next_idx,
-            old_subst: old_subst_obj.borrow(),
+            old_subst: Some(old_subst_obj.borrow()),
             old_subst_size,
             old_params: old_params_obj.as_ref().map(|o| o.borrow()),
+            level_subst: None,
             new_subst: Vec::new(),
             subst_by_name: HashTable::new(),
             new_params: Vec::new(),
@@ -2705,9 +2791,10 @@ lean_rt::prim! {
                     ngen_prefix,
                     ngen_idx,
                     next_idx,
-                    old_subst: subst_obj.borrow(),
+                    old_subst: Some(subst_obj.borrow()),
                     old_subst_size,
                     old_params: old_params_obj.as_ref().map(|o| o.borrow()),
+                    level_subst: None,
                     new_subst: Vec::new(),
                     subst_by_name: HashTable::new(),
                     new_params: Vec::new(),
@@ -3292,18 +3379,142 @@ fn collect_used_pure_code(root: Ref<'_, LcnfCode>, out: &mut SmallVec<[Obj<FVarI
     }
 }
 
+#[inline]
+fn name_set_contains(mut tree: Ref<'_, TreeImpl<FVarId, Any>>, k: Ref<'_, FVarId>) -> bool {
+    let kh = lean_rt::name::hash(k);
+    while let TreeImplView::Inner(n) = tree.view() {
+        let nk = n.k();
+        if k.same(nk) {
+            return true;
+        }
+        let ord = kh.cmp(&lean_rt::name::hash(nk))
+            .then_with(|| lean_rt::name::quick_cmp_same_hash(k, nk));
+        match ord {
+            std::cmp::Ordering::Equal => return true,
+            std::cmp::Ordering::Less => tree = n.l(),
+            std::cmp::Ordering::Greater => tree = n.r(),
+        }
+    }
+    false
+}
+
+#[inline]
+fn collect_missing_pure_args(
+    args: Ref<'_, Array<LcnfArg>>,
+    used: Ref<'_, TreeImpl<FVarId, Any>>,
+    out: &mut SmallVec<[Obj<FVarId>; 8]>,
+) {
+    let n = args.len();
+    for i in 0..n {
+        if let LcnfArgView::Fvar(fv) = args.get(i).unwrap().view() {
+            let id = fv.fvar_id();
+            if !name_set_contains(used, id) {
+                out.push(id.to_owned());
+            }
+        }
+    }
+}
+
+#[inline]
+fn collect_missing_pure_let_value(
+    val: Ref<'_, LcnfLetValue>,
+    used: Ref<'_, TreeImpl<FVarId, Any>>,
+    out: &mut SmallVec<[Obj<FVarId>; 8]>,
+) {
+    match val.view() {
+        LcnfLetValueView::Lit(_) | LcnfLetValueView::Erased => {}
+        LcnfLetValueView::Proj(p) => {
+            let id = p.struct_();
+            if !name_set_contains(used, id) {
+                out.push(id.to_owned());
+            }
+        }
+        LcnfLetValueView::Const(c) => collect_missing_pure_args(c.args(), used, out),
+        LcnfLetValueView::Fvar(f) => {
+            let id = f.fvar_id();
+            if !name_set_contains(used, id) {
+                out.push(id.to_owned());
+            }
+            collect_missing_pure_args(f.args(), used, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_missing_pure_code(
+    root: Ref<'_, LcnfCode>,
+    used: Ref<'_, TreeImpl<FVarId, Any>>,
+    out: &mut SmallVec<[Obj<FVarId>; 8]>,
+) {
+    let mut stack: SmallVec<[Ref<'_, LcnfCode>; 16]> = SmallVec::new();
+    stack.push(root);
+    while let Some(code) = stack.pop() {
+        match code.view() {
+            LcnfCodeView::Let(c) => {
+                collect_missing_pure_let_value(c.decl().value(), used, out);
+                stack.push(c.k());
+            }
+            LcnfCodeView::Fun(c) => {
+                stack.push(c.k());
+                stack.push(c.decl().value());
+            }
+            LcnfCodeView::Jp(c) => {
+                stack.push(c.k());
+                stack.push(c.decl().value());
+            }
+            LcnfCodeView::Return(r) => {
+                let id = r.fvar_id();
+                if !name_set_contains(used, id) {
+                    out.push(id.to_owned());
+                }
+            }
+            LcnfCodeView::Unreach(_) => {}
+            LcnfCodeView::Jmp(j) => {
+                let id = j.fvar_id();
+                if !name_set_contains(used, id) {
+                    out.push(id.to_owned());
+                }
+                collect_missing_pure_args(j.args(), used, out);
+            }
+            LcnfCodeView::Cases(c) => {
+                let cs = c.cases();
+                let discr = cs.discr();
+                if !name_set_contains(used, discr) {
+                    out.push(discr.to_owned());
+                }
+                let alts = cs.alts();
+                for i in 0..alts.len() {
+                    match alts.get(i).unwrap().view() {
+                        LcnfAltView::Alt(a) => stack.push(a.code()),
+                        LcnfAltView::CtorAlt(a) => stack.push(a.code()),
+                        LcnfAltView::Default(a) => stack.push(a.code()),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn insert_fvars_into_used_tree(
     mut used: Obj<TreeImpl<FVarId, Any>>,
     fvars: SmallVec<[Obj<FVarId>; 8]>,
 ) -> R<Obj<TreeImpl<FVarId, Any>>> {
-    if fvars.len() <= 4 {
-        for fv in fvars {
+    if fvars.len() == 1 {
+        let fv = fvars.into_iter().next().unwrap();
+        if !name_set_contains(used.borrow(), fv.borrow()) {
             used = name_set_insert_obj(used, fv)?;
+        }
+    } else if fvars.len() <= 4 {
+        for fv in fvars {
+            if !name_set_contains(used.borrow(), fv.borrow()) {
+                used = name_set_insert_obj(used, fv)?;
+            }
         }
     } else {
         let mut seen: FxHashSet<usize> = FxHashSet::default();
         for fv in fvars {
-            if seen.insert(fv.borrow().addr()) {
+            if seen.insert(fv.borrow().addr()) && !name_set_contains(used.borrow(), fv.borrow()) {
                 used = name_set_insert_obj(used, fv)?;
             }
         }
@@ -3337,33 +3548,33 @@ fn flush_used_fvars<C: Core>(
 
 lean_rt::prim! {
     fn lcnf_simp_mark_used_let_value[C: Core](rt: MetaHost<C>) for lean_rt::overrides::LcnfSimpMarkUsedLetValue => (val, _s_ctx, s_st, _d_ctx, _c_ctx, _c_st, _core_ctx, _core_st, _w) -> Obj<EstOut<Any, Any, Any>> {
-        let mut fvars: SmallVec<[Obj<FVarId>; 8]> = SmallVec::new();
-        collect_used_pure_let_value(val.borrow(), &mut fvars);
-        flush_used_fvars(rt, s_st, fvars)
+        let mut missing: SmallVec<[Obj<FVarId>; 8]> = SmallVec::new();
+        s_st.with_value(rt, |st| collect_missing_pure_let_value(val.borrow(), st.used(), &mut missing));
+        flush_used_fvars(rt, s_st, missing)
     }
 }
 
 lean_rt::prim! {
     fn lcnf_simp_mark_used_let_decl[C: Core](rt: MetaHost<C>) for lean_rt::overrides::LcnfSimpMarkUsedLetDecl => (decl, _s_ctx, s_st, _d_ctx, _c_ctx, _c_st, _core_ctx, _core_st, _w) -> Obj<EstOut<Any, Any, Any>> {
-        let mut fvars: SmallVec<[Obj<FVarId>; 8]> = SmallVec::new();
-        collect_used_pure_let_value(decl.borrow().value(), &mut fvars);
-        flush_used_fvars(rt, s_st, fvars)
+        let mut missing: SmallVec<[Obj<FVarId>; 8]> = SmallVec::new();
+        s_st.with_value(rt, |st| collect_missing_pure_let_value(decl.borrow().value(), st.used(), &mut missing));
+        flush_used_fvars(rt, s_st, missing)
     }
 }
 
 lean_rt::prim! {
     fn lcnf_simp_mark_used_code[C: Core](rt: MetaHost<C>) for lean_rt::overrides::LcnfSimpMarkUsedCode => (code, _s_ctx, s_st, _d_ctx, _c_ctx, _c_st, _core_ctx, _core_st, _w) -> Obj<EstOut<Any, Any, Any>> {
-        let mut fvars: SmallVec<[Obj<FVarId>; 8]> = SmallVec::new();
-        collect_used_pure_code(code.borrow(), &mut fvars);
-        flush_used_fvars(rt, s_st, fvars)
+        let mut missing: SmallVec<[Obj<FVarId>; 8]> = SmallVec::new();
+        s_st.with_value(rt, |st| collect_missing_pure_code(code.borrow(), st.used(), &mut missing));
+        flush_used_fvars(rt, s_st, missing)
     }
 }
 
 lean_rt::prim! {
     fn lcnf_simp_mark_used_fun_decl[C: Core](rt: MetaHost<C>) for lean_rt::overrides::LcnfSimpMarkUsedFunDecl => (decl, _s_ctx, s_st, _d_ctx, _c_ctx, _c_st, _core_ctx, _core_st, _w) -> Obj<EstOut<Any, Any, Any>> {
-        let mut fvars: SmallVec<[Obj<FVarId>; 8]> = SmallVec::new();
-        collect_used_pure_code(decl.borrow().value(), &mut fvars);
-        flush_used_fvars(rt, s_st, fvars)
+        let mut missing: SmallVec<[Obj<FVarId>; 8]> = SmallVec::new();
+        s_st.with_value(rt, |st| collect_missing_pure_code(decl.borrow().value(), st.used(), &mut missing));
+        flush_used_fvars(rt, s_st, missing)
     }
 }
 
@@ -4211,6 +4422,209 @@ pub(super) fn pure_proj_inst_chain_is_const<C: Core>(
         }
         true
     })
+}
+
+/// Check whether `start` is a let-decl whose `.proj` chain reaches a `.const`, returning `start`'s type
+/// (`Some(Some(ty))`), `Some(None)` if the chain cannot reach `.const`, or `None` if `start` is not a let-decl.
+pub(super) fn pure_proj_inst_start_type_if_const<C: Core>(
+    rt: &Rt<MetaHost<C>>,
+    c_st: Ref<'_, StRef<CompilerMState>>,
+    start: Ref<'_, FVarId>,
+) -> Option<Option<Obj<Expr>>> {
+    c_st.with_value(rt, |st| {
+        let lets = st.lctx().let_decls_pure();
+        let first = fvar_hashmap_find(lets, start)?;
+        let ty = first.type_().to_owned();
+        let mut cur_val = first.value();
+        for _ in 0..64 {
+            match cur_val.view() {
+                LcnfLetValueView::Const(_) => return Some(Some(ty)),
+                LcnfLetValueView::Proj(p) => {
+                    let Some(d) = fvar_hashmap_find(lets, p.struct_()) else {
+                        return Some(None);
+                    };
+                    cur_val = d.value();
+                }
+                _ => return Some(None),
+            }
+        }
+        Some(Some(ty))
+    })
+}
+
+/// Follow `.proj` links from `fvar_id` in `c_st.lctx.let_decls_pure`, pushing each index onto `projs`,
+/// until reaching a `.const (declName, us, args)` (`Some(...)`) or failing (`None`).
+pub(super) fn pure_follow_proj_chain_to_const<C: Core>(
+    rt: &Rt<MetaHost<C>>,
+    c_st: Ref<'_, StRef<CompilerMState>>,
+    start: Ref<'_, FVarId>,
+    projs: &mut SmallVec<[usize; 4]>,
+) -> Option<(Obj<Name>, Obj<List<Level>>, Obj<Array<LcnfArg>>)> {
+    c_st.with_value(rt, |st| {
+        let lets = st.lctx().let_decls_pure();
+        let mut cur = start;
+        loop {
+            let d = fvar_hashmap_find(lets, cur)?;
+            match d.value().view() {
+                LcnfLetValueView::Proj(p) => {
+                    let idx = p.idx().to_machine::<usize>()?;
+                    projs.push(idx);
+                    cur = p.struct_();
+                }
+                LcnfLetValueView::Const(c) => {
+                    return Some((c.decl_name().to_owned(), c.us().to_owned(), c.args().to_owned()));
+                }
+                _ => return None,
+            }
+        }
+    })
+}
+
+/// Native `LCNF.mkLetDeclErased` for pure phase, updating `core_st.ngen` and `c_st.{nextIdx, lctx}`.
+pub(super) fn mk_let_decl_erased_pure<C: Core>(
+    rt: &mut Rt<MetaHost<C>>,
+    c_st: Ref<'_, StRef<CompilerMState>>,
+    core_st: Ref<'_, StRef<CoreState>>,
+) -> R<Option<Obj<LcnfLetDecl>>> {
+    let Some((ngen_prefix, ngen_idx)) = core_st.with_value(rt, |st| {
+        let ng = st.ngen();
+        Some((ng.name_prefix().to_owned(), ng.idx().to_machine::<u64>()?))
+    }) else {
+        return Ok(None);
+    };
+    let Some(next_idx) = c_st.with_value(rt, |st| st.next_idx().to_machine::<u64>()) else {
+        return Ok(None);
+    };
+    let (Some(next_g), Some(next_b)) = (ngen_idx.checked_add(1), next_idx.checked_add(1)) else {
+        return Ok(None);
+    };
+    let binder_name = lean_rt::name::mk_num(Obj::<Name>::of_str("_x"), next_idx);
+    let fvar_id = lean_rt::name::mk_num(ngen_prefix, ngen_idx);
+    let idx_h = fvar_hash_index(fvar_id.borrow());
+    let ty = terms::mk_const(rt, Obj::<Name>::of_str("lcErased"), Obj::list_of(std::iter::empty::<Obj<Level>>()))?;
+    let decl = Obj::<LcnfLetDecl>::new(fvar_id.clone(), binder_name, ty, Obj::<LcnfLetValue>::erased());
+    commit_internalize_states(rt, 0, next_g, next_b, Vec::new(), vec![(idx_h, fvar_id, decl.clone())], Vec::new(), c_st, core_st)?;
+    Ok(Some(decl))
+}
+
+/// Erase a `Code .pure` (optional) and a slice of `CodeDecl .pure` from `c_st.lctx` in one batch.
+pub(super) fn erase_pure_code_and_decls<C: Core>(
+    rt: &mut Rt<MetaHost<C>>,
+    code: Option<Ref<'_, LcnfCode>>,
+    decls: &[Obj<LcnfCodeDecl>],
+    c_st: Ref<'_, StRef<CompilerMState>>,
+) -> R<()> {
+    let mut batch = LCtxEraseBatch::default();
+    if let Some(c) = code {
+        batch.erase_code(c);
+    }
+    for cd in decls {
+        match cd.borrow().view() {
+            LcnfCodeDeclView::Let(d) => batch.lets.push(d.decl().fvar_id().to_owned()),
+            LcnfCodeDeclView::Fun(d) => batch.erase_fun_decl(d.decl()),
+            LcnfCodeDeclView::Jp(d) => batch.erase_fun_decl(d.decl()),
+            _ => {}
+        }
+    }
+    apply_lctx_erase_and_upsert(rt, c_st, 0, batch, Vec::new(), Vec::new(), Vec::new())
+}
+
+/// Fused `instantiateValueLevelParams` + `betaReduce params code args (mustInline := true)` for `inlineProjInst?`:
+/// runs `Internalizer` directly with `params -> args` substitution (no temporary Lean `HashMapRaw`!) and updates
+/// `s_st.fun_decl_info_map` via `fun_decl_info_update_impl`.
+pub(super) fn beta_reduce_inline_proj<C: Core>(
+    rt: &mut Rt<MetaHost<C>>,
+    params: Ref<'_, Array<LcnfParam>>,
+    code: Ref<'_, LcnfCode>,
+    args: Ref<'_, Array<LcnfArg>>,
+    level_params: Ref<'_, List<Name>>,
+    us: Ref<'_, List<Level>>,
+    s_st: Ref<'_, StRef<lean_rt::views::LcnfSimpState>>,
+    c_st: Ref<'_, StRef<CompilerMState>>,
+    core_st: Ref<'_, StRef<CoreState>>,
+) -> R<Option<Obj<LcnfCode>>> {
+    let Some((ngen_prefix, ngen_idx)) = core_st.with_value(rt, |st| {
+        let ng = st.ngen();
+        Some((ng.name_prefix().to_owned(), ng.idx().to_machine::<u64>()?))
+    }) else {
+        return Ok(None);
+    };
+    let Some(next_idx) = c_st.with_value(rt, |st| st.next_idx().to_machine::<u64>()) else {
+        return Ok(None);
+    };
+    let old_params_obj = c_st.with_value(rt, |st| st.lctx().params_pure().to_owned());
+    let has_levels = level_params.uncons().is_some() && us.uncons().is_some();
+    let n = params.len().min(args.len());
+    let mut new_subst: Vec<(u64, usize, Obj<FVarId>, Obj<LcnfArg>)> = Vec::with_capacity(n);
+    let mut subst_by_name: HashTable<usize> = HashTable::with_capacity(n);
+    for i in 0..n {
+        let p_fv = params.get(i).unwrap().fvar_id();
+        let arg = args.get(i).unwrap().to_owned();
+        let h = lean_rt::name::hash(p_fv);
+        if let Some(&pos) = subst_by_name.find(h, |&j| {
+            let k = new_subst[j].2.borrow();
+            k.same(p_fv) || lean_rt::name::eq(k, p_fv)
+        }) {
+            new_subst[pos].3 = arg;
+        } else {
+            let pos = new_subst.len();
+            new_subst.push((h, 0, p_fv.to_owned(), arg));
+            let ns = &new_subst;
+            subst_by_name.insert_unique(h, pos, |&j| ns[j].0);
+        }
+    }
+    let (res, ngen_idx, next_idx, new_params, new_lets, new_funs) = {
+        let mut intr = Internalizer {
+            pu: 0,
+            unique_idents: false,
+            ngen_prefix,
+            ngen_idx,
+            next_idx,
+            old_subst: None,
+            old_subst_size: 0,
+            old_params: Some(old_params_obj.borrow()),
+            level_subst: has_levels.then_some((level_params, us)),
+            new_subst,
+            subst_by_name,
+            new_params: Vec::new(),
+            new_param_by_name: HashTable::new(),
+            new_lets: Vec::new(),
+            new_funs: Vec::new(),
+            any_expr: None,
+            erased_expr: None,
+        };
+        let res = intr.internalize_code(rt, code)?;
+        (res, intr.ngen_idx, intr.next_idx, intr.new_params, intr.new_lets, intr.new_funs)
+    };
+    drop(old_params_obj);
+    let Some(new_code) = res else {
+        return Ok(None);
+    };
+    commit_internalize_states(rt, 0, ngen_idx, next_idx, new_params, new_lets, new_funs, c_st, core_st)?;
+    let empty = Obj::<HashMapRaw<FVarId, lean_rt::views::LcnfFunDeclInfo>>::new(
+        Obj::small(0),
+        Obj::array_of((0..8).map(|_| Obj::<AssocList<FVarId, lean_rt::views::LcnfFunDeclInfo>>::nil())),
+    );
+    let old_map = s_st.modify(rt, |st| {
+        let mut sm = st.into_mut();
+        let m = sm.replace_fun_decl_info_map(empty);
+        (sm.into_obj(), m)
+    })?;
+    let erased_map = old_map.erase().downcast::<HashMapRaw<FVarId, Any>>().expect("FunDeclInfoMap shape");
+    let (final_map, upd_ok) = match fun_decl_info_update_impl(rt, erased_map, new_code.borrow(), true, c_st) {
+        Ok(updated) => (updated, true),
+        Err(orig) => (orig, false),
+    };
+    let typed_map = final_map.erase().downcast::<HashMapRaw<FVarId, lean_rt::views::LcnfFunDeclInfo>>().expect("FunDeclInfoMap shape");
+    s_st.modify(rt, |st| {
+        let mut sm = st.into_mut();
+        sm.set_fun_decl_info_map(typed_map);
+        (sm.into_obj(), ())
+    })?;
+    if !upd_ok {
+        return Ok(None);
+    }
+    Ok(Some(new_code))
 }
 
 pub(super) fn pure_lctx_fvar_type<C: Core>(
@@ -7968,6 +8382,238 @@ fn is_name_simple(n: Ref<'_, Name>, s: &[u8]) -> bool {
     matches!(n.view(), NameView::Str(x) if matches!(x.pre().view(), NameView::Anonymous) && x.str().bytes() == s)
 }
 
+fn instantiate_pure_params_levels<C: Core>(
+    rt: &mut Rt<MetaHost<C>>,
+    ps_arr: Ref<'_, Array<LcnfParam>>,
+    lps: Ref<'_, List<Name>>,
+    us: Ref<'_, List<Level>>,
+) -> R<Obj<Array<LcnfParam>>> {
+    let n = ps_arr.len();
+    let mut out: SmallVec<[Obj<LcnfParam>; 8]> = SmallVec::with_capacity(n);
+    let mut changed = false;
+    for i in 0..n {
+        let p = ps_arr.get(i).unwrap();
+        let nty = super::terms::levels::instantiate_list::<C, false>(rt, p.type_(), lps, us)?;
+        if nty.borrow().same(p.type_()) {
+            out.push(p.to_owned());
+        } else {
+            changed = true;
+            out.push(Obj::<LcnfParam>::new(p.fvar_id().to_owned(), p.binder_name().to_owned(), nty, p.borrow()));
+        }
+    }
+    if !changed {
+        return Ok(ps_arr.to_owned());
+    }
+    Ok(Obj::array_of(out.into_iter()))
+}
+
+fn instantiate_pure_args_levels<C: Core>(
+    rt: &mut Rt<MetaHost<C>>,
+    args: Ref<'_, Array<LcnfArg>>,
+    lps: Ref<'_, List<Name>>,
+    us: Ref<'_, List<Level>>,
+) -> R<Obj<Array<LcnfArg>>> {
+    let n = args.len();
+    let mut out: SmallVec<[Obj<LcnfArg>; 8]> = SmallVec::with_capacity(n);
+    let mut changed = false;
+    for i in 0..n {
+        let a = args.get(i).unwrap();
+        if let LcnfArgView::Type(t) = a.view() {
+            let ne = super::terms::levels::instantiate_list::<C, false>(rt, t.expr(), lps, us)?;
+            if ne.borrow().same(t.expr()) {
+                out.push(a.to_owned());
+            } else {
+                changed = true;
+                out.push(Obj::<LcnfArg>::type_(ne));
+            }
+        } else {
+            out.push(a.to_owned());
+        }
+    }
+    if !changed {
+        return Ok(args.to_owned());
+    }
+    Ok(Obj::array_of(out.into_iter()))
+}
+
+fn instantiate_pure_let_value_levels<C: Core>(
+    rt: &mut Rt<MetaHost<C>>,
+    val: Ref<'_, LcnfLetValue>,
+    lps: Ref<'_, List<Name>>,
+    us: Ref<'_, List<Level>>,
+) -> R<Obj<LcnfLetValue>> {
+    match val.view() {
+        LcnfLetValueView::Const(c) => {
+            let nvs = super::terms::levels::instantiate_level_list(rt, c.us(), lps, us)?;
+            let nargs = instantiate_pure_args_levels(rt, c.args(), lps, us)?;
+            if nvs.borrow().same(c.us()) && nargs.borrow().same(c.args()) {
+                Ok(val.to_owned())
+            } else {
+                Ok(Obj::<LcnfLetValue>::const_(c.decl_name().to_owned(), nvs, nargs))
+            }
+        }
+        LcnfLetValueView::Fvar(f) => {
+            let nargs = instantiate_pure_args_levels(rt, f.args(), lps, us)?;
+            if nargs.borrow().same(f.args()) {
+                Ok(val.to_owned())
+            } else {
+                Ok(Obj::<LcnfLetValue>::fvar(f.fvar_id().to_owned(), nargs))
+            }
+        }
+        _ => Ok(val.to_owned()),
+    }
+}
+
+fn instantiate_pure_fun_decl_levels<C: Core>(
+    rt: &mut Rt<MetaHost<C>>,
+    fd: Ref<'_, LcnfFunDecl>,
+    lps: Ref<'_, List<Name>>,
+    us: Ref<'_, List<Level>>,
+) -> R<Obj<LcnfFunDecl>> {
+    let nty = super::terms::levels::instantiate_list::<C, false>(rt, fd.type_(), lps, us)?;
+    let nps = instantiate_pure_params_levels(rt, fd.params(), lps, us)?;
+    let nval = instantiate_pure_code_levels(rt, fd.value(), lps, us)?;
+    if nty.borrow().same(fd.type_()) && nps.borrow().same(fd.params()) && nval.borrow().same(fd.value()) {
+        Ok(fd.to_owned())
+    } else {
+        Ok(Obj::<LcnfFunDecl>::new(fd.fvar_id().to_owned(), fd.binder_name().to_owned(), nps, nty, nval))
+    }
+}
+
+fn instantiate_pure_code_levels<C: Core>(
+    rt: &mut Rt<MetaHost<C>>,
+    mut cur: Ref<'_, LcnfCode>,
+    lps: Ref<'_, List<Name>>,
+    us: Ref<'_, List<Level>>,
+) -> R<Obj<LcnfCode>> {
+    enum Step<'a> {
+        Let(Ref<'a, LcnfCode>, Obj<LcnfLetDecl>),
+        Fun(Ref<'a, LcnfCode>, Obj<LcnfFunDecl>),
+        Jp(Ref<'a, LcnfCode>, Obj<LcnfFunDecl>),
+    }
+    let mut stack: Vec<Step<'_>> = Vec::new();
+    let mut tail = loop {
+        match cur.view() {
+            LcnfCodeView::Let(x) => {
+                let d = x.decl();
+                let nty = super::terms::levels::instantiate_list::<C, false>(rt, d.type_(), lps, us)?;
+                let nval = instantiate_pure_let_value_levels(rt, d.value(), lps, us)?;
+                let nd = if nty.borrow().same(d.type_()) && nval.borrow().same(d.value()) {
+                    d.to_owned()
+                } else {
+                    Obj::<LcnfLetDecl>::new(d.fvar_id().to_owned(), d.binder_name().to_owned(), nty, nval)
+                };
+                stack.push(Step::Let(cur, nd));
+                cur = x.k();
+            }
+            LcnfCodeView::Fun(x) => {
+                let nd = instantiate_pure_fun_decl_levels(rt, x.decl(), lps, us)?;
+                stack.push(Step::Fun(cur, nd));
+                cur = x.k();
+            }
+            LcnfCodeView::Jp(x) => {
+                let nd = instantiate_pure_fun_decl_levels(rt, x.decl(), lps, us)?;
+                stack.push(Step::Jp(cur, nd));
+                cur = x.k();
+            }
+            LcnfCodeView::Cases(x) => {
+                let c = x.cases();
+                let nty = super::terms::levels::instantiate_list::<C, false>(rt, c.result_type(), lps, us)?;
+                let alts = c.alts();
+                let mut nalts: SmallVec<[Obj<LcnfAlt>; 4]> = SmallVec::with_capacity(alts.len());
+                let mut alts_changed = false;
+                for i in 0..alts.len() {
+                    let alt = alts.get(i).unwrap();
+                    match alt.view() {
+                        LcnfAltView::Default(a) => {
+                            let nk = instantiate_pure_code_levels(rt, a.code(), lps, us)?;
+                            if nk.borrow().same(a.code()) {
+                                nalts.push(alt.to_owned());
+                            } else {
+                                alts_changed = true;
+                                nalts.push(Obj::<LcnfAlt>::default(nk));
+                            }
+                        }
+                        LcnfAltView::Alt(a) => {
+                            let nps = instantiate_pure_params_levels(rt, a.params(), lps, us)?;
+                            let nk = instantiate_pure_code_levels(rt, a.code(), lps, us)?;
+                            if nps.borrow().same(a.params()) && nk.borrow().same(a.code()) {
+                                nalts.push(alt.to_owned());
+                            } else {
+                                alts_changed = true;
+                                nalts.push(Obj::<LcnfAlt>::alt(a.ctor_name().to_owned(), nps, nk));
+                            }
+                        }
+                        LcnfAltView::CtorAlt(a) => {
+                            let nk = instantiate_pure_code_levels(rt, a.code(), lps, us)?;
+                            if nk.borrow().same(a.code()) {
+                                nalts.push(alt.to_owned());
+                            } else {
+                                alts_changed = true;
+                                nalts.push(Obj::<LcnfAlt>::ctor_alt(a.info().to_owned(), nk));
+                            }
+                        }
+                    }
+                }
+                if !alts_changed && nty.borrow().same(c.result_type()) {
+                    break cur.to_owned();
+                }
+                let nalts_arr = if alts_changed { Obj::array_of(nalts.into_iter()) } else { alts.to_owned() };
+                break Obj::<LcnfCode>::cases(Obj::<LcnfCases>::new(
+                    c.type_name().to_owned(),
+                    nty,
+                    c.discr().to_owned(),
+                    nalts_arr,
+                ));
+            }
+            LcnfCodeView::Jmp(x) => {
+                let nargs = instantiate_pure_args_levels(rt, x.args(), lps, us)?;
+                if nargs.borrow().same(x.args()) {
+                    break cur.to_owned();
+                }
+                break Obj::<LcnfCode>::jmp(x.fvar_id().to_owned(), nargs);
+            }
+            LcnfCodeView::Unreach(x) => {
+                let nty = super::terms::levels::instantiate_list::<C, false>(rt, x.type_(), lps, us)?;
+                if nty.borrow().same(x.type_()) {
+                    break cur.to_owned();
+                }
+                break Obj::<LcnfCode>::unreach(nty);
+            }
+            _ => break cur.to_owned(),
+        }
+    };
+    for step in stack.into_iter().rev() {
+        tail = match step {
+            Step::Let(orig, nd) => {
+                let LcnfCodeView::Let(x) = orig.view() else { unreachable!() };
+                if nd.borrow().same(x.decl()) && tail.borrow().same(x.k()) {
+                    orig.to_owned()
+                } else {
+                    Obj::<LcnfCode>::let_(nd, tail)
+                }
+            }
+            Step::Fun(orig, nd) => {
+                let LcnfCodeView::Fun(x) = orig.view() else { unreachable!() };
+                if nd.borrow().same(x.decl()) && tail.borrow().same(x.k()) {
+                    orig.to_owned()
+                } else {
+                    Obj::<LcnfCode>::fun(nd, tail)
+                }
+            }
+            Step::Jp(orig, nd) => {
+                let LcnfCodeView::Jp(x) = orig.view() else { unreachable!() };
+                if nd.borrow().same(x.decl()) && tail.borrow().same(x.k()) {
+                    orig.to_owned()
+                } else {
+                    Obj::<LcnfCode>::jp(nd, tail)
+                }
+            }
+        };
+    }
+    Ok(tail)
+}
+
 #[inline]
 fn name_ends_with_override(n: Ref<'_, Name>) -> bool {
     matches!(n.view(), NameView::Str(x) if x.str().bytes() == b"_override")
@@ -8043,13 +8689,10 @@ lean_rt::prim! {
                     return Ok(none_res());
                 }
                 let sig = decl.to_signature();
-                if phase == 0 {
-                    let Some(is_inst) = super::env::is_instance_in_env(rt, env.borrow(), sig.name())? else {
-                        return rt.fallback_fn((e, s_ctx, s_st, d_ctx, c_ctx, c_st, core_ctx, core_st, w));
-                    };
-                    if is_inst || name_ends_with_override(sig.name()) {
-                        return Ok(none_res());
-                    }
+                let params = sig.params();
+                // Cheap O(1) rejections before hitting `is_instance_in_env`:
+                if !s_ctx.config().inline_partial() && args.len() < params.len() {
+                    return Ok(none_res());
                 }
                 let should_inline = match inline_attr {
                     Some(LcnfInlineAttributeKindView::AlwaysInline)
@@ -8066,9 +8709,16 @@ lean_rt::prim! {
                 if !should_inline {
                     return Ok(none_res());
                 }
-                let params = sig.params();
-                if !s_ctx.config().inline_partial() && args.len() < params.len() {
-                    return Ok(none_res());
+                if phase == 0 {
+                    if name_ends_with_override(sig.name()) {
+                        return Ok(none_res());
+                    }
+                    let Some(is_inst) = super::env::is_instance_in_env(rt, env.borrow(), sig.name())? else {
+                        return rt.fallback_fn((e, s_ctx, s_st, d_ctx, c_ctx, c_st, core_ctx, core_st, w));
+                    };
+                    if is_inst {
+                        return Ok(none_res());
+                    }
                 }
                 if is_if_reduce {
                     let Some(param_idx) = decl_is_cases_on_param(params, code) else {
@@ -8097,9 +8747,16 @@ lean_rt::prim! {
                         return Ok(none_res());
                     }
                 }
-                if c.us().uncons().is_some() && sig.level_params().uncons().is_some() {
-                    return rt.fallback_fn((e, s_ctx, s_st, d_ctx, c_ctx, c_st, core_ctx, core_st, w));
-                }
+                let (inst_params, inst_code, inst_type) = if c.us().uncons().is_some() && sig.level_params().uncons().is_some() {
+                    let ps = sig.level_params();
+                    let us = c.us();
+                    let ip = instantiate_pure_params_levels(rt, params, ps, us)?;
+                    let ic = instantiate_pure_code_levels(rt, code, ps, us)?;
+                    let it = super::terms::levels::instantiate_list::<C, false>(rt, sig.type_(), ps, us)?;
+                    (ip, ic, it)
+                } else {
+                    (params.to_owned(), code.to_owned(), sig.type_().to_owned())
+                };
                 let mut inc_ok = true;
                 s_st.modify(rt, |st| {
                     if let Some(cur) = st.borrow().inline().to_machine::<u64>() {
@@ -8116,9 +8773,9 @@ lean_rt::prim! {
                 }
                 let info = Obj::<LcnfInlineCandidateInfo>::new(
                     false,
-                    params.to_owned(),
-                    code.to_owned(),
-                    sig.type_().to_owned(),
+                    inst_params,
+                    inst_code,
+                    inst_type,
                     args.to_owned(),
                     is_if_reduce,
                     decl.recursive(),
