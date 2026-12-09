@@ -2409,6 +2409,9 @@ impl<C: Core> Elab<C> {
                     }
                 }
             }
+            // Restore `saved` before descending so each `have` value is simplified in its own
+            // outer context without itself or later telescope binders in scope (Lean's `simpHaveTelescopeAux`).
+            self.m.set_lctx(saved);
             let r = self.simp_have_aux(ctx, &xs, &decls, &fixed, &used, body, body_ty, u, 0)?;
             if !r.modified {
                 return Ok(SRes::same(e));
@@ -2478,7 +2481,10 @@ impl<C: Core> Elab<C> {
         }
         if fixed[i] {
             let v2 = self.dsimp(ctx, v)?;
-            let rb = self.with_new_lemmas(ctx, &[x], |me, ctx| me.simp_have_aux(ctx, xs, decls, fixed, used, body, body_ty, u, i + 1))?;
+            let prev_lctx = self.m.push_existing_local(self.m.fvar_id(x));
+            let rb = self.with_new_lemmas(ctx, &[x], |me, ctx| me.simp_have_aux(ctx, xs, decls, fixed, used, body, body_ty, u, i + 1));
+            self.m.set_lctx(prev_lctx);
+            let rb = rb?;
             let (el, tl, il) = (lam(self, rb.expr), lam(self, rb.ty), lam(self, rb.init));
             let expr = self.m.st().app(el, v2);
             let ty = self.m.st().app(tl, v2);
@@ -2499,7 +2505,10 @@ impl<C: Core> Elab<C> {
             Some(p) => p,
             None => self.mk_const_app("Eq.refl", &[lt], &[t, v2]),
         };
-        let rb = self.with_new_lemmas(ctx, &[x], |me, ctx| me.simp_have_aux(ctx, xs, decls, fixed, used, body, body_ty, u, i + 1))?;
+        let prev_lctx = self.m.push_existing_local(self.m.fvar_id(x));
+        let rb = self.with_new_lemmas(ctx, &[x], |me, ctx| me.simp_have_aux(ctx, xs, decls, fixed, used, body, body_ty, u, i + 1));
+        self.m.set_lctx(prev_lctx);
+        let rb = rb?;
         let (el, il) = (lam(self, rb.expr), lam(self, rb.init));
         let expr = self.m.st().app(el, v2);
         let ty = rb.ty;

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # `lake update` through leap (lake mode) of a root package and its local dependency, both configured by `lakefile.lean`,
-# from a fresh copy (no Lake configuration cache, sources the user cache has not seen), then `leap build Dep smoke`,
+# from a fresh copy in an isolated HOME (empty user and Lake configuration caches), then `leap build Dep smoke`,
 # `leap exe smoke`, `leap test` and `leap lint`, on the checkout's own toolchain set (`deps/leap/NAME`, NAME what
 # `leapmeta-key.py dir HEAD` names): it passes when they succeed, the manifest lists the dependency, the program prints
 # `smoke 42`, `leap exe` builds nothing `leap build` built, the drivers print what they were given, and a package over
@@ -13,14 +13,19 @@ scratch=${SCRATCH:-$HOME/code/leap-scratch}
 leap=$repo/elab/target/release/leap-elab
 name=$(cd "$repo" && python3 -B bench/remote/leapmeta-key.py dir HEAD)
 [[ $name =~ ^[0-9a-f]{64}$ ]] || { echo "leapmeta-key.py dir HEAD: not a set name: $name" >&2; exit 2; }
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+# Isolate the user cache (~/.cache/leap) to this run so earlier runs on the VM cannot satisfy Top from cache
+# and this test leaves no throwaway entries in the host cache.
+export ELAN_HOME=${ELAN_HOME:-$HOME/.elan}
+export RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}
+export CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}
+export HOME=$work/home
+unset LEAP_BUILD_CACHE
 base=$HOME/.cache/leap/toolchains/$LEAN_ELAN
 mkdir -p "$(dirname "$base")"
 ln -s "$scratch/deps/leap/$name" "$base.$$" && mv -T "$base.$$" "$base"
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
 cp -r "$here/root" "$here/dep" "$work/"
-# Sources of this run alone: every module is built, none taken from the user cache.
-for f in "$work"/dep/Dep.lean "$work"/root/Root.lean "$work"/root/Main.lean; do echo "-- run $$ $(date +%s%N)" >> "$f"; done
 cd "$work/root"
 unset LEAN_PATH LEAP_LEAN_PATH
 # `lake update` through leap (lake mode): Lake resolves the root's dependency and writes the manifest.
