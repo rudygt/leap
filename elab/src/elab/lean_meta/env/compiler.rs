@@ -86,10 +86,13 @@ impl Entries {
         let len = array.array_size();
         if len == 0 { return None; }
         if len <= 8 {
+            let target = name.downcast::<lean::Name>().expect("a Lean.Name");
+            let th = lean_rt::name::hash(target);
             for i in 0..len {
                 let entry = array.array_get(i);
                 let sig = if signature { entry } else { entry.field(0) };
-                if lean_rt::name::name_quick_cmp(sig.field(0), name).is_eq() {
+                let k = sig.field(0);
+                if k.same(name) || (super::name_raw_hash(k) == th && lean_rt::name::eq(k.downcast::<lean::Name>().expect("a Lean.Name"), target)) {
                     return Some(entry.to_owned());
                 }
             }
@@ -112,10 +115,13 @@ impl Entries {
         let len = array.array_size();
         if len == 0 { return None; }
         if len <= 8 {
+            let target = name.downcast::<lean::Name>().expect("a Lean.Name");
+            let th = lean_rt::name::hash(target);
             for i in 0..len {
                 let entry = array.array_get(i);
                 let sig = if signature { entry } else { entry.field(0) };
-                if lean_rt::name::name_quick_cmp(sig.field(0), name).is_eq() {
+                let k = sig.field(0);
+                if k.same(name) || (super::name_raw_hash(k) == th && lean_rt::name::eq(k.downcast::<lean::Name>().expect("a Lean.Name"), target)) {
                     return Some(entry.to_owned());
                 }
             }

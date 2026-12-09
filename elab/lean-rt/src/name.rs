@@ -78,6 +78,7 @@ pub fn hash(n: Ref<'_, Name>) -> u64 {
 /// Lean's `Name.quickCmp`: hash first, then components from the last component to the prefix.
 #[inline(always)]
 pub fn name_quick_cmp(a: Ref<'_>, b: Ref<'_>) -> std::cmp::Ordering {
+    if a.same(b) { return std::cmp::Ordering::Equal; }
     quick_cmp(a.downcast::<Name>().expect("a Lean.Name"), b.downcast::<Name>().expect("a Lean.Name"))
 }
 

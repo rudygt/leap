@@ -666,10 +666,19 @@ impl BoundConstants {
 /// its bindings lack the name, and besides the engine's lookup state that `Core::find_revision` stamps and `added_at`
 /// (whose bindings, outside the map's, hide a name from it); an entry made under another stamp is stale. An entry
 /// retains its name, so that its address names it, the bindings and its answer.
+/// Hash for `FindMemo`'s table: mixes Lean's cached 64-bit `Name.hash` with `public`.
+#[inline(always)]
+fn find_memo_hash(name_hash: u64, public: bool) -> u64 {
+    (name_hash ^ (u64::from(public) * 0x9e37_79b9_7f4a_7c15)).wrapping_mul(0x517c_c1b7_2722_0a95)
+}
+
 struct FindMemo {
-    /// Exact map from `(name, public)` to index in `entries`; keys borrow `entries[i].name`.
-    index: FxHashMap<(NameKey, bool), usize>,
+    /// Indices into `entries`, keyed by `(entries[i].name, public)`.
+    index: hashbrown::HashTable<usize>,
     entries: Vec<FindEntry>,
+    /// Direct-mapped cache of `(name_addr, entry_index)` keyed by `((addr >> 4) ^ public) & 255`.
+    /// Valid because `entries[i].name` retains its `Obj<lean::Name>` until overwritten or cleared.
+    recent: Box<[std::cell::Cell<(usize, usize)>; 256]>,
     stamp: Option<FindStamp>,
     /// The number of stamps so far: the entries made under the current one have it.
     generation: u64,
@@ -682,7 +691,7 @@ struct FindStamp {
 }
 
 struct FindEntry {
-    name: State,
+    name: Obj<lean::Name>,
     bindings: Bindings,
     gen_and_public: u64,
     value: State,
@@ -699,11 +708,22 @@ enum Form { Info, Val, Async }
 
 impl Default for FindMemo {
     fn default() -> Self {
-        Self { index: FxHashMap::default(), entries: Vec::new(), stamp: None, generation: 0 }
+        Self {
+            index: hashbrown::HashTable::new(),
+            entries: Vec::new(),
+            recent: Box::new(std::array::from_fn(|_| std::cell::Cell::new((0, 0)))),
+            stamp: None,
+            generation: 0,
+        }
     }
 }
 
 impl FindMemo {
+    #[inline(always)]
+    fn recent_slot(&self, addr: usize, public: bool) -> &std::cell::Cell<(usize, usize)> {
+        &self.recent[((addr >> 4) ^ usize::from(public)) & 255]
+    }
+
     /// Whether the current stamp is the engine's lookup state, with bindings `added_at`.
     fn stamped(&self, found: &crate::meta::Found, revision: crate::meta::FindRevision, added_at: &Bindings) -> bool {
         self.stamp.as_ref().is_some_and(|s| std::rc::Rc::ptr_eq(&s.found, found) && s.revision == revision && s.added_at.ptr_eq(added_at))
@@ -719,36 +739,72 @@ impl FindMemo {
     /// The slot of the entry of `name`, `bindings` and `public` made under `generation`.
     #[inline]
     fn get(&self, name: Ref<'_>, bindings: &Bindings, public: bool, generation: u64) -> Option<usize> {
-        let &i = self.index.get(&(NameKey::from_any(name), public))?;
-        let e = &self.entries[i];
+        let addr = name.addr();
         let key = (generation << 1) | u64::from(public);
+        let slot = self.recent_slot(addr, public);
+        let (cached_addr, cached_i) = slot.get();
+        if cached_addr == addr {
+            let e = &self.entries[cached_i];
+            return (e.gen_and_public == key && e.bindings.ptr_eq(bindings)).then_some(cached_i);
+        }
+        let typed = name.downcast::<lean::Name>().expect("a Lean.Name");
+        let pub_bit = u64::from(public);
+        let h = find_memo_hash(lean_rt::name::hash(typed), public);
+        let &i = self.index.find(h, |&i| {
+            let e = &self.entries[i];
+            (e.gen_and_public & 1) == pub_bit && lean_rt::name::eq(e.name.borrow(), typed)
+        })?;
+        let e = &self.entries[i];
+        if e.name.borrow().same(typed) {
+            slot.set((addr, i));
+        }
         (e.gen_and_public == key && e.bindings.ptr_eq(bindings)).then_some(i)
     }
 
     /// Enter `value`: the slot of its entry.
     fn insert(&mut self, name: Ref<'_>, bindings: &Bindings, public: bool, generation: u64, value: State) -> usize {
-        let kept = State::of(name);
-        let key = (NameKey::from_any(name), public);
-        let gen_and_public = (generation << 1) | u64::from(public);
-        let entry = FindEntry { name: kept, bindings: bindings.clone(), gen_and_public, value, forms: [None, None, None] };
-        if let Some(i) = self.index.remove(&(NameKey::from_any(name), public)) {
+        let typed = name.downcast::<lean::Name>().expect("a Lean.Name");
+        let addr = typed.addr();
+        let pub_bit = u64::from(public);
+        let h = find_memo_hash(lean_rt::name::hash(typed), public);
+        let gen_and_public = (generation << 1) | pub_bit;
+        let entry = FindEntry { name: typed.to_owned(), bindings: bindings.clone(), gen_and_public, value, forms: [None, None, None] };
+        let idx = if let Some(&i) = self.index.find(h, |&i| {
+            let e = &self.entries[i];
+            (e.gen_and_public & 1) == pub_bit && lean_rt::name::eq(e.name.borrow(), typed)
+        }) {
+            let old_addr = self.entries[i].name.borrow().addr();
+            if old_addr != addr {
+                let old_slot = self.recent_slot(old_addr, public);
+                if old_slot.get().0 == old_addr {
+                    old_slot.set((0, 0));
+                }
+            }
             self.entries[i] = entry;
-            self.index.insert(key, i);
             i
         } else {
             let i = self.entries.len();
             self.entries.push(entry);
-            self.index.insert(key, i);
+            let entries = &self.entries;
+            self.index.insert_unique(h, i, |&j| {
+                let e = &entries[j];
+                find_memo_hash(lean_rt::name::hash(e.name.borrow()), (e.gen_and_public & 1) != 0)
+            });
             i
-        }
+        };
+        self.recent_slot(addr, public).set((addr, idx));
+        idx
     }
 
     fn clear(&mut self) {
+        for c in self.recent.iter() {
+            c.set((0, 0));
+        }
         self.index.clear();
         self.entries.clear();
         if self.entries.capacity() > 4096 {
             self.entries.shrink_to(0);
-            self.index.shrink_to(0);
+            self.index.shrink_to(0, |_| 0);
         }
         self.stamp = None;
     }
@@ -4029,8 +4085,8 @@ pub(super) fn imported_constant_map<'a, C: Core>(rt: &mut Rt<H<C>>, consts: Ref<
 #[derive(Default)]
 pub struct Found {
     persistent: FxHashSet<usize>,
-    /// Each name retained (8 B/bucket, keyed by `NameKey` hash/equality).
-    built: hashbrown::HashTable<State>,
+    /// Each name retained (8 B/bucket, keyed by `Name` hash/equality).
+    built: hashbrown::HashTable<Obj<lean::Name>>,
     recent: RecentNames,
 }
 
@@ -4080,9 +4136,9 @@ impl Found {
             return false;
         }
         let key = NameRef::from_any(name);
-        let Some(k) = self.built.find(name_ref_hash(key), |s| NameRef::from_any(s.ref_handle()) == key) else { return false; };
+        let Some(k) = self.built.find(name_ref_hash(key), |s| lean_rt::name::eq(s.borrow(), key.0)) else { return false; };
         // A built name equal to a retained one is another object: only the retained ones' addresses stay valid.
-        if k.ref_handle().same(name) {
+        if k.borrow().erase().same(name) {
             slot.set(name.addr());
         }
         true
@@ -4097,10 +4153,10 @@ impl Found {
             let h = name_ref_hash(key);
             if let hashbrown::hash_table::Entry::Vacant(e) = self.built.entry(
                 h,
-                |s| NameRef::from_any(s.ref_handle()) == key,
-                |s| name_ref_hash(NameRef::from_any(s.ref_handle())),
+                |s| lean_rt::name::eq(s.borrow(), key.0),
+                |s| name_ref_hash(NameRef(s.borrow())),
             ) {
-                e.insert(State::of(name));
+                e.insert(key.0.to_owned());
                 self.recent.slot(name).set(name.addr());
             }
         }
@@ -9838,12 +9894,24 @@ fn search_declaration_entries(entries: Ref<'_>, name: Ref<'_>, keys: Declaration
         return Lookup::Imported(None);
     }
     // Array.binSearchAux uses inclusive endpoints, including its choice among equal keys.
+    let name_typed = name.downcast::<lean::Name>().expect("a Lean.Name");
+    let nh = lean_rt::name::hash(name_typed);
     let (mut lo, mut hi) = (0, n - 1);
     loop {
         let mid = lo + (hi - lo) / 2;
         let entry = entries.array_get(mid);
         let key = if matches!(keys, DeclarationKeys::Names) { entry } else { entry.field(0) };
-        match lean_rt::name::name_quick_cmp(key, name) {
+        let ord = if key.same(name) {
+            std::cmp::Ordering::Equal
+        } else {
+            match name_raw_hash(key).cmp(&nh) {
+                std::cmp::Ordering::Equal => {
+                    lean_rt::name::quick_cmp_same_hash(key.downcast::<lean::Name>().expect("a Lean.Name"), name_typed)
+                }
+                ord => ord,
+            }
+        };
+        match ord {
             std::cmp::Ordering::Less => {
                 if mid == hi { return Lookup::Imported(None); }
                 lo = mid + 1;
@@ -9903,6 +9971,7 @@ fn local_state<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>, env: Env<'_>, async_mod
 
 /// The value of `key` (borrowed) in a `NameMap` or `NameSet` (borrowed): the size-balanced tree `(size, key, value,
 /// left, right)` in `Name.quickCmp` order.
+#[inline(always)]
 fn name_raw_hash(n: Ref<'_>) -> u64 {
     if n.is_scalar() { 1723 } else { n.scalar_field::<u64>(2, 0) }
 }
@@ -9983,8 +10052,21 @@ fn parser_trie_contains(mut node: Ref<'_>, bytes: &[u8]) -> bool {
 }
 
 fn name_tree_find<'a>(mut tree: Ref<'a>, key: Ref<'_>) -> Option<Ref<'a>> {
+    let key_typed = key.downcast::<lean::Name>().expect("a Lean.Name");
+    let kh = lean_rt::name::hash(key_typed);
     while !tree.is_scalar() {
-        match lean_rt::name::name_quick_cmp(key, tree.field(1)) {
+        let node_key = tree.field(1);
+        let ord = if key.same(node_key) {
+            std::cmp::Ordering::Equal
+        } else {
+            match kh.cmp(&name_raw_hash(node_key)) {
+                std::cmp::Ordering::Equal => {
+                    lean_rt::name::quick_cmp_same_hash(key_typed, node_key.downcast::<lean::Name>().expect("a Lean.Name"))
+                }
+                ord => ord,
+            }
+        };
+        match ord {
             std::cmp::Ordering::Less => tree = tree.field(3),
             std::cmp::Ordering::Greater => tree = tree.field(4),
             std::cmp::Ordering::Equal => return Some(tree.field(2)),
