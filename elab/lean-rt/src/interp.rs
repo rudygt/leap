@@ -74,6 +74,8 @@ enum Entry<H: Host> {
     ConstShared(u64),
     /// Native code, through its adapter.
     Native(crate::native::NativeFn),
+    /// Cranelift-JITted code.
+    Jit(crate::jit::JitFn),
 }
 
 /// Imported constant values after their initializers have run in the owner runtime.
@@ -946,6 +948,7 @@ pub struct Rt<H: Host> {
     pub(crate) background_tasks: Vec<crate::tasks::Completion<H>>,
     /// Native code, once loaded.
     pub(crate) native: Option<Box<crate::native::State>>,
+    pub(crate) jit: Option<Box<crate::jit::Jit>>,
     /// Compiled native code for host-overridden functions and `_redArg` expansions, used by [`Rt::call_ir`].
     pub(crate) fallback_native: FxHashMap<u32, crate::native::NativeFn>,
     /// Prepared code kept across runs ([`Rt::open_prepared`]).
@@ -962,7 +965,7 @@ pub struct Rt<H: Host> {
 
 impl<H: Host> Rt<H> {
     pub fn new(host: H) -> Self {
-        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Vec::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None }
+        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Vec::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, jit: crate::jit::Jit::from_env(), fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None }
     }
 
     /// Replace the temporary cold-load name hash map with a compact imported `FunctionIndex` and trim slack.
@@ -1386,6 +1389,17 @@ impl<H: Host> Rt<H> {
     #[inline]
     pub(crate) fn call_from_native(&mut self, f: u32, args: &[u64]) -> R<u64> {
         #[cfg(not(feature = "rc-check"))]
+        if !self.trace && self.profile.is_none() {
+            if let Entry::Jit(jf) = self.entry[f as usize] {
+                return self.call_jit(jf, args);
+            }
+            if let Entry::Ir(code) = self.entry[f as usize] {
+                if let Some(jf) = self.jit_tick(f, code) {
+                    return self.call_jit(jf, args);
+                }
+            }
+        }
+        #[cfg(not(feature = "rc-check"))]
         if let Entry::Prim(pf, mut owned) = self.entry[f as usize]
             && !self.trace && self.profile.is_none()
         {
@@ -1425,6 +1439,97 @@ impl<H: Host> Rt<H> {
             return Some(n);
         }
         None
+    }
+
+    /// The JITted function of `f` if its entry dispatches directly to Cranelift-JITted code.
+    #[inline(always)]
+    pub(crate) fn jit_entry(&self, f: u32) -> Option<crate::jit::JitFn> {
+        #[cfg(not(feature = "rc-check"))]
+        if let Some(&Entry::Jit(jf)) = self.entry.get(f as usize) {
+            return Some(jf);
+        }
+        None
+    }
+
+    pub(crate) fn call_constant_from_jit(&mut self, f: u32) -> R<u64> {
+        match self.entry[f as usize] {
+            Entry::Const(v) => Ok(v),
+            Entry::ConstShared(v) => {
+                unsafe { Ref::from_word(v) }.retain_n(1);
+                Ok(v)
+            }
+            _ => self.call(f, &[]),
+        }
+    }
+
+    pub(crate) fn partial_application_from_jit(&mut self, f: u32, args: &[u64]) -> R<u64> {
+        if self.arity(f).is_none() {
+            H::resolve(self, f)?;
+        }
+        self.partial_application(f, args)
+    }
+
+    pub(crate) fn record_taken_ref(&mut self, addr: usize, val: usize) {
+        self.taken.insert(addr, val);
+    }
+
+    #[cfg(not(feature = "rc-check"))]
+    #[inline(always)]
+    fn jit_tick(&mut self, f: u32, code: &'static Prog) -> Option<crate::jit::JitFn> {
+        if self.jit.is_none() || self.trace || self.profile.is_some() {
+            return None;
+        }
+        let should = self.jit.as_mut().unwrap().should_compile(f, code);
+        if !should {
+            return None;
+        }
+        self.jit_compile_cold(f, code)
+    }
+
+    #[cfg(not(feature = "rc-check"))]
+    #[cold]
+    #[inline(never)]
+    fn jit_compile_cold(&mut self, f: u32, code: &'static Prog) -> Option<crate::jit::JitFn> {
+        let mut jit = self.jit.take()?;
+        let name = self.name_of(f);
+        let jf = {
+            let entry = &self.entry;
+            let fns = &self.fns;
+            jit.compile::<H>(
+                f,
+                &name,
+                code,
+                |g| {
+                    if g == f {
+                        return crate::jit::CalleeInfo::SelfCall;
+                    }
+                    match entry.get(g as usize).copied() {
+                        Some(Entry::Jit(ptr)) => crate::jit::CalleeInfo::Jit(ptr),
+                        Some(Entry::Native(nf)) => crate::jit::CalleeInfo::Native(nf),
+                        _ => crate::jit::CalleeInfo::Other,
+                    }
+                },
+                |g| match entry.get(g as usize).copied() {
+                    Some(Entry::Const(v)) => Some((v, false)),
+                    Some(Entry::ConstShared(v)) => Some((v, true)),
+                    _ => None,
+                },
+                |g| {
+                    if (g as usize) < fns.len() {
+                        fns[g as usize].head.as_ref().map(|h| h.params.len())
+                    } else {
+                        None
+                    }
+                },
+            )
+        };
+        self.jit = Some(jit);
+        if let Some(ptr) = jf {
+            if matches!(self.entry[f as usize], Entry::Ir(_)) {
+                self.entry[f as usize] = Entry::Jit(ptr);
+            }
+        }
+        jf
     }
 
     /// Whether `f`'s value is computed and cached (a constant).
@@ -2149,10 +2254,18 @@ impl<H: Host> Rt<H> {
                 if let Some(n) = fun.native && !self.trace {
                     return self.call_native(n, args);
                 }
+                #[cfg(not(feature = "rc-check"))]
+                if let Entry::Jit(jf) = self.entry[f as usize] && !self.trace && self.profile.is_none() {
+                    return self.call_jit(jf, args);
+                }
                 if self.trace {
                     eprintln!("[ir] {} {:x?}", fun.name.to_string(), args);
                 }
                 let code = self.code(f);
+                #[cfg(not(feature = "rc-check"))]
+                if let Some(jf) = self.jit_tick(f, code) {
+                    return self.call_jit(jf, args);
+                }
                 self.enter(f, code, args)
             }
         }
@@ -2185,6 +2298,12 @@ impl<H: Host> Rt<H> {
     }
 
     /// Run `f`'s flattened body on arguments `args`, in a new frame.
+    #[cfg(test)]
+    pub(crate) fn enter_for_bench(&mut self, f: u32, code: &'static Prog, args: &[u64]) -> R<u64> {
+        self.fns[f as usize].code = Some(code);
+        self.entry[f as usize] = Entry::Ir(code);
+        self.enter(f, code, args)
+    }
     fn enter(&mut self, f: u32, code: &'static Prog, args: &[u64]) -> R<u64> {
         let base = self.frames.len();
         let fp = self.stack.frame(code, 0)?;
@@ -2368,7 +2487,13 @@ impl<H: Host> Rt<H> {
         #[cfg(not(feature = "rc-check"))]
         // SAFETY: `g` is a registered function id in `self.entry`.
         match unsafe { *self.entry.get_unchecked(g as usize) } {
+            Entry::Jit(jf) if !self.trace && self.profile.is_none() => {
+                return unsafe { with_vals(fp, a, |vs| self.call_jit(jf, vs)) };
+            }
             Entry::Ir(p) if !self.trace => {
+                if let Some(jf) = self.jit_tick(g, p) {
+                    return unsafe { with_vals(fp, a, |vs| self.call_jit(jf, vs)) };
+                }
                 if let Some(pr) = &mut self.profile { pr.call(&self.frames); }
                 let nfp = self.stack.frame(p, 0)?;
                 for (i, &y) in a.iter().enumerate() {
@@ -2702,6 +2827,11 @@ impl<H: Host> Rt<H> {
                     if let Entry::Ir(q) = entry_of!(g)
                         && !self.trace
                     {
+                        if let Some(jf) = self.jit_tick(g, q) {
+                            let v = unsafe { with_vals(fp, sl!(a, n), |vs| self.call_jit(jf, vs)) }?;
+                            return_value!(v);
+                            continue;
+                        }
                         if let Some(pr) = &mut self.profile { pr.call(&self.frames); }
                         // Arguments can overlap the replacement frame. Its return words remain below fp.
                         // SAFETY: `sl!(a, n)` indices lie in `fp`; `nfp` has room for `q.np == n` arguments.
@@ -2726,6 +2856,11 @@ impl<H: Host> Rt<H> {
                     if let Entry::Ir(q) = ent
                         && !self.trace
                     {
+                        if let Some(jf) = self.jit_tick(g, q) {
+                            let v = unsafe { with_vals(fp, sl!(a, n), |vs| self.call_jit(jf, vs)) }?;
+                            wr!(x, v);
+                            continue;
+                        }
                         if let Some(pr) = &mut self.profile { pr.call(&self.frames); }
                         let nfp = self.stack.frame(q, RET)?;
                         // SAFETY: `nfp` has room for `n` parameters and `sl!(a, n)` indices lie in `fp`.
@@ -3044,9 +3179,19 @@ impl<H: Host> Rt<H> {
         if !self.trace && self.profile.is_none() {
             // SAFETY: `f` is a registered function id in `self.entry`.
             match unsafe { *self.entry.get_unchecked(f as usize) } {
+                Entry::Jit(jf) => {
+                    let metered = self.meter_switch(1);
+                    let result = self.call_jit(jf, args);
+                    self.meter_switch(metered);
+                    return result;
+                }
                 Entry::Ir(code) => {
                     let metered = self.meter_switch(1);
-                    let result = self.enter(f, code, args);
+                    let result = if let Some(jf) = self.jit_tick(f, code) {
+                        self.call_jit(jf, args)
+                    } else {
+                        self.enter(f, code, args)
+                    };
                     self.meter_switch(metered);
                     return result;
                 }

@@ -119,6 +119,9 @@ impl NativeFn {
     pub(crate) fn direct(self) -> u64 {
         self.direct as u64
     }
+    pub(crate) fn adapter(self) -> Adapter {
+        self.adapter
+    }
 }
 
 pub type Adapter = unsafe extern "C" fn(*mut NativeCtx, *const (), *const u64) -> u64;
@@ -527,7 +530,7 @@ impl SlotName {
 ///
 /// # Safety
 /// `ctx` is the context native code was entered with ([`Rt::call_native`]), whose `rt` is the innermost live runtime.
-unsafe fn rt<'a, H: Host>(ctx: *mut NativeCtx) -> &'a mut Rt<H> {
+pub(crate) unsafe fn rt<'a, H: Host>(ctx: *mut NativeCtx) -> &'a mut Rt<H> {
     // SAFETY: the caller's.
     unsafe { &mut *((*ctx).rt.get() as *mut Rt<H>) }
 }
@@ -544,7 +547,7 @@ fn raise<H: Host>(rt: &mut Rt<H>, t: Trap) -> u64 {
 
 /// The word native code gets from a runtime call: its value, or 0 after raising its trap. A call with an object result
 /// (never 0) shows a trap by its result alone, so a value never comes with the trap flag set.
-fn ok<H: Host>(rt: &mut Rt<H>, r: Result<u64, Trap>) -> u64 {
+pub(crate) fn ok<H: Host>(rt: &mut Rt<H>, r: Result<u64, Trap>) -> u64 {
     match r {
         Ok(v) => {
             debug_assert_eq!(rt.native.as_ref().expect("native state").ctx.trapped.get(), 0, "a runtime call's value with a trap raised");
@@ -573,16 +576,22 @@ pub(super) unsafe extern "C" fn n_apply<H: Host>(ctx: *mut NativeCtx, c: Obj, ar
             && let Some((fun, arity, fixed)) = c.borrow().closure_info()
             && fixed + a.len() == arity
             && arity <= 16
-            && let Some(nf) = rt.native_entry(fun)
         {
-            let mut buf = [0u64; 16];
-            if fixed == 0 {
-                if c.is_exclusive() { c.del(); } else { drop(c); }
-            } else {
-                c.take_closure_captures(&mut buf[..fixed]);
+            let native = rt.native_entry(fun);
+            let jit = if native.is_none() { rt.jit_entry(fun) } else { None };
+            if native.is_some() || jit.is_some() {
+                let mut buf = [0u64; 16];
+                if fixed == 0 {
+                    if c.is_exclusive() { c.del(); } else { drop(c); }
+                } else {
+                    c.take_closure_captures(&mut buf[..fixed]);
+                }
+                buf[fixed..arity].copy_from_slice(a);
+                if let Some(nf) = native {
+                    return (nf.adapter)(ctx, nf.direct, buf.as_ptr());
+                }
+                return (jit.unwrap())(ctx, buf.as_ptr());
             }
-            buf[fixed..arity].copy_from_slice(a);
-            return (nf.adapter)(ctx, nf.direct, buf.as_ptr());
         }
         let r = rt.apply_words(c, a).map(|v| v.into_raw() as u64);
         (rt, r)
@@ -677,14 +686,14 @@ pub(super) unsafe extern "C" fn n_free_cell(o: u64) {
     unsafe { free_cell(std::ptr::with_exposed_provenance_mut(o as usize)) }
 }
 
-pub(super) unsafe extern "C" fn n_ext_tag<H: Host>(ctx: *mut NativeCtx, o: Ref<'_>) -> u64 {
+pub(crate) unsafe extern "C" fn n_ext_tag<H: Host>(ctx: *mut NativeCtx, o: Ref<'_>) -> u64 {
     // SAFETY: native code's context.
     let rt = unsafe { rt::<H>(ctx) };
     let r = H::ext_tag(rt, o).map(|t| t as u64);
     ok(rt, r)
 }
 
-pub(super) unsafe extern "C" fn n_ext_proj<H: Host>(ctx: *mut NativeCtx, o: Ref<'_>, i: u64) -> u64 {
+pub(crate) unsafe extern "C" fn n_ext_proj<H: Host>(ctx: *mut NativeCtx, o: Ref<'_>, i: u64) -> u64 {
     // SAFETY: native code's context.
     let rt = unsafe { rt::<H>(ctx) };
     let r = H::ext_proj(rt, o, i as usize).map(|v| v.addr() as u64);
@@ -760,6 +769,29 @@ impl<H: Host> Rt<H> {
                 (*ctx).trapped.set(0);
                 let st = self.native.as_mut().expect("native state");
                 return Err(st.trap.take().unwrap_or_else(|| Trap("trap in native code".into())));
+            }
+            Ok(r)
+        }
+    }
+
+    pub(crate) fn call_jit(&mut self, f: crate::jit::JitFn, args: &[u64]) -> Result<u64, Trap> {
+        let context = H::cell_context(self) as *const usize;
+        if self.native.is_none() {
+            self.native = Some(super::State::new::<H>());
+        }
+        let ctx = std::rc::Rc::as_ptr(&self.native.as_ref().expect("native state").ctx) as *mut NativeCtx;
+        let me = self as *mut Rt<H> as *mut ();
+        // SAFETY: `f` is Cranelift-compiled SystemV code taking `(*mut NativeCtx, *const u64) -> u64`.
+        unsafe {
+            let outer = (*ctx).rt.replace(me);
+            let outer_context = (*ctx).cell_context.replace(context);
+            let r = f(ctx, args.as_ptr());
+            (*ctx).rt.set(outer);
+            (*ctx).cell_context.set(outer_context);
+            if (*ctx).trapped.get() != 0 {
+                (*ctx).trapped.set(0);
+                let st = self.native.as_mut().expect("native state");
+                return Err(st.trap.take().unwrap_or_else(|| Trap("trap in JIT code".into())));
             }
             Ok(r)
         }
