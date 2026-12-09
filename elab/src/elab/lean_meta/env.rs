@@ -2802,6 +2802,9 @@ impl<'a> Env<'a> {
     /// Whether it elaborates for export (`Environment.isExporting`); a kernel environment does not.
     #[inline(always)]
     pub(super) fn exporting(self) -> bool { self.full() && self.env.scalar_field::<u8>(8, 0) != 0 }
+    /// Whether this environment uses the Lean module system (`env.header.isModule`).
+    #[inline(always)]
+    pub(super) fn is_module(self) -> bool { self.kernel.field(5).scalar_field::<u8>(7, 4) != 0 }
 }
 
 /// The extension states of the checked kernel environment of `env` (borrowed), waiting for it.
@@ -4364,6 +4367,22 @@ fn indexed_public_constant<C: Core>(h: &mut H<C>, n: Name) -> Option<State> {
     Some(o)
 }
 
+
+pub(super) fn base_type_cache_get<C: Core>(
+    rt: &mut Rt<H<C>>,
+    key: (Name, usize, usize, crate::meta::FindRevision, bool),
+    decl_name: Name,
+) -> Option<crate::expr::Expr> {
+    rt.host.exts.compiler_entries.base_type_cache_get(key, decl_name)
+}
+
+pub(super) fn base_type_cache_insert<C: Core>(
+    rt: &mut Rt<H<C>>,
+    decl_name: Name,
+    ty: crate::expr::Expr,
+) {
+    rt.host.exts.compiler_entries.base_type_cache_insert(decl_name, ty);
+}
 
 pub(super) use maps::is_class_in_env;
 
@@ -10883,6 +10902,23 @@ fn imported_value<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>, env: Env<'_>, name: 
         Lookup::Imported(None) => Some(Obj::scalar(0)),
         Lookup::Local | Lookup::Lean => None,
     })
+}
+
+/// Look up `name` in `MapDeclarationExtension` `ext` at `checked_env` (level 0, default async mode).
+/// Returns `Ok(Some(opt_val))` when answered natively (where `opt_val` is Lean `Option α`), or `Ok(None)` when Lean fallback is needed.
+pub(super) fn map_decl_ext_find<C: Core>(
+    rt: &mut Rt<H<C>>,
+    ext: Ref<'_>,
+    checked_env: Env<'_>,
+    name: Ref<'_>,
+) -> R<Option<Obj>> {
+    let async_mode = default_async_mode(ext);
+    match declaration_entry(rt, ext, checked_env, name, 0, DeclarationKeys::SortedPairs)? {
+        Lookup::Imported(Some(entry)) => Ok(Some(entry_value(&entry))),
+        Lookup::Imported(None) => Ok(Some(Obj::scalar(0))),
+        Lookup::Local => local_find(rt, ext, checked_env, name, async_mode, |s| s),
+        Lookup::Lean => Ok(None),
+    }
 }
 
 lean_rt::prim! {

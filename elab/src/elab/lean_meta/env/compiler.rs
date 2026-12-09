@@ -70,6 +70,10 @@ pub(super) struct Entries {
     impure_sig_ext: Option<Ref<'static>>,
     ir_decl_map_ext: Option<Ref<'static>>,
     pub(super) instance_pext: Option<Ref<'static>>,
+    trivial_struct_ext: Option<Ref<'static>>,
+    mono_type_ext: Option<Ref<'static>>,
+    base_type_cache_key: Option<(Name, usize, usize, crate::meta::FindRevision, bool)>,
+    base_type_cache: FxHashMap<Name, crate::expr::Expr>,
 }
 
 impl Entries {
@@ -78,6 +82,25 @@ impl Entries {
         self.arrays.clear();
         self.by_mod.clear();
         self.imported_memo.clear();
+        self.base_type_cache.clear();
+        self.base_type_cache_key = None;
+    }
+
+    pub(super) fn base_type_cache_get(
+        &mut self,
+        key: (Name, usize, usize, crate::meta::FindRevision, bool),
+        decl_name: Name,
+    ) -> Option<crate::expr::Expr> {
+        if self.base_type_cache_key != Some(key) {
+            self.base_type_cache.clear();
+            self.base_type_cache_key = Some(key);
+            return None;
+        }
+        self.base_type_cache.get(&decl_name).copied()
+    }
+
+    pub(super) fn base_type_cache_insert(&mut self, decl_name: Name, ty: crate::expr::Expr) {
+        self.base_type_cache.insert(decl_name, ty);
     }
 
     fn intern_array(&mut self, arr: Ref<'_>) -> u32 {
@@ -727,4 +750,16 @@ pub(super) fn register<C: Core>(rt: &mut Rt<H<C>>) {
     rt.over_sig(get_impure_sig::<C>());
     rt.over_sig(get_impure_sig_red_arg::<C>());
     rt.over_sig(ir_find_env_decl::<C>());
+}
+
+pub(in crate::elab::lean_meta) fn trivial_struct_ext<C: Core>(rt: &mut Rt<H<C>>) -> R<Ref<'static>> {
+    cached_ext(
+        rt,
+        |e| &mut e.trivial_struct_ext,
+        "_private.Lean.Compiler.LCNF.MonoTypes.0.Lean.Compiler.LCNF.trivialStructureInfoExt",
+    )
+}
+
+pub(in crate::elab::lean_meta) fn mono_type_ext<C: Core>(rt: &mut Rt<H<C>>) -> R<Ref<'static>> {
+    cached_ext(rt, |e| &mut e.mono_type_ext, "Lean.Compiler.LCNF.monoTypeExt")
 }

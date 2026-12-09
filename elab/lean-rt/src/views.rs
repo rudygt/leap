@@ -38085,6 +38085,88 @@ impl Obj<LcnfCtorInfo> {
     pub fn into_mut(self) -> LcnfCtorInfoMut { LcnfCtorInfoMut(self.unshared_obj()) }
 }
 
+/// `Lean.Compiler.LCNF.TrivialStructureInfo`
+pub enum LcnfTrivialStructureInfo {}
+
+impl Shape for LcnfTrivialStructureInfo {
+    #[inline]
+    fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
+        match Ctor::of(o) {
+            Ctor::Heap { tag: 0, objs: 3, size } if size >= 32 => { todo.push::<Name>(o, 0); todo.push::<Nat>(o, 1); todo.push::<Nat>(o, 2); Ok(()) }
+            c => Err(crate::verified::bad_shape("a Lean.Compiler.LCNF.TrivialStructureInfo", c)),
+        }
+    }
+}
+
+impl<'a> Ref<'a, LcnfTrivialStructureInfo> {
+    /// `ctor_name : Lean.Name`
+    #[inline(always)]
+    pub fn ctor_name(self) -> Ref<'a, Name> { unsafe { self.obj_field(0, 3, 0) } }
+    /// `num_params : Nat`
+    #[inline(always)]
+    pub fn num_params(self) -> Ref<'a, Nat> { unsafe { self.obj_field(0, 3, 1) } }
+    /// `field_idx : Nat`
+    #[inline(always)]
+    pub fn field_idx(self) -> Ref<'a, Nat> { unsafe { self.obj_field(0, 3, 2) } }
+}
+
+impl Obj<LcnfTrivialStructureInfo> {
+    /// `Lean.Compiler.LCNF.TrivialStructureInfo.mk`
+    pub fn new(ctor_name: Obj<Name>, num_params: Obj<Nat>, field_idx: Obj<Nat>) -> Self {
+        let mut o = Obj::ctor::<3>(0, [ctor_name.erase(), num_params.erase(), field_idx.erase()], 0);
+        unsafe { o.cast() }
+    }
+}
+
+/// A `Lean.Compiler.LCNF.TrivialStructureInfo.mk`, owned and exclusive: its fields are replaced, updated and set in place.
+pub struct LcnfTrivialStructureInfoMut(Obj<LcnfTrivialStructureInfo>);
+
+impl LcnfTrivialStructureInfoMut {
+    /// The value, borrowed.
+    #[inline(always)]
+    pub fn get(&self) -> Ref<'_, LcnfTrivialStructureInfo> { self.0.borrow() }
+    #[inline(always)]
+    pub fn into_obj(self) -> Obj<LcnfTrivialStructureInfo> { self.0 }
+    /// `ctor_name : Lean.Name`, replaced by `v`: the old value.
+    #[inline(always)]
+    pub fn replace_ctor_name(&mut self, v: Obj<Name>) -> Obj<Name> { unsafe { self.0.replace_field(0, v.erase()).cast() } }
+    /// `ctor_name : Lean.Name`, given to `f`, which gives the new value.
+    #[inline(always)]
+    pub fn update_ctor_name(&mut self, f: impl FnOnce(Obj<Name>) -> Obj<Name>) { unsafe { self.0.update_field(0, |old| f(old.cast()).erase()) } }
+    /// `ctor_name : Lean.Name`, given to `f`, which gives the new value or an error, which drops the whole value.
+    #[inline(always)]
+    pub fn try_update_ctor_name<E>(mut self, f: impl FnOnce(Obj<Name>) -> Result<Obj<Name>, E>) -> Result<Self, E> { unsafe { self.0.try_update_field(0, |old| f(old.cast()).map(Obj::erase))?; } Ok(self) }
+    #[inline(always)]
+    pub fn set_ctor_name(&mut self, v: Obj<Name>) { self.0.set_field(0, v.erase()) }
+    /// `num_params : Nat`, replaced by `v`: the old value.
+    #[inline(always)]
+    pub fn replace_num_params(&mut self, v: Obj<Nat>) -> Obj<Nat> { unsafe { self.0.replace_field(1, v.erase()).cast() } }
+    /// `num_params : Nat`, given to `f`, which gives the new value.
+    #[inline(always)]
+    pub fn update_num_params(&mut self, f: impl FnOnce(Obj<Nat>) -> Obj<Nat>) { unsafe { self.0.update_field(1, |old| f(old.cast()).erase()) } }
+    /// `num_params : Nat`, given to `f`, which gives the new value or an error, which drops the whole value.
+    #[inline(always)]
+    pub fn try_update_num_params<E>(mut self, f: impl FnOnce(Obj<Nat>) -> Result<Obj<Nat>, E>) -> Result<Self, E> { unsafe { self.0.try_update_field(1, |old| f(old.cast()).map(Obj::erase))?; } Ok(self) }
+    #[inline(always)]
+    pub fn set_num_params(&mut self, v: Obj<Nat>) { self.0.set_field(1, v.erase()) }
+    /// `field_idx : Nat`, replaced by `v`: the old value.
+    #[inline(always)]
+    pub fn replace_field_idx(&mut self, v: Obj<Nat>) -> Obj<Nat> { unsafe { self.0.replace_field(2, v.erase()).cast() } }
+    /// `field_idx : Nat`, given to `f`, which gives the new value.
+    #[inline(always)]
+    pub fn update_field_idx(&mut self, f: impl FnOnce(Obj<Nat>) -> Obj<Nat>) { unsafe { self.0.update_field(2, |old| f(old.cast()).erase()) } }
+    /// `field_idx : Nat`, given to `f`, which gives the new value or an error, which drops the whole value.
+    #[inline(always)]
+    pub fn try_update_field_idx<E>(mut self, f: impl FnOnce(Obj<Nat>) -> Result<Obj<Nat>, E>) -> Result<Self, E> { unsafe { self.0.try_update_field(2, |old| f(old.cast()).map(Obj::erase))?; } Ok(self) }
+    #[inline(always)]
+    pub fn set_field_idx(&mut self, v: Obj<Nat>) { self.0.set_field(2, v.erase()) }
+}
+
+impl Obj<LcnfTrivialStructureInfo> {
+    /// The value, exclusive: itself when it is, else a copy sharing its fields.
+    pub fn into_mut(self) -> LcnfTrivialStructureInfoMut { LcnfTrivialStructureInfoMut(self.unshared_obj()) }
+}
+
 /// The constructors these views read, as every compiled use must build them.
 pub const LAYOUTS: &[Layout] = &[
     Layout { name: "Lean.Name.anonymous._impl", cidx: 0, size: 0, usize: 0, ssize: 0 },
@@ -38618,4 +38700,5 @@ pub const LAYOUTS: &[Layout] = &[
     Layout { name: "Lean.Compiler.LCNF.Simp.Context.mk", cidx: 0, size: 4, usize: 0, ssize: 0 },
     Layout { name: "Lean.Compiler.LCNF.Simp.InlineCandidateInfo.mk", cidx: 0, size: 4, usize: 0, ssize: 3 },
     Layout { name: "Lean.Compiler.LCNF.CtorInfo.mk", cidx: 0, size: 5, usize: 0, ssize: 0 },
+    Layout { name: "Lean.Compiler.LCNF.TrivialStructureInfo.mk", cidx: 0, size: 3, usize: 0, ssize: 0 },
 ];

@@ -1381,7 +1381,7 @@ fn code_decl_fvar_id(decl: Ref<'_, LcnfCodeDecl>) -> Ref<'_, FVarId> {
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn is_phm_empty<K, V>(map: Ref<'_, PersistentHashMap<K, V>>) -> bool {
+pub(super) fn is_phm_empty<K, V>(map: Ref<'_, PersistentHashMap<K, V>>) -> bool {
     match map.view() {
         PhmNodeView::Entries(e) => e.es().iter().all(|entry| entry.erase().is_scalar()),
         PhmNodeView::Collision(c) => c.ks().is_empty(),
@@ -4025,6 +4025,60 @@ lean_rt::prim! {
             rt.fallback_fn((pu, decl, c_ctx, c_st, core_ctx, core_st, w))
         }
     }
+}
+
+lean_rt::prim! {
+    fn lcnf_checkpoint[C: Core](rt: MetaHost<C>) for lean_rt::overrides::LcnfCheckpoint => (pu, step_name, decls, should_check, c_ctx, c_st, core_ctx, core_st, w) -> Obj<EstOut<Any, Any, Any>> {
+        if core_ctx.to_cold().options().has_trace() {
+            return rt.fallback_fn((pu, step_name, decls, should_check, c_ctx, c_st, core_ctx, core_st, w));
+        }
+        if !should_check {
+            return Ok(Obj::<EstOut<Any, Any, Any>>::ok(Obj::scalar(0)));
+        }
+        if pu != 0 || c_ctx.config().check_types() {
+            return rt.fallback_fn((pu, step_name, decls, should_check, c_ctx, c_st, core_ctx, core_st, w));
+        }
+        let lctx: Obj<LcnfLCtx> = c_st.with_value(rt, |st| st.lctx().to_owned());
+        let env = core_st.with_value(rt, |st| st.env().to_owned());
+        for decl in decls.iter() {
+            let code = match decl.value().view() {
+                LcnfDeclValueView::Extern(_) => continue,
+                LcnfDeclValueView::Code(c) => c.code().to_owned(),
+            };
+            let mut ctx = PureCheckCtx {
+                lctx: lctx.clone(),
+                env: env.clone(),
+                all: LocalFVarSet::new(),
+                vars: LocalFVarSet::new(),
+                jps: LocalFVarSet::new(),
+                verified_funs: FxHashSet::default(),
+            };
+            if !ctx.check_fun_decl_core(rt, decl.to_signature().params(), code.borrow())? {
+                return rt.fallback_fn((pu, step_name, decls, should_check, c_ctx, c_st, core_ctx, core_st, w));
+            }
+        }
+        Ok(Obj::<EstOut<Any, Any, Any>>::ok(Obj::scalar(0)))
+    }
+}
+
+pub(super) fn pure_lctx_fvar_type<C: Core>(
+    rt: &Rt<MetaHost<C>>,
+    c_st: Ref<'_, StRef<lean_rt::views::CompilerMState>>,
+    fv: Ref<'_, FVarId>,
+) -> Option<Obj<Expr>> {
+    let idx_h = fvar_hash_index(fv);
+    c_st.with_value(rt, |st| {
+        let lctx = st.lctx();
+        if let Some(d) = fvar_hashmap_find_hashed(lctx.let_decls_pure(), fv, idx_h) {
+            Some(d.type_().to_owned())
+        } else if let Some(p) = fvar_hashmap_find_hashed(lctx.params_pure(), fv, idx_h) {
+            Some(p.type_().to_owned())
+        } else if let Some(d) = fvar_hashmap_find_hashed(lctx.fun_decls_pure(), fv, idx_h) {
+            Some(d.type_().to_owned())
+        } else {
+            None
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -10246,6 +10300,8 @@ pub(super) fn register<C: Core>(rt: &mut Rt<MetaHost<C>>) {
     rt.over_sig(lcnf_simp_mark_used_let_value::<C>());
     rt.over_sig(lcnf_decl_elim_dead_vars::<C>());
     rt.over_sig(lcnf_decl_check::<C>());
+    rt.over_sig(lcnf_checkpoint::<C>());
+    super::lcnf_types::register(rt);
     rt.over_sig(lcnf_join_point_extend_go::<C>());
     rt.over_sig(lcnf_decl_float_let_in::<C>());
     rt.over_sig(lcnf_float_let_in::<C>());
