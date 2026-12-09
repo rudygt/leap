@@ -308,6 +308,9 @@ struct Fun<'a> {
     buf: usize,
     /// Where the module's IR image is mapped, and its size.
     image: (usize, usize),
+    /// Variables provably never external across the function (created by ctor/reuse/pap/box, mutated in place, or
+    /// projected beyond any host external layout).
+    always_plain: FxHashSet<u32>,
     /// The variables an enclosing `case` read the tag of as objects of a type the host never represents: their
     /// projections read their fields.
     plain: Vec<u32>,
@@ -487,8 +490,11 @@ impl Fun<'_> {
         let line = self.out[..start].rfind('\n').map_or(0, |i| i + 1);
         self.out[line..start].to_string()
     }
-    /// `proj[i] o`, the host's for an external object: the field an `EXTERNAL_FIELDS` object carries, else the host's
-    /// answer.
+    #[inline]
+    fn is_plain(&self, y: u32) -> bool {
+        self.always_plain.contains(&y) || self.plain.contains(&y)
+    }
+    /// `proj[i] o`, the host's for an external object: `@cold.ext_proj` checks `EXTERNAL_FIELDS` before asking the host.
     fn proj(&mut self, o: &str, i: u32) -> String {
         self.live(o);
         let tg = self.load("i8", o, layout::TAG);
@@ -497,24 +503,6 @@ impl Fun<'_> {
         let (ext, own, done) = (self.l(), self.l(), self.l());
         self.line(&format!("br i1 {c}, label %{ext}, label %{own}, !prof !0"));
         self.begin(&ext);
-        let carried = if (i as usize) < EXTERNAL_FIELD_COUNT {
-            let (check, got, ask) = (self.l(), self.l(), self.l());
-            let other = self.load("i8", o, layout::OTHER);
-            let f = self.t();
-            self.line(&format!("{f} = icmp eq i64 {other}, {EXTERNAL_FIELDS}"));
-            self.line(&format!("br i1 {f}, label %{check}, label %{ask}, !prof !2"));
-            self.begin(&check);
-            let w = self.load("i64", o, layout::EXTERNAL_FIELDS + 8 * i as u64);
-            let known = self.t();
-            self.line(&format!("{known} = icmp ne i64 {w}, 0"));
-            self.line(&format!("br i1 {known}, label %{got}, label %{ask}, !prof !2"));
-            self.begin(&got);
-            self.line(&format!("br label %{done}"));
-            self.begin(&ask);
-            Some((w, got))
-        } else {
-            None
-        };
         let ve = self.cold("ext_proj", "i64", &format!("i64 {o}, i64 {i}")).unwrap();
         self.check();
         let ext_end = self.cur();
@@ -523,14 +511,7 @@ impl Fun<'_> {
         let vo = self.load("i64", o, layout::ctor_word(i as u64));
         self.line(&format!("br label %{done}"));
         self.begin(&done);
-        match carried {
-            None => self.phi((&ve, &ext_end), (&vo, &own)),
-            Some((w, got)) => {
-                let r = self.t();
-                self.line(&format!("{r} = phi i64 [ {ve}, %{ext_end} ], [ {vo}, %{own} ], [ {w}, %{got} ]"));
-                r
-            }
-        }
+        self.phi((&ve, &ext_end), (&vo, &own))
     }
     /// The constructor tag of a value of a type the host never represents (none of [`HOST_CASED`]): the object's
     /// own, or the boxed scalar's.
@@ -564,22 +545,6 @@ impl Fun<'_> {
         let ob_end = self.l();
         self.line(&format!("br i1 {c}, label %{ext}, label %{ob_end}, !prof !0"));
         self.begin(&ext);
-        // An `EXTERNAL_FIELDS` object carries its tag plus one, 0 when the host is to be asked.
-        let (check, got, ask) = (self.l(), self.l(), self.l());
-        let other = self.load("i8", v, layout::OTHER);
-        let fc = self.t();
-        self.line(&format!("{fc} = icmp eq i64 {other}, {EXTERNAL_FIELDS}"));
-        self.line(&format!("br i1 {fc}, label %{check}, label %{ask}, !prof !2"));
-        self.begin(&check);
-        let w = self.load("i64", v, layout::EXTERNAL_TAG);
-        let known = self.t();
-        self.line(&format!("{known} = icmp ne i64 {w}, 0"));
-        self.line(&format!("br i1 {known}, label %{got}, label %{ask}, !prof !2"));
-        self.begin(&got);
-        let tc = self.t();
-        self.line(&format!("{tc} = sub i64 {w}, 1"));
-        self.line(&format!("br label %{done}"));
-        self.begin(&ask);
         let te = self.cold("ext_tag", "i64", &format!("i64 {v}")).unwrap();
         self.check();
         let ext_end = self.cur();
@@ -588,7 +553,7 @@ impl Fun<'_> {
         self.line(&format!("br label %{done}"));
         self.begin(&done);
         let r = self.t();
-        self.line(&format!("{r} = phi i64 [ {ts}, %{sc} ], [ {te}, %{ext_end} ], [ {tg}, %{ob_end} ], [ {tc}, %{got} ]"));
+        self.line(&format!("{r} = phi i64 [ {ts}, %{sc} ], [ {te}, %{ext_end} ], [ {tg}, %{ob_end} ]"));
         r
     }
     /// Raise a trap with message `msg` and return.
@@ -2087,7 +2052,7 @@ impl Fun<'_> {
             }
             Expr::Proj(i, y) => {
                 let o = self.rd(*y);
-                if self.plain.contains(y) {
+                if self.is_plain(*y) {
                     self.live(&o);
                     return self.load("i64", &o, layout::ctor_word(*i as u64));
                 }
@@ -2101,7 +2066,7 @@ impl Fun<'_> {
             Expr::SProj(n, off, y) => {
                 let o = self.rd(*y);
                 self.live(&o);
-                if self.plain.contains(y) {
+                if self.is_plain(*y) {
                     return self.load(scalar_ty(ty), &o, layout::ctor_scalar(*n as u64, *off as u64));
                 }
                 let tg = self.load("i8", &o, layout::TAG);
@@ -2321,7 +2286,7 @@ impl Fun<'_> {
             }
             Term::Case(tid, x, ty, alts) => {
                 let v = self.rd(*x);
-                let plain = ty.is_obj() && !HOST_CASED.contains(&name_string(tid.borrow()).as_str());
+                let plain = ty.is_obj() && (self.is_plain(*x) || !HOST_CASED.contains(&name_string(tid.borrow()).as_str()));
                 let tg = if !ty.is_obj() { v.clone() } else if plain { self.plain_tag(&v) } else { self.obj_tag(&v) };
                 // The first alternative in order that covers a tag, as the interpreter picks it.
                 let mut assigned: Vec<(u32, usize)> = Vec::new();
@@ -2360,6 +2325,56 @@ impl Fun<'_> {
 /// `case` with only a default, which stand for any type. A `case` on any other type reads its object's tag, and the
 /// projections of its alternatives read their fields.
 const HOST_CASED: [&str; 8] = ["Lean.Expr", "Lean.Level", "Lean.SMap", "Std.DHashMap.Raw", "Std.HashMap.Raw", "Lean.AsyncConsts", "obj", "tobj"];
+
+/// Variables in `code` that can never hold a host external object: created by constructor/closure/box expressions,
+/// mutated in place as constructors, or projected beyond any host external layout (`ModuleData` has 5 object fields;
+/// `Expr` has scalar offsets 0 and 8; no host external has `USize` fields).
+fn collect_plain(code: &Code) -> FxHashSet<u32> {
+    let mut jp_params = FxHashSet::default();
+    for jp in &code.jps {
+        for p in &jp.params {
+            jp_params.insert(p.x);
+        }
+    }
+    let mut plain = FxHashSet::default();
+    fn visit(b: &Block, jp_params: &FxHashSet<u32>, plain: &mut FxHashSet<u32>) {
+        for ins in &b.instrs {
+            match ins {
+                Instr::VDecl(x, _, e) => match e {
+                    Expr::Ctor(..) | Expr::Reuse(..) | Expr::Pap(..) | Expr::Box(..) => {
+                        if !jp_params.contains(x) {
+                            plain.insert(*x);
+                        }
+                    }
+                    Expr::Proj(i, y) if *i >= 5 => {
+                        plain.insert(*y);
+                    }
+                    Expr::UProj(_, y) => {
+                        plain.insert(*y);
+                    }
+                    Expr::SProj(n, off, y) if *n > 5 || *off > 8 => {
+                        plain.insert(*y);
+                    }
+                    _ => {}
+                },
+                Instr::Set(x, ..) | Instr::SetTag(x, ..) | Instr::USet(x, ..) | Instr::SSet(x, ..) | Instr::Del(x) => {
+                    plain.insert(*x);
+                }
+                _ => {}
+            }
+        }
+        if let Term::Case(_, _, _, alts) = &*b.term {
+            for (_, _, alt) in alts {
+                visit(alt, jp_params, plain);
+            }
+        }
+    }
+    visit(&code.body, &jp_params, &mut plain);
+    for jp in &code.jps {
+        visit(&jp.body, &jp_params, &mut plain);
+    }
+    plain
+}
 thread_local! {
     /// The trap messages of the function being emitted: global name and bytes.
     static MSGS: std::cell::RefCell<Vec<(String, Vec<u8>)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -2871,15 +2886,71 @@ done:
     }
     // The module's table: made before its code runs and never moved, so its loads are invariant.
     let _ = writeln!(out, "define internal ptr @lean_table(ptr %ctx) alwaysinline nounwind {{\n  %tabs.p = getelementptr i8, ptr %ctx, i64 {TABLES}\n  %tabs = load ptr, ptr %tabs.p, !invariant.load !3\n  %mi = load i64, ptr @modidx, !invariant.load !3\n  %tab.p = getelementptr ptr, ptr %tabs, i64 %mi\n  %tab = load ptr, ptr %tab.p, !invariant.load !3\n  ret ptr %tab\n}}\n");
-    // The runtime's functions native code calls only off its fast paths, through thunks that keep every register but
-    // the result: the fast path around such a call keeps its values in registers it need not save.
+    // The runtime's functions native code calls only off its fast paths, through deduplicated thunks that keep every
+    // register but the result: the fast path around such a call keeps its values in registers it need not save.
     for (name, off, ret, params) in COLD {
+        if name == "ext_proj" {
+            let _ = write!(out, r#"define linkonce_odr hidden preserve_mostcc i64 @cold.ext_proj(ptr %ctx, i64 %p0, i64 %p1) cold noinline nounwind {{
+entry:
+  %ok_i = icmp ult i64 %p1, {EXTERNAL_FIELD_COUNT}
+  br i1 %ok_i, label %chk_oth, label %ask, !prof !2
+chk_oth:
+  %p = inttoptr i64 %p0 to ptr
+  %oth_p = getelementptr i8, ptr %p, i64 {OTHER}
+  %oth = load i8, ptr %oth_p
+  %is_ef = icmp eq i8 %oth, {EXTERNAL_FIELDS}
+  br i1 %is_ef, label %chk_f, label %ask, !prof !2
+chk_f:
+  %off = shl i64 %p1, 3
+  %off2 = add i64 %off, {EXT_FIELDS}
+  %fp = getelementptr i8, ptr %p, i64 %off2
+  %w = load i64, ptr %fp
+  %known = icmp ne i64 %w, 0
+  br i1 %known, label %got, label %ask, !prof !2
+got:
+  ret i64 %w
+ask:
+  %fnp = getelementptr i8, ptr %ctx, i64 {off}
+  %f = load ptr, ptr %fnp
+  %r = call i64 %f(ptr %ctx, i64 %p0, i64 %p1)
+  ret i64 %r
+}}
+
+"#, OTHER = layout::OTHER, EXT_FIELDS = layout::EXTERNAL_FIELDS);
+            continue;
+        }
+        if name == "ext_tag" {
+            let _ = write!(out, r#"define linkonce_odr hidden preserve_mostcc i64 @cold.ext_tag(ptr %ctx, i64 %p0) cold noinline nounwind {{
+entry:
+  %p = inttoptr i64 %p0 to ptr
+  %oth_p = getelementptr i8, ptr %p, i64 {OTHER}
+  %oth = load i8, ptr %oth_p
+  %is_ef = icmp eq i8 %oth, {EXTERNAL_FIELDS}
+  br i1 %is_ef, label %chk_t, label %ask, !prof !2
+chk_t:
+  %tp = getelementptr i8, ptr %p, i64 {EXT_TAG}
+  %w = load i64, ptr %tp
+  %known = icmp ne i64 %w, 0
+  br i1 %known, label %got, label %ask, !prof !2
+got:
+  %tc = sub i64 %w, 1
+  ret i64 %tc
+ask:
+  %fnp = getelementptr i8, ptr %ctx, i64 {off}
+  %f = load ptr, ptr %fnp
+  %r = call i64 %f(ptr %ctx, i64 %p0)
+  ret i64 %r
+}}
+
+"#, OTHER = layout::OTHER, EXT_TAG = layout::EXTERNAL_TAG);
+            continue;
+        }
         let ps: Vec<String> = params.iter().enumerate().map(|(i, t)| format!("{t} %p{i}")).collect();
-        // `alloc_ctor` is the one that takes no context.
+        // `alloc_ctor` and `free_cell` take no context.
         let mut args = ps.clone();
         if name != "alloc_ctor" && name != "free_cell" { args.insert(0, "ptr %ctx".into()); }
         let (bind, value) = if ret == "void" { ("", String::new()) } else { ("%r = ", " %r".to_string()) };
-        let _ = writeln!(out, "define internal preserve_mostcc {ret} @cold.{name}(ptr %ctx{}{}) cold noinline nounwind {{\n  %fp = getelementptr i8, ptr %ctx, i64 {off}\n  %f = load ptr, ptr %fp\n  {bind}call {ret} %f({})\n  ret {ret}{value}\n}}\n",
+        let _ = writeln!(out, "define linkonce_odr hidden preserve_mostcc {ret} @cold.{name}(ptr %ctx{}{}) cold noinline nounwind {{\n  %fp = getelementptr i8, ptr %ctx, i64 {off}\n  %f = load ptr, ptr %fp\n  {bind}call {ret} %f({})\n  ret {ret}{value}\n}}\n",
             if ps.is_empty() { "" } else { ", " }, ps.join(", "), args.join(", "));
     }
     let mut funs = Vec::new();
@@ -2896,7 +2967,8 @@ done:
         // In a library with a hot list, the functions that ran in the measured workloads are laid out together, and the
         // rest are compiled for size.
         let section = if layout.hot.contains(&fname) { " section \"lean_hot\"" } else if layout.hot.is_empty() { "" } else { " optsize" };
-        let mut f = Fun { out: String::from("start:\n"), tmp: 0, label: 0, code, fi, direct: &direct, me: *me, name: fname.clone(), nparams: head.params.len(), nslots, slots: &slots.slots, lits: &mut lits, prims: &mut prims, buf: 0, image, plain: Vec::new(), null: false };
+        let always_plain = collect_plain(code);
+        let mut f = Fun { out: String::from("start:\n"), tmp: 0, label: 0, code, fi, direct: &direct, me: *me, name: fname.clone(), nparams: head.params.len(), nslots, slots: &slots.slots, lits: &mut lits, prims: &mut prims, buf: 0, image, always_plain, plain: Vec::new(), null: false };
         f.block(&code.body);
         for (j, jp) in code.jps.iter().enumerate() {
             f.begin(&format!("jp{j}"));
