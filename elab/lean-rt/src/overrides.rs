@@ -5738,3 +5738,37 @@ impl Signature for LcnfToLcnf {
     fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), args.get(5), args.get(6), ) }
 }
 
+/// `Lean.Compiler.LCNF.toDecl : Lean.Name → Lean.Compiler.LCNF.CompilerM (Lean.Compiler.LCNF.Decl Lean.Compiler.LCNF.Purity.pure)`
+pub enum LcnfToDecl {}
+
+impl ParamAt<0> for LcnfToDecl { type T = Name; }
+impl ParamAt<1> for LcnfToDecl { type T = LcnfCompilerContext; }
+impl ParamAt<2> for LcnfToDecl { type T = StRef<CompilerMState>; }
+impl ParamAt<3> for LcnfToDecl { type T = CoreContext; }
+impl ParamAt<4> for LcnfToDecl { type T = StRef<CoreState>; }
+impl Signature for LcnfToDecl {
+    const NAME: &'static str = "Lean.Compiler.LCNF.toDecl";
+    const SIG: &'static Sig = &Sig { params: &[<Obj<Name> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, LcnfDecl>> as Give>::PASS };
+    type Params<'a> = (Obj<Name>, Ref<'a, LcnfCompilerContext>, Ref<'a, StRef<CompilerMState>>, Ref<'a, CoreContext>, Ref<'a, StRef<CoreState>>, Erased, );
+    type Result = Obj<EstOut<Any, Any, LcnfDecl>>;
+    #[inline(always)]
+    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), args.get(5), ) }
+}
+
+/// `Lean.Compiler.LCNF.Code.cse : Bool → Lean.Compiler.LCNF.Code Lean.Compiler.LCNF.Purity.pure → Lean.Compiler.LCNF.CompilerM (Lean.Compiler.LCNF.Code Lean.Compiler.LCNF.Purity.pure)`
+pub enum LcnfCodeCse {}
+
+impl ParamAt<1> for LcnfCodeCse { type T = LcnfCode; }
+impl ParamAt<2> for LcnfCodeCse { type T = LcnfCompilerContext; }
+impl ParamAt<3> for LcnfCodeCse { type T = StRef<CompilerMState>; }
+impl ParamAt<4> for LcnfCodeCse { type T = CoreContext; }
+impl ParamAt<5> for LcnfCodeCse { type T = StRef<CoreState>; }
+impl Signature for LcnfCodeCse {
+    const NAME: &'static str = "Lean.Compiler.LCNF.Code.cse";
+    const SIG: &'static Sig = &Sig { params: &[<bool as Param>::PASS, <Obj<LcnfCode> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, LcnfCode>> as Give>::PASS };
+    type Params<'a> = (bool, Obj<LcnfCode>, Ref<'a, LcnfCompilerContext>, Ref<'a, StRef<CompilerMState>>, Ref<'a, CoreContext>, Ref<'a, StRef<CoreState>>, Erased, );
+    type Result = Obj<EstOut<Any, Any, LcnfCode>>;
+    #[inline(always)]
+    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), args.get(5), args.get(6), ) }
+}
+

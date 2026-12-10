@@ -15,6 +15,7 @@ use super::lcnf_types::{
     is_runtime_builtin_native, is_zero_level, to_lcnf_type_full, type_former_level, LcnfTypeNames,
 };
 use super::lend::Lend as _;
+use super::options;
 use super::syntax;
 use super::{MetaHost, Rt};
 use crate::core::Core;
@@ -31,7 +32,7 @@ use lean_rt::view::{Nat, StRef};
 use lean_rt::views::{
     self as lean, CompilerMState, CoreContext, CoreState, EstOut, EstOutView, FVarId, LcnfAlt,
     LcnfArg, LcnfCases, LcnfCode, LcnfCodeView, LcnfCompilerContext, LcnfFunDecl, LcnfLetDecl,
-    LcnfLetValue, LcnfLetValueView, LcnfLitValue, LcnfParam, Name, SMap,
+    LcnfDecl, LcnfDeclValue, LcnfLetValue, LcnfLetValueView, LcnfLitValue, LcnfParam, LcnfSignature, Name, SMap,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -2675,6 +2676,256 @@ lean_rt::prim! {
     }
 }
 
+
+/// Native port of `Meta.lambdaTelescope value fun xs body => Meta.mkLambdaFVars xs (← Meta.etaExpand body)`.
+fn eta_expand_decl_value<C: Core>(m: &mut C, value: Expr) -> ToR<Expr> {
+    let mut xs: SmallVec<[Expr; 16]> = SmallVec::new();
+    let mut cur = value;
+    while let E::Lam(bn, bi, dom, body) = m.st_ref().get(cur) {
+        let dom_inst = if xs.is_empty() { dom } else { m.st().instantiate_rev(dom, &xs) };
+        let fv = m.push_local_raw(bn, dom_inst, None, bi);
+        xs.push(fv);
+        cur = body;
+    }
+    let body = if xs.is_empty() { cur } else { m.st().instantiate_rev(cur, &xs) };
+    let body_ty = m
+        .with_transparency(Transparency::Default, |m| m.infer(body))
+        .map_err(|_| ToLcnfErr::BailToLean)?;
+    let mut ys: SmallVec<[Expr; 8]> = SmallVec::new();
+    let mut ty_cur = body_ty;
+    loop {
+        let ty_w = m
+            .with_transparency(Transparency::Default, |m| m.whnf(ty_cur))
+            .map_err(|_| ToLcnfErr::BailToLean)?;
+        if let E::Pi(bn, bi, dom, b) = m.st_ref().get(ty_w) {
+            let fv = m.push_local_raw(bn, dom, None, bi);
+            ys.push(fv);
+            ty_cur = m.st().instantiate1(b, fv);
+        } else {
+            break;
+        }
+    }
+    let eta_body = if ys.is_empty() {
+        body
+    } else {
+        let app = m.st().apps(body, &ys);
+        m.mk_lambda(&ys, app).map_err(|_| ToLcnfErr::BailToLean)?
+    };
+    if xs.is_empty() {
+        Ok(eta_body)
+    } else {
+        m.mk_lambda(&xs, eta_body).map_err(|_| ToLcnfErr::BailToLean)
+    }
+}
+
+fn get_arrow_arity_native<C: Core>(m: &mut C, mut ty: Expr) -> usize {
+    let mut n = 0usize;
+    loop {
+        ty = head_beta(m, ty);
+        match m.st_ref().get(ty) {
+            E::Pi(_, _, b, _) => {
+                n += 1;
+                ty = b;
+            }
+            E::MData(_, inner) => ty = inner,
+            _ => return n,
+        }
+    }
+}
+
+lean_rt::prim! {
+    /// Whole-pass native implementation of `Lean.Compiler.LCNF.toDecl`.
+    /// Eliminates the `Meta.MetaM.run'` round-trip (`toLCNFType` + `Meta.etaExpand`) and
+    /// feeds native `(value, lcnf_type)` directly into `ToLcnfRunner`.
+    fn lcnf_to_decl[C: Core](rt: MetaHost<C>) for lean_rt::overrides::LcnfToDecl => (decl_name_arg, c_ctx, c_st, core_ctx, core_st, w) -> Obj<EstOut<Any, Any, LcnfDecl>> {
+        if c_ctx.phase() != 0 || options::ignore_borrow_annotation(core_ctx) {
+            return rt.fallback_fn((decl_name_arg, c_ctx, c_st, core_ctx, core_st, w));
+        }
+        let Some(max_rec_depth) = core_ctx.to_cold().max_rec_depth().to_machine::<u64>() else {
+            return rt.fallback_fn((decl_name_arg, c_ctx, c_st, core_ctx, core_st, w));
+        };
+        let Some(rec_depth) = core_ctx.curr_rec_depth().to_machine::<u64>() else {
+            return rt.fallback_fn((decl_name_arg, c_ctx, c_st, core_ctx, core_st, w));
+        };
+        let env_obj = core_st.with_value(rt, |st| st.env().to_owned());
+        let checked_env = Env::resolve(rt, env_obj.borrow())?;
+        if !env::elaborates_natively(rt, checked_env) {
+            return rt.fallback_fn((decl_name_arg, c_ctx, c_st, core_ctx, core_st, w));
+        }
+        let is_module = checked_env.is_module();
+        let exporting = checked_env.exporting();
+
+        let raw_native = syntax::native_name_ref(&mut rt.host, decl_name_arg.borrow());
+        let (native_decl_name, decl_name) = {
+            let names = &rt.elab().m.st_ref().names;
+            if names.last_str(raw_native) == Some("_unsafe_rec") {
+                let base = names.prefix(raw_native);
+                (base, syntax::lean_name_owned(&mut rt.host, base))
+            } else {
+                (raw_native, decl_name_arg.clone())
+            }
+        };
+        if lean_rt::calls::is_extern(rt, env_obj.clone(), decl_name.clone())?
+            || lean_rt::calls::lcnf_has_init_attr(rt, env_obj.clone(), decl_name.clone())?
+            || lean_rt::calls::lcnf_is_export(rt, env_obj.clone(), decl_name.clone())?
+        {
+            return rt.fallback_fn((decl_name_arg, c_ctx, c_st, core_ctx, core_st, w));
+        }
+
+        let unsafe_rec_name = rt.elab().m.st().names.str(native_decl_name, "_unsafe_rec");
+        let (info_type, info_value, lparams, safe) = {
+            let old_exp = rt.elab().m.exporting();
+            rt.elab().m.set_exporting(exporting);
+            let out = (|| {
+                let m = &rt.elab().m;
+                let info = m.find(unsafe_rec_name).or_else(|| m.find(native_decl_name))?;
+                let val = match &info.kind {
+                    ConstKind::Def { value, .. } | ConstKind::Opaque { value, .. } => *value,
+                    _ => return None,
+                };
+                let (ty, lps) = (info.ty, info.lparams.clone());
+                let safe = match rt.elab().m.find(native_decl_name) {
+                    None => true,
+                    Some(c) => {
+                        if c.unsafe_ {
+                            false
+                        } else if matches!(c.kind, ConstKind::Opaque { .. }) {
+                            rt.elab().m.find(unsafe_rec_name).is_none()
+                        } else {
+                            true
+                        }
+                    }
+                };
+                Some((ty, val, lps, safe))
+            })();
+            rt.elab().m.set_exporting(old_exp);
+            match out {
+                Some(x) => x,
+                None => return rt.fallback_fn((decl_name_arg, c_ctx, c_st, core_ctx, core_st, w)),
+            }
+        };
+        if rt.elab().m.st_ref().has_fvar(info_value) || rt.elab().m.st_ref().has_mvar(info_value) {
+            return rt.fallback_fn((decl_name_arg, c_ctx, c_st, core_ctx, core_st, w));
+        }
+
+        let inline_attr = lean_rt::calls::get_inline_attribute(rt, env_obj.clone(), decl_name.clone())?;
+        env::to_lcnf_flags_begin(rt, checked_env)?;
+        let csimp_smap = env::csimp_smap_in(rt, checked_env)?;
+        let Some(overlay) = SimpOverlay::from_state(rt, c_st, core_st) else {
+            return rt.fallback_fn((decl_name_arg, c_ctx, c_st, core_ctx, core_st, w));
+        };
+        let orig_c_st = c_st.with_value(rt, |st| st.to_owned());
+        let orig_core_st = core_st.with_value(rt, |st| st.to_owned());
+
+        let names = LcnfTypeNames::new(&mut rt.elab().m);
+        let special = SpecialNames::new(&mut rt.elab().m);
+        let old_lctx = rt.elab().m.lctx();
+        let old_exp = rt.elab().m.exporting();
+        rt.elab().m.set_lctx(Ctx(0));
+        rt.elab().m.set_exporting(exporting);
+
+        let prep: ToR<(Expr, Expr)> = (|| {
+            let lcnf_ty = to_lcnf_type_full(&mut rt.elab().m, info_type, is_module)
+                .ok_or(ToLcnfErr::BailToLean)?;
+            let expanded = eta_expand_decl_value(&mut rt.elab().m, info_value)?;
+            rt.elab().m.set_lctx(Ctx(0));
+            Ok((lcnf_ty, expanded))
+        })();
+
+        let (lcnf_ty, expanded) = match prep {
+            Ok(x) => x,
+            Err(ToLcnfErr::Trap(t)) => {
+                rt.elab().m.set_lctx(old_lctx);
+                rt.elab().m.set_exporting(old_exp);
+                return Err(t);
+            }
+            Err(_) => {
+                rt.elab().m.set_lctx(old_lctx);
+                rt.elab().m.set_exporting(old_exp);
+                return rt.fallback_fn((decl_name_arg, c_ctx, c_st, core_ctx, core_st, w));
+            }
+        };
+
+        let mut runner = ToLcnfRunner {
+            c_ctx,
+            c_st,
+            core_ctx,
+            core_st,
+            env: env_obj,
+            csimp_smap,
+            is_module,
+            exporting,
+            max_rec_depth,
+            rec_depth,
+            names,
+            special,
+            overlay,
+            expected_type: Some(lcnf_ty),
+            ignore_noncomputable: false,
+            should_cache: true,
+            visit_cache: FxHashMap::default(),
+            infer_cache: FxHashMap::default(),
+            is_prop_cache: FxHashMap::default(),
+            type_cache: FxHashMap::default(),
+            is_type_former_cache: FxHashMap::default(),
+            cases_info_cache: FxHashMap::default(),
+            fvar_lcnf_types: FxHashMap::default(),
+            lean_to_native_fv: FxHashMap::default(),
+            native_to_lean_fv: FxHashMap::default(),
+            to_any: FxHashSet::default(),
+            seq: Vec::new(),
+            alt_idx: 0,
+        };
+
+        let res = (|| -> ToR<Obj<LcnfCode>> {
+            let arg = runner.visit(rt, expanded)?;
+            let (code, _) = runner.to_code(rt, arg)?;
+            Ok(code)
+        })();
+
+        let type_arity = get_arrow_arity_native(&mut rt.elab().m, lcnf_ty);
+        rt.elab().m.set_lctx(old_lctx);
+        rt.elab().m.set_exporting(old_exp);
+
+        match res {
+            Ok(code) => {
+                let (params, val_code) = match code.borrow().view() {
+                    LcnfCodeView::Fun(fc) if matches!(fc.k().view(), LcnfCodeView::Return(_)) => {
+                        let fd = fc.decl();
+                        let ps = fd.params().to_owned();
+                        let vc = fd.value().to_owned();
+                        runner.overlay.erase_fun_decl(fd, false);
+                        (ps, vc)
+                    }
+                    _ => (Obj::array_of(std::iter::empty()), code),
+                };
+                let need_eta = type_arity > params.borrow().len();
+                runner.overlay.flush(rt, c_st, core_st)?;
+                let lparams_lean = Obj::list_of(lparams.iter().map(|&n| syntax::lean_name_owned(&mut rt.host, n)));
+                let lean_ty = boundary::lean_expr(&mut rt.host, lcnf_ty);
+                let sig = Obj::<LcnfSignature>::new(decl_name, lparams_lean, lean_ty, params, safe);
+                let decl = Obj::<LcnfDecl>::new(sig, Obj::<LcnfDeclValue>::code(val_code), false, inline_attr);
+                if need_eta {
+                    lean_rt::calls::lcnf_decl_eta_expand(rt, decl, c_ctx, c_st, core_ctx, core_st, w)
+                } else {
+                    Ok(Obj::<EstOut<Any, Any, LcnfDecl>>::ok(decl))
+                }
+            }
+            Err(ToLcnfErr::Trap(t)) => Err(t),
+            Err(ToLcnfErr::LeanErr(err)) => {
+                runner.overlay.flush(rt, c_st, core_st)?;
+                Ok(Obj::<EstOut<Any, Any, LcnfDecl>>::error(err))
+            }
+            Err(ToLcnfErr::BailToLean) => {
+                c_st.modify(rt, |_| (orig_c_st, ()))?;
+                core_st.modify(rt, |_| (orig_core_st, ()))?;
+                rt.fallback_fn((decl_name_arg, c_ctx, c_st, core_ctx, core_st, w))
+            }
+        }
+    }
+}
+
 pub(super) fn register<C: Core>(rt: &mut Rt<MetaHost<C>>) {
     rt.over_sig(lcnf_to_lcnf::<C>());
+    rt.over_sig(lcnf_to_decl::<C>());
 }

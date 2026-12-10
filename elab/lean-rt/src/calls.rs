@@ -3111,6 +3111,24 @@ pub fn lcnf_is_no_confusion<H: Host>(rt: &mut Rt<H>, env: Obj<Any>, n: Obj<Name>
     rt.call_stub(516, (env, n, ))
 }
 
+/// `Lean.hasInitAttr : Lean.Environment → Lean.Name → Bool`
+#[inline(always)]
+pub fn lcnf_has_init_attr<H: Host>(rt: &mut Rt<H>, env: Obj<Any>, fn_: Obj<Name>) -> R<bool> {
+    rt.call_stub(517, (env, fn_, ))
+}
+
+/// `Lean.isExport : Lean.Environment → Lean.Name → Bool`
+#[inline(always)]
+pub fn lcnf_is_export<H: Host>(rt: &mut Rt<H>, env: Obj<Any>, n: Obj<Name>) -> R<bool> {
+    rt.call_stub(518, (env, n, ))
+}
+
+/// `Lean.Compiler.LCNF.Decl.etaExpand : Lean.Compiler.LCNF.Decl Lean.Compiler.LCNF.Purity.pure → Lean.Compiler.LCNF.CompilerM (Lean.Compiler.LCNF.Decl Lean.Compiler.LCNF.Purity.pure)`
+#[inline(always)]
+pub fn lcnf_decl_eta_expand<H: Host>(rt: &mut Rt<H>, decl: Obj<LcnfDecl>, a: Ref<'_, LcnfCompilerContext>, a2: Ref<'_, StRef<CompilerMState>>, a3: Ref<'_, CoreContext>, a4: Ref<'_, StRef<CoreState>>, field5: Erased) -> R<Obj<EstOut<Any, Any, LcnfDecl>>> {
+    rt.call_stub(519, (decl, a, a2, a3, a4, field5, ))
+}
+
 /// Each function's name and signature, by its index.
 pub const CALLS: &[(&str, Sig)] = &[
     ("Leap.nativeFixedTerm", Sig { params: &[<Obj<Nat> as Param>::PASS], result: <Obj<Any> as Param>::PASS }),
@@ -3630,4 +3648,7 @@ pub const CALLS: &[(&str, Sig)] = &[
     ("Lean.Meta.isMatcherLikeCore", Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <bool as Param>::PASS }),
     ("Lean.isCasesOnLike", Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <bool as Param>::PASS }),
     ("Lean.isNoConfusion", Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <bool as Param>::PASS }),
+    ("Lean.hasInitAttr", Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <bool as Param>::PASS }),
+    ("Lean.isExport", Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <bool as Param>::PASS }),
+    ("Lean.Compiler.LCNF.Decl.etaExpand", Sig { params: &[<Obj<LcnfDecl> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, LcnfDecl>> as Param>::PASS }),
 ];

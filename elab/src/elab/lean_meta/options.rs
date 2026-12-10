@@ -19,6 +19,7 @@ thread_local! {
     // How many scope snapshots Lean's commands gave back (`ScopeOptions::forwarded`).
     static SNAPSHOTS: Cell<u64> = const { Cell::new(0) };
     static SMART_UNFOLDING: Obj<lean::Name> = Obj::<lean::Name>::of_str("smartUnfolding");
+    static IGNORE_BORROW_ANNOTATION: Obj<lean::Name> = Obj::<lean::Name>::str(Obj::<lean::Name>::of_str("compiler"), Obj::string_of("ignoreBorrowAnnotation"));
 }
 
 /// The options Lean code's snapshot installs while native work runs, with where its source scope starts.
@@ -29,6 +30,10 @@ fn inherited() -> Option<(Obj<lean::Options>, usize, u64)> {
 /// The direct reader matters for commands such as `#reduce` that set this option via `withTheReader`.
 pub(super) fn smart_unfolding(core: Ref<'_, lean::CoreContext>) -> bool {
     SMART_UNFOLDING.with(|key| bool_in(core.to_cold().options(), key.borrow(), true))
+}
+
+pub(super) fn ignore_borrow_annotation(core: Ref<'_, lean::CoreContext>) -> bool {
+    IGNORE_BORROW_ANNOTATION.with(|key| bool_in(core.to_cold().options(), key.borrow(), false))
 }
 
 pub(super) fn smart_unfolding_cached<C: Core>(rt: &mut Rt<MetaHost<C>>, core: Ref<'_, lean::CoreContext>) -> bool {

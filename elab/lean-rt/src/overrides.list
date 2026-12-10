@@ -364,3 +364,5 @@ Lean.Compiler.LCNF.Decl.simp as LcnfDeclSimp
 Lean.Compiler.LCNF.normalizeFVarIds as LcnfNormalizeFVarIds
 Lean.Compiler.LCNF.shouldGenerateCode as LcnfShouldGenerateCode
 Lean.Compiler.LCNF.ToLCNF.toLCNF as LcnfToLcnf
+Lean.Compiler.LCNF.toDecl as LcnfToDecl
+Lean.Compiler.LCNF.Code.cse as LcnfCodeCse

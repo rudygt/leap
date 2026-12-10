@@ -673,9 +673,9 @@ impl SimpOverlay {
     }
 
     pub(super) fn erase_fun_decl(&mut self, d: Ref<'_, LcnfFunDecl>, recursive: bool) {
-        self.erase_params(d.params());
         self.erase_fun_id(d.fvar_id());
         if recursive {
+            self.erase_params(d.params());
             self.erase_code(d.value());
         }
     }
@@ -5259,6 +5259,698 @@ lean_rt::prim! {
     }
 }
 
+
+// ---- Native `Lean.Compiler.LCNF.Code.cse` ----
+
+enum CseErr {
+    Trap(lean_rt::interp::Trap),
+    BailToLean,
+}
+
+impl From<lean_rt::interp::Trap> for CseErr {
+    #[inline]
+    fn from(t: lean_rt::interp::Trap) -> Self { Self::Trap(t) }
+}
+
+type CseR<T> = Result<T, CseErr>;
+
+#[inline]
+fn is_lc_erased_name(n: Ref<'_, Name>) -> bool {
+    matches!(n.view(), NameView::Str(s) if s.pre().is_scalar() && s.str().bytes() == b"lcErased")
+}
+
+#[inline]
+fn hash_mix(h: u64, v: u64) -> u64 {
+    h.wrapping_mul(0x9e3779b97f4a7c15) ^ v.wrapping_add(0x517cc1b727220a95)
+}
+
+fn hash_levels<C: Core>(rt: &mut Rt<MetaHost<C>>, mut us: Ref<'_, List<Level>>) -> R<u64> {
+    let mut h = 0x123456789abcdefu64;
+    while let Some((u, tail)) = us.uncons() {
+        h = hash_mix(h, terms::constructors::level_bits(rt, u)?);
+        us = tail;
+    }
+    Ok(h)
+}
+
+fn hash_arg_cse<C: Core>(rt: &mut Rt<MetaHost<C>>, a: Ref<'_, LcnfArg>) -> R<u64> {
+    match a.view() {
+        LcnfArgView::Erased => Ok(0x7001),
+        LcnfArgView::Fvar(f) => Ok(hash_mix(0x7002, lean_rt::name::hash(f.fvar_id()))),
+        LcnfArgView::Type(t) => {
+            let e = t.expr();
+            if is_lc_erased_expr(rt, e)? {
+                Ok(0x7001)
+            } else if let ExprView::Fvar(f) = e.view(rt)? {
+                Ok(hash_mix(0x7002, lean_rt::name::hash(f.fvar_id(rt)?)))
+            } else {
+                // `Expr.hash` is stored in the low 32 bits of `Expr.Data` (canonical under `Expr.eqv`).
+                let eh = match e.view(rt)? {
+                    ExprView::Bvar(x) => x.data(rt)? & 0xffff_ffff,
+                    ExprView::Fvar(x) => x.data(rt)? & 0xffff_ffff,
+                    ExprView::Mvar(x) => x.data(rt)? & 0xffff_ffff,
+                    ExprView::Sort(x) => x.data(rt)? & 0xffff_ffff,
+                    ExprView::Const(x) => x.data(rt)? & 0xffff_ffff,
+                    ExprView::App(x) => x.data(rt)? & 0xffff_ffff,
+                    ExprView::Lam(x) => x.data(rt)? & 0xffff_ffff,
+                    ExprView::ForallE(x) => x.data(rt)? & 0xffff_ffff,
+                    ExprView::LetE(x) => x.data(rt)? & 0xffff_ffff,
+                    ExprView::Lit(x) => x.data(rt)? & 0xffff_ffff,
+                    ExprView::Mdata(x) => x.data_computed(rt)? & 0xffff_ffff,
+                    ExprView::Proj(x) => x.data(rt)? & 0xffff_ffff,
+                };
+                Ok(hash_mix(0x7003, eh))
+            }
+        }
+    }
+}
+
+fn hash_lit_cse(v: Ref<'_, LcnfLitValue>) -> u64 {
+    match v.view() {
+        LcnfLitValueView::Nat(n) => {
+            if let Some(u) = n.val().to_machine::<u64>() {
+                hash_mix(0x5001, u)
+            } else {
+                0x5001_ffff
+            }
+        }
+        LcnfLitValueView::Str(s) => {
+            let mut h = 0x5002u64;
+            for &b in s.val().bytes() {
+                h = hash_mix(h, b as u64);
+            }
+            h
+        }
+        LcnfLitValueView::Uint8(x) => hash_mix(0x5003, x.val() as u64),
+        LcnfLitValueView::Uint16(x) => hash_mix(0x5004, x.val() as u64),
+        LcnfLitValueView::Uint32(x) => hash_mix(0x5005, x.val() as u64),
+        LcnfLitValueView::Uint64(x) => hash_mix(0x5006, x.val()),
+        LcnfLitValueView::Usize(x) => hash_mix(0x5007, x.val()),
+    }
+}
+
+fn hash_let_value_cse<C: Core>(rt: &mut Rt<MetaHost<C>>, v: Ref<'_, LcnfLetValue>) -> R<u64> {
+    match v.view() {
+        LcnfLetValueView::Erased => Ok(0x1001),
+        LcnfLetValueView::Lit(l) => Ok(hash_lit_cse(l.value())),
+        LcnfLetValueView::Proj(p) => {
+            let mut h = hash_mix(0x2001, lean_rt::name::hash(p.type_name()));
+            h = hash_mix(h, p.idx().to_machine::<u64>().unwrap_or(u64::MAX));
+            Ok(hash_mix(h, lean_rt::name::hash(p.struct_())))
+        }
+        LcnfLetValueView::Const(c) => {
+            if c.args().len() == 0 && c.us().uncons().is_none() && is_lc_erased_name(c.decl_name()) {
+                return Ok(0x1001);
+            }
+            let mut h = hash_mix(0x3001, lean_rt::name::hash(c.decl_name()));
+            h = hash_mix(h, hash_levels(rt, c.us())?);
+            h = hash_mix(h, c.args().len() as u64);
+            for a in c.args().iter() {
+                h = hash_mix(h, hash_arg_cse(rt, a)?);
+            }
+            Ok(h)
+        }
+        LcnfLetValueView::Fvar(f) => {
+            let mut h = hash_mix(0x4001, lean_rt::name::hash(f.fvar_id()));
+            h = hash_mix(h, f.args().len() as u64);
+            for a in f.args().iter() {
+                h = hash_mix(h, hash_arg_cse(rt, a)?);
+            }
+            Ok(h)
+        }
+        _ => Ok(0x9001),
+    }
+}
+
+fn args_cse_eq<C: Core>(
+    rt: &mut Rt<MetaHost<C>>,
+    a: Ref<'_, Array<LcnfArg>>,
+    b: Ref<'_, Array<LcnfArg>>,
+) -> R<bool> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    for i in 0..a.len() {
+        let x = a.get(i).unwrap();
+        let y = b.get(i).unwrap();
+        if x.same(y) {
+            continue;
+        }
+        let eq = match (x.view(), y.view()) {
+            (LcnfArgView::Erased, LcnfArgView::Erased) => true,
+            (LcnfArgView::Fvar(f1), LcnfArgView::Fvar(f2)) => {
+                f1.fvar_id().same(f2.fvar_id()) || lean_rt::name::eq(f1.fvar_id(), f2.fvar_id())
+            }
+            (LcnfArgView::Erased, LcnfArgView::Type(t)) | (LcnfArgView::Type(t), LcnfArgView::Erased) => {
+                is_lc_erased_expr(rt, t.expr())?
+            }
+            (LcnfArgView::Fvar(f), LcnfArgView::Type(t)) | (LcnfArgView::Type(t), LcnfArgView::Fvar(f)) => {
+                matches!(t.expr().view(rt)?, ExprView::Fvar(ef) if lean_rt::name::eq(ef.fvar_id(rt)?, f.fvar_id()))
+            }
+            (LcnfArgView::Type(t1), LcnfArgView::Type(t2)) => {
+                terms::expr_eq(rt, t1.expr(), t2.expr(), true)?
+            }
+            _ => false,
+        };
+        if !eq {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[inline]
+fn nat_eq_cse(a: Ref<'_, Nat>, b: Ref<'_, Nat>) -> bool {
+    if a.same(b) {
+        return true;
+    }
+    match (a.to_machine::<u64>(), b.to_machine::<u64>()) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => a.big() == b.big(),
+        _ => false,
+    }
+}
+
+fn lit_cse_eq(a: Ref<'_, LcnfLitValue>, b: Ref<'_, LcnfLitValue>) -> bool {
+    match (a.view(), b.view()) {
+        (LcnfLitValueView::Nat(x), LcnfLitValueView::Nat(y)) => nat_eq_cse(x.val(), y.val()),
+        (LcnfLitValueView::Str(x), LcnfLitValueView::Str(y)) => x.val().bytes() == y.val().bytes(),
+        (LcnfLitValueView::Uint8(x), LcnfLitValueView::Uint8(y)) => x.val() == y.val(),
+        (LcnfLitValueView::Uint16(x), LcnfLitValueView::Uint16(y)) => x.val() == y.val(),
+        (LcnfLitValueView::Uint32(x), LcnfLitValueView::Uint32(y)) => x.val() == y.val(),
+        (LcnfLitValueView::Uint64(x), LcnfLitValueView::Uint64(y)) => x.val() == y.val(),
+        (LcnfLitValueView::Usize(x), LcnfLitValueView::Usize(y)) => x.val() == y.val(),
+        _ => false,
+    }
+}
+
+fn let_value_cse_eq<C: Core>(
+    rt: &mut Rt<MetaHost<C>>,
+    a: Ref<'_, LcnfLetValue>,
+    b: Ref<'_, LcnfLetValue>,
+) -> R<bool> {
+    if a.same(b) {
+        return Ok(true);
+    }
+    let a_erased = matches!(a.view(), LcnfLetValueView::Erased)
+        || matches!(a.view(), LcnfLetValueView::Const(c) if c.args().len() == 0 && c.us().uncons().is_none() && is_lc_erased_name(c.decl_name()));
+    let b_erased = matches!(b.view(), LcnfLetValueView::Erased)
+        || matches!(b.view(), LcnfLetValueView::Const(c) if c.args().len() == 0 && c.us().uncons().is_none() && is_lc_erased_name(c.decl_name()));
+    if a_erased || b_erased {
+        return Ok(a_erased && b_erased);
+    }
+    match (a.view(), b.view()) {
+        (LcnfLetValueView::Lit(x), LcnfLetValueView::Lit(y)) => Ok(lit_cse_eq(x.value(), y.value())),
+        (LcnfLetValueView::Proj(x), LcnfLetValueView::Proj(y)) => Ok(
+            (x.struct_().same(y.struct_()) || lean_rt::name::eq(x.struct_(), y.struct_()))
+                && nat_eq_cse(x.idx(), y.idx())
+                && (x.type_name().same(y.type_name()) || lean_rt::name::eq(x.type_name(), y.type_name())),
+        ),
+        (LcnfLetValueView::Const(x), LcnfLetValueView::Const(y)) => {
+            if !(x.decl_name().same(y.decl_name()) || lean_rt::name::eq(x.decl_name(), y.decl_name())) {
+                return Ok(false);
+            }
+            if !terms::levels_eq(rt, x.us(), y.us())? {
+                return Ok(false);
+            }
+            args_cse_eq(rt, x.args(), y.args())
+        }
+        (LcnfLetValueView::Fvar(x), LcnfLetValueView::Fvar(y)) => {
+            if !(x.fvar_id().same(y.fvar_id()) || lean_rt::name::eq(x.fvar_id(), y.fvar_id())) {
+                return Ok(false);
+            }
+            args_cse_eq(rt, x.args(), y.args())
+        }
+        _ => Ok(false),
+    }
+}
+
+struct CseRunner {
+    env: Obj<Any>,
+    should_elim_fun_decls: bool,
+    overlay: SimpOverlay,
+    subst: FVarMap<Obj<FVarId>>,
+    map: hashbrown::HashTable<(u64, Obj<LcnfLetValue>, Obj<FVarId>)>,
+    trail: Vec<(u64, Obj<LcnfLetValue>)>,
+    expr_memo: FxHashMap<ObjId, Obj<Expr>>,
+}
+
+impl CseRunner {
+    #[inline]
+    fn norm_fvar<'s>(&'s self, mut fv: Ref<'s, FVarId>) -> Ref<'s, FVarId> {
+        if self.subst.is_empty() {
+            return fv;
+        }
+        let mut hops = 0usize;
+        while let Some(next) = self.subst.get(fv) {
+            fv = next.borrow();
+            hops += 1;
+            if hops > 64 {
+                break;
+            }
+        }
+        fv
+    }
+
+    fn norm_expr<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, e: Ref<'_, Expr>) -> R<Obj<Expr>> {
+        if self.subst.is_empty() || !has_fvar(rt, e)? {
+            return Ok(e.to_owned());
+        }
+        self.expr_memo.clear();
+        self.norm_expr_go(rt, e)
+    }
+
+    fn norm_expr_go<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, e: Ref<'_, Expr>) -> R<Obj<Expr>> {
+        if !has_fvar(rt, e)? {
+            return Ok(e.to_owned());
+        }
+        let key = e.id();
+        if let Some(cached) = self.expr_memo.get(&key) {
+            return Ok(cached.clone());
+        }
+        let res = match e.view(rt)? {
+            ExprView::Fvar(f) => {
+                let fv = f.fvar_id(rt)?;
+                let nfv = self.norm_fvar(fv);
+                if nfv.same(fv) {
+                    e.to_owned()
+                } else {
+                    terms::constructors::mk_fvar(nfv.to_owned())
+                }
+            }
+            ExprView::App(a) => {
+                let (f0, x0) = (a.fn_(rt)?, a.arg(rt)?);
+                let f1 = self.norm_expr_go(rt, f0)?;
+                let x1 = self.norm_expr_go(rt, x0)?;
+                if f1.borrow().same(f0) && x1.borrow().same(x0) {
+                    e.to_owned()
+                } else {
+                    terms::constructors::mk_app(rt, f1, x1)?
+                }
+            }
+            ExprView::ForallE(f) => {
+                let (d0, b0) = (f.binder_type(rt)?, f.body(rt)?);
+                let d1 = self.norm_expr_go(rt, d0)?;
+                let b1 = self.norm_expr_go(rt, b0)?;
+                if d1.borrow().same(d0) && b1.borrow().same(b0) {
+                    e.to_owned()
+                } else {
+                    { let bn = f.binder_name(rt)?.to_owned(); let bi = f.binder_info(rt)?; terms::constructors::mk_binding(rt, FORALL, bn, d1, b1, bi)? }
+                }
+            }
+            ExprView::Lam(l) => {
+                let (d0, b0) = (l.binder_type(rt)?, l.body(rt)?);
+                let d1 = self.norm_expr_go(rt, d0)?;
+                let b1 = self.norm_expr_go(rt, b0)?;
+                if d1.borrow().same(d0) && b1.borrow().same(b0) {
+                    e.to_owned()
+                } else {
+                    { let bn = l.binder_name(rt)?.to_owned(); let bi = l.binder_info(rt)?; terms::constructors::mk_binding(rt, LAM, bn, d1, b1, bi)? }
+                }
+            }
+            ExprView::Mdata(m) => {
+                let inner0 = m.expr(rt)?;
+                let inner1 = self.norm_expr_go(rt, inner0)?;
+                if inner1.borrow().same(inner0) {
+                    e.to_owned()
+                } else {
+                    { let d = m.data(rt)?.to_owned(); terms::mk_mdata(rt, d, inner1)? }
+                }
+            }
+            _ => e.to_owned(),
+        };
+        self.expr_memo.insert(key, res.clone());
+        Ok(res)
+    }
+
+    fn norm_args<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, args: Ref<'_, Array<LcnfArg>>) -> R<Obj<Array<LcnfArg>>> {
+        if self.subst.is_empty() || args.len() == 0 {
+            return Ok(args.to_owned());
+        }
+        let mut out: SmallVec<[Obj<LcnfArg>; 8]> = SmallVec::with_capacity(args.len());
+        let mut changed = false;
+        for a in args.iter() {
+            let na = match a.view() {
+                LcnfArgView::Fvar(f) => {
+                    let nfv = self.norm_fvar(f.fvar_id());
+                    if nfv.same(f.fvar_id()) {
+                        a.to_owned()
+                    } else {
+                        changed = true;
+                        Obj::<LcnfArg>::fvar(nfv.to_owned())
+                    }
+                }
+                LcnfArgView::Type(t) => {
+                    let ne = self.norm_expr(rt, t.expr())?;
+                    if ne.borrow().same(t.expr()) {
+                        a.to_owned()
+                    } else {
+                        changed = true;
+                        Obj::<LcnfArg>::type_(ne)
+                    }
+                }
+                LcnfArgView::Erased => a.to_owned(),
+            };
+            out.push(na);
+        }
+        if !changed {
+            Ok(args.to_owned())
+        } else {
+            Ok(Obj::array_of(out.into_iter()))
+        }
+    }
+
+    fn norm_params<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, ps: Ref<'_, Array<LcnfParam>>) -> R<Obj<Array<LcnfParam>>> {
+        if self.subst.is_empty() || ps.len() == 0 {
+            return Ok(ps.to_owned());
+        }
+        let mut out: SmallVec<[Obj<LcnfParam>; 8]> = SmallVec::with_capacity(ps.len());
+        let mut changed = false;
+        for p in ps.iter() {
+            let nty = self.norm_expr(rt, p.type_())?;
+            if nty.borrow().same(p.type_()) {
+                out.push(p.to_owned());
+            } else {
+                changed = true;
+                let np = Obj::<LcnfParam>::new(p.fvar_id().to_owned(), p.binder_name().to_owned(), nty, p.borrow());
+                self.overlay.add_param_update(np.clone());
+                out.push(np);
+            }
+        }
+        if !changed {
+            Ok(ps.to_owned())
+        } else {
+            Ok(Obj::array_of(out.into_iter()))
+        }
+    }
+
+    fn norm_let_decl<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, d: Ref<'_, LcnfLetDecl>) -> R<Obj<LcnfLetDecl>> {
+        if self.subst.is_empty() {
+            return Ok(d.to_owned());
+        }
+        let nty = self.norm_expr(rt, d.type_())?;
+        let v = d.value();
+        let nv = match v.view() {
+            LcnfLetValueView::Proj(p) => {
+                let nfv = self.norm_fvar(p.struct_());
+                if nfv.same(p.struct_()) {
+                    v.to_owned()
+                } else {
+                    Obj::<LcnfLetValue>::proj(p.type_name().to_owned(), p.idx().to_owned(), nfv.to_owned())
+                }
+            }
+            LcnfLetValueView::Const(c) => {
+                let nargs = self.norm_args(rt, c.args())?;
+                if nargs.borrow().same(c.args()) {
+                    v.to_owned()
+                } else {
+                    Obj::<LcnfLetValue>::const_(c.decl_name().to_owned(), c.us().to_owned(), nargs)
+                }
+            }
+            LcnfLetValueView::Fvar(f) => {
+                let nfv = self.norm_fvar(f.fvar_id()).to_owned();
+                let nargs = self.norm_args(rt, f.args())?;
+                if nfv.borrow().same(f.fvar_id()) && nargs.borrow().same(f.args()) {
+                    v.to_owned()
+                } else {
+                    Obj::<LcnfLetValue>::fvar(nfv, nargs)
+                }
+            }
+            _ => v.to_owned(),
+        };
+        if nty.borrow().same(d.type_()) && nv.borrow().same(v) {
+            Ok(d.to_owned())
+        } else {
+            let nd = Obj::<LcnfLetDecl>::new(d.fvar_id().to_owned(), d.binder_name().to_owned(), nty, nv);
+            self.overlay.add_let_update(nd.clone());
+            Ok(nd)
+        }
+    }
+
+    fn pop_scope<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, mark: usize) -> R<()> {
+        while self.trail.len() > mark {
+            let (h, val) = self.trail.pop().unwrap();
+            let mut trap: Option<lean_rt::interp::Trap> = None;
+            let entry = self.map.find_entry(h, |(_, k, _)| {
+                if trap.is_some() {
+                    return false;
+                }
+                match let_value_cse_eq(rt, k.borrow(), val.borrow()) {
+                    Ok(b) => b,
+                    Err(t) => {
+                        trap = Some(t);
+                        false
+                    }
+                }
+            });
+            if let Some(t) = trap {
+                return Err(t);
+            }
+            if let Ok(occ) = entry {
+                occ.remove();
+            }
+        }
+        Ok(())
+    }
+
+    fn go_fun_decl<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, d: Ref<'_, LcnfFunDecl>) -> CseR<Obj<LcnfFunDecl>> {
+        let nty = self.norm_expr(rt, d.type_())?;
+        let nps = self.norm_params(rt, d.params())?;
+        let mark = self.trail.len();
+        let nval = self.go(rt, d.value());
+        self.pop_scope(rt, mark)?;
+        let nval = nval?;
+        if nty.borrow().same(d.type_()) && nps.borrow().same(d.params()) && nval.borrow().same(d.value()) {
+            Ok(d.to_owned())
+        } else {
+            let nd = Obj::<LcnfFunDecl>::new(
+                d.fvar_id().to_owned(),
+                d.binder_name().to_owned(),
+                nps,
+                nty,
+                nval,
+            );
+            self.overlay.add_fun_update(nd.clone());
+            Ok(nd)
+        }
+    }
+
+    fn go<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, root: Ref<'_, LcnfCode>) -> CseR<Obj<LcnfCode>> {
+        enum Frame<'a> {
+            Let(Ref<'a, LcnfCode>, Ref<'a, LcnfLetDecl>, Obj<LcnfLetDecl>),
+            Fun(Ref<'a, LcnfCode>, Ref<'a, LcnfFunDecl>, Obj<LcnfFunDecl>),
+            Jp(Ref<'a, LcnfCode>, Ref<'a, LcnfFunDecl>, Obj<LcnfFunDecl>),
+        }
+        let mut frames: Vec<Frame<'_>> = Vec::new();
+        let mut cur = root;
+        let mut tail = loop {
+            match cur.view() {
+                LcnfCodeView::Let(c) => {
+                    let orig_decl = c.decl();
+                    let decl = self.norm_let_decl(rt, orig_decl)?;
+                    let val = decl.borrow().value();
+                    let never_extract = if let LcnfLetValueView::Const(cc) = val.view() {
+                        env::compiler::has_never_extract(rt, self.env.borrow(), cc.decl_name().erase())?
+                    } else {
+                        false
+                    };
+                    if !never_extract {
+                        let h = hash_let_value_cse(rt, val)?;
+                        let mut trap: Option<lean_rt::interp::Trap> = None;
+                        let hit = self
+                            .map
+                            .find(h, |(_, k, _)| {
+                                if trap.is_some() {
+                                    return false;
+                                }
+                                match let_value_cse_eq(rt, k.borrow(), val) {
+                                    Ok(b) => b,
+                                    Err(t) => {
+                                        trap = Some(t);
+                                        false
+                                    }
+                                }
+                            })
+                            .map(|(_, _, fv)| fv.clone());
+                        if let Some(t) = trap {
+                            return Err(CseErr::Trap(t));
+                        }
+                        if let Some(existing_fv) = hit {
+                            self.overlay.erase_let_id(decl.borrow().fvar_id());
+                            self.subst.insert(decl.borrow().fvar_id().to_owned(), existing_fv);
+                            cur = c.k();
+                            continue;
+                        }
+                        let val_owned = val.to_owned();
+                        let fv_owned = decl.borrow().fvar_id().to_owned();
+                        self.map.insert_unique(h, (h, val_owned.clone(), fv_owned), |(eh, _, _)| *eh);
+                        self.trail.push((h, val_owned));
+                    }
+                    frames.push(Frame::Let(cur, orig_decl, decl));
+                    cur = c.k();
+                }
+                LcnfCodeView::Fun(c) => {
+                    if self.should_elim_fun_decls {
+                        return Err(CseErr::BailToLean);
+                    }
+                    let orig_decl = c.decl();
+                    let decl = self.go_fun_decl(rt, orig_decl)?;
+                    frames.push(Frame::Fun(cur, orig_decl, decl));
+                    cur = c.k();
+                }
+                LcnfCodeView::Jp(c) => {
+                    let orig_decl = c.decl();
+                    let decl = self.go_fun_decl(rt, orig_decl)?;
+                    frames.push(Frame::Jp(cur, orig_decl, decl));
+                    cur = c.k();
+                }
+                LcnfCodeView::Cases(c) => {
+                    let cs = c.cases();
+                    let discr = self.norm_fvar(cs.discr()).to_owned();
+                    let res_ty = self.norm_expr(rt, cs.result_type())?;
+                    let alts = cs.alts();
+                    let mut nalts: SmallVec<[Obj<LcnfAlt>; 8]> = SmallVec::with_capacity(alts.len());
+                    let mut alts_changed = false;
+                    for alt in alts.iter() {
+                        let mark = self.trail.len();
+                        let nalt = match alt.view() {
+                            LcnfAltView::Alt(a) => {
+                                let nps = self.norm_params(rt, a.params())?;
+                                let nk = self.go(rt, a.code());
+                                self.pop_scope(rt, mark)?;
+                                let nk = nk?;
+                                if nps.borrow().same(a.params()) && nk.borrow().same(a.code()) {
+                                    alt.to_owned()
+                                } else {
+                                    alts_changed = true;
+                                    Obj::<LcnfAlt>::alt(a.ctor_name().to_owned(), nps, nk)
+                                }
+                            }
+                            LcnfAltView::Default(a) => {
+                                let nk = self.go(rt, a.code());
+                                self.pop_scope(rt, mark)?;
+                                let nk = nk?;
+                                if nk.borrow().same(a.code()) {
+                                    alt.to_owned()
+                                } else {
+                                    alts_changed = true;
+                                    Obj::<LcnfAlt>::default(nk)
+                                }
+                            }
+                            LcnfAltView::CtorAlt(_) => {
+                                self.pop_scope(rt, mark)?;
+                                return Err(CseErr::BailToLean);
+                            }
+                        };
+                        nalts.push(nalt);
+                    }
+                    if !alts_changed
+                        && discr.borrow().same(cs.discr())
+                        && res_ty.borrow().same(cs.result_type())
+                    {
+                        break cur.to_owned();
+                    }
+                    break Obj::<LcnfCode>::cases(Obj::<LcnfCases>::new(
+                        cs.type_name().to_owned(),
+                        res_ty,
+                        discr,
+                        Obj::array_of(nalts.into_iter()),
+                    ));
+                }
+                LcnfCodeView::Return(r) => {
+                    let fv = self.norm_fvar(r.fvar_id());
+                    if fv.same(r.fvar_id()) {
+                        break cur.to_owned();
+                    }
+                    break Obj::<LcnfCode>::return_(fv.to_owned());
+                }
+                LcnfCodeView::Jmp(j) => {
+                    let fv = self.norm_fvar(j.fvar_id()).to_owned();
+                    let nargs = self.norm_args(rt, j.args())?;
+                    if fv.borrow().same(j.fvar_id()) && nargs.borrow().same(j.args()) {
+                        break cur.to_owned();
+                    }
+                    break Obj::<LcnfCode>::jmp(fv, nargs);
+                }
+                LcnfCodeView::Unreach(_) => break cur.to_owned(),
+                _ => return Err(CseErr::BailToLean),
+            }
+        };
+        for frame in frames.into_iter().rev() {
+            tail = match frame {
+                Frame::Let(orig_code, orig_decl, decl) => {
+                    let orig_k = match orig_code.view() {
+                        LcnfCodeView::Let(c) => c.k(),
+                        _ => unreachable!(),
+                    };
+                    if decl.borrow().same(orig_decl) && tail.borrow().same(orig_k) {
+                        orig_code.to_owned()
+                    } else {
+                        Obj::<LcnfCode>::let_(decl, tail)
+                    }
+                }
+                Frame::Fun(orig_code, orig_decl, decl) => {
+                    let orig_k = match orig_code.view() {
+                        LcnfCodeView::Fun(c) => c.k(),
+                        _ => unreachable!(),
+                    };
+                    if decl.borrow().same(orig_decl) && tail.borrow().same(orig_k) {
+                        orig_code.to_owned()
+                    } else {
+                        Obj::<LcnfCode>::fun(decl, tail)
+                    }
+                }
+                Frame::Jp(orig_code, orig_decl, decl) => {
+                    let orig_k = match orig_code.view() {
+                        LcnfCodeView::Jp(c) => c.k(),
+                        _ => unreachable!(),
+                    };
+                    if decl.borrow().same(orig_decl) && tail.borrow().same(orig_k) {
+                        orig_code.to_owned()
+                    } else {
+                        Obj::<LcnfCode>::jp(decl, tail)
+                    }
+                }
+            };
+        }
+        Ok(tail)
+    }
+}
+
+lean_rt::prim! {
+    /// Whole-pass native implementation of `Lean.Compiler.LCNF.Code.cse`.
+    fn lcnf_code_cse[C: Core](rt: MetaHost<C>) for lean_rt::overrides::LcnfCodeCse => (should_elim_fun_decls, code, c_ctx, c_st, core_ctx, core_st, w) -> Obj<EstOut<Any, Any, LcnfCode>> {
+        let env_obj = core_st.with_value(rt, |st| st.env().to_owned());
+        let checked_env = Env::resolve(rt, env_obj.borrow())?;
+        if !env::elaborates_natively(rt, checked_env) {
+            return rt.fallback_fn((should_elim_fun_decls, code, c_ctx, c_st, core_ctx, core_st, w));
+        }
+        let Some(overlay) = SimpOverlay::from_state(rt, c_st, core_st) else {
+            return rt.fallback_fn((should_elim_fun_decls, code, c_ctx, c_st, core_ctx, core_st, w));
+        };
+        let mut runner = CseRunner {
+            env: env_obj,
+            should_elim_fun_decls,
+            overlay,
+            subst: FVarMap::new(),
+            map: hashbrown::HashTable::new(),
+            trail: Vec::new(),
+            expr_memo: FxHashMap::default(),
+        };
+        match runner.go(rt, code.borrow()) {
+            Ok(new_code) => {
+                runner.overlay.flush(rt, c_st, core_st)?;
+                Ok(Obj::<EstOut<Any, Any, LcnfCode>>::ok(new_code))
+            }
+            Err(CseErr::Trap(t)) => Err(t),
+            Err(CseErr::BailToLean) => {
+                rt.fallback_fn((should_elim_fun_decls, code, c_ctx, c_st, core_ctx, core_st, w))
+            }
+        }
+    }
+}
+
 pub(super) fn register<C: Core>(rt: &mut Rt<MetaHost<C>>) {
     rt.over_sig(lcnf_decl_simp::<C>());
+    rt.over_sig(lcnf_code_cse::<C>());
 }

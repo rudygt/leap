@@ -515,3 +515,6 @@ Lean.Compiler.hasMacroInlineAttribute as lcnf_has_macro_inline
 Lean.Meta.isMatcherLikeCore as lcnf_is_matcher_like_core
 Lean.isCasesOnLike as lcnf_is_cases_on_like
 Lean.isNoConfusion as lcnf_is_no_confusion
+Lean.hasInitAttr as lcnf_has_init_attr
+Lean.isExport as lcnf_is_export
+Lean.Compiler.LCNF.Decl.etaExpand as lcnf_decl_eta_expand
