@@ -2230,7 +2230,7 @@ impl<'a> ExtractClosedCtx<'a> {
             let mut m = st.into_mut();
             m.set_env(new_env);
             (m.into_obj(), ())
-        });
+        })?;
         let closed_sig = Obj::<LcnfSignature>::new(
             name.clone(),
             Obj::list_of(std::iter::empty()),
@@ -2495,7 +2495,7 @@ lean_rt::prim! {
                     let mut m = st.into_mut();
                     m.set_env(saved_env);
                     (m.into_obj(), ())
-                });
+                })?;
                 return rt.fallback_fn((decl, scc_decls, compiler_ctx, compiler_st, core_ctx, core_st, w));
             }
             Err(MonoErr::Trap(t)) => return Err(t),

@@ -768,7 +768,7 @@ lean_rt::prim! {
         let Some(parser_ext_obj) = resolve_parser_ext(rt) else {
             return rt.fallback_fn((x1, stx_raw, cmd_ctx, cmd_st_ref_raw, w));
         };
-        let stack_obj = env::persistent_state_in(rt, parser_ext_obj.borrow().field(1), checked_env, Ref::scalar(0))?;
+        let stack_obj = env::persistent_state_default_in(rt, parser_ext_obj.borrow().field(1), checked_env)?;
         let state_stack = stack_obj.borrow().field(0);
         if state_stack.is_scalar() {
             return rt.fallback_fn((x1, stx_raw, cmd_ctx, cmd_st_ref_raw, w));

@@ -4503,7 +4503,16 @@ pub(super) fn simp_decl_cache_begin<C: Core>(
         phase,
         small_threshold,
     );
-    rt.host.exts.compiler_entries.simp_decl_cache_begin(key);
+    let hit = rt
+        .host
+        .exts
+        .compiler_entries
+        .simp_decl_cache_matches(key)
+        .is_some_and(|stamp| same_built_state_opt(rt, checked_env.get(), Some(stamp)));
+    if !hit {
+        let stamp = try_built_state_stamp(rt, checked_env.get());
+        rt.host.exts.compiler_entries.simp_decl_cache_reset(key, stamp);
+    }
     Ok(())
 }
 
@@ -4534,7 +4543,16 @@ pub(super) fn to_lcnf_flags_begin<C: Core>(rt: &mut Rt<H<C>>, checked_env: Env<'
         checked_ver,
         checked_env.exporting(),
     );
-    rt.host.exts.compiler_entries.to_lcnf_flags_begin(key);
+    let hit = rt
+        .host
+        .exts
+        .compiler_entries
+        .to_lcnf_flags_matches(key)
+        .is_some_and(|stamp| same_built_state_opt(rt, checked_env.get(), Some(stamp)));
+    if !hit {
+        let stamp = try_built_state_stamp(rt, checked_env.get());
+        rt.host.exts.compiler_entries.to_lcnf_flags_reset(key, stamp);
+    }
     Ok(())
 }
 
@@ -4558,6 +4576,9 @@ pub(super) fn csimp_smap_in<C: Core>(
     rt: &mut Rt<H<C>>,
     checked_env: Env<'_>,
 ) -> R<Option<Obj<lean::SMap<lean::Name, Any>>>> {
+    if lean_states(checked_env.exts()) {
+        return Ok(None);
+    }
     let pext = match rt.host.exts.compiler_entries.csimp_ext {
         Some(p) => p,
         None => {
@@ -4567,7 +4588,7 @@ pub(super) fn csimp_smap_in<C: Core>(
             p
         }
     };
-    let st = persistent_state_in(rt, pext, checked_env, Obj::scalar(0).borrow())?;
+    let st = persistent_state_default_in(rt, pext, checked_env)?;
     // SimpleScopedEnvExtension State = ScopedEnvExtension.State: field 0 = stateStack (List (Entry))
     let stack = st.borrow().field(0);
     if stack.is_scalar() {
@@ -10854,6 +10875,13 @@ fn persistent_state_raw<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>, env: Env<'_>, 
     let checked = async_mode.is_scalar() && async_mode.unbox() == 0;
     let v = if checked { checked_exts_version(rt, env.get())? } else { exts_version(env.exts())? };
     env_state(rt, ext.field(0), v, env)
+}
+
+/// Read `PersistentEnvExtension.getState` using the extension's own default `asyncMode`
+/// (`ext.toEnvExtension.asyncMode`), matching `PersistentEnvExtension.getState` and `ScopedEnvExtension.getState`.
+pub(super) fn persistent_state_default_in<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>, env: Env<'_>) -> R<Obj> {
+    let async_mode = ext.field(0).field(2);
+    persistent_state_in(rt, ext, env, async_mode)
 }
 
 pub(super) fn persistent_state_in<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>, env: Env<'_>, async_mode: Ref<'_>) -> R<Obj> {

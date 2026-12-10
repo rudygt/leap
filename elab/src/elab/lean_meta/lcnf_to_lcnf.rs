@@ -241,7 +241,7 @@ struct ToLcnfRunner<'a> {
     core_ctx: Ref<'a, CoreContext>,
     core_st: Ref<'a, StRef<CoreState>>,
     env: Obj<Any>,
-    csimp_smap: Option<Obj<SMap<Name, Any>>>,
+    csimp_smap: Obj<SMap<Name, Any>>,
     is_module: bool,
     exporting: bool,
     max_rec_depth: u64,
@@ -621,9 +621,7 @@ impl<'a> ToLcnfRunner<'a> {
         if lean_rt::calls::lcnf_has_macro_inline(rt, self.env.clone(), lean_name.clone())? {
             flags |= FLAG_MACRO_INLINE;
         }
-        if let Some(smap) = self.csimp_smap.as_ref()
-            && smap_contains_name(smap.borrow(), lean_name.borrow())
-        {
+        if smap_contains_name(self.csimp_smap.borrow(), lean_name.borrow()) {
             flags |= FLAG_CSIMP;
         }
         if lean_rt::calls::lcnf_is_matcher_like_core(rt, self.env.clone(), lean_name.clone())? {
@@ -2597,7 +2595,9 @@ lean_rt::prim! {
         let is_module = checked_env.is_module();
         let exporting = checked_env.exporting();
         env::to_lcnf_flags_begin(rt, checked_env)?;
-        let csimp_smap = env::csimp_smap_in(rt, checked_env)?;
+        let Some(csimp_smap) = env::csimp_smap_in(rt, checked_env)? else {
+            return rt.fallback_fn((e, e_type, c_ctx, c_st, core_ctx, core_st, w));
+        };
         let Some(overlay) = SimpOverlay::from_state(rt, c_st, core_st) else {
             return rt.fallback_fn((e, e_type, c_ctx, c_st, core_ctx, core_st, w));
         };
@@ -2810,7 +2810,9 @@ lean_rt::prim! {
 
         let inline_attr = lean_rt::calls::get_inline_attribute(rt, env_obj.clone(), decl_name.clone())?;
         env::to_lcnf_flags_begin(rt, checked_env)?;
-        let csimp_smap = env::csimp_smap_in(rt, checked_env)?;
+        let Some(csimp_smap) = env::csimp_smap_in(rt, checked_env)? else {
+            return rt.fallback_fn((decl_name_arg, c_ctx, c_st, core_ctx, core_st, w));
+        };
         let Some(overlay) = SimpOverlay::from_state(rt, c_st, core_st) else {
             return rt.fallback_fn((decl_name_arg, c_ctx, c_st, core_ctx, core_st, w));
         };

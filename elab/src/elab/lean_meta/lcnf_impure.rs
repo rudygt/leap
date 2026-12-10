@@ -2485,6 +2485,8 @@ lean_rt::prim! {
         if !env::elaborates_natively(rt, checked_env) {
             return rt.fallback_fn((decls, compiler_ctx, compiler_st, core_ctx, core_st, w));
         }
+        let orig_c_st = compiler_st.with_value(rt, |st| st.to_owned());
+        let orig_core_st = core_st.with_value(rt, |st| st.to_owned());
         let n = decls.len();
         let mut new_decls: Vec<Obj<LcnfDecl>> = Vec::with_capacity(n);
         let mut cur_env = env_obj;
@@ -2497,10 +2499,9 @@ lean_rt::prim! {
                 LcnfDeclValueView::Code(c) => {
                     let code_obj = c.code().to_owned();
                     let Some(overlay) = SimpOverlay::from_state(rt, compiler_st, core_st) else {
-                        if i == 0 && new_decls.is_empty() {
-                            return rt.fallback_fn((decls, compiler_ctx, compiler_st, core_ctx, core_st, w));
-                        }
-                        return Err(Trap("ExplicitBoxing SimpOverlay unavailable mid-SCC".into()));
+                        compiler_st.modify(rt, |_| (orig_c_st, ()))?;
+                        core_st.modify(rt, |_| (orig_core_st, ()))?;
+                        return rt.fallback_fn((decls, compiler_ctx, compiler_st, core_ctx, core_st, w));
                     };
                     let sig = decl.borrow().to_signature();
                     let rty = sig.type_().to_owned();
@@ -2522,10 +2523,9 @@ lean_rt::prim! {
                     let new_code = match ctx.visit_code(rt, code_obj.borrow()) {
                         Ok(nc) => nc,
                         Err(ImpErr::Bail) => {
-                            if i == 0 && ctx.aux_decls.is_empty() {
-                                return rt.fallback_fn((decls, compiler_ctx, compiler_st, core_ctx, core_st, w));
-                            }
-                            return Err(Trap("ExplicitBoxing bail mid-SCC".into()));
+                            compiler_st.modify(rt, |_| (orig_c_st, ()))?;
+                            core_st.modify(rt, |_| (orig_core_st, ()))?;
+                            return rt.fallback_fn((decls, compiler_ctx, compiler_st, core_ctx, core_st, w));
                         }
                         Err(ImpErr::Trap(t)) => return Err(t),
                     };
@@ -2565,11 +2565,17 @@ lean_rt::prim! {
             let sig = d.borrow().to_signature();
             if requires_boxed_version(rt, &cur_env, sig)? {
                 let Some(mut overlay) = SimpOverlay::from_state(rt, compiler_st, core_st) else {
-                    return Err(Trap("ExplicitBoxing addBoxedVersions overlay".into()));
+                    compiler_st.modify(rt, |_| (orig_c_st, ()))?;
+                    core_st.modify(rt, |_| (orig_core_st, ()))?;
+                    return rt.fallback_fn((decls, compiler_ctx, compiler_st, core_ctx, core_st, w));
                 };
                 let bdecl = match mk_boxed_version(rt, &mut overlay, &mut consts, sig) {
                     Ok(bd) => bd,
-                    Err(ImpErr::Bail) => return Err(Trap("mk_boxed_version bail".into())),
+                    Err(ImpErr::Bail) => {
+                        compiler_st.modify(rt, |_| (orig_c_st, ()))?;
+                        core_st.modify(rt, |_| (orig_core_st, ()))?;
+                        return rt.fallback_fn((decls, compiler_ctx, compiler_st, core_ctx, core_st, w));
+                    }
                     Err(ImpErr::Trap(t)) => return Err(t),
                 };
                 overlay.flush(rt, compiler_st, core_st)?;

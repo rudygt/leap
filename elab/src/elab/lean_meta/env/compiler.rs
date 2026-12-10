@@ -130,8 +130,10 @@ pub(super) struct Entries {
     triv_impure_struct_cache: FxHashMap<Name, Option<(Obj<lean::Name>, usize, usize)>>,
     expr_type_memo: ExprTypeMemo,
     simp_decl_cache_key: Option<(Name, usize, usize, usize, usize, bool, u8, u64)>,
+    simp_decl_cache_stamp: Option<super::BuiltStateStamp>,
     simp_decl_cache: hashbrown::HashTable<(Obj<lean::Name>, SimpDeclCacheEntry)>,
     to_lcnf_flags_key: Option<(Name, usize, usize, usize, usize, bool)>,
+    to_lcnf_flags_stamp: Option<super::BuiltStateStamp>,
     to_lcnf_flags_cache: FxHashMap<Name, u8>,
     impl_by_cases_on_cache: FxHashMap<Name, bool>,
     pub(super) csimp_ext: Option<Ref<'static>>,
@@ -170,9 +172,11 @@ impl Entries {
         self.base_type_cache_key = None;
         self.simp_decl_cache.clear();
         self.simp_decl_cache_key = None;
+        self.simp_decl_cache_stamp = None;
         self.to_lcnf_flags_cache.clear();
         self.impl_by_cases_on_cache.clear();
         self.to_lcnf_flags_key = None;
+        self.to_lcnf_flags_stamp = None;
     }
 
     pub(super) fn base_type_cache_get(
@@ -337,14 +341,25 @@ impl Entries {
         self.triv_impure_struct_cache.insert(type_name, info);
     }
 
-    pub(super) fn simp_decl_cache_begin(
+    pub(super) fn simp_decl_cache_matches(
+        &self,
+        key: (Name, usize, usize, usize, usize, bool, u8, u64),
+    ) -> Option<&super::BuiltStateStamp> {
+        if self.simp_decl_cache_key == Some(key) {
+            self.simp_decl_cache_stamp.as_ref()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn simp_decl_cache_reset(
         &mut self,
         key: (Name, usize, usize, usize, usize, bool, u8, u64),
+        stamp: Option<super::BuiltStateStamp>,
     ) {
-        if self.simp_decl_cache_key != Some(key) {
-            self.simp_decl_cache.clear();
-            self.simp_decl_cache_key = Some(key);
-        }
+        self.simp_decl_cache.clear();
+        self.simp_decl_cache_key = Some(key);
+        self.simp_decl_cache_stamp = stamp;
     }
 
     pub(super) fn simp_decl_cache_get(&self, name: Ref<'_, lean::Name>) -> Option<&SimpDeclCacheEntry> {
@@ -365,12 +380,23 @@ impl Entries {
         self.simp_decl_cache.insert_unique(h, (name, entry), |(k, _)| k.borrow().hash());
     }
 
-    pub(super) fn to_lcnf_flags_begin(&mut self, key: (Name, usize, usize, usize, usize, bool)) {
-        if self.to_lcnf_flags_key != Some(key) {
-            self.to_lcnf_flags_cache.clear();
-            self.impl_by_cases_on_cache.clear();
-            self.to_lcnf_flags_key = Some(key);
+    pub(super) fn to_lcnf_flags_matches(&self, key: (Name, usize, usize, usize, usize, bool)) -> Option<&super::BuiltStateStamp> {
+        if self.to_lcnf_flags_key == Some(key) {
+            self.to_lcnf_flags_stamp.as_ref()
+        } else {
+            None
         }
+    }
+
+    pub(super) fn to_lcnf_flags_reset(
+        &mut self,
+        key: (Name, usize, usize, usize, usize, bool),
+        stamp: Option<super::BuiltStateStamp>,
+    ) {
+        self.to_lcnf_flags_cache.clear();
+        self.impl_by_cases_on_cache.clear();
+        self.to_lcnf_flags_key = Some(key);
+        self.to_lcnf_flags_stamp = stamp;
     }
 
     pub(super) fn impl_by_cases_on_get(&self, name: Name) -> Option<bool> {

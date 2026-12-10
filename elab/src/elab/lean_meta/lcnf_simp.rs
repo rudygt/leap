@@ -5275,12 +5275,14 @@ lean_rt::prim! {
                 EstOutView::Error(e) => return Ok(Obj::<EstOut<Any, Any, LcnfDecl>>::error(e.field0().to_owned())),
             }
         }
+        if env::lean_states(checked_env.exts()) {
+            return rt.fallback_fn((decl, config, c_ctx, c_st, core_ctx, core_st, w));
+        }
         let folder_ext = lean_rt::calls::lcnf_folder_ext(rt)?;
-        let folder_state = env::persistent_state_in(
+        let folder_state = env::persistent_state_default_in(
             rt,
             folder_ext.borrow().erase(),
             checked_env,
-            Obj::scalar(0).borrow(),
         )?;
         let Ok(folder_pair) = folder_state.borrow().downcast::<Prod<List<Any>, SMap<Name, Any>>>() else {
             return rt.fallback_fn((decl, config, c_ctx, c_st, core_ctx, core_st, w));

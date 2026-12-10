@@ -268,15 +268,44 @@ fn assert_no_extra_threads(what: &str) {
         .file_name()
         .and_then(|t| t.to_str()?.parse().ok())
         .expect("this thread's id");
-    let threads: Vec<libc::pid_t> = std::fs::read_dir("/proc/self/task")
-        .expect("this process's threads")
-        .flatten()
-        .filter_map(|t| t.file_name().to_str()?.parse().ok())
-        .collect();
-    assert!(
-        threads.iter().all(|&t| t == me || t == main),
-        "threads besides the main one when {what}: {threads:?}"
-    );
+    let list_threads = || -> Vec<libc::pid_t> {
+        std::fs::read_dir("/proc/self/task")
+            .expect("this process's threads")
+            .flatten()
+            .filter_map(|t| t.file_name().to_str()?.parse().ok())
+            .collect()
+    };
+    let mut threads = list_threads();
+    // On Linux, `pthread_join` returns once `clear_child_tid` fires in `mm_release()`, slightly before
+    // `release_task()` removes `/proc/self/task/<tid>`. Wait briefly for recently joined threads to finish exiting.
+    if !threads.iter().all(|&t| t == me || t == main) {
+        for attempt in 0..100 {
+            if attempt < 4 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            threads = list_threads();
+            if threads.iter().all(|&t| t == me || t == main) {
+                return;
+            }
+        }
+        let details: Vec<String> = threads
+            .iter()
+            .filter(|&&t| t != me && t != main)
+            .map(|&t| {
+                let comm = std::fs::read_to_string(format!("/proc/self/task/{t}/comm"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|_| "?".into());
+                let state = std::fs::read_to_string(format!("/proc/self/task/{t}/status"))
+                    .ok()
+                    .and_then(|s| s.lines().find(|l| l.starts_with("State:")).map(|l| l.trim().to_string()))
+                    .unwrap_or_else(|| "State: ?".into());
+                format!("{t}({comm}, {state})")
+            })
+            .collect();
+        panic!("threads besides the main one when {what}: {threads:?} extra={details:?}");
+    }
 }
 
 /// Fork the process, returning `Ok(None)` in the child and `Ok(Some(pid))` in the parent.

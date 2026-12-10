@@ -144,10 +144,15 @@ pub fn blocking<H: Host, T: Send + 'static>(rt: &mut Rt<H>, f: impl FnOnce() -> 
         return trap("a synchronous callback started a second blocking I/O request");
     }
     let (mut sender, receiver) = background_work::<T>()?;
-    if let Err(error) = std::thread::Builder::new().spawn(move || {
+    let handle = match std::thread::Builder::new().spawn(move || {
         sender.send(Outcome::Finished(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))));
     }) {
-        return trap(format!("starting blocking I/O worker: {error}"));
+        Ok(handle) => handle,
+        Err(error) => return trap(format!("starting blocking I/O worker: {error}")),
+    };
+    let result = receiver.wait(rt);
+    if result.is_ok() {
+        let _ = handle.join();
     }
-    receiver.wait(rt)
+    result
 }
