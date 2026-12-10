@@ -5,6 +5,8 @@
 use std::sync::mpsc::{channel, Receiver, RecvError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::storage::page_cache::unlock;
+
 /// The value of work handed to a checking thread, received once the work is
 /// done.
 pub(crate) struct Handle<T>(Mutex<Receiver<T>>);
@@ -89,7 +91,9 @@ impl Pool {
     }
 
     fn idle(&self, thread: &Thread) {
-        self.idle.lock().unwrap_or_else(PoisonError::into_inner).push(thread.clone());
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        idle.push(thread.clone());
+        unlock(idle);
     }
 }
 
@@ -136,7 +140,9 @@ impl Checkers {
         #[cfg(not(test))]
         let idle = true;
         while idle {
-            let idle = self.pool().idle.lock().unwrap_or_else(PoisonError::into_inner).pop();
+            let mut threads = self.pool().idle.lock().unwrap_or_else(PoisonError::into_inner);
+            let idle = threads.pop();
+            unlock(threads);
             let Some(thread) = idle else { break };
             // An idle thread waits for tasks until the process ends. A send fails
             // only to a thread that has ended, and hands the task back, to be tried on the next.

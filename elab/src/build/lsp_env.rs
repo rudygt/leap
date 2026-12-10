@@ -510,7 +510,7 @@ impl LspBase {
             lean_meta::precompiled::set_precompiled(precompiled);
         }
 
-        let kernel_worker = crate::kernel::worker::BuildKernel::start();
+        let kernel_worker = crate::kernel::worker::BuildKernel::start_with_trusted_store(&set_dir.join("artifacts"));
 
         // Use the user's shared content-addressed snapshot cache (`~/.cache/leap/snapshots`, unless
         // `LEAP_BUILD_CACHE` overrides it) so `lake serve` reuses the dependency snapshot and kernel

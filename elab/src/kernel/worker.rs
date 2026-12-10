@@ -379,22 +379,32 @@ impl BuildKernel {
         Self::start_bin(std::path::Path::new("/proc/self/exe"))
     }
 
+    pub fn start_with_trusted_store(store: &std::path::Path) -> Result<Self, String> {
+        Self::start_bin_with_trust(std::path::Path::new("/proc/self/exe"), None, None, false, Some(store))
+    }
+
     pub fn start_bin(exe: &std::path::Path) -> Result<Self, String> {
         static TRUST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = TRUST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let trust_log = std::env::temp_dir().join(format!("leap-kernel-trust-{}-{seq}.log", std::process::id()));
-        Self::start_bin_with_trust(exe, None, Some(trust_log), true)
+        Self::start_bin_with_trust(exe, None, Some(trust_log), true, None)
     }
 
     fn start_inheriting(inherit_pid: u32, trust_log: Option<&std::path::Path>) -> Result<Self, String> {
-        Self::start_bin_with_trust(std::path::Path::new("/proc/self/exe"), Some(inherit_pid), trust_log.map(std::path::Path::to_path_buf), false)
+        Self::start_bin_with_trust(std::path::Path::new("/proc/self/exe"), Some(inherit_pid), trust_log.map(std::path::Path::to_path_buf), false, None)
     }
 
     fn start_with_trust_log(trust_log: Option<&std::path::Path>) -> Result<Self, String> {
-        Self::start_bin_with_trust(std::path::Path::new("/proc/self/exe"), None, trust_log.map(std::path::Path::to_path_buf), false)
+        Self::start_bin_with_trust(std::path::Path::new("/proc/self/exe"), None, trust_log.map(std::path::Path::to_path_buf), false, None)
     }
 
-    fn start_bin_with_trust(exe: &std::path::Path, inherit_pid: Option<u32>, trust_log: Option<std::path::PathBuf>, owns_trust_log: bool) -> Result<Self, String> {
+    fn start_bin_with_trust(
+        exe: &std::path::Path,
+        inherit_pid: Option<u32>,
+        trust_log: Option<std::path::PathBuf>,
+        owns_trust_log: bool,
+        trusted_store: Option<&std::path::Path>,
+    ) -> Result<Self, String> {
         use std::os::unix::process::CommandExt;
         let mut command = Command::new(exe);
         command.arg0(std::fs::canonicalize(exe).map_err(|e| e.to_string())?).arg("kernel-worker").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(worker_stderr());
@@ -413,6 +423,11 @@ impl BuildKernel {
             command.env("LEAP_KERNEL_TRUST_LOG", path);
         } else {
             command.env_remove("LEAP_KERNEL_TRUST_LOG");
+        }
+        if let Some(store) = trusted_store {
+            command.env("LEAP_KERNEL_TRUSTED_STORE", store);
+        } else {
+            command.env_remove("LEAP_KERNEL_TRUSTED_STORE");
         }
         let mut child = command.spawn().map_err(|e| format!("start kernel worker: {e}"))?;
         let (input, output) = (child.stdin.take().expect("piped stdin"), child.stdout.take().expect("piped stdout"));
@@ -2220,6 +2235,8 @@ struct TrustState {
     begun: rustc_hash::FxHashSet<u32>,
     committed: rustc_hash::FxHashSet<(u32, crate::artifact::Hash)>,
     cache_artifacts_dir: std::path::PathBuf,
+    /// Prebuilt workspace artifact store trusted by an `lsp-template` kernel worker across forked file sessions.
+    trusted_store: Option<std::path::PathBuf>,
     log: Option<TrustLog>,
     /// Successor kernel worker `(pid, secret_token)` registered during restage handoff; late commits from lingering
     /// sessions on this retiring worker are forwarded directly to it before replying to the lane.
@@ -2237,6 +2254,7 @@ impl TrustState {
             begun: Default::default(),
             committed: Default::default(),
             cache_artifacts_dir,
+            trusted_store: None,
             log: None,
             successor: None,
             inherit_token: None,
@@ -2251,11 +2269,16 @@ impl TrustState {
     }
 
     fn from_env() -> Self {
-        match std::env::var_os("LEAP_KERNEL_TRUST_LOG") {
+        let mut state = match std::env::var_os("LEAP_KERNEL_TRUST_LOG") {
             Some(path) => Self::with_log(std::path::Path::new(&path))
                 .unwrap_or_else(|e| panic!("{e}")),
             None => Self::new(),
+        };
+        if let Some(store) = std::env::var_os("LEAP_KERNEL_TRUSTED_STORE") {
+            let dir = std::path::PathBuf::from(store);
+            state.trusted_store = Some(std::fs::canonicalize(&dir).unwrap_or(dir));
         }
+        state
     }
 
     fn sync_from_log(&mut self) {
@@ -2300,6 +2323,13 @@ impl TrustState {
     fn is_in_user_cache(&self, path: &std::path::Path) -> bool {
         let Ok(canon) = std::fs::canonicalize(path) else { return false };
         let base = std::fs::canonicalize(&self.cache_artifacts_dir).unwrap_or_else(|_| self.cache_artifacts_dir.clone());
+        canon.starts_with(&base)
+    }
+
+    fn is_in_trusted_store(&self, path: &std::path::Path) -> bool {
+        let Some(store) = &self.trusted_store else { return false };
+        let Ok(canon) = std::fs::canonicalize(path) else { return false };
+        let base = std::fs::canonicalize(store).unwrap_or_else(|_| store.clone());
         canon.starts_with(&base)
     }
 }
@@ -2984,6 +3014,8 @@ fn requests(
                         } else if !t.build_started {
                             t.mark_committed(m.index, at.hash);
                             Ok(())
+                        } else if module.0.is_none() && t.is_in_trusted_store(&at.path) {
+                            Ok(())
                         } else {
                             Err(format!("refusing to import uncommitted kernel section for module {} ({})", m.name, crate::artifact::hex(&at.hash)))
                         }
@@ -3020,7 +3052,7 @@ fn requests(
                             Ok(())
                         } else if t.begun.contains(&m.index) {
                             Err(format!("refusing to import cached kernel section for module {} already begun in this build", m.name))
-                        } else if t.is_in_user_cache(&at.path) || !t.build_started {
+                        } else if t.is_in_user_cache(&at.path) || !t.build_started || (module.0.is_none() && t.is_in_trusted_store(&at.path)) {
                             Ok(())
                         } else {
                             Err(format!("refusing to import cached kernel section outside user cache: {}", at.path.display()))
@@ -4695,6 +4727,66 @@ mod tests {
         assert!(err_import.contains("uncommitted kernel section"), "unexpected error: {err_import}");
         let err_allow = receive::<Response>(&mut cursor).unwrap().result.unwrap_err();
         assert!(err_allow.contains("after build started"), "unexpected error: {err_allow}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lsp_trusted_store_allows_prebuilt_workspace_sections_after_fork() {
+        let dir = std::env::temp_dir().join(format!("leap-trust-lsp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = dir.join("artifacts");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let mut st = Store::empty();
+        let prop = st.prop();
+        let ax_a = Const { name: st.names.of("Lsp.DepA"), lparams: vec![], ty: prop, kind: Kind::Axiom, unsafe_: false };
+        let ax_b = Const { name: st.names.of("Lsp.DepB"), lparams: vec![], ty: prop, kind: Kind::Axiom, unsafe_: false };
+        let packet_a = Writer::transport(&st, &[&ax_a]);
+        let packet_b = Writer::transport(&st, &[&ax_b]);
+
+        // Produce two valid kernel sections from independent builds: one in the trusted store, one outside.
+        let produce = |idx: u32, packet: Vec<u8>, path: std::path::PathBuf| {
+            let mut reqs = Vec::new();
+            for req in [register(idx), Request::BeginModule(native(idx)), Request::Check(packet, Vec::new()), Request::CommitModule(Provenance::Source), Request::Quit] {
+                send(&mut reqs, &req).unwrap();
+            }
+            let mut out = Vec::new();
+            requests(&mut test_kernel(), &mut reqs.as_slice(), &mut out, &mut Endpoint::local(), &mut None, &std::sync::Mutex::new(TrustState::new())).unwrap();
+            let mut cursor = out.as_slice();
+            for _ in 0..3 { receive::<Response>(&mut cursor).unwrap().result.unwrap(); }
+            let bytes = receive::<Response>(&mut cursor).unwrap().result.unwrap();
+            let hash: crate::artifact::Hash = bytes[..32].try_into().unwrap();
+            std::fs::write(&path, &bytes[32..]).unwrap();
+            SectionAt { path, offset: 0, len: (bytes.len() - 32) as u64, hash }
+        };
+        let at_in = produce(0, packet_a, store.join("dep_a.sec"));
+        let at_out = produce(1, packet_b, outside.join("dep_b.sec"));
+
+        // Simulate an LSP template worker whose `build_started` is already set by an earlier `Request::Fork`.
+        let mut ts = TrustState::new();
+        ts.trusted_store = Some(std::fs::canonicalize(&store).unwrap());
+        ts.mark_started();
+        let trust = std::sync::Mutex::new(ts);
+
+        let mut reqs = Vec::new();
+        for req in [
+            register(0),
+            register(1),
+            Request::ImportSection(native(0), at_in),
+            Request::ImportSection(native(1), at_out),
+            Request::Quit,
+        ] {
+            send(&mut reqs, &req).unwrap();
+        }
+        let mut out = Vec::new();
+        requests(&mut test_kernel(), &mut reqs.as_slice(), &mut out, &mut Endpoint::local(), &mut None, &trust).unwrap();
+        let mut cursor = out.as_slice();
+        for _ in 0..3 { assert!(receive::<Response>(&mut cursor).unwrap().result.is_ok()); }
+        let err = receive::<Response>(&mut cursor).unwrap().result.unwrap_err();
+        assert!(err.contains("uncommitted kernel section"), "unexpected error: {err}");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -17,6 +17,8 @@
   partial, and must be rejected.
 - `slices/`: valid proofs by computation from verification projects (`tests/slices/`, made by
   `tests/slice.py`), which must be accepted within the timeout.
+- `known-limits/`: valid proofs this checker is known not to finish, each listed by name with its reason in
+  `tests/known-limits.tsv`. They must be accepted or run out of time or memory: a decline or a rejection fails.
 
 A rejected input that declares unsafe or partial constants may be declined instead: this
 checker does not vouch for unsafe code, and declining does not accept it.
@@ -58,6 +60,8 @@ ACCEPT, REJECT, DECLINE, NO_VERDICT = {"0"}, {"1"}, {"2"}, {"2", "timeout", "out
 # con-leche's exit codes: 0 accept, 1 reject, 2 decline, 3 malformed input, 124 timeout, 134 crash.
 CONLECHE_OUTCOMES = {"0": ACCEPT, "1": REJECT, "2": NO_VERDICT, "3": REJECT, "124": NO_VERDICT, "134": NO_VERDICT}
 # "accept-or-no-verdict" is for valid proofs near the 30 s cap where con-leche hits a resource limit.
+# A known limit may be reached, but no verdict other than acceptance may be given.
+KNOWN_LIMIT = ACCEPT | {"timeout", "out-of-memory"}
 DEVIATION_OUTCOMES = {"accept": ACCEPT, "reject": REJECT, "decline": DECLINE, "accept-or-no-verdict": ACCEPT | NO_VERDICT}
 
 
@@ -128,6 +132,20 @@ def rejected_cases():
 def slice_cases():
     for path in fixtures((ROOT / "tests/slices").glob("*.ndjson.gz"), ROOT / "tests/slices"):
         yield ACCEPT, f"slices/{path.name}", path, TIMEOUT
+
+
+def known_limit_cases():
+    folder = ROOT / "tests/known-limits"
+    listed = set()
+    for line in (ROOT / "tests/known-limits.tsv").read_text().splitlines():
+        if line and not line.startswith("#"):
+            name, _reason = line.split("\t")
+            listed.add(name)
+    present = {path.name for path in folder.glob("*.ndjson.gz")}
+    if listed != present:
+        sys.exit(f"known limits listed without a fixture: {sorted(listed - present)}; fixtures not listed: {sorted(present - listed)}")
+    for name in sorted(listed):
+        yield KNOWN_LIMIT, f"known-limits/{name}", folder / name, TIMEOUT
 
 
 def unsafe_inductive_cases():
@@ -216,7 +234,7 @@ def check(path, timeout, threads):
 def cases():
     raw = [
         *arena_cases(), *conleche_cases(), *rejected_cases(),
-        *slice_cases(), *unsafe_inductive_cases(), *mutual_definition_cases(), *malformed_cases(), *reserved_cases(),
+        *slice_cases(), *known_limit_cases(), *unsafe_inductive_cases(), *mutual_definition_cases(), *malformed_cases(), *reserved_cases(),
     ]
     return [
         (expected, name, path, timeout if "timeout" in expected else max(timeout, VERDICT_TIMEOUT))

@@ -1,0 +1,2 @@
+# fixture	reason this checker does not finish it
+resolve_max_zero.ndjson.gz	Lean 4.36 Proof.Reader.Levels's resolve_max_zero, proved by simp with the digit test unfolded: conversion reduces an Option.rec whose major premise decides Batteries' every-Char instance, enumerating all code points (Char.all, Nat.all 55296), where stock Lean's kernel never unfolds Char.all

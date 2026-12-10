@@ -189,8 +189,9 @@ impl<T> Cache<T> {
     }
 }
 
-/// Ends a critical section on the residents.
-fn unlock<T>(guard: MutexGuard<'_, Residents<T>>) {
+/// Ends a critical section, releasing `guard` explicitly rather than by its falling out of scope, so that the release
+/// shows in extracted code.
+pub(crate) fn unlock<T>(guard: MutexGuard<'_, T>) {
     drop(guard)
 }
 

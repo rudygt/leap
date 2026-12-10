@@ -37,14 +37,32 @@ const HEADER: u64 = 8 + 8 * 7 + 24 + SECTIONS as u64 * 32;
 /// The bytes of a loaded base: a file mapping supplied by the caller, or a
 /// heap copy of the file. Its start is 8-byte aligned.
 pub(crate) type Backing = Arc<dyn AsRef<[u8]> + Send + Sync>;
-/// A loaded base's backing as its sections hold it, read only through `observe` and `mapped_bytes`.
-#[derive(Clone)]
-pub(crate) struct Mapped(Backing);
+use mapped::Mapped;
 
-impl Mapped {
-    /// Wrap a caller-supplied backing at the OS boundary.
-    pub(crate) fn new(backing: Backing) -> Self {
-        Self(backing)
+/// The caller's backing behind a handle whose field only `Mapped::new` and `Mapped::read` touch, and the test of the
+/// alignment of the bytes read.
+mod mapped {
+    /// A loaded base's backing as its sections hold it, read only through `observe` and `mapped_bytes`.
+    #[derive(Clone)]
+    pub(crate) struct Mapped(super::Backing);
+
+    impl Mapped {
+        /// Wrap a caller-supplied backing at the OS boundary.
+        pub(crate) fn new(backing: super::Backing) -> Self {
+            Self(backing)
+        }
+
+        /// The backing's bytes.
+        #[inline]
+        pub(crate) fn read(&self) -> &[u8] {
+            (*self.0).as_ref()
+        }
+    }
+
+    /// Whether `bytes` start 8-byte aligned.
+    #[inline]
+    pub(crate) fn aligned(bytes: &[u8]) -> bool {
+        bytes.as_ptr() as usize % 8 == 0
     }
 }
 
@@ -68,12 +86,12 @@ impl Data {
 }
 /// The bytes of `mapped` and whether they start 8-byte aligned, from one reading of it.
 fn observe(mapped: &Mapped) -> (&[u8], bool) {
-    let all: &[u8] = (*mapped.0).as_ref();
-    (all, all.as_ptr() as usize % 8 == 0)
+    let all = mapped.read();
+    (all, mapped::aligned(all))
 }
 /// The bytes of `mapped`.
 fn mapped_bytes(mapped: &Mapped) -> &[u8] {
-    (*mapped.0).as_ref()
+    mapped.read()
 }
 /// A file's bytes in 8-byte aligned heap storage.
 #[cfg(test)]

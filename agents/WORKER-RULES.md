@@ -17,6 +17,7 @@ Your own stream (from the orchestrator) says which of these you're driving. Spee
 - Fix a class of bug by design (types, data structures, invariants), not with runtime checks or guards.
 - Design for speed and memory up front: no copied environments or extension states, no eager work Lean does lazily, no per-command work Lean skips.
 - Shared scripts and tooling (`bench/remote`, `bench/gate`, the lanes) have no owner: when one slows or blocks your work, fix it yourself.
+- Write code into files with the edit tool or a quoted heredoc (`<<'EOF'`); code passed through an unquoted heredoc, an interpolated string or backticks is run by the shell, which drops text from the source and creates stray files (`->x` is a redirect).
 - Decide implementation questions yourself. Work autonomously through your stream; while a long job runs, work on the next thing.
 - Don't do evidence work: no certificates, status narratives, run reports or bookkeeping files. Docs are evergreen: what the system is and how to run it, no history and no commit hashes.
 
