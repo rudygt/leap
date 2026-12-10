@@ -766,7 +766,7 @@ impl Core for Meta {
         if let Some(current) = modules.current && imports.iter().any(|&(i, ..)| modules.loaded(i).contains(current)) {
             return Err(ImportRootError::Current(modules.name(current)));
         }
-        if let Some((_, sections)) = &self.root_kernels.sources.image
+        if let Some((_, sections)) = &*self.root_kernels.sources.image
             && let Some(&(i, ..)) = imports.iter().find(|&&(i, ..)| {
                 !sections.iter().any(|&(k, _)| k == i) && !self.root_kernels.sources.imported.iter().any(|(m, _)| m.index == i)
             })

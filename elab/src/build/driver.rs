@@ -544,7 +544,7 @@ fn build_with(
         (Some(parser_cache), restored, ps)
     };
     startup_phase("parser tables", &mut phase);
-    let mut cx = Cx { e, ps: Lent::new(ps), parser_boot, export: pexport, unloaded: None, reference, set_renamed, set_renamed_stock, renamed: FxHashMap::default(), stock_ir_heads: FxHashMap::default(), stock_oleans: FxHashMap::default(), stock_auxiliaries: FxHashMap::default(),
+    let mut cx = Cx { e, ps: Lent::new(ps), parser_boot, export: pexport, unloaded: None, reference, set_renamed, set_renamed_stock, renamed: FxHashMap::default(), renamed_epoch: 0, stock_ir_heads: FxHashMap::default(), stock_oleans: FxHashMap::default(), stock_auxiliaries: FxHashMap::default(),
         out: out.to_path_buf(), artifacts };
     // From here on the parser reads the elaborator, whose meta layer runs the parsers written in Lean.
     if !toolchain {
@@ -658,10 +658,14 @@ fn build_with(
         let cache_keys = super::checkpoint::Zygote::precompute_cache_keys(&layout, &selected, cached.as_ref());
         super::checkpoint::Zygote::freeze_base(&mut cx, &lanes.root, multi);
         held.reallocate();
+        // Route supervisor bookkeeping, I/O buffers, and scratch allocations to the zygote's
+        // `MADV_DONTFORK` private heap; only published updates into `cx` enter the shared heap.
+        leap_sys::allocator::set_zygote_default_private();
         let mut zygote = super::checkpoint::Zygote::new(&mut cx, &layout, &selected, lanes, &mut held, cached, cache_keys);
         zygote.publish_cached();
         let shared = (crate::instr::count_with_workers() - startup, crate::instr::cycles_with_workers() - startup_cycles);
         if *startup_only {
+            leap_sys::allocator::set_zygote_default_shared();
             drop(zygote);
             drop(cx.e.m.kernel.take());
             std::mem::forget(cx);
@@ -669,8 +673,9 @@ fn build_with(
             return Some(0);
         }
         let track_mem = std::env::var_os("LEAP_PROFILE_BUILD").is_some() || !matches!(inputs, super::Inputs::Plan { .. });
-        let index = match recovery::fork_lanes(lanes, out, shared, track_mem, &mut zygote) {
+        let (index, save_learning) = match recovery::fork_lanes(lanes, out, shared, track_mem, &mut zygote) {
             recovery::Fork::Parent(code) => {
+                leap_sys::allocator::set_zygote_default_shared();
                 // The lanes handed the zygote what they prepared and resolved: it keeps them for later runs.
                 zygote.save_persisted_learned(&crate::artifact::hex(&set.key()));
                 if code == 0 && matches!(inputs, super::Inputs::Plan { .. }) && !toolchain && parser_bootstrap.is_none() {
@@ -683,11 +688,11 @@ fn build_with(
                 crate::shared::set_zygote_mode(false);
                 return Some(code);
             }
-            recovery::Fork::Lane(index) => index,
+            recovery::Fork::Lane(index, save_learning) => (index, save_learning),
         };
         // Before anything maps an image of the lane's own.
         crate::elab::lean_meta::note_inherited_images();
-        save_lane_learning = zygote.remaining_unpublished() > 1;
+        save_lane_learning = save_learning;
         zygote.forget_in_lane();
         // The lane: its own counters, persisted terms, recovery state, sampler and kernel worker, and its plan.
         crate::instr::after_fork();
@@ -700,7 +705,7 @@ fn build_with(
         cx.e.m.env.layer_for_lane();
         if let Some(m) = cx.e.m.modules.as_mut() { m.layer_for_lane(); }
         cx.export.layer_for_lane();
-        if let Some(b) = cx.ps.0.as_mut() { leap_sys::lent::rebox_for_lane(b); }
+        cx.ps.rebox_for_lane();
         cx.ps.layer_for_lane();
         crate::parse::tokens::TokenStr::layer_for_lane();
         crate::elab::hygiene::layer_for_lane();
@@ -1710,9 +1715,9 @@ pub(super) fn install_dependencies(cx: &mut Cx, image: &DependencyImage) {
     let path = image.lease.path.join("kernel.image");
     cx.e.m.kernel.as_mut().expect("the build's kernel").load_bootstrap_image(&path, image.sections.clone())
         .unwrap_or_else(|e| panic!("loading the dependencies' kernel image: {e}"));
-    cx.e.m.root_kernels.sources.image = Some((path, image.sections.clone()));
-    cx.e.m.root_kernels.sources.partial_axioms = cx.artifacts.partial_axioms().to_vec();
-    cx.e.m.root_kernels.sources.trust_log = cx.e.m.kernel.as_ref().and_then(|k| k.trust_log_path().map(std::path::Path::to_path_buf));
+    *cx.e.m.root_kernels.sources.image = Some((path, image.sections.clone()));
+    cx.e.m.root_kernels.sources.partial_axioms = cx.artifacts.partial_axioms().clone();
+    *cx.e.m.root_kernels.sources.trust_log = cx.e.m.kernel.as_ref().and_then(|k| k.trust_log_path().map(std::path::Path::to_path_buf));
 }
 
 /// Load the bootstrap set's declarations into a separate expression store and environment sharing `names`,
@@ -1758,26 +1763,39 @@ impl Reference {
 }
 
 /// Owned parser state temporarily moved into `CommandParser` while a command runs.
-pub(super) struct Lent<T>(Option<Box<T>>);
+pub(super) struct Lent<T> {
+    inner: Option<Box<T>>,
+    epoch: u64,
+}
 
 impl<T> Lent<T> {
-    pub(super) fn new(value: T) -> Self { Self(Some(Box::new(value))) }
-    pub(super) fn take(&mut self) -> Box<T> { self.0.take().expect("parser state lent to CommandParser") }
-    pub(super) fn put(&mut self, value: Box<T>) { self.0 = Some(value); }
+    pub(super) fn new(value: T) -> Self { Self { inner: Some(Box::new(value)), epoch: 0 } }
+    pub(super) fn take(&mut self) -> Box<T> { self.inner.take().expect("parser state lent to CommandParser") }
+    pub(super) fn put(&mut self, value: Box<T>) { self.inner = Some(value); }
     pub(super) fn rebox_for_lane(&mut self) {
-        if let Some(b) = &mut self.0 {
+        if let Some(b) = &mut self.inner {
             leap_sys::lent::rebox_for_lane(b);
+        }
+        self.epoch = leap_sys::allocator::publish_epoch();
+    }
+    pub(super) fn ensure_epoch(&mut self) {
+        if leap_sys::allocator::zygote_routing() {
+            let cur = leap_sys::allocator::publish_epoch();
+            if self.epoch < cur {
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                self.rebox_for_lane();
+            }
         }
     }
 }
 
 impl<T> std::ops::Deref for Lent<T> {
     type Target = T;
-    fn deref(&self) -> &T { self.0.as_deref().expect("parser state lent to CommandParser") }
+    fn deref(&self) -> &T { self.inner.as_deref().expect("parser state lent to CommandParser") }
 }
 
 impl<T> std::ops::DerefMut for Lent<T> {
-    fn deref_mut(&mut self) -> &mut T { self.0.as_deref_mut().expect("parser state lent to CommandParser") }
+    fn deref_mut(&mut self) -> &mut T { self.inner.as_deref_mut().expect("parser state lent to CommandParser") }
 }
 
 /// What the build keeps across modules: the environment, the parsers and the parser-extension entries of the modules
@@ -1798,6 +1816,7 @@ pub(super) struct Cx {
     pub(super) set_renamed_stock: FxHashSet<Name>,
     /// Checked pairs of stock and own auxiliary declarations, by defining project module.
     pub(super) renamed: FxHashMap<u32, Vec<(Name, Name)>>,
+    pub(super) renamed_epoch: u64,
     /// The interfaces of functions of stock's builds of imports leap built ([`same_interfaces`]), by import and
     /// function (none for one it has no compiled code of), read once per import for the functions asked; or why that
     /// build is not read.
@@ -3315,7 +3334,7 @@ fn store_artifact_opt(cx: &mut Cx, k: usize, origin: crate::artifact::Origin, co
     let native = cx.artifacts.native(k, cx.e.m.modules.as_ref().expect("the build's modules"));
     let sources = &mut cx.e.m.root_kernels.sources;
     sources.imported.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at));
-    sources.partial_axioms = cx.artifacts.partial_axioms().to_vec();
+    sources.partial_axioms = cx.artifacts.partial_axioms().clone();
     Ok(Some(artifact))
 }
 

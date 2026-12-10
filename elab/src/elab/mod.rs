@@ -782,17 +782,27 @@ impl<C: Core> Elab<C> {
         self.pf_eqn_infos.freeze_values(|v| v.freeze());
     }
 
+    pub fn layer_for_zygote(&mut self) {
+        self.layer_for_lane_inner(true);
+    }
+
     pub fn layer_for_lane(&mut self) {
+        self.layer_for_lane_inner(false);
+    }
+
+    fn layer_for_lane_inner(&mut self, in_zygote: bool) {
         self.rec_eqn_infos.layer_for_lane();
         self.pf_eqn_infos.layer_for_lane();
         let fi = self.fun_ind_infos.clone();
         let old_fi = std::mem::replace(&mut self.fun_ind_infos, fi);
+        let fresh_po = self.project_options.clone();
+        let old_po = std::mem::replace(&mut self.project_options, fresh_po);
+        let priv_guard = if in_zygote { Some(leap_sys::allocator::enter_zygote_private()) } else { None };
         let old_messages = std::mem::take(&mut self.messages);
         let old_mod_messages = std::mem::take(&mut self.module_messages);
         let old_task_logs = std::mem::take(&mut self.task_logs);
         let old_traces = std::mem::take(&mut self.traces);
         let old_pdiag = std::mem::take(&mut self.pending_diagnostics);
-        std::mem::forget((old_messages, old_mod_messages, old_task_logs, old_traces, old_pdiag));
         let old_scope = std::mem::take(&mut self.scope);
         let old_scopes = std::mem::take(&mut self.scopes);
         let old_decl_refs = std::mem::take(&mut self.decl_refs);
@@ -836,10 +846,10 @@ impl<C: Core> Elab<C> {
         let old_marks = std::mem::replace(&mut self.module_marks, fresh_marks);
         let old_rc = std::mem::take(&mut self.refused_consts);
         let old_sct = std::mem::take(&mut self.simp_const_thms);
-        let fresh_po = self.project_options.clone();
-        let old_po = std::mem::replace(&mut self.project_options, fresh_po);
         let old_info = std::mem::take(&mut self.info);
         let old_ref = std::mem::replace(&mut self.reference, crate::syntax::Syntax::missing());
+        drop(priv_guard);
+        std::mem::forget((old_messages, old_mod_messages, old_task_logs, old_traces, old_pdiag));
         std::mem::forget((old_ft, old_fl, old_eto, old_ad, old_mm, old_mal, old_marks, old_rc, old_sct, old_po, old_info, old_ref));
         std::mem::forget((
             old_fi, old_scope, old_scopes, old_decl_refs, old_suppressed, old_file_ns, old_new_ns,

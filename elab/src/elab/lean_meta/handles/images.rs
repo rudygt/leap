@@ -6,6 +6,7 @@ pub(super) struct ImageRanges {
     generation: usize,
     exports: Vec<(usize, usize)>,
     ranges: Vec<(usize, usize)>,
+    epoch: u64,
     /// Cached `(lo, len)` hit and miss intervals: `address.wrapping_sub(lo) < len` is a single branch.
     hit: [(usize, usize); 2],
     miss: [(usize, usize); 2],
@@ -18,6 +19,7 @@ impl ImageRanges {
         let old_exports = std::mem::replace(&mut self.exports, exp);
         let old_ranges = std::mem::replace(&mut self.ranges, rng);
         std::mem::forget((old_exports, old_ranges));
+        self.epoch = leap_sys::allocator::publish_epoch();
     }
     pub(super) fn update(&mut self, images: &lean_rt::images::Images) {
         let generation = images.generation();
@@ -30,11 +32,30 @@ impl ImageRanges {
     /// A build module's published entry region contains only immutable serialized data.
     pub(super) fn insert_export(&mut self, begin: usize, size: usize) {
         if size == 0 { return; }
+        if leap_sys::allocator::in_publish_mode() && self.epoch < leap_sys::allocator::publish_epoch() {
+            self.layer_for_lane();
+        }
         // Page-aligned mappings (`ZygotePack` and mmap regions) own their trailing partial page exclusively;
         // rounding `end` to the page boundary lets contiguous packed sections coalesce into one interval.
         let end = if begin & 4095 == 0 { (begin + size).next_multiple_of(4096) } else { begin + size };
         let range = (begin, end);
-        self.exports.push(range);
+        let epos = self.exports.partition_point(|r| r.0 < begin);
+        if epos > 0 && begin <= self.exports[epos - 1].1 {
+            self.exports[epos - 1].1 = self.exports[epos - 1].1.max(end);
+            while epos < self.exports.len() && self.exports[epos].0 <= self.exports[epos - 1].1 {
+                self.exports[epos - 1].1 = self.exports[epos - 1].1.max(self.exports[epos].1);
+                self.exports.remove(epos);
+            }
+        } else if epos < self.exports.len() && end >= self.exports[epos].0 {
+            self.exports[epos].0 = begin;
+            self.exports[epos].1 = self.exports[epos].1.max(end);
+            while epos + 1 < self.exports.len() && self.exports[epos + 1].0 <= self.exports[epos].1 {
+                self.exports[epos].1 = self.exports[epos].1.max(self.exports[epos + 1].1);
+                self.exports.remove(epos + 1);
+            }
+        } else {
+            self.exports.insert(epos, range);
+        }
         let pos = self.ranges.partition_point(|r| r.0 < begin);
         if pos > 0 && begin <= self.ranges[pos - 1].1 {
             self.ranges[pos - 1].1 = self.ranges[pos - 1].1.max(end);

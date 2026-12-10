@@ -665,6 +665,7 @@ impl LspBase {
             set_renamed,
             set_renamed_stock,
             renamed: FxHashMap::default(),
+            renamed_epoch: 0,
             stock_ir_heads: FxHashMap::default(),
             stock_oleans: FxHashMap::default(),
             stock_auxiliaries: FxHashMap::default(),

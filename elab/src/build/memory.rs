@@ -177,9 +177,10 @@ fn capture(root: u32, file_pss: &mut FilePss, module: bool) -> (Memory, TreePss,
     let failed = |pid, e: io::Error| (!matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)))
         .then(|| Process { pid, name: e.to_string(), pss: None, private: None, shared_vm_with: None });
     while let Some((pid, parent)) = todo.pop() {
-        if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
-            for task in tasks.flatten() {
-                if let Ok(ids) = fs::read_to_string(task.path().join("children")) {
+        let task_dir = std::path::PathBuf::from(format!("/proc/{pid}/task"));
+        if let Ok(names) = leap_sys::allocator::read_dir_names(&task_dir) {
+            for name in names {
+                if let Ok(ids) = fs::read_to_string(task_dir.join(name).join("children")) {
                     for child in ids.split_whitespace().filter_map(|p| p.parse::<u32>().ok()) {
                         if seen.insert(child) { todo.push((child, Some(pid))); }
                     }

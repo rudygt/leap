@@ -1593,7 +1593,9 @@ impl Modules {
         let mut order: Vec<u32> = self.effective_imports(m).iter().map(|e| e.module).collect();
         order.push(m);
         let order: std::rc::Rc<[u32]> = order.into();
-        *self.headers.borrow_mut() = Some((m, order.clone()));
+        if !leap_sys::allocator::base_frozen() {
+            *self.headers.borrow_mut() = Some((m, order.clone()));
+        }
         order
     }
     /// The modules of `v` in module `m`'s `header_modules` order, each with whether `v` sees its private part.
@@ -1796,8 +1798,13 @@ impl Modules {
         self.axioms.layer_for_lane();
         self.adopted.layer_for_lane();
         self.adopted_bits.freeze_in_lane();
-        std::mem::forget(std::mem::take(&mut self.closures));
-        std::mem::forget(std::mem::take(&mut self.headers));
+        let (old_closures, old_headers) = if leap_sys::allocator::zygote_routing() {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            (std::mem::take(&mut self.closures), std::mem::take(&mut self.headers))
+        } else {
+            (std::mem::take(&mut self.closures), std::mem::take(&mut self.headers))
+        };
+        std::mem::forget((old_closures, old_headers));
     }
     /// The declaration view of a file, including the declarations added by the file itself.
     pub fn visible(&self, m: u32) -> ModuleSet {
@@ -1820,9 +1827,16 @@ impl Modules {
         let key = (m, level, exported);
         if let Some(s) = self.closures.borrow().get(&key) { return s.clone(); }
         let s = self.compute_closure(m, level, exported);
-        let mut cache = self.closures.borrow_mut();
-        if cache.len() >= MAX_CLOSURES { cache.clear(); }
-        cache.insert(key, s.clone());
+        if leap_sys::allocator::zygote_routing() {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            let mut cache = self.closures.borrow_mut();
+            if cache.len() >= MAX_CLOSURES { cache.clear(); }
+            cache.insert(key, s.clone());
+        } else {
+            let mut cache = self.closures.borrow_mut();
+            if cache.len() >= MAX_CLOSURES { cache.clear(); }
+            cache.insert(key, s.clone());
+        }
         s
     }
     fn compute_closure(&self, m: u32, level: ImportAccess, exported: bool) -> ModuleSet {

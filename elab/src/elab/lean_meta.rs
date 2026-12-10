@@ -593,7 +593,12 @@ impl<C: Core> Host for MetaHost<C> {
     /// A task begun with no elaborator (the runtime's initializers, a program's before its `main`) has none of these.
     fn constant_init_begin(rt: &mut Rt<Self>) {
         let mark = rt.host.has_elab().then(|| rt.elab().m.import_work_begin());
-        rt.host.const_inits.push(mark);
+        if leap_sys::allocator::zygote_routing() {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            rt.host.const_inits.push(mark);
+        } else {
+            rt.host.const_inits.push(mark);
+        }
     }
     fn constant_init_end(rt: &mut Rt<Self>) {
         if let Some(mark) = rt.host.const_inits.pop().expect("constant init began") {
@@ -903,16 +908,39 @@ thread_local! {
     static TERM_ELAB_KINDS: std::cell::RefCell<rustc_hash::FxHashSet<String>> = std::cell::RefCell::new(Default::default());
     /// `TERM_ELAB_KINDS`'s answers by kind, until the set changes.
     static TERM_ELAB_KIND_CACHE: std::cell::RefCell<rustc_hash::FxHashMap<crate::name::Name, bool>> = std::cell::RefCell::new(Default::default());
+    static TERM_ELAB_KINDS_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Note a record of the current module's: a `[term_elab]` entry's syntax kind, whose elaborators run before the
 /// builtin one.
 pub fn note_record(names: &crate::name::Names, r: &crate::record::Record) {
     if let crate::record::Record::TermElab { name, .. } = r {
-        let k = crate::record::name_json(names, *name);
-        let kind = k.as_array().expect("a name").iter().map(|c| c.as_str().map_or_else(|| c.to_string(), |s| s.to_string())).collect::<Vec<_>>().join(".");
-        if TERM_ELAB_KINDS.with(|t| t.borrow_mut().insert(kind)) {
-            TERM_ELAB_KIND_CACHE.with(|c| c.borrow_mut().clear());
+        let kind = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            let k = crate::record::name_json(names, *name);
+            k.as_array().expect("a name").iter().map(|c| c.as_str().map_or_else(|| c.to_string(), |s| s.to_string())).collect::<Vec<_>>().join(".")
+        };
+        let already = TERM_ELAB_KINDS.with(|t| t.borrow().contains(&kind));
+        if !already {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+            if leap_sys::allocator::in_publish_mode() {
+                let cur = leap_sys::allocator::publish_epoch();
+                if TERM_ELAB_KINDS_EPOCH.with(|e| e.get()) < cur {
+                    TERM_ELAB_KINDS.with(|t| {
+                        let fresh = t.borrow().clone();
+                        let old = t.replace(fresh);
+                        std::mem::forget(old);
+                    });
+                    TERM_ELAB_KIND_CACHE.with(|c| {
+                        let old = c.replace(Default::default());
+                        std::mem::forget(old);
+                    });
+                    TERM_ELAB_KINDS_EPOCH.with(|e| e.set(cur));
+                }
+            }
+            if TERM_ELAB_KINDS.with(|t| t.borrow_mut().insert(kind.clone())) {
+                TERM_ELAB_KIND_CACHE.with(|c| c.borrow_mut().clear());
+            }
         }
     }
 }
@@ -3103,8 +3131,25 @@ pub fn freeze_incremental<C: Core>(e: &mut Elab<C>) {
     }
 }
 
+thread_local! {
+    static RT_REBOX_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Move the `Box<Rt<MetaHost<C>>>` shell onto a fresh publish-arena page once per publish epoch
+/// so inline field updates on `Rt`/`Exts`/`Objects` never write to pages mapped by live lanes.
+pub fn rebox_for_epoch<C: Core>() {
+    if leap_sys::allocator::in_publish_mode() {
+        let cur = leap_sys::allocator::publish_epoch();
+        if RT_REBOX_EPOCH.with(|e| e.get()) < cur {
+            Meta::<C>::rebox_for_lane();
+            RT_REBOX_EPOCH.with(|e| e.set(cur));
+        }
+    }
+}
+
 pub fn layer_for_zygote<C: Core>(e: &mut Elab<C>) {
     Meta::<C>::rebox_for_lane();
+    RT_REBOX_EPOCH.with(|e| e.set(leap_sys::allocator::publish_epoch()));
     TERM_ELAB_KINDS.with(|m| {
         let fresh = m.borrow().clone();
         let old = m.replace(fresh);
@@ -3122,8 +3167,11 @@ pub fn layer_for_zygote<C: Core>(e: &mut Elab<C>) {
         meta.rt.host.parsing.layer_for_lane();
         meta.rt.host.names.freeze_base();
         meta.rt.host.native_names.freeze_base();
-        reseat_meta_host_scratch(&mut meta.rt.host);
-        meta.rt.host.sync.layer_for_lane();
+        reseat_meta_host_scratch(&mut meta.rt.host, true);
+        {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            meta.rt.host.sync.layer_for_lane();
+        }
         meta.rt.host.hs.freeze_base();
         meta.rt.host.exts.freeze_base();
     }
@@ -3148,14 +3196,15 @@ pub fn layer_for_lane<C: Core>(e: &mut Elab<C>) {
         meta.rt.host.parsing.layer_for_lane();
         meta.rt.host.names.layer_for_lane();
         meta.rt.host.native_names.layer_for_lane();
-        reseat_meta_host_scratch(&mut meta.rt.host);
+        reseat_meta_host_scratch(&mut meta.rt.host, false);
         meta.rt.host.sync.layer_for_lane();
         meta.rt.host.hs.layer_for_lane();
         meta.rt.host.exts.layer_for_lane();
     }
 }
 
-fn reseat_meta_host_scratch<C: Core>(host: &mut MetaHost<C>) {
+fn reseat_meta_host_scratch<C: Core>(host: &mut MetaHost<C>, in_zygote: bool) {
+        let priv_guard = if in_zygote { Some(leap_sys::allocator::enter_zygote_private()) } else { None };
         let old_pnm = std::mem::replace(
             &mut host.persistent_name_memo,
             vec![(0, crate::name::Name::ANON); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
@@ -3173,7 +3222,7 @@ fn reseat_meta_host_scratch<C: Core>(host: &mut MetaHost<C>) {
         let old_iek = host.info_elaborators_key.take();
         let old_ic = host.info_conv.take();
         let old_df = host.diagnostic_file.take();
-        let old_ci = std::mem::take(&mut host.const_inits);
+        let old_ci = std::mem::replace(&mut host.const_inits, if in_zygote { Vec::with_capacity(64) } else { Vec::new() });
         let old_fm = std::mem::take(&mut host.frozen_mctxs);
         let old_gs = std::mem::take(&mut host.grind_simprocs);
         let old_ov = std::mem::take(&mut host.overlays);
@@ -3211,6 +3260,7 @@ fn reseat_meta_host_scratch<C: Core>(host: &mut MetaHost<C>) {
         let old_fo = std::mem::take(&mut host.frame_options);
         let old_kc = std::mem::take(&mut host.keyed_configs);
         let old_om = std::mem::take(&mut host.options_memo);
+        drop(priv_guard);
         let fresh_pi = host.pending_inits.clone();
         let old_pi = std::mem::replace(&mut host.pending_inits, fresh_pi);
         let fresh_iri = host.imported_regular_inits.clone();

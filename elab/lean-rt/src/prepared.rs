@@ -203,12 +203,7 @@ struct Pending {
     entry: Entry,
 }
 
-pub(crate) struct Store {
-    dir: std::path::PathBuf,
-    fingerprint: [u8; 32],
-    /// The loaded images, by address.
-    images: Vec<PreparedImage>,
-    by_name: FxHashMap<String, u32>,
+struct PrivStore {
     /// Each image's file, once read.
     files: Vec<Option<Loaded>>,
     /// The functions prepared in this run, by image.
@@ -218,22 +213,57 @@ pub(crate) struct Store {
     recorded: usize,
 }
 
+pub(crate) struct Store {
+    dir: std::path::PathBuf,
+    fingerprint: [u8; 32],
+    /// The loaded images, by address.
+    images: Vec<PreparedImage>,
+    by_name: FxHashMap<String, u32>,
+    /// Mutable per-process cache and pending output (`MADV_DONTFORK` in a frozen zygote).
+    priv_state: Box<PrivStore>,
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 impl Store {
-    /// Fresh lane-local `Store` sharing no mutable heap buffers with the zygote's `Box<Store>`.
-    pub(crate) fn clone_for_lane(&self) -> Self {
+    /// Fresh zygote `Store`: shared read-only metadata (`dir`, `images`, `by_name`) stays on the
+    /// shared heap for forked lanes, while `priv_state` lives in `zygote_private` (`MADV_DONTFORK`).
+    pub(crate) fn clone_for_zygote(&self) -> Self {
+        let n = self.images.len();
+        let priv_state = {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            Box::new(PrivStore {
+                files: (0..n).map(|_| None).collect(),
+                pending: FxHashMap::default(),
+                hits: 0,
+                recorded: 0,
+            })
+        };
         Self {
             dir: self.dir.clone(),
             fingerprint: self.fingerprint,
             images: self.images.clone(),
             by_name: self.by_name.clone(),
-            files: (0..self.files.len()).map(|_| None).collect(),
-            pending: FxHashMap::default(),
-            hits: 0,
-            recorded: 0,
+            priv_state,
+        }
+    }
+
+    /// Fresh lane-local `Store` sharing no mutable heap buffers with the zygote's `Box<Store>`.
+    pub(crate) fn clone_for_lane(&self) -> Self {
+        let n = self.images.len();
+        Self {
+            dir: self.dir.clone(),
+            fingerprint: self.fingerprint,
+            images: self.images.clone(),
+            by_name: self.by_name.clone(),
+            priv_state: Box::new(PrivStore {
+                files: (0..n).map(|_| None).collect(),
+                pending: FxHashMap::default(),
+                hits: 0,
+                recorded: 0,
+            }),
         }
     }
     fn image_of(&self, a: usize) -> Option<u32> {
@@ -256,13 +286,14 @@ impl Store {
     }
 
     fn loaded(&mut self, i: u32) -> &mut Loaded {
-        if self.files[i as usize].is_none() {
+        let _priv = leap_sys::allocator::enter_zygote_private();
+        if self.priv_state.files[i as usize].is_none() {
             let loaded = std::fs::read(self.path(i)).ok()
                 .and_then(|raw| Loaded::parse(raw, &self.by_name, &self.images))
                 .unwrap_or_else(Loaded::empty);
-            self.files[i as usize] = Some(loaded);
+            self.priv_state.files[i as usize] = Some(loaded);
         }
-        self.files[i as usize].as_mut().unwrap()
+        self.priv_state.files[i as usize].as_mut().unwrap()
     }
 }
 
@@ -340,8 +371,11 @@ impl<H: Host> Rt<H> {
         let by_name = images.iter().enumerate().map(|(i, m)| (m.name.clone(), i as u32)).collect();
         let n = images.len();
         self.prepared = Some(Box::new(Store {
-            dir, fingerprint: *h.finalize().as_bytes(), images, by_name, files: (0..n).map(|_| None).collect(),
-            pending: FxHashMap::default(), hits: 0, recorded: 0,
+            dir, fingerprint: *h.finalize().as_bytes(), images, by_name,
+            priv_state: Box::new(PrivStore {
+                files: (0..n).map(|_| None).collect(),
+                pending: FxHashMap::default(), hits: 0, recorded: 0,
+            }),
         }));
     }
 
@@ -357,51 +391,64 @@ impl<H: Host> Rt<H> {
             return None;
         }
         let i = self.prepared_image(f)?;
-        let key = encode_name(self.fns[f as usize].name);
-        let file = self.prepared.as_mut()?.loaded(i);
-        let begins = file.begins.as_ref()?;
-        let idx = file.entries.binary_search_by(|&(kr, _)| {
-            file.raw[kr.0 as usize..kr.1 as usize].cmp(&key)
-        }).ok()?;
-        let (vs, ve) = file.entries[idx].1;
-        if vs == ve { return None; }
-        file.entries[idx].1 = (0, 0);
-        let e: Entry = bincode::deserialize(&file.raw[vs as usize..ve as usize]).ok()?;
-        let lits: Vec<u64> = e.lits.iter().map(|&(d, off)| begins[d as usize].map(|b| (b + off as usize) as u64)).collect::<Option<_>>()?;
-        let mut ops = e.ops;
-        for &(k, w, l) in &e.vals {
-            *vals_of(&mut ops[k as usize])[w as usize] = lits[l as usize];
-        }
+        let (mut ops, args, tables, nvars, np, erased, decoded) = {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            let key = encode_name(self.fns[f as usize].name);
+            let file = self.prepared.as_mut()?.loaded(i);
+            let begins = file.begins.as_ref()?;
+            let idx = file.entries.binary_search_by(|&(kr, _)| {
+                file.raw[kr.0 as usize..kr.1 as usize].cmp(&key)
+            }).ok()?;
+            let (vs, ve) = file.entries[idx].1;
+            if vs == ve { return None; }
+            file.entries[idx].1 = (0, 0);
+            let e: Entry = bincode::deserialize(&file.raw[vs as usize..ve as usize]).ok()?;
+            let lits: Vec<u64> = e.lits.iter().map(|&(d, off)| begins[d as usize].map(|b| (b + off as usize) as u64)).collect::<Option<_>>()?;
+            let mut ops = e.ops;
+            for &(k, w, l) in &e.vals {
+                *vals_of(&mut ops[k as usize])[w as usize] = lits[l as usize];
+            }
+            (ops, e.args, e.tables, e.nvars, e.np, e.erased, e.decoded)
+        };
         for op in &mut ops {
             if let Some(g) = fid_of(op) {
                 *g = self.prepared_fid(i, *g);
             }
         }
-        for &k in &e.decoded {
+        for &k in &decoded {
             let g = self.prepared_fid(i, k);
             let callee = &self.fns[g as usize];
             if matches!(callee.kind, Kind::Prim(..)) && callee.head.as_ref().is_some_and(|h| h.is_extern()) {
+                let _priv = leap_sys::allocator::enter_zygote_private();
                 self.externs_reached.insert(g);
             }
         }
-        self.prepared.as_mut().unwrap().hits += 1;
-        Some(Prog { ops, args: e.args, tables: e.tables, nvars: e.nvars, np: e.np, erased: e.erased })
+        self.prepared.as_mut().unwrap().priv_state.hits += 1;
+        Some(Prog { ops: ops.clone(), args: args.clone(), tables: tables.clone(), nvars, np, erased })
     }
 
     /// The function id of callee `k` of image `i`'s file, resolved on first use.
     fn prepared_fid(&mut self, i: u32, k: u32) -> u32 {
-        let file = self.prepared.as_mut().unwrap().files[i as usize].as_mut().unwrap();
+        let file = self.prepared.as_mut().unwrap().priv_state.files[i as usize].as_mut().unwrap();
         let f = file.fids[k as usize];
         if f != UNRESOLVED {
             return f;
         }
         let (ns, ne) = file.names[k as usize];
-        let n = crate::native::decode_name_obj(&file.raw[ns as usize..ne as usize]);
-        let f = match self.find_name(n.borrow()) {
-            Some(f) => f,
-            None => self.fun_id_of(n.borrow()),
+        let found = {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            let n = crate::native::decode_name_obj(&file.raw[ns as usize..ne as usize]);
+            self.find_name(n.borrow())
         };
-        self.prepared.as_mut().unwrap().files[i as usize].as_mut().unwrap().fids[k as usize] = f;
+        let f = match found {
+            Some(f) => f,
+            None => {
+                let file = self.prepared.as_ref().unwrap().priv_state.files[i as usize].as_ref().unwrap();
+                let n = crate::native::decode_name_obj(&file.raw[ns as usize..ne as usize]);
+                self.fun_id_of(n.borrow())
+            }
+        };
+        self.prepared.as_mut().unwrap().priv_state.files[i as usize].as_mut().unwrap().fids[k as usize] = f;
         f
     }
 
@@ -412,6 +459,7 @@ impl<H: Host> Rt<H> {
         if self.trace || self.profile.is_some() || self.learning.is_some() {
             return;
         }
+        let _priv = leap_sys::allocator::enter_zygote_private();
         let Some(i) = self.prepared_image(f) else { return };
         let mut ops = p.ops.clone();
         let mut callees: Vec<u32> = Vec::new();
@@ -453,14 +501,14 @@ impl<H: Host> Rt<H> {
         let entry = Entry { decoded, lits: lit_rows, vals, ops, args: p.args.clone(), tables: p.tables.clone(), nvars: p.nvars, np: p.np, erased: p.erased };
         let pending = Pending { name: encode_name(self.fns[f as usize].name), images, callees, entry };
         let st = self.prepared.as_mut().unwrap();
-        st.recorded += 1;
-        st.pending.entry(i).or_default().push(pending);
+        st.priv_state.recorded += 1;
+        st.priv_state.pending.entry(i).or_default().push(pending);
     }
 
     /// Write the code prepared in this run to the store: each module's file gets this run's entries, its tables
     /// extended with their images and callees.
     pub fn save_prepared(&mut self) {
-        let Some(mut pending) = self.prepared.as_mut().map(|st| std::mem::take(&mut st.pending)) else { return };
+        let Some(mut pending) = self.prepared.as_mut().map(|st| std::mem::take(&mut st.priv_state.pending)) else { return };
         for (i, new) in pending.drain() {
             let st = self.prepared.as_ref().unwrap();
             // Processes finishing together merge into one file: each reads, merges and writes it holding its lock, so
@@ -514,13 +562,13 @@ impl<H: Host> Rt<H> {
                 let _ = std::fs::rename(&tmp, &path);
             }
             drop(lock);
-            self.prepared.as_mut().unwrap().files[i as usize] = None;
+            self.prepared.as_mut().unwrap().priv_state.files[i as usize] = None;
         }
     }
 
     /// The functions whose prepared code came from the store, and those prepared and recorded in this run.
     pub fn prepared_counts(&self) -> Option<(usize, usize)> {
-        self.prepared.as_ref().map(|st| (st.hits, st.recorded))
+        self.prepared.as_ref().map(|st| (st.priv_state.hits, st.priv_state.recorded))
     }
 
 }

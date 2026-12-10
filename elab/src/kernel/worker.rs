@@ -134,23 +134,41 @@ pub struct SectionAt {
 /// modules it installed or committed, in order, and the partial definitions the modules export as axioms.
 #[derive(Clone, Default)]
 pub struct KernelSources {
-    pub image: Option<(std::path::PathBuf, Vec<(u32, crate::artifact::Hash)>)>,
-    pub registered: Vec<(u32, String)>,
+    pub image: crate::shared::Shared<Option<(std::path::PathBuf, Vec<(u32, crate::artifact::Hash)>)>>,
+    pub registered: crate::shared::Shared<Vec<(u32, String)>>,
     /// Each without its partial axioms, which grow with the build: an import root computes those of the sections it
     /// takes (`Core::import_root`).
-    pub imported: Vec<(NativeModule, SectionAt)>,
+    pub imported: crate::shared::AppendVec<(NativeModule, SectionAt)>,
     /// The partial definitions the build's modules export as axioms, by module (`Artifacts::partial_axioms`).
-    pub partial_axioms: Vec<(u32, WireName)>,
+    pub partial_axioms: crate::shared::AppendVec<(u32, WireName)>,
     /// Append-only kernel-written trust journal shared across kernel restarts and isolated workers in this build.
-    pub trust_log: Option<std::path::PathBuf>,
+    pub trust_log: crate::shared::Shared<Option<std::path::PathBuf>>,
 }
 
 impl KernelSources {
+    pub(crate) fn freeze_for_fork(&mut self) {
+        self.image.freeze();
+        self.registered.freeze();
+        self.imported.freeze();
+        self.partial_axioms.freeze();
+        self.trust_log.freeze();
+    }
+
+    pub(crate) fn layer_for_lane(&mut self) {
+        self.image.freeze_in_lane();
+        self.registered.freeze_in_lane();
+        self.imported.layer_for_lane();
+        self.partial_axioms.layer_for_lane();
+        self.trust_log.freeze_in_lane();
+    }
+
     /// The imported sections in the closure of `imports`, in installation order.
     pub(crate) fn closure(&self, imports: &[u32]) -> Vec<&(NativeModule, SectionAt)> {
         let mut wanted: rustc_hash::FxHashSet<u32> = imports.iter().copied().collect();
-        let mut taken = vec![false; self.imported.len()];
-        for (i, (module, _)) in self.imported.iter().enumerate().rev() {
+        let n = self.imported.len();
+        let mut taken = vec![false; n];
+        for i in (0..n).rev() {
+            let (module, _) = &self.imported[i];
             if wanted.contains(&module.index) {
                 taken[i] = true;
                 wanted.extend(module.imports.iter().map(|&(index, _)| index));
@@ -1199,7 +1217,7 @@ impl BuildKernel {
         w.request(&Request::LoadRootImage(path.clone(), sections.clone()));
         w.done()?;
         if !sources.registered.is_empty() {
-            w.request(&Request::RegisterModules(sources.registered.clone()));
+            w.request(&Request::RegisterModules((*sources.registered).clone()));
             w.done()?;
         }
         let mut in_flight = 0usize;
@@ -1385,6 +1403,25 @@ impl KernelBufReader {
     }
 }
 
+impl KernelBufReader {
+    fn read_checked(inner: &mut dyn Read, buf: &mut [u8]) -> std::io::Result<usize> {
+        match inner.read(buf) {
+            Err(e) if e.raw_os_error() == Some(libc::EFAULT) && leap_sys::write_watch::enabled() => {
+                // Linux syscalls return EFAULT on PROT_READ pages instead of raising SIGSEGV; touch each
+                // page in userspace so write-watch records the shared-page write and unprotects it.
+                for off in (0..buf.len()).step_by(4096) {
+                    buf[off] = 0;
+                }
+                if let Some(last) = buf.last_mut() {
+                    *last = 0;
+                }
+                inner.read(buf)
+            }
+            res => res,
+        }
+    }
+}
+
 impl Read for KernelBufReader {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         if self.pos < self.cap {
@@ -1394,10 +1431,10 @@ impl Read for KernelBufReader {
             return Ok(n);
         }
         if out.len() >= self.buf.len() {
-            return self.inner.read(out);
+            return Self::read_checked(&mut *self.inner, out);
         }
         self.pos = 0;
-        self.cap = self.inner.read(&mut self.buf)?;
+        self.cap = Self::read_checked(&mut *self.inner, &mut self.buf)?;
         let n = self.cap.min(out.len());
         out[..n].copy_from_slice(&self.buf[..n]);
         self.pos = n;
@@ -2197,9 +2234,10 @@ impl EndpointId {
         // `USER_HZ`, in which `/proc` counts CPU time: 100 on Linux.
         const TICK: u64 = 10_000_000;
         let mut total = [0; 2];
-        let Ok(tasks) = std::fs::read_dir(format!("/proc/{}/task", self.pid)) else { return total };
-        for task in tasks.flatten() {
-            let Ok(stat) = std::fs::read_to_string(task.path().join("stat")) else { continue };
+        let task_dir = std::path::PathBuf::from(format!("/proc/{}/task", self.pid));
+        let Ok(names) = leap_sys::allocator::read_dir_names(&task_dir) else { return total };
+        for task_name in names {
+            let Ok(stat) = std::fs::read_to_string(task_dir.join(task_name).join("stat")) else { continue };
             let Some((head, fields)) = stat.rsplit_once(") ") else { continue };
             if head.split_once('(').map(|(_, comm)| comm) != Some(name.as_str()) { continue; }
             // Fields 14 and 15, `utime` and `stime`, counted from field 3.
@@ -3795,8 +3833,12 @@ fn release_checking_memory(kernel: &mut Kernel) -> Result<(), String> {
     Ok(())
 }
 
-/// Return freed allocator pages to the system (mimalloc's `mi_collect(true)`).
-pub(crate) fn collect_pages() { leap_sys::allocator::collect(true); }
+/// Return freed allocator pages to the system (`mi_collect`). In a lane or a post-freeze zygote, pass
+/// `force = false` so mimalloc skips frozen base arenas (`purge_expire == 0`) instead of writing their headers.
+pub(crate) fn collect_pages() {
+    let force = !crate::build::recovery::in_lane() && !leap_sys::allocator::base_frozen();
+    leap_sys::allocator::collect(force);
+}
 
 /// Switch a forked child's default mimalloc heap so post-fork allocations do not CoW-dirty inherited slabs.
 pub(crate) fn allocator_after_fork() { leap_sys::allocator::after_fork(); }

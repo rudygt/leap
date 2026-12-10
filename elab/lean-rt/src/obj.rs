@@ -421,6 +421,30 @@ pub fn after_base_freeze() {
     }
 }
 
+/// Seal the zygote's thread-local small-object and permanent bump cursors onto fresh 4 KiB page
+/// boundaries before `fork()`, and clear free-list heads so post-fork zygote allocations never
+/// write to pages mapped by live lanes.
+pub fn seal_for_fork() {
+    with_free(|f| {
+        f.heads = [ptr::null_mut(); SMALL / 8 + 1];
+        if !f.next.is_null() {
+            let aligned = (f.next as usize).next_multiple_of(4096);
+            if aligned < f.end as usize {
+                f.next = aligned as *mut u8;
+            } else {
+                f.next = ptr::null_mut();
+                f.end = ptr::null_mut();
+            }
+        }
+        f.permanent.next = ptr::null_mut();
+        f.permanent.end = ptr::null_mut();
+        let _priv = leap_sys::allocator::enter_zygote_private();
+        let fresh = f.chunks.clone();
+        let old = std::mem::replace(&mut f.chunks, fresh);
+        std::mem::forget(old);
+    });
+}
+
 pub fn after_fork() {
     SINGLE_THREADED_LANE.store(true, Ordering::Relaxed);
     RELEASES_FORKED.set(true);
@@ -782,11 +806,13 @@ fn permanent_alloc(sz: usize) -> O {
         // SAFETY: `p.next..p.end` is a valid bump slice of an 8-byte aligned `CHUNK`-byte allocation.
         unsafe {
             if p.end as usize - (p.next as usize) < bytes {
-                let chunk = alloc(Layout::from_size_align_unchecked(CHUNK, 8));
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                let block = if leap_sys::allocator::zygote_routing() { 4096 } else { CHUNK };
+                let chunk = alloc(Layout::from_size_align_unchecked(block, 8));
                 if chunk.is_null() { panic!("out of memory"); }
                 p.next = chunk;
-                p.end = chunk.add(CHUNK);
-                p.reserved += CHUNK;
+                p.end = chunk.add(block);
+                p.reserved += block;
             }
             let object = p.next;
             p.next = object.add(bytes);
@@ -812,13 +838,19 @@ fn carve(f: &mut Free, sz: usize) -> O {
             }
             f.tails += (f.end as usize) - (f.next as usize);
             f.reserved += chunk_size;
-            f.next = alloc(Layout::from_size_align_unchecked(chunk_size, chunk_size));
+            {
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                f.next = alloc(Layout::from_size_align_unchecked(chunk_size, chunk_size));
+            }
             if f.next.is_null() { panic!("out of memory"); }
             f.end = f.next.add(chunk_size);
             if f.owner == 0 { f.owner = NEXT_OWNER.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
             let chunk = f.next as *mut Chunk;
             chunk.write(Chunk { owner: f.owner, used: 0, free: 0 });
-            f.chunks.push(chunk);
+            {
+                let _priv = leap_sys::allocator::enter_zygote_private();
+                f.chunks.push(chunk);
+            }
             f.next = f.next.add(CHUNK_HEADER);
         }
         let p = f.next;
@@ -829,6 +861,7 @@ fn carve(f: &mut Free, sz: usize) -> O {
 
 #[cold]
 fn big_alloc(sz: usize) -> O {
+    let _shared = leap_sys::allocator::enter_zygote_shared();
     let layout = Layout::from_size_align(align8(sz), 8).expect("valid Lean object layout");
     // SAFETY: `layout` has non-zero size (`sz > SMALL`) and 8-byte alignment.
     let p = unsafe { alloc(layout).cast::<Header>() };
@@ -857,6 +890,9 @@ unsafe fn raw_free(o: O, sz: usize, free: Option<&mut Free>) {
         // SAFETY: `o` was allocated by `big_alloc(sz)` with `layout` and has no remaining references.
         unsafe { dealloc(o as *mut u8, layout); }
     } else {
+        if leap_sys::allocator::zygote_routing() && (o as usize) < leap_sys::allocator::pub_sealed() {
+            return;
+        }
         let c = (sz + 7) / 8;
         let push = |f: &mut Free| {
             // SAFETY: `o` is a dead `8 * c`-byte small cell pushed onto this thread's free list.
@@ -2978,6 +3014,7 @@ pub fn freeze_persistent(o: O, visited: &mut rustc_hash::FxHashSet<usize>) {
     if is_scalar(o) || o.is_null() { return; }
     let mut imm = SpanLookup::new();
     if imm.is_immutable(o as usize) { return; }
+    let _priv = leap_sys::allocator::enter_zygote_private();
     let mut todo: Vec<O> = vec![o];
     while let Some(cur) = todo.pop() {
         if is_scalar(cur) || cur.is_null() { continue; }

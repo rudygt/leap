@@ -166,9 +166,12 @@ fn tree_cpu(pid: u32) -> Duration {
             total += fields.get(11).and_then(|f| f.parse::<u64>().ok()).unwrap_or(0)
                 + fields.get(12).and_then(|f| f.parse::<u64>().ok()).unwrap_or(0);
         }
-        for task in fs::read_dir(format!("/proc/{p}/task")).into_iter().flatten().flatten() {
-            if let Ok(children) = fs::read_to_string(task.path().join("children")) {
-                todo.extend(children.split_whitespace().filter_map(|c| c.parse::<u32>().ok()));
+        let task_dir = std::path::PathBuf::from(format!("/proc/{p}/task"));
+        if let Ok(names) = leap_sys::allocator::read_dir_names(&task_dir) {
+            for name in names {
+                if let Ok(children) = fs::read_to_string(task_dir.join(name).join("children")) {
+                    todo.extend(children.split_whitespace().filter_map(|c| c.parse::<u32>().ok()));
+                }
             }
         }
     }
@@ -345,8 +348,8 @@ pub(super) fn end_lane(code: i32) -> ! {
 pub(super) enum Fork {
     /// The lanes' parent, once every lane ended: the build's exit code.
     Parent(i32),
-    /// A lane process, with its index.
-    Lane(usize),
+    /// A lane process, with its index and whether it should save learned runtime state.
+    Lane(usize, bool),
 }
 
 /// Lower the calling thread's scheduling priority below the zygote's and its kernel zygote's, once forked as a lane or a
@@ -453,9 +456,29 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
         }
         *watch = Watch { oom_before, kernel: kernel.as_ref().map(|k| k.1), ..Watch::default() };
         let (done_read, done_write) = std::io::pipe().expect("a lane's pipe");
+        // Copy `work` and `kernel` name onto the stack before `fork()` so the child never dereferences
+        // allocations in the zygote's `MADV_DONTFORK` private heap.
+        use std::os::unix::ffi::OsStrExt;
+        let work_bytes = work.as_os_str().as_bytes();
+        let mut work_buf = [0u8; 4096];
+        assert!(work_bytes.len() <= work_buf.len(), "recovery path exceeds stack buffer");
+        work_buf[..work_bytes.len()].copy_from_slice(work_bytes);
+        let work_len = work_bytes.len();
+        let mut kernel_buf = [0u8; 256];
+        let kernel_len = if let Some((name, _)) = &kernel {
+            let b = name.as_bytes();
+            assert!(b.len() <= kernel_buf.len(), "kernel socket name exceeds stack buffer");
+            kernel_buf[..b.len()].copy_from_slice(b);
+            Some(b.len())
+        } else {
+            None
+        };
         super::memory::collapse_heap();
+        lean_rt::obj::seal_for_fork();
+        leap_sys::allocator::seal_publish_for_fork();
         if leap_sys::write_watch::enabled() { lean_rt::ensure_segv_handler(); }
         leap_sys::write_watch::before_fork();
+        leap_sys::allocator::before_fork();
         match fork_child("a lane") {
             Forked::Child => {
                 // The lane's writes to what it inherited are watched from its first instruction: those of its setup
@@ -480,12 +503,18 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                 }
                 leap_sys::process::set_env_var("LEAP_BUILD_STRIPE", format!("{i}/{}", lanes.count));
                 leap_sys::process::set_env_var("LEAP_BUILD_CHECKPOINTS", &lanes.checkpoints);
-                leap_sys::process::set_env_var(RECOVERY, work);
-                if let Some((name, _)) = &kernel { leap_sys::process::set_env_var("LEAP_BUILD_KERNEL", name); }
+                leap_sys::process::set_env_var(RECOVERY, std::ffi::OsStr::from_bytes(&work_buf[..work_len]));
+                if let Some(klen) = kernel_len {
+                    let kname = std::str::from_utf8(&kernel_buf[..klen]).expect("utf8 kernel socket name");
+                    leap_sys::process::set_env_var("LEAP_BUILD_KERNEL", kname);
+                }
+                // `kernel` lives in the zygote's `MADV_DONTFORK` heap: forget without dropping.
+                std::mem::forget(kernel);
                 leap_sys::process::set_env_var("LEAP_BUILD_MODULE", module.to_string());
                 Some(i)
             }
             Forked::Parent(pid, pidfd) => {
+                leap_sys::allocator::after_fork_parent();
                 drop(done_write);
                 leap_sys::write_watch::arm_zygote();
                 running.insert(pid, LaneProcess { lane: i, pidfd, done: Some(done_read) });
@@ -525,6 +554,9 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
         zygote.emit_progress();
         zygote.absorb();
         reap_leaving(&mut leaving, &mut idle);
+        if running.is_empty() && leaving.is_empty() {
+            leap_sys::write_watch::disarm();
+        }
         let mut install_paused = false;
         let mut oom_batch: Option<Option<u64>> = None;
         for round in 0..2 {
@@ -541,6 +573,9 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                     install_paused |= zygote.install(&mut || reap_leaving(&mut leaving, &mut idle));
                 }
                 reap_leaving(&mut leaving, &mut idle);
+        if running.is_empty() && leaving.is_empty() {
+            leap_sys::write_watch::disarm();
+        }
             }
             leap_sys::write_watch::set_phase(3);
             while let Some(&i) = idle.first() {
@@ -557,7 +592,13 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                 let cur_len = crate::elab::lean_meta::externs_reached_len();
                 let externs_stale = lane_externs_len[i] != cur_len;
                 lane_externs_len[i] = cur_len;
-                zygote.freeze_for_fork(); if let Some(i) = fork(i, zygote.module_of(i), kernel, &failures[i], &mut lane_dirty[i], externs_stale, oom, &mut running, &mut watch[i]) { return Fork::Lane(i); }
+                let save_learning = zygote.remaining_unpublished() > 1;
+                zygote.freeze_for_fork();
+                if let Some(i) = fork(i, zygote.module_of(i), kernel, &failures[i], &mut lane_dirty[i], externs_stale, oom, &mut running, &mut watch[i]) {
+                    // The lane keeps the supervisor's state as it inherited it: a drop would free into pages it shares.
+                    std::mem::forget((recorder, works, failures, running, leaving, watch, codes, idle, lane_dirty, lane_externs_len, census));
+                    return Fork::Lane(i, save_learning);
+                }
                 zygote.clear_kernel_lane_extra();
             }
         }
@@ -568,6 +609,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
         // The processes that said they are done are reaped first.
         if running.is_empty() && leaving.is_empty() {
             if leap_sys::write_watch::mode().watch_zygote() {
+                eprintln!("[pub-arena] used={:.2} MiB", leap_sys::allocator::pub_used_bytes() as f64 / (1024.0 * 1024.0));
                 leap_sys::write_watch::finish_and_append_jsonl(&lanes.root.join("write-watch-zygote.jsonl"), "zygote");
             }
             zygote.emit_progress();
@@ -673,7 +715,13 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                     let externs_stale = lane_externs_len[i] != cur_len;
                     lane_externs_len[i] = cur_len;
                     let kernel = zygote.fork_kernel(i);
-                    zygote.freeze_for_fork(); if let Some(i) = fork(i, zygote.module_of(i), kernel, &failures[i], &mut lane_dirty[i], externs_stale, oom, &mut running, &mut watch[i]) { return Fork::Lane(i); }
+                    let save_learning = zygote.remaining_unpublished() > 1;
+                    zygote.freeze_for_fork();
+                    if let Some(i) = fork(i, zygote.module_of(i), kernel, &failures[i], &mut lane_dirty[i], externs_stale, oom, &mut running, &mut watch[i]) {
+                        // The lane keeps the supervisor's state as it inherited it: a drop would free into pages it shares.
+                        std::mem::forget((recorder, works, failures, running, leaving, watch, codes, idle, lane_dirty, lane_externs_len, census));
+                        return Fork::Lane(i, save_learning);
+                    }
                     zygote.clear_kernel_lane_extra();
                 }
             }

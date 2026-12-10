@@ -7,16 +7,48 @@ unsafe extern "C" {
     safe fn leap_configure_build_allocator();
     safe fn leap_allocator_fresh_heap();
     safe fn leap_allocator_prepare_child_heap();
+    safe fn leap_allocator_prepare_private_heap();
+    safe fn leap_allocator_prepare_publish_arena();
+    safe fn leap_allocator_seal_publish_for_fork();
+    safe fn leap_allocator_pub_alloc(size: usize, align: usize) -> *mut u8;
+    safe fn leap_allocator_pub_base() -> usize;
+    safe fn leap_allocator_pub_size() -> usize;
+    safe fn leap_allocator_pub_used() -> usize;
+    safe fn leap_allocator_pub_sealed() -> usize;
+    safe fn leap_allocator_priv_alloc(size: usize, align: usize) -> *mut u8;
+    safe fn leap_allocator_priv_zalloc(size: usize, align: usize) -> *mut u8;
+    safe fn leap_allocator_priv_free(addr: usize);
+    safe fn leap_allocator_mode() -> u8;
+    safe fn leap_allocator_in_publish() -> bool;
+    safe fn leap_allocator_before_fork();
+    safe fn leap_allocator_after_fork_parent();
     safe fn leap_allocator_after_fork();
     safe fn leap_allocator_join_fresh_heap();
     safe fn mi_collect(force: bool);
     safe fn leap_allocator_collect_default_heap(force: bool);
+    safe fn leap_allocator_record_base_mimalloc();
+    safe fn leap_allocator_is_base_mimalloc(addr: usize) -> bool;
+    safe fn leap_allocator_getdents64(fd: libc::c_int, buf: *mut u8, len: usize) -> isize;
     safe fn leap_allocator_page_map_base() -> usize;
     safe fn leap_allocator_prepared_start() -> usize;
     safe fn leap_allocator_prepared_end() -> usize;
+    safe fn leap_allocator_private_start() -> usize;
+    safe fn leap_allocator_private_end() -> usize;
+    safe fn leap_allocator_set_zygote_default_private();
+    safe fn leap_allocator_set_zygote_default_shared();
+    safe fn leap_allocator_push_private() -> bool;
+    safe fn leap_allocator_push_shared() -> bool;
+    safe fn leap_allocator_pop_heap();
 }
 
 static BASE_FROZEN: AtomicBool = AtomicBool::new(false);
+static ZYGOTE_ROUTING: AtomicBool = AtomicBool::new(false);
+static IN_FORKED_LANE: AtomicBool = AtomicBool::new(false);
+static PRIV_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PRIV_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PUB_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PUB_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PUBLISH_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Base address of mimalloc v3's 2 MiB top-level `_mi_page_map` directory.
 pub fn page_map_base() -> usize {
@@ -29,6 +61,11 @@ pub fn prepared_arena() -> (usize, usize) {
     (leap_allocator_prepared_start(), leap_allocator_prepared_end())
 }
 
+/// The `MADV_DONTFORK` user-slice span of the zygote's private heap: never mapped by any forked lane.
+pub fn private_arena() -> (usize, usize) {
+    (leap_allocator_private_start(), leap_allocator_private_end())
+}
+
 /// Whether this process is a zygote that froze its base ([`freeze_base`]).
 pub fn base_frozen() -> bool {
     BASE_FROZEN.load(Ordering::Relaxed)
@@ -39,19 +76,169 @@ pub fn configure_build_allocator() {
     leap_configure_build_allocator();
 }
 
+/// Right before `fork()` in the zygote: switch off the `MADV_DONTFORK` private theap so the child inherits
+/// a mapped default theap. Pair with [`after_fork_parent`] in the parent.
+pub fn before_fork() {
+    leap_allocator_before_fork();
+}
+
+/// Right after `fork()` in the parent zygote: restore the pre-fork default theap.
+pub fn after_fork_parent() {
+    leap_allocator_after_fork_parent();
+}
+
 /// In a forked child: the calling thread allocates from a heap in an arena of its own (the one its parent prepared,
 /// [`freeze_base`], or a fresh one), so that what it allocates does not copy the pages it inherited.
 pub fn after_fork() {
+    ZYGOTE_ROUTING.store(false, Ordering::Relaxed);
+    IN_FORKED_LANE.store(true, Ordering::Relaxed);
     leap_allocator_after_fork();
 }
 
 /// In the zygote, once, on the thread that forks its lanes, before the first fork: what it allocated so far is the
-/// base its lanes share. It prepares the heap a lane allocates from, and itself allocates from a fresh heap in an
-/// arena of its own from here on.
+/// base its lanes share. It prepares the heap a lane allocates from, its own shared post-base heap, and its
+/// `MADV_DONTFORK` private heap.
 pub fn freeze_base() {
     assert!(!BASE_FROZEN.swap(true, Ordering::Relaxed), "the base is frozen once");
     leap_allocator_prepare_child_heap();
     leap_allocator_fresh_heap();
+    leap_allocator_record_base_mimalloc();
+    leap_allocator_prepare_private_heap();
+    leap_allocator_prepare_publish_arena();
+    let priv_lo = leap_allocator_private_start();
+    let priv_hi = leap_allocator_private_end();
+    PRIV_BASE.store(priv_lo, Ordering::Release);
+    PRIV_SIZE.store(priv_hi.saturating_sub(priv_lo), Ordering::Release);
+    PUB_BASE.store(leap_allocator_pub_base(), Ordering::Release);
+    PUB_SIZE.store(leap_allocator_pub_size(), Ordering::Release);
+    ZYGOTE_ROUTING.store(true, Ordering::Release);
+}
+
+/// Seal the publish arena's current tail page before `fork()` so future publishes allocate on fresh pages.
+pub fn seal_publish_for_fork() {
+    leap_allocator_seal_publish_for_fork();
+    PUBLISH_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Monotonic fork epoch for the zygote's publish arena (incremented before every `fork()`).
+#[inline(always)]
+pub fn publish_epoch() -> u64 {
+    PUBLISH_EPOCH.load(Ordering::Relaxed)
+}
+
+/// Whether allocations on the current thread are currently routed to the zygote's publish arena.
+#[inline(always)]
+pub fn in_publish_mode() -> bool {
+    ZYGOTE_ROUTING.load(Ordering::Relaxed) && leap_allocator_in_publish()
+}
+
+/// Bytes consumed so far in the append-only publish arena.
+pub fn pub_used_bytes() -> usize {
+    leap_allocator_pub_used()
+}
+
+/// High-water address of the publish arena sealed before the last `fork()` (pages below are read-only).
+#[inline(always)]
+pub fn pub_sealed() -> usize {
+    leap_allocator_pub_sealed()
+}
+
+/// Whether this process is a frozen zygote routing allocations through `priv_arena`/`pub_arena`.
+#[inline(always)]
+pub fn zygote_routing() -> bool {
+    ZYGOTE_ROUTING.load(Ordering::Relaxed)
+}
+
+/// Current thread's zygote allocation mode (`0` = mimalloc, `1` = `priv_arena`, `2` = `pub_arena`).
+#[inline(always)]
+pub(crate) fn alloc_mode() -> u8 {
+    leap_allocator_mode()
+}
+
+/// Whether this process is a forked lane that must not `mi_free` inherited base mimalloc blocks.
+#[inline(always)]
+pub(crate) fn in_forked_lane() -> bool {
+    IN_FORKED_LANE.load(Ordering::Relaxed)
+}
+
+/// Whether `ptr` lies inside an inherited pre-freeze/zygote mimalloc arena (never freed by lanes).
+#[inline(always)]
+pub(crate) fn is_base_mimalloc(ptr: *const u8) -> bool {
+    leap_allocator_is_base_mimalloc(ptr as usize)
+}
+
+/// Fast-path check whether `ptr` belongs to the `MADV_DONTFORK` zygote-private arena.
+#[inline(always)]
+pub(crate) fn is_priv_ptr(ptr: *const u8) -> bool {
+    let base = PRIV_BASE.load(Ordering::Relaxed);
+    let size = PRIV_SIZE.load(Ordering::Relaxed);
+    base != 0 && (ptr as usize).wrapping_sub(base) < size
+}
+
+/// Fast-path check whether `ptr` belongs to the append-only publish arena.
+#[inline(always)]
+pub(crate) fn is_pub_ptr(ptr: *const u8) -> bool {
+    let base = PUB_BASE.load(Ordering::Relaxed);
+    let size = PUB_SIZE.load(Ordering::Relaxed);
+    base != 0 && (ptr as usize).wrapping_sub(base) < size
+}
+
+/// Allocate from the `MADV_DONTFORK` zygote-private arena.
+#[inline]
+pub(crate) fn priv_alloc(size: usize, align: usize) -> *mut u8 {
+    leap_allocator_priv_alloc(size, align)
+}
+
+/// Zeroed allocate from the `MADV_DONTFORK` zygote-private arena.
+#[inline]
+pub(crate) fn priv_zalloc(size: usize, align: usize) -> *mut u8 {
+    leap_allocator_priv_zalloc(size, align)
+}
+
+/// Free a block previously allocated from the `MADV_DONTFORK` zygote-private arena.
+#[inline]
+pub(crate) fn priv_free(ptr: *mut u8) {
+    leap_allocator_priv_free(ptr as usize);
+}
+
+/// Allocate from the append-only publish arena (returns null if full or uninitialized).
+#[inline]
+pub(crate) fn pub_alloc(size: usize, align: usize) -> *mut u8 {
+    leap_allocator_pub_alloc(size, align)
+}
+
+/// Switch the zygote's default heap to its `MADV_DONTFORK` private heap (for supervisor state and scratch).
+pub fn set_zygote_default_private() {
+    leap_allocator_set_zygote_default_private();
+}
+
+/// Restore the zygote's default heap to its inheritable shared heap.
+pub fn set_zygote_default_shared() {
+    leap_allocator_set_zygote_default_shared();
+}
+
+/// Temporarily route allocations to the zygote's `MADV_DONTFORK` private heap; restores the previous heap on drop.
+pub struct ZygoteHeapGuard(bool);
+
+impl Drop for ZygoteHeapGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.0 {
+            leap_allocator_pop_heap();
+        }
+    }
+}
+
+/// Route allocations on the current thread to the zygote's `MADV_DONTFORK` private heap until dropped.
+#[inline]
+pub fn enter_zygote_private() -> ZygoteHeapGuard {
+    ZygoteHeapGuard(leap_allocator_push_private())
+}
+
+/// Route allocations on the current thread to the zygote's append-only publish arena until dropped.
+#[inline]
+pub fn enter_zygote_shared() -> ZygoteHeapGuard {
+    ZygoteHeapGuard(leap_allocator_push_shared())
 }
 
 /// At the start of a thread of a forked child or of a zygote with a frozen base, before the thread allocates: it
@@ -63,10 +250,53 @@ pub fn join_fresh_heap() {
 
 /// Return freed allocator pages to the OS (`mi_collect`).
 pub fn collect(force: bool) {
+    if zygote_routing() {
+        return;
+    }
     mi_collect(force);
 }
 
 /// Return the calling thread's freed pages of its current heap to the OS.
 pub fn collect_default_heap(force: bool) {
     leap_allocator_collect_default_heap(force);
+}
+
+/// Read directory entry names (excluding `.` and `..`) using `getdents64` into a Rust `Vec<u8>`,
+/// avoiding `libc::opendir`'s internal `malloc` (which bypasses Rust's `GlobalAlloc` in a frozen zygote).
+pub fn read_dir_names(dir: &std::path::Path) -> std::io::Result<Vec<std::ffi::OsString>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(dir)?;
+    let fd = f.as_raw_fd();
+    let mut buf = vec![0u8; 32 * 1024];
+    let mut out = Vec::new();
+    loop {
+        let n = leap_allocator_getdents64(fd, buf.as_mut_ptr(), buf.len());
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if n == 0 {
+            break;
+        }
+        let mut off = 0usize;
+        let end = n as usize;
+        while off + 19 <= end {
+            let reclen = u16::from_ne_bytes([buf[off + 16], buf[off + 17]]) as usize;
+            if reclen < 19 || off + reclen > end {
+                break;
+            }
+            let name_slice = &buf[off + 19..off + reclen];
+            let nul = name_slice.iter().position(|&b| b == 0).unwrap_or(name_slice.len());
+            let name = &name_slice[..nul];
+            if name != b"." && name != b".." {
+                out.push(std::ffi::OsString::from_vec(name.to_vec()));
+            }
+            off += reclen;
+        }
+    }
+    Ok(out)
 }

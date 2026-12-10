@@ -186,6 +186,7 @@ pub(crate) struct Stack {
     /// Words in use, and reserved.
     top: usize,
     cap: usize,
+    from_priv: bool,
 }
 
 impl Stack {
@@ -199,16 +200,25 @@ impl Stack {
         // SAFETY: anonymous private mapping of `cap * 8` bytes; checked against `MAP_FAILED` below.
         let base = unsafe { libc::mmap(std::ptr::null_mut(), cap * 8, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0) };
         assert!(base != libc::MAP_FAILED, "reserving the interpreter's stack");
-        Stack { base: base as *mut u64, top: 0, cap }
+        Stack { base: base as *mut u64, top: 0, cap, from_priv: false }
+    }
+    /// A stack in the zygote's `MADV_DONTFORK` private arena (never mapped or watched across `fork()`).
+    pub(crate) fn new_private() -> Stack {
+        let _priv = leap_sys::allocator::enter_zygote_private();
+        let cap = 1usize << 18; // 2 MiB
+        let mut v = vec![0u64; cap].into_boxed_slice();
+        let base = v.as_mut_ptr();
+        std::mem::forget(v);
+        Stack { base, top: 0, cap, from_priv: true }
     }
     /// A stack with no room, the place of one a fiber took.
     pub(crate) fn none() -> Stack {
-        Stack { base: std::ptr::null_mut(), top: 0, cap: 0 }
+        Stack { base: std::ptr::null_mut(), top: 0, cap: 0, from_priv: false }
     }
     /// Release the frames and the pages they touched, keeping the reservation.
     pub(crate) fn release(&mut self) {
         self.top = 0;
-        if !self.base.is_null() {
+        if !self.base.is_null() && !self.from_priv {
             #[cfg(not(miri))]
             // SAFETY: `self.base..self.base + self.cap * 8` is our exclusive `mmap` reservation with no live frames (`top == 0`).
             unsafe { libc::madvise(self.base as *mut libc::c_void, self.cap * 8, libc::MADV_DONTNEED) };
@@ -246,7 +256,7 @@ impl Stack {
 
 impl Drop for Stack {
     fn drop(&mut self) {
-        if !self.base.is_null() {
+        if !self.base.is_null() && !self.from_priv {
             // SAFETY: `self.base..self.base + self.cap * 8` was mapped by `Stack::new` and is unmapped once on drop.
             unsafe { libc::munmap(self.base as *mut libc::c_void, self.cap * 8) };
         }
@@ -492,11 +502,214 @@ unsafe impl<H: Host> Send for SharedImports<H> {}
 // The directory never changes after `finish_imports`; lazy signature and primitive caches use OnceLock.
 unsafe impl<H: Host> Send for SharedFunctions<H> {}
 
+#[derive(Clone, Copy)]
+enum StaticEntry {
+    Slow,
+    Ir(&'static Prog),
+    Const(u64),
+    ConstShared(u64),
+    Native(crate::native::NativeFn),
+}
+
+impl StaticEntry {
+    #[inline(always)]
+    fn into_entry<H: Host>(self) -> Entry<H> {
+        match self {
+            Self::Slow => Entry::Slow,
+            Self::Ir(p) => Entry::Ir(p),
+            Self::Const(v) => Entry::Const(v),
+            Self::ConstShared(v) => Entry::ConstShared(v),
+            Self::Native(n) => Entry::Native(n),
+        }
+    }
+
+    #[inline(always)]
+    fn from_entry<H: Host>(e: Entry<H>) -> Option<Self> {
+        match e {
+            Entry::Slow => Some(Self::Slow),
+            Entry::Ir(p) => Some(Self::Ir(p)),
+            Entry::Const(v) => Some(Self::Const(v)),
+            Entry::ConstShared(v) => Some(Self::ConstShared(v)),
+            Entry::Native(n) => Some(Self::Native(n)),
+            Entry::Prim(_, _) => None,
+        }
+    }
+}
+
+enum OverlayChunk<T: Copy + 'static> {
+    Frozen(&'static [Option<T>; 64]),
+    Open(Box<[Option<T>; 64]>),
+}
+
+impl<T: Copy + 'static> OverlayChunk<T> {
+    #[inline(always)]
+    fn as_slice(&self) -> &[Option<T>; 64] {
+        match self {
+            Self::Frozen(r) => r,
+            Self::Open(b) => b,
+        }
+    }
+
+    fn clone_frozen(&self) -> Self {
+        match self {
+            Self::Frozen(r) => Self::Frozen(*r),
+            Self::Open(b) => Self::Open(b.clone()),
+        }
+    }
+}
+
+enum OverlayDir<T: Copy + 'static> {
+    Frozen(&'static [Option<OverlayChunk<T>>; 64]),
+    Open(Box<[Option<OverlayChunk<T>>; 64]>),
+}
+
+impl<T: Copy + 'static> OverlayDir<T> {
+    #[inline(always)]
+    fn as_slice(&self) -> &[Option<OverlayChunk<T>>; 64] {
+        match self {
+            Self::Frozen(r) => r,
+            Self::Open(b) => b,
+        }
+    }
+
+    fn clone_frozen(&self) -> Self {
+        match self {
+            Self::Frozen(r) => Self::Frozen(*r),
+            Self::Open(b) => Self::Open(Box::new(std::array::from_fn(|i| b[i].as_ref().map(OverlayChunk::clone_frozen)))),
+        }
+    }
+}
+
+/// Two-level radix copy-on-epoch overlay table (`64 × 64 = 4096` entries per directory, zero `unsafe`).
+///
+/// Before each `fork()`, [`seal_open`] leaks the `Open` leaves and directories modified in that epoch to
+/// `'static` (`Frozen`) inside the append-only publish arena. In the next epoch, mutating any entry copies
+/// only the tiny root (~2 KiB for 500k functions), the touched 64-slot directory (~1 KiB), and the single
+/// 64-entry leaf (~512 B) into fresh publish-arena pages, never writing to pages mapped by live lanes.
+struct ChunkedOverlay<T: Copy + 'static> {
+    root: Box<[Option<OverlayDir<T>>]>,
+    root_epoch: u64,
+    /// `(dir_idx, leaf_idx)` pairs currently `OverlayChunk::Open` (allocated in `zygote_private`).
+    open_leaves: Vec<(usize, usize)>,
+    /// `dir_idx` values currently `OverlayDir::Open` (allocated in `zygote_private`).
+    open_dirs: Vec<usize>,
+    /// Element indices written since the last `drain_dirty` (allocated in `zygote_private`).
+    dirty_ids: Vec<usize>,
+    non_empty: bool,
+}
+
+impl<T: Copy + 'static> ChunkedOverlay<T> {
+    fn empty() -> Self {
+        Self {
+            root: Box::default(),
+            root_epoch: 0,
+            open_leaves: Vec::new(),
+            open_dirs: Vec::new(),
+            dirty_ids: Vec::new(),
+            non_empty: false,
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, id: usize) -> Option<T> {
+        if !self.non_empty { return None; }
+        let dir = self.root.get(id >> 12)?.as_ref()?;
+        let chunk = dir.as_slice()[(id >> 6) & 63].as_ref()?;
+        chunk.as_slice()[id & 63]
+    }
+
+    fn seal_open(&mut self) {
+        if self.open_leaves.is_empty() && self.open_dirs.is_empty() { return; }
+        let (leaves, dirs) = {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            (std::mem::take(&mut self.open_leaves), std::mem::take(&mut self.open_dirs))
+        };
+        for (d, l) in leaves {
+            if let Some(Some(OverlayDir::Open(dir))) = self.root.get_mut(d)
+                && matches!(dir[l], Some(OverlayChunk::Open(_)))
+            {
+                let Some(OverlayChunk::Open(b)) = dir[l].take() else { unreachable!() };
+                dir[l] = Some(OverlayChunk::Frozen(Box::leak(b)));
+            }
+        }
+        for d in dirs {
+            if let Some(slot) = self.root.get_mut(d)
+                && matches!(slot, Some(OverlayDir::Open(_)))
+            {
+                let Some(OverlayDir::Open(b)) = slot.take() else { unreachable!() };
+                *slot = Some(OverlayDir::Frozen(Box::leak(b)));
+            }
+        }
+    }
+
+    fn drain_dirty(&mut self) -> Vec<usize> {
+        let _priv = leap_sys::allocator::enter_zygote_private();
+        std::mem::take(&mut self.dirty_ids)
+    }
+
+    fn forget_private_in_lane(&mut self) {
+        std::mem::forget(std::mem::take(&mut self.open_leaves));
+        std::mem::forget(std::mem::take(&mut self.open_dirs));
+        std::mem::forget(std::mem::take(&mut self.dirty_ids));
+    }
+
+    fn set(&mut self, id: usize, val: Option<T>) {
+        let d = id >> 12;
+        let l = (id >> 6) & 63;
+        let epoch = leap_sys::allocator::publish_epoch();
+        let need_new_root = d >= self.root.len()
+            || (leap_sys::allocator::in_publish_mode() && self.root_epoch < epoch);
+        if need_new_root {
+            let new_len = if d >= self.root.len() { (d + 1).next_power_of_two().max(16) } else { self.root.len() };
+            let mut next = Vec::with_capacity(new_len);
+            for slot in self.root.iter() {
+                next.push(slot.as_ref().map(OverlayDir::clone_frozen));
+            }
+            next.resize_with(new_len, || None);
+            let old = std::mem::replace(&mut self.root, next.into_boxed_slice());
+            if leap_sys::allocator::in_publish_mode() {
+                std::mem::forget(old);
+            }
+            self.root_epoch = epoch;
+        }
+        if !matches!(self.root[d], Some(OverlayDir::Open(_))) {
+            let fresh: Box<[Option<OverlayChunk<T>>; 64]> = match &self.root[d] {
+                Some(OverlayDir::Frozen(r)) => Box::new(std::array::from_fn(|i| r[i].as_ref().map(OverlayChunk::clone_frozen))),
+                Some(OverlayDir::Open(_)) => unreachable!(),
+                None => Box::new(std::array::from_fn(|_| None)),
+            };
+            self.root[d] = Some(OverlayDir::Open(fresh));
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            self.open_dirs.push(d);
+        }
+        let Some(OverlayDir::Open(dir)) = &mut self.root[d] else { unreachable!() };
+        if !matches!(dir[l], Some(OverlayChunk::Open(_))) {
+            let fresh = match &dir[l] {
+                Some(OverlayChunk::Frozen(r)) => Box::new(**r),
+                Some(OverlayChunk::Open(_)) => unreachable!(),
+                None => Box::new([None; 64]),
+            };
+            dir[l] = Some(OverlayChunk::Open(fresh));
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            self.open_leaves.push((d, l));
+        }
+        if let Some(OverlayChunk::Open(b)) = &mut dir[l] {
+            b[id & 63] = val;
+        }
+        if val.is_some() {
+            self.non_empty = true;
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            self.dirty_ids.push(id);
+        }
+    }
+}
+
 /// IR function IDs address the imported directory followed by declarations linked during execution.
 /// Adding a declaration leaves the much larger imported table in place.
 pub struct Functions<H: Host> {
     imported: std::sync::Arc<ImportedFunctions<H>>,
     changed_bits: Box<[u64]>,
+    zygote_code: ChunkedOverlay<&'static Prog>,
     zygote_changed: FxHashMap<u32, Box<Fun<H>>>,
     changed: FxHashMap<u32, Box<Fun<H>>>,
     zygote_added: Vec<Fun<H>>,
@@ -506,8 +719,8 @@ pub struct Functions<H: Host> {
 
 impl<H: Host> Functions<H> {
     fn new() -> Self { Self { imported: std::sync::Arc::new(ImportedFunctions { fns: Box::default(), shared_heads: Vec::new() }),
-        changed_bits: Box::default(), zygote_changed: FxHashMap::default(), changed: FxHashMap::default(),
-        zygote_added: Vec::new(), added: Vec::new(), lane_frozen: false } }
+        changed_bits: Box::default(), zygote_code: ChunkedOverlay::empty(), zygote_changed: FxHashMap::default(),
+        changed: FxHashMap::default(), zygote_added: Vec::new(), added: Vec::new(), lane_frozen: false } }
 
     fn layer_for_zygote(&mut self) {
         self.lane_frozen = true;
@@ -522,6 +735,7 @@ impl<H: Host> Functions<H> {
 
     fn layer_for_lane(&mut self) {
         self.lane_frozen = true;
+        self.zygote_code.forget_private_in_lane();
         let fresh_bits = self.changed_bits.clone();
         let old_bits = std::mem::replace(&mut self.changed_bits, fresh_bits);
         std::mem::forget(old_bits);
@@ -579,7 +793,19 @@ impl<H: Host> Functions<H> {
             imported.fns[id].code = Some(c);
             return;
         }
+        if self.lane_frozen && leap_sys::allocator::in_publish_mode() {
+            self.zygote_code.set(id, Some(c));
+            return;
+        }
         self[id].code = Some(c);
+    }
+
+    #[inline(always)]
+    fn get_code(&self, id: usize) -> Option<&'static Prog> {
+        if let Some(c) = self[id].code {
+            return Some(c);
+        }
+        self.zygote_code.get(id)
     }
     pub fn is_empty(&self) -> bool { self.imported.fns.is_empty() && self.zygote_added.is_empty() && self.added.is_empty() }
     pub fn iter(&self) -> impl Iterator<Item = &Fun<H>> {
@@ -938,6 +1164,7 @@ pub(crate) const UNRESOLVED: u32 = u32::MAX;
 struct EntryTable<H: Host> {
     base: Vec<Entry<H>>,
     zygote_own: Vec<Entry<H>>,
+    zygote_static: ChunkedOverlay<StaticEntry>,
     zygote_overrides: FxHashMap<u32, Entry<H>>,
     zygote_overridden_non_slow: bool,
     own: Vec<Entry<H>>,
@@ -950,6 +1177,7 @@ impl<H: Host> EntryTable<H> {
         Self {
             base: Vec::new(),
             zygote_own: Vec::new(),
+            zygote_static: ChunkedOverlay::empty(),
             zygote_overrides: FxHashMap::default(),
             zygote_overridden_non_slow: false,
             own: Vec::new(),
@@ -971,6 +1199,7 @@ impl<H: Host> EntryTable<H> {
         self.overridden_non_slow = false;
     }
     fn layer_for_lane(&mut self) {
+        self.zygote_static.forget_private_in_lane();
         if self.base.is_empty() {
             self.base = std::mem::take(&mut self.own);
             self.overrides = FxHashMap::default();
@@ -984,9 +1213,9 @@ impl<H: Host> EntryTable<H> {
         }
     }
     #[inline(always)]
-    fn get(&self, id: usize) -> Option<&Entry<H>> {
+    fn get_copy_opt(&self, id: usize) -> Option<Entry<H>> {
         if id < self.base.len() + self.zygote_own.len() + self.own.len() {
-            Some(&self[id])
+            Some(self.get_copy(id))
         } else {
             None
         }
@@ -1000,6 +1229,9 @@ impl<H: Host> EntryTable<H> {
                 if !self.overrides.is_empty() && let Some(&ov) = self.overrides.get(&(id as u32)) {
                     return ov;
                 }
+                if let Some(se) = self.zygote_static.get(id) {
+                    return se.into_entry();
+                }
                 if !self.zygote_overrides.is_empty() && let Some(&ov) = self.zygote_overrides.get(&(id as u32)) {
                     return ov;
                 }
@@ -1011,6 +1243,9 @@ impl<H: Host> EntryTable<H> {
             if off < z {
                 if !self.overrides.is_empty() && let Some(&ov) = self.overrides.get(&(id as u32)) {
                     return ov;
+                }
+                if let Some(se) = self.zygote_static.get(id) {
+                    return se.into_entry();
                 }
                 self.zygote_own[off]
             } else {
@@ -1025,11 +1260,19 @@ impl<H: Host> EntryTable<H> {
             if !matches!(self.base[id], Entry::Slow) {
                 self.overridden_non_slow = true;
             }
+            if leap_sys::allocator::in_publish_mode() && let Some(se) = StaticEntry::from_entry(val) {
+                self.zygote_static.set(id, Some(se));
+                return;
+            }
             self.overrides.insert(id as u32, val);
         } else {
             let off = id - b;
             let z = self.zygote_own.len();
             if off < z {
+                if leap_sys::allocator::in_publish_mode() && let Some(se) = StaticEntry::from_entry(val) {
+                    self.zygote_static.set(id, Some(se));
+                    return;
+                }
                 self.overrides.insert(id as u32, val);
             } else {
                 self.own[off - z] = val;
@@ -1581,7 +1824,7 @@ impl<H: Host> Rt<H> {
     #[inline]
     pub(crate) fn call_from_native(&mut self, f: u32, args: &[u64]) -> R<u64> {
         #[cfg(not(feature = "rc-check"))]
-        if let Entry::Prim(pf, mut owned) = self.entry[f as usize]
+        if let Entry::Prim(pf, mut owned) = self.entry.get_copy(f as usize)
             && !self.trace && self.profile.is_none()
         {
             self.frames.push(f);
@@ -1616,7 +1859,7 @@ impl<H: Host> Rt<H> {
     #[inline(always)]
     pub(crate) fn native_entry(&self, f: u32) -> Option<crate::native::NativeFn> {
         #[cfg(not(feature = "rc-check"))]
-        if let Some(&Entry::Native(n)) = self.entry.get(f as usize) {
+        if let Some(Entry::Native(n)) = self.entry.get_copy_opt(f as usize) {
             return Some(n);
         }
         None
@@ -1624,7 +1867,7 @@ impl<H: Host> Rt<H> {
 
     /// Whether `f`'s value is computed and cached (a constant).
     pub(crate) fn is_constant(&self, f: u32) -> bool {
-        matches!(self.entry[f as usize], Entry::Const(_) | Entry::ConstShared(_))
+        matches!(self.entry.get_copy(f as usize), Entry::Const(_) | Entry::ConstShared(_))
     }
 
     /// A locally added or replaced constant whose value this runtime has already computed.
@@ -1805,9 +2048,33 @@ impl<H: Host> Rt<H> {
                 _ => {}
             }
         }
+        let dirty_static = self.entry.zygote_static.drain_dirty();
+        for id in dirty_static {
+            if let Some(se) = self.entry.zygote_static.get(id) {
+                match se {
+                    StaticEntry::Const(v) if v != 0 && v & 1 == 0 => {
+                        if self.fns[id].head.as_ref().is_some_and(|h| h.ret.is_obj()) {
+                            crate::obj::freeze_persistent(std::ptr::with_exposed_provenance_mut(v as usize), visited);
+                        }
+                    }
+                    StaticEntry::ConstShared(v) if v != 0 && v & 1 == 0 => {
+                        let ptr = std::ptr::with_exposed_provenance_mut(v as usize);
+                        crate::obj::freeze_persistent(ptr, visited);
+                        // SAFETY: `Entry::ConstShared` holds a live heap Lean object.
+                        if unsafe { Ref::from_word(v) }.is_persistent() {
+                            to_const.push((id, v));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         for (id, v) in to_const {
             self.entry.set(id, Entry::Const(v));
         }
+        self.entry.zygote_static.seal_open();
+        self.fns.zygote_code.seal_open();
+        let _ = self.fns.zygote_code.drain_dirty();
         for fun in self.fns.changed.values_mut() {
             if fun.head.as_ref().is_some_and(Head::needs_freeze_for_fork) {
                 fun.head.as_mut().unwrap().freeze_for_fork();
@@ -1831,7 +2098,47 @@ impl<H: Host> Rt<H> {
         self.layer_native_for_lane();
         assert!(self.base_by_name.is_empty(), "base names already frozen");
         self.base_by_name = std::mem::take(&mut self.by_name);
-        self.reseat_scratch_for_layer();
+        self.reseat_scratch_for_zygote();
+    }
+
+    fn reseat_scratch_for_zygote(&mut self) {
+        // Scratch containers used during zygote `absorb_learned` and never read by lanes live in
+        // the zygote's `MADV_DONTFORK` private heap; lanes replace and forget them in `layer_for_lane`.
+        {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            if self.stack.top == 0 {
+                let old_stack = std::mem::replace(&mut self.stack, Stack::new_private());
+                std::mem::forget(old_stack);
+            }
+            let old_frames = std::mem::replace(&mut self.frames, Vec::with_capacity(512));
+            let old_trapped = std::mem::take(&mut self.trapped_frames);
+            let old_pb = std::mem::take(&mut *self.primitive_builtins.borrow_mut());
+            let old_ib = std::mem::take(&mut self.inline_bodies);
+            let old_se = std::mem::take(&mut self.signature_errors);
+            let old_taken = std::mem::take(&mut self.taken);
+            let old_externs = std::mem::take(&mut self.externs_reached);
+            std::mem::forget((old_frames, old_trapped, old_pb, old_ib, old_se, old_taken, old_externs));
+        }
+        let old_init_order = std::mem::take(&mut self.init_order);
+        let old_init_origins = std::mem::take(&mut self.init_origins);
+        if let Some(st) = self.prepared.as_deref() {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            let fresh = Box::new(st.clone_for_zygote());
+            std::mem::forget(self.prepared.replace(fresh));
+        }
+        let (inits, uninit, red_orig, exp_orig, calls) = (
+            self.inits.clone(), self.uninitialized.clone(), self.reduced_original.clone(),
+            self.exported_original.clone(), self.calls.clone(),
+        );
+        let old_inits = std::mem::replace(&mut self.inits, inits);
+        let old_uninit = std::mem::replace(&mut self.uninitialized, uninit);
+        let old_red_orig = std::mem::replace(&mut self.reduced_original, red_orig);
+        let old_exp_orig = std::mem::replace(&mut self.exported_original, exp_orig);
+        let old_calls = std::mem::replace(&mut self.calls, calls);
+        std::mem::forget((
+            old_init_order, old_init_origins,
+            old_inits, old_uninit, old_red_orig, old_exp_orig, old_calls,
+        ));
     }
 
     /// Freeze inherited runtime tables in a forked lane so lazy signature decodes, constant/bytecode
@@ -1961,7 +2268,7 @@ impl<H: Host> Rt<H> {
     pub(crate) fn code_of(&mut self, f: u32) { self.code(f); }
 
     fn code(&mut self, f: u32) -> &'static Prog {
-        if let Some(c) = self.fns[f as usize].code {
+        if let Some(c) = self.fns.get_code(f as usize) {
             return c;
         }
         // Preparing an IR function body on first call (decoding literals / interning names) is runtime setup, not
@@ -1972,6 +2279,7 @@ impl<H: Host> Rt<H> {
         }
         let _restore_beats = RestoreBeats(crate::obj::heartbeats());
         if self.check_ownership {
+            let _priv = leap_sys::allocator::enter_zygote_private();
             self.check_function(f);
         }
         if self.prepared.is_some()
@@ -1989,7 +2297,10 @@ impl<H: Host> Rt<H> {
         struct Res<'a, H: Host>(&'a mut Rt<H>, Vec<u32>);
         impl<H: Host> Resolve for Res<'_, H> {
             fn fun(&mut self, name: Ref<'_, crate::views::Name>) -> u32 {
-                let g = self.0.fun_id_of(name);
+                let g = {
+                    let _shared = leap_sys::allocator::enter_zygote_shared();
+                    self.0.fun_id_of(name)
+                };
                 self.1.push(g);
                 g
             }
@@ -1999,32 +2310,45 @@ impl<H: Host> Rt<H> {
             let _: &DeclHead = h;
             h.clone()
         };
-        let mut res = Res(self, Vec::new());
-        let mut tree = decode_code(&head, &mut res);
-        let decoded = std::mem::take(&mut res.1);
-        for &g in &decoded {
-            let callee = &self.fns[g as usize];
-            if matches!(callee.kind, Kind::Prim(..)) && callee.head.as_ref().is_some_and(|h| h.ext.is_some()) {
-                self.externs_reached.insert(g);
+        let (decoded, inlined, lits, prog) = {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            let mut res = Res(self, Vec::new());
+            let mut tree = decode_code(&head, &mut res);
+            let decoded = std::mem::take(&mut res.1);
+            for &g in &decoded {
+                let callee = &self.fns[g as usize];
+                if matches!(callee.kind, Kind::Prim(..)) && callee.head.as_ref().is_some_and(|h| h.ext.is_some()) {
+                    self.externs_reached.insert(g);
+                }
             }
-        }
-        let mut inlined = Vec::new();
-        if !self.trace {
-            crate::inline::inline(&mut tree, &mut |g| {
-                let b = self.inline_body(f, g);
-                if b.is_some() { inlined.push(g); }
-                b
-            });
-        }
-        let lits = if self.prepared.is_some() { crate::prepared::literals(&tree) } else { Vec::new() };
-        let bi = |g: u32| self.builtin(g);
-        let c: &'static Prog = Box::leak(Box::new(flatten(f, tree, &bi)));
+            let mut inlined = Vec::new();
+            if !self.trace {
+                crate::inline::inline(&mut tree, &mut |g| {
+                    let b = self.inline_body(f, g);
+                    if b.is_some() { inlined.push(g); }
+                    b
+                });
+            }
+            let lits = if self.prepared.is_some() { crate::prepared::literals(&tree) } else { Vec::new() };
+            let bi = |g: u32| self.builtin(g);
+            let prog = flatten(f, tree, &bi);
+            (decoded, inlined, lits, prog)
+        };
+        let c: &'static Prog = Box::leak(Box::new(Prog {
+            ops: prog.ops.clone(),
+            args: prog.args.clone(),
+            tables: prog.tables.clone(),
+            nvars: prog.nvars,
+            np: prog.np,
+            erased: prog.erased,
+        }));
         self.fns.set_code(f as usize, c);
         let fun = &self.fns[f as usize];
         if matches!(fun.kind, Kind::Ir) && c.np > 0 && fun.native.is_none() {
             self.entry.set(f as usize, Entry::Ir(c));
         }
         if self.prepared.is_some() {
+            let _priv = leap_sys::allocator::enter_zygote_private();
             self.record_prepared(f, c, &decoded, &inlined, &lits);
         }
         self.learn_code(f);
@@ -2040,7 +2364,9 @@ impl<H: Host> Rt<H> {
         if let Some(c) = self.inline_bodies.get(&g) {
             return c.clone();
         }
-        let c = self.inline_body_of(g).map(Rc::new);
+        let body = self.inline_body_of(g);
+        let _priv = leap_sys::allocator::enter_zygote_private();
+        let c = body.map(Rc::new);
         self.inline_bodies.insert(g, c.clone());
         c
     }
@@ -2060,6 +2386,7 @@ impl<H: Host> Rt<H> {
         struct Res<'a, H: Host>(&'a mut Rt<H>);
         impl<H: Host> Resolve for Res<'_, H> {
             fn fun(&mut self, name: Ref<'_, crate::views::Name>) -> u32 {
+                let _shared = leap_sys::allocator::enter_zygote_shared();
                 self.0.fun_id_of(name)
             }
         }
@@ -2201,6 +2528,7 @@ impl<H: Host> Rt<H> {
         struct Res<'a, H: Host>(&'a mut Rt<H>);
         impl<H: Host> Resolve for Res<'_, H> {
             fn fun(&mut self, name: Ref<'_, crate::views::Name>) -> u32 {
+                let _shared = leap_sys::allocator::enter_zygote_shared();
                 self.0.fun_id_of(name)
             }
         }
@@ -2357,7 +2685,7 @@ impl<H: Host> Rt<H> {
     fn resolve_primitive_entry(&mut self, f: u32) {
         let fun = &self.fns[f as usize];
         let Kind::Prim(p, own) = fun.kind else { return };
-        if !matches!(self.entry[f as usize], Entry::Slow) { return; }
+        if !matches!(self.entry.get_copy(f as usize), Entry::Slow) { return; }
         let Some(h) = &fun.head else { return };
         if h.params.len() > 64 { return; }
         let mut owned = 0u64;
@@ -2404,7 +2732,7 @@ impl<H: Host> Rt<H> {
                 let result = p(self, args);
                 self.meter_switch(metered);
                 if own == Own::Borrow {
-                    if let Entry::Prim(_, mut owned) = self.entry[f as usize] {
+                    if let Entry::Prim(_, mut owned) = self.entry.get_copy(f as usize) {
                         while owned != 0 {
                             let i = owned.trailing_zeros() as usize;
                             // SAFETY: `owned` marks parameters passed owned to an `Own::Borrow` primitive.
@@ -2581,7 +2909,7 @@ impl<H: Host> Rt<H> {
 
     /// Whether nullary declaration `f` holds its value: its initializer or body ran.
     pub fn has_value(&self, f: u32) -> bool {
-        matches!(self.entry[f as usize], Entry::Const(_) | Entry::ConstShared(_))
+        matches!(self.entry.get_copy(f as usize), Entry::Const(_) | Entry::ConstShared(_))
     }
 
     /// Run the initializer of `f`, a declaration whose module's initialization waited for an import: its value is its
@@ -2633,7 +2961,7 @@ impl<H: Host> Rt<H> {
 
     /// Release the use of constant `f`'s value `v` that [`Rt::constant`] gave.
     pub(crate) fn release_constant_use(&self, f: u32, v: u64) {
-        if matches!(self.entry[f as usize], Entry::ConstShared(_)) {
+        if matches!(self.entry.get_copy(f as usize), Entry::ConstShared(_)) {
             // SAFETY: the shared constant reference `Rt::constant` retained for the caller.
             drop(unsafe { Obj::from_word(v) });
         }
@@ -2641,7 +2969,7 @@ impl<H: Host> Rt<H> {
 
     /// [`Rt::constant`], with the `IO.Error` its initializer threw, owned, as `Err`.
     fn initialized_constant(&mut self, f: u32) -> R<Result<u64, Obj>> {
-        match self.entry[f as usize] {
+        match self.entry.get_copy(f as usize) {
             Entry::Const(v) => return Ok(Ok(v)),
             Entry::ConstShared(v) => {
                 // SAFETY: the permanent shared constant, retained for the caller.

@@ -33,7 +33,7 @@ mod term;
 mod units;
 
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: leap_sys::write_watch::WatchedMiMalloc = leap_sys::write_watch::WatchedMiMalloc;
 
 fn main() {
     leap_sys::write_watch::register_current_thread();

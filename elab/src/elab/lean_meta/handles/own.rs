@@ -31,11 +31,19 @@ impl SmallPath {
                 return false;
             }
             if self.vec.len() < Self::INLINE_LIMIT {
+                if self.vec.len() == self.vec.capacity() {
+                    let _priv = leap_sys::allocator::enter_zygote_private();
+                    self.vec.reserve(Self::INLINE_LIMIT);
+                }
                 self.vec.push(addr);
                 return true;
             }
             self.spill(addr)
         } else {
+            if self.set.len() == self.set.capacity() {
+                let _priv = leap_sys::allocator::enter_zygote_private();
+                self.set.reserve(32);
+            }
             self.set.insert(addr)
         }
     }
@@ -43,6 +51,7 @@ impl SmallPath {
     #[cold]
     #[inline(never)]
     fn spill(&mut self, addr: usize) -> bool {
+        let _priv = leap_sys::allocator::enter_zygote_private();
         self.set.extend(self.vec.drain(..));
         self.set.insert(addr)
     }
@@ -94,8 +103,10 @@ impl Drop for Objects {
 #[derive(Default)]
 struct Published {
     base_nodes: FxHashSet<Root>,
+    pub_nodes: Vec<&'static FxHashSet<Root>>,
     zygote_nodes: FxHashSet<Root>,
     nodes: FxHashSet<Root>,
+    nodes_epoch: u64,
     live_after_sweep: usize,
     path: SmallPath,
     open: Vec<bool>,
@@ -117,8 +128,11 @@ impl Published {
     fn freeze_base(&mut self) {
         assert!(self.base_nodes.is_empty() && self.zygote_nodes.is_empty(), "base already frozen");
         self.base_nodes = std::mem::take(&mut self.nodes);
-        let old_path = std::mem::take(&mut self.path);
-        let old_open = std::mem::take(&mut self.open);
+        self.nodes_epoch = leap_sys::allocator::publish_epoch();
+        let (old_path, old_open) = {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            (std::mem::take(&mut self.path), std::mem::take(&mut self.open))
+        };
         std::mem::forget((old_path, old_open));
         self.live_after_sweep = 0;
     }
@@ -126,10 +140,57 @@ impl Published {
     fn layer_for_lane(&mut self) {
         assert!(self.zygote_nodes.is_empty(), "a lane forked from a lane");
         self.zygote_nodes = std::mem::take(&mut self.nodes);
+        self.nodes_epoch = 0;
         let old_path = std::mem::take(&mut self.path);
         let old_open = std::mem::take(&mut self.open);
         std::mem::forget((old_path, old_open));
         self.live_after_sweep = 0;
+    }
+
+    #[inline]
+    fn ensure_nodes_epoch(&mut self) {
+        if leap_sys::allocator::zygote_routing() {
+            let cur = leap_sys::allocator::publish_epoch();
+            if self.nodes_epoch < cur {
+                if self.nodes.len() >= 512 {
+                    let _shared = leap_sys::allocator::enter_zygote_shared();
+                    let old_nodes = std::mem::take(&mut self.nodes);
+                    let mut fresh_layers = self.pub_nodes.clone();
+                    if fresh_layers.last().is_some_and(|top| top.len() <= old_nodes.len()) {
+                        let mut to_merge = Vec::new();
+                        let mut total = old_nodes.len();
+                        while let Some(&top) = fresh_layers.last()
+                            && top.len() <= total
+                        {
+                            fresh_layers.pop();
+                            total += top.len();
+                            to_merge.push(top);
+                        }
+                        let mut merged = FxHashSet::with_capacity_and_hasher(total, Default::default());
+                        for r in &old_nodes {
+                            merged.insert(r.clone());
+                        }
+                        for top in to_merge {
+                            for r in top {
+                                merged.insert(r.clone());
+                            }
+                        }
+                        std::mem::forget(old_nodes);
+                        fresh_layers.push(Box::leak(Box::new(merged)));
+                    } else {
+                        fresh_layers.push(Box::leak(Box::new(old_nodes)));
+                    }
+                    let old_layers = std::mem::replace(&mut self.pub_nodes, fresh_layers);
+                    std::mem::forget(old_layers);
+                } else if self.nodes.capacity() > 0 {
+                    let _shared = leap_sys::allocator::enter_zygote_shared();
+                    let fresh = if self.nodes.is_empty() { FxHashSet::default() } else { self.nodes.clone() };
+                    let old = std::mem::replace(&mut self.nodes, fresh);
+                    std::mem::forget(old);
+                }
+                self.nodes_epoch = cur;
+            }
+        }
     }
 
     fn shrink_scratch(&mut self) {
@@ -144,6 +205,7 @@ impl Published {
     fn contains_id(&self, id: ObjId) -> bool {
         self.nodes.contains(&id)
             || (!self.zygote_nodes.is_empty() && self.zygote_nodes.contains(&id))
+            || self.pub_nodes.iter().any(|l| l.contains(&id))
             || (!self.base_nodes.is_empty() && self.base_nodes.contains(&id))
     }
 
@@ -157,6 +219,7 @@ impl Published {
         let id = ObjId::from_addr(addr)?;
         self.nodes.get(&id)
             .or_else(|| self.zygote_nodes.get(&id))
+            .or_else(|| self.pub_nodes.iter().rev().find_map(|l| l.get(&id)))
             .or_else(|| self.base_nodes.get(&id))
             .map(|r| r.clone().into_obj())
     }
@@ -164,6 +227,7 @@ impl Published {
     #[inline]
     fn retain(&mut self, o: Ref<'_>) {
         if !self.contains_id(o.id()) {
+            self.ensure_nodes_epoch();
             self.nodes.insert(Root::of(o));
         }
     }
@@ -254,6 +318,7 @@ impl Published {
                 if rc == 0 {
                     persistent.insert(addr);
                 } else {
+                    self.ensure_nodes_epoch();
                     self.nodes.insert(Root::of(o));
                 }
             }
@@ -278,6 +343,7 @@ impl Published {
                     if closing.is_persistent() {
                         persistent.insert(closing.addr());
                     } else {
+                        self.ensure_nodes_epoch();
                         self.nodes.insert(Root::of(closing));
                     }
                 } else if let Some(top) = self.open.last_mut() {
@@ -332,10 +398,15 @@ impl Published {
                     if rc == 0 {
                         persistent.insert(addr);
                     } else {
+                        self.ensure_nodes_epoch();
                         self.nodes.insert(Root::of(o));
                     }
                 } else {
                     if !self.path.push(addr) { return false; }
+                    if self.open.len() == self.open.capacity() {
+                        let _priv = leap_sys::allocator::enter_zygote_private();
+                        self.open.reserve(64);
+                    }
                     self.open.push(true);
                 }
             }
@@ -360,6 +431,7 @@ impl Published {
                     if closing.is_persistent() {
                         persistent.insert(closing.addr());
                     } else {
+                        self.ensure_nodes_epoch();
                         self.nodes.insert(Root::of(closing));
                     }
                 } else if let Some(top) = self.open.last_mut() {
@@ -454,10 +526,15 @@ impl Published {
                     if rc == 0 {
                         persistent.insert(addr);
                     } else {
+                        self.ensure_nodes_epoch();
                         self.nodes.insert(Root::of(o));
                     }
                 } else {
                     if !self.path.push(addr) { return false; }
+                    if self.open.len() == self.open.capacity() {
+                        let _priv = leap_sys::allocator::enter_zygote_private();
+                        self.open.reserve(64);
+                    }
                     self.open.push(true);
                 }
             }
@@ -468,6 +545,7 @@ impl Published {
     /// [`Self::collect`] once the index has doubled since the last one, which bounds the cost of sweeping within a
     /// module by the index's growth.
     fn collect_grown(&mut self, persistent: &mut super::persistent::Persistent) {
+        if leap_sys::allocator::in_publish_mode() { return; }
         if self.nodes.len() < self.live_after_sweep.saturating_mul(2).max(4096) { return; }
         self.collect(persistent);
     }

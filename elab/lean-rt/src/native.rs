@@ -185,6 +185,30 @@ fn read_resolved(path: &std::path::Path, nslots: &[usize]) -> Option<Vec<Box<[u3
     (resolved.len() == nslots.len() && resolved.iter().zip(nslots).all(|(r, &n)| r.is_empty() || r.len() == n)).then_some(resolved)
 }
 
+/// A per-module native slot table in a layered `State`: `Open` while writable in the current epoch,
+/// sealed to `Frozen` before `fork()` so subsequent epochs share the slice without re-cloning.
+enum SlotBuf {
+    Frozen(&'static [u64]),
+    Open(Box<[u64]>),
+}
+
+impl SlotBuf {
+    #[inline]
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            SlotBuf::Frozen(r) => r,
+            SlotBuf::Open(b) => b,
+        }
+    }
+
+    fn clone_frozen(&self) -> Self {
+        match self {
+            SlotBuf::Frozen(r) => SlotBuf::Frozen(r),
+            SlotBuf::Open(b) => SlotBuf::Open(b.clone()),
+        }
+    }
+}
+
 /// A runtime's native code: the context, the modules' tables and the trap native code raised.
 pub struct State {
     pub ctx: std::rc::Rc<NativeCtx>,
@@ -210,8 +234,16 @@ pub struct State {
     newly_resolved: Vec<(usize, u32)>,
     lane_mode: bool,
     inherited: Option<&'static State>,
-    lane_tables: rustc_hash::FxHashMap<usize, Box<[u64]>>,
+    lane_tables: rustc_hash::FxHashMap<usize, SlotBuf>,
     lane_by_table: std::collections::BTreeMap<usize, usize>,
+    /// Epoch when `Box<State>` and `ctx` were last copied into `PubBump`.
+    ctx_epoch: u64,
+    /// Epoch when `tables`/`ctx`/`lane_tables`/`lane_by_table` were last copied into `PubBump`.
+    maps_epoch: u64,
+    /// Per-module epoch when `lane_tables[m_idx]` was last copied into `PubBump` (allocated in `zygote_private`).
+    table_epochs: rustc_hash::FxHashMap<usize, u64>,
+    /// Module indices with an `Open` `SlotBuf` in the current publish epoch (allocated in `zygote_private`).
+    open_tables: Vec<usize>,
 }
 
 impl State {
@@ -247,7 +279,7 @@ impl State {
         let mut cur = Some(self);
         while let Some(layer) = cur {
             if let Some(t) = layer.lane_tables.get(&m_idx) {
-                return t;
+                return t.as_slice();
             }
             cur = layer.inherited;
         }
@@ -322,7 +354,7 @@ impl State {
             addr_uses: crate::obj::addr_uses_cell(),
             impure: crate::obj::impure_epoch_cell(),
         });
-        Box::new(State { ctx, tables, libraries: Vec::new(), modules: Vec::new(), by_index: Default::default(), by_table: Default::default(), trap: None, pending: Default::default(), pending_named: Default::default(), by_decl: Default::default(), newly_resolved: Vec::new(), lane_mode: false, inherited: None, lane_tables: Default::default(), lane_by_table: Default::default() })
+        Box::new(State { ctx, tables, libraries: Vec::new(), modules: Vec::new(), by_index: Default::default(), by_table: Default::default(), trap: None, pending: Default::default(), pending_named: Default::default(), by_decl: Default::default(), newly_resolved: Vec::new(), lane_mode: false, inherited: None, lane_tables: Default::default(), lane_by_table: Default::default(), ctx_epoch: 0, maps_epoch: 0, table_epochs: Default::default(), open_tables: Vec::new() })
     }
 }
 
@@ -497,8 +529,58 @@ impl<H: Host> Rt<H> {
         Ok(loaded)
     }
 
+    /// Ensure `Box<State>` and `Rc<NativeCtx>` live on writable current-epoch `pub_arena` pages
+    /// before mutating `State` fields or `NativeCtx` cells (`rt`, `trapped`, `cell_context`) in the zygote.
+    pub(crate) fn ensure_native_epoch(&mut self) {
+        if !leap_sys::allocator::zygote_routing() {
+            return;
+        }
+        let epoch = leap_sys::allocator::publish_epoch();
+        let need = self.native.as_ref().is_some_and(|st| st.lane_mode && st.ctx_epoch < epoch);
+        if !need {
+            return;
+        }
+        let _shared = leap_sys::allocator::enter_zygote_shared();
+        let mut st = *self.native.take().unwrap();
+        let old_ctx = &*st.ctx;
+        let new_ctx = std::rc::Rc::new(NativeCtx {
+            trapped: std::cell::Cell::new(old_ctx.trapped.get()),
+            rt: std::cell::Cell::new(old_ctx.rt.get()),
+            tables: st.tables.as_ptr() as *mut *mut u64,
+            call: old_ctx.call,
+            apply: old_ctx.apply,
+            constant: old_ctx.constant,
+            pap: old_ctx.pap,
+            alloc_ctor: old_ctx.alloc_ctor,
+            free: old_ctx.free,
+            free_cell: old_ctx.free_cell,
+            ext_tag: old_ctx.ext_tag,
+            ext_proj: old_ctx.ext_proj,
+            ext_sproj: old_ctx.ext_sproj,
+            trap: old_ctx.trap,
+            first: old_ctx.first,
+            name_node: old_ctx.name_node,
+            name_cmp: old_ctx.name_cmp,
+            app_data: old_ctx.app_data,
+            heads: old_ctx.heads,
+            beats: old_ctx.beats,
+            expr_app: old_ctx.expr_app,
+            live: old_ctx.live,
+            name_eq: old_ctx.name_eq,
+            pop_check: old_ctx.pop_check,
+            cell_context: std::cell::Cell::new(old_ctx.cell_context.get()),
+            addr_uses: old_ctx.addr_uses,
+            impure: old_ctx.impure,
+        });
+        let old_ctx_rc = std::mem::replace(&mut st.ctx, new_ctx);
+        std::mem::forget(old_ctx_rc);
+        st.ctx_epoch = epoch;
+        self.native = Some(Box::new(st));
+    }
+
     /// Install the native code of `f`, whose declaration `d` was just added, if a library has some for it.
     pub(crate) fn native_for_added(&mut self, f: u32, d_addr: usize) {
+        self.ensure_native_epoch();
         let Some(st) = self.native.as_mut() else { return };
         let fun = &self.fns[f as usize];
         let take_pending_named = |st: &mut State| {
@@ -507,11 +589,19 @@ impl<H: Host> Rt<H> {
         let take_pending = |st: &mut State| {
             st.pending.remove(&d_addr).or_else(|| st.get_inherited_pending(d_addr))
         };
+        let insert_by_decl = |st: &mut State| {
+            if leap_sys::allocator::zygote_routing() {
+                let _priv = leap_sys::allocator::enter_zygote_private();
+                st.by_decl.insert(d_addr, f);
+            } else {
+                st.by_decl.insert(d_addr, f);
+            }
+        };
         if fun.host || matches!(fun.kind, Kind::Expand(_)) {
             if let Some((n, _)) = take_pending_named(st).or_else(|| take_pending(st)) {
                 self.set_fallback_native(f, n);
             } else {
-                st.by_decl.insert(d_addr, f);
+                insert_by_decl(st);
             }
             return;
         }
@@ -523,7 +613,7 @@ impl<H: Host> Rt<H> {
             return;
         }
         let Some((n, params)) = take_pending(st) else {
-            st.by_decl.insert(d_addr, f);
+            insert_by_decl(st);
             return;
         };
         // Slots resolved to `f` before keep calling it through their stubs, which reach its native code too.
@@ -590,31 +680,46 @@ impl<H: Host> Rt<H> {
             freeze_table(&m.table, m.desc.nslots(), visited);
         }
         for (&m_idx, table) in &st.lane_tables {
-            freeze_table(table, st.module(m_idx).desc.nslots(), visited);
+            freeze_table(table.as_slice(), st.module(m_idx).desc.nslots(), visited);
         }
     }
 
-    pub(crate) fn freeze_native_incremental(&self, visited: &mut rustc_hash::FxHashSet<usize>) {
-        let Some(st) = self.native.as_ref() else { return };
-        if st.lane_tables.is_empty() { return; }
-        for (&m_idx, table) in &st.lane_tables {
+    pub(crate) fn freeze_native_incremental(&mut self, visited: &mut rustc_hash::FxHashSet<usize>) {
+        if self.native.as_ref().is_none_or(|st| st.open_tables.is_empty()) { return; }
+        self.ensure_native_epoch();
+        let Some(st) = self.native.as_mut() else { return };
+        let open = {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            std::mem::take(&mut st.open_tables)
+        };
+        for m_idx in open {
             let ns = st.module(m_idx).desc.nslots();
-            for k in 0..ns {
-                let base = SLOT_WORDS * k;
-                if table[base + 3] == 1 {
-                    let w = (table[base + 1] & !PRIM_BIT) as usize;
-                    if w > 0 {
-                        let id = w - 1;
-                        let is_obj = id < self.fns.len()
-                            && self.fns[id].head.as_ref().map_or(true, |h| h.ret.is_obj());
-                        if is_obj {
-                            let v = table[base + 2];
-                            if v != 0 && v & 1 == 0 {
-                                crate::obj::freeze_persistent(std::ptr::with_exposed_provenance_mut(v as usize), visited);
+            if let Some(slot_buf) = st.lane_tables.get(&m_idx) {
+                let table = slot_buf.as_slice();
+                for k in 0..ns {
+                    let base = SLOT_WORDS * k;
+                    if table[base + 3] == 1 {
+                        let w = (table[base + 1] & !PRIM_BIT) as usize;
+                        if w > 0 {
+                            let id = w - 1;
+                            let is_obj = id < self.fns.len()
+                                && self.fns[id].head.as_ref().map_or(true, |h| h.ret.is_obj());
+                            if is_obj {
+                                let v = table[base + 2];
+                                if v != 0 && v & 1 == 0 {
+                                    crate::obj::freeze_persistent(std::ptr::with_exposed_provenance_mut(v as usize), visited);
+                                }
                             }
                         }
                     }
                 }
+            }
+            if let Some(entry) = st.lane_tables.get_mut(&m_idx)
+                && matches!(entry, SlotBuf::Open(_))
+            {
+                let placeholder = SlotBuf::Frozen(&[]);
+                let SlotBuf::Open(b) = std::mem::replace(entry, placeholder) else { unreachable!() };
+                *entry = SlotBuf::Frozen(Box::leak(b));
             }
         }
     }
@@ -670,6 +775,10 @@ impl<H: Host> Rt<H> {
             inherited: Some(inherited),
             lane_tables: rustc_hash::FxHashMap::default(),
             lane_by_table: std::collections::BTreeMap::new(),
+            ctx_epoch: leap_sys::allocator::publish_epoch(),
+            maps_epoch: 0,
+            table_epochs: rustc_hash::FxHashMap::default(),
+            open_tables: Vec::new(),
         }));
     }
 
@@ -703,6 +812,7 @@ impl<H: Host> Rt<H> {
 
     /// The mutable table slice, word index, and canonical base slot address of the slot at `slot`.
     fn slot_table_mut(&mut self, slot: usize) -> (&mut [u64], usize, usize) {
+        self.ensure_native_epoch();
         let st = self.native.as_mut().expect("native state");
         let (at, m_idx) = Self::find_slot_module(st, slot);
         let offset = slot - at;
@@ -714,15 +824,79 @@ impl<H: Host> Rt<H> {
             if m_idx >= base_n {
                 return (&mut st.modules[m_idx - base_n].table, offset / 8, zygote_slot);
             }
-            if !st.lane_tables.contains_key(&m_idx) {
-                let mod_index = mod_ref.index as usize;
+            let in_pub = leap_sys::allocator::zygote_routing();
+            let epoch = if in_pub { leap_sys::allocator::publish_epoch() } else { 0 };
+            let mod_index = mod_ref.index as usize;
+            let need_clone = match st.lane_tables.get(&m_idx) {
+                None | Some(SlotBuf::Frozen(_)) => true,
+                Some(SlotBuf::Open(_)) if in_pub => {
+                    let _priv = leap_sys::allocator::enter_zygote_private();
+                    st.table_epochs.get(&m_idx).copied().unwrap_or(0) < epoch
+                }
+                Some(SlotBuf::Open(_)) => false,
+            };
+            if need_clone {
+                let _shared = in_pub.then(leap_sys::allocator::enter_zygote_shared);
+                if in_pub && st.maps_epoch < epoch {
+                    // Copy `tables`, `ctx`, `lane_tables`, and `lane_by_table` into fresh publish-arena pages
+                    // once per epoch so live lanes' inherited tables and maps are never mutated.
+                    let new_tables: std::rc::Rc<[std::cell::Cell<*mut u64>]> =
+                        st.tables.iter().map(|c| std::cell::Cell::new(c.get())).collect();
+                    let old_ctx = &*st.ctx;
+                    let new_ctx = std::rc::Rc::new(NativeCtx {
+                        trapped: std::cell::Cell::new(old_ctx.trapped.get()),
+                        rt: std::cell::Cell::new(old_ctx.rt.get()),
+                        tables: new_tables.as_ptr() as *mut *mut u64,
+                        call: old_ctx.call,
+                        apply: old_ctx.apply,
+                        constant: old_ctx.constant,
+                        pap: old_ctx.pap,
+                        alloc_ctor: old_ctx.alloc_ctor,
+                        free: old_ctx.free,
+                        free_cell: old_ctx.free_cell,
+                        ext_tag: old_ctx.ext_tag,
+                        ext_proj: old_ctx.ext_proj,
+                        ext_sproj: old_ctx.ext_sproj,
+                        trap: old_ctx.trap,
+                        first: old_ctx.first,
+                        name_node: old_ctx.name_node,
+                        name_cmp: old_ctx.name_cmp,
+                        app_data: old_ctx.app_data,
+                        heads: old_ctx.heads,
+                        beats: old_ctx.beats,
+                        expr_app: old_ctx.expr_app,
+                        live: old_ctx.live,
+                        name_eq: old_ctx.name_eq,
+                        pop_check: old_ctx.pop_check,
+                        cell_context: std::cell::Cell::new(old_ctx.cell_context.get()),
+                        addr_uses: old_ctx.addr_uses,
+                        impure: old_ctx.impure,
+                    });
+                    let old_tables = std::mem::replace(&mut st.tables, new_tables);
+                    let old_ctx_rc = std::mem::replace(&mut st.ctx, new_ctx);
+                    let fresh_lt: rustc_hash::FxHashMap<usize, SlotBuf> =
+                        st.lane_tables.iter().map(|(&k, v)| (k, v.clone_frozen())).collect();
+                    let old_lt = std::mem::replace(&mut st.lane_tables, fresh_lt);
+                    let fresh_lbt = st.lane_by_table.clone();
+                    let old_lbt = std::mem::replace(&mut st.lane_by_table, fresh_lbt);
+                    std::mem::forget((old_tables, old_ctx_rc, old_lt, old_lbt));
+                    st.maps_epoch = epoch;
+                }
                 let mut cloned: Box<[u64]> = st.current_table(m_idx).into();
                 let ptr = cloned.as_mut_ptr();
                 st.tables[mod_index].set(ptr);
                 st.lane_by_table.insert(ptr as usize, m_idx);
-                st.lane_tables.insert(m_idx, cloned);
+                if let Some(old_t) = st.lane_tables.insert(m_idx, SlotBuf::Open(cloned)) && in_pub {
+                    std::mem::forget(old_t);
+                }
+                if in_pub {
+                    let _priv = leap_sys::allocator::enter_zygote_private();
+                    st.table_epochs.insert(m_idx, epoch);
+                    st.open_tables.push(m_idx);
+                }
             }
-            return (st.lane_tables.get_mut(&m_idx).unwrap().as_mut(), offset / 8, zygote_slot);
+            let SlotBuf::Open(b) = st.lane_tables.get_mut(&m_idx).unwrap() else { unreachable!() };
+            return (b.as_mut(), offset / 8, zygote_slot);
         }
         (&mut st.modules[m_idx].table, offset / 8, zygote_slot)
     }
@@ -755,7 +929,9 @@ impl<H: Host> Rt<H> {
         if let Some(n) = native {
             table[i] = n.direct();
         }
-        self.native.as_mut().expect("native state").newly_resolved.push((zygote_slot, f + 1));
+        if !leap_sys::allocator::zygote_routing() {
+            self.native.as_mut().expect("native state").newly_resolved.push((zygote_slot, f + 1));
+        }
         f
     }
 
@@ -927,6 +1103,7 @@ impl<H: Host> Rt<H> {
     /// tables this process loaded, or resolved here already, is left. Returns the slots resolved.
     pub fn absorb_slots(&mut self, slots: &[(usize, u32)]) -> usize {
         if self.native.is_none() { return 0; }
+        self.ensure_native_epoch();
         let imported = self.fns.imported_len() as u64;
         let mut resolved = 0;
         let mut cached: Option<(usize, usize, usize, usize)> = None;
@@ -954,7 +1131,9 @@ impl<H: Host> Rt<H> {
             if let Some(n) = native {
                 table[i] = n.direct();
             }
-            self.native.as_mut().unwrap().newly_resolved.push((slot_addr, w));
+            if !leap_sys::allocator::zygote_routing() {
+                self.native.as_mut().unwrap().newly_resolved.push((slot_addr, w));
+            }
             resolved += 1;
         }
         resolved
@@ -966,7 +1145,8 @@ impl<H: Host> Rt<H> {
         if st.lane_mode {
             let inherited = st.inherited;
             let modules = &mut st.modules;
-            for (&m_idx, table) in &mut st.lane_tables {
+            for (&m_idx, slot_buf) in &mut st.lane_tables {
+                let SlotBuf::Open(table) = slot_buf else { continue };
                 let d = inherited.expect("lane_tables require inherited state").module(m_idx).desc;
                 for k in 0..d.nslots() {
                     let w = table[SLOT_WORDS * k + 1] & !PRIM_BIT;

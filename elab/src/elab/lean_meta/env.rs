@@ -107,31 +107,29 @@ pub(super) struct ModuleId(u32);
 
 #[derive(Default)]
 pub(super) struct ModuleNames {
-    pub(super) ids: FxHashMap<crate::shared::SharedStr, ModuleId>,
-    names: Vec<crate::shared::SharedStr>,
-    images: Vec<Option<usize>>,
+    pub(super) ids: crate::shared::LaneMap<crate::shared::SharedStr, ModuleId>,
+    names: crate::shared::AppendVec<crate::shared::SharedStr>,
+    images: crate::shared::AppendVec<Option<usize>>,
 }
 
 impl ModuleNames {
     pub(super) fn freeze_for_fork(&mut self) {
-        let mut rebuilt = FxHashMap::with_capacity_and_hasher(self.ids.len(), Default::default());
-        for (i, name) in self.names.iter_mut().enumerate() {
-            name.freeze();
-            rebuilt.insert(name.clone(), ModuleId(i as u32));
+        let n = self.names.len();
+        let mut rebuilt = crate::shared::LaneMap::default();
+        for i in 0..n {
+            self.names[i].freeze();
+            rebuilt.insert(self.names[i].clone(), ModuleId(i as u32));
         }
+        rebuilt.freeze_base();
         self.ids = rebuilt;
+        self.names.freeze();
+        self.images.freeze();
     }
 
     pub(super) fn layer_for_lane(&mut self) {
-        let fresh_ids = self.ids.clone();
-        let fresh_names = self.names.clone();
-        let fresh_images = self.images.clone();
-        let old = (
-            std::mem::replace(&mut self.ids, fresh_ids),
-            std::mem::replace(&mut self.names, fresh_names),
-            std::mem::replace(&mut self.images, fresh_images),
-        );
-        std::mem::forget(old);
+        self.ids.layer_for_lane();
+        self.names.layer_for_lane();
+        self.images.layer_for_lane();
     }
 }
 
@@ -144,6 +142,7 @@ pub(super) struct ExtNames {
     zygote_names: Vec<Box<str>>,
     ids: FxHashMap<Box<str>, u16>,
     names: Vec<Box<str>>,
+    epoch: u64,
 }
 
 impl ExtNames {
@@ -151,17 +150,35 @@ impl ExtNames {
         assert!(self.base_names.is_empty() && self.zygote_names.is_empty(), "base already frozen");
         self.base_ids = std::mem::take(&mut self.ids);
         self.base_names = std::mem::take(&mut self.names);
+        self.epoch = leap_sys::allocator::publish_epoch();
     }
 
     fn layer_for_lane(&mut self) {
         assert!(self.zygote_names.is_empty(), "a lane forked from a lane");
         self.zygote_ids = std::mem::take(&mut self.ids);
         self.zygote_names = std::mem::take(&mut self.names);
+        self.epoch = 0;
     }
 
     fn intern(&mut self, name: &str) -> u16 {
         if let Some(&id) = self.base_ids.get(name).or_else(|| self.zygote_ids.get(name)).or_else(|| self.ids.get(name)) {
             return id;
+        }
+        if leap_sys::allocator::zygote_routing() {
+            let cur = leap_sys::allocator::publish_epoch();
+            if self.epoch < cur {
+                if self.ids.capacity() > 0 || self.names.capacity() > 0 {
+                    let _shared = leap_sys::allocator::enter_zygote_shared();
+                    let fresh_ids = if self.ids.is_empty() { FxHashMap::default() } else { self.ids.clone() };
+                    let fresh_names = if self.names.is_empty() { Vec::new() } else { self.names.clone() };
+                    let old = (
+                        std::mem::replace(&mut self.ids, fresh_ids),
+                        std::mem::replace(&mut self.names, fresh_names),
+                    );
+                    std::mem::forget(old);
+                }
+                self.epoch = cur;
+            }
         }
         let id = u16::try_from(self.base_names.len() + self.zygote_names.len() + self.names.len()).expect("extension name id fits in u16");
         let owned: Box<str> = name.into();
@@ -272,28 +289,85 @@ impl IrOwnerSlice<'_> {
 #[derive(Default)]
 struct IrOwners {
     base: FxHashMap<u128, u32>,
+    pub_own: Vec<&'static FxHashMap<u128, u32>>,
     zygote: FxHashMap<u128, u32>,
     own: FxHashMap<u128, u32>,
     base_multi: Vec<Vec<ModuleId>>,
     zygote_multi: Vec<Vec<ModuleId>>,
     multi: Vec<Vec<ModuleId>>,
+    epoch: u64,
 }
 
 impl IrOwners {
-    fn len(&self) -> usize { self.base.len() + self.zygote.len() + self.own.len() }
+    fn len(&self) -> usize {
+        self.base.len() + self.pub_own.iter().map(|l| l.len()).sum::<usize>() + self.zygote.len() + self.own.len()
+    }
 
-    fn is_empty(&self) -> bool { self.base.is_empty() && self.zygote.is_empty() && self.own.is_empty() }
+    fn is_empty(&self) -> bool {
+        self.base.is_empty() && self.pub_own.is_empty() && self.zygote.is_empty() && self.own.is_empty()
+    }
 
     fn freeze_base(&mut self) {
         assert!(self.base.is_empty() && self.zygote.is_empty() && self.base_multi.is_empty() && self.zygote_multi.is_empty(), "base already frozen");
         self.base = std::mem::take(&mut self.own);
         self.base_multi = std::mem::take(&mut self.multi);
+        self.epoch = leap_sys::allocator::publish_epoch();
+    }
+
+    fn ensure_epoch(&mut self) {
+        if leap_sys::allocator::zygote_routing() {
+            let cur = leap_sys::allocator::publish_epoch();
+            if self.epoch < cur {
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                if self.own.len() >= 512 {
+                    let old_own = std::mem::take(&mut self.own);
+                    let mut fresh_layers = self.pub_own.clone();
+                    if fresh_layers.last().is_some_and(|top| top.len() <= old_own.len()) {
+                        let mut to_merge = Vec::new();
+                        let mut total = old_own.len();
+                        while let Some(&top) = fresh_layers.last()
+                            && top.len() <= total
+                        {
+                            fresh_layers.pop();
+                            total += top.len();
+                            to_merge.push(top);
+                        }
+                        let mut merged = FxHashMap::with_capacity_and_hasher(total, Default::default());
+                        for (&k, &v) in &old_own {
+                            merged.insert(k, v);
+                        }
+                        for top in to_merge {
+                            for (&k, &v) in top {
+                                merged.entry(k).or_insert(v);
+                            }
+                        }
+                        std::mem::forget(old_own);
+                        fresh_layers.push(Box::leak(Box::new(merged)));
+                    } else {
+                        fresh_layers.push(Box::leak(Box::new(old_own)));
+                    }
+                    let old_layers = std::mem::replace(&mut self.pub_own, fresh_layers);
+                    std::mem::forget(old_layers);
+                } else if self.own.capacity() > 0 {
+                    let fresh = self.own.clone();
+                    let old = std::mem::replace(&mut self.own, fresh);
+                    std::mem::forget(old);
+                }
+                if self.multi.capacity() > 0 {
+                    let fresh = self.multi.clone();
+                    let old = std::mem::replace(&mut self.multi, fresh);
+                    std::mem::forget(old);
+                }
+                self.epoch = cur;
+            }
+        }
     }
 
     fn layer_for_lane(&mut self) {
         assert!(self.zygote.is_empty() && self.zygote_multi.is_empty(), "a lane forked from a lane");
         self.zygote = std::mem::take(&mut self.own);
         self.zygote_multi = std::mem::take(&mut self.multi);
+        self.epoch = 0;
     }
 
     #[inline]
@@ -314,13 +388,24 @@ impl IrOwners {
     }
 
     #[inline]
+    fn get_raw(&self, key: u128) -> Option<u32> {
+        if let Some(&v) = self.own.get(&key) { return Some(v); }
+        if let Some(&v) = self.zygote.get(&key) { return Some(v); }
+        for layer in self.pub_own.iter().rev() {
+            if let Some(&v) = layer.get(&key) { return Some(v); }
+        }
+        self.base.get(&key).copied()
+    }
+
+    #[inline]
     fn get(&self, key: u128) -> Option<IrOwnerSlice<'_>> {
-        self.own.get(&key).or_else(|| self.zygote.get(&key)).or_else(|| self.base.get(&key)).map(|&v| self.decode(v))
+        self.get_raw(key).map(|v| self.decode(v))
     }
 
     fn insert(&mut self, name: &str, id: ModuleId) {
+        self.ensure_epoch();
         let key = ir_name_key_str(name);
-        let existing = self.own.get(&key).or_else(|| self.zygote.get(&key)).or_else(|| self.base.get(&key)).copied();
+        let existing = self.get_raw(key);
         let frozen_len = self.base_multi.len() + self.zygote_multi.len();
         match existing {
             None => {
@@ -360,6 +445,7 @@ impl IrOwners {
     /// Remove `id` from all entries in the mutable (zygote/pre-fork) layer when a stand-in replaces a module.
     fn remove_module(&mut self, id: ModuleId) {
         assert!(self.zygote.is_empty(), "removing module IR owners in a forked lane");
+        self.ensure_epoch();
         let blen = self.base_multi.len();
         let multi = &mut self.multi;
         self.own.retain(|_, v| {
@@ -1266,7 +1352,7 @@ pub struct Exts {
     image_entry_tables: FxHashMap<String, ImageEntryTable>,
     /// The `ModuleData` objects Lean code gets for artifact images ([`artifact_module_data`]): each view's image, level
     /// and fields made so far, and the object of each image and level.
-    module_data_views: Vec<ModuleDataView>,
+    module_data_views: crate::shared::FrozenVec<ModuleDataView>,
     module_data_objects: FxHashMap<(usize, bool), Ref<'static>>,
     /// Lazy value roots made and read ([`super::lazy_value`]).
     pub(super) lazy_values: super::lazy_value::LazyValues,
@@ -1385,7 +1471,7 @@ pub struct Exts {
     resolved_ir_unknown: rustc_hash::FxHashSet<ModuleId>,
     /// Un-displaced, immutable mapped regions of build modules (`Section::Entries`, `Section::ColdEntries`, `Section::Ir`)
     /// whose clean file-backed pages can be released with `MADV_DONTNEED` from the zygote's page tables.
-    mapped_build_regions: Vec<lean_rt::region::Region>,
+    mapped_build_regions: Shared<Vec<lean_rt::region::Region>>,
     /// The content hash of each build module's entries (its artifact's section), which its precompiled library is kept
     /// by.
     module_entries_content: crate::shared::LaneMap<ModuleId, [u8; 32]>,
@@ -1592,8 +1678,10 @@ impl Exts {
         let fresh_wki = self.warmed_keyed_images.clone();
         let old_wki = std::mem::replace(&mut self.warmed_keyed_images, fresh_wki);
         std::mem::forget((old_cpd, old_ckd, old_wki));
-        let old_imp_states = std::mem::take(&mut self.imported_states);
-        let old_find_memo = std::mem::take(&mut self.find_memo);
+        let (old_imp_states, old_find_memo) = {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            (std::mem::take(&mut self.imported_states), std::mem::take(&mut self.find_memo))
+        };
         std::mem::forget((old_imp_states, old_find_memo));
         self.imported_consts.freeze_base();
         self.ir_owners.freeze_base();
@@ -1612,7 +1700,9 @@ impl Exts {
         self.pending_module_ir.freeze_base();
         self.realizations.freeze_base();
         self.compiler_entries.freeze_base();
-        self.reseat_scratch_for_layer();
+        self.mapped_build_regions.freeze();
+        self.module_data_views.freeze();
+        self.reseat_scratch_for_layer(true);
     }
 
     pub fn layer_for_lane(&mut self) {
@@ -1640,10 +1730,14 @@ impl Exts {
         self.pending_module_ir.layer_for_lane();
         self.realizations.layer_for_lane();
         self.compiler_entries.layer_for_lane();
-        self.reseat_scratch_for_layer();
+        self.mapped_build_regions.freeze_in_lane();
+        self.module_names.layer_for_lane();
+        self.module_data_views.layer_for_lane();
+        self.reseat_scratch_for_layer(false);
     }
 
-    fn reseat_scratch_for_layer(&mut self) {
+    fn reseat_scratch_for_layer(&mut self, in_zygote: bool) {
+        let priv_guard = if in_zygote { Some(leap_sys::allocator::enter_zygote_private()) } else { None };
         let old_retired_objects = std::mem::replace(&mut self.retired_objects, std::rc::Rc::new(std::cell::RefCell::new(Vec::new())));
         let old_live_epochs = std::mem::replace(&mut self.live_epochs, std::rc::Rc::new(std::cell::RefCell::new(FxHashMap::default())));
         let old_envs = std::mem::take(&mut self.envs);
@@ -1657,8 +1751,6 @@ impl Exts {
         let old_chk_views = std::mem::take(&mut self.checked_views);
         let old_async = std::mem::take(&mut self.async_views);
         let old_free_ver = std::mem::take(&mut self.free_versions);
-        let fresh_versions = self.versions.clone();
-        let old_versions = std::mem::replace(&mut self.versions, fresh_versions);
         let old_prelim = std::mem::take(&mut self.preliminary_consts);
         let old_pub_ax = std::mem::take(&mut self.public_axioms);
         let old_decl_cache = std::mem::take(&mut self.decl_entries_cache);
@@ -1672,22 +1764,24 @@ impl Exts {
         let old_scope_seen = std::mem::take(&mut self.scope_seen);
         let old_base = std::mem::take(&mut self.base);
         let old_nri = std::mem::take(&mut self.not_regular_init);
+        let old_nri_key = self.not_regular_init_key.take();
         let old_initial = std::mem::take(&mut self.initial);
         let old_applied = std::mem::take(&mut self.applied);
         let old_replay_local = std::mem::take(&mut self.replay_local);
+        let old_dead_versions = std::mem::replace(&mut self.dead_versions, std::rc::Rc::new(std::cell::RefCell::new(Vec::new())));
+        let old_empty_version = std::mem::replace(&mut self.empty_version, ExtensionStates::default());
+        let old_headers = std::mem::take(&mut self.headers);
+        drop(priv_guard);
+        std::mem::forget(old_nri_key);
+        let fresh_versions = self.versions.clone();
+        let old_versions = std::mem::replace(&mut self.versions, fresh_versions);
         let fresh_iet = self.image_entry_tables.clone();
         let old_iet = std::mem::replace(&mut self.image_entry_tables, fresh_iet);
         let fresh_si = self.scoped_imports.clone();
         let old_si = std::mem::replace(&mut self.scoped_imports, fresh_si);
-        let fresh_mdv = self.module_data_views.clone();
-        let old_mdv = std::mem::replace(&mut self.module_data_views, fresh_mdv);
         let fresh_mdo = self.module_data_objects.clone();
         let old_mdo = std::mem::replace(&mut self.module_data_objects, fresh_mdo);
-        std::mem::forget((old_iet, old_si, old_mdv, old_mdo));
-        self.module_names.layer_for_lane();
-        let old_dead_versions = std::mem::replace(&mut self.dead_versions, std::rc::Rc::new(std::cell::RefCell::new(Vec::new())));
-        let old_empty_version = std::mem::replace(&mut self.empty_version, ExtensionStates::default());
-        let old_headers = std::mem::take(&mut self.headers);
+        std::mem::forget((old_iet, old_si, old_mdo));
         let fresh_registries = self.registries.clone();
         let old_registries = std::mem::replace(&mut self.registries, fresh_registries);
         let fresh_pr = self.persistent_registry.clone();
@@ -1727,8 +1821,6 @@ impl Exts {
         let old_rt = std::mem::replace(&mut self.record_takers, fresh_rt);
         let fresh_pen = self.persistent_ext_names.clone();
         let old_pen = std::mem::replace(&mut self.persistent_ext_names, fresh_pen);
-        let fresh_mdv = self.module_data_views.clone();
-        let old_mdv = std::mem::replace(&mut self.module_data_views, fresh_mdv);
         let fresh_upi = self.unwarmable_parser_images.clone();
         let old_upi = std::mem::replace(&mut self.unwarmable_parser_images, fresh_upi);
         let fresh_uki = self.unwarmable_keyed_images.clone();
@@ -1739,7 +1831,7 @@ impl Exts {
         let old_pek = std::mem::replace(&mut self.project_entry_keys, fresh_pek);
         let old_lid = std::mem::take(&mut self.lane_invalidated_deps);
         let old_lpek = std::mem::take(&mut self.lane_project_entry_keys);
-        std::mem::forget((old_mim, old_bic, old_ce, old_rl, old_lb, old_rt, old_pen, old_mdv, old_upi, old_uki, old_uee, old_pek, old_lid, old_lpek));
+        std::mem::forget((old_mim, old_bic, old_ce, old_rl, old_lb, old_rt, old_pen, old_upi, old_uki, old_uee, old_pek, old_lid, old_lpek));
         let old_foreign = std::mem::take(&mut self.foreign_lazy_types);
         let old_lane_lazy = std::mem::take(&mut self.lane_lazy_values);
         std::mem::forget((
@@ -5797,7 +5889,7 @@ fn artifact_module_data<C: Core>(rt: &mut Rt<H<C>>, i: usize, private: bool, roo
 /// A persistent `ModuleData` external object of `source` at level `private`, `root` its part.
 fn module_data_external<C: Core>(rt: &mut Rt<H<C>>, source: ModuleDataSource, private: bool, root: Ref<'static>) -> Ref<'static> {
     let k = rt.host.exts.module_data_views.len();
-    rt.host.exts.module_data_views.push(ModuleDataView { source, private, root, fields: [None; 5] });
+    rt.host.exts.module_data_views.push_back(ModuleDataView { source, private, root, fields: [None; 5] });
     Obj::external_fields(K_MODULE_DATA, k, 0).persist()
 }
 
@@ -9357,7 +9449,7 @@ pub(super) fn ensure_module_ir_by_id<C: Core>(rt: &mut Rt<H<C>>, id: ModuleId) {
     if immutable {
         rt.host.hs.register_export(region);
         if !rt.host.exts.lane_mode && region.begin == region.base {
-            rt.host.exts.mapped_build_regions.push(region);
+            rt.host.exts.mapped_build_regions.make_mut().push(region);
         }
     }
     let part = compact_entries(&mut rt.host.exts.ext_names, region.root());
@@ -9439,7 +9531,7 @@ pub fn install_module_entries<C: Core>(
     if immutable {
         rt.host.hs.register_export(region);
         if !rt.host.exts.lane_mode && region.begin == region.base {
-            rt.host.exts.mapped_build_regions.push(region);
+            rt.host.exts.mapped_build_regions.make_mut().push(region);
         }
     }
     if !immutable && crate::shared::in_zygote_mode() {
@@ -9493,7 +9585,7 @@ pub(super) fn ensure_module_entries_by_id<C: Core>(rt: &mut Rt<H<C>>, id: Module
     if immutable {
         rt.host.hs.register_export(region);
         if !rt.host.exts.lane_mode && region.begin == region.base {
-            rt.host.exts.mapped_build_regions.push(region);
+            rt.host.exts.mapped_build_regions.make_mut().push(region);
         }
     }
     let parts = compact_module_entries_parts(&mut rt.host.exts.ext_names, region.root());
@@ -9522,7 +9614,7 @@ pub(super) fn ensure_module_cold_entries_by_id<C: Core>(rt: &mut Rt<H<C>>, id: M
     if immutable {
         rt.host.hs.register_export(region);
         if !rt.host.exts.lane_mode && region.begin == region.base {
-            rt.host.exts.mapped_build_regions.push(region);
+            rt.host.exts.mapped_build_regions.make_mut().push(region);
         }
     }
     let parts = compact_module_entries_parts(&mut rt.host.exts.ext_names, region.root());

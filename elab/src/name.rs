@@ -92,6 +92,7 @@ pub struct Names {
     /// In a lane, the names after the base the zygote had when it forked the lane: read, never written, so the lane
     /// does not copy the zygote's pages of the table ([`Names::layer_for_lane`]).
     base_map: HashTable<Name>,
+    pub_maps: std::cell::RefCell<Vec<&'static HashTable<Name>>>,
     zygote_map: HashTable<Name>,
     /// Every symbol: UTF-8 string table backed by mapped byte and offset arrays.
     syms: StrTable,
@@ -99,6 +100,7 @@ pub struct Names {
     str_map: std::cell::RefCell<HashTable<u32>>,
     /// Frozen base symbols after any snapshot base, read only.
     base_str_map: HashTable<u32>,
+    pub_str_maps: std::cell::RefCell<Vec<&'static HashTable<u32>>>,
     /// In a lane, the zygote's symbols after the base, read only.
     zygote_str_map: HashTable<u32>,
     /// The names `of` made, by their dotted strings, layered for lanes.
@@ -107,6 +109,7 @@ pub struct Names {
     base_lean_hashes: FxHashMap<Name, u64>,
     zygote_lean_hashes: FxHashMap<Name, u64>,
     lean_hashes: std::cell::RefCell<FxHashMap<Name, u64>>,
+    zygote_epoch: std::cell::Cell<u64>,
 }
 
 fn part_hash(pre: Name, p: Part) -> u64 {
@@ -167,6 +170,117 @@ impl Names {
         self.base_str_map = std::mem::take(self.str_map.get_mut());
         self.of_map.freeze_base();
         self.base_lean_hashes = std::mem::take(self.lean_hashes.get_mut());
+        self.zygote_epoch.set(leap_sys::allocator::publish_epoch());
+    }
+    fn ensure_zygote_epoch(&self) {
+        if leap_sys::allocator::zygote_routing() {
+            let cur = leap_sys::allocator::publish_epoch();
+            if self.zygote_epoch.get() < cur {
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                {
+                    let mut m = self.map.borrow_mut();
+                    if m.len() >= 1024 {
+                        let old_m = std::mem::take(&mut *m);
+                        let mut layers = self.pub_maps.borrow_mut();
+                        let mut fresh_layers = layers.clone();
+                        let nodes = &self.nodes;
+                        if fresh_layers.last().is_some_and(|top| top.len() <= old_m.len()) {
+                            let mut to_merge = Vec::new();
+                            let mut total = old_m.len();
+                            while let Some(&top) = fresh_layers.last()
+                                && top.len() <= total
+                            {
+                                fresh_layers.pop();
+                                total += top.len();
+                                to_merge.push(top);
+                            }
+                            let mut merged = hashbrown::HashTable::with_capacity(total);
+                            for &id in old_m.iter() {
+                                let node = nodes[id.0 as usize];
+                                let h = part_hash(Name(node.pre), node.part());
+                                merged.insert_unique(h, id, |x| {
+                                    let xn = nodes[x.0 as usize];
+                                    part_hash(Name(xn.pre), xn.part())
+                                });
+                            }
+                            for top in to_merge {
+                                for &id in top.iter() {
+                                    let node = nodes[id.0 as usize];
+                                    let h = part_hash(Name(node.pre), node.part());
+                                    merged.insert_unique(h, id, |x| {
+                                        let xn = nodes[x.0 as usize];
+                                        part_hash(Name(xn.pre), xn.part())
+                                    });
+                                }
+                            }
+                            std::mem::forget(old_m);
+                            fresh_layers.push(Box::leak(Box::new(merged)));
+                        } else {
+                            fresh_layers.push(Box::leak(Box::new(old_m)));
+                        }
+                        let old_layers = std::mem::replace(&mut *layers, fresh_layers);
+                        std::mem::forget(old_layers);
+                    } else if m.capacity() > 0 {
+                        let fresh = m.clone();
+                        let old = std::mem::replace(&mut *m, fresh);
+                        std::mem::forget(old);
+                    }
+                }
+                {
+                    let mut m = self.str_map.borrow_mut();
+                    if m.len() >= 1024 {
+                        let old_m = std::mem::take(&mut *m);
+                        let mut layers = self.pub_str_maps.borrow_mut();
+                        let mut fresh_layers = layers.clone();
+                        let syms = &self.syms;
+                        if fresh_layers.last().is_some_and(|top| top.len() <= old_m.len()) {
+                            let mut to_merge = Vec::new();
+                            let mut total = old_m.len();
+                            while let Some(&top) = fresh_layers.last()
+                                && top.len() <= total
+                            {
+                                fresh_layers.pop();
+                                total += top.len();
+                                to_merge.push(top);
+                            }
+                            let mut merged = hashbrown::HashTable::with_capacity(total);
+                            for &id in old_m.iter() {
+                                let h = rustc_hash::FxBuildHasher.hash_one(syms.get(id));
+                                merged.insert_unique(h, id, |&x| rustc_hash::FxBuildHasher.hash_one(syms.get(x)));
+                            }
+                            for top in to_merge {
+                                for &id in top.iter() {
+                                    let h = rustc_hash::FxBuildHasher.hash_one(syms.get(id));
+                                    merged.insert_unique(h, id, |&x| rustc_hash::FxBuildHasher.hash_one(syms.get(x)));
+                                }
+                            }
+                            std::mem::forget(old_m);
+                            fresh_layers.push(Box::leak(Box::new(merged)));
+                        } else {
+                            fresh_layers.push(Box::leak(Box::new(old_m)));
+                        }
+                        let old_layers = std::mem::replace(&mut *layers, fresh_layers);
+                        std::mem::forget(old_layers);
+                    } else if m.capacity() > 0 {
+                        let fresh = m.clone();
+                        let old = std::mem::replace(&mut *m, fresh);
+                        std::mem::forget(old);
+                    }
+                }
+                {
+                    let mut m = self.lean_hashes.borrow_mut();
+                    if m.len() >= 2048 {
+                        let old = std::mem::take(&mut *m);
+                        std::mem::forget(old);
+                    } else if m.capacity() > 0 {
+                        let fresh = m.clone();
+                        let old = std::mem::replace(&mut *m, fresh);
+                        std::mem::forget(old);
+                    }
+                }
+                self.zygote_epoch.set(cur);
+            }
+        }
     }
     pub(crate) fn layer_for_lane(&mut self) {
         assert!(self.zygote_map.is_empty() && self.zygote_str_map.is_empty(), "a lane forked from a lane");
@@ -203,6 +317,9 @@ impl Names {
         }
         if let Some(&h) = self.base_lean_hashes.get(&n) { return h; }
         if let Some(&h) = self.zygote_lean_hashes.get(&n) { return h; }
+        if let Some(&h) = self.lean_hashes.borrow().get(&n) { return h; }
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        self.ensure_zygote_epoch();
         compute(self, &mut self.lean_hashes.borrow_mut(), n)
     }
     /// The base's symbol `s`.
@@ -246,6 +363,9 @@ impl Names {
         let hash = rustc_hash::FxBuildHasher.hash_one(s);
         if let Some(&id) = self.base_str_map.find(hash, |&id| self.sym_str(id) == s) { return Some(id); }
         if let Some(&id) = self.zygote_str_map.find(hash, |&id| self.sym_str(id) == s) { return Some(id); }
+        for layer in self.pub_str_maps.borrow().iter().rev() {
+            if let Some(&id) = layer.find(hash, |&id| self.sym_str(id) == s) { return Some(id); }
+        }
         self.str_map.borrow().find(hash, |&id| self.sym_str(id) == s).copied()
     }
     pub fn sym(&mut self, s: &str) -> u32 {
@@ -253,6 +373,12 @@ impl Names {
         let hash = rustc_hash::FxBuildHasher.hash_one(s);
         if let Some(&id) = self.base_str_map.find(hash, |&id| self.sym_str(id) == s) { return id; }
         if let Some(&id) = self.zygote_str_map.find(hash, |&id| self.sym_str(id) == s) { return id; }
+        for layer in self.pub_str_maps.get_mut().iter().rev() {
+            if let Some(&id) = layer.find(hash, |&id| self.syms.get(id) == s) { return id; }
+        }
+        if let Some(&id) = self.str_map.get_mut().find(hash, |&id| self.syms.get(id) == s) { return id; }
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        self.ensure_zygote_epoch();
         let syms = &self.syms;
         let entry = self.str_map.get_mut().entry(hash,
             |&id| syms.get(id) == s, |&id| rustc_hash::FxBuildHasher.hash_one(syms.get(id)));
@@ -263,6 +389,12 @@ impl Names {
         let hash = rustc_hash::FxBuildHasher.hash_one(s);
         if let Some(&id) = self.base_str_map.find(hash, |&id| self.sym_str(id) == s) { return id; }
         if let Some(&id) = self.zygote_str_map.find(hash, |&id| self.sym_str(id) == s) { return id; }
+        for layer in self.pub_str_maps.borrow().iter().rev() {
+            if let Some(&id) = layer.find(hash, |&id| self.syms.get(id) == s) { return id; }
+        }
+        if let Some(&id) = self.str_map.borrow().find(hash, |&id| self.syms.get(id) == s) { return id; }
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        self.ensure_zygote_epoch();
         let mut str_map = self.str_map.borrow_mut();
         let entry = str_map.entry(hash,
             |&id| self.syms.get(id) == s, |&id| rustc_hash::FxBuildHasher.hash_one(self.syms.get(id)));
@@ -276,6 +408,12 @@ impl Names {
         if let Some(n) = self.base_find(pre, p, hash) { return n; }
         if let Some(&n) = self.base_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
         if let Some(&n) = self.zygote_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
+        for layer in self.pub_maps.get_mut().iter().rev() {
+            if let Some(&n) = layer.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
+        }
+        if let Some(&n) = self.map.get_mut().find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        self.ensure_zygote_epoch();
         let nodes = &self.nodes;
         let depth = &self.depth;
         let entry = self.map.get_mut().entry(hash, |id| nodes[id.0 as usize].matches(pre, p), |id| {
@@ -298,6 +436,12 @@ impl Names {
         if let Some(n) = self.base_find(pre, p, hash) { return n; }
         if let Some(&n) = self.base_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
         if let Some(&n) = self.zygote_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
+        for layer in self.pub_maps.borrow().iter().rev() {
+            if let Some(&n) = layer.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
+        }
+        if let Some(&n) = self.map.borrow().find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        self.ensure_zygote_epoch();
         let mut map = self.map.borrow_mut();
         let entry = map.entry(hash, |id| self.nodes[id.0 as usize].matches(pre, p), |id| {
             let node = self.nodes[id.0 as usize];
@@ -329,6 +473,7 @@ impl Names {
         self.base_find(pre, p, hash)
             .or_else(|| self.base_map.find(hash, matches).copied())
             .or_else(|| self.zygote_map.find(hash, matches).copied())
+            .or_else(|| self.pub_maps.borrow().iter().rev().find_map(|l| l.find(hash, matches).copied()))
             .or_else(|| self.map.borrow().find(hash, matches).copied())
     }
     pub fn find_str(&self, pre: Name, s: &str) -> Option<Name> {
@@ -337,6 +482,7 @@ impl Names {
             let matches = |&id: &u32| self.sym_str(id) == s;
             self.base_str_map.find(hash, matches).copied()
                 .or_else(|| self.zygote_str_map.find(hash, matches).copied())
+                .or_else(|| self.pub_str_maps.borrow().iter().rev().find_map(|l| l.find(hash, matches).copied()))
                 .or_else(|| self.str_map.borrow().find(hash, matches).copied())
         })?;
         self.find(pre, Part::Str(symbol))

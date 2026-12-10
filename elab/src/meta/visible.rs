@@ -628,9 +628,14 @@ impl Meta {
         self.xcache.clear_answers();
         self.xcands.clear();
         self.lasting.begin_module();
-        let visible = modules.visible(m);
+        let (visible, loaded) = if leap_sys::allocator::zygote_routing() {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            (modules.visible(m), modules.loaded(m))
+        } else {
+            (modules.visible(m), modules.loaded(m))
+        };
         self.import_revision = Some((self.env.revision(), self.env.len()));
-        self.loaded = Some(modules.loaded(m));
+        self.loaded = Some(loaded);
         self.clear_local_instance_suffix();
         let modules = self.modules.as_ref().expect("modules");
         self.info.module_view_with_rank(&self.st.names, modules, &visible, None, false);

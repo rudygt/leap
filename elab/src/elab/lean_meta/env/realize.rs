@@ -368,17 +368,19 @@ impl Scopes {
         self.objects.freeze_base();
         assert!(self.base_contexts.is_empty() && self.zygote_contexts.is_empty(), "base contexts already frozen");
         self.base_contexts = std::mem::take(&mut self.contexts);
-        let old_free = std::mem::take(&mut self.free_contexts);
-        let old_expired = std::mem::replace(&mut self.expired, Rc::new(std::cell::RefCell::new(Vec::new())));
-        let old_retired = std::mem::replace(&mut self.retired, Rc::new(std::cell::RefCell::new(Vec::new())));
-        let old_imported = std::mem::take(&mut self.imported);
-        let old_declared = std::mem::take(&mut self.declared);
-        let old_lookups = std::mem::take(&mut self.lookups);
-        let old_queries = std::mem::take(&mut self.queries);
-        std::mem::forget((
-            old_free, old_expired, old_retired,
-            old_imported, old_declared, old_lookups, old_queries,
-        ));
+        let old = {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            (
+                std::mem::take(&mut self.free_contexts),
+                std::mem::replace(&mut self.expired, Rc::new(std::cell::RefCell::new(Vec::new()))),
+                std::mem::replace(&mut self.retired, Rc::new(std::cell::RefCell::new(Vec::new()))),
+                std::mem::take(&mut self.imported),
+                std::mem::take(&mut self.declared),
+                std::mem::take(&mut self.lookups),
+                std::mem::take(&mut self.queries),
+            )
+        };
+        std::mem::forget(old);
     }
 
     pub(super) fn layer_for_lane(&mut self) {

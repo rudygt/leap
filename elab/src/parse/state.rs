@@ -44,6 +44,7 @@ pub struct Export {
     lane_mode: bool,
     zygote_modules: FxHashMap<String, Option<Module>>,
     lane_modules: FxHashMap<String, Option<Module>>,
+    epoch: u64,
     graph: ImportGraph,
 }
 
@@ -56,6 +57,7 @@ struct ImportGraph {
     lane_index: FxHashMap<String, usize>,
     lane_nodes: Vec<ImportNode>,
     lane_overrides: FxHashMap<usize, ImportNode>,
+    epoch: u64,
 }
 
 #[derive(Clone)]
@@ -78,6 +80,13 @@ impl ImportGraph {
             std::mem::forget(old);
         }
         self.lane_mode = true;
+        self.epoch = leap_sys::allocator::publish_epoch();
+    }
+
+    fn ensure_epoch(&mut self) {
+        if leap_sys::allocator::in_publish_mode() && self.epoch < leap_sys::allocator::publish_epoch() {
+            self.layer_for_lane();
+        }
     }
 
     #[inline]
@@ -135,6 +144,7 @@ impl ImportGraph {
     }
 
     fn set(&mut self, name: &str, module: &Module) {
+        self.ensure_epoch();
         let i = self.intern(name);
         let imports = module.imports.iter().map(|edge| Import {
             module: self.intern(&edge.module), exported: edge.exported, all: edge.all,
@@ -197,7 +207,7 @@ impl Export {
     pub fn from_modules(builtin: Value, modules: FxHashMap<String, Module>) -> Self {
         let mut graph = ImportGraph::default();
         for (name, module) in &modules { graph.set(name, module); }
-        Self { builtin, modules, lane_mode: false, zygote_modules: FxHashMap::default(), lane_modules: FxHashMap::default(), graph }
+        Self { builtin, modules, lane_mode: false, zygote_modules: FxHashMap::default(), lane_modules: FxHashMap::default(), epoch: 0, graph }
     }
     pub fn layer_for_lane(&mut self) {
         if self.lane_mode {
@@ -243,6 +253,15 @@ impl Export {
     pub fn add(&mut self, name: String, m: Module) {
         self.graph.set(&name, &m);
         if self.lane_mode {
+            if leap_sys::allocator::in_publish_mode() {
+                let cur = leap_sys::allocator::publish_epoch();
+                if self.epoch < cur {
+                    let fresh = self.lane_modules.clone();
+                    let old = std::mem::replace(&mut self.lane_modules, fresh);
+                    std::mem::forget(old);
+                    self.epoch = cur;
+                }
+            }
             self.lane_modules.insert(name, Some(m));
         } else {
             self.modules.insert(name, m);

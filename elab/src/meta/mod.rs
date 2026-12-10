@@ -1931,7 +1931,16 @@ impl FoundSet {
 
 impl Meta {
     /// Replace per-process scratch caches in a forked lane so reads/updates never dirty inherited pages.
+    pub fn layer_for_zygote(&mut self) {
+        self.layer_for_lane_inner(true);
+    }
+
     pub fn layer_for_lane(&mut self) {
+        self.layer_for_lane_inner(false);
+    }
+
+    fn layer_for_lane_inner(&mut self, in_zygote: bool) {
+        let priv_guard = if in_zygote { Some(leap_sys::allocator::enter_zygote_private()) } else { None };
         let old_seen = std::mem::replace(&mut self.seen_cache, Box::new([const { std::cell::Cell::new(0u64) }; 4096]));
         let old_recent = std::mem::replace(&mut self.recent_finds, Box::new([const { std::cell::Cell::new(Name::ANON) }; 1024]));
         self.seen_cache_stamp.set((0, 0, 0, 0, 0, 0));
@@ -1949,21 +1958,11 @@ impl Meta {
         let old_fv = std::mem::take(&mut self.fvbound);
         let old_xc = std::mem::take(&mut self.xcands);
         let old_iam = std::mem::take(&mut self.import_all_modules);
-        let (fvars, ctx_nodes, mvars, massign, lmvars, lassign) = (
-            self.fvars.clone(), self.ctx_nodes.clone(), self.mvars.clone(),
-            self.massign.clone(), self.lmvars.clone(), self.lassign.clone(),
-        );
-        let old_fvars = std::mem::replace(&mut self.fvars, fvars);
-        let old_ctx_nodes = std::mem::replace(&mut self.ctx_nodes, ctx_nodes);
         let old_ctx_names = std::mem::take(&mut self.ctx_names);
         let old_ctx_bis = std::mem::take(&mut self.ctx_bis);
         let old_ctx_rk = std::mem::take(&mut self.ctx_remap_keys);
         let old_ctx_ri = std::mem::take(&mut self.ctx_remap_ids);
-        let old_mvars = std::mem::replace(&mut self.mvars, mvars);
-        let old_massign = std::mem::replace(&mut self.massign, massign);
         let old_dassign = std::mem::take(&mut self.dassign);
-        let old_lmvars = std::mem::replace(&mut self.lmvars, lmvars);
-        let old_lassign = std::mem::replace(&mut self.lassign, lassign);
         let old_trail = std::mem::take(&mut self.trail);
         let old_synth = std::mem::take(&mut self.synth);
         let old_kp = std::mem::take(&mut self.kernel_pending);
@@ -1971,10 +1970,6 @@ impl Meta {
         let old_loaded = self.loaded.take();
         let old_vc = self.visible_constants.take();
         let old_vis = self.visible.take();
-        let fresh_sids = self.state_ids.clone();
-        let old_sids = std::mem::replace(&mut self.state_ids, fresh_sids);
-        let fresh_uf = self.undo_floors.clone();
-        let old_uf = std::mem::replace(&mut self.undo_floors, fresh_uf);
         let old_pts = std::mem::take(&mut self.points);
         let old_sp = std::mem::take(&mut self.snap_path.1);
         let old_pp = std::mem::take(&mut self.postponed);
@@ -1993,13 +1988,8 @@ impl Meta {
         let old_undone = std::mem::take(&mut self.undone);
         let old_hint = std::mem::take(&mut self.hint_index);
         let old_uhs = std::mem::take(&mut self.unification_hint_scope);
-        let fresh_bv = std::sync::Arc::new((*self.branch_view).clone());
-        let old_bv = std::mem::replace(&mut self.branch_view, fresh_bv);
         let old_ho = self.hint_overlay.take();
         let old_oe = std::mem::take(&mut self.overlay_entries);
-        let fresh_ej = crate::shared::Shared::from((*self.entry_journals).clone());
-        let old_ej = std::mem::replace(&mut self.entry_journals, fresh_ej);
-        std::mem::forget((old_uhs, old_bv, old_ho, old_oe, old_ej));
         let old_caches = std::mem::replace(&mut self.caches, Box::default());
         let old_whnf = std::mem::replace(&mut self.whnf_memo, empty_whnf_memo());
         let old_infer = std::mem::replace(&mut self.infer_memo, empty_infer_memo());
@@ -2007,14 +1997,55 @@ impl Meta {
         let old_fwm = std::mem::take(&mut self.free_whnf_memos);
         let old_fim = std::mem::take(&mut self.free_infer_memos);
         let old_dm = std::mem::take(&mut self.dirty_m);
-        let fresh_kr = self.kernel_replayed.clone();
-        let old_kr = std::mem::replace(&mut self.kernel_replayed, fresh_kr);
-        let fresh_rks = self.root_kernels.sources.clone();
-        let old_rks = std::mem::replace(&mut self.root_kernels.sources, fresh_rks);
-        std::mem::forget((old_imv, old_fwm, old_fim, old_dm, old_kr, old_rks));
         let old_ref = std::mem::replace(&mut self.reference, crate::syntax::Syntax::missing());
         let old_ct = std::mem::replace(&mut self.checkpoint_tables, std::cell::RefCell::new(None));
         let old_syn = std::mem::replace(&mut self.syntactic, Box::default());
+        let old_kr = if in_zygote {
+            let fresh_kr = self.kernel_replayed.clone();
+            std::mem::replace(&mut self.kernel_replayed, fresh_kr)
+        } else {
+            // In a forked lane, `kernel_replayed` was in zygote's `MADV_DONTFORK` heap; never read it.
+            std::mem::take(&mut self.kernel_replayed)
+        };
+        // Per-declaration scratch state: allocated in `priv_arena` in the zygote and rebuilt fresh
+        // (without reading zygote's `MADV_DONTFORK` pages) in forked lanes.
+        let old_fvars = std::mem::replace(&mut self.fvars, vec![FVarDecl {
+            name: Name::ANON,
+            ty: Expr(0),
+            val: None,
+            bi: BI::Default,
+            nondep: false,
+            home: Ctx(0),
+            inst: false,
+            kind: LocalKind::Default,
+        }]);
+        let old_ctx_nodes = std::mem::replace(&mut self.ctx_nodes, vec![CtxNode {
+            fvar: 0,
+            name: Name::ANON,
+            prev: Ctx(0),
+            len: 0,
+            last_inst: Ctx(0),
+            run: Ctx(0),
+            jump: Ctx(0),
+        }]);
+        let old_mvars = std::mem::take(&mut self.mvars);
+        let old_massign = std::mem::take(&mut self.massign);
+        let old_lmvars = std::mem::take(&mut self.lmvars);
+        let old_lassign = std::mem::take(&mut self.lassign);
+        let old_lmt = std::mem::take(&mut self.lazy_mvar_tys);
+        let old_ea = std::mem::take(&mut self.eval_arena);
+        let old_sids = std::mem::replace(&mut self.state_ids, vec![self.next_state_id]);
+        let old_uf = std::mem::replace(&mut self.undo_floors, vec![(self.undo_epoch, 0)]);
+        let old_bv = std::mem::replace(&mut self.branch_view, BranchView::default());
+        let old_ej = std::mem::take(&mut self.entry_journals);
+        drop(priv_guard);
+        std::mem::forget((old_uhs, old_bv, old_ho, old_oe, old_ej, old_lmt, old_ea));
+        if in_zygote {
+            self.root_kernels.sources.freeze_for_fork();
+        } else {
+            self.root_kernels.sources.layer_for_lane();
+        }
+        std::mem::forget((old_imv, old_fwm, old_fim, old_dm, old_kr));
         std::mem::forget((old_aux, old_undone, old_hint, old_caches, old_whnf, old_infer));
         std::mem::forget((
             old_synth, old_kp, old_ir, old_loaded, old_vc, old_vis, old_sids, old_uf,

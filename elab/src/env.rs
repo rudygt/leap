@@ -545,7 +545,7 @@ impl ImportedConstants {
 
     #[cold]
     #[inline(never)]
-    fn decode_value(&self, i: usize, mapped: &[crate::shared::FrozenRc<MappedModule>], st: &Store, lane_memos: Option<&LaneMemos>) -> Const {
+    fn decode_value(&self, i: usize, mapped: &crate::shared::AppendVec<crate::shared::FrozenRc<MappedModule>>, st: &Store, lane_memos: Option<&LaneMemos>) -> Const {
         match &self.lazy {
             Some(l) => {
                 let meta = l[i];
@@ -556,7 +556,7 @@ impl ImportedConstants {
     }
 
     #[inline]
-    fn get_with(&self, i: usize, mapped: &[crate::shared::FrozenRc<MappedModule>], st: &Store) -> &Const {
+    fn get_with(&self, i: usize, mapped: &crate::shared::AppendVec<crate::shared::FrozenRc<MappedModule>>, st: &Store) -> &Const {
         self.decoded[i].get_or_init(|| Box::new(self.decode_value(i, mapped, st, None)))
     }
 
@@ -641,38 +641,176 @@ enum MappedBacking {
 }
 
 /// Process-wide table interning artifact hashes to compact `u32` ids for [`MappedModule`] and lazy expression roots.
+const ARTIFACT_TABLE_CHUNK: usize = 256;
+
 struct ArtifactTable {
-    hashes: Vec<crate::artifact::Hash>,
+    base_hashes: Option<&'static [crate::artifact::Hash]>,
+    chunks: Vec<&'static [crate::artifact::Hash]>,
+    tail: Vec<crate::artifact::Hash>,
+    base_by_hash: Option<&'static rustc_hash::FxHashMap<crate::artifact::Hash, u32>>,
+    pub_by_hash: Vec<&'static rustc_hash::FxHashMap<crate::artifact::Hash, u32>>,
     by_hash: rustc_hash::FxHashMap<crate::artifact::Hash, u32>,
+    epoch: u64,
+}
+
+impl ArtifactTable {
+    fn len(&self) -> usize {
+        self.base_hashes.map_or(0, <[crate::artifact::Hash]>::len)
+            + self.chunks.len() * ARTIFACT_TABLE_CHUNK
+            + self.tail.len()
+    }
+
+    fn get_hash(&self, id: usize) -> crate::artifact::Hash {
+        let base_len = self.base_hashes.map_or(0, <[crate::artifact::Hash]>::len);
+        if id < base_len {
+            return self.base_hashes.unwrap()[id];
+        }
+        let off = id - base_len;
+        let chunk = off / ARTIFACT_TABLE_CHUNK;
+        let idx = off % ARTIFACT_TABLE_CHUNK;
+        if chunk < self.chunks.len() {
+            self.chunks[chunk][idx]
+        } else {
+            self.tail[idx]
+        }
+    }
+
+    fn get_id(&self, hash: &crate::artifact::Hash) -> Option<u32> {
+        if let Some(&id) = self.by_hash.get(hash) {
+            return Some(id);
+        }
+        for layer in self.pub_by_hash.iter().rev() {
+            if let Some(&id) = layer.get(hash) {
+                return Some(id);
+            }
+        }
+        self.base_by_hash.and_then(|b| b.get(hash).copied())
+    }
+
+    fn ensure_epoch(&mut self) {
+        if leap_sys::allocator::in_publish_mode() {
+            let cur = leap_sys::allocator::publish_epoch();
+            if self.epoch < cur {
+                if self.tail.capacity() > 0 {
+                    let fresh = self.tail.clone();
+                    let old = std::mem::replace(&mut self.tail, fresh);
+                    std::mem::forget(old);
+                }
+                if self.chunks.capacity() > 0 {
+                    let fresh = self.chunks.clone();
+                    let old = std::mem::replace(&mut self.chunks, fresh);
+                    std::mem::forget(old);
+                }
+                if self.by_hash.len() >= 512 {
+                    let old_m = std::mem::take(&mut self.by_hash);
+                    let mut fresh_layers = self.pub_by_hash.clone();
+                    if fresh_layers.last().is_some_and(|top| top.len() <= old_m.len()) {
+                        let mut to_merge = Vec::new();
+                        let mut total = old_m.len();
+                        while let Some(&top) = fresh_layers.last()
+                            && top.len() <= total
+                        {
+                            fresh_layers.pop();
+                            total += top.len();
+                            to_merge.push(top);
+                        }
+                        let mut merged = rustc_hash::FxHashMap::with_capacity_and_hasher(total, Default::default());
+                        for (&k, &v) in &old_m {
+                            merged.insert(k, v);
+                        }
+                        for top in to_merge {
+                            for (&k, &v) in top {
+                                merged.entry(k).or_insert(v);
+                            }
+                        }
+                        std::mem::forget(old_m);
+                        fresh_layers.push(Box::leak(Box::new(merged)));
+                    } else {
+                        fresh_layers.push(Box::leak(Box::new(old_m)));
+                    }
+                    let old_layers = std::mem::replace(&mut self.pub_by_hash, fresh_layers);
+                    std::mem::forget(old_layers);
+                } else if self.by_hash.capacity() > 0 {
+                    let fresh = self.by_hash.clone();
+                    let old = std::mem::replace(&mut self.by_hash, fresh);
+                    std::mem::forget(old);
+                }
+                self.epoch = cur;
+            }
+        }
+    }
 }
 
 fn artifact_table() -> &'static std::sync::Mutex<ArtifactTable> {
     static TABLE: OnceLock<std::sync::Mutex<ArtifactTable>> = OnceLock::new();
-    TABLE.get_or_init(|| std::sync::Mutex::new(ArtifactTable { hashes: Vec::new(), by_hash: Default::default() }))
+    TABLE.get_or_init(|| std::sync::Mutex::new(ArtifactTable {
+        base_hashes: None,
+        chunks: Vec::new(),
+        tail: Vec::new(),
+        base_by_hash: None,
+        pub_by_hash: Vec::new(),
+        by_hash: Default::default(),
+        epoch: 0,
+    }))
 }
 
 fn intern_artifact(hash: crate::artifact::Hash) -> u32 {
     let mut t = artifact_table().lock().expect("artifact table");
-    if let Some(&id) = t.by_hash.get(&hash) {
+    if let Some(id) = t.get_id(&hash) {
         return id;
     }
-    let id = u32::try_from(t.hashes.len()).expect("artifact table overflow");
-    t.hashes.push(hash);
+    t.ensure_epoch();
+    let id = u32::try_from(t.len()).expect("artifact table overflow");
+    t.tail.push(hash);
+    if t.tail.len() == ARTIFACT_TABLE_CHUNK {
+        let full = std::mem::take(&mut t.tail);
+        t.chunks.push(Box::leak(full.into_boxed_slice()));
+    }
     t.by_hash.insert(hash, id);
     id
 }
 
 pub(crate) fn artifact_hash(id: u32) -> crate::artifact::Hash {
-    artifact_table().lock().expect("artifact table").hashes[id as usize]
+    artifact_table().lock().expect("artifact table").get_hash(id as usize)
 }
 
 pub(crate) fn reseat_artifact_table() {
     let mut t = artifact_table().lock().expect("artifact table");
-    let fresh_hashes = t.hashes.clone();
-    let fresh_by_hash = t.by_hash.clone();
-    let old_h = std::mem::replace(&mut t.hashes, fresh_hashes);
-    let old_m = std::mem::replace(&mut t.by_hash, fresh_by_hash);
-    std::mem::forget((old_h, old_m));
+    let total = t.len();
+    let mut flat = Vec::with_capacity(total);
+    for i in 0..total {
+        flat.push(t.get_hash(i));
+    }
+    let mut flat_map = rustc_hash::FxHashMap::with_capacity_and_hasher(total, Default::default());
+    for (i, &h) in flat.iter().enumerate() {
+        flat_map.insert(h, i as u32);
+    }
+    t.base_hashes = if flat.is_empty() { None } else { Some(Box::leak(flat.into_boxed_slice())) };
+    t.base_by_hash = if flat_map.is_empty() { None } else { Some(Box::leak(Box::new(flat_map))) };
+    let old = (
+        std::mem::take(&mut t.chunks),
+        std::mem::take(&mut t.tail),
+        std::mem::take(&mut t.pub_by_hash),
+        std::mem::take(&mut t.by_hash),
+    );
+    std::mem::forget(old);
+    t.epoch = leap_sys::allocator::publish_epoch();
+}
+
+pub(crate) fn layer_artifact_table_for_lane() {
+    let mut t = artifact_table().lock().expect("artifact table");
+    let fresh_chunks = t.chunks.clone();
+    let fresh_tail = t.tail.clone();
+    let fresh_pub = t.pub_by_hash.clone();
+    let fresh_map = t.by_hash.clone();
+    let old = (
+        std::mem::replace(&mut t.chunks, fresh_chunks),
+        std::mem::replace(&mut t.tail, fresh_tail),
+        std::mem::replace(&mut t.pub_by_hash, fresh_pub),
+        std::mem::replace(&mut t.by_hash, fresh_map),
+    );
+    std::mem::forget(old);
+    t.epoch = 0;
 }
 
 /// A mapped artifact's `Section::Constants`, held for on-demand constant, `wf`, `structural`, and proof decoding.
@@ -1014,6 +1152,7 @@ struct LocalConstants {
     /// Fixed-size chunks of packed 12-byte `LocalMeta` records (eliminates doubling slack).
     meta_chunks: Vec<Vec<LocalMeta>>,
     wide_lparams: rustc_hash::FxHashMap<usize, u32>,
+    epoch: u64,
 }
 
 impl LocalConstants {
@@ -1023,10 +1162,43 @@ impl LocalConstants {
         let old_meta = std::mem::replace(&mut self.meta_chunks, fresh_meta);
         let fresh_wide = self.wide_lparams.clone();
         let old_wide = std::mem::replace(&mut self.wide_lparams, fresh_wide);
+        self.epoch = leap_sys::allocator::publish_epoch();
         std::mem::forget((old_meta, old_wide));
     }
 
+    fn ensure_epoch(&mut self) {
+        if leap_sys::allocator::zygote_routing() {
+            let cur = leap_sys::allocator::publish_epoch();
+            if self.epoch < cur {
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                self.prefix.layer_for_lane();
+                if self.meta_chunks.capacity() > 0 {
+                    let cap = self.meta_chunks.len() + 1;
+                    let mut old_outer = std::mem::replace(&mut self.meta_chunks, Vec::with_capacity(cap));
+                    let last = old_outer.len().saturating_sub(1);
+                    for (i, chunk) in old_outer.drain(..).enumerate() {
+                        if i == last && chunk.len() < LOCAL_META_CHUNK {
+                            let cloned = chunk.clone();
+                            self.meta_chunks.push(cloned);
+                            std::mem::forget(chunk);
+                        } else {
+                            self.meta_chunks.push(chunk);
+                        }
+                    }
+                    std::mem::forget(old_outer);
+                }
+                if self.wide_lparams.capacity() > 0 {
+                    let fresh_wide = self.wide_lparams.clone();
+                    let old_wide = std::mem::replace(&mut self.wide_lparams, fresh_wide);
+                    std::mem::forget(old_wide);
+                }
+                self.epoch = cur;
+            }
+        }
+    }
+
     fn reserve_slot(&mut self) -> usize {
+        self.ensure_epoch();
         let index = self.prefix.len;
         if index % CONSTANT_CHUNK == 0 {
             Arc::make_mut(&mut self.prefix.chunks).push(OnceLock::new());
@@ -1037,6 +1209,7 @@ impl LocalConstants {
 
     #[inline]
     fn push_meta(&mut self, index: usize, name: Name, mod_idx: u32, const_idx: u32, lparams: u32) {
+        self.ensure_epoch();
         let (meta, wide) = LocalMeta::new(name, mod_idx, const_idx, lparams);
         if wide {
             self.wide_lparams.insert(index, lparams);
@@ -1089,14 +1262,14 @@ impl LocalConstants {
 
     #[cold]
     #[inline(never)]
-    fn decode_value(&self, index: usize, mapped: &[crate::shared::FrozenRc<MappedModule>], st: &Store, lane_memos: Option<&LaneMemos>) -> Const {
+    fn decode_value(&self, index: usize, mapped: &crate::shared::AppendVec<crate::shared::FrozenRc<MappedModule>>, st: &Store, lane_memos: Option<&LaneMemos>) -> Const {
         let (mod_idx, const_idx) = self.meta_at(index).source();
         assert!(mod_idx != u32::MAX, "uninitialized eager constant slot {index}");
         mapped[mod_idx as usize].decode_const(mod_idx, const_idx, st, lane_memos)
     }
 
     #[inline]
-    fn at(&self, index: usize, mapped: &[crate::shared::FrozenRc<MappedModule>], st: &Store) -> &Const {
+    fn at(&self, index: usize, mapped: &crate::shared::AppendVec<crate::shared::FrozenRc<MappedModule>>, st: &Store) -> &Const {
         let slot = self.prefix.slot(index);
         if let Some(c) = slot.get() {
             return c;
@@ -1106,13 +1279,13 @@ impl LocalConstants {
 
     #[cold]
     #[inline(never)]
-    fn decode_lazy<'a>(&self, index: usize, slot: &'a OnceLock<Box<Const>>, mapped: &[crate::shared::FrozenRc<MappedModule>], st: &Store) -> &'a Const {
+    fn decode_lazy<'a>(&self, index: usize, slot: &'a OnceLock<Box<Const>>, mapped: &crate::shared::AppendVec<crate::shared::FrozenRc<MappedModule>>, st: &Store) -> &'a Const {
         let (mod_idx, const_idx) = self.meta_at(index).source();
         assert!(mod_idx != u32::MAX, "uninitialized eager constant slot {index}");
         slot.get_or_init(|| Box::new(mapped[mod_idx as usize].decode_const(mod_idx, const_idx, st, None))).as_ref()
     }
 
-    fn iter<'a>(&'a self, mapped: &'a [crate::shared::FrozenRc<MappedModule>], st: &'a Store) -> impl Iterator<Item = &'a Const> {
+    fn iter<'a>(&'a self, mapped: &'a crate::shared::AppendVec<crate::shared::FrozenRc<MappedModule>>, st: &'a Store) -> impl Iterator<Item = &'a Const> {
         (0..self.len()).map(move |i| self.at(i, mapped, st))
     }
 }
@@ -1301,24 +1474,27 @@ pub struct Env {
     imported: Arc<ImportedConstants>,
     consts: LocalConstants,
     /// Mapped artifact `Section::Constants` backing lazy constants, `wf`, `structural`, and theorem proofs.
-    mapped: Vec<crate::shared::FrozenRc<MappedModule>>,
+    mapped: crate::shared::AppendVec<crate::shared::FrozenRc<MappedModule>>,
     frozen_mapped: usize,
     /// The constant of each name id, `u32::MAX` for names without one: the snapshot's, mapped, then those
     /// [`Env::push`] adds.
     index: MapVec<u32>,
+    /// Post-base 4 KiB-chunked name->constant index in the zygote (`n >= zygote_index_base`), copy-on-epoch.
+    zygote_index: crate::shared::Shared<Vec<Option<crate::shared::Shared<Box<[u32; 1024]>>>>>,
+    zygote_index_base: usize,
     index_base: Arc<IndexBase>,
     /// The functions defined by well-founded recursion, outside the constant index.
     pub wf: crate::shared::Shared<rustc_hash::FxHashMap<Name, WfEqnInfo>>,
     pub structural: crate::shared::Shared<rustc_hash::FxHashMap<Name, StructuralEqnInfo>>,
     /// Lazy artifact-backed `wf` and `structural` entries, decoded on first lookup.
-    pub wf_lazy: crate::shared::Shared<rustc_hash::FxHashMap<Name, LazyWf>>,
-    pub structural_lazy: crate::shared::Shared<rustc_hash::FxHashMap<Name, LazyStructural>>,
+    pub wf_lazy: crate::shared::FrozenMap<Name, LazyWf>,
+    pub structural_lazy: crate::shared::FrozenMap<Name, LazyStructural>,
     /// Per-lane side caches enabled after `fork()` so lazy decodes never CoW inherited zygote slot arrays.
     lane_decoded: Option<LaneSlotCache<Const>>,
     lane_memos: Option<LaneMemos>,
     lane_wf: Option<LaneCache<Name, WfEqnInfo>>,
     lane_structural: Option<LaneCache<Name, StructuralEqnInfo>>,
-    lane_index_overrides: rustc_hash::FxHashMap<usize, u32>,
+    lane_index_overrides: crate::shared::Shared<rustc_hash::FxHashMap<usize, u32>>,
     revisions: MapVec<ConstantRevision>,
     revision: usize,
     /// The latest walk [`Env::enter`] took, which the next entry with the same revisions takes again.
@@ -1356,7 +1532,8 @@ impl Env {
             index.set(c.name.0 as usize, i as u32);
         }
         let index_base = Arc::new(IndexBase::Constants(consts.len()));
-        Env { imported: Arc::default(), consts: consts.into_iter().collect(), mapped: Vec::new(), frozen_mapped: 0, index, index_base,
+        Env { imported: Arc::default(), consts: consts.into_iter().collect(), mapped: Default::default(), frozen_mapped: 0, index,
+            zygote_index: Default::default(), zygote_index_base: usize::MAX, index_base,
             wf: Default::default(), structural: Default::default(), wf_lazy: Default::default(),
             structural_lazy: Default::default(), lane_decoded: None, lane_memos: None, lane_wf: None, lane_structural: None,
             lane_index_overrides: Default::default(),
@@ -1368,21 +1545,27 @@ impl Env {
     /// Freeze shared metadata maps in the zygote before `fork()`.
     pub fn freeze_for_fork(&mut self) {
         self.consts.prefix.freeze_for_fork();
-        for m in &mut self.mapped[self.frozen_mapped..] {
-            m.freeze();
+        for i in self.frozen_mapped..self.mapped.len() {
+            self.mapped[i].freeze();
         }
         self.frozen_mapped = self.mapped.len();
+        self.mapped.freeze();
         self.wf.freeze();
         self.structural.freeze();
         self.wf_lazy.freeze();
         self.structural_lazy.freeze();
+        self.zygote_index.freeze();
+        self.lane_index_overrides.freeze();
+        if self.zygote_index_base == usize::MAX {
+            self.zygote_index_base = self.index.len();
+        }
     }
 
     /// Freeze only newly appended write-once constant chunks and mapped modules in the zygote.
     pub fn freeze_incremental(&mut self) {
         self.consts.prefix.freeze_for_fork();
-        for m in &mut self.mapped[self.frozen_mapped..] {
-            m.freeze();
+        for i in self.frozen_mapped..self.mapped.len() {
+            self.mapped[i].freeze();
         }
         self.frozen_mapped = self.mapped.len();
     }
@@ -1394,14 +1577,40 @@ impl Env {
         {
             return Some(v);
         }
+        if n >= self.zygote_index_base && !self.zygote_index.is_empty() {
+            let off = n - self.zygote_index_base;
+            if let Some(Some(chunk)) = self.zygote_index.get(off >> 10) {
+                let v = chunk[off & 1023];
+                if v != u32::MAX {
+                    return Some(v);
+                }
+            }
+        }
         self.index.get(n).copied()
     }
 
     #[inline]
     fn index_set(&mut self, n: usize, value: u32) {
-        if n < self.index.base_len() {
+        if leap_sys::allocator::in_publish_mode() && self.zygote_index_base != usize::MAX {
+            if n < self.zygote_index_base {
+                self.lane_index_overrides.insert(n, value);
+            } else {
+                let off = n - self.zygote_index_base;
+                let c = off >> 10;
+                if c >= self.zygote_index.len() {
+                    self.zygote_index.resize_with(c + 1, || None);
+                }
+                let chunk = self.zygote_index[c].get_or_insert_with(|| crate::shared::Shared::from(Box::new([u32::MAX; 1024])));
+                chunk[off & 1023] = value;
+            }
+            return;
+        }
+        if n < self.index.base_len() || (n >= self.zygote_index_base && !self.zygote_index.is_empty()) {
             self.lane_index_overrides.insert(n, value);
         } else {
+            while self.index.len() <= n {
+                self.index.push(u32::MAX);
+            }
             self.index.set(n, value);
         }
     }
@@ -1418,17 +1627,21 @@ impl Env {
             let old = m.replace(fresh);
             std::mem::forget(old);
         });
+        if !crate::shared::in_zygote_mode() {
+            layer_artifact_table_for_lane();
+        }
         self.consts.layer_for_lane();
         self.index.layer_for_lane();
         self.revisions.layer_for_lane();
-        let mapped = self.mapped.clone();
+        self.mapped.layer_for_lane();
         let repeated = self.repeated.clone();
         let ko = self.kernel_only.clone();
-        let old_mapped = std::mem::replace(&mut self.mapped, mapped);
         let old_rep = std::mem::replace(&mut self.repeated, repeated);
         let old_ko = std::mem::replace(&mut self.kernel_only, ko);
         let fresh_idx_ov = self.lane_index_overrides.clone();
         let old_idx_ov = std::mem::replace(&mut self.lane_index_overrides, fresh_idx_ov);
+        self.zygote_index.freeze_in_lane();
+        self.lane_index_overrides.freeze_in_lane();
         let old_lw = std::mem::take(&mut self.last_walk);
         let old_ld = self.lane_decoded.replace(LaneSlotCache::with_len(self.len()));
         let old_lm = self.lane_memos.replace(Default::default());
@@ -1438,12 +1651,16 @@ impl Env {
         self.structural.layer_for_lane();
         self.wf_lazy.layer_for_lane();
         self.structural_lazy.layer_for_lane();
-        std::mem::forget((old_mapped, old_rep, old_ko, old_idx_ov, old_lw, old_ld, old_lm, old_lwf, old_lst));
+        std::mem::forget((old_rep, old_ko, old_idx_ov, old_lw, old_ld, old_lm, old_lwf, old_lst));
     }
 
     pub(crate) fn add_mapped_module(&mut self, module: MappedModule) -> u32 {
         let idx = u32::try_from(self.mapped.len()).expect("mapped module count fits in u32");
-        self.mapped.push(crate::shared::FrozenRc::from(module));
+        let mut rc = crate::shared::FrozenRc::from(module);
+        if crate::shared::in_zygote_mode() {
+            rc.freeze();
+        }
+        self.mapped.push(rc);
         idx
     }
 
@@ -1502,10 +1719,12 @@ impl Env {
     /// Register a lazy artifact-backed constant without decoding its terms.
     pub(crate) fn push_lazy(&mut self, name: Name, source: (u32, u32), lparams: u32) -> usize {
         let (i, n) = (self.len(), name.0 as usize);
-        while self.index.len() <= n {
-            self.index.push(u32::MAX);
+        if !(leap_sys::allocator::in_publish_mode() && self.zygote_index_base != usize::MAX) {
+            while self.index.len() <= n {
+                self.index.push(u32::MAX);
+            }
         }
-        assert!(self.index_get(n) == Some(u32::MAX), "a second constant of one name");
+        assert!(self.index_get(n).is_none_or(|v| v == u32::MAX), "a second constant of one name");
         self.revise(name, i as u32);
         self.consts.push_lazy(name, source, lparams);
         i
@@ -1578,10 +1797,12 @@ impl Env {
     /// position among the constants is returned.
     pub fn push(&mut self, c: Const) -> usize {
         let (i, n) = (self.len(), c.name.0 as usize);
-        while self.index.len() <= n {
-            self.index.push(u32::MAX);
+        if !(leap_sys::allocator::in_publish_mode() && self.zygote_index_base != usize::MAX) {
+            while self.index.len() <= n {
+                self.index.push(u32::MAX);
+            }
         }
-        assert!(self.index_get(n) == Some(u32::MAX), "a second constant of one name");
+        assert!(self.index_get(n).is_none_or(|v| v == u32::MAX), "a second constant of one name");
         self.revise(c.name, i as u32);
         self.consts.push(c);
         i
@@ -1709,7 +1930,7 @@ impl Env {
         self.revise(n, u32::MAX);
     }
     fn revise(&mut self, n: Name, value: u32) {
-        let old = self.index_get(n.0 as usize).expect("index in bounds");
+        let old = self.index_get(n.0 as usize).unwrap_or(u32::MAX);
         let parent = u32::try_from(self.revision).expect("constant revision count fits in u32");
         let depth = u32::try_from(constant_depth(&self.revisions, self.revision) + 1)
             .expect("constant revision depth fits in u32");
@@ -1821,7 +2042,7 @@ impl Env {
     }
     /// Release clean file-backed `Section::Constants` pages across all mapped modules from this process's page tables.
     pub(crate) fn release_mapped_pages(&self) {
-        for m in &self.mapped {
+        for m in self.mapped.iter() {
             m.release_pages();
         }
     }
@@ -2514,12 +2735,13 @@ pub fn load_in(dir: &Path, artifacts_dir: Option<&Path>) -> (Store, Env, u64) {
     let lazy_path = dir.join(LAZY_DEPS_FILE);
     let (imported, mapped, wf_lazy, structural_lazy) = if lazy_path.is_file() {
         let (imp, mods, wf, st_lazy) = read_lazy_deps(&lazy_path, artifacts_dir);
-        (Arc::new(imp), mods, wf.into(), st_lazy.into())
+        (Arc::new(imp), mods.into(), wf.into_iter().collect(), st_lazy.into_iter().collect())
     } else {
-        (Arc::new(ImportedConstants::read(const_records(dir))), Vec::new(), Default::default(), Default::default())
+        (Arc::new(ImportedConstants::read(const_records(dir))), Default::default(), Default::default(), Default::default())
     };
     let env = Env { imported, consts: LocalConstants::default(),
-        mapped, frozen_mapped: 0, index, index_base: Arc::new(IndexBase::File(index_file)), wf: read_wf(dir).expect("wf.bin").into(),
+        mapped, frozen_mapped: 0, index, zygote_index: Default::default(), zygote_index_base: usize::MAX,
+        index_base: Arc::new(IndexBase::File(index_file)), wf: read_wf(dir).expect("wf.bin").into(),
         structural: read_structural(dir).expect("structural.bin").into(), wf_lazy,
         structural_lazy, lane_decoded: None, lane_memos: None, lane_wf: None, lane_structural: None, lane_index_overrides: Default::default(), revisions: MapVec::default(),
         revision: 0, last_walk: None, repeated: Default::default(), kernel_only: Default::default() };

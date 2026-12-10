@@ -2062,17 +2062,23 @@ struct Views {
     added: usize,
     instances: usize,
     /// Each source's indices among the entries modules added and among the instances.
-    sources: std::collections::BTreeMap<u32, (IndexRuns, IndexRuns)>,
+    /// Split into frozen base + Bentley-Saxe publish layers + small active map so epoch clones stay O(1).
+    base_sources_map: crate::shared::Shared<FxHashMap<u32, (IndexRuns, IndexRuns)>>,
+    pub_sources: Vec<&'static FxHashMap<u32, (IndexRuns, IndexRuns)>>,
+    sources: FxHashMap<u32, (IndexRuns, IndexRuns)>,
+    base_source_positions: crate::shared::Shared<FxHashMap<u32, u32>>,
+    pub_source_positions: Vec<&'static FxHashMap<u32, u32>>,
     source_positions: FxHashMap<u32, u32>,
-    red: RedIndex,
-    layers: Vec<Option<Box<View>>>,
+    source_positions_len: usize,
+    red: crate::shared::Shared<RedIndex>,
+    layers: Vec<Option<crate::shared::Shared<View>>>,
     free_layers: Vec<usize>,
     base_sources: usize,
     bases: FxHashMap<u64, usize>,
-    checkpoints: FxHashSet<u64>,
-    readers: FxHashMap<u32, usize>,
+    checkpoints: crate::shared::Shared<FxHashSet<u64>>,
+    readers: crate::shared::Shared<FxHashMap<u32, usize>>,
     /// The materialized checkpoints of each distinct dependency import chain and its last reader.
-    dependency_chains: Vec<(usize, Box<[u64]>)>,
+    dependency_chains: crate::shared::Shared<Vec<(usize, Box<[u64]>)>>,
     /// Whether `plan_views` configured a build plan (so project checkpoints materialize sparsely).
     planned: bool,
     /// Materialized project layers by 128-bit import-prefix hash, with last-use tick for bounded LRU eviction.
@@ -2080,26 +2086,89 @@ struct Views {
     project_tick: u64,
     reader: usize,
     disk: Option<std::path::PathBuf>,
-    disk_keys: FxHashSet<u64>,
+    disk_keys: crate::shared::Shared<FxHashSet<u64>>,
 }
 
 const MAX_PROJECT_VIEWS: usize = 256;
 
 impl Views {
+    #[inline]
+    fn get_source(&self, m: u32) -> Option<&(IndexRuns, IndexRuns)> {
+        if let Some(v) = self.sources.get(&m) { return Some(v); }
+        for layer in self.pub_sources.iter().rev() {
+            if let Some(v) = layer.get(&m) { return Some(v); }
+        }
+        self.base_sources_map.get(&m)
+    }
+
+    #[inline]
+    fn has_source(&self, m: u32) -> bool {
+        self.get_source(m).is_some()
+    }
+
+    #[inline]
+    fn source_mut(&mut self, m: u32) -> &mut (IndexRuns, IndexRuns) {
+        if !self.sources.contains_key(&m)
+            && let Some(prev) = self.pub_sources.iter().rev().find_map(|l| l.get(&m))
+                .or_else(|| self.base_sources_map.get(&m))
+                .cloned()
+        {
+            self.sources.insert(m, prev);
+        }
+        self.sources.entry(m).or_default()
+    }
+
+    #[inline]
+    fn source_position(&self, m: u32) -> u32 {
+        if let Some(&p) = self.source_positions.get(&m) { return p; }
+        for layer in self.pub_source_positions.iter().rev() {
+            if let Some(&p) = layer.get(&m) { return p; }
+        }
+        self.base_source_positions[&m]
+    }
+
     fn freeze(&mut self) {
-        self.red.freeze();
+        if !self.sources.is_empty() {
+            let src = std::mem::take(&mut self.sources);
+            if self.base_sources_map.is_empty() {
+                self.base_sources_map = crate::shared::Shared::from(src);
+            } else {
+                self.base_sources_map.extend(src);
+            }
+        }
+        self.base_sources_map.freeze();
+        if !self.source_positions.is_empty() {
+            let sp = std::mem::take(&mut self.source_positions);
+            if self.base_source_positions.is_empty() {
+                self.base_source_positions = crate::shared::Shared::from(sp);
+            } else {
+                self.base_source_positions.extend(sp);
+            }
+        }
+        self.base_source_positions.freeze();
+        self.red.freeze_with(RedIndex::freeze);
+        self.checkpoints.freeze();
+        self.readers.freeze();
+        self.dependency_chains.freeze();
+        self.disk_keys.freeze();
         for layer in self.layers.iter_mut().flatten() {
-            layer.freeze();
+            layer.freeze_with(View::freeze);
         }
     }
-    fn alloc_layer(&mut self, view: Box<View>) -> usize {
+
+    fn alloc_layer(&mut self, view: View) -> usize {
+        let mut shared = crate::shared::Shared::from(view);
+        if leap_sys::allocator::zygote_routing() {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            shared.freeze_with(View::freeze);
+        }
         if let Some(slot) = self.free_layers.pop() {
             debug_assert!(self.layers[slot].is_none());
-            self.layers[slot] = Some(view);
+            self.layers[slot] = Some(shared);
             slot
         } else {
             let slot = self.layers.len();
-            self.layers.push(Some(view));
+            self.layers.push(Some(shared));
             slot
         }
     }
@@ -2151,20 +2220,79 @@ impl Views {
     }
 
     fn index(&mut self, info: &Info) {
-        for (i, &module) in info.source_order.iter().enumerate().skip(self.source_positions.len()) {
+        if leap_sys::allocator::zygote_routing() {
+            if self.sources.len() >= 256 {
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                let old_src = std::mem::take(&mut self.sources);
+                if self.pub_sources.last().is_some_and(|top| top.len() <= old_src.len()) {
+                    let mut to_merge = Vec::new();
+                    let mut total = old_src.len();
+                    while let Some(&top) = self.pub_sources.last()
+                        && top.len() <= total
+                    {
+                        self.pub_sources.pop();
+                        total += top.len();
+                        to_merge.push(top);
+                    }
+                    let mut merged = FxHashMap::with_capacity_and_hasher(total, Default::default());
+                    for (&k, v) in &old_src {
+                        merged.insert(k, v.clone());
+                    }
+                    for top in to_merge {
+                        for (&k, v) in top {
+                            merged.entry(k).or_insert_with(|| v.clone());
+                        }
+                    }
+                    std::mem::forget(old_src);
+                    self.pub_sources.push(Box::leak(Box::new(merged)));
+                } else {
+                    self.pub_sources.push(Box::leak(Box::new(old_src)));
+                }
+            }
+            if self.source_positions.len() >= 256 {
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                let old_sp = std::mem::take(&mut self.source_positions);
+                if self.pub_source_positions.last().is_some_and(|top| top.len() <= old_sp.len()) {
+                    let mut to_merge = Vec::new();
+                    let mut total = old_sp.len();
+                    while let Some(&top) = self.pub_source_positions.last()
+                        && top.len() <= total
+                    {
+                        self.pub_source_positions.pop();
+                        total += top.len();
+                        to_merge.push(top);
+                    }
+                    let mut merged = FxHashMap::with_capacity_and_hasher(total, Default::default());
+                    for (&k, &v) in &old_sp {
+                        merged.insert(k, v);
+                    }
+                    for top in to_merge {
+                        for (&k, &v) in top {
+                            merged.entry(k).or_insert(v);
+                        }
+                    }
+                    std::mem::forget(old_sp);
+                    self.pub_source_positions.push(Box::leak(Box::new(merged)));
+                } else {
+                    self.pub_source_positions.push(Box::leak(Box::new(old_sp)));
+                }
+            }
+        }
+        for (i, &module) in info.source_order.iter().enumerate().skip(self.source_positions_len) {
             self.source_positions.insert(module, i as u32);
+            self.source_positions_len = i + 1;
         }
         for i in self.added..info.added.len() {
             let (module, entry) = &info.added[i];
-            self.sources.entry(*module).or_default().0.push(i);
+            self.source_mut(*module).0.push(i);
             if self.disk.is_some() && let Added::Red(name, value) = entry {
-                let source = self.source_positions[module];
+                let source = self.source_position(*module);
                 self.red.insert_source(*name, source, *value);
             }
         }
         // The scope appends local candidates after the registrations that carry import keys.
         for i in self.instances..info.instance_records {
-            self.sources.entry(info.instances[i].module).or_default().1.push(i);
+            self.source_mut(info.instances[i].module).1.push(i);
         }
         self.added = info.added.len();
         self.instances = info.instance_records;
@@ -2243,6 +2371,7 @@ impl Info {
     /// view caches read-only so the lane neither mutates nor retires zygote pages.
     /// Freeze inherited elaboration tables in the single-threaded zygote before `fork()`.
     pub fn freeze_for_fork(&mut self) {
+        self.index_namespaces();
         self.big_lits.freeze();
         self.simp_sets.freeze();
         self.simp_data.freeze_with(|m| {
@@ -2304,8 +2433,11 @@ impl Info {
     }
 
     pub fn freeze_base(&mut self) {
-        std::mem::forget(std::mem::take(&mut self.simp_entries));
-        std::mem::forget(std::mem::take(&mut self.entry_rank));
+        let (old_simp, old_rank) = {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            (std::mem::take(&mut self.simp_entries), std::mem::take(&mut self.entry_rank))
+        };
+        std::mem::forget((old_simp, old_rank));
     }
 
     pub fn layer_for_lane(&mut self) {
@@ -2560,7 +2692,7 @@ impl Info {
             views.advance(module);
         }
         if views.layers.is_empty() {
-            views.layers.push(Some(Box::new(View::default())));
+            let _ = views.alloc_layer(View::default());
         }
         let sources = self.source_order.clone();
         let split = views.base_sources.min(sources.len());
@@ -2570,7 +2702,7 @@ impl Info {
         let (mut prefix, mut layer) = (0, 0);
         let mut saved = None;
         for &m in &sources[..split] {
-            if !views.sources.contains_key(&m) || (m != ALWAYS && !visible.contains(m)) { continue; }
+            if !views.has_source(m) || (m != ALWAYS && !visible.contains(m)) { continue; }
             (m, m == ALWAYS || modules.sees_entry(visible, m, || true)).hash(&mut hash);
             let key = hash.finish();
             dependencies.push((m, key));
@@ -2581,12 +2713,15 @@ impl Info {
         // A disk checkpoint pays for the whole prefix. Extend a nearby in-memory prefix instead, retaining
         // its persistent-map sharing. Geometric checkpoints bound the duplicated serialized state.
         if let Some((count, key)) = saved.filter(|(count, _)| *count > prefix * 2) {
-            let path = views.disk.as_ref().expect("dependency view cache").join(format!("{key:016x}.bin"));
-            let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let bytes = {
+                let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                let path = views.disk.as_ref().expect("dependency view cache").join(format!("{key:016x}.bin"));
+                std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+            };
             let mut view: View = bincode::deserialize(&bytes).expect("dependency view");
             // Dependency entries are immutable; every resident view can share their source index.
-            view.red.set_imported(views.red.clone());
-            layer = views.alloc_layer(Box::new(view));
+            view.red.set_imported((*views.red).clone());
+            layer = views.alloc_layer(view);
             views.bases.insert(key, layer);
             prefix = count;
         }
@@ -2594,21 +2729,24 @@ impl Info {
         for (i, &(_, key)) in dependencies.iter().enumerate().skip(prefix) {
             let count = i + 1;
             if !views.materializes(count, dependencies.len(), key) { continue; }
-            self.restore_view(views.layers[layer].as_ref().expect("live import view"));
+            self.restore_view(views.layers[layer].as_deref().expect("live import view"));
             for &(m, _) in &dependencies[first..count] {
-                let (added, imported) = &views.sources[&m];
-                if views.disk.is_some() { self.red.import_source(&views.red, views.source_positions[&m]); }
+                let (added, imported) = views.get_source(m).expect("indexed source");
+                if views.disk.is_some() { self.red.import_source(&views.red, views.source_position(m)); }
                 self.apply_view_source(names, modules, visible, m, added, imported, views.disk.is_some());
             }
-            layer = views.alloc_layer(Box::new(self.capture_view()));
+            layer = views.alloc_layer(self.capture_view());
             views.bases.insert(key, layer);
             first = count;
             if count.is_power_of_two() && !views.disk_keys.contains(&key) {
                 if let Some(disk) = &views.disk {
-                    let mut saved = views.layers[layer].as_ref().expect("live import view").clone();
-                    saved.red.set_imported(RedIndex::default());
-                    let bytes = bincode::serialize(&saved).expect("serialize dependency view");
-                    crate::env::replace(&disk.join(format!("{key:016x}.bin")), &bytes).expect("save dependency view");
+                    {
+                        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                        let mut saved = (**views.layers[layer].as_ref().expect("live import view")).clone();
+                        saved.red.set_imported(RedIndex::default());
+                        let bytes = bincode::serialize(&saved).expect("serialize dependency view");
+                        crate::env::replace(&disk.join(format!("{key:016x}.bin")), &bytes).expect("save dependency view");
+                    }
                     views.disk_keys.insert(key);
                 }
             }
@@ -2633,7 +2771,7 @@ impl Info {
         let (mut prefix, mut layer) = (0, 0);
         let mut saved = None;
         for &m in &sources[..split] {
-            if !views.sources.contains_key(&m) || (m != ALWAYS && !visible.contains(m)) { continue; }
+            if !views.has_source(m) || (m != ALWAYS && !visible.contains(m)) { continue; }
             (m, m == ALWAYS || modules.sees_entry(visible, m, || true)).hash(&mut hash);
             let key = hash.finish();
             dependencies.push(m);
@@ -2645,7 +2783,7 @@ impl Info {
         let mut proj_checkpoint = None;
         let mut pending = Vec::new();
         for &m in &sources[split..] {
-            let Some((added, instances)) = views.sources.get(&m) else { continue };
+            let Some((added, instances)) = views.get_source(m) else { continue };
             if m != ALWAYS && !visible.contains(m) { continue; }
             let private = m == ALWAYS || modules.sees_entry(visible, m, || true);
             proj_prefix = project_prefix(proj_prefix, m, private, added.len(), instances.len());
@@ -2658,14 +2796,14 @@ impl Info {
         }
         let shared_red = views.disk.is_some();
         if let Some(cp) = proj_checkpoint {
-            let base = views.layers[cp].as_ref().expect("live import view");
+            let base = views.layers[cp].as_deref().expect("live import view");
             self.restore_view(base);
         } else {
             if let Some((count, key)) = saved.filter(|(count, _)| *count > prefix * 2) {
                 let path = views.disk.as_ref().expect("dependency view cache").join(format!("{key:016x}.bin"));
                 let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
                 let mut view: View = bincode::deserialize(&bytes).expect("dependency view");
-                view.red.set_imported(views.red.clone());
+                view.red.set_imported((*views.red).clone());
                 self.restore_view(&view);
                 prefix = count;
             } else if let Some(Some(base)) = views.layers.get(layer) {
@@ -2674,14 +2812,14 @@ impl Info {
                 self.restore_view(&View::default());
             }
             for &m in &dependencies[prefix..] {
-                let (added, imported) = &views.sources[&m];
-                if shared_red { self.red.import_source(&views.red, views.source_positions[&m]); }
+                let (added, imported) = views.get_source(m).expect("indexed source");
+                if shared_red { self.red.import_source(&views.red, views.source_position(m)); }
                 self.apply_view_source(names, modules, visible, m, added, imported, shared_red);
             }
         }
         for m in pending {
-            let (added, instances) = &views.sources[&m];
-            if shared_red { self.red.import_source(&views.red, views.source_positions[&m]); }
+            let (added, instances) = views.get_source(m).expect("indexed source");
+            if shared_red { self.red.import_source(&views.red, views.source_position(m)); }
             self.apply_view_source(names, modules, visible, m, added, instances, shared_red);
         }
         self.views = views;
@@ -2706,9 +2844,9 @@ impl Info {
         let private = &self.inst_private.1;
         let mut bits = vec![0u64; n.div_ceil(64)];
         let indexed = self.views.instances;
-        for (&m, (_, instances)) in &self.views.sources {
+        let apply_insts = |m: u32, instances: &IndexRuns, bits: &mut [u64]| {
             if instances.runs.is_empty() || (m != ALWAYS && !visible.contains(m)) {
-                continue;
+                return;
             }
             let see_priv = m == ALWAYS || modules.sees_entry(visible, m, || true);
             for &(start, len) in &instances.runs {
@@ -2724,6 +2862,25 @@ impl Info {
                     bits[w] |= if see_priv { mask } else { mask & !private[w] };
                     cur = w_end;
                 }
+            }
+        };
+        for (&m, (_, instances)) in &self.views.sources {
+            apply_insts(m, instances, &mut bits);
+        }
+        for (idx, layer) in self.views.pub_sources.iter().enumerate().rev() {
+            for (&m, (_, instances)) in *layer {
+                if !self.views.sources.contains_key(&m)
+                    && !self.views.pub_sources[idx + 1..].iter().any(|newer| newer.contains_key(&m))
+                {
+                    apply_insts(m, instances, &mut bits);
+                }
+            }
+        }
+        for (&m, (_, instances)) in self.views.base_sources_map.iter() {
+            if !self.views.sources.contains_key(&m)
+                && !self.views.pub_sources.iter().any(|l| l.contains_key(&m))
+            {
+                apply_insts(m, instances, &mut bits);
             }
         }
         // Any trailing local candidates beyond `self.views.instances` (rare after `clear_local_instance_suffix`).
@@ -2748,14 +2905,14 @@ impl Info {
         let limit = self.source_order[..views.base_sources]
             .iter()
             .copied()
-            .filter(|&m| m != ALWAYS && views.sources.contains_key(&m))
+            .filter(|&m| m != ALWAYS && views.has_source(m))
             .max()
             .map_or(0, |m| m as usize + 1);
         let dep_vis = modules.dep_visibility(limit);
         let active_sources: Vec<(u32, bool)> = self.source_order[..views.base_sources]
             .iter()
             .copied()
-            .filter(|m| views.sources.contains_key(m))
+            .filter(|&m| views.has_source(m))
             .map(|m| (m, m == ALWAYS || !modules.is_module(m)))
             .collect();
         let mut seen_slices: FxHashMap<(&[u64], &[u64]), u64> = FxHashMap::default();
@@ -2796,13 +2953,13 @@ impl Info {
             seen_slices.insert(pair, key);
             chains.insert(key, (reader, chain));
         }
-        views.dependency_chains = chains.into_values().map(|(reader, chain)| {
+        views.dependency_chains = crate::shared::Shared::from(chains.into_values().map(|(reader, chain)| {
             let len = chain.len();
             let checkpoints = chain.into_iter().enumerate()
                 .filter_map(|(i, key)| views.materializes(i + 1, len, key).then_some(key))
                 .collect();
             (reader, checkpoints)
-        }).collect();
+        }).collect::<Vec<_>>());
         views.dependency_chains.sort_unstable_by_key(|&(reader, _)| reader);
         self.views = views;
     }
@@ -2812,11 +2969,11 @@ impl Info {
         let disk = snapshot.join("views");
         std::fs::create_dir_all(&disk).expect("create dependency view cache");
         self.views.base_sources = self.source_order.len();
-        self.views.disk_keys = std::fs::read_dir(&disk).expect("dependency view cache").filter_map(|entry| {
+        self.views.disk_keys = crate::shared::Shared::from(std::fs::read_dir(&disk).expect("dependency view cache").filter_map(|entry| {
             let path = entry.expect("dependency view checkpoint").path();
             (path.extension()?.to_str()? == "bin").then_some(())?;
             u64::from_str_radix(path.file_stem()?.to_str()?, 16).ok()
-        }).collect();
+        }).collect::<FxHashSet<_>>());
         self.views.disk = Some(disk);
     }
     fn extend_view(&mut self, names: &Names, modules: &crate::modules::Modules, visible: &crate::modules::ModuleSet,
@@ -2825,7 +2982,7 @@ impl Info {
         let mut checkpoint = layer;
         let mut pending = Vec::new();
         for &m in sources {
-            let Some((added, instances)) = views.sources.get(&m) else { continue };
+            let Some((added, instances)) = views.get_source(m) else { continue };
             if m != ALWAYS && !visible.contains(m) { continue; }
             let private = m == ALWAYS || modules.sees_entry(visible, m, || true);
             prefix = project_prefix(prefix, m, private, added.len(), instances.len());
@@ -2838,19 +2995,19 @@ impl Info {
             }
             pending.push((m, prefix));
         }
-        let base = views.layers[checkpoint].as_ref().expect("live import view");
+        let base = views.layers[checkpoint].as_deref().expect("live import view");
         self.restore_view(base);
         if pending.is_empty() { return; }
         // Short suffixes are cheaper to replay than to keep as persistent maps and tries.
         const ENTRIES_PER_CHECKPOINT: usize = 256;
         let mut entries = 0;
         for (m, step_prefix) in pending {
-            let (added, instances) = &views.sources[&m];
-            if views.disk.is_some() { self.red.import_source(&views.red, views.source_positions[&m]); }
+            let (added, instances) = views.get_source(m).expect("indexed source");
+            if views.disk.is_some() { self.red.import_source(&views.red, views.source_position(m)); }
             self.apply_view_source(names, modules, visible, m, added, instances, views.disk.is_some());
             entries += added.len() + instances.len();
             if !planned || entries >= ENTRIES_PER_CHECKPOINT {
-                let slot = views.alloc_layer(Box::new(self.capture_view()));
+                let slot = views.alloc_layer(self.capture_view());
                 views.project_tick += 1;
                 if let Some((old, _)) = views.project_views.insert(step_prefix, (slot, views.project_tick)) {
                     views.retire_layer(old);

@@ -7,8 +7,10 @@ use std::cell::Cell;
 
 pub(super) struct Persistent {
     base_pages: FxHashMap<usize, [u64; 8]>,
+    pub_pages: Vec<&'static FxHashMap<usize, [u64; 8]>>,
     zygote_pages: FxHashMap<usize, [u64; 8]>,
     pages: FxHashMap<usize, [u64; 8]>,
+    pages_epoch: u64,
     len: usize,
     miss0: Cell<usize>,
     miss1: Cell<usize>,
@@ -18,8 +20,10 @@ impl Default for Persistent {
     fn default() -> Self {
         Self {
             base_pages: FxHashMap::default(),
+            pub_pages: Vec::new(),
             zygote_pages: FxHashMap::default(),
             pages: FxHashMap::default(),
+            pages_epoch: 0,
             len: 0,
             miss0: Cell::new(usize::MAX),
             miss1: Cell::new(usize::MAX),
@@ -33,6 +37,7 @@ impl Persistent {
     pub(super) fn freeze_base(&mut self) {
         assert!(self.base_pages.is_empty() && self.zygote_pages.is_empty(), "base already frozen");
         self.base_pages = std::mem::take(&mut self.pages);
+        self.pages_epoch = leap_sys::allocator::publish_epoch();
         self.miss0.set(usize::MAX);
         self.miss1.set(usize::MAX);
     }
@@ -40,6 +45,7 @@ impl Persistent {
     pub(super) fn layer_for_lane(&mut self) {
         assert!(self.zygote_pages.is_empty(), "a lane forked from a lane");
         self.zygote_pages = std::mem::take(&mut self.pages);
+        self.pages_epoch = 0;
         self.miss0.set(usize::MAX);
         self.miss1.set(usize::MAX);
     }
@@ -47,7 +53,7 @@ impl Persistent {
     #[inline(always)]
     pub(super) fn contains(&self, address: usize) -> bool {
         debug_assert_eq!(address & 7, 0);
-        if self.pages.is_empty() && self.zygote_pages.is_empty() && self.base_pages.is_empty() { return false; }
+        if self.pages.is_empty() && self.zygote_pages.is_empty() && self.pub_pages.is_empty() && self.base_pages.is_empty() { return false; }
         let page_key = address >> 12;
         if page_key == self.miss0.get() || page_key == self.miss1.get() { return false; }
         let bit = address >> 3 & 511;
@@ -61,6 +67,12 @@ impl Persistent {
         if !self.zygote_pages.is_empty() && let Some(page) = self.zygote_pages.get(&page_key) {
             if page[word_idx] & mask != 0 { return true; }
             found_page = true;
+        }
+        for layer in self.pub_pages.iter().rev() {
+            if let Some(page) = layer.get(&page_key) {
+                if page[word_idx] & mask != 0 { return true; }
+                found_page = true;
+            }
         }
         if !self.base_pages.is_empty() && let Some(page) = self.base_pages.get(&page_key) {
             if page[word_idx] & mask != 0 { return true; }
@@ -90,6 +102,58 @@ impl Persistent {
             && page[word_idx] & mask != 0
         {
             return false;
+        }
+        for layer in self.pub_pages.iter().rev() {
+            if let Some(page) = layer.get(&page_key)
+                && page[word_idx] & mask != 0
+            {
+                return false;
+            }
+        }
+        if leap_sys::allocator::zygote_routing() {
+            let cur = leap_sys::allocator::publish_epoch();
+            if self.pages_epoch < cur {
+                if self.pages.len() >= 256 {
+                    let _shared = leap_sys::allocator::enter_zygote_shared();
+                    let old_pages = std::mem::take(&mut self.pages);
+                    let mut fresh_layers = self.pub_pages.clone();
+                    if fresh_layers.last().is_some_and(|top| top.len() <= old_pages.len()) {
+                        let mut to_merge = Vec::new();
+                        let mut total = old_pages.len();
+                        while let Some(&top) = fresh_layers.last()
+                            && top.len() <= total
+                        {
+                            fresh_layers.pop();
+                            total += top.len();
+                            to_merge.push(top);
+                        }
+                        let mut merged: FxHashMap<usize, [u64; 8]> = FxHashMap::with_capacity_and_hasher(total, Default::default());
+                        for (&k, &bits) in &old_pages {
+                            merged.insert(k, bits);
+                        }
+                        for top in to_merge {
+                            for (&k, &bits) in top {
+                                let dst = merged.entry(k).or_default();
+                                for i in 0..8 {
+                                    dst[i] |= bits[i];
+                                }
+                            }
+                        }
+                        std::mem::forget(old_pages);
+                        fresh_layers.push(Box::leak(Box::new(merged)));
+                    } else {
+                        fresh_layers.push(Box::leak(Box::new(old_pages)));
+                    }
+                    let old_layers = std::mem::replace(&mut self.pub_pages, fresh_layers);
+                    std::mem::forget(old_layers);
+                } else if self.pages.capacity() > 0 {
+                    let _shared = leap_sys::allocator::enter_zygote_shared();
+                    let fresh = if self.pages.is_empty() { FxHashMap::default() } else { self.pages.clone() };
+                    let old = std::mem::replace(&mut self.pages, fresh);
+                    std::mem::forget(old);
+                }
+                self.pages_epoch = cur;
+            }
         }
         let word = &mut self.pages.entry(page_key).or_default()[word_idx];
         let fresh = *word & mask == 0;

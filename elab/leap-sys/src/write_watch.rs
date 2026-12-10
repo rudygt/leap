@@ -1,7 +1,8 @@
 //! Write-protect diagnostic mode (`LEAP_WRITE_WATCH`) for proving a frozen shared base under forks.
 //!
-//! When enabled (`lane`, `zygote`, or `all`), every inherited anonymous mapping (and non-DSO private
-//! file mapping) is marked `PROT_READ` after fork (and in the zygote while any lane is live). Any
+//! When enabled (`lane`, `zygote`, `zygote-base`, `zygote-shared`, or `all`), every inherited anonymous mapping
+//! (and non-DSO private file mapping) is marked `PROT_READ` after fork (and in the zygote while any lane is live:
+//! everything it had mapped at its last fork, or with `zygote-base` only its pre-freeze base). Any
 //! write triggers `SIGSEGV`, which [`handle_segv`] intercepts in an async-signal-safe, allocation-free,
 //! lock-free path: it flips the faulting 4 KiB page back to `PROT_READ | PROT_WRITE`, records the
 //! faulting instruction and frame-pointer stack into a dedicated `mmap` buffer, and resumes execution.
@@ -25,7 +26,11 @@ const ARCH_GET_FS: libc::c_int = 0x1003;
 pub enum Mode {
     Off,
     Lane,
+    /// The zygote alone, against only its pre-freeze base.
+    ZygoteBase,
+    /// The zygote alone, for its writes to every page a live lane maps: its base and what it added since.
     Zygote,
+    /// Both lanes (against everything inherited) and the zygote (against everything a live lane maps).
     All,
 }
 
@@ -35,7 +40,7 @@ impl Mode {
     }
 
     pub fn watch_zygote(self) -> bool {
-        matches!(self, Mode::Zygote | Mode::All)
+        matches!(self, Mode::ZygoteBase | Mode::Zygote | Mode::All)
     }
 }
 
@@ -43,7 +48,8 @@ pub fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("LEAP_WRITE_WATCH").ok().as_deref() {
         Some("lane") => Mode::Lane,
-        Some("zygote") => Mode::Zygote,
+        Some("zygote-base") => Mode::ZygoteBase,
+        Some("zygote" | "zygote-shared") => Mode::Zygote,
         Some("all" | "both" | "1" | "true") => Mode::All,
         _ => Mode::Off,
     })
@@ -101,9 +107,139 @@ struct WatchState {
 const STATE_BYTES: usize = size_of::<WatchState>();
 
 static STATE_PTR: AtomicPtr<WatchState> = AtomicPtr::new(std::ptr::null_mut());
+static ZYGOTE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MAIN_ALT_LO: AtomicUsize = AtomicUsize::new(0);
 static MAIN_ALT_HI: AtomicUsize = AtomicUsize::new(0);
 static MAIN_FS_BASE: AtomicUsize = AtomicUsize::new(0);
+
+#[cold]
+#[inline(never)]
+unsafe fn touch_uninit_pages_slow(ptr: *mut u8, len: usize) {
+    let mut off = 0usize;
+    while off < len {
+        // SAFETY: `[ptr, ptr + len)` is a freshly allocated uninitialized buffer owned by the caller.
+        unsafe { ptr.add(off).write_volatile(0) };
+        off = off.saturating_add(PAGE_SIZE);
+    }
+    // SAFETY: `len > 0`, so `ptr + len - 1` is the last byte of the allocation.
+    unsafe { ptr.add(len - 1).write_volatile(0) };
+}
+
+#[inline]
+unsafe fn touch_uninit_pages(ptr: *mut u8, len: usize) {
+    if !ZYGOTE_ACTIVE.load(Ordering::Relaxed) || ptr.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: caller guarantees `[ptr, ptr + len)` is valid uninitialized memory.
+    unsafe { touch_uninit_pages_slow(ptr, len) };
+}
+
+/// Mimalloc global allocator wrapper that, only while the zygote's write-watch is armed, touches
+/// one byte per 4 KiB page of freshly allocated uninitialized memory so any reuse of a `PROT_READ`
+/// shared page faults through [`handle_segv`] (recording the write) instead of causing a subsequent
+/// `read()`/`getdents64()` syscall to fail with `EFAULT`.
+pub struct WatchedMiMalloc;
+
+// SAFETY: delegates directly to mimalloc's aligned allocator entry points (or in a frozen zygote,
+// to the `MADV_DONTFORK` private arena / append-only publish arena so shared pages stay untouched).
+unsafe impl core::alloc::GlobalAlloc for WatchedMiMalloc {
+    #[inline]
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        if crate::allocator::zygote_routing() {
+            match crate::allocator::alloc_mode() {
+                1 => {
+                    let p = crate::allocator::priv_alloc(layout.size(), layout.align());
+                    if !p.is_null() {
+                        return p;
+                    }
+                }
+                2 => {
+                    let p = crate::allocator::pub_alloc(layout.size(), layout.align());
+                    if !p.is_null() {
+                        return p;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ptr = unsafe { libmimalloc_sys::mi_malloc_aligned(layout.size(), layout.align()) as *mut u8 };
+        unsafe { touch_uninit_pages(ptr, layout.size()) };
+        ptr
+    }
+
+    #[inline]
+    unsafe fn alloc_zeroed(&self, layout: core::alloc::Layout) -> *mut u8 {
+        if crate::allocator::zygote_routing() {
+            match crate::allocator::alloc_mode() {
+                1 => {
+                    let p = crate::allocator::priv_zalloc(layout.size(), layout.align());
+                    if !p.is_null() {
+                        return p;
+                    }
+                }
+                2 => {
+                    let p = crate::allocator::pub_alloc(layout.size(), layout.align());
+                    if !p.is_null() {
+                        return p;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ptr = unsafe { libmimalloc_sys::mi_zalloc_aligned(layout.size(), layout.align()) as *mut u8 };
+        unsafe { touch_uninit_pages(ptr, layout.size()) };
+        ptr
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, ptr: *mut u8, _layout: core::alloc::Layout) {
+        if crate::allocator::zygote_routing() {
+            if crate::allocator::is_priv_ptr(ptr) {
+                crate::allocator::priv_free(ptr);
+            }
+            // Publish-arena and pre-freeze mimalloc blocks are shared with live lanes; freeing a
+            // pre-freeze block would write its mimalloc page header and CoW-fault the base.
+            return;
+        }
+        if crate::allocator::is_pub_ptr(ptr) || crate::allocator::is_priv_ptr(ptr) {
+            return;
+        }
+        if crate::allocator::in_forked_lane() && crate::allocator::is_base_mimalloc(ptr) {
+            return;
+        }
+        unsafe { libmimalloc_sys::mi_free(ptr as *mut core::ffi::c_void) };
+    }
+
+    #[inline]
+    unsafe fn realloc(&self, ptr: *mut u8, layout: core::alloc::Layout, new_size: usize) -> *mut u8 {
+        let routing = crate::allocator::zygote_routing();
+        let from_pub = crate::allocator::is_pub_ptr(ptr);
+        let from_base_in_lane = !routing && crate::allocator::in_forked_lane()
+            && (crate::allocator::is_base_mimalloc(ptr) || crate::allocator::is_priv_ptr(ptr));
+        if routing || from_pub || from_base_in_lane {
+            let from_priv = routing && crate::allocator::is_priv_ptr(ptr);
+            let out = unsafe { self.alloc(core::alloc::Layout::from_size_align_unchecked(new_size, layout.align())) };
+            if !out.is_null() {
+                let copy = layout.size().min(new_size);
+                if copy > 0 {
+                    // SAFETY: `ptr` and `out` are distinct valid allocations of at least `copy` bytes.
+                    unsafe { core::ptr::copy_nonoverlapping(ptr, out, copy) };
+                }
+                if from_priv {
+                    crate::allocator::priv_free(ptr);
+                }
+            }
+            return out;
+        }
+        let out = unsafe {
+            libmimalloc_sys::mi_realloc_aligned(ptr as *mut core::ffi::c_void, new_size, layout.align()) as *mut u8
+        };
+        if !out.is_null() && new_size > layout.size() {
+            unsafe { touch_uninit_pages(out.add(layout.size()), new_size - layout.size()) };
+        }
+        out
+    }
+}
 
 /// Record the calling thread's alternate signal stack and TLS base (`fs_base`) so `before_fork`
 /// excludes them from `PROT_READ` in `Mode::Zygote` (where the initial `main` thread stays alive
@@ -284,10 +420,11 @@ pub fn before_fork() {
     let ptr = ensure_state();
     // SAFETY: single-threaded zygote owns `WatchState` outside signal delivery.
     let state = unsafe { &mut *ptr };
+    ZYGOTE_ACTIVE.store(false, Ordering::Release);
     if state.active.swap(false, Ordering::AcqRel) {
         set_prot_ranges(state, libc::PROT_READ | libc::PROT_WRITE);
     }
-    if mode() == Mode::Zygote && state.nranges > 0 {
+    if mode() == Mode::ZygoteBase && state.nranges > 0 {
         // Keep the frozen-base snapshot from the first fork (unprotected across `fork()` so the
         // child never inherits `PROT_READ`, then re-armed in the parent by `arm_zygote()`).
         return;
@@ -441,13 +578,18 @@ pub fn before_fork() {
         if prepared_hi > prepared_lo {
             submaps.push((prepared_lo, prepared_hi));
         }
+        // The zygote's `MADV_DONTFORK` private arena is never mapped by any forked lane.
+        let (priv_lo, priv_hi) = crate::allocator::private_arena();
+        if priv_hi > priv_lo {
+            submaps.push((priv_lo, priv_hi));
+        }
         submaps.sort_unstable();
         submaps.dedup();
         for (ex_lo, ex_hi) in submaps {
             let mut i = 0;
             while i < nranges {
                 let r = state.ranges[i];
-                if r.kind == 0 && overlaps(r.start, r.end, ex_lo, ex_hi) {
+                if (r.kind == 0 || r.kind == 2) && overlaps(r.start, r.end, ex_lo, ex_hi) {
                     let cut_lo = r.start.max(ex_lo);
                     let cut_hi = r.end.min(ex_hi);
                     watched_bytes = watched_bytes.saturating_sub(cut_hi - cut_lo);
@@ -504,6 +646,7 @@ pub fn before_fork() {
 /// Called in the forked child lane right after `fork()`. Clears the zygote's fault counts in the
 /// child's private copy of `WatchState` while keeping the pre-fork VMA snapshot.
 pub fn in_child_reset() {
+    ZYGOTE_ACTIVE.store(false, Ordering::Release);
     let ptr = STATE_PTR.load(Ordering::Acquire);
     if ptr.is_null() {
         return;
@@ -544,13 +687,15 @@ pub fn arm_zygote() {
     }
     // SAFETY: `WatchState` stays mapped for the lifetime of the process.
     let state = unsafe { &*ptr };
-    state.use_base.store(true, Ordering::Release);
+    state.use_base.store(mode() == Mode::ZygoteBase, Ordering::Release);
     state.active.store(true, Ordering::Release);
     set_prot_ranges(state, libc::PROT_READ);
+    ZYGOTE_ACTIVE.store(true, Ordering::Release);
 }
 
 /// Disarm write-protection and restore `PROT_READ | PROT_WRITE` on watched ranges.
 pub fn disarm() {
+    ZYGOTE_ACTIVE.store(false, Ordering::Release);
     let ptr = STATE_PTR.load(Ordering::Acquire);
     if ptr.is_null() {
         return;

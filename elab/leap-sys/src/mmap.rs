@@ -163,6 +163,20 @@ impl<T: Copy> MapPrefix<T> {
     }
 }
 
+struct PubChunks<T: Copy> {
+    /// Page-sized chunks in `pub_arena` holding post-base zygote entries (`base_len..zygote_len`).
+    chunks: Vec<Box<[std::mem::MaybeUninit<T>]>>,
+    chunk_len: usize,
+    epoch: u64,
+    active: bool,
+}
+
+impl<T: Copy> Default for PubChunks<T> {
+    fn default() -> Self {
+        Self { chunks: Vec::new(), chunk_len: 0, epoch: 0, active: false }
+    }
+}
+
 /// A growable array of plain values in one reserved mapping, starting with a snapshot file's values mapped
 /// copy-on-write: the file is not copied, and appending never moves the values.
 pub struct MapVec<T: Copy, const CAP: usize = MAPVEC_CAP> {
@@ -173,6 +187,9 @@ pub struct MapVec<T: Copy, const CAP: usize = MAPVEC_CAP> {
     zygote_ptr: *const T,
     /// Total length frozen across `base` (0..base_len) and `zygote` (base_len..zygote_len).
     zygote_len: usize,
+    /// Post-base zygote entries stored in 4 KiB `pub_arena` chunks so zygote appends never write to
+    /// `PROT_READ` `mmap` VMAs mapped by live lanes.
+    pub_chunks: std::cell::RefCell<PubChunks<T>>,
     mapping: Arc<MapAllocation<T>>,
     ptr: *mut T,
     len: Cell<usize>,
@@ -200,25 +217,52 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         Self {
             base: None, base_ptr: std::ptr::null(), base_len: 0,
             zygote: None, zygote_ptr: std::ptr::null(), zygote_len: 0,
+            pub_chunks: Default::default(),
             mapping, ptr, len: Cell::new(len), published: Cell::new(0),
         }
     }
 
     /// Freeze the current mapping as an immutable layer (`base` on first call in the zygote,
-    /// `zygote` on second call in a forked lane) and switch appends to a fresh mapping.
+    /// `zygote` on second call in a forked lane) and switch appends to a fresh mapping (or 4 KiB
+    /// `pub_arena` chunks in a frozen zygote).
     pub fn layer_for_lane(&mut self) {
         let frozen_len = self.len.get();
-        let own_cap = CAP.saturating_sub(frozen_len).max(1);
-        let fresh = MapAllocation::reserve(own_cap);
-        let fresh_ptr = fresh.ptr;
-        let old = std::mem::replace(&mut self.mapping, fresh);
         if self.base.is_none() {
+            if crate::allocator::zygote_routing() {
+                let mut pc = self.pub_chunks.borrow_mut();
+                pc.chunk_len = (4096 / std::mem::size_of::<T>().max(1)).max(1);
+                pc.epoch = crate::allocator::publish_epoch();
+                pc.active = true;
+                self.base_ptr = self.mapping.ptr;
+                self.base = Some(self.mapping.clone());
+                self.base_len = frozen_len;
+                self.zygote_len = frozen_len;
+                self.published.set(self.published.get().max(frozen_len));
+                return;
+            }
+            let own_cap = CAP.saturating_sub(frozen_len).max(1);
+            let fresh = MapAllocation::reserve(own_cap);
+            let fresh_ptr = fresh.ptr;
+            let old = std::mem::replace(&mut self.mapping, fresh);
             self.base_ptr = old.ptr;
             self.base = Some(old);
             self.base_len = frozen_len;
             self.zygote_len = frozen_len;
+            self.ptr = fresh_ptr;
+            self.published.set(self.published.get().max(frozen_len));
+            return;
+        }
+        assert!(self.zygote.is_none(), "a lane forked from a lane");
+        let own_cap = CAP.saturating_sub(frozen_len).max(1);
+        let fresh = MapAllocation::reserve(own_cap);
+        let fresh_ptr = fresh.ptr;
+        let old = std::mem::replace(&mut self.mapping, fresh);
+        if self.pub_chunks.borrow().active {
+            // In a lane forked from a pub-chunked zygote, keep `pub_chunks` read-only for `base_len..frozen_len`
+            // and route new lane appends (`>= frozen_len`) into `fresh`.
+            self.zygote_len = frozen_len;
+            std::mem::forget(old);
         } else {
-            assert!(self.zygote.is_none(), "a lane forked from a lane");
             self.zygote_ptr = old.ptr;
             self.zygote = Some(old);
             self.zygote_len = frozen_len;
@@ -247,8 +291,57 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         self.push_shared(x);
     }
 
+    fn write_pub(&self, start: usize, xs: &[T]) {
+        let _shared = crate::allocator::enter_zygote_shared();
+        let cur = crate::allocator::publish_epoch();
+        let mut pc = self.pub_chunks.borrow_mut();
+        let clen = pc.chunk_len;
+        let used = start - self.base_len;
+        if pc.epoch < cur {
+            if pc.chunks.capacity() > 0 {
+                let mut fresh: Vec<Box<[std::mem::MaybeUninit<T>]>> = Vec::with_capacity(pc.chunks.len() + 1);
+                let n = pc.chunks.len();
+                let rem = used % clen;
+                let mut old_chunks = std::mem::take(&mut pc.chunks);
+                for (idx, ch) in old_chunks.drain(..).enumerate() {
+                    if idx + 1 == n && rem > 0 {
+                        let mut copy: Box<[std::mem::MaybeUninit<T>]> = vec![std::mem::MaybeUninit::uninit(); clen].into_boxed_slice();
+                        copy[..rem].copy_from_slice(&ch[..rem]);
+                        fresh.push(copy);
+                        std::mem::forget(ch);
+                    } else {
+                        fresh.push(ch);
+                    }
+                }
+                std::mem::forget(old_chunks);
+                pc.chunks = fresh;
+            }
+            pc.epoch = cur;
+        }
+        for (k, &x) in xs.iter().enumerate() {
+            let idx = used + k;
+            let ci = idx / clen;
+            let co = idx % clen;
+            if ci == pc.chunks.len() {
+                if pc.chunks.len() == pc.chunks.capacity() {
+                    let mut grown = Vec::with_capacity((pc.chunks.len() * 2).max(4));
+                    let mut old = std::mem::take(&mut pc.chunks);
+                    grown.extend(old.drain(..));
+                    std::mem::forget(old);
+                    pc.chunks = grown;
+                }
+                pc.chunks.push(vec![std::mem::MaybeUninit::uninit(); clen].into_boxed_slice());
+            }
+            pc.chunks[ci][co].write(x);
+        }
+    }
+
     #[inline(always)]
     fn write_at(&self, start: usize, xs: &[T]) {
+        if self.pub_chunks.borrow().active && crate::allocator::zygote_routing() {
+            self.write_pub(start, xs);
+            return;
+        }
         debug_assert!(start >= self.zygote_len);
         let off = start - self.zygote_len;
         // SAFETY: every caller verifies `start..start + xs.len()` lies within `zygote_len..CAP` and does not alias live borrows.
@@ -278,6 +371,12 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
     fn segment_ptr(&self, i: usize) -> (*const T, usize) {
         if i < self.base_len {
             (self.base_ptr, i)
+        } else if self.pub_chunks.borrow().active && (crate::allocator::zygote_routing() || i < self.zygote_len) {
+            let pc = self.pub_chunks.borrow();
+            let idx = i - self.base_len;
+            let ci = idx / pc.chunk_len;
+            let co = idx % pc.chunk_len;
+            (pc.chunks[ci].as_ptr().cast::<T>(), co)
         } else if i < self.zygote_len {
             (self.zygote_ptr, i - self.base_len)
         } else {
@@ -348,6 +447,7 @@ impl<T: Copy, const CAP: usize> Default for MapVec<T, CAP> {
         Self {
             base: None, base_ptr: std::ptr::null(), base_len: 0,
             zygote: None, zygote_ptr: std::ptr::null(), zygote_len: 0,
+            pub_chunks: Default::default(),
             mapping, ptr, len: Cell::new(0), published: Cell::new(0),
         }
     }
@@ -571,6 +671,12 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
 pub struct StrTable {
     bytes: MapVec<u8>,
     ends: MapVec<u32>,
+    zygote_active: bool,
+    zygote_base: usize,
+    zygote_strs: std::cell::RefCell<Vec<&'static str>>,
+    zygote_epoch: Cell<u64>,
+    lane_base: usize,
+    lane_strs: std::cell::RefCell<Vec<&'static str>>,
 }
 
 /// A read-only published snapshot of a [`StrTable`].
@@ -605,28 +711,60 @@ impl StrTable {
         let bytes = MapVec::of_file(bytes_path);
         let ends = MapVec::of_file(ends_path);
         validate_str_table(bytes.as_slice(), ends.as_slice());
-        Self { bytes, ends }
+        Self {
+            bytes, ends,
+            zygote_active: false, zygote_base: 0,
+            zygote_strs: Default::default(), zygote_epoch: Cell::new(0),
+            lane_base: 0, lane_strs: Default::default(),
+        }
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.ends.len()
+        if self.zygote_active {
+            if self.lane_base > 0 {
+                self.lane_base + self.lane_strs.borrow().len()
+            } else {
+                self.zygote_base + self.zygote_strs.borrow().len()
+            }
+        } else {
+            self.ends.len()
+        }
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.ends.is_empty()
+        self.len() == 0
     }
 
     pub fn layer_for_lane(&mut self) {
+        if !self.zygote_active && crate::allocator::zygote_routing() {
+            self.zygote_active = true;
+            self.zygote_base = self.ends.len();
+            self.zygote_epoch.set(crate::allocator::publish_epoch());
+            return;
+        }
+        if self.zygote_active {
+            self.lane_base = self.zygote_base + self.zygote_strs.borrow().len();
+            let old = std::mem::take(&mut *self.lane_strs.borrow_mut());
+            std::mem::forget(old);
+            return;
+        }
         self.bytes.layer_for_lane();
         self.ends.layer_for_lane();
     }
 
     #[inline(always)]
     pub fn get(&self, id: u32) -> &str {
-        let start = if id == 0 { 0 } else { self.ends[id as usize - 1] } as usize;
-        let end = self.ends[id as usize] as usize;
+        let i = id as usize;
+        if self.zygote_active && i >= self.zygote_base {
+            if self.lane_base > 0 && i >= self.lane_base {
+                return self.lane_strs.borrow()[i - self.lane_base];
+            }
+            return self.zygote_strs.borrow()[i - self.zygote_base];
+        }
+        let start = if id == 0 { 0 } else { self.ends[i - 1] } as usize;
+        let end = self.ends[i] as usize;
         let bytes = self.bytes.slice_range(start, end);
         // SAFETY: every entry in `StrTable` is pushed from `&str` or validated on load.
         unsafe { std::str::from_utf8_unchecked(bytes) }
@@ -635,6 +773,30 @@ impl StrTable {
     /// Append `s` and return its new id.
     #[inline]
     pub fn push(&self, s: &str) -> u32 {
+        if self.zygote_active {
+            if crate::allocator::zygote_routing() {
+                let _shared = crate::allocator::enter_zygote_shared();
+                let cur = crate::allocator::publish_epoch();
+                let mut v = self.zygote_strs.borrow_mut();
+                if self.zygote_epoch.get() < cur {
+                    if v.capacity() > 0 {
+                        let fresh = v.clone();
+                        let old = std::mem::replace(&mut *v, fresh);
+                        std::mem::forget(old);
+                    }
+                    self.zygote_epoch.set(cur);
+                }
+                let id = (self.zygote_base + v.len()) as u32;
+                let leaked: &'static str = Box::leak(Box::<str>::from(s));
+                v.push(leaked);
+                return id;
+            }
+            let mut v = self.lane_strs.borrow_mut();
+            let id = (self.lane_base + v.len()) as u32;
+            let leaked: &'static str = Box::leak(Box::<str>::from(s));
+            v.push(leaked);
+            return id;
+        }
         let id = self.ends.len() as u32;
         self.bytes.extend_from_slice_shared(s.as_bytes());
         let end = u32::try_from(self.bytes.len()).expect("string table byte length fits in u32");

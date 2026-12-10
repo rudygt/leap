@@ -92,10 +92,10 @@ impl Stripe {
         if let Some((k, row)) = failed && !self.published(k) {
             self.publish(k, &row);
         }
-        for entry in fs::read_dir(&self.dir).expect("lane checkpoints").flatten() {
-            let Some(k) = entry.file_name().to_str().and_then(|n| n.strip_prefix("claim-")?.parse::<usize>().ok()) else { continue };
+        for name in leap_sys::allocator::read_dir_names(&self.dir).expect("lane checkpoints") {
+            let Some(k) = name.to_str().and_then(|n| n.strip_prefix("claim-")?.parse::<usize>().ok()) else { continue };
             if self.claimed_by(k) == Some(self.index) && !self.published(k) {
-                fs::remove_file(entry.path()).expect("release a claim");
+                fs::remove_file(self.dir.join(&name)).expect("release a claim");
             }
         }
         self.mark_gone();
@@ -174,25 +174,34 @@ fn restore_artifact_with_trust(
     load_entries: bool,
     from_user_cache: bool,
 ) -> Option<[u64; 3]> {
-    // An artifact the build did not make comes from another process's store, often another machine's.
-    let artifact = Artifact::open(store, hash).unwrap_or_else(|e| panic!("{module}: {e}"));
-    if verify {
-        artifact.verify().unwrap_or_else(|e| panic!("{module}: {e}"));
-        if artifact.header != cx.artifacts.header(k, artifact.header.origin)
-            || artifact.manifest().unwrap_or_else(|e| panic!("{module}: {e}")) != cx.artifacts.manifest(k) { return None; }
-    }
+    let is_zygote = !super::recovery::in_lane();
+    let (artifact, output) = {
+        let _priv = is_zygote.then(leap_sys::allocator::enter_zygote_private);
+        // An artifact the build did not make comes from another process's store, often another machine's.
+        let artifact = Artifact::open(store, hash).unwrap_or_else(|e| panic!("{module}: {e}"));
+        if verify {
+            artifact.verify().unwrap_or_else(|e| panic!("{module}: {e}"));
+            if artifact.header != cx.artifacts.header(k, artifact.header.origin)
+                || artifact.manifest().unwrap_or_else(|e| panic!("{module}: {e}")) != cx.artifacts.manifest(k) { return None; }
+        }
+        let output: ModuleData = crate::json::from_slice_deep(
+            artifact.section(Section::Module).unwrap_or_else(|e| panic!("{module}: {e}")),
+        ).expect("module data");
+        if output.visibility["unknown"].as_array().is_some_and(|names| !names.is_empty()) {
+            return None;
+        }
+        (artifact, output)
+    };
     let section = |s| artifact.section(s).unwrap_or_else(|e| panic!("{module}: {e}"));
-    let output: ModuleData = crate::json::from_slice_deep(section(Section::Module)).expect("module data");
-    if output.visibility["unknown"].as_array().is_some_and(|names| !names.is_empty()) {
-        return None;
-    }
     let t0 = crate::instr::count_with_workers();
+    let pa0 = leap_sys::allocator::pub_used_bytes();
     if !super::recovery::in_lane() {
         super::driver::enter_module_restore(cx, module);
         super::driver::enter_module_lean_meta(cx);
     } else {
         super::driver::enter_module(cx, module);
     }
+    let pa1 = leap_sys::allocator::pub_used_bytes();
     if load_entries {
         crate::elab::lean_meta::install_module_entries(
             &mut cx.e, module, &artifact, output.entries_immutable,
@@ -200,32 +209,43 @@ fn restore_artifact_with_trust(
             output.ir_immutable, output.ir_exts, output.ir_decls,
         ).expect("read module entries");
     }
+    let pa2 = leap_sys::allocator::pub_used_bytes();
     let meta = &mut cx.e.m;
     let index = meta.modules.as_ref().expect("the build's modules").current.expect("the module entered");
     let (const_off, const_len, _) = artifact.place(Section::Constants).unwrap_or_else(|e| panic!("{module}: {e}"));
-    let sec = super::const_section::ConstSection::parse(artifact.section_lazy(Section::Constants).unwrap_or_else(|e| panic!("{module}: {e}")))
-        .unwrap_or_else(|e| panic!("{module}: parse constants: {e}"));
-    let mut name_memo = super::const_section::DecodeMemo::default();
-    let mut const_entries = Vec::with_capacity(sec.const_count());
-    let mut wf_names = Vec::with_capacity(sec.wf_count());
-    let mut structural_names = Vec::with_capacity(sec.structural_count());
-    {
-        let empty = FxHashMap::default();
-        let mut sink = super::const_section::MutStoreSink { st: &mut meta.st, persist: true, renamed: &empty };
-        for i in 0..sec.const_count() {
-            let (name_id, lparams) = sec.const_name_and_lparams(i);
-            let name = sec.decode_name(name_id, &mut sink, &mut name_memo);
-            const_entries.push((i as u32, name, lparams));
+    let (const_entries, wf_names, structural_names, forms) = {
+        let _priv = is_zygote.then(leap_sys::allocator::enter_zygote_private);
+        let sec = super::const_section::ConstSection::parse(artifact.section_lazy(Section::Constants).unwrap_or_else(|e| panic!("{module}: {e}")))
+            .unwrap_or_else(|e| panic!("{module}: parse constants: {e}"));
+        let mut name_memo = super::const_section::DecodeMemo::default();
+        let mut const_entries = Vec::with_capacity(sec.const_count());
+        let mut wf_names = Vec::with_capacity(sec.wf_count());
+        let mut structural_names = Vec::with_capacity(sec.structural_count());
+        {
+            let empty = FxHashMap::default();
+            let mut sink = super::const_section::MutStoreSink { st: &mut meta.st, persist: true, renamed: &empty };
+            for i in 0..sec.const_count() {
+                let (name_id, lparams) = sec.const_name_and_lparams(i);
+                let name = sec.decode_name(name_id, &mut sink, &mut name_memo);
+                const_entries.push((i as u32, name, lparams));
+            }
+            for i in 0..sec.wf_count() {
+                let name = sec.decode_name(sec.wf_name_id(i), &mut sink, &mut name_memo);
+                wf_names.push((i as u32, name));
+            }
+            for i in 0..sec.structural_count() {
+                let name = sec.decode_name(sec.structural_name_id(i), &mut sink, &mut name_memo);
+                structural_names.push((i as u32, name));
+            }
         }
-        for i in 0..sec.wf_count() {
-            let name = sec.decode_name(sec.wf_name_id(i), &mut sink, &mut name_memo);
-            wf_names.push((i as u32, name));
+        let mut forms = FxHashMap::default();
+        for (key, form) in [("absent", Exported::Absent), ("axioms", Exported::Axiom)] {
+            for n in output.visibility[key].as_array().into_iter().flatten() {
+                forms.insert(crate::info::name(&mut meta.st.names, n), form);
+            }
         }
-        for i in 0..sec.structural_count() {
-            let name = sec.decode_name(sec.structural_name_id(i), &mut sink, &mut name_memo);
-            structural_names.push((i as u32, name));
-        }
-    }
+        (const_entries, wf_names, structural_names, forms)
+    };
     let mapped = crate::env::MappedModule::deferred(artifact.path.clone(), const_off, const_len, artifact.hash);
     let mapped_mod = meta.env.add_mapped_module(mapped);
     for (wf_idx, name) in wf_names {
@@ -233,12 +253,6 @@ fn restore_artifact_with_trust(
     }
     for (struct_idx, name) in structural_names {
         meta.env.push_lazy_structural(name, mapped_mod, struct_idx, index);
-    }
-    let mut forms = FxHashMap::default();
-    for (key, form) in [("absent", Exported::Absent), ("axioms", Exported::Axiom)] {
-        for n in output.visibility[key].as_array().into_iter().flatten() {
-            forms.insert(crate::info::name(&mut meta.st.names, n), form);
-        }
     }
     let prev_partial_axioms = cx.artifacts.partial_axioms().len();
     cx.artifacts.record_partial_axioms_json(k, &mut meta.st.names, &output.partial_axioms);
@@ -254,52 +268,78 @@ fn restore_artifact_with_trust(
             meta.add_lazy_const(name, (mapped_mod, const_idx), lparams, form);
         }
     }
+    let pa3 = leap_sys::allocator::pub_used_bytes();
     let t1 = crate::instr::count_with_workers();
     // The kernel installs the module from its section, as the lane that built it committed it.
     let (offset, len, kernel_hash) = artifact.place(Section::Kernel).unwrap_or_else(|e| panic!("{module}: {e}"));
     let at = crate::kernel::worker::SectionAt { path: artifact.path.clone(), offset: offset as u64, len: len as u64, hash: kernel_hash };
     let modules = meta.modules.as_ref().expect("the build's modules");
     let native = cx.artifacts.native(k, modules);
-    let is_zygote = !super::recovery::in_lane();
-    meta.with_live_kernel(|kernel| {
-        match (is_zygote, from_user_cache) {
-            (true, false) => kernel.import_section_async(native.clone(), at.clone()),
-            (false, false) => kernel.import_section(native.clone(), at.clone()),
-            (true, true) => kernel.import_cached_section_async(native.clone(), at.clone()),
-            (false, true) => kernel.import_cached_section(native.clone(), at.clone()),
-        }
-    }).expect("checkpoint imports use the kernel")
-        .unwrap_or_else(|e| panic!("{module}: installing its kernel section: {e}"));
+    {
+        let _priv = is_zygote.then(leap_sys::allocator::enter_zygote_private);
+        meta.with_live_kernel(|kernel| {
+            match (is_zygote, from_user_cache) {
+                (true, false) => kernel.import_section_async(native.clone(), at.clone()),
+                (false, false) => kernel.import_section(native.clone(), at.clone()),
+                (true, true) => kernel.import_cached_section_async(native.clone(), at.clone()),
+                (false, true) => kernel.import_cached_section(native.clone(), at.clone()),
+            }
+        }).expect("checkpoint imports use the kernel")
+            .unwrap_or_else(|e| panic!("{module}: installing its kernel section: {e}"));
+    }
     if is_zygote {
+        let _priv = leap_sys::allocator::enter_zygote_private();
         meta.kernel_replayed.push((native.clone(), at.clone(), from_user_cache));
     }
     meta.root_kernels.sources.imported.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at));
+    let pa = cx.artifacts.partial_axioms();
     if meta.root_kernels.sources.partial_axioms.len() == prev_partial_axioms {
-        meta.root_kernels.sources.partial_axioms.extend_from_slice(&cx.artifacts.partial_axioms()[prev_partial_axioms..]);
+        for i in prev_partial_axioms..pa.len() {
+            meta.root_kernels.sources.partial_axioms.push(pa[i].clone());
+        }
     } else {
-        meta.root_kernels.sources.partial_axioms = cx.artifacts.partial_axioms().to_vec();
+        meta.root_kernels.sources.partial_axioms = pa.clone();
     }
     cx.artifacts.set_kernel(k, kernel_hash);
     let meta = &mut cx.e.m;
     meta.kernel_pending.clear();
+    let pa4 = leap_sys::allocator::pub_used_bytes();
     let t2 = crate::instr::count_with_workers();
     cx.e.restore_recursion(&output.recursion);
     let meta = &mut cx.e.m;
-    crate::record_bin::decode_each(meta, |m| &mut m.st.names, section(Section::Records), |m, record| {
-        m.install_entry(&record);
+    crate::record_bin::decode_each_ref(meta, |m| &mut m.st.names, section(Section::Records), |m, record| {
+        m.install_entry(record);
     }).expect("checkpoint records");
+    let pa5 = leap_sys::allocator::pub_used_bytes();
     crate::elab::lean_meta::drop_records(module);
     meta.entries_changed();
     let entries: Vec<_> = output.parser.as_array().expect("parser entries").iter()
         .map(|entry| crate::parse::state::entry_of(&mut meta.st.names, entry).expect("parser entry")).collect();
     let has_parser_entries = !entries.is_empty();
-    cx.export.add(module.into(), Module { imports: output.imports, entries });
+    let imports = if is_zygote {
+        output.imports.clone()
+    } else {
+        output.imports
+    };
+    cx.export.add(module.into(), Module { imports, entries });
     if !has_parser_entries {
         cx.export.mark_empty_built(module);
     }
-    cx.renamed.insert(index, output.renames.iter().map(|(stock, ours)| {
-        (crate::info::name(&mut meta.st.names, stock), crate::info::name(&mut meta.st.names, ours))
-    }).collect());
+    if !output.renames.is_empty() {
+        if leap_sys::allocator::zygote_routing() {
+            let cur = leap_sys::allocator::publish_epoch();
+            if cx.renamed_epoch < cur {
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                let fresh = cx.renamed.clone();
+                let old = std::mem::replace(&mut cx.renamed, fresh);
+                std::mem::forget(old);
+                cx.renamed_epoch = cur;
+            }
+        }
+        cx.renamed.insert(index, output.renames.iter().map(|(stock, ours)| {
+            (crate::info::name(&mut meta.st.names, stock), crate::info::name(&mut meta.st.names, ours))
+        }).collect());
+    }
     cx.artifacts.set(k, *hash, artifact.header.origin);
     if load_entries && !super::recovery::in_lane() {
         let warmed = cx.e.lean_meta_warm_module_parser_decodes(module, has_parser_entries);
@@ -308,6 +348,12 @@ fn restore_artifact_with_trust(
         }
         crate::elab::lean_meta::warm_restored_module_caches(&mut cx.e, module);
         crate::elab::lean_meta::on_zygote_restore(&cx.e, module, warmed);
+    }
+    if is_zygote {
+        let pa6 = leap_sys::allocator::pub_used_bytes();
+        let mb = |a: usize, b: usize| (b.saturating_sub(a)) as f64 / (1024.0 * 1024.0);
+        eprintln!("[pub-restore] {module}: enter={:.2} entries={:.2} consts={:.2} kern={:.2} rec={:.2} warm={:.2} MiB",
+            mb(pa0, pa1), mb(pa1, pa2), mb(pa2, pa3), mb(pa3, pa4), mb(pa4, pa5), mb(pa5, pa6));
     }
     Some([t1 - t0, t2 - t1, crate::instr::count_with_workers() - t2])
 }
@@ -326,12 +372,17 @@ impl Stripe {
         let imports = || layout.imports[k].iter().map(|&(j, _)| j).filter(|&j| j >= layout.deps);
         if row.get("artifact").is_none() || !imports().all(|j| held.present[j]) { return Install::Left; }
         if !self.restore(cx, k, m, row, verify, cache_store) { return Install::Stale; }
+        held.ensure_epoch();
         held.present[k] = true;
         held.on_stand_ins[k] = layout.imports[k].iter().any(|&(j, _)| held.on_stand_ins[j]) || row["onStandIns"] == true || row["standIn"] == true
             || row["olean"] == true;
         held.stand_in[k] = row["standIn"] == true || row["olean"] == true;
         if let Some(reference) = &mut cx.reference { reference.drop_module(m, layout.stock[k]); }
-        cx.e.reset();
+        {
+            let _priv = (!super::recovery::in_lane() && leap_sys::allocator::zygote_routing())
+                .then(leap_sys::allocator::enter_zygote_private);
+            cx.e.reset();
+        }
         Install::Installed
     }
 
@@ -376,10 +427,11 @@ pub(super) struct Held {
     pub(super) on_stand_ins: Vec<bool>,
     /// Whether the module is itself a stand-in: of a stock reference's export or converted from stock's `.olean`.
     pub(super) stand_in: Vec<bool>,
+    epoch: u64,
 }
 
 impl Held {
-    pub(super) fn new(n: usize) -> Self { Held { present: vec![false; n], on_stand_ins: vec![false; n], stand_in: vec![false; n] } }
+    pub(super) fn new(n: usize) -> Self { Held { present: vec![false; n], on_stand_ins: vec![false; n], stand_in: vec![false; n], epoch: 0 } }
     pub(super) fn reallocate(&mut self) {
         let (p, o, s) = (self.present.clone(), self.on_stand_ins.clone(), self.stand_in.clone());
         let old = (
@@ -388,6 +440,15 @@ impl Held {
             std::mem::replace(&mut self.stand_in, s),
         );
         std::mem::forget(old);
+        self.epoch = leap_sys::allocator::publish_epoch();
+    }
+    pub(super) fn ensure_epoch(&mut self) {
+        if leap_sys::allocator::in_publish_mode() {
+            let cur = leap_sys::allocator::publish_epoch();
+            if self.epoch < cur {
+                self.reallocate();
+            }
+        }
     }
 }
 
@@ -616,6 +677,7 @@ impl<'a> Zygote<'a> {
         if !self.fork_dirty {
             return;
         }
+        let _shared = leap_sys::allocator::enter_zygote_shared();
         self.fork_dirty = false;
         if self.ps_dirty {
             self.cx.ps.freeze_incremental();
@@ -669,24 +731,35 @@ impl<'a> Zygote<'a> {
         crate::shared::set_zygote_mode(true);
         lean_rt::obj::after_base_freeze();
         if let Some(kernel) = cx.e.m.kernel.as_mut() {
+            let _priv = leap_sys::allocator::enter_zygote_private();
             kernel.reallocate_buffers();
         }
-        cx.e.layer_for_lane();
-        cx.e.m.layer_for_lane();
-        cx.e.m.info.freeze_base();
-        crate::env::reseat_artifact_table();
-        cx.e.m.env.layer_for_lane();
-        if let Some(m) = cx.e.m.modules.as_mut() {
-            m.layer_for_lane();
+        {
+            let p0 = leap_sys::allocator::pub_used_bytes();
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            cx.e.layer_for_zygote();
+            cx.e.m.layer_for_zygote();
+            cx.e.m.info.freeze_base();
+            crate::env::reseat_artifact_table();
+            cx.e.m.env.layer_for_lane();
+            if let Some(m) = cx.e.m.modules.as_mut() {
+                m.layer_for_lane();
+            }
+            cx.export.layer_for_lane();
+            cx.ps.rebox_for_lane();
+            cx.ps.freeze_base();
+            crate::parse::tokens::TokenStr::layer_for_lane();
+            crate::elab::hygiene::layer_for_lane();
+            crate::elab::stx_tmpl::layer_for_lane();
+            crate::elab::lean_meta::layer_for_zygote(&mut cx.e);
+            cx.artifacts.freeze_for_fork();
+            let fresh_renamed = cx.renamed.clone();
+            let old_renamed = std::mem::replace(&mut cx.renamed, fresh_renamed);
+            std::mem::forget(old_renamed);
+            cx.renamed_epoch = leap_sys::allocator::publish_epoch();
+            let p1 = leap_sys::allocator::pub_used_bytes();
+            eprintln!("[pub-arena] freeze_base +{:.2} MiB (total {:.2} MiB)", (p1 - p0) as f64 / (1024.0 * 1024.0), p1 as f64 / (1024.0 * 1024.0));
         }
-        cx.export.layer_for_lane();
-        cx.ps.rebox_for_lane();
-        cx.ps.freeze_base();
-        crate::parse::tokens::TokenStr::layer_for_lane();
-        crate::elab::hygiene::layer_for_lane();
-        crate::elab::stx_tmpl::layer_for_lane();
-        crate::elab::lean_meta::layer_for_zygote(&mut cx.e);
-        cx.artifacts.layer_for_lane();
     }
 
     pub(super) fn build_image_caches(&mut self) {
@@ -820,7 +893,16 @@ impl<'a> Zygote<'a> {
             let row = self.stripe.load(k, false).expect("a published module's checkpoint");
             let start = (crate::instr::count_with_workers(), crate::instr::cycles_with_workers());
             let cache_store = self.cached_from_user[k].then(|| self.cache.as_ref().expect("user cache").cache.store());
-            let install = self.stripe.install_checked(self.cx, self.layout, k, &row, self.held, self.needs_verify[k], cache_store);
+            let p0 = leap_sys::allocator::pub_used_bytes();
+            let install = {
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                crate::elab::lean_meta::rebox_for_epoch::<crate::meta::Meta>();
+                self.stripe.install_checked(self.cx, self.layout, k, &row, self.held, self.needs_verify[k], cache_store)
+            };
+            let p1 = leap_sys::allocator::pub_used_bytes();
+            if p1 > p0 + 64 * 1024 {
+                eprintln!("[pub-arena] install({}) +{:.2} MiB", self.layout.names[k], (p1 - p0) as f64 / (1024.0 * 1024.0));
+            }
             if install == Install::Stale {
                 self.stripe.unpublish(k);
                 self.lane.withdraw(k);
@@ -829,9 +911,18 @@ impl<'a> Zygote<'a> {
             if install == Install::Installed {
                 let m = &self.layout.names[k];
                 // Its parser entries, read once here for the processes forked next.
-                let boot = self.cx.parser_boot.as_deref().map(|(ex, env)| (ex, env));
-                let mut src = crate::parse::parsers::Src::new(&mut self.cx.e, boot);
-                self.ps_dirty |= self.cx.ps.compile_module(&mut src, &self.cx.export, m);
+                {
+                    let p0 = leap_sys::allocator::pub_used_bytes();
+                    let _shared = leap_sys::allocator::enter_zygote_shared();
+                    self.cx.ps.ensure_epoch();
+                    let boot = self.cx.parser_boot.as_deref().map(|(ex, env)| (ex, env));
+                    let mut src = crate::parse::parsers::Src::new(&mut self.cx.e, boot);
+                    self.ps_dirty |= self.cx.ps.compile_module(&mut src, &self.cx.export, m);
+                    let p1 = leap_sys::allocator::pub_used_bytes();
+                    if p1 > p0 + 64 * 1024 {
+                        eprintln!("[pub-arena] compile_module({m}) +{:.2} MiB", (p1 - p0) as f64 / (1024.0 * 1024.0));
+                    }
+                }
                 if let Some(trace) = &mut self.trace {
                     let unit = serde_json::json!({"unit": format!("{m}/restore"), "module": m, "stage": "restore",
                         "instructions": crate::instr::count_with_workers() - start.0, "cycles": crate::instr::cycles_with_workers() - start.1,
@@ -862,6 +953,7 @@ impl<'a> Zygote<'a> {
             }
         }
         if self.info_dirty {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
             self.cx.e.m.info.prepare_for_fork(&self.cx.e.m.st.names);
             self.info_dirty = false;
         }
@@ -940,7 +1032,10 @@ impl<'a> Zygote<'a> {
         {
             let pending = self.pending_simp_restage.take().unwrap();
             if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 && pending.path.exists() {
-                self.cx.e.m.info.finish_async_restage_simp(&pending.path);
+                {
+                    let _shared = leap_sys::allocator::enter_zygote_shared();
+                    self.cx.e.m.info.finish_async_restage_simp(&pending.path);
+                }
                 crate::elab::return_freed_memory();
                 reclaimed = true;
                 if let Some(old) = self.last_simp_file.replace(pending.path) {
@@ -965,9 +1060,12 @@ impl<'a> Zygote<'a> {
         {
             let pending = self.pending_inst_restage.take().unwrap();
             if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 && pending.path.exists() {
-                self.cx.e.m.info.finish_async_restage_inst(&pending.path);
-                self.cx.e.m.initialize_instance_view();
-                self.cx.e.reset();
+                {
+                    let _shared = leap_sys::allocator::enter_zygote_shared();
+                    self.cx.e.m.info.finish_async_restage_inst(&pending.path);
+                    self.cx.e.m.initialize_instance_view();
+                    self.cx.e.reset();
+                }
                 crate::elab::return_freed_memory();
                 reclaimed = true;
                 if let Some(old) = self.last_inst_file.replace(pending.path) {
@@ -1042,11 +1140,19 @@ impl<'a> Zygote<'a> {
         if added < simp_restage_threshold() { return false; }
         self.simp_restages += 1;
         let number = self.simp_restages;
-        let path = self.root.join(format!("simp-{number}.bin"));
+        let path = {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            self.root.join(format!("simp-{number}.bin"))
+        };
         let start = (crate::instr::count_with_workers(), crate::instr::cycles_with_workers());
-        self.cx.e.m.info.begin_async_restage_simp();
+        {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            self.cx.e.m.info.begin_async_restage_simp();
+        }
+        leap_sys::allocator::before_fork();
         match leap_sys::process::fork_child_pidfd("simp-restage") {
             Ok(None) => {
+                leap_sys::write_watch::disarm();
                 crate::kernel::worker::allocator_after_fork();
                 crate::build::recovery::yield_to_zygote();
                 let code = match self.cx.e.m.info.write_restage_simp(&path) {
@@ -1056,10 +1162,12 @@ impl<'a> Zygote<'a> {
                 leap_sys::process::exit_now(code);
             }
             Ok(Some((pid, pidfd))) => {
+                leap_sys::allocator::after_fork_parent();
                 self.pending_simp_restage = Some(PendingFileRestage { number, path, flushed: added, pid, pidfd, start });
                 false
             }
             Err(e) => {
+                leap_sys::allocator::after_fork_parent();
                 self.cx.e.m.info.abort_async_restage_simp();
                 eprintln!("simp restage {number} skipped: fork helper: {e}");
                 false
@@ -1074,11 +1182,19 @@ impl<'a> Zygote<'a> {
         if added < inst_restage_threshold() { return false; }
         self.inst_restages += 1;
         let number = self.inst_restages;
-        let path = self.root.join(format!("inst-{number}.bin"));
+        let path = {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            self.root.join(format!("inst-{number}.bin"))
+        };
         let start = (crate::instr::count_with_workers(), crate::instr::cycles_with_workers());
-        self.cx.e.m.info.begin_async_restage_inst();
+        {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            self.cx.e.m.info.begin_async_restage_inst();
+        }
+        leap_sys::allocator::before_fork();
         match leap_sys::process::fork_child_pidfd("inst-restage") {
             Ok(None) => {
+                leap_sys::write_watch::disarm();
                 crate::kernel::worker::allocator_after_fork();
                 crate::build::recovery::yield_to_zygote();
                 let code = match self.cx.e.m.info.write_restage_inst(&path) {
@@ -1088,10 +1204,12 @@ impl<'a> Zygote<'a> {
                 leap_sys::process::exit_now(code);
             }
             Ok(Some((pid, pidfd))) => {
+                leap_sys::allocator::after_fork_parent();
                 self.pending_inst_restage = Some(PendingFileRestage { number, path, flushed: added, pid, pidfd, start });
                 false
             }
             Err(e) => {
+                leap_sys::allocator::after_fork_parent();
                 self.cx.e.m.info.abort_async_restage_inst();
                 eprintln!("inst restage {number} skipped: fork helper: {e}");
                 false
@@ -1138,6 +1256,9 @@ impl<'a> Zygote<'a> {
             let Some(m) = path.file_stem().and_then(|s| s.to_str()).filter(|_| path.extension().is_some_and(|x| x == "parsers")) else { continue };
             if !self.parser_reports.insert(m.to_string()) { continue; }
             let report = fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            crate::elab::lean_meta::rebox_for_epoch::<crate::meta::Meta>();
+            self.cx.ps.ensure_epoch();
             let boot = self.cx.parser_boot.as_deref().map(|(ex, env)| (ex, env));
             let mut src = crate::parse::parsers::Src::new(&mut self.cx.e, boot);
             read += self.cx.ps.read_reported(&mut src, &report);
@@ -1177,7 +1298,16 @@ impl<'a> Zygote<'a> {
             };
             fresh_learned.push((name, addr, eff_computed));
         }
-        let (added, prepared, resolved) = crate::elab::lean_meta::absorb_learned(&mut self.cx.e, &fresh_learned, &slots);
+        let p0 = leap_sys::allocator::pub_used_bytes();
+        let (added, prepared, resolved) = {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            crate::elab::lean_meta::rebox_for_epoch::<crate::meta::Meta>();
+            crate::elab::lean_meta::absorb_learned(&mut self.cx.e, &fresh_learned, &slots)
+        };
+        let p1 = leap_sys::allocator::pub_used_bytes();
+        if p1 > p0 + 64 * 1024 {
+            eprintln!("[pub-arena] absorb_learned(prep={prepared}, slots={resolved}) +{:.2} MiB", (p1 - p0) as f64 / (1024.0 * 1024.0));
+        }
         if added > 0 || prepared > 0 || resolved > 0 {
             self.fork_dirty = true;
         }
@@ -1326,7 +1456,7 @@ impl<'a> Zygote<'a> {
             } else {
                 self.absorbed_directory = true;
                 self.ended.clear();
-                fs::read_dir(&dir).map_or_else(|_| Vec::new(), |files| files.map(|f| f.expect("a learned file").path()).collect())
+                leap_sys::allocator::read_dir_names(&dir).map_or_else(|_| Vec::new(), |names| names.into_iter().map(|n| dir.join(n)).collect())
             };
             if !files.is_empty() && self.remaining_unpublished() > 1 {
                 self.absorb_learned(&files);
@@ -1334,6 +1464,7 @@ impl<'a> Zygote<'a> {
             }
         }
         if self.info_dirty {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
             self.cx.e.m.info.prepare_for_fork(&self.cx.e.m.st.names);
             self.info_dirty = false;
         }
@@ -1396,7 +1527,7 @@ impl<'a> Zygote<'a> {
         if self.pending_kernel_restage.is_some() && std::env::var_os("LEAP_KERNEL_RESTAGE_BYTES").is_some() {
             self.wait_pending_kernel_restage();
         }
-        self.cx.e.m.kernel_lane_extra.clear();
+        std::mem::forget(std::mem::take(&mut self.cx.e.m.kernel_lane_extra));
         self.kernels += 1;
         let name = format!("leap-kernel-{}-{lane}-{}", std::process::id(), self.kernels);
         let (session, frozen_count) = self.cx.e.m.with_live_kernel(|kernel| kernel.fork_async(&name))?
@@ -1420,6 +1551,7 @@ impl<'a> Zygote<'a> {
                 }
             }
             if !needed.is_empty() {
+                let _shared = leap_sys::allocator::enter_zygote_shared();
                 for (native, at, from_cache) in tail {
                     if needed.contains(&native.index) {
                         self.cx.e.m.kernel_lane_extra.push((native.clone(), at.clone(), *from_cache));
@@ -1431,7 +1563,7 @@ impl<'a> Zygote<'a> {
     }
 
     pub(super) fn clear_kernel_lane_extra(&mut self) {
-        self.cx.e.m.kernel_lane_extra.clear();
+        std::mem::forget(std::mem::take(&mut self.cx.e.m.kernel_lane_extra));
     }
 
     /// Whether every module of the build is published.
@@ -1821,8 +1953,8 @@ impl Lane {
     /// Learn every checkpoint, claim and gone lane in the checkpoint directory.
     fn scan(&mut self, stripe: &Stripe) {
         use std::os::unix::ffi::OsStrExt;
-        for e in fs::read_dir(&stripe.dir).expect("the checkpoint directory").flatten() {
-            self.note(e.file_name().as_bytes());
+        for name in leap_sys::allocator::read_dir_names(&stripe.dir).expect("the checkpoint directory") {
+            self.note(name.as_bytes());
         }
     }
 

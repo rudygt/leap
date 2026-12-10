@@ -116,6 +116,7 @@ impl<H: Host> Rt<H> {
     /// no process computed stays uncomputed, as Lean's interpreter computes a constant at its first use: a closed term
     /// of a function never called may not terminate. Returns the declarations added and the functions prepared.
     pub fn absorb(&mut self, learned: &[Learned]) -> (usize, usize) {
+        self.ensure_native_epoch();
         let (mut added, mut prepared) = (0, 0);
         for (name, addr, computed) in learned {
             let f = if *addr != 0
