@@ -362,6 +362,23 @@ pub(crate) fn yield_to_zygote() {
     }
 }
 
+/// The zygote's side of each of its forks, a lane's or a helper's: what it made so far is sealed for the child (a new
+/// publish epoch), so that it writes none of the child's pages afterwards, and the write watch takes the child's view.
+pub(crate) fn seal_zygote_for_fork() {
+    lean_rt::obj::seal_for_fork();
+    leap_sys::allocator::seal_publish_for_fork();
+    if leap_sys::write_watch::enabled() { lean_rt::ensure_segv_handler(); }
+    leap_sys::write_watch::before_fork();
+    leap_sys::allocator::before_fork();
+}
+
+/// In the zygote, right after a fork ([`seal_zygote_for_fork`]), whether it made a child or not: its default heap again,
+/// and the pages the child maps protected for the watch.
+pub(crate) fn zygote_after_fork_parent() {
+    leap_sys::allocator::after_fork_parent();
+    leap_sys::write_watch::arm_zygote();
+}
+
 /// A process [`fork_child`] made, as each side sees it.
 pub(crate) enum Forked {
     Child,
@@ -474,11 +491,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
             None
         };
         super::memory::collapse_heap();
-        lean_rt::obj::seal_for_fork();
-        leap_sys::allocator::seal_publish_for_fork();
-        if leap_sys::write_watch::enabled() { lean_rt::ensure_segv_handler(); }
-        leap_sys::write_watch::before_fork();
-        leap_sys::allocator::before_fork();
+        seal_zygote_for_fork();
         match fork_child("a lane") {
             Forked::Child => {
                 // The lane's writes to what it inherited are watched from its first instruction: those of its setup
@@ -514,9 +527,8 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                 Some(i)
             }
             Forked::Parent(pid, pidfd) => {
-                leap_sys::allocator::after_fork_parent();
+                zygote_after_fork_parent();
                 drop(done_write);
-                leap_sys::write_watch::arm_zygote();
                 running.insert(pid, LaneProcess { lane: i, pidfd, done: Some(done_read) });
                 None
             }

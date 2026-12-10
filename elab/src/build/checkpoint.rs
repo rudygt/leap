@@ -1159,6 +1159,8 @@ impl<'a> Zygote<'a> {
             self.cx.e.m.info.begin_async_restage_simp();
         }
         leap_sys::allocator::before_fork();
+        // The helper maps what the zygote made so far, as a lane does: the zygote seals it as for a lane's fork.
+        super::recovery::seal_zygote_for_fork();
         match leap_sys::process::fork_child_pidfd("simp-restage") {
             Ok(None) => {
                 leap_sys::write_watch::disarm();
@@ -1171,12 +1173,12 @@ impl<'a> Zygote<'a> {
                 leap_sys::process::exit_now(code);
             }
             Ok(Some((pid, pidfd))) => {
-                leap_sys::allocator::after_fork_parent();
+                super::recovery::zygote_after_fork_parent();
                 self.pending_simp_restage = Some(PendingFileRestage { number, path, flushed: added, pid, pidfd, start });
                 false
             }
             Err(e) => {
-                leap_sys::allocator::after_fork_parent();
+                super::recovery::zygote_after_fork_parent();
                 self.cx.e.m.info.abort_async_restage_simp();
                 eprintln!("simp restage {number} skipped: fork helper: {e}");
                 false
@@ -1201,6 +1203,8 @@ impl<'a> Zygote<'a> {
             self.cx.e.m.info.begin_async_restage_inst();
         }
         leap_sys::allocator::before_fork();
+        // The helper maps what the zygote made so far, as a lane does: the zygote seals it as for a lane's fork.
+        super::recovery::seal_zygote_for_fork();
         match leap_sys::process::fork_child_pidfd("inst-restage") {
             Ok(None) => {
                 leap_sys::write_watch::disarm();
@@ -1213,12 +1217,12 @@ impl<'a> Zygote<'a> {
                 leap_sys::process::exit_now(code);
             }
             Ok(Some((pid, pidfd))) => {
-                leap_sys::allocator::after_fork_parent();
+                super::recovery::zygote_after_fork_parent();
                 self.pending_inst_restage = Some(PendingFileRestage { number, path, flushed: added, pid, pidfd, start });
                 false
             }
             Err(e) => {
-                leap_sys::allocator::after_fork_parent();
+                super::recovery::zygote_after_fork_parent();
                 self.cx.e.m.info.abort_async_restage_inst();
                 eprintln!("inst restage {number} skipped: fork helper: {e}");
                 false
