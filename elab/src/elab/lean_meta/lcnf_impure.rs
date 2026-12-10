@@ -4,7 +4,6 @@
 
 use crate::core::Core;
 use crate::env::Kind as ConstKind;
-use crate::meta::FindRevision;
 use crate::name::Name as NativeName;
 use lean_rt::interp::{R, Rt, Trap};
 use lean_rt::obj::{Any, Obj, Ref};
@@ -25,7 +24,6 @@ use super::lend::Lend as _;
 use super::{lcnf_types, syntax, terms, MetaHost};
 
 type H<C> = MetaHost<C>;
-type MemoKey = (NativeName, usize, usize, FindRevision, bool);
 
 enum ImpErr {
     Bail,
@@ -206,7 +204,6 @@ struct ToImpureCtx<'a, 'e> {
     env_obj: Obj<Any>,
     checked_env: Env<'e>,
     triv_ext: Ref<'static>,
-    memo_key: MemoKey,
     core_ctx: Ref<'a, CoreContext>,
     core_st: Ref<'a, StRef<CoreState>>,
     subst: FVarMap<Obj<LcnfArg>>,
@@ -251,10 +248,6 @@ impl<'a, 'e> ToImpureCtx<'a, 'e> {
         {
             return Ok(None);
         }
-        let native_name = syntax::native_name_ref(&mut rt.host, type_name_lean);
-        if let Some(hit) = env::triv_impure_struct_get(rt, self.memo_key, native_name) {
-            return Ok(hit);
-        }
         let res = lean_rt::calls::lcnf_has_trivial_impure_structure(
             rt,
             type_name_lean.to_owned(),
@@ -277,7 +270,6 @@ impl<'a, 'e> ToImpureCtx<'a, 'e> {
         } else {
             None
         };
-        env::triv_impure_struct_insert(rt, native_name, entry.clone());
         Ok(entry)
     }
 
@@ -300,9 +292,6 @@ impl<'a, 'e> ToImpureCtx<'a, 'e> {
         if !is_induct {
             return Ok(self.consts.tobject(rt)?);
         }
-        if let Some(hit) = env::impure_type_get(rt, self.memo_key, native_name) {
-            return Ok(hit);
-        }
         let res = lean_rt::calls::lcnf_name_to_impure_type(
             rt,
             name.to_owned(),
@@ -314,7 +303,6 @@ impl<'a, 'e> ToImpureCtx<'a, 'e> {
             EstOutView::Ok(ok) => ok.field0().to_owned(),
             EstOutView::Error(_) => return Err(ImpErr::Bail),
         };
-        env::impure_type_insert(rt, native_name, ty.clone());
         Ok(ty)
     }
 
@@ -323,10 +311,6 @@ impl<'a, 'e> ToImpureCtx<'a, 'e> {
         rt: &mut Rt<H<C>>,
         ctor_name: Ref<'_, Name>,
     ) -> ImpR<Obj<LcnfCtorLayout>> {
-        let native_name = syntax::native_name_ref(&mut rt.host, ctor_name);
-        if let Some(hit) = env::ctor_layout_get(rt, self.memo_key, native_name) {
-            return Ok(hit);
-        }
         let res = lean_rt::calls::lcnf_get_ctor_layout(
             rt,
             ctor_name.to_owned(),
@@ -338,7 +322,6 @@ impl<'a, 'e> ToImpureCtx<'a, 'e> {
             EstOutView::Ok(ok) => ok.field0().to_owned(),
             EstOutView::Error(_) => return Err(ImpErr::Bail),
         };
-        env::ctor_layout_insert(rt, native_name, layout.clone());
         Ok(layout)
     }
 
@@ -1198,13 +1181,6 @@ lean_rt::prim! {
             return rt.fallback_fn((decl, compiler_ctx, compiler_st, core_ctx, core_st, w));
         }
         let triv_ext = env::compiler::trivial_struct_ext(rt)?;
-        let memo_key = (
-            rt.elab().module,
-            checked_env.epoch(),
-            checked_env.scope(),
-            rt.elab().m.find_revision().1,
-            checked_env.exporting(),
-        );
         let Some(overlay) = SimpOverlay::from_state(rt, compiler_st, core_st) else {
             return rt.fallback_fn((decl, compiler_ctx, compiler_st, core_ctx, core_st, w));
         };
@@ -1214,7 +1190,6 @@ lean_rt::prim! {
             env_obj: env_obj.clone(),
             checked_env,
             triv_ext,
-            memo_key,
             core_ctx,
             core_st,
             subst: FVarMap::new(),
