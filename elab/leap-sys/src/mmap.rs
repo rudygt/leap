@@ -81,6 +81,12 @@ impl<T: Copy> MapAllocation<T> {
         unsafe { std::slice::from_raw_parts(self.ptr.add(start), len) }
     }
 
+    #[inline(always)]
+    fn write_slice(&self, off: usize, xs: &[T]) {
+        // SAFETY: callers verify `off..off + xs.len()` lies within `self`'s reservation and does not alias live borrows.
+        unsafe { std::ptr::copy_nonoverlapping(xs.as_ptr(), self.ptr.add(off), xs.len()) };
+    }
+
     /// Return whole pages in `[min_byte, end_byte)` of this private mapping to the OS; returns the OS page size.
     fn release_pages(&self, min_byte: usize, end_byte: usize) -> usize {
         // SAFETY: `sysconf` queries the OS page size; `madvise` operates on whole pages of this private mapping
@@ -344,8 +350,7 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         }
         debug_assert!(start >= self.zygote_len);
         let off = start - self.zygote_len;
-        // SAFETY: every caller verifies `start..start + xs.len()` lies within `zygote_len..CAP` and does not alias live borrows.
-        unsafe { std::ptr::copy_nonoverlapping(xs.as_ptr(), self.ptr.add(off), xs.len()) };
+        self.mapping.write_slice(off, xs);
     }
 
     /// Append `x` through a shared reference. Sound because the backing mmap reservation never moves
@@ -389,9 +394,7 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         if i >= self.len.get() {
             return None;
         }
-        let (ptr, off) = self.segment_ptr(i);
-        // SAFETY: `i < self.len.get()` lies within its initialized layer (`base`, `zygote`, or `mapping`).
-        Some(unsafe { &*ptr.add(off) })
+        Some(&self.slice_range(i, i + 1)[0])
     }
 
     /// Pad `len` to the start of the next 4 KiB `pub_chunks` chunk when an upcoming contiguous slice
@@ -460,8 +463,7 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
     #[inline(always)]
     pub fn as_slice(&self) -> &[T] {
         assert_eq!(self.zygote_len, 0, "as_slice called on lane-layered MapVec");
-        // SAFETY: `0..self.len.get()` has been initialized and is never moved.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len.get()) }
+        self.mapping.slice(0, self.len.get())
     }
 
     /// Keep a prefix initialized and immutable for the lifetime of the returned view.
@@ -579,25 +581,21 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         let old = std::mem::replace(&mut self.mapping, fresh);
         let old_priv = self.priv_local.take();
         if self.len > 0 {
-            let src = if !routing && old_priv.is_some() {
+            let src_slice = if !routing && old_priv.is_some() {
                 // `old_priv` lives in the zygote's `MADV_DONTFORK` heap; the immutable checkpoint
-                // local prefix `0..self.len` is preserved in `self.base_ptr`.
+                // local prefix `0..self.len` is preserved in `self.base_mapping`.
                 assert!(self.len <= self.base_local_len, "unrewound zygote local slab entries at fork");
-                self.base_ptr
+                self.base_mapping.as_ref().expect("base slab mapping").slice(0, self.len)
             } else {
-                old.ptr as *const T
+                old.slice(0, self.len)
             };
-            // SAFETY: `0..self.len` is initialized in `src`, and `fresh_ptr` has `LOCAL_CAP >= self.len` slots.
-            unsafe {
-                let src_slice = std::slice::from_raw_parts(src, self.len);
-                if routing {
-                    let _priv = crate::allocator::enter_zygote_private();
-                    let mut pl = Vec::with_capacity(self.len.max(64));
-                    pl.extend_from_slice(src_slice);
-                    self.priv_local = Some(pl);
-                } else {
-                    std::slice::from_raw_parts_mut(fresh_ptr, self.len).copy_from_slice(src_slice);
-                }
+            if routing {
+                let _priv = crate::allocator::enter_zygote_private();
+                let mut pl = Vec::with_capacity(self.len.max(64));
+                pl.extend_from_slice(src_slice);
+                self.priv_local = Some(pl);
+            } else {
+                self.mapping.write_slice(0, src_slice);
             }
         } else if routing {
             let _priv = crate::allocator::enter_zygote_private();
@@ -642,46 +640,24 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
 
     #[inline(always)]
     fn slice(&self, start: usize, len: usize) -> &[T] {
-        // SAFETY: callers only index initialized elements in the local or persistent segment.
-        unsafe { std::slice::from_raw_parts(self.ptr.add(start), len) }
+        self.mapping.slice(start, len)
     }
 
     #[inline(always)]
     fn write_one(&self, idx: usize, x: T) {
-        // SAFETY: callers only write to an uninitialized slot strictly past live elements within capacity.
-        unsafe { self.ptr.add(idx).write(x) };
+        self.mapping.write_slice(idx, std::slice::from_ref(&x));
     }
 
     #[inline(always)]
     pub fn at(&self, i: usize) -> &T {
         debug_assert!(i < self.len || (i >= LOCAL_CAP && i < LOCAL_CAP + self.plen.get()));
-        if i < LOCAL_CAP && let Some(pl) = &self.priv_local {
-            return &pl[i];
-        }
-        let (ptr, off) = if i < LOCAL_CAP {
-            (self.ptr as *const T, i)
-        } else {
-            let p = i - LOCAL_CAP;
-            if p < self.base_plen {
-                (self.base_ptr, LOCAL_CAP + p)
-            } else if p < self.zygote_plen {
-                if self.pub_persisted_active {
-                    let pp = self.pub_persisted.borrow();
-                    let idx = p - self.base_plen;
-                    (pp.chunks[idx >> 10].as_ptr().cast::<T>(), idx & 1023)
-                } else {
-                    (self.zygote_ptr, LOCAL_CAP + (p - self.base_plen))
-                }
-            } else if self.pub_persisted_active && crate::allocator::zygote_routing() {
-                let pp = self.pub_persisted.borrow();
-                let idx = p - self.base_plen;
-                (pp.chunks[idx >> 10].as_ptr().cast::<T>(), idx & 1023)
-            } else {
-                (self.ptr as *const T, LOCAL_CAP + (p - self.zygote_plen))
+        if i < LOCAL_CAP {
+            if let Some(pl) = &self.priv_local {
+                return &pl[i];
             }
-        };
-        // SAFETY: `(ptr, off)` addresses an initialized element within its active or frozen segment.
-        unsafe { &*ptr.add(off) }
+            return &self.slice(i, 1)[0];
+        }
+        &self.persisted_from(i - LOCAL_CAP)[0]
     }
 
     pub fn len(&self) -> usize {

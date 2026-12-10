@@ -450,6 +450,10 @@ impl Graph {
         }
     }
     pub fn layer_for_lane(&mut self) {
+        if !self.in_zygote && !self.lane_mode {
+            self.zygote_nodes_base = self.nodes.len();
+            self.zygote_closures_base = self.closures.len();
+        }
         self.lane_mode = true;
     }
     #[inline]
@@ -463,6 +467,9 @@ impl Graph {
     #[inline]
     pub fn node(&self, id: Pid) -> &P {
         let idx = id as usize;
+        if !self.in_zygote && !self.lane_mode {
+            return &self.nodes[idx];
+        }
         if !self.lane.overrides.is_empty() && let Some(p) = self.lane.overrides.get(&id) {
             return p;
         }
@@ -480,7 +487,7 @@ impl Graph {
             if !layer.overrides.is_empty() && let Some(p) = layer.overrides.get(&id) {
                 return p;
             }
-            if idx >= base {
+            if idx >= base && idx - base < layer.nodes.len() {
                 return &layer.nodes[idx - base];
             }
         }
@@ -489,6 +496,9 @@ impl Graph {
     #[inline]
     pub fn closure(&self, id: u32) -> &V {
         let idx = id as usize;
+        if !self.in_zygote && !self.lane_mode {
+            return &self.closures[idx];
+        }
         let lane_start = self.zygote_closures_end();
         if idx >= lane_start {
             return &self.lane.closures[idx - lane_start];
@@ -497,7 +507,7 @@ impl Graph {
             return &self.zygote.closures[idx - self.zygote_closures_base];
         }
         for &(layer, _, base) in self.zygote_layers.iter().rev() {
-            if idx >= base {
+            if idx >= base && idx - base < layer.closures.len() {
                 return &layer.closures[idx - base];
             }
         }

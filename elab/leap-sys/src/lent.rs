@@ -81,22 +81,15 @@ impl<F: Family> LentSlot<F> {
         }
         let restore = Restore { slot: self, depth, ptr };
         // SAFETY: the value a `lend` in progress on this thread lends (its entry is on the slot, so its `'a` has not
-        // ended), and no other reference to it is live: its lender passed it in as `&mut` and does not use it until
-        // `lend` returns, and the entry is taken while this borrow lives, so no other `with` hands it out.
-        Some(f(unsafe { reborrow::<F>(restore.ptr) }))
+        // ended), same layout at the caller's shorter lifetime as `lend` argues, and no other reference to it is live:
+        // its lender passed it in as `&mut` and does not use it until `lend` returns, and the entry is taken while
+        // this borrow lives, so no other `with` hands it out.
+        let value: &mut F::Value<'_> = unsafe {
+            let ptr: NonNull<F::Value<'_>> = std::mem::transmute_copy(&restore.ptr);
+            &mut *ptr.as_ptr()
+        };
+        Some(f(value))
     }
-}
-
-/// The value behind `ptr`, borrowed for `'b`, within the lend that put it on the slot.
-///
-/// # Safety
-/// `ptr` is a lent value's, its lend still in progress and `'b` within it, and no other reference to it is live for
-/// `'b`.
-unsafe fn reborrow<'b, F: Family>(ptr: NonNull<F::Value<'static>>) -> &'b mut F::Value<'b> {
-    // SAFETY: the pointer at the lifetime it was lent at or shorter (the caller's), same layout as `lend` argues.
-    let ptr: NonNull<F::Value<'b>> = unsafe { std::mem::transmute_copy(&ptr) };
-    // SAFETY: the caller's: a live value, not otherwise referenced for `'b`.
-    unsafe { &mut *ptr.as_ptr() }
 }
 
 // Mutual re-entrant lending between a thread-local layer and its peer across callbacks and fibers.

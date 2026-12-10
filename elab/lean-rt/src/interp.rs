@@ -2077,6 +2077,13 @@ impl<H: Host> Rt<H> {
         self.fns.added = functions;
     }
 
+    fn freeze_const_shared(v: u64, visited: &mut rustc_hash::FxHashSet<usize>) -> bool {
+        let ptr = std::ptr::with_exposed_provenance_mut(v as usize);
+        crate::obj::freeze_persistent(ptr, visited);
+        // SAFETY: `Entry::ConstShared` holds a live heap Lean object.
+        unsafe { Ref::from_word(v) }.is_persistent()
+    }
+
     /// Keep the names registered so far as the inherited ones, which a forked process reads but does not write: its
     /// own go to a table of its own ([`Rt::find`] reads both).
     /// In the single-threaded zygote before `fork()`: freeze all immutable Lean objects reachable from
@@ -2094,13 +2101,8 @@ impl<H: Host> Rt<H> {
                     }
                 }
                 Entry::ConstShared(v) => {
-                    if v != 0 && v & 1 == 0 {
-                        let ptr = std::ptr::with_exposed_provenance_mut(v as usize);
-                        crate::obj::freeze_persistent(ptr, visited);
-                        // SAFETY: `Entry::ConstShared` holds a live heap Lean object.
-                        if unsafe { Ref::from_word(v) }.is_persistent() {
-                            self.entry.set(id, Entry::Const(v));
-                        }
+                    if v != 0 && v & 1 == 0 && Self::freeze_const_shared(v, visited) {
+                        self.entry.set(id, Entry::Const(v));
                     }
                 }
                 _ => {}
@@ -2129,10 +2131,7 @@ impl<H: Host> Rt<H> {
                     }
                 }
                 Entry::ConstShared(v) if v != 0 && v & 1 == 0 => {
-                    let ptr = std::ptr::with_exposed_provenance_mut(v as usize);
-                    crate::obj::freeze_persistent(ptr, visited);
-                    // SAFETY: `Entry::ConstShared` holds a live heap Lean object.
-                    if unsafe { Ref::from_word(v) }.is_persistent() {
+                    if Self::freeze_const_shared(v, visited) {
                         to_const.push((id, v));
                     }
                 }
@@ -2148,10 +2147,7 @@ impl<H: Host> Rt<H> {
                     }
                 }
                 Entry::ConstShared(v) if v != 0 && v & 1 == 0 => {
-                    let ptr = std::ptr::with_exposed_provenance_mut(v as usize);
-                    crate::obj::freeze_persistent(ptr, visited);
-                    // SAFETY: `Entry::ConstShared` holds a live heap Lean object.
-                    if unsafe { Ref::from_word(v) }.is_persistent() {
+                    if Self::freeze_const_shared(v, visited) {
                         to_const.push((id, v));
                     }
                 }
@@ -2168,10 +2164,7 @@ impl<H: Host> Rt<H> {
                         }
                     }
                     StaticEntry::ConstShared(v) if v != 0 && v & 1 == 0 => {
-                        let ptr = std::ptr::with_exposed_provenance_mut(v as usize);
-                        crate::obj::freeze_persistent(ptr, visited);
-                        // SAFETY: `Entry::ConstShared` holds a live heap Lean object.
-                        if unsafe { Ref::from_word(v) }.is_persistent() {
+                        if Self::freeze_const_shared(v, visited) {
                             to_const.push((id, v));
                         }
                     }
