@@ -336,3 +336,8 @@ fn a_typeclass_loop_stops_at_its_budget_in_bounded_memory() {
     let peak = row["memory"]["peakPrivate"].as_u64().unwrap_or_else(|| panic!("no peak memory: {row}"));
     assert!(peak < 1 << 30, "peak private memory {peak} bytes\n{row}");
 }
+
+#[test]
+fn compiler_types_follow_the_saved_environment() {
+    check_project(&[("CompPoly", include_str!("../fixtures/compiler_base_type_restore.lean"))]);
+}
