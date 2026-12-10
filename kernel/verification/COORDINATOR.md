@@ -34,6 +34,7 @@ Thread ids are `thread:delegated-task:command%3Amcp%3A<parent>%3Adelegate-task%3
 | Writer 2 — pair 2 (Terms, Nbe, Phys/EngineFrame/EnginePhysFrame/EnginePhysCore, Rep) | Claude Opus 5.5 high | `9142a822…/508c5619-e968-4797-9a81-8cd493d38193` | `bx_zux2amrd` (xlarge) |
 | Writer wave 1 — pair 1 (Check, Session, Stateful logic, Marks, HostBridge, CallFrames, Query; end-statement architecture and presentation) | Claude Opus 5.5 high | `a7c380e0…/9ae44238-92bc-4f94-892c-b46a366ff5aa` | `bx_mgthscch` (xlarge) |
 | Prover 1c — pair 1; pushback to wave 1 | pi boundless/deepseek-v4.1-flash, thinking high | `5eba6058…/752ed2ad-4113-42d1-a9be-f4273344924a` | `bx_mgthscch` (xlarge) |
+| EnginePhysCore engineer — failing slices, then evaluator terms/names inductions (Gregor, 12-10) | codex gpt-6.2-sol, reasoning high | `e13cf324…/7887ed78-b93a-422d-81e1-cc94e1a41ed7` | `bx_zux2amrd` (xlarge) |
 | W3 (extraction, host generator, gates) | Claude | `46c6e8ad…/9963b1db-b438-4f26-a2aa-9b0ec7e94696` | `bx_uuagwf4u`, `bx_by5gqtzm` |
 | Lead (kernel speed on leap entry points) | Claude Opus 5.5 | `46c6e8ad…/92aa38f9-ba2b-4998-9351-c6708e810dca` | `bx_fugsrjxd` |
 
