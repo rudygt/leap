@@ -24,6 +24,7 @@ mod lcnf;
 mod lcnf_impure;
 mod lcnf_mono;
 mod lcnf_simp;
+mod lcnf_specialize;
 mod lcnf_to_lcnf;
 mod lcnf_types;
 mod config;

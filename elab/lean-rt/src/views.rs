@@ -38853,6 +38853,207 @@ impl Obj<LcnfCtorLayout> {
     pub fn into_mut(self) -> LcnfCtorLayoutMut { LcnfCtorLayoutMut(self.unshared_obj()) }
 }
 
+/// `Lean.Compiler.LCNF.SpecParamInfo`
+pub enum LcnfSpecParamInfo {}
+
+impl Shape for LcnfSpecParamInfo {
+    #[inline]
+    fn shape<'a>(o: Ref<'a>, _todo: &mut Shapes<'a>) -> Result<(), String> {
+        match Ctor::of(o) {
+            Ctor::Heap { tag: 0, objs: 0, size } if size >= 9 => { Ok(()) }
+            Ctor::Scalar(1) => Ok(()),
+            Ctor::Scalar(2) => Ok(()),
+            Ctor::Scalar(3) => Ok(()),
+            Ctor::Scalar(4) => Ok(()),
+            c => Err(crate::verified::bad_shape("a Lean.Compiler.LCNF.SpecParamInfo", c)),
+        }
+    }
+}
+
+/// A `Lean.Compiler.LCNF.SpecParamInfo` by its constructor.
+pub enum LcnfSpecParamInfoView<'a> {
+    FixedInst(LcnfSpecParamInfoFixedInst<'a>),
+    FixedHO,
+    FixedNeutral,
+    User,
+    Other,
+}
+
+impl<'a> Clone for LcnfSpecParamInfoView<'a> {
+    #[inline(always)]
+    fn clone(&self) -> Self { *self }
+}
+
+impl<'a> Copy for LcnfSpecParamInfoView<'a> {}
+
+/// A `Lean.Compiler.LCNF.SpecParamInfo.fixedInst`.
+pub struct LcnfSpecParamInfoFixedInst<'a>(Ref<'a, LcnfSpecParamInfo>);
+
+impl<'a> Clone for LcnfSpecParamInfoFixedInst<'a> {
+    #[inline(always)]
+    fn clone(&self) -> Self { *self }
+}
+
+impl<'a> Copy for LcnfSpecParamInfoFixedInst<'a> {}
+
+impl<'a> LcnfSpecParamInfoFixedInst<'a> {
+    #[inline(always)]
+    pub fn this(self) -> Ref<'a, LcnfSpecParamInfo> { self.0 }
+    /// `weak : Bool`
+    #[inline(always)]
+    pub fn weak(self) -> bool { self.0.scalar_at(0, 0, 0, 0) }
+}
+
+impl<'a> Ref<'a, LcnfSpecParamInfo> {
+    /// The value by its constructor.
+    #[inline(always)]
+    pub fn view(self) -> LcnfSpecParamInfoView<'a> {
+        match self.obj_tag() {
+            0 => LcnfSpecParamInfoView::FixedInst(LcnfSpecParamInfoFixedInst(self)),
+            1 => LcnfSpecParamInfoView::FixedHO,
+            2 => LcnfSpecParamInfoView::FixedNeutral,
+            3 => LcnfSpecParamInfoView::User,
+            4 => LcnfSpecParamInfoView::Other,
+            t => unreachable!("a Lean.Compiler.LCNF.SpecParamInfo of constructor index {t}"),
+        }
+    }
+}
+
+impl Obj<LcnfSpecParamInfo> {
+    /// `Lean.Compiler.LCNF.SpecParamInfo.fixedInst`
+    pub fn fixed_inst(weak: bool) -> Self {
+        let mut o = Obj::ctor::<0>(0, [], 1);
+        o.set_scalar_field(0, 0, weak);
+        unsafe { o.cast() }
+    }
+    /// `Lean.Compiler.LCNF.SpecParamInfo.fixedHO`
+    pub fn fixed_h_o() -> Self {
+        unsafe { Obj::scalar(1).cast() }
+    }
+    /// `Lean.Compiler.LCNF.SpecParamInfo.fixedNeutral`
+    pub fn fixed_neutral() -> Self {
+        unsafe { Obj::scalar(2).cast() }
+    }
+    /// `Lean.Compiler.LCNF.SpecParamInfo.user`
+    pub fn user() -> Self {
+        unsafe { Obj::scalar(3).cast() }
+    }
+    /// `Lean.Compiler.LCNF.SpecParamInfo.other`
+    pub fn other() -> Self {
+        unsafe { Obj::scalar(4).cast() }
+    }
+}
+
+/// A `Lean.Compiler.LCNF.SpecParamInfo`, owned and exclusive, by its constructor.
+pub enum LcnfSpecParamInfoMut {
+    FixedInst(LcnfSpecParamInfoFixedInstMut),
+    FixedHO,
+    FixedNeutral,
+    User,
+    Other,
+}
+
+/// A `Lean.Compiler.LCNF.SpecParamInfo.fixedInst`, owned and exclusive: its fields are replaced, updated and set in place.
+pub struct LcnfSpecParamInfoFixedInstMut(Obj<LcnfSpecParamInfo>);
+
+impl LcnfSpecParamInfoFixedInstMut {
+    /// The value, borrowed.
+    #[inline(always)]
+    pub fn get(&self) -> Ref<'_, LcnfSpecParamInfo> { self.0.borrow() }
+    #[inline(always)]
+    pub fn into_obj(self) -> Obj<LcnfSpecParamInfo> { self.0 }
+    #[inline(always)]
+    pub fn set_weak(&mut self, v: bool) { self.0.set_scalar_at(0, 0, v) }
+}
+
+impl Obj<LcnfSpecParamInfo> {
+    /// The value by its constructor, exclusive: itself when it is, else a copy sharing its fields.
+    pub fn into_mut(self) -> LcnfSpecParamInfoMut {
+        match self.borrow().obj_tag() {
+            0 => LcnfSpecParamInfoMut::FixedInst(LcnfSpecParamInfoFixedInstMut(self.unshared_obj())),
+            1 => { drop(self); LcnfSpecParamInfoMut::FixedHO }
+            2 => { drop(self); LcnfSpecParamInfoMut::FixedNeutral }
+            3 => { drop(self); LcnfSpecParamInfoMut::User }
+            4 => { drop(self); LcnfSpecParamInfoMut::Other }
+            t => unreachable!("a Lean.Compiler.LCNF.SpecParamInfo of constructor index {t}"),
+        }
+    }
+}
+
+/// `Lean.Compiler.LCNF.SpecEntry`
+pub enum LcnfSpecEntry {}
+
+impl Shape for LcnfSpecEntry {
+    #[inline]
+    fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
+        match Ctor::of(o) {
+            Ctor::Heap { tag: 0, objs: 2, size } if size >= 25 => { todo.push::<Name>(o, 0); todo.push::<Array<LcnfSpecParamInfo>>(o, 1); Ok(()) }
+            c => Err(crate::verified::bad_shape("a Lean.Compiler.LCNF.SpecEntry", c)),
+        }
+    }
+}
+
+impl<'a> Ref<'a, LcnfSpecEntry> {
+    /// `decl_name : Lean.Name`
+    #[inline(always)]
+    pub fn decl_name(self) -> Ref<'a, Name> { unsafe { self.obj_field(0, 2, 0) } }
+    /// `params_info : Array Lean.Compiler.LCNF.SpecParamInfo`
+    #[inline(always)]
+    pub fn params_info(self) -> Ref<'a, Array<LcnfSpecParamInfo>> { unsafe { self.obj_field(0, 2, 1) } }
+    /// `already_specialized : Bool`
+    #[inline(always)]
+    pub fn already_specialized(self) -> bool { self.scalar_at(0, 2, 2, 0) }
+}
+
+impl Obj<LcnfSpecEntry> {
+    /// `Lean.Compiler.LCNF.SpecEntry.mk`
+    pub fn new(decl_name: Obj<Name>, params_info: Obj<Array<LcnfSpecParamInfo>>, already_specialized: bool) -> Self {
+        let mut o = Obj::ctor::<2>(0, [decl_name.erase(), params_info.erase()], 1);
+        o.set_scalar_field(2, 0, already_specialized);
+        unsafe { o.cast() }
+    }
+}
+
+/// A `Lean.Compiler.LCNF.SpecEntry.mk`, owned and exclusive: its fields are replaced, updated and set in place.
+pub struct LcnfSpecEntryMut(Obj<LcnfSpecEntry>);
+
+impl LcnfSpecEntryMut {
+    /// The value, borrowed.
+    #[inline(always)]
+    pub fn get(&self) -> Ref<'_, LcnfSpecEntry> { self.0.borrow() }
+    #[inline(always)]
+    pub fn into_obj(self) -> Obj<LcnfSpecEntry> { self.0 }
+    /// `decl_name : Lean.Name`, replaced by `v`: the old value.
+    #[inline(always)]
+    pub fn replace_decl_name(&mut self, v: Obj<Name>) -> Obj<Name> { unsafe { self.0.replace_field(0, v.erase()).cast() } }
+    /// `decl_name : Lean.Name`, given to `f`, which gives the new value.
+    #[inline(always)]
+    pub fn update_decl_name(&mut self, f: impl FnOnce(Obj<Name>) -> Obj<Name>) { unsafe { self.0.update_field(0, |old| f(old.cast()).erase()) } }
+    /// `decl_name : Lean.Name`, given to `f`, which gives the new value or an error, which drops the whole value.
+    #[inline(always)]
+    pub fn try_update_decl_name<E>(mut self, f: impl FnOnce(Obj<Name>) -> Result<Obj<Name>, E>) -> Result<Self, E> { unsafe { self.0.try_update_field(0, |old| f(old.cast()).map(Obj::erase))?; } Ok(self) }
+    #[inline(always)]
+    pub fn set_decl_name(&mut self, v: Obj<Name>) { self.0.set_field(0, v.erase()) }
+    /// `params_info : Array Lean.Compiler.LCNF.SpecParamInfo`, replaced by `v`: the old value.
+    #[inline(always)]
+    pub fn replace_params_info(&mut self, v: Obj<Array<LcnfSpecParamInfo>>) -> Obj<Array<LcnfSpecParamInfo>> { unsafe { self.0.replace_field(1, v.erase()).cast() } }
+    /// `params_info : Array Lean.Compiler.LCNF.SpecParamInfo`, given to `f`, which gives the new value.
+    #[inline(always)]
+    pub fn update_params_info(&mut self, f: impl FnOnce(Obj<Array<LcnfSpecParamInfo>>) -> Obj<Array<LcnfSpecParamInfo>>) { unsafe { self.0.update_field(1, |old| f(old.cast()).erase()) } }
+    /// `params_info : Array Lean.Compiler.LCNF.SpecParamInfo`, given to `f`, which gives the new value or an error, which drops the whole value.
+    #[inline(always)]
+    pub fn try_update_params_info<E>(mut self, f: impl FnOnce(Obj<Array<LcnfSpecParamInfo>>) -> Result<Obj<Array<LcnfSpecParamInfo>>, E>) -> Result<Self, E> { unsafe { self.0.try_update_field(1, |old| f(old.cast()).map(Obj::erase))?; } Ok(self) }
+    #[inline(always)]
+    pub fn set_params_info(&mut self, v: Obj<Array<LcnfSpecParamInfo>>) { self.0.set_field(1, v.erase()) }
+    #[inline(always)]
+    pub fn set_already_specialized(&mut self, v: bool) { self.0.set_scalar_at(2, 0, v) }
+}
+
+impl Obj<LcnfSpecEntry> {
+    /// The value, exclusive: itself when it is, else a copy sharing its fields.
+    pub fn into_mut(self) -> LcnfSpecEntryMut { LcnfSpecEntryMut(self.unshared_obj()) }
+}
+
 /// The constructors these views read, as every compiled use must build them.
 pub const LAYOUTS: &[Layout] = &[
     Layout { name: "Lean.Name.anonymous._impl", cidx: 0, size: 0, usize: 0, ssize: 0 },
@@ -39400,4 +39601,10 @@ pub const LAYOUTS: &[Layout] = &[
     Layout { name: "Lean.Compiler.LCNF.CtorFieldInfo.scalar", cidx: 3, size: 3, usize: 0, ssize: 0 },
     Layout { name: "Lean.Compiler.LCNF.CtorFieldInfo.void", cidx: 4, size: 0, usize: 0, ssize: 0 },
     Layout { name: "Lean.Compiler.LCNF.CtorLayout.mk", cidx: 0, size: 2, usize: 0, ssize: 0 },
+    Layout { name: "Lean.Compiler.LCNF.SpecParamInfo.fixedInst", cidx: 0, size: 0, usize: 0, ssize: 1 },
+    Layout { name: "Lean.Compiler.LCNF.SpecParamInfo.fixedHO", cidx: 1, size: 0, usize: 0, ssize: 0 },
+    Layout { name: "Lean.Compiler.LCNF.SpecParamInfo.fixedNeutral", cidx: 2, size: 0, usize: 0, ssize: 0 },
+    Layout { name: "Lean.Compiler.LCNF.SpecParamInfo.user", cidx: 3, size: 0, usize: 0, ssize: 0 },
+    Layout { name: "Lean.Compiler.LCNF.SpecParamInfo.other", cidx: 4, size: 0, usize: 0, ssize: 0 },
+    Layout { name: "Lean.Compiler.LCNF.SpecEntry.mk", cidx: 0, size: 2, usize: 0, ssize: 1 },
 ];

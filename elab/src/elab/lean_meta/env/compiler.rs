@@ -115,6 +115,7 @@ pub(super) struct Entries {
     imported_memo: CompilerMemo,
     base_ext: Option<Ref<'static>>,
     mono_ext: Option<Ref<'static>>,
+    spec_ext: Option<Ref<'static>>,
     impure_sig_ext: Option<Ref<'static>>,
     ir_decl_map_ext: Option<Ref<'static>>,
     pub(super) instance_pext: Option<Ref<'static>>,
@@ -690,6 +691,27 @@ pub(in crate::elab::lean_meta) fn lookup_ir_decl_in_env<C: Core>(
     }
 }
 
+pub(in crate::elab::lean_meta) fn lookup_spec_entry_in_env<C: Core>(
+    rt: &mut Rt<H<C>>,
+    env: Ref<'_>,
+    name: Ref<'_, lean::Name>,
+) -> R<Option<Obj<lean_rt::view::Opt<lean::LcnfSpecEntry>>>> {
+    let ext = cached_ext(rt, |e| &mut e.spec_ext, "Lean.Compiler.LCNF.specExtension")?;
+    match lookup_ext(rt, env, ext, name.erase(), true, true)? {
+        Some(o) => Ok(Some(o.downcast().map_err(Trap)?)),
+        None => Ok(None),
+    }
+}
+
+lean_rt::prim! {
+    fn lcnf_get_spec_entry_core[C: Core](rt: H<C>) for lean_rt::overrides::LcnfGetSpecEntryCore => (env, name) -> Obj<lean_rt::view::Opt<lean::LcnfSpecEntry>> {
+        if let Some(opt) = lookup_spec_entry_in_env(rt, env.borrow(), name.borrow())? {
+            return Ok(opt);
+        }
+        rt.fallback_fn((env, name))
+    }
+}
+
 fn lookup_core_ext<C: Core, T: lean_rt::verified::Shape>(
     rt: &mut Rt<H<C>>,
     name: Ref<'_, lean::Name>,
@@ -1035,6 +1057,7 @@ pub(super) fn register<C: Core>(rt: &mut Rt<H<C>>) {
     rt.over_sig(get_impure_sig::<C>());
     rt.over_sig(get_impure_sig_red_arg::<C>());
     rt.over_sig(ir_find_env_decl::<C>());
+    rt.over_sig(lcnf_get_spec_entry_core::<C>());
 }
 
 pub(in crate::elab::lean_meta) fn trivial_struct_ext<C: Core>(rt: &mut Rt<H<C>>) -> R<Ref<'static>> {

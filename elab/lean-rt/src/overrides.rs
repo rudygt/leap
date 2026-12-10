@@ -5842,3 +5842,34 @@ impl Signature for LcnfDeclToImpure {
     fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), args.get(5), ) }
 }
 
+/// `Lean.Compiler.LCNF.getSpecEntryCore? : Lean.Environment → Lean.Name → Option Lean.Compiler.LCNF.SpecEntry`
+pub enum LcnfGetSpecEntryCore {}
+
+impl ParamAt<0> for LcnfGetSpecEntryCore { type T = Any; }
+impl ParamAt<1> for LcnfGetSpecEntryCore { type T = Name; }
+impl Signature for LcnfGetSpecEntryCore {
+    const NAME: &'static str = "Lean.Compiler.LCNF.getSpecEntryCore?";
+    const SIG: &'static Sig = &Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <Obj<Opt<LcnfSpecEntry>> as Give>::PASS };
+    type Params<'a> = (Obj<Any>, Obj<Name>, );
+    type Result = Obj<Opt<LcnfSpecEntry>>;
+    #[inline(always)]
+    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), ) }
+}
+
+/// `_private.Lean.Compiler.LCNF.Specialize.0.Lean.Compiler.LCNF.Specialize.main : Array (Lean.Compiler.LCNF.Decl Lean.Compiler.LCNF.Purity.pure) → Lean.Compiler.LCNF.CompilerM (Array (Lean.Compiler.LCNF.Decl Lean.Compiler.LCNF.Purity.pure))`
+pub enum LcnfSpecializeMain {}
+
+impl ParamAt<0> for LcnfSpecializeMain { type T = Array<LcnfDecl>; }
+impl ParamAt<1> for LcnfSpecializeMain { type T = LcnfCompilerContext; }
+impl ParamAt<2> for LcnfSpecializeMain { type T = StRef<CompilerMState>; }
+impl ParamAt<3> for LcnfSpecializeMain { type T = CoreContext; }
+impl ParamAt<4> for LcnfSpecializeMain { type T = StRef<CoreState>; }
+impl Signature for LcnfSpecializeMain {
+    const NAME: &'static str = "_private.Lean.Compiler.LCNF.Specialize.0.Lean.Compiler.LCNF.Specialize.main";
+    const SIG: &'static Sig = &Sig { params: &[<Obj<Array<LcnfDecl>> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Array<LcnfDecl>>> as Give>::PASS };
+    type Params<'a> = (Obj<Array<LcnfDecl>>, Ref<'a, LcnfCompilerContext>, Ref<'a, StRef<CompilerMState>>, Ref<'a, CoreContext>, Ref<'a, StRef<CoreState>>, Erased, );
+    type Result = Obj<EstOut<Any, Any, Array<LcnfDecl>>>;
+    #[inline(always)]
+    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), args.get(5), ) }
+}
+

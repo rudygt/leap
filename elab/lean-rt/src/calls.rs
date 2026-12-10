@@ -3189,6 +3189,18 @@ pub fn lcnf_tagged_return_attr<H: Host>(rt: &mut Rt<H>) -> R<Obj<Any>> {
     rt.call_stub(529, ())
 }
 
+/// `Lean.Compiler.LCNF.isArrowClass? : Lean.Expr → Lean.Core.CoreM (Option Lean.Name)`
+#[inline(always)]
+pub fn lcnf_is_arrow_class<H: Host>(rt: &mut Rt<H>, type_: Obj<Expr>, a: Ref<'_, CoreContext>, a2: Ref<'_, StRef<CoreState>>, field3: Erased) -> R<Obj<EstOut<Any, Any, Opt<Name>>>> {
+    rt.call_stub(530, (type_, a, a2, field3, ))
+}
+
+/// `Lean.Compiler.LCNF.saveSpecEntries : Array (Lean.Compiler.LCNF.Decl Lean.Compiler.LCNF.Purity.pure) → Lean.Compiler.LCNF.CompilerM Unit`
+#[inline(always)]
+pub fn lcnf_save_spec_entries<H: Host>(rt: &mut Rt<H>, decls: Obj<Array<LcnfDecl>>, a: Ref<'_, LcnfCompilerContext>, a2: Ref<'_, StRef<CompilerMState>>, a3: Ref<'_, CoreContext>, a4: Ref<'_, StRef<CoreState>>, field5: Erased) -> R<Obj<EstOut<Any, Any, Any>>> {
+    rt.call_stub(531, (decls, a, a2, a3, a4, field5, ))
+}
+
 /// Each function's name and signature, by its index.
 pub const CALLS: &[(&str, Sig)] = &[
     ("Leap.nativeFixedTerm", Sig { params: &[<Obj<Nat> as Param>::PASS], result: <Obj<Any> as Param>::PASS }),
@@ -3721,4 +3733,6 @@ pub const CALLS: &[(&str, Sig)] = &[
     ("Lean.Compiler.LCNF.nameToImpureType", Sig { params: &[<Obj<Name> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Expr>> as Param>::PASS }),
     ("Lean.Compiler.LCNF.hasTrivialImpureStructure?", Sig { params: &[<Obj<Name> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Opt<LcnfTrivialStructureInfo>>> as Param>::PASS }),
     ("_private.Lean.Compiler.LCNF.ToImpure.0.Lean.Compiler.LCNF.taggedReturnAttr", Sig { params: &[], result: <Obj<Any> as Param>::PASS }),
+    ("Lean.Compiler.LCNF.isArrowClass?", Sig { params: &[<Obj<Expr> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Opt<Name>>> as Param>::PASS }),
+    ("Lean.Compiler.LCNF.saveSpecEntries", Sig { params: &[<Obj<Array<LcnfDecl>> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Any>> as Param>::PASS }),
 ];

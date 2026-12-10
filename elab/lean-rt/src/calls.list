@@ -528,3 +528,5 @@ Lean.Compiler.LCNF.getCtorLayout as lcnf_get_ctor_layout
 Lean.Compiler.LCNF.nameToImpureType as lcnf_name_to_impure_type
 Lean.Compiler.LCNF.hasTrivialImpureStructure? as lcnf_has_trivial_impure_structure
 _private.Lean.Compiler.LCNF.ToImpure.0.Lean.Compiler.LCNF.taggedReturnAttr as lcnf_tagged_return_attr
+Lean.Compiler.LCNF.isArrowClass? as lcnf_is_arrow_class
+Lean.Compiler.LCNF.saveSpecEntries as lcnf_save_spec_entries
