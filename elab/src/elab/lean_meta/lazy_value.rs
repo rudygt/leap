@@ -150,29 +150,29 @@ fn built<'a, C: Core>(rt: &mut Rt<H<C>>, addr: usize, l: &'a LazyValue) -> R<Ref
             if cached_owner == owner {
                 return Ok(b.get());
             }
-            if let Some(&b) = rt.host.exts.foreign_lazy_types.get(&addr) {
-                return Ok(b);
-            }
-            return super::env::import_work(rt, |rt| {
-                let e = decode(&mut rt.host, l);
-                let b = handles::term(&mut rt.host, e).erase().persist();
-                rt.host.exts.foreign_lazy_types.insert(addr, b);
-                Ok(b)
-            });
+        }
+        if let Some(&b) = rt.host.exts.foreign_lazy_types.get(&addr) {
+            return Ok(b);
         }
         return super::env::import_work(rt, |rt| {
             let e = decode(&mut rt.host, l);
-            let mut handle = Some(handles::term(&mut rt.host, e).erase());
-            let &(cached_owner, b) = l.built.get_or_init(|| {
-                let persisted = handle.take().expect("a handle").persist();
-                (owner, Persistent::of(persisted).expect("persistent handle"))
-            });
-            if cached_owner == owner {
+            // A cached lasting `K_EXPR` handle already shared across threads (`mark_mt`) stays multi-threaded
+            // (`rc < 0`) after `.persist()` with an eternal refcount, so it cannot be wrapped in `Persistent`
+            // (`rc == 0`). Cache it per-runtime in `foreign_lazy_types` instead.
+            let persisted = handles::term(&mut rt.host, e).erase().persist();
+            if l.built.get().is_none()
+                && let Some(p) = Persistent::of(persisted)
+                && l.built.set((owner, p)).is_ok()
+            {
+                return Ok(p.get());
+            }
+            if let Some(&(cached_owner, b)) = l.built.get()
+                && cached_owner == owner
+            {
                 return Ok(b.get());
             }
-            let b = handle.take().unwrap_or_else(|| handles::term(&mut rt.host, e).erase()).persist();
-            rt.host.exts.foreign_lazy_types.insert(addr, b);
-            Ok(b)
+            rt.host.exts.foreign_lazy_types.insert(addr, persisted);
+            Ok(persisted)
         });
     }
     if let Some(&(_, b)) = l.built.get() {
@@ -393,7 +393,17 @@ mod tests {
                 assert_eq!(rt.host.exts.lazy_values.built[TYPE], 0, "lazy type must stay handle-backed");
                 // Untouched root2 still never decoded.
                 assert_eq!(rt.host.exts.lazy_values.decoded[TYPE], 1);
-                drop((root1, root2, handle1, dom_lazy, dom_handle, body_lazy, body_handle, native1));
+                // Forcing a TYPE root whose cached `K_EXPR` handle was already marked multi-threaded (`rc < 0`)
+                // must succeed without panicking in `Persistent::of`.
+                let e2 = handles::expr_handle(&mut rt.host, root2.borrow()).unwrap().expect("decoded type 2");
+                let handle2 = handles::term(&mut rt.host, e2);
+                handle2.mark_mt();
+                let name2_lazy = handles::proj(rt, root2.borrow(), 0).unwrap().to_owned();
+                let name2_handle = handles::proj(rt, handle2.borrow().erase(), 0).unwrap().to_owned();
+                assert_eq!(super::syntax::native_name_ref(&mut rt.host, name2_lazy.borrow()), super::syntax::native_name_ref(&mut rt.host, name2_handle.borrow()));
+                let name2_again = handles::proj(rt, root2.borrow(), 0).unwrap().to_owned();
+                assert_eq!(super::syntax::native_name_ref(&mut rt.host, name2_again.borrow()), super::syntax::native_name_ref(&mut rt.host, name2_lazy.borrow()));
+                drop((root1, root2, handle1, handle2, dom_lazy, dom_handle, body_lazy, body_handle, native1, name2_lazy, name2_handle, name2_again));
                 rt.host.hs.end_declaration();
             });
             let _ = std::fs::remove_dir_all(&dir);
