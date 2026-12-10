@@ -1494,6 +1494,8 @@ impl<H: Host> Rt<H> {
             if !matches!(self.fns[f].kind, Kind::Prim(..)) || self.fns[f].head.is_none() {
                 continue;
             }
+            // A guarded replacement covers only the declaration whose body it checked.
+            if self.is_guarded(self.fns[f].name()) { continue; }
             let red = crate::name::mk_str(self.fns[f].name().to_owned(), "_redArg");
             if let Some(r) = self.find_name(red.borrow())
                 && self.fns[r as usize].head.is_some()
@@ -1550,6 +1552,12 @@ impl<H: Host> Rt<H> {
             crate::views::IrDeclView::Extern(x) => x.f(),
         };
         let id = self.fun_id_of(name);
+        if self.is_guarded(name) {
+            let (kind, host) = self.registered_kind(name);
+            let f = &mut self.fns[id as usize];
+            f.kind = kind;
+            f.host = host;
+        }
         let f = &mut self.fns[id as usize];
         f.head = None;
         f.code = None;
@@ -5777,6 +5785,17 @@ mod tests {
         rt.add_ir_decl(d1.borrow());
         let fid = rt.find_str("Dep.f").unwrap();
         assert_eq!(rt.call(fid, &[arg]).unwrap(), Obj::<crate::view::Nat>::of_u64(999).into_raw() as u64);
+
+        let reduced = make_decl("Dep.f._redArg", 44);
+        rt.add_ir_decl(reduced.borrow());
+        rt.link_reduced();
+        let red = rt.find_str("Dep.f._redArg").unwrap();
+        assert_eq!(rt.call(red, &[arg]).unwrap(), Obj::scalar(44).into_raw() as u64);
+
+        rt.replace_ir_decl(d2.borrow());
+        assert_eq!(rt.call(fid, &[arg]).unwrap(), Obj::scalar(43).into_raw() as u64);
+        rt.replace_ir_decl(d1.borrow());
+        assert_eq!(rt.call(fid, &[arg]).unwrap(), Obj::scalar(999).into_raw() as u64);
 
         // Mismatched hash leaves the original Lean IR untouched.
         let mut rt2 = Rt::new(TestHost);

@@ -269,6 +269,7 @@ impl Cache {
             || !dir.names.slots.contains(&0)
             || dir.init_order.iter().any(|id| !valid(id))
             || dir.inits.iter().chain(&dir.reduced).chain(&dir.exported).any(|(a, b)| !valid(a) || !valid(b))
+            || dir.reduced.keys().any(|&full| !matches!(dir.rows[full as usize].binding, Binding::Registered))
             || dir.exports.iter().any(|(_, id)| !valid(id))
             || dir.names.slots.iter().any(|&word| word != 0 && !(1..=n).contains(&((word & dir.names.id_mask) as usize)))
             || dir.rows.iter().any(|r| r.signature as usize >= signatures.len())
