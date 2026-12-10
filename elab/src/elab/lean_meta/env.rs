@@ -814,24 +814,6 @@ struct Binding {
 
 type Bindings = im::HashMap<u32, Binding, rustc_hash::FxBuildHasher>;
 
-/// A constants object's bindings: its own, or the zygote's kept snapshot of the module's ([`Exts::kept_added_at`]),
-/// held by reference so that holding it counts nothing on a page a lane maps.
-#[derive(Clone)]
-enum BindingsHandle {
-    Own(Bindings),
-    Kept(&'static Bindings),
-}
-
-impl std::ops::Deref for BindingsHandle {
-    type Target = Bindings;
-    fn deref(&self) -> &Bindings {
-        match self {
-            Self::Own(b) => b,
-            Self::Kept(b) => b,
-        }
-    }
-}
-
 impl Binding {
     fn new(module: Name, epoch: usize, installation: Option<u32>) -> Self {
         Self { module, epoch, previous: None, owns_installation: true, retired: Default::default(), installation }
@@ -1103,7 +1085,7 @@ impl Drop for ExtraConst {
 type ExtraConsts = im::HashMap<u32, std::rc::Rc<ExtraConst>, rustc_hash::FxBuildHasher>;
 
 struct Constants {
-    bindings: BindingsHandle,
+    bindings: Bindings,
     epoch_scope: usize,
     /// Unchecked `ConstantInfo`s inserted directly into this `SMap` (`SMap.insert` / `Kernel.Environment.add`,
     /// e.g. `lakeAdd` loading a cached `lakefile.olean`), kept lazily without materializing `map₁`.
@@ -1159,15 +1141,8 @@ fn constants_object(exts: &Exts, epoch_scope: usize, bindings: &Bindings) -> Obj
 
 fn constants_object_with_extra(exts: &Exts, epoch_scope: usize, bindings: &Bindings, extra: Option<ExtraConsts>) -> Obj {
     let scope = epoch_scope >> 32;
-    // The zygote's constants of the module's current bindings hold its kept snapshot: a clone of the persistent map
-    // would count on its root, on a page the lanes map.
-    let bindings = if crate::shared::in_zygote_mode() && leap_sys::allocator::zygote_routing() && bindings.ptr_eq(&exts.added_at) {
-        BindingsHandle::Kept(exts.kept_added_at())
-    } else {
-        BindingsHandle::Own(bindings.clone())
-    };
     let constants = Constants {
-        bindings,
+        bindings: bindings.clone(),
         epoch_scope,
         extra,
         materialized: std::cell::Cell::new((0, 0)),
@@ -1305,9 +1280,6 @@ pub struct Exts {
     forwarded_exts: Option<State>,
     /// The epoch at which Lean code, or a command it elaborated natively, added each constant.
     added_at: BoundConstants,
-    /// In the zygote, a snapshot of `added_at`'s bindings it keeps for the process, made once per version of them:
-    /// its constants objects hold it by reference.
-    kept_added_at: std::cell::Cell<Option<&'static Bindings>>,
     /// The highest constants epoch the environments of the Lean frames that finished during the running native call
     /// ended at (`Out.env`): what Lean code the native elaborator ran for its Lean caller added and kept. Each
     /// native callback and each Lean command counts afresh, and restoring an extension view brings back the view's.
@@ -1702,18 +1674,6 @@ impl Exts {
         self.record_layers.freeze();
         self.layered_bases.freeze();
         self.epochs.freeze_for_fork();
-    }
-
-    /// The zygote's kept snapshot of the module's current bindings (`kept_added_at`): the one it has while the bindings
-    /// are its version, else a new one, in the publish arena.
-    fn kept_added_at(&self) -> &'static Bindings {
-        if let Some(kept) = self.kept_added_at.get() && kept.ptr_eq(&self.added_at) {
-            return kept;
-        }
-        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
-        let kept: &'static Bindings = Box::leak(Box::new((*self.added_at).clone()));
-        self.kept_added_at.set(Some(kept));
-        kept
     }
 
     pub fn freeze_base(&mut self) {
@@ -2512,7 +2472,7 @@ fn diagnostic_auxiliary_environment<C: Core>(
     use crate::modules::Exported;
     let constants = constants_ref(Env::of(base.ref_handle())?.constants());
     let epoch = realize::epoch(constants.epoch_scope);
-    let mut bindings: Bindings = (*constants.bindings).clone();
+    let mut bindings = constants.bindings.clone();
     for aux in auxiliary {
         let c = &aux.constant;
         let raw = State::from(encode_constant_info(&mut rt.host, c));
@@ -13252,7 +13212,7 @@ mod import_tests {
         let cache = lean_rt::obj::Holder::default();
         cache.keep(map.clone());
         let payload = Constants {
-            bindings: BindingsHandle::Own(Default::default()),
+            bindings: Default::default(),
             epoch_scope: 7,
             extra: None,
             materialized: std::cell::Cell::new((0, map_addr)),
