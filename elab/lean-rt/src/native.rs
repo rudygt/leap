@@ -627,6 +627,7 @@ impl<H: Host> Rt<H> {
             pop_check: old_ctx.pop_check,
             cell_context: std::cell::Cell::new(old_ctx.cell_context.get()),
             addr_uses: crate::obj::addr_uses_cell(),
+            impure: crate::obj::impure_epoch_cell(),
         });
         self.native = Some(Box::new(State {
             ctx: new_ctx,

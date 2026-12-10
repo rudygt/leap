@@ -31,6 +31,9 @@ static void drain_active_meta_page(void) {
 }
 
 void leap_allocator_seal_meta(void) {
+    if (zygote_post_meta_page != NULL) {
+        return;
+    }
     drain_active_meta_page();
 }
 
@@ -43,6 +46,8 @@ uintptr_t leap_allocator_page_map_base(void) {
 }
 
 static void switch_to_fresh_subproc(bool record_zygote_meta) {
+    // Force `mi_meta_page_zalloc` to allocate fresh meta-pages from the OS instead of
+    // `subproc_main`'s frozen arenas while bootstrapping the new subproc and its TLD/theap.
     mi_option_set(mi_option_disallow_arena_alloc, 1);
 
     // Drain any inherited partially-filled meta-pages until `_mi_meta_zalloc` opens a brand-new
@@ -121,8 +126,11 @@ static void switch_to_fresh_subproc(bool record_zygote_meta) {
 
     if (record_zygote_meta) {
         zygote_post_meta_page = fresh_meta_page;
-        drain_active_meta_page();
     }
+
+    // Re-enable arena allocation so the new subproc allocates its own 32 MiB arenas in
+    // `sp->arenas[]` instead of a separate `mmap` VMA per 64 KiB page.
+    mi_option_set(mi_option_disallow_arena_alloc, 0);
 }
 
 void leap_allocator_after_fork(void) {

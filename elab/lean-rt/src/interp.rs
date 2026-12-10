@@ -984,6 +984,14 @@ impl<H: Host> EntryTable<H> {
         }
     }
     #[inline(always)]
+    fn get(&self, id: usize) -> Option<&Entry<H>> {
+        if id < self.base.len() + self.zygote_own.len() + self.own.len() {
+            Some(&self[id])
+        } else {
+            None
+        }
+    }
+    #[inline(always)]
     fn get_copy(&self, id: usize) -> Entry<H> {
         let b = self.base.len();
         if id < b {
