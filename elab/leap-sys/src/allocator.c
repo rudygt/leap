@@ -6,10 +6,15 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
 
 extern void _mi_theap_default_set(mi_theap_t* theap);
 extern void* _mi_page_map;
@@ -35,7 +40,7 @@ static uintptr_t prepared_end = 0;
 
 // Snapshot of mimalloc arena VMAs present in the zygote before lanes fork (excluding `prepared`),
 // so forked lanes skip `mi_free` on inherited zygote/base blocks instead of CoW-faulting them.
-#define BASE_MI_MAX 1024
+#define BASE_MI_MAX 4096
 static uintptr_t base_mi_lo[BASE_MI_MAX];
 static uintptr_t base_mi_hi[BASE_MI_MAX];
 static size_t base_mi_count = 0;
@@ -59,6 +64,12 @@ typedef struct {
     uintptr_t cursor;
     void* small_free[PRIV_NUM_SMALL];
     void* large_free[PRIV_NUM_LARGE];
+    uintptr_t pub_cursor;
+    uintptr_t pub_committed;
+    uintptr_t pub_sealed;
+    uintptr_t pub_epoch_start;
+    uintptr_t pub_collapsed;
+    uint64_t publish_epoch;
 } PrivState;
 
 static uintptr_t priv_base = 0;
@@ -68,17 +79,13 @@ static uintptr_t priv_end = 0;
 // Pages below `pub_sealed` have been inherited by live lanes and are never written again;
 // `seal_publish_for_fork()` advances `pub_cursor` to a 4 KiB page boundary and reverts any unused
 // tail back to `PROT_NONE` before `fork()` so subsequent publishes allocate only on fresh pages.
+// Mutable cursors live inside `PrivState` (`MADV_DONTFORK`) so zygote publishes never write `.bss`.
 #ifndef MADV_COLLAPSE
 #define MADV_COLLAPSE 25
 #endif
 
 static uintptr_t pub_base = 0;
 static uintptr_t pub_end = 0;
-static uintptr_t pub_cursor = 0;
-static uintptr_t pub_committed = 0;
-static uintptr_t pub_sealed = 0;
-static uintptr_t pub_epoch_start = 0;
-static uintptr_t pub_collapsed = 0;
 
 // Thread-local allocation routing mode inside a frozen zygote:
 //   0 = mimalloc (default before freeze and in all lanes)
@@ -114,6 +121,8 @@ static void allocate_from(mi_heap_t* h) {
 // valid, and freeing one writes its page as any free does.
 void leap_allocator_fresh_heap(void) {
     static const size_t sizes[] = {
+        8ULL * 1024 * 1024 * 1024,
+        4ULL * 1024 * 1024 * 1024,
         2ULL * 1024 * 1024 * 1024,
         1ULL * 1024 * 1024 * 1024,
     };
@@ -130,6 +139,8 @@ void leap_allocator_fresh_heap(void) {
 // child has the arena's pages to itself.
 void leap_allocator_prepare_child_heap(void) {
     static const size_t sizes[] = {
+        8ULL * 1024 * 1024 * 1024,
+        4ULL * 1024 * 1024 * 1024,
         2ULL * 1024 * 1024 * 1024,
         1ULL * 1024 * 1024 * 1024,
     };
@@ -188,8 +199,14 @@ void leap_allocator_prepare_private_heap(void) {
 }
 
 void* leap_allocator_priv_alloc(size_t size, size_t align) {
-    if (priv_base == 0) return NULL;
-    if (align > 32768) return NULL;
+    if (priv_base == 0) {
+        fprintf(stderr, "leap: zygote private arena not initialized\n");
+        abort();
+    }
+    if (align > 32768) {
+        fprintf(stderr, "leap: zygote private alloc unsupported align %zu (size %zu)\n", align, size);
+        abort();
+    }
     if (align < 8) align = 8;
     if (size == 0) size = 1;
     size_t req = size > align ? size : align;
@@ -245,7 +262,8 @@ void* leap_allocator_priv_alloc(size_t size, size_t align) {
     }
     if (cap_chunks < chunks) {
         pthread_mutex_unlock(&st->lock);
-        return NULL;
+        fprintf(stderr, "leap: zygote private alloc exceeds maximum block size (%zu)\n", size);
+        abort();
     }
     uintptr_t slab_addr = 0;
     if (st->large_free[bucket] != NULL) {
@@ -325,65 +343,78 @@ void leap_allocator_prepare_publish_arena(void) {
         }
         pub_base = lo;
         pub_end = hi;
-        pub_cursor = lo;
-        pub_committed = lo;
-        pub_sealed = lo;
-        pub_epoch_start = lo;
-        pub_collapsed = lo;
+        if (priv_base != 0) {
+            PrivState* st = (PrivState*)priv_base;
+            st->pub_cursor = lo;
+            st->pub_committed = lo;
+            st->pub_sealed = lo;
+            st->pub_epoch_start = lo;
+            st->pub_collapsed = lo;
+            st->publish_epoch = 0;
+        }
         return;
     }
 }
 
 void* leap_allocator_pub_alloc(size_t size, size_t align) {
-    if (pub_base == 0) {
+    if (pub_base == 0 || priv_base == 0) {
         fprintf(stderr, "leap: publish arena not initialized\n");
         abort();
     }
+    PrivState* st = (PrivState*)priv_base;
     if (align < 8) align = 8;
     if (size == 0) size = 1;
     uintptr_t mask = align - 1;
-    uintptr_t p = (pub_cursor + mask) & ~mask;
+    uintptr_t p = (st->pub_cursor + mask) & ~mask;
     uintptr_t next = p + size;
     if (next < p || next > pub_end) {
         fprintf(stderr, "leap: zygote publish arena exhausted (used %zu MiB, req %zu)\n",
-                (size_t)((pub_cursor - pub_base) >> 20), size);
+                (size_t)((st->pub_cursor - pub_base) >> 20), size);
         abort();
     }
-    if (next > pub_committed) {
+    if (next > st->pub_committed) {
         const uintptr_t chunk = 64ULL * 1024;
         uintptr_t target = (next + chunk - 1) & ~(chunk - 1);
         if (target > pub_end) target = pub_end;
-        if (mprotect((void*)pub_committed, target - pub_committed, PROT_READ | PROT_WRITE) != 0) {
+        if (mprotect((void*)st->pub_committed, target - st->pub_committed, PROT_READ | PROT_WRITE) != 0) {
             fprintf(stderr, "leap: publish arena mprotect failed\n");
             abort();
         }
-        pub_committed = target;
+        st->pub_committed = target;
     }
-    pub_cursor = next;
+    st->pub_cursor = next;
     return (void*)p;
 }
 
 void leap_allocator_seal_publish_for_fork(void) {
-    if (pub_base == 0 || pub_cursor == pub_sealed) return;
-    uintptr_t aligned = (pub_cursor + 4095ULL) & ~4095ULL;
+    if (pub_base == 0 || priv_base == 0) return;
+    PrivState* st = (PrivState*)priv_base;
+    st->publish_epoch++;
+    if (st->pub_cursor == st->pub_sealed) return;
+    uintptr_t aligned = (st->pub_cursor + 4095ULL) & ~4095ULL;
     if (aligned > pub_end) aligned = pub_end;
-    if (pub_committed > aligned) {
-        (void)mprotect((void*)aligned, pub_committed - aligned, PROT_NONE);
-        pub_committed = aligned;
+    if (st->pub_committed > aligned) {
+        (void)mprotect((void*)aligned, st->pub_committed - aligned, PROT_NONE);
+        st->pub_committed = aligned;
     }
-    pub_cursor = aligned;
-    pub_sealed = aligned;
+    st->pub_cursor = aligned;
+    st->pub_sealed = aligned;
     // Only collapse 2 MiB chunks allocated wholly within the current epoch (never mapped by live lanes).
     const uintptr_t huge = 2ULL * 1024 * 1024;
-    uintptr_t collapse_from = (pub_epoch_start + huge - 1ULL) & ~(huge - 1ULL);
-    if (collapse_from < pub_collapsed) collapse_from = pub_collapsed;
-    uintptr_t collapse_to = pub_sealed & ~(huge - 1ULL);
+    uintptr_t collapse_from = (st->pub_epoch_start + huge - 1ULL) & ~(huge - 1ULL);
+    if (collapse_from < st->pub_collapsed) collapse_from = st->pub_collapsed;
+    uintptr_t collapse_to = st->pub_sealed & ~(huge - 1ULL);
     if (collapse_to > collapse_from) {
         if (madvise((void*)collapse_from, collapse_to - collapse_from, MADV_COLLAPSE) == 0) {
-            pub_collapsed = collapse_to;
+            st->pub_collapsed = collapse_to;
         }
     }
-    pub_epoch_start = pub_sealed;
+    st->pub_epoch_start = st->pub_sealed;
+}
+
+uint64_t leap_allocator_publish_epoch(void) {
+    if (priv_base == 0) return 0;
+    return ((PrivState*)priv_base)->publish_epoch;
 }
 
 uintptr_t leap_allocator_pub_base(void) {
@@ -395,11 +426,13 @@ size_t leap_allocator_pub_size(void) {
 }
 
 size_t leap_allocator_pub_used(void) {
-    return pub_cursor - pub_base;
+    if (priv_base == 0 || pub_base == 0) return 0;
+    return ((PrivState*)priv_base)->pub_cursor - pub_base;
 }
 
 uintptr_t leap_allocator_pub_sealed(void) {
-    return pub_sealed;
+    if (priv_base == 0) return pub_base;
+    return ((PrivState*)priv_base)->pub_sealed;
 }
 
 uint8_t leap_allocator_mode(void) {
@@ -460,8 +493,16 @@ void leap_allocator_after_fork_parent(void) {}
 // In a forked child: the calling thread allocates from the heap its parent prepared for it, or from a fresh heap of
 // its own when the parent prepared none.
 void leap_allocator_after_fork(void) {
+    uintptr_t old_priv_base = priv_base;
+    uintptr_t old_priv_end = priv_end;
     priv_base = 0;
     priv_end = 0;
+    if (old_priv_base != 0 && old_priv_end > old_priv_base) {
+        // Reserve the zygote-private `MADV_DONTFORK` VA hole as `PROT_NONE` in every forked lane
+        // so no lane mapping can reuse those addresses and any stale pointer faults immediately.
+        (void)mmap((void*)old_priv_base, old_priv_end - old_priv_base, PROT_NONE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE, -1, 0);
+    }
     shared_theap = NULL;
     tls_mode = 0;
     if (prepared != NULL) {
@@ -505,7 +546,7 @@ void leap_allocator_record_base_mimalloc(void) {
     if (f == NULL) return;
     base_mi_count = 0;
     char line[512];
-    while (fgets(line, sizeof(line), f) != NULL && base_mi_count < BASE_MI_MAX) {
+    while (fgets(line, sizeof(line), f) != NULL) {
         unsigned long lo = 0, hi = 0;
         char perms[8] = {0};
         unsigned long off = 0, inode = 0;
@@ -524,6 +565,11 @@ void leap_allocator_record_base_mimalloc(void) {
         if (base_mi_count > 0 && base_mi_hi[base_mi_count - 1] == (uintptr_t)lo) {
             base_mi_hi[base_mi_count - 1] = (uintptr_t)hi;
         } else {
+            if (base_mi_count >= BASE_MI_MAX) {
+                fclose(f);
+                fprintf(stderr, "leap: base mimalloc VMA table overflow (limit %d)\n", BASE_MI_MAX);
+                abort();
+            }
             base_mi_lo[base_mi_count] = (uintptr_t)lo;
             base_mi_hi[base_mi_count] = (uintptr_t)hi;
             base_mi_count++;
@@ -552,4 +598,37 @@ void leap_allocator_collect_default_heap(bool force) {
 // Raw `getdents64` wrapper so zygote directory scans avoid `libc::opendir`'s internal `malloc`.
 long leap_allocator_getdents64(int fd, void* buf, size_t len) {
     return syscall(SYS_getdents64, fd, buf, len);
+}
+
+// Read numeric thread IDs from `/proc/self/task` using a stack buffer (zero heap/mimalloc allocations).
+size_t leap_allocator_list_tids(int32_t* out, size_t max) {
+    int fd = open("/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char buf[4096];
+    size_t count = 0;
+    for (;;) {
+        long n = syscall(SYS_getdents64, fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        long pos = 0;
+        while (pos < n) {
+            unsigned short reclen = 0;
+            memcpy(&reclen, buf + pos + 16, sizeof(reclen));
+            if (reclen == 0) break;
+            const char* name = buf + pos + 19;
+            if (name[0] >= '0' && name[0] <= '9') {
+                int32_t tid = 0;
+                bool ok = true;
+                for (const char* p = name; *p != '\0'; p++) {
+                    if (*p < '0' || *p > '9') { ok = false; break; }
+                    tid = tid * 10 + (*p - '0');
+                }
+                if (ok && count < max) {
+                    out[count++] = tid;
+                }
+            }
+            pos += reclen;
+        }
+    }
+    close(fd);
+    return count;
 }

@@ -598,7 +598,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                 zygote.freeze_for_fork();
                 if let Some(i) = fork(i, zygote.module_of(i), kernel, &failures[i], &mut lane_dirty[i], externs_stale, oom, &mut running, &mut watch[i]) {
                     // The lane keeps the supervisor's state as it inherited it: a drop would free into pages it shares.
-                    std::mem::forget((recorder, works, failures, running, leaving, watch, codes, idle, lane_dirty, lane_externs_len, census));
+                    std::mem::forget((recorder, works, failures, running, leaving, watch, codes, idle, lane_dirty, lane_externs_len, census, zygote_watch_log));
                     return Fork::Lane(i, save_learning);
                 }
                 zygote.clear_kernel_lane_extra();
@@ -721,7 +721,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                     zygote.freeze_for_fork();
                     if let Some(i) = fork(i, zygote.module_of(i), kernel, &failures[i], &mut lane_dirty[i], externs_stale, oom, &mut running, &mut watch[i]) {
                         // The lane keeps the supervisor's state as it inherited it: a drop would free into pages it shares.
-                        std::mem::forget((recorder, works, failures, running, leaving, watch, codes, idle, lane_dirty, lane_externs_len, census));
+                        std::mem::forget((recorder, works, failures, running, leaving, watch, codes, idle, lane_dirty, lane_externs_len, census, zygote_watch_log));
                         return Fork::Lane(i, save_learning);
                     }
                     zygote.clear_kernel_lane_extra();

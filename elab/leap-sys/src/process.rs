@@ -269,11 +269,9 @@ fn assert_no_extra_threads(what: &str) {
         .and_then(|t| t.to_str()?.parse().ok())
         .expect("this thread's id");
     let read_threads = || -> Vec<libc::pid_t> {
-        std::fs::read_dir("/proc/self/task")
-            .expect("this process's threads")
-            .flatten()
-            .filter_map(|t| t.file_name().to_str()?.parse().ok())
-            .collect()
+        let mut buf = [0i32; 64];
+        let n = crate::allocator::list_process_tids(&mut buf);
+        buf[..n].to_vec()
     };
     let mut threads = read_threads();
     if !threads.iter().all(|&t| t == me || t == main) {

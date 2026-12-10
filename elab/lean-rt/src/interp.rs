@@ -2393,6 +2393,7 @@ impl<H: Host> Rt<H> {
         {
             let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             let c: &'static Prog = Box::leak(Box::new(p));
+            debug_assert!(!leap_sys::allocator::is_priv_ptr(c.ops.as_ptr().cast()));
             self.fns.set_code(f as usize, c);
             let fun = &self.fns[f as usize];
             if matches!(fun.kind, Kind::Ir) && c.np > 0 && fun.native.is_none() {

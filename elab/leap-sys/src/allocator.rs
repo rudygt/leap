@@ -10,6 +10,7 @@ unsafe extern "C" {
     safe fn leap_allocator_prepare_private_heap();
     safe fn leap_allocator_prepare_publish_arena();
     safe fn leap_allocator_seal_publish_for_fork();
+    safe fn leap_allocator_publish_epoch() -> u64;
     safe fn leap_allocator_pub_alloc(size: usize, align: usize) -> *mut u8;
     safe fn leap_allocator_pub_base() -> usize;
     safe fn leap_allocator_pub_size() -> usize;
@@ -29,6 +30,7 @@ unsafe extern "C" {
     safe fn leap_allocator_record_base_mimalloc();
     safe fn leap_allocator_is_base_mimalloc(addr: usize) -> bool;
     safe fn leap_allocator_getdents64(fd: libc::c_int, buf: *mut u8, len: usize) -> isize;
+    safe fn leap_allocator_list_tids(out: *mut i32, max: usize) -> usize;
     safe fn leap_allocator_page_map_base() -> usize;
     safe fn leap_allocator_prepared_start() -> usize;
     safe fn leap_allocator_prepared_end() -> usize;
@@ -48,7 +50,6 @@ static PRIV_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 static PRIV_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PUB_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PUB_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static PUBLISH_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Base address of mimalloc v3's 2 MiB top-level `_mi_page_map` directory.
 pub fn page_map_base() -> usize {
@@ -136,13 +137,17 @@ pub fn freeze_base() {
 /// Seal the publish arena's current tail page before `fork()` so future publishes allocate on fresh pages.
 pub fn seal_publish_for_fork() {
     leap_allocator_seal_publish_for_fork();
-    PUBLISH_EPOCH.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Monotonic fork epoch for the zygote's publish arena (incremented before every `fork()`).
+/// Monotonic fork epoch for the zygote's publish arena (stored in `MADV_DONTFORK` `PrivState`).
 #[inline(always)]
 pub fn publish_epoch() -> u64 {
-    PUBLISH_EPOCH.load(Ordering::Relaxed)
+    leap_allocator_publish_epoch()
+}
+
+/// List numeric thread IDs from `/proc/self/task` without heap/mimalloc allocations.
+pub fn list_process_tids(buf: &mut [i32]) -> usize {
+    leap_allocator_list_tids(buf.as_mut_ptr(), buf.len())
 }
 
 /// Whether allocations on the current thread are currently routed to the zygote's publish arena.

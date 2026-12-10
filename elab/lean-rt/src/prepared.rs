@@ -424,6 +424,7 @@ impl<H: Host> Rt<H> {
             }
         }
         self.prepared.as_mut().unwrap().priv_state.hits += 1;
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         Some(Prog { ops: ops.clone(), args: args.clone(), tables: tables.clone(), nvars, np, erased })
     }
 
@@ -443,6 +444,7 @@ impl<H: Host> Rt<H> {
         let f = match found {
             Some(f) => f,
             None => {
+                let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
                 let file = self.prepared.as_ref().unwrap().priv_state.files[i as usize].as_ref().unwrap();
                 let n = crate::native::decode_name_obj(&file.raw[ns as usize..ne as usize]);
                 self.fun_id_of(n.borrow())
