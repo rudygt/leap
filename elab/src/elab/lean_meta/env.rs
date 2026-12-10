@@ -10757,18 +10757,6 @@ fn ensure_state_memo_version(exts: &mut Exts, v: usize, active: usize, now: usiz
     m.version_is_plain = true;
 }
 
-/// Peek `(smap.field1().addr(), smap.field2().addr())` of a `SimplePersistentEnvExtension` whose state's field 0
-/// is an `SMap` (`classExtension`), without invoking `with_simple_state` when fast-cached.
-#[inline]
-pub(super) fn peek_simple_smap0_addrs<C: Core>(
-    rt: &mut Rt<H<C>>, ext_base: Ref<'_>, v: usize, env: Env<'_>,
-) -> Option<(usize, usize)> {
-    with_persistent_state_fast(rt, ext_base, v, env, true, |val| {
-        let smap = val.field(0);
-        (smap.field(0).addr(), smap.field(1).addr())
-    })
-}
-
 /// Direct read of an extension's raw `EnvExtension` state without intermediate `State` clones or
 /// `state_of` bookkeeping on the common path.
 #[inline]

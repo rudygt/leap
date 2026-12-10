@@ -13,35 +13,37 @@ const FIND: [&str; 2] = [
 
 const CLASS_CACHE_SLOTS: usize = 512;
 
+type ClassMap = SMap<lean::Name, Any>;
+
 pub(super) struct ClassCache {
-    smap_imported_addr: usize,
-    smap_local_addr: usize,
-    base_gen: u64,
-    versions_gen: u64,
+    map: Option<Obj<ClassMap>>,
     slots: Box<[(Option<Obj<lean::Name>>, bool); CLASS_CACHE_SLOTS]>,
 }
 
 impl Default for ClassCache {
     fn default() -> Self {
-        Self {
-            smap_imported_addr: 0,
-            smap_local_addr: 0,
-            base_gen: u64::MAX,
-            versions_gen: u64::MAX,
-            slots: Box::new(std::array::from_fn(|_| (None, false))),
-        }
+        Self { map: None, slots: Box::new(std::array::from_fn(|_| (None, false))) }
     }
 }
 
 impl ClassCache {
     pub(super) fn clear(&mut self) {
-        self.smap_imported_addr = 0;
-        self.smap_local_addr = 0;
-        self.base_gen = u64::MAX;
-        self.versions_gen = u64::MAX;
-        for slot in self.slots.iter_mut() {
-            slot.0 = None;
+        self.map = None;
+        self.slots.fill((None, false));
+    }
+
+    fn contains(&mut self, map: Obj<ClassMap>, key: Ref<'_, lean::Name>) -> bool {
+        if !self.map.as_ref().is_some_and(|cached| cached.borrow().same(map.borrow())) {
+            self.slots.fill((None, false));
+            self.map = Some(map.clone());
         }
+        let slot = &mut self.slots[(key.addr() >> 4) & (CLASS_CACHE_SLOTS - 1)];
+        if slot.0.as_ref().is_some_and(|cached| cached.borrow().same(key)) {
+            return slot.1;
+        }
+        let found = lookup(map.borrow(), key.erase()).is_some();
+        *slot = (Some(key.to_owned()), found);
+        found
     }
 }
 
@@ -74,6 +76,16 @@ fn lookup<'a>(map: Ref<'a, lean::SMap<lean::Name, Any>>, key: Ref<'_>) -> Option
     }
 }
 
+fn class_extension<C: Core>(rt: &mut Rt<H<C>>) -> R<Ref<'static>> {
+    if let Some(ext) = rt.host.exts.class_extension {
+        return Ok(ext);
+    }
+    let id = rt.find_str("Lean.classExtension").expect("class extension");
+    let ext = rt.call_values(id, Vec::new())?.persist();
+    rt.host.exts.class_extension = Some(ext);
+    Ok(ext)
+}
+
 /// Lean's class queries read the state of this environment, including local extension versions: `f` of the entry for
 /// `name` in map `map` (0: classes, 1: out-level parameters) of the class extension's state in `env` (both borrowed).
 fn class_entry<C: Core, T>(
@@ -87,15 +99,7 @@ fn class_entry<C: Core, T>(
     if !checked.engine() {
         return Ok(None);
     }
-    let p = match rt.host.exts.class_extension {
-        Some(p) => p,
-        None => {
-            let f = rt.find_str("Lean.classExtension").expect("class extension");
-            let p = rt.call_values(f, Vec::new())?.persist();
-            rt.host.exts.class_extension = Some(p);
-            p
-        }
-    };
+    let p = class_extension(rt)?;
     let mode = p.field(0).field(2);
     super::with_simple_state(rt, p, checked, mode, |s| {
         let smap = s.field(map).downcast::<lean::SMap<lean::Name, Any>>().map_err(Trap)?;
@@ -114,7 +118,7 @@ fn has_out(value: Option<Ref<'_>>) -> bool {
 }
 
 
-/// Fast `isClass` lookup with a direct-mapped `Name` pointer cache keyed on the `SMap` roots.
+/// Read the class map from this environment once. The cache holds the map itself, including its stage.
 fn is_class_fast<C: Core>(
     rt: &mut Rt<H<C>>,
     env: Ref<'_>,
@@ -124,73 +128,13 @@ fn is_class_fast<C: Core>(
     if !checked.engine() {
         return Ok(None);
     }
-    let p = match rt.host.exts.class_extension {
-        Some(p) => p,
-        None => {
-            let f = rt.find_str("Lean.classExtension").expect("class extension");
-            let p = rt.call_values(f, Vec::new())?.persist();
-            rt.host.exts.class_extension = Some(p);
-            p
-        }
-    };
-    let mode = p.field(0).field(2);
+    let ext = class_extension(rt)?;
+    let mode = ext.field(0).field(2);
     let key = name.downcast::<lean::Name>().map_err(Trap)?;
-    // Fast path: if `class_cache` matches current `(smap_imp, smap_loc)` via `base_snap` + `versions_gen`,
-    // avoid even `SMap::lookup`!
-    let name_addr = if !key.is_scalar() { key.addr() } else { 0 };
-    if name_addr != 0 {
-        let exts = &rt.host.exts;
-        let cc = &exts.class_cache;
-        if cc.smap_imported_addr != 0
-            && cc.versions_gen == exts.versions_gen
-            && cc.base_gen == exts.base.generation()
-        {
-            // Verify `classExtension` state in this `env` is the same SMap via fast state check.
-            let v_opt = if mode.unbox() == 0 {
-                checked.get().field(2).task_result().and_then(|k| exts_version(k.field(3)).ok())
-            } else {
-                exts_version(checked.exts()).ok()
-            };
-            if let Some(v) = v_opt {
-                if let Some((imp_a, loc_a)) = super::peek_simple_smap0_addrs(rt, p.field(0), v, checked) {
-                    let cc = &rt.host.exts.class_cache;
-                    if imp_a == cc.smap_imported_addr && loc_a == cc.smap_local_addr {
-                        let slot = &cc.slots[(name_addr >> 4) & (CLASS_CACHE_SLOTS - 1)];
-                        if let Some(cached_k) = slot.0.as_ref()
-                            && cached_k.borrow().same(key)
-                        {
-                            return Ok(Some(slot.1));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let mut smap_addrs = (0usize, 0usize);
-    let ans = super::with_simple_state(rt, p, checked, mode, |s| {
-        let smap = s.field(0).downcast::<lean::SMap<lean::Name, Any>>().map_err(Trap)?;
-        smap_addrs = (smap.field1().addr(), smap.field2().addr());
-        Ok(lookup(smap, key.erase()).is_some())
+    let map = super::with_simple_state(rt, ext, checked, mode, |state| {
+        Ok(state.field(0).downcast::<ClassMap>().map_err(Trap)?.to_owned())
     })?;
-    if name_addr != 0 && smap_addrs.0 != 0 {
-        let exts = &mut rt.host.exts;
-        let cc = &mut exts.class_cache;
-        if cc.smap_imported_addr != smap_addrs.0
-            || cc.smap_local_addr != smap_addrs.1
-            || cc.versions_gen != exts.versions_gen
-            || cc.base_gen != exts.base.generation()
-        {
-            for slot in cc.slots.iter_mut() {
-                slot.0 = None;
-            }
-            cc.smap_imported_addr = smap_addrs.0;
-            cc.smap_local_addr = smap_addrs.1;
-            cc.base_gen = exts.base.generation();
-            cc.versions_gen = exts.versions_gen;
-        }
-        cc.slots[(name_addr >> 4) & (CLASS_CACHE_SLOTS - 1)] = (Some(key.to_owned()), ans);
-    }
-    Ok(Some(ans))
+    Ok(Some(rt.host.exts.class_cache.contains(map, key)))
 }
 
 /// Whether `name` is a registered type class in `env` (`None` when `env` is not an engine environment).
@@ -588,8 +532,12 @@ mod tests {
             for (i, key) in names.iter().enumerate().take(112).skip(64) {
                 local = phm_insert(&mut Names, local, name_hash(key.borrow()), 1, key.clone(), Obj::scalar(i + 200)).unwrap();
             }
-            for stage in [false, true] {
-                let map = Obj::<lean::SMap<lean::Name, Any>>::new(stage, imported.clone(), local.clone()).erase();
+            let mut classes = ClassCache::default();
+            for stage in [false, true, false] {
+                let staged = Obj::<ClassMap>::new(stage, imported.clone(), local.clone());
+                // Both maps share their imports and local entries. Stage one hides a local-only class.
+                assert_eq!(classes.contains(staged.clone(), names[100].borrow()), !stage);
+                let map = staged.erase();
                 for suffix in ["", "._redArg", "._boxed", "._redArg._boxed"] {
                     for (name, contains_) in FIND.into_iter().map(|n| (n, false)).chain([(CONTAINS, true)]) {
                         let f = super::super::super::fun(rt, &format!("{name}{suffix}"));
