@@ -377,7 +377,9 @@ impl LevelStore {
         let old_lmap = std::mem::replace(self.list_map.get_mut(), lm);
         let old_front = std::mem::replace(&mut self.front, vec![LevelFront::default(); 1 << LEVEL_FRONT_BITS].into_boxed_slice());
         self.front_epoch.set(1);
-        std::mem::forget((old_map, old_lmap, old_front));
+        let old_list_front = std::mem::replace(&mut self.list_front, vec![LevelListFront::default(); 1 << LEVEL_LIST_FRONT_BITS].into_boxed_slice());
+        self.list_front_epoch.set(1);
+        std::mem::forget((old_map, old_lmap, old_front, old_list_front));
     }
     /// A level list copied into the persistent segment, as `persist`.
     pub fn persist_list(&mut self, ls: Levels) -> Option<Levels> {

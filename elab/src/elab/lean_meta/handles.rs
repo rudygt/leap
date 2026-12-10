@@ -363,10 +363,11 @@ impl Handles {
         let old_slots = std::mem::replace(&mut self.slots, slots);
         // Leave inherited free_lasting_slots untouched so new lasting handles allocate at fresh indices.
         let old_fls = std::mem::take(&mut self.free_lasting_slots);
+        let old_term_front = std::mem::replace(&mut self.term_front, TermFront::default());
         std::mem::forget((
             old_lane_entries, old_ld, old_apps, old_local, old_local_lv, old_conv, old_conv_held, old_alpha,
             old_lslots, old_lentries, old_fslots, old_retired, old_edc, old_ldc, old_nhc,
-            old_lasting, old_lasting_lv, old_slots, old_fls,
+            old_lasting, old_lasting_lv, old_slots, old_fls, old_term_front,
         ));
     }
     pub(super) fn register_export(&mut self, region: lean_rt::region::Region) {
@@ -1059,9 +1060,8 @@ pub fn term<C: Core>(h: &mut MetaHost<C>, e: Expr) -> Obj<lean_rt::views::Expr> 
     if let Some(d) = h.hs.term_front.get(e.0) {
         if d & LOCAL != 0 {
             lean_rt::obj::mark_impure();
-            return h.hs.local_entries[d & !LOCAL].as_ref().expect("a live handle's slot").object_as::<lean_rt::views::Expr>().to_owned();
         }
-        return h.hs.entries[d].as_ref().expect("a live handle's slot").object_as::<lean_rt::views::Expr>().to_owned();
+        return h.hs.entry(d).object_as::<lean_rt::views::Expr>().to_owned();
     }
     let lasting = h.elab_held().m.st_ref().ex.is_lasting(e);
     if lasting {
