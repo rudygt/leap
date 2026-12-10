@@ -134,7 +134,11 @@ impl NativeFn {
 
 pub(crate) unsafe extern "C" fn jit_adapter(ctx: *mut NativeCtx, direct: *const (), args: *const u64) -> u64 {
     let f: unsafe extern "C" fn(*mut NativeCtx, *const u64) -> u64 = unsafe { std::mem::transmute(direct) };
-    unsafe { f(ctx, args) }
+    if crate::jit_probe::edges::enabled() {
+        crate::jit_probe::edges::body(true,direct as usize,|| unsafe { f(ctx,args) })
+    } else {
+        unsafe { f(ctx,args) }
+    }
 }
 
 pub type Adapter = unsafe extern "C" fn(*mut NativeCtx, *const (), *const u64) -> u64;
@@ -808,6 +812,34 @@ pub(crate) unsafe extern "C" fn jit_proj(ctx: *mut NativeCtx, y: u64, i: u64) ->
         unsafe { *((y as *const u8).add(crate::layout::ctor_word(i) as usize) as *const u64) }
     } else {
         unsafe { ((*ctx).ext_proj)(ctx, Ref::from_word(y), i) }
+    }
+}
+
+/// The generated-code call site supplies the direction; n_call alone is shared with toolchain-native code.
+pub(crate) unsafe extern "C" fn probe_jit_call<H: Host>(
+    ctx: *mut NativeCtx, table: *const usize, f: u64, args: *const u64, n: u64,
+) -> u64 {
+    let fid=f as u32;
+    if crate::jit_probe::edges::enabled()
+        && matches!(unsafe { rt::<H>(ctx) }.entry[fid as usize], crate::interp::Entry::Ir(_))
+    {
+        crate::jit_probe::edges::transfer(2,fid as usize, || unsafe { jit_call_table(ctx,table,f,args,n) })
+    } else {
+        unsafe { jit_call_table(ctx,table,f,args,n) }
+    }
+}
+
+pub(crate) unsafe extern "C" fn probe_jit_apply<H: Host>(
+    ctx: *mut NativeCtx, closure: Obj, args: *const Obj, n:u64,
+) -> u64 {
+    if crate::jit_probe::edges::enabled() && !closure.borrow().is_scalar()
+        && let Some((fid,arity,fixed))=closure.borrow().closure_info()
+        && n as usize+fixed >= arity
+        && matches!(unsafe { rt::<H>(ctx) }.entry[fid as usize], crate::interp::Entry::Ir(_))
+    {
+        crate::jit_probe::edges::transfer(3,fid as usize, || unsafe { n_apply::<H>(ctx,closure,args,n) })
+    } else {
+        unsafe { n_apply::<H>(ctx,closure,args,n) }
     }
 }
 

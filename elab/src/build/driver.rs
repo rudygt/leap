@@ -782,6 +782,7 @@ fn build_with(
             }
         }
         if profiling { profile_module(m, true); }
+        crate::elab::lean_meta::jit_probe_module(m, true);
         if stripe.is_some() && built_module.is_none() && !recovery::in_lane() {
             crate::elab::lean_meta::plan_imports(&cx.e, [k as u32]);
         }
@@ -1072,6 +1073,7 @@ fn build_with(
         }
         recovery.leave();
         if profiling { profile_module(m, false); }
+        crate::elab::lean_meta::jit_probe_module(m, false);
         // `LEAP_PROFILE_META`'s profile of the module's interpreted Lean code.
         crate::elab::lean_meta::report_profile::<crate::meta::Meta>();
     }

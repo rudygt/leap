@@ -3077,6 +3077,14 @@ pub fn layer_for_lane<C: Core>(e: &mut Elab<C>) {
     }
 }
 
+pub fn jit_probe_module(module: &str, begin: bool) {
+    if std::env::var_os("M3_GATE_DIR").is_some()
+        && let Some(mut meta) = Meta::<crate::meta::Meta>::enter_alone()
+    {
+        meta.rt.probe_module(module, begin);
+    }
+}
+
 pub fn begin_learning() {
     if let Some(mut meta) = Meta::<crate::meta::Meta>::enter_alone() { meta.rt.begin_learning(); }
 }

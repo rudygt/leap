@@ -34,6 +34,7 @@ pub(crate) struct JitHelpers {
     pub dec_slow: usize,
     pub proj: usize,
     pub call_table: usize,
+    pub probe_apply: Option<usize>,
     pub reset: usize,
     pub reuse: usize,
     pub box_large: usize,
@@ -59,6 +60,7 @@ pub(crate) enum CalleeInfo {
 const JIT_TABLE_LEN: usize = 1 << 20;
 
 pub(crate) struct Jit {
+    pub(crate) probe_counts: FxHashMap<u32, Box<crate::jit_probe::Generated>>,
     module: JITModule,
     ctx: cranelift_codegen::Context,
     fb_ctx: FunctionBuilderContext,
@@ -138,7 +140,10 @@ impl Jit {
             dec: crate::native::abi::jit_dec as *const () as usize,
             dec_slow: crate::native::abi::jit_dec_slow as *const () as usize,
             proj: crate::native::abi::jit_proj as *const () as usize,
-            call_table: crate::native::abi::jit_call_table as *const () as usize,
+            call_table: if std::env::var_os("M3_GATE_EDGES").is_some() {
+                crate::native::abi::probe_jit_call::<H> as *const () as usize
+            } else { crate::native::abi::jit_call_table as *const () as usize },
+            probe_apply: std::env::var_os("M3_GATE_EDGES").map(|_| crate::native::abi::probe_jit_apply::<H> as *const () as usize),
             reset: crate::native::abi::jit_reset as *const () as usize,
             reuse: crate::native::abi::jit_reuse as *const () as usize,
             box_large: crate::native::abi::jit_box_large as *const () as usize,
@@ -147,6 +152,7 @@ impl Jit {
         };
 
         Box::new(Jit {
+            probe_counts: Default::default(),
             module,
             ctx,
             fb_ctx: FunctionBuilderContext::new(),
@@ -280,10 +286,16 @@ impl Jit {
 
         let helpers = self.helpers;
         let jit_table_ptr = self.jit_table.as_ptr() as usize;
+        let probe = if std::env::var_os("M3_GATE_COUNTS").is_some() {
+            let counts = self.probe_counts.entry(fid).or_insert_with(|| Box::new(crate::jit_probe::Generated {
+                entries: Default::default(), ops: Default::default()
+            }));
+            Some((counts.entries.as_ptr() as usize, counts.ops.as_ptr() as usize))
+        } else { None };
         let target_cfg = self.module.target_config();
         {
             let mut fb = FunctionBuilder::new(&mut self.ctx.func, &mut self.fb_ctx);
-            let mut lc = LowerCtx::new(&mut fb, call_conv, fid, prog, helpers, jit_table_ptr, self.compact, max_call_args, &callee_info);
+            let mut lc = LowerCtx::new(&mut fb, call_conv, fid, prog, helpers, jit_table_ptr, self.compact, max_call_args, &callee_info, probe);
             lc.lower();
             fb.finalize(target_cfg);
         }
@@ -408,6 +420,7 @@ struct LowerCtx<'a, 'b, F: Fn(u32) -> CalleeInfo> {
     jit_table_ptr: usize,
     compact: u8,
     callee_info: &'a F,
+    probe_ops: Option<usize>,
     sigs: Sigs,
     ctx_val: Value,
     args_buf: Value,
@@ -428,6 +441,7 @@ impl<'a, 'b, F: Fn(u32) -> CalleeInfo> LowerCtx<'a, 'b, F> {
         compact: u8,
         max_call_args: usize,
         callee_info: &'a F,
+        probe: Option<(usize, usize)>,
     ) -> Self {
         let sigs = Sigs::new(fb, cc);
         let entry = fb.create_block();
@@ -506,6 +520,7 @@ impl<'a, 'b, F: Fn(u32) -> CalleeInfo> LowerCtx<'a, 'b, F> {
         }
         let trap_block = fb.create_block();
 
+        if let Some((entries, _)) = probe { Self::increment(fb, entries); }
         let b0 = blocks[&0];
         fb.ins().jump(b0, &[]);
         fb.seal_block(entry);
@@ -518,6 +533,7 @@ impl<'a, 'b, F: Fn(u32) -> CalleeInfo> LowerCtx<'a, 'b, F> {
             jit_table_ptr,
             compact,
             callee_info,
+            probe_ops: probe.map(|(_, ops)| ops),
             sigs,
             ctx_val,
             args_buf,
@@ -538,6 +554,13 @@ impl<'a, 'b, F: Fn(u32) -> CalleeInfo> LowerCtx<'a, 'b, F> {
         self.fb.def_var(self.vars[v as usize], val);
     }
 
+    fn increment(fb: &mut FunctionBuilder<'_>, address: usize) {
+        let address = fb.ins().iconst(types::I64, address as i64);
+        let old = fb.ins().load(types::I64, MemFlagsData::new(), address, 0);
+        let next = fb.ins().iadd_imm(old, 1);
+        fb.ins().store(MemFlagsData::new(), next, address, 0);
+    }
+
     fn lower(&mut self) {
         for idx in 0..self.prog.ops.len() {
             let idx_u32 = idx as u32;
@@ -552,6 +575,7 @@ impl<'a, 'b, F: Fn(u32) -> CalleeInfo> LowerCtx<'a, 'b, F> {
                 continue;
             }
             let op = self.prog.ops[idx];
+            if let Some(counter) = self.probe_ops { Self::increment(self.fb, counter); }
             self.lower_op(op);
         }
         if !self.terminated {
@@ -942,12 +966,11 @@ impl<'a, 'b, F: Fn(u32) -> CalleeInfo> LowerCtx<'a, 'b, F> {
             let v = self.use_v(v_idx);
             self.fb.ins().store(MemFlagsData::new(), v, self.args_buf, (k * 8) as i32);
         }
-        let apply_fn = self.fb.ins().load(
-            types::I64,
-            MemFlagsData::new(),
-            self.ctx_val,
-            offset_of!(NativeCtx, apply) as i32,
-        );
+        let apply_fn = if let Some(helper) = self.helpers.probe_apply {
+            self.fb.ins().iconst(types::I64, helper as i64)
+        } else {
+            self.fb.ins().load(types::I64,MemFlagsData::new(),self.ctx_val,offset_of!(NativeCtx, apply) as i32)
+        };
         let n_v = self.fb.ins().iconst(types::I64, n as i64);
         let call = self.fb.ins().call_indirect(
             self.sigs.call4,
@@ -2088,6 +2111,8 @@ impl<H: Host> Rt<H> {
         }
         let name = self.name_of(f);
         let mut jit = self.jit.take()?;
+        let start = self.jit_probe.as_mut().map(|p| p.clock());
+        let before = jit.total_code_bytes;
         let snapshot: FxHashMap<u32, usize> = jit.compiled.clone();
         let res = jit.compile_prog(f, &name, prog, |g| {
             if let Some(&ptr) = snapshot.get(&g) {
@@ -2103,6 +2128,13 @@ impl<H: Host> Rt<H> {
                 _ => CalleeInfo::Slow,
             }
         });
+        if let Some(start) = start {
+            let instructions = self.jit_probe.as_mut().unwrap().clock() - start;
+            if res.is_ok() {
+                let hash = self.decl_hash_of(f);
+                self.jit_probe.as_ref().unwrap().generated(&name, hash, instructions, jit.total_code_bytes-before);
+            }
+        }
         self.jit = Some(jit);
         match res {
             Ok(nfn) => {

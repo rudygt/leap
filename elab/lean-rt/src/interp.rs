@@ -1060,6 +1060,7 @@ pub struct Rt<H: Host> {
     pub(crate) background_tasks: Vec<crate::tasks::Completion<H>>,
     /// Native code, once loaded.
     pub(crate) native: Option<Box<crate::native::State>>,
+    pub(crate) jit_probe: Option<Box<crate::jit_probe::Probe>>,
     pub(crate) jit: Option<Box<crate::jit::Jit>>,
     /// Compiled native code for host-overridden functions and `_redArg` expansions, used by [`Rt::call_ir`].
     pub(crate) fallback_native: FxHashMap<u32, crate::native::NativeFn>,
@@ -1077,7 +1078,7 @@ pub struct Rt<H: Host> {
 
 impl<H: Host> Rt<H> {
     pub fn new(host: H) -> Self {
-        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), guarded: ByGuarded(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Vec::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, jit: crate::jit::Jit::from_env::<H>(), fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None }
+        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), guarded: ByGuarded(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Vec::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, jit_probe: crate::jit_probe::Probe::from_env(), jit: crate::jit::Jit::from_env::<H>(), fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None }
     }
 
     /// Replace the temporary cold-load name hash map with a compact imported `FunctionIndex` and trim slack.
@@ -2787,6 +2788,9 @@ impl<H: Host> Rt<H> {
     /// the call, and the result variable), and `depth` counts the calls the loop is in.
     fn run(&mut self, mut p: &'static Prog, mut fp: *mut u64) -> R<u64> {
         let mut depth = 0usize;
+        let mut covered = self.probe_interp_entry(self.current());
+        let mut cover_stack = smallvec::SmallVec::<[bool; 32]>::new();
+        let recording = self.jit_probe.as_ref().is_some_and(|p| p.observe);
         let (mut ops, mut args, mut tables) = (p.ops.as_ptr(), p.args.as_ptr(), p.tables.as_ptr());
         // Sampling charges inline primitives to their caller, as it does inlined IR bodies.
         let inline = !self.trace;
@@ -2858,6 +2862,7 @@ impl<H: Host> Rt<H> {
                 let v = $value;
                 if depth == 0 { return Ok(v); }
                 depth -= 1;
+                if recording { covered = cover_stack.pop().unwrap(); }
                 // SAFETY: every non-root frame in this loop has `RET` saved return words immediately below `fp`.
                 let (r, q, cfp, next, x) = unsafe {
                     let r = fp.sub(RET as usize);
@@ -2915,6 +2920,10 @@ impl<H: Host> Rt<H> {
                                 }
                                 depth += 1;
                             }
+                            if recording {
+                                if !tail { cover_stack.push(covered); }
+                                covered = self.probe_interp_entry(g);
+                            }
                             (p, fp) = (q, nfp);
                             (ops, args, tables) = (p.ops.as_ptr(), p.args.as_ptr(), p.tables.as_ptr());
                             pc = ops;
@@ -2940,6 +2949,7 @@ impl<H: Host> Rt<H> {
         loop {
             // SAFETY: `pc` points to a valid `Op` inside `p.ops` (programs end with a terminator).
             let op = unsafe { &*pc };
+            if recording { self.probe_interp_op(covered); }
             // SAFETY: advancing past the fetched `Op` stays within or at the end of `p.ops`.
             pc = unsafe { pc.add(1) };
             match *op {
@@ -2958,6 +2968,7 @@ impl<H: Host> Rt<H> {
                             Ok::<_, Trap>(nfp)
                         }) }?;
                         *self.frames.last_mut().expect("IR tail caller") = g;
+                        if recording { covered = self.probe_interp_entry(g); }
                         (p, fp) = (q, nfp);
                         (ops, args, tables) = (p.ops.as_ptr(), p.args.as_ptr(), p.tables.as_ptr());
                         pc = ops;
@@ -2986,6 +2997,7 @@ impl<H: Host> Rt<H> {
                             *r.add(3) = x as u64;
                         }
                         depth += 1;
+                        if recording { cover_stack.push(covered); covered = self.probe_interp_entry(g); }
                         (p, fp) = (q, nfp);
                         (ops, args, tables) = (p.ops.as_ptr(), p.args.as_ptr(), p.tables.as_ptr());
                         pc = ops;

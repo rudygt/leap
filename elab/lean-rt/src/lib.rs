@@ -8,6 +8,7 @@ pub mod interp;
 pub mod load;
 pub mod ir;
 pub mod jit;
+mod jit_probe;
 pub mod name;
 pub mod native;
 pub mod learned;
