@@ -22,6 +22,7 @@ pub(crate) mod plan;
 pub(crate) mod par;
 pub(crate) mod plan_cache;
 pub(crate) mod recovery;
+mod root_check;
 pub(crate) mod user_cache;
 pub mod write;
 

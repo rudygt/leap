@@ -775,6 +775,9 @@ fn build_with(
     let mut sequential = if stripe.is_some() && lane.is_some() { Vec::new() } else { order.clone() }.into_iter();
     // The module this process built last: a lane's process leaves what it learned under its name.
     let mut built_module: Option<String> = None;
+    if recovery::in_lane() && std::env::var_os("LEAP_CHECK_ROOTS").is_some() {
+        super::root_check::verify_lane_roots(&cx);
+    }
     leap_sys::write_watch::set_phase(1);
     while let Some(k) = match (&stripe, &mut lane) { (Some(stripe), Some(lane)) => lane.next(stripe), _ => sequential.next() } {
         let m = &layout.names[k];

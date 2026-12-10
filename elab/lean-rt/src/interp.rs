@@ -4096,6 +4096,78 @@ impl<H: Host> Rt<H> {
         }
         crate::segv::install(self as *const Self as *const (), names::<H>);
     }
+
+    /// Nightly / M1 invariant check (`LEAP_CHECK_ROOTS=1`): verify that no lane-visible root in
+    /// `self` (`fns`, prepared `Prog` buffers & embedded literal objects, `entry` table constants)
+    /// points into the pre-fork zygote-private range `[lo, hi)`.
+    pub fn check_no_ptrs_in_range(&self, lo: usize, hi: usize) -> Result<usize, (usize, String)> {
+        if lo == 0 || lo >= hi {
+            return Ok(0);
+        }
+        let check_ptr = |addr: usize, what: &str| -> Result<(), (usize, String)> {
+            if addr >= lo && addr < hi {
+                Err((addr, what.to_string()))
+            } else {
+                Ok(())
+            }
+        };
+        let mut visited = rustc_hash::FxHashSet::default();
+        let mut count = 0usize;
+        let mut roots: Vec<Ref<'_>> = Vec::new();
+        for id in 0..self.fns.len() {
+            let f = &self.fns[id];
+            roots.push(f.name.erase());
+            if let Some(p) = f.code {
+                check_ptr(p as *const Prog as usize, "Rt::fns[].code")?;
+                check_ptr(p.ops.as_ptr() as usize, "Prog::ops")?;
+                check_ptr(p.args.as_ptr() as usize, "Prog::args")?;
+                check_ptr(p.tables.as_ptr() as usize, "Prog::tables")?;
+                for op in &p.ops {
+                    match *op {
+                        Op::Val { v, .. } | Op::ValRet { v } => {
+                            if v != 0 && (v & 1) == 0 {
+                                check_ptr(v as usize, "Prog::ops Val")?;
+                                roots.push(Ref::from_word(v));
+                            }
+                        }
+                        Op::ValPair { first, second, .. } => {
+                            if first != 0 && (first & 1) == 0 {
+                                check_ptr(first as usize, "Prog::ops ValPair.first")?;
+                                roots.push(Ref::from_word(first));
+                            }
+                            if second != 0 && (second & 1) == 0 {
+                                check_ptr(second as usize, "Prog::ops ValPair.second")?;
+                                roots.push(Ref::from_word(second));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            match self.entry.get(id) {
+                Entry::Ir(p) => {
+                    check_ptr(p as *const Prog as usize, "Entry::Ir")?;
+                    check_ptr(p.ops.as_ptr() as usize, "Entry::Ir::ops")?;
+                    check_ptr(p.args.as_ptr() as usize, "Entry::Ir::args")?;
+                    check_ptr(p.tables.as_ptr() as usize, "Entry::Ir::tables")?;
+                }
+                Entry::Const(w) | Entry::ConstShared(w) => {
+                    if w != 0 && (w & 1) == 0 {
+                        check_ptr(w as usize, "Entry::Const")?;
+                        roots.push(Ref::from_word(w));
+                    }
+                }
+                _ => {}
+            }
+            count += 1;
+        }
+        check_ptr(self.calls.as_ptr() as usize, "Rt::calls")?;
+        check_ptr(self.init_order.as_ptr() as usize, "Rt::init_order")?;
+        check_ptr(self.init_origins.as_ptr() as usize, "Rt::init_origins")?;
+        count += crate::obj::check_graph_outside_range(&roots, lo, hi, &mut visited)
+            .map_err(|(addr, label)| (addr, label.to_string()))?;
+        Ok(count)
+    }
 }
 
 #[cfg(test)]

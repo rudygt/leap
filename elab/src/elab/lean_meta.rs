@@ -3352,6 +3352,18 @@ pub fn note_inherited_images() {
     }
 }
 
+/// Nightly / M1 invariant check (`LEAP_CHECK_ROOTS=1`): traverse the lane-visible meta runtime
+/// (`Rt` functions, prepared `Prog`s, cached constants, and reachable Lean object graphs) and fail
+/// if any pointer lies inside the pre-fork zygote-private range `[lo, hi)`.
+pub fn check_lane_roots(lo: usize, hi: usize) -> Result<usize, (usize, String)> {
+    let Some(meta) = Meta::<crate::meta::Meta>::enter_alone() else { return Ok(0) };
+    let meta_ptr = (&*meta as *const Meta<crate::meta::Meta>) as usize;
+    if meta_ptr >= lo && meta_ptr < hi {
+        return Err((meta_ptr, "lean_meta::Meta".into()));
+    }
+    meta.rt.check_no_ptrs_in_range(lo, hi)
+}
+
 /// Number of unverified externs currently recorded in the meta runtime.
 pub fn externs_reached_len() -> usize {
     Meta::<crate::meta::Meta>::enter_alone().map_or(0, |meta| meta.rt.externs_reached.len())

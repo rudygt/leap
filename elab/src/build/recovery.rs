@@ -424,6 +424,26 @@ struct LaneProcess {
     done: Option<std::io::PipeReader>,
 }
 
+fn log_zygote_memory(forks: u64) {
+    let (mut rss_kib, mut anon_kib) = (0u64, 0u64);
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                rss_kib = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            } else if let Some(rest) = line.strip_prefix("RssAnon:") {
+                anon_kib = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            }
+        }
+    }
+    let pub_mib = leap_sys::allocator::pub_used_bytes() as f64 / (1024.0 * 1024.0);
+    let priv_mib = leap_sys::allocator::priv_used_bytes() as f64 / (1024.0 * 1024.0);
+    eprintln!(
+        "[zygote-mem] forks={forks} rss_mib={:.2} anon_mib={:.2} pub_mib={pub_mib:.2} priv_mib={priv_mib:.2}",
+        rss_kib as f64 / 1024.0,
+        anon_kib as f64 / 1024.0,
+    );
+}
+
 /// Whether this process is a lane forked by [`fork_lanes`].
 pub(crate) fn in_lane() -> bool { IN_LANE.load(std::sync::atomic::Ordering::Relaxed) }
 
@@ -538,6 +558,9 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                 zygote_after_fork_parent();
                 drop(done_write);
                 running.insert(pid, LaneProcess { lane: i, pidfd, done: Some(done_read) });
+                if attempt_id % 1000 == 0 {
+                    log_zygote_memory(attempt_id);
+                }
                 None
             }
         }
@@ -622,8 +645,10 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
         // Every lane between processes with none ready, or ended for good: what is left unpublished, no lane can build.
         // The processes that said they are done are reaped first.
         if running.is_empty() && leaving.is_empty() {
+            if next_attempt_id > 1 {
+                log_zygote_memory(next_attempt_id - 1);
+            }
             if leap_sys::write_watch::mode().watch_zygote() {
-                eprintln!("[pub-arena] used={:.2} MiB", leap_sys::allocator::pub_used_bytes() as f64 / (1024.0 * 1024.0));
                 leap_sys::write_watch::finish_and_append_jsonl(&zygote_watch_log, "zygote", "zygote", "normal");
             }
             zygote.emit_progress();

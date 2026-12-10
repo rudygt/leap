@@ -139,6 +139,7 @@ static STATE_PTR: AtomicPtr<WatchState> = AtomicPtr::new(std::ptr::null_mut());
 static MAIN_ALT_LO: AtomicUsize = AtomicUsize::new(0);
 static MAIN_ALT_HI: AtomicUsize = AtomicUsize::new(0);
 static MAIN_FS_BASE: AtomicUsize = AtomicUsize::new(0);
+static STATIC_TLS_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
 fn zygote_active_fast() -> bool {
@@ -273,6 +274,9 @@ pub fn register_current_thread() {
     let fs = current_fs_base();
     if fs != 0 {
         MAIN_FS_BASE.store(fs, Ordering::Release);
+    }
+    if STATIC_TLS_BYTES.load(Ordering::Acquire) == 0 {
+        STATIC_TLS_BYTES.store(crate::allocator::static_tls_bytes(), Ordering::Release);
     }
 }
 
@@ -533,7 +537,11 @@ fn collect_excluded_intervals(state: &WatchState, state_lo: usize, state_hi: usi
     if main_alt_hi > main_alt_lo {
         ex.push((main_alt_lo, main_alt_hi));
     }
-    let tls_below = crate::allocator::static_tls_bytes();
+    let mut tls_below = STATIC_TLS_BYTES.load(Ordering::Acquire);
+    if tls_below == 0 {
+        tls_below = crate::allocator::static_tls_bytes();
+        STATIC_TLS_BYTES.store(tls_below, Ordering::Release);
+    }
     for fs in [current_fs_base(), MAIN_FS_BASE.load(Ordering::Acquire)] {
         if fs != 0 {
             // Exact static TLS below `fs_base` (sum of ELF `PT_TLS` `p_memsz`, page-rounded) plus
@@ -619,12 +627,22 @@ fn prepared_submap_slice(span_lo: usize, span_hi: usize) -> (usize, usize) {
     (sub_lo, sub_hi)
 }
 
+fn is_pthread_cached_stack(guard_len: usize, vma_len: usize) -> bool {
+    guard_len == PAGE_SIZE
+        && matches!(
+            vma_len,
+            0x1f_f000 | 0x20_0000 | 0x20_1000 | 0x7f_f000 | 0x80_0000 | 0x80_1000
+        )
+}
+
 fn scan_rw_vmas(exe_str: Option<&str>) -> (Vec<WatchedRange>, usize, usize) {
     let maps = std::fs::read_to_string("/proc/self/maps").expect("/proc/self/maps");
     let mut raw = Vec::with_capacity(256);
     let mut excluded_vmas = 0usize;
     let mut excluded_bytes = 0usize;
     let mut prev_dso_rw_end = 0usize;
+    let mut prev_guard_end = 0usize;
+    let mut prev_guard_len = 0usize;
 
     for line in maps.lines() {
         let mut parts = line.split_whitespace();
@@ -638,16 +656,29 @@ fn scan_rw_vmas(exe_str: Option<&str>) -> (Vec<WatchedRange>, usize, usize) {
         let (Ok(start), Ok(end)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)) else {
             continue;
         };
-        if perms != "rw-p" {
+        let len = end.saturating_sub(start);
+        if perms == "---p" && path.is_empty() {
+            prev_guard_end = end;
+            prev_guard_len = len;
             prev_dso_rw_end = 0;
             continue;
         }
-        let len = end.saturating_sub(start);
+        if perms != "rw-p" {
+            prev_guard_end = 0;
+            prev_guard_len = 0;
+            prev_dso_rw_end = 0;
+            continue;
+        }
+        let guard_len = if start == prev_guard_end { prev_guard_len } else { 0 };
+        prev_guard_end = 0;
+        prev_guard_len = 0;
         let is_dso_file = !path.is_empty() && !path.starts_with('[') && is_dso_or_exe(path, exe_str);
         let is_adjacent_bss = path.is_empty() && start == prev_dso_rw_end;
         prev_dso_rw_end = if is_dso_file { end } else { 0 };
 
-        if matches!(path, "[stack]" | "[vvar]" | "[vdso]" | "[vsyscall]" | "[vvar_vclock]") {
+        if matches!(path, "[stack]" | "[vvar]" | "[vdso]" | "[vsyscall]" | "[vvar_vclock]")
+            || (path.is_empty() && is_pthread_cached_stack(guard_len, len))
+        {
             excluded_vmas += 1;
             excluded_bytes += len;
             continue;
@@ -1276,5 +1307,15 @@ mod tests {
         // Partial middle span (16 MiB = 256 slices starting at slice 100) -> [800, 2848).
         let base = 0x2000_0000usize + (100 << 16);
         assert_eq!(prepared_submap_slice(base, base + (256 << 16)), (800, 2848));
+    }
+
+    #[test]
+    fn pthread_cached_stack_filter_is_exact() {
+        assert!(is_pthread_cached_stack(PAGE_SIZE, 0x20_0000));
+        assert!(is_pthread_cached_stack(PAGE_SIZE, 0x80_0000));
+        assert!(!is_pthread_cached_stack(0, 0x20_0000));
+        assert!(!is_pthread_cached_stack(PAGE_SIZE * 2, 0x20_0000));
+        assert!(!is_pthread_cached_stack(PAGE_SIZE, 0x40_0000));
+        assert!(!is_pthread_cached_stack(PAGE_SIZE, 0x1_0000));
     }
 }

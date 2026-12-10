@@ -902,7 +902,7 @@ fn carve(f: &mut Free, sz: usize) -> O {
     // initialized with a `Chunk` header at offset 0, and carved sequentially up to `f.end`.
     unsafe {
         if (f.end as usize) - (f.next as usize) < sz {
-            if !f.next.is_null() {
+            if !f.next.is_null() && !leap_sys::allocator::zygote_routing() {
                 (**f.chunks.last().expect("current small-object chunk")).used =
                     f.next as usize - (f.end as usize - chunk_size) - CHUNK_HEADER;
             }
@@ -5670,6 +5670,73 @@ impl ExternalEntry {
     }
 }
 
+/// Traverse every Lean object reachable from `roots` and check that no heap object pointer,
+/// owned `External` payload pointer, or `BigInt` backing allocation lies inside `[lo, hi)`.
+/// Returns the number of distinct heap objects visited, or `Err((bad_addr, label))` on the first violation.
+pub fn check_graph_outside_range(
+    roots: &[Ref<'_>],
+    lo: usize,
+    hi: usize,
+    visited: &mut rustc_hash::FxHashSet<usize>,
+) -> Result<usize, (usize, &'static str)> {
+    if lo == 0 || lo >= hi {
+        return Ok(0);
+    }
+    let in_bad = |addr: usize| addr >= lo && addr < hi;
+    let mut work: Vec<Ref<'_>> = Vec::with_capacity(roots.len().max(16));
+    work.extend_from_slice(roots);
+    let mut checked = 0usize;
+    while let Some(r) = work.pop() {
+        if r.is_scalar() {
+            continue;
+        }
+        let addr = r.raw() as usize;
+        if addr == 0 {
+            continue;
+        }
+        if in_bad(addr) {
+            return Err((addr, "Lean Obj"));
+        }
+        if !visited.insert(addr) {
+            continue;
+        }
+        checked += 1;
+        match r.graph_node() {
+            GraphNode::Compound(fields) => {
+                for &f in fields {
+                    if !f.is_scalar() {
+                        work.push(f);
+                    }
+                }
+            }
+            GraphNode::Thunk => {
+                if let Some(v) = r.thunk_value_ref() {
+                    work.push(v);
+                }
+            }
+            GraphNode::Task => {
+                if let Some(v) = r.task_result() {
+                    work.push(v);
+                }
+            }
+            GraphNode::External => {
+                if let Some((_, data)) = r.external_word()
+                    && in_bad(data)
+                {
+                    return Err((data, "External payload"));
+                }
+                for i in 0..4 {
+                    if let Some(f) = r.external_field(i) {
+                        work.push(f);
+                    }
+                }
+            }
+            GraphNode::Leaf | GraphNode::Promise | GraphNode::Ref => {}
+        }
+    }
+    Ok(checked)
+}
+
 #[cfg(test)]
 mod lane_overlay_tests {
     use super::*;
@@ -5716,5 +5783,23 @@ mod lane_overlay_tests {
         let results: Vec<usize> = handles.into_iter().map(|h| h.join().unwrap()).collect();
         assert_eq!(results, vec![777, 777]);
         assert_eq!(evals.load(Ordering::SeqCst), 1, "persistent thunk must evaluate exactly once");
+    }
+
+    #[test]
+    fn check_graph_outside_range_detects_nested_obj_and_external_payload() {
+        let leaf = Obj::ctor(0, [], 8);
+        let leaf_addr = leaf.raw() as usize;
+        let outer = Obj::ctor(0, [leaf], 0);
+        let mut visited = rustc_hash::FxHashSet::default();
+        assert!(check_graph_outside_range(&[outer.borrow()], leaf_addr, leaf_addr + 64, &mut visited).is_err());
+
+        visited.clear();
+        let fake_priv = 0x7000_1234_0000usize;
+        let ext = Obj::external_word(1, fake_priv + 16);
+        let wrap = Obj::ctor(0, [ext], 0);
+        assert_eq!(
+            check_graph_outside_range(&[wrap.borrow()], fake_priv, fake_priv + 4096, &mut visited),
+            Err((fake_priv + 16, "External payload")),
+        );
     }
 }

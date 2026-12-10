@@ -15,6 +15,7 @@ unsafe extern "C" {
     safe fn leap_allocator_pub_base() -> usize;
     safe fn leap_allocator_pub_size() -> usize;
     safe fn leap_allocator_pub_used() -> usize;
+    safe fn leap_allocator_priv_used() -> usize;
     safe fn leap_allocator_pub_sealed() -> usize;
     safe fn leap_allocator_priv_alloc(size: usize, align: usize) -> *mut u8;
     safe fn leap_allocator_priv_zalloc(size: usize, align: usize) -> *mut u8;
@@ -218,6 +219,20 @@ pub fn is_priv_ptr(ptr: *const u8) -> bool {
     let base = PRIV_BASE.load(Ordering::Relaxed);
     let size = PRIV_SIZE.load(Ordering::Relaxed);
     base != 0 && (ptr as usize).wrapping_sub(base) < size
+}
+
+/// Fast-path check whether `ptr` lies in the pre-fork zygote-private `PROT_NONE` range (in a lane).
+#[inline(always)]
+pub fn is_old_priv_ptr(ptr: *const u8) -> bool {
+    let lo = OLD_PRIV_BASE.load(Ordering::Relaxed);
+    let hi = OLD_PRIV_END.load(Ordering::Relaxed);
+    let a = ptr as usize;
+    lo != 0 && a >= lo && a < hi
+}
+
+/// Bytes consumed from the zygote-private arena (`MADV_DONTFORK`).
+pub fn priv_used_bytes() -> usize {
+    leap_allocator_priv_used()
 }
 
 /// Fast-path check whether `ptr` belongs to the append-only publish arena.

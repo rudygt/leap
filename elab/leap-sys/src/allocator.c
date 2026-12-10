@@ -431,6 +431,11 @@ size_t leap_allocator_pub_used(void) {
     return ((PrivState*)priv_base)->pub_cursor - pub_base;
 }
 
+size_t leap_allocator_priv_used(void) {
+    if (priv_base == 0) return 0;
+    return ((PrivState*)priv_base)->cursor - priv_base;
+}
+
 uintptr_t leap_allocator_pub_sealed(void) {
     if (priv_base == 0) return pub_base;
     return ((PrivState*)priv_base)->pub_sealed;
