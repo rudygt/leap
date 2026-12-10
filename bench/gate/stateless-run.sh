@@ -327,6 +327,13 @@ EOF
         ws=${ws#:}
         local ref git_root shared_ml
         read -r ref git_root shared_ml < <(mathlib_ws_info "$ws")
+        if [ -n "$ws" ] && [ -d "$src/$ws/.lake/packages/mathlib" ] && [ -d "$src/projects/CompPoly/.lake/packages/mathlib" ]; then
+          if [ "$(git -C "$src/$ws/.lake/packages/mathlib" rev-parse HEAD 2>/dev/null)" = "$(git -C "$src/projects/CompPoly/.lake/packages/mathlib" rev-parse HEAD 2>/dev/null)" ]; then
+            shared_ml=1
+          else
+            shared_ml=0
+          fi
+        fi
         local paths=()
         paths+=("$git_root")
         [ "$ref" = mathlib ] || { paths+=("verif-elab/${ref}-env" "parse/stock/${ref}/export.jsonl"); }
