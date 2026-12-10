@@ -4,194 +4,38 @@
 //! structural `blake3` fingerprint of the Lean IR declaration it replaces; if a dependency changes,
 //! leap automatically falls back to running the dependency's own Lean IR.
 
-use super::env::{self, Env};
 use super::handles;
 use super::phm;
-use super::terms::queries::{name_tree_insert, name_tree_value, tree_leaf};
+use super::terms::queries::name_tree_insert_prim;
 use super::MetaHost;
 type H<C> = MetaHost<C>;
 use crate::core::Core;
 use crate::expr::{E, Expr};
 use lean_rt::interp::Rt;
-use lean_rt::name::{NameKey, NameMap, NameRef, mix_hash};
-use lean_rt::obj::{Any, Identity, Obj, Ref};
-use lean_rt::views::{self as lean, LocalContext, TreeImpl};
+use lean_rt::name::mix_hash;
+use lean_rt::obj::Ref;
+use lean_rt::views::{self as lean, LocalContext};
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
-pub const NAME_MAP_FIND_NAME: &str = "Lean.NameMapExtension.find?._redArg";
-pub const NAME_MAP_LAM0_NAME: &str = "Lean.registerNameMapExtension._redArg._lam_0";
-pub const NAME_MAP_LAM3_NAME: &str = "Lean.registerNameMapExtension._redArg._lam_3";
-pub const AESOP_HAS_UNKNOWN_FVAR_NAME: &str =
+const INSERT_NAME: &str = "Std.DTreeMap.Internal.Impl.insert._at_.Lean.registerNameMapExtension.spec_0._redArg";
+const AESOP_HAS_UNKNOWN_FVAR_NAME: &str =
     "_private.Lean.Expr.0.Lean.Expr.hasAnyFVar.visit._at_._private.Aesop.RuleTac.GoalDiff.0.Aesop.hasUnknownFVar.spec_0";
 
 /// Pinned structural IR hashes (`lean_rt::interp::decl_hash`) for the exact Batteries / Aesop versions supported.
-const HASH_NAME_MAP_FIND: [u8; 32] = [217, 74, 248, 160, 178, 146, 146, 178, 159, 110, 201, 32, 216, 42, 42, 6, 164, 90, 6, 210, 64, 55, 188, 196, 38, 65, 156, 69, 115, 149, 40, 146];
-const HASH_NAME_MAP_LAM0: [u8; 32] = [199, 214, 138, 136, 142, 169, 232, 130, 113, 120, 48, 202, 233, 162, 161, 205, 245, 157, 49, 16, 97, 225, 118, 144, 232, 82, 44, 137, 72, 62, 2, 221];
-const HASH_NAME_MAP_LAM3: [u8; 32] = [201, 223, 25, 253, 156, 78, 166, 215, 33, 121, 170, 48, 15, 238, 206, 214, 218, 104, 145, 185, 45, 0, 251, 228, 164, 25, 71, 129, 170, 86, 183, 244];
+const HASH_INSERT: [u8; 32] = [
+    0x2a, 0x72, 0x12, 0xfa, 0x91, 0x02, 0xc9, 0x02, 0x01, 0xf1, 0x2a, 0xfe, 0xab, 0xc7, 0x4f, 0xca,
+    0x14, 0x00, 0x94, 0x28, 0x51, 0x14, 0x31, 0x5e, 0xfb, 0x34, 0x2a, 0x66, 0x82, 0xe3, 0xc6, 0xa1,
+];
 const HASH_AESOP_HAS_UNKNOWN_FVAR: [u8; 32] = [182, 236, 191, 120, 220, 51, 87, 8, 231, 230, 82, 39, 126, 53, 93, 190, 185, 92, 82, 223, 69, 185, 180, 125, 65, 109, 158, 116, 114, 171, 27, 187];
 
-/// A closure may be interpreted from its captures only while its runtime ID still names the checked body.
-struct VerifiedClosure {
-    id: u32,
-    body: Obj<lean::IrDecl>,
-}
-
-impl VerifiedClosure {
-    fn find<C: Core>(rt: &Rt<H<C>>, name: &str, expected: [u8; 32]) -> Option<Self> {
-        let id = rt.find_str(name)?;
-        let body = rt.fns[id as usize].head.as_ref()?.source()?;
-        (lean_rt::interp::decl_hash(body) == expected).then(|| Self { id, body: body.to_owned() })
-    }
-
-    fn current<C: Core>(&self, rt: &Rt<H<C>>) -> Option<u32> {
-        if self.id as usize >= rt.fns.len() { return None; }
-        let head = rt.fns[self.id as usize].head.as_ref()?;
-        (head.source_addr() == self.body.borrow().addr()).then_some(self.id)
-    }
-}
-
-#[derive(Default)]
-pub(super) struct DepFnIds {
-    entries: Option<(Option<VerifiedClosure>, Option<VerifiedClosure>)>,
-}
-
-impl DepFnIds {
-    pub(super) fn clear(&mut self) {
-        self.entries = None;
-    }
-
-    fn resolve<C: Core>(rt: &mut Rt<H<C>>) -> (Option<u32>, Option<u32>) {
-        if rt.host.exts.dep_fn_ids.entries.is_none() {
-            rt.host.exts.dep_fn_ids.entries = Some((
-                VerifiedClosure::find(rt, NAME_MAP_LAM0_NAME, HASH_NAME_MAP_LAM0),
-                VerifiedClosure::find(rt, NAME_MAP_LAM3_NAME, HASH_NAME_MAP_LAM3),
-            ));
-        }
-        let (add, imported) = rt.host.exts.dep_fn_ids.entries.as_ref().unwrap();
-        (add.as_ref().and_then(|f| f.current(rt)), imported.as_ref().and_then(|f| f.current(rt)))
-    }
-}
-
 pub(super) fn register<C: Core>(rt: &mut Rt<H<C>>) {
-    rt.over_typed_if_matches(NAME_MAP_FIND_NAME, HASH_NAME_MAP_FIND, name_map_ext_find::<C>());
-    rt.over_typed_if_matches(NAME_MAP_LAM3_NAME, HASH_NAME_MAP_LAM3, name_map_ext_build_tree::<C>());
+    rt.over_typed_if_matches(INSERT_NAME, HASH_INSERT, name_tree_insert_prim::<C>().typed());
     rt.over_typed_if_matches(
         AESOP_HAS_UNKNOWN_FVAR_NAME,
         HASH_AESOP_HAS_UNKNOWN_FVAR,
         aesop_has_unknown_fvar::<C>(),
     );
-}
-
-/// Look up `key` in a `NameMapExtension` thunk without forcing the imported `NameMap` RB-tree thunk.
-fn lookup_name_map_thunk<C: Core>(
-    rt: &mut Rt<H<C>>,
-    mut thunk: Ref<'_>,
-    key: Ref<'_, lean::Name>,
-    lam0: Option<u32>,
-    lam3: Option<u32>,
-) -> Option<Obj> {
-    let mut hops = 0usize;
-    loop {
-        if let Some(val) = thunk.thunk_value_ref() {
-            let tree = val.downcast::<TreeImpl<lean::Name, Any>>().ok()?;
-            return Some(
-                name_tree_value(tree, key)
-                    .map_or_else(Obj::none, |v| Obj::some(v.to_owned()))
-                    .erase(),
-            );
-        }
-        let closure = thunk.thunk_closure_ref()?;
-        let (fun_id, captures) = closure.closure_captures()?;
-        if Some(fun_id) == lam0 && captures.len() == 2 {
-            let pair = captures[0];
-            let k = pair.field(0).downcast::<lean::Name>().ok()?;
-            if lean_rt::name::eq(k, key) {
-                return Some(Obj::some(pair.field(1).to_owned()).erase());
-            }
-            thunk = captures[1];
-            hops += 1;
-            if hops > 4096 {
-                return None;
-            }
-            continue;
-        }
-        if Some(fun_id) == lam3 && captures.len() == 1 {
-            let arr = captures[0];
-            let arr_id = arr.id();
-            if let Some(entry) = rt.host.exts.name_map_ext_cache.get(&arr_id) {
-                return Some(
-                    entry
-                        .1
-                        .get(&NameRef(key))
-                        .map_or_else(Obj::none, |v| Obj::some(v.clone()))
-                        .erase(),
-                );
-            }
-            let outer_n = arr.array_size();
-            let mut total = 0usize;
-            for i in 0..outer_n {
-                total += arr.array_get(i).array_size();
-            }
-            let mut map: NameMap<Obj> = NameMap::with_capacity_and_hasher(total, Default::default());
-            for i in 0..outer_n {
-                let inner = arr.array_get(i);
-                let inner_n = inner.array_size();
-                for j in 0..inner_n {
-                    let pair = inner.array_get(j);
-                    let k = pair.field(0).downcast::<lean::Name>().ok()?;
-                    map.insert(NameKey::of(k), pair.field(1).to_owned());
-                }
-            }
-            let res = map
-                .get(&NameRef(key))
-                .map_or_else(Obj::none, |v| Obj::some(v.clone()))
-                .erase();
-            rt.host.exts.name_map_ext_cache.insert(arr_id, (Identity::new(arr.to_owned()), map));
-            return Some(res);
-        }
-        return None;
-    }
-}
-
-lean_rt::prim! {
-    /// Batteries `Lean.NameMapExtension.find?._redArg (ext, env, name)`.
-    fn name_map_ext_find[C: Core](rt: H<C>, ext: Ref, env: Obj, name: Ref) -> Obj {
-        let checked_env = Env::resolve(rt, env.borrow())?;
-        let async_mode = ext.field(0).field(2);
-        if !async_mode.is_scalar() || env::lean_states(checked_env.exts()) {
-            return rt.fallback_fn((ext, env, name));
-        }
-        let Ok(key) = name.downcast::<lean::Name>() else {
-            return rt.fallback_fn((ext, env, name));
-        };
-        let (lam0, lam3) = DepFnIds::resolve(rt);
-        let thunk_obj = env::with_simple_state(rt, ext, checked_env, async_mode, |s| Ok(s.to_owned()))?;
-        if let Some(res) = lookup_name_map_thunk(rt, thunk_obj.borrow(), key, lam0, lam3) {
-            return Ok(res);
-        }
-        rt.fallback_fn((ext, env, name))
-    }
-}
-
-lean_rt::prim! {
-    /// Batteries `Lean.registerNameMapExtension._redArg._lam_3 (arr, unit)`: build Lean `NameMap` in Rust.
-    fn name_map_ext_build_tree[C: Core](rt: H<C>, arr: Ref, unit: Obj) -> Obj {
-        let mut tree: Obj<TreeImpl<lean::Name, Any>> = tree_leaf();
-        let outer_n = arr.array_size();
-        for i in 0..outer_n {
-            let inner = arr.array_get(i);
-            let inner_n = inner.array_size();
-            for j in 0..inner_n {
-                let pair = inner.array_get(j);
-                let Ok(k) = pair.field(0).downcast::<lean::Name>() else {
-                    return rt.fallback_fn((arr, unit));
-                };
-                tree = name_tree_insert(tree, k.to_owned(), pair.field(1).to_owned())?;
-            }
-        }
-        Ok(tree.erase())
-    }
 }
 
 #[inline(always)]
@@ -328,7 +172,9 @@ lean_rt::prim! {
 mod tests {
     use super::*;
     use crate::elab::lean_meta::lend::Lend;
+    use crate::elab::lean_meta::env;
     use lean_rt::images::Images;
+    use lean_rt::obj::{Any, Obj};
     use lean_rt::typed::Value;
     use std::path::PathBuf;
 
