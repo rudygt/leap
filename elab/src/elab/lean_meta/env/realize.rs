@@ -172,7 +172,7 @@ pub(super) struct View {
     frames_epoch: usize,
     forwarded_prefix: Option<usize>,
     forwarded_exts: Option<State>,
-    added_at: BoundConstants,
+    added_at: BoundRef,
     consts: FxHashMap<u32, (super::ConstVersion, State)>,
     dependency_layer: usize,
     layers_ready: bool,
@@ -215,6 +215,41 @@ impl Clone for View {
 }
 
 
+/// A view's bound constants: its own, or the zygote's kept snapshot of the module's ([`Exts::kept_bound`]), held by
+/// reference so that capturing a view counts nothing on a page a lane maps.
+#[derive(Clone)]
+pub(super) enum BoundRef {
+    Own(BoundConstants),
+    Kept(&'static BoundConstants),
+}
+
+impl Default for BoundRef {
+    fn default() -> Self { Self::Own(BoundConstants::default()) }
+}
+
+impl std::ops::Deref for BoundRef {
+    type Target = BoundConstants;
+    fn deref(&self) -> &BoundConstants {
+        match self {
+            Self::Own(b) => b,
+            Self::Kept(b) => b,
+        }
+    }
+}
+
+/// A change of kept bound constants changes a copy of them, the module's own from then on.
+impl std::ops::DerefMut for BoundRef {
+    fn deref_mut(&mut self) -> &mut BoundConstants {
+        if let Self::Kept(kept) = *self {
+            *self = Self::Own(kept.clone());
+        }
+        match self {
+            Self::Own(b) => b,
+            Self::Kept(_) => unreachable!("a kept snapshot made the module's own"),
+        }
+    }
+}
+
 impl View {
     fn take(exts: &mut Exts) -> Self {
         let mut view = Self::default();
@@ -233,7 +268,11 @@ impl View {
     /// restored view, and the caller keeps its warmed caches.
     pub(super) fn capture(exts: &Exts) -> Self {
         Self {
-            base: exts.base.clone(), envs: Default::default(), current_epoch: exts.current_epoch, frames_epoch: exts.frames_epoch, forwarded_prefix: exts.forwarded_prefix, forwarded_exts: exts.forwarded_exts.clone(), added_at: exts.added_at.clone(),
+            base: exts.base.clone(), envs: Default::default(), current_epoch: exts.current_epoch, frames_epoch: exts.frames_epoch, forwarded_prefix: exts.forwarded_prefix, forwarded_exts: exts.forwarded_exts.clone(), added_at: if crate::shared::in_zygote_mode() && leap_sys::allocator::zygote_routing() {
+                BoundRef::Kept(exts.kept_bound())
+            } else {
+                exts.added_at.clone()
+            },
             consts: Default::default(), dependency_layer: exts.dependency_layer, layers_ready: exts.layers_ready,
             main_module: exts.main_module, order: exts.order.clone(), scoped_dependency_layer: exts.scoped_dependency_layer,
             scoped_entries_layer: exts.scoped_entries_layer, scope_log: exts.scope_log.clone(), scope_seen: exts.scope_seen.clone(),
