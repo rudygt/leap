@@ -9,6 +9,7 @@ use super::env::{self, Env};
 use super::handles::tags::{FORALL, LAM};
 use super::lcnf::{
     code_size_le, decl_is_cases_on_param, instantiate_pure_code_levels,
+    instantiate_pure_fun_decl_levels, instantiate_pure_let_value_levels,
     instantiate_pure_params_levels, is_lc_erased_expr, is_name_simple, name_ends_with_override,
     pure_let_decl_eq,
 };
@@ -1694,6 +1695,169 @@ impl<'a> SimpRunner<'a> {
                 }
                 LcnfCodeView::Unreach(u) => {
                     self.mark_used_type(rt, u.type_())?;
+                }
+                _ => {}
+            }
+            let Some(next) = stack.pop() else { return Ok(()) };
+            cur = next;
+        }
+    }
+
+    fn collect_fvars_type<C: Core>(
+        &mut self,
+        rt: &mut Rt<MetaHost<C>>,
+        out: &mut FVarSet,
+        e: Ref<'_, Expr>,
+    ) -> R<()> {
+        if !has_fvar(rt, e)? {
+            return Ok(());
+        }
+        self.visited_exprs.clear();
+        let mut stack: SmallVec<[Ref<'_, Expr>; 16]> = SmallVec::new();
+        let mut cur = e;
+        loop {
+            if has_fvar(rt, cur)? && self.visited_exprs.insert(cur.id()) {
+                match cur.view(rt)? {
+                    ExprView::Fvar(f) => {
+                        out.insert(f.fvar_id(rt)?);
+                    }
+                    ExprView::App(a) => {
+                        stack.push(a.arg(rt)?);
+                        cur = a.fn_(rt)?;
+                        continue;
+                    }
+                    ExprView::ForallE(f) => {
+                        stack.push(f.body(rt)?);
+                        cur = f.binder_type(rt)?;
+                        continue;
+                    }
+                    ExprView::Lam(l) => {
+                        stack.push(l.body(rt)?);
+                        cur = l.binder_type(rt)?;
+                        continue;
+                    }
+                    ExprView::Mdata(m) => {
+                        cur = m.expr(rt)?;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            let Some(next) = stack.pop() else { return Ok(()) };
+            cur = next;
+        }
+    }
+
+    fn collect_fvars_arg<C: Core>(
+        &mut self,
+        rt: &mut Rt<MetaHost<C>>,
+        out: &mut FVarSet,
+        arg: Ref<'_, LcnfArg>,
+    ) -> R<()> {
+        match arg.view() {
+            LcnfArgView::Fvar(f) => {
+                out.insert(f.fvar_id());
+                Ok(())
+            }
+            LcnfArgView::Type(t) => self.collect_fvars_type(rt, out, t.expr()),
+            LcnfArgView::Erased => Ok(()),
+        }
+    }
+
+    fn collect_fvars_let_decl<C: Core>(
+        &mut self,
+        rt: &mut Rt<MetaHost<C>>,
+        out: &mut FVarSet,
+        d: Ref<'_, LcnfLetDecl>,
+    ) -> R<()> {
+        self.collect_fvars_type(rt, out, d.type_())?;
+        match d.value().view() {
+            LcnfLetValueView::Fvar(f) => {
+                out.insert(f.fvar_id());
+                for a in f.args().iter() {
+                    self.collect_fvars_arg(rt, out, a)?;
+                }
+            }
+            LcnfLetValueView::Const(c) => {
+                for a in c.args().iter() {
+                    self.collect_fvars_arg(rt, out, a)?;
+                }
+            }
+            LcnfLetValueView::Proj(p) => {
+                out.insert(p.struct_());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn collect_fvars_fun_decl<C: Core>(
+        &mut self,
+        rt: &mut Rt<MetaHost<C>>,
+        out: &mut FVarSet,
+        fd: Ref<'_, LcnfFunDecl>,
+    ) -> R<()> {
+        self.collect_fvars_type(rt, out, fd.type_())?;
+        for p in fd.params().iter() {
+            self.collect_fvars_type(rt, out, p.type_())?;
+        }
+        let mut stack: SmallVec<[Ref<'_, LcnfCode>; 16]> = SmallVec::new();
+        let mut cur = fd.value();
+        loop {
+            match cur.view() {
+                LcnfCodeView::Let(c) => {
+                    self.collect_fvars_let_decl(rt, out, c.decl())?;
+                    cur = c.k();
+                    continue;
+                }
+                LcnfCodeView::Fun(c) => {
+                    let sub_fd = c.decl();
+                    self.collect_fvars_type(rt, out, sub_fd.type_())?;
+                    for p in sub_fd.params().iter() {
+                        self.collect_fvars_type(rt, out, p.type_())?;
+                    }
+                    stack.push(c.k());
+                    cur = sub_fd.value();
+                    continue;
+                }
+                LcnfCodeView::Jp(c) => {
+                    let sub_fd = c.decl();
+                    self.collect_fvars_type(rt, out, sub_fd.type_())?;
+                    for p in sub_fd.params().iter() {
+                        self.collect_fvars_type(rt, out, p.type_())?;
+                    }
+                    stack.push(c.k());
+                    cur = sub_fd.value();
+                    continue;
+                }
+                LcnfCodeView::Return(r) => {
+                    out.insert(r.fvar_id());
+                }
+                LcnfCodeView::Unreach(u) => {
+                    self.collect_fvars_type(rt, out, u.type_())?;
+                }
+                LcnfCodeView::Jmp(j) => {
+                    out.insert(j.fvar_id());
+                    for a in j.args().iter() {
+                        self.collect_fvars_arg(rt, out, a)?;
+                    }
+                }
+                LcnfCodeView::Cases(c) => {
+                    let cs = c.cases();
+                    self.collect_fvars_type(rt, out, cs.result_type())?;
+                    out.insert(cs.discr());
+                    for alt in cs.alts().iter() {
+                        match alt.view() {
+                            LcnfAltView::Alt(a) => {
+                                for p in a.params().iter() {
+                                    self.collect_fvars_type(rt, out, p.type_())?;
+                                }
+                                stack.push(a.code());
+                            }
+                            LcnfAltView::Default(a) => stack.push(a.code()),
+                            LcnfAltView::CtorAlt(a) => stack.push(a.code()),
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -3720,37 +3884,244 @@ impl<'a> SimpRunner<'a> {
                         erase_decls(self, None, &decls);
                         return Ok(None);
                     }
-                    let (inst_params, inst_code) =
-                        if us.borrow().uncons().is_some() && sig.level_params().uncons().is_some() {
-                            let ip = instantiate_pure_params_levels(rt, sig.params(), sig.level_params(), us.borrow())?;
-                            let ic = instantiate_pure_code_levels(rt, code_wrap.code(), sig.level_params(), us.borrow())?;
-                            (ip, ic)
-                        } else {
-                            (sig.params().to_owned(), code_wrap.code().to_owned())
-                        };
-                    let arg_vec: SmallVec<[Obj<LcnfArg>; 8]> = args.borrow().iter().map(|a| a.to_owned()).collect();
-                    let reduced = self.beta_reduce(rt, inst_params.borrow(), inst_code.borrow(), &arg_vec, true)?;
-                    let mut code_cur = reduced.borrow();
+                    // Scan the straight-line spine before any level instantiation or beta-reduction.
+                    enum Spine<'a> {
+                        Let(Ref<'a, LcnfLetDecl>),
+                        Fun(Ref<'a, LcnfFunDecl>),
+                    }
+                    let mut spine: SmallVec<[Spine<'_>; 32]> = SmallVec::new();
+                    let mut code_cur = code_wrap.code();
                     let ret_fv = loop {
                         match code_cur.view() {
                             LcnfCodeView::Let(x) => {
-                                decls.push(Obj::<LcnfCodeDecl>::let_(x.decl().to_owned()));
+                                spine.push(Spine::Let(x.decl()));
                                 code_cur = x.k();
                             }
                             LcnfCodeView::Fun(x) => {
-                                decls.push(Obj::<LcnfCodeDecl>::fun(x.decl().to_owned()));
+                                spine.push(Spine::Fun(x.decl()));
                                 code_cur = x.k();
                             }
-                            LcnfCodeView::Return(r) => break Some(r.fvar_id().to_owned()),
-                            _ => {
-                                erase_decls(self, Some(code_cur), &decls);
-                                break None;
-                            }
+                            LcnfCodeView::Return(r) => break Some(r.fvar_id()),
+                            _ => break None,
                         }
                     };
-                    let Some(next_fv) = ret_fv else {
+                    let Some(mut raw_fv) = ret_fv else {
+                        erase_decls(self, None, &decls);
                         return Ok(None);
                     };
+                    let mut spine_map: FVarMap<usize> = FVarMap::new();
+                    for (j, sp) in spine.iter().enumerate() {
+                        let fv = match *sp {
+                            Spine::Let(d) => d.fvar_id(),
+                            Spine::Fun(d) => d.fvar_id(),
+                        };
+                        spine_map.insert(fv.to_owned(), j);
+                    }
+                    // Follow projections directly on the raw spine before materializing anything.
+                    while !projs.is_empty() {
+                        let Some(&j) = spine_map.get(raw_fv) else {
+                            break;
+                        };
+                        match spine[j] {
+                            Spine::Let(ld) => match ld.value().view() {
+                                LcnfLetValueView::Proj(pp) => {
+                                    let Some(pidx) = pp.idx().to_machine::<usize>() else {
+                                        erase_decls(self, None, &decls);
+                                        return Err(SimpErr::BailToLean);
+                                    };
+                                    projs.push(pidx);
+                                    raw_fv = pp.struct_();
+                                }
+                                LcnfLetValueView::Const(c) => {
+                                    match env::ctor_num_params_in_env(rt, self.env.borrow(), c.decl_name())? {
+                                        Some(Some(num_params)) => {
+                                            let Some(proj_i) = projs.pop() else {
+                                                erase_decls(self, None, &decls);
+                                                return Err(SimpErr::BailToLean);
+                                            };
+                                            let arg_idx = num_params + proj_i;
+                                            if arg_idx >= c.args().len() {
+                                                erase_decls(self, None, &decls);
+                                                return Err(SimpErr::BailToLean);
+                                            }
+                                            match c.args().get(arg_idx).unwrap().view() {
+                                                LcnfArgView::Fvar(fv) => {
+                                                    raw_fv = fv.fvar_id();
+                                                }
+                                                LcnfArgView::Erased | LcnfArgView::Type(_) => {
+                                                    if projs.is_empty() {
+                                                        let aux = self.overlay.mk_let_decl_erased(rt)?;
+                                                        let fv = aux.borrow().fvar_id().to_owned();
+                                                        decls.push(Obj::<LcnfCodeDecl>::let_(aux));
+                                                        return Ok(Some((decls, fv)));
+                                                    } else {
+                                                        erase_decls(self, None, &decls);
+                                                        return Ok(None);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Some(None) => break,
+                                        None => {
+                                            erase_decls(self, None, &decls);
+                                            return Err(SimpErr::BailToLean);
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    erase_decls(self, None, &decls);
+                                    return Ok(None);
+                                }
+                            },
+                            Spine::Fun(_) => {
+                                erase_decls(self, None, &decls);
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    // Short-circuit if raw_fv is directly one of `decl`'s parameters.
+                    let mut param_hit: Option<usize> = None;
+                    for (pi, p) in sig.params().iter().enumerate() {
+                        let pfv = p.fvar_id();
+                        if pfv.same(raw_fv) || lean_rt::name::eq(pfv, raw_fv) {
+                            param_hit = Some(pi);
+                            break;
+                        }
+                    }
+                    if let Some(pi) = param_hit {
+                        match args.borrow().get(pi).unwrap().view() {
+                            LcnfArgView::Fvar(fv) => {
+                                let next_fv = fv.fvar_id().to_owned();
+                                if projs.is_empty() {
+                                    return Ok(Some((decls, next_fv)));
+                                }
+                                cur_fv = next_fv;
+                                continue;
+                            }
+                            LcnfArgView::Erased | LcnfArgView::Type(_) => {
+                                if projs.is_empty() {
+                                    let aux = self.overlay.mk_let_decl_erased(rt)?;
+                                    let fv = aux.borrow().fvar_id().to_owned();
+                                    decls.push(Obj::<LcnfCodeDecl>::let_(aux));
+                                    return Ok(Some((decls, fv)));
+                                } else {
+                                    erase_decls(self, None, &decls);
+                                    return Ok(None);
+                                }
+                            }
+                        }
+                    }
+                    // Backward-slice `spine[..=target_idx]` from `raw_fv` so dead instance fields
+                    // are never level-instantiated, internalized, or inserted into the overlay.
+                    let Some(&target_idx) = spine_map.get(raw_fv) else {
+                        erase_decls(self, None, &decls);
+                        return Err(SimpErr::BailToLean);
+                    };
+                    let mut needed: SmallVec<[bool; 64]> = smallvec::smallvec![false; target_idx + 1];
+                    let mut live = FVarSet::new();
+                    live.insert(raw_fv);
+                    for j in (0..=target_idx).rev() {
+                        let fv_j = match spine[j] {
+                            Spine::Let(d) => d.fvar_id(),
+                            Spine::Fun(d) => d.fvar_id(),
+                        };
+                        if !live.contains(fv_j) {
+                            continue;
+                        }
+                        needed[j] = true;
+                        match spine[j] {
+                            Spine::Let(d) => self.collect_fvars_let_decl(rt, &mut live, d)?,
+                            Spine::Fun(d) => self.collect_fvars_fun_decl(rt, &mut live, d)?,
+                        }
+                    }
+                    let has_levels = us.borrow().uncons().is_some() && sig.level_params().uncons().is_some();
+                    let lps = sig.level_params();
+                    let mut sub = std::mem::take(&mut self.intr_sub);
+                    sub.clear();
+                    for (p, a) in sig.params().iter().zip(args.borrow().iter()) {
+                        sub.insert(p.fvar_id().to_owned(), a.to_owned());
+                    }
+                    let mut memo = std::mem::take(&mut self.expr_memo);
+                    memo.clear();
+                    let mut inst_keep: SmallVec<[lean_rt::obj::Obj; 8]> = SmallVec::new();
+                    let mat_res: R<()> = (|| {
+                        for j in 0..=target_idx {
+                            if !needed[j] {
+                                continue;
+                            }
+                            match spine[j] {
+                                Spine::Let(ld) => {
+                                    let new_ld = if has_levels {
+                                        let ty = terms::levels::instantiate_list::<C, false>(rt, ld.type_(), lps, us.borrow())?;
+                                        let val = instantiate_pure_let_value_levels(rt, ld.value(), lps, us.borrow())?;
+                                        let inst_ld = Obj::<LcnfLetDecl>::new(
+                                            ld.fvar_id().to_owned(),
+                                            ld.binder_name().to_owned(),
+                                            ty,
+                                            val,
+                                        );
+                                        let r = self.intr_let_decl(rt, &mut sub, &mut memo, inst_ld.borrow())?;
+                                        inst_keep.push(inst_ld.erase());
+                                        r
+                                    } else {
+                                        self.intr_let_decl(rt, &mut sub, &mut memo, ld)?
+                                    };
+                                    match new_ld.borrow().value().view() {
+                                        LcnfLetValueView::Const(x) => {
+                                            for a in x.args().iter() {
+                                                self.add_arg_occ(a);
+                                            }
+                                        }
+                                        LcnfLetValueView::Fvar(x) => {
+                                            if let Some(fd) = self.overlay.find_fun_decl_prime(x.fvar_id()) {
+                                                self.add_fun_occ(fd.borrow().fvar_id());
+                                                for a in x.args().iter() {
+                                                    self.add_arg_occ(a);
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    decls.push(Obj::<LcnfCodeDecl>::let_(new_ld));
+                                }
+                                Spine::Fun(fd) => {
+                                    let new_fd = if has_levels {
+                                        let inst_fd = instantiate_pure_fun_decl_levels(rt, fd, lps, us.borrow())?;
+                                        let r = self.intr_fun_decl(rt, &mut sub, &mut memo, inst_fd.borrow())?;
+                                        inst_keep.push(inst_fd.erase());
+                                        r
+                                    } else {
+                                        self.intr_fun_decl(rt, &mut sub, &mut memo, fd)?
+                                    };
+                                    self.fun_decl_info.insert(
+                                        new_fd.borrow().fvar_id().to_owned(),
+                                        FunDeclInfo::MustInline,
+                                    );
+                                    self.update_fun_decl_info(new_fd.borrow().value(), true);
+                                    decls.push(Obj::<LcnfCodeDecl>::fun(new_fd));
+                                }
+                            }
+                        }
+                        Ok(())
+                    })();
+                    let mapped = sub.get(raw_fv).cloned();
+                    self.intr_sub = sub;
+                    memo.clear();
+                    self.expr_memo = memo;
+                    drop(inst_keep);
+                    mat_res?;
+                    let Some(mapped_arg) = mapped else {
+                        erase_decls(self, None, &decls);
+                        return Err(SimpErr::BailToLean);
+                    };
+                    let LcnfArgView::Fvar(fv) = mapped_arg.borrow().view() else {
+                        erase_decls(self, None, &decls);
+                        return Err(SimpErr::BailToLean);
+                    };
+                    let next_fv = fv.fvar_id().to_owned();
+                    if projs.is_empty() {
+                        return Ok(Some((decls, next_fv)));
+                    }
                     cur_fv = next_fv;
                 }
                 None => {
