@@ -3135,6 +3135,30 @@ pub fn lcnf_decl_save_mono<H: Host>(rt: &mut Rt<H>, decl: Obj<LcnfDecl>, a: Ref<
     rt.call_stub(520, (decl, a, a2, field3, ))
 }
 
+/// `Lean.Compiler.LCNF.Code.toExpr : {pu : Lean.Compiler.LCNF.Purity} → Lean.Compiler.LCNF.Code pu → optParam (Array Lean.FVarId) List.nil.toArray → Lean.Expr`
+#[inline(always)]
+pub fn lcnf_code_to_expr<H: Host>(rt: &mut Rt<H>, pu: u8, code: Obj<LcnfCode>, xs: Ref<'_, Array<Name>>) -> R<Obj<Expr>> {
+    rt.call_stub(521, (pu, code, xs, ))
+}
+
+/// `Lean.getClosedTermName? : Lean.Environment → Lean.Expr → Option Lean.Name`
+#[inline(always)]
+pub fn lcnf_get_closed_term_name<H: Host>(rt: &mut Rt<H>, env: Obj<Any>, e: Ref<'_, Expr>) -> R<Obj<Opt<Name>>> {
+    rt.call_stub(522, (env, e, ))
+}
+
+/// `Lean.cacheClosedTermName : Lean.Environment → Lean.Expr → Lean.Name → Lean.Environment`
+#[inline(always)]
+pub fn lcnf_cache_closed_term_name<H: Host>(rt: &mut Rt<H>, env: Obj<Any>, e: Obj<Expr>, n: Obj<Name>) -> R<Obj<Any>> {
+    rt.call_stub(523, (env, e, n, ))
+}
+
+/// `Lean.Compiler.LCNF.Decl.elimDeadVars : {pu : Lean.Compiler.LCNF.Purity} → Lean.Compiler.LCNF.Decl pu → Lean.Compiler.LCNF.CompilerM (Lean.Compiler.LCNF.Decl pu)`
+#[inline(always)]
+pub fn lcnf_decl_elim_dead_vars<H: Host>(rt: &mut Rt<H>, pu: u8, decl: Obj<LcnfDecl>, a: Ref<'_, LcnfCompilerContext>, a3: Ref<'_, StRef<CompilerMState>>, a4: Ref<'_, CoreContext>, a5: Ref<'_, StRef<CoreState>>, field6: Erased) -> R<Obj<EstOut<Any, Any, LcnfDecl>>> {
+    rt.call_stub(524, (pu, decl, a, a3, a4, a5, field6, ))
+}
+
 /// Each function's name and signature, by its index.
 pub const CALLS: &[(&str, Sig)] = &[
     ("Leap.nativeFixedTerm", Sig { params: &[<Obj<Nat> as Param>::PASS], result: <Obj<Any> as Param>::PASS }),
@@ -3658,4 +3682,8 @@ pub const CALLS: &[(&str, Sig)] = &[
     ("Lean.isExport", Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <bool as Param>::PASS }),
     ("Lean.Compiler.LCNF.Decl.etaExpand", Sig { params: &[<Obj<LcnfDecl> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, LcnfDecl>> as Param>::PASS }),
     ("Lean.Compiler.LCNF.Decl.saveMono", Sig { params: &[<Obj<LcnfDecl> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Any>> as Param>::PASS }),
+    ("Lean.Compiler.LCNF.Code.toExpr", Sig { params: &[<u8 as Param>::PASS, <Obj<LcnfCode> as Param>::PASS, <Ref<'static, Array<Name>> as Param>::PASS], result: <Obj<Expr> as Param>::PASS }),
+    ("Lean.getClosedTermName?", Sig { params: &[<Obj<Any> as Param>::PASS, <Ref<'static, Expr> as Param>::PASS], result: <Obj<Opt<Name>> as Param>::PASS }),
+    ("Lean.cacheClosedTermName", Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Expr> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <Obj<Any> as Param>::PASS }),
+    ("Lean.Compiler.LCNF.Decl.elimDeadVars", Sig { params: &[<u8 as Param>::PASS, <Obj<LcnfDecl> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, LcnfDecl>> as Param>::PASS }),
 ];

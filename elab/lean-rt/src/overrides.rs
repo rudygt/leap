@@ -5807,3 +5807,21 @@ impl Signature for LcnfDeclToMono {
     fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), args.get(5), ) }
 }
 
+/// `Lean.Compiler.LCNF.Decl.extractClosed : Lean.Compiler.LCNF.Decl Lean.Compiler.LCNF.Purity.pure → Array (Lean.Compiler.LCNF.Decl Lean.Compiler.LCNF.Purity.pure) → Lean.Compiler.LCNF.CompilerM (Array (Lean.Compiler.LCNF.Decl Lean.Compiler.LCNF.Purity.pure))`
+pub enum LcnfDeclExtractClosed {}
+
+impl ParamAt<0> for LcnfDeclExtractClosed { type T = LcnfDecl; }
+impl ParamAt<1> for LcnfDeclExtractClosed { type T = Array<LcnfDecl>; }
+impl ParamAt<2> for LcnfDeclExtractClosed { type T = LcnfCompilerContext; }
+impl ParamAt<3> for LcnfDeclExtractClosed { type T = StRef<CompilerMState>; }
+impl ParamAt<4> for LcnfDeclExtractClosed { type T = CoreContext; }
+impl ParamAt<5> for LcnfDeclExtractClosed { type T = StRef<CoreState>; }
+impl Signature for LcnfDeclExtractClosed {
+    const NAME: &'static str = "Lean.Compiler.LCNF.Decl.extractClosed";
+    const SIG: &'static Sig = &Sig { params: &[<Obj<LcnfDecl> as Param>::PASS, <Obj<Array<LcnfDecl>> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Array<LcnfDecl>>> as Give>::PASS };
+    type Params<'a> = (Obj<LcnfDecl>, Obj<Array<LcnfDecl>>, Ref<'a, LcnfCompilerContext>, Ref<'a, StRef<CompilerMState>>, Ref<'a, CoreContext>, Ref<'a, StRef<CoreState>>, Erased, );
+    type Result = Obj<EstOut<Any, Any, Array<LcnfDecl>>>;
+    #[inline(always)]
+    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), args.get(5), args.get(6), ) }
+}
+

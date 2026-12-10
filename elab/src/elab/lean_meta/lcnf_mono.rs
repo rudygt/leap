@@ -1,28 +1,32 @@
 #![forbid(unsafe_code)]
 
-//! Native ports of `Lean.Compiler.LCNF.StructProjCases.visitDecl` and
-//! `Lean.Compiler.LCNF.Decl.toMono`.
+//! Native ports of `Lean.Compiler.LCNF.StructProjCases.visitDecl`,
+//! `Lean.Compiler.LCNF.Decl.toMono`, and `Lean.Compiler.LCNF.Decl.extractClosed`.
 
 use crate::core::Core;
 use crate::env::Kind as ConstKind;
+use crate::expr::E as NativeE;
 use crate::meta::FindRevision;
 use crate::name::Name as NativeName;
-use lean_rt::interp::{R, Rt};
+use lean_rt::interp::{R, Rt, Trap};
 use lean_rt::obj::{Any, Obj, Ref};
 use lean_rt::typed::Erased;
 use lean_rt::view::{Array, List, Nat, Opt, StRef};
 use lean_rt::views::{
-    CompilerMState, CoreContext, CoreState, EstOut, EstOutView, Expr, ExprView, FVarId, LcnfAlt, LcnfAltView,
-    LcnfArg, LcnfArgView, LcnfCases, LcnfCode, LcnfCodeView, LcnfCompilerContext, LcnfDecl,
-    LcnfDeclValue, LcnfDeclValueView, LcnfFunDecl, LcnfLetDecl, LcnfLetValue, LcnfLetValueView,
-    LcnfLitValue, LcnfParam, LcnfSignature, Name, NameView,
+    CompilerMState, CoreContext, CoreState, EstOut, EstOutView, Expr, ExprView, FVarId, LcnfAlt,
+    LcnfAltView, LcnfArg, LcnfArgView, LcnfCases, LcnfCode, LcnfCodeView, LcnfCompilerContext,
+    LcnfDecl, LcnfDeclValue, LcnfDeclValueView, LcnfFunDecl, LcnfInlineAttributeKind, LcnfLetDecl,
+    LcnfLetValue, LcnfLetValueView, LcnfLitValue, LcnfLitValueView, LcnfParam, LcnfSignature, Name,
+    NameView,
 };
-use lean_rt::interp::Trap;
-use super::lend::Lend as _;
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::env::{self, Env};
+use super::handles;
+use super::handles::tags::FORALL;
 use super::lcnf_simp::{FVarMap, SimpOverlay};
+use super::lend::Lend as _;
 use super::{lcnf_types, syntax, terms, MetaHost};
 
 type H<C> = MetaHost<C>;
@@ -54,7 +58,9 @@ fn mk_name_2(a: &str, b: &str) -> Obj<Name> {
 #[inline]
 fn is_name_1(n: Ref<'_, Name>, a: &str) -> bool {
     match n.view() {
-        NameView::Str(s) => matches!(s.pre().view(), NameView::Anonymous) && s.str().bytes() == a.as_bytes(),
+        NameView::Str(s) => {
+            matches!(s.pre().view(), NameView::Anonymous) && s.str().bytes() == a.as_bytes()
+        }
         _ => false,
     }
 }
@@ -72,6 +78,31 @@ fn is_erased_expr_lean<C: Core>(rt: &mut Rt<H<C>>, e: Ref<'_, Expr>) -> R<bool> 
     match e.view(rt)? {
         ExprView::Const(c) => Ok(is_name_1(c.decl_name(rt)?, "lcErased")),
         _ => Ok(false),
+    }
+}
+
+/// Non-polymorphic `Type 0` primitive types whose `toMonoType` is always `Const(name, [])`.
+#[inline]
+fn is_fixed_mono_primitive(n: Ref<'_, Name>) -> bool {
+    match n.view() {
+        NameView::Str(s) if matches!(s.pre().view(), NameView::Anonymous) => matches!(
+            s.str().bytes(),
+            b"Nat"
+                | b"Int"
+                | b"Bool"
+                | b"UInt8"
+                | b"UInt16"
+                | b"UInt32"
+                | b"UInt64"
+                | b"USize"
+                | b"Float"
+                | b"Float32"
+                | b"Char"
+                | b"String"
+                | b"ByteArray"
+                | b"FloatArray"
+        ),
+        _ => false,
     }
 }
 
@@ -156,7 +187,7 @@ impl<'e> StructProjCasesCtx<'e> {
         if !changed {
             args.to_owned()
         } else {
-            Obj::array_of((out).into_iter())
+            Obj::array_of(out.into_iter())
         }
     }
 
@@ -191,7 +222,11 @@ impl<'e> StructProjCasesCtx<'e> {
         }
     }
 
-    fn visit_code<C: Core>(&mut self, rt: &mut Rt<H<C>>, code: Ref<'_, LcnfCode>) -> MonoR<Obj<LcnfCode>> {
+    fn visit_code<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        code: Ref<'_, LcnfCode>,
+    ) -> MonoR<Obj<LcnfCode>> {
         match code.view() {
             LcnfCodeView::Let(c) => {
                 let decl = c.decl();
@@ -224,8 +259,10 @@ impl<'e> StructProjCasesCtx<'e> {
                     if idx >= fields.len() {
                         return Err(MonoErr::Bail);
                     }
-                    let mut params: SmallVec<[Obj<LcnfParam>; 6]> = SmallVec::with_capacity(fields.len());
-                    let mut fvars: SmallVec<[Obj<FVarId>; 6]> = SmallVec::with_capacity(fields.len());
+                    let mut params: SmallVec<[Obj<LcnfParam>; 6]> =
+                        SmallVec::with_capacity(fields.len());
+                    let mut fvars: SmallVec<[Obj<FVarId>; 6]> =
+                        SmallVec::with_capacity(fields.len());
                     for (bn, ty) in fields {
                         let param = self.overlay.mk_param(bn.clone(), ty.clone(), false);
                         fvars.push(param.borrow().fvar_id().to_owned());
@@ -248,12 +285,13 @@ impl<'e> StructProjCasesCtx<'e> {
                     )? else {
                         return Err(MonoErr::Bail);
                     };
-                    let alt = Obj::<LcnfAlt>::alt(ctor_name.clone(), Obj::array_of((params).into_iter()), new_k);
+                    let alt =
+                        Obj::<LcnfAlt>::alt(ctor_name.clone(), Obj::array_of(params.into_iter()), new_k);
                     let cases = Obj::<LcnfCases>::new(
                         type_name.to_owned(),
                         result_type,
                         base,
-                        Obj::array_of(([alt]).into_iter()),
+                        Obj::array_of([alt].into_iter()),
                     );
                     Ok(Obj::<LcnfCode>::cases(cases))
                 } else {
@@ -373,7 +411,7 @@ impl<'e> StructProjCasesCtx<'e> {
                                 cases.type_name().to_owned(),
                                 cases.result_type().to_owned(),
                                 discr,
-                                Obj::array_of(([alt]).into_iter()),
+                                Obj::array_of([alt].into_iter()),
                             );
                             return Ok(Obj::<LcnfCode>::cases(nc));
                         }
@@ -415,7 +453,7 @@ impl<'e> StructProjCasesCtx<'e> {
                         cases.type_name().to_owned(),
                         cases.result_type().to_owned(),
                         discr,
-                        Obj::array_of((new_alts).into_iter()),
+                        Obj::array_of(new_alts.into_iter()),
                     );
                     Ok(Obj::<LcnfCode>::cases(nc))
                 }
@@ -454,7 +492,9 @@ lean_rt::prim! {
             rt.elab().m.find_revision().1,
             checked_env.exporting(),
         );
-        let Some(overlay) = SimpOverlay::from_state(rt, compiler_st, core_st) else { return rt.fallback_fn((decl, state_ref, compiler_ctx, compiler_st, core_ctx, core_st, w)); };
+        let Some(overlay) = SimpOverlay::from_state(rt, compiler_st, core_st) else {
+            return rt.fallback_fn((decl, state_ref, compiler_ctx, compiler_st, core_ctx, core_st, w));
+        };
         let mut ctx = StructProjCasesCtx {
             overlay,
             checked_env,
@@ -486,6 +526,15 @@ lean_rt::prim! {
 // Pass 2: Lean.Compiler.LCNF.Decl.toMono
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
+enum ConstMonoInfo {
+    Ctor {
+        num_params: usize,
+        triv_field: Option<usize>,
+    },
+    MonoFn(Option<Obj<Expr>>),
+}
+
 struct ToMonoCtx<'e> {
     overlay: SimpOverlay,
     env_obj: Obj<Any>,
@@ -493,12 +542,66 @@ struct ToMonoCtx<'e> {
     triv_ext: Ref<'static>,
     memo_key: MemoKey,
     type_params: FVarMap<()>,
+    const_cache: FxHashMap<NativeName, ConstMonoInfo>,
     bool_expr: Option<Obj<Expr>>,
     int_expr: Option<Obj<Expr>>,
 }
 
 impl<'e> ToMonoCtx<'e> {
-    fn to_mono_type<C: Core>(&self, rt: &mut Rt<H<C>>, ty: Ref<'_, Expr>) -> MonoR<Obj<Expr>> {
+    /// Fast direct Lean-Expr `toMonoType` handling common cases without converting to native `Expr`.
+    fn to_mono_type<C: Core>(&mut self, rt: &mut Rt<H<C>>, ty: Ref<'_, Expr>) -> MonoR<Obj<Expr>> {
+        match ty.view(rt)? {
+            ExprView::Sort(_) => return Ok(self.overlay.erased_expr(rt)?),
+            ExprView::Fvar(_)
+            | ExprView::Bvar(_)
+            | ExprView::Lit(_)
+            | ExprView::Lam(_)
+            | ExprView::LetE(_)
+            | ExprView::Proj(_)
+            | ExprView::Mvar(_) => return Ok(self.overlay.any_expr(rt)?),
+            ExprView::Const(c) => {
+                let dn = c.decl_name(rt)?;
+                if is_name_1(dn, "lcErased") || is_name_1(dn, "lcAny") {
+                    return Ok(ty.to_owned());
+                }
+                if is_fixed_mono_primitive(dn) {
+                    return if c.us(rt)?.erase().is_scalar() {
+                        Ok(ty.to_owned())
+                    } else {
+                        Ok(terms::mk_const(
+                            rt,
+                            dn.to_owned(),
+                            Obj::list_of(std::iter::empty()),
+                        )?)
+                    };
+                }
+            }
+            ExprView::ForallE(f) => {
+                let body = f.body(rt)?.to_owned();
+                if (handles::expr_flags(rt, body.borrow().erase())? >> 44) == 0 {
+                    let dom = f.binder_type(rt)?.to_owned();
+                    let bn = f.binder_name(rt)?.to_owned();
+                    let bi = f.binder_info(rt)?;
+                    let mono_b = self.to_mono_type(rt, body.borrow())?;
+                    if is_erased_expr_lean(rt, mono_b.borrow())? {
+                        return Ok(self.overlay.erased_expr(rt)?);
+                    }
+                    let mono_d = self.to_mono_type(rt, dom.borrow())?;
+                    if mono_d.borrow().same(dom.borrow()) && mono_b.borrow().same(body.borrow()) {
+                        return Ok(ty.to_owned());
+                    }
+                    return Ok(terms::constructors::mk_binding(
+                        rt,
+                        FORALL,
+                        bn,
+                        mono_d,
+                        mono_b,
+                        bi,
+                    )?);
+                }
+            }
+            _ => {}
+        }
         match lcnf_types::to_mono_type_lean(rt, self.checked_env, self.triv_ext, self.memo_key, ty)? {
             Some(e) => Ok(e),
             None => Err(MonoErr::Bail),
@@ -569,6 +672,53 @@ impl<'e> ToMonoCtx<'e> {
         Ok(has)
     }
 
+    fn lookup_const_mono_info<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        decl_name: Ref<'_, Name>,
+    ) -> MonoR<ConstMonoInfo> {
+        let native_name = syntax::native_name_ref(&mut rt.host, decl_name);
+        if let Some(cached) = self.const_cache.get(&native_name) {
+            return Ok(cached.clone());
+        }
+        let old_exp = rt.elab().m.exporting();
+        rt.elab().m.set_exporting(self.checked_env.exporting());
+        let ctor_info = match rt.elab().m.find(native_name) {
+            Some(info) => match &info.kind {
+                ConstKind::Ctor { induct, nparams, .. } => Some((*induct, *nparams as usize)),
+                _ => None,
+            },
+            None => None,
+        };
+        rt.elab().m.set_exporting(old_exp);
+
+        let entry = if let Some((induct_native, num_params)) = ctor_info {
+            let induct_lean = syntax::lean_name_owned(&mut rt.host, induct_native);
+            let triv_field = self
+                .has_trivial_structure(rt, induct_lean.borrow())?
+                .map(|(_, _, fi)| fi);
+            ConstMonoInfo::Ctor {
+                num_params,
+                triv_field,
+            }
+        } else {
+            let Some(mono_opt) = env::compiler::lookup_mono_decl_in_env(
+                rt,
+                self.env_obj.borrow(),
+                decl_name,
+            )? else {
+                return Err(MonoErr::Bail);
+            };
+            let ty_opt = mono_opt
+                .borrow()
+                .get()
+                .map(|d| d.to_signature().type_().to_owned());
+            ConstMonoInfo::MonoFn(ty_opt)
+        };
+        self.const_cache.insert(native_name, entry.clone());
+        Ok(entry)
+    }
+
     fn param_to_mono<C: Core>(
         &mut self,
         rt: &mut Rt<H<C>>,
@@ -613,7 +763,7 @@ impl<'e> ToMonoCtx<'e> {
         if !changed {
             Ok(params.to_owned())
         } else {
-            Ok(Obj::array_of((out).into_iter()))
+            Ok(Obj::array_of(out.into_iter()))
         }
     }
 
@@ -648,7 +798,7 @@ impl<'e> ToMonoCtx<'e> {
         if !changed {
             args.to_owned()
         } else {
-            Obj::array_of((out).into_iter())
+            Obj::array_of(out.into_iter())
         }
     }
 
@@ -658,7 +808,11 @@ impl<'e> ToMonoCtx<'e> {
         args: Ref<'_, Array<LcnfArg>>,
         fn_ty: Ref<'_, Expr>,
     ) -> R<Obj<Array<LcnfArg>>> {
+        if args.is_empty() {
+            return Ok(args.to_owned());
+        }
         let mut remaining: Option<Obj<Expr>> = Some(fn_ty.to_owned());
+        let mut changed = false;
         let mut out: SmallVec<[Obj<LcnfArg>; 8]> = SmallVec::with_capacity(args.len());
         for a in args.iter() {
             let mono_arg = if let Some(rem) = remaining.take() {
@@ -678,20 +832,29 @@ impl<'e> ToMonoCtx<'e> {
             } else {
                 self.arg_to_mono(a)
             };
+            if !mono_arg.borrow().same(a) {
+                changed = true;
+            }
             out.push(mono_arg);
         }
-        Ok(Obj::array_of((out).into_iter()))
+        if !changed {
+            Ok(args.to_owned())
+        } else {
+            Ok(Obj::array_of(out.into_iter()))
+        }
     }
 
     fn arg_to_let_value(arg: Ref<'_, LcnfArg>) -> Obj<LcnfLetValue> {
         match arg.view() {
-            LcnfArgView::Fvar(f) => Obj::<LcnfLetValue>::fvar(f.fvar_id().to_owned(), Obj::array_of(std::iter::empty())),
+            LcnfArgView::Fvar(f) => {
+                Obj::<LcnfLetValue>::fvar(f.fvar_id().to_owned(), Obj::array_of(std::iter::empty()))
+            }
             LcnfArgView::Erased | LcnfArgView::Type(_) => Obj::<LcnfLetValue>::erased(),
         }
     }
 
     fn let_value_to_mono<C: Core>(
-        &self,
+        &mut self,
         rt: &mut Rt<H<C>>,
         val: Ref<'_, LcnfLetValue>,
     ) -> MonoR<Obj<LcnfLetValue>> {
@@ -713,78 +876,77 @@ impl<'e> ToMonoCtx<'e> {
                     return match a2.view() {
                         LcnfArgView::Fvar(f) => {
                             let extra_len = args.len().saturating_sub(3);
-                            let mut extra: SmallVec<[Obj<LcnfArg>; 8]> = SmallVec::with_capacity(extra_len);
+                            let mut extra: SmallVec<[Obj<LcnfArg>; 8]> =
+                                SmallVec::with_capacity(extra_len);
                             for i in 3..args.len() {
                                 extra.push(self.arg_to_mono(args.get(i).unwrap()));
                             }
                             Ok(Obj::<LcnfLetValue>::fvar(
                                 f.fvar_id().to_owned(),
-                                Obj::array_of((extra).into_iter()),
+                                Obj::array_of(extra.into_iter()),
                             ))
                         }
-                        LcnfArgView::Erased | LcnfArgView::Type(_) => Ok(Obj::<LcnfLetValue>::erased()),
+                        LcnfArgView::Erased | LcnfArgView::Type(_) => {
+                            Ok(Obj::<LcnfLetValue>::erased())
+                        }
                     };
                 }
                 if is_name_2(decl_name, "Nat", "zero") {
-                    return Ok(Obj::<LcnfLetValue>::lit(Obj::<LcnfLitValue>::nat(Obj::<Nat>::of_u64(0))));
+                    return Ok(Obj::<LcnfLetValue>::lit(Obj::<LcnfLitValue>::nat(
+                        Obj::<Nat>::of_u64(0),
+                    )));
                 }
                 if is_name_2(decl_name, "Nat", "succ") {
                     return Err(MonoErr::Bail);
                 }
 
-                let native_name = syntax::native_name_ref(&mut rt.host, decl_name);
-                let old_exp = rt.elab().m.exporting();
-                rt.elab().m.set_exporting(self.checked_env.exporting());
-                let ctor_info = match rt.elab().m.find(native_name) {
-                    Some(info) => match &info.kind {
-                        ConstKind::Ctor { induct, nparams, .. } => Some((*induct, *nparams as usize)),
-                        _ => None,
-                    },
-                    None => None,
-                };
-                rt.elab().m.set_exporting(old_exp);
-
-                if let Some((induct_native, num_params)) = ctor_info {
-                    let induct_lean = syntax::lean_name_owned(&mut rt.host, induct_native);
-                    if let Some((_, _, field_idx)) = self.has_trivial_structure(rt, induct_lean.borrow())? {
+                match self.lookup_const_mono_info(rt, decl_name)? {
+                    ConstMonoInfo::Ctor {
+                        num_params,
+                        triv_field: Some(field_idx),
+                    } => {
                         let Some(arg) = args.get(num_params + field_idx) else {
                             return Err(MonoErr::Bail);
                         };
                         let lv = Self::arg_to_let_value(arg);
-                        return self.let_value_to_mono(rt, lv.borrow());
+                        self.let_value_to_mono(rt, lv.borrow())
                     }
-                    let field_count = args.len().saturating_sub(num_params);
-                    let mut new_args: SmallVec<[Obj<LcnfArg>; 8]> = SmallVec::with_capacity(num_params + field_count);
-                    for _ in 0..num_params {
-                        new_args.push(Obj::<LcnfArg>::erased());
+                    ConstMonoInfo::Ctor {
+                        num_params,
+                        triv_field: None,
+                    } => {
+                        let field_count = args.len().saturating_sub(num_params);
+                        let mut new_args: SmallVec<[Obj<LcnfArg>; 8]> =
+                            SmallVec::with_capacity(num_params + field_count);
+                        for _ in 0..num_params {
+                            new_args.push(Obj::<LcnfArg>::erased());
+                        }
+                        for i in num_params..args.len() {
+                            new_args.push(self.arg_to_mono(args.get(i).unwrap()));
+                        }
+                        Ok(Obj::<LcnfLetValue>::const_(
+                            decl_name.to_owned(),
+                            Obj::list_of(std::iter::empty()),
+                            Obj::array_of(new_args.into_iter()),
+                        ))
                     }
-                    for i in num_params..args.len() {
-                        new_args.push(self.arg_to_mono(args.get(i).unwrap()));
+                    ConstMonoInfo::MonoFn(ty_opt) => {
+                        let new_args = if let Some(fn_ty) = ty_opt {
+                            self.args_to_mono_with_fn_type(rt, args, fn_ty.borrow())?
+                        } else {
+                            self.args_to_mono(args)
+                        };
+                        if c.us().erase().is_scalar() && new_args.borrow().same(args) {
+                            Ok(val.to_owned())
+                        } else {
+                            Ok(Obj::<LcnfLetValue>::const_(
+                                decl_name.to_owned(),
+                                Obj::list_of(std::iter::empty()),
+                                new_args,
+                            ))
+                        }
                     }
-                    return Ok(Obj::<LcnfLetValue>::const_(
-                        decl_name.to_owned(),
-                        Obj::list_of(std::iter::empty()),
-                        Obj::array_of((new_args).into_iter()),
-                    ));
                 }
-
-                let Some(mono_opt) = env::compiler::lookup_mono_decl_in_env(
-                    rt,
-                    self.env_obj.borrow(),
-                    decl_name,
-                )? else {
-                    return Err(MonoErr::Bail);
-                };
-                let new_args = if let Some(mono_decl) = mono_opt.borrow().get() {
-                    self.args_to_mono_with_fn_type(rt, args, mono_decl.to_signature().type_())?
-                } else {
-                    self.args_to_mono(args)
-                };
-                Ok(Obj::<LcnfLetValue>::const_(
-                    decl_name.to_owned(),
-                    Obj::list_of(std::iter::empty()),
-                    new_args,
-                ))
             }
             LcnfLetValueView::Fvar(f) => {
                 let fv = f.fvar_id();
@@ -809,7 +971,10 @@ impl<'e> ToMonoCtx<'e> {
                         return Err(MonoErr::Bail);
                     };
                     if field_idx == idx {
-                        Ok(Obj::<LcnfLetValue>::fvar(fv.to_owned(), Obj::array_of(std::iter::empty())))
+                        Ok(Obj::<LcnfLetValue>::fvar(
+                            fv.to_owned(),
+                            Obj::array_of(std::iter::empty()),
+                        ))
                     } else {
                         Ok(Obj::<LcnfLetValue>::erased())
                     }
@@ -896,9 +1061,15 @@ impl<'e> ToMonoCtx<'e> {
         let p_bn = p.binder_name().to_owned();
         self.erase_params(ps);
         let args = if extra_erased_arg {
-            Obj::array_of(([Obj::<LcnfArg>::erased(), Obj::<LcnfArg>::fvar(c.discr().to_owned())]).into_iter())
+            Obj::array_of(
+                [
+                    Obj::<LcnfArg>::erased(),
+                    Obj::<LcnfArg>::fvar(c.discr().to_owned()),
+                ]
+                .into_iter(),
+            )
         } else {
-            Obj::array_of(([Obj::<LcnfArg>::fvar(c.discr().to_owned())]).into_iter())
+            Obj::array_of([Obj::<LcnfArg>::fvar(c.discr().to_owned())].into_iter())
         };
         let any_ty = self.overlay.any_expr(rt)?;
         let decl = Obj::<LcnfLetDecl>::new(
@@ -931,10 +1102,13 @@ impl<'e> ToMonoCtx<'e> {
             Obj::<LcnfLetValue>::const_(
                 mk_name_2("Nat", "decEq"),
                 Obj::list_of(std::iter::empty()),
-                Obj::array_of(([
-                    Obj::<LcnfArg>::fvar(c.discr().to_owned()),
-                    Obj::<LcnfArg>::fvar(zero_decl.borrow().fvar_id().to_owned()),
-                ]).into_iter()),
+                Obj::array_of(
+                    [
+                        Obj::<LcnfArg>::fvar(c.discr().to_owned()),
+                        Obj::<LcnfArg>::fvar(zero_decl.borrow().fvar_id().to_owned()),
+                    ]
+                    .into_iter(),
+                ),
             ),
         );
         let mut new_alts: SmallVec<[Obj<LcnfAlt>; 4]> = SmallVec::with_capacity(c.alts().len());
@@ -956,7 +1130,9 @@ impl<'e> ToMonoCtx<'e> {
                         let one_decl = self.overlay.mk_let_decl(
                             mk_name_1("one"),
                             nat_ty.clone(),
-                            Obj::<LcnfLetValue>::lit(Obj::<LcnfLitValue>::nat(Obj::<Nat>::of_u64(1))),
+                            Obj::<LcnfLetValue>::lit(Obj::<LcnfLitValue>::nat(Obj::<Nat>::of_u64(
+                                1,
+                            ))),
                         );
                         let sub_one_decl = Obj::<LcnfLetDecl>::new(
                             p_fv,
@@ -965,10 +1141,15 @@ impl<'e> ToMonoCtx<'e> {
                             Obj::<LcnfLetValue>::const_(
                                 mk_name_2("Nat", "sub"),
                                 Obj::list_of(std::iter::empty()),
-                                Obj::array_of(([
-                                    Obj::<LcnfArg>::fvar(c.discr().to_owned()),
-                                    Obj::<LcnfArg>::fvar(one_decl.borrow().fvar_id().to_owned()),
-                                ]).into_iter()),
+                                Obj::array_of(
+                                    [
+                                        Obj::<LcnfArg>::fvar(c.discr().to_owned()),
+                                        Obj::<LcnfArg>::fvar(
+                                            one_decl.borrow().fvar_id().to_owned(),
+                                        ),
+                                    ]
+                                    .into_iter(),
+                                ),
                             ),
                         );
                         self.overlay.add_let_fresh(sub_one_decl.clone());
@@ -976,7 +1157,10 @@ impl<'e> ToMonoCtx<'e> {
                         new_alts.push(Obj::<LcnfAlt>::alt(
                             mk_name_2("Bool", "false"),
                             Obj::array_of(std::iter::empty()),
-                            Obj::<LcnfCode>::let_(one_decl, Obj::<LcnfCode>::let_(sub_one_decl, nk)),
+                            Obj::<LcnfCode>::let_(
+                                one_decl,
+                                Obj::<LcnfCode>::let_(sub_one_decl, nk),
+                            ),
                         ));
                     } else {
                         self.erase_params(ps);
@@ -995,7 +1179,7 @@ impl<'e> ToMonoCtx<'e> {
             mk_name_1("Bool"),
             result_ty,
             is_zero_decl.borrow().fvar_id().to_owned(),
-            Obj::array_of((new_alts).into_iter()),
+            Obj::array_of(new_alts.into_iter()),
         );
         Ok(Obj::<LcnfCode>::let_(
             zero_decl,
@@ -1023,7 +1207,12 @@ impl<'e> ToMonoCtx<'e> {
             Obj::<LcnfLetValue>::const_(
                 mk_name_2("Int", "ofNat"),
                 Obj::list_of(std::iter::empty()),
-                Obj::array_of(([Obj::<LcnfArg>::fvar(zero_nat_decl.borrow().fvar_id().to_owned())]).into_iter()),
+                Obj::array_of(
+                    [Obj::<LcnfArg>::fvar(
+                        zero_nat_decl.borrow().fvar_id().to_owned(),
+                    )]
+                    .into_iter(),
+                ),
             ),
         );
         let is_neg_decl = self.overlay.mk_let_decl(
@@ -1032,10 +1221,13 @@ impl<'e> ToMonoCtx<'e> {
             Obj::<LcnfLetValue>::const_(
                 mk_name_2("Int", "decLt"),
                 Obj::list_of(std::iter::empty()),
-                Obj::array_of(([
-                    Obj::<LcnfArg>::fvar(c.discr().to_owned()),
-                    Obj::<LcnfArg>::fvar(zero_int_decl.borrow().fvar_id().to_owned()),
-                ]).into_iter()),
+                Obj::array_of(
+                    [
+                        Obj::<LcnfArg>::fvar(c.discr().to_owned()),
+                        Obj::<LcnfArg>::fvar(zero_int_decl.borrow().fvar_id().to_owned()),
+                    ]
+                    .into_iter(),
+                ),
             ),
         );
         let mut new_alts: SmallVec<[Obj<LcnfAlt>; 4]> = SmallVec::with_capacity(c.alts().len());
@@ -1060,13 +1252,15 @@ impl<'e> ToMonoCtx<'e> {
                             Obj::<LcnfLetValue>::const_(
                                 mk_name_2("Int", "natAbs"),
                                 Obj::list_of(std::iter::empty()),
-                                Obj::array_of(([Obj::<LcnfArg>::fvar(c.discr().to_owned())]).into_iter()),
+                                Obj::array_of([Obj::<LcnfArg>::fvar(c.discr().to_owned())].into_iter()),
                             ),
                         );
                         let one_decl = self.overlay.mk_let_decl(
                             mk_name_1("one"),
                             nat_ty.clone(),
-                            Obj::<LcnfLetValue>::lit(Obj::<LcnfLitValue>::nat(Obj::<Nat>::of_u64(1))),
+                            Obj::<LcnfLetValue>::lit(Obj::<LcnfLitValue>::nat(Obj::<Nat>::of_u64(
+                                1,
+                            ))),
                         );
                         let sub_one_decl = Obj::<LcnfLetDecl>::new(
                             p_fv,
@@ -1075,10 +1269,17 @@ impl<'e> ToMonoCtx<'e> {
                             Obj::<LcnfLetValue>::const_(
                                 mk_name_2("Nat", "sub"),
                                 Obj::list_of(std::iter::empty()),
-                                Obj::array_of(([
-                                    Obj::<LcnfArg>::fvar(abs_decl.borrow().fvar_id().to_owned()),
-                                    Obj::<LcnfArg>::fvar(one_decl.borrow().fvar_id().to_owned()),
-                                ]).into_iter()),
+                                Obj::array_of(
+                                    [
+                                        Obj::<LcnfArg>::fvar(
+                                            abs_decl.borrow().fvar_id().to_owned(),
+                                        ),
+                                        Obj::<LcnfArg>::fvar(
+                                            one_decl.borrow().fvar_id().to_owned(),
+                                        ),
+                                    ]
+                                    .into_iter(),
+                                ),
                             ),
                         );
                         self.overlay.add_let_fresh(sub_one_decl.clone());
@@ -1088,7 +1289,10 @@ impl<'e> ToMonoCtx<'e> {
                             Obj::array_of(std::iter::empty()),
                             Obj::<LcnfCode>::let_(
                                 abs_decl,
-                                Obj::<LcnfCode>::let_(one_decl, Obj::<LcnfCode>::let_(sub_one_decl, nk)),
+                                Obj::<LcnfCode>::let_(
+                                    one_decl,
+                                    Obj::<LcnfCode>::let_(sub_one_decl, nk),
+                                ),
                             ),
                         ));
                     } else {
@@ -1099,7 +1303,7 @@ impl<'e> ToMonoCtx<'e> {
                             Obj::<LcnfLetValue>::const_(
                                 mk_name_2("Int", "natAbs"),
                                 Obj::list_of(std::iter::empty()),
-                                Obj::array_of(([Obj::<LcnfArg>::fvar(c.discr().to_owned())]).into_iter()),
+                                Obj::array_of([Obj::<LcnfArg>::fvar(c.discr().to_owned())].into_iter()),
                             ),
                         );
                         self.overlay.add_let_fresh(abs_decl.clone());
@@ -1118,7 +1322,7 @@ impl<'e> ToMonoCtx<'e> {
             mk_name_1("Bool"),
             result_ty,
             is_neg_decl.borrow().fvar_id().to_owned(),
-            Obj::array_of((new_alts).into_iter()),
+            Obj::array_of(new_alts.into_iter()),
         );
         Ok(Obj::<LcnfCode>::let_(
             zero_nat_decl,
@@ -1187,15 +1391,20 @@ impl<'e> ToMonoCtx<'e> {
                         let one_decl = self.overlay.mk_let_decl(
                             bn,
                             nat_ty,
-                            Obj::<LcnfLetValue>::lit(Obj::<LcnfLitValue>::nat(Obj::<Nat>::of_u64(1))),
+                            Obj::<LcnfLetValue>::lit(Obj::<LcnfLitValue>::nat(Obj::<Nat>::of_u64(
+                                1,
+                            ))),
                         );
                         let new_val = Obj::<LcnfLetValue>::const_(
                             mk_name_2("Nat", "add"),
                             Obj::list_of(std::iter::empty()),
-                            Obj::array_of(([
-                                arg0,
-                                Obj::<LcnfArg>::fvar(one_decl.borrow().fvar_id().to_owned()),
-                            ]).into_iter()),
+                            Obj::array_of(
+                                [
+                                    arg0,
+                                    Obj::<LcnfArg>::fvar(one_decl.borrow().fvar_id().to_owned()),
+                                ]
+                                .into_iter(),
+                            ),
                         );
                         let new_decl = Obj::<LcnfLetDecl>::new(
                             decl.fvar_id().to_owned(),
@@ -1268,18 +1477,95 @@ impl<'e> ToMonoCtx<'e> {
                         match s.str().bytes() {
                             b"Nat" => return self.cases_nat_to_mono(rt, cases),
                             b"Int" => return self.cases_int_to_mono(rt, cases),
-                            b"UInt8" => return self.cases_single_alt_let(rt, cases, mk_name_2("UInt8", "toBitVec"), false),
-                            b"UInt16" => return self.cases_single_alt_let(rt, cases, mk_name_2("UInt16", "toBitVec"), false),
-                            b"UInt32" => return self.cases_single_alt_let(rt, cases, mk_name_2("UInt32", "toBitVec"), false),
-                            b"UInt64" => return self.cases_single_alt_let(rt, cases, mk_name_2("UInt64", "toBitVec"), false),
-                            b"Array" => return self.cases_single_alt_let(rt, cases, mk_name_2("Array", "toList"), true),
-                            b"ByteArray" => return self.cases_single_alt_let(rt, cases, mk_name_2("ByteArray", "data"), false),
-                            b"FloatArray" => return self.cases_single_alt_let(rt, cases, mk_name_2("FloatArray", "data"), false),
-                            b"String" => return self.cases_single_alt_let(rt, cases, mk_name_2("String", "toByteArray"), false),
-                            b"Float" => return self.cases_single_alt_let(rt, cases, mk_name_2("Float", "toModel"), false),
-                            b"Float32" => return self.cases_single_alt_let(rt, cases, mk_name_2("Float32", "toModel"), false),
+                            b"UInt8" => {
+                                return self.cases_single_alt_let(
+                                    rt,
+                                    cases,
+                                    mk_name_2("UInt8", "toBitVec"),
+                                    false,
+                                )
+                            }
+                            b"UInt16" => {
+                                return self.cases_single_alt_let(
+                                    rt,
+                                    cases,
+                                    mk_name_2("UInt16", "toBitVec"),
+                                    false,
+                                )
+                            }
+                            b"UInt32" => {
+                                return self.cases_single_alt_let(
+                                    rt,
+                                    cases,
+                                    mk_name_2("UInt32", "toBitVec"),
+                                    false,
+                                )
+                            }
+                            b"UInt64" => {
+                                return self.cases_single_alt_let(
+                                    rt,
+                                    cases,
+                                    mk_name_2("UInt64", "toBitVec"),
+                                    false,
+                                )
+                            }
+                            b"Array" => {
+                                return self.cases_single_alt_let(
+                                    rt,
+                                    cases,
+                                    mk_name_2("Array", "toList"),
+                                    true,
+                                )
+                            }
+                            b"ByteArray" => {
+                                return self.cases_single_alt_let(
+                                    rt,
+                                    cases,
+                                    mk_name_2("ByteArray", "data"),
+                                    false,
+                                )
+                            }
+                            b"FloatArray" => {
+                                return self.cases_single_alt_let(
+                                    rt,
+                                    cases,
+                                    mk_name_2("FloatArray", "data"),
+                                    false,
+                                )
+                            }
+                            b"String" => {
+                                return self.cases_single_alt_let(
+                                    rt,
+                                    cases,
+                                    mk_name_2("String", "toByteArray"),
+                                    false,
+                                )
+                            }
+                            b"Float" => {
+                                return self.cases_single_alt_let(
+                                    rt,
+                                    cases,
+                                    mk_name_2("Float", "toModel"),
+                                    false,
+                                )
+                            }
+                            b"Float32" => {
+                                return self.cases_single_alt_let(
+                                    rt,
+                                    cases,
+                                    mk_name_2("Float32", "toModel"),
+                                    false,
+                                )
+                            }
                             b"Thunk" => return Err(MonoErr::Bail),
-                            b"Task" => return self.cases_single_alt_let(rt, cases, mk_name_2("Task", "get"), true),
+                            b"Task" => {
+                                return self.cases_single_alt_let(
+                                    rt,
+                                    cases,
+                                    mk_name_2("Task", "get"),
+                                    true,
+                                )
+                            }
                             _ => {}
                         }
                     }
@@ -1303,7 +1589,8 @@ impl<'e> ToMonoCtx<'e> {
                     return Err(MonoErr::Bail);
                 }
                 let mut changed = !result_ty.borrow().same(cases.result_type());
-                let mut new_alts: SmallVec<[Obj<LcnfAlt>; 4]> = SmallVec::with_capacity(cases.alts().len());
+                let mut new_alts: SmallVec<[Obj<LcnfAlt>; 4]> =
+                    SmallVec::with_capacity(cases.alts().len());
                 for alt in cases.alts().iter() {
                     match alt.view() {
                         LcnfAltView::Default(d) => {
@@ -1339,7 +1626,7 @@ impl<'e> ToMonoCtx<'e> {
                         tn.to_owned(),
                         result_ty,
                         cases.discr().to_owned(),
-                        Obj::array_of((new_alts).into_iter()),
+                        Obj::array_of(new_alts.into_iter()),
                     );
                     Ok(Obj::<LcnfCode>::cases(nc))
                 }
@@ -1365,7 +1652,9 @@ lean_rt::prim! {
             rt.elab().m.find_revision().1,
             checked_env.exporting(),
         );
-        let Some(overlay) = SimpOverlay::from_state(rt, compiler_st, core_st) else { return rt.fallback_fn((decl, compiler_ctx, compiler_st, core_ctx, core_st, w)); };
+        let Some(overlay) = SimpOverlay::from_state(rt, compiler_st, core_st) else {
+            return rt.fallback_fn((decl, compiler_ctx, compiler_st, core_ctx, core_st, w));
+        };
         let mut ctx = ToMonoCtx {
             overlay,
             env_obj: env_obj.clone(),
@@ -1373,6 +1662,7 @@ lean_rt::prim! {
             triv_ext,
             memo_key,
             type_params: FVarMap::new(),
+            const_cache: FxHashMap::default(),
             bool_expr: None,
             int_expr: None,
         };
@@ -1423,7 +1713,827 @@ lean_rt::prim! {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Pass 3: Lean.Compiler.LCNF.Decl.extractClosed
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn is_irrelevant_arg(arg: Ref<'_, LcnfArg>) -> bool {
+    matches!(arg.view(), LcnfArgView::Erased | LcnfArgView::Type(_))
+}
+
+fn code_depends_on_set(code: Ref<'_, LcnfCode>, set: &FVarMap<()>) -> bool {
+    if set.is_empty() {
+        return false;
+    }
+    let mut stack: SmallVec<[Ref<'_, LcnfCode>; 16]> = SmallVec::new();
+    stack.push(code);
+    while let Some(cur) = stack.pop() {
+        match cur.view() {
+            LcnfCodeView::Let(c) => {
+                if let_value_depends_on_set(c.decl().value(), set) {
+                    return true;
+                }
+                stack.push(c.k());
+            }
+            LcnfCodeView::Fun(c) => {
+                stack.push(c.k());
+                stack.push(c.decl().value());
+            }
+            LcnfCodeView::Jp(c) => {
+                stack.push(c.k());
+                stack.push(c.decl().value());
+            }
+            LcnfCodeView::Cases(c) => {
+                let cases = c.cases();
+                if set.get(cases.discr()).is_some() {
+                    return true;
+                }
+                for alt in cases.alts().iter() {
+                    match alt.view() {
+                        LcnfAltView::Alt(a) => stack.push(a.code()),
+                        LcnfAltView::Default(d) => stack.push(d.code()),
+                        LcnfAltView::CtorAlt(a) => stack.push(a.code()),
+                    }
+                }
+            }
+            LcnfCodeView::Jmp(j) => {
+                if set.get(j.fvar_id()).is_some() || args_depend_on_set(j.args(), set) {
+                    return true;
+                }
+            }
+            LcnfCodeView::Return(r) => {
+                if set.get(r.fvar_id()).is_some() {
+                    return true;
+                }
+            }
+            LcnfCodeView::Unreach(_) => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
+#[inline]
+fn args_depend_on_set(args: Ref<'_, Array<LcnfArg>>, set: &FVarMap<()>) -> bool {
+    for a in args.iter() {
+        if let LcnfArgView::Fvar(f) = a.view() {
+            if set.get(f.fvar_id()).is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn let_value_depends_on_set(val: Ref<'_, LcnfLetValue>, set: &FVarMap<()>) -> bool {
+    match val.view() {
+        LcnfLetValueView::Const(c) => args_depend_on_set(c.args(), set),
+        LcnfLetValueView::Fvar(f) => {
+            set.get(f.fvar_id()).is_some() || args_depend_on_set(f.args(), set)
+        }
+        LcnfLetValueView::Proj(p) => set.get(p.struct_()).is_some(),
+        LcnfLetValueView::Lit(_) | LcnfLetValueView::Erased => false,
+        _ => true,
+    }
+}
+
+struct ExtractClosedCtx<'a> {
+    overlay: SimpOverlay,
+    base_name: Obj<Name>,
+    scc_names: SmallVec<[Obj<Name>; 4]>,
+    env_obj: Obj<Any>,
+    exporting: bool,
+    core_ctx: Ref<'a, CoreContext>,
+    core_st: Ref<'a, StRef<CoreState>>,
+    fvar_decision_cache: FVarMap<bool>,
+    decls: Vec<Obj<LcnfDecl>>,
+    empty_name_arr: Obj<Array<Name>>,
+}
+
+impl<'a> ExtractClosedCtx<'a> {
+    fn check_const_flags<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        name: Ref<'_, Name>,
+        args: Ref<'_, Array<LcnfArg>>,
+        is_root: bool,
+    ) -> MonoR<bool> {
+        // Check SCC membership
+        for s in &self.scc_names {
+            if s.borrow().same(name) || lean_rt::name::eq(s.borrow(), name) {
+                return Ok(false);
+            }
+        }
+        if env::compiler::has_never_extract(rt, self.env_obj.borrow(), name.erase())? {
+            return Ok(false);
+        }
+        if !is_root {
+            return Ok(true);
+        }
+        let native_name = syntax::native_name_ref(&mut rt.host, name);
+        let old_exp = rt.elab().m.exporting();
+        rt.elab().m.set_exporting(self.exporting);
+        let const_ok = {
+            let m = &rt.elab().m;
+            match m.find(native_name) {
+                Some(info) => match &info.kind {
+                    ConstKind::Def { .. } => matches!(m.st_ref().get(info.ty), NativeE::Pi(..)),
+                    ConstKind::Ctor { .. } => !args.iter().all(is_irrelevant_arg),
+                    _ => true,
+                },
+                None => true,
+            }
+        };
+        rt.elab().m.set_exporting(old_exp);
+        if !const_ok {
+            return Ok(false);
+        }
+        let Some(mono_opt) =
+            env::compiler::lookup_mono_decl_in_env(rt, self.env_obj.borrow(), name)?
+        else {
+            return Err(MonoErr::Bail);
+        };
+        if let Some(mono_decl) = mono_opt.borrow().get() {
+            if mono_decl.to_signature().params().is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn should_extract_arg<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        arg: Ref<'_, LcnfArg>,
+    ) -> MonoR<bool> {
+        match arg.view() {
+            LcnfArgView::Fvar(f) => self.should_extract_fvar(rt, f.fvar_id()),
+            LcnfArgView::Type(_) | LcnfArgView::Erased => Ok(true),
+        }
+    }
+
+    fn should_extract_args<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        args: Ref<'_, Array<LcnfArg>>,
+    ) -> MonoR<bool> {
+        for a in args.iter() {
+            if !self.should_extract_arg(rt, a)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn should_extract_fvar<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        fv: Ref<'_, FVarId>,
+    ) -> MonoR<bool> {
+        if let Some(&res) = self.fvar_decision_cache.get(fv) {
+            return Ok(res);
+        }
+        let res = if let Some(ld) = self.overlay.find_let(fv).map(|d| d.to_owned()) {
+            self.should_extract_let_value(rt, false, ld.borrow().value())?
+        } else {
+            false
+        };
+        self.fvar_decision_cache.insert(fv.to_owned(), res);
+        Ok(res)
+    }
+
+    fn should_extract_let_value<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        is_root: bool,
+        val: Ref<'_, LcnfLetValue>,
+    ) -> MonoR<bool> {
+        match val.view() {
+            LcnfLetValueView::Lit(l) => match l.value().view() {
+                LcnfLitValueView::Str(_) => Ok(true),
+                LcnfLitValueView::Nat(n) => {
+                    if !is_root {
+                        Ok(true)
+                    } else {
+                        Ok(n.val().to_machine::<u64>().map_or(true, |x| x >= (1u64 << 63)))
+                    }
+                }
+                _ => Ok(!is_root),
+            },
+            LcnfLetValueView::Erased => Ok(!is_root),
+            LcnfLetValueView::Const(c) => {
+                let name = c.decl_name();
+                let args = c.args();
+                if !self.check_const_flags(rt, name, args, is_root)? {
+                    return Ok(false);
+                }
+                self.should_extract_args(rt, args)
+            }
+            LcnfLetValueView::Fvar(f) => {
+                if !self.should_extract_fvar(rt, f.fvar_id())? {
+                    return Ok(false);
+                }
+                self.should_extract_args(rt, f.args())
+            }
+            LcnfLetValueView::Proj(p) => self.should_extract_fvar(rt, p.struct_()),
+            _ => Err(MonoErr::Bail),
+        }
+    }
+
+    fn search_array_literal<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        decl: Ref<'_, LcnfLetDecl>,
+        k: Ref<'_, LcnfCode>,
+    ) -> MonoR<Option<(Obj<LcnfLetDecl>, Obj<LcnfCode>)>> {
+        let LcnfLetValueView::Const(c) = decl.value().view() else {
+            return Ok(None);
+        };
+        if !is_name_2(c.decl_name(), "Array", "push") || c.args().len() != 3 {
+            return Ok(None);
+        }
+        let LcnfArgView::Fvar(pf) = c.args().get(1).unwrap().view() else {
+            return Ok(None);
+        };
+        let parent_id = pf.fvar_id();
+        let Some(parent_decl) = self.overlay.find_let(parent_id).map(|d| d.to_owned()) else {
+            return Ok(None);
+        };
+        let size_fvar = match parent_decl.borrow().value().view() {
+            LcnfLetValueView::Const(pc)
+                if pc.args().len() == 2
+                    && (is_name_2(pc.decl_name(), "Array", "mkEmpty")
+                        || is_name_2(pc.decl_name(), "Array", "emptyWithCapacity")) =>
+            {
+                match pc.args().get(1).unwrap().view() {
+                    LcnfArgView::Fvar(sf) => sf.fvar_id().to_owned(),
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+        let Some(size_decl) = self.overlay.find_let(size_fvar.borrow()).map(|d| d.to_owned()) else {
+            return Ok(None);
+        };
+        let size = match size_decl.borrow().value().view() {
+            LcnfLetValueView::Lit(l) => match l.value().view() {
+                LcnfLitValueView::Nat(n) => match n.val().to_machine::<usize>() {
+                    Some(sz) if sz > 0 => sz,
+                    _ => return Ok(None),
+                },
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+
+        let mut prev_arr_id = parent_decl.borrow().fvar_id().to_owned();
+        let mut cur_decl = decl.to_owned();
+        let mut cur_k = k.to_owned();
+        let mut illegal_set: FVarMap<()> = FVarMap::new();
+        let mut rem = size;
+
+        loop {
+            let (arr_id, elem_arg) = match cur_decl.borrow().value().view() {
+                LcnfLetValueView::Const(cc)
+                    if cc.args().len() == 3 && is_name_2(cc.decl_name(), "Array", "push") =>
+                {
+                    let LcnfArgView::Fvar(af) = cc.args().get(1).unwrap().view() else {
+                        return Ok(None);
+                    };
+                    (af.fvar_id().to_owned(), cc.args().get(2).unwrap().to_owned())
+                }
+                _ => return Ok(None),
+            };
+            if !arr_id.borrow().same(prev_arr_id.borrow())
+                && !lean_rt::name::eq(arr_id.borrow(), prev_arr_id.borrow())
+            {
+                return Ok(None);
+            }
+            if !self.should_extract_arg(rt, elem_arg.borrow())? {
+                return Ok(None);
+            }
+            rem -= 1;
+            if rem != 0 {
+                illegal_set.insert(cur_decl.borrow().fvar_id().to_owned(), ());
+                let (next_decl, next_k) = match cur_k.borrow().view() {
+                    LcnfCodeView::Let(lc) => (lc.decl().to_owned(), lc.k().to_owned()),
+                    _ => return Ok(None),
+                };
+                prev_arr_id = cur_decl.borrow().fvar_id().to_owned();
+                cur_decl = next_decl;
+                cur_k = next_k;
+            } else {
+                // Check for optional trailing `ByteArray.mk` / `FloatArray.mk`.
+                if let LcnfCodeView::Let(lc) = cur_k.borrow().view() {
+                    let nd = lc.decl();
+                    if let LcnfLetValueView::Const(nc) = nd.value().view() {
+                        if nc.args().len() == 1
+                            && (is_name_2(nc.decl_name(), "ByteArray", "mk")
+                                || is_name_2(nc.decl_name(), "FloatArray", "mk"))
+                        {
+                            if let LcnfArgView::Fvar(af) = nc.args().get(0).unwrap().view() {
+                                if af.fvar_id().same(cur_decl.borrow().fvar_id())
+                                    || lean_rt::name::eq(af.fvar_id(), cur_decl.borrow().fvar_id())
+                                {
+                                    illegal_set.insert(cur_decl.borrow().fvar_id().to_owned(), ());
+                                    let nk = lc.k().to_owned();
+                                    let nd_owned = nd.to_owned();
+                                    if code_depends_on_set(nk.borrow(), &illegal_set) {
+                                        return Ok(None);
+                                    }
+                                    return Ok(Some((nd_owned, nk)));
+                                }
+                            }
+                        }
+                    }
+                }
+                if code_depends_on_set(cur_k.borrow(), &illegal_set) {
+                    return Ok(None);
+                }
+                return Ok(Some((cur_decl, cur_k)));
+            }
+        }
+    }
+
+    fn collect_extract_let_value(&self, val: Ref<'_, LcnfLetValue>, out: &mut Vec<Obj<LcnfLetDecl>>) {
+        match val.view() {
+            LcnfLetValueView::Const(c) => {
+                for a in c.args().iter() {
+                    if let LcnfArgView::Fvar(f) = a.view() {
+                        self.collect_extract_fvar(f.fvar_id(), out);
+                    }
+                }
+            }
+            LcnfLetValueView::Fvar(f) => {
+                self.collect_extract_fvar(f.fvar_id(), out);
+                for a in f.args().iter() {
+                    if let LcnfArgView::Fvar(af) = a.view() {
+                        self.collect_extract_fvar(af.fvar_id(), out);
+                    }
+                }
+            }
+            LcnfLetValueView::Proj(p) => {
+                self.collect_extract_fvar(p.struct_(), out);
+            }
+            LcnfLetValueView::Lit(_) | LcnfLetValueView::Erased => {}
+            _ => {}
+        }
+    }
+
+    fn collect_extract_fvar(&self, fv: Ref<'_, FVarId>, out: &mut Vec<Obj<LcnfLetDecl>>) {
+        if let Some(ld) = self.overlay.find_let(fv).map(|d| d.to_owned()) {
+            out.push(ld.clone());
+            self.collect_extract_let_value(ld.borrow().value(), out);
+        }
+    }
+
+    fn internalize_arg(arg: Ref<'_, LcnfArg>, subst: &FVarMap<Obj<FVarId>>) -> Obj<LcnfArg> {
+        match arg.view() {
+            LcnfArgView::Fvar(f) => {
+                if let Some(new_fv) = subst.get(f.fvar_id()) {
+                    Obj::<LcnfArg>::fvar(new_fv.clone())
+                } else {
+                    arg.to_owned()
+                }
+            }
+            LcnfArgView::Erased | LcnfArgView::Type(_) => arg.to_owned(),
+        }
+    }
+
+    fn internalize_args(
+        args: Ref<'_, Array<LcnfArg>>,
+        subst: &FVarMap<Obj<FVarId>>,
+    ) -> Obj<Array<LcnfArg>> {
+        if args.is_empty() || subst.is_empty() {
+            return args.to_owned();
+        }
+        let mut changed = false;
+        let mut out: SmallVec<[Obj<LcnfArg>; 8]> = SmallVec::with_capacity(args.len());
+        for a in args.iter() {
+            let na = Self::internalize_arg(a, subst);
+            if !na.borrow().same(a) {
+                changed = true;
+            }
+            out.push(na);
+        }
+        if !changed {
+            args.to_owned()
+        } else {
+            Obj::array_of(out.into_iter())
+        }
+    }
+
+    fn internalize_let_value(
+        val: Ref<'_, LcnfLetValue>,
+        subst: &FVarMap<Obj<FVarId>>,
+    ) -> MonoR<Obj<LcnfLetValue>> {
+        match val.view() {
+            LcnfLetValueView::Lit(_) | LcnfLetValueView::Erased => Ok(val.to_owned()),
+            LcnfLetValueView::Const(c) => {
+                let na = Self::internalize_args(c.args(), subst);
+                if na.borrow().same(c.args()) {
+                    Ok(val.to_owned())
+                } else {
+                    Ok(Obj::<LcnfLetValue>::const_(
+                        c.decl_name().to_owned(),
+                        c.us().to_owned(),
+                        na,
+                    ))
+                }
+            }
+            LcnfLetValueView::Fvar(f) => {
+                let fv = f.fvar_id();
+                let new_fv = subst.get(fv).cloned().unwrap_or_else(|| fv.to_owned());
+                let na = Self::internalize_args(f.args(), subst);
+                if new_fv.borrow().same(fv) && na.borrow().same(f.args()) {
+                    Ok(val.to_owned())
+                } else {
+                    Ok(Obj::<LcnfLetValue>::fvar(new_fv, na))
+                }
+            }
+            LcnfLetValueView::Proj(p) => {
+                let fv = p.struct_();
+                if let Some(new_fv) = subst.get(fv) {
+                    Ok(Obj::<LcnfLetValue>::proj(
+                        p.type_name().to_owned(),
+                        p.idx().to_owned(),
+                        new_fv.clone(),
+                    ))
+                } else {
+                    Ok(val.to_owned())
+                }
+            }
+            _ => Err(MonoErr::Bail),
+        }
+    }
+
+    fn perform_extraction<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        decl: Ref<'_, LcnfLetDecl>,
+    ) -> MonoR<Obj<Name>> {
+        let mut raw_decls: Vec<Obj<LcnfLetDecl>> = Vec::new();
+        self.collect_extract_let_value(decl.value(), &mut raw_decls);
+        raw_decls.reverse();
+        raw_decls.push(decl.to_owned());
+
+        let mut subst: FVarMap<Obj<FVarId>> = FVarMap::new();
+        let mut int_decls: Vec<Obj<LcnfLetDecl>> = Vec::with_capacity(raw_decls.len());
+        for d in &raw_decls {
+            let dr = d.borrow();
+            // Mono types contain no fvars; bail defensively if one ever does.
+            if terms::has_fvar(rt, dr.type_())? {
+                return Err(MonoErr::Bail);
+            }
+            let bn = match dr.binder_name().view() {
+                NameView::Num(n) => self.overlay.mk_fresh_binder_name(n.pre().to_owned()),
+                _ => dr.binder_name().to_owned(),
+            };
+            let new_val = Self::internalize_let_value(dr.value(), &subst)?;
+            let new_fv = self.overlay.mk_fresh_fvar_id();
+            subst.insert(dr.fvar_id().to_owned(), new_fv.clone());
+            let nd = Obj::<LcnfLetDecl>::new(new_fv, bn, dr.type_().to_owned(), new_val);
+            self.overlay.add_let_fresh(nd.clone());
+            int_decls.push(nd);
+        }
+
+        let last_fv = int_decls.last().unwrap().borrow().fvar_id().to_owned();
+        let mut closed_code = Obj::<LcnfCode>::return_(last_fv);
+        for d in int_decls.into_iter().rev() {
+            closed_code = Obj::<LcnfCode>::let_(d, closed_code);
+        }
+
+        let closed_expr =
+            lean_rt::calls::lcnf_code_to_expr(rt, 0, closed_code.clone(), self.empty_name_arr.borrow())?;
+        let existing = lean_rt::calls::lcnf_get_closed_term_name(
+            rt,
+            self.env_obj.clone(),
+            closed_expr.borrow(),
+        )?;
+        if let Some(closed_name) = existing.borrow().get() {
+            let name = closed_name.to_owned();
+            self.overlay.erase_code(closed_code.borrow());
+            return Ok(name);
+        }
+
+        let suffix = format!("_closed_{}", self.decls.len());
+        let name = Obj::<Name>::str(self.base_name.clone(), Obj::string_of(&suffix));
+        let new_env = lean_rt::calls::lcnf_cache_closed_term_name(
+            rt,
+            self.env_obj.clone(),
+            closed_expr,
+            name.clone(),
+        )?;
+        self.core_st.modify(rt, |st| {
+            let mut m = st.into_mut();
+            m.set_env(new_env);
+            (m.into_obj(), ())
+        });
+        let closed_sig = Obj::<LcnfSignature>::new(
+            name.clone(),
+            Obj::list_of(std::iter::empty()),
+            decl.type_().to_owned(),
+            Obj::array_of(std::iter::empty()),
+            true,
+        );
+        let closed_decl = Obj::<LcnfDecl>::new(
+            closed_sig,
+            Obj::<LcnfDeclValue>::code(closed_code),
+            false,
+            Obj::some(Obj::<LcnfInlineAttributeKind>::noinline()),
+        );
+        let save_res = lean_rt::calls::lcnf_decl_save_mono(
+            rt,
+            closed_decl.clone(),
+            self.core_ctx,
+            self.core_st,
+            Erased,
+        )?;
+        if matches!(save_res.borrow().view(), EstOutView::Error(_)) {
+            return Err(MonoErr::Trap(Trap("lcnf_decl_save_mono failed".into())));
+        }
+        self.env_obj = self.core_st.with_value(rt, |st| st.env().to_owned());
+        self.decls.push(closed_decl);
+        Ok(name)
+    }
+
+    fn visit_code<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        code: Ref<'_, LcnfCode>,
+    ) -> MonoR<Obj<LcnfCode>> {
+        match code.view() {
+            LcnfCodeView::Let(c) => {
+                let decl = c.decl();
+                let k = c.k();
+                // Special case: `Array.mkEmpty` / `Array.emptyWithCapacity` with literal size
+                if let LcnfLetValueView::Const(cv) = decl.value().view() {
+                    if cv.args().len() == 2
+                        && (is_name_2(cv.decl_name(), "Array", "mkEmpty")
+                            || is_name_2(cv.decl_name(), "Array", "emptyWithCapacity"))
+                    {
+                        if let LcnfArgView::Fvar(sf) = cv.args().get(1).unwrap().view() {
+                            if let Some(sdecl) =
+                                self.overlay.find_let(sf.fvar_id()).map(|d| d.to_owned())
+                            {
+                                if let LcnfLetValueView::Lit(l) = sdecl.borrow().value().view() {
+                                    if let LcnfLitValueView::Nat(n) = l.value().view() {
+                                        if n.val().to_machine::<u64>() == Some(0) {
+                                            let name = self.perform_extraction(rt, decl)?;
+                                            let new_decl = Obj::<LcnfLetDecl>::new(
+                                                decl.fvar_id().to_owned(),
+                                                decl.binder_name().to_owned(),
+                                                decl.type_().to_owned(),
+                                                Obj::<LcnfLetValue>::const_(
+                                                    name,
+                                                    Obj::list_of(std::iter::empty()),
+                                                    Obj::array_of(std::iter::empty()),
+                                                ),
+                                            );
+                                            self.overlay.add_let_update(new_decl.clone());
+                                            let nk = self.visit_code(rt, k)?;
+                                            return Ok(Obj::<LcnfCode>::let_(new_decl, nk));
+                                        } else {
+                                            let nk = self.visit_code(rt, k)?;
+                                            if nk.borrow().same(k) {
+                                                return Ok(code.to_owned());
+                                            }
+                                            return Ok(Obj::<LcnfCode>::let_(decl.to_owned(), nk));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // visitLetDefault
+                if let Some((arr_decl, arr_k)) = self.search_array_literal(rt, decl, k)? {
+                    let name = self.perform_extraction(rt, arr_decl.borrow())?;
+                    let new_decl = Obj::<LcnfLetDecl>::new(
+                        arr_decl.borrow().fvar_id().to_owned(),
+                        arr_decl.borrow().binder_name().to_owned(),
+                        arr_decl.borrow().type_().to_owned(),
+                        Obj::<LcnfLetValue>::const_(
+                            name,
+                            Obj::list_of(std::iter::empty()),
+                            Obj::array_of(std::iter::empty()),
+                        ),
+                    );
+                    self.overlay.add_let_update(new_decl.clone());
+                    let nk = self.visit_code(rt, arr_k.borrow())?;
+                    Ok(Obj::<LcnfCode>::let_(new_decl, nk))
+                } else if self.should_extract_let_value(rt, true, decl.value())? {
+                    let name = self.perform_extraction(rt, decl)?;
+                    let new_decl = Obj::<LcnfLetDecl>::new(
+                        decl.fvar_id().to_owned(),
+                        decl.binder_name().to_owned(),
+                        decl.type_().to_owned(),
+                        Obj::<LcnfLetValue>::const_(
+                            name,
+                            Obj::list_of(std::iter::empty()),
+                            Obj::array_of(std::iter::empty()),
+                        ),
+                    );
+                    self.overlay.add_let_update(new_decl.clone());
+                    let nk = self.visit_code(rt, k)?;
+                    Ok(Obj::<LcnfCode>::let_(new_decl, nk))
+                } else {
+                    let nk = self.visit_code(rt, k)?;
+                    if nk.borrow().same(k) {
+                        Ok(code.to_owned())
+                    } else {
+                        Ok(Obj::<LcnfCode>::let_(decl.to_owned(), nk))
+                    }
+                }
+            }
+            LcnfCodeView::Fun(c) => {
+                let decl = c.decl();
+                let k = c.k();
+                let new_val = self.visit_code(rt, decl.value())?;
+                let new_decl = if new_val.borrow().same(decl.value()) {
+                    decl.to_owned()
+                } else {
+                    let d = Obj::<LcnfFunDecl>::new(
+                        decl.fvar_id().to_owned(),
+                        decl.binder_name().to_owned(),
+                        decl.params().to_owned(),
+                        decl.type_().to_owned(),
+                        new_val,
+                    );
+                    self.overlay.add_fun_update(d.clone());
+                    d
+                };
+                let nk = self.visit_code(rt, k)?;
+                if new_decl.borrow().same(decl) && nk.borrow().same(k) {
+                    Ok(code.to_owned())
+                } else {
+                    Ok(Obj::<LcnfCode>::fun(new_decl, nk))
+                }
+            }
+            LcnfCodeView::Jp(c) => {
+                let decl = c.decl();
+                let k = c.k();
+                let new_val = self.visit_code(rt, decl.value())?;
+                let new_decl = if new_val.borrow().same(decl.value()) {
+                    decl.to_owned()
+                } else {
+                    let d = Obj::<LcnfFunDecl>::new(
+                        decl.fvar_id().to_owned(),
+                        decl.binder_name().to_owned(),
+                        decl.params().to_owned(),
+                        decl.type_().to_owned(),
+                        new_val,
+                    );
+                    self.overlay.add_fun_update(d.clone());
+                    d
+                };
+                let nk = self.visit_code(rt, k)?;
+                if new_decl.borrow().same(decl) && nk.borrow().same(k) {
+                    Ok(code.to_owned())
+                } else {
+                    Ok(Obj::<LcnfCode>::jp(new_decl, nk))
+                }
+            }
+            LcnfCodeView::Cases(c) => {
+                let cases = c.cases();
+                let mut changed = false;
+                let mut new_alts: SmallVec<[Obj<LcnfAlt>; 4]> =
+                    SmallVec::with_capacity(cases.alts().len());
+                for alt in cases.alts().iter() {
+                    match alt.view() {
+                        LcnfAltView::Alt(a) => {
+                            let nk = self.visit_code(rt, a.code())?;
+                            if nk.borrow().same(a.code()) {
+                                new_alts.push(alt.to_owned());
+                            } else {
+                                changed = true;
+                                new_alts.push(Obj::<LcnfAlt>::alt(
+                                    a.ctor_name().to_owned(),
+                                    a.params().to_owned(),
+                                    nk,
+                                ));
+                            }
+                        }
+                        LcnfAltView::Default(d) => {
+                            let nk = self.visit_code(rt, d.code())?;
+                            if nk.borrow().same(d.code()) {
+                                new_alts.push(alt.to_owned());
+                            } else {
+                                changed = true;
+                                new_alts.push(Obj::<LcnfAlt>::default(nk));
+                            }
+                        }
+                        LcnfAltView::CtorAlt(_) => return Err(MonoErr::Bail),
+                    }
+                }
+                if !changed {
+                    Ok(code.to_owned())
+                } else {
+                    let nc = Obj::<LcnfCases>::new(
+                        cases.type_name().to_owned(),
+                        cases.result_type().to_owned(),
+                        cases.discr().to_owned(),
+                        Obj::array_of(new_alts.into_iter()),
+                    );
+                    Ok(Obj::<LcnfCode>::cases(nc))
+                }
+            }
+            LcnfCodeView::Jmp(_) | LcnfCodeView::Return(_) | LcnfCodeView::Unreach(_) => {
+                Ok(code.to_owned())
+            }
+            _ => Err(MonoErr::Bail),
+        }
+    }
+}
+
+lean_rt::prim! {
+    fn lcnf_decl_extract_closed[C: Core](rt: H<C>) for lean_rt::overrides::LcnfDeclExtractClosed => (decl, scc_decls, compiler_ctx, compiler_st, core_ctx, core_st, w) -> Obj<EstOut<Any, Any, Array<LcnfDecl>>> {
+        let code_obj = match decl.borrow().value().view() {
+            LcnfDeclValueView::Code(c) => c.code().to_owned(),
+            LcnfDeclValueView::Extern(_) => {
+                return Ok(Obj::<EstOut<Any, Any, Array<LcnfDecl>>>::ok(Obj::array_of(
+                    [decl].into_iter(),
+                )));
+            }
+        };
+        let env_obj = core_st.with_value(rt, |st| st.env().to_owned());
+        let checked_env = Env::resolve(rt, env_obj.borrow())?;
+        if !env::elaborates_natively(rt, checked_env) {
+            return rt.fallback_fn((decl, scc_decls, compiler_ctx, compiler_st, core_ctx, core_st, w));
+        }
+        let exporting = checked_env.exporting();
+        let Some(overlay) = SimpOverlay::from_state(rt, compiler_st, core_st) else {
+            return rt.fallback_fn((decl, scc_decls, compiler_ctx, compiler_st, core_ctx, core_st, w));
+        };
+        let scc_names: SmallVec<[Obj<Name>; 4]> = scc_decls
+            .borrow()
+            .iter()
+            .map(|d| d.to_signature().name().to_owned())
+            .collect();
+        let base_name = decl.borrow().to_signature().name().to_owned();
+        let saved_env = env_obj.clone();
+        let mut ctx = ExtractClosedCtx {
+            overlay,
+            base_name,
+            scc_names,
+            env_obj,
+            exporting,
+            core_ctx,
+            core_st,
+            fvar_decision_cache: FVarMap::new(),
+            decls: Vec::new(),
+            empty_name_arr: Obj::array_of(std::iter::empty()),
+        };
+        let new_code = match ctx.visit_code(rt, code_obj.borrow()) {
+            Ok(c) => c,
+            Err(MonoErr::Bail) => {
+                // Restore core_st.env in case a partial extraction mutated it before bailing.
+                core_st.modify(rt, |st| {
+                    let mut m = st.into_mut();
+                    m.set_env(saved_env);
+                    (m.into_obj(), ())
+                });
+                return rt.fallback_fn((decl, scc_decls, compiler_ctx, compiler_st, core_ctx, core_st, w));
+            }
+            Err(MonoErr::Trap(t)) => return Err(t),
+        };
+        ctx.overlay.flush(rt, compiler_st, core_st)?;
+        let mut out_decl = if new_code.borrow().same(code_obj.borrow()) {
+            decl
+        } else {
+            let mut dm = decl.into_mut();
+            dm.set_value(Obj::<LcnfDeclValue>::code(new_code));
+            dm.into_obj()
+        };
+        if !ctx.decls.is_empty() {
+            let elim = lean_rt::calls::lcnf_decl_elim_dead_vars(
+                rt,
+                0,
+                out_decl,
+                compiler_ctx,
+                compiler_st,
+                core_ctx,
+                core_st,
+                Erased,
+            )?;
+            match elim.borrow().view() {
+                EstOutView::Ok(ok) => out_decl = ok.field0().to_owned(),
+                EstOutView::Error(_) => return Ok(elim.erase().downcast().map_err(Trap)?),
+            }
+        }
+        let mut res_decls = ctx.decls;
+        res_decls.push(out_decl);
+        Ok(Obj::<EstOut<Any, Any, Array<LcnfDecl>>>::ok(Obj::array_of(
+            res_decls.into_iter(),
+        )))
+    }
+}
+
 pub(super) fn register<C: Core>(rt: &mut Rt<H<C>>) {
     rt.over_sig(lcnf_struct_proj_cases_visit_decl::<C>());
     rt.over_sig(lcnf_decl_to_mono::<C>());
+    rt.over_sig(lcnf_decl_extract_closed::<C>());
 }

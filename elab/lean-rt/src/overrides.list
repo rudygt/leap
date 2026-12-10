@@ -368,3 +368,4 @@ Lean.Compiler.LCNF.toDecl as LcnfToDecl
 Lean.Compiler.LCNF.Code.cse as LcnfCodeCse
 Lean.Compiler.LCNF.StructProjCases.visitDecl as LcnfStructProjCasesVisitDecl
 Lean.Compiler.LCNF.Decl.toMono as LcnfDeclToMono
+Lean.Compiler.LCNF.Decl.extractClosed as LcnfDeclExtractClosed
