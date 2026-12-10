@@ -168,7 +168,11 @@ wall=$(( $(date +%s) - start ))
 # artifact as the build names it (a content address), for comparing two builds.
 find "$project/.lake" -name 'write-watch*.jsonl' -type f -printf '%i %p\n' | sort -u -k1,1 | cut -d' ' -f2- |
   xargs -r cat > "$out/write-watch.jsonl"
-[ -s "$out/write-watch.jsonl" ] || rm -f "$out/write-watch.jsonl"
+if [ -s "$out/write-watch.jsonl" ]; then
+  python3 -B "$repo/bench/write-watch-report.py" "$out/write-watch.jsonl" "$work/bin/leap-elab" > "$out/write-watch.txt"
+else
+  rm -f "$out/write-watch.jsonl"
+fi
 [ ! -s "$project/.lake/leap/build/progress.jsonl" ] || cp "$project/.lake/leap/build/progress.jsonl" "$out/progress.jsonl"
 counters > "$work/after"
 steal > "$work/steal-after"
