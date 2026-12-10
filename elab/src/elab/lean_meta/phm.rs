@@ -152,6 +152,36 @@ pub fn phm_find<'a, K, V, E>(mut node: Ref<'a, PhmNode<K, V>>, mut hash: u64, mu
     }
 }
 
+/// [`phm_find`] for an update that keeps the map as it is: none also for a key in a collision node before its last
+/// one, which Lean's `alterAux` moves to the end.
+pub fn phm_find_last<'a, K, V, E>(mut node: Ref<'a, PhmNode<K, V>>, mut hash: u64, mut equal: impl FnMut(Ref<'a, K>) -> Result<bool, E>) -> Result<Option<(Ref<'a, K>, Ref<'a, V>)>, E> {
+    loop {
+        match node.view() {
+            PhmNodeView::Entries(n) => {
+                let entries = n.es();
+                let entry = entries.get((hash & 31) as usize).expect("a node of 32 entries");
+                match entry.view() {
+                    PhmEntryView::Null => return Ok(None),
+                    PhmEntryView::Entry(e) => {
+                        let key = e.key();
+                        return Ok(if equal(key)? { Some((key, e.val())) } else { None });
+                    }
+                    PhmEntryView::Ref(r) => node = r.node(),
+                }
+                hash >>= 5;
+            }
+            PhmNodeView::Collision(n) => {
+                let (ks, vs) = (n.ks(), n.vs());
+                let last = ks.len().wrapping_sub(1);
+                for (j, (key, value)) in ks.iter().zip(vs.iter()).enumerate() {
+                    if equal(key)? { return Ok((j == last).then_some((key, value))); }
+                }
+                return Ok(None);
+            }
+        }
+    }
+}
+
 /// Lean's `eraseAux`, consuming the map and borrowing the key. A unary child is promoted into its
 /// parent's entry; collision arrays retain the order of their remaining keys and values.
 pub fn phm_erase<K, V, S: Keys<K>>(keys: &mut S, node: Obj<PhmNode<K, V>>, hash: u64, key: Ref<K>) -> Result<Obj<PhmNode<K, V>>, S::Error> {
@@ -495,6 +525,19 @@ mod tests {
     fn insert(root: Obj<Map>, hash: usize, key: usize, value: usize) -> Obj<Map> {
         let Ok(root) = phm_insert(&mut ScalarKeys, root, hash as u64, 1, Obj::scalar(key), Obj::scalar(value));
         root
+    }
+
+    #[test]
+    fn find_last_misses_collision_keys_an_update_moves() {
+        let mut root = Obj::<Map>::entries(Obj::array_of((0..32).map(|_| null())));
+        for key in [0, 5, 10] { root = insert(root, 0, key, key + 1); }
+        let find = |key: usize, last: bool| {
+            let equal = |other: Ref| Ok::<_, std::convert::Infallible>(other.unbox() == key);
+            let Ok(found) = if last { phm_find_last(root.borrow(), 0, equal) } else { phm_find(root.borrow(), 0, equal) };
+            found.map(|(_, v)| v.unbox())
+        };
+        assert_eq!([find(0, false), find(5, false), find(10, false)], [Some(1), Some(6), Some(11)]);
+        assert_eq!([find(0, true), find(5, true), find(10, true)], [None, None, Some(11)]);
     }
 
     #[test]

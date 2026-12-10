@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bisect.py OUT: the commits that made the items of a validation's newly-failing.txt fail.
+"""validate-bisect.py OUT: the commits that made the items of a validation's newly-failing.txt fail.
 
 OUT is a validate.sh output with newly-failing.txt and previous (validate-board.sh). The candidates are all commits
 after the previous run's revision up to OUT's, landing merges and the branch commits they bring in alike. Both
@@ -180,15 +180,22 @@ def slowed(commit, item):
 def probe(commit, group, slot):
     """The items of group that fail at commit, and whether commit built, from a probe in round position SLOT."""
     d = out / 'bisect' / commit[:12]
-    r = subprocess.run([str(here / 'probe.sh'), commit, str(d), *spec(group)], capture_output=True, text=True,
-                       env=dict(os.environ, PROBE_SLOT=str(slot)))
     performance = {i for i in group if i.split(' ', 1)[0] in PERFORMANCE_ITEMS}
+    # A probe that failed for another reason than the commit (exit 3: it does not build; 4: another export format) failed
+    # through the runner: it runs once more, and then its items are unknown at that commit, as for a lost part.
+    for attempt in (1, 2):
+        r = subprocess.run([str(here / 'probe.sh'), commit, str(d), *spec(group)], capture_output=True, text=True,
+                           env=dict(os.environ, PROBE_SLOT=str(slot)))
+        if r.returncode in (0, 3, 4):
+            break
+        print(f'probe.sh {commit[:12]} failed (exit {r.returncode}, attempt {attempt}): {r.stderr[-1500:]}', file=sys.stderr, flush=True)
+    else:
+        runner_failed.add(commit)
+        return set(), True, set(group)
     if r.returncode in (3, 4):
         if r.returncode == 4:
             refused.add(commit)
         return set(group) - performance, False, performance
-    if r.returncode != 0:
-        raise RuntimeError(f'probe.sh {commit[:12]} failed: {r.stderr[-2000:]}')
     ok = passes(d)[0]
     # A part whose run lost its connection or timed out (probe.sh's lost-parts.txt) observed nothing: its items are
     # unknown, not failing.
@@ -208,6 +215,7 @@ def probe(commit, group, slot):
 
 known = {}  # commit: ({item: True for failure, False for pass, None without a measurement}, whether it built)
 refused = set()  # commits whose exporter writes another format than the probed generation has (probe.sh's exit 4)
+runner_failed = set()  # commits whose probe failed twice through the runner: their items are unknown there
 
 
 def run_round(jobs):
@@ -386,6 +394,8 @@ if data:
 if prev_broken:
     why = 'its exporter writes another export format than the probed generation has' if prev in refused else 'it did not build in a focused run'
     lines.append(f'the previous run\'s revision {prev[:12]} was not probed ({why}): the culprits are not checked against it')
+if runner_failed:
+    lines.append(f'probes that failed twice through the runner (their items unknown there): {", ".join(c[:12] for c in sorted(runner_failed))}')
 def listed(cands):
     return ', '.join(c[:12] for c in cands[:6]) + (f' and {len(cands) - 6} more' if len(cands) > 6 else '')
 

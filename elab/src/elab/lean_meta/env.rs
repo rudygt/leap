@@ -12939,8 +12939,17 @@ fn realize_const_body<C: Core>(rt: &mut Rt<H<C>>, call: RealizeConst<'_>, realiz
     };
     // The realization logs in a state of its own, reported as a snapshot task of the caller's (`realizeAndReport`).
     let outer = core_state.get_owned();
+    let outer_async_ctx = outer.borrow().env().field(4).to_owned();
+    let prev_stack = if outer_async_ctx.borrow().is_scalar() {
+        Obj::scalar(0)
+    } else {
+        outer_async_ctx.borrow().field(0).field(1).to_owned()
+    };
+    let realizing_stack = Obj::ctor(1, [call.const_name.to_owned(), prev_stack], 0);
+    let realizing_async_ctx = Obj::ctor(1, [Obj::ctor(0, [Obj::scalar(0), realizing_stack], 0)], 0);
     let begun = lean_rt::calls::realization_state(rt, outer.clone())?;
     core_state.update_in_place(rt, |_, _| Ok((begun, ())))?;
+    update_state_environment(rt, core_state, |_, env| replace_field(env, 4, realizing_async_ctx))?;
     let prefix = super::syntax::lean_name_owned(&mut rt.host, prefix);
     let nil = Obj::<lean_rt::view::List<lean_rt::view::Nat>>::list_of(std::iter::empty());
     super::boundary::set_core_decl_ngen(rt, core_state, Obj::<lean_rt::views::DeclNameGenerator>::new(prefix, Obj::<lean_rt::view::Nat>::small(1), nil))?;
@@ -12955,6 +12964,7 @@ fn realize_const_body<C: Core>(rt: &mut Rt<H<C>>, call: RealizeConst<'_>, realiz
     let r = match ended {
         Ok(s) => {
             core_state.update_in_place(rt, |_, _| Ok((s.clone(), ())))?;
+            update_state_environment(rt, core_state, |_, env| replace_field(env, 4, outer_async_ctx))?;
             lean_rt::calls::realization_snapshot(rt, outer.borrow(), s.borrow()).and_then(|task| {
                 if let Some(t) = task.borrow().get() {
                     rt.host.realization_snapshots.insert(n, t.to_owned());

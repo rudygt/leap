@@ -69,11 +69,9 @@ if ! boat snapshots --json 2>/dev/null | jq -e --arg n "$SNAP" '.named[] | selec
   "$HERE/stateless-base.sh"
 fi
 
-# Ensure pre-packed archives exist for CI profiles (and native-objects.tar.zst for profiles that run native.sh).
+# Ensure pre-packed archives exist for CI profiles.
 case $profile in
   core-tests|projects) "$HERE/stateless-archives.sh" "$sha" "$gen" ;;
-  snap-rebuild) ;;
-  *) "$HERE/stateless-archives.sh" native ;;
 esac
 
 now_ms() { date +%s%3N; }
@@ -123,7 +121,9 @@ bo_retry() {
 
 run_once() {
   # Subshell-scoped (not `local`) so trap cleanup_vm EXIT can always read them after run_once returns or aborts.
-  vm= ssh_cfg= t_created= vm_sec=0 dollars=0.0000 cleaned=0
+  # phase: the step the shard is in, recorded in its meta file, which tells the verdict a runner failure (vm, sync,
+  # data, native, copy-back; and an ssh drop in the command) from the candidate's (build, command).
+  vm= vm_name= ssh_cfg= t_created= vm_sec=0 dollars=0.0000 cleaned=0 phase=vm
   t_start=$(now_ms)
   ssh_cfg=$(mktemp "$STATE/ssh-$name.XXXXXX")
 
@@ -142,24 +142,30 @@ run_once() {
         vm_sec=$(awk -v a="$t_created" -v b="$now" 'BEGIN {printf "%d", (b - a) / 1000}')
         dollars=$(awk -v s="$vm_sec" 'BEGIN {printf "%.5f", s / 3600 * 0.20}')
       fi
-      timeout 60 boat delete "$vm" --yes --json >/dev/null 2>&1 || true
+      bo_retry delete "$vm" --yes > /dev/null || echo "stateless-run: deleting $vm failed; the reaper (lib.sh's stateless_reap) deletes it" >&2
       echo "TIMING $name vm_deleted id=$vm billed_sec=$vm_sec dollars=$dollars"
+      # Its final usage, read once here: spend.py reads deleted VMs from this file, not from Boat.
+      printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%F)" "$vm" "$vm_name" "$vm_sec" "$dollars" >> "$STATE/usage.tsv"
       if [ -n "$meta" ]; then
         jq -nc --arg vm "$vm" --arg name "$name" --argjson vmSeconds "$vm_sec" --argjson dollars "$dollars" \
-          --argjson wallSeconds "$(awk -v a="$t_start" -v b="$(now_ms)" 'BEGIN {printf "%d", (b - a) / 1000}')" \
-          '{vm: $vm, name: $name, vmSeconds: $vmSeconds, dollars: $dollars, wallSeconds: $wallSeconds}' > "$meta"
+          --argjson wallSeconds "$(awk -v a="$t_start" -v b="$(now_ms)" 'BEGIN {printf "%d", (b - a) / 1000}')" --arg phase "$phase" \
+          '{vm: $vm, name: $name, vmSeconds: $vmSeconds, dollars: $dollars, wallSeconds: $wallSeconds, phase: $phase}' > "$meta"
       fi
     fi
   }
   trap cleanup_vm EXIT
+  # A stop (a cancelled landing, a unit's runtime limit) deletes the VM too: bash runs no EXIT trap on a signal it
+  # does not trap.
+  trap 'exit 143' TERM INT HUP
 
-  # 1. Create fresh ephemeral xlarge VM from leap-ci-base with --no-snapshots, alive for 6 hours (Boat's default is one,
-  # which a nightly's Mathlib shards and a milestone shard that also builds stock's run past); the shard deletes it when
-  # it ends.
-  local t0=$(now_ms)
-  local vm_name="leap-ci-${name}-$$"
-  [[ $name != nightly-* ]] || vm_name="leap-${name}-$$"
-  vm=$(bo_retry new --from "$SNAP" --type xlarge --no-snapshots --ttl 21600 --name "$vm_name" \
+  # 1. Create fresh ephemeral xlarge VM from leap-ci-base with --no-snapshots, alive for an hour for the CI and 6 hours
+  # for a nightly (its Mathlib shards, and a milestone shard that also builds stock's, run past one); the shard deletes
+  # it when it ends, and a VM whose creator is gone is reaped (lib.sh's stateless_reap). The name ends in the creator's
+  # PID.
+  local t0=$(now_ms) ttl=3600
+  vm_name="leap-ci-${name}-$$"
+  [[ $name != nightly-* ]] || { vm_name="leap-${name}-$$"; ttl=21600; }
+  vm=$(bo_retry new --from "$SNAP" --type xlarge --no-snapshots --ttl "$ttl" --name "$vm_name" \
     | jq -r 'select(.event == "created") | .id' | head -1)
   [ -n "$vm" ] || { echo "stateless-run: boat new failed for $name" >&2; return 254; }
   t_created=$(now_ms)
@@ -230,6 +236,7 @@ EOF
   " || return 254
   echo "TIMING $name disk_and_sysctl $(sec "$t0" "$(now_ms)")s"
 
+  phase=sync
   # 4. Sync candidate SHA onto pre-built /home/agent/land (preserving mtimes of unchanged files!)
   t0=$(now_ms)
   if ! GIT_SSH_COMMAND="ssh -F $ssh_cfg" git -C "$REPO" push -q -f "$vm:/home/agent/land" "$sha:refs/ci/head" 2>/dev/null; then
@@ -317,7 +324,7 @@ EOF
         ;;
       checks)
         tar -C "$src" --exclude='.lake/build' --exclude='.lake/packages/*/.lake/build' -cf - \
-          fixture-stock ml-check | zstd -T4 -1 -q | "${ssh_data[@]}" 'zstd -d -T4 | tar -xf - -C /home/agent/code/leap-scratch'
+          $("$HERE/inputs.sh" checks lmkey="$lmkey" | grep -v '^deps/leap/') | zstd -T4 -1 -q | "${ssh_data[@]}" 'zstd -d -T4 | tar -xf - -C /home/agent/code/leap-scratch'
         tar -C "$lm_root" -cf - "deps/leap/$lmkey" | zstd -T4 -1 -q | "${ssh_data[@]}" 'zstd -d -T4 | tar -xf - -C /home/agent/code/leap-scratch'
         # Make ml-check writable (generation files are chmod a-w) and fetch stock Mathlib .oleans for stock-olean.sh
         "${ssh_data[@]}" 'chmod -R u+w /home/agent/code/leap-scratch/ml-check && . /home/agent/.remote-env && cd /home/agent/code/leap-scratch/ml-check && lake exe cache get >/tmp/cache-get.log 2>&1 || { tail -40 /tmp/cache-get.log >&2; exit 1; }'
@@ -334,17 +341,15 @@ EOF
             shared_ml=0
           fi
         fi
+        # The workspace's inputs (inputs.txt: its checkout, CompPoly's packages, which the comparison with stock reads
+        # for every workspace, and CompPoly's LEAN_PATH, which dependencies.py reads before any build), its own stock
+        # reference's, and on CompPoly's Mathlib pin the shared Mathlib metadata; the toolchain set comes from $lm_root.
         local paths=()
-        paths+=("$git_root")
-        [ "$ref" = mathlib ] || { paths+=("verif-elab/${ref}-env" "parse/stock/${ref}/export.jsonl"); }
-        # The comparison with stock reads CompPoly's packages for every workspace (mathlib-compare.sh's sources: the
-        # shared Mathlib pin and its packages' revisions).
-        # dependencies.py reads CompPoly's LEAN_PATH (stock's toolchain) before any build.
-        paths+=(projects/CompPoly/.lake/packages verif-elab/comppoly-env/lean-path.txt)
-        if [ "$shared_ml" = 1 ]; then
-          paths+=(term-elab/mathlib-modules term-elab/meta)
-        fi
+        mapfile -t paths < <("$HERE/inputs.sh" mathlib root="$git_root" lmkey="$lmkey" | grep -v '^deps/leap/')
+        [ "$ref" = mathlib ] || mapfile -t -O "${#paths[@]}" paths < <("$HERE/inputs.sh" mathlib-ref ref="$ref")
+        [ "$shared_ml" != 1 ] || mapfile -t -O "${#paths[@]}" paths < <("$HERE/inputs.sh" mathlib-shared)
         # Stream workspace + references excluding bulky .lake/build trees
+        printf '%s\n' "${paths[@]}" "deps/leap/$lmkey" > "$ssh_cfg.inputs"
         tar -C "$src" --exclude='*/.lake/build' --exclude='.lake/build' -cf - "${paths[@]}" \
           | zstd -T4 -1 -q | "${ssh_data[@]}" 'zstd -d -T4 | tar -xf - -C /home/agent/code/leap-scratch'
         # Restore the small pre-downloaded native inputs inside .lake/packages/*/.lake/build (cvc5, zipperposition)
@@ -372,19 +377,25 @@ EOF
         ;;
       milestone)
         tar -C "$src" --exclude='*/.lake/build' --exclude='.lake/build' -cf - \
-          ml-check projects/CompPoly/.lake/packages | zstd -T4 -1 -q | "${ssh_data[@]}" 'zstd -d -T4 | tar -xf - -C /home/agent/code/leap-scratch'
+          $("$HERE/inputs.sh" milestone lmkey="$lmkey" | grep -v '^deps/leap/') | zstd -T4 -1 -q | "${ssh_data[@]}" 'zstd -d -T4 | tar -xf - -C /home/agent/code/leap-scratch'
         tar -C "$lm_root" -cf - "deps/leap/$lmkey" | zstd -T4 -1 -q | "${ssh_data[@]}" 'zstd -d -T4 | tar -xf - -C /home/agent/code/leap-scratch'
         ;;
       snap-rebuild)
-        tar -C "$src" -cf - verif-elab/comppoly-env/modules verif-elab/comppoly-env/meta \
+        tar -C "$src" -cf - $("$HERE/inputs.sh" snap-rebuild) \
           | zstd -T4 -1 -q | "${ssh_data[@]}" 'zstd -d -T4 | tar -xf - -C /home/agent/code/leap-scratch'
         ;;
       *) echo "stateless-run: unknown profile $profile" >&2; exit 1 ;;
     esac
     local td1=$(now_ms)
     echo "TIMING $name data_pull $(sec "$td0" "$td1")s"
-    if [ "$profile" != snap-rebuild ] && [ -s "$STATE/native-objects.tar.zst" ]; then
-      "${ssh_data[@]}" 'zstd -d -T4 | tar -xf - -C /' < "$STATE/native-objects.tar.zst"
+    # The native objects: leap-ci-base holds those of its build (/home/agent/leap-native, hard-linked into the cache;
+    # stateless-base.sh), and the host's newer ones follow, compressed on the fly.
+    if [ "$profile" != snap-rebuild ]; then
+      "${ssh_data[@]}" '[ ! -d /home/agent/leap-native ] || cp -al /home/agent/leap-native/. /home/agent/.cache/leap/native/objects/'
+      if [ -e "$STATE/base.native" ]; then
+        (cd "$NATIVE_OBJECTS" && find . -maxdepth 1 -name '*.o' -cnewer "$STATE/base.native" -printf '%f\n' | tar -cf - -T - | zstd -T2 -1 -q) |
+          "${ssh_data[@]}" 'zstd -d -T4 | tar -xf - -C /home/agent/.cache/leap/native/objects'
+      fi
     fi
     echo "TIMING $name native_cache_pull $(sec "$td1" "$(now_ms)")s"
   ) &
@@ -393,7 +404,16 @@ EOF
   local build_ok=0 pull_ok=0
   wait "$pid_build" || build_ok=$?
   wait "$pid_pull" || pull_ok=$?
-  [ "$build_ok" = 0 ] && [ "$pull_ok" = 0 ] || { echo "stateless-run: $name build=$build_ok pull=$pull_ok" >&2; return 1; }
+  [ "$pull_ok" = 0 ] || { phase=data; echo "stateless-run: $name build=$build_ok pull=$pull_ok" >&2; return 1; }
+  # Every input of the profile is on the VM before the shard's long part (inputs.txt): a missing one fails the shard in
+  # seconds, in its data step, not after its build.
+  local inputs=$ssh_cfg.inputs missing
+  case $profile in mathlib|mathlib:*) ;; *) "$HERE/inputs.sh" "$profile" lmkey="$lmkey" > "$inputs" ;; esac
+  missing=$(ssh -F "$ssh_cfg" "$vm" 'cd /home/agent/code/leap-scratch && while read -r p; do [ -e "$p" ] || echo "$p"; done' < "$inputs")
+  rm -f "$inputs"
+  [ -z "$missing" ] || { phase=data; echo "stateless-run: $name lacks its inputs on the VM: $(echo $missing)" >&2; return 1; }
+  [ "$build_ok" = 0 ] || { phase=build; echo "stateless-run: $name build=$build_ok pull=$pull_ok" >&2; return 1; }
+  phase=native
   echo "TIMING $name overlapped_build_and_pull $(sec "$t_par" "$(now_ms)")s"
 
   # 6. Link native library from cached .o objects (touch marker first to feed back any newly compiled .o files)
@@ -429,6 +449,7 @@ EOF
   echo "TIMING $name native_sh $(sec "$t0" "$(now_ms)")s"
 
   # 7. Run the shard command
+  phase=command
   t0=$(now_ms)
   local env_lines="export REMOTE_SHARED_GENERATION=$gen CARGO_INCREMENTAL=0"$'\n'
   local kv
@@ -444,8 +465,12 @@ EOF
     printf 'exec'; printf ' %q' "${cmd[@]}"; echo
   } | ssh -F "$ssh_cfg" "$vm" 'cat > /tmp/run-shard.sh && bash /tmp/run-shard.sh' || shard_status=$?
   echo "TIMING $name shard_run $(sec "$t0" "$(now_ms)")s exit=$shard_status"
+  # ssh's own 255: the connection dropped under the command.
+  [ "$shard_status" != 255 ] || phase=command-connection
+  [ "$shard_status" = 0 ] || [ "$phase" = command-connection ] || phase=command-failed
 
   # 8. Copy outputs back (zstd-compressed for large outputs like snap-rebuild) + feed back native .o / parser cache
+  [ "$shard_status" != 0 ] || phase=copy-back
   t0=$(now_ms)
   mkdir -p "$out"
   ssh -F "$ssh_cfg" -o ControlMaster=no -o ControlPath=none "$vm" "tar -C $(printf '%q' "$out") -cf - . | zstd -T4 -1 -q" | zstd -d -T4 | tar -C "$out" -xf -
@@ -457,8 +482,6 @@ EOF
   ssh -F "$ssh_cfg" "$vm" 'cd /home/agent/.cache/leap/native/objects 2>/dev/null && find . -maxdepth 1 -name "*.o" -newer /tmp/native-marker -printf "%f\n" || true' > "$new_objs" 2>/dev/null || true
   if [ -s "$new_objs" ]; then
     rsync -a --ignore-existing --files-from="$new_objs" -e "ssh -F $ssh_cfg" "$vm:/home/agent/.cache/leap/native/objects/" "$NATIVE_OBJECTS/" 2>/dev/null || true
-    # Refresh native-objects.tar.zst in background so next CI run hits the new objects
-    ( "$HERE/stateless-archives.sh" native >/dev/null 2>&1 & )
   fi
   rm -f "$new_objs"
 
@@ -476,6 +499,7 @@ EOF
       ;;
   esac
 
+  [ "$shard_status" != 0 ] || phase=done
   return "$shard_status"
 }
 

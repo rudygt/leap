@@ -55,6 +55,7 @@ struct NativeOptions {
 struct ContextBody {
     native: crate::meta::realize::Environment,
     records: super::super::Records,
+    realizations_enabled: FxHashMap<Name, usize>,
     realization_barriers: Vec<Rc<Vec<Name>>>,
     view: View,
     epoch: usize,
@@ -640,8 +641,9 @@ fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: boo
         }
     }
     let epoch = env.epoch();
+    let realizations_enabled = if imported { FxHashMap::default() } else { rt.elab().realizations_enabled.clone() };
     let realization_barriers = if imported { Vec::new() } else { rt.elab().realization_barriers.clone() };
-    let body = std::cell::RefCell::new(Some(ContextBody { native, records, realization_barriers, view, epoch }));
+    let body = std::cell::RefCell::new(Some(ContextBody { native, records, realizations_enabled, realization_barriers, view, epoch }));
     Ok(register_context(rt, |_slot| Context { module, module_file, body,
         template, extensions_loaded: true, built: Default::default(), query_view: Default::default(), const2modidx: Default::default(), cached_layers: std::cell::Cell::new(None), _slot }))
 }
@@ -712,7 +714,7 @@ pub(super) fn import_root_environment<C: Core>(rt: &mut Rt<H<C>>, root: Name, na
     root_view.swap(&mut rt.host.exts);
     let epoch = rt.host.exts.current_epoch;
     let module_file = rt.elab().module_file;
-    let body = std::cell::RefCell::new(Some(ContextBody { native, records, realization_barriers: Vec::new(), view: root_view, epoch }));
+    let body = std::cell::RefCell::new(Some(ContextBody { native, records, realizations_enabled: FxHashMap::default(), realization_barriers: Vec::new(), view: root_view, epoch }));
     let context = register_context(rt, |_slot| Context { module: root, module_file, body,
         template, extensions_loaded: load_exts, built: Default::default(), query_view: Default::default(), const2modidx: Default::default(), cached_layers: std::cell::Cell::new(None), _slot });
     let env = root_environment(rt, &context, opts)?;
@@ -831,21 +833,47 @@ pub(super) fn with_query_scope<C: Core, T>(rt: &mut Rt<H<C>>, env: super::Env<'_
     isolated_scope(rt, id, true, f)
 }
 
+/// Snapshot a currently-active live `run_in_command_scope` context into its `body` before temporarily switching
+/// `active` to another scope, so reads of its frozen handles or nested re-entry see its live state.
+fn suspend_live_scope<C: Core>(rt: &mut Rt<H<C>>) -> Option<Rc<Context>> {
+    let prev = rt.host.exts.realizations.active;
+    if prev == 0 { return None; }
+    let ctx = rt.host.exts.realizations.context(prev);
+    if ctx.body.borrow().is_some() { return None; }
+    ensure_import_layers(rt);
+    let native = rt.elab().m.realization_environment(false);
+    let mut view = View::capture(&rt.host.exts);
+    view.forwarded_prefix = None;
+    view.forwarded_exts = None;
+    view.record_layers = Default::default();
+    view.layered_bases = Default::default();
+    let records = super::super::RECORDS.with(|r| r.borrow().clone());
+    let realizations_enabled = rt.elab().realizations_enabled.clone();
+    let realization_barriers = rt.elab().realization_barriers.clone();
+    let epoch = rt.host.exts.current_epoch;
+    *ctx.body.borrow_mut() = Some(ContextBody {
+        native, records, realizations_enabled, realization_barriers, view, epoch,
+    });
+    Some(ctx)
+}
+
 #[cold]
 #[inline(never)]
 fn isolated_scope<C: Core, T>(rt: &mut Rt<H<C>>, id: usize, query: bool, f: impl FnOnce(&mut Rt<H<C>>) -> R<T>) -> R<T> {
+    let suspended = suspend_live_scope(rt);
     let ctx = rt.host.exts.realizations.context(id);
-    let (core, barriers, initial_view, initial_records) = {
+    let (core, enabled, barriers, initial_view, initial_records) = {
         let body = ctx.body();
         let core = rt.elab().m.fork_realization(&body.native);
         let initial_view = query.then(|| ctx.query_view.borrow_mut().take()).flatten().unwrap_or_else(|| body.view.clone());
-        (core, body.realization_barriers.clone(), initial_view, body.records.clone())
+        (core, body.realizations_enabled.clone(), body.realization_barriers.clone(), initial_view, body.records.clone())
     };
     // The fork shares the caller's term store and so its name table.
     let kinds = rt.elab().k.clone();
     let mut elab = crate::elab::Elab::with_kinds(core, kinds);
     elab.module = ctx.module;
     elab.module_file = ctx.module_file;
+    elab.realizations_enabled = enabled;
     elab.realization_barriers = barriers;
     // The realization's work is a command of its own: the records logged from now on are its.
     elab.begin_command_records();
@@ -917,6 +945,7 @@ fn isolated_scope<C: Core, T>(rt: &mut Rt<H<C>>, id: usize, query: bool, f: impl
         result
     });
     rt.elab().m.restore_realization(elab.m);
+    if let Some(ctx) = suspended { *ctx.body.borrow_mut() = None; }
     result
 }
 
@@ -1013,6 +1042,7 @@ pub(super) fn run_in_command_scope<C: Core>(
     if src_id == 0 || rt.host.exts.realizations.active == src_id {
         return super::super::state::isolated(rt, |rt| f(rt, command_state));
     }
+    let suspended = suspend_live_scope(rt);
     let src_ctx = rt.host.exts.realizations.context(src_id);
     let run_ctx = register_context(rt, |_slot| Context {
         module: src_ctx.module,
@@ -1027,17 +1057,18 @@ pub(super) fn run_in_command_scope<C: Core>(
         _slot,
     });
     let run_id = run_ctx._slot.id;
-    let (core, barriers, initial_view, initial_records, retagged_env) = {
+    let (core, enabled, barriers, initial_view, initial_records, retagged_env) = {
         let body = src_ctx.body();
         let retagged = retag_environment(rt, env, src_id, run_id, &body.view.added_at)?;
         let core = rt.elab().m.fork_realization(&body.native);
-        (core, body.realization_barriers.clone(), body.view.clone(), body.records.clone(), retagged)
+        (core, body.realizations_enabled.clone(), body.realization_barriers.clone(), body.view.clone(), body.records.clone(), retagged)
     };
     let command_state = replace_field(command_state.borrow(), 0, retagged_env);
     let kinds = rt.elab().k.clone();
     let mut elab = crate::elab::Elab::with_kinds(core, kinds);
     elab.module = src_ctx.module;
     elab.module_file = src_ctx.module_file;
+    elab.realizations_enabled = enabled;
     elab.realization_barriers = barriers;
     elab.begin_command_records();
     let result = rt.with_replaced_elab(&mut elab, |rt| {
@@ -1084,11 +1115,13 @@ pub(super) fn run_in_command_scope<C: Core>(
         final_view.record_layers = Default::default();
         final_view.layered_bases = Default::default();
         let final_records = super::super::RECORDS.with(|r| r.borrow().clone());
+        let final_enabled = rt.elab().realizations_enabled.clone();
         let final_barriers = rt.elab().realization_barriers.clone();
         let final_epoch = rt.host.exts.current_epoch;
         *run_ctx.body.borrow_mut() = Some(ContextBody {
             native: final_native,
             records: final_records,
+            realizations_enabled: final_enabled,
             realization_barriers: final_barriers,
             view: final_view,
             epoch: final_epoch,
@@ -1122,6 +1155,7 @@ pub(super) fn run_in_command_scope<C: Core>(
         result
     });
     rt.elab().m.restore_realization(elab.m);
+    if let Some(ctx) = suspended { *ctx.body.borrow_mut() = None; }
     result
 }
 
@@ -1227,12 +1261,24 @@ fn enable_after<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, name: Ref<'_>, result:
     let after = result.borrow().field(6);
     if env.field(6).same(after) { return Ok(result); }
     let out = context_lookup(rt, after, name)?;
-    let saved = freeze(rt, super::Env::of(env)?, false)?;
+    let n = super::super::syntax::native_name_ref(&mut rt.host, name);
+    let env_checked = super::Env::of(env)?;
+    if env_checked.scope() == 0 || env_checked.scope() == rt.host.exts.realizations.active {
+        rt.elab().enable_realization_context(n);
+    }
+    let saved = freeze(rt, env_checked, false)?;
+    let saved_id = super::Env::of(saved.borrow())?.scope();
+    if saved_id != 0 {
+        let saved_ctx = rt.host.exts.realizations.context(saved_id);
+        let mut body = saved_ctx.body.borrow_mut();
+        if let Some(b) = body.as_mut() {
+            let next = b.realizations_enabled.len();
+            b.realizations_enabled.entry(n).or_insert(next);
+        }
+    }
     let mut context = out.borrow().field(0).copy_ctor();
     context.set(0, saved);
     drop(out);
-    let n = super::super::syntax::native_name_ref(&mut rt.host, name);
-    rt.elab().enable_realization_context(n);
     rt.host.exts.realizations.declared.insert(n.0, State::from(context.clone()));
     let f = rt.host.fns.realization_helpers[3];
     let map = helper_obj(rt, f, [after.to_owned(), name.to_owned(), context])?;

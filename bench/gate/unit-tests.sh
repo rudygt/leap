@@ -1,25 +1,29 @@
 #!/usr/bin/env bash
 # bench/gate/unit-tests.sh OUT: the elaborator's and lean-rt's unit tests (`cargo test --release --lib --bins`, every
-# binary run whatever another's tests did), into OUT/unit.log and OUT/result.jsonl: a line per test binary with its
-# tests' outcomes, and whether it reached libtest's summary. A binary that exits without one (a test that calls
-# process::exit, a crash) did not complete: the tests after the one it stopped in never ran, so verdict.py fails it.
+# binary run whatever another's tests did), each crate's output in OUT/unit-CRATE.log, into OUT/result.jsonl: a line per
+# crate with cargo's exit status and its number of test binaries, and a line per test binary with its tests' outcomes
+# and whether it reached libtest's summary. verdict.py fails a crate whose cargo failed with no failing test to show for
+# it (its tests did not compile) or that ran no binary, and a binary that exits without its summary (a test that calls
+# process::exit, a crash): the tests after the one it stopped in never ran.
 set -uo pipefail
 out=$(realpath -m "$1")
 repo=$(pwd)
 rm -rf "$out"
 mkdir -p "$out"
-for manifest in elab/Cargo.toml elab/lean-rt/Cargo.toml; do
-  (cd "$repo" && cargo test --release --no-fail-fast --manifest-path "$manifest" --lib --bins) >> "$out/unit.log" 2>&1
-done
-python3 - "$out/unit.log" > "$out/result.jsonl" <<'PY'
+for crate in elab elab/lean-rt; do
+  log=$out/unit-${crate##*/}.log
+  status=0
+  (cd "$repo" && cargo test --release --no-fail-fast --manifest-path "$crate/Cargo.toml" --lib --bins) > "$log" 2>&1 || status=$?
+  python3 - "$crate" "$status" "$log" >> "$out/result.jsonl" <<'PY'
 # cargo's output: `Running unittests SRC (PATH)` starts a binary; libtest prints `test NAME ... ok|FAILED|ignored` per
 # test and `test result: ...` when the binary ends normally; cargo says `process didn't exit successfully` otherwise.
 import json, re, sys
+crate, status, log = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 binaries, current = [], None
-for line in open(sys.argv[1], errors='replace'):
+for line in open(log, errors='replace'):
     line = line.rstrip('\n')
     if m := re.match(r'\s*Running (?:unittests )?(\S+)', line):
-        current = {'binary': m.group(1), 'passed': 0, 'failedTests': [], 'completed': False, 'detail': ''}
+        current = {'crate': crate, 'binary': f'{crate}/{m.group(1)}', 'passed': 0, 'failedTests': [], 'completed': False, 'detail': ''}
         binaries.append(current)
     elif current is None:
         continue
@@ -32,6 +36,8 @@ for line in open(sys.argv[1], errors='replace'):
         current['completed'] = True
     elif "process didn't exit successfully" in line and not current['completed']:
         current['detail'] = line.strip()
+print(json.dumps({'crate': crate, 'exit': status, 'binaries': len(binaries)}))
 for b in binaries:
     print(json.dumps(b))
 PY
+done

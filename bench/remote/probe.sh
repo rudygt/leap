@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # probe.sh SHA OUT PART[:MODULE,...]...: a focused run of commit SHA on a worker VM,
-# for bisect.py: SHA's elaborator (the measure profile's build, fat LTO, for the one target, -Ctarget-cpu=x86-64-v3, as
+# for validate-bisect.py: SHA's elaborator (the measure profile's build, fat LTO, for the one target, -Ctarget-cpu=x86-64-v3, as
 # validation builds it: no profile-guided passes) and meta-layer image, then each
 # validate-part.sh PART (a file build restricted to the MODULEs given, the fixture suite to the tests given). OUT gets the parts' results in validate.sh's
 # layout (passes.py reads them) and build.log, and OUT/lost-parts.txt the parts whose run lost its connection or timed

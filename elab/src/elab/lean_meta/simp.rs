@@ -1101,21 +1101,50 @@ fn main_core_in<C: Core>(rt: &mut Rt<H<C>>, args: &MainCore<'_>) -> R<MainOut> {
     let cfg = SimpCfg { max_discharge_depth: context.max_discharge_depth(), ..read_config(context.config()) };
     // The context shared by the callbacks: `Simp.State` for them is a fresh reference to `s`.
     let sref = rt.new_ref(args.s.clone());
-    // The callbacks run as `SimpM.run`'s `withSimpContext` runs them: at reducible transparency.
+    // The callbacks run as `SimpM.run`'s `withSimpContext` runs them: at reducible transparency,
+    // with `ctx.config.etaStruct` and `withTrackingZetaDeltaSet ctx.zetaDeltaSet`.
     let meta_ctx = {
         let kc = meta_ctx.keyed_config();
-        let cfg = if let Some((orig, red)) = &rt.host.simp_reducible_cfg_cache && orig.borrow().addr() == kc.addr() {
-            red.clone()
+        let target_key = (kc.key() & !0x7 & !(3u64 << 17)) | 2 | (u64::from(cfg.eta_struct) << 17);
+        let new_kc = if kc.key() == target_key {
+            None
+        } else if cfg.eta_struct == kc.config().eta_struct() {
+            let built = if let Some((orig, red)) = &rt.host.simp_reducible_cfg_cache && orig.borrow().addr() == kc.addr() {
+                red.clone()
+            } else {
+                let built = lean_rt::calls::config_set_transparency(rt, 2, kc.to_owned())?;
+                rt.host.simp_reducible_cfg_cache = Some((kc.to_owned(), built.clone()));
+                built
+            };
+            (built.borrow().addr() != kc.addr()).then_some(built)
+        } else if kc.config().can_unfold_predicate_config() == 0 {
+            Some(boundary::keyed_config_of(rt, target_key)?)
         } else {
-            let built = lean_rt::calls::config_set_transparency(rt, 2, kc.to_owned())?;
-            rt.host.simp_reducible_cfg_cache = Some((kc.to_owned(), built.clone()));
-            built
+            let mut c = kc.config().to_owned().into_mut();
+            c.set_transparency(2);
+            c.set_eta_struct(cfg.eta_struct);
+            let mut k = kc.to_owned().into_mut();
+            k.set_config(c.into_obj());
+            k.set_key(target_key);
+            Some(k.into_obj())
         };
-        if cfg.borrow().addr() == kc.addr() {
+        let zd = context.zeta_delta_set();
+        let zd_empty = zd.is_scalar();
+        let track_changed = meta_ctx.track_zeta_delta() != !zd_empty;
+        let zd_changed = !zd_empty && !meta_ctx.zeta_delta_set().same(zd);
+        if new_kc.is_none() && !track_changed && !zd_changed {
             meta_ctx.to_owned()
         } else {
             let mut m = meta_ctx.to_owned().into_mut();
-            m.set_keyed_config(cfg);
+            if let Some(kc) = new_kc {
+                m.set_keyed_config(kc);
+            }
+            if track_changed {
+                m.set_track_zeta_delta(!zd_empty);
+            }
+            if zd_changed {
+                m.set_zeta_delta_set(zd.to_owned());
+            }
             m.into_obj()
         }
     };

@@ -125,7 +125,7 @@ fn try_append_open_root<C: Core, V: lazy::LazyValue>(
     if !rt.host.exts.lazy_tries.folding || lazy::check_mode(rt) {
         return false;
     }
-    if let Some((_, child)) = phm::phm_find(root, hash, |other| Ok::<_, Infallible>(DiscrKeyKey::eq_key(key, other)))
+    if let Some((_, child)) = phm::phm_find_last(root, hash, |other| Ok::<_, Infallible>(DiscrKeyKey::eq_key(key, other)))
         .unwrap_or_else(|never| match never {})
     {
         lazy::try_append_open::<V>(child, keys, value)
@@ -178,14 +178,14 @@ fn alter<C: Core, V: Value>(rt: &mut Rt<H<C>>, keys: Ref<Array<lean::DiscrKey>>,
     })).map(|n| n.into_obj())
 }
 
-/// Top-level `alter` wrapper: during a lazy import fold (`!checking`), check whether `key` already maps
-/// to an open `LazyTrie` via read-only `phm_find` so we append in place without mutating any `PhmNode` / `Array`.
+/// Top-level `alter` wrapper: during a lazy import fold (`!checking`), when `key` maps to an open `LazyTrie` that an
+/// insertion leaves in place (`phm_find_last`), append to it without mutating any `PhmNode` / `Array`.
 fn alter_root_lazy<C: Core, V: super::lazy::LazyValue>(
     rt: &mut Rt<H<C>>, keys: Ref<Array<lean::DiscrKey>>, value: Ref<V::Lean>,
     node: Obj<lean::DiscrTree<V::Lean>>, hash: u64, key: Ref<lean::DiscrKey>,
 ) -> R<Obj<lean::DiscrTree<V::Lean>>> {
     if rt.host.exts.lazy_tries.folding && !super::lazy::checking(rt) {
-        if let Some((_, child)) = phm::phm_find(node.borrow(), hash, |other| Ok::<_, Infallible>(DiscrKeyKey::eq_key(key, other)))
+        if let Some((_, child)) = phm::phm_find_last(node.borrow(), hash, |other| Ok::<_, Infallible>(DiscrKeyKey::eq_key(key, other)))
             .unwrap_or_else(|never| match never {})
             && let Some(l) = super::lazy::is_open::<V>(child)
         {

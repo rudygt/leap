@@ -6,9 +6,10 @@
 set -uo pipefail
 J=$1
 id=${J##*/}
-# The caller's environment, as it was at submit.
+# The caller's environment, as it was at submit, but git's: a job submitted from inside a git operation (a hook, a
+# `git bisect run` step) would otherwise run every git command of the job, and Lake's, against that repository.
 while IFS= read -r -d '' kv; do
-  case ${kv%%=*} in PWD|OLDPWD|SHLVL|_|INVOCATION_ID|JOURNAL_STREAM|SYSTEMD_EXEC_PID) continue ;; esac
+  case ${kv%%=*} in PWD|OLDPWD|SHLVL|_|INVOCATION_ID|JOURNAL_STREAM|SYSTEMD_EXEC_PID|GIT_*) continue ;; esac
   export "$kv" 2> /dev/null || true
 done < "$J/env"
 # A caller's temporary directory may not outlive it (an agent harness's, removed on its restart).

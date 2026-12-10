@@ -155,7 +155,15 @@ guard() {
     return
   fi
   echo "land: the CI on ${head:0:10}, into $dir (its progress below)" >&2
-  "$HOME/code/leap/bench/gate/gate.sh" "$head" "$dir" ||
+  local gate=0
+  "$HOME/code/leap/bench/gate/gate.sh" "$head" "$dir" || gate=$?
+  if [ "$gate" = 3 ]; then
+    (source "$remote/lib.sh" && thread_event "$(cat "$R/kernel-audit/infra")" "ci-runner-$(basename "$dir")" \
+      "$(jq -nc --arg dir "$dir" --arg branch "$branch" '{event: "the CI failed through the runner", dir: $dir, branch: $branch}')") || true
+    echo "land: the CI failed through the runner, not through your change (its verdict in $dir/verdict.txt; infra is told): land again" >&2
+    exit 1
+  fi
+  [ "$gate" = 0 ] ||
     { echo "land: the CI failed (above; its verdict in $dir/verdict.txt): run its failing items on your VM with the commands it ends with, then land again" >&2; exit 1; }
 }
 # sets SHA: the dependency sets made with SHA's elaborator (deps-sets.sh) into $staged, on the pool (the mathlib parts

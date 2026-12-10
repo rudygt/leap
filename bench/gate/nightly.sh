@@ -43,8 +43,14 @@ export SCRATCH=$S
 # cannot read).
 gen=$(source "$lib" && shared_series "$HOME/code/leap" "$sha" && REMOTE_SHARED_GENERATION=$(shared_newest_for "$sha") && shared_pin > /dev/null &&
   echo "$SHARED_PINNED")
-# Ensure pre-packed archives exist before shards launch.
-"$here/stateless-archives.sh" "$sha" "$gen" > "$out/archives.log" 2>&1
+# The shards' archives, packed once before they start. A failure here is the runner's: the run ends with a verdict that
+# says so and exit status 3 (verdict.py's: the runner failed, not the candidate).
+if ! "$here/stateless-archives.sh" "$sha" "$gen" > "$out/archives.log" 2>&1; then
+  jq -n --arg rev "$sha" --arg first "$(tail -n 3 "$out/archives.log" | tr '\n' ' ')" \
+    '{pass: false, revision: $rev, failures: [{part: "gate", item: "archives", first: $first, class: "runner"}]}' > "$out/verdict.json"
+  printf 'gate FAILS at %s: 1 failures, 1 of them through the runner (not the candidate; infra is told)\n  runner: gate archives: the shards\x27 archives did not pack (see archives.log)\n' "${sha:0:12}" | tee "$out/verdict.txt"
+  exit 3
+fi
 # The nightly's lists, every module and test, in place of select.py's: each project's own
 # modules (those its stock export lists with a source in its checkout), Init, Std, Lean and Lake, and
 # every test stock passes.

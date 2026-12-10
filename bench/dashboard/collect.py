@@ -187,10 +187,11 @@ def wall(out, files):
         if not w:
             continue
         w = json.loads(w)
-        r = {'ours': w['wall'], 'lanes': w['lanes'], 'machine': w.get('machine')}
+        r = {'ours': w['wall'], 'oursWarm': w.get('warm'), 'lanes': w['lanes'], 'machine': w.get('machine')}
         stock = text(SCRATCH / 'stock-wall' / str(w.get('machine')) / f'{p}.json')
         if stock:
             r['stock'] = json.loads(stock)['wall']
+            r['stockWarm'] = json.loads(stock).get('warm')
         files.setdefault(p, {})['wall'] = r
 
 

@@ -1876,7 +1876,7 @@ fn frame_options_of<C: Core>(rt: &mut Rt<H<C>>, opts: Ref<'_, lean::Options>, tr
 }
 
 /// `Leap.keptKeyedConfig key`: `Leap.keyedConfigOf`, kept for each key.
-fn keyed_config_of<C: Core>(rt: &mut Rt<H<C>>, key: u64) -> R<Obj<lean::MetaConfigWithKey>> {
+pub(super) fn keyed_config_of<C: Core>(rt: &mut Rt<H<C>>, key: u64) -> R<Obj<lean::MetaConfigWithKey>> {
     if let Some(v) = rt.host.keyed_configs.get(&key) {
         return Ok(v.clone());
     }

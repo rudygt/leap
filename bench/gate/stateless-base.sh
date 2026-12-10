@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # bench/gate/stateless-base.sh [key|check|--force]: build or refresh the small Boat snapshot `leap-ci-base` used by
 # stateless CI and nightly VMs (stateless-run.sh). Contains only system setup, Lean/Rust toolchains (without rust-docs),
-# Cargo crate cache, and a pre-built release target at origin/main so candidate builds only recompile changed crates.
-# Zero shared data. Also seeds stock-path native .o objects into host ~/.cache/leap/native/objects.
+# Cargo crate cache, a pre-built release target at origin/main so candidate builds only recompile changed crates, and
+# the native objects the pool used in the last three days (/home/agent/leap-native: Boat's snapshots drop ~/.cache, so
+# stateless-run.sh hard-links them into the cache and streams the host's objects that arrived since, base.native's
+# time). Zero shared data. A base is made again when its key changes and when those newer objects exceed 1 GB.
+# Also seeds stock-path native .o objects into host ~/.cache/leap/native/objects.
 {
 set -euo pipefail
 
@@ -32,7 +35,8 @@ snap_ready() {
 case "${1:-}" in
   key) base_key; exit 0 ;;
   check)
-    [ "$(cat "$STATE/base.key" 2>/dev/null || true)" = "$(base_key)" ] && snap_ready
+    [ "$(cat "$STATE/base.key" 2>/dev/null || true)" = "$(base_key)" ] && snap_ready && [ -e "$STATE/base.native" ] &&
+      [ "$(find "$HOME/.cache/leap/native/objects" -maxdepth 1 -name '*.o' -cnewer "$STATE/base.native" -printf '%s\n' | awk '{s += $1} END {print int(s / 2^30)}')" -lt 1 ]
     exit $?
     ;;
   ""|--force) ;;
@@ -66,6 +70,7 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+trap 'exit 143' TERM INT HUP
 
 echo "stateless-base: creating builder VM for $SNAP (key=$want, lean=$LEAN_TOOLCHAIN, sha=${HEAD_SHA:0:12})"
 vm=$(boat new --type xlarge --name "leap-ci-base-build-$$" --json | jq -r 'select(.event == "created") | .id' | head -1)
@@ -141,9 +146,6 @@ ssh -F "$ssh_cfg" "$vm" 'set -euo pipefail
 echo "stateless-base: seeding stock-path native objects into host cache"
 NATIVE_OBJECTS=$HOME/.cache/leap/native/objects
 mkdir -p "$NATIVE_OBJECTS"
-if [ -s "$STATE/native-objects.tar.zst" ]; then
-  ssh -F "$ssh_cfg" -o ControlMaster=no -o ControlPath=none "$vm" 'mkdir -p /home/agent/.cache/leap/native/objects && zstd -d -T4 | tar -xf - -C /' < "$STATE/native-objects.tar.zst" || true
-fi
 ssh -F "$ssh_cfg" "$vm" 'set -euo pipefail
   . /home/agent/.remote-env
   mkdir -p /home/agent/.cache/leap/native/objects
@@ -160,6 +162,10 @@ if [ -s "$new_objs" ]; then
 fi
 rm -f "$new_objs"
 
+# The pool's native objects of the last three days into the base, outside ~/.cache; base.native marks when.
+touch "$STATE/base.native.tmp"
+(cd "$NATIVE_OBJECTS" && find . -maxdepth 1 -name '*.o' \( -atime -3 -o -mtime -3 \) -printf '%f\n' | tar -cf - -T - | zstd -T4 -1 -q) |
+  ssh -F "$ssh_cfg" -o ControlMaster=no -o ControlPath=none "$vm" 'mkdir -p /home/agent/leap-native && zstd -d -T4 | tar -xf - -C /home/agent/leap-native'
 ssh -F "$ssh_cfg" "$vm" 'set -euo pipefail
   . /home/agent/.remote-env
   rustup component remove rust-docs 2>/dev/null || true
@@ -171,6 +177,7 @@ ssh -F "$ssh_cfg" "$vm" 'set -euo pipefail
 echo "stateless-base: saving snapshot $SNAP from $vm"
 boat snapshot "$vm" "$SNAP" --json
 
+mv "$STATE/base.native.tmp" "$STATE/base.native"
 echo "$want" > "$STATE/base.key.tmp" && mv "$STATE/base.key.tmp" "$STATE/base.key"
 echo "$HEAD_SHA" > "$STATE/base.sha.tmp" && mv "$STATE/base.sha.tmp" "$STATE/base.sha"
 echo "stateless-base: saved $SNAP (key=$want, sha=${HEAD_SHA:0:12})"
