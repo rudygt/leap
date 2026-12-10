@@ -294,7 +294,7 @@ fn build_with(
     let mut held = super::checkpoint::Held::new(layout.names.len());
     let (order, mut lane) = stripe.as_ref().map_or_else(
         || ((full_deps..layout.names.len()).filter(|&k| selected[k]).collect(), None),
-        |stripe| { let (order, lane) = stripe.plan(&layout, &selected, &held.present); (order, Some(lane)) },
+        |stripe| { let (order, lane) = stripe.plan(&layout, &selected, &held.present_all()); (order, Some(lane)) },
     );
     if stripe.is_some() && order.is_empty() { return None; }
     let targets: Vec<_> = (full_deps..layout.names.len()).filter(|&k| selected[k]).map(|k| layout.names[k].as_str()).collect();
@@ -596,7 +596,7 @@ fn build_with(
             false,
         )
         .unwrap_or_else(|| panic!("{}: failed to restore program module from dependency set", dep_mod.header.module));
-        held.present[k] = true;
+        held.set_present(k, true);
         cx.e.reset();
     }
     let top_out = out;
@@ -658,7 +658,7 @@ fn build_with(
         let cached = cache.as_ref().map(|cache| super::checkpoint::CacheInputs { cache, base, set_hashes: &set_hashes, settings: &settings, leap_only });
         let cache_keys = super::checkpoint::Zygote::precompute_cache_keys(&layout, &selected, cached.as_ref());
         super::checkpoint::Zygote::freeze_base(&mut cx, &lanes.root, multi);
-        held.reallocate();
+        held.freeze_for_fork();
         // Route supervisor bookkeeping, I/O buffers, and scratch allocations to the zygote's
         // `MADV_DONTFORK` private heap; only published updates into `cx` enter the shared heap.
         leap_sys::allocator::set_zygote_default_private();
@@ -719,15 +719,10 @@ fn build_with(
         crate::elab::stx_tmpl::layer_for_lane();
         crate::elab::lean_meta::layer_for_lane(&mut cx.e);
         cx.artifacts.layer_for_lane();
-        let fresh_present = held.present.clone();
-        let fresh_on_si = held.on_stand_ins.clone();
-        let fresh_si = held.stand_in.clone();
+        held.layer_for_lane();
         let fresh_renamed = cx.renamed.clone();
-        let old_present = std::mem::replace(&mut held.present, fresh_present);
-        let old_on_si = std::mem::replace(&mut held.on_stand_ins, fresh_on_si);
-        let old_si = std::mem::replace(&mut held.stand_in, fresh_si);
         let old_renamed = std::mem::replace(&mut cx.renamed, fresh_renamed);
-        std::mem::forget((old_present, old_on_si, old_si, old_renamed));
+        std::mem::forget(old_renamed);
         if save_lane_learning {
             crate::elab::lean_meta::begin_learning();
         }
@@ -763,7 +758,7 @@ fn build_with(
             kernel_setup = crate::instr::count_with_workers() - kernel_start;
         }
         std::mem::forget(std::mem::replace(&mut stripe, Stripe::from_env()));
-        lane = Some(stripe.as_ref().expect("a lane's stripe").forked(&layout, module, &held.present));
+        lane = Some(stripe.as_ref().expect("a lane's stripe").forked(&layout, module, &held.present_all()));
         &lane_out
     } else if *startup_only {
         return Some(0);
@@ -775,7 +770,7 @@ fn build_with(
         crate::instr::cycles_with_workers() - startup_cycles);
     // Stand-ins count among the project's own modules: the dependency board counts the set's. A module installed from
     // its artifact, by the zygote or here, is a unit of the build's trace: its importers' units wait for it.
-    let mut installed = if stripe.is_some() && lane.is_some() { Vec::new() } else { held.present.clone() };
+    let mut installed = if stripe.is_some() && lane.is_some() { Vec::new() } else { held.present_all() };
     let profiling = std::env::var_os("LEAP_PROFILE_BUILD").is_some();
     let mut sequential = if stripe.is_some() && lane.is_some() { Vec::new() } else { order.clone() }.into_iter();
     // The module this process built last: a lane's process leaves what it learned under its name.
@@ -784,8 +779,8 @@ fn build_with(
     while let Some(k) = match (&stripe, &mut lane) { (Some(stripe), Some(lane)) => lane.next(stripe), _ => sequential.next() } {
         let m = &layout.names[k];
         let project_imports = || layout.imports[k].iter().map(|&(j, _)| j).filter(|&j| j >= layout.deps);
-        let blocker = project_imports().find(|&j| !held.present[j]);
-        let upstream = layout.imports[k].iter().any(|&(j, _)| held.on_stand_ins[j]);
+        let blocker = project_imports().find(|&j| !held.present(j));
+        let upstream = layout.imports[k].iter().any(|&(j, _)| held.on_stand_ins(j));
         let failure = recovery.failure(m);
         if failure.is_some_and(|f| f.kernel_lost) && cx.e.m.kernel.is_some() {
             // The module's request was running when the kernel process ended: it builds with a kernel process of its
@@ -903,7 +898,7 @@ fn build_with(
                             if std::mem::replace(&mut seen[j], true) { continue; }
                             todo.extend(layout.imports[j].iter().map(|&(i, _)| i));
                             let n = &layout.names[j];
-                            let own = if j < layout.deps { !stock_deps.contains(n) } else { !held.stand_in[j] };
+                            let own = if j < layout.deps { !stock_deps.contains(n) } else { !held.stand_in(j) };
                             if own && !crate::elab::lean_meta::toolchain_module(n) { out.push((n.clone(), layout.files[j].clone())); }
                         }
                         out
@@ -976,7 +971,7 @@ fn build_with(
                 s
             }
         };
-        held.present[k] = matches!(s, Status::Built { .. });
+        held.set_present(k, matches!(s, Status::Built { .. }));
         // A build with no stock reference stands nothing in: a module that failed is discarded, and its importers are
         // blocked.
         if cx.reference.is_none() && matches!(s, Status::Failed { .. }) {
@@ -1007,7 +1002,7 @@ fn build_with(
                 stages.stand_in += crate::instr::count_with_workers() - i0 - stages.stand_in_check;
                 r
             };
-            held.present[k] = r.is_ok();
+            held.set_present(k, r.is_ok());
             stood_in = Some(r.err());
         }
         if !recovery::in_lane() && let Some(reference) = &mut cx.reference { reference.visibility.remove(&layout.stock[k]); }
@@ -1046,8 +1041,8 @@ fn build_with(
         let mut line = line;
         if from_cache { line["cached"] = json!(true); }
         if from_olean_module { line["olean"] = json!(true); }
-        held.on_stand_ins[k] = upstream || matches!(stood_in, Some(None)) || from_olean_module;
-        held.stand_in[k] = matches!(stood_in, Some(None)) || from_olean_module;
+        held.set_on_stand_ins(k, upstream || matches!(stood_in, Some(None)) || from_olean_module);
+        held.set_stand_in(k, matches!(stood_in, Some(None)) || from_olean_module);
         if let Some(r) = stood_in {
             line["standIn"] = match r {
                 None => json!(true),
@@ -1087,7 +1082,7 @@ fn build_with(
         std::io::Write::write_all(&mut status, format!("{line}\n").as_bytes()).expect("write status");
         status.flush().expect("flush status");
         let imports: Vec<String> = project_imports().map(|j| {
-            let restored = installed.get(j).copied().unwrap_or_else(|| held.present[j]);
+            let restored = installed.get(j).copied().unwrap_or_else(|| held.present(j));
             format!("{}/{}", layout.names[j], if restored { "restore" } else { "write" })
         }).collect();
         let (main_start, kernel_cpu_start) = cpu_start;
