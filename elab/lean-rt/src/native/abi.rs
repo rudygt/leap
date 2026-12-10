@@ -762,7 +762,7 @@ pub(super) extern "C" fn n_app_data(f: u64, a: u64) -> u64 {
 
 pub(crate) unsafe extern "C" fn jit_constant<H: Host>(ctx: *mut NativeCtx, fid: u64) -> u64 {
     let rt = unsafe { rt::<H>(ctx) };
-    let r = rt.constant(fid as u32);
+    let r = rt.call_from_native(fid as u32, &[]);
     ok(rt, r)
 }
 

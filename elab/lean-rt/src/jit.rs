@@ -70,6 +70,8 @@ pub(crate) struct Jit {
     stats: bool,
     /// Per-function call counter (`u32::MAX` once compiled or skipped).
     counts: Vec<u32>,
+    /// Functions touched by `tick` since `begin_learning` (for child -> zygote absorption).
+    hot_touched: Vec<u32>,
     /// Direct pointers of JIT-compiled functions, keyed by `fid`.
     pub(crate) compiled: FxHashMap<u32, usize>,
     /// Fixed-address live dispatch table indexed by `fid` (`0` = not JIT-compiled, else `direct` ptr).
@@ -155,6 +157,7 @@ impl Jit {
             compact,
             stats,
             counts: Vec::new(),
+            hot_touched: Vec::new(),
             compiled: FxHashMap::default(),
             jit_table: vec![0usize; JIT_TABLE_LEN].into_boxed_slice(),
             compiled_count: 0,
@@ -162,6 +165,16 @@ impl Jit {
             total_code_bytes: 0,
             compile_times_us: Vec::new(),
         })
+    }
+
+    /// Reset per-child hot tracking after `fork()` so only functions called in this child are reported.
+    pub(crate) fn begin_learning(&mut self) {
+        self.hot_touched.clear();
+        for c in &mut self.counts {
+            if *c != u32::MAX {
+                *c = 0;
+            }
+        }
     }
 
     /// Increment call count for `f`; returns `true` on the exact call that crosses `threshold`.
@@ -175,12 +188,50 @@ impl Jit {
         if *c == u32::MAX {
             return false;
         }
+        if *c == 0 {
+            self.hot_touched.push(f);
+        }
         *c += 1;
         if *c >= self.threshold {
             *c = u32::MAX;
             return true;
         }
         false
+    }
+
+    /// Add `delta` calls in the zygote; returns `true` if `f` just crossed `threshold`.
+    pub(crate) fn add_calls(&mut self, f: u32, delta: u32) -> bool {
+        let idx = f as usize;
+        if idx >= self.counts.len() {
+            self.counts.resize(idx + 1, 0);
+        }
+        let c = &mut self.counts[idx];
+        if *c == u32::MAX {
+            return false;
+        }
+        *c = c.saturating_add(delta);
+        if *c >= self.threshold {
+            *c = u32::MAX;
+            return true;
+        }
+        false
+    }
+
+    /// Functions called at least `min_calls` times in this child (or compiled locally -> `threshold`).
+    pub(crate) fn hot_counts(&self, min_calls: u32) -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        for &f in &self.hot_touched {
+            let c = self.counts.get(f as usize).copied().unwrap_or(0);
+            let eff = if c == u32::MAX {
+                if self.compiled.contains_key(&f) { self.threshold } else { 0 }
+            } else {
+                c
+            };
+            if eff >= min_calls {
+                out.push((f, eff));
+            }
+        }
+        out
     }
 
     /// Mark `f` as never to be JIT-compiled (e.g. filtered out).
@@ -2009,22 +2060,16 @@ impl<'a, 'b, F: Fn(u32) -> CalleeInfo> LowerCtx<'a, 'b, F> {
 
 impl<H: Host> Rt<H> {
     pub fn report_jit(&self) {
+        if self.is_learning() {
+            return;
+        }
         if let Some(jit) = &self.jit {
             jit.report();
         }
     }
 
-    /// Tick JIT call counter for `f` (`prog`) and compile if it hits threshold.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn maybe_jit_compile(&mut self, f: u32, prog: &'static Prog) -> Option<NativeFn> {
-        let has_filter = {
-            let jit = self.jit.as_mut()?;
-            if !jit.tick(f) {
-                return None;
-            }
-            jit.filter.is_some()
-        };
+    pub(crate) fn jit_compile_now(&mut self, f: u32, prog: &'static Prog) -> Option<NativeFn> {
+        let has_filter = self.jit.as_ref().is_some_and(|j| j.filter.is_some());
         if has_filter {
             let name = self.name_of(f);
             let jit = self.jit.as_mut()?;
@@ -2034,10 +2079,6 @@ impl<H: Host> Rt<H> {
                 jit.skip(f);
                 return None;
             }
-        }
-        let should_compile = true;
-        if !should_compile {
-            return None;
         }
         if prog.np == 0 || self.fns[f as usize].host {
             return None;
@@ -2065,7 +2106,7 @@ impl<H: Host> Rt<H> {
         self.jit = Some(jit);
         match res {
             Ok(nfn) => {
-                self.fns[f as usize].native = Some(nfn);
+                self.fns.set_native(f as usize, nfn);
                 self.entry[f as usize] = crate::interp::Entry::Native(nfn);
                 Some(nfn)
             }
@@ -2074,6 +2115,35 @@ impl<H: Host> Rt<H> {
                 None
             }
         }
+    }
+
+    /// Tick JIT call counter for `f` (`prog`) and compile if it hits threshold.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn maybe_jit_compile(&mut self, f: u32, prog: &'static Prog) -> Option<NativeFn> {
+        {
+            let jit = self.jit.as_mut()?;
+            if !jit.tick(f) {
+                return None;
+            }
+        }
+        self.jit_compile_now(f, prog)
+    }
+
+    /// Accumulate hot call counts reported by a forked child in the zygote and JIT-compile once.
+    pub(crate) fn jit_absorb_calls(&mut self, f: u32, delta: u32) -> bool {
+        if self.fns[f as usize].native.is_some() || !self.preparable(f) {
+            return false;
+        }
+        let crossed = {
+            let Some(jit) = self.jit.as_mut() else { return false };
+            jit.add_calls(f, delta)
+        };
+        if !crossed {
+            return false;
+        }
+        let prog = self.code_of_ret(f);
+        self.jit_compile_now(f, prog).is_some()
     }
 }
 

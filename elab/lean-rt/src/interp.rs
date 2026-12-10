@@ -555,7 +555,7 @@ impl<H: Host> Functions<H> {
     /// the directory itself: loading a library's code then changes no function, and its processes' forks share one
     /// dense array instead of a copy of each function. A shared directory's function takes it as a change of this
     /// runtime's.
-    fn set_native(&mut self, id: usize, n: crate::native::NativeFn) {
+    pub(crate) fn set_native(&mut self, id: usize, n: crate::native::NativeFn) {
         if id < self.imported_len() && !self.is_changed(id) {
             if self.imported.fns[id].native.is_some_and(|cur| cur.direct() == n.direct()) {
                 return;
@@ -1833,6 +1833,7 @@ impl<H: Host> Rt<H> {
 
     /// Prepare `f`'s code now ([`crate::learned`]).
     pub(crate) fn code_of(&mut self, f: u32) { self.code(f); }
+    pub(crate) fn code_of_ret(&mut self, f: u32) -> &'static Prog { self.code(f) }
 
     fn code(&mut self, f: u32) -> &'static Prog {
         if let Some(c) = self.fns[f as usize].code {

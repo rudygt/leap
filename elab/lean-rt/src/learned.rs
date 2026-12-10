@@ -58,6 +58,9 @@ impl<H: Host> Rt<H> {
     /// Start recording what this process learns: call right after the fork.
     pub fn begin_learning(&mut self) {
         self.inherit_names();
+        if let Some(jit) = &mut self.jit {
+            jit.begin_learning();
+        }
         self.learning = Some(Box::new(Learning { slots_at_fork: self.resolved_count(), ..Learning::default() }));
         DECODED.lock().unwrap().clear();
         LEARNING.store(true, Ordering::Relaxed);
@@ -108,7 +111,7 @@ impl<H: Host> Rt<H> {
     }
 
     /// A function whose code [`Rt::absorb`] prepares: one run from its IR declaration.
-    fn preparable(&self, f: u32) -> bool {
+    pub(crate) fn preparable(&self, f: u32) -> bool {
         let fun = &self.fns[f as usize];
         matches!(fun.kind, Kind::Ir) && !fun.host && fun.native.is_none() && fun.head.is_some()
     }
@@ -155,5 +158,34 @@ impl<H: Host> Rt<H> {
         }
         self.refuse_signature_errors();
         (added, prepared)
+    }
+
+    /// Hot interpreted functions (`(encoded_name, calls)`) executed in this child for zygote JIT absorption.
+    pub fn learned_jit_hot(&self) -> Vec<(Vec<u8>, u32)> {
+        let Some(jit) = &self.jit else { return Vec::new() };
+        jit.hot_counts(4)
+            .into_iter()
+            .filter_map(|(f, c)| {
+                if (f as usize) >= self.fns.len() { return None; }
+                let fun = &self.fns[f as usize];
+                (matches!(fun.kind, Kind::Ir) && !fun.host).then(|| (encode_name(fun.name()), c))
+            })
+            .collect()
+    }
+
+    /// Accumulate hot call counts from forked children in the zygote and JIT-compile functions crossing threshold.
+    pub fn absorb_jit_hot(&mut self, hot: &[(Vec<u8>, u32)]) -> usize {
+        if self.jit.is_none() || hot.is_empty() {
+            return 0;
+        }
+        let mut compiled = 0;
+        for (name, calls) in hot {
+            if let Some(f) = self.find_encoded(name)
+                && self.jit_absorb_calls(f, *calls)
+            {
+                compiled += 1;
+            }
+        }
+        compiled
     }
 }
