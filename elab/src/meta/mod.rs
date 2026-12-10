@@ -1933,6 +1933,7 @@ impl Meta {
     /// Replace per-process scratch caches in a forked lane so reads/updates never dirty inherited pages.
     pub fn layer_for_lane(&mut self) {
         let old_seen = std::mem::replace(&mut self.seen_cache, Box::new([const { std::cell::Cell::new(0u64) }; 4096]));
+        let old_recent = std::mem::replace(&mut self.recent_finds, Box::new([const { std::cell::Cell::new(Name::ANON) }; 1024]));
         self.seen_cache_stamp.set((0, 0, 0, 0, 0, 0));
         self.seen_cache_gen.set(1);
         let local_base = self.local.base;
@@ -2021,7 +2022,7 @@ impl Meta {
             old_clth, old_zds, old_un, old_dv, old_dq, old_ref, old_ct, old_syn,
         ));
         std::mem::forget((
-            old_seen, old_local, old_inst_trie, old_active_ns, old_local_insts, old_erased_insts,
+            old_seen, old_recent, old_local, old_inst_trie, old_active_ns, old_local_insts, old_erased_insts,
             old_found, old_mp, old_lasting, old_fv, old_xc, old_iam,
             old_fvars, old_ctx_nodes, old_ctx_names, old_ctx_bis, old_ctx_rk, old_ctx_ri,
             old_mvars, old_massign, old_dassign, old_lmvars, old_lassign, old_trail,

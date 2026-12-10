@@ -331,7 +331,14 @@ impl Tracker {
         recorder.sample(std::process::id());
         let state = Arc::new((Mutex::new(Sampling { recorder, stopping: false }), Condvar::new()));
         let worker = state.clone();
-        let thread = std::thread::Builder::new().name("build-memory".into()).spawn(move || {
+        let in_lane = super::recovery::in_lane();
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(!in_lane));
+        let ready_worker = ready.clone();
+        let thread = std::thread::spawn(move || {
+            if in_lane {
+                leap_sys::allocator::after_fork();
+                ready_worker.store(true, std::sync::atomic::Ordering::Release);
+            }
             let (lock, wake) = &*worker;
             let mut s = lock.lock().expect("memory sampler");
             while !s.stopping {
@@ -340,7 +347,10 @@ impl Tracker {
                 s.recorder.sample(std::process::id());
             }
             s.recorder.save(None);
-        }).expect("start memory sampler");
+        });
+        while !ready.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::yield_now();
+        }
         Self { state, thread: Some(thread) }
     }
 

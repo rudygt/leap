@@ -6,6 +6,7 @@
 
 extern void _mi_theap_default_set(mi_theap_t* theap);
 extern mi_theap_t* _mi_theap_default_safe(void);
+extern mi_threadid_t _mi_thread_id(void);
 extern void* _mi_meta_zalloc(size_t size, mi_memid_t* pmemid);
 extern void _mi_meta_free(void* p, size_t size, mi_memid_t memid);
 extern _Atomic(mi_page_t**)* _mi_page_map;
@@ -92,21 +93,20 @@ static void switch_to_fresh_subproc(bool record_zygote_meta) {
         return;
     }
 
-    // Allocate a brand-new `mi_tld_t` on the fresh OS meta-page so neither the zygote nor a
-    // forked lane ever mutates `subproc_main` or an inherited `mi_tld_t`.
-    mi_tld_t* old_tld = _mi_theap_default_safe()->tld;
+    // Allocate a brand-new `mi_tld_t` on the fresh OS meta-page so neither the zygote, a forked
+    // lane, nor a newly spawned helper thread ever mutates `subproc_main` or an inherited `mi_tld_t`.
     mi_memid_t tld_memid;
     mi_tld_t* new_tld = (mi_tld_t*)_mi_meta_zalloc(sizeof(mi_tld_t), &tld_memid);
     if (new_tld == NULL) {
         mi_option_set(mi_option_disallow_arena_alloc, 0);
         return;
     }
-    new_tld->thread_id = old_tld->thread_id;
+    new_tld->thread_id = _mi_thread_id();
     new_tld->thread_seq = mi_atomic_increment_relaxed(&sp->thread_total_count);
-    new_tld->numa_node = old_tld->numa_node;
+    new_tld->numa_node = 0;
     new_tld->subproc = sp;
     new_tld->theaps = NULL;
-    new_tld->is_in_threadpool = old_tld->is_in_threadpool;
+    new_tld->is_in_threadpool = false;
     new_tld->memid = tld_memid;
     mi_atomic_increment_relaxed(&sp->thread_count);
 

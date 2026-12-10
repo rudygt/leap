@@ -1755,6 +1755,9 @@ pub(super) struct Reference {
 impl Reference {
     /// Drop module `m`'s (stock's `stock`-th) parser entries and visibility: the build will not need them.
     pub(super) fn drop_module(&mut self, m: &str, stock: usize) {
+        if leap_sys::allocator::base_frozen() || super::recovery::in_lane() {
+            return;
+        }
         self.parse.remove(m);
         self.visibility.remove(&stock);
     }
