@@ -798,26 +798,29 @@ mod tests {
                     let init = super::super::super::fun(rt, &format!("Lean.Compiler.LCNF.{ext_name}"));
                     let ext = rt.call_values(init, Vec::new()).unwrap();
                     let envext = ext.borrow().field(0);
-                    let ir = { let module = rt.elab().module; ir_state(rt, module, envext).unwrap() };
                     let exts_ref = super::Env::of(env.borrow()).unwrap().exts();
                     let exported = state(rt, envext, exts_version(exts_ref).unwrap()).unwrap();
                     let mut names: Vec<(Obj, Option<Obj>)> = Vec::new();
-                    for s in [ir.ref_handle(), exported.ref_handle()] {
-                        let modules = s.field(0);
-                        for (i, (src, _)) in sources.iter().enumerate() {
-                            let Src::Image(image) = src else { continue };
-                            let entries = modules.array_get(i);
-                            if entries.array_size() == 0 { continue; }
+                    // The environment resolves imported entries per module. The local state's
+                    // importedEntries field can stay empty even when an image supplies declarations.
+                    let qualified = format!("Lean.Compiler.LCNF.{ext_name}");
+                    let table = image_entry_table(rt, &qualified).unwrap();
+                    for (src, _) in &sources {
+                        let Src::Image(image) = src else { continue };
+                        let i = *image as usize;
+                        for entries in [ir_entries(rt, i, &qualified), visible_image_entries(rt, i, &table)].into_iter().flatten() {
+                            let entries = entries.get();
                             let len = entries.array_size();
+                            if len == 0 { continue; }
                             for index in [0, len / 2, len - 1] {
                                 let entry = entries.array_get(index);
                                 let signature = if sig { entry } else { entry.field(0) };
                                 let name = signature.field(0);
-                                rt.host.exts.extra_owners.insert(NameKey::from_any(name), *image as usize);
+                                rt.host.exts.extra_owners.insert(NameKey::from_any(name), i);
                                 names.push((name.to_owned(), Some(entry.to_owned())));
                             }
-                            if names.len() >= 120 { break; }
                         }
+                        if names.len() >= 120 { break; }
                     }
                     assert!(!names.is_empty(), "{ext_name}");
                     let local = Obj::<lean::Name>::of_str("CompilerLookup.local").erase();
