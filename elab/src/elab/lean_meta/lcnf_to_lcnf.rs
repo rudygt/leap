@@ -268,12 +268,6 @@ struct ToLcnfRunner<'a> {
     to_any: FxHashSet<u32>,
     /// Current sequence of LCNF elements in the active scope.
     seq: Vec<Element>,
-    /// Counter for `_alt.<idx>` / `_k.<idx>` user names in `inlineMatcher` (matching `Core.mkFreshUserName`).
-    /// Wait: `inlineMatcher` uses `mkFreshUserName` which increments `core_st.ngen`! We use `overlay.mk_fresh_fvar_id`-style?
-    /// Actually `mkFreshUserName` uses `Core.nextMacroScope` / `mainModule` (only for `_alt` / `_k` binder names, where
-    /// `bindCases` checks `binderName.getPrefix == _alt`!). Using `mk_fresh_binder_name(_alt)` produces `_alt.<n>`
-    /// whose prefix IS `_alt` — matching `binderName.getPrefix == _alt` identically!
-    alt_idx: u64,
 }
 
 impl<'a> ToLcnfRunner<'a> {
@@ -638,6 +632,16 @@ impl<'a> ToLcnfRunner<'a> {
         }
         env::to_lcnf_flags_insert(rt, decl_name, flags);
         Ok(flags)
+    }
+
+    fn fresh_user_name<C: Core>(&self, rt: &mut Rt<MetaHost<C>>, base: NativeName) -> ToR<NativeName> {
+        let base = syntax::lean_name_owned(&mut rt.host, base);
+        // Core.mkFreshUserName advances nextMacroScope in the active Core.State.
+        // The LCNF overlay owns ngen and leaves the macro-scope counter in that state.
+        let name = unwrap_est(lean_rt::calls::core_mk_fresh_user_name(
+            rt, base, self.core_ctx, self.core_st, Erased,
+        )?)?;
+        Ok(syntax::native_name_ref(&mut rt.host, name.borrow()))
     }
 
     fn cleanup_binder_name<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, bn: NativeName) -> Obj<Name> {
@@ -1538,9 +1542,8 @@ impl<'a> ToLcnfRunner<'a> {
             let body = if xs.is_empty() { cur } else { rt.elab().m.st().instantiate_rev(cur, &xs) };
             if xs.len() > num_params {
                 let tail_lam = rt.elab().m.mk_lambda(&xs[num_params..], body).map_err(|_| ToLcnfErr::BailToLean)?;
+                let k_name = self.fresh_user_name(rt, self.special.name_k)?;
                 let tail_ty = self.infer_type(rt, tail_lam)?;
-                self.alt_idx += 1;
-                let k_name = rt.elab().m.st().names.num(self.special.name_k, self.alt_idx);
                 let let_fv = rt.elab().m.push_local_raw(k_name, tail_ty, Some(tail_lam), BI::Default);
                 let let_fvid = rt.elab().m.fvar_id(let_fv);
                 let let_e = rt
@@ -1625,9 +1628,8 @@ impl<'a> ToLcnfRunner<'a> {
                 for (i, &nparams) in mi.alt_num_params.iter().enumerate() {
                     let alt_idx = first_alt + i;
                     let alt = self.normalize_alt(rt, call_args[alt_idx], nparams as usize)?;
+                    let alt_name = self.fresh_user_name(rt, self.special.name_alt)?;
                     let alt_ty = self.infer_type(rt, alt)?;
-                    self.alt_idx += 1;
-                    let alt_name = rt.elab().m.st().names.num(self.special.name_alt, self.alt_idx);
                     let fv = rt.elab().m.push_local_raw(alt_name, alt_ty, Some(alt), BI::Default);
                     call_args[alt_idx] = fv;
                     let_fvids.push(rt.elab().m.fvar_id(fv));
@@ -2648,7 +2650,6 @@ lean_rt::prim! {
             native_to_lean_fv: FxHashMap::default(),
             to_any: FxHashSet::default(),
             seq: Vec::new(),
-            alt_idx: 0,
         };
 
         let res = (|| -> ToR<Obj<LcnfCode>> {
@@ -2879,7 +2880,6 @@ lean_rt::prim! {
             native_to_lean_fv: FxHashMap::default(),
             to_any: FxHashSet::default(),
             seq: Vec::new(),
-            alt_idx: 0,
         };
 
         let res = (|| -> ToR<Obj<LcnfCode>> {

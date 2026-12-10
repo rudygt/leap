@@ -3243,6 +3243,12 @@ pub fn lcnf_infer_const_type<H: Host>(rt: &mut Rt<H>, decl_name: Obj<Name>, us: 
     rt.call_stub(538, (decl_name, us, a, a3, a4, a5, field6, ))
 }
 
+/// `Lean.Core.mkFreshUserName : Lean.Name → Lean.Core.CoreM Lean.Name`
+#[inline(always)]
+pub fn core_mk_fresh_user_name<H: Host>(rt: &mut Rt<H>, n: Obj<Name>, a: Ref<'_, CoreContext>, a2: Ref<'_, StRef<CoreState>>, field3: Erased) -> R<Obj<EstOut<Any, Any, Name>>> {
+    rt.call_stub(539, (n, a, a2, field3, ))
+}
+
 /// Each function's name and signature, by its index.
 pub const CALLS: &[(&str, Sig)] = &[
     ("Leap.nativeFixedTerm", Sig { params: &[<Obj<Nat> as Param>::PASS], result: <Obj<Any> as Param>::PASS }),
@@ -3784,4 +3790,5 @@ pub const CALLS: &[(&str, Sig)] = &[
     ("Lean.Compiler.LCNF.getOtherDeclBaseType", Sig { params: &[<Obj<Name> as Param>::PASS, <Obj<List<Level>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Expr>> as Param>::PASS }),
     ("Lean.Compiler.LCNF.getOtherDeclMonoType", Sig { params: &[<Obj<Name> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Expr>> as Param>::PASS }),
     ("Lean.Compiler.LCNF.InferType.Pure.inferConstType", Sig { params: &[<Obj<Name> as Param>::PASS, <Obj<List<Level>> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Expr>> as Param>::PASS }),
+    ("Lean.Core.mkFreshUserName", Sig { params: &[<Obj<Name> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Name>> as Param>::PASS }),
 ];

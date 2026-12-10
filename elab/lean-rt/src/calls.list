@@ -537,3 +537,4 @@ Lean.getInitFnNameFor? as lcnf_get_init_fn_name_for
 Lean.Compiler.LCNF.getOtherDeclBaseType as lcnf_get_other_decl_base_type
 Lean.Compiler.LCNF.getOtherDeclMonoType as lcnf_get_other_decl_mono_type
 Lean.Compiler.LCNF.InferType.Pure.inferConstType as lcnf_infer_const_type
+Lean.Core.mkFreshUserName as core_mk_fresh_user_name
