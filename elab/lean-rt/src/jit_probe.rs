@@ -16,6 +16,8 @@ pub(crate) struct Probe {
     limits: Vec<u64>,
     entries: Vec<u64>,
     ops: [u64; 2],
+    start_instructions: u64,
+    pub(crate) generation: u64,
     fd: Option<(u32, OwnedFd)>,
     samples: Option<OwnedFd>,
 }
@@ -31,7 +33,7 @@ impl Probe {
         let replay = std::env::var_os("M3_GATE_REPLAY").map(PathBuf::from);
         let observe = std::env::var_os("M3_GATE_COUNTS").is_some();
         Some(Box::new(Self { dir, replay, observe, module: None, replay_names: Default::default(),
-            limits: Vec::new(), entries: Vec::new(), ops: [0; 2], fd: None, samples: None }))
+            limits: Vec::new(), entries: Vec::new(), ops: [0; 2], start_instructions: 0, generation: 0, fd: None, samples: None }))
     }
 
     pub fn clock(&mut self) -> u64 {
@@ -72,6 +74,8 @@ impl<H: Host> Rt<H> {
             }
             edges::reset();
             p.samples = samples::start();
+            p.generation = 0;
+            p.start_instructions = p.clock();
             if let Some(jit) = &self.jit {
                 for counts in jit.probe_counts.values() {
                     counts.entries.set(0);
@@ -79,7 +83,8 @@ impl<H: Host> Rt<H> {
                 }
             }
         } else {
-            let sampled = samples::stop(p.samples.take());
+            let instructions = p.clock() - p.start_instructions;
+            let sampled = samples::stop(p.samples.take(), self.jit.as_ref().map(|j| &j.body_ranges));
             let mut rows = Vec::new();
             if let Some(jit) = &self.jit {
                 for (&fid, counts) in &jit.probe_counts {
@@ -90,7 +95,7 @@ impl<H: Host> Rt<H> {
                 }
             }
             rows.sort_unstable();
-            let out = serde_json::json!({"edges":edges::totals(),"calibration":edges::calibration(),"module":module,"pid":std::process::id(),"interpOps":p.ops,"samples":sampled,"generated":rows});
+            let out = serde_json::json!({"instructions":instructions, "generation":p.generation, "edges":edges::totals(),"calibration":edges::calibration(),"module":module,"pid":std::process::id(),"interpOps":p.ops,"samples":sampled,"generated":rows});
             serde_json::to_writer(File::create(path).unwrap(), &out).unwrap();
             p.module = None;
         }
@@ -135,6 +140,10 @@ mod samples {
     pub(super) fn set(covered: bool) { TIER.set(usize::from(covered)); }
 
     static RING: AtomicUsize = AtomicUsize::new(0);
+    const LIMIT: usize = 262144;
+    static IPS: [AtomicUsize; LIMIT] = [const {AtomicUsize::new(0)}; LIMIT];
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    static LOST: AtomicUsize = AtomicUsize::new(0);
     const PAGE: usize = 4096;
     const SIZE: usize = 8*PAGE;
     fn drain() {
@@ -155,6 +164,10 @@ mod samples {
                     let ip=word(tail+8) as usize;
                     let idx=if (START.load(Relaxed)..END.load(Relaxed)).contains(&ip) { TIER.get() } else { 2 };
                     N[idx].fetch_add(1,Relaxed);
+                    let pos = COUNT.fetch_add(1, Relaxed);
+                    if let Some(slot) = IPS.get(pos) { slot.store(ip, Relaxed); }
+                } else if header as u32 == 2 {
+                    LOST.fetch_add(1, Relaxed);
                 }
                 tail+=bytes;
             }
@@ -174,12 +187,14 @@ mod samples {
         START.store(start, Relaxed);
         END.store(start+usize::from_str_radix(size,16).unwrap(), Relaxed);
         for n in &N { n.store(0,Relaxed); }
+        COUNT.store(0,Relaxed);
+        LOST.store(0,Relaxed);
         TIER.set(0);
         // Keep this separate from ordinary build counters. It runs only in the diagnostic replay.
         let mut attr=[0u8;128];
         attr[4..8].copy_from_slice(&128u32.to_ne_bytes());
         attr[8..16].copy_from_slice(&1u64.to_ne_bytes()); // instructions
-        attr[16..24].copy_from_slice(&4_000_037u64.to_ne_bytes()); // sample_period
+        attr[16..24].copy_from_slice(&500_009u64.to_ne_bytes()); // sample_period
         attr[24..32].copy_from_slice(&1u64.to_ne_bytes()); // PERF_SAMPLE_IP
         attr[40..48].copy_from_slice(&((1u64<<5)|(1u64<<6)|1).to_ne_bytes()); // disabled, user only
         attr[48..52].copy_from_slice(&1u32.to_ne_bytes()); // wakeup_events
@@ -206,7 +221,7 @@ mod samples {
         }
     }
 
-    pub(super) fn stop(fd: Option<OwnedFd>) -> [u64;3] {
+    pub(super) fn stop(fd: Option<OwnedFd>, ranges: Option<&std::collections::BTreeMap<usize, usize>>) -> [u64;4] {
         if let Some(fd)=fd {
             // SAFETY: disable this module's sample source before reading its totals.
             unsafe { libc::ioctl(fd.as_raw_fd(),0x2401,0); }
@@ -214,7 +229,13 @@ mod samples {
             let map=RING.swap(0,Relaxed);
             unsafe { libc::munmap(map as *mut _,PAGE+SIZE); }
         }
-        std::array::from_fn(|i| N[i].load(Relaxed))
+        let n = COUNT.load(Relaxed);
+        assert!(n <= LIMIT && LOST.load(Relaxed) == 0, "missing PMU samples");
+        let body = ranges.map_or(0, |ranges| IPS[..n].iter().filter(|slot| {
+            let ip = slot.load(Relaxed);
+            ranges.range(..=ip).next_back().is_some_and(|(&start, &len)| ip - start < len)
+        }).count());
+        [N[0].load(Relaxed),N[1].load(Relaxed),N[2].load(Relaxed),body as u64]
     }
 }
 

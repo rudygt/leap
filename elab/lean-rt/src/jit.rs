@@ -61,6 +61,7 @@ const JIT_TABLE_LEN: usize = 1 << 20;
 
 pub(crate) struct Jit {
     pub(crate) probe_counts: FxHashMap<u32, Box<crate::jit_probe::Generated>>,
+    pub(crate) body_ranges: std::collections::BTreeMap<usize, usize>,
     module: JITModule,
     ctx: cranelift_codegen::Context,
     fb_ctx: FunctionBuilderContext,
@@ -155,6 +156,7 @@ impl Jit {
 
         Box::new(Jit {
             probe_counts: Default::default(),
+            body_ranges: Default::default(),
             module,
             ctx,
             fb_ctx: FunctionBuilderContext::new(),
@@ -322,6 +324,7 @@ impl Jit {
         let ptr = self.module.get_finalized_function(func_id);
 
         let dt_ns = t0.elapsed().as_nanos() as u64;
+        self.body_ranges.insert(ptr as usize, code_bytes);
         self.compiled.insert(fid, ptr as usize);
         if (fid as usize) < self.jit_table.len() {
             self.jit_table[fid as usize] = ptr as usize;
@@ -2132,6 +2135,7 @@ impl<H: Host> Rt<H> {
         });
         if let Some(start) = start {
             let instructions = self.jit_probe.as_mut().unwrap().clock() - start;
+            self.jit_probe.as_mut().unwrap().generation += instructions;
             if res.is_ok() {
                 let hash = self.decl_hash_of(f);
                 self.jit_probe.as_ref().unwrap().generated(&name, hash, instructions, jit.total_code_bytes-before);
