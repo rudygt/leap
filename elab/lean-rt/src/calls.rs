@@ -2991,6 +2991,90 @@ pub fn lcnf_mk_forall_params<H: Host>(rt: &mut Rt<H>, pu: u8, params: Obj<Array<
     rt.call_stub(496, (pu, params, type_, a, a4, a5, a6, field7, ))
 }
 
+/// `Lean.Compiler.LCNF.Decl.isTemplateLike : {pu : Lean.Compiler.LCNF.Purity} → Lean.Compiler.LCNF.Decl pu → Lean.Core.CoreM Bool`
+#[inline(always)]
+pub fn lcnf_decl_is_template_like<H: Host>(rt: &mut Rt<H>, pu: u8, decl: Obj<LcnfDecl>, a: Ref<'_, CoreContext>, a3: Ref<'_, StRef<CoreState>>, field4: Erased) -> R<Obj<EstOut<Any, Any, Any>>> {
+    rt.call_stub(497, (pu, decl, a, a3, field4, ))
+}
+
+/// `Lean.Compiler.LCNF.Simp.ConstantFold.folderExt : Lean.PersistentEnvExtension Lean.Compiler.LCNF.Simp.ConstantFold.FolderOleanEntry Lean.Compiler.LCNF.Simp.ConstantFold.FolderEntry (Prod (List Lean.Compiler.LCNF.Simp.ConstantFold.FolderEntry) (Lean.SMap Lean.Name Lean.Compiler.LCNF.Simp.ConstantFold.Folder))`
+#[inline(always)]
+pub fn lcnf_folder_ext<H: Host>(rt: &mut Rt<H>) -> R<Obj<PersistentEnvExtension<Any, Any, Prod<List<Any>, SMap<Name, Any>>>>> {
+    rt.call_stub(498, ())
+}
+
+/// `Lean.Compiler.LCNF.Simp.ConstantFold.applyFolders : Lean.Compiler.LCNF.LetDecl Lean.Compiler.LCNF.Purity.pure → Lean.SMap Lean.Name Lean.Compiler.LCNF.Simp.ConstantFold.Folder → Lean.Compiler.LCNF.CompilerM (Option (Array (Lean.Compiler.LCNF.CodeDecl Lean.Compiler.LCNF.Purity.pure)))`
+#[inline(always)]
+pub fn lcnf_apply_folders<H: Host>(rt: &mut Rt<H>, decl: Obj<LcnfLetDecl>, folders: Ref<'_, SMap<Name, Any>>, a: Ref<'_, LcnfCompilerContext>, a3: Ref<'_, StRef<CompilerMState>>, a4: Ref<'_, CoreContext>, a5: Ref<'_, StRef<CoreState>>, field6: Erased) -> R<Obj<EstOut<Any, Any, Opt<Array<LcnfCodeDecl>>>>> {
+    rt.call_stub(499, (decl, folders, a, a3, a4, a5, field6, ))
+}
+
+/// `Lean.Compiler.LCNF.FunDecl.etaExpand : Lean.Compiler.LCNF.FunDecl Lean.Compiler.LCNF.Purity.pure → Lean.Compiler.LCNF.CompilerM (Lean.Compiler.LCNF.FunDecl Lean.Compiler.LCNF.Purity.pure)`
+#[inline(always)]
+pub fn lcnf_fun_decl_eta_expand<H: Host>(rt: &mut Rt<H>, decl: Obj<LcnfFunDecl>, a: Ref<'_, LcnfCompilerContext>, a2: Ref<'_, StRef<CompilerMState>>, a3: Ref<'_, CoreContext>, a4: Ref<'_, StRef<CoreState>>, field5: Erased) -> R<Obj<EstOut<Any, Any, LcnfFunDecl>>> {
+    rt.call_stub(500, (decl, a, a2, a3, a4, field5, ))
+}
+
+/// `Lean.Compiler.LCNF.inferAppType : {pu : Lean.Compiler.LCNF.Purity} → Lean.Expr → Array (Lean.Compiler.LCNF.Arg pu) → Lean.Compiler.LCNF.CompilerM Lean.Expr`
+#[inline(always)]
+pub fn lcnf_infer_app_type<H: Host>(rt: &mut Rt<H>, pu: u8, fn_type: Obj<Expr>, args: Obj<Array<LcnfArg>>, a: Ref<'_, LcnfCompilerContext>, a4: Ref<'_, StRef<CompilerMState>>, a5: Ref<'_, CoreContext>, a6: Ref<'_, StRef<CoreState>>, field7: Erased) -> R<Obj<EstOut<Any, Any, Expr>>> {
+    rt.call_stub(501, (pu, fn_type, args, a, a4, a5, a6, field7, ))
+}
+
+/// `Lean.Compiler.LCNF.inferType : Lean.Expr → Lean.Compiler.LCNF.CompilerM Lean.Expr`
+#[inline(always)]
+pub fn lcnf_infer_type<H: Host>(rt: &mut Rt<H>, e: Obj<Expr>, a: Ref<'_, LcnfCompilerContext>, a2: Ref<'_, StRef<CompilerMState>>, a3: Ref<'_, CoreContext>, a4: Ref<'_, StRef<CoreState>>, field5: Erased) -> R<Obj<EstOut<Any, Any, Expr>>> {
+    rt.call_stub(502, (e, a, a2, a3, a4, field5, ))
+}
+
+/// `Lean.Compiler.LCNF.eqvTypes : Lean.Expr → Lean.Expr → Bool`
+#[inline(always)]
+pub fn lcnf_eqv_types<H: Host>(rt: &mut Rt<H>, a: Obj<Expr>, b: Obj<Expr>) -> R<bool> {
+    rt.call_stub(503, (a, b, ))
+}
+
+/// `Lean.Compiler.LCNF.mkCasesResultType : {pu : Lean.Compiler.LCNF.Purity} → Array (Lean.Compiler.LCNF.Alt pu) → Lean.Compiler.LCNF.CompilerM Lean.Expr`
+#[inline(always)]
+pub fn lcnf_mk_cases_result_type<H: Host>(rt: &mut Rt<H>, pu: u8, alts: Obj<Array<LcnfAlt>>, a: Ref<'_, LcnfCompilerContext>, a3: Ref<'_, StRef<CompilerMState>>, a4: Ref<'_, CoreContext>, a5: Ref<'_, StRef<CoreState>>, field6: Erased) -> R<Obj<EstOut<Any, Any, Expr>>> {
+    rt.call_stub(504, (pu, alts, a, a3, a4, a5, field6, ))
+}
+
+/// `Lean.Compiler.LCNF.Simp.simpJpCases? : Lean.Compiler.LCNF.Code Lean.Compiler.LCNF.Purity.pure → Lean.Compiler.LCNF.CompilerM (Option (Lean.Compiler.LCNF.Code Lean.Compiler.LCNF.Purity.pure))`
+#[inline(always)]
+pub fn lcnf_simp_jp_cases<H: Host>(rt: &mut Rt<H>, code: Obj<LcnfCode>, a: Ref<'_, LcnfCompilerContext>, a2: Ref<'_, StRef<CompilerMState>>, a3: Ref<'_, CoreContext>, a4: Ref<'_, StRef<CoreState>>, field5: Erased) -> R<Obj<EstOut<Any, Any, Opt<LcnfCode>>>> {
+    rt.call_stub(505, (code, a, a2, a3, a4, field5, ))
+}
+
+/// `Lean.Compiler.LCNF.Decl.reduceJpArity : Lean.Compiler.LCNF.Decl Lean.Compiler.LCNF.Purity.pure → Lean.Compiler.LCNF.CompilerM (Lean.Compiler.LCNF.Decl Lean.Compiler.LCNF.Purity.pure)`
+#[inline(always)]
+pub fn lcnf_decl_reduce_jp_arity<H: Host>(rt: &mut Rt<H>, decl: Obj<LcnfDecl>, a: Ref<'_, LcnfCompilerContext>, a2: Ref<'_, StRef<CompilerMState>>, a3: Ref<'_, CoreContext>, a4: Ref<'_, StRef<CoreState>>, field5: Erased) -> R<Obj<EstOut<Any, Any, LcnfDecl>>> {
+    rt.call_stub(506, (decl, a, a2, a3, a4, field5, ))
+}
+
+/// `Lean.Compiler.LCNF.hasLocalInst : Lean.Expr → Lean.Core.CoreM Bool`
+#[inline(always)]
+pub fn lcnf_has_local_inst<H: Host>(rt: &mut Rt<H>, type_: Obj<Expr>, a: Ref<'_, CoreContext>, a2: Ref<'_, StRef<CoreState>>, field3: Erased) -> R<Obj<EstOut<Any, Any, Any>>> {
+    rt.call_stub(507, (type_, a, a2, field3, ))
+}
+
+/// `Lean.isInstanceReducibleCore : Lean.Environment → Lean.Name → Bool`
+#[inline(always)]
+pub fn is_instance_reducible_core<H: Host>(rt: &mut Rt<H>, env: Obj<Any>, decl_name: Obj<Name>) -> R<bool> {
+    rt.call_stub(508, (env, decl_name, ))
+}
+
+/// `Lean.Compiler.LCNF.mkNewParams : {pu : Lean.Compiler.LCNF.Purity} → Lean.Expr → Lean.Compiler.LCNF.CompilerM (Array (Lean.Compiler.LCNF.Param pu))`
+#[inline(always)]
+pub fn lcnf_mk_new_params<H: Host>(rt: &mut Rt<H>, pu: u8, type_: Obj<Expr>, a: Ref<'_, LcnfCompilerContext>, a3: Ref<'_, StRef<CompilerMState>>, a4: Ref<'_, CoreContext>, a5: Ref<'_, StRef<CoreState>>, field6: Erased) -> R<Obj<EstOut<Any, Any, Array<LcnfParam>>>> {
+    rt.call_stub(509, (pu, type_, a, a3, a4, a5, field6, ))
+}
+
+/// `Lean.Compiler.getImplementedBy? : Lean.Environment → Lean.Name → Option Lean.Name`
+#[inline(always)]
+pub fn lcnf_get_implemented_by<H: Host>(rt: &mut Rt<H>, env: Obj<Any>, decl_name: Obj<Name>) -> R<Obj<Opt<Name>>> {
+    rt.call_stub(510, (env, decl_name, ))
+}
+
 /// Each function's name and signature, by its index.
 pub const CALLS: &[(&str, Sig)] = &[
     ("Leap.nativeFixedTerm", Sig { params: &[<Obj<Nat> as Param>::PASS], result: <Obj<Any> as Param>::PASS }),
@@ -3490,4 +3574,18 @@ pub const CALLS: &[(&str, Sig)] = &[
     ("Lean.Meta.LibrarySearch.droppedKeys", Sig { params: &[], result: <Obj<List<List<LazyDiscrKey>>> as Param>::PASS }),
     ("Lean.Compiler.LCNF.Code.inferType", Sig { params: &[<u8 as Param>::PASS, <Obj<LcnfCode> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Expr>> as Param>::PASS }),
     ("Lean.Compiler.LCNF.mkForallParams", Sig { params: &[<u8 as Param>::PASS, <Obj<Array<LcnfParam>> as Param>::PASS, <Ref<'static, Expr> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Expr>> as Param>::PASS }),
+    ("Lean.Compiler.LCNF.Decl.isTemplateLike", Sig { params: &[<u8 as Param>::PASS, <Obj<LcnfDecl> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Any>> as Param>::PASS }),
+    ("Lean.Compiler.LCNF.Simp.ConstantFold.folderExt", Sig { params: &[], result: <Obj<PersistentEnvExtension<Any, Any, Prod<List<Any>, SMap<Name, Any>>>> as Param>::PASS }),
+    ("Lean.Compiler.LCNF.Simp.ConstantFold.applyFolders", Sig { params: &[<Obj<LcnfLetDecl> as Param>::PASS, <Ref<'static, SMap<Name, Any>> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Opt<Array<LcnfCodeDecl>>>> as Param>::PASS }),
+    ("Lean.Compiler.LCNF.FunDecl.etaExpand", Sig { params: &[<Obj<LcnfFunDecl> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, LcnfFunDecl>> as Param>::PASS }),
+    ("Lean.Compiler.LCNF.inferAppType", Sig { params: &[<u8 as Param>::PASS, <Obj<Expr> as Param>::PASS, <Obj<Array<LcnfArg>> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Expr>> as Param>::PASS }),
+    ("Lean.Compiler.LCNF.inferType", Sig { params: &[<Obj<Expr> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Expr>> as Param>::PASS }),
+    ("Lean.Compiler.LCNF.eqvTypes", Sig { params: &[<Obj<Expr> as Param>::PASS, <Obj<Expr> as Param>::PASS], result: <bool as Param>::PASS }),
+    ("Lean.Compiler.LCNF.mkCasesResultType", Sig { params: &[<u8 as Param>::PASS, <Obj<Array<LcnfAlt>> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Expr>> as Param>::PASS }),
+    ("Lean.Compiler.LCNF.Simp.simpJpCases?", Sig { params: &[<Obj<LcnfCode> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Opt<LcnfCode>>> as Param>::PASS }),
+    ("Lean.Compiler.LCNF.Decl.reduceJpArity", Sig { params: &[<Obj<LcnfDecl> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, LcnfDecl>> as Param>::PASS }),
+    ("Lean.Compiler.LCNF.hasLocalInst", Sig { params: &[<Obj<Expr> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Any>> as Param>::PASS }),
+    ("Lean.isInstanceReducibleCore", Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <bool as Param>::PASS }),
+    ("Lean.Compiler.LCNF.mkNewParams", Sig { params: &[<u8 as Param>::PASS, <Obj<Expr> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Array<LcnfParam>>> as Param>::PASS }),
+    ("Lean.Compiler.getImplementedBy?", Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <Obj<Opt<Name>> as Param>::PASS }),
 ];

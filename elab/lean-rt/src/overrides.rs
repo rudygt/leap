@@ -5672,3 +5672,51 @@ impl Signature for LcnfSimpInlineProjInst {
     fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), args.get(5), args.get(6), args.get(7), args.get(8), ) }
 }
 
+/// `Lean.Compiler.LCNF.Decl.simp : Lean.Compiler.LCNF.Decl Lean.Compiler.LCNF.Purity.pure → Lean.Compiler.LCNF.Simp.Config → Lean.Compiler.LCNF.CompilerM (Lean.Compiler.LCNF.Decl Lean.Compiler.LCNF.Purity.pure)`
+pub enum LcnfDeclSimp {}
+
+impl ParamAt<0> for LcnfDeclSimp { type T = LcnfDecl; }
+impl ParamAt<1> for LcnfDeclSimp { type T = LcnfSimpConfig; }
+impl ParamAt<2> for LcnfDeclSimp { type T = LcnfCompilerContext; }
+impl ParamAt<3> for LcnfDeclSimp { type T = StRef<CompilerMState>; }
+impl ParamAt<4> for LcnfDeclSimp { type T = CoreContext; }
+impl ParamAt<5> for LcnfDeclSimp { type T = StRef<CoreState>; }
+impl Signature for LcnfDeclSimp {
+    const NAME: &'static str = "Lean.Compiler.LCNF.Decl.simp";
+    const SIG: &'static Sig = &Sig { params: &[<Obj<LcnfDecl> as Param>::PASS, <Obj<LcnfSimpConfig> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, LcnfDecl>> as Give>::PASS };
+    type Params<'a> = (Obj<LcnfDecl>, Obj<LcnfSimpConfig>, Ref<'a, LcnfCompilerContext>, Ref<'a, StRef<CompilerMState>>, Ref<'a, CoreContext>, Ref<'a, StRef<CoreState>>, Erased, );
+    type Result = Obj<EstOut<Any, Any, LcnfDecl>>;
+    #[inline(always)]
+    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), args.get(5), args.get(6), ) }
+}
+
+/// `Lean.Compiler.LCNF.normalizeFVarIds : {pu : Lean.Compiler.LCNF.Purity} → Lean.Compiler.LCNF.Decl pu → Lean.Core.CoreM (Lean.Compiler.LCNF.Decl pu)`
+pub enum LcnfNormalizeFVarIds {}
+
+impl ParamAt<1> for LcnfNormalizeFVarIds { type T = LcnfDecl; }
+impl ParamAt<2> for LcnfNormalizeFVarIds { type T = CoreContext; }
+impl ParamAt<3> for LcnfNormalizeFVarIds { type T = StRef<CoreState>; }
+impl Signature for LcnfNormalizeFVarIds {
+    const NAME: &'static str = "Lean.Compiler.LCNF.normalizeFVarIds";
+    const SIG: &'static Sig = &Sig { params: &[<u8 as Param>::PASS, <Obj<LcnfDecl> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, LcnfDecl>> as Give>::PASS };
+    type Params<'a> = (u8, Obj<LcnfDecl>, Ref<'a, CoreContext>, Ref<'a, StRef<CoreState>>, Erased, );
+    type Result = Obj<EstOut<Any, Any, LcnfDecl>>;
+    #[inline(always)]
+    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), ) }
+}
+
+/// `Lean.Compiler.LCNF.shouldGenerateCode : Lean.Name → Lean.Core.CoreM Bool`
+pub enum LcnfShouldGenerateCode {}
+
+impl ParamAt<0> for LcnfShouldGenerateCode { type T = Name; }
+impl ParamAt<1> for LcnfShouldGenerateCode { type T = CoreContext; }
+impl ParamAt<2> for LcnfShouldGenerateCode { type T = StRef<CoreState>; }
+impl Signature for LcnfShouldGenerateCode {
+    const NAME: &'static str = "Lean.Compiler.LCNF.shouldGenerateCode";
+    const SIG: &'static Sig = &Sig { params: &[<Obj<Name> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Any>> as Give>::PASS };
+    type Params<'a> = (Obj<Name>, Ref<'a, CoreContext>, Ref<'a, StRef<CoreState>>, Erased, );
+    type Result = Obj<EstOut<Any, Any, Any>>;
+    #[inline(always)]
+    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), ) }
+}
+

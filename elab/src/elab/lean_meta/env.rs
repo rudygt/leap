@@ -4381,6 +4381,65 @@ pub(super) fn base_type_cache_insert<C: Core>(
     rt.host.exts.compiler_entries.base_type_cache_insert(decl_name, ty);
 }
 
+pub(super) use compiler::{ProjFieldClass, SimpDeclCacheEntry};
+
+pub(super) fn proj_field_class_get<C: Core>(
+    rt: &mut Rt<H<C>>,
+    key: (Name, usize, usize, crate::meta::FindRevision, bool),
+    struct_name: Name,
+    idx: usize,
+) -> Option<(usize, ProjFieldClass)> {
+    rt.host.exts.compiler_entries.proj_field_class_get(key, struct_name, idx)
+}
+
+pub(super) fn proj_field_class_insert<C: Core>(
+    rt: &mut Rt<H<C>>,
+    struct_name: Name,
+    idx: usize,
+    expected_args: usize,
+    kind: ProjFieldClass,
+) {
+    rt.host.exts.compiler_entries.proj_field_class_insert(struct_name, idx, expected_args, kind);
+}
+
+pub(super) fn simp_decl_cache_begin<C: Core>(
+    rt: &mut Rt<H<C>>,
+    checked_env: Env<'_>,
+    phase: u8,
+    small_threshold: u64,
+) -> R<()> {
+    let module = rt.elab().module;
+    let exts_ver = exts_version(checked_env.exts())?;
+    let checked_ver = checked_exts_version(rt, checked_env.get())?;
+    let key = (
+        module,
+        checked_env.epoch(),
+        checked_env.scope(),
+        exts_ver,
+        checked_ver,
+        checked_env.exporting(),
+        phase,
+        small_threshold,
+    );
+    rt.host.exts.compiler_entries.simp_decl_cache_begin(key);
+    Ok(())
+}
+
+pub(super) fn simp_decl_cache_get<C: Core>(
+    rt: &Rt<H<C>>,
+    name: Ref<'_, lean::Name>,
+) -> Option<SimpDeclCacheEntry> {
+    rt.host.exts.compiler_entries.simp_decl_cache_get(name).cloned()
+}
+
+pub(super) fn simp_decl_cache_insert<C: Core>(
+    rt: &mut Rt<H<C>>,
+    name: Obj<lean::Name>,
+    entry: SimpDeclCacheEntry,
+) {
+    rt.host.exts.compiler_entries.simp_decl_cache_insert(name, entry);
+}
+
 pub(super) use maps::is_class_in_env;
 
 /// Whether `name` is a constructor (`ConstantInfo.ctorInfo`) in `env` (`None` for non-engine environments).
@@ -4564,6 +4623,93 @@ pub(super) fn ctor_info_in_env<C: Core>(
 
 /// Whether `name` is registered as an active instance in `env` (`Meta.isInstanceCore`).
 /// Returns `None` for non-engine environments so callers can fall back to Lean.
+
+/// Whether `name` is an inductive type with zero constructors in `env`.
+/// Returns `None` for non-engine environments.
+pub(super) fn induct_has_no_ctors_in_env<C: Core>(
+    rt: &mut Rt<H<C>>,
+    env: Ref<'_>,
+    name: Ref<'_, lean::Name>,
+) -> R<Option<bool>> {
+    let checked_env = match rt.host.exts.checked_env.as_ref().and_then(|c| Env::of_checked(env, c)) {
+        Some(checked) => checked,
+        None => {
+            let checked = Env::of(env)?;
+            if !checked.engine() {
+                return Ok(None);
+            }
+            checked
+        }
+    };
+    let name_any = name.erase();
+    if checked_env.engine() && checked_env.full() && !name_any.is_scalar() {
+        let id = checked_env.scope();
+        let consts = checked_env.constants();
+        if (id == 0 || rt.host.exts.realizations.active() == id) && constants_ref(consts).extra.is_none() {
+            let public = checked_env.exporting();
+            let generation = memo_generation(&mut rt.host);
+            let bindings = &constants_ref(consts).bindings;
+            if let Some(i) = rt.host.exts.find_memo.get(name_any, bindings, public, generation) {
+                let entry = &rt.host.exts.find_memo.entries[i];
+                let v = entry.value.ref_handle();
+                if v.is_scalar() {
+                    return Ok(Some(false));
+                }
+                if let Ok(ci) = v.downcast::<lean_rt::views::ConstantInfo>() {
+                    return Ok(Some(match ci.view() {
+                        lean_rt::views::ConstantInfoView::InductInfo(iv) => iv.val().ctors().uncons().is_none(),
+                        _ => false,
+                    }));
+                }
+            }
+        }
+    }
+    let res = find_constant(rt, checked_env, name_any)?;
+    let Ok(opt) = res.borrow().downcast::<lean_rt::view::Opt<lean_rt::views::ConstantInfo>>() else {
+        return Ok(None);
+    };
+    Ok(Some(match opt.get() {
+        Some(ci) => match ci.view() {
+            lean_rt::views::ConstantInfoView::InductInfo(iv) => iv.val().ctors().uncons().is_none(),
+            _ => false,
+        },
+        None => false,
+    }))
+}
+
+/// The `Expr` type of constant `name` in `env` (`info.type`), or `Some(None)` if absent;
+/// `None` for non-engine environments.
+pub(super) fn const_type_in_env<C: Core>(
+    rt: &mut Rt<H<C>>,
+    env: Ref<'_>,
+    name: Ref<'_, lean::Name>,
+) -> R<Option<Option<Obj<lean::Expr>>>> {
+    let checked_env = match rt.host.exts.checked_env.as_ref().and_then(|c| Env::of_checked(env, c)) {
+        Some(checked) => checked,
+        None => {
+            let checked = Env::of(env)?;
+            if !checked.engine() {
+                return Ok(None);
+            }
+            checked
+        }
+    };
+    let res = find_constant(rt, checked_env, name.erase())?;
+    let Ok(opt) = res.borrow().downcast::<lean_rt::view::Opt<lean_rt::views::ConstantInfo>>() else {
+        return Ok(None);
+    };
+    Ok(Some(opt.get().map(|ci| match ci.view() {
+        lean_rt::views::ConstantInfoView::AxiomInfo(v) => v.val().to_constant_val().type_().to_owned(),
+        lean_rt::views::ConstantInfoView::DefnInfo(v) => v.val().to_constant_val().type_().to_owned(),
+        lean_rt::views::ConstantInfoView::ThmInfo(v) => v.val().to_constant_val().type_().to_owned(),
+        lean_rt::views::ConstantInfoView::OpaqueInfo(v) => v.val().to_constant_val().type_().to_owned(),
+        lean_rt::views::ConstantInfoView::QuotInfo(v) => v.val().to_constant_val().type_().to_owned(),
+        lean_rt::views::ConstantInfoView::InductInfo(v) => v.val().to_constant_val().type_().to_owned(),
+        lean_rt::views::ConstantInfoView::CtorInfo(v) => v.val().to_constant_val().type_().to_owned(),
+        lean_rt::views::ConstantInfoView::RecInfo(v) => v.val().to_constant_val().type_().to_owned(),
+    })))
+}
+
 pub(super) fn is_instance_in_env<C: Core>(
     rt: &mut Rt<H<C>>,
     env: Ref<'_>,

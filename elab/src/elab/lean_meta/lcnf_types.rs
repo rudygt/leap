@@ -542,11 +542,135 @@ fn to_mono_visit_app<C: Core>(
 }
 
 /// Infer the LCNF type of a struct projection `.proj _ idx s` natively (matches `InferType.Pure.inferProjType`).
-fn infer_proj_type_native<C: Core>(
+fn expr_app_num_args_lean<C: Core>(rt: &mut Rt<H<C>>, mut e: Ref<'_, lean::Expr>) -> R<usize> {
+    let mut n = 0usize;
+    while let lean::ExprView::App(a) = e.view(rt)? {
+        n += 1;
+        e = a.fn_(rt)?;
+    }
+    Ok(n)
+}
+
+/// Fast path for `inlineProjInst?`: checks whether field `idx` of structure `s_head_const`
+/// (in `phase == 0`) has a type-class type without converting `struct_type_lean` into the
+/// native elaborator store. Returns `Ok(Some(is_class))` on fast hit, or `Ok(None)` when
+/// the field type depends on a type parameter and must fall back to `infer_proj_type_native`.
+pub(super) fn proj_field_is_class_fast<C: Core>(
+    rt: &mut Rt<H<C>>,
+    checked_env: Env<'_>,
+    env_ref: Ref<'_>,
+    struct_type_lean: Ref<'_, lean::Expr>,
+    s_head_const: Ref<'_, lean::Name>,
+    idx: usize,
+) -> R<Option<bool>> {
+    if !env::elaborates_natively(rt, checked_env) {
+        return Ok(None);
+    }
+    let struct_name = syntax::native_name_ref(&mut rt.host, s_head_const);
+    let module = rt.elab().module;
+    let epoch = checked_env.epoch();
+    let scope = checked_env.scope();
+    let exporting = checked_env.exporting();
+    let find_rev = rt.elab().m.find_revision().1;
+    let key = (module, epoch, scope, find_rev, exporting);
+    let num_args = expr_app_num_args_lean(rt, struct_type_lean)?;
+    if let Some((expected_args, kind)) = env::proj_field_class_get(rt, key, struct_name, idx) {
+        if num_args != expected_args {
+            return Ok(None);
+        }
+        return Ok(match kind {
+            env::ProjFieldClass::NotClass => Some(false),
+            env::ProjFieldClass::IsClass => Some(true),
+            env::ProjFieldClass::Fallback => None,
+        });
+    }
+    let old_exp = rt.elab().m.exporting();
+    rt.elab().m.set_exporting(exporting);
+    let ctor_info = match rt.elab().m.find(struct_name) {
+        Some(c) => match &c.kind {
+            ConstKind::Induct { nparams, nindices, ctors, is_rec, .. }
+                if !is_rec && ctors.len() == 1 =>
+            {
+                Some((*nparams as usize, *nparams as usize + *nindices as usize, ctors[0]))
+            }
+            _ => None,
+        },
+        None => None,
+    };
+    rt.elab().m.set_exporting(old_exp);
+    let Some((num_params, expected_args, ctor_name)) = ctor_info else {
+        return Ok(None);
+    };
+    let Some(mut ty) = get_other_decl_base_type_native(rt, checked_env, ctor_name, &[]) else {
+        return Ok(None);
+    };
+    let names = LcnfTypeNames::new(&mut rt.elab().m);
+    let mut step_ok = true;
+    for _ in 0..num_params {
+        match rt.elab().m.st_ref().get(ty) {
+            E::Pi(_, _, _, body) => ty = body,
+            _ => { step_ok = false; break; }
+        }
+    }
+    let kind = if !step_ok {
+        env::ProjFieldClass::Fallback
+    } else {
+        let mut field_ok = true;
+        for _ in 0..idx {
+            match rt.elab().m.st_ref().get(ty) {
+                E::Pi(_, _, _, body) => ty = body,
+                _ => { field_ok = false; break; }
+            }
+        }
+        if !field_ok {
+            env::ProjFieldClass::Fallback
+        } else {
+            match rt.elab().m.st_ref().get(ty) {
+                E::Pi(_, _, dom, _) => {
+                    let mut h = dom;
+                    while let E::App(f, _) = rt.elab().m.st_ref().get(h) {
+                        h = f;
+                    }
+                    match rt.elab().m.st_ref().get(h) {
+                        E::Const(c, _) => {
+                            if c == names.lc_erased || c == names.lc_any {
+                                env::ProjFieldClass::NotClass
+                            } else {
+                                let c_lean = syntax::lean_name_owned(&mut rt.host, c);
+                                match env::is_class_in_env(rt, env_ref, c_lean.borrow())? {
+                                    Some(true) => env::ProjFieldClass::IsClass,
+                                    Some(false) => env::ProjFieldClass::NotClass,
+                                    None => env::ProjFieldClass::Fallback,
+                                }
+                            }
+                        }
+                        E::Pi(..) | E::Sort(_) | E::Lam(..) => {
+                            env::ProjFieldClass::NotClass
+                        }
+                        _ => env::ProjFieldClass::Fallback,
+                    }
+                }
+                _ => env::ProjFieldClass::Fallback,
+            }
+        }
+    };
+    env::proj_field_class_insert(rt, struct_name, idx, expected_args, kind);
+    if num_args != expected_args {
+        return Ok(None);
+    }
+    Ok(match kind {
+        env::ProjFieldClass::NotClass => Some(false),
+        env::ProjFieldClass::IsClass => Some(true),
+        env::ProjFieldClass::Fallback => None,
+    })
+}
+
+pub(super) fn infer_proj_type_native<C: Core>(
     rt: &mut Rt<H<C>>,
     checked_env: Env<'_>,
     struct_type_lean: Ref<'_, lean::Expr>,
     idx: usize,
+    mono: bool,
 ) -> R<Option<Expr>> {
     if !env::elaborates_natively(rt, checked_env) {
         return Ok(None);
@@ -581,9 +705,21 @@ fn infer_proj_type_native<C: Core>(
     let Some((num_params, ctor_name)) = ctor_info else {
         return Ok(None);
     };
-    let lvls: SmallVec<[Level; 4]> = rt.elab().m.st_ref().lv.list_get(struct_lvls).iter().copied().collect();
-    let Some(mut f_type) = get_other_decl_base_type_native(rt, checked_env, ctor_name, &lvls) else {
-        return Ok(None);
+    let mut f_type = if mono {
+        let Some(base_ty) = get_other_decl_base_type_native(rt, checked_env, ctor_name, &[]) else {
+            return Ok(None);
+        };
+        let triv_ext = env::compiler::trivial_struct_ext(rt)?;
+        let Some(mono_ty) = to_mono_type_native(rt, checked_env, triv_ext, &names, base_ty)? else {
+            return Ok(None);
+        };
+        mono_ty
+    } else {
+        let lvls: SmallVec<[Level; 4]> = rt.elab().m.st_ref().lv.list_get(struct_lvls).iter().copied().collect();
+        let Some(base_ty) = get_other_decl_base_type_native(rt, checked_env, ctor_name, &lvls) else {
+            return Ok(None);
+        };
+        base_ty
     };
     let param_args = &struct_args[..num_params];
     let mut j = 0usize;
@@ -743,7 +879,7 @@ lean_rt::prim! {
         {
             let env_obj = core_st.with_value(rt, |st| st.env().to_owned());
             let checked_env = Env::resolve(rt, env_obj.borrow())?;
-            if let Some(res) = infer_proj_type_native(rt, checked_env, s_ty.borrow(), idx_u)? {
+            if let Some(res) = infer_proj_type_native(rt, checked_env, s_ty.borrow(), idx_u, false)? {
                 let out = boundary::lean_expr(&mut rt.host, res);
                 return Ok(Obj::<EstOut<Any, Any, lean::Expr>>::ok(out));
             }
@@ -788,7 +924,7 @@ lean_rt::prim! {
         if phase != 0 {
             return rt.fallback_fn((e, s_ctx, s_st, d_ctx, c_ctx, c_st, core_ctx, core_st, w));
         }
-        let Some(e_ty) = infer_proj_type_native(rt, checked_env, s_ty.borrow(), idx_u)? else {
+        let Some(e_ty) = infer_proj_type_native(rt, checked_env, s_ty.borrow(), idx_u, false)? else {
             return rt.fallback_fn((e, s_ctx, s_st, d_ctx, c_ctx, c_st, core_ctx, core_st, w));
         };
         if let Some(e_head) = rt.elab().m.st_ref().head_const(e_ty) {
@@ -928,7 +1064,7 @@ lean_rt::prim! {
     }
 }
 
-fn expr_head_const_lean<C: Core>(rt: &mut Rt<H<C>>, mut e: Ref<'_, lean::Expr>) -> R<Option<Obj<lean::Name>>> {
+pub(super) fn expr_head_const_lean<C: Core>(rt: &mut Rt<H<C>>, mut e: Ref<'_, lean::Expr>) -> R<Option<Obj<lean::Name>>> {
     loop {
         match e.view(rt)? {
             lean::ExprView::App(a) => e = a.fn_(rt)?,

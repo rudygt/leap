@@ -495,3 +495,17 @@ Lean.Meta.LazyDiscrTree.instInhabitedPreDiscrTree as lazy_discr_pre_empty
 Lean.Meta.LibrarySearch.droppedKeys as library_search_dropped_keys
 Lean.Compiler.LCNF.Code.inferType as lcnf_code_infer_type
 Lean.Compiler.LCNF.mkForallParams as lcnf_mk_forall_params
+Lean.Compiler.LCNF.Decl.isTemplateLike as lcnf_decl_is_template_like
+Lean.Compiler.LCNF.Simp.ConstantFold.folderExt as lcnf_folder_ext
+Lean.Compiler.LCNF.Simp.ConstantFold.applyFolders as lcnf_apply_folders
+Lean.Compiler.LCNF.FunDecl.etaExpand as lcnf_fun_decl_eta_expand
+Lean.Compiler.LCNF.inferAppType as lcnf_infer_app_type
+Lean.Compiler.LCNF.inferType as lcnf_infer_type
+Lean.Compiler.LCNF.eqvTypes as lcnf_eqv_types
+Lean.Compiler.LCNF.mkCasesResultType as lcnf_mk_cases_result_type
+Lean.Compiler.LCNF.Simp.simpJpCases? as lcnf_simp_jp_cases
+Lean.Compiler.LCNF.Decl.reduceJpArity as lcnf_decl_reduce_jp_arity
+Lean.Compiler.LCNF.hasLocalInst as lcnf_has_local_inst
+Lean.isInstanceReducibleCore as is_instance_reducible_core
+Lean.Compiler.LCNF.mkNewParams as lcnf_mk_new_params
+Lean.Compiler.getImplementedBy? as lcnf_get_implemented_by

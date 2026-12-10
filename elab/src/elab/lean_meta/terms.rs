@@ -625,7 +625,7 @@ pub fn level_eq<C: Core>(rt: &mut Rt<H<C>>, a: Ref<lean::Level>, b: Ref<lean::Le
         _ => unreachable!("levels of one constructor"),
     }
 }
-fn levels_eq<C: Core>(rt: &mut Rt<H<C>>, mut a: Ref<List<lean::Level>>, mut b: Ref<List<lean::Level>>) -> R<bool> {
+pub(super) fn levels_eq<C: Core>(rt: &mut Rt<H<C>>, mut a: Ref<List<lean::Level>>, mut b: Ref<List<lean::Level>>) -> R<bool> {
     loop {
         match (a.uncons(), b.uncons()) {
             (None, None) => return Ok(true),

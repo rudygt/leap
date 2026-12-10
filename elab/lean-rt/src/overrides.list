@@ -360,3 +360,6 @@ Lean.Compiler.LCNF.getOtherDeclMonoType as LcnfGetOtherDeclMonoType
 Lean.Compiler.LCNF.Irrelevant.hasTrivialStructure? as LcnfHasTrivialStructure
 Lean.Compiler.LCNF.InferType.Pure.inferProjType as LcnfInferProjType
 Lean.Compiler.LCNF.Simp.inlineProjInst? as LcnfSimpInlineProjInst
+Lean.Compiler.LCNF.Decl.simp as LcnfDeclSimp
+Lean.Compiler.LCNF.normalizeFVarIds as LcnfNormalizeFVarIds
+Lean.Compiler.LCNF.shouldGenerateCode as LcnfShouldGenerateCode

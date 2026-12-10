@@ -74,6 +74,26 @@ pub(super) struct Entries {
     mono_type_ext: Option<Ref<'static>>,
     base_type_cache_key: Option<(Name, usize, usize, crate::meta::FindRevision, bool)>,
     base_type_cache: FxHashMap<Name, crate::expr::Expr>,
+    proj_field_class_cache: FxHashMap<(Name, usize), (usize, ProjFieldClass)>,
+    simp_decl_cache_key: Option<(Name, usize, usize, usize, usize, bool, u8, u64)>,
+    simp_decl_cache: hashbrown::HashTable<(Obj<lean::Name>, SimpDeclCacheEntry)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::elab::lean_meta) enum ProjFieldClass {
+    NotClass,
+    IsClass,
+    Fallback,
+}
+
+#[derive(Clone)]
+pub(in crate::elab::lean_meta) enum SimpDeclCacheEntry {
+    None,
+    Code {
+        decl: Obj<lean::LcnfDecl>,
+        is_if_reduce: bool,
+        should_inline_normal: bool,
+    },
 }
 
 impl Entries {
@@ -83,7 +103,10 @@ impl Entries {
         self.by_mod.clear();
         self.imported_memo.clear();
         self.base_type_cache.clear();
+        self.proj_field_class_cache.clear();
         self.base_type_cache_key = None;
+        self.simp_decl_cache.clear();
+        self.simp_decl_cache_key = None;
     }
 
     pub(super) fn base_type_cache_get(
@@ -93,6 +116,7 @@ impl Entries {
     ) -> Option<crate::expr::Expr> {
         if self.base_type_cache_key != Some(key) {
             self.base_type_cache.clear();
+            self.proj_field_class_cache.clear();
             self.base_type_cache_key = Some(key);
             return None;
         }
@@ -101,6 +125,59 @@ impl Entries {
 
     pub(super) fn base_type_cache_insert(&mut self, decl_name: Name, ty: crate::expr::Expr) {
         self.base_type_cache.insert(decl_name, ty);
+    }
+
+    pub(super) fn proj_field_class_get(
+        &mut self,
+        key: (Name, usize, usize, crate::meta::FindRevision, bool),
+        struct_name: Name,
+        idx: usize,
+    ) -> Option<(usize, ProjFieldClass)> {
+        if self.base_type_cache_key != Some(key) {
+            self.base_type_cache.clear();
+            self.proj_field_class_cache.clear();
+            self.base_type_cache_key = Some(key);
+            return None;
+        }
+        self.proj_field_class_cache.get(&(struct_name, idx)).copied()
+    }
+
+    pub(super) fn proj_field_class_insert(
+        &mut self,
+        struct_name: Name,
+        idx: usize,
+        expected_args: usize,
+        kind: ProjFieldClass,
+    ) {
+        self.proj_field_class_cache.insert((struct_name, idx), (expected_args, kind));
+    }
+
+    pub(super) fn simp_decl_cache_begin(
+        &mut self,
+        key: (Name, usize, usize, usize, usize, bool, u8, u64),
+    ) {
+        if self.simp_decl_cache_key != Some(key) {
+            self.simp_decl_cache.clear();
+            self.simp_decl_cache_key = Some(key);
+        }
+    }
+
+    pub(super) fn simp_decl_cache_get(&self, name: Ref<'_, lean::Name>) -> Option<&SimpDeclCacheEntry> {
+        let h = name.hash();
+        self.simp_decl_cache
+            .find(h, |(k, _)| k.borrow().same(name) || lean_rt::name::eq(k.borrow(), name))
+            .map(|(_, v)| v)
+    }
+
+    pub(super) fn simp_decl_cache_insert(&mut self, name: Obj<lean::Name>, entry: SimpDeclCacheEntry) {
+        let h = name.borrow().hash();
+        if let Some((_, v)) = self.simp_decl_cache.find_mut(h, |(k, _)| {
+            k.borrow().same(name.borrow()) || lean_rt::name::eq(k.borrow(), name.borrow())
+        }) {
+            *v = entry;
+            return;
+        }
+        self.simp_decl_cache.insert_unique(h, (name, entry), |(k, _)| k.borrow().hash());
     }
 
     fn intern_array(&mut self, arr: Ref<'_>) -> u32 {

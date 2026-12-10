@@ -32923,6 +32923,365 @@ impl Obj<LcnfArg> {
     }
 }
 
+/// `Lean.Compiler.LCNF.LitValue`
+pub enum LcnfLitValue {}
+
+impl Shape for LcnfLitValue {
+    #[inline]
+    fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
+        match Ctor::of(o) {
+            Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<Nat>(o, 0); Ok(()) }
+            Ctor::Heap { tag: 1, objs: 1, size } if size >= 16 => { todo.push::<Str>(o, 0); Ok(()) }
+            Ctor::Heap { tag: 2, objs: 0, size } if size >= 9 => { Ok(()) }
+            Ctor::Heap { tag: 3, objs: 0, size } if size >= 10 => { Ok(()) }
+            Ctor::Heap { tag: 4, objs: 0, size } if size >= 12 => { Ok(()) }
+            Ctor::Heap { tag: 5, objs: 0, size } if size >= 16 => { Ok(()) }
+            Ctor::Heap { tag: 6, objs: 0, size } if size >= 16 => { Ok(()) }
+            c => Err(crate::verified::bad_shape("a Lean.Compiler.LCNF.LitValue", c)),
+        }
+    }
+}
+
+/// A `Lean.Compiler.LCNF.LitValue` by its constructor.
+pub enum LcnfLitValueView<'a> {
+    Nat(LcnfLitValueNat<'a>),
+    Str(LcnfLitValueStr<'a>),
+    Uint8(LcnfLitValueUint8<'a>),
+    Uint16(LcnfLitValueUint16<'a>),
+    Uint32(LcnfLitValueUint32<'a>),
+    Uint64(LcnfLitValueUint64<'a>),
+    Usize(LcnfLitValueUsize<'a>),
+}
+
+impl<'a> Clone for LcnfLitValueView<'a> {
+    #[inline(always)]
+    fn clone(&self) -> Self { *self }
+}
+
+impl<'a> Copy for LcnfLitValueView<'a> {}
+
+/// A `Lean.Compiler.LCNF.LitValue.nat`.
+pub struct LcnfLitValueNat<'a>(Ref<'a, LcnfLitValue>);
+
+impl<'a> Clone for LcnfLitValueNat<'a> {
+    #[inline(always)]
+    fn clone(&self) -> Self { *self }
+}
+
+impl<'a> Copy for LcnfLitValueNat<'a> {}
+
+impl<'a> LcnfLitValueNat<'a> {
+    #[inline(always)]
+    pub fn this(self) -> Ref<'a, LcnfLitValue> { self.0 }
+    /// `val : Nat`
+    #[inline(always)]
+    pub fn val(self) -> Ref<'a, Nat> { unsafe { self.0.obj_field(0, 1, 0) } }
+}
+
+/// A `Lean.Compiler.LCNF.LitValue.str`.
+pub struct LcnfLitValueStr<'a>(Ref<'a, LcnfLitValue>);
+
+impl<'a> Clone for LcnfLitValueStr<'a> {
+    #[inline(always)]
+    fn clone(&self) -> Self { *self }
+}
+
+impl<'a> Copy for LcnfLitValueStr<'a> {}
+
+impl<'a> LcnfLitValueStr<'a> {
+    #[inline(always)]
+    pub fn this(self) -> Ref<'a, LcnfLitValue> { self.0 }
+    /// `val : String`
+    #[inline(always)]
+    pub fn val(self) -> Ref<'a, Str> { unsafe { self.0.obj_field(1, 1, 0) } }
+}
+
+/// A `Lean.Compiler.LCNF.LitValue.uint8`.
+pub struct LcnfLitValueUint8<'a>(Ref<'a, LcnfLitValue>);
+
+impl<'a> Clone for LcnfLitValueUint8<'a> {
+    #[inline(always)]
+    fn clone(&self) -> Self { *self }
+}
+
+impl<'a> Copy for LcnfLitValueUint8<'a> {}
+
+impl<'a> LcnfLitValueUint8<'a> {
+    #[inline(always)]
+    pub fn this(self) -> Ref<'a, LcnfLitValue> { self.0 }
+    /// `val : UInt8`
+    #[inline(always)]
+    pub fn val(self) -> u8 { self.0.scalar_at(2, 0, 0, 0) }
+}
+
+/// A `Lean.Compiler.LCNF.LitValue.uint16`.
+pub struct LcnfLitValueUint16<'a>(Ref<'a, LcnfLitValue>);
+
+impl<'a> Clone for LcnfLitValueUint16<'a> {
+    #[inline(always)]
+    fn clone(&self) -> Self { *self }
+}
+
+impl<'a> Copy for LcnfLitValueUint16<'a> {}
+
+impl<'a> LcnfLitValueUint16<'a> {
+    #[inline(always)]
+    pub fn this(self) -> Ref<'a, LcnfLitValue> { self.0 }
+    /// `val : UInt16`
+    #[inline(always)]
+    pub fn val(self) -> u16 { self.0.scalar_at(3, 0, 0, 0) }
+}
+
+/// A `Lean.Compiler.LCNF.LitValue.uint32`.
+pub struct LcnfLitValueUint32<'a>(Ref<'a, LcnfLitValue>);
+
+impl<'a> Clone for LcnfLitValueUint32<'a> {
+    #[inline(always)]
+    fn clone(&self) -> Self { *self }
+}
+
+impl<'a> Copy for LcnfLitValueUint32<'a> {}
+
+impl<'a> LcnfLitValueUint32<'a> {
+    #[inline(always)]
+    pub fn this(self) -> Ref<'a, LcnfLitValue> { self.0 }
+    /// `val : UInt32`
+    #[inline(always)]
+    pub fn val(self) -> u32 { self.0.scalar_at(4, 0, 0, 0) }
+}
+
+/// A `Lean.Compiler.LCNF.LitValue.uint64`.
+pub struct LcnfLitValueUint64<'a>(Ref<'a, LcnfLitValue>);
+
+impl<'a> Clone for LcnfLitValueUint64<'a> {
+    #[inline(always)]
+    fn clone(&self) -> Self { *self }
+}
+
+impl<'a> Copy for LcnfLitValueUint64<'a> {}
+
+impl<'a> LcnfLitValueUint64<'a> {
+    #[inline(always)]
+    pub fn this(self) -> Ref<'a, LcnfLitValue> { self.0 }
+    /// `val : UInt64`
+    #[inline(always)]
+    pub fn val(self) -> u64 { self.0.scalar_at(5, 0, 0, 0) }
+}
+
+/// A `Lean.Compiler.LCNF.LitValue.usize`.
+pub struct LcnfLitValueUsize<'a>(Ref<'a, LcnfLitValue>);
+
+impl<'a> Clone for LcnfLitValueUsize<'a> {
+    #[inline(always)]
+    fn clone(&self) -> Self { *self }
+}
+
+impl<'a> Copy for LcnfLitValueUsize<'a> {}
+
+impl<'a> LcnfLitValueUsize<'a> {
+    #[inline(always)]
+    pub fn this(self) -> Ref<'a, LcnfLitValue> { self.0 }
+    /// `val : UInt64`
+    #[inline(always)]
+    pub fn val(self) -> u64 { self.0.scalar_at(6, 0, 0, 0) }
+}
+
+impl<'a> Ref<'a, LcnfLitValue> {
+    /// The value by its constructor.
+    #[inline(always)]
+    pub fn view(self) -> LcnfLitValueView<'a> {
+        match self.obj_tag() {
+            0 => LcnfLitValueView::Nat(LcnfLitValueNat(self)),
+            1 => LcnfLitValueView::Str(LcnfLitValueStr(self)),
+            2 => LcnfLitValueView::Uint8(LcnfLitValueUint8(self)),
+            3 => LcnfLitValueView::Uint16(LcnfLitValueUint16(self)),
+            4 => LcnfLitValueView::Uint32(LcnfLitValueUint32(self)),
+            5 => LcnfLitValueView::Uint64(LcnfLitValueUint64(self)),
+            6 => LcnfLitValueView::Usize(LcnfLitValueUsize(self)),
+            t => unreachable!("a Lean.Compiler.LCNF.LitValue of constructor index {t}"),
+        }
+    }
+}
+
+impl Obj<LcnfLitValue> {
+    /// `Lean.Compiler.LCNF.LitValue.nat`
+    pub fn nat(val: Obj<Nat>) -> Self {
+        let mut o = Obj::ctor::<1>(0, [val.erase()], 0);
+        unsafe { o.cast() }
+    }
+    /// `Lean.Compiler.LCNF.LitValue.str`
+    pub fn str_(val: Obj<Str>) -> Self {
+        let mut o = Obj::ctor::<1>(1, [val.erase()], 0);
+        unsafe { o.cast() }
+    }
+    /// `Lean.Compiler.LCNF.LitValue.uint8`
+    pub fn uint8(val: u8) -> Self {
+        let mut o = Obj::ctor::<0>(2, [], 1);
+        o.set_scalar_field(0, 0, val);
+        unsafe { o.cast() }
+    }
+    /// `Lean.Compiler.LCNF.LitValue.uint16`
+    pub fn uint16(val: u16) -> Self {
+        let mut o = Obj::ctor::<0>(3, [], 2);
+        o.set_scalar_field(0, 0, val);
+        unsafe { o.cast() }
+    }
+    /// `Lean.Compiler.LCNF.LitValue.uint32`
+    pub fn uint32(val: u32) -> Self {
+        let mut o = Obj::ctor::<0>(4, [], 4);
+        o.set_scalar_field(0, 0, val);
+        unsafe { o.cast() }
+    }
+    /// `Lean.Compiler.LCNF.LitValue.uint64`
+    pub fn uint64(val: u64) -> Self {
+        let mut o = Obj::ctor::<0>(5, [], 8);
+        o.set_scalar_field(0, 0, val);
+        unsafe { o.cast() }
+    }
+    /// `Lean.Compiler.LCNF.LitValue.usize`
+    pub fn usize(val: u64) -> Self {
+        let mut o = Obj::ctor::<0>(6, [], 8);
+        o.set_scalar_field(0, 0, val);
+        unsafe { o.cast() }
+    }
+}
+
+/// A `Lean.Compiler.LCNF.LitValue`, owned and exclusive, by its constructor.
+pub enum LcnfLitValueMut {
+    Nat(LcnfLitValueNatMut),
+    Str(LcnfLitValueStrMut),
+    Uint8(LcnfLitValueUint8Mut),
+    Uint16(LcnfLitValueUint16Mut),
+    Uint32(LcnfLitValueUint32Mut),
+    Uint64(LcnfLitValueUint64Mut),
+    Usize(LcnfLitValueUsizeMut),
+}
+
+/// A `Lean.Compiler.LCNF.LitValue.nat`, owned and exclusive: its fields are replaced, updated and set in place.
+pub struct LcnfLitValueNatMut(Obj<LcnfLitValue>);
+
+impl LcnfLitValueNatMut {
+    /// The value, borrowed.
+    #[inline(always)]
+    pub fn get(&self) -> Ref<'_, LcnfLitValue> { self.0.borrow() }
+    #[inline(always)]
+    pub fn into_obj(self) -> Obj<LcnfLitValue> { self.0 }
+    /// `val : Nat`, replaced by `v`: the old value.
+    #[inline(always)]
+    pub fn replace_val(&mut self, v: Obj<Nat>) -> Obj<Nat> { unsafe { self.0.replace_field(0, v.erase()).cast() } }
+    /// `val : Nat`, given to `f`, which gives the new value.
+    #[inline(always)]
+    pub fn update_val(&mut self, f: impl FnOnce(Obj<Nat>) -> Obj<Nat>) { unsafe { self.0.update_field(0, |old| f(old.cast()).erase()) } }
+    /// `val : Nat`, given to `f`, which gives the new value or an error, which drops the whole value.
+    #[inline(always)]
+    pub fn try_update_val<E>(mut self, f: impl FnOnce(Obj<Nat>) -> Result<Obj<Nat>, E>) -> Result<Self, E> { unsafe { self.0.try_update_field(0, |old| f(old.cast()).map(Obj::erase))?; } Ok(self) }
+    #[inline(always)]
+    pub fn set_val(&mut self, v: Obj<Nat>) { self.0.set_field(0, v.erase()) }
+}
+
+/// A `Lean.Compiler.LCNF.LitValue.str`, owned and exclusive: its fields are replaced, updated and set in place.
+pub struct LcnfLitValueStrMut(Obj<LcnfLitValue>);
+
+impl LcnfLitValueStrMut {
+    /// The value, borrowed.
+    #[inline(always)]
+    pub fn get(&self) -> Ref<'_, LcnfLitValue> { self.0.borrow() }
+    #[inline(always)]
+    pub fn into_obj(self) -> Obj<LcnfLitValue> { self.0 }
+    /// `val : String`, replaced by `v`: the old value.
+    #[inline(always)]
+    pub fn replace_val(&mut self, v: Obj<Str>) -> Obj<Str> { unsafe { self.0.replace_field(0, v.erase()).cast() } }
+    /// `val : String`, given to `f`, which gives the new value.
+    #[inline(always)]
+    pub fn update_val(&mut self, f: impl FnOnce(Obj<Str>) -> Obj<Str>) { unsafe { self.0.update_field(0, |old| f(old.cast()).erase()) } }
+    /// `val : String`, given to `f`, which gives the new value or an error, which drops the whole value.
+    #[inline(always)]
+    pub fn try_update_val<E>(mut self, f: impl FnOnce(Obj<Str>) -> Result<Obj<Str>, E>) -> Result<Self, E> { unsafe { self.0.try_update_field(0, |old| f(old.cast()).map(Obj::erase))?; } Ok(self) }
+    #[inline(always)]
+    pub fn set_val(&mut self, v: Obj<Str>) { self.0.set_field(0, v.erase()) }
+}
+
+/// A `Lean.Compiler.LCNF.LitValue.uint8`, owned and exclusive: its fields are replaced, updated and set in place.
+pub struct LcnfLitValueUint8Mut(Obj<LcnfLitValue>);
+
+impl LcnfLitValueUint8Mut {
+    /// The value, borrowed.
+    #[inline(always)]
+    pub fn get(&self) -> Ref<'_, LcnfLitValue> { self.0.borrow() }
+    #[inline(always)]
+    pub fn into_obj(self) -> Obj<LcnfLitValue> { self.0 }
+    #[inline(always)]
+    pub fn set_val(&mut self, v: u8) { self.0.set_scalar_at(0, 0, v) }
+}
+
+/// A `Lean.Compiler.LCNF.LitValue.uint16`, owned and exclusive: its fields are replaced, updated and set in place.
+pub struct LcnfLitValueUint16Mut(Obj<LcnfLitValue>);
+
+impl LcnfLitValueUint16Mut {
+    /// The value, borrowed.
+    #[inline(always)]
+    pub fn get(&self) -> Ref<'_, LcnfLitValue> { self.0.borrow() }
+    #[inline(always)]
+    pub fn into_obj(self) -> Obj<LcnfLitValue> { self.0 }
+    #[inline(always)]
+    pub fn set_val(&mut self, v: u16) { self.0.set_scalar_at(0, 0, v) }
+}
+
+/// A `Lean.Compiler.LCNF.LitValue.uint32`, owned and exclusive: its fields are replaced, updated and set in place.
+pub struct LcnfLitValueUint32Mut(Obj<LcnfLitValue>);
+
+impl LcnfLitValueUint32Mut {
+    /// The value, borrowed.
+    #[inline(always)]
+    pub fn get(&self) -> Ref<'_, LcnfLitValue> { self.0.borrow() }
+    #[inline(always)]
+    pub fn into_obj(self) -> Obj<LcnfLitValue> { self.0 }
+    #[inline(always)]
+    pub fn set_val(&mut self, v: u32) { self.0.set_scalar_at(0, 0, v) }
+}
+
+/// A `Lean.Compiler.LCNF.LitValue.uint64`, owned and exclusive: its fields are replaced, updated and set in place.
+pub struct LcnfLitValueUint64Mut(Obj<LcnfLitValue>);
+
+impl LcnfLitValueUint64Mut {
+    /// The value, borrowed.
+    #[inline(always)]
+    pub fn get(&self) -> Ref<'_, LcnfLitValue> { self.0.borrow() }
+    #[inline(always)]
+    pub fn into_obj(self) -> Obj<LcnfLitValue> { self.0 }
+    #[inline(always)]
+    pub fn set_val(&mut self, v: u64) { self.0.set_scalar_at(0, 0, v) }
+}
+
+/// A `Lean.Compiler.LCNF.LitValue.usize`, owned and exclusive: its fields are replaced, updated and set in place.
+pub struct LcnfLitValueUsizeMut(Obj<LcnfLitValue>);
+
+impl LcnfLitValueUsizeMut {
+    /// The value, borrowed.
+    #[inline(always)]
+    pub fn get(&self) -> Ref<'_, LcnfLitValue> { self.0.borrow() }
+    #[inline(always)]
+    pub fn into_obj(self) -> Obj<LcnfLitValue> { self.0 }
+    #[inline(always)]
+    pub fn set_val(&mut self, v: u64) { self.0.set_scalar_at(0, 0, v) }
+}
+
+impl Obj<LcnfLitValue> {
+    /// The value by its constructor, exclusive: itself when it is, else a copy sharing its fields.
+    pub fn into_mut(self) -> LcnfLitValueMut {
+        match self.borrow().obj_tag() {
+            0 => LcnfLitValueMut::Nat(LcnfLitValueNatMut(self.unshared_obj())),
+            1 => LcnfLitValueMut::Str(LcnfLitValueStrMut(self.unshared_obj())),
+            2 => LcnfLitValueMut::Uint8(LcnfLitValueUint8Mut(self.unshared_obj())),
+            3 => LcnfLitValueMut::Uint16(LcnfLitValueUint16Mut(self.unshared_obj())),
+            4 => LcnfLitValueMut::Uint32(LcnfLitValueUint32Mut(self.unshared_obj())),
+            5 => LcnfLitValueMut::Uint64(LcnfLitValueUint64Mut(self.unshared_obj())),
+            6 => LcnfLitValueMut::Usize(LcnfLitValueUsizeMut(self.unshared_obj())),
+            t => unreachable!("a Lean.Compiler.LCNF.LitValue of constructor index {t}"),
+        }
+    }
+}
+
 /// `Lean.Compiler.LCNF.LetValue`
 pub enum LcnfLetValue {}
 
@@ -32930,7 +33289,7 @@ impl Shape for LcnfLetValue {
     #[inline]
     fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
         match Ctor::of(o) {
-            Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<Any>(o, 0); Ok(()) }
+            Ctor::Heap { tag: 0, objs: 1, size } if size >= 16 => { todo.push::<LcnfLitValue>(o, 0); Ok(()) }
             Ctor::Scalar(1) => Ok(()),
             Ctor::Heap { tag: 2, objs: 3, size } if size >= 32 => { todo.push::<Name>(o, 0); todo.push::<Nat>(o, 1); todo.push::<FVarId>(o, 2); Ok(()) }
             Ctor::Heap { tag: 3, objs: 3, size } if size >= 32 => { todo.push::<Name>(o, 0); todo.push::<List<Level>>(o, 1); todo.push::<Array<LcnfArg>>(o, 2); Ok(()) }
@@ -32993,7 +33352,7 @@ impl<'a> LcnfLetValueLit<'a> {
     pub fn this(self) -> Ref<'a, LcnfLetValue> { self.0 }
     /// `value : Lean.Compiler.LCNF.LitValue`
     #[inline(always)]
-    pub fn value(self) -> Ref<'a, Any> { unsafe { self.0.obj_field(0, 1, 0) } }
+    pub fn value(self) -> Ref<'a, LcnfLitValue> { unsafe { self.0.obj_field(0, 1, 0) } }
 }
 
 /// A `Lean.Compiler.LCNF.LetValue.proj`.
@@ -33327,7 +33686,7 @@ impl<'a> Ref<'a, LcnfLetValue> {
 
 impl Obj<LcnfLetValue> {
     /// `Lean.Compiler.LCNF.LetValue.lit`
-    pub fn lit(value: Obj<Any>) -> Self {
+    pub fn lit(value: Obj<LcnfLitValue>) -> Self {
         let mut o = Obj::ctor::<1>(0, [value.erase()], 0);
         unsafe { o.cast() }
     }
@@ -33439,15 +33798,15 @@ impl LcnfLetValueLitMut {
     pub fn into_obj(self) -> Obj<LcnfLetValue> { self.0 }
     /// `value : Lean.Compiler.LCNF.LitValue`, replaced by `v`: the old value.
     #[inline(always)]
-    pub fn replace_value(&mut self, v: Obj<Any>) -> Obj<Any> { unsafe { self.0.replace_field(0, v.erase()).cast() } }
+    pub fn replace_value(&mut self, v: Obj<LcnfLitValue>) -> Obj<LcnfLitValue> { unsafe { self.0.replace_field(0, v.erase()).cast() } }
     /// `value : Lean.Compiler.LCNF.LitValue`, given to `f`, which gives the new value.
     #[inline(always)]
-    pub fn update_value(&mut self, f: impl FnOnce(Obj<Any>) -> Obj<Any>) { unsafe { self.0.update_field(0, |old| f(old.cast()).erase()) } }
+    pub fn update_value(&mut self, f: impl FnOnce(Obj<LcnfLitValue>) -> Obj<LcnfLitValue>) { unsafe { self.0.update_field(0, |old| f(old.cast()).erase()) } }
     /// `value : Lean.Compiler.LCNF.LitValue`, given to `f`, which gives the new value or an error, which drops the whole value.
     #[inline(always)]
-    pub fn try_update_value<E>(mut self, f: impl FnOnce(Obj<Any>) -> Result<Obj<Any>, E>) -> Result<Self, E> { unsafe { self.0.try_update_field(0, |old| f(old.cast()).map(Obj::erase))?; } Ok(self) }
+    pub fn try_update_value<E>(mut self, f: impl FnOnce(Obj<LcnfLitValue>) -> Result<Obj<LcnfLitValue>, E>) -> Result<Self, E> { unsafe { self.0.try_update_field(0, |old| f(old.cast()).map(Obj::erase))?; } Ok(self) }
     #[inline(always)]
-    pub fn set_value(&mut self, v: Obj<Any>) { self.0.set_field(0, v.erase()) }
+    pub fn set_value(&mut self, v: Obj<LcnfLitValue>) { self.0.set_field(0, v.erase()) }
 }
 
 /// A `Lean.Compiler.LCNF.LetValue.proj`, owned and exclusive: its fields are replaced, updated and set in place.
@@ -38628,6 +38987,13 @@ pub const LAYOUTS: &[Layout] = &[
     Layout { name: "Lean.Compiler.LCNF.Arg.erased", cidx: 0, size: 0, usize: 0, ssize: 0 },
     Layout { name: "Lean.Compiler.LCNF.Arg.fvar", cidx: 1, size: 1, usize: 0, ssize: 0 },
     Layout { name: "Lean.Compiler.LCNF.Arg.type", cidx: 2, size: 1, usize: 0, ssize: 0 },
+    Layout { name: "Lean.Compiler.LCNF.LitValue.nat", cidx: 0, size: 1, usize: 0, ssize: 0 },
+    Layout { name: "Lean.Compiler.LCNF.LitValue.str", cidx: 1, size: 1, usize: 0, ssize: 0 },
+    Layout { name: "Lean.Compiler.LCNF.LitValue.uint8", cidx: 2, size: 0, usize: 0, ssize: 1 },
+    Layout { name: "Lean.Compiler.LCNF.LitValue.uint16", cidx: 3, size: 0, usize: 0, ssize: 2 },
+    Layout { name: "Lean.Compiler.LCNF.LitValue.uint32", cidx: 4, size: 0, usize: 0, ssize: 4 },
+    Layout { name: "Lean.Compiler.LCNF.LitValue.uint64", cidx: 5, size: 0, usize: 0, ssize: 8 },
+    Layout { name: "Lean.Compiler.LCNF.LitValue.usize", cidx: 6, size: 0, usize: 0, ssize: 8 },
     Layout { name: "Lean.Compiler.LCNF.LetValue.lit", cidx: 0, size: 1, usize: 0, ssize: 0 },
     Layout { name: "Lean.Compiler.LCNF.LetValue.erased", cidx: 1, size: 0, usize: 0, ssize: 0 },
     Layout { name: "Lean.Compiler.LCNF.LetValue.proj", cidx: 2, size: 3, usize: 0, ssize: 0 },
