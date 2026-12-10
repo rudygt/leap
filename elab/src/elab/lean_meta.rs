@@ -22,6 +22,7 @@ mod fun_ind;
 mod reserved;
 mod lcnf;
 mod lcnf_simp;
+mod lcnf_to_lcnf;
 mod lcnf_types;
 mod config;
 mod grind;

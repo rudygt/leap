@@ -24,7 +24,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use lean_rt::interp::R;
 use lean_rt::obj::{Any, Obj, ObjId, Ref};
 use lean_rt::typed::Erased;
-use lean_rt::view::{Array, List, Nat, Prod, StRef, Str};
+use lean_rt::view::{Array, List, Nat, Prod, StRef};
 use lean_rt::views::{
     AssocList, AssocListMut, AssocListView, CompilerMState, ConstructorVal, CoreContext, CoreState,
     EstOut, EstOutView, Expr, ExprView, FVarId, HashMapRaw, LcnfAlt, LcnfAltView, LcnfArg,
@@ -43,27 +43,27 @@ use smallvec::SmallVec;
 
 impl<V> Default for FVarMap<V> { fn default() -> Self { Self::new() } }
 
-struct FVarMap<V> {
+pub(super) struct FVarMap<V> {
     table: HashTable<(u64, Obj<FVarId>, V)>,
 }
 
 impl<V> FVarMap<V> {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self { table: HashTable::new() }
     }
 
     #[inline]
-    fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.table.is_empty()
     }
 
     #[inline]
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.table.clear();
     }
 
     #[inline]
-    fn get(&self, k: Ref<'_, FVarId>) -> Option<&V> {
+    pub(super) fn get(&self, k: Ref<'_, FVarId>) -> Option<&V> {
         let h = lean_rt::name::hash(k);
         self.table
             .find(h, |e| e.0 == h && (e.1.borrow().same(k) || lean_rt::name::eq(e.1.borrow(), k)))
@@ -79,7 +79,7 @@ impl<V> FVarMap<V> {
     }
 
     #[inline]
-    fn insert(&mut self, k: Obj<FVarId>, v: V) -> Option<V> {
+    pub(super) fn insert(&mut self, k: Obj<FVarId>, v: V) -> Option<V> {
         let h = lean_rt::name::hash(k.borrow());
         if let Some(entry) = self.table.find_mut(h, |e| {
             e.0 == h && (e.1.borrow().same(k.borrow()) || lean_rt::name::eq(e.1.borrow(), k.borrow()))
@@ -91,7 +91,7 @@ impl<V> FVarMap<V> {
     }
 
     #[inline]
-    fn remove(&mut self, k: Ref<'_, FVarId>) -> Option<V> {
+    pub(super) fn remove(&mut self, k: Ref<'_, FVarId>) -> Option<V> {
         let h = lean_rt::name::hash(k);
         match self.table.find_entry(h, |e| {
             e.0 == h && (e.1.borrow().same(k) || lean_rt::name::eq(e.1.borrow(), k))
@@ -101,7 +101,7 @@ impl<V> FVarMap<V> {
         }
     }
 
-    fn drain(&mut self) -> impl Iterator<Item = (Obj<FVarId>, V)> + '_ {
+    pub(super) fn drain(&mut self) -> impl Iterator<Item = (Obj<FVarId>, V)> + '_ {
         self.table.drain().map(|(_, k, v)| (k, v))
     }
 }
@@ -325,7 +325,7 @@ fn apply_overlay_to_fvar_map<V>(
     Obj::<HashMapRaw<FVarId, V>>::new(Obj::small(size), Obj::array_of(buckets.into_iter()))
 }
 
-struct SimpOverlay {
+pub(super) struct SimpOverlay {
     base_lctx: Obj<LcnfLCtx>,
     ngen_prefix: Obj<Name>,
     ngen_idx: u64,
@@ -335,17 +335,17 @@ struct SimpOverlay {
     params: FVarMap<OverlayEntry<LcnfParam>>,
     lets: FVarMap<OverlayEntry<LcnfLetDecl>>,
     funs: FVarMap<OverlayEntry<LcnfFunDecl>>,
-    name_x: Obj<Name>,
-    name_f: Obj<Name>,
-    name_y: Obj<Name>,
-    name_jp: Obj<Name>,
+    pub(super) name_x: Obj<Name>,
+    pub(super) name_f: Obj<Name>,
+    pub(super) name_y: Obj<Name>,
+    pub(super) name_jp: Obj<Name>,
     erased_expr: Option<Obj<Expr>>,
     any_expr: Option<Obj<Expr>>,
     nat_expr: Option<Obj<Expr>>,
 }
 
 impl SimpOverlay {
-    fn from_state<C: Core>(
+    pub(super) fn from_state<C: Core>(
         rt: &Rt<MetaHost<C>>,
         c_st: Ref<'_, StRef<CompilerMState>>,
         core_st: Ref<'_, StRef<CoreState>>,
@@ -376,7 +376,7 @@ impl SimpOverlay {
         })
     }
 
-    fn reload<C: Core>(
+    pub(super) fn reload<C: Core>(
         &mut self,
         rt: &Rt<MetaHost<C>>,
         c_st: Ref<'_, StRef<CompilerMState>>,
@@ -404,7 +404,7 @@ impl SimpOverlay {
         true
     }
 
-    fn flush<C: Core>(
+    pub(super) fn flush<C: Core>(
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
         c_st: Ref<'_, StRef<CompilerMState>>,
@@ -458,7 +458,7 @@ impl SimpOverlay {
     }
 
     #[inline]
-    fn mk_fresh_fvar_id(&mut self) -> Obj<FVarId> {
+    pub(super) fn mk_fresh_fvar_id(&mut self) -> Obj<FVarId> {
         let id = Obj::<Name>::num(self.ngen_prefix.clone(), Obj::of_u64(self.ngen_idx));
         self.ngen_idx += 1;
         self.ngen_dirty = true;
@@ -466,7 +466,7 @@ impl SimpOverlay {
     }
 
     #[inline]
-    fn mk_fresh_binder_name(&mut self, prefix: Obj<Name>) -> Obj<Name> {
+    pub(super) fn mk_fresh_binder_name(&mut self, prefix: Obj<Name>) -> Obj<Name> {
         let name = Obj::<Name>::num(prefix, Obj::of_u64(self.next_idx));
         self.next_idx += 1;
         self.next_idx_dirty = true;
@@ -474,7 +474,7 @@ impl SimpOverlay {
     }
 
     #[inline]
-    fn erased_expr<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>) -> R<Obj<Expr>> {
+    pub(super) fn erased_expr<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>) -> R<Obj<Expr>> {
         if let Some(ref e) = self.erased_expr {
             return Ok(e.clone());
         }
@@ -484,7 +484,7 @@ impl SimpOverlay {
     }
 
     #[inline]
-    fn any_expr<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>) -> R<Obj<Expr>> {
+    pub(super) fn any_expr<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>) -> R<Obj<Expr>> {
         if let Some(ref e) = self.any_expr {
             return Ok(e.clone());
         }
@@ -494,7 +494,7 @@ impl SimpOverlay {
     }
 
     #[inline]
-    fn nat_expr<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>) -> R<Obj<Expr>> {
+    pub(super) fn nat_expr<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>) -> R<Obj<Expr>> {
         if let Some(ref e) = self.nat_expr {
             return Ok(e.clone());
         }
@@ -504,7 +504,7 @@ impl SimpOverlay {
     }
 
     #[inline]
-    fn find_param(&self, fv: Ref<'_, FVarId>) -> Option<Ref<'_, LcnfParam>> {
+    pub(super) fn find_param(&self, fv: Ref<'_, FVarId>) -> Option<Ref<'_, LcnfParam>> {
         if let Some(e) = self.params.get(fv) {
             return match e {
                 OverlayEntry::Fresh(p) | OverlayEntry::Updated(p) => Some(p.borrow()),
@@ -515,7 +515,7 @@ impl SimpOverlay {
     }
 
     #[inline]
-    fn find_let(&self, fv: Ref<'_, FVarId>) -> Option<Ref<'_, LcnfLetDecl>> {
+    pub(super) fn find_let(&self, fv: Ref<'_, FVarId>) -> Option<Ref<'_, LcnfLetDecl>> {
         if let Some(e) = self.lets.get(fv) {
             return match e {
                 OverlayEntry::Fresh(d) | OverlayEntry::Updated(d) => Some(d.borrow()),
@@ -526,7 +526,7 @@ impl SimpOverlay {
     }
 
     #[inline]
-    fn find_fun(&self, fv: Ref<'_, FVarId>) -> Option<Ref<'_, LcnfFunDecl>> {
+    pub(super) fn find_fun(&self, fv: Ref<'_, FVarId>) -> Option<Ref<'_, LcnfFunDecl>> {
         if let Some(e) = self.funs.get(fv) {
             return match e {
                 OverlayEntry::Fresh(d) | OverlayEntry::Updated(d) => Some(d.borrow()),
@@ -554,7 +554,7 @@ impl SimpOverlay {
     }
 
     #[inline]
-    fn get_type(&self, fv: Ref<'_, FVarId>) -> Option<Obj<Expr>> {
+    pub(super) fn get_type(&self, fv: Ref<'_, FVarId>) -> Option<Obj<Expr>> {
         if let Some(d) = self.find_let(fv) {
             return Some(d.type_().to_owned());
         }
@@ -568,7 +568,7 @@ impl SimpOverlay {
     }
 
     #[inline]
-    fn get_binder_name(&self, fv: Ref<'_, FVarId>) -> Option<Obj<Name>> {
+    pub(super) fn get_binder_name(&self, fv: Ref<'_, FVarId>) -> Option<Obj<Name>> {
         if let Some(d) = self.find_let(fv) {
             return Some(d.binder_name().to_owned());
         }
@@ -582,13 +582,13 @@ impl SimpOverlay {
     }
 
     #[inline]
-    fn add_param_fresh(&mut self, p: Obj<LcnfParam>) {
+    pub(super) fn add_param_fresh(&mut self, p: Obj<LcnfParam>) {
         let fv = p.borrow().fvar_id().to_owned();
         self.params.insert(fv, OverlayEntry::Fresh(p));
     }
 
     #[inline]
-    fn add_param_update(&mut self, p: Obj<LcnfParam>) {
+    pub(super) fn add_param_update(&mut self, p: Obj<LcnfParam>) {
         let fv = p.borrow().fvar_id().to_owned();
         if let Some(entry) = self.params.get_mut(fv.borrow()) {
             match entry {
@@ -601,7 +601,7 @@ impl SimpOverlay {
     }
 
     #[inline]
-    fn add_let_fresh(&mut self, d: Obj<LcnfLetDecl>) {
+    pub(super) fn add_let_fresh(&mut self, d: Obj<LcnfLetDecl>) {
         let fv = d.borrow().fvar_id().to_owned();
         self.lets.insert(fv, OverlayEntry::Fresh(d));
     }
@@ -620,13 +620,13 @@ impl SimpOverlay {
     }
 
     #[inline]
-    fn add_fun_fresh(&mut self, d: Obj<LcnfFunDecl>) {
+    pub(super) fn add_fun_fresh(&mut self, d: Obj<LcnfFunDecl>) {
         let fv = d.borrow().fvar_id().to_owned();
         self.funs.insert(fv, OverlayEntry::Fresh(d));
     }
 
     #[inline]
-    fn add_fun_update(&mut self, d: Obj<LcnfFunDecl>) {
+    pub(super) fn add_fun_update(&mut self, d: Obj<LcnfFunDecl>) {
         let fv = d.borrow().fvar_id().to_owned();
         if let Some(entry) = self.funs.get_mut(fv.borrow()) {
             match entry {
@@ -639,7 +639,7 @@ impl SimpOverlay {
     }
 
     #[inline]
-    fn erase_param_id(&mut self, fv: Ref<'_, FVarId>) {
+    pub(super) fn erase_param_id(&mut self, fv: Ref<'_, FVarId>) {
         if let Some(OverlayEntry::Fresh(_)) = self.params.get(fv) {
             self.params.remove(fv);
             return;
@@ -648,7 +648,7 @@ impl SimpOverlay {
     }
 
     #[inline]
-    fn erase_let_id(&mut self, fv: Ref<'_, FVarId>) {
+    pub(super) fn erase_let_id(&mut self, fv: Ref<'_, FVarId>) {
         if let Some(OverlayEntry::Fresh(_)) = self.lets.get(fv) {
             self.lets.remove(fv);
             return;
@@ -671,7 +671,7 @@ impl SimpOverlay {
         }
     }
 
-    fn erase_fun_decl(&mut self, d: Ref<'_, LcnfFunDecl>, recursive: bool) {
+    pub(super) fn erase_fun_decl(&mut self, d: Ref<'_, LcnfFunDecl>, recursive: bool) {
         self.erase_params(d.params());
         self.erase_fun_id(d.fvar_id());
         if recursive {
@@ -679,7 +679,7 @@ impl SimpOverlay {
         }
     }
 
-    fn erase_code(&mut self, root: Ref<'_, LcnfCode>) {
+    pub(super) fn erase_code(&mut self, root: Ref<'_, LcnfCode>) {
         let mut stack: SmallVec<[Ref<'_, LcnfCode>; 16]> = SmallVec::new();
         let mut cur = root;
         loop {
@@ -740,7 +740,7 @@ impl SimpOverlay {
         Ok(Obj::<LcnfCode>::let_(decl, Obj::<LcnfCode>::return_(fv)))
     }
 
-    fn mk_aux_param(&mut self, ty: Obj<Expr>, borrow: bool) -> Obj<LcnfParam> {
+    pub(super) fn mk_aux_param(&mut self, ty: Obj<Expr>, borrow: bool) -> Obj<LcnfParam> {
         let fv = self.mk_fresh_fvar_id();
         let bn = self.mk_fresh_binder_name(self.name_y.clone());
         let p = Obj::<LcnfParam>::new(fv, bn, ty, borrow);
@@ -748,7 +748,7 @@ impl SimpOverlay {
         p
     }
 
-    fn mk_let_decl(&mut self, bn: Obj<Name>, ty: Obj<Expr>, val: Obj<LcnfLetValue>) -> Obj<LcnfLetDecl> {
+    pub(super) fn mk_let_decl(&mut self, bn: Obj<Name>, ty: Obj<Expr>, val: Obj<LcnfLetValue>) -> Obj<LcnfLetDecl> {
         let fv = self.mk_fresh_fvar_id();
         let bn = if matches!(bn.borrow().view(), NameView::Anonymous) {
             self.mk_fresh_binder_name(self.name_x.clone())
@@ -760,7 +760,7 @@ impl SimpOverlay {
         d
     }
 
-    fn mk_fun_decl(
+    pub(super) fn mk_fun_decl(
         &mut self,
         bn: Obj<Name>,
         ty: Obj<Expr>,
@@ -817,7 +817,7 @@ fn name_hashmap_contains(map: Ref<'_, HashMapRaw<Name, Any>>, name: Ref<'_, Name
     false
 }
 
-fn smap_contains_name(smap: Ref<'_, SMap<Name, Any>>, name: Ref<'_, Name>) -> bool {
+pub(super) fn smap_contains_name(smap: Ref<'_, SMap<Name, Any>>, name: Ref<'_, Name>) -> bool {
     if name_hashmap_contains(smap.field1(), name) {
         return true;
     }

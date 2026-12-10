@@ -18,7 +18,7 @@ use crate::meta::{Ctx, Transparency};
 use crate::name::Name;
 use lean_rt::interp::{R, Rt};
 use lean_rt::obj::{Any, Obj, Ref};
-use lean_rt::view::{Array, Opt, Prod, StRef};
+use lean_rt::view::{Array, Opt, Prod};
 use lean_rt::views::{
     self as lean, EstOut, LcnfCodeDecl, LcnfLetValueView, LcnfTrivialStructureInfo,
 };
@@ -54,7 +54,7 @@ fn is_runtime_builtin_lean_name(name: Ref<'_, lean::Name>) -> bool {
     }
 }
 
-fn is_runtime_builtin_native<C: Core>(m: &C, name: Name) -> bool {
+pub(super) fn is_runtime_builtin_native<C: Core>(m: &C, name: Name) -> bool {
     if m.st_ref().names.prefix(name) == Name::ANON
         && let Some(text) = m.st_ref().names.last_str(name)
     {
@@ -63,18 +63,18 @@ fn is_runtime_builtin_native<C: Core>(m: &C, name: Name) -> bool {
     false
 }
 
-struct LcnfTypeNames {
+pub(super) struct LcnfTypeNames {
     lc_erased: Name,
     lc_any: Name,
     subtype: Name,
     void_nonempty: Name,
-    erased_expr: Expr,
-    any_expr: Expr,
+    pub(super) erased_expr: Expr,
+    pub(super) any_expr: Expr,
     void_expr: Expr,
 }
 
 impl LcnfTypeNames {
-    fn new<C: Core>(m: &mut C) -> Self {
+    pub(super) fn new<C: Core>(m: &mut C) -> Self {
         let st = m.st();
         let lc_erased = st.names.of("lcErased");
         let lc_any = st.names.of("lcAny");
@@ -89,7 +89,7 @@ impl LcnfTypeNames {
 }
 
 /// Lean's `Expr.headBeta` (`useZeta = false`).
-fn head_beta<C: Core>(m: &mut C, e: Expr) -> Expr {
+pub(super) fn head_beta<C: Core>(m: &mut C, e: Expr) -> Expr {
     let st = m.st();
     let f = st.app_fn(e);
     if matches!(st.get(f), E::Lam(..)) {
@@ -142,7 +142,7 @@ fn type_former_level_quick<C: Core>(m: &C, mut e: Expr) -> Option<Level> {
 }
 
 /// Matches `Lean.Meta.typeFormerTypeLevel` (`Lean/Meta/InferType.lean:521`).
-fn type_former_level<C: Core>(m: &mut C, ty: Expr) -> Option<Option<Level>> {
+pub(super) fn type_former_level<C: Core>(m: &mut C, ty: Expr) -> Option<Option<Level>> {
     if let Some(l) = type_former_level_quick(m, ty) {
         return Some(Some(l));
     }
@@ -177,15 +177,15 @@ fn type_former_level_go<C: Core>(m: &mut C, mut ty: Expr) -> Option<Option<Level
     }
 }
 
-fn is_zero_level<C: Core>(m: &C, l: Level) -> bool {
+pub(super) fn is_zero_level<C: Core>(m: &C, l: Level) -> bool {
     matches!(m.st_ref().lv.get(l), LNode::Zero)
 }
 
-fn is_lc_erased<C: Core>(m: &C, names: &LcnfTypeNames, e: Expr) -> bool {
+pub(super) fn is_lc_erased<C: Core>(m: &C, names: &LcnfTypeNames, e: Expr) -> bool {
     m.st_ref().head_const(e) == Some(names.lc_erased)
 }
 
-fn is_lc_any<C: Core>(m: &C, names: &LcnfTypeNames, e: Expr) -> bool {
+pub(super) fn is_lc_any<C: Core>(m: &C, names: &LcnfTypeNames, e: Expr) -> bool {
     m.st_ref().head_const(e) == Some(names.lc_any)
 }
 
@@ -310,7 +310,7 @@ fn to_lcnf_visit_app<C: Core>(
     Some(result)
 }
 
-fn to_lcnf_type_full<C: Core>(m: &mut C, ty: Expr, is_module: bool) -> Option<Expr> {
+pub(super) fn to_lcnf_type_full<C: Core>(m: &mut C, ty: Expr, is_module: bool) -> Option<Expr> {
     let names = LcnfTypeNames::new(m);
     let res = to_lcnf_type_go(m, &names, ty)?;
     if is_module {
@@ -328,7 +328,7 @@ fn to_lcnf_type_full<C: Core>(m: &mut C, ty: Expr, is_module: bool) -> Option<Ex
 }
 
 /// Compute `getOtherDeclBaseType declName us` natively on `rt.elab().m`, with per-revision cache.
-fn get_other_decl_base_type_native<C: Core>(
+pub(super) fn get_other_decl_base_type_native<C: Core>(
     rt: &mut Rt<H<C>>,
     checked_env: Env<'_>,
     decl_name: Name,

@@ -126,6 +126,9 @@ pub(super) struct Entries {
     expr_type_memo: ExprTypeMemo,
     simp_decl_cache_key: Option<(Name, usize, usize, usize, usize, bool, u8, u64)>,
     simp_decl_cache: hashbrown::HashTable<(Obj<lean::Name>, SimpDeclCacheEntry)>,
+    to_lcnf_flags_key: Option<(Name, usize, usize, usize, usize, bool)>,
+    to_lcnf_flags_cache: FxHashMap<Name, u8>,
+    pub(super) csimp_ext: Option<Ref<'static>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -157,6 +160,8 @@ impl Entries {
         self.base_type_cache_key = None;
         self.simp_decl_cache.clear();
         self.simp_decl_cache_key = None;
+        self.to_lcnf_flags_cache.clear();
+        self.to_lcnf_flags_key = None;
     }
 
     pub(super) fn base_type_cache_get(
@@ -250,6 +255,21 @@ impl Entries {
             return;
         }
         self.simp_decl_cache.insert_unique(h, (name, entry), |(k, _)| k.borrow().hash());
+    }
+
+    pub(super) fn to_lcnf_flags_begin(&mut self, key: (Name, usize, usize, usize, usize, bool)) {
+        if self.to_lcnf_flags_key != Some(key) {
+            self.to_lcnf_flags_cache.clear();
+            self.to_lcnf_flags_key = Some(key);
+        }
+    }
+
+    pub(super) fn to_lcnf_flags_get(&self, name: Name) -> Option<u8> {
+        self.to_lcnf_flags_cache.get(&name).copied()
+    }
+
+    pub(super) fn to_lcnf_flags_insert(&mut self, name: Name, flags: u8) {
+        self.to_lcnf_flags_cache.insert(name, flags);
     }
 
     fn intern_array(&mut self, arr: Ref<'_>) -> u32 {
@@ -841,7 +861,7 @@ lean_rt::prim! {
 
 /// `hasNeverExtractAttribute` of `env` and `name` (both borrowed) checks the name, then its prefixes while the name
 /// is internal. The first internal component bounds that walk, including its parent as the last candidate.
-fn has_never_extract<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, mut name: Ref<'_>) -> R<bool> {
+pub(in crate::elab::lean_meta) fn has_never_extract<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, mut name: Ref<'_>) -> R<bool> {
     let mut stop = name;
     let mut prefix = name;
     while !prefix.is_scalar() {

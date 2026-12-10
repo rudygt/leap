@@ -3075,6 +3075,42 @@ pub fn lcnf_get_implemented_by<H: Host>(rt: &mut Rt<H>, env: Obj<Any>, decl_name
     rt.call_stub(510, (env, decl_name, ))
 }
 
+/// `Lean.Compiler.CSimp.ext : Lean.SimpleScopedEnvExtension Lean.Compiler.CSimp.Entry Lean.Compiler.CSimp.State`
+#[inline(always)]
+pub fn lcnf_csimp_ext<H: Host>(rt: &mut Rt<H>) -> R<Obj<ScopedEnvExtension<Any, Any, Any>>> {
+    rt.call_stub(511, ())
+}
+
+/// `Lean.Compiler.CSimp.replaceConstant? : Lean.Environment → Lean.Expr → Lean.Core.CoreM (Option Lean.Expr)`
+#[inline(always)]
+pub fn lcnf_csimp_replace_const<H: Host>(rt: &mut Rt<H>, env: Obj<Any>, e: Ref<'_, Expr>, a: Ref<'_, CoreContext>, a3: Ref<'_, StRef<CoreState>>, field4: Erased) -> R<Obj<EstOut<Any, Any, Opt<Expr>>>> {
+    rt.call_stub(512, (env, e, a, a3, field4, ))
+}
+
+/// `Lean.Compiler.hasMacroInlineAttribute : Lean.Environment → Lean.Name → Bool`
+#[inline(always)]
+pub fn lcnf_has_macro_inline<H: Host>(rt: &mut Rt<H>, env: Obj<Any>, decl_name: Obj<Name>) -> R<bool> {
+    rt.call_stub(513, (env, decl_name, ))
+}
+
+/// `Lean.Meta.isMatcherLikeCore : Lean.Environment → Lean.Name → Bool`
+#[inline(always)]
+pub fn lcnf_is_matcher_like_core<H: Host>(rt: &mut Rt<H>, env: Obj<Any>, decl_name: Obj<Name>) -> R<bool> {
+    rt.call_stub(514, (env, decl_name, ))
+}
+
+/// `Lean.isCasesOnLike : Lean.Environment → Lean.Name → Bool`
+#[inline(always)]
+pub fn lcnf_is_cases_on_like<H: Host>(rt: &mut Rt<H>, env: Obj<Any>, decl_name: Obj<Name>) -> R<bool> {
+    rt.call_stub(515, (env, decl_name, ))
+}
+
+/// `Lean.isNoConfusion : Lean.Environment → Lean.Name → Bool`
+#[inline(always)]
+pub fn lcnf_is_no_confusion<H: Host>(rt: &mut Rt<H>, env: Obj<Any>, n: Obj<Name>) -> R<bool> {
+    rt.call_stub(516, (env, n, ))
+}
+
 /// Each function's name and signature, by its index.
 pub const CALLS: &[(&str, Sig)] = &[
     ("Leap.nativeFixedTerm", Sig { params: &[<Obj<Nat> as Param>::PASS], result: <Obj<Any> as Param>::PASS }),
@@ -3588,4 +3624,10 @@ pub const CALLS: &[(&str, Sig)] = &[
     ("Lean.isInstanceReducibleCore", Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <bool as Param>::PASS }),
     ("Lean.Compiler.LCNF.mkNewParams", Sig { params: &[<u8 as Param>::PASS, <Obj<Expr> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Array<LcnfParam>>> as Param>::PASS }),
     ("Lean.Compiler.getImplementedBy?", Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <Obj<Opt<Name>> as Param>::PASS }),
+    ("Lean.Compiler.CSimp.ext", Sig { params: &[], result: <Obj<ScopedEnvExtension<Any, Any, Any>> as Param>::PASS }),
+    ("Lean.Compiler.CSimp.replaceConstant?", Sig { params: &[<Obj<Any> as Param>::PASS, <Ref<'static, Expr> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Opt<Expr>>> as Param>::PASS }),
+    ("Lean.Compiler.hasMacroInlineAttribute", Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <bool as Param>::PASS }),
+    ("Lean.Meta.isMatcherLikeCore", Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <bool as Param>::PASS }),
+    ("Lean.isCasesOnLike", Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <bool as Param>::PASS }),
+    ("Lean.isNoConfusion", Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <bool as Param>::PASS }),
 ];

@@ -509,3 +509,9 @@ Lean.Compiler.LCNF.hasLocalInst as lcnf_has_local_inst
 Lean.isInstanceReducibleCore as is_instance_reducible_core
 Lean.Compiler.LCNF.mkNewParams as lcnf_mk_new_params
 Lean.Compiler.getImplementedBy? as lcnf_get_implemented_by
+Lean.Compiler.CSimp.ext as lcnf_csimp_ext
+Lean.Compiler.CSimp.replaceConstant? as lcnf_csimp_replace_const
+Lean.Compiler.hasMacroInlineAttribute as lcnf_has_macro_inline
+Lean.Meta.isMatcherLikeCore as lcnf_is_matcher_like_core
+Lean.isCasesOnLike as lcnf_is_cases_on_like
+Lean.isNoConfusion as lcnf_is_no_confusion

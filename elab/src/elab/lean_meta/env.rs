@@ -4458,6 +4458,58 @@ pub(super) fn simp_decl_cache_insert<C: Core>(
     rt.host.exts.compiler_entries.simp_decl_cache_insert(name, entry);
 }
 
+pub(super) fn to_lcnf_flags_begin<C: Core>(rt: &mut Rt<H<C>>, checked_env: Env<'_>) -> R<()> {
+    let module = rt.elab().module;
+    let exts_ver = exts_version(checked_env.exts())?;
+    let checked_ver = checked_exts_version(rt, checked_env.get())?;
+    let key = (
+        module,
+        checked_env.epoch(),
+        checked_env.scope(),
+        exts_ver,
+        checked_ver,
+        checked_env.exporting(),
+    );
+    rt.host.exts.compiler_entries.to_lcnf_flags_begin(key);
+    Ok(())
+}
+
+pub(super) fn to_lcnf_flags_get<C: Core>(rt: &Rt<H<C>>, name: Name) -> Option<u8> {
+    rt.host.exts.compiler_entries.to_lcnf_flags_get(name)
+}
+
+pub(super) fn to_lcnf_flags_insert<C: Core>(rt: &mut Rt<H<C>>, name: Name, flags: u8) {
+    rt.host.exts.compiler_entries.to_lcnf_flags_insert(name, flags);
+}
+
+pub(super) fn csimp_smap_in<C: Core>(
+    rt: &mut Rt<H<C>>,
+    checked_env: Env<'_>,
+) -> R<Option<Obj<lean::SMap<lean::Name, Any>>>> {
+    let pext = match rt.host.exts.compiler_entries.csimp_ext {
+        Some(p) => p,
+        None => {
+            let ext = lean_rt::calls::lcnf_csimp_ext(rt)?;
+            let p = ext.borrow().ext().erase().to_owned().persist();
+            rt.host.exts.compiler_entries.csimp_ext = Some(p);
+            p
+        }
+    };
+    let st = persistent_state_in(rt, pext, checked_env, Obj::scalar(0).borrow())?;
+    // SimpleScopedEnvExtension State = ScopedEnvExtension.State: field 0 = stateStack (List (Entry))
+    let stack = st.borrow().field(0);
+    if stack.is_scalar() {
+        return Ok(None);
+    }
+    // stack.head = ScopedEntry { state : CSimp.State, ... }; CSimp.State = { map : SMap Name Entry, thmNames : NameSet }
+    let csimp_state = stack.field(0).field(0);
+    let smap = csimp_state.field(0);
+    match smap.downcast::<lean::SMap<lean::Name, Any>>() {
+        Ok(m) => Ok(Some(m.to_owned())),
+        Err(_) => Ok(None),
+    }
+}
+
 pub(super) use maps::is_class_in_env;
 
 /// Whether `name` is a constructor (`ConstantInfo.ctorInfo`) in `env` (`None` for non-engine environments).
