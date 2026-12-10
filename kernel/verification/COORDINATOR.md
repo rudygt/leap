@@ -90,3 +90,4 @@ The reviewers decide technical questions jointly: each derives independently, th
 - Kernel trains on main: both final ACCEPTs plus an A/B with `verdict: pass` at the exact SHA (instructions:u 0.1%, median RSS 3%; wall recorded, and gated for parallelism changes).
 - Flags are prefixed by stream (`2a-`, `2b-`, `1c-p-`). A change to a signed interface is flagged to both reviewers before anyone builds on it.
 - Don't let workers idle waiting for reviews: they fold findings in later and move on to the next item.
+- Workers never run commands that need Gregor's approval: no `eval`, `kill`, pid-file polling loops or other shell constructs the safety check can't read. Wait with `t3_background_wait` or the remote-run inbox, and check state with plain single commands.
