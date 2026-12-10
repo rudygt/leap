@@ -16,6 +16,7 @@ Coordinator-only notes for the leap-kernel correctness proof, kept current-state
 - Standard-library trust (extended by Gregor on 12-09 to the crates num-bigint, smallvec, rustc-hash and bytemuck) is a standing rule, not a per-case question for Gregor: the proof may assume the behaviour of Rust's std, as long as each assumption is minimal and stated generally, so any project relying on std could reuse it, and is not tailored to what leap needs from the method. The reviewers apply this rule and decide; Gregor only hears about trust that falls outside it, such as in-house code or narrowing the theorem.
 - Use `leap build` for Lean work once leap supports Lean 4.36. The proof projects are on v4.36.0-rc2.
 - Never compile on the host; use Boat VMs (see `AGENTS.md` and `agents/WORKER-RULES.md` on main).
+- Presentation (Gregor, 12-10): the end statements must read naturally to someone who knows Lean, type theory, Rust and roughly what a Lean kernel does, but not this code base. Names say what things are (no milestone or process artifacts such as "DAG theorem", M6, Separators); statement files hold only the top-level theorems and the definitions needed to state them, with helper lemmas and proofs elsewhere, enforced by a build check. Wave 1 does the restructuring after the multi-module draft. A fresh-reader agent with no repo history gates each end-statement sign-off alongside Fable and Astra; the coordinator starts it.
 
 ## Team
 
