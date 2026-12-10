@@ -31,34 +31,45 @@ const HASH_NAME_MAP_LAM0: [u8; 32] = [199, 214, 138, 136, 142, 169, 232, 130, 11
 const HASH_NAME_MAP_LAM3: [u8; 32] = [201, 223, 25, 253, 156, 78, 166, 215, 33, 121, 170, 48, 15, 238, 206, 214, 218, 104, 145, 185, 45, 0, 251, 228, 164, 25, 71, 129, 170, 86, 183, 244];
 const HASH_AESOP_HAS_UNKNOWN_FVAR: [u8; 32] = [182, 236, 191, 120, 220, 51, 87, 8, 231, 230, 82, 39, 126, 53, 93, 190, 185, 92, 82, 223, 69, 185, 180, 125, 65, 109, 158, 116, 114, 171, 27, 187];
 
-/// Cached verified function IDs and globals for Batteries / Aesop fast paths.
+/// A closure may be interpreted from its captures only while its runtime ID still names the checked body.
+struct VerifiedClosure {
+    id: u32,
+    body: Obj<lean::IrDecl>,
+}
+
+impl VerifiedClosure {
+    fn find<C: Core>(rt: &Rt<H<C>>, name: &str, expected: [u8; 32]) -> Option<Self> {
+        let id = rt.find_str(name)?;
+        let body = rt.fns[id as usize].head.as_ref()?.source()?;
+        (lean_rt::interp::decl_hash(body) == expected).then(|| Self { id, body: body.to_owned() })
+    }
+
+    fn current<C: Core>(&self, rt: &Rt<H<C>>) -> Option<u32> {
+        if self.id as usize >= rt.fns.len() { return None; }
+        let head = rt.fns[self.id as usize].head.as_ref()?;
+        (head.source_addr() == self.body.borrow().addr()).then_some(self.id)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct DepFnIds {
-    checked: bool,
-    lam0: Option<u32>,
-    lam3: Option<u32>,
+    entries: Option<(Option<VerifiedClosure>, Option<VerifiedClosure>)>,
 }
 
 impl DepFnIds {
     pub(super) fn clear(&mut self) {
-        self.checked = false;
-        self.lam0 = None;
-        self.lam3 = None;
+        self.entries = None;
     }
 
     fn resolve<C: Core>(rt: &mut Rt<H<C>>) -> (Option<u32>, Option<u32>) {
-        if rt.host.exts.dep_fn_ids.checked {
-            return (rt.host.exts.dep_fn_ids.lam0, rt.host.exts.dep_fn_ids.lam3);
+        if rt.host.exts.dep_fn_ids.entries.is_none() {
+            rt.host.exts.dep_fn_ids.entries = Some((
+                VerifiedClosure::find(rt, NAME_MAP_LAM0_NAME, HASH_NAME_MAP_LAM0),
+                VerifiedClosure::find(rt, NAME_MAP_LAM3_NAME, HASH_NAME_MAP_LAM3),
+            ));
         }
-        let find_verified = |rt: &Rt<H<C>>, name: &str, expected: [u8; 32]| -> Option<u32> {
-            let f = rt.find_str(name)?;
-            let h = rt.decl_hash_of(f)?;
-            (h == expected).then_some(f)
-        };
-        let lam0 = find_verified(rt, NAME_MAP_LAM0_NAME, HASH_NAME_MAP_LAM0);
-        let lam3 = find_verified(rt, NAME_MAP_LAM3_NAME, HASH_NAME_MAP_LAM3);
-        rt.host.exts.dep_fn_ids.checked = true; rt.host.exts.dep_fn_ids.lam0 = lam0; rt.host.exts.dep_fn_ids.lam3 = lam3;
-        (lam0, lam3)
+        let (add, imported) = rt.host.exts.dep_fn_ids.entries.as_ref().unwrap();
+        (add.as_ref().and_then(|f| f.current(rt)), imported.as_ref().and_then(|f| f.current(rt)))
     }
 }
 
