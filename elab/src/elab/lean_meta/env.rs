@@ -1162,7 +1162,7 @@ fn constants_object_with_extra(exts: &Exts, epoch_scope: usize, bindings: &Bindi
     // The zygote's constants of the module's current bindings hold its kept snapshot: a clone of the persistent map
     // would count on its root, on a page the lanes map.
     let bindings = if crate::shared::in_zygote_mode() && leap_sys::allocator::zygote_routing() && bindings.ptr_eq(&exts.added_at) {
-        BindingsHandle::Kept(&exts.kept_bound().map)
+        BindingsHandle::Kept(exts.kept_added_at())
     } else {
         BindingsHandle::Own(bindings.clone())
     };
@@ -1304,10 +1304,10 @@ pub struct Exts {
     /// The explicit extension states of the current forwarded command's Lean environment.
     forwarded_exts: Option<State>,
     /// The epoch at which Lean code, or a command it elaborated natively, added each constant.
-    added_at: realize::BoundRef,
-    /// In the zygote, a snapshot of `added_at` it keeps for the process, made once per version of its bindings and log:
-    /// its constants objects and captured views hold it by reference.
-    kept_bound: std::cell::Cell<Option<&'static BoundConstants>>,
+    added_at: BoundConstants,
+    /// In the zygote, a snapshot of `added_at`'s bindings it keeps for the process, made once per version of them:
+    /// its constants objects hold it by reference.
+    kept_added_at: std::cell::Cell<Option<&'static Bindings>>,
     /// The highest constants epoch the environments of the Lean frames that finished during the running native call
     /// ended at (`Out.env`): what Lean code the native elaborator ran for its Lean caller added and kept. Each
     /// native callback and each Lean command counts afresh, and restoring an extension view brings back the view's.
@@ -1704,18 +1704,15 @@ impl Exts {
         self.epochs.freeze_for_fork();
     }
 
-    /// The zygote's kept snapshot of the module's bound constants (`kept_bound`): the one it has while their bindings
-    /// and log are its version, else a new one, in the publish arena.
-    pub(super) fn kept_bound(&self) -> &'static BoundConstants {
-        if let Some(kept) = self.kept_bound.get()
-            && kept.map.ptr_eq(&self.added_at.map)
-            && kept.log.len() == self.added_at.log.len()
-        {
+    /// The zygote's kept snapshot of the module's current bindings (`kept_added_at`): the one it has while the bindings
+    /// are its version, else a new one, in the publish arena.
+    fn kept_added_at(&self) -> &'static Bindings {
+        if let Some(kept) = self.kept_added_at.get() && kept.ptr_eq(&self.added_at) {
             return kept;
         }
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
-        let kept: &'static BoundConstants = Box::leak(Box::new((*self.added_at).clone()));
-        self.kept_bound.set(Some(kept));
+        let kept: &'static Bindings = Box::leak(Box::new((*self.added_at).clone()));
+        self.kept_added_at.set(Some(kept));
         kept
     }
 
@@ -1852,7 +1849,7 @@ impl Exts {
             fresh_added_at.log.push_back(entry);
         }
         fresh_added_at.seen_by = self.added_at.seen_by;
-        let old_added_at = std::mem::replace(&mut self.added_at, realize::BoundRef::Own(fresh_added_at));
+        let old_added_at = std::mem::replace(&mut self.added_at, fresh_added_at);
         let old_diag_env = self.diagnostic_env.take();
         let old_realized_view = self.realized_view.take();
         let old_forwarded = std::mem::take(&mut self.forwarded);
@@ -3479,8 +3476,7 @@ impl Exts {
             .or_else(|| binding.seen_by(&self.epochs, seen))
             .or_else(|| binding.before(epoch0)).cloned();
         if let Some(kept) = kept {
-            let newest = self.newest_epoch();
-            self.added_at.insert(n, kept.clone(), newest);
+            self.added_at.insert(n, kept.clone(), self.newest_epoch());
             // The environment has an earlier installation of the name: the module's constant is that one again.
             return (kept.installation != binding.installation).then_some(Retracted::Superseded(binding, kept.installation));
         }
