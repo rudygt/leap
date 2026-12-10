@@ -1415,6 +1415,10 @@ pub struct Exts {
     /// The Lean names `contains` found in this declaration and module (a constant found stays found until either
     /// changes).
     pub found: Found,
+    /// Imported constants of the current module's import view (`project`), invariant across
+    /// non-exporting engine environments of any realization scope with the same `project`.
+    imported_found: Found,
+    imported_found_project: Option<crate::shared::Identity<Vec<(ModuleId, bool)>>>,
     /// The last environment whose shape was checked, owned until the declaration ends.
     checked_env: Option<CheckedEnvironment>,
     /// The environment layers of native work Lean code entered that took records Lean code can still drop, each
@@ -5359,13 +5363,22 @@ lean_rt::prim! {
         if let Some(checked) = &rt.host.exts.checked_env
             && checked.object.ref_handle().same(env_ref)
         {
-            if !checked.exporting
-                && (checked.scope == 0 || checked.scope == rt.host.exts.realizations.active())
-                && (!skip || rt.host.elab_ref().async_realized.is_empty())
-                && !name_ref.is_scalar()
-                && rt.host.exts.found.contains(name_ref)
-            {
-                return Ok(1);
+            if !checked.exporting && !name_ref.is_scalar() {
+                if (checked.scope == 0 || checked.scope == rt.host.exts.realizations.active())
+                    && (!skip || rt.host.elab_ref().async_realized.is_empty())
+                    && rt.host.exts.found.contains(name_ref)
+                {
+                    return Ok(1);
+                }
+                let checked_env = Env::of_checked(env_ref, checked).expect("checked environment");
+                if (checked.scope == 0 || realize::context_same_project(rt, checked.scope))
+                    && rt.host.exts.imported_found_project.as_ref().is_some_and(|id| id.is(&rt.host.exts.project))
+                    && constants_ref(checked_env.constants()).extra.is_none()
+                    && rt.host.exts.imported_found.contains(name_ref)
+                {
+                    return Ok(1);
+                }
+                return Ok(in_environments_view(rt, |rt| environment_contains_miss(rt, checked_env, name_ref, skip))? as u8);
             }
             let checked_env = Env::of_checked(env_ref, checked).expect("checked environment");
             return Ok(in_environments_view(rt, |rt| environment_contains_miss(rt, checked_env, name_ref, skip))? as u8);
@@ -5373,6 +5386,15 @@ lean_rt::prim! {
         let checked = Env::of(env_ref)?;
         if !checked.engine() {
             return rt.fallback_fn((env, name, skip_realize));
+        }
+        if !checked.exporting()
+            && !name_ref.is_scalar()
+            && (checked.scope() == 0 || realize::context_same_project(rt, checked.scope()))
+            && rt.host.exts.imported_found_project.as_ref().is_some_and(|id| id.is(&rt.host.exts.project))
+            && constants_ref(checked.constants()).extra.is_none()
+            && rt.host.exts.imported_found.contains(name_ref)
+        {
+            return Ok(1);
         }
         Ok(in_environments_view(rt, |rt| environment_contains_miss(rt, checked, name_ref, skip))? as u8)
     }
@@ -5454,6 +5476,17 @@ fn contains_any_named<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, name: Ref<'_>, n
     let found = rt.elab().m.contains(n);
     if found && !name.is_scalar() {
         rt.host.exts.found.insert(name);
+        let env_ref = rt.elab().m.env();
+        if env_ref.index_of(n).is_some_and(|i| i < env_ref.imported_len())
+            && !env_ref.is_repeated(n)
+            && !rt.host.exts.discarded.contains_key(&n.0)
+        {
+            if !rt.host.exts.imported_found_project.as_ref().is_some_and(|id| id.is(&rt.host.exts.project)) {
+                rt.host.exts.imported_found.clear();
+                rt.host.exts.imported_found_project = Some(Shared::identity(&rt.host.exts.project));
+            }
+            rt.host.exts.imported_found.insert(name);
+        }
     }
     Ok(found as u64)
 }
@@ -8588,6 +8621,8 @@ fn forget_states<C: Core>(rt: &mut Rt<H<C>>) {
     rt.host.exts.retired_views.clear();
     rt.host.exts.discarded.clear();
     rt.host.exts.found.clear();
+    rt.host.exts.imported_found.clear();
+    rt.host.exts.imported_found_project = None;
     rt.host.exts.carried.clear();
     rt.host.exts.pinned_catch_ups.clear();
     rt.host.exts.scope_log.clear();
