@@ -4144,20 +4144,22 @@ impl<H: Host> Rt<H> {
                     }
                 }
             }
-            match self.entry.get(id) {
-                Entry::Ir(p) => {
-                    check_ptr(p as *const Prog as usize, "Entry::Ir")?;
-                    check_ptr(p.ops.as_ptr() as usize, "Entry::Ir::ops")?;
-                    check_ptr(p.args.as_ptr() as usize, "Entry::Ir::args")?;
-                    check_ptr(p.tables.as_ptr() as usize, "Entry::Ir::tables")?;
-                }
-                Entry::Const(w) | Entry::ConstShared(w) => {
-                    if w != 0 && (w & 1) == 0 {
-                        check_ptr(w as usize, "Entry::Const")?;
-                        roots.push(Ref::from_word(w));
+            if let Some(entry) = self.entry.get_copy_opt(id) {
+                match entry {
+                    Entry::Ir(p) => {
+                        check_ptr(p as *const Prog as usize, "Entry::Ir")?;
+                        check_ptr(p.ops.as_ptr() as usize, "Entry::Ir::ops")?;
+                        check_ptr(p.args.as_ptr() as usize, "Entry::Ir::args")?;
+                        check_ptr(p.tables.as_ptr() as usize, "Entry::Ir::tables")?;
                     }
+                    Entry::Const(w) | Entry::ConstShared(w) => {
+                        if w != 0 && (w & 1) == 0 {
+                            check_ptr(w as usize, "Entry::Const")?;
+                            roots.push(Ref::from_word(w));
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
             count += 1;
         }

@@ -5690,7 +5690,7 @@ pub fn check_graph_outside_range(
         if r.is_scalar() {
             continue;
         }
-        let addr = r.raw() as usize;
+        let addr = r.addr();
         if addr == 0 {
             continue;
         }
@@ -5788,7 +5788,7 @@ mod lane_overlay_tests {
     #[test]
     fn check_graph_outside_range_detects_nested_obj_and_external_payload() {
         let leaf = Obj::ctor(0, [], 8);
-        let leaf_addr = leaf.raw() as usize;
+        let leaf_addr = leaf.borrow().addr();
         let outer = Obj::ctor(0, [leaf], 0);
         let mut visited = rustc_hash::FxHashSet::default();
         assert!(check_graph_outside_range(&[outer.borrow()], leaf_addr, leaf_addr + 64, &mut visited).is_err());
