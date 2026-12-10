@@ -6,10 +6,10 @@
 
 extern void _mi_theap_default_set(mi_theap_t* theap);
 extern mi_theap_t* _mi_theap_default_safe(void);
-extern mi_threadid_t _mi_thread_id(void);
-extern mi_thread_local_t _mi_thread_local_create(void);
-extern mi_theap_t* _mi_theap_create(mi_heap_t* heap, mi_tld_t* tld);
 extern mi_subproc_t* _mi_subproc_main(void);
+extern mi_heap_t* _mi_subproc_heap_main(mi_subproc_t* subproc);
+extern mi_threadid_t _mi_thread_id(void);
+extern mi_theap_t* _mi_theap_create(mi_heap_t* heap, mi_tld_t* tld);
 extern void* _mi_meta_zalloc(size_t size, mi_memid_t* pmemid);
 extern void _mi_meta_free(void* p, size_t size, mi_memid_t memid);
 extern _Atomic(mi_page_t**)* _mi_page_map;
@@ -22,7 +22,6 @@ typedef struct leap_mi_meta_page_prefix_s {
 
 static bool base_frozen = false;
 static void* zygote_post_meta_page = NULL;
-static mi_theap_t* zygote_pre_theap = NULL;
 
 void leap_configure_build_allocator(void) {
     mi_option_set(mi_option_purge_delay, 1);
@@ -64,13 +63,46 @@ static bool is_fresh_os_meta_page(void* mp) {
     return hdr->memid.memkind == MI_MEM_OS;
 }
 
-static void switch_to_fresh_subproc(bool record_zygote_meta) {
-    // Force `mi_meta_page_zalloc` to allocate fresh meta-pages from the OS instead of
-    // `subproc_main` arenas while bootstrapping the new subproc and its TLD/theap.
+// Detach all previously opened arenas from `subproc_main` and `heap_main`, drain any inherited
+// partially-filled meta-pages onto a fresh OS meta-page, and switch the calling thread onto a
+// fresh `mi_tld_t` + `mi_theap_t` for `heap_main`.
+//
+// Staying in `subproc_main` / `heap_main` guarantees that every thread subsequently spawned in
+// this process (e.g. `par::map`, `Tracker`, `IO.Task`, M2c worker threads) shares the same
+// `heap_main` and `arena_pages[]`, so cross-thread frees never resolve `page->heap == NULL`
+// against a mismatched subproc, while zero frozen arenas or inherited meta-pages are ever written.
+static void detach_and_switch_main_theap(bool record_zygote_meta) {
+    mi_subproc_t* sp = _mi_subproc_main();
+    if (sp == NULL) {
+        return;
+    }
+    mi_heap_t* h = _mi_subproc_heap_main(sp);
+    if (h == NULL) {
+        return;
+    }
+
+    // Clear all inherited arenas and abandoned-page indices in `.bss` (`subproc_main` & `heap_main`)
+    // without touching any frozen arena or meta-page memory.
+    size_t n = mi_atomic_load_relaxed(&sp->arena_count);
+    for (size_t i = 0; i < n; i++) {
+        mi_atomic_store_ptr_release(mi_arena_t, &sp->arenas[i], NULL);
+        mi_atomic_store_ptr_release(mi_arena_pages_t, &h->arena_pages[i], NULL);
+    }
+    mi_atomic_store_release(&sp->arena_count, 0);
+    for (size_t b = 0; b < MI_BIN_COUNT; b++) {
+        mi_atomic_store_relaxed(&h->abandoned_count[b], 0);
+    }
+    h->os_abandoned_pages = NULL;
+    // Unlink inherited frozen theaps from `h->theaps` (`.bss`) so `_mi_theap_create` does not
+    // write `old_head->hprev` on a frozen meta-page.
+    h->theaps = NULL;
+
+    // Force `mi_meta_page_zalloc` to allocate fresh meta-pages from the OS instead of arenas while
+    // bootstrapping the fresh TLD and theap.
     mi_option_set(mi_option_disallow_arena_alloc, 1);
 
-    // Drain any inherited partially-filled meta-pages until `_mi_meta_zalloc` opens a brand-new
-    // OS-mapped meta-page (`hdr->memid.memkind == MI_MEM_OS` and not the zygote page).
+    // Drain any inherited partially-filled meta-pages until `_mi_meta_zalloc` pushes a brand-new
+    // OS-mapped meta-page at the head of the global meta-page list.
     void* fresh_meta_page = NULL;
     for (int i = 0; i < 4096; i++) {
         mi_memid_t memid;
@@ -89,15 +121,6 @@ static void switch_to_fresh_subproc(bool record_zygote_meta) {
         }
     }
 
-    mi_subproc_id_t sp_id = mi_subproc_new();
-    mi_subproc_t* sp = (mi_subproc_t*)sp_id._mi_subproc_id;
-    if (sp == NULL) {
-        mi_option_set(mi_option_disallow_arena_alloc, 0);
-        return;
-    }
-
-    // Allocate a brand-new `mi_tld_t` on the fresh OS meta-page so neither the zygote, a forked
-    // lane, nor a newly spawned helper thread ever mutates `subproc_main` or an inherited `mi_tld_t`.
     mi_memid_t tld_memid;
     mi_tld_t* new_tld = (mi_tld_t*)_mi_meta_zalloc(sizeof(mi_tld_t), &tld_memid);
     if (new_tld == NULL) {
@@ -113,31 +136,6 @@ static void switch_to_fresh_subproc(bool record_zygote_meta) {
     new_tld->memid = tld_memid;
     mi_atomic_increment_relaxed(&sp->thread_count);
 
-    // Allocate `h` and its theap directly on the fresh OS meta-page without calling `mi_heap_new()`
-    // (which allocates from `mi_heap_main()`, i.e. `subproc_main`).
-    mi_memid_t h_memid;
-    mi_heap_t* h = (mi_heap_t*)_mi_meta_zalloc(sizeof(mi_heap_t), &h_memid);
-    if (h == NULL) {
-        mi_option_set(mi_option_disallow_arena_alloc, 0);
-        return;
-    }
-    h->theap = _mi_thread_local_create();
-    h->subproc = sp;
-    h->heap_seq = mi_atomic_increment_relaxed(&sp->heap_total_count);
-    h->numa_node = -1;
-    h->stats.version = MI_STAT_VERSION;
-    h->stats.size = sizeof(mi_stats_t);
-    mi_lock_init(&h->theaps_lock);
-    mi_lock_init(&h->os_abandoned_pages_lock);
-    mi_lock_init(&h->arena_pages_lock);
-    h->prev = NULL;
-    h->next = sp->heaps;
-    if (sp->heaps != NULL) {
-        sp->heaps->prev = h;
-    }
-    sp->heaps = h;
-    mi_atomic_store_ptr_release(mi_heap_t, &sp->heap_main, h);
-
     mi_theap_t* t = _mi_theap_create(h, new_tld);
     if (t == NULL) {
         mi_option_set(mi_option_disallow_arena_alloc, 0);
@@ -151,46 +149,32 @@ static void switch_to_fresh_subproc(bool record_zygote_meta) {
         base_frozen = true;
     }
 
-    // Re-enable arena allocation so the new subproc allocates its own 32 MiB arenas in
-    // `sp->arenas[]` instead of a separate `mmap` VMA per 64 KiB page.
+    // Re-enable arena allocation so the post-freeze heap allocates 32 MiB arenas in `sp->arenas[]`.
     mi_option_set(mi_option_disallow_arena_alloc, 0);
 }
 
-static void detach_frozen_main_arenas(void) {
-    mi_subproc_t* main_sp = _mi_subproc_main();
-    if (main_sp == NULL) {
-        return;
-    }
-    size_t n = mi_atomic_load_relaxed(&main_sp->arena_count);
-    for (size_t i = 0; i < n; i++) {
-        mi_atomic_store_ptr_release(mi_arena_t, &main_sp->arenas[i], NULL);
-    }
-    mi_atomic_store_release(&main_sp->arena_count, 0);
-}
-
 void leap_allocator_after_fork(void) {
-    detach_frozen_main_arenas();
-    switch_to_fresh_subproc(false);
+    // Restore 64 KiB purging in lanes to keep per-lane peak memory low.
+    mi_option_set(mi_option_allow_thp, 1);
+    detach_and_switch_main_theap(false);
 }
 
 void leap_allocator_zygote_after_first_fork(void) {
     if (base_frozen) {
         return;
     }
-    zygote_pre_theap = _mi_theap_default_safe();
-    switch_to_fresh_subproc(true);
+    // Keep 2 MiB THP granularity on purges in the zygote post-base heap so purges never split
+    // huge pages and bloat page-table entries inherited across forks.
+    mi_option_set(mi_option_allow_thp, 2);
+    detach_and_switch_main_theap(true);
 }
 
 void leap_allocator_zygote_restore_after_lanes(void) {
-    if (zygote_pre_theap != NULL) {
-        _mi_theap_default_set(zygote_pre_theap);
-        zygote_pre_theap = NULL;
-        base_frozen = false;
-    }
+    mi_option_set(mi_option_allow_thp, 1);
+    base_frozen = false;
 }
 
-// Collect only the calling thread active heap once the base is frozen, avoiding walking
-// `subproc_main.arenas[]` (which hold the frozen base).
+// Collect only the calling thread active heap once the base is frozen.
 void leap_allocator_collect_default_heap(bool force) {
     if (!base_frozen) {
         mi_collect(force);

@@ -28,7 +28,7 @@ pub struct Import<T = String> {
 }
 
 /// What a module contributes to its importers' parser state.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Module {
     /// The modules it imports, in order.
     pub imports: Vec<Import>,

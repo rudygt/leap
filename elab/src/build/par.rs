@@ -48,4 +48,24 @@ mod tests {
         assert_eq!(super::map(&items, |x| x * 2), items.iter().map(|x| x * 2).collect::<Vec<_>>());
         assert!(super::map(&[] as &[u32], |x| *x).is_empty());
     }
+
+    #[test]
+    fn map_after_zygote_freeze_does_not_hang() {
+        let base: Vec<Vec<u8>> = (0..1000).map(|i| vec![i as u8; 256]).collect();
+        leap_sys::allocator::collect(true);
+        leap_sys::allocator::seal_meta_for_fork();
+        leap_sys::allocator::zygote_after_first_fork();
+        let items: Vec<usize> = (0..9033).collect();
+        for _ in 0..5 {
+            let res: Vec<([u8; 32], bool)> = super::map(&items, |&k| {
+                let s = format!("Module.Name.{k}.extra.padding");
+                let mut h = [0u8; 32];
+                h[0] = (s.len() & 0xff) as u8;
+                (h, k % 2 == 0)
+            });
+            assert_eq!(res.len(), 9033);
+        }
+        leap_sys::allocator::zygote_restore_after_lanes();
+        std::mem::forget(base);
+    }
 }
