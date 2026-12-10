@@ -222,7 +222,7 @@ pub fn is_priv_ptr(ptr: *const u8) -> bool {
 
 /// Fast-path check whether `ptr` belongs to the append-only publish arena.
 #[inline(always)]
-pub(crate) fn is_pub_ptr(ptr: *const u8) -> bool {
+pub fn is_pub_ptr(ptr: *const u8) -> bool {
     let base = PUB_BASE.load(Ordering::Relaxed);
     let size = PUB_SIZE.load(Ordering::Relaxed);
     base != 0 && (ptr as usize).wrapping_sub(base) < size
