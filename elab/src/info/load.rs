@@ -880,8 +880,8 @@ mod tests {
         let d = Name(8);
         let push = |s: &mut SimpSet, u| s.unfold.push_back(u);
         info.update_simp_set(set, None, UnfoldEntry { name: d, scope: None, module: 1, erase: false }, push);
-        info.update_simp_set(set, None, (vec![Name(9)], 1), |s, e| s.unfold_thms.entry(d).or_default().push(e));
-        info.update_simp_set(set, None, (vec![Name(10)], 2), |s, e| s.unfold_thms.entry(d).or_default().push(e));
+        info.update_simp_set(set, None, (vec![Name(9)], 1), |s, e| s.unfold_thms.entry_or_default(d).push(e));
+        info.update_simp_set(set, None, (vec![Name(10)], 2), |s, e| s.unfold_thms.entry_or_default(d).push(e));
         let (one, two) = (Sees(vec![1]), Sees(vec![1, 2]));
         assert_eq!(info.simp_set(set, &one).unwrap().unfold_thms(d), Some(&[Name(9)][..]));
         assert_eq!(info.simp_set(set, &two).unwrap().unfold_thms(d), Some(&[Name(10)][..]));
@@ -915,7 +915,7 @@ mod tests {
         add(&mut info, mk(101, 200, false, 900, true, keys_a.clone(), 2));
         add(&mut info, mk(102, 202, false, 1000, false, keys_b.clone(), 1));
         info.update_simp_set(set, None, UnfoldEntry { name: Name(300), scope: None, module: 1, erase: false }, |s, u| s.unfold.push_back(u));
-        info.update_simp_set(set, None, (vec![Name(301)], 1), |s, e| s.unfold_thms.entry(Name(300)).or_default().push(e));
+        info.update_simp_set(set, None, (vec![Name(301)], 1), |s, e| s.unfold_thms.entry_or_default(Name(300)).push(e));
 
         let dir = std::env::temp_dir().join(format!("leap-restage-simp-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -929,7 +929,7 @@ mod tests {
         // Round 2: extend the mapped chain (same proof 200 at keys_a), add backward direction for 102, and add unfold_thms.
         add(&mut info, mk(103, 200, false, 800, true, keys_a.clone(), 3));
         add(&mut info, mk(102, 203, true, 1000, false, keys_b.clone(), 3));
-        info.update_simp_set(set, None, (vec![Name(302)], 3), |s, e| s.unfold_thms.entry(Name(300)).or_default().push(e));
+        info.update_simp_set(set, None, (vec![Name(302)], 3), |s, e| s.unfold_thms.entry_or_default(Name(300)).push(e));
 
         let sees123 = Sees(vec![1, 2, 3]);
         let sees1 = Sees(vec![1]);
@@ -988,7 +988,7 @@ mod tests {
                 }
                 let added_chain_base = chains.len() as u32 - chains_start;
                 if let Some(s) = added {
-                    for c in &s.chains {
+                    for c in s.chains.iter() {
                         chains.push(ChainRec { start: chain_members.len() as u32, len: c.len() as u32 });
                         chain_members.extend_from_slice(c);
                     }
@@ -1009,7 +1009,7 @@ mod tests {
                     }
                 }
                 if let Some(s) = added {
-                    for slot in &s.thms {
+                    for slot in s.thms.iter() {
                         let t = &slot.thm;
                         let flags = (t.inv as u32 * INV) | (t.post as u32 * POST) | (t.perm as u32 * PERM) | (t.rfl as u32 * RFL);
                         let scope = t.scope.map_or(u32::MAX, |n| n.0);
@@ -1041,7 +1041,7 @@ mod tests {
                 }
                 if let Some(s) = added && !s.unfold_thms.is_empty() {
                     let mut ut_map: FxHashMap<Name, Vec<(&[Name], u32)>> = ut_entries.into_iter().collect();
-                    for (&n, regs) in &s.unfold_thms {
+                    for (&n, regs) in s.unfold_thms.iter() {
                         let list = ut_map.entry(n).or_default();
                         for (ns, module) in regs { list.push((ns.as_slice(), *module)); }
                     }
@@ -1069,7 +1069,7 @@ mod tests {
                     }
                 }
                 if let Some(s) = added {
-                    for (&origin, es) in &s.events { ev_list.push((origin, es.as_slice())); }
+                    for (&origin, es) in s.events.iter() { ev_list.push((origin, es.as_slice())); }
                 }
                 ev_list.sort_unstable_by_key(|(n, _)| *n);
                 for (origin, es) in ev_list {
@@ -1136,9 +1136,9 @@ mod tests {
         add(&mut info, set_merged, mk(105, 405, true, 1000, true, vec![Key::Star, Key::Lit(5)], 2));
         add(&mut info, set_merged, mk(106, 406, true, 1000, true, vec![Key::Star, Key::Lit(6)], 2));
         info.update_simp_set(set_merged, None, UnfoldEntry { name: Name(700), scope: None, module: 1, erase: false }, |s, u| s.unfold.push_back(u));
-        info.update_simp_set(set_merged, None, (vec![Name(701)], 1), |s, e| s.unfold_thms.entry(Name(700)).or_default().push(e));
-        info.update_simp_set(set_merged, None, (vec![Name(702), Name(703)], 2), |s, e| s.unfold_thms.entry(Name(700)).or_default().push(e));
-        info.update_simp_set(set_merged, None, (vec![Name(711)], 2), |s, e| s.unfold_thms.entry(Name(710)).or_default().push(e));
+        info.update_simp_set(set_merged, None, (vec![Name(701)], 1), |s, e| s.unfold_thms.entry_or_default(Name(700)).push(e));
+        info.update_simp_set(set_merged, None, (vec![Name(702), Name(703)], 2), |s, e| s.unfold_thms.entry_or_default(Name(700)).push(e));
+        info.update_simp_set(set_merged, None, (vec![Name(711)], 2), |s, e| s.unfold_thms.entry_or_default(Name(710)).push(e));
 
         let expected1 = ref_save_merged_bytes(None, &info.simp_data, 77);
         SimpSets::save_merged(None, &info.simp_data, &p1, 77).unwrap();
@@ -1153,9 +1153,9 @@ mod tests {
         add(&mut info, set_merged, mk(106, 416, false, 1000, true, vec![Key::Star, Key::Lit(6)], 4));
         add(&mut info, set_merged, mk(104, 414, true, 1000, true, vec![Key::Star, Key::Lit(4)], 4));
         info.update_simp_set(set_merged, None, UnfoldEntry { name: Name(705), scope: Some(Name(9)), module: 3, erase: false }, |s, u| s.unfold.push_back(u));
-        info.update_simp_set(set_merged, None, (vec![Name(691)], 3), |s, e| s.unfold_thms.entry(Name(690)).or_default().push(e));
-        info.update_simp_set(set_merged, None, (vec![Name(704)], 3), |s, e| s.unfold_thms.entry(Name(700)).or_default().push(e));
-        info.update_simp_set(set_merged, None, (vec![Name(721)], 4), |s, e| s.unfold_thms.entry(Name(720)).or_default().push(e));
+        info.update_simp_set(set_merged, None, (vec![Name(691)], 3), |s, e| s.unfold_thms.entry_or_default(Name(690)).push(e));
+        info.update_simp_set(set_merged, None, (vec![Name(704)], 3), |s, e| s.unfold_thms.entry_or_default(Name(700)).push(e));
+        info.update_simp_set(set_merged, None, (vec![Name(721)], 4), |s, e| s.unfold_thms.entry_or_default(Name(720)).push(e));
         add(&mut info, set_added_only, mk(800, 801, false, 1000, false, vec![Key::Const(Name(800), 0)], 4));
 
         let expected2 = ref_save_merged_bytes(Some(&info.simp_sets), &info.simp_data, 77);

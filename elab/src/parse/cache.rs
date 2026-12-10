@@ -247,10 +247,11 @@ mod tests {
 
     #[test]
     fn thunk_archive_preserves_shared_environments_and_lazy_expressions() {
+        use crate::shared::Shared;
         let st = Store::empty();
-        let shared = Rc::new(RefCell::new(Thunk::Val(V::Nat(7))));
-        let lazy = Rc::new(RefCell::new(Thunk::Lazy(Rc::new(vec![shared.clone()]), Expr(123))));
-        let original = V::Clo(Rc::new(vec![shared.clone(), lazy.clone(), shared]), Expr(456));
+        let shared = Th::live(Thunk::Val(V::Nat(7)));
+        let lazy = Th::live(Thunk::Lazy(Shared::from(vec![shared.clone()]), Expr(123)));
+        let original = V::Clo(Shared::from(vec![shared.clone(), lazy.clone(), shared]), Expr(456));
         let mut encoder = Encoder::new(&st);
         let root = encoder.value(&original);
         let saved = encoder.finish();
@@ -258,20 +259,22 @@ mod tests {
         assert!(encoder.exprs.is_empty());
         let bytes = bincode::serialize(&(root, saved)).unwrap();
         let (root, saved): (Value, Vec<Suspended>) = bincode::deserialize(&bytes).unwrap();
-        let thunks: Vec<Th> = saved.iter().map(|_| Rc::new(RefCell::new(Thunk::Busy))).collect();
+        let thunks: Vec<Th> = saved.iter().map(|_| Th::live(Thunk::Busy)).collect();
         for (t, saved) in thunks.iter().zip(saved) {
-            *t.borrow_mut() = match saved {
+            let Th::Live(cell) = t else { unreachable!() };
+            *cell.borrow_mut() = match saved {
                 Suspended::Val(v) => Thunk::Val(value(v, &thunks, &[])),
-                Suspended::Lazy(ids, e) => Thunk::Lazy(Rc::new(ids.into_iter().map(|i| thunks[i as usize].clone()).collect()), resolve_expr(e, &[])),
+                Suspended::Lazy(ids, e) => Thunk::Lazy(Shared::from(ids.into_iter().map(|i| thunks[i as usize].clone()).collect::<Vec<_>>()), resolve_expr(e, &[])),
                 Suspended::Busy => unreachable!(),
             };
         }
         let V::Clo(env, e) = value(root, &thunks, &[]) else { panic!("closure") };
         assert_eq!(e.0, 456);
-        assert!(Rc::ptr_eq(&env[0], &env[2]));
-        let Thunk::Lazy(captured, e) = &*env[1].borrow() else { panic!("lazy expression") };
+        assert!(Th::ptr_eq(&env[0], &env[2]));
+        let Th::Live(lazy_cell) = &env[1] else { panic!("live thunk") };
+        let Thunk::Lazy(captured, e) = &*lazy_cell.borrow() else { panic!("lazy expression") };
         assert_eq!(e.0, 123);
-        assert!(Rc::ptr_eq(&env[0], &captured[0]));
+        assert!(Th::ptr_eq(&env[0], &captured[0]));
     }
 
     #[test]
@@ -289,9 +292,9 @@ mod tests {
         let s_expr = st.ex.intern_persisted(&st.lv, Node::of(E::Str(s_id))).unwrap();
         let app_expr = st.ex.intern_persisted(&st.lv, Node::of(E::App(c_expr, s_expr))).unwrap();
         assert!(st.ex.is_persisted(app_expr));
-        let lazy_th = Rc::new(RefCell::new(Thunk::Lazy(Rc::new(Vec::new()), s_expr)));
-        ps.g.closures.push(V::Clo(Rc::new(vec![lazy_th]), app_expr));
-        ps.aliases.insert(sym, V::Clo(Rc::new(Vec::new()), c_expr));
+        let lazy_th = Th::live(Thunk::Lazy(crate::shared::Shared::from(Vec::new()), s_expr));
+        ps.g.closures.push(V::Clo(crate::shared::Shared::from(vec![lazy_th]), app_expr));
+        ps.aliases.insert(sym, V::Clo(crate::shared::Shared::from(Vec::new()), c_expr));
         let _ps = save(&path, &st, first_name, ps);
 
         // Reload into a fresh store with an empty base and an empty persisted segment (like a lazy deps_snapshot).
@@ -307,7 +310,8 @@ mod tests {
         assert_eq!(fresh.names.display(rn), "MyPkg.myParser");
         let E::Str(rs) = fresh.ex.get(ra) else { panic!("restored str") };
         assert_eq!(&*fresh.ex.strs[rs as usize], "tok");
-        let Thunk::Lazy(_, lazy_e) = &*env[0].borrow() else { panic!("restored lazy thunk") };
+        let Th::Live(lazy_cell) = &env[0] else { panic!("restored live thunk") };
+        let Thunk::Lazy(_, lazy_e) = &*lazy_cell.borrow() else { panic!("restored lazy thunk") };
         assert_eq!(*lazy_e, ra);
         let V::Clo(_, alias_e) = &restored.aliases[&sym] else { panic!("restored alias") };
         assert_eq!(*alias_e, rf);

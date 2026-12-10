@@ -8,6 +8,14 @@ mod chars;
 #[path = "../src/parse/lex.rs"]
 mod lex;
 #[allow(dead_code)]
+mod name {
+    #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, serde::Serialize, serde::Deserialize)]
+    pub struct Name(pub u32);
+}
+#[allow(dead_code)]
+#[path = "../src/shared.rs"]
+mod shared;
+#[allow(dead_code)]
 #[path = "../src/parse/tokens.rs"]
 mod tokens;
 

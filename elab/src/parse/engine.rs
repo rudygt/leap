@@ -68,7 +68,7 @@ pub enum P {
     SepByNoAntiquot { p: Pid, sep: Pid, trailing: bool, one: bool },
     SymbolNoAntiquot(TokenStr),
     NonReservedSymbolNoAntiquot(TokenStr, bool),
-    UnicodeSymbolNoAntiquot((TokenStr, TokenStr)),
+    UnicodeSymbolNoAntiquot(Box<(TokenStr, TokenStr)>),
     TokenWithAntiquot(Pid),
     /// A literal token of the kind (`numLitNoAntiquot`, `strLitNoAntiquot`, ...), with its first-token key and
     /// the description its errors expect.
@@ -841,18 +841,18 @@ mod info_cache {
             }
             let unread = graph.add(P::Alias(wrapped));
             let info = graph.info(node);
-            assert!(Rc::ptr_eq(&info, &graph.info(wrapped)));
+            assert!(crate::shared::Shared::ptr_eq(&info, &graph.info(wrapped)));
             assert_eq!(info.tokens.as_slice(), &[TokenStr::new("token")]);
             assert_eq!(info.kinds, vec![Name(7)]);
             let inner = graph.info(token);
-            assert!(!Rc::ptr_eq(&inner, &info));
+            assert!(!crate::shared::Shared::ptr_eq(&inner, &info));
             assert!(inner.kinds.is_empty());
 
             let bytes = bincode::serialize(&graph).unwrap();
             let mut restored: Graph = bincode::deserialize(&bytes).unwrap();
             let info = restored.info_cached(node);
-            assert!(Rc::ptr_eq(&info, &restored.info_cached(wrapped)));
-            assert!(Rc::ptr_eq(&info, &restored.info(unread)));
+            assert!(crate::shared::Shared::ptr_eq(&info, &restored.info_cached(wrapped)));
+            assert!(crate::shared::Shared::ptr_eq(&info, &restored.info(unread)));
             assert_eq!(info.kinds, vec![Name(7)]);
             assert_eq!(bincode::serialize(&restored.info_cached(token)).unwrap(), bincode::serialize(&inner).unwrap());
         }
@@ -1434,7 +1434,7 @@ impl<'a> Engine<'a> {
                 self.satisfy_symbol(|v| **v == *sym, vec![ex], c, s);
             }
             P::UnicodeSymbolNoAntiquot(pair) => {
-                let (sym, ascii) = *pair;
+                let (sym, ascii) = **pair;
                 let ex: Rc<str> = format!("'{sym}', '{ascii}'").into();
                 self.satisfy_symbol(|v| **v == *sym || **v == *ascii, vec![ex], c, s);
             }

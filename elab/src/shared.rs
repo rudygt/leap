@@ -920,7 +920,7 @@ mod tests {
         assert_eq!(current.remove(&2), None);
         assert_eq!(current.remove(&3), Some(vec![30]));
         assert_eq!(current.insert(2, vec![21]), None);
-        assert!(Rc::ptr_eq(&current.base, &saved.base));
+        assert!(Shared::ptr_eq(&current.base, &saved.base));
         assert_eq!(saved[&1], vec![10]);
         assert_eq!(saved[&2], vec![20]);
         assert!(!saved.contains_key(&3));
@@ -935,12 +935,12 @@ mod tests {
     #[test]
     fn frozen_layered_map_isolates_writes_when_unshared() {
         let mut map = LayeredMap::from([(1, 10), (2, 20)].into_iter().collect::<rustc_hash::FxHashMap<_, _>>());
-        let base_ptr = Rc::as_ptr(&map.base);
+        let base_ptr = &*map.base as *const _;
         map.freeze_for_lane();
         assert_eq!(map.insert(1, 11), Some(10));
         assert_eq!(map.insert(3, 30), None);
         assert_eq!(map.remove(&2), Some(20));
-        assert_eq!(Rc::as_ptr(&map.base), base_ptr);
+        assert_eq!(&*map.base as *const _, base_ptr);
         assert_eq!(map.base.get(&1), Some(&10));
         assert_eq!(map.base.get(&2), Some(&20));
         assert_eq!(map.base.get(&3), None);
@@ -956,7 +956,7 @@ mod tests {
         let saved = current.clone();
         current.push(5);
         current[3] = 40;
-        assert!(Rc::ptr_eq(&current.base.0, &saved.base.0));
+        assert!(Shared::ptr_eq(&current.base, &saved.base));
         assert_eq!(saved.len(), 4);
         assert_eq!(saved[3], 4);
         assert_eq!(current[3], 40);
@@ -977,7 +977,7 @@ mod tests {
         let saved = current.clone();
         assert_eq!(current.pop(), Some(4097));
         current.truncate(4096);
-        assert!(Rc::ptr_eq(&current.base.0, &saved.base.0));
+        assert!(Shared::ptr_eq(&current.base, &saved.base));
         current.push(99);
         current.truncate(3);
         current.push(10);
@@ -1040,7 +1040,7 @@ mod tests {
         assert_eq!(v.pop(), Some(1026));
         assert_eq!(v.len(), 1026);
         v.truncate(3);
-        assert!(Rc::ptr_eq(&v.base.0, &snap.base.0));
+        assert!(Shared::ptr_eq(&v.base, &snap.base));
         assert_eq!(snap.len(), 2500);
         assert_eq!(snap.iter().copied().collect::<Vec<_>>(), (0..2500u32).collect::<Vec<_>>());
         let encoded = bincode::serialize(&snap).expect("bincode serialize AppendVec");

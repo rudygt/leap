@@ -57,7 +57,7 @@ mod tests {
         let ty = m.st.prop();
         m.env.push(crate::env::Const { name: instance, lparams: vec![class], ty, kind: crate::env::Kind::Axiom, unsafe_: false });
         m.info.instances.push(crate::info::InstEntry { name: instance, class, prio: 1000,
-            synth_order: Rc::new(Vec::new()), scope: None, module: crate::info::ALWAYS });
+            synth_order: crate::shared::Shared::from(Vec::new()), scope: None, module: crate::info::ALWAYS });
         m.prepare_instance_indexes();
         let saved = m.xcands.environment(m.info.instances.len());
         m.prepare_instance_indexes();

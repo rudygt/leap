@@ -313,7 +313,7 @@ fn reset_releases_auxiliary_constant_objects_and_keeps_imported_constant_version
     exts.forget_terms();
     assert!(exts.consts.is_empty());
     assert_eq!(local.borrow().ref_count(), 1);
-    assert_eq!(exts.imported_consts[&(2, false)].ref_handle().addr(), imported_addr);
+    assert_eq!(exts.imported_consts.get(&(2, false)).unwrap().ref_handle().addr(), imported_addr);
     drop(local);
 }
 

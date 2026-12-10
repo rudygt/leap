@@ -2909,7 +2909,7 @@ mod tests {
         assert_eq!(red.lookup(n), Red::Semireducible);
 
         let local = RedScopeEvent { after: 1, change: RedScopeChange::Local(n, Red::Reducible) };
-        let section = std::rc::Rc::new(vec![open, local]);
+        let section = crate::shared::Shared::from(vec![open, local]);
         red.set_scope(&section);
         assert_eq!(red.lookup(n), Red::Reducible);
         red.insert(n, Red::ImplicitReducible);

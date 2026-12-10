@@ -372,7 +372,7 @@ pub(crate) fn note_multithreaded() {
         LANE_REF_OVERRIDES.with(|m| {
             let entries = std::mem::take(&mut *m.borrow_mut());
             for (addr, val) in entries {
-                let r = Ref::<Any>(addr as O, std::marker::PhantomData);
+                let r = Ref::<Any>(ptr::with_exposed_provenance_mut(addr), std::marker::PhantomData);
                 let new_raw = match val {
                     Some(v) => { v.mark_mt(); v.into_raw() }
                     None => ptr::null_mut(),
@@ -386,7 +386,7 @@ pub(crate) fn note_multithreaded() {
         LANE_THUNK_OVERRIDES.with(|m| {
             let entries = std::mem::take(&mut *m.borrow_mut());
             for (addr, val) in entries {
-                let r = Ref::<Any>(addr as O, std::marker::PhantomData);
+                let r = Ref::<Any>(ptr::with_exposed_provenance_mut(addr), std::marker::PhantomData);
                 let _ = r.thunk_publish_shared_value(val);
             }
         });

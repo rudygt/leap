@@ -297,7 +297,7 @@ impl<'a, 'b> Formatter<'a, 'b> {
                 self.symbol(&sym, &written)
             }
             P::UnicodeSymbolNoAntiquot(pair) => {
-                let (sym, ascii) = pair;
+                let (sym, ascii) = *pair;
                 let w = self.g().symbol_get(p).cloned().unwrap_or(Written { sym: std::rc::Rc::from(sym.as_str()), ascii: Some(std::rc::Rc::from(ascii.as_str())), preserve: false });
                 self.unicode_symbol(sym.as_str(), ascii.as_str(), &w)
             }
