@@ -11,6 +11,7 @@ extern void _mi_meta_free(void* p, size_t size, mi_memid_t memid);
 extern _Atomic(mi_page_t**)* _mi_page_map;
 
 static void* zygote_post_meta_page = NULL;
+static mi_theap_t* zygote_pre_theap = NULL;
 
 void leap_configure_build_allocator(void) {
     mi_option_set(mi_option_purge_delay, 1);
@@ -134,7 +135,15 @@ void leap_allocator_zygote_after_first_fork(void) {
         return;
     }
     switched = true;
+    zygote_pre_theap = _mi_theap_default_safe();
     switch_to_fresh_subproc(true);
+}
+
+void leap_allocator_zygote_restore_after_lanes(void) {
+    if (zygote_pre_theap != NULL) {
+        _mi_theap_default_set(zygote_pre_theap);
+        zygote_pre_theap = NULL;
+    }
 }
 
 // Collect only the calling thread's active heap once the base is frozen, avoiding walking

@@ -11,6 +11,13 @@ unsafe extern "C" {
     safe fn leap_allocator_collect_default_heap(force: bool);
     safe fn leap_allocator_base_frozen() -> bool;
     safe fn leap_allocator_page_map_base() -> usize;
+    safe fn leap_allocator_zygote_restore_after_lanes();
+}
+
+/// Restore the zygote's original pre-freeze theap after all lanes have exited so pre-fork
+/// driver locals can be dropped cleanly on teardown.
+pub fn zygote_restore_after_lanes() {
+    leap_allocator_zygote_restore_after_lanes();
 }
 
 /// Base address of mimalloc v3's 2 MiB top-level `_mi_page_map` directory.

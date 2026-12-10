@@ -663,6 +663,7 @@ fn build_with(
             drop(zygote);
             drop(cx.e.m.kernel.take());
             std::mem::forget(cx);
+            leap_sys::allocator::zygote_restore_after_lanes();
             return Some(0);
         }
         let track_mem = std::env::var_os("LEAP_PROFILE_BUILD").is_some() || !matches!(inputs, super::Inputs::Plan { .. });
@@ -677,6 +678,7 @@ fn build_with(
                 drop(zygote);
                 drop(cx.e.m.kernel.take());
                 std::mem::forget(cx);
+                leap_sys::allocator::zygote_restore_after_lanes();
                 return Some(code);
             }
             recovery::Fork::Lane(index) => index,

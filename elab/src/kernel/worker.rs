@@ -407,19 +407,15 @@ impl BuildKernel {
     /// (called right after freezing the zygote base so `read`/`write` syscalls never target `PROT_READ` pages).
     pub fn reallocate_buffers(&mut self) {
         if let Self::Background(w) = self {
-            let _ = w.input.flush();
-            let raw_in = std::mem::replace(&mut w.input, BufWriter::new(Box::new(std::io::sink())));
-            if let Ok(inner) = raw_in.into_inner() {
-                w.input = BufWriter::new(inner);
-            }
-            let raw_out = std::mem::replace(&mut w.output, BufReader::new(Box::new(std::io::empty())));
-            assert!(raw_out.buffer().is_empty(), "reallocate_buffers with unread kernel replies");
-            w.output = BufReader::new(raw_out.into_inner());
+            w.input.reallocate();
+            w.output.reallocate();
             let fresh_installed = w.installed.clone();
             let old_installed = std::mem::replace(&mut w.installed, fresh_installed);
+            let fresh_registered = w.registered.clone();
+            let old_registered = std::mem::replace(&mut w.registered, fresh_registered);
             let old_refused = std::mem::take(&mut w.refused);
             let old_rb = std::mem::take(&mut w.refused_before);
-            std::mem::forget((old_installed, old_refused, old_rb));
+            std::mem::forget((old_installed, old_registered, old_refused, old_rb));
         }
     }
 
@@ -1256,11 +1252,90 @@ impl BuildKernel {
     }
 }
 
+struct KernelBufWriter {
+    inner: Box<dyn Write + Send>,
+    buf: Vec<u8>,
+}
+
+impl KernelBufWriter {
+    fn new(inner: Box<dyn Write + Send>) -> Self {
+        Self { inner, buf: Vec::with_capacity(8192) }
+    }
+    fn reallocate(&mut self) {
+        let _ = self.flush();
+        let old = std::mem::replace(&mut self.buf, Vec::with_capacity(8192));
+        std::mem::forget(old);
+    }
+}
+
+impl Write for KernelBufWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len() + data.len() > self.buf.capacity() {
+            self.flush()?;
+            if data.len() >= self.buf.capacity() {
+                return self.inner.write(data);
+            }
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.buf.is_empty() {
+            self.inner.write_all(&self.buf)?;
+            self.buf.clear();
+        }
+        self.inner.flush()
+    }
+}
+
+struct KernelBufReader {
+    inner: Box<dyn Read + Send>,
+    buf: Vec<u8>,
+    pos: usize,
+    cap: usize,
+}
+
+impl KernelBufReader {
+    fn new(inner: Box<dyn Read + Send>) -> Self {
+        Self { inner, buf: vec![0u8; 8192], pos: 0, cap: 0 }
+    }
+    fn buffer(&self) -> &[u8] {
+        &self.buf[self.pos..self.cap]
+    }
+    fn reallocate(&mut self) {
+        assert!(self.pos == self.cap, "reallocate_buffers with unread kernel replies");
+        let old = std::mem::replace(&mut self.buf, vec![0u8; 8192]);
+        self.pos = 0;
+        self.cap = 0;
+        std::mem::forget(old);
+    }
+}
+
+impl Read for KernelBufReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos < self.cap {
+            let n = (self.cap - self.pos).min(out.len());
+            out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        if out.len() >= self.buf.len() {
+            return self.inner.read(out);
+        }
+        self.pos = 0;
+        self.cap = self.inner.read(&mut self.buf)?;
+        let n = self.cap.min(out.len());
+        out[..n].copy_from_slice(&self.buf[..n]);
+        self.pos = n;
+        Ok(n)
+    }
+}
+
 pub struct Worker {
     /// The worker's process, when this process started it; a session another opened for it ends with its connection.
     child: Option<Child>,
-    input: BufWriter<Box<dyn Write + Send>>,
-    output: BufReader<Box<dyn Read + Send>>,
+    input: KernelBufWriter,
+    output: KernelBufReader,
     /// `output`'s descriptor, which the wait for a cancellable answer polls.
     fd: std::os::fd::RawFd,
     /// The endpoint of the kernel process serving this client, which a cancelled check is cancelled at.
@@ -1461,7 +1536,7 @@ impl Worker {
     /// The worker on these pipes, once it reports that it is ready.
     fn ready(child: Option<Child>, input: Box<dyn Write + Send>, output: Box<dyn Read + Send>, fd: std::os::fd::RawFd) -> Result<BuildKernel, String> {
         let mut worker = Worker {
-            output: BufReader::new(output), input: BufWriter::new(input), fd, endpoint: EndpointId { pid: 0, slot: 0, serial: 0 }, child, pending: None, pending_imports: 0, deferred_failure: None, lost: None,
+            output: KernelBufReader::new(output), input: KernelBufWriter::new(input), fd, endpoint: EndpointId { pid: 0, slot: 0, serial: 0 }, child, pending: None, pending_imports: 0, deferred_failure: None, lost: None,
             kept: Kept::default(), branch: None, revision: None, own_from: 0, report: None, refused: Vec::new(), refused_before: Default::default(), limits: Default::default(),
             installed: Vec::new(), replayed: 0, registered: Vec::new(), retired: Vec::new(), ended: false,
             reported: Totals::default(), earlier: Totals::default(),

@@ -405,13 +405,12 @@ pub fn before_fork() {
         // pages without faulting in demand-zero pages, and collect every populated 64 KiB level-2
         // submap covering the high Linux `mmap` region (`>= 0x4000_0000_0000`, `idx >= 0x20000`).
         const PM_PAGES: usize = 0x20_0000 / PAGE_SIZE;
-        const HIGH_START_PAGE: usize = ((0x4000_0000_0000usize >> 29) * size_of::<usize>()) / PAGE_SIZE;
         let mut vec = [0u8; PM_PAGES];
         // SAFETY: `pm_base..pm_base + 0x20_0000` is a valid page-aligned VMA of `PM_PAGES` pages.
         let rc = unsafe { libc::mincore(pm_base as *mut libc::c_void, 0x20_0000, vec.as_mut_ptr()) };
         let mut submaps: Vec<(usize, usize)> = Vec::new();
         if rc == 0 {
-            for page in HIGH_START_PAGE..PM_PAGES {
+            for page in 0..PM_PAGES {
                 if (vec[page] & 1) == 0 {
                     continue;
                 }
