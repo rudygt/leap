@@ -518,8 +518,15 @@ impl<H: Host> Functions<H> {
     pub fn len(&self) -> usize { self.imported.fns.len() + self.added.len() }
     /// The imported functions are the first this many.
     pub(crate) fn imported_len(&self) -> usize { self.imported.fns.len() }
+    /// The name of function `id` of the imported directory. While the rest of the imports load over a restored prefix
+    /// directory, before [`Functions::finish_imports`], the directory's functions are still added ones.
     #[inline(always)]
-    pub(crate) fn imported_name(&self, id: usize) -> Ref<'static, crate::views::Name> { self.imported.fns[id].name }
+    pub(crate) fn imported_name(&self, id: usize) -> Ref<'static, crate::views::Name> {
+        match self.imported.fns.get(id) {
+            Some(fun) => fun.name,
+            None => self.added[id - self.imported.fns.len()].name,
+        }
+    }
 
     #[inline(always)]
     fn is_changed(&self, id: usize) -> bool {
@@ -3959,6 +3966,25 @@ mod tests {
             let selected = rt.override_of(n.borrow(), h, &prefixes).map(|(f, _)| f(&mut rt, &[]).unwrap());
             assert_eq!(selected, expected);
         }
+    }
+
+    #[test]
+    fn a_restored_prefix_directory_finds_its_names_while_the_rest_of_the_imports_load() {
+        use crate::views::Name;
+        // The state a prefix restore leaves: the directory's functions installed and its name index set, the imports
+        // not finished, more declarations still to register.
+        let names = ["Prefix.first", "Prefix.second"].map(|s| Obj::<Name>::of_str(s).persist());
+        let mut rt = Rt::new(TestHost);
+        rt.install_imports(names.iter().map(|&n| Fun::new(n, None, Kind::Ir, false)).collect());
+        rt.imported_names = crate::load::FunctionIndex::new_prefix(&rt.fns, names.len());
+        assert_eq!(rt.find_name(names[1]), Some(1));
+        let third = Obj::<Name>::of_str("Prefix.third").persist();
+        let id = rt.fun_id_of(third);
+        assert_eq!(id, 2);
+        assert_eq!(rt.find_name(names[0]), Some(0));
+        rt.fns.finish_imports();
+        assert_eq!(rt.find_name(names[1]), Some(1));
+        assert_eq!(rt.find_name(third), Some(2));
     }
 
     #[test]
