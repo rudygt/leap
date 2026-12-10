@@ -6,7 +6,6 @@
 use crate::core::Core;
 use crate::env::Kind as ConstKind;
 use crate::expr::E as NativeE;
-use crate::meta::FindRevision;
 use crate::name::Name as NativeName;
 use lean_rt::interp::{R, Rt, Trap};
 use lean_rt::obj::{Any, Obj, Ref};
@@ -30,7 +29,6 @@ use super::lend::Lend as _;
 use super::{lcnf_types, syntax, terms, MetaHost};
 
 type H<C> = MetaHost<C>;
-type MemoKey = (NativeName, usize, usize, FindRevision, bool);
 
 enum MonoErr {
     Bail,
@@ -141,7 +139,6 @@ struct StructProjCasesCtx<'e> {
     overlay: SimpOverlay,
     checked_env: Env<'e>,
     triv_ext: Ref<'static>,
-    memo_key: MemoKey,
     proj_map: FVarMap<SmallVec<[Obj<FVarId>; 6]>>,
     fvar_map: FVarMap<Obj<FVarId>>,
 }
@@ -246,16 +243,14 @@ impl<'e> StructProjCasesCtx<'e> {
                         self.fvar_map.insert(decl.fvar_id().to_owned(), target);
                         return self.visit_code(rt, k);
                     }
-                    let Some(fields_rc) = lcnf_types::struct_ctor_mono_fields(
+                    let Some((ctor_name, fields)) = lcnf_types::struct_ctor_mono_fields(
                         rt,
                         self.checked_env,
                         self.triv_ext,
-                        self.memo_key,
                         type_name,
                     )? else {
                         return Err(MonoErr::Bail);
                     };
-                    let (ctor_name, fields) = &*fields_rc;
                     if idx >= fields.len() {
                         return Err(MonoErr::Bail);
                     }
@@ -264,7 +259,7 @@ impl<'e> StructProjCasesCtx<'e> {
                     let mut fvars: SmallVec<[Obj<FVarId>; 6]> =
                         SmallVec::with_capacity(fields.len());
                     for (bn, ty) in fields {
-                        let param = self.overlay.mk_param(bn.clone(), ty.clone(), false);
+                        let param = self.overlay.mk_param(bn, ty, false);
                         fvars.push(param.borrow().fvar_id().to_owned());
                         params.push(param);
                     }
@@ -280,13 +275,12 @@ impl<'e> StructProjCasesCtx<'e> {
                         rt,
                         self.checked_env,
                         self.triv_ext,
-                        self.memo_key,
                         k_ty.borrow(),
                     )? else {
                         return Err(MonoErr::Bail);
                     };
                     let alt =
-                        Obj::<LcnfAlt>::alt(ctor_name.clone(), Obj::array_of(params.into_iter()), new_k);
+                        Obj::<LcnfAlt>::alt(ctor_name, Obj::array_of(params.into_iter()), new_k);
                     let cases = Obj::<LcnfCases>::new(
                         type_name.to_owned(),
                         result_type,
@@ -485,13 +479,6 @@ lean_rt::prim! {
             return rt.fallback_fn((decl, state_ref, compiler_ctx, compiler_st, core_ctx, core_st, w));
         }
         let triv_ext = env::compiler::trivial_struct_ext(rt)?;
-        let memo_key = (
-            rt.elab().module,
-            checked_env.epoch(),
-            checked_env.scope(),
-            rt.elab().m.find_revision().1,
-            checked_env.exporting(),
-        );
         let Some(overlay) = SimpOverlay::from_state(rt, compiler_st, core_st) else {
             return rt.fallback_fn((decl, state_ref, compiler_ctx, compiler_st, core_ctx, core_st, w));
         };
@@ -499,7 +486,6 @@ lean_rt::prim! {
             overlay,
             checked_env,
             triv_ext,
-            memo_key,
             proj_map: FVarMap::new(),
             fvar_map: FVarMap::new(),
         };
@@ -540,7 +526,6 @@ struct ToMonoCtx<'e> {
     env_obj: Obj<Any>,
     checked_env: Env<'e>,
     triv_ext: Ref<'static>,
-    memo_key: MemoKey,
     type_params: FVarMap<()>,
     const_cache: FxHashMap<NativeName, ConstMonoInfo>,
     bool_expr: Option<Obj<Expr>>,
@@ -602,7 +587,7 @@ impl<'e> ToMonoCtx<'e> {
             }
             _ => {}
         }
-        match lcnf_types::to_mono_type_lean(rt, self.checked_env, self.triv_ext, self.memo_key, ty)? {
+        match lcnf_types::to_mono_type_lean(rt, self.checked_env, self.triv_ext, ty)? {
             Some(e) => Ok(e),
             None => Err(MonoErr::Bail),
         }
@@ -1645,13 +1630,6 @@ lean_rt::prim! {
         }
         env::to_lcnf_flags_begin(rt, checked_env)?;
         let triv_ext = env::compiler::trivial_struct_ext(rt)?;
-        let memo_key = (
-            rt.elab().module,
-            checked_env.epoch(),
-            checked_env.scope(),
-            rt.elab().m.find_revision().1,
-            checked_env.exporting(),
-        );
         let Some(overlay) = SimpOverlay::from_state(rt, compiler_st, core_st) else {
             return rt.fallback_fn((decl, compiler_ctx, compiler_st, core_ctx, core_st, w));
         };
@@ -1660,7 +1638,6 @@ lean_rt::prim! {
             env_obj: env_obj.clone(),
             checked_env,
             triv_ext,
-            memo_key,
             type_params: FVarMap::new(),
             const_cache: FxHashMap::default(),
             bool_expr: None,

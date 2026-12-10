@@ -7,7 +7,6 @@ use super::env::{self, Env};
 use super::handles;
 use super::lcnf;
 use super::syntax;
-use super::terms;
 use super::lend::Lend as _;
 use super::MetaHost;
 use crate::core::Core;
@@ -794,25 +793,6 @@ lean_rt::prim! {
         let env_obj = core_st.with_value(rt, |st| st.env().to_owned());
         let checked_env = Env::resolve(rt, env_obj.borrow())?;
         let is_module = checked_env.is_module();
-        let closed = !terms::has_fvar(rt, ty.borrow())? && !terms::has_mvar(rt, ty.borrow())?;
-        let memo_kind = if is_module { 1u8 } else { 0u8 };
-        let memo_key = if closed && env::elaborates_natively(rt, checked_env) {
-            let key = (
-                rt.elab().module,
-                checked_env.epoch(),
-                checked_env.scope(),
-                rt.elab().m.find_revision().1,
-                checked_env.exporting(),
-            );
-            if let Some(hit) = env::expr_type_memo_get(rt, key, ty.borrow().erase(), memo_kind) {
-                if let Ok(out) = hit.downcast::<lean::Expr>() {
-                    return Ok(Obj::<EstOut<Any, Any, lean::Expr>>::ok(out));
-                }
-            }
-            Some(key)
-        } else {
-            None
-        };
         let old = mrefs.enter(rt)?;
         let e = match boundary::to_expr_here(rt, ty.borrow()) {
             Ok(e) => e,
@@ -822,9 +802,6 @@ lean_rt::prim! {
         if let Some(res) = computed {
             boundary::leave(rt, old, &[res])?;
             let out = boundary::lean_expr(&mut rt.host, res);
-            if memo_key.is_some() {
-                env::expr_type_memo_insert(rt, ty.borrow().erase(), memo_kind, out.borrow().erase());
-            }
             Ok(Obj::<EstOut<Any, Any, lean::Expr>>::ok(out))
         } else {
             boundary::leave(rt, old, &[])?;
@@ -840,24 +817,8 @@ lean_rt::prim! {
         if !env::elaborates_natively(rt, checked_env) {
             return rt.fallback_fn((ty, core_ctx, core_st, w));
         }
-        let memo_key = (
-            rt.elab().module,
-            checked_env.epoch(),
-            checked_env.scope(),
-            rt.elab().m.find_revision().1,
-            checked_env.exporting(),
-        );
-        if let Some(hit) = env::expr_type_memo_get(rt, memo_key, ty.borrow().erase(), 2) {
-            if let Ok(out) = hit.downcast::<lean::Expr>() {
-                return Ok(Obj::<EstOut<Any, Any, lean::Expr>>::ok(out));
-            }
-        }
         let triv_ext = env::compiler::trivial_struct_ext(rt)?;
-        let e = boundary::to_expr_here(rt, ty.borrow())?;
-        let names = LcnfTypeNames::new(&mut rt.elab().m);
-        if let Some(res) = to_mono_type_native(rt, checked_env, triv_ext, &names, e)? {
-            let out = boundary::lean_expr(&mut rt.host, res);
-            env::expr_type_memo_insert(rt, ty.borrow().erase(), 2, out.borrow().erase());
+        if let Some(out) = to_mono_type_lean(rt, checked_env, triv_ext, ty.borrow())? {
             return Ok(Obj::<EstOut<Any, Any, lean::Expr>>::ok(out));
         }
         rt.fallback_fn((ty, core_ctx, core_st, w))
@@ -1141,39 +1102,28 @@ pub(super) fn to_mono_type_lean<C: Core>(
     rt: &mut Rt<H<C>>,
     checked_env: Env<'_>,
     triv_ext: Ref<'_>,
-    memo_key: (Name, usize, usize, crate::meta::FindRevision, bool),
     ty: Ref<'_, lean::Expr>,
 ) -> R<Option<Obj<lean::Expr>>> {
-    if let Some(hit) = env::expr_type_memo_get(rt, memo_key, ty.erase(), 2) {
-        if let Ok(out) = hit.downcast::<lean::Expr>() {
-            return Ok(Some(out));
-        }
-    }
     let e = boundary::to_expr_here(rt, ty)?;
     let names = LcnfTypeNames::new(&mut rt.elab().m);
     if let Some(res) = to_mono_type_native(rt, checked_env, triv_ext, &names, e)? {
         let out = boundary::lean_expr(&mut rt.host, res);
-        env::expr_type_memo_insert(rt, ty.erase(), 2, out.borrow().erase());
         return Ok(Some(out));
     }
     Ok(None)
 }
 
-pub(super) type StructCtorMonoFields = std::rc::Rc<(Obj<lean::Name>, Vec<(Obj<lean::Name>, Obj<lean::Expr>)>)>;
+pub(super) type StructCtorMonoFields = (Obj<lean::Name>, Vec<(Obj<lean::Name>, Obj<lean::Expr>)>);
 
-/// Cached `(ctor_name, [(field_name, field_mono_type)])` for single-constructor structures,
+/// `(ctor_name, [(field_name, field_mono_type)])` for single-constructor structures,
 /// matching `Lean.Compiler.LCNF.StructProjCases.mkFieldParamsForCtorType`.
 pub(super) fn struct_ctor_mono_fields<C: Core>(
     rt: &mut Rt<H<C>>,
     checked_env: Env<'_>,
     triv_ext: Ref<'_>,
-    memo_key: (Name, usize, usize, crate::meta::FindRevision, bool),
     type_name_lean: Ref<'_, lean::Name>,
 ) -> R<Option<StructCtorMonoFields>> {
     let type_name = syntax::native_name_ref(&mut rt.host, type_name_lean);
-    if let Some(hit) = env::struct_ctor_fields_get(rt, memo_key, type_name) {
-        return Ok(Some(hit));
-    }
     let exporting = checked_env.exporting();
     let old_exp = rt.elab().m.exporting();
     rt.elab().m.set_exporting(exporting);
@@ -1229,9 +1179,7 @@ pub(super) fn struct_ctor_mono_fields<C: Core>(
         let ty_lean = boundary::lean_expr(&mut rt.host, field_ty);
         fields.push((bn_lean, ty_lean));
     }
-    let entry = std::rc::Rc::new((ctor_name_lean, fields));
-    env::struct_ctor_fields_insert(rt, type_name, entry.clone());
-    Ok(Some(entry))
+    Ok(Some((ctor_name_lean, fields)))
 }
 
 /// Computes `toMonoType (getParamTypes (instantiateForall ctorType args[..num_params]))[field_idx]`
