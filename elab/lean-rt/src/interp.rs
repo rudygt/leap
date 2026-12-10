@@ -2433,7 +2433,9 @@ impl<H: Host> Rt<H> {
             unsafe { *fp.add(i) = a };
         }
         self.frames.push(f);
-        let r = self.run(code, fp);
+        let r = if crate::jit_probe::edges::enabled() {
+            crate::jit_probe::edges::body(false,f as usize,|| self.run(code,fp))
+        } else { self.run(code,fp) };
         self.stack.pop(fp);
         self.unwind_frames(base, r.is_err());
         r
@@ -2647,6 +2649,9 @@ impl<H: Host> Rt<H> {
                 };
             }
             Entry::Native(n) if !self.trace => {
+                if crate::jit_probe::edges::enabled() && self.jit.as_ref().is_some_and(|jit| jit.compiled.contains_key(&g)) {
+                    return crate::jit_probe::edges::transfer(0,n.direct() as usize, || unsafe { with_vals(fp,a,|vs|self.call_native(n,vs)) });
+                }
                 // SAFETY: every index in `a` lies within `fp`.
                 return unsafe { with_vals(fp, a, |vs| self.call_native(n, vs)) };
             }
@@ -2930,12 +2935,17 @@ impl<H: Host> Rt<H> {
                             continue;
                         }
                         if fixed + n as usize == arity {
-                            let result = with_closure_args(
+                            let target = if crate::jit_probe::edges::enabled() {
+                                self.jit.as_ref().and_then(|j|j.compiled.get(&g)).copied()
+                            } else { None };
+                            let mut apply = || with_closure_args(
                                 obj_at!(c),
-                                // SAFETY: `dst.len() == n` and `sl!(a, n)` indices lie in `fp`.
                                 |dst| unsafe { copy_args(dst.as_mut_ptr(), fp, sl!(a, n)) },
                                 |values| self.call_applied(g, values),
-                            )?;
+                            );
+                            let result = if let Some(ptr) = target {
+                                crate::jit_probe::edges::transfer(1,ptr,apply)
+                            } else { apply() }?;
                             if tail { return_value!(result); } else { wr!(x, result); }
                             continue;
                         }
