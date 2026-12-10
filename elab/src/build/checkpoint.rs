@@ -380,11 +380,9 @@ impl Stripe {
         let imports = || layout.imports[k].iter().map(|&(j, _)| j).filter(|&j| j >= layout.deps);
         if row.get("artifact").is_none() || !imports().all(|j| held.present(j)) { return Install::Left; }
         if !self.restore(cx, k, m, row, verify, cache_store) { return Install::Stale; }
-        held.set_present(k, true);
         let on_stand_ins = layout.imports[k].iter().any(|&(j, _)| held.on_stand_ins(j)) || row["onStandIns"] == true || row["standIn"] == true
             || row["olean"] == true;
-        held.set_on_stand_ins(k, on_stand_ins);
-        held.set_stand_in(k, row["standIn"] == true || row["olean"] == true);
+        held.set_installed(k, on_stand_ins, row["standIn"] == true || row["olean"] == true);
         if let Some(reference) = &mut cx.reference { reference.drop_module(m, layout.stock[k]); }
         {
             let _priv = (!super::recovery::in_lane() && leap_sys::allocator::zygote_routing())
@@ -462,10 +460,27 @@ impl Held {
     }
 
     fn put(&mut self, k: usize, flag: u8, on: bool) {
-        if self.get(k, flag) == on { return; }
+        self.update(k, |b| if on { b | flag } else { b & !flag });
+    }
+
+    /// Module `k`'s flag byte changed by `f`. In the zygote the changed chunk is frozen again at once, so that the
+    /// table's copy at the next epoch's first write copies a reference to it rather than the chunk.
+    fn update(&mut self, k: usize, f: impl FnOnce(u8) -> u8) {
         let chunk = self.chunk;
-        let cell = &mut self.flags[k / chunk][k % chunk];
-        if on { *cell |= flag } else { *cell &= !flag }
+        let old = self.flags[k / chunk][k % chunk];
+        let new = f(old);
+        if new == old { return; }
+        let entry = &mut self.flags[k / chunk];
+        entry[k % chunk] = new;
+        if crate::shared::in_zygote_mode() {
+            entry.freeze();
+        }
+    }
+
+    /// Module `k` installed, with whether its closure holds a stand-in and whether it is one: one change of its byte.
+    pub(super) fn set_installed(&mut self, k: usize, on_stand_ins: bool, stand_in: bool) {
+        let bits = PRESENT | if on_stand_ins { ON_STAND_INS } else { 0 } | if stand_in { STAND_IN } else { 0 };
+        self.update(k, |b| (b & !(PRESENT | ON_STAND_INS | STAND_IN)) | bits);
     }
 
     pub(super) fn present(&self, k: usize) -> bool { self.get(k, PRESENT) }
@@ -2038,6 +2053,46 @@ impl Lane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// In a frozen zygote, a change of one module's flags in a new epoch copies the chunk table and one chunk, however
+    /// many chunks earlier epochs changed: the publish arena grows by about `2·√(24·n)` bytes an epoch.
+    #[test]
+    fn held_copies_one_chunk_and_the_table_an_epoch() {
+        match leap_sys::process::fork_process().unwrap() {
+            Some(pid) => assert_eq!(leap_sys::process::wait(pid), Ok(0), "the zygote model failed (its panic above)"),
+            None => {
+                let passed = std::panic::catch_unwind(held_epoch_model).is_ok();
+                leap_sys::process::exit_now(if passed { 0 } else { 1 })
+            }
+        }
+    }
+
+    fn held_epoch_model() {
+        let n = 9_031;
+        leap_sys::allocator::freeze_base();
+        crate::shared::set_zygote_mode(true);
+        let _publish = leap_sys::allocator::enter_zygote_shared();
+        let mut held = Held::new(n);
+        held.freeze_for_fork();
+        let chunks = n.div_ceil(held.chunk);
+        // Every chunk changed, each in an epoch of its own.
+        for c in 0..chunks {
+            leap_sys::allocator::seal_publish_for_fork();
+            held.set_installed(c * held.chunk, false, false);
+        }
+        let bound = chunks * std::mem::size_of::<crate::shared::Shared<Vec<u8>>>() + held.chunk + 256;
+        for k in [1, n / 2 + 1, n - 1] {
+            leap_sys::allocator::seal_publish_for_fork();
+            let before = leap_sys::allocator::pub_used_bytes();
+            held.set_installed(k, true, false);
+            let copied = leap_sys::allocator::pub_used_bytes() - before;
+            assert!(copied <= bound, "module {k}: {copied} bytes in an epoch, over {bound}");
+            assert!(held.present(k) && held.on_stand_ins(k) && !held.stand_in(k));
+        }
+        for c in 0..chunks {
+            assert!(held.present(c * held.chunk), "chunk {c} keeps its change");
+        }
+    }
 
     /// Two publishers of one module at once: both return, and one checkpoint stays, with no staging left.
     #[test]

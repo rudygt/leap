@@ -1752,7 +1752,7 @@ mod tests {
                     drop(context);
                     rt.host.exts.forget_terms();
                     assert!(Weak::ptr_eq(&rt.host.exts.realizations.contexts[temporary_id - 1], &Weak::new()));
-                    assert!(Rc::ptr_eq(&held_context, &rt.host.exts.realizations.context(held_id)));
+                    assert!(std::ptr::eq(&*held_context, &*rt.host.exts.realizations.context(held_id)));
                 }
                 assert!(rt.host.exts.realizations.contexts.len() <= slots + 1);
                 drop(held_context);
