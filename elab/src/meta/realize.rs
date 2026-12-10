@@ -112,6 +112,15 @@ pub struct Environment {
     erased: Vec<Name>,
 }
 
+impl Environment {
+    /// Before the first fork: the equation tables frozen, so that a realization forked from this environment later
+    /// copies a reference rather than counting one on a page lanes map.
+    pub fn freeze_tables(&mut self) {
+        self.wf.freeze();
+        self.structural.freeze();
+    }
+}
+
 /// The native environment at a backtracking point. Metadata and module tables share their persistent roots;
 /// metavariable assignments and local contexts have their own checkpoints.
 pub struct Checkpoint {
