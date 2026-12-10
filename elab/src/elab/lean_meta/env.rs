@@ -12842,7 +12842,12 @@ lean_rt::prim! {
     /// name generator starts again, so its metavariable names are its own (`state::isolated`), not those of the
     /// caller or of earlier runs.
     fn process_commands_incrementally[C: Core](rt: H<C>, input: Obj, parser_state: Obj, command_state: Obj, old: Obj,
-        w: Erased) -> Obj<lean_rt::view::IoResult<Any>> {
+        w: Erased) -> Obj {
+        if old.borrow().is_scalar() {
+            return realize::run_in_command_scope(rt, command_state, |rt, command_state| {
+                rt.fallback_fn((input, parser_state, command_state, old, w))
+            });
+        }
         super::state::isolated(rt, |rt| rt.fallback_fn((input, parser_state, command_state, old, w)))
     }
 }

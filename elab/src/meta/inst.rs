@@ -168,7 +168,7 @@ impl Meta {
             return e;
         }
         if let Some((v, epoch, undo)) = self.imv_memo.get(e.0)
-            && ((epoch == self.assign_epoch && undo == self.undo_epoch)
+            && ((undo == self.undo_epoch && (epoch == self.assign_epoch || !self.st.ex.has_any_mvar(Expr(v))))
                 || (epoch >= self.last_lassign_change && !self.st.ex.has_mvar(e)))
         {
             return Expr(v);
@@ -334,7 +334,7 @@ impl Meta {
         }
         // A shared subterm may already be instantiated by a different traversal in this epoch.
         if let Some((v, epoch, undo)) = self.imv_memo.get(e.0)
-            && ((epoch == self.assign_epoch && undo == self.undo_epoch)
+            && ((undo == self.undo_epoch && (epoch == self.assign_epoch || !self.st.ex.has_any_mvar(Expr(v))))
                 || (epoch >= self.last_lassign_change && !self.st.ex.has_mvar(e)))
         {
             let r = Expr(v);

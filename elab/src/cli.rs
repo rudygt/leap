@@ -3181,11 +3181,14 @@ impl Workspace {
         configs
     }
 
-    /// Where the user cache keeps leap's elaborated configuration of the package `name` whose `lakefile.lean` is `file`
-    /// ([`Workspace::store_lake_configs`]), by the two.
-    fn lake_config_entry(name: &str, file: &Path) -> Option<PathBuf> {
+    /// Where the user cache keeps leap's elaborated configurations of package `name` whose `lakefile.lean` is `file`
+    /// under resolver githash `githash` ([`Workspace::store_lake_configs`]), with one subdirectory per package index.
+    fn lake_config_entry(githash: &str, name: &str, file: &Path) -> Option<PathBuf> {
         let bytes = std::fs::read(file).ok()?;
-        let key = blake3::Hasher::new().update(name.as_bytes()).update(&[0]).update(&bytes).finalize();
+        let key = blake3::Hasher::new()
+            .update(githash.as_bytes()).update(&[0])
+            .update(name.as_bytes()).update(&[0])
+            .update(&bytes).finalize();
         Some(crate::elab::lean_meta::cache_dir().join("lake-config").join(&key.to_hex()[..32]))
     }
 
@@ -3196,16 +3199,18 @@ impl Workspace {
     }
 
     /// Leap's elaborations of the workspace's `lakefile.lean`s, made by the resolver (`.lake/config/IDX`, their traces'
-    /// githash `githash`), kept in the user cache for any workspace with the same package and file
-    /// ([`Workspace::seed_lake_configs`]). Elaborating one takes the resolver seconds.
+    /// githash `githash`), kept in the user cache for any workspace with the same resolver, package, index and file
+    /// ([`Workspace::seed_lake_configs`]).
     fn store_lake_configs(&self, githash: &str) {
         let configs = self.lean_configs();
         let Ok(dirs) = std::fs::read_dir(self.dir.join(".lake/config")) else { return };
         for dir in dirs.flatten().map(|d| d.path()) {
             let (olean, trace) = (dir.join("lakefile.olean"), dir.join("lakefile.olean.trace"));
-            let Some((_, name, hash)) = Self::lake_config_trace(&trace) else { continue };
+            let Some((idx, name, hash)) = Self::lake_config_trace(&trace) else { continue };
             if hash != githash || !olean.is_file() { continue; }
-            let Some(entry) = configs.iter().find(|(n, _)| *n == name).and_then(|(n, file)| Self::lake_config_entry(n, file)) else { continue };
+            let Some(entry) = configs.iter().find(|(n, _)| *n == name)
+                .and_then(|(n, file)| Self::lake_config_entry(githash, n, file))
+                .map(|base| base.join(idx.to_string())) else { continue };
             if std::fs::read(entry.join("lakefile.olean.trace")).ok() == std::fs::read(&trace).ok() { continue; }
             // Written beside its place and renamed into it, so that an entry exists only whole.
             let staging = entry.with_extension(format!("tmp{}", std::process::id()));
@@ -3218,22 +3223,28 @@ impl Workspace {
     }
 
     /// The user cache's elaborations of the workspace's `lakefile.lean`s ([`Workspace::store_lake_configs`]) put where
-    /// Lake looks for them (`.lake/config/IDX`, IDX the package index of the entry's trace), unless that place has one
-    /// of leap's already (its trace's githash `githash`). Lake takes one only when its trace is the one Lake expects of
-    /// the package (index, name, Lean githash, file hash, options) and elaborates the file otherwise, as it does
-    /// without one. Copies, not links: Lake rewrites a trace in place.
+    /// Lake looks for them (`.lake/config/IDX`), unless that place has one of leap's already (its trace's githash
+    /// `githash`). Lake takes one only when its trace is the one Lake expects of the package (index, name, Lean
+    /// githash, file hash, options) and elaborates the file otherwise, as it does without one. Copies, not links:
+    /// Lake rewrites a trace in place.
     fn seed_lake_configs(&self, githash: &str) {
+        let mut seeded = rustc_hash::FxHashSet::default();
         for (name, file) in self.lean_configs() {
-            let Some(entry) = Self::lake_config_entry(&name, &file) else { continue };
-            let Some((idx, _, _)) = Self::lake_config_trace(&entry.join("lakefile.olean.trace")) else { continue };
-            let dir = self.dir.join(".lake/config").join(idx.to_string());
-            if Self::lake_config_trace(&dir.join("lakefile.olean.trace")).is_some_and(|(_, _, hash)| hash == githash) { continue; }
-            if std::fs::create_dir_all(&dir).is_err() { continue; }
-            for f in ["lakefile.olean", "lakefile.olean.trace"] {
-                let staging = dir.join(format!("{f}.tmp{}", std::process::id()));
-                if !copy_writable(&entry.join(f), &staging) || std::fs::rename(&staging, dir.join(f)).is_err() {
-                    let _ = std::fs::remove_file(&staging);
-                    break;
+            let Some(base) = Self::lake_config_entry(githash, &name, &file) else { continue };
+            let Ok(entries) = std::fs::read_dir(&base) else { continue };
+            let is_root = name == "[anonymous]";
+            for entry in entries.flatten().map(|e| e.path()) {
+                let Some((idx, cached_name, cached_hash)) = Self::lake_config_trace(&entry.join("lakefile.olean.trace")) else { continue };
+                if cached_hash != githash || cached_name != name || (idx == 0) != is_root || !seeded.insert(idx) { continue; }
+                let dir = self.dir.join(".lake/config").join(idx.to_string());
+                if Self::lake_config_trace(&dir.join("lakefile.olean.trace")).is_some_and(|(_, _, hash)| hash == githash) { continue; }
+                if std::fs::create_dir_all(&dir).is_err() { continue; }
+                for f in ["lakefile.olean", "lakefile.olean.trace"] {
+                    let staging = dir.join(format!("{f}.tmp{}", std::process::id()));
+                    if !copy_writable(&entry.join(f), &staging) || std::fs::rename(&staging, dir.join(f)).is_err() {
+                        let _ = std::fs::remove_file(&staging);
+                        break;
+                    }
                 }
             }
         }

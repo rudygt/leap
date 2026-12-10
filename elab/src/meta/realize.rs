@@ -396,8 +396,9 @@ impl Meta {
 
     pub fn fork_realization(&mut self, env: &Environment) -> Meta {
         let empty = self.realization_stores.pop().unwrap_or_else(Store::empty);
+        let empty_env = self.realization_envs.pop().unwrap_or_else(|| Env::new(Vec::new()));
         let memos = self.realization_memos.pop();
-        let mut inner = Meta::with_known_memos(empty, Env::new(Vec::new()), env.info.clone(), self.k.clone(), memos, false);
+        let mut inner = Meta::with_known_memos(empty, empty_env, env.info.clone(), self.k.clone(), memos, false);
         Self::swap_realization_data(self, &mut inner);
         // An import root's environment checks with the root's kernel, the others with the module's.
         let (from, to) = (inner.root_kernels.key(self.modules.as_ref()), inner.root_kernels.key(env.modules.as_ref()));
@@ -471,6 +472,7 @@ impl Meta {
         self.hb.units = inner.hb.units;
         self.hb.remainder = inner.hb.remainder;
         self.realization_stores.push(inner.st);
+        self.realization_envs.push(inner.env);
         if self.realization_memos.len() < 2 {
             self.realization_memos.push(super::RealizationMemos {
                 imv_memo: inner.imv_memo,
@@ -486,7 +488,7 @@ impl Meta {
         macro_rules! shared { ($($field:ident),* $(,)?) => { $(std::mem::swap(&mut a.$field, &mut b.$field);)* } }
         // Native variable IDs are unique within the shared term store. Each fresh context allocates after
         // the existing IDs, while the Lean name maps determine which of them its context can reach.
-        shared!(st, env, kernel, root_kernels, fvars, ctx_nodes, mvars, massign, dassign, lmvars, lassign, realization_stores, realization_memos, membership_pool);
+        shared!(st, env, kernel, root_kernels, fvars, ctx_nodes, mvars, massign, dassign, lmvars, lassign, realization_stores, realization_envs, realization_memos, membership_pool);
         std::mem::swap(&mut a.st.fvar_alias, &mut b.st.fvar_alias);
         std::mem::swap(&mut a.st.aliased_roots, &mut b.st.aliased_roots);
         std::mem::swap(&mut a.st.fvar_alias_ver, &mut b.st.fvar_alias_ver);

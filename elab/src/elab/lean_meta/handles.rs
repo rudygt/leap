@@ -261,6 +261,44 @@ impl LocalMap {
     }
 }
 
+const TERM_FRONT_BITS: u32 = 10;
+
+/// Generation-tagged 1024-slot L1 front cache mapping `Expr.0 -> slot` (with `LOCAL` bit preserved).
+struct TermFront {
+    slots: Box<[(u32, usize, u32)]>,
+    epoch: u32,
+}
+
+impl Default for TermFront {
+    fn default() -> Self {
+        Self { slots: vec![(0, 0, 0); 1 << TERM_FRONT_BITS].into_boxed_slice(), epoch: 1 }
+    }
+}
+
+impl TermFront {
+    #[inline(always)]
+    fn slot_idx(id: u32) -> usize {
+        (id.wrapping_mul(0x9E37_79B9) >> (32 - TERM_FRONT_BITS)) as usize
+    }
+    #[inline(always)]
+    fn get(&self, id: u32) -> Option<usize> {
+        let (k, d, g) = self.slots[Self::slot_idx(id)];
+        (g == self.epoch && k == id).then_some(d)
+    }
+    #[inline(always)]
+    fn put(&mut self, id: u32, d: usize) {
+        self.slots[Self::slot_idx(id)] = (id, d, self.epoch);
+    }
+    #[inline]
+    fn clear(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.slots.fill((0, 0, 0));
+            self.epoch = 1;
+        }
+    }
+}
+
 #[cfg(test)]
 impl std::ops::Index<&u32> for LocalMap {
     type Output = usize;
@@ -289,6 +327,7 @@ pub struct Handles {
     /// whose term two handles persisted to has the newer one's.
     lasting: FxHashMap<u32, usize>,
     local: LocalMap,
+    term_front: TermFront,
     lasting_lv: FxHashMap<u32, usize>,
     local_lv: LocalMap,
     /// `List Level` objects of level lists, owned by the cache. Projections and info trees own separate references.
@@ -297,7 +336,7 @@ pub struct Handles {
     lits: FxHashMap<u32, Obj>,
     /// Cached Lean `Expr.data` / `Level.data` words by store id, and `Name.hash` by native name,
     /// so `expr_data` / `level_data` never need to materialize child handles via `proj`.
-    expr_data_cache: FxHashMap<u32, u64>,
+    expr_data_cache: crate::meta::memo::IdMemo<u64>,
     level_data_cache: FxHashMap<u32, u64>,
     name_hash_cache: FxHashMap<crate::name::Name, u64>,
     /// The store terms of the Lean objects converted in this declaration, by address, and those objects (one
@@ -559,8 +598,9 @@ impl Handles {
         }
         self.sweep_retired();
         self.local.clear();
+        self.term_front.clear();
         self.local_lv.clear();
-        crate::shared::clear_map(&mut self.expr_data_cache);
+        self.expr_data_cache.clear();
         crate::shared::clear_map(&mut self.level_data_cache);
         crate::shared::clear_map(&mut self.name_hash_cache);
         crate::shared::clear_vec(&mut self.local_slots);
@@ -671,6 +711,7 @@ impl Handles {
     }
     fn collect_unused(&mut self) {
         self.applications.clear();
+        self.term_front.clear();
         let _meter = super::meters::enter(super::meters::Kind::Terms);
         let mut todo: Vec<usize> = self.local.values().chain(self.local_lv.values()).filter(|&&d| d & LOCAL != 0).map(|&d| d & !LOCAL)
             .filter(|&i| self.local_handle(i).is_some_and(|(_, entry)| entry.is_unused())).collect();
@@ -793,7 +834,12 @@ impl Handles {
     /// Index lasting slot `slot`, the handle of `id`.
     fn cache_lasting(&mut self, kind: usize, id: u32, slot: usize) {
         if kind == K_EXPR {
-            if self.lasting.insert(id, slot).is_some() { self.applications.clear(); }
+            if self.lasting.insert(id, slot).is_some() {
+                self.applications.clear();
+                self.term_front.clear();
+            } else {
+                self.term_front.put(id, slot);
+            }
         } else {
             self.lasting_lv.insert(id, slot);
         }
@@ -937,6 +983,7 @@ pub fn make_lasting<C: Core>(h: &mut MetaHost<C>, root: Ref, previous: Ref) -> R
             h.elab_held().m.st().lv.persist(l).expect("the persistent segment is full").0
         };
         h.hs.applications.clear();
+        h.hs.term_front.clear();
         // The handle's entry moves to a lasting slot, with the fields it lent; the local id finds it there.
         let word = handle_word(k, h.hs.owner, t, id);
         let slot = h.hs.new_slot(true, id, t as usize,
@@ -1042,20 +1089,30 @@ pub fn expr<C: Core>(h: &mut MetaHost<C>, e: Expr) -> Obj {
 #[inline]
 pub fn term<C: Core>(h: &mut MetaHost<C>, e: Expr) -> Obj<lean_rt::views::Expr> {
     let _meter = super::meters::enter(super::meters::Kind::Terms);
+    if let Some(d) = h.hs.term_front.get(e.0) {
+        if d & LOCAL != 0 {
+            lean_rt::obj::mark_impure();
+            return h.hs.local_entries[d & !LOCAL].as_ref().expect("a live handle's slot").object_as::<lean_rt::views::Expr>().to_owned();
+        }
+        return h.hs.entries[d].as_ref().expect("a live handle's slot").object_as::<lean_rt::views::Expr>().to_owned();
+    }
     let lasting = h.elab_held().m.st_ref().ex.is_lasting(e);
     if lasting {
         let d = match h.hs.lasting.get(&e.0) {
-            Some(&d) => d,
+            Some(&d) => { h.hs.term_front.put(e.0, d); d }
             None => expr_uncached(h, e, true),
         };
         h.hs.entries[d].as_ref().expect("a live handle's slot").object_as::<lean_rt::views::Expr>().to_owned()
     } else {
         lean_rt::obj::mark_impure();
         let d = match h.hs.local.get(&e.0) {
-            Some(&d) => d,
+            Some(&d) => {
+                if d & LOCAL != 0 { h.hs.term_front.put(e.0, d); }
+                d
+            }
             None => expr_uncached(h, e, false),
         };
-        h.hs.local_entries[d & !LOCAL].as_ref().expect("a live handle's slot").object_as::<lean_rt::views::Expr>().to_owned()
+        h.hs.entry(d).object_as::<lean_rt::views::Expr>().to_owned()
     }
 }
 
@@ -1063,11 +1120,18 @@ pub fn term<C: Core>(h: &mut MetaHost<C>, e: Expr) -> Obj<lean_rt::views::Expr> 
 #[inline(always)]
 fn term_slot<C: Core>(h: &mut MetaHost<C>, e: Expr) -> usize {
     let _meter = super::meters::enter(super::meters::Kind::Terms);
+    if let Some(d) = h.hs.term_front.get(e.0) {
+        if d & LOCAL != 0 { lean_rt::obj::mark_impure(); }
+        return d;
+    }
     let lasting = h.elab_held().m.st_ref().ex.is_lasting(e);
     if !lasting { lean_rt::obj::mark_impure(); }
     let found = if lasting { h.hs.lasting.get(&e.0) } else { h.hs.local.get(&e.0) };
     match found {
-        Some(&d) => d,
+        Some(&d) => {
+            if lasting || (d & LOCAL != 0) { h.hs.term_front.put(e.0, d); }
+            d
+        }
         None => expr_uncached(h, e, lasting),
     }
 }
@@ -1088,7 +1152,7 @@ fn new_handle(h: &mut Handles, kind: usize, id: u32, lasting: bool, t: usize) ->
     let word = handle_word(kind, h.owner, t as u8, id);
     let d = h.new_slot(lasting, id, t, |_, d| uncounted(|| ExternalEntry::new(word, d, t)));
     if lasting { h.cache_lasting(kind, id, d); }
-    else if kind == K_EXPR { h.local.insert(id, d); }
+    else if kind == K_EXPR { h.local.insert(id, d); h.term_front.put(id, d); }
     else { h.local_lv.insert(id, d); }
     d
 }
@@ -1775,88 +1839,171 @@ fn binding_data_words(ty: u64, value: Option<u64>, body: u64) -> u64 {
 /// Lean's `Expr.data` computed directly from `Exprs` without projecting child handles (`None` on rare big-index/bignat
 /// nodes that fall back to Lean's constructor).
 fn expr_data_native<C: Core>(h: &mut MetaHost<C>, root: Expr) -> R<Option<u64>> {
-    use lean_rt::name::mix_hash;
-    if let Some(&v) = h.hs.expr_data_cache.get(&root.0) {
+    if let Some(v) = h.hs.expr_data_cache.get(root.0 as u64) {
         return Ok(Some(v));
     }
     if h.hs.expr_data_cache.len() >= 65536 {
         h.hs.expr_data_cache.clear();
     }
+    expr_data_native_rec(h, root, 0)
+}
+
+fn expr_data_native_rec<C: Core>(h: &mut MetaHost<C>, e: Expr, depth: u32) -> R<Option<u64>> {
+    use lean_rt::name::mix_hash;
+    if let Some(v) = h.hs.expr_data_cache.get(e.0 as u64) {
+        return Ok(Some(v));
+    }
+    if depth >= 256 {
+        return expr_data_native_iter(h, e);
+    }
+    let node = h.elab_held().m.st_ref().get(e);
+    let v = match node {
+        E::BVar(idx) => {
+            if idx >= (1 << 20) - 1 {
+                return Ok(None);
+            }
+            (mix_hash(7, idx as u64) as u32 as u64) | (((idx as u64) + 1) << 44)
+        }
+        E::FVar(i) => {
+            let nh = fvar_name_hash(h, i);
+            (mix_hash(13, mix_hash(0, nh)) as u32 as u64) | (1 << 40)
+        }
+        E::MVar(i) => {
+            let nh = mvar_name_hash(h, i);
+            (mix_hash(17, mix_hash(0, nh)) as u32 as u64) | (1 << 41)
+        }
+        E::Sort(u) => {
+            let ud = level_data_native(h, u)?;
+            (mix_hash(11, ud as u32 as u64) as u32 as u64) | ((ud & (3 << 32)) << 10)
+        }
+        E::Const(n, ls) => {
+            let nh = native_name_hash(h, n);
+            if ls == Levels(0) {
+                mix_hash(5, mix_hash(nh, 7)) as u32 as u64
+            } else {
+                let lvs: smallvec::SmallVec<[Level; 4]> = h.elab_held().m.st_ref().lv.list_get(ls).iter().copied().collect();
+                let mut hash = 7u64;
+                let mut flags = 0u64;
+                for u in lvs {
+                    let ud = level_data_native(h, u)?;
+                    hash = mix_hash(hash, ud as u32 as u64);
+                    flags |= ud;
+                }
+                (mix_hash(5, mix_hash(nh, hash)) as u32 as u64) | ((flags & (3 << 32)) << 10)
+            }
+        }
+        E::Nat(k) => mix_hash(3, k) as u32 as u64,
+        E::Str(i) => {
+            let sh = lean_rt::name::string_hash(h.elab_held().m.st_ref().ex.strs[i as usize].as_bytes());
+            mix_hash(3, sh) as u32 as u64
+        }
+        E::BigNat(i) => {
+            let k = h.elab_held().m.st_ref().ex.bignats[i as usize].iter_u64_digits().next().unwrap_or(0);
+            mix_hash(3, k) as u32 as u64
+        }
+        E::App(f, a) => {
+            let Some(fd) = expr_data_native_rec(h, f, depth + 1)? else { return Ok(None); };
+            let Some(ad) = expr_data_native_rec(h, a, depth + 1)? else { return Ok(None); };
+            lean_rt::prog::expr_app_data(fd, ad)
+        }
+        E::Lam(_, _, t, b) | E::Pi(_, _, t, b) => {
+            let Some(td) = expr_data_native_rec(h, t, depth + 1)? else { return Ok(None); };
+            let Some(bd) = expr_data_native_rec(h, b, depth + 1)? else { return Ok(None); };
+            binding_data_words(td, None, bd)
+        }
+        E::Let(_, t, val, b, _) => {
+            let Some(td) = expr_data_native_rec(h, t, depth + 1)? else { return Ok(None); };
+            let Some(vd) = expr_data_native_rec(h, val, depth + 1)? else { return Ok(None); };
+            let Some(bd) = expr_data_native_rec(h, b, depth + 1)? else { return Ok(None); };
+            binding_data_words(td, Some(vd), bd)
+        }
+        E::MData(_, y) => {
+            let Some(ed) = expr_data_native_rec(h, y, depth + 1)? else { return Ok(None); };
+            let d = ((ed >> 32) & 255) + 1;
+            let hash = mix_hash(d, ed as u32 as u64) as u32 as u64;
+            hash | (d.min(255) << 32) | (ed & !((255u64 << 32) | 0xffff_ffff))
+        }
+        E::Proj(s, j, y) => {
+            let Some(ed) = expr_data_native_rec(h, y, depth + 1)? else { return Ok(None); };
+            let d = ((ed >> 32) & 255) + 1;
+            let sh = native_name_hash(h, s);
+            let idx = match j {
+                ProjIndex::Small(k) => k as u64,
+                ProjIndex::Big(i) => h.elab_held().m.st_ref().ex.bignats[i as usize].iter_u64_digits().next().unwrap_or(0),
+            };
+            let hash = mix_hash(d, mix_hash(sh, mix_hash(idx, ed as u32 as u64))) as u32 as u64;
+            hash | (d.min(255) << 32) | (ed & !((255u64 << 32) | 0xffff_ffff))
+        }
+    };
+    h.hs.expr_data_cache.put(e.0 as u64, v);
+    Ok(Some(v))
+}
+
+#[cold]
+#[inline(never)]
+fn expr_data_native_iter<C: Core>(h: &mut MetaHost<C>, root: Expr) -> R<Option<u64>> {
+    use lean_rt::name::mix_hash;
     let mut stack: smallvec::SmallVec<[(Expr, bool); 32]> = smallvec::smallvec![(root, false)];
     while let Some((e, ready)) = stack.pop() {
-        if h.hs.expr_data_cache.contains_key(&e.0) {
+        if h.hs.expr_data_cache.get(e.0 as u64).is_some() {
             continue;
         }
         let node = h.elab_held().m.st_ref().get(e);
         if !ready {
             match node {
                 E::BVar(idx) => {
-                    if idx >= (1 << 20) - 1 {
-                        return Ok(None);
-                    }
+                    if idx >= (1 << 20) - 1 { return Ok(None); }
                     let hash = mix_hash(7, idx as u64) as u32 as u64;
-                    h.hs.expr_data_cache.insert(e.0, hash | (((idx as u64) + 1) << 44));
+                    h.hs.expr_data_cache.put(e.0 as u64, hash | (((idx as u64) + 1) << 44));
                     continue;
                 }
                 E::FVar(i) => {
                     let nh = fvar_name_hash(h, i);
-                    let hash = mix_hash(13, mix_hash(0, nh)) as u32 as u64;
-                    h.hs.expr_data_cache.insert(e.0, hash | (1 << 40));
+                    h.hs.expr_data_cache.put(e.0 as u64, (mix_hash(13, mix_hash(0, nh)) as u32 as u64) | (1 << 40));
                     continue;
                 }
                 E::MVar(i) => {
                     let nh = mvar_name_hash(h, i);
-                    let hash = mix_hash(17, mix_hash(0, nh)) as u32 as u64;
-                    h.hs.expr_data_cache.insert(e.0, hash | (1 << 41));
+                    h.hs.expr_data_cache.put(e.0 as u64, (mix_hash(17, mix_hash(0, nh)) as u32 as u64) | (1 << 41));
                     continue;
                 }
                 E::Sort(u) => {
                     let ud = level_data_native(h, u)?;
-                    let v = (mix_hash(11, ud as u32 as u64) as u32 as u64) | ((ud & (3 << 32)) << 10);
-                    h.hs.expr_data_cache.insert(e.0, v);
+                    h.hs.expr_data_cache.put(e.0 as u64, (mix_hash(11, ud as u32 as u64) as u32 as u64) | ((ud & (3 << 32)) << 10));
                     continue;
                 }
                 E::Const(n, ls) => {
                     let nh = native_name_hash(h, n);
-                    if ls == Levels(0) {
-                        let hash = mix_hash(5, mix_hash(nh, 7)) as u32 as u64;
-                        h.hs.expr_data_cache.insert(e.0, hash);
-                        continue;
-                    }
-                    let lvs: smallvec::SmallVec<[Level; 4]> = h.elab_held().m.st_ref().lv.list_get(ls).iter().copied().collect();
-                    let mut hash = 7u64;
-                    let mut flags = 0u64;
-                    for u in lvs {
-                        let ud = level_data_native(h, u)?;
-                        hash = mix_hash(hash, ud as u32 as u64);
-                        flags |= ud;
-                    }
-                    let hash = mix_hash(5, mix_hash(nh, hash)) as u32 as u64;
-                    h.hs.expr_data_cache.insert(e.0, hash | ((flags & (3 << 32)) << 10));
+                    let v = if ls == Levels(0) {
+                        mix_hash(5, mix_hash(nh, 7)) as u32 as u64
+                    } else {
+                        let lvs: smallvec::SmallVec<[Level; 4]> = h.elab_held().m.st_ref().lv.list_get(ls).iter().copied().collect();
+                        let mut hash = 7u64;
+                        let mut flags = 0u64;
+                        for u in lvs {
+                            let ud = level_data_native(h, u)?;
+                            hash = mix_hash(hash, ud as u32 as u64);
+                            flags |= ud;
+                        }
+                        (mix_hash(5, mix_hash(nh, hash)) as u32 as u64) | ((flags & (3 << 32)) << 10)
+                    };
+                    h.hs.expr_data_cache.put(e.0 as u64, v);
                     continue;
                 }
-                E::Nat(k) => {
-                    let hash = mix_hash(3, k) as u32 as u64;
-                    h.hs.expr_data_cache.insert(e.0, hash);
-                    continue;
-                }
+                E::Nat(k) => { h.hs.expr_data_cache.put(e.0 as u64, mix_hash(3, k) as u32 as u64); continue; }
                 E::Str(i) => {
                     let sh = lean_rt::name::string_hash(h.elab_held().m.st_ref().ex.strs[i as usize].as_bytes());
-                    let hash = mix_hash(3, sh) as u32 as u64;
-                    h.hs.expr_data_cache.insert(e.0, hash);
+                    h.hs.expr_data_cache.put(e.0 as u64, mix_hash(3, sh) as u32 as u64);
                     continue;
                 }
                 E::BigNat(i) => {
                     let k = h.elab_held().m.st_ref().ex.bignats[i as usize].iter_u64_digits().next().unwrap_or(0);
-                    let hash = mix_hash(3, k) as u32 as u64;
-                    h.hs.expr_data_cache.insert(e.0, hash);
+                    h.hs.expr_data_cache.put(e.0 as u64, mix_hash(3, k) as u32 as u64);
                     continue;
                 }
                 E::App(f, a) => {
-                    match (h.hs.expr_data_cache.get(&f.0).copied(), h.hs.expr_data_cache.get(&a.0).copied()) {
-                        (Some(fd), Some(ad)) => {
-                            h.hs.expr_data_cache.insert(e.0, lean_rt::prog::expr_app_data(fd, ad));
-                        }
+                    match (h.hs.expr_data_cache.get(f.0 as u64), h.hs.expr_data_cache.get(a.0 as u64)) {
+                        (Some(fd), Some(ad)) => h.hs.expr_data_cache.put(e.0 as u64, lean_rt::prog::expr_app_data(fd, ad)),
                         (fd, ad) => {
                             stack.push((e, true));
                             if ad.is_none() { stack.push((a, false)); }
@@ -1866,10 +2013,8 @@ fn expr_data_native<C: Core>(h: &mut MetaHost<C>, root: Expr) -> R<Option<u64>> 
                     continue;
                 }
                 E::Lam(_, _, t, b) | E::Pi(_, _, t, b) => {
-                    match (h.hs.expr_data_cache.get(&t.0).copied(), h.hs.expr_data_cache.get(&b.0).copied()) {
-                        (Some(td), Some(bd)) => {
-                            h.hs.expr_data_cache.insert(e.0, binding_data_words(td, None, bd));
-                        }
+                    match (h.hs.expr_data_cache.get(t.0 as u64), h.hs.expr_data_cache.get(b.0 as u64)) {
+                        (Some(td), Some(bd)) => h.hs.expr_data_cache.put(e.0 as u64, binding_data_words(td, None, bd)),
                         (td, bd) => {
                             stack.push((e, true));
                             if bd.is_none() { stack.push((b, false)); }
@@ -1880,44 +2025,44 @@ fn expr_data_native<C: Core>(h: &mut MetaHost<C>, root: Expr) -> R<Option<u64>> 
                 }
                 E::Let(_, t, v, b, _) => {
                     stack.push((e, true));
-                    if !h.hs.expr_data_cache.contains_key(&b.0) { stack.push((b, false)); }
-                    if !h.hs.expr_data_cache.contains_key(&v.0) { stack.push((v, false)); }
-                    if !h.hs.expr_data_cache.contains_key(&t.0) { stack.push((t, false)); }
+                    if h.hs.expr_data_cache.get(b.0 as u64).is_none() { stack.push((b, false)); }
+                    if h.hs.expr_data_cache.get(v.0 as u64).is_none() { stack.push((v, false)); }
+                    if h.hs.expr_data_cache.get(t.0 as u64).is_none() { stack.push((t, false)); }
                     continue;
                 }
                 E::MData(_, y) | E::Proj(_, _, y) => {
                     stack.push((e, true));
-                    if !h.hs.expr_data_cache.contains_key(&y.0) { stack.push((y, false)); }
+                    if h.hs.expr_data_cache.get(y.0 as u64).is_none() { stack.push((y, false)); }
                     continue;
                 }
             }
         }
         let v = match node {
-            E::App(f, a) => lean_rt::prog::expr_app_data(h.hs.expr_data_cache[&f.0], h.hs.expr_data_cache[&a.0]),
-            E::Lam(_, _, t, b) | E::Pi(_, _, t, b) => binding_data_words(h.hs.expr_data_cache[&t.0], None, h.hs.expr_data_cache[&b.0]),
-            E::Let(_, t, v, b, _) => binding_data_words(h.hs.expr_data_cache[&t.0], Some(h.hs.expr_data_cache[&v.0]), h.hs.expr_data_cache[&b.0]),
+            E::App(f, a) => lean_rt::prog::expr_app_data(h.hs.expr_data_cache.get(f.0 as u64).unwrap(), h.hs.expr_data_cache.get(a.0 as u64).unwrap()),
+            E::Lam(_, _, t, b) | E::Pi(_, _, t, b) => binding_data_words(h.hs.expr_data_cache.get(t.0 as u64).unwrap(), None, h.hs.expr_data_cache.get(b.0 as u64).unwrap()),
+            E::Let(_, t, v, b, _) => binding_data_words(h.hs.expr_data_cache.get(t.0 as u64).unwrap(), Some(h.hs.expr_data_cache.get(v.0 as u64).unwrap()), h.hs.expr_data_cache.get(b.0 as u64).unwrap()),
             E::MData(_, y) => {
-                let ed = h.hs.expr_data_cache[&y.0];
-                let depth = ((ed >> 32) & 255) + 1;
-                let hash = mix_hash(depth, ed as u32 as u64) as u32 as u64;
-                hash | (depth.min(255) << 32) | (ed & !((255u64 << 32) | 0xffff_ffff))
+                let ed = h.hs.expr_data_cache.get(y.0 as u64).unwrap();
+                let d = ((ed >> 32) & 255) + 1;
+                let hash = mix_hash(d, ed as u32 as u64) as u32 as u64;
+                hash | (d.min(255) << 32) | (ed & !((255u64 << 32) | 0xffff_ffff))
             }
             E::Proj(s, j, y) => {
-                let ed = h.hs.expr_data_cache[&y.0];
-                let depth = ((ed >> 32) & 255) + 1;
+                let ed = h.hs.expr_data_cache.get(y.0 as u64).unwrap();
+                let d = ((ed >> 32) & 255) + 1;
                 let sh = native_name_hash(h, s);
                 let idx = match j {
                     ProjIndex::Small(k) => k as u64,
                     ProjIndex::Big(i) => h.elab_held().m.st_ref().ex.bignats[i as usize].iter_u64_digits().next().unwrap_or(0),
                 };
-                let hash = mix_hash(depth, mix_hash(sh, mix_hash(idx, ed as u32 as u64))) as u32 as u64;
-                hash | (depth.min(255) << 32) | (ed & !((255u64 << 32) | 0xffff_ffff))
+                let hash = mix_hash(d, mix_hash(sh, mix_hash(idx, ed as u32 as u64))) as u32 as u64;
+                hash | (d.min(255) << 32) | (ed & !((255u64 << 32) | 0xffff_ffff))
             }
             _ => unreachable!("expr leaf already resolved"),
         };
-        h.hs.expr_data_cache.insert(e.0, v);
+        h.hs.expr_data_cache.put(e.0 as u64, v);
     }
-    Ok(Some(h.hs.expr_data_cache[&root.0]))
+    Ok(h.hs.expr_data_cache.get(root.0 as u64))
 }
 
 #[inline(never)]

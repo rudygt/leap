@@ -27,7 +27,7 @@ pub(crate) mod unification_hint;
 mod eval;
 pub mod whnf;
 pub mod xcache;
-mod memo;
+pub(crate) mod memo;
 pub mod xcands;
 pub mod lasting;
 pub mod localinst;
@@ -1254,6 +1254,9 @@ struct SnapData {
     /// Which of the metavariables and universe metavariables made since the base were undone when the snapshot was
     /// taken: the others belong to its state, which `goto` brings back with them (Lean's restored context has them).
     undone: (UndoneSpan, UndoneSpan),
+    /// `(history, epoch)` of `Meta::undone` when the snapshot was taken, so `goto` skips `set_span` whenever no ID
+    /// below `undone.hi` changed since.
+    undone_mark: ((u64, u64), (u64, u64)),
 }
 
 /// Assignments and user names to restore when instance search revisits a saved state.
@@ -1404,6 +1407,9 @@ impl Undone {
     }
     /// The undone IDs among `lo..hi`.
     fn span(&self, lo: u32, hi: u32) -> UndoneSpan {
+        if lo >= hi || self.0.last().is_none_or(|&(_, e)| e <= lo) {
+            return UndoneSpan { lo, hi, undone: Vec::new() };
+        }
         let i = self.0.partition_point(|&(_, e)| e <= lo);
         let undone = self.0[i..].iter().take_while(|&&(s, _)| s < hi).map(|&(s, e)| (s.max(lo), e.min(hi))).collect();
         UndoneSpan { lo, hi, undone }
@@ -1632,6 +1638,8 @@ pub struct Meta {
     pub st: Store,
     /// Empty stores used while a realization borrows the active term store, one per nesting depth.
     realization_stores: Vec<Store>,
+    /// Recycled vacant `Env` placeholders of finished realizations (`fork_realization`), avoiding `mmap`/`munmap` per fork.
+    realization_envs: Vec<Env>,
     /// Recycled memo tables of finished realizations (`fork_realization`), avoiding 1.15 MiB zeroed reallocations.
     realization_memos: Vec<RealizationMemos>,
     /// Membership tables of finished realizations, cleared, for the next one's (`fork_realization`).
@@ -1873,8 +1881,8 @@ pub struct Meta {
     /// 1024-slot cache for `seen_form_with_kind::<false>`: `(name, gen, packed_result)`.
     /// Validated in O(1) against `(env.revision, env.len, env.kernel_only_len, modules.seen_stamp, visible_id, view_flags)`.
     pub(super) seen_cache_stamp: std::cell::Cell<(usize, usize, usize, u64, u64, u8)>,
-    pub(super) seen_cache_gen: std::cell::Cell<u32>,
-    pub(super) seen_cache: Box<[std::cell::Cell<(u32, u32, u32)>; 4096]>,
+    pub(super) seen_cache_gen: std::cell::Cell<u8>,
+    pub(super) seen_cache: Box<[std::cell::Cell<u64>; 4096]>,
     /// While positive, an instance search is running; `searched_hidden` notes a lookup of the hidden target in it.
     pub searching: u32,
     pub searched_hidden: std::cell::Cell<bool>,
@@ -1978,6 +1986,7 @@ impl Meta {
             view_epoch: 0,
             st,
             realization_stores: Vec::new(),
+            realization_envs: Vec::new(),
             realization_memos: Vec::new(),
             membership_pool: Vec::new(),
             env,
@@ -2117,7 +2126,7 @@ impl Meta {
             recent_finds: [const { std::cell::Cell::new(Name::ANON) }; 256],
             seen_cache_stamp: std::cell::Cell::new((usize::MAX, 0, 0, 0, 0, 0)),
             seen_cache_gen: std::cell::Cell::new(0),
-            seen_cache: vec![std::cell::Cell::new((0, 0, 0)); 4096].into_boxed_slice().try_into().unwrap(),
+            seen_cache: vec![std::cell::Cell::new(0); 4096].into_boxed_slice().try_into().unwrap(),
             searching: 0,
             searched_hidden: Default::default(),
             environment_limit: usize::MAX,
@@ -3772,7 +3781,7 @@ impl Meta {
                 if undone == parent.0.undone {
                     return parent.clone();
                 }
-                return Snap(Rc::new(SnapData { undone, ..(*parent.0).clone() }));
+                return Snap(Rc::new(SnapData { undone, undone_mark: self.undone_marks(), ..(*parent.0).clone() }));
             }
             return Snap(Rc::new(SnapData {
                 user_names: self.user_names.clone(),
@@ -3781,6 +3790,7 @@ impl Meta {
                 parent: Some(parent.clone()),
                 postponed: self.postponed.clone(),
                 undone: self.undone_spans(base),
+                undone_mark: self.undone_marks(),
             }));
         }
         Snap(Rc::new(SnapData {
@@ -3790,11 +3800,16 @@ impl Meta {
             parent: None,
             postponed: self.postponed.clone(),
             undone: self.undone_spans(base),
+            undone_mark: self.undone_marks(),
         }))
     }
     /// Which metavariables and universe metavariables made since `base` are undone now.
     fn undone_spans(&self, base: &Saved) -> (UndoneSpan, UndoneSpan) {
         (self.undone.0.span(base.mvars, self.mvars.len() as u32), self.undone.1.span(base.lmvars, self.lmvars.len() as u32))
+    }
+    #[inline(always)]
+    fn undone_marks(&self) -> ((u64, u64), (u64, u64)) {
+        ((self.undone.0.history(), self.undone.0.epoch()), (self.undone.1.history(), self.undone.1.epoch()))
     }
     /// Return to the state `base` extended by `snap`.
     pub fn goto(&mut self, base: &Saved, snap: &Snap) {
@@ -3839,8 +3854,19 @@ impl Meta {
         if !self.user_names.ptr_eq(&snap.0.user_names) {
             self.user_names = snap.0.user_names.clone();
         }
-        self.undone.0.set_span(&snap.0.undone.0);
-        self.undone.1.set_span(&snap.0.undone.1);
+        let ((h0, e0), (h1, e1)) = snap.0.undone_mark;
+        if !(self.undone.0.history() == h0
+            && (self.undone.0.epoch() == e0
+                || self.undone.0.low_since(e0).is_none_or(|low| low >= snap.0.undone.0.hi)))
+        {
+            self.undone.0.set_span(&snap.0.undone.0);
+        }
+        if !(self.undone.1.history() == h1
+            && (self.undone.1.epoch() == e1
+                || self.undone.1.low_since(e1).is_none_or(|low| low >= snap.0.undone.1.hi)))
+        {
+            self.undone.1.set_span(&snap.0.undone.1);
+        }
     }
     fn replay(&mut self, e: &SnapEntry) {
         crate::units::unit(crate::units::Path::State);

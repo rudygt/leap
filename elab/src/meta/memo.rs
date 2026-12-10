@@ -14,6 +14,7 @@ const IMV_KEEP_BITS: u32 = 13;
 /// The entries at which a memo forgets them all rather than grow.
 const MAX_ENTRIES: usize = 1 << 19;
 
+#[derive(Clone)]
 pub(crate) struct IdMemo<V: Copy> {
     slots: Box<[(u64, u32, V)]>,
     shift: u32,
@@ -21,10 +22,18 @@ pub(crate) struct IdMemo<V: Copy> {
     len: usize,
 }
 
+impl<V: Copy + Default> Default for IdMemo<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<V: Copy + Default> IdMemo<V> {
     pub(crate) fn new() -> Self {
         IdMemo { slots: Box::new([]), shift: 64, generation: 1, len: 0 }
     }
+    #[inline]
+    pub(crate) fn len(&self) -> usize { self.len }
     #[cfg(test)]
     pub(crate) fn slots_ptr(&self) -> *const () {
         self.slots.as_ptr().cast()

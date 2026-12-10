@@ -4,6 +4,15 @@ use crate::name::{MapPrefix, MapVec, Name, Names, Part};
 use rustc_hash::FxHashMap;
 
 const LEVEL_FRONT_BITS: u32 = 10;
+const LEVEL_LIST_FRONT_BITS: u32 = 10;
+
+#[derive(Clone, Copy, Default)]
+struct LevelListFront {
+    l0: u32,
+    l1: u32,
+    res: u32,
+    epoch: u64,
+}
 
 #[derive(Clone, Copy)]
 struct LevelFront {
@@ -96,6 +105,8 @@ pub struct LevelStore {
     list_data: LevelVec<Level>,
     list_flags: LevelVec<u8>,
     list_map: std::cell::RefCell<hashbrown::HashTable<Levels>>,
+    list_front: Box<[LevelListFront]>,
+    list_front_epoch: std::cell::Cell<u64>,
     /// Checkpoint for per-declaration truncation.
     base: (usize, usize, usize),
     /// The persistent segment, with ids from `PERSIST_BASE`, kept across declarations.
@@ -107,6 +118,7 @@ pub struct LevelStore {
     /// Whether a level without metavariables, and a list of lasting levels, are made in the persistent segment
     /// ([`LevelStore::persist_closed`]).
     closed_persisted: bool,
+    local_has_closed: bool,
 }
 
 const PERSIST_BASE: u32 = crate::expr::PERSIST_BASE;
@@ -130,6 +142,8 @@ impl LevelStore {
             list_data: LevelVec::default(),
             list_flags: LevelVec::default(),
             list_map: std::cell::RefCell::default(),
+            list_front: vec![LevelListFront::default(); 1 << LEVEL_LIST_FRONT_BITS].into_boxed_slice(),
+            list_front_epoch: std::cell::Cell::new(1),
             base: (0, 0, 0),
             pnodes: LevelVec::default(),
             pflags: LevelVec::default(),
@@ -137,6 +151,7 @@ impl LevelStore {
             plist_data: LevelVec::default(),
             plist_flags: LevelVec::default(),
             closed_persisted: false,
+            local_has_closed: false,
         };
         s.lists.push((0, 0));
         s.list_flags.push(0);
@@ -167,6 +182,17 @@ impl LevelStore {
     }
 
     #[inline]
+    fn invalidate_list_front(&self) {
+        self.list_front_epoch.set(self.list_front_epoch.get() + 1);
+    }
+
+    /// Whether closed levels and lists have a single canonical ID.
+    #[inline(always)]
+    pub(crate) fn is_unique(&self) -> bool {
+        self.closed_persisted && !self.local_has_closed
+    }
+
+    #[inline]
     pub fn mk(&mut self, n: LNode) -> Level {
         let h = Self::hash_lnode(n);
         let slot = (h >> (64 - LEVEL_FRONT_BITS)) as usize;
@@ -186,6 +212,9 @@ impl LevelStore {
         let get_node = |id: Level| if id.0 < PERSIST_BASE { nodes[id.0 as usize] } else { pnodes[(id.0 - PERSIST_BASE) as usize] };
         if let Some(&l) = self.map.get_mut().find(h, |&id| get_node(id) == n) {
             return l;
+        }
+        if !self.closed_persisted && self.node_flags(n) & HAS_MVAR == 0 {
+            self.local_has_closed = true;
         }
         if self.closed_persisted && self.node_flags(n) & HAS_MVAR == 0 {
             return self.intern_persisted_shared(n).expect("persistent level segment full");
@@ -363,7 +392,7 @@ impl LevelStore {
             |&k| Self::list_slice(lists, list_data, plists, plist_data, k) == pv.as_slice(),
             |&k| Self::hash_levels(Self::list_slice(lists, list_data, plists, plist_data, k)),
         ) {
-            hashbrown::hash_table::Entry::Occupied(mut e) => *e.get_mut() = id,
+            hashbrown::hash_table::Entry::Occupied(mut e) => { *e.get_mut() = id; self.invalidate_list_front(); }
             hashbrown::hash_table::Entry::Vacant(e) => { e.insert(id); }
         }
         Some(id)
@@ -394,7 +423,7 @@ impl LevelStore {
             |&k| Self::list_slice(lists, list_data, plists, plist_data, k) == ls,
             |&k| Self::hash_levels(Self::list_slice(lists, list_data, plists, plist_data, k)),
         ) {
-            hashbrown::hash_table::Entry::Occupied(mut e) => *e.get_mut() = id,
+            hashbrown::hash_table::Entry::Occupied(mut e) => { *e.get_mut() = id; self.invalidate_list_front(); }
             hashbrown::hash_table::Entry::Vacant(e) => { e.insert(id); }
         }
         Some(id)
@@ -571,10 +600,29 @@ impl LevelStore {
             self.imax_raw(u, v)
         }
     }
+    #[inline]
     pub fn list(&mut self, ls: &[Level]) -> Levels {
         if ls.is_empty() {
             return Levels(0);
         }
+        if ls.len() <= 2 {
+            let l0 = ls[0].0;
+            let l1 = if ls.len() == 2 { ls[1].0 } else { u32::MAX };
+            let slot = ((u64::from(l0) | (u64::from(l1) << 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - LEVEL_LIST_FRONT_BITS)) as usize;
+            let ep = self.list_front_epoch.get();
+            let f = self.list_front[slot];
+            if f.epoch == ep && f.l0 == l0 && f.l1 == l1 {
+                return Levels(f.res);
+            }
+            let id = self.list_slow(ls);
+            self.list_front[slot] = LevelListFront { l0, l1, res: id.0, epoch: self.list_front_epoch.get() };
+            return id;
+        }
+        self.list_slow(ls)
+    }
+
+    #[inline(never)]
+    fn list_slow(&mut self, ls: &[Level]) -> Levels {
         let h = Self::hash_levels(ls);
         if let Some(&l) = self.list_map.get_mut().find(h, |&id| {
             Self::list_slice(self.lists.as_slice(), self.list_data.as_slice(), self.plists.as_slice(), self.plist_data.as_slice(), id) == ls
@@ -583,6 +631,9 @@ impl LevelStore {
         }
         if self.closed_persisted && ls.iter().all(|&l| self.is_lasting(l)) {
             return self.intern_list_persisted_shared(ls).expect("persistent level list segment full");
+        }
+        if !self.closed_persisted {
+            self.local_has_closed = true;
         }
         let id = Levels(self.lists.len() as u32);
         let start = self.list_data.len() as u32;
@@ -689,11 +740,15 @@ impl LevelStore {
     }
     pub fn checkpoint(&mut self) {
         self.base = (self.nodes.len(), self.lists.len(), self.list_data.len());
+        self.local_has_closed = false;
     }
     /// From now on, a level without metavariables and a list of lasting levels are made in the persistent segment, so
     /// that none has a copy of the declaration's: a declaration's term and a persisted one never name the same level
     /// by two ids.
     pub fn persist_closed(&mut self) {
+        if self.nodes.len() > self.base.0 || self.lists.len() > self.base.1.max(1) {
+            self.local_has_closed = true;
+        }
         self.closed_persisted = true;
     }
     /// Forget levels and lists made since the checkpoint.
@@ -726,7 +781,9 @@ impl LevelStore {
             self.lists.truncate(l);
             self.list_flags.truncate(l);
             self.list_data.truncate(d);
+            self.invalidate_list_front();
         }
+        self.local_has_closed = false;
     }
 
     // Normalization, after Lean's `Level.normalize`.
