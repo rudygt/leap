@@ -134,11 +134,35 @@ mod samples {
 
     pub(super) fn set(covered: bool) { TIER.set(usize::from(covered)); }
 
-    unsafe extern "C" fn sample(_: libc::c_int, _: *mut libc::siginfo_t, u: *mut libc::c_void) {
-        let ip = unsafe { (*(u.cast::<libc::ucontext_t>())).uc_mcontext.gregs[libc::REG_RIP as usize] as usize };
-        let idx = if (START.load(Relaxed)..END.load(Relaxed)).contains(&ip) { TIER.get() } else { 2 };
-        N[idx].fetch_add(1,Relaxed);
+    static RING: AtomicUsize = AtomicUsize::new(0);
+    const PAGE: usize = 4096;
+    const SIZE: usize = 8*PAGE;
+    fn drain() {
+        let map=RING.load(Relaxed) as *mut u8;
+        if map.is_null() { return; }
+        // perf_event_mmap_page.data_head is at offset 1024. Records start at a page boundary
+        // and are aligned to 8. PERF_SAMPLE_IP is the first 8 bytes after each sample header.
+        unsafe {
+            let head=(&*map.add(1024).cast::<AtomicU64>()).load(std::sync::atomic::Ordering::Acquire);
+            let tailp=&*map.add(1032).cast::<AtomicU64>();
+            let mut tail=tailp.load(Relaxed);
+            let word=|off:u64| map.add(PAGE+(off as usize % SIZE)).cast::<u64>().read_volatile();
+            while tail<head {
+                let header=word(tail);
+                let bytes=header>>48;
+                if bytes<8 { break; }
+                if header as u32==9 && bytes>=16 {
+                    let ip=word(tail+8) as usize;
+                    let idx=if (START.load(Relaxed)..END.load(Relaxed)).contains(&ip) { TIER.get() } else { 2 };
+                    N[idx].fetch_add(1,Relaxed);
+                }
+                tail+=bytes;
+            }
+            tailp.store(tail,std::sync::atomic::Ordering::Release);
+        }
     }
+
+    unsafe extern "C" fn sample(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) { drain(); }
 
     pub(super) fn start() -> Option<OwnedFd> {
         let range = std::env::var("M3_GATE_RUN_RANGE").ok()?;
@@ -155,7 +179,8 @@ mod samples {
         let mut attr=[0u8;128];
         attr[4..8].copy_from_slice(&128u32.to_ne_bytes());
         attr[8..16].copy_from_slice(&1u64.to_ne_bytes()); // instructions
-        attr[16..24].copy_from_slice(&1_000_003u64.to_ne_bytes()); // sample_period
+        attr[16..24].copy_from_slice(&4_000_037u64.to_ne_bytes()); // sample_period
+        attr[24..32].copy_from_slice(&1u64.to_ne_bytes()); // PERF_SAMPLE_IP
         attr[40..48].copy_from_slice(&((1u64<<5)|(1u64<<6)|1).to_ne_bytes()); // disabled, user only
         attr[48..52].copy_from_slice(&1u32.to_ne_bytes()); // wakeup_events
         // SAFETY: Linux perf ABI and POSIX sigaction. The handler only reads RIP and updates lock-free counters.
@@ -169,6 +194,9 @@ mod samples {
             let fd=libc::syscall(libc::SYS_perf_event_open,attr.as_ptr(),0,-1,-1,8) as i32;
             assert!(fd>=0,"sampling counter: {}",std::io::Error::last_os_error());
             let fd=OwnedFd::from_raw_fd(fd);
+            let map=libc::mmap(std::ptr::null_mut(),PAGE+SIZE,libc::PROT_READ|libc::PROT_WRITE,libc::MAP_SHARED,fd.as_raw_fd(),0);
+            assert_ne!(map,libc::MAP_FAILED);
+            RING.store(map as usize,Relaxed);
             let owner=[0i32,libc::syscall(libc::SYS_gettid) as i32]; // F_OWNER_TID
             assert_eq!(libc::fcntl(fd.as_raw_fd(),15,owner.as_ptr()),0); // F_SETOWN_EX
             assert_eq!(libc::fcntl(fd.as_raw_fd(),10,signal),0); // F_SETSIG
@@ -182,6 +210,9 @@ mod samples {
         if let Some(fd)=fd {
             // SAFETY: disable this module's sample source before reading its totals.
             unsafe { libc::ioctl(fd.as_raw_fd(),0x2401,0); }
+            drain();
+            let map=RING.swap(0,Relaxed);
+            unsafe { libc::munmap(map as *mut _,PAGE+SIZE); }
         }
         std::array::from_fn(|i| N[i].load(Relaxed))
     }
