@@ -113,6 +113,7 @@ extern "C" fn handler(_: libc::c_int, info: *mut libc::siginfo_t, context: *mut 
     if code == 2 && leap_sys::write_watch::handle_segv(addr, context) {
         return;
     }
+    leap_sys::write_watch::disarm();
     // A positive code is a fault the kernel raised; a signal another process sent has none.
     if code > 0 {
         let (low, high) = GUARD.get();

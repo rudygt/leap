@@ -1,25 +1,37 @@
 //! Write-protect diagnostic mode (`LEAP_WRITE_WATCH`) for proving a frozen shared base under forks.
 //!
-//! When enabled (`lane`, `zygote`, `zygote-base`, `zygote-shared`, or `all`), every inherited anonymous mapping
-//! (and non-DSO private file mapping) is marked `PROT_READ` after fork (and in the zygote while any lane is live:
-//! everything it had mapped at its last fork, or with `zygote-base` only its pre-freeze base). Any
-//! write triggers `SIGSEGV`, which [`handle_segv`] intercepts in an async-signal-safe, allocation-free,
-//! lock-free path: it flips the faulting 4 KiB page back to `PROT_READ | PROT_WRITE`, records the
-//! faulting instruction and frame-pointer stack into a dedicated `mmap` buffer, and resumes execution.
+//! When enabled (`lane`, `zygote`, `zygote-base`, `zygote-shared`, or `all`), every inherited writable
+//! private mapping (including anonymous, mimalloc, file, and DSO/executable `.data`/`.bss` mappings,
+//! with only exact process-private intervals such as stack, TLS, `WatchState`, `prepared`,
+//! `priv_arena`, unsealed `pub_arena` tail, and the relevant `_mi_page_map` slices subtracted out)
+//! is marked `PROT_READ` before/after fork. Any write triggers `SIGSEGV`, which [`handle_segv`]
+//! intercepts in an async-signal-safe, allocation-free, lock-free path: it flips the faulting 4 KiB
+//! page back to `PROT_READ | PROT_WRITE`, records the faulting instruction and frame-pointer stack
+//! into a dedicated `mmap` buffer, and resumes execution.
+//!
+//! Phase-0 setup writes in a lane are recorded and re-protected back to `PROT_READ` when entering
+//! phase 1 ([`set_phase`]), so a setup write can never mask a later module write on the same page.
+//! In the zygote, watched ranges remain continuously `PROT_READ` across forks; each subsequent fork
+//! incrementally protects only newly sealed `pub_arena` pages and any newly created writable VMAs.
+//! Any range/split overflow, `mprotect` failure, or report I/O error aborts immediately; widened
+//! reopens or fault/rearm buffer exhaustion set `coverageLost: true` so the gate treats the run as
+//! inconclusive.
 
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
 const PAGE_SIZE: usize = 4096;
-const MAX_RANGES: usize = 4096;
+const MAX_RANGES: usize = 16_384;
 const MAX_ENTRIES: usize = 131_072;
+const MAX_REARM_PAGES: usize = 8192;
 const MAX_FRAMES: usize = 14;
 const ARCH_GET_FS: libc::c_int = 0x1003;
+const NUM_KINDS: usize = 5;
 
 /// Which processes watch writes to shared pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +53,16 @@ impl Mode {
 
     pub fn watch_zygote(self) -> bool {
         matches!(self, Mode::ZygoteBase | Mode::Zygote | Mode::All)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Off => "off",
+            Mode::Lane => "lane",
+            Mode::ZygoteBase => "zygote-base",
+            Mode::Zygote => "zygote",
+            Mode::All => "all",
+        }
     }
 }
 
@@ -64,7 +86,7 @@ pub fn enabled() -> bool {
 struct WatchedRange {
     start: usize,
     end: usize,
-    /// 0 = mimalloc, 1 = heap, 2 = anon, 3 = file
+    /// 0 = mimalloc, 1 = heap, 2 = anon, 3 = file, 4 = dso (executable or `.so` `.data`/`.bss`)
     kind: u8,
     _pad: [u8; 7],
 }
@@ -84,8 +106,12 @@ struct FaultEntry {
 #[repr(C)]
 struct WatchState {
     active: AtomicBool,
+    zygote_active: AtomicBool,
     phase: AtomicU8,
     logged_init: AtomicBool,
+    reported: AtomicBool,
+    rearm_overflow: AtomicBool,
+    attempt_id: u64,
     base_addr: usize,
     text_start: usize,
     text_end: usize,
@@ -95,10 +121,13 @@ struct WatchState {
     watched_bytes: usize,
     base_nranges: usize,
     base_watched_bytes: usize,
+    prev_pub_sealed: usize,
     use_base: AtomicBool,
     total_faults: AtomicUsize,
     recorded: AtomicUsize,
     overflow_unprotects: AtomicUsize,
+    rearm_count: AtomicUsize,
+    rearm_pages: [usize; MAX_REARM_PAGES],
     ranges: [WatchedRange; MAX_RANGES],
     base_ranges: [WatchedRange; MAX_RANGES],
     entries: [FaultEntry; MAX_ENTRIES],
@@ -107,10 +136,19 @@ struct WatchState {
 const STATE_BYTES: usize = size_of::<WatchState>();
 
 static STATE_PTR: AtomicPtr<WatchState> = AtomicPtr::new(std::ptr::null_mut());
-static ZYGOTE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MAIN_ALT_LO: AtomicUsize = AtomicUsize::new(0);
 static MAIN_ALT_HI: AtomicUsize = AtomicUsize::new(0);
 static MAIN_FS_BASE: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn zygote_active_fast() -> bool {
+    let ptr = STATE_PTR.load(Ordering::Relaxed);
+    if ptr.is_null() {
+        return false;
+    }
+    // SAFETY: `WatchState` lives in a process-lifetime `mmap` excluded from write-protection.
+    unsafe { (*ptr).zygote_active.load(Ordering::Relaxed) }
+}
 
 #[cold]
 #[inline(never)]
@@ -127,7 +165,7 @@ unsafe fn touch_uninit_pages_slow(ptr: *mut u8, len: usize) {
 
 #[inline]
 unsafe fn touch_uninit_pages(ptr: *mut u8, len: usize) {
-    if !ZYGOTE_ACTIVE.load(Ordering::Relaxed) || ptr.is_null() || len == 0 {
+    if !zygote_active_fast() || ptr.is_null() || len == 0 {
         return;
     }
     // SAFETY: caller guarantees `[ptr, ptr + len)` is valid uninitialized memory.
@@ -147,18 +185,8 @@ unsafe impl core::alloc::GlobalAlloc for WatchedMiMalloc {
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
         if crate::allocator::zygote_routing() {
             match crate::allocator::alloc_mode() {
-                1 => {
-                    let p = crate::allocator::priv_alloc(layout.size(), layout.align());
-                    if !p.is_null() {
-                        return p;
-                    }
-                }
-                2 => {
-                    let p = crate::allocator::pub_alloc(layout.size(), layout.align());
-                    if !p.is_null() {
-                        return p;
-                    }
-                }
+                1 => return crate::allocator::priv_alloc(layout.size(), layout.align()),
+                2 => return crate::allocator::pub_alloc(layout.size(), layout.align()),
                 _ => {}
             }
         }
@@ -171,18 +199,8 @@ unsafe impl core::alloc::GlobalAlloc for WatchedMiMalloc {
     unsafe fn alloc_zeroed(&self, layout: core::alloc::Layout) -> *mut u8 {
         if crate::allocator::zygote_routing() {
             match crate::allocator::alloc_mode() {
-                1 => {
-                    let p = crate::allocator::priv_zalloc(layout.size(), layout.align());
-                    if !p.is_null() {
-                        return p;
-                    }
-                }
-                2 => {
-                    let p = crate::allocator::pub_alloc(layout.size(), layout.align());
-                    if !p.is_null() {
-                        return p;
-                    }
-                }
+                1 => return crate::allocator::priv_zalloc(layout.size(), layout.align()),
+                2 => return crate::allocator::pub_alloc(layout.size(), layout.align()),
                 _ => {}
             }
         }
@@ -386,10 +404,6 @@ fn is_dso_or_exe(path: &str, exe: Option<&str>) -> bool {
         || path.contains("/native/")
 }
 
-fn overlaps(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {
-    a_start < b_end && b_start < a_end
-}
-
 fn active_ranges(state: &WatchState) -> &[WatchedRange] {
     if state.use_base.load(Ordering::Acquire) {
         &state.base_ranges[..state.base_nranges]
@@ -398,49 +412,209 @@ fn active_ranges(state: &WatchState) -> &[WatchedRange] {
     }
 }
 
-fn set_prot_ranges(state: &WatchState, prot: libc::c_int) {
+fn mprotect_checked(start: usize, len: usize, prot: libc::c_int, ctx: &str) {
+    if len == 0 {
+        return;
+    }
+    // SAFETY: caller supplies a page-aligned mapped range.
+    let rc = unsafe { libc::mprotect(start as *mut libc::c_void, len, prot) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        panic!(
+            "write_watch: mprotect({ctx}, {start:#x}..{:#x}, prot={prot}) failed: {err}",
+            start.saturating_add(len)
+        );
+    }
+}
+
+fn set_prot_ranges(state: &WatchState, prot: libc::c_int, ctx: &str) {
     for &r in active_ranges(state) {
         if r.end > r.start {
-            // SAFETY: `r.start..r.end` is a page-aligned VMA snapshotted from `/proc/self/maps`.
-            unsafe {
-                libc::mprotect(r.start as *mut libc::c_void, r.end - r.start, prot);
-            }
+            mprotect_checked(r.start, r.end - r.start, prot, ctx);
         }
     }
 }
 
-/// Called in the zygote right before `fork()` of a lane.
-///
-/// Temporarily unprotects any currently watched zygote mappings so the child does not inherit
-/// `PROT_READ` before `allocator_after_fork()`, then snapshots all current watchable `rw-p` VMAs.
-pub fn before_fork() {
-    if !enabled() {
-        return;
+fn push_range(ranges: &mut Vec<WatchedRange>, r: WatchedRange) {
+    if r.end > r.start {
+        ranges.push(r);
     }
-    let ptr = ensure_state();
-    // SAFETY: single-threaded zygote owns `WatchState` outside signal delivery.
-    let state = unsafe { &mut *ptr };
-    ZYGOTE_ACTIVE.store(false, Ordering::Release);
-    if state.active.swap(false, Ordering::AcqRel) {
-        set_prot_ranges(state, libc::PROT_READ | libc::PROT_WRITE);
+}
+
+/// Subtract sorted non-overlapping `excluded` intervals from `ranges`, returning the surviving
+/// watched pieces and the total bytes excluded by subtraction.
+fn subtract_excluded(ranges: Vec<WatchedRange>, excluded: &[(usize, usize)]) -> (Vec<WatchedRange>, usize) {
+    let mut out = Vec::with_capacity(ranges.len() + excluded.len());
+    let mut sub_bytes = 0usize;
+    for r in ranges {
+        let mut cur = r.start;
+        for &(ex_lo, ex_hi) in excluded {
+            if ex_hi <= cur {
+                continue;
+            }
+            if ex_lo >= r.end {
+                break;
+            }
+            if ex_lo > cur {
+                out.push(WatchedRange { start: cur, end: ex_lo, kind: r.kind, _pad: [0; 7] });
+            }
+            let cut_lo = cur.max(ex_lo);
+            let cut_hi = r.end.min(ex_hi);
+            sub_bytes += cut_hi - cut_lo;
+            cur = cut_hi;
+            if cur >= r.end {
+                break;
+            }
+        }
+        if cur < r.end {
+            out.push(WatchedRange { start: cur, end: r.end, kind: r.kind, _pad: [0; 7] });
+        }
     }
-    if mode() == Mode::ZygoteBase && state.nranges > 0 {
-        // Keep the frozen-base snapshot from the first fork (unprotected across `fork()` so the
-        // child never inherits `PROT_READ`, then re-armed in the parent by `arm_zygote()`).
-        return;
+    (out, sub_bytes)
+}
+
+fn merge_intervals(mut raw: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    raw.retain(|&(a, b)| b > a);
+    raw.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw.len());
+    for (lo, hi) in raw {
+        let lo = lo & !(PAGE_SIZE - 1);
+        let hi = hi.next_multiple_of(PAGE_SIZE);
+        if let Some(last) = merged.last_mut() {
+            if lo <= last.1 {
+                last.1 = last.1.max(hi);
+                continue;
+            }
+        }
+        merged.push((lo, hi));
+    }
+    merged
+}
+
+fn coalesce_watched(mut ranges: Vec<WatchedRange>) -> Vec<WatchedRange> {
+    ranges.retain(|r| r.end > r.start);
+    ranges.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut out: Vec<WatchedRange> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        if let Some(last) = out.last_mut() {
+            if r.start < last.end {
+                if r.end > last.end {
+                    let tail = WatchedRange { start: last.end, end: r.end, kind: r.kind, _pad: [0; 7] };
+                    if tail.kind == last.kind {
+                        last.end = tail.end;
+                    } else {
+                        out.push(tail);
+                    }
+                }
+                continue;
+            }
+            if r.start == last.end && r.kind == last.kind {
+                last.end = r.end;
+                continue;
+            }
+        }
+        out.push(r);
+    }
+    out
+}
+
+fn collect_excluded_intervals(state: &WatchState, state_lo: usize, state_hi: usize, stack_probe: usize) -> Vec<(usize, usize)> {
+    let mut ex: Vec<(usize, usize)> = Vec::with_capacity(32);
+    ex.push((state_lo, state_hi));
+    if state.stack_high > state.stack_low {
+        ex.push((state.stack_low, state.stack_high));
+    }
+    ex.push((stack_probe & !(PAGE_SIZE - 1), (stack_probe & !(PAGE_SIZE - 1)).saturating_add(PAGE_SIZE)));
+    if let Some((alo, ahi)) = current_alt_stack() {
+        ex.push((alo, ahi));
+    }
+    let main_alt_lo = MAIN_ALT_LO.load(Ordering::Acquire);
+    let main_alt_hi = MAIN_ALT_HI.load(Ordering::Acquire);
+    if main_alt_hi > main_alt_lo {
+        ex.push((main_alt_lo, main_alt_hi));
+    }
+    for fs in [current_fs_base(), MAIN_FS_BASE.load(Ordering::Acquire)] {
+        if fs != 0 {
+            // Static TLS + glibc pthread TCB around `fs_base` without dropping any merged anonymous VMA.
+            ex.push((fs.saturating_sub(16 * 1024), fs.saturating_add(8 * 1024)));
+        }
+    }
+    let (prepared_lo, prepared_hi) = crate::allocator::prepared_arena();
+    if prepared_hi > prepared_lo {
+        ex.push((prepared_lo, prepared_hi));
+    }
+    let (priv_lo, priv_hi) = crate::allocator::private_arena();
+    if priv_hi > priv_lo {
+        ex.push((priv_lo, priv_hi));
+    }
+    // Exclude only the unsealed tail of `pub_arena` (`[pub_sealed, pub_end)`). The sealed prefix
+    // `[pub_base, pub_sealed)` stays watched so any zygote or lane write to published pages traps.
+    let (pub_base, pub_sealed, pub_end) = crate::allocator::publish_arena_bounds();
+    if pub_base != 0 && pub_end > pub_sealed {
+        ex.push((pub_sealed, pub_end));
     }
 
-    let state_lo = ptr as usize;
-    let state_hi = state_lo + state_alloc_len();
-    let alt = current_alt_stack();
-    let fs_base = current_fs_base();
-    let stack_probe = (&state_lo as *const usize) as usize;
-    let exe = std::fs::read_link("/proc/self/exe").ok();
-    let exe_str = exe.as_ref().and_then(|p| p.to_str());
+    // Mimalloc v3's 2-level `_mi_page_map`:
+    //   top-level directory: 2 MiB (262,144 entries × 8 B, 1 entry per 512 MiB VA span, shift 29)
+    //   each submap: 64 KiB (8,192 entries × 8 B, 1 entry per 64 KiB slice, shift 16)
+    // Exclude the top-level directory, ONLY the exact 4 KiB submap page slices covering
+    // `prepared_lo..prepared_hi`, and populated submaps for high OS `mmap` VA (`>= 0x4000_0000_0000`,
+    // `top_idx >= 0x2_0000`) where fresh lane OS mappings register. Low-VA base mimalloc submaps
+    // stay watched (`PROT_READ`).
+    let pm_base = crate::allocator::page_map_base();
+    if pm_base != 0 {
+        const PM_BYTES: usize = 0x20_0000;
+        const PM_PAGES: usize = PM_BYTES / PAGE_SIZE;
+        const SUBMAP_BYTES: usize = 0x1_0000;
+        const TOP_SHIFT: usize = 29;
+        const SLICE_SHIFT: usize = 16;
+        const SUB_MASK: usize = (1 << 13) - 1;
+        const HIGH_TOP_PAGE: usize = (0x4000_0000_0000usize >> TOP_SHIFT) / (PAGE_SIZE / size_of::<usize>());
+        ex.push((pm_base, pm_base.saturating_add(PM_BYTES)));
 
+        let mut resident = [0u8; PM_PAGES];
+        // SAFETY: `pm_base..pm_base + PM_BYTES` is a valid page-aligned VMA of `PM_PAGES` pages.
+        let rc = unsafe { libc::mincore(pm_base as *mut libc::c_void, PM_BYTES, resident.as_mut_ptr()) };
+        if rc == 0 {
+            if prepared_hi > prepared_lo {
+                let first_top = prepared_lo >> TOP_SHIFT;
+                let last_top = (prepared_hi - 1) >> TOP_SHIFT;
+                for top in first_top..=last_top {
+                    let page = (top * size_of::<usize>()) / PAGE_SIZE;
+                    if page < PM_PAGES && (resident[page] & 1) != 0 {
+                        // SAFETY: `pm_base + top * 8` lies within a resident page of `_mi_page_map`.
+                        let sub = unsafe { *((pm_base as *const usize).add(top)) };
+                        if sub != 0 {
+                            let span_lo = prepared_lo.max(top << TOP_SHIFT);
+                            let span_hi = prepared_hi.min((top + 1) << TOP_SHIFT);
+                            let sub_lo = ((span_lo >> SLICE_SHIFT) & SUB_MASK) * size_of::<usize>();
+                            let sub_hi = (((span_hi - 1) >> SLICE_SHIFT) & SUB_MASK + 1) * size_of::<usize>();
+                            ex.push((sub + sub_lo, sub + sub_hi));
+                        }
+                    }
+                }
+            }
+            for page in HIGH_TOP_PAGE..PM_PAGES {
+                if (resident[page] & 1) == 0 {
+                    continue;
+                }
+                let base_ptr = (pm_base + page * PAGE_SIZE) as *const usize;
+                for slot in 0..(PAGE_SIZE / size_of::<usize>()) {
+                    // SAFETY: `base_ptr.add(slot)` lies within a resident page of `_mi_page_map`.
+                    let sub = unsafe { *base_ptr.add(slot) };
+                    if sub != 0 {
+                        ex.push((sub, sub.saturating_add(SUBMAP_BYTES)));
+                    }
+                }
+            }
+        }
+    }
+    merge_intervals(ex)
+}
+
+fn scan_rw_vmas(exe_str: Option<&str>) -> (Vec<WatchedRange>, usize, usize) {
     let maps = std::fs::read_to_string("/proc/self/maps").expect("/proc/self/maps");
-    let mut nranges = 0usize;
-    let mut watched_bytes = 0usize;
+    let mut raw = Vec::with_capacity(256);
     let mut excluded_vmas = 0usize;
     let mut excluded_bytes = 0usize;
     let mut prev_dso_rw_end = 0usize;
@@ -462,7 +636,7 @@ pub fn before_fork() {
             prev_dso_rw_end = 0;
             // Glibc pthread stacks (including cached stacks from earlier worker threads) and Rust's
             // per-thread `sigaltstack` are anonymous `rw-p` VMAs immediately preceded by a 4 KiB
-            // anonymous `---p` guard page. Never write-protect them.
+            // anonymous `---p` guard page.
             prev_guard_end = if perms == "---p" && path.is_empty() && end.saturating_sub(start) == PAGE_SIZE {
                 end
             } else {
@@ -471,40 +645,24 @@ pub fn before_fork() {
             continue;
         }
         let len = end.saturating_sub(start);
-
-        // Exclude DSO/executable `.data` and any immediately-following anonymous `.bss` VMA.
-        if !path.is_empty() && !path.starts_with('[') && is_dso_or_exe(path, exe_str) {
-            prev_dso_rw_end = end;
-            excluded_vmas += 1;
-            excluded_bytes += len;
-            continue;
-        }
+        let is_dso_file = !path.is_empty() && !path.starts_with('[') && is_dso_or_exe(path, exe_str);
         let is_adjacent_bss = path.is_empty() && start == prev_dso_rw_end;
-        prev_dso_rw_end = 0;
-        let is_guarded_thread_stack = path.is_empty() && start == prev_guard_end;
+        prev_dso_rw_end = if is_dso_file { end } else { 0 };
+
+        let is_guarded_thread_stack = path.is_empty() && start == prev_guard_end && len <= 16 * 1024 * 1024;
         prev_guard_end = 0;
 
-        let main_alt_lo = MAIN_ALT_LO.load(Ordering::Acquire);
-        let main_alt_hi = MAIN_ALT_HI.load(Ordering::Acquire);
-        let main_fs_base = MAIN_FS_BASE.load(Ordering::Acquire);
-        let is_excluded = is_adjacent_bss
-            || is_guarded_thread_stack
-            || overlaps(start, end, state_lo, state_hi)
-            || (state.stack_high > state.stack_low && overlaps(start, end, state.stack_low, state.stack_high))
-            || (start <= stack_probe && stack_probe < end)
-            || alt.is_some_and(|(alo, ahi)| overlaps(start, end, alo, ahi))
-            || (main_alt_hi > main_alt_lo && overlaps(start, end, main_alt_lo, main_alt_hi))
-            || (fs_base != 0 && start <= fs_base && fs_base < end)
-            || (main_fs_base != 0 && start <= main_fs_base && main_fs_base < end)
-            || matches!(path, "[stack]" | "[vvar]" | "[vdso]" | "[vsyscall]" | "[vvar_vclock]");
-
-        if is_excluded {
+        if is_guarded_thread_stack
+            || matches!(path, "[stack]" | "[vvar]" | "[vdso]" | "[vsyscall]" | "[vvar_vclock]")
+        {
             excluded_vmas += 1;
             excluded_bytes += len;
             continue;
         }
 
-        let kind = if path == "[anon:mimalloc]" {
+        let kind = if is_dso_file || is_adjacent_bss {
+            4u8
+        } else if path == "[anon:mimalloc]" {
             0u8
         } else if path == "[heap]" {
             1u8
@@ -513,129 +671,131 @@ pub fn before_fork() {
         } else {
             3u8
         };
-
-        // Mimalloc v3's global VA-to-page radix directory (`_mi_page_map`: 2 MiB top-level table +
-        // 64 KiB null submap at `pm + 0x200000`, with `*(usize*)pm == pm + 0x200000`). Linux often
-        // merges adjacent 64 KiB `[anon:mimalloc]` submaps into the same VMA, so we split out only
-        // the 2 MiB `[pm, pm + 0x200000)` directory and keep `sub0` and all adjacent submaps watched.
-        let pm_direct = crate::allocator::page_map_base();
-        let page_map_range: Option<(usize, usize)> = if pm_direct != 0
-            && overlaps(start, end, pm_direct, pm_direct.saturating_add(0x20_0000))
-        {
-            Some((start.max(pm_direct), end.min(pm_direct.saturating_add(0x20_0000))))
-        } else {
-            None
-        };
-
-        if let Some((pm_start, pm_end)) = page_map_range {
-            excluded_vmas += 1;
-            excluded_bytes += pm_end - pm_start;
-            for (seg_start, seg_end) in [(start, pm_start), (pm_end, end)] {
-                if seg_end > seg_start && nranges < MAX_RANGES {
-                    state.ranges[nranges] = WatchedRange { start: seg_start, end: seg_end, kind, _pad: [0; 7] };
-                    nranges += 1;
-                    watched_bytes += seg_end - seg_start;
-                }
-            }
-        } else if nranges < MAX_RANGES {
-            state.ranges[nranges] = WatchedRange { start, end, kind, _pad: [0; 7] };
-            nranges += 1;
-            watched_bytes += len;
-        }
+        push_range(&mut raw, WatchedRange { start, end, kind, _pad: [0; 7] });
     }
+    (raw, excluded_vmas, excluded_bytes)
+}
 
-    // Also exclude populated 64 KiB level-2 `_mi_page_map` submaps covering the high Linux `mmap`
-    // region (`>= 0x4000_0000_0000`), where fresh lane OS mappings register their pages. All
-    // zygote arenas (`0x2000...`) and their submaps remain watched.
-    let pm_base = crate::allocator::page_map_base();
-    if pm_base != 0 {
-        // Use `mincore` on the 2 MiB `_mi_page_map` (512 pages) so we only inspect already-resident
-        // pages without faulting in demand-zero pages, and collect every populated 64 KiB level-2
-        // submap covering the high Linux `mmap` region (`>= 0x4000_0000_0000`, `idx >= 0x20000`).
-        const PM_PAGES: usize = 0x20_0000 / PAGE_SIZE;
-        let mut vec = [0u8; PM_PAGES];
-        // SAFETY: `pm_base..pm_base + 0x20_0000` is a valid page-aligned VMA of `PM_PAGES` pages.
-        let rc = unsafe { libc::mincore(pm_base as *mut libc::c_void, 0x20_0000, vec.as_mut_ptr()) };
-        let mut submaps: Vec<(usize, usize)> = Vec::new();
-        if rc == 0 {
-            for page in 0..PM_PAGES {
-                if (vec[page] & 1) == 0 {
-                    continue;
-                }
-                let base_ptr = (pm_base + page * PAGE_SIZE) as *const usize;
-                for slot in 0..(PAGE_SIZE / size_of::<usize>()) {
-                    // SAFETY: `base_ptr.add(slot)` lies within a resident page of `_mi_page_map`.
-                    let sub = unsafe { *base_ptr.add(slot) };
-                    if sub != 0 {
-                        submaps.push((sub, sub + 0x1_0000));
-                    }
-                }
-            }
-        }
-        // The arena the zygote prepared for its children is each child's own memory: the child allocates from it,
-        // and the zygote does not touch it again.
-        let (prepared_lo, prepared_hi) = crate::allocator::prepared_arena();
-        if prepared_hi > prepared_lo {
-            submaps.push((prepared_lo, prepared_hi));
-        }
-        // The zygote's `MADV_DONTFORK` private arena is never mapped by any forked lane.
-        let (priv_lo, priv_hi) = crate::allocator::private_arena();
-        if priv_hi > priv_lo {
-            submaps.push((priv_lo, priv_hi));
-        }
-        submaps.sort_unstable();
-        submaps.dedup();
-        for (ex_lo, ex_hi) in submaps {
-            let mut i = 0;
-            while i < nranges {
-                let r = state.ranges[i];
-                if (r.kind == 0 || r.kind == 2) && overlaps(r.start, r.end, ex_lo, ex_hi) {
-                    let cut_lo = r.start.max(ex_lo);
-                    let cut_hi = r.end.min(ex_hi);
-                    watched_bytes = watched_bytes.saturating_sub(cut_hi - cut_lo);
-                    excluded_bytes += cut_hi - cut_lo;
-                    let left = (r.start, cut_lo);
-                    let right = (cut_hi, r.end);
-                    match (left.1 > left.0, right.1 > right.0) {
-                        (true, true) => {
-                            state.ranges[i] = WatchedRange { start: left.0, end: left.1, kind: r.kind, _pad: [0; 7] };
-                            if nranges < MAX_RANGES {
-                                state.ranges[nranges] = WatchedRange { start: right.0, end: right.1, kind: r.kind, _pad: [0; 7] };
-                                nranges += 1;
-                            }
-                        }
-                        (true, false) => {
-                            state.ranges[i] = WatchedRange { start: left.0, end: left.1, kind: r.kind, _pad: [0; 7] };
-                        }
-                        (false, true) => {
-                            state.ranges[i] = WatchedRange { start: right.0, end: right.1, kind: r.kind, _pad: [0; 7] };
-                        }
-                        (false, false) => {
-                            nranges -= 1;
-                            state.ranges[i] = state.ranges[nranges];
-                            continue;
-                        }
-                    }
-                }
-                i += 1;
-            }
-        }
+/// Called in the zygote right before `fork()` of a lane.
+///
+/// In `Mode::All` / `Mode::Zygote` / `Mode::ZygoteBase`, already-watched pages stay continuously
+/// `PROT_READ` across forks (zero unprotected window): only newly sealed `pub_arena` pages and any
+/// newly created writable VMAs are added and protected before `fork()`.
+pub fn before_fork() {
+    if !enabled() {
+        return;
     }
+    let _priv = crate::allocator::zygote_routing().then(crate::allocator::enter_zygote_private);
+    let ptr = ensure_state();
+    // SAFETY: single-threaded zygote owns `WatchState` outside signal delivery.
+    let state = unsafe { &mut *ptr };
 
-    state.ranges[..nranges].sort_unstable_by_key(|r| r.start);
-    state.nranges = nranges;
-    state.watched_bytes = watched_bytes;
-    if state.base_nranges == 0 {
-        state.base_ranges[..nranges].copy_from_slice(&state.ranges[..nranges]);
-        state.base_nranges = nranges;
+    if !crate::allocator::base_frozen() {
+        // Called from `Zygote::freeze_base()` before `allocator::freeze_base()` to snapshot
+        // pre-freeze base ranges for `Mode::ZygoteBase` without arming `PROT_READ` prematurely.
+        let state_lo = ptr as usize;
+        let state_hi = state_lo + state_alloc_len();
+        let stack_probe = (&state_lo as *const usize) as usize;
+        let exe = std::fs::read_link("/proc/self/exe").ok();
+        let exe_str = exe.as_ref().and_then(|p| p.to_str());
+        let excluded = collect_excluded_intervals(state, state_lo, state_hi, stack_probe);
+        let (raw, _, _) = scan_rw_vmas(exe_str);
+        let (watched, _) = subtract_excluded(raw, &excluded);
+        let merged = coalesce_watched(watched);
+        assert!(
+            merged.len() <= MAX_RANGES,
+            "write_watch: {} base ranges exceed MAX_RANGES ({MAX_RANGES}); aborting to avoid silent coverage loss",
+            merged.len()
+        );
+        let watched_bytes: usize = merged.iter().map(|r| r.end - r.start).sum();
+        state.base_ranges[..merged.len()].copy_from_slice(&merged);
+        state.base_nranges = merged.len();
         state.base_watched_bytes = watched_bytes;
+        return;
+    }
+
+    // If the zygote itself faulted on any watched page since the previous fork, re-arm those pages
+    // back to `PROT_READ` so the next child never inherits them writable.
+    if state.active.load(Ordering::Acquire) {
+        let dirty = state.rearm_count.swap(0, Ordering::AcqRel).min(MAX_REARM_PAGES);
+        for i in 0..dirty {
+            let page = state.rearm_pages[i];
+            if page != 0 {
+                mprotect_checked(page, PAGE_SIZE, libc::PROT_READ, "zygote-rearm-before-fork");
+            }
+        }
+    }
+
+    if mode() == Mode::ZygoteBase && state.base_nranges > 0 {
+        // Frozen-base ranges remain continuously `PROT_READ`; re-arm only if previously disarmed.
+        if !state.active.load(Ordering::Acquire) {
+            state.use_base.store(true, Ordering::Release);
+            state.active.store(true, Ordering::Release);
+            set_prot_ranges(state, libc::PROT_READ, "zygote-base-rearm");
+            state.zygote_active.store(true, Ordering::Release);
+        }
+        return;
+    }
+
+    let state_lo = ptr as usize;
+    let state_hi = state_lo + state_alloc_len();
+    let stack_probe = (&state_lo as *const usize) as usize;
+    let exe = std::fs::read_link("/proc/self/exe").ok();
+    let exe_str = exe.as_ref().and_then(|p| p.to_str());
+    let (_, cur_pub_sealed, _) = crate::allocator::publish_arena_bounds();
+
+    let excluded = collect_excluded_intervals(state, state_lo, state_hi, stack_probe);
+    let (raw, excluded_vmas, mut excluded_bytes) = scan_rw_vmas(exe_str);
+    let (newly_found, sub_bytes) = subtract_excluded(raw, &excluded);
+    excluded_bytes += sub_bytes;
+
+    let already_active = state.active.load(Ordering::Acquire);
+    let merged = if already_active {
+        // Keep every already-watched (`r--p`) range and merge in newly discovered `rw-p` ranges.
+        let mut combined = Vec::with_capacity(state.nranges + newly_found.len());
+        combined.extend_from_slice(&state.ranges[..state.nranges]);
+        combined.extend_from_slice(&newly_found);
+        coalesce_watched(combined)
+    } else {
+        coalesce_watched(newly_found.clone())
+    };
+
+    assert!(
+        merged.len() <= MAX_RANGES,
+        "write_watch: {} watched ranges exceed MAX_RANGES ({MAX_RANGES}); aborting to avoid silent coverage loss",
+        merged.len()
+    );
+    let watched_bytes: usize = merged.iter().map(|r| r.end - r.start).sum();
+    state.ranges[..merged.len()].copy_from_slice(&merged);
+    state.nranges = merged.len();
+    state.watched_bytes = watched_bytes;
+    state.prev_pub_sealed = cur_pub_sealed;
+
+    if state.base_nranges == 0 {
+        state.base_ranges[..merged.len()].copy_from_slice(&merged);
+        state.base_nranges = merged.len();
+        state.base_watched_bytes = watched_bytes;
+    }
+
+    if mode().watch_zygote() {
+        state.use_base.store(mode() == Mode::ZygoteBase, Ordering::Release);
+        state.active.store(true, Ordering::Release);
+        if already_active {
+            // Only protect the newly discovered ranges (existing ranges stayed `PROT_READ`).
+            for &r in &newly_found {
+                mprotect_checked(r.start, r.end - r.start, libc::PROT_READ, "zygote-incremental-arm");
+            }
+        } else {
+            set_prot_ranges(state, libc::PROT_READ, "zygote-arm");
+        }
+        state.zygote_active.store(true, Ordering::Release);
     }
 
     if !state.logged_init.swap(true, Ordering::Relaxed) {
         eprintln!(
-            "[write-watch] mode={:?} watched={} VMAs ({:.1} MiB) excluded={} VMAs ({:.1} MiB)",
-            mode(),
-            nranges,
+            "[write-watch] mode={} armed={} ranges ({:.1} MiB) excluded={} VMAs ({:.1} MiB)",
+            mode().as_str(),
+            state.nranges,
             watched_bytes as f64 / (1024.0 * 1024.0),
             excluded_vmas,
             excluded_bytes as f64 / (1024.0 * 1024.0),
@@ -645,22 +805,30 @@ pub fn before_fork() {
 
 /// Called in the forked child lane right after `fork()`. Clears the zygote's fault counts in the
 /// child's private copy of `WatchState` while keeping the pre-fork VMA snapshot.
-pub fn in_child_reset() {
-    ZYGOTE_ACTIVE.store(false, Ordering::Release);
+pub fn in_child_reset(attempt_id: u64) {
     let ptr = STATE_PTR.load(Ordering::Acquire);
     if ptr.is_null() {
         return;
     }
     // SAFETY: freshly forked child owns its private copy of `WatchState`.
     let state = unsafe { &mut *ptr };
-    state.active.store(false, Ordering::Release);
+    state.zygote_active.store(false, Ordering::Release);
+    state.reported.store(false, Ordering::Release);
+    state.rearm_overflow.store(false, Ordering::Release);
+    state.attempt_id = attempt_id;
     state.phase.store(0, Ordering::Relaxed);
     state.total_faults.store(0, Ordering::Relaxed);
     state.recorded.store(0, Ordering::Relaxed);
     state.overflow_unprotects.store(0, Ordering::Relaxed);
+    state.rearm_count.store(0, Ordering::Relaxed);
+    if !mode().watch_lane() {
+        if state.active.swap(false, Ordering::AcqRel) {
+            set_prot_ranges(state, libc::PROT_READ | libc::PROT_WRITE, "child-unprotect");
+        }
+    }
 }
 
-/// Arm write-protection in a lane right after `allocator_after_fork()` and `lean_rt::obj::after_fork()`.
+/// Arm write-protection in a lane right after `fork()` and `in_child_reset()`.
 pub fn arm_lane() {
     if !mode().watch_lane() {
         return;
@@ -673,10 +841,10 @@ pub fn arm_lane() {
     let state = unsafe { &*ptr };
     state.use_base.store(false, Ordering::Release);
     state.active.store(true, Ordering::Release);
-    set_prot_ranges(state, libc::PROT_READ);
+    set_prot_ranges(state, libc::PROT_READ, "lane-arm");
 }
 
-/// Arm write-protection in the zygote right after forking a lane while lanes are live.
+/// Confirm write-protection is active in the zygote right after `fork()`.
 pub fn arm_zygote() {
     if !mode().watch_zygote() {
         return;
@@ -687,32 +855,53 @@ pub fn arm_zygote() {
     }
     // SAFETY: `WatchState` stays mapped for the lifetime of the process.
     let state = unsafe { &*ptr };
-    state.use_base.store(mode() == Mode::ZygoteBase, Ordering::Release);
-    state.active.store(true, Ordering::Release);
-    set_prot_ranges(state, libc::PROT_READ);
-    ZYGOTE_ACTIVE.store(true, Ordering::Release);
+    if !state.active.load(Ordering::Acquire) {
+        state.use_base.store(mode() == Mode::ZygoteBase, Ordering::Release);
+        state.active.store(true, Ordering::Release);
+        set_prot_ranges(state, libc::PROT_READ, "zygote-arm-after-fork");
+    }
+    state.zygote_active.store(true, Ordering::Release);
 }
 
 /// Disarm write-protection and restore `PROT_READ | PROT_WRITE` on watched ranges.
 pub fn disarm() {
-    ZYGOTE_ACTIVE.store(false, Ordering::Release);
     let ptr = STATE_PTR.load(Ordering::Acquire);
     if ptr.is_null() {
         return;
     }
     // SAFETY: `WatchState` stays mapped for the lifetime of the process.
     let state = unsafe { &*ptr };
+    state.zygote_active.store(false, Ordering::Release);
     if state.active.swap(false, Ordering::AcqRel) {
-        set_prot_ranges(state, libc::PROT_READ | libc::PROT_WRITE);
+        set_prot_ranges(state, libc::PROT_READ | libc::PROT_WRITE, "disarm");
     }
 }
 
-/// Tag subsequent faults with a phase number (e.g. 0=setup/layer, 1=build, 2=teardown).
+/// Tag subsequent faults with a phase number (0=setup/layer, 1=build, 2=teardown).
+///
+/// When a lane leaves phase 0 for phase 1, every page opened read-write during setup is
+/// re-protected back to `PROT_READ` so a setup write cannot mask a later module write on the same
+/// 4 KiB page.
 pub fn set_phase(phase: u8) {
     let ptr = STATE_PTR.load(Ordering::Acquire);
-    if !ptr.is_null() {
-        // SAFETY: `WatchState` stays mapped for the lifetime of the process.
-        unsafe { (*ptr).phase.store(phase, Ordering::Relaxed) };
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: `WatchState` stays mapped for the lifetime of the process.
+    let state = unsafe { &*ptr };
+    let prev = state.phase.swap(phase, Ordering::AcqRel);
+    if prev == 0
+        && phase == 1
+        && state.active.load(Ordering::Acquire)
+        && !state.zygote_active.load(Ordering::Acquire)
+    {
+        let count = state.rearm_count.swap(0, Ordering::AcqRel).min(MAX_REARM_PAGES);
+        for i in 0..count {
+            let page = state.rearm_pages[i];
+            if page != 0 {
+                mprotect_checked(page, PAGE_SIZE, libc::PROT_READ, "lane-phase1-rearm");
+            }
+        }
     }
 }
 
@@ -761,8 +950,20 @@ pub fn handle_segv(addr: usize, context: *const libc::c_void) -> bool {
     let rw = libc::PROT_READ | libc::PROT_WRITE;
     // SAFETY: `page..page + PAGE_SIZE` lies within the watched VMA `range.start..range.end`.
     let rc = unsafe { libc::mprotect(page as *mut libc::c_void, PAGE_SIZE, rw) };
-    if rc != 0 {
-        // Fallback if VMA splitting hit `vm.max_map_count`: unprotect a larger aligned span within `range`.
+    let phase = state.phase.load(Ordering::Relaxed);
+    if rc == 0 {
+        if phase == 0 || state.zygote_active.load(Ordering::Relaxed) {
+            let rslot = state.rearm_count.fetch_add(1, Ordering::Relaxed);
+            if rslot < MAX_REARM_PAGES {
+                // SAFETY: `rslot` was uniquely claimed by `fetch_add` and is `< MAX_REARM_PAGES`.
+                unsafe { (*ptr).rearm_pages[rslot] = page };
+            } else {
+                state.rearm_overflow.store(true, Ordering::Release);
+            }
+        }
+    } else {
+        // Fallback if VMA splitting hit `vm.max_map_count`: unprotect a larger aligned span within `range`
+        // and flag coverage loss so the gate marks the run inconclusive.
         state.overflow_unprotects.fetch_add(1, Ordering::Relaxed);
         let mut ok = false;
         for span in [64 * 1024usize, 2 * 1024 * 1024usize] {
@@ -835,7 +1036,7 @@ pub fn handle_segv(addr: usize, context: *const libc::c_void) -> bool {
             entry.offset_in_page = (addr & (PAGE_SIZE - 1)) as u16;
             entry.kind = range.kind;
             entry.nframes = nframes as u8;
-            entry.phase = state.phase.load(Ordering::Relaxed);
+            entry.phase = phase;
             entry.frames = frames;
         }
     }
@@ -848,6 +1049,7 @@ fn kind_name(kind: u8) -> &'static str {
         1 => "heap",
         2 => "anon",
         3 => "file",
+        4 => "dso",
         _ => "other",
     }
 }
@@ -884,27 +1086,75 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+fn append_jsonl_strict(path: &Path, line: &str) {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap_or_else(|e| panic!("write_watch: open {} failed: {e}", path.display()));
+    file.write_all(line.as_bytes())
+        .unwrap_or_else(|e| panic!("write_watch: write {} failed: {e}", path.display()));
+}
+
+/// Append the build-level mode header line once in the zygote so the summarizer knows which roles
+/// are required.
+pub fn log_header(path: &Path) {
+    if !enabled() {
+        return;
+    }
+    let _priv = crate::allocator::zygote_routing().then(crate::allocator::enter_zygote_private);
+    let line = format!(
+        "{{\"record\":\"header\",\"mode\":{},\"watchLane\":{},\"watchZygote\":{}}}\n",
+        json_escape(mode().as_str()),
+        mode().watch_lane(),
+        mode().watch_zygote(),
+    );
+    append_jsonl_strict(path, &line);
+}
+
+/// Append a lane dispatch record BEFORE `fork()` so every spawned attempt (including retries and
+/// crashed/killed lanes) must reconcile with a terminal lane report.
+pub fn log_dispatch(path: &Path, attempt_id: u64, lane: usize, module: &str) {
+    if !enabled() {
+        return;
+    }
+    let _priv = crate::allocator::zygote_routing().then(crate::allocator::enter_zygote_private);
+    let line = format!(
+        "{{\"record\":\"dispatch\",\"attemptId\":{attempt_id},\"lane\":{lane},\"module\":{}}}\n",
+        json_escape(module),
+    );
+    append_jsonl_strict(path, &line);
+}
+
 /// Disarm write-watching, aggregate recorded faults, and append one compact JSON line to `path`.
-pub fn finish_and_append_jsonl(path: &Path, label: &str) {
+/// Aborts on any file open or write failure so missing reports can never pass silently.
+pub fn finish_and_append_jsonl(path: &Path, role: &str, label: &str, status: &str) {
     let ptr = STATE_PTR.load(Ordering::Acquire);
     if ptr.is_null() {
         return;
     }
-    disarm();
-    // SAFETY: disarmed, no concurrent signal-handler writers.
+    // SAFETY: `WatchState` stays mapped for the lifetime of the process.
     let state = unsafe { &*ptr };
+    if state.reported.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    disarm();
     let total = state.total_faults.load(Ordering::Relaxed);
-    let recorded = state.recorded.load(Ordering::Relaxed).min(MAX_ENTRIES);
+    let recorded_raw = state.recorded.load(Ordering::Relaxed);
+    let recorded = recorded_raw.min(MAX_ENTRIES);
+    let faults_dropped = total.saturating_sub(recorded);
     let overflow = state.overflow_unprotects.load(Ordering::Relaxed);
+    let rearm_overflow = state.rearm_overflow.load(Ordering::Acquire);
+    let coverage_lost = overflow > 0 || faults_dropped > 0 || rearm_overflow;
 
-    let mut by_kind = [0usize; 4];
+    let mut by_kind = [0usize; NUM_KINDS];
     let mut by_phase = [0usize; 4];
     type Key = (u8, u8, u8, [usize; MAX_FRAMES]);
     let mut stacks: HashMap<Key, (usize, usize)> = HashMap::new();
 
     for i in 0..recorded {
         let e = state.entries[i];
-        by_kind[(e.kind as usize).min(3)] += 1;
+        by_kind[(e.kind as usize).min(NUM_KINDS - 1)] += 1;
         by_phase[(e.phase as usize).min(3)] += 1;
         let mut key_frames = [0usize; MAX_FRAMES];
         let n = (e.nframes as usize).min(MAX_FRAMES);
@@ -924,17 +1174,24 @@ pub fn finish_and_append_jsonl(path: &Path, label: &str) {
     use std::fmt::Write as _;
     let _ = write!(
         line,
-        "{{\"label\":{},\"totalFaults\":{},\"recorded\":{},\"overflowUnprotects\":{},\"watchedVmas\":{},\"watchedBytes\":{},\"byKind\":{{\"mimalloc\":{},\"heap\":{},\"anon\":{},\"file\":{}}},\"byPhase\":[{},{},{},{}],\"stacks\":[",
+        "{{\"record\":\"report\",\"role\":{},\"attemptId\":{},\"label\":{},\"status\":{},\"totalFaults\":{},\"recorded\":{},\"faultsDropped\":{},\"overflowUnprotects\":{},\"rearmOverflow\":{},\"coverageLost\":{},\"watchedVmas\":{},\"watchedBytes\":{},\"byKind\":{{\"mimalloc\":{},\"heap\":{},\"anon\":{},\"file\":{},\"dso\":{}}},\"byPhase\":[{},{},{},{}],\"stacks\":[",
+        json_escape(role),
+        state.attempt_id,
         json_escape(label),
+        json_escape(status),
         total,
         recorded,
+        faults_dropped,
         overflow,
+        rearm_overflow,
+        coverage_lost,
         state.nranges,
         state.watched_bytes,
         by_kind[0],
         by_kind[1],
         by_kind[2],
         by_kind[3],
+        by_kind[4],
         by_phase[0],
         by_phase[1],
         by_phase[2],
@@ -963,7 +1220,39 @@ pub fn finish_and_append_jsonl(path: &Path, label: &str) {
     }
     line.push_str("]}\n");
 
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = file.write_all(line.as_bytes());
+    append_jsonl_strict(path, &line);
+}
+
+/// RAII guard installed in every forked lane so an unwinding panic still emits a terminal
+/// write-watch report (`status = "panic"`) before process exit.
+pub struct LaneReportGuard {
+    path: PathBuf,
+    label: String,
+    active: bool,
+}
+
+impl LaneReportGuard {
+    pub fn new(path: PathBuf, label: String) -> Self {
+        Self { path, label, active: mode().watch_lane() }
+    }
+
+    pub fn set_label(&mut self, label: String) {
+        self.label = label;
+    }
+
+    pub fn finish_normal(mut self) {
+        if self.active {
+            self.active = false;
+            finish_and_append_jsonl(&self.path, "lane", &self.label, "normal");
+        }
+    }
+}
+
+impl Drop for LaneReportGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            finish_and_append_jsonl(&self.path, "lane", &self.label, "panic");
+        }
     }
 }

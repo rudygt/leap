@@ -378,13 +378,13 @@ impl Stripe {
         let m = &layout.names[k];
         assert_eq!(row["module"], m.as_str(), "checkpoint at build index {k}");
         let imports = || layout.imports[k].iter().map(|&(j, _)| j).filter(|&j| j >= layout.deps);
-        if row.get("artifact").is_none() || !imports().all(|j| held.present[j]) { return Install::Left; }
+        if row.get("artifact").is_none() || !imports().all(|j| held.present(j)) { return Install::Left; }
         if !self.restore(cx, k, m, row, verify, cache_store) { return Install::Stale; }
-        held.ensure_epoch();
-        held.present[k] = true;
-        held.on_stand_ins[k] = layout.imports[k].iter().any(|&(j, _)| held.on_stand_ins[j]) || row["onStandIns"] == true || row["standIn"] == true
+        held.set_present(k, true);
+        let on_stand_ins = layout.imports[k].iter().any(|&(j, _)| held.on_stand_ins(j)) || row["onStandIns"] == true || row["standIn"] == true
             || row["olean"] == true;
-        held.stand_in[k] = row["standIn"] == true || row["olean"] == true;
+        held.set_on_stand_ins(k, on_stand_ins);
+        held.set_stand_in(k, row["standIn"] == true || row["olean"] == true);
         if let Some(reference) = &mut cx.reference { reference.drop_module(m, layout.stock[k]); }
         {
             let _priv = (!super::recovery::in_lane() && leap_sys::allocator::zygote_routing())
@@ -428,35 +428,70 @@ pub(super) enum Install {
     Stale,
 }
 
-/// The modules of a build a process holds, by build index: whether each is in its environment (ours or its stand-in), and
-/// whether its import closure holds a stand-in.
+/// The modules of a build a process holds, by build index: whether each is in its environment (ours or its stand-in),
+/// whether its import closure holds a stand-in, and whether it is itself a stand-in (of a stock reference's export or
+/// converted from stock's `.olean`). The three are bits of a byte per module, in chunks of about `√(24·n)` modules: a
+/// zygote's write after a fork copies the chunk it changes and the chunk table (`Shared`'s epochs), never a page a lane
+/// maps, and leaves those copies to the lanes that map them, about `2·√(24·n)` bytes a publish epoch.
 pub(super) struct Held {
-    pub(super) present: Vec<bool>,
-    pub(super) on_stand_ins: Vec<bool>,
-    /// Whether the module is itself a stand-in: of a stock reference's export or converted from stock's `.olean`.
-    pub(super) stand_in: Vec<bool>,
-    epoch: u64,
+    flags: crate::shared::Shared<Vec<crate::shared::Shared<Vec<u8>>>>,
+    chunk: usize,
+    len: usize,
 }
 
+const PRESENT: u8 = 1;
+const ON_STAND_INS: u8 = 2;
+const STAND_IN: u8 = 4;
+
 impl Held {
-    pub(super) fn new(n: usize) -> Self { Held { present: vec![false; n], on_stand_ins: vec![false; n], stand_in: vec![false; n], epoch: 0 } }
-    pub(super) fn reallocate(&mut self) {
-        let (p, o, s) = (self.present.clone(), self.on_stand_ins.clone(), self.stand_in.clone());
-        let old = (
-            std::mem::replace(&mut self.present, p),
-            std::mem::replace(&mut self.on_stand_ins, o),
-            std::mem::replace(&mut self.stand_in, s),
-        );
-        std::mem::forget(old);
-        self.epoch = leap_sys::allocator::publish_epoch();
-    }
-    pub(super) fn ensure_epoch(&mut self) {
-        if leap_sys::allocator::in_publish_mode() {
-            let cur = leap_sys::allocator::publish_epoch();
-            if self.epoch < cur {
-                self.reallocate();
-            }
+    pub(super) fn new(n: usize) -> Self {
+        // A table entry costs 24 bytes and a chunk entry one: chunks of √(24·n) entries make the two copies equal.
+        let chunk = ((24 * n.max(1)) as f64).sqrt().ceil() as usize;
+        let mut table = Vec::with_capacity(n.div_ceil(chunk));
+        let mut rem = n;
+        while rem > 0 {
+            let len = rem.min(chunk);
+            table.push(crate::shared::Shared::from(vec![0u8; len]));
+            rem -= len;
         }
+        Held { flags: crate::shared::Shared::from(table), chunk, len: n }
+    }
+
+    fn get(&self, k: usize, flag: u8) -> bool {
+        self.flags[k / self.chunk][k % self.chunk] & flag != 0
+    }
+
+    fn put(&mut self, k: usize, flag: u8, on: bool) {
+        if self.get(k, flag) == on { return; }
+        let chunk = self.chunk;
+        let cell = &mut self.flags[k / chunk][k % chunk];
+        if on { *cell |= flag } else { *cell &= !flag }
+    }
+
+    pub(super) fn present(&self, k: usize) -> bool { self.get(k, PRESENT) }
+    pub(super) fn on_stand_ins(&self, k: usize) -> bool { self.get(k, ON_STAND_INS) }
+    pub(super) fn stand_in(&self, k: usize) -> bool { self.get(k, STAND_IN) }
+    pub(super) fn set_present(&mut self, k: usize, on: bool) { self.put(k, PRESENT, on) }
+    pub(super) fn set_on_stand_ins(&mut self, k: usize, on: bool) { self.put(k, ON_STAND_INS, on) }
+    pub(super) fn set_stand_in(&mut self, k: usize, on: bool) { self.put(k, STAND_IN, on) }
+
+    /// Whether each module is in the environment, by build index.
+    pub(super) fn present_all(&self) -> Vec<bool> {
+        (0..self.len).map(|k| self.present(k)).collect()
+    }
+
+    /// In the zygote, once, before the first fork: what the lanes inherit is frozen, and a later write copies.
+    pub(super) fn freeze_for_fork(&mut self) {
+        self.flags.freeze_with(|chunks| {
+            for c in chunks.iter_mut() {
+                c.freeze();
+            }
+        });
+    }
+
+    /// In a lane just forked: its writes go to copies of its own.
+    pub(super) fn layer_for_lane(&mut self) {
+        self.flags.freeze_in_lane();
     }
 }
 
@@ -611,7 +646,7 @@ impl<'a> Zygote<'a> {
                       cache_keys: (Vec<Option<crate::artifact::Hash>>, Vec<bool>)) -> Self {
         let stripe = Stripe::lane(lanes.checkpoints.clone(), 0, lanes.count);
         withdraw_stale(&stripe, cx, layout, selected);
-        let (_, lane) = stripe.plan(layout, selected, &held.present);
+        let (_, lane) = stripe.plan(layout, selected, &held.present_all());
         let trace = crate::instr::enabled().then(|| fs::File::create(lanes.root.join("zygote.jsonl")).expect("the zygote's trace"));
         let progress = fs::File::options().create(true).write(true).append(true)
             .open(cx.out.join("progress.jsonl")).expect("the build's progress stream");

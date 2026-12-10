@@ -136,7 +136,7 @@ pub fn thunk_force<H: Host>(rt: &mut Rt<H>, t: Ref<'_>) -> R<Obj> {
 
 #[cold]
 fn force_shared_thunk<H: Host>(rt: &mut Rt<H>, thunk: Ref<'_>) -> R<Obj> {
-    if crate::obj::single_threaded_lane() && thunk.is_shared_cell() {
+    if crate::obj::in_forked_lane() && thunk.is_persistent() {
         if let Some(v) = thunk.thunk_value_owned() { return Ok(v); }
         if let Some(function) = thunk.thunk_closure_owned() {
             let value = rt.apply_obj::<Obj>(function, [Obj::scalar(0)])
