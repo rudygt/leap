@@ -354,6 +354,8 @@ pub struct Input {
     exprs: IndexMap,
     pub(crate) count: usize,
     threads: NonZeroUsize,
+    /// The checking threads this input's batches run on (`Input::bind_checkers`): the process's unless bound.
+    checkers: checkers::Checkers,
     jobs: Vec<Job>,
     /// True only during monotonic one-shot whole-stream import (`read_inner` with `drop_ingest`,
     /// no transaction, no views, no root, and local-only declarations). Requires a monotonic
@@ -703,6 +705,10 @@ impl Input {
             Err(crate::snapshot::refused("snapshot requires a reader without pending or failed checks"))
         }
     }
+    /// Run this input's checking batches on `pool` from now on.
+    pub fn bind_checkers(&mut self, checkers: checkers::Checkers) {
+        self.checkers = checkers;
+    }
     pub fn new(threads: NonZeroUsize) -> Self {
         Self {
             t: Terms::new(),
@@ -712,6 +718,7 @@ impl Input {
             exprs: IndexMap::default(),
             count: 0,
             threads,
+            checkers: checkers::Checkers::Process,
             jobs: Vec::new(),
             recording_deps: false,
             import_hints: true,
@@ -2783,9 +2790,9 @@ impl Input {
         let total = order.len();
         let dispatched = if workers == 1 {
             // Nobody to share the schedule with: one pass over it.
-            self.dispatch(1, |_, terms, store| {
-                let (env, jobs, order) = (env.clone(), jobs.clone(), order.clone());
-                move || worker_entry(terms, &env, store, &jobs, &order, Cursor { next: 0, end: total }, (store_base, store_max))
+            self.dispatch(1, |_, terms, store| Work {
+                terms, env: env.clone(), store, jobs: jobs.clone(), order: order.clone(), share: Share::Whole,
+                budget: (store_base, store_max),
             })
         } else {
             // Partition the reordered schedule into contiguous ranges, one per
@@ -2801,9 +2808,9 @@ impl Input {
                     })
                     .collect(),
             );
-            self.dispatch(workers, |worker_id, terms, store| {
-                let (env, jobs, order, queues) = (env.clone(), jobs.clone(), order.clone(), queues.clone());
-                move || worker_entry(terms, &env, store, &jobs, &order, Shared { queues: &queues, worker_id }, (store_base, store_max))
+            self.dispatch(workers, |worker_id, terms, store| Work {
+                terms, env: env.clone(), store, jobs: jobs.clone(), order: order.clone(),
+                share: Share::Queues(queues.clone(), worker_id), budget: (store_base, store_max),
             })
         };
         let dispatched = match dispatched {
@@ -2818,10 +2825,10 @@ impl Input {
     /// Start `workers` checking threads, the `i`-th running `work(i, fork, store)` on a fork of the terms and a pooled
     /// store. When a thread cannot start, the pool has disposed of its work and the threads already started are joined
     /// (`join_abandoned`): the start's error.
-    fn dispatch<W: FnOnce() -> (Outcome, bool) + Send + 'static>(
+    fn dispatch(
         &mut self,
         workers: usize,
-        mut work: impl FnMut(usize, Terms, Store) -> W,
+        mut work: impl FnMut(usize, Terms, Store) -> Work,
     ) -> std::result::Result<Vec<Dispatched>, String> {
         let mut dispatched = Vec::with_capacity(workers);
         for worker_id in 0..workers {
@@ -2829,7 +2836,7 @@ impl Input {
             // A store refers only to frozen terms and its own universe levels,
             // so it keeps its values and caches from one batch to the next.
             let store = self.pooled_store();
-            match checkers::run(work(worker_id, terms, store)) {
+            match self.checkers.run(work(worker_id, terms, store)) {
                 Ok(handle) => dispatched.push(Dispatched { handle, lease }),
                 Err(e) => {
                     // The pool dropped the unstarted work, and its fork with it.
@@ -3514,6 +3521,40 @@ fn worker_run<R: Ranges>(
         &mut covered,
     );
     (r, store, covered)
+}
+
+/// A checking worker's run as a checking thread takes it (`checkers::run`): a fork of the terms, a pooled store, the
+/// batch's checking environment, jobs and schedule, the worker's share of the schedule and its store's budget
+/// (`worker_entry`).
+struct Work {
+    terms: Terms,
+    env: std::sync::Arc<Environment>,
+    store: Store,
+    jobs: std::sync::Arc<Vec<Job>>,
+    order: std::sync::Arc<Vec<usize>>,
+    share: Share,
+    budget: (usize, usize),
+}
+
+/// The positions of a batch's schedule a worker checks.
+enum Share {
+    /// All of them, for a batch's only worker (`Cursor`).
+    Whole,
+    /// Those the worker claims from the queues the batch's workers share (`Shared`): the queues and its index.
+    Queues(std::sync::Arc<Vec<std::sync::Mutex<(usize, usize)>>>, usize),
+}
+
+impl Work {
+    /// Check the worker's share of the schedule: its outcome, and whether no check panicked (`worker_entry`).
+    fn run(self) -> (Outcome, bool) {
+        let Work { terms, env, store, jobs, order, share, budget } = self;
+        match share {
+            Share::Whole => worker_entry(terms, &env, store, &jobs, &order, Cursor { next: 0, end: order.len() }, budget),
+            Share::Queues(queues, worker_id) => {
+                worker_entry(terms, &env, store, &jobs, &order, Shared { queues: &queues, worker_id }, budget)
+            }
+        }
+    }
 }
 
 /// A checking worker's whole run over the ranges `ranges` gives: its outcome, and whether no check panicked (a panic is
@@ -4377,7 +4418,7 @@ mod tests {
         let panicked = PANICKED.lock().unwrap().clone();
         assert!(!panicked.is_empty());
         for _ in 0..64 {
-            let id = checkers::run(|| (std::thread::current().id(), true)).unwrap().wait().unwrap();
+            let id = checkers::Checkers::Process.run_test(|| (std::thread::current().id(), true)).unwrap().wait().unwrap();
             assert!(!panicked.contains(&id));
         }
     }
@@ -4538,7 +4579,7 @@ mod tests {
         input.t.freeze();
         let (fork, lease) = input.t.fork_leased();
         drop(fork);
-        let handle = checkers::run(move || match outcome {
+        let handle = input.checkers.run_test(move || match outcome {
             Some(outcome) => (outcome, true),
             None => panic!("a dead checking worker"),
         }).unwrap();
@@ -6084,7 +6125,7 @@ mod query;
 pub(crate) mod pages;
 #[path = "parse/checkers.rs"]
 mod checkers;
-pub use checkers::{bind as bind_checkers, pool as checker_pool, Pool as CheckerPool};
+pub use checkers::{pool as checker_pool, Checkers};
 pub use transaction::Checkpoint;
 pub(crate) use views::COPY;
 #[cfg(test)]

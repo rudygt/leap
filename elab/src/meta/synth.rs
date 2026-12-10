@@ -26,7 +26,7 @@ pub struct State {
     /// Declaration-local answers keyed by the instance view, goal, context, options, and export visibility.
     pub cache: Answers,
     /// Declaration-local canonical answers for mvar-free tabled subgoals reused across searches.
-    subgoal_cache: FxHashMap<SynthKey, Option<Rc<Answer>>>,
+    subgoal_cache: FxHashMap<SynthKey, CachedSubgoal>,
     /// The instance view answers are found in: the module's, then each change of its instances, their reducibility or
     /// the instance scope, chained (`change_view`). Going back to an earlier view (`restore_entries`) finds its
     /// answers again, and an instance Lean code adds is a view of its own, as Lean's `modifyEnv` drops the
@@ -166,11 +166,89 @@ struct Answer {
     size: u32,
 }
 
+#[derive(Clone)]
+struct CachedSubgoal {
+    ans: Option<Rc<Answer>>,
+    /// Exact table keys touched strictly inside this goal's subtree, when at most 4 and safe for subgoal reuse.
+    touched: Option<SmallVec<[Expr; 4]>>,
+    /// Canonical class-head bitmask of table keys touched strictly inside this goal's subtree, or `u64::MAX` when
+    /// the entry is valid only for top-level searches (multi-answer subtree, live child generator, or pending resumes).
+    subtree_classes: u64,
+}
+
+struct RootSummary {
+    ans: Option<Rc<Answer>>,
+    size: u32,
+    touched: Option<SmallVec<[Expr; 4]>>,
+    subtree_classes: u64,
+}
+
+impl RootSummary {
+    fn top_level_only(size: u32) -> Self {
+        Self { ans: None, size, touched: None, subtree_classes: u64::MAX }
+    }
+}
+
 struct Entry {
     waiters: Vec<Waiter>,
     answers: Vec<Rc<Answer>>,
     subgoal_cache_key: Option<SynthKey>,
     subgoal_xkey: Option<super::xcache::XKey>,
+    parent: Option<Expr>,
+    gstack_base: usize,
+    tainted: bool,
+    had_multi_answer: bool,
+    touched: SmallVec<[Expr; 4]>,
+    touched_overflow: bool,
+    subtree_classes: u64,
+}
+
+impl Entry {
+    fn open(
+        waiter: Waiter,
+        subgoal_cache_key: Option<SynthKey>,
+        subgoal_xkey: Option<super::xcache::XKey>,
+        parent: Option<Expr>,
+        gstack_base: usize,
+    ) -> Self {
+        Self {
+            waiters: vec![waiter],
+            answers: Vec::new(),
+            subgoal_cache_key,
+            subgoal_xkey,
+            parent,
+            gstack_base,
+            tainted: false,
+            had_multi_answer: false,
+            touched: SmallVec::new(),
+            touched_overflow: false,
+            subtree_classes: 0,
+        }
+    }
+
+    fn cached(
+        waiter: Waiter,
+        ans: Option<Rc<Answer>>,
+        parent: Option<Expr>,
+        gstack_base: usize,
+        touched: Option<SmallVec<[Expr; 4]>>,
+        subtree_classes: u64,
+    ) -> Self {
+        let touched_overflow = touched.is_none() && subtree_classes != 0;
+        Self {
+            waiters: vec![waiter],
+            answers: ans.into_iter().collect(),
+            subgoal_cache_key: None,
+            subgoal_xkey: None,
+            parent,
+            gstack_base,
+            tainted: false,
+            had_multi_answer: false,
+            touched: touched.unwrap_or_default(),
+            touched_overflow,
+            subtree_classes,
+        }
+    }
 }
 
 struct Search {
@@ -179,11 +257,13 @@ struct Search {
     start_searches: u64,
     hit_max_size: bool,
     result: Option<Cached>,
+    result_summary: RootSummary,
     gstack: Vec<GNode>,
     /// The generators with no instances left above the top of `gstack` (see [`GNode::pops_below`]).
     pops_top: u32,
     rstack: Vec<(CNode, Rc<Answer>)>,
     table: FxHashMap<Expr, Entry>,
+    table_classes: u64,
 }
 
 /// Placeholder free variables `_tc.i` in table keys.
@@ -249,13 +329,14 @@ impl Meta {
         if let Some(c) = self.synth.cache.get(&key).cloned() {
             return self.trace_cached(ty, c);
         }
-        if !has_outs && !self.opts.trace_meta.any_enabled() && !self.opts.trace_profiler
+        let subgoal_eligible = !has_outs && !self.opts.trace_meta.any_enabled() && !self.opts.trace_profiler
             && self.opts.canon_instances && self.cache_settings().is_some()
             && !self.st.ex.has_any_mvar(key_ty)
-            && !self.expr_has_binder(key_ty)
+            && !self.expr_has_binder(key_ty);
+        if subgoal_eligible
             && let Some(sc) = self.synth.subgoal_cache.get(&(key.0, key.1.clone(), key_ty, key.3, key.4)).cloned()
         {
-            match sc {
+            match sc.ans {
                 None => {
                     self.synth.cache.insert(key, None);
                     return self.trace_cached(ty, None);
@@ -302,8 +383,10 @@ impl Meta {
         self.allow_level_assign = true;
         let outer_hidden = self.searched_hidden.replace(false);
         self.searching += 1;
+        let mut goal_eq_ty = false;
         let r = (|| {
             let goal = if has_outs || !self.st.ex.has_any_mvar(ty) { self.preprocess_out_param(ty)? } else { ty };
+            goal_eq_ty = goal == ty;
             self.tc_main_budgeted(goal)
         })();
         self.searching -= 1;
@@ -312,7 +395,7 @@ impl Meta {
         self.allow_level_assign = old_allow;
         self.restore(saved);
         self.lazy_mvar_tys.truncate(saved_lazy);
-        let abst = r?;
+        let (abst, summary) = r?;
         let result = match &abst {
             None => None,
             Some(c) => self.apply_abstract(ty, c)?,
@@ -329,11 +412,37 @@ impl Meta {
         // whose answers later searches here reuse up to binder names: replaying its answer elsewhere would skip that.
         let nested = self.synth.searches != searches;
         if let Some(v) = cache_val {
+            let subgoal_ok = goal_eq_ty && !has_outs && (abst.is_none() || result.is_some());
+            let (sc_touched, sc_classes) = if subgoal_ok {
+                (summary.touched, summary.subtree_classes)
+            } else {
+                (None, u64::MAX)
+            };
+            if subgoal_eligible && (sc_classes != u64::MAX || sc_touched.is_some()) {
+                let skey = (key.0, key.1.clone(), key_ty, key.3, key.4);
+                if abst.is_none() {
+                    self.synth.subgoal_cache.insert(skey, CachedSubgoal {
+                        ans: None,
+                        touched: sc_touched,
+                        subtree_classes: sc_classes,
+                    });
+                } else if let (Some(res), Some(ans)) = (result, summary.ans)
+                    && ans.res.expr == res
+                    && ans.res.num_mvars == 0
+                    && ans.res.lparams.is_empty()
+                {
+                    self.synth.subgoal_cache.insert(skey, CachedSubgoal {
+                        ans: Some(ans),
+                        touched: sc_touched,
+                        subtree_classes: sc_classes,
+                    });
+                }
+            }
             if let Some(k) = xk
                 && !searched_hidden
                 && !nested
             {
-                self.xcache_put(k, &v);
+                self.xcache_put_sized(k, &v, summary.size, sc_classes);
             }
             self.synth.cache.insert(key, v);
         }
@@ -1002,7 +1111,7 @@ impl Meta {
 
     /// `SynthInstance.main`: the search under `withCurrHeartbeats`, the core budget and the typeclass one counted from
     /// its start, a runtime error inside it (a spent budget, the recursion limit) reported as Lean does.
-    fn tc_main_budgeted(&mut self, ty: Expr) -> R<Option<Cached>> {
+    fn tc_main_budgeted(&mut self, ty: Expr) -> R<(Option<Cached>, RootSummary)> {
         let now = self.heartbeats();
         let core_init = std::mem::replace(&mut self.hb.core_init, now);
         let synth_init = self.hb.synth_init.replace(now);
@@ -1162,11 +1271,117 @@ impl Meta {
         true
     }
 
-    fn tc_main(&mut self, ty: Expr) -> R<Option<Cached>> {
+    /// Canonical 2-bit bloom mask of a table key's head constant, independent of interning ids.
+    #[inline]
+    fn key_class_bit(&self, mut key: Expr) -> u64 {
+        loop {
+            match self.st.get(key) {
+                E::Pi(_, _, _, b) | E::Let(_, _, _, b, _) | E::MData(_, b) => key = b,
+                _ => break,
+            }
+        }
+        let h = match self.st.const_name(self.st.app_fn(key)) {
+            Some(n) => self.st.names.lean_hash(n).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            None => 0x517c_c1b7_2722_0a95,
+        };
+        (1u64 << (h >> 58)) | (1u64 << ((h >> 52) & 63))
+    }
+
+    fn record_touched_key(s: &mut Search, mut cur: Option<Expr>, touched_key: Expr, bit: u64) {
+        while let Some(k) = cur {
+            let Some(e) = s.table.get_mut(&k) else { break };
+            e.subtree_classes |= bit;
+            if !e.touched_overflow && !e.touched.contains(&touched_key) {
+                if e.touched.len() < 4 {
+                    e.touched.push(touched_key);
+                } else {
+                    e.touched_overflow = true;
+                }
+            }
+            cur = e.parent;
+        }
+    }
+
+    fn record_touched_subtree(s: &mut Search, mut cur: Option<Expr>, touched: Option<&[Expr]>, subtree_classes: u64) {
+        if subtree_classes == 0 && touched.is_none_or(|ts| ts.is_empty()) {
+            return;
+        }
+        while let Some(k) = cur {
+            let Some(e) = s.table.get_mut(&k) else { break };
+            e.subtree_classes |= subtree_classes;
+            match touched {
+                Some(ts) => {
+                    for &tk in ts {
+                        if !e.touched_overflow && !e.touched.contains(&tk) {
+                            if e.touched.len() < 4 {
+                                e.touched.push(tk);
+                            } else {
+                                e.touched_overflow = true;
+                            }
+                        }
+                    }
+                }
+                None if subtree_classes != 0 => {
+                    e.touched_overflow = true;
+                }
+                None => {}
+            }
+            cur = e.parent;
+        }
+    }
+
+    fn taint_ancestors(s: &mut Search, mut cur: Option<Expr>) {
+        while let Some(k) = cur {
+            let Some(e) = s.table.get_mut(&k) else { break };
+            if e.tainted {
+                break;
+            }
+            e.tainted = true;
+            e.subgoal_cache_key = None;
+            e.subgoal_xkey = None;
+            cur = e.parent;
+        }
+    }
+
+    fn mark_multi_answer(s: &mut Search, mut cur: Option<Expr>) {
+        while let Some(k) = cur {
+            let Some(e) = s.table.get_mut(&k) else { break };
+            if e.had_multi_answer {
+                break;
+            }
+            e.had_multi_answer = true;
+            cur = e.parent;
+        }
+    }
+
+    /// Record that `consumer_key` hit an already-tabled `target_key`. Every ancestor of `consumer_key` that does not
+    /// contain `target_key` in its own subtree observed external table state (cycle or earlier sibling) and cannot be
+    /// cached as a standalone answer.
+    fn on_existing_table_hit(s: &mut Search, consumer_key: Expr, target_key: Expr) {
+        let mut target_ancestors: SmallVec<[Expr; 16]> = SmallVec::new();
+        let mut cur = Some(target_key);
+        while let Some(k) = cur {
+            target_ancestors.push(k);
+            cur = s.table.get(&k).and_then(|e| e.parent);
+        }
+        let mut cur = Some(consumer_key);
+        while let Some(k) = cur {
+            if target_ancestors.contains(&k) {
+                break;
+            }
+            let Some(e) = s.table.get_mut(&k) else { break };
+            e.tainted = true;
+            e.subgoal_cache_key = None;
+            e.subgoal_xkey = None;
+            cur = e.parent;
+        }
+    }
+
+    fn tc_main(&mut self, ty: Expr) -> R<(Option<Cached>, RootSummary)> {
         let base_fvars = self.fvars.len();
         let start_searches = self.synth.searches;
         let mvar = self.new_mvar(ty, MKind::Natural);
-        let key = self.table_key(ty);
+        let root_key = self.table_key(ty);
         let base = self.save();
         let mut s = Search {
             base,
@@ -1174,13 +1389,15 @@ impl Meta {
             start_searches,
             hit_max_size: false,
             result: None,
+            result_summary: RootSummary::top_level_only(1),
             gstack: Vec::new(),
             pops_top: 0,
             rstack: Vec::new(),
             table: FxHashMap::default(),
+            table_classes: 0,
         };
         let snap = Snap::default();
-        self.new_subgoal(&mut s, snap, key, mvar, Waiter::Root)?;
+        self.new_subgoal(&mut s, snap, root_key, mvar, Waiter::Root)?;
         loop {
             crate::units::unit(crate::units::Path::Synth);
             // `checkSystem`: the typeclass budget, checked between steps.
@@ -1198,28 +1415,53 @@ impl Meta {
                 if !s.hit_max_size {
                     let can_x = !self.searched_hidden.get() && self.synth.searches == s.start_searches;
                     for entry in s.table.values_mut() {
-                        if entry.answers.is_empty() {
+                        if entry.answers.is_empty() && !entry.tainted {
+                            let (touched, subtree_classes) = if !entry.had_multi_answer {
+                                ((!entry.touched_overflow).then(|| entry.touched.clone()), entry.subtree_classes)
+                            } else {
+                                (None, u64::MAX)
+                            };
                             if let Some(skey) = entry.subgoal_cache_key.take() {
-                                self.synth.subgoal_cache.insert(skey, None);
+                                self.synth.subgoal_cache.insert(skey, CachedSubgoal {
+                                    ans: None,
+                                    touched,
+                                    subtree_classes,
+                                });
                             }
                             if can_x && self.xcache_len() < 16384
                                 && let Some(xk) = entry.subgoal_xkey.take()
                             {
-                                self.xcache_put(xk, &None);
+                                self.xcache_put_sized(xk, &None, 1, subtree_classes);
                             }
                         }
                     }
                 }
-                return Ok(None);
+                let summary = match s.table.get(&root_key) {
+                    None => RootSummary { ans: None, size: 1, touched: Some(SmallVec::new()), subtree_classes: 0 },
+                    Some(root) if !s.hit_max_size && !root.tainted && !root.had_multi_answer => RootSummary {
+                        ans: None,
+                        size: 1,
+                        touched: (!root.touched_overflow).then(|| root.touched.clone()),
+                        subtree_classes: root.subtree_classes,
+                    },
+                    Some(_) => RootSummary::top_level_only(1),
+                };
+                return Ok((None, summary));
             }
             if let Some(r) = s.result.take() {
-                return Ok(Some(r));
+                return Ok((Some(r), s.result_summary));
             }
         }
     }
 
     fn new_subgoal(&mut self, s: &mut Search, snap: Snap, key: Expr, mvar: Expr, w: Waiter) -> R<()> {
         self.goto(&s.base, &snap);
+        let parent = match &w {
+            Waiter::Root => None,
+            Waiter::Consumer(cn) => Some(cn.key),
+        };
+        let key_bit = self.key_class_bit(key);
+        Self::record_touched_key(s, parent, key, key_bit);
         let E::MVar(m) = self.st.get(mvar) else { unreachable!() };
         let mt = self.mvar_ty(m);
         let mt = self.instantiate_mvars(mt);
@@ -1249,105 +1491,101 @@ impl Meta {
                 self.synth_cache_flags(),
             );
             if let Some(hit) = self.synth.subgoal_cache.get(&skey).cloned() {
-                match hit {
-                    None => {
-                        self.lctx = saved;
-                        s.table.insert(key, Entry { waiters: vec![w], answers: Vec::new(), subgoal_cache_key: None, subgoal_xkey: None });
-                        return Ok(());
-                    }
-                    Some(cached_ans) => {
-                        let expr = self.fvars_in_context(self.lctx, cached_ans.res.expr);
-                        if self.all_fvars_in_ctx(expr, self.lctx) {
-                            let ans = if expr == cached_ans.res.expr {
-                                cached_ans
-                            } else {
-                                Rc::new(Answer {
-                                    res: Cached { expr, num_mvars: 0, lparams: Vec::new() },
-                                    ty: cached_ans.ty,
-                                    key: cached_ans.key,
-                                    size: cached_ans.size,
-                                })
-                            };
-                            self.lctx = saved;
-                            if let Waiter::Consumer(cn) = &w {
-                                s.rstack.push((cn.clone(), ans.clone()));
-                            }
-                            s.table.insert(key, Entry { waiters: vec![w], answers: vec![ans], subgoal_cache_key: None, subgoal_xkey: None });
-                            return Ok(());
-                        }
-                    }
-                }
-            } else if !self.expr_has_binder(mt) {
-                let akey_mt = self.synth_alpha_key(mt);
-                let top_key = (skey.0, skey.1.clone(), akey_mt, skey.3, skey.4);
-                if let Some(hit) = self.synth.cache.get(&top_key).cloned() {
-                    match hit {
+                let disjoint = (hit.subtree_classes != u64::MAX && (s.table_classes & hit.subtree_classes) == 0)
+                    || hit.touched.as_ref().is_some_and(|ts| ts.iter().all(|k| !s.table.contains_key(k)));
+                if disjoint {
+                    match hit.ans {
                         None => {
                             self.lctx = saved;
-                            s.table.insert(key, Entry { waiters: vec![w], answers: Vec::new(), subgoal_cache_key: None, subgoal_xkey: None });
+                            Self::record_touched_subtree(s, parent, hit.touched.as_deref(), hit.subtree_classes);
+                            s.table_classes |= key_bit;
+                            s.table.insert(key, Entry::cached(w, None, parent, s.gstack.len(), hit.touched, hit.subtree_classes));
                             return Ok(());
                         }
-                        Some(c) if c.num_mvars == 0 && c.lparams.is_empty() => {
-                            let expr = self.fvars_in_context(self.lctx, c.expr);
+                        Some(cached_ans) => {
+                            let expr = self.fvars_in_context(self.lctx, cached_ans.res.expr);
                             if self.all_fvars_in_ctx(expr, self.lctx) {
-                                let ty = self.infer(expr)?;
-                                let akey = self.synth_alpha_key(ty);
-                                let ans = Rc::new(Answer {
-                                    res: Cached { expr, num_mvars: 0, lparams: Vec::new() },
-                                    ty,
-                                    key: akey,
-                                    size: 1,
-                                });
-                                self.synth.subgoal_cache.insert(skey, Some(ans.clone()));
+                                let ans = if expr == cached_ans.res.expr {
+                                    cached_ans
+                                } else {
+                                    Rc::new(Answer {
+                                        res: Cached { expr, num_mvars: 0, lparams: Vec::new() },
+                                        ty: cached_ans.ty,
+                                        key: cached_ans.key,
+                                        size: cached_ans.size,
+                                    })
+                                };
                                 self.lctx = saved;
+                                Self::record_touched_subtree(s, parent, hit.touched.as_deref(), hit.subtree_classes);
                                 if let Waiter::Consumer(cn) = &w {
                                     s.rstack.push((cn.clone(), ans.clone()));
                                 }
-                                s.table.insert(key, Entry { waiters: vec![w], answers: vec![ans], subgoal_cache_key: None, subgoal_xkey: None });
+                                s.table_classes |= key_bit;
+                                s.table.insert(key, Entry::cached(w, Some(ans), parent, s.gstack.len(), hit.touched, hit.subtree_classes));
                                 return Ok(());
                             }
                         }
-                        _ => {}
                     }
-                } else {
+                }
+            } else {
+                if !self.expr_has_binder(mt) {
                     let xk = self.xkey(mt, own_insts.as_deref().unwrap_or(&skey.1));
+                    let mut xcache_present = false;
                     if let Some(k) = &xk
-                        && let Some(xc) = self.xcache_get_sized(k)
+                        && let Some((xc, xc_classes)) = self.xcache_get_sized(k)
                     {
-                        match xc {
-                            None => {
-                                self.synth.subgoal_cache.insert(skey, None);
-                                self.lctx = saved;
-                                s.table.insert(key, Entry { waiters: vec![w], answers: Vec::new(), subgoal_cache_key: None, subgoal_xkey: None });
-                                return Ok(());
-                            }
-                            Some((c, size)) if c.num_mvars == 0 && c.lparams.is_empty() => {
-                                let expr = self.fvars_in_context(self.lctx, c.expr);
-                                if self.all_fvars_in_ctx(expr, self.lctx) && !self.instance_check_may_assign(expr) {
-                                    let ty = self.infer(expr)?;
-                                    let akey = self.synth_alpha_key(ty);
-                                    let ans = Rc::new(Answer {
-                                        res: Cached { expr, num_mvars: 0, lparams: Vec::new() },
-                                        ty,
-                                        key: akey,
-                                        size,
+                        xcache_present = true;
+                        if xc_classes != u64::MAX && (s.table_classes & xc_classes) == 0 {
+                            let xc_touched = (xc_classes == 0).then(SmallVec::new);
+                            match xc {
+                                None => {
+                                    self.synth.subgoal_cache.insert(skey, CachedSubgoal {
+                                        ans: None,
+                                        touched: xc_touched.clone(),
+                                        subtree_classes: xc_classes,
                                     });
-                                    self.synth.subgoal_cache.insert(skey, Some(ans.clone()));
                                     self.lctx = saved;
-                                    if let Waiter::Consumer(cn) = &w {
-                                        s.rstack.push((cn.clone(), ans.clone()));
-                                    }
-                                    s.table.insert(key, Entry { waiters: vec![w], answers: vec![ans], subgoal_cache_key: None, subgoal_xkey: None });
+                                    Self::record_touched_subtree(s, parent, xc_touched.as_deref(), xc_classes);
+                                    s.table_classes |= key_bit;
+                                    s.table.insert(key, Entry::cached(w, None, parent, s.gstack.len(), xc_touched, xc_classes));
                                     return Ok(());
                                 }
+                                Some((c, size)) if c.num_mvars == 0 && c.lparams.is_empty() => {
+                                    let expr = self.fvars_in_context(self.lctx, c.expr);
+                                    if self.all_fvars_in_ctx(expr, self.lctx) && !self.instance_check_may_assign(expr) {
+                                        let ty = self.infer(expr)?;
+                                        let akey = self.synth_alpha_key(ty);
+                                        let ans = Rc::new(Answer {
+                                            res: Cached { expr, num_mvars: 0, lparams: Vec::new() },
+                                            ty,
+                                            key: akey,
+                                            size,
+                                        });
+                                        self.synth.subgoal_cache.insert(skey, CachedSubgoal {
+                                            ans: Some(ans.clone()),
+                                            touched: xc_touched.clone(),
+                                            subtree_classes: xc_classes,
+                                        });
+                                        self.lctx = saved;
+                                        Self::record_touched_subtree(s, parent, xc_touched.as_deref(), xc_classes);
+                                        if let Waiter::Consumer(cn) = &w {
+                                            s.rstack.push((cn.clone(), ans.clone()));
+                                        }
+                                        s.table_classes |= key_bit;
+                                        s.table.insert(key, Entry::cached(w, Some(ans), parent, s.gstack.len(), xc_touched, xc_classes));
+                                        return Ok(());
+                                    }
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
-                    subgoal_xkey = xk;
+                    if !xcache_present {
+                        subgoal_xkey = xk;
+                    }
                 }
+                subgoal_cache_key = Some(skey);
             }
-            subgoal_cache_key = Some(skey);
         }
         let candidates = self.trace_action(Class::Synth, |me| {
             let insts = me.get_instances_list(mt)?;
@@ -1373,12 +1611,16 @@ impl Meta {
         let (insts, levels) = candidates?;
         if insts.is_empty() {
             if let Some(skey) = subgoal_cache_key {
-                self.synth.subgoal_cache.insert(skey, None);
+                self.synth.subgoal_cache.insert(skey, CachedSubgoal {
+                    ans: None,
+                    touched: Some(SmallVec::new()),
+                    subtree_classes: 0,
+                });
             }
             if !self.searched_hidden.get() && self.synth.searches == s.start_searches && self.xcache_len() < 16384
                 && let Some(xk) = subgoal_xkey
             {
-                self.xcache_put(xk, &None);
+                self.xcache_put_sized(xk, &None, 1, 0);
             }
             return Ok(());
         }
@@ -1386,8 +1628,10 @@ impl Meta {
         if self.trace_tc {
             eprintln!("TC new goal [{}] {} ({} instances)", s.table.len(), crate::pp::pp(self, mt, 5), insts.len());
         }
+        let gstack_base = s.gstack.len();
         s.gstack.push(GNode { mvar, key, snap, insts, levels, type_has_mvars: has, pops_below: std::mem::take(&mut s.pops_top) });
-        s.table.insert(key, Entry { waiters: vec![w], answers: Vec::new(), subgoal_cache_key, subgoal_xkey });
+        s.table_classes |= key_bit;
+        s.table.insert(key, Entry::open(w, subgoal_cache_key, subgoal_xkey, parent, gstack_base));
         Ok(())
     }
 
@@ -1601,7 +1845,9 @@ impl Meta {
         let E::MVar(gm) = self.st.get(g) else { unreachable!() };
         let gt = self.mvar_ty(gm);
         let key = self.table_key(gt);
-        if let Some(entry) = s.table.get_mut(&key) {
+        if s.table.contains_key(&key) {
+            Self::on_existing_table_hit(s, cn.key, key);
+            let entry = s.table.get_mut(&key).unwrap();
             for a in entry.answers.clone() {
                 s.rstack.push((cn.clone(), a));
             }
@@ -1610,8 +1856,9 @@ impl Meta {
         }
         if let Some((ty2, transformer)) = self.remove_unused_arguments(g)? {
             let key2 = self.table_key(ty2);
-            if let Some(entry) = s.table.get(&key2) {
-                let answers: Vec<Rc<Answer>> = entry.answers.clone();
+            if s.table.contains_key(&key2) {
+                Self::on_existing_table_hit(s, cn.key, key2);
+                let answers: Vec<Rc<Answer>> = s.table.get(&key2).unwrap().answers.clone();
                 let mut transformed = Vec::new();
                 for a in answers {
                     let v = self.instantiate_mvars(a.res.expr);
@@ -1695,6 +1942,7 @@ impl Meta {
         let ty = self.mvar_ty(id);
         if cn.size as u64 >= self.opts.synth_max_size {
             s.hit_max_size = true;
+            Self::taint_ancestors(s, Some(cn.key));
             self.trace_leaf(Class::Answer, |me| {
                 crate::md!["❌️ ", me.instantiate_mvars(ty), MsgData::Line,
                     format!("(size: {} ≥ {})", cn.size, me.opts.synth_max_size)]
@@ -1713,40 +1961,93 @@ impl Meta {
         let ty = self.infer(res.expr)?;
         let key = self.synth_alpha_key(ty);
         let ans = Rc::new(Answer { res, ty, key, size: cn.size + 1 });
-        let Some(entry) = s.table.get_mut(&cn.key) else { return Ok(()) };
-        if entry.answers.iter().any(|a| a.key == ans.key) {
-            return Ok(());
-        }
-        entry.answers.push(ans.clone());
-        let cache_keys = if ans.res.num_mvars == 0 && ans.res.lparams.is_empty() && entry.answers.len() == 1 {
-            (entry.subgoal_cache_key.take(), entry.subgoal_xkey.take())
-        } else {
-            (None, None)
-        };
-        let n = entry.waiters.len();
-        for i in 0..n {
-            match &entry.waiters[i] {
-                Waiter::Root => {
-                    if ans.res.num_mvars == 0 {
-                        s.result = Some(ans.res.clone());
-                    } else {
-                        self.trace_leaf(Class::Synth, |me| {
-                            let value = me.open_abstract(&ans.res);
-                            crate::md!["skip answer containing metavariables ", value]
-                        });
-                    }
-                }
-                Waiter::Consumer(c) => s.rstack.push((c.clone(), ans.clone())),
+        let rstack_empty = s.rstack.is_empty();
+        let (is_multi, root_hit, cache_keys, meta) = {
+            let Some(entry) = s.table.get_mut(&cn.key) else { return Ok(()) };
+            if entry.answers.iter().any(|a| a.key == ans.key) {
+                return Ok(());
             }
+            entry.answers.push(ans.clone());
+            let is_multi = entry.answers.len() > 1;
+            let ground_first = !is_multi && ans.res.num_mvars == 0 && ans.res.lparams.is_empty() && !entry.tainted && !s.hit_max_size;
+            let cache_keys = if ground_first {
+                (entry.subgoal_cache_key.take(), entry.subgoal_xkey.take())
+            } else {
+                (None, None)
+            };
+            let mut root_hit = false;
+            let n = entry.waiters.len();
+            for i in 0..n {
+                match &entry.waiters[i] {
+                    Waiter::Root => {
+                        if ans.res.num_mvars == 0 {
+                            s.result = Some(ans.res.clone());
+                            root_hit = true;
+                        } else {
+                            self.trace_leaf(Class::Synth, |me| {
+                                let value = me.open_abstract(&ans.res);
+                                crate::md!["skip answer containing metavariables ", value]
+                            });
+                        }
+                    }
+                    Waiter::Consumer(c) => s.rstack.push((c.clone(), ans.clone())),
+                }
+            }
+            let meta = if ground_first && (root_hit || cache_keys.0.is_some() || cache_keys.1.is_some()) {
+                Some((
+                    entry.gstack_base,
+                    entry.had_multi_answer,
+                    (!entry.touched_overflow).then(|| entry.touched.clone()),
+                    entry.subtree_classes,
+                ))
+            } else {
+                None
+            };
+            (is_multi, root_hit, cache_keys, meta)
+        };
+        if is_multi {
+            Self::mark_multi_answer(s, Some(cn.key));
+        }
+        let reuse = meta.map(|(gstack_base, had_multi_answer, entry_touched, entry_classes)| {
+            let has_live_child_gen = s.gstack.get(gstack_base..).is_some_and(|slice| {
+                slice.iter().any(|g| {
+                    g.key != cn.key
+                        && !g.insts.is_empty()
+                        && !(self.opts.canon_instances
+                            && !g.type_has_mvars
+                            && s.table.get(&g.key).is_some_and(|e| e.answers.iter().any(|a| a.res.num_mvars == 0)))
+                })
+            });
+            if !had_multi_answer && rstack_empty && !has_live_child_gen {
+                (entry_touched, entry_classes)
+            } else {
+                (None, u64::MAX)
+            }
+        });
+        if root_hit {
+            s.result_summary = match &reuse {
+                Some((touched, subtree_classes)) => RootSummary {
+                    ans: Some(ans.clone()),
+                    size: ans.size,
+                    touched: touched.clone(),
+                    subtree_classes: *subtree_classes,
+                },
+                None => RootSummary::top_level_only(ans.size),
+            };
         }
         if (cache_keys.0.is_some() || cache_keys.1.is_some()) && self.all_fvars_below(ans.res.expr, s.base_fvars) {
+            let (touched, subtree_classes) = reuse.unwrap_or((None, u64::MAX));
             if let Some(skey) = cache_keys.0 {
-                self.synth.subgoal_cache.insert(skey, Some(ans.clone()));
+                self.synth.subgoal_cache.insert(skey, CachedSubgoal {
+                    ans: Some(ans.clone()),
+                    touched,
+                    subtree_classes,
+                });
             }
             if !self.searched_hidden.get() && self.synth.searches == s.start_searches && self.xcache_len() < 16384
                 && let Some(xk) = cache_keys.1
             {
-                self.xcache_put_sized(xk, &Some(ans.res.clone()), ans.size);
+                self.xcache_put_sized(xk, &Some(ans.res.clone()), ans.size, subtree_classes);
             }
         }
         Ok(())
@@ -1981,5 +2282,155 @@ mod tests {
         let second = abstract_sort(&mut m);
         assert_eq!(first.lparams, second.lparams);
         assert_eq!(first.expr, second.expr);
+    }
+
+    fn add_test_class(m: &mut Meta, name: &str, ty: Expr) -> (Name, Expr) {
+        use crate::{env::{Const, Kind}, info::ClassInfo};
+        let n = m.n(name);
+        m.env.push(Const { name: n, lparams: vec![], ty, kind: Kind::Axiom, unsafe_: false });
+        m.info.classes.insert(n, ClassInfo::default());
+        (n, m.st.cnst(n, &[]))
+    }
+
+    fn add_test_inst(
+        m: &mut Meta,
+        name: &str,
+        class: Name,
+        ty: Expr,
+        prio: u32,
+        synth_order: Vec<u32>,
+        keys: Vec<String>,
+    ) -> Expr {
+        use crate::{env::{Const, Kind}, info::ALWAYS, record::Record};
+        let n = m.n(name);
+        m.env.push(Const { name: n, lparams: vec![], ty, kind: Kind::Axiom, unsafe_: false });
+        let index = m.info.instances.len();
+        let record = Record::Instance {
+            name: n,
+            class: Some(class),
+            priority: prio,
+            scope: None,
+            synth_order,
+            keys,
+        };
+        assert!(m.info.add_record(&mut m.st.names, &record, ALWAYS));
+        m.index_instance_registration(index as u32);
+        m.extend_instance_view(index, false);
+        m.st.cnst(n, &[])
+    }
+
+    #[test]
+    fn cycle_tainted_subgoal_is_not_cached() {
+        let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Default::default());
+        let prop = m.st.prop();
+        let (ca, a) = add_test_class(&mut m, "CycleA", prop);
+        let (cb, b) = add_test_class(&mut m, "CycleB", prop);
+        let b_to_a = m.st.pi(Name::ANON, BI::Inst, b, a);
+        let a_to_b = m.st.pi(Name::ANON, BI::Inst, a, b);
+        let a_from_b = add_test_inst(&mut m, "a_from_b", ca, b_to_a, 1000, vec![0], vec!["const:CycleA:0".into()]);
+        let b_from_a = add_test_inst(&mut m, "b_from_a", cb, a_to_b, 1000, vec![0], vec!["const:CycleB:0".into()]);
+        let b_fallback = add_test_inst(&mut m, "b_fallback", cb, b, 500, vec![], vec!["const:CycleB:0".into()]);
+        let a_direct = add_test_inst(&mut m, "a_direct", ca, a, 500, vec![], vec!["const:CycleA:0".into()]);
+        m.prepare_instance_indexes();
+
+        let expected_a = m.st.app(a_from_b, b_fallback);
+        let expected_b = m.st.app(b_from_a, a_direct);
+        assert_eq!(m.synth_instance(a).unwrap(), Some(expected_a));
+        assert_eq!(m.synth_instance(b).unwrap(), Some(expected_b));
+        m.synth.clear_answers();
+        assert_eq!(m.synth_instance(b).unwrap(), Some(expected_b));
+    }
+
+    #[test]
+    fn cached_subgoal_skipped_when_subtree_collides_with_table() {
+        let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Default::default());
+        let prop = m.st.prop();
+        let (ce, e) = add_test_class(&mut m, "CollE", prop);
+        let (cr, r) = add_test_class(&mut m, "CollR", prop);
+        let e_to_r = m.st.pi(Name::ANON, BI::Inst, e, r);
+        let r_to_e = m.st.pi(Name::ANON, BI::Inst, r, e);
+        let _r_from_e = add_test_inst(&mut m, "r_from_e", cr, e_to_r, 1000, vec![0], vec!["const:CollR:0".into()]);
+        let r_fallback = add_test_inst(&mut m, "r_fallback", cr, r, 500, vec![], vec!["const:CollR:0".into()]);
+        let e_from_r = add_test_inst(&mut m, "e_from_r", ce, r_to_e, 1000, vec![0], vec!["const:CollE:0".into()]);
+        m.prepare_instance_indexes();
+
+        let expected_e = m.st.app(e_from_r, r_fallback);
+        assert_eq!(m.synth_instance(e).unwrap(), Some(expected_e));
+        assert_eq!(m.synth_instance(r).unwrap(), Some(r_fallback));
+        // Clear declaration-local caches so only xcache retains `E`.
+        m.synth.clear_answers();
+        assert_eq!(m.synth_instance(r).unwrap(), Some(r_fallback));
+    }
+
+    #[test]
+    fn multi_answer_subgoal_matches_cold_search_order() {
+        use crate::env::{Const, Kind};
+        let build = || {
+            let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Default::default());
+            let prop = m.st.prop();
+            let t_name = m.n("Tag");
+            m.env.push(Const { name: t_name, lparams: vec![], ty: prop, kind: Kind::Axiom, unsafe_: false });
+            let t = m.st.cnst(t_name, &[]);
+            let t1_name = m.n("t1");
+            let t2_name = m.n("t2");
+            m.env.push(Const { name: t1_name, lparams: vec![], ty: t, kind: Kind::Axiom, unsafe_: false });
+            m.env.push(Const { name: t2_name, lparams: vec![], ty: t, kind: Kind::Axiom, unsafe_: false });
+            let t1 = m.st.cnst(t1_name, &[]);
+            let t2 = m.st.cnst(t2_name, &[]);
+            let t_to_prop = m.st.pi(Name::ANON, BI::Default, t, prop);
+            let (cm, m_cls) = add_test_class(&mut m, "MultiM", t_to_prop);
+            let (cp, p_cls) = add_test_class(&mut m, "MultiP", t_to_prop);
+            let (ca, a_cls) = add_test_class(&mut m, "MultiA", prop);
+            let (cb, b_cls) = add_test_class(&mut m, "MultiB", prop);
+            let (ctop, top_cls) = add_test_class(&mut m, "MultiTop", prop);
+
+            let m_t1 = m.st.app(m_cls, t1);
+            let m_t2 = m.st.app(m_cls, t2);
+            let p_t1 = m.st.app(p_cls, t1);
+            let m1 = add_test_inst(&mut m, "m1", cm, m_t1, 500, vec![], vec!["const:MultiM:1".into(), "const:t1:0".into()]);
+            let m2 = add_test_inst(&mut m, "m2", cm, m_t2, 1000, vec![], vec!["const:MultiM:1".into(), "const:t2:0".into()]);
+            let p1 = add_test_inst(&mut m, "p1", cp, p_t1, 1000, vec![], vec!["const:MultiP:1".into(), "const:t1:0".into()]);
+
+            // a_inst : (x : Tag) -> [MultiM x] -> [MultiP x] -> MultiA
+            let x = m.n("x");
+            let b0 = m.st.bvar(0);
+            let b1 = m.st.bvar(1);
+            let m_x = m.st.app(m_cls, b0);
+            let p_x = m.st.app(p_cls, b1);
+            let a_ty = m.st.pi(Name::ANON, BI::Inst, p_x, a_cls);
+            let a_ty = m.st.pi(Name::ANON, BI::Inst, m_x, a_ty);
+            let a_ty = m.st.pi(x, BI::Implicit, t, a_ty);
+            let a_inst = add_test_inst(&mut m, "a_inst", ca, a_ty, 1000, vec![1, 2], vec!["const:MultiA:0".into()]);
+
+            // b_inst : (x : Tag) -> [MultiM x] -> MultiB
+            let b_ty = m.st.pi(Name::ANON, BI::Inst, m_x, b_cls);
+            let b_ty = m.st.pi(x, BI::Implicit, t, b_ty);
+            let b_inst = add_test_inst(&mut m, "b_inst", cb, b_ty, 1000, vec![1], vec!["const:MultiB:0".into()]);
+
+            // top_inst : [MultiA] -> [MultiB] -> MultiTop
+            let top_ty = m.st.pi(Name::ANON, BI::Inst, b_cls, top_cls);
+            let top_ty = m.st.pi(Name::ANON, BI::Inst, a_cls, top_ty);
+            let top_inst = add_test_inst(&mut m, "top_inst", ctop, top_ty, 1000, vec![0, 1], vec!["const:MultiTop:0".into()]);
+            m.prepare_instance_indexes();
+            let a_ans = m.st.apps(a_inst, &[t1, m1, p1]);
+            let b_t1 = m.st.apps(b_inst, &[t1, m1]);
+            let b_t2 = m.st.apps(b_inst, &[t2, m2]);
+            let top_t1 = m.st.apps(top_inst, &[a_ans, b_t1]);
+            (m, a_cls, b_cls, top_cls, a_ans, b_t2, top_t1)
+        };
+
+        // Cold search produces `top_inst (a_inst t1 m1 p1) (b_inst t1 m1)` because `M ?x` has `[m2, m1]` in table.
+        let (mut cold, _, _, top_cls, _, _, expected_top) = build();
+        assert_eq!(cold.synth_instance(top_cls).unwrap(), Some(expected_top));
+
+        // Warm search (both `subgoal_cache` and `xcache` populated by standalone `A` and `B`) must match cold.
+        let (mut warm, a_cls, b_cls, top_cls, expected_a, expected_b_standalone, expected_top) = build();
+        assert_eq!(warm.synth_instance(a_cls).unwrap(), Some(expected_a));
+        assert_eq!(warm.synth_instance(b_cls).unwrap(), Some(expected_b_standalone));
+        assert_eq!(warm.synth_instance(top_cls).unwrap(), Some(expected_top));
+
+        // Also test when only `xcache` is warm.
+        warm.synth.clear_answers();
+        assert_eq!(warm.synth_instance(top_cls).unwrap(), Some(expected_top));
     }
 }
