@@ -812,7 +812,7 @@ struct Binding {
     installation: Option<u32>,
 }
 
-type Bindings = im::HashMap<u32, Binding, rustc_hash::FxBuildHasher>;
+type Bindings = crate::shared::FrozenMap<u32, Binding>;
 
 impl Binding {
     fn new(module: Name, epoch: usize, installation: Option<u32>) -> Self {
@@ -853,7 +853,7 @@ struct BoundConstants {
     map: Bindings,
     /// Each binding made, with the newest constants epoch at the time: nondecreasing, as bindings at an epoch are made
     /// once it exists.
-    log: im::Vector<(usize, u32)>,
+    log: crate::shared::AppendVec<(usize, u32)>,
     /// An epoch whose environments see every binding of the map made before the log's length here.
     seen_by: (usize, usize),
     /// Recent answers of `Exts::hidden_from`: an epoch, the log's length then, and the bound names its environments do
@@ -894,8 +894,12 @@ impl BoundConstants {
     /// one they see.
     fn unseen(&self, epochs: &epochs::EpochTree, epoch0: usize, seen: usize) -> (Vec<u32>, bool) {
         // Bindings after `epoch0` were made after the log's entries at `epoch0` and before.
-        let after = self.log.binary_search_by(|&(e, _)| if e <= epoch0 { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater })
-            .unwrap_or_else(|i| i);
+        let (mut lo, mut hi) = (0, self.log.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.log.get(mid).expect("a logged binding").0 <= epoch0 { lo = mid + 1 } else { hi = mid }
+        }
+        let after = lo;
         let (by, made) = self.seen_by;
         let known = if epochs.sees(seen, by) { made } else { 0 };
         let mut from = after.max(known);
@@ -913,7 +917,7 @@ impl BoundConstants {
             for (&n, binding) in self.map.iter() { check(n, binding); }
         } else {
             let mut checked = rustc_hash::FxHashSet::default();
-            for &(_, n) in self.log.skip(from).iter() {
+            for &(_, n) in (from..self.log.len()).filter_map(|i| self.log.get(i)) {
                 if !checked.insert(n) { continue; }
                 if let Some(binding) = self.map.get(&n) { check(n, binding); }
             }
@@ -954,7 +958,8 @@ struct FindStamp {
 
 struct FindEntry {
     name: Obj<lean::Name>,
-    bindings: Bindings,
+    /// The bindings the answer was made under, boxed: the layered map is larger than the entry should be.
+    bindings: Box<Bindings>,
     gen_and_public: u64,
     value: State,
     /// The objects Lean's lookups made of `value` (`Form`), until made none.
@@ -1030,7 +1035,7 @@ impl FindMemo {
         let pub_bit = u64::from(public);
         let h = find_memo_hash(lean_rt::name::hash(typed), public);
         let gen_and_public = (generation << 1) | pub_bit;
-        let entry = FindEntry { name: typed.to_owned(), bindings: bindings.clone(), gen_and_public, value, forms: [None, None, None] };
+        let entry = FindEntry { name: typed.to_owned(), bindings: Box::new(bindings.clone()), gen_and_public, value, forms: [None, None, None] };
         let idx = if let Some(&i) = self.index.find(h, |&i| {
             let e = &self.entries[i];
             (e.gen_and_public & 1) == pub_bit && lean_rt::name::eq(e.name.borrow(), typed)
@@ -1643,6 +1648,8 @@ impl Exts {
         self.scope_seen.freeze();
         self.record_layers.freeze();
         self.layered_bases.freeze();
+        self.added_at.map.freeze();
+        self.added_at.log.freeze();
         self.epochs.freeze_for_fork();
     }
 
@@ -1673,6 +1680,8 @@ impl Exts {
         self.scope_seen.freeze();
         self.record_layers.freeze();
         self.layered_bases.freeze();
+        self.added_at.map.freeze();
+        self.added_at.log.freeze();
         self.epochs.freeze_for_fork();
     }
 
@@ -1714,6 +1723,8 @@ impl Exts {
 
     pub fn layer_for_lane(&mut self) {
         self.lane_mode = true;
+        self.added_at.map.layer_for_lane();
+        self.added_at.log.layer_for_lane();
         std::mem::forget(self.project_ext_index.take());
         self.ext_names.layer_for_lane();
         self.cached_parser_decodes.layer_for_lane();
