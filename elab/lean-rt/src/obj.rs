@@ -1229,6 +1229,12 @@ fn alloc_external_fields(kind: usize, data: usize, tag: usize) -> O {
 /// A big number (`Nat` beyond `2^63 - 1`, `Int` beyond 32 bits).
 fn alloc_mpz(v: BigInt) -> O {
     count_object();
+    let v = if leap_sys::allocator::zygote_routing() {
+        let _shared = leap_sys::allocator::enter_zygote_shared();
+        v.clone()
+    } else {
+        v
+    };
     let p = raw_alloc(std::mem::size_of::<MpzOurHeader>()) as *mut MpzOurHeader;
     // SAFETY: `p` is a fresh exclusive cell of `size_of::<MpzOurHeader>()` bytes.
     unsafe {
@@ -1381,7 +1387,11 @@ impl Obj {
         let tid = std::any::TypeId::of::<T>();
         let &(registered, _) = EXTERNAL_FINALIZERS[kind].get_or_init(|| (tid, finalize::<T>));
         assert_eq!(registered, tid, "external kind finalizer");
-        let o = alloc_external(kind, Box::into_raw(Box::new(value)) as usize, flags);
+        let data = {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+            Box::into_raw(Box::new(value)) as usize
+        };
+        let o = alloc_external(kind, data, flags);
         Obj(o, std::marker::PhantomData)
     }
     /// An `EXTERNAL_FIELDS` external object of the host's kind `kind` and word `data`, standing for a constructor of tag
