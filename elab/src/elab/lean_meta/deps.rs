@@ -246,7 +246,7 @@ mod tests {
             let key = Obj::<lean::Name>::of_str("Attribute.key");
             let entries = Obj::array([2, 3].into_iter().map(|value| {
                 let pair = Obj::ctor(0, [key.clone().erase(), Obj::scalar(value)], 0);
-                Obj::array([pair])
+                Obj::array(std::iter::once(pair))
             }));
             let args = || vec![Value::Obj(entries.clone()), Value::Obj(Obj::scalar(0))];
             let tree = rt.call_values(build, args()).unwrap().downcast::<TreeImpl<lean::Name, Any>>().unwrap();
