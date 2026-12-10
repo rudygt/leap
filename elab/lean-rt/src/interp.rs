@@ -624,6 +624,9 @@ impl<T: Copy + 'static> ChunkedOverlay<T> {
             let _priv = leap_sys::allocator::enter_zygote_private();
             (std::mem::take(&mut self.open_leaves), std::mem::take(&mut self.open_dirs))
         };
+        if leap_sys::allocator::zygote_routing() && self.root_epoch < leap_sys::allocator::publish_epoch() {
+            return;
+        }
         for (d, l) in leaves {
             if let Some(Some(OverlayDir::Open(dir))) = self.root.get_mut(d)
                 && matches!(dir[l], Some(OverlayChunk::Open(_)))

@@ -719,6 +719,7 @@ impl<H: Host> Rt<H> {
             }
             if let Some(entry) = st.lane_tables.get_mut(&m_idx)
                 && matches!(entry, SlotBuf::Open(_))
+                && (!leap_sys::allocator::zygote_routing() || st.maps_epoch == leap_sys::allocator::publish_epoch())
             {
                 let placeholder = SlotBuf::Frozen(&[]);
                 let SlotBuf::Open(b) = std::mem::replace(entry, placeholder) else { unreachable!() };

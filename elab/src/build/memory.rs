@@ -313,7 +313,7 @@ pub(super) struct Tracker {
 
 impl Tracker {
     pub fn start(out: &Path, replay: bool) -> Self {
-        Self::spawn(Recorder::new(out, replay))
+        Self::spawn(Recorder::new(out, replay), 512 * 1024)
     }
 
     /// The sampler of a lane's process just forked from the zygote, into the lane's summary: the process's private memory
@@ -325,33 +325,39 @@ impl Tracker {
             let rollup = Rollup { file_pss: c.file_rss, private: 0, anon: c.anon };
             recorder.file_pss.last.insert(pid, (rollup, Instant::now(), FILE_PSS_INTERVAL));
         }
-        Self::spawn(recorder)
+        // Use a distinct stack size from the pre-fork zygote sampler so glibc's `stack_cache`
+        // allocates a fresh stack + DTV in `lane_arena` instead of reusing a pre-freeze cached stack.
+        Self::spawn(recorder, 256 * 1024)
     }
 
-    fn spawn(mut recorder: Recorder) -> Self {
+    fn spawn(mut recorder: Recorder, stack_size: usize) -> Self {
         recorder.sample(std::process::id());
         let state = Arc::new((Mutex::new(Sampling { recorder: Some(recorder), stopping: false }), Condvar::new()));
         let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker = state.clone();
         let ready_worker = ready.clone();
-        let thread = std::thread::spawn(move || {
-            leap_sys::allocator::join_fresh_heap();
-            let _ = std::hint::black_box(Box::new(0u64));
-            ready_worker.store(true, std::sync::atomic::Ordering::Release);
-            let (lock, wake) = &*worker;
-            let mut s = lock.lock().expect("memory sampler");
-            while !s.stopping {
-                s = wake.wait_timeout(s, SAMPLE_INTERVAL).expect("memory sampler wait").0;
-                if s.stopping { break; }
-                if let Some(rec) = &mut s.recorder {
-                    rec.sample(std::process::id());
+        let thread = std::thread::Builder::new()
+            .name("leap-mem-tracker".into())
+            .stack_size(stack_size)
+            .spawn(move || {
+                leap_sys::allocator::join_fresh_heap();
+                let _ = std::hint::black_box(Box::new(0u64));
+                ready_worker.store(true, std::sync::atomic::Ordering::Release);
+                let (lock, wake) = &*worker;
+                let mut s = lock.lock().expect("memory sampler");
+                while !s.stopping {
+                    s = wake.wait_timeout(s, SAMPLE_INTERVAL).expect("memory sampler wait").0;
+                    if s.stopping { break; }
+                    if let Some(rec) = &mut s.recorder {
+                        rec.sample(std::process::id());
+                    }
                 }
-            }
-            if let Some(rec) = s.recorder.take() {
-                rec.save(None);
-                drop(rec);
-            }
-        });
+                if let Some(rec) = s.recorder.take() {
+                    rec.save(None);
+                    drop(rec);
+                }
+            })
+            .expect("spawn memory sampler thread");
         while !ready.load(std::sync::atomic::Ordering::Acquire) {
             std::thread::yield_now();
         }

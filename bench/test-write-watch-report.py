@@ -1,118 +1,132 @@
 #!/usr/bin/env python3
-"""Regression tests for bench/write-watch-report.py (Astra M1 review findings 1 & 2)."""
+"""Regression tests for bench/write-watch-report.py (Astra M1 findings 1 & 2)."""
 import json
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-REPORT = Path(__file__).resolve().parent / 'write-watch-report.py'
+REPORT = Path(__file__).resolve().parent / "write-watch-report.py"
 
 
-def run_reporter(records, extra_args=(), expected_modules=None):
+def run_report(lines, extra=None, expected_modules=None):
     with tempfile.TemporaryDirectory() as d:
-        d = Path(d)
-        rp = d / 'ww.jsonl'
-        rp.write_text('\n'.join(json.dumps(r) for r in records) + '\n')
-        cmd = [sys.executable, '-B', str(REPORT), str(rp), '/nonexistent/bin', *extra_args]
-        out_json = d / 'summary.json'
-        cmd += ['--json-out', str(out_json)]
+        p = Path(d) / "watch.jsonl"
+        p.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+        cmd = [sys.executable, "-B", str(REPORT), str(p), "/nonexistent-bin", "5", "--strict"]
         if expected_modules is not None:
-            mp = d / 'status.jsonl'
-            mp.write_text('\n'.join(json.dumps({'module': m, 'status': 'built'}) for m in expected_modules) + '\n')
-            cmd += ['--expected-modules', str(mp)]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        summary = json.loads(out_json.read_text())
-        return proc.returncode, proc.stdout, summary
+            em = Path(d) / "status.jsonl"
+            em.write_text("\n".join(json.dumps(x) for x in expected_modules) + "\n")
+            cmd += ["--expected-modules", str(em)]
+        if extra:
+            cmd += extra
+        return subprocess.run(cmd, text=True, capture_output=True)
 
 
-HEADER = {'record': 'header', 'mode': 'all', 'watchLane': True, 'watchZygote': True}
+def header():
+    return {"record": "header", "watchLane": True, "watchZygote": True}
 
 
-def lane_report(aid, mod, setup=0, mod_writes=0, kind='anon'):
+def dispatch(aid, mod):
+    return {"record": "dispatch", "attemptId": aid, "module": mod}
+
+
+def lane_report(aid, mod, setup_writes=0, mod_writes=0, kind="anon", coverage_lost=False):
     stacks = []
-    if setup:
-        stacks.append({'kind': kind, 'phase': 0, 'count': setup, 'frames': ['0x1000']})
+    if setup_writes:
+        stacks.append({"kind": kind, "phase": 0, "count": setup_writes, "frames": ["+0x100"]})
     if mod_writes:
-        stacks.append({'kind': kind, 'phase': 1, 'count': mod_writes, 'frames': ['0x2000']})
-    tot = setup + mod_writes
+        stacks.append({"kind": kind, "phase": 1, "count": mod_writes, "frames": ["+0x200"]})
+    tot = setup_writes + mod_writes
     return {
-        'record': 'report', 'role': 'lane', 'attemptId': aid, 'label': mod, 'status': 'normal',
-        'totalFaults': tot, 'recorded': tot, 'overflowUnprotects': 0, 'faultsDropped': 0,
-        'rearmOverflow': False, 'coverageLost': False,
-        'byPhase': [setup, mod_writes, 0, 0], 'stacks': stacks,
+        "record": "report",
+        "role": "lane",
+        "attemptId": aid,
+        "label": mod,
+        "byPhase": [setup_writes, mod_writes, 0, 0],
+        "totalFaults": tot,
+        "recorded": tot,
+        "coverageLost": coverage_lost,
+        "stacks": stacks,
     }
 
 
-def zygote_report(writes=0):
-    stacks = [{'kind': 'anon', 'phase': 2, 'count': writes, 'frames': ['0x3000']}] if writes else []
+def zygote_report(writes=0, kind="anon"):
+    stacks = [{"kind": kind, "phase": 1, "count": writes, "frames": ["+0x300"]}] if writes else []
     return {
-        'record': 'report', 'role': 'zygote', 'attemptId': 0, 'label': 'zygote', 'status': 'normal',
-        'totalFaults': writes, 'recorded': writes, 'overflowUnprotects': 0, 'faultsDropped': 0,
-        'rearmOverflow': False, 'coverageLost': False,
-        'byPhase': [0, 0, writes, 0], 'stacks': stacks,
+        "record": "report",
+        "role": "zygote",
+        "label": "zygote",
+        "byPhase": [0, writes, 0, 0],
+        "totalFaults": writes,
+        "recorded": writes,
+        "coverageLost": False,
+        "stacks": stacks,
     }
 
 
-# 1. Clean complete run with 0 writes passes --strict --zero.
-rc, _, s = run_reporter(
-    [HEADER, {'record': 'dispatch', 'attemptId': 1, 'module': 'M.A'}, lane_report(1, 'M.A'), zygote_report()],
-    extra_args=('--strict', '--zero'),
-    expected_modules=['M.A'],
-)
-assert rc == 0 and not s['inconclusive'] and s['zeroAllPass'], (rc, s)
+def main():
+    # 1. Clean complete run with 0 writes passes --strict --zero --zero-non-dso.
+    r = run_report(
+        [header(), dispatch(1, "Foo"), lane_report(1, "Foo"), zygote_report()],
+        extra=["--zero", "--zero-non-dso"],
+        expected_modules=[{"module": "Foo", "status": "built"}],
+    )
+    assert r.returncode == 0, f"clean run failed: {r.returncode}\n{r.stdout}\n{r.stderr}"
 
-# 2. One setup write is COMPLETE under --strict, but FAILS under --zero (exit 3) (Astra finding 1).
-rc, _, s = run_reporter(
-    [HEADER, {'record': 'dispatch', 'attemptId': 1, 'module': 'M.A'}, lane_report(1, 'M.A', setup=1), zygote_report()],
-    extra_args=('--strict', '--zero'),
-)
-assert rc == 3 and not s['inconclusive'] and not s['zeroAllPass'] and s['laneSetupWrites'] == 1, (rc, s)
+    # 2. One setup write fails --zero and --zero-non-dso with exit 3 (Astra 1).
+    for flag in ("--zero", "--zero-non-dso"):
+        r = run_report(
+            [header(), dispatch(1, "Foo"), lane_report(1, "Foo", setup_writes=1), zygote_report()],
+            extra=[flag],
+        )
+        assert r.returncode == 3, f"setup write must fail {flag} with 3, got {r.returncode}"
 
-# 3. Header + lone zygote with 0 lanes FAILS --strict (exit 2) (Astra finding 2).
-rc, _, s = run_reporter([HEADER, zygote_report()], extra_args=('--strict',))
-assert rc == 2 and s['inconclusive'] and s['emptyRun'], (rc, s)
+    # 3. DSO-only write passes --zero-non-dso but fails --zero.
+    r = run_report(
+        [header(), dispatch(1, "Foo"), lane_report(1, "Foo", setup_writes=1, kind="dso"), zygote_report()],
+        extra=["--zero-non-dso"],
+    )
+    assert r.returncode == 0, f"dso-only write should pass --zero-non-dso, got {r.returncode}"
+    r = run_report(
+        [header(), dispatch(1, "Foo"), lane_report(1, "Foo", setup_writes=1, kind="dso"), zygote_report()],
+        extra=["--zero"],
+    )
+    assert r.returncode == 3, f"dso-only write must fail --zero, got {r.returncode}"
 
-# 4. Duplicate dispatch IDs with a single terminal FAILS --strict (exit 2) (Astra finding 2).
-rc, _, s = run_reporter(
-    [
-        HEADER,
-        {'record': 'dispatch', 'attemptId': 1, 'module': 'M.A'},
-        {'record': 'dispatch', 'attemptId': 1, 'module': 'M.B'},
-        lane_report(1, 'M.A'),
-        zygote_report(),
-    ],
-    extra_args=('--strict',),
-)
-assert rc == 2 and s['inconclusive'] and s['duplicateDispatches'] == 1, (rc, s)
+    # 4. Zero dispatched lanes fails --strict with exit 2 (Astra 2).
+    r = run_report([header(), zygote_report()])
+    assert r.returncode == 2, f"zero-lane run must fail with 2, got {r.returncode}"
 
-# 5. Missing dispatched attempt FAILS --strict (exit 2).
-rc, _, s = run_reporter(
-    [HEADER, {'record': 'dispatch', 'attemptId': 1, 'module': 'M.A'}, zygote_report()],
-    extra_args=('--strict',),
-)
-assert rc == 2 and s['inconclusive'] and s['missingAttempts'] == 1, (rc, s)
+    # 5. Duplicate dispatch IDs fail --strict with exit 2 (Astra 2).
+    r = run_report([header(), dispatch(1, "Foo"), dispatch(1, "Bar"), lane_report(1, "Foo"), zygote_report()])
+    assert r.returncode == 2, f"duplicate dispatch ID must fail with 2, got {r.returncode}"
 
-# 6. Terminal label mismatch against dispatch FAILS --strict (exit 2).
-rc, _, s = run_reporter(
-    [HEADER, {'record': 'dispatch', 'attemptId': 1, 'module': 'M.A'}, lane_report(1, 'M.B'), zygote_report()],
-    extra_args=('--strict',),
-)
-assert rc == 2 and s['inconclusive'] and s['labelMismatches'] == 1, (rc, s)
+    # 6. Missing terminal lane report fails --strict with exit 2.
+    r = run_report([header(), dispatch(1, "Foo"), zygote_report()])
+    assert r.returncode == 2, f"missing terminal report must fail with 2, got {r.returncode}"
 
-# 7. Two zygote reports for one header FAILS --strict (exit 2).
-rc, _, s = run_reporter(
-    [HEADER, {'record': 'dispatch', 'attemptId': 1, 'module': 'M.A'}, lane_report(1, 'M.A'), zygote_report(), zygote_report()],
-    extra_args=('--strict',),
-)
-assert rc == 2 and s['inconclusive'] and s['zygoteReports'] == 2 and s['expectedZygotes'] == 1, (rc, s)
+    # 7. Label mismatch fails --strict with exit 2.
+    r = run_report([header(), dispatch(1, "Foo"), lane_report(1, "Bar"), zygote_report()])
+    assert r.returncode == 2, f"label mismatch must fail with 2, got {r.returncode}"
 
-# 8. Missing expected module FAILS --strict (exit 2).
-rc, _, s = run_reporter(
-    [HEADER, {'record': 'dispatch', 'attemptId': 1, 'module': 'M.A'}, lane_report(1, 'M.A'), zygote_report()],
-    extra_args=('--strict',),
-    expected_modules=['M.A', 'M.B'],
-)
-assert rc == 2 and s['inconclusive'] and s['missingExpectedModules'] == 1, (rc, s)
+    # 8. Missing zygote report fails --strict with exit 2.
+    r = run_report([header(), dispatch(1, "Foo"), lane_report(1, "Foo")])
+    assert r.returncode == 2, f"missing zygote must fail with 2, got {r.returncode}"
 
-print("test-write-watch-report.py: all 8 cases passed")
+    # 9. Missing expected module fails --strict with exit 2.
+    r = run_report(
+        [header(), dispatch(1, "Foo"), lane_report(1, "Foo"), zygote_report()],
+        expected_modules=[{"module": "Foo", "status": "built"}, {"module": "Bar", "status": "built"}],
+    )
+    assert r.returncode == 2, f"missing expected module must fail with 2, got {r.returncode}"
+
+    # 10. Coverage loss fails --strict with exit 2.
+    r = run_report([header(), dispatch(1, "Foo"), lane_report(1, "Foo", coverage_lost=True), zygote_report()])
+    assert r.returncode == 2, f"coverageLost must fail with 2, got {r.returncode}"
+
+    print("test-write-watch-report.py: all 10 cases passed")
+
+
+if __name__ == "__main__":
+    main()

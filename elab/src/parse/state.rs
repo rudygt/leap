@@ -42,9 +42,7 @@ pub struct Export {
     pub builtin: Value,
     pub modules: FxHashMap<String, Module>,
     lane_mode: bool,
-    zygote_modules: FxHashMap<String, Option<Module>>,
-    lane_modules: FxHashMap<String, Option<Module>>,
-    epoch: u64,
+    lane_modules: crate::shared::LaneMap<String, Option<Module>>,
     graph: ImportGraph,
 }
 
@@ -54,10 +52,9 @@ struct ImportGraph {
     index: FxHashMap<String, usize>,
     nodes: Vec<ImportNode>,
     lane_mode: bool,
-    lane_index: FxHashMap<String, usize>,
-    lane_nodes: Vec<ImportNode>,
-    lane_overrides: FxHashMap<usize, ImportNode>,
-    epoch: u64,
+    lane_index: crate::shared::LaneMap<String, usize>,
+    lane_nodes: crate::shared::AppendVec<ImportNode>,
+    lane_overrides: crate::shared::FrozenMap<usize, ImportNode>,
 }
 
 #[derive(Clone)]
@@ -71,21 +68,12 @@ struct ImportNode {
 impl ImportGraph {
     fn layer_for_lane(&mut self) {
         if self.lane_mode {
-            let (f0, f1, f2) = (self.lane_index.clone(), self.lane_nodes.clone(), self.lane_overrides.clone());
-            let old = (
-                std::mem::replace(&mut self.lane_index, f0),
-                std::mem::replace(&mut self.lane_nodes, f1),
-                std::mem::replace(&mut self.lane_overrides, f2),
-            );
-            std::mem::forget(old);
-        }
-        self.lane_mode = true;
-        self.epoch = leap_sys::allocator::publish_epoch();
-    }
-
-    fn ensure_epoch(&mut self) {
-        if leap_sys::allocator::in_publish_mode() && self.epoch < leap_sys::allocator::publish_epoch() {
-            self.layer_for_lane();
+            self.lane_index.layer_for_lane();
+            self.lane_nodes.layer_for_lane();
+            self.lane_overrides.layer_for_lane();
+        } else {
+            self.lane_mode = true;
+            self.lane_index.freeze_base();
         }
     }
 
@@ -121,10 +109,11 @@ impl ImportGraph {
     fn node_mut(&mut self, i: usize) -> &mut ImportNode {
         let base = self.nodes.len();
         if i >= base {
-            return &mut self.lane_nodes[i - base];
+            return self.lane_nodes.get_mut(i - base).expect("lane node");
         }
         if self.lane_mode {
-            return self.lane_overrides.entry(i).or_insert_with(|| self.nodes[i].clone());
+            let base_node = &self.nodes[i];
+            return self.lane_overrides.entry_or_insert_with(i, || base_node.clone());
         }
         &mut self.nodes[i]
     }
@@ -144,7 +133,6 @@ impl ImportGraph {
     }
 
     fn set(&mut self, name: &str, module: &Module) {
-        self.ensure_epoch();
         let i = self.intern(name);
         let imports = module.imports.iter().map(|edge| Import {
             module: self.intern(&edge.module), exported: edge.exported, all: edge.all,
@@ -207,25 +195,23 @@ impl Export {
     pub fn from_modules(builtin: Value, modules: FxHashMap<String, Module>) -> Self {
         let mut graph = ImportGraph::default();
         for (name, module) in &modules { graph.set(name, module); }
-        Self { builtin, modules, lane_mode: false, zygote_modules: FxHashMap::default(), lane_modules: FxHashMap::default(), epoch: 0, graph }
+        Self { builtin, modules, lane_mode: false, lane_modules: crate::shared::LaneMap::default(), graph }
     }
     pub fn layer_for_lane(&mut self) {
         if self.lane_mode {
-            assert!(self.zygote_modules.is_empty(), "a lane forked from a lane");
-            self.zygote_modules = std::mem::take(&mut self.lane_modules);
+            self.lane_modules.layer_for_lane();
+        } else {
+            self.lane_mode = true;
+            self.lane_modules.freeze_base();
         }
-        self.lane_mode = true;
         self.graph.layer_for_lane();
     }
     #[inline]
     pub fn get(&self, name: &str) -> Option<&Module> {
-        if self.lane_mode {
-            if let Some(entry) = self.lane_modules.get(name) {
-                return entry.as_ref();
-            }
-            if let Some(entry) = self.zygote_modules.get(name) {
-                return entry.as_ref();
-            }
+        if self.lane_mode
+            && let Some(entry) = self.lane_modules.get(name)
+        {
+            return entry.as_ref();
         }
         self.modules.get(name)
     }
@@ -253,15 +239,6 @@ impl Export {
     pub fn add(&mut self, name: String, m: Module) {
         self.graph.set(&name, &m);
         if self.lane_mode {
-            if leap_sys::allocator::in_publish_mode() {
-                let cur = leap_sys::allocator::publish_epoch();
-                if self.epoch < cur {
-                    let fresh = self.lane_modules.clone();
-                    let old = std::mem::replace(&mut self.lane_modules, fresh);
-                    std::mem::forget(old);
-                    self.epoch = cur;
-                }
-            }
             self.lane_modules.insert(name, Some(m));
         } else {
             self.modules.insert(name, m);
@@ -269,14 +246,17 @@ impl Export {
     }
     pub fn remove(&mut self, name: &str) -> Option<Module> {
         let module = if self.lane_mode {
-            let prev = self.lane_modules.insert(name.to_owned(), None);
+            let prev = self.lane_modules.get(name).cloned();
             match prev {
-                Some(opt) => opt?,
+                Some(opt) => {
+                    self.lane_modules.insert(name.to_owned(), None);
+                    opt?
+                }
                 None => {
                     if !self.modules.contains_key(name) {
-                        self.lane_modules.remove(name);
                         return None;
                     }
+                    self.lane_modules.insert(name.to_owned(), None);
                     Module::default()
                 }
             }

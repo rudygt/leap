@@ -172,7 +172,7 @@ find "$project/.lake" -name 'write-watch*.jsonl' -type f -printf '%i %p\n' | sor
 if [ -s "$out/write-watch.jsonl" ]; then
   ww_extra=()
   [ ! -s "$out/progress.jsonl" ] || ww_extra+=(--expected-modules "$out/progress.jsonl")
-  python3 -B "$repo/bench/write-watch-report.py" "$out/write-watch.jsonl" "$work/bin/leap-elab" --strict \
+  python3 -B "$repo/bench/write-watch-report.py" "$out/write-watch.jsonl" "$work/bin/leap-elab" --strict --zero-non-dso \
     "${ww_extra[@]}" --json-out "$out/write-watch-summary.json" > "$out/write-watch.txt" || status=$?
 else
   rm -f "$out/write-watch.jsonl"
@@ -186,7 +186,7 @@ steal > "$work/steal-after"
 calibrated="$calibrated $(calibrate)"
 python3 - "$out" "$side" "$shape" "$revision" "$mathlib" "$status" "$wall" "$work/before" "$work/after" "$calibrated" \
   "$work/steal-before" "$work/steal-after" "$("$repo/bench/cpu-id.sh")" <<'RESULT'
-import json, sys
+import json, re, sys
 from pathlib import Path
 out, side, shape, revision, mathlib, status, wall, before, after, calibrated, steal_before, steal_after, cpu = sys.argv[1:]
 (s0, t0), (s1, t1) = (map(int, Path(p).read_text().split()) for p in (steal_before, steal_after))
@@ -195,7 +195,8 @@ peak = [int(x) for x in (out / 'peak').read_text().split()]
 read = lambda p: {k: int(v) for k, v in (l.split() for l in Path(p).read_text().splitlines())}
 a, b = read(before), read(after)
 # The kernel's share of the CPU time the build's CPUs (0-7) spent busy, over the build and in its worst
-# 10 s / 15 s / 60 s windows, plus the zygote's CPU seconds (bench/build-cpu.py's samples, 2 s apart).
+# 10 s / 15 s / 60 s windows, plus the zygote's exact final CPU seconds (from [zygote-mem] teardown,
+# falling back to bench/build-cpu.py's last 2 s sample on older binaries).
 rows = [json.loads(l) for l in (out / 'cpu.jsonl').read_text().splitlines() if l.strip()]
 share = lambda rs: round(100 * sum(r['kernel'] for r in rs) / max(1e-9, sum(r['kernel'] + r['user'] for r in rs)), 2)
 def worst_window(rs, secs):
@@ -207,16 +208,26 @@ def worst_window(rs, secs):
             j += 1
         best = max(best, share(rs[i:j]))
     return best
+exact_zygote_cpu = None
+build_log = out / 'build.out'
+if build_log.exists():
+    for line in build_log.read_text(errors='replace').splitlines():
+        if '[zygote-mem]' in line:
+            m = re.search(r'cpu_total_s=([0-9.]+)', line)
+            if m:
+                exact_zygote_cpu = round(float(m.group(1)), 3)
 cpu_summary = {}
 if rows:
     zygote = [r for r in rows if 'zygote' in r]
+    sampled_cpu = round(zygote[-1]['zygoteUser'] + zygote[-1]['zygoteSystem'], 2) if zygote else None
     cpu_summary = {
         'kernelShare': share(rows),
         'kernelShareWorstMinute': worst_window(rows, 60.0),
         'kernelShareWorst15s': worst_window(rows, 15.0),
         'kernelShareWorst10s': worst_window(rows, 10.0),
         'kernelShareWorstSample': max(share([r]) for r in rows),
-        'zygoteCpuSeconds': round(zygote[-1]['zygoteUser'] + zygote[-1]['zygoteSystem'], 2) if zygote else None,
+        'zygoteCpuSeconds': exact_zygote_cpu if exact_zygote_cpu is not None else sampled_cpu,
+        'zygoteCpuSource': 'exact-teardown' if exact_zygote_cpu is not None else 'sampled-2s',
         'zygotePeakRss': max((r['zygoteRss'] for r in zygote), default=None),
     }
 watch_summary = {}

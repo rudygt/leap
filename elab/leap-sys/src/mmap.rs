@@ -919,6 +919,55 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
     }
 }
 
+const ZYGOTE_STR_CHUNK_SHIFT: usize = 8;
+const ZYGOTE_STR_CHUNK_LEN: usize = 1 << ZYGOTE_STR_CHUNK_SHIFT;
+const ZYGOTE_STR_CHUNK_MASK: usize = ZYGOTE_STR_CHUNK_LEN - 1;
+
+#[derive(Default)]
+struct ZygoteStrs {
+    chunks: Vec<&'static [&'static str]>,
+    tail: Vec<&'static str>,
+}
+
+impl ZygoteStrs {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        (self.chunks.len() << ZYGOTE_STR_CHUNK_SHIFT) + self.tail.len()
+    }
+
+    #[inline(always)]
+    fn get(&self, i: usize) -> &'static str {
+        let c = i >> ZYGOTE_STR_CHUNK_SHIFT;
+        if c < self.chunks.len() {
+            self.chunks[c][i & ZYGOTE_STR_CHUNK_MASK]
+        } else {
+            self.tail[i & ZYGOTE_STR_CHUNK_MASK]
+        }
+    }
+
+    fn ensure_epoch(&mut self) {
+        if self.tail.capacity() > 0 {
+            let fresh = self.tail.clone();
+            let old = std::mem::replace(&mut self.tail, fresh);
+            std::mem::forget(old);
+        }
+        if self.chunks.capacity() > 0 {
+            let fresh = self.chunks.clone();
+            let old = std::mem::replace(&mut self.chunks, fresh);
+            std::mem::forget(old);
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, s: &'static str) {
+        self.tail.push(s);
+        if self.tail.len() == ZYGOTE_STR_CHUNK_LEN {
+            let full: &'static [&'static str] = Box::leak(std::mem::take(&mut self.tail).into_boxed_slice());
+            self.chunks.push(full);
+        }
+    }
+}
+
 /// An append-only UTF-8 string table backed by [`MapVec`] byte and end-offset arrays.
 #[derive(Default)]
 pub struct StrTable {
@@ -926,7 +975,7 @@ pub struct StrTable {
     ends: MapVec<u32>,
     zygote_active: bool,
     zygote_base: usize,
-    zygote_strs: std::cell::RefCell<Vec<&'static str>>,
+    zygote_strs: std::cell::RefCell<ZygoteStrs>,
     zygote_epoch: Cell<u64>,
     lane_base: usize,
     lane_strs: std::cell::RefCell<Vec<&'static str>>,
@@ -1014,7 +1063,7 @@ impl StrTable {
             if self.lane_base > 0 && i >= self.lane_base {
                 return self.lane_strs.borrow()[i - self.lane_base];
             }
-            return self.zygote_strs.borrow()[i - self.zygote_base];
+            return self.zygote_strs.borrow().get(i - self.zygote_base);
         }
         let start = if id == 0 { 0 } else { self.ends[i - 1] } as usize;
         let end = self.ends[i] as usize;
@@ -1032,11 +1081,7 @@ impl StrTable {
                 let cur = crate::allocator::publish_epoch();
                 let mut v = self.zygote_strs.borrow_mut();
                 if self.zygote_epoch.get() < cur {
-                    if v.capacity() > 0 {
-                        let fresh = v.clone();
-                        let old = std::mem::replace(&mut *v, fresh);
-                        std::mem::forget(old);
-                    }
+                    v.ensure_epoch();
                     self.zygote_epoch.set(cur);
                 }
                 let id = (self.zygote_base + v.len()) as u32;

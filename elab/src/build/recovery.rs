@@ -424,6 +424,16 @@ struct LaneProcess {
     done: Option<std::io::PipeReader>,
 }
 
+fn self_cpu_seconds() -> (f64, f64) {
+    let Ok(stat) = fs::read_to_string("/proc/self/stat") else { return (0.0, 0.0) };
+    let Some(after_comm) = stat.rsplit_once(')').map(|(_, s)| s) else { return (0.0, 0.0) };
+    let mut fields = after_comm.split_whitespace();
+    let utime: u64 = fields.nth(11).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let stime: u64 = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let hz = leap_sys::process::clock_ticks_per_sec() as f64;
+    (utime as f64 / hz, stime as f64 / hz)
+}
+
 fn log_zygote_memory(forks: u64) {
     let (mut rss_kib, mut anon_kib) = (0u64, 0u64);
     if let Ok(status) = fs::read_to_string("/proc/self/status") {
@@ -437,10 +447,12 @@ fn log_zygote_memory(forks: u64) {
     }
     let pub_mib = leap_sys::allocator::pub_used_bytes() as f64 / (1024.0 * 1024.0);
     let priv_mib = leap_sys::allocator::priv_used_bytes() as f64 / (1024.0 * 1024.0);
+    let (cpu_user, cpu_sys) = self_cpu_seconds();
     eprintln!(
-        "[zygote-mem] forks={forks} rss_mib={:.2} anon_mib={:.2} pub_mib={pub_mib:.2} priv_mib={priv_mib:.2}",
+        "[zygote-mem] forks={forks} rss_mib={:.2} anon_mib={:.2} pub_mib={pub_mib:.2} priv_mib={priv_mib:.2} cpu_user_s={cpu_user:.3} cpu_sys_s={cpu_sys:.3} cpu_total_s={:.3}",
         rss_kib as f64 / 1024.0,
         anon_kib as f64 / 1024.0,
+        cpu_user + cpu_sys,
     );
 }
 

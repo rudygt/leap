@@ -1198,6 +1198,7 @@ impl<'a> Zygote<'a> {
             let _shared = leap_sys::allocator::enter_zygote_shared();
             self.cx.e.m.info.begin_async_restage_simp();
         }
+        self.freeze_for_fork();
         leap_sys::allocator::before_fork();
         // The helper maps what the zygote made so far, as a lane does: the zygote seals it as for a lane's fork.
         super::recovery::seal_zygote_for_fork();
@@ -1242,6 +1243,7 @@ impl<'a> Zygote<'a> {
             let _shared = leap_sys::allocator::enter_zygote_shared();
             self.cx.e.m.info.begin_async_restage_inst();
         }
+        self.freeze_for_fork();
         leap_sys::allocator::before_fork();
         // The helper maps what the zygote made so far, as a lane does: the zygote seals it as for a lane's fork.
         super::recovery::seal_zygote_for_fork();

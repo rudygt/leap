@@ -1115,7 +1115,7 @@ impl ConstantPrefix {
     }
 }
 
-const LOCAL_META_CHUNK: usize = 4096;
+const LOCAL_META_CHUNK: usize = 256;
 const LOCAL_META_MOD_MASK: u32 = 0x00FF_FFFF;
 const LOCAL_META_EAGER_MOD: u32 = LOCAL_META_MOD_MASK;
 const LOCAL_META_WIDE_LPARAMS: u32 = 0xFF;
