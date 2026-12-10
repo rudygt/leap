@@ -730,7 +730,7 @@ pub(in crate::elab) use lean_rt::obj::Root as State;
 
 /// Extension roots owned by the module environment. A realization retains the same
 /// persistent map. Replacing one entry leaves the other roots and all older views shared.
-type ExtensionStates = im::HashMap<usize, State, rustc_hash::FxBuildHasher>;
+type ExtensionStates = crate::shared::FrozenMap<usize, State>;
 
 /// Identity of the lazily built extension states visible in an environment: changes whenever any
 /// extension state is lazily materialized, updated by records or scopes, mutated in its version
@@ -2276,11 +2276,11 @@ impl BranchExtensionStates {
             if let Some(s) = rt.host.exts.base.get(&i) { base.push((i, add(s.clone()))); }
         }
         let mut current_states = Vec::new();
-        for (i, s) in realize::version_states(rt, current) { current_states.push((i, add(s))); }
+        for (i, s) in realize::version_states(rt, current).iter().map(|(&k, v)| (k, v.clone())).collect::<Vec<_>>() { current_states.push((i, add(s))); }
         let checked_is_current = checked_version == current;
         let mut checked_states = Vec::new();
         if !checked_is_current {
-            for (i, s) in realize::version_states(rt, checked_version) { checked_states.push((i, add(s))); }
+            for (i, s) in realize::version_states(rt, checked_version).iter().map(|(&k, v)| (k, v.clone())).collect::<Vec<_>>() { checked_states.push((i, add(s))); }
         }
         let local_decls = rt.local_decls();
         let refused = local_decls.refused().iter().map(|&(id, _)| id).collect();
@@ -3300,7 +3300,7 @@ pub(super) fn completed_environment<C: Core>(rt: &mut Rt<H<C>>, env0: Ref<'_>, e
     for version in [v, cv, cv0] { sync_version(rt, version)?; }
     let mut states = realize::version_states(rt, v);
     let mut changed = false;
-    for (i, s) in realize::version_states(rt, cv) {
+    for (i, s) in realize::version_states(rt, cv).iter().map(|(&k, v)| (k, v.clone())).collect::<Vec<_>>() {
         if rt.host.exts.checked_extensions.contains(&i) && states.get(&i) != Some(&s)
             && realize::version_state(rt, cv0, i).as_ref() != Some(&s) {
             states.insert(i, s);
@@ -10554,7 +10554,7 @@ pub(crate) fn own_extension_version<C: Core>(rt: &mut Rt<H<C>>, objects: &mut su
     }
     let mut states = rt.host.exts.versions[version - 1].clone();
     let result = (|| {
-        for (index, state) in rt.host.exts.versions[version - 1].clone() {
+        for (index, state) in rt.host.exts.versions[version - 1].clone().iter().map(|(&k, v)| (k, v.clone())).collect::<Vec<_>>() {
             // A state another owned version shares, or a live published base/pinned state, is lasting already.
             if objects.owned_states.contains(&state.addr())
                 || rt.host.exts.base.get(&index).is_some_and(|b| b.addr() == state.addr())

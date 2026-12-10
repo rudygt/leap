@@ -660,7 +660,7 @@ fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: boo
     let version = exts_version(env.exts())?;
     sync_version(rt, version)?;
     if version > 0 && version & FROZEN == 0 {
-        for (i, state) in rt.host.exts.versions[version - 1].clone() {
+        for (i, state) in rt.host.exts.versions[version - 1].clone().iter().map(|(&k, v)| (k, v.clone())).collect::<Vec<_>>() {
             capture_version_state(rt, &mut view.base, i, state)?;
         }
     }
@@ -678,7 +678,7 @@ fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: boo
             }
         }
     } else if checked_version != version && checked_version != 0 {
-        for (i, state) in version_states(rt, checked_version) {
+        for (i, state) in version_states(rt, checked_version).iter().map(|(&k, v)| (k, v.clone())).collect::<Vec<_>>() {
             if rt.host.exts.checked_extensions.contains(&i) {
                 capture_version_state(rt, &mut view.base, i, state)?;
             }
