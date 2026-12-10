@@ -36,6 +36,11 @@ mod units;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
+    // The transfer probe measures its own exact thread events. Leave PMU slots free
+    // for them, including while compiler subprocesses run in the same module.
+    if std::env::var_os("M3_GATE_EDGES").is_some() {
+        instr::disable();
+    }
     stack::run(command)
 }
 
