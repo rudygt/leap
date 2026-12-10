@@ -1505,7 +1505,6 @@ struct SimpRunner<'a> {
     expr_memo: FxHashMap<ObjId, Obj<Expr>>,
     visited_exprs: FxHashSet<ObjId>,
     simplified: bool,
-    has_jp: bool,
 }
 
 impl<'a> SimpRunner<'a> {
@@ -1518,7 +1517,6 @@ impl<'a> SimpRunner<'a> {
         self.ctor_discr.clear();
         self.inline_stack_occs.clear();
         self.simplified = false;
-        self.has_jp = false;
     }
 
     #[inline]
@@ -1611,9 +1609,6 @@ impl<'a> SimpRunner<'a> {
                 }
                 LcnfCodeView::Jp(c) => {
                     let fd = c.decl();
-                    if must_inline {
-                        self.fun_decl_info.insert(fd.fvar_id().to_owned(), FunDeclInfo::MustInline);
-                    }
                     stack.push(c.k());
                     cur = fd.value();
                     continue;
@@ -1633,11 +1628,6 @@ impl<'a> SimpRunner<'a> {
                     self.add_fun_occ(j.fvar_id());
                     for a in j.args().iter() {
                         self.add_arg_occ(a);
-                    }
-                }
-                LcnfCodeView::Return(r) => {
-                    if let Some(fd) = self.overlay.find_fun_decl_prime(r.fvar_id()) {
-                        self.add_fun_ho_occ(fd.borrow().fvar_id());
                     }
                 }
                 _ => {}
@@ -2008,7 +1998,6 @@ impl<'a> SimpRunner<'a> {
                     let fd = d.decl();
                     if self.used.contains(fd.fvar_id()) {
                         self.mark_used_fun_decl(rt, fd)?;
-                        self.has_jp = true;
                         code = Obj::<LcnfCode>::jp(fd.to_owned(), code);
                     } else {
                         self.overlay.erase_fun_decl(fd, true);
@@ -4092,7 +4081,6 @@ impl<'a> SimpRunner<'a> {
                     let jp_fv = jp_decl.borrow().fvar_id().to_owned();
                     let mut bound_jps = FVarSet::new();
                     let bound_code = self.code_bind_to_jmp(rt, code.borrow(), jp_fv.borrow(), &mut bound_jps)?;
-                    self.has_jp = true;
                     Ok(Obj::<LcnfCode>::jp(jp_decl, bound_code))
                 }
             }
@@ -4699,9 +4687,6 @@ impl<'a> SimpRunner<'a> {
                     if to_be_inlined {
                         self.mark_used_fun_decl(rt, decl.borrow())?;
                     }
-                    if !is_fun {
-                        self.has_jp = true;
-                    }
                     if decl.borrow().same(orig_decl) && nk.borrow().same(k) {
                         Ok(code.to_owned())
                     } else if is_fun {
@@ -5158,7 +5143,7 @@ impl<'a> SimpRunner<'a> {
             if !self.binder_renaming.is_empty() {
                 new_code = self.apply_renaming_code(new_code.borrow());
             }
-            if self.has_jp && is_jp_cases_candidate(new_code.borrow(), self.small_threshold) {
+            if is_jp_cases_candidate(new_code.borrow(), self.small_threshold) {
                 let jpc = self.flush_and_reload(rt, |rt, cc, cs, coc, cos| {
                     unwrap_est(lean_rt::calls::lcnf_simp_jp_cases(rt, new_code.clone(), cc, cs, coc, cos, Erased)?)
                 })?;
@@ -5274,7 +5259,6 @@ lean_rt::prim! {
             expr_memo: FxHashMap::default(),
             visited_exprs: FxHashSet::default(),
             simplified: false,
-            has_jp: false,
         };
         let res = runner.run(rt, decl.clone());
         match res {
