@@ -784,6 +784,38 @@ impl SimpOverlay {
 // Small pure helpers matching Lean's LCNF definitions
 // ---------------------------------------------------------------------------
 
+/// Returns `Some(accepts_const)` for Lean's built-in `ConstantFold` folders (which only fire
+/// when at least one `FVar` argument is bound to a literal — or a constructor for `Bool.decEq`,
+/// `List.toArray`, `Task.get`), or `None` for any user-registered folder.
+fn builtin_folder_accepts_const(n: Ref<'_, Name>) -> Option<bool> {
+    let NameView::Str(s) = n.view() else { return None };
+    let NameView::Str(pre) = s.pre().view() else { return None };
+    if !pre.pre().is_scalar() {
+        return None;
+    }
+    match pre.str().bytes() {
+        b"Nat" | b"UInt8" | b"UInt16" | b"UInt32" | b"UInt64" | b"USize" | b"String" | b"Char" => Some(false),
+        b"Bool" | b"List" | b"Task" => Some(true),
+        _ => None,
+    }
+}
+
+fn is_marked_borrowed_lean<C: Core>(rt: &mut Rt<MetaHost<C>>, e: Ref<'_, Expr>) -> R<bool> {
+    if let ExprView::Mdata(m) = e.view(rt)? {
+        let mut cur = m.data(rt)?;
+        while let Some((pair, tail)) = cur.uncons() {
+            if let NameView::Str(k) = pair.fst().view()
+                && k.pre().is_scalar()
+                && k.str().bytes() == b"borrowed"
+            {
+                return Ok(matches!(pair.snd().view(), lean_rt::views::DataValueView::OfBool(b) if b.v()));
+            }
+            cur = tail;
+        }
+    }
+    Ok(false)
+}
+
 fn name_is_internal(mut n: Ref<'_, Name>) -> bool {
     loop {
         match n.view() {
@@ -3097,18 +3129,7 @@ impl<'a> SimpRunner<'a> {
         if !has_li_obj.borrow().same(Ref::scalar(1)) {
             return Ok(None);
         }
-        let params = self.flush_and_reload(rt, |rt, cc, cs, coc, cos| {
-            unwrap_est(lean_rt::calls::lcnf_mk_new_params(
-                rt,
-                0,
-                decl.type_().to_owned(),
-                cc,
-                cs,
-                coc,
-                cos,
-                Erased,
-            )?)
-        })?;
+        let params = self.mk_new_params_lean(rt, decl.type_().to_owned())?;
         let mut full_args: SmallVec<[Obj<LcnfArg>; 8]> = SmallVec::with_capacity(args.len() + params.borrow().len());
         for a in args.iter() {
             full_args.push(a.to_owned());
@@ -3325,6 +3346,334 @@ impl<'a> SimpRunner<'a> {
 
     // ---- Auxiliary creators that may need type inference ----
 
+    fn arg_to_expr_lean<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, arg: Ref<'_, LcnfArg>) -> R<Obj<Expr>> {
+        match arg.view() {
+            LcnfArgView::Fvar(f) => Ok(terms::constructors::mk_fvar(f.fvar_id().to_owned())),
+            LcnfArgView::Type(t) => Ok(t.expr().to_owned()),
+            LcnfArgView::Erased => self.overlay.erased_expr(rt),
+        }
+    }
+
+    fn instantiate_rev_range_args_lean<C: Core>(
+        &mut self,
+        rt: &mut Rt<MetaHost<C>>,
+        e: Ref<'_, Expr>,
+        start: usize,
+        end: usize,
+        args: &[Obj<LcnfArg>],
+    ) -> R<Obj<Expr>> {
+        if start >= end {
+            return Ok(e.to_owned());
+        }
+        let mut exprs: SmallVec<[Obj<Expr>; 8]> = SmallVec::with_capacity(end - start);
+        for a in &args[start..end] {
+            exprs.push(self.arg_to_expr_lean(rt, a.borrow())?);
+        }
+        let refs: SmallVec<[Ref<'_, Expr>; 8]> = exprs.iter().map(|x| x.borrow()).collect();
+        terms::instantiate(rt, e, 0, &refs, true)
+    }
+
+    /// Native port of `Lean.Compiler.LCNF.InferType.Pure.inferAppTypeCore` (zero overlay flush).
+    fn infer_app_type_lean<C: Core>(
+        &mut self,
+        rt: &mut Rt<MetaHost<C>>,
+        mut f_ty: Obj<Expr>,
+        args: &[Obj<LcnfArg>],
+    ) -> R<Obj<Expr>> {
+        let mut j = 0usize;
+        for i in 0..args.len() {
+            f_ty = terms::head_beta(rt, f_ty)?;
+            if let ExprView::ForallE(f) = f_ty.borrow().view(rt)? {
+                f_ty = f.body(rt)?.to_owned();
+            } else {
+                f_ty = self.instantiate_rev_range_args_lean(rt, f_ty.borrow(), j, i, args)?;
+                f_ty = terms::head_beta(rt, f_ty)?;
+                if let ExprView::ForallE(f) = f_ty.borrow().view(rt)? {
+                    j = i;
+                    f_ty = f.body(rt)?.to_owned();
+                } else {
+                    return self.overlay.any_expr(rt);
+                }
+            }
+        }
+        f_ty = self.instantiate_rev_range_args_lean(rt, f_ty.borrow(), j, args.len(), args)?;
+        terms::head_beta(rt, f_ty)
+    }
+
+    /// Native port of `Lean.Compiler.LCNF.Code.inferType` for pure LCNF (zero overlay flush).
+    fn code_infer_type_lean<C: Core>(
+        &mut self,
+        rt: &mut Rt<MetaHost<C>>,
+        mut code: Ref<'_, LcnfCode>,
+    ) -> SimpR<Obj<Expr>> {
+        loop {
+            match code.view() {
+                LcnfCodeView::Let(c) => code = c.k(),
+                LcnfCodeView::Fun(c) => code = c.k(),
+                LcnfCodeView::Jp(c) => code = c.k(),
+                LcnfCodeView::Return(r) => {
+                    let Some(ty) = self.overlay.get_type(r.fvar_id()) else {
+                        return Err(SimpErr::BailToLean);
+                    };
+                    return Ok(ty);
+                }
+                LcnfCodeView::Jmp(j) => {
+                    let Some(f_ty) = self.overlay.get_type(j.fvar_id()) else {
+                        return Err(SimpErr::BailToLean);
+                    };
+                    let args: SmallVec<[Obj<LcnfArg>; 8]> = j.args().iter().map(|a| a.to_owned()).collect();
+                    return Ok(self.infer_app_type_lean(rt, f_ty, &args)?);
+                }
+                LcnfCodeView::Unreach(u) => return Ok(u.type_().to_owned()),
+                LcnfCodeView::Cases(c) => return Ok(c.cases().result_type().to_owned()),
+                _ => return Err(SimpErr::BailToLean),
+            }
+        }
+    }
+
+    /// Native port of `Lean.Compiler.LCNF.InferType.Pure.mkForallParams` (zero overlay flush).
+    fn mk_forall_params_lean<C: Core>(
+        &mut self,
+        rt: &mut Rt<MetaHost<C>>,
+        params: Ref<'_, Array<LcnfParam>>,
+        body_ty: Ref<'_, Expr>,
+    ) -> R<Obj<Expr>> {
+        let n = params.len();
+        if n == 0 {
+            return Ok(body_ty.to_owned());
+        }
+        let mut xs: SmallVec<[Obj<Expr>; 8]> = SmallVec::with_capacity(n);
+        for p in params.iter() {
+            xs.push(terms::constructors::mk_fvar(p.fvar_id().to_owned()));
+        }
+        let xrefs: SmallVec<[Ref<'_, Expr>; 8]> = xs.iter().map(|x| x.borrow()).collect();
+        let mut b = terms::abstract_(rt, body_ty, &xrefs)?;
+        for i in (0..n).rev() {
+            let p = params.get(i).unwrap();
+            let bn = p.binder_name().to_owned();
+            let ty = if i == 0 {
+                p.type_().to_owned()
+            } else {
+                terms::abstract_(rt, p.type_(), &xrefs[..i])?
+            };
+            b = terms::constructors::mk_binding(rt, FORALL, bn, ty, b, 0)?;
+        }
+        Ok(b)
+    }
+
+    /// Native port of `Lean.Compiler.LCNF.joinTypes?` / `joinTypes`.
+    fn join_types_opt_lean<C: Core>(
+        &mut self,
+        rt: &mut Rt<MetaHost<C>>,
+        a: Obj<Expr>,
+        b: Obj<Expr>,
+    ) -> R<Option<Obj<Expr>>> {
+        if is_lc_erased_expr(rt, a.borrow())? || is_lc_erased_expr(rt, b.borrow())? {
+            return Ok(Some(self.overlay.erased_expr(rt)?));
+        }
+        if a.borrow().same(b.borrow()) || terms::expr_eq(rt, a.borrow(), b.borrow(), true)? {
+            return Ok(Some(a));
+        }
+        let a2 = terms::head_beta(rt, a.clone())?;
+        let b2 = terms::head_beta(rt, b.clone())?;
+        let a_changed = !a.borrow().same(a2.borrow()) && !terms::expr_eq(rt, a.borrow(), a2.borrow(), true)?;
+        let b_changed = !b.borrow().same(b2.borrow()) && !terms::expr_eq(rt, b.borrow(), b2.borrow(), true)?;
+        if a_changed || b_changed {
+            return self.join_types_opt_lean(rt, a2, b2);
+        }
+        if let ExprView::Mdata(m) = a.borrow().view(rt)? {
+            let inner = m.expr(rt)?.to_owned();
+            return self.join_types_opt_lean(rt, inner, b);
+        }
+        if let ExprView::Mdata(m) = b.borrow().view(rt)? {
+            let inner = m.expr(rt)?.to_owned();
+            return self.join_types_opt_lean(rt, a, inner);
+        }
+        match (a.borrow().view(rt)?, b.borrow().view(rt)?) {
+            (ExprView::App(aa), ExprView::App(bb)) => {
+                let (af, ax) = (aa.fn_(rt)?.to_owned(), aa.arg(rt)?.to_owned());
+                let (bf, bx) = (bb.fn_(rt)?.to_owned(), bb.arg(rt)?.to_owned());
+                if let Some(jf) = self.join_types_opt_lean(rt, af, bf)?
+                    && let Some(jx) = self.join_types_opt_lean(rt, ax, bx)?
+                {
+                    Ok(Some(terms::constructors::mk_app(rt, jf, jx)?))
+                } else {
+                    Ok(Some(self.overlay.any_expr(rt)?))
+                }
+            }
+            (ExprView::ForallE(aa), ExprView::ForallE(bb)) => {
+                let (n, ad, ab) = (aa.binder_name(rt)?.to_owned(), aa.binder_type(rt)?.to_owned(), aa.body(rt)?.to_owned());
+                let (bd, bb_body) = (bb.binder_type(rt)?.to_owned(), bb.body(rt)?.to_owned());
+                if let Some(jd) = self.join_types_opt_lean(rt, ad, bd)? {
+                    let jb = self.join_types_lean(rt, ab, bb_body)?;
+                    Ok(Some(terms::constructors::mk_binding(rt, FORALL, n, jd, jb, 0)?))
+                } else {
+                    Ok(Some(self.overlay.any_expr(rt)?))
+                }
+            }
+            (ExprView::Lam(aa), ExprView::Lam(bb)) => {
+                let (n, ad, ab) = (aa.binder_name(rt)?.to_owned(), aa.binder_type(rt)?.to_owned(), aa.body(rt)?.to_owned());
+                let (bd, bb_body) = (bb.binder_type(rt)?.to_owned(), bb.body(rt)?.to_owned());
+                if let Some(jd) = self.join_types_opt_lean(rt, ad, bd)? {
+                    let jb = self.join_types_lean(rt, ab, bb_body)?;
+                    Ok(Some(terms::constructors::mk_binding(rt, LAM, n, jd, jb, 0)?))
+                } else {
+                    Ok(Some(self.overlay.any_expr(rt)?))
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn join_types_lean<C: Core>(
+        &mut self,
+        rt: &mut Rt<MetaHost<C>>,
+        a: Obj<Expr>,
+        b: Obj<Expr>,
+    ) -> R<Obj<Expr>> {
+        match self.join_types_opt_lean(rt, a, b)? {
+            Some(j) => Ok(j),
+            None => self.overlay.any_expr(rt),
+        }
+    }
+
+    /// Native port of `Lean.Compiler.LCNF.mkCasesResultType` (zero overlay flush).
+    fn mk_cases_result_type_lean<C: Core>(
+        &mut self,
+        rt: &mut Rt<MetaHost<C>>,
+        alts: Ref<'_, Array<LcnfAlt>>,
+    ) -> SimpR<Obj<Expr>> {
+        if alts.len() == 0 {
+            return Err(SimpErr::BailToLean);
+        }
+        fn alt_code<'b>(alt: Ref<'b, LcnfAlt>) -> Ref<'b, LcnfCode> {
+            match alt.view() {
+                LcnfAltView::Alt(a) => a.code(),
+                LcnfAltView::Default(a) => a.code(),
+                LcnfAltView::CtorAlt(a) => a.code(),
+            }
+        }
+        let mut res = self.code_infer_type_lean(rt, alt_code(alts.get(0).unwrap()))?;
+        for i in 1..alts.len() {
+            let next_ty = self.code_infer_type_lean(rt, alt_code(alts.get(i).unwrap()))?;
+            res = self.join_types_lean(rt, res, next_ty)?;
+        }
+        Ok(res)
+    }
+
+    /// Native port of `Lean.Compiler.LCNF.mkNewParams` (zero overlay flush).
+    fn mk_new_params_lean<C: Core>(
+        &mut self,
+        rt: &mut Rt<MetaHost<C>>,
+        mut ty: Obj<Expr>,
+    ) -> R<Obj<Array<LcnfParam>>> {
+        let mut xs: SmallVec<[Obj<Expr>; 8]> = SmallVec::new();
+        let mut ps: SmallVec<[Obj<LcnfParam>; 8]> = SmallVec::new();
+        loop {
+            if let ExprView::ForallE(f) = ty.borrow().view(rt)? {
+                let d_raw = f.binder_type(rt)?.to_owned();
+                let b_next = f.body(rt)?.to_owned();
+                let d = if xs.is_empty() {
+                    d_raw
+                } else {
+                    let xrefs: SmallVec<[Ref<'_, Expr>; 8]> = xs.iter().map(|x| x.borrow()).collect();
+                    terms::instantiate(rt, d_raw.borrow(), 0, &xrefs, true)?
+                };
+                let borrow = is_marked_borrowed_lean(rt, d.borrow())?;
+                let p = self.overlay.mk_aux_param(d, borrow);
+                xs.push(terms::constructors::mk_fvar(p.borrow().fvar_id().to_owned()));
+                ps.push(p);
+                ty = b_next;
+            } else {
+                let inst = if xs.is_empty() {
+                    ty
+                } else {
+                    let xrefs: SmallVec<[Ref<'_, Expr>; 8]> = xs.iter().map(|x| x.borrow()).collect();
+                    terms::instantiate(rt, ty.borrow(), 0, &xrefs, true)?
+                };
+                let hb = terms::head_beta(rt, inst.clone())?;
+                if !inst.borrow().same(hb.borrow()) && !terms::expr_eq(rt, inst.borrow(), hb.borrow(), true)? {
+                    xs.clear();
+                    ty = hb;
+                } else {
+                    return Ok(Obj::array_of(ps.into_iter()));
+                }
+            }
+        }
+    }
+
+    /// Native port of `Lean.Compiler.LCNF.instantiateForall` (pure, zero overlay flush).
+    fn instantiate_forall_lean<C: Core>(
+        &mut self,
+        rt: &mut Rt<MetaHost<C>>,
+        mut ty: Obj<Expr>,
+        xs: &[Obj<Expr>],
+    ) -> SimpR<Obj<Expr>> {
+        let mut j = 0usize;
+        for i in 0..xs.len() {
+            let mut cur = ty.clone();
+            if !matches!(cur.borrow().view(rt)?, ExprView::ForallE(_)) {
+                if j < i {
+                    let refs: SmallVec<[Ref<'_, Expr>; 8]> = xs[j..i].iter().map(|x| x.borrow()).collect();
+                    cur = terms::instantiate(rt, cur.borrow(), 0, &refs, true)?;
+                    j = i;
+                }
+                cur = terms::head_beta(rt, cur)?;
+            }
+            if let ExprView::ForallE(f) = cur.borrow().view(rt)? {
+                ty = f.body(rt)?.to_owned();
+            } else {
+                return Err(SimpErr::BailToLean);
+            }
+        }
+        if j < xs.len() {
+            let refs: SmallVec<[Ref<'_, Expr>; 8]> = xs[j..].iter().map(|x| x.borrow()).collect();
+            ty = terms::instantiate(rt, ty.borrow(), 0, &refs, true)?;
+        }
+        Ok(ty)
+    }
+
+    /// Native port of `Lean.Compiler.LCNF.FunDecl.etaExpand` (zero overlay flush for single-exit).
+    fn fun_decl_eta_expand_lean<C: Core>(
+        &mut self,
+        rt: &mut Rt<MetaHost<C>>,
+        decl: Obj<LcnfFunDecl>,
+    ) -> SimpR<Obj<LcnfFunDecl>> {
+        if !one_exit_point_quick(decl.borrow().value()) {
+            return self.flush_and_reload(rt, |rt, cc, cs, coc, cos| {
+                unwrap_est(lean_rt::calls::lcnf_fun_decl_eta_expand(rt, decl, cc, cs, coc, cos, Erased)?)
+            });
+        }
+        let d_ty = decl.borrow().type_().to_owned();
+        let d_params = decl.borrow().params().to_owned();
+        let d_val = decl.borrow().value().to_owned();
+        let p_fvars: SmallVec<[Obj<Expr>; 8]> = d_params
+            .borrow()
+            .iter()
+            .map(|p| terms::constructors::mk_fvar(p.fvar_id().to_owned()))
+            .collect();
+        let val_ty = self.instantiate_forall_lean(rt, d_ty.clone(), &p_fvars)?;
+        let ps_new = self.mk_new_params_lean(rt, val_ty)?;
+        let mut all_params: Vec<Obj<LcnfParam>> = Vec::with_capacity(d_params.borrow().len() + ps_new.borrow().len());
+        for p in d_params.borrow().iter() {
+            all_params.push(p.to_owned());
+        }
+        let mut xs_args: SmallVec<[Obj<LcnfArg>; 8]> = SmallVec::with_capacity(ps_new.borrow().len());
+        for p in ps_new.borrow().iter() {
+            xs_args.push(Obj::<LcnfArg>::fvar(p.fvar_id().to_owned()));
+            all_params.push(p.to_owned());
+        }
+        let new_val = self.code_bind_single_exit(rt, d_val.borrow(), &mut |this, rt, fv| {
+            let lv = Obj::<LcnfLetValue>::fvar(fv, Obj::array_of(xs_args.iter().cloned()));
+            let aux_ty = this.infer_let_value_type(rt, lv.borrow())?;
+            let aux_bn = this.overlay.mk_fresh_binder_name(this.overlay.name_x.clone());
+            let aux_decl = this.overlay.mk_let_decl(aux_bn, aux_ty, lv);
+            let aux_fv = aux_decl.borrow().fvar_id().to_owned();
+            Ok(Obj::<LcnfCode>::let_(aux_decl, Obj::<LcnfCode>::return_(aux_fv)))
+        })?;
+        Ok(self.update_fun_decl(decl.borrow(), d_ty, Obj::array_of(all_params.into_iter()), new_val))
+    }
+
     fn infer_let_value_type<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, v: Ref<'_, LcnfLetValue>) -> SimpR<Obj<Expr>> {
         match v.view() {
             LcnfLetValueView::Erased => Ok(self.overlay.erased_expr(rt)?),
@@ -3346,10 +3695,8 @@ impl<'a> SimpRunner<'a> {
                 if f.args().len() == 0 {
                     return Ok(f_ty);
                 }
-                let args = f.args().to_owned();
-                self.flush_and_reload(rt, |rt, cc, cs, coc, cos| {
-                    unwrap_est(lean_rt::calls::lcnf_infer_app_type(rt, 0, f_ty, args, cc, cs, coc, cos, Erased)?)
-                })
+                let args: SmallVec<[Obj<LcnfArg>; 8]> = f.args().iter().map(|a| a.to_owned()).collect();
+                Ok(self.infer_app_type_lean(rt, f_ty, &args)?)
             }
             LcnfLetValueView::Const(_) => {
                 let Some(e) = let_value_to_expr(rt, v)? else {
@@ -3370,16 +3717,11 @@ impl<'a> SimpRunner<'a> {
         code: Obj<LcnfCode>,
         prefix: Obj<Name>,
     ) -> SimpR<Obj<LcnfFunDecl>> {
-        let code_ty = self.flush_and_reload(rt, |rt, cc, cs, coc, cos| {
-            unwrap_est(lean_rt::calls::lcnf_code_infer_type(rt, 0, code.clone(), cc, cs, coc, cos, Erased)?)
-        })?;
+        let code_ty = self.code_infer_type_lean(rt, code.borrow())?;
         let ty = if params.borrow().len() == 0 {
             code_ty
         } else {
-            let ps = params.clone();
-            self.flush_and_reload(rt, |rt, cc, cs, coc, cos| {
-                unwrap_est(lean_rt::calls::lcnf_mk_forall_params(rt, 0, ps, code_ty.borrow(), cc, cs, coc, cos, Erased)?)
-            })?
+            self.mk_forall_params_lean(rt, params.borrow(), code_ty.borrow())?
         };
         let bn = self.overlay.mk_fresh_binder_name(prefix);
         Ok(self.overlay.mk_fun_decl(bn, ty, params, code))
@@ -3427,18 +3769,7 @@ impl<'a> SimpRunner<'a> {
                     }
                 }
                 let nalts_arr = Obj::array_of(nalts.into_iter());
-                let res_ty = self.flush_and_reload(rt, |rt, cc, cs, coc, cos| {
-                    unwrap_est(lean_rt::calls::lcnf_mk_cases_result_type(
-                        rt,
-                        0,
-                        nalts_arr.clone(),
-                        cc,
-                        cs,
-                        coc,
-                        cos,
-                        Erased,
-                    )?)
-                })?;
+                let res_ty = self.mk_cases_result_type_lean(rt, nalts_arr.borrow())?;
                 Ok(Obj::<LcnfCode>::cases(Obj::<LcnfCases>::new(
                     cs.type_name().to_owned(),
                     res_ty,
@@ -3514,18 +3845,7 @@ impl<'a> SimpRunner<'a> {
                     }
                 }
                 let nalts_arr = Obj::array_of(nalts.into_iter());
-                let res_ty = self.flush_and_reload(rt, |rt, cc, cs, coc, cos| {
-                    unwrap_est(lean_rt::calls::lcnf_mk_cases_result_type(
-                        rt,
-                        0,
-                        nalts_arr.clone(),
-                        cc,
-                        cs,
-                        coc,
-                        cos,
-                        Erased,
-                    )?)
-                })?;
+                let res_ty = self.mk_cases_result_type_lean(rt, nalts_arr.borrow())?;
                 Ok(Obj::<LcnfCode>::cases(Obj::<LcnfCases>::new(
                     cs.type_name().to_owned(),
                     res_ty,
@@ -3670,17 +3990,12 @@ impl<'a> SimpRunner<'a> {
                     simp_k(this, rt, fv)
                 })
             } else {
-                let head_arr = Obj::array_of(head_args.into_iter());
                 let f_ty = info.f_type.clone();
-                let expected_ty = self.flush_and_reload(rt, |rt, cc, cs, coc, cos| {
-                    unwrap_est(lean_rt::calls::lcnf_infer_app_type(rt, 0, f_ty, head_arr, cc, cs, coc, cos, Erased)?)
-                })?;
+                let expected_ty = self.infer_app_type_lean(rt, f_ty, &head_args)?;
                 let hb = terms::head_beta(rt, expected_ty.clone())?;
                 if matches!(hb.borrow().view(rt)?, ExprView::ForallE(_)) {
                     let aux_fun = self.mk_aux_fun_decl(rt, Obj::array_of(std::iter::empty()), code, self.overlay.name_f.clone())?;
-                    let aux_fun = self.flush_and_reload(rt, |rt, cc, cs, coc, cos| {
-                        unwrap_est(lean_rt::calls::lcnf_fun_decl_eta_expand(rt, aux_fun, cc, cs, coc, cos, Erased)?)
-                    })?;
+                    let aux_fun = self.fun_decl_eta_expand_lean(rt, aux_fun)?;
                     let aux_fv = aux_fun.borrow().fvar_id().to_owned();
                     let nk = simp_k(self, rt, aux_fv)?;
                     Ok(self.attach_code_decls(rt, &[Obj::<LcnfCodeDecl>::fun(aux_fun)], nk)?)
@@ -4339,9 +4654,7 @@ impl<'a> SimpRunner<'a> {
                 } else {
                     if is_fun && get_arrow_arity(rt, decl.borrow().type_())? > decl.borrow().params().len() {
                         decl = self.norm_fun_decl(rt, decl.borrow())?;
-                        decl = self.flush_and_reload(rt, |rt, cc, cs, coc, cos| {
-                            unwrap_est(lean_rt::calls::lcnf_fun_decl_eta_expand(rt, decl, cc, cs, coc, cos, Erased)?)
-                        })?;
+                        decl = self.fun_decl_eta_expand_lean(rt, decl)?;
                         self.mark_simplified();
                     }
                     decl = self.simp_fun_decl(rt, decl.borrow())?;
@@ -4409,6 +4722,21 @@ impl<'a> SimpRunner<'a> {
                 }
                 if let LcnfLetValueView::Const(cc) = decl.borrow().value().view()
                     && smap_contains_name(self.folders.borrow(), cc.decl_name())
+                    && {
+                        match builtin_folder_accepts_const(cc.decl_name()) {
+                            None => true,
+                            Some(accepts_const) => cc.args().iter().any(|a| {
+                                if let LcnfArgView::Fvar(f) = a.view()
+                                    && let Some(ld) = self.overlay.find_let(f.fvar_id())
+                                {
+                                    matches!(ld.value().view(), LcnfLetValueView::Lit(_))
+                                        || (accepts_const && matches!(ld.value().view(), LcnfLetValueView::Const(_)))
+                                } else {
+                                    false
+                                }
+                            }),
+                        }
+                    }
                 {
                     let d_owned = decl.clone();
                     let folders = self.folders.clone();
@@ -4543,10 +4871,7 @@ impl<'a> SimpRunner<'a> {
                                 }
                             }
                             if has_empty_ind {
-                                let k_owned = k.to_owned();
-                                let ty = self.flush_and_reload(rt, |rt, cc, cs, coc, cos| {
-                                    unwrap_est(lean_rt::calls::lcnf_code_infer_type(rt, 0, k_owned, cc, cs, coc, cos, Erased)?)
-                                })?;
+                                let ty = self.code_infer_type_lean(rt, k)?;
                                 self.overlay.erase_code(k);
                                 self.mark_simplified();
                                 alts_changed = true;
