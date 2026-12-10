@@ -31,6 +31,8 @@ unsafe extern "C" {
     safe fn leap_allocator_is_base_mimalloc(addr: usize) -> bool;
     safe fn leap_allocator_getdents64(fd: libc::c_int, buf: *mut u8, len: usize) -> isize;
     safe fn leap_allocator_list_tids(out: *mut i32, max: usize) -> usize;
+    safe fn leap_allocator_current_tid() -> i32;
+    safe fn leap_allocator_static_tls_bytes() -> usize;
     safe fn leap_allocator_page_map_base() -> usize;
     safe fn leap_allocator_prepared_start() -> usize;
     safe fn leap_allocator_prepared_end() -> usize;
@@ -48,6 +50,8 @@ static ZYGOTE_ROUTING: AtomicBool = AtomicBool::new(false);
 static IN_FORKED_LANE: AtomicBool = AtomicBool::new(false);
 static PRIV_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PRIV_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OLD_PRIV_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OLD_PRIV_END: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PUB_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PUB_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -65,6 +69,11 @@ pub fn prepared_arena() -> (usize, usize) {
 /// The `MADV_DONTFORK` user-slice span of the zygote's private heap: never mapped by any forked lane.
 pub fn private_arena() -> (usize, usize) {
     (leap_allocator_private_start(), leap_allocator_private_end())
+}
+
+/// The old zygote-private `PROT_NONE` guard span recorded in a forked lane for root validation.
+pub fn old_private_arena() -> (usize, usize) {
+    (OLD_PRIV_BASE.load(Ordering::Acquire), OLD_PRIV_END.load(Ordering::Acquire))
 }
 
 /// The zygote's publish arena as `(base, sealed_end, arena_end)`.
@@ -104,9 +113,11 @@ pub fn after_fork_parent() {
 /// In a forked child: the calling thread allocates from a heap in an arena of its own (the one its parent prepared,
 /// [`freeze_base`], or a fresh one), so that what it allocates does not copy the pages it inherited.
 pub fn after_fork() {
+    let old_lo = PRIV_BASE.swap(0, Ordering::AcqRel);
+    let old_sz = PRIV_SIZE.swap(0, Ordering::AcqRel);
+    OLD_PRIV_BASE.store(old_lo, Ordering::Release);
+    OLD_PRIV_END.store(old_lo.saturating_add(old_sz), Ordering::Release);
     ZYGOTE_ROUTING.store(false, Ordering::Relaxed);
-    PRIV_BASE.store(0, Ordering::Release);
-    PRIV_SIZE.store(0, Ordering::Release);
     IN_FORKED_LANE.store(true, Ordering::Relaxed);
     leap_allocator_after_fork();
 }
@@ -148,6 +159,16 @@ pub fn publish_epoch() -> u64 {
 /// List numeric thread IDs from `/proc/self/task` without heap/mimalloc allocations.
 pub fn list_process_tids(buf: &mut [i32]) -> usize {
     leap_allocator_list_tids(buf.as_mut_ptr(), buf.len())
+}
+
+/// Current Linux thread ID (`gettid`) without heap allocations.
+pub fn current_tid() -> i32 {
+    leap_allocator_current_tid()
+}
+
+/// Exact static TLS bytes across loaded ELF objects (`PT_TLS` `p_memsz`, rounded up to 4 KiB).
+pub fn static_tls_bytes() -> usize {
+    leap_allocator_static_tls_bytes()
 }
 
 /// Whether allocations on the current thread are currently routed to the zygote's publish arena.

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <link.h>
 #include <mimalloc.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -500,8 +501,14 @@ void leap_allocator_after_fork(void) {
     if (old_priv_base != 0 && old_priv_end > old_priv_base) {
         // Reserve the zygote-private `MADV_DONTFORK` VA hole as `PROT_NONE` in every forked lane
         // so no lane mapping can reuse those addresses and any stale pointer faults immediately.
-        (void)mmap((void*)old_priv_base, old_priv_end - old_priv_base, PROT_NONE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE, -1, 0);
+        size_t span = old_priv_end - old_priv_base;
+        void* r = mmap((void*)old_priv_base, span, PROT_NONE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE, -1, 0);
+        if (r != (void*)old_priv_base) {
+            fprintf(stderr, "leap: failed to reserve PROT_NONE guard over old priv_arena [%p..%p) (got %p)\n",
+                    (void*)old_priv_base, (void*)old_priv_end, r);
+            abort();
+        }
     }
     shared_theap = NULL;
     tls_mode = 0;
@@ -598,6 +605,33 @@ void leap_allocator_collect_default_heap(bool force) {
 // Raw `getdents64` wrapper so zygote directory scans avoid `libc::opendir`'s internal `malloc`.
 long leap_allocator_getdents64(int fd, void* buf, size_t len) {
     return syscall(SYS_getdents64, fd, buf, len);
+}
+
+// Current thread ID via raw syscall (zero heap allocations).
+int32_t leap_allocator_current_tid(void) {
+    return (int32_t)syscall(SYS_gettid);
+}
+
+static int sum_pt_tls_cb(struct dl_phdr_info* info, size_t size, void* data) {
+    (void)size;
+    size_t* total = (size_t*)data;
+    for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
+        if (info->dlpi_phdr[i].p_type == PT_TLS) {
+            size_t align = info->dlpi_phdr[i].p_align;
+            if (align < 8) align = 8;
+            size_t memsz = (info->dlpi_phdr[i].p_memsz + align - 1) & ~(align - 1);
+            *total += memsz;
+        }
+    }
+    return 0;
+}
+
+// Total static TLS size across all loaded ELF modules (PT_TLS p_memsz), rounded up to 4 KiB.
+size_t leap_allocator_static_tls_bytes(void) {
+    size_t total = 0;
+    dl_iterate_phdr(sum_pt_tls_cb, &total);
+    // Align up to page boundary with room for glibc's static TLS alignment padding.
+    return (total + 4095ULL) & ~4095ULL;
 }
 
 // Read numeric thread IDs from `/proc/self/task` using a stack buffer (zero heap/mimalloc allocations).

@@ -533,10 +533,12 @@ fn collect_excluded_intervals(state: &WatchState, state_lo: usize, state_hi: usi
     if main_alt_hi > main_alt_lo {
         ex.push((main_alt_lo, main_alt_hi));
     }
+    let tls_below = crate::allocator::static_tls_bytes();
     for fs in [current_fs_base(), MAIN_FS_BASE.load(Ordering::Acquire)] {
         if fs != 0 {
-            // Static TLS + glibc pthread TCB around `fs_base` without dropping any merged anonymous VMA.
-            ex.push((fs.saturating_sub(16 * 1024), fs.saturating_add(8 * 1024)));
+            // Exact static TLS below `fs_base` (sum of ELF `PT_TLS` `p_memsz`, page-rounded) plus
+            // 1 page at `fs_base` for glibc's `struct pthread` TCB, without dropping merged VMAs.
+            ex.push((fs.saturating_sub(tls_below), fs.saturating_add(PAGE_SIZE)));
         }
     }
     let (prepared_lo, prepared_hi) = crate::allocator::prepared_arena();
@@ -567,8 +569,6 @@ fn collect_excluded_intervals(state: &WatchState, state_lo: usize, state_hi: usi
         const PM_PAGES: usize = PM_BYTES / PAGE_SIZE;
         const SUBMAP_BYTES: usize = 0x1_0000;
         const TOP_SHIFT: usize = 29;
-        const SLICE_SHIFT: usize = 16;
-        const SUB_MASK: usize = (1 << 13) - 1;
         const HIGH_TOP_PAGE: usize = (0x4000_0000_0000usize >> TOP_SHIFT) / (PAGE_SIZE / size_of::<usize>());
         ex.push((pm_base, pm_base.saturating_add(PM_BYTES)));
 
@@ -587,8 +587,7 @@ fn collect_excluded_intervals(state: &WatchState, state_lo: usize, state_hi: usi
                         if sub != 0 {
                             let span_lo = prepared_lo.max(top << TOP_SHIFT);
                             let span_hi = prepared_hi.min((top + 1) << TOP_SHIFT);
-                            let sub_lo = ((span_lo >> SLICE_SHIFT) & SUB_MASK) * size_of::<usize>();
-                            let sub_hi = (((span_hi - 1) >> SLICE_SHIFT) & SUB_MASK + 1) * size_of::<usize>();
+                            let (sub_lo, sub_hi) = prepared_submap_slice(span_lo, span_hi);
                             ex.push((sub + sub_lo, sub + sub_hi));
                         }
                     }
@@ -612,13 +611,20 @@ fn collect_excluded_intervals(state: &WatchState, state_lo: usize, state_hi: usi
     merge_intervals(ex)
 }
 
+fn prepared_submap_slice(span_lo: usize, span_hi: usize) -> (usize, usize) {
+    const SLICE_SHIFT: usize = 16;
+    const SUB_MASK: usize = (1 << 13) - 1;
+    let sub_lo = ((span_lo >> SLICE_SHIFT) & SUB_MASK) * size_of::<usize>();
+    let sub_hi = ((((span_hi - 1) >> SLICE_SHIFT) & SUB_MASK) + 1) * size_of::<usize>();
+    (sub_lo, sub_hi)
+}
+
 fn scan_rw_vmas(exe_str: Option<&str>) -> (Vec<WatchedRange>, usize, usize) {
     let maps = std::fs::read_to_string("/proc/self/maps").expect("/proc/self/maps");
     let mut raw = Vec::with_capacity(256);
     let mut excluded_vmas = 0usize;
     let mut excluded_bytes = 0usize;
     let mut prev_dso_rw_end = 0usize;
-    let mut prev_guard_end = 0usize;
 
     for line in maps.lines() {
         let mut parts = line.split_whitespace();
@@ -634,14 +640,6 @@ fn scan_rw_vmas(exe_str: Option<&str>) -> (Vec<WatchedRange>, usize, usize) {
         };
         if perms != "rw-p" {
             prev_dso_rw_end = 0;
-            // Glibc pthread stacks (including cached stacks from earlier worker threads) and Rust's
-            // per-thread `sigaltstack` are anonymous `rw-p` VMAs immediately preceded by a 4 KiB
-            // anonymous `---p` guard page.
-            prev_guard_end = if perms == "---p" && path.is_empty() && end.saturating_sub(start) == PAGE_SIZE {
-                end
-            } else {
-                0
-            };
             continue;
         }
         let len = end.saturating_sub(start);
@@ -649,12 +647,7 @@ fn scan_rw_vmas(exe_str: Option<&str>) -> (Vec<WatchedRange>, usize, usize) {
         let is_adjacent_bss = path.is_empty() && start == prev_dso_rw_end;
         prev_dso_rw_end = if is_dso_file { end } else { 0 };
 
-        let is_guarded_thread_stack = path.is_empty() && start == prev_guard_end && len <= 16 * 1024 * 1024;
-        prev_guard_end = 0;
-
-        if is_guarded_thread_stack
-            || matches!(path, "[stack]" | "[vvar]" | "[vdso]" | "[vsyscall]" | "[vvar_vclock]")
-        {
+        if matches!(path, "[stack]" | "[vvar]" | "[vdso]" | "[vsyscall]" | "[vvar_vclock]") {
             excluded_vmas += 1;
             excluded_bytes += len;
             continue;
@@ -803,9 +796,10 @@ pub fn before_fork() {
     }
 }
 
-/// Called in the forked child lane right after `fork()`. Clears the zygote's fault counts in the
-/// child's private copy of `WatchState` while keeping the pre-fork VMA snapshot.
-pub fn in_child_reset(attempt_id: u64) {
+/// Called immediately inside `fork_process()`'s child branch (`pid == 0`) before any child setup
+/// runs, so zygote counts are cleared once at process birth and every subsequent child write fault
+/// (including during early child setup) is preserved and counted.
+pub(crate) fn on_fork_child_early() {
     let ptr = STATE_PTR.load(Ordering::Acquire);
     if ptr.is_null() {
         return;
@@ -815,12 +809,24 @@ pub fn in_child_reset(attempt_id: u64) {
     state.zygote_active.store(false, Ordering::Release);
     state.reported.store(false, Ordering::Release);
     state.rearm_overflow.store(false, Ordering::Release);
-    state.attempt_id = attempt_id;
     state.phase.store(0, Ordering::Relaxed);
     state.total_faults.store(0, Ordering::Relaxed);
     state.recorded.store(0, Ordering::Relaxed);
     state.overflow_unprotects.store(0, Ordering::Relaxed);
     state.rearm_count.store(0, Ordering::Relaxed);
+}
+
+/// Called in the forked child lane after `fork()`. Records `attempt_id` (and disarms inherited
+/// zygote protections when lane watching is off) without discarding any faults recorded since `fork()`.
+pub fn in_child_reset(attempt_id: u64) {
+    let ptr = STATE_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: freshly forked child owns its private copy of `WatchState`.
+    let state = unsafe { &mut *ptr };
+    state.zygote_active.store(false, Ordering::Release);
+    state.attempt_id = attempt_id;
     if !mode().watch_lane() {
         if state.active.swap(false, Ordering::AcqRel) {
             set_prot_ranges(state, libc::PROT_READ | libc::PROT_WRITE, "child-unprotect");
@@ -1254,5 +1260,21 @@ impl Drop for LaneReportGuard {
             self.active = false;
             finish_and_append_jsonl(&self.path, "lane", &self.label, "panic");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepared_submap_slice_precedence() {
+        // One 64 KiB slice at offset 0 of a 512 MiB span -> bytes [0, 8).
+        assert_eq!(prepared_submap_slice(0x2000_0000, 0x2001_0000), (0, 8));
+        // Full 512 MiB span -> bytes [0, 65536).
+        assert_eq!(prepared_submap_slice(0x2000_0000, 0x4000_0000), (0, 65536));
+        // Partial middle span (16 MiB = 256 slices starting at slice 100) -> [800, 2848).
+        let base = 0x2000_0000usize + (100 << 16);
+        assert_eq!(prepared_submap_slice(base, base + (256 << 16)), (800, 2848));
     }
 }
