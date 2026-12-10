@@ -205,69 +205,6 @@ fn ir_name_key_ref(orig_n: Ref<'_>) -> u128 {
     u128::from_le_bytes(hash.as_bytes()[..16].try_into().expect("blake3 16-byte prefix"))
 }
 
-const STATE_MEMO_WORDS: usize = 8; // covers extension indices 0..512
-
-/// Flat direct-indexed cache for unmodified `exts.base` states, validated in O(1) without
-/// taking any extra reference on `exts.base`, `exts.scope_log`, or `exts.versions[v - 1]`
-/// (preserving `im::HashMap` CoW and Lean FBIP exclusivity, and never pinning prior modules).
-struct StateReadMemo {
-    base_gen: u64,
-    scope_log_id: Option<crate::shared::Identity<Vec<ScopeOp>>>,
-    record_rev: usize,
-    active_scope: usize,
-    invocation: usize,
-    base_valid: bool,
-    /// Cached base states indexed by extension index (only populated after checking scope & records).
-    base_slots: Vec<Option<State>>,
-    /// Cached version summary for `version` at `versions_gen`.
-    version: usize,
-    versions_gen: u64,
-    checked_views_len: usize,
-    frozen_lsp_len: usize,
-    version_record_rev: usize,
-    version_is_plain: bool,
-    version_has_overflow: bool,
-    version_check_rec: bool,
-    version_present: [u64; STATE_MEMO_WORDS],
-}
-
-impl Default for StateReadMemo {
-    fn default() -> Self {
-        Self {
-            base_gen: u64::MAX,
-            scope_log_id: None,
-            record_rev: usize::MAX,
-            active_scope: usize::MAX,
-            invocation: usize::MAX,
-            base_valid: false,
-            base_slots: Vec::new(),
-            version: usize::MAX,
-            versions_gen: u64::MAX,
-            checked_views_len: usize::MAX,
-            frozen_lsp_len: usize::MAX,
-            version_record_rev: usize::MAX,
-            version_is_plain: false,
-            version_has_overflow: true,
-            version_check_rec: true,
-            version_present: [0; STATE_MEMO_WORDS],
-        }
-    }
-}
-
-impl StateReadMemo {
-    fn clear(&mut self) {
-        self.base_valid = false;
-        self.base_gen = u64::MAX;
-        self.scope_log_id = None;
-        self.base_slots.clear();
-        self.version = usize::MAX;
-        self.versions_gen = u64::MAX;
-        self.version_record_rev = usize::MAX;
-        self.version_present = [0; STATE_MEMO_WORDS];
-    }
-}
-
-
 enum IrOwnerSlice<'a> {
     One([ModuleId; 1]),
     Many(&'a [ModuleId]),
@@ -1143,8 +1080,6 @@ pub struct Exts {
     versions: Vec<ExtensionStates>,
     /// Monotonically incremented on every mutation to `versions` (preserving FBIP exclusivity on version maps).
     versions_gen: u64,
-    /// Flat direct-indexed read cache for unmodified `base` extension states.
-    state_read_memo: StateReadMemo,
     /// Direct-mapped cache for `Lean.isClass`.
     class_cache: maps::ClassCache,
     /// Per-extension cached imported `NameMapExtension` tables keyed by imported-entries array identity.
@@ -1668,7 +1603,6 @@ impl Exts {
         self.pinned_catch_ups.clear();
         self.checked_env = None;
         self.find_memo.clear();
-        self.state_read_memo.clear();
         self.class_cache.clear();
         crate::shared::clear_map(&mut self.name_map_ext_cache);
         self.dep_fn_ids.clear();
@@ -8593,7 +8527,6 @@ fn forget_states<C: Core>(rt: &mut Rt<H<C>>) {
     rt.host.exts.scope_log.clear();
     rt.host.exts.scope_seen.clear();
     rt.host.exts.base.clear();
-    rt.host.exts.state_read_memo.clear();
     rt.host.exts.class_cache.clear();
     crate::shared::clear_map(&mut rt.host.exts.name_map_ext_cache);
     rt.host.exts.not_regular_init_key = None;
@@ -10709,54 +10642,6 @@ lean_rt::prim! {
     }
 }
 
-#[inline]
-fn ensure_state_memo_version(exts: &mut Exts, v: usize, active: usize, now: usize) {
-    let cv_len = exts.checked_views.len();
-    let fl_len = exts.frozen_lsp_versions.len();
-    let m = &mut exts.state_read_memo;
-    if m.version == v
-        && m.versions_gen == exts.versions_gen
-        && m.version_record_rev == now
-        && m.active_scope == active
-        && m.checked_views_len == cv_len
-        && m.frozen_lsp_len == fl_len
-    {
-        return;
-    }
-    m.version = v;
-    m.versions_gen = exts.versions_gen;
-    m.version_record_rev = now;
-    m.checked_views_len = cv_len;
-    m.frozen_lsp_len = fl_len;
-    m.version_present = [0; STATE_MEMO_WORDS];
-    m.version_has_overflow = false;
-    m.version_check_rec = false;
-    if v & (1 << 63) != 0
-        || (v != 0 && cv_len != 0 && exts.checked_views.contains_key(&v))
-        || (v != 0 && fl_len != 0 && exts.frozen_lsp_versions.contains(&v))
-    {
-        m.version_is_plain = false;
-        return;
-    }
-    if v != 0 {
-        let scope = exts.version_scopes[v - 1];
-        if scope != 0 && scope != active {
-            m.version_is_plain = false;
-            return;
-        }
-        m.version_check_rec = scope == active && exts.version_records[v - 1].earliest < now;
-        for &k in exts.versions[v - 1].keys() {
-            let word = k >> 6;
-            if word < STATE_MEMO_WORDS {
-                m.version_present[word] |= 1u64 << (k & 63);
-            } else {
-                m.version_has_overflow = true;
-            }
-        }
-    }
-    m.version_is_plain = true;
-}
-
 /// Peek `(smap.field1().addr(), smap.field2().addr())` of a `SimplePersistentEnvExtension` whose state's field 0
 /// is an `SMap` (`classExtension`), without invoking `with_simple_state` when fast-cached.
 #[inline]
@@ -10778,35 +10663,6 @@ fn with_env_state_fast<C: Core, T>(
 ) -> Option<T> {
     let i = ext_idx(ext_base);
     let now = super::record_revision();
-    let exts = &mut rt.host.exts;
-    let active = exts.realizations.active();
-    let invocation = exts.realizations.invocation();
-    let base_gen = exts.base.generation();
-    let base_ok = exts.retired.is_empty()
-        && exts.state_read_memo.base_valid
-        && exts.state_read_memo.record_rev == now
-        && exts.state_read_memo.active_scope == active
-        && exts.state_read_memo.invocation == invocation
-        && exts.state_read_memo.base_gen == base_gen
-        && exts.state_read_memo.scope_log_id.as_ref().is_some_and(|id| id.is(&exts.scope_log));
-    if base_ok {
-        ensure_state_memo_version(exts, v, active, now);
-        let m = &exts.state_read_memo;
-        if m.version_is_plain && !m.version_has_overflow {
-            let word = i >> 6;
-            if word < STATE_MEMO_WORDS {
-                if (m.version_present[word] & (1u64 << (i & 63))) == 0 {
-                    if let Some(Some(s)) = m.base_slots.get(i) {
-                        return Some(f(s.ref_handle()));
-                    }
-                } else if (!m.version_check_rec || exts.version_records[v - 1].of(i) >= now)
-                    && let Some(s) = exts.versions[v - 1].get(&i)
-                {
-                    return Some(f(s.ref_handle()));
-                }
-            }
-        }
-    }
     {
         let exts = &rt.host.exts;
         while v != 0 && !exts.checked_views.is_empty() {
@@ -10829,7 +10685,7 @@ fn with_env_state_fast<C: Core, T>(
         if v != 0 {
             let scope = exts.version_scopes[v - 1];
             if let Some(s) = exts.versions[v - 1].get(&i) {
-                if scope == active
+                if scope == exts.realizations.active()
                     && exts.version_records[v - 1].earliest < now
                     && exts.version_records[v - 1].of(i) < now
                 {
@@ -10837,7 +10693,7 @@ fn with_env_state_fast<C: Core, T>(
                 }
                 return Some(f(s.ref_handle()));
             }
-            if scope != 0 && scope != active {
+            if scope != 0 && scope != exts.realizations.active() {
                 return None;
             }
         }
@@ -10848,42 +10704,17 @@ fn with_env_state_fast<C: Core, T>(
     if pending_records(rt, i) {
         return None;
     }
-    let s = rt.host.exts.base.get(&i)?.clone();
+    let s = rt.host.exts.base.get(&i)?;
     if let Some(epoch) = retired_epoch
         && !rt.host.exts.retired.is_empty()
         && rt.host.exts.applied.contains_key(&i)
     {
         let exts = &rt.host.exts;
         let (from, made, view) = exts.retired_views.get(&(i, epoch))?;
-        if *from == s && *made == exts.retired_revision {
+        if from == s && *made == exts.retired_revision {
             return Some(f(view.ref_handle()));
         }
         return None;
-    }
-    // Populate `state_read_memo` for unmodified base reads when `retired` is empty.
-    if rt.host.exts.retired.is_empty() && i < STATE_MEMO_WORDS * 64 {
-        let exts = &mut rt.host.exts;
-        let base_gen = exts.base.generation();
-        let m = &mut exts.state_read_memo;
-        if !m.base_valid
-            || m.record_rev != now
-            || m.active_scope != active
-            || m.invocation != invocation
-            || m.base_gen != base_gen
-            || !m.scope_log_id.as_ref().is_some_and(|id| id.is(&exts.scope_log))
-        {
-            m.base_slots.fill(None);
-            m.base_gen = base_gen;
-            m.scope_log_id = Some(Shared::identity(&exts.scope_log));
-            m.record_rev = now;
-            m.active_scope = active;
-            m.invocation = invocation;
-            m.base_valid = true;
-        }
-        if m.base_slots.len() <= i {
-            m.base_slots.resize(i + 1, None);
-        }
-        m.base_slots[i] = Some(s.clone());
     }
     Some(f(s.ref_handle()))
 }
