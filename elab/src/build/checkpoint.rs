@@ -465,6 +465,7 @@ pub(super) struct Zygote<'a> {
 
 struct PendingKernelRestage {
     number: usize,
+    worker_pid: u32,
     image: std::path::PathBuf,
     replayed_bytes: u64,
     snapshot_sections: Vec<(u32, crate::artifact::Hash)>,
@@ -792,8 +793,14 @@ impl<'a> Zygote<'a> {
             let _ = kernel.drain_ready();
         }
         if let Some(pending) = &self.pending_kernel_restage {
+            let current_pid = self.cx.e.m.kernel.as_ref().and_then(|k| k.worker_pid());
             let err_path = pending.image.with_extension("err");
-            if err_path.exists() {
+            if current_pid != Some(pending.worker_pid) {
+                let pending = self.pending_kernel_restage.take().unwrap();
+                let _ = fs::remove_file(&err_path);
+                let _ = fs::remove_file(pending.image.with_extension("tmp"));
+                let _ = fs::remove_file(&pending.image);
+            } else if err_path.exists() {
                 let pending = self.pending_kernel_restage.take().unwrap();
                 let msg = fs::read_to_string(&err_path).unwrap_or_else(|_| "unknown error".into());
                 let _ = fs::remove_file(&err_path);
@@ -997,11 +1004,13 @@ impl<'a> Zygote<'a> {
         let number = self.restages;
         let image = self.root.join(format!("kernel-{number}.image"));
         let start = (crate::instr::count_with_workers(), crate::instr::cycles_with_workers());
+        let Some(worker_pid) = kernel.worker_pid() else { return };
         let snapshot_replayed_len = self.cx.e.m.kernel_replayed.len();
         match kernel.start_restage(&image) {
             Ok(snapshot_sections) => {
                 self.pending_kernel_restage = Some(PendingKernelRestage {
                     number,
+                    worker_pid,
                     image,
                     replayed_bytes: replayed,
                     snapshot_sections,
@@ -1254,10 +1263,28 @@ impl<'a> Zygote<'a> {
         }
     }
 
+    /// Wait for an in-flight kernel restage when `LEAP_KERNEL_RESTAGE_BYTES` explicitly requests restaging so tests
+    /// that lower the threshold fork importers from the restaged worker.
+    fn wait_pending_kernel_restage(&mut self) {
+        while let Some(pending) = &self.pending_kernel_restage {
+            let err_path = pending.image.with_extension("err");
+            let alive = self.cx.e.m.kernel.as_mut()
+                .is_some_and(|k| k.worker_pid() == Some(pending.worker_pid) && k.alive());
+            if pending.image.exists() || err_path.exists() || !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.poll_restages();
+    }
+
     /// Open a session of the zygote's kernel, which holds the dependencies and the modules it installed, for lane
     /// `lane`'s next process: the abstract socket the session listens on and its endpoint; none when the build has no
     /// kernel.
     pub(super) fn fork_kernel(&mut self, lane: usize) -> Option<(String, crate::kernel::worker::EndpointId)> {
+        if self.pending_kernel_restage.is_some() && std::env::var_os("LEAP_KERNEL_RESTAGE_BYTES").is_some() {
+            self.wait_pending_kernel_restage();
+        }
         self.cx.e.m.kernel_lane_extra.clear();
         self.kernels += 1;
         let name = format!("leap-kernel-{}-{lane}-{}", std::process::id(), self.kernels);

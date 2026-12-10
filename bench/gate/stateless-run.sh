@@ -339,9 +339,10 @@ EOF
         [ "$ref" = mathlib ] || { paths+=("verif-elab/${ref}-env" "parse/stock/${ref}/export.jsonl"); }
         # The comparison with stock reads CompPoly's packages for every workspace (mathlib-compare.sh's sources: the
         # shared Mathlib pin and its packages' revisions).
-        paths+=(projects/CompPoly/.lake/packages)
+        # dependencies.py reads CompPoly's LEAN_PATH (stock's toolchain) before any build.
+        paths+=(projects/CompPoly/.lake/packages verif-elab/comppoly-env/lean-path.txt)
         if [ "$shared_ml" = 1 ]; then
-          paths+=(term-elab/mathlib-modules term-elab/meta verif-elab/comppoly-env/lean-path.txt)
+          paths+=(term-elab/mathlib-modules term-elab/meta)
         fi
         # Stream workspace + references excluding bulky .lake/build trees
         tar -C "$src" --exclude='*/.lake/build' --exclude='.lake/build' -cf - "${paths[@]}" \

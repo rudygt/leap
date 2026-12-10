@@ -1684,6 +1684,7 @@ pub(super) fn install_dependencies(cx: &mut Cx, image: &DependencyImage) {
         .unwrap_or_else(|e| panic!("loading the dependencies' kernel image: {e}"));
     cx.e.m.root_kernels.sources.image = Some((path, image.sections.clone()));
     cx.e.m.root_kernels.sources.partial_axioms = cx.artifacts.partial_axioms().to_vec();
+    cx.e.m.root_kernels.sources.trust_log = cx.e.m.kernel.as_ref().and_then(|k| k.trust_log_path().map(std::path::Path::to_path_buf));
 }
 
 /// Load the bootstrap set's declarations into a separate expression store and environment sharing `names`,

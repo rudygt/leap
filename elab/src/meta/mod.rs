@@ -1877,7 +1877,7 @@ pub struct Meta {
     /// other declarations may depend on.
     found: Found,
     /// Direct-mapped hits for the current declaration's dependency set.
-    recent_finds: [std::cell::Cell<Name>; 256],
+    recent_finds: Box<[std::cell::Cell<Name>; 1024]>,
     /// 1024-slot cache for `seen_form_with_kind::<false>`: `(name, gen, packed_result)`.
     /// Validated in O(1) against `(env.revision, env.len, env.kernel_only_len, modules.seen_stamp, visible_id, view_flags)`.
     pub(super) seen_cache_stamp: std::cell::Cell<(usize, usize, usize, u64, u64, u8)>,
@@ -2123,7 +2123,7 @@ impl Meta {
             fvbound: fvbound::FvBound::default(),
             memo_pool: mpool::MemoPool::default(),
             found: Default::default(),
-            recent_finds: [const { std::cell::Cell::new(Name::ANON) }; 256],
+            recent_finds: vec![std::cell::Cell::new(Name::ANON); 1024].into_boxed_slice().try_into().unwrap(),
             seen_cache_stamp: std::cell::Cell::new((usize::MAX, 0, 0, 0, 0, 0)),
             seen_cache_gen: std::cell::Cell::new(0),
             seen_cache: vec![std::cell::Cell::new(0); 4096].into_boxed_slice().try_into().unwrap(),
@@ -2198,7 +2198,7 @@ impl Meta {
         self.zeta_tracked = None;
         *self.synth = synth::State::default();
         self.found = Default::default();
-        for slot in &self.recent_finds { slot.set(Name::ANON); }
+        for slot in self.recent_finds.iter() { slot.set(Name::ANON); }
         self.fvbound.clear();
         self.st.ex.rewind();
         self.st.lv.rewind();
@@ -2341,16 +2341,22 @@ impl Meta {
         Some(Resolved::Indexed { i, axiom })
     }
 
-    #[inline]
+    #[inline(always)]
     fn note_find(&self, n: Name) {
-        let slot = &self.recent_finds[(n.0 & 255) as usize];
+        let slot = &self.recent_finds[(n.0.wrapping_mul(0x9E37_79B9) >> 22) as usize];
         if slot.get() != n {
             slot.set(n);
-            let mut found = self.found.borrow_mut();
-            let mut x = n;
-            while x != Name::ANON && found.names.insert(x) {
-                x = self.st.names.prefix(x);
-            }
+            self.note_find_miss(n);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_find_miss(&self, n: Name) {
+        let mut found = self.found.borrow_mut();
+        let mut x = n;
+        while x != Name::ANON && found.names.insert(x) {
+            x = self.st.names.prefix(x);
         }
     }
 
@@ -2499,13 +2505,22 @@ impl Meta {
     }
     /// Whether `n` is the declaration being elaborated or an auxiliary its elaboration creates
     /// (an internal name under it, a matcher, an abstracted proof, an equation lemma, ...).
+    #[inline(always)]
     pub fn is_hidden(&self, n: Name) -> bool {
         let Some(h) = self.hidden else { return false };
+        if n.0 < h.0 && self.hidden_added.is_empty() {
+            return false;
+        }
+        self.is_hidden_slow(h, n)
+    }
+
+    #[inline(never)]
+    fn is_hidden_slow(&self, h: Name, n: Name) -> bool {
         let added = &self.hidden_added;
         let names = &self.st.names;
         // Every component is interned after its prefix. Most imported names predate the target.
         if n.0 < h.0 || !names.is_prefix_of(h, n) {
-            return added.contains(&n);
+            return !added.is_empty() && added.contains(&n);
         }
         let mut cur = n;
         while cur != h {

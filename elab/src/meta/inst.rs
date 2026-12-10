@@ -464,8 +464,8 @@ impl Meta {
         if !self.st.has_mvar(e) { return Vec::new(); }
         let mut seen = self.take_set();
         let mut result = Vec::new();
-        let mut pending = vec![e];
-        let mut terms = Vec::new();
+        let mut pending: smallvec::SmallVec<[Expr; 8]> = smallvec::smallvec![e];
+        let mut terms: smallvec::SmallVec<[Expr; 32]> = smallvec::SmallVec::new();
         while let Some(root) = pending.pop() {
             let start = result.len();
             terms.push(self.instantiate_mvars(root));
@@ -499,7 +499,7 @@ impl Meta {
         self.give_set(seen);
         out
     }
-    fn collect_mvars_go(&mut self, e: Expr, out: &mut Vec<u32>, seen: &mut rustc_hash::FxHashSet<Expr>) {
+    fn collect_mvars_go(&mut self, e: Expr, out: &mut Vec<u32>, seen: &mut super::mpool::ExprSet) {
         if !self.st.has_mvar(e) || !seen.insert(e) {
             return;
         }
@@ -753,8 +753,9 @@ impl Meta {
         if !self.st.has_fvar(e) && !self.st.has_mvar(e) {
             return false;
         }
-        let mut seen = rustc_hash::FxHashSet::default();
-        let mut todo = vec![e];
+        let mut seen = self.take_set();
+        let mut todo: smallvec::SmallVec<[Expr; 32]> = smallvec::smallvec![e];
+        let mut found = false;
         while let Some(e) = todo.pop() {
             if (!self.st.has_fvar(e) && !self.st.has_mvar(e)) || !seen.insert(e) {
                 continue;
@@ -762,7 +763,8 @@ impl Meta {
             match self.st.get(e) {
                 E::FVar(x) => {
                     if self.st.fvar_pos(xs, x).is_some() {
-                        return true;
+                        found = true;
+                        break;
                     }
                 }
                 E::MVar(m) => {
@@ -788,7 +790,8 @@ impl Meta {
                 _ => {}
             }
         }
-        false
+        self.give_set(seen);
+        found
     }
 }
 

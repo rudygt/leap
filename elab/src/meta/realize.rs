@@ -158,16 +158,19 @@ pub(super) struct Tables {
 pub(super) type TablesKey = (usize, u64, bool, u64, usize);
 
 impl Meta {
+    fn kernel_imported_sections(&self) -> Vec<(crate::kernel::worker::NativeModule, crate::kernel::worker::SectionAt)> {
+        let modules = self.modules.as_ref().expect("the build's modules");
+        let sources = &self.root_kernels.sources;
+        sources.imported.iter().map(|(module, at)| {
+            let partial_axioms = crate::build::artifacts::module_partial_axioms(&sources.partial_axioms, modules, module.index);
+            (crate::kernel::worker::NativeModule { partial_axioms, ..module.clone() }, at.clone())
+        }).collect()
+    }
+
     /// A kernel process of its own holding what the build's kernel holds: the dependencies' image and every section
     /// installed since, with their partial axioms ([`crate::kernel::worker::BuildKernel::from_sources`]).
     pub(crate) fn kernel_from_sources(&self) -> Result<crate::kernel::worker::BuildKernel, String> {
-        let modules = self.modules.as_ref().expect("the build's modules");
-        let sources = &self.root_kernels.sources;
-        let imported = sources.imported.iter().map(|(module, at)| {
-            let partial_axioms = crate::build::artifacts::module_partial_axioms(&sources.partial_axioms, modules, module.index);
-            (crate::kernel::worker::NativeModule { partial_axioms, ..module.clone() }, at.clone())
-        }).collect();
-        crate::kernel::worker::BuildKernel::from_sources(sources, imported)
+        crate::kernel::worker::BuildKernel::from_sources(&self.root_kernels.sources, self.kernel_imported_sections())
     }
 
     /// `f` on the build's kernel (none without one). A kernel process that ended, found before `f` or by it
@@ -190,8 +193,11 @@ impl Meta {
 
     fn revive_kernel(&mut self, why: &str) {
         eprintln!("kernel process {why}: starting one from its sources");
-        let new = self.kernel_from_sources().unwrap_or_else(|e| panic!("restarting the build's kernel: {e}"));
+        let imported = self.kernel_imported_sections();
+        let new = crate::kernel::worker::BuildKernel::from_sources(&self.root_kernels.sources, imported.clone())
+            .unwrap_or_else(|e| panic!("restarting the build's kernel: {e}"));
         self.kernel.as_mut().expect("the build's kernel").replace_lost(new);
+        self.kernel_replayed = imported.into_iter().map(|(m, at)| (m, at, false)).collect();
     }
 
     pub fn environment_checkpoint(&self) -> Checkpoint {

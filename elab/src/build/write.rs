@@ -378,6 +378,84 @@ impl<'a> Writer<'a> {
         if let Some(i) = self.get_expr(e) {
             return i;
         }
+        self.expr_rec(e, 0)
+    }
+
+    fn expr_rec(&mut self, e: Expr, depth: u32) -> u64 {
+        if let Some(i) = self.get_expr(e) {
+            return i;
+        }
+        if depth >= 256 {
+            return self.expr_iter(e);
+        }
+        let st = self.st;
+        let node = st.ex.get(e);
+        match node {
+            E::App(f, a) => {
+                let fi = self.expr_rec(f, depth + 1);
+                let ai = self.expr_rec(a, depth + 1);
+                self.out.push(16);
+                self.nat(fi);
+                self.nat(ai);
+            }
+            E::Lam(x, bi, t, b) | E::Pi(x, bi, t, b) => {
+                let ti = self.expr_rec(t, depth + 1);
+                let bi_id = self.expr_rec(b, depth + 1);
+                let tag = if matches!(node, E::Lam(..)) { 17 } else { 18 };
+                let x = self.name(x);
+                self.out.push(tag);
+                self.nat(x);
+                self.nat(ti);
+                self.nat(bi_id);
+                self.out.push(match bi {
+                    BI::Default => 0,
+                    BI::Implicit => 1,
+                    BI::StrictImplicit => 2,
+                    BI::Inst => 3,
+                });
+            }
+            E::Let(x, t, v, b, nondep) => {
+                let ti = self.expr_rec(t, depth + 1);
+                let vi = self.expr_rec(v, depth + 1);
+                let bi = self.expr_rec(b, depth + 1);
+                let x = self.name(x);
+                self.out.push(19);
+                self.nat(x);
+                self.nat(ti);
+                self.nat(vi);
+                self.nat(bi);
+                self.bool(nondep);
+            }
+            E::Proj(s, i, y) => {
+                let yi = self.expr_rec(y, depth + 1);
+                let s = self.name(s);
+                self.out.push(20);
+                self.nat(s);
+                match i {
+                    crate::expr::ProjIndex::Small(i) => self.nat(u64::from(i)),
+                    crate::expr::ProjIndex::Big(i) => self.big(&st.ex.bignats[i as usize]),
+                }
+                self.nat(yi);
+            }
+            E::MData(kv, y) => {
+                let yi = self.expr_rec(y, depth + 1);
+                if !self.metadata && !st.is_exported_mdata(kv) {
+                    self.put_expr(e, yi);
+                    return yi;
+                }
+                self.expr_record(node);
+            }
+            _ => self.expr_record(node),
+        }
+        let id = self.n_exprs;
+        self.put_expr(e, id);
+        self.n_exprs = id + 1;
+        id
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn expr_iter(&mut self, e: Expr) -> u64 {
         let st = self.st;
         self.stack.clear();
         self.stack.push((e, false));

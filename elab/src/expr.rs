@@ -746,7 +746,7 @@ struct FrontEntry {
     _pad: u32,
 }
 
-const FRONT_MIN_BITS: u32 = 8;
+const FRONT_MIN_BITS: u32 = 10;
 const APP_TABLE_MIN_BITS: u32 = 11;
 const APP_TABLE_KEEP_BITS: u32 = 14;
 const APP_TABLE_DIRECT_BITS: u32 = 14;
@@ -779,6 +779,7 @@ pub struct Exprs {
     zygote_index: Option<PersistedIndex>,
     /// Direct-mapped inline-key cache in front of both tables for non-`App` nodes: zero `StoredNode`/`BaseNodes`
     /// reads on hit. Starts at `1 << FRONT_MIN_BITS` entries (8 KiB) and grows fourfold up to `1 << FRONT_BITS` (256 KiB).
+    bvar_cache: [u32; 64],
     front: Box<[FrontEntry]>,
     /// The shift of a hash that leaves its front slot: 32 minus the front's bits.
     front_shift: u32,
@@ -845,6 +846,7 @@ impl Exprs {
             app_table_exact: true,
             pindex: std::cell::RefCell::new(PersistedIndex::new(0)),
             zygote_index: None,
+            bvar_cache: [u32::MAX; 64],
             front: vec![FrontEntry::default(); 1 << FRONT_MIN_BITS].into_boxed_slice(),
             front_shift: 32 - FRONT_MIN_BITS,
             front_misses: 0,
@@ -1376,6 +1378,19 @@ impl Exprs {
 
     #[inline]
     fn intern_regs(&mut self, lv: &LevelStore, tag_a: u64, b_c: u64, d: u32) -> Expr {
+        if tag_a as u32 == T_BVAR {
+            let idx = (tag_a >> 32) as usize;
+            if idx < 64 {
+                let cached = self.bvar_cache[idx];
+                if cached != u32::MAX {
+                    return Expr(cached);
+                }
+                let h = hash_packed(tag_a, b_c, d);
+                let e = self.intern_slow(lv, Node { tag: T_BVAR, a: idx as u32, b: 0, c: 0, d: 0 }, h);
+                self.bvar_cache[idx] = e.0;
+                return e;
+            }
+        }
         let h = hash_packed(tag_a, b_c, d);
         let entry = self.front[(h >> self.front_shift) as usize];
         // The front holds only the terms the declaration interned or made (it is emptied at each checkpoint and rewind,
@@ -1428,6 +1443,7 @@ impl Exprs {
 
     #[inline(always)]
     fn clear_front(&mut self) {
+        self.bvar_cache.fill(u32::MAX);
         self.front_misses = 0;
         self.front_gen = self.front_gen.wrapping_add(1);
         if self.front_gen == 0 {
@@ -1764,6 +1780,9 @@ impl Exprs {
                 }
             }
         } else {
+            if n.tag == T_BVAR && (n.a as usize) < 64 {
+                self.bvar_cache[n.a as usize] = e.0;
+            }
             let tag_a = u64::from(n.tag) | (u64::from(n.a) << 32);
             let b_c = u64::from(n.b) | (u64::from(n.c) << 32);
             self.front[(h >> self.front_shift) as usize] = FrontEntry { tag_a, b_c, d: n.d, res: e.0, epoch: self.front_gen, _pad: 0 };
@@ -1829,7 +1848,9 @@ impl Exprs {
     pub(crate) fn layer_for_lane(&mut self) {
         assert!(self.zygote_index.is_none(), "a lane forked from a lane");
         let own = PersistedIndex::new(self.nodes.plen());
-        self.zygote_index = Some(std::mem::replace(self.pindex.get_mut(), own));
+        let mut zygote = std::mem::replace(self.pindex.get_mut(), own);
+        zygote.open_hashes = Vec::new();
+        self.zygote_index = Some(zygote);
     }
     /// The id of the first persisted term.
     #[inline]
@@ -2004,11 +2025,12 @@ struct PersistedIndex {
     bits: Box<[u64]>,
     closed: Vec<Run>,
     open: Run,
+    open_hashes: Vec<u32>,
 }
 
 impl PersistedIndex {
     fn new(from: usize) -> PersistedIndex {
-        PersistedIndex { bits: Box::default(), closed: Vec::new(), open: Run::new(from, OPEN_MIN_BITS) }
+        PersistedIndex { bits: Box::default(), closed: Vec::new(), open: Run::new(from, OPEN_MIN_BITS), open_hashes: Vec::new() }
     }
     /// The position in the persistent segment of a term of this index equal to `n` (hash `h`).
     #[inline]
@@ -2059,22 +2081,24 @@ impl PersistedIndex {
     /// Take the term just persisted at `idx` (hash `h`) into the open run at `slot`, closing the run once it is full.
     fn insert(&mut self, slot: usize, h: u32, idx: u32, persisted: &[StoredNode]) {
         let from = self.open.from;
-        let hashes = persisted[from..].iter().enumerate().map(|(i, node)| (i as u32, hash_node(&node.unpack().canonical())));
-        self.open.table.insert(slot, h, idx - from as u32, hashes);
+        debug_assert_eq!(self.open_hashes.len(), (idx as usize) - from);
+        self.open_hashes.push(h);
+        self.open.table.insert(slot, h, idx - from as u32, self.open_hashes.iter().enumerate().map(|(i, &hh)| (i as u32, hh)));
         self.open.note(h);
         let filter_bits = 32 - self.open.shift;
         if self.open.table.len * 16 > 1 << filter_bits && filter_bits < OPEN_BITS {
             let mut grown = Run::new(from, (filter_bits + 2).min(OPEN_BITS));
-            for node in &persisted[from..] { grown.note(hash_node(&node.unpack().canonical())); }
+            for &hh in &self.open_hashes { grown.note(hh); }
             self.open.bits = grown.bits;
             self.open.shift = grown.shift;
         }
         if self.open.table.len < OPEN_RUN { return; }
         if self.bits.is_empty() { self.bits = vec![0; (1 << INDEX_BITS) / 64].into_boxed_slice(); }
-        for node in &persisted[from..] {
-            let b = (hash_node(&node.unpack().canonical()) >> (32 - INDEX_BITS)) as usize;
+        for &hh in &self.open_hashes {
+            let b = (hh >> (32 - INDEX_BITS)) as usize;
             self.bits[b >> 6] |= 1 << (b & 63);
         }
+        self.open_hashes.clear();
         let next = Run::new(persisted.len(), OPEN_MIN_BITS);
         self.closed.push(std::mem::replace(&mut self.open, next));
         // As a binary counter: two runs of one size become one of twice it, so a run holds a power of two of

@@ -25,7 +25,10 @@ pack_native() {
   # Every writer holds the lock while it packs, so a temporary file found now is a killed writer's.
   rm -f "$NATIVE_STATE"/native-objects.tar.zst.tmp.*
   local tmp="$NATIVE_STATE/native-objects.tar.zst.tmp.$$"
-  tar -C / -cf - home/agent/.cache/leap/native/objects | zstd -T4 -1 -q -o "$tmp"
+  # VMs' objects arrive while it packs: their temporary files are left out, and tar's status 1 (a file changed or went
+  # while it was read) still leaves a whole archive of the objects it took.
+  { tar -C / --exclude='*.tmp*' --warning=no-file-changed --warning=no-file-removed -cf - home/agent/.cache/leap/native/objects ||
+      [ $? = 1 ]; } | zstd -T4 -1 -q -o "$tmp"
   mv "$tmp" "$NATIVE_STATE/native-objects.tar.zst"
   printf '%s\n' "$sig" > "$NATIVE_STATE/native-objects.sig"
   echo "stateless-archives: packed native-objects.tar.zst ($(ls -lh "$NATIVE_STATE/native-objects.tar.zst" | awk '{print $5}'))" >&2
