@@ -575,18 +575,38 @@ pub(super) fn proj_field_is_class_fast<C: Core>(
     let find_rev = rt.elab().m.find_revision().1;
     let key = (module, epoch, scope, find_rev, exporting);
     let num_args = expr_app_num_args_lean(rt, struct_type_lean)?;
-    if let Some((expected_args, kind)) = env::proj_field_class_get(rt, key, struct_name, idx) {
-        if num_args != expected_args {
-            return Ok(None);
+    let (expected_args, kind) = match env::proj_field_class_get(rt, key, struct_name, idx) {
+        Some(entry) => entry,
+        None => {
+            let Some((arity, field)) = proj_field_head(rt, checked_env, struct_name, idx) else {
+                return Ok(None);
+            };
+            env::proj_field_class_insert(rt, struct_name, idx, arity, field);
+            (arity, field)
         }
-        return Ok(match kind {
-            env::ProjFieldClass::NotClass => Some(false),
-            env::ProjFieldClass::IsClass => Some(true),
-            env::ProjFieldClass::Fallback => None,
-        });
+    };
+    if num_args != expected_args {
+        return Ok(None);
     }
+    match kind {
+        env::ProjFieldClass::NotClass => Ok(Some(false)),
+        env::ProjFieldClass::Fallback => Ok(None),
+        env::ProjFieldClass::Const(name) => {
+            let name = syntax::lean_name_owned(&mut rt.host, name);
+            env::is_class_in_env(rt, env_ref, name.borrow())
+        }
+    }
+}
+
+/// A constructor field's unapplied head is stable across changes to the class extension.
+fn proj_field_head<C: Core>(
+    rt: &mut Rt<H<C>>,
+    checked_env: Env<'_>,
+    struct_name: Name,
+    idx: usize,
+) -> Option<(usize, env::ProjFieldClass)> {
     let old_exp = rt.elab().m.exporting();
-    rt.elab().m.set_exporting(exporting);
+    rt.elab().m.set_exporting(checked_env.exporting());
     let ctor_info = match rt.elab().m.find(struct_name) {
         Some(c) => match &c.kind {
             ConstKind::Induct { nparams, nindices, ctors, is_rec, .. }
@@ -599,71 +619,24 @@ pub(super) fn proj_field_is_class_fast<C: Core>(
         None => None,
     };
     rt.elab().m.set_exporting(old_exp);
-    let Some((num_params, expected_args, ctor_name)) = ctor_info else {
-        return Ok(None);
-    };
-    let Some(mut ty) = get_other_decl_base_type_native(rt, checked_env, ctor_name, &[]) else {
-        return Ok(None);
-    };
-    let names = LcnfTypeNames::new(&mut rt.elab().m);
-    let mut step_ok = true;
-    for _ in 0..num_params {
-        match rt.elab().m.st_ref().get(ty) {
-            E::Pi(_, _, _, body) => ty = body,
-            _ => { step_ok = false; break; }
-        }
+    let (num_params, expected_args, ctor_name) = ctor_info?;
+    let mut ty = get_other_decl_base_type_native(rt, checked_env, ctor_name, &[])?;
+    let st = rt.elab().m.st_ref();
+    for _ in (0..num_params).chain(0..idx) {
+        let E::Pi(_, _, _, body) = st.get(ty) else {
+            return Some((expected_args, env::ProjFieldClass::Fallback));
+        };
+        ty = body;
     }
-    let kind = if !step_ok {
-        env::ProjFieldClass::Fallback
-    } else {
-        let mut field_ok = true;
-        for _ in 0..idx {
-            match rt.elab().m.st_ref().get(ty) {
-                E::Pi(_, _, _, body) => ty = body,
-                _ => { field_ok = false; break; }
-            }
-        }
-        if !field_ok {
-            env::ProjFieldClass::Fallback
-        } else {
-            match rt.elab().m.st_ref().get(ty) {
-                E::Pi(_, _, dom, _) => {
-                    let mut h = dom;
-                    while let E::App(f, _) = rt.elab().m.st_ref().get(h) {
-                        h = f;
-                    }
-                    match rt.elab().m.st_ref().get(h) {
-                        E::Const(c, _) => {
-                            if c == names.lc_erased || c == names.lc_any {
-                                env::ProjFieldClass::NotClass
-                            } else {
-                                let c_lean = syntax::lean_name_owned(&mut rt.host, c);
-                                match env::is_class_in_env(rt, env_ref, c_lean.borrow())? {
-                                    Some(true) => env::ProjFieldClass::IsClass,
-                                    Some(false) => env::ProjFieldClass::NotClass,
-                                    None => env::ProjFieldClass::Fallback,
-                                }
-                            }
-                        }
-                        E::Pi(..) | E::Sort(_) | E::Lam(..) => {
-                            env::ProjFieldClass::NotClass
-                        }
-                        _ => env::ProjFieldClass::Fallback,
-                    }
-                }
-                _ => env::ProjFieldClass::Fallback,
-            }
-        }
+    let kind = match st.get(ty) {
+        E::Pi(_, _, dom, _) => match st.get(st.app_fn(dom)) {
+            E::Const(name, _) => env::ProjFieldClass::Const(name),
+            E::Pi(..) | E::Sort(_) | E::Lam(..) => env::ProjFieldClass::NotClass,
+            _ => env::ProjFieldClass::Fallback,
+        },
+        _ => env::ProjFieldClass::Fallback,
     };
-    env::proj_field_class_insert(rt, struct_name, idx, expected_args, kind);
-    if num_args != expected_args {
-        return Ok(None);
-    }
-    Ok(match kind {
-        env::ProjFieldClass::NotClass => Some(false),
-        env::ProjFieldClass::IsClass => Some(true),
-        env::ProjFieldClass::Fallback => None,
-    })
+    Some((expected_args, kind))
 }
 
 pub(super) fn infer_proj_type_native<C: Core>(

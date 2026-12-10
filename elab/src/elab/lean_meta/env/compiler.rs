@@ -131,7 +131,7 @@ pub(super) struct Entries {
 #[derive(Clone, Copy, Debug)]
 pub(in crate::elab::lean_meta) enum ProjFieldClass {
     NotClass,
-    IsClass,
+    Const(Name),
     Fallback,
 }
 
