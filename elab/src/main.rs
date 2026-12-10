@@ -36,6 +36,7 @@ mod units;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
+    leap_sys::write_watch::register_current_thread();
     stack::run(command)
 }
 

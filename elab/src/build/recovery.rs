@@ -454,6 +454,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
         *watch = Watch { oom_before, kernel: kernel.as_ref().map(|k| k.1), ..Watch::default() };
         let (done_read, done_write) = std::io::pipe().expect("a lane's pipe");
         super::memory::collapse_heap();
+        if leap_sys::write_watch::enabled() { lean_rt::ensure_segv_handler(); }
         leap_sys::write_watch::before_fork();
         match fork_child("a lane") {
             Forked::Child => {

@@ -26,3 +26,9 @@ pub mod typed;
 pub mod view;
 pub mod views;
 pub mod verified;
+
+/// Install the runtime `SIGSEGV` handler and alternate signal stack on the calling thread
+/// so `LEAP_WRITE_WATCH=zygote` intercepts write faults even before any Lean `Rt` is created.
+pub fn ensure_segv_handler() {
+    segv::install(std::ptr::null(), |_| String::new());
+}

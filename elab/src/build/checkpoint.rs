@@ -585,8 +585,53 @@ impl<'a> Zygote<'a> {
         crate::env::touch_tls();
         crate::elab::stx_tmpl::touch_tls();
         lean_rt::obj::freeze_tls_for_fork();
+        leap_sys::allocator::collect_default_heap(true);
+        leap_sys::allocator::seal_meta_for_fork();
+    }
+
+    /// Prepare and freeze the shared dependency base on `cx` before switching the zygote to its
+    /// post-base heap and constructing supervisor control structures (`Zygote`, `Lane`, `fork_lanes`).
+    pub(super) fn freeze_base(cx: &mut Cx, root: &Path, multi: bool) {
+        if cx.e.m.info.added_inst_trie_nodes() >= inst_restage_threshold() {
+            let path = root.join("inst-0.bin");
+            if let Ok(_) = cx.e.m.info.restage_inst(&path) {
+                cx.e.m.initialize_instance_view();
+                cx.e.reset();
+            }
+        }
+        if multi {
+            crate::elab::lean_meta::build_image_caches(&mut cx.e);
+            crate::elab::lean_meta::assert_initializers_pending(&mut cx.e);
+            crate::elab::lean_meta::release_image_pages(&mut cx.e);
+            cx.e.m.env.release_mapped_pages();
+            crate::elab::return_freed_memory();
+        }
+        cx.e.freeze_for_fork();
+        cx.ps.freeze_for_fork();
+        cx.e.m.info.freeze_for_fork();
+        cx.e.m.xcache.freeze_for_fork();
+        cx.e.m.env.freeze_for_fork();
+        if let Some(m) = cx.e.m.modules.as_mut() { m.freeze_for_fork(); }
+        crate::elab::lean_meta::freeze_for_fork(&mut cx.e);
+        crate::parse::tokens::TokenStr::touch_tls();
+        crate::elab::hygiene::touch_tls();
+        crate::tactic_dump::touch_tls();
+        crate::meta::touch_ex_tls();
+        crate::env::touch_tls();
+        crate::elab::stx_tmpl::touch_tls();
+        lean_rt::obj::freeze_tls_for_fork();
         leap_sys::allocator::collect(true);
         leap_sys::allocator::seal_meta_for_fork();
+        if leap_sys::write_watch::enabled() {
+            lean_rt::ensure_segv_handler();
+        }
+        if leap_sys::write_watch::mode().watch_zygote() {
+            leap_sys::write_watch::before_fork();
+        }
+        leap_sys::allocator::zygote_after_first_fork();
+        if let Some(kernel) = cx.e.m.kernel.as_mut() {
+            kernel.reallocate_buffers();
+        }
     }
 
     pub(super) fn build_image_caches(&mut self) {

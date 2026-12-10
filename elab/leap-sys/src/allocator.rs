@@ -8,6 +8,7 @@ unsafe extern "C" {
     safe fn leap_allocator_after_fork();
     safe fn leap_allocator_zygote_after_first_fork();
     safe fn mi_collect(force: bool);
+    safe fn leap_allocator_collect_default_heap(force: bool);
 }
 
 /// Seal the zygote's active mimalloc meta-page before forking lanes so forked lanes allocate their
@@ -36,4 +37,9 @@ pub fn zygote_after_first_fork() {
 /// Return freed allocator pages to the OS (`mi_collect`).
 pub fn collect(force: bool) {
     mi_collect(force);
+}
+
+/// Collect only the current default heap without touching frozen base arenas.
+pub fn collect_default_heap(force: bool) {
+    leap_allocator_collect_default_heap(force);
 }

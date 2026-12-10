@@ -117,8 +117,44 @@ void leap_allocator_zygote_after_first_fork(void) {
         return;
     }
     switched = true;
-    switch_to_fresh_subproc(true);
-    // Re-allow arena allocation inside the new zygote subproc (which has its own empty `arenas[]`,
-    // completely disjoint from the frozen base's `subproc_main.arenas[]`).
-    mi_option_set(mi_option_disallow_arena_alloc, 0);
+    // Keep the zygote in `subproc_main` (so freeing a pre-fork allocation does not spin in
+    // `_mi_arenas_page_unabandon`), while disallowing arena allocation and switching to a fresh
+    // default heap/theap on OS-mapped pages so all post-fork allocations stay disjoint from the
+    // frozen base.
+    mi_option_set(mi_option_disallow_arena_alloc, 1);
+    for (int i = 0; i < 4096; i++) {
+        mi_memid_t memid;
+        void* p = _mi_meta_zalloc(128, &memid);
+        if (p == NULL) {
+            break;
+        }
+        if (memid.memkind != MI_MEM_META) {
+            _mi_meta_free(p, 128, memid);
+            break;
+        }
+        if ((uintptr_t)memid.mem.meta.meta_page >= (uintptr_t)0x400000000000ULL) {
+            zygote_post_meta_page = memid.mem.meta.meta_page;
+            _mi_meta_free(p, 128, memid);
+            break;
+        }
+    }
+    mi_heap_t* h = mi_heap_new();
+    if (h != NULL) {
+        mi_theap_t* t = mi_heap_theap(h);
+        if (t != NULL) {
+            _mi_theap_default_set(t);
+            _mi_theap_default_set(t);
+        }
+    }
+    drain_active_meta_page();
+}
+
+// Collect only the calling thread's current default heap (`mi_heap_collect`) without walking
+// `subproc_main.arenas[]` (which belong to the frozen base).
+void leap_allocator_collect_default_heap(bool force) {
+    // Only collect when the zygote has not yet frozen the base; once post-base,
+    // `subproc_main.arenas[]` hold the frozen base and must not be purged.
+    if (zygote_post_meta_page == NULL) {
+        mi_collect(force);
+    }
 }

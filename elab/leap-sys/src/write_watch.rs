@@ -97,6 +97,26 @@ struct WatchState {
 const STATE_BYTES: usize = size_of::<WatchState>();
 
 static STATE_PTR: AtomicPtr<WatchState> = AtomicPtr::new(std::ptr::null_mut());
+static MAIN_ALT_LO: AtomicUsize = AtomicUsize::new(0);
+static MAIN_ALT_HI: AtomicUsize = AtomicUsize::new(0);
+static MAIN_FS_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// Record the calling thread's alternate signal stack and TLS base (`fs_base`) so `before_fork`
+/// excludes them from `PROT_READ` in `Mode::Zygote` (where the initial `main` thread stays alive
+/// waiting in `join()` and can still receive `SIGCHLD`).
+pub fn register_current_thread() {
+    if !enabled() {
+        return;
+    }
+    if let Some((lo, hi)) = current_alt_stack() {
+        MAIN_ALT_LO.store(lo, Ordering::Release);
+        MAIN_ALT_HI.store(hi, Ordering::Release);
+    }
+    let fs = current_fs_base();
+    if fs != 0 {
+        MAIN_FS_BASE.store(fs, Ordering::Release);
+    }
+}
 
 fn state_alloc_len() -> usize {
     STATE_BYTES.next_multiple_of(PAGE_SIZE)
@@ -276,6 +296,7 @@ pub fn before_fork() {
     let mut excluded_vmas = 0usize;
     let mut excluded_bytes = 0usize;
     let mut prev_dso_rw_end = 0usize;
+    let mut prev_guard_end = 0usize;
 
     for line in maps.lines() {
         let mut parts = line.split_whitespace();
@@ -291,6 +312,14 @@ pub fn before_fork() {
         };
         if perms != "rw-p" {
             prev_dso_rw_end = 0;
+            // Glibc pthread stacks (including cached stacks from earlier worker threads) and Rust's
+            // per-thread `sigaltstack` are anonymous `rw-p` VMAs immediately preceded by a 4 KiB
+            // anonymous `---p` guard page. Never write-protect them.
+            prev_guard_end = if perms == "---p" && path.is_empty() && end.saturating_sub(start) == PAGE_SIZE {
+                end
+            } else {
+                0
+            };
             continue;
         }
         let len = end.saturating_sub(start);
@@ -304,13 +333,21 @@ pub fn before_fork() {
         }
         let is_adjacent_bss = path.is_empty() && start == prev_dso_rw_end;
         prev_dso_rw_end = 0;
+        let is_guarded_thread_stack = path.is_empty() && start == prev_guard_end;
+        prev_guard_end = 0;
 
+        let main_alt_lo = MAIN_ALT_LO.load(Ordering::Acquire);
+        let main_alt_hi = MAIN_ALT_HI.load(Ordering::Acquire);
+        let main_fs_base = MAIN_FS_BASE.load(Ordering::Acquire);
         let is_excluded = is_adjacent_bss
+            || is_guarded_thread_stack
             || overlaps(start, end, state_lo, state_hi)
             || (state.stack_high > state.stack_low && overlaps(start, end, state.stack_low, state.stack_high))
             || (start <= stack_probe && stack_probe < end)
             || alt.is_some_and(|(alo, ahi)| overlaps(start, end, alo, ahi))
+            || (main_alt_hi > main_alt_lo && overlaps(start, end, main_alt_lo, main_alt_hi))
             || (fs_base != 0 && start <= fs_base && fs_base < end)
+            || (main_fs_base != 0 && start <= main_fs_base && main_fs_base < end)
             || matches!(path, "[stack]" | "[vvar]" | "[vdso]" | "[vsyscall]" | "[vvar_vclock]");
 
         if is_excluded {

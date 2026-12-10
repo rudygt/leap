@@ -652,13 +652,11 @@ fn build_with(
                 layout.files[k] = canon;
             }
         }
+        let multi = selected.iter().filter(|&&b| b).count() > 1;
+        super::checkpoint::Zygote::freeze_base(&mut cx, &lanes.root, multi);
         let cached = cache.as_ref().map(|cache| super::checkpoint::CacheInputs { cache, base, set_hashes: &set_hashes, settings: &settings, leap_only });
         let mut zygote = super::checkpoint::Zygote::new(&mut cx, &layout, &selected, lanes, &mut held, cached);
         zygote.publish_cached();
-        if zygote.remaining_unpublished() > 1 {
-            zygote.build_image_caches();
-            crate::elab::return_freed_memory();
-        }
         let shared = (crate::instr::count_with_workers() - startup, crate::instr::cycles_with_workers() - startup_cycles);
         if *startup_only {
             drop(zygote);
@@ -667,7 +665,6 @@ fn build_with(
             return Some(0);
         }
         let track_mem = std::env::var_os("LEAP_PROFILE_BUILD").is_some() || !matches!(inputs, super::Inputs::Plan { .. });
-        zygote.freeze_for_fork();
         let index = match recovery::fork_lanes(lanes, out, shared, track_mem, &mut zygote) {
             recovery::Fork::Parent(code) => {
                 // The lanes handed the zygote what they prepared and resolved: it keeps them for later runs.

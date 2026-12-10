@@ -403,6 +403,21 @@ impl BuildKernel {
         Worker::ready(Some(child), Box::new(input), Box::new(output), fd)
     }
 
+    /// Reallocate the client pipe's `BufWriter`/`BufReader` buffers on the current default heap
+    /// (called right after freezing the zygote base so `read`/`write` syscalls never target `PROT_READ` pages).
+    pub fn reallocate_buffers(&mut self) {
+        if let Self::Background(w) = self {
+            let _ = w.input.flush();
+            let raw_in = std::mem::replace(&mut w.input, BufWriter::new(Box::new(std::io::sink())));
+            if let Ok(inner) = raw_in.into_inner() {
+                w.input = BufWriter::new(inner);
+            }
+            let raw_out = std::mem::replace(&mut w.output, BufReader::new(Box::new(std::io::empty())));
+            assert!(raw_out.buffer().is_empty(), "reallocate_buffers with unread kernel replies");
+            w.output = BufReader::new(raw_out.into_inner());
+        }
+    }
+
     /// PID of the kernel worker process backing this connection, if any.
     pub fn worker_pid(&self) -> Option<u32> {
         match self {
