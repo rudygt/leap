@@ -238,7 +238,7 @@ impl Published {
         if fields.is_empty() { return Some(true); }
         if depth >= 256 {
             // Preserve any active ancestor path while completing this deep subtree iteratively.
-            return Some(self.immutable_fresh_iter(o, is_root, images, persistent));
+            return Some(self.immutable_fresh_iter(o, fields, rc, is_root, images, persistent));
         }
         let track = is_root || rc != 1;
         if track && !self.path.push(addr) {
@@ -270,7 +270,11 @@ impl Published {
 
     #[cold]
     #[inline(never)]
-    fn immutable_fresh_iter(&mut self, root: Ref<'_>, is_root: bool, images: &mut super::ImageRanges, persistent: &mut super::persistent::Persistent) -> bool {
+    fn immutable_fresh_iter<'a>(&mut self, root: Ref<'a>, root_fields: &'a [Ref<'a>], root_rc: i32, is_root: bool, images: &mut super::ImageRanges, persistent: &mut super::persistent::Persistent) -> bool {
+        enum FreshItem<'a> {
+            Visit { o: Ref<'a>, fields: &'a [Ref<'a>], rc: i32 },
+            Close { o: Ref<'a>, persistent: bool },
+        }
         let _ = is_root;
         self.open.clear();
         let mut pending: smallvec::SmallVec<[FreshItem<'a>; 64]> = smallvec::SmallVec::new();
