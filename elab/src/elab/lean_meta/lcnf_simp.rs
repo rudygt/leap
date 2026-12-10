@@ -22,7 +22,7 @@ use crate::core::Core;
 use hashbrown::HashTable;
 use rustc_hash::{FxHashMap, FxHashSet};
 use lean_rt::interp::R;
-use lean_rt::obj::{Any, Obj, Ref};
+use lean_rt::obj::{Any, Obj, ObjId, Ref};
 use lean_rt::typed::Erased;
 use lean_rt::view::{Array, List, Nat, Prod, StRef, Str};
 use lean_rt::views::{
@@ -1389,8 +1389,8 @@ struct SimpRunner<'a> {
     ctor_discr: Vec<(Obj<Expr>, Obj<FVarId>)>,
     inline_stack_occs: FVarMap<u64>,
     intr_sub: FVarMap<Obj<LcnfArg>>,
-    expr_memo: FxHashMap<usize, Obj<Expr>>,
-    visited_exprs: FxHashSet<usize>,
+    expr_memo: FxHashMap<ObjId, Obj<Expr>>,
+    visited_exprs: FxHashSet<ObjId>,
     simplified: bool,
     has_jp: bool,
 }
@@ -1557,7 +1557,7 @@ impl<'a> SimpRunner<'a> {
         let mut stack: SmallVec<[Ref<'_, Expr>; 16]> = SmallVec::new();
         let mut cur = e;
         loop {
-            if has_fvar(rt, cur)? && self.visited_exprs.insert(cur.raw() as usize) {
+            if has_fvar(rt, cur)? && self.visited_exprs.insert(cur.id()) {
                 match cur.view(rt)? {
                     ExprView::Fvar(f) => {
                         self.used.insert(f.fvar_id(rt)?);
@@ -1783,7 +1783,7 @@ impl<'a> SimpRunner<'a> {
     fn norm_expr_go_app<C: Core>(
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
-        memo: &mut FxHashMap<usize, Obj<Expr>>,
+        memo: &mut FxHashMap<ObjId, Obj<Expr>>,
         e: Ref<'_, Expr>,
     ) -> R<Obj<Expr>> {
         if !has_fvar(rt, e)? {
@@ -1805,13 +1805,13 @@ impl<'a> SimpRunner<'a> {
     fn norm_expr_go<C: Core>(
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
-        memo: &mut FxHashMap<usize, Obj<Expr>>,
+        memo: &mut FxHashMap<ObjId, Obj<Expr>>,
         e: Ref<'_, Expr>,
     ) -> R<Obj<Expr>> {
         if !has_fvar(rt, e)? {
             return Ok(e.to_owned());
         }
-        let key = e.raw() as usize;
+        let key = e.id();
         if let Some(cached) = memo.get(&key) {
             return Ok(cached.clone());
         }
@@ -2241,7 +2241,7 @@ impl<'a> SimpRunner<'a> {
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
         sub: &FVarMap<Obj<LcnfArg>>,
-        memo: &mut FxHashMap<usize, Obj<Expr>>,
+        memo: &mut FxHashMap<ObjId, Obj<Expr>>,
         e: Ref<'_, Expr>,
     ) -> R<Obj<Expr>> {
         if !has_fvar(rt, e)? {
@@ -2264,13 +2264,13 @@ impl<'a> SimpRunner<'a> {
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
         sub: &FVarMap<Obj<LcnfArg>>,
-        memo: &mut FxHashMap<usize, Obj<Expr>>,
+        memo: &mut FxHashMap<ObjId, Obj<Expr>>,
         e: Ref<'_, Expr>,
     ) -> R<Obj<Expr>> {
         if !has_fvar(rt, e)? {
             return Ok(e.to_owned());
         }
-        let key = e.raw() as usize;
+        let key = e.id();
         if let Some(cached) = memo.get(&key) {
             return Ok(cached.clone());
         }
@@ -2386,7 +2386,7 @@ impl<'a> SimpRunner<'a> {
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
         sub: &FVarMap<Obj<LcnfArg>>,
-        memo: &mut FxHashMap<usize, Obj<Expr>>,
+        memo: &mut FxHashMap<ObjId, Obj<Expr>>,
         arg: Ref<'_, LcnfArg>,
     ) -> R<Obj<LcnfArg>> {
         match arg.view() {
@@ -2410,7 +2410,7 @@ impl<'a> SimpRunner<'a> {
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
         sub: &FVarMap<Obj<LcnfArg>>,
-        memo: &mut FxHashMap<usize, Obj<Expr>>,
+        memo: &mut FxHashMap<ObjId, Obj<Expr>>,
         args: Ref<'_, Array<LcnfArg>>,
     ) -> R<Obj<Array<LcnfArg>>> {
         let len = args.len();
@@ -2436,7 +2436,7 @@ impl<'a> SimpRunner<'a> {
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
         sub: &FVarMap<Obj<LcnfArg>>,
-        memo: &mut FxHashMap<usize, Obj<Expr>>,
+        memo: &mut FxHashMap<ObjId, Obj<Expr>>,
         v: Ref<'_, LcnfLetValue>,
     ) -> R<Obj<LcnfLetValue>> {
         match v.view() {
@@ -2477,7 +2477,7 @@ impl<'a> SimpRunner<'a> {
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
         sub: &mut FVarMap<Obj<LcnfArg>>,
-        memo: &mut FxHashMap<usize, Obj<Expr>>,
+        memo: &mut FxHashMap<ObjId, Obj<Expr>>,
         p: Ref<'_, LcnfParam>,
     ) -> R<Obj<LcnfParam>> {
         let ty = self.intr_expr_go_rec(rt, sub, memo, p.type_())?;
@@ -2492,7 +2492,7 @@ impl<'a> SimpRunner<'a> {
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
         sub: &mut FVarMap<Obj<LcnfArg>>,
-        memo: &mut FxHashMap<usize, Obj<Expr>>,
+        memo: &mut FxHashMap<ObjId, Obj<Expr>>,
         d: Ref<'_, LcnfLetDecl>,
     ) -> R<Obj<LcnfLetDecl>> {
         let ty = self.intr_expr_go_rec(rt, sub, memo, d.type_())?;
@@ -2508,7 +2508,7 @@ impl<'a> SimpRunner<'a> {
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
         sub: &mut FVarMap<Obj<LcnfArg>>,
-        memo: &mut FxHashMap<usize, Obj<Expr>>,
+        memo: &mut FxHashMap<ObjId, Obj<Expr>>,
         d: Ref<'_, LcnfFunDecl>,
     ) -> R<Obj<LcnfFunDecl>> {
         let ty = self.intr_expr_go_rec(rt, sub, memo, d.type_())?;
@@ -2534,7 +2534,7 @@ impl<'a> SimpRunner<'a> {
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
         sub: &mut FVarMap<Obj<LcnfArg>>,
-        memo: &mut FxHashMap<usize, Obj<Expr>>,
+        memo: &mut FxHashMap<ObjId, Obj<Expr>>,
         root: Ref<'_, LcnfCode>,
     ) -> R<Obj<LcnfCode>> {
         enum Prefix {
