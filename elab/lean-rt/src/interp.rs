@@ -1419,6 +1419,7 @@ pub struct Rt<H: Host> {
     pub(crate) calls: Vec<u32>,
     by_name: NameMap<u32>,
     by_name_epoch: u64,
+    pub_by_name: Vec<&'static NameMap<u32>>,
     /// The names registered before `layer_for_zygote` (frozen base), read here and never written.
     base_by_name: NameMap<u32>,
     /// The names the process this one was forked from registered ([`Rt::begin_learning`]), read here and never written:
@@ -1500,7 +1501,7 @@ pub struct Rt<H: Host> {
 
 impl<H: Host> Rt<H> {
     pub fn new(host: H) -> Self {
-        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), by_name_epoch: 0, base_by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: EntryTable::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None }
+        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), by_name_epoch: 0, pub_by_name: Vec::new(), base_by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: EntryTable::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None }
     }
 
     /// Replace the temporary cold-load name hash map with a compact imported `FunctionIndex` and trim slack.
@@ -2003,9 +2004,44 @@ impl<H: Host> Rt<H> {
         if leap_sys::allocator::zygote_routing() {
             let cur = leap_sys::allocator::publish_epoch();
             if self.by_name_epoch < cur {
-                let fresh = self.by_name.clone();
-                let old = std::mem::replace(&mut self.by_name, fresh);
-                std::mem::forget(old);
+                if self.by_name.len() >= 64 {
+                    let old = std::mem::take(&mut self.by_name);
+                    let mut fresh_layers = self.pub_by_name.clone();
+                    if fresh_layers.last().is_some_and(|top| top.len() <= old.len()) {
+                        let mut to_merge = {
+                            let _priv = leap_sys::allocator::enter_zygote_private();
+                            Vec::new()
+                        };
+                        let mut total = old.len();
+                        while let Some(&top) = fresh_layers.last()
+                            && top.len() <= total
+                        {
+                            fresh_layers.pop();
+                            total += top.len();
+                            let _priv = leap_sys::allocator::enter_zygote_private();
+                            to_merge.push(top);
+                        }
+                        let mut merged: NameMap<u32> = hashbrown::HashMap::with_capacity_and_hasher(total, Default::default());
+                        for (k, &v) in &old {
+                            merged.insert(k.clone(), v);
+                        }
+                        for top in to_merge {
+                            for (k, &v) in top {
+                                merged.entry(k.clone()).or_insert(v);
+                            }
+                        }
+                        std::mem::forget(old);
+                        fresh_layers.push(Box::leak(Box::new(merged)));
+                    } else {
+                        fresh_layers.push(Box::leak(Box::new(old)));
+                    }
+                    let old_layers = std::mem::replace(&mut self.pub_by_name, fresh_layers);
+                    std::mem::forget(old_layers);
+                } else {
+                    let fresh = self.by_name.clone();
+                    let old = std::mem::replace(&mut self.by_name, fresh);
+                    std::mem::forget(old);
+                }
                 self.by_name_epoch = cur;
             }
         }
@@ -2314,6 +2350,11 @@ impl<H: Host> Rt<H> {
         {
             return Some(id);
         }
+        for layer in self.pub_by_name.iter().rev() {
+            if let Some(&id) = layer.get(&NameRef(name)) {
+                return Some(id);
+            }
+        }
         if !self.base_by_name.is_empty()
             && let Some(&id) = self.base_by_name.get(&NameRef(name))
         {
@@ -2333,6 +2374,11 @@ impl<H: Host> Rt<H> {
             && let Some((_, &id)) = self.inherited_by_name.raw_entry().from_hash(hash, |key| matches(key.name()))
         {
             return Some(id);
+        }
+        for layer in self.pub_by_name.iter().rev() {
+            if let Some((_, &id)) = layer.raw_entry().from_hash(hash, |key| matches(key.name())) {
+                return Some(id);
+            }
         }
         if !self.base_by_name.is_empty()
             && let Some((_, &id)) = self.base_by_name.raw_entry().from_hash(hash, |key| matches(key.name()))

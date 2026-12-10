@@ -244,6 +244,9 @@ pub struct State {
     table_epochs: rustc_hash::FxHashMap<usize, u64>,
     /// Module indices with an `Open` `SlotBuf` in the current publish epoch (allocated in `zygote_private`).
     open_tables: Vec<usize>,
+    /// Zygote-private (`priv_arena`) buffer of learned call-slot resolutions per module, flushed
+    /// into a fresh `pub_arena` copy of that module's table only once a meaningful batch collects.
+    pending_slots: rustc_hash::FxHashMap<usize, Vec<(usize, u32)>>,
 }
 
 impl State {
@@ -354,7 +357,7 @@ impl State {
             addr_uses: crate::obj::addr_uses_cell(),
             impure: crate::obj::impure_epoch_cell(),
         });
-        Box::new(State { ctx, tables, libraries: Vec::new(), modules: Vec::new(), by_index: Default::default(), by_table: Default::default(), trap: None, pending: Default::default(), pending_named: Default::default(), by_decl: Default::default(), newly_resolved: Vec::new(), lane_mode: false, inherited: None, lane_tables: Default::default(), lane_by_table: Default::default(), ctx_epoch: 0, maps_epoch: 0, table_epochs: Default::default(), open_tables: Vec::new() })
+        Box::new(State { ctx, tables, libraries: Vec::new(), modules: Vec::new(), by_index: Default::default(), by_table: Default::default(), trap: None, pending: Default::default(), pending_named: Default::default(), by_decl: Default::default(), newly_resolved: Vec::new(), lane_mode: false, inherited: None, lane_tables: Default::default(), lane_by_table: Default::default(), ctx_epoch: 0, maps_epoch: 0, table_epochs: Default::default(), open_tables: Vec::new(), pending_slots: Default::default() })
     }
 }
 
@@ -779,6 +782,7 @@ impl<H: Host> Rt<H> {
             maps_epoch: 0,
             table_epochs: rustc_hash::FxHashMap::default(),
             open_tables: Vec::new(),
+            pending_slots: rustc_hash::FxHashMap::default(),
         }));
     }
 
@@ -1102,9 +1106,72 @@ impl<H: Host> Rt<H> {
     /// that the processes forked next inherit them, and keep them for [`Rt::save_resolved_slots`]. A slot outside the
     /// tables this process loaded, or resolved here already, is left. Returns the slots resolved.
     pub fn absorb_slots(&mut self, slots: &[(usize, u32)]) -> usize {
-        if self.native.is_none() { return 0; }
-        self.ensure_native_epoch();
+        if self.native.is_none() || slots.is_empty() { return 0; }
         let imported = self.fns.imported_len() as u64;
+        if leap_sys::allocator::zygote_routing() {
+            // Buffer learned slot updates per module in `priv_arena` and clone a module's table
+            // into `pub_arena` only once it collects a batch (`>= max(32, nslots/8)`), avoiding
+            // copying a 100-400 KiB table on every single-slot update across thousands of epochs.
+            let mut to_flush: Vec<(usize, Vec<(usize, u32)>)> = {
+                let _priv = leap_sys::allocator::enter_zygote_private();
+                Vec::new()
+            };
+            {
+                let _priv = leap_sys::allocator::enter_zygote_private();
+                let st = self.native.as_mut().unwrap();
+                let mut cached: Option<(usize, usize, usize, usize)> = None;
+                let mut touched: Vec<(usize, usize)> = Vec::new();
+                for &(slot_addr, w) in slots {
+                    if w == 0 || (w as u64) > imported { continue; }
+                    let (at, m_idx, nslots) = match cached {
+                        Some((c_at, c_end, c_idx, c_nslots)) if slot_addr >= c_at && slot_addr < c_end => (c_at, c_idx, c_nslots),
+                        _ => {
+                            let Some((at, m_idx)) = Self::find_slot_module_opt(st, slot_addr) else { continue };
+                            let m = st.module(m_idx);
+                            let nslots = st.library(m.library).nslots[m.position];
+                            let end = at + nslots * (8 * SLOT_WORDS);
+                            cached = Some((at, end, m_idx, nslots));
+                            (at, m_idx, nslots)
+                        }
+                    };
+                    let offset = slot_addr - at;
+                    let k = offset / (8 * SLOT_WORDS);
+                    if offset % (8 * SLOT_WORDS) != 0 || k >= nslots { continue; }
+                    if st.current_table(m_idx)[SLOT_WORDS * k + 1] != 0 { continue; }
+                    let list = st.pending_slots.entry(m_idx).or_default();
+                    if list.iter().any(|&(a, _)| a == slot_addr) { continue; }
+                    list.push((slot_addr, w));
+                    let threshold = 32usize.max(nslots / 8);
+                    if list.len() >= threshold && !touched.iter().any(|&(m, _)| m == m_idx) {
+                        touched.push((m_idx, threshold));
+                    }
+                }
+                for (m_idx, _) in touched {
+                    if let Some(batch) = st.pending_slots.remove(&m_idx) {
+                        to_flush.push((m_idx, batch));
+                    }
+                }
+            }
+            if to_flush.is_empty() {
+                return 0;
+            }
+            self.ensure_native_epoch();
+            let mut resolved = 0;
+            for (_, batch) in to_flush {
+                for (slot_addr, w) in batch {
+                    let native = self.fns[w as usize - 1].native;
+                    let (table, i, _) = self.slot_table_mut(slot_addr);
+                    if table[i + 1] != 0 { continue; }
+                    table[i + 1] = w as u64;
+                    if let Some(n) = native {
+                        table[i] = n.direct();
+                    }
+                    resolved += 1;
+                }
+            }
+            return resolved;
+        }
+        self.ensure_native_epoch();
         let mut resolved = 0;
         let mut cached: Option<(usize, usize, usize, usize)> = None;
         for &(slot_addr, w) in slots {
@@ -1131,9 +1198,7 @@ impl<H: Host> Rt<H> {
             if let Some(n) = native {
                 table[i] = n.direct();
             }
-            if !leap_sys::allocator::zygote_routing() {
-                self.native.as_mut().unwrap().newly_resolved.push((slot_addr, w));
-            }
+            self.native.as_mut().unwrap().newly_resolved.push((slot_addr, w));
             resolved += 1;
         }
         resolved

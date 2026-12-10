@@ -2377,7 +2377,7 @@ fn stand_in(cx: &mut Cx, m: &str, k: usize, stock: usize, visibility: &str, star
     let modules = meta.modules.as_ref().expect("the build's modules");
     let ours = modules.index(name).expect("a project module");
     let visible = modules.visible(ours);
-    let renamed = imported_renames(&cx.set_renamed, &cx.renamed, |owner| visible.contains(owner));
+    let renamed = imported_renames(&cx.set_renamed, cx.renamed.iter(), |owner| visible.contains(owner));
     let meta = &mut cx.e.m;
     let pairs: Vec<_> = renamed.iter().map(|(&a, &b)| (a, b)).collect();
     let records = super::equiv::RecordRenaming::new(&meta.st.names, &pairs);
@@ -3147,11 +3147,11 @@ pub(super) fn message(e: &mut crate::elab::Elab<crate::meta::Meta>, x: crate::me
 
 /// The imported renames of a module that sees the project modules `visible` accepts: the dependency set's, agreed once,
 /// and those of the visible project modules, an imported name renamed only when they agree.
-pub(super) fn imported_renames(base: &FxHashMap<Name, Name>, project: &crate::shared::LaneMap<u32, Vec<(Name, Name)>>,
+pub(super) fn imported_renames<'a>(base: &FxHashMap<Name, Name>, project: impl IntoIterator<Item = (&'a u32, &'a Vec<(Name, Name)>)>,
     visible: impl Fn(u32) -> bool) -> FxHashMap<Name, Name> {
     let mut renamed = base.clone();
     let mut agreed: FxHashMap<Name, Option<Name>> = FxHashMap::default();
-    for (&owner, pairs) in project.iter() {
+    for (&owner, pairs) in project {
         if visible(owner) {
             for &(stock, own) in pairs {
                 let target = agreed.entry(stock).or_insert(Some(own));
@@ -3222,7 +3222,7 @@ fn finish(cx: &mut Cx, m: &str, k: usize, stock: usize, start: usize, consts: &[
     // Stock's terms name stock's auxiliary declarations of the imports: compare them as the imports' own.
     let modules = cx.e.m.modules.as_ref().expect("the build's modules");
     let visible = modules.visible(modules.current.expect("the built module"));
-    let mut known: Vec<_> = imported_renames(&cx.set_renamed, &cx.renamed, |owner| visible.contains(owner)).into_iter().collect();
+    let mut known: Vec<_> = imported_renames(&cx.set_renamed, cx.renamed.iter(), |owner| visible.contains(owner)).into_iter().collect();
     use super::equiv::ModuleOutput;
     let (names, r, incompatibility) = super::equiv::module(&mut cx.e.m, consts,
         ModuleOutput { constants: &stock_bin, records: &stock_jsonl, visibility: &stock_visibility, parser: &stock_parser },

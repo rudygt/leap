@@ -86,6 +86,7 @@ impl<V> MemoMap<V> {
         self.get(id).is_some()
     }
     pub(crate) fn insert(&mut self, id: u32, v: V) {
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
         self.own.insert(id, v);
     }
     /// The entries so far become the base, read and never written again. A memo is frozen once, in its lane.

@@ -21,6 +21,17 @@ impl ImageRanges {
         std::mem::forget((old_exports, old_ranges));
         self.epoch = leap_sys::allocator::publish_epoch();
     }
+    fn ensure_exports_epoch(&mut self) {
+        if leap_sys::allocator::in_publish_mode() {
+            let cur = leap_sys::allocator::publish_epoch();
+            if self.epoch < cur {
+                let exp = self.exports.clone();
+                let old_exports = std::mem::replace(&mut self.exports, exp);
+                std::mem::forget(old_exports);
+                self.epoch = cur;
+            }
+        }
+    }
     pub(super) fn update(&mut self, images: &lean_rt::images::Images) {
         let generation = images.generation();
         if self.generation == generation { return; }
@@ -32,9 +43,7 @@ impl ImageRanges {
     /// A build module's published entry region contains only immutable serialized data.
     pub(super) fn insert_export(&mut self, begin: usize, size: usize) {
         if size == 0 { return; }
-        if leap_sys::allocator::in_publish_mode() && self.epoch < leap_sys::allocator::publish_epoch() {
-            self.layer_for_lane();
-        }
+        self.ensure_exports_epoch();
         // Page-aligned mappings (`ZygotePack` and mmap regions) own their trailing partial page exclusively;
         // rounding `end` to the page boundary lets contiguous packed sections coalesce into one interval.
         let end = if begin & 4095 == 0 { (begin + size).next_multiple_of(4096) } else { begin + size };
@@ -56,28 +65,10 @@ impl ImageRanges {
         } else {
             self.exports.insert(epos, range);
         }
-        let pos = self.ranges.partition_point(|r| r.0 < begin);
-        if pos > 0 && begin <= self.ranges[pos - 1].1 {
-            self.ranges[pos - 1].1 = self.ranges[pos - 1].1.max(end);
-            while pos < self.ranges.len() && self.ranges[pos].0 <= self.ranges[pos - 1].1 {
-                self.ranges[pos - 1].1 = self.ranges[pos - 1].1.max(self.ranges[pos].1);
-                self.ranges.remove(pos);
-            }
-        } else if pos < self.ranges.len() && end >= self.ranges[pos].0 {
-            self.ranges[pos].0 = begin;
-            self.ranges[pos].1 = self.ranges[pos].1.max(end);
-            while pos + 1 < self.ranges.len() && self.ranges[pos + 1].0 <= self.ranges[pos].1 {
-                self.ranges[pos].1 = self.ranges[pos].1.max(self.ranges[pos + 1].1);
-                self.ranges.remove(pos + 1);
-            }
-        } else {
-            self.ranges.insert(pos, range);
-        }
         self.miss = [(0, 0); 2];
     }
 
     fn sort_ranges(&mut self) {
-        self.ranges.extend_from_slice(&self.exports);
         self.ranges.sort_unstable();
         let mut out = 0usize;
         for i in 0..self.ranges.len() {
@@ -117,6 +108,13 @@ impl ImageRanges {
             self.hit.swap(0, 1);
             return true;
         }
+        let ei = self.exports.partition_point(|r| r.0 <= address);
+        if ei > 0 && address < self.exports[ei - 1].1 {
+            let r = self.exports[ei - 1];
+            self.hit[1] = self.hit[0];
+            self.hit[0] = (r.0, r.1 - r.0);
+            return true;
+        }
         let i = self.ranges.partition_point(|r| r.0 <= address);
         if i > 0 && address < self.ranges[i - 1].1 {
             let r = self.ranges[i - 1];
@@ -124,8 +122,10 @@ impl ImageRanges {
             self.hit[0] = (r.0, r.1 - r.0);
             true
         } else {
-            let lo = if i == 0 { 0 } else { self.ranges[i - 1].1 };
-            let hi = self.ranges.get(i).map_or(usize::MAX, |r| r.0);
+            let lo = (if i == 0 { 0 } else { self.ranges[i - 1].1 })
+                .max(if ei == 0 { 0 } else { self.exports[ei - 1].1 });
+            let hi = self.ranges.get(i).map_or(usize::MAX, |r| r.0)
+                .min(self.exports.get(ei).map_or(usize::MAX, |r| r.0));
             self.miss[1] = self.miss[0];
             self.miss[0] = (lo, hi - lo);
             false

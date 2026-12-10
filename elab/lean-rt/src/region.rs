@@ -448,7 +448,10 @@ impl RegionArena {
         if aligned == 0 || self.cursor.saturating_add(aligned) > self.cap {
             return Ok(None);
         }
-        let mut buf = vec![0u8; len];
+        let mut buf = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            vec![0u8; len]
+        };
         src.read_exact_at(&mut buf, offset as u64)?;
         let target_base = self.base + self.cursor;
         let Some((root_rel, _)) = prepare_packed_section(&mut buf, target_base)? else {
@@ -471,7 +474,10 @@ impl RegionArena {
         if aligned == 0 || self.cursor.saturating_add(aligned) > self.cap {
             return Ok(None);
         }
-        let mut buf = vec![0u8; len];
+        let mut buf = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            vec![0u8; len]
+        };
         src.read_exact_at(&mut buf, offset as u64)?;
         let target_base = self.base + self.cursor;
         assert!(
