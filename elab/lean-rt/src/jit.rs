@@ -133,7 +133,9 @@ impl Jit {
         let ctx = module.make_context();
 
         let helpers = JitHelpers {
-            constant: crate::native::abi::jit_constant::<H> as *const () as usize,
+            constant: if std::env::var_os("M3_GATE_EDGES").is_some() {
+                crate::native::abi::probe_jit_constant::<H> as *const () as usize
+            } else { crate::native::abi::jit_constant::<H> as *const () as usize },
             pap: crate::native::abi::jit_pap::<H> as *const () as usize,
             inc_mt: crate::native::abi::jit_inc_mt as *const () as usize,
             inc: crate::native::abi::jit_inc as *const () as usize,

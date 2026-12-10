@@ -228,7 +228,7 @@ pub(crate) mod edges {
     struct Active { kind: usize, target: usize, sampled: bool, a: u64, b: u64, c: u64, entered: bool }
     thread_local! {
         static ACTIVE: Cell<Option<Active>> = const { Cell::new(None) };
-        static DATA: RefCell<[[u64;4];4]> = const { RefCell::new([[0;4];4]) };
+        static DATA: RefCell<[[u64;4];5]> = const { RefCell::new([[0;4];5]) };
         static SEQUENCE: Cell<u64> = const { Cell::new(1) };
         static FD: RefCell<Option<OwnedFd>> = const { RefCell::new(None) };
         static ENABLED: Cell<bool> = const { Cell::new(false) };
@@ -244,13 +244,13 @@ pub(crate) mod edges {
         let on=std::env::var_os("M3_GATE_EDGES").is_some();
         ENABLED.set(on);
         ACTIVE.set(None);
-        DATA.with_borrow_mut(|stats| *stats=[[0;4];4]);
+        DATA.with_borrow_mut(|stats| *stats=[[0;4];5]);
         if on {
             FD.with_borrow_mut(|slot| *slot=Some(open_event(EventScope::Thread, EventKind::Instructions).unwrap()));
             SEQUENCE.set(u64::from(std::process::id()) | 1);
         }
     }
-    pub fn totals() -> [[u64;4];4] { DATA.with_borrow(|s| *s) }
+    pub fn totals() -> [[u64;4];5] { DATA.with_borrow(|s| *s) }
     pub fn enabled() -> bool { ENABLED.get() }
 
     pub fn transfer<T>(kind: usize, target: usize, work: impl FnOnce() -> T) -> T {

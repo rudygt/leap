@@ -770,6 +770,16 @@ pub(crate) unsafe extern "C" fn jit_constant<H: Host>(ctx: *mut NativeCtx, fid: 
     ok(rt, r)
 }
 
+pub(crate) unsafe extern "C" fn probe_jit_constant<H: Host>(ctx: *mut NativeCtx, fid: u64) -> u64 {
+    if crate::jit_probe::edges::enabled()
+        && matches!(unsafe { rt::<H>(ctx) }.entry[fid as usize], crate::interp::Entry::Ir(_))
+    {
+        crate::jit_probe::edges::transfer(4, fid as usize, || unsafe { jit_constant::<H>(ctx, fid) })
+    } else {
+        unsafe { jit_constant::<H>(ctx, fid) }
+    }
+}
+
 pub(crate) unsafe extern "C" fn jit_pap<H: Host>(ctx: *mut NativeCtx, fid: u64, args: *const u64, n: u64) -> u64 {
     let (rt, a) = unsafe { (rt::<H>(ctx), std::slice::from_raw_parts(args, n as usize)) };
     let r = rt.partial_application(fid as u32, a);
