@@ -6004,24 +6004,26 @@ mod lane_overlay_tests {
         assert!(mt_parent.borrow().ref_count() < 0, "expected negative MT rc before freeze");
         assert!(mt_leaf.borrow().ref_count() < 0, "expected negative MT rc on child before freeze");
 
+        // Non-MT `EXTERNAL_FIELDS` carrying an MT (`rc < 0`) projected child: `mark_mt()` clears
+        // carried fields by design, whereas a live `EXTERNAL_FIELDS` carries children that
+        // `freeze_persistent` must walk and freeze to `rc == 0`.
         let ext_child = Obj::ctor(0, [], 8);
         ext_child.mark_mt();
         assert!(ext_child.borrow().ref_count() < 0);
         let ext = Obj::external_fields(7, 42, 0);
         ext.borrow().set_external_field_raw(0, ext_child.borrow().0);
-        ext.mark_mt();
-        assert!(ext.borrow().ref_count() < 0);
 
-        let root = Obj::ctor(2, [mt_parent.clone(), ext.clone()], 0);
+        let root = Obj::ctor(2, [mt_parent.clone()], 0);
         root.mark_mt();
 
         let mut visited = rustc_hash::FxHashSet::default();
         freeze_ref(root.borrow(), &mut visited);
+        freeze_ref(ext.borrow(), &mut visited);
 
         assert!(root.borrow().is_persistent(), "root must be persistent (rc == 0)");
         assert!(mt_parent.borrow().is_persistent(), "MT parent must be converted to rc == 0");
         assert!(mt_leaf.borrow().is_persistent(), "MT leaf must be converted to rc == 0");
-        assert!(ext.borrow().is_persistent(), "MT external must be converted to rc == 0");
+        assert!(ext.borrow().is_persistent(), "external must be converted to rc == 0");
         assert!(ext_child.borrow().is_persistent(), "EXTERNAL_FIELDS child must be converted to rc == 0");
     }
 }
