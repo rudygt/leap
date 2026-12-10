@@ -606,11 +606,13 @@ impl Meta {
         if !self.st.ex.has_fvar(e) {
             return false;
         }
-        let mut seen = rustc_hash::FxHashSet::default();
-        let mut todo = vec![e];
+        let mut seen = self.take_set();
+        let mut todo: smallvec::SmallVec<[Expr; 32]> = smallvec::smallvec![e];
+        let mut found = false;
         while let Some(e) = todo.pop() {
             if self.st.ex.has_any_mvar(e) {
-                return true;
+                found = true;
+                break;
             }
             if !self.st.ex.has_fvar(e) || !seen.insert(e) {
                 continue;
@@ -631,7 +633,8 @@ impl Meta {
                 _ => {}
             }
         }
-        false
+        self.give_set(seen);
+        found
     }
 
     pub(crate) fn open_abstract(&mut self, c: &Cached) -> Expr {

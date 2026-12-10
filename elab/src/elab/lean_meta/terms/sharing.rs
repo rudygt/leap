@@ -163,8 +163,7 @@ fn alpha_hash_of<C: Core>(rt: &mut Rt<H<C>>, e: E) -> R<u64> {
     use lean_rt::name::mix_hash;
     let r = e.erase();
     if !r.is_external() {
-        let ch = |rt: &mut Rt<H<C>>, child: E| -> R<u64> {
-            let f = child.erase();
+        let ch_ref = |rt: &mut Rt<H<C>>, f: Ref| -> R<u64> {
             if !f.is_external() {
                 let t = f.obj_tag();
                 Ok(if t <= 4 || t == 9 {
@@ -172,40 +171,42 @@ fn alpha_hash_of<C: Core>(rt: &mut Rt<H<C>>, e: E) -> R<u64> {
                 } else {
                     (f.addr() >> 3) as u64
                 })
+            } else if let Some((k, _)) = f.external_word() && k & 0xff == super::super::handles::K_EXPR {
+                let t = super::super::handles::handle_tag(k);
+                Ok(if t <= 4 || t == 9 {
+                    super::super::handles::expr_data(rt, f)? as u32 as u64
+                } else {
+                    (f.addr() >> 3) as u64
+                })
             } else {
-                child_hash(rt, child)
+                let t = super::super::handles::case_tag(rt, f)?;
+                Ok(if t <= 4 || t == 9 {
+                    super::super::handles::expr_data(rt, f)? as u32 as u64
+                } else {
+                    (f.addr() >> 3) as u64
+                })
             }
         };
-        return Ok(match e.view(rt)? {
-            ExprView::App(v) => {
-                let (a, b) = (v.fn_(rt)?, v.arg(rt)?);
-                mix_hash(ch(rt, a)?, ch(rt, b)?)
+        return Ok(match r.obj_tag() {
+            5 => mix_hash(ch_ref(rt, r.field(0))?, ch_ref(rt, r.field(1))?),
+            6 | 7 => mix_hash(ch_ref(rt, r.field(1))?, ch_ref(rt, r.field(2))?),
+            8 => {
+                let nd = r.scalar_field::<u8>(4, 8) != 0;
+                mix_hash(if nd { 17 } else { 19 }, mix_hash(ch_ref(rt, r.field(2))?, ch_ref(rt, r.field(3))?))
             }
-            ExprView::Lam(v) => {
-                let (a, b) = (v.binder_type(rt)?, v.body(rt)?);
-                mix_hash(ch(rt, a)?, ch(rt, b)?)
-            }
-            ExprView::ForallE(v) => {
-                let (a, b) = (v.binder_type(rt)?, v.body(rt)?);
-                mix_hash(ch(rt, a)?, ch(rt, b)?)
-            }
-            ExprView::LetE(v) => {
-                let nd = v.nondep(rt)?;
-                let (a, b) = (v.value(rt)?, v.body(rt)?);
-                mix_hash(if nd { 17 } else { 19 }, mix_hash(ch(rt, a)?, ch(rt, b)?))
-            }
-            ExprView::Mdata(v) => {
-                let a = v.expr(rt)?;
-                mix_hash(13, ch(rt, a)?)
-            }
-            ExprView::Proj(v) => {
-                if let Some(idx) = v.idx(rt)?.to_machine::<u64>() {
-                    let nh = v.type_name(rt)?.hash();
-                    let s = v.struct_(rt)?;
-                    mix_hash(mix_hash(nh, idx), ch(rt, s)?)
+            10 => mix_hash(13, ch_ref(rt, r.field(1))?),
+            11 => {
+                if let ExprView::Proj(v) = e.view(rt)? {
+                    if let Some(idx) = v.idx(rt)?.to_machine::<u64>() {
+                        let nh = v.type_name(rt)?.hash();
+                        let s = v.struct_(rt)?;
+                        mix_hash(mix_hash(nh, idx), ch_ref(rt, s.erase())?)
+                    } else {
+                        let f = fns(rt).sharing.hash;
+                        return rt.call_fn_ir(f, (e,));
+                    }
                 } else {
-                    let f = fns(rt).sharing.hash;
-                    return rt.call_fn_ir(f, (e,));
+                    unreachable!("tag 11 is Expr.proj")
                 }
             }
             _ => r.scalar_field::<u64>(r.num_objs(), 0) as u32 as u64,

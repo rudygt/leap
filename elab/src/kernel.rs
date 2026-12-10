@@ -24,32 +24,52 @@ enum Logged {
     Expr(Expr),
 }
 
-/// Sparse pages cover the environment and persistent expression segments without allocating their gap.
+/// Sparse pages split between base (`< PERSIST_BASE`) and persisted (`>= PERSIST_BASE`) segments
+/// so persisted IDs never allocate an 8 MiB gap table.
 #[derive(Default)]
 struct ExprMemo {
-    pages: Vec<Option<Box<[kt::Expr; 1024]>>>,
+    base_pages: Vec<Option<Box<[kt::Expr; 1024]>>>,
+    persist_pages: Vec<Option<Box<[kt::Expr; 1024]>>>,
 }
 
 impl ExprMemo {
     const EMPTY: kt::Expr = u32::MAX;
 
+    #[inline(always)]
+    fn split(e: Expr) -> (bool, usize, usize) {
+        if e.0 >= crate::expr::PERSIST_BASE {
+            let off = (e.0 - crate::expr::PERSIST_BASE) as usize;
+            (true, off >> 10, off & 1023)
+        } else {
+            let off = e.0 as usize;
+            (false, off >> 10, off & 1023)
+        }
+    }
+
+    #[inline(always)]
     fn get(&self, e: Expr) -> Option<kt::Expr> {
-        let page = self.pages.get(e.0 as usize / 1024)?.as_ref()?;
-        let h = page[e.0 as usize % 1024];
+        let (persisted, pi, slot) = Self::split(e);
+        let pages = if persisted { &self.persist_pages } else { &self.base_pages };
+        let page = pages.get(pi)?.as_ref()?;
+        let h = page[slot];
         (h != Self::EMPTY).then_some(h)
     }
 
+    #[inline]
     fn insert(&mut self, e: Expr, h: kt::Expr) {
         debug_assert_ne!(h, Self::EMPTY);
-        let i = e.0 as usize / 1024;
-        if i >= self.pages.len() {
-            self.pages.resize_with(i + 1, || None);
+        let (persisted, pi, slot) = Self::split(e);
+        let pages = if persisted { &mut self.persist_pages } else { &mut self.base_pages };
+        if pi >= pages.len() {
+            pages.resize_with(pi + 1, || None);
         }
-        self.pages[i].get_or_insert_with(|| Box::new([Self::EMPTY; 1024]))[e.0 as usize % 1024] = h;
+        pages[pi].get_or_insert_with(|| Box::new([Self::EMPTY; 1024]))[slot] = h;
     }
 
     fn remove(&mut self, e: Expr) {
-        self.pages[e.0 as usize / 1024].as_mut().unwrap()[e.0 as usize % 1024] = Self::EMPTY;
+        let (persisted, pi, slot) = Self::split(e);
+        let pages = if persisted { &mut self.persist_pages } else { &mut self.base_pages };
+        pages[pi].as_mut().unwrap()[slot] = Self::EMPTY;
     }
 }
 
@@ -240,6 +260,93 @@ impl ToKernel {
         if let Some(h) = self.get(st, e) {
             return h;
         }
+        self.expr_rec(st, k, e, 0).0
+    }
+
+    fn expr_rec(&mut self, st: &Store, k: &mut Input, e: Expr, depth: u32) -> (kt::Expr, bool) {
+        if let Some(h) = self.get(st, e) {
+            let v = !self.view_terms.is_empty() && self.view_terms.contains(&e);
+            return (h, v);
+        }
+        if depth >= 256 {
+            let h = self.expr_iter(st, k, e);
+            let v = !self.view_terms.is_empty() && self.view_terms.contains(&e);
+            return (h, v);
+        }
+        let mut view = false;
+        let n = match st.get(e) {
+            E::App(f, a) => {
+                let (hf, vf) = self.expr_rec(st, k, f, depth + 1);
+                let (ha, va) = self.expr_rec(st, k, a, depth + 1);
+                view = vf | va;
+                Node::App(hf, ha)
+            }
+            E::Lam(_, _, t, b) => {
+                let (ht, vt) = self.expr_rec(st, k, t, depth + 1);
+                let (hb, vb) = self.expr_rec(st, k, b, depth + 1);
+                view = vt | vb;
+                Node::Lam(ht, hb)
+            }
+            E::Pi(_, _, t, b) => {
+                let (ht, vt) = self.expr_rec(st, k, t, depth + 1);
+                let (hb, vb) = self.expr_rec(st, k, b, depth + 1);
+                view = vt | vb;
+                Node::Pi(ht, hb)
+            }
+            E::Let(_, t, v, b, _) => {
+                let (ht, vt) = self.expr_rec(st, k, t, depth + 1);
+                let (hv, vv) = self.expr_rec(st, k, v, depth + 1);
+                let (hb, vb) = self.expr_rec(st, k, b, depth + 1);
+                view = vt | vv | vb;
+                Node::Let(ht, hv, hb)
+            }
+            E::MData(_, y) => {
+                let (hy, vy) = self.expr_rec(st, k, y, depth + 1);
+                if vy { self.view_terms.insert(e); }
+                self.put(st, e, hy);
+                return (hy, vy);
+            }
+            E::Proj(s, i, y) => {
+                let (hy, vy) = self.expr_rec(st, k, y, depth + 1);
+                let (s, repeated) = self.constant(st, k, s);
+                view = vy | repeated;
+                Node::Proj(s, i.small().expect("kernel input has in-range projection indices"), hy)
+            }
+            E::BVar(i) => Node::Bound(i),
+            E::Sort(l) => Node::Sort(self.level(st, k, l)),
+            E::Const(c, us) => {
+                let (c, repeated) = self.constant(st, k, c);
+                view = repeated;
+                let lvls = st.lv.list_get(us);
+                if lvls.is_empty() {
+                    Node::Const(c, kt::universe_args(&[]))
+                } else if lvls.len() == 1 {
+                    let l0 = self.level(st, k, lvls[0]);
+                    Node::Const(c, kt::universe_args(&[l0]))
+                } else {
+                    let mut k_us: smallvec::SmallVec<[kt::Level; 8]> = smallvec::SmallVec::with_capacity(lvls.len());
+                    for &l in lvls {
+                        k_us.push(self.level(st, k, l));
+                    }
+                    Node::Const(c, kt::universe_args(&k_us))
+                }
+            }
+            E::Nat(n) => Node::Nat(std::sync::Arc::new(n.into())),
+            E::BigNat(i) => Node::Nat(std::sync::Arc::new(st.ex.bignats[i as usize].clone())),
+            E::Str(i) => Node::Str(std::sync::Arc::new(st.ex.strs[i as usize].to_string())),
+            E::FVar(_) | E::MVar(_) => panic!("free or meta variable in a term for the kernel"),
+        };
+        let h = k.node(n);
+        if view {
+            self.view_terms.insert(e);
+        }
+        self.put(st, e, h);
+        (h, view)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn expr_iter(&mut self, st: &Store, k: &mut Input, e: Expr) -> kt::Expr {
         // Children first, iteratively, to bound the native stack.
         let mut stack: smallvec::SmallVec<[(Expr, bool); 64]> = smallvec::smallvec![(e, false)];
         while let Some((x, done)) = stack.pop() {
@@ -513,10 +620,12 @@ impl ToKernel {
                 }
             }
         }
-        for (i, page) in self.exprs.pages.iter().enumerate() {
-            for (j, &h) in page.iter().flat_map(|p| p.iter().enumerate()) {
-                if h != ExprMemo::EMPTY {
-                    ours.entry(h).or_insert(Expr((i * 1024 + j) as u32));
+        for (base, pages) in [(0u32, &self.exprs.base_pages), (crate::expr::PERSIST_BASE, &self.exprs.persist_pages)] {
+            for (i, page) in pages.iter().enumerate() {
+                for (j, &h) in page.iter().flat_map(|p| p.iter().enumerate()) {
+                    if h != ExprMemo::EMPTY {
+                        ours.entry(h).or_insert(Expr(base + (i * 1024 + j) as u32));
+                    }
                 }
             }
         }

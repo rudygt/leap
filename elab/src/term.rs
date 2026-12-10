@@ -906,11 +906,20 @@ impl Store {
                 let ls2 = match cache.lists.iter().find(|(a, _)| *a == ls.0) {
                     Some(&(_, b)) => Levels(b),
                     None => {
-                        let mut v: SmallVec<[Level; 4]> = SmallVec::from_slice(self.lv.list_get(ls));
-                        for l in v.iter_mut() {
-                            *l = self.lv.instantiate(*l, ps, us);
-                        }
-                        let ls2 = if v.as_slice() == self.lv.list_get(ls) { ls } else { self.lv.list(&v) };
+                        let slice = self.lv.list_get(ls);
+                        let ls2 = if slice.len() == 1 {
+                            let l0 = slice[0];
+                            let l1 = self.lv.instantiate(l0, ps, us);
+                            if l1 == l0 { ls } else { self.lv.list(&[l1]) }
+                        } else {
+                            let mut v: SmallVec<[Level; 4]> = SmallVec::from_slice(slice);
+                            let mut changed = false;
+                            for l in v.iter_mut() {
+                                let nl = self.lv.instantiate(*l, ps, us);
+                                if nl != *l { *l = nl; changed = true; }
+                            }
+                            if !changed { ls } else { self.lv.list(&v) }
+                        };
                         cache.lists.push((ls.0, ls2.0));
                         ls2
                     }

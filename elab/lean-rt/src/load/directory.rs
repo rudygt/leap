@@ -234,7 +234,7 @@ impl Cache {
                 for (root, names) in &root_dirs {
                     if !names.contains(&dir_name) { continue; }
                     let cand = root.join(&dir_name).join("ir-functions.bin");
-                    if cand.is_file() && try_candidate(cand, Some(pkey), &mut best) {
+                    if cand.is_file() && try_candidate(cand, None, &mut best) {
                         break;
                     }
                 }

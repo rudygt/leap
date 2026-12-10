@@ -22,6 +22,8 @@ pack_native() {
     exec {nfd}>&-
     return 0
   fi
+  # Every writer holds the lock while it packs, so a temporary file found now is a killed writer's.
+  rm -f "$NATIVE_STATE"/native-objects.tar.zst.tmp.*
   local tmp="$NATIVE_STATE/native-objects.tar.zst.tmp.$$"
   tar -C / -cf - home/agent/.cache/leap/native/objects | zstd -T4 -1 -q -o "$tmp"
   mv "$tmp" "$NATIVE_STATE/native-objects.tar.zst"
@@ -61,8 +63,9 @@ if [ ! -s "$src/deps/leap/$lmkey/format" ]; then
 fi
 [ -n "$lmkey" ] && [ -d "$src/deps/leap/$lmkey" ] || { echo "stateless-archives: no deps/leap set in generation $gen" >&2; exit 1; }
 
+# A temporary directory found while holding the generation's lock is a killed packer's.
+rm -rf "$STATE"/gen-"$gen".tmp.*
 tmp=$STATE/gen-$gen.tmp.$$
-rm -rf "$tmp"
 mkdir -p "$tmp"
 trap 'rm -rf "$tmp"' EXIT
 
@@ -107,10 +110,12 @@ mv "$tmp" "$dir"
 trap - EXIT
 echo "stateless-archives: gen-$gen ready in $((SECONDS - t0))s (core-tests=$(ls -lh "$dir/core-tests.tar.zst" | awk '{print $5}'), projects=$(ls -lh "$dir/projects.tar.zst" | awk '{print $5}'))" >&2
 
-# Prune archive directories older than gen - 1 (keep at most 2 generations on host disk).
+# Prune archive directories older than gen - 1, and killed packers' temporary ones of those (keep at most 2
+# generations on host disk).
 for old in "$STATE"/gen-[0-9]*; do
   [ -d "$old" ] || continue
   n=${old##*gen-}
+  n=${n%%.tmp.*}
   [[ $n =~ ^[0-9]+$ ]] && [ "$n" -lt $((gen - 1)) ] || continue
   rm -rf "$old" "$STATE/gen-$n.lock"
 done

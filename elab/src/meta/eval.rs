@@ -482,10 +482,21 @@ impl Meta {
                         val = self.make_val(x, val.benv, val.lenv);
                     }
                     E::App(f, a) => {
-                        let arg = self.make_val(a, val.benv, val.lenv);
-                        spine.push(arg);
-                        head_reduced = false;
-                        val = self.make_val(f, val.benv, val.lenv);
+                        if val.benv.is_empty() && val.lenv.is_empty() {
+                            spine.push(Val::closed(a));
+                            let mut cur = f;
+                            while let Some((nf, na)) = self.st.ex.app_children(cur) {
+                                spine.push(Val::closed(na));
+                                cur = nf;
+                            }
+                            head_reduced = false;
+                            val = Val::closed(cur);
+                        } else {
+                            let arg = self.make_val(a, val.benv, val.lenv);
+                            spine.push(arg);
+                            head_reduced = false;
+                            val = self.make_val(f, val.benv, val.lenv);
+                        }
                     }
                     E::BVar(j) => {
                         if j < val.benv.len {

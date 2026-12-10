@@ -728,6 +728,14 @@ pub(super) fn alpha_eq_of<C: Core>(rt: &mut Rt<H<C>>, x: E, y: E) -> R<bool> {
     if !rx.is_external() && !ry.is_external() {
         let tx = rx.obj_tag();
         if tx != ry.obj_tag() { return Ok(false); }
+        match tx {
+            5 => return Ok(rx.field(0).same(ry.field(0)) && rx.field(1).same(ry.field(1))),
+            6 | 7 => return Ok(rx.field(1).same(ry.field(1)) && rx.field(2).same(ry.field(2))),
+            8 => return Ok(rx.scalar_field::<u8>(4, 8) == ry.scalar_field::<u8>(4, 8)
+                && rx.field(2).same(ry.field(2))
+                && rx.field(3).same(ry.field(3))),
+            _ => {}
+        }
         return match (x.view(rt)?, y.view(rt)?) {
             (ExprView::App(a), ExprView::App(b)) => Ok(a.fn_(rt)?.same(b.fn_(rt)?) && a.arg(rt)?.same(b.arg(rt)?)),
             (ExprView::Lam(a), ExprView::Lam(b)) => Ok(a.binder_type(rt)?.same(b.binder_type(rt)?) && a.body(rt)?.same(b.body(rt)?)),
@@ -1503,5 +1511,28 @@ mod tests {
                 }
             });
         }).unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn name_tree_value_matches_quick_cmp_including_hash_collisions() {
+        let anon = Obj::<lean::Name>::anonymous_impl();
+        let base = lean_rt::name::mk_str(lean_rt::name::mk_num(anon.clone(), 5), "x");
+        let h = base.borrow().hash();
+        let c1 = Obj::<lean::Name>::str_impl(h, lean_rt::name::mk_num(anon.clone(), 6), Obj::<lean_rt::view::Str>::string_of("x"));
+        let c2 = Obj::<lean::Name>::str_impl(h, lean_rt::name::mk_num(anon.clone(), 5), Obj::<lean_rt::view::Str>::string_of("y"));
+        let c3 = Obj::<lean::Name>::num_impl(h, lean_rt::name::mk_num(anon.clone(), 5), Obj::<Nat>::of_u64(42));
+        let c_anon = Obj::<lean::Name>::str_impl(1723, anon.clone(), Obj::<lean_rt::view::Str>::string_of("collide_anon"));
+        let missing_collide = Obj::<lean::Name>::str_impl(h, lean_rt::name::mk_num(anon.clone(), 5), Obj::<lean_rt::view::Str>::string_of("z"));
+        let keys = [anon.clone(), base.clone(), c1, c2, c3, c_anon, lean_rt::name::mk_str(anon.clone(), "α.β")];
+        let mut tree: Obj<TreeImpl<lean::Name, Nat>> = Obj::<TreeImpl<lean::Name, Nat>>::leaf();
+        for (i, k) in keys.iter().enumerate() {
+            tree = name_tree_insert(tree, k.clone(), Obj::<Nat>::small(i + 10)).expect("insert");
+        }
+        for (i, k) in keys.iter().enumerate() {
+            assert_eq!(name_tree_value(tree.borrow(), k.borrow()).and_then(|v: Ref<'_, Nat>| v.small()), Some(i + 10), "same ptr {i}");
+        }
+        let base_copy = lean_rt::name::mk_str(lean_rt::name::mk_num(anon.clone(), 5), "x");
+        assert_eq!(name_tree_value(tree.borrow(), base_copy.borrow()).and_then(|v: Ref<'_, Nat>| v.small()), Some(11));
+        assert!(name_tree_value(tree.borrow(), missing_collide.borrow()).is_none());
     }
 }

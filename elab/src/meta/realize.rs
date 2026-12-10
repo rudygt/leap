@@ -158,16 +158,19 @@ pub(super) struct Tables {
 pub(super) type TablesKey = (usize, u64, bool, u64, usize);
 
 impl Meta {
+    fn kernel_imported_sections(&self) -> Vec<(crate::kernel::worker::NativeModule, crate::kernel::worker::SectionAt)> {
+        let modules = self.modules.as_ref().expect("the build's modules");
+        let sources = &self.root_kernels.sources;
+        sources.imported.iter().map(|(module, at)| {
+            let partial_axioms = crate::build::artifacts::module_partial_axioms(&sources.partial_axioms, modules, module.index);
+            (crate::kernel::worker::NativeModule { partial_axioms, ..module.clone() }, at.clone())
+        }).collect()
+    }
+
     /// A kernel process of its own holding what the build's kernel holds: the dependencies' image and every section
     /// installed since, with their partial axioms ([`crate::kernel::worker::BuildKernel::from_sources`]).
     pub(crate) fn kernel_from_sources(&self) -> Result<crate::kernel::worker::BuildKernel, String> {
-        let modules = self.modules.as_ref().expect("the build's modules");
-        let sources = &self.root_kernels.sources;
-        let imported = sources.imported.iter().map(|(module, at)| {
-            let partial_axioms = crate::build::artifacts::module_partial_axioms(&sources.partial_axioms, modules, module.index);
-            (crate::kernel::worker::NativeModule { partial_axioms, ..module.clone() }, at.clone())
-        }).collect();
-        crate::kernel::worker::BuildKernel::from_sources(sources, imported)
+        crate::kernel::worker::BuildKernel::from_sources(&self.root_kernels.sources, self.kernel_imported_sections())
     }
 
     /// `f` on the build's kernel (none without one). A kernel process that ended, found before `f` or by it
@@ -190,8 +193,11 @@ impl Meta {
 
     fn revive_kernel(&mut self, why: &str) {
         eprintln!("kernel process {why}: starting one from its sources");
-        let new = self.kernel_from_sources().unwrap_or_else(|e| panic!("restarting the build's kernel: {e}"));
+        let imported = self.kernel_imported_sections();
+        let new = crate::kernel::worker::BuildKernel::from_sources(&self.root_kernels.sources, imported.clone())
+            .unwrap_or_else(|e| panic!("restarting the build's kernel: {e}"));
         self.kernel.as_mut().expect("the build's kernel").replace_lost(new);
+        self.kernel_replayed = imported.into_iter().map(|(m, at)| (m, at, false)).collect();
     }
 
     pub fn environment_checkpoint(&self) -> Checkpoint {
@@ -396,8 +402,9 @@ impl Meta {
 
     pub fn fork_realization(&mut self, env: &Environment) -> Meta {
         let empty = self.realization_stores.pop().unwrap_or_else(Store::empty);
+        let empty_env = self.realization_envs.pop().unwrap_or_else(|| Env::new(Vec::new()));
         let memos = self.realization_memos.pop();
-        let mut inner = Meta::with_known_memos(empty, Env::new(Vec::new()), env.info.clone(), self.k.clone(), memos, false);
+        let mut inner = Meta::with_known_memos(empty, empty_env, env.info.clone(), self.k.clone(), memos, false);
         Self::swap_realization_data(self, &mut inner);
         // An import root's environment checks with the root's kernel, the others with the module's.
         let (from, to) = (inner.root_kernels.key(self.modules.as_ref()), inner.root_kernels.key(env.modules.as_ref()));
@@ -471,6 +478,7 @@ impl Meta {
         self.hb.units = inner.hb.units;
         self.hb.remainder = inner.hb.remainder;
         self.realization_stores.push(inner.st);
+        self.realization_envs.push(inner.env);
         if self.realization_memos.len() < 2 {
             self.realization_memos.push(super::RealizationMemos {
                 imv_memo: inner.imv_memo,
@@ -486,7 +494,7 @@ impl Meta {
         macro_rules! shared { ($($field:ident),* $(,)?) => { $(std::mem::swap(&mut a.$field, &mut b.$field);)* } }
         // Native variable IDs are unique within the shared term store. Each fresh context allocates after
         // the existing IDs, while the Lean name maps determine which of them its context can reach.
-        shared!(st, env, kernel, root_kernels, fvars, ctx_nodes, mvars, massign, dassign, lmvars, lassign, realization_stores, realization_memos, membership_pool);
+        shared!(st, env, kernel, root_kernels, fvars, ctx_nodes, mvars, massign, dassign, lmvars, lassign, realization_stores, realization_envs, realization_memos, membership_pool);
         std::mem::swap(&mut a.st.fvar_alias, &mut b.st.fvar_alias);
         std::mem::swap(&mut a.st.aliased_roots, &mut b.st.aliased_roots);
         std::mem::swap(&mut a.st.fvar_alias_ver, &mut b.st.fvar_alias_ver);

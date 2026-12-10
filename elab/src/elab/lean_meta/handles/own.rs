@@ -199,6 +199,72 @@ impl Published {
     fn immutable_fresh(&mut self, root: Ref<'_>, images: &mut super::ImageRanges, persistent: &mut super::persistent::Persistent) -> bool {
         if root.is_scalar() || images.contains(root.addr()) { return true; }
         self.path.clear();
+        self.immutable_fresh_rec(root, true, 0, images, persistent).unwrap_or(false)
+    }
+
+    /// Returns `Some(true)` if immutable, `Some(false)` if mutable content was found, `None` if a cycle aborted the walk.
+    fn immutable_fresh_rec(
+        &mut self,
+        o: Ref<'_>,
+        is_root: bool,
+        depth: u32,
+        images: &mut super::ImageRanges,
+        persistent: &mut super::persistent::Persistent,
+    ) -> Option<bool> {
+        if o.is_scalar() { return Some(true); }
+        let addr = o.addr();
+        if images.contains(addr) { return Some(true); }
+        let rc = o.ref_count();
+        if rc == 0 && persistent.contains(addr) { return Some(true); }
+        if rc != 1 && self.contains_id(o.id()) { return Some(true); }
+        let fields = match o.graph_node() {
+            lean_rt::obj::GraphNode::Compound(fields) => fields,
+            lean_rt::obj::GraphNode::Ref | lean_rt::obj::GraphNode::Thunk if rc <= 0 => return Some(true),
+            lean_rt::obj::GraphNode::Promise | lean_rt::obj::GraphNode::Ref | lean_rt::obj::GraphNode::Thunk => return Some(false),
+            lean_rt::obj::GraphNode::Task => {
+                let state = o.task_state();
+                return Some(state.completed && state.converted && state.stable);
+            }
+            lean_rt::obj::GraphNode::External if extensions(o) || local_handle(o) => return Some(false),
+            _ => return Some(true),
+        };
+        if fields.is_empty() { return Some(true); }
+        if depth >= 256 {
+            // Preserve any active ancestor path while completing this deep subtree iteratively.
+            return Some(self.immutable_fresh_iter(o, is_root, images, persistent));
+        }
+        let track = is_root || rc != 1;
+        if track && !self.path.push(addr) {
+            return None;
+        }
+        let mut all_ok = true;
+        for &field in fields {
+            match self.immutable_fresh_rec(field, false, depth + 1, images, persistent) {
+                Some(true) => {}
+                Some(false) => all_ok = false,
+                None => {
+                    if track { self.path.pop(addr); }
+                    return None;
+                }
+            }
+        }
+        if track {
+            self.path.pop(addr);
+            if all_ok {
+                if rc == 0 {
+                    persistent.insert(addr);
+                } else {
+                    self.nodes.insert(Root::of(o));
+                }
+            }
+        }
+        Some(all_ok)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn immutable_fresh_iter(&mut self, root: Ref<'_>, is_root: bool, images: &mut super::ImageRanges, persistent: &mut super::persistent::Persistent) -> bool {
+        let _ = is_root;
         self.open.clear();
         let mut pending: smallvec::SmallVec<[Ref<'_>; 64]> = smallvec::SmallVec::new();
         pending.push(root);

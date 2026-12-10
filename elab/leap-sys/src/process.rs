@@ -268,11 +268,23 @@ fn assert_no_extra_threads(what: &str) {
         .file_name()
         .and_then(|t| t.to_str()?.parse().ok())
         .expect("this thread's id");
-    let threads: Vec<libc::pid_t> = std::fs::read_dir("/proc/self/task")
-        .expect("this process's threads")
-        .flatten()
-        .filter_map(|t| t.file_name().to_str()?.parse().ok())
-        .collect();
+    let read_threads = || -> Vec<libc::pid_t> {
+        std::fs::read_dir("/proc/self/task")
+            .expect("this process's threads")
+            .flatten()
+            .filter_map(|t| t.file_name().to_str()?.parse().ok())
+            .collect()
+    };
+    let mut threads = read_threads();
+    if !threads.iter().all(|&t| t == me || t == main) {
+        // On Linux, `pthread_join` returns via `CLONE_CHILD_CLEARTID` slightly before the kernel removes
+        // the exiting thread's `/proc/self/task/<tid>` entry; wait briefly for the reap to finish.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        while !threads.iter().all(|&t| t == me || t == main) && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+            threads = read_threads();
+        }
+    }
     assert!(
         threads.iter().all(|&t| t == me || t == main),
         "threads besides the main one when {what}: {threads:?}"

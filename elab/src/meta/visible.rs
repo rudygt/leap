@@ -49,42 +49,57 @@ impl Meta {
             );
             let mut epoch = self.seen_cache_gen.get();
             if self.seen_cache_stamp.get() != stamp {
-                self.seen_cache_stamp.set(stamp);
-                epoch = epoch.wrapping_add(1);
-                if epoch == 0 {
-                    for slot in self.seen_cache.iter() { slot.set((0, 0, 0)); }
-                    epoch = 1;
-                }
-                self.seen_cache_gen.set(epoch);
+                epoch = self.bump_seen_cache(stamp);
             }
             let idx = (n.0.wrapping_mul(0x9E37_79B9) >> 20) as usize;
             let slot = &self.seen_cache[idx];
-            let (k, g, packed) = slot.get();
-            if k == n.0 && g == epoch {
-                return if packed == u32::MAX {
+            let word = slot.get();
+            if (word as u32) == n.0 && ((word >> 56) as u8) == epoch {
+                let payload = ((word >> 32) as u32) & 0x00FF_FFFF;
+                return if payload == 0x00FF_FFFF {
                     None
                 } else {
-                    Some(((packed >> 4) as usize, ((packed >> 1) & 7) as u8, (packed & 1) != 0))
+                    Some(((payload >> 4) as usize, ((payload >> 1) & 7) as u8, (payload & 1) != 0))
                 };
             }
-            let res = self.seen_form_slow::<false>(n);
-            match res {
-                Some((i, axiom)) => {
-                    let tag = if axiom { Kind::AXIOM } else { self.env.kind_tag(&self.st, i) };
-                    if i < ((1 << 28) - 1) {
-                        slot.set((n.0, epoch, ((i as u32) << 4) | (((tag & 7) as u32) << 1) | (axiom as u32)));
-                    }
-                    return Some((i, tag, axiom));
-                }
-                None => {
-                    slot.set((n.0, epoch, u32::MAX));
-                    return None;
-                }
-            }
+            return self.seen_form_miss(n, slot, epoch);
         }
         let (i, axiom) = self.seen_form_slow::<KERNEL>(n)?;
         let tag = if axiom { Kind::AXIOM } else { self.env.kind_tag(&self.st, i) };
         Some((i, tag, axiom))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bump_seen_cache(&self, stamp: (usize, usize, usize, u64, u64, u8)) -> u8 {
+        self.seen_cache_stamp.set(stamp);
+        let mut epoch = self.seen_cache_gen.get().wrapping_add(1);
+        if epoch == 0 {
+            for slot in self.seen_cache.iter() {
+                slot.set(0);
+            }
+            epoch = 1;
+        }
+        self.seen_cache_gen.set(epoch);
+        epoch
+    }
+
+    #[inline(never)]
+    fn seen_form_miss(&self, n: Name, slot: &std::cell::Cell<u64>, epoch: u8) -> Option<(usize, u8, bool)> {
+        match self.seen_form_slow::<false>(n) {
+            Some((i, axiom)) => {
+                let tag = if axiom { Kind::AXIOM } else { self.env.kind_tag(&self.st, i) };
+                if i < ((1 << 20) - 1) {
+                    let payload = ((i as u32) << 4) | (((tag & 7) as u32) << 1) | (axiom as u32);
+                    slot.set(u64::from(n.0) | (u64::from(payload) << 32) | (u64::from(epoch) << 56));
+                }
+                Some((i, tag, axiom))
+            }
+            None => {
+                slot.set(u64::from(n.0) | (0x00FF_FFFFu64 << 32) | (u64::from(epoch) << 56));
+                None
+            }
+        }
     }
 
     #[inline(never)]

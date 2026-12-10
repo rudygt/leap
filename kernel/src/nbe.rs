@@ -144,10 +144,6 @@ const DEPTH_LIMIT: u32 = 500_000;
 /// heads are unfolded instead.
 const PROBE_BUDGET: u32 = 2048;
 
-/// How many native operations on arguments with variables may be reading their arguments as numerals at once: `x * 0 + k`
-/// in `Nat.ble (x * 0 + k) m` is read through two.
-const OPEN_READS: u32 = 2;
-
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
 pub(crate) struct V(u32);
 const _: () = assert!(std::mem::size_of::<Result<V>>() == 8);
@@ -1347,8 +1343,6 @@ pub(crate) struct Engine<'a> {
     /// Conversion may compute Nat arithmetic on terms with variables
     /// (an `eagerReduce` argument is being checked).
     eager: bool,
-    /// How many operations on arguments with variables are reading their arguments as numerals (`OPEN_READS`).
-    reading_open: u32,
     /// When binary Nat operations compute natively.
     native: Native,
     /// The operation whose missing verdict stopped this check ([`Native::OnDemand`]).
@@ -1944,7 +1938,6 @@ impl<'a> Engine<'a> {
             known,
             string_expansion_supported: None,
             eager: false,
-            reading_open: 0,
             native: Native::Recorded,
             wanted: None,
             d: 0,
@@ -3974,10 +3967,6 @@ impl<'a> Engine<'a> {
         self.nat_from_whnf(w)
     }
 
-    /// The numeral weak head normal form `v` denotes: a literal or `Nat.zero` under `Nat.succ`s. Only a closed
-    /// predecessor is reduced; an open one is taken as no numeral, since reducing it to find out can take as many steps
-    /// as the numeral it is added to (`x + k` reduces to `Nat.succ (x + (k - 1))`). So reading an argument as a numeral
-    /// never normalizes an open chain down a large literal, in weak head normalization and in conversion alike.
     fn nat_from_whnf(&mut self, mut v: V) -> Result<Option<BigUint>> {
         let mut succs = 0u64;
         loop {
@@ -3993,9 +3982,6 @@ impl<'a> Engine<'a> {
             if Some(c) == self.known.nat_succ && self.view().spine_len(sp) == 1 {
                 succs = succs.checked_add(1).expect("nat successor count overflow");
                 let pred = self.view().args(sp)[0];
-                if !self.closed(pred) {
-                    return Ok(None);
-                }
                 v = self.whnf(pred)?;
                 continue;
             }
@@ -4145,6 +4131,37 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// One lazy delta step of a definition application `v` in conversion.
+    /// As in Lean's lazy delta reduction, Nat literal arithmetic applies here
+    /// only to arguments without variables, or under `eagerReduce`: on open
+    /// arguments it could normalize a long open chain down a large literal.
+    /// Such an operation unfolds to its definition instead, and the result is
+    /// not recorded as `v`'s reduct, so that weak head normalization, which
+    /// computes the arithmetic regardless, still does.
+    fn delta_step(&mut self, v: V) -> Result<Option<V>> {
+        if let Val::Neutral(Head::Const(n, levels, Class::Definition), sp) = self.view().val(v)
+            && self.s.vals[v.0 as usize].red == NONE
+            && !self.eager
+            && self.view().spine_len(sp) == 2
+            && Op::of(self.view().name(n)).is_some()
+        {
+            let (a0, a1) = {
+                let args = self.view().args(sp);
+                (args[0], args[1])
+            };
+            if !(self.closed(a0) && self.closed(a1)) {
+                self.charge_probe()?;
+                return self.guarded(|en| {
+                    let Some(h) = en.definition(n, levels)? else {
+                        return Ok(None);
+                    };
+                    en.apply_spine(h, sp).map(Some)
+                });
+            }
+        }
+        self.step(v, false)
+    }
+
     /// The value of definition `n` at `levels`, evaluated once per store.
     fn definition(&mut self, n: Name, levels: List) -> Result<Option<V>> {
         if let Some(&v) = self.s.unfolded.get(&(n, levels)) {
@@ -4227,30 +4244,12 @@ impl<'a> Engine<'a> {
         true
     }
 
-    /// The numerals the arguments of a native operation denote (`native_arithmetic`).
-    fn native_operands(&mut self, op: Op, n: Name, arg0: V, arg1: V, whnf: bool) -> Result<Option<(BigUint, BigUint)>> {
-        // The second argument first: it is the recursion argument of the
-        // structurally defined operations, whose unfolding needs its normal
-        // form anyway, and a stuck one fails fast without normalizing the
-        // first, which may be a long chain of the same operation.
-        let Some(b) = self.as_nat(arg1)? else {
-            return Ok(None);
-        };
-        let left = if op == Op::Add && b.is_one() && whnf && self.probe.is_none()
-            && matches!(self.view().val(arg0), Val::Neutral(Head::Const(_, _, Class::Recursor), _))
-        {
-            self.increment_operand(arg0, n, arg1)?
-        } else {
-            self.as_nat(arg0)?
-        };
-        Ok(left.map(|a| (a, b)))
-    }
-
     /// Binary Nat operations on numerals, computed with big integers when the
     /// store records that the operation's definition satisfies its equation
     /// schemas (`native::authorized`),
-    /// whenever both arguments reduce to numerals (`as_nat`), in weak head
-    /// normalization and conversion alike.
+    /// whenever both arguments reduce to numerals (as in Lean's weak head
+    /// normalization; conversion's lazy delta step restricts it, see
+    /// `delta_step`).
     fn native_arithmetic(&mut self, n: Name, sp: u32, whnf: bool) -> Result<Option<V>> {
         if self.native == Native::Off || self.view().spine_len(sp) != 2 {
             return Ok(None);
@@ -4274,31 +4273,21 @@ impl<'a> Engine<'a> {
             let args = self.view().args(sp);
             (args[0], args[1])
         };
-        // An operation on arguments with variables reads them as numerals, and so does such an operation met while
-        // reading them, down to `OPEN_READS` of them: reading `2 * (x + k)` unfolds it to `2 * (x + (k - 1)) + 2`, and
-        // reading every operation nested this way would descend once per successor of `k`.
-        let open = !self.eager && !(self.closed(arg0) && self.closed(arg1));
-        if open && self.reading_open >= OPEN_READS {
+        // The second argument first: it is the recursion argument of the
+        // structurally defined operations, whose unfolding needs its normal
+        // form anyway, and a stuck one fails fast without normalizing the
+        // first, which may be a long chain of the same operation.
+        let Some(b) = self.as_nat(arg1)? else {
             return Ok(None);
-        }
-        let outer = self.reading_open;
-        self.reading_open = outer + u32::from(open);
-        // Conversion reads an open operation's arguments under a probe's budget, as lazy delta reduction would rather
-        // unfold the operation than normalize its arguments: an argument whose reading exhausts it is no numeral here.
-        let probed = open && !whnf && self.probe.is_none();
-        if probed {
-            self.probe = Some(PROBE_BUDGET);
-        }
-        let operands = self.native_operands(op, n, arg0, arg1, whnf);
-        self.reading_open = outer;
-        if probed {
-            self.probe = None;
-            if std::mem::take(&mut self.aborted) {
-                self.failure = None;
-                return Ok(None);
-            }
-        }
-        let Some((a, b)) = operands? else {
+        };
+        let left = if op == Op::Add && b.is_one() && whnf && self.probe.is_none()
+            && matches!(self.view().val(arg0), Val::Neutral(Head::Const(_, _, Class::Recursor), _))
+        {
+            self.increment_operand(arg0, n, arg1)?
+        } else {
+            self.as_nat(arg0)?
+        };
+        let Some(a) = left else {
             return Ok(None);
         };
         let result = match op {
@@ -6184,16 +6173,16 @@ impl<'a> Engine<'a> {
             (true, true) => {
                 let (rx, ry) = (self.view().delta_rank(x), self.view().delta_rank(y));
                 let (sx, sy) = if self.same_head(x, y) || rx == ry {
-                    (self.step(x, false)?, self.step(y, false)?)
+                    (self.delta_step(x)?, self.delta_step(y)?)
                 } else if rx > ry {
-                    (self.step(x, false)?, None)
+                    (self.delta_step(x)?, None)
                 } else {
-                    (None, self.step(y, false)?)
+                    (None, self.delta_step(y)?)
                 };
                 match (sx, sy) {
                     (None, None) => {
                         // The preferred side did not unfold; try the other.
-                        let (sx, sy) = (self.step(x, false)?, self.step(y, false)?);
+                        let (sx, sy) = (self.delta_step(x)?, self.delta_step(y)?);
                         if sx.is_some() || sy.is_some() {
                             return Ok(Step::Next(sx.unwrap_or(x), sy.unwrap_or(y)));
                         }
@@ -6202,12 +6191,12 @@ impl<'a> Engine<'a> {
                 }
             }
             (true, false) => {
-                if let Some(r) = self.step(x, false)? {
+                if let Some(r) = self.delta_step(x)? {
                     return Ok(Step::Next(r, y));
                 }
             }
             (false, true) => {
-                if let Some(r) = self.step(y, false)? {
+                if let Some(r) = self.delta_step(y)? {
                     return Ok(Step::Next(x, r));
                 }
             }
@@ -6983,38 +6972,6 @@ mod tests {
             let Val::Nat(index) = engine.view().val(result) else { unreachable!() };
             assert_eq!(engine.s.nats[index as usize].as_ref(), &BigUint::from(expected));
         }
-    }
-
-    /// `(x + (2^64 - 1)) % 2^64` with `x` a variable is no numeral: native arithmetic declines it at once, without
-    /// reducing `x + (2^64 - 1)` one successor at a time.
-    #[test]
-    fn an_open_sum_with_a_large_numeral_is_no_numeral() {
-        let mut input = crate::parse::Input::new(std::num::NonZeroUsize::MIN);
-        input.read(include_bytes!("../tests/nat-init-4.35.0.ndjson").as_slice(), None).unwrap();
-        let mut engine = Engine::new(
-            std::mem::take(&mut input.t), None, &input.env, &crate::synthetic::Context::LIVE, Store::default(), vec![], false, false,
-        );
-        let (add, modulo) = (input.env.name_map()["Nat.add"], input.env.name_map()["Nat.mod"]);
-        for name in [add, modulo] {
-            assert!(crate::native::authorized(&mut engine.t, &input.env, &crate::synthetic::Context::LIVE, &mut engine.s.native, name));
-        }
-        let nat = engine.named(input.env.name_map()["Nat"], &[]);
-        let x = engine.fresh(0, nat);
-        let large = engine.nat(BigUint::from(u64::MAX));
-        let add = engine.named(add, &[]);
-        let add = engine.neutral_apply(add, x);
-        let sum = engine.neutral_apply(add, large);
-        let modulus = engine.nat(BigUint::from(u64::MAX) + 1u32);
-        let modulo_f = engine.named(modulo, &[]);
-        let left = engine.neutral_apply(modulo_f, sum);
-        let application = engine.neutral_apply(left, modulus);
-        let Val::Neutral(_, spine) = engine.view().val(application) else { unreachable!() };
-        static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let result = crate::limits::with_limits(1_000_000, 0, &NEVER, || {
-            engine.budget = crate::limits::Budget::from(crate::limits::Limits::declaring());
-            engine.native_arithmetic(modulo, spine, true)
-        });
-        assert!(matches!(result, Ok(None)));
     }
 
     fn string_iota_is_stuck(ctor_params: usize, positive: bool, k: bool, supported: bool) -> bool {
