@@ -458,7 +458,12 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
         leap_sys::write_watch::before_fork();
         match fork_child("a lane") {
             Forked::Child => {
+                // The lane's writes to what it inherited are watched from its first instruction: those of its setup
+                // (phase 0), a fixed number per lane, and those of its module's build, none.
                 leap_sys::write_watch::in_child_reset();
+                leap_sys::write_watch::arm_lane();
+                // Whatever the lane allocates, from here on, in a heap of its own.
+                crate::elab::allocator_after_fork();
                 IN_LANE.store(true, std::sync::atomic::Ordering::Relaxed);
                 crate::shared::set_zygote_mode(false);
                 if externs_stale {
@@ -482,7 +487,6 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
             }
             Forked::Parent(pid, pidfd) => {
                 drop(done_write);
-                leap_sys::allocator::zygote_after_first_fork();
                 leap_sys::write_watch::arm_zygote();
                 running.insert(pid, LaneProcess { lane: i, pidfd, done: Some(done_read) });
                 None

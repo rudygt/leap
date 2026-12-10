@@ -233,6 +233,11 @@ impl<T: 'static> Shared<T> {
         }
     }
     /// Freeze this value once in `freeze_base()` before the first `fork()`.
+    #[inline]
+    pub fn is_frozen(&self) -> bool {
+        matches!(self, Self::Frozen(_))
+    }
+
     pub fn freeze(&mut self) where T: 'static {
         match self {
             Self::Live(rc) => {
@@ -597,6 +602,9 @@ impl<K: Eq + std::hash::Hash, V> LaneMap<K, V> {
     pub fn values(&self) -> impl Iterator<Item = &V> { self.base.values().chain(self.zygote.values()).chain(self.own.values()) }
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
         self.base.values_mut().chain(self.zygote.values_mut()).chain(self.own.values_mut())
+    }
+    pub fn own_values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.own.values_mut()
     }
     /// In the zygote after freezing the dependency base: the entries so far become the immutable base layer.
     pub fn freeze_base(&mut self) {

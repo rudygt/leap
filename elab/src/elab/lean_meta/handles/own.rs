@@ -575,6 +575,12 @@ impl Objects {
         }
     }
 
+    pub(crate) fn freeze_incremental(&self, visited: &mut rustc_hash::FxHashSet<usize>) {
+        for r in &self.published.nodes {
+            lean_rt::obj::freeze_root(r, visited);
+        }
+    }
+
     pub(crate) fn freeze_base(&mut self) {
         self.persistent.freeze_base();
         self.published.freeze_base();

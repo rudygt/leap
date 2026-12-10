@@ -1761,6 +1761,66 @@ impl<H: Host> Rt<H> {
         self.freeze_native_for_fork(visited);
     }
 
+    /// Incremental post-base freeze in the zygote: only visits functions, entry slots, and native
+    /// lane tables added or modified since `layer_for_zygote()`, instead of scanning all base tables.
+    pub fn freeze_incremental(&mut self, visited: &mut rustc_hash::FxHashSet<usize>) {
+        let b = self.entry.base.len();
+        let z = self.entry.zygote_own.len();
+        let mut to_const = Vec::new();
+        for (&id32, &entry) in &self.entry.overrides {
+            let id = id32 as usize;
+            match entry {
+                Entry::Const(v) if v != 0 && v & 1 == 0 => {
+                    if self.fns[id].head.as_ref().is_some_and(|h| h.ret.is_obj()) {
+                        crate::obj::freeze_persistent(std::ptr::with_exposed_provenance_mut(v as usize), visited);
+                    }
+                }
+                Entry::ConstShared(v) if v != 0 && v & 1 == 0 => {
+                    let ptr = std::ptr::with_exposed_provenance_mut(v as usize);
+                    crate::obj::freeze_persistent(ptr, visited);
+                    // SAFETY: `Entry::ConstShared` holds a live heap Lean object.
+                    if unsafe { Ref::from_word(v) }.is_persistent() {
+                        to_const.push((id, v));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (off, &entry) in self.entry.own.iter().enumerate() {
+            let id = b + z + off;
+            match entry {
+                Entry::Const(v) if v != 0 && v & 1 == 0 => {
+                    if self.fns[id].head.as_ref().is_some_and(|h| h.ret.is_obj()) {
+                        crate::obj::freeze_persistent(std::ptr::with_exposed_provenance_mut(v as usize), visited);
+                    }
+                }
+                Entry::ConstShared(v) if v != 0 && v & 1 == 0 => {
+                    let ptr = std::ptr::with_exposed_provenance_mut(v as usize);
+                    crate::obj::freeze_persistent(ptr, visited);
+                    // SAFETY: `Entry::ConstShared` holds a live heap Lean object.
+                    if unsafe { Ref::from_word(v) }.is_persistent() {
+                        to_const.push((id, v));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (id, v) in to_const {
+            self.entry.set(id, Entry::Const(v));
+        }
+        for fun in self.fns.changed.values_mut() {
+            if fun.head.as_ref().is_some_and(Head::needs_freeze_for_fork) {
+                fun.head.as_mut().unwrap().freeze_for_fork();
+            }
+        }
+        for fun in &mut self.fns.added {
+            if fun.head.as_ref().is_some_and(Head::needs_freeze_for_fork) {
+                fun.head.as_mut().unwrap().freeze_for_fork();
+            }
+        }
+        self.freeze_native_incremental(visited);
+    }
+
     /// Freeze base runtime tables in the zygote after base load so post-base `absorb_learned`,
     /// lazy signature decodes, constant/bytecode caching, and native slot updates go onto the
     /// post-base heap without dirtying frozen base pages.

@@ -3090,6 +3090,19 @@ pub fn freeze_for_fork<C: Core>(e: &mut Elab<C>) {
     }
 }
 
+/// Incremental post-base freeze before a fork in the zygote: freezes only state added or modified
+/// since `layer_for_zygote()` instead of re-walking the frozen dependency base on every fork.
+pub fn freeze_incremental<C: Core>(e: &mut Elab<C>) {
+    e.m.st().ex.freeze_for_fork();
+    RECORDS.with(|r| r.borrow_mut().freeze());
+    if let Some(mut meta) = Meta::<C>::enter(e) {
+        let mut visited = rustc_hash::FxHashSet::default();
+        meta.rt.freeze_incremental(&mut visited);
+        meta.rt.host.hs.freeze_incremental(&mut visited);
+        meta.rt.host.exts.freeze_incremental(&mut visited);
+    }
+}
+
 pub fn layer_for_zygote<C: Core>(e: &mut Elab<C>) {
     Meta::<C>::rebox_for_lane();
     TERM_ELAB_KINDS.with(|m| {

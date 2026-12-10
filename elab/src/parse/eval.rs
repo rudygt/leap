@@ -457,6 +457,11 @@ impl Memo {
             v.freeze(memo);
         }
     }
+    pub(super) fn freeze_incremental(&mut self, memo: &mut FxHashMap<usize, Th>) {
+        for v in self.consts.own_values_mut() {
+            v.freeze(memo);
+        }
+    }
     pub(super) fn freeze_base(&mut self) {
         self.consts.freeze_base();
     }

@@ -469,6 +469,38 @@ impl Parsers {
                 scope.freeze();
             }
             for entries in self.zygote.modules.values_mut() {
+                if !entries.is_frozen() {
+                    entries.freeze_with(|vec| {
+                        for (_, scoped) in vec.iter_mut() {
+                            if let Scoped::Category(_, cat) = scoped {
+                                cat.freeze_with(Category::freeze);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    /// Incremental post-base freeze in the zygote: only walks unfrozen zygote overlay entries.
+    pub fn freeze_incremental(&mut self) {
+        let mut th_memo = FxHashMap::default();
+        self.g.freeze_for_fork();
+        self.memo.freeze_incremental(&mut th_memo);
+        for v in &mut self.g.zygote.closures {
+            v.freeze(&mut th_memo);
+        }
+        for v in self.zygote.aliases.values_mut() {
+            v.freeze(&mut th_memo);
+        }
+        for scope in self.zygote.bases.values_mut() {
+            scope.freeze();
+        }
+        for scope in self.layers.iter_mut().flatten() {
+            scope.freeze();
+        }
+        for entries in self.zygote.modules.values_mut() {
+            if !entries.is_frozen() {
                 entries.freeze_with(|vec| {
                     for (_, scoped) in vec.iter_mut() {
                         if let Scoped::Category(_, cat) = scoped {
@@ -1181,9 +1213,9 @@ impl Parsers {
     /// only when all of them read. An importer's own read then gives the same: with more categories in scope a read
     /// fails less and makes the same parsers. One that does not all read here is left to the importers, which read it
     /// with their own categories ([`Failures::Keep`]).
-    pub fn compile_module(&mut self, src: &mut Src, export: &Export, m: &str) {
-        let Some(em) = export.get(m) else { return };
-        if em.entries.is_empty() || self.module_get(m).is_some() { return; }
+    pub fn compile_module(&mut self, src: &mut Src, export: &Export, m: &str) -> bool {
+        let Some(em) = export.get(m) else { return false };
+        if em.entries.is_empty() || self.module_get(m).is_some() { return false; }
         let mut cats: FxHashSet<Name> = self.builtin.cats.keys().copied().collect();
         for n in export.public_closure(m) {
             cats.extend(export.get(n).into_iter().flat_map(|im| &im.entries).filter_map(|(ns, e)| match e {
@@ -1202,7 +1234,20 @@ impl Parsers {
             Err(_) => false,
         });
         self.failures.truncate(failures);
-        if complete { self.module_insert(m.to_string(), Shared::from(out)); }
+        if complete {
+            let mut entries = Shared::from(out);
+            if self.in_zygote {
+                entries.freeze_with(|vec| {
+                    for (_, scoped) in vec.iter_mut() {
+                        if let Scoped::Category(_, cat) = scoped {
+                            cat.freeze_with(Category::freeze);
+                        }
+                    }
+                });
+            }
+            self.module_insert(m.to_string(), entries);
+        }
+        true
     }
 
     /// Read the parser entries of every module of `export` ([`Parsers::compile_module`]), a lanes build's zygote's

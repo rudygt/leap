@@ -464,6 +464,8 @@ pub(super) struct Zygote<'a> {
     cached_from_user: Vec<bool>,
     /// Whether `info` has received installs since the last `prepare_for_fork`.
     info_dirty: bool,
+    fork_dirty: bool,
+    ps_dirty: bool,
     /// In-flight asynchronous kernel image write (`StartWriteImage` running on a worker thread).
     pending_kernel_restage: Option<PendingKernelRestage>,
     /// In-flight asynchronous `simp-restage` helper child.
@@ -512,8 +514,32 @@ impl<'a> Zygote<'a> {
         super::census::append(path, &self.cx.e.m, &self.cx.ps, "zygote", &installs.to_string());
     }
 
+    /// Precompute read-only user-cache module keys and unrecorded flags in parallel BEFORE
+    /// `freeze_base()` so they live in the frozen base and `Zygote::new()` spawns no threads.
+    pub(super) fn precompute_cache_keys(
+        layout: &Layout,
+        selected: &[bool],
+        cache: Option<&CacheInputs<'_>>,
+    ) -> (Vec<Option<crate::artifact::Hash>>, Vec<bool>) {
+        let n = layout.names.len();
+        let (mut module_keys, mut unrecorded) = (vec![None; n], vec![false; n]);
+        let Some(c) = cache else { return (module_keys, unrecorded); };
+        let to_key: Vec<usize> = (layout.deps..n).filter(|&k| selected[k]).collect();
+        let keys = super::par::map(&to_key, |&k| {
+            let settings = c.settings.get(&layout.names[k]).map_or("", |raw| raw.get());
+            let key = super::driver::module_cache_key(layout, &c.base, k, settings);
+            (key, c.cache.has_module(&key))
+        });
+        for (&k, (key, recorded)) in to_key.iter().zip(keys) {
+            module_keys[k] = Some(key);
+            unrecorded[k] = !recorded;
+        }
+        (module_keys, unrecorded)
+    }
+
     pub(super) fn new(cx: &'a mut Cx, layout: &'a Layout, selected: &[bool], lanes: &super::recovery::Lanes,
-                      held: &'a mut Held, cache: Option<CacheInputs<'a>>) -> Self {
+                      held: &'a mut Held, cache: Option<CacheInputs<'a>>,
+                      cache_keys: (Vec<Option<crate::artifact::Hash>>, Vec<bool>)) -> Self {
         let stripe = Stripe::lane(lanes.checkpoints.clone(), 0, lanes.count);
         withdraw_stale(&stripe, cx, layout, selected);
         let (_, lane) = stripe.plan(layout, selected, &held.present);
@@ -541,24 +567,13 @@ impl<'a> Zygote<'a> {
         {
             kernel.allow_preexisting(preexisting).expect("register preexisting checkpoint sections");
         }
-        let to_key: Vec<usize> = (layout.deps..n).filter(|&k| cache.is_some() && selected[k]).collect();
-        let keys = super::par::map(&to_key, |&k| {
-            let c = cache.as_ref().expect("the user's cache");
-            let settings = c.settings.get(&layout.names[k]).map_or("", |raw| raw.get());
-            let key = super::driver::module_cache_key(layout, &c.base, k, settings);
-            (key, c.cache.has_module(&key))
-        });
-        let (mut module_keys, mut unrecorded) = (vec![None; n], vec![false; n]);
-        for (&k, (key, recorded)) in to_key.iter().zip(keys) {
-            module_keys[k] = Some(key);
-            unrecorded[k] = !recorded;
-        }
+        let (module_keys, unrecorded) = cache_keys;
         let mut zygote = Zygote { cx, layout, stripe, lane, held, settled: vec![false; n], trace, kernels: 0, root: lanes.root.clone(), restages: 0,
             simp_restages: 0, last_simp_file: None, inst_restages: 0, last_inst_file: None, installed_count: 0,
             learned: Default::default(), persisted_learned: Default::default(), prepared_since_ir_release: 0, cache,
             uncached: vec![false; n], unrecorded, module_keys, published: vec![None; n], parser_reports: Default::default(), lane_module: vec![None; lanes.count],
             ended: Vec::new(), absorbed_directory: false, uncached_count: 0, install_stamp: (u64::MAX, 0), progress, reported: vec![false; n], needs_verify,
-            cached_from_user: vec![false; n], info_dirty: true,
+            cached_from_user: vec![false; n], info_dirty: true, fork_dirty: true, ps_dirty: false,
             pending_kernel_restage: None, pending_simp_restage: None, pending_inst_restage: None };
         zygote.restage_inst_sync();
         zygote
@@ -598,13 +613,16 @@ impl<'a> Zygote<'a> {
     /// Build shared image entry tables before forking multiple lanes, then release clean dependency
     /// `Section::Ir`, `Section::Entries`, and `Section::Constants` pages so only pages lanes actually touch stay mapped.
     pub(super) fn freeze_for_fork(&mut self) {
-        // Post-base tables (`Info`, `XCache`, `Modules`, `Elab`, `Env` frozen maps) use 3-tier
-        // `Shared::Zygote` storage mutated in-place in the zygote and frozen in lanes via
-        // `layer_for_lane()`, so per-fork work only freezes incremental write-once structures
-        // (parser scopes, constant chunks, mapped artifacts, newly created Lean objects).
-        self.cx.ps.freeze_for_fork();
+        if !self.fork_dirty {
+            return;
+        }
+        self.fork_dirty = false;
+        if self.ps_dirty {
+            self.cx.ps.freeze_incremental();
+            self.ps_dirty = false;
+        }
         self.cx.e.m.env.freeze_incremental();
-        crate::elab::lean_meta::freeze_for_fork(&mut self.cx.e);
+        crate::elab::lean_meta::freeze_incremental(&mut self.cx.e);
         lean_rt::obj::freeze_tls_for_fork();
         leap_sys::allocator::collect_default_heap(false);
     }
@@ -641,14 +659,13 @@ impl<'a> Zygote<'a> {
         crate::elab::stx_tmpl::touch_tls();
         lean_rt::obj::freeze_tls_for_fork();
         leap_sys::allocator::collect(true);
-        leap_sys::allocator::seal_meta_for_fork();
         if leap_sys::write_watch::enabled() {
             lean_rt::ensure_segv_handler();
         }
         if leap_sys::write_watch::mode().watch_zygote() {
             leap_sys::write_watch::before_fork();
         }
-        leap_sys::allocator::zygote_after_first_fork();
+        leap_sys::allocator::freeze_base();
         crate::shared::set_zygote_mode(true);
         lean_rt::obj::after_base_freeze();
         if let Some(kernel) = cx.e.m.kernel.as_mut() {
@@ -814,7 +831,7 @@ impl<'a> Zygote<'a> {
                 // Its parser entries, read once here for the processes forked next.
                 let boot = self.cx.parser_boot.as_deref().map(|(ex, env)| (ex, env));
                 let mut src = crate::parse::parsers::Src::new(&mut self.cx.e, boot);
-                self.cx.ps.compile_module(&mut src, &self.cx.export, m);
+                self.ps_dirty |= self.cx.ps.compile_module(&mut src, &self.cx.export, m);
                 if let Some(trace) = &mut self.trace {
                     let unit = serde_json::json!({"unit": format!("{m}/restore"), "module": m, "stage": "restore",
                         "instructions": crate::instr::count_with_workers() - start.0, "cycles": crate::instr::cycles_with_workers() - start.1,
@@ -824,6 +841,7 @@ impl<'a> Zygote<'a> {
                 installed = true;
                 self.installed_count += 1;
                 self.info_dirty = true;
+                self.fork_dirty = true;
             }
             self.settled[k] = true;
             if install == Install::Installed && (leaving_reaped() || self.a_lane_finished()) {
@@ -1160,6 +1178,9 @@ impl<'a> Zygote<'a> {
             fresh_learned.push((name, addr, eff_computed));
         }
         let (added, prepared, resolved) = crate::elab::lean_meta::absorb_learned(&mut self.cx.e, &fresh_learned, &slots);
+        if added > 0 || prepared > 0 || resolved > 0 {
+            self.fork_dirty = true;
+        }
         self.prepared_since_ir_release += prepared;
         if self.prepared_since_ir_release >= 64 {
             self.prepared_since_ir_release = 0;

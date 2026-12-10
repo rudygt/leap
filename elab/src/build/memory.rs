@@ -331,14 +331,8 @@ impl Tracker {
         recorder.sample(std::process::id());
         let state = Arc::new((Mutex::new(Sampling { recorder, stopping: false }), Condvar::new()));
         let worker = state.clone();
-        let in_lane = super::recovery::in_lane();
-        let ready = Arc::new(std::sync::atomic::AtomicBool::new(!in_lane));
-        let ready_worker = ready.clone();
         let thread = std::thread::spawn(move || {
-            if in_lane {
-                leap_sys::allocator::after_fork();
-                ready_worker.store(true, std::sync::atomic::Ordering::Release);
-            }
+            leap_sys::allocator::join_fresh_heap();
             let (lock, wake) = &*worker;
             let mut s = lock.lock().expect("memory sampler");
             while !s.stopping {
@@ -348,9 +342,6 @@ impl Tracker {
             }
             s.recorder.save(None);
         });
-        while !ready.load(std::sync::atomic::Ordering::Acquire) {
-            std::thread::yield_now();
-        }
         Self { state, thread: Some(thread) }
     }
 

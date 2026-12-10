@@ -38,21 +38,23 @@ struct Link {
 pub(super) struct EpochTree {
     /// The segment of each epoch, by epoch.
     by_epoch: Vec<Shared<Segment>>,
+    frozen_len: usize,
     /// The newest epoch when the current module began: it and every older epoch are earlier modules'.
     module_start: usize,
 }
 
 impl Default for EpochTree {
     fn default() -> Self {
-        Self { by_epoch: vec![Shared::from(Segment { depth: 0, parent: None, jump: None })], module_start: 0 }
+        Self { by_epoch: vec![Shared::from(Segment { depth: 0, parent: None, jump: None })], frozen_len: 0, module_start: 0 }
     }
 }
 
 impl EpochTree {
     pub(super) fn freeze_for_fork(&mut self) {
-        for seg in &mut self.by_epoch {
+        for seg in &mut self.by_epoch[self.frozen_len..] {
             seg.freeze();
         }
+        self.frozen_len = self.by_epoch.len();
     }
 
     pub(super) fn layer_for_lane(&mut self) {

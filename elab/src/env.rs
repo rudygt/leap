@@ -906,6 +906,7 @@ impl std::ops::Deref for ConstChunk {
 struct ConstantPrefix {
     chunks: Arc<Vec<OnceLock<ConstChunk>>>,
     len: usize,
+    frozen_chunks: usize,
 }
 
 impl ConstantPrefix {
@@ -929,12 +930,19 @@ impl ConstantPrefix {
         self.get_slot(index).and_then(|s| s.get()).expect("published constant")
     }
     fn freeze_for_fork(&mut self) {
-        let chunks = Arc::make_mut(&mut self.chunks);
-        for cell in chunks.iter_mut() {
-            if let Some(ConstChunk::Live(a)) = cell.get() {
-                let leaked: &'static Arc<[OnceLock<Box<Const>>]> = Box::leak(Box::new(Arc::clone(a)));
-                *cell = OnceLock::from(ConstChunk::Frozen(&leaked[..]));
+        let start = self.frozen_chunks.min(self.chunks.len());
+        let has_live = self.chunks[start..].iter().any(|c| matches!(c.get(), Some(ConstChunk::Live(_))));
+        if has_live {
+            let chunks = Arc::make_mut(&mut self.chunks);
+            for cell in &mut chunks[start..] {
+                if let Some(ConstChunk::Live(a)) = cell.get() {
+                    let leaked: &'static Arc<[OnceLock<Box<Const>>]> = Box::leak(Box::new(Arc::clone(a)));
+                    *cell = OnceLock::from(ConstChunk::Frozen(&leaked[..]));
+                }
             }
+        }
+        while self.frozen_chunks < self.chunks.len() && matches!(self.chunks[self.frozen_chunks].get(), Some(ConstChunk::Frozen(_))) {
+            self.frozen_chunks += 1;
         }
     }
     fn layer_for_lane(&mut self) {
@@ -1294,6 +1302,7 @@ pub struct Env {
     consts: LocalConstants,
     /// Mapped artifact `Section::Constants` backing lazy constants, `wf`, `structural`, and theorem proofs.
     mapped: Vec<crate::shared::FrozenRc<MappedModule>>,
+    frozen_mapped: usize,
     /// The constant of each name id, `u32::MAX` for names without one: the snapshot's, mapped, then those
     /// [`Env::push`] adds.
     index: MapVec<u32>,
@@ -1347,7 +1356,7 @@ impl Env {
             index.set(c.name.0 as usize, i as u32);
         }
         let index_base = Arc::new(IndexBase::Constants(consts.len()));
-        Env { imported: Arc::default(), consts: consts.into_iter().collect(), mapped: Vec::new(), index, index_base,
+        Env { imported: Arc::default(), consts: consts.into_iter().collect(), mapped: Vec::new(), frozen_mapped: 0, index, index_base,
             wf: Default::default(), structural: Default::default(), wf_lazy: Default::default(),
             structural_lazy: Default::default(), lane_decoded: None, lane_memos: None, lane_wf: None, lane_structural: None,
             lane_index_overrides: Default::default(),
@@ -1359,9 +1368,10 @@ impl Env {
     /// Freeze shared metadata maps in the zygote before `fork()`.
     pub fn freeze_for_fork(&mut self) {
         self.consts.prefix.freeze_for_fork();
-        for m in &mut self.mapped {
+        for m in &mut self.mapped[self.frozen_mapped..] {
             m.freeze();
         }
+        self.frozen_mapped = self.mapped.len();
         self.wf.freeze();
         self.structural.freeze();
         self.wf_lazy.freeze();
@@ -1371,9 +1381,10 @@ impl Env {
     /// Freeze only newly appended write-once constant chunks and mapped modules in the zygote.
     pub fn freeze_incremental(&mut self) {
         self.consts.prefix.freeze_for_fork();
-        for m in &mut self.mapped {
+        for m in &mut self.mapped[self.frozen_mapped..] {
             m.freeze();
         }
+        self.frozen_mapped = self.mapped.len();
     }
 
     #[inline]
@@ -2508,7 +2519,7 @@ pub fn load_in(dir: &Path, artifacts_dir: Option<&Path>) -> (Store, Env, u64) {
         (Arc::new(ImportedConstants::read(const_records(dir))), Vec::new(), Default::default(), Default::default())
     };
     let env = Env { imported, consts: LocalConstants::default(),
-        mapped, index, index_base: Arc::new(IndexBase::File(index_file)), wf: read_wf(dir).expect("wf.bin").into(),
+        mapped, frozen_mapped: 0, index, index_base: Arc::new(IndexBase::File(index_file)), wf: read_wf(dir).expect("wf.bin").into(),
         structural: read_structural(dir).expect("structural.bin").into(), wf_lazy,
         structural_lazy, lane_decoded: None, lane_memos: None, lane_wf: None, lane_structural: None, lane_index_overrides: Default::default(), revisions: MapVec::default(),
         revision: 0, last_walk: None, repeated: Default::default(), kernel_only: Default::default() };

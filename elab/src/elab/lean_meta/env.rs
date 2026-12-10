@@ -1439,7 +1439,10 @@ impl Exts {
     fn intern_module(&mut self, name: &str) -> ModuleId {
         if let Some(&id) = self.module_names.ids.get(name) { return id; }
         let id = ModuleId(u32::try_from(self.module_names.names.len()).expect("module name index"));
-        let name: crate::shared::SharedStr = name.into();
+        let mut name: crate::shared::SharedStr = name.into();
+        if crate::shared::in_zygote_mode() {
+            name.freeze();
+        }
         self.module_names.names.push(name.clone());
         self.module_names.images.push(self.module_indices.get(name.as_ref()).copied());
         self.module_names.ids.insert(name, id);
@@ -1534,6 +1537,36 @@ impl Exts {
             freeze_root(&pr.input, visited);
         }
         self.module_names.freeze_for_fork();
+        self.order.freeze();
+        self.project.freeze();
+        if let Some(v) = &mut self.visible { v.freeze(); }
+        if let Some((_, a, b)) = &mut self.imported_order {
+            a.freeze();
+            b.freeze();
+        }
+        self.scope_log.freeze();
+        self.scope_seen.freeze();
+        self.record_layers.freeze();
+        self.layered_bases.freeze();
+        self.epochs.freeze_for_fork();
+    }
+
+    /// Incremental post-base freeze in the zygote: skips base tables and compacted immutable module
+    /// entries already frozen in `freeze_base()` or at install/warm time.
+    pub fn freeze_incremental(&mut self, visited: &mut rustc_hash::FxHashSet<usize>) {
+        use lean_rt::obj::{freeze_ref, freeze_root};
+        self.realizations.objects_mut().freeze_incremental(visited);
+        if let Some((_, a, b, c)) = &self.zygote_parser_decode {
+            freeze_root(a, visited);
+            freeze_root(b, visited);
+            freeze_root(c, visited);
+        }
+        if let Some(v) = &self.forwarded_exts { freeze_root(v, visited); }
+        if let Some((_, _, _, v)) = &self.module_constant_map { freeze_root(v, visited); }
+        if let Some((_, v)) = &self.imported_constant_map { freeze_root(v, visited); }
+        if let Some((_, v)) = &self.imported_const2modidx { freeze_root(v, visited); }
+        if let Some(ea) = &self.empty_import_entries { freeze_ref(ea.array(), visited); }
+        if let Some(pr) = &self.persistent_registry { freeze_root(&pr.input, visited); }
         self.order.freeze();
         self.project.freeze();
         if let Some(v) = &mut self.visible { v.freeze(); }
@@ -5724,9 +5757,13 @@ pub fn warm_restored_module_caches<C: Core>(rt: &mut Rt<H<C>>, module: &str) {
     rt.host.exts.image_by_name.insert(native, None);
     rt.host.exts.module_id_by_name.insert(native, id);
     let src = Src::Build(native, id);
-    let _ = imported_module_cached(rt, src, native, true, true, false, IrPhases::All, true);
-    if rt.elab().m.module_is_module(native).is_some() {
-        let _ = build_module_data(rt, native, true);
+    let mut visited = rustc_hash::FxHashSet::default();
+    let cached = imported_module_cached(rt, src, native, true, true, false, IrPhases::All, true);
+    lean_rt::obj::freeze_ref(cached, &mut visited);
+    if rt.elab().m.module_is_module(native).is_some()
+        && let Ok(v) = build_module_data(rt, native, true)
+    {
+        lean_rt::obj::freeze_root(&v, &mut visited);
     }
 }
 
@@ -9404,6 +9441,10 @@ pub fn install_module_entries<C: Core>(
         if !rt.host.exts.lane_mode && region.begin == region.base {
             rt.host.exts.mapped_build_regions.push(region);
         }
+    }
+    if !immutable && crate::shared::in_zygote_mode() {
+        let mut visited = rustc_hash::FxHashSet::default();
+        lean_rt::obj::freeze_ref(region.root(), &mut visited);
     }
     add_module_entries(rt, module, region.root(), content, pending_cold, has_cold_split, pending_ir);
     if immutable && !rt.host.exts.lane_mode && region.begin == region.base {

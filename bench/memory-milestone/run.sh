@@ -154,15 +154,22 @@ sync && echo 3 | sudo -n tee /proc/sys/vm/drop_caches > /dev/null
 start=$(date +%s)
 status=0
 XDG_RUNTIME_DIR=/run/user/$(id -u) PEAK=$out/peak PSS=$out/pss.json SAMPLER=$repo/bench/cgroup-anon-peak.py \
-  PEAKPY=$repo/bench/memory-census/peak.py LOG=$out/build.out DIR=$project \
+  PEAKPY=$repo/bench/memory-census/peak.py CPUPY=$repo/bench/build-cpu.py CPU=$out/cpu.jsonl LOG=$out/build.out DIR=$project \
   /usr/bin/systemd-run --user --scope -q --collect -p MemoryAccounting=yes bash -c '
     python3 -B "$SAMPLER" "/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup)/memory.stat" "$PEAK" & sampler=$!
+    python3 -B "$CPUPY" "$CPU" & cpu=$!
     (cd "$DIR" && exec taskset -c 0-7 "$@") > "$LOG" 2>&1 & build=$!
     (if sudo -n true 2>/dev/null; then exec sudo -n python3 -B "$PEAKPY" "$build"; else exec python3 -B "$PEAKPY" "$build"; fi) > "$PSS" & pss=$!
     wait "$build"; status=$?
-    kill "$sampler"; wait "$sampler" "$pss" || true
+    kill "$sampler" "$cpu"; wait "$sampler" "$cpu" "$pss" || true
     exit "$status"' _ "${build[@]}" || status=$?
 wall=$(( $(date +%s) - start ))
+# A write-watch build's reports (LEAP_WRITE_WATCH: a line per lane process and one for the zygote), and each module's
+# artifact as the build names it (a content address), for comparing two builds.
+find "$project/.lake" -name 'write-watch*.jsonl' -type f -printf '%i %p\n' | sort -u -k1,1 | cut -d' ' -f2- |
+  xargs -r cat > "$out/write-watch.jsonl"
+[ -s "$out/write-watch.jsonl" ] || rm -f "$out/write-watch.jsonl"
+[ ! -s "$project/.lake/leap/build/progress.jsonl" ] || cp "$project/.lake/leap/build/progress.jsonl" "$out/progress.jsonl"
 counters > "$work/after"
 steal > "$work/steal-after"
 calibrated="$calibrated $(calibrate)"
@@ -176,7 +183,28 @@ out = Path(out)
 peak = [int(x) for x in (out / 'peak').read_text().split()]
 read = lambda p: {k: int(v) for k, v in (l.split() for l in Path(p).read_text().splitlines())}
 a, b = read(before), read(after)
-(out / 'result.json').write_text(json.dumps({
+# The kernel's share of the CPU time the machine spent busy, over the build and in its worst minute, and the zygote's
+# CPU seconds (bench/build-cpu.py's samples, 5 s apart).
+rows = [json.loads(l) for l in (out / 'cpu.jsonl').read_text().splitlines()]
+share = lambda rs: round(100 * sum(r['kernel'] for r in rs) / max(1e-9, sum(r['kernel'] + r['user'] for r in rs)), 2)
+cpu_summary = {}
+if rows:
+    zygote = [r for r in rows if 'zygote' in r]
+    cpu_summary = {'kernelShare': share(rows), 'kernelShareWorstMinute': max(share(rows[i:i + 12]) for i in range(max(1, len(rows) - 11))),
+                   'zygoteCpuSeconds': round(zygote[-1]['zygoteUser'] + zygote[-1]['zygoteSystem'], 1) if zygote else None,
+                   'zygotePeakRss': max((r['zygoteRss'] for r in zygote), default=None)}
+# A write-watch build: its lane processes, their writes to inherited pages during setup (phase 0) and during their
+# module's build (later phases), and the zygote's writes to its base.
+watch_summary = {}
+if (out / 'write-watch.jsonl').exists():
+    reports = [json.loads(l) for l in (out / 'write-watch.jsonl').read_text().splitlines() if l.strip()]
+    lanes = [r for r in reports if r['label'] != 'zygote']
+    watch_summary = {'writeWatch': {
+        'lanes': len(lanes), 'laneSetupWrites': sum(r['byPhase'][0] for r in lanes),
+        'laneModuleWrites': sum(sum(r['byPhase'][1:]) for r in lanes),
+        'lanesWritingInModule': sum(1 for r in lanes if sum(r['byPhase'][1:])),
+        'zygoteWrites': sum(r['totalFaults'] for r in reports if r['label'] == 'zygote')}}
+(out / 'result.json').write_text(json.dumps({**cpu_summary, **watch_summary,
     'side': side, 'shape': shape, 'revision': revision, 'mathlib': mathlib, 'exit': int(status), 'wallSeconds': int(wall),
     'peakCgroup': peak[0], 'peakCgroupPrivate': peak[6], 'peakCgroupShmem': peak[7], 'peakCgroupMapped': peak[8],
     'peakPss': json.loads((out / 'pss.json').read_text())['peakPss'],

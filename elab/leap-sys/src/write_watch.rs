@@ -435,6 +435,12 @@ pub fn before_fork() {
                 }
             }
         }
+        // The arena the zygote prepared for its children is each child's own memory: the child allocates from it,
+        // and the zygote does not touch it again.
+        let (prepared_lo, prepared_hi) = crate::allocator::prepared_arena();
+        if prepared_hi > prepared_lo {
+            submaps.push((prepared_lo, prepared_hi));
+        }
         submaps.sort_unstable();
         submaps.dedup();
         for (ex_lo, ex_hi) in submaps {

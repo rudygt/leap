@@ -654,10 +654,11 @@ fn build_with(
             }
         }
         let multi = selected.iter().filter(|&&b| b).count() > 1;
+        let cached = cache.as_ref().map(|cache| super::checkpoint::CacheInputs { cache, base, set_hashes: &set_hashes, settings: &settings, leap_only });
+        let cache_keys = super::checkpoint::Zygote::precompute_cache_keys(&layout, &selected, cached.as_ref());
         super::checkpoint::Zygote::freeze_base(&mut cx, &lanes.root, multi);
         held.reallocate();
-        let cached = cache.as_ref().map(|cache| super::checkpoint::CacheInputs { cache, base, set_hashes: &set_hashes, settings: &settings, leap_only });
-        let mut zygote = super::checkpoint::Zygote::new(&mut cx, &layout, &selected, lanes, &mut held, cached);
+        let mut zygote = super::checkpoint::Zygote::new(&mut cx, &layout, &selected, lanes, &mut held, cached, cache_keys);
         zygote.publish_cached();
         let shared = (crate::instr::count_with_workers() - startup, crate::instr::cycles_with_workers() - startup_cycles);
         if *startup_only {
@@ -665,7 +666,6 @@ fn build_with(
             drop(cx.e.m.kernel.take());
             std::mem::forget(cx);
             crate::shared::set_zygote_mode(false);
-            leap_sys::allocator::zygote_restore_after_lanes();
             return Some(0);
         }
         let track_mem = std::env::var_os("LEAP_PROFILE_BUILD").is_some() || !matches!(inputs, super::Inputs::Plan { .. });
@@ -681,7 +681,6 @@ fn build_with(
                 drop(cx.e.m.kernel.take());
                 std::mem::forget(cx);
                 crate::shared::set_zygote_mode(false);
-            leap_sys::allocator::zygote_restore_after_lanes();
                 return Some(code);
             }
             recovery::Fork::Lane(index) => index,
@@ -692,13 +691,8 @@ fn build_with(
         zygote.forget_in_lane();
         // The lane: its own counters, persisted terms, recovery state, sampler and kernel worker, and its plan.
         crate::instr::after_fork();
-        // Isolate post-fork mimalloc allocations in a fresh heap first so every subsequent lane allocation
-        // (including `obj::after_fork()`'s fresh `IMMUTABLE_RANGES` copy) lands on fresh OS pages.
-        crate::elab::allocator_after_fork();
         // Small objects from chunks of the lane's own: a lane that filled the inherited chunks' free cells would copy them.
         lean_rt::obj::after_fork();
-        leap_sys::write_watch::set_phase(0);
-        leap_sys::write_watch::arm_lane();
         cx.e.layer_for_lane();
         cx.e.m.layer_for_lane();
         cx.e.m.info.layer_for_lane();

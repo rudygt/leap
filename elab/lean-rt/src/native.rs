@@ -594,6 +594,31 @@ impl<H: Host> Rt<H> {
         }
     }
 
+    pub(crate) fn freeze_native_incremental(&self, visited: &mut rustc_hash::FxHashSet<usize>) {
+        let Some(st) = self.native.as_ref() else { return };
+        if st.lane_tables.is_empty() { return; }
+        for (&m_idx, table) in &st.lane_tables {
+            let ns = st.module(m_idx).desc.nslots();
+            for k in 0..ns {
+                let base = SLOT_WORDS * k;
+                if table[base + 3] == 1 {
+                    let w = (table[base + 1] & !PRIM_BIT) as usize;
+                    if w > 0 {
+                        let id = w - 1;
+                        let is_obj = id < self.fns.len()
+                            && self.fns[id].head.as_ref().map_or(true, |h| h.ret.is_obj());
+                        if is_obj {
+                            let v = table[base + 2];
+                            if v != 0 && v & 1 == 0 {
+                                crate::obj::freeze_persistent(std::ptr::with_exposed_provenance_mut(v as usize), visited);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn layer_native_for_lane(&mut self) {
         let Some(old_st) = self.native.take() else { return };
         let inherited: &'static State = Box::leak(old_st);

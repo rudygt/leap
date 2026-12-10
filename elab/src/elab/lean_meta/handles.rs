@@ -248,6 +248,7 @@ pub struct Handles {
     entries: Vec<Option<ExternalEntry>>,
     lane_mode: bool,
     lane_entries: FxHashMap<usize, Option<ExternalEntry>>,
+    frozen_entries: usize,
     free_lasting_slots: Vec<usize>,
     /// The handles of ended declarations that Lean values still hold, with the fields they lent: released once their
     /// holders are ([`Handles::sweep_retired`]).
@@ -320,7 +321,15 @@ impl Handles {
         }
     }
 
+    pub(super) fn freeze_incremental(&mut self, visited: &mut rustc_hash::FxHashSet<usize>) {
+        for entry in self.entries[self.frozen_entries..].iter().flatten() {
+            entry.freeze_for_fork(visited);
+        }
+        self.frozen_entries = self.entries.len();
+    }
+
     pub(super) fn freeze_base(&mut self) {
+        self.frozen_entries = self.entries.len();
         self.images.layer_for_lane();
         self.durable.freeze_base();
         self.reseat_for_layer();
