@@ -995,8 +995,8 @@ fn build_with(
                     enter_module(&mut cx, m);
                 }
                 let reference = cx.reference.as_mut().expect("a stock reference");
-                let parse = reference.parse.remove(m).unwrap_or_default();
-                let visibility = reference.visibility.remove(&layout.stock[k]).expect("project visibility");
+                let parse = if recovery::in_lane() { reference.parse.get(m).cloned() } else { reference.parse.remove(m) }.unwrap_or_default();
+                let visibility = if recovery::in_lane() { reference.visibility.get(&layout.stock[k]).cloned() } else { reference.visibility.remove(&layout.stock[k]) }.expect("project visibility");
                 let r = stand_in(&mut cx, m, k, layout.stock[k], &visibility, start, parse, &mut stages);
                 stages.stand_in += crate::instr::count_with_workers() - i0 - stages.stand_in_check;
                 r
@@ -1004,7 +1004,7 @@ fn build_with(
             held.present[k] = r.is_ok();
             stood_in = Some(r.err());
         }
-        if let Some(reference) = &mut cx.reference { reference.visibility.remove(&layout.stock[k]); }
+        if !recovery::in_lane() && let Some(reference) = &mut cx.reference { reference.visibility.remove(&layout.stock[k]); }
         // Completed module outputs and extension entries own their persistent terms. Discard the final
         // command's scratch state before retaining the module or starting its successor.
         if !(recovery::in_lane() && memory.is_none()) {

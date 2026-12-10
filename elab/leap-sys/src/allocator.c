@@ -7,6 +7,9 @@
 extern void _mi_theap_default_set(mi_theap_t* theap);
 extern mi_theap_t* _mi_theap_default_safe(void);
 extern mi_threadid_t _mi_thread_id(void);
+extern mi_thread_local_t _mi_thread_local_create(void);
+extern mi_theap_t* _mi_theap_create(mi_heap_t* heap, mi_tld_t* tld);
+extern mi_subproc_t* _mi_subproc_main(void);
 extern void* _mi_meta_zalloc(size_t size, mi_memid_t* pmemid);
 extern void _mi_meta_free(void* p, size_t size, mi_memid_t memid);
 extern _Atomic(mi_page_t**)* _mi_page_map;
@@ -110,35 +113,38 @@ static void switch_to_fresh_subproc(bool record_zygote_meta) {
     new_tld->memid = tld_memid;
     mi_atomic_increment_relaxed(&sp->thread_count);
 
-    mi_heap_t* h1 = mi_heap_new();
-    if (h1 == NULL) {
+    // Allocate `h` and its theap directly on the fresh OS meta-page without calling `mi_heap_new()`
+    // (which allocates from `mi_heap_main()`, i.e. `subproc_main`).
+    mi_memid_t h_memid;
+    mi_heap_t* h = (mi_heap_t*)_mi_meta_zalloc(sizeof(mi_heap_t), &h_memid);
+    if (h == NULL) {
         mi_option_set(mi_option_disallow_arena_alloc, 0);
         return;
     }
-    mi_theap_t* t1 = mi_heap_theap(h1);
-    if (t1 == NULL) {
-        mi_option_set(mi_option_disallow_arena_alloc, 0);
-        return;
+    h->theap = _mi_thread_local_create();
+    h->subproc = sp;
+    h->heap_seq = mi_atomic_increment_relaxed(&sp->heap_total_count);
+    h->numa_node = -1;
+    h->stats.version = MI_STAT_VERSION;
+    h->stats.size = sizeof(mi_stats_t);
+    mi_lock_init(&h->theaps_lock);
+    mi_lock_init(&h->os_abandoned_pages_lock);
+    mi_lock_init(&h->arena_pages_lock);
+    h->prev = NULL;
+    h->next = sp->heaps;
+    if (sp->heaps != NULL) {
+        sp->heaps->prev = h;
     }
-    h1->subproc = sp;
-    t1->tld = new_tld;
-    t1->tnext = NULL;
-    t1->tprev = NULL;
-    new_tld->theaps = t1;
-    mi_atomic_store_ptr_release(mi_heap_t, &sp->heap_main, h1);
-    _mi_theap_default_set(t1);
-    _mi_theap_default_set(t1);
+    sp->heaps = h;
+    mi_atomic_store_ptr_release(mi_heap_t, &sp->heap_main, h);
 
-    // Allocate the permanent main heap `h2` under `new_tld`/`sp` so its theap and page queues live
-    // entirely on the fresh post-fork OS meta-page and subproc.
-    mi_heap_t* h2 = mi_heap_new();
-    if (h2 != NULL) {
-        mi_theap_t* t2 = mi_heap_theap(h2);
-        if (t2 != NULL) {
-            mi_atomic_store_ptr_release(mi_heap_t, &sp->heap_main, h2);
-            _mi_theap_default_set(t2);
-        }
+    mi_theap_t* t = _mi_theap_create(h, new_tld);
+    if (t == NULL) {
+        mi_option_set(mi_option_disallow_arena_alloc, 0);
+        return;
     }
+    _mi_theap_default_set(t);
+    _mi_theap_default_set(t);
 
     if (record_zygote_meta) {
         zygote_post_meta_page = fresh_meta_page;
@@ -150,7 +156,20 @@ static void switch_to_fresh_subproc(bool record_zygote_meta) {
     mi_option_set(mi_option_disallow_arena_alloc, 0);
 }
 
+static void detach_frozen_main_arenas(void) {
+    mi_subproc_t* main_sp = _mi_subproc_main();
+    if (main_sp == NULL) {
+        return;
+    }
+    size_t n = mi_atomic_load_relaxed(&main_sp->arena_count);
+    for (size_t i = 0; i < n; i++) {
+        mi_atomic_store_ptr_release(mi_arena_t, &main_sp->arenas[i], NULL);
+    }
+    mi_atomic_store_release(&main_sp->arena_count, 0);
+}
+
 void leap_allocator_after_fork(void) {
+    detach_frozen_main_arenas();
     switch_to_fresh_subproc(false);
 }
 
