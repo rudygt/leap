@@ -531,7 +531,7 @@ impl<H: Host> Rt<H> {
 
     /// Ensure `Box<State>` and `Rc<NativeCtx>` live on writable current-epoch `pub_arena` pages
     /// before mutating `State` fields or `NativeCtx` cells (`rt`, `trapped`, `cell_context`) in the zygote.
-    pub(crate) fn ensure_native_epoch(&mut self) {
+    pub fn ensure_native_epoch(&mut self) {
         if !leap_sys::allocator::zygote_routing() {
             return;
         }

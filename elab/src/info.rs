@@ -2031,6 +2031,23 @@ impl View {
         self.eqns.freeze();
         self.scoped_instances.freeze_values(|v| v.freeze());
     }
+
+    fn freeze_for_publish(&mut self) {
+        self.red.layer_for_lane();
+        self.default_instances.layer_for_lane();
+        self.custom_eliminators.layer_for_lane();
+        self.ext_theorems.layer_for_lane();
+        self.congr_thms.layer_for_lane();
+        self.refl_lemmas.layer_for_lane();
+        self.monotone_lemmas.layer_for_lane();
+        self.unification_hints.layer_for_lane();
+        self.match_patterns.layer_for_lane();
+        self.coes.layer_for_lane();
+        self.aliases.layer_for_lane();
+        self.namespaces.layer_for_lane();
+        self.eqns.layer_for_lane();
+        self.scoped_instances.layer_for_publish_values(|v| v.layer_for_lane());
+    }
 }
 
 /// Increasing indices, as runs of consecutive ones: a module's entries are loaded together.
@@ -2157,10 +2174,10 @@ impl Views {
     }
 
     fn alloc_layer(&mut self, view: View) -> usize {
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         let mut shared = crate::shared::Shared::from(view);
         if leap_sys::allocator::zygote_routing() {
-            let _shared = leap_sys::allocator::enter_zygote_shared();
-            shared.freeze_with(View::freeze);
+            shared.freeze_with(View::freeze_for_publish);
         }
         if let Some(slot) = self.free_layers.pop() {
             debug_assert!(self.layers[slot].is_none());
@@ -2440,6 +2457,39 @@ impl Info {
         std::mem::forget((old_simp, old_rank));
     }
 
+    pub fn freeze_incremental(&mut self) {
+        self.index_namespaces();
+        if self.views.added < self.added.len() || self.views.instances < self.instance_records {
+            let mut views = std::mem::take(&mut self.views);
+            views.index(self);
+            self.views = views;
+        }
+        assert!(
+            !leap_sys::allocator::is_priv_ptr(&*self.views as *const Views as *const u8),
+            "Info::views points into priv_arena"
+        );
+        assert!(
+            !leap_sys::allocator::is_priv_ptr(self.views.layers.as_ptr() as *const u8),
+            "Info::views.layers points into priv_arena"
+        );
+        for (idx, layer) in self.views.layers.iter().enumerate() {
+            if let Some(l) = layer {
+                assert!(
+                    l.is_frozen() && !leap_sys::allocator::is_priv_ptr(&**l as *const View as *const u8),
+                    "Info::views.layers[{idx}] unfrozen or in priv_arena"
+                );
+            }
+        }
+        if let Some(m) = self.simp_data.unique_mut() {
+            for s in m.values_mut() {
+                if !s.is_frozen() {
+                    s.freeze_with(SimpSet::layer_for_publish);
+                }
+            }
+        }
+        self.simp_data.freeze_in_lane();
+    }
+
     pub fn layer_for_lane(&mut self) {
         self.in_lane = true;
         std::mem::forget(std::mem::take(&mut self.simp_entries));
@@ -2666,6 +2716,23 @@ impl Info {
         self.module_view_with_rank(names, modules, visible, None, true);
     }
 
+    pub fn has_disk_views(&self) -> bool {
+        self.views.disk.is_some()
+    }
+
+    /// Lightweight `module_view` for zygote artifact restores when dependency views live on disk:
+    /// indexes newly appended `added` / `instances` into `views.sources` without deserializing
+    /// large dependency disk checkpoints into the publish arena.
+    pub fn prepare_for_restore(&mut self, module: u32) {
+        self.view = None;
+        let mut views = std::mem::take(&mut self.views);
+        views.index(self);
+        if !self.in_lane {
+            views.advance(module);
+        }
+        self.views = views;
+    }
+
     pub fn module_view_with_rank(
         &mut self,
         names: &Names,
@@ -2807,6 +2874,12 @@ impl Info {
                 self.restore_view(&view);
                 prefix = count;
             } else if let Some(Some(base)) = views.layers.get(layer) {
+                if !base.is_frozen() {
+                    eprintln!(
+                        "[BUG-VIEW] layer={layer}/{} views={:p} layers={:p}",
+                        views.layers.len(), &*views as *const Views, views.layers.as_ptr(),
+                    );
+                }
                 self.restore_view(base);
             } else {
                 self.restore_view(&View::default());

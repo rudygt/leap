@@ -247,6 +247,8 @@ pub struct Handles {
     slots: Vec<Slot>,
     entries: Vec<Option<ExternalEntry>>,
     lane_mode: bool,
+    zygote_epoch: u64,
+    pub_entries: Vec<&'static FxHashMap<usize, Option<ExternalEntry>>>,
     lane_entries: FxHashMap<usize, Option<ExternalEntry>>,
     frozen_entries: usize,
     free_lasting_slots: Vec<usize>,
@@ -326,13 +328,56 @@ impl Handles {
             entry.freeze_for_fork(visited);
         }
         self.frozen_entries = self.entries.len();
+        for entry in self.lane_entries.values().flatten() {
+            entry.freeze_for_fork(visited);
+        }
+        for obj in self.lits.values() {
+            lean_rt::obj::freeze_ref(obj.borrow(), visited);
+        }
+        for obj in self.lists.values() {
+            lean_rt::obj::freeze_ref(obj.borrow(), visited);
+        }
     }
 
     pub(super) fn freeze_base(&mut self) {
         self.frozen_entries = self.entries.len();
+        self.zygote_epoch = leap_sys::allocator::publish_epoch();
         self.images.layer_for_lane();
         self.durable.freeze_base();
         self.reseat_for_layer();
+    }
+
+    fn ensure_zygote_epoch(&mut self) {
+        if leap_sys::allocator::zygote_routing() {
+            let cur = leap_sys::allocator::publish_epoch();
+            if self.zygote_epoch < cur {
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                if !self.lane_entries.is_empty() {
+                    let old_map = std::mem::take(&mut self.lane_entries);
+                    let sealed: &'static FxHashMap<usize, Option<ExternalEntry>> = Box::leak(Box::new(old_map));
+                    let mut fresh_pub = self.pub_entries.clone();
+                    fresh_pub.push(sealed);
+                    let old_pub = std::mem::replace(&mut self.pub_entries, fresh_pub);
+                    std::mem::forget(old_pub);
+                }
+                let (lasting, lasting_lv, slots, lits, lists) = (
+                    self.lasting.clone(),
+                    self.lasting_lv.clone(),
+                    self.slots.clone(),
+                    self.lits.clone(),
+                    self.lists.clone(),
+                );
+                let old = (
+                    std::mem::replace(&mut self.lasting, lasting),
+                    std::mem::replace(&mut self.lasting_lv, lasting_lv),
+                    std::mem::replace(&mut self.slots, slots),
+                    std::mem::replace(&mut self.lits, lits),
+                    std::mem::replace(&mut self.lists, lists),
+                );
+                std::mem::forget(old);
+                self.zygote_epoch = cur;
+            }
+        }
     }
 
     pub(super) fn layer_for_lane(&mut self) {
@@ -372,7 +417,10 @@ impl Handles {
         let old_slots = std::mem::replace(&mut self.slots, slots);
         // Leave inherited free_lasting_slots untouched so new lasting handles allocate at fresh indices.
         let old_fls = std::mem::take(&mut self.free_lasting_slots);
-        let old_term_front = std::mem::replace(&mut self.term_front, TermFront::default());
+        let old_term_front = std::mem::replace(&mut self.term_front, {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            TermFront::default()
+        });
         std::mem::forget((
             old_lane_entries, old_ld, old_apps, old_local, old_local_lv, old_conv, old_conv_held, old_alpha,
             old_lslots, old_lentries, old_fslots, old_retired, old_edc, old_ldc, old_nhc,
@@ -728,6 +776,9 @@ impl Handles {
     /// Saved Lean values own their handles independently of the cache. Release unread projected fields
     /// when a module ends, following newly unreferenced children without revisiting retained graphs.
     pub(super) fn collect_lasting(&mut self) {
+        if leap_sys::allocator::zygote_routing() {
+            return;
+        }
         self.applications.clear();
         let _meter = super::meters::enter(super::meters::Kind::Terms);
         self.release_retired();
@@ -791,6 +842,7 @@ impl Handles {
     }
     /// Index lasting slot `slot`, the handle of `id`.
     fn cache_lasting(&mut self, kind: usize, id: u32, slot: usize) {
+        self.ensure_zygote_epoch();
         if kind == K_EXPR {
             if self.lasting.insert(id, slot).is_some() {
                 self.applications.clear();
@@ -839,7 +891,9 @@ impl Handles {
             lean_rt::obj::mark_impure();
             &self.local_entries[d & !LOCAL]
         } else if self.lane_mode {
-            self.lane_entries.get(&d).unwrap_or_else(|| &self.entries[d])
+            self.lane_entries.get(&d)
+                .or_else(|| self.pub_entries.iter().rev().find_map(|m| m.get(&d)))
+                .unwrap_or_else(|| &self.entries[d])
         } else {
             &self.entries[d]
         };
@@ -850,9 +904,15 @@ impl Handles {
             return self.local_entries[d & !LOCAL].as_mut().expect("a live handle's slot");
         }
         if self.lane_mode {
+            self.ensure_zygote_epoch();
             let entries = &self.entries;
+            let pub_entries = &self.pub_entries;
             return self.lane_entries.entry(d)
-                .or_insert_with(|| entries.get(d).and_then(|e| e.as_ref().map(ExternalEntry::clone_for_lane)))
+                .or_insert_with(|| {
+                    pub_entries.iter().rev().find_map(|m| m.get(&d))
+                        .or_else(|| entries.get(d))
+                        .and_then(|e| e.as_ref().map(ExternalEntry::clone_for_lane))
+                })
                 .as_mut()
                 .expect("a live handle's slot");
         }
@@ -860,6 +920,9 @@ impl Handles {
     }
     /// A new slot of store id `id` and Lean's constructor index `tag`, with the handle `entry` makes for its index.
     fn new_slot(&mut self, lasting: bool, id: u32, tag: usize, entry: impl FnOnce(&mut Self, usize) -> ExternalEntry) -> usize {
+        if lasting {
+            self.ensure_zygote_epoch();
+        }
         let s = Slot { id, tag: tag as u8, data: None };
         let d = if lasting {
             if let Some(i) = self.free_lasting_slots.pop() {
@@ -1176,6 +1239,7 @@ fn levels<C: Core>(h: &mut MetaHost<C>, ls: Levels) -> Obj {
         l = uncounted(|| Obj::ctor(1, [u, l], 0));
     }
     if h.elab_held().m.st_ref().lv.list_is_lasting(ls) {
+        h.hs.ensure_zygote_epoch();
         h.hs.lists.insert(ls.0, l.clone());
     }
     l
@@ -1487,6 +1551,7 @@ pub(super) fn literal<C: Core>(h: &mut MetaHost<C>, e: Expr, n: E) -> Obj {
         (Obj::ctor(t, [v], 0), st.ex.is_lasting(e))
     });
     if lasting {
+        h.hs.ensure_zygote_epoch();
         h.hs.lits.insert(e.0, o.clone());
     }
     o

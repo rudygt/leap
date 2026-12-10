@@ -226,6 +226,10 @@ impl Artifacts {
         self.native_with(k, module_partial_axioms(&self.partial_axioms, modules, k as u32))
     }
 
+    pub(super) fn native_without_axioms(&self, k: usize) -> NativeModule {
+        self.native_with(k, Vec::new())
+    }
+
     /// The dependency set's modules, whose kernel sections are `placed`, as the kernel's bootstrap replay takes them.
     pub(super) fn bootstrap_sections(&self, placed: &[SectionAt], modules: &crate::modules::Modules) -> BootstrapSections {
         let sections = placed.iter().enumerate().map(|(k, at)| {

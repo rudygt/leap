@@ -597,9 +597,9 @@ struct ImportLayers {
     project: Vec<bool>,
     base_frozen: bool,
     /// Import views added in the zygote after base freeze; frozen read-only in forked lanes.
-    zygote_edges: FxHashMap<(usize, ImportSource), usize>,
-    zygote_nodes: Vec<(usize, ImportSource)>,
-    zygote_project: Vec<bool>,
+    zygote_edges: crate::shared::LaneMap<(usize, ImportSource), usize>,
+    zygote_nodes: crate::shared::AppendVec<(usize, ImportSource)>,
+    zygote_project: crate::shared::AppendVec<bool>,
     frozen: bool,
     /// Import views created by one lane after the fork.
     lane_edges: FxHashMap<(usize, ImportSource), usize>,
@@ -610,11 +610,15 @@ struct ImportLayers {
 impl ImportLayers {
     fn freeze(&mut self) {
         assert!(self.lane_edges.is_empty() && self.lane_nodes.is_empty() && self.lane_project.is_empty());
+        self.zygote_nodes.freeze();
+        self.zygote_project.freeze();
         self.frozen = true;
     }
 
     fn freeze_base(&mut self) {
-        assert!(self.zygote_edges.is_empty() && self.zygote_nodes.is_empty() && self.lane_edges.is_empty());
+        assert!(self.zygote_edges.len() == 0 && self.zygote_nodes.is_empty() && self.lane_edges.is_empty());
+        self.zygote_nodes.freeze();
+        self.zygote_project.freeze();
         self.base_frozen = true;
     }
 
@@ -633,6 +637,7 @@ impl ImportLayers {
             if let Some(&layer) = self.edges.get(&edge).or_else(|| self.zygote_edges.get(&edge)) { return layer; }
             let next = self.nodes.len() + self.zygote_nodes.len() + 1;
             let project = self.is_project(parent) || !matches!(source, ImportSource::Image(..));
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             self.zygote_edges.insert(edge, next);
             self.zygote_nodes.push(edge);
             self.zygote_project.push(project);
@@ -656,7 +661,7 @@ impl ImportLayers {
         if layer <= b {
             &self.nodes[layer - 1]
         } else if layer <= b + self.zygote_nodes.len() {
-            &self.zygote_nodes[layer - b - 1]
+            self.zygote_nodes.get(layer - b - 1).expect("zygote import layer node")
         } else {
             &self.lane_nodes[layer - b - self.zygote_nodes.len() - 1]
         }
@@ -669,7 +674,7 @@ impl ImportLayers {
             if layer <= b {
                 self.project[layer - 1]
             } else if layer <= b + self.zygote_project.len() {
-                self.zygote_project[layer - b - 1]
+                *self.zygote_project.get(layer - b - 1).expect("zygote import layer project")
             } else {
                 self.lane_project[layer - b - self.zygote_project.len() - 1]
             }
@@ -1118,6 +1123,7 @@ fn extra_constant(consts: Ref<'_>, n: Name) -> Option<State> {
 
 impl Drop for Constants {
     fn drop(&mut self) {
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
         {
             let mut live = self.live.borrow_mut();
             let epoch = realize::epoch(self.epoch_scope);
@@ -1147,7 +1153,10 @@ fn constants_object_with_extra(exts: &Exts, epoch_scope: usize, bindings: &Bindi
         live: exts.live_epochs.clone(),
         _scope: (scope != 0).then(|| exts.realizations.root(scope)),
     };
-    *exts.live_epochs.borrow_mut().entry(realize::epoch(epoch_scope)).or_insert(0) += 1;
+    {
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+        *exts.live_epochs.borrow_mut().entry(realize::epoch(epoch_scope)).or_insert(0) += 1;
+    }
     Obj::<lean_rt::containers::External<Constants>>::new(constants).erase()
 }
 
@@ -1402,7 +1411,7 @@ pub struct Exts {
     project_ext_index: Option<ProjectExtIndex>,
     /// Decoded `Lean.Parser.parserExtension` `OLeanEntry.parser` results pre-computed once in the zygote,
     /// keyed by immutable `OLeanEntry` address and marked persistent/published so lanes share them without CoW.
-    cached_parser_decodes: FxHashMap<usize, State>,
+    cached_parser_decodes: crate::shared::LaneMap<usize, State>,
     /// Zygote's running `ParserExtension.State` (tracking syntax categories) and `(ext_idx, decode, add)` for
     /// pre-decoding built modules' `OLeanEntry.parser` entries.
     zygote_parser_decode: Option<(usize, State, State, State)>,
@@ -1437,7 +1446,7 @@ pub struct Exts {
     keyed_decls_add_fn: Option<u32>,
     /// Decoded `KeyedDeclsAttribute.AttributeEntry` results pre-computed once in the zygote,
     /// keyed by `(ext_idx, alpha_addr)` so forked lanes reuse them without re-running `evalConstCheck`.
-    cached_keyed_decodes: FxHashMap<(usize, usize), State>,
+    cached_keyed_decodes: crate::shared::LaneMap<(usize, usize), State>,
     /// Dependency `(image, private)` slices whose `KeyedDeclsAttribute` entries have already been pre-decoded in the zygote.
     warmed_keyed_images: rustc_hash::FxHashSet<(usize, bool)>,
     /// Dependency images where at least one `KeyedDeclsAttribute` entry failed pre-decoding before pending initializers ran.
@@ -1671,13 +1680,11 @@ impl Exts {
         std::mem::forget(self.project_ext_index.take());
         self.imports.freeze_base();
         self.ext_names.freeze_base();
-        let fresh_cpd = self.cached_parser_decodes.clone();
-        let old_cpd = std::mem::replace(&mut self.cached_parser_decodes, fresh_cpd);
-        let fresh_ckd = self.cached_keyed_decodes.clone();
-        let old_ckd = std::mem::replace(&mut self.cached_keyed_decodes, fresh_ckd);
+        self.cached_parser_decodes.freeze_base();
+        self.cached_keyed_decodes.freeze_base();
         let fresh_wki = self.warmed_keyed_images.clone();
         let old_wki = std::mem::replace(&mut self.warmed_keyed_images, fresh_wki);
-        std::mem::forget((old_cpd, old_ckd, old_wki));
+        std::mem::forget(old_wki);
         let (old_imp_states, old_find_memo) = {
             let _priv = leap_sys::allocator::enter_zygote_private();
             (std::mem::take(&mut self.imported_states), std::mem::take(&mut self.find_memo))
@@ -1709,6 +1716,8 @@ impl Exts {
         self.lane_mode = true;
         std::mem::forget(self.project_ext_index.take());
         self.ext_names.layer_for_lane();
+        self.cached_parser_decodes.layer_for_lane();
+        self.cached_keyed_decodes.layer_for_lane();
         self.lazy_tries.layer_for_lane();
         let old_imp_states = std::mem::take(&mut self.imported_states);
         let old_find_memo = std::mem::take(&mut self.find_memo);
@@ -1810,8 +1819,7 @@ impl Exts {
         let old_comp_mod = self.compiler_entries_mod.take();
         let old_import_built = self.import_built.take();
         let old_mim = self.module_idx_memo.take();
-        let fresh_bic = self.build_ir_cache.clone();
-        let old_bic = std::mem::replace(&mut self.build_ir_cache, fresh_bic);
+        let old_bic = std::mem::take(&mut self.build_ir_cache);
         let fresh_ce = self.checked_extensions.clone();
         let old_ce = std::mem::replace(&mut self.checked_extensions, fresh_ce);
         self.epochs.layer_for_lane();
@@ -5849,7 +5857,10 @@ pub fn warm_restored_module_caches<C: Core>(rt: &mut Rt<H<C>>, module: &str) {
     rt.host.exts.image_by_name.insert(native, None);
     rt.host.exts.module_id_by_name.insert(native, id);
     let src = Src::Build(native, id);
-    let mut visited = rustc_hash::FxHashSet::default();
+    let mut visited = {
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+        rustc_hash::FxHashSet::default()
+    };
     let cached = imported_module_cached(rt, src, native, true, true, false, IrPhases::All, true);
     lean_rt::obj::freeze_ref(cached, &mut visited);
     if rt.elab().m.module_is_module(native).is_some()
@@ -8388,45 +8399,50 @@ pub fn on_zygote_restore<C: Core>(rt: &mut Rt<H<C>>, module: &str, warmed_parser
     }
     rt.host.hs.release_conversions();
     rt.host.exts.epochs.begin_module();
-    rt.host.overlays = Default::default();
-    rt.host.exts.added_at.retain_modules(|_| false);
-    rt.host.exts.preliminary_consts.clear();
-    rt.host.exts.diagnostic_env = None;
-    rt.host.exts.library_search = None;
-    rt.host.exts.module_error = None;
-    rt.host.grind_simprocs.clear();
-    if super::file_build() { rt.host.exts.realizations.forget_imported(); }
-    rt.host.exts.envs.clear();
-    if super::file_build() {
-        rt.host.exts.headers.clear();
+    if leap_sys::allocator::zygote_routing() {
+        {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            let old = (
+                std::mem::take(&mut rt.host.overlays),
+                std::mem::take(&mut rt.host.exts.preliminary_consts),
+                rt.host.exts.diagnostic_env.take(),
+                rt.host.exts.library_search.take(),
+                rt.host.exts.module_error.take(),
+                std::mem::take(&mut rt.host.grind_simprocs),
+                std::mem::take(&mut rt.host.exts.envs),
+                std::mem::take(&mut rt.host.exts.headers),
+                rt.host.exts.module_constant_map.take(),
+                std::mem::take(&mut rt.host.exts.async_cache),
+                std::mem::take(&mut rt.host.exts.imported_states),
+                std::mem::take(&mut rt.host.exts.decl_entries_cache),
+                std::mem::take(&mut rt.host.exts.compiler_entries_cache),
+                std::mem::take(&mut rt.host.exts.ir_states),
+                std::mem::take(&mut rt.host.exts.import_states),
+                std::mem::take(&mut rt.host.exts.server_states),
+                std::mem::take(&mut rt.host.exts.ordered_entries),
+            );
+            std::mem::forget(old);
+        }
+        let _shared = leap_sys::allocator::enter_zygote_shared();
+        rt.host.exts.decl_entries_mod = None;
+        rt.host.exts.compiler_entries.clear_module_cache();
+        rt.host.exts.compiler_entries_mod = None;
+        rt.host.exts.main_module = None;
+        rt.host.exts.order = Default::default();
+        rt.host.exts.imported_order = None;
+        rt.host.exts.visible = None;
+        rt.host.exts.project = Default::default();
+        rt.host.exts.project_ext_index = None;
+        rt.host.exts.layers_ready = false;
         rt.host.exts.owners_revision += 1;
-    }
-    rt.host.exts.module_constant_map = None;
-    rt.host.exts.async_cache = Default::default();
-    rt.host.exts.imported_states.clear();
-    rt.host.exts.decl_entries_mod = None;
-    rt.host.exts.decl_entries_cache.clear();
-    rt.host.exts.compiler_entries.clear_module_cache();
-    rt.host.exts.compiler_entries_mod = None;
-    rt.host.exts.compiler_entries_cache.clear();
-    rt.host.exts.ir_states.clear();
-    rt.host.exts.import_states.clear();
-    rt.host.exts.server_states.clear();
-    rt.host.exts.main_module = None;
-    rt.host.exts.order = Default::default();
-    rt.host.exts.imported_order = None;
-    rt.host.exts.visible = None;
-    rt.host.exts.project = Default::default();
-    rt.host.exts.project_ext_index = None;
-    rt.host.exts.layers_ready = false;
-    forget_states(rt);
-    rt.host.exts.forget_project_imports();
-    rt.host.exts.ordered_entries.clear();
-    if let Some(paths) = &mut rt.host.exts.imported_paths { paths.release_unused(); }
-    rt.host.exts.forget_terms();
-    if super::file_build() {
-        rt.host.hs.collect_lasting();
-        rt.host.exts.realizations.end_module();
+        if super::file_build() {
+            rt.host.exts.realizations.forget_imported();
+            rt.host.exts.realizations.end_module();
+        }
+        forget_states(rt);
+        rt.host.exts.forget_project_imports();
+        rt.host.exts.forget_terms();
+        return;
     }
 }
 
@@ -8448,6 +8464,52 @@ fn enter_module_resolved<C: Core>(
     // reach the module's commands without the store work their first conversion counts (ideas/heartbeats.md, rule 6).
     rt.host.hs.release_conversions();
     rt.host.exts.epochs.begin_module();
+    if leap_sys::allocator::zygote_routing() {
+        {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            let old = (
+                std::mem::take(&mut rt.host.overlays),
+                std::mem::take(&mut rt.host.exts.preliminary_consts),
+                rt.host.exts.diagnostic_env.take(),
+                rt.host.exts.library_search.take(),
+                rt.host.exts.module_error.take(),
+                std::mem::take(&mut rt.host.grind_simprocs),
+                std::mem::take(&mut rt.host.exts.envs),
+                std::mem::take(&mut rt.host.exts.headers),
+                rt.host.exts.module_constant_map.take(),
+                std::mem::take(&mut rt.host.exts.async_cache),
+                std::mem::take(&mut rt.host.exts.imported_states),
+                std::mem::take(&mut rt.host.exts.decl_entries_cache),
+                std::mem::take(&mut rt.host.exts.compiler_entries_cache),
+                std::mem::take(&mut rt.host.exts.ir_states),
+                std::mem::take(&mut rt.host.exts.import_states),
+                std::mem::take(&mut rt.host.exts.server_states),
+                std::mem::take(&mut rt.host.exts.ordered_entries),
+            );
+            std::mem::forget(old);
+        }
+        let _shared = leap_sys::allocator::enter_zygote_shared();
+        rt.host.exts.module_error = missing;
+        rt.host.exts.main_module = compact_order.last().map(|&(m, _)| m);
+        rt.host.exts.order = compact_order.into();
+        rt.host.exts.imported_order = None;
+        rt.host.exts.visible = Some(visible.into());
+        rt.host.exts.project = project.into();
+        rt.host.exts.project_ext_index = None;
+        rt.host.exts.layers_ready = false;
+        rt.host.exts.owners_revision += 1;
+        rt.host.exts.decl_entries_mod = None;
+        rt.host.exts.compiler_entries.clear_module_cache();
+        rt.host.exts.compiler_entries_mod = None;
+        if super::file_build() {
+            rt.host.exts.realizations.forget_imported();
+            rt.host.exts.realizations.end_module();
+        }
+        forget_states(rt);
+        rt.host.exts.forget_project_imports();
+        rt.host.exts.forget_terms();
+        return;
+    }
     // The overlays retain the previous module's environment and its callers'.
     rt.host.overlays = Default::default();
     rt.host.exts.added_at.retain_modules(loads);
@@ -9349,6 +9411,7 @@ fn find_ir_decl_in_module<C: Core>(rt: &mut Rt<H<C>>, id: ModuleId, n: Ref<'_>) 
         let decl_name = NameRef::from_any(d.field(0));
         if decl_name == target {
             if !rt.host.exts.build_ir_cache.contains_key(&decl_name) {
+                let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
                 rt.host.exts.build_ir_cache.insert(NameKey::of(decl_name.0), d);
             }
             return Some(d);
@@ -9535,7 +9598,10 @@ pub fn install_module_entries<C: Core>(
         }
     }
     if !immutable && crate::shared::in_zygote_mode() {
-        let mut visited = rustc_hash::FxHashSet::default();
+        let mut visited = {
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+        rustc_hash::FxHashSet::default()
+    };
         lean_rt::obj::freeze_ref(region.root(), &mut visited);
     }
     add_module_entries(rt, module, region.root(), content, pending_cold, has_cold_split, pending_ir);
@@ -10429,8 +10495,11 @@ lean_rt::prim! {
 /// Materialize handles in an extension version retained by a realization result.
 pub(crate) fn own_extension_version<C: Core>(rt: &mut Rt<H<C>>, objects: &mut super::handles::Objects, ext: Ref<'_>) -> R<()> {
     let version = exts_version(ext)?;
-    if version == 0 || version & (1 << 63) != 0 || objects.owned_versions.contains_key(&version)
-        || !objects.versions.insert(version) { return Ok(()); }
+    if version == 0 || version & (1 << 63) != 0 || objects.owned_versions.contains_key(&version) { return Ok(()); }
+    {
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+        if !objects.versions.insert(version) { return Ok(()); }
+    }
     let mut states = rt.host.exts.versions[version - 1].clone();
     let result = (|| {
         for (index, state) in rt.host.exts.versions[version - 1].clone() {
@@ -10442,14 +10511,20 @@ pub(crate) fn own_extension_version<C: Core>(rt: &mut Rt<H<C>>, objects: &mut su
                 continue;
             }
             let state = objects.copy_published(rt, state.ref_handle())?;
-            objects.owned_states.insert(state.borrow().addr());
+            {
+                let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                objects.owned_states.insert(state.borrow().addr());
+            }
             states.insert(index, State::from(state));
         }
         rt.host.exts.versions[version - 1] = states;
         Ok(())
     })();
-    objects.versions.remove(&version);
-    if result.is_ok() { objects.owned_versions.insert(version, State::of(ext)); }
+    {
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+        objects.versions.remove(&version);
+        if result.is_ok() { objects.owned_versions.insert(version, State::of(ext)); }
+    }
     result
 }
 
@@ -11717,6 +11792,7 @@ fn is_regular_init_cached<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, f: u32, n: R
         }
         let is_init = regular_init_fn(rt, env, n)?;
         if !is_init {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
             rt.host.exts.not_regular_init.insert(f);
         }
         return Ok(is_init);

@@ -587,7 +587,7 @@ impl std::ops::Deref for Head {
                 let epoch = leap_sys::allocator::publish_epoch();
                 if leap_sys::allocator::in_publish_mode() && ZYGOTE_HEAD_CACHE_EPOCH.with(|e| e.get()) < epoch {
                     let mut map = cache.borrow_mut();
-                    if map.len() >= 512 {
+                    if map.len() >= 64 {
                         let old_map = std::mem::take(&mut *map);
                         ZYGOTE_HEAD_PUB_LAYERS.with(|layers| {
                             let mut layers = layers.borrow_mut();

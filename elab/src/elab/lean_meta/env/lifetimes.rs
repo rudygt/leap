@@ -643,6 +643,73 @@ fn ensure_zygote_parser_decode<C: Core>(rt: &mut Rt<H<C>>, ctx: &State) -> R<()>
 /// Pre-decode `Lean.Parser.parserExtension` `OLeanEntry.parser` entries exported by restored build module `module`
 /// once in the zygote, marking each decoded `Entry` persistent and published so every forked lane reuses it
 /// directly without re-evaluating `mkParserOfConstant` (`evalConst` + `compileParserDescr`) per lane.
+/// Fast read-only check whether `warm_module_parser_decodes` will need to invoke Lean for `module`
+/// (and thus needs `enter_module_lean_meta` beforehand).
+pub(in crate::elab::lean_meta) fn needs_warm_module_decodes<C: Core>(
+    rt: &mut Rt<H<C>>, module: &str, has_parser_entries: bool,
+) -> bool {
+    const PARSER_EXT: &str = "Lean.Parser.parserExtension";
+    if rt.host.exts.lane_mode || crate::build::recovery::in_lane() {
+        return false;
+    }
+    let Some(&id) = rt.host.exts.module_names.ids.get(module) else {
+        return false;
+    };
+    if rt.host.exts.module_entries.get(&id).is_none() {
+        if !has_parser_entries {
+            return false;
+        }
+        ensure_module_entries_by_id(rt, id);
+    }
+    let Some(parts) = rt.host.exts.module_entries.get(&id) else {
+        return false;
+    };
+    if let Some(ext_id) = rt.host.exts.ext_names.get(PARSER_EXT) {
+        for level in [0usize, 2usize] {
+            if let Some(arr) = lookup_entry_part(&parts[level], ext_id) {
+                for k in 0..arr.array_size() {
+                    let entry = arr.array_get(k);
+                    let alpha = entry.field(if entry.obj_tag() == 0 { 0 } else { 1 });
+                    let tag = alpha.obj_tag();
+                    if tag == 2 || (tag == 3 && !rt.host.exts.cached_parser_decodes.contains_key(&alpha.addr())) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    let Some(descrs) = rt.host.exts.scoped_descrs.as_ref() else {
+        return true;
+    };
+    let Some(keyed_fn) = rt.host.exts.keyed_decls_decode_fn else {
+        return false;
+    };
+    for (&idx, (descr, scoped)) in descrs {
+        let decode = descr.ref_handle().field(2);
+        if !decode.closure_info().is_some_and(|(f, _, _)| f == keyed_fn) {
+            continue;
+        }
+        let Ok(ext_name) = scoped.ref_handle().field(1).field(1).downcast::<lean_rt::views::Name>() else {
+            continue;
+        };
+        let Some(ext_id) = rt.host.exts.ext_names.get(&lean_rt::name::to_string(ext_name)) else {
+            continue;
+        };
+        for level in [0usize, 2usize] {
+            if let Some(arr) = lookup_entry_part(&parts[level], ext_id) {
+                for k in 0..arr.array_size() {
+                    let entry = arr.array_get(k);
+                    let alpha = entry.field(if entry.obj_tag() == 0 { 0 } else { 1 });
+                    if !rt.host.exts.cached_keyed_decodes.contains_key(&(idx, alpha.addr())) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 pub(in crate::elab::lean_meta) fn warm_module_parser_decodes<C: Core>(
     rt: &mut Rt<H<C>>, module: &str, has_parser_entries: bool,
 ) -> R<bool> {
@@ -753,6 +820,18 @@ pub(in crate::elab::lean_meta) fn warm_module_parser_decodes<C: Core>(
     }
     let _ = warm_module_keyed_decodes(rt, id)?;
     // Leave no restored module's environment or header cached in the zygote across forks.
+    if leap_sys::allocator::zygote_routing() {
+        let _priv = leap_sys::allocator::enter_zygote_private();
+        let old = (
+            std::mem::take(&mut rt.host.exts.envs),
+            std::mem::take(&mut rt.host.exts.headers),
+            std::mem::take(&mut rt.host.exts.imported_states),
+            std::mem::take(&mut rt.host.exts.ordered_entries),
+        );
+        std::mem::forget(old);
+        forget_states(rt);
+        return Ok(true);
+    }
     rt.host.exts.envs.clear();
     rt.host.exts.headers.clear();
     rt.host.exts.imported_states.clear();

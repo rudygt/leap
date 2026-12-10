@@ -4197,6 +4197,11 @@ impl<'a> Ref<'a> {
     pub fn closure_info(self) -> Option<(u32, usize, usize)> {
         self.closure_parts().map(|(ch, _)| (ch.fun as u32, ch.arity as usize, ch.fixed as usize))
     }
+    /// A closure's `(fun_id, arity, fixed_args)` if this value is a closure.
+    #[inline(always)]
+    pub(crate) fn closure_args(self) -> Option<(u32, usize, &'a [Ref<'a>])> {
+        self.closure_parts().map(|(ch, args)| (ch.fun as u32, ch.arity as usize, args))
+    }
 }
 
 impl<T> Obj<T> {

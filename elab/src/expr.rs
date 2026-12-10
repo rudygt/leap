@@ -324,6 +324,7 @@ pub fn hash_node(n: &Node) -> u32 {
 /// Linear probing over local node indices and hash fingerprints. Empty slots are zero; occupied slots hold
 /// the one-based index below the hash bits outside the mask, the smallest power of two minus one that covers the
 /// table. A hash's probe starts at its bits under the mask scaled to the table. Full equality resolves collisions.
+#[derive(Clone)]
 struct LocalTable {
     slots: Vec<u32>,
     len: usize,
@@ -607,19 +608,97 @@ impl<T, const BASE: usize> ChunkedArena<T, BASE> {
     }
 }
 
+/// Persistent storage for [`Pool`]: base/lane items live in `arena`, while post-base zygote items
+/// are leaked in `pub_arena` and indexed by a `PubChunks`-backed `MapVec` (zero writes to sealed pages).
+struct PersistedPool<T: 'static> {
+    arena: ChunkedArena<T>,
+    pub_items: Option<leap_sys::mmap::MapVec<Option<&'static T>, { 1 << 20 }>>,
+    pub_base: usize,
+    zygote_plen: usize,
+}
+
+impl<T: 'static> PersistedPool<T> {
+    fn new() -> Self {
+        Self { arena: ChunkedArena::new(), pub_items: None, pub_base: 0, zygote_plen: 0 }
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        if let Some(mv) = &self.pub_items {
+            if leap_sys::allocator::zygote_routing() {
+                self.pub_base + mv.len()
+            } else {
+                self.zygote_plen + (self.arena.len() - self.pub_base)
+            }
+        } else {
+            self.arena.len()
+        }
+    }
+    #[inline]
+    fn get(&self, idx: usize) -> &T {
+        if let Some(mv) = &self.pub_items {
+            if idx < self.pub_base {
+                self.arena.get(idx)
+            } else if leap_sys::allocator::zygote_routing() || idx < self.zygote_plen {
+                mv.get(idx - self.pub_base).expect("pub pool index out of bounds").expect("pub pool slot")
+            } else {
+                self.arena.get(self.pub_base + (idx - self.zygote_plen))
+            }
+        } else {
+            self.arena.get(idx)
+        }
+    }
+    fn push_shared(&self, val: T) -> usize
+    where
+        T: Clone,
+    {
+        if let Some(mv) = &self.pub_items {
+            if leap_sys::allocator::zygote_routing() {
+                let leaked: &'static T = {
+                    let _shared = leap_sys::allocator::enter_zygote_shared();
+                    Box::leak(Box::new(val.clone()))
+                };
+                let off = mv.len();
+                mv.push_shared(Some(leaked));
+                return self.pub_base + off;
+            }
+            let raw = self.arena.push_shared(val);
+            return self.zygote_plen + (raw - self.pub_base);
+        }
+        self.arena.push_shared(val)
+    }
+    fn layer_for_lane(&mut self)
+    where
+        T: Clone,
+    {
+        if self.pub_items.is_none() && leap_sys::allocator::zygote_routing() {
+            self.pub_base = self.arena.len();
+            self.zygote_plen = self.pub_base;
+            let mut mv = leap_sys::mmap::MapVec::default();
+            mv.layer_for_lane();
+            self.pub_items = Some(mv);
+            return;
+        }
+        if let Some(mv) = &mut self.pub_items {
+            mv.layer_for_lane();
+            self.zygote_plen = self.pub_base + mv.len();
+        }
+        self.arena.layer_for_lane();
+    }
+}
+
 /// Big numbers or strings: those of the environment and the current declaration, from 0, and the persisted
 /// ones, from `PERSIST_BASE`. Each value has one index, so that equal literals are one term, as Lean's `Expr`
 /// equality compares literals by value.
-pub struct Pool<T> {
+pub struct Pool<T: 'static> {
     local: Vec<T>,
-    persisted: ChunkedArena<T>,
+    persisted: PersistedPool<T>,
     /// Pool indices, built on first use; values stay in their owning segments.
     index: std::cell::RefCell<Option<hashbrown::HashTable<u32>>>,
     /// Whether a new value is added to the persistent segment ([`Exprs::persist_closed`]).
     persists_new: bool,
 }
 
-impl<T> Pool<T> {
+impl<T: 'static> Pool<T> {
     pub(crate) fn layer_for_lane(&mut self) where T: Clone {
         if self.local.capacity() > 0 {
             let fresh = self.local.clone();
@@ -630,21 +709,22 @@ impl<T> Pool<T> {
         let old_index = self.index.get_mut().take();
         std::mem::forget(old_index);
     }
-    fn value<'a>(local: &'a [T], persisted: &'a ChunkedArena<T>, i: u32) -> &'a T {
+    fn value<'a>(local: &'a [T], persisted: &'a PersistedPool<T>, i: u32) -> &'a T {
         if i >= PERSIST_BASE { persisted.get((i - PERSIST_BASE) as usize) } else { &local[i as usize] }
     }
 }
 
-impl<T: Eq + std::hash::Hash> Pool<T> {
+impl<T: Eq + std::hash::Hash + Clone + 'static> Pool<T> {
     pub fn new(local: Vec<T>) -> Pool<T> {
-        Pool { local, persisted: ChunkedArena::new(), index: std::cell::RefCell::new(None), persists_new: false }
+        Pool { local, persisted: PersistedPool::new(), index: std::cell::RefCell::new(None), persists_new: false }
     }
     /// The number of entries outside the persistent segment.
     pub fn len(&self) -> usize {
         self.local.len()
     }
-    fn build_index<'a>(local: &[T], persisted: &ChunkedArena<T>, slot: &'a mut Option<hashbrown::HashTable<u32>>) -> &'a mut hashbrown::HashTable<u32> {
+    fn build_index<'a>(local: &[T], persisted: &PersistedPool<T>, slot: &'a mut Option<hashbrown::HashTable<u32>>) -> &'a mut hashbrown::HashTable<u32> {
         slot.get_or_insert_with(|| {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
             let mut index = hashbrown::HashTable::with_capacity(local.len() + persisted.len());
             let value = |i| Self::value(local, persisted, i);
             for i in (0..local.len() as u32).chain((0..persisted.len() as u32).map(|i| PERSIST_BASE + i)) {
@@ -667,6 +747,7 @@ impl<T: Eq + std::hash::Hash> Pool<T> {
             self.local.push(x);
             self.local.len() as u32 - 1
         };
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
         let (local, persisted) = (&self.local, &self.persisted);
         index.insert_unique(hash, i,
             |&j| rustc_hash::FxBuildHasher.hash_one(Self::value(local, persisted, j)));
@@ -696,6 +777,7 @@ impl<T: Eq + std::hash::Hash> Pool<T> {
         }
         let idx = self.persisted.push_shared(x) as u32;
         let i = PERSIST_BASE + idx;
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
         let (local, persisted) = (&self.local, &self.persisted);
         let value = |j| Self::value(local, persisted, j);
         index.entry(hash, |&j| value(j) == value(i),
@@ -714,6 +796,7 @@ impl<T: Eq + std::hash::Hash> Pool<T> {
         }
         let idx = self.persisted.push_shared(x) as u32;
         let i = PERSIST_BASE + idx;
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
         let value = |j| Self::value(&self.local, &self.persisted, j);
         index.entry(hash, |&j| value(j) == value(i),
             |&j| rustc_hash::FxBuildHasher.hash_one(value(j))).insert(i);
@@ -721,14 +804,14 @@ impl<T: Eq + std::hash::Hash> Pool<T> {
     }
 }
 
-impl<T> std::ops::Index<usize> for Pool<T> {
+impl<T: 'static> std::ops::Index<usize> for Pool<T> {
     type Output = T;
     fn index(&self, i: usize) -> &T {
         if i >= PERSIST_BASE as usize { self.persisted.get(i - PERSIST_BASE as usize) } else { &self.local[i] }
     }
 }
 
-impl<'a, T> IntoIterator for &'a Pool<T> {
+impl<'a, T: 'static> IntoIterator for &'a Pool<T> {
     type Item = &'a T;
     type IntoIter = std::slice::Iter<'a, T>;
     fn into_iter(self) -> Self::IntoIter {
@@ -1417,6 +1500,7 @@ impl Exprs {
             Ok(idx) => return Some(Expr(self.persist_start() + idx)),
             Err(slot) => slot,
         };
+        let slot = self.pindex.get_mut().ensure_epoch_for_insert(slot, h, &self.nodes, &self.properties);
         let plen = self.nodes.plen();
         if plen == self.nodes.persistent_capacity() {
             return None;
@@ -1682,6 +1766,7 @@ impl Exprs {
                 Expr(self.base_len + idx)
             }
             Insert::PersistedApp(slot) => {
+                let slot = self.pindex.get_mut().ensure_epoch_for_insert(slot, h, &self.nodes, &self.properties);
                 let plen = self.nodes.plen();
                 assert!(plen < self.nodes.persistent_capacity(), "persistent expr segment full");
                 let (f, a) = (Expr(n.a), Expr(n.b));
@@ -1705,6 +1790,7 @@ impl Exprs {
                 let idx = self.nodes.len() as u32;
                 self.nodes.push(StoredNode::pack(self.cache_spine(n)));
                 self.properties.push(properties);
+                let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
                 self.local_hashes.push(h);
                 debug_assert_eq!(self.nodes.local()[idx as usize].hash(), h, "a stored term's hash is its interned node's");
                 let exact = self.app_table_exact;
@@ -1722,6 +1808,7 @@ impl Exprs {
                 Expr(self.base_len + idx)
             }
             Insert::Persisted(slot) => {
+                let slot = self.pindex.get_mut().ensure_epoch_for_insert(slot, h, &self.nodes, &self.properties);
                 let plen = self.nodes.plen();
                 assert!(plen < self.nodes.persistent_capacity(), "persistent expr segment full");
                 let properties = self.compute_properties(lv, &n);
@@ -1816,6 +1903,7 @@ impl Exprs {
             Ok(idx) => return Some(Expr(self.persist_start() + idx)),
             Err(slot) => slot,
         };
+        let slot = self.pindex.get_mut().ensure_epoch_for_insert(slot, h, &self.nodes, &self.properties);
         let plen = self.nodes.plen();
         if plen == self.nodes.persistent_capacity() {
             return None;
@@ -1898,6 +1986,7 @@ impl Exprs {
             Ok(idx) => return Some(Expr(self.persist_start() + idx)),
             Err(slot) => slot,
         };
+        let slot = pindex.ensure_epoch_for_insert(slot, h, &self.nodes, &self.properties);
         let plen = self.nodes.plen();
         if plen == self.nodes.persistent_capacity() {
             return None;
@@ -1928,6 +2017,9 @@ impl Exprs {
     /// In a lane just forked from the zygote: the persisted index becomes a read-only layer under a fresh one for the
     /// terms the lane persists, so that the lane's interning writes no page of the zygote's index.
     pub(crate) fn freeze_for_fork(&mut self) {
+        if leap_sys::allocator::zygote_routing() {
+            self.rewind();
+        }
         self.base_nodes.freeze();
     }
     pub(crate) fn freeze_base(&mut self) {
@@ -1941,6 +2033,7 @@ impl Exprs {
         let mut base = std::mem::replace(self.pindex.get_mut(), own);
         std::mem::forget(std::mem::take(&mut base.open_hashes));
         self.base_index = Some(base);
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
         self.reseat_caches_for_layer();
     }
     pub(crate) fn layer_for_lane(&mut self) {
@@ -1957,7 +2050,8 @@ impl Exprs {
         self.reseat_caches_for_layer();
     }
     fn reseat_caches_for_layer(&mut self) {
-        let fresh_hashes = self.local_hashes[..self.nodes.len()].to_vec();
+        let mut fresh_hashes = Vec::with_capacity(self.nodes.len().max(256));
+        fresh_hashes.extend(self.nodes.local().iter().map(StoredNode::hash));
         let old_hashes = std::mem::replace(&mut self.local_hashes, fresh_hashes);
         let mut fresh_local = LocalTable::new();
         if !self.local_hashes.is_empty() {
@@ -2145,6 +2239,8 @@ const OPEN_BITS: u32 = 22;
 const OPEN_MIN_BITS: u32 = 12;
 /// The filter in front of all of an index's runs, in bits of the hash.
 const INDEX_BITS: u32 = 26;
+/// Smaller 16 KiB filter for zygote-mode persisted runs (cloned on epoch boundaries in `pub_arena`).
+const ZYGOTE_INDEX_BITS: u32 = 17;
 
 /// An index of the persisted terms from position `from` of the persistent segment, as runs over consecutive ranges of
 /// positions, the last open. Only the open run is written: it closes once it holds [`OPEN_RUN`] terms, and the closed
@@ -2155,14 +2251,72 @@ struct PersistedIndex {
     /// A one-bit filter over the closed runs' hashes, allocated only when a run closes (`closed` is non-empty):
     /// a single-module lane rarely closes a run, so it avoids allocating and faulting an 8 MiB filter array.
     bits: Box<[u64]>,
-    closed: Vec<Run>,
+    closed: Vec<crate::shared::Shared<Run>>,
     open: Run,
     open_hashes: Vec<u32>,
+    epoch: u64,
 }
 
 impl PersistedIndex {
     fn new(from: usize) -> PersistedIndex {
-        PersistedIndex { bits: Box::default(), closed: Vec::new(), open: Run::new(from, OPEN_MIN_BITS), open_hashes: Vec::new() }
+        PersistedIndex {
+            bits: Box::default(),
+            closed: Vec::new(),
+            open: Run::new(from, OPEN_MIN_BITS),
+            open_hashes: Vec::new(),
+            epoch: leap_sys::allocator::publish_epoch(),
+        }
+    }
+    fn close_open_run_zygote(&mut self, next_from: usize) {
+        let mut next_bits = if self.bits.is_empty() {
+            vec![0u64; (1 << ZYGOTE_INDEX_BITS) / 64].into_boxed_slice()
+        } else {
+            self.bits.clone()
+        };
+        let shift = 32 - (next_bits.len() * 64).trailing_zeros();
+        for &hh in &self.open_hashes {
+            let b = (hh >> shift) as usize;
+            next_bits[b >> 6] |= 1 << (b & 63);
+        }
+        let old_bits = std::mem::replace(&mut self.bits, next_bits);
+        std::mem::forget(old_bits);
+        let old_hashes = std::mem::take(&mut self.open_hashes);
+        std::mem::forget(old_hashes);
+        let next_run = Run::new(next_from, OPEN_MIN_BITS);
+        let mut closed_run = crate::shared::Shared::from(std::mem::replace(&mut self.open, next_run));
+        closed_run.freeze();
+        let mut next_closed = self.closed.clone();
+        next_closed.push(closed_run);
+        let old_closed = std::mem::replace(&mut self.closed, next_closed);
+        std::mem::forget(old_closed);
+    }
+    fn ensure_epoch_for_insert(
+        &mut self,
+        slot: usize,
+        h: u32,
+        nodes: &Slab<StoredNode>,
+        properties: &Slab<u32>,
+    ) -> usize {
+        if !leap_sys::allocator::zygote_routing() {
+            return slot;
+        }
+        let cur = leap_sys::allocator::publish_epoch();
+        if self.epoch >= cur {
+            return slot;
+        }
+        let _shared = leap_sys::allocator::enter_zygote_shared();
+        if self.open.table.len > 0 {
+            nodes.align_persisted(1024);
+            properties.align_persisted(1024);
+            self.close_open_run_zygote(nodes.plen());
+        } else {
+            let next_run = Run::new(self.open.from, OPEN_MIN_BITS);
+            let old_open = std::mem::replace(&mut self.open, next_run);
+            let old_hashes = std::mem::take(&mut self.open_hashes);
+            std::mem::forget((old_open, old_hashes));
+        }
+        self.epoch = cur;
+        self.open.table.home(h)
     }
     /// The position in the persistent segment of a term of this index equal to `n` (hash `h`).
     #[inline]
@@ -2185,7 +2339,9 @@ impl PersistedIndex {
     }
     #[inline]
     fn may_hold(&self, h: u32) -> bool {
-        let b = (h >> (32 - INDEX_BITS)) as usize;
+        if self.bits.is_empty() { return false; }
+        let shift = 32 - (self.bits.len() * 64).trailing_zeros();
+        let b = (h >> shift) as usize;
         self.bits.get(b >> 6).is_some_and(|w| w & (1 << (b & 63)) != 0)
     }
     /// The position of a term of the closed runs equal to `n`, else the open run's, else the slot where the open run
@@ -2214,6 +2370,7 @@ impl PersistedIndex {
     fn insert(&mut self, slot: usize, h: u32, idx: u32, nodes: &Slab<StoredNode>) {
         let from = self.open.from;
         debug_assert_eq!(self.open_hashes.len(), (idx as usize) - from);
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         self.open_hashes.push(h);
         self.open.table.insert(slot, h, idx - from as u32, self.open_hashes.iter().enumerate().map(|(i, &hh)| (i as u32, hh)));
         self.open.note(h);
@@ -2224,6 +2381,12 @@ impl PersistedIndex {
             self.open.bits = grown.bits;
             self.open.shift = grown.shift;
         }
+        if leap_sys::allocator::zygote_routing() {
+            if self.open.table.len >= 1024 {
+                self.close_open_run_zygote(nodes.plen());
+            }
+            return;
+        }
         if self.open.table.len < OPEN_RUN { return; }
         if self.bits.is_empty() { self.bits = vec![0; (1 << INDEX_BITS) / 64].into_boxed_slice(); }
         for &hh in &self.open_hashes {
@@ -2232,11 +2395,15 @@ impl PersistedIndex {
         }
         self.open_hashes.clear();
         let next = Run::new(nodes.plen(), OPEN_MIN_BITS);
-        self.closed.push(std::mem::replace(&mut self.open, next));
+        let closed_run = crate::shared::Shared::from(std::mem::replace(&mut self.open, next));
+        self.closed.push(closed_run);
         // As a binary counter: two runs of one size become one of twice it, so a run holds a power of two of
         // `OPEN_RUN` terms and there are at most as many runs as the bits of the count.
-        while let [.., a, b] = self.closed.as_slice() && a.table.len <= b.table.len {
-            let merged = Run::build(a.from, b.from + b.table.len, nodes);
+        while let [.., a, b] = self.closed.as_slice()
+            && a.table.len <= b.table.len
+            && a.from + a.table.len == b.from
+        {
+            let merged = crate::shared::Shared::from(Run::build(a.from, b.from + b.table.len, nodes));
             self.closed.truncate(self.closed.len() - 2);
             self.closed.push(merged);
         }
@@ -2246,6 +2413,7 @@ impl PersistedIndex {
 /// The terms at positions from `from` of the persistent segment that a run of a [`PersistedIndex`] holds: hash slots
 /// (positions relative to `from`) and a one-bit filter of their hashes, which most lookups of other terms stop at, empty
 /// until the run's first term.
+#[derive(Clone)]
 struct Run {
     from: usize,
     table: LocalTable,

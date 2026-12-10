@@ -152,7 +152,7 @@ impl Published {
         if leap_sys::allocator::zygote_routing() {
             let cur = leap_sys::allocator::publish_epoch();
             if self.nodes_epoch < cur {
-                if self.nodes.len() >= 512 {
+                if self.nodes.len() >= 64 {
                     let _shared = leap_sys::allocator::enter_zygote_shared();
                     let old_nodes = std::mem::take(&mut self.nodes);
                     let mut fresh_layers = self.pub_nodes.clone();
@@ -225,10 +225,19 @@ impl Published {
     }
 
     #[inline]
+    fn insert_node(&mut self, o: Ref<'_>) {
+        if leap_sys::allocator::zygote_routing() && leap_sys::allocator::is_priv_ptr(o.addr() as *const u8) {
+            return;
+        }
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        self.ensure_nodes_epoch();
+        self.nodes.insert(Root::of(o));
+    }
+
+    #[inline]
     fn retain(&mut self, o: Ref<'_>) {
         if !self.contains_id(o.id()) {
-            self.ensure_nodes_epoch();
-            self.nodes.insert(Root::of(o));
+            self.insert_node(o);
         }
     }
 
@@ -318,8 +327,7 @@ impl Published {
                 if rc == 0 {
                     persistent.insert(addr);
                 } else {
-                    self.ensure_nodes_epoch();
-                    self.nodes.insert(Root::of(o));
+                    self.insert_node(o);
                 }
             }
         }
@@ -343,8 +351,7 @@ impl Published {
                     if closing.is_persistent() {
                         persistent.insert(closing.addr());
                     } else {
-                        self.ensure_nodes_epoch();
-                        self.nodes.insert(Root::of(closing));
+                        self.insert_node(closing);
                     }
                 } else if let Some(top) = self.open.last_mut() {
                     *top = false;
@@ -398,8 +405,7 @@ impl Published {
                     if rc == 0 {
                         persistent.insert(addr);
                     } else {
-                        self.ensure_nodes_epoch();
-                        self.nodes.insert(Root::of(o));
+                        self.insert_node(o);
                     }
                 } else {
                     if !self.path.push(addr) { return false; }
@@ -431,8 +437,7 @@ impl Published {
                     if closing.is_persistent() {
                         persistent.insert(closing.addr());
                     } else {
-                        self.ensure_nodes_epoch();
-                        self.nodes.insert(Root::of(closing));
+                        self.insert_node(closing);
                     }
                 } else if let Some(top) = self.open.last_mut() {
                     *top = false;
@@ -484,7 +489,7 @@ impl Published {
                         if rc == 0 {
                             persistent.insert(addr);
                         } else {
-                            self.nodes.insert(Root::of(o));
+                            self.insert_node(o);
                         }
                     } else {
                         if !self.path.push(addr) { return false; }
@@ -526,8 +531,7 @@ impl Published {
                     if rc == 0 {
                         persistent.insert(addr);
                     } else {
-                        self.ensure_nodes_epoch();
-                        self.nodes.insert(Root::of(o));
+                        self.insert_node(o);
                     }
                 } else {
                     if !self.path.push(addr) { return false; }
@@ -545,7 +549,7 @@ impl Published {
     /// [`Self::collect`] once the index has doubled since the last one, which bounds the cost of sweeping within a
     /// module by the index's growth.
     fn collect_grown(&mut self, persistent: &mut super::persistent::Persistent) {
-        if leap_sys::allocator::in_publish_mode() { return; }
+        if leap_sys::allocator::zygote_routing() { return; }
         if self.nodes.len() < self.live_after_sweep.saturating_mul(2).max(4096) { return; }
         self.collect(persistent);
     }
@@ -682,6 +686,17 @@ impl Objects {
     }
 
     pub(crate) fn end_declaration(&mut self) {
+        if leap_sys::allocator::zygote_routing() {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            let old = (
+                std::mem::take(&mut self.owned_states),
+                std::mem::take(&mut self.owned_versions),
+                std::mem::take(&mut self.stable),
+            );
+            std::mem::forget(old);
+            self.clear_memo();
+            return;
+        }
         self.owned_states.clear();
         self.owned_versions.clear();
         self.clear_memo();
@@ -699,6 +714,11 @@ impl Objects {
     /// After a module, whose extension states the next one no longer reads: release what only the index keeps.
     pub(crate) fn end_module(&mut self) {
         self.end_declaration();
+        if leap_sys::allocator::zygote_routing() {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            std::mem::forget(std::mem::take(&mut self.handoff_pure));
+            return;
+        }
         self.handoff_pure.clear();
         self.published.collect(&mut self.persistent);
     }
@@ -709,6 +729,7 @@ impl Objects {
     pub(crate) fn handoff_remember_pure(&mut self, o: Ref<'_>) {
         if o.ref_count() == 0 || self.published.contains(o) {
             if !self.handoff_pure.contains(&o.id()) {
+                let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
                 self.handoff_pure.insert(Root::of(o));
             }
         }
@@ -1074,6 +1095,7 @@ impl Objects {
                             }
                         } else {
                             let owned = o.to_owned();
+                            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
                             self.stable.insert(key, (owned.clone(), owned));
                             if node.tracked { values.remove(&key); }
                         }
@@ -1167,6 +1189,7 @@ impl Objects {
                         self.published.retain(out);
                     }
                 } else if stable {
+                    let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
                     self.stable.insert(key, (o.to_owned(), output.clone()));
                 }
                 values.insert(key, if stable { Out::DoneStable(output) } else { Out::DoneUnstable(output) });

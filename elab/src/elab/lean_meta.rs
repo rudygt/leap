@@ -1411,6 +1411,7 @@ fn boxed_function<C: Core>(rt: &mut Rt<MetaHost<C>>, f: u32) -> lean_rt::interp:
         || head.params.iter().any(|p| p.borrow || scalar(&p.ty) || p.ty == lean_rt::ir::Ty::Void)));
     if !needs_boxed {
         if !rt.host.exts.resolved_ir.contains_key(&f) {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
             rt.host.boxed_fn_cache.insert(f, f);
         }
         return Ok(f);
@@ -1425,6 +1426,7 @@ fn boxed_function<C: Core>(rt: &mut Rt<MetaHost<C>>, f: u32) -> lean_rt::interp:
     };
     let out = g.unwrap_or(f);
     if !rt.host.exts.resolved_ir.contains_key(&f) && !rt.host.exts.resolved_ir.contains_key(&out) {
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
         rt.host.boxed_fn_cache.insert(f, out);
     }
     Ok(out)
@@ -2904,6 +2906,14 @@ pub fn enter_module<C: Core>(e: &Elab<C>, view: &[(crate::name::Name, bool)], or
 /// Advance the meta layer's import-lifetime plan in the build zygote after restoring `module`,
 /// and clear transient per-module state left behind if parser entries were pre-decoded so forked
 /// lanes do not inherit and CoW-drop it.
+pub fn needs_warm_module_decodes<C: Core>(e: &mut Elab<C>, module: &str, has_parser_entries: bool) -> bool {
+    if let Some(mut m) = Meta::enter(e) {
+        env::lifetimes::needs_warm_module_decodes(&mut m.rt, module, has_parser_entries)
+    } else {
+        false
+    }
+}
+
 pub fn on_zygote_restore<C: Core>(e: &Elab<C>, module: &str, warmed_parser: bool) {
     if let Some(mut m) = Meta::<C>::enter_alone() {
         env::on_zygote_restore(&mut m.rt, module, warmed_parser);
@@ -3142,6 +3152,9 @@ pub fn rebox_for_epoch<C: Core>() {
         let cur = leap_sys::allocator::publish_epoch();
         if RT_REBOX_EPOCH.with(|e| e.get()) < cur {
             Meta::<C>::rebox_for_lane();
+            if let Some(mut meta) = Meta::<C>::enter_alone() {
+                meta.rt.ensure_native_epoch();
+            }
             RT_REBOX_EPOCH.with(|e| e.set(cur));
         }
     }

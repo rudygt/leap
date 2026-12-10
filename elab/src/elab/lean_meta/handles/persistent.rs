@@ -87,6 +87,9 @@ impl Persistent {
 
     pub(super) fn insert(&mut self, address: usize) -> bool {
         debug_assert_eq!(address & 7, 0);
+        if leap_sys::allocator::zygote_routing() && leap_sys::allocator::is_priv_ptr(address as *const u8) {
+            return false;
+        }
         let page_key = address >> 12;
         let bit = address >> 3 & 511;
         let word_idx = bit >> 6;
@@ -110,11 +113,11 @@ impl Persistent {
                 return false;
             }
         }
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         if leap_sys::allocator::zygote_routing() {
             let cur = leap_sys::allocator::publish_epoch();
             if self.pages_epoch < cur {
-                if self.pages.len() >= 256 {
-                    let _shared = leap_sys::allocator::enter_zygote_shared();
+                if self.pages.len() >= 64 {
                     let old_pages = std::mem::take(&mut self.pages);
                     let mut fresh_layers = self.pub_pages.clone();
                     if fresh_layers.last().is_some_and(|top| top.len() <= old_pages.len()) {
@@ -147,7 +150,6 @@ impl Persistent {
                     let old_layers = std::mem::replace(&mut self.pub_pages, fresh_layers);
                     std::mem::forget(old_layers);
                 } else if self.pages.capacity() > 0 {
-                    let _shared = leap_sys::allocator::enter_zygote_shared();
                     let fresh = if self.pages.is_empty() { FxHashMap::default() } else { self.pages.clone() };
                     let old = std::mem::replace(&mut self.pages, fresh);
                     std::mem::forget(old);

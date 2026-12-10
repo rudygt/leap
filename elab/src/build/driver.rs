@@ -715,10 +715,12 @@ fn build_with(
         let fresh_present = held.present.clone();
         let fresh_on_si = held.on_stand_ins.clone();
         let fresh_si = held.stand_in.clone();
+        let fresh_renamed = cx.renamed.clone();
         let old_present = std::mem::replace(&mut held.present, fresh_present);
         let old_on_si = std::mem::replace(&mut held.on_stand_ins, fresh_on_si);
         let old_si = std::mem::replace(&mut held.stand_in, fresh_si);
-        std::mem::forget((old_present, old_on_si, old_si));
+        let old_renamed = std::mem::replace(&mut cx.renamed, fresh_renamed);
+        std::mem::forget((old_present, old_on_si, old_si, old_renamed));
         if save_lane_learning {
             crate::elab::lean_meta::begin_learning();
         }

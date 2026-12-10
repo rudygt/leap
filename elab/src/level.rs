@@ -119,6 +119,8 @@ pub struct LevelStore {
     /// ([`LevelStore::persist_closed`]).
     closed_persisted: bool,
     local_has_closed: bool,
+    map_epoch: std::cell::Cell<u64>,
+    list_map_epoch: std::cell::Cell<u64>,
 }
 
 const PERSIST_BASE: u32 = crate::expr::PERSIST_BASE;
@@ -152,6 +154,8 @@ impl LevelStore {
             plist_flags: LevelVec::default(),
             closed_persisted: false,
             local_has_closed: false,
+            map_epoch: std::cell::Cell::new(0),
+            list_map_epoch: std::cell::Cell::new(0),
         };
         s.lists.push((0, 0));
         s.list_flags.push(0);
@@ -303,6 +307,8 @@ impl LevelStore {
         self.pnodes.push(n);
         self.pflags.push(f);
         {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+            self.ensure_map_epoch();
             let (nodes, pnodes) = (&self.nodes, &self.pnodes);
             let get_node = |id: Level| if id.0 < PERSIST_BASE { nodes[id.0 as usize] } else { pnodes[(id.0 - PERSIST_BASE) as usize] };
             let map = self.map.get_mut();
@@ -314,6 +320,28 @@ impl LevelStore {
         }
         self.invalidate_front();
         Some(p)
+    }
+    fn ensure_map_epoch(&self) {
+        if !leap_sys::allocator::zygote_routing() { return; }
+        let cur = leap_sys::allocator::publish_epoch();
+        if self.map_epoch.get() < cur {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            let fresh = self.map.borrow().clone();
+            let old = self.map.replace(fresh);
+            std::mem::forget(old);
+            self.map_epoch.set(cur);
+        }
+    }
+    fn ensure_list_map_epoch(&self) {
+        if !leap_sys::allocator::zygote_routing() { return; }
+        let cur = leap_sys::allocator::publish_epoch();
+        if self.list_map_epoch.get() < cur {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            let fresh = self.list_map.borrow().clone();
+            let old = self.list_map.replace(fresh);
+            std::mem::forget(old);
+            self.list_map_epoch.set(cur);
+        }
     }
     /// Intern a lasting level node (all children lasting, no mvars) into the persistent segment through `&self`.
     pub(crate) fn intern_persisted_shared(&self, n: LNode) -> Option<Level> {
@@ -330,6 +358,8 @@ impl LevelStore {
         let f = self.node_flags(n);
         self.pnodes.push_shared(n);
         self.pflags.push_shared(f);
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        self.ensure_map_epoch();
         let mut map = self.map.borrow_mut();
         if let Some(slot) = map.find_mut(h, |&id| self.get(id) == n) {
             *slot = p;
@@ -371,13 +401,23 @@ impl LevelStore {
         self.plists.layer_for_lane();
         self.plist_data.layer_for_lane();
         self.plist_flags.layer_for_lane();
-        let m = self.map.get_mut().clone();
-        let lm = self.list_map.get_mut().clone();
+        let (m, lm) = {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+            (self.map.get_mut().clone(), self.list_map.get_mut().clone())
+        };
         let old_map = std::mem::replace(self.map.get_mut(), m);
         let old_lmap = std::mem::replace(self.list_map.get_mut(), lm);
-        let old_front = std::mem::replace(&mut self.front, vec![LevelFront::default(); 1 << LEVEL_FRONT_BITS].into_boxed_slice());
+        let cur = leap_sys::allocator::publish_epoch();
+        self.map_epoch.set(cur);
+        self.list_map_epoch.set(cur);
+        let (old_front, old_list_front) = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            (
+                std::mem::replace(&mut self.front, vec![LevelFront::default(); 1 << LEVEL_FRONT_BITS].into_boxed_slice()),
+                std::mem::replace(&mut self.list_front, vec![LevelListFront::default(); 1 << LEVEL_LIST_FRONT_BITS].into_boxed_slice()),
+            )
+        };
         self.front_epoch.set(1);
-        let old_list_front = std::mem::replace(&mut self.list_front, vec![LevelListFront::default(); 1 << LEVEL_LIST_FRONT_BITS].into_boxed_slice());
         self.list_front_epoch.set(1);
         std::mem::forget((old_map, old_lmap, old_front, old_list_front));
     }
@@ -401,6 +441,7 @@ impl LevelStore {
         {
             return Some(p);
         }
+        self.plist_data.align_pub_chunk(pv.len());
         let id = Levels(PERSIST_BASE.checked_add(u32::try_from(self.plists.len()).ok()?)?);
         let start = u32::try_from(self.plist_data.len()).ok()?;
         let len = u32::try_from(pv.len()).ok()?;
@@ -409,6 +450,8 @@ impl LevelStore {
         self.plists.push((start, len));
         let f = pv.iter().fold(0, |f, &l| f | self.flags(l));
         self.plist_flags.push(f);
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        self.ensure_list_map_epoch();
         let (lists, list_data, plists, plist_data) = (&self.lists, &self.list_data, &self.plists, &self.plist_data);
         match self.list_map.get_mut().entry(
             h,
@@ -432,6 +475,7 @@ impl LevelStore {
         {
             return Some(p);
         }
+        self.plist_data.align_pub_chunk(ls.len());
         let id = Levels(PERSIST_BASE.checked_add(u32::try_from(self.plists.len()).ok()?)?);
         let start = u32::try_from(self.plist_data.len()).ok()?;
         let len = u32::try_from(ls.len()).ok()?;
@@ -440,6 +484,8 @@ impl LevelStore {
         self.plists.push_shared((start, len));
         let f = ls.iter().fold(0, |f, &l| f | self.flags(l));
         self.plist_flags.push_shared(f);
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        self.ensure_list_map_epoch();
         let (lists, list_data, plists, plist_data) = (&self.lists, &self.list_data, &self.plists, &self.plist_data);
         match self.list_map.borrow_mut().entry(
             h,
@@ -658,6 +704,7 @@ impl LevelStore {
         if !self.closed_persisted {
             self.local_has_closed = true;
         }
+        self.list_data.align_pub_chunk(ls.len());
         let id = Levels(self.lists.len() as u32);
         let start = self.list_data.len() as u32;
         self.list_data.extend_from_slice(ls);

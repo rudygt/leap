@@ -876,6 +876,7 @@ impl MappedModule {
                 if LANE_MAPPED_FROZEN.with(|f| f.get()) {
                     let key = self as *const Self as usize;
                     let s: &'static MappedSlice = LANE_MAPPED_SLICES.with(|m| {
+                        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
                         let mut m = m.borrow_mut();
                         *m.entry(key).or_insert_with(|| {
                             let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("open lazy dependency artifact {}: {e}", path.display()));
@@ -911,6 +912,7 @@ impl MappedModule {
         } else if LANE_MAPPED_FROZEN.with(|f| f.get()) {
             let key = self as *const Self as usize;
             LANE_MAPPED_LAYOUTS.with(|m| {
+                let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
                 *m.borrow_mut().entry(key).or_insert_with(|| {
                     crate::build::const_section::ConstSectionLayout::parse(data).expect("mapped constants section")
                 })
@@ -947,7 +949,10 @@ impl MappedModule {
     ) -> R {
         if let Some(map) = lane_memos {
             let mut map = map.borrow_mut();
-            let memo = map.entry(mod_idx).or_insert_with(|| Box::new(crate::build::const_section::DecodeMemo::default()));
+            let memo = {
+                let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                map.entry(mod_idx).or_insert_with(|| Box::new(crate::build::const_section::DecodeMemo::default()))
+            };
             return f(memo);
         }
         let mut guard = self.memo.borrow_mut();
@@ -1501,9 +1506,9 @@ pub struct Env {
     last_walk: Option<Walk>,
     /// Every constant of a name that modules outside each other's import closures both define (Lean allows that),
     /// in the order they were added; the index has the one the current module sees.
-    repeated: rustc_hash::FxHashMap<Name, Vec<u32>>,
+    repeated: crate::shared::FrozenMap<Name, crate::shared::Shared<Vec<u32>>>,
     /// Local installations kept by the kernel but absent from the declaring module's elaboration environment.
-    kernel_only: rustc_hash::FxHashSet<usize>,
+    kernel_only: crate::shared::FrozenSet<usize>,
 }
 
 impl Env {
@@ -1523,11 +1528,15 @@ impl Env {
         for _ in 0..len {
             index.push(u32::MAX);
         }
-        let mut repeated: rustc_hash::FxHashMap<Name, Vec<u32>> = Default::default();
+        let mut repeated: crate::shared::FrozenMap<Name, crate::shared::Shared<Vec<u32>>> = Default::default();
         for (i, c) in consts.iter().enumerate() {
             let old = index[c.name.0 as usize];
             if old != u32::MAX {
-                repeated.entry(c.name).or_insert_with(|| vec![old]).push(i as u32);
+                if let Some(v) = repeated.get_mut(&c.name) {
+                    v.push(i as u32);
+                } else {
+                    repeated.insert(c.name, crate::shared::Shared::from(vec![old, i as u32]));
+                }
             }
             index.set(c.name.0 as usize, i as u32);
         }
@@ -1556,6 +1565,9 @@ impl Env {
         self.structural_lazy.freeze();
         self.zygote_index.freeze();
         self.lane_index_overrides.freeze();
+        self.repeated.freeze_values(|v| v.freeze());
+        self.repeated.freeze();
+        self.kernel_only.freeze();
         if self.zygote_index_base == usize::MAX {
             self.zygote_index_base = self.index.len();
         }
@@ -1617,16 +1629,17 @@ impl Env {
 
     pub fn layer_for_lane(&mut self) {
         LANE_MAPPED_FROZEN.with(|f| f.set(true));
-        LANE_MAPPED_SLICES.with(|m| {
-            let fresh = m.borrow().clone();
-            let old = m.replace(fresh);
-            std::mem::forget(old);
-        });
-        LANE_MAPPED_LAYOUTS.with(|m| {
-            let fresh = m.borrow().clone();
-            let old = m.replace(fresh);
-            std::mem::forget(old);
-        });
+        {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            LANE_MAPPED_SLICES.with(|m| {
+                let old = m.replace(Default::default());
+                std::mem::forget(old);
+            });
+            LANE_MAPPED_LAYOUTS.with(|m| {
+                let old = m.replace(Default::default());
+                std::mem::forget(old);
+            });
+        }
         if !crate::shared::in_zygote_mode() {
             layer_artifact_table_for_lane();
         }
@@ -1634,24 +1647,27 @@ impl Env {
         self.index.layer_for_lane();
         self.revisions.layer_for_lane();
         self.mapped.layer_for_lane();
-        let repeated = self.repeated.clone();
-        let ko = self.kernel_only.clone();
-        let old_rep = std::mem::replace(&mut self.repeated, repeated);
-        let old_ko = std::mem::replace(&mut self.kernel_only, ko);
+        self.repeated.layer_for_lane();
+        self.kernel_only.layer_for_lane();
         let fresh_idx_ov = self.lane_index_overrides.clone();
         let old_idx_ov = std::mem::replace(&mut self.lane_index_overrides, fresh_idx_ov);
         self.zygote_index.freeze_in_lane();
         self.lane_index_overrides.freeze_in_lane();
-        let old_lw = std::mem::take(&mut self.last_walk);
-        let old_ld = self.lane_decoded.replace(LaneSlotCache::with_len(self.len()));
-        let old_lm = self.lane_memos.replace(Default::default());
-        let old_lwf = self.lane_wf.replace(LaneCache::new());
-        let old_lst = self.lane_structural.replace(LaneCache::new());
+        let (old_lw, old_ld, old_lm, old_lwf, old_lst) = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            (
+                std::mem::take(&mut self.last_walk),
+                self.lane_decoded.replace(LaneSlotCache::with_len(self.len())),
+                self.lane_memos.replace(Default::default()),
+                self.lane_wf.replace(LaneCache::new()),
+                self.lane_structural.replace(LaneCache::new()),
+            )
+        };
         self.wf.layer_for_lane();
         self.structural.layer_for_lane();
         self.wf_lazy.layer_for_lane();
         self.structural_lazy.layer_for_lane();
-        std::mem::forget((old_rep, old_ko, old_idx_ov, old_lw, old_ld, old_lm, old_lwf, old_lst));
+        std::mem::forget((old_idx_ov, old_lw, old_ld, old_lm, old_lwf, old_lst));
     }
 
     pub(crate) fn add_mapped_module(&mut self, module: MappedModule) -> u32 {
@@ -1690,6 +1706,7 @@ impl Env {
         }
         if let Some(lane) = &self.lane_wf {
             let (m, idx, module) = lazy.source;
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
             return Some(lane.get_or_init(name, || self.mapped[m as usize].decode_wf(m, idx, module, st, self.lane_memos.as_ref())));
         }
         Some(lazy.decoded.get_or_init(|| {
@@ -1708,6 +1725,7 @@ impl Env {
         }
         if let Some(lane) = &self.lane_structural {
             let (m, idx, module) = lazy.source;
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
             return Some(lane.get_or_init(name, || self.mapped[m as usize].decode_structural(m, idx, module, st, self.lane_memos.as_ref())));
         }
         Some(lazy.decoded.get_or_init(|| {
@@ -1734,7 +1752,11 @@ impl Env {
     pub(crate) fn push_repeated_lazy(&mut self, name: Name, source: (u32, u32), lparams: u32) -> usize {
         let i = self.len();
         let old = self.index_of(name).expect("a constant of the name") as u32;
-        self.repeated.entry(name).or_insert_with(|| vec![old]).push(i as u32);
+        if let Some(v) = self.repeated.get_mut(&name) {
+            v.push(i as u32);
+        } else {
+            self.repeated.insert(name, crate::shared::Shared::from(vec![old, i as u32]));
+        }
         self.revise(name, i as u32);
         self.consts.push_lazy(name, source, lparams);
         i
@@ -1812,7 +1834,11 @@ impl Env {
     pub fn push_repeated(&mut self, c: Const) -> usize {
         let i = self.len();
         let old = self.index_of(c.name).expect("a constant of the name") as u32;
-        self.repeated.entry(c.name).or_insert_with(|| vec![old]).push(i as u32);
+        if let Some(v) = self.repeated.get_mut(&c.name) {
+            v.push(i as u32);
+        } else {
+            self.repeated.insert(c.name, crate::shared::Shared::from(vec![old, i as u32]));
+        }
         self.revise(c.name, i as u32);
         self.consts.push(c);
         i
@@ -1827,7 +1853,7 @@ impl Env {
     }
     /// The positions of the constants named `n` when more than one constant has it.
     pub fn copies(&self, n: Name) -> Option<&[u32]> {
-        self.repeated.get(&n).map(Vec::as_slice)
+        self.repeated.get(&n).map(|is| is.as_slice())
     }
     /// The names more than one constant has, with those constants' positions.
     pub fn repeated(&self) -> impl Iterator<Item = (Name, &[u32])> {
@@ -1835,10 +1861,13 @@ impl Env {
     }
     /// The constants of name `n` that `keep` keeps stay the ones the name has besides the indexed one (`repeated`).
     pub fn unlist(&mut self, n: Name, keep: impl Fn(usize) -> bool) {
-        if let Some(is) = self.repeated.get_mut(&n) {
+        let remove = if let Some(is) = self.repeated.get_mut(&n) {
             is.retain(|&i| keep(i as usize));
-            if is.len() < 2 { self.repeated.remove(&n); }
-        }
+            is.len() < 2
+        } else {
+            false
+        };
+        if remove { self.repeated.remove(&n); }
     }
     /// Make the `i`-th constant the one of its name.
     pub fn point(&mut self, i: usize) {
@@ -1868,6 +1897,7 @@ impl Env {
     #[inline(never)]
     fn decode_imported_at(&self, st: &Store, i: usize) -> &Const {
         if let Some(lane) = &self.lane_decoded {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
             return lane.get_or_init(i, || self.imported.decode_value(i, &self.mapped, st, self.lane_memos.as_ref()));
         }
         self.imported.get_with(i, &self.mapped, st)
@@ -1876,6 +1906,7 @@ impl Env {
     #[inline(never)]
     fn decode_local_at(&self, st: &Store, i: usize, local: usize) -> &Const {
         if let Some(lane) = &self.lane_decoded {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
             return lane.get_or_init(i, || self.consts.decode_value(local, &self.mapped, st, self.lane_memos.as_ref()));
         }
         self.consts.at(local, &self.mapped, st)

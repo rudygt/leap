@@ -197,7 +197,6 @@ fn restore_artifact_with_trust(
     let pa0 = leap_sys::allocator::pub_used_bytes();
     if !super::recovery::in_lane() {
         super::driver::enter_module_restore(cx, module);
-        super::driver::enter_module_lean_meta(cx);
     } else {
         super::driver::enter_module(cx, module);
     }
@@ -274,24 +273,27 @@ fn restore_artifact_with_trust(
     let (offset, len, kernel_hash) = artifact.place(Section::Kernel).unwrap_or_else(|e| panic!("{module}: {e}"));
     let at = crate::kernel::worker::SectionAt { path: artifact.path.clone(), offset: offset as u64, len: len as u64, hash: kernel_hash };
     let modules = meta.modules.as_ref().expect("the build's modules");
-    let native = cx.artifacts.native(k, modules);
+    let native_for_kernel = {
+        let _priv = is_zygote.then(leap_sys::allocator::enter_zygote_private);
+        cx.artifacts.native(k, modules)
+    };
     {
         let _priv = is_zygote.then(leap_sys::allocator::enter_zygote_private);
         meta.with_live_kernel(|kernel| {
             match (is_zygote, from_user_cache) {
-                (true, false) => kernel.import_section_async(native.clone(), at.clone()),
-                (false, false) => kernel.import_section(native.clone(), at.clone()),
-                (true, true) => kernel.import_cached_section_async(native.clone(), at.clone()),
-                (false, true) => kernel.import_cached_section(native.clone(), at.clone()),
+                (true, false) => kernel.import_section_async(native_for_kernel.clone(), at.clone()),
+                (false, false) => kernel.import_section(native_for_kernel.clone(), at.clone()),
+                (true, true) => kernel.import_cached_section_async(native_for_kernel.clone(), at.clone()),
+                (false, true) => kernel.import_cached_section(native_for_kernel.clone(), at.clone()),
             }
         }).expect("checkpoint imports use the kernel")
             .unwrap_or_else(|e| panic!("{module}: installing its kernel section: {e}"));
     }
     if is_zygote {
         let _priv = leap_sys::allocator::enter_zygote_private();
-        meta.kernel_replayed.push((native.clone(), at.clone(), from_user_cache));
+        meta.kernel_replayed.push((native_for_kernel, at.clone(), from_user_cache));
     }
-    meta.root_kernels.sources.imported.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at));
+    meta.root_kernels.sources.imported.push((cx.artifacts.native_without_axioms(k), at));
     let pa = cx.artifacts.partial_axioms();
     if meta.root_kernels.sources.partial_axioms.len() == prev_partial_axioms {
         for i in prev_partial_axioms..pa.len() {
@@ -342,12 +344,18 @@ fn restore_artifact_with_trust(
     }
     cx.artifacts.set(k, *hash, artifact.header.origin);
     if load_entries && !super::recovery::in_lane() {
-        let warmed = cx.e.lean_meta_warm_module_parser_decodes(module, has_parser_entries);
+        let entered_meta = crate::elab::lean_meta::needs_warm_module_decodes(&mut cx.e, module, has_parser_entries);
+        let warmed = if entered_meta {
+            super::driver::enter_module_lean_meta(cx);
+            cx.e.lean_meta_warm_module_parser_decodes(module, has_parser_entries)
+        } else {
+            false
+        };
         if warmed {
             cx.e.m.root_kernels.close();
         }
         crate::elab::lean_meta::warm_restored_module_caches(&mut cx.e, module);
-        crate::elab::lean_meta::on_zygote_restore(&cx.e, module, warmed);
+        crate::elab::lean_meta::on_zygote_restore(&cx.e, module, warmed || entered_meta);
     }
     if is_zygote {
         let pa6 = leap_sys::allocator::pub_used_bytes();
@@ -683,6 +691,7 @@ impl<'a> Zygote<'a> {
             self.cx.ps.freeze_incremental();
             self.ps_dirty = false;
         }
+        self.cx.e.m.info.freeze_incremental();
         self.cx.e.m.env.freeze_incremental();
         crate::elab::lean_meta::freeze_incremental(&mut self.cx.e);
         lean_rt::obj::freeze_tls_for_fork();
@@ -1263,7 +1272,11 @@ impl<'a> Zygote<'a> {
             let mut src = crate::parse::parsers::Src::new(&mut self.cx.e, boot);
             read += self.cx.ps.read_reported(&mut src, &report);
         }
-        if read > 0 { eprintln!("[learned] {read} parser declarations read"); }
+        if read > 0 {
+            self.ps_dirty = true;
+            self.fork_dirty = true;
+            eprintln!("[learned] {read} parser declarations read");
+        }
     }
 
     /// Take what the processes that finished since learned about the runtime's functions, so that the processes forked

@@ -303,7 +303,7 @@ impl Recorder {
     }
 }
 
-struct Sampling { recorder: Recorder, stopping: bool }
+struct Sampling { recorder: Option<Recorder>, stopping: bool }
 
 /// Sample the build worker; module boundaries take their own samples under the same lock.
 pub(super) struct Tracker {
@@ -330,19 +330,31 @@ impl Tracker {
 
     fn spawn(mut recorder: Recorder) -> Self {
         recorder.sample(std::process::id());
-        let state = Arc::new((Mutex::new(Sampling { recorder, stopping: false }), Condvar::new()));
+        let state = Arc::new((Mutex::new(Sampling { recorder: Some(recorder), stopping: false }), Condvar::new()));
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker = state.clone();
+        let ready_worker = ready.clone();
         let thread = std::thread::spawn(move || {
             leap_sys::allocator::join_fresh_heap();
+            let _ = std::hint::black_box(Box::new(0u64));
+            ready_worker.store(true, std::sync::atomic::Ordering::Release);
             let (lock, wake) = &*worker;
             let mut s = lock.lock().expect("memory sampler");
             while !s.stopping {
                 s = wake.wait_timeout(s, SAMPLE_INTERVAL).expect("memory sampler wait").0;
                 if s.stopping { break; }
-                s.recorder.sample(std::process::id());
+                if let Some(rec) = &mut s.recorder {
+                    rec.sample(std::process::id());
+                }
             }
-            s.recorder.save(None);
+            if let Some(rec) = s.recorder.take() {
+                rec.save(None);
+                drop(rec);
+            }
         });
+        while !ready.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::yield_now();
+        }
         Self { state, thread: Some(thread) }
     }
 
@@ -350,16 +362,18 @@ impl Tracker {
     /// last walk; otherwise the last walk's (or a lane's fork) and the anonymous memory resident since.
     pub fn begin_module(&self, module: &str) -> Memory {
         let mut s = self.state.0.lock().expect("memory sampler");
-        s.recorder.module = Some(module.into());
-        s.recorder.module_peak = None;
-        s.recorder.sample(std::process::id())
+        let rec = s.recorder.as_mut().expect("memory sampler active");
+        rec.module = Some(module.into());
+        rec.module_peak = None;
+        rec.sample(std::process::id())
     }
 
     /// The module's memory as it ends, a module's sample as at its beginning, and its peak.
     pub fn end_module(&self) -> (Memory, Option<u64>) {
         let mut s = self.state.0.lock().expect("memory sampler");
-        let memory = s.recorder.sample(std::process::id());
-        (memory, s.recorder.module_peak)
+        let rec = s.recorder.as_mut().expect("memory sampler active");
+        let memory = rec.sample(std::process::id());
+        (memory, rec.module_peak)
     }
 }
 

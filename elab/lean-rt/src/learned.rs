@@ -75,7 +75,7 @@ impl<H: Host> Rt<H> {
 
     /// The value of constant `f` computed: kept while learning.
     pub(crate) fn learn_constant(&mut self, f: u32) {
-        if self.fns[f as usize].const_failed { return; }
+        if self.fns.is_const_failed(f as usize) { return; }
         if let Some(l) = &mut self.learning { l.computed.push(f); }
     }
 
@@ -141,11 +141,11 @@ impl<H: Host> Rt<H> {
                 self.code_of(f);
                 prepared += 1;
             }
-            if *computed && !self.fns[f as usize].const_failed && self.computable(f) {
+            if *computed && !self.fns.is_const_failed(f as usize) && self.computable(f) {
                 // A constant's value is persistent, or shared with a reference for each use.
                 match self.constant(f) {
                     Ok(v) => self.release_constant_use(f, v),
-                    Err(_) => self.fns[f as usize].const_failed = true,
+                    Err(_) => self.fns.mark_const_failed(f as usize),
                 }
             }
         }

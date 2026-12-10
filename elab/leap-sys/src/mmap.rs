@@ -394,6 +394,41 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         Some(unsafe { &*ptr.add(off) })
     }
 
+    /// Pad `len` to the start of the next 4 KiB `pub_chunks` chunk when an upcoming contiguous slice
+    /// of `count` elements would otherwise straddle a chunk boundary in the zygote publish arena.
+    pub fn align_pub_chunk(&self, count: usize) {
+        if count == 0 || !crate::allocator::zygote_routing() {
+            return;
+        }
+        let mut pc = self.pub_chunks.borrow_mut();
+        if !pc.active {
+            return;
+        }
+        let clen = pc.chunk_len;
+        if count > clen {
+            return;
+        }
+        let len = self.len.get();
+        let used = len - self.base_len;
+        let co = used % clen;
+        if co != 0 && co + count > clen {
+            let next_used = (used / clen + 1) * clen;
+            let next_len = self.base_len + next_used;
+            assert!(next_len <= CAP, "mapped array exceeds its capacity of {CAP}");
+            let cur = crate::allocator::publish_epoch();
+            if pc.epoch < cur && !pc.chunks.is_empty() {
+                let _shared = crate::allocator::enter_zygote_shared();
+                let mut old_chunks = std::mem::take(&mut pc.chunks);
+                let mut fresh = Vec::with_capacity(old_chunks.len() + 1);
+                fresh.extend(old_chunks.drain(..));
+                std::mem::forget(old_chunks);
+                pc.chunks = fresh;
+                pc.epoch = cur;
+            }
+            self.len.set(next_len);
+        }
+    }
+
     #[inline(always)]
     pub fn slice_range(&self, start: usize, end: usize) -> &[T] {
         assert!(start <= end && end <= self.len.get());
@@ -402,6 +437,15 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         }
         let (ptr, off) = if end <= self.base_len {
             (self.base_ptr, start)
+        } else if self.pub_chunks.borrow().active && (crate::allocator::zygote_routing() || end <= self.zygote_len) {
+            assert!(start >= self.base_len, "slice crosses MapVec base boundary ({start}..{end}, base={})", self.base_len);
+            let pc = self.pub_chunks.borrow();
+            let s = start - self.base_len;
+            let e = end - self.base_len;
+            let ci = s / pc.chunk_len;
+            let co = s % pc.chunk_len;
+            assert_eq!((e - 1) / pc.chunk_len, ci, "MapVec::slice_range crosses pub_chunk boundary ({start}..{end})");
+            (pc.chunks[ci].as_ptr().cast::<T>(), co)
         } else if end <= self.zygote_len {
             assert!(start >= self.base_len, "slice crosses MapVec base boundary ({start}..{end}, base={})", self.base_len);
             (self.zygote_ptr, start - self.base_len)
@@ -479,6 +523,14 @@ pub struct Slab<T: Copy, const LOCAL_CAP: usize> {
     persistent_capacity: usize,
     /// Largest local prefix truncated since unused pages were returned to the OS.
     truncated: usize,
+    /// Number of local entries frozen in `base_mapping` at `freeze_base()`.
+    base_local_len: usize,
+    /// Zygote-private local segment (`MADV_DONTFORK`) so transient local expressions in the zygote
+    /// never dirty shared mmap pages inherited by live lanes.
+    priv_local: Option<Vec<T>>,
+    /// Post-base persisted entries in the zygote (`pub_arena` chunks of 1024, zero writes to sealed pages).
+    pub_persisted: std::cell::RefCell<PubChunks<T>>,
+    pub_persisted_active: bool,
 }
 
 /// A read-only prefix of the entries persisted at the time it was taken.
@@ -503,6 +555,10 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
             base_mapping: None, base_ptr: std::ptr::null(), base_plen: 0,
             zygote_mapping: None, zygote_ptr: std::ptr::null(), zygote_plen: 0,
             mapping, ptr, len: 0, plen: Cell::new(0), persistent_capacity, truncated: 0,
+            base_local_len: 0,
+            priv_local: None,
+            pub_persisted: Default::default(),
+            pub_persisted_active: false,
         }
     }
 
@@ -511,25 +567,69 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
     /// to a fresh mapping.
     pub fn layer_for_lane(&mut self) {
         let frozen_plen = self.plen.get();
-        let own_pcap = self.persistent_capacity.saturating_sub(frozen_plen).max(1);
-        let cap = LOCAL_CAP.checked_add(own_pcap).expect("lane slab capacity overflow");
-        let fresh = MapAllocation::reserve(cap);
+        let routing = crate::allocator::zygote_routing();
+        let fresh = if routing && self.base_mapping.is_none() {
+            MapAllocation::reserve(1)
+        } else {
+            let own_pcap = self.persistent_capacity.saturating_sub(frozen_plen).max(1);
+            let cap = LOCAL_CAP.checked_add(own_pcap).expect("lane slab capacity overflow");
+            MapAllocation::reserve(cap)
+        };
         let fresh_ptr = fresh.ptr;
         let old = std::mem::replace(&mut self.mapping, fresh);
+        let old_priv = self.priv_local.take();
         if self.len > 0 {
-            // SAFETY: `self.len <= LOCAL_CAP` elements are initialized in `old` and fit in `fresh`.
-            unsafe { std::ptr::copy_nonoverlapping(old.ptr, fresh_ptr, self.len); }
+            let src = if !routing && old_priv.is_some() {
+                // `old_priv` lives in the zygote's `MADV_DONTFORK` heap; the immutable checkpoint
+                // local prefix `0..self.len` is preserved in `self.base_ptr`.
+                assert!(self.len <= self.base_local_len, "unrewound zygote local slab entries at fork");
+                self.base_ptr
+            } else {
+                old.ptr as *const T
+            };
+            // SAFETY: `0..self.len` is initialized in `src`, and `fresh_ptr` has `LOCAL_CAP >= self.len` slots.
+            unsafe {
+                let src_slice = std::slice::from_raw_parts(src, self.len);
+                if routing {
+                    let _priv = crate::allocator::enter_zygote_private();
+                    let mut pl = Vec::with_capacity(self.len.max(64));
+                    pl.extend_from_slice(src_slice);
+                    self.priv_local = Some(pl);
+                } else {
+                    std::slice::from_raw_parts_mut(fresh_ptr, self.len).copy_from_slice(src_slice);
+                }
+            }
+        } else if routing {
+            let _priv = crate::allocator::enter_zygote_private();
+            self.priv_local = Some(Vec::with_capacity(64));
+        }
+        if let Some(prev) = old_priv {
+            std::mem::forget(prev);
         }
         if self.base_mapping.is_none() {
+            if routing {
+                let mut pp = self.pub_persisted.borrow_mut();
+                pp.chunk_len = 1024;
+                pp.epoch = crate::allocator::publish_epoch();
+                pp.active = true;
+                drop(pp);
+                self.pub_persisted_active = true;
+            }
             self.base_ptr = old.ptr;
             self.base_mapping = Some(old);
             self.base_plen = frozen_plen;
+            self.base_local_len = self.len;
             self.zygote_plen = frozen_plen;
         } else {
             assert!(self.zygote_mapping.is_none(), "a lane forked from a lane");
-            self.zygote_ptr = old.ptr;
-            self.zygote_mapping = Some(old);
-            self.zygote_plen = frozen_plen;
+            if self.pub_persisted_active {
+                self.zygote_plen = frozen_plen;
+                std::mem::forget(old);
+            } else {
+                self.zygote_ptr = old.ptr;
+                self.zygote_mapping = Some(old);
+                self.zygote_plen = frozen_plen;
+            }
         }
         self.ptr = fresh_ptr;
         self.truncated = 0;
@@ -555,6 +655,9 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
     #[inline(always)]
     pub fn at(&self, i: usize) -> &T {
         debug_assert!(i < self.len || (i >= LOCAL_CAP && i < LOCAL_CAP + self.plen.get()));
+        if i < LOCAL_CAP && let Some(pl) = &self.priv_local {
+            return &pl[i];
+        }
         let (ptr, off) = if i < LOCAL_CAP {
             (self.ptr as *const T, i)
         } else {
@@ -562,7 +665,17 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
             if p < self.base_plen {
                 (self.base_ptr, LOCAL_CAP + p)
             } else if p < self.zygote_plen {
-                (self.zygote_ptr, LOCAL_CAP + (p - self.base_plen))
+                if self.pub_persisted_active {
+                    let pp = self.pub_persisted.borrow();
+                    let idx = p - self.base_plen;
+                    (pp.chunks[idx >> 10].as_ptr().cast::<T>(), idx & 1023)
+                } else {
+                    (self.zygote_ptr, LOCAL_CAP + (p - self.base_plen))
+                }
+            } else if self.pub_persisted_active && crate::allocator::zygote_routing() {
+                let pp = self.pub_persisted.borrow();
+                let idx = p - self.base_plen;
+                (pp.chunks[idx >> 10].as_ptr().cast::<T>(), idx & 1023)
             } else {
                 (self.ptr as *const T, LOCAL_CAP + (p - self.zygote_plen))
             }
@@ -592,6 +705,12 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
     #[inline(always)]
     pub fn push(&mut self, x: T) {
         assert!(self.len < LOCAL_CAP, "a declaration made more than {LOCAL_CAP} terms");
+        if let Some(pl) = &mut self.priv_local {
+            let _priv = crate::allocator::enter_zygote_private();
+            pl.push(x);
+            self.len += 1;
+            return;
+        }
         self.write_one(self.len, x);
         self.len += 1;
     }
@@ -599,9 +718,15 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
     pub fn truncate(&mut self, n: usize) {
         self.truncated = self.truncated.max(self.len);
         self.len = self.len.min(n);
+        if let Some(pl) = &mut self.priv_local {
+            pl.truncate(self.len);
+        }
     }
 
     pub fn release_unused(&mut self) -> usize {
+        if self.priv_local.is_some() {
+            return 0;
+        }
         let size = size_of::<T>();
         // Keep a small reusable prefix; persistent entries live beyond the local address range.
         let min_byte = (self.len * size).max(1 << 20);
@@ -613,6 +738,9 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
 
     #[inline(always)]
     pub fn local(&self) -> &[T] {
+        if let Some(pl) = &self.priv_local {
+            return pl.as_slice();
+        }
         self.slice(0, self.len)
     }
 
@@ -638,7 +766,25 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         let (ptr, off, len) = if from < self.base_plen {
             (self.base_ptr, LOCAL_CAP + from, self.base_plen - from)
         } else if from < self.zygote_plen {
-            (self.zygote_ptr, LOCAL_CAP + (from - self.base_plen), self.zygote_plen - from)
+            if self.pub_persisted_active {
+                let pp = self.pub_persisted.borrow();
+                let idx = from - self.base_plen;
+                let ci = idx >> 10;
+                let co = idx & 1023;
+                let end = self.zygote_plen - self.base_plen;
+                let chunk_end = ((ci + 1) << 10).min(end);
+                (pp.chunks[ci].as_ptr().cast::<T>(), co, chunk_end - idx)
+            } else {
+                (self.zygote_ptr, LOCAL_CAP + (from - self.base_plen), self.zygote_plen - from)
+            }
+        } else if self.pub_persisted_active && crate::allocator::zygote_routing() {
+            let pp = self.pub_persisted.borrow();
+            let idx = from - self.base_plen;
+            let ci = idx >> 10;
+            let co = idx & 1023;
+            let end = plen - self.base_plen;
+            let chunk_end = ((ci + 1) << 10).min(end);
+            (pp.chunks[ci].as_ptr().cast::<T>(), co, chunk_end - idx)
         } else {
             (self.ptr as *const T, LOCAL_CAP + (from - self.zygote_plen), plen - from)
         };
@@ -655,12 +801,73 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         self.persist_shared(x);
     }
 
+    /// Advance `plen` to the next multiple of `align` past `zygote_plen` without writing to the
+    /// preceding page, so post-fork zygote persists land on fresh pages.
+    pub fn align_persisted(&self, align: usize) {
+        let plen = self.plen.get();
+        let rel = plen - self.base_plen;
+        let rem = rel % align;
+        if rem != 0 {
+            let next = plen + (align - rem);
+            assert!(next <= self.persistent_capacity, "persistent slab full on epoch align");
+            self.plen.set(next);
+        }
+    }
+
+    #[cold]
+    fn persist_pub(&self, p: usize, x: T) {
+        let _shared = crate::allocator::enter_zygote_shared();
+        let cur = crate::allocator::publish_epoch();
+        let mut pp = self.pub_persisted.borrow_mut();
+        let clen = pp.chunk_len;
+        let idx = p - self.base_plen;
+        if pp.epoch < cur {
+            if pp.chunks.capacity() > 0 {
+                let mut fresh: Vec<Box<[std::mem::MaybeUninit<T>]>> = Vec::with_capacity(pp.chunks.len() + 1);
+                let n = pp.chunks.len();
+                let rem = idx % clen;
+                let mut old_chunks = std::mem::take(&mut pp.chunks);
+                for (i, ch) in old_chunks.drain(..).enumerate() {
+                    if i + 1 == n && rem > 0 {
+                        let mut copy: Box<[std::mem::MaybeUninit<T>]> = vec![std::mem::MaybeUninit::uninit(); clen].into_boxed_slice();
+                        copy[..rem].copy_from_slice(&ch[..rem]);
+                        fresh.push(copy);
+                        std::mem::forget(ch);
+                    } else {
+                        fresh.push(ch);
+                    }
+                }
+                std::mem::forget(old_chunks);
+                pp.chunks = fresh;
+            }
+            pp.epoch = cur;
+        }
+        let ci = idx / clen;
+        let co = idx % clen;
+        while pp.chunks.len() <= ci {
+            if pp.chunks.len() == pp.chunks.capacity() {
+                let mut grown = Vec::with_capacity((pp.chunks.len() * 2).max(4));
+                let mut old = std::mem::take(&mut pp.chunks);
+                grown.extend(old.drain(..));
+                std::mem::forget(old);
+                pp.chunks = grown;
+            }
+            pp.chunks.push(vec![std::mem::MaybeUninit::uninit(); clen].into_boxed_slice());
+        }
+        pp.chunks[ci][co].write(x);
+    }
+
     /// Append `x` to the persistent segment through `&self`. Sound because the slab is a fixed
     /// mmap reservation and writes occur strictly past `LOCAL_CAP + (plen - zygote_plen)`.
     #[inline(always)]
     pub fn persist_shared(&self, x: T) {
         let plen = self.plen.get();
         debug_assert!(plen < self.persistent_capacity);
+        if self.pub_persisted_active && crate::allocator::zygote_routing() {
+            self.persist_pub(plen, x);
+            self.plen.set(plen + 1);
+            return;
+        }
         self.write_one(LOCAL_CAP + (plen - self.zygote_plen), x);
         self.plen.set(plen + 1);
     }

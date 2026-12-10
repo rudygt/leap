@@ -83,10 +83,8 @@ static uintptr_t pub_collapsed = 0;
 //   0 = mimalloc (default before freeze and in all lanes)
 //   1 = `priv_arena` (`MADV_DONTFORK` zygote-private)
 //   2 = `pub_arena` (append-only page-aligned publish arena)
-#define HEAP_STACK_MAX 32
+// Previous mode is saved in each Rust `ZygoteHeapGuard(u8)` on the call stack (unlimited nesting depth).
 static _Thread_local uint8_t tls_mode = 0;
-static _Thread_local uint8_t tls_stack[HEAP_STACK_MAX];
-static _Thread_local size_t tls_depth = 0;
 
 // A heap whose pages come from an arena of its own (`*arena`; none when no arena could be reserved): nothing allocated
 // from it lands in a page or an arena that existed before.
@@ -115,8 +113,7 @@ static void allocate_from(mi_heap_t* h) {
 // valid, and freeing one writes its page as any free does.
 void leap_allocator_fresh_heap(void) {
     static const size_t sizes[] = {
-        8ULL * 1024 * 1024 * 1024,
-        4ULL * 1024 * 1024 * 1024,
+        2ULL * 1024 * 1024 * 1024,
         1ULL * 1024 * 1024 * 1024,
     };
     mi_arena_id_t arena = 0;
@@ -132,8 +129,7 @@ void leap_allocator_fresh_heap(void) {
 // child has the arena's pages to itself.
 void leap_allocator_prepare_child_heap(void) {
     static const size_t sizes[] = {
-        8ULL * 1024 * 1024 * 1024,
-        4ULL * 1024 * 1024 * 1024,
+        2ULL * 1024 * 1024 * 1024,
         1ULL * 1024 * 1024 * 1024,
     };
     // Disable full-page abandonment on `prepared`'s theap (`theap->allow_page_abandon = false`)
@@ -305,9 +301,9 @@ void leap_allocator_priv_free(uintptr_t addr) {
 // before any lane maps them, keeping `fork()` page-table work flat.
 void leap_allocator_prepare_publish_arena(void) {
     static const size_t sizes[] = {
+        4ULL * 1024 * 1024 * 1024,
         2ULL * 1024 * 1024 * 1024,
         1ULL * 1024 * 1024 * 1024,
-        512ULL * 1024 * 1024,
     };
     const uintptr_t align = 2ULL * 1024 * 1024;
     const uintptr_t mask = align - 1ULL;
@@ -422,28 +418,24 @@ void leap_allocator_set_zygote_default_shared(void) {
     tls_mode = 0;
 }
 
-bool leap_allocator_push_private(void) {
-    if (priv_base == 0 || tls_depth >= HEAP_STACK_MAX) {
-        return false;
+uint8_t leap_allocator_swap_private(void) {
+    uint8_t prev = tls_mode;
+    if (priv_base != 0) {
+        tls_mode = 1;
     }
-    tls_stack[tls_depth++] = tls_mode;
-    tls_mode = 1;
-    return true;
+    return prev;
 }
 
-bool leap_allocator_push_shared(void) {
-    if (pub_base == 0 || tls_depth >= HEAP_STACK_MAX) {
-        return false;
+uint8_t leap_allocator_swap_shared(void) {
+    uint8_t prev = tls_mode;
+    if (pub_base != 0) {
+        tls_mode = 2;
     }
-    tls_stack[tls_depth++] = tls_mode;
-    tls_mode = 2;
-    return true;
+    return prev;
 }
 
-void leap_allocator_pop_heap(void) {
-    if (tls_depth > 0) {
-        tls_mode = tls_stack[--tls_depth];
-    }
+void leap_allocator_restore_mode(uint8_t prev) {
+    tls_mode = prev;
 }
 
 void leap_allocator_before_fork(void) {}
@@ -456,18 +448,20 @@ void leap_allocator_after_fork(void) {
     priv_end = 0;
     shared_theap = NULL;
     tls_mode = 0;
-    tls_depth = 0;
     if (prepared != NULL) {
         mi_heap_t* h = prepared;
         prepared = NULL;
         // Reclaim the lane's own pages directly on free instead of re-abandoning into the
         // pre-fork `prepared` arena's abandoned bitmap.
+        mi_option_set(mi_option_page_full_retain, -1);
         mi_option_set(mi_option_page_reclaim_on_free, 1);
         mi_option_set(mi_option_page_max_reclaim, -1);
         mi_option_set(mi_option_page_cross_thread_max_reclaim, -1);
         allocate_from(h);
         void* p = mi_malloc(64);
         if (p != NULL) mi_free(p);
+        void* p2 = mi_malloc(131072);
+        if (p2 != NULL) mi_free(p2);
         if (shared_theap != NULL) mi_theap_collect(shared_theap, false);
     } else {
         leap_allocator_fresh_heap();

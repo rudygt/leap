@@ -364,6 +364,14 @@ pub struct Graph {
     #[serde(skip)]
     lane_mode: bool,
     #[serde(skip)]
+    zygote_epoch: u64,
+    #[serde(skip)]
+    zygote_layers: Vec<(&'static GraphLayer, usize, usize)>,
+    #[serde(skip)]
+    zygote_nodes_base: usize,
+    #[serde(skip)]
+    zygote_closures_base: usize,
+    #[serde(skip)]
     pub(super) zygote: GraphLayer,
     #[serde(skip)]
     lane: GraphLayer,
@@ -383,6 +391,21 @@ pub(super) struct GraphLayer {
     lean_unreadable: rustc_hash::FxHashSet<Name>,
 }
 
+impl GraphLayer {
+    fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+            && self.overrides.is_empty()
+            && self.infos.is_empty()
+            && self.closures.is_empty()
+            && self.decls.is_empty()
+            && self.aliases.is_empty()
+            && self.lean_apps.is_empty()
+            && self.symbols.is_empty()
+            && self.decl_nodes.is_empty()
+            && self.lean_unreadable.is_empty()
+    }
+}
+
 impl Graph {
     pub fn freeze_for_fork(&mut self) {
         if !self.in_zygote && !self.lane_mode {
@@ -398,9 +421,44 @@ impl Graph {
     }
     pub fn freeze_base(&mut self) {
         self.in_zygote = true;
+        self.zygote_epoch = leap_sys::allocator::publish_epoch();
+        self.zygote_nodes_base = self.nodes.len();
+        self.zygote_closures_base = self.closures.len();
+    }
+    pub(super) fn ensure_zygote_epoch(&mut self) {
+        if self.in_zygote && leap_sys::allocator::zygote_routing() {
+            let cur = leap_sys::allocator::publish_epoch();
+            if self.zygote_epoch < cur {
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                if !self.zygote.is_empty() {
+                    for info in self.zygote.infos.values_mut().flatten() {
+                        info.freeze();
+                    }
+                    let old_layer = std::mem::take(&mut self.zygote);
+                    let nodes_len = old_layer.nodes.len();
+                    let closures_len = old_layer.closures.len();
+                    let sealed: &'static GraphLayer = Box::leak(Box::new(old_layer));
+                    let mut fresh_layers = self.zygote_layers.clone();
+                    fresh_layers.push((sealed, self.zygote_nodes_base, self.zygote_closures_base));
+                    let old_layers = std::mem::replace(&mut self.zygote_layers, fresh_layers);
+                    std::mem::forget(old_layers);
+                    self.zygote_nodes_base += nodes_len;
+                    self.zygote_closures_base += closures_len;
+                }
+                self.zygote_epoch = cur;
+            }
+        }
     }
     pub fn layer_for_lane(&mut self) {
         self.lane_mode = true;
+    }
+    #[inline]
+    fn zygote_nodes_end(&self) -> usize {
+        self.zygote_nodes_base + self.zygote.nodes.len()
+    }
+    #[inline]
+    fn zygote_closures_end(&self) -> usize {
+        self.zygote_closures_base + self.zygote.closures.len()
     }
     #[inline]
     pub fn node(&self, id: Pid) -> &P {
@@ -408,35 +466,42 @@ impl Graph {
         if !self.lane.overrides.is_empty() && let Some(p) = self.lane.overrides.get(&id) {
             return p;
         }
-        let base_len = self.nodes.len();
-        if idx < base_len {
-            if !self.zygote.overrides.is_empty() && let Some(p) = self.zygote.overrides.get(&id) {
+        let lane_start = self.zygote_nodes_end();
+        if idx >= lane_start {
+            return &self.lane.nodes[idx - lane_start];
+        }
+        if !self.zygote.overrides.is_empty() && let Some(p) = self.zygote.overrides.get(&id) {
+            return p;
+        }
+        if idx >= self.zygote_nodes_base {
+            return &self.zygote.nodes[idx - self.zygote_nodes_base];
+        }
+        for &(layer, base, _) in self.zygote_layers.iter().rev() {
+            if !layer.overrides.is_empty() && let Some(p) = layer.overrides.get(&id) {
                 return p;
             }
-            &self.nodes[idx]
-        } else {
-            let z_idx = idx - base_len;
-            if z_idx < self.zygote.nodes.len() {
-                &self.zygote.nodes[z_idx]
-            } else {
-                &self.lane.nodes[z_idx - self.zygote.nodes.len()]
+            if idx >= base {
+                return &layer.nodes[idx - base];
             }
         }
+        &self.nodes[idx]
     }
     #[inline]
     pub fn closure(&self, id: u32) -> &V {
         let idx = id as usize;
-        let base_len = self.closures.len();
-        if idx < base_len {
-            &self.closures[idx]
-        } else {
-            let z_idx = idx - base_len;
-            if z_idx < self.zygote.closures.len() {
-                &self.zygote.closures[z_idx]
-            } else {
-                &self.lane.closures[z_idx - self.zygote.closures.len()]
+        let lane_start = self.zygote_closures_end();
+        if idx >= lane_start {
+            return &self.lane.closures[idx - lane_start];
+        }
+        if idx >= self.zygote_closures_base {
+            return &self.zygote.closures[idx - self.zygote_closures_base];
+        }
+        for &(layer, _, base) in self.zygote_layers.iter().rev() {
+            if idx >= base {
+                return &layer.closures[idx - base];
             }
         }
+        &self.closures[idx]
     }
     pub fn decl_get(&self, d: &Name) -> Option<Pid> {
         if !self.lane.decls.is_empty() && let Some(&entry) = self.lane.decls.get(d) {
@@ -445,12 +510,18 @@ impl Graph {
         if !self.zygote.decls.is_empty() && let Some(&entry) = self.zygote.decls.get(d) {
             return entry;
         }
+        for &(layer, _, _) in self.zygote_layers.iter().rev() {
+            if !layer.decls.is_empty() && let Some(&entry) = layer.decls.get(d) {
+                return entry;
+            }
+        }
         self.decls.get(d).copied()
     }
     pub fn decl_insert(&mut self, d: Name, p: Pid) {
         if self.lane_mode {
             self.lane.decls.insert(d, Some(p));
         } else if self.in_zygote {
+            self.ensure_zygote_epoch();
             self.zygote.decls.insert(d, Some(p));
         } else {
             self.decls.insert(d, p);
@@ -458,15 +529,23 @@ impl Graph {
     }
     pub fn decl_remove(&mut self, d: &Name) {
         if self.lane_mode {
-            if self.zygote.decls.get(d).copied().flatten().is_some()
-                || (!self.zygote.decls.contains_key(d) && self.decls.contains_key(d))
-            {
+            let in_zygote = if let Some(&e) = self.zygote.decls.get(d) {
+                e.is_some()
+            } else if let Some(e) = self.zygote_layers.iter().rev().find_map(|&(l, _, _)| l.decls.get(d).copied()) {
+                e.is_some()
+            } else {
+                self.decls.contains_key(d)
+            };
+            if in_zygote {
                 self.lane.decls.insert(*d, None);
             } else {
                 self.lane.decls.remove(d);
             }
         } else if self.in_zygote {
-            if self.decls.contains_key(d) {
+            self.ensure_zygote_epoch();
+            let in_lower = self.zygote_layers.iter().rev().find_map(|&(l, _, _)| l.decls.get(d).copied())
+                .map_or_else(|| self.decls.contains_key(d), |e| e.is_some());
+            if in_lower {
                 self.zygote.decls.insert(*d, None);
             } else {
                 self.zygote.decls.remove(d);
@@ -482,12 +561,18 @@ impl Graph {
         if !self.zygote.aliases.is_empty() && let Some(&entry) = self.zygote.aliases.get(n) {
             return Some(entry);
         }
+        for &(layer, _, _) in self.zygote_layers.iter().rev() {
+            if !layer.aliases.is_empty() && let Some(&entry) = layer.aliases.get(n) {
+                return Some(entry);
+            }
+        }
         self.aliases.get(n).copied()
     }
     pub fn alias_insert(&mut self, n: Name, p: Option<Pid>) {
         if self.lane_mode {
             self.lane.aliases.insert(n, p);
         } else if self.in_zygote {
+            self.ensure_zygote_epoch();
             self.zygote.aliases.insert(n, p);
         } else {
             self.aliases.insert(n, p);
@@ -500,12 +585,18 @@ impl Graph {
         if !self.zygote.lean_apps.is_empty() && let Some(&p) = self.zygote.lean_apps.get(key) {
             return Some(p);
         }
+        for &(layer, _, _) in self.zygote_layers.iter().rev() {
+            if !layer.lean_apps.is_empty() && let Some(&p) = layer.lean_apps.get(key) {
+                return Some(p);
+            }
+        }
         self.lean_apps.get(key).copied()
     }
     pub fn lean_app_insert(&mut self, key: (LeanParser, Vec<Pid>), p: Pid) {
         if self.lane_mode {
             self.lane.lean_apps.insert(key, p);
         } else if self.in_zygote {
+            self.ensure_zygote_epoch();
             self.zygote.lean_apps.insert(key, p);
         } else {
             self.lean_apps.insert(key, p);
@@ -518,12 +609,18 @@ impl Graph {
         if !self.zygote.symbols.is_empty() && let Some(w) = self.zygote.symbols.get(&id) {
             return Some(w);
         }
+        for &(layer, _, _) in self.zygote_layers.iter().rev() {
+            if !layer.symbols.is_empty() && let Some(w) = layer.symbols.get(&id) {
+                return Some(w);
+            }
+        }
         self.symbols.get(&id)
     }
     pub fn symbol_insert(&mut self, id: Pid, w: Written) {
         if self.lane_mode {
             self.lane.symbols.insert(id, w);
         } else if self.in_zygote {
+            self.ensure_zygote_epoch();
             self.zygote.symbols.insert(id, w);
         } else {
             self.symbols.insert(id, w);
@@ -536,29 +633,42 @@ impl Graph {
         if !self.zygote.decl_nodes.is_empty() && let Some(&n) = self.zygote.decl_nodes.get(&id) {
             return Some(n);
         }
+        for &(layer, _, _) in self.zygote_layers.iter().rev() {
+            if !layer.decl_nodes.is_empty() && let Some(&n) = layer.decl_nodes.get(&id) {
+                return Some(n);
+            }
+        }
         self.decl_nodes.get(&id).copied()
     }
     pub fn decl_node_insert(&mut self, id: Pid, n: Name) {
         if self.lane_mode {
             self.lane.decl_nodes.insert(id, n);
         } else if self.in_zygote {
+            self.ensure_zygote_epoch();
             self.zygote.decl_nodes.insert(id, n);
         } else {
             self.decl_nodes.insert(id, n);
         }
     }
     pub fn unsupported_decl_holes(&self, d: Name) -> Vec<Pid> {
-        self.decl_nodes.iter().chain(self.zygote.decl_nodes.iter()).chain(self.lane.decl_nodes.iter())
+        self.decl_nodes.iter()
+            .chain(self.zygote_layers.iter().flat_map(|&(l, _, _)| l.decl_nodes.iter()))
+            .chain(self.zygote.decl_nodes.iter())
+            .chain(self.lane.decl_nodes.iter())
             .filter(|&(&p, &n)| n == d && matches!(self.node(p), P::Unsupported(_)))
             .map(|(&p, _)| p)
             .collect()
     }
     pub fn has_unsupported_decl_hole(&self, d: Name) -> bool {
-        self.decl_nodes.iter().chain(self.zygote.decl_nodes.iter()).chain(self.lane.decl_nodes.iter())
+        self.decl_nodes.iter()
+            .chain(self.zygote_layers.iter().flat_map(|&(l, _, _)| l.decl_nodes.iter()))
+            .chain(self.zygote.decl_nodes.iter())
+            .chain(self.lane.decl_nodes.iter())
             .any(|(&p, &n)| n == d && matches!(self.node(p), P::Unsupported(_)))
     }
     pub fn is_lean_unreadable(&self, d: &Name) -> bool {
         self.lean_unreadable.contains(d)
+            || self.zygote_layers.iter().any(|&(l, _, _)| !l.lean_unreadable.is_empty() && l.lean_unreadable.contains(d))
             || (!self.zygote.lean_unreadable.is_empty() && self.zygote.lean_unreadable.contains(d))
             || (!self.lane.lean_unreadable.is_empty() && self.lane.lean_unreadable.contains(d))
     }
@@ -566,6 +676,7 @@ impl Graph {
         if self.lane_mode {
             self.lane.lean_unreadable.insert(d);
         } else if self.in_zygote {
+            self.ensure_zygote_epoch();
             self.zygote.lean_unreadable.insert(d);
         } else {
             self.lean_unreadable.insert(d);
@@ -573,11 +684,12 @@ impl Graph {
     }
     pub fn add(&mut self, p: P) -> Pid {
         if self.lane_mode {
-            let id = (self.nodes.len() + self.zygote.nodes.len() + self.lane.nodes.len()) as Pid;
+            let id = (self.zygote_nodes_end() + self.lane.nodes.len()) as Pid;
             self.lane.nodes.push(p);
             id
         } else if self.in_zygote {
-            let id = (self.nodes.len() + self.zygote.nodes.len()) as Pid;
+            self.ensure_zygote_epoch();
+            let id = self.zygote_nodes_end() as Pid;
             self.zygote.nodes.push(p);
             id
         } else {
@@ -587,11 +699,12 @@ impl Graph {
     }
     pub fn add_closure(&mut self, v: V) -> u32 {
         if self.lane_mode {
-            let id = (self.closures.len() + self.zygote.closures.len() + self.lane.closures.len()) as u32;
+            let id = (self.zygote_closures_end() + self.lane.closures.len()) as u32;
             self.lane.closures.push(v);
             id
         } else if self.in_zygote {
-            let id = (self.closures.len() + self.zygote.closures.len()) as u32;
+            self.ensure_zygote_epoch();
+            let id = self.zygote_closures_end() as u32;
             self.zygote.closures.push(v);
             id
         } else {
@@ -602,7 +715,7 @@ impl Graph {
     pub fn set(&mut self, id: Pid, p: P) {
         let idx = id as usize;
         if self.lane_mode {
-            let lane_start = self.nodes.len() + self.zygote.nodes.len();
+            let lane_start = self.zygote_nodes_end();
             if idx < lane_start {
                 self.lane.overrides.insert(id, p);
                 self.lane.infos.insert(id, None);
@@ -611,11 +724,12 @@ impl Graph {
                 self.lane.infos.remove(&id);
             }
         } else if self.in_zygote {
-            if idx < self.nodes.len() {
+            self.ensure_zygote_epoch();
+            if idx < self.zygote_nodes_base {
                 self.zygote.overrides.insert(id, p);
                 self.zygote.infos.insert(id, None);
             } else {
-                self.zygote.nodes[idx - self.nodes.len()] = p;
+                self.zygote.nodes[idx - self.zygote_nodes_base] = p;
                 self.zygote.infos.remove(&id);
             }
         } else {
@@ -644,6 +758,11 @@ impl Graph {
         if !self.zygote.infos.is_empty() && let Some(slot) = self.zygote.infos.get(&id) {
             return slot.clone().expect("parser info computed");
         }
+        for &(layer, _, _) in self.zygote_layers.iter().rev() {
+            if !layer.infos.is_empty() && let Some(slot) = layer.infos.get(&id) {
+                return slot.clone().expect("parser info computed");
+            }
+        }
         self.infos.get(&id).cloned().expect("parser info computed")
     }
     /// The parser's info, as Lean's combinators compute it.
@@ -671,6 +790,19 @@ impl Graph {
                     None => {}
                 }
             }
+            for &(layer, _, _) in self.zygote_layers.iter().rev() {
+                if !layer.infos.is_empty() {
+                    match layer.infos.get(&id) {
+                        Some(Some(i)) => return i.clone(),
+                        Some(None) => {
+                            let i = self.compute_info(id);
+                            self.lane.infos.insert(id, Some(i.clone()));
+                            return i;
+                        }
+                        None => {}
+                    }
+                }
+            }
             if let Some(i) = self.infos.get(&id) {
                 return i.clone();
             }
@@ -683,6 +815,7 @@ impl Graph {
                 match self.zygote.infos.get(&id) {
                     Some(Some(i)) => return i.clone(),
                     Some(None) => {
+                        self.ensure_zygote_epoch();
                         let i = self.compute_info(id);
                         self.zygote.infos.insert(id, Some(i.clone()));
                         return i;
@@ -690,9 +823,24 @@ impl Graph {
                     None => {}
                 }
             }
+            for &(layer, _, _) in self.zygote_layers.iter().rev() {
+                if !layer.infos.is_empty() {
+                    match layer.infos.get(&id) {
+                        Some(Some(i)) => return i.clone(),
+                        Some(None) => {
+                            self.ensure_zygote_epoch();
+                            let i = self.compute_info(id);
+                            self.zygote.infos.insert(id, Some(i.clone()));
+                            return i;
+                        }
+                        None => {}
+                    }
+                }
+            }
             if let Some(i) = self.infos.get(&id) {
                 return i.clone();
             }
+            self.ensure_zygote_epoch();
             let i = self.compute_info(id);
             self.zygote.infos.insert(id, Some(i.clone()));
             return i;

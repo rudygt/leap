@@ -774,6 +774,11 @@ impl<'a, 'b> Eval<'a, 'b> {
             Of::Partial(imp, _, k) => V::App(Head::Partial(imp, k), self.empty_env.clone()),
             Of::Opaque => unreachable!(),
         };
+        let mut v = v;
+        if crate::shared::in_zygote_mode() {
+            let mut th_memo = FxHashMap::default();
+            v.freeze(&mut th_memo);
+        }
         self.consts.insert(n, v.clone());
         Ok(v)
     }

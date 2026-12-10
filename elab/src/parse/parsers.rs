@@ -152,6 +152,8 @@ pub struct Parsers {
     #[serde(skip)]
     zygote: ParsersLayer,
     #[serde(skip)]
+    zygote_epoch: u64,
+    #[serde(skip)]
     lane: ParsersLayer,
 }
 
@@ -422,6 +424,7 @@ impl Parsers {
             in_zygote: false,
             lane_mode: false,
             zygote: ParsersLayer::default(),
+            zygote_epoch: 0,
             lane: ParsersLayer::default(),
         }
     }
@@ -515,6 +518,7 @@ impl Parsers {
     /// Freeze base parser tables in the zygote so post-base installs write only to `zygote` overlays.
     pub fn freeze_base(&mut self) {
         self.in_zygote = true;
+        self.zygote_epoch = leap_sys::allocator::publish_epoch();
         self.g.freeze_base();
         self.memo.freeze_base();
         let old_scopes = std::mem::take(&mut self.scopes);
@@ -548,10 +552,33 @@ impl Parsers {
         self.decls.get(decl).copied()
     }
 
+    fn ensure_zygote_epoch(&mut self) {
+        self.g.ensure_zygote_epoch();
+        if self.in_zygote && leap_sys::allocator::zygote_routing() {
+            let cur = leap_sys::allocator::publish_epoch();
+            if self.zygote_epoch < cur {
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                let fresh_decls = self.zygote.decls.clone();
+                let fresh_modules = self.zygote.modules.clone();
+                let fresh_aliases = self.zygote.aliases.clone();
+                let fresh_bases = self.zygote.bases.clone();
+                let old = (
+                    std::mem::replace(&mut self.zygote.decls, fresh_decls),
+                    std::mem::replace(&mut self.zygote.modules, fresh_modules),
+                    std::mem::replace(&mut self.zygote.aliases, fresh_aliases),
+                    std::mem::replace(&mut self.zygote.bases, fresh_bases),
+                );
+                std::mem::forget(old);
+                self.zygote_epoch = cur;
+            }
+        }
+    }
+
     fn decl_insert(&mut self, decl: Name, r: (bool, Pid)) {
         if self.lane_mode {
             self.lane.decls.insert(decl, Some(r));
         } else if self.in_zygote {
+            self.ensure_zygote_epoch();
             self.zygote.decls.insert(decl, Some(r));
         } else {
             self.decls.insert(decl, r);
@@ -572,6 +599,7 @@ impl Parsers {
         if self.lane_mode {
             self.lane.modules.insert(m, entries);
         } else if self.in_zygote {
+            self.ensure_zygote_epoch();
             self.zygote.modules.insert(m, entries);
         } else {
             self.modules.insert(m, entries);
@@ -592,6 +620,7 @@ impl Parsers {
         if self.lane_mode {
             self.lane.bases.insert(prefix, scope);
         } else if self.in_zygote {
+            self.ensure_zygote_epoch();
             self.zygote.bases.insert(prefix, scope);
         } else {
             self.bases.insert(prefix, scope);
@@ -1214,6 +1243,7 @@ impl Parsers {
     /// fails less and makes the same parsers. One that does not all read here is left to the importers, which read it
     /// with their own categories ([`Failures::Keep`]).
     pub fn compile_module(&mut self, src: &mut Src, export: &Export, m: &str) -> bool {
+        self.ensure_zygote_epoch();
         let Some(em) = export.get(m) else { return false };
         if em.entries.is_empty() || self.module_get(m).is_some() { return false; }
         let mut cats: FxHashSet<Name> = self.builtin.cats.keys().copied().collect();

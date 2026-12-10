@@ -308,6 +308,14 @@ impl Info {
         }
         self.instances.len() > instances
     }
+
+    /// Record `r` during a zygote restore without updating the zygote's transient materialized view
+    /// fields (every forked lane rebuilds its view from `self.added` via `views.sources`).
+    pub fn add_record_for_restore(&mut self, names: &mut Names, r: &Record, module: u32) -> bool {
+        let instances = self.instances.len();
+        self.apply_record(names, r, module, None, true);
+        self.instances.len() > instances
+    }
     fn record(&mut self, names: &mut Names, v: &J, module: u32) {
         // An imported module's `extraModUses` entries are dropped on import (`addImportedFn _ := {}`).
         if v.get("extraModUse").is_some() {
@@ -527,6 +535,18 @@ impl SimpSet {
         self.events.freeze();
         self.unfold.freeze();
         self.unfold_thms.freeze();
+    }
+
+    pub(crate) fn layer_for_publish(&mut self) {
+        self.thms.layer_for_lane();
+        self.pre.layer_for_lane();
+        self.post.layer_for_lane();
+        self.chains.layer_for_lane();
+        self.flat_chains.layer_for_lane();
+        self.last_of.layer_for_lane();
+        self.events.layer_for_lane();
+        self.unfold.layer_for_lane();
+        self.unfold_thms.layer_for_lane();
     }
 
     /// The record with the same proof at the same keys in the same tree as `thm`, an added one's or else a mapped one
@@ -1269,7 +1289,23 @@ impl Info {
     pub(crate) fn clone_module_view(&mut self, names: &Names, modules: &crate::modules::Modules,
         visible: &crate::modules::ModuleSet, instances: usize) -> Self {
         let mut info = self.clone();
-        if info.instances.len() > instances { info.instances.truncate(instances); }
+        let keep = instances.max(info.instance_records);
+        if info.instances.len() > keep { info.instances.truncate(keep); }
+        if leap_sys::allocator::zygote_routing() && !leap_sys::allocator::in_publish_mode() {
+            if self.views.added < self.added.len() || self.views.instances < self.instance_records {
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                let mut views = std::mem::take(&mut self.views);
+                views.index(self);
+                self.views = views;
+            }
+            let was_in_lane = info.in_lane;
+            info.in_lane = true;
+            info.views = std::mem::take(&mut self.views);
+            info.module_view(names, modules, visible);
+            self.views = std::mem::take(&mut info.views);
+            info.in_lane = was_in_lane;
+            return info;
+        }
         info.views = std::mem::take(&mut self.views);
         info.module_view(names, modules, visible);
         self.views = std::mem::take(&mut info.views);

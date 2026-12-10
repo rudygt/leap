@@ -448,12 +448,21 @@ impl Meta {
         }
         let red_before = self.info.red.version();
         let first = self.info.instances.len();
-        if self.info.add_record(&mut self.st.names, r, module) {
-            for index in first..self.info.instances.len() {
-                self.index_instance_registration(index as u32);
+        let added_inst = if self.restore_view_only && self.info.has_disk_views() {
+            self.info.add_record_for_restore(&mut self.st.names, r, module)
+        } else {
+            self.info.add_record(&mut self.st.names, r, module)
+        };
+        if added_inst {
+            if self.restore_view_only {
+                self.prepare_local_instances(self.info.instances.len());
+            } else {
+                for index in first..self.info.instances.len() {
+                    self.index_instance_registration(index as u32);
+                }
+                self.extend_instance_view(first, rebuild);
+                self.registered_view(r);
             }
-            self.extend_instance_view(first, rebuild);
-            self.registered_view(r);
         }
         // Instance answers and candidates kept across declarations were found under the reducibility settings in force.
         if let crate::record::Record::Reducibility { name, status, scope } = r {
@@ -601,6 +610,7 @@ impl Meta {
         // The view is over the environment's instances: the scope's local ones go first, and the next declaration
         // sets its own.
         self.clear_local_instance_suffix();
+        self.prepare_local_instances(self.info.instances.len());
         let modules = self.modules.as_ref().expect("modules");
         self.import_all_modules = modules.view(&visible).into_iter()
             .filter_map(|(n, _)| (n != module && visible.private(modules.index(n).expect("visible module"))).then_some(n)).collect();
@@ -637,8 +647,13 @@ impl Meta {
         self.import_revision = Some((self.env.revision(), self.env.len()));
         self.loaded = Some(loaded);
         self.clear_local_instance_suffix();
+        self.prepare_local_instances(self.info.instances.len());
         let modules = self.modules.as_ref().expect("modules");
-        self.info.module_view_with_rank(&self.st.names, modules, &visible, None, false);
+        if self.info.has_disk_views() {
+            self.info.prepare_for_restore(m);
+        } else {
+            self.info.module_view_with_rank(&self.st.names, modules, &visible, None, false);
+        }
         self.environment_generation += 1;
         self.visible_constants = Some(visible.clone());
         self.visible = Some(visible);

@@ -10,6 +10,7 @@ pub struct TokenStr(&'static str);
 
 thread_local! {
     static TOKENS: std::cell::RefCell<rustc_hash::FxHashSet<&'static str>> = Default::default();
+    static TOKENS_PRIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl TokenStr {
@@ -17,7 +18,11 @@ impl TokenStr {
         TOKENS.with_borrow_mut(|set| match set.get(s) {
             Some(&t) => TokenStr(t),
             None => {
-                let t: &'static str = Box::leak(s.into());
+                let t: &'static str = {
+                    let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+                    Box::leak(s.into())
+                };
+                let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
                 set.insert(t);
                 TokenStr(t)
             }
@@ -31,7 +36,16 @@ impl TokenStr {
     }
     pub fn layer_for_lane() {
         TOKENS.with(|set| {
-            let fresh = set.borrow().clone();
+            let fresh = if leap_sys::allocator::zygote_routing() {
+                let _priv = leap_sys::allocator::enter_zygote_private();
+                TOKENS_PRIVATE.with(|p| p.set(true));
+                set.borrow().clone()
+            } else if TOKENS_PRIVATE.with(|p| p.get()) {
+                TOKENS_PRIVATE.with(|p| p.set(false));
+                rustc_hash::FxHashSet::default()
+            } else {
+                set.borrow().clone()
+            };
             let old = set.replace(fresh);
             std::mem::forget(old);
         });

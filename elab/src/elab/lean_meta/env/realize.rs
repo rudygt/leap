@@ -371,6 +371,7 @@ impl Scopes {
         let old = {
             let _priv = leap_sys::allocator::enter_zygote_private();
             (
+                std::mem::take(&mut self.contexts),
                 std::mem::take(&mut self.free_contexts),
                 std::mem::replace(&mut self.expired, Rc::new(std::cell::RefCell::new(Vec::new()))),
                 std::mem::replace(&mut self.retired, Rc::new(std::cell::RefCell::new(Vec::new()))),
@@ -411,14 +412,33 @@ impl Scopes {
     }
     pub(super) fn end_module(&mut self) {
         self.objects.end_module();
+        if leap_sys::allocator::zygote_routing() {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            std::mem::forget(std::mem::take(&mut self.declared));
+            return;
+        }
         self.declared.clear();
     }
     pub(super) fn forget_imported(&mut self) {
         self.objects.end_declaration();
+        if leap_sys::allocator::zygote_routing() {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            let old = (std::mem::take(&mut self.imported), std::mem::take(&mut self.declared));
+            std::mem::forget(old);
+            return;
+        }
         self.imported.clear();
         self.declared.clear();
     }
     pub(super) fn collect(&mut self) -> bool {
+        if leap_sys::allocator::zygote_routing() {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            let expired = std::mem::take(&mut *self.expired.borrow_mut());
+            let retired = std::mem::take(&mut *self.retired.borrow_mut());
+            let any = !expired.is_empty() || !retired.is_empty();
+            std::mem::forget((expired, retired));
+            return any;
+        }
         let mut collected = false;
         loop {
             let expired = std::mem::take(&mut *self.expired.borrow_mut());

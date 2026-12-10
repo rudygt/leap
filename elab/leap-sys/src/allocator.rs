@@ -36,9 +36,9 @@ unsafe extern "C" {
     safe fn leap_allocator_private_end() -> usize;
     safe fn leap_allocator_set_zygote_default_private();
     safe fn leap_allocator_set_zygote_default_shared();
-    safe fn leap_allocator_push_private() -> bool;
-    safe fn leap_allocator_push_shared() -> bool;
-    safe fn leap_allocator_pop_heap();
+    safe fn leap_allocator_swap_private() -> u8;
+    safe fn leap_allocator_swap_shared() -> u8;
+    safe fn leap_allocator_restore_mode(prev: u8);
 }
 
 static BASE_FROZEN: AtomicBool = AtomicBool::new(false);
@@ -169,7 +169,7 @@ pub(crate) fn is_base_mimalloc(ptr: *const u8) -> bool {
 
 /// Fast-path check whether `ptr` belongs to the `MADV_DONTFORK` zygote-private arena.
 #[inline(always)]
-pub(crate) fn is_priv_ptr(ptr: *const u8) -> bool {
+pub fn is_priv_ptr(ptr: *const u8) -> bool {
     let base = PRIV_BASE.load(Ordering::Relaxed);
     let size = PRIV_SIZE.load(Ordering::Relaxed);
     base != 0 && (ptr as usize).wrapping_sub(base) < size
@@ -217,28 +217,27 @@ pub fn set_zygote_default_shared() {
     leap_allocator_set_zygote_default_shared();
 }
 
-/// Temporarily route allocations to the zygote's `MADV_DONTFORK` private heap; restores the previous heap on drop.
-pub struct ZygoteHeapGuard(bool);
+/// Temporarily route allocations to the zygote's `MADV_DONTFORK` private heap or publish arena;
+/// restores the previous routing mode on drop (unlimited nesting depth).
+pub struct ZygoteHeapGuard(u8);
 
 impl Drop for ZygoteHeapGuard {
     #[inline]
     fn drop(&mut self) {
-        if self.0 {
-            leap_allocator_pop_heap();
-        }
+        leap_allocator_restore_mode(self.0);
     }
 }
 
 /// Route allocations on the current thread to the zygote's `MADV_DONTFORK` private heap until dropped.
 #[inline]
 pub fn enter_zygote_private() -> ZygoteHeapGuard {
-    ZygoteHeapGuard(leap_allocator_push_private())
+    ZygoteHeapGuard(leap_allocator_swap_private())
 }
 
 /// Route allocations on the current thread to the zygote's append-only publish arena until dropped.
 #[inline]
 pub fn enter_zygote_shared() -> ZygoteHeapGuard {
-    ZygoteHeapGuard(leap_allocator_push_shared())
+    ZygoteHeapGuard(leap_allocator_swap_shared())
 }
 
 /// At the start of a thread of a forked child or of a zygote with a frozen base, before the thread allocates: it
