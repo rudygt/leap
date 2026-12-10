@@ -1585,6 +1585,12 @@ impl Env {
             self.mapped[i].freeze();
         }
         self.frozen_mapped = self.mapped.len();
+        if let Some(vec) = self.zygote_index.unique_mut() {
+            for slot in vec.iter_mut().flatten() {
+                slot.freeze();
+            }
+        }
+        self.zygote_index.freeze();
     }
 
     #[inline]

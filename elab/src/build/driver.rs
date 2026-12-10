@@ -544,7 +544,7 @@ fn build_with(
         (Some(parser_cache), restored, ps)
     };
     startup_phase("parser tables", &mut phase);
-    let mut cx = Cx { e, ps: Lent::new(ps), parser_boot, export: pexport, unloaded: None, reference, set_renamed, set_renamed_stock, renamed: FxHashMap::default(), renamed_epoch: 0, stock_ir_heads: FxHashMap::default(), stock_oleans: FxHashMap::default(), stock_auxiliaries: FxHashMap::default(),
+    let mut cx = Cx { e, ps: Lent::new(ps), parser_boot, export: pexport, unloaded: None, reference, set_renamed, set_renamed_stock, renamed: crate::shared::LaneMap::default(), stock_ir_heads: FxHashMap::default(), stock_oleans: FxHashMap::default(), stock_auxiliaries: FxHashMap::default(),
         out: out.to_path_buf(), artifacts };
     // From here on the parser reads the elaborator, whose meta layer runs the parsers written in Lean.
     if !toolchain {
@@ -720,9 +720,7 @@ fn build_with(
         crate::elab::lean_meta::layer_for_lane(&mut cx.e);
         cx.artifacts.layer_for_lane();
         held.layer_for_lane();
-        let fresh_renamed = cx.renamed.clone();
-        let old_renamed = std::mem::replace(&mut cx.renamed, fresh_renamed);
-        std::mem::forget(old_renamed);
+        cx.renamed.layer_for_lane();
         if save_lane_learning {
             crate::elab::lean_meta::begin_learning();
         }
@@ -1820,8 +1818,7 @@ pub(super) struct Cx {
     /// or none.
     pub(super) set_renamed_stock: FxHashSet<Name>,
     /// Checked pairs of stock and own auxiliary declarations, by defining project module.
-    pub(super) renamed: FxHashMap<u32, Vec<(Name, Name)>>,
-    pub(super) renamed_epoch: u64,
+    pub(super) renamed: crate::shared::LaneMap<u32, Vec<(Name, Name)>>,
     /// The interfaces of functions of stock's builds of imports leap built ([`same_interfaces`]), by import and
     /// function (none for one it has no compiled code of), read once per import for the functions asked; or why that
     /// build is not read.
@@ -3150,10 +3147,21 @@ pub(super) fn message(e: &mut crate::elab::Elab<crate::meta::Meta>, x: crate::me
 
 /// The imported renames of a module that sees the project modules `visible` accepts: the dependency set's, agreed once,
 /// and those of the visible project modules, an imported name renamed only when they agree.
-pub(super) fn imported_renames(base: &FxHashMap<Name, Name>, project: &FxHashMap<u32, Vec<(Name, Name)>>,
+pub(super) fn imported_renames(base: &FxHashMap<Name, Name>, project: &crate::shared::LaneMap<u32, Vec<(Name, Name)>>,
     visible: impl Fn(u32) -> bool) -> FxHashMap<Name, Name> {
     let mut renamed = base.clone();
-    for (stock, own) in visible_renames(project, visible) {
+    let mut agreed: FxHashMap<Name, Option<Name>> = FxHashMap::default();
+    for (&owner, pairs) in project.iter() {
+        if visible(owner) {
+            for &(stock, own) in pairs {
+                let target = agreed.entry(stock).or_insert(Some(own));
+                if *target != Some(own) {
+                    *target = None;
+                }
+            }
+        }
+    }
+    for (stock, own) in agreed.into_iter().filter_map(|(a, b)| Some((a, b?))) {
         if renamed.insert(stock, own).is_some_and(|set| set != own) {
             renamed.remove(&stock);
         }

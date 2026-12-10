@@ -328,19 +328,11 @@ fn restore_artifact_with_trust(
         cx.export.mark_empty_built(module);
     }
     if !output.renames.is_empty() {
-        if leap_sys::allocator::zygote_routing() {
-            let cur = leap_sys::allocator::publish_epoch();
-            if cx.renamed_epoch < cur {
-                let _shared = leap_sys::allocator::enter_zygote_shared();
-                let fresh = cx.renamed.clone();
-                let old = std::mem::replace(&mut cx.renamed, fresh);
-                std::mem::forget(old);
-                cx.renamed_epoch = cur;
-            }
-        }
-        cx.renamed.insert(index, output.renames.iter().map(|(stock, ours)| {
+        let _shared = is_zygote.then(leap_sys::allocator::enter_zygote_shared);
+        let pairs: Vec<_> = output.renames.iter().map(|(stock, ours)| {
             (crate::info::name(&mut meta.st.names, stock), crate::info::name(&mut meta.st.names, ours))
-        }).collect());
+        }).collect();
+        cx.renamed.insert(index, pairs);
     }
     cx.artifacts.set(k, *hash, artifact.header.origin);
     if load_entries && !super::recovery::in_lane() {
@@ -813,10 +805,7 @@ impl<'a> Zygote<'a> {
             crate::elab::stx_tmpl::layer_for_lane();
             crate::elab::lean_meta::layer_for_zygote(&mut cx.e);
             cx.artifacts.freeze_for_fork();
-            let fresh_renamed = cx.renamed.clone();
-            let old_renamed = std::mem::replace(&mut cx.renamed, fresh_renamed);
-            std::mem::forget(old_renamed);
-            cx.renamed_epoch = leap_sys::allocator::publish_epoch();
+            cx.renamed.freeze_base();
             let p1 = leap_sys::allocator::pub_used_bytes();
             eprintln!("[pub-arena] freeze_base +{:.2} MiB (total {:.2} MiB)", (p1 - p0) as f64 / (1024.0 * 1024.0), p1 as f64 / (1024.0 * 1024.0));
         }

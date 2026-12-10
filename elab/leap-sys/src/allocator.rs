@@ -328,7 +328,7 @@ pub fn join_fresh_heap() {
 
 /// Return freed allocator pages to the OS (`mi_collect`).
 pub fn collect(force: bool) {
-    if zygote_routing() {
+    if zygote_routing() || in_forked_lane() {
         return;
     }
     mi_collect(force);

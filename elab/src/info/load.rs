@@ -539,7 +539,9 @@ impl SimpSet {
 
     pub(crate) fn layer_for_publish(&mut self) {
         self.thms.layer_for_lane();
+        self.pre.freeze_incremental();
         self.pre.layer_for_lane();
+        self.post.freeze_incremental();
         self.post.layer_for_lane();
         self.chains.layer_for_lane();
         self.flat_chains.layer_for_lane();

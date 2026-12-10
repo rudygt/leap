@@ -2488,6 +2488,7 @@ impl Info {
             }
         }
         self.simp_data.freeze_in_lane();
+        self.inst_trie.freeze_incremental();
     }
 
     pub fn layer_for_lane(&mut self) {

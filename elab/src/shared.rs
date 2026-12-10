@@ -311,9 +311,13 @@ impl<T: 'static> Shared<T> {
                 f(Rc::make_mut(rc));
                 self.freeze();
             }
-            Self::Zygote(b, _) => {
-                f(b);
-                self.freeze();
+            Self::Zygote(b, ep) => {
+                if leap_sys::allocator::zygote_routing() && *ep < leap_sys::allocator::publish_epoch() {
+                    self.freeze();
+                } else {
+                    f(b);
+                    self.freeze();
+                }
             }
             Self::Frozen(_) => {}
             Self::Moved => unreachable!("Shared::Moved"),
@@ -525,6 +529,31 @@ impl<U: Clone + 'static> ChunkDir<U> {
             self.blocks.push(full);
         }
     }
+    #[inline]
+    fn push_nested(&mut self, val: U) {
+        self.tail.push(val);
+        if self.tail.len() == APPEND_DIR_LEN {
+            let full = std::mem::take(&mut self.tail);
+            self.blocks.push(full);
+        }
+    }
+    fn freeze_open_with(&mut self, mut f: impl FnMut(&mut U)) {
+        if let Some(blocks) = self.blocks.unique_mut() {
+            for b in blocks.iter_mut() {
+                if let Some(items) = b.unique_mut() {
+                    for u in items.iter_mut() {
+                        f(u);
+                    }
+                    b.freeze();
+                }
+            }
+        }
+        if let Some(tail) = self.tail.unique_mut() {
+            for u in tail.iter_mut() {
+                f(u);
+            }
+        }
+    }
     fn pop(&mut self) -> Option<U> {
         if let Some(v) = self.tail.pop() {
             return Some(v);
@@ -666,6 +695,32 @@ impl<T: Clone + 'static> AppendVec<T> {
                 full.freeze();
             }
             self.chunks.push(full);
+        }
+    }
+    /// Push like [`Self::push`], deferring chunk freezing until [`Self::freeze_open_with`] freezes
+    /// nested `Shared` elements inside each chunk at the end of the publish epoch.
+    #[inline]
+    pub fn push_nested(&mut self, value: T) {
+        self.tail.push(value);
+        if self.tail.len() == APPEND_CHUNK_LEN {
+            let full = std::mem::take(&mut self.tail);
+            self.chunks.push_nested(full);
+        }
+    }
+    /// Freeze only chunks and tail entries created or edited in the current publish epoch.
+    pub fn freeze_open_with(&mut self, mut f: impl FnMut(&mut T)) {
+        self.chunks.freeze_open_with(|ch| {
+            if let Some(items) = ch.unique_mut() {
+                for v in items.iter_mut() {
+                    f(v);
+                }
+                ch.freeze();
+            }
+        });
+        if let Some(tail) = self.tail.unique_mut() {
+            for v in tail.iter_mut() {
+                f(v);
+            }
         }
     }
     pub fn iter(&self) -> impl Iterator<Item = &T> {
@@ -939,6 +994,32 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: 'static> LaneMap<K, V> {
             .chain(self.zygote.values())
             .chain(self.own.values())
             .filter_map(LaneVal::as_opt_ref)
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        let mut out: Vec<(&K, &V)> = Vec::new();
+        if !self.shadowed {
+            for (k, v) in self.base.iter()
+                .chain(self.pub_layers.iter().flat_map(|l| l.iter()))
+                .chain(self.zygote.iter())
+                .chain(self.own.iter())
+            {
+                if let Some(val) = v.as_opt_ref() {
+                    out.push((k, val));
+                }
+            }
+        } else {
+            let mut seen: rustc_hash::FxHashSet<&K> = Default::default();
+            for (k, v) in self.own.iter()
+                .chain(self.zygote.iter())
+                .chain(self.pub_layers.iter().rev().flat_map(|l| l.iter()))
+                .chain(self.base.iter())
+            {
+                if seen.insert(k) && let Some(val) = v.as_opt_ref() {
+                    out.push((k, val));
+                }
+            }
+        }
+        out.into_iter()
     }
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
         self.base.values_mut().chain(self.zygote.values_mut()).chain(self.own.values_mut()).filter_map(|v| match v {
@@ -2651,19 +2732,29 @@ impl<T: Clone + 'static> SparseOv<T> {
             return;
         }
         if !self.open.is_empty() {
-            let _shared = leap_sys::allocator::enter_zygote_shared();
-            let old_open = std::mem::replace(&mut self.open, Shared::from(rustc_hash::FxHashMap::default()));
+            let old_open = {
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                std::mem::replace(&mut self.open, Shared::from(rustc_hash::FxHashMap::default()))
+            };
             let mut max_dir = self.dirs.len();
-            let mut by_dir: rustc_hash::FxHashMap<usize, Vec<(usize, &'static [Option<T>])>> = Default::default();
+            let mut by_dir: rustc_hash::FxHashMap<usize, Vec<(usize, &'static [Option<T>])>> = {
+                let _priv = leap_sys::allocator::enter_zygote_private();
+                Default::default()
+            };
             for (&c, ch) in old_open.iter() {
                 let d = c >> 6;
                 if d + 1 > max_dir {
                     max_dir = d + 1;
                 }
-                let leaked: &'static [Option<T>] = Box::leak(ch.clone().into_boxed_slice());
+                let leaked: &'static [Option<T>] = {
+                    let _shared = leap_sys::allocator::enter_zygote_shared();
+                    Box::leak(ch.clone().into_boxed_slice())
+                };
+                let _priv = leap_sys::allocator::enter_zygote_private();
                 by_dir.entry(d).or_default().push((c & 63, leaked));
             }
             std::mem::forget(old_open);
+            let _shared = leap_sys::allocator::enter_zygote_shared();
             let mut new_dirs: Vec<Option<&'static [Option<&'static [Option<T>]>]>> = Vec::with_capacity(max_dir);
             new_dirs.extend_from_slice(self.dirs);
             new_dirs.resize(max_dir, None);
@@ -2713,6 +2804,18 @@ impl<T: Clone + 'static> SparseOv<T> {
         }
         self.non_empty = true;
         ch[off].as_mut()
+    }
+
+    fn freeze_open_with(&mut self, mut f: impl FnMut(&mut T)) {
+        if let Some(open) = self.open.unique_mut() {
+            for ch in open.values_mut() {
+                for slot in ch.iter_mut() {
+                    if let Some(v) = slot.as_mut() {
+                        f(v);
+                    }
+                }
+            }
+        }
     }
 
     fn layer_for_lane(&mut self) {
@@ -2826,6 +2929,31 @@ impl<T: Clone + 'static> FrozenVec<T> {
         }
         self.len += 1;
         self.ov_mut().insert(i, value);
+    }
+    #[inline]
+    pub fn push_back_nested(&mut self, value: T) {
+        let i = self.len;
+        if in_zygote_mode() {
+            self.absorb_overlay_for_zygote();
+            let bl = self.base_len();
+            let tail = self.zygote_tail.get_or_insert_with(AppendVec::default);
+            debug_assert_eq!(bl + tail.len(), i);
+            tail.push_nested(value);
+            self.len = i + 1;
+            return;
+        }
+        self.len += 1;
+        self.ov_mut().insert(i, value);
+    }
+    /// Freeze only open-epoch entries in `zygote_tail` and `zygote_ov` so subsequent epochs copy
+    /// frozen handles instead of deep-cloning nested `Shared::Zygote` elements.
+    pub fn freeze_open_with(&mut self, mut f: impl FnMut(&mut T)) {
+        if let Some(tail) = &mut self.zygote_tail {
+            tail.freeze_open_with(&mut f);
+        }
+        if let Some(ov) = &mut self.zygote_ov {
+            ov.freeze_open_with(&mut f);
+        }
     }
     #[inline]
     pub fn get_mut(&mut self, i: usize) -> Option<&mut T> {

@@ -94,6 +94,13 @@ impl Node {
             idx.freeze_with(FrozenMap::freeze);
         }
     }
+    fn freeze_incremental(&mut self) {
+        self.vals.freeze();
+        self.children.freeze_incremental();
+        if let Some(idx) = &mut self.index {
+            idx.freeze_with(FrozenMap::layer_for_lane);
+        }
+    }
 }
 
 impl Default for Node {
@@ -126,6 +133,13 @@ impl Children {
             Self::Empty => {}
             Self::Small(xs) => xs.freeze(),
             Self::Large(xs) => xs.freeze_with(|v| v.freeze()),
+        }
+    }
+    fn freeze_incremental(&mut self) {
+        match self {
+            Self::Empty => {}
+            Self::Small(xs) => xs.freeze(),
+            Self::Large(xs) => xs.freeze_with(|v| v.layer_for_lane()),
         }
     }
     fn len(&self) -> usize {
@@ -522,6 +536,10 @@ impl Trie {
         }
     }
 
+    pub fn freeze_incremental(&mut self) {
+        self.nodes.freeze_open_with(|n| n.freeze_with(Node::freeze_incremental));
+    }
+
     pub fn layer_for_lane(&mut self) {
         self.nodes.layer_for_lane();
         if let Some(reads) = &mut self.reads {
@@ -531,7 +549,7 @@ impl Trie {
 
     pub fn new() -> Trie {
         let mut nodes = FrozenVec::default();
-        nodes.push_back(Shared::from(Node::default()));
+        nodes.push_back_nested(Shared::from(Node::default()));
         Trie { nodes, reads: None }
     }
     /// Materialize node-number reads for declaration replay, which reuses one module view for many queries.
@@ -567,7 +585,7 @@ impl Trie {
         let node = Node::default();
         self.own_reads();
         if let Some(reads) = &mut self.reads { reads.unique_mut().expect("owned read index").push(node.clone()); }
-        self.nodes.push_back(Shared::from(node));
+        self.nodes.push_back_nested(Shared::from(node));
         n
     }
     pub fn insert(&mut self, keys: &[Key], v: u32) {
@@ -866,6 +884,10 @@ impl InstTrie {
 
     pub fn node_count(&self) -> usize {
         self.base.as_ref().map_or(0, |b| b.node_count) + self.added.node_count()
+    }
+
+    pub fn freeze_incremental(&mut self) {
+        self.added.freeze_incremental();
     }
 
     pub fn added_node_count(&self) -> usize {

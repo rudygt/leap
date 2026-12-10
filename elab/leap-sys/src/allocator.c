@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
 #include <link.h>
 #include <mimalloc.h>
@@ -494,9 +495,152 @@ void leap_allocator_join_fresh_heap(void) {
     // In a forked lane, all threads already route through `WatchedMiMalloc` -> `lane_arena`.
 }
 
+static size_t slab_usable_size(uintptr_t base, uintptr_t end, uintptr_t addr) {
+    if (base == 0 || addr < base + SLAB_STATE_BYTES || addr >= end) return 0;
+    SlabState* st = (SlabState*)base;
+    size_t idx = (addr - base) >> 16;
+    uint8_t tag = st->chunk_tag[idx];
+    if (tag < SLAB_NUM_SMALL) return SLAB_SMALL_SIZES[tag];
+    if (tag >= SLAB_LARGE_TAG && tag < SLAB_LARGE_TAG + SLAB_NUM_LARGE) {
+        return (1ULL << (tag - SLAB_LARGE_TAG)) << 16;
+    }
+    return 0;
+}
+
 void leap_allocator_collect_default_heap(bool force) {
     if (priv_base != 0 || lane_base != 0) return;
     mi_collect(force);
+}
+
+// Standard C allocator override: delegates to mimalloc before `freeze_base()`, to
+// `priv_arena`/`pub_arena` inside a frozen zygote, and exclusively to `lane_arena` inside every
+// forked lane so glibc (`setenv`, `pthread_create`, `fopen`, `dlopen`) and C FFI code write zero
+// bytes to inherited mimalloc arenas, `_mi_page_map`, or `[heap]`.
+void* malloc(size_t size) {
+    if (lane_base != 0) return slab_alloc(lane_base, lane_end, "lane", size, 16);
+    if (priv_base != 0) {
+        if (tls_mode == 2 && pub_base != 0) return leap_allocator_pub_alloc(size, 16);
+        return slab_alloc(priv_base, priv_end, "zygote private", size, 16);
+    }
+    return mi_malloc(size);
+}
+
+void* calloc(size_t nmemb, size_t size) {
+    if (nmemb != 0 && size > SIZE_MAX / nmemb) return NULL;
+    size_t total = nmemb * size;
+    if (lane_base != 0) return slab_zalloc(lane_base, lane_end, "lane", total, 16);
+    if (priv_base != 0) {
+        if (tls_mode == 2 && pub_base != 0) {
+            void* p = leap_allocator_pub_alloc(total, 16);
+            if (p != NULL && total > 0) memset(p, 0, total);
+            return p;
+        }
+        return slab_zalloc(priv_base, priv_end, "zygote private", total, 16);
+    }
+    return mi_calloc(nmemb, size);
+}
+
+void free(void* ptr) {
+    if (ptr == NULL) return;
+    uintptr_t a = (uintptr_t)ptr;
+    if (lane_base != 0) {
+        if (a >= lane_base && a < lane_end) slab_free(lane_base, lane_end, a);
+        return;
+    }
+    if (priv_base != 0) {
+        if (a >= priv_base && a < priv_end) slab_free(priv_base, priv_end, a);
+        return;
+    }
+    if (pub_base != 0 && a >= pub_base && a < pub_end) return;
+    mi_free(ptr);
+}
+
+void cfree(void* ptr) {
+    free(ptr);
+}
+
+size_t malloc_usable_size(void* ptr) {
+    if (ptr == NULL) return 0;
+    uintptr_t a = (uintptr_t)ptr;
+    if (lane_base != 0 && a >= lane_base && a < lane_end) {
+        return slab_usable_size(lane_base, lane_end, a);
+    }
+    if (priv_base != 0 && a >= priv_base && a < priv_end) {
+        return slab_usable_size(priv_base, priv_end, a);
+    }
+    if (pub_base != 0 && a >= pub_base && a < pub_end) return 0;
+    return mi_usable_size(ptr);
+}
+
+void* realloc(void* ptr, size_t new_size) {
+    if (ptr == NULL) return malloc(new_size);
+    if (new_size == 0) {
+        free(ptr);
+        return NULL;
+    }
+    if (lane_base != 0) {
+        size_t old_size = malloc_usable_size(ptr);
+        return slab_realloc(lane_base, lane_end, "lane", ptr, old_size, new_size, 16);
+    }
+    if (priv_base != 0) {
+        size_t old_size = malloc_usable_size(ptr);
+        if (tls_mode == 2 && pub_base != 0) {
+            void* out = leap_allocator_pub_alloc(new_size, 16);
+            size_t copy = old_size < new_size ? old_size : new_size;
+            if (copy > 0) memcpy(out, ptr, copy);
+            return out;
+        }
+        return slab_realloc(priv_base, priv_end, "zygote private", ptr, old_size, new_size, 16);
+    }
+    return mi_realloc(ptr, new_size);
+}
+
+void* reallocarray(void* ptr, size_t nmemb, size_t size) {
+    if (nmemb != 0 && size > SIZE_MAX / nmemb) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    return realloc(ptr, nmemb * size);
+}
+
+int posix_memalign(void** memptr, size_t alignment, size_t size) {
+    if (alignment < sizeof(void*) || (alignment & (alignment - 1)) != 0) return EINVAL;
+    if (lane_base != 0) {
+        *memptr = slab_alloc(lane_base, lane_end, "lane", size, alignment);
+        return 0;
+    }
+    if (priv_base != 0) {
+        if (tls_mode == 2 && pub_base != 0) {
+            *memptr = leap_allocator_pub_alloc(size, alignment);
+            return 0;
+        }
+        *memptr = slab_alloc(priv_base, priv_end, "zygote private", size, alignment);
+        return 0;
+    }
+    return mi_posix_memalign(memptr, alignment, size);
+}
+
+void* aligned_alloc(size_t alignment, size_t size) {
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0) return NULL;
+    if (lane_base != 0) return slab_alloc(lane_base, lane_end, "lane", size, alignment);
+    if (priv_base != 0) {
+        if (tls_mode == 2 && pub_base != 0) return leap_allocator_pub_alloc(size, alignment);
+        return slab_alloc(priv_base, priv_end, "zygote private", size, alignment);
+    }
+    return mi_aligned_alloc(alignment, size);
+}
+
+void* memalign(size_t alignment, size_t size) {
+    return aligned_alloc(alignment, size);
+}
+
+void* valloc(size_t size) {
+    return aligned_alloc(4096, size);
+}
+
+void* pvalloc(size_t size) {
+    size_t rounded = (size + 4095ULL) & ~4095ULL;
+    return aligned_alloc(4096, rounded == 0 ? 4096 : rounded);
 }
 
 // Raw `getdents64` wrapper so zygote directory scans avoid `libc::opendir`'s internal `malloc`.
