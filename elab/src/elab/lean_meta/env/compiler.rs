@@ -2,13 +2,6 @@
 #![forbid(unsafe_code)]
 use super::*;
 
-struct Index {
-    /// Held so that its address stays the cache's key.
-    array: State,
-    /// Each name's entry, by its position in the array.
-    names: NameMap<usize>,
-}
-
 struct CompilerMemoEntry {
     name: State,
     ext_and_sig: usize,
@@ -105,13 +98,9 @@ impl ExprTypeMemo {
     }
 }
 
-/// Imported entry arrays are immutable. Retaining them also makes their addresses stable cache keys.
 #[derive(Default)]
 pub(super) struct Entries {
-    by_array: FxHashMap<(usize, bool), Index>,
     mod_key: Option<Name>,
-    arrays: Vec<State>,
-    by_mod: FxHashMap<(usize, usize), (Option<u32>, Option<u32>)>,
     imported_memo: CompilerMemo,
     base_ext: Option<Ref<'static>>,
     mono_ext: Option<Ref<'static>>,
@@ -159,8 +148,6 @@ pub(in crate::elab::lean_meta) enum SimpDeclCacheEntry {
 impl Entries {
     pub(super) fn clear_module_cache(&mut self) {
         self.mod_key = None;
-        crate::shared::clear_vec(&mut self.arrays);
-        crate::shared::clear_map(&mut self.by_mod);
         self.imported_memo.clear();
         crate::shared::clear_map(&mut self.base_type_cache);
         crate::shared::clear_map(&mut self.proj_field_class_cache);
@@ -410,77 +397,23 @@ impl Entries {
     pub(super) fn to_lcnf_flags_insert(&mut self, name: Name, flags: u8) {
         self.to_lcnf_flags_cache.insert(name, flags);
     }
-
-    fn intern_array(&mut self, arr: Ref<'_>) -> u32 {
-        let id = self.arrays.len() as u32;
-        self.arrays.push(State::of(arr));
-        id
-    }
-
-    fn find_by_id(&mut self, id: u32, name: Ref<'_>, signature: bool) -> Option<Obj> {
-        let array = self.arrays[id as usize].ref_handle();
-        let len = array.array_size();
-        if len == 0 { return None; }
-        if len <= 8 {
-            let target = name.downcast::<lean::Name>().expect("a Lean.Name");
-            let th = lean_rt::name::hash(target);
-            for i in 0..len {
-                let entry = array.array_get(i);
-                let sig = if signature { entry } else { entry.field(0) };
-                let k = sig.field(0);
-                if k.same(name) || (super::name_raw_hash(k) == th && lean_rt::name::eq(k.downcast::<lean::Name>().expect("a Lean.Name"), target)) {
-                    return Some(entry.to_owned());
-                }
-            }
-            return None;
-        }
-        let index = self.by_array.entry((array.addr(), signature)).or_insert_with(|| {
-            let mut names = NameMap::default();
-            for i in 0..len {
-                let entry = array.array_get(i);
-                let sig = if signature { entry } else { entry.field(0) };
-                names.insert(NameKey::from_any(sig.field(0)), i);
-            }
-            Index { array: State::of(array), names }
-        });
-        let &i = index.names.get(&lean_rt::name::AnyNameRef(name))?;
-        Some(index.array.ref_handle().array_get(i).to_owned())
-    }
-
-    fn find(&mut self, array: Ref<'_>, name: Ref<'_>, signature: bool) -> Option<Obj> {
-        let len = array.array_size();
-        if len == 0 { return None; }
-        if len <= 8 {
-            let target = name.downcast::<lean::Name>().expect("a Lean.Name");
-            let th = lean_rt::name::hash(target);
-            for i in 0..len {
-                let entry = array.array_get(i);
-                let sig = if signature { entry } else { entry.field(0) };
-                let k = sig.field(0);
-                if k.same(name) || (super::name_raw_hash(k) == th && lean_rt::name::eq(k.downcast::<lean::Name>().expect("a Lean.Name"), target)) {
-                    return Some(entry.to_owned());
-                }
-            }
-            return None;
-        }
-        let index = self.by_array.entry((array.addr(), signature)).or_insert_with(|| {
-            let mut names = NameMap::default();
-            for i in 0..len {
-                let entry = array.array_get(i);
-                let sig = if signature { entry } else { entry.field(0) };
-                names.insert(NameKey::from_any(sig.field(0)), i);
-            }
-            Index { array: State::of(array), names }
-        });
-        let &i = index.names.get(&lean_rt::name::AnyNameRef(name))?;
-        Some(index.array.ref_handle().array_get(i).to_owned())
-    }
 }
 
-fn module_entry<C: Core>(rt: &mut Rt<H<C>>, state: Ref<'_>, module: usize, name: Ref<'_>, sig: bool) -> Option<Obj> {
+/// Compiler extensions export entries sorted by Name.quickLt. Signatures, IR declarations and
+/// specialization records carry their name directly, while an LCNF declaration carries a signature.
+fn find_sorted(array: Ref<'_>, name: Ref<'_>, direct_name: bool) -> Option<Obj> {
+    let entries = array.downcast::<lean_rt::view::Array<Any>>().expect("compiler extension entries");
+    let last = entries.len().checked_sub(1)?;
+    entries.bin_search(0, last, |entry| {
+        let header = if direct_name { entry } else { entry.field(0) };
+        lean_rt::name::name_quick_cmp(header.field(0), name)
+    }).map(|entry| entry.to_owned())
+}
+
+fn module_entry(state: Ref<'_>, module: usize, name: Ref<'_>, direct_name: bool) -> Option<Obj> {
     let modules = state.field(0);
     if module >= modules.array_size() { return None; }
-    rt.host.exts.compiler_entries.find(modules.array_get(module), name, sig)
+    find_sorted(modules.array_get(module), name, direct_name)
 }
 
 fn lookup_ext<C: Core>(
@@ -501,113 +434,50 @@ fn lookup_ext<C: Core>(
     let ei = ext_idx(env_ext);
     let active_scope = checked_env.scope() == 0 || rt.host.exts.realizations.active() == checked_env.scope();
     let memo_key = (ei << 1) | sig as usize;
-    let imported: Obj = if active_scope && !name.is_scalar() {
+    let use_memo = active_scope && !name.is_scalar();
+    let imported_entry = |rt: &mut Rt<H<C>>| -> R<Obj> {
         let current = rt.elab().module;
         if rt.host.exts.compiler_entries.mod_key != Some(current) {
             rt.host.exts.compiler_entries.clear_module_cache();
             rt.host.exts.compiler_entries.mod_key = Some(current);
         }
-        if let Some(hit) = rt.host.exts.compiler_entries.imported_memo.get(name, memo_key) {
-            match hit {
-                Some(some_entry) => return Ok(Some(some_entry.clone().into_obj())),
-                None => Obj::scalar(0),
+        if use_memo && let Some(hit) = rt.host.exts.compiler_entries.imported_memo.get(name, memo_key) {
+            return Ok(hit.map_or_else(|| Obj::scalar(0), |entry| entry.ref_handle().to_owned()));
+        }
+        let mut immutable = true;
+        let found = if let Some(module) = lean_module_idx(rt, name)? {
+            if let Some((ir, exported)) = single_module_imported_entries(rt, current, env_ext, module)? {
+                ir.and_then(|entries| find_sorted(entries, name, sig)).or_else(|| {
+                    let entries = exported?;
+                    if ir.is_some_and(|other| other.same(entries)) { return None; }
+                    find_sorted(entries, name, sig)
+                })
+            } else {
+                // A materialized state can depend on this environment's record version.
+                immutable = false;
+                let ir = ir_state(rt, current, env_ext)?;
+                match module_entry(ir.ref_handle(), module, name, sig) {
+                    Some(entry) => Some(entry),
+                    None => {
+                        let exported = state(rt, env_ext, exts_version(checked_env.exts())?)?;
+                        module_entry(exported.ref_handle(), module, name, sig)
+                    }
+                }
             }
         } else {
-            let mut cacheable = true;
-            let result = if let Some(module) = lean_module_idx(rt, name)? {
-                let cached = rt.host.exts.compiler_entries.by_mod.get(&(ei, module)).copied();
-                let pair = if let Some(pair) = cached {
-                    Some(pair)
-                } else if let Some((ir_arr, exp_arr)) = single_module_imported_entries(rt, current, env_ext, module)? {
-                    let dedup_exp = match (ir_arr, exp_arr) {
-                        (Some(a), Some(b)) if a.same(b) => None,
-                        (_, b) => b,
-                    };
-                    let pair = (
-                        ir_arr.map(|a| rt.host.exts.compiler_entries.intern_array(a)),
-                        dedup_exp.map(|a| rt.host.exts.compiler_entries.intern_array(a)),
-                    );
-                    rt.host.exts.compiler_entries.by_mod.insert((ei, module), pair);
-                    Some(pair)
-                } else {
-                    cacheable = false;
-                    None
-                };
-                if let Some((ir_id, exp_id)) = pair {
-                    let found = ir_id.and_then(|id| rt.host.exts.compiler_entries.find_by_id(id, name, sig))
-                        .or_else(|| exp_id.and_then(|id| rt.host.exts.compiler_entries.find_by_id(id, name, sig)));
-                    found.map(some_obj)
-                } else {
-                    let ir = ir_state(rt, current, env_ext)?;
-                    match module_entry(rt, ir.ref_handle(), module, name, sig) {
-                        Some(entry) => Some(some_obj(entry)),
-                        None => {
-                            let exported = exts_version(checked_env.exts())?;
-                            let imported = state(rt, env_ext, exported)?;
-                            module_entry(rt, imported.ref_handle(), module, name, sig).map(some_obj)
-                        }
-                    }
-                }
-            } else {
-                None
-            };
-            if cacheable {
-                rt.host.exts.compiler_entries.imported_memo.insert(
-                    name,
-                    memo_key,
-                    result.as_ref().map(|o| State::from(o.clone())),
-                );
-            }
-            match result {
-                Some(some_entry) => return Ok(Some(some_entry)),
-                None => Obj::scalar(0),
-            }
-        }
-    } else {
-        let imported_entry = |rt: &mut Rt<H<C>>| -> R<Obj> {
-            if let Some(module) = lean_module_idx(rt, name)? {
-                let current = rt.elab().module;
-                if rt.host.exts.compiler_entries.mod_key != Some(current) {
-                    rt.host.exts.compiler_entries.clear_module_cache();
-                    rt.host.exts.compiler_entries.mod_key = Some(current);
-                }
-                let cached = rt.host.exts.compiler_entries.by_mod.get(&(ei, module)).copied();
-                let pair = if let Some(pair) = cached {
-                    Some(pair)
-                } else if let Some((ir_arr, exp_arr)) = single_module_imported_entries(rt, current, env_ext, module)? {
-                    let dedup_exp = match (ir_arr, exp_arr) {
-                        (Some(a), Some(b)) if a.same(b) => None,
-                        (_, b) => b,
-                    };
-                    let pair = (
-                        ir_arr.map(|a| rt.host.exts.compiler_entries.intern_array(a)),
-                        dedup_exp.map(|a| rt.host.exts.compiler_entries.intern_array(a)),
-                    );
-                    rt.host.exts.compiler_entries.by_mod.insert((ei, module), pair);
-                    Some(pair)
-                } else {
-                    None
-                };
-                let found = if let Some((ir_id, exp_id)) = pair {
-                    ir_id.and_then(|id| rt.host.exts.compiler_entries.find_by_id(id, name, sig))
-                        .or_else(|| exp_id.and_then(|id| rt.host.exts.compiler_entries.find_by_id(id, name, sig)))
-                } else {
-                    let ir = ir_state(rt, current, env_ext)?;
-                    match module_entry(rt, ir.ref_handle(), module, name, sig) {
-                        Some(entry) => Some(entry),
-                        None => {
-                            let exported = exts_version(checked_env.exts())?;
-                            let imported = state(rt, env_ext, exported)?;
-                            module_entry(rt, imported.ref_handle(), module, name, sig)
-                        }
-                    }
-                };
-                if let Some(entry) = found {
-                    return Ok(some_obj(entry));
-                }
-            }
-            Ok(Obj::scalar(0))
+            None
         };
+        let result = found.map(some_obj);
+        if use_memo && immutable {
+            rt.host.exts.compiler_entries.imported_memo.insert(
+                name, memo_key, result.as_ref().map(|entry| State::of(entry.borrow())),
+            );
+        }
+        Ok(result.unwrap_or_else(|| Obj::scalar(0)))
+    };
+    let imported = if use_memo {
+        imported_entry(rt)?
+    } else {
         kept_query(rt, checked_env, kind, ext, name, 0, 0, |rt| imported_entry(rt).map(Some), imported_entry)?
     };
     if !imported.borrow().is_scalar() { return Ok(Some(imported)); }
@@ -938,12 +808,15 @@ mod tests {
                             let Src::Image(image) = src else { continue };
                             let entries = modules.array_get(i);
                             if entries.array_size() == 0 { continue; }
-                            let entry = entries.array_get(0);
-                            let signature = if sig { entry } else { entry.field(0) };
-                            let name = signature.field(0);
-                            rt.host.exts.extra_owners.insert(NameKey::from_any(name), *image as usize);
-                            names.push((name.to_owned(), Some(entry.to_owned())));
-                            if names.len() >= 40 { break; }
+                            let len = entries.array_size();
+                            for index in [0, len / 2, len - 1] {
+                                let entry = entries.array_get(index);
+                                let signature = if sig { entry } else { entry.field(0) };
+                                let name = signature.field(0);
+                                rt.host.exts.extra_owners.insert(NameKey::from_any(name), *image as usize);
+                                names.push((name.to_owned(), Some(entry.to_owned())));
+                            }
+                            if names.len() >= 120 { break; }
                         }
                     }
                     assert!(!names.is_empty(), "{ext_name}");
