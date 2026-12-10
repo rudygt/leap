@@ -3342,6 +3342,7 @@ pub fn absorb_learned<C: Core>(e: &mut Elab<C>, learned: &[lean_rt::learned::Lea
 /// Count the images and mapped build regions a lane's process inherited from its zygote, for [`save_learned`]: its first
 /// step after the fork, before it maps any of its own. Both only grow, so the first ones are the inherited ones.
 pub fn note_inherited_images() {
+    Meta::<crate::meta::Meta>::rebox_for_lane();
     let Some(meta) = Meta::<crate::meta::Meta>::enter_alone() else { return };
     INHERITED.set((meta.rt.host.im.modules().len(), meta.rt.host.exts.mapped_build_regions().len()));
     if INHERITED_EXTERNS.get() == usize::MAX - 1 {

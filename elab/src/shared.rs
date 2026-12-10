@@ -46,9 +46,17 @@ impl<T: Clone + 'static> Clone for Shared<T> {
     #[inline(always)]
     fn clone(&self) -> Self {
         match self {
-            Self::Live(rc) => Self::Live(rc.clone()),
+            Self::Live(rc) => {
+                if leap_sys::allocator::zygote_routing() {
+                    let _shared = leap_sys::allocator::enter_zygote_shared();
+                    Self::Zygote(Box::new((**rc).clone()), leap_sys::allocator::publish_epoch())
+                } else {
+                    Self::Live(rc.clone())
+                }
+            }
             Self::Zygote(b, _) => {
                 if in_zygote_mode() {
+                    let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
                     Self::Zygote(Box::new((**b).clone()), leap_sys::allocator::publish_epoch())
                 } else {
                     Self::Live(Rc::new((**b).clone()))
@@ -296,7 +304,7 @@ impl<T: 'static> Shared<T> {
     /// Return a mutable reference only if this is a uniquely owned handle (never clones or mutates `Frozen`).
     #[inline]
     pub fn is_stale_zygote(&self) -> bool {
-        matches!(self, Self::Zygote(_, ep) if leap_sys::allocator::in_publish_mode() && *ep < leap_sys::allocator::publish_epoch())
+        matches!(self, Self::Zygote(_, ep) if leap_sys::allocator::zygote_routing() && *ep < leap_sys::allocator::publish_epoch())
     }
 
     #[inline]
@@ -312,7 +320,7 @@ impl<T: 'static> Shared<T> {
         match self {
             Self::Live(rc) => Rc::get_mut(rc),
             Self::Zygote(b, ep) => {
-                if leap_sys::allocator::in_publish_mode() && *ep < leap_sys::allocator::publish_epoch() {
+                if leap_sys::allocator::zygote_routing() && *ep < leap_sys::allocator::publish_epoch() {
                     None
                 } else {
                     Some(&mut **b)
@@ -357,6 +365,7 @@ impl<T: Clone + 'static> DerefMut for Shared<T> {
     fn deref_mut(&mut self) -> &mut T {
         if let Self::Frozen(r) = self {
             *self = if in_zygote_mode() {
+                let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
                 let p0 = leap_sys::allocator::pub_used_bytes();
                 let b = Box::new((*r).clone());
                 let p1 = leap_sys::allocator::pub_used_bytes();
@@ -371,9 +380,10 @@ impl<T: Clone + 'static> DerefMut for Shared<T> {
         match self {
             Self::Live(rc) => Rc::make_mut(rc),
             Self::Zygote(b, ep) => {
-                if leap_sys::allocator::in_publish_mode() {
+                if leap_sys::allocator::zygote_routing() {
                     let cur = leap_sys::allocator::publish_epoch();
                     if *ep < cur {
+                        let _shared = leap_sys::allocator::enter_zygote_shared();
                         let p0 = leap_sys::allocator::pub_used_bytes();
                         let fresh = Box::new((**b).clone());
                         let p1 = leap_sys::allocator::pub_used_bytes();
@@ -1538,6 +1548,39 @@ mod tests {
                 }
             }
         }
+        // Fable 2.4 regression: mutating a stale Shared::Zygote OUTSIDE in_publish_mode() (under
+        // private mode) must still copy onto pub_arena rather than mutating the sealed box in place.
+        let mut s = Shared::from(vec![1u32, 2, 3]);
+        let old_ptr = (&*s as *const Vec<u32>) as usize;
+        leap_sys::allocator::seal_publish_for_fork();
+        {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            assert!(!leap_sys::allocator::in_publish_mode());
+            assert!(s.is_stale_zygote());
+            assert!(s.unique_mut().is_none());
+            s.push(4);
+            let new_ptr = (&*s as *const Vec<u32>) as usize;
+            assert_ne!(new_ptr, old_ptr, "stale Shared::Zygote mutated in place outside publish mode");
+            assert!(leap_sys::allocator::is_pub_ptr(new_ptr as *const u8), "new copy must live in pub_arena");
+            assert!(!leap_sys::allocator::is_priv_ptr(new_ptr as *const u8));
+        }
+        // FrozenVec SparseOv regression: updates across multiple epochs preserve untouched chunks
+        // and reflect all updates accurately.
+        let mut fv: FrozenVec<u32> = (0..300u32).collect();
+        fv.freeze();
+        *fv.get_mut(5).unwrap() = 500;
+        *fv.get_mut(200).unwrap() = 2000;
+        leap_sys::allocator::seal_publish_for_fork();
+        *fv.get_mut(10).unwrap() = 1000;
+        *fv.get_mut(200).unwrap() = 2001;
+        leap_sys::allocator::seal_publish_for_fork();
+        *fv.get_mut(299).unwrap() = 2999;
+        assert_eq!(fv[0], 0);
+        assert_eq!(fv[5], 500);
+        assert_eq!(fv[10], 1000);
+        assert_eq!(fv[199], 199);
+        assert_eq!(fv[200], 2001);
+        assert_eq!(fv[299], 2999);
     }
 
     #[test]
@@ -2519,13 +2562,152 @@ impl<'de, K: Eq + std::hash::Hash + Clone + serde::Deserialize<'de> + 'static, S
     }
 }
 
+/// Two-level radix sparse chunk overlay for [`FrozenVec`]'s post-base zygote overrides.
+/// Frozen 64-entry chunks from earlier epochs live as `&'static [Option<T>]` slices under a
+/// 64-slot directory slice, so updating elements in a new epoch copies only the touched chunks
+/// and their parent directory slice instead of cloning the whole override map.
+struct SparseOv<T: Clone + 'static> {
+    dirs: &'static [Option<&'static [Option<&'static [Option<T>]>]>],
+    open: Shared<rustc_hash::FxHashMap<usize, Vec<Option<T>>>>,
+    epoch: u64,
+    non_empty: bool,
+}
+
+impl<T: Clone + 'static> Clone for SparseOv<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            dirs: self.dirs,
+            open: self.open.clone(),
+            epoch: self.epoch,
+            non_empty: self.non_empty,
+        }
+    }
+}
+
+impl<T: Clone + 'static> Default for SparseOv<T> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            dirs: &[],
+            open: Shared::from(rustc_hash::FxHashMap::default()),
+            epoch: leap_sys::allocator::publish_epoch(),
+            non_empty: false,
+        }
+    }
+}
+
+impl<T: Clone + 'static> SparseOv<T> {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        !self.non_empty
+    }
+
+    #[inline]
+    fn frozen_chunk(&self, c: usize) -> Option<&'static [Option<T>]> {
+        self.dirs.get(c >> 6)?.as_ref()?.get(c & 63).copied().flatten()
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> Option<&T> {
+        if !self.non_empty {
+            return None;
+        }
+        let c = i >> 6;
+        let off = i & 63;
+        if !self.open.is_empty()
+            && let Some(ch) = self.open.get(&c)
+        {
+            return ch[off].as_ref();
+        }
+        self.frozen_chunk(c)?.get(off)?.as_ref()
+    }
+
+    fn promote_epoch(&mut self) {
+        if !leap_sys::allocator::zygote_routing() {
+            return;
+        }
+        let cur = leap_sys::allocator::publish_epoch();
+        if self.epoch >= cur {
+            return;
+        }
+        if !self.open.is_empty() {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            let old_open = std::mem::replace(&mut self.open, Shared::from(rustc_hash::FxHashMap::default()));
+            let mut max_dir = self.dirs.len();
+            let mut by_dir: rustc_hash::FxHashMap<usize, Vec<(usize, &'static [Option<T>])>> = Default::default();
+            for (&c, ch) in old_open.iter() {
+                let d = c >> 6;
+                if d + 1 > max_dir {
+                    max_dir = d + 1;
+                }
+                let leaked: &'static [Option<T>] = Box::leak(ch.clone().into_boxed_slice());
+                by_dir.entry(d).or_default().push((c & 63, leaked));
+            }
+            std::mem::forget(old_open);
+            let mut new_dirs: Vec<Option<&'static [Option<&'static [Option<T>]>]>> = Vec::with_capacity(max_dir);
+            new_dirs.extend_from_slice(self.dirs);
+            new_dirs.resize(max_dir, None);
+            for (d, updates) in by_dir {
+                let mut dir_slots: Vec<Option<&'static [Option<T>]>> = match new_dirs[d] {
+                    Some(prev) => prev.to_vec(),
+                    None => vec![None; 64],
+                };
+                for (slot, chunk) in updates {
+                    dir_slots[slot] = Some(chunk);
+                }
+                new_dirs[d] = Some(Box::leak(dir_slots.into_boxed_slice()));
+            }
+            self.dirs = Box::leak(new_dirs.into_boxed_slice());
+        }
+        self.epoch = cur;
+    }
+
+    fn insert(&mut self, i: usize, value: T) {
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        self.promote_epoch();
+        let c = i >> 6;
+        let off = i & 63;
+        let frozen = self.frozen_chunk(c);
+        let open = self.open.make_mut();
+        let ch = open.entry(c).or_insert_with(|| match frozen {
+            Some(prev) => prev.to_vec(),
+            None => vec![None; 64],
+        });
+        ch[off] = Some(value);
+        self.non_empty = true;
+    }
+
+    fn get_mut_or_seed(&mut self, i: usize, seed: impl FnOnce() -> Option<T>) -> Option<&mut T> {
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        self.promote_epoch();
+        let c = i >> 6;
+        let off = i & 63;
+        let frozen = self.frozen_chunk(c);
+        let open = self.open.make_mut();
+        let ch = open.entry(c).or_insert_with(|| match frozen {
+            Some(prev) => prev.to_vec(),
+            None => vec![None; 64],
+        });
+        if ch[off].is_none() {
+            ch[off] = Some(seed()?);
+        }
+        self.non_empty = true;
+        ch[off].as_mut()
+    }
+
+    fn layer_for_lane(&mut self) {
+        self.open.freeze_in_lane();
+    }
+}
+
 /// Persistent indexed vector backed by an optional frozen base slice, optional post-base zygote
-/// append tail + overrides (mutated in-place in the zygote and frozen in forked lanes), and an
-/// `Option<im::HashMap>` lane overlay.
+/// append tail + chunked sparse overrides (mutated in-place in the current epoch and frozen in
+/// forked lanes), and an `Option<im::HashMap>` lane overlay.
 pub struct FrozenVec<T: Clone + 'static> {
     base: Option<&'static [T]>,
     zygote_tail: Option<AppendVec<T>>,
-    zygote_ov: Option<Shared<rustc_hash::FxHashMap<usize, T>>>,
+    zygote_ov: Option<SparseOv<T>>,
     overlay: Option<im::HashMap<usize, T, rustc_hash::FxBuildHasher>>,
     len: usize,
 }
@@ -2570,7 +2752,7 @@ impl<T: Clone + 'static> FrozenVec<T> {
             return self.zygote_tail.as_ref().and_then(|z| z.get(i - bl));
         }
         if let Some(ov) = &self.zygote_ov
-            && let Some(v) = ov.get(&i)
+            && let Some(v) = ov.get(i)
         {
             return Some(v);
         }
@@ -2600,9 +2782,7 @@ impl<T: Clone + 'static> FrozenVec<T> {
                 }
                 for (&i, v) in ov.iter() {
                     if i < bl {
-                        self.zygote_ov.get_or_insert_with(|| Shared::from(rustc_hash::FxHashMap::default()))
-                            .make_mut()
-                            .insert(i, v.clone());
+                        self.zygote_ov.get_or_insert_with(SparseOv::default).insert(i, v.clone());
                     } else if i < tail_end {
                         if let Some(t) = self.zygote_tail.as_mut() {
                             t[i - bl] = v.clone();
@@ -2638,12 +2818,8 @@ impl<T: Clone + 'static> FrozenVec<T> {
                 return self.zygote_tail.as_mut().and_then(|z| z.get_mut(i - bl));
             }
             let base = self.base;
-            let zov = self.zygote_ov.get_or_insert_with(|| Shared::from(rustc_hash::FxHashMap::default())).make_mut();
-            if !zov.contains_key(&i) {
-                let v = base.and_then(|b| b.get(i))?.clone();
-                zov.insert(i, v);
-            }
-            return zov.get_mut(&i);
+            let zov = self.zygote_ov.get_or_insert_with(SparseOv::default);
+            return zov.get_mut_or_seed(i, || base.and_then(|b| b.get(i)).cloned());
         }
         let seeded = if self.overlay.as_ref().is_some_and(|ov| ov.contains_key(&i)) {
             None
@@ -2664,7 +2840,7 @@ impl<T: Clone + 'static> FrozenVec<T> {
             z.layer_for_lane();
         }
         if let Some(z) = &mut self.zygote_ov {
-            z.freeze_in_lane();
+            z.layer_for_lane();
         }
     }
     pub fn freeze(&mut self) {

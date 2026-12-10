@@ -515,6 +515,12 @@ impl Parsers {
         }
     }
 
+    /// Pre-initialize parser eval builtins before `freeze_base()` so post-freeze zygote evals never
+    /// write to the pre-freeze `OnceCell<Builtins>` page.
+    pub fn init_builtins(&self, names: &mut crate::name::Names) {
+        self.memo.init_builtins(names);
+    }
+
     /// Freeze base parser tables in the zygote so post-base installs write only to `zygote` overlays.
     pub fn freeze_base(&mut self) {
         self.in_zygote = true;

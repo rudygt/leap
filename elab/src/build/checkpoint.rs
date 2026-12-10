@@ -790,6 +790,7 @@ impl<'a> Zygote<'a> {
                 m.layer_for_lane();
             }
             cx.export.layer_for_lane();
+            cx.ps.init_builtins(&mut cx.e.m.st().names);
             cx.ps.rebox_for_lane();
             cx.ps.freeze_base();
             crate::parse::tokens::TokenStr::layer_for_lane();

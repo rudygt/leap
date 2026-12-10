@@ -33,6 +33,7 @@ impl lean_rt::containers::ExternalKind for View {
 
 impl Drop for View {
     fn drop(&mut self) {
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
         let mut retired = self.retired.borrow_mut();
         if let Some(consts) = self.consts.take() { retired.push(State::from(consts)); }
         if let Some(base) = self.base.take() { retired.push(State::from(base)); }
@@ -73,7 +74,10 @@ pub(super) fn async_consts_map(exts: &mut Exts, consts: Ref<'_>, previous: Ref<'
             retired: exts.retired_objects.clone(),
         };
         let o = Obj::<lean_rt::containers::External<View>>::new(view).erase();
-        exts.async_views.push(State::of(o.borrow()));
+        {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            exts.async_views.push(State::of(o.borrow()));
+        }
         o
     });
     Obj::ctor(0, levels, 0)
