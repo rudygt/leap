@@ -1815,12 +1815,11 @@ impl<'a> SimpRunner<'a> {
         }
     }
 
-    fn attach_code_decls<C: Core>(
+    fn attach_code_decls(
         &mut self,
-        rt: &mut Rt<MetaHost<C>>,
         decls: &[Obj<LcnfCodeDecl>],
         mut code: Obj<LcnfCode>,
-    ) -> R<Obj<LcnfCode>> {
+    ) -> Obj<LcnfCode> {
         for decl in decls.iter().rev() {
             match decl.borrow().view() {
                 LcnfCodeDeclView::Let(d) => {
@@ -1853,7 +1852,7 @@ impl<'a> SimpRunner<'a> {
                 _ => {}
             }
         }
-        Ok(code)
+        code
     }
 
     // ---- Subst & Normalization (translator = false) ----
@@ -3914,7 +3913,7 @@ impl<'a> SimpRunner<'a> {
                     let aux_fun = self.fun_decl_eta_expand_lean(rt, aux_fun)?;
                     let aux_fv = aux_fun.borrow().fvar_id().to_owned();
                     let nk = simp_k(self, rt, aux_fv)?;
-                    Ok(self.attach_code_decls(rt, &[Obj::<LcnfCodeDecl>::fun(aux_fun)], nk)?)
+                    Ok(self.attach_code_decls(&[Obj::<LcnfCodeDecl>::fun(aux_fun)], nk))
                 } else {
                     let jp_param = self.overlay.mk_aux_param(expected_ty, false);
                     let jp_p_fv = jp_param.borrow().fvar_id().to_owned();
@@ -4623,7 +4622,7 @@ impl<'a> SimpRunner<'a> {
                         self.mark_simplified();
                         let nk = self.simp_code(rt, k)?;
                         let decls: Vec<Obj<LcnfCodeDecl>> = arr.iter().map(|d| d.to_owned()).collect();
-                        return Ok(self.attach_code_decls(rt, &decls, nk)?);
+                        return Ok(self.attach_code_decls(&decls, nk));
                     }
                 }
                 if let Some(fun_decl) = self.eta_poly_app(rt, decl.borrow())? {
@@ -4649,7 +4648,7 @@ impl<'a> SimpRunner<'a> {
                     self.overlay.erase_let_id(decl.borrow().fvar_id());
                     self.mark_simplified();
                     let nk = self.simp_code(rt, k)?;
-                    return Ok(self.attach_code_decls(rt, &decls, nk)?);
+                    return Ok(self.attach_code_decls(&decls, nk));
                 }
                 let nk = self.simp_code(rt, k)?;
                 if self.used.contains(decl.borrow().fvar_id()) {
