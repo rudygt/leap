@@ -112,6 +112,15 @@ pub struct Environment {
     erased: Vec<Name>,
 }
 
+impl Environment {
+    /// Before the first fork: the equation tables frozen, so that a realization forked from this environment later
+    /// copies a reference rather than counting one on a page lanes map.
+    pub fn freeze_tables(&mut self) {
+        self.wf.freeze();
+        self.structural.freeze();
+    }
+}
+
 /// The native environment at a backtracking point. Metadata and module tables share their persistent roots;
 /// metavariable assignments and local contexts have their own checkpoints.
 pub struct Checkpoint {
@@ -318,6 +327,8 @@ impl Meta {
     }
 
     pub fn realization_environment(&mut self, imported: bool) -> Environment {
+        self.env.wf.publish();
+        self.env.structural.publish();
         let (mut visible, mut loaded) = (self.visible.clone(), self.loaded.clone());
         if imported && let Some(modules) = &self.modules && let Some(current) = modules.current {
             for set in [&mut visible, &mut loaded].into_iter().flatten() {
@@ -367,6 +378,8 @@ impl Meta {
     /// module's (`realization_environment(true)`). The root's import closure does not have the build's current module,
     /// whose constants and instances come after the import's.
     pub fn import_root_environment(&mut self, root: Name) -> Environment {
+        self.env.wf.publish();
+        self.env.structural.publish();
         let modules = self.modules.as_ref().expect("an import root without the build's modules");
         let r = modules.index(root).expect("an import root among the modules");
         let (visible, loaded) = (modules.visible(r), modules.loaded(r));
