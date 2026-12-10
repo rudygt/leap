@@ -834,7 +834,7 @@ pub(crate) unsafe extern "C" fn probe_jit_apply<H: Host>(
 ) -> u64 {
     if crate::jit_probe::edges::enabled() && !closure.borrow().is_scalar()
         && let Some((fid,arity,fixed))=closure.borrow().closure_info()
-        && n as usize+fixed >= arity
+        && n as usize+fixed == arity
         && matches!(unsafe { rt::<H>(ctx) }.entry[fid as usize], crate::interp::Entry::Ir(_))
     {
         crate::jit_probe::edges::transfer(3,fid as usize, || unsafe { n_apply::<H>(ctx,closure,args,n) })
