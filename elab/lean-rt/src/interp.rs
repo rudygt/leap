@@ -716,10 +716,10 @@ pub struct Functions<H: Host> {
     zygote_changed_bits: ChunkedOverlay<u64>,
     zygote_code: ChunkedOverlay<&'static Prog>,
     zygote_const_failed: ChunkedOverlay<bool>,
-    pub_changed: Vec<&'static FxHashMap<u32, Box<Fun<H>>>>,
+    pub_changed: Vec<std::mem::ManuallyDrop<Box<FxHashMap<u32, Box<Fun<H>>>>>>,
     zygote_changed: FxHashMap<u32, Box<Fun<H>>>,
     changed: FxHashMap<u32, Box<Fun<H>>>,
-    pub_added: Vec<&'static [Fun<H>]>,
+    pub_added: Vec<std::mem::ManuallyDrop<Box<[Fun<H>]>>>,
     pub_added_len: usize,
     zygote_added: Vec<Fun<H>>,
     added: Vec<Fun<H>>,
@@ -789,17 +789,19 @@ impl<H: Host> Functions<H> {
                 if self.changed.len() >= 64 {
                     let _shared = leap_sys::allocator::enter_zygote_shared();
                     let old_changed = std::mem::take(&mut self.changed);
-                    let mut fresh_layers = self.pub_changed.clone();
+                    let old_layers = std::mem::take(&mut self.pub_changed);
+                    let mut fresh_layers = Vec::with_capacity(old_layers.len() + 1);
+                    fresh_layers.extend(old_layers);
                     if fresh_layers.last().is_some_and(|top| top.len() <= old_changed.len()) {
                         let mut to_merge = {
                             let _priv = leap_sys::allocator::enter_zygote_private();
                             Vec::new()
                         };
                         let mut total = old_changed.len();
-                        while let Some(&top) = fresh_layers.last()
+                        while let Some(top) = fresh_layers.last()
                             && top.len() <= total
                         {
-                            fresh_layers.pop();
+                            let top = fresh_layers.pop().unwrap();
                             total += top.len();
                             let _priv = leap_sys::allocator::enter_zygote_private();
                             to_merge.push(top);
@@ -808,18 +810,17 @@ impl<H: Host> Functions<H> {
                         for (&k, v) in &old_changed {
                             merged.insert(k, v.clone());
                         }
-                        for top in to_merge {
-                            for (&k, v) in top {
+                        for top in &to_merge {
+                            for (&k, v) in top.iter() {
                                 merged.entry(k).or_insert_with(|| v.clone());
                             }
                         }
                         std::mem::forget(old_changed);
-                        fresh_layers.push(Box::leak(Box::new(merged)));
+                        fresh_layers.push(std::mem::ManuallyDrop::new(Box::new(merged)));
                     } else {
-                        fresh_layers.push(Box::leak(Box::new(old_changed)));
+                        fresh_layers.push(std::mem::ManuallyDrop::new(Box::new(old_changed)));
                     }
-                    let old_layers = std::mem::replace(&mut self.pub_changed, fresh_layers);
-                    std::mem::forget(old_layers);
+                    self.pub_changed = fresh_layers;
                 } else if self.changed.capacity() > 0 {
                     let _shared = leap_sys::allocator::enter_zygote_shared();
                     let fresh_changed = self.changed.clone();
@@ -841,11 +842,12 @@ impl<H: Host> Functions<H> {
                     fun.head.as_mut().unwrap().freeze_for_fork();
                 }
             }
-            let sealed: &'static [Fun<H>] = Box::leak(full.into_boxed_slice());
-            let mut fresh_pub = self.pub_added.clone();
+            let sealed = std::mem::ManuallyDrop::new(full.into_boxed_slice());
+            let old_pub = std::mem::take(&mut self.pub_added);
+            let mut fresh_pub = Vec::with_capacity(old_pub.len() + 1);
+            fresh_pub.extend(old_pub);
             fresh_pub.push(sealed);
-            let old_pub = std::mem::replace(&mut self.pub_added, fresh_pub);
-            std::mem::forget(old_pub);
+            self.pub_added = fresh_pub;
             self.pub_added_len += 64;
         }
         self.added.push(fun);
@@ -1334,12 +1336,12 @@ pub(crate) const UNRESOLVED: u32 = u32::MAX;
 /// zygote after freezing the base nor forked lanes ever dirty inherited pages.
 struct EntryTable<H: Host> {
     base: Vec<Entry<H>>,
-    pub_own: Vec<&'static [Entry<H>]>,
+    pub_own: Vec<std::mem::ManuallyDrop<Box<[Entry<H>]>>>,
     pub_own_len: usize,
     frozen_pub_own: usize,
     zygote_own: Vec<Entry<H>>,
     zygote_static: ChunkedOverlay<StaticEntry>,
-    pub_overrides: Vec<&'static FxHashMap<u32, Entry<H>>>,
+    pub_overrides: Vec<std::mem::ManuallyDrop<Box<FxHashMap<u32, Entry<H>>>>>,
     zygote_overrides: FxHashMap<u32, Entry<H>>,
     zygote_overridden_non_slow: bool,
     own: Vec<Entry<H>>,
@@ -1391,17 +1393,19 @@ impl<H: Host> EntryTable<H> {
                 if self.overrides.len() >= 64 {
                     let _shared = leap_sys::allocator::enter_zygote_shared();
                     let old_ov = std::mem::take(&mut self.overrides);
-                    let mut fresh_layers = self.pub_overrides.clone();
+                    let old_layers = std::mem::take(&mut self.pub_overrides);
+                    let mut fresh_layers = Vec::with_capacity(old_layers.len() + 1);
+                    fresh_layers.extend(old_layers);
                     if fresh_layers.last().is_some_and(|top| top.len() <= old_ov.len()) {
                         let mut to_merge = {
                             let _priv = leap_sys::allocator::enter_zygote_private();
                             Vec::new()
                         };
                         let mut total = old_ov.len();
-                        while let Some(&top) = fresh_layers.last()
+                        while let Some(top) = fresh_layers.last()
                             && top.len() <= total
                         {
-                            fresh_layers.pop();
+                            let top = fresh_layers.pop().unwrap();
                             total += top.len();
                             let _priv = leap_sys::allocator::enter_zygote_private();
                             to_merge.push(top);
@@ -1410,18 +1414,17 @@ impl<H: Host> EntryTable<H> {
                         for (&k, &v) in &old_ov {
                             merged.insert(k, v);
                         }
-                        for top in to_merge {
-                            for (&k, &v) in top {
+                        for top in &to_merge {
+                            for (&k, &v) in top.iter() {
                                 merged.entry(k).or_insert(v);
                             }
                         }
                         std::mem::forget(old_ov);
-                        fresh_layers.push(Box::leak(Box::new(merged)));
+                        fresh_layers.push(std::mem::ManuallyDrop::new(Box::new(merged)));
                     } else {
-                        fresh_layers.push(Box::leak(Box::new(old_ov)));
+                        fresh_layers.push(std::mem::ManuallyDrop::new(Box::new(old_ov)));
                     }
-                    let old_layers = std::mem::replace(&mut self.pub_overrides, fresh_layers);
-                    std::mem::forget(old_layers);
+                    self.pub_overrides = fresh_layers;
                 } else if self.overrides.capacity() > 0 {
                     let _shared = leap_sys::allocator::enter_zygote_shared();
                     let fresh = self.overrides.clone();
@@ -1437,11 +1440,12 @@ impl<H: Host> EntryTable<H> {
         self.ensure_own_epoch();
         if !self.base.is_empty() && leap_sys::allocator::zygote_routing() && self.own.len() == 64 {
             let full = std::mem::take(&mut self.own);
-            let sealed: &'static [Entry<H>] = Box::leak(full.into_boxed_slice());
-            let mut fresh_pub = self.pub_own.clone();
+            let sealed = std::mem::ManuallyDrop::new(full.into_boxed_slice());
+            let old_pub = std::mem::take(&mut self.pub_own);
+            let mut fresh_pub = Vec::with_capacity(old_pub.len() + 1);
+            fresh_pub.extend(old_pub);
             fresh_pub.push(sealed);
-            let old_pub = std::mem::replace(&mut self.pub_own, fresh_pub);
-            std::mem::forget(old_pub);
+            self.pub_own = fresh_pub;
             self.pub_own_len += 64;
         }
         self.own.push(e);

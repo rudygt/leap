@@ -197,7 +197,7 @@ pub(crate) fn alloc_mode() -> u8 {
 
 /// Whether this process is a forked lane routing allocations through its own post-fork `lane_arena`.
 #[inline(always)]
-pub(crate) fn in_forked_lane() -> bool {
+pub fn in_forked_lane() -> bool {
     IN_FORKED_LANE.load(Ordering::Acquire)
 }
 

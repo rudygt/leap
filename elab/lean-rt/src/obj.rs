@@ -881,7 +881,7 @@ pub(crate) fn raw_alloc(sz: usize) -> O {
             }
             return h.cast();
         }
-        carve(f, 8 * c, use_priv)
+        carve_in(f, 8 * c, use_priv)
     })
 }
 
@@ -911,8 +911,14 @@ fn permanent_alloc(sz: usize) -> O {
     })
 }
 
+#[cfg(test)]
 #[cold]
-fn carve(f: &mut Free, sz: usize, use_priv: bool) -> O {
+fn carve(f: &mut Free, sz: usize) -> O {
+    carve_in(f, sz, false)
+}
+
+#[cold]
+fn carve_in(f: &mut Free, sz: usize, use_priv: bool) -> O {
     if f.chunk_size == 0 {
         f.chunk_size = CHUNK_LAYOUT.fetch_or(1, std::sync::atomic::Ordering::Relaxed) & !1;
     }

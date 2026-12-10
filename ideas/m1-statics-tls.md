@@ -2,9 +2,9 @@
 
 Exhaustive classification of every mutable `static`, `thread_local!`, C `static`, and C `_Thread_local` across `elab/` (`lean-native`, `lean-rt`, `leap-sys`, `elab/src`), including entries quiet in sampled builds. Every entry is assigned one of the three M2a owners (`frozen base`, `module-local state`, or `synchronized process-wide state`).
 
-- **Total classified entries:** 196 (0 unclassified)
-- **By declaration kind:** 99 Rust `static`, 90 Rust `thread_local!`, 6 C `static`, 1 C `_Thread_local`
-- **By M2a owner:** 55 `frozen base`, 72 `module-local state`, 69 `synchronized process-wide state`
+- **Total classified entries:** 198 (0 unclassified)
+- **By declaration kind:** 101 Rust `static`, 90 Rust `thread_local!`, 6 C `static`, 1 C `_Thread_local`
+- **By M2a owner:** 56 `frozen base`, 72 `module-local state`, 70 `synchronized process-wide state`
 
 ## Critical M2a Ownership Transitions
 
@@ -98,6 +98,7 @@ These entries work under `fork()` only because `fork()` duplicates the main thre
 | `elab/leap-sys/src/allocator.rs:59` | `static` | `PUB_SIZE` | zygote freeze_base (once) | shared AtomicUsize | **frozen base** | Rust mirror of pub_end - pub_base |
 | `elab/leap-sys/src/allocator.rs:60` | `static` | `LANE_BASE` | lane after_fork | retired in M2a | **frozen base** | Rust mirror of post-fork lane_base |
 | `elab/leap-sys/src/allocator.rs:61` | `static` | `LANE_SIZE` | lane after_fork | retired in M2a | **frozen base** | Rust mirror of post-fork lane_end - lane_base |
+| `elab/leap-sys/src/allocator.rs:384` | `static` | `RAW_THREADS` | lane raw pthread spawn/join (Tracker, blocking I/O) | shared Mutex<Vec<Option<Box<dyn FnOnce>>>> | **synchronized process-wide state** | Closure handoff table for raw pthreads bypassing std::thread GUARD_PAGE_RANGES; untouched pre-freeze so lane buffer allocates in lane_arena |
 | `elab/leap-sys/src/mmap.rs:1094` | `static` | `ONCE` | once before first fork (MADV_COLLAPSE) | shared Once | **frozen base** | One-time huge-page collapse of base heaps |
 | `elab/leap-sys/src/perf.rs:117` | `tls` | `OWN` | first perf counter open per thread | None (lazily opened) | **module-local state** | Per-thread perf_event_open fd |
 | `elab/leap-sys/src/process.rs:363` | `static` | `ACTIVE_CHILD_PGID` | child spawn/wait | shared AtomicI32 | **synchronized process-wide state** | Active child process group for signal forwarding |
@@ -174,6 +175,7 @@ These entries work under `fork()` only because `fork()` duplicates the main thre
 | `elab/src/env.rs:821` | `tls` | `LANE_MAPPED_SLICES` | lane lazy artifact slice mapping | empty FxHashMap (or sync cache in M2a) | **module-local state** | Per-thread cache of mapped artifact slices |
 | `elab/src/env.rs:822` | `tls` | `LANE_MAPPED_LAYOUTS` | lane lazy const-section layout decode | empty FxHashMap (or sync cache in M2a) | **module-local state** | Per-thread cache of decoded const-section layouts |
 | `elab/src/env.rs:2521` | `static` | `SERIAL` | Env creation/clone serials | shared AtomicU64 | **synchronized process-wide state** | Monotonic Env serial number |
+| `elab/src/elab/lean_meta/env.rs:9484` | `static` | `NO_REGION_PACK` | once on first read (cached env var) | shared OnceLock<bool> | **frozen base** | Cached LEAP_NO_REGION_PACK check; avoids repeated std::env mutex writes in zygote |
 | `elab/src/info.rs:130` | `static` | `NEXT` | InfoTree node IDs | shared AtomicU64 | **synchronized process-wide state** | Monotonic info-tree ID |
 | `elab/src/instr.rs:30` | `tls` | `FD` | lane after_fork + perf counter read | CounterSlot::default() | **module-local state** | Per-thread instruction perf counter fd |
 | `elab/src/instr.rs:32` | `tls` | `FD_THREADS` | lane after_fork + perf counter read | CounterSlot::default() | **module-local state** | Per-thread + children instruction perf counter |
