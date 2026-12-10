@@ -256,4 +256,31 @@ mod tests {
             assert!(error.0.contains(FOLD), "{}", error.0);
         });
     }
+    #[test]
+    #[ignore = "requires LEAP_LEAN_PATH and the Aesop build in LEAP_VERIFY_LIB"]
+    fn unknown_fvars_match_aesop_on_engine_and_lean_terms() {
+        with_dependency("Aesop.RuleTac.GoalDiff", |rt| {
+            let visit = rt.find_str(AESOP_HAS_UNKNOWN_FVAR_NAME).unwrap();
+            assert!(rt.fns[visit as usize].host);
+            let name = Obj::<lean::Name>::of_str("goal.x");
+            let local = handles::undeclared_fvar(&mut rt.host, name.borrow());
+            let engine = handles::term(&mut rt.host, local);
+            let lean = handles::native_expr(rt, engine.borrow()).unwrap();
+            let closed = layer::terms::mk_bvar(rt, 0).unwrap();
+            let mixed = layer::terms::constructors::mk_app(rt, lean.clone(), engine.clone()).unwrap();
+            let empty = layer::state::lctx_empty_obj();
+            let populated = layer::state::lctx_mk_local_decl(
+                empty.clone(), name.clone(), name, closed.clone(), 0, 0,
+            );
+            for (ctx, has_local) in [(empty, false), (populated, true)] {
+                for (term, has_fvar) in [(&closed, false), (&engine, true), (&lean, true), (&mixed, true)] {
+                    let args = || vec![Value::Obj(ctx.clone().erase()), Value::Obj(term.clone().erase())];
+                    let expected = rt.call_ir_values_scalar(visit, args()).unwrap();
+                    assert_eq!(expected != 0, has_fvar && !has_local);
+                    assert_eq!(rt.call_values_scalar(visit, args()).unwrap(), expected);
+                }
+            }
+        });
+    }
+
 }
