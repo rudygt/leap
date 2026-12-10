@@ -49,7 +49,7 @@ impl<T: Clone + 'static> Clone for Shared<T> {
             Self::Live(rc) => {
                 if leap_sys::allocator::zygote_routing() {
                     let _shared = leap_sys::allocator::enter_zygote_shared();
-                    Self::Zygote(Box::new((**rc).clone()), leap_sys::allocator::publish_epoch())
+                    Self::Frozen(Box::leak(Box::new((**rc).clone())))
                 } else {
                     Self::Live(rc.clone())
                 }

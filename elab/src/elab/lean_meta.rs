@@ -3241,7 +3241,7 @@ fn reseat_meta_host_scratch<C: Core>(host: &mut MetaHost<C>, in_zygote: bool) {
         let old_ov = std::mem::take(&mut host.overlays);
         let old_su = host.smart_unfolding_cache.take();
         let old_cs = std::mem::replace(&mut host.core_state, std::rc::Rc::new(std::cell::RefCell::new(None)));
-        let old_ee = std::mem::take(&mut host.eval_envs);
+        let old_ee = std::mem::replace(&mut host.eval_envs, if in_zygote { Vec::with_capacity(8) } else { Vec::new() });
         let old_eeh = std::mem::take(&mut host.eval_envs_held);
         let old_tasks = std::mem::take(&mut host.tasks);
         let old_fmarks = std::mem::take(&mut host.fresh_marks);

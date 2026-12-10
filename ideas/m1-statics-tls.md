@@ -2,9 +2,9 @@
 
 Exhaustive classification of every mutable `static`, `thread_local!`, C `static`, and C `_Thread_local` across `elab/` (`lean-native`, `lean-rt`, `leap-sys`, `elab/src`), including entries quiet in sampled builds. Every entry is assigned one of the three M2a owners (`frozen base`, `module-local state`, or `synchronized process-wide state`).
 
-- **Total classified entries:** 200 (0 unclassified)
-- **By declaration kind:** 97 Rust `static`, 90 Rust `thread_local!`, 12 C `static`, 1 C `_Thread_local`
-- **By M2a owner:** 59 `frozen base`, 72 `module-local state`, 69 `synchronized process-wide state`
+- **Total classified entries:** 196 (0 unclassified)
+- **By declaration kind:** 99 Rust `static`, 90 Rust `thread_local!`, 6 C `static`, 1 C `_Thread_local`
+- **By M2a owner:** 55 `frozen base`, 72 `module-local state`, 69 `synchronized process-wide state`
 
 ## Critical M2a Ownership Transitions
 
@@ -80,28 +80,24 @@ These entries work under `fork()` only because `fork()` duplicates the main thre
 | `elab/lean-rt/src/tasks/mod.rs:974` | `tls` | `ALARMS` | IO.sleep timer arm/fire | empty FxHashMap | **module-local state** | Per-thread libuv sleep timers |
 | `elab/lean-rt/src/typed.rs:873` | `tls` | `SEEN` | tests only (#[cfg(test)]) | n/a (test-only) | **module-local state** | Test counter in typed::tests |
 | `elab/lean-rt/src/view.rs:680` | `static` | `TABLE` | none after first init | shared OnceLock<FxHashMap> | **frozen base** | Immutable Lean constructor layout table |
-| `elab/leap-sys/src/allocator.c:33` | `c-static` | `static mi_heap_t* fresh = NULL` | zygote freeze_base / lane after_fork | retired in M2a (standard per-thread mimalloc) | **synchronized process-wide state** | Process-wide fresh mimalloc heap after fork |
-| `elab/leap-sys/src/allocator.c:34` | `c-static` | `static mi_theap_t* shared_theap = NULL` | zygote freeze_base / lane after_fork | retired in M2a | **synchronized process-wide state** | Thread-heap pointer paired with fresh |
-| `elab/leap-sys/src/allocator.c:36` | `c-static` | `static mi_heap_t* prepared = NULL` | zygote prepare_child_heap / lane after_fork | retired in M2a | **frozen base** | Pre-built child arena heap (fork-only) |
-| `elab/leap-sys/src/allocator.c:39` | `c-static` | `static uintptr_t prepared_start = 0` | zygote prepare_child_heap | retired in M2a | **frozen base** | Prepared arena lower bound (fork-only) |
-| `elab/leap-sys/src/allocator.c:40` | `c-static` | `static uintptr_t prepared_end = 0` | zygote prepare_child_heap | retired in M2a | **frozen base** | Prepared arena upper bound (fork-only) |
-| `elab/leap-sys/src/allocator.c:45` | `c-static` | `static uintptr_t base_mi_lo[BASE_MI_MAX]` | zygote snapshot_base_arenas | frozen after freeze_base | **frozen base** | Base mimalloc VMA lower bounds to suppress dealloc |
-| `elab/leap-sys/src/allocator.c:46` | `c-static` | `static uintptr_t base_mi_hi[BASE_MI_MAX]` | zygote snapshot_base_arenas | frozen after freeze_base | **frozen base** | Base mimalloc VMA upper bounds to suppress dealloc |
-| `elab/leap-sys/src/allocator.c:47` | `c-static` | `static size_t base_mi_count = 0` | zygote snapshot_base_arenas | frozen after freeze_base | **frozen base** | Number of recorded base mimalloc VMAs |
-| `elab/leap-sys/src/allocator.c:76` | `c-static` | `static uintptr_t priv_base = 0` | zygote prepare_private_heap / lane after_fork | retired in M2a | **frozen base** | Zygote MADV_DONTFORK private arena base (cleared in lane) |
-| `elab/leap-sys/src/allocator.c:77` | `c-static` | `static uintptr_t priv_end = 0` | zygote prepare_private_heap / lane after_fork | retired in M2a | **frozen base** | Zygote MADV_DONTFORK private arena end (cleared in lane) |
-| `elab/leap-sys/src/allocator.c:88` | `c-static` | `static uintptr_t pub_base = 0` | zygote prepare_publish_arena | frozen after freeze_base | **frozen base** | Zygote append-only publish arena base |
-| `elab/leap-sys/src/allocator.c:89` | `c-static` | `static uintptr_t pub_end = 0` | zygote prepare_publish_arena | frozen after freeze_base | **frozen base** | Zygote append-only publish arena end |
-| `elab/leap-sys/src/allocator.c:96` | `c-tls` | `static _Thread_local uint8_t tls_mode = 0` | zygote mode guards (enter_zygote_private/shared) | 0 (default) | **module-local state** | Thread-local allocator mode selector (0=default, 1=priv, 2=pub) |
-| `elab/leap-sys/src/allocator.rs:48` | `static` | `BASE_FROZEN` | zygote freeze_base (once) | shared AtomicBool (true after freeze) | **frozen base** | Marks base frozen; lanes skip dealloc of base blocks |
-| `elab/leap-sys/src/allocator.rs:49` | `static` | `ZYGOTE_ROUTING` | zygote freeze_base / lane after_fork | false in worker threads / lanes | **frozen base** | Enables zygote pub/priv arena routing |
-| `elab/leap-sys/src/allocator.rs:50` | `static` | `IN_FORKED_LANE` | lane after_fork | retired in M2a | **frozen base** | Marks forked child lane process |
-| `elab/leap-sys/src/allocator.rs:51` | `static` | `PRIV_BASE` | zygote freeze_base / lane after_fork | 0 in lane | **frozen base** | Rust mirror of priv_base |
-| `elab/leap-sys/src/allocator.rs:52` | `static` | `PRIV_SIZE` | zygote freeze_base / lane after_fork | 0 in lane | **frozen base** | Rust mirror of priv_end - priv_base |
-| `elab/leap-sys/src/allocator.rs:53` | `static` | `OLD_PRIV_BASE` | lane after_fork | retired in M2a | **frozen base** | Recorded pre-fork priv_base for PROT_NONE/root-check verification |
-| `elab/leap-sys/src/allocator.rs:54` | `static` | `OLD_PRIV_END` | lane after_fork | retired in M2a | **frozen base** | Recorded pre-fork priv_end for PROT_NONE/root-check verification |
-| `elab/leap-sys/src/allocator.rs:55` | `static` | `PUB_BASE` | zygote freeze_base (once) | shared AtomicUsize | **frozen base** | Rust mirror of pub_base |
-| `elab/leap-sys/src/allocator.rs:56` | `static` | `PUB_SIZE` | zygote freeze_base (once) | shared AtomicUsize | **frozen base** | Rust mirror of pub_end - pub_base |
+| `elab/leap-sys/src/allocator.c:57` | `c-static` | `static uintptr_t priv_base = 0` | zygote prepare_private_heap / lane after_fork | retired in M2a | **frozen base** | Zygote MADV_DONTFORK private arena base (cleared in lane) |
+| `elab/leap-sys/src/allocator.c:58` | `c-static` | `static uintptr_t priv_end = 0` | zygote prepare_private_heap / lane after_fork | retired in M2a | **frozen base** | Zygote MADV_DONTFORK private arena end (cleared in lane) |
+| `elab/leap-sys/src/allocator.c:59` | `c-static` | `static uintptr_t lane_base = 0` | lane after_fork | retired in M2a | **frozen base** | Post-fork self-contained lane slab arena base |
+| `elab/leap-sys/src/allocator.c:60` | `c-static` | `static uintptr_t lane_end = 0` | lane after_fork | retired in M2a | **frozen base** | Post-fork self-contained lane slab arena end |
+| `elab/leap-sys/src/allocator.c:61` | `c-static` | `static uintptr_t pub_base = 0` | zygote prepare_publish_arena | frozen after freeze_base | **frozen base** | Zygote append-only publish arena base |
+| `elab/leap-sys/src/allocator.c:62` | `c-static` | `static uintptr_t pub_end = 0` | zygote prepare_publish_arena | frozen after freeze_base | **frozen base** | Zygote append-only publish arena end |
+| `elab/leap-sys/src/allocator.c:69` | `c-tls` | `static _Thread_local uint8_t tls_mode = 0` | zygote mode guards (enter_zygote_private/shared) | 0 (default) | **module-local state** | Thread-local allocator mode selector (0=default, 1=priv, 2=pub) |
+| `elab/leap-sys/src/allocator.rs:51` | `static` | `BASE_FROZEN` | zygote freeze_base (once) | shared AtomicBool (true after freeze) | **frozen base** | Marks base frozen; lanes route to post-fork `lane_arena` |
+| `elab/leap-sys/src/allocator.rs:52` | `static` | `ZYGOTE_ROUTING` | zygote freeze_base / lane after_fork | false in worker threads / lanes | **frozen base** | Enables zygote pub/priv arena routing |
+| `elab/leap-sys/src/allocator.rs:53` | `static` | `IN_FORKED_LANE` | lane after_fork | retired in M2a | **frozen base** | Marks forked child lane process |
+| `elab/leap-sys/src/allocator.rs:54` | `static` | `PRIV_BASE` | zygote freeze_base / lane after_fork | 0 in lane | **frozen base** | Rust mirror of priv_base |
+| `elab/leap-sys/src/allocator.rs:55` | `static` | `PRIV_SIZE` | zygote freeze_base / lane after_fork | 0 in lane | **frozen base** | Rust mirror of priv_end - priv_base |
+| `elab/leap-sys/src/allocator.rs:56` | `static` | `OLD_PRIV_BASE` | lane after_fork | retired in M2a | **frozen base** | Recorded pre-fork priv_base for PROT_NONE/root-check verification |
+| `elab/leap-sys/src/allocator.rs:57` | `static` | `OLD_PRIV_END` | lane after_fork | retired in M2a | **frozen base** | Recorded pre-fork priv_end for PROT_NONE/root-check verification |
+| `elab/leap-sys/src/allocator.rs:58` | `static` | `PUB_BASE` | zygote freeze_base (once) | shared AtomicUsize | **frozen base** | Rust mirror of pub_base |
+| `elab/leap-sys/src/allocator.rs:59` | `static` | `PUB_SIZE` | zygote freeze_base (once) | shared AtomicUsize | **frozen base** | Rust mirror of pub_end - pub_base |
+| `elab/leap-sys/src/allocator.rs:60` | `static` | `LANE_BASE` | lane after_fork | retired in M2a | **frozen base** | Rust mirror of post-fork lane_base |
+| `elab/leap-sys/src/allocator.rs:61` | `static` | `LANE_SIZE` | lane after_fork | retired in M2a | **frozen base** | Rust mirror of post-fork lane_end - lane_base |
 | `elab/leap-sys/src/mmap.rs:1094` | `static` | `ONCE` | once before first fork (MADV_COLLAPSE) | shared Once | **frozen base** | One-time huge-page collapse of base heaps |
 | `elab/leap-sys/src/perf.rs:117` | `tls` | `OWN` | first perf counter open per thread | None (lazily opened) | **module-local state** | Per-thread perf_event_open fd |
 | `elab/leap-sys/src/process.rs:363` | `static` | `ACTIVE_CHILD_PGID` | child spawn/wait | shared AtomicI32 | **synchronized process-wide state** | Active child process group for signal forwarding |

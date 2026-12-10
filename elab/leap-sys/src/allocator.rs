@@ -5,8 +5,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 // SAFETY: these take no pointers and are defined by `allocator.c` and `libmimalloc-sys`.
 unsafe extern "C" {
     safe fn leap_configure_build_allocator();
-    safe fn leap_allocator_fresh_heap();
-    safe fn leap_allocator_prepare_child_heap();
     safe fn leap_allocator_prepare_private_heap();
     safe fn leap_allocator_prepare_publish_arena();
     safe fn leap_allocator_seal_publish_for_fork();
@@ -20,6 +18,13 @@ unsafe extern "C" {
     safe fn leap_allocator_priv_alloc(size: usize, align: usize) -> *mut u8;
     safe fn leap_allocator_priv_zalloc(size: usize, align: usize) -> *mut u8;
     safe fn leap_allocator_priv_free(addr: usize);
+    safe fn leap_allocator_priv_realloc(ptr: *mut u8, old_size: usize, new_size: usize, align: usize) -> *mut u8;
+    safe fn leap_allocator_lane_alloc(size: usize, align: usize) -> *mut u8;
+    safe fn leap_allocator_lane_zalloc(size: usize, align: usize) -> *mut u8;
+    safe fn leap_allocator_lane_free(addr: usize);
+    safe fn leap_allocator_lane_realloc(ptr: *mut u8, old_size: usize, new_size: usize, align: usize) -> *mut u8;
+    safe fn leap_allocator_lane_start() -> usize;
+    safe fn leap_allocator_lane_end() -> usize;
     safe fn leap_allocator_mode() -> u8;
     safe fn leap_allocator_in_publish() -> bool;
     safe fn leap_allocator_before_fork();
@@ -28,15 +33,10 @@ unsafe extern "C" {
     safe fn leap_allocator_join_fresh_heap();
     safe fn mi_collect(force: bool);
     safe fn leap_allocator_collect_default_heap(force: bool);
-    safe fn leap_allocator_record_base_mimalloc();
-    safe fn leap_allocator_is_base_mimalloc(addr: usize) -> bool;
     safe fn leap_allocator_getdents64(fd: libc::c_int, buf: *mut u8, len: usize) -> isize;
     safe fn leap_allocator_list_tids(out: *mut i32, max: usize) -> usize;
     safe fn leap_allocator_current_tid() -> i32;
     safe fn leap_allocator_static_tls_bytes() -> usize;
-    safe fn leap_allocator_page_map_base() -> usize;
-    safe fn leap_allocator_prepared_start() -> usize;
-    safe fn leap_allocator_prepared_end() -> usize;
     safe fn leap_allocator_private_start() -> usize;
     safe fn leap_allocator_private_end() -> usize;
     safe fn leap_allocator_set_zygote_default_private();
@@ -55,17 +55,8 @@ static OLD_PRIV_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 static OLD_PRIV_END: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PUB_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PUB_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Base address of mimalloc v3's 2 MiB top-level `_mi_page_map` directory.
-pub fn page_map_base() -> usize {
-    leap_allocator_page_map_base()
-}
-
-/// The arena of the heap this zygote prepared for its children ([`freeze_base`]), as its first address and the one
-/// past its last: the memory a child allocates from, which no other process writes. Empty when there is none.
-pub fn prepared_arena() -> (usize, usize) {
-    (leap_allocator_prepared_start(), leap_allocator_prepared_end())
-}
+static LANE_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LANE_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The `MADV_DONTFORK` user-slice span of the zygote's private heap: never mapped by any forked lane.
 pub fn private_arena() -> (usize, usize) {
@@ -119,18 +110,19 @@ pub fn after_fork() {
     OLD_PRIV_BASE.store(old_lo, Ordering::Release);
     OLD_PRIV_END.store(old_lo.saturating_add(old_sz), Ordering::Release);
     ZYGOTE_ROUTING.store(false, Ordering::Relaxed);
-    IN_FORKED_LANE.store(true, Ordering::Relaxed);
     leap_allocator_after_fork();
+    let llo = leap_allocator_lane_start();
+    let lhi = leap_allocator_lane_end();
+    assert!(llo != 0 && lhi > llo, "post-fork lane arena reservation failed");
+    LANE_BASE.store(llo, Ordering::Release);
+    LANE_SIZE.store(lhi - llo, Ordering::Release);
+    IN_FORKED_LANE.store(true, Ordering::Release);
 }
 
 /// In the zygote, once, on the thread that forks its lanes, before the first fork: what it allocated so far is the
-/// base its lanes share. It prepares the heap a lane allocates from, its own shared post-base heap, and its
-/// `MADV_DONTFORK` private heap.
+/// base its lanes share. Prepares the `MADV_DONTFORK` private arena and the append-only publish arena.
 pub fn freeze_base() {
     assert!(!BASE_FROZEN.swap(true, Ordering::Relaxed), "the base is frozen once");
-    leap_allocator_prepare_child_heap();
-    leap_allocator_fresh_heap();
-    leap_allocator_record_base_mimalloc();
     leap_allocator_prepare_private_heap();
     leap_allocator_prepare_publish_arena();
     let priv_lo = leap_allocator_private_start();
@@ -201,16 +193,18 @@ pub(crate) fn alloc_mode() -> u8 {
     leap_allocator_mode()
 }
 
-/// Whether this process is a forked lane that must not `mi_free` inherited base mimalloc blocks.
+/// Whether this process is a forked lane routing allocations through its own post-fork `lane_arena`.
 #[inline(always)]
 pub(crate) fn in_forked_lane() -> bool {
-    IN_FORKED_LANE.load(Ordering::Relaxed)
+    IN_FORKED_LANE.load(Ordering::Acquire)
 }
 
-/// Whether `ptr` lies inside an inherited pre-freeze/zygote mimalloc arena (never freed by lanes).
+/// Fast-path check whether `ptr` belongs to the forked lane's post-fork `lane_arena`.
 #[inline(always)]
-pub(crate) fn is_base_mimalloc(ptr: *const u8) -> bool {
-    leap_allocator_is_base_mimalloc(ptr as usize)
+pub fn is_lane_ptr(ptr: *const u8) -> bool {
+    let base = LANE_BASE.load(Ordering::Relaxed);
+    let size = LANE_SIZE.load(Ordering::Relaxed);
+    base != 0 && (ptr as usize).wrapping_sub(base) < size
 }
 
 /// Fast-path check whether `ptr` belongs to the `MADV_DONTFORK` zygote-private arena.
@@ -259,6 +253,31 @@ pub(crate) fn priv_zalloc(size: usize, align: usize) -> *mut u8 {
 #[inline]
 pub(crate) fn priv_free(ptr: *mut u8) {
     leap_allocator_priv_free(ptr as usize);
+}
+
+#[inline]
+pub(crate) fn priv_realloc(ptr: *mut u8, old_size: usize, new_size: usize, align: usize) -> *mut u8 {
+    leap_allocator_priv_realloc(ptr, old_size, new_size, align)
+}
+
+#[inline]
+pub(crate) fn lane_alloc(size: usize, align: usize) -> *mut u8 {
+    leap_allocator_lane_alloc(size, align)
+}
+
+#[inline]
+pub(crate) fn lane_zalloc(size: usize, align: usize) -> *mut u8 {
+    leap_allocator_lane_zalloc(size, align)
+}
+
+#[inline]
+pub(crate) fn lane_free(ptr: *mut u8) {
+    leap_allocator_lane_free(ptr as usize);
+}
+
+#[inline]
+pub(crate) fn lane_realloc(ptr: *mut u8, old_size: usize, new_size: usize, align: usize) -> *mut u8 {
+    leap_allocator_lane_realloc(ptr, old_size, new_size, align)
 }
 
 /// Allocate from the append-only publish arena (returns null if full or uninitialized).

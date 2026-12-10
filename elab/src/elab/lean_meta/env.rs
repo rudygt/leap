@@ -2130,6 +2130,10 @@ pub fn environment<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<State> {
         if let Some(states) = rt.host.exts.forwarded_exts.clone() && !Env::of(env.ref_handle()).map(|e| e.exts())?.same(states.ref_handle()) {
             env = State::from(with_env_kernel(&mut rt.host.exts, rt.tasks.owner_id(), env.ref_handle(), |kernel| replace_field(kernel, 3, states.into_obj())));
         }
+        if leap_sys::allocator::zygote_routing() {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            lean_rt::obj::freeze_root(&env, &mut Default::default());
+        }
         rt.host.exts.envs.insert(module.0, env.clone());
         return Ok(env);
     }
@@ -2147,8 +2151,16 @@ pub fn environment<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<State> {
     let is_module = header.borrow().scalar_field::<u8>(7, 4) != 0;
     let env = State::from(new_environment(rt, consts, exts, header)?);
     let initial = at_import_level(rt, module, is_module, env)?;
+    if leap_sys::allocator::zygote_routing() {
+        let _priv = leap_sys::allocator::enter_zygote_private();
+        lean_rt::obj::freeze_root(&initial, &mut Default::default());
+    }
     rt.host.exts.envs.insert(module.0, initial.clone());
     let env = State::from(realize::initialize(rt, module, initial.ref_handle())?);
+    if leap_sys::allocator::zygote_routing() {
+        let _priv = leap_sys::allocator::enter_zygote_private();
+        lean_rt::obj::freeze_root(&env, &mut Default::default());
+    }
     rt.host.exts.envs.insert(module.0, env.clone());
     Ok(env)
 }
@@ -11517,7 +11529,10 @@ lean_rt::prim! {
 /// interpreter failures remain traps.
 pub(super) fn eval_const_at<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, n: Ref<'_, lean::Name>) -> R<Obj> {
     // The functions it runs take their IR from `env` when the runtime lacks it (`Host::resolve`).
-    rt.host.eval_envs.push(State::of(env));
+    {
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+        rt.host.eval_envs.push(State::of(env));
+    }
     let r = eval_const_in(rt, env, n);
     rt.host.eval_envs.pop();
     r

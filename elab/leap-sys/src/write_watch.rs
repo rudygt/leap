@@ -184,6 +184,9 @@ pub struct WatchedMiMalloc;
 unsafe impl core::alloc::GlobalAlloc for WatchedMiMalloc {
     #[inline]
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        if crate::allocator::in_forked_lane() {
+            return crate::allocator::lane_alloc(layout.size(), layout.align());
+        }
         if crate::allocator::zygote_routing() {
             match crate::allocator::alloc_mode() {
                 1 => return crate::allocator::priv_alloc(layout.size(), layout.align()),
@@ -198,6 +201,9 @@ unsafe impl core::alloc::GlobalAlloc for WatchedMiMalloc {
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: core::alloc::Layout) -> *mut u8 {
+        if crate::allocator::in_forked_lane() {
+            return crate::allocator::lane_zalloc(layout.size(), layout.align());
+        }
         if crate::allocator::zygote_routing() {
             match crate::allocator::alloc_mode() {
                 1 => return crate::allocator::priv_zalloc(layout.size(), layout.align()),
@@ -212,6 +218,12 @@ unsafe impl core::alloc::GlobalAlloc for WatchedMiMalloc {
 
     #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, _layout: core::alloc::Layout) {
+        if crate::allocator::in_forked_lane() {
+            if crate::allocator::is_lane_ptr(ptr) {
+                crate::allocator::lane_free(ptr);
+            }
+            return;
+        }
         if crate::allocator::zygote_routing() {
             if crate::allocator::is_priv_ptr(ptr) {
                 crate::allocator::priv_free(ptr);
@@ -223,19 +235,20 @@ unsafe impl core::alloc::GlobalAlloc for WatchedMiMalloc {
         if crate::allocator::is_pub_ptr(ptr) || crate::allocator::is_priv_ptr(ptr) {
             return;
         }
-        if crate::allocator::in_forked_lane() && crate::allocator::is_base_mimalloc(ptr) {
-            return;
-        }
         unsafe { libmimalloc_sys::mi_free(ptr as *mut core::ffi::c_void) };
     }
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: core::alloc::Layout, new_size: usize) -> *mut u8 {
+        if crate::allocator::in_forked_lane() {
+            return crate::allocator::lane_realloc(ptr, layout.size(), new_size, layout.align());
+        }
         let routing = crate::allocator::zygote_routing();
+        if routing && crate::allocator::alloc_mode() == 1 {
+            return crate::allocator::priv_realloc(ptr, layout.size(), new_size, layout.align());
+        }
         let from_pub = crate::allocator::is_pub_ptr(ptr);
-        let from_base_in_lane = !routing && crate::allocator::in_forked_lane()
-            && (crate::allocator::is_base_mimalloc(ptr) || crate::allocator::is_priv_ptr(ptr));
-        if routing || from_pub || from_base_in_lane {
+        if routing || from_pub {
             let from_priv = routing && crate::allocator::is_priv_ptr(ptr);
             let out = unsafe { self.alloc(core::alloc::Layout::from_size_align_unchecked(new_size, layout.align())) };
             if !out.is_null() {
@@ -549,82 +562,18 @@ fn collect_excluded_intervals(state: &WatchState, state_lo: usize, state_hi: usi
             ex.push((fs.saturating_sub(tls_below), fs.saturating_add(PAGE_SIZE)));
         }
     }
-    let (prepared_lo, prepared_hi) = crate::allocator::prepared_arena();
-    if prepared_hi > prepared_lo {
-        ex.push((prepared_lo, prepared_hi));
-    }
     let (priv_lo, priv_hi) = crate::allocator::private_arena();
     if priv_hi > priv_lo {
         ex.push((priv_lo, priv_hi));
     }
     // Exclude only the unsealed tail of `pub_arena` (`[pub_sealed, pub_end)`). The sealed prefix
-    // `[pub_base, pub_sealed)` stays watched so any zygote or lane write to published pages traps.
+    // `[pub_base, pub_sealed)` and ALL base mimalloc arenas + `_mi_page_map` stay watched (`PROT_READ`),
+    // because forked lanes allocate exclusively from their own post-fork `lane_arena`.
     let (pub_base, pub_sealed, pub_end) = crate::allocator::publish_arena_bounds();
     if pub_base != 0 && pub_end > pub_sealed {
         ex.push((pub_sealed, pub_end));
     }
-
-    // Mimalloc v3's 2-level `_mi_page_map`:
-    //   top-level directory: 2 MiB (262,144 entries × 8 B, 1 entry per 512 MiB VA span, shift 29)
-    //   each submap: 64 KiB (8,192 entries × 8 B, 1 entry per 64 KiB slice, shift 16)
-    // Exclude the top-level directory, ONLY the exact 4 KiB submap page slices covering
-    // `prepared_lo..prepared_hi`, and populated submaps for high OS `mmap` VA (`>= 0x4000_0000_0000`,
-    // `top_idx >= 0x2_0000`) where fresh lane OS mappings register. Low-VA base mimalloc submaps
-    // stay watched (`PROT_READ`).
-    let pm_base = crate::allocator::page_map_base();
-    if pm_base != 0 {
-        const PM_BYTES: usize = 0x20_0000;
-        const PM_PAGES: usize = PM_BYTES / PAGE_SIZE;
-        const SUBMAP_BYTES: usize = 0x1_0000;
-        const TOP_SHIFT: usize = 29;
-        const HIGH_TOP_PAGE: usize = (0x4000_0000_0000usize >> TOP_SHIFT) / (PAGE_SIZE / size_of::<usize>());
-        ex.push((pm_base, pm_base.saturating_add(PM_BYTES)));
-
-        let mut resident = [0u8; PM_PAGES];
-        // SAFETY: `pm_base..pm_base + PM_BYTES` is a valid page-aligned VMA of `PM_PAGES` pages.
-        let rc = unsafe { libc::mincore(pm_base as *mut libc::c_void, PM_BYTES, resident.as_mut_ptr()) };
-        if rc == 0 {
-            if prepared_hi > prepared_lo {
-                let first_top = prepared_lo >> TOP_SHIFT;
-                let last_top = (prepared_hi - 1) >> TOP_SHIFT;
-                for top in first_top..=last_top {
-                    let page = (top * size_of::<usize>()) / PAGE_SIZE;
-                    if page < PM_PAGES && (resident[page] & 1) != 0 {
-                        // SAFETY: `pm_base + top * 8` lies within a resident page of `_mi_page_map`.
-                        let sub = unsafe { *((pm_base as *const usize).add(top)) };
-                        if sub != 0 {
-                            let span_lo = prepared_lo.max(top << TOP_SHIFT);
-                            let span_hi = prepared_hi.min((top + 1) << TOP_SHIFT);
-                            let (sub_lo, sub_hi) = prepared_submap_slice(span_lo, span_hi);
-                            ex.push((sub + sub_lo, sub + sub_hi));
-                        }
-                    }
-                }
-            }
-            for page in HIGH_TOP_PAGE..PM_PAGES {
-                if (resident[page] & 1) == 0 {
-                    continue;
-                }
-                let base_ptr = (pm_base + page * PAGE_SIZE) as *const usize;
-                for slot in 0..(PAGE_SIZE / size_of::<usize>()) {
-                    // SAFETY: `base_ptr.add(slot)` lies within a resident page of `_mi_page_map`.
-                    let sub = unsafe { *base_ptr.add(slot) };
-                    if sub != 0 {
-                        ex.push((sub, sub.saturating_add(SUBMAP_BYTES)));
-                    }
-                }
-            }
-        }
-    }
     merge_intervals(ex)
-}
-
-fn prepared_submap_slice(span_lo: usize, span_hi: usize) -> (usize, usize) {
-    const SLICE_SHIFT: usize = 16;
-    const SUB_MASK: usize = (1 << 13) - 1;
-    let sub_lo = ((span_lo >> SLICE_SHIFT) & SUB_MASK) * size_of::<usize>();
-    let sub_hi = ((((span_hi - 1) >> SLICE_SHIFT) & SUB_MASK) + 1) * size_of::<usize>();
-    (sub_lo, sub_hi)
 }
 
 fn is_pthread_cached_stack(guard_len: usize, vma_len: usize) -> bool {
@@ -1297,17 +1246,6 @@ impl Drop for LaneReportGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn prepared_submap_slice_precedence() {
-        // One 64 KiB slice at offset 0 of a 512 MiB span -> bytes [0, 8).
-        assert_eq!(prepared_submap_slice(0x2000_0000, 0x2001_0000), (0, 8));
-        // Full 512 MiB span -> bytes [0, 65536).
-        assert_eq!(prepared_submap_slice(0x2000_0000, 0x4000_0000), (0, 65536));
-        // Partial middle span (16 MiB = 256 slices starting at slice 100) -> [800, 2848).
-        let base = 0x2000_0000usize + (100 << 16);
-        assert_eq!(prepared_submap_slice(base, base + (256 << 16)), (800, 2848));
-    }
 
     #[test]
     fn pthread_cached_stack_filter_is_exact() {

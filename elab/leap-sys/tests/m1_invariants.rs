@@ -14,6 +14,7 @@ fn forked_lane_reserves_old_private_arena_prot_none_and_clears_classification() 
             leap_sys::allocator::after_fork();
             assert_eq!(leap_sys::allocator::private_arena(), (0, 0));
             assert!(!leap_sys::allocator::is_priv_ptr(priv_lo as *const u8));
+            assert!(leap_sys::allocator::is_old_priv_ptr(priv_lo as *const u8));
             assert_eq!(leap_sys::allocator::old_private_arena(), (priv_lo, priv_hi));
 
             // Confirm `[priv_lo, priv_hi)` is explicitly reserved as `---p` (`PROT_NONE`) in `/proc/self/maps`.
