@@ -22,7 +22,7 @@ use crate::interp::{Host, Kind, Rt, Trap};
 use crate::obj::*;
 use std::hash::BuildHasher;
 
-mod abi;
+pub(crate) mod abi;
 pub use abi::*;
 
 /// The most modules native code is loaded for in one process.
@@ -210,7 +210,7 @@ pub struct State {
 }
 
 impl State {
-    fn new<H: Host>() -> Box<State> {
+    pub(crate) fn new<H: Host>() -> Box<State> {
         let tables: std::rc::Rc<[std::cell::Cell<*mut u64>]> =
             (0..MAX_MODULES).map(|_| std::cell::Cell::new(std::ptr::null_mut())).collect();
         let ctx = std::rc::Rc::new(NativeCtx {

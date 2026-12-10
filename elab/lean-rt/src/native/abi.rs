@@ -121,6 +121,20 @@ impl NativeFn {
     pub(crate) fn direct(self) -> u64 {
         self.direct as u64
     }
+
+    /// Wrap a Cranelift JIT function `extern "C" fn(*mut NativeCtx, *const u64) -> u64`.
+    pub(crate) fn from_jit(direct: *const ()) -> Self {
+        Self { direct, adapter: jit_adapter }
+    }
+
+    pub(crate) fn parts(self) -> (*const (), Adapter) {
+        (self.direct, self.adapter)
+    }
+}
+
+pub(crate) unsafe extern "C" fn jit_adapter(ctx: *mut NativeCtx, direct: *const (), args: *const u64) -> u64 {
+    let f: unsafe extern "C" fn(*mut NativeCtx, *const u64) -> u64 = unsafe { std::mem::transmute(direct) };
+    unsafe { f(ctx, args) }
 }
 
 pub type Adapter = unsafe extern "C" fn(*mut NativeCtx, *const (), *const u64) -> u64;
@@ -744,6 +758,110 @@ pub(super) extern "C" fn n_name_eq(a: Ref<'_, Name>, b: Ref<'_, Name>) -> u64 {
 
 pub(super) extern "C" fn n_app_data(f: u64, a: u64) -> u64 {
     crate::prog::expr_app_data(f, a)
+}
+
+pub(crate) unsafe extern "C" fn jit_constant<H: Host>(ctx: *mut NativeCtx, fid: u64) -> u64 {
+    let rt = unsafe { rt::<H>(ctx) };
+    let r = rt.constant(fid as u32);
+    ok(rt, r)
+}
+
+pub(crate) unsafe extern "C" fn jit_pap<H: Host>(ctx: *mut NativeCtx, fid: u64, args: *const u64, n: u64) -> u64 {
+    let (rt, a) = unsafe { (rt::<H>(ctx), std::slice::from_raw_parts(args, n as usize)) };
+    let r = rt.partial_application(fid as u32, a);
+    ok(rt, r)
+}
+
+pub(crate) unsafe extern "C" fn jit_inc_mt(word: u64, n: u64) {
+    unsafe { Ref::from_word(word) }.retain_n(n as u32);
+}
+
+pub(crate) unsafe extern "C" fn jit_inc(word: u64, n: u64) {
+    if (word & 1) == 0 {
+        unsafe { Ref::from_word(word) }.retain_n(n as u32);
+    }
+}
+
+pub(crate) unsafe extern "C" fn jit_dec(ctx: *mut NativeCtx, word: u64) {
+    if (word & 1) != 0 {
+        return;
+    }
+    let p = word as *mut i32;
+    let rc = unsafe { *p };
+    if rc > 1 {
+        unsafe { *p = rc - 1 };
+    } else if rc != 0 {
+        unsafe { ((*ctx).free)(Obj::from_word(word)) };
+    }
+}
+
+pub(crate) unsafe extern "C" fn jit_dec_slow(ctx: *mut NativeCtx, word: u64) {
+    let rc = unsafe { *(word as *const i32) };
+    if rc != 0 {
+        unsafe { ((*ctx).free)(Obj::from_word(word)) };
+    }
+}
+
+pub(crate) unsafe extern "C" fn jit_proj(ctx: *mut NativeCtx, y: u64, i: u64) -> u64 {
+    let tag = unsafe { *((y as *const u8).add(crate::layout::TAG as usize)) };
+    if tag != crate::obj::EXTERNAL {
+        unsafe { *((y as *const u8).add(crate::layout::ctor_word(i) as usize) as *const u64) }
+    } else {
+        unsafe { ((*ctx).ext_proj)(ctx, Ref::from_word(y), i) }
+    }
+}
+
+pub(crate) unsafe extern "C" fn jit_call_table(
+    ctx: *mut NativeCtx,
+    table: *const usize,
+    f: u64,
+    args: *const u64,
+    n: u64,
+) -> u64 {
+    let ptr = unsafe { *table.add(f as usize) };
+    if ptr != 0 {
+        let jf: unsafe extern "C" fn(*mut NativeCtx, *const u64) -> u64 = unsafe { std::mem::transmute(ptr) };
+        unsafe { jf(ctx, args) }
+    } else {
+        unsafe { ((*ctx).call)(ctx, f, args, n) }
+    }
+}
+
+pub(crate) unsafe extern "C" fn jit_reset(word: u64, n: u64) -> u64 {
+    unsafe { Obj::from_word(word) }.reset_ctor(n as usize).into_raw() as u64
+}
+
+pub(crate) unsafe extern "C" fn jit_reuse(
+    y: u64,
+    cidx: u64,
+    size: u64,
+    scalar: u64,
+    upd: u64,
+    args: *const u64,
+) -> u64 {
+    let a = unsafe { std::slice::from_raw_parts(args, size as usize) };
+    unsafe {
+        Obj::from_word(y)
+            .reuse_ctor_of(cidx as u8, scalar as usize, upd != 0, a.iter().map(|&w| Obj::from_word(w)))
+            .into_raw() as u64
+    }
+}
+
+pub(crate) unsafe extern "C" fn jit_box_large(sc: u64, v: u64) -> u64 {
+    let sc: crate::prog::Sc = unsafe { std::mem::transmute(sc as u8) };
+    crate::interp::box_sc(sc, v)
+}
+
+pub(crate) unsafe extern "C" fn jit_trap_case<H: Host>(ctx: *mut NativeCtx, fid: u64, tag: u64) {
+    let rt = unsafe { rt::<H>(ctx) };
+    let name = rt.name_of(fid as u32);
+    let _ = ok(rt, Err(Trap(format!("no alternative for tag {tag} in {name}"))));
+}
+
+pub(crate) unsafe extern "C" fn jit_trap_unreach<H: Host>(ctx: *mut NativeCtx, fid: u64) {
+    let rt = unsafe { rt::<H>(ctx) };
+    let name = rt.name_of(fid as u32);
+    let _ = ok(rt, Err(Trap(format!("unreachable code in {name}"))));
 }
 
 impl<H: Host> Rt<H> {

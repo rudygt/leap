@@ -3314,6 +3314,9 @@ pub(crate) fn settle_record_layers<C: Core>() -> bool {
 /// (`cache_dir`), and with `LEAP_NATIVE_REPORT` say how much of the native library is resident. A build's lane hands
 /// both to its zygote instead ([`save_learned`]), which writes them at the end of the build.
 pub fn finish_run<C: Core>() {
+    if let Some(m) = Meta::<C>::enter_alone() {
+        m.rt.report_jit();
+    }
     let Some(mut meta) = Meta::<C>::enter_alone() else { return };
     // Kept for later runs, which skip preparing the code: uncharged, as compiling native code is.
     if !meta.rt.is_learning() {
