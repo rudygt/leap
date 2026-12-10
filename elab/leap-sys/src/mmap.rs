@@ -670,11 +670,10 @@ impl PublishedStrTable {
     }
 }
 
-/// Back each 2 MiB range of this process's heap (mimalloc's arenas, `[anon:mimalloc]`) that is nearly all resident with a
-/// huge page, before it forks: the fork copies one entry for it where it copies 512 for small pages, and the forked
-/// process clears one when it exits. A forked process writing into a huge page it shares splits only its own mapping
-/// and copies the 4 KiB page it writes, so it holds no more memory; ranges with absent pages stay as they are, so that
-/// collapsing them does not make their holes resident.
+/// Back each 2 MiB range of this process's anonymous base (mimalloc arenas `[anon:mimalloc]` and unnamed `MapVec` /
+/// `Slab` mappings) that is nearly all resident with a huge page, once before the first fork: the fork copies one PMD
+/// entry where it would copy 512 PTEs, and the forked process clears one when it exits. Ranges with absent pages stay
+/// as they are so collapsing them does not make sparse holes resident.
 pub fn collapse_heap() {
     // Once, before the first fork: a range collapsed later is copied while the children forked before map its old pages.
     static ONCE: Once = Once::new();
@@ -689,28 +688,75 @@ pub fn collapse_heap() {
     const FULL: usize = PAGES - PAGES / 16;
     /// `MADV_COLLAPSE` (Linux 6.1).
     const MADV_COLLAPSE: libc::c_int = 25;
-    let maps = std::fs::read_to_string("/proc/self/maps").expect("/proc/self/maps");
+    let smaps = std::fs::read_to_string("/proc/self/smaps").expect("/proc/self/smaps");
     let pagemap = File::open("/proc/self/pagemap").expect("/proc/self/pagemap");
     let mut entries = vec![0u8; PAGES * 8];
-    for line in maps.lines() {
-        if !line.ends_with("[anon:mimalloc]") {
+    let mut head_entries = Vec::new();
+    let mut candidates: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut cur: Option<(usize, usize, usize, usize)> = None;
+    for line in smaps.lines() {
+        if let Some((range, rest)) = line.split_once(' ')
+            && let Some((a, b)) = range.split_once('-')
+            && !a.is_empty()
+            && a.bytes().all(|c| c.is_ascii_hexdigit())
+            && !b.is_empty()
+            && b.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            if let Some(vma) = cur.take() {
+                candidates.push(vma);
+            }
+            let mut parts = rest.split_whitespace();
+            let perms = parts.next().unwrap_or("");
+            let _offset = parts.next();
+            let _dev = parts.next();
+            let _inode = parts.next();
+            let path = parts.next().unwrap_or("");
+            if perms == "rw-p" && (path.is_empty() || path == "[anon:mimalloc]")
+                && let (Ok(a), Ok(b)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16))
+                && b.saturating_sub(a) >= HUGE
+            {
+                cur = Some((a, b, 0, 0));
+            }
+        } else if let Some((_, _, rss_kib, anon_huge_kib)) = &mut cur {
+            if let Some(v) = line.strip_prefix("Rss:") {
+                if let Some(n) = v.split_whitespace().next().and_then(|s| s.parse::<usize>().ok()) {
+                    *rss_kib = n;
+                }
+            } else if let Some(v) = line.strip_prefix("AnonHugePages:") {
+                if let Some(n) = v.split_whitespace().next().and_then(|s| s.parse::<usize>().ok()) {
+                    *anon_huge_kib = n;
+                }
+            }
+        }
+    }
+    if let Some(vma) = cur.take() {
+        candidates.push(vma);
+    }
+    for (a, b, rss_kib, anon_huge_kib) in candidates {
+        if rss_kib < FULL * 4 || rss_kib.saturating_sub(anon_huge_kib) < FULL * 4 {
             continue;
         }
-        let range = line.split_whitespace().next().expect("a mapping's range");
-        let (a, b) = range.split_once('-').expect("a mapping's range");
-        let (a, b) = (
-            usize::from_str_radix(a, 16).expect("a mapping's start"),
-            usize::from_str_radix(b, 16).expect("a mapping's end"),
-        );
+        let mut remaining_pages = rss_kib / 4;
         let mut at = a.next_multiple_of(HUGE);
-        while at + HUGE <= b {
+        if at > a && at <= b {
+            let head_pages = (at - a) / PAGE;
+            head_entries.resize(head_pages * 8, 0);
+            if pagemap.read_exact_at(&mut head_entries, (a / PAGE * 8) as u64).is_ok() {
+                let head_res = head_entries.chunks_exact(8)
+                    .filter(|e| u64::from_le_bytes((*e).try_into().unwrap()) >> 63 == 1)
+                    .count();
+                remaining_pages = remaining_pages.saturating_sub(head_res);
+            }
+        }
+        while at + HUGE <= b && remaining_pages >= FULL {
             if pagemap.read_exact_at(&mut entries, (at / PAGE * 8) as u64).is_err() {
                 break;
             }
             let resident = entries.chunks_exact(8).filter(|e| u64::from_le_bytes((*e).try_into().unwrap()) >> 63 == 1).count();
+            remaining_pages = remaining_pages.saturating_sub(resident);
             // A range the kernel cannot collapse now (its pages pinned, or no huge page free) stays as it is.
             if resident >= FULL {
-                // SAFETY: `at..at + HUGE` is a 2 MiB-aligned anonymous mapping from `/proc/self/maps`;
+                // SAFETY: `at..at + HUGE` is a 2 MiB-aligned anonymous mapping from `/proc/self/smaps`;
                 // `MADV_COLLAPSE` only changes page table backing without altering bytes.
                 unsafe {
                     libc::madvise(at as *mut libc::c_void, HUGE, MADV_COLLAPSE);
