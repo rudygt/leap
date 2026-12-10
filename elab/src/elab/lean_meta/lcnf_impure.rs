@@ -385,6 +385,7 @@ impl<'a, 'e> ToImpureCtx<'a, 'e> {
             let Some(mono_ty) = lcnf_types::trivial_impure_field_mono_type(
                 rt,
                 self.checked_env,
+                super::metam::CoreArgs { ctx: self.core_ctx, state: self.core_st },
                 self.triv_ext,
                 ctor_name.borrow(),
                 num_params,

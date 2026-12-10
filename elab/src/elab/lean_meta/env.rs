@@ -4345,42 +4345,7 @@ fn indexed_public_constant<C: Core>(h: &mut H<C>, n: Name) -> Option<State> {
 }
 
 
-pub(super) fn base_type_cache_get<C: Core>(
-    rt: &mut Rt<H<C>>,
-    key: (Name, usize, usize, crate::meta::FindRevision, bool),
-    decl_name: Name,
-) -> Option<crate::expr::Expr> {
-    rt.host.exts.compiler_entries.base_type_cache_get(key, decl_name)
-}
-
-pub(super) fn base_type_cache_insert<C: Core>(
-    rt: &mut Rt<H<C>>,
-    decl_name: Name,
-    ty: crate::expr::Expr,
-) {
-    rt.host.exts.compiler_entries.base_type_cache_insert(decl_name, ty);
-}
-
-pub(super) use compiler::{ProjFieldClass, SimpDeclCacheEntry};
-
-pub(super) fn proj_field_class_get<C: Core>(
-    rt: &mut Rt<H<C>>,
-    key: (Name, usize, usize, crate::meta::FindRevision, bool),
-    struct_name: Name,
-    idx: usize,
-) -> Option<(usize, ProjFieldClass)> {
-    rt.host.exts.compiler_entries.proj_field_class_get(key, struct_name, idx)
-}
-
-pub(super) fn proj_field_class_insert<C: Core>(
-    rt: &mut Rt<H<C>>,
-    struct_name: Name,
-    idx: usize,
-    expected_args: usize,
-    kind: ProjFieldClass,
-) {
-    rt.host.exts.compiler_entries.proj_field_class_insert(struct_name, idx, expected_args, kind);
-}
+pub(super) use compiler::SimpDeclCacheEntry;
 
 pub(super) fn simp_decl_cache_begin<C: Core>(
     rt: &mut Rt<H<C>>,

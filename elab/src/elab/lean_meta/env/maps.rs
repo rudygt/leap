@@ -486,11 +486,14 @@ mod tests {
                     branches.push(env);
                 }
                 let owner_ty = crate::elab::lean_meta::boundary::lean_expr(&mut rt.host, owner_ty);
-                let owner = Obj::<lean::Name>::of_str("ClassTest.Box");
+                use crate::elab::lean_meta::metam::{CoreArgs, testing::{core_context, core_state}};
+                let cctx = core_context(rt, 1000);
                 for (source, expected) in [(&initial, false), (&branches[0], true), (&initial, false)] {
                     let checked = Env::resolve(rt, source.borrow()).unwrap();
-                    let actual = crate::elab::lean_meta::lcnf_types::proj_field_is_class_fast(
-                        rt, checked, source.borrow(), owner_ty.borrow(), owner.borrow(), 0,
+                    let state = core_state(rt, source.clone());
+                    let core = CoreArgs { ctx: cctx.borrow(), state: state.borrow() };
+                    let actual = crate::elab::lean_meta::lcnf_types::proj_field_is_class(
+                        rt, checked, core, owner_ty.borrow(), 0, false,
                     ).unwrap();
                     assert_eq!(actual, Some(expected), "projection after changing the class extension");
                 }

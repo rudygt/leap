@@ -63,9 +63,6 @@ pub(super) struct Entries {
     pub(super) instance_pext: Option<Ref<'static>>,
     trivial_struct_ext: Option<Ref<'static>>,
     mono_type_ext: Option<Ref<'static>>,
-    base_type_cache_key: Option<(Name, usize, usize, crate::meta::FindRevision, bool)>,
-    base_type_cache: FxHashMap<Name, crate::expr::Expr>,
-    proj_field_class_cache: FxHashMap<(Name, usize), (usize, ProjFieldClass)>,
     simp_decl_cache_key: Option<(Name, usize, usize, usize, usize, bool, u8, u64)>,
     simp_decl_cache_stamp: Option<super::BuiltStateStamp>,
     simp_decl_cache: hashbrown::HashTable<(Obj<lean::Name>, SimpDeclCacheEntry)>,
@@ -74,13 +71,6 @@ pub(super) struct Entries {
     to_lcnf_flags_cache: FxHashMap<Name, u8>,
     impl_by_cases_on_cache: FxHashMap<Name, bool>,
     pub(super) csimp_ext: Option<Ref<'static>>,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(in crate::elab::lean_meta) enum ProjFieldClass {
-    NotClass,
-    Const(Name),
-    Fallback,
 }
 
 #[derive(Clone)]
@@ -97,9 +87,6 @@ impl Entries {
     pub(super) fn clear_module_cache(&mut self) {
         self.mod_key = None;
         self.imported_memo.clear();
-        crate::shared::clear_map(&mut self.base_type_cache);
-        crate::shared::clear_map(&mut self.proj_field_class_cache);
-        self.base_type_cache_key = None;
         if self.simp_decl_cache.capacity() > 256 {
             self.simp_decl_cache = hashbrown::HashTable::new();
         } else {
@@ -111,53 +98,6 @@ impl Entries {
         crate::shared::clear_map(&mut self.impl_by_cases_on_cache);
         self.to_lcnf_flags_key = None;
         self.to_lcnf_flags_stamp = None;
-    }
-
-    pub(super) fn base_type_cache_get(
-        &mut self,
-        key: (Name, usize, usize, crate::meta::FindRevision, bool),
-        decl_name: Name,
-    ) -> Option<crate::expr::Expr> {
-        if !self.ensure_base_type_key(key) {
-            return None;
-        }
-        self.base_type_cache.get(&decl_name).copied()
-    }
-
-    pub(super) fn base_type_cache_insert(&mut self, decl_name: Name, ty: crate::expr::Expr) {
-        self.base_type_cache.insert(decl_name, ty);
-    }
-
-    pub(super) fn proj_field_class_get(
-        &mut self,
-        key: (Name, usize, usize, crate::meta::FindRevision, bool),
-        struct_name: Name,
-        idx: usize,
-    ) -> Option<(usize, ProjFieldClass)> {
-        if !self.ensure_base_type_key(key) {
-            return None;
-        }
-        self.proj_field_class_cache.get(&(struct_name, idx)).copied()
-    }
-
-    pub(super) fn proj_field_class_insert(
-        &mut self,
-        struct_name: Name,
-        idx: usize,
-        expected_args: usize,
-        kind: ProjFieldClass,
-    ) {
-        self.proj_field_class_cache.insert((struct_name, idx), (expected_args, kind));
-    }
-
-    fn ensure_base_type_key(&mut self, key: (Name, usize, usize, crate::meta::FindRevision, bool)) -> bool {
-        if self.base_type_cache_key != Some(key) {
-            self.base_type_cache.clear();
-            self.proj_field_class_cache.clear();
-            self.base_type_cache_key = Some(key);
-            return false;
-        }
-        true
     }
 
     pub(super) fn simp_decl_cache_matches(

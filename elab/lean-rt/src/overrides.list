@@ -353,7 +353,6 @@ _private.Lean.Compiler.LCNF.PushProj.0.Lean.Compiler.LCNF.Code.pushProj as LcnfC
 Lean.Compiler.LCNF.Decl.pullFunDecls as LcnfDeclPullFunDecls
 Lean.Compiler.LCNF.Decl.reduceJpArity as LcnfDeclReduceJpArity
 Lean.Compiler.LCNF.checkpoint as LcnfCheckpoint
-Lean.Compiler.LCNF.getOtherDeclBaseType as LcnfGetOtherDeclBaseType
 Lean.Compiler.LCNF.toLCNFType as LcnfToLcnfType
 Lean.Compiler.LCNF.toMonoType as LcnfToMonoType
 Lean.Compiler.LCNF.getOtherDeclMonoType as LcnfGetOtherDeclMonoType

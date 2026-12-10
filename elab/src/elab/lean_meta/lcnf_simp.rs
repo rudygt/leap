@@ -13,7 +13,7 @@ use super::lcnf::{
     instantiate_pure_params_levels, is_lc_erased_expr, is_name_simple, name_ends_with_override,
     pure_let_decl_eq,
 };
-use super::lcnf_types::{expr_head_const_lean, infer_proj_type_native, proj_field_is_class_fast};
+use super::lcnf_types::{expr_head_const_lean, proj_field_is_class};
 use super::phm;
 use super::syntax;
 use super::terms::{self, fvar_hash_index, fvar_hashmap_find, has_fvar};
@@ -4159,35 +4159,11 @@ impl<'a> SimpRunner<'a> {
             return Ok(None);
         }
         let checked_env = Env::resolve(rt, self.env.borrow())?;
-        let e_cls_opt = if self.phase == 0 {
-            proj_field_is_class_fast(
-                rt,
-                checked_env,
-                self.env.borrow(),
-                s_ty.borrow(),
-                s_head_const.borrow(),
-                idx_u,
-            )?
-        } else {
-            None
-        };
-        if let Some(e_cls) = e_cls_opt {
-            if e_cls {
-                return Ok(None);
-            }
-        } else {
-            let Some(e_ty) = infer_proj_type_native(rt, checked_env, s_ty.borrow(), idx_u, self.phase != 0)? else {
-                return Err(SimpErr::BailToLean);
-            };
-            if let Some(e_head) = rt.elab().m.st_ref().head_const(e_ty) {
-                let e_head_lean = syntax::lean_name_owned(&mut rt.host, e_head);
-                let Some(e_cls) = env::is_class_in_env(rt, self.env.borrow(), e_head_lean.borrow())? else {
-                    return Err(SimpErr::BailToLean);
-                };
-                if e_cls {
-                    return Ok(None);
-                }
-            }
+        let core = super::metam::CoreArgs { ctx: self.core_ctx, state: self.core_st };
+        match proj_field_is_class(rt, checked_env, core, s_ty.borrow(), idx_u, self.phase != 0)? {
+            Some(true) => return Ok(None),
+            Some(false) => {}
+            None => return Err(SimpErr::BailToLean),
         }
         let mut projs: SmallVec<[usize; 4]> = smallvec::smallvec![idx_u];
         let mut cur_fv = p.struct_().to_owned();

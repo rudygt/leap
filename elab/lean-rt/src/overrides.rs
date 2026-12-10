@@ -5553,22 +5553,6 @@ impl Signature for LcnfCheckpoint {
     fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), args.get(5), args.get(6), args.get(7), args.get(8), ) }
 }
 
-/// `Lean.Compiler.LCNF.getOtherDeclBaseType : Lean.Name → List Lean.Level → Lean.Core.CoreM Lean.Expr`
-pub enum LcnfGetOtherDeclBaseType {}
-
-impl ParamAt<0> for LcnfGetOtherDeclBaseType { type T = Name; }
-impl ParamAt<1> for LcnfGetOtherDeclBaseType { type T = List<Level>; }
-impl ParamAt<2> for LcnfGetOtherDeclBaseType { type T = CoreContext; }
-impl ParamAt<3> for LcnfGetOtherDeclBaseType { type T = StRef<CoreState>; }
-impl Signature for LcnfGetOtherDeclBaseType {
-    const NAME: &'static str = "Lean.Compiler.LCNF.getOtherDeclBaseType";
-    const SIG: &'static Sig = &Sig { params: &[<Obj<Name> as Param>::PASS, <Obj<List<Level>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Expr>> as Give>::PASS };
-    type Params<'a> = (Obj<Name>, Obj<List<Level>>, Ref<'a, CoreContext>, Ref<'a, StRef<CoreState>>, Erased, );
-    type Result = Obj<EstOut<Any, Any, Expr>>;
-    #[inline(always)]
-    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), ) }
-}
-
 /// `Lean.Compiler.LCNF.toLCNFType : Lean.Expr → Lean.Meta.MetaM Lean.Expr`
 pub enum LcnfToLcnfType {}
 

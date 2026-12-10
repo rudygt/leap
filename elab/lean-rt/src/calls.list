@@ -534,3 +534,6 @@ Lean.isExtern as lcnf_is_extern
 Lean.Compiler.LCNF.cacheAuxDecl as lcnf_cache_aux_decl
 Lean.getBuiltinInitFnNameFor? as lcnf_get_builtin_init_fn_name_for
 Lean.getInitFnNameFor? as lcnf_get_init_fn_name_for
+Lean.Compiler.LCNF.getOtherDeclBaseType as lcnf_get_other_decl_base_type
+Lean.Compiler.LCNF.getOtherDeclMonoType as lcnf_get_other_decl_mono_type
+Lean.Compiler.LCNF.InferType.Pure.inferConstType as lcnf_infer_const_type

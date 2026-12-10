@@ -22,6 +22,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::env::{self, Env};
+use super::metam::CoreArgs;
 use super::handles;
 use super::handles::tags::FORALL;
 use super::lcnf_simp::{FVarMap, SimpOverlay};
@@ -79,31 +80,6 @@ fn is_erased_expr_lean<C: Core>(rt: &mut Rt<H<C>>, e: Ref<'_, Expr>) -> R<bool> 
     }
 }
 
-/// Non-polymorphic `Type 0` primitive types whose `toMonoType` is always `Const(name, [])`.
-#[inline]
-fn is_fixed_mono_primitive(n: Ref<'_, Name>) -> bool {
-    match n.view() {
-        NameView::Str(s) if matches!(s.pre().view(), NameView::Anonymous) => matches!(
-            s.str().bytes(),
-            b"Nat"
-                | b"Int"
-                | b"Bool"
-                | b"UInt8"
-                | b"UInt16"
-                | b"UInt32"
-                | b"UInt64"
-                | b"USize"
-                | b"Float"
-                | b"Float32"
-                | b"Char"
-                | b"String"
-                | b"ByteArray"
-                | b"FloatArray"
-        ),
-        _ => false,
-    }
-}
-
 /// Native port of `Lean.Compiler.LCNF.isTypeFormerType`.
 fn is_type_former_type_lean<C: Core>(rt: &mut Rt<H<C>>, mut ty: Obj<Expr>) -> R<bool> {
     loop {
@@ -138,6 +114,7 @@ fn is_type_former_type_lean<C: Core>(rt: &mut Rt<H<C>>, mut ty: Obj<Expr>) -> R<
 struct StructProjCasesCtx<'e> {
     overlay: SimpOverlay,
     checked_env: Env<'e>,
+    core: CoreArgs<'e>,
     triv_ext: Ref<'static>,
     proj_map: FVarMap<SmallVec<[Obj<FVarId>; 6]>>,
     fvar_map: FVarMap<Obj<FVarId>>,
@@ -246,6 +223,7 @@ impl<'e> StructProjCasesCtx<'e> {
                     let Some((ctor_name, fields)) = lcnf_types::struct_ctor_mono_fields(
                         rt,
                         self.checked_env,
+                        self.core,
                         self.triv_ext,
                         type_name,
                     )? else {
@@ -274,6 +252,7 @@ impl<'e> StructProjCasesCtx<'e> {
                     let Some(result_type) = lcnf_types::to_mono_type_lean(
                         rt,
                         self.checked_env,
+                        self.core,
                         self.triv_ext,
                         k_ty.borrow(),
                     )? else {
@@ -485,6 +464,7 @@ lean_rt::prim! {
         let mut ctx = StructProjCasesCtx {
             overlay,
             checked_env,
+            core: CoreArgs { ctx: core_ctx, state: core_st },
             triv_ext,
             proj_map: FVarMap::new(),
             fvar_map: FVarMap::new(),
@@ -525,6 +505,7 @@ struct ToMonoCtx<'e> {
     overlay: SimpOverlay,
     env_obj: Obj<Any>,
     checked_env: Env<'e>,
+    core: CoreArgs<'e>,
     triv_ext: Ref<'static>,
     type_params: FVarMap<()>,
     const_cache: FxHashMap<NativeName, ConstMonoInfo>,
@@ -545,21 +526,9 @@ impl<'e> ToMonoCtx<'e> {
             | ExprView::Proj(_)
             | ExprView::Mvar(_) => return Ok(self.overlay.any_expr(rt)?),
             ExprView::Const(c) => {
-                let dn = c.decl_name(rt)?;
-                if is_name_1(dn, "lcErased") || is_name_1(dn, "lcAny") {
-                    return Ok(ty.to_owned());
-                }
-                if is_fixed_mono_primitive(dn) {
-                    return if c.us(rt)?.erase().is_scalar() {
-                        Ok(ty.to_owned())
-                    } else {
-                        Ok(terms::mk_const(
-                            rt,
-                            dn.to_owned(),
-                            Obj::list_of(std::iter::empty()),
-                        )?)
-                    };
-                }
+                let name = c.decl_name(rt)?;
+                if is_name_1(name, "lcErased") { return Ok(self.overlay.erased_expr(rt)?); }
+                if is_name_1(name, "lcAny") { return Ok(self.overlay.any_expr(rt)?); }
             }
             ExprView::ForallE(f) => {
                 let body = f.body(rt)?.to_owned();
@@ -587,7 +556,7 @@ impl<'e> ToMonoCtx<'e> {
             }
             _ => {}
         }
-        match lcnf_types::to_mono_type_lean(rt, self.checked_env, self.triv_ext, ty)? {
+        match lcnf_types::to_mono_type_lean(rt, self.checked_env, self.core, self.triv_ext, ty)? {
             Some(e) => Ok(e),
             None => Err(MonoErr::Bail),
         }
@@ -1637,6 +1606,7 @@ lean_rt::prim! {
             overlay,
             env_obj: env_obj.clone(),
             checked_env,
+            core: CoreArgs { ctx: core_ctx, state: core_st },
             triv_ext,
             type_params: FVarMap::new(),
             const_cache: FxHashMap::default(),

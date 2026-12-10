@@ -11,7 +11,7 @@ use super::env::{self, Env};
 use super::handles;
 use super::lcnf_simp::{smap_contains_name, SimpOverlay};
 use super::lcnf_types::{
-    get_other_decl_base_type_native, head_beta, infer_proj_type_native, is_lc_erased,
+    head_beta, infer_proj_type_native, is_lc_erased,
     is_runtime_builtin_native, is_zero_level, to_lcnf_type_full, type_former_level, LcnfTypeNames,
 };
 use super::lend::Lend as _;
@@ -775,9 +775,12 @@ impl<'a> ToLcnfRunner<'a> {
                 Ok(self.infer_app_type_core(rt, fty, args))
             }
             NativeLetValue::Const(decl_name, us, args) => {
-                let checked_env = Env::resolve(rt, self.env.borrow())?;
-                let fty = get_other_decl_base_type_native(rt, checked_env, *decl_name, us)
-                    .ok_or(ToLcnfErr::BailToLean)?;
+                let name = syntax::lean_name_owned(&mut rt.host, *decl_name);
+                let levels = Obj::list_of(us.iter().map(|&u| handles::level(&mut rt.host, u)));
+                let result = lean_rt::calls::lcnf_infer_const_type(
+                    rt, name, levels, self.c_ctx, self.c_st, self.core_ctx, self.core_st, Erased,
+                )?;
+                let fty = boundary::to_expr_here(rt, unwrap_est(result)?.borrow())?;
                 Ok(self.infer_app_type_core(rt, fty, args))
             }
             NativeLetValue::Proj(_, idx, _, s_lean) => {
@@ -785,7 +788,7 @@ impl<'a> ToLcnfRunner<'a> {
                     return Err(ToLcnfErr::BailToLean);
                 };
                 let checked_env = Env::resolve(rt, self.env.borrow())?;
-                infer_proj_type_native(rt, checked_env, s_ty_lean.borrow(), *idx, false)?
+                infer_proj_type_native(rt, checked_env, super::metam::CoreArgs { ctx: self.core_ctx, state: self.core_st }, s_ty_lean.borrow(), *idx, false)?
                     .ok_or(ToLcnfErr::BailToLean)
             }
         }
