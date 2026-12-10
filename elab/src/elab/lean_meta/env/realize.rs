@@ -192,8 +192,9 @@ impl View {
         view
     }
     pub(super) fn swap(&mut self, exts: &mut Exts) {
+        exts.base.swap_with(&mut self.base);
         macro_rules! fields { ($($f:ident),* $(,)?) => { $(std::mem::swap(&mut self.$f, &mut exts.$f);)* } }
-        fields!(base, envs, current_epoch, frames_epoch, forwarded_prefix, forwarded_exts, added_at, consts, dependency_layer, layers_ready,
+        fields!(envs, current_epoch, frames_epoch, forwarded_prefix, forwarded_exts, added_at, consts, dependency_layer, layers_ready,
             main_module, order, scoped_dependency_layer, scoped_entries_layer, scope_log, scope_seen, initial,
             replay_local, record_module, visible, module_error, project, carried,
             entries_layer, applied, found, checked_env, record_layers, layered_bases);
@@ -220,8 +221,9 @@ impl View {
     /// constants are its own, its epoch and bindings, and a constant it saw that left the engine since is a retired
     /// form of its binding. Swapping again goes back.
     pub(super) fn swap_extensions(&mut self, exts: &mut Exts) {
+        exts.base.swap_with(&mut self.base);
         macro_rules! fields { ($($f:ident),* $(,)?) => { $(std::mem::swap(&mut self.$f, &mut exts.$f);)* } }
-        fields!(base, envs, forwarded_exts, dependency_layer, layers_ready, main_module, order, scoped_dependency_layer,
+        fields!(envs, forwarded_exts, dependency_layer, layers_ready, main_module, order, scoped_dependency_layer,
             scoped_entries_layer, scope_log, scope_seen, initial, replay_local, record_module, visible, module_error, project,
             carried, entries_layer, applied, record_layers, layered_bases);
     }

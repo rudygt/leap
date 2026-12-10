@@ -16,7 +16,7 @@ const CLASS_CACHE_SLOTS: usize = 512;
 pub(super) struct ClassCache {
     smap_imported_addr: usize,
     smap_local_addr: usize,
-    base_snap: ExtensionStates,
+    base_gen: u64,
     versions_gen: u64,
     slots: Box<[(Option<Obj<lean::Name>>, bool); CLASS_CACHE_SLOTS]>,
 }
@@ -26,7 +26,7 @@ impl Default for ClassCache {
         Self {
             smap_imported_addr: 0,
             smap_local_addr: 0,
-            base_snap: ExtensionStates::default(),
+            base_gen: u64::MAX,
             versions_gen: u64::MAX,
             slots: Box::new(std::array::from_fn(|_| (None, false))),
         }
@@ -37,6 +37,7 @@ impl ClassCache {
     pub(super) fn clear(&mut self) {
         self.smap_imported_addr = 0;
         self.smap_local_addr = 0;
+        self.base_gen = u64::MAX;
         self.versions_gen = u64::MAX;
         for slot in self.slots.iter_mut() {
             slot.0 = None;
@@ -142,7 +143,7 @@ fn is_class_fast<C: Core>(
         let cc = &exts.class_cache;
         if cc.smap_imported_addr != 0
             && cc.versions_gen == exts.versions_gen
-            && exts.base.ptr_eq(&cc.base_snap)
+            && cc.base_gen == exts.base.generation()
         {
             // Verify `classExtension` state in this `env` is the same SMap via fast state check.
             let v_opt = if mode.unbox() == 0 {
@@ -177,14 +178,14 @@ fn is_class_fast<C: Core>(
         if cc.smap_imported_addr != smap_addrs.0
             || cc.smap_local_addr != smap_addrs.1
             || cc.versions_gen != exts.versions_gen
-            || !exts.base.ptr_eq(&cc.base_snap)
+            || cc.base_gen != exts.base.generation()
         {
             for slot in cc.slots.iter_mut() {
                 slot.0 = None;
             }
             cc.smap_imported_addr = smap_addrs.0;
             cc.smap_local_addr = smap_addrs.1;
-            cc.base_snap = exts.base.clone();
+            cc.base_gen = exts.base.generation();
             cc.versions_gen = exts.versions_gen;
         }
         cc.slots[(name_addr >> 4) & (CLASS_CACHE_SLOTS - 1)] = (Some(key.to_owned()), ans);

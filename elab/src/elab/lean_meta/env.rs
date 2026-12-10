@@ -208,10 +208,11 @@ fn ir_name_key_ref(orig_n: Ref<'_>) -> u128 {
 const STATE_MEMO_WORDS: usize = 8; // covers extension indices 0..512
 
 /// Flat direct-indexed cache for unmodified `exts.base` states, validated in O(1) without
-/// taking any extra reference on `exts.versions[v - 1]` entries (preserving FBIP exclusivity).
+/// taking any extra reference on `exts.base`, `exts.scope_log`, or `exts.versions[v - 1]`
+/// (preserving `im::HashMap` CoW and Lean FBIP exclusivity, and never pinning prior modules).
 struct StateReadMemo {
-    base_snap: ExtensionStates,
-    scope_log_snap: Shared<Vec<ScopeOp>>,
+    base_gen: u64,
+    scope_log_id: Option<crate::shared::Identity<Vec<ScopeOp>>>,
     record_rev: usize,
     active_scope: usize,
     invocation: usize,
@@ -226,15 +227,15 @@ struct StateReadMemo {
     version_record_rev: usize,
     version_is_plain: bool,
     version_has_overflow: bool,
+    version_check_rec: bool,
     version_present: [u64; STATE_MEMO_WORDS],
-    version_slots: Vec<Option<State>>,
 }
 
 impl Default for StateReadMemo {
     fn default() -> Self {
         Self {
-            base_snap: ExtensionStates::default(),
-            scope_log_snap: Shared::default(),
+            base_gen: u64::MAX,
+            scope_log_id: None,
             record_rev: usize::MAX,
             active_scope: usize::MAX,
             invocation: usize::MAX,
@@ -247,8 +248,8 @@ impl Default for StateReadMemo {
             version_record_rev: usize::MAX,
             version_is_plain: false,
             version_has_overflow: true,
+            version_check_rec: true,
             version_present: [0; STATE_MEMO_WORDS],
-            version_slots: Vec::new(),
         }
     }
 }
@@ -256,11 +257,13 @@ impl Default for StateReadMemo {
 impl StateReadMemo {
     fn clear(&mut self) {
         self.base_valid = false;
+        self.base_gen = u64::MAX;
+        self.scope_log_id = None;
         self.base_slots.clear();
         self.version = usize::MAX;
         self.versions_gen = u64::MAX;
         self.version_record_rev = usize::MAX;
-        self.version_slots.clear();
+        self.version_present = [0; STATE_MEMO_WORDS];
     }
 }
 
@@ -590,12 +593,58 @@ pub(in crate::elab) use lean_rt::obj::Root as State;
 /// persistent map. Replacing one entry leaves the other roots and all older views shared.
 type ExtensionStates = im::HashMap<usize, State, rustc_hash::FxBuildHasher>;
 
-/// Identity of the lazily built extension states visible in an environment: changes whenever any
-/// extension state is lazily materialized, updated by records or scopes, mutated in its version
-/// overlay, or swapped by realization.
+/// Persistent map of base extension states with a monotonic generation counter bumped on every
+/// mutation or swap, so caches validate against `generation()` without cloning `ExtensionStates`.
+#[derive(Default)]
+pub struct BaseStates {
+    map: ExtensionStates,
+    generation: u64,
+}
+
+impl std::ops::Deref for BaseStates {
+    type Target = ExtensionStates;
+    #[inline(always)]
+    fn deref(&self) -> &ExtensionStates { &self.map }
+}
+
+impl BaseStates {
+    #[inline(always)]
+    pub(super) fn generation(&self) -> u64 { self.generation }
+    #[inline(always)]
+    pub(super) fn insert(&mut self, k: usize, v: State) -> Option<State> {
+        self.generation = self.generation.wrapping_add(1);
+        self.map.insert(k, v)
+    }
+    #[inline(always)]
+    pub(super) fn remove(&mut self, k: &usize) -> Option<State> {
+        self.generation = self.generation.wrapping_add(1);
+        self.map.remove(k)
+    }
+    #[inline(always)]
+    pub(super) fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.map.clear();
+    }
+    #[inline(always)]
+    pub(super) fn replace(&mut self, map: ExtensionStates) {
+        self.generation = self.generation.wrapping_add(1);
+        self.map = map;
+    }
+    #[inline(always)]
+    pub(super) fn swap_with(&mut self, other: &mut ExtensionStates) {
+        self.generation = self.generation.wrapping_add(1);
+        std::mem::swap(&mut self.map, other);
+    }
+}
+
+/// Non-owning identity of the lazily built extension states visible in an environment: changes
+/// whenever any extension state is lazily materialized, updated by records or scopes, mutated in
+/// its version overlay, or swapped by realization. Holds no `ExtensionStates` or `State`
+/// references, preserving `im::HashMap` CoW and Lean FBIP exclusivity.
 pub(super) struct BuiltStateStamp {
-    base: ExtensionStates,
-    version: ExtensionStates,
+    base_gen: u64,
+    versions_gen: u64,
+    version: usize,
     scope_log: crate::shared::Identity<Vec<ScopeOp>>,
     applied: crate::shared::Identity<realize::Applied>,
     record_revision: usize,
@@ -1037,7 +1086,7 @@ pub struct Exts {
     ir_decl_map_cache: Option<(State, lean_rt::name::NameSet)>,
     compiler_entries: compiler::Entries,
     persistent_registry: Option<PersistentRegistry>,
-    pub base: ExtensionStates,
+    pub base: BaseStates,
     realizations: realize::Scopes,
     /// The import roots running programs' `importModules` made (`import_modules`), which number the next one's name.
     import_roots: usize,
@@ -1619,7 +1668,9 @@ impl Exts {
         self.pinned_catch_ups.clear();
         self.checked_env = None;
         self.find_memo.clear();
-        self.name_map_ext_cache.clear();
+        self.state_read_memo.clear();
+        self.class_cache.clear();
+        crate::shared::clear_map(&mut self.name_map_ext_cache);
         self.dep_fn_ids.clear();
         if let Some(cache) = &mut self.library_search {
             cache.clear_query_trees();
@@ -3553,7 +3604,7 @@ pub fn end_forwarded<C: Core>(rt: &mut Rt<H<C>>, mark: usize, env: Env<'_>) {
     let ended: Vec<Forwarded> = exts.forwarded.drain(mark..).collect();
     if let Some(f) = ended.into_iter().find(|f| !exts.sees_epoch(seen, f.epoch)) {
         let start = f.start;
-        exts.base = start.base;
+        exts.base.replace(start.base);
         exts.applied = start.applied;
         exts.carried = start.carried;
         if exts.scope_log.len() > start.scope_log {
@@ -4509,7 +4560,7 @@ pub(super) fn simp_decl_cache_begin<C: Core>(
         .exts
         .compiler_entries
         .simp_decl_cache_matches(key)
-        .is_some_and(|stamp| same_built_state_opt(rt, checked_env.get(), Some(stamp)));
+        .is_some_and(|stamp| same_built_state_opt(rt, checked_env.get(), stamp));
     if !hit {
         let stamp = try_built_state_stamp(rt, checked_env.get());
         rt.host.exts.compiler_entries.simp_decl_cache_reset(key, stamp);
@@ -4549,7 +4600,7 @@ pub(super) fn to_lcnf_flags_begin<C: Core>(rt: &mut Rt<H<C>>, checked_env: Env<'
         .exts
         .compiler_entries
         .to_lcnf_flags_matches(key)
-        .is_some_and(|stamp| same_built_state_opt(rt, checked_env.get(), Some(stamp)));
+        .is_some_and(|stamp| same_built_state_opt(rt, checked_env.get(), stamp));
     if !hit {
         let stamp = try_built_state_stamp(rt, checked_env.get());
         rt.host.exts.compiler_entries.to_lcnf_flags_reset(key, stamp);
@@ -6843,8 +6894,9 @@ pub(super) fn built_state_stamp<C: Core>(rt: &Rt<H<C>>, env: Ref<'_>) -> R<Built
     let v = exts_version(Env::of(env)?.exts())?;
     let exts = &rt.host.exts;
     Ok(BuiltStateStamp {
-        base: exts.base.clone(),
-        version: realize::version_states(rt, v),
+        base_gen: exts.base.generation(),
+        versions_gen: exts.versions_gen,
+        version: v,
         scope_log: Shared::identity(&exts.scope_log),
         applied: Shared::identity(&exts.applied),
         record_revision: super::record_revision(),
@@ -6855,7 +6907,8 @@ pub(super) fn built_state_stamp<C: Core>(rt: &Rt<H<C>>, env: Ref<'_>) -> R<Built
 
 pub(super) fn same_built_state<C: Core>(rt: &Rt<H<C>>, env: Ref<'_>, stamp: &BuiltStateStamp) -> R<bool> {
     let exts = &rt.host.exts;
-    if !exts.base.ptr_eq(&stamp.base)
+    if exts.base.generation() != stamp.base_gen
+        || exts.versions_gen != stamp.versions_gen
         || !stamp.scope_log.is(&exts.scope_log)
         || !stamp.applied.is(&exts.applied)
         || stamp.record_revision != super::record_revision()
@@ -6865,7 +6918,7 @@ pub(super) fn same_built_state<C: Core>(rt: &Rt<H<C>>, env: Ref<'_>, stamp: &Bui
         return Ok(false);
     }
     let v = exts_version(Env::of(env)?.exts())?;
-    Ok(realize::same_version_states(rt, v, &stamp.version))
+    Ok(v == stamp.version)
 }
 
 /// `BuiltStateStamp` for an engine environment, or `None` for a pure Lean environment whose extension array is immutable.
@@ -6874,8 +6927,9 @@ pub(super) fn try_built_state_stamp<C: Core>(rt: &Rt<H<C>>, env: Ref<'_>) -> Opt
     let v = checked.exts().external::<Version>()?.get().index;
     let exts = &rt.host.exts;
     Some(BuiltStateStamp {
-        base: exts.base.clone(),
-        version: realize::version_states(rt, v),
+        base_gen: exts.base.generation(),
+        versions_gen: exts.versions_gen,
+        version: v,
         scope_log: Shared::identity(&exts.scope_log),
         applied: Shared::identity(&exts.applied),
         record_revision: super::record_revision(),
@@ -6886,20 +6940,19 @@ pub(super) fn try_built_state_stamp<C: Core>(rt: &Rt<H<C>>, env: Ref<'_>) -> Opt
 
 /// Whether `env` still has the same built extension state as `stamp` (`None` matches pure Lean environments).
 pub(super) fn same_built_state_opt<C: Core>(rt: &Rt<H<C>>, env: Ref<'_>, stamp: Option<&BuiltStateStamp>) -> bool {
-    let Some(stamp) = stamp else { return true };
-    let exts = &rt.host.exts;
-    if !exts.base.ptr_eq(&stamp.base)
-        || !stamp.scope_log.is(&exts.scope_log)
-        || !stamp.applied.is(&exts.applied)
-        || stamp.record_revision != super::record_revision()
-        || stamp.import_states_len != exts.import_states.len()
-        || exts.realizations.active != stamp.active_realization
-    {
-        return false;
-    }
     let Ok(checked) = Env::resolve(rt, env) else { return false };
-    let Some(v) = checked.exts().external::<Version>().map(|v| v.get().index) else { return false };
-    realize::same_version_states(rt, v, &stamp.version)
+    let v_opt = checked.exts().external::<Version>().map(|v| v.get().index);
+    let Some(stamp) = stamp else { return v_opt.is_none(); };
+    let Some(v) = v_opt else { return false; };
+    let exts = &rt.host.exts;
+    v == stamp.version
+        && exts.base.generation() == stamp.base_gen
+        && exts.versions_gen == stamp.versions_gen
+        && stamp.scope_log.is(&exts.scope_log)
+        && stamp.applied.is(&exts.applied)
+        && stamp.record_revision == super::record_revision()
+        && stamp.import_states_len == exts.import_states.len()
+        && exts.realizations.active == stamp.active_realization
 }
 
 /// The extension index of a `PersistentEnvExtension` (its embedded `EnvExtension` at field 0).
@@ -8376,8 +8429,8 @@ pub fn on_zygote_restore<C: Core>(rt: &mut Rt<H<C>>, module: &str, warmed_parser
     rt.host.exts.compiler_entries.clear_module_cache();
     rt.host.exts.compiler_entries_mod = None;
     rt.host.exts.compiler_entries_cache.clear();
-    rt.host.exts.eval_const_by_addr.clear();
-    rt.host.exts.eval_const_by_fn.clear();
+    crate::shared::clear_map(&mut rt.host.exts.eval_const_by_addr);
+    crate::shared::clear_map(&mut rt.host.exts.eval_const_by_fn);
     rt.host.exts.ir_states.clear();
     rt.host.exts.import_states.clear();
     rt.host.exts.server_states.clear();
@@ -8459,8 +8512,8 @@ fn enter_module_resolved<C: Core>(
     rt.host.exts.compiler_entries.clear_module_cache();
     rt.host.exts.compiler_entries_mod = None;
     rt.host.exts.compiler_entries_cache.clear();
-    rt.host.exts.eval_const_by_addr.clear();
-    rt.host.exts.eval_const_by_fn.clear();
+    crate::shared::clear_map(&mut rt.host.exts.eval_const_by_addr);
+    crate::shared::clear_map(&mut rt.host.exts.eval_const_by_fn);
     rt.host.exts.ir_states.clear();
     rt.host.exts.import_states.clear();
     rt.host.exts.server_states.clear();
@@ -8529,8 +8582,8 @@ fn forget_states<C: Core>(rt: &mut Rt<H<C>>) {
     rt.host.exts.compiler_entries.clear_module_cache();
     rt.host.exts.compiler_entries_mod = None;
     rt.host.exts.compiler_entries_cache.clear();
-    rt.host.exts.eval_const_by_addr.clear();
-    rt.host.exts.eval_const_by_fn.clear();
+    crate::shared::clear_map(&mut rt.host.exts.eval_const_by_addr);
+    crate::shared::clear_map(&mut rt.host.exts.eval_const_by_fn);
     rt.host.exts.retired.clear();
     rt.host.exts.retired_views.clear();
     rt.host.exts.discarded.clear();
@@ -8542,7 +8595,7 @@ fn forget_states<C: Core>(rt: &mut Rt<H<C>>) {
     rt.host.exts.base.clear();
     rt.host.exts.state_read_memo.clear();
     rt.host.exts.class_cache.clear();
-    rt.host.exts.name_map_ext_cache.clear();
+    crate::shared::clear_map(&mut rt.host.exts.name_map_ext_cache);
     rt.host.exts.not_regular_init_key = None;
     rt.host.exts.not_regular_init.clear();
     rt.host.exts.initial.clear();
@@ -10151,8 +10204,8 @@ fn single_module_imported_entries<C: Core>(
     let i = ext_idx(ext);
     if rt.host.exts.compiler_entries_mod != Some(current_mod) {
         rt.host.exts.compiler_entries_cache.clear();
-    rt.host.exts.eval_const_by_addr.clear();
-    rt.host.exts.eval_const_by_fn.clear();
+    crate::shared::clear_map(&mut rt.host.exts.eval_const_by_addr);
+    crate::shared::clear_map(&mut rt.host.exts.eval_const_by_fn);
         rt.host.exts.compiler_entries_mod = Some(current_mod);
     }
     if let Some(&cached) = rt.host.exts.compiler_entries_cache.get(&(i, module_idx)) {
@@ -10670,18 +10723,6 @@ fn ensure_state_memo_version(exts: &mut Exts, v: usize, active: usize, now: usiz
     {
         return;
     }
-    // Clear previously populated version_slots using the old bitset.
-    for (w, &bits) in m.version_present.iter().enumerate() {
-        let mut b = bits;
-        while b != 0 {
-            let tz = b.trailing_zeros() as usize;
-            let idx = (w << 6) | tz;
-            if let Some(slot) = m.version_slots.get_mut(idx) {
-                *slot = None;
-            }
-            b &= b - 1;
-        }
-    }
     m.version = v;
     m.versions_gen = exts.versions_gen;
     m.version_record_rev = now;
@@ -10689,6 +10730,7 @@ fn ensure_state_memo_version(exts: &mut Exts, v: usize, active: usize, now: usiz
     m.frozen_lsp_len = fl_len;
     m.version_present = [0; STATE_MEMO_WORDS];
     m.version_has_overflow = false;
+    m.version_check_rec = false;
     if v & (1 << 63) != 0
         || (v != 0 && cv_len != 0 && exts.checked_views.contains_key(&v))
         || (v != 0 && fl_len != 0 && exts.frozen_lsp_versions.contains(&v))
@@ -10702,17 +10744,11 @@ fn ensure_state_memo_version(exts: &mut Exts, v: usize, active: usize, now: usiz
             m.version_is_plain = false;
             return;
         }
-        let check_rec = scope == active && exts.version_records[v - 1].earliest < now;
-        for (&k, s) in exts.versions[v - 1].iter() {
+        m.version_check_rec = scope == active && exts.version_records[v - 1].earliest < now;
+        for &k in exts.versions[v - 1].keys() {
             let word = k >> 6;
             if word < STATE_MEMO_WORDS {
                 m.version_present[word] |= 1u64 << (k & 63);
-                if !check_rec || exts.version_records[v - 1].of(k) >= now {
-                    if m.version_slots.len() <= k {
-                        m.version_slots.resize(k + 1, None);
-                    }
-                    m.version_slots[k] = Some(s.clone());
-                }
             } else {
                 m.version_has_overflow = true;
             }
@@ -10745,13 +10781,14 @@ fn with_env_state_fast<C: Core, T>(
     let exts = &mut rt.host.exts;
     let active = exts.realizations.active();
     let invocation = exts.realizations.invocation();
+    let base_gen = exts.base.generation();
     let base_ok = exts.retired.is_empty()
         && exts.state_read_memo.base_valid
         && exts.state_read_memo.record_rev == now
         && exts.state_read_memo.active_scope == active
         && exts.state_read_memo.invocation == invocation
-        && exts.base.ptr_eq(&exts.state_read_memo.base_snap)
-        && crate::shared::Shared::ptr_eq(&exts.scope_log, &exts.state_read_memo.scope_log_snap);
+        && exts.state_read_memo.base_gen == base_gen
+        && exts.state_read_memo.scope_log_id.as_ref().is_some_and(|id| id.is(&exts.scope_log));
     if base_ok {
         ensure_state_memo_version(exts, v, active, now);
         let m = &exts.state_read_memo;
@@ -10762,7 +10799,9 @@ fn with_env_state_fast<C: Core, T>(
                     if let Some(Some(s)) = m.base_slots.get(i) {
                         return Some(f(s.ref_handle()));
                     }
-                } else if let Some(Some(s)) = m.version_slots.get(i) {
+                } else if (!m.version_check_rec || exts.version_records[v - 1].of(i) >= now)
+                    && let Some(s) = exts.versions[v - 1].get(&i)
+                {
                     return Some(f(s.ref_handle()));
                 }
             }
@@ -10824,17 +10863,18 @@ fn with_env_state_fast<C: Core, T>(
     // Populate `state_read_memo` for unmodified base reads when `retired` is empty.
     if rt.host.exts.retired.is_empty() && i < STATE_MEMO_WORDS * 64 {
         let exts = &mut rt.host.exts;
+        let base_gen = exts.base.generation();
         let m = &mut exts.state_read_memo;
         if !m.base_valid
             || m.record_rev != now
             || m.active_scope != active
             || m.invocation != invocation
-            || !exts.base.ptr_eq(&m.base_snap)
-            || !crate::shared::Shared::ptr_eq(&exts.scope_log, &m.scope_log_snap)
+            || m.base_gen != base_gen
+            || !m.scope_log_id.as_ref().is_some_and(|id| id.is(&exts.scope_log))
         {
             m.base_slots.fill(None);
-            m.base_snap = exts.base.clone();
-            m.scope_log_snap = exts.scope_log.clone();
+            m.base_gen = base_gen;
+            m.scope_log_id = Some(Shared::identity(&exts.scope_log));
             m.record_rev = now;
             m.active_scope = active;
             m.invocation = invocation;
@@ -11081,8 +11121,8 @@ fn declaration_entry<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>, env: Env<'_>, nam
         if rt.host.exts.decl_entries_mod != Some(module) {
             rt.host.exts.decl_entries_cache.clear();
             rt.host.exts.compiler_entries.clear_module_cache();
-            rt.host.exts.eval_const_by_addr.clear();
-            rt.host.exts.eval_const_by_fn.clear();
+            crate::shared::clear_map(&mut rt.host.exts.eval_const_by_addr);
+            crate::shared::clear_map(&mut rt.host.exts.eval_const_by_fn);
             rt.host.exts.decl_entries_mod = Some(module);
         }
         if let Some(cached) = rt.host.exts.decl_entries_cache.get(&(ei, i)) {
