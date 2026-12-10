@@ -989,7 +989,7 @@ pub(super) fn struct_ctor_mono_fields<C: Core>(
                 match rt.elab().m.find(ctor_name) {
                     Some(cinfo) => match &cinfo.kind {
                         ConstKind::Ctor { nparams, nfields, .. } => {
-                            Some((ctor_name, *nparams as usize, *nfields as usize))
+                            Some((ctor_name, cinfo.ty, *nparams as usize, *nfields as usize))
                         }
                         _ => None,
                     },
@@ -1000,11 +1000,18 @@ pub(super) fn struct_ctor_mono_fields<C: Core>(
         },
         None => None,
     };
+    let fields = ctor_lookup.and_then(|(name, ty, num_params, num_fields)| {
+        let m = &mut rt.elab().m;
+        let saved_lctx = m.lctx();
+        m.set_lctx(Ctx(0));
+        let ty = m.with_transparency(Transparency::Default, |m| {
+            to_lcnf_type_full(m, ty, checked_env.is_module())
+        });
+        m.set_lctx(saved_lctx);
+        ty.map(|ty| (name, ty, num_params, num_fields))
+    });
     rt.elab().m.set_exporting(old_exp);
-    let Some((ctor_name, num_params, num_fields)) = ctor_lookup else {
-        return Ok(None);
-    };
-    let Some(lcnf_ty) = other_decl_base_type(rt, core, ctor_name, &[])? else {
+    let Some((ctor_name, lcnf_ty, num_params, num_fields)) = fields else {
         return Ok(None);
     };
     let names = LcnfTypeNames::new(&mut rt.elab().m);
