@@ -232,6 +232,25 @@ impl<T: 'static> Shared<T> {
             Self::Moved => unreachable!("Shared::Moved"),
         }
     }
+    /// In the zygote, before the value is handed out by `clone`: frozen in the publish arena, so that its clones copy a
+    /// reference and a live value's count, on a page lanes map, is not written again. Elsewhere it changes nothing.
+    pub fn publish(&mut self) where T: Clone {
+        if !in_zygote_mode() || !leap_sys::allocator::zygote_routing() { return; }
+        match self {
+            Self::Live(rc) => {
+                let frozen: &'static T = {
+                    let _shared = leap_sys::allocator::enter_zygote_shared();
+                    Box::leak(Box::new((**rc).clone()))
+                };
+                let Self::Live(rc) = std::mem::replace(self, Self::Frozen(frozen)) else { unreachable!() };
+                std::mem::forget(rc);
+            }
+            Self::Zygote(..) => self.freeze(),
+            Self::Frozen(_) => {}
+            Self::Moved => unreachable!("Shared::Moved"),
+        }
+    }
+
     /// Freeze this value once in `freeze_base()` before the first `fork()`.
     #[inline]
     pub fn is_frozen(&self) -> bool {

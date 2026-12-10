@@ -318,6 +318,8 @@ impl Meta {
     }
 
     pub fn realization_environment(&mut self, imported: bool) -> Environment {
+        self.env.wf.publish();
+        self.env.structural.publish();
         let (mut visible, mut loaded) = (self.visible.clone(), self.loaded.clone());
         if imported && let Some(modules) = &self.modules && let Some(current) = modules.current {
             for set in [&mut visible, &mut loaded].into_iter().flatten() {
@@ -367,6 +369,8 @@ impl Meta {
     /// module's (`realization_environment(true)`). The root's import closure does not have the build's current module,
     /// whose constants and instances come after the import's.
     pub fn import_root_environment(&mut self, root: Name) -> Environment {
+        self.env.wf.publish();
+        self.env.structural.publish();
         let modules = self.modules.as_ref().expect("an import root without the build's modules");
         let r = modules.index(root).expect("an import root among the modules");
         let (visible, loaded) = (modules.visible(r), modules.loaded(r));

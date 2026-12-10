@@ -23,13 +23,15 @@ pub(super) struct Scopes {
     base_contexts: Vec<Weak<Context>>,
     /// Inherited zygote contexts in a forked lane (read-only; empty in the zygote).
     zygote_contexts: Vec<Weak<Context>>,
+    /// The contexts the zygote made after its base froze, by slot: the process's for good ([`CtxRef::Kept`]).
+    kept: crate::shared::LaneMap<usize, &'static Context>,
     contexts: Vec<Weak<Context>>,
     free_contexts: Vec<usize>,
     expired: Rc<std::cell::RefCell<Vec<usize>>>,
     retired: Rc<std::cell::RefCell<Vec<Rc<Context>>>>,
     imported: FxHashMap<u32, State>,
     /// The import roots programs' `importModules` made, by their imports ([`ImportKey`]): kept for the process.
-    import_roots: FxHashMap<ImportKey, Rc<Context>>,
+    import_roots: FxHashMap<ImportKey, CtxRef>,
     /// The realization contexts `enableRealizationsForConst` made for the module's constants when they were declared, by
     /// constant, kept with their memo for the rest of the module: the environments the native elaborator gives Lean
     /// code later do not carry them.
@@ -86,6 +88,24 @@ struct Context {
     _slot: ContextSlot,
 }
 
+/// A realization context, held: counted, or one the zygote made after its base froze, which it keeps for the process
+/// and its lanes inherit, held by reference so that holding it writes no count on a page a lane maps.
+#[derive(Clone)]
+enum CtxRef {
+    Counted(Rc<Context>),
+    Kept(&'static Context),
+}
+
+impl std::ops::Deref for CtxRef {
+    type Target = Context;
+    fn deref(&self) -> &Context {
+        match self {
+            Self::Counted(rc) => rc,
+            Self::Kept(r) => r,
+        }
+    }
+}
+
 impl Context {
     fn body(&self) -> std::cell::Ref<'_, ContextBody> {
         std::cell::Ref::map(self.body.borrow(), |b| b.as_ref().expect("frozen realization context"))
@@ -94,18 +114,23 @@ impl Context {
 
 struct ContextSlot {
     id: usize,
-    expired: Rc<std::cell::RefCell<Vec<usize>>>,
+    /// Where the slot goes when its context dies: none for a kept context, which does not.
+    expired: Option<Rc<std::cell::RefCell<Vec<usize>>>>,
 }
 
 impl Drop for ContextSlot {
-    fn drop(&mut self) { self.expired.borrow_mut().push(self.id); }
+    fn drop(&mut self) {
+        if let Some(expired) = &self.expired {
+            expired.borrow_mut().push(self.id);
+        }
+    }
 }
 
 /// Native-backed environment fields retain their declaration-time context. Finalizers enqueue their roots;
 /// releasing the context's Lean values runs outside the runtime's external-object finalization walk.
 pub(super) struct Root {
     pub(super) id: usize,
-    context: Option<Rc<Context>>,
+    context: Option<CtxRef>,
     const2modidx: std::cell::OnceCell<State>,
     retired: Option<Rc<std::cell::RefCell<Vec<Rc<Context>>>>>,
     retired_objects: Option<Rc<std::cell::RefCell<Vec<State>>>>,
@@ -119,7 +144,7 @@ impl Root {
 
 impl Drop for Root {
     fn drop(&mut self) {
-        if let (Some(ctx), Some(retired)) = (self.context.take(), self.retired.as_ref()) {
+        if let (Some(CtxRef::Counted(ctx)), Some(retired)) = (self.context.take(), self.retired.as_ref()) {
             retired.borrow_mut().push(ctx);
         }
         if let (Some(map), Some(retired)) = (self.const2modidx.take(), self.retired_objects.as_ref()) {
@@ -447,7 +472,7 @@ impl Scopes {
                 self.lookups.retain(|k, _| k.0 != id);
                 self.queries.retain(|k, _| k.0 != id);
             }
-            let frozen = self.base_contexts.len() + self.zygote_contexts.len();
+            let frozen = self.frozen_len();
             for id in expired {
                 if id <= frozen {
                     continue;
@@ -483,19 +508,29 @@ impl Scopes {
         self.queries.insert(key, answer);
     }
     pub(super) fn root(&self, id: usize) -> Root {
-        Root { id, context: Some(self.context(id)), const2modidx: std::cell::OnceCell::new(), retired: Some(self.retired.clone()), retired_objects: None }
+        let context = self.context(id);
+        // A kept context is never retired: a root of it holds nothing to give back.
+        let retired = matches!(context, CtxRef::Counted(_)).then(|| self.retired.clone());
+        Root { id, context: Some(context), const2modidx: std::cell::OnceCell::new(), retired, retired_objects: None }
     }
-    fn context(&self, id: usize) -> Rc<Context> {
+    /// The slots below a process's own contexts: the base's, the zygote's a lane inherited, and the kept ones.
+    fn frozen_len(&self) -> usize {
+        self.base_contexts.len() + self.zygote_contexts.len() + self.kept.len()
+    }
+    fn context(&self, id: usize) -> CtxRef {
         let b = self.base_contexts.len();
         let z = self.zygote_contexts.len();
+        if let Some(&kept) = self.kept.get(&id) {
+            return CtxRef::Kept(kept);
+        }
         let slot = if id <= b {
             &self.base_contexts[id - 1]
         } else if id <= b + z {
             &self.zygote_contexts[id - 1 - b]
         } else {
-            &self.contexts[id - 1 - b - z]
+            &self.contexts[id - 1 - self.frozen_len()]
         };
-        slot.upgrade().expect("a referenced realization context")
+        CtxRef::Counted(slot.upgrade().expect("a referenced realization context"))
     }
     fn modules(&self, id: usize, retired_objects: &Rc<std::cell::RefCell<Vec<State>>>) -> Obj {
         if id == 0 {
@@ -605,7 +640,7 @@ fn freeze_kernel<C: Core>(rt: &mut Rt<H<C>>, kenv: Ref<'_>, template: State) -> 
 
 /// A context of the current branch for environment `env` (an `Environment` or a `Kernel.Environment`, borrowed), at
 /// the constants epoch of `env`: the registry holds it weakly, so the caller keeps it until an environment does.
-fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: bool, template: State) -> R<Rc<Context>> {
+fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: bool, template: State) -> R<CtxRef> {
     ensure_import_layers(rt);
     let module = rt.elab().module;
     let native = rt.elab().m.realization_environment(imported);
@@ -709,11 +744,22 @@ fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: boo
 }
 
 /// A new context in a free slot of the registry, which holds it weakly.
-fn register_context<C: Core>(rt: &mut Rt<H<C>>, context: impl FnOnce(ContextSlot) -> Context) -> Rc<Context> {
+fn register_context<C: Core>(rt: &mut Rt<H<C>>, context: impl FnOnce(ContextSlot) -> Context) -> CtxRef {
     let scopes = &mut rt.host.exts.realizations;
-    let base = scopes.base_contexts.len() + scopes.zygote_contexts.len();
+    let base = scopes.frozen_len();
+    // The zygote, its base frozen, keeps what it makes for its lanes: a kept context is never counted again.
+    if crate::shared::in_zygote_mode() && leap_sys::allocator::zygote_routing() {
+        debug_assert!(scopes.contexts.is_empty(), "a zygote context counted after the base froze");
+        let id = base + 1;
+        let kept: &'static Context = {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            Box::leak(Box::new(context(ContextSlot { id, expired: None })))
+        };
+        scopes.kept.insert(id, kept);
+        return CtxRef::Kept(kept);
+    }
     let id = scopes.free_contexts.pop().unwrap_or(base + scopes.contexts.len() + 1);
-    let context = Rc::new(context(ContextSlot { id, expired: scopes.expired.clone() }));
+    let context = Rc::new(context(ContextSlot { id, expired: Some(scopes.expired.clone()) }));
     debug_assert!(id > base, "lane reusing a zygote context slot");
     let local = id - 1 - base;
     if local < scopes.contexts.len() {
@@ -721,7 +767,7 @@ fn register_context<C: Core>(rt: &mut Rt<H<C>>, context: impl FnOnce(ContextSlot
     } else {
         scopes.contexts.push(Rc::downgrade(&context));
     }
-    context
+    CtxRef::Counted(context)
 }
 
 /// The environment a running program's `Lean.importModules` makes, of import root `root` (`Core::import_root`), whose
@@ -804,7 +850,7 @@ pub(super) fn reused_import_root<C: Core>(rt: &mut Rt<H<C>>, key: &ImportKey, op
 /// A new environment of import root context `context`, as `finalizeImport` makes one: of its own realization context,
 /// of its frozen self, the options `opts` (borrowed) and an empty realization map, with the header extension states of
 /// the root's import level.
-fn root_environment<C: Core>(rt: &mut Rt<H<C>>, context: &Rc<Context>, opts: Ref<'_>) -> R<Obj> {
+fn root_environment<C: Core>(rt: &mut Rt<H<C>>, context: &CtxRef, opts: Ref<'_>) -> R<Obj> {
     let id = context._slot.id;
     let f = rt.host.fns.realization_helpers[1];
     let map = helper_obj(rt, f, [Obj::scalar(0)])?;
