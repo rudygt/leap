@@ -35,7 +35,7 @@ Thread ids are `thread:delegated-task:command%3Amcp%3A<parent>%3Adelegate-task%3
 | Writer 2 — pair 2 (Terms, Nbe, Phys/EngineFrame/EnginePhysFrame/EnginePhysCore, Rep) | Claude Opus 5.5 high | `9142a822…/508c5619-e968-4797-9a81-8cd493d38193` | `bx_zux2amrd` (xlarge) |
 | Writer wave 1 — pair 1 (Check, Session, Stateful logic, Marks, HostBridge, CallFrames, Query; end-statement architecture and presentation) | antigravity-3 gemini-4-neon, thought high (Gregor, 12-10: the critical role) | `a7c380e0…/9ae44238-92bc-4f94-892c-b46a366ff5aa` | `bx_mgthscch` (xlarge) |
 | Prover 1c — pair 1; pushback to wave 1 | pi boundless/deepseek-v4.1-flash, thinking high | `5eba6058…/752ed2ad-4113-42d1-a9be-f4273344924a` | `bx_mgthscch` (xlarge) |
-| Prover 1d — pair 1, second prover; pushback to wave 1 | pi boundless/deepseek-v4.1-flash, thinking high | `4ac907e3…/b40ea810-3dfe-4ddf-a904-377450343618` | `bx_mgthscch` (xlarge) |
+| Prover 1d — works for pair 2; pushback to Writer 2 | pi boundless/deepseek-v4.1-flash, thinking high | `4ac907e3…/b40ea810-3dfe-4ddf-a904-377450343618` | `bx_zux2amrd` (xlarge) |
 | Prover 2c — pair 2, second prover; pushback to Writer 2 | pi boundless/deepseek-v4.1-flash, thinking high | `4ac907e3…/9f217f4c-136e-468f-b4b0-71abcca1dc47` | `bx_zux2amrd` (xlarge) |
 | Prover 1s — pair 1, hard items; run by wave 1 | codex gpt-6.2-sol, reasoning high | `4ac907e3…/0db2e630-fd9c-4d33-a923-1bb25cc79b32` | `bx_269d8cbg` (xlarge) |
 | Host refinement owner (solo: SimpleHost rules, pure step, Host/Refinement) | Claude Opus 5.5 high | `4ac907e3…/00594924-ea8a-4c2b-b7b4-e235fe203a27` | `bx_99d5rttr` (xlarge) |
