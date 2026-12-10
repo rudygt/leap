@@ -3397,10 +3397,17 @@ impl<H: Host> Rt<H> {
         if self.uninitialized.contains_key(&f) {
             return trap(format!("cannot evaluate `[init]` declaration '{}' in the same module", self.fns[f as usize].name.to_string()));
         }
-        let use_priv = leap_sys::allocator::zygote_routing() && !self.inits.contains_key(&f);
+        let routing = leap_sys::allocator::zygote_routing();
+        let use_priv = routing && !self.inits.contains_key(&f);
         let impure_before = crate::obj::impure_epoch();
         let mut v = {
-            let _priv = use_priv.then(leap_sys::allocator::enter_zygote_private);
+            let _mode = if use_priv {
+                Some(leap_sys::allocator::enter_zygote_private())
+            } else if routing {
+                Some(leap_sys::allocator::enter_zygote_shared())
+            } else {
+                None
+            };
             if let Some(&init) = self.inits.get(&f) {
                 self.initializing += 1;
                 let r = self.call(init, &[bx(0) as u64]);
@@ -3428,7 +3435,7 @@ impl<H: Host> Rt<H> {
         if ret_obj && v != 0 && v & 1 == 0 {
             // SAFETY: the constant's non-scalar object value, owned until marked persistent below.
             let obj = unsafe { Obj::from_word(v) };
-            let obj = if use_priv && leap_sys::allocator::is_priv_ptr(obj.borrow().addr() as *const u8) {
+            let obj = if routing && leap_sys::allocator::is_priv_ptr(obj.borrow().addr() as *const u8) {
                 match crate::obj::copy_priv_to_shared(obj.borrow()) {
                     Some(copied) => {
                         drop(obj);
