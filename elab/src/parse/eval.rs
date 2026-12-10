@@ -462,6 +462,9 @@ impl Memo {
             v.freeze(memo);
         }
     }
+    pub(super) fn init_builtins(&self, names: &mut crate::name::Names) {
+        let _ = self.builtins.get_or_init(|| Builtins::new(names));
+    }
     pub(super) fn freeze_base(&mut self) {
         self.consts.freeze_base();
     }

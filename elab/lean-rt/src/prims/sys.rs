@@ -139,9 +139,14 @@ fn force_shared_thunk<H: Host>(rt: &mut Rt<H>, thunk: Ref<'_>) -> R<Obj> {
     if crate::obj::in_forked_lane() && thunk.is_persistent() {
         if let Some(v) = thunk.thunk_value_owned() { return Ok(v); }
         if let Some(function) = thunk.thunk_closure_owned() {
-            let value = rt.apply_obj::<Obj>(function, [Obj::scalar(0)])
-                .and_then(|value| retain_stored(rt, value, bx(0) as usize))?;
-            return Ok(crate::obj::lane_thunk_set(thunk.addr(), value));
+            match crate::obj::lane_thunk_begin(thunk.addr()) {
+                Ok(v) => return Ok(v),
+                Err(token) => {
+                    let value = rt.apply_obj::<Obj>(function, [Obj::scalar(0)])
+                        .and_then(|value| retain_stored(rt, value, bx(0) as usize))?;
+                    return Ok(token.finish(value));
+                }
+            }
         }
     }
     loop {

@@ -263,30 +263,21 @@ pub fn clock_ticks_per_sec() -> u64 {
 /// Assert that only this thread (and optionally the main thread waiting on it in `stack::run`) exists in this process.
 fn assert_no_extra_threads(what: &str) {
     let main = std::process::id() as libc::pid_t;
-    let me: libc::pid_t = std::fs::read_link("/proc/thread-self")
-        .expect("this thread's id")
-        .file_name()
-        .and_then(|t| t.to_str()?.parse().ok())
-        .expect("this thread's id");
-    let read_threads = || -> Vec<libc::pid_t> {
-        let mut buf = [0i32; 64];
-        let n = crate::allocator::list_process_tids(&mut buf);
-        buf[..n].to_vec()
-    };
-    let mut threads = read_threads();
-    if !threads.iter().all(|&t| t == me || t == main) {
+    let me: libc::pid_t = crate::allocator::current_tid();
+    let mut buf = [0i32; 64];
+    let mut n = crate::allocator::list_process_tids(&mut buf);
+    if !buf[..n].iter().all(|&t| t == me || t == main) {
         // On Linux, `pthread_join` returns via `CLONE_CHILD_CLEARTID` slightly before the kernel removes
         // the exiting thread's `/proc/self/task/<tid>` entry; wait briefly for the reap to finish.
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
-        while !threads.iter().all(|&t| t == me || t == main) && std::time::Instant::now() < deadline {
+        while !buf[..n].iter().all(|&t| t == me || t == main) && std::time::Instant::now() < deadline {
             std::thread::yield_now();
-            threads = read_threads();
+            n = crate::allocator::list_process_tids(&mut buf);
         }
     }
-    assert!(
-        threads.iter().all(|&t| t == me || t == main),
-        "threads besides the main one when {what}: {threads:?}"
-    );
+    if !buf[..n].iter().all(|&t| t == me || t == main) {
+        panic!("threads besides the main one when forking {what}: {:?}", &buf[..n]);
+    }
 }
 
 /// Fork the process, returning `Ok(None)` in the child and `Ok(Some(pid))` in the parent.
@@ -295,7 +286,10 @@ pub fn fork_process() -> io::Result<Option<libc::pid_t>> {
     // SAFETY: callers close worker pools / verify single-threaded state before calling `fork_process`.
     match unsafe { libc::fork() } {
         -1 => Err(io::Error::last_os_error()),
-        0 => Ok(None),
+        0 => {
+            crate::write_watch::on_fork_child_early();
+            Ok(None)
+        }
         pid => Ok(Some(pid)),
     }
 }
@@ -303,7 +297,7 @@ pub fn fork_process() -> io::Result<Option<libc::pid_t>> {
 /// Fork a build worker child after verifying no extra threads exist; in the child sets `PR_SET_PDEATHSIG(SIGKILL)`
 /// (exiting if the parent already died) and returns `Ok(None)`; in the parent returns `Ok(Some((pid, pidfd)))`.
 pub fn fork_child_pidfd(what: &str) -> io::Result<Option<(libc::pid_t, OwnedFd)>> {
-    assert_no_extra_threads(&format!("forking {what}"));
+    assert_no_extra_threads(what);
     let main = std::process::id() as libc::pid_t;
     match fork_process()? {
         None => {

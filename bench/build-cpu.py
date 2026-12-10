@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """build-cpu.py OUT [SECONDS] [--cpus LIST]: sample CPU time (scoped to CPUs when given) and a leap build's zygote.
 
-Every SECONDS (default 5) a line of OUT (JSON lines): seconds since the start; the shares of the selected CPUs' time
+Every SECONDS (default 2) a line of OUT (JSON lines): seconds since the start; the shares of the selected CPUs' time
 since the previous line spent in user code, in the kernel (system, irq and softirq) and idle or waiting; and of the
 build's zygote (the `leap-elab build` process whose parent is not one): its pid, its user and system CPU seconds so far,
 its resident memory and its number of mappings; and the number of `leap-elab build` processes.
+Captures a final sample on SIGTERM/SIGINT so the zygote's final CPU time is recorded accurately.
 """
 import json
 import os
+import signal
 import sys
 import time
 
@@ -42,7 +44,7 @@ while i < len(args):
         i += 1
 
 out_path = positional[0]
-interval = float(positional[1]) if len(positional) > 1 else 5.0
+interval = float(positional[1]) if len(positional) > 1 else 2.0
 ticks = os.sysconf('SC_CLK_TCK')
 page = os.sysconf('SC_PAGE_SIZE')
 cpu_tags = {f'cpu{c}' for c in cpus} if cpus is not None else None
@@ -90,28 +92,57 @@ def builds():
     return found
 
 
+stop = False
+
+
+def handle_stop(_signum, _frame):
+    global stop
+    stop = True
+
+
+signal.signal(signal.SIGTERM, handle_stop)
+signal.signal(signal.SIGINT, handle_stop)
+
 start = time.monotonic()
 before = machine()
+
+
+def emit_sample(out):
+    global before
+    now = machine()
+    user, kernel, idle, total = (b - a for a, b in zip(before, now))
+    before = now
+    if total <= 0:
+        return
+    processes = builds()
+    row = {
+        't': round(time.monotonic() - start, 2),
+        'user': round(100 * user / total, 2),
+        'kernel': round(100 * kernel / total, 2),
+        'idle': round(100 * idle / total, 2),
+        'builds': len(processes),
+    }
+    zygotes = [pid for pid, (parent, *_rest) in processes.items() if parent not in processes]
+    if zygotes:
+        pid = min(zygotes)
+        _parent, utime, stime, rss = processes[pid]
+        try:
+            with open(f'/proc/{pid}/maps') as f:
+                mappings = sum(1 for _ in f)
+        except OSError:
+            mappings = 0
+        row.update(
+            zygote=pid,
+            zygoteUser=round(utime / ticks, 2),
+            zygoteSystem=round(stime / ticks, 2),
+            zygoteRss=rss * page,
+            zygoteMappings=mappings,
+        )
+    out.write(json.dumps(row) + '\n')
+    out.flush()
+
+
 with open(out_path, 'w') as out:
-    while True:
+    while not stop:
         time.sleep(interval)
-        now = machine()
-        user, kernel, idle, total = (b - a for a, b in zip(before, now))
-        before = now
-        total = max(total, 1)
-        processes = builds()
-        row = {'t': round(time.monotonic() - start, 1), 'user': round(100 * user / total, 2),
-               'kernel': round(100 * kernel / total, 2), 'idle': round(100 * idle / total, 2), 'builds': len(processes)}
-        zygotes = [pid for pid, (parent, *_rest) in processes.items() if parent not in processes]
-        if zygotes:
-            pid = min(zygotes)
-            _parent, utime, stime, rss = processes[pid]
-            try:
-                with open(f'/proc/{pid}/maps') as f:
-                    mappings = sum(1 for _ in f)
-            except OSError:
-                mappings = 0
-            row.update(zygote=pid, zygoteUser=round(utime / ticks, 2), zygoteSystem=round(stime / ticks, 2),
-                       zygoteRss=rss * page, zygoteMappings=mappings)
-        out.write(json.dumps(row) + '\n')
-        out.flush()
+        emit_sample(out)

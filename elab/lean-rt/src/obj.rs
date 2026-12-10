@@ -343,7 +343,9 @@ struct LaneOverlay {
     thunks_nonempty: std::sync::atomic::AtomicBool,
     refs: std::sync::Mutex<rustc_hash::FxHashMap<usize, Option<usize>>>,
     refs_cv: std::sync::Condvar,
-    thunks: std::sync::Mutex<rustc_hash::FxHashMap<usize, usize>>,
+    /// `None` while one thread is actively evaluating the persistent thunk; `Some(raw)` once ready.
+    thunks: std::sync::Mutex<rustc_hash::FxHashMap<usize, Option<usize>>>,
+    thunks_cv: std::sync::Condvar,
 }
 
 impl LaneOverlay {
@@ -355,6 +357,7 @@ impl LaneOverlay {
             refs: std::sync::Mutex::new(rustc_hash::FxHashMap::default()),
             refs_cv: std::sync::Condvar::new(),
             thunks: std::sync::Mutex::new(rustc_hash::FxHashMap::default()),
+            thunks_cv: std::sync::Condvar::new(),
         }
     }
 }
@@ -371,23 +374,66 @@ pub(crate) fn in_forked_lane() -> bool {
     LANE_OVERLAY.get().is_some()
 }
 
-pub(crate) fn lane_thunk_set(addr: usize, value: Obj) -> Obj {
-    let overlay = LANE_OVERLAY.get().expect("lane_thunk_set outside forked lane");
+/// Exclusive evaluation token for an unforced persistent thunk in a forked lane. If evaluation
+/// traps or unwinds before [`LaneThunkEval::finish`], dropping the token releases waiters.
+pub(crate) struct LaneThunkEval {
+    addr: usize,
+    active: bool,
+}
+
+impl Drop for LaneThunkEval {
+    fn drop(&mut self) {
+        if self.active
+            && let Some(overlay) = LANE_OVERLAY.get()
+        {
+            let mut map = overlay.thunks.lock().expect("lane thunk overlay lock");
+            if matches!(map.get(&self.addr), Some(None)) {
+                map.remove(&self.addr);
+            }
+            overlay.thunks_cv.notify_all();
+        }
+    }
+}
+
+/// Arbitrate evaluation of a persistent thunk at `addr` across all threads in a forked lane.
+/// Returns `Ok(value)` if already computed (waiting if another thread is currently evaluating it),
+/// or `Err(token)` granting this thread exclusive evaluation rights.
+pub(crate) fn lane_thunk_begin(addr: usize) -> Result<Obj, LaneThunkEval> {
+    let overlay = LANE_OVERLAY.get().expect("lane_thunk_begin outside forked lane");
     let mut map = overlay.thunks.lock().expect("lane thunk overlay lock");
-    if let Some(&existing) = map.get(&addr) {
-        let p = ptr::with_exposed_provenance_mut(existing);
-        inc_n(p, 1);
-        drop(map);
-        drop(value);
-        return Obj(p, std::marker::PhantomData);
+    loop {
+        match map.get(&addr) {
+            Some(Some(existing)) => {
+                let p = ptr::with_exposed_provenance_mut(*existing);
+                inc_n(p, 1);
+                return Ok(Obj(p, std::marker::PhantomData));
+            }
+            Some(None) => {
+                map = overlay.thunks_cv.wait(map).expect("lane thunk overlay wait");
+            }
+            None => {
+                map.insert(addr, None);
+                overlay.thunks_nonempty.store(true, Ordering::Release);
+                return Err(LaneThunkEval { addr, active: true });
+            }
+        }
     }
-    if overlay.multithreaded.load(Ordering::Acquire) {
-        value.mark_mt();
+}
+
+impl LaneThunkEval {
+    pub(crate) fn finish(mut self, value: Obj) -> Obj {
+        let overlay = LANE_OVERLAY.get().expect("lane_thunk_finish outside forked lane");
+        let mut map = overlay.thunks.lock().expect("lane thunk overlay lock");
+        if overlay.multithreaded.load(Ordering::Acquire) {
+            value.mark_mt();
+        }
+        let copy = value.clone();
+        map.insert(self.addr, Some(value.into_raw() as usize));
+        overlay.thunks_nonempty.store(true, Ordering::Release);
+        self.active = false;
+        overlay.thunks_cv.notify_all();
+        copy
     }
-    let copy = value.clone();
-    map.insert(addr, value.into_raw() as usize);
-    overlay.thunks_nonempty.store(true, Ordering::Release);
-    copy
 }
 
 /// Touch lane thread-locals with destructors once in the zygote before `fork()` so glibc
@@ -414,7 +460,7 @@ pub(crate) fn note_multithreaded() {
         }
         {
             let map = overlay.thunks.lock().expect("lane thunk overlay lock");
-            for &raw in map.values() {
+            for raw in map.values().flatten().copied() {
                 mark_mt(ptr::with_exposed_provenance_mut(raw));
             }
         }
@@ -856,7 +902,7 @@ fn carve(f: &mut Free, sz: usize) -> O {
     // initialized with a `Chunk` header at offset 0, and carved sequentially up to `f.end`.
     unsafe {
         if (f.end as usize) - (f.next as usize) < sz {
-            if !f.next.is_null() {
+            if !f.next.is_null() && !leap_sys::allocator::zygote_routing() {
                 (**f.chunks.last().expect("current small-object chunk")).used =
                     f.next as usize - (f.end as usize - chunk_size) - CHUNK_HEADER;
             }
@@ -5263,8 +5309,8 @@ impl<'a> Ref<'a> {
                 }
             } else if overlay.thunks_nonempty.load(Ordering::Acquire) || overlay.multithreaded.load(Ordering::Acquire) {
                 let map = overlay.thunks.lock().expect("lane thunk overlay lock");
-                if let Some(&raw) = map.get(&addr) {
-                    return raw;
+                if let Some(opt) = map.get(&addr) {
+                    return opt.unwrap_or(0);
                 }
             }
         }
@@ -5274,12 +5320,29 @@ impl<'a> Ref<'a> {
     #[inline(always)]
     pub fn read_scalar_cell(self) -> usize {
         assert!(matches!(self.object_kind(), ObjKind::Ref), "a sync cell");
+        if self.is_persistent()
+            && let Some(overlay) = LANE_OVERLAY.get()
+            && (overlay.refs_nonempty.load(Ordering::Acquire) || overlay.multithreaded.load(Ordering::Acquire))
+        {
+            let map = overlay.refs.lock().expect("lane ref overlay lock");
+            if let Some(Some(raw)) = map.get(&self.addr()) {
+                return unbx(ptr::with_exposed_provenance_mut(*raw));
+            }
+        }
         unbx(self.cell_val_atomic().load(Ordering::Relaxed))
     }
     /// Write a boxed scalar word into a cooperative sync `REF` cell (mutex/condvar state).
     #[inline(always)]
     pub fn write_scalar_cell(self, value: usize) {
         assert!(matches!(self.object_kind(), ObjKind::Ref), "a sync cell");
+        if self.is_persistent()
+            && let Some(overlay) = LANE_OVERLAY.get()
+        {
+            let mut map = overlay.refs.lock().expect("lane ref overlay lock");
+            map.insert(self.addr(), Some(bx(value) as usize));
+            overlay.refs_nonempty.store(true, Ordering::Release);
+            return;
+        }
         self.cell_val_atomic().store(bx(value), Ordering::Relaxed);
     }
     /// Read a thunk's evaluated value, owned, if it has already been forced.
@@ -5300,8 +5363,8 @@ impl<'a> Ref<'a> {
             }
             if overlay.thunks_nonempty.load(Ordering::Acquire) || overlay.multithreaded.load(Ordering::Acquire) {
                 let map = overlay.thunks.lock().expect("lane thunk overlay lock");
-                if let Some(&raw) = map.get(&self.addr()) {
-                    let p = ptr::with_exposed_provenance_mut(raw);
+                if let Some(Some(raw)) = map.get(&self.addr()) {
+                    let p = ptr::with_exposed_provenance_mut(*raw);
                     inc_n(p, 1);
                     return Some(Obj(p, std::marker::PhantomData));
                 }
@@ -5604,5 +5667,139 @@ impl ExternalEntry {
     #[inline(always)]
     pub fn object_as<T: Hosted>(&self) -> Ref<'_, T> {
         Ref(self.ptr(), std::marker::PhantomData)
+    }
+}
+
+/// Traverse every Lean object reachable from `roots` and check that no heap object pointer,
+/// owned `External` payload pointer, or `BigInt` backing allocation lies inside `[lo, hi)`.
+/// Returns the number of distinct heap objects visited, or `Err((bad_addr, label))` on the first violation.
+pub fn check_graph_outside_range(
+    roots: &[Ref<'_>],
+    lo: usize,
+    hi: usize,
+    visited: &mut rustc_hash::FxHashSet<usize>,
+) -> Result<usize, (usize, &'static str)> {
+    if lo == 0 || lo >= hi {
+        return Ok(0);
+    }
+    let in_bad = |addr: usize| addr >= lo && addr < hi;
+    let mut work: Vec<Ref<'_>> = Vec::with_capacity(roots.len().max(16));
+    work.extend_from_slice(roots);
+    let mut checked = 0usize;
+    while let Some(r) = work.pop() {
+        if r.is_scalar() {
+            continue;
+        }
+        let addr = r.addr();
+        if addr == 0 {
+            continue;
+        }
+        if in_bad(addr) {
+            return Err((addr, "Lean Obj"));
+        }
+        if !visited.insert(addr) {
+            continue;
+        }
+        checked += 1;
+        match r.graph_node() {
+            GraphNode::Compound(fields) => {
+                for &f in fields {
+                    if !f.is_scalar() {
+                        work.push(f);
+                    }
+                }
+            }
+            GraphNode::Thunk => {
+                if let Some(v) = r.thunk_value_ref() {
+                    work.push(v);
+                }
+            }
+            GraphNode::Task => {
+                if let Some(v) = r.task_result() {
+                    work.push(v);
+                }
+            }
+            GraphNode::External => {
+                if let Some((_, data)) = r.external_word()
+                    && in_bad(data)
+                {
+                    return Err((data, "External payload"));
+                }
+                for i in 0..4 {
+                    if let Some(f) = r.external_field(i) {
+                        work.push(f);
+                    }
+                }
+            }
+            GraphNode::Leaf | GraphNode::Promise | GraphNode::Ref => {}
+        }
+    }
+    Ok(checked)
+}
+
+#[cfg(test)]
+mod lane_overlay_tests {
+    use super::*;
+    use std::sync::{Arc, Barrier, atomic::AtomicUsize};
+
+    #[test]
+    fn lane_overlay_sync_cell_and_thunk_arbitration() {
+        let _ = LANE_OVERLAY.set(Box::new(LaneOverlay::new()));
+        // 1. Inherited persistent cooperative mutex cell (`REF` holding scalar 0):
+        // `write_scalar_cell`/`read_scalar_cell` must route through `LaneOverlay` and leave
+        // the underlying cell word untouched (`bx(0)`).
+        let cell = alloc_cell(REF, Some(Obj::scalar(0)), Some(Obj::scalar(0)), 0, false);
+        cell.mark_persistent();
+        let r = cell.borrow();
+        assert_eq!(r.read_scalar_cell(), 0);
+        r.write_scalar_cell(42);
+        assert_eq!(r.read_scalar_cell(), 42);
+        // Direct raw load of the underlying cell slot must still be 0 (zero writes to inherited page).
+        assert_eq!(unbx(r.cell_val_atomic().load(Ordering::Acquire)), 0);
+
+        // 2. Concurrent persistent thunk evaluation arbitration: two threads racing to force the
+        // same persistent thunk must evaluate the body exactly once and both receive the result.
+        note_multithreaded();
+        let thunk_addr = 0xdead_beef_0000usize;
+        let evals = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let evals = Arc::clone(&evals);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                match lane_thunk_begin(thunk_addr) {
+                    Ok(v) => unbx(v.borrow().0),
+                    Err(token) => {
+                        evals.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        let v = token.finish(Obj::scalar(777));
+                        unbx(v.borrow().0)
+                    }
+                }
+            }));
+        }
+        let results: Vec<usize> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(results, vec![777, 777]);
+        assert_eq!(evals.load(Ordering::SeqCst), 1, "persistent thunk must evaluate exactly once");
+    }
+
+    #[test]
+    fn check_graph_outside_range_detects_nested_obj_and_external_payload() {
+        let leaf = Obj::ctor(0, [], 8);
+        let leaf_addr = leaf.borrow().addr();
+        let outer = Obj::ctor(0, [leaf], 0);
+        let mut visited = rustc_hash::FxHashSet::default();
+        assert!(check_graph_outside_range(&[outer.borrow()], leaf_addr, leaf_addr + 64, &mut visited).is_err());
+
+        visited.clear();
+        let fake_priv = 0x7000_1234_0000usize;
+        let ext = Obj::external_word(1, fake_priv + 16);
+        let wrap = Obj::ctor(0, [ext], 0);
+        assert_eq!(
+            check_graph_outside_range(&[wrap.borrow()], fake_priv, fake_priv + 4096, &mut visited),
+            Err((fake_priv + 16, "External payload")),
+        );
     }
 }

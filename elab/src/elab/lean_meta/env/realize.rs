@@ -144,6 +144,7 @@ impl Root {
 
 impl Drop for Root {
     fn drop(&mut self) {
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
         if let (Some(CtxRef::Counted(ctx)), Some(retired)) = (self.context.take(), self.retired.as_ref()) {
             retired.borrow_mut().push(ctx);
         }

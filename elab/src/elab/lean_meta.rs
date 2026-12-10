@@ -3241,7 +3241,7 @@ fn reseat_meta_host_scratch<C: Core>(host: &mut MetaHost<C>, in_zygote: bool) {
         let old_ov = std::mem::take(&mut host.overlays);
         let old_su = host.smart_unfolding_cache.take();
         let old_cs = std::mem::replace(&mut host.core_state, std::rc::Rc::new(std::cell::RefCell::new(None)));
-        let old_ee = std::mem::take(&mut host.eval_envs);
+        let old_ee = std::mem::replace(&mut host.eval_envs, if in_zygote { Vec::with_capacity(8) } else { Vec::new() });
         let old_eeh = std::mem::take(&mut host.eval_envs_held);
         let old_tasks = std::mem::take(&mut host.tasks);
         let old_fmarks = std::mem::take(&mut host.fresh_marks);
@@ -3342,6 +3342,7 @@ pub fn absorb_learned<C: Core>(e: &mut Elab<C>, learned: &[lean_rt::learned::Lea
 /// Count the images and mapped build regions a lane's process inherited from its zygote, for [`save_learned`]: its first
 /// step after the fork, before it maps any of its own. Both only grow, so the first ones are the inherited ones.
 pub fn note_inherited_images() {
+    Meta::<crate::meta::Meta>::rebox_for_lane();
     let Some(meta) = Meta::<crate::meta::Meta>::enter_alone() else { return };
     INHERITED.set((meta.rt.host.im.modules().len(), meta.rt.host.exts.mapped_build_regions().len()));
     if INHERITED_EXTERNS.get() == usize::MAX - 1 {
@@ -3349,6 +3350,18 @@ pub fn note_inherited_images() {
     } else {
         INHERITED_EXTERNS.set(meta.rt.externs_reached.len());
     }
+}
+
+/// Nightly / M1 invariant check (`LEAP_CHECK_ROOTS=1`): traverse the lane-visible meta runtime
+/// (`Rt` functions, prepared `Prog`s, cached constants, and reachable Lean object graphs) and fail
+/// if any pointer lies inside the pre-fork zygote-private range `[lo, hi)`.
+pub fn check_lane_roots(lo: usize, hi: usize) -> Result<usize, (usize, String)> {
+    let Some(meta) = Meta::<crate::meta::Meta>::enter_alone() else { return Ok(0) };
+    let meta_ptr = (&*meta as *const Meta<crate::meta::Meta>) as usize;
+    if meta_ptr >= lo && meta_ptr < hi {
+        return Err((meta_ptr, "lean_meta::Meta".into()));
+    }
+    meta.rt.check_no_ptrs_in_range(lo, hi)
 }
 
 /// Number of unverified externs currently recorded in the meta runtime.

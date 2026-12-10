@@ -311,21 +311,25 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
     }
 
     fn write_pub(&self, start: usize, xs: &[T]) {
+        self.write_pub_with_epoch(start, xs, crate::allocator::publish_epoch());
+    }
+
+    fn write_pub_with_epoch(&self, start: usize, xs: &[T], cur: u64) {
         let _shared = crate::allocator::enter_zygote_shared();
-        let cur = crate::allocator::publish_epoch();
         let mut pc = self.pub_chunks.borrow_mut();
         let clen = pc.chunk_len;
         let used = start - self.base_len;
         if pc.epoch < cur {
+            let target_ci = used / clen;
+            let rem = used % clen;
             if pc.chunks.capacity() > 0 {
                 let mut fresh: Vec<Box<[std::mem::MaybeUninit<T>]>> = Vec::with_capacity(pc.chunks.len() + 1);
-                let n = pc.chunks.len();
-                let rem = used % clen;
                 let mut old_chunks = std::mem::take(&mut pc.chunks);
                 for (idx, ch) in old_chunks.drain(..).enumerate() {
-                    if idx + 1 == n && rem > 0 {
+                    if idx == target_ci && rem > 0 && xs.len() <= clen {
+                        let keep = pc.used.get(idx).copied().unwrap_or(rem).max(rem);
                         let mut copy: Box<[std::mem::MaybeUninit<T>]> = vec![std::mem::MaybeUninit::uninit(); clen].into_boxed_slice();
-                        copy[..rem].copy_from_slice(&ch[..rem]);
+                        copy[..keep].copy_from_slice(&ch[..keep]);
                         fresh.push(copy);
                         std::mem::forget(ch);
                     } else {
@@ -334,6 +338,13 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
                 }
                 std::mem::forget(old_chunks);
                 pc.chunks = fresh;
+            }
+            if pc.used.capacity() > 0 {
+                let mut fresh_used = Vec::with_capacity(pc.used.len() + 1);
+                let old_used = std::mem::take(&mut pc.used);
+                fresh_used.extend_from_slice(&old_used);
+                std::mem::forget(old_used);
+                pc.used = fresh_used;
             }
             if pc.oversized.capacity() > 0 {
                 let mut fresh_over = Vec::with_capacity(pc.oversized.len() + 1);
@@ -368,9 +379,18 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
                     std::mem::forget(old);
                     pc.chunks = grown;
                 }
+                if pc.used.len() == pc.used.capacity() {
+                    let mut grown = Vec::with_capacity((pc.used.len() * 2).max(4));
+                    let old = std::mem::take(&mut pc.used);
+                    grown.extend_from_slice(&old);
+                    std::mem::forget(old);
+                    pc.used = grown;
+                }
                 pc.chunks.push(vec![std::mem::MaybeUninit::uninit(); clen].into_boxed_slice());
+                pc.used.push(0);
             }
             pc.chunks[ci][co].write(x);
+            pc.used[ci] = pc.used[ci].max(co + 1);
         }
     }
 
@@ -1211,24 +1231,28 @@ mod tests {
             mv.base_len = 3;
             mv.zygote_len = 3;
         }
-        // Directly exercise `write_pub` + `slice_range` with normal entries before and after an
-        // oversized 1,025-element slice.
+        // Directly exercise `write_pub_with_epoch` + `slice_range` with normal entries before and
+        // after an oversized slice whose ending offset mod chunk_len (5) is smaller than chunk 0's
+        // extent (100), across an epoch boundary (regression for Astra Finding #11 re-check).
         let s0 = mv.len();
-        mv.write_pub(s0, &[1, 2, 3]);
-        mv.len.set(s0 + 3);
-        let big: Vec<u32> = (0..1025u32).map(|i| i * 3 + 7).collect();
+        let prefix_small: Vec<u32> = (0..100u32).map(|i| 1000 + i).collect();
+        mv.write_pub_with_epoch(s0, &prefix_small, 1);
+        mv.len.set(s0 + prefix_small.len());
+        // 1953 elements: 100 + 1953 = 2053 = 2 * 1024 + 5 (rem = 5 < 100).
+        let big: Vec<u32> = (0..1953u32).map(|i| i * 3 + 7).collect();
         let s1 = mv.len();
-        mv.write_pub(s1, &big);
+        mv.write_pub_with_epoch(s1, &big, 1);
         mv.len.set(s1 + big.len());
+        // Advance epoch to 2 so the epoch-copy path runs with `rem = 5 < chunk0.used = 100`.
         let s2 = mv.len();
-        mv.write_pub(s2, &[99, 100]);
+        mv.write_pub_with_epoch(s2, &[99, 100], 2);
         mv.len.set(s2 + 2);
         mv.zygote_len = mv.len();
         assert_eq!(mv.slice_range(0, 3), &[10, 20, 30]);
-        assert_eq!(mv.slice_range(s0, s0 + 3), &[1, 2, 3]);
+        assert_eq!(mv.slice_range(s0, s0 + prefix_small.len()), prefix_small.as_slice());
         assert_eq!(mv.slice_range(s1, s1 + big.len()), big.as_slice());
         assert_eq!(mv.slice_range(s1 + 500, s1 + 505), &big[500..505]);
-        assert_eq!(*mv.get(s1 + 1024).unwrap(), big[1024]);
+        assert_eq!(*mv.get(s1 + 1952).unwrap(), big[1952]);
         assert_eq!(mv.slice_range(s2, s2 + 2), &[99, 100]);
 
         // Test Finding #10: Slab::persisted_from exposes only initialized elements, not 1,024-aligned padding.

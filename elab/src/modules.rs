@@ -1058,7 +1058,7 @@ struct Axioms {
     deferred: Option<crate::shared::FrozenRc<AxiomViews>>,
     cache: crate::shared::FrozenRc<AxiomCache>,
     /// Per-lane side cache for deferred axiom views so forked lanes do not write into inherited pages.
-    lane: Option<std::rc::Rc<AxiomCache>>,
+    lane: Option<crate::shared::FrozenRc<AxiomCache>>,
 }
 
 /// Dependency constant positions are dense; the index holds only positions exported as axioms.
@@ -1108,12 +1108,21 @@ impl Axioms {
         self.base.freeze();
         if let Some(d) = &mut self.deferred { d.freeze(); }
         self.cache.freeze();
+        if let Some(l) = &mut self.lane { l.freeze(); }
     }
     fn layer_for_lane(&mut self) {
         self.base.freeze_in_lane();
         if let Some(d) = &mut self.deferred { d.freeze_in_lane(); }
         self.cache.freeze_in_lane();
-        std::mem::forget(self.lane.replace(Default::default()));
+        let mut fresh = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            crate::shared::FrozenRc::from(AxiomCache::default())
+        };
+        if leap_sys::allocator::zygote_routing() {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            fresh.freeze();
+        }
+        std::mem::forget(self.lane.replace(fresh));
     }
     /// Return the cached axiom view of constant `i`, or materialize `c.exported_axiom()` lazily without
     /// mutating inherited zygote pages in a forked lane. Callers must already have confirmed `Exported::Axiom`.
