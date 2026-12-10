@@ -123,11 +123,13 @@ pub(super) struct Entries {
     base_type_cache_key: Option<(Name, usize, usize, crate::meta::FindRevision, bool)>,
     base_type_cache: FxHashMap<Name, crate::expr::Expr>,
     proj_field_class_cache: FxHashMap<(Name, usize), (usize, ProjFieldClass)>,
+    struct_ctor_fields_cache: FxHashMap<Name, std::rc::Rc<(Obj<lean::Name>, Vec<(Obj<lean::Name>, Obj<lean::Expr>)>)>>,
     expr_type_memo: ExprTypeMemo,
     simp_decl_cache_key: Option<(Name, usize, usize, usize, usize, bool, u8, u64)>,
     simp_decl_cache: hashbrown::HashTable<(Obj<lean::Name>, SimpDeclCacheEntry)>,
     to_lcnf_flags_key: Option<(Name, usize, usize, usize, usize, bool)>,
     to_lcnf_flags_cache: FxHashMap<Name, u8>,
+    impl_by_cases_on_cache: FxHashMap<Name, bool>,
     pub(super) csimp_ext: Option<Ref<'static>>,
 }
 
@@ -156,11 +158,13 @@ impl Entries {
         self.imported_memo.clear();
         self.base_type_cache.clear();
         self.proj_field_class_cache.clear();
+        self.struct_ctor_fields_cache.clear();
         self.expr_type_memo.clear();
         self.base_type_cache_key = None;
         self.simp_decl_cache.clear();
         self.simp_decl_cache_key = None;
         self.to_lcnf_flags_cache.clear();
+        self.impl_by_cases_on_cache.clear();
         self.to_lcnf_flags_key = None;
     }
 
@@ -172,7 +176,8 @@ impl Entries {
         if self.base_type_cache_key != Some(key) {
             self.base_type_cache.clear();
             self.proj_field_class_cache.clear();
-        self.expr_type_memo.clear();
+            self.struct_ctor_fields_cache.clear();
+            self.expr_type_memo.clear();
             self.base_type_cache_key = Some(key);
             return None;
         }
@@ -192,7 +197,8 @@ impl Entries {
         if self.base_type_cache_key != Some(key) {
             self.base_type_cache.clear();
             self.proj_field_class_cache.clear();
-        self.expr_type_memo.clear();
+            self.struct_ctor_fields_cache.clear();
+            self.expr_type_memo.clear();
             self.base_type_cache_key = Some(key);
             return None;
         }
@@ -218,6 +224,7 @@ impl Entries {
         if self.base_type_cache_key != Some(key) {
             self.base_type_cache.clear();
             self.proj_field_class_cache.clear();
+            self.struct_ctor_fields_cache.clear();
             self.expr_type_memo.clear();
             self.base_type_cache_key = Some(key);
             return None;
@@ -227,6 +234,30 @@ impl Entries {
 
     pub(super) fn expr_type_memo_insert(&mut self, expr: Ref<'_>, kind: u8, val: Ref<'_>) {
         self.expr_type_memo.insert(expr, kind, val);
+    }
+
+    pub(super) fn struct_ctor_fields_get(
+        &mut self,
+        key: (Name, usize, usize, crate::meta::FindRevision, bool),
+        type_name: Name,
+    ) -> Option<std::rc::Rc<(Obj<lean::Name>, Vec<(Obj<lean::Name>, Obj<lean::Expr>)>)>> {
+        if self.base_type_cache_key != Some(key) {
+            self.base_type_cache.clear();
+            self.proj_field_class_cache.clear();
+            self.struct_ctor_fields_cache.clear();
+            self.expr_type_memo.clear();
+            self.base_type_cache_key = Some(key);
+            return None;
+        }
+        self.struct_ctor_fields_cache.get(&type_name).cloned()
+    }
+
+    pub(super) fn struct_ctor_fields_insert(
+        &mut self,
+        type_name: Name,
+        entry: std::rc::Rc<(Obj<lean::Name>, Vec<(Obj<lean::Name>, Obj<lean::Expr>)>)>,
+    ) {
+        self.struct_ctor_fields_cache.insert(type_name, entry);
     }
 
     pub(super) fn simp_decl_cache_begin(
@@ -260,8 +291,17 @@ impl Entries {
     pub(super) fn to_lcnf_flags_begin(&mut self, key: (Name, usize, usize, usize, usize, bool)) {
         if self.to_lcnf_flags_key != Some(key) {
             self.to_lcnf_flags_cache.clear();
+            self.impl_by_cases_on_cache.clear();
             self.to_lcnf_flags_key = Some(key);
         }
+    }
+
+    pub(super) fn impl_by_cases_on_get(&self, name: Name) -> Option<bool> {
+        self.impl_by_cases_on_cache.get(&name).copied()
+    }
+
+    pub(super) fn impl_by_cases_on_insert(&mut self, name: Name, v: bool) {
+        self.impl_by_cases_on_cache.insert(name, v);
     }
 
     pub(super) fn to_lcnf_flags_get(&self, name: Name) -> Option<u8> {

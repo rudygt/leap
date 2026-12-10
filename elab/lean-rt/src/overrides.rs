@@ -5772,3 +5772,38 @@ impl Signature for LcnfCodeCse {
     fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), args.get(5), args.get(6), ) }
 }
 
+/// `Lean.Compiler.LCNF.StructProjCases.visitDecl : Lean.Compiler.LCNF.Decl Lean.Compiler.LCNF.Purity.pure → Lean.Compiler.LCNF.StructProjCases.M (Lean.Compiler.LCNF.Decl Lean.Compiler.LCNF.Purity.pure)`
+pub enum LcnfStructProjCasesVisitDecl {}
+
+impl ParamAt<0> for LcnfStructProjCasesVisitDecl { type T = LcnfDecl; }
+impl ParamAt<1> for LcnfStructProjCasesVisitDecl { type T = StRef<Any>; }
+impl ParamAt<2> for LcnfStructProjCasesVisitDecl { type T = LcnfCompilerContext; }
+impl ParamAt<3> for LcnfStructProjCasesVisitDecl { type T = StRef<CompilerMState>; }
+impl ParamAt<4> for LcnfStructProjCasesVisitDecl { type T = CoreContext; }
+impl ParamAt<5> for LcnfStructProjCasesVisitDecl { type T = StRef<CoreState>; }
+impl Signature for LcnfStructProjCasesVisitDecl {
+    const NAME: &'static str = "Lean.Compiler.LCNF.StructProjCases.visitDecl";
+    const SIG: &'static Sig = &Sig { params: &[<Obj<LcnfDecl> as Param>::PASS, <Ref<'static, StRef<Any>> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, LcnfDecl>> as Give>::PASS };
+    type Params<'a> = (Obj<LcnfDecl>, Ref<'a, StRef<Any>>, Ref<'a, LcnfCompilerContext>, Ref<'a, StRef<CompilerMState>>, Ref<'a, CoreContext>, Ref<'a, StRef<CoreState>>, Erased, );
+    type Result = Obj<EstOut<Any, Any, LcnfDecl>>;
+    #[inline(always)]
+    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), args.get(5), args.get(6), ) }
+}
+
+/// `Lean.Compiler.LCNF.Decl.toMono : Lean.Compiler.LCNF.Decl Lean.Compiler.LCNF.Purity.pure → Lean.Compiler.LCNF.CompilerM (Lean.Compiler.LCNF.Decl Lean.Compiler.LCNF.Purity.pure)`
+pub enum LcnfDeclToMono {}
+
+impl ParamAt<0> for LcnfDeclToMono { type T = LcnfDecl; }
+impl ParamAt<1> for LcnfDeclToMono { type T = LcnfCompilerContext; }
+impl ParamAt<2> for LcnfDeclToMono { type T = StRef<CompilerMState>; }
+impl ParamAt<3> for LcnfDeclToMono { type T = CoreContext; }
+impl ParamAt<4> for LcnfDeclToMono { type T = StRef<CoreState>; }
+impl Signature for LcnfDeclToMono {
+    const NAME: &'static str = "Lean.Compiler.LCNF.Decl.toMono";
+    const SIG: &'static Sig = &Sig { params: &[<Obj<LcnfDecl> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, LcnfDecl>> as Give>::PASS };
+    type Params<'a> = (Obj<LcnfDecl>, Ref<'a, LcnfCompilerContext>, Ref<'a, StRef<CompilerMState>>, Ref<'a, CoreContext>, Ref<'a, StRef<CoreState>>, Erased, );
+    type Result = Obj<EstOut<Any, Any, LcnfDecl>>;
+    #[inline(always)]
+    fn unpack(args: PrimArgs<'_>) -> Self::Params<'_> { (args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), args.get(5), ) }
+}
+

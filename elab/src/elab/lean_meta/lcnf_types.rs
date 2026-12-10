@@ -44,7 +44,7 @@ const RUNTIME_BUILTIN_TYPES: &[&str] = &[
     "Int",
 ];
 
-fn is_runtime_builtin_lean_name(name: Ref<'_, lean::Name>) -> bool {
+pub(super) fn is_runtime_builtin_lean_name(name: Ref<'_, lean::Name>) -> bool {
     match name.view() {
         lean::NameView::Str(s) if s.pre().is_scalar() => {
             let bytes = s.str().bytes();
@@ -380,7 +380,7 @@ pub(super) fn get_other_decl_base_type_native<C: Core>(
     }
 }
 
-fn has_trivial_structure_in_ext<C: Core>(
+pub(super) fn has_trivial_structure_in_ext<C: Core>(
     rt: &mut Rt<H<C>>,
     ext: Ref<'_>,
     checked_env: Env<'_>,
@@ -1162,6 +1162,103 @@ lean_rt::prim! {
         }
         rt.fallback_fn((decl_name, core_ctx, core_st, w))
     }
+}
+
+pub(super) fn to_mono_type_lean<C: Core>(
+    rt: &mut Rt<H<C>>,
+    checked_env: Env<'_>,
+    triv_ext: Ref<'_>,
+    memo_key: (Name, usize, usize, crate::meta::FindRevision, bool),
+    ty: Ref<'_, lean::Expr>,
+) -> R<Option<Obj<lean::Expr>>> {
+    if let Some(hit) = env::expr_type_memo_get(rt, memo_key, ty.erase(), 2) {
+        if let Ok(out) = hit.downcast::<lean::Expr>() {
+            return Ok(Some(out));
+        }
+    }
+    let e = boundary::to_expr_here(rt, ty)?;
+    let names = LcnfTypeNames::new(&mut rt.elab().m);
+    if let Some(res) = to_mono_type_native(rt, checked_env, triv_ext, &names, e)? {
+        let out = boundary::lean_expr(&mut rt.host, res);
+        env::expr_type_memo_insert(rt, ty.erase(), 2, out.borrow().erase());
+        return Ok(Some(out));
+    }
+    Ok(None)
+}
+
+pub(super) type StructCtorMonoFields = std::rc::Rc<(Obj<lean::Name>, Vec<(Obj<lean::Name>, Obj<lean::Expr>)>)>;
+
+/// Cached `(ctor_name, [(field_name, field_mono_type)])` for single-constructor structures,
+/// matching `Lean.Compiler.LCNF.StructProjCases.mkFieldParamsForCtorType`.
+pub(super) fn struct_ctor_mono_fields<C: Core>(
+    rt: &mut Rt<H<C>>,
+    checked_env: Env<'_>,
+    triv_ext: Ref<'_>,
+    memo_key: (Name, usize, usize, crate::meta::FindRevision, bool),
+    type_name_lean: Ref<'_, lean::Name>,
+) -> R<Option<StructCtorMonoFields>> {
+    let type_name = syntax::native_name_ref(&mut rt.host, type_name_lean);
+    if let Some(hit) = env::struct_ctor_fields_get(rt, memo_key, type_name) {
+        return Ok(Some(hit));
+    }
+    let exporting = checked_env.exporting();
+    let old_exp = rt.elab().m.exporting();
+    rt.elab().m.set_exporting(exporting);
+    let ctor_lookup = match rt.elab().m.find(type_name) {
+        Some(info) => match &info.kind {
+            ConstKind::Induct { ctors, .. } if ctors.len() == 1 => {
+                let ctor_name = ctors[0];
+                match rt.elab().m.find(ctor_name) {
+                    Some(cinfo) => match &cinfo.kind {
+                        ConstKind::Ctor { nparams, nfields, .. } => {
+                            Some((ctor_name, *nparams as usize, *nfields as usize))
+                        }
+                        _ => None,
+                    },
+                    None => None,
+                }
+            }
+            _ => None,
+        },
+        None => None,
+    };
+    rt.elab().m.set_exporting(old_exp);
+    let Some((ctor_name, num_params, num_fields)) = ctor_lookup else {
+        return Ok(None);
+    };
+    let Some(lcnf_ty) = get_other_decl_base_type_native(rt, checked_env, ctor_name, &[]) else {
+        return Ok(None);
+    };
+    let names = LcnfTypeNames::new(&mut rt.elab().m);
+    let Some(mut mono_ty) = to_mono_type_native(rt, checked_env, triv_ext, &names, lcnf_ty)? else {
+        return Ok(None);
+    };
+    for _ in 0..num_params {
+        match rt.elab().m.st_ref().get(mono_ty) {
+            E::Pi(_, _, _, body) => mono_ty = body,
+            _ => return Ok(None),
+        }
+    }
+    let mut fields_native: Vec<(Name, Expr)> = Vec::with_capacity(num_fields);
+    for _ in 0..num_fields {
+        match rt.elab().m.st_ref().get(mono_ty) {
+            E::Pi(bn, _, field_ty, body) => {
+                fields_native.push((bn, field_ty));
+                mono_ty = body;
+            }
+            _ => return Ok(None),
+        }
+    }
+    let ctor_name_lean = syntax::lean_name_owned(&mut rt.host, ctor_name);
+    let mut fields = Vec::with_capacity(num_fields);
+    for (bn, field_ty) in fields_native {
+        let bn_lean = syntax::lean_name_owned(&mut rt.host, bn);
+        let ty_lean = boundary::lean_expr(&mut rt.host, field_ty);
+        fields.push((bn_lean, ty_lean));
+    }
+    let entry = std::rc::Rc::new((ctor_name_lean, fields));
+    env::struct_ctor_fields_insert(rt, type_name, entry.clone());
+    Ok(Some(entry))
 }
 
 pub(super) fn register<C: Core>(rt: &mut Rt<H<C>>) {

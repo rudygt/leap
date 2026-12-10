@@ -518,3 +518,4 @@ Lean.isNoConfusion as lcnf_is_no_confusion
 Lean.hasInitAttr as lcnf_has_init_attr
 Lean.isExport as lcnf_is_export
 Lean.Compiler.LCNF.Decl.etaExpand as lcnf_decl_eta_expand
+Lean.Compiler.LCNF.Decl.saveMono as lcnf_decl_save_mono

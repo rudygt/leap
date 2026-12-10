@@ -366,3 +366,5 @@ Lean.Compiler.LCNF.shouldGenerateCode as LcnfShouldGenerateCode
 Lean.Compiler.LCNF.ToLCNF.toLCNF as LcnfToLcnf
 Lean.Compiler.LCNF.toDecl as LcnfToDecl
 Lean.Compiler.LCNF.Code.cse as LcnfCodeCse
+Lean.Compiler.LCNF.StructProjCases.visitDecl as LcnfStructProjCasesVisitDecl
+Lean.Compiler.LCNF.Decl.toMono as LcnfDeclToMono

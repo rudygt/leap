@@ -608,7 +608,7 @@ impl SimpOverlay {
     }
 
     #[inline]
-    fn add_let_update(&mut self, d: Obj<LcnfLetDecl>) {
+    pub(super) fn add_let_update(&mut self, d: Obj<LcnfLetDecl>) {
         let fv = d.borrow().fvar_id().to_owned();
         if let Some(entry) = self.lets.get_mut(fv.borrow()) {
             match entry {
@@ -747,6 +747,86 @@ impl SimpOverlay {
         let p = Obj::<LcnfParam>::new(fv, bn, ty, borrow);
         self.add_param_fresh(p.clone());
         p
+    }
+
+    pub(super) fn mk_param(&mut self, bn: Obj<Name>, ty: Obj<Expr>, borrow: bool) -> Obj<LcnfParam> {
+        let fv = self.mk_fresh_fvar_id();
+        let bn = if matches!(bn.borrow().view(), NameView::Anonymous) {
+            self.mk_fresh_binder_name(self.name_y.clone())
+        } else {
+            bn
+        };
+        let p = Obj::<LcnfParam>::new(fv, bn, ty, borrow);
+        self.add_param_fresh(p.clone());
+        p
+    }
+
+    pub(super) fn mk_fresh_x_name(&mut self) -> Obj<Name> {
+        self.mk_fresh_binder_name(self.name_x.clone())
+    }
+
+    pub(super) fn code_infer_type_lean<C: Core>(
+        &mut self,
+        rt: &mut Rt<MetaHost<C>>,
+        mut code: Ref<'_, LcnfCode>,
+    ) -> R<Option<Obj<Expr>>> {
+        loop {
+            match code.view() {
+                LcnfCodeView::Let(c) => code = c.k(),
+                LcnfCodeView::Fun(c) => code = c.k(),
+                LcnfCodeView::Jp(c) => code = c.k(),
+                LcnfCodeView::Return(r) => return Ok(self.get_type(r.fvar_id())),
+                LcnfCodeView::Jmp(j) => {
+                    let Some(mut f_ty) = self.get_type(j.fvar_id()) else {
+                        return Ok(None);
+                    };
+                    let args: SmallVec<[Obj<LcnfArg>; 8]> = j.args().iter().map(|a| a.to_owned()).collect();
+                    let mut start = 0usize;
+                    for i in 0..args.len() {
+                        f_ty = terms::head_beta(rt, f_ty)?;
+                        if let ExprView::ForallE(f) = f_ty.borrow().view(rt)? {
+                            f_ty = f.body(rt)?.to_owned();
+                        } else {
+                            if start < i {
+                                let mut exprs: SmallVec<[Obj<Expr>; 8]> = SmallVec::with_capacity(i - start);
+                                for a in &args[start..i] {
+                                    exprs.push(match a.borrow().view() {
+                                        LcnfArgView::Erased => self.erased_expr(rt)?,
+                                        LcnfArgView::Type(t) => t.expr().to_owned(),
+                                        LcnfArgView::Fvar(f) => terms::constructors::mk_fvar(f.fvar_id().to_owned()),
+                                    });
+                                }
+                                let refs: SmallVec<[Ref<'_, Expr>; 8]> = exprs.iter().map(|x| x.borrow()).collect();
+                                f_ty = terms::instantiate(rt, f_ty.borrow(), 0, &refs, true)?;
+                            }
+                            f_ty = terms::head_beta(rt, f_ty)?;
+                            if let ExprView::ForallE(f) = f_ty.borrow().view(rt)? {
+                                start = i;
+                                f_ty = f.body(rt)?.to_owned();
+                            } else {
+                                return Ok(Some(self.any_expr(rt)?));
+                            }
+                        }
+                    }
+                    if start < args.len() {
+                        let mut exprs: SmallVec<[Obj<Expr>; 8]> = SmallVec::with_capacity(args.len() - start);
+                        for a in &args[start..] {
+                            exprs.push(match a.borrow().view() {
+                                LcnfArgView::Erased => self.erased_expr(rt)?,
+                                LcnfArgView::Type(t) => t.expr().to_owned(),
+                                LcnfArgView::Fvar(f) => terms::constructors::mk_fvar(f.fvar_id().to_owned()),
+                            });
+                        }
+                        let refs: SmallVec<[Ref<'_, Expr>; 8]> = exprs.iter().map(|x| x.borrow()).collect();
+                        f_ty = terms::instantiate(rt, f_ty.borrow(), 0, &refs, true)?;
+                    }
+                    return Ok(Some(terms::head_beta(rt, f_ty)?));
+                }
+                LcnfCodeView::Unreach(u) => return Ok(Some(u.type_().to_owned())),
+                LcnfCodeView::Cases(c) => return Ok(Some(c.cases().result_type().to_owned())),
+                _ => return Ok(None),
+            }
+        }
     }
 
     pub(super) fn mk_let_decl(&mut self, bn: Obj<Name>, ty: Obj<Expr>, val: Obj<LcnfLetValue>) -> Obj<LcnfLetDecl> {

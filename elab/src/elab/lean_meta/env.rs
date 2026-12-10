@@ -4420,6 +4420,22 @@ pub(super) fn expr_type_memo_insert<C: Core>(
     rt.host.exts.compiler_entries.expr_type_memo_insert(expr, kind, val);
 }
 
+pub(super) fn struct_ctor_fields_get<C: Core>(
+    rt: &mut Rt<H<C>>,
+    key: (Name, usize, usize, crate::meta::FindRevision, bool),
+    type_name: Name,
+) -> Option<std::rc::Rc<(Obj<lean::Name>, Vec<(Obj<lean::Name>, Obj<lean::Expr>)>)>> {
+    rt.host.exts.compiler_entries.struct_ctor_fields_get(key, type_name)
+}
+
+pub(super) fn struct_ctor_fields_insert<C: Core>(
+    rt: &mut Rt<H<C>>,
+    type_name: Name,
+    entry: std::rc::Rc<(Obj<lean::Name>, Vec<(Obj<lean::Name>, Obj<lean::Expr>)>)>,
+) {
+    rt.host.exts.compiler_entries.struct_ctor_fields_insert(type_name, entry);
+}
+
 pub(super) fn simp_decl_cache_begin<C: Core>(
     rt: &mut Rt<H<C>>,
     checked_env: Env<'_>,
@@ -4480,6 +4496,14 @@ pub(super) fn to_lcnf_flags_get<C: Core>(rt: &Rt<H<C>>, name: Name) -> Option<u8
 
 pub(super) fn to_lcnf_flags_insert<C: Core>(rt: &mut Rt<H<C>>, name: Name, flags: u8) {
     rt.host.exts.compiler_entries.to_lcnf_flags_insert(name, flags);
+}
+
+pub(super) fn impl_by_cases_on_get<C: Core>(rt: &Rt<H<C>>, name: Name) -> Option<bool> {
+    rt.host.exts.compiler_entries.impl_by_cases_on_get(name)
+}
+
+pub(super) fn impl_by_cases_on_insert<C: Core>(rt: &mut Rt<H<C>>, name: Name, v: bool) {
+    rt.host.exts.compiler_entries.impl_by_cases_on_insert(name, v);
 }
 
 pub(super) fn csimp_smap_in<C: Core>(
