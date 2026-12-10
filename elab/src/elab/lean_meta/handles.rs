@@ -1671,6 +1671,15 @@ pub fn expr_data<C: Core>(rt: &mut Rt<MetaHost<C>>, o: Ref) -> R<u64> {
     expr_data_slow(rt, o)
 }
 
+/// Hash a native expression with the same hash used by Lean's Expr hash maps.
+pub(super) fn native_expr_hash<C: Core>(rt: &mut Rt<MetaHost<C>>, e: Expr) -> R<u32> {
+    if let Some(data) = expr_data_native(&mut rt.host, e)? {
+        return Ok(data as u32);
+    }
+    let obj = super::boundary::lean_expr(&mut rt.host, e);
+    Ok(expr_data(rt, obj.borrow().erase())? as u32)
+}
+
 /// Lean's `Name.hash` computed directly from the native `Names` store without allocating a Lean `Name`.
 fn native_name_hash<C: Core>(h: &mut MetaHost<C>, n: crate::name::Name) -> u64 {
     if n.is_anon() {

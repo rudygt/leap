@@ -235,6 +235,37 @@ impl SpecialNames {
     }
 }
 
+/// Lean's ToLCNF.CacheKey uses Expr.eqv, including for the optional expected type.
+#[derive(Clone, Copy)]
+struct VisitKey {
+    expr: Expr,
+    expected: Option<Expr>,
+    ignore_noncomputable: bool,
+    hash: u64,
+}
+
+impl VisitKey {
+    fn new<C: Core>(rt: &mut Rt<MetaHost<C>>, expr: Expr, expected: Option<Expr>, ignore_noncomputable: bool) -> ToR<Self> {
+        let expr_hash = handles::native_expr_hash(rt, expr)?;
+        let expected_hash = match expected {
+            Some(ty) => u64::from(handles::native_expr_hash(rt, ty)?) + 1,
+            None => 0,
+        };
+        let hash = lean_rt::name::mix_hash(u64::from(expr_hash), expected_hash * 2 + u64::from(ignore_noncomputable));
+        Ok(Self { expr, expected, ignore_noncomputable, hash })
+    }
+
+    fn eqv(&self, other: &Self, st: &crate::env::Store) -> bool {
+        self.ignore_noncomputable == other.ignore_noncomputable
+            && st.expr_eqv(self.expr, other.expr)
+            && match (self.expected, other.expected) {
+                (Some(a), Some(b)) => st.expr_eqv(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
 struct ToLcnfRunner<'a> {
     c_ctx: Ref<'a, LcnfCompilerContext>,
     c_st: Ref<'a, StRef<CompilerMState>>,
@@ -252,7 +283,7 @@ struct ToLcnfRunner<'a> {
     expected_type: Option<Expr>,
     ignore_noncomputable: bool,
     should_cache: bool,
-    visit_cache: FxHashMap<(Expr, Option<Expr>, bool), NativeArg>,
+    visit_cache: hashbrown::HashTable<(VisitKey, NativeArg)>,
     infer_cache: FxHashMap<(Ctx, Expr), Expr>,
     is_prop_cache: FxHashMap<(Ctx, Expr), bool>,
     type_cache: FxHashMap<Expr, Expr>,
@@ -1545,24 +1576,7 @@ impl<'a> ToLcnfRunner<'a> {
                 let k_name = self.fresh_user_name(rt, self.special.name_k)?;
                 let tail_ty = self.infer_type(rt, tail_lam)?;
                 let let_fv = rt.elab().m.push_local_raw(k_name, tail_ty, Some(tail_lam), BI::Default);
-                let let_fvid = rt.elab().m.fvar_id(let_fv);
-                let let_e = rt
-                    .elab()
-                    .m
-                    .mk_binding_vars(
-                        &[crate::meta::binding::Bound::FVar(let_fvid)],
-                        let_fv,
-                        crate::meta::binding::BindingOpts {
-                            lambda: true,
-                            used_only: false,
-                            used_let_only: false,
-                            eta_reduce: false,
-                            generalize_nondep: false,
-                            mvar_bi: BI::Implicit,
-                        },
-                        &[],
-                    )
-                    .map_err(|_| ToLcnfErr::BailToLean)?;
+                let let_e = rt.elab().m.mk_lambda(&[let_fv], let_fv).map_err(|_| ToLcnfErr::BailToLean)?;
                 rt.elab().m.mk_lambda(&xs[..num_params], let_e).map_err(|_| ToLcnfErr::BailToLean)
             } else {
                 let need = num_params - xs.len();
@@ -1624,7 +1638,7 @@ impl<'a> ToLcnfRunner<'a> {
             let mut call_args: SmallVec<[Expr; 16]> = args[..arity].iter().copied().collect();
             let saved_lctx = rt.elab().m.lctx();
             let inlined = (|| -> ToR<Expr> {
-                let mut let_fvids: SmallVec<[u32; 8]> = SmallVec::with_capacity(mi.alt_num_params.len());
+                let mut let_fvars: SmallVec<[Expr; 8]> = SmallVec::with_capacity(mi.alt_num_params.len());
                 for (i, &nparams) in mi.alt_num_params.iter().enumerate() {
                     let alt_idx = first_alt + i;
                     let alt = self.normalize_alt(rt, call_args[alt_idx], nparams as usize)?;
@@ -1632,7 +1646,7 @@ impl<'a> ToLcnfRunner<'a> {
                     let alt_ty = self.infer_type(rt, alt)?;
                     let fv = rt.elab().m.push_local_raw(alt_name, alt_ty, Some(alt), BI::Default);
                     call_args[alt_idx] = fv;
-                    let_fvids.push(rt.elab().m.fvar_id(fv));
+                    let_fvars.push(fv);
                 }
                 let (lparams, val) = {
                     let c = rt.elab().m.find(decl_name).ok_or(ToLcnfErr::BailToLean)?;
@@ -1645,22 +1659,7 @@ impl<'a> ToLcnfRunner<'a> {
                 let us: SmallVec<[Level; 4]> = rt.elab().m.st_ref().lv.list_get(us_id).iter().copied().collect();
                 let inst_val = rt.elab().m.st().instantiate_lparams(val, &lparams, &us);
                 let beta_val = rt.elab().m.st().beta(inst_val, &call_args);
-                rt.elab()
-                    .m
-                    .mk_binding_vars(
-                        &let_fvids.iter().copied().map(crate::meta::binding::Bound::FVar).collect::<SmallVec<[_; 8]>>(),
-                        beta_val,
-                        crate::meta::binding::BindingOpts {
-                            lambda: true,
-                            used_only: false,
-                            used_let_only: false,
-                            eta_reduce: false,
-                            generalize_nondep: false,
-                            mvar_bi: BI::Implicit,
-                        },
-                        &[],
-                    )
-                    .map_err(|_| ToLcnfErr::BailToLean)
+                rt.elab().m.mk_lambda(&let_fvars, beta_val).map_err(|_| ToLcnfErr::BailToLean)
             })();
             rt.elab().m.set_lctx(saved_lctx);
             let inlined = inlined?;
@@ -1868,8 +1867,9 @@ impl<'a> ToLcnfRunner<'a> {
     }
 
     fn visit_core_inner<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, e: Expr) -> ToR<NativeArg> {
-        let key = (e, self.expected_type, self.ignore_noncomputable);
-        if let Some(arg) = self.visit_cache.get(&key) {
+        let key = VisitKey::new(rt, e, self.expected_type, self.ignore_noncomputable)?;
+        let st = rt.elab().m.st_ref();
+        if let Some((_, arg)) = self.visit_cache.find(key.hash, |(k, _)| k.eqv(&key, st)) {
             return Ok(arg.clone());
         }
         let r = match rt.elab().m.st_ref().get(e) {
@@ -1901,7 +1901,9 @@ impl<'a> ToLcnfRunner<'a> {
             _ => return Err(ToLcnfErr::BailToLean),
         };
         if self.should_cache {
-            self.visit_cache.insert(key, r.clone());
+            let st = rt.elab().m.st_ref();
+            self.visit_cache.entry(key.hash, |(k, _)| k.eqv(&key, st), |(k, _)| k.hash)
+                .insert((key, r.clone()));
         }
         Ok(r)
     }
@@ -2639,7 +2641,7 @@ lean_rt::prim! {
             expected_type: Some(native_ty),
             ignore_noncomputable: false,
             should_cache: true,
-            visit_cache: FxHashMap::default(),
+            visit_cache: hashbrown::HashTable::new(),
             infer_cache: FxHashMap::default(),
             is_prop_cache: FxHashMap::default(),
             type_cache: FxHashMap::default(),
@@ -2869,7 +2871,7 @@ lean_rt::prim! {
             expected_type: Some(lcnf_ty),
             ignore_noncomputable: false,
             should_cache: true,
-            visit_cache: FxHashMap::default(),
+            visit_cache: hashbrown::HashTable::new(),
             infer_cache: FxHashMap::default(),
             is_prop_cache: FxHashMap::default(),
             type_cache: FxHashMap::default(),
