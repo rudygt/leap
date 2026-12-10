@@ -42,7 +42,6 @@ Thread ids are `thread:delegated-task:command%3Amcp%3A<parent>%3Adelegate-task%3
 | Host refinement owner (solo: SimpleHost rules, pure step, Host/Refinement) | Claude Opus 5.5 high | `4ac907e3…/00594924-ea8a-4c2b-b7b4-e235fe203a27` | `bx_99d5rttr` (xlarge) |
 | Sol engineer — pair 2's permanent strong prover, run by Writer 2 (Gregor, 12-10) | codex gpt-6.2-sol, reasoning high | `e13cf324…/7887ed78-b93a-422d-81e1-cc94e1a41ed7` | `bx_3mfwe74v` (xlarge) |
 | W3 (extraction, host generator, gates) | Claude | `46c6e8ad…/9963b1db-b438-4f26-a2aa-9b0ec7e94696` | `bx_uuagwf4u`, `bx_by5gqtzm` |
-| Lead: pair 2's second strong prover, run by Writer 2 (first package: the `intern_name_in` cluster); still lands kernel-batch-3. No new kernel speed work: the leap-path profile leaves ≤1.5% for NbE, and the interning code is under proof | Claude Opus 5.5 | `46c6e8ad…/92aa38f9-ba2b-4998-9351-c6708e810dca` | `bx_fugsrjxd` |
 
 Pairs own areas end to end (Gregor, 12-09). Pair 1 (wave 1 + 1c prover): Layered/Stateful/{Inductive, InductiveZeroRank, Declare, Flush, StepSim, Module, ModuleImport, DagSim, Query, Marks, HostBridge, Native/*}, Statement/NonVacuous and the top-level assembly. Pair 2 (2a + 2b): Host/* (including the worker-pool contracts and std rows), Layered/Terms/*, Layered/Nbe/*, the Rep layer (RepModel, Phys, EngineFrame, Rep), Image/* and the writer chain. A prover proves only its own writer's statements and pushes back only to that writer.
 
