@@ -2584,6 +2584,14 @@ impl<'a> SimpRunner<'a> {
         }
     }
 
+    /// `Internalize.refreshBinderName` in the simplifier's default internalization context.
+    fn internalize_binder_name(&mut self, name: Ref<'_, Name>) -> Obj<Name> {
+        match name.view() {
+            NameView::Num(n) => self.overlay.mk_fresh_binder_name(n.pre().to_owned()),
+            _ => name.to_owned(),
+        }
+    }
+
     fn intr_param<C: Core>(
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
@@ -2591,10 +2599,11 @@ impl<'a> SimpRunner<'a> {
         memo: &mut FxHashMap<ObjId, Obj<Expr>>,
         p: Ref<'_, LcnfParam>,
     ) -> R<Obj<LcnfParam>> {
+        let binder_name = self.internalize_binder_name(p.binder_name());
         let ty = self.intr_expr_go_rec(rt, sub, memo, p.type_())?;
         let new_fv = self.overlay.mk_fresh_fvar_id();
         sub.insert(p.fvar_id().to_owned(), Obj::<LcnfArg>::fvar(new_fv.clone()));
-        let np = Obj::<LcnfParam>::new(new_fv, p.binder_name().to_owned(), ty, p.borrow());
+        let np = Obj::<LcnfParam>::new(new_fv, binder_name, ty, p.borrow());
         self.overlay.add_param_fresh(np.clone());
         Ok(np)
     }
@@ -2606,11 +2615,12 @@ impl<'a> SimpRunner<'a> {
         memo: &mut FxHashMap<ObjId, Obj<Expr>>,
         d: Ref<'_, LcnfLetDecl>,
     ) -> R<Obj<LcnfLetDecl>> {
+        let binder_name = self.internalize_binder_name(d.binder_name());
         let ty = self.intr_expr_go_rec(rt, sub, memo, d.type_())?;
         let val = self.intr_let_value(rt, sub, memo, d.value())?;
         let new_fv = self.overlay.mk_fresh_fvar_id();
         sub.insert(d.fvar_id().to_owned(), Obj::<LcnfArg>::fvar(new_fv.clone()));
-        let nd = Obj::<LcnfLetDecl>::new(new_fv, d.binder_name().to_owned(), ty, val);
+        let nd = Obj::<LcnfLetDecl>::new(new_fv, binder_name, ty, val);
         self.overlay.add_let_fresh(nd.clone());
         Ok(nd)
     }
@@ -2623,6 +2633,7 @@ impl<'a> SimpRunner<'a> {
         d: Ref<'_, LcnfFunDecl>,
     ) -> R<Obj<LcnfFunDecl>> {
         let ty = self.intr_expr_go_rec(rt, sub, memo, d.type_())?;
+        let binder_name = self.internalize_binder_name(d.binder_name());
         let mut nps: SmallVec<[Obj<LcnfParam>; 8]> = SmallVec::with_capacity(d.params().len());
         for p in d.params().iter() {
             nps.push(self.intr_param(rt, sub, memo, p)?);
@@ -2632,7 +2643,7 @@ impl<'a> SimpRunner<'a> {
         sub.insert(d.fvar_id().to_owned(), Obj::<LcnfArg>::fvar(new_fv.clone()));
         let nd = Obj::<LcnfFunDecl>::new(
             new_fv,
-            d.binder_name().to_owned(),
+            binder_name,
             Obj::array_of(nps.into_iter()),
             ty,
             val,
