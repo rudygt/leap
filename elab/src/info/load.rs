@@ -334,7 +334,9 @@ impl Info {
         local_depth: Option<usize>,
         store_unscoped_keys: bool,
     ) {
-        if self.source_order.last() != Some(&module) && !self.source_order.contains(&module) {
+        if self.source_order.len().checked_sub(1).and_then(|i| self.source_order.get(i)) != Some(&module)
+            && !self.source_order.iter().any(|&m| m == module)
+        {
             self.source_order.push(module);
         }
         let keys = |names: &mut Names, big_lits: &mut FxHashMap<num_bigint::BigUint, u32>, ks: &[String]| -> Vec<Key> {

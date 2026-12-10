@@ -1614,7 +1614,8 @@ impl Env {
 
     #[inline]
     fn index_set(&mut self, n: usize, value: u32) {
-        if leap_sys::allocator::in_publish_mode() && self.zygote_index_base != usize::MAX {
+        if leap_sys::allocator::zygote_routing() && self.zygote_index_base != usize::MAX {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
             if n < self.zygote_index_base {
                 self.lane_index_overrides.insert(n, value);
             } else {
@@ -1748,7 +1749,7 @@ impl Env {
     /// Register a lazy artifact-backed constant without decoding its terms.
     pub(crate) fn push_lazy(&mut self, name: Name, source: (u32, u32), lparams: u32) -> usize {
         let (i, n) = (self.len(), name.0 as usize);
-        if !(leap_sys::allocator::in_publish_mode() && self.zygote_index_base != usize::MAX) {
+        if !(leap_sys::allocator::zygote_routing() && self.zygote_index_base != usize::MAX) {
             while self.index.len() <= n {
                 self.index.push(u32::MAX);
             }
@@ -1830,7 +1831,7 @@ impl Env {
     /// position among the constants is returned.
     pub fn push(&mut self, c: Const) -> usize {
         let (i, n) = (self.len(), c.name.0 as usize);
-        if !(leap_sys::allocator::in_publish_mode() && self.zygote_index_base != usize::MAX) {
+        if !(leap_sys::allocator::zygote_routing() && self.zygote_index_base != usize::MAX) {
             while self.index.len() <= n {
                 self.index.push(u32::MAX);
             }

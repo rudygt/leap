@@ -305,15 +305,29 @@ impl Recorder {
 
 struct Sampling { recorder: Option<Recorder>, stopping: bool }
 
+enum TrackerThread {
+    Std(std::thread::JoinHandle<()>),
+    Raw(leap_sys::allocator::RawThread),
+}
+
+impl TrackerThread {
+    fn join(self) {
+        match self {
+            Self::Std(h) => h.join().expect("finish memory sampler"),
+            Self::Raw(h) => h.join(),
+        }
+    }
+}
+
 /// Sample the build worker; module boundaries take their own samples under the same lock.
 pub(super) struct Tracker {
     state: Arc<(Mutex<Sampling>, Condvar)>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<TrackerThread>,
 }
 
 impl Tracker {
     pub fn start(out: &Path, replay: bool) -> Self {
-        Self::spawn(Recorder::new(out, replay), 512 * 1024)
+        Self::spawn(Recorder::new(out, replay), 512 * 1024, false)
     }
 
     /// The sampler of a lane's process just forked from the zygote, into the lane's summary: the process's private memory
@@ -325,39 +339,50 @@ impl Tracker {
             let rollup = Rollup { file_pss: c.file_rss, private: 0, anon: c.anon };
             recorder.file_pss.last.insert(pid, (rollup, Instant::now(), FILE_PSS_INTERVAL));
         }
-        // Use a distinct stack size from the pre-fork zygote sampler so glibc's `stack_cache`
-        // allocates a fresh stack + DTV in `lane_arena` instead of reusing a pre-freeze cached stack.
-        Self::spawn(recorder, 256 * 1024)
+        // Use a raw pthread with a distinct stack size from the pre-fork zygote sampler so glibc allocates a fresh
+        // stack + DTV in `lane_arena` and we bypass Rust std's `stack_overflow::imp::make_handler`/`drop_handler`
+        // (which mutates a pre-freeze global `GUARD_PAGE_RANGES` Vec in `[anon:mimalloc]`).
+        Self::spawn(recorder, 256 * 1024, true)
     }
 
-    fn spawn(mut recorder: Recorder, stack_size: usize) -> Self {
+    fn spawn(mut recorder: Recorder, stack_size: usize, raw: bool) -> Self {
         recorder.sample(std::process::id());
         let state = Arc::new((Mutex::new(Sampling { recorder: Some(recorder), stopping: false }), Condvar::new()));
         let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker = state.clone();
         let ready_worker = ready.clone();
-        let thread = std::thread::Builder::new()
-            .name("leap-mem-tracker".into())
-            .stack_size(stack_size)
-            .spawn(move || {
-                leap_sys::allocator::join_fresh_heap();
-                let _ = std::hint::black_box(Box::new(0u64));
-                ready_worker.store(true, std::sync::atomic::Ordering::Release);
-                let (lock, wake) = &*worker;
-                let mut s = lock.lock().expect("memory sampler");
-                while !s.stopping {
-                    s = wake.wait_timeout(s, SAMPLE_INTERVAL).expect("memory sampler wait").0;
-                    if s.stopping { break; }
-                    if let Some(rec) = &mut s.recorder {
-                        rec.sample(std::process::id());
-                    }
+        let body = move || {
+            leap_sys::allocator::join_fresh_heap();
+            let _ = std::hint::black_box(Box::new(0u64));
+            ready_worker.store(true, std::sync::atomic::Ordering::Release);
+            let (lock, wake) = &*worker;
+            let mut s = lock.lock().expect("memory sampler");
+            while !s.stopping {
+                s = wake.wait_timeout(s, SAMPLE_INTERVAL).expect("memory sampler wait").0;
+                if s.stopping { break; }
+                if let Some(rec) = &mut s.recorder {
+                    rec.sample(std::process::id());
                 }
-                if let Some(rec) = s.recorder.take() {
-                    rec.save(None);
-                    drop(rec);
-                }
-            })
-            .expect("spawn memory sampler thread");
+            }
+            if let Some(rec) = s.recorder.take() {
+                rec.save(None);
+                drop(rec);
+            }
+        };
+        let thread = if raw {
+            TrackerThread::Raw(
+                leap_sys::allocator::spawn_raw_thread(stack_size, body)
+                    .expect("spawn raw memory sampler thread"),
+            )
+        } else {
+            TrackerThread::Std(
+                std::thread::Builder::new()
+                    .name("leap-mem-tracker".into())
+                    .stack_size(stack_size)
+                    .spawn(body)
+                    .expect("spawn memory sampler thread"),
+            )
+        };
         while !ready.load(std::sync::atomic::Ordering::Acquire) {
             std::thread::yield_now();
         }
@@ -387,7 +412,7 @@ impl Drop for Tracker {
     fn drop(&mut self) {
         self.state.0.lock().expect("memory sampler").stopping = true;
         self.state.1.notify_one();
-        self.thread.take().expect("sampler thread").join().expect("finish memory sampler");
+        self.thread.take().expect("sampler thread").join();
     }
 }
 

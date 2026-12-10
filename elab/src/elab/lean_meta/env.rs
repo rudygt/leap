@@ -9481,7 +9481,9 @@ thread_local! {
 }
 
 pub(super) fn zygote_pack_append(file: &std::fs::File, offset: usize, len: usize, hash: &[u8; 32]) -> Option<lean_rt::region::Region> {
-    if !super::is_multi_module_build() || std::env::var_os("LEAP_NO_REGION_PACK").is_some() { return None; }
+    static NO_REGION_PACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let no_pack = *NO_REGION_PACK.get_or_init(|| std::env::var_os("LEAP_NO_REGION_PACK").is_some());
+    if !super::is_multi_module_build() || no_pack { return None; }
     ZYGOTE_ARENA.with(|cell| {
         let mut slot = cell.borrow_mut();
         let arena = slot.get_or_insert_with(|| {

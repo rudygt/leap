@@ -920,6 +920,8 @@ impl Handles {
     }
     /// A new slot of store id `id` and Lean's constructor index `tag`, with the handle `entry` makes for its index.
     fn new_slot(&mut self, lasting: bool, id: u32, tag: usize, entry: impl FnOnce(&mut Self, usize) -> ExternalEntry) -> usize {
+        let _shared = (lasting && leap_sys::allocator::zygote_routing())
+            .then(leap_sys::allocator::enter_zygote_shared);
         if lasting {
             self.ensure_zygote_epoch();
         }
@@ -1232,13 +1234,19 @@ fn levels<C: Core>(h: &mut MetaHost<C>, ls: Levels) -> Obj {
     if let Some(value) = h.hs.lists.get(&ls.0) {
         return value.clone();
     }
-    let v: Vec<Level> = h.elab_held().m.st_ref().lv.list_get(ls).to_vec();
+    let is_lasting = h.elab_held().m.st_ref().lv.list_is_lasting(ls);
+    let _shared = (is_lasting && leap_sys::allocator::zygote_routing())
+        .then(leap_sys::allocator::enter_zygote_shared);
+    let v: Vec<Level> = {
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+        h.elab_held().m.st_ref().lv.list_get(ls).to_vec()
+    };
     let mut l = Obj::scalar(0);
     for u in v.into_iter().rev() {
         let u = level(h, u).erase();
         l = uncounted(|| Obj::ctor(1, [u, l], 0));
     }
-    if h.elab_held().m.st_ref().lv.list_is_lasting(ls) {
+    if is_lasting {
         h.hs.ensure_zygote_epoch();
         h.hs.lists.insert(ls.0, l.clone());
     }
@@ -1468,6 +1476,8 @@ fn proj_other<'a, C: Core>(rt: &mut Rt<MetaHost<C>>, o: Ref<'a>, i: usize, k: us
 /// Make a handle's field, which its slot owns from now on.
 #[cold]
 fn handle_field<'a, C: Core>(rt: &mut Rt<MetaHost<C>>, o: Ref<'a>, i: usize, k: usize, d: usize) -> R<Ref<'a>> {
+    let _shared = ((d & LOCAL) == 0 && leap_sys::allocator::zygote_routing())
+        .then(leap_sys::allocator::enter_zygote_shared);
     let h = &mut rt.host;
     let id = h.hs.slot(d).id;
     let field = proj_go(h, k, id, i)?;
@@ -1541,14 +1551,17 @@ pub(super) fn literal<C: Core>(h: &mut MetaHost<C>, e: Expr, n: E) -> Obj {
         return value.clone();
     }
     let st = h.elab_held().m.st_ref();
-    let (o, lasting) = uncounted(|| {
+    let lasting = st.ex.is_lasting(e);
+    let _shared = (lasting && leap_sys::allocator::zygote_routing())
+        .then(leap_sys::allocator::enter_zygote_shared);
+    let o = uncounted(|| {
         let (t, v) = match n {
             E::Nat(k) => (0, Obj::<lean_rt::view::Nat>::of_u64(k).erase()),
             E::BigNat(i) => (0, Obj::<lean_rt::view::Nat>::of_big(num_bigint::BigInt::from(st.ex.bignats[i as usize].clone())).erase()),
             E::Str(i) => (1, Obj::string(&st.ex.strs[i as usize])),
             _ => unreachable!(),
         };
-        (Obj::ctor(t, [v], 0), st.ex.is_lasting(e))
+        Obj::ctor(t, [v], 0)
     });
     if lasting {
         h.hs.ensure_zygote_epoch();

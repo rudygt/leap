@@ -1151,11 +1151,12 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
     }
 
     fn zyg_mut(&mut self) -> &mut rustc_hash::FxHashMap<K, Option<V>> {
-        if leap_sys::allocator::in_publish_mode()
+        if leap_sys::allocator::zygote_routing()
             && let Some(z) = &self.zygote
             && (z.is_stale_zygote() || z.is_frozen())
             && z.len() >= 64
         {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
             let old_ref: &'static rustc_hash::FxHashMap<K, Option<V>> = match self.zygote.take().unwrap() {
                 Shared::Frozen(r) => r,
                 Shared::Zygote(b, _) => Box::leak(b),
@@ -1164,13 +1165,17 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
             };
             let layers = self.pub_layers.get_or_insert_with(|| Shared::from(Vec::new())).make_mut();
             if layers.last().is_some_and(|top| top.len() <= old_ref.len()) {
-                let mut to_merge = Vec::new();
+                let mut to_merge = {
+                    let _priv = leap_sys::allocator::enter_zygote_private();
+                    Vec::new()
+                };
                 let mut total = old_ref.len();
                 while let Some(&top) = layers.last()
                     && top.len() <= total
                 {
                     layers.pop();
                     total += top.len();
+                    let _priv = leap_sys::allocator::enter_zygote_private();
                     to_merge.push(top);
                 }
                 let mut merged = rustc_hash::FxHashMap::with_capacity_and_hasher(total, Default::default());
@@ -1187,6 +1192,7 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
                 layers.push(old_ref);
             }
         }
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         self.zygote.get_or_insert_with(|| Shared::from(rustc_hash::FxHashMap::default())).make_mut()
     }
 
@@ -1906,11 +1912,12 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
 
     #[inline]
     fn promote_stale_zygote(&mut self) {
-        if leap_sys::allocator::in_publish_mode()
+        if leap_sys::allocator::zygote_routing()
             && let Some(z) = &self.zygote
             && (z.is_stale_zygote() || z.is_frozen())
             && z.len() >= 64
         {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
             let old_ref: &'static std::collections::HashMap<K, Option<V>, S> = match self.zygote.take().unwrap() {
                 Shared::Frozen(r) => r,
                 Shared::Zygote(b, _) => Box::leak(b),
@@ -1919,13 +1926,17 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
             };
             let layers = self.pub_layers.get_or_insert_with(|| Shared::from(Vec::new())).make_mut();
             if layers.last().is_some_and(|top| top.len() <= old_ref.len()) {
-                let mut to_merge = Vec::new();
+                let mut to_merge = {
+                    let _priv = leap_sys::allocator::enter_zygote_private();
+                    Vec::new()
+                };
                 let mut total = old_ref.len();
                 while let Some(&top) = layers.last()
                     && top.len() <= total
                 {
                     layers.pop();
                     total += top.len();
+                    let _priv = leap_sys::allocator::enter_zygote_private();
                     to_merge.push(top);
                 }
                 let mut merged = std::collections::HashMap::with_capacity_and_hasher(total, S::default());
@@ -1947,6 +1958,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
     #[inline]
     fn zyg_mut(&mut self) -> &mut std::collections::HashMap<K, Option<V>, S> {
         self.promote_stale_zygote();
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         self.zygote.get_or_insert_with(|| Shared::from(std::collections::HashMap::with_hasher(S::default()))).make_mut()
     }
 
@@ -2402,11 +2414,12 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, S: std::hash::BuildHasher + Defa
 
     #[inline]
     fn promote_stale_zygote(&mut self) {
-        if leap_sys::allocator::in_publish_mode()
+        if leap_sys::allocator::zygote_routing()
             && let Some(z) = &self.zygote
             && (z.is_stale_zygote() || z.is_frozen())
             && z.len() >= 64
         {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
             let old_ref: &'static std::collections::HashMap<K, bool, S> = match self.zygote.take().unwrap() {
                 Shared::Frozen(r) => r,
                 Shared::Zygote(b, _) => Box::leak(b),
@@ -2415,13 +2428,17 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, S: std::hash::BuildHasher + Defa
             };
             let layers = self.pub_layers.get_or_insert_with(|| Shared::from(Vec::new())).make_mut();
             if layers.last().is_some_and(|top| top.len() <= old_ref.len()) {
-                let mut to_merge = Vec::new();
+                let mut to_merge = {
+                    let _priv = leap_sys::allocator::enter_zygote_private();
+                    Vec::new()
+                };
                 let mut total = old_ref.len();
                 while let Some(&top) = layers.last()
                     && top.len() <= total
                 {
                     layers.pop();
                     total += top.len();
+                    let _priv = leap_sys::allocator::enter_zygote_private();
                     to_merge.push(top);
                 }
                 let mut merged = std::collections::HashMap::with_capacity_and_hasher(total, S::default());
@@ -2443,6 +2460,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, S: std::hash::BuildHasher + Defa
     #[inline]
     fn zyg_mut(&mut self) -> &mut std::collections::HashMap<K, bool, S> {
         self.promote_stale_zygote();
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         self.zygote.get_or_insert_with(|| Shared::from(std::collections::HashMap::with_hasher(S::default()))).make_mut()
     }
 

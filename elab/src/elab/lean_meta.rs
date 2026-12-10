@@ -3148,9 +3148,10 @@ thread_local! {
 /// Move the `Box<Rt<MetaHost<C>>>` shell onto a fresh publish-arena page once per publish epoch
 /// so inline field updates on `Rt`/`Exts`/`Objects` never write to pages mapped by live lanes.
 pub fn rebox_for_epoch<C: Core>() {
-    if leap_sys::allocator::in_publish_mode() {
+    if leap_sys::allocator::zygote_routing() {
         let cur = leap_sys::allocator::publish_epoch();
         if RT_REBOX_EPOCH.with(|e| e.get()) < cur {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
             Meta::<C>::rebox_for_lane();
             if let Some(mut meta) = Meta::<C>::enter_alone() {
                 meta.rt.ensure_native_epoch();

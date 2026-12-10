@@ -1813,7 +1813,7 @@ pub struct Info {
     #[serde(skip)]
     namespace_indexed: usize,
     /// Sources in record load order, including replacement modules.
-    source_order: crate::shared::Shared<Vec<u32>>,
+    source_order: crate::shared::AppendVec<u32>,
     /// The discrimination tree of every unscoped instance loaded, each inserted once; a view sees those
     /// `inst_view` holds. Saved flat to `inst.bin` and mapped read-only on load.
     #[serde(skip)]
@@ -2769,7 +2769,7 @@ impl Info {
         let mut dependencies = Vec::new();
         let (mut prefix, mut layer) = (0, 0);
         let mut saved = None;
-        for &m in &sources[..split] {
+        for &m in sources.iter().take(split) {
             if !views.has_source(m) || (m != ALWAYS && !visible.contains(m)) { continue; }
             (m, m == ALWAYS || modules.sees_entry(visible, m, || true)).hash(&mut hash);
             let key = hash.finish();
@@ -2820,7 +2820,8 @@ impl Info {
             }
         }
         let dep_prefix = base_prefix_key(hash.finish(), dependencies.len());
-        self.extend_view(names, modules, visible, &mut views, layer, dep_prefix, &sources[split..]);
+        let tail: Vec<u32> = sources.iter().skip(split).copied().collect();
+        self.extend_view(names, modules, visible, &mut views, layer, dep_prefix, &tail);
         self.views = views;
         if build_instance_view {
             self.set_instance_view_from_sources(names, modules, visible);
@@ -2838,7 +2839,7 @@ impl Info {
         let mut dependencies = Vec::new();
         let (mut prefix, mut layer) = (0, 0);
         let mut saved = None;
-        for &m in &sources[..split] {
+        for &m in sources.iter().take(split) {
             if !views.has_source(m) || (m != ALWAYS && !visible.contains(m)) { continue; }
             (m, m == ALWAYS || modules.sees_entry(visible, m, || true)).hash(&mut hash);
             let key = hash.finish();
@@ -2850,7 +2851,7 @@ impl Info {
         let mut proj_prefix = base_prefix_key(hash.finish(), dependencies.len());
         let mut proj_checkpoint = None;
         let mut pending = Vec::new();
-        for &m in &sources[split..] {
+        for &m in sources.iter().skip(split) {
             let Some((added, instances)) = views.get_source(m) else { continue };
             if m != ALWAYS && !visible.contains(m) { continue; }
             let private = m == ALWAYS || modules.sees_entry(visible, m, || true);
@@ -2976,15 +2977,17 @@ impl Info {
         let mut children = FxHashMap::default();
         views.planned = true;
         let mut chains: FxHashMap<u64, (usize, Vec<u64>)> = FxHashMap::default();
-        let limit = self.source_order[..views.base_sources]
+        let limit = self.source_order
             .iter()
+            .take(views.base_sources)
             .copied()
             .filter(|&m| m != ALWAYS && views.has_source(m))
             .max()
             .map_or(0, |m| m as usize + 1);
         let dep_vis = modules.dep_visibility(limit);
-        let active_sources: Vec<(u32, bool)> = self.source_order[..views.base_sources]
+        let active_sources: Vec<(u32, bool)> = self.source_order
             .iter()
+            .take(views.base_sources)
             .copied()
             .filter(|&m| views.has_source(m))
             .map(|m| (m, m == ALWAYS || !modules.is_module(m)))

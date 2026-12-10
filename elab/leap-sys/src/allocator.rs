@@ -44,6 +44,8 @@ unsafe extern "C" {
     safe fn leap_allocator_swap_private() -> u8;
     safe fn leap_allocator_swap_shared() -> u8;
     safe fn leap_allocator_restore_mode(prev: u8);
+    safe fn leap_allocator_spawn_raw_thread(entry: extern "C" fn(usize), arg: usize, stack_size: usize, detached: bool) -> usize;
+    safe fn leap_allocator_join_raw_thread(handle: usize);
 }
 
 static BASE_FROZEN: AtomicBool = AtomicBool::new(false);
@@ -377,4 +379,81 @@ pub fn read_dir_names(dir: &std::path::Path) -> std::io::Result<Vec<std::ffi::Os
         }
     }
     Ok(out)
+}
+
+static RAW_THREADS: std::sync::Mutex<Vec<Option<Box<dyn FnOnce() + Send + 'static>>>> =
+    std::sync::Mutex::new(Vec::new());
+
+extern "C" fn raw_thread_trampoline(id: usize) {
+    let f = {
+        let mut slots = RAW_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+        slots.get_mut(id).and_then(Option::take)
+    };
+    if let Some(f) = f {
+        f();
+    }
+}
+
+fn stash_raw_thread(f: Box<dyn FnOnce() + Send + 'static>) -> usize {
+    let mut slots = RAW_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(idx) = slots.iter().position(Option::is_none) {
+        slots[idx] = Some(f);
+        idx
+    } else {
+        let idx = slots.len();
+        slots.push(Some(f));
+        idx
+    }
+}
+
+fn unstash_raw_thread(id: usize) {
+    let mut slots = RAW_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = slots.get_mut(id) {
+        *slot = None;
+    }
+}
+
+/// Handle to a joinable raw OS thread spawned without Rust std's stack-overflow guard registry.
+pub struct RawThread(usize);
+
+impl RawThread {
+    pub fn join(mut self) {
+        if self.0 != 0 {
+            leap_allocator_join_raw_thread(self.0);
+            self.0 = 0;
+        }
+    }
+}
+
+impl Drop for RawThread {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            leap_allocator_join_raw_thread(self.0);
+            self.0 = 0;
+        }
+    }
+}
+
+/// Spawn a joinable raw pthread with `stack_size` (0 for OS default), bypassing `std::thread`'s
+/// global `GUARD_PAGE_RANGES` vector in pre-freeze mimalloc memory.
+pub fn spawn_raw_thread(stack_size: usize, f: impl FnOnce() + Send + 'static) -> std::io::Result<RawThread> {
+    let id = stash_raw_thread(Box::new(f));
+    let handle = leap_allocator_spawn_raw_thread(raw_thread_trampoline, id, stack_size, false);
+    if handle == 0 {
+        unstash_raw_thread(id);
+        return Err(std::io::Error::other("pthread_create failed"));
+    }
+    Ok(RawThread(handle))
+}
+
+/// Spawn a detached raw pthread with `stack_size` (0 for OS default), bypassing `std::thread`'s
+/// global `GUARD_PAGE_RANGES` vector in pre-freeze mimalloc memory.
+pub fn spawn_raw_thread_detached(stack_size: usize, f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    let id = stash_raw_thread(Box::new(f));
+    let ok = leap_allocator_spawn_raw_thread(raw_thread_trampoline, id, stack_size, true);
+    if ok == 0 {
+        unstash_raw_thread(id);
+        return Err(std::io::Error::other("pthread_create failed"));
+    }
+    Ok(())
 }

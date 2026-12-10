@@ -636,7 +636,14 @@ fn ensure_zygote_parser_decode<C: Core>(rt: &mut Rt<H<C>>, ctx: &State) -> R<()>
             }
         }
     }
-    rt.host.exts.zygote_parser_decode = Some((i, pstate, decode_fn, add_fn));
+    if leap_sys::allocator::zygote_routing() {
+        pstate = lean_rt::obj::copy_priv_to_shared(pstate.ref_handle()).map(State::from).unwrap_or(pstate);
+        let decode_fn = lean_rt::obj::copy_priv_to_shared(decode_fn.ref_handle()).map(State::from).unwrap_or(decode_fn);
+        let add_fn = lean_rt::obj::copy_priv_to_shared(add_fn.ref_handle()).map(State::from).unwrap_or(add_fn);
+        rt.host.exts.zygote_parser_decode = Some((i, pstate, decode_fn, add_fn));
+    } else {
+        rt.host.exts.zygote_parser_decode = Some((i, pstate, decode_fn, add_fn));
+    }
     Ok(())
 }
 
@@ -717,6 +724,7 @@ pub(in crate::elab::lean_meta) fn warm_module_parser_decodes<C: Core>(
     if rt.host.exts.lane_mode || crate::build::recovery::in_lane() {
         return Ok(false);
     }
+    let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
     let Some(&id) = rt.host.exts.module_names.ids.get(module) else {
         return Ok(false);
     };
@@ -762,7 +770,9 @@ pub(in crate::elab::lean_meta) fn warm_module_parser_decodes<C: Core>(
         rt.host.exts.imported_states.clear();
         rt.host.exts.ordered_entries.clear();
         forget_states(rt);
-        rt.host.hs.collect_lasting();
+        if !leap_sys::allocator::zygote_routing() {
+            rt.host.hs.collect_lasting();
+        }
         return Ok(true);
     }
     let module_name = rt.elab().module;
@@ -773,6 +783,7 @@ pub(in crate::elab::lean_meta) fn warm_module_parser_decodes<C: Core>(
     let Some((_, mut pstate, decode_fn, add_fn)) = rt.host.exts.zygote_parser_decode.clone() else {
         return Ok(false);
     };
+    let mut pstate_changed = false;
     for arr_s in arrays {
         let arr_ref = arr_s.ref_handle();
         for k in 0..arr_ref.array_size() {
@@ -791,6 +802,7 @@ pub(in crate::elab::lean_meta) fn warm_module_parser_decodes<C: Core>(
                 if let Ok(out) = out && let Ok(beta) = est_value_obj(rt, out, "zygote parser category") {
                     if let Ok(next) = rt.apply_obj::<Obj>(add_fn.clone().into_obj(), [pstate.clone().into_obj(), beta]) {
                         pstate = State::from(next);
+                        pstate_changed = true;
                     }
                 }
             } else if alpha_tag == 3 {
@@ -808,6 +820,12 @@ pub(in crate::elab::lean_meta) fn warm_module_parser_decodes<C: Core>(
                 if let Ok(out) = out && let Ok(beta) = est_value_obj(rt, out, "zygote parser decode") {
                     beta.borrow().lasting();
                     if let Ok(published) = realize::imported_state(rt, beta.borrow(), Ref::scalar(0)) {
+                        let published = if leap_sys::allocator::zygote_routing() {
+                            lean_rt::obj::copy_priv_to_shared(published.borrow())
+                                .expect("publish cached parser decode to pub_arena")
+                        } else {
+                            published
+                        };
                         published.borrow().lasting();
                         rt.host.exts.cached_parser_decodes.insert(key, State::from(published));
                     }
@@ -815,20 +833,24 @@ pub(in crate::elab::lean_meta) fn warm_module_parser_decodes<C: Core>(
             }
         }
     }
-    if let Some((_, ref mut saved, _, _)) = rt.host.exts.zygote_parser_decode {
+    if pstate_changed && let Some((_, ref mut saved, _, _)) = rt.host.exts.zygote_parser_decode {
+        let pstate = if leap_sys::allocator::zygote_routing() {
+            lean_rt::obj::copy_priv_to_shared(pstate.ref_handle())
+                .map(State::from)
+                .unwrap_or(pstate)
+        } else {
+            pstate
+        };
         *saved = pstate;
     }
     let _ = warm_module_keyed_decodes(rt, id)?;
     // Leave no restored module's environment or header cached in the zygote across forks.
     if leap_sys::allocator::zygote_routing() {
         let _priv = leap_sys::allocator::enter_zygote_private();
-        let old = (
-            std::mem::take(&mut rt.host.exts.envs),
-            std::mem::take(&mut rt.host.exts.headers),
-            std::mem::take(&mut rt.host.exts.imported_states),
-            std::mem::take(&mut rt.host.exts.ordered_entries),
-        );
-        std::mem::forget(old);
+        rt.host.exts.envs.clear();
+        rt.host.exts.headers.clear();
+        rt.host.exts.imported_states.clear();
+        rt.host.exts.ordered_entries.clear();
         forget_states(rt);
         return Ok(true);
     }
@@ -922,6 +944,12 @@ fn warm_module_keyed_decodes<C: Core>(rt: &mut Rt<H<C>>, id: ModuleId) -> R<bool
                 if let Ok(out) = out && let Ok(beta) = est_value_obj(rt, out, "zygote module keyed decode") {
                     beta.borrow().lasting();
                     if let Ok(published) = realize::imported_state(rt, beta.borrow(), Ref::scalar(0)) {
+                        let published = if leap_sys::allocator::zygote_routing() {
+                            lean_rt::obj::copy_priv_to_shared(published.borrow())
+                                .expect("publish cached keyed decode to pub_arena")
+                        } else {
+                            published
+                        };
                         published.borrow().lasting();
                         rt.host.exts.cached_keyed_decodes.insert(key, State::from(published));
                         warmed = true;

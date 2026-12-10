@@ -283,6 +283,11 @@ struct Free {
     /// The unused rest of the current chunk.
     next: *mut u8,
     end: *mut u8,
+    /// Zygote-private small-object pool (`MADV_DONTFORK`, reused across epochs while `!in_publish_mode()`).
+    priv_heads: [*mut u8; SMALL / 8 + 1],
+    priv_next: *mut u8,
+    priv_end: *mut u8,
+    priv_chunks: Vec<*mut Chunk>,
     /// Lean's heartbeats: the objects counted by kind ([`count_object`]), and what the host adds.
     beats: u64,
     /// The objects whose address Lean code took (`ptrAddrUnsafe`), whatever path ran it ([`addr_uses`]).
@@ -301,7 +306,9 @@ struct Free {
 
 impl Free {
     const fn new() -> Self {
-        Self { heads: [ptr::null_mut(); SMALL / 8 + 1], next: ptr::null_mut(), end: ptr::null_mut(), beats: 0, addr_uses: 0, impure_epoch: 0, reserved: 0, tails: 0,
+        Self { heads: [ptr::null_mut(); SMALL / 8 + 1], next: ptr::null_mut(), end: ptr::null_mut(),
+            priv_heads: [ptr::null_mut(); SMALL / 8 + 1], priv_next: ptr::null_mut(), priv_end: ptr::null_mut(), priv_chunks: Vec::new(),
+            beats: 0, addr_uses: 0, impure_epoch: 0, reserved: 0, tails: 0,
             chunks: Vec::new(), chunk_size: 0, owner: 0, reclaim_at: 64 << 20, permanent: Permanent::new() }
     }
 }
@@ -480,6 +487,11 @@ pub fn after_base_freeze() {
         f.heads = [ptr::null_mut(); SMALL / 8 + 1];
         f.next = ptr::null_mut();
         f.end = ptr::null_mut();
+        f.priv_heads = [ptr::null_mut(); SMALL / 8 + 1];
+        f.priv_next = ptr::null_mut();
+        f.priv_end = ptr::null_mut();
+        let old_priv_chunks = std::mem::take(&mut f.priv_chunks);
+        std::mem::forget(old_priv_chunks);
         let old_chunks = std::mem::take(&mut f.chunks);
         std::mem::forget(old_chunks);
         f.reserved = 0;
@@ -534,6 +546,11 @@ pub fn after_fork() {
         f.heads = [ptr::null_mut(); SMALL / 8 + 1];
         f.next = ptr::null_mut();
         f.end = ptr::null_mut();
+        f.priv_heads = [ptr::null_mut(); SMALL / 8 + 1];
+        f.priv_next = ptr::null_mut();
+        f.priv_end = ptr::null_mut();
+        let old_priv_chunks = std::mem::take(&mut f.priv_chunks);
+        std::mem::forget(old_priv_chunks);
         let old_chunks = std::mem::take(&mut f.chunks);
         std::mem::forget(old_chunks);
         f.reserved = 0;
@@ -850,19 +867,21 @@ pub(crate) fn raw_alloc(sz: usize) -> O {
         return big_alloc(sz);
     }
     let c = (sz + 7) / 8;
+    let use_priv = leap_sys::allocator::zygote_routing() && !leap_sys::allocator::in_publish_mode();
     with_free(|f| {
-        let h = f.heads[c];
+        let heads = if use_priv { &mut f.priv_heads } else { &mut f.heads };
+        let h = heads[c];
         if !h.is_null() {
             // SAFETY: `h` is the head of size-class `c`'s free list, exclusively owned by this thread;
             // its first word holds the next free-list link and its memory is `8 * c` bytes, 8-byte aligned.
             unsafe {
                 #[cfg(feature = "heap-check")]
                 heap_check::taking(h, c);
-                f.heads[c] = *(h as *mut *mut u8);
+                heads[c] = *(h as *mut *mut u8);
             }
             return h.cast();
         }
-        carve(f, 8 * c)
+        carve(f, 8 * c, use_priv)
     })
 }
 
@@ -893,45 +912,57 @@ fn permanent_alloc(sz: usize) -> O {
 }
 
 #[cold]
-fn carve(f: &mut Free, sz: usize) -> O {
+fn carve(f: &mut Free, sz: usize, use_priv: bool) -> O {
     if f.chunk_size == 0 {
         f.chunk_size = CHUNK_LAYOUT.fetch_or(1, std::sync::atomic::Ordering::Relaxed) & !1;
     }
     let chunk_size = f.chunk_size;
     // SAFETY: `f` is exclusively borrowed; new chunks are allocated with power-of-two size/alignment `chunk_size`,
-    // initialized with a `Chunk` header at offset 0, and carved sequentially up to `f.end`.
+    // initialized with a `Chunk` header at offset 0, and carved sequentially up to `end`.
     unsafe {
-        if (f.end as usize) - (f.next as usize) < sz {
-            if !f.next.is_null() && !leap_sys::allocator::zygote_routing() {
-                (**f.chunks.last().expect("current small-object chunk")).used =
-                    f.next as usize - (f.end as usize - chunk_size) - CHUNK_HEADER;
+        let (next, end, chunks) = if use_priv {
+            (&mut f.priv_next, &mut f.priv_end, &mut f.priv_chunks)
+        } else {
+            (&mut f.next, &mut f.end, &mut f.chunks)
+        };
+        if (*end as usize) - (*next as usize) < sz {
+            if !(*next).is_null() && (use_priv || !leap_sys::allocator::zygote_routing()) {
+                (**chunks.last().expect("current small-object chunk")).used =
+                    *next as usize - (*end as usize - chunk_size) - CHUNK_HEADER;
             }
-            f.tails += (f.end as usize) - (f.next as usize);
-            f.reserved += chunk_size;
+            if !use_priv {
+                f.tails += (*end as usize) - (*next as usize);
+                f.reserved += chunk_size;
+            }
             {
-                let _shared = leap_sys::allocator::enter_zygote_shared();
-                f.next = alloc(Layout::from_size_align_unchecked(chunk_size, chunk_size));
+                let _guard = if use_priv {
+                    Some(leap_sys::allocator::enter_zygote_private())
+                } else if leap_sys::allocator::zygote_routing() {
+                    Some(leap_sys::allocator::enter_zygote_shared())
+                } else {
+                    None
+                };
+                *next = alloc(Layout::from_size_align_unchecked(chunk_size, chunk_size));
             }
-            if f.next.is_null() { panic!("out of memory"); }
-            f.end = f.next.add(chunk_size);
+            if (*next).is_null() { panic!("out of memory"); }
+            *end = (*next).add(chunk_size);
             if f.owner == 0 { f.owner = NEXT_OWNER.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
-            let chunk = f.next as *mut Chunk;
+            let chunk = *next as *mut Chunk;
             chunk.write(Chunk { owner: f.owner, used: 0, free: 0 });
             {
                 let _priv = leap_sys::allocator::enter_zygote_private();
-                f.chunks.push(chunk);
+                chunks.push(chunk);
             }
-            f.next = f.next.add(CHUNK_HEADER);
+            *next = (*next).add(CHUNK_HEADER);
         }
-        let p = f.next;
-        f.next = p.add(sz);
+        let p = *next;
+        *next = p.add(sz);
         p.cast()
     }
 }
 
 #[cold]
 fn big_alloc(sz: usize) -> O {
-    let _shared = leap_sys::allocator::enter_zygote_shared();
     let layout = Layout::from_size_align(align8(sz), 8).expect("valid Lean object layout");
     // SAFETY: `layout` has non-zero size (`sz > SMALL`) and 8-byte alignment.
     let p = unsafe { alloc(layout).cast::<Header>() };
@@ -960,19 +991,24 @@ unsafe fn raw_free(o: O, sz: usize, free: Option<&mut Free>) {
         // SAFETY: `o` was allocated by `big_alloc(sz)` with `layout` and has no remaining references.
         unsafe { dealloc(o as *mut u8, layout); }
     } else {
-        if leap_sys::allocator::zygote_routing() && (o as usize) < leap_sys::allocator::pub_sealed() {
+        let routing = leap_sys::allocator::zygote_routing();
+        let is_priv = routing && leap_sys::allocator::is_priv_ptr(o as *const u8);
+        // Keep `f.heads` empty in the zygote so native inline allocation always falls through `raw_alloc`
+        // and respects `in_publish_mode()`, while private cells recycle cleanly through `f.priv_heads`.
+        if routing && !is_priv {
             return;
         }
         let c = (sz + 7) / 8;
         let push = |f: &mut Free| {
+            let heads = if is_priv { &mut f.priv_heads } else { &mut f.heads };
             // SAFETY: `o` is a dead `8 * c`-byte small cell pushed onto this thread's free list.
             unsafe {
                 #[cfg(feature = "heap-check")]
                 heap_check::freeing(o as *mut u8, c);
-                *(o as *mut *mut u8) = f.heads[c];
+                *(o as *mut *mut u8) = heads[c];
                 #[cfg(feature = "heap-check")]
                 heap_check::mark(o as *mut u8, c);
-                f.heads[c] = o as *mut u8;
+                heads[c] = o as *mut u8;
             }
         };
         match free {
@@ -1275,7 +1311,7 @@ fn alloc_external_fields(kind: usize, data: usize, tag: usize) -> O {
 /// A big number (`Nat` beyond `2^63 - 1`, `Int` beyond 32 bits).
 fn alloc_mpz(v: BigInt) -> O {
     count_object();
-    let v = if leap_sys::allocator::zygote_routing() {
+    let v = if leap_sys::allocator::in_publish_mode() {
         let _shared = leap_sys::allocator::enter_zygote_shared();
         v.clone()
     } else {
@@ -3141,6 +3177,12 @@ pub fn freeze_persistent(o: O, visited: &mut rustc_hash::FxHashSet<usize>) {
                 }
             }
             EXTERNAL => {
+                if let Some(ext) = r.external_fields_header() {
+                    for slot in &ext.fields {
+                        let f = slot.load(Ordering::Acquire);
+                        if !is_scalar(f) && !f.is_null() { todo.push(f); }
+                    }
+                }
                 if h.rc.load(Ordering::Relaxed) != 0 {
                     h.rc.store(0, Ordering::Relaxed);
                 }
@@ -3148,10 +3190,20 @@ pub fn freeze_persistent(o: O, visited: &mut rustc_hash::FxHashSet<usize>) {
             PROMISE => {
                 let v = r.cell_val_atomic().load(Ordering::Acquire);
                 if !is_scalar(v) && !v.is_null() { todo.push(v); }
+                let f = r.cell_fun_raw_relaxed();
+                if !is_scalar(f) && !f.is_null() { todo.push(f); }
+                if h.rc.load(Ordering::Relaxed) != 0 {
+                    h.rc.store(0, Ordering::Relaxed);
+                }
             }
             TASK => {
                 let result = r.task_result_raw();
                 if !is_scalar(result) && !result.is_null() { todo.push(result); }
+                let f = r.cell_fun_atomic().load(Ordering::Acquire);
+                if !is_scalar(f) && !f.is_null() { todo.push(f); }
+                if h.rc.load(Ordering::Relaxed) != 0 {
+                    h.rc.store(0, Ordering::Relaxed);
+                }
             }
             _ => {}
         }
@@ -5670,6 +5722,141 @@ impl ExternalEntry {
     }
 }
 
+/// Deep-copy any Lean objects reachable from `r` that live inside the zygote's `MADV_DONTFORK`
+/// private arena into `pub_arena`, preserving DAG sharing via `memo`. Returns `None` if `r`
+/// contains an object tag whose payload cannot be safely cloned into `pub_arena`.
+pub fn copy_priv_to_shared(r: Ref<'_>) -> Option<Obj> {
+    if r.is_scalar() || !leap_sys::allocator::is_priv_ptr(r.addr() as *const u8) {
+        return Some(r.to_owned());
+    }
+    let mut memo = {
+        let _priv = leap_sys::allocator::enter_zygote_private();
+        rustc_hash::FxHashMap::default()
+    };
+    copy_priv_to_shared_rec(r, &mut memo)
+}
+
+fn copy_priv_to_shared_rec(r: Ref<'_>, memo: &mut rustc_hash::FxHashMap<usize, Obj>) -> Option<Obj> {
+    if r.is_scalar() || !leap_sys::allocator::is_priv_ptr(r.addr() as *const u8) {
+        return Some(r.to_owned());
+    }
+    let addr = r.addr();
+    if let Some(existing) = memo.get(&addr) {
+        return Some(existing.clone());
+    }
+    let copied = match r.tag() {
+        t if t <= MAX_CTOR_TAG => {
+            let n = r.num_objs();
+            let mut fields = {
+                let _priv = leap_sys::allocator::enter_zygote_private();
+                Vec::with_capacity(n)
+            };
+            for i in 0..n {
+                fields.push(copy_priv_to_shared_rec(r.field(i), memo)?);
+            }
+            let scalars = r.scalars();
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            let mut o = Obj::ctor_of(t, fields.into_iter(), scalars.len());
+            for (i, &b) in scalars.iter().enumerate() {
+                o.set_scalar_field(n, i, b);
+            }
+            o
+        }
+        ARRAY => {
+            let n = r.array_size();
+            let mut items = {
+                let _priv = leap_sys::allocator::enter_zygote_private();
+                Vec::with_capacity(n)
+            };
+            for i in 0..n {
+                items.push(copy_priv_to_shared_rec(r.array_get(i), memo)?);
+            }
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            Obj::array(items.into_iter())
+        }
+        STRING => {
+            let s = std::str::from_utf8(r.bytes()).ok()?;
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            Obj::string(s)
+        }
+        CLOSURE => {
+            let (fun, arity, args) = r.closure_args()?;
+            let mut fixed = {
+                let _priv = leap_sys::allocator::enter_zygote_private();
+                Vec::with_capacity(args.len())
+            };
+            for &a in args {
+                fixed.push(copy_priv_to_shared_rec(a, memo)?);
+            }
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            Obj::closure_of(fun, arity, fixed)
+        }
+        MPZ => {
+            let n = r.big_number()?;
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            Obj::big_int(n)
+        }
+        SCALAR_ARRAY => {
+            let (esize, bytes) = r.scalar_array();
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            match esize {
+                1 => Obj::<crate::containers::ScalarArray<u8>>::of_slice(bytes).erase(),
+                8 => {
+                    let vals: Vec<f64> = {
+                        let _priv = leap_sys::allocator::enter_zygote_private();
+                        bytes.chunks_exact(8)
+                            .map(|c| f64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                            .collect()
+                    };
+                    Obj::<crate::containers::ScalarArray<f64>>::of_slice(&vals).erase()
+                }
+                _ => return None,
+            }
+        }
+        THUNK => {
+            if let Some(val_r) = r.thunk_value_ref() {
+                let val = copy_priv_to_shared_rec(val_r, memo)?;
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                Obj::new_cell_in(THUNK, val, Obj::scalar(0), 0)
+            } else {
+                let fun_raw = r.cell_fun_atomic().load(Ordering::Acquire);
+                if fun_raw.is_null() {
+                    return None;
+                }
+                let fun = copy_priv_to_shared_rec(Ref(fun_raw, std::marker::PhantomData), memo)?;
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                Obj::new_cell_in(THUNK, Obj::scalar(0), fun, 0)
+            }
+        }
+        REF => {
+            let val_raw = r.cell_val_atomic().load(Ordering::Acquire);
+            let val = if val_raw.is_null() {
+                Obj::scalar(0)
+            } else {
+                copy_priv_to_shared_rec(Ref(val_raw, std::marker::PhantomData), memo)?
+            };
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            Obj::new_cell_in(REF, val, Obj::scalar(0), 0)
+        }
+        EXTERNAL => {
+            let h = r.header()?;
+            if h.other != 0 {
+                return None;
+            }
+            let (kind, data) = r.external_word()?;
+            if leap_sys::allocator::is_priv_ptr(data as *const u8) {
+                return None;
+            }
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            Obj::external_word(kind, data)
+        }
+        _ => return None,
+    };
+    let _priv = leap_sys::allocator::enter_zygote_private();
+    memo.insert(addr, copied.clone());
+    Some(copied)
+}
+
 /// Traverse every Lean object reachable from `roots` and check that no heap object pointer,
 /// owned `External` payload pointer, or `BigInt` backing allocation lies inside `[lo, hi)`.
 /// Returns the number of distinct heap objects visited, or `Err((bad_addr, label))` on the first violation.
@@ -5801,5 +5988,34 @@ mod lane_overlay_tests {
             check_graph_outside_range(&[wrap.borrow()], fake_priv, fake_priv + 4096, &mut visited),
             Err((fake_priv + 16, "External payload")),
         );
+    }
+
+    #[test]
+    fn freeze_persistent_converts_mt_negative_rc_and_external_children() {
+        let mt_leaf = Obj::ctor(0, [], 8);
+        let mt_parent = Obj::ctor(1, [mt_leaf.clone()], 0);
+        mt_parent.mark_mt();
+        assert!(mt_parent.borrow().ref_count() < 0, "expected negative MT rc before freeze");
+        assert!(mt_leaf.borrow().ref_count() < 0, "expected negative MT rc on child before freeze");
+
+        let ext_child = Obj::ctor(0, [], 8);
+        ext_child.mark_mt();
+        assert!(ext_child.borrow().ref_count() < 0);
+        let ext = Obj::external_fields(7, 42, 0);
+        ext.borrow().set_external_field_raw(0, ext_child.borrow().0);
+        ext.mark_mt();
+        assert!(ext.borrow().ref_count() < 0);
+
+        let root = Obj::ctor(2, [mt_parent.clone(), ext.clone()], 0);
+        root.mark_mt();
+
+        let mut visited = rustc_hash::FxHashSet::default();
+        freeze_ref(root.borrow(), &mut visited);
+
+        assert!(root.borrow().is_persistent(), "root must be persistent (rc == 0)");
+        assert!(mt_parent.borrow().is_persistent(), "MT parent must be converted to rc == 0");
+        assert!(mt_leaf.borrow().is_persistent(), "MT leaf must be converted to rc == 0");
+        assert!(ext.borrow().is_persistent(), "MT external must be converted to rc == 0");
+        assert!(ext_child.borrow().is_persistent(), "EXTERNAL_FIELDS child must be converted to rc == 0");
     }
 }

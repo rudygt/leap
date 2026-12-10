@@ -145,9 +145,15 @@ pub fn blocking<H: Host, T: Send + 'static>(rt: &mut Rt<H>, f: impl FnOnce() -> 
     }
     let (mut sender, receiver) = background_work::<T>()?;
     crate::obj::note_multithreaded();
-        if let Err(error) = std::thread::Builder::new().spawn(move || {
+    let run = move || {
         sender.send(Outcome::Finished(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))));
-    }) {
+    };
+    let res = if leap_sys::allocator::in_forked_lane() {
+        leap_sys::allocator::spawn_raw_thread_detached(0, run)
+    } else {
+        std::thread::Builder::new().spawn(run).map(|_| ())
+    };
+    if let Err(error) = res {
         return trap(format!("starting blocking I/O worker: {error}"));
     }
     receiver.wait(rt)

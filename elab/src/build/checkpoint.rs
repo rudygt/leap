@@ -1359,7 +1359,7 @@ impl<'a> Zygote<'a> {
         }
         let p0 = leap_sys::allocator::pub_used_bytes();
         let (added, prepared, resolved) = {
-            let _shared = leap_sys::allocator::enter_zygote_shared();
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
             crate::elab::lean_meta::rebox_for_epoch::<crate::meta::Meta>();
             crate::elab::lean_meta::absorb_learned(&mut self.cx.e, &fresh_learned, &slots)
         };

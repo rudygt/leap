@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <link.h>
 #include <mimalloc.h>
 #include <pthread.h>
@@ -705,4 +706,55 @@ size_t leap_allocator_list_tids(int32_t* out, size_t max) {
     }
     close(fd);
     return count;
+}
+
+typedef struct {
+    void (*entry)(uintptr_t);
+    uintptr_t arg;
+} leap_raw_thread_args_t;
+
+static void* leap_raw_thread_start(void* p) {
+    leap_raw_thread_args_t args = *(leap_raw_thread_args_t*)p;
+    free(p);
+    args.entry(args.arg);
+    return NULL;
+}
+
+// Spawn a raw pthread without Rust std's `Thread::new::thread_start` (which registers/unregisters
+// guard pages in a pre-freeze global `GUARD_PAGE_RANGES` Vec in `[anon:mimalloc]`).
+// Returns a non-zero handle on success (pthread_t when joinable, 1 when detached), or 0 on error.
+uintptr_t leap_allocator_spawn_raw_thread(void (*entry)(uintptr_t), uintptr_t arg, size_t stack_size, bool detached) {
+    leap_raw_thread_args_t* p = (leap_raw_thread_args_t*)malloc(sizeof(*p));
+    if (!p) return 0;
+    p->entry = entry;
+    p->arg = arg;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) {
+        free(p);
+        return 0;
+    }
+    if (stack_size > 0) {
+        size_t min_sz = 16384;
+#ifdef PTHREAD_STACK_MIN
+        if ((size_t)PTHREAD_STACK_MIN > min_sz) min_sz = (size_t)PTHREAD_STACK_MIN;
+#endif
+        if (stack_size < min_sz) stack_size = min_sz;
+        (void)pthread_attr_setstacksize(&attr, stack_size);
+    }
+    if (detached) {
+        (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    }
+    pthread_t tid = 0;
+    int rc = pthread_create(&tid, &attr, leap_raw_thread_start, p);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        free(p);
+        return 0;
+    }
+    return detached ? (uintptr_t)1 : (uintptr_t)tid;
+}
+
+void leap_allocator_join_raw_thread(uintptr_t handle) {
+    if (handle == 0) return;
+    (void)pthread_join((pthread_t)handle, NULL);
 }
