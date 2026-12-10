@@ -341,50 +341,6 @@ lean_rt::prim! {
 // `over_typed_if_matches` pins the exact structural IR hash of the Batteries functions.
 
 #[inline]
-fn lean_name_eq_raw(mut a: Ref<'_>, mut b: Ref<'_>) -> bool {
-    loop {
-        if a.same(b) {
-            return true;
-        }
-        if a.is_scalar() || b.is_scalar() {
-            return false;
-        }
-        let ta = a.tag();
-        if ta != b.tag() {
-            return false;
-        }
-        if a.scalar_field::<u64>(2, 0) != b.scalar_field::<u64>(2, 0) {
-            return false;
-        }
-        match ta {
-            1 => {
-                if a.field(1).str().as_bytes() != b.field(1).str().as_bytes() {
-                    return false;
-                }
-            }
-            2 => {
-                let na = a.field(1);
-                let nb = b.field(1);
-                if na.is_scalar() && nb.is_scalar() {
-                    if na.unbox() != nb.unbox() {
-                        return false;
-                    }
-                } else if !na.same(nb) {
-                    return match (na.downcast::<lean_rt::view::Nat>(), nb.downcast::<lean_rt::view::Nat>()) {
-                        (Ok(xa), Ok(xb)) => xa.eq(xb),
-                        _ => false,
-                    };
-                }
-            }
-            _ => return false,
-        }
-        a = a.field(0);
-        b = b.field(0);
-    }
-}
-
-
-#[inline]
 fn lean_name_hash_raw(n: Ref<'_>) -> Option<u64> {
     if n.is_scalar() {
         return Some(1723);
@@ -515,7 +471,7 @@ fn phm_find_name_raw<'a>(mut node: Ref<'a>, key: Ref<'_>, mut hash: u64) -> Opti
                 }
                 match entry.tag() {
                     0 => {
-                        if lean_name_eq_raw(entry.field(0), key) {
+                        if lean_rt::name::eq_any(entry.field(0), key) {
                             return Some(entry.field(1));
                         }
                         return None;
@@ -532,7 +488,7 @@ fn phm_find_name_raw<'a>(mut node: Ref<'a>, key: Ref<'_>, mut hash: u64) -> Opti
                 let vs = node.field(1);
                 let n = ks.array_size();
                 for i in 0..n {
-                    if lean_name_eq_raw(ks.array_get(i), key) {
+                    if lean_rt::name::eq_any(ks.array_get(i), key) {
                         return Some(vs.array_get(i));
                     }
                 }
@@ -555,7 +511,7 @@ fn name_hashset_contains_raw(map: Ref<'_>, key: Ref<'_>, h: u64) -> bool {
     let mut node = buckets.array_get(idx);
     while !node.is_scalar() {
         // AssocList.cons(key, val, tail)
-        if lean_name_eq_raw(node.field(0), key) {
+        if lean_rt::name::eq_any(node.field(0), key) {
             return true;
         }
         node = node.field(2);
