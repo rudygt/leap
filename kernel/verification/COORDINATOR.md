@@ -37,10 +37,11 @@ Thread ids are `thread:delegated-task:command%3Amcp%3A<parent>%3Adelegate-task%3
 | Writer wave 1 — pair 1 (Check, Session, Stateful logic, Marks, HostBridge, CallFrames, Query; end-statement architecture and presentation) | antigravity-3 gemini-4-neon, thought high (Gregor, 12-10: the critical role) | `a7c380e0…/9ae44238-92bc-4f94-892c-b46a366ff5aa` | `bx_mgthscch` (xlarge) |
 | Prover 1c — pair 1; pushback to wave 1 | pi boundless/deepseek-v4.1-flash, thinking high | `5eba6058…/752ed2ad-4113-42d1-a9be-f4273344924a` | `bx_mgthscch` (xlarge) |
 | Prover 1d — works for pair 2; pushback to Writer 2 | pi boundless/deepseek-v4.1-flash, thinking high | `4ac907e3…/b40ea810-3dfe-4ddf-a904-377450343618` | `bx_zux2amrd` (xlarge) |
-| Prover 2c — pair 2, second prover; pushback to Writer 2 | pi boundless/deepseek-v4.1-flash, thinking high | `4ac907e3…/9f217f4c-136e-468f-b4b0-71abcca1dc47` | `bx_zux2amrd` (xlarge) |
+| Prover 2c — pair 2; retires after its MapSpec rows (replaced by 2s) | pi boundless/deepseek-v4.1-flash, thinking high | `4ac907e3…/9f217f4c-136e-468f-b4b0-71abcca1dc47` | `bx_zux2amrd` (xlarge) |
 | Prover 1s — pair 1, hard items; run by wave 1 | codex gpt-6.2-sol, reasoning high | `4ac907e3…/0db2e630-fd9c-4d33-a923-1bb25cc79b32` | `bx_269d8cbg` (xlarge) |
 | Host refinement owner (solo: SimpleHost rules, pure step, Host/Refinement) | Claude Opus 5.5 high | `4ac907e3…/00594924-ea8a-4c2b-b7b4-e235fe203a27` | `bx_99d5rttr` (xlarge) |
 | Sol engineer — pair 2's permanent strong prover, run by Writer 2 (Gregor, 12-10) | codex gpt-6.2-sol, reasoning high | `e13cf324…/7887ed78-b93a-422d-81e1-cc94e1a41ed7` | `bx_3mfwe74v` (xlarge) |
+| Prover 2s — pair 2's second Sol prover, fresh proofs, run by Writer 2 (Gregor, 12-10: one more Sol) | codex gpt-6.2-sol, reasoning high | `c86e1be2…/610e6a4f-385c-4858-9f8d-70dc1c5c6aed` | `bx_e5earjsh` (xlarge) |
 | W3 (extraction, host generator, gates) | Claude | `46c6e8ad…/9963b1db-b438-4f26-a2aa-9b0ec7e94696` | `bx_uuagwf4u`, `bx_by5gqtzm` |
 
 Pairs own areas end to end (Gregor, 12-09). Pair 1 (wave 1 + 1c prover): Layered/Stateful/{Inductive, InductiveZeroRank, Declare, Flush, StepSim, Module, ModuleImport, DagSim, Query, Marks, HostBridge, Native/*}, Statement/NonVacuous and the top-level assembly. Pair 2 (2a + 2b): Host/* (including the worker-pool contracts and std rows), Layered/Terms/*, Layered/Nbe/*, the Rep layer (RepModel, Phys, EngineFrame, Rep), Image/* and the writer chain. A prover proves only its own writer's statements and pushes back only to that writer.
