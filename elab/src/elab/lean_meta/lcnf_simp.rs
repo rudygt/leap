@@ -1141,7 +1141,7 @@ impl AlphaEqvCtx {
                 let b2 = f2.body(rt)?;
                 self.eqv_type(rt, b1, b2)
             }
-            _ => terms::expr_eq(rt, e1, e2, true),
+            _ => terms::expr_eq(rt, e1, e2, false),
         }
     }
 
@@ -2961,7 +2961,7 @@ impl<'a> SimpRunner<'a> {
                         if let Some(ce) = let_value_to_expr(rt, e)? {
                             let mut matched_discr: Option<Obj<FVarId>> = None;
                             for (k, discr) in self.ctor_discr.iter().rev() {
-                                if terms::expr_eq(rt, k.borrow(), ce.borrow(), true)? {
+                                if terms::expr_eq(rt, k.borrow(), ce.borrow(), false)? {
                                     matched_discr = Some(discr.clone());
                                     break;
                                 }
@@ -3386,13 +3386,13 @@ impl<'a> SimpRunner<'a> {
         if is_lc_erased_expr(rt, a.borrow())? || is_lc_erased_expr(rt, b.borrow())? {
             return Ok(Some(self.overlay.erased_expr(rt)?));
         }
-        if a.borrow().same(b.borrow()) || terms::expr_eq(rt, a.borrow(), b.borrow(), true)? {
+        if a.borrow().same(b.borrow()) || terms::expr_eq(rt, a.borrow(), b.borrow(), false)? {
             return Ok(Some(a));
         }
         let a2 = terms::head_beta(rt, a.clone())?;
         let b2 = terms::head_beta(rt, b.clone())?;
-        let a_changed = !a.borrow().same(a2.borrow()) && !terms::expr_eq(rt, a.borrow(), a2.borrow(), true)?;
-        let b_changed = !b.borrow().same(b2.borrow()) && !terms::expr_eq(rt, b.borrow(), b2.borrow(), true)?;
+        let a_changed = !a.borrow().same(a2.borrow()) && !terms::expr_eq(rt, a.borrow(), a2.borrow(), false)?;
+        let b_changed = !b.borrow().same(b2.borrow()) && !terms::expr_eq(rt, b.borrow(), b2.borrow(), false)?;
         if a_changed || b_changed {
             return self.join_types_opt_lean(rt, a2, b2);
         }
@@ -3507,7 +3507,7 @@ impl<'a> SimpRunner<'a> {
                     terms::instantiate(rt, ty.borrow(), 0, &xrefs, true)?
                 };
                 let hb = terms::head_beta(rt, inst.clone())?;
-                if !inst.borrow().same(hb.borrow()) && !terms::expr_eq(rt, inst.borrow(), hb.borrow(), true)? {
+                if !inst.borrow().same(hb.borrow()) && !terms::expr_eq(rt, inst.borrow(), hb.borrow(), false)? {
                     xs.clear();
                     ty = hb;
                 } else {
@@ -5273,7 +5273,7 @@ fn args_cse_eq<C: Core>(
                 matches!(t.expr().view(rt)?, ExprView::Fvar(ef) if lean_rt::name::eq(ef.fvar_id(rt)?, f.fvar_id()))
             }
             (LcnfArgView::Type(t1), LcnfArgView::Type(t2)) => {
-                terms::expr_eq(rt, t1.expr(), t2.expr(), true)?
+                terms::expr_eq(rt, t1.expr(), t2.expr(), false)?
             }
             _ => false,
         };
