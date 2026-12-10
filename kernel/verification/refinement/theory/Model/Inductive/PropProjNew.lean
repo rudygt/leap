@@ -259,7 +259,6 @@ private theorem ordBefore_mono_len {ζ₀ : Sigs} {E₀ : Env ζ₀} {ℓ₀ p r
   have hsub : List.Sublist
       ((List.finRange ev.nf).filter (fun g => decide (g.val < a) && !ev.isRec g))
       ((List.finRange ev.nf).filter (fun g => decide (g.val < b) && !ev.isRec g)) := by
-    clear * - hab
     induction List.finRange ev.nf with
     | nil => exact .slnil
     | cons x xs ih =>
@@ -329,7 +328,7 @@ private theorem blockDecor_ctorPerm_toLean_ord (P : Pred) (b : BlockDecl) (syn :
     (q : Fin (bev.ctor (Fin.castAdd syn.registry.length s) (c.cast (bev.dims_prim_ctors s))).ordFields.length) :
     let ev := bev.ctor (Fin.castAdd syn.registry.length s) (c.cast (bev.dims_prim_ctors s))
     (((blockDecor P b syn bev).ctorPerm (.inl s) c).toLean
-      ⟨q.val, by have := q.isLt; have h := ev.ordFields_add_recFields; dsimp [blockSig, IndSig.allCtorArity, IndSig.allCtorNfields, IndSig.allCtorNrecFields]; omega⟩).val =
+      ⟨q.val, by have := q.isLt; have _ := ev.ordFields_add_recFields; dsimp [blockSig, IndSig.allCtorArity, IndSig.allCtorNfields, IndSig.allCtorNrecFields]; omega⟩).val =
       (ev.ordFields[q]).val := by
   intro ev
   change (ev.stablePerm.toLean ⟨q.val, _⟩).val = _
@@ -586,10 +585,10 @@ private theorem ordBefore_mono {ζ₀ : Sigs} {E₀ : Env ζ₀} {ℓ₀ p r : N
     | cons x xs ih =>
       cases h1 : p₁ x with
       | false =>
-        cases h2 : p₂ x <;> simp [List.filter_cons, h1, h2] <;> omega
+        cases h2 : p₂ x <;> simp [h1, h2] <;> omega
       | true =>
         have h2 := hp x h1
-        simp [List.filter_cons, h1, h2]; exact ih
+        simp [h1, h2]; exact ih
   exact hsub _ _ _ fun x hx => by
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hx ⊢
     exact ⟨Nat.lt_of_lt_of_le hx.1 hle, hx.2⟩
@@ -750,7 +749,7 @@ private theorem expr_mentions_wkClosed_false {ζ : Sigs} {ℓ n : Nat} (e : Expr
   exact h e Fin.elim0 v fun u => u.elim0
 
 theorem expr_mentions_axMap {ζ₀ ζ₁ : Sigs} {ℓ₀ k ℓ n : Nat} (pre : ζ₀ ⟶ ζ₁)
-    (f : ∀ (j : Fin k) {ℓ' : Nat}, (Fin ℓ₀ → Level ℓ') → Expr ζ₁ ℓ' 0)
+    (f : ∀ (_ : Fin k) {ℓ' : Nat}, (Fin ℓ₀ → Level ℓ') → Expr ζ₁ ℓ' 0)
     (e : Expr (famAxSigs ζ₀ ℓ₀ k) ℓ n) (v : Var n) :
     (axMap pre f e).mentions v = e.mentions v := by
   induction e with
@@ -1135,7 +1134,7 @@ private theorem openTerm_bindRaw_piDomainAt {Hd : Type} :
     simp [abstractPrefix, List.length_take, Nat.min_eq_left (Nat.le_of_lt hk')]
 
 private theorem openTerm_bindRaw_piBodyAt {Hd : Type} :
-    ∀ (bs : List (OpenBinderH Hd)) (body : OpenTermH Hd) (k : Nat) (hk : k < bs.length),
+    ∀ (bs : List (OpenBinderH Hd)) (body : OpenTermH Hd) (k : Nat) (_hk : k < bs.length),
       (OpenTermH.bindRaw false bs body).piBodyAt k =
         some (abstractPrefix ((bs.take (k + 1)).map Prod.fst) 0
           (OpenTermH.bindRaw false (bs.drop (k + 1)) body))
@@ -1154,8 +1153,8 @@ private theorem openTerm_bindRaw_append {Hd : Type} (bs₁ bs₂ : List (OpenBin
   simp [OpenTermH.bindRaw, List.foldr_append]
 
 private theorem abstractPrefix_avoids_get {Hd : Type} :
-    ∀ (xs : List Nat) (hnd : xs.Nodup) (d : Nat) (e : OpenTermH Hd)
-      (hcl : e.ClosedAt d) (j : Nat) (hj : j < xs.length),
+    ∀ (xs : List Nat) (_hnd : xs.Nodup) (d : Nat) (e : OpenTermH Hd)
+      (_hcl : e.ClosedAt d) (j : Nat) (hj : j < xs.length),
       (abstractPrefix xs d e).avoids (d + (xs.length - 1 - j)) = !e.freeIn (xs[j]'hj)
   | [], _, _, _, _, _, hj => absurd hj (Nat.not_lt_zero _)
   | x :: xs, hnd, d, e, hcl, 0, _ => by
@@ -1394,8 +1393,8 @@ private theorem mem_supportOfT_iff_rawSupport {t : Term} {ps fs : List OpenBinde
       exact supportOfT_trans fs g j' j ih ((mem_supportOfT_iff fs j' j).mpr (Or.inl hdir))
 
 private theorem rawUses_of_piDomainAt {t : Term} {ps fs : List OpenBinderT} {ret : OpenTerm}
-    (hbind : t.toOpen = OpenTermH.bindRaw false ps (OpenTermH.bindRaw false fs ret))
-    {k j : Nat} (hk : k < fs.length) (hjk : j < k)
+    (_hbind : t.toOpen = OpenTermH.bindRaw false ps (OpenTermH.bindRaw false fs ret))
+    {k j : Nat} (_hk : k < fs.length) (hjk : j < k)
     {d : Term} (hdm : t.piDomainAt (ps.length + k) = some d)
     (hav : d.avoids (k - 1 - j) = false) :
     t.rawUses ps.length j := by
@@ -2851,14 +2850,14 @@ theorem support_restore_ctxEquiv (P : Pred) (b : BlockDecl) (syn : BlockSyn b) (
       induction L with
       | nil => rfl
       | cons a l ihl =>
-        simp [List.filterMap_cons, List.getElem?_eq_getElem (show a.val < (syn.fields j cExp).length by have := a.isLt; omega), ihl]
+        simp [List.getElem?_eq_getElem (show a.val < (syn.fields j cExp).length by have := a.isLt; omega), ihl]
     have hpubIdsEq : (L.filterMap fun i => ((syn.pubFields s c)[i.val]?).map Prod.fst) =
         L.map (fun i => ((syn.pubFields s c).map Prod.fst)[i.val]'(by have := i.isLt; simp; omega)) := by
       clear hrdE_raw hrdP_raw hgetE hgetP
       induction L with
       | nil => rfl
       | cons a l ihl =>
-        simp [List.filterMap_cons, List.getElem?_eq_getElem (show a.val < (syn.pubFields s c).length by have := a.isLt; omega), ihl]
+        simp [List.getElem?_eq_getElem (show a.val < (syn.pubFields s c).length by have := a.isLt; omega), ihl]
     have hndPubG : (syn.P.map Prod.fst ++ ((syn.pubFields s c).map Prod.fst).take g.val).Nodup := by
       have hsub : (syn.P.map Prod.fst ++ ((syn.pubFields s c).map Prod.fst).take g.val).Sublist
           (syn.P.map Prod.fst ++ (syn.pubFields s c).map Prod.fst) :=
@@ -3586,7 +3585,7 @@ theorem supportOrdBefore_succ (P : Pred) (b : BlockDecl) (syn : BlockSyn b) (bev
       · have hfilt : xs.filter p = xs.filter q :=
           List.filter_congr fun y hy => hneq y (fun h => hxnot (h ▸ hy))
         simp only [List.filter_cons, hfilt, hqa]
-        cases hpa : p a <;> simp [hpa] <;> omega
+        cases p a <;> simp
       · have hne : x ≠ a := fun h => hxnot (h ▸ hmem')
         have hpq : p x = q x := hneq x hne
         simp only [List.filter_cons, hpq]
@@ -4199,15 +4198,15 @@ private theorem list_filter_or_eq_append {α : Type} (l : List α) (f g : α →
         cases hgx' : g x with
         | false => rfl
         | true => exact absurd ⟨hfx, hgx'⟩ (hdisj x List.mem_cons_self)
-      simp [List.filter_cons, hfx, hgx, hih]
+      simp [hfx, hgx, hih]
     | false =>
       cases hgx : g x with
       | true =>
         have hnil : xs.filter f = [] :=
           List.filter_eq_nil_iff.mpr fun y hy => by simp [hhead y hy hgx]
-        simp [List.filter_cons, hfx, hgx, hih, hnil]
+        simp [hfx, hgx, hih, hnil]
       | false =>
-        simp [List.filter_cons, hfx, hgx, hih]
+        simp [hfx, hgx, hih]
 
 private theorem finRange_pairwise_lt (n : Nat) :
     (List.finRange n).Pairwise (fun a b : Fin n => a.val < b.val) := by
@@ -4261,7 +4260,7 @@ private theorem supportOrdBefore_append_succ (P : Pred) (b : BlockDecl) (syn : B
             (simp only [List.get_eq_getElem] at hrec; simp [q, hrec])
         · have hne : x.val ≠ i.val := fun h => hxnot (Fin.ext h ▸ hmem')
           have hqx : q x = false := by simp [q, hne]
-          simp [List.filter_cons, hqx, ih hnd' hmem']
+          simp [hqx, ih hnd' hmem']
     exact hq_filt (List.finRange L.length) (List.nodup_finRange _) (List.mem_finRange i)
   · exact (finRange_pairwise_lt L.length).imp fun hlt hq => by
       have heq : _ = i.val := beq_iff_eq.mp (Bool.and_eq_true _ _ |>.mp hq).1
@@ -4685,7 +4684,7 @@ theorem supportCollapse_rename_eq_collapse (P : Pred) (b : BlockDecl) (syn : Blo
           have hΔEq' : Δ' = Ctx.substN (Ren.toSubst (supportThin (np := bev.fe.np)
               (supportFinsT (syn.pubFields s c) gi.val) _ (Nat.le_refl _))) arity Δ := (eq_of_heq hΔEq).symm
           rw [collapseSubst_recField P ev gi hEvEx (L.get i).isLt g.isLt.le, hΔEq']
-          simp only [hv, ↓reduceDIte, Expr.rename_rename, ctx_lam_rename, punit_unit_rename,
+          simp only [hv, ↓reduceDIte, ctx_lam_rename, punit_unit_rename,
             ctx_substN_substN, axMapCtx_substN]
           congr 1; congr 1
           funext u
@@ -4876,7 +4875,7 @@ private theorem clean_extMap_eq_supportCollapse (P : Pred) (b : BlockDecl) (syn 
 private def toSupportPrefix (P : Pred) (b : BlockDecl) (syn : BlockSyn b) (bev : BlockEv P b syn)
     (s : Fin b.types.length) (c : Fin (b.types[s]).ctors.length)
     (g : Fin (bev.ctor (Fin.castAdd syn.registry.length s) (c.cast (bev.dims_prim_ctors s))).nf)
-    (m : Nat) (hm : m ≤ (supportFinsT (syn.pubFields s c) g.val).length) :
+    (m : Nat) (_hm : m ≤ (supportFinsT (syn.pubFields s c) g.val).length) :
     Subst (P.ζ.snoc (.inductive (blockSig P b syn bev))) syn.universes.length
       (bev.fe.np + (supportOrdBefore P b syn bev s c g m).length) (bev.fe.np + m) :=
   fun v =>
@@ -4996,7 +4995,7 @@ private theorem supportOrdBefore_get_ordPos (P : Pred) (b : BlockDecl) (syn : Bl
   have h1 : (supportOrdBefore P b syn bev s c g (i.val + 1))[pos]'hpos1 = i := by
     simp only [happ, hord, ↓reduceIte]
     rw [List.getElem_append_right (Nat.le_refl _)]
-    simp [pos]
+    simp
   rw [← supportOrdBefore_getElem_eq P b syn bev s c g (Nat.succ_le_of_lt him) hm pos hpos1]
   exact h1
 
@@ -5072,7 +5071,7 @@ private theorem supportCollapseSubst_ordField (P : Pred) (b : BlockDecl) (syn : 
         have hs := supportOrdBefore_succ P b syn bev s c g im
         dsimp only at hs; rw [hord] at hs; simp only [Bool.false_eq_true, ↓reduceIte] at hs
         rw [supportCollapseSubst_succ_eq_ord P b syn bev s c hq g m hm O hconv hExit (by dsimp [im] at hs; omega) (by dsimp [im] at hs; omega)]
-        simp [hv]
+        simp
       | recursive arity Δ t κ hΔ hconv =>
         have hrec : (bev.ctor (Fin.castAdd syn.registry.length s) (c.cast (bev.dims_prim_ctors s))).isRec gm = true := by
           have h := support_isRec_iff_exit_rec P b syn bev s c hq gm; rw [hExit] at h; exact h
@@ -5115,9 +5114,6 @@ private theorem supportOrdLocalMap_spec (P : Pred) (b : BlockDecl) (syn : BlockS
     (hIndep : ∀ y ∈ recIdsBeforeT (syn.fields (Fin.castAdd syn.registry.length s) (c.cast (bev.dims_prim_ctors s)))
       (syn.exits (Fin.castAdd syn.registry.length s) (c.cast (bev.dims_prim_ctors s))) bound,
       t.freeIn y = false) :
-    let j := Fin.castAdd syn.registry.length s
-    let cExp := c.cast (bev.dims_prim_ctors s)
-    let ev := bev.ctor j cExp
     let xs := syn.P.map Prod.fst ++ supportFieldIds (P := P) b syn bev s c g m ++ extra
     (OpenTerm.close bev.priv t).FreeOK (fun x =>
       ∀ v₁, localMapT xs (bev.fe.np + m + k) x = some v₁ →
@@ -5127,13 +5123,16 @@ private theorem supportOrdLocalMap_spec (P : Pred) (b : BlockDecl) (syn : BlockS
       supportOrdLocalMap P b syn bev s c g m hm k xs x = some v₂ →
       (Expr.var v₁ : Expr (P.ζ.snoc (.inductive (blockSig P b syn bev))) syn.universes.length (bev.fe.np + m + k)) =
         (toSupportPrefix P b syn bev s c g m hm).liftN k v₂) := by
-  intro j cExp ev xs
+  intro xs
+  let j := Fin.castAdd syn.registry.length s
+  let cExp := c.cast (bev.dims_prim_ctors s)
+  let ev := bev.ctor j cExp
   let L := supportFinsT (syn.pubFields s c) g.val
   have hnp : (syn.P.map Prod.fst).length = bev.fe.np := by
     have h1 := hlay.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
     simp [h1, bev.np_eq]
   have hmlen : (supportFieldIds (P := P) b syn bev s c g m).length = m := by
-    simp [supportFieldIds, L, hm]
+    simp [supportFieldIds, hm]
   have hExitMatch : ∀ (g' : Fin ev.nf),
       ev.isRec g' = true →
       ∃ t' idx', syn.exits j cExp ⟨g'.val, by rw [← bev.dims_ctor]; exact g'.isLt⟩ = .recursive t' idx' := by
@@ -5324,7 +5323,7 @@ private theorem supportInclPrefix_localMapT (P : Pred) (b : BlockDecl) (syn : Bl
   have hnp : (syn.P.map Prod.fst).length = bev.fe.np := by
     have h1 := hlay.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; simp [h1, bev.np_eq]
   have hmlen : (supportFieldIds (P := P) b syn bev s c g m).length = m := by
-    simp [supportFieldIds, L, hm]
+    simp [supportFieldIds, hm]
   have hblen : (((syn.fields j cExp).take bound).map Prod.fst).length = bound := by
     have h1 := bev.dims_ctor j cExp; simp; rw [← h1]; exact hboundLe
   have hMonoL : ∀ (i₁ i₂ : Fin L.length), i₁ < i₂ → (L.get i₁).val < (L.get i₂).val :=
@@ -5343,7 +5342,7 @@ private theorem supportInclPrefix_localMapT (P : Pred) (b : BlockDecl) (syn : Bl
         (ρ.liftN d w).val = if hw : w.val < n1 then (ρ ⟨w.val, hw⟩).val else n2 + (w.val - n1) := by
       intro n1 n2 d ρ
       induction d with
-      | zero => intro w; change (ρ w).val = _; simp [w.isLt]
+      | zero => intro w; change (ρ w).val = _; simp
       | succ d ih =>
         intro w; cases w using Fin.lastCases with
         | last =>
@@ -5352,7 +5351,7 @@ private theorem supportInclPrefix_localMapT (P : Pred) (b : BlockDecl) (syn : Bl
         | cast w =>
           change ((ρ.liftN d).lift w.castSucc).val = _
           rw [Ren.lift_castSucc, Fin.val_castSucc, ih w]
-          by_cases hw : w.val < n1 <;> simp [hw] <;> omega
+          by_cases hw : w.val < n1 <;> simp [hw]
     have hincV := hrenCast (bev.fe.np + m) (bev.fe.np + bound) k (supportInclPrefix bev.fe.np g.val m bound L hm hbound) v₁
     by_cases h1 : v₁.val < bev.fe.np
     · have hltM : v₁.val < bev.fe.np + m := by omega
@@ -5493,7 +5492,7 @@ private theorem support_ordPhase (P : Pred) (b : BlockDecl) (syn : BlockSyn b)
       intro _ _ hn _ _; subst hn; exact (Expr.rename_id _).symm
     rw [hvEq, hgetCast, Expr.rename_subst]
     have hpre : Subst.precomp (toSupportPrefix P b syn bev s c g 0 hm) (Fin.cast (by simp [supportOrdBefore_zero])) = Subst.id := by
-      funext u; simp [Subst.precomp, toSupportPrefix, u.isLt, Subst.id]
+      funext u; simp [Subst.precomp, toSupportPrefix, Subst.id]
     rw [hpre, Expr.subst_id]
     exact hwf0.var ⟨v.val, hvp⟩
   | succ m ihm =>
@@ -6259,7 +6258,7 @@ theorem support_posEntry_eq (P : Pred) (b : BlockDecl) (syn : BlockSyn b) (bev :
                   dsimp only [Subst.comp, Subst.rename] at hihv
                   rw [Subst.lift_castSucc, Subst.lift_castSucc, axMap_wk, Expr.wk_subst_lift,
                     hihv, Expr.wk, Expr.wkFrom, Expr.wk, Expr.wkFrom, Expr.rename_rename, Expr.rename_rename]
-                  congr 1; funext w; ext; simp [Ren.comp, Ren.wkFrom, w.isLt, ((supportOrdEmb P b syn bev s c g L.length).liftN d w).isLt]
+                  congr 1; funext w; ext; simp [Ren.comp, Ren.wkFrom, w.isLt]
             exact hgoL arity
           rw [hκEq', ← axMap_subst, Expr.subst_subst, hliftEq, ← Expr.subst_rename, Expr.map_rename,
             Expr.rename_rename, Expr.rename_rename]
@@ -7144,7 +7143,6 @@ private theorem supportTeleW_get_subst_incl (P : Pred) (b : BlockDecl) (syn : Bl
     (g : Fin ((blockSig P b syn bev).allCtorArity (.inl s) c)) :
     let I := blockOf P b syn bev
     let E₁ := P.E.snoc (.inductive I)
-    let p := b.types.length
     let r := syn.registry.length
     let ev := bev.ctor (Fin.castAdd r s) (c.cast (bev.dims_prim_ctors s))
     let g' : Fin ev.nf := g.cast (ev.ordFields_add_recFields)
@@ -7161,7 +7159,8 @@ private theorem supportTeleW_get_subst_incl (P : Pred) (b : BlockDecl) (syn : Bl
         Ctx.get (incl v) (Tele.split (Nat.zero_le _) ((blockSig P b syn bev).allCtorArity (.inl s) c - g.val)
           (PW.castEnd (b' := bev.fe.np + g.val + ((blockSig P b syn bev).allCtorArity (.inl s) c - g.val))
             (by have hnp : (blockSig P b syn bev).nparams = bev.fe.np := rfl; have := g.isLt; omega))).1 := by
-  intro I E₁ p r ev g' L hboundG incl ΓS dec PW v
+  intro I E₁ r ev g' L hboundG incl ΓS dec PW v
+  let p := b.types.length
   let stepSig : P.ζ ⟶ P.ζ.snoc (.inductive (blockSig P b syn bev)) := .step .refl
   have hArityNf : (blockSig P b syn bev).allCtorArity (.inl s) c = ev.nf := ev.ordFields_add_recFields
   have hnp : (blockSig P b syn bev).nparams = bev.fe.np := rfl
@@ -7627,7 +7626,7 @@ theorem blockOf_writtenCtorTeleT (P : Pred) (b : BlockDecl) (syn : BlockSyn b) (
     have h := famIndTerm_eq_primTerm P b syn bev s Level.param
     rw [← h]; unfold hd indHeadSpec famIndTerm
     have hblk : (E₁.get .here).block = I.map stepSig := Entry.block_map (.inductive I) stepSig
-    simp only [hblk, Inductive.map, Inductive.argTele, Ctx.map_instL, Ctx.map_append]
+    simp only [hblk, Inductive.map, Inductive.argTele]
     rfl
   have hParamsEq : primMapCtx P b syn bev (bev.fe.paramsUp p) = (E₁.get .here).block.params := by
     have hblk : (E₁.get .here).block = I.map stepSig := Entry.block_map (.inductive I) stepSig
@@ -7847,7 +7846,7 @@ private theorem ctx_pi_sort_exists {ζ : Sigs} {E : Env ζ} {ℓ a : Nat} :
       (E[Γ ++ Δ] ⊢ body : .sort u) →
       ∃ u' : Level ℓ, E[Γ] ⊢ Δ.pi body : .sort u'
   | _, _, .nil, _, u, _, hbody => ⟨u, hbody⟩
-  | _, _, .snoc Δ₀ t, body, u, .snoc hΔ₀ ⟨vt, _, ht⟩, hbody =>
+  | _, _, .snoc Δ₀ _, _, _, .snoc hΔ₀ ⟨_, _, ht⟩, hbody =>
     ctx_pi_sort_exists Δ₀ hΔ₀ (.forallEDF ht hbody hbody)
 
 /-- `supportPosExpr` is well-typed in `E₁[(supportOrdCtx ... L.length).map stepSig]`! -/
@@ -7862,7 +7861,7 @@ private theorem supportPosExpr_typed (P : Pred) (b : BlockDecl) (syn : BlockSyn 
     let stepSig : P.ζ ⟶ P.ζ.snoc (.inductive (blockSig P b syn bev)) := .step .refl
     let ΓSO := (supportOrdCtx P b syn bev s c hq g L.length (Nat.le_refl _)).map stepSig
     let ev := bev.ctor (Fin.castAdd syn.registry.length s) (c.cast (bev.dims_prim_ctors s))
-    match hEx : (bev.supported s c hq g).exit with
+    match (bev.supported s c hq g).exit with
     | .ordinary _ _ =>
       E₁[ΓSO] ⊢ supportPosExpr P b syn bev s c hq g : .sort (ev.u g)
     | .recursive _ _ _ _ _ _ =>
@@ -7912,7 +7911,7 @@ private theorem support_fieldBase_eq (P : Pred) (b : BlockDecl) (syn : BlockSyn 
     let p := (blockDecor P b syn bev).ctorPerm (.inl s) c
     let gAr : Fin ((blockSig P b syn bev).allCtorArity (.inl s) c) := g.cast ev.ordFields_add_recFields.symm
     let L := supportFinsT (syn.pubFields s c) g.val
-    match hsp : splitFields (p.toMeta gAr) with
+    match splitFields (p.toMeta gAr) with
     | .inl f =>
       ∃ hlen : bev.fe.np + (ev.ordBefore g.val).length = bev.fe.np + f.val,
         (((E₁.get .here).block.ctors s c).ordinary f).type =
@@ -8122,7 +8121,6 @@ private theorem supportInc_ordSlot (P : Pred) (b : BlockDecl) (syn : BlockSyn b)
     (g' : Fin (bev.ctor (Fin.castAdd syn.registry.length s) (c.cast (bev.dims_prim_ctors s))).nf)
     (m : Nat) (hm : m < (supportFinsT (syn.pubFields s c) g'.val).length)
     (i' : Fin (supportFinsT (syn.pubFields s c) (supportField bev.fe g' ((supportFinsT (syn.pubFields s c) g'.val).get ⟨m, hm⟩)).val).length) :
-    let ev := bev.ctor (Fin.castAdd syn.registry.length s) (c.cast (bev.dims_prim_ctors s))
     let L := supportFinsT (syn.pubFields s c) g'.val
     let i : Fin L.length := ⟨m, hm⟩
     let gi := supportField bev.fe g' (L.get i)
@@ -8133,7 +8131,7 @@ private theorem supportInc_ordSlot (P : Pred) (b : BlockDecl) (syn : BlockSyn b)
         have hLLen : L.length = (supportFinsT (syn.pubFields s c) g'.val).length := rfl
         have := uInc.isLt; omega⟩) =
         supportField bev.fe gi (Lgi.get i') := by
-  intro ev L i gi Lgi uInc
+  intro L i gi Lgi uInc
   have huIncLt : uInc.val < bev.fe.np + m := uInc.isLt
   have hEq := bev.inc_eq s c hq g' i ⟨bev.fe.np + i'.val, Nat.add_lt_add_left i'.isLt bev.fe.np⟩
   have huGe : ¬ uInc.val < bev.fe.np := by

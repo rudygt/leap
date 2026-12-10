@@ -226,9 +226,9 @@ theorem blockRowNames_eq_rs_map {rows₀ : List Row} {b : BlockDecl} {syn : Bloc
       change (syn.restored[i]'(by rw [hRestLen]; exact hi)).name = _
       rw [hrn]
       by_cases hilt : i < b.types.length
-      · rw [dif_pos hilt, List.getElem_append_left (by simp [hilt])]
+      · rw [dite_eq_left hilt, List.getElem_append_left (by simp [hilt])]
         simp
-      · rw [dif_neg hilt, List.getElem_append_right (by simp; omega)]
+      · rw [dite_eq_right hilt, List.getElem_append_right (by simp; omega)]
         simp
   conv_lhs => rw [hsplit]
   simp only [List.map_append, hPart1, hPart2, hPart3, blockRowNames, List.append_assoc]

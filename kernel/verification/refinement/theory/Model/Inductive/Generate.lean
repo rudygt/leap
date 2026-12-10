@@ -176,7 +176,7 @@ def instLamsT : GenTerm → List GenTerm → Option GenTerm
 def restoreExprT (P : List (OpenBinderH GenHead)) (template : GenHead → Option GenTerm)
     (recName : GenHead → Option GenHead) (e : GenTerm) : Option GenTerm :=
   let rebuild : Option GenTerm :=
-    match he : e with
+    match _he : e with
     | .app f a =>
       (restoreExprT P template recName f).bind fun f' =>
         (restoreExprT P template recName a).map (.app f')
@@ -208,7 +208,7 @@ def restoreExprT (P : List (OpenBinderH GenHead)) (template : GenHead → Option
     | none, none => rebuild
   | _ => rebuild
 termination_by sizeOf e
-decreasing_by all_goals (first | assumption | (subst he; simp_wf; try omega))
+decreasing_by all_goals (first | assumption | (subst _he; simp_wf; try omega))
 
 /-- Open successive Π or λ bodies at the given locals. -/
 def openBindersT : GenTerm → List GenTerm → Option GenTerm

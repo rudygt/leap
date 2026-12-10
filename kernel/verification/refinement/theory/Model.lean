@@ -12,3 +12,5 @@ public import Model.Host
 public import Model.Step
 public import Model.Consistency
 public import Model.Native
+public import Model.Module
+public import Model.Restrict

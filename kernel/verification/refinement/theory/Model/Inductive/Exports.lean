@@ -419,7 +419,7 @@ variable (ν : Renaming)
 
 private theorem fix (n : Name) (h : n ∈ fixedNames) : ν.f n = n := ν.fixed n h
 
-theorem expectedType_rename (n : Name) (ps : List Name) :
+private theorem expectedType_rename (n : Name) (ps : List Name) :
     (expectedType n ps).rename ν = expectedType n ps := by
   have hTrue := fix ν `True (by simp [fixedNames])
   have hEq := fix ν `Eq (by simp [fixedNames])
@@ -441,7 +441,7 @@ theorem isReservedName_cases {n : Name} (h : isReservedName n = true) :
   simp only [isReservedName, Bool.or_eq_true, beq_iff_eq] at h
   rcases h with (((((((((((((((((((((h | h) | h) | h) | h) | h) | h) | h) | h) | h) | h) | h) | h) | h) | h) | h) | h) | h) | h) | h) | h) | h) | h <;> simp [h]
 
-theorem isReservedName_mem_fixedNames {n : Name} (h : isReservedName n = true) :
+private theorem isReservedName_mem_fixedNames {n : Name} (h : isReservedName n = true) :
     n ∈ fixedNames := by
   rcases isReservedName_cases h with h | h | h | h | h | h | h | h | h | h | h | h | h | h | h |
     h | h | h | h | h | h | h | h <;> subst h <;> simp [fixedNames]
@@ -457,7 +457,7 @@ theorem reservedOK_of_not_reserved {rows : List Row} {r : Row}
 -- One closing tactic serves all 23 reserved names, each using a different subset of the facts.
 set_option linter.unusedSimpArgs false in
 /-- A former, constructor or recursor row keeps `ReservedOK` under a renaming, against any rows. -/
-theorem reservedOK_rename {rows₁ rows₂ : List Row} {r : Row}
+private theorem reservedOK_rename {rows₁ rows₂ : List Row} {r : Row}
     (hk : (∃ np ni cs rec refl nst all res idx, r.kind = .former np ni cs rec refl nst all res idx) ∨
           (∃ ind np nf, r.kind = .ctor ind np nf) ∨
           (∃ np ni nm nmin rules k ind, r.kind = .recursor np ni nm nmin rules k ind))

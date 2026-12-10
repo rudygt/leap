@@ -84,6 +84,13 @@ inductive Outcome where
   | answer (a : QueryAnswer)
   deriving DecidableEq, Repr
 
+/-- Every constant referenced by a row of `rs` is a sibling row name, mentioned by `d`, in `sp`,
+or already named in `cone sp before d List.nil` (co-signed Flag 2a-2). -/
+def RefsInCone (sp : List Name) (before : List Entry) (d : Decl) (rs : List Row) : Prop :=
+  ∀ r ∈ rs, ∀ n ∈ r.refs,
+    n ∈ rs.map (·.name) ∨ n ∈ d.mentions ∨ n ∈ sp ∨
+    ∃ row ∈ cone sp before d List.nil, row.name = n
+
 /-- `Step k c o k'`: call `c` in state `k` may return with outcome `o`, leaving `k'`. -/
 inductive Step : K → Call → Outcome → K → Prop where
   | other {k o} : Step k .other o k
@@ -92,6 +99,9 @@ inductive Step : K → Call → Outcome → K → Prop where
   | declareNow {k d sp rs} :
       k.failed = false → Immediate d → sp ⊆ spelledNames → RowsOf k.entries d rs →
       Checks sp k.entries d rs →
+      (∀ np types, d = .inductive np types →
+        (types.all fun t => !t.unsafeFlag && t.ctors.all (!·.unsafeFlag)) = true →
+        RefsInCone sp k.entries d rs) →
       Step k (.declare d) .ok { k with entries := k.entries ++ ([⟨d, rs, true, sp⟩]) }
   | declareDeferred {k d sp rs} :
       k.failed = false → ¬ Immediate d → sp ⊆ spelledNames → RowsOf k.entries d rs →
@@ -134,6 +144,10 @@ structure Inv (k : K) : Prop where
   checks : ∀ (i : Nat) (e : Entry), k.entries[i]? = some e → e.checked = true →
     Checks e.spelled (k.entries.take i) e.decl e.rows
   spelled : ∀ (i : Nat) (e : Entry), k.entries[i]? = some e → e.spelled ⊆ spelledNames
+  refsInCone : ∀ (i : Nat) (e : Entry), k.entries[i]? = some e →
+    ∀ np types, e.decl = .inductive np types →
+      (types.all fun t => !t.unsafeFlag && t.ctors.all (!·.unsafeFlag)) = true →
+      RefsInCone e.spelled (k.entries.take i) e.decl e.rows
   marks : k.marks.Pairwise (· ≥ ·) ∧ ∀ m ∈ k.marks, m ≤ k.entries.length
 
 /-- The checked prefix denotes a well-formed, supported environment. -/
@@ -144,6 +158,7 @@ theorem inv_init : Inv K.init where
   rows i _ h := by simp [K.init] at h
   checks i _ h := by simp [K.init] at h
   spelled i _ h := by simp [K.init] at h
+  refsInCone i _ h := by simp [K.init] at h
   marks := ⟨List.Pairwise.nil, fun _ h => by simp [K.init] at h⟩
 
 /-! #### Invariance of `RowsOf` and `Checks` under setting `checked := true` -/
@@ -227,6 +242,15 @@ private theorem inv_flushed {k : K} (h : Inv k) (hf : k.FlushOK) : Inv k.flushed
     simp only [K.flushed, List.getElem?_map, Option.map_eq_some_iff] at hi
     obtain ⟨e₀, he₀, rfl⟩ := hi
     exact h.spelled i e₀ he₀
+  refsInCone i e hi np types hd hsafe := by
+    simp only [K.flushed, List.getElem?_map, Option.map_eq_some_iff] at hi
+    obtain ⟨e₀, he₀, rfl⟩ := hi
+    dsimp only [K.flushed]
+    rw [← List.map_take]
+    change RefsInCone e₀.spelled (markChecked (k.entries.take i)) e₀.decl e₀.rows
+    unfold RefsInCone
+    rw [cone_markChecked]
+    exact h.refsInCone i e₀ he₀ np types hd hsafe
   marks := by
     simpa [K.flushed] using h.marks
 
@@ -234,9 +258,9 @@ theorem inv_step {k c o k'} (h : Inv k) (hs : Step k c o k') : Inv k' := by
   cases hs with
   | other | declareIdentical | rollbackRefused | refusedBefore => exact h
   | declareRefused | flushRefused | refusedInFlush =>
-    exact ⟨h.rows, h.checks, h.spelled, h.marks⟩
-  | @declareNow d sp rs _ _ hsp hrows hchk =>
-    refine ⟨?_, ?_, ?_, ?_⟩
+    exact ⟨h.rows, h.checks, h.spelled, h.refsInCone, h.marks⟩
+  | @declareNow d sp rs _ _ hsp hrows hchk hrefs =>
+    refine ⟨?_, ?_, ?_, ?_, ?_⟩
     · intro i e hi
       by_cases hlt : i < k.entries.length
       · rw [List.getElem?_append_left hlt] at hi
@@ -286,11 +310,28 @@ theorem inv_step {k c o k'} (h : Inv k) (hs : Step k c o k') : Inv k' := by
         simp only [Nat.sub_self, List.getElem?_cons_zero, Option.some.injEq] at hi
         subst hi
         exact hsp
+    · intro i e hi np types hd hsafe
+      by_cases hlt : i < k.entries.length
+      · rw [List.getElem?_append_left hlt] at hi
+        rw [List.take_append_of_le_length (Nat.le_of_lt hlt)]
+        exact h.refsInCone i e hi np types hd hsafe
+      · rw [List.getElem?_append_right (Nat.le_of_not_lt hlt)] at hi
+        have hiEq : i = k.entries.length := by
+          have : i - k.entries.length < 1 := by
+            by_contra hge
+            rw [List.getElem?_eq_none (by simp; omega)] at hi
+            cases hi
+          omega
+        subst hiEq
+        simp only [Nat.sub_self, List.getElem?_cons_zero, Option.some.injEq] at hi
+        subst hi
+        rw [List.take_append_of_le_length (Nat.le_refl _), List.take_length]
+        exact hrefs np types hd hsafe
     · refine ⟨h.marks.1, fun m hm => ?_⟩
       simp only [List.length_append, List.length_cons, List.length_nil]
       exact Nat.le_trans (h.marks.2 m hm) (Nat.le_succ _)
-  | @declareDeferred d sp rs _ _ hsp hrows =>
-    refine ⟨?_, ?_, ?_, ?_⟩
+  | @declareDeferred d sp rs _ hni hsp hrows =>
+    refine ⟨?_, ?_, ?_, ?_, ?_⟩
     · intro i e hi
       by_cases hlt : i < k.entries.length
       · rw [List.getElem?_append_left hlt] at hi
@@ -339,6 +380,22 @@ theorem inv_step {k c o k'} (h : Inv k) (hs : Step k c o k') : Inv k' := by
         simp only [Nat.sub_self, List.getElem?_cons_zero, Option.some.injEq] at hi
         subst hi
         exact hsp
+    · intro i e hi np types hd hsafe
+      by_cases hlt : i < k.entries.length
+      · rw [List.getElem?_append_left hlt] at hi
+        rw [List.take_append_of_le_length (Nat.le_of_lt hlt)]
+        exact h.refsInCone i e hi np types hd hsafe
+      · rw [List.getElem?_append_right (Nat.le_of_not_lt hlt)] at hi
+        have hiEq : i = k.entries.length := by
+          have : i - k.entries.length < 1 := by
+            by_contra hge
+            rw [List.getElem?_eq_none (by simp; omega)] at hi
+            cases hi
+          omega
+        subst hiEq
+        simp only [Nat.sub_self, List.getElem?_cons_zero, Option.some.injEq] at hi
+        subst hi
+        exact False.elim (hni (by dsimp only at hd; rw [hd]; trivial))
     · refine ⟨h.marks.1, fun m hm => ?_⟩
       simp only [List.length_append, List.length_cons, List.length_nil]
       exact Nat.le_trans (h.marks.2 m hm) (Nat.le_succ _)
@@ -346,7 +403,7 @@ theorem inv_step {k c o k'} (h : Inv k) (hs : Step k c o k') : Inv k' := by
     exact inv_flushed h hf
   | checkpoint _ hf =>
     have hfl := inv_flushed h hf
-    refine ⟨hfl.rows, hfl.checks, hfl.spelled, ?_, ?_⟩
+    refine ⟨hfl.rows, hfl.checks, hfl.spelled, hfl.refsInCone, ?_, ?_⟩
     · exact List.Pairwise.cons (fun m hm => h.marks.2 m hm) h.marks.1
     · intro m hm
       simp only [K.flushed, List.length_map, List.mem_cons] at hm ⊢
@@ -355,7 +412,7 @@ theorem inv_step {k c o k'} (h : Inv k) (hs : Step k c o k') : Inv k' := by
       · exact h.marks.2 m hm'
   | @commit m ms _ hf hmk =>
     have hfl := inv_flushed h hf
-    refine ⟨hfl.rows, hfl.checks, hfl.spelled, ?_, ?_⟩
+    refine ⟨hfl.rows, hfl.checks, hfl.spelled, hfl.refsInCone, ?_, ?_⟩
     · have hp := h.marks.1
       rw [hmk] at hp
       exact (List.pairwise_cons.mp hp).2
@@ -367,7 +424,7 @@ theorem inv_step {k c o k'} (h : Inv k) (hs : Step k c o k') : Inv k' := by
     have hpw := h.marks.1
     rw [hmk] at hpw
     have ⟨hge, hpms⟩ := List.pairwise_cons.mp hpw
-    refine ⟨?_, ?_, ?_, hpms, ?_⟩
+    refine ⟨?_, ?_, ?_, ?_, hpms, ?_⟩
     · intro i e hi
       have hlt : i < m := by
         by_contra hge'
@@ -391,6 +448,14 @@ theorem inv_step {k c o k'} (h : Inv k) (hs : Step k c o k') : Inv k' := by
         cases hi
       rw [List.getElem?_take_of_lt hlt] at hi
       exact h.spelled i e hi
+    · intro i e hi np types hd hsafe
+      have hlt : i < m := by
+        by_contra hge'
+        rw [List.getElem?_eq_none (by simp; omega)] at hi
+        cases hi
+      rw [List.getElem?_take_of_lt hlt] at hi
+      rw [List.take_take, Nat.min_eq_left (Nat.le_of_lt hlt)]
+      exact h.refsInCone i e hi np types hd hsafe
     · intro m' hm'
       rw [List.length_take, Nat.min_eq_left hmLe]
       exact hge m' hm'
@@ -435,7 +500,8 @@ private theorem logical_quot_singleton {before : List Entry} {d : Decl} {sig : S
 /-- The predecessor after `d`, built structurally from its rows layout and check evidence
 (exported for milestone 5's `trace_sim` and `realizes_step`). -/
 noncomputable def extendPred (P : Pred) {before : List Entry} (hP : P.rows = logical before)
-    {d : Decl} {rs : List Row} (hrows : RowsOf before d rs) (ev : CheckEv P d rs) : Pred :=
+    {d : Decl} {rs : List Row} (hrows : RowsOf before d rs) (ev : CheckEv P d rs)
+    (hprov : P.Provenance) : Pred :=
   match d with
   | .axiom _ false => extendAxiom P hP hrows ev
   | .axiom _ true => P
@@ -447,40 +513,43 @@ noncomputable def extendPred (P : Pred) {before : List Entry} (hP : P.rows = log
   | .opaque _ _ true => P
   | .quotient _ _ => extendQuot P hP hrows ev
   | .inductive np types =>
-      extendBlock P (Eq.mp (congrArg (fun x => BlockRows x (flaggedNames before) ⟨np, types⟩ rs) hP.symm) hrows) ev
+      extendBlock P (Eq.mp (congrArg (fun x => BlockRows x (flaggedNames before) ⟨np, types⟩ rs) hP.symm) hrows) ev hprov
   | .mutualDefs _ _ => P
 
 theorem extendPred_axiom_unsafe (P : Pred) {before : List Entry} (hP : P.rows = logical before)
     {sig : Signature} {rs : List Row}
-    (hrows : RowsOf before (.axiom sig true) rs) (ev : CheckEv P (.axiom sig true) rs) :
-    extendPred P hP hrows ev = P := rfl
+    (hrows : RowsOf before (.axiom sig true) rs) (ev : CheckEv P (.axiom sig true) rs)
+    (hprov : P.Provenance) :
+    extendPred P hP hrows ev hprov = P := rfl
 
 theorem extendPred_def_unsafe (P : Pred) {before : List Entry} (hP : P.rows = logical before)
     {sig : Signature} {v : Term} {h : Hints} {rs : List Row}
     (hrows : RowsOf before (.definition sig v h .«unsafe») rs)
-    (ev : CheckEv P (.definition sig v h .«unsafe») rs) :
-    extendPred P hP hrows ev = P := rfl
+    (ev : CheckEv P (.definition sig v h .«unsafe») rs) (hprov : P.Provenance) :
+    extendPred P hP hrows ev hprov = P := rfl
 
 theorem extendPred_def_partial (P : Pred) {before : List Entry} (hP : P.rows = logical before)
     {sig : Signature} {v : Term} {h : Hints} {rs : List Row}
     (hrows : RowsOf before (.definition sig v h .«partial») rs)
-    (ev : CheckEv P (.definition sig v h .«partial») rs) :
-    extendPred P hP hrows ev = P := rfl
+    (ev : CheckEv P (.definition sig v h .«partial») rs) (hprov : P.Provenance) :
+    extendPred P hP hrows ev hprov = P := rfl
 
 theorem extendPred_opaque_unsafe (P : Pred) {before : List Entry} (hP : P.rows = logical before)
     {sig : Signature} {v : Term} {rs : List Row}
-    (hrows : RowsOf before (.opaque sig v true) rs) (ev : CheckEv P (.opaque sig v true) rs) :
-    extendPred P hP hrows ev = P := rfl
+    (hrows : RowsOf before (.opaque sig v true) rs) (ev : CheckEv P (.opaque sig v true) rs)
+    (hprov : P.Provenance) :
+    extendPred P hP hrows ev hprov = P := rfl
 
 theorem extendPred_mutualDefs (P : Pred) {before : List Entry} (hP : P.rows = logical before)
     {defs : List MutualDef} {sf : Safety} {rs : List Row}
-    (hrows : RowsOf before (.mutualDefs defs sf) rs) (ev : CheckEv P (.mutualDefs defs sf) rs) :
-    extendPred P hP hrows ev = P := rfl
+    (hrows : RowsOf before (.mutualDefs defs sf) rs) (ev : CheckEv P (.mutualDefs defs sf) rs)
+    (hprov : P.Provenance) :
+    extendPred P hP hrows ev hprov = P := rfl
 
 theorem extendPred_rows (P : Pred) {before : List Entry} (hP : P.rows = logical before)
     {d : Decl} {rs : List Row} {sp : List Name}
-    (hrows : RowsOf before d rs) (ev : CheckEv P d rs) :
-    (extendPred P hP hrows ev).rows = P.rows ++ logical ([⟨d, rs, true, sp⟩]) := by
+    (hrows : RowsOf before d rs) (ev : CheckEv P d rs) (hprov : P.Provenance) :
+    (extendPred P hP hrows ev hprov).rows = P.rows ++ logical ([⟨d, rs, true, sp⟩]) := by
   cases d with
   | «axiom» sig u =>
     cases u with
@@ -521,10 +590,95 @@ theorem extendPred_rows (P : Pred) {before : List Entry} (hP : P.rows = logical 
       simp [logical]
     rw [hlog]
     exact extendBlock_rows P
-      (Eq.mp (congrArg (fun x => BlockRows x (flaggedNames before) ⟨np, types⟩ rs) hP.symm) hrows) ev
+      (Eq.mp (congrArg (fun x => BlockRows x (flaggedNames before) ⟨np, types⟩ rs) hP.symm) hrows)
+      ev hprov
   | mutualDefs defs sf =>
     rw [logical_mutual_flagged hrows, List.append_nil]
     rfl
+
+theorem extendPred_provenance (P : Pred) {before : List Entry} (hP : P.rows = logical before)
+    {d : Decl} {rs : List Row} (hrows : RowsOf before d rs) (ev : CheckEv P d rs)
+    (hprov : P.Provenance) : (extendPred P hP hrows ev hprov).Provenance := by
+  cases d with
+  | «axiom» sig u =>
+    cases u with
+    | false =>
+      refine provenance_ext (P := P) (P' := extendAxiom P hP hrows ev)
+        (Metalean.Env.Prefix.step .refl)
+        (P.ρ.snocConst_extends (.axiom ev.A) sig.name (fresh_of_rowsOfSafeConst P hP hrows))
+        (fun r hr => List.mem_append_left rs hr) ?_ hprov
+      intro ι η' hnot _
+      cases η' with
+      | there η₀ => exact False.elim (hnot η₀ rfl)
+    | true => exact hprov
+  | definition sig v hints sf =>
+    cases sf with
+    | safe =>
+      refine provenance_ext (P := P) (P' := extendDef P hP hrows ev)
+        (Metalean.Env.Prefix.step .refl)
+        (P.ρ.snocConst_extends (.def ev.A (Classical.choose (ev.valOk v rfl))) sig.name
+          (fresh_of_rowsOfSafeConst P hP hrows))
+        (fun r hr => List.mem_append_left rs hr) ?_ hprov
+      intro ι η' hnot _
+      cases η' with
+      | there η₀ => exact False.elim (hnot η₀ rfl)
+    | «unsafe» => exact hprov
+    | «partial» => exact hprov
+  | «theorem» sig v =>
+    refine provenance_ext (P := P) (P' := extendOpaque P hP hrows ev)
+      (Metalean.Env.Prefix.step .refl)
+      (P.ρ.snocConst_extends (.opaque ev.A) sig.name (fresh_of_rowsOfSafeConst P hP hrows))
+      (fun r hr => List.mem_append_left rs hr) ?_ hprov
+    intro ι η' hnot _
+    cases η' with
+    | there η₀ => exact False.elim (hnot η₀ rfl)
+  | «opaque» sig v u =>
+    cases u with
+    | false =>
+      refine provenance_ext (P := P) (P' := extendOpaque P hP hrows ev)
+        (Metalean.Env.Prefix.step .refl)
+        (P.ρ.snocConst_extends (.opaque ev.A) sig.name (fresh_of_rowsOfSafeConst P hP hrows))
+        (fun r hr => List.mem_append_left rs hr) ?_ hprov
+      intro ι η' hnot _
+      cases η' with
+      | there η₀ => exact False.elim (hnot η₀ rfl)
+    | true => exact hprov
+  | quotient sig qk =>
+    cases qk with
+    | type =>
+      refine provenance_ext (P := P) (P' := extendQuot P hP hrows ev)
+        (Metalean.Env.Prefix.step .refl)
+        (P.ρ.snocQuotTy_extends (quotEqHead P hP hrows) sig.name (quotFresh P hP hrows))
+        (fun r hr => List.mem_append_left rs hr) ?_ hprov
+      intro ι η' hnot _
+      cases η' with
+      | there η₀ => exact False.elim (hnot η₀ rfl)
+    | ctor =>
+      refine provenance_ext (P := P) (P' := extendQuot P hP hrows ev)
+        Metalean.Env.Prefix.refl
+        (P.ρ.addCoord_extends sig.name (.quotMk (quotFamHead P hP hrows (by decide)))
+          (quotFresh P hP hrows) (quotRoleFresh_ctor P hP hrows) (quotSeedPriv_ctor P hP hrows))
+        (fun r hr => List.mem_append_left rs hr)
+        (fun η' hnot _ => False.elim (hnot η' rfl)) hprov
+    | lift =>
+      refine provenance_ext (P := P) (P' := extendQuot P hP hrows ev)
+        Metalean.Env.Prefix.refl
+        (P.ρ.addCoord_extends sig.name (.quotLift (quotFamHead P hP hrows (by decide)))
+          (quotFresh P hP hrows) (quotRoleFresh_lift P hP hrows) (quotSeedPriv_lift P hP hrows))
+        (fun r hr => List.mem_append_left rs hr)
+        (fun η' hnot _ => False.elim (hnot η' rfl)) hprov
+    | ind =>
+      refine provenance_ext (P := P) (P' := extendQuot P hP hrows ev)
+        Metalean.Env.Prefix.refl
+        (P.ρ.addCoord_extends sig.name (.quotInd (quotFamHead P hP hrows (by decide)))
+          (quotFresh P hP hrows) (quotRoleFresh_ind P hP hrows) (quotSeedPriv_ind P hP hrows))
+        (fun r hr => List.mem_append_left rs hr)
+        (fun η' hnot _ => False.elim (hnot η' rfl)) hprov
+  | «inductive» np types =>
+    exact provenance_block P
+      (Eq.mp (congrArg (fun x => BlockRows x (flaggedNames before) ⟨np, types⟩ rs) hP.symm) hrows)
+      ev hprov
+  | mutualDefs defs sf => exact hprov
 
 theorem sound_of_inv {k : K} (h : Inv k) : Sound k := by
   obtain ⟨htake, hchkAll⟩ := takeWhile_eq_take (·.checked) k.entries
@@ -532,19 +686,19 @@ theorem sound_of_inv {k : K} (h : Inv k) : Sound k := by
   have hjLe : j ≤ k.entries.length := by
     have : (k.entries.takeWhile (·.checked)).Sublist k.entries := List.takeWhile_sublist _
     exact this.length_le
-  suffices hstep : ∀ i, i ≤ j → ∃ P : Pred, P.rows = logical (k.entries.take i) by
-    obtain ⟨P, hP⟩ := hstep j (Nat.le_refl _)
+  suffices hstep : ∀ i, i ≤ j → ∃ P : Pred, P.rows = logical (k.entries.take i) ∧ P.Provenance by
+    obtain ⟨P, hP, _⟩ := hstep j (Nat.le_refl _)
     exact ⟨P, by rw [hP]; exact congrArg logical htake.symm⟩
   intro i
   induction i with
   | zero =>
     intro _
-    exact ⟨Pred.seed, rfl⟩
+    exact ⟨Pred.seed, rfl, provenance_seed⟩
   | succ i ih =>
     intro hiLe
     have hiLt : i < j := hiLe
     have hiLen : i < k.entries.length := Nat.lt_of_lt_of_le hiLt hjLe
-    obtain ⟨P, hP⟩ := ih (Nat.le_of_lt hiLt)
+    obtain ⟨P, hP, hprov⟩ := ih (Nat.le_of_lt hiLt)
     let e := k.entries[i]
     have he : k.entries[i]? = some e := List.getElem?_eq_getElem hiLen
     have hck : e.checked = true := hchkAll i e hiLt he
@@ -562,12 +716,12 @@ theorem sound_of_inv {k : K} (h : Inv k) : Sound k := by
       exact ev'
     have htakeSucc : k.entries.take (i + 1) = k.entries.take i ++ ([e]) := by
       simp [List.take_add_one, he]
-    refine ⟨extendPred P hP hrows ev, ?_⟩
+    refine ⟨extendPred P hP hrows ev hprov, ?_, extendPred_provenance P hP hrows ev hprov⟩
     rw [htakeSucc, logical_append, ← hP]
     have hlogE : logical ([e]) = logical ([⟨e.decl, e.rows, true, e.spelled⟩]) := by
       cases e; rfl
     rw [hlogE]
-    exact extendPred_rows P hP hrows ev
+    exact extendPred_rows P hP hrows ev hprov
 
 /-- Whatever the kernel accepted is derivable in the calculus from the declared safe axioms. -/
 theorem K_sound {k : K} (h : Inv k) :

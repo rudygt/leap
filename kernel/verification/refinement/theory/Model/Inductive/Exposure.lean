@@ -1858,7 +1858,7 @@ def defAuxHead (P : Pred) (b : BlockDecl) (syn : BlockSyn b) (a : Fin syn.regist
 transparent auxiliary definitions. -/
 def classifyDefAuxHead {ζ : Sigs} {ℓ : Nat} :
     (k : Nat) → {sig : Sig} → Head (defAuxSigsAux ζ ℓ k) sig →
-    Sum (Head ζ sig) (Σ' (a : Fin k), sig = .const .def ℓ)
+    Sum (Head ζ sig) (Σ' (_ : Fin k), sig = .const .def ℓ)
   | 0, _, η => .inl η
   | k + 1, _, .here => .inr ⟨Fin.last k, rfl⟩
   | k + 1, _, .there η =>
@@ -2098,7 +2098,7 @@ private theorem defAuxHeadAux_position {ζ : Sigs} {ℓ : Nat} :
     · simp only [heq, ↓reduceDIte]
       have hlen : ∀ (m : Nat), (defAuxSigsAux ζ ℓ m).length = ζ.length + m := by
         intro m; induction m with | zero => rfl | succ m ih => exact congrArg Nat.succ ih
-      simp only [Head.position, hlen, heq]
+      simp only [Head.position, hlen]
     · simp only [heq, ↓reduceDIte]
       exact defAuxHeadAux_position k ⟨a.val, by omega⟩
 
@@ -4037,20 +4037,20 @@ private theorem openTermH_mapVars_id_of_closedAt {Hd : Type}
   | _, .const _ _, _ => rfl
   | _, .natLit _, _ => rfl
   | _, .strLit _, _ => rfl
-  | d, .app f a, ⟨hf, ha⟩ =>
+  | _, .app _ _, ⟨hf, ha⟩ =>
       congrArg₂ OpenTermH.app (openTermH_mapVars_id_of_closedAt hb hf)
         (openTermH_mapVars_id_of_closedAt hb ha)
-  | d, .lam t b, ⟨ht, hb'⟩ =>
+  | _, .lam _ _, ⟨ht, hb'⟩ =>
       congrArg₂ OpenTermH.lam (openTermH_mapVars_id_of_closedAt hb ht)
         (openTermH_mapVars_id_of_closedAt hb hb')
-  | d, .pi t b, ⟨ht, hb'⟩ =>
+  | _, .pi _ _, ⟨ht, hb'⟩ =>
       congrArg₂ OpenTermH.pi (openTermH_mapVars_id_of_closedAt hb ht)
         (openTermH_mapVars_id_of_closedAt hb hb')
-  | d, .letE t v b, ⟨ht, hv, hb'⟩ =>
+  | _, .letE _ _ _, ⟨ht, hv, hb'⟩ =>
       congrArg₃ OpenTermH.letE (openTermH_mapVars_id_of_closedAt hb ht)
         (openTermH_mapVars_id_of_closedAt hb hv)
         (openTermH_mapVars_id_of_closedAt hb hb')
-  | d, .proj o i s, hs =>
+  | _, .proj o i _, hs =>
       congrArg (OpenTermH.proj o i) (openTermH_mapVars_id_of_closedAt hb hs)
 
 private theorem specOpen_mapVars {kLevels : List Name} {us : List ULevel}
@@ -4297,7 +4297,7 @@ private theorem gadgetArg_size_lt {unary binary : List Name} {x y : OpenTerm}
                 · simp only [hc, ↓reduceIte, Option.some.injEq] at h
                   subst h
                   rw [hxEq]; exact openTermH_size_apps _ _ a (List.mem_cons_self ..)
-                · simp only [hc, ↓reduceIte] at h; cases h
+                · simp only [hc] at h; cases h
               | cons b rest' =>
                 cases rest' with
                 | nil =>
@@ -4305,7 +4305,7 @@ private theorem gadgetArg_size_lt {unary binary : List Name} {x y : OpenTerm}
                   · simp only [hc, ↓reduceIte, Option.some.injEq] at h
                     subst h
                     rw [hxEq]; exact openTermH_size_apps _ _ a (List.mem_cons_self ..)
-                  · simp only [hc, ↓reduceIte] at h; cases h
+                  · simp only [hc] at h; cases h
                 | cons _ _ => cases h
       | priv _ => cases h
     | _ => cases h
@@ -4367,7 +4367,7 @@ theorem specOpen_unannotates {kLevels : List Name} {us : List ULevel}
                     · simp only [hc, ↓reduceIte, Option.some.injEq] at hga
                       subst hga
                       simp only [specOpen, List.map_cons, List.map_nil, hc, ↓reduceIte]
-                    · simp only [hc, ↓reduceIte] at hga; cases hga
+                    · simp only [hc] at hga; cases hga
                   | cons b rest' =>
                     cases rest' with
                     | nil =>
@@ -4375,7 +4375,7 @@ theorem specOpen_unannotates {kLevels : List Name} {us : List ULevel}
                       · simp only [hc, ↓reduceIte, Option.some.injEq] at hga
                         subst hga
                         simp only [specOpen, List.map_cons, List.map_nil, hc, ↓reduceIte]
-                      · simp only [hc, ↓reduceIte] at hga; cases hga
+                      · simp only [hc] at hga; cases hga
                     | cons _ _ => cases hga
           | priv _ => cases hga
         | _ => cases hga
@@ -4537,7 +4537,7 @@ theorem univCopy_lvlEq {ps : List Name} {ls : List RawUniv} {u u' : RawUniv} {r 
     simp only [univCopy, Option.bind_eq_some_iff, Option.map_eq_some_iff] at hcopy
     obtain ⟨⟨a', ra⟩, hca, ⟨b', rb⟩, hcb, hres⟩ := hcopy
     intro φ
-    cases ra <;> cases rb <;> simp only [Bool.or_true, Bool.true_or, Bool.or_false,
+    cases ra <;> cases rb <;> simp only [Bool.or_true, Bool.or_false,
         ↓reduceIte, Bool.false_eq_true, Prod.mk.injEq] at hres
     · obtain ⟨rfl, rfl⟩ := hres
       have haEq := univCopy_unchanged_exp ps ls a a' hca
@@ -4554,7 +4554,7 @@ theorem univCopy_lvlEq {ps : List Name} {ls : List RawUniv} {u u' : RawUniv} {r 
     simp only [univCopy, Option.bind_eq_some_iff, Option.map_eq_some_iff] at hcopy
     obtain ⟨⟨a', ra⟩, hca, ⟨b', rb⟩, hcb, hres⟩ := hcopy
     intro φ
-    cases ra <;> cases rb <;> simp only [Bool.or_true, Bool.true_or, Bool.or_false,
+    cases ra <;> cases rb <;> simp only [Bool.or_true, Bool.or_false,
         ↓reduceIte, Bool.false_eq_true, Prod.mk.injEq] at hres
     · obtain ⟨rfl, rfl⟩ := hres
       have haEq := univCopy_unchanged_exp ps ls a a' hca
@@ -4663,7 +4663,7 @@ private theorem openAtDepth_lift (amount : Nat) (xs : List Nat) :
       simp [hlt, h1, h2]
     · have h1 : amount + cutoff ≤ i + amount ∧ i + amount - (amount + cutoff) < xs.length := by omega
       have h2 : cutoff ≤ i ∧ i - cutoff < xs.length := by omega
-      simp only [Nat.add_zero, hlt, ↓reduceIte, h1, h2, ↓reduceDIte]
+      simp only [hlt, ↓reduceIte, h1, h2]
       refine congrArg OpenTermH.free ?_
       congr 1; omega
   | .sort _, _, _ | .const _ _, _, _ | .natLit _, _, _ | .strLit _, _, _ => rfl
@@ -4786,7 +4786,7 @@ theorem specOpen_lvlMapEq_copyLevels_instTerms
           have hR2 : ¬ (k + inner + 0 ≤ i ∧ i - (k + inner + 0) < (P.map Prod.fst).length) := by omega
           have hR3 : inner + 0 ≤ i ∧ i - (inner + 0) < fieldIds_b.length := by omega
           simp only [dexprToOpen, OpenTerm.ofDExpr, DExpr.instTerms, openAtDepth, OpenTermH.mapVars,
-            hL, hi2, hR2, hR3, and_self, ↓reduceDIte, ↓reduceIte, List.getElem_append_right hge, specOpen]
+            hL, hi2, hR2, hR3, and_self, ↓reduceDIte, List.getElem_append_right hge, specOpen]
           let j : Fin k := ⟨k - 1 - (i - inner), by omega⟩
           have hjEq : (P_K ++ fieldIds_K).length - 1 - (i - (inner + 0)) - P_K.length = j.val := by
             simp [j, hPK, hfk]; omega
@@ -4798,7 +4798,7 @@ theorem specOpen_lvlMapEq_copyLevels_instTerms
           have hlt : (P_K ++ fieldIds_K).length - 1 - (i - (inner + 0)) < P_K.length := by simp; omega
           have hlt2 : i < k + inner + absParams.length := by omega
           simp only [dexprToOpen, OpenTerm.ofDExpr, DExpr.instTerms, openAtDepth, OpenTermH.mapVars,
-            hL, hi2, hlt2, and_self, ↓reduceDIte, ↓reduceIte, List.getElem_append_left hlt, specOpen]
+            hL, hi2, hlt2, and_self, ↓reduceDIte, List.getElem_append_left hlt, specOpen]
           let q : Fin np_c := ⟨np_c - 1 - (i - (k + inner)), by omega⟩
           have hqL : (P_K ++ fieldIds_K).length - 1 - (i - (inner + 0)) = q.val := by
             simp [q, hPK, hfk]; omega
@@ -4916,7 +4916,7 @@ theorem reads_openAtDepth_iff {ζ : Sigs} {E : Env ζ} {pre : punitEnv.as ⟶ E.
         constructor <;> intro hr <;> cases hr with | bound hlt => exact .bound hlt
       · have hin : cb + 0 ≤ i ∧ i - (cb + 0) < xs.length := by omega
         simp only [dexprToTerm, dexprToOpen, OpenTerm.ofDExpr, openAtDepth, OpenTermH.mapVars,
-          hin, ↓reduceDIte, OpenTerm.close]
+          hin, OpenTerm.close]
         have hidx : xs.idxOf? (xs[xs.length - 1 - (i - (cb + 0))]'(by omega)) =
             some (xs.length - 1 - (i - (cb + 0))) :=
           List.idxOf?_eq_some_iff.mpr ⟨by omega, rfl, fun j hj heq => by
@@ -5354,7 +5354,7 @@ theorem specOpen_reads {P : Pred} {b : BlockDecl} {syn : BlockSyn b} {bev : Bloc
         ((hkl ▸ e.us) i) := fun i => by
     have hget := (List.forall₂_iff_get.mp hus).2 i.val
       (by simp only [List.length_map, Fin.getElem_fin] at hlen_raw ⊢; omega) (by simp)
-    simp only [List.getElem_map, List.getElem_ofFn, Fin.getElem_fin] at hget
+    simp only [Fin.getElem_fin] at hget
     have heq : (hkl ▸ e.us) i = e.us (i.cast hkl) := by
       have hcast : ∀ {n₁ n₂ : Nat} (h : n₁ = n₂) (f : Fin n₂ → Level syn.universes.length) (x : Fin n₁),
           (h ▸ f) x = f (x.cast h) := fun h _ _ => by subst h; rfl

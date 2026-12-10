@@ -233,7 +233,7 @@ private theorem dexpr_abstractParam_foldl_app {Hd : Type} {np cb inner : Nat}
   | cons x xs ih =>
     simp only [List.mapM_cons, Bind.bind, Pure.pure, Option.bind_eq_some_iff, Option.some.injEq] at hxs
     obtain ⟨x', hx', tl', htl', rfl⟩ := hxs
-    exact ih (f' := f'.app x') (by simp only [DExpr.abstractParam, Bind.bind, Pure.pure, hf, hx', Option.bind_some]) htl'
+    exact ih (f' := f'.app x') (by simp only [DExpr.abstractParam, Bind.bind, hf, hx', Option.bind_some]) htl'
 
 private theorem uniformOccs_abstractParam {primaryNames ps : List Name} {np cb : Nat} :
     ∀ {inner : Nat} {t : Term} {e e' : DExpr SessionHead},
@@ -755,7 +755,7 @@ private theorem replaceQueueAt_seeds_uniformOccs
       ReplaceQueueAt containers (primaryNames.map .name) SessionHead.priv sessionLitSupport np lsB reg₀ q outss regF →
       ∃ reg₁, reg₀ <+: reg₁ ∧ reg₁ <+: regF ∧
         (∀ ent ∈ reg₁, ∀ p ∈ ent.key.abstractedParams, DExprUniformOccs primaryNames ps np 0 p) ∧
-        (∀ i (hi : i < k), ∀ o ∈ outss[i]?.getD [], ∀ a,
+        (∀ i (_hi : i < k), ∀ o ∈ outss[i]?.getD [], ∀ a,
           o.Mentions (fun hd => hd = .priv a) (fun _ _ => False) → a < reg₁.length) := by
   intro k
   induction k with
@@ -1235,7 +1235,7 @@ private theorem ctx_substN_selfUniform {ζ₀ : Sigs} {ι : IndSig} {n₀ m : Na
   | nil => intro body hb; exact hb
   | snoc k' Δ' A ih =>
     intro body hb
-    simp only [Ctx.map, Ctx.substN, Ctx.lam]
+    simp only [Ctx.map, Ctx.lam]
     refine ih (.lam ((A.map (.step .refl)).subst (xs.liftN k')) body) ⟨?_, hb⟩
     have hsub : ∀ {p : Nat} (e₀ : Expr ζ₀ ι.nlevels (m + p))
         (σ : Subst (ζ₀.snoc (.inductive ι)) ι.nlevels (m + p) (n₀ + p)),

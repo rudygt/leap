@@ -86,7 +86,7 @@ def RowsOfQuot (before : List Entry) (sig : Signature) (qk : QuotKind) (rs : Lis
     (qk ≠ .type →
       (∃ rQ ∈ logical before, rQ.name = fam ∧ rQ.kind = .quotient .type fam eqName) ∧
       ¬ ∃ r' ∈ logical before, ∃ eq', r'.kind = .quotient qk fam eq') ∧
-    ((qk = .lift ∨ qk = .ind) →
+    (qk = .ind →
       ∃ rMk ∈ logical before, rMk.name = mkName ∧ rMk.kind = .quotient .ctor fam eqName) ∧
     sig.type = canonicalQuotTypeAt qk fam mkName eqName sig.params ∧
     rs = ([r])
@@ -420,7 +420,7 @@ theorem quotRowsSpec {before : List Entry} {sig : Signature} {qk : QuotKind} {rs
     (qk ≠ .type →
       (∃ rQ ∈ logical before, rQ.name = fam ∧ rQ.kind = .quotient .type fam eqName) ∧
       ¬ ∃ r' ∈ logical before, ∃ eq', r'.kind = .quotient qk fam eq') ∧
-    ((qk = .lift ∨ qk = .ind) →
+    (qk = .ind →
       ∃ rMk ∈ logical before, rMk.name = mkName ∧ rMk.kind = .quotient .ctor fam eqName) ∧
     sig.type = canonicalQuotTypeAt qk fam mkName eqName sig.params ∧
     rs = ([r]) :=
@@ -1386,7 +1386,7 @@ noncomputable def extendQuot (P : Pred) {before : List Entry} (hP : P.rows = log
         obtain ⟨hlen, hnd, hfreshName, hresOK, _, hfixed, _, hneTy, hmkPre, htyEq, hrs⟩ :=
           quotRowsSpec hrows
         obtain ⟨_, hnoPrior⟩ := hneTy (by decide)
-        obtain ⟨rMk, hrMk, hnmMk, hkMk⟩ := hmkPre (.inr rfl)
+        obtain ⟨rMk, hrMk, hnmMk, hkMk⟩ := hmkPre rfl
         have hrMkP : rMk ∈ P.rows := hP ▸ hrMk
         obtain ⟨_, _, _, _, hcoMk, _, _, _, _, _, _, _, _, hqMk⟩ := P.denotes.reads rMk hrMkP
         obtain ⟨ηMk, _, hmkRole, _, _⟩ := hqMk _ _ _ hkMk

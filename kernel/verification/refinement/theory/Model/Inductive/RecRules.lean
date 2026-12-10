@@ -1451,8 +1451,8 @@ theorem auxSorts_get_map {ζ₀ ζ₁ : Sigs} {E₀ : Env ζ₀} {E₁ : Env ζ�
 
 /-- D6: every recursor row of an installed block has one rule per constructor in order,
 matching `nfields`, constructor coordinate, and `Model.OrientedRuleRhs`. -/
-theorem Installed.recursor_rules_oriented {P : Pred} {ι : IndSig} {η : Head P.ζ (.inductive ι)}
-    (i : Installed P η) {r : Row} (hr : r ∈ P.rows)
+theorem InstalledBlock.recursor_rules_oriented {P : Pred} {ι : IndSig} {η : Head P.ζ (.inductive ι)}
+    (i : InstalledBlock P η) {r : Row} (hr : r ∈ P.rows)
     {np ni nm nmin : Nat} {rules : List Rule} {kf : Bool} {ind : Name}
     (hk : r.kind = .recursor np ni nm nmin rules kf ind)
     {idx : ι.SortIdx} {dec : IndBlockDecor P.E η}
@@ -1504,7 +1504,7 @@ theorem Installed.recursor_rules_oriented {P : Pred} {ι : IndSig} {η : Head P.
 /-- A head with a decoration is not the private seed, so it has a provenance record. -/
 theorem Pred.installed_of_indDecor {P : Pred} (hprov : P.Provenance) {ι : IndSig}
     {η : Head P.ζ (.inductive ι)} {dec : IndBlockDecor P.E η} (hdec : P.ρ.indDecor η = some dec) :
-    Nonempty (Installed P η) := by
+    Nonempty (InstalledBlock P η) := by
   apply hprov η
   intro hpos
   have hb := P.denotes.bound (.inductive ι) η
@@ -1559,8 +1559,8 @@ theorem Inductive.recAllowed_map {ζ₁ ζ₂ : Sigs} {ι : IndSig} (pre : ζ₁
 
 /-- D7: every recursor row's public head specification `recrHeadSpecWithPerm` is well typed at the
 row's own universe levels `ls` and motive level `l`. -/
-theorem Installed.recursor_head_typed {P : Pred} {ι : IndSig} {η : Head P.ζ (.inductive ι)}
-    (i : Installed P η) {r : Row} (_hr : r ∈ P.rows)
+theorem InstalledBlock.recursor_head_typed {P : Pred} {ι : IndSig} {η : Head P.ζ (.inductive ι)}
+    (i : InstalledBlock P η) {r : Row} (_hr : r ∈ P.rows)
     {np ni nm nmin : Nat} {rules : List Rule} {kf : Bool} {ind : Name}
     (_hk : r.kind = .recursor np ni nm nmin rules kf ind)
     {idx : ι.SortIdx} {dec : IndBlockDecor P.E η}

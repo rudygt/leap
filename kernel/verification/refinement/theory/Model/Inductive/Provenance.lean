@@ -6,10 +6,10 @@ public import Model.Inductive.Layout
 /-!
 # Block provenance (`Model.Inductive.Provenance`)
 
-Milestone 1c §5 (`provenance.md`): records the installing inductive step (`Installed P η`) for
+Milestone 1c §5 (`provenance.md`): records the installing inductive step (`InstalledBlock P η`) for
 every non-seed inductive head of a reachable predecessor `P` (`Pred.Provenance`), its preservation
 under environment extensions (`provenance_seed`, `provenance_ext`), and derived container facts
-D1–D3 (`Installed.nested_count`, `Installed.sibling_coords`, `Installed.perm_ord_mono`).
+D1–D3 (`InstalledBlock.nested_count`, `InstalledBlock.sibling_coords`, `InstalledBlock.perm_ord_mono`).
 -/
 
 @[expose] public section
@@ -19,10 +19,10 @@ namespace Model
 open Metalean Metalean.Checker.Value CategoryTheory Leap.EndStatement
 open Leap.SessionTheory (CtorEv sigsPrefix_eq)
 
-/-! ### 1. The predicate (`Installed`, `Pred.Provenance`) -/
+/-! ### 1. The predicate (`InstalledBlock`, `Pred.Provenance`) -/
 
 /-- One recorded inductive step, and the prefix from its result into `P`. -/
-structure Installed (P : Pred) {ι : IndSig} (η : Head P.ζ (.inductive ι)) where
+structure InstalledBlock (P : Pred) {ι : IndSig} (η : Head P.ζ (.inductive ι)) where
   P₀ : Pred
   b : BlockDecl
   syn : BlockSyn b
@@ -39,7 +39,7 @@ structure Installed (P : Pred) {ι : IndSig} (η : Head P.ζ (.inductive ι)) wh
 def Pred.Provenance (P : Pred) : Prop :=
   ∀ {ι : IndSig} (η : Head P.ζ (.inductive ι)),
     η.position ≠ ((Head.here : Head punitSigs (.inductive PUnit.sig)).map P.pre.sigs).position →
-    Nonempty (Installed P η)
+    Nonempty (InstalledBlock P η)
 
 /-! ### 2. Seed and extension preservation -/
 
@@ -64,7 +64,7 @@ theorem provenance_ext {P P' : Pred} (ext : P.E.as ⟶ P'.E.as) (hρ : Roles.Ext
     (hrows : ∀ r ∈ P.rows, r ∈ P'.rows)
     (hnew : ∀ {ι} (η' : Head P'.ζ (.inductive ι)), (∀ η : Head P.ζ (.inductive ι), η.map ext.sigs ≠ η') →
       η'.position ≠ ((Head.here : Head punitSigs (.inductive PUnit.sig)).map P'.pre.sigs).position →
-      Nonempty (Installed P' η'))
+      Nonempty (InstalledBlock P' η'))
     (h : P.Provenance) : P'.Provenance := by
   intro ι η' hpos'
   by_cases hold : ∃ η : Head P.ζ (.inductive ι), η.map ext.sigs = η'
@@ -199,8 +199,8 @@ private theorem installed_former_row_eq_unpacked {P P₀ : Pred} {b : BlockDecl}
   exact ⟨r₀, hrs0, hsig0, hidx0, heq⟩
 
 /-- D1: the nested count in a former row of the block is the block's. -/
-theorem Installed.nested_count {P : Pred} {ι : IndSig} {η : Head P.ζ (.inductive ι)}
-    (i : Installed P η) {r : Row} (hr : r ∈ P.rows)
+theorem InstalledBlock.nested_count {P : Pred} {ι : IndSig} {η : Head P.ζ (.inductive ι)}
+    (i : InstalledBlock P η) {r : Row} (hr : r ∈ P.rows)
     {np ni cs rec refl nst all res idx} (hk : r.kind = .former np ni cs rec refl nst all res idx)
     {s : Fin ι.nsorts} (hc : P.ρ.coord r.name = some (.ind η s)) : nst = ι.nnested := by
   rcases i with ⟨P₀, b, syn, rs, bev, ext, rfl, layout, rows_sub, rfl, roles⟩
@@ -211,8 +211,8 @@ theorem Installed.nested_count {P : Pred} {ι : IndSig} {η : Head P.ζ (.induct
   rfl
 
 /-- D2: the names in a former row's sibling list are the block's sorts, in order. -/
-theorem Installed.sibling_coords {P : Pred} {ι : IndSig} {η : Head P.ζ (.inductive ι)}
-    (i : Installed P η) {r : Row} (hr : r ∈ P.rows)
+theorem InstalledBlock.sibling_coords {P : Pred} {ι : IndSig} {η : Head P.ζ (.inductive ι)}
+    (i : InstalledBlock P η) {r : Row} (hr : r ∈ P.rows)
     {np ni cs rec refl nst all res idx} (hk : r.kind = .former np ni cs rec refl nst all res idx)
     {s : Fin ι.nsorts} (hc : P.ρ.coord r.name = some (.ind η s)) :
     ∃ hlen : all.length = ι.nsorts,
@@ -236,8 +236,8 @@ private theorem list_pairwise_finRange_lt (n : Nat) :
   simp [hij]
 
 /-- D3: the permutation of a primary constructor keeps the order of its ordinary fields. -/
-theorem Installed.perm_ord_mono {P : Pred} {ι : IndSig} {η : Head P.ζ (.inductive ι)}
-    (i : Installed P η) {dec : IndBlockDecor P.E η}
+theorem InstalledBlock.perm_ord_mono {P : Pred} {ι : IndSig} {η : Head P.ζ (.inductive ι)}
+    (i : InstalledBlock P η) {dec : IndBlockDecor P.E η}
     (hdec : P.ρ.indDecor η = some dec) (s : Fin ι.nsorts) (c : Fin (ι.nctors s))
     (f₁ f₂ : Fin (ι.ctors s c).nfields) (h : f₁.val < f₂.val) :
     ((dec.ctorPerm (.inl s) c).toLean ⟨f₁.val, by dsimp [IndSig.allCtorArity, IndSig.allCtorNfields, IndSig.allCtorNrecFields]; omega⟩).val <

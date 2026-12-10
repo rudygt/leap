@@ -441,7 +441,7 @@ private theorem openAtDepth_abstractParam_aux {np cb : Nat} {xs : List Nat} (hxs
           have hy1 : cb + inner ≤ idx ∧ idx - (cb + inner) < xs.length := by omega
           have hy2 : inner ≤ idx - cb ∧ idx - cb - inner < xs.length := by omega
           have heqIdx : xs.length - 1 - (idx - (cb + inner)) = xs.length - 1 - (idx - cb - inner) := by omega
-          simp only [dexprToOpen, OpenTerm.ofDExpr, OpenTermH.mapVars, dif_pos hy1, dif_pos hy2, heqIdx]
+          simp only [dexprToOpen, OpenTerm.ofDExpr, OpenTermH.mapVars, dite_eq_left hy1, dite_eq_left hy2, heqIdx]
         · simp [h1, h2, h3] at h
   | .sort _, _, _, h => by cases h; rfl
   | .const _ _, _, _, h => by cases h; rfl
@@ -505,7 +505,7 @@ private theorem openAtDepth_ofFn_paramBounds {cb : Nat} {P : List OpenBinderT} :
       simp; omega
     have heqIdx : (P.map Prod.fst).length - 1 - (cb + (P.length - 1 - i) - (cb + 0)) = i := by
       simp only [List.length_map]; omega
-    simp only [dexprToOpen, OpenTerm.ofDExpr, openAtDepth, OpenTermH.mapVars, dif_pos hin, heqIdx,
+    simp only [dexprToOpen, OpenTerm.ofDExpr, openAtDepth, OpenTermH.mapVars, dite_eq_left hin, heqIdx,
       List.getElem_map]
 
 private theorem openAtDepth_privApp {np cb a : Nat} {P : List OpenBinderT} {lsB : List ULevel}
@@ -982,8 +982,8 @@ private theorem partialRepl_gadgetArg_fwd {rows₀ : List Row} (hnd : (rows₀.m
                     cases hfa with
                     | cons ha hnil =>
                       cases hnil
-                      exact ⟨_, by rw [hspB]; dsimp only; rw [if_pos hc], ha⟩
-                  · simp only [hc, ↓reduceIte] at hga; cases hga
+                      exact ⟨_, by rw [hspB]; dsimp only; rw [ite_eq_left hc], ha⟩
+                  · simp only [hc] at hga; cases hga
                 | cons x rest' =>
                   cases rest' with
                   | nil =>
@@ -1000,8 +1000,8 @@ private theorem partialRepl_gadgetArg_fwd {rows₀ : List Row} (hnd : (rows₀.m
                         cases hfa2 with
                         | cons _ hnil =>
                           cases hnil
-                          exact ⟨_, by rw [hspB]; dsimp only; rw [if_pos hc], ha⟩
-                    · simp only [hc, ↓reduceIte] at hga; cases hga
+                          exact ⟨_, by rw [hspB]; dsimp only; rw [ite_eq_left hc], ha⟩
+                    · simp only [hc] at hga; cases hga
                   | cons _ _ => cases hga
         | priv _ => cases hga
       | _ => cases hga
@@ -1036,7 +1036,7 @@ private theorem partialRepl_gadgetArg_fwd {rows₀ : List Row} (hnd : (rows₀.m
                         cases hnil
                         unfold OpenTerm.gadgetArg at hnone
                         rw [hspS] at hnone; simp only [hc, ↓reduceIte] at hnone; cases hnone
-                    · simp only [hc, ↓reduceIte] at hgb; cases hgb
+                    · simp only [hc] at hgb; cases hgb
                   | cons x' rest'' =>
                     cases rest'' with
                     | nil =>
@@ -1048,7 +1048,7 @@ private theorem partialRepl_gadgetArg_fwd {rows₀ : List Row} (hnd : (rows₀.m
                             cases hnil
                             unfold OpenTerm.gadgetArg at hnone
                             rw [hspS] at hnone; simp only [hc, ↓reduceIte] at hnone; cases hnone
-                      · simp only [hc, ↓reduceIte] at hgb; cases hgb
+                      · simp only [hc] at hgb; cases hgb
                     | cons _ _ => cases hgb
           | priv _ => cases hgb
         | _ => cases hgb
@@ -1087,8 +1087,8 @@ private theorem partialRepl_gadgetArg_bwd {rows₀ : List Row} (hnd : (rows₀.m
                     cases hfa with
                     | cons ha hnil =>
                       cases hnil
-                      exact ⟨_, by rw [hspS]; dsimp only; rw [if_pos hc], ha⟩
-                  · simp only [hc, ↓reduceIte] at hgb; cases hgb
+                      exact ⟨_, by rw [hspS]; dsimp only; rw [ite_eq_left hc], ha⟩
+                  · simp only [hc] at hgb; cases hgb
                 | cons x' rest'' =>
                   cases rest'' with
                   | nil =>
@@ -1099,8 +1099,8 @@ private theorem partialRepl_gadgetArg_bwd {rows₀ : List Row} (hnd : (rows₀.m
                         cases hfa2 with
                         | cons _ hnil =>
                           cases hnil
-                          exact ⟨_, by rw [hspS]; dsimp only; rw [if_pos hc], ha⟩
-                    · simp only [hc, ↓reduceIte] at hgb; cases hgb
+                          exact ⟨_, by rw [hspS]; dsimp only; rw [ite_eq_left hc], ha⟩
+                    · simp only [hc] at hgb; cases hgb
                   | cons _ _ => cases hgb
         | priv _ => cases hgb
       | _ => cases hgb
@@ -1491,7 +1491,7 @@ private theorem restoreTerm_apps_eq_indHeadSpec_pub (P : Pred) (b : BlockDecl) (
     rw [hts]
     simp only [Ctx.instL_param, Ctx.map_append, FormerEv.paramsUp, prePub, e, bodyR, Expr.instL_param]
     congr 1; congr 1; funext k
-    exact Level.ext fun ν => by simp [Level.eval_inst]
+    exact Level.ext fun ν => by simp
   rw [← hrestEq] at hbetaR
   have hsubstIdN : ∀ (k : Nat) (Δ : Ctx (famAxSigs P.ζ ℓ₀ b.types.length) ℓ₀ bev.fe.np (bev.fe.np + k)),
       Ctx.substN (fun q : Fin bev.fe.np => .var q) k Δ = Δ := by
@@ -2025,7 +2025,7 @@ private theorem partialRepl_hit_head_defeq {P : Pred} {b : BlockDecl} {syn : Blo
       rw [hget]
       have hsigs : preP2D = defAuxSigPre (famAxSigs P.ζ ℓ₀ p) ℓ₀ syn.registry.length :=
         pubToDefAux_sigs_pr P b syn bev
-      simp only [Entry.constType, FormerEv.teleTypes, FormerEv.paramsUp, Ctx.map_pi, Ctx.map_append, tele_append_pi,
+      simp only [Entry.constType, FormerEv.teleTypes, FormerEv.paramsUp, Ctx.map_pi, tele_append_pi,
         prePub, hsigs, p]
       rfl
     have hval : (E.get (defAuxHead P b syn a)).defValue =
@@ -2047,7 +2047,7 @@ private theorem partialRepl_hit_head_defeq {P : Pred} {b : BlockDecl} {syn : Blo
         (Expr.functor ℓ₀ 0).map_comp_apply prePub preP2D _
       rw [hmc] at h1
       have hct' : ((bev.fe.teleTypes (Fin.natAdd p a)).map prePub).map preP2D = (E.get (defAuxHead P b syn a)).constType := by
-        rw [hct]; simp only [FormerEv.teleTypes, FormerEv.paramsUp, Ctx.map_pi, Ctx.map_append, tele_append_pi]; rfl
+        rw [hct]; simp only [FormerEv.teleTypes, FormerEv.paramsUp, Ctx.map_pi, tele_append_pi]; rfl
       rwa [hct'] at h1
     have hval_ty : E[.nil] ⊢ (E.get (defAuxHead P b syn a)).defValue : (E.get (defAuxHead P b syn a)).constType := by
       have h1 := Defeq.map (pubToDefAux P b syn bev)
@@ -2065,7 +2065,7 @@ private theorem partialRepl_hit_head_defeq {P : Pred} {b : BlockDecl} {syn : Blo
         (by rw [Expr.instL_param, Expr.instL_param]; exact hval_ty.wkClosed (Γ := Ξ.toCtx))
       rw [Expr.instL_param, Expr.instL_param, hval, hct] at h
       have hconstWk : (Expr.const (defAuxHead P b syn a) Level.param).wkClosed (n := m) =
-          .const (defAuxHead P b syn a) Level.param := by simp [Expr.wkClosed, Expr.wkN, Expr.rename]
+          .const (defAuxHead P b syn a) Level.param := by simp
       rw [hconstWk]
       simpa only [Ctx.map_pi, Expr.map] using h
     refine defeq_apps_congr hE hΓ ((bev.fe.paramsUp p).map preP2D)
