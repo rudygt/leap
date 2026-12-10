@@ -4402,6 +4402,24 @@ pub(super) fn proj_field_class_insert<C: Core>(
     rt.host.exts.compiler_entries.proj_field_class_insert(struct_name, idx, expected_args, kind);
 }
 
+pub(super) fn expr_type_memo_get<C: Core>(
+    rt: &mut Rt<H<C>>,
+    key: (Name, usize, usize, crate::meta::FindRevision, bool),
+    expr: Ref<'_>,
+    kind: u8,
+) -> Option<Obj> {
+    rt.host.exts.compiler_entries.expr_type_memo_get(key, expr, kind)
+}
+
+pub(super) fn expr_type_memo_insert<C: Core>(
+    rt: &mut Rt<H<C>>,
+    expr: Ref<'_>,
+    kind: u8,
+    val: Ref<'_>,
+) {
+    rt.host.exts.compiler_entries.expr_type_memo_insert(expr, kind, val);
+}
+
 pub(super) fn simp_decl_cache_begin<C: Core>(
     rt: &mut Rt<H<C>>,
     checked_env: Env<'_>,

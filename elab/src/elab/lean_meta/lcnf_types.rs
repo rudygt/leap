@@ -7,6 +7,7 @@ use super::env::{self, Env};
 use super::handles;
 use super::lcnf;
 use super::syntax;
+use super::terms;
 use super::lend::Lend as _;
 use super::MetaHost;
 use crate::core::Core;
@@ -820,6 +821,25 @@ lean_rt::prim! {
         let env_obj = core_st.with_value(rt, |st| st.env().to_owned());
         let checked_env = Env::resolve(rt, env_obj.borrow())?;
         let is_module = checked_env.is_module();
+        let closed = !terms::has_fvar(rt, ty.borrow())? && !terms::has_mvar(rt, ty.borrow())?;
+        let memo_kind = if is_module { 1u8 } else { 0u8 };
+        let memo_key = if closed && env::elaborates_natively(rt, checked_env) {
+            let key = (
+                rt.elab().module,
+                checked_env.epoch(),
+                checked_env.scope(),
+                rt.elab().m.find_revision().1,
+                checked_env.exporting(),
+            );
+            if let Some(hit) = env::expr_type_memo_get(rt, key, ty.borrow().erase(), memo_kind) {
+                if let Ok(out) = hit.downcast::<lean::Expr>() {
+                    return Ok(Obj::<EstOut<Any, Any, lean::Expr>>::ok(out));
+                }
+            }
+            Some(key)
+        } else {
+            None
+        };
         let old = mrefs.enter(rt)?;
         let e = match boundary::to_expr_here(rt, ty.borrow()) {
             Ok(e) => e,
@@ -829,6 +849,9 @@ lean_rt::prim! {
         if let Some(res) = computed {
             boundary::leave(rt, old, &[res])?;
             let out = boundary::lean_expr(&mut rt.host, res);
+            if memo_key.is_some() {
+                env::expr_type_memo_insert(rt, ty.borrow().erase(), memo_kind, out.borrow().erase());
+            }
             Ok(Obj::<EstOut<Any, Any, lean::Expr>>::ok(out))
         } else {
             boundary::leave(rt, old, &[])?;
@@ -844,11 +867,24 @@ lean_rt::prim! {
         if !env::elaborates_natively(rt, checked_env) {
             return rt.fallback_fn((ty, core_ctx, core_st, w));
         }
+        let memo_key = (
+            rt.elab().module,
+            checked_env.epoch(),
+            checked_env.scope(),
+            rt.elab().m.find_revision().1,
+            checked_env.exporting(),
+        );
+        if let Some(hit) = env::expr_type_memo_get(rt, memo_key, ty.borrow().erase(), 2) {
+            if let Ok(out) = hit.downcast::<lean::Expr>() {
+                return Ok(Obj::<EstOut<Any, Any, lean::Expr>>::ok(out));
+            }
+        }
         let triv_ext = env::compiler::trivial_struct_ext(rt)?;
         let e = boundary::to_expr_here(rt, ty.borrow())?;
         let names = LcnfTypeNames::new(&mut rt.elab().m);
         if let Some(res) = to_mono_type_native(rt, checked_env, triv_ext, &names, e)? {
             let out = boundary::lean_expr(&mut rt.host, res);
+            env::expr_type_memo_insert(rt, ty.borrow().erase(), 2, out.borrow().erase());
             return Ok(Obj::<EstOut<Any, Any, lean::Expr>>::ok(out));
         }
         rt.fallback_fn((ty, core_ctx, core_st, w))
@@ -872,14 +908,14 @@ lean_rt::prim! {
 
 lean_rt::prim! {
     fn lcnf_infer_proj_type[C: Core](rt: H<C>) for lean_rt::overrides::LcnfInferProjType => (struct_name, idx, s, lctx, c_ctx, c_st, core_ctx, core_st, w) -> Obj<EstOut<Any, Any, lean::Expr>> {
-        if c_ctx.phase() == 0
+        if c_ctx.phase() <= 1
             && lcnf::is_phm_empty(lctx.fvar_id_to_decl())
             && let Some(idx_u) = idx.borrow().to_machine::<usize>()
             && let Some(s_ty) = lcnf::pure_lctx_fvar_type(rt, c_st, s.borrow())
         {
             let env_obj = core_st.with_value(rt, |st| st.env().to_owned());
             let checked_env = Env::resolve(rt, env_obj.borrow())?;
-            if let Some(res) = infer_proj_type_native(rt, checked_env, s_ty.borrow(), idx_u, false)? {
+            if let Some(res) = infer_proj_type_native(rt, checked_env, s_ty.borrow(), idx_u, c_ctx.phase() != 0)? {
                 let out = boundary::lean_expr(&mut rt.host, res);
                 return Ok(Obj::<EstOut<Any, Any, lean::Expr>>::ok(out));
             }
@@ -1075,7 +1111,61 @@ pub(super) fn expr_head_const_lean<C: Core>(rt: &mut Rt<H<C>>, mut e: Ref<'_, le
     }
 }
 
+
+lean_rt::prim! {
+    /// Fast native rejection for `Lean.Compiler.LCNF.shouldGenerateCode`:
+    /// handles theorems, inductives, type-formers, propositions, recursors, and quotients
+    /// directly without spinning up a `MetaM.run'` session.
+    fn lcnf_should_generate_code[C: Core](rt: H<C>) for lean_rt::overrides::LcnfShouldGenerateCode => (decl_name, core_ctx, core_st, w) -> Obj<EstOut<Any, Any, Any>> {
+        let env_obj = core_st.with_value(rt, |st| st.env().to_owned());
+        let checked_env = Env::resolve(rt, env_obj.borrow())?;
+        if !env::elaborates_natively(rt, checked_env) {
+            return rt.fallback_fn((decl_name, core_ctx, core_st, w));
+        }
+        let native_name = syntax::native_name_ref(&mut rt.host, decl_name.borrow());
+        let exporting = checked_env.exporting();
+        let old_exp = rt.elab().m.exporting();
+        rt.elab().m.set_exporting(exporting);
+        let found = rt.elab().m.find(native_name).map(|c| {
+            let is_thm_or_ind = matches!(c.kind, ConstKind::Thm { .. } | ConstKind::Induct { .. });
+            let is_rec_or_quot = matches!(c.kind, ConstKind::Rec { .. } | ConstKind::Quot { .. });
+            (c.ty, is_thm_or_ind, is_rec_or_quot)
+        });
+        let Some((ty, is_thm_or_ind, is_rec_or_quot)) = found else {
+            rt.elab().m.set_exporting(old_exp);
+            return rt.fallback_fn((decl_name, core_ctx, core_st, w));
+        };
+        if is_thm_or_ind {
+            rt.elab().m.set_exporting(old_exp);
+            return Ok(Obj::<EstOut<Any, Any, Any>>::ok(Obj::scalar(0)));
+        }
+        let old_lctx = rt.elab().m.lctx();
+        rt.elab().m.set_lctx(Ctx(0));
+        let irrelevant = rt.elab().m.with_transparency(Transparency::Default, |m| {
+            if let Ok(true) = m.is_prop(ty) {
+                return Some(true);
+            }
+            match type_former_level(m, ty) {
+                Some(Some(_)) => Some(true),
+                Some(None) => Some(false),
+                None => None,
+            }
+        });
+        rt.elab().m.set_lctx(old_lctx);
+        rt.elab().m.set_exporting(old_exp);
+        match irrelevant {
+            Some(true) => return Ok(Obj::<EstOut<Any, Any, Any>>::ok(Obj::scalar(0))),
+            Some(false) if is_rec_or_quot => {
+                return Ok(Obj::<EstOut<Any, Any, Any>>::ok(Obj::scalar(0)));
+            }
+            _ => {}
+        }
+        rt.fallback_fn((decl_name, core_ctx, core_st, w))
+    }
+}
+
 pub(super) fn register<C: Core>(rt: &mut Rt<H<C>>) {
+    rt.over_sig(lcnf_should_generate_code::<C>());
     rt.over_sig(lcnf_has_trivial_structure::<C>());
     rt.over_sig(lcnf_get_other_decl_base_type::<C>());
     rt.over_sig(lcnf_to_lcnf_type::<C>());

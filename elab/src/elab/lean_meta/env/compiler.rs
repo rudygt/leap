@@ -57,6 +57,54 @@ impl CompilerMemo {
     }
 }
 
+
+struct ExprTypeMemoEntry {
+    key: State,
+    kind: u8,
+    val: State,
+}
+
+const EXPR_TYPE_MEMO_BITS: u32 = 12;
+
+struct ExprTypeMemo {
+    slots: Box<[Option<ExprTypeMemoEntry>]>,
+    filled: Vec<u32>,
+}
+
+impl Default for ExprTypeMemo {
+    fn default() -> Self {
+        Self { slots: (0..1 << EXPR_TYPE_MEMO_BITS).map(|_| None).collect(), filled: Vec::new() }
+    }
+}
+
+impl ExprTypeMemo {
+    #[inline(always)]
+    fn slot(key: Ref<'_>, kind: u8) -> usize {
+        (key.addr() ^ (kind as usize).wrapping_mul(0x517c_c1b7_2722_0a95))
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (usize::BITS - EXPR_TYPE_MEMO_BITS)
+    }
+
+    #[inline(always)]
+    fn get(&self, key: Ref<'_>, kind: u8) -> Option<Obj> {
+        let e = self.slots[Self::slot(key, kind)].as_ref()?;
+        (e.kind == kind && e.key.ref_handle().same(key)).then(|| e.val.ref_handle().to_owned())
+    }
+
+    fn insert(&mut self, key: Ref<'_>, kind: u8, val: Ref<'_>) {
+        let i = Self::slot(key, kind);
+        let entry = ExprTypeMemoEntry { key: State::of(key), kind, val: State::of(val) };
+        if self.slots[i].replace(entry).is_none() {
+            self.filled.push(i as u32);
+        }
+    }
+
+    fn clear(&mut self) {
+        for i in std::mem::take(&mut self.filled) {
+            self.slots[i as usize] = None;
+        }
+    }
+}
+
 /// Imported entry arrays are immutable. Retaining them also makes their addresses stable cache keys.
 #[derive(Default)]
 pub(super) struct Entries {
@@ -75,6 +123,7 @@ pub(super) struct Entries {
     base_type_cache_key: Option<(Name, usize, usize, crate::meta::FindRevision, bool)>,
     base_type_cache: FxHashMap<Name, crate::expr::Expr>,
     proj_field_class_cache: FxHashMap<(Name, usize), (usize, ProjFieldClass)>,
+    expr_type_memo: ExprTypeMemo,
     simp_decl_cache_key: Option<(Name, usize, usize, usize, usize, bool, u8, u64)>,
     simp_decl_cache: hashbrown::HashTable<(Obj<lean::Name>, SimpDeclCacheEntry)>,
 }
@@ -104,6 +153,7 @@ impl Entries {
         self.imported_memo.clear();
         self.base_type_cache.clear();
         self.proj_field_class_cache.clear();
+        self.expr_type_memo.clear();
         self.base_type_cache_key = None;
         self.simp_decl_cache.clear();
         self.simp_decl_cache_key = None;
@@ -117,6 +167,7 @@ impl Entries {
         if self.base_type_cache_key != Some(key) {
             self.base_type_cache.clear();
             self.proj_field_class_cache.clear();
+        self.expr_type_memo.clear();
             self.base_type_cache_key = Some(key);
             return None;
         }
@@ -136,6 +187,7 @@ impl Entries {
         if self.base_type_cache_key != Some(key) {
             self.base_type_cache.clear();
             self.proj_field_class_cache.clear();
+        self.expr_type_memo.clear();
             self.base_type_cache_key = Some(key);
             return None;
         }
@@ -150,6 +202,26 @@ impl Entries {
         kind: ProjFieldClass,
     ) {
         self.proj_field_class_cache.insert((struct_name, idx), (expected_args, kind));
+    }
+
+    pub(super) fn expr_type_memo_get(
+        &mut self,
+        key: (Name, usize, usize, crate::meta::FindRevision, bool),
+        expr: Ref<'_>,
+        kind: u8,
+    ) -> Option<Obj> {
+        if self.base_type_cache_key != Some(key) {
+            self.base_type_cache.clear();
+            self.proj_field_class_cache.clear();
+            self.expr_type_memo.clear();
+            self.base_type_cache_key = Some(key);
+            return None;
+        }
+        self.expr_type_memo.get(expr, kind)
+    }
+
+    pub(super) fn expr_type_memo_insert(&mut self, expr: Ref<'_>, kind: u8, val: Ref<'_>) {
+        self.expr_type_memo.insert(expr, kind, val);
     }
 
     pub(super) fn simp_decl_cache_begin(

@@ -168,7 +168,7 @@ fn known_expr<C: Core>(h: &mut MetaHost<C>, e: E) -> R<Option<crate::expr::Expr>
 pub(super) fn has_fvar<C: Core>(rt: &mut Rt<H<C>>, o: E) -> R<bool> {
     Ok((expr_flags(rt, o)? >> 40) & 1 == 1)
 }
-fn has_mvar<C: Core>(rt: &mut Rt<H<C>>, o: E) -> R<bool> {
+pub(super) fn has_mvar<C: Core>(rt: &mut Rt<H<C>>, o: E) -> R<bool> {
     Ok((expr_flags(rt, o)? >> 41) & 1 == 1)
 }
 
