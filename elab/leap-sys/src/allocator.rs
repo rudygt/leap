@@ -66,6 +66,19 @@ pub fn private_arena() -> (usize, usize) {
     (leap_allocator_private_start(), leap_allocator_private_end())
 }
 
+/// The zygote's publish arena as `(base, sealed_end, arena_end)`.
+/// `[base, sealed_end)` is frozen and shared with live lanes; `[sealed_end, arena_end)` is the
+/// unsealed tail available for future zygote publishes.
+pub fn publish_arena_bounds() -> (usize, usize, usize) {
+    let base = leap_allocator_pub_base();
+    if base == 0 {
+        return (0, 0, 0);
+    }
+    let sealed = leap_allocator_pub_sealed();
+    let end = base.saturating_add(leap_allocator_pub_size());
+    (base, sealed, end)
+}
+
 /// Whether this process is a zygote that froze its base ([`freeze_base`]).
 pub fn base_frozen() -> bool {
     BASE_FROZEN.load(Ordering::Relaxed)
@@ -91,6 +104,8 @@ pub fn after_fork_parent() {
 /// [`freeze_base`], or a fresh one), so that what it allocates does not copy the pages it inherited.
 pub fn after_fork() {
     ZYGOTE_ROUTING.store(false, Ordering::Relaxed);
+    PRIV_BASE.store(0, Ordering::Release);
+    PRIV_SIZE.store(0, Ordering::Release);
     IN_FORKED_LANE.store(true, Ordering::Relaxed);
     leap_allocator_after_fork();
 }
@@ -107,10 +122,14 @@ pub fn freeze_base() {
     leap_allocator_prepare_publish_arena();
     let priv_lo = leap_allocator_private_start();
     let priv_hi = leap_allocator_private_end();
+    assert!(priv_lo != 0 && priv_hi > priv_lo, "zygote private arena reservation failed");
+    let pub_lo = leap_allocator_pub_base();
+    let pub_sz = leap_allocator_pub_size();
+    assert!(pub_lo != 0 && pub_sz > 0, "zygote publish arena reservation failed");
     PRIV_BASE.store(priv_lo, Ordering::Release);
-    PRIV_SIZE.store(priv_hi.saturating_sub(priv_lo), Ordering::Release);
-    PUB_BASE.store(leap_allocator_pub_base(), Ordering::Release);
-    PUB_SIZE.store(leap_allocator_pub_size(), Ordering::Release);
+    PRIV_SIZE.store(priv_hi - priv_lo, Ordering::Release);
+    PUB_BASE.store(pub_lo, Ordering::Release);
+    PUB_SIZE.store(pub_sz, Ordering::Release);
     ZYGOTE_ROUTING.store(true, Ordering::Release);
 }
 
@@ -218,8 +237,8 @@ pub fn set_zygote_default_shared() {
 }
 
 /// Temporarily route allocations to the zygote's `MADV_DONTFORK` private heap or publish arena;
-/// restores the previous routing mode on drop (unlimited nesting depth).
-pub struct ZygoteHeapGuard(u8);
+/// restores the previous routing mode on drop (unlimited nesting depth, thread-bound `!Send`).
+pub struct ZygoteHeapGuard(u8, std::marker::PhantomData<*mut ()>);
 
 impl Drop for ZygoteHeapGuard {
     #[inline]
@@ -231,13 +250,13 @@ impl Drop for ZygoteHeapGuard {
 /// Route allocations on the current thread to the zygote's `MADV_DONTFORK` private heap until dropped.
 #[inline]
 pub fn enter_zygote_private() -> ZygoteHeapGuard {
-    ZygoteHeapGuard(leap_allocator_swap_private())
+    ZygoteHeapGuard(leap_allocator_swap_private(), std::marker::PhantomData)
 }
 
 /// Route allocations on the current thread to the zygote's append-only publish arena until dropped.
 #[inline]
 pub fn enter_zygote_shared() -> ZygoteHeapGuard {
-    ZygoteHeapGuard(leap_allocator_swap_shared())
+    ZygoteHeapGuard(leap_allocator_swap_shared(), std::marker::PhantomData)
 }
 
 /// At the start of a thread of a forked child or of a zygote with a frozen base, before the thread allocates: it

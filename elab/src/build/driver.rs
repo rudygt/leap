@@ -602,6 +602,7 @@ fn build_with(
     let top_out = out;
     let lane_out;
     let mut save_lane_learning = false;
+    let mut watch_guard: Option<leap_sys::write_watch::LaneReportGuard> = None;
     let out: &Path = if let Some(lanes) = lanes {
         assert!(memory.is_none(), "the lanes' parent forks before starting a sampler");
         // Pre-warm the most common module `settings` JSON (e.g. Mathlib's) BEFORE warming `dependency_states`
@@ -690,6 +691,12 @@ fn build_with(
             }
             recovery::Fork::Lane(index, save_learning) => (index, save_learning),
         };
+        lane_out = lanes.root.join(index.to_string());
+        let module: usize = std::env::var("LEAP_BUILD_MODULE").expect("the lane's module").parse().expect("a module index");
+        watch_guard = Some(leap_sys::write_watch::LaneReportGuard::new(
+            lane_out.join("write-watch.jsonl"),
+            layout.names[module].clone(),
+        ));
         // Before anything maps an image of the lane's own.
         crate::elab::lean_meta::note_inherited_images();
         save_lane_learning = save_learning;
@@ -726,7 +733,6 @@ fn build_with(
         }
         startup = crate::instr::count_with_workers();
         startup_cycles = crate::instr::cycles_with_workers();
-        lane_out = lanes.root.join(index.to_string());
         std::mem::forget(std::mem::replace(&mut cx.out, lane_out.clone()));
         std::mem::forget(std::mem::replace(&mut recovery, Recovery::start()));
         let track_lane_mem = std::env::var_os("LEAP_PROFILE_BUILD").is_some() || !matches!(inputs, super::Inputs::Plan { .. });
@@ -757,7 +763,6 @@ fn build_with(
             kernel_setup = crate::instr::count_with_workers() - kernel_start;
         }
         std::mem::forget(std::mem::replace(&mut stripe, Stripe::from_env()));
-        let module = std::env::var("LEAP_BUILD_MODULE").expect("the lane's module").parse().expect("a module index");
         lane = Some(stripe.as_ref().expect("a lane's stripe").forked(&layout, module, &held.present));
         &lane_out
     } else if *startup_only {
@@ -1166,8 +1171,8 @@ fn build_with(
         eprintln!("runtime small objects: {reserved} bytes reserved, {live} bytes live");
     }
     // A lane's process builds the one module its zygote claimed for it: the lane's next runs in a process forked afresh.
-    if recovery::in_lane() && leap_sys::write_watch::mode().watch_lane() {
-        leap_sys::write_watch::finish_and_append_jsonl(&out.join("write-watch.jsonl"), built_module.as_deref().unwrap_or("lane"));
+    if let Some(guard) = watch_guard.take() {
+        guard.finish_normal();
     }
     if recovery::in_lane() { recovery::end_lane(recovery::NEXT_MODULE); }
     None

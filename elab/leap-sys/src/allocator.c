@@ -77,6 +77,7 @@ static uintptr_t pub_end = 0;
 static uintptr_t pub_cursor = 0;
 static uintptr_t pub_committed = 0;
 static uintptr_t pub_sealed = 0;
+static uintptr_t pub_epoch_start = 0;
 static uintptr_t pub_collapsed = 0;
 
 // Thread-local allocation routing mode inside a frozen zygote:
@@ -212,7 +213,8 @@ void* leap_allocator_priv_alloc(size_t size, size_t align) {
         }
         if (st->cursor + PRIV_SLAB_BYTES > priv_end) {
             pthread_mutex_unlock(&st->lock);
-            return NULL;
+            fprintf(stderr, "leap: zygote private arena exhausted (small alloc %zu)\n", size);
+            abort();
         }
         uintptr_t slab_addr = st->cursor;
         st->cursor += PRIV_SLAB_BYTES;
@@ -254,7 +256,8 @@ void* leap_allocator_priv_alloc(size_t size, size_t align) {
         size_t total = cap_chunks << 16;
         if (st->cursor + total > priv_end) {
             pthread_mutex_unlock(&st->lock);
-            return NULL;
+            fprintf(stderr, "leap: zygote private arena exhausted (large alloc %zu)\n", size);
+            abort();
         }
         slab_addr = st->cursor;
         st->cursor += total;
@@ -325,27 +328,34 @@ void leap_allocator_prepare_publish_arena(void) {
         pub_cursor = lo;
         pub_committed = lo;
         pub_sealed = lo;
+        pub_epoch_start = lo;
         pub_collapsed = lo;
         return;
     }
 }
 
 void* leap_allocator_pub_alloc(size_t size, size_t align) {
-    if (pub_base == 0) return NULL;
+    if (pub_base == 0) {
+        fprintf(stderr, "leap: publish arena not initialized\n");
+        abort();
+    }
     if (align < 8) align = 8;
     if (size == 0) size = 1;
     uintptr_t mask = align - 1;
     uintptr_t p = (pub_cursor + mask) & ~mask;
     uintptr_t next = p + size;
     if (next < p || next > pub_end) {
-        return NULL;
+        fprintf(stderr, "leap: zygote publish arena exhausted (used %zu MiB, req %zu)\n",
+                (size_t)((pub_cursor - pub_base) >> 20), size);
+        abort();
     }
     if (next > pub_committed) {
         const uintptr_t chunk = 64ULL * 1024;
         uintptr_t target = (next + chunk - 1) & ~(chunk - 1);
         if (target > pub_end) target = pub_end;
         if (mprotect((void*)pub_committed, target - pub_committed, PROT_READ | PROT_WRITE) != 0) {
-            return NULL;
+            fprintf(stderr, "leap: publish arena mprotect failed\n");
+            abort();
         }
         pub_committed = target;
     }
@@ -363,11 +373,17 @@ void leap_allocator_seal_publish_for_fork(void) {
     }
     pub_cursor = aligned;
     pub_sealed = aligned;
-    uintptr_t collapse_to = pub_sealed & ~((2ULL * 1024 * 1024) - 1ULL);
-    if (collapse_to > pub_collapsed) {
-        (void)madvise((void*)pub_collapsed, collapse_to - pub_collapsed, MADV_COLLAPSE);
-        pub_collapsed = collapse_to;
+    // Only collapse 2 MiB chunks allocated wholly within the current epoch (never mapped by live lanes).
+    const uintptr_t huge = 2ULL * 1024 * 1024;
+    uintptr_t collapse_from = (pub_epoch_start + huge - 1ULL) & ~(huge - 1ULL);
+    if (collapse_from < pub_collapsed) collapse_from = pub_collapsed;
+    uintptr_t collapse_to = pub_sealed & ~(huge - 1ULL);
+    if (collapse_to > collapse_from) {
+        if (madvise((void*)collapse_from, collapse_to - collapse_from, MADV_COLLAPSE) == 0) {
+            pub_collapsed = collapse_to;
+        }
     }
+    pub_epoch_start = pub_sealed;
 }
 
 uintptr_t leap_allocator_pub_base(void) {

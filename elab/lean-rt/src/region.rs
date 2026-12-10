@@ -408,6 +408,9 @@ pub struct RegionArena {
     base: usize,
     cap: usize,
     cursor: usize,
+    /// High-water mark of bytes already published to the shared read-only mapping;
+    /// every write through `self.file` must start at or past `published_end` on a 4 KiB boundary.
+    published_end: usize,
 }
 
 impl RegionArena {
@@ -422,7 +425,7 @@ impl RegionArena {
         if register_immutable {
             crate::obj::register_immutable_range(begin, cap);
         }
-        Ok(Self { file, base: begin, cap, cursor: 0 })
+        Ok(Self { file, base: begin, cap, cursor: 0, published_end: 0 })
     }
 
     pub fn open(dir: &std::path::Path, base: usize, cap: usize) -> Result<Self, Error> {
@@ -451,8 +454,14 @@ impl RegionArena {
         let Some((root_rel, _)) = prepare_packed_section(&mut buf, target_base)? else {
             return Ok(None);
         };
+        assert!(
+            self.cursor >= self.published_end && self.cursor % 4096 == 0,
+            "RegionArena::append_section write at {} overlaps published prefix {}",
+            self.cursor, self.published_end
+        );
         self.file.write_all_at(&buf, self.cursor as u64)?;
         self.cursor += aligned;
+        self.published_end = self.cursor;
         Ok(packed_region(target_base, len, root_rel, content))
     }
 
@@ -465,8 +474,14 @@ impl RegionArena {
         let mut buf = vec![0u8; len];
         src.read_exact_at(&mut buf, offset as u64)?;
         let target_base = self.base + self.cursor;
+        assert!(
+            self.cursor >= self.published_end && self.cursor % 4096 == 0,
+            "RegionArena::append_bytes write at {} overlaps published prefix {}",
+            self.cursor, self.published_end
+        );
         self.file.write_all_at(&buf, self.cursor as u64)?;
         self.cursor += aligned;
+        self.published_end = self.cursor;
         // SAFETY: `target_base..target_base+len` lies within our process-lifetime read-only `MAP_SHARED` file mapping
         // and was just populated via `write_all_at`.
         Ok(Some(unsafe { std::slice::from_raw_parts(std::ptr::with_exposed_provenance(target_base), len) }))

@@ -441,10 +441,15 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
     let mut idle: std::collections::BTreeSet<usize> = (0..lanes.count).collect();
     let mut lane_dirty = vec![true; lanes.count];
     let mut lane_externs_len = vec![usize::MAX; lanes.count];
+    let zygote_watch_log = lanes.root.join("write-watch-zygote.jsonl");
+    leap_sys::write_watch::log_header(&zygote_watch_log);
+    let mut next_attempt_id: u64 = 1;
     // In the lane: its index; in the parent: none, with the lane running.
-    let fork = |i: usize, module: usize, kernel: Option<(String, crate::kernel::worker::EndpointId)>, failures: &Failures,
+    let mut fork = |i: usize, module: usize, kernel: Option<(String, crate::kernel::worker::EndpointId)>, failures: &Failures,
                 dirty: &mut bool, externs_stale: bool, oom_before: Option<u64>,
                 running: &mut rustc_hash::FxHashMap<libc::pid_t, LaneProcess>, watch: &mut Watch| -> Option<usize> {
+        let attempt_id = next_attempt_id;
+        next_attempt_id += 1;
         let work = &works[i];
         if *dirty {
             for f in ["active.json", "panic.txt"] { remove_if_present(&work.join(f)).expect("clear a lane's position"); }
@@ -476,14 +481,17 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
         super::memory::collapse_heap();
         lean_rt::obj::seal_for_fork();
         leap_sys::allocator::seal_publish_for_fork();
-        if leap_sys::write_watch::enabled() { lean_rt::ensure_segv_handler(); }
+        if leap_sys::write_watch::enabled() {
+            lean_rt::ensure_segv_handler();
+            leap_sys::write_watch::log_dispatch(&zygote_watch_log, attempt_id, i, &lanes.names[module]);
+        }
         leap_sys::write_watch::before_fork();
         leap_sys::allocator::before_fork();
         match fork_child("a lane") {
             Forked::Child => {
                 // The lane's writes to what it inherited are watched from its first instruction: those of its setup
                 // (phase 0), a fixed number per lane, and those of its module's build, none.
-                leap_sys::write_watch::in_child_reset();
+                leap_sys::write_watch::in_child_reset(attempt_id);
                 leap_sys::write_watch::arm_lane();
                 // Whatever the lane allocates, from here on, in a heap of its own.
                 crate::elab::allocator_after_fork();
@@ -554,9 +562,6 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
         zygote.emit_progress();
         zygote.absorb();
         reap_leaving(&mut leaving, &mut idle);
-        if running.is_empty() && leaving.is_empty() {
-            leap_sys::write_watch::disarm();
-        }
         let mut install_paused = false;
         let mut oom_batch: Option<Option<u64>> = None;
         for round in 0..2 {
@@ -573,9 +578,6 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                     install_paused |= zygote.install(&mut || reap_leaving(&mut leaving, &mut idle));
                 }
                 reap_leaving(&mut leaving, &mut idle);
-        if running.is_empty() && leaving.is_empty() {
-            leap_sys::write_watch::disarm();
-        }
             }
             leap_sys::write_watch::set_phase(3);
             while let Some(&i) = idle.first() {
@@ -610,7 +612,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
         if running.is_empty() && leaving.is_empty() {
             if leap_sys::write_watch::mode().watch_zygote() {
                 eprintln!("[pub-arena] used={:.2} MiB", leap_sys::allocator::pub_used_bytes() as f64 / (1024.0 * 1024.0));
-                leap_sys::write_watch::finish_and_append_jsonl(&lanes.root.join("write-watch-zygote.jsonl"), "zygote");
+                leap_sys::write_watch::finish_and_append_jsonl(&zygote_watch_log, "zygote", "zygote", "normal");
             }
             zygote.emit_progress();
             assert!(idle.is_empty() || zygote.done(), "no lane running and no module ready while some are unpublished");

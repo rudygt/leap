@@ -172,6 +172,12 @@ impl<T: Copy> MapPrefix<T> {
 struct PubChunks<T: Copy> {
     /// Page-sized chunks in `pub_arena` holding post-base zygote entries (`base_len..zygote_len`).
     chunks: Vec<Box<[std::mem::MaybeUninit<T>]>>,
+    /// Number of initialized elements in each chunk (at most `chunk_len`), so aligned epoch padding
+    /// in a chunk is never exposed as initialized `&[T]`.
+    used: Vec<usize>,
+    /// Contiguous allocations for slices larger than `chunk_len`, keyed by `(start - base_len, data)`
+    /// in ascending offset order.
+    oversized: Vec<(usize, Box<[T]>)>,
     chunk_len: usize,
     epoch: u64,
     active: bool,
@@ -179,7 +185,14 @@ struct PubChunks<T: Copy> {
 
 impl<T: Copy> Default for PubChunks<T> {
     fn default() -> Self {
-        Self { chunks: Vec::new(), chunk_len: 0, epoch: 0, active: false }
+        Self {
+            chunks: Vec::new(),
+            used: Vec::new(),
+            oversized: Vec::new(),
+            chunk_len: 0,
+            epoch: 0,
+            active: false,
+        }
     }
 }
 
@@ -322,13 +335,32 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
                 std::mem::forget(old_chunks);
                 pc.chunks = fresh;
             }
+            if pc.oversized.capacity() > 0 {
+                let mut fresh_over = Vec::with_capacity(pc.oversized.len() + 1);
+                let mut old_over = std::mem::take(&mut pc.oversized);
+                fresh_over.extend(old_over.drain(..));
+                std::mem::forget(old_over);
+                pc.oversized = fresh_over;
+            }
             pc.epoch = cur;
+        }
+        if xs.len() > clen {
+            let buf: Box<[T]> = xs.to_vec().into_boxed_slice();
+            if pc.oversized.len() == pc.oversized.capacity() {
+                let mut grown = Vec::with_capacity((pc.oversized.len() * 2).max(4));
+                let mut old = std::mem::take(&mut pc.oversized);
+                grown.extend(old.drain(..));
+                std::mem::forget(old);
+                pc.oversized = grown;
+            }
+            pc.oversized.push((used, buf));
+            return;
         }
         for (k, &x) in xs.iter().enumerate() {
             let idx = used + k;
             let ci = idx / clen;
             let co = idx % clen;
-            if ci == pc.chunks.len() {
+            while pc.chunks.len() <= ci {
                 if pc.chunks.len() == pc.chunks.capacity() {
                     let mut grown = Vec::with_capacity((pc.chunks.len() * 2).max(4));
                     let mut old = std::mem::take(&mut pc.chunks);
@@ -373,23 +405,6 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
     }
 
     #[inline(always)]
-    fn segment_ptr(&self, i: usize) -> (*const T, usize) {
-        if i < self.base_len {
-            (self.base_ptr, i)
-        } else if self.pub_chunks.borrow().active && (crate::allocator::zygote_routing() || i < self.zygote_len) {
-            let pc = self.pub_chunks.borrow();
-            let idx = i - self.base_len;
-            let ci = idx / pc.chunk_len;
-            let co = idx % pc.chunk_len;
-            (pc.chunks[ci].as_ptr().cast::<T>(), co)
-        } else if i < self.zygote_len {
-            (self.zygote_ptr, i - self.base_len)
-        } else {
-            (self.ptr, i - self.zygote_len)
-        }
-    }
-
-    #[inline(always)]
     pub fn get(&self, i: usize) -> Option<&T> {
         if i >= self.len.get() {
             return None;
@@ -418,16 +433,6 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
             let next_used = (used / clen + 1) * clen;
             let next_len = self.base_len + next_used;
             assert!(next_len <= CAP, "mapped array exceeds its capacity of {CAP}");
-            let cur = crate::allocator::publish_epoch();
-            if pc.epoch < cur && !pc.chunks.is_empty() {
-                let _shared = crate::allocator::enter_zygote_shared();
-                let mut old_chunks = std::mem::take(&mut pc.chunks);
-                let mut fresh = Vec::with_capacity(old_chunks.len() + 1);
-                fresh.extend(old_chunks.drain(..));
-                std::mem::forget(old_chunks);
-                pc.chunks = fresh;
-                pc.epoch = cur;
-            }
             self.len.set(next_len);
         }
     }
@@ -445,10 +450,31 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
             let pc = self.pub_chunks.borrow();
             let s = start - self.base_len;
             let e = end - self.base_len;
-            let ci = s / pc.chunk_len;
-            let co = s % pc.chunk_len;
-            assert_eq!((e - 1) / pc.chunk_len, ci, "MapVec::slice_range crosses pub_chunk boundary ({start}..{end})");
-            (pc.chunks[ci].as_ptr().cast::<T>(), co)
+            if !pc.oversized.is_empty() {
+                let pos = pc.oversized.partition_point(|(os, _)| *os <= s);
+                if pos > 0 {
+                    let (os, buf) = &pc.oversized[pos - 1];
+                    if s < os + buf.len() {
+                        assert!(e <= os + buf.len(), "MapVec::slice_range crosses oversized entry ({start}..{end})");
+                        (buf.as_ptr(), s - os)
+                    } else {
+                        let ci = s / pc.chunk_len;
+                        let co = s % pc.chunk_len;
+                        assert_eq!((e - 1) / pc.chunk_len, ci, "MapVec::slice_range crosses pub_chunk boundary ({start}..{end})");
+                        (pc.chunks[ci].as_ptr().cast::<T>(), co)
+                    }
+                } else {
+                    let ci = s / pc.chunk_len;
+                    let co = s % pc.chunk_len;
+                    assert_eq!((e - 1) / pc.chunk_len, ci, "MapVec::slice_range crosses pub_chunk boundary ({start}..{end})");
+                    (pc.chunks[ci].as_ptr().cast::<T>(), co)
+                }
+            } else {
+                let ci = s / pc.chunk_len;
+                let co = s % pc.chunk_len;
+                assert_eq!((e - 1) / pc.chunk_len, ci, "MapVec::slice_range crosses pub_chunk boundary ({start}..{end})");
+                (pc.chunks[ci].as_ptr().cast::<T>(), co)
+            }
         } else if end <= self.zygote_len {
             assert!(start >= self.base_len, "slice crosses MapVec base boundary ({start}..{end}, base={})", self.base_len);
             (self.zygote_ptr, start - self.base_len)
@@ -747,9 +773,13 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
                 let idx = from - self.base_plen;
                 let ci = idx >> 10;
                 let co = idx & 1023;
-                let end = self.zygote_plen - self.base_plen;
-                let chunk_end = ((ci + 1) << 10).min(end);
-                (pp.chunks[ci].as_ptr().cast::<T>(), co, chunk_end - idx)
+                let init_end = pp.used.get(ci).copied().unwrap_or(0);
+                let chunk_end = (ci << 10) + init_end;
+                let end = (self.zygote_plen - self.base_plen).min(chunk_end);
+                if idx >= end {
+                    return &[];
+                }
+                (pp.chunks[ci].as_ptr().cast::<T>(), co, end - idx)
             } else {
                 (self.zygote_ptr, LOCAL_CAP + (from - self.base_plen), self.zygote_plen - from)
             }
@@ -758,9 +788,13 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
             let idx = from - self.base_plen;
             let ci = idx >> 10;
             let co = idx & 1023;
-            let end = plen - self.base_plen;
-            let chunk_end = ((ci + 1) << 10).min(end);
-            (pp.chunks[ci].as_ptr().cast::<T>(), co, chunk_end - idx)
+            let init_end = pp.used.get(ci).copied().unwrap_or(0);
+            let chunk_end = (ci << 10) + init_end;
+            let end = (plen - self.base_plen).min(chunk_end);
+            if idx >= end {
+                return &[];
+            }
+            (pp.chunks[ci].as_ptr().cast::<T>(), co, end - idx)
         } else {
             (self.ptr as *const T, LOCAL_CAP + (from - self.zygote_plen), plen - from)
         };
@@ -816,6 +850,13 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
                 std::mem::forget(old_chunks);
                 pp.chunks = fresh;
             }
+            if pp.used.capacity() > 0 {
+                let mut fresh_used = Vec::with_capacity(pp.used.len() + 1);
+                let old_used = std::mem::take(&mut pp.used);
+                fresh_used.extend_from_slice(&old_used);
+                std::mem::forget(old_used);
+                pp.used = fresh_used;
+            }
             pp.epoch = cur;
         }
         let ci = idx / clen;
@@ -828,9 +869,18 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
                 std::mem::forget(old);
                 pp.chunks = grown;
             }
+            if pp.used.len() == pp.used.capacity() {
+                let mut grown = Vec::with_capacity((pp.used.len() * 2).max(4));
+                let old = std::mem::take(&mut pp.used);
+                grown.extend_from_slice(&old);
+                std::mem::forget(old);
+                pp.used = grown;
+            }
             pp.chunks.push(vec![std::mem::MaybeUninit::uninit(); clen].into_boxed_slice());
+            pp.used.push(0);
         }
         pp.chunks[ci][co].write(x);
+        pp.used[ci] = pp.used[ci].max(co + 1);
     }
 
     /// Append `x` to the persistent segment through `&self`. Sound because the slab is a fixed
@@ -1145,5 +1195,69 @@ mod tests {
         slab.truncate(0);
         slab.release_unused();
         assert_eq!(*slab.at(LOCAL_CAP), 0x123456789);
+    }
+
+    #[test]
+    fn pub_chunks_oversized_slice_and_slab_initialized_extent() {
+        // Test Finding #11: MapVec pub_chunks handles slices longer than chunk_len (e.g. 1,025 u32s).
+        let mut mv = MapVec::<u32>::default();
+        mv.extend_from_slice(&[10, 20, 30]);
+        {
+            let mut pc = mv.pub_chunks.borrow_mut();
+            pc.chunk_len = 1024;
+            pc.active = true;
+            mv.base_ptr = mv.mapping.ptr;
+            mv.base = Some(mv.mapping.clone());
+            mv.base_len = 3;
+            mv.zygote_len = 3;
+        }
+        // Directly exercise `write_pub` + `slice_range` with normal entries before and after an
+        // oversized 1,025-element slice.
+        let s0 = mv.len();
+        mv.write_pub(s0, &[1, 2, 3]);
+        mv.len.set(s0 + 3);
+        let big: Vec<u32> = (0..1025u32).map(|i| i * 3 + 7).collect();
+        let s1 = mv.len();
+        mv.write_pub(s1, &big);
+        mv.len.set(s1 + big.len());
+        let s2 = mv.len();
+        mv.write_pub(s2, &[99, 100]);
+        mv.len.set(s2 + 2);
+        mv.zygote_len = mv.len();
+        assert_eq!(mv.slice_range(0, 3), &[10, 20, 30]);
+        assert_eq!(mv.slice_range(s0, s0 + 3), &[1, 2, 3]);
+        assert_eq!(mv.slice_range(s1, s1 + big.len()), big.as_slice());
+        assert_eq!(mv.slice_range(s1 + 500, s1 + 505), &big[500..505]);
+        assert_eq!(*mv.get(s1 + 1024).unwrap(), big[1024]);
+        assert_eq!(mv.slice_range(s2, s2 + 2), &[99, 100]);
+
+        // Test Finding #10: Slab::persisted_from exposes only initialized elements, not 1,024-aligned padding.
+        const LOCAL_CAP: usize = 64;
+        let mut slab = Slab::<u64, LOCAL_CAP>::new(4096);
+        {
+            let mut pp = slab.pub_persisted.borrow_mut();
+            pp.chunk_len = 1024;
+            pp.active = true;
+        }
+        slab.pub_persisted_active = true;
+        slab.base_plen = 0;
+        // Write 3 entries in chunk 0, then align to 1024, then write 2 entries in chunk 1.
+        for i in 0..3u64 {
+            let p = slab.plen.get();
+            slab.persist_pub(p, 100 + i);
+            slab.plen.set(p + 1);
+        }
+        slab.align_persisted(1024);
+        assert_eq!(slab.plen(), 1024);
+        for i in 0..2u64 {
+            let p = slab.plen.get();
+            slab.persist_pub(p, 200 + i);
+            slab.plen.set(p + 1);
+        }
+        slab.zygote_plen = slab.plen();
+        assert_eq!(slab.persisted_from(0), &[100, 101, 102]);
+        assert_eq!(slab.persisted_from(1), &[101, 102]);
+        assert_eq!(slab.persisted_from(3), &[]);
+        assert_eq!(slab.persisted_from(1024), &[200, 201]);
     }
 }

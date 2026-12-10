@@ -2032,6 +2032,7 @@ impl Exprs {
         let own = PersistedIndex::new(self.nodes.plen());
         let mut base = std::mem::replace(self.pindex.get_mut(), own);
         std::mem::forget(std::mem::take(&mut base.open_hashes));
+        std::mem::forget(base.priv_tail_bits.take());
         self.base_index = Some(base);
         let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
         self.reseat_caches_for_layer();
@@ -2046,6 +2047,7 @@ impl Exprs {
         let own = PersistedIndex::new(self.nodes.plen());
         let mut zygote = std::mem::replace(self.pindex.get_mut(), own);
         std::mem::forget(std::mem::take(&mut zygote.open_hashes));
+        std::mem::forget(zygote.priv_tail_bits.take());
         self.zygote_index = Some(zygote);
         self.reseat_caches_for_layer();
     }
@@ -2239,8 +2241,28 @@ const OPEN_BITS: u32 = 22;
 const OPEN_MIN_BITS: u32 = 12;
 /// The filter in front of all of an index's runs, in bits of the hash.
 const INDEX_BITS: u32 = 26;
-/// Smaller 16 KiB filter for zygote-mode persisted runs (cloned on epoch boundaries in `pub_arena`).
+/// Smaller 16 KiB summary filter built once per group of [`ZYGOTE_GROUP_RUNS`] closed zygote runs.
 const ZYGOTE_INDEX_BITS: u32 = 17;
+const ZYGOTE_GROUP_RUNS: usize = 64;
+
+struct ZygoteRunNode {
+    run: &'static Run,
+    next: Option<&'static ZygoteRunNode>,
+}
+
+struct ZygoteRunGroup {
+    bits: Box<[u64]>,
+    runs: Box<[&'static Run]>,
+    next: Option<&'static ZygoteRunGroup>,
+}
+
+impl ZygoteRunGroup {
+    #[inline]
+    fn may_hold(&self, h: u32) -> bool {
+        let b = (h >> (32 - ZYGOTE_INDEX_BITS)) as usize;
+        self.bits.get(b >> 6).is_some_and(|w| w & (1 << (b & 63)) != 0)
+    }
+}
 
 /// An index of the persisted terms from position `from` of the persistent segment, as runs over consecutive ranges of
 /// positions, the last open. Only the open run is written: it closes once it holds [`OPEN_RUN`] terms, and the closed
@@ -2252,6 +2274,13 @@ struct PersistedIndex {
     /// a single-module lane rarely closes a run, so it avoids allocating and faulting an 8 MiB filter array.
     bits: Box<[u64]>,
     closed: Vec<crate::shared::Shared<Run>>,
+    /// Persistent zygote-mode closed runs: up to `ZYGOTE_GROUP_RUNS - 1` ungrouped runs in an immutable linked
+    /// tail (`O(1)` per epoch), folded into immutable `ZygoteRunGroup`s (one 16 KiB summary filter per 64 runs).
+    zygote_tail: Option<&'static ZygoteRunNode>,
+    zygote_tail_len: usize,
+    zygote_groups: Option<&'static ZygoteRunGroup>,
+    /// Zygote-private accumulator for the current `zygote_tail`'s summary filter (`priv_arena`, forgotten in lanes).
+    priv_tail_bits: Option<Box<[u64]>>,
     open: Run,
     open_hashes: Vec<u32>,
     epoch: u64,
@@ -2262,33 +2291,60 @@ impl PersistedIndex {
         PersistedIndex {
             bits: Box::default(),
             closed: Vec::new(),
+            zygote_tail: None,
+            zygote_tail_len: 0,
+            zygote_groups: None,
+            priv_tail_bits: None,
             open: Run::new(from, OPEN_MIN_BITS),
             open_hashes: Vec::new(),
             epoch: leap_sys::allocator::publish_epoch(),
         }
     }
     fn close_open_run_zygote(&mut self, next_from: usize) {
-        let mut next_bits = if self.bits.is_empty() {
-            vec![0u64; (1 << ZYGOTE_INDEX_BITS) / 64].into_boxed_slice()
-        } else {
-            self.bits.clone()
-        };
-        let shift = 32 - (next_bits.len() * 64).trailing_zeros();
-        for &hh in &self.open_hashes {
-            let b = (hh >> shift) as usize;
-            next_bits[b >> 6] |= 1 << (b & 63);
+        {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            let tail_bits = self.priv_tail_bits.get_or_insert_with(|| {
+                vec![0u64; (1 << ZYGOTE_INDEX_BITS) / 64].into_boxed_slice()
+            });
+            let shift = 32 - ZYGOTE_INDEX_BITS;
+            for &hh in &self.open_hashes {
+                let b = (hh >> shift) as usize;
+                tail_bits[b >> 6] |= 1 << (b & 63);
+            }
+            self.open_hashes.clear();
         }
-        let old_bits = std::mem::replace(&mut self.bits, next_bits);
-        std::mem::forget(old_bits);
-        let old_hashes = std::mem::take(&mut self.open_hashes);
-        std::mem::forget(old_hashes);
         let next_run = Run::new(next_from, OPEN_MIN_BITS);
-        let mut closed_run = crate::shared::Shared::from(std::mem::replace(&mut self.open, next_run));
-        closed_run.freeze();
-        let mut next_closed = self.closed.clone();
-        next_closed.push(closed_run);
-        let old_closed = std::mem::replace(&mut self.closed, next_closed);
-        std::mem::forget(old_closed);
+        let closed_run: &'static Run = Box::leak(Box::new(std::mem::replace(&mut self.open, next_run)));
+        let node: &'static ZygoteRunNode = Box::leak(Box::new(ZygoteRunNode {
+            run: closed_run,
+            next: self.zygote_tail,
+        }));
+        self.zygote_tail = Some(node);
+        self.zygote_tail_len += 1;
+        if self.zygote_tail_len >= ZYGOTE_GROUP_RUNS {
+            let mut runs = Vec::with_capacity(self.zygote_tail_len);
+            let mut cur = self.zygote_tail;
+            while let Some(n) = cur {
+                runs.push(n.run);
+                cur = n.next;
+            }
+            let group_bits: Box<[u64]> = self
+                .priv_tail_bits
+                .as_ref()
+                .expect("priv_tail_bits initialized")
+                .clone();
+            let group: &'static ZygoteRunGroup = Box::leak(Box::new(ZygoteRunGroup {
+                bits: group_bits,
+                runs: runs.into_boxed_slice(),
+                next: self.zygote_groups,
+            }));
+            self.zygote_groups = Some(group);
+            self.zygote_tail = None;
+            self.zygote_tail_len = 0;
+            if let Some(tail_bits) = &mut self.priv_tail_bits {
+                tail_bits.fill(0);
+            }
+        }
     }
     fn ensure_epoch_for_insert(
         &mut self,
@@ -2312,15 +2368,64 @@ impl PersistedIndex {
         } else {
             let next_run = Run::new(self.open.from, OPEN_MIN_BITS);
             let old_open = std::mem::replace(&mut self.open, next_run);
-            let old_hashes = std::mem::take(&mut self.open_hashes);
-            std::mem::forget((old_open, old_hashes));
+            std::mem::forget(old_open);
+            self.open_hashes.clear();
         }
         self.epoch = cur;
         self.open.table.home(h)
     }
+    #[inline]
+    fn find_zygote_closed(&self, h: u32, n: &Node, nodes: &Slab<StoredNode>) -> Option<u32> {
+        let mut cur = self.zygote_tail;
+        while let Some(node) = cur {
+            if let Some(i) = node.run.find(h, n, nodes) {
+                return Some(i);
+            }
+            cur = node.next;
+        }
+        let mut g = self.zygote_groups;
+        while let Some(group) = g {
+            if group.may_hold(h) {
+                for &run in &group.runs {
+                    if let Some(i) = run.find(h, n, nodes) {
+                        return Some(i);
+                    }
+                }
+            }
+            g = group.next;
+        }
+        None
+    }
+    #[inline]
+    fn find_zygote_closed_app(&self, h: u32, f: u32, a: u32, nodes: &Slab<StoredNode>) -> Option<u32> {
+        let mut cur = self.zygote_tail;
+        while let Some(node) = cur {
+            if let Some(i) = node.run.find_app(h, f, a, nodes) {
+                return Some(i);
+            }
+            cur = node.next;
+        }
+        let mut g = self.zygote_groups;
+        while let Some(group) = g {
+            if group.may_hold(h) {
+                for &run in &group.runs {
+                    if let Some(i) = run.find_app(h, f, a, nodes) {
+                        return Some(i);
+                    }
+                }
+            }
+            g = group.next;
+        }
+        None
+    }
     /// The position in the persistent segment of a term of this index equal to `n` (hash `h`).
     #[inline]
     fn find(&self, h: u32, n: &Node, nodes: &Slab<StoredNode>) -> Option<u32> {
+        if (self.zygote_tail.is_some() || self.zygote_groups.is_some())
+            && let Some(i) = self.find_zygote_closed(h, n, nodes)
+        {
+            return Some(i);
+        }
         if !self.closed.is_empty() && self.may_hold(h)
             && let Some(i) = self.closed.iter().find_map(|run| run.find(h, n, nodes))
         {
@@ -2330,6 +2435,11 @@ impl PersistedIndex {
     }
     #[inline]
     fn find_app(&self, h: u32, f: u32, a: u32, nodes: &Slab<StoredNode>) -> Option<u32> {
+        if (self.zygote_tail.is_some() || self.zygote_groups.is_some())
+            && let Some(i) = self.find_zygote_closed_app(h, f, a, nodes)
+        {
+            return Some(i);
+        }
         if !self.closed.is_empty() && self.may_hold(h)
             && let Some(i) = self.closed.iter().find_map(|run| run.find_app(h, f, a, nodes))
         {
@@ -2348,6 +2458,11 @@ impl PersistedIndex {
     /// takes it.
     #[inline]
     fn find_or_slot(&self, h: u32, n: &Node, nodes: &Slab<StoredNode>) -> Result<u32, usize> {
+        if (self.zygote_tail.is_some() || self.zygote_groups.is_some())
+            && let Some(i) = self.find_zygote_closed(h, n, nodes)
+        {
+            return Ok(i);
+        }
         if !self.closed.is_empty() && self.may_hold(h)
             && let Some(i) = self.closed.iter().find_map(|run| run.find(h, n, nodes))
         {
@@ -2358,6 +2473,11 @@ impl PersistedIndex {
     }
     #[inline]
     fn find_or_slot_app(&self, h: u32, f: u32, a: u32, nodes: &Slab<StoredNode>) -> Result<u32, usize> {
+        if (self.zygote_tail.is_some() || self.zygote_groups.is_some())
+            && let Some(i) = self.find_zygote_closed_app(h, f, a, nodes)
+        {
+            return Ok(i);
+        }
         if !self.closed.is_empty() && self.may_hold(h)
             && let Some(i) = self.closed.iter().find_map(|run| run.find_app(h, f, a, nodes))
         {
@@ -2370,8 +2490,11 @@ impl PersistedIndex {
     fn insert(&mut self, slot: usize, h: u32, idx: u32, nodes: &Slab<StoredNode>) {
         let from = self.open.from;
         debug_assert_eq!(self.open_hashes.len(), (idx as usize) - from);
+        {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            self.open_hashes.push(h);
+        }
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
-        self.open_hashes.push(h);
         self.open.table.insert(slot, h, idx - from as u32, self.open_hashes.iter().enumerate().map(|(i, &hh)| (i as u32, hh)));
         self.open.note(h);
         let filter_bits = 32 - self.open.shift;

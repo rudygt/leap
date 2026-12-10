@@ -1335,10 +1335,16 @@ mod lifetime_tests {
         let mut live = View::default();
         live.aliases.insert(Name(1), vec![(Name(3), 0)]);
         let mut views = Views {
-            layers: vec![Some(Box::default()), Some(Box::new(expired)), Some(Box::new(live)), Some(Box::default()), Some(Box::default())],
+            layers: vec![
+                Some(crate::shared::Shared::from(View::default())),
+                Some(crate::shared::Shared::from(expired)),
+                Some(crate::shared::Shared::from(live)),
+                Some(crate::shared::Shared::from(View::default())),
+                Some(crate::shared::Shared::from(View::default())),
+            ],
             bases: FxHashMap::from_iter([(37, 1), (41, 2), (43, 3), (47, 4)]),
-            readers: FxHashMap::from_iter([(10, 1), (11, 2), (12, 3)]),
-            dependency_chains: vec![(1, [43].into()), (2, [43, 37].into()), (3, [43, 47, 41].into())],
+            readers: crate::shared::Shared::from(FxHashMap::from_iter([(10, 1), (11, 2), (12, 3)])),
+            dependency_chains: crate::shared::Shared::from(vec![(1, [43].into()), (2, [43, 37].into()), (3, [43, 47, 41].into())]),
             ..Views::default()
         };
         views.advance(10);

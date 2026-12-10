@@ -503,7 +503,11 @@ impl Names {
         for c in s.split('.') {
             n = self.str(n, c);
         }
-        self.of_map.insert(s.into(), n);
+        let key: Box<str> = {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+            s.into()
+        };
+        self.of_map.insert(key, n);
         n
     }
     #[inline]
