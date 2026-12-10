@@ -60,7 +60,7 @@ pub type Prim<H> = fn(&mut Rt<H>, &[u64]) -> R<u64>;
 
 /// How a call from IR runs a function. (`rc-check` builds call through [`Rt::call`], which checks borrowed arguments.)
 #[cfg_attr(feature = "rc-check", allow(dead_code))]
-enum Entry<H: Host> {
+pub(crate) enum Entry<H: Host> {
     /// Through [`Rt::call`].
     Slow,
     /// From its body.
@@ -907,7 +907,7 @@ pub struct Rt<H: Host> {
     pub uninitialized: FxHashMap<u32, u32>,
     pub(crate) stack: Stack,
     /// By function id, how a call from IR runs it, once known.
-    entry: Vec<Entry<H>>,
+    pub(crate) entry: Vec<Entry<H>>,
     pub host: H,
     /// The externs a primitive implements that the functions run so far call (Lean's `@[extern]` declarations, by
     /// function id), as a compiled program's code references them.
@@ -946,6 +946,7 @@ pub struct Rt<H: Host> {
     pub(crate) background_tasks: Vec<crate::tasks::Completion<H>>,
     /// Native code, once loaded.
     pub(crate) native: Option<Box<crate::native::State>>,
+    pub(crate) jit: Option<Box<crate::jit::Jit>>,
     /// Compiled native code for host-overridden functions and `_redArg` expansions, used by [`Rt::call_ir`].
     pub(crate) fallback_native: FxHashMap<u32, crate::native::NativeFn>,
     /// Prepared code kept across runs ([`Rt::open_prepared`]).
@@ -962,7 +963,7 @@ pub struct Rt<H: Host> {
 
 impl<H: Host> Rt<H> {
     pub fn new(host: H) -> Self {
-        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Vec::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None }
+        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Vec::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, jit: crate::jit::Jit::from_env::<H>(), fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None }
     }
 
     /// Replace the temporary cold-load name hash map with a compact imported `FunctionIndex` and trim slack.
@@ -1385,6 +1386,26 @@ impl<H: Host> Rt<H> {
     /// Call `f` from native code, as the interpreter's `invoke` calls a primitive whose entry is resolved.
     #[inline]
     pub(crate) fn call_from_native(&mut self, f: u32, args: &[u64]) -> R<u64> {
+        #[cfg(not(feature = "rc-check"))]
+        if !self.trace && self.profile.is_none() {
+            match self.entry[f as usize] {
+                Entry::Native(n) => return self.call_native(n, args),
+                Entry::Ir(p) => {
+                    if self.jit.is_some()
+                        && let Some(n) = self.maybe_jit_compile(f, p)
+                    {
+                        return self.call_native(n, args);
+                    }
+                    return self.enter(f, p, args);
+                }
+                Entry::Const(v) => return Ok(v),
+                Entry::ConstShared(v) => {
+                    unsafe { Ref::from_word(v) }.retain_n(1);
+                    return Ok(v);
+                }
+                _ => {}
+            }
+        }
         #[cfg(not(feature = "rc-check"))]
         if let Entry::Prim(pf, mut owned) = self.entry[f as usize]
             && !self.trace && self.profile.is_none()
@@ -2186,6 +2207,12 @@ impl<H: Host> Rt<H> {
 
     /// Run `f`'s flattened body on arguments `args`, in a new frame.
     fn enter(&mut self, f: u32, code: &'static Prog, args: &[u64]) -> R<u64> {
+        #[cfg(not(feature = "rc-check"))]
+        if !self.trace && self.jit.is_some()
+            && let Some(n) = self.maybe_jit_compile(f, code)
+        {
+            return self.call_native(n, args);
+        }
         let base = self.frames.len();
         let fp = self.stack.frame(code, 0)?;
         for (i, &a) in args.iter().enumerate() {
@@ -2369,6 +2396,11 @@ impl<H: Host> Rt<H> {
         // SAFETY: `g` is a registered function id in `self.entry`.
         match unsafe { *self.entry.get_unchecked(g as usize) } {
             Entry::Ir(p) if !self.trace => {
+                if self.jit.is_some()
+                    && let Some(n) = self.maybe_jit_compile(g, p)
+                {
+                    return unsafe { with_vals(fp, a, |vs| self.call_native(n, vs)) };
+                }
                 if let Some(pr) = &mut self.profile { pr.call(&self.frames); }
                 let nfp = self.stack.frame(p, 0)?;
                 for (i, &y) in a.iter().enumerate() {
