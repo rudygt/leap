@@ -312,3 +312,59 @@ lean_rt::prim! {
         Ok(false)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elab::lean_meta::lend::Lend;
+    use lean_rt::images::Images;
+    use lean_rt::typed::Value;
+    use std::path::PathBuf;
+
+    #[test]
+    #[ignore = "requires LEAP_LEAN_PATH and the Batteries build in LEAP_VERIFY_LIB"]
+    fn linter_traversal_uses_the_loaded_helper() {
+        std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| {
+            use crate::elab::lean_meta as layer;
+            const HELPER: &str = "Batteries.Linter.UnnecessarySeqFocus.markUsedTactics";
+            const WRAPPER: &str = "Batteries.Linter.UnnecessarySeqFocus.markUsedTacticsList";
+            let root = PathBuf::from(std::env::var_os("LEAP_VERIFY_LIB").unwrap());
+            let images = Images::new(vec![root]);
+            let ir = images.find_ir("Batteries.Linter.UnnecessarySeqFocus").unwrap().unwrap();
+            let entries = Images::entries(ir.root(), "Lean.IR.declMapExt").unwrap()
+                .downcast::<lean_rt::view::Array<lean::IrDecl>>().unwrap();
+
+            layer::set_imports(&["Lean".into()]);
+            let mut meta = layer::Meta::<crate::meta::Meta>::load().expect("meta image");
+            let mut elab = crate::elab::Elab::new(crate::meta::Meta::new(
+                crate::env::Store::empty(), crate::env::Env::new(Vec::new()), crate::info::Info::default(),
+            ));
+            meta.rt.with_test_elab(&mut elab, |rt| {
+                for decl in entries.iter() {
+                    rt.add_ir_decl(decl);
+                }
+                let wrapper = rt.find_str(WRAPPER).unwrap();
+                let helper = rt.find_str(HELPER).unwrap();
+                let env = env::environment(rt, crate::name::Name::ANON).unwrap().into_obj();
+                let hole = Obj::<lean::InfoTree>::hole(Obj::<lean::Name>::of_str("goal"));
+                let trees = layer::state::pa_push(layer::state::pa_empty(), hole);
+                let empty = Obj::<lean::HashMapRaw<Any, Any>>::new(
+                    Obj::small(0), Obj::array_of((0..8).map(|_| Obj::<lean::AssocList<_, _>>::nil())),
+                );
+                let state = Obj::new_cell(empty.erase());
+                let args = || vec![Value::Obj(env.clone()), Value::Obj(trees.clone().erase()),
+                                   Value::Obj(state.clone()), Value::Scalar(0)];
+                rt.call_values(wrapper, args()).unwrap();
+                let src = rt.fns[helper as usize].head.as_ref().unwrap().source().unwrap();
+                let lean::IrDeclView::Fdecl(f) = src.view() else { panic!("expected a helper definition") };
+                let replacement = Obj::<lean::IrDecl>::fdecl(
+                    f.f().to_owned(), f.xs().to_owned(), f.type_().to_owned(),
+                    Obj::<lean::IrFnBody>::unreachable(), f.info().to_owned(),
+                );
+                rt.replace_ir_decl(replacement.borrow());
+                let error = rt.call_values(wrapper, args()).err().expect("the changed helper must run");
+                assert!(error.0.contains(HELPER), "{}", error.0);
+            });
+        }).unwrap().join().unwrap();
+    }
+}
