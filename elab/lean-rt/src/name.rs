@@ -580,4 +580,53 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn quick_cmp_and_hash_match_reference_on_hash_collisions() {
+        use std::cmp::Ordering;
+        fn ref_cmp_aux(a: Ref<'_, Name>, b: Ref<'_, Name>) -> Ordering {
+            match (a.view(), b.view()) {
+                (NameView::Anonymous, NameView::Anonymous) => Ordering::Equal,
+                (NameView::Anonymous, _) => Ordering::Less,
+                (_, NameView::Anonymous) => Ordering::Greater,
+                (NameView::Num(x), NameView::Num(y)) => nat_cmp(x.i(), y.i()).then_with(|| ref_cmp_aux(x.pre(), y.pre())),
+                (NameView::Num(_), NameView::Str(_)) => Ordering::Less,
+                (NameView::Str(_), NameView::Num(_)) => Ordering::Greater,
+                (NameView::Str(x), NameView::Str(y)) => x.str().bytes().cmp(y.str().bytes()).then_with(|| ref_cmp_aux(x.pre(), y.pre())),
+            }
+        }
+        fn ref_hash(n: Ref<'_, Name>) -> u64 {
+            match n.view() {
+                NameView::Anonymous => 1723,
+                NameView::Str(x) => x.hash(),
+                NameView::Num(x) => x.hash(),
+            }
+        }
+        let anon = Obj::<Name>::anonymous_impl();
+        let big = num_node(anon.clone(), Obj::<Nat>::of_big(num_bigint::BigInt::from(1u64) << 96));
+        let h_anon = 1723u64;
+        let collide_anon_str = Obj::<Name>::str_impl(h_anon, anon.clone(), Obj::<Str>::string_of("α"));
+        let collide_anon_num = Obj::<Name>::num_impl(h_anon, anon.clone(), Obj::<Nat>::of_u64(0));
+        let base = mk_str(mk_num(anon.clone(), 17), "a");
+        let h = hash(base.borrow());
+        let same_copy = mk_str(mk_num(anon.clone(), 17), "a");
+        let diff_pre = Obj::<Name>::str_impl(h, mk_num(anon.clone(), 18), Obj::<Str>::string_of("a"));
+        let diff_str = Obj::<Name>::str_impl(h, mk_num(anon.clone(), 17), Obj::<Str>::string_of("b"));
+        let diff_utf8 = Obj::<Name>::str_impl(h, mk_num(anon.clone(), 17), Obj::<Str>::string_of("β"));
+        let diff_tag = Obj::<Name>::num_impl(h, mk_num(anon.clone(), 17), Obj::<Nat>::of_u64(1));
+        let diff_big = Obj::<Name>::num_impl(h, mk_num(anon.clone(), 17), Obj::<Nat>::of_big(num_bigint::BigInt::from(1u64) << 80));
+        let names = [anon, big, collide_anon_str, collide_anon_num, base, same_copy, diff_pre, diff_str, diff_utf8, diff_tag, diff_big];
+        for n in &names {
+            assert_eq!(hash(n.borrow()), ref_hash(n.borrow()));
+        }
+        for (i, a) in names.iter().enumerate() {
+            for (j, b) in names.iter().enumerate() {
+                let expected = ref_hash(a.borrow()).cmp(&ref_hash(b.borrow())).then_with(|| ref_cmp_aux(a.borrow(), b.borrow()));
+                assert_eq!(quick_cmp(a.borrow(), b.borrow()), expected, "quick_cmp ({i}, {j})");
+                if hash(a.borrow()) == hash(b.borrow()) {
+                    assert_eq!(quick_cmp_same_hash(a.borrow(), b.borrow()), ref_cmp_aux(a.borrow(), b.borrow()), "same_hash ({i}, {j})");
+                }
+            }
+        }
+    }
 }

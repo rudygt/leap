@@ -22,10 +22,11 @@ use lean_rt::views::{self as lean, ExprView};
 
 type H<C> = MetaHost<C>;
 
-/// Reducibility queries of one immutable Lean environment.
+/// Reducibility queries of one Lean environment at a fixed extension-state stamp.
 #[derive(Default)]
 pub(super) struct Reducibility {
     env: Option<Obj>,
+    stamp: Option<super::env::BuiltStateStamp>,
     values: lean_rt::name::NameMap<u64>,
     projections: lean_rt::name::NameMap<Obj<Opt<Any>>>,
 }
@@ -33,14 +34,20 @@ pub(super) struct Reducibility {
 impl Reducibility {
     pub fn clear(&mut self) {
         self.env = None;
+        self.stamp = None;
         self.values.clear();
         self.projections.clear();
     }
-    fn at(&mut self, env: Ref<'_>) {
-        if self.env.as_ref().is_none_or(|e| !e.borrow().same(env)) {
-            self.clear();
-            self.env = Some(env.to_owned());
-        }
+}
+
+fn reducibility_at<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>) {
+    let valid = rt.host.reducibility.env.as_ref().is_some_and(|e| e.borrow().same(env))
+        && super::env::same_built_state_opt(rt, env, rt.host.reducibility.stamp.as_ref());
+    if !valid {
+        let stamp = super::env::try_built_state_stamp(rt, env);
+        rt.host.reducibility.clear();
+        rt.host.reducibility.env = Some(env.to_owned());
+        rt.host.reducibility.stamp = stamp;
     }
 }
 
@@ -812,7 +819,10 @@ fn whnf_head<'a, C: Core>(rt: &mut Rt<H<C>>, term: Ref<'a, lean::Expr>) -> R<(bo
 /// Fast path for `whnf` when the head is guaranteed not to reduce at transparency `mode`, avoiding
 /// `m.enter` / `sync_context` / `to_expr` / `leave` while still enforcing recursion depth and heartbeats.
 fn whnf_unchanged<C: Core>(rt: &mut Rt<H<C>>, term: Ref<'_, lean::Expr>, m: MetaRefs<'_>, mode: u8) -> R<Option<Obj<IoResult<lean::Expr>>>> {
-    if m.cctx.diag() || m.ctx.custom_can_unfold_predicate().get().is_some() {
+    if m.cctx.diag()
+        || m.ctx.custom_can_unfold_predicate().get().is_some()
+        || m.ctx.keyed_config().config().can_unfold_predicate_config() != 0
+    {
         return Ok(None);
     }
     let (is_app, head) = whnf_head(rt, term)?;
@@ -860,14 +870,27 @@ fn whnf_unchanged<C: Core>(rt: &mut Rt<H<C>>, term: Ref<'_, lean::Expr>, m: Meta
                         } else if matches!(mode, 3 | 5) && is_app && meta.info().projections.get(&native).is_some_and(|p| p.from_class) {
                             false
                         } else {
-                            let env = env_opt.expect("env cloned for DefnInfo");
-                            let status = reducibility_status_cached(rt, env.borrow(), name)?;
-                            match mode {
-                                1 => status == 2,
-                                2 => status != 0,
-                                3 => status != 0 && status != 4,
-                                5 => !matches!(status, 0 | 3 | 4),
-                                _ => false,
+                            use crate::info::Red;
+                            let red = meta.info().red(native);
+                            let native_unfolds = match mode {
+                                1 => red != Red::Irreducible,
+                                2 => red == Red::Reducible,
+                                3 => matches!(red, Red::Reducible | Red::InstanceReducible),
+                                5 => matches!(red, Red::Reducible | Red::InstanceReducible | Red::ImplicitReducible),
+                                _ => true,
+                            };
+                            if native_unfolds {
+                                false
+                            } else {
+                                let env = env_opt.expect("env cloned for DefnInfo");
+                                let status = reducibility_status_cached(rt, env.borrow(), name)?;
+                                match mode {
+                                    1 => status == 2,
+                                    2 => status != 0,
+                                    3 => status != 0 && status != 4,
+                                    5 => !matches!(status, 0 | 3 | 4),
+                                    _ => false,
+                                }
                             }
                         }
                     }
@@ -1142,7 +1165,9 @@ pub(super) fn discr_step_unchanged<C: Core>(rt: &mut Rt<H<C>>, e: Ref<'_, lean::
     match e.view(rt)? {
         ExprView::Sort(_) | ExprView::Lam(_) | ExprView::ForallE(_) | ExprView::Lit(_) => Ok(true),
         ExprView::Const(_) | ExprView::App(_) if !m.core_ctx.diag() => {
-            if m.ctx.custom_can_unfold_predicate().get().is_some() {
+            if m.ctx.custom_can_unfold_predicate().get().is_some()
+                || m.ctx.keyed_config().config().can_unfold_predicate_config() != 0
+            {
                 return Ok(false);
             }
             let mode = m.ctx.keyed_config().config().transparency();
@@ -1164,11 +1189,16 @@ pub(super) fn discr_step_unchanged<C: Core>(rt: &mut Rt<H<C>>, e: Ref<'_, lean::
                     let native = super::syntax::native_name_ref(&mut rt.host, name.borrow());
                     let meta = &rt.elab().m;
                     let imported = meta.env().index_of(native).is_some_and(|i| i < meta.env().imported_len());
-                    if !imported || meta.info().matchers.contains_key(&native) || meta.info().aux_recursors.contains(&native) {
+                    if !imported || meta.is_hidden(native) || meta.info().matchers.contains_key(&native) || meta.info().aux_recursors.contains(&native) {
                         return Ok(false);
                     }
                     if mode == 4 {
                         return Ok(true);
+                    }
+                    use crate::info::Red;
+                    let red = meta.info().red(native);
+                    if (mode == 2 && red == Red::Reducible) || (mode == 1 && red != Red::Irreducible) {
+                        return Ok(false);
                     }
                     let status = reducibility_status_cached(rt, env.borrow(), name.borrow())?;
                     Ok(match mode {
@@ -3472,7 +3502,7 @@ lean_rt::prim! {
 
 /// Cached `getReducibilityStatusCore (env) (name)` in `rt.host.reducibility`, avoiding interpreter dispatch on hit.
 pub(super) fn reducibility_status_cached<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, name: Ref<'_, lean::Name>) -> R<u8> {
-    rt.host.reducibility.at(env);
+    reducibility_at(rt, env);
     if let Some(&value) = rt.host.reducibility.values.get(&lean_rt::name::NameRef(name)) {
         return Ok(value as u8);
     }
@@ -3481,7 +3511,7 @@ pub(super) fn reducibility_status_cached<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_
 
 /// Cached `getProjectionFnInfo? (env) (name)` (isSome check) in `rt.host.reducibility`, avoiding dispatch on hit.
 pub(super) fn is_projection_fn_cached<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, name: Ref<'_, lean::Name>) -> R<bool> {
-    rt.host.reducibility.at(env);
+    reducibility_at(rt, env);
     if let Some(value) = rt.host.reducibility.projections.get(&lean_rt::name::NameRef(name)) {
         return Ok(value.borrow().get().is_some());
     }
@@ -3491,11 +3521,12 @@ pub(super) fn is_projection_fn_cached<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, 
 lean_rt::prim! {
     /// Memoize `getReducibilityStatusCore (env) (declName)` in the caller's environment.
     fn reducibility_status[C: Core](rt: H<C>) for lean_rt::overrides::GetReducibilityStatusCore => (env, name) -> u8 {
-        rt.host.reducibility.at(env.borrow());
+        reducibility_at(rt, env.borrow());
         if let Some(&value) = rt.host.reducibility.values.get(&lean_rt::name::NameRef(name.borrow())) {
             return Ok(value as u8);
         }
-        let value: u8 = rt.fallback_fn((env, name.clone()))?;
+        let value: u8 = rt.fallback_fn((env.clone(), name.clone()))?;
+        reducibility_at(rt, env.borrow());
         rt.host.reducibility.values.insert(lean_rt::name::NameKey::from_owned(name), value as u64);
         Ok(value)
     }
@@ -3521,14 +3552,14 @@ fn can_unfold_default_of<C: Core>(rt: &mut Rt<H<C>>, cfg: Ref<'_, lean::MetaConf
     })
 }
 
-/// Projection metadata is immutable for a supplied environment, including negative queries.
+/// Projection metadata for a supplied environment at its current extension-state stamp, including negative queries.
 fn projection_info_of<C: Core>(rt: &mut Rt<H<C>>, env: Obj<Any>, name: Obj<lean::Name>) -> R<Obj<Opt<Any>>> {
-    rt.host.reducibility.at(env.borrow());
+    reducibility_at(rt, env.borrow());
     if let Some(value) = rt.host.reducibility.projections.get(&lean_rt::name::NameRef(name.borrow())) {
         return Ok(value.clone());
     }
     let value: Obj<Opt<Any>> = rt.fallback_fn((env.clone(), name.clone()))?;
-    rt.host.reducibility.at(env.borrow());
+    reducibility_at(rt, env.borrow());
     rt.host.reducibility.projections.insert(lean_rt::name::NameKey::from_owned(name), value.clone());
     Ok(value)
 }
@@ -4770,6 +4801,128 @@ mod expression_tests {
                         expected_head = expected;
                     }
                 }
+            });
+        }).unwrap().join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
+    fn whnf_unchanged_respects_at_matcher_and_reducibility_updates() {
+        std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| {
+            type Native = crate::meta::Meta;
+            use super::super::metam::testing;
+            super::super::set_imports(&["Lean".into()]);
+            let mut layer = super::super::Meta::<Native>::load().expect("meta image");
+            let mut st = crate::env::Store::empty();
+            let prop = st.prop();
+            let zero_name = st.names.of("Zero.zero");
+            let pat_name = st.names.of("Test.matchPatDef");
+            let red_name = st.names.of("Test.redTargetDef");
+            let def = |name| crate::env::Const {
+                name,
+                lparams: Vec::new(),
+                ty: prop,
+                unsafe_: false,
+                kind: crate::env::Kind::Def {
+                    value: prop,
+                    hints: crate::env::Hints::Regular(1),
+                    all: crate::env::Block::Alone,
+                    partial: false,
+                },
+            };
+            // Imported definitions (index < imported_len), matching the `whnf_unchanged` fast path.
+            let native_env = crate::env::Env::new(vec![def(zero_name), def(pat_name), def(red_name)]);
+            let mut info = crate::info::Info::default();
+            info.match_patterns.insert(pat_name);
+            let mut elab = crate::elab::Elab::new(Native::new(st, native_env, info));
+            let zero_expr = elab.m.st().cnst(zero_name, &[]);
+            let pat_expr = elab.m.st().cnst(pat_name, &[]);
+            let red_expr = elab.m.st().cnst(red_name, &[]);
+            let prop_expr = elab.m.st().prop();
+            let module = elab.module;
+
+            layer.rt.with_test_elab(&mut elab, |rt| {
+                let context = lean_rt::calls::meta_context_default(rt).unwrap();
+                let reference = testing::meta_state(rt, &[]);
+                let core_ctx = testing::core_context(rt, 1000);
+                let env = super::super::env::environment(rt, module).unwrap().into_obj();
+                let core_state = testing::core_state(rt, env.clone());
+                let prop_lean = lean_expr(&mut rt.host, prop_expr);
+
+                // 1. `canUnfoldPredicateConfig == .atMatcher` must bypass `whnf_unchanged` and unfold
+                //    `Zero.zero` and `@[match_pattern]` definitions even at `.reducible`/`.instances`/`.none`.
+                for mode in [2u8, 3u8, 4u8] {
+                    let keyed_default = lean_rt::calls::config_set_transparency(rt, mode, context.borrow().keyed_config().to_owned()).unwrap();
+                    let mut cfg_at = keyed_default.borrow().config().to_owned().into_mut();
+                    cfg_at.set_can_unfold_predicate_config(1);
+                    let mut keyed_at = keyed_default.clone().into_mut();
+                    keyed_at.set_config(cfg_at.into_obj());
+                    keyed_at.set_key(keyed_default.borrow().key() | (1u64 << 23));
+                    let keyed_at = keyed_at.into_obj();
+
+                    let mut ctx_default = context.clone().into_mut();
+                    ctx_default.set_keyed_config(keyed_default);
+                    let ctx_default = ctx_default.into_obj();
+
+                    let mut ctx_at = context.clone().into_mut();
+                    ctx_at.set_keyed_config(keyed_at);
+                    let ctx_at = ctx_at.into_obj();
+
+                    let m_default = MetaRefs::of(&ctx_default, &reference, &core_ctx, &core_state);
+                    let m_at = MetaRefs::of(&ctx_at, &reference, &core_ctx, &core_state);
+                    for term in [zero_expr, pat_expr] {
+                        let term_lean = lean_expr(&mut rt.host, term);
+                        // Without `.atMatcher`, semireducible defs stay unreduced.
+                        let unreduced = whnf_of(rt, term_lean.borrow(), m_default).unwrap().into_result().ok().expect("whnf ok");
+                        assert!(terms::eq(rt, unreduced.borrow(), term_lean.borrow(), false).unwrap(), "default mode {mode}");
+                        // With `.atMatcher`, `whnf_unchanged` must return `None` and `whnf_of` / `whnf_fixed_of` must unfold.
+                        assert!(whnf_unchanged(rt, term_lean.borrow(), m_at, mode).unwrap().is_none(), "atMatcher whnf_unchanged mode {mode}");
+                        let meta_args = super::super::metam::MetaArgs {
+                            ctx: ctx_at.borrow(), state: reference.borrow(), core_ctx: core_ctx.borrow(), core_state: core_state.borrow(),
+                        };
+                        assert!(!discr_step_unchanged(rt, term_lean.borrow(), meta_args).unwrap(), "atMatcher discr_step_unchanged mode {mode}");
+                        let unfolded = whnf_of(rt, term_lean.borrow(), m_at).unwrap().into_result().ok().expect("whnf ok");
+                        assert!(terms::eq(rt, unfolded.borrow(), prop_lean.borrow(), false).unwrap(), "atMatcher whnf_of mode {mode}");
+                        if mode == 2 {
+                            let unfolded_r = whnf_fixed_of::<Native, 2>(rt, term_lean.borrow(), m_at).unwrap().into_result().ok().expect("whnf ok");
+                            assert!(terms::eq(rt, unfolded_r.borrow(), prop_lean.borrow(), false).unwrap(), "atMatcher whnfR");
+                        } else if mode == 3 {
+                            let unfolded_i = whnf_fixed_of::<Native, 3>(rt, term_lean.borrow(), m_at).unwrap().into_result().ok().expect("whnf ok");
+                            assert!(terms::eq(rt, unfolded_i.borrow(), prop_lean.borrow(), false).unwrap(), "atMatcher whnfI");
+                        }
+                    }
+                }
+
+                // 2. Native `info.red` override (e.g. `in_equation_view`) must bypass `whnf_unchanged`.
+                let red_lean = lean_expr(&mut rt.host, red_expr);
+                let red_name_lean = super::super::syntax::lean_name_owned(&mut rt.host, red_name);
+                let m_base = MetaRefs::of(&context, &reference, &core_ctx, &core_state);
+                assert_eq!(reducibility_status_cached(rt, env.borrow(), red_name_lean.borrow()).unwrap(), 1);
+                let unreduced = whnf_fixed_of::<Native, 2>(rt, red_lean.borrow(), m_base).unwrap().into_result().ok().expect("whnf ok");
+                assert!(terms::eq(rt, unreduced.borrow(), red_lean.borrow(), false).unwrap());
+
+                rt.elab().m.info_mut().red.insert(red_name, crate::info::Red::Reducible);
+                assert!(whnf_unchanged(rt, red_lean.borrow(), m_base, 2).unwrap().is_none());
+                let unfolded = whnf_fixed_of::<Native, 2>(rt, red_lean.borrow(), m_base).unwrap().into_result().ok().expect("whnf ok");
+                assert!(terms::eq(rt, unfolded.borrow(), prop_lean.borrow(), false).unwrap());
+                rt.elab().m.info_mut().red.remove(&red_name);
+
+                // 3. In-place extension state updates on the same `env` pointer (logged records / `BuiltStateStamp`)
+                //    must invalidate `rt.host.reducibility`.
+                assert_eq!(reducibility_status_cached(rt, env.borrow(), red_name_lean.borrow()).unwrap(), 1);
+                let env_addr = env.borrow().addr();
+                let mod_str = rt.elab().m.st_ref().names.display(module).to_string();
+                super::super::log_record(|| mod_str.clone(), &crate::record::Record::Reducibility {
+                    name: red_name,
+                    status: "reducible".to_string(),
+                    scope: None,
+                }, 0);
+                assert_eq!(env.borrow().addr(), env_addr);
+                assert_eq!(reducibility_status_cached(rt, env.borrow(), red_name_lean.borrow()).unwrap(), 0);
+
+                rt.host.reducibility.clear();
+                rt.host.sync.end_declaration();
+                rt.host.hs.end_declaration();
             });
         }).unwrap().join().unwrap();
     }

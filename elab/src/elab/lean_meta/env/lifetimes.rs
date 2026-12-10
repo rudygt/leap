@@ -157,13 +157,23 @@ pub(in crate::elab::lean_meta) fn scoped_prefixes<C: Core>(rt: &mut Rt<H<C>>, e:
         "Lean.Meta.instanceExtension",
         "Lean.Meta.Grind.grindExt",
     ];
+    let mut id_to_image: Vec<Option<usize>> = Vec::new();
+    for (&name, &image) in &images {
+        if let Some(id) = modules.index(name) {
+            let idx = id as usize;
+            if idx >= id_to_image.len() { id_to_image.resize(idx + 1, None); }
+            id_to_image[idx] = Some(image);
+        }
+    }
+    let limit = id_to_image.len();
+    let dep_vis = modules.dep_visibility(limit);
+    let mut prefix_cache = crate::modules::LegacyPrefixCache::new(modules.len(), limit);
+    let is_image = |x: u32| id_to_image.get(x as usize).copied().flatten().is_some();
     let full_chains: Vec<Vec<(usize, bool)>> = targets.iter().map(|&target| {
-        let visible = modules.visible(target);
-        modules.import_order(target, &visible).into_iter().filter(|&(module, _)| module != modules.name(target))
-            .map_while(|(module, private)| {
-                let &image = images.get(&module)?;
-                Some((image, private))
-            }).collect()
+        modules.dep_import_prefix(target, &dep_vis, limit, &is_image, &mut prefix_cache)
+            .into_iter()
+            .map(|(id, private)| (id_to_image[id as usize].expect("image index"), private))
+            .collect()
     }).collect();
     let parser_chains: Vec<Vec<(usize, bool)>> = if rt.host.exts.unwarmable_parser_images.is_empty() {
         Vec::new()
@@ -358,30 +368,50 @@ pub(in crate::elab::lean_meta) fn parser_decode_cover_targets<C: Core>(
         Some((native, image))
     }).collect();
     let modules = e.m.modules.as_ref().expect("the build's modules");
+    let mut present_mods: Vec<(u32, usize)> = images.iter()
+        .filter_map(|(&name, &img)| Some((modules.index(name)?, img)))
+        .collect();
+    present_mods.sort_unstable_by_key(|&(id, _)| id);
+    let limit = present_mods.last().map_or(0, |&(id, _)| id as usize + 1);
+    let dep_vis = modules.dep_visibility(limit);
+    // Group targets by identical dependency visibility bitset so we evaluate each distinct closure once.
     let mut counts: FxHashMap<usize, usize> = FxHashMap::default();
-    let mut target_images: Vec<Vec<usize>> = Vec::with_capacity(targets.len());
-    for &target in targets {
-        let visible = modules.visible(target);
-        let mut imgs = Vec::new();
-        for (module, _) in modules.import_order(target, &visible) {
-            if let Some(&img) = images.get(&module) {
-                *counts.entry(img).or_default() += 1;
-                imgs.push(img);
+    let mut groups: FxHashMap<&[u64], (usize, usize, Vec<usize>)> = FxHashMap::default();
+    for (i, &target) in targets.iter().enumerate() {
+        let (vis_bits, _) = dep_vis.slices(target);
+        if let Some((last_idx, group_count, _)) = groups.get_mut(vis_bits) {
+            *last_idx = i;
+            *group_count += 1;
+        } else {
+            let mut imgs = Vec::new();
+            for &(id, img) in &present_mods {
+                let idx = id as usize;
+                if (vis_bits[idx >> 6] & (1u64 << (idx & 63))) != 0 {
+                    imgs.push(img);
+                }
             }
+            groups.insert(vis_bits, (i, 1, imgs));
         }
-        target_images.push(imgs);
     }
+    let mut unique: Vec<(usize, Vec<usize>)> = Vec::with_capacity(groups.len());
+    for (_, (last_idx, group_count, imgs)) in groups {
+        for &img in &imgs {
+            *counts.entry(img).or_default() += group_count;
+        }
+        unique.push((last_idx, imgs));
+    }
+    unique.sort_unstable_by_key(|&(last_idx, _)| last_idx);
     let mut uncovered: FxHashSet<usize> = counts.into_iter().filter_map(|(img, c)| (c >= 2).then_some(img)).collect();
     const MAX_COVER: usize = 8;
     let mut cover = Vec::new();
     while !uncovered.is_empty() && cover.len() < MAX_COVER {
-        let Some((best_idx, best_gain)) = target_images.iter().enumerate()
-            .map(|(i, imgs)| (i, imgs.iter().filter(|img| uncovered.contains(img)).count()))
-            .max_by_key(|&(_, gain)| gain)
+        let Some((_, best_idx, best_gain, best_u)) = unique.iter().enumerate()
+            .map(|(u, &(last_idx, ref imgs))| (last_idx, last_idx, imgs.iter().filter(|img| uncovered.contains(img)).count(), u))
+            .max_by_key(|&(last_idx, _, gain, _)| (gain, last_idx))
         else { break };
         if best_gain == 0 { break; }
         cover.push(targets[best_idx]);
-        for img in &target_images[best_idx] {
+        for img in &unique[best_u].1 {
             uncovered.remove(img);
         }
     }

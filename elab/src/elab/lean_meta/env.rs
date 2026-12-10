@@ -6846,6 +6846,40 @@ pub(super) fn same_built_state<C: Core>(rt: &Rt<H<C>>, env: Ref<'_>, stamp: &Bui
     Ok(realize::same_version_states(rt, v, &stamp.version))
 }
 
+/// `BuiltStateStamp` for an engine environment, or `None` for a pure Lean environment whose extension array is immutable.
+pub(super) fn try_built_state_stamp<C: Core>(rt: &Rt<H<C>>, env: Ref<'_>) -> Option<BuiltStateStamp> {
+    let checked = Env::resolve(rt, env).ok()?;
+    let v = checked.exts().external::<Version>()?.get().index;
+    let exts = &rt.host.exts;
+    Some(BuiltStateStamp {
+        base: exts.base.clone(),
+        version: realize::version_states(rt, v),
+        scope_log: Shared::identity(&exts.scope_log),
+        applied: Shared::identity(&exts.applied),
+        record_revision: super::record_revision(),
+        import_states_len: exts.import_states.len(),
+        active_realization: exts.realizations.active,
+    })
+}
+
+/// Whether `env` still has the same built extension state as `stamp` (`None` matches pure Lean environments).
+pub(super) fn same_built_state_opt<C: Core>(rt: &Rt<H<C>>, env: Ref<'_>, stamp: Option<&BuiltStateStamp>) -> bool {
+    let Some(stamp) = stamp else { return true };
+    let exts = &rt.host.exts;
+    if !exts.base.ptr_eq(&stamp.base)
+        || !stamp.scope_log.is(&exts.scope_log)
+        || !stamp.applied.is(&exts.applied)
+        || stamp.record_revision != super::record_revision()
+        || stamp.import_states_len != exts.import_states.len()
+        || exts.realizations.active != stamp.active_realization
+    {
+        return false;
+    }
+    let Ok(checked) = Env::resolve(rt, env) else { return false };
+    let Some(v) = checked.exts().external::<Version>().map(|v| v.get().index) else { return false };
+    realize::same_version_states(rt, v, &stamp.version)
+}
+
 /// The extension index of a `PersistentEnvExtension` (its embedded `EnvExtension` at field 0).
 pub(super) fn persistent_ext_idx(ext: Ref<'_>) -> usize {
     ext_idx(ext.field(0))

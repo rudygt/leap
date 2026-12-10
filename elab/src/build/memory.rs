@@ -132,19 +132,29 @@ fn process(mut c: Cheap, file_pss: &mut FilePss, walk: bool) -> io::Result<Proce
     let pid = c.row.pid;
     let rollup = if walk {
         let start = Instant::now();
-        let text = fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))?;
-        let field = |key| kib(&text, key);
-        let rollup = (|| Some(Rollup {
-            file_pss: field("Pss_File:")? + field("Pss_Shmem:")?,
-            private: field("Private_Dirty:")?,
-            anon: c.anon,
-        }))();
-        let took = start.elapsed();
-        file_pss.walks += 1;
-        file_pss.walk_time += took;
-        let interval = FILE_PSS_INTERVAL.max(took * FILE_PSS_COST);
-        if let Some(rollup) = rollup { file_pss.last.insert(pid, (rollup, start, interval)); }
-        rollup
+        match fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
+            Ok(text) => {
+                let field = |key| kib(&text, key);
+                let rollup = (|| Some(Rollup {
+                    file_pss: field("Pss_File:")? + field("Pss_Shmem:")?,
+                    private: field("Private_Dirty:")?,
+                    anon: c.anon,
+                }))();
+                let took = start.elapsed();
+                file_pss.walks += 1;
+                file_pss.walk_time += took;
+                let interval = FILE_PSS_INTERVAL.max(took * FILE_PSS_COST);
+                if let Some(rollup) = rollup { file_pss.last.insert(pid, (rollup, start, interval)); }
+                rollup
+            }
+            // Non-dumpable workers (`PR_SET_DUMPABLE=0`, e.g. the kernel process) refuse `smaps_rollup` to
+            // same-user readers; fall back to `status`'s `RssAnon`/`RssFile` rather than omitting the process.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                c.row.private = Some(c.anon);
+                None
+            }
+            Err(e) => return Err(e),
+        }
     } else {
         file_pss.last.get(&pid).map(|&(rollup, _, _)| rollup)
     };

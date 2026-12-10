@@ -24,10 +24,6 @@ pub struct RootKernels {
     roots: rustc_hash::FxHashMap<u32, Root>,
     /// The kernels not in use, by root (none for the module's own).
     waiting: rustc_hash::FxHashMap<Option<u32>, crate::kernel::worker::BuildKernel>,
-    /// Module-lifetime spawner thread so root workers stay alive even if the task thread that
-    /// triggered their first realization exits. Declared after `waiting` so root workers shut down
-    /// before the spawner thread exits.
-    spawner: Option<crate::kernel::worker::WorkerSpawner>,
 }
 
 /// What an import root's kernel is opened with.
@@ -59,13 +55,13 @@ impl RootKernels {
             return kernel;
         }
         let root = key.expect("the module's kernel waits while a root's runs");
+        let parent_pid = self.waiting.get(&None).and_then(|k| k.worker_pid());
         let Root { name, imports, partial_axioms, sections, own_from } = &self.roots[&root];
-        let spawner = self.spawner.get_or_insert_with(|| {
-            crate::kernel::worker::WorkerSpawner::new()
-                .unwrap_or_else(|e| panic!("the kernel spawner of import root {name}: {e}"))
-        });
         crate::kernel::worker::BuildKernel::open_root_with(
-            || spawner.start(),
+            || match parent_pid {
+                Some(pid) => crate::kernel::worker::BuildKernel::open_session_on(pid),
+                None => crate::kernel::worker::BuildKernel::start(),
+            },
             &self.sources,
             sections,
             root,
@@ -76,11 +72,10 @@ impl RootKernels {
         )
         .unwrap_or_else(|e| panic!("the kernel of import root {name}: {e}"))
     }
-    /// Close open root kernel workers and join the spawner thread (e.g. before `fork()`), keeping
-    /// root descriptors so a later realization can reopen them.
+    /// Close open root kernel sessions (e.g. before `fork()`), keeping root descriptors so a later realization can
+    /// reopen them.
     pub fn close_workers(&mut self) {
         self.waiting.retain(|key, _| key.is_none());
-        self.spawner = None;
     }
     /// Close the roots' kernels: the module they belong to ended.
     pub fn close(&mut self) {

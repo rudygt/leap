@@ -158,7 +158,7 @@ XDG_RUNTIME_DIR=/run/user/$(id -u) PEAK=$out/peak PSS=$out/pss.json SAMPLER=$rep
   /usr/bin/systemd-run --user --scope -q --collect -p MemoryAccounting=yes bash -c '
     python3 -B "$SAMPLER" "/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup)/memory.stat" "$PEAK" & sampler=$!
     (cd "$DIR" && exec taskset -c 0-7 "$@") > "$LOG" 2>&1 & build=$!
-    python3 -B "$PEAKPY" "$build" > "$PSS" & pss=$!
+    (if sudo -n true 2>/dev/null; then exec sudo -n python3 -B "$PEAKPY" "$build"; else exec python3 -B "$PEAKPY" "$build"; fi) > "$PSS" & pss=$!
     wait "$build"; status=$?
     kill "$sampler"; wait "$sampler" "$pss" || true
     exit "$status"' _ "${build[@]}" || status=$?

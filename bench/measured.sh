@@ -12,7 +12,7 @@ XDG_RUNTIME_DIR=/run/user/$(id -u) PEAK=$out.peak PSS=$out.pss SAMPLER=$here/cgr
   /usr/bin/systemd-run --user --scope -q --collect -p MemoryAccounting=yes bash -c '
     python3 -B "$SAMPLER" "/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup)/memory.stat" "$PEAK" & sampler=$!
     "$@" & cmd=$!
-    python3 -B "$PEAKPY" "$cmd" > "$PSS" & pss=$!
+    (if sudo -n true 2>/dev/null; then exec sudo -n python3 -B "$PEAKPY" "$cmd"; else exec python3 -B "$PEAKPY" "$cmd"; fi) > "$PSS" & pss=$!
     wait "$cmd"; status=$?
     kill "$sampler"; wait "$sampler" "$pss" || true
     exit "$status"' _ "$@" || status=$?

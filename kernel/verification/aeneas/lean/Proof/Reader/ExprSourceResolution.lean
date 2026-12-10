@@ -128,8 +128,9 @@ theorem expr_record_success_source {before after tables tag part record index}
     exact ⟨.proj nm _ A, by simp [readRecordExpr, shape, RecordTables.name, RecordTables.expr,
         nameAt, argAt, fieldAt, sourceName, sourceA], .constructor (.proj _ nameIndex argIndex sourceName sourceA)⟩
   | @nat text number digits value =>
-    have allDigits : ∀ c ∈ text.toList, '0' ≤ c ∧ c ≤ '9' := by simpa using digits
-    exact ⟨_, by simp [readRecordExpr, RecordJson.str, value]; exact allDigits, .constructor (.nat rfl)⟩
+    -- The digit test stays the Boolean `digits` decides: as a statement about every `Char`, its instance enumerates
+    -- all code points.
+    exact ⟨_, by simp [readRecordExpr, RecordJson.str, value, digits, -List.all_eq_true], .constructor (.nat rfl)⟩
   | str text =>
     exact ⟨_, by simp [readRecordExpr, RecordJson.str], .constructor (.str text)⟩
   | const shape nameRead arrayAt argsRead =>

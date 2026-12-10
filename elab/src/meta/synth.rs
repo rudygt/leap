@@ -1287,9 +1287,15 @@ impl Meta {
         (1u64 << (h >> 58)) | (1u64 << ((h >> 52) & 63))
     }
 
+    /// Every update of an entry's `subtree_classes` and `touched` goes on to its ancestors, so an ancestor holds what its
+    /// descendants hold: the walks stop at the first entry that already holds what they add, which keeps a deep chain of
+    /// goals (Lean's `elab_fail/tcloop`) at a step each.
     fn record_touched_key(s: &mut Search, mut cur: Option<Expr>, touched_key: Expr, bit: u64) {
         while let Some(k) = cur {
             let Some(e) = s.table.get_mut(&k) else { break };
+            if e.subtree_classes & bit == bit && (e.touched_overflow || e.touched.contains(&touched_key)) {
+                break;
+            }
             e.subtree_classes |= bit;
             if !e.touched_overflow && !e.touched.contains(&touched_key) {
                 if e.touched.len() < 4 {
@@ -1308,6 +1314,13 @@ impl Meta {
         }
         while let Some(k) = cur {
             let Some(e) = s.table.get_mut(&k) else { break };
+            let holds = e.subtree_classes & subtree_classes == subtree_classes && (e.touched_overflow || match touched {
+                Some(ts) => ts.iter().all(|tk| e.touched.contains(tk)),
+                None => subtree_classes == 0,
+            });
+            if holds {
+                break;
+            }
             e.subtree_classes |= subtree_classes;
             match touched {
                 Some(ts) => {
@@ -1358,10 +1371,10 @@ impl Meta {
     /// contain `target_key` in its own subtree observed external table state (cycle or earlier sibling) and cannot be
     /// cached as a standalone answer.
     fn on_existing_table_hit(s: &mut Search, consumer_key: Expr, target_key: Expr) {
-        let mut target_ancestors: SmallVec<[Expr; 16]> = SmallVec::new();
+        let mut target_ancestors: rustc_hash::FxHashSet<Expr> = Default::default();
         let mut cur = Some(target_key);
         while let Some(k) = cur {
-            target_ancestors.push(k);
+            target_ancestors.insert(k);
             cur = s.table.get(&k).and_then(|e| e.parent);
         }
         let mut cur = Some(consumer_key);

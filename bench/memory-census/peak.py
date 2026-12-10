@@ -24,6 +24,13 @@ def pss(pid):
         for line in open(f'/proc/{pid}/smaps_rollup'):
             if line.startswith('Pss:'):
                 return int(line.split()[1]) << 10
+    except PermissionError:
+        try:
+            for line in open(f'/proc/{pid}/status'):
+                if line.startswith('VmRSS:'):
+                    return int(line.split()[1]) << 10
+        except OSError:
+            pass
     except OSError:
         pass
     return 0

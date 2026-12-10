@@ -510,6 +510,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
         // for each ready module the memory admits whose imports are installed; then install what the lanes published,
         // pausing immediately whenever an exiting lane is reaped or another finishes.
         zygote.drain();
+        zygote.poll_restages();
         zygote.emit_progress();
         zygote.absorb();
         reap_leaving(&mut leaving, &mut idle);
@@ -544,6 +545,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                 let externs_stale = lane_externs_len[i] != cur_len;
                 lane_externs_len[i] = cur_len;
                 if let Some(i) = fork(i, zygote.module_of(i), kernel, &failures[i], &mut lane_dirty[i], externs_stale, oom, &mut running, &mut watch[i]) { return Fork::Lane(i); }
+                zygote.clear_kernel_lane_extra();
             }
         }
         if install_paused && !idle.is_empty() && !held_back {
@@ -590,6 +592,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
         let mut fds: Vec<libc::pollfd> = std::iter::once(zygote.watch())
             .chain(dones.iter().map(|pid| running[pid].done.as_ref().expect("a done pipe").as_raw_fd()))
             .chain(running.values().chain(leaving.values()).map(|p| p.pidfd.as_raw_fd()))
+            .chain(zygote.restage_pidfds().into_iter().flatten())
             .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
         let next_wake = match (recorder.is_some(), held_back) {
             (true, _) => next_sample.min(next_watch),
@@ -653,7 +656,9 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                     let cur_len = crate::elab::lean_meta::externs_reached_len();
                     let externs_stale = lane_externs_len[i] != cur_len;
                     lane_externs_len[i] = cur_len;
-                    if let Some(i) = fork(i, zygote.module_of(i), zygote.fork_kernel(i), &failures[i], &mut lane_dirty[i], externs_stale, oom, &mut running, &mut watch[i]) { return Fork::Lane(i); }
+                    let kernel = zygote.fork_kernel(i);
+                    if let Some(i) = fork(i, zygote.module_of(i), kernel, &failures[i], &mut lane_dirty[i], externs_stale, oom, &mut running, &mut watch[i]) { return Fork::Lane(i); }
+                    zygote.clear_kernel_lane_extra();
                 }
             }
         }

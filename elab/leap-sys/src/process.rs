@@ -143,18 +143,34 @@ pub fn dup2(oldfd: i32, newfd: i32) -> Result<(), i32> {
     if unsafe { libc::dup2(oldfd, newfd) } < 0 { Err(errno()) } else { Ok(()) }
 }
 
-/// Ask Linux to terminate this child with `SIGKILL` if `parent` dies; returns `false` if `prctl` failed or `parent` already died.
-pub fn set_pdeathsig_kill(parent: libc::pid_t) -> bool {
+fn configure_process_prctl(parent: Option<libc::pid_t>, disable_dumpable: bool) -> bool {
     #[cfg(target_os = "linux")]
-    // SAFETY: `prctl(PR_SET_PDEATHSIG)` and `getppid` are async-signal-safe and touch no memory.
+    // SAFETY: `prctl(PR_SET_DUMPABLE / PR_SET_PDEATHSIG)` and `getppid` are async-signal-safe and touch no memory.
     unsafe {
-        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == 0 && libc::getppid() == parent
+        if disable_dumpable && libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+            return false;
+        }
+        match parent {
+            Some(p) => libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == 0 && libc::getppid() == p,
+            None => true,
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = parent;
+        let _ = (parent, disable_dumpable);
         true
     }
+}
+
+/// Ask Linux to terminate this child with `SIGKILL` if `parent` dies; returns `false` if `prctl` failed or `parent` already died.
+pub fn set_pdeathsig_kill(parent: libc::pid_t) -> bool {
+    configure_process_prctl(Some(parent), false)
+}
+
+/// Harden the kernel worker process: disable dumpability (`PR_SET_DUMPABLE = 0`) so same-user processes cannot attach
+/// via `ptrace` or read/write its memory, and arm `PR_SET_PDEATHSIG(SIGKILL)` when `parent` is provided.
+pub fn harden_kernel_worker(parent: Option<libc::pid_t>) -> bool {
+    configure_process_prctl(parent, true)
 }
 
 fn configure_child_cmd(cmd: &mut std::process::Command, new_pgrp: bool) {

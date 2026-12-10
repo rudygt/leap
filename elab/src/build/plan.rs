@@ -1,4 +1,4 @@
-//! A Lake build plan, as `leap-lake-options plan` (elab/lean-meta/LakeOptions.lean) writes it from Lake's own workspace:
+//! A Lake build plan, assembled from `LakeOptions meta` (elab/lean-meta/LakeOptions.lean) and parallel header scans:
 //! the targets, and the workspace modules they take in import order, each with its source file, package, header and
 //! effective options.
 use serde::{Deserialize, Serialize};
@@ -371,6 +371,480 @@ pub fn source_traced(name: &str, file: &Path, olean: &Path) -> bool {
     hash == format!("{:016x}", lean_rt::verified::lake_hash(source.as_bytes()))
 }
 
+/// Slim workspace metadata emitted by `LakeOptions meta` so the driver can scan all module headers in parallel in Rust.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceMeta {
+    pub root: Option<String>,
+    pub root_base_name: String,
+    pub targets: Vec<Target>,
+    pub seed_modules: Vec<SeedModuleMeta>,
+    pub root_modules: Vec<String>,
+    pub libs: Vec<LibMeta>,
+    pub env: Vec<(String, Option<String>)>,
+    #[serde(default)]
+    pub custom_targets: Vec<CustomTarget>,
+}
+
+/// Metadata for a target or root module resolved directly by Lake (`resolveTargets` / `rootModules`), covering both
+/// library modules and executable roots.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeedModuleMeta {
+    pub name: String,
+    pub file: PathBuf,
+    pub rel_file: String,
+    pub pkg_id: Option<String>,
+    pub pkg_base_name: String,
+    pub pkg_key_name: String,
+    pub pkg_pretty_name: String,
+    pub lib_name: String,
+    pub settings: Box<RawValue>,
+    pub precompile: bool,
+    pub allow_non_modules: bool,
+    pub requires_module_system: bool,
+    pub has_natives: bool,
+}
+
+/// A workspace library in `Workspace.findModule?` search order (packages forward, each package's `leanLibs` reversed).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibMeta {
+    pub pkg_id: Option<String>,
+    pub pkg_base_name: String,
+    pub pkg_key_name: String,
+    pub pkg_pretty_name: String,
+    pub pkg_dir: String,
+    pub name: String,
+    pub src_dir: PathBuf,
+    pub roots: Vec<String>,
+    pub globs: Vec<GlobMeta>,
+    pub settings: Box<RawValue>,
+    pub precompile: bool,
+    pub allow_non_modules: bool,
+    pub requires_module_system: bool,
+    pub has_natives: bool,
+}
+
+/// A Lake library module glob (`Lake.Glob`).
+#[derive(Deserialize)]
+pub struct GlobMeta {
+    pub kind: String,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GlobKind {
+    One,
+    Submodules,
+    AndSubmodules,
+}
+
+struct ParsedLib<'a> {
+    lib: &'a LibMeta,
+    roots: Vec<Vec<&'a str>>,
+    globs: Vec<(GlobKind, Vec<&'a str>)>,
+}
+
+/// Split a Lean `Name.toString` into raw component strings (respecting `«...»` escapes so dots inside guillemets stay
+/// intact, and stripping outer guillemets as `Lean.modToFilePath` and `Name.isPrefixOf` use the raw string).
+fn split_lean_name(s: &str) -> Vec<&str> {
+    if s.is_empty() || s == "[anonymous]" {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if s[i..].starts_with('«') {
+            let start = i + '«'.len_utf8();
+            if let Some(rel_end) = s[start..].find('»') {
+                parts.push(&s[start..start + rel_end]);
+                i = start + rel_end + '»'.len_utf8();
+                if i < bytes.len() && bytes[i] == b'.' {
+                    i += 1;
+                }
+            } else {
+                parts.push(&s[i..]);
+                break;
+            }
+        } else {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'.' {
+                i += 1;
+            }
+            parts.push(&s[start..i]);
+            if i < bytes.len() && bytes[i] == b'.' {
+                i += 1;
+            }
+        }
+    }
+    parts
+}
+
+fn name_is_prefix_of(prefix: &[&str], name: &[&str]) -> bool {
+    prefix.len() <= name.len() && &name[..prefix.len()] == prefix
+}
+
+fn glob_matches(kind: GlobKind, glob_parts: &[&str], mod_parts: &[&str]) -> bool {
+    match kind {
+        GlobKind::One => glob_parts == mod_parts,
+        GlobKind::Submodules => name_is_prefix_of(glob_parts, mod_parts) && glob_parts != mod_parts,
+        GlobKind::AndSubmodules => name_is_prefix_of(glob_parts, mod_parts),
+    }
+}
+
+impl<'a> ParsedLib<'a> {
+    fn new(lib: &'a LibMeta) -> Self {
+        let roots = lib.roots.iter().map(|r| split_lean_name(r)).collect();
+        let globs = lib.globs.iter().filter_map(|g| {
+            let kind = match g.kind.as_str() {
+                "one" => GlobKind::One,
+                "submodules" => GlobKind::Submodules,
+                "andSubmodules" => GlobKind::AndSubmodules,
+                _ => return None,
+            };
+            Some((kind, split_lean_name(&g.name)))
+        }).collect();
+        Self { lib, roots, globs }
+    }
+
+    /// `Lake.LeanLibConfig.isBuildableModule`.
+    fn is_buildable_module(&self, mod_parts: &[&str]) -> bool {
+        self.globs.iter().any(|(k, gp)| glob_matches(*k, gp, mod_parts))
+            || self.roots.iter().any(|rp| {
+                name_is_prefix_of(rp, mod_parts)
+                    && self.globs.iter().any(|(k, gp)| glob_matches(*k, gp, rp))
+            })
+    }
+}
+
+/// `Lean.modToFilePath src_dir mod_name "lean"`.
+fn mod_to_file_path(src_dir: &Path, mod_parts: &[&str]) -> PathBuf {
+    let mut path = src_dir.to_path_buf();
+    for (i, part) in mod_parts.iter().enumerate() {
+        if i + 1 == mod_parts.len() {
+            path.push(format!("{part}.lean"));
+        } else {
+            path.push(part);
+        }
+    }
+    path
+}
+
+/// `Lake.relPathFrom root path`.
+fn rel_path_from(root: &str, path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(root) {
+        rest.strip_prefix('/').unwrap_or(rest).to_owned()
+    } else {
+        s.into_owned()
+    }
+}
+
+fn line_col(input: &str, pos: usize) -> (usize, usize) {
+    let pos = pos.min(input.len());
+    let mut line = 1;
+    let mut last_nl = 0;
+    for (i, b) in input.as_bytes()[..pos].iter().enumerate() {
+        if *b == b'\n' {
+            line += 1;
+            last_nl = i + 1;
+        }
+    }
+    let col = input[last_nl..pos].chars().count();
+    (line, col)
+}
+
+#[derive(Clone, Copy)]
+enum ModRef {
+    Seed(usize),
+    Lib(usize),
+}
+
+enum Scanned {
+    Ok {
+        real_file: PathBuf,
+        is_module: bool,
+        imports: Vec<Import>,
+    },
+    Err(String),
+}
+
+/// Resolve a full [`Plan`] from `LakeOptions meta` output by scanning all reachable `.lean` headers in parallel,
+/// matching `LakeOptions`'s DFS import order, cycle detection, `requiresModuleSystem` warnings, `kept` root-import
+/// retention, and `natives` library grouping. Returns the plan and every source file path read (for `plan_cache`).
+pub fn resolve_from_meta(meta: WorkspaceMeta, kept_path: &Path, cwd: &Path) -> Result<(Plan, Vec<PathBuf>), String> {
+    use rustc_hash::{FxHashMap, FxHashSet};
+
+    let seed_idx: FxHashMap<&str, usize> = meta.seed_modules.iter().enumerate()
+        .map(|(i, s)| (s.name.as_str(), i))
+        .collect();
+    let parsed_libs: Vec<ParsedLib<'_>> = meta.libs.iter().map(ParsedLib::new).collect();
+    let mut ws_cache: FxHashMap<String, Option<usize>> = FxHashMap::default();
+    let mut find_ws_lib = |name: &str| -> Option<usize> {
+        if let Some(&cached) = ws_cache.get(name) {
+            return cached;
+        }
+        let parts = split_lean_name(name);
+        let found = parsed_libs.iter().position(|lib| lib.is_buildable_module(&parts));
+        ws_cache.insert(name.to_owned(), found);
+        found
+    };
+
+    let file_of = |name: &str, mref: ModRef| -> PathBuf {
+        match mref {
+            ModRef::Seed(i) => meta.seed_modules[i].file.clone(),
+            ModRef::Lib(i) => {
+                let parts = split_lean_name(name);
+                mod_to_file_path(&meta.libs[i].src_dir, &parts)
+            }
+        }
+    };
+
+    let kept_names: Vec<String> = if kept_path.is_file() {
+        std::fs::read_to_string(kept_path)
+            .map(|text| text.lines().map(str::to_owned).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    // Wave-parallel BFS over target modules (and root modules when `kept` is non-empty) to read, parse, and
+    // canonicalize every reachable `.lean` header across cores.
+    let mut discovered: FxHashSet<String> = FxHashSet::default();
+    let mut frontier: Vec<(String, PathBuf)> = Vec::new();
+    let mut read_files: Vec<PathBuf> = Vec::new();
+    let enqueue = |name: String, file: PathBuf, discovered: &mut FxHashSet<String>, frontier: &mut Vec<(String, PathBuf)>| {
+        if discovered.insert(name.clone()) {
+            frontier.push((name, file));
+        }
+    };
+
+    for t in &meta.targets {
+        for name in &t.modules {
+            let mref = seed_idx.get(name.as_str()).map(|&i| ModRef::Seed(i))
+                .or_else(|| find_ws_lib(name).map(ModRef::Lib));
+            if let Some(mref) = mref {
+                let file = file_of(name, mref);
+                enqueue(name.clone(), file, &mut discovered, &mut frontier);
+            }
+        }
+    }
+    if !kept_names.is_empty() {
+        for name in &meta.root_modules {
+            let mref = seed_idx.get(name.as_str()).map(|&i| ModRef::Seed(i))
+                .or_else(|| find_ws_lib(name).map(ModRef::Lib));
+            if let Some(mref) = mref {
+                let file = file_of(name, mref);
+                enqueue(name.clone(), file, &mut discovered, &mut frontier);
+            }
+        }
+    }
+
+    let mut scanned: FxHashMap<String, Scanned> = FxHashMap::default();
+    while !frontier.is_empty() {
+        let batch = std::mem::take(&mut frontier);
+        for (_, file) in &batch {
+            let abs = if file.is_absolute() { file.clone() } else { cwd.join(file) };
+            read_files.push(abs);
+        }
+        let results: Vec<(String, Scanned)> = super::par::map(&batch, |(name, file)| {
+            let res = match std::fs::read_to_string(file) {
+                Err(e) => Scanned::Err(format!("{}: {e}", file.display())),
+                Ok(text) => match parse_imports(&text) {
+                    Err((pos, msg)) => {
+                        let (line, col) = line_col(&text, pos);
+                        Scanned::Err(format!("{}:{line}:{col}: {msg}", file.display()))
+                    }
+                    Ok((is_module, imports)) => match std::fs::canonicalize(file) {
+                        Ok(real_file) => Scanned::Ok { real_file, is_module, imports },
+                        Err(e) => Scanned::Err(format!("{}: {e}", file.display())),
+                    },
+                },
+            };
+            (name.clone(), res)
+        });
+        for (name, res) in results {
+            if let Scanned::Ok { ref imports, .. } = res {
+                for imp in imports {
+                    if !discovered.contains(&imp.module)
+                        && let Some(lib_i) = find_ws_lib(&imp.module)
+                    {
+                        let file = file_of(&imp.module, ModRef::Lib(lib_i));
+                        enqueue(imp.module.clone(), file, &mut discovered, &mut frontier);
+                    }
+                }
+            }
+            scanned.insert(name, res);
+        }
+    }
+
+    // `rootImports`: external modules transitively imported by any root module (ignoring header errors).
+    let mut imported: FxHashSet<String> = FxHashSet::default();
+    if !kept_names.is_empty() {
+        let mut seen: FxHashSet<String> = FxHashSet::default();
+        let mut stack: Vec<(String, bool)> = meta.root_modules.iter().rev().map(|m| (m.clone(), true)).collect();
+        while let Some((name, is_seed)) = stack.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let pkg_base = if is_seed && let Some(&si) = seed_idx.get(name.as_str()) {
+                meta.seed_modules[si].pkg_base_name.as_str()
+            } else if let Some(li) = find_ws_lib(&name) {
+                meta.libs[li].pkg_base_name.as_str()
+            } else {
+                continue;
+            };
+            if pkg_base != meta.root_base_name {
+                imported.insert(name.clone());
+            }
+            if let Some(Scanned::Ok { imports, .. }) = scanned.get(&name) {
+                for imp in imports {
+                    if !seen.contains(&imp.module) && find_ws_lib(&imp.module).is_some() {
+                        stack.push((imp.module.clone(), false));
+                    }
+                }
+            }
+        }
+    }
+
+    // Deterministic DFS matching `LakeOptions.visit`: post-order emit, cycle check, Lake warnings.
+    let mut done: FxHashSet<String> = FxHashSet::default();
+    let mut rows: Vec<Module> = Vec::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        name: &str,
+        is_seed: bool,
+        meta: &WorkspaceMeta,
+        seed_idx: &FxHashMap<&str, usize>,
+        find_ws_lib: &mut dyn FnMut(&str) -> Option<usize>,
+        scanned: &FxHashMap<String, Scanned>,
+        visiting: &mut FxHashSet<String>,
+        done: &mut FxHashSet<String>,
+        rows: &mut Vec<Module>,
+    ) -> Result<(), String> {
+        if done.contains(name) {
+            return Ok(());
+        }
+        if visiting.contains(name) {
+            return Err(format!("import cycle at {name}"));
+        }
+        let mref = if is_seed {
+            seed_idx.get(name).map(|&i| ModRef::Seed(i))
+                .or_else(|| find_ws_lib(name).map(ModRef::Lib))
+        } else {
+            find_ws_lib(name).map(ModRef::Lib)
+        }.ok_or_else(|| format!("unknown module {name}"))?;
+
+        let (real_file, is_module, imports) = match scanned.get(name) {
+            Some(Scanned::Ok { real_file, is_module, imports }) => (real_file.clone(), *is_module, imports.clone()),
+            Some(Scanned::Err(e)) => return Err(e.clone()),
+            None => return Err(format!("missing header scan for {name}")),
+        };
+
+        let (pkg_id, pkg_key_name, rel_file, settings, precompile, allow_non_modules) = match mref {
+            ModRef::Seed(i) => {
+                let s = &meta.seed_modules[i];
+                (s.pkg_id.clone(), s.pkg_key_name.as_str(), s.rel_file.clone(), s.settings.clone(), s.precompile, s.allow_non_modules)
+            }
+            ModRef::Lib(i) => {
+                let lib = &meta.libs[i];
+                let parts = split_lean_name(name);
+                let lean_file = mod_to_file_path(&lib.src_dir, &parts);
+                let rel_file = rel_path_from(&lib.pkg_dir, &lean_file);
+                (lib.pkg_id.clone(), lib.pkg_key_name.as_str(), rel_file, lib.settings.clone(), lib.precompile, lib.allow_non_modules)
+            }
+        };
+
+        visiting.insert(name.to_owned());
+        let mut warnings = Vec::new();
+        for imp in &imports {
+            if let Some(dep_li) = find_ws_lib(&imp.module) {
+                let dep_lib = &meta.libs[dep_li];
+                if !is_module && !allow_non_modules && dep_lib.requires_module_system {
+                    let msg = if pkg_key_name == dep_lib.pkg_key_name {
+                        format!("warning: {rel_file}: missing `module` header as required by the `requiresModuleSystem` option")
+                    } else {
+                        format!(
+                            "warning: {rel_file}: imports `{}` from package `{}`, which is designed for use with the module system; consider adding `module` to the start of this file",
+                            imp.module, dep_lib.pkg_pretty_name
+                        )
+                    };
+                    warnings.push(msg);
+                }
+                visit(&imp.module, false, meta, seed_idx, find_ws_lib, scanned, visiting, done, rows)?;
+            }
+        }
+        visiting.remove(name);
+        done.insert(name.to_owned());
+        rows.push(Module {
+            name: name.to_owned(),
+            file: real_file,
+            package: pkg_id,
+            module: is_module,
+            imports,
+            settings,
+            precompile,
+            warnings,
+            olean: None,
+        });
+        Ok(())
+    }
+
+    let mut visiting: FxHashSet<String> = FxHashSet::default();
+    for t in &meta.targets {
+        for name in &t.modules {
+            visit(name, true, &meta, &seed_idx, &mut find_ws_lib, &scanned, &mut visiting, &mut done, &mut rows)?;
+        }
+    }
+    for name in &kept_names {
+        let Some(li) = find_ws_lib(name) else { continue };
+        if meta.libs[li].pkg_base_name == meta.root_base_name || !imported.contains(name) {
+            continue;
+        }
+        let prev_len = rows.len();
+        visiting.clear();
+        if visit(name, false, &meta, &seed_idx, &mut find_ws_lib, &scanned, &mut visiting, &mut done, &mut rows).is_err() {
+            for dropped in rows.drain(prev_len..) {
+                done.remove(&dropped.name);
+            }
+        }
+    }
+
+    // Group planned modules whose library has native inputs (`hasNatives`).
+    let mut natives: Vec<Natives> = Vec::new();
+    for row in &rows {
+        let Some(li) = find_ws_lib(&row.name) else { continue };
+        let lib = &meta.libs[li];
+        if !lib.has_natives {
+            continue;
+        }
+        if let Some(entry) = natives.iter_mut().find(|n| n.package == lib.pkg_base_name && n.library == lib.name) {
+            entry.modules.push(row.name.clone());
+        } else {
+            natives.push(Natives {
+                package: lib.pkg_base_name.clone(),
+                library: lib.name.clone(),
+                modules: vec![row.name.clone()],
+            });
+        }
+    }
+
+    let plan = Plan {
+        root: meta.root,
+        targets: meta.targets,
+        modules: rows,
+        env: meta.env,
+        natives,
+        leap_only: false,
+        olean_only: false,
+        custom_targets: meta.custom_targets,
+    };
+    Ok((plan, read_files))
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse_imports;
@@ -409,6 +883,138 @@ mod tests {
         std::fs::write(root.join("pkg/lakefile.toml"), "").unwrap();
         assert_eq!(super::lake_olean("A.«B»", &root.join("pkg/src/A/B.lean")), Some(root.join("pkg/.lake/build/lib/lean/A/B.olean")));
         assert_eq!(super::lake_olean("A.C", &root.join("pkg/src/A/B.lean")), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn lean_name_and_globs() {
+        use super::{GlobKind, glob_matches, mod_to_file_path, rel_path_from, split_lean_name};
+        use std::path::Path;
+        assert_eq!(split_lean_name("Mathlib.Data.Nat"), vec!["Mathlib", "Data", "Nat"]);
+        assert_eq!(split_lean_name("B.«c.d».E"), vec!["B", "c.d", "E"]);
+        assert_eq!(split_lean_name("[anonymous]"), Vec::<&str>::new());
+        assert!(glob_matches(GlobKind::One, &["A", "B"], &["A", "B"]));
+        assert!(!glob_matches(GlobKind::One, &["A"], &["A", "B"]));
+        assert!(!glob_matches(GlobKind::Submodules, &["A"], &["A"]));
+        assert!(glob_matches(GlobKind::Submodules, &["A"], &["A", "B"]));
+        assert!(glob_matches(GlobKind::AndSubmodules, &["A"], &["A"]));
+        assert!(glob_matches(GlobKind::AndSubmodules, &["A"], &["A", "B"]));
+        assert_eq!(
+            mod_to_file_path(Path::new("/src"), &["A", "b.c"]),
+            Path::new("/src/A/b.c.lean")
+        );
+        assert_eq!(rel_path_from("/pkg", Path::new("/pkg/A/B.lean")), "A/B.lean");
+    }
+
+    #[test]
+    fn resolve_meta_dfs_warnings_cycles_and_natives() {
+        use super::{WorkspaceMeta, resolve_from_meta};
+        let root = std::env::temp_dir().join(format!("leap-resolve-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("dep/Dep")).unwrap();
+        std::fs::create_dir_all(root.join("app/App")).unwrap();
+        std::fs::write(root.join("dep/Dep/Base.lean"), "module\nprelude\ndef base := 1\n").unwrap();
+        std::fs::write(root.join("app/App/Main.lean"), "import Dep.Base\ndef main := 0\n").unwrap();
+
+        let meta_json = serde_json::json!({
+            "root": "app",
+            "rootBaseName": "app",
+            "targets": [{"target": "App", "modules": ["App.Main"], "exe": null}],
+            "seedModules": [{
+                "name": "App.Main",
+                "file": root.join("app/App/Main.lean"),
+                "relFile": "App/Main.lean",
+                "pkgId": "app",
+                "pkgBaseName": "app",
+                "pkgKeyName": "app",
+                "pkgPrettyName": "app",
+                "libName": "App",
+                "settings": [],
+                "precompile": false,
+                "allowNonModules": false,
+                "requiresModuleSystem": false,
+                "hasNatives": false
+            }],
+            "rootModules": [],
+            "libs": [
+                {
+                    "pkgId": "app",
+                    "pkgBaseName": "app",
+                    "pkgKeyName": "app",
+                    "pkgPrettyName": "app",
+                    "pkgDir": root.join("app"),
+                    "name": "App",
+                    "srcDir": root.join("app"),
+                    "roots": ["App"],
+                    "globs": [{"kind": "andSubmodules", "name": "App"}],
+                    "settings": [],
+                    "precompile": false,
+                    "allowNonModules": false,
+                    "requiresModuleSystem": false,
+                    "hasNatives": false
+                },
+                {
+                    "pkgId": "dep",
+                    "pkgBaseName": "dep",
+                    "pkgKeyName": "dep",
+                    "pkgPrettyName": "dep",
+                    "pkgDir": root.join("dep"),
+                    "name": "Dep",
+                    "srcDir": root.join("dep"),
+                    "roots": ["Dep"],
+                    "globs": [{"kind": "andSubmodules", "name": "Dep"}],
+                    "settings": [],
+                    "precompile": true,
+                    "allowNonModules": false,
+                    "requiresModuleSystem": true,
+                    "hasNatives": true
+                }
+            ],
+            "env": [],
+            "customTargets": []
+        });
+        let meta: WorkspaceMeta = serde_json::from_value(meta_json).unwrap();
+        let (plan, read_files) = resolve_from_meta(meta, &root.join("missing.txt"), &root).unwrap();
+        let names: Vec<&str> = plan.modules.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["Dep.Base", "App.Main"]);
+        assert!(plan.modules[0].precompile);
+        assert!(plan.modules[0].module);
+        assert!(!plan.modules[1].module);
+        assert_eq!(plan.modules[1].warnings.len(), 1);
+        assert!(plan.modules[1].warnings[0].contains("imports `Dep.Base` from package `dep`"));
+        assert_eq!(plan.natives.len(), 1);
+        assert_eq!(plan.natives[0].package, "dep");
+        assert_eq!(plan.natives[0].modules, vec!["Dep.Base"]);
+        assert_eq!(read_files.len(), 2);
+
+        // Cycle check.
+        std::fs::write(root.join("dep/Dep/Base.lean"), "import App.Main\n").unwrap();
+        let meta_cycle: WorkspaceMeta = serde_json::from_value(serde_json::json!({
+            "root": "app",
+            "rootBaseName": "app",
+            "targets": [{"target": "App", "modules": ["App.Main"], "exe": null}],
+            "seedModules": [],
+            "rootModules": [],
+            "libs": [
+                {
+                    "pkgId": "app", "pkgBaseName": "app", "pkgKeyName": "app", "pkgPrettyName": "app",
+                    "pkgDir": root.join("app"), "name": "App", "srcDir": root.join("app"),
+                    "roots": ["App"], "globs": [{"kind": "andSubmodules", "name": "App"}],
+                    "settings": [], "precompile": false, "allowNonModules": false, "requiresModuleSystem": false, "hasNatives": false
+                },
+                {
+                    "pkgId": "dep", "pkgBaseName": "dep", "pkgKeyName": "dep", "pkgPrettyName": "dep",
+                    "pkgDir": root.join("dep"), "name": "Dep", "srcDir": root.join("dep"),
+                    "roots": ["Dep"], "globs": [{"kind": "andSubmodules", "name": "Dep"}],
+                    "settings": [], "precompile": false, "allowNonModules": false, "requiresModuleSystem": false, "hasNatives": false
+                }
+            ],
+            "env": [],
+            "customTargets": []
+        })).unwrap();
+        let err = resolve_from_meta(meta_cycle, &root.join("missing.txt"), &root).err().unwrap();
+        assert_eq!(err, "import cycle at App.Main");
+
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

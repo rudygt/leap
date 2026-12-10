@@ -866,6 +866,26 @@ impl InstTrie {
         Ok(flushed)
     }
 
+    /// Write `base` merged with `added` to a temporary file and atomically rename to `path` (safe from a forked helper).
+    pub fn write_restage(&self, path: &std::path::Path) -> std::io::Result<usize> {
+        assert!(self.overridden.is_empty(), "restage_inst inside a lane with local overrides");
+        if self.added.is_empty() {
+            return Ok(0);
+        }
+        let flushed = self.added.node_count();
+        let tmp = path.with_extension("tmp");
+        MappedFlatTrie::save(self.base.as_ref().map(MappedFlatTrie::flat), &self.added, &tmp, 0, 0)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(flushed)
+    }
+
+    /// Replace `base` with the mapped file at `path` and clear `added` (replaying any post-snapshot delta afterwards).
+    pub fn install_restaged(&mut self, path: &std::path::Path) {
+        self.base = None;
+        self.added = Trie::new();
+        self.base = Some(MappedFlatTrie::map(path, 0, 0));
+    }
+
     /// Values at the 1-key path `[key]` (for tests).
     #[cfg(test)]
     pub(crate) fn child_vals(&self, key: Key) -> Vec<u32> {

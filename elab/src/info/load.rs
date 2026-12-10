@@ -347,6 +347,9 @@ impl Info {
                     origin, inv: *inv, proof, prio: *priority, post: *post, perm: *perm, rfl: *rfl, scope: *scope,
                     keys: keys(names, &mut self.big_lits, ks), module,
                 };
+                if local_depth.is_none() && let Some(delta) = &mut self.simp_restage_delta {
+                    delta.push(SimpDelta::Thm(*set, thm.clone()));
+                }
                 let simp_sets = self.simp_sets.clone();
                 let flat = simp_sets.get(set);
                 self.update_simp_set(*set, local_depth, thm, |s, thm| s.add_thm(flat, thm));
@@ -354,10 +357,16 @@ impl Info {
             Record::SimpUnfold { set, unfold, scope } => {
                 // Lean's `addDeclToUnfoldCore`, resolved by `SimpSetView::unfold`.
                 let entry = UnfoldEntry { name: *unfold, scope: *scope, module, erase: false };
+                if local_depth.is_none() && let Some(delta) = &mut self.simp_restage_delta {
+                    delta.push(SimpDelta::Unfold(*set, entry.clone()));
+                }
                 self.update_simp_set(*set, local_depth, entry, |s, u| s.unfold.push_back(u));
             }
             Record::SimpUnfoldThms { set, unfold, thms, .. } => {
                 // Lean's `registerDeclToUnfoldThms`, resolved by `SimpSetView::unfold_thms`.
+                if local_depth.is_none() && let Some(delta) = &mut self.simp_restage_delta {
+                    delta.push(SimpDelta::UnfoldThms(*set, *unfold, thms.clone(), module));
+                }
                 self.update_simp_set(*set, local_depth, (thms.clone(), module), |s, entry| {
                     s.unfold_thms.entry(*unfold).or_default().push(entry);
                 });
@@ -374,7 +383,12 @@ impl Info {
                 let idx = self.instances.len() as u32;
                 let keys = keys(names, &mut self.big_lits, ks);
                 let store_keys = e.scope.is_some() || store_unscoped_keys;
-                if e.scope.is_none() { self.inst_trie.insert(&keys, idx); }
+                if e.scope.is_none() {
+                    self.inst_trie.insert(&keys, idx);
+                    if let Some(delta) = &mut self.inst_restage_delta {
+                        delta.push((keys.clone().into_boxed_slice(), idx));
+                    }
+                }
                 self.instances.push(e);
                 self.instance_records += 1;
                 if store_keys {
@@ -514,7 +528,7 @@ impl SimpSet {
     /// Lean's `addSimpTheorem`, recorded: `thm` gets a record of its own in its tree, joined to the chain of the
     /// records with its proof at its keys (`insertVal`), and to the add events of its declaration when it has some or
     /// now has records in both directions (`eraseFwdIfBwd`).
-    fn add_thm(&mut self, flat: Option<FlatSet<'_>>, thm: SimpThm) {
+    pub(crate) fn add_thm(&mut self, flat: Option<FlatSet<'_>>, thm: SimpThm) {
         let n = flat.map_or(0, |f| f.len());
         let j = self.thms.len() as u32;
         let chain = match self.find_equal(flat, &thm) {
@@ -1149,6 +1163,8 @@ impl Clone for Info {
             simp_data: self.simp_data.clone(),
             saved_simp: self.saved_simp.clone(),
             simp_entries: self.simp_entries.clone(),
+            simp_restage_delta: None,
+            inst_restage_delta: None,
             simprocs: self.simprocs.clone(),
             red: self.red.clone(),
             instances: self.instances.clone(),
