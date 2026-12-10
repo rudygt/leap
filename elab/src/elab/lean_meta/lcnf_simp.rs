@@ -1652,159 +1652,6 @@ impl<'a> SimpRunner<'a> {
 
     // ---- UsedLocalDecls ----
 
-    fn mark_used_type<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, e: Ref<'_, Expr>) -> R<()> {
-        if !has_fvar(rt, e)? {
-            return Ok(());
-        }
-        self.visited_exprs.clear();
-        let mut stack: SmallVec<[Ref<'_, Expr>; 16]> = SmallVec::new();
-        let mut cur = e;
-        loop {
-            if has_fvar(rt, cur)? && self.visited_exprs.insert(cur.id()) {
-                match cur.view(rt)? {
-                    ExprView::Fvar(f) => {
-                        self.used.insert(f.fvar_id(rt)?);
-                    }
-                    ExprView::App(a) => {
-                        stack.push(a.arg(rt)?);
-                        cur = a.fn_(rt)?;
-                        continue;
-                    }
-                    ExprView::ForallE(f) => {
-                        stack.push(f.body(rt)?);
-                        cur = f.binder_type(rt)?;
-                        continue;
-                    }
-                    ExprView::Lam(l) => {
-                        stack.push(l.body(rt)?);
-                        cur = l.binder_type(rt)?;
-                        continue;
-                    }
-                    ExprView::Mdata(m) => {
-                        cur = m.expr(rt)?;
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            let Some(next) = stack.pop() else { return Ok(()) };
-            cur = next;
-        }
-    }
-
-    fn mark_used_arg<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, arg: Ref<'_, LcnfArg>) -> R<()> {
-        match arg.view() {
-            LcnfArgView::Fvar(f) => {
-                self.used.insert(f.fvar_id());
-                Ok(())
-            }
-            LcnfArgView::Type(t) => self.mark_used_type(rt, t.expr()),
-            LcnfArgView::Erased => Ok(()),
-        }
-    }
-
-    fn mark_used_let_value<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, v: Ref<'_, LcnfLetValue>) -> R<()> {
-        match v.view() {
-            LcnfLetValueView::Fvar(f) => {
-                self.used.insert(f.fvar_id());
-                for a in f.args().iter() {
-                    self.mark_used_arg(rt, a)?;
-                }
-            }
-            LcnfLetValueView::Const(c) => {
-                for a in c.args().iter() {
-                    self.mark_used_arg(rt, a)?;
-                }
-            }
-            LcnfLetValueView::Proj(p) => {
-                self.used.insert(p.struct_());
-            }
-            LcnfLetValueView::Lit(_) | LcnfLetValueView::Erased => {}
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn mark_used_let_decl<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, d: Ref<'_, LcnfLetDecl>) -> R<()> {
-        self.mark_used_type(rt, d.type_())?;
-        self.mark_used_let_value(rt, d.value())
-    }
-
-    fn mark_used_fun_decl<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, d: Ref<'_, LcnfFunDecl>) -> R<()> {
-        self.mark_used_type(rt, d.type_())?;
-        for p in d.params().iter() {
-            self.mark_used_type(rt, p.type_())?;
-        }
-        self.mark_used_code(rt, d.value())
-    }
-
-    fn mark_used_code<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, root: Ref<'_, LcnfCode>) -> R<()> {
-        let mut stack: SmallVec<[Ref<'_, LcnfCode>; 16]> = SmallVec::new();
-        let mut cur = root;
-        loop {
-            match cur.view() {
-                LcnfCodeView::Let(c) => {
-                    self.mark_used_let_decl(rt, c.decl())?;
-                    cur = c.k();
-                    continue;
-                }
-                LcnfCodeView::Fun(c) => {
-                    let fd = c.decl();
-                    self.mark_used_type(rt, fd.type_())?;
-                    for p in fd.params().iter() {
-                        self.mark_used_type(rt, p.type_())?;
-                    }
-                    stack.push(c.k());
-                    cur = fd.value();
-                    continue;
-                }
-                LcnfCodeView::Jp(c) => {
-                    let fd = c.decl();
-                    self.mark_used_type(rt, fd.type_())?;
-                    for p in fd.params().iter() {
-                        self.mark_used_type(rt, p.type_())?;
-                    }
-                    stack.push(c.k());
-                    cur = fd.value();
-                    continue;
-                }
-                LcnfCodeView::Cases(c) => {
-                    let cs = c.cases();
-                    self.mark_used_type(rt, cs.result_type())?;
-                    self.used.insert(cs.discr());
-                    let alts = cs.alts();
-                    for i in (0..alts.len()).rev() {
-                        match alts.get(i).unwrap().view() {
-                            LcnfAltView::Alt(a) => {
-                                for p in a.params().iter() {
-                                    self.mark_used_type(rt, p.type_())?;
-                                }
-                                stack.push(a.code());
-                            }
-                            LcnfAltView::Default(a) => stack.push(a.code()),
-                            LcnfAltView::CtorAlt(a) => stack.push(a.code()),
-                        }
-                    }
-                }
-                LcnfCodeView::Jmp(j) => {
-                    self.used.insert(j.fvar_id());
-                    for a in j.args().iter() {
-                        self.mark_used_arg(rt, a)?;
-                    }
-                }
-                LcnfCodeView::Return(r) => {
-                    self.used.insert(r.fvar_id());
-                }
-                LcnfCodeView::Unreach(u) => {
-                    self.mark_used_type(rt, u.type_())?;
-                }
-                _ => {}
-            }
-            let Some(next) = stack.pop() else { return Ok(()) };
-            cur = next;
-        }
-    }
-
     fn collect_fvars_type<C: Core>(
         &mut self,
         rt: &mut Rt<MetaHost<C>>,
@@ -1979,7 +1826,7 @@ impl<'a> SimpRunner<'a> {
                 LcnfCodeDeclView::Let(d) => {
                     let ld = d.decl();
                     if self.used.contains(ld.fvar_id()) {
-                        self.mark_used_let_decl(rt, ld)?;
+                        super::lcnf::visit_used_let_value(ld.value(), &mut |id| { self.used.insert(id); });
                         code = Obj::<LcnfCode>::let_(ld.to_owned(), code);
                     } else {
                         self.overlay.erase_let_id(ld.fvar_id());
@@ -1988,7 +1835,7 @@ impl<'a> SimpRunner<'a> {
                 LcnfCodeDeclView::Fun(d) => {
                     let fd = d.decl();
                     if self.used.contains(fd.fvar_id()) {
-                        self.mark_used_fun_decl(rt, fd)?;
+                        super::lcnf::visit_used_code(fd.value(), &mut |id| { self.used.insert(id); });
                         code = Obj::<LcnfCode>::fun(fd.to_owned(), code);
                     } else {
                         self.overlay.erase_fun_decl(fd, true);
@@ -1997,7 +1844,7 @@ impl<'a> SimpRunner<'a> {
                 LcnfCodeDeclView::Jp(d) => {
                     let fd = d.decl();
                     if self.used.contains(fd.fvar_id()) {
-                        self.mark_used_fun_decl(rt, fd)?;
+                        super::lcnf::visit_used_code(fd.value(), &mut |id| { self.used.insert(id); });
                         code = Obj::<LcnfCode>::jp(fd.to_owned(), code);
                     } else {
                         self.overlay.erase_fun_decl(fd, true);
@@ -4685,7 +4532,7 @@ impl<'a> SimpRunner<'a> {
                 let nk = self.simp_code(rt, k)?;
                 if self.used.contains(decl.borrow().fvar_id()) {
                     if to_be_inlined {
-                        self.mark_used_fun_decl(rt, decl.borrow())?;
+                        super::lcnf::visit_used_code(decl.borrow().value(), &mut |id| { self.used.insert(id); });
                     }
                     if decl.borrow().same(orig_decl) && nk.borrow().same(k) {
                         Ok(code.to_owned())
@@ -4806,7 +4653,7 @@ impl<'a> SimpRunner<'a> {
                 }
                 let nk = self.simp_code(rt, k)?;
                 if self.used.contains(decl.borrow().fvar_id()) {
-                    self.mark_used_let_decl(rt, decl.borrow())?;
+                    super::lcnf::visit_used_let_value(decl.borrow().value(), &mut |id| { self.used.insert(id); });
                     if decl.borrow().same(base_decl) && nk.borrow().same(k) {
                         Ok(code.to_owned())
                     } else {
@@ -4847,9 +4694,7 @@ impl<'a> SimpRunner<'a> {
                         return self.simp_code(rt, inlined.borrow());
                     }
                     self.used.insert(fv.borrow());
-                    for a in nargs.borrow().iter() {
-                        self.mark_used_arg(rt, a)?;
-                    }
+                    super::lcnf::visit_used_args(nargs.borrow(), &mut |id| { self.used.insert(id); });
                     if fv.borrow().same(j.fvar_id()) && nargs.borrow().same(j.args()) {
                         Ok(code.to_owned())
                     } else {

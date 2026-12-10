@@ -3380,35 +3380,35 @@ fn apply_lctx_erase_and_upsert<C: Core>(
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn collect_used_pure_args(args: Ref<'_, Array<LcnfArg>>, out: &mut SmallVec<[Obj<FVarId>; 8]>) {
+pub(super) fn visit_used_args(args: Ref<'_, Array<LcnfArg>>, visit: &mut impl FnMut(Ref<'_, FVarId>)) {
     for i in 0..args.len() {
         if let LcnfArgView::Fvar(f) = args.get(i).unwrap().view() {
-            out.push(f.fvar_id().to_owned());
+            visit(f.fvar_id());
         }
     }
 }
 
 #[inline]
-fn collect_used_pure_let_value(val: Ref<'_, LcnfLetValue>, out: &mut SmallVec<[Obj<FVarId>; 8]>) {
+pub(super) fn visit_used_let_value(val: Ref<'_, LcnfLetValue>, visit: &mut impl FnMut(Ref<'_, FVarId>)) {
     match val.view() {
         LcnfLetValueView::Lit(_) | LcnfLetValueView::Erased => {}
-        LcnfLetValueView::Proj(p) => out.push(p.struct_().to_owned()),
-        LcnfLetValueView::Const(c) => collect_used_pure_args(c.args(), out),
+        LcnfLetValueView::Proj(p) => visit(p.struct_()),
+        LcnfLetValueView::Const(c) => visit_used_args(c.args(), visit),
         LcnfLetValueView::Fvar(f) => {
-            out.push(f.fvar_id().to_owned());
-            collect_used_pure_args(f.args(), out);
+            visit(f.fvar_id());
+            visit_used_args(f.args(), visit);
         }
         _ => {}
     }
 }
 
-fn collect_used_pure_code(root: Ref<'_, LcnfCode>, out: &mut SmallVec<[Obj<FVarId>; 8]>) {
+pub(super) fn visit_used_code(root: Ref<'_, LcnfCode>, visit: &mut impl FnMut(Ref<'_, FVarId>)) {
     let mut stack: SmallVec<[Ref<'_, LcnfCode>; 16]> = SmallVec::new();
     stack.push(root);
     while let Some(code) = stack.pop() {
         match code.view() {
             LcnfCodeView::Let(c) => {
-                collect_used_pure_let_value(c.decl().value(), out);
+                visit_used_let_value(c.decl().value(), visit);
                 stack.push(c.k());
             }
             LcnfCodeView::Fun(c) => {
@@ -3419,15 +3419,15 @@ fn collect_used_pure_code(root: Ref<'_, LcnfCode>, out: &mut SmallVec<[Obj<FVarI
                 stack.push(c.k());
                 stack.push(c.decl().value());
             }
-            LcnfCodeView::Return(r) => out.push(r.fvar_id().to_owned()),
+            LcnfCodeView::Return(r) => visit(r.fvar_id()),
             LcnfCodeView::Unreach(_) => {}
             LcnfCodeView::Jmp(j) => {
-                out.push(j.fvar_id().to_owned());
-                collect_used_pure_args(j.args(), out);
+                visit(j.fvar_id());
+                visit_used_args(j.args(), visit);
             }
             LcnfCodeView::Cases(c) => {
                 let cs = c.cases();
-                out.push(cs.discr().to_owned());
+                visit(cs.discr());
                 let alts = cs.alts();
                 for i in 0..alts.len() {
                     match alts.get(i).unwrap().view() {
@@ -3461,102 +3461,16 @@ fn name_set_contains(mut tree: Ref<'_, TreeImpl<FVarId, Any>>, k: Ref<'_, FVarId
     false
 }
 
-#[inline]
-fn collect_missing_pure_args(
-    args: Ref<'_, Array<LcnfArg>>,
-    used: Ref<'_, TreeImpl<FVarId, Any>>,
-    out: &mut SmallVec<[Obj<FVarId>; 8]>,
-) {
-    let n = args.len();
-    for i in 0..n {
-        if let LcnfArgView::Fvar(fv) = args.get(i).unwrap().view() {
-            let id = fv.fvar_id();
-            if !name_set_contains(used, id) {
-                out.push(id.to_owned());
-            }
-        }
-    }
+fn collect_missing_pure_let_value(val: Ref<'_, LcnfLetValue>, used: Ref<'_, TreeImpl<FVarId, Any>>, out: &mut SmallVec<[Obj<FVarId>; 8]>) {
+    visit_used_let_value(val, &mut |id| {
+        if !name_set_contains(used, id) { out.push(id.to_owned()); }
+    });
 }
 
-#[inline]
-fn collect_missing_pure_let_value(
-    val: Ref<'_, LcnfLetValue>,
-    used: Ref<'_, TreeImpl<FVarId, Any>>,
-    out: &mut SmallVec<[Obj<FVarId>; 8]>,
-) {
-    match val.view() {
-        LcnfLetValueView::Lit(_) | LcnfLetValueView::Erased => {}
-        LcnfLetValueView::Proj(p) => {
-            let id = p.struct_();
-            if !name_set_contains(used, id) {
-                out.push(id.to_owned());
-            }
-        }
-        LcnfLetValueView::Const(c) => collect_missing_pure_args(c.args(), used, out),
-        LcnfLetValueView::Fvar(f) => {
-            let id = f.fvar_id();
-            if !name_set_contains(used, id) {
-                out.push(id.to_owned());
-            }
-            collect_missing_pure_args(f.args(), used, out);
-        }
-        _ => {}
-    }
-}
-
-fn collect_missing_pure_code(
-    root: Ref<'_, LcnfCode>,
-    used: Ref<'_, TreeImpl<FVarId, Any>>,
-    out: &mut SmallVec<[Obj<FVarId>; 8]>,
-) {
-    let mut stack: SmallVec<[Ref<'_, LcnfCode>; 16]> = SmallVec::new();
-    stack.push(root);
-    while let Some(code) = stack.pop() {
-        match code.view() {
-            LcnfCodeView::Let(c) => {
-                collect_missing_pure_let_value(c.decl().value(), used, out);
-                stack.push(c.k());
-            }
-            LcnfCodeView::Fun(c) => {
-                stack.push(c.k());
-                stack.push(c.decl().value());
-            }
-            LcnfCodeView::Jp(c) => {
-                stack.push(c.k());
-                stack.push(c.decl().value());
-            }
-            LcnfCodeView::Return(r) => {
-                let id = r.fvar_id();
-                if !name_set_contains(used, id) {
-                    out.push(id.to_owned());
-                }
-            }
-            LcnfCodeView::Unreach(_) => {}
-            LcnfCodeView::Jmp(j) => {
-                let id = j.fvar_id();
-                if !name_set_contains(used, id) {
-                    out.push(id.to_owned());
-                }
-                collect_missing_pure_args(j.args(), used, out);
-            }
-            LcnfCodeView::Cases(c) => {
-                let cs = c.cases();
-                let discr = cs.discr();
-                if !name_set_contains(used, discr) {
-                    out.push(discr.to_owned());
-                }
-                let alts = cs.alts();
-                for i in 0..alts.len() {
-                    match alts.get(i).unwrap().view() {
-                        LcnfAltView::Alt(a) => stack.push(a.code()),
-                        LcnfAltView::CtorAlt(a) => stack.push(a.code()),
-                        LcnfAltView::Default(a) => stack.push(a.code()),
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
+fn collect_missing_pure_code(root: Ref<'_, LcnfCode>, used: Ref<'_, TreeImpl<FVarId, Any>>, out: &mut SmallVec<[Obj<FVarId>; 8]>) {
+    visit_used_code(root, &mut |id| {
+        if !name_set_contains(used, id) { out.push(id.to_owned()); }
+    });
 }
 
 fn insert_fvars_into_used_tree(
@@ -3668,7 +3582,7 @@ lean_rt::prim! {
                         let ld = d.decl();
                         if name_tree_value(used.borrow(), ld.fvar_id()).is_some() {
                             fvars.clear();
-                            collect_used_pure_let_value(ld.value(), &mut fvars);
+                            visit_used_let_value(ld.value(), &mut |id| fvars.push(id.to_owned()));
                             for fv in fvars.drain(..) {
                                 if seen_ptrs.insert(fv.borrow().addr()) {
                                     match name_set_insert_obj(used, fv) {
@@ -3691,7 +3605,7 @@ lean_rt::prim! {
                         let fd = d.decl();
                         if name_tree_value(used.borrow(), fd.fvar_id()).is_some() {
                             fvars.clear();
-                            collect_used_pure_code(fd.value(), &mut fvars);
+                            visit_used_code(fd.value(), &mut |id| fvars.push(id.to_owned()));
                             for fv in fvars.drain(..) {
                                 if seen_ptrs.insert(fv.borrow().addr()) {
                                     match name_set_insert_obj(used, fv) {
@@ -3714,7 +3628,7 @@ lean_rt::prim! {
                         let fd = d.decl();
                         if name_tree_value(used.borrow(), fd.fvar_id()).is_some() {
                             fvars.clear();
-                            collect_used_pure_code(fd.value(), &mut fvars);
+                            visit_used_code(fd.value(), &mut |id| fvars.push(id.to_owned()));
                             for fv in fvars.drain(..) {
                                 if seen_ptrs.insert(fv.borrow().addr()) {
                                     match name_set_insert_obj(used, fv) {
