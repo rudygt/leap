@@ -863,6 +863,9 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: 'static> LaneMap<K, V> {
         }
     }
     pub fn insert(&mut self, key: K, value: V) {
+        // A new epoch's first write moves the lane's own entries into a published layer: the shadowing test then sees
+        // the key where it is.
+        self.ensure_own_epoch();
         if !self.shadowed
             && ((!self.base.is_empty() && self.base.contains_key(&key))
                 || (!self.zygote.is_empty() && self.zygote.contains_key(&key))
@@ -872,19 +875,18 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: 'static> LaneMap<K, V> {
         }
         if leap_sys::allocator::zygote_routing() {
             let _shared = leap_sys::allocator::enter_zygote_shared();
-            self.ensure_own_epoch();
             self.own.insert(key, LaneVal::Frozen(Box::leak(Box::new(value))));
         } else {
             self.own.insert(key, LaneVal::Owned(value));
         }
     }
     pub fn remove_own(&mut self, key: &K) -> Option<()> {
+        self.ensure_own_epoch();
         let in_pub = self.pub_layers.iter().rev().find_map(|l| l.get(key)).is_some_and(|v| v.as_opt_ref().is_some());
         let in_own = self.own.get(key).is_some_and(|v| v.as_opt_ref().is_some());
         if !in_own && !in_pub {
             return None;
         }
-        self.ensure_own_epoch();
         if in_pub {
             let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             self.shadowed = true;
@@ -1137,6 +1139,8 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
             }
             if in_zygote_mode() {
                 let old = self.get_inherited(key)?.clone();
+                // A new epoch's first write publishes the zygote's layer: the key is then in a lower one.
+                self.zyg_mut();
                 let in_lower = self.base.contains_key(key)
                     || self.pub_layers.as_ref().is_some_and(|ls| ls.iter().any(|l| l.contains_key(key)));
                 if in_lower {
@@ -1471,6 +1475,70 @@ impl<'de> serde::Deserialize<'de> for NameBitSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The epoch maps in a frozen zygote, against a plain map: a fork's new epoch publishes a layer of 64 or more
+    /// entries on its first write, and a replacement or removal of a key that layer took must still win over it.
+    #[test]
+    fn epoch_promotion_keeps_replacements_and_removals() {
+        match leap_sys::process::fork_process().unwrap() {
+            Some(pid) => assert_eq!(leap_sys::process::wait(pid), Ok(0), "the zygote model failed (its panic above)"),
+            None => {
+                let passed = std::panic::catch_unwind(epoch_promotion_model).is_ok();
+                leap_sys::process::exit_now(if passed { 0 } else { 1 })
+            }
+        }
+    }
+
+    fn epoch_promotion_model() {
+        use std::collections::HashMap;
+        leap_sys::allocator::freeze_base();
+        set_zygote_mode(true);
+        let _publish = leap_sys::allocator::enter_zygote_shared();
+        for n in [63u32, 64, 65] {
+            let fork = leap_sys::allocator::seal_publish_for_fork;
+            let mut lane = LaneMap::<u32, u32>::default();
+            let mut layered = LayeredMap::<u32, u32>::default();
+            let mut frozen = FrozenMap::<u32, u32>::default();
+            let mut set = FrozenSet::<u32>::default();
+            let mut plain = HashMap::new();
+            for i in 0..n {
+                lane.insert(i, i);
+                layered.insert(i, i);
+                frozen.insert(i, i);
+                set.insert(i);
+                plain.insert(i, i);
+            }
+            // Each map's first write after a fork: a removal, then a replacement.
+            fork();
+            lane.remove_own(&1);
+            layered.remove(&1);
+            frozen.remove(&1);
+            set.remove(&1);
+            plain.remove(&1);
+            fork();
+            lane.insert(0, 100);
+            layered.insert(0, 100);
+            frozen.insert(0, 100);
+            plain.insert(0, 100);
+            fork();
+            lane.insert(n, n);
+            lane.remove_own(&2);
+            layered.remove(&2);
+            frozen.remove(&2);
+            set.remove(&2);
+            plain.remove(&2);
+            plain.insert(n, n);
+            for i in 0..=n {
+                let want = plain.get(&i);
+                assert_eq!(lane.get(&i), want, "LaneMap, {n} entries, key {i}");
+                if i < n {
+                    assert_eq!(layered.get(&i), want, "LayeredMap, {n} entries, key {i}");
+                    assert_eq!(frozen.get(&i), want, "FrozenMap, {n} entries, key {i}");
+                    assert_eq!(set.contains(&i), want.is_some(), "FrozenSet, {n} entries, key {i}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn metadata_branches_share_imports_and_isolate_replacements_and_removals() {
@@ -1843,6 +1911,8 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
         if in_zygote_mode() {
             self.absorb_overlay_for_zygote();
             let old = self.get_inherited(key)?.clone();
+            // A new epoch's first write publishes the zygote's layer: the key is then in a lower one.
+            self.zyg_mut();
             if self.lower_contains_key(key) {
                 self.zyg_mut().insert(key.to_owned(), None);
             } else if self.zygote.is_some() {
@@ -2308,6 +2378,8 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, S: std::hash::BuildHasher + Defa
         if !self.contains(key) { return false; }
         if in_zygote_mode() {
             self.absorb_overlay_for_zygote();
+            // A new epoch's first write publishes the zygote's layer: the key is then in a lower one.
+            self.zyg_mut();
             if self.lower_contains(key) {
                 self.zyg_mut().insert(key.to_owned(), false);
             } else if self.zygote.is_some() {
