@@ -4127,17 +4127,14 @@ impl<H: Host> Rt<H> {
                         Op::Val { v, .. } | Op::ValRet { v } => {
                             if v != 0 && (v & 1) == 0 {
                                 check_ptr(v as usize, "Prog::ops Val")?;
-                                roots.push(Ref::from_word(v));
                             }
                         }
                         Op::ValPair { first, second, .. } => {
                             if first != 0 && (first & 1) == 0 {
                                 check_ptr(first as usize, "Prog::ops ValPair.first")?;
-                                roots.push(Ref::from_word(first));
                             }
                             if second != 0 && (second & 1) == 0 {
                                 check_ptr(second as usize, "Prog::ops ValPair.second")?;
-                                roots.push(Ref::from_word(second));
                             }
                         }
                         _ => {}
@@ -4155,7 +4152,6 @@ impl<H: Host> Rt<H> {
                     Entry::Const(w) | Entry::ConstShared(w) => {
                         if w != 0 && (w & 1) == 0 {
                             check_ptr(w as usize, "Entry::Const")?;
-                            roots.push(Ref::from_word(w));
                         }
                     }
                     _ => {}
