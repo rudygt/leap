@@ -73,7 +73,7 @@ fn is_name_2(n: Ref<'_, Name>, a: &str, b: &str) -> bool {
 }
 
 #[inline]
-fn is_erased_expr_lean<C: Core>(rt: &mut Rt<H<C>>, e: Ref<'_, Expr>) -> R<bool> {
+fn is_erased_const<C: Core>(rt: &mut Rt<H<C>>, e: Ref<'_, Expr>) -> R<bool> {
     match e.view(rt)? {
         ExprView::Const(c) => Ok(is_name_1(c.decl_name(rt)?, "lcErased")),
         _ => Ok(false),
@@ -537,7 +537,7 @@ impl<'e> ToMonoCtx<'e> {
                     let bn = f.binder_name(rt)?.to_owned();
                     let bi = f.binder_info(rt)?;
                     let mono_b = self.to_mono_type(rt, body.borrow())?;
-                    if is_erased_expr_lean(rt, mono_b.borrow())? {
+                    if is_erased_const(rt, mono_b.borrow())? {
                         return Ok(self.overlay.erased_expr(rt)?);
                     }
                     let mono_d = self.to_mono_type(rt, dom.borrow())?;
@@ -773,7 +773,8 @@ impl<'e> ToMonoCtx<'e> {
                 if let ExprView::ForallE(f) = rem.borrow().view(rt)? {
                     let dom = f.binder_type(rt)?;
                     let body = f.body(rt)?.to_owned();
-                    let erased = is_erased_expr_lean(rt, dom)?;
+                    let erased = lcnf_types::expr_head_const_lean(rt, dom)?
+                        .is_some_and(|name| is_name_1(name.borrow(), "lcErased"));
                     remaining = Some(body);
                     if erased {
                         Obj::<LcnfArg>::erased()
@@ -1748,7 +1749,7 @@ fn let_value_depends_on_set(val: Ref<'_, LcnfLetValue>, set: &FVarMap<()>) -> bo
 
 struct ExtractClosedCtx<'a> {
     overlay: SimpOverlay,
-    base_name: Obj<Name>,
+    base_name: NativeName,
     scc_names: SmallVec<[Obj<Name>; 4]>,
     env_obj: Obj<Any>,
     exporting: bool,
@@ -2166,7 +2167,8 @@ impl<'a> ExtractClosedCtx<'a> {
         }
 
         let suffix = format!("_closed_{}", self.decls.len());
-        let name = Obj::<Name>::str(self.base_name.clone(), Obj::string_of(&suffix));
+        let native_name = rt.elab().m.st().names.str_scoped(self.base_name, &suffix);
+        let name = syntax::lean_name_owned(&mut rt.host, native_name);
         let new_env = lean_rt::calls::lcnf_cache_closed_term_name(
             rt,
             self.env_obj.clone(),
@@ -2420,7 +2422,7 @@ lean_rt::prim! {
             .iter()
             .map(|d| d.to_signature().name().to_owned())
             .collect();
-        let base_name = decl.borrow().to_signature().name().to_owned();
+        let base_name = syntax::native_name_ref(&mut rt.host, decl.borrow().to_signature().name());
         let saved_env = env_obj.clone();
         let mut ctx = ExtractClosedCtx {
             overlay,
