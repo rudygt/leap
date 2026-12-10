@@ -39054,6 +39054,114 @@ impl Obj<LcnfSpecEntry> {
     pub fn into_mut(self) -> LcnfSpecEntryMut { LcnfSpecEntryMut(self.unshared_obj()) }
 }
 
+/// `Lean.Compiler.LCNF.CacheAuxDeclResult`
+pub enum LcnfCacheAuxDeclResult {}
+
+impl Shape for LcnfCacheAuxDeclResult {
+    #[inline]
+    fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
+        match Ctor::of(o) {
+            Ctor::Scalar(0) => Ok(()),
+            Ctor::Heap { tag: 1, objs: 1, size } if size >= 16 => { todo.push::<Name>(o, 0); Ok(()) }
+            c => Err(crate::verified::bad_shape("a Lean.Compiler.LCNF.CacheAuxDeclResult", c)),
+        }
+    }
+}
+
+/// A `Lean.Compiler.LCNF.CacheAuxDeclResult` by its constructor.
+pub enum LcnfCacheAuxDeclResultView<'a> {
+    New,
+    AlreadyCached(LcnfCacheAuxDeclResultAlreadyCached<'a>),
+}
+
+impl<'a> Clone for LcnfCacheAuxDeclResultView<'a> {
+    #[inline(always)]
+    fn clone(&self) -> Self { *self }
+}
+
+impl<'a> Copy for LcnfCacheAuxDeclResultView<'a> {}
+
+/// A `Lean.Compiler.LCNF.CacheAuxDeclResult.alreadyCached`.
+pub struct LcnfCacheAuxDeclResultAlreadyCached<'a>(Ref<'a, LcnfCacheAuxDeclResult>);
+
+impl<'a> Clone for LcnfCacheAuxDeclResultAlreadyCached<'a> {
+    #[inline(always)]
+    fn clone(&self) -> Self { *self }
+}
+
+impl<'a> Copy for LcnfCacheAuxDeclResultAlreadyCached<'a> {}
+
+impl<'a> LcnfCacheAuxDeclResultAlreadyCached<'a> {
+    #[inline(always)]
+    pub fn this(self) -> Ref<'a, LcnfCacheAuxDeclResult> { self.0 }
+    /// `decl_name : Lean.Name`
+    #[inline(always)]
+    pub fn decl_name(self) -> Ref<'a, Name> { unsafe { self.0.obj_field(1, 1, 0) } }
+}
+
+impl<'a> Ref<'a, LcnfCacheAuxDeclResult> {
+    /// The value by its constructor.
+    #[inline(always)]
+    pub fn view(self) -> LcnfCacheAuxDeclResultView<'a> {
+        match self.obj_tag() {
+            0 => LcnfCacheAuxDeclResultView::New,
+            1 => LcnfCacheAuxDeclResultView::AlreadyCached(LcnfCacheAuxDeclResultAlreadyCached(self)),
+            t => unreachable!("a Lean.Compiler.LCNF.CacheAuxDeclResult of constructor index {t}"),
+        }
+    }
+}
+
+impl Obj<LcnfCacheAuxDeclResult> {
+    /// `Lean.Compiler.LCNF.CacheAuxDeclResult.new`
+    pub fn new_() -> Self {
+        unsafe { Obj::scalar(0).cast() }
+    }
+    /// `Lean.Compiler.LCNF.CacheAuxDeclResult.alreadyCached`
+    pub fn already_cached(decl_name: Obj<Name>) -> Self {
+        let mut o = Obj::ctor::<1>(1, [decl_name.erase()], 0);
+        unsafe { o.cast() }
+    }
+}
+
+/// A `Lean.Compiler.LCNF.CacheAuxDeclResult`, owned and exclusive, by its constructor.
+pub enum LcnfCacheAuxDeclResultMut {
+    New,
+    AlreadyCached(LcnfCacheAuxDeclResultAlreadyCachedMut),
+}
+
+/// A `Lean.Compiler.LCNF.CacheAuxDeclResult.alreadyCached`, owned and exclusive: its fields are replaced, updated and set in place.
+pub struct LcnfCacheAuxDeclResultAlreadyCachedMut(Obj<LcnfCacheAuxDeclResult>);
+
+impl LcnfCacheAuxDeclResultAlreadyCachedMut {
+    /// The value, borrowed.
+    #[inline(always)]
+    pub fn get(&self) -> Ref<'_, LcnfCacheAuxDeclResult> { self.0.borrow() }
+    #[inline(always)]
+    pub fn into_obj(self) -> Obj<LcnfCacheAuxDeclResult> { self.0 }
+    /// `decl_name : Lean.Name`, replaced by `v`: the old value.
+    #[inline(always)]
+    pub fn replace_decl_name(&mut self, v: Obj<Name>) -> Obj<Name> { unsafe { self.0.replace_field(0, v.erase()).cast() } }
+    /// `decl_name : Lean.Name`, given to `f`, which gives the new value.
+    #[inline(always)]
+    pub fn update_decl_name(&mut self, f: impl FnOnce(Obj<Name>) -> Obj<Name>) { unsafe { self.0.update_field(0, |old| f(old.cast()).erase()) } }
+    /// `decl_name : Lean.Name`, given to `f`, which gives the new value or an error, which drops the whole value.
+    #[inline(always)]
+    pub fn try_update_decl_name<E>(mut self, f: impl FnOnce(Obj<Name>) -> Result<Obj<Name>, E>) -> Result<Self, E> { unsafe { self.0.try_update_field(0, |old| f(old.cast()).map(Obj::erase))?; } Ok(self) }
+    #[inline(always)]
+    pub fn set_decl_name(&mut self, v: Obj<Name>) { self.0.set_field(0, v.erase()) }
+}
+
+impl Obj<LcnfCacheAuxDeclResult> {
+    /// The value by its constructor, exclusive: itself when it is, else a copy sharing its fields.
+    pub fn into_mut(self) -> LcnfCacheAuxDeclResultMut {
+        match self.borrow().obj_tag() {
+            0 => { drop(self); LcnfCacheAuxDeclResultMut::New }
+            1 => LcnfCacheAuxDeclResultMut::AlreadyCached(LcnfCacheAuxDeclResultAlreadyCachedMut(self.unshared_obj())),
+            t => unreachable!("a Lean.Compiler.LCNF.CacheAuxDeclResult of constructor index {t}"),
+        }
+    }
+}
+
 /// The constructors these views read, as every compiled use must build them.
 pub const LAYOUTS: &[Layout] = &[
     Layout { name: "Lean.Name.anonymous._impl", cidx: 0, size: 0, usize: 0, ssize: 0 },
@@ -39607,4 +39715,6 @@ pub const LAYOUTS: &[Layout] = &[
     Layout { name: "Lean.Compiler.LCNF.SpecParamInfo.user", cidx: 3, size: 0, usize: 0, ssize: 0 },
     Layout { name: "Lean.Compiler.LCNF.SpecParamInfo.other", cidx: 4, size: 0, usize: 0, ssize: 0 },
     Layout { name: "Lean.Compiler.LCNF.SpecEntry.mk", cidx: 0, size: 2, usize: 0, ssize: 1 },
+    Layout { name: "Lean.Compiler.LCNF.CacheAuxDeclResult.new", cidx: 0, size: 0, usize: 0, ssize: 0 },
+    Layout { name: "Lean.Compiler.LCNF.CacheAuxDeclResult.alreadyCached", cidx: 1, size: 1, usize: 0, ssize: 0 },
 ];

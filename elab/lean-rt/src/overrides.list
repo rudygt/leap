@@ -372,3 +372,6 @@ Lean.Compiler.LCNF.Decl.extractClosed as LcnfDeclExtractClosed
 _private.Lean.Compiler.LCNF.ToImpure.0.Lean.Compiler.LCNF.Decl.toImpure as LcnfDeclToImpure
 Lean.Compiler.LCNF.getSpecEntryCore? as LcnfGetSpecEntryCore
 _private.Lean.Compiler.LCNF.Specialize.0.Lean.Compiler.LCNF.Specialize.main as LcnfSpecializeMain
+_private.Lean.Compiler.LCNF.CoalesceRC.0.Lean.Compiler.LCNF.Decl.coalesceRC as LcnfDeclCoalesceRc
+Lean.Compiler.LCNF.toposortDecls as LcnfToposortDecls
+_private.Lean.Compiler.LCNF.ExplicitBoxing.0.Lean.Compiler.LCNF.run as LcnfExplicitBoxingRun

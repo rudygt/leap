@@ -3201,6 +3201,30 @@ pub fn lcnf_save_spec_entries<H: Host>(rt: &mut Rt<H>, decls: Obj<Array<LcnfDecl
     rt.call_stub(531, (decls, a, a2, a3, a4, field5, ))
 }
 
+/// `Lean.isExtern : Lean.Environment → Lean.Name → Bool`
+#[inline(always)]
+pub fn lcnf_is_extern<H: Host>(rt: &mut Rt<H>, env: Obj<Any>, fn_: Obj<Name>) -> R<bool> {
+    rt.call_stub(532, (env, fn_, ))
+}
+
+/// `Lean.Compiler.LCNF.cacheAuxDecl : {pu : Lean.Compiler.LCNF.Purity} → Lean.Compiler.LCNF.Decl pu → Lean.Compiler.LCNF.CompilerM Lean.Compiler.LCNF.CacheAuxDeclResult`
+#[inline(always)]
+pub fn lcnf_cache_aux_decl<H: Host>(rt: &mut Rt<H>, pu: u8, decl: Obj<LcnfDecl>, a: Ref<'_, LcnfCompilerContext>, a3: Ref<'_, StRef<CompilerMState>>, a4: Ref<'_, CoreContext>, a5: Ref<'_, StRef<CoreState>>, field6: Erased) -> R<Obj<EstOut<Any, Any, LcnfCacheAuxDeclResult>>> {
+    rt.call_stub(533, (pu, decl, a, a3, a4, a5, field6, ))
+}
+
+/// `Lean.getBuiltinInitFnNameFor? : Lean.Environment → Lean.Name → Option Lean.Name`
+#[inline(always)]
+pub fn lcnf_get_builtin_init_fn_name_for<H: Host>(rt: &mut Rt<H>, env: Obj<Any>, fn_: Obj<Name>) -> R<Obj<Opt<Name>>> {
+    rt.call_stub(534, (env, fn_, ))
+}
+
+/// `Lean.getInitFnNameFor? : Lean.Environment → Lean.Name → Option Lean.Name`
+#[inline(always)]
+pub fn lcnf_get_init_fn_name_for<H: Host>(rt: &mut Rt<H>, env: Obj<Any>, fn_: Obj<Name>) -> R<Obj<Opt<Name>>> {
+    rt.call_stub(535, (env, fn_, ))
+}
+
 /// Each function's name and signature, by its index.
 pub const CALLS: &[(&str, Sig)] = &[
     ("Leap.nativeFixedTerm", Sig { params: &[<Obj<Nat> as Param>::PASS], result: <Obj<Any> as Param>::PASS }),
@@ -3735,4 +3759,8 @@ pub const CALLS: &[(&str, Sig)] = &[
     ("_private.Lean.Compiler.LCNF.ToImpure.0.Lean.Compiler.LCNF.taggedReturnAttr", Sig { params: &[], result: <Obj<Any> as Param>::PASS }),
     ("Lean.Compiler.LCNF.isArrowClass?", Sig { params: &[<Obj<Expr> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Opt<Name>>> as Param>::PASS }),
     ("Lean.Compiler.LCNF.saveSpecEntries", Sig { params: &[<Obj<Array<LcnfDecl>> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Any>> as Param>::PASS }),
+    ("Lean.isExtern", Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <bool as Param>::PASS }),
+    ("Lean.Compiler.LCNF.cacheAuxDecl", Sig { params: &[<u8 as Param>::PASS, <Obj<LcnfDecl> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, LcnfCacheAuxDeclResult>> as Param>::PASS }),
+    ("Lean.getBuiltinInitFnNameFor?", Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <Obj<Opt<Name>> as Param>::PASS }),
+    ("Lean.getInitFnNameFor?", Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <Obj<Opt<Name>> as Param>::PASS }),
 ];

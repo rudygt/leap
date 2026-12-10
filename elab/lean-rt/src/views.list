@@ -251,3 +251,4 @@ Lean.Compiler.LCNF.CtorFieldInfo as LcnfCtorFieldInfo
 Lean.Compiler.LCNF.CtorLayout as LcnfCtorLayout
 Lean.Compiler.LCNF.SpecParamInfo as LcnfSpecParamInfo
 Lean.Compiler.LCNF.SpecEntry as LcnfSpecEntry
+Lean.Compiler.LCNF.CacheAuxDeclResult as LcnfCacheAuxDeclResult
