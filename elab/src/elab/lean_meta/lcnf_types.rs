@@ -867,18 +867,8 @@ lean_rt::prim! {
         let Some(idx_u) = p.idx().to_machine::<usize>() else {
             return rt.fallback_fn((e, s_ctx, s_st, d_ctx, c_ctx, c_st, core_ctx, core_st, w));
         };
-        // Fast reject FIRST: if `p.struct_()` is not a let-decl whose `.proj` chain reaches `.const`,
-        // `visit` will fail without side effects (assuming `s` is in lctx).
-        let s_ty = match lcnf::pure_proj_inst_start_type_if_const(rt, c_st, p.struct_()) {
-            Some(Some(ty)) => ty,
-            Some(None) => return Ok(none_ok()),
-            None => {
-                // `p.struct_()` is not a let-decl; check if it is in lctx (param/funDecl) -> definitely returns none.
-                if lcnf::pure_lctx_fvar_type(rt, c_st, p.struct_()).is_some() {
-                    return Ok(none_ok());
-                }
-                return rt.fallback_fn((e, s_ctx, s_st, d_ctx, c_ctx, c_st, core_ctx, core_st, w));
-            }
+        let Some(s_ty) = lcnf::pure_lctx_fvar_type(rt, c_st, p.struct_()) else {
+            return rt.fallback_fn((e, s_ctx, s_st, d_ctx, c_ctx, c_st, core_ctx, core_st, w));
         };
         let env_obj = core_st.with_value(rt, |st| st.env().to_owned());
         let checked_env = Env::resolve(rt, env_obj.borrow())?;
@@ -1039,7 +1029,6 @@ pub(super) fn expr_head_const_lean<C: Core>(rt: &mut Rt<H<C>>, mut e: Ref<'_, le
         match e.view(rt)? {
             lean::ExprView::App(a) => e = a.fn_(rt)?,
             lean::ExprView::Const(c) => return Ok(Some(c.decl_name(rt)?.to_owned())),
-            lean::ExprView::Mdata(m) => e = m.expr(rt)?,
             _ => return Ok(None),
         }
     }

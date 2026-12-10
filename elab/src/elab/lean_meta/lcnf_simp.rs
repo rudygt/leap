@@ -4146,29 +4146,8 @@ impl<'a> SimpRunner<'a> {
         let Some(idx_u) = p.idx().to_machine::<usize>() else {
             return Err(SimpErr::BailToLean);
         };
-        let s_ty = {
-            let Some(d0) = self.overlay.find_let(p.struct_()) else {
-                return Ok(None);
-            };
-            let mut cur = p.struct_();
-            let mut reaches_const = false;
-            for _ in 0..64 {
-                let Some(d) = self.overlay.find_let(cur) else {
-                    break;
-                };
-                match d.value().view() {
-                    LcnfLetValueView::Proj(pp) => cur = pp.struct_(),
-                    LcnfLetValueView::Const(_) => {
-                        reaches_const = true;
-                        break;
-                    }
-                    _ => break,
-                }
-            }
-            if !reaches_const {
-                return Ok(None);
-            }
-            d0.type_().to_owned()
+        let Some(s_ty) = self.overlay.get_type(p.struct_()) else {
+            return Err(SimpErr::BailToLean);
         };
         let Some(s_head_const) = expr_head_const_lean(rt, s_ty.borrow())? else {
             return Ok(None);

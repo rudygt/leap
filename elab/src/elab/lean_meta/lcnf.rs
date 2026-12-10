@@ -4478,59 +4478,6 @@ lean_rt::prim! {
     }
 }
 
-/// Follow `.proj` links through `CompilerM.State.lctx.letDecls` (pure phase). Returns `false` if the
-/// chain definitely cannot end in a `.const` let-value (e.g. hits a param, funDecl, `.fvar`, `.lit`,
-/// or `.erased`), in which case `Simp.inlineProjInst?` always returns `none`.
-pub(super) fn pure_proj_inst_chain_is_const<C: Core>(
-    rt: &Rt<MetaHost<C>>,
-    c_st: Ref<'_, StRef<CompilerMState>>,
-    start: Ref<'_, FVarId>,
-) -> bool {
-    c_st.with_value(rt, |st| {
-        let lets = st.lctx().let_decls_pure();
-        let mut cur = start;
-        for _ in 0..64 {
-            let Some(d) = fvar_hashmap_find(lets, cur) else {
-                return false;
-            };
-            match d.value().view() {
-                LcnfLetValueView::Proj(p) => cur = p.struct_(),
-                LcnfLetValueView::Const(_) => return true,
-                _ => return false,
-            }
-        }
-        true
-    })
-}
-
-/// Check whether `start` is a let-decl whose `.proj` chain reaches a `.const`, returning `start`'s type
-/// (`Some(Some(ty))`), `Some(None)` if the chain cannot reach `.const`, or `None` if `start` is not a let-decl.
-pub(super) fn pure_proj_inst_start_type_if_const<C: Core>(
-    rt: &Rt<MetaHost<C>>,
-    c_st: Ref<'_, StRef<CompilerMState>>,
-    start: Ref<'_, FVarId>,
-) -> Option<Option<Obj<Expr>>> {
-    c_st.with_value(rt, |st| {
-        let lets = st.lctx().let_decls_pure();
-        let first = fvar_hashmap_find(lets, start)?;
-        let ty = first.type_().to_owned();
-        let mut cur_val = first.value();
-        for _ in 0..64 {
-            match cur_val.view() {
-                LcnfLetValueView::Const(_) => return Some(Some(ty)),
-                LcnfLetValueView::Proj(p) => {
-                    let Some(d) = fvar_hashmap_find(lets, p.struct_()) else {
-                        return Some(None);
-                    };
-                    cur_val = d.value();
-                }
-                _ => return Some(None),
-            }
-        }
-        Some(Some(ty))
-    })
-}
-
 /// Follow `.proj` links from `fvar_id` in `c_st.lctx.let_decls_pure`, pushing each index onto `projs`,
 /// until reaching a `.const (declName, us, args)` (`Some(...)`) or failing (`None`).
 pub(super) fn pure_follow_proj_chain_to_const<C: Core>(
