@@ -871,6 +871,12 @@ impl std::ops::Deref for BoundConstants {
 }
 
 impl BoundConstants {
+    /// The bindings and their log, without the answers derived from them: what a captured view keeps. The answers are
+    /// counted references to maps of earlier queries, which a copy would count again on the pages that hold them.
+    fn snapshot(&self) -> Self {
+        Self { map: self.map.clone(), log: self.log.clone(), ..Self::default() }
+    }
+
     fn insert(&mut self, n: u32, binding: Binding, newest: usize) {
         self.log.push_back((newest, n));
         self.map.insert(n, binding);
