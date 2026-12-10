@@ -127,15 +127,17 @@ import sys, time
 from pathlib import Path
 BUDGET = 65
 now = time.time()
-day = time.strftime('%Y-%m-%d', time.gmtime(now))
-path = Path(sys.argv[1]) / f'{day}.samples'
-samples = [tuple(map(float, l.split())) for l in path.read_text().splitlines() if l.strip()] if path.is_file() else []
-if not samples or samples[-1][0] - samples[0][0] < 3600:
+read = lambda t: [tuple(map(float, l.split())) for l in (Path(sys.argv[1]) / f"{time.strftime('%Y-%m-%d', time.gmtime(t))}.samples").read_text().splitlines() if l.strip()] \
+    if (Path(sys.argv[1]) / f"{time.strftime('%Y-%m-%d', time.gmtime(t))}.samples").is_file() else []
+today, yesterday = read(now), read(now - 86400)
+if not today or not yesterday:
     print(0)
     sys.exit()
-t, total = samples[-1]
-t0, total0 = next(s for s in samples if s[0] >= t - 3 * 3600)
-rate = (total - total0) / max(t - t0, 1)
+# The rate is the last 24 hours' (a day's nightly and daily lanes once, not a burst taken for the day's pace): today's
+# spend so far plus yesterday's after this time of day.
+t, total = today[-1]
+before = next((v for s, v in yesterday if s >= t - 86400), yesterday[-1][1])
+rate = (total + yesterday[-1][1] - before) / 86400
 midnight = (int(now) // 86400 + 1) * 86400
 over = total + rate * (midnight - t) - BUDGET
 print(0 if over <= 0 else 7200 if over <= 5 else 14400 if over <= 10 else 28800)

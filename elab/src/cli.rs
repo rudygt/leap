@@ -3860,7 +3860,8 @@ fn cached_prefix(cache: &crate::build::user_cache::UserCache, base: &crate::buil
     for m in modules {
         let Some(imports) = m.imports.iter().map(|i| hashes.get(i.module.as_str()).copied()).collect::<Option<Vec<_>>>() else { continue };
         let Ok(source) = std::fs::read(&m.file) else { continue };
-        let module_key = crate::build::user_cache::UserCache::key(&key, &m.name, &source, settings[&m.name].get(), &imports);
+        let module_key = crate::build::user_cache::UserCache::key(
+            &crate::build::user_cache::UserCache::module_key(&key, &m.name, &source, settings[&m.name].get()), &imports);
         let Some(entry) = cache.lookup(&module_key, &m.file) else { continue };
         if leap_only && !crate::build::user_cache::leap_built(cache, &entry) { continue; }
         hashes.insert(&m.name, entry.artifact);
@@ -5019,7 +5020,8 @@ fn has_any_cached_artifact(
         let Some(imports) = m.imports.iter().map(|i| hashes.get(i.module.as_str()).copied()).collect::<Option<Vec<_>>>() else {
             continue;
         };
-        let module_key = crate::build::user_cache::UserCache::key(&key, &m.name, &source, settings[&m.name].get(), &imports);
+        let module_key = crate::build::user_cache::UserCache::key(
+            &crate::build::user_cache::UserCache::module_key(&key, &m.name, &source, settings[&m.name].get()), &imports);
         if let Some(entry) = cache.lookup(&module_key, &m.file) {
             hashes.insert(&m.name, entry.artifact);
             return true;
