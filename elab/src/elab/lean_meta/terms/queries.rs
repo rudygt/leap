@@ -485,7 +485,7 @@ lean_rt::prim! {
 }
 lean_rt::prim! {
     /// `Std.DTreeMap.Internal.Impl.insert._at_.Lean.NameMap.insert.spec_0._redArg`.
-    fn name_tree_insert_prim[C: Core](_rt: H<C>) for lean_rt::overrides::DTreeMapImplInsertAtredArg => (key, value, tree) -> Obj<NameTree> {
+    pub(in crate::elab::lean_meta) fn name_tree_insert_prim[C: Core](_rt: H<C>) for lean_rt::overrides::DTreeMapImplInsertAtredArg => (key, value, tree) -> Obj<NameTree> {
         name_tree_insert(tree, key, value)
     }
 }
