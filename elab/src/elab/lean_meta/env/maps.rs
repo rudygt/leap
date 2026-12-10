@@ -487,6 +487,7 @@ mod tests {
                 }
                 let owner_ty = crate::elab::lean_meta::boundary::lean_expr(&mut rt.host, owner_ty);
                 use crate::elab::lean_meta::metam::{CoreArgs, testing::{core_context, core_state}};
+                crate::elab::lean_meta::state::record_base(rt).unwrap();
                 let cctx = core_context(rt, 1000);
                 for (source, expected) in [(&initial, false), (&branches[0], true), (&initial, false)] {
                     let checked = Env::resolve(rt, source.borrow()).unwrap();
