@@ -1,10 +1,29 @@
 //! Copy-on-write data in immutable environment snapshots.
 use std::{ops::{Deref, DerefMut}, rc::Rc};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static ZYGOTE_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Mark whether the current process is the post-base zygote (between `Zygote::freeze_base` and
+/// lane teardown). In zygote mode, `Shared` and the 3-tier frozen collections mutate dedicated
+/// owned post-base storage in place without `Box::leak` or `Rc` refcounts, and forked lanes call
+/// `freeze_in_lane` / `layer_for_lane` once after fork to borrow that storage read-only.
+pub fn set_zygote_mode(on: bool) {
+    ZYGOTE_MODE.store(on, Ordering::Release);
+}
+
+#[inline(always)]
+pub fn in_zygote_mode() -> bool {
+    ZYGOTE_MODE.load(Ordering::Relaxed)
+}
 
 #[derive(Debug)]
 pub enum Shared<T: 'static> {
     Live(Rc<T>),
+    Zygote(Box<T>),
     Frozen(&'static T),
+    #[doc(hidden)]
+    Moved,
 }
 
 impl<T: PartialEq + 'static> PartialEq for Shared<T> {
@@ -23,12 +42,20 @@ impl<'de, T: serde::Deserialize<'de> + 'static> serde::Deserialize<'de> for Shar
     }
 }
 
-impl<T: 'static> Clone for Shared<T> {
+impl<T: Clone + 'static> Clone for Shared<T> {
     #[inline(always)]
     fn clone(&self) -> Self {
         match self {
             Self::Live(rc) => Self::Live(rc.clone()),
+            Self::Zygote(b) => {
+                if in_zygote_mode() {
+                    Self::Zygote(Box::new((**b).clone()))
+                } else {
+                    Self::Live(Rc::new((**b).clone()))
+                }
+            }
             Self::Frozen(r) => Self::Frozen(*r),
+            Self::Moved => unreachable!("Shared::Moved"),
         }
     }
 }
@@ -155,10 +182,16 @@ impl<'de> serde::Deserialize<'de> for SharedStr {
 }
 
 impl<T: Default + 'static> Default for Shared<T> {
-    fn default() -> Self { Self::Live(Rc::new(T::default())) }
+    fn default() -> Self { Self::from(T::default()) }
 }
 impl<T: 'static> From<T> for Shared<T> {
-    fn from(value: T) -> Self { Self::Live(Rc::new(value)) }
+    fn from(value: T) -> Self {
+        if in_zygote_mode() {
+            Self::Zygote(Box::new(value))
+        } else {
+            Self::Live(Rc::new(value))
+        }
+    }
 }
 impl<T: 'static> Shared<T> {
     /// Whether `a` and `b` are the same value, not copies: no change made through either since one was cloned from
@@ -167,7 +200,9 @@ impl<T: 'static> Shared<T> {
     pub fn into_inner(self) -> T where T: Clone {
         match self {
             Self::Live(r) => Rc::try_unwrap(r).unwrap_or_else(|r| (*r).clone()),
+            Self::Zygote(b) => *b,
             Self::Frozen(r) => r.clone(),
+            Self::Moved => unreachable!("Shared::Moved"),
         }
     }
 
@@ -175,7 +210,8 @@ impl<T: 'static> Shared<T> {
     pub fn frozen_ref(&self) -> Option<&'static T> {
         match self {
             Self::Frozen(r) => Some(*r),
-            Self::Live(_) => None,
+            Self::Live(_) | Self::Zygote(_) => None,
+            Self::Moved => unreachable!("Shared::Moved"),
         }
     }
 
@@ -191,33 +227,75 @@ impl<T: 'static> Shared<T> {
     pub fn identity(this: &Self) -> Identity<T> {
         match this {
             Self::Live(rc) => Identity::Live(Rc::downgrade(rc)),
+            Self::Zygote(b) => Identity::Frozen(&**b as *const T),
             Self::Frozen(r) => Identity::Frozen(*r as *const T),
+            Self::Moved => unreachable!("Shared::Moved"),
         }
     }
-    /// Freeze this value in the single-threaded zygote so post-fork clones and drops perform zero refcount writes.
-    /// Freeze this value in the single-threaded zygote so post-fork clones and drops perform zero refcount writes.
+    /// Freeze this value once in `freeze_base()` before the first `fork()`.
     pub fn freeze(&mut self) where T: 'static {
-        if let Self::Live(rc) = self {
-            let leaked: &'static Rc<T> = Box::leak(Box::new(rc.clone()));
-            let r: &'static T = &**leaked;
-            *self = Self::Frozen(r);
+        match self {
+            Self::Live(rc) => {
+                let leaked: &'static Rc<T> = Box::leak(Box::new(rc.clone()));
+                let r: &'static T = &**leaked;
+                *self = Self::Frozen(r);
+            }
+            Self::Zygote(_) => {
+                let Self::Zygote(b) = std::mem::replace(self, Self::Moved) else { unreachable!() };
+                *self = Self::Frozen(Box::leak(b));
+            }
+            Self::Frozen(_) => {}
+            Self::Moved => unreachable!("Shared::Moved"),
+        }
+    }
+
+    #[inline]
+    pub fn layer_for_lane(&mut self) where T: 'static {
+        self.freeze_in_lane();
+    }
+
+    /// Freeze an inherited `Live` or `Zygote` handle inside a forked lane without touching any
+    /// inherited refcount or heap page (only the lane-local `Shared` shell is rewritten).
+    pub fn freeze_in_lane(&mut self) where T: 'static {
+        match self {
+            Self::Live(_) => {
+                let Self::Live(rc) = std::mem::replace(self, Self::Moved) else { unreachable!() };
+                let leaked: &'static Rc<T> = Box::leak(Box::new(rc));
+                *self = Self::Frozen(&**leaked);
+            }
+            Self::Zygote(_) => {
+                let Self::Zygote(b) = std::mem::replace(self, Self::Moved) else { unreachable!() };
+                *self = Self::Frozen(Box::leak(b));
+            }
+            Self::Frozen(_) => {}
+            Self::Moved => unreachable!("Shared::Moved"),
         }
     }
 
     /// Mutate the inner value before freezing (for recursively freezing nested `Shared` / `FrozenMap` fields).
     pub fn freeze_with(&mut self, f: impl FnOnce(&mut T)) where T: Clone + 'static {
-        if let Self::Live(rc) = self {
-            f(Rc::make_mut(rc));
-            self.freeze();
+        match self {
+            Self::Live(rc) => {
+                f(Rc::make_mut(rc));
+                self.freeze();
+            }
+            Self::Zygote(b) => {
+                f(b);
+                self.freeze();
+            }
+            Self::Frozen(_) => {}
+            Self::Moved => unreachable!("Shared::Moved"),
         }
     }
 
-    /// Return a mutable reference only if this is a uniquely owned `Live` handle (never clones or mutates `Frozen`).
+    /// Return a mutable reference only if this is a uniquely owned handle (never clones or mutates `Frozen`).
     #[inline(always)]
     pub fn unique_mut(&mut self) -> Option<&mut T> {
         match self {
             Self::Live(rc) => Rc::get_mut(rc),
+            Self::Zygote(b) => Some(&mut **b),
             Self::Frozen(_) => None,
+            Self::Moved => unreachable!("Shared::Moved"),
         }
     }
 }
@@ -244,7 +322,9 @@ impl<T: 'static> Deref for Shared<T> {
     fn deref(&self) -> &T {
         match self {
             Self::Live(rc) => rc,
+            Self::Zygote(b) => b,
             Self::Frozen(r) => r,
+            Self::Moved => unreachable!("Shared::Moved"),
         }
     }
 }
@@ -252,11 +332,16 @@ impl<T: Clone + 'static> DerefMut for Shared<T> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut T {
         if let Self::Frozen(r) = self {
-            *self = Self::Live(Rc::new((*r).clone()));
+            *self = if in_zygote_mode() {
+                Self::Zygote(Box::new((*r).clone()))
+            } else {
+                Self::Live(Rc::new((*r).clone()))
+            };
         }
         match self {
             Self::Live(rc) => Rc::make_mut(rc),
-            Self::Frozen(_) => unreachable!(),
+            Self::Zygote(b) => &mut **b,
+            Self::Frozen(_) | Self::Moved => unreachable!(),
         }
     }
 }
@@ -310,6 +395,11 @@ impl<T: Clone + 'static> AppendVec<T> {
         });
         self.tail.freeze();
     }
+    pub fn layer_for_lane(&mut self) where T: 'static {
+        self.base.freeze_in_lane();
+        self.chunks.freeze_in_lane();
+        self.tail.freeze_in_lane();
+    }
     #[inline]
     pub fn len(&self) -> usize {
         self.base.len() + (self.chunks.len() << APPEND_CHUNK_SHIFT) + self.tail.len()
@@ -356,7 +446,10 @@ impl<T: Clone + 'static> AppendVec<T> {
     pub fn push(&mut self, value: T) {
         self.tail.push(value);
         if self.tail.len() == APPEND_CHUNK_LEN {
-            let full = std::mem::take(&mut self.tail);
+            let mut full = std::mem::take(&mut self.tail);
+            if in_zygote_mode() {
+                full.freeze();
+            }
             self.chunks.push(full);
         }
     }
@@ -520,14 +613,17 @@ impl<K: Eq + std::hash::Hash, V> LaneMap<K, V> {
 
 /// Immutable imported metadata with persistent overrides for saved declaration environments.
 #[derive(Clone)]
-pub struct LayeredMap<K: 'static, V: 'static> {
+pub struct LayeredMap<K: Clone + 'static, V: Clone + 'static> {
     base: Shared<rustc_hash::FxHashMap<K, V>>,
+    /// Post-base zygote additions/tombstones: mutated in-place in the zygote (`Shared::Zygote`),
+    /// then frozen to `Shared::Frozen` in each forked lane via `freeze_for_lane()`.
+    zygote: Option<Shared<rustc_hash::FxHashMap<K, Option<V>>>>,
     changes: Option<im::HashMap<K, Option<Rc<V>>, rustc_hash::FxBuildHasher>>,
     /// 64-bit two-bit Bloom filter over keys in `changes`, avoiding `im::HashMap` lookups on the
     /// common miss path when a frozen lane records a handful of local updates.
     bloom: u64,
     len: usize,
-    /// Set in a forked lane so updates always go into `changes` instead of mutating `base` in place.
+    /// Set in a forked lane so updates always go into `changes` instead of mutating `base` or `zygote`.
     frozen: bool,
 }
 
@@ -546,7 +642,7 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> Default for 
 
 impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> From<rustc_hash::FxHashMap<K, V>> for LayeredMap<K, V> {
     fn from(base: rustc_hash::FxHashMap<K, V>) -> Self {
-        Self { len: base.len(), base: Shared::from(base), changes: None, bloom: 0, frozen: false }
+        Self { len: base.len(), base: Shared::from(base), zygote: None, changes: None, bloom: 0, frozen: false }
     }
 }
 
@@ -554,7 +650,8 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
     /// The structure census's entries: the base's (a lane's inherited) and the changes' (a lane's own); and the bytes
     /// of an entry of each.
     pub fn census_layers(&self) -> ([usize; 2], [usize; 2]) {
-        ([self.base.len(), self.changes.as_ref().map_or(0, im::HashMap::len)], [std::mem::size_of::<(K, V)>(), std::mem::size_of::<(K, Option<Rc<V>>)>()])
+        let base_n = self.base.len() + self.zygote.as_ref().map_or(0, |z| z.len());
+        ([base_n, self.changes.as_ref().map_or(0, im::HashMap::len)], [std::mem::size_of::<(K, V)>(), std::mem::size_of::<(K, Option<Rc<V>>)>()])
     }
 
     /// Leave spare buckets for failed lookups before sharing imported metadata.
@@ -564,8 +661,19 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
         base.reserve(base.len());
     }
 
-    /// Flatten and freeze the base map in the single-threaded zygote before `fork()`.
+    /// Flatten and freeze the base map once in `freeze_base()` before the first `fork()`.
     pub fn freeze_for_fork(&mut self) {
+        if let Some(zyg) = self.zygote.take() {
+            if !zyg.is_empty() {
+                let base = &mut *self.base;
+                for (k, v) in zyg.iter() {
+                    match v {
+                        Some(v) => { base.insert(k.clone(), v.clone()); }
+                        None => { base.remove(k); }
+                    }
+                }
+            }
+        }
         if let Some(changes) = self.changes.take() {
             if !changes.is_empty() {
                 let base = &mut *self.base;
@@ -583,25 +691,46 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
 
     pub fn freeze_for_lane(&mut self) {
         self.frozen = true;
+        if let Some(z) = &mut self.zygote {
+            z.freeze_in_lane();
+        }
+    }
+
+    #[inline]
+    fn get_inherited(&self, key: &K) -> Option<&V> {
+        if let Some(z) = &self.zygote
+            && let Some(entry) = z.get(key)
+        {
+            return entry.as_ref();
+        }
+        self.base.get(key)
     }
 
     #[inline]
     pub fn get(&self, key: &K) -> Option<&V> {
-        if self.bloom == 0 { return self.base.get(key); }
+        if self.bloom == 0 { return self.get_inherited(key); }
         let mask = bloom_mask(key);
-        if (self.bloom & mask) != mask { return self.base.get(key); }
+        if (self.bloom & mask) != mask { return self.get_inherited(key); }
         if let Some(value) = self.changes.as_ref().and_then(|c| c.get(key)) { value.as_deref() }
-        else { self.base.get(key) }
+        else { self.get_inherited(key) }
     }
 
     #[inline]
     pub fn contains_key(&self, key: &K) -> bool { self.get(key).is_some() }
 
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-        if !self.frozen && self.changes.as_ref().is_none_or(im::HashMap::is_empty) && let Some(base) = self.base.unique_mut() {
-            let old = base.insert(key, value);
-            self.len += usize::from(old.is_none());
-            return old;
+        if !self.frozen && self.changes.as_ref().is_none_or(im::HashMap::is_empty) {
+            if self.zygote.is_none() && let Some(base) = self.base.unique_mut() {
+                let old = base.insert(key, value);
+                self.len += usize::from(old.is_none());
+                return old;
+            }
+            if in_zygote_mode() {
+                let old = self.get_inherited(&key).cloned();
+                self.len += usize::from(old.is_none());
+                self.zygote.get_or_insert_with(|| Shared::from(rustc_hash::FxHashMap::default())).make_mut().insert(key, Some(value));
+                return old;
+            }
         }
         let old = self.get(&key).cloned();
         self.len += usize::from(old.is_none());
@@ -611,13 +740,25 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
     }
 
     pub fn remove(&mut self, key: &K) -> Option<V> {
-        if !self.frozen && self.changes.as_ref().is_none_or(im::HashMap::is_empty) && let Some(base) = self.base.unique_mut() {
-            let old = base.remove(key);
-            self.len -= usize::from(old.is_some());
-            return old;
+        if !self.frozen && self.changes.as_ref().is_none_or(im::HashMap::is_empty) {
+            if self.zygote.is_none() && let Some(base) = self.base.unique_mut() {
+                let old = base.remove(key);
+                self.len -= usize::from(old.is_some());
+                return old;
+            }
+            if in_zygote_mode() {
+                let old = self.get_inherited(key)?.clone();
+                if self.base.contains_key(key) {
+                    self.zygote.get_or_insert_with(|| Shared::from(rustc_hash::FxHashMap::default())).make_mut().insert(key.clone(), None);
+                } else if let Some(z) = &mut self.zygote {
+                    z.make_mut().remove(key);
+                }
+                self.len -= 1;
+                return Some(old);
+            }
         }
         let old = self.get(key)?.clone();
-        if self.base.contains_key(key) {
+        if self.get_inherited(key).is_some() {
             self.bloom |= bloom_mask(key);
             self.changes.get_or_insert_with(Default::default).insert(key.clone(), None);
         } else if let Some(changes) = &mut self.changes {
@@ -628,8 +769,17 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
     }
 
     fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
-        self.base.iter().filter(|(key, _)| !self.changes.as_ref().is_some_and(|c| c.contains_key(*key)))
-            .chain(self.changes.iter().flat_map(|c| c.iter()).filter_map(|(key, value)| value.as_deref().map(|value| (key, value))))
+        let zyg = self.zygote.as_deref();
+        let chg = self.changes.as_ref();
+        let base_iter = self.base.iter().filter(move |(k, _)| {
+            !chg.is_some_and(|c| c.contains_key(*k)) && !zyg.is_some_and(|z| z.contains_key(*k))
+        });
+        let zyg_iter = zyg.into_iter().flat_map(|z| z.iter()).filter_map(move |(k, v)| {
+            if chg.is_some_and(|c| c.contains_key(k)) { return None; }
+            v.as_ref().map(|v| (k, v))
+        });
+        let chg_iter = chg.into_iter().flat_map(|c| c.iter()).filter_map(|(k, v)| v.as_deref().map(|v| (k, v)));
+        base_iter.chain(zyg_iter).chain(chg_iter)
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &K> { self.iter().map(|(key, _)| key) }
@@ -639,10 +789,11 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
 
 /// A set over a [`LayeredMap`]: a lane forked from the zygote inserts into its own layer instead of copying the set.
 #[derive(Clone)]
-pub struct LayeredSet<K: 'static>(LayeredMap<K, ()>);
+pub struct LayeredSet<K: Clone + 'static>(LayeredMap<K, ()>);
 
 pub struct LayeredSetIdentity<K: Clone + Eq + std::hash::Hash + 'static> {
     base: Identity<rustc_hash::FxHashMap<K, ()>>,
+    zygote: Option<Identity<rustc_hash::FxHashMap<K, Option<()>>>>,
     changes: Option<im::HashMap<K, Option<Rc<()>>, rustc_hash::FxBuildHasher>>,
     len: usize,
 }
@@ -663,12 +814,18 @@ impl<K: Clone + Eq + std::hash::Hash + 'static> LayeredSet<K> {
     pub fn identity(&self) -> LayeredSetIdentity<K> {
         LayeredSetIdentity {
             base: Shared::identity(&self.0.base),
+            zygote: self.0.zygote.as_ref().map(Shared::identity),
             changes: self.0.changes.clone(),
             len: self.0.len,
         }
     }
     pub fn same_identity(&self, id: &LayeredSetIdentity<K>) -> bool {
-        self.0.len == id.len && id.base.is(&self.0.base) && match (&self.0.changes, &id.changes) {
+        let same_zyg = match (&self.0.zygote, &id.zygote) {
+            (None, None) => true,
+            (Some(a), Some(b)) => b.is(a),
+            _ => false,
+        };
+        self.0.len == id.len && id.base.is(&self.0.base) && same_zyg && match (&self.0.changes, &id.changes) {
             (None, None) => true,
             (Some(a), Some(b)) => a.ptr_eq(b),
             _ => false,
@@ -772,7 +929,7 @@ fn name_bits_from(keys: impl Iterator<Item = crate::name::Name>) -> Rc<Vec<u64>>
 /// A [`LayeredMap`] keyed by [`Name`] with a conservative dense bitset pre-filter (~75 KiB for 600K names),
 /// rejecting the common ~98% miss probes in one bit test without hashing or probing the underlying `FxHashMap`.
 #[derive(Clone)]
-pub struct NameBitMap<V: 'static> {
+pub struct NameBitMap<V: Clone + 'static> {
     map: LayeredMap<crate::name::Name, V>,
     bits: Shared<Vec<u64>>,
 }
@@ -786,7 +943,7 @@ impl<V: Clone + 'static> Default for NameBitMap<V> {
 impl<V: Clone + 'static> From<rustc_hash::FxHashMap<crate::name::Name, V>> for NameBitMap<V> {
     fn from(base: rustc_hash::FxHashMap<crate::name::Name, V>) -> Self {
         let bits = name_bits_from(base.keys().copied());
-        Self { map: LayeredMap::from(base), bits: Shared::Live(bits) }
+        Self { map: LayeredMap::from(base), bits: Shared::from((*bits).clone()) }
     }
 }
 
@@ -797,7 +954,7 @@ impl<V: Clone + 'static> NameBitMap<V> {
         self.map.freeze_for_fork();
         self.bits.freeze();
     }
-    pub fn freeze_for_lane(&mut self) { self.map.freeze_for_lane(); }
+    pub fn freeze_for_lane(&mut self) { self.map.freeze_for_lane(); self.bits.freeze_in_lane(); }
     #[inline(always)]
     pub fn get(&self, key: &crate::name::Name) -> Option<&V> {
         if !name_bit_has(&self.bits, *key) {
@@ -850,7 +1007,7 @@ pub struct NameBitSet {
 impl From<rustc_hash::FxHashSet<crate::name::Name>> for NameBitSet {
     fn from(s: rustc_hash::FxHashSet<crate::name::Name>) -> Self {
         let bits = name_bits_from(s.iter().copied());
-        Self { set: LayeredSet::from(s), bits: Shared::Live(bits) }
+        Self { set: LayeredSet::from(s), bits: Shared::from((*bits).clone()) }
     }
 }
 
@@ -859,7 +1016,7 @@ impl NameBitSet {
         self.set.freeze_for_fork();
         self.bits.freeze();
     }
-    pub fn freeze_for_lane(&mut self) { self.set.freeze_for_lane(); }
+    pub fn freeze_for_lane(&mut self) { self.set.freeze_for_lane(); self.bits.freeze_in_lane(); }
     pub fn identity(&self) -> LayeredSetIdentity<crate::name::Name> { self.set.identity() }
     pub fn same_identity(&self, id: &LayeredSetIdentity<crate::name::Name>) -> bool { self.set.same_identity(id) }
     pub fn reserve_imported(&mut self) { self.set.reserve_imported(); }
@@ -1072,11 +1229,12 @@ pub(crate) fn clear_set<T>(values: &mut rustc_hash::FxHashSet<T>) {
 }
 
 
-/// Persistent map backed by an optional frozen read-only zygote table plus an `Option<im::HashMap>` overlay.
-/// After `freeze()` in the single-threaded zygote, `overlay` is `None`, so clones, lookups, inserts, and drops
-/// in forked lanes never write to inherited pages (not even `im::HashMap`'s internal `Arc<S>` hasher!).
+/// Persistent map backed by an optional frozen base table, an optional post-base zygote table
+/// (mutated in-place in the zygote and frozen to `&'static` in each forked lane), and an
+/// `Option<im::HashMap>` lane overlay.
 pub struct FrozenMap<K: 'static, V: 'static, S: 'static = rustc_hash::FxBuildHasher> {
     base: Option<&'static std::collections::HashMap<K, V, S>>,
+    zygote: Option<Shared<std::collections::HashMap<K, Option<V>, S>>>,
     overlay: Option<im::HashMap<K, Option<V>, S>>,
 }
 
@@ -1088,14 +1246,14 @@ impl<K: Eq + std::hash::Hash + Clone + std::fmt::Debug + 'static, V: Clone + std
 impl<K: Clone + 'static, V: Clone + 'static, S: Clone + 'static> Clone for FrozenMap<K, V, S> {
     #[inline]
     fn clone(&self) -> Self {
-        Self { base: self.base, overlay: self.overlay.clone() }
+        Self { base: self.base, zygote: self.zygote.clone(), overlay: self.overlay.clone() }
     }
 }
 
 impl<K: 'static, V: 'static, S: Default + 'static> Default for FrozenMap<K, V, S> {
     #[inline]
     fn default() -> Self {
-        Self { base: None, overlay: None }
+        Self { base: None, zygote: None, overlay: None }
     }
 }
 
@@ -1105,6 +1263,12 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
         let a = self.base.map_or(std::ptr::null(), |b| b as *const _);
         let b = other.base.map_or(std::ptr::null(), |b| b as *const _);
         if !std::ptr::eq(a, b) { return false; }
+        let same_zyg = match (&self.zygote, &other.zygote) {
+            (None, None) => true,
+            (Some(x), Some(y)) => Shared::ptr_eq(x, y),
+            _ => false,
+        };
+        if !same_zyg { return false; }
         match (&self.overlay, &other.overlay) {
             (None, None) => true,
             (Some(x), Some(y)) => x.ptr_eq(y),
@@ -1118,6 +1282,24 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
     }
 
     #[inline]
+    fn zyg_mut(&mut self) -> &mut std::collections::HashMap<K, Option<V>, S> {
+        self.zygote.get_or_insert_with(|| Shared::from(std::collections::HashMap::with_hasher(S::default()))).make_mut()
+    }
+
+    #[inline]
+    fn get_inherited<Q: ?Sized + Eq + std::hash::Hash>(&self, key: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        if let Some(z) = &self.zygote
+            && let Some(entry) = z.get(key)
+        {
+            return entry.as_ref();
+        }
+        self.base.and_then(|b| b.get(key))
+    }
+
+    #[inline]
     pub fn get<Q: ?Sized + Eq + std::hash::Hash>(&self, key: &Q) -> Option<&V>
     where
         K: std::borrow::Borrow<Q>,
@@ -1127,7 +1309,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
         {
             return entry.as_ref();
         }
-        self.base.and_then(|b| b.get(key))
+        self.get_inherited(key)
     }
 
     #[inline]
@@ -1140,15 +1322,24 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
 
     #[inline]
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-        let base = self.base;
-        let ov = self.ov_mut();
-        if ov.contains_key(&key) {
-            ov.insert(key, Some(value)).flatten()
-        } else {
-            let old = base.and_then(|b| b.get(&key)).cloned();
-            ov.insert(key, Some(value));
-            old
+        if self.overlay.is_none() && in_zygote_mode() {
+            let base = self.base;
+            let z = self.zyg_mut();
+            if z.contains_key(&key) {
+                return z.insert(key, Some(value)).flatten();
+            } else {
+                let old = base.and_then(|b| b.get(&key)).cloned();
+                z.insert(key, Some(value));
+                return old;
+            }
         }
+        let old = if self.overlay.as_ref().is_some_and(|ov| ov.contains_key(&key)) {
+            None
+        } else {
+            self.get_inherited(&key).cloned()
+        };
+        let prev = self.ov_mut().insert(key, Some(value));
+        if let Some(p) = prev { p } else { old }
     }
 
     #[inline]
@@ -1157,17 +1348,35 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
         K: std::borrow::Borrow<Q>,
         Q: ToOwned<Owned = K>,
     {
-        let base = self.base;
+        if self.overlay.is_none() && in_zygote_mode() {
+            let base = self.base;
+            if let Some(z) = &mut self.zygote
+                && z.contains_key(key)
+            {
+                let zm = z.make_mut();
+                if base.is_some_and(|b| b.contains_key(key)) {
+                    return zm.insert(key.to_owned(), None).flatten();
+                } else {
+                    return zm.remove(key).flatten();
+                }
+            }
+            if let Some(v) = base.and_then(|b| b.get(key)).cloned() {
+                self.zyg_mut().insert(key.to_owned(), None);
+                return Some(v);
+            }
+            return None;
+        }
+        let in_inherited = self.get_inherited(key).is_some();
         if let Some(ov) = &mut self.overlay
             && ov.contains_key(key)
         {
-            if base.is_some_and(|b| b.contains_key(key)) {
+            if in_inherited {
                 return ov.insert(key.to_owned(), None).flatten();
             } else {
                 return ov.remove(key).flatten();
             }
         }
-        if let Some(v) = base.and_then(|b| b.get(key)).cloned() {
+        if let Some(v) = self.get_inherited(key).cloned() {
             self.ov_mut().insert(key.to_owned(), None);
             return Some(v);
         }
@@ -1192,24 +1401,58 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
         K: std::borrow::Borrow<Q>,
         Q: ?Sized + std::hash::Hash + Eq,
     {
-        let base = self.base;
+        if self.overlay.is_none() && in_zygote_mode() {
+            let base = self.base;
+            let z = self.zyg_mut();
+            if !z.contains_key(key) {
+                let (orig_k, orig_v) = base.and_then(|b| b.get_key_value(key))?;
+                z.insert(orig_k.clone(), Some(orig_v.clone()));
+            }
+            return z.get_mut(key).and_then(Option::as_mut);
+        }
+        let seeded = if self.overlay.as_ref().is_some_and(|ov| ov.contains_key(key)) {
+            None
+        } else {
+            let found = if let Some(z) = &self.zygote
+                && let Some((orig_k, opt_v)) = z.get_key_value(key)
+            {
+                opt_v.as_ref().map(|v| (orig_k.clone(), v.clone()))
+            } else {
+                self.base.and_then(|b| b.get_key_value(key)).map(|(k, v)| (k.clone(), v.clone()))
+            };
+            Some(found?)
+        };
         let ov = self.ov_mut();
-        if !ov.contains_key(key) {
-            let (orig_k, orig_v) = base.and_then(|b| b.get_key_value(key))?;
-            ov.insert(orig_k.clone(), Some(orig_v.clone()));
+        if let Some((orig_k, orig_v)) = seeded {
+            ov.insert(orig_k, Some(orig_v));
         }
         ov.get_mut(key).and_then(Option::as_mut)
     }
 
     #[inline]
     pub fn entry_or_insert_with(&mut self, key: K, f: impl FnOnce() -> V) -> &mut V {
-        let base = self.base;
+        if self.overlay.is_none() && in_zygote_mode() {
+            let base = self.base;
+            let z = self.zyg_mut();
+            if !z.contains_key(&key) {
+                let v = base.and_then(|b| b.get(&key)).cloned().unwrap_or_else(f);
+                z.insert(key.clone(), Some(v));
+            } else if z.get(&key).is_some_and(Option::is_none) {
+                z.insert(key.clone(), Some(f()));
+            }
+            return z.get_mut(&key).and_then(Option::as_mut).expect("inserted entry");
+        }
+        let mut f = Some(f);
+        let seeded = if self.overlay.as_ref().is_some_and(|ov| ov.contains_key(&key)) {
+            None
+        } else {
+            Some(self.get_inherited(&key).cloned().unwrap_or_else(|| f.take().unwrap()()))
+        };
         let ov = self.ov_mut();
-        if !ov.contains_key(&key) {
-            let v = base.and_then(|b| b.get(&key)).cloned().unwrap_or_else(f);
+        if let Some(v) = seeded {
             ov.insert(key.clone(), Some(v));
         } else if ov.get(&key).is_some_and(Option::is_none) {
-            ov.insert(key.clone(), Some(f()));
+            ov.insert(key.clone(), Some(f.take().unwrap()()));
         }
         ov.get_mut(&key).and_then(Option::as_mut).expect("inserted entry")
     }
@@ -1221,37 +1464,57 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
 
     pub fn clear(&mut self) {
         self.base = None;
+        self.zygote = None;
         self.overlay = None;
     }
 
     pub fn is_empty(&self) -> bool {
-        if self.base.is_none() {
+        if self.base.is_none() && self.zygote.is_none() {
             return self.overlay.as_ref().is_none_or(|ov| ov.values().all(Option::is_none));
         }
         self.iter().next().is_none()
     }
 
     pub fn len(&self) -> usize {
-        let Some(ov) = &self.overlay else {
+        if self.zygote.is_none() && self.overlay.is_none() {
             return self.base.map_or(0, |b| b.len());
-        };
+        }
         let mut n = self.base.map_or(0, |b| b.len());
-        for (k, v) in ov.iter() {
-            let in_base = self.base.is_some_and(|b| b.contains_key(k));
-            match (in_base, v.is_some()) {
-                (false, true) => n += 1,
-                (true, false) => n -= 1,
-                _ => {}
+        if let Some(z) = &self.zygote {
+            for (k, v) in z.iter() {
+                let in_base = self.base.is_some_and(|b| b.contains_key(k));
+                match (in_base, v.is_some()) {
+                    (false, true) => n += 1,
+                    (true, false) => n -= 1,
+                    _ => {}
+                }
+            }
+        }
+        if let Some(ov) = &self.overlay {
+            for (k, v) in ov.iter() {
+                let in_inh = self.get_inherited(k).is_some();
+                match (in_inh, v.is_some()) {
+                    (false, true) => n += 1,
+                    (true, false) => n -= 1,
+                    _ => {}
+                }
             }
         }
         n
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        let zyg = self.zygote.as_deref();
         let ov = self.overlay.as_ref();
-        let base_iter = self.base.into_iter().flat_map(|b| b.iter()).filter(move |(k, _)| !ov.is_some_and(|m| m.contains_key(*k)));
+        let base_iter = self.base.into_iter().flat_map(|b| b.iter()).filter(move |(k, _)| {
+            !ov.is_some_and(|m| m.contains_key(*k)) && !zyg.is_some_and(|z| z.contains_key(*k))
+        });
+        let zyg_iter = zyg.into_iter().flat_map(|z| z.iter()).filter_map(move |(k, v)| {
+            if ov.is_some_and(|m| m.contains_key(k)) { return None; }
+            v.as_ref().map(|v| (k, v))
+        });
         let over_iter = ov.into_iter().flat_map(|m| m.iter()).filter_map(|(k, v)| v.as_ref().map(|v| (k, v)));
-        base_iter.chain(over_iter)
+        base_iter.chain(zyg_iter).chain(over_iter)
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &K> {
@@ -1262,37 +1525,35 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
         self.iter().map(|(_, v)| v)
     }
 
-    /// Flatten `base + overlay` into a single read-only zygote table so post-fork lanes never mutate HAMT nodes.
+    /// Borrow post-base zygote storage read-only inside a forked lane without touching zygote pages.
+    pub fn layer_for_lane(&mut self) {
+        if let Some(z) = &mut self.zygote {
+            z.freeze_in_lane();
+        }
+    }
+
+    /// Flatten `base + zygote + overlay` into a single read-only base table (called once in `freeze_base()`).
     pub fn freeze(&mut self) where K: 'static, V: 'static, S: 'static {
         self.freeze_values(|_| {});
     }
 
-    /// Flatten `base + overlay` into a read-only zygote table, applying `f` to freeze each value first.
+    /// Flatten `base + zygote + overlay` into a read-only base table, applying `f` to freeze each value first.
     pub fn freeze_values(&mut self, mut f: impl FnMut(&mut V)) where K: 'static, V: 'static, S: 'static {
-        let Some(ov) = self.overlay.as_ref() else { return };
-        if ov.is_empty() {
+        let has_zyg = self.zygote.as_ref().is_some_and(|z| !z.is_empty());
+        let has_ov = self.overlay.as_ref().is_some_and(|ov| !ov.is_empty());
+        if !has_zyg && !has_ov {
+            self.zygote = None;
             self.overlay = None;
             return;
         }
-        let ov = self.overlay.as_ref().unwrap();
         let mut flat: std::collections::HashMap<K, V, S> = std::collections::HashMap::with_capacity_and_hasher(self.len(), S::default());
-        if let Some(b) = self.base {
-            for (k, v) in b.iter() {
-                if !ov.contains_key(k) {
-                    let mut v = v.clone();
-                    f(&mut v);
-                    flat.insert(k.clone(), v);
-                }
-            }
-        }
-        for (k, v) in ov.iter() {
-            if let Some(v) = v {
-                let mut v = v.clone();
-                f(&mut v);
-                flat.insert(k.clone(), v);
-            }
+        for (k, v) in self.iter() {
+            let mut v = v.clone();
+            f(&mut v);
+            flat.insert(k.clone(), v);
         }
         self.base = if flat.is_empty() { None } else { Some(Box::leak(Box::new(flat))) };
+        self.zygote = None;
         self.overlay = None;
     }
 }
@@ -1322,9 +1583,7 @@ impl<K: Eq + std::hash::Hash + Clone + serde::Serialize + 'static, V: Clone + se
     fn serialize<Ser: serde::Serializer>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error> {
         use serde::ser::SerializeMap;
         let mut map = serializer.serialize_map(Some(self.len()))?;
-        for (k, v) in self.iter() {
-            map.serialize_entry(k, v)?;
-        }
+        for (k, v) in self.iter() { map.serialize_entry(k, v)?; }
         map.end()
     }
 }
@@ -1337,9 +1596,7 @@ impl<'de, K: Eq + std::hash::Hash + Clone + serde::Deserialize<'de> + 'static, V
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("a map") }
             fn visit_map<A: serde::de::MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
                 let mut m = FrozenMap::default();
-                while let Some((k, v)) = access.next_entry()? {
-                    m.insert(k, v);
-                }
+                while let Some((k, v)) = access.next_entry()? { m.insert(k, v); }
                 Ok(m)
             }
         }
@@ -1347,9 +1604,11 @@ impl<'de, K: Eq + std::hash::Hash + Clone + serde::Deserialize<'de> + 'static, V
     }
 }
 
-/// Persistent set backed by an optional frozen read-only zygote hash set plus an `Option<im::HashMap>` overlay.
+/// Persistent set backed by an optional frozen base hash set, an optional post-base zygote table,
+/// and an `Option<im::HashMap>` lane overlay.
 pub struct FrozenSet<K: 'static, S: 'static = rustc_hash::FxBuildHasher> {
     base: Option<&'static std::collections::HashSet<K, S>>,
+    zygote: Option<Shared<std::collections::HashMap<K, bool, S>>>,
     overlay: Option<im::HashMap<K, bool, S>>,
 }
 
@@ -1361,14 +1620,14 @@ impl<K: Eq + std::hash::Hash + Clone + std::fmt::Debug + 'static, S: std::hash::
 impl<K: Clone + 'static, S: Clone + 'static> Clone for FrozenSet<K, S> {
     #[inline]
     fn clone(&self) -> Self {
-        Self { base: self.base, overlay: self.overlay.clone() }
+        Self { base: self.base, zygote: self.zygote.clone(), overlay: self.overlay.clone() }
     }
 }
 
 impl<K: 'static, S: Default + 'static> Default for FrozenSet<K, S> {
     #[inline]
     fn default() -> Self {
-        Self { base: None, overlay: None }
+        Self { base: None, zygote: None, overlay: None }
     }
 }
 
@@ -1376,6 +1635,24 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, S: std::hash::BuildHasher + Defa
     #[inline]
     fn ov_mut(&mut self) -> &mut im::HashMap<K, bool, S> {
         self.overlay.get_or_insert_with(|| im::HashMap::with_hasher(S::default()))
+    }
+
+    #[inline]
+    fn zyg_mut(&mut self) -> &mut std::collections::HashMap<K, bool, S> {
+        self.zygote.get_or_insert_with(|| Shared::from(std::collections::HashMap::with_hasher(S::default()))).make_mut()
+    }
+
+    #[inline]
+    fn contains_inherited<Q: ?Sized + Eq + std::hash::Hash>(&self, key: &Q) -> bool
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        if let Some(z) = &self.zygote
+            && let Some(&present) = z.get(key)
+        {
+            return present;
+        }
+        self.base.is_some_and(|b| b.contains(key))
     }
 
     #[inline]
@@ -1388,13 +1665,17 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, S: std::hash::BuildHasher + Defa
         {
             return present;
         }
-        self.base.is_some_and(|b| b.contains(key))
+        self.contains_inherited(key)
     }
 
     #[inline]
     pub fn insert(&mut self, key: K) -> bool {
         if self.contains(&key) { return false; }
-        self.ov_mut().insert(key, true);
+        if self.overlay.is_none() && in_zygote_mode() {
+            self.zyg_mut().insert(key, true);
+        } else {
+            self.ov_mut().insert(key, true);
+        }
         true
     }
 
@@ -1405,7 +1686,15 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, S: std::hash::BuildHasher + Defa
         Q: ToOwned<Owned = K>,
     {
         if !self.contains(key) { return false; }
-        if self.base.is_some_and(|b| b.contains(key)) {
+        if self.overlay.is_none() && in_zygote_mode() {
+            if self.base.is_some_and(|b| b.contains(key)) {
+                self.zyg_mut().insert(key.to_owned(), false);
+            } else if let Some(z) = &mut self.zygote {
+                z.make_mut().remove(key);
+            }
+            return true;
+        }
+        if self.contains_inherited(key) {
             self.ov_mut().insert(key.to_owned(), false);
         } else if let Some(ov) = &mut self.overlay {
             ov.remove(key);
@@ -1414,16 +1703,28 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, S: std::hash::BuildHasher + Defa
     }
 
     pub fn len(&self) -> usize {
-        let Some(ov) = &self.overlay else {
+        if self.zygote.is_none() && self.overlay.is_none() {
             return self.base.map_or(0, |b| b.len());
-        };
+        }
         let mut n = self.base.map_or(0, |b| b.len());
-        for (k, &present) in ov.iter() {
-            let in_base = self.base.is_some_and(|b| b.contains(k));
-            match (in_base, present) {
-                (false, true) => n += 1,
-                (true, false) => n -= 1,
-                _ => {}
+        if let Some(z) = &self.zygote {
+            for (k, &present) in z.iter() {
+                let in_base = self.base.is_some_and(|b| b.contains(k));
+                match (in_base, present) {
+                    (false, true) => n += 1,
+                    (true, false) => n -= 1,
+                    _ => {}
+                }
+            }
+        }
+        if let Some(ov) = &self.overlay {
+            for (k, &present) in ov.iter() {
+                let in_inh = self.contains_inherited(k);
+                match (in_inh, present) {
+                    (false, true) => n += 1,
+                    (true, false) => n -= 1,
+                    _ => {}
+                }
             }
         }
         n
@@ -1432,15 +1733,30 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, S: std::hash::BuildHasher + Defa
     pub fn is_empty(&self) -> bool { self.len() == 0 }
 
     pub fn iter(&self) -> impl Iterator<Item = &K> {
+        let zyg = self.zygote.as_deref();
         let ov = self.overlay.as_ref();
-        let base_iter = self.base.into_iter().flat_map(|b| b.iter()).filter(move |k| !ov.is_some_and(|m| m.contains_key(*k)));
+        let base_iter = self.base.into_iter().flat_map(|b| b.iter()).filter(move |k| {
+            !ov.is_some_and(|m| m.contains_key(*k)) && !zyg.is_some_and(|z| z.contains_key(*k))
+        });
+        let zyg_iter = zyg.into_iter().flat_map(|z| z.iter()).filter_map(move |(k, &p)| {
+            if ov.is_some_and(|m| m.contains_key(k)) { return None; }
+            p.then_some(k)
+        });
         let over_iter = ov.into_iter().flat_map(|m| m.iter()).filter_map(|(k, &p)| p.then_some(k));
-        base_iter.chain(over_iter)
+        base_iter.chain(zyg_iter).chain(over_iter)
+    }
+
+    pub fn layer_for_lane(&mut self) {
+        if let Some(z) = &mut self.zygote {
+            z.freeze_in_lane();
+        }
     }
 
     pub fn freeze(&mut self) where K: 'static, S: 'static {
-        let Some(ov) = self.overlay.as_ref() else { return };
-        if ov.is_empty() {
+        let has_zyg = self.zygote.as_ref().is_some_and(|z| !z.is_empty());
+        let has_ov = self.overlay.as_ref().is_some_and(|ov| !ov.is_empty());
+        if !has_zyg && !has_ov {
+            self.zygote = None;
             self.overlay = None;
             return;
         }
@@ -1449,6 +1765,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, S: std::hash::BuildHasher + Defa
             flat.insert(k.clone());
         }
         self.base = if flat.is_empty() { None } else { Some(Box::leak(Box::new(flat))) };
+        self.zygote = None;
         self.overlay = None;
     }
 }
@@ -1478,9 +1795,13 @@ impl<'de, K: Eq + std::hash::Hash + Clone + serde::Deserialize<'de> + 'static, S
     }
 }
 
-/// Persistent indexed vector backed by an optional frozen read-only zygote slice plus an `Option<im::HashMap>` overlay.
+/// Persistent indexed vector backed by an optional frozen base slice, optional post-base zygote
+/// append tail + overrides (mutated in-place in the zygote and frozen in forked lanes), and an
+/// `Option<im::HashMap>` lane overlay.
 pub struct FrozenVec<T: Clone + 'static> {
     base: Option<&'static [T]>,
+    zygote_tail: Option<Shared<Vec<T>>>,
+    zygote_ov: Option<Shared<rustc_hash::FxHashMap<usize, T>>>,
     overlay: Option<im::HashMap<usize, T, rustc_hash::FxBuildHasher>>,
     len: usize,
 }
@@ -1488,18 +1809,26 @@ pub struct FrozenVec<T: Clone + 'static> {
 impl<T: Clone + 'static> Clone for FrozenVec<T> {
     #[inline]
     fn clone(&self) -> Self {
-        Self { base: self.base, overlay: self.overlay.clone(), len: self.len }
+        Self {
+            base: self.base,
+            zygote_tail: self.zygote_tail.clone(),
+            zygote_ov: self.zygote_ov.clone(),
+            overlay: self.overlay.clone(),
+            len: self.len,
+        }
     }
 }
 
 impl<T: Clone + 'static> Default for FrozenVec<T> {
     #[inline]
     fn default() -> Self {
-        Self { base: None, overlay: None, len: 0 }
+        Self { base: None, zygote_tail: None, zygote_ov: None, overlay: None, len: 0 }
     }
 }
 
 impl<T: Clone + 'static> FrozenVec<T> {
+    #[inline]
+    fn base_len(&self) -> usize { self.base.map_or(0, |b| b.len()) }
     #[inline]
     fn ov_mut(&mut self) -> &mut im::HashMap<usize, T, rustc_hash::FxBuildHasher> {
         self.overlay.get_or_insert_with(|| im::HashMap::with_hasher(rustc_hash::FxBuildHasher))
@@ -1511,9 +1840,12 @@ impl<T: Clone + 'static> FrozenVec<T> {
     #[inline]
     pub fn front(&self) -> Option<&T> { if self.len == 0 { None } else { Some(&self[0]) } }
     #[inline]
-    pub fn get(&self, i: usize) -> Option<&T> {
-        if i >= self.len { return None; }
-        if let Some(ov) = &self.overlay
+    fn get_inherited(&self, i: usize) -> Option<&T> {
+        let bl = self.base_len();
+        if i >= bl {
+            return self.zygote_tail.as_ref().and_then(|z| z.get(i - bl));
+        }
+        if let Some(ov) = &self.zygote_ov
             && let Some(v) = ov.get(&i)
         {
             return Some(v);
@@ -1521,18 +1853,52 @@ impl<T: Clone + 'static> FrozenVec<T> {
         self.base.and_then(|b| b.get(i))
     }
     #[inline]
+    pub fn get(&self, i: usize) -> Option<&T> {
+        if i >= self.len { return None; }
+        if let Some(ov) = &self.overlay
+            && let Some(v) = ov.get(&i)
+        {
+            return Some(v);
+        }
+        self.get_inherited(i)
+    }
+    #[inline]
     pub fn push_back(&mut self, value: T) {
         let i = self.len;
+        if self.overlay.is_none() && in_zygote_mode() {
+            let bl = self.base_len();
+            let tail = self.zygote_tail.get_or_insert_with(|| Shared::from(Vec::new())).make_mut();
+            debug_assert_eq!(bl + tail.len(), i);
+            tail.push(value);
+            self.len = i + 1;
+            return;
+        }
         self.len += 1;
         self.ov_mut().insert(i, value);
     }
     #[inline]
     pub fn get_mut(&mut self, i: usize) -> Option<&mut T> {
         if i >= self.len { return None; }
-        let base = self.base;
+        if self.overlay.is_none() && in_zygote_mode() {
+            let bl = self.base_len();
+            if i >= bl {
+                return self.zygote_tail.as_mut().and_then(|z| z.make_mut().get_mut(i - bl));
+            }
+            let base = self.base;
+            let zov = self.zygote_ov.get_or_insert_with(|| Shared::from(rustc_hash::FxHashMap::default())).make_mut();
+            if !zov.contains_key(&i) {
+                let v = base.and_then(|b| b.get(i))?.clone();
+                zov.insert(i, v);
+            }
+            return zov.get_mut(&i);
+        }
+        let seeded = if self.overlay.as_ref().is_some_and(|ov| ov.contains_key(&i)) {
+            None
+        } else {
+            Some(self.get_inherited(i)?.clone())
+        };
         let ov = self.ov_mut();
-        if !ov.contains_key(&i) {
-            let v = base.and_then(|b| b.get(i))?.clone();
+        if let Some(v) = seeded {
             ov.insert(i, v);
         }
         ov.get_mut(&i)
@@ -1540,13 +1906,25 @@ impl<T: Clone + 'static> FrozenVec<T> {
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         (0..self.len).map(move |i| &self[i])
     }
+    pub fn layer_for_lane(&mut self) {
+        if let Some(z) = &mut self.zygote_tail {
+            z.freeze_in_lane();
+        }
+        if let Some(z) = &mut self.zygote_ov {
+            z.freeze_in_lane();
+        }
+    }
     pub fn freeze(&mut self) {
         self.freeze_values(|_| {});
     }
 
     pub fn freeze_values(&mut self, mut f: impl FnMut(&mut T)) {
-        let Some(ov) = self.overlay.as_ref() else { return };
-        if ov.is_empty() {
+        let has_tail = self.zygote_tail.as_ref().is_some_and(|z| !z.is_empty());
+        let has_zov = self.zygote_ov.as_ref().is_some_and(|z| !z.is_empty());
+        let has_ov = self.overlay.as_ref().is_some_and(|ov| !ov.is_empty());
+        if !has_tail && !has_zov && !has_ov {
+            self.zygote_tail = None;
+            self.zygote_ov = None;
             self.overlay = None;
             return;
         }
@@ -1557,6 +1935,8 @@ impl<T: Clone + 'static> FrozenVec<T> {
             flat.push(v);
         }
         self.base = if flat.is_empty() { None } else { Some(Box::leak(flat.into_boxed_slice())) };
+        self.zygote_tail = None;
+        self.zygote_ov = None;
         self.overlay = None;
     }
 }
@@ -1566,12 +1946,7 @@ impl<T: Clone + 'static> std::ops::Index<usize> for FrozenVec<T> {
     #[inline]
     fn index(&self, i: usize) -> &T {
         assert!(i < self.len, "FrozenVec index out of bounds: {i} >= {}", self.len);
-        if let Some(ov) = &self.overlay
-            && let Some(v) = ov.get(&i)
-        {
-            return v;
-        }
-        &self.base.expect("FrozenVec base")[i]
+        self.get(i).expect("FrozenVec entry")
     }
 }
 
@@ -1603,5 +1978,61 @@ impl<'de, T: Clone + serde::Deserialize<'de> + 'static> serde::Deserialize<'de> 
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let vec = <Vec<T> as serde::Deserialize>::deserialize(deserializer)?;
         Ok(vec.into_iter().collect())
+    }
+}
+
+/// Read-only or interior-mutable shared handle (`Rc<T>` / `&'static T`) that does not require `T: Clone`.
+#[derive(Debug)]
+pub enum FrozenRc<T: 'static> {
+    Live(Rc<T>),
+    Frozen(&'static T),
+    #[doc(hidden)]
+    Moved,
+}
+
+impl<T: 'static> Clone for FrozenRc<T> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        match self {
+            Self::Live(rc) => Self::Live(rc.clone()),
+            Self::Frozen(r) => Self::Frozen(*r),
+            Self::Moved => unreachable!("FrozenRc::Moved"),
+        }
+    }
+}
+
+impl<T: Default + 'static> Default for FrozenRc<T> {
+    fn default() -> Self { Self::Live(Rc::new(T::default())) }
+}
+
+impl<T: 'static> From<T> for FrozenRc<T> {
+    fn from(value: T) -> Self { Self::Live(Rc::new(value)) }
+}
+
+impl<T: 'static> Deref for FrozenRc<T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        match self {
+            Self::Live(rc) => rc,
+            Self::Frozen(r) => r,
+            Self::Moved => unreachable!("FrozenRc::Moved"),
+        }
+    }
+}
+
+impl<T: 'static> FrozenRc<T> {
+    pub fn freeze(&mut self) {
+        if let Self::Live(rc) = self {
+            let leaked: &'static Rc<T> = Box::leak(Box::new(rc.clone()));
+            *self = Self::Frozen(&**leaked);
+        }
+    }
+    pub fn freeze_in_lane(&mut self) {
+        if matches!(self, Self::Live(_)) {
+            let Self::Live(rc) = std::mem::replace(self, Self::Moved) else { unreachable!() };
+            let leaked: &'static Rc<T> = Box::leak(Box::new(rc));
+            *self = Self::Frozen(&**leaked);
+        }
     }
 }

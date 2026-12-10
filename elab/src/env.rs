@@ -545,7 +545,7 @@ impl ImportedConstants {
 
     #[cold]
     #[inline(never)]
-    fn decode_value(&self, i: usize, mapped: &[crate::shared::Shared<MappedModule>], st: &Store, lane_memos: Option<&LaneMemos>) -> Const {
+    fn decode_value(&self, i: usize, mapped: &[crate::shared::FrozenRc<MappedModule>], st: &Store, lane_memos: Option<&LaneMemos>) -> Const {
         match &self.lazy {
             Some(l) => {
                 let meta = l[i];
@@ -556,7 +556,7 @@ impl ImportedConstants {
     }
 
     #[inline]
-    fn get_with(&self, i: usize, mapped: &[crate::shared::Shared<MappedModule>], st: &Store) -> &Const {
+    fn get_with(&self, i: usize, mapped: &[crate::shared::FrozenRc<MappedModule>], st: &Store) -> &Const {
         self.decoded[i].get_or_init(|| Box::new(self.decode_value(i, mapped, st, None)))
     }
 
@@ -1081,14 +1081,14 @@ impl LocalConstants {
 
     #[cold]
     #[inline(never)]
-    fn decode_value(&self, index: usize, mapped: &[crate::shared::Shared<MappedModule>], st: &Store, lane_memos: Option<&LaneMemos>) -> Const {
+    fn decode_value(&self, index: usize, mapped: &[crate::shared::FrozenRc<MappedModule>], st: &Store, lane_memos: Option<&LaneMemos>) -> Const {
         let (mod_idx, const_idx) = self.meta_at(index).source();
         assert!(mod_idx != u32::MAX, "uninitialized eager constant slot {index}");
         mapped[mod_idx as usize].decode_const(mod_idx, const_idx, st, lane_memos)
     }
 
     #[inline]
-    fn at(&self, index: usize, mapped: &[crate::shared::Shared<MappedModule>], st: &Store) -> &Const {
+    fn at(&self, index: usize, mapped: &[crate::shared::FrozenRc<MappedModule>], st: &Store) -> &Const {
         let slot = self.prefix.slot(index);
         if let Some(c) = slot.get() {
             return c;
@@ -1098,13 +1098,13 @@ impl LocalConstants {
 
     #[cold]
     #[inline(never)]
-    fn decode_lazy<'a>(&self, index: usize, slot: &'a OnceLock<Box<Const>>, mapped: &[crate::shared::Shared<MappedModule>], st: &Store) -> &'a Const {
+    fn decode_lazy<'a>(&self, index: usize, slot: &'a OnceLock<Box<Const>>, mapped: &[crate::shared::FrozenRc<MappedModule>], st: &Store) -> &'a Const {
         let (mod_idx, const_idx) = self.meta_at(index).source();
         assert!(mod_idx != u32::MAX, "uninitialized eager constant slot {index}");
         slot.get_or_init(|| Box::new(mapped[mod_idx as usize].decode_const(mod_idx, const_idx, st, None))).as_ref()
     }
 
-    fn iter<'a>(&'a self, mapped: &'a [crate::shared::Shared<MappedModule>], st: &'a Store) -> impl Iterator<Item = &'a Const> {
+    fn iter<'a>(&'a self, mapped: &'a [crate::shared::FrozenRc<MappedModule>], st: &'a Store) -> impl Iterator<Item = &'a Const> {
         (0..self.len()).map(move |i| self.at(i, mapped, st))
     }
 }
@@ -1293,7 +1293,7 @@ pub struct Env {
     imported: Arc<ImportedConstants>,
     consts: LocalConstants,
     /// Mapped artifact `Section::Constants` backing lazy constants, `wf`, `structural`, and theorem proofs.
-    mapped: Vec<crate::shared::Shared<MappedModule>>,
+    mapped: Vec<crate::shared::FrozenRc<MappedModule>>,
     /// The constant of each name id, `u32::MAX` for names without one: the snapshot's, mapped, then those
     /// [`Env::push`] adds.
     index: MapVec<u32>,
@@ -1368,6 +1368,14 @@ impl Env {
         self.structural_lazy.freeze();
     }
 
+    /// Freeze only newly appended write-once constant chunks and mapped modules in the zygote.
+    pub fn freeze_incremental(&mut self) {
+        self.consts.prefix.freeze_for_fork();
+        for m in &mut self.mapped {
+            m.freeze();
+        }
+    }
+
     #[inline]
     fn index_get(&self, n: usize) -> Option<u32> {
         if !self.lane_index_overrides.is_empty()
@@ -1415,12 +1423,16 @@ impl Env {
         let old_lm = self.lane_memos.replace(Default::default());
         let old_lwf = self.lane_wf.replace(LaneCache::new());
         let old_lst = self.lane_structural.replace(LaneCache::new());
+        self.wf.layer_for_lane();
+        self.structural.layer_for_lane();
+        self.wf_lazy.layer_for_lane();
+        self.structural_lazy.layer_for_lane();
         std::mem::forget((old_mapped, old_rep, old_ko, old_idx_ov, old_lw, old_ld, old_lm, old_lwf, old_lst));
     }
 
     pub(crate) fn add_mapped_module(&mut self, module: MappedModule) -> u32 {
         let idx = u32::try_from(self.mapped.len()).expect("mapped module count fits in u32");
-        self.mapped.push(crate::shared::Shared::from(module));
+        self.mapped.push(crate::shared::FrozenRc::from(module));
         idx
     }
 
@@ -2405,7 +2417,7 @@ pub fn save_lazy_deps(dir: &Path, names: &Names, env_names: u32, spec: &LazyDeps
 fn read_lazy_deps(
     path: &Path,
     artifacts_dir: Option<&Path>,
-) -> (ImportedConstants, Vec<crate::shared::Shared<MappedModule>>, rustc_hash::FxHashMap<Name, LazyWf>, rustc_hash::FxHashMap<Name, LazyStructural>) {
+) -> (ImportedConstants, Vec<crate::shared::FrozenRc<MappedModule>>, rustc_hash::FxHashMap<Name, LazyWf>, rustc_hash::FxHashMap<Name, LazyStructural>) {
     let data = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     assert!(data.len() >= 8 && &data[..8] == LAZY_DEPS_MAGIC, "{}: bad lazy_deps header", path.display());
     let mut r = R(&data, 8);
@@ -2421,7 +2433,7 @@ fn read_lazy_deps(
         r.1 += 8;
         let len = u64::from_le_bytes(r.0[r.1..r.1 + 8].try_into().unwrap()) as usize;
         r.1 += 8;
-        mapped.push(crate::shared::Shared::from(MappedModule::deferred(crate::artifact::path(store_dir, &hash), offset, len, hash)));
+        mapped.push(crate::shared::FrozenRc::from(MappedModule::deferred(crate::artifact::path(store_dir, &hash), offset, len, hash)));
     }
     let n_consts = r.u32() as usize;
     let mut consts = Vec::with_capacity(n_consts);

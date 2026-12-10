@@ -15,6 +15,10 @@ impl NameSet {
         self.pages.freeze_values(|page| page.freeze());
     }
 
+    pub fn layer_for_lane(&mut self) {
+        self.pages.layer_for_lane();
+    }
+
     #[inline]
     pub fn contains(&self, name: &Name) -> bool {
         let bit = name.0 & ((1 << PAGE_BITS) - 1);

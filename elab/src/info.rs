@@ -44,6 +44,10 @@ impl RedIndex {
         self.heads.freeze();
         self.links.freeze();
     }
+    fn layer_for_lane(&mut self) {
+        self.heads.layer_for_lane();
+        self.links.layer_for_lane();
+    }
     fn ptr_eq(&self, other: &Self) -> bool {
         self.heads.ptr_eq(&other.heads) && self.links.len() == other.links.len()
     }
@@ -155,6 +159,14 @@ impl Reducibility {
         self.extra.freeze();
         self.scope.freeze();
         self.overrides.freeze();
+    }
+    pub fn layer_for_lane(&mut self) {
+        self.entries.layer_for_lane();
+        self.imported.layer_for_lane();
+        self.sources.freeze_in_lane();
+        self.extra.layer_for_lane();
+        self.scope.freeze_in_lane();
+        self.overrides.layer_for_lane();
     }
     pub fn same_view(&self, other: &Self) -> bool {
         self.entries.ptr_eq(&other.entries) && self.imported.ptr_eq(&other.imported)
@@ -1712,6 +1724,9 @@ impl UnificationHints {
     fn freeze(&mut self) {
         self.entries.freeze();
     }
+    fn layer_for_lane(&mut self) {
+        self.entries.layer_for_lane();
+    }
     fn push(&mut self, entry: UnificationHintEntry) {
         self.entries.push_back(entry);
     }
@@ -2291,16 +2306,43 @@ impl Info {
     pub fn freeze_base(&mut self) {
         std::mem::forget(std::mem::take(&mut self.simp_entries));
         std::mem::forget(std::mem::take(&mut self.entry_rank));
-        self.freeze_layered_maps();
     }
 
     pub fn layer_for_lane(&mut self) {
         self.in_lane = true;
         std::mem::forget(std::mem::take(&mut self.simp_entries));
         std::mem::forget(std::mem::take(&mut self.entry_rank));
-        self.simp_restage_delta = None;
-        self.inst_restage_delta = None;
+        std::mem::forget(self.simp_restage_delta.take());
+        std::mem::forget(self.inst_restage_delta.take());
         self.freeze_layered_maps();
+        self.big_lits.layer_for_lane();
+        self.simp_sets.layer_for_lane();
+        self.simp_data.layer_for_lane();
+        self.saved_simp.layer_for_lane();
+        self.simprocs.layer_for_lane();
+        self.added.layer_for_lane();
+        self.namespace_links.layer_for_lane();
+        self.source_order.layer_for_lane();
+        self.red.layer_for_lane();
+        self.namespaces.layer_for_lane();
+        self.recursive.layer_for_lane();
+        self.instances.layer_for_lane();
+        self.inst_trie.layer_for_lane();
+        self.inst_view.bits.freeze_in_lane();
+        self.inst_private.1.freeze_in_lane();
+        self.scoped_instances.layer_for_lane();
+        self.default_instances.layer_for_lane();
+        self.coes.layer_for_lane();
+        self.aliases.layer_for_lane();
+        self.custom_eliminators.layer_for_lane();
+        self.ext_theorems.layer_for_lane();
+        self.congr_thms.layer_for_lane();
+        self.refl_lemmas.layer_for_lane();
+        self.monotone_lemmas.layer_for_lane();
+        self.unification_hints.layer_for_lane();
+        self.match_patterns.layer_for_lane();
+        self.eqns.layer_for_lane();
+        self.views.freeze_in_lane();
     }
 
     fn freeze_layered_maps(&mut self) {

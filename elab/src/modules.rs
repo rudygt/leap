@@ -1055,8 +1055,8 @@ impl AxiomCache {
 #[derive(Clone, Default)]
 struct Axioms {
     base: crate::shared::Shared<FxHashMap<u32, Const>>,
-    deferred: Option<crate::shared::Shared<AxiomViews>>,
-    cache: crate::shared::Shared<AxiomCache>,
+    deferred: Option<crate::shared::FrozenRc<AxiomViews>>,
+    cache: crate::shared::FrozenRc<AxiomCache>,
     /// Per-lane side cache for deferred axiom views so forked lanes do not write into inherited pages.
     lane: Option<std::rc::Rc<AxiomCache>>,
 }
@@ -1110,6 +1110,9 @@ impl Axioms {
         self.cache.freeze();
     }
     fn layer_for_lane(&mut self) {
+        self.base.freeze_in_lane();
+        if let Some(d) = &mut self.deferred { d.freeze_in_lane(); }
+        self.cache.freeze_in_lane();
         std::mem::forget(self.lane.replace(Default::default()));
     }
     /// Return the cached axiom view of constant `i`, or materialize `c.exported_axiom()` lazily without
@@ -1782,7 +1785,17 @@ impl Modules {
     }
 
     pub fn layer_for_lane(&mut self) {
+        self.server.layer_for_lane();
+        self.by_module.layer_for_lane();
+        self.names.layer_for_lane();
+        self.by_name.layer_for_lane();
+        self.imports.freeze_in_lane();
+        self.is_module.layer_for_lane();
+        self.of_const.layer_for_lane();
+        self.form.layer_for_lane();
         self.axioms.layer_for_lane();
+        self.adopted.layer_for_lane();
+        self.adopted_bits.freeze_in_lane();
         std::mem::forget(std::mem::take(&mut self.closures));
         std::mem::forget(std::mem::take(&mut self.headers));
     }

@@ -783,6 +783,8 @@ impl<C: Core> Elab<C> {
     }
 
     pub fn layer_for_lane(&mut self) {
+        self.rec_eqn_infos.layer_for_lane();
+        self.pf_eqn_infos.layer_for_lane();
         let fi = self.fun_ind_infos.clone();
         let old_fi = std::mem::replace(&mut self.fun_ind_infos, fi);
         let old_messages = std::mem::take(&mut self.messages);

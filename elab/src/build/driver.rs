@@ -664,6 +664,7 @@ fn build_with(
             drop(zygote);
             drop(cx.e.m.kernel.take());
             std::mem::forget(cx);
+            crate::shared::set_zygote_mode(false);
             leap_sys::allocator::zygote_restore_after_lanes();
             return Some(0);
         }
@@ -679,7 +680,8 @@ fn build_with(
                 drop(zygote);
                 drop(cx.e.m.kernel.take());
                 std::mem::forget(cx);
-                leap_sys::allocator::zygote_restore_after_lanes();
+                crate::shared::set_zygote_mode(false);
+            leap_sys::allocator::zygote_restore_after_lanes();
                 return Some(code);
             }
             recovery::Fork::Lane(index) => index,

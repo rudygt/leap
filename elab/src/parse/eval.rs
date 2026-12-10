@@ -444,7 +444,7 @@ impl Builtins {
 #[derive(Default)]
 pub struct Memo {
     consts: crate::shared::LaneMap<Name, V>,
-    builtins: crate::shared::Shared<OnceCell<Builtins>>,
+    builtins: crate::shared::FrozenRc<OnceCell<Builtins>>,
 }
 
 impl Memo {
@@ -461,6 +461,7 @@ impl Memo {
         self.consts.freeze_base();
     }
     pub(super) fn layer_for_lane(&mut self) {
+        self.builtins.freeze_in_lane();
         self.consts.layer_for_lane();
     }
 }

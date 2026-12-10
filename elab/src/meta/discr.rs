@@ -522,6 +522,13 @@ impl Trie {
         }
     }
 
+    pub fn layer_for_lane(&mut self) {
+        self.nodes.layer_for_lane();
+        if let Some(reads) = &mut self.reads {
+            reads.freeze_in_lane();
+        }
+    }
+
     pub fn new() -> Trie {
         let mut nodes = FrozenVec::default();
         nodes.push_back(Shared::from(Node::default()));
@@ -716,6 +723,7 @@ const INST_TRIE_MAGIC: &[u8; 8] = b"LEAPINST";
 enum TrieBacking {
     Live(std::sync::Arc<memmap2::Mmap>),
     Frozen(&'static [u8]),
+    Moved,
 }
 
 impl TrieBacking {
@@ -724,11 +732,19 @@ impl TrieBacking {
         match self {
             Self::Live(m) => m,
             Self::Frozen(s) => s,
+            Self::Moved => unreachable!("TrieBacking::Moved"),
         }
     }
     fn freeze(&mut self) {
         if let Self::Live(m) = self {
             let leaked: &'static std::sync::Arc<memmap2::Mmap> = Box::leak(Box::new(std::sync::Arc::clone(m)));
+            *self = Self::Frozen(&leaked[..]);
+        }
+    }
+    fn freeze_in_lane(&mut self) {
+        if matches!(self, Self::Live(_)) {
+            let Self::Live(m) = std::mem::replace(self, Self::Moved) else { unreachable!() };
+            let leaked: &'static std::sync::Arc<memmap2::Mmap> = Box::leak(Box::new(m));
             *self = Self::Frozen(&leaked[..]);
         }
     }
@@ -830,6 +846,14 @@ impl InstTrie {
         }
         self.added.freeze();
         self.overridden.freeze();
+    }
+
+    pub fn layer_for_lane(&mut self) {
+        if let Some(base) = &mut self.base {
+            base.backing.freeze_in_lane();
+        }
+        self.added.layer_for_lane();
+        self.overridden.layer_for_lane();
     }
 
     pub fn new() -> Self {

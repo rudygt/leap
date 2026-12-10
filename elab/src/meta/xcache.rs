@@ -32,6 +32,7 @@ use std::rc::Rc;
 #[derive(Clone, Default)]
 struct LayeredSet {
     base: crate::shared::Shared<rustc_hash::FxHashSet<Name>>,
+    zygote: Option<crate::shared::Shared<rustc_hash::FxHashSet<Name>>>,
     own: rustc_hash::FxHashSet<Name>,
     frozen: bool,
 }
@@ -39,20 +40,34 @@ struct LayeredSet {
 impl LayeredSet {
     #[inline]
     fn contains(&self, key: &Name) -> bool {
-        self.base.contains(key) || (!self.own.is_empty() && self.own.contains(key))
+        self.base.contains(key)
+            || self.zygote.as_ref().is_some_and(|z| z.contains(key))
+            || (!self.own.is_empty() && self.own.contains(key))
     }
 
     #[inline]
     fn insert(&mut self, key: Name) {
         if self.contains(&key) { return; }
-        if !self.frozen && self.own.is_empty() && let Some(base) = self.base.unique_mut() {
-            base.insert(key);
-        } else {
-            self.own.insert(key);
+        if !self.frozen && self.own.is_empty() {
+            if self.zygote.is_none() && let Some(base) = self.base.unique_mut() {
+                base.insert(key);
+                return;
+            }
+            if crate::shared::in_zygote_mode() {
+                self.zygote.get_or_insert_with(|| crate::shared::Shared::from(rustc_hash::FxHashSet::default())).make_mut().insert(key);
+                return;
+            }
         }
+        self.own.insert(key);
     }
 
     fn freeze_for_fork(&mut self) {
+        if let Some(zyg) = self.zygote.take() {
+            if !zyg.is_empty() {
+                let base = &mut *self.base;
+                base.extend(zyg.iter().copied());
+            }
+        }
         if !self.own.is_empty() {
             let own = std::mem::take(&mut self.own);
             let base = &mut *self.base;
@@ -63,6 +78,9 @@ impl LayeredSet {
 
     fn freeze_for_lane(&mut self) {
         self.frozen = true;
+        if let Some(z) = &mut self.zygote {
+            z.freeze_in_lane();
+        }
         std::mem::forget(std::mem::take(&mut self.own));
     }
 }

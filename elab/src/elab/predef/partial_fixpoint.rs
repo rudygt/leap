@@ -23,7 +23,7 @@ pub enum FixpointType {
 
 /// Lean's `PartialFixpoint.EqnInfo`: the clique's functions, the packed non-recursive definition, the fixed
 /// parameters, each function's fixpoint kind and its cleaned type and value (recursive calls as constants).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct EqnInfo {
     pub decl_names: Vec<Name>,
     pub non_rec: Name,

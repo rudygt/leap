@@ -580,22 +580,15 @@ impl<'a> Zygote<'a> {
     /// Build shared image entry tables before forking multiple lanes, then release clean dependency
     /// `Section::Ir`, `Section::Entries`, and `Section::Constants` pages so only pages lanes actually touch stay mapped.
     pub(super) fn freeze_for_fork(&mut self) {
-        self.cx.e.freeze_for_fork();
+        // Post-base tables (`Info`, `XCache`, `Modules`, `Elab`, `Env` frozen maps) use 3-tier
+        // `Shared::Zygote` storage mutated in-place in the zygote and frozen in lanes via
+        // `layer_for_lane()`, so per-fork work only freezes incremental write-once structures
+        // (parser scopes, constant chunks, mapped artifacts, newly created Lean objects).
         self.cx.ps.freeze_for_fork();
-        self.cx.e.m.info.freeze_for_fork();
-        self.cx.e.m.xcache.freeze_for_fork();
-        self.cx.e.m.env.freeze_for_fork();
-        if let Some(m) = self.cx.e.m.modules.as_mut() { m.freeze_for_fork(); }
+        self.cx.e.m.env.freeze_incremental();
         crate::elab::lean_meta::freeze_for_fork(&mut self.cx.e);
-        crate::parse::tokens::TokenStr::touch_tls();
-        crate::elab::hygiene::touch_tls();
-        crate::tactic_dump::touch_tls();
-        crate::meta::touch_ex_tls();
-        crate::env::touch_tls();
-        crate::elab::stx_tmpl::touch_tls();
         lean_rt::obj::freeze_tls_for_fork();
-        leap_sys::allocator::collect_default_heap(true);
-        leap_sys::allocator::seal_meta_for_fork();
+        leap_sys::allocator::collect_default_heap(false);
     }
 
     /// Prepare and freeze the shared dependency base on `cx` before switching the zygote to its
@@ -638,6 +631,7 @@ impl<'a> Zygote<'a> {
             leap_sys::write_watch::before_fork();
         }
         leap_sys::allocator::zygote_after_first_fork();
+        crate::shared::set_zygote_mode(true);
         lean_rt::obj::after_base_freeze();
         if let Some(kernel) = cx.e.m.kernel.as_mut() {
             kernel.reallocate_buffers();

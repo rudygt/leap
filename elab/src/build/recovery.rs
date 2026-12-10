@@ -460,6 +460,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
             Forked::Child => {
                 leap_sys::write_watch::in_child_reset();
                 IN_LANE.store(true, std::sync::atomic::Ordering::Relaxed);
+                crate::shared::set_zygote_mode(false);
                 if externs_stale {
                     crate::elab::lean_meta::mark_externs_stale();
                 }
