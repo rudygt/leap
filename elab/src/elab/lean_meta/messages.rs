@@ -196,10 +196,15 @@ impl Action {
 
 impl Captured {
     fn force<C: Core>(&self, rt: &mut Rt<MetaHost<C>>, action: &env::State) -> RuntimeResult<Obj<Prod<lean::MessageData, Array<lean::InfoTree>>>> {
+        let epoch = lean_rt::obj::impure_epoch();
         let out = lean_rt::calls::force_diagnostic(rt, self.file.clone(), self.environment.ref_handle().to_owned(), self.options.borrow(),
             self.traces.borrow(), self.namespace.clone(), self.opens.clone(), self.reference.clone(), self.lctx.clone(),
             self.insts.clone(), self.mctx.clone(), self.config, self.exporting, action.ref_handle().to_owned(), Erased)?;
         let out = io_value(rt, out, "a diagnostic")?;
+        if !lean_rt::obj::global_has_impure() && lean_rt::obj::impure_epoch() == epoch {
+            env::certify_pure_root(rt, out.borrow().erase());
+            return Ok(out);
+        }
         env::retain_value(rt, out.borrow())
     }
 }
@@ -336,20 +341,28 @@ impl StructuredMessage {
         }
         let ctx = m.project_diagnostic(&deferred.context, &roots);
         let recursive_locals = std::mem::replace(&mut rt.elab().aux_rec_decls, deferred.recursive_locals.clone());
-        let context = (|| {
-            Ok::<_, Trap>((
-                state::captured_context(rt, &ctx)?,
-                state::lean_insts(rt, ctx.local)?,
-                state::lean_lctx(rt, ctx.local)?,
-            ))
-        })();
+        let cap_epoch = lean_rt::obj::impure_epoch();
+        let context = state::captured_diagnostic_state(rt, &ctx);
         rt.elab().aux_rec_decls = recursive_locals;
         let (mctx, insts, lctx) = context?;
+        let cap_pure = !lean_rt::obj::global_has_impure() && lean_rt::obj::impure_epoch() == cap_epoch;
         let options = deferred.inherited.with(|| options::caller_scope(rt, &deferred.options))?;
         let environment = env::own_diagnostic_environment(rt, deferred.environment.clone(), deferred.module, &ctx.auxiliary)?;
         let namespace = syntax::lean_name_owned(&mut rt.host, deferred.namespace);
         let opens = super::scopes::open_decls(&mut rt.host, &deferred.opens);
         let reference = syntax::to_lean_owned(&mut rt.host, &deferred.reference);
+        let (lctx, insts, mctx) = if cap_pure {
+            env::certify_pure_root(rt, lctx.borrow().erase());
+            env::certify_pure_root(rt, insts.borrow().erase());
+            env::certify_pure_root(rt, mctx.borrow().erase());
+            (lctx, insts, mctx)
+        } else {
+            (
+                env::retain_value(rt, lctx.borrow())?,
+                env::retain_value(rt, insts.borrow())?,
+                env::retain_value(rt, mctx.borrow())?,
+            )
+        };
         let pending = Captured {
             file: deferred.file.clone(),
             environment,
@@ -358,9 +371,9 @@ impl StructuredMessage {
             namespace,
             opens,
             reference,
-            lctx: env::retain_value(rt, lctx.borrow())?,
-            insts: env::retain_value(rt, insts.borrow())?,
-            mctx: env::retain_value(rt, mctx.borrow())?,
+            lctx,
+            insts,
+            mctx,
             config: ctx.config,
             exporting: deferred.exporting,
             action: deferred.action.lower(rt)?.retain(rt)?,

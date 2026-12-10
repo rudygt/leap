@@ -2197,6 +2197,12 @@ impl<'a> Ref<'a> {
         let v = self.external_fields_header()?.fields.get(i)?.load(Ordering::Relaxed);
         (!v.is_null()).then_some(Ref(v, std::marker::PhantomData))
     }
+    /// Constructor tag an `EXTERNAL_FIELDS` external object records: `None` for another object or a retired handle.
+    #[inline(always)]
+    pub fn external_tag(self) -> Option<usize> {
+        let t = self.external_fields_header()?.tag.load(Ordering::Relaxed);
+        (t != 0).then_some(t - 1)
+    }
     /// Record `v`, a persistent object, as field `i` of the `EXTERNAL_FIELDS` external object `self` (no-op for
     /// another object).
     pub fn record_external_field(self, i: usize, v: Ref<'static>) {
@@ -2595,16 +2601,16 @@ static IMMUTABLE_MIN: AtomicUsize = AtomicUsize::new(usize::MAX);
 static IMMUTABLE_MAX: AtomicUsize = AtomicUsize::new(0);
 static IMMUTABLE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-#[derive(Clone, Copy)]
+const SPAN_CACHE_LEN: usize = 64;
+
 struct ImmutableSpanCache {
     epoch: u64,
-    next: u8,
-    entries: [(usize, usize, bool); 4],
+    entries: [(usize, usize, bool); SPAN_CACHE_LEN],
 }
 
 thread_local! {
-    static IMMUTABLE_SPAN_CACHE: std::cell::Cell<ImmutableSpanCache> = const {
-        std::cell::Cell::new(ImmutableSpanCache { epoch: 0, next: 0, entries: [(0, 0, false); 4] })
+    static IMMUTABLE_SPAN_CACHE: std::cell::RefCell<ImmutableSpanCache> = const {
+        std::cell::RefCell::new(ImmutableSpanCache { epoch: 0, entries: [(0, 0, false); SPAN_CACHE_LEN] })
     };
 }
 
@@ -2669,25 +2675,31 @@ impl SpanLookup<'_> {
 
     #[cold]
     fn lookup_miss(&mut self, addr: usize) -> bool {
-        let mut cache = IMMUTABLE_SPAN_CACHE.get();
-        if cache.epoch == self.epoch {
-            for &(lo, hi, imm) in &cache.entries {
+        let slot = ((addr >> 16) ^ (addr >> 24)) & (SPAN_CACHE_LEN - 1);
+        let hit = IMMUTABLE_SPAN_CACHE.with_borrow(|cache| {
+            if cache.epoch == self.epoch {
+                let (lo, hi, imm) = cache.entries[slot];
                 if addr >= lo && addr < hi {
-                    self.lo = lo;
-                    self.hi = hi;
-                    self.imm = imm;
-                    return imm;
+                    return Some((lo, hi, imm));
                 }
             }
-        } else {
-            cache = ImmutableSpanCache { epoch: self.epoch, next: 0, entries: [(0, 0, false); 4] };
+            None
+        });
+        if let Some((lo, hi, imm)) = hit {
+            self.lo = lo;
+            self.hi = hi;
+            self.imm = imm;
+            return imm;
         }
         let guard = self.guard.get_or_insert_with(|| IMMUTABLE_RANGES.read().expect("immutable ranges lock"));
         let (lo, hi, imm) = range_span(guard, self.min, self.max, addr);
-        let slot = (cache.next as usize) & 3;
-        cache.entries[slot] = (lo, hi, imm);
-        cache.next = ((slot + 1) & 3) as u8;
-        IMMUTABLE_SPAN_CACHE.set(cache);
+        IMMUTABLE_SPAN_CACHE.with_borrow_mut(|cache| {
+            if cache.epoch != self.epoch {
+                cache.epoch = self.epoch;
+                cache.entries.fill((0, 0, false));
+            }
+            cache.entries[slot] = (lo, hi, imm);
+        });
         self.lo = lo;
         self.hi = hi;
         self.imm = imm;
@@ -3011,32 +3023,19 @@ fn release_ctor_children(fields: &[Ref<'_>], mut on_dead: impl FnMut(O)) {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn push_overflow(overflow: &mut Vec<O>, c: O) {
-    overflow.push(c);
-}
+const DESTROY_STACK: usize = 16;
 
 /// # Safety
 /// The final reference to heap object `o` has just been released; no other references to `o` remain.
 unsafe fn destroy(mut o: O) {
-    struct Releases {
-        pending: Vec<O>,
-        draining: bool,
-    }
-    thread_local! {
-        static RELEASES: std::cell::UnsafeCell<Releases> = const {
-            std::cell::UnsafeCell::new(Releases { pending: Vec::new(), draining: false })
-        };
-    }
     // Constructors, strings, scalar arrays, closures, and arrays have no finalizer: drain them on an uninitialized
-    // stack buffer with a single hoisted `with_free` lookup unless an object with a finalizer/cell protocol is reached.
-    let mut stack = [std::mem::MaybeUninit::<O>::uninit(); 64];
+    // stack buffer with a single hoisted `with_free` lookup unless an object with a finalizer/cell protocol is reached
+    // or the local work stack would overflow.
+    let mut stack = [std::mem::MaybeUninit::<O>::uninit(); DESTROY_STACK];
     let mut len: usize = 0;
-    let mut overflow: Vec<O> = Vec::new();
     let rem = with_free(|free| {
-        // SAFETY: `o` and every object pushed onto `stack`/`overflow` have zero remaining references and no
-        // finalizer; `stack[..len]` is initialized; `with_free` ends before any finalizer in `RELEASES` runs.
+        // SAFETY: `o` and every object pushed onto `stack` have zero remaining references and no finalizer;
+        // `stack[..len]` is initialized; `with_free` ends before any finalizer in `RELEASES` runs.
         unsafe {
             loop {
                 let h = &*o;
@@ -3046,15 +3045,16 @@ unsafe fn destroy(mut o: O) {
                 let free_sz = if tag <= MAX_CTOR_TAG {
                     let n = h.other as usize;
                     if n != 0 {
+                        if n > 1 && len + n - 1 > DESTROY_STACK {
+                            return Some(o);
+                        }
                         let fields = std::slice::from_raw_parts((o as *const Ref<'_>).add(1), n);
                         release_ctor_children(fields, |c| {
                             if next.is_null() {
                                 next = c;
-                            } else if len < 64 {
+                            } else {
                                 stack[len].write(c);
                                 len += 1;
-                            } else {
-                                push_overflow(&mut overflow, c);
                             }
                         });
                     }
@@ -3073,10 +3073,6 @@ unsafe fn destroy(mut o: O) {
                                 o = stack[len].assume_init();
                                 continue;
                             }
-                            if let Some(prev) = overflow.pop() {
-                                o = prev;
-                                continue;
-                            }
                             return None;
                         }
                         #[cfg(any(feature = "rc-check", feature = "heap-check"))]
@@ -3091,27 +3087,29 @@ unsafe fn destroy(mut o: O) {
                         Some(r.cell_size())
                     } else if tag == ARRAY {
                         let elems = r.array_parts().expect("array").1;
+                        if elems.len() > 1 && len + elems.len() - 1 > DESTROY_STACK {
+                            return Some(o);
+                        }
                         release_ctor_children(elems, |c| {
                             if next.is_null() {
                                 next = c;
-                            } else if len < 64 {
+                            } else {
                                 stack[len].write(c);
                                 len += 1;
-                            } else {
-                                push_overflow(&mut overflow, c);
                             }
                         });
                         Some(r.cell_size())
                     } else if tag == CLOSURE {
                         let elems = r.closure_parts().expect("closure").1;
+                        if elems.len() > 1 && len + elems.len() - 1 > DESTROY_STACK {
+                            return Some(o);
+                        }
                         release_ctor_children(elems, |c| {
                             if next.is_null() {
                                 next = c;
-                            } else if len < 64 {
+                            } else {
                                 stack[len].write(c);
                                 len += 1;
-                            } else {
-                                push_overflow(&mut overflow, c);
                             }
                         });
                         Some(r.cell_size())
@@ -3139,31 +3137,40 @@ unsafe fn destroy(mut o: O) {
                         o = stack[len].assume_init();
                         continue;
                     }
-                    if let Some(prev) = overflow.pop() {
-                        o = prev;
-                        continue;
-                    }
                     return None;
                 }
                 return Some(o);
             }
         }
     });
-    let Some(mut o) = rem else { return };
+    if let Some(o) = rem {
+        destroy_slow(o, &stack[..len]);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn destroy_slow(mut o: O, rest: &[std::mem::MaybeUninit<O>]) {
+    struct Releases {
+        pending: Vec<O>,
+        draining: bool,
+    }
+    thread_local! {
+        static RELEASES: std::cell::UnsafeCell<Releases> = const {
+            std::cell::UnsafeCell::new(Releases { pending: Vec::new(), draining: false })
+        };
+    }
     RELEASES.with(|cell| {
         let releases = cell.get();
-        // SAFETY: `RELEASES` is thread-local; `stack[..len]` is initialized; no Rust reference into `RELEASES`
-        // spans `free_cell(o)` (which may run an external finalizer that reenters `destroy`).
+        // SAFETY: `RELEASES` is thread-local; `rest` holds initialized dead objects handed off by `destroy`;
+        // no Rust reference into `RELEASES` spans `free_cell(o)` (which may run an external finalizer that reenters `destroy`).
         unsafe {
-            if len > 0 {
+            if !rest.is_empty() {
                 let pending = &mut (*releases).pending;
-                pending.reserve(len + overflow.len());
-                for slot in &stack[..len] {
+                pending.reserve(rest.len());
+                for slot in rest {
                     pending.push(slot.assume_init());
                 }
-            }
-            if !overflow.is_empty() {
-                (*releases).pending.extend_from_slice(&overflow);
             }
             if (*releases).draining {
                 (*releases).pending.push(o);

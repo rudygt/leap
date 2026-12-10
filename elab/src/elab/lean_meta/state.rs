@@ -1385,6 +1385,138 @@ fn same_decl<C: Core>(rt: &mut Rt<MetaHost<C>>, l: Ref<'_, lean::LocalContext>, 
 
 
 /// Materialize an exception's captured native declarations without modifying the engine state.
+/// Build `(mctx, insts, lctx)` for a captured diagnostic using `NativeEncoder` so no declaration-local
+/// handles are embedded in the returned Lean objects, avoiding a full `retain_value` graph copy.
+pub(super) fn captured_diagnostic_state<C: Core>(
+    rt: &mut Rt<MetaHost<C>>,
+    ctx: &crate::meta::projection::DiagnosticContext,
+) -> R<(Obj<lean::MetavarContext>, Obj<Array<lean::LocalInstance>>, Obj<lean::LocalContext>)> {
+    let mut enc = super::handles::NativeEncoder::default();
+    let mut lctx_cache: FxHashMap<u32, Obj<lean::LocalContext>> = FxHashMap::default();
+    let mut insts_cache: FxHashMap<u32, Obj<Array<lean::LocalInstance>>> = FxHashMap::default();
+
+    fn build_lctx<C: Core>(
+        rt: &mut Rt<MetaHost<C>>,
+        enc: &mut super::handles::NativeEncoder,
+        cache: &mut FxHashMap<u32, Obj<lean::LocalContext>>,
+        c: Ctx,
+    ) -> R<Obj<lean::LocalContext>> {
+        if let Some(l) = cache.get(&c.0) {
+            return Ok(l.clone());
+        }
+        let mut suffix = Vec::new();
+        let mut prefix = c;
+        while !cache.contains_key(&prefix.0) {
+            let Some((prev, x)) = rt.elab().m.ctx_tail(prefix) else { break };
+            suffix.push((prefix, x));
+            prefix = prev;
+        }
+        let mut l = cache.get(&prefix.0).cloned().unwrap_or_else(lctx_empty_obj);
+        for (cur, x) in suffix.into_iter().rev() {
+            let name = rt.elab().m.local_name(cur, x);
+            let local_bi = rt.elab().m.local_bi(cur, x);
+            let d = rt.elab().m.fdecl(x).clone();
+            let id = fvar_name(&mut rt.host, x);
+            let un = super::syntax::lean_name_owned(&mut rt.host, name);
+            let ty = enc.encode_expr(rt, d.ty)?;
+            let bi = match local_bi {
+                crate::expr::BI::Default => 0,
+                crate::expr::BI::Implicit => 1,
+                crate::expr::BI::StrictImplicit => 2,
+                crate::expr::BI::Inst => 3,
+            };
+            l = match (d.val, d.kind) {
+                (None, crate::meta::LocalKind::AuxDecl(Some(full))) => {
+                    let full = super::syntax::lean_name_owned(&mut rt.host, full);
+                    lean_rt::calls::lctx_mk_aux_decl(rt, l, id, un, ty, full)?
+                }
+                (None, kind) => lctx_mk_local_decl(l, id, un, ty, bi, kind.lean_index() as u8),
+                (Some(v), kind) => {
+                    let v = enc.encode_expr(rt, v)?;
+                    lctx_mk_let_decl(l, id, un, ty, v, d.nondep, kind.lean_index() as u8)
+                }
+            };
+            cache.insert(cur.0, l.clone());
+        }
+        cache.insert(c.0, l.clone());
+        Ok(l)
+    }
+
+    fn build_insts<C: Core>(
+        rt: &mut Rt<MetaHost<C>>,
+        enc: &mut super::handles::NativeEncoder,
+        cache: &mut FxHashMap<u32, Obj<Array<lean::LocalInstance>>>,
+        c: Ctx,
+    ) -> R<Obj<Array<lean::LocalInstance>>> {
+        if let Some(a) = cache.get(&c.0) {
+            return Ok(a.clone());
+        }
+        let mut xs = rt.elab().m.ctx_insts(c);
+        xs.reverse();
+        let mut v = Vec::new();
+        for x in xs {
+            let d = rt.elab().m.fdecl(x).clone();
+            if !d.inst { continue; }
+            let saved = rt.elab().m.lctx();
+            rt.elab().m.set_lctx(c);
+            let cls = rt.elab().m.is_class(d.ty);
+            rt.elab().m.set_lctx(saved);
+            let Ok(Some(cls)) = cls else { continue };
+            let fv = rt.elab().m.st().fvar(x);
+            let fv_obj = enc.encode_expr(rt, fv)?;
+            v.push(Obj::<lean::LocalInstance>::new(super::syntax::lean_name_owned(&mut rt.host, cls), fv_obj));
+        }
+        let a = Obj::<Array<lean::LocalInstance>>::array_of(v.into_iter());
+        cache.insert(c.0, a.clone());
+        Ok(a)
+    }
+
+    let mut m = empty_context(rt)?.into_mut();
+    m.set_depth(Obj::<lean_rt::view::Nat>::of_u64(ctx.depth as u64));
+    let mut m = m.into_obj();
+    let (mut counter, mut lcounter) = (
+        nat_of(m.borrow().mvar_counter(rt)?, "metavariable index out of range")?,
+        nat_of(m.borrow().lmvar_counter(rt)?, "metavariable index out of range")?,
+    );
+    for &(i, depth, value) in &ctx.levels {
+        let id = super::handles::lmvar_name(&mut rt.host, i);
+        let index = rt.host.sync.level_indices.declare(i, &mut lcounter);
+        m = add_level_decl(m, id.borrow(), depth, index);
+        if let Some(v) = value {
+            let value = enc.encode_level(rt, v)?;
+            m = assign_level(m, id.borrow(), value);
+        }
+    }
+    for (i, decl, value, delayed) in &ctx.exprs {
+        let index = rt.host.sync.expr_indices.declare(*i, &mut counter);
+        let name = mvar_name(&mut rt.host, *i);
+        let un = super::syntax::lean_name_owned(&mut rt.host, decl.user_name);
+        let lctx = build_lctx(rt, &mut enc, &mut lctx_cache, decl.lctx)?;
+        let insts = build_insts(rt, &mut enc, &mut insts_cache, decl.lctx)?;
+        let ty = enc.encode_expr(rt, decl.ty)?;
+        let mdecl = expr_decl(un, lctx, insts, ty, kind_byte(decl.kind) as u8, decl.num_scope_args as usize, decl.depth, index);
+        m = add_expr_decl(m, name.borrow(), mdecl);
+        if let Some(d) = delayed {
+            let mut xs = Vec::with_capacity(d.fvars.len());
+            for &x in &d.fvars {
+                let e = rt.elab().m.st().fvar(x);
+                xs.push(enc.encode_expr(rt, e)?);
+            }
+            let pending = mvar_name(&mut rt.host, d.pending);
+            let da = Obj::<lean::DelayedMetavarAssignment>::new(Obj::array_of(xs.into_iter()), pending);
+            m = assign_delayed(m, name.borrow(), da);
+        }
+        if let Some(v) = value {
+            let val = enc.encode_expr(rt, *v)?;
+            m = assign_expr(m, name.borrow(), val);
+        }
+    }
+    let mctx = with_counters(rt, m, counter, lcounter)?;
+    let insts = build_insts(rt, &mut enc, &mut insts_cache, ctx.local)?;
+    let lctx = build_lctx(rt, &mut enc, &mut lctx_cache, ctx.local)?;
+    Ok((mctx, insts, lctx))
+}
+
 pub(super) fn captured_context<C: Core>(rt: &mut Rt<MetaHost<C>>, ctx: &crate::meta::projection::DiagnosticContext) -> R<Obj<lean::MetavarContext>> {
     let mut m = empty_context(rt)?.into_mut();
     m.set_depth(Obj::<lean_rt::view::Nat>::of_u64(ctx.depth as u64));

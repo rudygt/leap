@@ -2715,6 +2715,8 @@ impl<H: Host> Rt<H> {
     fn proj_ref<'a>(&mut self, o: Ref<'a>, i: usize) -> R<Ref<'a>> {
         if let Some(fields) = o.ctor_fields() {
             Ok(fields[i])
+        } else if let Some(field) = o.external_field(i) {
+            Ok(field)
         } else {
             H::ext_proj(self, o, i)
         }
@@ -3012,7 +3014,10 @@ impl<H: Host> Rt<H> {
                     let v = match obj_at!(y).take_ctor_field(i as usize, n) {
                         Ok(v) => v.into_raw() as u64,
                         Err(o) => {
-                            let v = H::ext_proj(self, o.borrow(), i as usize)?;
+                            let v = match o.borrow().external_field(i as usize) {
+                                Some(field) => field,
+                                None => H::ext_proj(self, o.borrow(), i as usize)?,
+                            };
                             v.retain_n(n);
                             let word = v.addr() as u64;
                             drop(o);
@@ -3025,7 +3030,10 @@ impl<H: Host> Rt<H> {
                     let r = ref_at!(y);
                     let tg = match r.header() {
                         None => r.unbox(),
-                        Some(h) if h.tag == EXTERNAL => H::ext_tag(self, r)?,
+                        Some(h) if h.tag == EXTERNAL => match r.external_tag() {
+                            Some(t) => t,
+                            None => H::ext_tag(self, r)?,
+                        },
                         Some(h) => h.tag as usize,
                     };
                     let e = if tg < len as usize { table_at!(t as usize + tg) } else { table_at!((t + len) as usize) };

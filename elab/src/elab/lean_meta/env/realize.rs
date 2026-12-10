@@ -341,7 +341,7 @@ pub(super) fn is_immutable_graph<C: Core>(rt: &mut Rt<H<C>>, value: Ref<'_>) -> 
     rt.host.exts.realizations.objects.is_immutable_graph(value, &mut rt.host.hs, &rt.host.im)
 }
 
-pub(super) fn certify_pure_root<C: Core>(rt: &mut Rt<H<C>>, root: Ref<'_>) {
+pub(in crate::elab::lean_meta) fn certify_pure_root<C: Core>(rt: &mut Rt<H<C>>, root: Ref<'_>) {
     rt.host.exts.realizations.objects.certify_pure_root(root, &mut rt.host.hs, &rt.host.im);
 }
 

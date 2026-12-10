@@ -161,6 +161,114 @@ pub(super) struct TaskBindings {
     levels: NamedLevels,
 }
 
+
+/// Direct-indexed two-level page map for declaration-local handle slots (`u32` store id -> slot word).
+/// Avoids hashing and rehashing in `handles::term` / `handles::level`, and resets in O(touched pages).
+#[derive(Default)]
+struct LocalMap {
+    pages: Vec<Option<Box<[usize; 256]>>>,
+    touched: Vec<usize>,
+    len: usize,
+}
+
+impl LocalMap {
+    #[inline(always)]
+    fn len(&self) -> usize { self.len }
+
+    #[cfg(test)]
+    #[inline(always)]
+    fn is_empty(&self) -> bool { self.len == 0 }
+
+    #[inline(always)]
+    fn get(&self, id: &u32) -> Option<&usize> {
+        let idx = *id as usize;
+        let page = self.pages.get(idx >> 8)?.as_ref()?;
+        let v = &page[idx & 255];
+        (*v != usize::MAX).then_some(v)
+    }
+
+    #[inline(always)]
+    fn contains_key(&self, id: &u32) -> bool {
+        self.get(id).is_some()
+    }
+
+    #[inline]
+    fn insert(&mut self, id: u32, val: usize) {
+        debug_assert_ne!(val, usize::MAX);
+        let idx = id as usize;
+        let p = idx >> 8;
+        if p >= self.pages.len() {
+            self.pages.resize_with(p + 1, || None);
+        }
+        let page = self.pages[p].get_or_insert_with(|| {
+            self.touched.push(p);
+            Box::new([usize::MAX; 256])
+        });
+        let slot = &mut page[idx & 255];
+        if *slot == usize::MAX {
+            self.len += 1;
+        }
+        *slot = val;
+    }
+
+    #[inline]
+    fn remove(&mut self, id: &u32) -> Option<usize> {
+        let idx = *id as usize;
+        let page = self.pages.get_mut(idx >> 8)?.as_mut()?;
+        let slot = &mut page[idx & 255];
+        let old = *slot;
+        if old == usize::MAX {
+            None
+        } else {
+            *slot = usize::MAX;
+            self.len -= 1;
+            Some(old)
+        }
+    }
+
+    fn values(&self) -> impl Iterator<Item = &usize> {
+        self.touched.iter().flat_map(|&p| {
+            self.pages[p].as_deref().into_iter().flat_map(|page| page.iter().filter(|&&v| v != usize::MAX))
+        })
+    }
+
+    fn clear(&mut self) {
+        if self.touched.is_empty() && self.pages.capacity() <= 512 {
+            self.len = 0;
+            return;
+        }
+        if self.touched.len() <= 32 && self.pages.len() <= 4096 {
+            for &p in &self.touched {
+                if let Some(page) = self.pages[p].as_deref_mut() {
+                    page.fill(usize::MAX);
+                }
+            }
+            // Keep allocated pages warm across declarations; keep `touched` deduplicated since pages remain in `pages`.
+            self.len = 0;
+        } else {
+            for p in self.touched.drain(..) {
+                self.pages[p] = None;
+            }
+            self.pages.clear();
+            if self.pages.capacity() > 512 {
+                self.pages.shrink_to(512);
+            }
+            if self.touched.capacity() > 64 {
+                self.touched.shrink_to(64);
+            }
+            self.len = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<&u32> for LocalMap {
+    type Output = usize;
+    fn index(&self, id: &u32) -> &usize {
+        self.get(id).expect("no entry found for key")
+    }
+}
+
 #[derive(Default)]
 pub struct Handles {
     /// Which handle table this is: the one of the thread's meta layer, recorded in each handle it makes.
@@ -180,9 +288,9 @@ pub struct Handles {
     /// The slots of handles by store id: lasting terms', the declaration's terms' (with [`LOCAL`] set). A lasting id
     /// whose term two handles persisted to has the newer one's.
     lasting: FxHashMap<u32, usize>,
-    local: FxHashMap<u32, usize>,
+    local: LocalMap,
     lasting_lv: FxHashMap<u32, usize>,
-    local_lv: FxHashMap<u32, usize>,
+    local_lv: LocalMap,
     /// `List Level` objects of level lists, owned by the cache. Projections and info trees own separate references.
     lists: FxHashMap<u32, Obj>,
     /// Literal objects of literal terms, owned likewise.
@@ -450,8 +558,8 @@ impl Handles {
             self.retired.extend(still_live);
         }
         self.sweep_retired();
-        crate::shared::clear_map(&mut self.local);
-        crate::shared::clear_map(&mut self.local_lv);
+        self.local.clear();
+        self.local_lv.clear();
         crate::shared::clear_map(&mut self.expr_data_cache);
         crate::shared::clear_map(&mut self.level_data_cache);
         crate::shared::clear_map(&mut self.name_hash_cache);
@@ -957,8 +1065,8 @@ fn term_slot<C: Core>(h: &mut MetaHost<C>, e: Expr) -> usize {
     let _meter = super::meters::enter(super::meters::Kind::Terms);
     let lasting = h.elab_held().m.st_ref().ex.is_lasting(e);
     if !lasting { lean_rt::obj::mark_impure(); }
-    let map = if lasting { &h.hs.lasting } else { &h.hs.local };
-    match map.get(&e.0) {
+    let found = if lasting { h.hs.lasting.get(&e.0) } else { h.hs.local.get(&e.0) };
+    match found {
         Some(&d) => d,
         None => expr_uncached(h, e, lasting),
     }
@@ -998,8 +1106,8 @@ pub fn level<C: Core>(h: &mut MetaHost<C>, l: Level) -> Obj<lean_rt::views::Leve
     if l == crate::level::LevelStore::ZERO { return Obj::<lean_rt::views::Level>::zero_impl(); }
     let _meter = super::meters::enter(super::meters::Kind::Terms);
     let lasting = h.elab_held().m.st_ref().lv.is_lasting(l);
-    let map = if lasting { &h.hs.lasting_lv } else { &h.hs.local_lv };
-    let d = match map.get(&l.0) {
+    let found = if lasting { h.hs.lasting_lv.get(&l.0) } else { h.hs.local_lv.get(&l.0) };
+    let d = match found {
         Some(&d) => d,
         None => level_uncached(h, l, lasting),
     };
@@ -1917,6 +2025,202 @@ pub fn native_term<C: Core>(rt: &mut Rt<MetaHost<C>>, o: Ref) -> R<Obj> {
 pub fn native_expr<C: Core>(rt: &mut Rt<MetaHost<C>>, o: Ref<lean_rt::views::Expr>) -> R<Obj<lean_rt::views::Expr>> {
     native_term(rt, o.erase())?.downcast().or_else(trap)
 }
+/// Direct memoized encoder of engine `Expr` and `Level` terms to immutable Lean objects with no
+/// declaration-local handles: lasting or closed terms reuse lasting handles (`is_lasting` / `persist`),
+/// while open terms construct ordinary Lean `Expr`/`Level` constructors directly with their cached `data`.
+#[derive(Default)]
+pub(super) struct NativeEncoder {
+    exprs: FxHashMap<u32, Obj<lean_rt::views::Expr>>,
+    levels: FxHashMap<u32, Obj<lean_rt::views::Level>>,
+}
+
+impl NativeEncoder {
+    pub(super) fn encode_level<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, l: Level) -> R<Obj<lean_rt::views::Level>> {
+        if l == crate::level::LevelStore::ZERO {
+            return Ok(Obj::<lean_rt::views::Level>::zero_impl());
+        }
+        {
+            let lv = &rt.host.elab_held().m.st_ref().lv;
+            if lv.is_lasting(l) {
+                return Ok(level(&mut rt.host, l));
+            }
+            if !lv.has_mvar(l) {
+                let persisted = rt.host.elab_held().m.st().lv.persist(l).expect("a closed level");
+                return Ok(level(&mut rt.host, persisted));
+            }
+        }
+        if let Some(cached) = self.levels.get(&l.0) {
+            return Ok(cached.clone());
+        }
+        let data = level_data_native(&mut rt.host, l)?;
+        let node = rt.host.elab_held().m.st_ref().lv.get(l);
+        let raw = match node {
+            LNode::Zero => return Ok(Obj::<lean_rt::views::Level>::zero_impl()),
+            LNode::Succ(a) => {
+                let a = self.encode_level(rt, a)?.erase();
+                let mut o = Obj::ctor(1, [a], 8);
+                o.set_scalar_field(1, 0, data);
+                o
+            }
+            LNode::Max(a, b) => {
+                let a = self.encode_level(rt, a)?.erase();
+                let b = self.encode_level(rt, b)?.erase();
+                let mut o = Obj::ctor(2, [a, b], 8);
+                o.set_scalar_field(2, 0, data);
+                o
+            }
+            LNode::IMax(a, b) => {
+                let a = self.encode_level(rt, a)?.erase();
+                let b = self.encode_level(rt, b)?.erase();
+                let mut o = Obj::ctor(3, [a, b], 8);
+                o.set_scalar_field(2, 0, data);
+                o
+            }
+            LNode::Param(n) => {
+                let n = name_obj(&mut rt.host, n);
+                let mut o = Obj::ctor(4, [n], 8);
+                o.set_scalar_field(1, 0, data);
+                o
+            }
+            LNode::MVar(m) => {
+                let n = lmvar_name(&mut rt.host, m).erase();
+                let mut o = Obj::ctor(5, [n], 8);
+                o.set_scalar_field(1, 0, data);
+                o
+            }
+        };
+        let typed: Obj<lean_rt::views::Level> = raw.downcast().or_else(trap)?;
+        self.levels.insert(l.0, typed.clone());
+        Ok(typed)
+    }
+
+    pub(super) fn encode_expr<C: Core>(&mut self, rt: &mut Rt<MetaHost<C>>, e: Expr) -> R<Obj<lean_rt::views::Expr>> {
+        {
+            let ex = &rt.host.elab_held().m.st_ref().ex;
+            if ex.is_lasting(e) {
+                return Ok(term(&mut rt.host, e));
+            }
+            if !ex.has_fvar(e) && !ex.has_any_mvar(e) {
+                let persisted = rt.host.elab_held().m.st().persist(e).expect("a closed expression");
+                return Ok(term(&mut rt.host, persisted));
+            }
+        }
+        if let Some(cached) = self.exprs.get(&e.0) {
+            return Ok(cached.clone());
+        }
+        let data = match expr_data_native(&mut rt.host, e)? {
+            Some(v) => v,
+            None => {
+                let h = expr(&mut rt.host, e);
+                expr_data(rt, h.borrow())?
+            }
+        };
+        let node = rt.host.elab_held().m.st_ref().get(e);
+        let raw = match node {
+            E::BVar(j) => {
+                let mut o = Obj::ctor(0, [Obj::scalar(j as usize)], 8);
+                o.set_scalar_field(1, 0, data);
+                o
+            }
+            E::FVar(x) => {
+                let n = fvar_name(&mut rt.host, x).erase();
+                let mut o = Obj::ctor(1, [n], 8);
+                o.set_scalar_field(1, 0, data);
+                o
+            }
+            E::MVar(m) => {
+                let n = mvar_name(&mut rt.host, m).erase();
+                let mut o = Obj::ctor(2, [n], 8);
+                o.set_scalar_field(1, 0, data);
+                o
+            }
+            E::Sort(l) => {
+                let l = self.encode_level(rt, l)?.erase();
+                let mut o = Obj::ctor(3, [l], 8);
+                o.set_scalar_field(1, 0, data);
+                o
+            }
+            E::Const(c, us) => {
+                let c = name_obj(&mut rt.host, c);
+                let ls = if us == Levels(0) {
+                    Obj::scalar(0)
+                } else {
+                    let lvs: smallvec::SmallVec<[Level; 4]> =
+                        rt.host.elab_held().m.st_ref().lv.list_get(us).iter().copied().collect();
+                    let mut list = Obj::scalar(0);
+                    for l in lvs.into_iter().rev() {
+                        let u = self.encode_level(rt, l)?.erase();
+                        list = Obj::ctor(1, [u, list], 0);
+                    }
+                    list
+                };
+                let mut o = Obj::ctor(4, [c, ls], 8);
+                o.set_scalar_field(2, 0, data);
+                o
+            }
+            E::App(f, a) => {
+                let f = self.encode_expr(rt, f)?.erase();
+                let a = self.encode_expr(rt, a)?.erase();
+                let mut o = Obj::ctor(5, [f, a], 8);
+                o.set_scalar_field(2, 0, data);
+                o
+            }
+            E::Lam(x, bi, t, b) => {
+                let x = name_obj(&mut rt.host, x);
+                let t = self.encode_expr(rt, t)?.erase();
+                let b = self.encode_expr(rt, b)?.erase();
+                let mut o = Obj::ctor(6, [x, t, b], 9);
+                o.set_scalar_field(3, 0, data);
+                o.set_scalar_field(3, 8, bi_byte(bi) as u8);
+                o
+            }
+            E::Pi(x, bi, t, b) => {
+                let x = name_obj(&mut rt.host, x);
+                let t = self.encode_expr(rt, t)?.erase();
+                let b = self.encode_expr(rt, b)?.erase();
+                let mut o = Obj::ctor(7, [x, t, b], 9);
+                o.set_scalar_field(3, 0, data);
+                o.set_scalar_field(3, 8, bi_byte(bi) as u8);
+                o
+            }
+            E::Let(x, t, v, b, nondep) => {
+                let x = name_obj(&mut rt.host, x);
+                let t = self.encode_expr(rt, t)?.erase();
+                let v = self.encode_expr(rt, v)?.erase();
+                let b = self.encode_expr(rt, b)?.erase();
+                let mut o = Obj::ctor(8, [x, t, v, b], 9);
+                o.set_scalar_field(4, 0, data);
+                o.set_scalar_field(4, 8, nondep as u8);
+                o
+            }
+            E::Nat(_) | E::BigNat(_) | E::Str(_) => {
+                let lit = literal(&mut rt.host, e, node);
+                let mut o = Obj::ctor(9, [lit], 8);
+                o.set_scalar_field(1, 0, data);
+                o
+            }
+            E::MData(kv, y) => {
+                let kv = kvmap(&mut rt.host, kv);
+                let y = self.encode_expr(rt, y)?.erase();
+                let mut o = Obj::ctor(10, [kv, y], 8);
+                o.set_scalar_field(2, 0, data);
+                o
+            }
+            E::Proj(s, j, y) => {
+                let s = name_obj(&mut rt.host, s);
+                let j = projection_index(&mut rt.host, j);
+                let y = self.encode_expr(rt, y)?.erase();
+                let mut o = Obj::ctor(11, [s, j, y], 8);
+                o.set_scalar_field(3, 0, data);
+                o
+            }
+        };
+        let typed: Obj<lean_rt::views::Expr> = raw.downcast().or_else(trap)?;
+        self.exprs.insert(e.0, typed.clone());
+        Ok(typed)
+    }
+}
+
 
 /// Lean's `Level.data` of a level handle: computed directly from `LevelStore` without projecting child handles.
 pub fn level_data<C: Core>(rt: &mut Rt<MetaHost<C>>, o: Ref) -> R<u64> {

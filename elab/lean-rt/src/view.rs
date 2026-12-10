@@ -88,13 +88,22 @@ impl<'a, T> Ref<'a, T> {
     /// The constructor index of a value of a hosted type (the interpreter's `case`).
     #[inline(always)]
     pub(crate) fn hosted_tag<H: Host>(self, rt: &mut Rt<H>) -> R<usize> {
-        if self.is_external() { H::ext_tag(rt, self.erase()) } else { Ok(self.obj_tag()) }
+        if self.is_external() {
+            if let Some(t) = self.erase().external_tag() { return Ok(t); }
+            H::ext_tag(rt, self.erase())
+        } else {
+            Ok(self.obj_tag())
+        }
     }
     /// [`Ref::obj_field`] of a value of a hosted type.
     #[inline(always)]
     pub(crate) unsafe fn hosted_field<F, H: Host>(self, rt: &mut Rt<H>, cidx: u8, size: usize, i: usize) -> R<Ref<'a, F>> {
         if self.is_external() {
-            return H::ext_proj(rt, self.erase(), i).map(|f| unsafe { f.cast() });
+            let f = match self.erase().external_field(i) {
+                Some(f) => f,
+                None => H::ext_proj(rt, self.erase(), i)?,
+            };
+            return Ok(unsafe { f.cast() });
         }
         Ok(unsafe { self.obj_field(cidx, size, i) })
     }
