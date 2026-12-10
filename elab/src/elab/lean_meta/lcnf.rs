@@ -11195,6 +11195,7 @@ pub(super) fn register<C: Core>(rt: &mut Rt<MetaHost<C>>) {
     super::lcnf_simp::register(rt);
     super::lcnf_to_lcnf::register(rt);
     super::lcnf_mono::register(rt);
+    super::lcnf_impure::register(rt);
     rt.over_sig(lcnf_join_point_extend_go::<C>());
     rt.over_sig(lcnf_decl_float_let_in::<C>());
     rt.over_sig(lcnf_float_let_in::<C>());

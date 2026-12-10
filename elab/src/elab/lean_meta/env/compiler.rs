@@ -124,6 +124,9 @@ pub(super) struct Entries {
     base_type_cache: FxHashMap<Name, crate::expr::Expr>,
     proj_field_class_cache: FxHashMap<(Name, usize), (usize, ProjFieldClass)>,
     struct_ctor_fields_cache: FxHashMap<Name, std::rc::Rc<(Obj<lean::Name>, Vec<(Obj<lean::Name>, Obj<lean::Expr>)>)>>,
+    ctor_layout_cache: FxHashMap<Name, Obj<lean::LcnfCtorLayout>>,
+    impure_type_cache: FxHashMap<Name, Obj<lean::Expr>>,
+    triv_impure_struct_cache: FxHashMap<Name, Option<(Obj<lean::Name>, usize, usize)>>,
     expr_type_memo: ExprTypeMemo,
     simp_decl_cache_key: Option<(Name, usize, usize, usize, usize, bool, u8, u64)>,
     simp_decl_cache: hashbrown::HashTable<(Obj<lean::Name>, SimpDeclCacheEntry)>,
@@ -159,6 +162,9 @@ impl Entries {
         self.base_type_cache.clear();
         self.proj_field_class_cache.clear();
         self.struct_ctor_fields_cache.clear();
+        self.ctor_layout_cache.clear();
+        self.impure_type_cache.clear();
+        self.triv_impure_struct_cache.clear();
         self.expr_type_memo.clear();
         self.base_type_cache_key = None;
         self.simp_decl_cache.clear();
@@ -177,6 +183,9 @@ impl Entries {
             self.base_type_cache.clear();
             self.proj_field_class_cache.clear();
             self.struct_ctor_fields_cache.clear();
+            self.ctor_layout_cache.clear();
+            self.impure_type_cache.clear();
+            self.triv_impure_struct_cache.clear();
             self.expr_type_memo.clear();
             self.base_type_cache_key = Some(key);
             return None;
@@ -198,6 +207,9 @@ impl Entries {
             self.base_type_cache.clear();
             self.proj_field_class_cache.clear();
             self.struct_ctor_fields_cache.clear();
+            self.ctor_layout_cache.clear();
+            self.impure_type_cache.clear();
+            self.triv_impure_struct_cache.clear();
             self.expr_type_memo.clear();
             self.base_type_cache_key = Some(key);
             return None;
@@ -225,6 +237,9 @@ impl Entries {
             self.base_type_cache.clear();
             self.proj_field_class_cache.clear();
             self.struct_ctor_fields_cache.clear();
+            self.ctor_layout_cache.clear();
+            self.impure_type_cache.clear();
+            self.triv_impure_struct_cache.clear();
             self.expr_type_memo.clear();
             self.base_type_cache_key = Some(key);
             return None;
@@ -245,6 +260,9 @@ impl Entries {
             self.base_type_cache.clear();
             self.proj_field_class_cache.clear();
             self.struct_ctor_fields_cache.clear();
+            self.ctor_layout_cache.clear();
+            self.impure_type_cache.clear();
+            self.triv_impure_struct_cache.clear();
             self.expr_type_memo.clear();
             self.base_type_cache_key = Some(key);
             return None;
@@ -258,6 +276,64 @@ impl Entries {
         entry: std::rc::Rc<(Obj<lean::Name>, Vec<(Obj<lean::Name>, Obj<lean::Expr>)>)>,
     ) {
         self.struct_ctor_fields_cache.insert(type_name, entry);
+    }
+
+    fn ensure_base_type_key(&mut self, key: (Name, usize, usize, crate::meta::FindRevision, bool)) -> bool {
+        if self.base_type_cache_key != Some(key) {
+            self.base_type_cache.clear();
+            self.proj_field_class_cache.clear();
+            self.struct_ctor_fields_cache.clear();
+            self.ctor_layout_cache.clear();
+            self.impure_type_cache.clear();
+            self.triv_impure_struct_cache.clear();
+            self.expr_type_memo.clear();
+            self.base_type_cache_key = Some(key);
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn ctor_layout_get(
+        &mut self,
+        key: (Name, usize, usize, crate::meta::FindRevision, bool),
+        ctor_name: Name,
+    ) -> Option<Obj<lean::LcnfCtorLayout>> {
+        if !self.ensure_base_type_key(key) { return None; }
+        self.ctor_layout_cache.get(&ctor_name).cloned()
+    }
+
+    pub(super) fn ctor_layout_insert(&mut self, ctor_name: Name, layout: Obj<lean::LcnfCtorLayout>) {
+        self.ctor_layout_cache.insert(ctor_name, layout);
+    }
+
+    pub(super) fn impure_type_get(
+        &mut self,
+        key: (Name, usize, usize, crate::meta::FindRevision, bool),
+        type_name: Name,
+    ) -> Option<Obj<lean::Expr>> {
+        if !self.ensure_base_type_key(key) { return None; }
+        self.impure_type_cache.get(&type_name).cloned()
+    }
+
+    pub(super) fn impure_type_insert(&mut self, type_name: Name, ty: Obj<lean::Expr>) {
+        self.impure_type_cache.insert(type_name, ty);
+    }
+
+    pub(super) fn triv_impure_struct_get(
+        &mut self,
+        key: (Name, usize, usize, crate::meta::FindRevision, bool),
+        type_name: Name,
+    ) -> Option<Option<(Obj<lean::Name>, usize, usize)>> {
+        if !self.ensure_base_type_key(key) { return None; }
+        self.triv_impure_struct_cache.get(&type_name).cloned()
+    }
+
+    pub(super) fn triv_impure_struct_insert(
+        &mut self,
+        type_name: Name,
+        info: Option<(Obj<lean::Name>, usize, usize)>,
+    ) {
+        self.triv_impure_struct_cache.insert(type_name, info);
     }
 
     pub(super) fn simp_decl_cache_begin(

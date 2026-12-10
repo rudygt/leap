@@ -1,0 +1,1299 @@
+#![forbid(unsafe_code)]
+
+//! Native port of `Lean.Compiler.LCNF.Decl.toImpure`.
+
+use crate::core::Core;
+use crate::env::Kind as ConstKind;
+use crate::meta::FindRevision;
+use crate::name::Name as NativeName;
+use lean_rt::interp::{R, Rt, Trap};
+use lean_rt::obj::{Any, Obj, Ref};
+use lean_rt::typed::Erased;
+use lean_rt::view::{Array, Nat, StRef};
+use lean_rt::views::{
+    CompilerMState, CoreContext, CoreState, EstOut, EstOutView, Expr, ExprView, FVarId, LcnfAlt,
+    LcnfAltView, LcnfArg, LcnfArgView, LcnfCases, LcnfCode, LcnfCodeView, LcnfCompilerContext,
+    LcnfCtorFieldInfo, LcnfCtorFieldInfoView, LcnfCtorInfo, LcnfCtorLayout, LcnfDecl,
+    LcnfDeclValue, LcnfDeclValueView, LcnfFunDecl, LcnfLetDecl, LcnfLetValue, LcnfLetValueView,
+    LcnfLitValue, LcnfLitValueView, LcnfParam, LcnfSignature, Name, NameView,
+};
+use smallvec::SmallVec;
+
+use super::env::{self, Env};
+use super::lcnf_simp::{FVarMap, SimpOverlay};
+use super::lend::Lend as _;
+use super::{lcnf_types, syntax, terms, MetaHost};
+
+type H<C> = MetaHost<C>;
+type MemoKey = (NativeName, usize, usize, FindRevision, bool);
+
+enum ImpErr {
+    Bail,
+    Trap(Trap),
+}
+
+impl From<Trap> for ImpErr {
+    fn from(t: Trap) -> Self {
+        ImpErr::Trap(t)
+    }
+}
+
+type ImpR<T> = Result<T, ImpErr>;
+
+#[inline]
+fn is_name_1(n: Ref<'_, Name>, a: &str) -> bool {
+    match n.view() {
+        NameView::Str(s) => {
+            matches!(s.pre().view(), NameView::Anonymous) && s.str().bytes() == a.as_bytes()
+        }
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImpKind {
+    Object,
+    TObject,
+    Tagged,
+    Erased,
+    Void,
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt64,
+    USize,
+    Float,
+    Float32,
+    Other,
+}
+
+fn classify_impure_type<C: Core>(rt: &mut Rt<H<C>>, ty: Ref<'_, Expr>) -> R<ImpKind> {
+    if let ExprView::Const(c) = ty.view(rt)? {
+        if let NameView::Str(s) = c.decl_name(rt)?.view() {
+            if matches!(s.pre().view(), NameView::Anonymous) {
+                return Ok(match s.str().bytes() {
+                    b"obj" => ImpKind::Object,
+                    b"tobj" => ImpKind::TObject,
+                    b"tagged" => ImpKind::Tagged,
+                    b"lcErased" => ImpKind::Erased,
+                    b"lcVoid" => ImpKind::Void,
+                    b"UInt8" => ImpKind::UInt8,
+                    b"UInt16" => ImpKind::UInt16,
+                    b"UInt32" => ImpKind::UInt32,
+                    b"UInt64" => ImpKind::UInt64,
+                    b"USize" => ImpKind::USize,
+                    b"Float" => ImpKind::Float,
+                    b"Float32" => ImpKind::Float32,
+                    _ => ImpKind::Other,
+                });
+            }
+        }
+    }
+    Ok(ImpKind::Other)
+}
+
+#[inline]
+fn is_scalar_kind(k: ImpKind) -> bool {
+    matches!(
+        k,
+        ImpKind::Float
+            | ImpKind::Float32
+            | ImpKind::UInt8
+            | ImpKind::UInt16
+            | ImpKind::UInt32
+            | ImpKind::UInt64
+            | ImpKind::USize
+    )
+}
+
+#[inline]
+fn is_void_or_erased_kind(k: ImpKind) -> bool {
+    matches!(k, ImpKind::Void | ImpKind::Erased)
+}
+
+struct ImpureTypeConsts {
+    object: Option<Obj<Expr>>,
+    tobject: Option<Obj<Expr>>,
+    tagged: Option<Obj<Expr>>,
+    void: Option<Obj<Expr>>,
+    uint8: Option<Obj<Expr>>,
+    uint16: Option<Obj<Expr>>,
+    uint32: Option<Obj<Expr>>,
+    uint64: Option<Obj<Expr>>,
+    usize_: Option<Obj<Expr>>,
+    float: Option<Obj<Expr>>,
+    float32: Option<Obj<Expr>>,
+}
+
+impl ImpureTypeConsts {
+    fn new() -> Self {
+        Self {
+            object: None,
+            tobject: None,
+            tagged: None,
+            void: None,
+            uint8: None,
+            uint16: None,
+            uint32: None,
+            uint64: None,
+            usize_: None,
+            float: None,
+            float32: None,
+        }
+    }
+
+    fn get_or_mk<C: Core>(
+        slot: &mut Option<Obj<Expr>>,
+        rt: &mut Rt<H<C>>,
+        name: &str,
+    ) -> R<Obj<Expr>> {
+        if let Some(ref e) = *slot {
+            return Ok(e.clone());
+        }
+        let e = terms::mk_const(rt, Obj::<Name>::of_str(name), Obj::list_of(std::iter::empty()))?;
+        *slot = Some(e.clone());
+        Ok(e)
+    }
+
+    fn object<C: Core>(&mut self, rt: &mut Rt<H<C>>) -> R<Obj<Expr>> {
+        Self::get_or_mk(&mut self.object, rt, "obj")
+    }
+    fn tobject<C: Core>(&mut self, rt: &mut Rt<H<C>>) -> R<Obj<Expr>> {
+        Self::get_or_mk(&mut self.tobject, rt, "tobj")
+    }
+    fn tagged<C: Core>(&mut self, rt: &mut Rt<H<C>>) -> R<Obj<Expr>> {
+        Self::get_or_mk(&mut self.tagged, rt, "tagged")
+    }
+    fn void<C: Core>(&mut self, rt: &mut Rt<H<C>>) -> R<Obj<Expr>> {
+        Self::get_or_mk(&mut self.void, rt, "lcVoid")
+    }
+    fn uint8<C: Core>(&mut self, rt: &mut Rt<H<C>>) -> R<Obj<Expr>> {
+        Self::get_or_mk(&mut self.uint8, rt, "UInt8")
+    }
+    fn uint16<C: Core>(&mut self, rt: &mut Rt<H<C>>) -> R<Obj<Expr>> {
+        Self::get_or_mk(&mut self.uint16, rt, "UInt16")
+    }
+    fn uint32<C: Core>(&mut self, rt: &mut Rt<H<C>>) -> R<Obj<Expr>> {
+        Self::get_or_mk(&mut self.uint32, rt, "UInt32")
+    }
+    fn uint64<C: Core>(&mut self, rt: &mut Rt<H<C>>) -> R<Obj<Expr>> {
+        Self::get_or_mk(&mut self.uint64, rt, "UInt64")
+    }
+    fn usize_<C: Core>(&mut self, rt: &mut Rt<H<C>>) -> R<Obj<Expr>> {
+        Self::get_or_mk(&mut self.usize_, rt, "USize")
+    }
+    fn float<C: Core>(&mut self, rt: &mut Rt<H<C>>) -> R<Obj<Expr>> {
+        Self::get_or_mk(&mut self.float, rt, "Float")
+    }
+    fn float32<C: Core>(&mut self, rt: &mut Rt<H<C>>) -> R<Obj<Expr>> {
+        Self::get_or_mk(&mut self.float32, rt, "Float32")
+    }
+
+    fn boxed<C: Core>(&mut self, rt: &mut Rt<H<C>>, ty: Ref<'_, Expr>) -> R<Obj<Expr>> {
+        match classify_impure_type(rt, ty)? {
+            ImpKind::Object | ImpKind::Float | ImpKind::Float32 | ImpKind::UInt64 => {
+                self.object(rt)
+            }
+            ImpKind::Void | ImpKind::Tagged | ImpKind::UInt8 | ImpKind::UInt16 => self.tagged(rt),
+            _ => self.tobject(rt),
+        }
+    }
+}
+
+struct ToImpureCtx<'a, 'e> {
+    overlay: SimpOverlay,
+    consts: ImpureTypeConsts,
+    env_obj: Obj<Any>,
+    checked_env: Env<'e>,
+    triv_ext: Ref<'static>,
+    memo_key: MemoKey,
+    core_ctx: Ref<'a, CoreContext>,
+    core_st: Ref<'a, StRef<CoreState>>,
+    subst: FVarMap<Obj<LcnfArg>>,
+    jp_param_mask: FVarMap<SmallVec<[bool; 8]>>,
+}
+
+impl<'a, 'e> ToImpureCtx<'a, 'e> {
+    fn builtin_impure_type<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        name: Ref<'_, Name>,
+    ) -> R<Option<Obj<Expr>>> {
+        if let NameView::Str(s) = name.view() {
+            if matches!(s.pre().view(), NameView::Anonymous) {
+                return Ok(match s.str().bytes() {
+                    b"UInt8" => Some(self.consts.uint8(rt)?),
+                    b"UInt16" => Some(self.consts.uint16(rt)?),
+                    b"UInt32" => Some(self.consts.uint32(rt)?),
+                    b"UInt64" => Some(self.consts.uint64(rt)?),
+                    b"USize" => Some(self.consts.usize_(rt)?),
+                    b"Float" => Some(self.consts.float(rt)?),
+                    b"Float32" => Some(self.consts.float32(rt)?),
+                    b"lcErased" => Some(self.overlay.erased_expr(rt)?),
+                    b"Int" => Some(self.consts.tobject(rt)?),
+                    b"lcVoid" => Some(self.consts.void(rt)?),
+                    _ => None,
+                });
+            }
+        }
+        Ok(None)
+    }
+
+    fn has_trivial_impure_structure<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        type_name_lean: Ref<'_, Name>,
+    ) -> ImpR<Option<(Obj<Name>, usize, usize)>> {
+        if lcnf_types::is_runtime_builtin_lean_name(type_name_lean)
+            || is_name_1(type_name_lean, "lcErased")
+            || is_name_1(type_name_lean, "lcVoid")
+            || is_name_1(type_name_lean, "lcAny")
+        {
+            return Ok(None);
+        }
+        let native_name = syntax::native_name_ref(&mut rt.host, type_name_lean);
+        if let Some(hit) = env::triv_impure_struct_get(rt, self.memo_key, native_name) {
+            return Ok(hit);
+        }
+        let res = lean_rt::calls::lcnf_has_trivial_impure_structure(
+            rt,
+            type_name_lean.to_owned(),
+            self.core_ctx,
+            self.core_st,
+            Erased,
+        )?;
+        let opt = match res.borrow().view() {
+            EstOutView::Ok(ok) => ok.field0().to_owned(),
+            EstOutView::Error(_) => return Err(ImpErr::Bail),
+        };
+        let entry = if let Some(info) = opt.borrow().get() {
+            let Some(num_params) = info.num_params().to_machine::<usize>() else {
+                return Err(ImpErr::Bail);
+            };
+            let Some(field_idx) = info.field_idx().to_machine::<usize>() else {
+                return Err(ImpErr::Bail);
+            };
+            Some((info.ctor_name().to_owned(), num_params, field_idx))
+        } else {
+            None
+        };
+        env::triv_impure_struct_insert(rt, native_name, entry.clone());
+        Ok(entry)
+    }
+
+    fn name_to_impure_type<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        name: Ref<'_, Name>,
+    ) -> ImpR<Obj<Expr>> {
+        if let Some(ty) = self.builtin_impure_type(rt, name)? {
+            return Ok(ty);
+        }
+        let native_name = syntax::native_name_ref(&mut rt.host, name);
+        let old_exp = rt.elab().m.exporting();
+        rt.elab().m.set_exporting(self.checked_env.exporting());
+        let is_induct = matches!(
+            rt.elab().m.find(native_name).map(|i| &i.kind),
+            Some(ConstKind::Induct { .. })
+        );
+        rt.elab().m.set_exporting(old_exp);
+        if !is_induct {
+            return Ok(self.consts.tobject(rt)?);
+        }
+        if let Some(hit) = env::impure_type_get(rt, self.memo_key, native_name) {
+            return Ok(hit);
+        }
+        let res = lean_rt::calls::lcnf_name_to_impure_type(
+            rt,
+            name.to_owned(),
+            self.core_ctx,
+            self.core_st,
+            Erased,
+        )?;
+        let ty = match res.borrow().view() {
+            EstOutView::Ok(ok) => ok.field0().to_owned(),
+            EstOutView::Error(_) => return Err(ImpErr::Bail),
+        };
+        env::impure_type_insert(rt, native_name, ty.clone());
+        Ok(ty)
+    }
+
+    fn get_ctor_layout<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        ctor_name: Ref<'_, Name>,
+    ) -> ImpR<Obj<LcnfCtorLayout>> {
+        let native_name = syntax::native_name_ref(&mut rt.host, ctor_name);
+        if let Some(hit) = env::ctor_layout_get(rt, self.memo_key, native_name) {
+            return Ok(hit);
+        }
+        let res = lean_rt::calls::lcnf_get_ctor_layout(
+            rt,
+            ctor_name.to_owned(),
+            self.core_ctx,
+            self.core_st,
+            Erased,
+        )?;
+        let layout = match res.borrow().view() {
+            EstOutView::Ok(ok) => ok.field0().to_owned(),
+            EstOutView::Error(_) => return Err(ImpErr::Bail),
+        };
+        env::ctor_layout_insert(rt, native_name, layout.clone());
+        Ok(layout)
+    }
+
+    fn is_any_producing_type<C: Core>(rt: &mut Rt<H<C>>, mut ty: Ref<'_, Expr>) -> R<bool> {
+        loop {
+            match ty.view(rt)? {
+                ExprView::Const(c) => return Ok(is_name_1(c.decl_name(rt)?, "lcAny")),
+                ExprView::ForallE(f) => ty = f.body(rt)?,
+                _ => return Ok(false),
+            }
+        }
+    }
+
+    fn to_impure_type<C: Core>(&mut self, rt: &mut Rt<H<C>>, mut ty: Ref<'_, Expr>) -> ImpR<Obj<Expr>> {
+        loop {
+            match ty.view(rt)? {
+                ExprView::Mdata(m) => {
+                    let inner = m.expr(rt)?.to_owned();
+                    return self.to_impure_type(rt, inner.borrow());
+                }
+                ExprView::ForallE(f) => {
+                    let b = f.body(rt)?;
+                    return if Self::is_any_producing_type(rt, b)? {
+                        Ok(self.consts.tobject(rt)?)
+                    } else {
+                        Ok(self.consts.object(rt)?)
+                    };
+                }
+                ExprView::Const(c) => {
+                    let dn = c.decl_name(rt)?.to_owned();
+                    return self.to_impure_type_app(rt, dn.borrow(), &[]);
+                }
+                ExprView::App(_) => {
+                    let mut args: SmallVec<[Obj<Expr>; 6]> = SmallVec::new();
+                    let mut cur = ty;
+                    while let ExprView::App(a) = cur.view(rt)? {
+                        args.push(a.arg(rt)?.to_owned());
+                        cur = a.fn_(rt)?;
+                    }
+                    let ExprView::Const(c) = cur.view(rt)? else {
+                        return Err(ImpErr::Bail);
+                    };
+                    let dn = c.decl_name(rt)?.to_owned();
+                    args.reverse();
+                    return self.to_impure_type_app(rt, dn.borrow(), &args);
+                }
+                _ => return Err(ImpErr::Bail),
+            }
+        }
+    }
+
+    fn to_impure_type_app<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        decl_name: Ref<'_, Name>,
+        args: &[Obj<Expr>],
+    ) -> ImpR<Obj<Expr>> {
+        if let Some((ctor_name, num_params, field_idx)) =
+            self.has_trivial_impure_structure(rt, decl_name)?
+        {
+            let Some(mono_ty) = lcnf_types::trivial_impure_field_mono_type(
+                rt,
+                self.checked_env,
+                self.triv_ext,
+                ctor_name.borrow(),
+                num_params,
+                field_idx,
+                args,
+            )? else {
+                return Err(ImpErr::Bail);
+            };
+            return self.to_impure_type(rt, mono_ty.borrow());
+        }
+        self.name_to_impure_type(rt, decl_name)
+    }
+
+    fn lower_result_type<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        ty: Ref<'_, Expr>,
+        mut arity: usize,
+    ) -> ImpR<Obj<Expr>> {
+        let mut cur = ty.to_owned();
+        while arity > 0 {
+            match cur.borrow().view(rt)? {
+                ExprView::ForallE(f) => {
+                    cur = f.body(rt)?.to_owned();
+                    arity -= 1;
+                }
+                ExprView::Const(c) if is_name_1(c.decl_name(rt)?, "lcErased") => {
+                    return Ok(self.overlay.erased_expr(rt)?);
+                }
+                _ => return Err(ImpErr::Bail),
+            }
+        }
+        self.to_impure_type(rt, cur.borrow())
+    }
+
+    /// `normFVarImp` with `translator := true` (single lookup in `subst`).
+    #[inline]
+    fn norm_fvar(&self, fv: Ref<'_, FVarId>) -> Option<Obj<FVarId>> {
+        if self.subst.is_empty() {
+            return Some(fv.to_owned());
+        }
+        match self.subst.get(fv) {
+            None => Some(fv.to_owned()),
+            Some(arg) => match arg.borrow().view() {
+                LcnfArgView::Fvar(f) => Some(f.fvar_id().to_owned()),
+                LcnfArgView::Erased | LcnfArgView::Type(_) => None,
+            },
+        }
+    }
+
+    /// `normArgImp` with `translator := true`.
+    #[inline]
+    fn norm_arg_pure(&self, arg: Ref<'_, LcnfArg>) -> Obj<LcnfArg> {
+        match arg.view() {
+            LcnfArgView::Fvar(f) => {
+                if let Some(sub) = self.subst.get(f.fvar_id()) {
+                    sub.clone()
+                } else {
+                    arg.to_owned()
+                }
+            }
+            LcnfArgView::Erased | LcnfArgView::Type(_) => arg.to_owned(),
+        }
+    }
+
+    /// `Arg.toImpure`: `normArg` then collapse `.type _` to `.erased`.
+    #[inline]
+    fn arg_to_impure(&self, arg: Ref<'_, LcnfArg>) -> Obj<LcnfArg> {
+        let a = self.norm_arg_pure(arg);
+        match a.borrow().view() {
+            LcnfArgView::Fvar(_) => a,
+            LcnfArgView::Erased | LcnfArgView::Type(_) => Obj::<LcnfArg>::erased(),
+        }
+    }
+
+    fn norm_args_pure(&self, args: Ref<'_, Array<LcnfArg>>) -> Obj<Array<LcnfArg>> {
+        if self.subst.is_empty() || args.is_empty() {
+            return args.to_owned();
+        }
+        let mut changed = false;
+        let mut out: SmallVec<[Obj<LcnfArg>; 8]> = SmallVec::with_capacity(args.len());
+        for a in args.iter() {
+            let na = self.norm_arg_pure(a);
+            if !na.borrow().same(a) {
+                changed = true;
+            }
+            out.push(na);
+        }
+        if !changed {
+            args.to_owned()
+        } else {
+            Obj::array_of(out.into_iter())
+        }
+    }
+
+    fn args_to_impure(&self, args: Ref<'_, Array<LcnfArg>>) -> Obj<Array<LcnfArg>> {
+        if args.is_empty() {
+            return args.to_owned();
+        }
+        let mut changed = false;
+        let mut out: SmallVec<[Obj<LcnfArg>; 8]> = SmallVec::with_capacity(args.len());
+        for a in args.iter() {
+            let na = self.arg_to_impure(a);
+            if !na.borrow().same(a) {
+                changed = true;
+            }
+            out.push(na);
+        }
+        if !changed {
+            args.to_owned()
+        } else {
+            Obj::array_of(out.into_iter())
+        }
+    }
+
+    fn norm_let_value(&self, val: Ref<'_, LcnfLetValue>) -> ImpR<Obj<LcnfLetValue>> {
+        if self.subst.is_empty() {
+            return Ok(val.to_owned());
+        }
+        match val.view() {
+            LcnfLetValueView::Erased | LcnfLetValueView::Lit(_) => Ok(val.to_owned()),
+            LcnfLetValueView::Proj(p) => match self.norm_fvar(p.struct_()) {
+                Some(fv) => {
+                    if fv.borrow().same(p.struct_()) {
+                        Ok(val.to_owned())
+                    } else {
+                        Ok(Obj::<LcnfLetValue>::proj(
+                            p.type_name().to_owned(),
+                            p.idx().to_owned(),
+                            fv,
+                        ))
+                    }
+                }
+                None => Ok(Obj::<LcnfLetValue>::erased()),
+            },
+            LcnfLetValueView::Const(c) => {
+                let na = self.norm_args_pure(c.args());
+                if na.borrow().same(c.args()) {
+                    Ok(val.to_owned())
+                } else {
+                    Ok(Obj::<LcnfLetValue>::const_(
+                        c.decl_name().to_owned(),
+                        c.us().to_owned(),
+                        na,
+                    ))
+                }
+            }
+            LcnfLetValueView::Fvar(f) => match self.norm_fvar(f.fvar_id()) {
+                Some(fv) => {
+                    let na = self.norm_args_pure(f.args());
+                    if fv.borrow().same(f.fvar_id()) && na.borrow().same(f.args()) {
+                        Ok(val.to_owned())
+                    } else {
+                        Ok(Obj::<LcnfLetValue>::fvar(fv, na))
+                    }
+                }
+                None => Ok(Obj::<LcnfLetValue>::erased()),
+            },
+            _ => Err(ImpErr::Bail),
+        }
+    }
+
+    fn param_to_impure<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        param: Ref<'_, LcnfParam>,
+    ) -> ImpR<Obj<LcnfParam>> {
+        let ty = self.to_impure_type(rt, param.type_())?;
+        let kind = classify_impure_type(rt, ty.borrow())?;
+        if is_void_or_erased_kind(kind) {
+            self.subst
+                .insert(param.fvar_id().to_owned(), Obj::<LcnfArg>::erased());
+        }
+        let p = Obj::<LcnfParam>::new(
+            param.fvar_id().to_owned(),
+            param.binder_name().to_owned(),
+            ty,
+            param.borrow(),
+        );
+        self.overlay.add_param_update(p.clone());
+        Ok(p)
+    }
+
+    fn lit_value_impure_type<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        lit: Ref<'_, LcnfLitValue>,
+    ) -> R<Obj<Expr>> {
+        match lit.view() {
+            LcnfLitValueView::Nat(n) => {
+                if n.val().to_machine::<u64>().is_some_and(|v| v < (1u64 << 32)) {
+                    self.consts.tagged(rt)
+                } else {
+                    self.consts.tobject(rt)
+                }
+            }
+            LcnfLitValueView::Str(_) => self.consts.object(rt),
+            LcnfLitValueView::Uint8(_) => self.consts.uint8(rt),
+            LcnfLitValueView::Uint16(_) => self.consts.uint16(rt),
+            LcnfLitValueView::Uint32(_) => self.consts.uint32(rt),
+            LcnfLitValueView::Uint64(_) => self.consts.uint64(rt),
+            LcnfLitValueView::Usize(_) => self.consts.usize_(rt),
+        }
+    }
+
+    fn ctor_info_type<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        ci: Ref<'_, LcnfCtorInfo>,
+    ) -> R<Obj<Expr>> {
+        let is_ref = ci.size().to_machine::<u64>().map_or(true, |v| v > 0)
+            || ci.usize().to_machine::<u64>().map_or(true, |v| v > 0)
+            || ci.ssize().to_machine::<u64>().map_or(true, |v| v > 0);
+        if is_ref {
+            self.consts.object(rt)
+        } else {
+            self.consts.tagged(rt)
+        }
+    }
+
+    fn lower_proj<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        base: Ref<'_, FVarId>,
+        ci: Ref<'_, LcnfCtorInfo>,
+        field: Ref<'_, LcnfCtorFieldInfo>,
+    ) -> ImpR<(Obj<LcnfLetValue>, Obj<Expr>)> {
+        match field.view() {
+            LcnfCtorFieldInfoView::Object(o) => Ok((
+                Obj::<LcnfLetValue>::oproj(o.i().to_owned(), base.to_owned()),
+                o.type_().to_owned(),
+            )),
+            LcnfCtorFieldInfoView::Usize(u) => Ok((
+                Obj::<LcnfLetValue>::uproj(u.i().to_owned(), base.to_owned()),
+                self.consts.usize_(rt)?,
+            )),
+            LcnfCtorFieldInfoView::Scalar(s) => {
+                let Some(sz) = ci.size().to_machine::<u64>() else {
+                    return Err(ImpErr::Bail);
+                };
+                let Some(usz) = ci.usize().to_machine::<u64>() else {
+                    return Err(ImpErr::Bail);
+                };
+                Ok((
+                    Obj::<LcnfLetValue>::sproj(
+                        Obj::<Nat>::of_u64(sz + usz),
+                        s.offset().to_owned(),
+                        base.to_owned(),
+                    ),
+                    s.type_().to_owned(),
+                ))
+            }
+            LcnfCtorFieldInfoView::Erased => {
+                Ok((Obj::<LcnfLetValue>::erased(), self.overlay.erased_expr(rt)?))
+            }
+            LcnfCtorFieldInfoView::Void => {
+                Ok((Obj::<LcnfLetValue>::erased(), self.consts.void(rt)?))
+            }
+        }
+    }
+
+    fn mk_return_erased<C: Core>(&mut self, rt: &mut Rt<H<C>>) -> R<Obj<LcnfCode>> {
+        let bn = self.overlay.mk_fresh_x_name();
+        let ty = self.overlay.erased_expr(rt)?;
+        let aux = self.overlay.mk_let_decl(bn, ty, Obj::<LcnfLetValue>::erased());
+        let fv = aux.borrow().fvar_id().to_owned();
+        Ok(Obj::<LcnfCode>::let_(aux, Obj::<LcnfCode>::return_(fv)))
+    }
+
+    fn continue_let<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        decl: Obj<LcnfLetDecl>,
+        k: Ref<'_, LcnfCode>,
+    ) -> ImpR<Obj<LcnfCode>> {
+        self.overlay.add_let_update(decl.clone());
+        let nk = self.code_to_impure(rt, k)?;
+        Ok(Obj::<LcnfCode>::let_(decl, nk))
+    }
+
+    fn mk_application<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        decl: Ref<'_, LcnfLetDecl>,
+        name: Ref<'_, Name>,
+        num_params: usize,
+        args: Obj<Array<LcnfArg>>,
+        k: Ref<'_, LcnfCode>,
+    ) -> ImpR<Obj<LcnfCode>> {
+        let num_args = args.borrow().len();
+        if num_args < num_params {
+            let obj_ty = self.consts.object(rt)?;
+            let nd = Obj::<LcnfLetDecl>::new(
+                decl.fvar_id().to_owned(),
+                decl.binder_name().to_owned(),
+                obj_ty,
+                Obj::<LcnfLetValue>::pap(name.to_owned(), args),
+            );
+            self.continue_let(rt, nd, k)
+        } else if num_args == num_params {
+            let ty = self.to_impure_type(rt, decl.type_())?;
+            let nd = Obj::<LcnfLetDecl>::new(
+                decl.fvar_id().to_owned(),
+                decl.binder_name().to_owned(),
+                ty,
+                Obj::<LcnfLetValue>::fap(name.to_owned(), args),
+            );
+            self.continue_let(rt, nd, k)
+        } else {
+            let raw_ty = self.to_impure_type(rt, decl.type_())?;
+            let ty = self.consts.boxed(rt, raw_ty.borrow())?;
+            let first_args = Obj::array_of(args.borrow().iter().take(num_params).map(|a| a.to_owned()));
+            let rest_args = Obj::array_of(args.borrow().iter().skip(num_params).map(|a| a.to_owned()));
+            let aux_bn = Obj::<Name>::str(decl.binder_name().to_owned(), Obj::string_of("overap"));
+            let obj_ty = self.consts.object(rt)?;
+            let aux_decl = self.overlay.mk_let_decl(
+                aux_bn,
+                obj_ty,
+                Obj::<LcnfLetValue>::fap(name.to_owned(), first_args),
+            );
+            let res_decl = Obj::<LcnfLetDecl>::new(
+                decl.fvar_id().to_owned(),
+                decl.binder_name().to_owned(),
+                ty,
+                Obj::<LcnfLetValue>::fvar(aux_decl.borrow().fvar_id().to_owned(), rest_args),
+            );
+            self.overlay.add_let_update(res_decl.clone());
+            let nk = self.code_to_impure(rt, k)?;
+            Ok(Obj::<LcnfCode>::let_(
+                aux_decl,
+                Obj::<LcnfCode>::let_(res_decl, nk),
+            ))
+        }
+    }
+
+    fn lower_let<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        decl: Ref<'_, LcnfLetDecl>,
+        k: Ref<'_, LcnfCode>,
+    ) -> ImpR<Obj<LcnfCode>> {
+        let value = self.norm_let_value(decl.value())?;
+        match value.borrow().view() {
+            LcnfLetValueView::Lit(l) => {
+                let ty = self.lit_value_impure_type(rt, l.value())?;
+                let nd = Obj::<LcnfLetDecl>::new(
+                    decl.fvar_id().to_owned(),
+                    decl.binder_name().to_owned(),
+                    ty,
+                    Obj::<LcnfLetValue>::lit(l.value().to_owned()),
+                );
+                self.continue_let(rt, nd, k)
+            }
+            LcnfLetValueView::Proj(p) => {
+                let type_name = p.type_name();
+                let Some(idx) = p.idx().to_machine::<usize>() else {
+                    return Err(ImpErr::Bail);
+                };
+                let fv = p.struct_();
+                if let Some((_, _, field_idx)) = self.has_trivial_impure_structure(rt, type_name)? {
+                    if field_idx == idx {
+                        self.subst
+                            .insert(decl.fvar_id().to_owned(), Obj::<LcnfArg>::fvar(fv.to_owned()));
+                    } else {
+                        self.subst
+                            .insert(decl.fvar_id().to_owned(), Obj::<LcnfArg>::erased());
+                    }
+                    self.code_to_impure(rt, k)
+                } else {
+                    match self.norm_fvar(fv) {
+                        Some(norm_fv) => {
+                            let native_tn = syntax::native_name_ref(&mut rt.host, type_name);
+                            let old_exp = rt.elab().m.exporting();
+                            rt.elab().m.set_exporting(self.checked_env.exporting());
+                            let ctor_native = match rt.elab().m.find(native_tn) {
+                                Some(info) => match &info.kind {
+                                    ConstKind::Induct { ctors, .. } if ctors.len() == 1 => {
+                                        Some(ctors[0])
+                                    }
+                                    _ => None,
+                                },
+                                None => None,
+                            };
+                            rt.elab().m.set_exporting(old_exp);
+                            let Some(ctor_native) = ctor_native else {
+                                return Err(ImpErr::Bail);
+                            };
+                            let ctor_lean = syntax::lean_name_owned(&mut rt.host, ctor_native);
+                            let layout = self.get_ctor_layout(rt, ctor_lean.borrow())?;
+                            let fields = layout.borrow().field_info();
+                            let Some(field) = fields.get(idx) else {
+                                return Err(ImpErr::Bail);
+                            };
+                            let (res, ty) =
+                                self.lower_proj(rt, norm_fv.borrow(), layout.borrow().ctor_info(), field)?;
+                            if matches!(res.borrow().view(), LcnfLetValueView::Erased) {
+                                self.subst
+                                    .insert(decl.fvar_id().to_owned(), Obj::<LcnfArg>::erased());
+                                self.code_to_impure(rt, k)
+                            } else {
+                                let nd = Obj::<LcnfLetDecl>::new(
+                                    decl.fvar_id().to_owned(),
+                                    decl.binder_name().to_owned(),
+                                    ty,
+                                    res,
+                                );
+                                self.continue_let(rt, nd, k)
+                            }
+                        }
+                        None => {
+                            self.subst
+                                .insert(decl.fvar_id().to_owned(), Obj::<LcnfArg>::erased());
+                            self.code_to_impure(rt, k)
+                        }
+                    }
+                }
+            }
+            LcnfLetValueView::Const(c) => {
+                let name = c.decl_name();
+                let args = c.args();
+                let ir_args = self.args_to_impure(args);
+                if let Some(sig_opt) =
+                    env::compiler::lookup_impure_sig_in_env(rt, self.env_obj.borrow(), name)?
+                {
+                    if let Some(sig) = sig_opt.borrow().get() {
+                        let nparams = sig.params().len();
+                        return self.mk_application(rt, decl, name, nparams, ir_args, k);
+                    }
+                } else {
+                    return Err(ImpErr::Bail);
+                }
+                if let Some(mono_opt) =
+                    env::compiler::lookup_mono_decl_in_env(rt, self.env_obj.borrow(), name)?
+                {
+                    if let Some(mdecl) = mono_opt.borrow().get() {
+                        let nparams = mdecl.to_signature().params().len();
+                        return self.mk_application(rt, decl, name, nparams, ir_args, k);
+                    }
+                } else {
+                    return Err(ImpErr::Bail);
+                }
+
+                let native_name = syntax::native_name_ref(&mut rt.host, name);
+                let old_exp = rt.elab().m.exporting();
+                rt.elab().m.set_exporting(self.checked_env.exporting());
+                enum FindKind {
+                    Ctor {
+                        induct: NativeName,
+                        cidx: u32,
+                        nparams: usize,
+                    },
+                    DefOrOpaque,
+                    Other,
+                }
+                let fk = match rt.elab().m.find(native_name) {
+                    Some(info) => match &info.kind {
+                        ConstKind::Ctor {
+                            induct,
+                            cidx,
+                            nparams,
+                            ..
+                        } => FindKind::Ctor {
+                            induct: *induct,
+                            cidx: *cidx,
+                            nparams: *nparams as usize,
+                        },
+                        ConstKind::Def { .. } | ConstKind::Opaque { .. } => FindKind::DefOrOpaque,
+                        _ => FindKind::Other,
+                    },
+                    None => FindKind::Other,
+                };
+                rt.elab().m.set_exporting(old_exp);
+
+                match fk {
+                    FindKind::Ctor {
+                        induct,
+                        cidx,
+                        nparams,
+                    } => {
+                        let induct_lean = syntax::lean_name_owned(&mut rt.host, induct);
+                        if let Some((_, num_params, field_idx)) =
+                            self.has_trivial_impure_structure(rt, induct_lean.borrow())?
+                        {
+                            let Some(arg) = args.get(num_params + field_idx) else {
+                                return Err(ImpErr::Bail);
+                            };
+                            self.subst.insert(decl.fvar_id().to_owned(), arg.to_owned());
+                            return self.code_to_impure(rt, k);
+                        }
+                        let ty = self.name_to_impure_type(rt, induct_lean.borrow())?;
+                        let ty_kind = classify_impure_type(rt, ty.borrow())?;
+                        if is_scalar_kind(ty_kind) {
+                            let lit = match ty_kind {
+                                ImpKind::UInt8 => Obj::<LcnfLitValue>::uint8(cidx as u8),
+                                ImpKind::UInt16 => Obj::<LcnfLitValue>::uint16(cidx as u16),
+                                ImpKind::UInt32 => Obj::<LcnfLitValue>::uint32(cidx),
+                                ImpKind::UInt64 => Obj::<LcnfLitValue>::uint64(cidx as u64),
+                                ImpKind::USize => Obj::<LcnfLitValue>::usize(cidx as u64),
+                                _ => return Err(ImpErr::Bail),
+                            };
+                            let nd = Obj::<LcnfLetDecl>::new(
+                                decl.fvar_id().to_owned(),
+                                decl.binder_name().to_owned(),
+                                ty,
+                                Obj::<LcnfLetValue>::lit(lit),
+                            );
+                            return self.continue_let(rt, nd, k);
+                        }
+                        let layout = self.get_ctor_layout(rt, name)?;
+                        let ctor_info = layout.borrow().ctor_info().to_owned();
+                        let fields = layout.borrow().field_info().to_owned();
+                        let ir_slice_len = ir_args.borrow().len().saturating_sub(nparams);
+                        if ir_slice_len != fields.borrow().len() {
+                            return Ok(Obj::<LcnfCode>::unreach(self.consts.tobject(rt)?));
+                        }
+                        let mut obj_args: SmallVec<[Obj<LcnfArg>; 8]> = SmallVec::new();
+                        for i in 0..fields.borrow().len() {
+                            if matches!(
+                                fields.borrow().get(i).unwrap().view(),
+                                LcnfCtorFieldInfoView::Object(_)
+                            ) {
+                                obj_args.push(ir_args.borrow().get(nparams + i).unwrap().to_owned());
+                            }
+                        }
+                        let ctor_ty = self.ctor_info_type(rt, ctor_info.borrow())?;
+                        let ctor_decl = Obj::<LcnfLetDecl>::new(
+                            decl.fvar_id().to_owned(),
+                            decl.binder_name().to_owned(),
+                            ctor_ty,
+                            Obj::<LcnfLetValue>::ctor_(
+                                ctor_info.clone(),
+                                Obj::array_of(obj_args.into_iter()),
+                            ),
+                        );
+                        self.overlay.add_let_update(ctor_decl.clone());
+                        let mut body = self.code_to_impure(rt, k)?;
+                        let Some(sz) = ctor_info.borrow().size().to_machine::<u64>() else {
+                            return Err(ImpErr::Bail);
+                        };
+                        let Some(usz) = ctor_info.borrow().usize().to_machine::<u64>() else {
+                            return Err(ImpErr::Bail);
+                        };
+                        for i in (0..fields.borrow().len()).rev() {
+                            if let LcnfArgView::Fvar(af) =
+                                ir_args.borrow().get(nparams + i).unwrap().view()
+                            {
+                                match fields.borrow().get(i).unwrap().view() {
+                                    LcnfCtorFieldInfoView::Usize(u) => {
+                                        body = Obj::<LcnfCode>::uset(
+                                            decl.fvar_id().to_owned(),
+                                            u.i().to_owned(),
+                                            af.fvar_id().to_owned(),
+                                            body,
+                                        );
+                                    }
+                                    LcnfCtorFieldInfoView::Scalar(s) => {
+                                        body = Obj::<LcnfCode>::sset(
+                                            decl.fvar_id().to_owned(),
+                                            Obj::<Nat>::of_u64(sz + usz),
+                                            s.offset().to_owned(),
+                                            af.fvar_id().to_owned(),
+                                            s.type_().to_owned(),
+                                            body,
+                                        );
+                                    }
+                                    LcnfCtorFieldInfoView::Object(_)
+                                    | LcnfCtorFieldInfoView::Erased
+                                    | LcnfCtorFieldInfoView::Void => {}
+                                }
+                            }
+                        }
+                        Ok(Obj::<LcnfCode>::let_(ctor_decl, body))
+                    }
+                    FindKind::DefOrOpaque => {
+                        let ty = self.to_impure_type(rt, decl.type_())?;
+                        let nd = Obj::<LcnfLetDecl>::new(
+                            decl.fvar_id().to_owned(),
+                            decl.binder_name().to_owned(),
+                            ty,
+                            Obj::<LcnfLetValue>::fap(name.to_owned(), ir_args),
+                        );
+                        self.continue_let(rt, nd, k)
+                    }
+                    FindKind::Other => Err(ImpErr::Bail),
+                }
+            }
+            LcnfLetValueView::Fvar(f) => {
+                let ir_args = self.args_to_impure(f.args());
+                let raw_ty = self.to_impure_type(rt, decl.type_())?;
+                let ty = self.consts.boxed(rt, raw_ty.borrow())?;
+                let nd = Obj::<LcnfLetDecl>::new(
+                    decl.fvar_id().to_owned(),
+                    decl.binder_name().to_owned(),
+                    ty,
+                    Obj::<LcnfLetValue>::fvar(f.fvar_id().to_owned(), ir_args),
+                );
+                self.continue_let(rt, nd, k)
+            }
+            LcnfLetValueView::Erased => {
+                self.subst
+                    .insert(decl.fvar_id().to_owned(), Obj::<LcnfArg>::erased());
+                self.code_to_impure(rt, k)
+            }
+            _ => Err(ImpErr::Bail),
+        }
+    }
+
+    fn alt_to_impure<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        discr: Ref<'_, FVarId>,
+        alt: Ref<'_, LcnfAlt>,
+    ) -> ImpR<Obj<LcnfAlt>> {
+        match alt.view() {
+            LcnfAltView::Alt(a) => {
+                let layout = self.get_ctor_layout(rt, a.ctor_name())?;
+                let ctor_info = layout.borrow().ctor_info().to_owned();
+                let fields = layout.borrow().field_info().to_owned();
+                let params = a.params();
+                if params.len() != fields.borrow().len() {
+                    return Err(ImpErr::Bail);
+                }
+                let mut lets: SmallVec<[Obj<LcnfLetDecl>; 8]> = SmallVec::new();
+                for i in 0..params.len() {
+                    let p = params.get(i).unwrap();
+                    let f = fields.borrow().get(i).unwrap();
+                    let (res, ty) = self.lower_proj(rt, discr, ctor_info.borrow(), f)?;
+                    if matches!(res.borrow().view(), LcnfLetValueView::Erased) {
+                        self.subst
+                            .insert(p.fvar_id().to_owned(), Obj::<LcnfArg>::erased());
+                    } else {
+                        let d = Obj::<LcnfLetDecl>::new(
+                            p.fvar_id().to_owned(),
+                            p.binder_name().to_owned(),
+                            ty,
+                            res,
+                        );
+                        self.overlay.add_let_update(d.clone());
+                        lets.push(d);
+                    }
+                }
+                let mut body = self.code_to_impure(rt, a.code())?;
+                for d in lets.into_iter().rev() {
+                    body = Obj::<LcnfCode>::let_(d, body);
+                }
+                Ok(Obj::<LcnfAlt>::ctor_alt(ctor_info, body))
+            }
+            LcnfAltView::Default(d) => {
+                let nk = self.code_to_impure(rt, d.code())?;
+                Ok(Obj::<LcnfAlt>::default(nk))
+            }
+            LcnfAltView::CtorAlt(_) => Err(ImpErr::Bail),
+        }
+    }
+
+    fn code_to_impure<C: Core>(
+        &mut self,
+        rt: &mut Rt<H<C>>,
+        code: Ref<'_, LcnfCode>,
+    ) -> ImpR<Obj<LcnfCode>> {
+        match code.view() {
+            LcnfCodeView::Let(c) => self.lower_let(rt, c.decl(), c.k()),
+            LcnfCodeView::Jp(c) => {
+                let decl = c.decl();
+                let k = c.k();
+                let params = decl.params();
+                let mut new_params: SmallVec<[Obj<LcnfParam>; 8]> =
+                    SmallVec::with_capacity(params.len());
+                let mut keep_mask: SmallVec<[bool; 8]> = SmallVec::with_capacity(params.len());
+                let mut filtered_params: SmallVec<[Obj<LcnfParam>; 8]> =
+                    SmallVec::with_capacity(params.len());
+                for p in params.iter() {
+                    let np = self.param_to_impure(rt, p)?;
+                    let k_ty = classify_impure_type(rt, np.borrow().type_())?;
+                    let keep = !is_void_or_erased_kind(k_ty);
+                    keep_mask.push(keep);
+                    if keep {
+                        filtered_params.push(np.clone());
+                    }
+                    new_params.push(np);
+                }
+                let orig_arity = new_params.len();
+                self.jp_param_mask
+                    .insert(decl.fvar_id().to_owned(), keep_mask);
+                let new_val = self.code_to_impure(rt, decl.value())?;
+                let new_k = self.code_to_impure(rt, k)?;
+                let new_ty = self.lower_result_type(rt, decl.type_(), orig_arity)?;
+                let new_decl = Obj::<LcnfFunDecl>::new(
+                    decl.fvar_id().to_owned(),
+                    decl.binder_name().to_owned(),
+                    Obj::array_of(filtered_params.into_iter()),
+                    new_ty,
+                    new_val,
+                );
+                self.overlay.add_fun_update(new_decl.clone());
+                Ok(Obj::<LcnfCode>::jp(new_decl, new_k))
+            }
+            LcnfCodeView::Jmp(j) => {
+                let fv = j.fvar_id();
+                let Some(mask) = self.jp_param_mask.get(fv).cloned() else {
+                    return Err(ImpErr::Bail);
+                };
+                let args = j.args();
+                let mut filtered: SmallVec<[Obj<LcnfArg>; 8]> = SmallVec::with_capacity(mask.len());
+                for (a, keep) in args.iter().zip(mask.into_iter()) {
+                    if keep {
+                        filtered.push(self.arg_to_impure(a));
+                    }
+                }
+                Ok(Obj::<LcnfCode>::jmp(
+                    fv.to_owned(),
+                    Obj::array_of(filtered.into_iter()),
+                ))
+            }
+            LcnfCodeView::Cases(c) => {
+                let cases = c.cases();
+                let tn = cases.type_name();
+                if let Some((ctor_name, _, field_idx)) =
+                    self.has_trivial_impure_structure(rt, tn)?
+                {
+                    let alts = cases.alts();
+                    if alts.len() != 1 {
+                        return Err(ImpErr::Bail);
+                    }
+                    let LcnfAltView::Alt(a) = alts.get(0).unwrap().view() else {
+                        return Err(ImpErr::Bail);
+                    };
+                    if !lean_rt::name::eq(a.ctor_name(), ctor_name.borrow()) {
+                        return Err(ImpErr::Bail);
+                    }
+                    let ps = a.params();
+                    if field_idx >= ps.len() {
+                        return Err(ImpErr::Bail);
+                    }
+                    for (idx, p) in ps.iter().enumerate() {
+                        if idx == field_idx {
+                            self.subst.insert(
+                                p.fvar_id().to_owned(),
+                                Obj::<LcnfArg>::fvar(cases.discr().to_owned()),
+                            );
+                        } else {
+                            self.subst
+                                .insert(p.fvar_id().to_owned(), Obj::<LcnfArg>::erased());
+                        }
+                    }
+                    return self.code_to_impure(rt, a.code());
+                }
+                match self.norm_fvar(cases.discr()) {
+                    None => Ok(self.mk_return_erased(rt)?),
+                    Some(discr) => {
+                        let result_ty = self.to_impure_type(rt, cases.result_type())?;
+                        let mut new_alts: SmallVec<[Obj<LcnfAlt>; 4]> =
+                            SmallVec::with_capacity(cases.alts().len());
+                        for alt in cases.alts().iter() {
+                            new_alts.push(self.alt_to_impure(rt, discr.borrow(), alt)?);
+                        }
+                        let impure_tn = self.name_to_impure_type(rt, tn)?;
+                        let mut fn_head = impure_tn.borrow();
+                        while let ExprView::App(a) = fn_head.view(rt)? {
+                            fn_head = a.fn_(rt)?;
+                        }
+                        let ExprView::Const(cc) = fn_head.view(rt)? else {
+                            return Err(ImpErr::Bail);
+                        };
+                        let new_tn = cc.decl_name(rt)?.to_owned();
+                        let nc = Obj::<LcnfCases>::new(
+                            new_tn,
+                            result_ty,
+                            discr,
+                            Obj::array_of(new_alts.into_iter()),
+                        );
+                        Ok(Obj::<LcnfCode>::cases(nc))
+                    }
+                }
+            }
+            LcnfCodeView::Return(r) => match self.norm_fvar(r.fvar_id()) {
+                Some(fv) => Ok(Obj::<LcnfCode>::return_(fv)),
+                None => Ok(self.mk_return_erased(rt)?),
+            },
+            LcnfCodeView::Unreach(u) => {
+                let ty = self.to_impure_type(rt, u.type_())?;
+                Ok(Obj::<LcnfCode>::unreach(ty))
+            }
+            _ => Err(ImpErr::Bail),
+        }
+    }
+}
+
+lean_rt::prim! {
+    fn lcnf_decl_to_impure[C: Core](rt: H<C>) for lean_rt::overrides::LcnfDeclToImpure => (decl, compiler_ctx, compiler_st, core_ctx, core_st, w) -> Obj<EstOut<Any, Any, LcnfDecl>> {
+        let env_obj = core_st.with_value(rt, |st| st.env().to_owned());
+        let checked_env = Env::resolve(rt, env_obj.borrow())?;
+        if !env::elaborates_natively(rt, checked_env) {
+            return rt.fallback_fn((decl, compiler_ctx, compiler_st, core_ctx, core_st, w));
+        }
+        let triv_ext = env::compiler::trivial_struct_ext(rt)?;
+        let memo_key = (
+            rt.elab().module,
+            checked_env.epoch(),
+            checked_env.scope(),
+            rt.elab().m.find_revision().1,
+            checked_env.exporting(),
+        );
+        let Some(overlay) = SimpOverlay::from_state(rt, compiler_st, core_st) else {
+            return rt.fallback_fn((decl, compiler_ctx, compiler_st, core_ctx, core_st, w));
+        };
+        let mut ctx = ToImpureCtx {
+            overlay,
+            consts: ImpureTypeConsts::new(),
+            env_obj: env_obj.clone(),
+            checked_env,
+            triv_ext,
+            memo_key,
+            core_ctx,
+            core_st,
+            subst: FVarMap::new(),
+            jp_param_mask: FVarMap::new(),
+        };
+        let sig = decl.borrow().to_signature().to_owned();
+        let val = decl.borrow().value().to_owned();
+        let tagged_attr = lean_rt::calls::lcnf_tagged_return_attr(rt)?;
+        let tagged_return = lean_rt::calls::has_tag(
+            rt,
+            tagged_attr.borrow(),
+            env_obj.clone(),
+            sig.borrow().name().to_owned(),
+        )?;
+        let res: ImpR<(Obj<Expr>, Obj<Array<LcnfParam>>, Obj<LcnfDeclValue>)> = (|| {
+            let params_in = sig.borrow().params();
+            let mut new_params: SmallVec<[Obj<LcnfParam>; 8]> =
+                SmallVec::with_capacity(params_in.len());
+            for p in params_in.iter() {
+                new_params.push(ctx.param_to_impure(rt, p)?);
+            }
+            let mut result_ty =
+                ctx.lower_result_type(rt, sig.borrow().type_(), params_in.len())?;
+            let new_val = match val.borrow().view() {
+                LcnfDeclValueView::Code(c) => {
+                    if tagged_return {
+                        return Err(ImpErr::Bail);
+                    }
+                    let nc = ctx.code_to_impure(rt, c.code())?;
+                    Obj::<LcnfDeclValue>::code(nc)
+                }
+                LcnfDeclValueView::Extern(_) => {
+                    if tagged_return {
+                        let k = classify_impure_type(rt, result_ty.borrow())?;
+                        if is_scalar_kind(k) {
+                            return Err(ImpErr::Bail);
+                        }
+                        result_ty = ctx.consts.tagged(rt)?;
+                    }
+                    val.clone()
+                }
+            };
+            Ok((result_ty, Obj::array_of(new_params.into_iter()), new_val))
+        })();
+        let (result_ty, new_params, new_val) = match res {
+            Ok(v) => v,
+            Err(ImpErr::Bail) => {
+                return rt.fallback_fn((decl, compiler_ctx, compiler_st, core_ctx, core_st, w));
+            }
+            Err(ImpErr::Trap(t)) => return Err(t),
+        };
+        ctx.overlay.flush(rt, compiler_st, core_st)?;
+        let new_sig = Obj::<LcnfSignature>::new(
+            sig.borrow().name().to_owned(),
+            sig.borrow().level_params().to_owned(),
+            result_ty,
+            new_params,
+            sig.borrow().safe(),
+        );
+        let new_decl = Obj::<LcnfDecl>::new(
+            new_sig,
+            new_val,
+            decl.borrow().recursive(),
+            decl.borrow().inline_attr().to_owned(),
+        );
+        let save_res = lean_rt::calls::lcnf_decl_save_impure(
+            rt,
+            new_decl.clone(),
+            core_ctx,
+            core_st,
+            Erased,
+        )?;
+        if matches!(save_res.borrow().view(), EstOutView::Error(_)) {
+            return Ok(save_res.erase().downcast().map_err(Trap)?);
+        }
+        Ok(Obj::<EstOut<Any, Any, LcnfDecl>>::ok(new_decl))
+    }
+}
+
+pub(super) fn register<C: Core>(rt: &mut Rt<H<C>>) {
+    rt.over_sig(lcnf_decl_to_impure::<C>());
+}

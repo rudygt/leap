@@ -3159,6 +3159,36 @@ pub fn lcnf_decl_elim_dead_vars<H: Host>(rt: &mut Rt<H>, pu: u8, decl: Obj<LcnfD
     rt.call_stub(524, (pu, decl, a, a3, a4, a5, field6, ))
 }
 
+/// `Lean.Compiler.LCNF.Decl.saveImpure : Lean.Compiler.LCNF.Decl Lean.Compiler.LCNF.Purity.impure → Lean.Core.CoreM Unit`
+#[inline(always)]
+pub fn lcnf_decl_save_impure<H: Host>(rt: &mut Rt<H>, decl: Obj<LcnfDecl>, a: Ref<'_, CoreContext>, a2: Ref<'_, StRef<CoreState>>, field3: Erased) -> R<Obj<EstOut<Any, Any, Any>>> {
+    rt.call_stub(525, (decl, a, a2, field3, ))
+}
+
+/// `Lean.Compiler.LCNF.getCtorLayout : Lean.Name → Lean.Core.CoreM Lean.Compiler.LCNF.CtorLayout`
+#[inline(always)]
+pub fn lcnf_get_ctor_layout<H: Host>(rt: &mut Rt<H>, ctor_name: Obj<Name>, a: Ref<'_, CoreContext>, a2: Ref<'_, StRef<CoreState>>, field3: Erased) -> R<Obj<EstOut<Any, Any, LcnfCtorLayout>>> {
+    rt.call_stub(526, (ctor_name, a, a2, field3, ))
+}
+
+/// `Lean.Compiler.LCNF.nameToImpureType : Lean.Name → Lean.Core.CoreM Lean.Expr`
+#[inline(always)]
+pub fn lcnf_name_to_impure_type<H: Host>(rt: &mut Rt<H>, name: Obj<Name>, a: Ref<'_, CoreContext>, a2: Ref<'_, StRef<CoreState>>, field3: Erased) -> R<Obj<EstOut<Any, Any, Expr>>> {
+    rt.call_stub(527, (name, a, a2, field3, ))
+}
+
+/// `Lean.Compiler.LCNF.hasTrivialImpureStructure? : Lean.Name → Lean.Core.CoreM (Option Lean.Compiler.LCNF.TrivialStructureInfo)`
+#[inline(always)]
+pub fn lcnf_has_trivial_impure_structure<H: Host>(rt: &mut Rt<H>, decl_name: Obj<Name>, a: Ref<'_, CoreContext>, a2: Ref<'_, StRef<CoreState>>, field3: Erased) -> R<Obj<EstOut<Any, Any, Opt<LcnfTrivialStructureInfo>>>> {
+    rt.call_stub(528, (decl_name, a, a2, field3, ))
+}
+
+/// `_private.Lean.Compiler.LCNF.ToImpure.0.Lean.Compiler.LCNF.taggedReturnAttr : Lean.TagAttribute`
+#[inline(always)]
+pub fn lcnf_tagged_return_attr<H: Host>(rt: &mut Rt<H>) -> R<Obj<Any>> {
+    rt.call_stub(529, ())
+}
+
 /// Each function's name and signature, by its index.
 pub const CALLS: &[(&str, Sig)] = &[
     ("Leap.nativeFixedTerm", Sig { params: &[<Obj<Nat> as Param>::PASS], result: <Obj<Any> as Param>::PASS }),
@@ -3686,4 +3716,9 @@ pub const CALLS: &[(&str, Sig)] = &[
     ("Lean.getClosedTermName?", Sig { params: &[<Obj<Any> as Param>::PASS, <Ref<'static, Expr> as Param>::PASS], result: <Obj<Opt<Name>> as Param>::PASS }),
     ("Lean.cacheClosedTermName", Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Expr> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <Obj<Any> as Param>::PASS }),
     ("Lean.Compiler.LCNF.Decl.elimDeadVars", Sig { params: &[<u8 as Param>::PASS, <Obj<LcnfDecl> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, LcnfDecl>> as Param>::PASS }),
+    ("Lean.Compiler.LCNF.Decl.saveImpure", Sig { params: &[<Obj<LcnfDecl> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Any>> as Param>::PASS }),
+    ("Lean.Compiler.LCNF.getCtorLayout", Sig { params: &[<Obj<Name> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, LcnfCtorLayout>> as Param>::PASS }),
+    ("Lean.Compiler.LCNF.nameToImpureType", Sig { params: &[<Obj<Name> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Expr>> as Param>::PASS }),
+    ("Lean.Compiler.LCNF.hasTrivialImpureStructure?", Sig { params: &[<Obj<Name> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Opt<LcnfTrivialStructureInfo>>> as Param>::PASS }),
+    ("_private.Lean.Compiler.LCNF.ToImpure.0.Lean.Compiler.LCNF.taggedReturnAttr", Sig { params: &[], result: <Obj<Any> as Param>::PASS }),
 ];

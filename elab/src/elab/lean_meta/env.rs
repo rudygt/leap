@@ -4436,6 +4436,54 @@ pub(super) fn struct_ctor_fields_insert<C: Core>(
     rt.host.exts.compiler_entries.struct_ctor_fields_insert(type_name, entry);
 }
 
+pub(super) fn ctor_layout_get<C: Core>(
+    rt: &mut Rt<H<C>>,
+    key: (Name, usize, usize, crate::meta::FindRevision, bool),
+    ctor_name: Name,
+) -> Option<Obj<lean::LcnfCtorLayout>> {
+    rt.host.exts.compiler_entries.ctor_layout_get(key, ctor_name)
+}
+
+pub(super) fn ctor_layout_insert<C: Core>(
+    rt: &mut Rt<H<C>>,
+    ctor_name: Name,
+    layout: Obj<lean::LcnfCtorLayout>,
+) {
+    rt.host.exts.compiler_entries.ctor_layout_insert(ctor_name, layout);
+}
+
+pub(super) fn impure_type_get<C: Core>(
+    rt: &mut Rt<H<C>>,
+    key: (Name, usize, usize, crate::meta::FindRevision, bool),
+    type_name: Name,
+) -> Option<Obj<lean::Expr>> {
+    rt.host.exts.compiler_entries.impure_type_get(key, type_name)
+}
+
+pub(super) fn impure_type_insert<C: Core>(
+    rt: &mut Rt<H<C>>,
+    type_name: Name,
+    ty: Obj<lean::Expr>,
+) {
+    rt.host.exts.compiler_entries.impure_type_insert(type_name, ty);
+}
+
+pub(super) fn triv_impure_struct_get<C: Core>(
+    rt: &mut Rt<H<C>>,
+    key: (Name, usize, usize, crate::meta::FindRevision, bool),
+    type_name: Name,
+) -> Option<Option<(Obj<lean::Name>, usize, usize)>> {
+    rt.host.exts.compiler_entries.triv_impure_struct_get(key, type_name)
+}
+
+pub(super) fn triv_impure_struct_insert<C: Core>(
+    rt: &mut Rt<H<C>>,
+    type_name: Name,
+    info: Option<(Obj<lean::Name>, usize, usize)>,
+) {
+    rt.host.exts.compiler_entries.triv_impure_struct_insert(type_name, info);
+}
+
 pub(super) fn simp_decl_cache_begin<C: Core>(
     rt: &mut Rt<H<C>>,
     checked_env: Env<'_>,

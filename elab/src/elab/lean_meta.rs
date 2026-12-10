@@ -21,6 +21,7 @@ mod externs;
 mod fun_ind;
 mod reserved;
 mod lcnf;
+mod lcnf_impure;
 mod lcnf_mono;
 mod lcnf_simp;
 mod lcnf_to_lcnf;

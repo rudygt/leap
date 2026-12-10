@@ -247,3 +247,5 @@ Lean.Compiler.LCNF.Simp.Context as LcnfSimpContext
 Lean.Compiler.LCNF.Simp.InlineCandidateInfo as LcnfInlineCandidateInfo
 Lean.Compiler.LCNF.CtorInfo as LcnfCtorInfo
 Lean.Compiler.LCNF.TrivialStructureInfo as LcnfTrivialStructureInfo
+Lean.Compiler.LCNF.CtorFieldInfo as LcnfCtorFieldInfo
+Lean.Compiler.LCNF.CtorLayout as LcnfCtorLayout

@@ -523,3 +523,8 @@ Lean.Compiler.LCNF.Code.toExpr as lcnf_code_to_expr
 Lean.getClosedTermName? as lcnf_get_closed_term_name
 Lean.cacheClosedTermName as lcnf_cache_closed_term_name
 Lean.Compiler.LCNF.Decl.elimDeadVars as lcnf_decl_elim_dead_vars
+Lean.Compiler.LCNF.Decl.saveImpure as lcnf_decl_save_impure
+Lean.Compiler.LCNF.getCtorLayout as lcnf_get_ctor_layout
+Lean.Compiler.LCNF.nameToImpureType as lcnf_name_to_impure_type
+Lean.Compiler.LCNF.hasTrivialImpureStructure? as lcnf_has_trivial_impure_structure
+_private.Lean.Compiler.LCNF.ToImpure.0.Lean.Compiler.LCNF.taggedReturnAttr as lcnf_tagged_return_attr

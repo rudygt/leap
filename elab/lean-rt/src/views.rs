@@ -38526,6 +38526,333 @@ impl Obj<LcnfTrivialStructureInfo> {
     pub fn into_mut(self) -> LcnfTrivialStructureInfoMut { LcnfTrivialStructureInfoMut(self.unshared_obj()) }
 }
 
+/// `Lean.Compiler.LCNF.CtorFieldInfo`
+pub enum LcnfCtorFieldInfo {}
+
+impl Shape for LcnfCtorFieldInfo {
+    #[inline]
+    fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
+        match Ctor::of(o) {
+            Ctor::Scalar(0) => Ok(()),
+            Ctor::Heap { tag: 1, objs: 2, size } if size >= 24 => { todo.push::<Nat>(o, 0); todo.push::<Expr>(o, 1); Ok(()) }
+            Ctor::Heap { tag: 2, objs: 1, size } if size >= 16 => { todo.push::<Nat>(o, 0); Ok(()) }
+            Ctor::Heap { tag: 3, objs: 3, size } if size >= 32 => { todo.push::<Nat>(o, 0); todo.push::<Nat>(o, 1); todo.push::<Expr>(o, 2); Ok(()) }
+            Ctor::Scalar(4) => Ok(()),
+            c => Err(crate::verified::bad_shape("a Lean.Compiler.LCNF.CtorFieldInfo", c)),
+        }
+    }
+}
+
+/// A `Lean.Compiler.LCNF.CtorFieldInfo` by its constructor.
+pub enum LcnfCtorFieldInfoView<'a> {
+    Erased,
+    Object(LcnfCtorFieldInfoObject<'a>),
+    Usize(LcnfCtorFieldInfoUsize<'a>),
+    Scalar(LcnfCtorFieldInfoScalar<'a>),
+    Void,
+}
+
+impl<'a> Clone for LcnfCtorFieldInfoView<'a> {
+    #[inline(always)]
+    fn clone(&self) -> Self { *self }
+}
+
+impl<'a> Copy for LcnfCtorFieldInfoView<'a> {}
+
+/// A `Lean.Compiler.LCNF.CtorFieldInfo.object`.
+pub struct LcnfCtorFieldInfoObject<'a>(Ref<'a, LcnfCtorFieldInfo>);
+
+impl<'a> Clone for LcnfCtorFieldInfoObject<'a> {
+    #[inline(always)]
+    fn clone(&self) -> Self { *self }
+}
+
+impl<'a> Copy for LcnfCtorFieldInfoObject<'a> {}
+
+impl<'a> LcnfCtorFieldInfoObject<'a> {
+    #[inline(always)]
+    pub fn this(self) -> Ref<'a, LcnfCtorFieldInfo> { self.0 }
+    /// `i : Nat`
+    #[inline(always)]
+    pub fn i(self) -> Ref<'a, Nat> { unsafe { self.0.obj_field(1, 2, 0) } }
+    /// `type_ : Lean.Expr`
+    #[inline(always)]
+    pub fn type_(self) -> Ref<'a, Expr> { unsafe { self.0.obj_field(1, 2, 1) } }
+}
+
+/// A `Lean.Compiler.LCNF.CtorFieldInfo.usize`.
+pub struct LcnfCtorFieldInfoUsize<'a>(Ref<'a, LcnfCtorFieldInfo>);
+
+impl<'a> Clone for LcnfCtorFieldInfoUsize<'a> {
+    #[inline(always)]
+    fn clone(&self) -> Self { *self }
+}
+
+impl<'a> Copy for LcnfCtorFieldInfoUsize<'a> {}
+
+impl<'a> LcnfCtorFieldInfoUsize<'a> {
+    #[inline(always)]
+    pub fn this(self) -> Ref<'a, LcnfCtorFieldInfo> { self.0 }
+    /// `i : Nat`
+    #[inline(always)]
+    pub fn i(self) -> Ref<'a, Nat> { unsafe { self.0.obj_field(2, 1, 0) } }
+}
+
+/// A `Lean.Compiler.LCNF.CtorFieldInfo.scalar`.
+pub struct LcnfCtorFieldInfoScalar<'a>(Ref<'a, LcnfCtorFieldInfo>);
+
+impl<'a> Clone for LcnfCtorFieldInfoScalar<'a> {
+    #[inline(always)]
+    fn clone(&self) -> Self { *self }
+}
+
+impl<'a> Copy for LcnfCtorFieldInfoScalar<'a> {}
+
+impl<'a> LcnfCtorFieldInfoScalar<'a> {
+    #[inline(always)]
+    pub fn this(self) -> Ref<'a, LcnfCtorFieldInfo> { self.0 }
+    /// `sz : Nat`
+    #[inline(always)]
+    pub fn sz(self) -> Ref<'a, Nat> { unsafe { self.0.obj_field(3, 3, 0) } }
+    /// `offset : Nat`
+    #[inline(always)]
+    pub fn offset(self) -> Ref<'a, Nat> { unsafe { self.0.obj_field(3, 3, 1) } }
+    /// `type_ : Lean.Expr`
+    #[inline(always)]
+    pub fn type_(self) -> Ref<'a, Expr> { unsafe { self.0.obj_field(3, 3, 2) } }
+}
+
+impl<'a> Ref<'a, LcnfCtorFieldInfo> {
+    /// The value by its constructor.
+    #[inline(always)]
+    pub fn view(self) -> LcnfCtorFieldInfoView<'a> {
+        match self.obj_tag() {
+            0 => LcnfCtorFieldInfoView::Erased,
+            1 => LcnfCtorFieldInfoView::Object(LcnfCtorFieldInfoObject(self)),
+            2 => LcnfCtorFieldInfoView::Usize(LcnfCtorFieldInfoUsize(self)),
+            3 => LcnfCtorFieldInfoView::Scalar(LcnfCtorFieldInfoScalar(self)),
+            4 => LcnfCtorFieldInfoView::Void,
+            t => unreachable!("a Lean.Compiler.LCNF.CtorFieldInfo of constructor index {t}"),
+        }
+    }
+}
+
+impl Obj<LcnfCtorFieldInfo> {
+    /// `Lean.Compiler.LCNF.CtorFieldInfo.erased`
+    pub fn erased() -> Self {
+        unsafe { Obj::scalar(0).cast() }
+    }
+    /// `Lean.Compiler.LCNF.CtorFieldInfo.object`
+    pub fn object(i: Obj<Nat>, type_: Obj<Expr>) -> Self {
+        let mut o = Obj::ctor::<2>(1, [i.erase(), type_.erase()], 0);
+        unsafe { o.cast() }
+    }
+    /// `Lean.Compiler.LCNF.CtorFieldInfo.usize`
+    pub fn usize(i: Obj<Nat>) -> Self {
+        let mut o = Obj::ctor::<1>(2, [i.erase()], 0);
+        unsafe { o.cast() }
+    }
+    /// `Lean.Compiler.LCNF.CtorFieldInfo.scalar`
+    pub fn scalar_(sz: Obj<Nat>, offset: Obj<Nat>, type_: Obj<Expr>) -> Self {
+        let mut o = Obj::ctor::<3>(3, [sz.erase(), offset.erase(), type_.erase()], 0);
+        unsafe { o.cast() }
+    }
+    /// `Lean.Compiler.LCNF.CtorFieldInfo.void`
+    pub fn void() -> Self {
+        unsafe { Obj::scalar(4).cast() }
+    }
+}
+
+/// A `Lean.Compiler.LCNF.CtorFieldInfo`, owned and exclusive, by its constructor.
+pub enum LcnfCtorFieldInfoMut {
+    Erased,
+    Object(LcnfCtorFieldInfoObjectMut),
+    Usize(LcnfCtorFieldInfoUsizeMut),
+    Scalar(LcnfCtorFieldInfoScalarMut),
+    Void,
+}
+
+/// A `Lean.Compiler.LCNF.CtorFieldInfo.object`, owned and exclusive: its fields are replaced, updated and set in place.
+pub struct LcnfCtorFieldInfoObjectMut(Obj<LcnfCtorFieldInfo>);
+
+impl LcnfCtorFieldInfoObjectMut {
+    /// The value, borrowed.
+    #[inline(always)]
+    pub fn get(&self) -> Ref<'_, LcnfCtorFieldInfo> { self.0.borrow() }
+    #[inline(always)]
+    pub fn into_obj(self) -> Obj<LcnfCtorFieldInfo> { self.0 }
+    /// `i : Nat`, replaced by `v`: the old value.
+    #[inline(always)]
+    pub fn replace_i(&mut self, v: Obj<Nat>) -> Obj<Nat> { unsafe { self.0.replace_field(0, v.erase()).cast() } }
+    /// `i : Nat`, given to `f`, which gives the new value.
+    #[inline(always)]
+    pub fn update_i(&mut self, f: impl FnOnce(Obj<Nat>) -> Obj<Nat>) { unsafe { self.0.update_field(0, |old| f(old.cast()).erase()) } }
+    /// `i : Nat`, given to `f`, which gives the new value or an error, which drops the whole value.
+    #[inline(always)]
+    pub fn try_update_i<E>(mut self, f: impl FnOnce(Obj<Nat>) -> Result<Obj<Nat>, E>) -> Result<Self, E> { unsafe { self.0.try_update_field(0, |old| f(old.cast()).map(Obj::erase))?; } Ok(self) }
+    #[inline(always)]
+    pub fn set_i(&mut self, v: Obj<Nat>) { self.0.set_field(0, v.erase()) }
+    /// `type_ : Lean.Expr`, replaced by `v`: the old value.
+    #[inline(always)]
+    pub fn replace_type(&mut self, v: Obj<Expr>) -> Obj<Expr> { unsafe { self.0.replace_field(1, v.erase()).cast() } }
+    /// `type_ : Lean.Expr`, given to `f`, which gives the new value.
+    #[inline(always)]
+    pub fn update_type(&mut self, f: impl FnOnce(Obj<Expr>) -> Obj<Expr>) { unsafe { self.0.update_field(1, |old| f(old.cast()).erase()) } }
+    /// `type_ : Lean.Expr`, given to `f`, which gives the new value or an error, which drops the whole value.
+    #[inline(always)]
+    pub fn try_update_type<E>(mut self, f: impl FnOnce(Obj<Expr>) -> Result<Obj<Expr>, E>) -> Result<Self, E> { unsafe { self.0.try_update_field(1, |old| f(old.cast()).map(Obj::erase))?; } Ok(self) }
+    #[inline(always)]
+    pub fn set_type(&mut self, v: Obj<Expr>) { self.0.set_field(1, v.erase()) }
+}
+
+/// A `Lean.Compiler.LCNF.CtorFieldInfo.usize`, owned and exclusive: its fields are replaced, updated and set in place.
+pub struct LcnfCtorFieldInfoUsizeMut(Obj<LcnfCtorFieldInfo>);
+
+impl LcnfCtorFieldInfoUsizeMut {
+    /// The value, borrowed.
+    #[inline(always)]
+    pub fn get(&self) -> Ref<'_, LcnfCtorFieldInfo> { self.0.borrow() }
+    #[inline(always)]
+    pub fn into_obj(self) -> Obj<LcnfCtorFieldInfo> { self.0 }
+    /// `i : Nat`, replaced by `v`: the old value.
+    #[inline(always)]
+    pub fn replace_i(&mut self, v: Obj<Nat>) -> Obj<Nat> { unsafe { self.0.replace_field(0, v.erase()).cast() } }
+    /// `i : Nat`, given to `f`, which gives the new value.
+    #[inline(always)]
+    pub fn update_i(&mut self, f: impl FnOnce(Obj<Nat>) -> Obj<Nat>) { unsafe { self.0.update_field(0, |old| f(old.cast()).erase()) } }
+    /// `i : Nat`, given to `f`, which gives the new value or an error, which drops the whole value.
+    #[inline(always)]
+    pub fn try_update_i<E>(mut self, f: impl FnOnce(Obj<Nat>) -> Result<Obj<Nat>, E>) -> Result<Self, E> { unsafe { self.0.try_update_field(0, |old| f(old.cast()).map(Obj::erase))?; } Ok(self) }
+    #[inline(always)]
+    pub fn set_i(&mut self, v: Obj<Nat>) { self.0.set_field(0, v.erase()) }
+}
+
+/// A `Lean.Compiler.LCNF.CtorFieldInfo.scalar`, owned and exclusive: its fields are replaced, updated and set in place.
+pub struct LcnfCtorFieldInfoScalarMut(Obj<LcnfCtorFieldInfo>);
+
+impl LcnfCtorFieldInfoScalarMut {
+    /// The value, borrowed.
+    #[inline(always)]
+    pub fn get(&self) -> Ref<'_, LcnfCtorFieldInfo> { self.0.borrow() }
+    #[inline(always)]
+    pub fn into_obj(self) -> Obj<LcnfCtorFieldInfo> { self.0 }
+    /// `sz : Nat`, replaced by `v`: the old value.
+    #[inline(always)]
+    pub fn replace_sz(&mut self, v: Obj<Nat>) -> Obj<Nat> { unsafe { self.0.replace_field(0, v.erase()).cast() } }
+    /// `sz : Nat`, given to `f`, which gives the new value.
+    #[inline(always)]
+    pub fn update_sz(&mut self, f: impl FnOnce(Obj<Nat>) -> Obj<Nat>) { unsafe { self.0.update_field(0, |old| f(old.cast()).erase()) } }
+    /// `sz : Nat`, given to `f`, which gives the new value or an error, which drops the whole value.
+    #[inline(always)]
+    pub fn try_update_sz<E>(mut self, f: impl FnOnce(Obj<Nat>) -> Result<Obj<Nat>, E>) -> Result<Self, E> { unsafe { self.0.try_update_field(0, |old| f(old.cast()).map(Obj::erase))?; } Ok(self) }
+    #[inline(always)]
+    pub fn set_sz(&mut self, v: Obj<Nat>) { self.0.set_field(0, v.erase()) }
+    /// `offset : Nat`, replaced by `v`: the old value.
+    #[inline(always)]
+    pub fn replace_offset(&mut self, v: Obj<Nat>) -> Obj<Nat> { unsafe { self.0.replace_field(1, v.erase()).cast() } }
+    /// `offset : Nat`, given to `f`, which gives the new value.
+    #[inline(always)]
+    pub fn update_offset(&mut self, f: impl FnOnce(Obj<Nat>) -> Obj<Nat>) { unsafe { self.0.update_field(1, |old| f(old.cast()).erase()) } }
+    /// `offset : Nat`, given to `f`, which gives the new value or an error, which drops the whole value.
+    #[inline(always)]
+    pub fn try_update_offset<E>(mut self, f: impl FnOnce(Obj<Nat>) -> Result<Obj<Nat>, E>) -> Result<Self, E> { unsafe { self.0.try_update_field(1, |old| f(old.cast()).map(Obj::erase))?; } Ok(self) }
+    #[inline(always)]
+    pub fn set_offset(&mut self, v: Obj<Nat>) { self.0.set_field(1, v.erase()) }
+    /// `type_ : Lean.Expr`, replaced by `v`: the old value.
+    #[inline(always)]
+    pub fn replace_type(&mut self, v: Obj<Expr>) -> Obj<Expr> { unsafe { self.0.replace_field(2, v.erase()).cast() } }
+    /// `type_ : Lean.Expr`, given to `f`, which gives the new value.
+    #[inline(always)]
+    pub fn update_type(&mut self, f: impl FnOnce(Obj<Expr>) -> Obj<Expr>) { unsafe { self.0.update_field(2, |old| f(old.cast()).erase()) } }
+    /// `type_ : Lean.Expr`, given to `f`, which gives the new value or an error, which drops the whole value.
+    #[inline(always)]
+    pub fn try_update_type<E>(mut self, f: impl FnOnce(Obj<Expr>) -> Result<Obj<Expr>, E>) -> Result<Self, E> { unsafe { self.0.try_update_field(2, |old| f(old.cast()).map(Obj::erase))?; } Ok(self) }
+    #[inline(always)]
+    pub fn set_type(&mut self, v: Obj<Expr>) { self.0.set_field(2, v.erase()) }
+}
+
+impl Obj<LcnfCtorFieldInfo> {
+    /// The value by its constructor, exclusive: itself when it is, else a copy sharing its fields.
+    pub fn into_mut(self) -> LcnfCtorFieldInfoMut {
+        match self.borrow().obj_tag() {
+            0 => { drop(self); LcnfCtorFieldInfoMut::Erased }
+            1 => LcnfCtorFieldInfoMut::Object(LcnfCtorFieldInfoObjectMut(self.unshared_obj())),
+            2 => LcnfCtorFieldInfoMut::Usize(LcnfCtorFieldInfoUsizeMut(self.unshared_obj())),
+            3 => LcnfCtorFieldInfoMut::Scalar(LcnfCtorFieldInfoScalarMut(self.unshared_obj())),
+            4 => { drop(self); LcnfCtorFieldInfoMut::Void }
+            t => unreachable!("a Lean.Compiler.LCNF.CtorFieldInfo of constructor index {t}"),
+        }
+    }
+}
+
+/// `Lean.Compiler.LCNF.CtorLayout`
+pub enum LcnfCtorLayout {}
+
+impl Shape for LcnfCtorLayout {
+    #[inline]
+    fn shape<'a>(o: Ref<'a>, todo: &mut Shapes<'a>) -> Result<(), String> {
+        match Ctor::of(o) {
+            Ctor::Heap { tag: 0, objs: 2, size } if size >= 24 => { todo.push::<LcnfCtorInfo>(o, 0); todo.push::<Array<LcnfCtorFieldInfo>>(o, 1); Ok(()) }
+            c => Err(crate::verified::bad_shape("a Lean.Compiler.LCNF.CtorLayout", c)),
+        }
+    }
+}
+
+impl<'a> Ref<'a, LcnfCtorLayout> {
+    /// `ctor_info : Lean.Compiler.LCNF.CtorInfo`
+    #[inline(always)]
+    pub fn ctor_info(self) -> Ref<'a, LcnfCtorInfo> { unsafe { self.obj_field(0, 2, 0) } }
+    /// `field_info : Array Lean.Compiler.LCNF.CtorFieldInfo`
+    #[inline(always)]
+    pub fn field_info(self) -> Ref<'a, Array<LcnfCtorFieldInfo>> { unsafe { self.obj_field(0, 2, 1) } }
+}
+
+impl Obj<LcnfCtorLayout> {
+    /// `Lean.Compiler.LCNF.CtorLayout.mk`
+    pub fn new(ctor_info: Obj<LcnfCtorInfo>, field_info: Obj<Array<LcnfCtorFieldInfo>>) -> Self {
+        let mut o = Obj::ctor::<2>(0, [ctor_info.erase(), field_info.erase()], 0);
+        unsafe { o.cast() }
+    }
+}
+
+/// A `Lean.Compiler.LCNF.CtorLayout.mk`, owned and exclusive: its fields are replaced, updated and set in place.
+pub struct LcnfCtorLayoutMut(Obj<LcnfCtorLayout>);
+
+impl LcnfCtorLayoutMut {
+    /// The value, borrowed.
+    #[inline(always)]
+    pub fn get(&self) -> Ref<'_, LcnfCtorLayout> { self.0.borrow() }
+    #[inline(always)]
+    pub fn into_obj(self) -> Obj<LcnfCtorLayout> { self.0 }
+    /// `ctor_info : Lean.Compiler.LCNF.CtorInfo`, replaced by `v`: the old value.
+    #[inline(always)]
+    pub fn replace_ctor_info(&mut self, v: Obj<LcnfCtorInfo>) -> Obj<LcnfCtorInfo> { unsafe { self.0.replace_field(0, v.erase()).cast() } }
+    /// `ctor_info : Lean.Compiler.LCNF.CtorInfo`, given to `f`, which gives the new value.
+    #[inline(always)]
+    pub fn update_ctor_info(&mut self, f: impl FnOnce(Obj<LcnfCtorInfo>) -> Obj<LcnfCtorInfo>) { unsafe { self.0.update_field(0, |old| f(old.cast()).erase()) } }
+    /// `ctor_info : Lean.Compiler.LCNF.CtorInfo`, given to `f`, which gives the new value or an error, which drops the whole value.
+    #[inline(always)]
+    pub fn try_update_ctor_info<E>(mut self, f: impl FnOnce(Obj<LcnfCtorInfo>) -> Result<Obj<LcnfCtorInfo>, E>) -> Result<Self, E> { unsafe { self.0.try_update_field(0, |old| f(old.cast()).map(Obj::erase))?; } Ok(self) }
+    #[inline(always)]
+    pub fn set_ctor_info(&mut self, v: Obj<LcnfCtorInfo>) { self.0.set_field(0, v.erase()) }
+    /// `field_info : Array Lean.Compiler.LCNF.CtorFieldInfo`, replaced by `v`: the old value.
+    #[inline(always)]
+    pub fn replace_field_info(&mut self, v: Obj<Array<LcnfCtorFieldInfo>>) -> Obj<Array<LcnfCtorFieldInfo>> { unsafe { self.0.replace_field(1, v.erase()).cast() } }
+    /// `field_info : Array Lean.Compiler.LCNF.CtorFieldInfo`, given to `f`, which gives the new value.
+    #[inline(always)]
+    pub fn update_field_info(&mut self, f: impl FnOnce(Obj<Array<LcnfCtorFieldInfo>>) -> Obj<Array<LcnfCtorFieldInfo>>) { unsafe { self.0.update_field(1, |old| f(old.cast()).erase()) } }
+    /// `field_info : Array Lean.Compiler.LCNF.CtorFieldInfo`, given to `f`, which gives the new value or an error, which drops the whole value.
+    #[inline(always)]
+    pub fn try_update_field_info<E>(mut self, f: impl FnOnce(Obj<Array<LcnfCtorFieldInfo>>) -> Result<Obj<Array<LcnfCtorFieldInfo>>, E>) -> Result<Self, E> { unsafe { self.0.try_update_field(1, |old| f(old.cast()).map(Obj::erase))?; } Ok(self) }
+    #[inline(always)]
+    pub fn set_field_info(&mut self, v: Obj<Array<LcnfCtorFieldInfo>>) { self.0.set_field(1, v.erase()) }
+}
+
+impl Obj<LcnfCtorLayout> {
+    /// The value, exclusive: itself when it is, else a copy sharing its fields.
+    pub fn into_mut(self) -> LcnfCtorLayoutMut { LcnfCtorLayoutMut(self.unshared_obj()) }
+}
+
 /// The constructors these views read, as every compiled use must build them.
 pub const LAYOUTS: &[Layout] = &[
     Layout { name: "Lean.Name.anonymous._impl", cidx: 0, size: 0, usize: 0, ssize: 0 },
@@ -39067,4 +39394,10 @@ pub const LAYOUTS: &[Layout] = &[
     Layout { name: "Lean.Compiler.LCNF.Simp.InlineCandidateInfo.mk", cidx: 0, size: 4, usize: 0, ssize: 3 },
     Layout { name: "Lean.Compiler.LCNF.CtorInfo.mk", cidx: 0, size: 5, usize: 0, ssize: 0 },
     Layout { name: "Lean.Compiler.LCNF.TrivialStructureInfo.mk", cidx: 0, size: 3, usize: 0, ssize: 0 },
+    Layout { name: "Lean.Compiler.LCNF.CtorFieldInfo.erased", cidx: 0, size: 0, usize: 0, ssize: 0 },
+    Layout { name: "Lean.Compiler.LCNF.CtorFieldInfo.object", cidx: 1, size: 2, usize: 0, ssize: 0 },
+    Layout { name: "Lean.Compiler.LCNF.CtorFieldInfo.usize", cidx: 2, size: 1, usize: 0, ssize: 0 },
+    Layout { name: "Lean.Compiler.LCNF.CtorFieldInfo.scalar", cidx: 3, size: 3, usize: 0, ssize: 0 },
+    Layout { name: "Lean.Compiler.LCNF.CtorFieldInfo.void", cidx: 4, size: 0, usize: 0, ssize: 0 },
+    Layout { name: "Lean.Compiler.LCNF.CtorLayout.mk", cidx: 0, size: 2, usize: 0, ssize: 0 },
 ];

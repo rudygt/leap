@@ -1261,6 +1261,49 @@ pub(super) fn struct_ctor_mono_fields<C: Core>(
     Ok(Some(entry))
 }
 
+/// Computes `toMonoType (getParamTypes (instantiateForall ctorType args[..num_params]))[field_idx]`
+/// natively for `ToImpureType.toImpureType` on trivial impure structures.
+pub(super) fn trivial_impure_field_mono_type<C: Core>(
+    rt: &mut Rt<H<C>>,
+    checked_env: Env<'_>,
+    triv_ext: Ref<'_>,
+    ctor_name_lean: Ref<'_, lean::Name>,
+    num_params: usize,
+    field_idx: usize,
+    args_lean: &[Obj<lean::Expr>],
+) -> R<Option<Obj<lean::Expr>>> {
+    let ctor_name = syntax::native_name_ref(&mut rt.host, ctor_name_lean);
+    let Some(mut ctor_ty) = get_other_decl_base_type_native(rt, checked_env, ctor_name, &[]) else {
+        return Ok(None);
+    };
+    let end = num_params.min(args_lean.len());
+    let mut native_args: SmallVec<[Expr; 6]> = SmallVec::with_capacity(end);
+    for a in &args_lean[..end] {
+        native_args.push(boundary::to_expr_here(rt, a.borrow())?);
+    }
+    for &arg in &native_args {
+        let hb = head_beta(&mut rt.elab().m, ctor_ty);
+        let E::Pi(_, _, _, b) = rt.elab().m.st_ref().get(hb) else {
+            return Ok(None);
+        };
+        ctor_ty = rt.elab().m.st().instantiate1(b, arg);
+    }
+    let mut cur = ctor_ty;
+    let mut idx = 0usize;
+    while let E::Pi(_, _, d, b) = rt.elab().m.st_ref().get(cur) {
+        if idx == field_idx {
+            let names = LcnfTypeNames::new(&mut rt.elab().m);
+            let Some(mono) = to_mono_type_native(rt, checked_env, triv_ext, &names, d)? else {
+                return Ok(None);
+            };
+            return Ok(Some(boundary::lean_expr(&mut rt.host, mono)));
+        }
+        idx += 1;
+        cur = b;
+    }
+    Ok(None)
+}
+
 pub(super) fn register<C: Core>(rt: &mut Rt<H<C>>) {
     rt.over_sig(lcnf_should_generate_code::<C>());
     rt.over_sig(lcnf_has_trivial_structure::<C>());
