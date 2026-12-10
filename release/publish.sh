@@ -57,7 +57,15 @@ done
 
 put() { chmod 644 "$root/$1.tmp" && mv "$root/$1.tmp" "$root/$1"; }
 # The indexes, from the published releases (ROOT/releases/LEAN/TAG).
-(cd "$root/releases" && for d in */v[0-9]*/; do d=${d%/}; [[ $d == *.tmp ]] || echo "${d#*/} ${d%%/*}"; done) | sort -V > "$root/tags.txt.tmp" && put tags.txt
+(cd "$root/releases" && for d in */*/; do
+  [ -d "$d" ] || continue
+  d=${d%/}; tag=${d#*/}; lean=${d%%/*}
+  case $tag in
+    *.tmp) ;;
+    v[0-9]*) echo "0 $tag $lean" ;;
+    [0-9]*.*-[0-9]*.*) echo "1 $tag $lean" ;;
+  esac
+done) | sort -V | cut -d' ' -f2- > "$root/tags.txt.tmp" && put tags.txt
 tail -1 "$root/tags.txt" | cut -d' ' -f1 > "$root/latest.tmp" && put latest
 active=$(tail -1 "$root/tags.txt" | cut -d' ' -f2)
 awk '{newest[$2] = $1} END {for (v in newest) print v, newest[v]}' "$root/tags.txt" | sort -V |

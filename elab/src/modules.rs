@@ -325,6 +325,48 @@ mod tests {
     }
 
     #[test]
+    fn dep_visibility_and_prefix_match_visible_and_import_order() {
+        let mut st = Store::empty();
+        let mut modules = Modules { current: None, closures: Default::default(), headers: Default::default(), server: Default::default(), by_module: Default::default(), names: vec![].into(), by_name: FxHashMap::default().into(), imports: vec![].into(),
+            is_module: vec![].into(), of_const: vec![].into(), form: vec![].into(), axioms: FxHashMap::default().into(), adopted: FxHashMap::default().into(), adopted_bits: Vec::new().into(), state_gen: next_module_id() };
+        let core_a = modules.add_module(st.names.of("CoreA"), &[], true);
+        let core_b = modules.add_module(st.names.of("CoreB"), &[(core_a, true, false, false)], true);
+        let core_c = modules.add_module(st.names.of("CoreC"), &[(core_a, false, false, false), (core_b, true, false, false)], true);
+        let core_leg = modules.add_module(st.names.of("CoreLeg"), &[(core_c, true, false, false)], false);
+        let limit = 4usize;
+        let proj_1 = modules.add_module(st.names.of("Proj1"), &[(core_b, true, false, false)], false);
+        let proj_2 = modules.add_module(st.names.of("Proj2"), &[(core_a, true, false, false), (proj_1, true, false, false), (core_c, true, false, false)], false);
+        let proj_mod = modules.add_module(st.names.of("ProjMod"), &[(core_c, false, true, false), (proj_1, true, false, false)], true);
+        let proj_pub = modules.add_module(st.names.of("ProjPub"), &[(core_c, true, false, false), (core_leg, false, false, true)], true);
+        let all_targets = [core_a, core_b, core_c, core_leg, proj_1, proj_2, proj_mod, proj_pub];
+        let dv = modules.dep_visibility(limit);
+        let mut pcache = LegacyPrefixCache::new(all_targets.len(), limit);
+        for &t in &all_targets {
+            let slow = modules.visible_uncached(t);
+            for x in 0..limit as u32 {
+                assert_eq!(dv.contains(t, x), slow.contains(x), "contains mismatch target={t} x={x}");
+                assert_eq!(
+                    dv.contains(t, x) && (dv.private(t, x) || !modules.is_module(x)),
+                    modules.sees_entry(&slow, x, || true),
+                    "sees_entry mismatch target={t} x={x}"
+                );
+            }
+            let slow_prefix: Vec<(Name, bool)> = modules.import_order(t, &slow).into_iter()
+                .filter(|&(nm, _)| nm != modules.name(t))
+                .map_while(|(nm, priv_)| {
+                    let id = modules.index(nm)?;
+                    ((id as usize) < limit && id != core_b).then_some((nm, priv_))
+                })
+                .collect();
+            let fast_prefix: Vec<(Name, bool)> = modules.dep_import_prefix(t, &dv, limit, &|x| x != core_b, &mut pcache)
+                .into_iter()
+                .map(|(id, priv_)| (modules.name(id), priv_))
+                .collect();
+            assert_eq!(fast_prefix, slow_prefix, "prefix mismatch target={t}");
+        }
+    }
+
+    #[test]
     fn import_order_and_rank_follow_the_modules_import_loads() {
         let mut st = Store::empty();
         let mut modules = Modules { current: None, closures: Default::default(), headers: Default::default(), server: Default::default(), by_module: Default::default(), names: vec![].into(), by_name: FxHashMap::default().into(), imports: vec![].into(),
@@ -1820,5 +1862,237 @@ impl Modules {
             }
         }
         ModuleSet { access: access.into(), exported: public.into(), id: next_module_id() }
+    }
+}
+
+
+/// Exact per-module visibility projections over a dependency prefix `0..limit`, computed once in one topological pass.
+pub struct DepVisibility {
+    limit: usize,
+    words: usize,
+    is_module: Vec<bool>,
+    all_vis: Vec<u64>,
+    all_priv: Vec<u64>,
+    legacy_vis: Vec<u64>,
+}
+
+impl DepVisibility {
+    /// `(visible_bits, private_bits)` slices over `0..limit` for module `m`, matching `Modules::visible(m)`.
+    #[inline]
+    pub fn slices(&self, m: u32) -> (&[u64], &[u64]) {
+        let base = m as usize * self.words;
+        let end = base + self.words;
+        if self.is_module[m as usize] {
+            (&self.all_vis[base..end], &self.all_priv[base..end])
+        } else {
+            (&self.legacy_vis[base..end], &self.legacy_vis[base..end])
+        }
+    }
+
+    #[inline]
+    pub fn contains(&self, m: u32, x: u32) -> bool {
+        let idx = x as usize;
+        if idx >= self.limit { return false; }
+        let (vis, _) = self.slices(m);
+        (vis[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+
+    #[inline]
+    pub fn private(&self, m: u32, x: u32) -> bool {
+        let idx = x as usize;
+        if idx >= self.limit { return false; }
+        let (_, priv_bits) = self.slices(m);
+        (priv_bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+}
+
+/// Memoized dependency-prefix order for legacy (`!is_module`) modules, matching `effective_imports` up to the first
+/// non-image module.
+pub struct LegacyPrefixCache {
+    limit: usize,
+    /// Full post-order DFS for dependency modules `< limit` whose entire closure is inside `is_image`.
+    /// `None` if not yet computed; `Some((order, stopped))` where `stopped == true` means a non-image node was hit.
+    entries: Vec<Option<(Vec<u32>, bool)>>,
+}
+
+impl LegacyPrefixCache {
+    pub fn new(num_modules: usize, limit: usize) -> Self {
+        Self { limit, entries: vec![None; num_modules] }
+    }
+
+    fn compute_or_get(&mut self, modules: &Modules, u: u32, is_image: &dyn Fn(u32) -> bool) -> &(Vec<u32>, bool) {
+        if self.entries[u as usize].is_none() {
+            let mut order = Vec::new();
+            let mut seen = vec![0u64; self.limit.div_ceil(64)];
+            let mut stopped = false;
+            for &i in &modules.imports[u as usize] {
+                let c = i.module;
+                if (c as usize) < self.limit && (seen[c as usize >> 6] & (1u64 << (c & 63))) != 0 {
+                    continue;
+                }
+                let (child_order, child_stopped) = {
+                    let entry = self.compute_or_get(modules, c, is_image);
+                    (entry.0.clone(), entry.1)
+                };
+                for x in child_order {
+                    let xi = x as usize;
+                    let mask = 1u64 << (xi & 63);
+                    if seen[xi >> 6] & mask == 0 {
+                        seen[xi >> 6] |= mask;
+                        order.push(x);
+                    }
+                }
+                if child_stopped {
+                    stopped = true;
+                    break;
+                }
+            }
+            if !stopped {
+                if (u as usize) < self.limit && is_image(u) {
+                    let ui = u as usize;
+                    let mask = 1u64 << (ui & 63);
+                    if seen[ui >> 6] & mask == 0 {
+                        order.push(u);
+                    }
+                } else {
+                    stopped = true;
+                }
+            }
+            self.entries[u as usize] = Some((order, stopped));
+        }
+        self.entries[u as usize].as_ref().expect("computed entry")
+    }
+}
+
+impl Modules {
+    /// Exact visibility projections over dependency modules `0..limit` for every module in `self`,
+    /// computed in one topological pass (`O(E * ceil(limit / 64))`).
+    pub fn len(&self) -> usize { self.imports.len() }
+
+    pub fn dep_visibility(&self, limit: usize) -> DepVisibility {
+        let n = self.imports.len();
+        let limit = limit.min(n);
+        let words = limit.div_ceil(64);
+        let total = n * words;
+        let mut exp_vis = vec![0u64; total];
+        let mut all_vis = vec![0u64; total];
+        let mut all_priv = vec![0u64; total];
+        let mut legacy_vis = vec![0u64; total];
+        // Post-order topological sort (iterative to avoid deep recursion on large graphs).
+        let mut order = Vec::with_capacity(n);
+        let mut state = vec![0u8; n];
+        let mut stack = Vec::new();
+        for start in 0..n {
+            if state[start] != 0 { continue; }
+            state[start] = 1;
+            stack.push((start, 0usize));
+            while let Some((u, idx)) = stack.last_mut() {
+                let u = *u;
+                if *idx < self.imports[u].len() {
+                    let c = self.imports[u][*idx].module as usize;
+                    *idx += 1;
+                    if state[c] == 0 {
+                        state[c] = 1;
+                        stack.push((c, 0));
+                    }
+                } else {
+                    state[u] = 2;
+                    order.push(u);
+                    stack.pop();
+                }
+            }
+        }
+        for u in order {
+            let ub = u * words;
+            if u < limit {
+                let w = u >> 6;
+                let bit = 1u64 << (u & 63);
+                exp_vis[ub + w] |= bit;
+                all_vis[ub + w] |= bit;
+                all_priv[ub + w] |= bit;
+                legacy_vis[ub + w] |= bit;
+            }
+            for imp in &self.imports[u] {
+                let cb = imp.module as usize * words;
+                if cb == ub { continue; }
+                // Legacy traverses every edge.
+                for k in 0..words {
+                    legacy_vis[ub + k] |= legacy_vis[cb + k];
+                }
+                if imp.public {
+                    for k in 0..words {
+                        exp_vis[ub + k] |= exp_vis[cb + k];
+                    }
+                }
+                if imp.all {
+                    for k in 0..words {
+                        all_vis[ub + k] |= all_vis[cb + k];
+                        all_priv[ub + k] |= all_priv[cb + k];
+                    }
+                } else {
+                    for k in 0..words {
+                        all_vis[ub + k] |= exp_vis[cb + k];
+                    }
+                }
+            }
+        }
+        DepVisibility {
+            limit,
+            words,
+            is_module: self.is_module.iter().copied().collect(),
+            all_vis,
+            all_priv,
+            legacy_vis,
+        }
+    }
+
+    /// The leading prefix of `import_order(m, &visible(m))` (excluding `m` itself) consisting of modules `< limit`
+    /// satisfying `is_image(x)`, returning `(x, private)` pairs. Exact match to `import_order` + `map_while`.
+    pub fn dep_import_prefix(
+        &self,
+        m: u32,
+        vis: &DepVisibility,
+        limit: usize,
+        is_image: &dyn Fn(u32) -> bool,
+        cache: &mut LegacyPrefixCache,
+    ) -> Vec<(u32, bool)> {
+        if !self.is_module[m as usize] {
+            let mut out = Vec::new();
+            let mut seen = vec![0u64; limit.div_ceil(64)];
+            for &i in &self.imports[m as usize] {
+                let c = i.module;
+                if (c as usize) < limit && (seen[c as usize >> 6] & (1u64 << (c & 63))) != 0 {
+                    continue;
+                }
+                let (child_order, child_stopped) = {
+                    let entry = cache.compute_or_get(self, c, is_image);
+                    (entry.0.clone(), entry.1)
+                };
+                for x in child_order {
+                    let xi = x as usize;
+                    let mask = 1u64 << (xi & 63);
+                    if seen[xi >> 6] & mask == 0 {
+                        seen[xi >> 6] |= mask;
+                        out.push((x, true));
+                    }
+                }
+                if child_stopped {
+                    break;
+                }
+            }
+            out
+        } else {
+            self.effective_imports(m)
+                .into_iter()
+                .filter(|e| e.has_data && e.module != m)
+                .map_while(|e| {
+                    if (e.module as usize) < limit && is_image(e.module) {
+                        Some((e.module, vis.private(m, e.module) || !self.is_module[e.module as usize]))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        }
     }
 }

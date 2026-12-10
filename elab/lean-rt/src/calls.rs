@@ -995,7 +995,7 @@ pub fn frame_options_of<H: Host>(rt: &mut Rt<H>, opts: Obj<Options>, traces: Obj
 
 /// `Lean.Compiler.getInlineAttribute? : Lean.Environment → Lean.Name → Option Lean.Compiler.InlineAttributeKind`
 #[inline(always)]
-pub fn get_inline_attribute<H: Host>(rt: &mut Rt<H>, env: Obj<Any>, decl_name: Obj<Name>) -> R<Obj<Opt<Any>>> {
+pub fn get_inline_attribute<H: Host>(rt: &mut Rt<H>, env: Obj<Any>, decl_name: Obj<Name>) -> R<Obj<Opt<LcnfInlineAttributeKind>>> {
     rt.call_stub(164, (env, decl_name, ))
 }
 
@@ -2979,6 +2979,18 @@ pub fn library_search_dropped_keys<H: Host>(rt: &mut Rt<H>) -> R<Obj<List<List<L
     rt.call_stub(494, ())
 }
 
+/// `Lean.Compiler.LCNF.Code.inferType : {pu : Lean.Compiler.LCNF.Purity} → Lean.Compiler.LCNF.Code pu → Lean.Compiler.LCNF.CompilerM Lean.Expr`
+#[inline(always)]
+pub fn lcnf_code_infer_type<H: Host>(rt: &mut Rt<H>, pu: u8, code: Obj<LcnfCode>, a: Ref<'_, LcnfCompilerContext>, a3: Ref<'_, StRef<CompilerMState>>, a4: Ref<'_, CoreContext>, a5: Ref<'_, StRef<CoreState>>, field6: Erased) -> R<Obj<EstOut<Any, Any, Expr>>> {
+    rt.call_stub(495, (pu, code, a, a3, a4, a5, field6, ))
+}
+
+/// `Lean.Compiler.LCNF.mkForallParams : {pu : Lean.Compiler.LCNF.Purity} → Array (Lean.Compiler.LCNF.Param pu) → Lean.Expr → Lean.Compiler.LCNF.CompilerM Lean.Expr`
+#[inline(always)]
+pub fn lcnf_mk_forall_params<H: Host>(rt: &mut Rt<H>, pu: u8, params: Obj<Array<LcnfParam>>, type_: Ref<'_, Expr>, a: Ref<'_, LcnfCompilerContext>, a4: Ref<'_, StRef<CompilerMState>>, a5: Ref<'_, CoreContext>, a6: Ref<'_, StRef<CoreState>>, field7: Erased) -> R<Obj<EstOut<Any, Any, Expr>>> {
+    rt.call_stub(496, (pu, params, type_, a, a4, a5, a6, field7, ))
+}
+
 /// Each function's name and signature, by its index.
 pub const CALLS: &[(&str, Sig)] = &[
     ("Leap.nativeFixedTerm", Sig { params: &[<Obj<Nat> as Param>::PASS], result: <Obj<Any> as Param>::PASS }),
@@ -3145,7 +3157,7 @@ pub const CALLS: &[(&str, Sig)] = &[
     ("Leap.matchEqnsOf", Sig { params: &[<Obj<Array<Name>> as Param>::PASS, <Obj<Name> as Param>::PASS, <Obj<MatcherInfo> as Param>::PASS], result: <Obj<MetaMatchMatchEqns> as Param>::PASS }),
     ("Leap.keyedConfigOf", Sig { params: &[<u64 as Param>::PASS], result: <Obj<MetaConfigWithKey> as Param>::PASS }),
     ("Leap.frameOptionsOf", Sig { params: &[<Obj<Options> as Param>::PASS, <Obj<List<Name>> as Param>::PASS], result: <Obj<Any> as Param>::PASS }),
-    ("Lean.Compiler.getInlineAttribute?", Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <Obj<Opt<Any>> as Param>::PASS }),
+    ("Lean.Compiler.getInlineAttribute?", Sig { params: &[<Obj<Any> as Param>::PASS, <Obj<Name> as Param>::PASS], result: <Obj<Opt<LcnfInlineAttributeKind>> as Param>::PASS }),
     ("Leap.registerNativeLetRecs", Sig { params: &[<Ref<'static, Array<Array<LeapNativeLetRec>>> as Param>::PASS, <Ref<'static, TermContext> as Param>::PASS, <Ref<'static, StRef<TermState>> as Param>::PASS, <Ref<'static, MetaContext> as Param>::PASS, <Ref<'static, StRef<MetaState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Any>> as Param>::PASS }),
     ("Leap.throwUnknownFVarId", Sig { params: &[<Obj<Name> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Any>> as Param>::PASS }),
     ("Leap.throwUnknownConst", Sig { params: &[<Obj<Name> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Any>> as Param>::PASS }),
@@ -3476,4 +3488,6 @@ pub const CALLS: &[(&str, Sig)] = &[
     ("Lean.Meta.LazyDiscrTree.Cache.empty", Sig { params: &[<Obj<NameGenerator> as Param>::PASS], result: <Obj<LazyImportCache> as Param>::PASS }),
     ("Lean.Meta.LazyDiscrTree.instInhabitedPreDiscrTree", Sig { params: &[<Erased as Param>::PASS], result: <Obj<LazyPreDiscrTree<Any>> as Param>::PASS }),
     ("Lean.Meta.LibrarySearch.droppedKeys", Sig { params: &[], result: <Obj<List<List<LazyDiscrKey>>> as Param>::PASS }),
+    ("Lean.Compiler.LCNF.Code.inferType", Sig { params: &[<u8 as Param>::PASS, <Obj<LcnfCode> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Expr>> as Param>::PASS }),
+    ("Lean.Compiler.LCNF.mkForallParams", Sig { params: &[<u8 as Param>::PASS, <Obj<Array<LcnfParam>> as Param>::PASS, <Ref<'static, Expr> as Param>::PASS, <Ref<'static, LcnfCompilerContext> as Param>::PASS, <Ref<'static, StRef<CompilerMState>> as Param>::PASS, <Ref<'static, CoreContext> as Param>::PASS, <Ref<'static, StRef<CoreState>> as Param>::PASS, <Erased as Param>::PASS], result: <Obj<EstOut<Any, Any, Expr>> as Param>::PASS }),
 ];

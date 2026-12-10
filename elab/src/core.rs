@@ -280,6 +280,8 @@ pub trait Core: 'static {
     ) -> EntriesSaved;
     /// Bring the engine's entries back, with the records the native run added since `enter_entries`.
     fn exit_entries(&mut self, saved: EntriesSaved);
+    /// Stamp identifying the active overlay and entry state for nested overlay deduplication.
+    fn overlay_stamp(&self) -> (u64, u64, u64, usize, usize);
     fn opts(&self) -> &Opts;
     fn opts_mut(&mut self) -> &mut Opts;
     /// The project's options, which a command's scope options are set over.
@@ -323,6 +325,8 @@ pub trait Core: 'static {
     fn project_tactic_version(&mut self, version: &crate::meta::projection::TacticVersion, history: &mut crate::meta::projection::History, roots: Vec<Expr>, locals: &[Ctx]) -> crate::meta::projection::Metavariables;
     fn lctx(&self) -> Ctx;
     fn set_lctx(&mut self, c: Ctx);
+    /// Re-enter an existing local declaration `fvar` in the current context (Lean's `withExistingLocalDecls`).
+    fn push_existing_local(&mut self, fvar: u32) -> Ctx;
     fn fdecl(&self, x: u32) -> &FVarDecl;
     /// Mark free variable `x` as an implementation detail (Lean's `LocalDeclKind.implDetail`).
     fn set_local_kind(&mut self, x: u32, kind: crate::meta::LocalKind);
@@ -679,6 +683,7 @@ pub trait Core: 'static {
     /// those that realized it independently (an auxiliary declaration such as `Ne.eq_def` that several imports made),
     /// over every copy of the name the module loads; none for one of the current module.
     fn module_holders(&self, n: Name) -> Vec<Name>;
+    fn module_holder_pos(&self, n: Name, current: Name, positions: &rustc_hash::FxHashMap<Name, usize>) -> Option<Option<usize>>;
     /// Module `module`'s direct imports in source order, when the modules are known.
     fn module_imports(&self, module: Name) -> Option<(bool, Vec<(Name, bool, bool, bool)>)>;
     /// The header Lean's import gives module `module`, when the modules are known.
@@ -1198,7 +1203,9 @@ impl Core for Meta {
         {
             let has_simp = !simp.is_empty() || !defeq_tags.is_empty();
             let saved_simp = has_simp.then(|| self.info.save_simp_state());
-            let saved_red = (!reducibility.is_empty()).then(|| (self.info.red.clone(), self.synth.view));
+            let red_changes = !reducibility.is_empty()
+                && reducibility.iter().any(|&(name, status)| self.info.red.get(&name).copied() != Some(status));
+            let saved_red = red_changes.then(|| (self.info.red.clone(), self.synth.view));
             let saved_hints = hints.is_some().then(|| self.hint_overlay.clone());
             self.simp_only_overlay = Some(crate::meta::localinst::SimpOnlyOverlay::Saved(
                 crate::meta::localinst::LightSaved { simp: saved_simp, red: saved_red, hints: saved_hints },
@@ -1210,7 +1217,7 @@ impl Core for Meta {
             if let Some(hints) = hints {
                 self.enter_hint_overlay(hints);
             }
-            if !reducibility.is_empty() {
+            if red_changes {
                 for &(name, status) in reducibility {
                     self.info.red.insert(name, status);
                     self.info.red.add_extra(None, name, status);
@@ -1238,6 +1245,15 @@ impl Core for Meta {
             self.reducibility_view_changed();
         }
         saved
+    }
+    fn overlay_stamp(&self) -> (u64, u64, u64, usize, usize) {
+        (
+            self.environment_generation,
+            self.entries_version,
+            self.info.red.version(),
+            self.overlay_entries.len(),
+            self.overlay_entries.last().map_or(0, Vec::len),
+        )
     }
     fn exit_entries(&mut self, saved: EntriesSaved) {
         let (entries, hints) = match saved {
@@ -1364,6 +1380,11 @@ impl Core for Meta {
     }
     fn set_lctx(&mut self, c: Ctx) {
         self.lctx = c;
+    }
+    fn push_existing_local(&mut self, fvar: u32) -> Ctx {
+        let prev = self.lctx;
+        self.lctx = self.push_node_pub(prev, fvar);
+        prev
     }
     fn set_local_kind(&mut self, x: u32, kind: crate::meta::LocalKind) {
         Meta::set_local_kind(self, x, kind)
@@ -2132,6 +2153,42 @@ impl Core for Meta {
             }
         }
         holders
+    }
+    fn module_holder_pos(&self, n: Name, current: Name, positions: &rustc_hash::FxHashMap<Name, usize>) -> Option<Option<usize>> {
+        let modules = self.modules.as_ref()?;
+        let i = self.env.index_of(n)?;
+        let owner_id = modules.of_const(i);
+        if Some(owner_id) == modules.current {
+            return None;
+        }
+        let owner = modules.name(owner_id);
+        let mut min_pos: Option<usize> = None;
+        let mut all_current = true;
+        let copies = std::iter::once(i).chain(self.env.copies(n).into_iter().flatten().map(|&j| j as usize));
+        for j in copies {
+            for m in modules.holders(self.visible_constants.as_ref(), j) {
+                if Some(m) == modules.current || !self.loads_module_data(m) {
+                    continue;
+                }
+                let name = modules.name(m);
+                if name != current {
+                    all_current = false;
+                }
+                if let Some(&p) = positions.get(&name) {
+                    min_pos = Some(match min_pos {
+                        Some(cur) => cur.min(p),
+                        None => p,
+                    });
+                }
+            }
+        }
+        if min_pos.is_some() {
+            return Some(min_pos);
+        }
+        if owner == current && all_current {
+            return Some(None);
+        }
+        None
     }
     fn dt_path(&mut self, e: Expr) -> R<Vec<crate::meta::discr::Key>> {
         Meta::dt_path(self, e)

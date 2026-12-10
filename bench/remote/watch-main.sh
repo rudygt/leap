@@ -13,7 +13,8 @@
 # a lease or vm-wake resumes one); every five minutes it records whether each worker and kernel VM is busy
 # (busy_sample, for the spend table's idle hours); it keeps main's artifact toolchain set published (leap_set) and over
 # main's own Lean core (leap_core), and prunes the sets nothing reads any more (leap_prune); and it
-# queues each new tip of origin/kernel-metatheory for the kernel proof's release audit (kernel-audit.sh). Runs as the
+# queues each new tip of origin/kernel-metatheory for the kernel proof's release audit (kernel-audit.sh), and keeps
+# ~/code/leap's origin leap's (repo_guard). Runs as the
 # user service validate-watch.
 # stock_baselines: stock's baselines whose stored measurement is stale (its key differs: the guards, the project's pins,
 # the measuring scripts changed) measured again, each kind in a user unit of its own: stock's peak memory on each
@@ -45,6 +46,23 @@ baseline() {
     bash -c 'dir=$1 stale=$2; shift 2
       if "$@" > "$dir.log" 2>&1; then rm -f "$dir.failed" "$dir.failed.told"; else echo "$stale" > "$dir.failed"; rm -f "$dir.failed.told"; fi' \
     _ "$dir" "$stale" "$@" || true
+}
+
+# repo_guard: the shared checkout's repository stays leap's. Git run in a directory of a leap worktree that has no
+# repository of its own (Lake in a copied Lean project, whose packages lack .git) works on leap's repository and can
+# point origin, in the config every worktree shares, at another project, with a partial-clone filter; lanes and landings
+# would then fetch that project as origin. Each minute, an origin other than leap's, or a promisor or partial-clone
+# filter on it, is restored, and the infra thread gets an event with the host's processes at the time.
+repo_guard() {
+  local repo=$HOME/code/leap url=https://github.com/zksecurity/leap.git found
+  found=$(git -C "$repo" config --get-regexp '^remote\.origin\.(url|promisor|partialclonefilter)$')
+  [ "$found" = "remote.origin.url $url" ] && return 0
+  git -C "$repo" config remote.origin.url "$url"
+  git -C "$repo" config --unset-all remote.origin.promisor 2> /dev/null
+  git -C "$repo" config --unset-all remote.origin.partialclonefilter 2> /dev/null
+  thread_event "$(cat "$R/kernel-audit/infra")" "repo-guard-$(date +%s)" "$(jq -nc --arg found "$found" \
+    --arg ps "$(ps -eo pid,ppid,lstart,args --sort=start_time | cut -c1-240 | tail -60)" \
+    '{event: "leap repository config rewritten; restored", found: $found, processes: $ps}')"
 }
 
 stock_baselines() {
@@ -188,6 +206,7 @@ main() {
     [ $((n % 5)) != 3 ] || busy_sample &
     leap_set
     leap_core
+    repo_guard
     git -C "$repo" fetch -q origin || true
     "$REMOTE_DIR/kernel-audit.sh" tick || true
     # Workers run remote-run and land from this checkout: every five minutes it is fast-forwarded to origin/main when it

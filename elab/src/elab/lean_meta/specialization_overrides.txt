@@ -38,6 +38,7 @@ Lean.SMap.insert._at_.Lean.ScopedEnvExtension.ScopedEntries.insert.spec_1._redAr
 Lean.SMap.insert._at_.Lean.addAliasEntry.spec_1._redArg
 Lean.SMap.insert._at_._private.Lean.KeyedDeclsAttribute.0.Lean.KeyedDeclsAttribute.Table.insert.spec_1._redArg
 Lean.getConstInfo._at_._private.Lean.Meta.Tactic.Grind.MarkNestedSubsingletons.0.Lean.Meta.Grind.classifyResultType.spec_0
+List.any._at_.Lean.Compiler.LCNF.PullFunDecls.findFVarDirectDeps.spec_0
 List.beq._at_.Lean.Core.instantiateTypeLevelParams.spec_2
 List.elem._at_.Lean.Meta.Grind.ParentSet.insert.spec_0
 Std.DHashMap.Internal.AssocList.get?._at_.Std.DHashMap.Internal.Raw₀.Const.get?._at_._private.Lean.Meta.Transform.0.Lean.Core.transform.visit._at_.Lean.Core.transform._at_.Lean.Meta.Sym.normalizeLevels.spec_1.spec_1.spec_4.spec_5._redArg

@@ -338,14 +338,6 @@ pub fn shares_vm(pid: u32, parent: u32) -> io::Result<bool> {
     }
 }
 
-/// Set the current thread's kernel name (`PR_SET_NAME`, truncated to 15 bytes by Linux).
-pub fn set_thread_name(name: &CStr) {
-    // SAFETY: `name` is a valid NUL-terminated C string read by `prctl(PR_SET_NAME)`.
-    unsafe {
-        libc::prctl(libc::PR_SET_NAME, name.as_ptr());
-    }
-}
-
 /// Set an environment variable when no concurrent worker threads are running (verified via `/proc/self/task`).
 pub fn set_env_var(key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) {
     assert_no_extra_threads("updating environment variables");

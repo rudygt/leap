@@ -6,10 +6,24 @@ const THREADS: usize = 16;
 
 /// `f` of each of `items`, in order, on up to [`THREADS`] threads, each taking a contiguous share.
 pub(crate) fn map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> {
-    let share = items.len().div_ceil(THREADS).max(1);
+    map_with_threads(items, THREADS, f)
+}
+
+/// Like [`map`], capped at `max_threads` worker threads.
+pub(crate) fn map_with_threads<T: Sync, U: Send>(items: &[T], max_threads: usize, f: impl Fn(&T) -> U + Sync) -> Vec<U> {
+    if items.len() <= 1 || max_threads <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let share = items.len().div_ceil(max_threads).max(1);
     std::thread::scope(|s| {
-        let parts: Vec<_> = items.chunks(share).map(|part| s.spawn(|| part.iter().map(&f).collect::<Vec<U>>())).collect();
-        parts.into_iter().flat_map(|part| part.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+        let mut chunks = items.chunks(share);
+        let first = chunks.next().unwrap_or(&[]);
+        let parts: Vec<_> = chunks.map(|part| s.spawn(|| part.iter().map(&f).collect::<Vec<U>>())).collect();
+        let mut out: Vec<U> = first.iter().map(&f).collect();
+        for part in parts {
+            out.extend(part.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+        }
+        out
     })
 }
 

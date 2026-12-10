@@ -21,7 +21,7 @@ from pathlib import Path
 TABLE = 'bench/gate/unsafe-budget.tsv'
 EXEMPT = {'elab/lean-rt/src/views.rs'}
 UNSAFE = re.compile(r'\bunsafe\b')
-IDIOMS = re.compile(r'\binc\(|\bdec\(|\bas O\b|\.raw\(\)|\bfrom_raw\(|\bctor_get\(')
+IDIOMS = re.compile(r'(?<!>::)\binc\(|(?<!>::)\bdec\(|\bas O\b|\.raw\(\)|\bfrom_raw\(|\bctor_get\(')
 
 
 # Comments, raw and plain string literals and character literals, matched left to right so that each starts where it

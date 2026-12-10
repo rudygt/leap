@@ -25,6 +25,8 @@ const CACHED: usize = 16;
 pub(super) struct Additions {
     simp_records: Rc<[crate::record::Record]>,
     defeq_tags: Rc<[(bool, Name)]>,
+    defeq_records: Vec<crate::record::Record>,
+    synth_records: Vec<crate::record::Record>,
     other_records: Vec<crate::record::Record>,
     instances: Option<Rc<crate::info::InstanceViewChange>>,
     hints: Option<crate::info::UnificationHintView>,
@@ -36,6 +38,8 @@ impl Default for Additions {
         Self {
             simp_records: Rc::from([]),
             defeq_tags: Rc::from([]),
+            defeq_records: Vec::new(),
+            synth_records: Vec::new(),
             other_records: Vec::new(),
             instances: None,
             hints: None,
@@ -46,11 +50,21 @@ impl Default for Additions {
 
 type StateKey = (Vec<(usize, Option<State>)>, Vec<(usize, Option<State>)>, usize, usize);
 
+#[derive(Clone, Copy)]
+struct ActiveOverlay {
+    env0_addr: usize,
+    exts_addr: usize,
+    epoch: usize,
+    mode: Mode,
+    stamp: (u64, u64, u64, usize, usize),
+}
+
 /// The additions of the latest calling environments (each retained), all of the same module environment.
 #[derive(Default)]
 pub(super) struct Cache {
     module_env: Option<State>,
     entries: Vec<(State, usize, Rc<Additions>)>,
+    active_stack: Vec<ActiveOverlay>,
     /// Cached `persistentEnvExtensionsRef` length and `ext_idx -> (name_text, name_obj)`.
     pext_len: usize,
     pext_names: FxHashMap<usize, (String, State)>,
@@ -78,6 +92,18 @@ pub(super) enum Mode {
     DefEq,
 }
 
+impl Mode {
+    #[inline(always)]
+    fn covers(self, needed: Mode) -> bool {
+        match (self, needed) {
+            (Mode::All, _) => true,
+            (Mode::Synth, Mode::Synth | Mode::DefEq) => true,
+            (Mode::DefEq, Mode::DefEq) => true,
+            _ => false,
+        }
+    }
+}
+
 /// Bring what `env` (borrowed) has beyond the module environment into force for a native run.
 pub(super) fn enter<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>) -> R<Entered> {
     enter_mode(rt, env, Mode::All)
@@ -96,19 +122,40 @@ fn enter_mode<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, mode: Mode) -> R<Entered
     if checked.exts().same(checked0.exts()) && (!has_retired || checked.epoch() == checked0.epoch()) {
         return Ok(Entered(None));
     }
+    let env0_addr = env0.ref_handle().addr();
+    let exts_addr = checked.exts().addr();
+    let epoch = if has_retired { checked.epoch() } else { 0 };
+    if let Some(top) = rt.host.overlays.active_stack.last().copied()
+        && top.env0_addr == env0_addr
+        && top.exts_addr == exts_addr
+        && top.epoch == epoch
+        && top.mode.covers(mode)
+        && rt.elab().m.overlay_stamp() == top.stamp
+    {
+        return Ok(Entered(None));
+    }
     let additions = additions(rt, env0, env, checked, has_retired)?;
     let empty_simp: Rc<[crate::record::Record]> = Rc::from([]);
+    let empty_defeq_tags: Rc<[(bool, Name)]> = Rc::from([]);
     let simp = if mode == Mode::All { &additions.simp_records } else { &empty_simp };
+    let defeq_tags = if mode == Mode::All { &additions.defeq_tags } else { &empty_defeq_tags };
+    let other = match mode {
+        Mode::DefEq => &additions.defeq_records,
+        Mode::Synth => &additions.synth_records,
+        Mode::All => &additions.other_records,
+    };
     let instances = if mode == Mode::DefEq { None } else { additions.instances.as_ref() };
-    if simp.is_empty() && additions.defeq_tags.is_empty() && additions.other_records.is_empty()
+    if simp.is_empty() && defeq_tags.is_empty() && other.is_empty()
         && instances.is_none() && additions.hints.is_none() && additions.reducibility.is_empty()
     {
         return Ok(Entered(None));
     }
     let e = rt.elab();
     let aux = e.aux_restore.len();
-    let saved = e.m.enter_entries(simp, &additions.defeq_tags, &additions.other_records,
+    let saved = e.m.enter_entries(simp, defeq_tags, other,
         instances, additions.hints.as_ref(), &additions.reducibility);
+    let stamp = e.m.overlay_stamp();
+    rt.host.overlays.active_stack.push(ActiveOverlay { env0_addr, exts_addr, epoch, mode, stamp });
     Ok(Entered(Some((saved, aux))))
 }
 
@@ -116,6 +163,7 @@ fn enter_mode<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, mode: Mode) -> R<Entered
 pub(super) fn leave<C: Core>(rt: &mut Rt<H<C>>, entered: Entered) {
     let _meter = super::meters::enter(super::meters::Kind::Overlay);
     if let Some((saved, aux)) = entered.0 {
+        rt.host.overlays.active_stack.pop();
         // The auxiliary declarations' registrations the native run made (a matcher's, sparse cases', reducibility)
         // stay with them.
         let e = rt.elab();
@@ -188,6 +236,37 @@ fn is_overlay_relevant_ext(name: &str, file_build: bool) -> bool {
         | "Lean.Meta.coeDeclAttr"
         | "recExt"
         | "Lean.auxRecExt"
+    )
+}
+
+/// Whether `r` can be observed by `Mode::DefEq` (`is_def_eq`, `whnf`, `infer_type`).
+fn is_defeq_overlay_record(r: &crate::record::Record) -> bool {
+    use crate::record::{Record, Tag};
+    matches!(r,
+        Record::Reducibility { .. }
+        | Record::Class { .. }
+        | Record::Structure { .. }
+        | Record::AuxParentProjection { .. }
+        | Record::Projection { .. }
+        | Record::NoConfusion { .. }
+        | Record::SparseCasesOn { .. }
+        | Record::Matcher { .. }
+        | Record::StructuralRec { .. }
+        | Record::UnificationHint { .. }
+        | Record::Tag(Tag::AuxRecursor | Tag::MatchPattern | Tag::Recursive | Tag::WfRec | Tag::PartialFixpoint, _)
+    )
+}
+
+/// Whether `r` can additionally be observed by `Mode::Synth` (`synthInstance`, `synthPending`, `mkAppM`).
+fn is_synth_overlay_record(r: &crate::record::Record) -> bool {
+    use crate::record::{Record, Tag};
+    is_defeq_overlay_record(r) || matches!(r,
+        Record::Instance { .. }
+        | Record::DefaultInstance { .. }
+        | Record::ExtraModUse { .. }
+        | Record::NoIndex { .. }
+        | Record::Coe { .. }
+        | Record::Tag(Tag::CoeDecl, _)
     )
 }
 
@@ -436,7 +515,9 @@ fn additions<C: Core>(rt: &mut Rt<H<C>>, env0: State, env: Ref<'_>, checked: sup
     } else {
         Vec::new()
     };
-    let a = Rc::new(Additions { simp_records, defeq_tags, other_records, instances, hints, reducibility });
+    let defeq_records: Vec<_> = other_records.iter().filter(|r| is_defeq_overlay_record(r)).cloned().collect();
+    let synth_records: Vec<_> = other_records.iter().filter(|r| is_synth_overlay_record(r)).cloned().collect();
+    let a = Rc::new(Additions { simp_records, defeq_tags, defeq_records, synth_records, other_records, instances, hints, reducibility });
     let cache = &mut rt.host.overlays;
     if let Some(key) = state_key {
         if cache.by_states.len() >= 16 {

@@ -67,9 +67,14 @@ fi
 # The newest release installed for VERSION, by its tag.
 newest() {
   [ -d "$home/toolchains/$version" ] || return 0
-  for t in "$home/toolchains/$version"/v*; do
-    [ -x "$t/bin/$name" ] && echo "${t##*/}"
-  done | sort -V | tail -n 1
+  for t in "$home/toolchains/$version"/*; do
+    [ -x "$t/bin/$name" ] || continue
+    tag=${t##*/}
+    case $tag in
+      v[0-9]*) echo "0 $tag" ;;
+      [0-9]*.*-[0-9]*.*) echo "1 $tag" ;;
+    esac
+  done | sort -V | tail -n 1 | cut -d' ' -f2
 }
 tag=$(newest)
 if [ -z "$tag" ]; then

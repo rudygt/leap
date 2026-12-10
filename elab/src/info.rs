@@ -2702,17 +2702,46 @@ impl Info {
         views.index(self);
         let mut children = FxHashMap::default();
         views.planned = true;
-        let mut chains = FxHashMap::default();
+        let mut chains: FxHashMap<u64, (usize, Vec<u64>)> = FxHashMap::default();
+        let limit = self.source_order[..views.base_sources]
+            .iter()
+            .copied()
+            .filter(|&m| m != ALWAYS && views.sources.contains_key(&m))
+            .max()
+            .map_or(0, |m| m as usize + 1);
+        let dep_vis = modules.dep_visibility(limit);
+        let active_sources: Vec<(u32, bool)> = self.source_order[..views.base_sources]
+            .iter()
+            .copied()
+            .filter(|m| views.sources.contains_key(m))
+            .map(|m| (m, m == ALWAYS || !modules.is_module(m)))
+            .collect();
+        let mut seen_slices: FxHashMap<(&[u64], &[u64]), u64> = FxHashMap::default();
         for (index, target) in targets.into_iter().enumerate() {
             let reader = index + 1;
             views.readers.insert(target, reader);
-            let visible = modules.visible_uncached(target);
+            let pair = dep_vis.slices(target);
+            if let Some(&key) = seen_slices.get(&pair) {
+                if let Some(entry) = chains.get_mut(&key) {
+                    entry.0 = reader;
+                }
+                continue;
+            }
+            let (vis_bits, priv_bits) = pair;
             let mut hash = rustc_hash::FxHasher::default();
             let mut previous = 0;
             let mut chain = Vec::new();
-            for &m in &self.source_order[..views.base_sources] {
-                if !views.sources.contains_key(&m) || (m != ALWAYS && !visible.contains(m)) { continue; }
-                (m, m == ALWAYS || modules.sees_entry(&visible, m, || true)).hash(&mut hash);
+            for &(m, always_private) in &active_sources {
+                if m != ALWAYS {
+                    let idx = m as usize;
+                    if idx >= limit || (vis_bits[idx >> 6] & (1u64 << (idx & 63))) == 0 {
+                        continue;
+                    }
+                    let sees_priv = always_private || (priv_bits[idx >> 6] & (1u64 << (idx & 63))) != 0;
+                    (m, sees_priv).hash(&mut hash);
+                } else {
+                    (m, true).hash(&mut hash);
+                }
                 let key = hash.finish();
                 chain.push(key);
                 if let Some(child) = children.insert(previous, key) && child != key {
@@ -2722,6 +2751,7 @@ impl Info {
             }
             views.checkpoints.insert(previous);
             let key = hash.finish();
+            seen_slices.insert(pair, key);
             chains.insert(key, (reader, chain));
         }
         views.dependency_chains = chains.into_values().map(|(reader, chain)| {

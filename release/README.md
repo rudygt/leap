@@ -10,7 +10,7 @@ This is an internal preview. Expect rough edges and tell Gregor what breaks.
 curl -fsSL https://leap.mitscha-baude.at/install.sh | sh
 ```
 
-This installs the latest release into `~/.leap` and puts `leap` on your PATH (open a new shell afterwards). leap has a toolchain per Lean version it supports, in `~/.leap/toolchains/VERSION`: `leap` runs the one of the project's `lean-toolchain`, and installs it first when it is missing. To install a specific release: `curl -fsSL https://leap.mitscha-baude.at/install.sh | sh -s -- v0.1.0`.
+This installs the latest release into `~/.leap` and puts `leap` on your PATH (open a new shell afterwards). leap has a toolchain per Lean version it supports, in `~/.leap/toolchains/VERSION`: `leap` runs the one of the project's `lean-toolchain`, and installs it first when it is missing. To install a specific release: `curl -fsSL https://leap.mitscha-baude.at/install.sh | sh -s -- 4.35-0.6`.
 
 Requirements: Linux on x86_64 with AVX2 (x86-64-v3), `git`, a C compiler (`cc`) and `nm`. You don't need Lean, elan or Rust: the release brings everything leap reads, including its own build of Lean core and the LLVM tools it compiles native code with. A release is @COMPRESSED@ compressed and @UNPACKED@ installed; a Mathlib project's first build downloads Mathlib's prebuilt dependencies (@DOWNLOAD@), and `~/.cache/leap` then takes @CACHE@ (measured for @TAG@).
 
@@ -21,7 +21,7 @@ In a project whose `lean-toolchain` is `leanprover/lean4:v4.35.0`:
 - `leap build [TARGET…]`: builds the targets (the default targets when none is named), as `lake build` does. Targets can be library/executable names, custom Lake targets, module names, or `.lean` file paths. Dependencies, Mathlib included, come from leap's prebuilt cache when it has them; otherwise leap converts the up-to-date `.olean` files that stock Lean 4.35.0 built or `lake exe cache get` fetched (see What works), and builds the rest from source. Either way they are kept in `~/.cache/leap`. `leap build --no-olean` takes no stock `.olean` file: leap builds every module itself. Messages print as Lake prints them, and the exit status is 1 when a module fails.
 - `leap exe NAME [ARG…]`: builds the executable NAME and runs it with the arguments.
 - `leap lean FILE`: builds a workspace module or standalone `.lean` file and prints its messages.
-- `leap update` (alias `leap self-update`): installs the newest release for each Lean version installed and for the latest release's, and reports each version change (`--check` checks without installing, `--prune` removes the releases older than their Lean version's newest, `leap update vX.Y.Z` installs a specific release).
+- `leap update` (alias `leap self-update`): installs the newest release for each Lean version installed and for the latest release's, and reports each version change (`--check` checks without installing, `--prune` removes the releases older than their Lean version's newest, `leap update 4.35-0.6` installs a specific release).
 - `leap toolchain list|install VERSION|remove VERSION`: lists the installed toolchains and the Lean versions leap has releases for, installs the toolchain for a Lean version, or removes one.
 - `leap cache status` / `leap cache clean`: inspect or clear cached build data under `~/.cache/leap` (keeping installed toolchains).
 - `leap -d DIR …`: runs the command in the project at DIR instead of the current directory.

@@ -69,9 +69,10 @@ impl LayeredSet {
 
 #[derive(Default)]
 pub struct XCache {
-    /// Answers by key, with the constants looked up by the declaration that found each and the number of constants the
-    /// environment had when it was stored.
-    map: FxHashMap<Vec<u32>, (Option<XAnswer>, super::Found, u32)>,
+    /// Answers by key, with the class-head mask of subgoals touched in its subtree (`u64::MAX` if not reusable as a
+    /// subgoal inside a larger search), the constants looked up by the declaration that found each, and the number of
+    /// constants the environment had when it was stored.
+    map: FxHashMap<Vec<u32>, (Option<XAnswer>, u64, super::Found, u32)>,
     /// The version of the reducibility statuses (`info::Reducibility::version`) the answers were found under.
     pub(super) red_version: u64,
     /// The hidden target last checked, and whether it is an instance or a prefix of one.
@@ -112,7 +113,7 @@ impl XCache {
     /// reducibility leaves them valid, as stock's persistent tier keeps an entry whose logged declaration changes are
     /// all about declarations added after it (`Environment.checkDeclChangeLog`).
     pub(super) fn keep_older_than(&mut self, index: usize) {
-        self.map.retain(|_, (_, _, consts)| *consts as usize <= index);
+        self.map.retain(|_, (_, _, _, consts)| *consts as usize <= index);
     }
     /// Drop the answers kept for later declarations.
     pub fn clear_answers(&mut self) {
@@ -335,32 +336,36 @@ impl Meta {
     }
 
     pub(crate) fn xcache_get(&mut self, k: &XKey) -> Option<Option<Cached>> {
-        self.xcache_get_sized(k).map(|o| o.map(|(c, _)| c))
+        self.xcache_get_sized(k).map(|(o, _)| o.map(|(c, _)| c))
     }
 
-    pub(crate) fn xcache_get_sized(&mut self, k: &XKey) -> Option<Option<(Cached, u32)>> {
+    pub(crate) fn xcache_get_sized(&mut self, k: &XKey) -> Option<(Option<(Cached, u32)>, u64)> {
         if k.generation != self.xcache.shape_generation {
             return None;
         }
-        let (a, found, _) = self.xcache.map.get(&k.toks)?;
+        let (a, subtree_classes, found, _) = self.xcache.map.get(&k.toks)?;
         if !self.shared_readable(found) {
             self.xcache.refused += 1;
             return None;
         }
         let a = a.clone();
+        let subtree_classes = *subtree_classes;
         self.xcache.hits += 1;
-        Some(a.map(|a| {
-            let mut p = 0;
-            let expr = self.deser(&a.expr, &mut p, &k.vars, &k.lvars);
-            (Cached { expr, num_mvars: a.num_mvars, lparams: a.lparams }, a.size)
-        }))
+        Some((
+            a.map(|a| {
+                let mut p = 0;
+                let expr = self.deser(&a.expr, &mut p, &k.vars, &k.lvars);
+                (Cached { expr, num_mvars: a.num_mvars, lparams: a.lparams }, a.size)
+            }),
+            subtree_classes,
+        ))
     }
 
     pub(crate) fn xcache_put(&mut self, k: XKey, v: &Option<Cached>) {
-        self.xcache_put_sized(k, v, 1);
+        self.xcache_put_sized(k, v, 1, u64::MAX);
     }
 
-    pub(crate) fn xcache_put_sized(&mut self, k: XKey, v: &Option<Cached>, size: u32) {
+    pub(crate) fn xcache_put_sized(&mut self, k: XKey, v: &Option<Cached>, size: u32, subtree_classes: u64) {
         // A key made before the answers were cleared names forgotten shapes, which later ones may have taken.
         if k.generation != self.xcache.shape_generation {
             return;
@@ -386,7 +391,7 @@ impl Meta {
         self.xcache.stores += 1;
         let found = self.found.clone();
         let consts = self.env.len() as u32;
-        self.xcache.map.insert(k.toks, (a, found, consts));
+        self.xcache.map.insert(k.toks, (a, subtree_classes, found, consts));
     }
 
     #[inline]
@@ -967,7 +972,7 @@ mod invalidation_tests {
     fn a_reducibility_change_keeps_the_answers_found_before_its_constant_existed() {
         let mut c = XCache::default();
         for (key, consts) in [(1u32, 5u32), (2, 7), (3, 10)] {
-            c.map.insert(vec![key], (None, Default::default(), consts));
+            c.map.insert(vec![key], (None, 0, Default::default(), consts));
         }
         c.keep_older_than(7);
         let mut kept: Vec<u32> = c.map.keys().map(|k| k[0]).collect();

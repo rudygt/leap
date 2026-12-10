@@ -87,10 +87,14 @@ struct WatchState {
     stack_high: usize,
     nranges: usize,
     watched_bytes: usize,
+    base_nranges: usize,
+    base_watched_bytes: usize,
+    use_base: AtomicBool,
     total_faults: AtomicUsize,
     recorded: AtomicUsize,
     overflow_unprotects: AtomicUsize,
     ranges: [WatchedRange; MAX_RANGES],
+    base_ranges: [WatchedRange; MAX_RANGES],
     entries: [FaultEntry; MAX_ENTRIES],
 }
 
@@ -250,9 +254,16 @@ fn overlaps(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool 
     a_start < b_end && b_start < a_end
 }
 
+fn active_ranges(state: &WatchState) -> &[WatchedRange] {
+    if state.use_base.load(Ordering::Acquire) {
+        &state.base_ranges[..state.base_nranges]
+    } else {
+        &state.ranges[..state.nranges]
+    }
+}
+
 fn set_prot_ranges(state: &WatchState, prot: libc::c_int) {
-    for i in 0..state.nranges {
-        let r = state.ranges[i];
+    for &r in active_ranges(state) {
         if r.end > r.start {
             // SAFETY: `r.start..r.end` is a page-aligned VMA snapshotted from `/proc/self/maps`.
             unsafe {
@@ -466,6 +477,11 @@ pub fn before_fork() {
     state.ranges[..nranges].sort_unstable_by_key(|r| r.start);
     state.nranges = nranges;
     state.watched_bytes = watched_bytes;
+    if state.base_nranges == 0 {
+        state.base_ranges[..nranges].copy_from_slice(&state.ranges[..nranges]);
+        state.base_nranges = nranges;
+        state.base_watched_bytes = watched_bytes;
+    }
 
     if !state.logged_init.swap(true, Ordering::Relaxed) {
         eprintln!(
@@ -506,6 +522,7 @@ pub fn arm_lane() {
     }
     // SAFETY: `WatchState` stays mapped for the lifetime of the process.
     let state = unsafe { &*ptr };
+    state.use_base.store(false, Ordering::Release);
     state.active.store(true, Ordering::Release);
     set_prot_ranges(state, libc::PROT_READ);
 }
@@ -521,6 +538,7 @@ pub fn arm_zygote() {
     }
     // SAFETY: `WatchState` stays mapped for the lifetime of the process.
     let state = unsafe { &*ptr };
+    state.use_base.store(true, Ordering::Release);
     state.active.store(true, Ordering::Release);
     set_prot_ranges(state, libc::PROT_READ);
 }
@@ -568,12 +586,13 @@ pub fn handle_segv(addr: usize, context: *const libc::c_void) -> bool {
     }
 
     // Binary search sorted non-overlapping ranges.
+    let ranges = active_ranges(state);
     let mut lo = 0usize;
-    let mut hi = state.nranges;
+    let mut hi = ranges.len();
     let mut found: Option<WatchedRange> = None;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let r = state.ranges[mid];
+        let r = ranges[mid];
         if addr < r.start {
             hi = mid;
         } else if addr >= r.end {

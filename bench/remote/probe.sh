@@ -73,6 +73,7 @@ step cargo build --profile measure -q
 [ ! -e native.sh ] || step ./native.sh target/measure/leap-elab
 step mkdir -p target/release
 step cp -a target/measure/leap-elab target/measure/native target/release/
+[ ! -e target/measure/leap-launch ] || step cp -a target/measure/leap-launch target/release/
 EOF
 }
 build "$tree" > "$out/build.log" 2>&1 || exit 3

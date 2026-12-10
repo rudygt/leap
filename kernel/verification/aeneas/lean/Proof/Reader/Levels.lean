@@ -39,11 +39,17 @@ theorem zero_not_max {names levels i} (h : LevelReads names levels i .zero) :
   have := h.functional h'
   contradiction
 
+/-- The record reading of the numeral `0`. Its digit test is decided as the Boolean it is, not as a statement about
+every `Char`, whose instance enumerates all code points. -/
+private theorem numberZeroNat : RecordJson.nat (.number "0") = some 0 := by
+  rw [RecordJson.nat, zeroNat]
+  decide
+
 /-- The declarative record resolver retains the maximum constructor, including `max 0 0`. -/
 theorem resolve_max_zero :
     readRecordLevel RecordTables.empty "max" (.array [.number "0", .number "0"]) =
       some (.max .zero .zero) := by
-  simp [readRecordLevel, RecordJson.elements, RecordJson.nat, RecordTables.empty, zeroNat]
+  simp [readRecordLevel, RecordJson.elements, RecordTables.empty, numberZeroNat]
 
 /-- Exact syntactic refinement of every level constructor is false: a successful generated maximum returns a handle whose unique reading is zero, whereas record-order resolution retains `max 0 0`. -/
 theorem max_zero_obstruction {t : term.Terms} {e : env.Environment}

@@ -346,7 +346,7 @@ fn build_with(
     let base = set.toolchain_key();
     let partial_axioms = bincode::deserialize(&std::fs::read(snap.join(SET_PARTIAL_AXIOMS)).expect("the set's partial axiom exports"))
         .expect("the set's partial axiom exports");
-    let artifacts = super::artifacts::Artifacts::new(stripe.as_ref().map_or_else(|| out.join("artifacts"), Stripe::artifacts), &set, &layout, partial_axioms);
+    let mut artifacts = super::artifacts::Artifacts::new(stripe.as_ref().map_or_else(|| out.join("artifacts"), Stripe::artifacts), &set, &layout, partial_axioms);
     startup_phase("artifact store", &mut phase);
     let set_data: Vec<super::deps::SetModuleData> = crate::json::from_slice_deep(&std::fs::read(snap.join(SET_DATA)).expect("the set's module data"))
         .expect("the set's module data");
@@ -387,6 +387,7 @@ fn build_with(
     let set_renamed = visible_renames(&set_renames, |_| true);
     let set_renamed_stock = renamed_stock(&set_renames);
     let mut modules = crate::modules::Modules::load_cached(&snap, &mut m.st.names, &m.env);
+    let kernel_prep = kernel_worker.is_ok().then(|| start_prepare_dependencies(&mut artifacts, &modules, &set, cache_source));
     // Load/save the dependency parser export BEFORE interning per-build module names into `m.st.names` so
     // `Inputs::Plan` builds (`leap build`, `leap lean`) and `lake serve` share the exact same `NameDelta` and
     // `parser-plan-*.bin` cache entry for a given dependency set.
@@ -565,7 +566,7 @@ fn build_with(
     let load = crate::instr::raw() - i0;
     eprintln!("dependencies loaded: {} constants, {:.2} G instructions", cx.e.m.env.len(), load as f64 / 1e9);
     // Held to the end of the build, as the dependency snapshot's lease is.
-    let bootstrap_lease = kernel_worker.is_ok().then(|| prepare_dependencies(&mut cx, &set, cache_source));
+    let bootstrap_lease = kernel_prep.map(|prep| prep.finish());
     startup_phase("dependencies' kernel image", &mut phase);
     cx.unloaded = match kernel_worker {
         Ok(kernel) => { cx.e.m.kernel = Some(kernel); None }
@@ -735,8 +736,13 @@ fn build_with(
             match crate::kernel::worker::BuildKernel::connect(&name) {
                 Ok(mut kernel) => {
                     let extra = std::mem::take(&mut cx.e.m.kernel_lane_extra);
-                    for (native, at) in &extra {
-                        kernel.import_section(native.clone(), at.clone()).unwrap_or_else(|reason| {
+                    for (native, at, from_cache) in &extra {
+                        let res = if *from_cache {
+                            kernel.import_cached_section(native.clone(), at.clone())
+                        } else {
+                            kernel.import_section(native.clone(), at.clone())
+                        };
+                        res.unwrap_or_else(|reason| {
                             panic!("{}: replaying pending kernel import: {reason}", crate::kernel::worker::LOST_IDLE);
                         });
                     }
@@ -1576,6 +1582,83 @@ fn find_base_kernel_image(
 /// The dependencies' kernel image: the replay of their dependency set's kernel sections in order, which
 /// [`install_dependencies`] maps. The image is kept in the build cache for this kernel, keyed by the sections' hashes in
 /// order; when missing, a kernel worker of its own makes it. Lanes share it from the process they are forked from.
+/// In-flight (or cached) preparation of the dependencies' kernel image, started right after `Modules::load_cached`
+/// so cold `kernel.image` replay overlaps with parser/runtime loading on another core.
+struct KernelImagePrep {
+    source: std::path::PathBuf,
+    key: String,
+    placed: Vec<crate::kernel::worker::SectionAt>,
+    bg: Option<std::thread::JoinHandle<DependencyImage>>,
+}
+
+impl KernelImagePrep {
+    fn finish(self) -> DependencyImage {
+        if let Some(bg) = self.bg {
+            return bg.join().expect("prepare the dependencies' kernel image");
+        }
+        let mut lease = super::cache::Lease::acquire(&self.source, &self.key);
+        lease.published();
+        let sections = read_kernel_sections(&lease.path, &self.placed, self.placed.len())
+            .unwrap_or_else(|| self.placed.iter().enumerate().map(|(k, at)| (k as u32, at.hash)).collect());
+        DependencyImage { lease, sections }
+    }
+}
+
+fn start_prepare_dependencies(
+    artifacts: &mut super::artifacts::Artifacts,
+    modules: &crate::modules::Modules,
+    set: &super::deps::DependencySet,
+    source: &Path,
+) -> KernelImagePrep {
+    use crate::artifact::Section;
+    let abi = leap_kernel::snapshot::path(Path::new("")).to_string_lossy().trim_start_matches(".kernelbase-").to_string();
+    let mut placed = Vec::with_capacity(set.modules.len());
+    for (k, module) in set.modules.iter().enumerate() {
+        let (offset, len, hash) = module.directory.place(Section::Kernel).unwrap_or_else(|e| panic!("{}: {e}", module.header.module));
+        artifacts.set_kernel(k, hash);
+        placed.push(crate::kernel::worker::SectionAt { path: module.path.clone(), offset: offset as u64, len: len as u64, hash });
+    }
+    let key = format!("{}-image-{abi}", crate::artifact::hex(&set.key()));
+    let root = super::cache::cache_root(source);
+    if super::cache::snapshot_complete(&root.join(&key), &key) {
+        return KernelImagePrep { source: source.to_path_buf(), key, placed, bg: None };
+    }
+    let sections = artifacts.bootstrap_sections(&placed, modules);
+    let base = find_base_kernel_image(set, source, &abi, &placed);
+    let source_bg = source.to_path_buf();
+    let key_bg = key.clone();
+    let placed_bg = placed.clone();
+    let bg = std::thread::spawn(move || {
+        let mut lease = super::cache::Lease::acquire(&source_bg, &key_bg);
+        lease.prepare_snapshot(|staging| {
+            if std::env::var_os("LEAP_LOG_STARTUP").is_some() {
+                let prefix = base.as_ref().map_or(0, |(_, secs, _)| secs.len());
+                eprintln!("  kernel.image: replaying {}/{} modules (prefix {prefix})", placed_bg.len() - prefix, placed_bg.len());
+            }
+            let mut kernel = crate::kernel::worker::BuildKernel::start()
+                .unwrap_or_else(|e| panic!("a kernel worker for the dependencies' kernel image: {e}"));
+            let mut recorded_order: Vec<(u32, crate::artifact::Hash)> = placed_bg.iter().enumerate().map(|(k, at)| (k as u32, at.hash)).collect();
+            if let Some((_, ref base_secs, _)) = base {
+                recorded_order[..base_secs.len()].copy_from_slice(base_secs);
+            }
+            kernel.write_bootstrap_image(
+                &staging.join("kernel.image"),
+                sections,
+                base.as_ref().map(|(p, secs, _)| (p.clone(), secs.clone())),
+            ).unwrap_or_else(|e| panic!("writing the dependencies' kernel image: {e}"));
+            drop(base);
+            let section_bytes = encode_kernel_sections_pairs(&recorded_order);
+            std::fs::write(staging.join(KERNEL_SECTIONS_FILE), &section_bytes)
+                .unwrap_or_else(|e| panic!("writing the dependencies' kernel section index: {e}"));
+        }).expect("prepare the dependencies' kernel image");
+        lease.published();
+        let secs = read_kernel_sections(&lease.path, &placed_bg, placed_bg.len())
+            .unwrap_or_else(|| placed_bg.iter().enumerate().map(|(k, at)| (k as u32, at.hash)).collect());
+        DependencyImage { lease, sections: secs }
+    });
+    KernelImagePrep { source: source.to_path_buf(), key, placed, bg: Some(bg) }
+}
+
 pub(super) fn prepare_dependencies(cx: &mut Cx, set: &super::deps::DependencySet, source: &Path) -> DependencyImage {
     use crate::artifact::Section;
     // The kernel's ABI, as the name of its base for an export says it.

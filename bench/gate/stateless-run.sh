@@ -153,11 +153,13 @@ run_once() {
   }
   trap cleanup_vm EXIT
 
-  # 1. Create fresh ephemeral xlarge VM from leap-ci-base with --no-snapshots
+  # 1. Create fresh ephemeral xlarge VM from leap-ci-base with --no-snapshots, alive for 6 hours (Boat's default is one,
+  # which a nightly's Mathlib shards and a milestone shard that also builds stock's run past); the shard deletes it when
+  # it ends.
   local t0=$(now_ms)
   local vm_name="leap-ci-${name}-$$"
   [[ $name != nightly-* ]] || vm_name="leap-${name}-$$"
-  vm=$(bo_retry new --from "$SNAP" --type xlarge --no-snapshots --name "$vm_name" \
+  vm=$(bo_retry new --from "$SNAP" --type xlarge --no-snapshots --ttl 21600 --name "$vm_name" \
     | jq -r 'select(.event == "created") | .id' | head -1)
   [ -n "$vm" ] || { echo "stateless-run: boat new failed for $name" >&2; return 254; }
   t_created=$(now_ms)
@@ -325,6 +327,13 @@ EOF
         ws=${ws#:}
         local ref git_root shared_ml
         read -r ref git_root shared_ml < <(mathlib_ws_info "$ws")
+        if [ -n "$ws" ] && [ -d "$src/$ws/.lake/packages/mathlib" ] && [ -d "$src/projects/CompPoly/.lake/packages/mathlib" ]; then
+          if [ "$(git -C "$src/$ws/.lake/packages/mathlib" rev-parse HEAD 2>/dev/null)" = "$(git -C "$src/projects/CompPoly/.lake/packages/mathlib" rev-parse HEAD 2>/dev/null)" ]; then
+            shared_ml=1
+          else
+            shared_ml=0
+          fi
+        fi
         local paths=()
         paths+=("$git_root")
         [ "$ref" = mathlib ] || { paths+=("verif-elab/${ref}-env" "parse/stock/${ref}/export.jsonl"); }

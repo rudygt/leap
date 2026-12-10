@@ -1,7 +1,7 @@
 //! Name-keyed staged maps: imported hash buckets and a persistent map of local entries.
 #![forbid(unsafe_code)]
 use super::*;
-use lean_rt::name::{eq as name_eq, hash as name_hash};
+use lean_rt::name::{eq as name_eq, eq_any as name_eq_any, hash as name_hash, hash_any as name_hash_any};
 use lean_rt::view::Array;
 use lean_rt::views::{AssocList, AssocListMut, AssocListView, HashMapRaw, SMap};
 
@@ -12,27 +12,27 @@ const FIND: [&str; 2] = [
 ];
 
 #[inline]
-fn imported<'a>(map: Ref<'a, lean::HashMapRaw<lean::Name, Any>>, key: Ref<'_, lean::Name>, hash: u64) -> Option<Ref<'a>> {
+fn imported<'a>(map: Ref<'a, lean::HashMapRaw<lean::Name, Any>>, key: Ref<'_>, hash: u64) -> Option<Ref<'a>> {
     let buckets = map.buckets();
     let fold = hash ^ (hash >> 32);
     let index = ((fold ^ (fold >> 16)) as usize) & (buckets.len() - 1);
     let Some(mut list) = buckets.get(index) else { return None };
     while let lean::AssocListView::Cons(c) = list.view() {
-        if name_eq(c.key(), key) { return Some(c.value()); }
+        if name_eq_any(c.key().erase(), key) { return Some(c.value()); }
         list = c.tail();
     }
     None
 }
 
 #[inline]
-fn local<'a>(map: Ref<'a, lean::PersistentHashMap<lean::Name, Any>>, key: Ref<'_, lean::Name>, hash: u64) -> Option<Ref<'a>> {
-    super::super::phm::phm_find(map, hash, |other| Ok::<_, std::convert::Infallible>(name_eq(key, other)))
+fn local<'a>(map: Ref<'a, lean::PersistentHashMap<lean::Name, Any>>, key: Ref<'_>, hash: u64) -> Option<Ref<'a>> {
+    super::super::phm::phm_find(map, hash, |other| Ok::<_, std::convert::Infallible>(name_eq_any(key, other.erase())))
         .unwrap().map(|(_, value)| value)
 }
 
 #[inline]
-fn lookup<'a>(map: Ref<'a, lean::SMap<lean::Name, Any>>, key: Ref<'_, lean::Name>) -> Option<Ref<'a>> {
-    let hash = name_hash(key);
+fn lookup<'a>(map: Ref<'a, lean::SMap<lean::Name, Any>>, key: Ref<'_>) -> Option<Ref<'a>> {
+    let hash = name_hash_any(key);
     if map.field0() {
         imported(map.field1(), key, hash)
     } else {
@@ -63,10 +63,9 @@ fn class_entry<C: Core, T>(
         }
     };
     let mode = p.field(0).field(2);
-    let key = name.downcast::<lean::Name>().map_err(Trap)?;
     super::with_simple_state(rt, p, checked, mode, |s| {
         let smap = s.field(map).downcast::<lean::SMap<lean::Name, Any>>().map_err(Trap)?;
-        Ok(Some(f(lookup(smap, key))))
+        Ok(Some(f(lookup(smap, name))))
     })
 }
 
@@ -78,6 +77,16 @@ fn positions(value: Option<Ref<'_>>) -> Obj {
 /// Whether an entry has out-parameters.
 fn has_out(value: Option<Ref<'_>>) -> bool {
     value.is_some_and(|value| value.array_size() != 0)
+}
+
+
+/// Whether `name` is a registered type class in `env` (`None` when `env` is not an engine environment).
+pub(in crate::elab::lean_meta) fn is_class_in_env<C: Core>(
+    rt: &mut Rt<H<C>>,
+    env: Ref<'_>,
+    name: Ref<'_, lean::Name>,
+) -> R<Option<bool>> {
+    class_entry(rt, env, name.erase(), 0, |v| v.is_some())
 }
 
 lean_rt::prim! {
@@ -139,7 +148,6 @@ fn find<C: Core>(rt: &mut Rt<H<C>>, a: &[u64]) -> R<u64> {
         return rt.fallback(a);
     };
     let map = map.downcast::<lean::SMap<lean::Name, Any>>().map_err(Trap)?;
-    let key = key.downcast::<lean::Name>().map_err(Trap)?;
     Ok(positions(lookup(map, key)).into_raw() as u64)
 }
 
@@ -149,8 +157,7 @@ fn contains<C: Core, const BOXED: bool>(rt: &mut Rt<H<C>>, a: &[u64]) -> R<u64> 
         return rt.fallback(a);
     };
     let map = map.downcast::<lean::SMap<lean::Name, Any>>().map_err(Trap)?;
-    let key = key.downcast::<lean::Name>().map_err(Trap)?;
-    let hash = name_hash(key);
+    let hash = name_hash_any(key);
     let found = imported(map.field1(), key, hash).is_some()
         || (!map.field0() && local(map.field2(), key, hash).is_some());
     Ok(if BOXED { Obj::scalar(found as usize).into_raw() as u64 } else { found as u64 })
@@ -540,8 +547,8 @@ mod tests {
             assert_eq!(ir_s.field1().size().small(), ru_s.field1().size().small());
             assert_eq!(ir_s.field1().buckets().len(), ru_s.field1().buckets().len());
             for k in &keys {
-                let a = lookup(ir_s, k.borrow()).map(Ref::unbox);
-                let b = lookup(ru_s, k.borrow()).map(Ref::unbox);
+                let a = lookup(ir_s, k.borrow().erase()).map(Ref::unbox);
+                let b = lookup(ru_s, k.borrow().erase()).map(Ref::unbox);
                 assert_eq!(a, b);
             }
             // Switch both to stage 2 and insert/replace more keys
@@ -562,8 +569,8 @@ mod tests {
             let ru_s = rust_map.borrow().downcast::<SMap<lean::Name, Any>>().unwrap();
             for i in 0..55 {
                 let k = Obj::<lean::Name>::of_str(&format!("SMapTest.k{i}"));
-                let a = lookup(ir_s, k.borrow()).map(Ref::unbox);
-                let b = lookup(ru_s, k.borrow()).map(Ref::unbox);
+                let a = lookup(ir_s, k.borrow().erase()).map(Ref::unbox);
+                let b = lookup(ru_s, k.borrow().erase()).map(Ref::unbox);
                 assert_eq!(a, b);
             }
         }).unwrap().join().unwrap();

@@ -463,6 +463,14 @@ fn diff_lists<'a, 'b, K, V>(a: &[(Ref<'b, K>, Ref<'b, V>)], b: &[(Ref<'a, K>, Re
     }
 }
 
+/// Lookup in a map keyed directly by `Lean.Name` (uses `Name.hash`, not the `FVarId`/`MVarId` wrapper mix).
+pub(super) fn name_value<'a, V>(map: Ref<'a, PhmNode<lean_rt::views::Name, V>>, name: Ref<lean_rt::views::Name>) -> Option<Ref<'a, V>> {
+    let hash = name.hash();
+    let found: Result<_, std::convert::Infallible> = phm_find(map, hash, |other| Ok(name.eq(other)));
+    let Ok(entry) = found;
+    entry.map(|(_, v)| v)
+}
+
 /// Lookup in a map keyed by a metavariable or free variable ID (a one-field name wrapper).
 pub(super) fn id_value<'a, V>(map: Ref<'a, PhmNode<lean_rt::views::Name, V>>, id: Ref<lean_rt::views::Name>) -> Option<Ref<'a, V>> {
     let hash = lean_rt::name::mix_hash(0, id.hash());

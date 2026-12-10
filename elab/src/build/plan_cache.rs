@@ -181,7 +181,7 @@ fn snapshot_with(o: &Observed, sources: &HashSet<&Path>, recorded: Option<&Snaps
             (r.stamps.get(i) == Some(&Some(s)) && s.settled(r.taken)).then(|| r.read[i].clone())
         });
         let content = kept.unwrap_or_else(|| match std::fs::read(path) {
-            Ok(bytes) if std::fs::canonicalize(path).is_ok_and(|c| sources.contains(c.as_path())) =>
+            Ok(bytes) if sources.contains(path.as_path()) || std::fs::canonicalize(path).is_ok_and(|c| sources.contains(c.as_path())) =>
                 Content::Header(format!("{:?}", std::str::from_utf8(&bytes).map(super::plan::parse_imports))),
             Ok(bytes) => Content::Hash(blake3::hash(&bytes).to_hex().to_string()),
             Err(_) => Content::Kind(kind(std::fs::metadata(path))),
@@ -233,27 +233,43 @@ pub fn lookup(entry: &Path, plan: &Path, given: &[(&str, String)]) -> Option<Pla
     Some(p)
 }
 
-/// Keep `plan`, which the file `file` holds, made by a run that observed `observed`, as the entry `entry`, unless the
-/// run started a process other than a query; the entries beyond the [`KEEP`] most recently used go. Whether it kept it.
-pub fn store(entry: &Path, file: &Path, plan: &Plan, observed: &Observed, given: &[(&str, String)]) -> bool {
-    let Some(snapshot) = snapshot(observed, plan, None, given) else { return false };
+/// Whether the run's observations can be cached (every spawned process is a read-only Git query).
+pub fn can_cache(observed: &Observed) -> bool {
+    observed.spawned.iter().all(is_query)
+}
+
+/// Keep `plan_bytes` (with module source paths `sources`), made by a run that observed `observed`, as the entry
+/// `entry`, unless the run started a process other than a query; the entries beyond [`KEEP`] most recently used go.
+pub fn store_bytes(entry: &Path, plan_bytes: &[u8], sources: &[PathBuf], observed: &Observed, given: &[(&str, String)]) -> bool {
+    let source_set: HashSet<&Path> = sources.iter().map(PathBuf::as_path).collect();
+    let Some(snapshot) = snapshot_with(observed, &source_set, None, given) else { return false };
     let plans = entry.parent().expect("the plans' directory");
     // Written beside its place and renamed into it, so that an entry exists only complete.
     let work = entry.with_extension(format!("tmp{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).expect("create a plan's entry");
-    std::fs::copy(file, work.join("plan.json")).expect("write a plan's entry");
+    std::fs::write(work.join("plan.json"), plan_bytes).expect("write a plan's entry");
     std::fs::write(work.join("observed.json"), serde_json::to_vec(observed).expect("observations as JSON")).expect("write a plan's entry");
     std::fs::write(work.join("snapshot.json"), serde_json::to_vec(&snapshot).expect("a snapshot as JSON")).expect("write a plan's entry");
     let _ = std::fs::remove_dir_all(entry);
     std::fs::rename(&work, entry).expect("place a plan's entry");
     let mut entries: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(plans).expect("the plans' directory")
-        .filter_map(|e| { let e = e.ok()?; Some((e.metadata().ok()?.modified().ok()?, e.path())) }).collect();
+        .filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.join("snapshot.json").is_file())
+        .map(|p| (std::fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH), p))
+        .collect();
     entries.sort_by(|a, b| b.0.cmp(&a.0));
     for (_, old) in entries.into_iter().skip(KEEP) {
         let _ = std::fs::remove_dir_all(old);
     }
     true
+}
+
+/// Keep `plan`, which the file `file` holds, made by a run that observed `observed`, as the entry `entry`, unless the
+/// run started a process other than a query; the entries beyond the [`KEEP`] most recently used go. Whether it kept it.
+pub fn store(entry: &Path, file: &Path, plan: &Plan, observed: &Observed, given: &[(&str, String)]) -> bool {
+    let plan_bytes = std::fs::read(file).expect("read a plan for the cache");
+    let sources: Vec<PathBuf> = plan.modules.iter().map(|m| m.file.clone()).collect();
+    store_bytes(entry, &plan_bytes, &sources, observed, given)
 }
 
 /// Take what the observations of entry `entry` give now as what its plan was made from: after a file its run read

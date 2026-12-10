@@ -1645,7 +1645,7 @@ pub struct Meta {
     branch_view_changes: u64,
     /// Changes to the instance tables and other checkpointed metadata that come without a new generation (the
     /// scope's local instances, module views).
-    entries_version: u64,
+    pub(crate) entries_version: u64,
     /// The tables of the last environment checkpoint, with what they depend on.
     checkpoint_tables: std::cell::RefCell<Option<(realize::TablesKey, std::rc::Rc<realize::Tables>)>>,
     pub info: Info,
@@ -1822,10 +1822,11 @@ pub struct Meta {
     /// The constants the current module added that the kernel has not declared yet (it checks them at the module's
     /// end, or before the module's next inductive block).
     pub kernel_pending: crate::shared::Shared<Vec<Name>>,
-    /// Sections queued to the zygote's current base kernel worker since its image was loaded (in replay order).
-    pub(crate) kernel_replayed: Vec<(crate::kernel::worker::NativeModule, crate::kernel::worker::SectionAt)>,
+    /// Sections queued to the zygote's current base kernel worker since its image was loaded (in replay order),
+    /// with whether each came from the user cache store.
+    pub(crate) kernel_replayed: Vec<(crate::kernel::worker::NativeModule, crate::kernel::worker::SectionAt, bool)>,
     /// Delta kernel sections after the session's frozen snapshot that a forked lane replays on connect.
-    pub(crate) kernel_lane_extra: Vec<(crate::kernel::worker::NativeModule, crate::kernel::worker::SectionAt)>,
+    pub(crate) kernel_lane_extra: Vec<(crate::kernel::worker::NativeModule, crate::kernel::worker::SectionAt, bool)>,
     /// The records `add_entry` added since each open overlay (`Core::enter_entries`) began, innermost last, each with
     /// its layer: what the native run itself added, which stays when the overlay's entries go.
     pub overlay_entries: Vec<Vec<(crate::record::RecordLayer, crate::record::Record)>>,
@@ -2553,7 +2554,7 @@ impl Meta {
 
     pub(crate) fn select_kernel_branch(&mut self) {
         if let Some(kernel) = &mut self.kernel {
-            kernel.select_branch(&self.env, self.branch_viewing.then_some(&self.branch_view));
+            kernel.select_branch(&self.st, &self.env, self.branch_viewing.then_some(&self.branch_view));
         }
     }
 

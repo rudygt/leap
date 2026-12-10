@@ -415,7 +415,8 @@ impl BuildKernel {
             let old_registered = std::mem::replace(&mut w.registered, fresh_registered);
             let old_refused = std::mem::take(&mut w.refused);
             let old_rb = std::mem::take(&mut w.refused_before);
-            std::mem::forget((old_installed, old_registered, old_refused, old_rb));
+            let old_absent = std::mem::take(&mut w.absent);
+            std::mem::forget((old_installed, old_registered, old_refused, old_rb, old_absent));
         }
     }
 
@@ -461,11 +462,15 @@ impl BuildKernel {
     }
 
     /// Have this kernel's worker open a session for another process, which takes it with [`BuildKernel::connect`] at
-    /// the abstract socket `name`: the session's endpoint.
+    /// the abstract socket `name`: the session's endpoint. It forks outside a module, where the kernel holds no declaration its environment lacks (`Worker::absent` is
+    /// empty): the session's client starts knowing none.
     pub fn fork(&mut self, name: &str) -> Result<EndpointId, String> {
         match self {
             Self::Background(w) => {
                 w.finish()?;
+                if !w.absent.is_empty() {
+                    return Err(format!("{} declarations the selected environment does not have are still in the kernel", w.absent.len()));
+                }
                 w.request(&Request::Fork(name.to_owned()));
                 EndpointId::from_bytes(&w.answer()??)
             }
@@ -551,6 +556,7 @@ impl BuildKernel {
         match self {
             Self::Background(w) => {
                 w.finish()?;
+                w.settle_absent(st, env, &[pending, candidates].concat(), &[]);
                 if (limits.cancelled)() {
                     w.report = Some(super::report::Report::without_terms(super::report::Exception::Interrupted));
                     return Err("interrupted".into());
@@ -592,6 +598,7 @@ impl BuildKernel {
         match self {
             Self::Background(w) => {
                 w.finish()?;
+                w.settle_absent(st, env, &[pending, staged, candidates].concat(), &[]);
                 let env = Declarations::branch(env, w.branch.as_ref(), w.own_from);
                 w.kept.resolve(env);
                 let pending = w.kept.with_parked(st, env, pending);
@@ -626,9 +633,9 @@ impl BuildKernel {
     }
 
     /// Select the next request's native installations, parking layers the new branch no longer sees.
-    pub fn select_branch(&mut self, env: &Env, branch: Option<&crate::meta::BranchView>) {
+    pub fn select_branch(&mut self, st: &Store, env: &Env, branch: Option<&crate::meta::BranchView>) {
         if let Self::Background(w) = self {
-            w.select_branch(env, branch);
+            w.select_branch(st, env, branch);
         }
     }
 
@@ -753,10 +760,11 @@ impl BuildKernel {
 
     /// Lean's `Kernel.whnf`, `Kernel.isDefEq` or `Kernel.check` (`Kernel::query`): the auxiliary declarations `aux` in a transaction
     /// rolled back after, then the `queries` closed over `nlocals` leading local binders.
-    pub fn query(&mut self, st: &mut Store, params: &[Name], aux: &[Const], queries: &[Expr], nlocals: usize, op: super::Op) -> Result<super::Answer, String> {
+    pub fn query(&mut self, st: &mut Store, env: &Env, params: &[Name], aux: &[Const], queries: &[Expr], nlocals: usize, op: super::Op) -> Result<super::Answer, String> {
         match self {
             Self::Background(w) => {
                 w.finish()?;
+                w.settle_absent(st, env, &aux.iter().collect::<Vec<_>>(), queries);
                 // The packet keeps one constant per name: each query has a name of its own, which no constant has.
                 let prefix = st.names.of("_leap_kernel_query");
                 let qs: Vec<Const> = queries.iter().enumerate().map(|(i, &value)| Const {
@@ -1031,7 +1039,7 @@ impl BuildKernel {
         &mut self,
         image: &std::path::Path,
         snapshot: Vec<(u32, crate::artifact::Hash)>,
-        tail: &[(NativeModule, SectionAt)],
+        tail: &[(NativeModule, SectionAt, bool)],
     ) -> Result<(), String> {
         let Self::Background(old) = self else { unreachable!("file builds use the kernel process") };
         let replacement = (|| -> Result<Self, String> {
@@ -1043,8 +1051,12 @@ impl BuildKernel {
                 .cloned()
                 .collect();
             new.register_modules(&pending)?;
-            for (m, at) in tail {
-                new.import_section_async(m.clone(), at.clone())?;
+            for (m, at, from_cache) in tail {
+                if *from_cache {
+                    new.import_cached_section_async(m.clone(), at.clone())?;
+                } else {
+                    new.import_section_async(m.clone(), at.clone())?;
+                }
             }
             Ok(new)
         })();
@@ -1165,6 +1177,7 @@ impl BuildKernel {
                 w.request(&Request::BeginModule(module));
                 w.done()?;
                 w.kept.begin_module();
+                w.absent.clear();
                 w.branch = None;
                 w.revision = None;
                 Ok(())
@@ -1174,11 +1187,16 @@ impl BuildKernel {
         }
     }
 
-    /// Commit the entered module: its kernel section's BLAKE3 and bytes.
+    /// Commit the entered module: its kernel section's BLAKE3 and bytes. The module's last submission selected its
+    /// environment, which has every declaration the kernel holds (`Worker::absent` is empty): a section never holds a
+    /// declaration the module's environment does not have.
     pub fn commit_module(&mut self, provenance: Provenance) -> Result<(crate::artifact::Hash, Vec<u8>), String> {
         match self {
             Self::Background(w) => {
                 w.finish()?;
+                if !w.absent.is_empty() {
+                    return Err(format!("{} declarations the module's environment does not have are still in the kernel", w.absent.len()));
+                }
                 w.request(&Request::CommitModule(provenance));
                 let mut bytes = w.done()?;
                 w.kept.commit_module();
@@ -1201,6 +1219,7 @@ impl BuildKernel {
                 w.request(&Request::RollbackModule);
                 w.done()?;
                 w.kept.rollback_module();
+                w.absent.clear();
                 w.limits.clear();
                 Ok(())
             }
@@ -1212,6 +1231,10 @@ impl BuildKernel {
     pub fn declared(&mut self, st: &Store, n: Name) -> bool {
         match self {
             Self::Background(w) => {
+                // An absent name's declaration is installed, but not in the view's environment.
+                if w.absent.contains(&n) {
+                    return false;
+                }
                 let response = (|| {
                     w.finish()?;
                     w.request(&Request::Declared(name(st, n)));
@@ -1224,10 +1247,11 @@ impl BuildKernel {
         }
     }
 
-    pub fn inductive(&mut self, st: &mut Store, block: &[Const]) -> Result<Vec<Const>, String> {
+    pub fn inductive(&mut self, st: &mut Store, env: &Env, block: &[Const]) -> Result<Vec<Const>, String> {
         match self {
             Self::Background(w) => {
                 w.finish()?;
+                w.settle_absent(st, env, &block.iter().collect::<Vec<_>>(), &[]);
                 w.request(&Request::Inductive(Writer::transport(st, &block.iter().collect::<Vec<_>>())));
                 let bytes = w.done()?;
                 let old = std::mem::replace(st, Store::empty());
@@ -1348,6 +1372,12 @@ pub struct Worker {
     /// Why the kernel process can no longer be reached, once a request or an answer failed.
     lost: Option<String>,
     kept: Kept,
+    /// Names the kernel holds in open layers that the selected branch view does not have. They stay installed until a
+    /// request in that view declares one or a term of its mentions one (`Self::settle_absent`): a check that neither
+    /// names nor uses a declaration has the same verdict with it installed. Every other name an open layer holds is
+    /// installed as the view's own declaration of it (`select_branch` retracts it otherwise), and the kernel finds no
+    /// absent declaration by spelling (`leap_kernel::is_special_name`).
+    absent: FxHashSet<Name>,
     branch: Option<crate::meta::BranchView>,
     /// The native constant index selected for the worker's tentative layers.
     revision: Option<usize>,
@@ -1457,10 +1487,35 @@ impl Worker {
         let Some(depth) = self.kept.layer_holding(names) else { return Vec::new() };
         self.request(&Request::Retract(depth as u32));
         self.done().expect("retract kernel layers");
-        self.kept.retract(env, depth)
+        let retracted = self.kept.retract(env, depth);
+        // What the kernel no longer has is no longer absent.
+        let open = &self.kept.tentative;
+        self.absent.retain(|n| open.iter().any(|layer| layer.names.contains(n)));
+        retracted
     }
 
-    fn select_branch(&mut self, env: &Env, branch: Option<&crate::meta::BranchView>) {
+    /// Retract the absent names (`Self::absent`) once a request in this view for `cs` declares one, or mentions one in
+    /// what it can send or in `terms` (`mentions_any`): the kernel then checks without the declarations the view lacks.
+    /// A request sends at most `cs`, the parked declarations it replays (`Kept::with_parked`) and the forms the kernel
+    /// holds or is to hold instead of them (`Self::kernel_forms`, `Worker::refused_before`).
+    fn settle_absent(&mut self, st: &Store, env: &Env, cs: &[&Const], terms: &[Expr]) {
+        if self.absent.is_empty() {
+            return;
+        }
+        let view = Declarations::branch(env, self.branch.as_ref(), self.own_from);
+        let replayed = self.kept.with_parked(st, view, cs);
+        let forms = self.kernel_forms(st, view, &replayed);
+        let replacements = replayed.iter().filter_map(|c| self.refused_before.get(&c.name).and_then(|(_, _, r)| r.as_ref()));
+        let sent: Vec<&Const> = cs.iter().chain(replayed.iter()).copied().chain(forms.iter().flatten()).chain(replacements).collect();
+        if !mentions_any(st, env, &sent, terms, &self.absent) {
+            return;
+        }
+        let names: Vec<Name> = self.absent.drain().collect();
+        let retracted = self.retract(env, &names);
+        self.kept.parked.extend(retracted);
+    }
+
+    fn select_branch(&mut self, st: &Store, env: &Env, branch: Option<&crate::meta::BranchView>) {
         let branch = branch.filter(|v| !v.is_empty());
         let same_overlay = match (&self.branch, branch) {
             (Some(previous), Some(next)) => std::sync::Arc::ptr_eq(previous, next) || previous == next,
@@ -1477,9 +1532,23 @@ impl Worker {
             changed.extend(names.copied().filter(|n| previous.and_then(|v| v.get(n)) != branch.and_then(|v| v.get(n))));
         }
         let selected = Declarations::branch(env, branch, self.own_from);
+        // A name the new selection has again is the kernel's as before.
+        self.absent.retain(|&n| selected.index_of(n).is_none());
         changed.retain(|&n| selected.index_of(n).is_none_or(|i| {
             !self.kept.confirmed.contains(&Confirmed::At(i)) && !self.kept.confirmed.contains(&Confirmed::Held(i))
         }));
+        // A name the new selection lacks stays installed until a request needs it gone (`absent`), unless the kernel
+        // looks its declaration up by spelling (`leap_kernel::is_special_name`): that one can change how the kernel
+        // checks declarations that never mention it. A name no open layer holds is not the kernel's.
+        changed.retain(|&n| {
+            if selected.index_of(n).is_some() || leap_kernel::is_special_name(&st.names.display(n)) {
+                return true;
+            }
+            if self.kept.tentative.iter().any(|layer| layer.names.contains(&n)) {
+                self.absent.insert(n);
+            }
+            false
+        });
         if !changed.is_empty() {
             let retracted = self.retract(env, &changed);
             self.kept.parked.extend(retracted);
@@ -1496,6 +1565,7 @@ impl Worker {
 
     fn submit(&mut self, st: &Store, env: &Env, cs: &[&Const]) -> Result<(), String> {
         self.finish()?;
+        self.settle_absent(st, env, cs, &[]);
         let env = Declarations::branch(env, self.branch.as_ref(), self.own_from);
         self.kept.resolve(env);
         if let Some(branch) = env.branch {
@@ -1537,7 +1607,7 @@ impl Worker {
     fn ready(child: Option<Child>, input: Box<dyn Write + Send>, output: Box<dyn Read + Send>, fd: std::os::fd::RawFd) -> Result<BuildKernel, String> {
         let mut worker = Worker {
             output: KernelBufReader::new(output), input: KernelBufWriter::new(input), fd, endpoint: EndpointId { pid: 0, slot: 0, serial: 0 }, child, pending: None, pending_imports: 0, deferred_failure: None, lost: None,
-            kept: Kept::default(), branch: None, revision: None, own_from: 0, report: None, refused: Vec::new(), refused_before: Default::default(), limits: Default::default(),
+            kept: Kept::default(), absent: FxHashSet::default(), branch: None, revision: None, own_from: 0, report: None, refused: Vec::new(), refused_before: Default::default(), limits: Default::default(),
             installed: Vec::new(), replayed: 0, registered: Vec::new(), retired: Vec::new(), ended: false,
             reported: Totals::default(), earlier: Totals::default(),
         };
@@ -1839,6 +1909,53 @@ fn settles(request: &Request) -> bool {
         | Request::WriteImage(..) | Request::StartWriteImage(..) | Request::Retire | Request::Quit)
 }
 
+/// Whether the constants `cs` or the terms `terms` declare or mention a name of `names`: a constant's name, the names
+/// its kind carries, the names the kernel generates for an inductive type (its recursors, under the type's name), and
+/// each constant and projected structure its type, value (through `env` for a theorem's lazy proof) and recursor rules
+/// mention.
+fn mentions_any(st: &Store, env: &Env, cs: &[&Const], terms: &[Expr], names: &FxHashSet<Name>) -> bool {
+    let mut todo: Vec<Expr> = terms.to_vec();
+    for c in cs {
+        if names.contains(&c.name) {
+            return true;
+        }
+        match &c.kind {
+            Kind::Induct { all, ctors, .. }
+                if all.iter().chain(ctors).any(|n| names.contains(n)) || names.iter().any(|&n| all.contains(&st.names.prefix(n))) => return true,
+            Kind::Ctor { induct, .. } if names.contains(induct) => return true,
+            Kind::Rec { all, rules, .. } => {
+                if all.iter().chain(rules.iter().map(|r| &r.ctor)).any(|n| names.contains(n)) {
+                    return true;
+                }
+                todo.extend(rules.iter().map(|r| r.rhs));
+            }
+            _ => {}
+        }
+        todo.push(c.ty);
+        todo.extend(env.value(st, c));
+    }
+    let mut seen = FxHashSet::default();
+    while let Some(e) = todo.pop() {
+        if !seen.insert(e) {
+            continue;
+        }
+        match st.ex.get(e) {
+            crate::expr::E::Const(n, _) if names.contains(&n) => return true,
+            crate::expr::E::Proj(n, _, x) => {
+                if names.contains(&n) {
+                    return true;
+                }
+                todo.push(x);
+            }
+            crate::expr::E::App(a, b) | crate::expr::E::Lam(_, _, a, b) | crate::expr::E::Pi(_, _, a, b) => todo.extend([a, b]),
+            crate::expr::E::Let(_, t, v, b, _) => todo.extend([t, v, b]),
+            crate::expr::E::MData(_, x) => todo.push(x),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Keep unconfirmed declarations, retaining a whole inductive block when any of its members is needed by the
 /// packet's binary encoding. A block already checked at its inductive command needs no second packet.
 fn unchecked<'a>(cs: &[&'a Const], confirmed: impl Fn(&Const) -> bool) -> Vec<&'a Const> {
@@ -1957,6 +2074,7 @@ fn run(input: Box<dyn Read>, output: Box<dyn Write>) -> Result<(), String> {
             }
             Stop::Retire => {
                 *LATEST_FROZEN.lock().unwrap() = None;
+                *ROOT_IMAGE_CACHE.lock().unwrap() = None;
                 drop(frozen);
                 drop(kernel);
                 if let Some(map) = endpoint.image.take() {
@@ -1964,7 +2082,6 @@ fn run(input: Box<dyn Read>, output: Box<dyn Write>) -> Result<(), String> {
                 }
                 collect_pages();
                 wait_sessions();
-                *ROOT_IMAGE_CACHE.lock().unwrap() = None;
                 return Ok(());
             }
             Stop::Closed => {
@@ -2048,8 +2165,9 @@ const CTRL_FORWARD_COMMIT: u8 = 4;
 /// The base kernel's latest frozen snapshot and how many `ImportSection`s since `LoadBootstrapImage` it includes.
 static LATEST_FROZEN: std::sync::Mutex<Option<(std::sync::Arc<leap_kernel::snapshot::Frozen>, usize)>> = std::sync::Mutex::new(None);
 
-/// Cached read-only mapping of the dependencies' bootstrap image so root sessions reuse it without remapping.
-static ROOT_IMAGE_CACHE: std::sync::Mutex<Option<(std::path::PathBuf, std::sync::Arc<memmap2::Mmap>)>> = std::sync::Mutex::new(None);
+/// Weakly cached read-only mapping of the dependencies' bootstrap image so concurrent root sessions share one mmap
+/// without pinning the mapping after the last root session closes.
+static ROOT_IMAGE_CACHE: std::sync::Mutex<Option<(std::path::PathBuf, std::sync::Weak<memmap2::Mmap>)>> = std::sync::Mutex::new(None);
 
 /// Per-kernel-process trust state enforcing that build modules imported after elaboration begins were actually
 /// committed by the kernel process in this build (or inherited kernel-to-kernel across restages).
@@ -2182,6 +2300,8 @@ struct Slot {
     session: std::sync::Mutex<(u64, Option<String>)>,
     /// The sessions the slot's thread is to serve; none for the base's.
     queue: Option<std::sync::mpsc::Sender<Session>>,
+    /// The slot's own checking threads, which carry its name: the inputs it serves check on them.
+    checkers: leap_kernel::parse::Checkers,
 }
 
 /// A session handed to its slot's thread: its client's socket, the input it starts from, and its address.
@@ -2209,22 +2329,21 @@ thread_local! {
 }
 
 fn new_slot(host: &mut Host, queue: Option<std::sync::mpsc::Sender<Session>>) -> &'static Slot {
+    let index = host.slots.len() as u32;
     let slot: &'static Slot = Box::leak(Box::new(Slot {
-        index: host.slots.len() as u32,
+        index,
         cancel: std::sync::atomic::AtomicBool::new(false),
         session: std::sync::Mutex::new((0, None)),
         queue,
+        checkers: leap_kernel::parse::checker_pool(endpoint_name(index)),
     }));
     host.slots.push(slot);
     slot
 }
 
-/// Make the calling thread `slot`'s: its checks run on checking threads of the slot's own, which carry its name.
+/// Make the calling thread `slot`'s.
 fn endpoint_thread(slot: &'static Slot) {
     SLOT.set(Some(slot));
-    let name = std::ffi::CString::new(endpoint_name(slot.index)).expect("a thread name");
-    // SAFETY: `PR_SET_NAME` reads the NUL-terminated name, which outlives the call.
-    leap_kernel::parse::bind_checkers(leap_kernel::parse::checker_pool(move || leap_sys::process::set_thread_name(&name)));
 }
 
 /// The flag that cancels the calling endpoint thread's running check.
@@ -2444,6 +2563,10 @@ fn start_write_image(
     sections: Vec<(u32, crate::artifact::Hash)>,
 ) -> Result<(), String> {
     if *changed || frozen.is_none() {
+        release_checking_memory(kernel)?;
+        if let Some(map) = image.as_deref() {
+            let _ = crate::expr::release_mmap_pages(map);
+        }
         publish_frozen(kernel, frozen, changed, replayed_count)?;
     }
     let f = frozen.clone().expect("the frozen base");
@@ -2454,9 +2577,33 @@ fn start_write_image(
     let started = start_uncounted("kernel-restage".into(), Box::new(move || {
         let tmp = path.with_extension("tmp");
         let input = leap_kernel::snapshot::thaw(&f, std::num::NonZeroUsize::MIN);
-        let res = leap_kernel::snapshot::write_bootstrap(&input, &tmp, &sections, crate::artifact::toolchain())
-            .map_err(|e| format!("{}: {e}", path.display()))
-            .and_then(|()| std::fs::rename(&tmp, &path).map_err(|e| format!("rename {}: {e}", path.display())));
+        // `write_bootstrap` streams the entire mapped base image sequentially; trim its already-read clean PTEs
+        // periodically so the kernel worker's `RssFile` does not spike by the full image size while lanes run.
+        let done = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+        let res = std::thread::scope(|scope| {
+            let trimmer = image.as_deref().map(|map| {
+                let done_ref = &done;
+                scope.spawn(move || {
+                    let mut finished = done_ref.0.lock().unwrap();
+                    while !*finished {
+                        let (guard, _) = done_ref.1.wait_timeout(finished, std::time::Duration::from_millis(150)).unwrap();
+                        finished = guard;
+                        if !*finished {
+                            let _ = crate::expr::release_mmap_pages(map);
+                        }
+                    }
+                })
+            });
+            let res = leap_kernel::snapshot::write_bootstrap(&input, &tmp, &sections, crate::artifact::toolchain())
+                .map_err(|e| format!("{}: {e}", path.display()))
+                .and_then(|()| std::fs::rename(&tmp, &path).map_err(|e| format!("rename {}: {e}", path.display())));
+            *done.0.lock().unwrap() = true;
+            done.1.notify_all();
+            if let Some(handle) = trimmer {
+                let _ = handle.join();
+            }
+            res
+        });
         drop(input);
         drop(f);
         if let Some(map) = image {
@@ -2555,11 +2702,16 @@ fn serve_session(slot: &'static Slot, session: Session) -> Result<(), String> {
     let mut endpoint = Endpoint::begin(id);
     send(&mut output, &endpoint.response(Ok(id.bytes()), None, false))?;
     let mut no_frozen = None;
-    match requests(&mut kernel, &mut input, &mut output, &mut endpoint, &mut no_frozen, process_trust())? {
+    let res = match requests(&mut kernel, &mut input, &mut output, &mut endpoint, &mut no_frozen, process_trust())? {
         Stop::Closed => Ok(()),
         Stop::Quit => send(&mut output, &endpoint.response(Ok(Vec::new()), None, true)),
         Stop::Fork(_) | Stop::StartWriteImage(_, _) | Stop::Retire => Err("a session opens no sessions and is not retired".into()),
+    };
+    drop(kernel);
+    if let Some(map) = endpoint.image.take() {
+        let _ = crate::expr::release_mmap_pages(&map);
     }
+    res
 }
 
 /// Wait until every session has ended.
@@ -2619,7 +2771,10 @@ impl Endpoint {
     /// An endpoint on the calling thread with a slot of its own, outside any process's host.
     #[cfg(test)]
     fn local() -> Self {
-        let slot: &'static Slot = Box::leak(Box::new(Slot { index: u32::MAX, cancel: Default::default(), session: Default::default(), queue: None }));
+        let slot: &'static Slot = Box::leak(Box::new(Slot {
+            index: u32::MAX, cancel: Default::default(), session: Default::default(), queue: None,
+            checkers: leap_kernel::parse::checker_pool(endpoint_name(u32::MAX)),
+        }));
         SLOT.set(Some(slot));
         Self::begin(EndpointId { pid: std::process::id(), slot: slot.index, serial: 0 })
     }
@@ -2664,8 +2819,10 @@ fn requests(
         };
         // A cancellation is its check's: one signalled after the check ended is the next request's to forget.
         cancel_flag().store(false, std::sync::atomic::Ordering::Relaxed);
+        // Whatever input an earlier request installed checks on the slot's own threads.
+        kernel.input.bind_checkers(SLOT.get().expect("a kernel endpoint's thread").checkers.clone());
         if settles(&request) { tentative.settle(kernel)?; }
-        if !matches!(request, Request::Fork(_)) { endpoint.changed = true; }
+        if !matches!(request, Request::Fork(_) | Request::StartWriteImage(..)) { endpoint.changed = true; }
         let sample_cpu = matches!(
             request,
             Request::BeginModule(_)
@@ -2722,10 +2879,6 @@ fn requests(
                     imports_since_trim += 1;
                     if !in_session() && module.0.is_none() {
                         endpoint.replayed_count += 1;
-                        if imports_since_trim >= 32 {
-                            imports_since_trim = 0;
-                            release_checking_memory(kernel)?;
-                        }
                         endpoint.imports_since_image_trim += 1;
                         if endpoint.imports_since_image_trim >= IMAGE_TRIM_IMPORTS {
                             endpoint.imports_since_image_trim = 0;
@@ -2733,7 +2886,11 @@ fn requests(
                                 let _ = crate::expr::release_mmap_pages(map);
                             }
                         }
-                        publish_frozen(kernel, frozen, &mut endpoint.changed, endpoint.replayed_count)?;
+                        if imports_since_trim >= 32 {
+                            imports_since_trim = 0;
+                            release_checking_memory(kernel)?;
+                            publish_frozen(kernel, frozen, &mut endpoint.changed, endpoint.replayed_count)?;
+                        }
                     }
                     Ok(Vec::new())
                 })
@@ -2756,10 +2913,6 @@ fn requests(
                     imports_since_trim += 1;
                     if !in_session() && module.0.is_none() {
                         endpoint.replayed_count += 1;
-                        if imports_since_trim >= 32 {
-                            imports_since_trim = 0;
-                            release_checking_memory(kernel)?;
-                        }
                         endpoint.imports_since_image_trim += 1;
                         if endpoint.imports_since_image_trim >= IMAGE_TRIM_IMPORTS {
                             endpoint.imports_since_image_trim = 0;
@@ -2767,7 +2920,11 @@ fn requests(
                                 let _ = crate::expr::release_mmap_pages(map);
                             }
                         }
-                        publish_frozen(kernel, frozen, &mut endpoint.changed, endpoint.replayed_count)?;
+                        if imports_since_trim >= 32 {
+                            imports_since_trim = 0;
+                            release_checking_memory(kernel)?;
+                            publish_frozen(kernel, frozen, &mut endpoint.changed, endpoint.replayed_count)?;
+                        }
                     }
                     Ok(Vec::new())
                 })
@@ -2779,7 +2936,6 @@ fn requests(
                     endpoint.imports_since_image_trim = 0;
                     endpoint.replayed_count = 0;
                     let _ = crate::expr::release_mmap_pages(&map);
-                    *ROOT_IMAGE_CACHE.lock().unwrap() = Some((path.clone(), map.clone()));
                     endpoint.image = Some(map);
                     *kernel = Kernel { input, to: super::ToKernel::new() };
                     if !in_session() && module.0.is_none() {
@@ -3283,6 +3439,10 @@ fn write_bootstrap_image_bounded(
 
 /// Read section bytes in parallel batches with `pread` so cold disk I/O overlaps with replay.
 fn replay_bootstrap_sections(kernel: &mut Kernel, partial_axioms: &[(u32, WireName)], tail: &[(NativeModule<u32>, SectionAt)]) -> Result<(), String> {
+    // An endpoint's image writer replays on the slot's own checking threads, as its requests check.
+    if let Some(slot) = SLOT.get() {
+        kernel.input.bind_checkers(slot.checkers.clone());
+    }
     let mut names = AxiomNames::new(partial_axioms);
     let mut import = |kernel: &mut Kernel, m: &NativeModule<u32>, bytes: &[u8], hash| {
         let seen = names.seen(&mut kernel.input, m);
@@ -3350,12 +3510,12 @@ fn load_bootstrap_image_with(
 
 /// The dependencies' kernel image at `path`, mapped, as an import root's kernel.
 fn load_root_image(path: &std::path::Path, sections: &[(u32, crate::artifact::Hash)]) -> Result<(leap_kernel::parse::Input, std::sync::Arc<memmap2::Mmap>), String> {
-    let cached = ROOT_IMAGE_CACHE.lock().unwrap().as_ref().filter(|(p, _)| p == path).map(|(_, m)| m.clone());
+    let cached = ROOT_IMAGE_CACHE.lock().unwrap().as_ref().filter(|(p, _)| p == path).and_then(|(_, w)| w.upgrade());
     let map = match cached {
         Some(m) => m,
         None => {
             let m = map_image(path)?;
-            *ROOT_IMAGE_CACHE.lock().unwrap() = Some((path.to_path_buf(), m.clone()));
+            *ROOT_IMAGE_CACHE.lock().unwrap() = Some((path.to_path_buf(), std::sync::Arc::downgrade(&m)));
             m
         }
     };
@@ -4519,5 +4679,40 @@ mod tests {
         crate::expr::release_mmap_pages(&map).unwrap();
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_request_mentions_the_names_it_declares_uses_or_has_the_kernel_generate() {
+        let mut st = Store::empty();
+        let prop = st.prop();
+        let one = st.lv.succ(crate::level::LevelStore::ZERO);
+        let type0 = st.sort(one);
+        let root = st.names.of("Absent.T");
+        let ctor = st.names.str(root, "mk");
+        let unit = st.cnst(root, &[]);
+        let block = Const { name: root, lparams: vec![], ty: type0,
+            kind: Kind::Induct { nparams: 0, nindices: 0, all: vec![root], ctors: vec![ctor],
+                is_rec: false, reflexive: false, nnested: 0 }, unsafe_: false };
+        let constructor = Const { name: ctor, lparams: vec![], ty: unit,
+            kind: Kind::Ctor { induct: root, cidx: 0, nparams: 0, nfields: 0 }, unsafe_: false };
+        let structure = st.names.of("Absent.S");
+        let used = st.names.of("Absent.used");
+        let operand = st.cnst(used, &[]);
+        let projection = st.proj(structure, 0, operand);
+        let axiom = Const { name: st.names.of("Absent.ax"), lparams: vec![], ty: projection, kind: Kind::Axiom, unsafe_: false };
+        let env = Env::new(vec![block.clone(), constructor.clone(), axiom.clone()]);
+        let set = |names: &[&str], st: &mut Store| names.iter().map(|n| st.names.of(n)).collect::<FxHashSet<Name>>();
+        for generated in ["Absent.T.rec", "Absent.T.rec_1"] {
+            let names = set(&[generated], &mut st);
+            assert!(mentions_any(&st, &env, &[&block, &constructor], &[], &names), "{generated}");
+            assert!(!mentions_any(&st, &env, &[&axiom], &[], &names), "{generated}");
+        }
+        for mentioned in ["Absent.S", "Absent.used"] {
+            let names = set(&[mentioned], &mut st);
+            assert!(mentions_any(&st, &env, &[&axiom], &[], &names), "{mentioned}");
+            assert!(mentions_any(&st, &env, &[], &[projection], &names), "{mentioned}");
+        }
+        let unrelated = set(&["Absent.other", "Absent.ax.rec"], &mut st);
+        assert!(!mentions_any(&st, &env, &[&block, &constructor, &axiom], &[prop], &unrelated));
     }
 }

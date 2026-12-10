@@ -116,8 +116,34 @@ crate::prim! {
 crate::prim! {
     /// `Array.mk` consumes the list.
     pub(crate) fn a_mk(rt) for crate::overrides::ArrayMk => (_t, l) -> Obj<Array<Any>> {
-        let v: Vec<Obj> = l.borrow().iter().map(Ref::to_owned).collect();
-        Ok(Obj::array_of(v.into_iter()))
+        struct ExactListIter<'a> {
+            rem: usize,
+            cur: Ref<'a, List<Any>>,
+        }
+        impl Iterator for ExactListIter<'_> {
+            type Item = Obj;
+            #[inline(always)]
+            fn next(&mut self) -> Option<Obj> {
+                if self.rem == 0 { return None; }
+                self.rem -= 1;
+                let (h, t) = self.cur.uncons().expect("list length");
+                self.cur = t;
+                Some(h.to_owned())
+            }
+            #[inline(always)]
+            fn size_hint(&self) -> (usize, Option<usize>) { (self.rem, Some(self.rem)) }
+        }
+        impl ExactSizeIterator for ExactListIter<'_> {
+            #[inline(always)]
+            fn len(&self) -> usize { self.rem }
+        }
+        let mut len = 0usize;
+        let mut c = l.borrow();
+        while let Some((_, t)) = c.uncons() {
+            len += 1;
+            c = t;
+        }
+        Ok(Obj::array_of(ExactListIter { rem: len, cur: l.borrow() }))
     }
 }
 crate::prim! {

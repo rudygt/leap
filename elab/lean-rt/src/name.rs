@@ -75,10 +75,92 @@ pub fn hash(n: Ref<'_, Name>) -> u64 {
     if n.is_scalar() { 1723 } else { n.erase().scalar_field::<u64>(2, 0) }
 }
 
+/// Lean's `Name.hash` on an erased `Name` reference without shape validation.
+#[inline(always)]
+pub fn hash_any(n: Ref<'_>) -> u64 {
+    if n.is_scalar() { 1723 } else { n.scalar_field::<u64>(2, 0) }
+}
+
+/// Lean's `Name.beq` on erased `Name` references without shape validation.
+#[inline(always)]
+pub fn eq_any(a: Ref<'_>, b: Ref<'_>) -> bool {
+    if a.same(b) { return true; }
+    if a.is_scalar() || b.is_scalar() { return false; }
+    if a.scalar_field::<u64>(2, 0) != b.scalar_field::<u64>(2, 0) { return false; }
+    eq_any_same_hash(a, b)
+}
+
+#[inline(never)]
+fn eq_any_same_hash(mut a: Ref<'_>, mut b: Ref<'_>) -> bool {
+    loop {
+        let ta = a.obj_tag();
+        if ta != b.obj_tag() { return false; }
+        match ta {
+            1 => {
+                let (sa, sb) = (a.field(1), b.field(1));
+                if !sa.same(sb) && sa.str().as_bytes() != sb.str().as_bytes() { return false; }
+            }
+            2 => {
+                let (na, nb) = (a.field(1), b.field(1));
+                if !na.same(nb) {
+                    if na.is_scalar() && nb.is_scalar() {
+                        if na.unbox() != nb.unbox() { return false; }
+                    } else if !na.downcast::<Nat>().expect("a Nat").eq(nb.downcast::<Nat>().expect("a Nat")) {
+                        return false;
+                    }
+                }
+            }
+            _ => return false,
+        }
+        (a, b) = (a.field(0), b.field(0));
+        if a.same(b) { return true; }
+        if a.is_scalar() || b.is_scalar() || a.scalar_field::<u64>(2, 0) != b.scalar_field::<u64>(2, 0) {
+            return false;
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn quick_cmp_any_same_hash(mut a: Ref<'_>, mut b: Ref<'_>) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    loop {
+        if a.same(b) { return Equal; }
+        if a.is_scalar() { return Less; }
+        if b.is_scalar() { return Greater; }
+        let (ta, tb) = (a.obj_tag(), b.obj_tag());
+        let cmp = match (ta, tb) {
+            (2, 1) => return Less,
+            (1, 2) => return Greater,
+            (1, 1) => {
+                let (sa, sb) = (a.field(1), b.field(1));
+                if sa.same(sb) { Equal } else { sa.str().as_bytes().cmp(sb.str().as_bytes()) }
+            }
+            (2, 2) => {
+                let (na, nb) = (a.field(1), b.field(1));
+                if na.same(nb) {
+                    Equal
+                } else if na.is_scalar() && nb.is_scalar() {
+                    na.unbox().cmp(&nb.unbox())
+                } else {
+                    nat_cmp(na.downcast::<Nat>().expect("a Nat"), nb.downcast::<Nat>().expect("a Nat"))
+                }
+            }
+            _ => unreachable!("a Lean.Name"),
+        };
+        if cmp != Equal { return cmp; }
+        (a, b) = (a.field(0), b.field(0));
+    }
+}
+
 /// Lean's `Name.quickCmp`: hash first, then components from the last component to the prefix.
 #[inline(always)]
 pub fn name_quick_cmp(a: Ref<'_>, b: Ref<'_>) -> std::cmp::Ordering {
-    quick_cmp(a.downcast::<Name>().expect("a Lean.Name"), b.downcast::<Name>().expect("a Lean.Name"))
+    use std::cmp::Ordering::*;
+    if a.same(b) { return Equal; }
+    let cmp = hash_any(a).cmp(&hash_any(b));
+    if cmp != Equal { return cmp; }
+    quick_cmp_any_same_hash(a, b)
 }
 
 /// Lean's `Name.beq`.
@@ -315,6 +397,29 @@ impl From<&NameRef<'_>> for NameKey {
     #[inline(always)]
     fn from(r: &NameRef<'_>) -> Self {
         NameKey::of(r.0)
+    }
+}
+
+/// Borrowed erased lookup key for [`NameMap`] and [`NameSet`] with zero RC traffic and no shape walk.
+#[derive(Clone, Copy)]
+pub struct AnyNameRef<'a>(pub Ref<'a>);
+impl Hash for AnyNameRef<'_> {
+    #[inline(always)]
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        h.write_u64(hash_any(self.0))
+    }
+}
+impl PartialEq for AnyNameRef<'_> {
+    #[inline(always)]
+    fn eq(&self, o: &Self) -> bool {
+        eq_any(self.0, o.0)
+    }
+}
+impl Eq for AnyNameRef<'_> {}
+impl hashbrown::Equivalent<NameKey> for AnyNameRef<'_> {
+    #[inline(always)]
+    fn equivalent(&self, key: &NameKey) -> bool {
+        eq_any(self.0, key.0.borrow().erase())
     }
 }
 

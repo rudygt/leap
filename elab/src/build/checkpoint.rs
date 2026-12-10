@@ -271,7 +271,7 @@ fn restore_artifact_with_trust(
     }).expect("checkpoint imports use the kernel")
         .unwrap_or_else(|e| panic!("{module}: installing its kernel section: {e}"));
     if is_zygote {
-        meta.kernel_replayed.push((native.clone(), at.clone()));
+        meta.kernel_replayed.push((native.clone(), at.clone(), from_user_cache));
     }
     meta.root_kernels.sources.imported.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at));
     if meta.root_kernels.sources.partial_axioms.len() == prev_partial_axioms {
@@ -990,9 +990,17 @@ impl<'a> Zygote<'a> {
         }
     }
 
+    /// Whether any asynchronous restage (`kernel`, `simp`, or `inst`) is already running.
+    /// Keeping at most one restage in flight bounds temporary anon + file memory spikes during peak lane concurrency.
+    fn any_restage_in_flight(&self) -> bool {
+        self.pending_kernel_restage.is_some()
+            || self.pending_simp_restage.is_some()
+            || self.pending_inst_restage.is_some()
+    }
+
     /// Start an asynchronous helper child to merge `simp_sets` + `simp_data` into `simp-N.bin` off the dispatch path.
     fn restage_simp(&mut self) -> bool {
-        if self.pending_simp_restage.is_some() { return false; }
+        if self.any_restage_in_flight() { return false; }
         let added = self.cx.e.m.info.added_simp_thms();
         if added < simp_restage_threshold() { return false; }
         self.simp_restages += 1;
@@ -1002,6 +1010,7 @@ impl<'a> Zygote<'a> {
         self.cx.e.m.info.begin_async_restage_simp();
         match leap_sys::process::fork_child_pidfd("simp-restage") {
             Ok(None) => {
+                crate::kernel::worker::allocator_after_fork();
                 crate::build::recovery::yield_to_zygote();
                 let code = match self.cx.e.m.info.write_restage_simp(&path) {
                     Ok(_) => 0,
@@ -1023,7 +1032,7 @@ impl<'a> Zygote<'a> {
 
     /// Start an asynchronous helper child to merge `inst_trie` into `inst-N.bin` off the dispatch path.
     fn restage_inst(&mut self) -> bool {
-        if self.pending_inst_restage.is_some() { return false; }
+        if self.any_restage_in_flight() { return false; }
         let added = self.cx.e.m.info.added_inst_trie_nodes();
         if added < inst_restage_threshold() { return false; }
         self.inst_restages += 1;
@@ -1033,6 +1042,7 @@ impl<'a> Zygote<'a> {
         self.cx.e.m.info.begin_async_restage_inst();
         match leap_sys::process::fork_child_pidfd("inst-restage") {
             Ok(None) => {
+                crate::kernel::worker::allocator_after_fork();
                 crate::build::recovery::yield_to_zygote();
                 let code = match self.cx.e.m.info.write_restage_inst(&path) {
                     Ok(_) => 0,
@@ -1055,7 +1065,7 @@ impl<'a> Zygote<'a> {
     /// Kick off an asynchronous kernel image write inside the base kernel worker once `replayed >= threshold`
     /// and no earlier retired kernel worker is still alive (keeping peak kernel memory bounded).
     fn restage_kernel(&mut self, remaining: usize) {
-        if self.pending_kernel_restage.is_some() { return; }
+        if self.any_restage_in_flight() { return; }
         let Some(threshold) = restage_threshold(remaining) else { return };
         let Some(kernel) = self.cx.e.m.kernel.as_mut() else { return };
         if kernel.has_retired_alive() { return; }
@@ -1334,14 +1344,26 @@ impl<'a> Zygote<'a> {
         if frozen_count < self.cx.e.m.kernel_replayed.len()
             && let Some(module_k) = self.lane_module[lane]
         {
-            let imports: rustc_hash::FxHashSet<u32> = self.cx.e.m.modules.as_ref()
-                .expect("the build's modules")
-                .import_indices(module_k as u32)
-                .into_iter()
-                .collect();
-            for (native, at) in &self.cx.e.m.kernel_replayed[frozen_count..] {
-                if imports.contains(&native.index) {
-                    self.cx.e.m.kernel_lane_extra.push((native.clone(), at.clone()));
+            // Because `kernel_replayed[..frozen_count]` is downward-closed under imports, every transitive import of
+            // `module_k` in `kernel_replayed[frozen_count..]` is reachable from `module_k` within that tail alone.
+            let tail = &self.cx.e.m.kernel_replayed[frozen_count..];
+            let tail_set: rustc_hash::FxHashSet<usize> = tail.iter().map(|(n, _, _)| n.index as usize).collect();
+            let mut needed = rustc_hash::FxHashSet::default();
+            let mut stack: Vec<usize> = self.lane.imports[module_k].iter().copied().filter(|j| tail_set.contains(j)).collect();
+            while let Some(j) = stack.pop() {
+                if needed.insert(j as u32) {
+                    for &dep in &self.lane.imports[j] {
+                        if tail_set.contains(&dep) && !needed.contains(&(dep as u32)) {
+                            stack.push(dep);
+                        }
+                    }
+                }
+            }
+            if !needed.is_empty() {
+                for (native, at, from_cache) in tail {
+                    if needed.contains(&native.index) {
+                        self.cx.e.m.kernel_lane_extra.push((native.clone(), at.clone(), *from_cache));
+                    }
                 }
             }
         }

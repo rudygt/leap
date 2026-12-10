@@ -320,6 +320,7 @@ impl State {
             pop_check: n_pop_check,
             cell_context: std::cell::Cell::new(&ESCAPED_CONTEXT),
             addr_uses: crate::obj::addr_uses_cell(),
+            impure: crate::obj::impure_epoch_cell(),
         });
         Box::new(State { ctx, tables, libraries: Vec::new(), modules: Vec::new(), by_index: Default::default(), by_table: Default::default(), trap: None, pending: Default::default(), pending_named: Default::default(), by_decl: Default::default(), newly_resolved: Vec::new(), lane_mode: false, inherited: None, lane_tables: Default::default(), lane_by_table: Default::default() })
     }
@@ -767,6 +768,16 @@ impl<H: Host> Rt<H> {
         table[i + 3] = 1;
     }
 
+    /// Cache the callee's arity in bits 32..47 of `slot[1]` for inline `Pap`.
+    pub(crate) fn cache_pap_arity(&mut self, slot: usize, arity: usize) {
+        if arity > 0 && arity <= 0xffff {
+            let (table, i, _) = self.slot_table_mut(slot);
+            if ((table[i + 1] >> 32) & 0xffff) == 0 {
+                table[i + 1] |= (arity as u64) << 32;
+            }
+        }
+    }
+
     /// Mark the slot at `slot` as having run its stub once, and optionally as calling a primitive ([`PRIM_BIT`]).
     pub(crate) fn mark_slot_ran(&mut self, slot: usize, is_prim: bool) {
         let (table, i, _) = self.slot_table_mut(slot);
@@ -950,7 +961,7 @@ impl<H: Host> Rt<H> {
         for m in &mut st.modules {
             let (d, table) = (m.desc, &mut m.table);
             for k in 0..d.nslots() {
-                let w = table[SLOT_WORDS * k + 1] & !PRIM_BIT;
+                let w = table[SLOT_WORDS * k + 1] & 0xffff_ffff;
                 if w == 0 { continue; }
                 table[SLOT_WORDS * k] = self.fns[w as usize - 1].native.map_or(d.slot_stub(k), NativeFn::direct);
             }

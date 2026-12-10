@@ -493,3 +493,5 @@ Lean.Meta.LazyDiscrTree.createModuleDiscrTree as lazy_discr_create_module_tree
 Lean.Meta.LazyDiscrTree.Cache.empty as lazy_discr_cache_empty
 Lean.Meta.LazyDiscrTree.instInhabitedPreDiscrTree as lazy_discr_pre_empty
 Lean.Meta.LibrarySearch.droppedKeys as library_search_dropped_keys
+Lean.Compiler.LCNF.Code.inferType as lcnf_code_infer_type
+Lean.Compiler.LCNF.mkForallParams as lcnf_mk_forall_params

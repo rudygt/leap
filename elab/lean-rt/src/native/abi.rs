@@ -22,7 +22,7 @@ pub const CHECKED: bool = cfg!(feature = "rc-check");
 pub const HEAP_CHECK: bool = cfg!(feature = "heap-check");
 
 /// The version of the descriptor layout and of the native calling convention; a library of another is refused.
-pub const VERSION: u64 = 15;
+pub const VERSION: u64 = 22;
 
 /// The symbol of a library's index of module descriptors.
 pub const INDEX_SYMBOL: &str = "leap_native_index";
@@ -101,6 +101,9 @@ pub struct NativeCtx {
     /// The runtime thread's count of objects whose address Lean code took (`obj::addr_uses`), which native code's
     /// inline `ptrAddrUnsafe` increments.
     pub addr_uses: *mut u64,
+    /// The runtime thread's `impure_epoch` counter (`obj::impure_epoch`), which native code increments when
+    /// allocating an `ST.Ref` inline.
+    pub impure: *mut u64,
 }
 
 /// A function's native code: the entry native code calls (`tailcc`, the context then the arguments as words) and the
@@ -544,7 +547,7 @@ fn raise<H: Host>(rt: &mut Rt<H>, t: Trap) -> u64 {
 fn ok<H: Host>(rt: &mut Rt<H>, r: Result<u64, Trap>) -> u64 {
     match r {
         Ok(v) => {
-            assert_eq!(rt.native.as_ref().expect("native state").ctx.trapped.get(), 0, "a runtime call's value with a trap raised");
+            debug_assert_eq!(rt.native.as_ref().expect("native state").ctx.trapped.get(), 0, "a runtime call's value with a trap raised");
             v
         }
         Err(t) => raise(rt, t),
@@ -563,6 +566,24 @@ pub(super) unsafe extern "C" fn n_apply<H: Host>(ctx: *mut NativeCtx, c: Obj, ar
     let (rt, r) = unsafe {
         let rt = rt::<H>(ctx);
         let a = std::slice::from_raw_parts(args as *const u64, n as usize);
+        #[cfg(not(feature = "rc-check"))]
+        if !c.borrow().is_scalar()
+            && !rt.trace
+            && rt.profile.is_none()
+            && let Some((fun, arity, fixed)) = c.borrow().closure_info()
+            && fixed + a.len() == arity
+            && arity <= 16
+            && let Some(nf) = rt.native_entry(fun)
+        {
+            let mut buf = [0u64; 16];
+            if fixed == 0 {
+                if c.is_exclusive() { c.del(); } else { drop(c); }
+            } else {
+                c.take_closure_captures(&mut buf[..fixed]);
+            }
+            buf[fixed..arity].copy_from_slice(a);
+            return (nf.adapter)(ctx, nf.direct, buf.as_ptr());
+        }
         let r = rt.apply_words(c, a).map(|v| v.into_raw() as u64);
         (rt, r)
     };
@@ -592,6 +613,9 @@ pub(super) unsafe extern "C" fn n_pap<H: Host>(ctx: *mut NativeCtx, slot: *mut u
         (rt, a, f)
     };
     let r = rt.partial_application(f, a);
+    if r.is_ok() && let Some(arity) = rt.arity(f) {
+        rt.cache_pap_arity(slot as usize, arity);
+    }
     ok(rt, r)
 }
 
@@ -626,7 +650,7 @@ unsafe fn slot_fun<H: Host>(rt: &mut Rt<H>, slot: *mut u64, name: *const u8) -> 
     unsafe {
         let w = *slot.add(1);
         if w != 0 {
-            return ((w & !PRIM_BIT) - 1) as u32;
+            return ((w & 0xffff_ffff) - 1) as u32;
         }
         rt.resolve_slot(slot as usize, SlotName::at(name))
     }

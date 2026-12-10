@@ -1382,6 +1382,9 @@ fn boxed_function<C: Core>(rt: &mut Rt<MetaHost<C>>, f: u32) -> lean_rt::interp:
     let needs_boxed = head.params.len() > 16 || (!head.params.is_empty() && (scalar(&head.ret) || head.is_extern()
         || head.params.iter().any(|p| p.borrow || scalar(&p.ty) || p.ty == lean_rt::ir::Ty::Void)));
     if !needs_boxed {
+        if !rt.host.exts.resolved_ir.contains_key(&f) {
+            rt.host.boxed_fn_cache.insert(f, f);
+        }
         return Ok(f);
     }
     let boxed = lean_rt::name::mk_str(rt.fns[f as usize].name.to_owned(), "_boxed");
@@ -1667,45 +1670,11 @@ fn prune_region_packs(dir: &std::path::Path, keep_stem: &str, max_packs: usize) 
     }
 }
 
-fn prepare_startup_pack(roots: &[String]) -> bool {
+/// Compute the region-pack key and write `<cache_dir>/region-packs/<stem>.{pack,idx}` if missing.
+fn write_startup_pack_if_missing(raw: Vec<([u8; 32], std::path::PathBuf, usize, usize)>, max_threads: usize) -> Option<([u8; 32], std::path::PathBuf, std::path::PathBuf)> {
     use std::io::Write;
     use std::os::unix::fs::FileExt;
-    if std::env::var_os("LEAP_NO_REGION_PACK").is_some() { return false; }
-    // Only pack when building enough modules that lane forking amortizes the pack (skip native.sh, lakefile, 1-2 file builds).
-    if !is_multi_module_build() { return false; }
-    let toolchain = toolchain_set();
-    let complete = toolchain.as_ref().is_some_and(|t| t.contains_key("LeapMeta"));
-    let mut raw: Vec<([u8; 32], std::path::PathBuf, usize, usize)> = Vec::new();
-    let mut seen_hashes = rustc_hash::FxHashSet::default();
-    let mut mod_count = 0usize;
-    DEPENDENCY_IMAGES.with(|deps| {
-        let deps = deps.borrow();
-        let mut seen = rustc_hash::FxHashSet::default();
-        let mut stack: Vec<String> = roots.to_vec();
-        while let Some(name) = stack.pop() {
-            if !seen.insert(name.clone()) { continue; }
-            let d = deps.get(&name).or_else(|| toolchain.as_ref().and_then(|t| t.get(&name)));
-            let Some(d) = d else { continue };
-            mod_count += 1;
-            for imp in &d.header.direct {
-                if !seen.contains(&imp.module) { stack.push(imp.module.clone()); }
-            }
-            for sec in [crate::artifact::Section::Entries, crate::artifact::Section::ColdEntries, crate::artifact::Section::Ir] {
-                if sec == crate::artifact::Section::ColdEntries && !d.directory.has_section(sec) { continue; }
-                if sec == crate::artifact::Section::Ir {
-                    let want_ir = complete || toolchain.as_ref().is_some_and(|t| t.contains_key(&name)) || !toolchain_module(&name);
-                    if !want_ir || !d.directory.has_section(sec) { continue; }
-                }
-                if let Ok((off, len, hash)) = d.directory.place(sec)
-                    && len >= 96
-                    && seen_hashes.insert(hash)
-                {
-                    raw.push((hash, d.path.clone(), off, len));
-                }
-            }
-        }
-    });
-    if mod_count < 32 || raw.is_empty() { return false; }
+    let mut raw = raw;
     raw.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let mut h = blake3::Hasher::new();
     h.update(REGION_PACK_MAGIC);
@@ -1716,32 +1685,14 @@ fn prepare_startup_pack(roots: &[String]) -> bool {
         h.update(&(*len as u64).to_le_bytes());
     }
     let key = *h.finalize().as_bytes();
-    if STARTUP_PACK.with(|cell| cell.borrow().as_ref().is_some_and(|p| p.key == key)) {
-        return true;
-    }
-    if STARTUP_PACK.with(|cell| cell.borrow().is_some()) {
-        return false;
-    }
     let dir = cache_dir().join("region-packs");
     let _ = std::fs::create_dir_all(&dir);
     let stem = lean_rt::native::hex(&key[..16]);
     let pack_path = dir.join(format!("{stem}.pack"));
     let idx_path = dir.join(format!("{stem}.idx"));
-    let try_load = || -> Option<StartupPack> {
-        let idx_bytes = std::fs::read(&idx_path).ok()?;
-        let (stored_key, pack_len, entries): ([u8; 32], usize, Vec<([u8; 32], PackedSection)>) = bincode::deserialize(&idx_bytes).ok()?;
-        if stored_key != key || pack_len == 0 { return None; }
-        let file = std::fs::File::open(&pack_path).ok()?;
-        if file.metadata().ok()?.len() as usize != pack_len { return None; }
-        let base = lean_rt::region::map_pack_readonly(&file, STARTUP_PACK_BASE, pack_len).ok()?;
-        let _ = file.set_modified(std::time::SystemTime::now());
-        Some(StartupPack { key, base, entries: entries.into_iter().collect() })
-    };
-    if let Some(pack) = try_load() {
-        STARTUP_PACK.with(|cell| *cell.borrow_mut() = Some(pack));
-        return true;
+    if pack_path.is_file() && idx_path.is_file() {
+        return Some((key, pack_path, idx_path));
     }
-    // Build the packed file: assign page-aligned offsets, relocate each immutable section in parallel, stream to disk.
     let mut planned: Vec<([u8; 32], std::path::PathBuf, usize, usize, usize)> = Vec::with_capacity(raw.len());
     let mut cursor = 0usize;
     for (hash, path, off, len) in raw {
@@ -1750,14 +1701,14 @@ fn prepare_startup_pack(roots: &[String]) -> bool {
     }
     let pack_tmp = dir.join(format!("{stem}.pack.tmp.{}", std::process::id()));
     let idx_tmp = dir.join(format!("{stem}.idx.tmp.{}", std::process::id()));
-    let Ok(out_file) = std::fs::File::create(&pack_tmp) else { return false; };
+    let out_file = std::fs::File::create(&pack_tmp).ok()?;
     let mut writer = std::io::BufWriter::with_capacity(4 << 20, out_file);
     let mut entries: Vec<([u8; 32], PackedSection)> = Vec::with_capacity(planned.len());
     let mut written = 0usize;
     let zeros = [0u8; 4096];
     const CHUNK: usize = 256;
     for chunk in planned.chunks(CHUNK) {
-        let prepared = crate::build::par::map(chunk, |(hash, path, off, len, pack_off)| {
+        let prepared = crate::build::par::map_with_threads(chunk, max_threads, |(hash, path, off, len, pack_off)| {
             let file = std::fs::File::open(path).ok()?;
             let mut buf = vec![0u8; *len];
             file.read_exact_at(&mut buf, *off as u64).ok()?;
@@ -1770,16 +1721,16 @@ fn prepare_startup_pack(roots: &[String]) -> bool {
                 let mut gap = pack_off - written;
                 while gap > 0 {
                     let step = gap.min(zeros.len());
-                    if writer.write_all(&zeros[..step]).is_err() { let _ = std::fs::remove_file(&pack_tmp); return false; }
+                    if writer.write_all(&zeros[..step]).is_err() { let _ = std::fs::remove_file(&pack_tmp); return None; }
                     gap -= step;
                 }
                 written = pack_off;
             }
-            if writer.write_all(&buf).is_err() { let _ = std::fs::remove_file(&pack_tmp); return false; }
+            if writer.write_all(&buf).is_err() { let _ = std::fs::remove_file(&pack_tmp); return None; }
             written += buf.len();
             let aligned = buf.len().next_multiple_of(4096);
             if aligned > buf.len() {
-                if writer.write_all(&zeros[..aligned - buf.len()]).is_err() { let _ = std::fs::remove_file(&pack_tmp); return false; }
+                if writer.write_all(&zeros[..aligned - buf.len()]).is_err() { let _ = std::fs::remove_file(&pack_tmp); return None; }
                 written += aligned - buf.len();
             }
             entries.push((hash, PackedSection { offset: pack_off, size: buf.len(), root_rel, parts_rel }));
@@ -1787,12 +1738,12 @@ fn prepare_startup_pack(roots: &[String]) -> bool {
     }
     if written == 0 || writer.flush().is_err() {
         let _ = std::fs::remove_file(&pack_tmp);
-        return false;
+        return None;
     }
     drop(writer);
     if std::fs::rename(&pack_tmp, &pack_path).is_err() {
         let _ = std::fs::remove_file(&pack_tmp);
-        return false;
+        return None;
     }
     if let Ok(idx_bytes) = bincode::serialize(&(key, written, &entries))
         && std::fs::write(&idx_tmp, idx_bytes).is_ok()
@@ -1802,6 +1753,114 @@ fn prepare_startup_pack(roots: &[String]) -> bool {
         let _ = std::fs::remove_file(&idx_tmp);
     }
     prune_region_packs(&dir, &stem, 2);
+    Some((key, pack_path, idx_path))
+}
+
+/// Pre-build the startup region pack on disk for a toolchain dependency set while the resolver runs.
+pub fn prewarm_startup_pack_from_set(set: &crate::build::deps::DependencySet) {
+    if std::env::var_os("LEAP_NO_REGION_PACK").is_some() || set.modules.len() < 32 {
+        return;
+    }
+    let mut raw: Vec<([u8; 32], std::path::PathBuf, usize, usize)> = Vec::new();
+    let mut seen_hashes = rustc_hash::FxHashSet::default();
+    for m in &set.modules {
+        for sec in [crate::artifact::Section::Entries, crate::artifact::Section::ColdEntries, crate::artifact::Section::Ir] {
+            if !m.directory.has_section(sec) { continue; }
+            if let Ok((off, len, hash)) = m.directory.place(sec)
+                && len >= 96
+                && seen_hashes.insert(hash)
+            {
+                raw.push((hash, m.path.clone(), off, len));
+            }
+        }
+    }
+    if raw.is_empty() { return; }
+    let _ = write_startup_pack_if_missing(raw, 4);
+}
+
+fn prepare_startup_pack(roots: &[String]) -> bool {
+    if std::env::var_os("LEAP_NO_REGION_PACK").is_some() { return false; }
+    // Only pack when building enough modules that lane forking amortizes the pack (skip native.sh, lakefile, 1-2 file builds).
+    if !is_multi_module_build() { return false; }
+    let toolchain = toolchain_set();
+    let complete = toolchain.as_ref().is_some_and(|t| t.contains_key("LeapMeta"));
+    let mut raw: Vec<([u8; 32], std::path::PathBuf, usize, usize)> = Vec::new();
+    let mut seen_hashes = rustc_hash::FxHashSet::default();
+    let mut mod_count = 0usize;
+    // When every root is in the complete toolchain set, pack the whole toolchain set so every project on this
+    // Lean version shares one pack and hits `prewarm_startup_pack_from_set` directly.
+    let use_full_toolchain = toolchain.as_ref().is_some_and(|t| {
+        complete && t.len() >= 32 && roots.iter().all(|r| t.contains_key(r))
+    });
+    if use_full_toolchain {
+        let t = toolchain.as_ref().expect("complete toolchain set");
+        mod_count = t.len();
+        for d in t.values() {
+            for sec in [crate::artifact::Section::Entries, crate::artifact::Section::ColdEntries, crate::artifact::Section::Ir] {
+                if !d.directory.has_section(sec) { continue; }
+                if let Ok((off, len, hash)) = d.directory.place(sec)
+                    && len >= 96
+                    && seen_hashes.insert(hash)
+                {
+                    raw.push((hash, d.path.clone(), off, len));
+                }
+            }
+        }
+    } else {
+        DEPENDENCY_IMAGES.with(|deps| {
+            let deps = deps.borrow();
+            let mut seen = rustc_hash::FxHashSet::default();
+            let mut stack: Vec<String> = roots.to_vec();
+            while let Some(name) = stack.pop() {
+                if !seen.insert(name.clone()) { continue; }
+                let d = deps.get(&name).or_else(|| toolchain.as_ref().and_then(|t| t.get(&name)));
+                let Some(d) = d else { continue };
+                mod_count += 1;
+                for imp in &d.header.direct {
+                    if !seen.contains(&imp.module) { stack.push(imp.module.clone()); }
+                }
+                for sec in [crate::artifact::Section::Entries, crate::artifact::Section::ColdEntries, crate::artifact::Section::Ir] {
+                    if sec == crate::artifact::Section::ColdEntries && !d.directory.has_section(sec) { continue; }
+                    if sec == crate::artifact::Section::Ir {
+                        let want_ir = complete || toolchain.as_ref().is_some_and(|t| t.contains_key(&name)) || !toolchain_module(&name);
+                        if !want_ir || !d.directory.has_section(sec) { continue; }
+                    }
+                    if let Ok((off, len, hash)) = d.directory.place(sec)
+                        && len >= 96
+                        && seen_hashes.insert(hash)
+                    {
+                        raw.push((hash, d.path.clone(), off, len));
+                    }
+                }
+            }
+        });
+    }
+    if mod_count < 32 || raw.is_empty() { return false; }
+    if STARTUP_PACK.with(|cell| cell.borrow().is_some()) {
+        // Compute key only if needed to check match.
+        raw.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut h = blake3::Hasher::new();
+        h.update(REGION_PACK_MAGIC);
+        h.update(lean_rt::region::lean_version().as_bytes());
+        h.update(&STARTUP_PACK_BASE.to_le_bytes());
+        for (hash, _, _, len) in &raw {
+            h.update(hash);
+            h.update(&(*len as u64).to_le_bytes());
+        }
+        let key = *h.finalize().as_bytes();
+        return STARTUP_PACK.with(|cell| cell.borrow().as_ref().is_some_and(|p| p.key == key));
+    }
+    let Some((key, pack_path, idx_path)) = write_startup_pack_if_missing(raw, 16) else { return false; };
+    let try_load = || -> Option<StartupPack> {
+        let idx_bytes = std::fs::read(&idx_path).ok()?;
+        let (stored_key, pack_len, entries): ([u8; 32], usize, Vec<([u8; 32], PackedSection)>) = bincode::deserialize(&idx_bytes).ok()?;
+        if stored_key != key || pack_len == 0 { return None; }
+        let file = std::fs::File::open(&pack_path).ok()?;
+        if file.metadata().ok()?.len() as usize != pack_len { return None; }
+        let base = lean_rt::region::map_pack_readonly(&file, STARTUP_PACK_BASE, pack_len).ok()?;
+        let _ = file.set_modified(std::time::SystemTime::now());
+        Some(StartupPack { key, base, entries: entries.into_iter().collect() })
+    };
     if let Some(pack) = try_load() {
         STARTUP_PACK.with(|cell| *cell.borrow_mut() = Some(pack));
         return true;
