@@ -37,7 +37,9 @@ Thread ids are `thread:delegated-task:command%3Amcp%3A<parent>%3Adelegate-task%3
 | Prover 1c — pair 1; pushback to wave 1 | pi boundless/deepseek-v4.1-flash, thinking high | `5eba6058…/752ed2ad-4113-42d1-a9be-f4273344924a` | `bx_mgthscch` (xlarge) |
 | Prover 1d — pair 1, second prover; pushback to wave 1 | pi boundless/deepseek-v4.1-flash, thinking high | `4ac907e3…/b40ea810-3dfe-4ddf-a904-377450343618` | `bx_mgthscch` (xlarge) |
 | Prover 2c — pair 2, second prover; pushback to Writer 2 | pi boundless/deepseek-v4.1-flash, thinking high | `4ac907e3…/9f217f4c-136e-468f-b4b0-71abcca1dc47` | `bx_zux2amrd` (xlarge) |
-| EnginePhysCore engineer — failing slices, then evaluator terms/names inductions (Gregor, 12-10) | codex gpt-6.2-sol, reasoning high | `e13cf324…/7887ed78-b93a-422d-81e1-cc94e1a41ed7` | `bx_3mfwe74v` (xlarge) |
+| Prover 1s — pair 1, hard items; run by wave 1 | codex gpt-6.2-sol, reasoning high | `4ac907e3…/0db2e630-fd9c-4d33-a923-1bb25cc79b32` | `bx_269d8cbg` (xlarge) |
+| Host refinement owner (solo: SimpleHost rules, pure step, Host/Refinement) | antigravity-3 gemini-4-neon, thought high | `4ac907e3…/00594924-ea8a-4c2b-b7b4-e235fe203a27` | `bx_99d5rttr` (xlarge) |
+| Sol engineer — pair 2's permanent strong prover, run by Writer 2 (Gregor, 12-10) | codex gpt-6.2-sol, reasoning high | `e13cf324…/7887ed78-b93a-422d-81e1-cc94e1a41ed7` | `bx_3mfwe74v` (xlarge) |
 | W3 (extraction, host generator, gates) | Claude | `46c6e8ad…/9963b1db-b438-4f26-a2aa-9b0ec7e94696` | `bx_uuagwf4u`, `bx_by5gqtzm` |
 | Lead (kernel speed on leap entry points) | Claude Opus 5.5 | `46c6e8ad…/92aa38f9-ba2b-4998-9351-c6708e810dca` | `bx_fugsrjxd` |
 
@@ -103,6 +105,8 @@ The reviewers decide technical questions jointly: each derives independently, th
 - Kernel trains on main: both final ACCEPTs plus an A/B with `verdict: pass` at the exact SHA (instructions:u 0.1%, median RSS 3%; wall recorded, and gated for parallelism changes).
 - Flags are prefixed by stream (`2a-`, `2b-`, `1c-p-`). A change to a signed interface is flagged to both reviewers before anyone builds on it.
 - Don't let workers idle waiting for reviews: they fold findings in later and move on to the next item.
+- Usage limits (Gregor, 12-10): when a thread hits a provider usage limit, never switch its model or replace it with another worker (that spreads the limit); it waits and resumes when the limit resets.
+- Topology from 12-10 (Gregor approved): pair 1 = Wave 1 + DeepSeek 1c/1d + Sol 1s; pair 2 = Writer 2 + DeepSeek 2b/2c + the Sol engineer as permanent strong prover; a solo Neon worker owns the host refinement (SimpleHost rules, pure step, `Host/Refinement.lean`). DeepSeek takes repairs and mechanical items, Sol the hard items as larger pieces.
 - Writers command their prover teams (Gregor, 12-10): each writer starts its provers' turns, sets their queues and takes their reports. The coordinator stays out of the prover loop and hears from writers only cross-pair blockers, VM/memory, reviewer or kernel-train sequencing, items for Gregor, and a daily net `sorry` count per pair. Prover-level progress is not relayed to Gregor.
 - Re-pin breakage is repaired, not reopened (Gregor, 12-10): a proof a re-pin breaks is fixed minimally from its old body. Reopening as `sorry` is only for a changed statement, and the `sorry`'s docstring then names the commit holding the old body (`old proof: <sha>:<file>`), so the prover starts from it. (Since 12-09, 92 reopen commits had replaced about 535 proof bodies with `sorry`.)
 - Workers never run commands that need Gregor's approval: no `eval`, `kill`, pid-file polling loops or other shell constructs the safety check can't read. Wait with `t3_background_wait` or the remote-run inbox, and check state with plain single commands.
