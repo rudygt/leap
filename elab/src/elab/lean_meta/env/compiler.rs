@@ -68,6 +68,15 @@ pub(super) struct Entries {
 }
 
 impl Entries {
+    pub(super) fn freeze_base(&mut self) {
+        self.by_array.freeze_base();
+        self.mod_key = None;
+        let old_arrays = std::mem::take(&mut self.arrays);
+        let old_by_mod = std::mem::take(&mut self.by_mod);
+        let old_memo = std::mem::replace(&mut self.imported_memo, CompilerMemo::default());
+        std::mem::forget((old_arrays, old_by_mod, old_memo));
+    }
+
     pub(super) fn layer_for_lane(&mut self) {
         self.by_array.layer_for_lane();
         self.mod_key = None;

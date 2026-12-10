@@ -3031,6 +3031,32 @@ pub fn freeze_for_fork<C: Core>(e: &mut Elab<C>) {
     }
 }
 
+pub fn layer_for_zygote<C: Core>(e: &mut Elab<C>) {
+    Meta::<C>::rebox_for_lane();
+    TERM_ELAB_KINDS.with(|m| {
+        let fresh = m.borrow().clone();
+        let old = m.replace(fresh);
+        std::mem::forget(old);
+    });
+    TERM_ELAB_KIND_CACHE.with(|m| {
+        let old = std::mem::take(&mut *m.borrow_mut());
+        std::mem::forget(old);
+    });
+    e.m.st().names.freeze_base();
+    e.m.st().lv.layer_for_lane();
+    e.m.st().ex.freeze_base();
+    if let Some(mut meta) = Meta::<C>::enter(e) {
+        meta.rt.layer_for_zygote();
+        meta.rt.host.parsing.layer_for_lane();
+        meta.rt.host.names.freeze_base();
+        meta.rt.host.native_names.freeze_base();
+        reseat_meta_host_scratch(&mut meta.rt.host);
+        meta.rt.host.sync.layer_for_lane();
+        meta.rt.host.hs.freeze_base();
+        meta.rt.host.exts.freeze_base();
+    }
+}
+
 pub fn layer_for_lane<C: Core>(e: &mut Elab<C>) {
     Meta::<C>::rebox_for_lane();
     TERM_ELAB_KINDS.with(|m| {
@@ -3050,79 +3076,87 @@ pub fn layer_for_lane<C: Core>(e: &mut Elab<C>) {
         meta.rt.host.parsing.layer_for_lane();
         meta.rt.host.names.layer_for_lane();
         meta.rt.host.native_names.layer_for_lane();
+        reseat_meta_host_scratch(&mut meta.rt.host);
+        meta.rt.host.sync.layer_for_lane();
+        meta.rt.host.hs.layer_for_lane();
+        meta.rt.host.exts.layer_for_lane();
+    }
+}
+
+fn reseat_meta_host_scratch<C: Core>(host: &mut MetaHost<C>) {
         let old_pnm = std::mem::replace(
-            &mut meta.rt.host.persistent_name_memo,
+            &mut host.persistent_name_memo,
             vec![(0, crate::name::Name::ANON); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
         );
         let old_nm = std::mem::replace(
-            &mut meta.rt.host.name_memo,
+            &mut host.name_memo,
             vec![(0, crate::name::Name::ANON); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
         );
         let old_ir = std::mem::replace(
-            &mut meta.rt.host.ident_raws,
+            &mut host.ident_raws,
             vec![(0, None); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
         );
-        let old_bfc = std::mem::take(&mut meta.rt.host.boxed_fn_cache);
-        let old_ie = std::mem::take(&mut meta.rt.host.info_elaborators);
-        let old_iek = meta.rt.host.info_elaborators_key.take();
-        let old_ic = meta.rt.host.info_conv.take();
-        let old_df = meta.rt.host.diagnostic_file.take();
-        let old_ci = std::mem::take(&mut meta.rt.host.const_inits);
-        let old_fm = std::mem::take(&mut meta.rt.host.frozen_mctxs);
-        let old_gs = std::mem::take(&mut meta.rt.host.grind_simprocs);
-        let old_ov = std::mem::take(&mut meta.rt.host.overlays);
-        let old_su = meta.rt.host.smart_unfolding_cache.take();
-        let old_cs = std::mem::replace(&mut meta.rt.host.core_state, std::rc::Rc::new(std::cell::RefCell::new(None)));
-        let old_ee = std::mem::take(&mut meta.rt.host.eval_envs);
-        let old_eeh = std::mem::take(&mut meta.rt.host.eval_envs_held);
-        let old_tasks = std::mem::take(&mut meta.rt.host.tasks);
-        let old_fmarks = std::mem::take(&mut meta.rt.host.fresh_marks);
-        let old_real = std::mem::take(&mut meta.rt.host.realizing);
-        let old_fpe = std::mem::take(&mut meta.rt.host.forwarded_parser_entries);
-        let old_emd = std::mem::take(&mut meta.rt.host.expanded_macro_decls);
-        let old_rlc = std::mem::take(&mut meta.rt.host.run_lmvar_counts);
-        let old_ct = std::mem::take(&mut meta.rt.host.core_tactics);
-        let old_da = std::mem::take(&mut meta.rt.host.deprecated_args);
-        let old_ile = std::mem::take(&mut meta.rt.host.info_lasting_exprs);
-        let old_ip = meta.rt.host.info_projection.take();
-        let old_ih = std::mem::take(&mut meta.rt.host.info_history);
-        let old_rsnap = std::mem::take(&mut meta.rt.host.realization_snapshots);
-        let old_odc = meta.rt.host.option_diff_cache.take();
-        let old_srcc = meta.rt.host.simp_reducible_cfg_cache.take();
-        let old_smcc = std::mem::take(&mut meta.rt.host.simp_method_const_cache);
-        let old_pc = meta.rt.host.postponed_cache.take();
-        let old_sbc = meta.rt.host.simp_bases_cache.take();
-        let old_scc = std::mem::take(&mut meta.rt.host.simp_closest_cache);
-        let old_spbc = meta.rt.host.simproc_bases_cache.take();
-        let old_spc = std::mem::take(&mut meta.rt.host.simprocs_cache);
-        let old_scgc = meta.rt.host.simp_congr_cache.take();
-        let old_ssc = meta.rt.host.simp_state_caches.take();
-        let old_sv = meta.rt.host.section_vars.take();
-        let old_os = meta.rt.host.outer_scopes.take();
-        let old_sf = meta.rt.host.scope_frame.take();
-        let old_ms = meta.rt.host.message_scope.take();
-        let old_te = meta.rt.host.thrown_environment.take();
-        let old_fo = std::mem::take(&mut meta.rt.host.frame_options);
-        let old_kc = std::mem::take(&mut meta.rt.host.keyed_configs);
-        let old_om = std::mem::take(&mut meta.rt.host.options_memo);
-        let fresh_pi = meta.rt.host.pending_inits.clone();
-        let old_pi = std::mem::replace(&mut meta.rt.host.pending_inits, fresh_pi);
-        let fresh_iri = meta.rt.host.imported_regular_inits.clone();
-        let old_iri = std::mem::replace(&mut meta.rt.host.imported_regular_inits, fresh_iri);
-        let fresh_lp = meta.rt.host.lean_parsers.clone();
-        let old_lp = std::mem::replace(&mut meta.rt.host.lean_parsers, fresh_lp);
-        let fresh_fs = meta.rt.host.file_setup.clone();
-        let old_fs = std::mem::replace(&mut meta.rt.host.file_setup, fresh_fs);
-        let fresh_macros = meta.rt.host.macros.clone();
-        let old_macros = std::mem::replace(&mut meta.rt.host.macros, fresh_macros);
-        let fresh_tactics = meta.rt.host.tactics.clone();
-        let old_tactics = std::mem::replace(&mut meta.rt.host.tactics, fresh_tactics);
-        let fresh_cmds = meta.rt.host.commands.clone();
-        let old_cmds = std::mem::replace(&mut meta.rt.host.commands, fresh_cmds);
-        let fresh_terms = meta.rt.host.terms.clone();
-        let old_terms = std::mem::replace(&mut meta.rt.host.terms, fresh_terms);
-        let fresh_cmk = meta.rt.host.core_macro_kinds.clone();
-        let old_cmk = std::mem::replace(&mut meta.rt.host.core_macro_kinds, fresh_cmk);
+        let old_bfc = std::mem::take(&mut host.boxed_fn_cache);
+        let old_ie = std::mem::take(&mut host.info_elaborators);
+        let old_iek = host.info_elaborators_key.take();
+        let old_ic = host.info_conv.take();
+        let old_df = host.diagnostic_file.take();
+        let old_ci = std::mem::take(&mut host.const_inits);
+        let old_fm = std::mem::take(&mut host.frozen_mctxs);
+        let old_gs = std::mem::take(&mut host.grind_simprocs);
+        let old_ov = std::mem::take(&mut host.overlays);
+        let old_su = host.smart_unfolding_cache.take();
+        let old_cs = std::mem::replace(&mut host.core_state, std::rc::Rc::new(std::cell::RefCell::new(None)));
+        let old_ee = std::mem::take(&mut host.eval_envs);
+        let old_eeh = std::mem::take(&mut host.eval_envs_held);
+        let old_tasks = std::mem::take(&mut host.tasks);
+        let old_fmarks = std::mem::take(&mut host.fresh_marks);
+        let old_real = std::mem::take(&mut host.realizing);
+        let old_fpe = std::mem::take(&mut host.forwarded_parser_entries);
+        let old_emd = std::mem::take(&mut host.expanded_macro_decls);
+        let old_rlc = std::mem::take(&mut host.run_lmvar_counts);
+        let old_ct = std::mem::take(&mut host.core_tactics);
+        let old_da = std::mem::take(&mut host.deprecated_args);
+        let old_ile = std::mem::take(&mut host.info_lasting_exprs);
+        let old_ip = host.info_projection.take();
+        let old_ih = std::mem::take(&mut host.info_history);
+        let old_rsnap = std::mem::take(&mut host.realization_snapshots);
+        let old_odc = host.option_diff_cache.take();
+        let old_srcc = host.simp_reducible_cfg_cache.take();
+        let old_smcc = std::mem::take(&mut host.simp_method_const_cache);
+        let old_pc = host.postponed_cache.take();
+        let old_sbc = host.simp_bases_cache.take();
+        let old_scc = std::mem::take(&mut host.simp_closest_cache);
+        let old_spbc = host.simproc_bases_cache.take();
+        let old_spc = std::mem::take(&mut host.simprocs_cache);
+        let old_scgc = host.simp_congr_cache.take();
+        let old_ssc = host.simp_state_caches.take();
+        let old_sv = host.section_vars.take();
+        let old_os = host.outer_scopes.take();
+        let old_sf = host.scope_frame.take();
+        let old_ms = host.message_scope.take();
+        let old_te = host.thrown_environment.take();
+        let old_fo = std::mem::take(&mut host.frame_options);
+        let old_kc = std::mem::take(&mut host.keyed_configs);
+        let old_om = std::mem::take(&mut host.options_memo);
+        let fresh_pi = host.pending_inits.clone();
+        let old_pi = std::mem::replace(&mut host.pending_inits, fresh_pi);
+        let fresh_iri = host.imported_regular_inits.clone();
+        let old_iri = std::mem::replace(&mut host.imported_regular_inits, fresh_iri);
+        let fresh_lp = host.lean_parsers.clone();
+        let old_lp = std::mem::replace(&mut host.lean_parsers, fresh_lp);
+        let fresh_fs = host.file_setup.clone();
+        let old_fs = std::mem::replace(&mut host.file_setup, fresh_fs);
+        let fresh_macros = host.macros.clone();
+        let old_macros = std::mem::replace(&mut host.macros, fresh_macros);
+        let fresh_tactics = host.tactics.clone();
+        let old_tactics = std::mem::replace(&mut host.tactics, fresh_tactics);
+        let fresh_cmds = host.commands.clone();
+        let old_cmds = std::mem::replace(&mut host.commands, fresh_cmds);
+        let fresh_terms = host.terms.clone();
+        let old_terms = std::mem::replace(&mut host.terms, fresh_terms);
+        let fresh_cmk = host.core_macro_kinds.clone();
+        let old_cmk = std::mem::replace(&mut host.core_macro_kinds, fresh_cmk);
         std::mem::forget((
             old_cs, old_ee, old_eeh, old_tasks, old_fmarks, old_real, old_fpe, old_emd,
             old_rlc, old_ct, old_da, old_ile, old_ip, old_ih, old_rsnap, old_odc, old_srcc,
@@ -3131,11 +3165,8 @@ pub fn layer_for_lane<C: Core>(e: &mut Elab<C>) {
         ));
         std::mem::forget((old_pi, old_iri, old_lp, old_fs, old_macros, old_tactics, old_cmds, old_terms, old_cmk));
         std::mem::forget((old_pnm, old_nm, old_ir, old_bfc, old_ie, old_iek, old_ic, old_df, old_ci, old_fm, old_gs, old_ov, old_su));
-        meta.rt.host.sync.layer_for_lane();
-        meta.rt.host.hs.layer_for_lane();
-        meta.rt.host.exts.layer_for_lane();
-    }
 }
+
 
 pub fn begin_learning() {
     if let Some(mut meta) = Meta::<crate::meta::Meta>::enter_alone() { meta.rt.begin_learning(); }

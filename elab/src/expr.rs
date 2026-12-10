@@ -815,6 +815,7 @@ pub struct Exprs {
     pindex: std::cell::RefCell<PersistedIndex>,
     /// In a lane, the index of the terms the zygote had persisted when it forked the lane: read, never written, so
     /// the lane does not copy its pages ([`Exprs::layer_for_lane`]).
+    base_index: Option<PersistedIndex>,
     zygote_index: Option<PersistedIndex>,
     /// Direct-mapped inline-key cache in front of both tables for non-`App` nodes: zero `StoredNode`/`BaseNodes`
     /// reads on hit. Starts at `1 << FRONT_MIN_BITS` entries (8 KiB) and grows fourfold up to `1 << FRONT_BITS` (256 KiB).
@@ -880,7 +881,7 @@ impl Exprs {
             app_front_misses: 0,
             app_front_gen: 1,
             pindex: std::cell::RefCell::new(PersistedIndex::new(0)),
-            zygote_index: None,
+            base_index: None, zygote_index: None,
             front: vec![FrontEntry::default(); 1 << FRONT_MIN_BITS].into_boxed_slice(),
             front_shift: 32 - FRONT_MIN_BITS,
             front_misses: 0,
@@ -1294,6 +1295,11 @@ impl Exprs {
         if let Some(e) = self.lasting_local(&n, h) {
             return Some(e);
         }
+        if let Some(b) = &self.base_index
+            && let Some(idx) = b.find_app(h, f.0, a.0, &self.nodes)
+        {
+            return Some(Expr(self.persist_start() + idx));
+        }
         if let Some(z) = &self.zygote_index
             && let Some(idx) = z.find_app(h, f.0, a.0, &self.nodes)
         {
@@ -1424,7 +1430,9 @@ impl Exprs {
                 if self.closed_persisted {
                     let pslot = if self.nodes.plen() > 0 {
                         let persisted = &self.nodes;
-                        if let Some(idx) = self.zygote_index.as_ref().and_then(|z| z.find_app(h, f.0, a.0, persisted)) {
+                        if let Some(idx) = self.base_index.as_ref().and_then(|b| b.find_app(h, f.0, a.0, persisted))
+                            .or_else(|| self.zygote_index.as_ref().and_then(|z| z.find_app(h, f.0, a.0, persisted)))
+                        {
                             self.note_persisted_use(idx as usize);
                             return Expr(persist_start + idx);
                         }
@@ -1471,7 +1479,9 @@ impl Exprs {
                 if self.closed_persisted {
                     let pslot = if self.nodes.plen() > 0 {
                         let persisted = &self.nodes;
-                        if let Some(idx) = self.zygote_index.as_ref().and_then(|z| z.find(h, &n, persisted)) {
+                        if let Some(idx) = self.base_index.as_ref().and_then(|b| b.find(h, &n, persisted))
+                            .or_else(|| self.zygote_index.as_ref().and_then(|z| z.find(h, &n, persisted)))
+                        {
                             self.note_persisted_use(idx as usize);
                             return Expr(persist_start + idx);
                         }
@@ -1620,6 +1630,11 @@ impl Exprs {
         if let Some(e) = self.lasting_local(&n, h) {
             return Some(e);
         }
+        if let Some(b) = &self.base_index
+            && let Some(idx) = b.find(h, &n, &self.nodes)
+        {
+            return Some(Expr(self.persist_start() + idx));
+        }
         if let Some(z) = &self.zygote_index
             && let Some(idx) = z.find(h, &n, &self.nodes)
         {
@@ -1669,6 +1684,11 @@ impl Exprs {
         if let Some(e) = self.lasting_local(&n, h) {
             return Some(e);
         }
+        if let Some(b) = &self.base_index
+            && let Some(idx) = b.find(h, &n, &self.nodes)
+        {
+            return Some(Expr(self.persist_start() + idx));
+        }
         if let Some(z) = &self.zygote_index
             && let Some(idx) = z.find(h, &n, &self.nodes)
         {
@@ -1695,17 +1715,32 @@ impl Exprs {
     #[inline]
     fn persisted_find_mut(&mut self, h: u32, n: &Node) -> Option<u32> {
         let persisted = &self.nodes;
-        self.zygote_index.as_ref().and_then(|z| z.find(h, n, persisted)).or_else(|| self.pindex.get_mut().find(h, n, persisted))
+        self.base_index.as_ref().and_then(|b| b.find(h, n, persisted))
+            .or_else(|| self.zygote_index.as_ref().and_then(|z| z.find(h, n, persisted)))
+            .or_else(|| self.pindex.get_mut().find(h, n, persisted))
     }
     #[inline]
     fn persisted_find_app_mut(&mut self, h: u32, f: u32, a: u32) -> Option<u32> {
         let persisted = &self.nodes;
-        self.zygote_index.as_ref().and_then(|z| z.find_app(h, f, a, persisted)).or_else(|| self.pindex.get_mut().find_app(h, f, a, persisted))
+        self.base_index.as_ref().and_then(|b| b.find_app(h, f, a, persisted))
+            .or_else(|| self.zygote_index.as_ref().and_then(|z| z.find_app(h, f, a, persisted)))
+            .or_else(|| self.pindex.get_mut().find_app(h, f, a, persisted))
     }
     /// In a lane just forked from the zygote: the persisted index becomes a read-only layer under a fresh one for the
     /// terms the lane persists, so that the lane's interning writes no page of the zygote's index.
     pub(crate) fn freeze_for_fork(&mut self) {
         self.base_nodes.freeze();
+    }
+    pub(crate) fn freeze_base(&mut self) {
+        assert!(self.base_index.is_none() && self.zygote_index.is_none(), "base already frozen");
+        self.nodes.layer_for_lane();
+        self.properties.layer_for_lane();
+        self.bignats.layer_for_lane();
+        self.strs.layer_for_lane();
+        self.kvs.layer_for_lane();
+        let own = PersistedIndex::new(self.nodes.plen());
+        self.base_index = Some(std::mem::replace(self.pindex.get_mut(), own));
+        self.reseat_caches_for_layer();
     }
     pub(crate) fn layer_for_lane(&mut self) {
         assert!(self.zygote_index.is_none(), "a lane forked from a lane");
@@ -1716,6 +1751,9 @@ impl Exprs {
         self.kvs.layer_for_lane();
         let own = PersistedIndex::new(self.nodes.plen());
         self.zygote_index = Some(std::mem::replace(self.pindex.get_mut(), own));
+        self.reseat_caches_for_layer();
+    }
+    fn reseat_caches_for_layer(&mut self) {
         let fresh_hashes = self.local_hashes[..self.nodes.len()].to_vec();
         let old_hashes = std::mem::replace(&mut self.local_hashes, fresh_hashes);
         let mut fresh_local = LocalTable::new();

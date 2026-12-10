@@ -93,6 +93,7 @@ impl Drop for Objects {
 /// an owning reference, preventing pointer recycling and exclusive updates while it is recognized.
 #[derive(Default)]
 struct Published {
+    base_nodes: FxHashSet<Root>,
     zygote_nodes: FxHashSet<Root>,
     nodes: FxHashSet<Root>,
     live_after_sweep: usize,
@@ -113,6 +114,15 @@ fn extensions(o: Ref<'_>) -> bool {
 }
 
 impl Published {
+    fn freeze_base(&mut self) {
+        assert!(self.base_nodes.is_empty() && self.zygote_nodes.is_empty(), "base already frozen");
+        self.base_nodes = std::mem::take(&mut self.nodes);
+        let old_path = std::mem::take(&mut self.path);
+        let old_open = std::mem::take(&mut self.open);
+        std::mem::forget((old_path, old_open));
+        self.live_after_sweep = 0;
+    }
+
     fn layer_for_lane(&mut self) {
         assert!(self.zygote_nodes.is_empty(), "a lane forked from a lane");
         self.zygote_nodes = std::mem::take(&mut self.nodes);
@@ -134,6 +144,7 @@ impl Published {
     fn contains_id(&self, id: ObjId) -> bool {
         self.nodes.contains(&id)
             || (!self.zygote_nodes.is_empty() && self.zygote_nodes.contains(&id))
+            || (!self.base_nodes.is_empty() && self.base_nodes.contains(&id))
     }
 
     #[inline(always)]
@@ -144,7 +155,10 @@ impl Published {
     #[inline]
     fn get(&self, addr: usize) -> Option<Obj> {
         let id = ObjId::from_addr(addr)?;
-        self.nodes.get(&id).or_else(|| self.zygote_nodes.get(&id)).map(|r| r.clone().into_obj())
+        self.nodes.get(&id)
+            .or_else(|| self.zygote_nodes.get(&id))
+            .or_else(|| self.base_nodes.get(&id))
+            .map(|r| r.clone().into_obj())
     }
 
     #[inline]
@@ -493,6 +507,17 @@ impl Objects {
         for r in self.published.zygote_nodes.iter().chain(self.published.nodes.iter()) {
             lean_rt::obj::freeze_root(r, visited);
         }
+    }
+
+    pub(crate) fn freeze_base(&mut self) {
+        self.persistent.freeze_base();
+        self.published.freeze_base();
+        let old_stable = std::mem::take(&mut self.stable);
+        let old_versions = std::mem::take(&mut self.versions);
+        let old_owned_versions = std::mem::take(&mut self.owned_versions);
+        let old_owned_states = std::mem::take(&mut self.owned_states);
+        let old_handoff = std::mem::take(&mut self.handoff_pure);
+        std::mem::forget((old_stable, old_versions, old_owned_versions, old_owned_states, old_handoff));
     }
 
     pub(crate) fn layer_for_lane(&mut self) {

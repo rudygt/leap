@@ -415,6 +415,11 @@ impl BuildKernel {
             let raw_out = std::mem::replace(&mut w.output, BufReader::new(Box::new(std::io::empty())));
             assert!(raw_out.buffer().is_empty(), "reallocate_buffers with unread kernel replies");
             w.output = BufReader::new(raw_out.into_inner());
+            let fresh_installed = w.installed.clone();
+            let old_installed = std::mem::replace(&mut w.installed, fresh_installed);
+            let old_refused = std::mem::take(&mut w.refused);
+            let old_rb = std::mem::take(&mut w.refused_before);
+            std::mem::forget((old_installed, old_refused, old_rb));
         }
     }
 

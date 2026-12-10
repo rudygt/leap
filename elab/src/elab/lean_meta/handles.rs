@@ -281,9 +281,19 @@ impl Handles {
         }
     }
 
+    pub(super) fn freeze_base(&mut self) {
+        self.images.layer_for_lane();
+        self.durable.freeze_base();
+        self.reseat_for_layer();
+    }
+
     pub(super) fn layer_for_lane(&mut self) {
         self.images.layer_for_lane();
         self.durable.layer_for_lane();
+        self.reseat_for_layer();
+    }
+
+    fn reseat_for_layer(&mut self) {
         let old_ld = std::mem::take(&mut self.local_durable);
         let old_apps = std::mem::take(&mut self.applications);
         let old_local = std::mem::take(&mut self.local);
@@ -295,8 +305,13 @@ impl Handles {
         let old_lentries = std::mem::take(&mut self.local_entries);
         let old_fslots = std::mem::take(&mut self.free_slots);
         let old_retired = std::mem::take(&mut self.retired);
+        let fresh_lane_entries: FxHashMap<usize, Option<ExternalEntry>> = if self.lane_mode && !self.lane_entries.is_empty() {
+            self.lane_entries.iter().map(|(&k, v)| (k, v.as_ref().map(ExternalEntry::clone_for_lane))).collect()
+        } else {
+            FxHashMap::default()
+        };
         self.lane_mode = true;
-        let old_lane_entries = std::mem::take(&mut self.lane_entries);
+        let old_lane_entries = std::mem::replace(&mut self.lane_entries, fresh_lane_entries);
         let (edc, ldc, nhc, lasting, lasting_lv, slots) = (
             self.expr_data_cache.clone(), self.level_data_cache.clone(), self.name_hash_cache.clone(),
             self.lasting.clone(), self.lasting_lv.clone(), self.slots.clone(),

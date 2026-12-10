@@ -169,6 +169,10 @@ pub struct MapVec<T: Copy, const CAP: usize = MAPVEC_CAP> {
     base: Option<Arc<MapAllocation<T>>>,
     base_ptr: *const T,
     base_len: usize,
+    zygote: Option<Arc<MapAllocation<T>>>,
+    zygote_ptr: *const T,
+    /// Total length frozen across `base` (0..base_len) and `zygote` (base_len..zygote_len).
+    zygote_len: usize,
     mapping: Arc<MapAllocation<T>>,
     ptr: *mut T,
     len: Cell<usize>,
@@ -193,27 +197,39 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         let mapping = MapAllocation::reserve(CAP);
         let ptr = mapping.ptr;
         let len = mapping.map_file(file, CAP);
-        Self { base: None, base_ptr: std::ptr::null(), base_len: 0, mapping, ptr, len: Cell::new(len), published: Cell::new(0) }
+        Self {
+            base: None, base_ptr: std::ptr::null(), base_len: 0,
+            zygote: None, zygote_ptr: std::ptr::null(), zygote_len: 0,
+            mapping, ptr, len: Cell::new(len), published: Cell::new(0),
+        }
     }
 
-    /// Freeze the inherited prefix as read-only and switch appends to a fresh per-lane mapping.
+    /// Freeze the current mapping as an immutable layer (`base` on first call in the zygote,
+    /// `zygote` on second call in a forked lane) and switch appends to a fresh mapping.
     pub fn layer_for_lane(&mut self) {
-        assert!(self.base.is_none(), "a lane forked from a lane");
-        let base_len = self.len.get();
-        let own_cap = CAP.saturating_sub(base_len).max(1);
+        let frozen_len = self.len.get();
+        let own_cap = CAP.saturating_sub(frozen_len).max(1);
         let fresh = MapAllocation::reserve(own_cap);
         let fresh_ptr = fresh.ptr;
         let old = std::mem::replace(&mut self.mapping, fresh);
-        self.base_ptr = old.ptr;
-        self.base = Some(old);
-        self.base_len = base_len;
+        if self.base.is_none() {
+            self.base_ptr = old.ptr;
+            self.base = Some(old);
+            self.base_len = frozen_len;
+            self.zygote_len = frozen_len;
+        } else {
+            assert!(self.zygote.is_none(), "a lane forked from a lane");
+            self.zygote_ptr = old.ptr;
+            self.zygote = Some(old);
+            self.zygote_len = frozen_len;
+        }
         self.ptr = fresh_ptr;
-        self.published.set(self.published.get().max(base_len));
+        self.published.set(self.published.get().max(frozen_len));
     }
 
     #[inline]
     pub fn base_len(&self) -> usize {
-        self.base_len
+        self.zygote_len
     }
 
     #[inline]
@@ -233,9 +249,9 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
 
     #[inline(always)]
     fn write_at(&self, start: usize, xs: &[T]) {
-        debug_assert!(start >= self.base_len);
-        let off = start - self.base_len;
-        // SAFETY: every caller verifies `start..start + xs.len()` lies within `base_len..CAP` and does not alias live borrows.
+        debug_assert!(start >= self.zygote_len);
+        let off = start - self.zygote_len;
+        // SAFETY: every caller verifies `start..start + xs.len()` lies within `zygote_len..CAP` and does not alias live borrows.
         unsafe { std::ptr::copy_nonoverlapping(xs.as_ptr(), self.ptr.add(off), xs.len()) };
     }
 
@@ -259,42 +275,55 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
     }
 
     #[inline(always)]
+    fn segment_ptr(&self, i: usize) -> (*const T, usize) {
+        if i < self.base_len {
+            (self.base_ptr, i)
+        } else if i < self.zygote_len {
+            (self.zygote_ptr, i - self.base_len)
+        } else {
+            (self.ptr, i - self.zygote_len)
+        }
+    }
+
+    #[inline(always)]
     pub fn get(&self, i: usize) -> Option<&T> {
         if i >= self.len.get() {
             return None;
         }
-        if i < self.base_len {
-            // SAFETY: `0..self.base_len` is initialized and immutable in `self.base`.
-            Some(unsafe { &*self.base_ptr.add(i) })
-        } else {
-            // SAFETY: `self.base_len..self.len.get()` is initialized in `self.mapping`.
-            Some(unsafe { &*self.ptr.add(i - self.base_len) })
-        }
+        let (ptr, off) = self.segment_ptr(i);
+        // SAFETY: `i < self.len.get()` lies within its initialized layer (`base`, `zygote`, or `mapping`).
+        Some(unsafe { &*ptr.add(off) })
     }
 
     #[inline(always)]
     pub fn slice_range(&self, start: usize, end: usize) -> &[T] {
         assert!(start <= end && end <= self.len.get());
-        if end <= self.base_len {
-            // SAFETY: `start..end` lies within the immutable `base` prefix.
-            unsafe { std::slice::from_raw_parts(self.base_ptr.add(start), end - start) }
-        } else {
-            assert!(start >= self.base_len, "slice crosses MapVec lane boundary ({start}..{end}, base={})", self.base_len);
-            // SAFETY: `start - base_len .. end - base_len` lies within initialized `self.mapping`.
-            unsafe { std::slice::from_raw_parts(self.ptr.add(start - self.base_len), end - start) }
+        if start == end {
+            return &[];
         }
+        let (ptr, off) = if end <= self.base_len {
+            (self.base_ptr, start)
+        } else if end <= self.zygote_len {
+            assert!(start >= self.base_len, "slice crosses MapVec base boundary ({start}..{end}, base={})", self.base_len);
+            (self.zygote_ptr, start - self.base_len)
+        } else {
+            assert!(start >= self.zygote_len, "slice crosses MapVec lane boundary ({start}..{end}, frozen={})", self.zygote_len);
+            (self.ptr as *const T, start - self.zygote_len)
+        };
+        // SAFETY: `start..end` lies wholly within one initialized layer.
+        unsafe { std::slice::from_raw_parts(ptr.add(off), end - start) }
     }
 
     #[inline(always)]
     pub fn as_slice(&self) -> &[T] {
-        assert_eq!(self.base_len, 0, "as_slice called on lane-layered MapVec");
+        assert_eq!(self.zygote_len, 0, "as_slice called on lane-layered MapVec");
         // SAFETY: `0..self.len.get()` has been initialized and is never moved.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len.get()) }
     }
 
     /// Keep a prefix initialized and immutable for the lifetime of the returned view.
     pub fn publish_prefix(&self, len: usize) -> MapPrefix<T> {
-        assert_eq!(self.base_len, 0, "publish_prefix called on lane-layered MapVec");
+        assert_eq!(self.zygote_len, 0, "publish_prefix called on lane-layered MapVec");
         assert!(len <= self.len.get());
         self.published.set(self.published.get().max(len));
         MapPrefix { mapping: self.mapping.clone(), len }
@@ -316,7 +345,11 @@ impl<T: Copy, const CAP: usize> Default for MapVec<T, CAP> {
     fn default() -> Self {
         let mapping = MapAllocation::reserve(CAP);
         let ptr = mapping.ptr;
-        Self { base: None, base_ptr: std::ptr::null(), base_len: 0, mapping, ptr, len: Cell::new(0), published: Cell::new(0) }
+        Self {
+            base: None, base_ptr: std::ptr::null(), base_len: 0,
+            zygote: None, zygote_ptr: std::ptr::null(), zygote_len: 0,
+            mapping, ptr, len: Cell::new(0), published: Cell::new(0),
+        }
     }
 }
 
@@ -335,6 +368,10 @@ pub struct Slab<T: Copy, const LOCAL_CAP: usize> {
     base_mapping: Option<Arc<MapAllocation<T>>>,
     base_ptr: *const T,
     base_plen: usize,
+    zygote_mapping: Option<Arc<MapAllocation<T>>>,
+    zygote_ptr: *const T,
+    /// Total persistent entries frozen across `base` (0..base_plen) and `zygote` (base_plen..zygote_plen).
+    zygote_plen: usize,
     mapping: Arc<MapAllocation<T>>,
     ptr: *mut T,
     len: usize,
@@ -362,15 +399,19 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         let cap = LOCAL_CAP.checked_add(persistent_capacity).expect("slab capacity overflow");
         let mapping = MapAllocation::reserve(cap);
         let ptr = mapping.ptr;
-        Self { base_mapping: None, base_ptr: std::ptr::null(), base_plen: 0, mapping, ptr, len: 0, plen: Cell::new(0), persistent_capacity, truncated: 0 }
+        Self {
+            base_mapping: None, base_ptr: std::ptr::null(), base_plen: 0,
+            zygote_mapping: None, zygote_ptr: std::ptr::null(), zygote_plen: 0,
+            mapping, ptr, len: 0, plen: Cell::new(0), persistent_capacity, truncated: 0,
+        }
     }
 
-    /// Freeze the inherited persisted segment as read-only and switch both the local segment and
-    /// new persisted entries to a fresh per-lane mapping.
+    /// Freeze the current persisted segment as an immutable layer (`base` on first call in the
+    /// zygote, `zygote` on second call in a forked lane) and switch local + new persisted entries
+    /// to a fresh mapping.
     pub fn layer_for_lane(&mut self) {
-        assert!(self.base_mapping.is_none(), "a lane forked from a lane");
-        let base_plen = self.plen.get();
-        let own_pcap = self.persistent_capacity.saturating_sub(base_plen).max(1);
+        let frozen_plen = self.plen.get();
+        let own_pcap = self.persistent_capacity.saturating_sub(frozen_plen).max(1);
         let cap = LOCAL_CAP.checked_add(own_pcap).expect("lane slab capacity overflow");
         let fresh = MapAllocation::reserve(cap);
         let fresh_ptr = fresh.ptr;
@@ -379,16 +420,24 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
             // SAFETY: `self.len <= LOCAL_CAP` elements are initialized in `old` and fit in `fresh`.
             unsafe { std::ptr::copy_nonoverlapping(old.ptr, fresh_ptr, self.len); }
         }
-        self.base_ptr = old.ptr;
-        self.base_mapping = Some(old);
-        self.base_plen = base_plen;
+        if self.base_mapping.is_none() {
+            self.base_ptr = old.ptr;
+            self.base_mapping = Some(old);
+            self.base_plen = frozen_plen;
+            self.zygote_plen = frozen_plen;
+        } else {
+            assert!(self.zygote_mapping.is_none(), "a lane forked from a lane");
+            self.zygote_ptr = old.ptr;
+            self.zygote_mapping = Some(old);
+            self.zygote_plen = frozen_plen;
+        }
         self.ptr = fresh_ptr;
         self.truncated = 0;
     }
 
     #[inline(always)]
     pub fn base_plen(&self) -> usize {
-        self.base_plen
+        self.zygote_plen
     }
 
     #[inline(always)]
@@ -406,19 +455,20 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
     #[inline(always)]
     pub fn at(&self, i: usize) -> &T {
         debug_assert!(i < self.len || (i >= LOCAL_CAP && i < LOCAL_CAP + self.plen.get()));
-        if i < LOCAL_CAP {
-            // SAFETY: `i < self.len` in the lane/local mapping.
-            unsafe { &*self.ptr.add(i) }
+        let (ptr, off) = if i < LOCAL_CAP {
+            (self.ptr as *const T, i)
         } else {
             let p = i - LOCAL_CAP;
             if p < self.base_plen {
-                // SAFETY: `p < self.base_plen` in the immutable base mapping.
-                unsafe { &*self.base_ptr.add(LOCAL_CAP + p) }
+                (self.base_ptr, LOCAL_CAP + p)
+            } else if p < self.zygote_plen {
+                (self.zygote_ptr, LOCAL_CAP + (p - self.base_plen))
             } else {
-                // SAFETY: `p - self.base_plen < self.plen - self.base_plen` in the own mapping.
-                unsafe { &*self.ptr.add(LOCAL_CAP + (p - self.base_plen)) }
+                (self.ptr as *const T, LOCAL_CAP + (p - self.zygote_plen))
             }
-        }
+        };
+        // SAFETY: `(ptr, off)` addresses an initialized element within its active or frozen segment.
+        unsafe { &*ptr.add(off) }
     }
 
     pub fn len(&self) -> usize {
@@ -468,38 +518,36 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
 
     #[inline(always)]
     pub fn persisted(&self) -> &[T] {
-        assert_eq!(self.base_plen, 0, "persisted() called on lane-layered Slab");
+        assert_eq!(self.zygote_plen, 0, "persisted() called on lane-layered Slab");
         self.slice(LOCAL_CAP, self.plen.get())
     }
 
     #[inline(always)]
-    pub fn zygote_persisted(&self) -> &[T] {
-        if self.base_plen == 0 {
-            &[]
-        } else {
-            // SAFETY: `0..self.base_plen` is initialized and immutable in `self.base_mapping`.
-            unsafe { std::slice::from_raw_parts(self.base_ptr.add(LOCAL_CAP), self.base_plen) }
-        }
-    }
-
-    #[inline(always)]
     pub fn own_persisted(&self) -> &[T] {
-        self.slice(LOCAL_CAP, self.plen.get() - self.base_plen)
+        self.slice(LOCAL_CAP, self.plen.get() - self.zygote_plen)
     }
 
-    /// A slice covering persisted entries starting at global persisted index `from`, lying wholly in either
-    /// the frozen zygote segment (`from < base_plen`) or the lane's own segment (`from >= base_plen`).
+    /// A slice covering persisted entries starting at global persisted index `from`, lying wholly in
+    /// one segment (`base`, `zygote`, or `own`).
     #[inline(always)]
     pub fn persisted_from(&self, from: usize) -> &[T] {
-        if from < self.base_plen {
-            &self.zygote_persisted()[from..]
-        } else {
-            &self.own_persisted()[from - self.base_plen..]
+        let plen = self.plen.get();
+        if from >= plen {
+            return &[];
         }
+        let (ptr, off, len) = if from < self.base_plen {
+            (self.base_ptr, LOCAL_CAP + from, self.base_plen - from)
+        } else if from < self.zygote_plen {
+            (self.zygote_ptr, LOCAL_CAP + (from - self.base_plen), self.zygote_plen - from)
+        } else {
+            (self.ptr as *const T, LOCAL_CAP + (from - self.zygote_plen), plen - from)
+        };
+        // SAFETY: `off..off + len` lies wholly within one initialized persisted segment.
+        unsafe { std::slice::from_raw_parts(ptr.add(off), len) }
     }
 
     pub fn persisted_prefix(&self) -> PersistedSlab<T, LOCAL_CAP> {
-        assert_eq!(self.base_plen, 0, "persisted_prefix() called on lane-layered Slab");
+        assert_eq!(self.zygote_plen, 0, "persisted_prefix() called on lane-layered Slab");
         PersistedSlab { mapping: self.mapping.clone(), len: self.plen.get() }
     }
 
@@ -508,12 +556,12 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
     }
 
     /// Append `x` to the persistent segment through `&self`. Sound because the slab is a fixed
-    /// mmap reservation and writes occur strictly past `LOCAL_CAP + (plen - base_plen)`.
+    /// mmap reservation and writes occur strictly past `LOCAL_CAP + (plen - zygote_plen)`.
     #[inline(always)]
     pub fn persist_shared(&self, x: T) {
         let plen = self.plen.get();
         debug_assert!(plen < self.persistent_capacity);
-        self.write_one(LOCAL_CAP + (plen - self.base_plen), x);
+        self.write_one(LOCAL_CAP + (plen - self.zygote_plen), x);
         self.plen.set(plen + 1);
     }
 }

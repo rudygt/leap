@@ -91,16 +91,20 @@ pub struct Names {
     map: std::cell::RefCell<HashTable<Name>>,
     /// In a lane, the names after the base the zygote had when it forked the lane: read, never written, so the lane
     /// does not copy the zygote's pages of the table ([`Names::layer_for_lane`]).
+    base_map: HashTable<Name>,
     zygote_map: HashTable<Name>,
     /// Every symbol: UTF-8 string table backed by mapped byte and offset arrays.
     syms: StrTable,
     /// Symbols after the base, and in a lane those after the zygote's (`zygote_str_map`).
     str_map: std::cell::RefCell<HashTable<u32>>,
+    /// Frozen base symbols after any snapshot base, read only.
+    base_str_map: HashTable<u32>,
     /// In a lane, the zygote's symbols after the base, read only.
     zygote_str_map: HashTable<u32>,
     /// The names `of` made, by their dotted strings, layered for lanes.
     of_map: crate::shared::LaneMap<Box<str>, Name>,
-    /// Lean computed hashes for the immutable names whose hash has been read (layered for lanes).
+    /// Lean computed hashes for the immutable names whose hash has been read (layered for base + lanes).
+    base_lean_hashes: FxHashMap<Name, u64>,
     zygote_lean_hashes: FxHashMap<Name, u64>,
     lean_hashes: std::cell::RefCell<FxHashMap<Name, u64>>,
 }
@@ -154,6 +158,16 @@ impl Names {
     }
     /// In a lane just forked from the zygote: the name and symbol tables the zygote filled become read-only layers
     /// under fresh ones the lane adds to, so that its interning writes no page it shares with the zygote.
+    pub(crate) fn freeze_base(&mut self) {
+        assert!(self.base_map.is_empty() && self.base_str_map.is_empty() && self.zygote_map.is_empty(), "base already frozen");
+        self.nodes.layer_for_lane();
+        self.depth.layer_for_lane();
+        self.syms.layer_for_lane();
+        self.base_map = std::mem::take(self.map.get_mut());
+        self.base_str_map = std::mem::take(self.str_map.get_mut());
+        self.of_map.freeze_base();
+        self.base_lean_hashes = std::mem::take(self.lean_hashes.get_mut());
+    }
     pub(crate) fn layer_for_lane(&mut self) {
         assert!(self.zygote_map.is_empty() && self.zygote_str_map.is_empty(), "a lane forked from a lane");
         self.nodes.layer_for_lane();
@@ -175,6 +189,7 @@ impl Names {
     pub fn lean_hash(&self, n: Name) -> u64 {
         fn compute(names: &Names, hashes: &mut FxHashMap<Name, u64>, n: Name) -> u64 {
             if n.is_anon() { return 1723; }
+            if let Some(&h) = names.base_lean_hashes.get(&n) { return h; }
             if let Some(&h) = names.zygote_lean_hashes.get(&n) { return h; }
             if let Some(&h) = hashes.get(&n) { return h; }
             let prefix = compute(names, hashes, names.prefix(n));
@@ -186,6 +201,7 @@ impl Names {
             hashes.insert(n, h);
             h
         }
+        if let Some(&h) = self.base_lean_hashes.get(&n) { return h; }
         if let Some(&h) = self.zygote_lean_hashes.get(&n) { return h; }
         compute(self, &mut self.lean_hashes.borrow_mut(), n)
     }
@@ -228,12 +244,14 @@ impl Names {
     pub fn find_sym(&self, s: &str) -> Option<u32> {
         if let Some(id) = self.base_sym(s) { return Some(id); }
         let hash = rustc_hash::FxBuildHasher.hash_one(s);
+        if let Some(&id) = self.base_str_map.find(hash, |&id| self.sym_str(id) == s) { return Some(id); }
         if let Some(&id) = self.zygote_str_map.find(hash, |&id| self.sym_str(id) == s) { return Some(id); }
         self.str_map.borrow().find(hash, |&id| self.sym_str(id) == s).copied()
     }
     pub fn sym(&mut self, s: &str) -> u32 {
         if let Some(id) = self.base_sym(s) { return id; }
         let hash = rustc_hash::FxBuildHasher.hash_one(s);
+        if let Some(&id) = self.base_str_map.find(hash, |&id| self.sym_str(id) == s) { return id; }
         if let Some(&id) = self.zygote_str_map.find(hash, |&id| self.sym_str(id) == s) { return id; }
         let syms = &self.syms;
         let entry = self.str_map.get_mut().entry(hash,
@@ -243,6 +261,7 @@ impl Names {
     pub(crate) fn sym_shared(&self, s: &str) -> u32 {
         if let Some(id) = self.base_sym(s) { return id; }
         let hash = rustc_hash::FxBuildHasher.hash_one(s);
+        if let Some(&id) = self.base_str_map.find(hash, |&id| self.sym_str(id) == s) { return id; }
         if let Some(&id) = self.zygote_str_map.find(hash, |&id| self.sym_str(id) == s) { return id; }
         let mut str_map = self.str_map.borrow_mut();
         let entry = str_map.entry(hash,
@@ -255,6 +274,7 @@ impl Names {
     pub fn mk(&mut self, pre: Name, p: Part) -> Name {
         let hash = part_hash(pre, p);
         if let Some(n) = self.base_find(pre, p, hash) { return n; }
+        if let Some(&n) = self.base_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
         if let Some(&n) = self.zygote_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
         let nodes = &self.nodes;
         let depth = &self.depth;
@@ -276,6 +296,7 @@ impl Names {
     pub(crate) fn mk_shared(&self, pre: Name, p: Part) -> Name {
         let hash = part_hash(pre, p);
         if let Some(n) = self.base_find(pre, p, hash) { return n; }
+        if let Some(&n) = self.base_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
         if let Some(&n) = self.zygote_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
         let mut map = self.map.borrow_mut();
         let entry = map.entry(hash, |id| self.nodes[id.0 as usize].matches(pre, p), |id| {
@@ -306,6 +327,7 @@ impl Names {
     fn find_part(&self, pre: Name, p: Part, hash: u64) -> Option<Name> {
         let matches = |id: &Name| self.nodes[id.0 as usize].matches(pre, p);
         self.base_find(pre, p, hash)
+            .or_else(|| self.base_map.find(hash, matches).copied())
             .or_else(|| self.zygote_map.find(hash, matches).copied())
             .or_else(|| self.map.borrow().find(hash, matches).copied())
     }
@@ -313,7 +335,8 @@ impl Names {
         let symbol = self.base_sym(s).or_else(|| {
             let hash = rustc_hash::FxBuildHasher.hash_one(s);
             let matches = |&id: &u32| self.sym_str(id) == s;
-            self.zygote_str_map.find(hash, matches).copied()
+            self.base_str_map.find(hash, matches).copied()
+                .or_else(|| self.zygote_str_map.find(hash, matches).copied())
                 .or_else(|| self.str_map.borrow().find(hash, matches).copied())
         })?;
         self.find(pre, Part::Str(symbol))

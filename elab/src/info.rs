@@ -2288,12 +2288,22 @@ impl Info {
         self.views.freeze_with(Views::freeze);
     }
 
+    pub fn freeze_base(&mut self) {
+        std::mem::forget(std::mem::take(&mut self.simp_entries));
+        std::mem::forget(std::mem::take(&mut self.entry_rank));
+        self.freeze_layered_maps();
+    }
+
     pub fn layer_for_lane(&mut self) {
         self.in_lane = true;
         std::mem::forget(std::mem::take(&mut self.simp_entries));
         std::mem::forget(std::mem::take(&mut self.entry_rank));
         self.simp_restage_delta = None;
         self.inst_restage_delta = None;
+        self.freeze_layered_maps();
+    }
+
+    fn freeze_layered_maps(&mut self) {
         self.namespace_heads.freeze_for_lane();
         self.classes.freeze_for_lane();
         self.structures.freeze_for_lane();

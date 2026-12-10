@@ -19,7 +19,9 @@ pub(super) enum Kept {
 
 #[derive(Default)]
 pub(super) struct Scopes {
-    /// Inherited zygote contexts in a forked lane (read-only; always empty in the zygote).
+    /// Frozen base contexts (read-only after `Zygote::freeze_base`).
+    base_contexts: Vec<Weak<Context>>,
+    /// Inherited zygote contexts in a forked lane (read-only; empty in the zygote).
     zygote_contexts: Vec<Weak<Context>>,
     contexts: Vec<Weak<Context>>,
     free_contexts: Vec<usize>,
@@ -352,6 +354,23 @@ pub(super) fn certify_imported_pair<C: Core>(rt: &mut Rt<H<C>>, entries: Ref<'_>
 }
 
 impl Scopes {
+    pub(super) fn freeze_base(&mut self) {
+        self.objects.freeze_base();
+        assert!(self.base_contexts.is_empty() && self.zygote_contexts.is_empty(), "base contexts already frozen");
+        self.base_contexts = std::mem::take(&mut self.contexts);
+        let old_free = std::mem::take(&mut self.free_contexts);
+        let old_expired = std::mem::replace(&mut self.expired, Rc::new(std::cell::RefCell::new(Vec::new())));
+        let old_retired = std::mem::replace(&mut self.retired, Rc::new(std::cell::RefCell::new(Vec::new())));
+        let old_imported = std::mem::take(&mut self.imported);
+        let old_declared = std::mem::take(&mut self.declared);
+        let old_lookups = std::mem::take(&mut self.lookups);
+        let old_queries = std::mem::take(&mut self.queries);
+        std::mem::forget((
+            old_free, old_expired, old_retired,
+            old_imported, old_declared, old_lookups, old_queries,
+        ));
+    }
+
     pub(super) fn layer_for_lane(&mut self) {
         self.objects.layer_for_lane();
         let old_contexts = std::mem::replace(&mut self.zygote_contexts, std::mem::take(&mut self.contexts));
@@ -370,7 +389,7 @@ impl Scopes {
 
     pub(super) fn objects_mut(&mut self) -> &mut super::super::handles::Objects { &mut self.objects }
     pub(super) fn retained_contexts(&self) -> usize {
-        self.zygote_contexts.iter().chain(&self.contexts).filter(|c| c.strong_count() > 0).count()
+        self.base_contexts.iter().chain(&self.zygote_contexts).chain(&self.contexts).filter(|c| c.strong_count() > 0).count()
     }
     pub(super) fn end_declaration(&mut self) { self.objects.end_declaration(); }
     pub(super) fn active(&self) -> usize { self.active }
@@ -396,11 +415,12 @@ impl Scopes {
                 self.lookups.retain(|k, _| k.0 != id);
                 self.queries.retain(|k, _| k.0 != id);
             }
+            let frozen = self.base_contexts.len() + self.zygote_contexts.len();
             for id in expired {
-                if id <= self.zygote_contexts.len() {
+                if id <= frozen {
                     continue;
                 }
-                let local = id - 1 - self.zygote_contexts.len();
+                let local = id - 1 - frozen;
                 debug_assert_eq!(self.contexts[local].strong_count(), 0);
                 // Weak references keep the entire Context allocation reserved after its fields die.
                 // No native environment field can refer to the slot once the last context owner dies.
@@ -434,10 +454,14 @@ impl Scopes {
         Root { id, context: Some(self.context(id)), const2modidx: std::cell::OnceCell::new(), retired: Some(self.retired.clone()), retired_objects: None }
     }
     fn context(&self, id: usize) -> Rc<Context> {
-        let slot = if id <= self.zygote_contexts.len() {
-            &self.zygote_contexts[id - 1]
+        let b = self.base_contexts.len();
+        let z = self.zygote_contexts.len();
+        let slot = if id <= b {
+            &self.base_contexts[id - 1]
+        } else if id <= b + z {
+            &self.zygote_contexts[id - 1 - b]
         } else {
-            &self.contexts[id - 1 - self.zygote_contexts.len()]
+            &self.contexts[id - 1 - b - z]
         };
         slot.upgrade().expect("a referenced realization context")
     }
@@ -653,7 +677,7 @@ fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: boo
 /// A new context in a free slot of the registry, which holds it weakly.
 fn register_context<C: Core>(rt: &mut Rt<H<C>>, context: impl FnOnce(ContextSlot) -> Context) -> Rc<Context> {
     let scopes = &mut rt.host.exts.realizations;
-    let base = scopes.zygote_contexts.len();
+    let base = scopes.base_contexts.len() + scopes.zygote_contexts.len();
     let id = scopes.free_contexts.pop().unwrap_or(base + scopes.contexts.len() + 1);
     let context = Rc::new(context(ContextSlot { id, expired: scopes.expired.clone() }));
     debug_assert!(id > base, "lane reusing a zygote context slot");

@@ -370,19 +370,14 @@ pub fn before_fork() {
         // 64 KiB null submap at `pm + 0x200000`, with `*(usize*)pm == pm + 0x200000`). Linux often
         // merges adjacent 64 KiB `[anon:mimalloc]` submaps into the same VMA, so we split out only
         // the 2 MiB `[pm, pm + 0x200000)` directory and keep `sub0` and all adjacent submaps watched.
-        let mut page_map_range: Option<(usize, usize)> = None;
-        if path == "[anon:mimalloc]" && len >= 0x21_0000 && start >= 0x4000_0000_0000 {
-            let mut off = 0usize;
-            while off + 0x21_0000 <= len {
-                let pm = start + off;
-                // SAFETY: `pm..pm + 8` lies within a readable `rw-p` VMA owned by this process.
-                if unsafe { *(pm as *const usize) } == pm.wrapping_add(0x20_0000) {
-                    page_map_range = Some((pm, pm + 0x20_0000));
-                    break;
-                }
-                off += 0x1_0000;
-            }
-        }
+        let pm_direct = crate::allocator::page_map_base();
+        let page_map_range: Option<(usize, usize)> = if pm_direct != 0
+            && overlaps(start, end, pm_direct, pm_direct.saturating_add(0x20_0000))
+        {
+            Some((start.max(pm_direct), end.min(pm_direct.saturating_add(0x20_0000))))
+        } else {
+            None
+        };
 
         if let Some((pm_start, pm_end)) = page_map_range {
             excluded_vmas += 1;
@@ -404,31 +399,7 @@ pub fn before_fork() {
     // Also exclude populated 64 KiB level-2 `_mi_page_map` submaps covering the high Linux `mmap`
     // region (`>= 0x4000_0000_0000`), where fresh lane OS mappings register their pages. All
     // zygote arenas (`0x2000...`) and their submaps remain watched.
-    let mut pm_base = 0usize;
-    for line in maps.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(range), Some(perms)) = (parts.next(), parts.next()) else { continue };
-        if perms != "rw-p" { continue; }
-        let (_off, _dev, _ino) = (parts.next(), parts.next(), parts.next());
-        let path = parts.next().unwrap_or("");
-        if path != "[anon:mimalloc]" { continue; }
-        let Some((a, b)) = range.split_once('-') else { continue };
-        let (Ok(s), Ok(e)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)) else { continue };
-        let l = e.saturating_sub(s);
-        if l >= 0x21_0000 && s >= 0x4000_0000_0000 {
-            let mut off = 0usize;
-            while off + 0x21_0000 <= l {
-                let pm = s + off;
-                // SAFETY: `pm..pm + 8` lies within a readable `rw-p` VMA owned by this process.
-                if unsafe { *(pm as *const usize) } == pm.wrapping_add(0x20_0000) {
-                    pm_base = pm;
-                    break;
-                }
-                off += 0x1_0000;
-            }
-        }
-        if pm_base != 0 { break; }
-    }
+    let pm_base = crate::allocator::page_map_base();
     if pm_base != 0 {
         // Use `mincore` on the 2 MiB `_mi_page_map` (512 pages) so we only inspect already-resident
         // pages without faulting in demand-zero pages, and collect every populated 64 KiB level-2
@@ -670,9 +641,9 @@ pub fn handle_segv(addr: usize, context: *const libc::c_void) -> bool {
             cur = next_rbp;
         }
         // Without frame pointers, scan top of stack for return addresses in the main executable.
-        if nframes == 1 && state.text_end > state.text_start {
+        if nframes < 6 && state.text_end > state.text_start {
             let mut sp = (rsp + 7) & !7;
-            let limit = sp.saturating_add(1024).min(state.stack_high);
+            let limit = sp.saturating_add(2048).min(state.stack_high);
             while sp.saturating_add(8) <= limit && nframes < MAX_FRAMES {
                 // SAFETY: `sp..sp + 8` is 8-byte aligned inside `[rsp, stack_high)`.
                 let w = unsafe { *(sp as *const usize) };

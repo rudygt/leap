@@ -69,9 +69,11 @@ impl Artifacts {
     pub(super) fn layer_for_lane(&mut self) {
         let fresh_present = self.present.clone();
         let fresh_kernel = self.kernel.clone();
+        let fresh_pa = self.partial_axioms.clone();
         let old_present = std::mem::replace(&mut self.present, fresh_present);
         let old_kernel = std::mem::replace(&mut self.kernel, fresh_kernel);
-        std::mem::forget((old_present, old_kernel));
+        let old_pa = std::mem::replace(&mut self.partial_axioms, fresh_pa);
+        std::mem::forget((old_present, old_kernel, old_pa));
     }
 
     /// Module `k` is in the environment, from the artifact `hash` of origin `origin`.

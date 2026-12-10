@@ -654,6 +654,7 @@ fn build_with(
         }
         let multi = selected.iter().filter(|&&b| b).count() > 1;
         super::checkpoint::Zygote::freeze_base(&mut cx, &lanes.root, multi);
+        held.reallocate();
         let cached = cache.as_ref().map(|cache| super::checkpoint::CacheInputs { cache, base, set_hashes: &set_hashes, settings: &settings, leap_only });
         let mut zygote = super::checkpoint::Zygote::new(&mut cx, &layout, &selected, lanes, &mut held, cached);
         zygote.publish_cached();
@@ -1679,6 +1680,11 @@ impl<T> Lent<T> {
     pub(super) fn new(value: T) -> Self { Self(Some(Box::new(value))) }
     pub(super) fn take(&mut self) -> Box<T> { self.0.take().expect("parser state lent to CommandParser") }
     pub(super) fn put(&mut self, value: Box<T>) { self.0 = Some(value); }
+    pub(super) fn rebox_for_lane(&mut self) {
+        if let Some(b) = &mut self.0 {
+            leap_sys::lent::rebox_for_lane(b);
+        }
+    }
 }
 
 impl<T> std::ops::Deref for Lent<T> {

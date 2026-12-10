@@ -6,6 +6,7 @@ use rustc_hash::FxHashMap;
 use std::cell::Cell;
 
 pub(super) struct Persistent {
+    base_pages: FxHashMap<usize, [u64; 8]>,
     zygote_pages: FxHashMap<usize, [u64; 8]>,
     pages: FxHashMap<usize, [u64; 8]>,
     len: usize,
@@ -16,6 +17,7 @@ pub(super) struct Persistent {
 impl Default for Persistent {
     fn default() -> Self {
         Self {
+            base_pages: FxHashMap::default(),
             zygote_pages: FxHashMap::default(),
             pages: FxHashMap::default(),
             len: 0,
@@ -28,6 +30,13 @@ impl Default for Persistent {
 impl Persistent {
     pub(super) fn len(&self) -> usize { self.len }
 
+    pub(super) fn freeze_base(&mut self) {
+        assert!(self.base_pages.is_empty() && self.zygote_pages.is_empty(), "base already frozen");
+        self.base_pages = std::mem::take(&mut self.pages);
+        self.miss0.set(usize::MAX);
+        self.miss1.set(usize::MAX);
+    }
+
     pub(super) fn layer_for_lane(&mut self) {
         assert!(self.zygote_pages.is_empty(), "a lane forked from a lane");
         self.zygote_pages = std::mem::take(&mut self.pages);
@@ -38,7 +47,7 @@ impl Persistent {
     #[inline(always)]
     pub(super) fn contains(&self, address: usize) -> bool {
         debug_assert_eq!(address & 7, 0);
-        if self.pages.is_empty() && self.zygote_pages.is_empty() { return false; }
+        if self.pages.is_empty() && self.zygote_pages.is_empty() && self.base_pages.is_empty() { return false; }
         let page_key = address >> 12;
         if page_key == self.miss0.get() || page_key == self.miss1.get() { return false; }
         let bit = address >> 3 & 511;
@@ -50,6 +59,10 @@ impl Persistent {
             found_page = true;
         }
         if !self.zygote_pages.is_empty() && let Some(page) = self.zygote_pages.get(&page_key) {
+            if page[word_idx] & mask != 0 { return true; }
+            found_page = true;
+        }
+        if !self.base_pages.is_empty() && let Some(page) = self.base_pages.get(&page_key) {
             if page[word_idx] & mask != 0 { return true; }
             found_page = true;
         }
@@ -66,6 +79,12 @@ impl Persistent {
         let bit = address >> 3 & 511;
         let word_idx = bit >> 6;
         let mask = 1 << (bit & 63);
+        if !self.base_pages.is_empty()
+            && let Some(page) = self.base_pages.get(&page_key)
+            && page[word_idx] & mask != 0
+        {
+            return false;
+        }
         if !self.zygote_pages.is_empty()
             && let Some(page) = self.zygote_pages.get(&page_key)
             && page[word_idx] & mask != 0

@@ -509,6 +509,17 @@ impl<H: Host> Functions<H> {
         changed_bits: Box::default(), zygote_changed: FxHashMap::default(), changed: FxHashMap::default(),
         zygote_added: Vec::new(), added: Vec::new(), lane_frozen: false } }
 
+    fn layer_for_zygote(&mut self) {
+        self.lane_frozen = true;
+        let fresh_bits = self.changed_bits.clone();
+        let old_bits = std::mem::replace(&mut self.changed_bits, fresh_bits);
+        let fresh_changed = self.changed.clone();
+        let old_changed = std::mem::replace(&mut self.changed, fresh_changed);
+        let fresh_added = self.added.clone();
+        let old_added = std::mem::replace(&mut self.added, fresh_added);
+        std::mem::forget((old_bits, old_changed, old_added));
+    }
+
     fn layer_for_lane(&mut self) {
         self.lane_frozen = true;
         let fresh_bits = self.changed_bits.clone();
@@ -922,10 +933,13 @@ fn core_builtin(n: Ref<'_, crate::views::Name>) -> Option<Bi> {
 /// The id of a function the host calls that is not loaded.
 pub(crate) const UNRESOLVED: u32 = u32::MAX;
 
-/// Dispatch entry table: flat `Vec` in the zygote, layered with a read-only `base` plus per-lane
-/// `overrides` and `own` tail in forked lanes so constant/bytecode updates never dirty inherited pages.
+/// Dispatch entry table: three-layer (`base` -> `zygote_*` -> `own`/`overrides`) so neither the
+/// zygote after freezing the base nor forked lanes ever dirty inherited pages.
 struct EntryTable<H: Host> {
     base: Vec<Entry<H>>,
+    zygote_own: Vec<Entry<H>>,
+    zygote_overrides: FxHashMap<u32, Entry<H>>,
+    zygote_overridden_non_slow: bool,
     own: Vec<Entry<H>>,
     overrides: FxHashMap<u32, Entry<H>>,
     overridden_non_slow: bool,
@@ -933,34 +947,67 @@ struct EntryTable<H: Host> {
 
 impl<H: Host> EntryTable<H> {
     fn new() -> Self {
-        Self { base: Vec::new(), own: Vec::new(), overrides: FxHashMap::default(), overridden_non_slow: false }
+        Self {
+            base: Vec::new(),
+            zygote_own: Vec::new(),
+            zygote_overrides: FxHashMap::default(),
+            zygote_overridden_non_slow: false,
+            own: Vec::new(),
+            overrides: FxHashMap::default(),
+            overridden_non_slow: false,
+        }
     }
-    fn is_empty(&self) -> bool { self.base.is_empty() && self.own.is_empty() }
+    fn is_empty(&self) -> bool { self.base.is_empty() && self.zygote_own.is_empty() && self.own.is_empty() }
     fn shrink_to_fit(&mut self) { self.own.shrink_to_fit(); }
     fn push(&mut self, e: Entry<H>) { self.own.push(e); }
     fn resize_slow(&mut self, len: usize) {
-        assert!(self.base.is_empty());
+        assert!(self.base.is_empty() && self.zygote_own.is_empty());
         self.own.resize_with(len, || Entry::Slow);
     }
-    fn layer_for_lane(&mut self) {
-        assert!(self.base.is_empty(), "a lane forked from a lane");
+    fn layer_for_zygote(&mut self) {
+        assert!(self.base.is_empty() && self.zygote_own.is_empty(), "base already frozen");
         self.base = std::mem::take(&mut self.own);
         self.overrides = FxHashMap::default();
         self.overridden_non_slow = false;
+    }
+    fn layer_for_lane(&mut self) {
+        if self.base.is_empty() {
+            self.base = std::mem::take(&mut self.own);
+            self.overrides = FxHashMap::default();
+            self.overridden_non_slow = false;
+        } else {
+            assert!(self.zygote_own.is_empty() && self.zygote_overrides.is_empty(), "a lane forked from a lane");
+            self.zygote_own = std::mem::take(&mut self.own);
+            self.zygote_overrides = std::mem::take(&mut self.overrides);
+            self.zygote_overridden_non_slow = self.overridden_non_slow;
+            self.overridden_non_slow = false;
+        }
     }
     #[inline(always)]
     fn get_copy(&self, id: usize) -> Entry<H> {
         let b = self.base.len();
         if id < b {
             let e = self.base[id];
-            if (matches!(e, Entry::Slow) || self.overridden_non_slow) && !self.overrides.is_empty() {
-                if let Some(&ov) = self.overrides.get(&(id as u32)) {
+            if matches!(e, Entry::Slow) || self.overridden_non_slow || self.zygote_overridden_non_slow {
+                if !self.overrides.is_empty() && let Some(&ov) = self.overrides.get(&(id as u32)) {
+                    return ov;
+                }
+                if !self.zygote_overrides.is_empty() && let Some(&ov) = self.zygote_overrides.get(&(id as u32)) {
                     return ov;
                 }
             }
             e
         } else {
-            self.own[id - b]
+            let off = id - b;
+            let z = self.zygote_own.len();
+            if off < z {
+                if !self.overrides.is_empty() && let Some(&ov) = self.overrides.get(&(id as u32)) {
+                    return ov;
+                }
+                self.zygote_own[off]
+            } else {
+                self.own[off - z]
+            }
         }
     }
     #[inline]
@@ -972,7 +1019,13 @@ impl<H: Host> EntryTable<H> {
             }
             self.overrides.insert(id as u32, val);
         } else {
-            self.own[id - b] = val;
+            let off = id - b;
+            let z = self.zygote_own.len();
+            if off < z {
+                self.overrides.insert(id as u32, val);
+            } else {
+                self.own[off - z] = val;
+            }
         }
     }
 }
@@ -984,14 +1037,26 @@ impl<H: Host> std::ops::Index<usize> for EntryTable<H> {
         let b = self.base.len();
         if id < b {
             let e = &self.base[id];
-            if (matches!(e, Entry::Slow) || self.overridden_non_slow) && !self.overrides.is_empty() {
-                if let Some(ov) = self.overrides.get(&(id as u32)) {
+            if matches!(e, Entry::Slow) || self.overridden_non_slow || self.zygote_overridden_non_slow {
+                if !self.overrides.is_empty() && let Some(ov) = self.overrides.get(&(id as u32)) {
+                    return ov;
+                }
+                if !self.zygote_overrides.is_empty() && let Some(ov) = self.zygote_overrides.get(&(id as u32)) {
                     return ov;
                 }
             }
             e
         } else {
-            &self.own[id - b]
+            let off = id - b;
+            let z = self.zygote_own.len();
+            if off < z {
+                if !self.overrides.is_empty() && let Some(ov) = self.overrides.get(&(id as u32)) {
+                    return ov;
+                }
+                &self.zygote_own[off]
+            } else {
+                &self.own[off - z]
+            }
         }
     }
 }
@@ -1003,6 +1068,8 @@ pub struct Rt<H: Host> {
     /// The functions of [`crate::calls::CALLS`], by index: each one's id here, or [`UNRESOLVED`] ([`Rt::resolve_calls`]).
     pub(crate) calls: Vec<u32>,
     by_name: NameMap<u32>,
+    /// The names registered before `layer_for_zygote` (frozen base), read here and never written.
+    base_by_name: NameMap<u32>,
     /// The names the process this one was forked from registered ([`Rt::begin_learning`]), read here and never written:
     /// a forked lane registers into `by_name`, a table of its own, so that it copies none of the inherited table's
     /// pages.
@@ -1082,7 +1149,7 @@ pub struct Rt<H: Host> {
 
 impl<H: Host> Rt<H> {
     pub fn new(host: H) -> Self {
-        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: EntryTable::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None }
+        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), base_by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: EntryTable::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None }
     }
 
     /// Replace the temporary cold-load name hash map with a compact imported `FunctionIndex` and trim slack.
@@ -1669,11 +1736,24 @@ impl<H: Host> Rt<H> {
             }
         }
         for id in 0..self.fns.len() {
-            if let Some(h) = self.fns[id].head.as_mut() {
-                h.freeze_for_fork();
+            if self.fns[id].head.as_ref().is_some_and(Head::needs_freeze_for_fork) {
+                self.fns[id].head.as_mut().unwrap().freeze_for_fork();
             }
         }
         self.freeze_native_for_fork(visited);
+    }
+
+    /// Freeze base runtime tables in the zygote after base load so post-base `absorb_learned`,
+    /// lazy signature decodes, constant/bytecode caching, and native slot updates go onto the
+    /// post-base heap without dirtying frozen base pages.
+    pub fn layer_for_zygote(&mut self) {
+        crate::ir::freeze_heads_for_zygote();
+        self.fns.layer_for_zygote();
+        self.entry.layer_for_zygote();
+        self.layer_native_for_lane();
+        assert!(self.base_by_name.is_empty(), "base names already frozen");
+        self.base_by_name = std::mem::take(&mut self.by_name);
+        self.reseat_scratch_for_layer();
     }
 
     /// Freeze inherited runtime tables in a forked lane so lazy signature decodes, constant/bytecode
@@ -1684,6 +1764,10 @@ impl<H: Host> Rt<H> {
         self.entry.layer_for_lane();
         self.layer_native_for_lane();
         self.inherit_names();
+        self.reseat_scratch_for_layer();
+    }
+
+    fn reseat_scratch_for_layer(&mut self) {
         // Replace scratch/per-run containers with fresh lane-local allocations without freeing inherited buffers.
         if self.stack.top == 0 {
             let old_stack = std::mem::replace(&mut self.stack, Stack::new());
@@ -1739,6 +1823,11 @@ impl<H: Host> Rt<H> {
         {
             return Some(id);
         }
+        if !self.base_by_name.is_empty()
+            && let Some(&id) = self.base_by_name.get(&NameRef(name))
+        {
+            return Some(id);
+        }
         self.imported_names.find(name, &self.fns)
     }
 
@@ -1751,6 +1840,11 @@ impl<H: Host> Rt<H> {
         }
         if !self.inherited_by_name.is_empty()
             && let Some((_, &id)) = self.inherited_by_name.raw_entry().from_hash(hash, |key| matches(key.name()))
+        {
+            return Some(id);
+        }
+        if !self.base_by_name.is_empty()
+            && let Some((_, &id)) = self.base_by_name.raw_entry().from_hash(hash, |key| matches(key.name()))
         {
             return Some(id);
         }

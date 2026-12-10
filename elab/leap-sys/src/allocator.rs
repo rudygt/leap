@@ -9,6 +9,18 @@ unsafe extern "C" {
     safe fn leap_allocator_zygote_after_first_fork();
     safe fn mi_collect(force: bool);
     safe fn leap_allocator_collect_default_heap(force: bool);
+    safe fn leap_allocator_base_frozen() -> bool;
+    safe fn leap_allocator_page_map_base() -> usize;
+}
+
+/// Base address of mimalloc v3's 2 MiB top-level `_mi_page_map` directory.
+pub fn page_map_base() -> usize {
+    leap_allocator_page_map_base()
+}
+
+/// Whether the zygote has frozen its base and switched to its post-base allocator.
+pub fn base_frozen() -> bool {
+    leap_allocator_base_frozen()
 }
 
 /// Seal the zygote's active mimalloc meta-page before forking lanes so forked lanes allocate their

@@ -444,18 +444,21 @@ impl<'de, T: Clone + serde::Deserialize<'de> + 'static> serde::Deserialize<'de> 
     }
 }
 
-/// A map that a lane forked from the zygote holds in two layers: the entries the zygote had at the fork, read and never
-/// written, so the lane does not copy their pages, and its own, which it inserts into. Outside a lane, one layer.
+/// A three-layer map (`base` -> `zygote` -> `own`) so neither the zygote after freezing the base
+/// nor forked lanes dirty inherited pages when inserting entries.
 pub struct LaneMap<K, V> {
+    base: rustc_hash::FxHashMap<K, V>,
     zygote: rustc_hash::FxHashMap<K, V>,
     own: rustc_hash::FxHashMap<K, V>,
-    /// True once `own` has inserted a key that also exists in `zygote`, so `get` must check `own` first.
-    /// Otherwise `zygote` is checked first (one hash lookup instead of two on the common zygote hit).
+    /// True once a newer layer has inserted a key that also exists in an older layer, so `get` must
+    /// check newest-to-oldest (`own` -> `zygote` -> `base`). Otherwise `base` is checked first.
     shadowed: bool,
 }
 
 impl<K, V> Default for LaneMap<K, V> {
-    fn default() -> Self { Self { zygote: Default::default(), own: Default::default(), shadowed: false } }
+    fn default() -> Self {
+        Self { base: Default::default(), zygote: Default::default(), own: Default::default(), shadowed: false }
+    }
 }
 
 impl<K: Eq + std::hash::Hash, V> LaneMap<K, V> {
@@ -465,6 +468,9 @@ impl<K: Eq + std::hash::Hash, V> LaneMap<K, V> {
         K: std::borrow::Borrow<Q>,
     {
         if !self.shadowed {
+            if !self.base.is_empty() && let Some(v) = self.base.get(key) {
+                return Some(v);
+            }
             if !self.zygote.is_empty() && let Some(v) = self.zygote.get(key) {
                 return Some(v);
             }
@@ -476,10 +482,16 @@ impl<K: Eq + std::hash::Hash, V> LaneMap<K, V> {
         if !self.own.is_empty() && let Some(v) = self.own.get(key) {
             return Some(v);
         }
-        self.zygote.get(key)
+        if !self.zygote.is_empty() && let Some(v) = self.zygote.get(key) {
+            return Some(v);
+        }
+        self.base.get(key)
     }
     pub fn insert(&mut self, key: K, value: V) {
-        if !self.shadowed && !self.zygote.is_empty() && self.zygote.contains_key(&key) {
+        if !self.shadowed
+            && ((!self.base.is_empty() && self.base.contains_key(&key))
+                || (!self.zygote.is_empty() && self.zygote.contains_key(&key)))
+        {
             self.shadowed = true;
         }
         self.own.insert(key, value);
@@ -487,15 +499,22 @@ impl<K: Eq + std::hash::Hash, V> LaneMap<K, V> {
     pub fn remove_own(&mut self, key: &K) -> Option<V> {
         self.own.remove(key)
     }
-    pub fn len(&self) -> usize { self.zygote.len() + self.own.len() }
-    pub fn keys(&self) -> impl Iterator<Item = &K> { self.zygote.keys().chain(self.own.keys()) }
-    pub fn values(&self) -> impl Iterator<Item = &V> { self.zygote.values().chain(self.own.values()) }
-    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> { self.zygote.values_mut().chain(self.own.values_mut()) }
-    /// In a lane just forked from the zygote: the entries so far become the zygote's layer.
+    pub fn len(&self) -> usize { self.base.len() + self.zygote.len() + self.own.len() }
+    pub fn keys(&self) -> impl Iterator<Item = &K> { self.base.keys().chain(self.zygote.keys()).chain(self.own.keys()) }
+    pub fn values(&self) -> impl Iterator<Item = &V> { self.base.values().chain(self.zygote.values()).chain(self.own.values()) }
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.base.values_mut().chain(self.zygote.values_mut()).chain(self.own.values_mut())
+    }
+    /// In the zygote after freezing the dependency base: the entries so far become the immutable base layer.
+    pub fn freeze_base(&mut self) {
+        assert!(self.base.is_empty() && self.zygote.is_empty(), "base already frozen");
+        self.base = std::mem::take(&mut self.own);
+        self.shadowed = false;
+    }
+    /// In a lane just forked from the zygote: the entries added since base freeze become the zygote's layer.
     pub fn layer_for_lane(&mut self) {
         assert!(self.zygote.is_empty(), "a lane forked from a lane");
         self.zygote = std::mem::take(&mut self.own);
-        self.shadowed = false;
     }
 }
 
@@ -1250,7 +1269,8 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
 
     /// Flatten `base + overlay` into a read-only zygote table, applying `f` to freeze each value first.
     pub fn freeze_values(&mut self, mut f: impl FnMut(&mut V)) where K: 'static, V: 'static, S: 'static {
-        if self.overlay.as_ref().is_none_or(|ov| ov.is_empty()) {
+        let Some(ov) = self.overlay.as_ref() else { return };
+        if ov.is_empty() {
             self.overlay = None;
             return;
         }
@@ -1419,7 +1439,8 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, S: std::hash::BuildHasher + Defa
     }
 
     pub fn freeze(&mut self) where K: 'static, S: 'static {
-        if self.overlay.as_ref().is_none_or(|ov| ov.is_empty()) {
+        let Some(ov) = self.overlay.as_ref() else { return };
+        if ov.is_empty() {
             self.overlay = None;
             return;
         }
@@ -1524,7 +1545,8 @@ impl<T: Clone + 'static> FrozenVec<T> {
     }
 
     pub fn freeze_values(&mut self, mut f: impl FnMut(&mut T)) {
-        if self.overlay.as_ref().is_none_or(|ov| ov.is_empty()) {
+        let Some(ov) = self.overlay.as_ref() else { return };
+        if ov.is_empty() {
             self.overlay = None;
             return;
         }

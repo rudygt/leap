@@ -1068,7 +1068,7 @@ impl Axioms {
         self.cache.freeze();
     }
     fn layer_for_lane(&mut self) {
-        self.lane = Some(Default::default());
+        std::mem::forget(self.lane.replace(Default::default()));
     }
     /// Return the cached axiom view of constant `i`, or materialize `c.exported_axiom()` lazily without
     /// mutating inherited zygote pages in a forked lane. Callers must already have confirmed `Exported::Axiom`.

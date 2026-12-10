@@ -1997,7 +1997,11 @@ impl Meta {
         let old_fwm = std::mem::take(&mut self.free_whnf_memos);
         let old_fim = std::mem::take(&mut self.free_infer_memos);
         let old_dm = std::mem::take(&mut self.dirty_m);
-        std::mem::forget((old_imv, old_fwm, old_fim, old_dm));
+        let fresh_kr = self.kernel_replayed.clone();
+        let old_kr = std::mem::replace(&mut self.kernel_replayed, fresh_kr);
+        let fresh_rks = self.root_kernels.sources.clone();
+        let old_rks = std::mem::replace(&mut self.root_kernels.sources, fresh_rks);
+        std::mem::forget((old_imv, old_fwm, old_fim, old_dm, old_kr, old_rks));
         let old_ref = std::mem::replace(&mut self.reference, crate::syntax::Syntax::missing());
         let old_ct = std::mem::replace(&mut self.checkpoint_tables, std::cell::RefCell::new(None));
         let old_syn = std::mem::replace(&mut self.syntactic, Box::default());

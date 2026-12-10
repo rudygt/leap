@@ -666,6 +666,15 @@ pub(crate) fn artifact_hash(id: u32) -> crate::artifact::Hash {
     artifact_table().lock().expect("artifact table").hashes[id as usize]
 }
 
+pub(crate) fn reseat_artifact_table() {
+    let mut t = artifact_table().lock().expect("artifact table");
+    let fresh_hashes = t.hashes.clone();
+    let fresh_by_hash = t.by_hash.clone();
+    let old_h = std::mem::replace(&mut t.hashes, fresh_hashes);
+    let old_m = std::mem::replace(&mut t.by_hash, fresh_by_hash);
+    std::mem::forget((old_h, old_m));
+}
+
 /// A mapped artifact's `Section::Constants`, held for on-demand constant, `wf`, `structural`, and proof decoding.
 type LaneMemos = std::cell::RefCell<rustc_hash::FxHashMap<u32, Box<crate::build::const_section::DecodeMemo>>>;
 
@@ -1380,6 +1389,16 @@ impl Env {
 
     pub fn layer_for_lane(&mut self) {
         LANE_MAPPED_FROZEN.with(|f| f.set(true));
+        LANE_MAPPED_SLICES.with(|m| {
+            let fresh = m.borrow().clone();
+            let old = m.replace(fresh);
+            std::mem::forget(old);
+        });
+        LANE_MAPPED_LAYOUTS.with(|m| {
+            let fresh = m.borrow().clone();
+            let old = m.replace(fresh);
+            std::mem::forget(old);
+        });
         self.consts.layer_for_lane();
         self.index.layer_for_lane();
         self.revisions.layer_for_lane();
@@ -1389,12 +1408,14 @@ impl Env {
         let old_mapped = std::mem::replace(&mut self.mapped, mapped);
         let old_rep = std::mem::replace(&mut self.repeated, repeated);
         let old_ko = std::mem::replace(&mut self.kernel_only, ko);
+        let fresh_idx_ov = self.lane_index_overrides.clone();
+        let old_idx_ov = std::mem::replace(&mut self.lane_index_overrides, fresh_idx_ov);
         let old_lw = std::mem::take(&mut self.last_walk);
-        std::mem::forget((old_mapped, old_rep, old_ko, old_lw));
-        self.lane_decoded = Some(LaneSlotCache::with_len(self.len()));
-        self.lane_memos = Some(Default::default());
-        self.lane_wf = Some(LaneCache::new());
-        self.lane_structural = Some(LaneCache::new());
+        let old_ld = self.lane_decoded.replace(LaneSlotCache::with_len(self.len()));
+        let old_lm = self.lane_memos.replace(Default::default());
+        let old_lwf = self.lane_wf.replace(LaneCache::new());
+        let old_lst = self.lane_structural.replace(LaneCache::new());
+        std::mem::forget((old_mapped, old_rep, old_ko, old_idx_ov, old_lw, old_ld, old_lm, old_lwf, old_lst));
     }
 
     pub(crate) fn add_mapped_module(&mut self, module: MappedModule) -> u32 {

@@ -215,6 +215,81 @@ pub struct State {
 }
 
 impl State {
+    fn total_modules(&self) -> usize {
+        self.inherited.map_or(0, State::total_modules) + self.modules.len()
+    }
+
+    fn total_libraries(&self) -> usize {
+        self.inherited.map_or(0, State::total_libraries) + self.libraries.len()
+    }
+
+    #[inline]
+    fn module(&self, idx: usize) -> &Module {
+        let base_n = self.inherited.map_or(0, State::total_modules);
+        if idx < base_n {
+            self.inherited.unwrap().module(idx)
+        } else {
+            &self.modules[idx - base_n]
+        }
+    }
+
+    #[inline]
+    fn library(&self, idx: usize) -> &Library {
+        let base_n = self.inherited.map_or(0, State::total_libraries);
+        if idx < base_n {
+            self.inherited.unwrap().library(idx)
+        } else {
+            &self.libraries[idx - base_n]
+        }
+    }
+
+    fn current_table(&self, m_idx: usize) -> &[u64] {
+        let mut cur = Some(self);
+        while let Some(layer) = cur {
+            if let Some(t) = layer.lane_tables.get(&m_idx) {
+                return t;
+            }
+            cur = layer.inherited;
+        }
+        &self.module(m_idx).table
+    }
+
+    fn has_index(&self, mi: u64) -> bool {
+        let mut cur = Some(self);
+        while let Some(layer) = cur {
+            if layer.by_index.contains_key(&mi) { return true; }
+            cur = layer.inherited;
+        }
+        false
+    }
+
+    fn get_inherited_pending_named(&self, f: u32) -> Option<(NativeFn, bool)> {
+        let mut cur = self.inherited;
+        while let Some(layer) = cur {
+            if let Some(&v) = layer.pending_named.get(&f) { return Some(v); }
+            cur = layer.inherited;
+        }
+        None
+    }
+
+    fn get_inherited_pending(&self, d_addr: usize) -> Option<(NativeFn, bool)> {
+        let mut cur = self.inherited;
+        while let Some(layer) = cur {
+            if let Some(&v) = layer.pending.get(&d_addr) { return Some(v); }
+            cur = layer.inherited;
+        }
+        None
+    }
+
+    fn get_inherited_by_decl(&self, d_addr: usize) -> Option<u32> {
+        let mut cur = self.inherited;
+        while let Some(layer) = cur {
+            if let Some(&v) = layer.by_decl.get(&d_addr) { return Some(v); }
+            cur = layer.inherited;
+        }
+        None
+    }
+
     fn new<H: Host>() -> Box<State> {
         let tables: std::rc::Rc<[std::cell::Cell<*mut u64>]> =
             (0..MAX_MODULES).map(|_| std::cell::Cell::new(std::ptr::null_mut())).collect();
@@ -352,7 +427,7 @@ impl<H: Host> Rt<H> {
                 _ => loaded.stale.push(crate::name::to_string(name)),
             }
         }
-        let library = self.native.as_ref().unwrap().libraries.len();
+        let library = self.native.as_ref().unwrap().total_libraries();
         let nslots: Vec<usize> = modules.iter().map(LoadedDesc::nslots).collect();
         let resolved = self.directory_key.as_ref().and_then(|key| read_resolved(&resolved_path(lib, key), &nslots));
         self.native.as_mut().unwrap().libraries.push(Library { path: lib.to_path_buf(), nslots, resolved: resolved.unwrap_or_default() });
@@ -377,7 +452,11 @@ impl<H: Host> Rt<H> {
                     continue;
                 };
                 let decl = im.begin + fd.decl as usize;
-                match self.native.as_mut().unwrap().by_decl.remove(&decl) {
+                let found_decl = {
+                    let st = self.native.as_mut().unwrap();
+                    st.by_decl.remove(&decl).or_else(|| st.get_inherited_by_decl(decl))
+                };
+                match found_decl {
                     // A declaration replaced since (`Rt::replace_decl`) runs other code.
                     Some(f) if self.fns[f as usize].head.as_ref().is_some_and(|h| h.source_addr() == decl) => {
                         let fun = &self.fns[f as usize];
@@ -391,18 +470,14 @@ impl<H: Host> Rt<H> {
                     _ => { self.native.as_mut().unwrap().pending.insert(decl, (n, fd.nparams > 0)); }
                 }
             }
-            let known = {
-                let st = self.native.as_ref().unwrap();
-                st.by_index.contains_key(&mi) || st.inherited.is_some_and(|b| b.by_index.contains_key(&mi))
-            };
+            let known = self.native.as_ref().unwrap().has_index(mi);
             if !known {
                 let begin = im.as_ref().map_or(0, |im| im.begin);
                 let st = self.native.as_ref().unwrap();
-                let resolved = st.libraries[library].resolved.get(position).filter(|r| !r.is_empty()).map(|r| &r[..]);
+                let resolved = st.library(library).resolved.get(position).filter(|r| !r.is_empty()).map(|r| &r[..]);
                 let mut table = make_table(self, d, begin, resolved);
                 let st = self.native.as_mut().unwrap();
-                let base_n = st.inherited.map_or(0, |b| b.modules.len());
-                let idx = base_n + st.modules.len();
+                let idx = st.total_modules();
                 st.tables[mi as usize].set(table.as_mut_ptr());
                 st.by_table.insert(table.as_ptr() as usize, idx);
                 st.by_index.insert(mi, idx);
@@ -426,10 +501,10 @@ impl<H: Host> Rt<H> {
         let Some(st) = self.native.as_mut() else { return };
         let fun = &self.fns[f as usize];
         let take_pending_named = |st: &mut State| {
-            st.pending_named.remove(&f).or_else(|| st.inherited.and_then(|b| b.pending_named.get(&f).copied()))
+            st.pending_named.remove(&f).or_else(|| st.get_inherited_pending_named(f))
         };
         let take_pending = |st: &mut State| {
-            st.pending.remove(&d_addr).or_else(|| st.inherited.and_then(|b| b.pending.get(&d_addr).copied()))
+            st.pending.remove(&d_addr).or_else(|| st.get_inherited_pending(d_addr))
         };
         if fun.host || matches!(fun.kind, Kind::Expand(_)) {
             if let Some((n, _)) = take_pending_named(st).or_else(|| take_pending(st)) {
@@ -488,21 +563,20 @@ impl<H: Host> Rt<H> {
 
     /// Freeze inherited native state in a forked lane so slot/constant writes and `NativeCtx` updates
     /// never dirty inherited zygote pages.
-    /// Freeze every cached native constant Lean object in loaded module tables before `fork()`.
+    /// Freeze every cached native constant Lean object in mutable module tables before `fork()`.
     pub(crate) fn freeze_native_for_fork(&self, visited: &mut rustc_hash::FxHashSet<usize>) {
         let Some(st) = self.native.as_ref() else { return };
-        for m in &st.modules {
-            let ns = m.desc.nslots();
+        let freeze_table = |table: &[u64], ns: usize, visited: &mut rustc_hash::FxHashSet<usize>| {
             for k in 0..ns {
                 let base = SLOT_WORDS * k;
-                if m.table[base + 3] == 1 {
-                    let w = (m.table[base + 1] & !PRIM_BIT) as usize;
+                if table[base + 3] == 1 {
+                    let w = (table[base + 1] & !PRIM_BIT) as usize;
                     if w > 0 {
                         let id = w - 1;
                         let is_obj = id < self.fns.len()
                             && self.fns[id].head.as_ref().map_or(true, |h| h.ret.is_obj());
                         if is_obj {
-                            let v = m.table[base + 2];
+                            let v = table[base + 2];
                             if v != 0 && v & 1 == 0 {
                                 crate::obj::freeze_persistent(std::ptr::with_exposed_provenance_mut(v as usize), visited);
                             }
@@ -510,6 +584,12 @@ impl<H: Host> Rt<H> {
                     }
                 }
             }
+        };
+        for m in &st.modules {
+            freeze_table(&m.table, m.desc.nslots(), visited);
+        }
+        for (&m_idx, table) in &st.lane_tables {
+            freeze_table(table, st.module(m_idx).desc.nslots(), visited);
         }
     }
 
@@ -568,47 +648,48 @@ impl<H: Host> Rt<H> {
 
     #[inline]
     fn state_module(st: &State, idx: usize) -> &Module {
-        if let Some(base) = st.inherited {
-            let n = base.modules.len();
-            if idx < n {
-                return &base.modules[idx];
+        st.module(idx)
+    }
+
+    fn find_slot_module_opt(st: &State, slot: usize) -> Option<(usize, usize)> {
+        let mut cur = Some(st);
+        while let Some(layer) = cur {
+            if layer.lane_mode
+                && let Some((&at, &m)) = layer.lane_by_table.range(..=slot).next_back()
+                && slot < at + 8 * st.module(m).table.len()
+            {
+                return Some((at, m));
             }
-            return &st.modules[idx - n];
+            if let Some((&at, &m)) = layer.by_table.range(..=slot).next_back()
+                && slot < at + 8 * st.module(m).table.len()
+            {
+                return Some((at, m));
+            }
+            cur = layer.inherited;
         }
-        &st.modules[idx]
+        None
     }
 
     fn find_slot_module(st: &State, slot: usize) -> (usize, usize) {
-        if st.lane_mode
-            && let Some((&at, &m)) = st.lane_by_table.range(..=slot).next_back()
-            && slot < at + 8 * Self::state_module(st, m).table.len()
-        {
-            return (at, m);
-        }
-        if let Some((&at, &m)) = st.by_table.range(..=slot).next_back()
-            && slot < at + 8 * Self::state_module(st, m).table.len()
-        {
-            return (at, m);
-        }
-        if let Some(base) = st.inherited {
-            let (&at, &m) = base.by_table.range(..=slot).next_back().expect("a slot of a module's table");
-            return (at, m);
-        }
-        panic!("a slot of a module's table")
+        Self::find_slot_module_opt(st, slot).expect("a slot of a module's table")
     }
 
-    /// The mutable table slice, word index, and zygote slot address of the slot at `slot`.
+    /// The mutable table slice, word index, and canonical base slot address of the slot at `slot`.
     fn slot_table_mut(&mut self, slot: usize) -> (&mut [u64], usize, usize) {
         let st = self.native.as_mut().expect("native state");
         let (at, m_idx) = Self::find_slot_module(st, slot);
         let offset = slot - at;
-        let mod_ref = Self::state_module(st, m_idx);
+        let mod_ref = st.module(m_idx);
         debug_assert!(offset % (8 * SLOT_WORDS) == 0 && offset < 8 * mod_ref.table.len());
         let zygote_slot = mod_ref.table.as_ptr() as usize + offset;
         if st.lane_mode {
+            let base_n = st.inherited.map_or(0, State::total_modules);
+            if m_idx >= base_n {
+                return (&mut st.modules[m_idx - base_n].table, offset / 8, zygote_slot);
+            }
             if !st.lane_tables.contains_key(&m_idx) {
                 let mod_index = mod_ref.index as usize;
-                let mut cloned = mod_ref.table.clone();
+                let mut cloned: Box<[u64]> = st.current_table(m_idx).into();
                 let ptr = cloned.as_mut_ptr();
                 st.tables[mod_index].set(ptr);
                 st.lane_by_table.insert(ptr as usize, m_idx);
@@ -758,20 +839,22 @@ impl<H: Host> Rt<H> {
         let (Some(st), Some(key)) = (self.native.as_ref(), self.directory_key.as_ref()) else { return };
         if st.newly_resolved.is_empty() { return; }
         let imported = self.fns.imported_len() as u64;
+        let total_libs = st.total_libraries();
         // By library: each slot resolved anew, as its module's position, the slot and its function plus one.
-        let mut anew: Vec<Vec<(usize, usize, u32)>> = vec![Vec::new(); st.libraries.len()];
+        let mut anew: Vec<Vec<(usize, usize, u32)>> = vec![Vec::new(); total_libs];
         for &(slot_addr, w) in &st.newly_resolved {
             if w == 0 || (w as u64) > imported { continue; }
-            let Some((&at, &m_idx)) = st.by_table.range(..=slot_addr).next_back() else { continue };
-            let m = &st.modules[m_idx];
+            let Some((at, m_idx)) = Self::find_slot_module_opt(st, slot_addr) else { continue };
+            let m = st.module(m_idx);
             let k = (slot_addr - at) / (8 * SLOT_WORDS);
-            let lib = &st.libraries[m.library];
+            let lib = st.library(m.library);
             if k >= lib.nslots[m.position] { continue; }
             let kept = lib.resolved.get(m.position).and_then(|r| r.get(k)).copied().unwrap_or(0);
             if kept != w { anew[m.library].push((m.position, k, w)); }
         }
-        for (lib, anew) in st.libraries.iter().zip(anew) {
+        for (lib_idx, anew) in anew.into_iter().enumerate() {
             if anew.is_empty() { continue; }
+            let lib = st.library(lib_idx);
             let path = resolved_path(&lib.path, key);
             let mut resolved = read_resolved(&path, &lib.nslots).unwrap_or_else(|| vec![Box::default(); lib.nslots.len()]);
             let mut gained = false;
@@ -806,7 +889,7 @@ impl<H: Host> Rt<H> {
     /// that the processes forked next inherit them, and keep them for [`Rt::save_resolved_slots`]. A slot outside the
     /// tables this process loaded, or resolved here already, is left. Returns the slots resolved.
     pub fn absorb_slots(&mut self, slots: &[(usize, u32)]) -> usize {
-        let Some(st) = self.native.as_mut() else { return 0 };
+        if self.native.is_none() { return 0; }
         let imported = self.fns.imported_len() as u64;
         let mut resolved = 0;
         let mut cached: Option<(usize, usize, usize, usize)> = None;
@@ -815,9 +898,10 @@ impl<H: Host> Rt<H> {
             let (at, m_idx, nslots) = match cached {
                 Some((c_at, c_end, c_idx, c_nslots)) if slot_addr >= c_at && slot_addr < c_end => (c_at, c_idx, c_nslots),
                 _ => {
-                    let Some((&at, &m_idx)) = st.by_table.range(..=slot_addr).next_back() else { continue };
-                    let m = &st.modules[m_idx];
-                    let nslots = st.libraries[m.library].nslots[m.position];
+                    let st = self.native.as_ref().unwrap();
+                    let Some((at, m_idx)) = Self::find_slot_module_opt(st, slot_addr) else { continue };
+                    let m = st.module(m_idx);
+                    let nslots = st.library(m.library).nslots[m.position];
                     let end = at + nslots * (8 * SLOT_WORDS);
                     cached = Some((at, end, m_idx, nslots));
                     (at, m_idx, nslots)
@@ -826,13 +910,14 @@ impl<H: Host> Rt<H> {
             let offset = slot_addr - at;
             let k = offset / (8 * SLOT_WORDS);
             if offset % (8 * SLOT_WORDS) != 0 || k >= nslots { continue; }
-            let m = &mut st.modules[m_idx];
-            if m.table[SLOT_WORDS * k + 1] != 0 { continue; }
-            m.table[SLOT_WORDS * k + 1] = w as u64;
-            if let Some(n) = self.fns[w as usize - 1].native {
-                m.table[SLOT_WORDS * k] = n.direct();
+            if self.native.as_ref().unwrap().current_table(m_idx)[SLOT_WORDS * k + 1] != 0 { continue; }
+            let native = self.fns[w as usize - 1].native;
+            let (table, i, _) = self.slot_table_mut(slot_addr);
+            table[i + 1] = w as u64;
+            if let Some(n) = native {
+                table[i] = n.direct();
             }
-            st.newly_resolved.push((slot_addr, w));
+            self.native.as_mut().unwrap().newly_resolved.push((slot_addr, w));
             resolved += 1;
         }
         resolved
@@ -842,8 +927,18 @@ impl<H: Host> Rt<H> {
     pub(crate) fn link_native(&mut self) {
         let Some(st) = self.native.as_mut() else { return };
         if st.lane_mode {
+            let inherited = st.inherited;
+            let modules = &mut st.modules;
             for (&m_idx, table) in &mut st.lane_tables {
-                let d = st.modules[m_idx].desc;
+                let d = inherited.expect("lane_tables require inherited state").module(m_idx).desc;
+                for k in 0..d.nslots() {
+                    let w = table[SLOT_WORDS * k + 1] & !PRIM_BIT;
+                    if w == 0 { continue; }
+                    table[SLOT_WORDS * k] = self.fns[w as usize - 1].native.map_or(d.slot_stub(k), NativeFn::direct);
+                }
+            }
+            for m in modules {
+                let (d, table) = (m.desc, &mut m.table);
                 for k in 0..d.nslots() {
                     let w = table[SLOT_WORDS * k + 1] & !PRIM_BIT;
                     if w == 0 { continue; }

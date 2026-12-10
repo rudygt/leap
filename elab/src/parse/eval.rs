@@ -457,6 +457,9 @@ impl Memo {
             v.freeze(memo);
         }
     }
+    pub(super) fn freeze_base(&mut self) {
+        self.consts.freeze_base();
+    }
     pub(super) fn layer_for_lane(&mut self) {
         self.consts.layer_for_lane();
     }

@@ -391,6 +391,34 @@ pub(crate) fn note_multithreaded() {
     }
 }
 
+/// Rotate small-object free lists, bump chunks, permanent cache storage, and immutable-range
+/// metadata onto the post-base heap right after `Zygote::freeze_base()`, without enabling
+/// lane-only ref/thunk override maps.
+pub fn after_base_freeze() {
+    RELEASES_FORKED.set(true);
+    DROPPED_PROMISES.with(|v| {
+        let old = std::mem::take(&mut *v.borrow_mut());
+        std::mem::forget(old);
+    });
+    with_free(|f| {
+        f.heads = [ptr::null_mut(); SMALL / 8 + 1];
+        f.next = ptr::null_mut();
+        f.end = ptr::null_mut();
+        let old_chunks = std::mem::take(&mut f.chunks);
+        std::mem::forget(old_chunks);
+        f.reserved = 0;
+        f.tails = 0;
+        f.reclaim_at = 64 << 20;
+        f.owner = NEXT_OWNER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        f.permanent = Permanent::new();
+    });
+    if let Ok(mut ranges) = IMMUTABLE_RANGES.write() {
+        let fresh = ranges.clone();
+        let old = std::mem::replace(&mut *ranges, fresh);
+        std::mem::forget(old);
+    }
+}
+
 pub fn after_fork() {
     SINGLE_THREADED_LANE.store(true, Ordering::Relaxed);
     RELEASES_FORKED.set(true);
@@ -2962,10 +2990,14 @@ pub fn freeze_persistent(o: O, visited: &mut rustc_hash::FxHashSet<usize>) {
                         if !is_scalar(c.0) && !c.0.is_null() { todo.push(c.0); }
                     }
                 }
-                h.rc.store(0, Ordering::Relaxed);
+                if h.rc.load(Ordering::Relaxed) != 0 {
+                    h.rc.store(0, Ordering::Relaxed);
+                }
             }
             STRING | MPZ | SCALAR_ARRAY => {
-                h.rc.store(0, Ordering::Relaxed);
+                if h.rc.load(Ordering::Relaxed) != 0 {
+                    h.rc.store(0, Ordering::Relaxed);
+                }
             }
             ARRAY | STRUCT_ARRAY | CLOSURE => {
                 if let GraphNode::Compound(fields) = r.graph_node() {
@@ -2973,7 +3005,9 @@ pub fn freeze_persistent(o: O, visited: &mut rustc_hash::FxHashSet<usize>) {
                         if !is_scalar(c.0) && !c.0.is_null() { todo.push(c.0); }
                     }
                 }
-                h.rc.store(0, Ordering::Relaxed);
+                if h.rc.load(Ordering::Relaxed) != 0 {
+                    h.rc.store(0, Ordering::Relaxed);
+                }
             }
             REF | THUNK => {
                 let v = r.cell_val_atomic().load(Ordering::Acquire);
@@ -2982,10 +3016,14 @@ pub fn freeze_persistent(o: O, visited: &mut rustc_hash::FxHashSet<usize>) {
                     let f = r.cell_fun_atomic().load(Ordering::Acquire);
                     if !is_scalar(f) && !f.is_null() { todo.push(f); }
                 }
-                h.rc.store(0, Ordering::Relaxed);
+                if h.rc.load(Ordering::Relaxed) != 0 {
+                    h.rc.store(0, Ordering::Relaxed);
+                }
             }
             EXTERNAL => {
-                h.rc.store(0, Ordering::Relaxed);
+                if h.rc.load(Ordering::Relaxed) != 0 {
+                    h.rc.store(0, Ordering::Relaxed);
+                }
             }
             PROMISE => {
                 let v = r.cell_val_atomic().load(Ordering::Acquire);
@@ -4970,6 +5008,14 @@ impl<'a> Ref<'a> {
             if !value.is_null() {
                 inc_n(value, 1);
                 return Obj(value, std::marker::PhantomData);
+            }
+        }
+        if !take {
+            let v = payload.load(Ordering::Acquire);
+            // Persistent/scalar objects are never freed or ref-counted, so returning an owned
+            // handle from a lock-free load avoids writing to read-only frozen-base `ST.Ref` headers.
+            if !v.is_null() && (is_scalar(v) || Ref::<Any>(v, std::marker::PhantomData).is_persistent()) {
+                return Obj(v, std::marker::PhantomData);
             }
         }
         loop {

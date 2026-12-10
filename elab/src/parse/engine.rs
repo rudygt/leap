@@ -358,36 +358,46 @@ pub struct Graph {
     /// The declarations read where Lean does not run (the builtin tables) that failed to run in Lean too.
     #[serde(skip)]
     pub(super) lean_unreadable: rustc_hash::FxHashSet<Name>,
-    /// In a forked lane, avoid writing to inherited zygote graph pages.
+    /// Three-tier overlay: frozen base (`self.*`), post-base zygote (`zygote`), and forked lane (`lane`).
+    #[serde(skip)]
+    in_zygote: bool,
     #[serde(skip)]
     lane_mode: bool,
     #[serde(skip)]
-    lane_nodes: Vec<P>,
+    pub(super) zygote: GraphLayer,
     #[serde(skip)]
-    lane_overrides: FxHashMap<Pid, P>,
-    #[serde(skip)]
-    lane_infos: FxHashMap<Pid, Option<Shared<PInfo>>>,
-    #[serde(skip)]
-    lane_closures: Vec<V>,
-    #[serde(skip)]
-    lane_decls: FxHashMap<Name, Option<Pid>>,
-    #[serde(skip)]
-    lane_aliases: FxHashMap<Name, Option<Pid>>,
-    #[serde(skip)]
-    lane_lean_apps: FxHashMap<(LeanParser, Vec<Pid>), Pid>,
-    #[serde(skip)]
-    lane_symbols: FxHashMap<Pid, Written>,
-    #[serde(skip)]
-    lane_decl_nodes: FxHashMap<Pid, Name>,
-    #[serde(skip)]
-    lane_lean_unreadable: rustc_hash::FxHashSet<Name>,
+    lane: GraphLayer,
+}
+
+#[derive(Default)]
+pub(super) struct GraphLayer {
+    nodes: Vec<P>,
+    overrides: FxHashMap<Pid, P>,
+    infos: FxHashMap<Pid, Option<Shared<PInfo>>>,
+    pub(super) closures: Vec<V>,
+    decls: FxHashMap<Name, Option<Pid>>,
+    aliases: FxHashMap<Name, Option<Pid>>,
+    lean_apps: FxHashMap<(LeanParser, Vec<Pid>), Pid>,
+    symbols: FxHashMap<Pid, Written>,
+    decl_nodes: FxHashMap<Pid, Name>,
+    lean_unreadable: rustc_hash::FxHashSet<Name>,
 }
 
 impl Graph {
     pub fn freeze_for_fork(&mut self) {
-        for info in self.infos.values_mut() {
-            info.freeze();
+        if !self.in_zygote && !self.lane_mode {
+            for info in self.infos.values_mut() {
+                info.freeze();
+            }
         }
+        if !self.lane_mode {
+            for info in self.zygote.infos.values_mut().flatten() {
+                info.freeze();
+            }
+        }
+    }
+    pub fn freeze_base(&mut self) {
+        self.in_zygote = true;
     }
     pub fn layer_for_lane(&mut self) {
         self.lane_mode = true;
@@ -395,134 +405,180 @@ impl Graph {
     #[inline]
     pub fn node(&self, id: Pid) -> &P {
         let idx = id as usize;
-        if idx < self.nodes.len() {
-            if !self.lane_overrides.is_empty() && let Some(p) = self.lane_overrides.get(&id) {
+        if !self.lane.overrides.is_empty() && let Some(p) = self.lane.overrides.get(&id) {
+            return p;
+        }
+        let base_len = self.nodes.len();
+        if idx < base_len {
+            if !self.zygote.overrides.is_empty() && let Some(p) = self.zygote.overrides.get(&id) {
                 return p;
             }
             &self.nodes[idx]
         } else {
-            &self.lane_nodes[idx - self.nodes.len()]
+            let z_idx = idx - base_len;
+            if z_idx < self.zygote.nodes.len() {
+                &self.zygote.nodes[z_idx]
+            } else {
+                &self.lane.nodes[z_idx - self.zygote.nodes.len()]
+            }
         }
     }
     #[inline]
     pub fn closure(&self, id: u32) -> &V {
         let idx = id as usize;
-        if idx < self.closures.len() {
+        let base_len = self.closures.len();
+        if idx < base_len {
             &self.closures[idx]
         } else {
-            &self.lane_closures[idx - self.closures.len()]
+            let z_idx = idx - base_len;
+            if z_idx < self.zygote.closures.len() {
+                &self.zygote.closures[z_idx]
+            } else {
+                &self.lane.closures[z_idx - self.zygote.closures.len()]
+            }
         }
     }
     pub fn decl_get(&self, d: &Name) -> Option<Pid> {
-        if !self.lane_decls.is_empty()
-            && let Some(&entry) = self.lane_decls.get(d)
-        {
+        if !self.lane.decls.is_empty() && let Some(&entry) = self.lane.decls.get(d) {
+            return entry;
+        }
+        if !self.zygote.decls.is_empty() && let Some(&entry) = self.zygote.decls.get(d) {
             return entry;
         }
         self.decls.get(d).copied()
     }
     pub fn decl_insert(&mut self, d: Name, p: Pid) {
         if self.lane_mode {
-            self.lane_decls.insert(d, Some(p));
+            self.lane.decls.insert(d, Some(p));
+        } else if self.in_zygote {
+            self.zygote.decls.insert(d, Some(p));
         } else {
             self.decls.insert(d, p);
         }
     }
     pub fn decl_remove(&mut self, d: &Name) {
         if self.lane_mode {
-            if self.decls.contains_key(d) {
-                self.lane_decls.insert(*d, None);
+            if self.zygote.decls.get(d).copied().flatten().is_some()
+                || (!self.zygote.decls.contains_key(d) && self.decls.contains_key(d))
+            {
+                self.lane.decls.insert(*d, None);
             } else {
-                self.lane_decls.remove(d);
+                self.lane.decls.remove(d);
+            }
+        } else if self.in_zygote {
+            if self.decls.contains_key(d) {
+                self.zygote.decls.insert(*d, None);
+            } else {
+                self.zygote.decls.remove(d);
             }
         } else {
             self.decls.remove(d);
         }
     }
     pub fn alias_get(&self, n: &Name) -> Option<Option<Pid>> {
-        if !self.lane_aliases.is_empty()
-            && let Some(&entry) = self.lane_aliases.get(n)
-        {
+        if !self.lane.aliases.is_empty() && let Some(&entry) = self.lane.aliases.get(n) {
+            return Some(entry);
+        }
+        if !self.zygote.aliases.is_empty() && let Some(&entry) = self.zygote.aliases.get(n) {
             return Some(entry);
         }
         self.aliases.get(n).copied()
     }
     pub fn alias_insert(&mut self, n: Name, p: Option<Pid>) {
         if self.lane_mode {
-            self.lane_aliases.insert(n, p);
+            self.lane.aliases.insert(n, p);
+        } else if self.in_zygote {
+            self.zygote.aliases.insert(n, p);
         } else {
             self.aliases.insert(n, p);
         }
     }
     pub fn lean_app_get(&self, key: &(LeanParser, Vec<Pid>)) -> Option<Pid> {
-        if !self.lane_lean_apps.is_empty()
-            && let Some(&p) = self.lane_lean_apps.get(key)
-        {
+        if !self.lane.lean_apps.is_empty() && let Some(&p) = self.lane.lean_apps.get(key) {
+            return Some(p);
+        }
+        if !self.zygote.lean_apps.is_empty() && let Some(&p) = self.zygote.lean_apps.get(key) {
             return Some(p);
         }
         self.lean_apps.get(key).copied()
     }
     pub fn lean_app_insert(&mut self, key: (LeanParser, Vec<Pid>), p: Pid) {
         if self.lane_mode {
-            self.lane_lean_apps.insert(key, p);
+            self.lane.lean_apps.insert(key, p);
+        } else if self.in_zygote {
+            self.zygote.lean_apps.insert(key, p);
         } else {
             self.lean_apps.insert(key, p);
         }
     }
     pub fn symbol_get(&self, id: Pid) -> Option<&Written> {
-        if !self.lane_symbols.is_empty()
-            && let Some(w) = self.lane_symbols.get(&id)
-        {
+        if !self.lane.symbols.is_empty() && let Some(w) = self.lane.symbols.get(&id) {
+            return Some(w);
+        }
+        if !self.zygote.symbols.is_empty() && let Some(w) = self.zygote.symbols.get(&id) {
             return Some(w);
         }
         self.symbols.get(&id)
     }
     pub fn symbol_insert(&mut self, id: Pid, w: Written) {
         if self.lane_mode {
-            self.lane_symbols.insert(id, w);
+            self.lane.symbols.insert(id, w);
+        } else if self.in_zygote {
+            self.zygote.symbols.insert(id, w);
         } else {
             self.symbols.insert(id, w);
         }
     }
     pub fn decl_node_get(&self, id: Pid) -> Option<Name> {
-        if !self.lane_decl_nodes.is_empty()
-            && let Some(&n) = self.lane_decl_nodes.get(&id)
-        {
+        if !self.lane.decl_nodes.is_empty() && let Some(&n) = self.lane.decl_nodes.get(&id) {
+            return Some(n);
+        }
+        if !self.zygote.decl_nodes.is_empty() && let Some(&n) = self.zygote.decl_nodes.get(&id) {
             return Some(n);
         }
         self.decl_nodes.get(&id).copied()
     }
     pub fn decl_node_insert(&mut self, id: Pid, n: Name) {
         if self.lane_mode {
-            self.lane_decl_nodes.insert(id, n);
+            self.lane.decl_nodes.insert(id, n);
+        } else if self.in_zygote {
+            self.zygote.decl_nodes.insert(id, n);
         } else {
             self.decl_nodes.insert(id, n);
         }
     }
     pub fn unsupported_decl_holes(&self, d: Name) -> Vec<Pid> {
-        self.decl_nodes.iter().chain(self.lane_decl_nodes.iter())
+        self.decl_nodes.iter().chain(self.zygote.decl_nodes.iter()).chain(self.lane.decl_nodes.iter())
             .filter(|&(&p, &n)| n == d && matches!(self.node(p), P::Unsupported(_)))
             .map(|(&p, _)| p)
             .collect()
     }
     pub fn has_unsupported_decl_hole(&self, d: Name) -> bool {
-        self.decl_nodes.iter().chain(self.lane_decl_nodes.iter())
+        self.decl_nodes.iter().chain(self.zygote.decl_nodes.iter()).chain(self.lane.decl_nodes.iter())
             .any(|(&p, &n)| n == d && matches!(self.node(p), P::Unsupported(_)))
     }
     pub fn is_lean_unreadable(&self, d: &Name) -> bool {
-        self.lean_unreadable.contains(d) || (!self.lane_lean_unreadable.is_empty() && self.lane_lean_unreadable.contains(d))
+        self.lean_unreadable.contains(d)
+            || (!self.zygote.lean_unreadable.is_empty() && self.zygote.lean_unreadable.contains(d))
+            || (!self.lane.lean_unreadable.is_empty() && self.lane.lean_unreadable.contains(d))
     }
     pub fn mark_lean_unreadable(&mut self, d: Name) {
         if self.lane_mode {
-            self.lane_lean_unreadable.insert(d);
+            self.lane.lean_unreadable.insert(d);
+        } else if self.in_zygote {
+            self.zygote.lean_unreadable.insert(d);
         } else {
             self.lean_unreadable.insert(d);
         }
     }
     pub fn add(&mut self, p: P) -> Pid {
         if self.lane_mode {
-            let id = (self.nodes.len() + self.lane_nodes.len()) as Pid;
-            self.lane_nodes.push(p);
+            let id = (self.nodes.len() + self.zygote.nodes.len() + self.lane.nodes.len()) as Pid;
+            self.lane.nodes.push(p);
+            id
+        } else if self.in_zygote {
+            let id = (self.nodes.len() + self.zygote.nodes.len()) as Pid;
+            self.zygote.nodes.push(p);
             id
         } else {
             self.nodes.push(p);
@@ -531,8 +587,12 @@ impl Graph {
     }
     pub fn add_closure(&mut self, v: V) -> u32 {
         if self.lane_mode {
-            let id = (self.closures.len() + self.lane_closures.len()) as u32;
-            self.lane_closures.push(v);
+            let id = (self.closures.len() + self.zygote.closures.len() + self.lane.closures.len()) as u32;
+            self.lane.closures.push(v);
+            id
+        } else if self.in_zygote {
+            let id = (self.closures.len() + self.zygote.closures.len()) as u32;
+            self.zygote.closures.push(v);
             id
         } else {
             self.closures.push(v);
@@ -542,12 +602,21 @@ impl Graph {
     pub fn set(&mut self, id: Pid, p: P) {
         let idx = id as usize;
         if self.lane_mode {
-            if idx < self.nodes.len() {
-                self.lane_overrides.insert(id, p);
-                self.lane_infos.insert(id, None);
+            let lane_start = self.nodes.len() + self.zygote.nodes.len();
+            if idx < lane_start {
+                self.lane.overrides.insert(id, p);
+                self.lane.infos.insert(id, None);
             } else {
-                self.lane_nodes[idx - self.nodes.len()] = p;
-                self.lane_infos.remove(&id);
+                self.lane.nodes[idx - lane_start] = p;
+                self.lane.infos.remove(&id);
+            }
+        } else if self.in_zygote {
+            if idx < self.nodes.len() {
+                self.zygote.overrides.insert(id, p);
+                self.zygote.infos.insert(id, None);
+            } else {
+                self.zygote.nodes[idx - self.nodes.len()] = p;
+                self.zygote.infos.remove(&id);
             }
         } else {
             self.nodes[idx] = p;
@@ -562,12 +631,17 @@ impl Graph {
         self.shrink_to_fit();
     }
     pub(super) fn shrink_to_fit(&mut self) {
-        self.nodes.shrink_to_fit();
-        self.infos.shrink_to_fit();
+        if !self.in_zygote && !self.lane_mode {
+            self.nodes.shrink_to_fit();
+            self.infos.shrink_to_fit();
+        }
     }
     /// The info of a parser whose info was computed.
     pub fn info_cached(&self, id: Pid) -> Shared<PInfo> {
-        if !self.lane_infos.is_empty() && let Some(slot) = self.lane_infos.get(&id) {
+        if !self.lane.infos.is_empty() && let Some(slot) = self.lane.infos.get(&id) {
+            return slot.clone().expect("parser info computed");
+        }
+        if !self.zygote.infos.is_empty() && let Some(slot) = self.zygote.infos.get(&id) {
             return slot.clone().expect("parser info computed");
         }
         self.infos.get(&id).cloned().expect("parser info computed")
@@ -575,12 +649,23 @@ impl Graph {
     /// The parser's info, as Lean's combinators compute it.
     pub fn info(&mut self, id: Pid) -> Shared<PInfo> {
         if self.lane_mode {
-            if !self.lane_infos.is_empty() {
-                match self.lane_infos.get(&id) {
+            if !self.lane.infos.is_empty() {
+                match self.lane.infos.get(&id) {
                     Some(Some(i)) => return i.clone(),
                     Some(None) => {
                         let i = self.compute_info(id);
-                        self.lane_infos.insert(id, Some(i.clone()));
+                        self.lane.infos.insert(id, Some(i.clone()));
+                        return i;
+                    }
+                    None => {}
+                }
+            }
+            if !self.zygote.infos.is_empty() {
+                match self.zygote.infos.get(&id) {
+                    Some(Some(i)) => return i.clone(),
+                    Some(None) => {
+                        let i = self.compute_info(id);
+                        self.lane.infos.insert(id, Some(i.clone()));
                         return i;
                     }
                     None => {}
@@ -590,7 +675,26 @@ impl Graph {
                 return i.clone();
             }
             let i = self.compute_info(id);
-            self.lane_infos.insert(id, Some(i.clone()));
+            self.lane.infos.insert(id, Some(i.clone()));
+            return i;
+        }
+        if self.in_zygote {
+            if !self.zygote.infos.is_empty() {
+                match self.zygote.infos.get(&id) {
+                    Some(Some(i)) => return i.clone(),
+                    Some(None) => {
+                        let i = self.compute_info(id);
+                        self.zygote.infos.insert(id, Some(i.clone()));
+                        return i;
+                    }
+                    None => {}
+                }
+            }
+            if let Some(i) = self.infos.get(&id) {
+                return i.clone();
+            }
+            let i = self.compute_info(id);
+            self.zygote.infos.insert(id, Some(i.clone()));
             return i;
         }
         if let Some(i) = self.infos.get(&id) {

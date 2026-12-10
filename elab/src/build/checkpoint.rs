@@ -380,6 +380,15 @@ pub(super) struct Held {
 
 impl Held {
     pub(super) fn new(n: usize) -> Self { Held { present: vec![false; n], on_stand_ins: vec![false; n], stand_in: vec![false; n] } }
+    pub(super) fn reallocate(&mut self) {
+        let (p, o, s) = (self.present.clone(), self.on_stand_ins.clone(), self.stand_in.clone());
+        let old = (
+            std::mem::replace(&mut self.present, p),
+            std::mem::replace(&mut self.on_stand_ins, o),
+            std::mem::replace(&mut self.stand_in, s),
+        );
+        std::mem::forget(old);
+    }
 }
 
 /// The lanes' parent, between the processes it forks for the lanes' modules: it installs each published module that a
@@ -629,9 +638,26 @@ impl<'a> Zygote<'a> {
             leap_sys::write_watch::before_fork();
         }
         leap_sys::allocator::zygote_after_first_fork();
+        lean_rt::obj::after_base_freeze();
         if let Some(kernel) = cx.e.m.kernel.as_mut() {
             kernel.reallocate_buffers();
         }
+        cx.e.layer_for_lane();
+        cx.e.m.layer_for_lane();
+        cx.e.m.info.freeze_base();
+        crate::env::reseat_artifact_table();
+        cx.e.m.env.layer_for_lane();
+        if let Some(m) = cx.e.m.modules.as_mut() {
+            m.layer_for_lane();
+        }
+        cx.export.layer_for_lane();
+        cx.ps.rebox_for_lane();
+        cx.ps.freeze_base();
+        crate::parse::tokens::TokenStr::layer_for_lane();
+        crate::elab::hygiene::layer_for_lane();
+        crate::elab::stx_tmpl::layer_for_lane();
+        crate::elab::lean_meta::layer_for_zygote(&mut cx.e);
+        cx.artifacts.layer_for_lane();
     }
 
     pub(super) fn build_image_caches(&mut self) {
@@ -686,12 +712,18 @@ impl<'a> Zygote<'a> {
             let imports: Vec<Vec<(usize, Option<crate::artifact::Hash>)>> = ready.iter()
                 .map(|&k| self.lane.imports[k].clone().into_iter().map(|j| (j, self.published_artifact(j))).collect()).collect();
             let (c, layout) = (self.cache.as_ref().expect("the user's cache"), self.layout);
-            let entries = super::par::map(&ready.iter().zip(&imports).collect::<Vec<_>>(), |&(&k, imports)| {
+            let pairs: Vec<_> = ready.iter().zip(&imports).collect();
+            let lookup = |&(&k, imports): &(&usize, &Vec<(usize, Option<crate::artifact::Hash>)>)| {
                 let settings = c.settings.get(&layout.names[k]).map_or("", |raw| raw.get());
                 let artifact = |j| imports.iter().find(|&&(i, _)| i == j).and_then(|&(_, hash)| hash);
                 super::driver::cache_key(layout, &c.base, c.set_hashes, k, settings, artifact).and_then(|key| c.cache.lookup(&key, &layout.files[k]))
                     .filter(|entry| !c.leap_only || super::user_cache::leap_built(c.cache, entry))
-            });
+            };
+            let entries = if pairs.len() <= 8 || leap_sys::allocator::base_frozen() {
+                pairs.iter().map(lookup).collect()
+            } else {
+                super::par::map(&pairs, lookup)
+            };
             for (k, entry) in ready.into_iter().zip(entries) {
                 let Some(entry) = entry else {
                     self.uncached[k] = true;

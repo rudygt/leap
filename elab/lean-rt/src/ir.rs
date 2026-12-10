@@ -468,6 +468,19 @@ impl Head {
         if self.is_extern() { self.ext.as_deref() } else { None }
     }
 
+    pub fn needs_freeze_for_fork(&self) -> bool {
+        match &self.0 {
+            HeadInner::Given(_) => true,
+            HeadInner::Held(_, cell) | HeadInner::Image(_, cell) | HeadInner::Packed { decoded: cell, .. } => {
+                cell.get().is_some()
+            }
+            HeadInner::GivenFrozen(_)
+            | HeadInner::FrozenHeld(_, _)
+            | HeadInner::FrozenImage(_, _)
+            | HeadInner::FrozenPacked { .. } => false,
+        }
+    }
+
     pub fn freeze_for_fork(&mut self) {
         let leaked = |a: &std::sync::Arc<DeclHead>| -> &'static DeclHead {
             let b: &'static std::sync::Arc<DeclHead> = Box::leak(Box::new(std::sync::Arc::clone(a)));
@@ -498,15 +511,27 @@ impl From<DeclHead> for Head {
 }
 
 thread_local! {
+    static ZYGOTE_FROZEN_HEADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ZYGOTE_HEAD_CACHE: std::cell::RefCell<rustc_hash::FxHashMap<usize, &'static DeclHead>> =
+        std::cell::RefCell::new(rustc_hash::FxHashMap::default());
     static LANE_FROZEN_HEADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LANE_HEAD_CACHE: std::cell::RefCell<rustc_hash::FxHashMap<usize, &'static DeclHead>> =
         std::cell::RefCell::new(rustc_hash::FxHashMap::default());
 }
 
-/// Freeze inherited `Head` `OnceLock`s in a forked lane so lazy signature decodes go into a
-/// lane-local side cache instead of writing into inherited zygote pages.
+/// Freeze inherited `Head` `OnceLock`s in the zygote or a forked lane so lazy signature decodes go
+/// into a side cache instead of writing into frozen base or inherited zygote pages.
 pub(crate) fn touch_lane_head_cache() {
+    ZYGOTE_HEAD_CACHE.with(|c| { let _ = c.borrow().len(); });
     LANE_HEAD_CACHE.with(|c| { let _ = c.borrow().len(); });
+}
+
+pub(crate) fn freeze_heads_for_zygote() {
+    ZYGOTE_FROZEN_HEADS.set(true);
+    ZYGOTE_HEAD_CACHE.with(|c| {
+        let old = std::mem::take(&mut *c.borrow_mut());
+        std::mem::forget(old);
+    });
 }
 
 pub(crate) fn freeze_heads_for_lane() {
@@ -523,15 +548,31 @@ impl std::ops::Deref for Head {
         if let Some(h) = self.decoded_ref() {
             return h;
         }
-        if LANE_FROZEN_HEADS.get()
-            && let HeadInner::Image(d, _) | HeadInner::Packed { decl: d, .. } = &self.0
-        {
-            let key = d.addr();
+        let frozen_key = match &self.0 {
+            HeadInner::Image(d, _) | HeadInner::Packed { decl: d, .. } => Some((d.addr(), Some(*d))),
+            HeadInner::Held(d, _) => Some((d.borrow().addr(), None)),
+            _ => None,
+        };
+        if LANE_FROZEN_HEADS.get() && let Some((key, src)) = frozen_key {
+            if let Some(h) = ZYGOTE_HEAD_CACHE.with(|cache| cache.borrow().get(&key).copied()) {
+                return h;
+            }
             return LANE_HEAD_CACHE.with(|cache| {
                 if let Some(&h) = cache.borrow().get(&key) {
                     return h;
                 }
-                crate::learned::note_decoded(*d);
+                if let Some(d) = src { crate::learned::note_decoded(d); }
+                let leaked: &'static DeclHead = Box::leak(Box::new(self.decode_uncached()));
+                cache.borrow_mut().insert(key, leaked);
+                leaked
+            });
+        }
+        if ZYGOTE_FROZEN_HEADS.get() && let Some((key, src)) = frozen_key {
+            return ZYGOTE_HEAD_CACHE.with(|cache| {
+                if let Some(&h) = cache.borrow().get(&key) {
+                    return h;
+                }
+                if let Some(d) = src { crate::learned::note_decoded(d); }
                 let leaked: &'static DeclHead = Box::leak(Box::new(self.decode_uncached()));
                 cache.borrow_mut().insert(key, leaked);
                 leaked

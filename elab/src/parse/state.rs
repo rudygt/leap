@@ -42,6 +42,7 @@ pub struct Export {
     pub builtin: Value,
     pub modules: FxHashMap<String, Module>,
     lane_mode: bool,
+    zygote_modules: FxHashMap<String, Option<Module>>,
     lane_modules: FxHashMap<String, Option<Module>>,
     graph: ImportGraph,
 }
@@ -67,6 +68,15 @@ struct ImportNode {
 
 impl ImportGraph {
     fn layer_for_lane(&mut self) {
+        if self.lane_mode {
+            let (f0, f1, f2) = (self.lane_index.clone(), self.lane_nodes.clone(), self.lane_overrides.clone());
+            let old = (
+                std::mem::replace(&mut self.lane_index, f0),
+                std::mem::replace(&mut self.lane_nodes, f1),
+                std::mem::replace(&mut self.lane_overrides, f2),
+            );
+            std::mem::forget(old);
+        }
         self.lane_mode = true;
     }
 
@@ -187,18 +197,25 @@ impl Export {
     pub fn from_modules(builtin: Value, modules: FxHashMap<String, Module>) -> Self {
         let mut graph = ImportGraph::default();
         for (name, module) in &modules { graph.set(name, module); }
-        Self { builtin, modules, lane_mode: false, lane_modules: FxHashMap::default(), graph }
+        Self { builtin, modules, lane_mode: false, zygote_modules: FxHashMap::default(), lane_modules: FxHashMap::default(), graph }
     }
     pub fn layer_for_lane(&mut self) {
+        if self.lane_mode {
+            assert!(self.zygote_modules.is_empty(), "a lane forked from a lane");
+            self.zygote_modules = std::mem::take(&mut self.lane_modules);
+        }
         self.lane_mode = true;
         self.graph.layer_for_lane();
     }
     #[inline]
     pub fn get(&self, name: &str) -> Option<&Module> {
-        if self.lane_mode
-            && let Some(entry) = self.lane_modules.get(name)
-        {
-            return entry.as_ref();
+        if self.lane_mode {
+            if let Some(entry) = self.lane_modules.get(name) {
+                return entry.as_ref();
+            }
+            if let Some(entry) = self.zygote_modules.get(name) {
+                return entry.as_ref();
+            }
         }
         self.modules.get(name)
     }
