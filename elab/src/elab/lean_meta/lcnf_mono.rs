@@ -1749,7 +1749,7 @@ fn let_value_depends_on_set(val: Ref<'_, LcnfLetValue>, set: &FVarMap<()>) -> bo
 
 struct ExtractClosedCtx<'a> {
     overlay: SimpOverlay,
-    base_name: NativeName,
+    base_name: Obj<Name>,
     scc_names: SmallVec<[Obj<Name>; 4]>,
     env_obj: Obj<Any>,
     exporting: bool,
@@ -2167,8 +2167,8 @@ impl<'a> ExtractClosedCtx<'a> {
         }
 
         let suffix = format!("_closed_{}", self.decls.len());
-        let native_name = rt.elab().m.st().names.str_scoped(self.base_name, &suffix);
-        let name = syntax::lean_name_owned(&mut rt.host, native_name);
+        let suffix = Obj::<Name>::str(Obj::anonymous_impl(), Obj::string_of(&suffix));
+        let name = lean_rt::calls::append_name(rt, self.base_name.clone(), suffix)?;
         let new_env = lean_rt::calls::lcnf_cache_closed_term_name(
             rt,
             self.env_obj.clone(),
@@ -2422,7 +2422,7 @@ lean_rt::prim! {
             .iter()
             .map(|d| d.to_signature().name().to_owned())
             .collect();
-        let base_name = syntax::native_name_ref(&mut rt.host, decl.borrow().to_signature().name());
+        let base_name = decl.borrow().to_signature().name().to_owned();
         let saved_env = env_obj.clone();
         let mut ctx = ExtractClosedCtx {
             overlay,
