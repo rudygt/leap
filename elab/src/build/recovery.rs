@@ -495,10 +495,12 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
     let mut lane_externs_len = vec![usize::MAX; lanes.count];
     let zygote_watch_log = lanes.root.join("write-watch-zygote.jsonl");
     leap_sys::write_watch::log_header(&zygote_watch_log);
+    let mut lane_forks: u64 = 0;
     // In the lane: its index; in the parent: none, with the lane running.
     let mut fork = |i: usize, module: usize, kernel: Option<(String, crate::kernel::worker::EndpointId)>, failures: &Failures,
                 dirty: &mut bool, externs_stale: bool, oom_before: Option<u64>,
                 running: &mut rustc_hash::FxHashMap<libc::pid_t, LaneProcess>, watch: &mut Watch| -> Option<usize> {
+        lane_forks += 1;
         let attempt_id = if leap_sys::write_watch::enabled() {
             leap_sys::write_watch::next_attempt_id()
         } else {
@@ -662,8 +664,8 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
         // Every lane between processes with none ready, or ended for good: what is left unpublished, no lane can build.
         // The processes that said they are done are reaped first.
         if running.is_empty() && leaving.is_empty() {
-            if next_attempt_id > 1 {
-                log_zygote_memory(next_attempt_id - 1);
+            if lane_forks > 0 {
+                log_zygote_memory(lane_forks);
             }
             if leap_sys::write_watch::mode().watch_zygote() {
                 leap_sys::write_watch::finish_and_append_jsonl(&zygote_watch_log, "zygote", "zygote", "normal");
