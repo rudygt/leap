@@ -3445,8 +3445,13 @@ impl<H: Host> Rt<H> {
                 self.enter(f, code, &[])?
             }
         };
+        let p_after_eval = if routing && leap_sys::allocator::pub_trace() {
+            leap_sys::allocator::pub_used_bytes()
+        } else {
+            0
+        };
         if routing && !use_priv && leap_sys::allocator::pub_trace() {
-            let delta = leap_sys::allocator::pub_used_bytes().saturating_sub(pub_before);
+            let delta = p_after_eval.saturating_sub(pub_before);
             if delta >= 64 * 1024 {
                 eprintln!(
                     "[pub-init-const] {} +{:.1} KiB",
@@ -3457,6 +3462,8 @@ impl<H: Host> Rt<H> {
         }
         let ret_obj = self.fns[f as usize].head.as_ref().unwrap().ret.is_obj();
         let mut shared = false;
+        let mut p_after_retain = p_after_eval;
+        let mut p_after_copy = p_after_eval;
         if ret_obj && v != 0 && v & 1 == 0 {
             // SAFETY: the constant's non-scalar object value, owned until marked persistent below.
             let obj = unsafe { Obj::from_word(v) };
@@ -3470,6 +3477,9 @@ impl<H: Host> Rt<H> {
                 } else {
                     obj
                 };
+                if leap_sys::allocator::pub_trace() {
+                    p_after_retain = leap_sys::allocator::pub_used_bytes();
+                }
                 match crate::obj::copy_priv_to_shared(obj.borrow()) {
                     Some(copied) => {
                         drop(obj);
@@ -3499,6 +3509,9 @@ impl<H: Host> Rt<H> {
             } else {
                 obj
             };
+            if routing && leap_sys::allocator::pub_trace() {
+                p_after_copy = leap_sys::allocator::pub_used_bytes();
+            }
             let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             let obj = if need_retain && self.host.can_hold_local_handles() && !obj.borrow().is_persistent() {
                 H::retain_cell_value(self, obj.borrow(), bx(0) as usize)?
@@ -3537,12 +3550,17 @@ impl<H: Host> Rt<H> {
         self.entry.set(f as usize, if shared { Entry::ConstShared(v) } else { Entry::Const(v) });
         self.learn_constant(f);
         if routing && leap_sys::allocator::pub_trace() {
-            let delta = leap_sys::allocator::pub_used_bytes().saturating_sub(pub_before);
+            let p_end = leap_sys::allocator::pub_used_bytes();
+            let delta = p_end.saturating_sub(pub_before);
             if delta >= 1024 * 1024 {
                 eprintln!(
-                    "[pub-const-big] {} (use_priv={use_priv}) +{:.2} MiB",
+                    "[pub-const-big] {} (use_priv={use_priv}) +{:.2} MiB (eval={:.2} retain={:.2} copy={:.2} rest={:.2})",
                     self.fns[f as usize].name.to_string(),
                     delta as f64 / (1024.0 * 1024.0),
+                    p_after_eval.saturating_sub(pub_before) as f64 / (1024.0 * 1024.0),
+                    p_after_retain.saturating_sub(p_after_eval) as f64 / (1024.0 * 1024.0),
+                    p_after_copy.saturating_sub(p_after_retain) as f64 / (1024.0 * 1024.0),
+                    p_end.saturating_sub(p_after_copy) as f64 / (1024.0 * 1024.0),
                 );
             }
         }

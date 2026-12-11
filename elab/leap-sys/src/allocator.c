@@ -392,7 +392,7 @@ void* leap_allocator_pub_alloc(size_t size, size_t align) {
     }
     st->pub_cursor = next;
     st->pub_payload_bytes += size;
-    if (size >= 262144) {
+    if (size >= 4096) {
         static int pub_big_trace = -1;
         if (pub_big_trace < 0) {
             pub_big_trace = getenv("LEAP_PUB_TRACE") != NULL ? 1 : 0;
@@ -400,7 +400,8 @@ void* leap_allocator_pub_alloc(size_t size, size_t align) {
         if (pub_big_trace) {
             static uint32_t pub_big_count = 0;
             static int in_pub_big = 0;
-            if (!in_pub_big && (pub_big_count < 200 || (size >= 1048576 && pub_big_count < 400))) {
+            size_t used_now = (size_t)(st->pub_cursor - st->pub_base);
+            if (!in_pub_big && used_now >= (200ULL << 20) && pub_big_count < 200) {
                 in_pub_big = 1;
                 uint8_t saved_mode = tls_mode;
                 tls_mode = 1;
