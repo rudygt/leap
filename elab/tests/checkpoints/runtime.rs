@@ -350,14 +350,14 @@ fn lowering_inlines_a_matcher_lean_code_registers() {
 /// A build module's declarations reach the interpreter only of modules whose environment holds them, however many lanes
 /// used them before. Module `A` declares `Shared.f`; its importer `L` runs it, so the zygote maps `A`'s IR before it forks
 /// the rest, and the importer `I` runs it from there. `O`, which imports neither, declares a `Shared.f` of its own and
-/// runs it and a caller of it, and `N` finds no `Shared.f`. No one environment holds `A` and `O`, so no stock compile
-/// of them all is compared: each module's messages show which `Shared.f` ran. The sizes order the modules: `A`, `L`,
-/// `I`, then the others.
+/// runs it and a caller of it, and `N` finds no `Shared.f`; each as stock, whose compile of each module holds only the
+/// modules it imports, as no one environment holds `A` and `O`. The sizes order the modules: `A`, `L`, `I`, then the
+/// others.
 #[test]
 fn a_build_module_s_declarations_reach_only_its_importers() {
     let padded = |source: &str, n: usize| format!("{source}\n/-{}-/\n", " ".repeat(n));
     let (l, i) = (padded(include_str!("../fixtures/build_ir_owner_learner.lean"), 1 << 16), padded(include_str!("../fixtures/build_ir_owner_importer.lean"), 1 << 15));
-    let project = fixture_unchecked(&[
+    let project = fixture_of_closures(&[
         ("CompPoly.Data.Bytes.Bias", include_str!("../fixtures/build_ir_owner_a.lean")),
         ("CompPoly.Data.Classes.LawfulBEq", &l),
         ("CompPoly.Multilinear.Unique", &i),
@@ -370,10 +370,7 @@ fn a_build_module_s_declarations_reach_only_its_importers() {
     let result = build_targets(&project, &out, &["CompPoly.Multilinear.Unique", "CompPoly.Data.Option.Lemmas", "CompPoly.Bivariate.Bytes"], &[]);
     let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
     assert!(result.status.success(), "fixture build aborted: {stderr}");
-    let order: Vec<String> = rows(&out).iter().map(|r| {
-        assert_eq!(r["status"], "built", "{r}\n{stderr}");
-        r["module"].as_str().unwrap().to_owned()
-    }).collect();
+    let order = statuses(&out, &stderr);
     assert_eq!(order.len(), 5, "{stderr}");
     assert_eq!(order[..3], ["CompPoly.Data.Bytes.Bias", "CompPoly.Data.Classes.LawfulBEq", "CompPoly.Multilinear.Unique"], "{stderr}");
     let mapped: usize = stderr.lines().filter_map(|l| l.strip_suffix(" IR sections mapped")?.rsplit(' ').next()?.parse::<usize>().ok()).sum();

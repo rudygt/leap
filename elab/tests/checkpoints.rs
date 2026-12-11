@@ -260,9 +260,15 @@ fn stock_key(project: &Project, modules: &[(&str, &str)]) -> String {
 /// LEAP_FIXTURE_STOCK_REQUESTS set it is recorded there first (a JSON line: key, project, the test, the modules with
 /// their sources), for validation's fixtures part to make before it runs the test again.
 fn stock_reference(project: &Project, files: &[(&str, &str)], on_stock: &[&str], i: usize) {
-    let module = files[i].0;
     let modules: Vec<(&str, &str)> = files[..=i].iter().copied().filter(|(m, _)| !on_stock.contains(m)).collect();
-    let key = stock_key(project, &modules);
+    stock_reference_of(project, files, &modules, i);
+}
+
+/// Stage stock's export of fixture module `files[i]` compiled with the fixture modules `modules` (in import order, the
+/// last `files[i]`) in place of the pinned module of its name.
+fn stock_reference_of(project: &Project, files: &[(&str, &str)], modules: &[(&str, &str)], i: usize) {
+    let module = files[i].0;
+    let key = stock_key(project, modules);
     let dir = scratch().join("fixture-stock").join(&key);
     let export = project.0.join("export");
     let names = std::fs::read_to_string(export.join("modules.txt")).unwrap();
@@ -334,11 +340,22 @@ fn fixture_on_stock(files: &[(&str, &str)], on_stock: &[&str]) -> Project {
     project
 }
 
-/// A project of the fixture modules `files`, in import order, on the dependencies' pinned data, with no stock compile to
-/// compare with: for modules no one environment holds together, as two that declare one name.
-fn fixture_unchecked(files: &[(&str, &str)]) -> Project {
+/// A project of the fixture modules `files`, in import order, on the dependencies' pinned data, each fixture module
+/// compared with stock's compile of it and the fixture modules it imports alone: for modules no one environment holds
+/// together, as two that declare one name.
+fn fixture_of_closures(files: &[(&str, &str)]) -> Project {
     let project = Project::temporary(pinned_project(files[0].0));
     write_fixtures(&project, files, &[]);
+    let imports: Vec<Vec<String>> = files.iter().map(|(_, source)| header(source).1.into_iter().map(|i| i.module).collect()).collect();
+    for i in 0..files.len() {
+        let mut closure = vec![false; files.len()];
+        closure[i] = true;
+        for j in (0..i).rev() {
+            closure[j] = (j + 1..=i).any(|k| closure[k] && imports[k].iter().any(|m| m == files[j].0));
+        }
+        let modules: Vec<(&str, &str)> = files[..=i].iter().zip(&closure).filter(|(_, &c)| c).map(|(&f, _)| f).collect();
+        stock_reference_of(&project, files, &modules, i);
+    }
     project
 }
 
