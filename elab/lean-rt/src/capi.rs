@@ -285,6 +285,7 @@ pub struct Dynlib(*mut c_void);
 
 impl Dynlib {
     pub fn load(path: &str) -> Result<Self, String> {
+        let _host = leap_sys::allocator::enter_process_heap();
         let p = std::ffi::CString::new(path).unwrap_or_default();
         // SAFETY: `p` is a NUL-terminated path.
         let h = unsafe { libc::dlopen(p.as_ptr(), libc::RTLD_LAZY | libc::RTLD_GLOBAL) };
@@ -304,6 +305,7 @@ impl Dynlib {
 
 impl Drop for Dynlib {
     fn drop(&mut self) {
+        let _host = leap_sys::allocator::enter_process_heap();
         // SAFETY: `self.0` came from `dlopen` and is closed once.
         unsafe { libc::dlclose(self.0) };
     }
@@ -314,6 +316,7 @@ pub struct DynlibSymbol(#[allow(dead_code)] *mut c_void);
 
 /// Load a shared library with global symbol visibility (`RTLD_GLOBAL`), lazily when `lazy` is true.
 fn load_library(lib: &std::path::Path, lazy: bool) -> Result<(), String> {
+    let _host = leap_sys::allocator::enter_process_heap();
     let path = std::ffi::CString::new(lib.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
     let flags = (if lazy { libc::RTLD_LAZY } else { libc::RTLD_NOW }) | libc::RTLD_GLOBAL;
     if unsafe { libc::dlopen(path.as_ptr(), flags) }.is_null() {
@@ -337,6 +340,7 @@ pub fn load_global_lazy(lib: &std::path::Path) -> Result<(), String> {
 pub fn ensure_cadical_init() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
+        let _host = leap_sys::allocator::enter_process_heap();
         unsafe extern "C" {
             fn initialize_cadical();
         }

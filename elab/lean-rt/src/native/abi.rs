@@ -415,6 +415,7 @@ impl Index {
     /// Load the native library at `lib` for good (a library is never unloaded), verify its [`VERSION`],
     /// and decode all module descriptors into safe slice-backed [`LoadedDesc`] views.
     pub(crate) fn load(lib: &std::path::Path) -> Result<Vec<LoadedDesc>, String> {
+        let _host = leap_sys::allocator::enter_process_heap();
         let path = std::ffi::CString::new(lib.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
         let sym = std::ffi::CString::new(INDEX_SYMBOL).unwrap();
         // SAFETY: `lib` is a native library leap compiled; its `INDEX_SYMBOL` points to an `Index`

@@ -1757,3 +1757,20 @@ void leap_allocator_pub_census_run(
     }
     tls_mode = saved_mode;
 }
+
+// Conservative scan of a sealed dispatch record's own bytes in every build: any aligned word inside the
+// publisher's private range `[priv_base, priv_end)` aborts rather than silently reading live publisher data.
+void leap_allocator_check_no_private_words(const void* ptr, size_t len) {
+    if (priv_base == 0 || priv_end <= priv_base || ptr == NULL) return;
+    size_t words = len / sizeof(uintptr_t);
+    const uintptr_t* p = (const uintptr_t*)ptr;
+    for (size_t i = 0; i < words; i++) {
+        uintptr_t w;
+        memcpy(&w, p + i, sizeof(uintptr_t));
+        if (w >= priv_base && w < priv_end) {
+            fprintf(stderr, "leap: dispatch record contains publisher-private word 0x%lx at byte offset %zu (priv 0x%lx..0x%lx)\n",
+                (unsigned long)w, i * sizeof(uintptr_t), (unsigned long)priv_base, (unsigned long)priv_end);
+            abort();
+        }
+    }
+}

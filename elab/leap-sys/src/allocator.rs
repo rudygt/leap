@@ -87,6 +87,7 @@ unsafe extern "C" {
     safe fn leap_allocator_module_arena_destroy(base: usize, end: usize);
     safe fn leap_allocator_module_arena_base() -> usize;
     safe fn leap_allocator_module_arena_used(base: usize) -> usize;
+    safe fn leap_allocator_check_no_private_words(ptr: *const u8, len: usize);
     safe fn mi_collect(force: bool);
     safe fn leap_allocator_collect_default_heap(force: bool);
     safe fn leap_allocator_getdents64(fd: libc::c_int, buf: *mut u8, len: usize) -> isize;
@@ -271,6 +272,12 @@ impl Drop for ProcessHeapGuard {
             leap_allocator_module_arena_enter(base, end);
         }
     }
+}
+
+/// Conservative scan of `value`'s own bytes in every build: aborts if any aligned word falls inside the
+/// publisher's private arena `[priv_base, priv_end)`.
+pub fn check_no_private_words<T>(value: &T) {
+    leap_allocator_check_no_private_words(value as *const T as *const u8, std::mem::size_of::<T>());
 }
 
 /// The `MADV_DONTFORK` user-slice span of the zygote's private heap: never mapped by any forked lane.
