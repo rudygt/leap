@@ -216,22 +216,10 @@ pub fn after_fork() {
 }
 
 /// In the zygote, once, on the thread that forks its lanes, before the first fork: what it allocated so far is the
-/// base its lanes share. Prepares the `MADV_DONTFORK` private arena and the append-only publish arena.
+/// base its lanes share. The zygote keeps allocating on its ordinary heap, which each lane inherits as of its fork; a
+/// lane allocates in an arena of its own ([`after_fork`]).
 pub fn freeze_base() {
     assert!(!BASE_FROZEN.swap(true, Ordering::Relaxed), "the base is frozen once");
-    leap_allocator_prepare_private_heap();
-    leap_allocator_prepare_publish_arena();
-    let priv_lo = leap_allocator_private_start();
-    let priv_hi = leap_allocator_private_end();
-    assert!(priv_lo != 0 && priv_hi > priv_lo, "zygote private arena reservation failed");
-    let pub_lo = leap_allocator_pub_base();
-    let pub_sz = leap_allocator_pub_size();
-    assert!(pub_lo != 0 && pub_sz > 0, "zygote publish arena reservation failed");
-    PRIV_BASE.store(priv_lo, Ordering::Release);
-    PRIV_SIZE.store(priv_hi - priv_lo, Ordering::Release);
-    PUB_BASE.store(pub_lo, Ordering::Release);
-    PUB_SIZE.store(pub_sz, Ordering::Release);
-    ZYGOTE_ROUTING.store(true, Ordering::Release);
 }
 
 /// Seal the publish arena's current tail page before `fork()` so future publishes allocate on fresh pages.
