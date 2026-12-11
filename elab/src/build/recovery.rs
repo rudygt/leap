@@ -459,7 +459,6 @@ fn log_zygote_memory(forks: u64) {
     );
 }
 
-/// Whether this process is a lane forked by [`fork_lanes`].
 /// Whether this process is a lane's, or this thread builds a module of a build that builds modules on threads: either
 /// builds what it was dispatched over the publisher's sealed state.
 pub(crate) fn in_lane() -> bool {
@@ -471,7 +470,24 @@ pub(crate) fn in_lane() -> bool {
 /// again for its next, and afresh to replay without a module it faulted in. The parent stays single-threaded and
 /// samples the memory of the whole build into OUT. `startup` is the shared load's instructions and cycles, the build's
 /// first unit.
-pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_mem: bool, zygote: &mut super::checkpoint::Zygote) -> Fork {
+///
+/// With `threads`, the publisher builds each module on a thread of its own in place of a lane's process
+/// ([`super::threads`]), and returns once every module is built.
+pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_mem: bool, zygote: &mut super::checkpoint::Zygote,
+                         threads: Option<Threads<'_>>) -> Fork {
+    std::thread::scope(|scope| fork_lanes_in(scope, lanes, out, startup, track_mem, zygote, threads))
+}
+
+/// What the publisher builds modules on threads with: itself, and what every module shares.
+pub(super) struct Threads<'a> {
+    pub(super) publisher: &'a leap_sys::generation::Publisher,
+    pub(super) shared: &'a super::driver::ModuleShared<'a>,
+}
+
+fn fork_lanes_in<'scope, 'env>(scope: &'scope std::thread::Scope<'scope, 'env>, lanes: &Lanes, out: &Path, startup: (u64, u64),
+                               track_mem: bool, zygote: &mut super::checkpoint::Zygote, threads: Option<Threads<'env>>) -> Fork {
+    // The module threads running, when the build builds modules on threads.
+    let mut module_threads: Vec<super::threads::ModuleThread<'scope>> = Vec::new();
     let main = std::process::id();
     if crate::instr::enabled() {
         let unit = serde_json::json!({"unit": "startup", "module": null, "stage": "startup", "instructions": startup.0,
@@ -660,7 +676,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                 }
             }
             while !pub_census_draining && let Some(&i) = idle.first() {
-                if !super::checkpoint::admits_another(running.len()) {
+                if !super::checkpoint::admits_another(running.len() + module_threads.len()) {
                     if !held_back { eprintln!("the build holds lanes back: memory is short"); }
                     held_back = true;
                     break;
@@ -675,6 +691,31 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                 lane_externs_len[i] = cur_len;
                 let save_learning = zygote.remaining_unpublished() > 1;
                 zygote.freeze_for_fork();
+                if let Some(threads) = &threads {
+                    if lane_dirty[i] || !works[i].join("skips.json").exists() {
+                        fs::write(works[i].join("skips.json"), serde_json::to_vec(&failures[i]).expect("serialize skips")).expect("write a lane's skips");
+                        lane_dirty[i] = false;
+                    }
+                    watch[i] = Watch { oom_before: oom, kernel: kernel.as_ref().map(|k| k.1), ..Watch::default() };
+                    let sealed = {
+                        let (cx, held) = zygote.sealed_state();
+                        super::threads::capture(threads.publisher, cx, held)
+                    };
+                    seal_zygote_for_fork();
+                    let dispatch = super::threads::Dispatch {
+                        lane: i,
+                        lanes: lanes.count,
+                        module: zygote.module_of(i),
+                        kernel: kernel.map(|k| k.0),
+                        work: works[i].clone(),
+                        out: lanes.root.join(i.to_string()),
+                        checkpoints: lanes.checkpoints.clone(),
+                        sealed: threads.publisher.dispatch(sealed),
+                    };
+                    module_threads.push(super::threads::spawn(scope, dispatch, threads.shared));
+                    zygote.clear_kernel_lane_extra();
+                    continue;
+                }
                 if let Some(i) = fork(i, zygote.module_of(i), kernel, &failures[i], &mut lane_dirty[i], externs_stale, oom, &mut running, &mut watch[i]) {
                     // The lane keeps the supervisor's state as it inherited it: a drop would free into pages it shares.
                     std::mem::forget((recorder, works, failures, running, leaving, watch, codes, idle, lane_dirty, lane_externs_len, census, pub_census_path, pub_census_targets, zygote_watch_log));
@@ -688,7 +729,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
         }
         // Every lane between processes with none ready, or ended for good: what is left unpublished, no lane can build.
         // The processes that said they are done are reaped first.
-        if running.is_empty() && leaving.is_empty() {
+        if running.is_empty() && leaving.is_empty() && module_threads.is_empty() {
             if pub_census_draining {
                 if zygote.has_restage_in_flight() {
                     // Wait for in-flight restage helper before running the drained census.
@@ -750,7 +791,9 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
             .chain(dones.iter().map(|pid| running[pid].done.as_ref().expect("a done pipe").as_raw_fd()))
             .chain(running.values().chain(leaving.values()).map(|p| p.pidfd.as_raw_fd()))
             .chain(zygote.restage_pidfds().into_iter().flatten())
+            .chain(module_threads.iter().map(|t| t.done.as_raw_fd()))
             .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
+        let threads_at = fds.len() - module_threads.len();
         let next_wake = match (recorder.is_some(), held_back) {
             (true, _) => next_sample.min(next_watch),
             (false, true) => (now + super::memory::SAMPLE_INTERVAL).min(next_watch),
@@ -778,6 +821,21 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
             } else {
                 running.insert(pid, process);
             }
+        }
+        // A module thread done with its module: the publisher takes what it published, joins it, and unmaps its arena.
+        let mut k = 0;
+        for slot in threads_at..fds.len() {
+            if fds[slot].revents == 0 { k += 1; continue; }
+            let thread = module_threads.remove(k);
+            if let Err(panic) = thread.handle.join() {
+                std::panic::resume_unwind(panic);
+            }
+            drop(thread.done);
+            drop(thread.arena);
+            zygote.lane_ended(thread.lane);
+            zygote.lane_free(thread.lane);
+            std::mem::take(&mut watch[thread.lane]).kill_kernel();
+            idle.insert(thread.lane);
         }
         // Each lane by its pid: the zygote's other children (kernel workers it replaced) are their owner's to reap.
         let ended: Vec<(libc::pid_t, libc::c_int)> = running.keys().chain(leaving.keys())
@@ -898,6 +956,9 @@ mod lanes {
     /// available memory and the modules to build allow, up to [`MAX_LANES`].
     pub(super) fn plan(layout: &super::super::layout::Layout, targets: &super::super::Targets<'_>) -> (usize, usize) {
         let modules = layout.closure(&targets.only).into_iter().filter(|&taken| taken).count();
+        if let Some(threads) = super::super::threads::threads() {
+            return (threads, modules);
+        }
         if let Ok(lanes) = std::env::var("LEAP_BUILD_LANES") {
             return (lanes.parse().expect("LEAP_BUILD_LANES: a number of lanes"), modules);
         }

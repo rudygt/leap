@@ -7805,3 +7805,27 @@ mod region_header_cache_tests {
         assert!(rejected_ver.is_empty());
     }
 }
+
+/// The publisher's runtime, sealed: the shell it moves to a fresh page on its next epoch ([`rebox_for_epoch`]), for the
+/// module threads dispatched now; with the term elaborator kinds of the publisher's thread.
+pub(crate) struct SealedRuntime {
+    shell: leap_sys::generation::Shell<Meta<crate::meta::Meta>>,
+    term_elab_kinds: rustc_hash::FxHashSet<String>,
+}
+
+pub(crate) fn seal_runtime(publisher: &leap_sys::generation::Publisher, e: &mut Elab<crate::meta::Meta>) -> SealedRuntime {
+    let meta = Meta::<crate::meta::Meta>::enter(e).expect("the publisher's meta layer");
+    SealedRuntime {
+        shell: publisher.sealed(&*meta),
+        term_elab_kinds: TERM_ELAB_KINDS.with(|m| m.borrow().clone()),
+    }
+}
+
+/// The calling module thread's runtime over the publisher's sealed one, installed for the thread until the lifetime is
+/// dropped; as a lane's after `layer_for_lane`.
+pub(crate) fn install_module_runtime(sealed: &'static SealedRuntime) -> lend::WorkerRuntimeLifetime {
+    TERM_ELAB_KINDS.with(|m| *m.borrow_mut() = sealed.term_elab_kinds.clone());
+    let rt = &sealed.shell.get().rt;
+    let meta = Meta { rt: Rt::view_at(rt, MetaHost::view(&rt.host)) };
+    lend::install_worker_runtime(Box::new(meta))
+}

@@ -678,7 +678,26 @@ fn build_with(
             return Some(0);
         }
         let track_mem = std::env::var_os("LEAP_PROFILE_BUILD").is_some() || !matches!(inputs, super::Inputs::Plan { .. });
-        let (index, save_learning) = match recovery::fork_lanes(lanes, out, shared, track_mem, &mut zygote) {
+        // The publisher, when the build builds its modules on threads of this process rather than in lanes' processes.
+        let publisher = leap_sys::generation::Publisher::new();
+        let module_shared = ModuleShared {
+            app: &app,
+            base: &base,
+            cache: &cache,
+            layout: &layout,
+            leap_only,
+            olean_only,
+            only,
+            order: &order,
+            run_main,
+            set_hashes: &set_hashes,
+            settings: &settings,
+            stock_deps: &stock_deps,
+            toolchain,
+            top_out,
+        };
+        let threads = super::threads::threads().map(|_| recovery::Threads { publisher: &publisher, shared: &module_shared });
+        let (index, save_learning) = match recovery::fork_lanes(lanes, out, shared, track_mem, &mut zygote, threads) {
             recovery::Fork::Parent(code) => {
                 leap_sys::allocator::set_zygote_default_shared();
                 // The lanes handed the zygote what they prepared and resolved: it keeps them for later runs.
@@ -771,7 +790,6 @@ fn build_with(
         return Some(0);
     } else { out };
     let module_shared = ModuleShared {
-        inputs,
         app: &app,
         base: &base,
         cache: &cache,
@@ -806,25 +824,24 @@ fn build_with(
 
 /// What the module loop of a build process (a sequential build, or a lane's process) works with: the build's inputs
 /// and layout, its state, and the process's own outputs and counters.
-struct ModuleLoop<'a> {
-    shared: &'a ModuleShared<'a>,
-    cx: Cx,
-    held: &'a mut super::checkpoint::Held,
-    kernel_setup: u64,
-    lane: Option<super::checkpoint::Lane>,
-    memory: Option<super::memory::Tracker>,
-    out: &'a Path,
-    recovery: Recovery,
-    save_lane_learning: bool,
-    startup: u64,
-    startup_cycles: u64,
-    stripe: Option<Stripe>,
-    watch_guard: Option<leap_sys::write_watch::LaneReportGuard>,
+pub(super) struct ModuleLoop<'a> {
+    pub(super) shared: &'a ModuleShared<'a>,
+    pub(super) cx: Cx,
+    pub(super) held: &'a mut super::checkpoint::Held,
+    pub(super) kernel_setup: u64,
+    pub(super) lane: Option<super::checkpoint::Lane>,
+    pub(super) memory: Option<super::memory::Tracker>,
+    pub(super) out: &'a Path,
+    pub(super) recovery: Recovery,
+    pub(super) save_lane_learning: bool,
+    pub(super) startup: u64,
+    pub(super) startup_cycles: u64,
+    pub(super) stripe: Option<Stripe>,
+    pub(super) watch_guard: Option<leap_sys::write_watch::LaneReportGuard>,
 }
 
 /// What every module of a build works with, whichever process or thread builds it: the build's inputs and layout.
 pub(super) struct ModuleShared<'a> {
-    pub(super) inputs: &'a super::Inputs,
     pub(super) app: &'a App,
     pub(super) base: &'a crate::artifact::Hash,
     pub(super) cache: &'a Option<super::user_cache::UserCache>,
@@ -843,9 +860,9 @@ pub(super) struct ModuleShared<'a> {
 
 /// Build the modules this process has to (a lane's module, or every selected one), write their status, and release
 /// the build's state.
-fn build_modules(l: ModuleLoop<'_>) -> Option<i32> {
-    let ModuleLoop { shared, mut cx, mut held, mut kernel_setup, mut lane, mut memory, out, mut recovery, save_lane_learning, startup, startup_cycles, mut stripe, mut watch_guard } = l;
-    let ModuleShared { inputs, app, base, cache, layout, leap_only, olean_only, only, order, run_main, set_hashes, settings, stock_deps, toolchain, top_out } = *shared;
+pub(super) fn build_modules(l: ModuleLoop<'_>) -> Option<i32> {
+    let ModuleLoop { shared, mut cx, mut held, kernel_setup, mut lane, memory, out, recovery, save_lane_learning, startup, startup_cycles, stripe, mut watch_guard } = l;
+    let ModuleShared { app, base, cache, layout, leap_only, olean_only, only, order, run_main, set_hashes, settings, stock_deps, toolchain, top_out } = *shared;
     // Each line one write, so a build that aborts leaves whole lines.
     let mut status = std::fs::File::options().create(true).write(true).append(stripe.is_some()).truncate(stripe.is_none())
         .open(out.join("status.jsonl")).expect("status.jsonl");
@@ -1842,6 +1859,17 @@ pub(super) struct Reference {
 }
 
 impl Reference {
+    /// Stock's reference for module `m` alone (stock's `stock`-th): what a module's thread compares its build with.
+    pub(super) fn for_module(&self, m: &str, stock: usize) -> Self {
+        Reference {
+            export: self.export.clone(),
+            meta: self.meta.clone(),
+            parse: self.parse.get(m).map(|p| (m.to_owned(), p.clone())).into_iter().collect(),
+            visibility: self.visibility.get(&stock).map(|v| (stock, v.clone())).into_iter().collect(),
+            header_references: self.header_references,
+        }
+    }
+
     /// Drop module `m`'s (stock's `stock`-th) parser entries and visibility: the build will not need them.
     pub(super) fn drop_module(&mut self, m: &str, stock: usize) {
         if leap_sys::allocator::base_frozen() || super::recovery::in_lane() {
@@ -3471,7 +3499,7 @@ fn mentioned_in(st: &crate::env::Store, mut todo: Vec<crate::expr::Expr>) -> Vec
 /// The executable of `--run-main`'s program (`IO.appPath`): a file that runs it (`--app-path`), or OUT/M.exe, written to
 /// run, this build again with `--run-main` and the program's own arguments in an OUT of its own: its output, then its
 /// exit status.
-enum App {
+pub(super) enum App {
     File(std::path::PathBuf),
     /// The build's arguments up to its OUT argument, and after it but the program's.
     Rerun((Vec<String>, Vec<String>)),

@@ -1656,6 +1656,11 @@ impl<'a> Zygote<'a> {
         self.lane_module[lane] = None;
     }
 
+    /// The build context and the held modules, as the publisher seals them for a module thread.
+    pub(super) fn sealed_state(&mut self) -> (&mut Cx, &Held) {
+        (self.cx, self.held)
+    }
+
     /// The module lane `lane` was claimed for, which its process builds.
     pub(super) fn module_of(&self, lane: usize) -> usize {
         self.lane_module[lane].expect("a lane's module")

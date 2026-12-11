@@ -1,0 +1,156 @@
+//! A build's modules on threads of the build process (`LEAP_BUILD_THREADS`, M2a): the publisher dispatches each ready
+//! module to a thread of its own, over its state as sealed at the dispatch, in place of forking a lane's process for it.
+use super::checkpoint::{Held, Stripe};
+use super::driver::{Cx, Lent, ModuleLoop, ModuleShared};
+use super::recovery::Recovery;
+use leap_sys::generation::{Publisher, Shell, Snapshot};
+use std::path::PathBuf;
+
+/// How many modules the build builds on threads at once; none for a build that forks lanes.
+pub(super) fn threads() -> Option<usize> {
+    std::env::var("LEAP_BUILD_THREADS").ok().map(|n| n.parse().expect("LEAP_BUILD_THREADS: a thread count"))
+}
+
+/// What the publisher sealed for a dispatch: read-only shells of its build context and held modules, its runtime,
+/// and the thread-locals a lane re-layers, captured on its thread.
+pub(super) struct Sealed {
+    cx: Shell<Cx>,
+    held: Shell<Held>,
+    runtime: crate::elab::lean_meta::SealedRuntime,
+    tokens: crate::parse::tokens::SealedTokens,
+    hygiene: crate::elab::hygiene::Sealed,
+    stx_tmpl: crate::elab::stx_tmpl::Sealed,
+}
+
+/// The publisher's side of a dispatch, right before the seal that makes what it captures part of the generation.
+pub(super) fn capture(publisher: &Publisher, cx: &mut Cx, held: &Held) -> Sealed {
+    let runtime = crate::elab::lean_meta::seal_runtime(publisher, &mut cx.e);
+    Sealed {
+        cx: publisher.snapshot(&*cx),
+        held: publisher.snapshot(held),
+        runtime,
+        tokens: crate::parse::tokens::TokenStr::seal(),
+        hygiene: crate::elab::hygiene::seal(),
+        stx_tmpl: crate::elab::stx_tmpl::seal(),
+    }
+}
+
+/// A module dispatched to a thread: the lane it takes the place of, the module, its kernel session, and the sealed
+/// state it builds over.
+pub(super) struct Dispatch {
+    pub(super) lane: usize,
+    pub(super) lanes: usize,
+    pub(super) module: usize,
+    pub(super) kernel: Option<String>,
+    /// The lane's recovery directory, its output directory, and the build's checkpoints.
+    pub(super) work: PathBuf,
+    pub(super) out: PathBuf,
+    pub(super) checkpoints: PathBuf,
+    pub(super) sealed: Snapshot<Sealed>,
+}
+
+impl Cx {
+    /// A module's build context over the publisher's sealed one, writing to `out`, for module `m` (stock's `stock`-th).
+    fn view(sealed: &'static Cx, out: PathBuf, m: &str, stock: usize) -> Cx {
+        assert!(sealed.parser_boot.is_none(), "a parser bootstrap at the seal");
+        Cx {
+            e: crate::elab::Elab::view(&sealed.e),
+            ps: Lent::new(crate::parse::parsers::Parsers::view(&sealed.ps)),
+            parser_boot: None,
+            export: crate::parse::state::Export::view(&sealed.export),
+            unloaded: sealed.unloaded.clone(),
+            reference: sealed.reference.as_ref().map(|r| r.for_module(m, stock)),
+            set_renamed: sealed.set_renamed.clone(),
+            set_renamed_stock: sealed.set_renamed_stock.clone(),
+            renamed: crate::shared::LaneMap::view(&sealed.renamed),
+            stock_ir_heads: Default::default(),
+            stock_oleans: Default::default(),
+            stock_auxiliaries: Default::default(),
+            out,
+            artifacts: super::artifacts::Artifacts::view(&sealed.artifacts),
+        }
+    }
+}
+
+/// Build the dispatched module on the calling thread, which works for it (its arena and overlay entered).
+pub(super) fn run(d: Dispatch, shared: &ModuleShared<'_>) {
+    let Dispatch { lane, lanes, module, kernel, work, out, checkpoints, sealed } = d;
+    sealed.enter(|s| {
+        crate::parse::tokens::TokenStr::enter_module(&s.tokens);
+        crate::elab::hygiene::enter_module(&s.hygiene);
+        crate::elab::stx_tmpl::enter_module(&s.stx_tmpl);
+        let _runtime = crate::elab::lean_meta::install_module_runtime(&s.runtime);
+        crate::elab::lean_meta::note_inherited_images();
+        let layout = shared.layout;
+        let mut cx = Cx::view(s.cx.get(), out.clone(), &layout.names[module], layout.stock[module]);
+        let mut held = Held::view(s.held.get());
+        let startup = crate::instr::count_with_workers();
+        let startup_cycles = crate::instr::cycles_with_workers();
+        let mut kernel_setup = 0;
+        if let Some(name) = kernel {
+            let kernel_start = crate::instr::count_with_workers();
+            let mut kernel = crate::kernel::worker::BuildKernel::connect(&name)
+                .unwrap_or_else(|reason| panic!("{}: {reason}", crate::kernel::worker::LOST_IDLE));
+            let extra = std::mem::take(&mut cx.e.m.kernel_lane_extra);
+            let modules = cx.e.m.modules.as_ref().expect("the build's modules");
+            for entry in &extra {
+                let &(k, ref at, from_cache) = *entry;
+                let native = cx.artifacts.native(k, modules);
+                let res = if from_cache { kernel.import_cached_section(native, at.clone()) } else { kernel.import_section(native, at.clone()) };
+                res.unwrap_or_else(|reason| panic!("{}: replaying pending kernel import: {reason}", crate::kernel::worker::LOST_IDLE));
+            }
+            cx.e.m.kernel = Some(kernel);
+            kernel_setup = crate::instr::count_with_workers() - kernel_start;
+        }
+        let stripe = Stripe::lane(checkpoints, lane, lanes);
+        let plan = stripe.forked(layout, module, &held.present_all());
+        super::driver::build_modules(ModuleLoop {
+            shared,
+            cx,
+            held: &mut held,
+            kernel_setup,
+            lane: Some(plan),
+            memory: None,
+            out: &out,
+            recovery: Recovery::at(work),
+            save_lane_learning: false,
+            startup,
+            startup_cycles,
+            stripe: Some(stripe),
+            watch_guard: None,
+        });
+    });
+}
+
+/// A module thread the publisher runs: its lane, the pipe the thread writes a byte to when done with its module, and
+/// the module's arena, which outlives the thread.
+pub(super) struct ModuleThread<'scope> {
+    pub(super) lane: usize,
+    pub(super) handle: std::thread::ScopedJoinHandle<'scope, ()>,
+    pub(super) done: std::io::PipeReader,
+    pub(super) arena: std::sync::Arc<leap_sys::allocator::ModuleArena>,
+}
+
+/// Start a thread for dispatch `d`, in `scope`.
+pub(super) fn spawn<'scope, 'env>(scope: &'scope std::thread::Scope<'scope, 'env>, d: Dispatch, shared: &'env ModuleShared<'env>)
+    -> ModuleThread<'scope>
+{
+    let lane = d.lane;
+    let arena = std::sync::Arc::new(leap_sys::allocator::ModuleArena::new().expect("a module arena"));
+    let (done, mut done_write) = std::io::pipe().expect("a module thread's pipe");
+    let in_arena = arena.clone();
+    let handle = std::thread::Builder::new()
+        .name(format!("module {}", d.module))
+        .stack_size(crate::stack::STACK_BYTES)
+        .spawn_scoped(scope, move || {
+            {
+                let _arena = in_arena.enter();
+                let overlay = lean_rt::obj::ModuleOverlay::new();
+                let _overlay = overlay.enter();
+                run(d, shared);
+            }
+            std::io::Write::write_all(&mut done_write, b"1").expect("tell the publisher a module is done");
+        })
+        .expect("start a module thread");
+    ModuleThread { lane, handle, done, arena }
+}

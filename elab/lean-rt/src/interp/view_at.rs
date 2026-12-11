@@ -75,15 +75,9 @@ impl<H: Host> Clone for ByText<H> {
 }
 
 impl<H: Host> Rt<H> {
-    /// A module's runtime over `sealed`, with host `host`.
-    ///
-    /// # Safety
-    /// `sealed` is the publisher's runtime as sealed at a generation: nothing writes it or what it reaches after the
-    /// seal (the publisher copies on its next epoch), and it outlives the runtime made, which the caller ensures by
-    /// holding a lease on the generation for as long as the runtime lives.
-    pub unsafe fn view_at(sealed: &Rt<H>, host: H) -> Self {
-        // SAFETY: the caller keeps `sealed` alive and unchanged for the life of the result.
-        let sealed: &'static Rt<H> = unsafe { &*(sealed as *const Rt<H>) };
+    /// A module's runtime over `sealed`, the publisher's runtime as sealed at a generation (reached through a snapshot
+    /// the module's thread entered, which holds the lease), with host `host`.
+    pub fn view_at(sealed: &'static Rt<H>, host: H) -> Self {
         // The publisher's name tables, oldest first: their lookup order ([`Rt::find_name`]) is this runtime's layers'.
         let mut pub_by_name = Vec::with_capacity(sealed.pub_by_name.len() + 3);
         if !sealed.base_by_name.is_empty() { pub_by_name.push(&sealed.base_by_name); }
