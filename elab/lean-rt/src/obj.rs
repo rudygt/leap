@@ -3172,6 +3172,18 @@ pub fn freeze_persistent(o: O, visited: &mut rustc_hash::FxHashSet<usize>) {
     if is_scalar(o) || o.is_null() { return; }
     let mut imm = SpanLookup::new();
     if imm.is_immutable(o as usize) { return; }
+    // Ensure any concurrent blocking worker threads that could share negative-rc objects have
+    // quiesced before converting any `rc < 0` header to persistent (`rc == 0`).
+    crate::tasks::quiesce_blocking_workers();
+    let clear_rc = |h: &Header| {
+        let rc = h.rc.load(Ordering::Acquire);
+        if rc != 0 {
+            if rc < 0 {
+                debug_assert_eq!(crate::tasks::active_blocking_workers(), 0, "clearing live concurrent rc");
+            }
+            h.rc.store(0, Ordering::Release);
+        }
+    };
     let _priv = leap_sys::allocator::enter_zygote_private();
     let mut todo: Vec<O> = vec![o];
     while let Some(cur) = todo.pop() {
@@ -3188,14 +3200,10 @@ pub fn freeze_persistent(o: O, visited: &mut rustc_hash::FxHashSet<usize>) {
                         if !is_scalar(c.0) && !c.0.is_null() { todo.push(c.0); }
                     }
                 }
-                if h.rc.load(Ordering::Relaxed) != 0 {
-                    h.rc.store(0, Ordering::Relaxed);
-                }
+                clear_rc(h);
             }
             STRING | MPZ | SCALAR_ARRAY => {
-                if h.rc.load(Ordering::Relaxed) != 0 {
-                    h.rc.store(0, Ordering::Relaxed);
-                }
+                clear_rc(h);
             }
             ARRAY | STRUCT_ARRAY | CLOSURE => {
                 if let GraphNode::Compound(fields) = r.graph_node() {
@@ -3203,9 +3211,7 @@ pub fn freeze_persistent(o: O, visited: &mut rustc_hash::FxHashSet<usize>) {
                         if !is_scalar(c.0) && !c.0.is_null() { todo.push(c.0); }
                     }
                 }
-                if h.rc.load(Ordering::Relaxed) != 0 {
-                    h.rc.store(0, Ordering::Relaxed);
-                }
+                clear_rc(h);
             }
             REF | THUNK => {
                 let v = r.cell_val_atomic().load(Ordering::Acquire);
@@ -3214,9 +3220,7 @@ pub fn freeze_persistent(o: O, visited: &mut rustc_hash::FxHashSet<usize>) {
                     let f = r.cell_fun_atomic().load(Ordering::Acquire);
                     if !is_scalar(f) && !f.is_null() { todo.push(f); }
                 }
-                if h.rc.load(Ordering::Relaxed) != 0 {
-                    h.rc.store(0, Ordering::Relaxed);
-                }
+                clear_rc(h);
             }
             EXTERNAL => {
                 if let Some(ext) = r.external_fields_header() {
@@ -3225,27 +3229,21 @@ pub fn freeze_persistent(o: O, visited: &mut rustc_hash::FxHashSet<usize>) {
                         if !is_scalar(f) && !f.is_null() { todo.push(f); }
                     }
                 }
-                if h.rc.load(Ordering::Relaxed) != 0 {
-                    h.rc.store(0, Ordering::Relaxed);
-                }
+                clear_rc(h);
             }
             PROMISE => {
                 let v = r.cell_val_atomic().load(Ordering::Acquire);
                 if !is_scalar(v) && !v.is_null() { todo.push(v); }
                 let f = r.cell_fun_raw_relaxed();
                 if !is_scalar(f) && !f.is_null() { todo.push(f); }
-                if h.rc.load(Ordering::Relaxed) != 0 {
-                    h.rc.store(0, Ordering::Relaxed);
-                }
+                clear_rc(h);
             }
             TASK => {
                 let result = r.task_result_raw();
                 if !is_scalar(result) && !result.is_null() { todo.push(result); }
                 let f = r.cell_fun_atomic().load(Ordering::Acquire);
                 if !is_scalar(f) && !f.is_null() { todo.push(f); }
-                if h.rc.load(Ordering::Relaxed) != 0 {
-                    h.rc.store(0, Ordering::Relaxed);
-                }
+                clear_rc(h);
             }
             _ => {}
         }

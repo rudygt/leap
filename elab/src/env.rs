@@ -688,7 +688,8 @@ impl ArtifactTable {
     }
 
     fn ensure_epoch(&mut self) {
-        if leap_sys::allocator::in_publish_mode() {
+        if leap_sys::allocator::zygote_routing() {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
             let cur = leap_sys::allocator::publish_epoch();
             if self.epoch < cur {
                 if self.tail.capacity() > 0 {
@@ -759,6 +760,7 @@ fn intern_artifact(hash: crate::artifact::Hash) -> u32 {
     if let Some(id) = t.get_id(&hash) {
         return id;
     }
+    let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
     t.ensure_epoch();
     let id = u32::try_from(t.len()).expect("artifact table overflow");
     t.tail.push(hash);

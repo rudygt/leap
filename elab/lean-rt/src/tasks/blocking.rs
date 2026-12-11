@@ -8,7 +8,29 @@ use rustc_hash::FxHashMap;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+static ACTIVE_BLOCKING_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of `blocking()` worker threads currently executing in this process.
+pub fn active_blocking_workers() -> usize {
+    ACTIVE_BLOCKING_WORKERS.load(Ordering::Acquire)
+}
+
+/// Wait until all `blocking()` worker threads spawned by this process have finished and dropped their captures.
+pub fn quiesce_blocking_workers() {
+    while ACTIVE_BLOCKING_WORKERS.load(Ordering::Acquire) != 0 {
+        std::thread::yield_now();
+    }
+}
+
+struct ActiveWorkerGuard;
+impl Drop for ActiveWorkerGuard {
+    fn drop(&mut self) {
+        ACTIVE_BLOCKING_WORKERS.fetch_sub(1, Ordering::Release);
+    }
+}
 
 thread_local! {
     /// Completion flags owned by pending libuv async handles on this thread, keyed by handle address.
@@ -145,7 +167,9 @@ pub fn blocking<H: Host, T: Send + 'static>(rt: &mut Rt<H>, f: impl FnOnce() -> 
     }
     let (mut sender, receiver) = background_work::<T>()?;
     crate::obj::note_multithreaded();
+    ACTIVE_BLOCKING_WORKERS.fetch_add(1, Ordering::AcqRel);
     let run = move || {
+        let _guard = ActiveWorkerGuard;
         sender.send(Outcome::Finished(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))));
     };
     let res = if leap_sys::allocator::in_forked_lane() {
@@ -154,6 +178,7 @@ pub fn blocking<H: Host, T: Send + 'static>(rt: &mut Rt<H>, f: impl FnOnce() -> 
         std::thread::Builder::new().spawn(run).map(|_| ())
     };
     if let Err(error) = res {
+        ACTIVE_BLOCKING_WORKERS.fetch_sub(1, Ordering::Release);
         return trap(format!("starting blocking I/O worker: {error}"));
     }
     receiver.wait(rt)

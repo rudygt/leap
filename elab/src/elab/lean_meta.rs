@@ -3072,7 +3072,7 @@ pub fn build_image_caches<C: Core>(e: &mut Elab<C>) {
 pub fn release_ir_pages<C: Core>(e: &mut Elab<C>) {
     let Some(meta) = Meta::enter(e) else { return };
     image_index::release_ir_pages(&meta.rt.host.im);
-    image_index::release_regions(meta.rt.host.exts.mapped_build_regions());
+    image_index::release_regions(meta.rt.host.exts.mapped_build_regions().iter());
 }
 
 /// Release clean `Section::Ir`, `Section::Entries`, and built-module image pages from the
@@ -3081,7 +3081,7 @@ pub fn release_image_pages<C: Core>(e: &mut Elab<C>) {
     let Some(meta) = Meta::enter(e) else { return };
     image_index::release_ir_pages(&meta.rt.host.im);
     image_index::release_entries_pages(&meta.rt.host.im);
-    image_index::release_regions(meta.rt.host.exts.mapped_build_regions());
+    image_index::release_regions(meta.rt.host.exts.mapped_build_regions().iter());
     if let Some(range) = env::zygote_pack_used_range() {
         range.release_pages();
     }
@@ -3316,7 +3316,7 @@ pub fn save_learned(dir: &std::path::Path, module: &str) {
     if raw_learned.is_empty() && slots.is_empty() { return; }
     // Only a declaration in an image or build region present at the fork is the zygote's object at the same address.
     let (images, regions) = INHERITED.get();
-    let region_bounds: Vec<(usize, usize)> = meta.rt.host.exts.mapped_build_regions()[..regions].iter().map(|r| (r.begin, r.size)).collect();
+    let region_bounds: Vec<(usize, usize)> = meta.rt.host.exts.mapped_build_regions().iter().take(regions).map(|r| (r.begin, r.size)).collect();
     let ranges = inherited_ranges(&meta.rt.host.im.modules()[..images], &region_bounds);
     let learned: Vec<_> = raw_learned.into_iter().map(|(n, a, c)| (n, inherited_address(&ranges, a), c)).collect();
     let bytes = bincode::serialize(&(learned, slots)).expect("encode what a process learned");

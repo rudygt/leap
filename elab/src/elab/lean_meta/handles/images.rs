@@ -22,9 +22,10 @@ impl ImageRanges {
         self.epoch = leap_sys::allocator::publish_epoch();
     }
     fn ensure_exports_epoch(&mut self) {
-        if leap_sys::allocator::in_publish_mode() {
+        if leap_sys::allocator::zygote_routing() {
             let cur = leap_sys::allocator::publish_epoch();
             if self.epoch < cur {
+                let _shared = leap_sys::allocator::enter_zygote_shared();
                 let exp = self.exports.clone();
                 let old_exports = std::mem::replace(&mut self.exports, exp);
                 std::mem::forget(old_exports);
@@ -43,6 +44,7 @@ impl ImageRanges {
     /// A build module's published entry region contains only immutable serialized data.
     pub(super) fn insert_export(&mut self, begin: usize, size: usize) {
         if size == 0 { return; }
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         self.ensure_exports_epoch();
         // Page-aligned mappings (`ZygotePack` and mmap regions) own their trailing partial page exclusively;
         // rounding `end` to the page boundary lets contiguous packed sections coalesce into one interval.

@@ -1508,7 +1508,7 @@ pub struct Exts {
     resolved_ir_unknown: rustc_hash::FxHashSet<ModuleId>,
     /// Un-displaced, immutable mapped regions of build modules (`Section::Entries`, `Section::ColdEntries`, `Section::Ir`)
     /// whose clean file-backed pages can be released with `MADV_DONTNEED` from the zygote's page tables.
-    mapped_build_regions: Shared<Vec<lean_rt::region::Region>>,
+    mapped_build_regions: crate::shared::AppendVec<lean_rt::region::Region>,
     /// The content hash of each build module's entries (its artifact's section), which its precompiled library is kept
     /// by.
     module_entries_content: crate::shared::LaneMap<ModuleId, [u8; 32]>,
@@ -1577,7 +1577,7 @@ impl Exts {
     #[inline]
     pub(super) fn in_lane_mode(&self) -> bool { self.lane_mode }
 
-    pub(super) fn mapped_build_regions(&self) -> &[lean_rt::region::Region] {
+    pub(super) fn mapped_build_regions(&self) -> &crate::shared::AppendVec<lean_rt::region::Region> {
         &self.mapped_build_regions
     }
 
@@ -1781,7 +1781,7 @@ impl Exts {
         self.pending_module_ir.layer_for_lane();
         self.realizations.layer_for_lane();
         self.compiler_entries.layer_for_lane();
-        self.mapped_build_regions.freeze_in_lane();
+        self.mapped_build_regions.layer_for_lane();
         self.module_names.layer_for_lane();
         self.module_data_views.layer_for_lane();
         self.reseat_scratch_for_layer(false);
@@ -9634,7 +9634,7 @@ pub(super) fn ensure_module_ir_by_id<C: Core>(rt: &mut Rt<H<C>>, id: ModuleId) {
     if immutable {
         rt.host.hs.register_export(region);
         if !rt.host.exts.lane_mode && region.begin == region.base {
-            rt.host.exts.mapped_build_regions.make_mut().push(region);
+            rt.host.exts.mapped_build_regions.push(region);
         }
     }
     let part = compact_entries(&mut rt.host.exts.ext_names, region.root());
@@ -9716,7 +9716,7 @@ pub fn install_module_entries<C: Core>(
     if immutable {
         rt.host.hs.register_export(region);
         if !rt.host.exts.lane_mode && region.begin == region.base {
-            rt.host.exts.mapped_build_regions.make_mut().push(region);
+            rt.host.exts.mapped_build_regions.push(region);
         }
     }
     if !immutable && crate::shared::in_zygote_mode() {
@@ -9773,7 +9773,7 @@ pub(super) fn ensure_module_entries_by_id<C: Core>(rt: &mut Rt<H<C>>, id: Module
     if immutable {
         rt.host.hs.register_export(region);
         if !rt.host.exts.lane_mode && region.begin == region.base {
-            rt.host.exts.mapped_build_regions.make_mut().push(region);
+            rt.host.exts.mapped_build_regions.push(region);
         }
     }
     let parts = compact_module_entries_parts(&mut rt.host.exts.ext_names, region.root());
@@ -9802,7 +9802,7 @@ pub(super) fn ensure_module_cold_entries_by_id<C: Core>(rt: &mut Rt<H<C>>, id: M
     if immutable {
         rt.host.hs.register_export(region);
         if !rt.host.exts.lane_mode && region.begin == region.base {
-            rt.host.exts.mapped_build_regions.make_mut().push(region);
+            rt.host.exts.mapped_build_regions.push(region);
         }
     }
     let parts = compact_module_entries_parts(&mut rt.host.exts.ext_names, region.root());

@@ -272,7 +272,7 @@ pub(super) fn release_ir_pages(images: &Images) {
 }
 
 /// Release clean un-displaced immutable mapped regions back to the OS (`MADV_DONTNEED`).
-pub(super) fn release_regions(regions: &[Region]) {
+pub(super) fn release_regions<'a>(regions: impl IntoIterator<Item = &'a Region>) {
     for r in regions {
         r.release_pages();
     }

@@ -18,7 +18,7 @@ pub(crate) mod fiber;
 mod sync;
 mod blocking;
 
-pub use blocking::{WorkReceiver, WorkSender, background_task, background_work, blocking};
+pub use blocking::{WorkReceiver, WorkSender, active_blocking_workers, background_task, background_work, blocking, quiesce_blocking_workers};
 pub(crate) use blocking::Completion;
 
 use crate::interp::{Host, R, Rt, Trap, trap};
