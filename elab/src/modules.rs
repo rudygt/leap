@@ -1161,7 +1161,7 @@ impl Axioms {
     }
 }
 
-fn build_adopted_bits(adopted: &FxHashMap<u32, Vec<(u32, Exported)>>) -> crate::shared::Shared<Vec<u64>> {
+fn build_adopted_bits(adopted: &FxHashMap<u32, Vec<(u32, Exported)>>) -> crate::shared::AppendVec<u64> {
     let Some(&max_id) = adopted.keys().max() else {
         return Vec::new().into();
     };
@@ -1172,15 +1172,15 @@ fn build_adopted_bits(adopted: &FxHashMap<u32, Vec<(u32, Exported)>>) -> crate::
     bits.into()
 }
 
-fn set_adopted_bit(bits: &mut Vec<u64>, i: usize) {
+fn set_adopted_bit(bits: &mut crate::shared::AppendVec<u64>, i: usize) {
     let w = i >> 6;
-    if w >= bits.len() {
-        bits.resize(w + 1, 0);
+    while bits.len() <= w {
+        bits.push(0);
     }
     bits[w] |= 1u64 << (i & 63);
 }
 
-fn clear_adopted_bit(bits: &mut Vec<u64>, i: usize) {
+fn clear_adopted_bit(bits: &mut crate::shared::AppendVec<u64>, i: usize) {
     let w = i >> 6;
     if let Some(slot) = bits.get_mut(w) {
         *slot &= !(1u64 << (i & 63));
@@ -1196,12 +1196,12 @@ pub struct Modules {
     headers: std::rc::Rc<std::cell::RefCell<Option<(u32, std::rc::Rc<[u32]>)>>>,
     /// The `module` files that import at the server level: `Elab.inServer` is set in their header-time options
     /// (`processHeaderCore`), or a program imports them at that level (`importModules (level := .server)`).
-    server: crate::shared::Shared<rustc_hash::FxHashSet<u32>>,
-    names: crate::shared::Shared<Vec<Name>>,
-    by_name: crate::shared::Shared<FxHashMap<Name, u32>>,
-    imports: crate::shared::Shared<Vec<crate::shared::Shared<Vec<Import>>>>,
+    server: crate::shared::FrozenSet<u32>,
+    names: crate::shared::AppendVec<Name>,
+    by_name: crate::shared::FrozenMap<Name, u32>,
+    imports: crate::shared::AppendVec<crate::shared::Shared<Vec<Import>>>,
     /// Whether each module is a `module` file (others export everything).
-    is_module: crate::shared::Shared<Vec<bool>>,
+    is_module: crate::shared::AppendVec<bool>,
     /// The module of each constant, in the environment's order.
     of_const: crate::shared::AppendVec<u32>,
     /// Constants by owning module, in environment order, shared across realization branches.
@@ -1211,8 +1211,8 @@ pub struct Modules {
     axioms: Axioms,
     /// Constants other modules took up as their own (`adopt`), by position: each taking module and how it exports
     /// the constant.
-    adopted: crate::shared::Shared<FxHashMap<u32, Vec<(u32, Exported)>>>,
-    adopted_bits: crate::shared::Shared<Vec<u64>>,
+    adopted: crate::shared::FrozenMap<u32, Vec<(u32, Exported)>>,
+    adopted_bits: crate::shared::AppendVec<u64>,
     /// Monotonic generation bumped on every constant/form/adoption mutation, for O(1) `seen_form` cache validation.
     state_gen: u64,
 }
@@ -1220,13 +1220,13 @@ pub struct Modules {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SavedModules {
     added_names: NameDelta,
-    names: crate::shared::Shared<Vec<Name>>,
-    imports: crate::shared::Shared<Vec<crate::shared::Shared<Vec<Import>>>>,
-    is_module: crate::shared::Shared<Vec<bool>>,
+    names: crate::shared::AppendVec<Name>,
+    imports: crate::shared::AppendVec<crate::shared::Shared<Vec<Import>>>,
+    is_module: crate::shared::AppendVec<bool>,
     of_const: crate::shared::AppendVec<u32>,
     form: crate::shared::AppendVec<Exported>,
     axioms: Vec<u32>,
-    adopted: crate::shared::Shared<FxHashMap<u32, Vec<(u32, Exported)>>>,
+    adopted: FxHashMap<u32, Vec<(u32, Exported)>>,
 }
 
 impl Modules {
@@ -1256,26 +1256,27 @@ impl Modules {
             Ok(bytes) => {
                 let saved: SavedModules = bincode::deserialize(&bytes).expect("dependency module visibility");
                 saved.added_names.restore(names);
-                let by_name = saved.names.iter().enumerate().map(|(i, &n)| (n, i as u32)).collect();
+                let by_name: crate::shared::FrozenMap<Name, u32> = saved.names.iter().enumerate().map(|(i, &n)| (n, i as u32)).collect();
                 let axioms = Axioms::from_indices(saved.axioms);
                 let by_module = Self::index_constants(saved.of_const.iter().copied());
                 let adopted_bits = build_adopted_bits(&saved.adopted);
                 Modules { current: None, closures: Default::default(), headers: Default::default(), server: Default::default(), names: saved.names, by_name, imports: saved.imports,
-                    is_module: saved.is_module, of_const: saved.of_const, by_module, form: saved.form, axioms, adopted: saved.adopted, adopted_bits, state_gen: next_module_id() }
+                    is_module: saved.is_module, of_const: saved.of_const, by_module, form: saved.form, axioms, adopted: saved.adopted.into(), adopted_bits, state_gen: next_module_id() }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let first = names.len();
                 let modules = Self::read(dir, names, env);
+                let adopted_raw: FxHashMap<u32, Vec<(u32, Exported)>> = modules.adopted.iter().map(|(&k, v)| (k, v.clone())).collect();
                 let saved = SavedModules { added_names: NameDelta::capture(names, first), names: modules.names, imports: modules.imports,
                     is_module: modules.is_module, of_const: modules.of_const, form: modules.form,
-                    axioms: modules.axioms.keys().collect(), adopted: modules.adopted };
+                    axioms: modules.axioms.keys().collect(), adopted: adopted_raw };
                 // A pruning process may have removed the directory meanwhile: the next process then reads the modules again.
                 match crate::env::replace(path, &bincode::serialize(&saved).expect("serialize dependency visibility")) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     r => r.unwrap_or_else(|e| panic!("{}: {e}", path.display())),
                 }
                 Modules { names: saved.names, imports: saved.imports, is_module: saved.is_module, of_const: saved.of_const,
-                    adopted_bits: build_adopted_bits(&saved.adopted), form: saved.form, adopted: saved.adopted, state_gen: next_module_id(), ..modules }
+                    adopted_bits: build_adopted_bits(&saved.adopted), form: saved.form, adopted: saved.adopted.into(), state_gen: next_module_id(), ..modules }
             }
             Err(e) => panic!("{}: {e}", path.display()),
         }
@@ -1284,7 +1285,7 @@ impl Modules {
     fn read(dir: &Path, names: &mut Names, env: &Env) -> Modules {
         let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
         let module_names: Vec<Name> = read("modules.txt").lines().map(|m| crate::meta::discr::parse_name(names, m)).collect();
-        let by_name = module_names.iter().enumerate().map(|(i, &m)| (m, i as u32)).collect();
+        let by_name: crate::shared::FrozenMap<Name, u32> = module_names.iter().enumerate().map(|(i, &m)| (m, i as u32)).collect();
         let imports: Vec<crate::shared::Shared<Vec<Import>>> = read("imports.txt")
             .lines()
             .map(|l| {
@@ -1367,7 +1368,7 @@ impl Modules {
         let m = self.imports.len() as u32;
         assert!(self.by_name.insert(name, m).is_none(), "a second module of one name");
         self.names.push(name);
-        self.imports.push(imports.iter().map(|&(module, public, all, meta)| Import { module, public, all, meta }).collect::<Vec<_>>().into());
+        self.imports.push_nested(imports.iter().map(|&(module, public, all, meta)| Import { module, public, all, meta }).collect::<Vec<_>>().into());
         self.is_module.push(is_module);
         m
     }
@@ -1382,7 +1383,7 @@ impl Modules {
         self.by_name.insert(name, n);
         let imports = self.imports[m as usize].clone();
         let is_module = self.is_module[m as usize];
-        self.imports.push(imports);
+        self.imports.push_nested(imports);
         self.is_module.push(is_module);
         for imports in self.imports.iter_mut() {
             if !imports.iter().any(|i| i.module == m) { continue; }
@@ -1394,7 +1395,8 @@ impl Modules {
     }
     /// Whether module `m` stands in for an earlier module of its name (`stand_in`).
     pub fn is_stand_in(&self, m: u32) -> bool {
-        self.names[..m as usize].contains(&self.names[m as usize])
+        let name = self.names[m as usize];
+        (0..m as usize).any(|i| self.names[i] == name)
     }
     /// Note the environment's `i`-th constant, `c`, just added, as a constant of module `m` that importers not
     /// seeing `m`'s private part see as `export` says.
@@ -1452,7 +1454,7 @@ impl Modules {
         if self.of_const[i] == m {
             self.form[i] = export;
         } else {
-            let owners = self.adopted.entry(i as u32).or_default();
+            let owners = self.adopted.entry_or_default(i as u32);
             if let Some((_, form)) = owners.iter_mut().find(|(owner, _)| *owner == m) {
                 *form = export;
             } else {
@@ -1467,7 +1469,7 @@ impl Modules {
         if self.of_const[i] == m {
             self.form[i] = export;
         } else {
-            let owners = self.adopted.entry(i as u32).or_default();
+            let owners = self.adopted.entry_or_default(i as u32);
             if let Some((_, form)) = owners.iter_mut().find(|(owner, _)| *owner == m) {
                 *form = export;
             } else {
@@ -1785,9 +1787,8 @@ impl Modules {
         self.by_module.freeze_values(|v| v.freeze());
         self.names.freeze();
         self.by_name.freeze();
-        self.imports.freeze_with(|v| {
-            for imp in v.iter_mut() { imp.freeze(); }
-        });
+        self.imports.freeze_open_with(|imp| imp.freeze());
+        self.imports.freeze();
         self.is_module.freeze();
         self.of_const.freeze();
         self.form.freeze();
@@ -1799,25 +1800,22 @@ impl Modules {
     /// Freeze newly modified post-base `Shared::Zygote` handles in place (O(1), 0 bytes) so
     /// subsequent clones and forked lanes copy only `&'static` pointers.
     pub fn freeze_incremental(&mut self) {
-        self.server.freeze();
+        self.server.layer_for_lane();
         self.by_module.layer_for_publish_values(|v| v.layer_for_lane());
-        self.names.freeze();
-        self.by_name.freeze();
-        if !self.imports.is_frozen() {
-            self.imports.freeze_with(|v| {
-                for imp in v.iter_mut() {
-                    if !imp.is_frozen() {
-                        imp.freeze();
-                    }
-                }
-            });
-        }
-        self.is_module.freeze();
+        self.names.layer_for_lane();
+        self.by_name.layer_for_lane();
+        self.imports.freeze_open_with(|imp| {
+            if !imp.is_frozen() {
+                imp.freeze();
+            }
+        });
+        self.imports.layer_for_lane();
+        self.is_module.layer_for_lane();
         self.of_const.layer_for_lane();
         self.form.layer_for_lane();
         self.axioms.freeze_for_fork();
-        self.adopted.freeze();
-        self.adopted_bits.freeze();
+        self.adopted.layer_for_lane();
+        self.adopted_bits.layer_for_lane();
     }
 
     pub fn layer_for_lane(&mut self) {
@@ -1825,13 +1823,13 @@ impl Modules {
         self.by_module.layer_for_lane();
         self.names.layer_for_lane();
         self.by_name.layer_for_lane();
-        self.imports.freeze_in_lane();
+        self.imports.layer_for_lane();
         self.is_module.layer_for_lane();
         self.of_const.layer_for_lane();
         self.form.layer_for_lane();
         self.axioms.layer_for_lane();
         self.adopted.layer_for_lane();
-        self.adopted_bits.freeze_in_lane();
+        self.adopted_bits.layer_for_lane();
         let (old_closures, old_headers) = if leap_sys::allocator::zygote_routing() {
             let _priv = leap_sys::allocator::enter_zygote_private();
             (std::mem::take(&mut self.closures), std::mem::take(&mut self.headers))

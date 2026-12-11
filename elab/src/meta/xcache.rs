@@ -27,68 +27,35 @@ use crate::name::Name;
 use rustc_hash::FxHashMap;
 use std::rc::Rc;
 
-/// Append-only set backed by a shared base (`Rc`) and a small local overlay, so cloning for view switches
-/// (`XCache::environment`) or mutating in a forked lane never clones or CoWs the inherited base table.
+/// Append-only set backed by [`crate::shared::FrozenSet`] so cloning for view switches
+/// (`XCache::environment`) and post-base zygote epochs never copy the whole set.
 #[derive(Clone, Default)]
 struct LayeredSet {
-    base: crate::shared::Shared<rustc_hash::FxHashSet<Name>>,
-    zygote: Option<crate::shared::Shared<rustc_hash::FxHashSet<Name>>>,
-    own: rustc_hash::FxHashSet<Name>,
-    frozen: bool,
+    set: crate::shared::FrozenSet<Name>,
 }
 
 impl LayeredSet {
     #[inline]
     fn contains(&self, key: &Name) -> bool {
-        self.base.contains(key)
-            || self.zygote.as_ref().is_some_and(|z| z.contains(key))
-            || (!self.own.is_empty() && self.own.contains(key))
+        self.set.contains(key)
     }
 
     #[inline]
     fn insert(&mut self, key: Name) {
-        if self.contains(&key) { return; }
-        if !self.frozen && self.own.is_empty() {
-            if self.zygote.is_none() && let Some(base) = self.base.unique_mut() {
-                base.insert(key);
-                return;
-            }
-            if crate::shared::in_zygote_mode() {
-                self.zygote.get_or_insert_with(|| crate::shared::Shared::from(rustc_hash::FxHashSet::default())).make_mut().insert(key);
-                return;
-            }
-        }
-        self.own.insert(key);
+        if self.set.contains(&key) { return; }
+        self.set.insert(key);
     }
 
     fn freeze_for_fork(&mut self) {
-        if let Some(zyg) = self.zygote.take() {
-            if !zyg.is_empty() {
-                let base = &mut *self.base;
-                base.extend(zyg.iter().copied());
-            }
-        }
-        if !self.own.is_empty() {
-            let own = std::mem::take(&mut self.own);
-            let base = &mut *self.base;
-            base.extend(own);
-        }
-        self.base.freeze();
+        self.set.freeze();
     }
 
     fn freeze_incremental(&mut self) {
-        if let Some(z) = &mut self.zygote {
-            z.freeze();
-        }
-        self.base.freeze();
+        self.set.layer_for_lane();
     }
 
     fn freeze_for_lane(&mut self) {
-        self.frozen = true;
-        if let Some(z) = &mut self.zygote {
-            z.freeze_in_lane();
-        }
-        std::mem::forget(std::mem::take(&mut self.own));
+        self.set.layer_for_lane();
     }
 }
 

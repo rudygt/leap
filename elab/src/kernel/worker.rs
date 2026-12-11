@@ -135,7 +135,7 @@ pub struct SectionAt {
 #[derive(Clone, Default)]
 pub struct KernelSources {
     pub image: crate::shared::Shared<Option<(std::path::PathBuf, Vec<(u32, crate::artifact::Hash)>)>>,
-    pub registered: crate::shared::Shared<Vec<(u32, String)>>,
+    pub registered: crate::shared::AppendVec<(u32, String)>,
     /// Each without its partial axioms, which grow with the build: an import root computes those of the sections it
     /// takes (`Core::import_root`).
     pub imported: crate::shared::AppendVec<crate::shared::Shared<(NativeModule, SectionAt)>>,
@@ -157,7 +157,7 @@ impl KernelSources {
 
     pub(crate) fn layer_for_lane(&mut self) {
         self.image.freeze_in_lane();
-        self.registered.freeze_in_lane();
+        self.registered.layer_for_lane();
         self.imported.layer_for_lane();
         self.partial_axioms.layer_for_lane();
         self.trust_log.freeze_in_lane();
@@ -1233,7 +1233,8 @@ impl BuildKernel {
         w.request(&Request::LoadRootImage(path.clone(), sections.clone()));
         w.done()?;
         if !sources.registered.is_empty() {
-            w.request(&Request::RegisterModules((*sources.registered).clone()));
+            let mods: Vec<(u32, String)> = sources.registered.iter().cloned().collect();
+            w.request(&Request::RegisterModules(mods));
             w.done()?;
         }
         let mut in_flight = 0usize;

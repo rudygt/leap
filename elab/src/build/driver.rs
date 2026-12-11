@@ -581,7 +581,9 @@ fn build_with(
             .map(|k| (k as u32, layout.names[k].clone()))
             .collect();
         kernel.register_modules(&mods).expect("register the build's modules");
-        cx.e.m.root_kernels.sources.registered.extend(mods);
+        for entry in mods {
+            cx.e.m.root_kernels.sources.registered.push(entry);
+        }
     }
     // Restore any split-off program suffix modules over the cached base snapshot.
     for (idx, (dep_mod, _)) in program_extra.iter().enumerate() {

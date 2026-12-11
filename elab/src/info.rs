@@ -2937,7 +2937,10 @@ impl Info {
             }
         }
         let dep_prefix = base_prefix_key(hash.finish(), dependencies.len());
-        let tail: Vec<u32> = sources.iter().skip(split).copied().collect();
+        let tail: Vec<u32> = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            sources.iter().skip(split).copied().collect()
+        };
         self.extend_view(names, modules, visible, &mut views, layer, dep_prefix, &tail);
         self.views = views;
         if build_instance_view {
@@ -3163,19 +3166,29 @@ impl Info {
         views: &mut Views, layer: usize, mut prefix: u128, sources: &[u32]) {
         let planned = views.planned;
         let mut checkpoint = layer;
-        let mut pending = Vec::new();
+        let mut pending = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            Vec::new()
+        };
         for &m in sources {
             let Some((added, instances)) = views.get_source(m) else { continue };
             if m != ALWAYS && !visible.contains(m) { continue; }
             let private = m == ALWAYS || modules.sees_entry(visible, m, || true);
             prefix = project_prefix(prefix, m, private, added.len(), instances.len());
-            if let Some(&mut (cached, ref mut tick)) = views.project_views.get_mut(&prefix) && views.layers[cached].is_some() {
+            if leap_sys::allocator::zygote_routing() {
+                if let Some(&(cached, _)) = views.project_views.get(&prefix) && views.layers[cached].is_some() {
+                    checkpoint = cached;
+                    pending.clear();
+                    continue;
+                }
+            } else if let Some(&mut (cached, ref mut tick)) = views.project_views.get_mut(&prefix) && views.layers[cached].is_some() {
                 views.project_tick += 1;
                 *tick = views.project_tick;
                 checkpoint = cached;
                 pending.clear();
                 continue;
             }
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
             pending.push((m, prefix));
         }
         let base = views.layers[checkpoint].as_deref().expect("live import view");

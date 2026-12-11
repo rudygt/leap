@@ -641,11 +641,12 @@ enum MappedBacking {
 }
 
 /// Process-wide table interning artifact hashes to compact `u32` ids for [`MappedModule`] and lazy expression roots.
-const ARTIFACT_TABLE_CHUNK: usize = 256;
+const ARTIFACT_TABLE_CHUNK: usize = 32;
 
 struct ArtifactTable {
     base_hashes: Option<&'static [crate::artifact::Hash]>,
     chunks: Vec<&'static [crate::artifact::Hash]>,
+    chunks_epoch: u64,
     tail: Vec<crate::artifact::Hash>,
     base_by_hash: Option<&'static rustc_hash::FxHashMap<crate::artifact::Hash, u32>>,
     pub_by_hash: Vec<&'static rustc_hash::FxHashMap<crate::artifact::Hash, u32>>,
@@ -695,11 +696,6 @@ impl ArtifactTable {
                 if self.tail.capacity() > 0 {
                     let fresh = self.tail.clone();
                     let old = std::mem::replace(&mut self.tail, fresh);
-                    std::mem::forget(old);
-                }
-                if self.chunks.capacity() > 0 {
-                    let fresh = self.chunks.clone();
-                    let old = std::mem::replace(&mut self.chunks, fresh);
                     std::mem::forget(old);
                 }
                 if !self.by_hash.is_empty() {
@@ -773,6 +769,7 @@ fn artifact_table() -> &'static std::sync::Mutex<ArtifactTable> {
     TABLE.get_or_init(|| std::sync::Mutex::new(ArtifactTable {
         base_hashes: None,
         chunks: Vec::new(),
+        chunks_epoch: 0,
         tail: Vec::new(),
         base_by_hash: None,
         pub_by_hash: Vec::new(),
@@ -792,6 +789,18 @@ fn intern_artifact(hash: crate::artifact::Hash) -> u32 {
     t.tail.push(hash);
     if t.tail.len() == ARTIFACT_TABLE_CHUNK {
         let full = std::mem::take(&mut t.tail);
+        if leap_sys::allocator::zygote_routing() {
+            let cur = leap_sys::allocator::publish_epoch();
+            if t.chunks_epoch < cur {
+                if t.chunks.capacity() > 0 {
+                    let fresh = t.chunks.clone();
+                    let old = std::mem::replace(&mut t.chunks, fresh);
+                    crate::shared::retire_published_slice(&old, false);
+                    std::mem::forget(old);
+                }
+                t.chunks_epoch = cur;
+            }
+        }
         t.chunks.push(Box::leak(full.into_boxed_slice()));
     }
     t.by_hash.insert(hash, id);
@@ -1576,8 +1585,8 @@ pub struct Env {
     /// The constant of each name id, `u32::MAX` for names without one: the snapshot's, mapped, then those
     /// [`Env::push`] adds.
     index: MapVec<u32>,
-    /// Post-base 4 KiB-chunked name->constant index in the zygote (`n >= zygote_index_base`), copy-on-epoch.
-    zygote_index: crate::shared::Shared<Vec<Option<crate::shared::Shared<Box<[u32; 1024]>>>>>,
+    /// Post-base 1 KiB-chunked name->constant index in the zygote (`n >= zygote_index_base`), copy-on-epoch.
+    zygote_index: crate::shared::AppendVec<Option<crate::shared::Shared<Box<[u32; 256]>>>>,
     zygote_index_base: usize,
     index_base: Arc<IndexBase>,
     /// The functions defined by well-founded recursion, outside the constant index.
@@ -1655,11 +1664,11 @@ impl Env {
         self.structural.freeze();
         self.wf_lazy.freeze();
         self.structural_lazy.freeze();
-        if let Some(vec) = self.zygote_index.unique_mut() {
-            for slot in vec.iter_mut().flatten() {
-                slot.freeze();
+        self.zygote_index.freeze_open_with(|slot| {
+            if let Some(chunk) = slot {
+                chunk.freeze();
             }
-        }
+        });
         self.zygote_index.freeze();
         self.lane_index_overrides.freeze();
         self.repeated.freeze_values(|v| v.freeze());
@@ -1677,15 +1686,12 @@ impl Env {
             self.mapped[i].freeze();
         }
         self.frozen_mapped = self.mapped.len();
-        if !self.zygote_index.is_frozen() {
-            self.zygote_index.freeze_with(|vec| {
-                for slot in vec.iter_mut().flatten() {
-                    if !slot.is_frozen() {
-                        slot.freeze();
-                    }
-                }
-            });
-        }
+        self.zygote_index.freeze_open_with(|slot| {
+            if let Some(chunk) = slot && !chunk.is_frozen() {
+                chunk.freeze();
+            }
+        });
+        self.zygote_index.layer_for_lane();
         self.lane_index_overrides.layer_for_lane();
         self.repeated.layer_for_publish_values(|v| v.layer_for_lane());
         self.kernel_only.layer_for_lane();
@@ -1700,8 +1706,8 @@ impl Env {
         }
         if n >= self.zygote_index_base && !self.zygote_index.is_empty() {
             let off = n - self.zygote_index_base;
-            if let Some(Some(chunk)) = self.zygote_index.get(off >> 10) {
-                let v = chunk[off & 1023];
+            if let Some(Some(chunk)) = self.zygote_index.get(off >> 8) {
+                let v = chunk[off & 255];
                 if v != u32::MAX {
                     return Some(v);
                 }
@@ -1718,12 +1724,12 @@ impl Env {
                 self.lane_index_overrides.insert(n, value);
             } else {
                 let off = n - self.zygote_index_base;
-                let c = off >> 10;
-                if c >= self.zygote_index.len() {
-                    self.zygote_index.resize_with(c + 1, || None);
+                let c = off >> 8;
+                while self.zygote_index.len() <= c {
+                    self.zygote_index.push_nested(None);
                 }
-                let chunk = self.zygote_index[c].get_or_insert_with(|| crate::shared::Shared::from(Box::new([u32::MAX; 1024])));
-                chunk[off & 1023] = value;
+                let chunk = self.zygote_index[c].get_or_insert_with(|| crate::shared::Shared::from(Box::new([u32::MAX; 256])));
+                chunk[off & 255] = value;
             }
             return;
         }
@@ -1761,7 +1767,7 @@ impl Env {
         self.kernel_only.layer_for_lane();
         let fresh_idx_ov = self.lane_index_overrides.clone();
         let old_idx_ov = std::mem::replace(&mut self.lane_index_overrides, fresh_idx_ov);
-        self.zygote_index.freeze_in_lane();
+        self.zygote_index.layer_for_lane();
         self.lane_index_overrides.freeze_in_lane();
         let (old_lw, old_ld, old_lm, old_lwf, old_lst) = {
             let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
