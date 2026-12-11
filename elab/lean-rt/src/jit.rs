@@ -2086,7 +2086,7 @@ impl<H: Host> Rt<H> {
     fn jit_compile_decl(&mut self, addr: usize, name: &[u8]) -> bool {
         // SAFETY: a forked process reports only declarations in images or this process's pack, mapped here at the
         // same address for the process lifetime.
-        let Ok(decl) = unsafe { Ref::from_word(addr as u64) }.downcast::<crate::views::IrDecl>() else { return false };
+        let Ok(decl) = unsafe { crate::obj::Ref::from_word(addr as u64) }.downcast::<crate::views::IrDecl>() else { return false };
         let decl_name = match decl.view() {
             crate::views::IrDeclView::Fdecl(x) => x.f(),
             crate::views::IrDeclView::Extern(_) => return false,
