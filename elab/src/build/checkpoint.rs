@@ -1072,7 +1072,7 @@ impl<'a> Zygote<'a> {
             fresh_learned.push((name, addr, eff_computed));
         }
         let learned = crate::elab::lean_meta::Learned { functions: fresh_learned, slots, ir_modules, jit_hot };
-        let crate::elab::lean_meta::Absorbed { added, prepared, resolved, mapped, compiled, compile_instructions } =
+        let crate::elab::lean_meta::Absorbed { added, prepared, resolved, mapped, compiled, compile_time } =
             crate::elab::lean_meta::absorb_learned(&mut self.cx.e, &learned);
         self.prepared_since_ir_release += prepared;
         if self.prepared_since_ir_release >= 64 {
@@ -1080,7 +1080,7 @@ impl<'a> Zygote<'a> {
             crate::elab::lean_meta::release_ir_pages(&mut self.cx.e);
         }
         if compiled > 0 {
-            eprintln!("[jit] the zygote compiled {compiled} functions in {:.3} G instructions", compile_instructions as f64 / 1e9);
+            eprintln!("[jit] the zygote compiled {compiled} functions in {:.1} ms", compile_time.as_secs_f64() * 1e3);
         }
         if added > 0 || prepared > 0 || resolved > 0 || mapped > 0 {
             if let Some(trace) = &mut self.trace {

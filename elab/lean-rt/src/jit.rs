@@ -261,7 +261,8 @@ impl Jit {
             fb.finalize(target_cfg);
         }
 
-        let sym = format!("__leap_jit_{fid}");
+        // Per compiled body: one function can have several (the zygote's of several modules' declarations of a name).
+        let sym = format!("__leap_jit_{fid}_{}", self.compiled_count);
         let func_id = self
             .module
             .declare_function(&sym, Linkage::Local, &self.ctx.func.signature)
@@ -2061,9 +2062,9 @@ impl<H: Host> Rt<H> {
     /// compile each declaration whose sum reaches the threshold, once. A function this runtime has bound to that
     /// declaration (an image's) runs its code from now on in every process forked after; one it has not bound (a build
     /// module's) keeps its code by the declaration, which a process binds when its own resolution adds that declaration.
-    /// Returns the declarations compiled and the instructions it took.
-    pub fn absorb_jit_hot(&mut self, rows: &[(usize, u64)], clock: fn() -> u64) -> (usize, u64) {
-        let Some(jit) = self.jit.as_mut().filter(|j| j.zygote) else { return (0, 0) };
+    /// Returns the declarations compiled and the time it took.
+    pub fn absorb_jit_hot(&mut self, rows: &[(usize, u64)]) -> (usize, std::time::Duration) {
+        let Some(jit) = self.jit.as_mut().filter(|j| j.zygote) else { return (0, std::time::Duration::ZERO) };
         let t = jit.threshold as u64;
         let mut due = Vec::new();
         for (addr, w) in rows {
@@ -2073,12 +2074,12 @@ impl<H: Host> Rt<H> {
             }
             *sum = sum.saturating_add(*w);
         }
-        let start = clock();
+        let start = std::time::Instant::now();
         let mut compiled = 0;
         for addr in due {
             if self.jit_compile_decl(addr) { compiled += 1; }
         }
-        (compiled, clock() - start)
+        (compiled, start.elapsed())
     }
 
     /// Compile the declaration at `addr`: see [`Rt::absorb_jit_hot`].

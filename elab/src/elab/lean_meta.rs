@@ -3203,12 +3203,12 @@ pub fn absorb_learned<C: Core>(e: &mut Elab<C>, learned: &Learned) -> Absorbed {
     let mapped = learned.ir_modules.iter().filter(|(module, hash)| env::map_reported_ir(&mut meta.rt, module, hash)).count();
     let (added, prepared) = meta.rt.absorb(&learned.functions);
     let resolved = meta.rt.absorb_slots(&learned.slots);
-    let (compiled, compile_instructions) = meta.rt.absorb_jit_hot(&learned.jit_hot, crate::instr::raw);
-    Absorbed { added, prepared, resolved, mapped, compiled, compile_instructions }
+    let (compiled, compile_time) = meta.rt.absorb_jit_hot(&learned.jit_hot);
+    Absorbed { added, prepared, resolved, mapped, compiled, compile_time }
 }
 
 /// What [`absorb_learned`] took: declarations added, functions prepared, slots resolved, IR sections mapped, and
-/// functions compiled with the instructions their compiling took.
+/// functions compiled with the time their compiling took.
 #[derive(Default)]
 pub struct Absorbed {
     pub added: usize,
@@ -3216,7 +3216,7 @@ pub struct Absorbed {
     pub resolved: usize,
     pub mapped: usize,
     pub compiled: usize,
-    pub compile_instructions: u64,
+    pub compile_time: std::time::Duration,
 }
 
 /// Count the images a lane's process inherited from its zygote, for [`save_learned`]: its first step after the fork,
