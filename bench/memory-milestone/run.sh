@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# remote-run bench/memory-milestone/run.sh leap|stock root|user OUT: the memory milestone's measurement (WORKER-RULES:
+# remote-run bench/memory-milestone/run.sh leap|stock root|user OUT [AGAIN]: the memory milestone's measurement (WORKER-RULES:
 # peak memory below stock's), on a whole xlarge: a cold build of all of Mathlib at the shared Mathlib pin (ml-check's),
 # from empty caches and a dropped page cache, on 8 cores, by leap (this checkout's measured build, REMOTE_BUILD=measure,
 # in 8 lanes, over the artifact toolchain set its LeapMeta reads, with the helper programs a release bundles) or by stock's `lake build`. Shape root builds Mathlib
@@ -15,6 +15,8 @@
 set -euo pipefail
 side=$1 shape=$2 out=$(realpath -m "$3")
 case $shape in root|user) ;; *) echo "run.sh leap|stock root|user OUT" >&2; exit 2 ;; esac
+again=${4:-}
+[ -z "$again" ] || [ "$side" = leap ] || { echo "run.sh: a second build (AGAIN) is leap's" >&2; exit 2; }
 repo=$(pwd)
 shared=$HOME/code/leap-scratch
 mathlib=$(git -C "$shared/ml-check" rev-parse HEAD)
@@ -25,6 +27,10 @@ trap 'rm -rf -- "$work"' EXIT
 
 # Mathlib's checkout at the pin: the workspace (root), or the project's package (user), whose other packages are Mathlib's
 # own at their pinned revisions (fetched from the shared checkouts), with the native inputs the build cannot fetch.
+# With AGAIN (leap's), the same machine builds a second time into AGAIN, as a user's next build from source does: the
+# caches the first build left (prepared code, startup images, options, region packs, dependency snapshots) stay, and its
+# module artifacts (the user cache's artifacts, index, modules and sets, and the project's build) go, so that every
+# module is elaborated again.
 export GIT_ALLOW_PROTOCOL=file
 fetch() { # DIR SOURCE REV [URL]
   git init -q "$1"
@@ -147,14 +153,16 @@ for _ in range(3):
 print(f"{best:.4f}")'
 }
 steal() { awk '$1 == "cpu" {print $9, $2 + $3 + $4 + $5 + $6 + $7 + $8 + $9}' /proc/stat; }
+# The measured build into OUT ($1): its status in `status`.
+measure() {
 calibrated=$(calibrate)
 counters > "$work/before"
 steal > "$work/steal-before"
 sync && echo 3 | sudo -n tee /proc/sys/vm/drop_caches > /dev/null
 start=$(date +%s)
 status=0
-XDG_RUNTIME_DIR=/run/user/$(id -u) PEAK=$out/peak PSS=$out/pss.json SAMPLER=$repo/bench/cgroup-anon-peak.py \
-  PEAKPY=$repo/bench/memory-census/peak.py CPUPY=$repo/bench/build-cpu.py CPU=$out/cpu.jsonl LOG=$out/build.out DIR=$project \
+XDG_RUNTIME_DIR=/run/user/$(id -u) PEAK=$1/peak PSS=$1/pss.json SAMPLER=$repo/bench/cgroup-anon-peak.py \
+  PEAKPY=$repo/bench/memory-census/peak.py CPUPY=$repo/bench/build-cpu.py CPU=$1/cpu.jsonl LOG=$1/build.out DIR=$project \
   /usr/bin/systemd-run --user --scope -q --collect -p MemoryAccounting=yes bash -c '
     python3 -B "$SAMPLER" "/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup)/memory.stat" "$PEAK" & sampler=$!
     python3 -B "$CPUPY" "$CPU" 2 --cpus 0-7 & cpu=$!
@@ -164,18 +172,18 @@ XDG_RUNTIME_DIR=/run/user/$(id -u) PEAK=$out/peak PSS=$out/pss.json SAMPLER=$rep
     kill "$sampler" "$cpu"; wait "$sampler" "$cpu" "$pss" || true
     exit "$status"' _ "${build[@]}" || status=$?
 wall=$(( $(date +%s) - start ))
-[ ! -s "$project/.lake/leap/build/progress.jsonl" ] || cp "$project/.lake/leap/build/progress.jsonl" "$out/progress.jsonl"
+[ ! -s "$project/.lake/leap/build/progress.jsonl" ] || cp "$project/.lake/leap/build/progress.jsonl" "$1/progress.jsonl"
 # A write-watch build's reports (LEAP_WRITE_WATCH: a line per lane process and one for the zygote), reconciled by
 # bench/write-watch-report.py as the single source of truth.
 find "$project/.lake" -name 'write-watch*.jsonl' -type f -printf '%i %p\n' | sort -u -k1,1 | cut -d' ' -f2- |
-  xargs -r cat > "$out/write-watch.jsonl"
-if [ -s "$out/write-watch.jsonl" ]; then
+  xargs -r cat > "$1/write-watch.jsonl"
+if [ -s "$1/write-watch.jsonl" ]; then
   ww_extra=()
-  [ ! -s "$out/progress.jsonl" ] || ww_extra+=(--expected-modules "$out/progress.jsonl")
-  python3 -B "$repo/bench/write-watch-report.py" "$out/write-watch.jsonl" "$work/bin/leap-elab" --strict --zero-non-dso \
-    "${ww_extra[@]}" --json-out "$out/write-watch-summary.json" > "$out/write-watch.txt" || status=$?
+  [ ! -s "$1/progress.jsonl" ] || ww_extra+=(--expected-modules "$1/progress.jsonl")
+  python3 -B "$repo/bench/write-watch-report.py" "$1/write-watch.jsonl" "$work/bin/leap-elab" --strict --zero-non-dso \
+    "${ww_extra[@]}" --json-out "$1/write-watch-summary.json" > "$1/write-watch.txt" || status=$?
 else
-  rm -f "$out/write-watch.jsonl"
+  rm -f "$1/write-watch.jsonl"
   if [ -n "${LEAP_WRITE_WATCH:-}" ] && [ "$LEAP_WRITE_WATCH" != "off" ]; then
     echo "ERROR: LEAP_WRITE_WATCH=$LEAP_WRITE_WATCH produced no write-watch.jsonl" >&2
     status=2
@@ -184,7 +192,7 @@ fi
 counters > "$work/after"
 steal > "$work/steal-after"
 calibrated="$calibrated $(calibrate)"
-python3 - "$out" "$side" "$shape" "$revision" "$mathlib" "$status" "$wall" "$work/before" "$work/after" "$calibrated" \
+python3 - "$1" "$side" "$shape" "$revision" "$mathlib" "$status" "$wall" "$work/before" "$work/after" "$calibrated" \
   "$work/steal-before" "$work/steal-after" "$("$repo/bench/cpu-id.sh")" <<'RESULT'
 import json, re, sys
 from pathlib import Path
@@ -244,4 +252,15 @@ if (out / 'write-watch-summary.json').exists():
 }, indent=1) + '\n')
 print((out / 'result.json').read_text())
 RESULT
+}
+status=0
+measure "$out"
+if [ -n "$again" ]; then
+  first=$status
+  rm -rf "$again"
+  mkdir -p "$again"
+  rm -rf "$work/home/.cache/leap/"{artifacts,index,modules,sets} "$project/.lake/leap" "$project/.lake/build"
+  measure "$again"
+  [ "$first" = 0 ] || status=$first
+fi
 exit "$status"
