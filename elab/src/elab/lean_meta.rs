@@ -1695,18 +1695,13 @@ struct StartupPack {
     entries: FxHashMap<[u8; 32], PackedSection>,
 }
 
-thread_local! {
-    static STARTUP_PACK: std::cell::RefCell<Option<StartupPack>> = const { std::cell::RefCell::new(None) };
-}
+static STARTUP_PACK: std::sync::OnceLock<StartupPack> = std::sync::OnceLock::new();
 
 fn lookup_startup_pack(hash: &[u8; 32]) -> Option<(lean_rt::region::Region, [usize; 4])> {
-    STARTUP_PACK.with(|cell| {
-        let guard = cell.borrow();
-        let pack = guard.as_ref()?;
-        let entry = pack.entries.get(hash)?;
-        let reg = lean_rt::region::packed_region(pack.base + entry.offset, entry.size, entry.root_rel, hash)?;
-        Some((reg, entry.parts_rel))
-    })
+    let pack = STARTUP_PACK.get()?;
+    let entry = pack.entries.get(hash)?;
+    let reg = lean_rt::region::packed_region(pack.base + entry.offset, entry.size, entry.root_rel, hash)?;
+    Some((reg, entry.parts_rel))
 }
 
 /// Pack all immutable reachable artifact sections (`Entries`, `ColdEntries`, `Ir`) into a single cached read-only
@@ -1911,7 +1906,7 @@ fn prepare_startup_pack(roots: &[String]) -> bool {
         });
     }
     if mod_count < 32 || raw.is_empty() { return false; }
-    if STARTUP_PACK.with(|cell| cell.borrow().is_some()) {
+    if STARTUP_PACK.get().is_some() {
         // Compute key only if needed to check match.
         raw.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let mut h = blake3::Hasher::new();
@@ -1923,7 +1918,7 @@ fn prepare_startup_pack(roots: &[String]) -> bool {
             h.update(&(*len as u64).to_le_bytes());
         }
         let key = *h.finalize().as_bytes();
-        return STARTUP_PACK.with(|cell| cell.borrow().as_ref().is_some_and(|p| p.key == key));
+        return STARTUP_PACK.get().is_some_and(|p| p.key == key);
     }
     let Some((key, pack_path, idx_path)) = write_startup_pack_if_missing(raw, 16) else { return false; };
     let try_load = || -> Option<StartupPack> {
@@ -1937,7 +1932,7 @@ fn prepare_startup_pack(roots: &[String]) -> bool {
         Some(StartupPack { key, base, entries: entries.into_iter().collect() })
     };
     if let Some(pack) = try_load() {
-        STARTUP_PACK.with(|cell| *cell.borrow_mut() = Some(pack));
+        let _ = STARTUP_PACK.set(pack);
         return true;
     }
     false
@@ -3157,7 +3152,7 @@ pub fn freeze_for_fork<C: Core>(e: &mut Elab<C>) {
     TERM_ELAB_KINDS.with(|m| { let _ = m.borrow().len(); });
     TERM_ELAB_KIND_CACHE.with(|m| { let _ = m.borrow().len(); });
     REGION_HEADERS.with(|m| { let _ = m.borrow().is_some(); });
-    STARTUP_PACK.with(|m| { let _ = m.borrow().is_some(); });
+    let _ = STARTUP_PACK.get();
     lcnf::touch_tls();
     if let Some(mut meta) = Meta::<C>::enter(e) {
         let mut visited = rustc_hash::FxHashSet::default();
@@ -7818,6 +7813,8 @@ pub(crate) struct SealedRuntime {
     shell: leap_sys::generation::Shell<Meta<crate::meta::Meta>>,
     heads: lean_rt::ir::SealedHeads,
     term_elab_kinds: rustc_hash::FxHashSet<String>,
+    record_revision: usize,
+    log_epoch: usize,
     config: BuildConfig,
 }
 
@@ -7859,10 +7856,17 @@ impl BuildConfig {
 
 pub(crate) fn seal_runtime(publisher: &leap_sys::generation::Publisher, e: &mut Elab<crate::meta::Meta>) -> SealedRuntime {
     let meta = Meta::<crate::meta::Meta>::enter(e).expect("the publisher's meta layer");
+    RECORDS.with(|r| {
+        for (m, log) in r.borrow().iter() {
+            assert!(log.entries.is_empty(), "sealed module {m} still holds uncollected records");
+        }
+    });
     SealedRuntime {
         shell: publisher.sealed(&*meta),
         heads: lean_rt::ir::seal_heads(publisher),
         term_elab_kinds: TERM_ELAB_KINDS.with(|m| m.borrow().clone()),
+        record_revision: RECORD_REVISION.get(),
+        log_epoch: LOG_EPOCH.get(),
         config: BuildConfig::of_thread(),
     }
 }
@@ -7872,6 +7876,8 @@ pub(crate) fn seal_runtime(publisher: &leap_sys::generation::Publisher, e: &mut 
 pub(crate) fn install_module_runtime(sealed: &'static SealedRuntime) -> lend::WorkerRuntimeLifetime {
     lean_rt::ir::enter_module_heads(&sealed.heads);
     sealed.config.install();
+    RECORD_REVISION.set(sealed.record_revision);
+    LOG_EPOCH.set(sealed.log_epoch);
     TERM_ELAB_KINDS.with(|m| *m.borrow_mut() = sealed.term_elab_kinds.clone());
     let rt = &sealed.shell.get().rt;
     let meta = Meta { rt: Rt::view_at(rt, MetaHost::view(&rt.host)) };

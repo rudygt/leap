@@ -924,6 +924,7 @@ impl MappedModule {
                     });
                     return s.data();
                 }
+                assert!(!leap_sys::allocator::in_module_thread(), "MappedModule::data wrote shared OnceLock from a module thread");
                 slice.get_or_init(|| {
                     let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("open lazy dependency artifact {}: {e}", path.display()));
                     map_const_slice(&file, *offset, *len).unwrap_or_else(|e| panic!("map lazy dependency artifact {}: {e}", path.display()))
@@ -956,6 +957,7 @@ impl MappedModule {
                 })
             })
         } else {
+            assert!(!leap_sys::allocator::in_module_thread(), "MappedModule::section wrote shared OnceLock from a module thread");
             *self.layout.get_or_init(|| {
                 crate::build::const_section::ConstSectionLayout::parse(data).expect("mapped constants section")
             })
@@ -1808,6 +1810,7 @@ impl Env {
     /// artifact table `layer_for_lane` also resets are not part of it.
     #[allow(dead_code)]
     pub(crate) fn view(sealed: &'static Self) -> Self {
+        LANE_MAPPED_FROZEN.with(|f| f.set(true));
         let mut lane_index_overrides = sealed.lane_index_overrides.clone();
         lane_index_overrides.freeze_in_lane();
         Env {
