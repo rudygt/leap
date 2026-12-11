@@ -17,6 +17,7 @@ use std::rc::Rc;
 type R<T> = Result<T, String>;
 
 /// Lean constants the parser state is built with.
+#[derive(Clone)]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Consts {
     add_leading: Name,
@@ -116,7 +117,7 @@ pub struct Parsers {
     /// The builtin state.
     pub builtin: Scope,
     #[serde(skip)]
-    pub(super) aliases: FxHashMap<Name, V>,
+    pub(super) aliases: Shared<FxHashMap<Name, V>>,
     /// Each alias's `ParserAliasInfo` and arity (`registerAlias`).
     pub alias_info: Shared<FxHashMap<Name, AliasInfo>>,
     /// Parser declarations compiled so far, with whether they are leading.
@@ -161,6 +162,12 @@ struct ParsersZygoteLayer {
     modules: LaneMap<String, Shared<Vec<(Option<Name>, Scoped)>>>,
     aliases: LaneMap<Name, V>,
     bases: LaneMap<Vec<String>, Scope>,
+}
+
+impl ParsersLayer {
+    fn is_empty(&self) -> bool {
+        self.decls.is_empty() && self.modules.is_empty() && self.aliases.is_empty() && self.bases.is_empty()
+    }
 }
 
 impl ParsersZygoteLayer {
@@ -425,7 +432,7 @@ impl Parsers {
             c: Consts::new(names),
             memo: Memo::default(),
             builtin: Scope { tokens: TokenTable::default(), cats: Default::default(), scoped: Default::default(), active: Default::default(), kinds: Default::default() },
-            aliases: FxHashMap::default(),
+            aliases: Shared::default(),
             alias_info: Shared::default(),
             decls: FxHashMap::default(),
             modules: FxHashMap::default(),
@@ -454,12 +461,14 @@ impl Parsers {
         self.g.freeze_for_fork();
         self.memo.freeze_for_fork(&mut th_memo);
         if !self.in_zygote && !self.lane_mode {
-            for v in &mut self.g.closures {
+            for v in &mut self.g.base.closures {
                 v.freeze(&mut th_memo);
             }
-            for v in self.aliases.values_mut() {
-                v.freeze(&mut th_memo);
-            }
+            self.aliases.freeze_with(|aliases| {
+                for v in aliases.values_mut() {
+                    v.freeze(&mut th_memo);
+                }
+            });
             self.alias_info.freeze();
             self.builtin.freeze();
             self.header_tokens.freeze();
@@ -516,6 +525,38 @@ impl Parsers {
         let old_failures = std::mem::take(&mut self.failures);
         let old_read_cats = std::mem::take(&mut self.read_cats);
         std::mem::forget((old_scopes, old_layers, old_base_layers, old_failures, old_read_cats));
+    }
+
+    /// A module thread's parsers over the publisher's as sealed, as a lane's after its `layer_for_lane`.
+    #[allow(dead_code)]
+    pub(crate) fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.lane.is_empty(), "a lane's parser layer at the seal");
+        Self {
+            g: Graph::view(&sealed.g),
+            k: sealed.k.clone(),
+            c: sealed.c.clone(),
+            memo: Memo::view(&sealed.memo),
+            builtin: Scope::view(&sealed.builtin),
+            aliases: Shared::view(&sealed.aliases),
+            alias_info: Shared::view(&sealed.alias_info),
+            decls: sealed.decls.clone(),
+            modules: sealed.modules.iter().map(|(m, es)| (m.clone(), Shared::view(es))).collect(),
+            scopes: FxHashMap::default(),
+            layers: Vec::new(),
+            bases: FxHashMap::default(),
+            dependencies: sealed.dependencies.clone(),
+            base_layers: FxHashMap::default(),
+            antiquot_expr: sealed.antiquot_expr,
+            header: sealed.header,
+            header_tokens: TokenTable::view(&sealed.header_tokens),
+            command: sealed.command,
+            failures: Vec::new(),
+            read_cats: FxHashSet::default(),
+            in_zygote: sealed.in_zygote,
+            lane_mode: true,
+            zygote: ParsersZygoteLayer::view(&sealed.zygote),
+            lane: ParsersLayer::default(),
+        }
     }
 
     /// Freeze inherited zygote parser tables so a forked lane writes only to its own `lane` overlay.

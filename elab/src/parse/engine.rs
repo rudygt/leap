@@ -276,6 +276,7 @@ impl PInfo {
 }
 
 /// Node kinds the engine itself builds.
+#[derive(Clone)]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Kinds {
     pub null: Name,
@@ -336,10 +337,11 @@ impl Kinds {
     }
 }
 
-/// The parsers: nodes, and their infos once computed.
+/// The parsers' base tables, which the builder writes before `freeze_base` and nothing writes after it.
 #[derive(Default)]
 #[derive(serde::Serialize, serde::Deserialize)]
-pub struct Graph {
+#[serde(rename = "Graph")]
+pub(super) struct GraphBase {
     pub(super) nodes: Vec<P>,
     #[serde(with = "info_cache")]
     infos: FxHashMap<Pid, Shared<PInfo>>,
@@ -359,22 +361,50 @@ pub struct Graph {
     /// The declarations read where Lean does not run (the builtin tables) that failed to run in Lean too.
     #[serde(skip)]
     pub(super) lean_unreadable: rustc_hash::FxHashSet<Name>,
+}
+
+/// A graph's base tables: its own, or a sealed graph's, which it only reads.
+pub(super) enum BaseRef {
+    Owned(Box<GraphBase>),
+    Sealed(&'static GraphBase),
+}
+
+impl Default for BaseRef {
+    fn default() -> Self { Self::Owned(Box::default()) }
+}
+
+impl std::ops::Deref for BaseRef {
+    type Target = GraphBase;
+    #[inline]
+    fn deref(&self) -> &GraphBase {
+        match self {
+            Self::Owned(b) => b,
+            Self::Sealed(r) => r,
+        }
+    }
+}
+
+impl std::ops::DerefMut for BaseRef {
+    fn deref_mut(&mut self) -> &mut GraphBase {
+        match self {
+            Self::Owned(b) => b,
+            Self::Sealed(_) => panic!("a write to a sealed graph's base"),
+        }
+    }
+}
+
+/// The parsers: nodes, and their infos once computed.
+#[derive(Default)]
+pub struct Graph {
+    pub(super) base: BaseRef,
     /// Three-tier overlay: frozen base (`self.*`), post-base zygote (`zygote`), and forked lane (`lane`).
-    #[serde(skip)]
     in_zygote: bool,
-    #[serde(skip)]
     lane_mode: bool,
-    #[serde(skip)]
     zygote_epoch: u64,
-    #[serde(skip)]
     zygote_layers: Vec<(&'static GraphLayer, usize, usize)>,
-    #[serde(skip)]
     zygote_nodes_base: usize,
-    #[serde(skip)]
     zygote_closures_base: usize,
-    #[serde(skip)]
     pub(super) zygote: GraphLayer,
-    #[serde(skip)]
     lane: GraphLayer,
 }
 
@@ -390,6 +420,18 @@ pub(super) struct GraphLayer {
     symbols: FxHashMap<Pid, Written>,
     decl_nodes: FxHashMap<Pid, Name>,
     lean_unreadable: rustc_hash::FxHashSet<Name>,
+}
+
+impl serde::Serialize for Graph {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.base.serialize(s)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Graph {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Graph, D::Error> {
+        Ok(Graph { base: BaseRef::Owned(Box::new(GraphBase::deserialize(d)?)), ..Graph::default() })
+    }
 }
 
 impl GraphLayer {
@@ -410,7 +452,7 @@ impl GraphLayer {
 impl Graph {
     pub fn freeze_for_fork(&mut self) {
         if !self.in_zygote && !self.lane_mode {
-            for info in self.infos.values_mut() {
+            for info in self.base.infos.values_mut() {
                 info.freeze();
             }
         }
@@ -423,8 +465,8 @@ impl Graph {
     pub fn freeze_base(&mut self) {
         self.in_zygote = true;
         self.zygote_epoch = leap_sys::allocator::publish_epoch();
-        self.zygote_nodes_base = self.nodes.len();
-        self.zygote_closures_base = self.closures.len();
+        self.zygote_nodes_base = self.base.nodes.len();
+        self.zygote_closures_base = self.base.closures.len();
     }
     pub(super) fn ensure_zygote_epoch(&mut self) {
         if self.in_zygote && leap_sys::allocator::zygote_routing() {
@@ -450,10 +492,37 @@ impl Graph {
             }
         }
     }
+    /// The sealed graph's base and published layers, its open zygote layer as one more, and an empty lane layer.
+    pub(super) fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.lane.is_empty(), "a lane's layer at the seal");
+        assert!(sealed.zygote.infos.values().flatten().all(Shared::is_frozen), "a live parser info at the seal");
+        let mut zygote_layers = sealed.zygote_layers.clone();
+        let (mut zygote_nodes_base, mut zygote_closures_base) = if sealed.in_zygote || sealed.lane_mode {
+            (sealed.zygote_nodes_base, sealed.zygote_closures_base)
+        } else {
+            (sealed.base.nodes.len(), sealed.base.closures.len())
+        };
+        if !sealed.zygote.is_empty() {
+            zygote_layers.push((&sealed.zygote, zygote_nodes_base, zygote_closures_base));
+            zygote_nodes_base += sealed.zygote.nodes.len();
+            zygote_closures_base += sealed.zygote.closures.len();
+        }
+        Self {
+            base: BaseRef::Sealed(&sealed.base),
+            in_zygote: sealed.in_zygote,
+            lane_mode: true,
+            zygote_epoch: sealed.zygote_epoch,
+            zygote_layers,
+            zygote_nodes_base,
+            zygote_closures_base,
+            zygote: GraphLayer::default(),
+            lane: GraphLayer::default(),
+        }
+    }
     pub fn layer_for_lane(&mut self) {
         if !self.in_zygote && !self.lane_mode {
-            self.zygote_nodes_base = self.nodes.len();
-            self.zygote_closures_base = self.closures.len();
+            self.zygote_nodes_base = self.base.nodes.len();
+            self.zygote_closures_base = self.base.closures.len();
         }
         self.lane_mode = true;
     }
@@ -469,7 +538,7 @@ impl Graph {
     pub fn node(&self, id: Pid) -> &P {
         let idx = id as usize;
         if !self.in_zygote && !self.lane_mode {
-            return &self.nodes[idx];
+            return &self.base.nodes[idx];
         }
         if !self.lane.overrides.is_empty() && let Some(p) = self.lane.overrides.get(&id) {
             return p;
@@ -492,13 +561,13 @@ impl Graph {
                 return &layer.nodes[idx - base];
             }
         }
-        &self.nodes[idx]
+        &self.base.nodes[idx]
     }
     #[inline]
     pub fn closure(&self, id: u32) -> &V {
         let idx = id as usize;
         if !self.in_zygote && !self.lane_mode {
-            return &self.closures[idx];
+            return &self.base.closures[idx];
         }
         let lane_start = self.zygote_closures_end();
         if idx >= lane_start {
@@ -512,7 +581,7 @@ impl Graph {
                 return &layer.closures[idx - base];
             }
         }
-        &self.closures[idx]
+        &self.base.closures[idx]
     }
     pub fn decl_get(&self, d: &Name) -> Option<Pid> {
         if !self.lane.decls.is_empty() && let Some(&entry) = self.lane.decls.get(d) {
@@ -526,7 +595,7 @@ impl Graph {
                 return entry;
             }
         }
-        self.decls.get(d).copied()
+        self.base.decls.get(d).copied()
     }
     pub fn decl_insert(&mut self, d: Name, p: Pid) {
         if self.lane_mode {
@@ -535,7 +604,7 @@ impl Graph {
             self.ensure_zygote_epoch();
             self.zygote.decls.insert(d, Some(p));
         } else {
-            self.decls.insert(d, p);
+            self.base.decls.insert(d, p);
         }
     }
     pub fn decl_remove(&mut self, d: &Name) {
@@ -545,7 +614,7 @@ impl Graph {
             } else if let Some(e) = self.zygote_layers.iter().rev().find_map(|&(l, _, _)| l.decls.get(d).copied()) {
                 e.is_some()
             } else {
-                self.decls.contains_key(d)
+                self.base.decls.contains_key(d)
             };
             if in_zygote {
                 self.lane.decls.insert(*d, None);
@@ -555,14 +624,14 @@ impl Graph {
         } else if self.in_zygote {
             self.ensure_zygote_epoch();
             let in_lower = self.zygote_layers.iter().rev().find_map(|&(l, _, _)| l.decls.get(d).copied())
-                .map_or_else(|| self.decls.contains_key(d), |e| e.is_some());
+                .map_or_else(|| self.base.decls.contains_key(d), |e| e.is_some());
             if in_lower {
                 self.zygote.decls.insert(*d, None);
             } else {
                 self.zygote.decls.remove(d);
             }
         } else {
-            self.decls.remove(d);
+            self.base.decls.remove(d);
         }
     }
     pub fn alias_get(&self, n: &Name) -> Option<Option<Pid>> {
@@ -577,7 +646,7 @@ impl Graph {
                 return Some(entry);
             }
         }
-        self.aliases.get(n).copied()
+        self.base.aliases.get(n).copied()
     }
     pub fn alias_insert(&mut self, n: Name, p: Option<Pid>) {
         if self.lane_mode {
@@ -586,7 +655,7 @@ impl Graph {
             self.ensure_zygote_epoch();
             self.zygote.aliases.insert(n, p);
         } else {
-            self.aliases.insert(n, p);
+            self.base.aliases.insert(n, p);
         }
     }
     pub fn lean_app_get(&self, key: &(LeanParser, Vec<Pid>)) -> Option<Pid> {
@@ -601,7 +670,7 @@ impl Graph {
                 return Some(p);
             }
         }
-        self.lean_apps.get(key).copied()
+        self.base.lean_apps.get(key).copied()
     }
     pub fn lean_app_insert(&mut self, key: (LeanParser, Vec<Pid>), p: Pid) {
         if self.lane_mode {
@@ -610,7 +679,7 @@ impl Graph {
             self.ensure_zygote_epoch();
             self.zygote.lean_apps.insert(key, p);
         } else {
-            self.lean_apps.insert(key, p);
+            self.base.lean_apps.insert(key, p);
         }
     }
     pub fn symbol_get(&self, id: Pid) -> Option<&Written> {
@@ -625,7 +694,7 @@ impl Graph {
                 return Some(w);
             }
         }
-        self.symbols.get(&id)
+        self.base.symbols.get(&id)
     }
     pub fn symbol_insert(&mut self, id: Pid, w: Written) {
         if self.lane_mode {
@@ -634,7 +703,7 @@ impl Graph {
             self.ensure_zygote_epoch();
             self.zygote.symbols.insert(id, w);
         } else {
-            self.symbols.insert(id, w);
+            self.base.symbols.insert(id, w);
         }
     }
     pub fn decl_node_get(&self, id: Pid) -> Option<Name> {
@@ -649,7 +718,7 @@ impl Graph {
                 return Some(n);
             }
         }
-        self.decl_nodes.get(&id).copied()
+        self.base.decl_nodes.get(&id).copied()
     }
     pub fn decl_node_insert(&mut self, id: Pid, n: Name) {
         if self.lane_mode {
@@ -658,11 +727,11 @@ impl Graph {
             self.ensure_zygote_epoch();
             self.zygote.decl_nodes.insert(id, n);
         } else {
-            self.decl_nodes.insert(id, n);
+            self.base.decl_nodes.insert(id, n);
         }
     }
     pub fn unsupported_decl_holes(&self, d: Name) -> Vec<Pid> {
-        self.decl_nodes.iter()
+        self.base.decl_nodes.iter()
             .chain(self.zygote_layers.iter().flat_map(|&(l, _, _)| l.decl_nodes.iter()))
             .chain(self.zygote.decl_nodes.iter())
             .chain(self.lane.decl_nodes.iter())
@@ -671,14 +740,14 @@ impl Graph {
             .collect()
     }
     pub fn has_unsupported_decl_hole(&self, d: Name) -> bool {
-        self.decl_nodes.iter()
+        self.base.decl_nodes.iter()
             .chain(self.zygote_layers.iter().flat_map(|&(l, _, _)| l.decl_nodes.iter()))
             .chain(self.zygote.decl_nodes.iter())
             .chain(self.lane.decl_nodes.iter())
             .any(|(&p, &n)| n == d && matches!(self.node(p), P::Unsupported(_)))
     }
     pub fn is_lean_unreadable(&self, d: &Name) -> bool {
-        self.lean_unreadable.contains(d)
+        self.base.lean_unreadable.contains(d)
             || self.zygote_layers.iter().any(|&(l, _, _)| !l.lean_unreadable.is_empty() && l.lean_unreadable.contains(d))
             || (!self.zygote.lean_unreadable.is_empty() && self.zygote.lean_unreadable.contains(d))
             || (!self.lane.lean_unreadable.is_empty() && self.lane.lean_unreadable.contains(d))
@@ -690,7 +759,7 @@ impl Graph {
             self.ensure_zygote_epoch();
             self.zygote.lean_unreadable.insert(d);
         } else {
-            self.lean_unreadable.insert(d);
+            self.base.lean_unreadable.insert(d);
         }
     }
     pub fn add(&mut self, p: P) -> Pid {
@@ -704,8 +773,8 @@ impl Graph {
             self.zygote.nodes.push(p);
             id
         } else {
-            self.nodes.push(p);
-            (self.nodes.len() - 1) as Pid
+            self.base.nodes.push(p);
+            (self.base.nodes.len() - 1) as Pid
         }
     }
     pub fn add_closure(&mut self, v: V) -> u32 {
@@ -719,8 +788,8 @@ impl Graph {
             self.zygote.closures.push(v);
             id
         } else {
-            self.closures.push(v);
-            (self.closures.len() - 1) as u32
+            self.base.closures.push(v);
+            (self.base.closures.len() - 1) as u32
         }
     }
     pub fn set(&mut self, id: Pid, p: P) {
@@ -744,21 +813,21 @@ impl Graph {
                 self.zygote.infos.remove(&id);
             }
         } else {
-            self.nodes[idx] = p;
-            self.infos.remove(&id);
+            self.base.nodes[idx] = p;
+            self.base.infos.remove(&id);
         }
     }
     /// A parser named by `parserOfStack` reads its declaration's cached info. Intermediate
     /// combinators can compute theirs again from the graph if a later parser uses them.
     pub(super) fn retain_decl_infos(&mut self) {
-        let keep: FxHashSet<Pid> = self.decls.values().copied().collect();
-        self.infos.retain(|id, _| keep.contains(id));
+        let keep: FxHashSet<Pid> = self.base.decls.values().copied().collect();
+        self.base.infos.retain(|id, _| keep.contains(id));
         self.shrink_to_fit();
     }
     pub(super) fn shrink_to_fit(&mut self) {
         if !self.in_zygote && !self.lane_mode {
-            self.nodes.shrink_to_fit();
-            self.infos.shrink_to_fit();
+            self.base.nodes.shrink_to_fit();
+            self.base.infos.shrink_to_fit();
         }
     }
     /// The info of a parser whose info was computed.
@@ -774,7 +843,7 @@ impl Graph {
                 return slot.clone().expect("parser info computed");
             }
         }
-        self.infos.get(&id).cloned().expect("parser info computed")
+        self.base.infos.get(&id).cloned().expect("parser info computed")
     }
     /// The parser's info, as Lean's combinators compute it.
     pub fn info(&mut self, id: Pid) -> Shared<PInfo> {
@@ -814,7 +883,7 @@ impl Graph {
                     }
                 }
             }
-            if let Some(i) = self.infos.get(&id) {
+            if let Some(i) = self.base.infos.get(&id) {
                 return i.clone();
             }
             let i = self.compute_info(id);
@@ -848,7 +917,7 @@ impl Graph {
                     }
                 }
             }
-            if let Some(i) = self.infos.get(&id) {
+            if let Some(i) = self.base.infos.get(&id) {
                 return i.clone();
             }
             self.ensure_zygote_epoch();
@@ -856,11 +925,11 @@ impl Graph {
             self.zygote.infos.insert(id, Some(i.clone()));
             return i;
         }
-        if let Some(i) = self.infos.get(&id) {
+        if let Some(i) = self.base.infos.get(&id) {
             return i.clone();
         }
         let i = self.compute_info(id);
-        self.infos.insert(id, i.clone());
+        self.base.infos.insert(id, i.clone());
         i
     }
     fn compute_info(&mut self, id: Pid) -> Shared<PInfo> {
@@ -975,12 +1044,12 @@ mod info_cache {
             let token = graph.add(P::SymbolNoAntiquot("jsx".into()));
             let node = graph.add(P::Node(Name(7), token));
             let parser = graph.add(P::Alias(node));
-            graph.decls.insert(Name(8), parser);
+            graph.base.decls.insert(Name(8), parser);
             let expected = graph.info(parser);
             graph.retain_decl_infos();
             let bytes = bincode::serialize(&graph).unwrap();
             let mut restored: Graph = bincode::deserialize(&bytes).unwrap();
-            assert!(!restored.infos.contains_key(&node));
+            assert!(!restored.base.infos.contains_key(&node));
             for info in [restored.info_cached(parser), restored.info(node)] {
                 assert_eq!(info.first, expected.first);
                 assert_eq!(info.tokens, expected.tokens);
@@ -1025,14 +1094,14 @@ mod info_cache {
             graph.symbol_insert(base_tok, Written { sym: "base".into(), ascii: None, preserve: false });
             let _ = graph.info(base_tok);
             let _ = graph.info(base_hole);
-            let base_nodes_len = graph.nodes.len();
-            let base_infos_len = graph.infos.len();
+            let base_nodes_len = graph.base.nodes.len();
+            let base_infos_len = graph.base.infos.len();
 
             graph.layer_for_lane();
             let lane_tok = graph.add(P::SymbolNoAntiquot("lane".into()));
             graph.symbol_insert(lane_tok, Written { sym: "lane".into(), ascii: None, preserve: false });
-            assert_eq!(graph.nodes.len(), base_nodes_len);
-            assert_eq!(graph.infos.len(), base_infos_len);
+            assert_eq!(graph.base.nodes.len(), base_nodes_len);
+            assert_eq!(graph.base.infos.len(), base_infos_len);
             assert_eq!(graph.info(lane_tok).tokens.as_slice(), &[TokenStr::new("lane")]);
             assert_eq!(graph.symbol_get(base_tok).unwrap().sym.as_ref(), "base");
             assert_eq!(graph.symbol_get(lane_tok).unwrap().sym.as_ref(), "lane");
@@ -1042,9 +1111,9 @@ mod info_cache {
             graph.set(base_hole, P::Alias(lane_tok));
             assert!(graph.unsupported_decl_holes(Name(42)).is_empty());
             assert_eq!(graph.info(base_hole).tokens.as_slice(), &[TokenStr::new("lane")]);
-            assert!(matches!(graph.nodes[base_hole as usize], P::Unsupported(Name(42))));
-            assert_eq!(graph.symbols.len(), 1);
-            assert_eq!(graph.decl_nodes.len(), 1);
+            assert!(matches!(graph.base.nodes[base_hole as usize], P::Unsupported(Name(42))));
+            assert_eq!(graph.base.symbols.len(), 1);
+            assert_eq!(graph.base.decl_nodes.len(), 1);
         }
     }
 }

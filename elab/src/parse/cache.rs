@@ -145,7 +145,7 @@ fn value(v: Value, thunks: &[Th], exprs: &[Expr]) -> V {
 /// tied to the dependency snapshot and parser export by the build driver.
 pub fn save(path: &Path, st: &Store, first_name: usize, mut ps: Parsers) -> Parsers {
     let mut encoder = Encoder::new(st);
-    let closures = ps.g.closures.iter().map(|v| encoder.value(v)).collect();
+    let closures = ps.g.base.closures.iter().map(|v| encoder.value(v)).collect();
     let aliases = ps.aliases.iter().map(|(&n, v)| (n, encoder.value(v))).collect();
     let thunks = encoder.finish();
     let exprs = if encoder.exprs.is_empty() {
@@ -196,18 +196,18 @@ pub fn load(path: &Path, st: &mut Store) -> Option<Parsers> {
         };
     }
     let mut ps = saved.parsers;
-    ps.g.closures = saved.closures.into_iter().map(|v| value(v, &thunks, &exprs)).collect();
+    ps.g.base.closures = saved.closures.into_iter().map(|v| value(v, &thunks, &exprs)).collect();
     ps.aliases = saved.aliases.into_iter().map(|(n, v)| (n, value(v, &thunks, &exprs))).collect();
     Some(ps)
 }
 
 /// Runtime parser handles belong to this process; their declarations and graph arguments are persistent.
 pub fn bind(ps: &mut Parsers, src: &mut super::parsers::Src) {
-    let mut apps: Vec<_> = ps.g.lean_apps.iter().map(|(key, &p)| (key.clone(), p)).collect();
+    let mut apps: Vec<_> = ps.g.base.lean_apps.iter().map(|(key, &p)| (key.clone(), p)).collect();
     apps.sort_by_key(|(_, p)| *p);
     for ((parser, args), p) in apps {
         let (h, _) = src.lean_eval(parser, &args, &mut ps.g).expect("restore Lean parser");
-        let super::engine::P::Lean(old, _, _) = &mut ps.g.nodes[p as usize] else { panic!("cached Lean parser node") };
+        let super::engine::P::Lean(old, _, _) = &mut ps.g.base.nodes[p as usize] else { panic!("cached Lean parser node") };
         *old = h;
     }
 }
@@ -292,7 +292,7 @@ mod tests {
         let app_expr = st.ex.intern_persisted(&st.lv, Node::of(E::App(c_expr, s_expr))).unwrap();
         assert!(st.ex.is_persisted(app_expr));
         let lazy_th = Th::live(Thunk::Lazy(EvalEnv::empty(), s_expr));
-        ps.g.closures.push(V::Clo(EvalEnv::live(vec![lazy_th]), app_expr));
+        ps.g.base.closures.push(V::Clo(EvalEnv::live(vec![lazy_th]), app_expr));
         ps.aliases.insert(sym, V::Clo(EvalEnv::empty(), c_expr));
         let _ps = save(&path, &st, first_name, ps);
 
@@ -302,7 +302,7 @@ mod tests {
         let restored = load(&path, &mut fresh).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(fresh.names.len(), st.names.len());
-        let V::Clo(env, restored_app) = &restored.g.closures[0] else { panic!("restored closure") };
+        let V::Clo(env, restored_app) = &restored.g.base.closures[0] else { panic!("restored closure") };
         assert!(fresh.ex.is_persisted(*restored_app));
         let E::App(rf, ra) = fresh.ex.get(*restored_app) else { panic!("restored app") };
         let E::Const(rn, _) = fresh.ex.get(rf) else { panic!("restored const") };
