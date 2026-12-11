@@ -3267,6 +3267,7 @@ pub fn mark_persistent(o: O) {
         root_h.rc.store(0, Ordering::Relaxed);
         return;
     }
+    let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
     let mut todo: smallvec::SmallVec<[O; 32]> = smallvec::SmallVec::new();
     let mut seen_tasks = rustc_hash::FxHashSet::default();
     let mut seen_promises = rustc_hash::FxHashSet::default();
@@ -6008,6 +6009,7 @@ pub fn check_graph_outside_range(
     if lo == 0 || lo >= hi {
         return Ok(0);
     }
+    let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
     let in_bad = |addr: usize| addr >= lo && addr < hi;
     let mut work: Vec<Ref<'_>> = Vec::with_capacity(roots.len().max(16));
     work.extend_from_slice(roots);
