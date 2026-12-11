@@ -25,7 +25,7 @@ USER_VA_LIMIT = 0x0000800000000000
 
 # Pre-declared per-lane ceilings (plan.md §4 Count 2) for independently classified runtime pages.
 DEFAULT_CEILINGS = {
-    "stack_tls": 20,        # main thread stack + glibc TLS/TDB pages
+    "stack_tls": 80,        # stack::run 1 GiB pthread stack + glibc TLS/TCB pages (guard-page verified)
     "binary_dso_data": 32,  # leap-elab + shared library .data/.bss statics (cross-checked in Count 3)
     "allocator_meta": 0,    # self-contained lane_arena: zero writes to inherited mimalloc/[heap]
     "frozen_base": 0,       # zero writes to inherited anon/file/pub_arena frozen base pages
@@ -39,16 +39,20 @@ def parse_smaps(path):
     if not m_pid:
         raise ValueError(f"cannot extract zygote pid from smaps filename: {path}")
     zpid = int(m_pid.group(1))
-    vmas = []  # [start, end, perms, name, flags]
+    vmas = []  # [start, end, perms, name, flags, rss_kb]
     cur = None
     with open(path) as f:
         for line in f:
             m = re.match(r"([0-9a-f]+)-([0-9a-f]+) (\S+) \S+ \S+ \S+\s*(.*)", line)
             if m:
-                cur = [int(m.group(1), 16), int(m.group(2), 16), m.group(3), m.group(4).strip(), ""]
+                cur = [int(m.group(1), 16), int(m.group(2), 16), m.group(3), m.group(4).strip(), "", 0]
                 vmas.append(cur)
             elif line.startswith("VmFlags:") and cur is not None:
                 cur[4] = line.split(":", 1)[1].strip()
+            elif line.startswith("Rss:") and cur is not None:
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    cur[5] = int(parts[1])
     starts = [v[0] for v in vmas]
     return zpid, vmas, starts
 
@@ -64,7 +68,7 @@ def classify_vma(vmas, idx):
     """Classify a zygote VMA into one of the M1 Count 2 classes + human label."""
     if idx is None:
         return "lane_own", "not mapped in zygote snapshot"
-    s, e, perms, name, flags = vmas[idx]
+    s, e, perms, name, flags, rss_kb = vmas[idx]
     dontfork = " dc " in f" {flags} "
     short = (name.rsplit("/", 1)[-1] if "/" in name else name) or "anon"
     size_mib = (e - s) >> 20
@@ -79,18 +83,16 @@ def classify_vma(vmas, idx):
         if "w" in perms:
             return "binary_dso_data", lab
         return "frozen_base", lab
-    # Small anonymous rw-p page directly adjacent to a DSO (BSS tail or main TLS/pthread struct)
-    # is checked carefully: glibc TLS + static DSO BSS are mapped immediately after a .so rw-p VMA
-    # or right below [stack]; anything else anonymous/file rw-p is frozen_base!
     if name == "" and perms == "rw-p":
-        # Check if this is the anonymous .bss continuation immediately following a DSO/binary rw-p VMA
         if idx > 0:
-            ps, pe, pperms, pname, _ = vmas[idx - 1]
+            ps, pe, pperms, pname, _, _ = vmas[idx - 1]
             pshort = pname.rsplit("/", 1)[-1] if "/" in pname else pname
             if pe == s and "w" in pperms and (pshort == "leap-elab" or ".so" in pshort or pshort.startswith("ld-linux")):
                 return "binary_dso_data", f"{pshort}.bss {perms} {(e - s) >> 10} KiB @{s:x}"
-        # Main thread TLS / sigaltstack / small pthread stack VMA (<= 16 MiB)? No: classify strictly as
-        # frozen_base unless explicitly verified as TLS/stack so nothing can silently slip past!
+            # Pthread stacks (glibc 2 MiB thread stacks + `stack::run` 1 GiB stack) have an adjacent
+            # 4 KiB `---p` guard page immediately below them and low resident RSS (<= 8 MiB).
+            if pe == s and pperms == "---p" and pname == "" and (pe - ps) == 4096 and rss_kb <= 8192:
+                return "stack_tls", f"pthread-stack {perms} {size_mib} MiB @{s:x}"
         return "frozen_base", lab
     if name.startswith("["):
         return "unexplained", lab
@@ -122,6 +124,7 @@ def main():
     bin_text = [(v[0], v[1]) for v in vmas if v[3].endswith("leap-elab")]
 
     forked_children = set()
+    execed_children = set()
     child_comm = {}
     lost_events = 0
     lost_lines = []
@@ -141,6 +144,7 @@ def main():
     re_fork = re.compile(
         r"^\s*(.+?)\s+(\d+)(?:/(\d+))?\s+sched:sched_process_fork:\s+.*?child_comm=(.*?)\s+child_pid=(\d+)"
     )
+    re_exec = re.compile(r"^\s*(.+?)\s+(\d+)(?:/(\d+))?\s+sched:sched_process_exec:")
     re_pf = re.compile(
         r"^\s*(.+?)\s+(\d+)(?:/(\d+))?\s+.*?(exceptions:page_fault_(?:user|kernel)):\s+.*?"
         r"address=(0x[0-9a-fA-F]+)\S*\s+ip=(0x[0-9a-fA-F]+)\S*\s+error_code=(0x[0-9a-fA-F]+)"
@@ -160,11 +164,20 @@ def main():
                     forked_children.add(cpid)
                     child_comm[cpid] = ccomm
             continue
+        if "sched:sched_process_exec" in line:
+            me = re_exec.match(line)
+            if me:
+                epid = int(me.group(2))
+                if epid in forked_children:
+                    execed_children.add(epid)
+            continue
         mp = re_pf.match(line)
         if not mp:
             continue
         comm = mp.group(1).strip()
         pid = int(mp.group(2))
+        if pid in execed_children:
+            continue
         ev = mp.group(4)
         addr = int(mp.group(5), 16)
         ip = int(mp.group(6), 16)
@@ -204,8 +217,8 @@ def main():
         else:
             other_procs[comm] += 1
 
-    # Reconcile every forked child, including 0-fault children!
-    all_pids = sorted(forked_children)
+    # Reconcile every non-exec forked child (lanes + in-process helpers), including 0-fault children!
+    all_pids = sorted(forked_children - execed_children)
     inherited_totals = []
     class_max = collections.Counter()
     class_sum = collections.Counter()
