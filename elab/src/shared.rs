@@ -970,7 +970,10 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static> LaneMap<K, V
                             let _priv = leap_sys::allocator::enter_zygote_private();
                             to_merge.push(top);
                         }
-                        let mut merged = rustc_hash::FxHashMap::with_capacity_and_hasher(total, Default::default());
+                        let mut merged = {
+                            let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+                            rustc_hash::FxHashMap::with_capacity_and_hasher(total, Default::default())
+                        };
                         for (k, v) in &old_own {
                             merged.insert(k.clone(), v.clone_frozen());
                         }
@@ -987,15 +990,19 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static> LaneMap<K, V
                             retire_published_generation(
                                 old_own_ptr,
                                 old_own_cap * std::mem::size_of::<(K, LaneVal<V>)>(),
-                                false,
+                                true,
                             );
                         }
                         for top in to_merge {
-                            retire_published_generation(
+                            let top_ptr = top.iter().next().map_or(
                                 top as *const rustc_hash::FxHashMap<K, LaneVal<V>> as usize,
+                                |(k, _)| k as *const K as usize,
+                            );
+                            retire_published_generation(
+                                top_ptr,
                                 std::mem::size_of::<rustc_hash::FxHashMap<K, LaneVal<V>>>()
                                     + top.capacity() * std::mem::size_of::<(K, LaneVal<V>)>(),
-                                false,
+                                true,
                             );
                         }
                     } else {
@@ -1026,10 +1033,11 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static> LaneMap<K, V
             self.shadowed = true;
         }
         if leap_sys::allocator::zygote_routing() {
-            let _shared = leap_sys::allocator::enter_zygote_shared();
+            let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
             let val = if std::mem::size_of::<V>() <= 32 && !std::mem::needs_drop::<V>() {
                 LaneVal::Inline(value)
             } else {
+                let _shared = leap_sys::allocator::enter_zygote_shared();
                 LaneVal::Frozen(Box::leak(Box::new(value)))
             };
             self.own.insert(key, val);

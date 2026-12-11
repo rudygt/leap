@@ -43,7 +43,7 @@ impl<K: Copy + Eq + std::hash::Hash + 'static, V: Copy + 'static> SealedMap<K, V
 
     pub(super) fn insert(&mut self, key: K, value: V) {
         self.seal_epoch();
-        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        let _ded = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dedicated_pages);
         self.own.insert(key, value);
     }
 
@@ -80,15 +80,22 @@ impl<K: Copy + Eq + std::hash::Hash + 'static, V: Copy + 'static> SealedMap<K, V
         let mut layers = self.layers.clone();
         if layers.last().is_some_and(|top| top.len() <= sealed.len()) {
             let mut total = sealed.len();
-            let mut merged_away = vec![sealed];
+            let mut merged_away = {
+                let _priv = leap_sys::allocator::enter_zygote_private();
+                vec![sealed]
+            };
             while let Some(&top) = layers.last()
                 && top.len() <= total
             {
                 layers.pop();
                 total += top.len();
+                let _priv = leap_sys::allocator::enter_zygote_private();
                 merged_away.push(top);
             }
-            let mut merged = FxHashMap::with_capacity_and_hasher(total, Default::default());
+            let mut merged = {
+                let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+                FxHashMap::with_capacity_and_hasher(total, Default::default())
+            };
             for layer in &merged_away {
                 for (&k, &v) in *layer {
                     merged.entry(k).or_insert(v);
@@ -96,7 +103,15 @@ impl<K: Copy + Eq + std::hash::Hash + 'static, V: Copy + 'static> SealedMap<K, V
             }
             layers.push(Box::leak(Box::new(merged)));
             for layer in merged_away {
-                crate::shared::retire_published(layer as *const FxHashMap<K, V>, false);
+                let ptr = layer.iter().next().map_or(
+                    layer as *const FxHashMap<K, V> as usize,
+                    |(k, _)| k as *const K as usize,
+                );
+                crate::shared::retire_published_generation(
+                    ptr,
+                    std::mem::size_of::<FxHashMap<K, V>>() + layer.capacity() * std::mem::size_of::<(K, V)>(),
+                    true,
+                );
             }
         } else {
             layers.push(sealed);

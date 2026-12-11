@@ -719,7 +719,10 @@ impl ArtifactTable {
                             let _priv = leap_sys::allocator::enter_zygote_private();
                             to_merge.push(top);
                         }
-                        let mut merged = rustc_hash::FxHashMap::with_capacity_and_hasher(total, Default::default());
+                        let mut merged = {
+                            let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+                            rustc_hash::FxHashMap::with_capacity_and_hasher(total, Default::default())
+                        };
                         for (&k, &v) in &old_m {
                             merged.insert(k, v);
                         }
@@ -733,14 +736,18 @@ impl ArtifactTable {
                         std::mem::forget(old_m);
                         fresh_layers.push(Box::leak(Box::new(merged)));
                         if old_m_ptr != 0 {
-                            crate::shared::retire_published_generation(old_m_ptr, old_m_bytes, false);
+                            crate::shared::retire_published_generation(old_m_ptr, old_m_bytes, true);
                         }
                         for top in to_merge {
-                            crate::shared::retire_published_generation(
+                            let top_ptr = top.iter().next().map_or(
                                 top as *const rustc_hash::FxHashMap<crate::artifact::Hash, u32> as usize,
+                                |(k, _)| k as *const crate::artifact::Hash as usize,
+                            );
+                            crate::shared::retire_published_generation(
+                                top_ptr,
                                 std::mem::size_of::<rustc_hash::FxHashMap<crate::artifact::Hash, u32>>()
                                     + top.capacity() * std::mem::size_of::<(crate::artifact::Hash, u32)>(),
-                                false,
+                                true,
                             );
                         }
                     } else {

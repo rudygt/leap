@@ -42,8 +42,26 @@ void leap_configure_build_allocator(void) {
 #define SLAB_NUM_SMALL     21
 #define SLAB_NUM_LARGE     18  // 2^0 .. 2^17 chunks (64 KiB .. 8 GiB)
 #define SLAB_LARGE_TAG     32u
+#define SLAB_FREE_TAG      255u
 #define SLAB_MAX_CHUNKS    131072u  // 8 GiB / 64 KiB
-#define SLAB_STATE_BYTES   (3ULL * SLAB_CHUNK_BYTES)  // 192 KiB
+#define SLAB_STATE_BYTES   (48ULL * SLAB_CHUNK_BYTES)  // 3 MiB virtual (zero-filled on demand)
+#define SLAB_OFF_NONE      0xFFFFu
+
+typedef struct {
+    uint32_t next_idx;   // 0 = none (allocated chunk idx is always >= 48 > 0)
+    uint32_t prev_idx;   // 0 = none
+    uint16_t free_div8;  // byte offset >> 3 of head of chunk's freelist, or SLAB_OFF_NONE
+    uint16_t bump_div8;  // next uninitialized byte offset >> 3 (0 .. 8192)
+    uint16_t live;       // count of live objects in this 64 KiB chunk
+    uint8_t  in_avail;   // 1 if linked in st->small_avail[c]
+    uint8_t  _pad;
+} SmallChunkMeta;
+
+typedef struct {
+    uintptr_t start;     // 4 KiB-aligned start of dedicated-page publish allocation
+    uint32_t page_len;   // multiple of 4096
+    uint32_t released;   // 0 = resident, 1 = released via MADV_DONTNEED + PROT_NONE
+} PubDedAlloc;
 
 static const size_t SLAB_SMALL_SIZES[SLAB_NUM_SMALL] = {
     16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768,
@@ -65,8 +83,8 @@ typedef struct {
 typedef struct {
     pthread_mutex_t lock;
     uintptr_t cursor;
-    void* small_free[SLAB_NUM_SMALL];
-    void* large_free[SLAB_NUM_LARGE];
+    uint32_t small_avail[SLAB_NUM_SMALL];
+    uint32_t large_free_idx[SLAB_NUM_LARGE];
     // Publish-arena cursors (used only on `priv_base` so zygote publishes never dirty `.bss`).
     uintptr_t pub_cursor;
     uintptr_t pub_committed;
@@ -78,6 +96,10 @@ typedef struct {
     size_t pub_released_bytes;
     size_t pub_retired_generations;
     size_t pub_retired_bytes;
+    // Dedicated-page publish allocations (sorted by `start`), MADV_DONTFORK.
+    PubDedAlloc* ded_allocs;
+    size_t ded_count;
+    size_t ded_cap;
     uintptr_t stack_lo;
     uintptr_t stack_hi;
     // Diagnostic zygote byte census (`LEAP_PUB_CENSUS`), allocated MADV_DONTFORK only when enabled.
@@ -94,6 +116,7 @@ typedef struct {
     size_t sample_every;
     size_t sample_acc;
     uint8_t chunk_tag[SLAB_MAX_CHUNKS];
+    SmallChunkMeta chunk_meta[SLAB_MAX_CHUNKS];
 } SlabState;
 
 _Static_assert(sizeof(SlabState) <= SLAB_STATE_BYTES, "SlabState exceeds SLAB_STATE_BYTES");
@@ -109,8 +132,33 @@ static uintptr_t pub_end = 0;
 //   0 = mimalloc (default before freeze)
 //   1 = `priv_arena` (`MADV_DONTFORK` zygote-private)
 //   2 = `pub_arena` (append-only page-aligned publish arena)
+//   3 = `pub_arena` with dedicated 4 KiB-aligned whole pages for allocations >= 4 KiB
 // Previous mode is saved in each Rust `ZygoteHeapGuard(u8)` on the call stack (unlimited nesting).
 static _Thread_local uint8_t tls_mode = 0;
+
+static inline void slab_unlink_avail(SlabState* st, uint32_t c, uint32_t idx) {
+    SmallChunkMeta* m = &st->chunk_meta[idx];
+    if (!m->in_avail) return;
+    uint32_t prev = m->prev_idx;
+    uint32_t next = m->next_idx;
+    if (prev != 0) st->chunk_meta[prev].next_idx = next;
+    else st->small_avail[c] = next;
+    if (next != 0) st->chunk_meta[next].prev_idx = prev;
+    m->prev_idx = 0;
+    m->next_idx = 0;
+    m->in_avail = 0;
+}
+
+static inline void slab_link_avail(SlabState* st, uint32_t c, uint32_t idx) {
+    SmallChunkMeta* m = &st->chunk_meta[idx];
+    if (m->in_avail) return;
+    uint32_t head = st->small_avail[c];
+    m->prev_idx = 0;
+    m->next_idx = head;
+    if (head != 0) st->chunk_meta[head].prev_idx = idx;
+    st->small_avail[c] = idx;
+    m->in_avail = 1;
+}
 
 static bool slab_arena_init(const size_t* sizes, size_t nsizes, bool dontfork,
                             uintptr_t* out_base, uintptr_t* out_end) {
@@ -168,33 +216,58 @@ static void* slab_alloc(uintptr_t base, uintptr_t end, const char* name, size_t 
             c++;
         }
         if (c < SLAB_NUM_SMALL) {
-            void* p = st->small_free[c];
-            if (p != NULL) {
-                st->small_free[c] = *(void**)p;
+            size_t bsize = SLAB_SMALL_SIZES[c];
+            uint32_t idx = st->small_avail[c];
+            if (idx != 0) {
+                SmallChunkMeta* m = &st->chunk_meta[idx];
+                uintptr_t slab_addr = base + ((uintptr_t)idx << 16);
+                void* p;
+                if (m->free_div8 != SLAB_OFF_NONE) {
+                    size_t off = (size_t)m->free_div8 << 3;
+                    p = (void*)(slab_addr + off);
+                    m->free_div8 = *(uint16_t*)p;
+                } else {
+                    size_t off = (size_t)m->bump_div8 << 3;
+                    p = (void*)(slab_addr + off);
+                    m->bump_div8 = (uint16_t)((off + bsize) >> 3);
+                }
+                m->live++;
+                if (m->free_div8 == SLAB_OFF_NONE && ((size_t)m->bump_div8 << 3) + bsize > SLAB_CHUNK_BYTES) {
+                    slab_unlink_avail(st, c, idx);
+                }
                 pthread_mutex_unlock(&st->lock);
                 return p;
             }
-            if (st->cursor + SLAB_CHUNK_BYTES > end) {
-                pthread_mutex_unlock(&st->lock);
-                fprintf(stderr, "leap: %s arena exhausted (small alloc %zu, used %zu MiB)\n",
-                        name, size, (size_t)((st->cursor - base) >> 20));
-                abort();
+            uintptr_t slab_addr;
+            if (st->large_free_idx[0] != 0) {
+                idx = st->large_free_idx[0];
+                st->large_free_idx[0] = st->chunk_meta[idx].next_idx;
+                st->chunk_meta[idx].next_idx = 0;
+                slab_addr = base + ((uintptr_t)idx << 16);
+            } else {
+                if (st->cursor + SLAB_CHUNK_BYTES > end) {
+                    pthread_mutex_unlock(&st->lock);
+                    fprintf(stderr, "leap: %s arena exhausted (small alloc %zu, used %zu MiB)\n",
+                            name, size, (size_t)((st->cursor - base) >> 20));
+                    abort();
+                }
+                slab_addr = st->cursor;
+                st->cursor += SLAB_CHUNK_BYTES;
+                idx = (uint32_t)((slab_addr - base) >> 16);
             }
-            uintptr_t slab_addr = st->cursor;
-            st->cursor += SLAB_CHUNK_BYTES;
-            size_t idx = (slab_addr - base) >> 16;
             st->chunk_tag[idx] = (uint8_t)c;
-            size_t bsize = SLAB_SMALL_SIZES[c];
-            void* ret = (void*)slab_addr;
-            void* head = NULL;
-            for (size_t off = bsize; off + bsize <= SLAB_CHUNK_BYTES; off += bsize) {
-                void* slot = (void*)(slab_addr + off);
-                *(void**)slot = head;
-                head = slot;
+            SmallChunkMeta* m = &st->chunk_meta[idx];
+            m->next_idx = 0;
+            m->prev_idx = 0;
+            m->free_div8 = SLAB_OFF_NONE;
+            m->bump_div8 = (uint16_t)(bsize >> 3);
+            m->live = 1;
+            m->in_avail = 0;
+            if (bsize * 2 <= SLAB_CHUNK_BYTES) {
+                slab_link_avail(st, c, idx);
             }
-            st->small_free[c] = head;
             pthread_mutex_unlock(&st->lock);
-            return ret;
+            return (void*)slab_addr;
         }
     }
 
@@ -212,10 +285,11 @@ static void* slab_alloc(uintptr_t base, uintptr_t end, const char* name, size_t 
         abort();
     }
     uintptr_t slab_addr = 0;
-    if (align <= SLAB_CHUNK_BYTES && st->large_free[bucket] != NULL) {
-        void* popped = st->large_free[bucket];
-        st->large_free[bucket] = *(void**)popped;
-        slab_addr = (uintptr_t)popped;
+    if (align <= SLAB_CHUNK_BYTES && st->large_free_idx[bucket] != 0) {
+        uint32_t popped = st->large_free_idx[bucket];
+        st->large_free_idx[bucket] = st->chunk_meta[popped].next_idx;
+        st->chunk_meta[popped].next_idx = 0;
+        slab_addr = base + ((uintptr_t)popped << 16);
     } else {
         size_t total = cap_chunks << 16;
         uintptr_t aligned = st->cursor;
@@ -249,21 +323,46 @@ static void* slab_zalloc(uintptr_t base, uintptr_t end, const char* name, size_t
 static void slab_free(uintptr_t base, uintptr_t end, uintptr_t addr) {
     if (base == 0 || addr < base + SLAB_STATE_BYTES || addr >= end) return;
     SlabState* st = (SlabState*)base;
-    size_t idx = (addr - base) >> 16;
-    uint8_t tag = st->chunk_tag[idx];
+    uint32_t idx = (uint32_t)((addr - base) >> 16);
     pthread_mutex_lock(&st->lock);
+    uint8_t tag = st->chunk_tag[idx];
     if (tag < SLAB_NUM_SMALL) {
-        *(void**)addr = st->small_free[tag];
-        st->small_free[tag] = (void*)addr;
+        SmallChunkMeta* m = &st->chunk_meta[idx];
+        if (m->live == 0) {
+            pthread_mutex_unlock(&st->lock);
+            return;
+        }
+        uintptr_t slab_addr = base + ((uintptr_t)idx << 16);
+        m->live--;
+        if (m->live == 0) {
+            if (m->in_avail && m->prev_idx == 0 && m->next_idx == 0 && ((size_t)m->bump_div8 << 3) <= 4096) {
+                m->free_div8 = SLAB_OFF_NONE;
+                m->bump_div8 = 0;
+            } else {
+                slab_unlink_avail(st, tag, idx);
+                st->chunk_tag[idx] = SLAB_FREE_TAG;
+                m->free_div8 = SLAB_OFF_NONE;
+                m->bump_div8 = 0;
+                (void)madvise((void*)slab_addr, SLAB_CHUNK_BYTES, MADV_DONTNEED);
+                m->next_idx = st->large_free_idx[0];
+                st->large_free_idx[0] = idx;
+            }
+        } else {
+            size_t off = addr - slab_addr;
+            *(uint16_t*)addr = m->free_div8;
+            m->free_div8 = (uint16_t)(off >> 3);
+            if (!m->in_avail) {
+                slab_link_avail(st, tag, idx);
+            }
+        }
     } else if (tag >= SLAB_LARGE_TAG && tag < SLAB_LARGE_TAG + SLAB_NUM_LARGE) {
         uint32_t bucket = tag - SLAB_LARGE_TAG;
-        uintptr_t slab_addr = base + (idx << 16);
+        uintptr_t slab_addr = base + ((uintptr_t)idx << 16);
         size_t total = (1ULL << bucket) << 16;
-        if (total > 4096) {
-            (void)madvise((void*)(slab_addr + 4096), total - 4096, MADV_DONTNEED);
-        }
-        *(void**)slab_addr = st->large_free[bucket];
-        st->large_free[bucket] = (void*)slab_addr;
+        st->chunk_tag[idx] = SLAB_FREE_TAG;
+        (void)madvise((void*)slab_addr, total, MADV_DONTNEED);
+        st->chunk_meta[idx].next_idx = st->large_free_idx[bucket];
+        st->large_free_idx[bucket] = idx;
     }
     pthread_mutex_unlock(&st->lock);
 }
@@ -451,6 +550,39 @@ static void pub_sample(SlabState* st, size_t size) {
     (void)!write(2, line, w.len);
 }
 
+static void pub_record_dedicated(SlabState* st, uintptr_t start, size_t page_len) {
+    if (page_len == 0 || page_len > UINT32_MAX) return;
+    if (st->ded_allocs == NULL) {
+        const size_t cap = 262144;
+        void* mem = mmap(NULL, cap * sizeof(PubDedAlloc), PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (mem == MAP_FAILED) return;
+        (void)madvise(mem, cap * sizeof(PubDedAlloc), MADV_DONTFORK);
+        st->ded_allocs = (PubDedAlloc*)mem;
+        st->ded_cap = cap;
+    }
+    if (st->ded_count < st->ded_cap) {
+        PubDedAlloc* e = &st->ded_allocs[st->ded_count++];
+        e->start = start;
+        e->page_len = (uint32_t)page_len;
+        e->released = 0;
+    }
+}
+
+static PubDedAlloc* pub_find_dedicated(SlabState* st, uintptr_t addr) {
+    if (st->ded_allocs == NULL || st->ded_count == 0) return NULL;
+    size_t lo = 0, hi = st->ded_count;
+    while (lo < hi) {
+        size_t mid = lo + ((hi - lo) >> 1);
+        if (st->ded_allocs[mid].start <= addr) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo == 0) return NULL;
+    PubDedAlloc* e = &st->ded_allocs[lo - 1];
+    if (addr >= e->start && addr < e->start + (uintptr_t)e->page_len) return e;
+    return NULL;
+}
+
 void* leap_allocator_pub_alloc(size_t size, size_t align) {
     if (pub_base == 0 || priv_base == 0) {
         fprintf(stderr, "leap: publish arena not initialized\n");
@@ -461,8 +593,23 @@ void* leap_allocator_pub_alloc(size_t size, size_t align) {
     if (size == 0) size = 1;
     uintptr_t mask = align - 1;
     uintptr_t p;
+    uintptr_t next;
+    uintptr_t ded_start = 0;
+    size_t ded_page_len = 0;
     bool store_hdr = align < 4096ULL;
-    if (store_hdr) {
+    if (tls_mode == 3 && size >= 4096ULL && align <= 4096ULL) {
+        uintptr_t p_page = (st->pub_cursor + 4095ULL) & ~4095ULL;
+        if (store_hdr) {
+            size_t hdr = align > 16ULL ? align : 16ULL;
+            p = p_page + hdr;
+            ded_page_len = (hdr + size + 4095ULL) & ~4095ULL;
+        } else {
+            p = p_page;
+            ded_page_len = (size + 4095ULL) & ~4095ULL;
+        }
+        ded_start = p_page;
+        next = p_page + ded_page_len;
+    } else if (store_hdr) {
         // Store exact allocation size immediately before `p` so `malloc_usable_size`/`realloc`
         // work for `pub_arena` allocations under `std::alloc::System`, while ensuring `(p & 4095) != 0`
         // and `p - sizeof(size_t) >= st->pub_cursor >= st->pub_sealed` (never touching a sealed page).
@@ -470,10 +617,11 @@ void* leap_allocator_pub_alloc(size_t size, size_t align) {
         if ((p & 4095ULL) == 0) {
             p += (align > sizeof(size_t) ? align : 16ULL);
         }
+        next = p + size;
     } else {
         p = (st->pub_cursor + mask) & ~mask;
+        next = p + size;
     }
-    uintptr_t next = p + size;
     if (next < p || next > pub_end) {
         fprintf(stderr, "leap: zygote publish arena exhausted (used %zu MiB, req %zu)\n",
                 (size_t)((st->pub_cursor - pub_base) >> 20), size);
@@ -494,6 +642,9 @@ void* leap_allocator_pub_alloc(size_t size, size_t align) {
     }
     st->pub_cursor = next;
     st->pub_payload_bytes += size;
+    if (ded_page_len != 0) {
+        pub_record_dedicated(st, ded_start, ded_page_len);
+    }
     if (__builtin_expect(st->sample_every != 0, 0)) {
         pub_sample(st, size);
     }
@@ -502,7 +653,7 @@ void* leap_allocator_pub_alloc(size_t size, size_t align) {
             CensusAlloc* e = &st->census_log[st->census_count++];
             e->off_div8 = (uint32_t)((p - pub_base) >> 3);
             e->size = (uint32_t)(size > UINT32_MAX ? UINT32_MAX : size);
-            e->owner = st->pub_owner;
+            e->owner = ded_page_len != 0 ? (uint16_t)(st->pub_owner | 0x0800u) : st->pub_owner;
             e->epoch = (uint16_t)(st->publish_epoch & 0xFFFFu);
         } else {
             st->census_overflow = 1;
@@ -520,7 +671,10 @@ void* leap_allocator_pub_alloc_pages(size_t size) {
     uint16_t prev = st ? st->pub_owner : 0;
     if (st) st->pub_owner = (uint16_t)(prev | 0x0800u);
     void* p = leap_allocator_pub_alloc(page_len, 4096ULL);
-    if (st) st->pub_owner = prev;
+    if (st) {
+        st->pub_owner = prev;
+        if (p != NULL) pub_record_dedicated(st, (uintptr_t)p, page_len);
+    }
     return p;
 }
 
@@ -570,10 +724,20 @@ void leap_allocator_retire_published(uintptr_t addr, size_t size, bool dedicated
     SlabState* st = (SlabState*)priv_base;
     st->pub_retired_generations++;
     st->pub_retired_bytes += size;
-    if (dedicated_pages && (addr & 4095ULL) == 0) {
-        size_t page_len = (size + 4095ULL) & ~4095ULL;
-        if (addr + page_len >= addr && addr + page_len <= pub_end) {
-            leap_allocator_pub_release_pages(addr, page_len);
+    if (dedicated_pages) {
+        PubDedAlloc* e = pub_find_dedicated(st, addr);
+        if (e != NULL) {
+            if (!e->released) {
+                e->released = 1;
+                leap_allocator_pub_release_pages(e->start, e->page_len);
+            }
+            return;
+        }
+        if ((addr & 4095ULL) == 0) {
+            size_t page_len = (size + 4095ULL) & ~4095ULL;
+            if (addr + page_len >= addr && addr + page_len <= pub_end) {
+                leap_allocator_pub_release_pages(addr, page_len);
+            }
         }
     }
 }
@@ -682,7 +846,7 @@ uintptr_t leap_allocator_pub_sealed(void) {
 }
 
 uint8_t leap_allocator_mode(void) { return tls_mode; }
-bool leap_allocator_in_publish(void) { return tls_mode == 2; }
+bool leap_allocator_in_publish(void) { return tls_mode == 2 || tls_mode == 3; }
 uintptr_t leap_allocator_private_start(void) { return priv_base; }
 uintptr_t leap_allocator_private_end(void) { return priv_end; }
 
@@ -703,6 +867,12 @@ uint8_t leap_allocator_swap_private(void) {
 uint8_t leap_allocator_swap_shared(void) {
     uint8_t prev = tls_mode;
     if (pub_base != 0) tls_mode = 2;
+    return prev;
+}
+
+uint8_t leap_allocator_swap_dedicated_pages(void) {
+    uint8_t prev = tls_mode;
+    if (pub_base != 0) tls_mode = 3;
     return prev;
 }
 
@@ -778,7 +948,7 @@ void leap_allocator_collect_default_heap(bool force) {
 void* malloc(size_t size) {
     if (lane_base != 0) return slab_alloc(lane_base, lane_end, "lane", size, 16);
     if (priv_base != 0) {
-        if (tls_mode == 2 && pub_base != 0) return leap_allocator_pub_alloc(size, 16);
+        if ((tls_mode == 2 || tls_mode == 3) && pub_base != 0) return leap_allocator_pub_alloc(size, 16);
         return slab_alloc(priv_base, priv_end, "zygote private", size, 16);
     }
     return mi_malloc(size);
@@ -789,7 +959,7 @@ void* calloc(size_t nmemb, size_t size) {
     size_t total = nmemb * size;
     if (lane_base != 0) return slab_zalloc(lane_base, lane_end, "lane", total, 16);
     if (priv_base != 0) {
-        if (tls_mode == 2 && pub_base != 0) {
+        if ((tls_mode == 2 || tls_mode == 3) && pub_base != 0) {
             void* p = leap_allocator_pub_alloc(total, 16);
             if (p != NULL && total > 0) memset(p, 0, total);
             return p;
@@ -846,7 +1016,7 @@ void* realloc(void* ptr, size_t new_size) {
     }
     if (priv_base != 0) {
         size_t old_size = malloc_usable_size(ptr);
-        if (tls_mode == 2 && pub_base != 0) {
+        if ((tls_mode == 2 || tls_mode == 3) && pub_base != 0) {
             void* out = leap_allocator_pub_alloc(new_size, 16);
             size_t copy = old_size < new_size ? old_size : new_size;
             if (copy > 0) memcpy(out, ptr, copy);
@@ -874,7 +1044,7 @@ int posix_memalign(void** memptr, size_t alignment, size_t size) {
         return 0;
     }
     if (priv_base != 0) {
-        if (tls_mode == 2 && pub_base != 0) {
+        if ((tls_mode == 2 || tls_mode == 3) && pub_base != 0) {
             *memptr = leap_allocator_pub_alloc(size, alignment);
             return 0;
         }
@@ -888,7 +1058,7 @@ void* aligned_alloc(size_t alignment, size_t size) {
     if (alignment == 0 || (alignment & (alignment - 1)) != 0) return NULL;
     if (lane_base != 0) return slab_alloc(lane_base, lane_end, "lane", size, alignment);
     if (priv_base != 0) {
-        if (tls_mode == 2 && pub_base != 0) return leap_allocator_pub_alloc(size, alignment);
+        if ((tls_mode == 2 || tls_mode == 3) && pub_base != 0) return leap_allocator_pub_alloc(size, alignment);
         return slab_alloc(priv_base, priv_end, "zygote private", size, alignment);
     }
     return mi_aligned_alloc(alignment, size);

@@ -201,7 +201,10 @@ impl Names {
                                 let _priv = leap_sys::allocator::enter_zygote_private();
                                 to_merge.push(top);
                             }
-                            let mut merged = hashbrown::HashTable::with_capacity(total);
+                            let mut merged = {
+                                let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+                                hashbrown::HashTable::with_capacity(total)
+                            };
                             for &id in old_m.iter() {
                                 let node = nodes[id.0 as usize];
                                 let h = part_hash(Name(node.pre), node.part());
@@ -225,13 +228,17 @@ impl Names {
                             std::mem::forget(old_m);
                             fresh_layers.push(Box::leak(Box::new(merged)));
                             if old_m_ptr != 0 {
-                                crate::shared::retire_published_generation(old_m_ptr, old_m_bytes, false);
+                                crate::shared::retire_published_generation(old_m_ptr, old_m_bytes, true);
                             }
                             for top in to_merge {
-                                crate::shared::retire_published_generation(
+                                let top_ptr = top.iter().next().map_or(
                                     top as *const hashbrown::HashTable<Name> as usize,
+                                    |k| k as *const Name as usize,
+                                );
+                                crate::shared::retire_published_generation(
+                                    top_ptr,
                                     std::mem::size_of::<hashbrown::HashTable<Name>>() + top.allocation_size(),
-                                    false,
+                                    true,
                                 );
                             }
                         } else {
@@ -268,7 +275,10 @@ impl Names {
                                 let _priv = leap_sys::allocator::enter_zygote_private();
                                 to_merge.push(top);
                             }
-                            let mut merged = hashbrown::HashTable::with_capacity(total);
+                            let mut merged = {
+                                let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+                                hashbrown::HashTable::with_capacity(total)
+                            };
                             for &id in old_m.iter() {
                                 let h = rustc_hash::FxBuildHasher.hash_one(syms.get(id));
                                 merged.insert_unique(h, id, |&x| rustc_hash::FxBuildHasher.hash_one(syms.get(x)));
@@ -284,13 +294,17 @@ impl Names {
                             std::mem::forget(old_m);
                             fresh_layers.push(Box::leak(Box::new(merged)));
                             if old_m_ptr != 0 {
-                                crate::shared::retire_published_generation(old_m_ptr, old_m_bytes, false);
+                                crate::shared::retire_published_generation(old_m_ptr, old_m_bytes, true);
                             }
                             for top in to_merge {
-                                crate::shared::retire_published_generation(
+                                let top_ptr = top.iter().next().map_or(
                                     top as *const hashbrown::HashTable<u32> as usize,
+                                    |k| k as *const u32 as usize,
+                                );
+                                crate::shared::retire_published_generation(
+                                    top_ptr,
                                     std::mem::size_of::<hashbrown::HashTable<u32>>() + top.allocation_size(),
-                                    false,
+                                    true,
                                 );
                             }
                         } else {
