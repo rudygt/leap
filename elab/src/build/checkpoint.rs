@@ -1036,7 +1036,7 @@ impl<'a> Zygote<'a> {
         if installed {
             self.cx.e.m.st.ex.release_file_pages();
             self.restage_kernel(remaining);
-            if remaining > 1 {
+            if remaining > 1 && super::threads::threads().is_none() {
                 restaged_heap |= self.restage_simp();
                 restaged_heap |= self.restage_inst();
             }

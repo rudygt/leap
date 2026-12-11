@@ -274,19 +274,44 @@ pub fn map_section_cached(
     map_file(path, file, offset, size, fingerprint, &[])
 }
 
-fn map_file_range(f: &File, offset: usize, size: usize, base: usize, readonly_shared: bool) -> Result<usize, Error> {
+thread_local! {
+    /// File mappings opened on a module thread (`in_module_thread()`), unmapped at module end.
+    static MODULE_MAPPINGS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn munmap_raw(begin: usize, size: usize) {
+    // SAFETY: `(begin, size)` is a mapping created by `map_file_range_slice` that is no longer referenced.
+    unsafe { libc::munmap(begin as *mut libc::c_void, size); }
+}
+
+/// Unmap every file mapping opened by the calling module thread. Called at module end after the module's runtime and
+/// build context have been dropped.
+pub fn unmap_module_regions() {
+    MODULE_MAPPINGS.with(|m| {
+        for (begin, size) in m.borrow_mut().drain(..) {
+            munmap_raw(begin, size);
+        }
+    });
+}
+
+fn map_file_range_slice(f: &File, offset: usize, size: usize, base: usize, readonly_shared: bool) -> Result<(usize, &'static [u8]), Error> {
     let fd = f.as_raw_fd();
     let prot = if readonly_shared { libc::PROT_READ } else { libc::PROT_READ | libc::PROT_WRITE };
     let flags = if readonly_shared { libc::MAP_SHARED } else { libc::MAP_PRIVATE };
     let at = offset as libc::off_t;
-    // SAFETY: `fd` is an open file descriptor; `mmap` + `MADV_RANDOM` establishes a process-lifetime mapping.
-    unsafe {
-        let mut begin = libc::mmap(base as *mut libc::c_void, size, prot, flags | libc::MAP_FIXED_NOREPLACE, fd, at);
-        if begin == libc::MAP_FAILED || begin as usize != base {
+    // SAFETY: `fd` is an open file descriptor; `mmap` + `MADV_RANDOM` establishes a mapping valid until process exit
+    // (or, on a module thread, until `unmap_module_regions` after the module's state is dropped).
+    let (begin, slice) = unsafe {
+        let mut begin = if base != 0 {
+            libc::mmap(base as *mut libc::c_void, size, prot, flags | libc::MAP_FIXED_NOREPLACE, fd, at)
+        } else {
+            libc::MAP_FAILED
+        };
+        if begin == libc::MAP_FAILED || (base != 0 && begin as usize != base) {
             if begin != libc::MAP_FAILED {
                 libc::munmap(begin, size);
             }
-            if readonly_shared {
+            if base != 0 && readonly_shared {
                 return Err(std::io::Error::last_os_error().into());
             }
             begin = libc::mmap(std::ptr::null_mut(), size, prot, flags, fd, at);
@@ -301,8 +326,29 @@ fn map_file_range(f: &File, offset: usize, size: usize, base: usize, readonly_sh
             libc::munmap(begin, size);
             return Err(e.into());
         }
-        Ok(begin as usize)
+        (begin as usize, std::slice::from_raw_parts(begin as *const u8, size))
+    };
+    if leap_sys::allocator::in_module_thread() {
+        MODULE_MAPPINGS.with(|m| m.borrow_mut().push((begin, size)));
     }
+    Ok((begin, slice))
+}
+
+fn map_file_range(f: &File, offset: usize, size: usize, base: usize, readonly_shared: bool) -> Result<usize, Error> {
+    map_file_range_slice(f, offset, size, base, readonly_shared).map(|(b, _)| b)
+}
+
+/// Map `[offset, offset + len)` of immutable file `f` read-only on a module thread, tracked for [`unmap_module_regions`].
+pub fn map_module_slice(f: &File, offset: usize, len: usize) -> std::io::Result<&'static [u8]> {
+    let page = 4096usize;
+    let prefix = offset % page;
+    let map_off = offset - prefix;
+    let map_len = len.checked_add(prefix).ok_or_else(|| std::io::Error::other("mapping length overflow"))?;
+    let (_, slice) = map_file_range_slice(f, map_off, map_len, 0, true).map_err(|e| match e {
+        Error::Io(io) => io,
+        Error::Format(s) => std::io::Error::other(s),
+    })?;
+    Ok(&slice[prefix..prefix + len])
 }
 
 fn map_region_bytes(
@@ -1472,7 +1518,7 @@ mod tests {
 
     fn unmap(r: Region) {
         crate::obj::unregister_immutable_range(r.begin, r.size);
-        unsafe { libc::munmap(r.begin as *mut libc::c_void, r.size); }
+        munmap_raw(r.begin, r.size);
     }
 
     #[test]

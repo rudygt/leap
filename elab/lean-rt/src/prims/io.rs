@@ -125,6 +125,15 @@ impl Io {
             counter.close();
         }
     }
+}
+
+impl Drop for Io {
+    fn drop(&mut self) {
+        self.end_declaration();
+    }
+}
+
+impl Io {
     pub fn take_child_instructions(&mut self) -> (u64, u64) {
         let r = (self.child_instructions, self.child_runs);
         self.child_instructions = 0;

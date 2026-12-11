@@ -22,8 +22,11 @@ thread_local! {
     static LOADED: RefCell<FxHashSet<String>> = RefCell::new(FxHashSet::default());
     /// The shared library of each precompiled module's library's link inputs (`set_natives`), and those loaded.
     static NATIVES: RefCell<rustc_hash::FxHashMap<String, std::path::PathBuf>> = RefCell::new(Default::default());
-    static NATIVES_LOADED: RefCell<FxHashSet<std::path::PathBuf>> = RefCell::new(FxHashSet::default());
 }
+
+/// Process-wide loaded native link-input libraries: held across `dlopen` so concurrent module threads wait for
+/// completion rather than seeing an incomplete load, and allocated on the process heap.
+static NATIVES_LOADED: std::sync::OnceLock<std::sync::Mutex<FxHashSet<std::path::PathBuf>>> = std::sync::OnceLock::new();
 
 /// The shared library of the link inputs of each module's library (`moreLinkObjs`, `moreLinkLibs`, `extern_lib`s), which
 /// its native code links as Lake links them into the library's shared library: loaded, its symbols global, before the
@@ -44,10 +47,14 @@ pub fn set_natives(files: impl IntoIterator<Item = (String, std::path::PathBuf)>
 /// defines, and the library loads with its first precompiled module, possibly before the module that declares one.
 fn load_natives(module: &str) {
     let Some(file) = NATIVES.with(|n| n.borrow().get(module).cloned()) else { return };
-    if !NATIVES_LOADED.with(|l| l.borrow_mut().insert(file.clone())) { return; }
+    let _host = leap_sys::allocator::enter_process_heap();
+    let mu = NATIVES_LOADED.get_or_init(|| std::sync::Mutex::new(FxHashSet::default()));
+    let mut loaded = mu.lock().expect("loaded native libraries");
+    if loaded.contains(&file) { return; }
     if let Err(error) = lean_rt::capi::load_global_lazy(&file) {
         panic!("loading the link inputs of {module}'s library ({}): {error}", file.display());
     }
+    loaded.insert(file.clone());
     if std::env::var_os("LEAP_NATIVE_REPORT").is_some() {
         eprintln!("[native] {module}'s library's link inputs: {} loaded", file.display());
     }

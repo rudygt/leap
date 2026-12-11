@@ -18,6 +18,7 @@ impl Generations {
 
     /// A lease on the generation of publish epoch `epoch`.
     pub fn lease(self: &Arc<Self>, epoch: u64) -> Lease {
+        let _heap = crate::allocator::enter_process_heap();
         *self.leased.lock().expect("generation leases").entry(epoch).or_default() += 1;
         Lease { epoch, generations: self.clone() }
     }
@@ -53,6 +54,7 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        let _heap = crate::allocator::enter_process_heap();
         let mut leased = self.generations.leased.lock().expect("generation leases");
         let count = leased.get_mut(&self.epoch).expect("a leased generation");
         *count -= 1;

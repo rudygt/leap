@@ -37,6 +37,11 @@ thread_local! {
 pub(super) fn touch_tls() {
     INDEX.with(|i| { let _ = i.borrow().is_some(); });
 }
+
+/// Release the thread-local LCNF index before a module thread unmaps its `.oleap` slices.
+pub(super) fn clear_module_tls() {
+    INDEX.with(|i| *i.borrow_mut() = None);
+}
 /// The positions `k` in `start..size` of `decls` whose declaration is named `name`, in order, or `None` when a
 /// declaration has a field the index cannot read.
 fn matching(index: &mut Option<Index>, decls: Ref<'_, Array<LcnfDecl>>, name: Ref<'_, Name>, start: usize, size: usize) -> Option<SmallVec<[u32; 1]>> {

@@ -22,6 +22,11 @@ thread_local! {
     static IGNORE_BORROW_ANNOTATION: Obj<lean::Name> = Obj::<lean::Name>::str(Obj::<lean::Name>::of_str("compiler"), Obj::string_of("ignoreBorrowAnnotation"));
 }
 
+/// Release the thread-local inherited options snapshot before a module thread unmaps its `.oleap` slices.
+pub(super) fn clear_module_tls() {
+    INHERITED.with(|i| *i.borrow_mut() = None);
+}
+
 pub(super) fn freeze_tls_for_fork(visited: &mut rustc_hash::FxHashSet<usize>) {
     INHERITED.with(|i| { let _ = i.borrow().is_some(); });
     let _ = SNAPSHOTS.get();

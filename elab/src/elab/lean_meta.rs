@@ -7873,6 +7873,12 @@ pub(crate) fn seal_runtime(publisher: &leap_sys::generation::Publisher, e: &mut 
 
 /// The calling module thread's runtime over the publisher's sealed one, installed for the thread until the lifetime is
 /// dropped; as a lane's after `layer_for_lane`.
+/// Release Lean objects held in thread-local caches before a module thread unmaps its `.oleap` slices.
+pub(crate) fn clear_module_tls() {
+    lcnf::clear_module_tls();
+    options::clear_module_tls();
+}
+
 pub(crate) fn install_module_runtime(sealed: &'static SealedRuntime) -> lend::WorkerRuntimeLifetime {
     lean_rt::ir::enter_module_heads(&sealed.heads);
     sealed.config.install();

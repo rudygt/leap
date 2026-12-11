@@ -82,10 +82,22 @@ fn adopt<T: Clone>(value: T) -> T {
 }
 
 /// Build the dispatched module on the calling thread, which works for it (its arena and overlay entered).
+/// Unmaps file mappings opened by a module thread once its runtime and build context have dropped, including on unwind.
+struct ModuleReleaseGuard;
+
+impl Drop for ModuleReleaseGuard {
+    fn drop(&mut self) {
+        crate::elab::lean_meta::clear_module_tls();
+        crate::env::clear_module_mapped_tls();
+        lean_rt::region::unmap_module_regions();
+    }
+}
+
 pub(super) fn run(d: Dispatch, shared: &ModuleShared<'_>) {
     let Dispatch { lane, lanes, module, kernel, work, out, checkpoints, sealed } = d;
     let (kernel, work, out, checkpoints) = (kernel.map(adopt), adopt(work), adopt(out), adopt(checkpoints));
     sealed.enter(|s| {
+        let _release = ModuleReleaseGuard;
         crate::parse::tokens::TokenStr::enter_module(&s.tokens);
         crate::elab::hygiene::enter_module(&s.hygiene);
         crate::elab::stx_tmpl::enter_module(&s.stx_tmpl);

@@ -1244,10 +1244,11 @@ pub(super) fn build_modules(l: ModuleLoop<'_>) -> Option<i32> {
     if recovery::in_lane() && let (Some(path), Some(m)) = (super::census::file(), &built_module) {
         super::census::append(&path, &cx.e.m, &cx.ps, "lane", m);
     }
-    if recovery::in_lane() {
-        if leap_sys::allocator::in_module_thread() {
-            drop(cx.e.m.kernel.take());
-        }
+    if leap_sys::allocator::in_module_thread() {
+        // Every owned allocation and MapAllocation in `cx` belongs to this module thread; dropping it releases the
+        // kernel session socket, VA reservations, and any module-local OS handles before the arena is unmapped.
+        drop(cx);
+    } else if recovery::in_lane() {
         // `_exit` closes a forked lane's kernel session socket and the zygote cancels it immediately: skip the synchronous `Quit` RPC.
         std::mem::forget(cx);
     } else if !profiling {

@@ -636,6 +636,9 @@ impl MappedSlice {
 
 fn map_const_slice(file: &std::fs::File, offset: usize, len: usize) -> std::io::Result<MappedSlice> {
     assert!(len > 0, "empty constants section");
+    if leap_sys::allocator::in_module_thread() {
+        return Ok(MappedSlice::Arena(lean_rt::region::map_module_slice(file, offset, len)?));
+    }
     if let Some(bytes) = zygote_const_append(file, offset, len) {
         return Ok(MappedSlice::Arena(bytes));
     }
@@ -865,6 +868,13 @@ thread_local! {
 pub fn touch_tls() {
     LANE_MAPPED_SLICES.with(|_| {});
     LANE_MAPPED_LAYOUTS.with(|_| {});
+}
+
+/// Drop module-thread mapped-section tables before unmapping the module's file mappings.
+pub(crate) fn clear_module_mapped_tls() {
+    LANE_MAPPED_SLICES.with(|m| m.borrow_mut().clear());
+    LANE_MAPPED_LAYOUTS.with(|m| m.borrow_mut().clear());
+    LANE_MAPPED_FROZEN.with(|f| f.set(false));
 }
 
 pub struct MappedModule {

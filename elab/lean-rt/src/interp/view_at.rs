@@ -120,7 +120,7 @@ impl<H: Host> Rt<H> {
             initializing: sealed.initializing,
             init_order: Vec::new(),
             init_origins: Vec::new(),
-            io: Default::default(),
+            io: { let mut io = crate::prims::io::Io::default(); io.app_path = sealed.io.app_path.clone(); io },
             tasks: crate::tasks::Tasks::new(),
             background_tasks: Vec::new(),
             native: sealed.native.as_deref().map(|st| Box::new(crate::native::State::view(st))),
