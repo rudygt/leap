@@ -143,7 +143,7 @@ What a lane does with each field today (`Rt::layer_for_lane`, `reseat_scratch_fo
 | `stack` | fresh if empty | fresh |
 | `tasks`, `background_tasks`, `io` | the zygote's, continued | fresh, with the module runtime's own id |
 | `learning` | started by `begin_learning` when saving | per runtime, as a lane's |
-| `fallback_native` | inherited | fresh, filled on use |
+| `fallback_native` | inherited (installed by `load_native`, `native.rs:484,503`; used directly at `interp.rs:3385`, never refilled lazily) | the bindings as of g, borrowed, with the runtime's own overrides and removals |
 | `trace`, `trace_frames`, `check_ownership`, `profile`, `meter`, `categories`, `initializing` | inherited | copied from the configuration |
 | `directory_key` | inherited | copied |
 | `host` | `lean_meta::layer_for_lane` | Appendix B, to follow |
@@ -157,21 +157,20 @@ What a lane does with each field today (`Rt::layer_for_lane`, `reseat_scratch_fo
 
 A module at g does the same on its own copy of the shells (Appendix C).
 
-## Appendix C. The first slice's mechanism: copy the sealed shells, then layer as a lane does
+## Appendix C. The first slice's mechanism: explicit constructors
 
-A lane is the fork's copy of the zygote's shells followed by today's `layer_for_lane` calls (`driver.rs:713-727`). The first slice keeps exactly that sequence and replaces only the copy:
-1. At dispatch the publisher, quiescent, seals as before a fork.
-2. It copies the 14 sealed shells bit for bit into a dispatch record that the module thread owns. Nothing is cloned and nothing is dropped, so no count is written.
-3. The module thread runs the same `layer_for_lane` sequence on its copy and goes on as a lane.
-4. Inherited containers are forgotten, never dropped, as in a lane.
+A module's structures are built by constructors on its own thread, never by copying the publisher's shells. A bit copy of a shell duplicates ownership, even with no counted handle and no private pointer in it:
+- `Functions::layer_for_lane` (`interp.rs:826-833`) moves a non-empty `added` vector into `zygote_added`, where it stays an owning `Vec`. A copy and the publisher's original would then own one allocation, and dropping either, at a cancelled dispatch or at the module's end, frees what the other still uses.
+- `reseat_meta_host_scratch` creates a publisher-private `Rc<RefCell<_>>` (`lean_meta.rs:3278-3303`). A fork may discard the copied pointer unread; a copy shared between threads may not.
+- `rebox_for_lane` (`lent.rs:142-149`) abandons its source, which the publisher keeps using.
 
-**Why it is sound, as the conditions M1 already checks:**
-- A lane never reads the publisher's private heap: the old private range is `PROT_NONE` in a lane (`allocator::after_fork`).
-- After a seal, no reachable shell holds a counted handle (`Shared::Live`, an `Rc` in a published structure). M1's rule is that counted handles exist only in the writer's current epoch before the seal that shares them.
-- The publisher never writes published bytes (count 1).
+Fork watches show none of this: not the pointer's absence, not `Send`/`Sync`, not independent destruction, not a borrow's lifetime.
 
-**Checks before relying on it:**
-- In debug builds the record's constructor walks the 14 shells and asserts no `Live` handle and no pointer into the private heap.
-- The read-only base makes any later write to what the copy references fault.
+**What the record holds.** Only leased sealed backing and genuinely `Copy` metadata. The module thread creates its local containers, scratch and thread-locals itself, then reuses the existing layer lookup and initialization logic once ownership is right. The compiler checks `Send` and `Sync` on the record as it is. There is no `unsafe impl Send` for an opaque shell.
 
-**The typed `Send` record with leased borrows (§2) wraps this copy.** It differs from the borrow-only interface in one respect: the shells are copied, not reconstructed. A shell field that turns out to need reconstruction (one whose layer function dereferences publisher-private data) moves to the borrow form when found. This keeps the first slice on M1's tested lane path rather than on new constructors for every structure.
+**Order of work.** One typed projection, along the first module's real path: the structures that module touches, built field by field per appendices A and B. Missing cases show up as fields the constructor cannot build or types the compiler rejects. The other structures follow as modules reach them.
+
+**Tests**, each while the publisher and another reader keep running:
+- a queued dispatch cancelled before it starts;
+- a module's ordinary teardown;
+- a module whose initialization fails part way.
