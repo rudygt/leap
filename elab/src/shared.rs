@@ -3424,11 +3424,3 @@ impl<T: Clone + 'static> FrozenVec<T> {
         }
     }
 }
-
-/// The value of a sealed `RefCell`, read without its borrow flag. Nothing borrows a sealed cell mutably after the seal
-/// (the publisher replaces the value on its next epoch, in its own shell), and writing the flag would write sealed
-/// state, from every module thread that reads it.
-pub fn sealed_ref<T>(cell: &'static std::cell::RefCell<T>) -> &'static T {
-    // SAFETY: a sealed cell is never borrowed mutably again, so no `&mut T` exists while this reference lives.
-    unsafe { cell.try_borrow_unguarded() }.expect("a sealed RefCell borrowed mutably at the seal")
-}
