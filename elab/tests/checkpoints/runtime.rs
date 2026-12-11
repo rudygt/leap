@@ -431,7 +431,12 @@ def main (args : List String) : IO UInt32 := do
         let output = run_fixture_command(&mut command);
         let run = std::fs::read_to_string(out.join("AeneasMeta.run")).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&out);
-        output.status.success() && run == depth.to_string()
+        let ok = output.status.success() && run == depth.to_string();
+        if !ok && depth == 1 << 10 {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            eprintln!("DEPTH {depth} jit={jit} failed: {:?} run {run:?}\n{}", output.status, &stderr[stderr.len().saturating_sub(4000)..]);
+        }
+        ok
     };
     for jit in [false, true] {
         let (mut lo, mut hi) = (1u64 << 10, 1u64 << 28);
