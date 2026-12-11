@@ -2219,7 +2219,14 @@ impl<H: Host> Rt<H> {
     pub fn fun_id_of(&mut self, name: Ref<'_, crate::views::Name>) -> u32 {
         if let Some(i) = self.find_name(name) { return i; }
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
-        let name = name.lasting();
+        let name = if leap_sys::allocator::zygote_routing() {
+            let copied = crate::obj::copy_priv_to_shared(name.erase())
+                .expect("publish function Name to pub_arena");
+            let r = copied.persist();
+            r.downcast::<crate::views::Name>().expect("Name")
+        } else {
+            name.lasting()
+        };
         let i = self.fns.len() as u32;
         let (kind, host) = self.registered_kind(name);
         self.install_head(name, None, kind, host);

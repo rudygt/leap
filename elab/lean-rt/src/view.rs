@@ -678,13 +678,21 @@ pub const CORE: &[Layout] = &[
 /// The layouts the host reads, by the hash of the constructor's name.
 fn layouts() -> &'static rustc_hash::FxHashMap<u64, &'static Layout> {
     static TABLE: std::sync::OnceLock<rustc_hash::FxHashMap<u64, &'static Layout>> = std::sync::OnceLock::new();
-    TABLE.get_or_init(|| CORE.iter().chain(crate::views::LAYOUTS).map(|l| {
-        let mut h = 1723u64;
-        for part in l.name.split('.') {
-            h = crate::name::mix_hash(h, crate::name::string_hash(part.as_bytes()));
-        }
-        (h, l)
-    }).collect())
+    TABLE.get_or_init(|| {
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        CORE.iter().chain(crate::views::LAYOUTS).map(|l| {
+            let mut h = 1723u64;
+            for part in l.name.split('.') {
+                h = crate::name::mix_hash(h, crate::name::string_hash(part.as_bytes()));
+            }
+            (h, l)
+        }).collect()
+    })
+}
+
+/// Pre-initialize the layout table before `freeze_base()` so it lives in frozen pre-fork memory.
+pub fn init_layouts() {
+    let _ = layouts();
 }
 
 /// Refuse code that builds a constructor the host reads at a layout other than the one the host reads it at: an IR

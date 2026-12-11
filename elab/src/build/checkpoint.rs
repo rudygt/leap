@@ -771,6 +771,7 @@ impl<'a> Zygote<'a> {
         crate::env::touch_tls();
         crate::elab::stx_tmpl::touch_tls();
         lean_rt::obj::freeze_tls_for_fork();
+        lean_rt::view::init_layouts();
         leap_sys::allocator::collect(true);
         if leap_sys::write_watch::enabled() {
             lean_rt::ensure_segv_handler();
