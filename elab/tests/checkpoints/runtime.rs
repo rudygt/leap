@@ -427,18 +427,18 @@ def main (args : List String) : IO UInt32 := do
             .env("LEAP_LEAN_PATH", format!("{}:{}", lean_path.trim(), meta.display()))
             .env("LEAP_BUILD_CACHE", run_cache())
             .env("LEAP_BUILD_LANES", "1");
-        if jit { command.env("LEAP_JIT", "speed").env("LEAP_JIT_THRESHOLD", "1"); }
+        if jit { command.env("LEAP_JIT", "speed").env("LEAP_JIT_THRESHOLD", "1").env("RUST_BACKTRACE", "1"); }
         let output = run_fixture_command(&mut command);
         let run = std::fs::read_to_string(out.join("AeneasMeta.run")).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&out);
         let ok = output.status.success() && run == depth.to_string();
         if !ok && depth == 1 << 10 {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            eprintln!("DEPTH {depth} jit={jit} failed: {:?} run {run:?}\n{}", output.status, &stderr[stderr.len().saturating_sub(4000)..]);
+            eprintln!("DEPTH {depth} jit={jit} failed: {:?}\n{run}\n{}", output.status, &stderr[stderr.len().saturating_sub(4000)..]);
         }
         ok
     };
-    for jit in [false, true] {
+    for jit in [true, false] {
         let (mut lo, mut hi) = (1u64 << 10, 1u64 << 28);
         assert!(completes(lo, jit), "depth {lo} fails (jit {jit})");
         while hi - lo > lo / 64 {
