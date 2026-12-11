@@ -604,6 +604,7 @@ fn zygote_const_append(file: &std::fs::File, offset: usize, len: usize) -> Optio
     }
     static ARENA: OnceLock<std::sync::Mutex<Result<lean_rt::region::RegionArena, ()>>> = OnceLock::new();
     let mu = ARENA.get_or_init(|| {
+        let _host = leap_sys::allocator::enter_process_heap();
         let dir = crate::elab::lean_meta::cache_dir().join("region-packs");
         std::sync::Mutex::new(lean_rt::region::RegionArena::open_bytes(&dir, ZYGOTE_CONST_BASE, ZYGOTE_CONST_CAP).map_err(|_| ()))
     });

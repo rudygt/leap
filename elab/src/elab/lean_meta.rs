@@ -8032,6 +8032,7 @@ pub(crate) fn seal_runtime(
 pub(crate) fn clear_module_tls() {
     lcnf::clear_module_tls();
     options::clear_module_tls();
+    lean_rt::learned::clear_module_tls();
 }
 
 /// The calling module thread's runtime over the publisher's sealed one, installed for the thread until the lifetime is

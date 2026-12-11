@@ -1217,7 +1217,7 @@ pub(super) fn build_modules(l: ModuleLoop<'_>) -> Option<i32> {
     leap_sys::write_watch::set_phase(2);
     status.flush().expect("write status");
     drop(status);
-    if save_lane_learning && recovery::in_lane() && let (Some(stripe), Some(m)) = (&stripe, &built_module) {
+    if save_lane_learning && (recovery::in_lane() || leap_sys::allocator::in_module_thread()) && let (Some(stripe), Some(m)) = (&stripe, &built_module) {
         crate::elab::lean_meta::save_learned(&stripe.learned_dir(), m);
         super::checkpoint::save_parser_report(&stripe.learned_dir(), m, &cx.ps.report(&cx.e.m.st.names));
     }

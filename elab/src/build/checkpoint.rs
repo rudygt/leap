@@ -250,7 +250,14 @@ fn restore_artifact_with_trust(
         }
         (const_entries, wf_names, structural_names, forms)
     };
-    let mapped = crate::env::MappedModule::deferred(artifact.path.clone(), const_off, const_len, artifact.hash);
+    // In threaded builds, pack `Section::Constants` once into `ZYGOTE_CONST_ARENA` on the publisher
+    // so module threads never issue thousands of per-import `mmap`/`munmap` calls against one `mmap_lock`.
+    let mapped = if is_zygote && leap_sys::allocator::threads_mode() {
+        crate::env::MappedModule::open(&artifact.file, const_off, const_len, artifact.hash)
+            .unwrap_or_else(|e| panic!("{module}: map constants: {e}"))
+    } else {
+        crate::env::MappedModule::deferred(artifact.path.clone(), const_off, const_len, artifact.hash)
+    };
     let mapped_mod = meta.env.add_mapped_module(mapped);
     for (wf_idx, name) in wf_names {
         meta.env.push_lazy_wf(name, mapped_mod, wf_idx, index);
@@ -1034,7 +1041,9 @@ impl<'a> Zygote<'a> {
         // The restored terms stay in the file the lanes map; their pages are the page cache's.
         let mut restaged_heap = self.poll_restages();
         if installed {
-            self.cx.e.m.st.ex.release_file_pages();
+            if !leap_sys::allocator::threads_mode() {
+                self.cx.e.m.st.ex.release_file_pages();
+            }
             self.restage_kernel(remaining);
             if remaining > 1 && super::threads::threads().is_none() {
                 restaged_heap |= self.restage_simp();
@@ -1047,7 +1056,7 @@ impl<'a> Zygote<'a> {
             self.cx.e.m.info.prepare_for_fork(&self.cx.e.m.st.names);
             self.info_dirty = false;
         }
-        if installed && self.installed_count / 200 > installed_before / 200 {
+        if installed && !leap_sys::allocator::threads_mode() && self.installed_count / 200 > installed_before / 200 {
             crate::elab::lean_meta::release_image_pages(&mut self.cx.e);
             self.cx.e.m.st.ex.release_file_pages();
             self.cx.e.m.env.release_mapped_pages();
@@ -1489,7 +1498,9 @@ impl<'a> Zygote<'a> {
         self.prepared_since_ir_release += prepared;
         if self.prepared_since_ir_release >= 64 {
             self.prepared_since_ir_release = 0;
-            crate::elab::lean_meta::release_ir_pages(&mut self.cx.e);
+            if !leap_sys::allocator::threads_mode() {
+                crate::elab::lean_meta::release_ir_pages(&mut self.cx.e);
+            }
         }
         if added > 0 || prepared > 0 || resolved > 0 {
             if let Some(trace) = &mut self.trace {

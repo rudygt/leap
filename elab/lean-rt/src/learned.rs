@@ -13,8 +13,7 @@ use crate::interp::{Host, Kind, Rt};
 use crate::native::encode_name;
 use crate::obj::Ref;
 use crate::views::{IrDecl, IrDeclView};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::{Cell, RefCell};
 
 /// What a process did since the fork, recorded as it happens: no step of learning visits every function.
 #[derive(Default)]
@@ -29,19 +28,27 @@ pub(crate) struct Learning {
     pub(crate) slots_at_fork: usize,
 }
 
-/// Whether this process is learning ([`Rt::begin_learning`]): signatures decoded since are recorded in [`DECODED`].
-static LEARNING: AtomicBool = AtomicBool::new(false);
-/// The encoded names of declarations whose signatures a learning process decoded, on any thread.
-static DECODED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+thread_local! {
+    /// Whether this thread is learning ([`Rt::begin_learning`]): signatures decoded since are recorded in [`DECODED`].
+    static LEARNING: Cell<bool> = const { Cell::new(false) };
+    /// The encoded names of declarations whose signatures this thread decoded while learning.
+    static DECODED: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Clear per-thread learning state when a module thread finishes.
+pub fn clear_module_tls() {
+    LEARNING.with(|l| l.set(false));
+    DECODED.with(|d| d.borrow_mut().clear());
+}
 
 /// A signature decoded from declaration `decl` (`Head`'s first `Deref`): recorded while learning.
 pub(crate) fn note_decoded(decl: Ref<'_, IrDecl>) {
-    if LEARNING.load(Ordering::Relaxed) {
+    if LEARNING.with(|l| l.get()) {
         let name = match decl.view() {
             IrDeclView::Fdecl(x) => x.f(),
             IrDeclView::Extern(x) => x.f(),
         };
-        DECODED.lock().unwrap().push(encode_name(name));
+        DECODED.with(|d| d.borrow_mut().push(encode_name(name)));
     }
 }
 
@@ -54,8 +61,8 @@ impl<H: Host> Rt<H> {
     pub fn begin_learning(&mut self) {
         self.inherit_names();
         self.learning = Some(Box::new(Learning { slots_at_fork: self.resolved_count(), ..Learning::default() }));
-        DECODED.lock().unwrap().clear();
-        LEARNING.store(true, Ordering::Relaxed);
+        DECODED.with(|d| d.borrow_mut().clear());
+        LEARNING.with(|l| l.set(true));
     }
 
     /// Whether this process is learning: it hands what it learns to its zygote rather than saving it.
@@ -95,7 +102,7 @@ impl<H: Host> Rt<H> {
             let name = encode_name(self.fns[f as usize].name);
             if seen.insert(name.clone()) { out.push((name, 0, computed.contains(&f))); }
         }
-        let decoded = std::mem::take(&mut *DECODED.lock().unwrap());
+        let decoded = DECODED.with(|d| std::mem::take(&mut *d.borrow_mut()));
         for name in decoded {
             if seen.insert(name.clone()) { out.push((name, 0, false)); }
         }

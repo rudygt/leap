@@ -10370,7 +10370,7 @@ pub(super) fn ensure_module_ir_by_id<C: Core>(rt: &mut Rt<H<C>>, id: ModuleId) {
         index_ir_decls_owners(rt, id, &part);
     }
     rt.host.exts.module_ir_entries.insert(id, part);
-    if immutable && !rt.host.exts.lane_mode && region.begin == region.base {
+    if immutable && !rt.host.exts.lane_mode && !leap_sys::allocator::threads_mode() && region.begin == region.base {
         region.release_pages();
     }
 }
@@ -10456,7 +10456,7 @@ pub fn install_module_entries<C: Core>(
         lean_rt::obj::freeze_ref(region.root(), &mut visited);
     }
     add_module_entries(rt, module, region.root(), content, pending_cold, has_cold_split, pending_ir);
-    if immutable && !rt.host.exts.lane_mode && region.begin == region.base {
+    if immutable && !rt.host.exts.lane_mode && !leap_sys::allocator::threads_mode() && region.begin == region.base {
         region.release_pages();
     }
 }
@@ -10513,7 +10513,7 @@ pub(super) fn ensure_module_entries_by_id<C: Core>(rt: &mut Rt<H<C>>, id: Module
     }
     let parts = compact_module_entries_parts(&mut rt.host.exts.ext_names, region.root());
     rt.host.exts.module_entries.insert(id, parts);
-    if immutable && !rt.host.exts.lane_mode && region.begin == region.base {
+    if immutable && !rt.host.exts.lane_mode && !leap_sys::allocator::threads_mode() && region.begin == region.base {
         region.release_pages();
     }
 }
@@ -10551,7 +10551,7 @@ pub(super) fn ensure_module_cold_entries_by_id<C: Core>(rt: &mut Rt<H<C>>, id: M
     }
     let parts = compact_module_entries_parts(&mut rt.host.exts.ext_names, region.root());
     rt.host.exts.module_cold_entries.insert(id, parts);
-    if immutable && !rt.host.exts.lane_mode && region.begin == region.base {
+    if immutable && !rt.host.exts.lane_mode && !leap_sys::allocator::threads_mode() && region.begin == region.base {
         region.release_pages();
     }
 }

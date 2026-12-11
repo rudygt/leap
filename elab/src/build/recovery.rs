@@ -715,6 +715,7 @@ fn fork_lanes_in<'scope, 'env>(scope: Option<&'scope std::thread::Scope<'scope, 
                         work: works[i].clone(),
                         out: lanes.root.join(i.to_string()),
                         checkpoints: lanes.checkpoints.clone(),
+                        save_learning,
                         sealed_pub_end: leap_sys::allocator::pub_sealed(),
                         sealed: threads.publisher.dispatch(sealed),
                     };

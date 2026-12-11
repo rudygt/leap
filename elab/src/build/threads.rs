@@ -79,6 +79,7 @@ pub(super) struct Dispatch {
     pub(super) work: PathBuf,
     pub(super) out: PathBuf,
     pub(super) checkpoints: PathBuf,
+    pub(super) save_learning: bool,
     pub(super) sealed_pub_end: usize,
     pub(super) sealed: Snapshot<Sealed>,
 }
@@ -137,7 +138,7 @@ pub(super) fn run(
     workers: &lean_rt::tasks::ModuleWorkers,
     overlay: &lean_rt::obj::ModuleOverlay,
 ) {
-    let Dispatch { lane, lanes, module, kernel, work, out, checkpoints, sealed_pub_end: _, sealed } = d;
+    let Dispatch { lane, lanes, module, kernel, work, out, checkpoints, save_learning, sealed_pub_end: _, sealed } = d;
     let (kernel, work, out, checkpoints) = (kernel.map(adopt), adopt(work), adopt(out), adopt(checkpoints));
     sealed.enter(|s| {
         let _release = ModuleReleaseGuard { workers, overlay };
@@ -146,6 +147,9 @@ pub(super) fn run(
         crate::elab::stx_tmpl::enter_module(&s.stx_tmpl);
         let _runtime = crate::elab::lean_meta::install_module_runtime(&s.runtime);
         crate::elab::lean_meta::count_inherited_images();
+        if save_learning {
+            crate::elab::lean_meta::begin_learning();
+        }
         let layout = shared.layout;
         let mut cx = Cx::view(s.cx.get(), out.clone(), &layout.names[module], layout.stock[module]);
         let mut held = Held::view(s.held.get());
@@ -178,7 +182,7 @@ pub(super) fn run(
             memory: None,
             out: &out,
             recovery: Recovery::at(work),
-            save_lane_learning: false,
+            save_lane_learning: save_learning,
             startup,
             startup_cycles,
             stripe: Some(stripe),
