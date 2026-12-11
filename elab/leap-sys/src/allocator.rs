@@ -219,6 +219,9 @@ pub fn after_fork() {
 /// base its lanes share. Prepares the `MADV_DONTFORK` private arena and the append-only publish arena.
 pub fn freeze_base() {
     assert!(!BASE_FROZEN.swap(true, Ordering::Relaxed), "the base is frozen once");
+    if std::env::var_os("LEAP_NO_ZYGOTE_ROUTING").is_some() {
+        return;
+    }
     leap_allocator_prepare_private_heap();
     leap_allocator_prepare_publish_arena();
     let priv_lo = leap_allocator_private_start();

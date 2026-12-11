@@ -2589,7 +2589,9 @@ impl Info {
         if crate::shared::in_zygote_mode() {
             let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             mapped.freeze();
-            std::mem::forget((old_sets, old_data));
+            if leap_sys::allocator::zygote_routing() {
+                std::mem::forget((old_sets, old_data));
+            }
         }
         self.simp_sets = mapped;
         Ok(flushed)
@@ -2641,7 +2643,9 @@ impl Info {
         if crate::shared::in_zygote_mode() {
             let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             mapped.freeze();
-            std::mem::forget((old_sets, old_data));
+            if leap_sys::allocator::zygote_routing() {
+                std::mem::forget((old_sets, old_data));
+            }
         }
         self.simp_sets = mapped;
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);

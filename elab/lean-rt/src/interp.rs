@@ -749,11 +749,13 @@ impl<H: Host> Functions<H> {
         self.changed_epoch = cur;
         self.zygote_changed_tail_epoch = cur;
         // Leave `changed_bits` frozen; post-freeze zygote changes record bits in `zygote_changed_bits`.
-        let fresh_changed = self.changed.clone();
-        let old_changed = std::mem::replace(&mut self.changed, fresh_changed);
-        let fresh_added = self.added.clone();
-        let old_added = std::mem::replace(&mut self.added, fresh_added);
-        std::mem::forget((old_changed, old_added));
+        if leap_sys::allocator::zygote_routing() {
+            let fresh_changed = self.changed.clone();
+            let old_changed = std::mem::replace(&mut self.changed, fresh_changed);
+            let fresh_added = self.added.clone();
+            let old_added = std::mem::replace(&mut self.added, fresh_added);
+            std::mem::forget((old_changed, old_added));
+        }
     }
 
     fn layer_for_lane(&mut self) {
@@ -1518,6 +1520,7 @@ impl<H: Host> EntryTable<H> {
     fn layer_for_zygote(&mut self) {
         assert!(self.base.is_empty() && self.pub_own_len == 0 && self.zygote_own.is_empty(), "base already frozen");
         let cur = leap_sys::allocator::publish_epoch();
+        self.own.shrink_to_fit();
         self.base = std::mem::take(&mut self.own);
         self.own_epoch = cur;
         self.overrides = FxHashMap::default();
