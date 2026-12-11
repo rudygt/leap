@@ -2584,9 +2584,18 @@ impl Info {
         let stamp = self.simp_sets.stamp;
         let base = self.simp_sets.backing.is_some().then_some(&*self.simp_sets);
         SimpSets::save_merged(base, &self.simp_data, path, stamp)?;
-        self.simp_sets = SimpSets::default().into();
-        self.simp_data = Default::default();
-        self.simp_sets = SimpSets::map(path, stamp).into();
+        let old_sets = std::mem::replace(&mut self.simp_sets, SimpSets::default().into());
+        let old_data = std::mem::take(&mut self.simp_data);
+        let mut mapped: crate::shared::Shared<SimpSets> = {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+            SimpSets::map(path, stamp).into()
+        };
+        if crate::shared::in_zygote_mode() {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+            mapped.freeze();
+            std::mem::forget((old_sets, old_data));
+        }
+        self.simp_sets = mapped;
         Ok(flushed)
     }
 
@@ -2627,9 +2636,18 @@ impl Info {
         assert!(self.saved_simp.is_empty(), "finish_async_restage_simp inside an open local simp scope");
         self.forget_entered_simp();
         let stamp = self.simp_sets.stamp;
-        self.simp_sets = SimpSets::default().into();
-        self.simp_data = Default::default();
-        self.simp_sets = SimpSets::map(path, stamp).into();
+        let old_sets = std::mem::replace(&mut self.simp_sets, SimpSets::default().into());
+        let old_data = std::mem::take(&mut self.simp_data);
+        let mut mapped: crate::shared::Shared<SimpSets> = {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+            SimpSets::map(path, stamp).into()
+        };
+        if crate::shared::in_zygote_mode() {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+            mapped.freeze();
+            std::mem::forget((old_sets, old_data));
+        }
+        self.simp_sets = mapped;
         let delta = self.simp_restage_delta.take().unwrap_or_default();
         for item in delta {
             match item {

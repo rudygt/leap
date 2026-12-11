@@ -1295,9 +1295,11 @@ impl Info {
         let views = std::mem::take(&mut self.views);
         let simp_delta = self.simp_restage_delta.take();
         let inst_delta = self.inst_restage_delta.take();
+        let entry_rank = std::mem::take(&mut self.entry_rank);
         let mut info = self.clone();
         self.simp_restage_delta = simp_delta;
         self.inst_restage_delta = inst_delta;
+        self.entry_rank = entry_rank;
         let keep = instances.max(info.instance_records);
         if info.instances.len() > keep { info.instances.truncate(keep); }
         if leap_sys::allocator::zygote_routing() && !leap_sys::allocator::in_publish_mode() {
