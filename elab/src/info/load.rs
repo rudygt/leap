@@ -358,6 +358,7 @@ impl Info {
                     keys: keys(names, &mut self.big_lits, ks), module,
                 };
                 if local_depth.is_none() && let Some(delta) = &mut self.simp_restage_delta {
+                    let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
                     delta.push(SimpDelta::Thm(*set, thm.clone()));
                 }
                 let simp_sets = self.simp_sets.clone();
@@ -368,6 +369,7 @@ impl Info {
                 // Lean's `addDeclToUnfoldCore`, resolved by `SimpSetView::unfold`.
                 let entry = UnfoldEntry { name: *unfold, scope: *scope, module, erase: false };
                 if local_depth.is_none() && let Some(delta) = &mut self.simp_restage_delta {
+                    let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
                     delta.push(SimpDelta::Unfold(*set, entry.clone()));
                 }
                 self.update_simp_set(*set, local_depth, entry, |s, u| s.unfold.push_back(u));
@@ -375,6 +377,7 @@ impl Info {
             Record::SimpUnfoldThms { set, unfold, thms, .. } => {
                 // Lean's `registerDeclToUnfoldThms`, resolved by `SimpSetView::unfold_thms`.
                 if local_depth.is_none() && let Some(delta) = &mut self.simp_restage_delta {
+                    let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
                     delta.push(SimpDelta::UnfoldThms(*set, *unfold, thms.clone(), module));
                 }
                 self.update_simp_set(*set, local_depth, (thms.clone(), module), |s, entry| {
@@ -396,6 +399,7 @@ impl Info {
                 if e.scope.is_none() {
                     self.inst_trie.insert(&keys, idx);
                     if let Some(delta) = &mut self.inst_restage_delta {
+                        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
                         delta.push((keys.clone().into_boxed_slice(), idx));
                     }
                 }
