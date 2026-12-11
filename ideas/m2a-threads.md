@@ -59,7 +59,12 @@ Design, revised after Astra's and Fable's reviews, before the build-out. It stac
     - the pending initializers (`Reuse` skips them).
   - M1 already keeps these as layers sealed for copy-on-write lanes (`Rt::layer_for_zygote`, `interp.rs:2604`, with `fns`, `entry`, native, `by_name`, `prepared`; `lean_meta::layer_for_zygote`, `lean_meta.rs:3222`, with the host tables and `exts`). The module's runtime borrows them from the record and adds a private delta, as a lane's copy does, so its identifiers are the publisher's.
   - Each module's runtime has its own stacks, task scheduler (Lean tasks stay fibers on its thread, `lean-rt/src/tasks/mod.rs`) and small-object allocator, and its runtime id is its own.
-  - The thread-locals a lane gets only through the main thread's TLS (`precompiled.rs`'s `PRECOMPILED`, `LOADED`, `NATIVES`, `NATIVES_LOADED`) become process-wide values the publisher fills. `dlopen` is process-wide already.
+  - **Native code** is split three ways:
+    - *Shared by the artifact's identity:* immutable build configuration and successful library loads. A load is shared as a completed load or an error, so a concurrent waiter never sees a library as loaded before `dlopen` has finished. Today `NATIVES_LOADED` inserts before `dlopen`.
+    - *Per runtime:* the installation into a runtime, meaning its bound functions, pending names and slot tables (`native.rs:466-486,509-520`). It lives in the generation's bindings plus the runtime's private delta. `LOADED` (`precompiled.rs:102-105,135-136`) guards the whole `install(rt, …)` today, so a process-wide entry must never suppress another runtime's installation.
+    - *Separately:* sibling and replacement symbol visibility under `RTLD_GLOBAL` (`capi.rs:315-333`), apart from descriptor caching.
+  - **Built on the module's own thread**, as the fork path already builds them on the executing thread (`native.rs:731-765`): the native call context (`NativeCtx`), slot-pointer cells, allocator heads and heartbeat pointer. `call_native` mutates `ctx.rt`, the cell context and the trap (`native/abi.rs:745-770`).
+  - **Recorded per runtime table:** what a lane inherits and what it resets. For example, `interp.rs:2666-2693` resets the initializer order, origins and scratch, and copies the initializer and reduction maps.
 - **Overlay for the base's mutable cells**: `LANE_OVERLAY` (`obj.rs:372`), a process-wide `OnceLock` set by `after_fork`, becomes the module's. It is reached through the module context, which native and interpreted access share, and the module's blocking workers use it too. Admission follows published ownership for the module's snapshot:
   - Admitted are cells in three kinds of range: the pre-freeze heap, the sealed publish generations up to the module's, and the registered immutable ranges. Thunks inside mapped images go through the overlay too. That covers the heap objects made persistent before the arena existed and the `ConstShared` cells (`interp.rs:1927-1944`).
   - Neither a publish-arena range nor `rc == 0` alone decides it.
@@ -98,7 +103,9 @@ Design, revised after Astra's and Fable's reviews, before the build-out. It stac
 
 ## 7. The first slice
 
-1. **Runtime view.** For each per-runtime table above, show that its sealed layer exists or add it, and build a module runtime as a view at a generation. Test that view on one module against a lane-built one (hashes, messages, heartbeats), and measure its cost per module.
+1. **Runtime view.** For each per-runtime table above, show that its sealed layer exists or add it, and record what a lane inherits and what it resets. Then build a module runtime as a view at a generation and measure its cost per module. Two tests:
+   - one module, against a lane-built one: hashes, messages, heartbeats;
+   - two runtimes from the same generation that both first use the same precompiled artifact after dispatch, each taking the native entry and calling back into its own runtime, in both orders. The kernel result, diagnostics and per-declaration heartbeats are compared with lanes. One-module parity cannot catch this case.
 2. **`LEAP_BUILD_THREADS=N`.**
    - The publisher is today's zygote loop, with dispatch records in place of forks.
    - In: thread roles; the sealed snapshot with module-side shells; the module overlay with ownership admission; shared configuration with module-local `QUOT`; a fresh thread per module under the cap; per-module blocking jobs.
