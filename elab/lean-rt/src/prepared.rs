@@ -206,6 +206,8 @@ struct Pending {
 struct PrivStore {
     /// Each image's file, once read.
     files: Vec<Option<Loaded>>,
+    /// Order in which `.prep` files were cached in `files`, bounded to cap private-heap memory.
+    loaded_order: std::collections::VecDeque<usize>,
     /// The functions prepared in this run, by image.
     pending: FxHashMap<u32, Vec<Pending>>,
     /// Functions whose code came from the store, and functions prepared and recorded.
@@ -236,6 +238,7 @@ impl Store {
             let _priv = leap_sys::allocator::enter_zygote_private();
             Box::new(PrivStore {
                 files: (0..n).map(|_| None).collect(),
+                loaded_order: std::collections::VecDeque::new(),
                 pending: FxHashMap::default(),
                 hits: 0,
                 recorded: 0,
@@ -260,6 +263,7 @@ impl Store {
             by_name: self.by_name.clone(),
             priv_state: Box::new(PrivStore {
                 files: (0..n).map(|_| None).collect(),
+                loaded_order: std::collections::VecDeque::new(),
                 pending: FxHashMap::default(),
                 hits: 0,
                 recorded: 0,
@@ -286,14 +290,31 @@ impl Store {
     }
 
     fn loaded(&mut self, i: u32) -> &mut Loaded {
+        const MAX_CACHED_PREP_FILES: usize = 8;
         let _priv = leap_sys::allocator::enter_zygote_private();
-        if self.priv_state.files[i as usize].is_none() {
+        let idx = i as usize;
+        if self.priv_state.files[idx].is_none() {
+            while self.priv_state.loaded_order.len() >= MAX_CACHED_PREP_FILES {
+                if let Some(evict) = self.priv_state.loaded_order.pop_front() {
+                    self.priv_state.files[evict] = None;
+                }
+            }
             let loaded = std::fs::read(self.path(i)).ok()
                 .and_then(|raw| Loaded::parse(raw, &self.by_name, &self.images))
                 .unwrap_or_else(Loaded::empty);
-            self.priv_state.files[i as usize] = Some(loaded);
+            self.priv_state.files[idx] = Some(loaded);
+            self.priv_state.loaded_order.push_back(idx);
         }
-        self.priv_state.files[i as usize].as_mut().unwrap()
+        self.priv_state.files[idx].as_mut().unwrap()
+    }
+
+    /// Drop cached `.prep` file buffers in the zygote private heap so `MADV_DONTNEED` returns
+    /// their large slabs to the OS between `absorb_learned` passes.
+    pub(crate) fn clear_loaded_files(&mut self) {
+        let _priv = leap_sys::allocator::enter_zygote_private();
+        while let Some(idx) = self.priv_state.loaded_order.pop_front() {
+            self.priv_state.files[idx] = None;
+        }
     }
 }
 
@@ -374,6 +395,7 @@ impl<H: Host> Rt<H> {
             dir, fingerprint: *h.finalize().as_bytes(), images, by_name,
             priv_state: Box::new(PrivStore {
                 files: (0..n).map(|_| None).collect(),
+                loaded_order: std::collections::VecDeque::new(),
                 pending: FxHashMap::default(), hits: 0, recorded: 0,
             }),
         }));

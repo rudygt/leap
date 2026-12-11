@@ -4,7 +4,6 @@ mod set;
 pub use set::NameSet;
 
 use hashbrown::HashTable;
-use rustc_hash::FxHashMap;
 use std::hash::BuildHasher;
 use std::path::Path;
 
@@ -87,6 +86,8 @@ pub struct Names {
     nodes: MapVec<BNode>,
     /// Number of components of each name.
     depth: MapVec<u32>,
+    /// Precomputed Lean `Name.hash` per name id (O(1) flat lookup across base, zygote, and lanes).
+    hashes: MapVec<u64>,
     /// Names after the base, and in a lane those after the zygote's (`zygote_map`).
     map: std::cell::RefCell<HashTable<Name>>,
     /// In a lane, the names after the base the zygote had when it forked the lane: read, never written, so the lane
@@ -97,6 +98,8 @@ pub struct Names {
     zygote_map: Layer<HashTable<Name>>,
     /// Every symbol: UTF-8 string table backed by mapped byte and offset arrays.
     syms: StrTable,
+    /// Precomputed Lean `String.hash` per symbol id.
+    sym_hashes: MapVec<u64>,
     /// Symbols after the base, and in a lane those after the zygote's (`zygote_str_map`).
     str_map: std::cell::RefCell<HashTable<u32>>,
     /// Frozen base symbols after any snapshot base, read only.
@@ -107,12 +110,7 @@ pub struct Names {
     zygote_str_map: Layer<HashTable<u32>>,
     /// The names `of` made, by their dotted strings, layered for lanes.
     of_map: crate::shared::LaneMap<Box<str>, Name>,
-    /// Lean computed hashes for the immutable names whose hash has been read (layered for base + lanes).
-    base_lean_hashes: Layer<FxHashMap<Name, u64>>,
-    zygote_lean_hashes: Layer<FxHashMap<Name, u64>>,
-    lean_hashes: std::cell::RefCell<FxHashMap<Name, u64>>,
     zygote_epoch: std::cell::Cell<u64>,
-    lean_hashes_epoch: std::cell::Cell<u64>,
     /// Monotonic node/symbol upper bounds at `freeze_base()` and `layer_for_lane()` (`0` = unset).
     /// A lookup whose prefix or symbol id is at or above a layer's bound cannot exist in that layer.
     base_nodes_lim: u32,
@@ -143,11 +141,6 @@ impl<V: 'static> Layer<HashTable<V>> {
     #[inline]
     fn find(&self, hash: u64, eq: impl FnMut(&V) -> bool) -> Option<&'static V> { self.0.and_then(|t| t.find(hash, eq)) }
     fn is_empty(&self) -> bool { self.0.is_none_or(HashTable::is_empty) }
-}
-
-impl Layer<FxHashMap<Name, u64>> {
-    #[inline]
-    fn get(&self, n: &Name) -> Option<&'static u64> { self.0.and_then(|t| t.get(n)) }
 }
 
 fn part_hash(pre: Name, p: Part) -> u64 {
@@ -192,7 +185,23 @@ impl Names {
         let mut n = Names::default();
         n.nodes.push(BNode { pre: 0, num: 1, val: 0 });
         n.depth.push(0);
+        n.hashes.push(1723);
         n
+    }
+    fn populate_hashes(&mut self) {
+        for i in 0..self.syms.len() as u32 {
+            self.sym_hashes.push(lean_rt::name::string_hash(self.syms.get(i).as_bytes()));
+        }
+        let n = self.nodes.len();
+        if n > 0 {
+            self.hashes.push(1723);
+            for i in 1..n {
+                let node = self.nodes[i];
+                let pre = self.hashes[node.pre as usize];
+                let comp = if node.num != 0 { node.val } else { self.sym_hashes[node.val as usize] };
+                self.hashes.push(lean_rt::name::mix_hash(pre, comp));
+            }
+        }
     }
     pub fn len(&self) -> usize {
         self.nodes.len()
@@ -205,14 +214,14 @@ impl Names {
         self.base_syms_lim = self.syms.len() as u32;
         self.nodes.layer_for_lane();
         self.depth.layer_for_lane();
+        self.hashes.layer_for_lane();
         self.syms.layer_for_lane();
+        self.sym_hashes.layer_for_lane();
         self.base_map = Layer::freeze(std::mem::take(self.map.get_mut()));
         self.base_str_map = Layer::freeze(std::mem::take(self.str_map.get_mut()));
         self.of_map.freeze_base();
-        self.base_lean_hashes = Layer::freeze(std::mem::take(self.lean_hashes.get_mut()));
         let ep = leap_sys::allocator::publish_epoch();
         self.zygote_epoch.set(ep);
-        self.lean_hashes_epoch.set(ep);
     }
     fn ensure_zygote_epoch(&self) {
         const SMALL_CAP: usize = 256;
@@ -414,21 +423,19 @@ impl Names {
             zygote_syms_lim: sealed.syms.len() as u32,
             nodes: MapVec::view(&sealed.nodes),
             depth: MapVec::view(&sealed.depth),
+            hashes: MapVec::view(&sealed.hashes),
             map: Default::default(),
             base_map: sealed.base_map,
             pub_maps: [std::cell::Cell::new(sealed.pub_maps[0].get()), std::cell::Cell::new(sealed.pub_maps[1].get()), std::cell::Cell::new(sealed.pub_maps[2].get())],
             zygote_map: Layer(Some(leap_sys::generation::sealed_ref(&sealed.map))),
             syms: StrTable::view(&sealed.syms),
+            sym_hashes: MapVec::view(&sealed.sym_hashes),
             str_map: Default::default(),
             base_str_map: sealed.base_str_map,
             pub_str_maps: [std::cell::Cell::new(sealed.pub_str_maps[0].get()), std::cell::Cell::new(sealed.pub_str_maps[1].get()), std::cell::Cell::new(sealed.pub_str_maps[2].get())],
             zygote_str_map: Layer(Some(leap_sys::generation::sealed_ref(&sealed.str_map))),
             of_map: crate::shared::LaneMap::view(&sealed.of_map),
-            base_lean_hashes: sealed.base_lean_hashes,
-            zygote_lean_hashes: Layer(Some(leap_sys::generation::sealed_ref(&sealed.lean_hashes))),
-            lean_hashes: Default::default(),
             zygote_epoch: std::cell::Cell::new(sealed.zygote_epoch.get()),
-            lean_hashes_epoch: std::cell::Cell::new(sealed.lean_hashes_epoch.get()),
         }
     }
     pub(crate) fn layer_for_lane(&mut self) {
@@ -437,11 +444,12 @@ impl Names {
         self.zygote_syms_lim = self.syms.len() as u32;
         self.nodes.layer_for_lane();
         self.depth.layer_for_lane();
+        self.hashes.layer_for_lane();
         self.syms.layer_for_lane();
+        self.sym_hashes.layer_for_lane();
         self.zygote_map = Layer::freeze(std::mem::take(self.map.get_mut()));
         self.zygote_str_map = Layer::freeze(std::mem::take(self.str_map.get_mut()));
         self.of_map.layer_for_lane();
-        self.zygote_lean_hashes = Layer::freeze(std::mem::take(self.lean_hashes.get_mut()));
     }
     pub(crate) fn publish(&self) -> PublishedNames {
         PublishedNames {
@@ -451,42 +459,10 @@ impl Names {
     }
 
     /// Lean's cached `Name.hash`, including the hashes of the prefix's components.
+    #[inline(always)]
     pub fn lean_hash(&self, n: Name) -> u64 {
-        fn compute(names: &Names, hashes: &mut FxHashMap<Name, u64>, n: Name) -> u64 {
-            if n.is_anon() { return 1723; }
-            if let Some(&h) = names.base_lean_hashes.get(&n) { return h; }
-            if let Some(&h) = names.zygote_lean_hashes.get(&n) { return h; }
-            if let Some(&h) = hashes.get(&n) { return h; }
-            let prefix = compute(names, hashes, names.prefix(n));
-            let component = match names.part(n) {
-                Part::Str(s) => lean_rt::name::string_hash(names.sym_str(s).as_bytes()),
-                Part::Num(v) => v,
-            };
-            let h = lean_rt::name::mix_hash(prefix, component);
-            hashes.insert(n, h);
-            h
-        }
-        if let Some(&h) = self.base_lean_hashes.get(&n) { return h; }
-        if let Some(&h) = self.zygote_lean_hashes.get(&n) { return h; }
-        if let Some(&h) = self.lean_hashes.borrow().get(&n) { return h; }
-        let _ded = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dedicated_pages);
-        if leap_sys::allocator::zygote_routing() {
-            let cur = leap_sys::allocator::publish_epoch();
-            if self.lean_hashes_epoch.get() < cur {
-                let mut m = self.lean_hashes.borrow_mut();
-                if m.capacity() > 0 {
-                    let old_ptr = m.iter().next().map_or(0, |(k, _)| k as *const Name as usize);
-                    let old_bytes = m.capacity() * std::mem::size_of::<(Name, u64)>();
-                    let old = std::mem::take(&mut *m);
-                    std::mem::forget(old);
-                    if old_ptr != 0 {
-                        crate::shared::retire_published_generation(old_ptr, old_bytes, true);
-                    }
-                }
-                self.lean_hashes_epoch.set(cur);
-            }
-        }
-        compute(self, &mut self.lean_hashes.borrow_mut(), n)
+        if n.is_anon() { return 1723; }
+        self.hashes[n.0 as usize]
     }
     /// The base's symbol `s`.
     fn base_sym(&self, s: &str) -> Option<u32> {
@@ -546,11 +522,14 @@ impl Names {
         let _ded = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dedicated_pages);
         self.ensure_zygote_epoch();
         let syms = &self.syms;
+        let sym_hashes = &self.sym_hashes;
         let entry = self.str_map.get_mut().entry(hash,
             |&id| syms.get(id) == s, |&id| rustc_hash::FxBuildHasher.hash_one(syms.get(id)));
         *entry.or_insert_with(|| {
             let _dense = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dense);
-            syms.push(s)
+            let id = syms.push(s);
+            sym_hashes.push_shared(lean_rt::name::string_hash(s.as_bytes()));
+            id
         }).get()
     }
     pub(crate) fn sym_shared(&self, s: &str) -> u32 {
@@ -569,7 +548,9 @@ impl Names {
             |&id| self.syms.get(id) == s, |&id| rustc_hash::FxBuildHasher.hash_one(self.syms.get(id)));
         *entry.or_insert_with(|| {
             let _dense = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dense);
-            self.syms.push(s)
+            let id = self.syms.push(s);
+            self.sym_hashes.push_shared(lean_rt::name::string_hash(s.as_bytes()));
+            id
         }).get()
     }
     pub fn sym_str(&self, i: u32) -> &str {
@@ -598,6 +579,8 @@ impl Names {
         self.ensure_zygote_epoch();
         let nodes = &self.nodes;
         let depth = &self.depth;
+        let hashes = &self.hashes;
+        let sym_hashes = &self.sym_hashes;
         let entry = self.map.get_mut().entry(hash, |id| nodes[id.0 as usize].matches(pre, p), |id| {
             let node = nodes[id.0 as usize];
             part_hash(Name(node.pre), node.part())
@@ -605,12 +588,13 @@ impl Names {
         *entry.or_insert_with(|| {
             let _dense = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dense);
             let name = Name(nodes.len() as u32);
-            let (num, val) = match p {
-                Part::Str(s) => (0, s as u64),
-                Part::Num(k) => (1, k),
+            let (num, val, comp_hash) = match p {
+                Part::Str(s) => (0, s as u64, sym_hashes[s as usize]),
+                Part::Num(k) => (1, k, k),
             };
             nodes.push_shared(BNode { pre: pre.0, num, val });
             depth.push_shared(depth[pre.0 as usize] + 1);
+            hashes.push_shared(lean_rt::name::mix_hash(hashes[pre.0 as usize], comp_hash));
             name
         }).get()
     }
@@ -643,12 +627,13 @@ impl Names {
         *entry.or_insert_with(|| {
             let _dense = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dense);
             let name = Name(self.nodes.len() as u32);
-            let (num, val) = match p {
-                Part::Str(s) => (0, s as u64),
-                Part::Num(k) => (1, k),
+            let (num, val, comp_hash) = match p {
+                Part::Str(s) => (0, s as u64, self.sym_hashes[s as usize]),
+                Part::Num(k) => (1, k, k),
             };
             self.nodes.push_shared(BNode { pre: pre.0, num, val });
             self.depth.push_shared(self.depth[pre.0 as usize] + 1);
+            self.hashes.push_shared(lean_rt::name::mix_hash(self.hashes[pre.0 as usize], comp_hash));
             name
         }).get()
     }
@@ -951,6 +936,7 @@ impl Names {
         n.syms.truncate(syms);
         let (name_table, sym_table) = n.tables();
         n.base = Base { name_table: Vec::leak(name_table), sym_table: Vec::leak(sym_table), names, symbols: syms };
+        n.populate_hashes();
         n
     }
     /// The names `save` wrote to `dir`, mapped.
@@ -963,13 +949,15 @@ impl Names {
             names: nodes.len(),
             symbols: syms.len(),
         };
-        Names {
+        let mut n = Names {
             base,
             nodes,
             depth: MapVec::of_file(&dir.join("name_depth.bin")),
             syms,
             ..Default::default()
-        }
+        };
+        n.populate_hashes();
+        n
     }
 }
 

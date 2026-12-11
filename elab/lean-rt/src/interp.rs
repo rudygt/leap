@@ -1053,7 +1053,7 @@ impl<H: Host> Functions<H> {
 
     #[inline(always)]
     pub(crate) fn is_const_failed(&self, id: usize) -> bool {
-        self.zygote_const_failed.get(id).unwrap_or(false) || self[id].const_failed
+        (self.zygote_const_failed.non_empty && self.zygote_const_failed.get(id).unwrap_or(false)) || self[id].const_failed
     }
 
     pub(crate) fn mark_const_failed(&mut self, id: usize) {
@@ -1169,11 +1169,15 @@ impl<H: Host> Functions<H> {
     }
 
     #[inline(always)]
-    fn get_code(&self, id: usize) -> Option<&'static Prog> {
+    pub(crate) fn get_code(&self, id: usize) -> Option<&'static Prog> {
         if let Some(c) = self[id].code {
             return Some(c);
         }
-        self.zygote_code.get(id)
+        if self.zygote_code.non_empty {
+            self.zygote_code.get(id)
+        } else {
+            None
+        }
     }
     pub fn is_empty(&self) -> bool {
         self.imported.fns.is_empty() && self.pub_added_len == 0 && self.zygote_added.is_empty() && self.added.is_empty()

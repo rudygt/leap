@@ -144,7 +144,7 @@ impl<H: Host> Rt<H> {
             };
             // Decode the signature (`Head`'s `Deref`) here, before the fork, rather than in each process.
             if let Some(h) = &self.fns[f as usize].head { let _: &crate::ir::DeclHead = h; }
-            if self.fns[f as usize].code.is_none() && self.preparable(f) {
+            if self.fns.get_code(f as usize).is_none() && self.preparable(f) {
                 self.code_of(f);
                 prepared += 1;
             }
@@ -157,6 +157,11 @@ impl<H: Host> Rt<H> {
             }
         }
         self.refuse_signature_errors();
+        if leap_sys::allocator::zygote_routing()
+            && let Some(prep) = self.prepared.as_mut()
+        {
+            prep.clear_loaded_files();
+        }
         (added, prepared)
     }
 }
