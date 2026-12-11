@@ -9409,10 +9409,14 @@ pub(super) fn zygote_pack_append(file: &std::fs::File, offset: usize, len: usize
     ZYGOTE_ARENA.with(|cell| {
         let mut slot = cell.borrow_mut();
         let arena = slot.get_or_insert_with(|| {
-            lean_rt::region::RegionArena::open(&super::cache_dir().join("region-packs"), ZYGOTE_PACK_BASE, ZYGOTE_PACK_CAP).map_err(|_| ())
+            lean_rt::region::RegionArena::open(&super::cache_dir().join("region-packs"), ZYGOTE_PACK_BASE, ZYGOTE_PACK_CAP)
+                .map_err(|e| eprintln!("zygote pack: not opened, each process maps the build's IR for itself: {e}"))
         });
         let Ok(arena) = arena.as_mut() else { return None };
-        arena.append_section(file, offset, len, hash).ok().flatten()
+        arena.append_section(file, offset, len, hash).unwrap_or_else(|e| {
+            eprintln!("zygote pack: a section not appended: {e}");
+            None
+        })
     })
 }
 
