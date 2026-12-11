@@ -376,9 +376,54 @@ thread_local! {
     static RELEASES_FORKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// The overlay of the module the current thread works for ([`ModuleOverlay::enter`]), or null.
+    static MODULE_OVERLAY: std::cell::Cell<*const LaneOverlay> = const { std::cell::Cell::new(ptr::null()) };
+}
+
+/// The overlay this thread's writes to persistent cells go to: its module's, in a build process that builds modules on
+/// threads, or the forked lane's.
+#[inline]
+fn lane_overlay() -> Option<&'static LaneOverlay> {
+    let module = MODULE_OVERLAY.with(|m| m.get());
+    // SAFETY: a module overlay outlives every thread's stay in it ([`ModuleOverlayGuard`] borrows it).
+    if !module.is_null() { return Some(unsafe { &*module }); }
+    LANE_OVERLAY.get().map(|b| &**b)
+}
+
 #[inline]
 pub(crate) fn in_forked_lane() -> bool {
-    LANE_OVERLAY.get().is_some()
+    lane_overlay().is_some()
+}
+
+/// A module's overlay of persistent cells, in a build process that builds modules on threads: what a forked lane's
+/// process-wide overlay is to its lane. The threads that work for the module share it.
+pub struct ModuleOverlay(LaneOverlay);
+
+impl ModuleOverlay {
+    pub fn new() -> Self {
+        let overlay = LaneOverlay::new();
+        // Other threads of the process run alongside from the start.
+        overlay.multithreaded.store(true, Ordering::Relaxed);
+        PROCESS_MULTITHREADED.store(true, Ordering::Release);
+        Self(overlay)
+    }
+
+    /// The calling thread's writes to persistent cells go to this overlay until the guard is dropped.
+    pub fn enter(&self) -> ModuleOverlayGuard<'_> {
+        let prev = MODULE_OVERLAY.with(|m| m.replace(&self.0));
+        assert!(prev.is_null(), "a thread enters a module overlay while in one");
+        ModuleOverlayGuard(std::marker::PhantomData)
+    }
+}
+
+/// A thread's stay in a module's overlay ([`ModuleOverlay::enter`]).
+pub struct ModuleOverlayGuard<'a>(std::marker::PhantomData<(&'a ModuleOverlay, *mut ())>);
+
+impl Drop for ModuleOverlayGuard<'_> {
+    fn drop(&mut self) {
+        MODULE_OVERLAY.with(|m| m.set(ptr::null()));
+    }
 }
 
 /// Exclusive evaluation token for an unforced persistent thunk in a forked lane. If evaluation
@@ -391,7 +436,7 @@ pub(crate) struct LaneThunkEval {
 impl Drop for LaneThunkEval {
     fn drop(&mut self) {
         if self.active
-            && let Some(overlay) = LANE_OVERLAY.get()
+            && let Some(overlay) = lane_overlay()
         {
             let mut map = overlay.thunks.lock().expect("lane thunk overlay lock");
             if matches!(map.get(&self.addr), Some(None)) {
@@ -406,7 +451,7 @@ impl Drop for LaneThunkEval {
 /// Returns `Ok(value)` if already computed (waiting if another thread is currently evaluating it),
 /// or `Err(token)` granting this thread exclusive evaluation rights.
 pub(crate) fn lane_thunk_begin(addr: usize) -> Result<Obj, LaneThunkEval> {
-    let overlay = LANE_OVERLAY.get().expect("lane_thunk_begin outside forked lane");
+    let overlay = lane_overlay().expect("lane_thunk_begin outside forked lane");
     let mut map = overlay.thunks.lock().expect("lane thunk overlay lock");
     loop {
         match map.get(&addr) {
@@ -429,7 +474,7 @@ pub(crate) fn lane_thunk_begin(addr: usize) -> Result<Obj, LaneThunkEval> {
 
 impl LaneThunkEval {
     pub(crate) fn finish(mut self, value: Obj) -> Obj {
-        let overlay = LANE_OVERLAY.get().expect("lane_thunk_finish outside forked lane");
+        let overlay = lane_overlay().expect("lane_thunk_finish outside forked lane");
         let mut map = overlay.thunks.lock().expect("lane thunk overlay lock");
         if overlay.multithreaded.load(Ordering::Acquire) {
             value.mark_mt();
@@ -456,7 +501,7 @@ pub fn freeze_tls_for_fork() {
 #[inline]
 pub(crate) fn note_multithreaded() {
     PROCESS_MULTITHREADED.store(true, Ordering::Release);
-    if let Some(overlay) = LANE_OVERLAY.get()
+    if let Some(overlay) = lane_overlay()
         && !overlay.multithreaded.swap(true, Ordering::AcqRel)
     {
         {
@@ -538,7 +583,7 @@ pub fn seal_for_fork() {
 
 pub fn after_fork() {
     if let Err(_) = LANE_OVERLAY.set(Box::new(LaneOverlay::new()))
-        && let Some(overlay) = LANE_OVERLAY.get()
+        && let Some(overlay) = lane_overlay()
     {
         overlay.multithreaded.store(false, Ordering::Relaxed);
         overlay.refs_nonempty.store(false, Ordering::Relaxed);
@@ -5220,7 +5265,7 @@ impl<'a> Ref<'a> {
         mark_impure();
         let payload = self.cell_val_atomic();
         if self.is_persistent() {
-            if let Some(overlay) = LANE_OVERLAY.get() {
+            if let Some(overlay) = lane_overlay() {
                 if !take
                     && !overlay.multithreaded.load(Ordering::Acquire)
                     && !overlay.refs_nonempty.load(Ordering::Relaxed)
@@ -5290,7 +5335,7 @@ impl<'a> Ref<'a> {
     pub fn put_shared_ref(self, value: Obj) {
         assert!(matches!(self.object_kind(), ObjKind::Ref), "a reference cell");
         if self.is_persistent()
-            && let Some(overlay) = LANE_OVERLAY.get()
+            && let Some(overlay) = lane_overlay()
         {
             let addr = self.addr();
             let mut map = overlay.refs.lock().expect("lane ref overlay lock");
@@ -5311,7 +5356,7 @@ impl<'a> Ref<'a> {
         mark_impure();
         assert!(matches!(self.object_kind(), ObjKind::Ref), "a reference cell");
         if self.is_persistent()
-            && let Some(overlay) = LANE_OVERLAY.get()
+            && let Some(overlay) = lane_overlay()
         {
             let addr = self.addr();
             let mut map = overlay.refs.lock().expect("lane ref overlay lock");
@@ -5394,7 +5439,7 @@ impl<'a> Ref<'a> {
     pub fn cell_value_addr(self) -> usize {
         assert!(matches!(self.object_kind(), ObjKind::Ref | ObjKind::Thunk), "a cell");
         if self.is_persistent()
-            && let Some(overlay) = LANE_OVERLAY.get()
+            && let Some(overlay) = lane_overlay()
         {
             let addr = self.addr();
             if matches!(self.object_kind(), ObjKind::Ref) {
@@ -5418,7 +5463,7 @@ impl<'a> Ref<'a> {
     pub fn read_scalar_cell(self) -> usize {
         assert!(matches!(self.object_kind(), ObjKind::Ref), "a sync cell");
         if self.is_persistent()
-            && let Some(overlay) = LANE_OVERLAY.get()
+            && let Some(overlay) = lane_overlay()
             && (overlay.refs_nonempty.load(Ordering::Acquire) || overlay.multithreaded.load(Ordering::Acquire))
         {
             let map = overlay.refs.lock().expect("lane ref overlay lock");
@@ -5433,7 +5478,7 @@ impl<'a> Ref<'a> {
     pub fn write_scalar_cell(self, value: usize) {
         assert!(matches!(self.object_kind(), ObjKind::Ref), "a sync cell");
         if self.is_persistent()
-            && let Some(overlay) = LANE_OVERLAY.get()
+            && let Some(overlay) = lane_overlay()
         {
             let mut map = overlay.refs.lock().expect("lane ref overlay lock");
             map.insert(self.addr(), Some(bx(value) as usize));
@@ -5452,7 +5497,7 @@ impl<'a> Ref<'a> {
     pub fn thunk_value_owned(self) -> Option<Obj> {
         assert!(matches!(self.object_kind(), ObjKind::Thunk), "a thunk");
         if self.is_persistent()
-            && let Some(overlay) = LANE_OVERLAY.get()
+            && let Some(overlay) = lane_overlay()
         {
             let v = self.thunk_value_raw();
             if !v.is_null() {
@@ -6111,6 +6156,30 @@ mod lane_overlay_tests {
         let results: Vec<usize> = handles.into_iter().map(|h| h.join().unwrap()).collect();
         assert_eq!(results, vec![777, 777]);
         assert_eq!(evals.load(Ordering::SeqCst), 1, "persistent thunk must evaluate exactly once");
+    }
+
+    /// Two modules' threads write one persistent cell: each reads its own write, and the cell stays as it was.
+    #[test]
+    fn module_overlays_keep_each_modules_writes_to_a_persistent_cell() {
+        let cell = alloc_cell(REF, Some(Obj::scalar(0)), Some(Obj::scalar(0)), 0, false);
+        cell.mark_persistent();
+        let addr = cell.borrow().addr();
+        let barrier = Arc::new(Barrier::new(2));
+        let handles: Vec<_> = [5usize, 9].into_iter().map(|v| {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                let overlay = ModuleOverlay::new();
+                let _in = overlay.enter();
+                // The cell is persistent, alive for the test.
+                let r = Ref::<'_, Any>(ptr::with_exposed_provenance_mut(addr), std::marker::PhantomData);
+                r.write_scalar_cell(v);
+                barrier.wait();
+                r.read_scalar_cell()
+            })
+        }).collect();
+        let read: Vec<usize> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(read, vec![5, 9]);
+        assert_eq!(unbx(cell.borrow().cell_val_atomic().load(Ordering::Acquire)), 0);
     }
 
     #[test]
