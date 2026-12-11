@@ -58,6 +58,19 @@ pub(crate) enum CalleeInfo {
 
 const JIT_TABLE_LEN: usize = 1 << 20;
 
+/// A runtime's dispatch table: zero pages reserved for the process lifetime, which take memory only where an entry is
+/// written (a zeroing allocation would write all of it in every runtime of every process).
+fn dispatch_table() -> &'static mut [usize] {
+    let bytes = JIT_TABLE_LEN * std::mem::size_of::<usize>();
+    // SAFETY: a fresh private anonymous mapping, zero-filled, checked against `MAP_FAILED`; never unmapped.
+    unsafe {
+        let p = libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0);
+        assert!(p != libc::MAP_FAILED, "reserving the JIT's dispatch table");
+        std::slice::from_raw_parts_mut(p as *mut usize, JIT_TABLE_LEN)
+    }
+}
+
 pub(crate) struct Jit {
     module: JITModule,
     ctx: cranelift_codegen::Context,
@@ -73,7 +86,7 @@ pub(crate) struct Jit {
     /// Direct pointers of JIT-compiled functions, keyed by `fid`.
     pub(crate) compiled: FxHashMap<u32, usize>,
     /// Fixed-address live dispatch table indexed by `fid` (`0` = not JIT-compiled, else `direct` ptr).
-    jit_table: Box<[usize]>,
+    jit_table: &'static mut [usize],
     /// Diagnostics.
     compiled_count: usize,
     total_compile_ns: u64,
@@ -170,7 +183,7 @@ impl Jit {
             stats,
             counts: Vec::new(),
             compiled: FxHashMap::default(),
-            jit_table: vec![0usize; JIT_TABLE_LEN].into_boxed_slice(),
+            jit_table: dispatch_table(),
             compiled_count: 0,
             total_compile_ns: 0,
             total_code_bytes: 0,
