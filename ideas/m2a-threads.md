@@ -33,14 +33,14 @@ Design, revised after Astra's and Fable's reviews, before the build-out. It stac
 - **Reclamation**: none in the first slice. M1's retirement call (`retire_published_generation(addr, len, dedicated_pages)`, `leap-sys/src/allocator.rs`; at every replacement of a generation, `9d3a9c4808`) only counts retired storage there. Its C side, `leap_allocator_retire_published`, is where M2a defers reclamation. When reclamation comes:
   - Storage is retired whole, once no publisher, current or future root can reach it. A reader watermark is necessary and not sufficient, since generation g+1 can still reference a chunk of g.
   - The retirement records the last generation that can see the storage, inclusive. The storage is reclaimed only once no lease at or below that generation remains.
-  - `pub_release_pages` (`MADV_DONTNEED` plus `PROT_NONE`) never applies to storage a live lease may reach in one address space.
+  - `pub_release_pages` (`MADV_DONTNEED` plus `PROT_NONE`) never applies to storage a live lease may reach in one address space. From before the first dispatch, threaded mode suppresses the hook's immediate release of dedicated ranges (`allocator.c:569-579`), for every caller including future ones. A test parks an old reader across that path.
   - Tested by a queued reader leasing g while a newer snapshot keeps one child of g's layer, and by the compile-fail check above.
 - **Read-only base, in every build**: every byte of the frozen base is mapped `PROT_READ` for every thread, the publisher included, in ordinary builds as well, so that a stray write (user `@[extern]` code, a runtime bug) faults in its module instead of reaching the other modules (plan §3, §4). The base is:
   - the pre-freeze heap, including the runtime roots frozen before `allocator::freeze_base` (`checkpoint.rs:785-807`);
   - the mapped arrays;
   - the sealed publish generations.
 
-  Mutable tails sit on pages apart from published bytes, or are checked at the writer. This is the per-lane write watch's successor, and it needs §3's separate module heaps to hold.
+  No published byte ever shares a writable page: the publish arena's open tail is sealed and rotated at each seal, or kept on pages of its own. A writer-side check cannot stop a native store into a mixed page. An unhandled protection fault ends the build process, and the supervisor restarts it (§1). This is the per-lane write watch's successor, and it needs §3's separate module heaps to hold.
 
 ## 3. Module threads
 
