@@ -1802,7 +1802,7 @@ pub struct Info {
     /// Unscoped instance entries added in the zygote while an asynchronous `inst-restage` helper child is writing `inst-N.bin`.
     #[serde(skip)]
     pub(crate) inst_restage_delta: Option<Vec<(Box<[crate::meta::discr::Key]>, u32)>>,
-    pub simprocs: crate::shared::Shared<Vec<SimprocEntry>>,
+    pub simprocs: crate::shared::AppendVec<SimprocEntry>,
     pub red: Reducibility,
     pub instances: crate::shared::AppendVec<InstEntry>,
     /// Total instance records loaded or added (matches `instances.len()` outside local-only appends).
@@ -2466,7 +2466,7 @@ impl Info {
             });
         }
         self.saved_simp.freeze();
-        self.simprocs.freeze();
+        self.simprocs.layer_for_lane();
         self.red.layer_for_lane();
         self.instances.layer_for_lane();
         self.added.layer_for_lane();

@@ -14,21 +14,101 @@ use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 
 #[derive(Clone)]
+pub enum EvalEnv {
+    Live(Rc<Vec<Th>>),
+    Frozen(&'static [Th]),
+}
+
+impl EvalEnv {
+    #[inline]
+    pub fn empty() -> Self { Self::Frozen(&[]) }
+
+    #[inline]
+    pub fn live(v: Vec<Th>) -> Self {
+        if v.is_empty() {
+            return Self::Frozen(&[]);
+        }
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+        Self::Live(Rc::new(v))
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[Th] {
+        match self {
+            Self::Live(r) => r,
+            Self::Frozen(s) => s,
+        }
+    }
+
+    #[inline]
+    pub fn to_vec_private(&self) -> Vec<Th> {
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+        self.as_slice().to_vec()
+    }
+
+    #[inline]
+    pub fn make_mut(&mut self) -> &mut Vec<Th> {
+        if let Self::Frozen(s) = *self {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            *self = Self::Live(Rc::new(s.to_vec()));
+        }
+        let Self::Live(r) = self else { unreachable!() };
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+        Rc::make_mut(r)
+    }
+
+    #[inline]
+    pub fn into_inner(self) -> Vec<Th> {
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+        match self {
+            Self::Live(r) => Rc::try_unwrap(r).unwrap_or_else(|r| (*r).clone()),
+            Self::Frozen(s) => s.to_vec(),
+        }
+    }
+
+    pub fn freeze(&mut self, memo: &mut FxHashMap<usize, Th>) {
+        if let Self::Frozen(s) = *self {
+            debug_assert!(!s.iter().any(|t| matches!(t, Th::Live(_))));
+            return;
+        }
+        let mut vec: Vec<Th> = {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+            self.as_slice().to_vec()
+        };
+        for t in &mut vec {
+            t.freeze(memo);
+        }
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        let leaked: &'static [Th] = if vec.is_empty() { &[] } else { Box::leak(vec.into_boxed_slice()) };
+        *self = Self::Frozen(leaked);
+    }
+}
+
+impl std::ops::Deref for EvalEnv {
+    type Target = [Th];
+    #[inline]
+    fn deref(&self) -> &[Th] { self.as_slice() }
+}
+
+#[derive(Clone)]
 pub enum Th {
     Live(Rc<RefCell<Thunk>>),
     FrozenVal(&'static V),
-    FrozenLazy(&'static crate::shared::Shared<Vec<Th>>, Expr),
+    FrozenLazy(&'static [Th], Expr),
 }
 
 impl Th {
-    pub fn live(t: Thunk) -> Self { Self::Live(Rc::new(RefCell::new(t))) }
+    pub fn live(t: Thunk) -> Self {
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+        Self::Live(Rc::new(RefCell::new(t)))
+    }
 
     #[inline]
     pub fn ptr_eq(a: &Self, b: &Self) -> bool {
         match (a, b) {
             (Self::Live(x), Self::Live(y)) => Rc::ptr_eq(x, y),
             (Self::FrozenVal(x), Self::FrozenVal(y)) => std::ptr::eq(*x, *y),
-            (Self::FrozenLazy(x, ex), Self::FrozenLazy(y, ey)) => std::ptr::eq(*x, *y) && ex == ey,
+            (Self::FrozenLazy(x, ex), Self::FrozenLazy(y, ey)) => std::ptr::eq(x.as_ptr(), y.as_ptr()) && x.len() == y.len() && ex == ey,
             _ => false,
         }
     }
@@ -38,7 +118,7 @@ impl Th {
         match self {
             Self::Live(r) => Rc::as_ptr(r) as usize,
             Self::FrozenVal(v) => (*v as *const V) as usize,
-            Self::FrozenLazy(env, _) => (*env as *const crate::shared::Shared<Vec<Th>>) as usize,
+            Self::FrozenLazy(env, _) => env.as_ptr() as usize,
         }
     }
 
@@ -57,24 +137,27 @@ impl Th {
         let frozen = match cloned {
             Some(Ok(mut v)) => {
                 v.freeze(memo);
+                let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
                 Self::FrozenVal(Box::leak(Box::new(v)))
             }
             Some(Err((mut env, e))) => {
-                env.freeze_with(|vec| {
-                    for t in vec.iter_mut() { t.freeze(memo); }
-                });
-                Self::FrozenLazy(Box::leak(Box::new(env)), e)
+                env.freeze(memo);
+                let EvalEnv::Frozen(s) = env else { unreachable!() };
+                Self::FrozenLazy(s, e)
             }
             None => return,
         };
-        memo.insert(key, frozen.clone());
+        {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            memo.insert(key, frozen.clone());
+        }
         *self = frozen;
     }
 }
 
 pub enum Thunk {
     Val(V),
-    Lazy(crate::shared::Shared<Vec<Th>>, Expr),
+    Lazy(EvalEnv, Expr),
     Busy,
 }
 
@@ -93,9 +176,9 @@ pub enum V {
     PInfo(Pid),
     /// A syntax tree, as the `Syntax` value it is.
     Stx(Stx),
-    Clo(crate::shared::Shared<Vec<Th>>, Expr),
+    Clo(EvalEnv, Expr),
     /// A constructor, recursor or primitive applied to (some of) its arguments.
-    App(Head, crate::shared::Shared<Vec<Th>>),
+    App(Head, EvalEnv),
     /// A type, proof or instance argument nothing inspects.
     Erased,
 }
@@ -104,11 +187,7 @@ impl V {
     pub fn freeze(&mut self, memo: &mut FxHashMap<usize, Th>) {
         match self {
             Self::Str(s) => s.freeze(),
-            Self::Clo(env, _) | Self::App(_, env) => {
-                env.freeze_with(|vec| {
-                    for t in vec.iter_mut() { t.freeze(memo); }
-                });
-            }
+            Self::Clo(env, _) | Self::App(_, env) => env.freeze(memo),
             _ => {}
         }
     }
@@ -416,7 +495,7 @@ pub struct Eval<'a, 'b> {
     partials: Vec<(Name, Vec<Th>, Pid)>,
     /// The parser declarations that could not be read, with the reason.
     pub failures: Vec<(Name, String)>,
-    empty_env: crate::shared::Shared<Vec<Th>>,
+    empty_env: EvalEnv,
 }
 
 /// Immutable builtin names shared by parser compilation and command predicates.
@@ -485,20 +564,20 @@ impl Memo {
 impl<'a, 'b> Eval<'a, 'b> {
     pub fn new(src: &'a mut Src<'b>, g: &'a mut Graph, k: &'a Kinds, memo: &'a mut Memo) -> Eval<'a, 'b> {
         let builtins = memo.builtins.get_or_init(|| Builtins::new(src.names_mut()));
-        Eval { src, g, k, prims: &builtins.prims, kn: &builtins.known, consts: &mut memo.consts, stack: Vec::new(), trail: Vec::new(), partials: Vec::new(), failures: Vec::new(), text: "".into(), empty_env: crate::shared::Shared::immutable(Vec::new()) }
+        Eval { src, g, k, prims: &builtins.prims, kn: &builtins.known, consts: &mut memo.consts, stack: Vec::new(), trail: Vec::new(), partials: Vec::new(), failures: Vec::new(), text: "".into(), empty_env: EvalEnv::empty() }
     }
 
     fn val(v: V) -> Th {
         Th::live(Thunk::Val(v))
     }
-    fn lazy(env: &crate::shared::Shared<Vec<Th>>, e: Expr) -> Th {
+    fn lazy(env: &EvalEnv, e: Expr) -> Th {
         Th::live(Thunk::Lazy(env.clone(), e))
     }
 
     fn force(&mut self, t: &Th) -> R<V> {
         match t {
             Th::FrozenVal(v) => Ok((*v).clone()),
-            Th::FrozenLazy(env, e) => self.eval(env, *e),
+            Th::FrozenLazy(env, e) => self.eval(&EvalEnv::Frozen(env), *e),
             Th::Live(rc) => {
                 if let Thunk::Val(v) = &*rc.borrow() {
                     return Ok(v.clone());
@@ -515,7 +594,7 @@ impl<'a, 'b> Eval<'a, 'b> {
         }
     }
 
-    pub fn eval(&mut self, env: &crate::shared::Shared<Vec<Th>>, e: Expr) -> R<V> {
+    pub fn eval(&mut self, env: &EvalEnv, e: Expr) -> R<V> {
         match self.src.ex().get(e) {
             E::BVar(i) => {
                 let t = env.get(env.len().wrapping_sub(1 + i as usize)).ok_or("loose bound variable")?.clone();
@@ -552,9 +631,9 @@ impl<'a, 'b> Eval<'a, 'b> {
             }
             E::Lam(..) => Ok(V::Clo(env.clone(), e)),
             E::Let(_, _, val, body, _) => {
-                let mut env2 = (**env).clone();
+                let mut env2 = env.to_vec_private();
                 env2.push(Self::lazy(env, val));
-                self.eval(&crate::shared::Shared::immutable(env2), body)
+                self.eval(&EvalEnv::live(env2), body)
             }
             E::Nat(k) => Ok(V::Nat(k)),
             E::BigNat(_) => Err("big literal".into()),
@@ -570,7 +649,7 @@ impl<'a, 'b> Eval<'a, 'b> {
         }
     }
 
-    fn apply_all(&mut self, env: &crate::shared::Shared<Vec<Th>>, f: Expr, args: &[Expr]) -> R<V> {
+    fn apply_all(&mut self, env: &EvalEnv, f: Expr, args: &[Expr]) -> R<V> {
         let v = self.eval(env, f)?;
         if args.is_empty() || matches!(v, V::Erased) {
             return Ok(v);
@@ -640,7 +719,7 @@ impl<'a, 'b> Eval<'a, 'b> {
 
     /// The thunk of argument `a`: a variable's own, which keeps an argument the same value across calls
     /// (`partial_app`), or a new one.
-    fn arg(&self, env: &crate::shared::Shared<Vec<Th>>, a: Expr) -> R<Th> {
+    fn arg(&self, env: &EvalEnv, a: Expr) -> R<Th> {
         match self.src.ex().get(a) {
             E::BVar(i) => Ok(env.get(env.len().wrapping_sub(1 + i as usize)).ok_or("loose bound variable")?.clone()),
             _ => Ok(Self::lazy(env, a)),
@@ -674,7 +753,7 @@ impl<'a, 'b> Eval<'a, 'b> {
     }
 
     /// The parser written in Lean `c` applied to `args`, when they are all parsers.
-    fn lean_app(&mut self, env: &crate::shared::Shared<Vec<Th>>, c: Name, args: &[Expr]) -> R<Option<V>> {
+    fn lean_app(&mut self, env: &EvalEnv, c: Name, args: &[Expr]) -> R<Option<V>> {
         let mut ps = Vec::new();
         for &a in args {
             let v = self.eval(env, a)?;
@@ -787,7 +866,11 @@ impl<'a, 'b> Eval<'a, 'b> {
         };
         let mut v = v;
         if crate::shared::in_zygote_mode() {
-            let mut th_memo = FxHashMap::default();
+            let mut th_memo = {
+                let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                FxHashMap::default()
+            };
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             v.freeze(&mut th_memo);
         }
         self.consts.insert(n, v.clone());
@@ -823,16 +906,16 @@ impl<'a, 'b> Eval<'a, 'b> {
         match f {
             V::Clo(env, lam) => {
                 let E::Lam(_, _, _, body) = self.src.ex().get(lam) else { unreachable!() };
-                let mut env2 = (*env).clone();
+                let mut env2 = env.to_vec_private();
                 env2.push(a);
-                self.eval(&crate::shared::Shared::immutable(env2), body)
+                self.eval(&EvalEnv::live(env2), body)
             }
             V::App(h, args) => {
-                let mut args = (*args).clone();
+                let mut args = args.to_vec_private();
                 args.push(a);
                 match h {
                     Head::Prim(p, arity) => {
-                        if args.len() == arity as usize { self.prim(p, args) } else { Ok(V::App(h, crate::shared::Shared::immutable(args))) }
+                        if args.len() == arity as usize { self.prim(p, args) } else { Ok(V::App(h, EvalEnv::live(args))) }
                     }
                     Head::Rec(r) => self.recursor(r, args),
                     Head::Partial(imp, k) => {
@@ -840,10 +923,10 @@ impl<'a, 'b> Eval<'a, 'b> {
                             let value = self.src.env_get(imp).and_then(|c| c.ready_value()).ok_or("partial def without a value")?;
                             self.partial_app(imp, value, args)
                         } else {
-                            Ok(V::App(h, crate::shared::Shared::immutable(args)))
+                            Ok(V::App(h, EvalEnv::live(args)))
                         }
                     }
-                    Head::Ctor(_) => Ok(V::App(h, crate::shared::Shared::immutable(args))),
+                    Head::Ctor(_) => Ok(V::App(h, EvalEnv::live(args))),
                 }
             }
             V::Erased => Ok(V::Erased),
@@ -898,7 +981,7 @@ impl<'a, 'b> Eval<'a, 'b> {
         let (np, nmot, nmin) = (*nparams as usize, *nmotives as usize, *nminors as usize);
         let major = np + nmot + nmin + *nindices as usize;
         if args.len() <= major {
-            return Ok(V::App(Head::Rec(r), crate::shared::Shared::immutable(args)));
+            return Ok(V::App(Head::Rec(r), EvalEnv::live(args)));
         }
         let (rules, k) = (rules.clone(), *k);
         let value = self.force(&args[major])?;
@@ -922,7 +1005,7 @@ impl<'a, 'b> Eval<'a, 'b> {
     /// A value as a constructor application.
     fn ctor_view(&mut self, value: V) -> R<(Name, Vec<Th>)> {
         match value {
-            V::App(Head::Ctor(c), args) => Ok((c, (*args).clone())),
+            V::App(Head::Ctor(c), args) => Ok((c, args.to_vec_private())),
             V::Nat(0) => Ok((self.kn.nat_zero, Vec::new())),
             V::Nat(k) => Ok((self.kn.nat_succ, vec![Self::val(V::Nat(k - 1))])),
             V::Name(n) => {
@@ -947,7 +1030,14 @@ impl<'a, 'b> Eval<'a, 'b> {
     /// A syntax tree as a `Syntax` constructor application.
     fn stx_view(&mut self, x: &Stx) -> (Name, Vec<Th>) {
         let src = self.text.clone();
-        let ctor = |e: &mut Self, n: &str, args: Vec<V>| -> V { V::App(Head::Ctor(e.src.names_mut().of(n)), crate::shared::Shared::immutable(args.into_iter().map(Self::val).collect::<Vec<_>>())) };
+        let ctor = |e: &mut Self, n: &str, args: Vec<V>| -> V {
+            let mut ths = {
+                let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                Vec::with_capacity(args.len())
+            };
+            for a in args { ths.push(Self::val(a)); }
+            V::App(Head::Ctor(e.src.names_mut().of(n)), EvalEnv::live(ths))
+        };
         let pos = |e: &mut Self, p: u32| ctor(e, "String.Pos.Raw.mk", vec![V::Nat(p as u64)]);
         let substr = |e: &mut Self, a: u32, b: u32| {
             let (pa, pb) = (pos(e, a), pos(e, b));
@@ -1065,7 +1155,7 @@ impl<'a, 'b> Eval<'a, 'b> {
                     V::PInfo(q) if q == f => return Ok(f),
                     V::PInfo(q) => (*self.g.info(q)).clone(),
                     V::App(Head::Ctor(_), ia) if ia.len() == 3 => {
-                        let nil = Self::val(V::App(Head::Ctor(self.kn.list_nil), crate::shared::Shared::immutable(vec![Self::val(V::Erased)])));
+                        let nil = Self::val(V::App(Head::Ctor(self.kn.list_nil), EvalEnv::live(vec![Self::val(V::Erased)])));
                         let ct = self.force(&ia[0])?;
                         let toks = self.apply(ct, nil)?;
                         let toks = self.list(&Self::val(toks))?;
@@ -1099,7 +1189,7 @@ impl<'a, 'b> Eval<'a, 'b> {
     }
     /// A decision: `Decidable.intro` (`Decidable` is a structure of the Boolean and its reflection proof).
     fn decide(&self, b: bool) -> V {
-        V::App(Head::Ctor(self.kn.decidable_intro), crate::shared::Shared::immutable(vec![Self::val(V::Erased), Self::val(self.of_bool(b)), Self::val(V::Erased)]))
+        V::App(Head::Ctor(self.kn.decidable_intro), EvalEnv::live(vec![Self::val(V::Erased), Self::val(self.of_bool(b)), Self::val(V::Erased)]))
     }
 
     /// The parser the definition of combinator `c` applied to `args` unfolds to.
