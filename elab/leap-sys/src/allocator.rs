@@ -80,6 +80,11 @@ unsafe extern "C" {
     safe fn leap_allocator_after_fork_parent();
     safe fn leap_allocator_after_fork();
     safe fn leap_allocator_join_fresh_heap();
+    safe fn leap_allocator_module_arena_new(out_base: *mut usize, out_end: *mut usize) -> bool;
+    safe fn leap_allocator_module_arena_enter(base: usize, end: usize);
+    safe fn leap_allocator_module_arena_leave();
+    safe fn leap_allocator_module_arena_destroy(base: usize, end: usize);
+    safe fn leap_allocator_module_arena_used(base: usize) -> usize;
     safe fn mi_collect(force: bool);
     safe fn leap_allocator_collect_default_heap(force: bool);
     safe fn leap_allocator_getdents64(fd: libc::c_int, buf: *mut u8, len: usize) -> isize;
@@ -156,6 +161,74 @@ static PUB_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 static PUB_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static LANE_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static LANE_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    /// The module arena the current thread allocates from ([`ModuleArena::enter`]): `(base, end)`, or zeros on a thread
+    /// that works for no module.
+    static MODULE_ARENA: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Whether the current thread works for a module of a build that builds modules on threads ([`ModuleArena::enter`]).
+/// Such a thread reads the publisher's sealed state as a forked lane reads what it inherited: it neither routes to the
+/// publisher's arenas nor copies on epoch.
+#[inline(always)]
+pub fn in_module_thread() -> bool {
+    MODULE_ARENA.with(|a| a.get().0 != 0)
+}
+
+/// A module's arena: every allocation of the threads that work for the module, unmapped whole when it is dropped,
+/// which is after those threads have been joined (their thread-local destructors may still read it).
+pub struct ModuleArena {
+    base: usize,
+    end: usize,
+    /// The threads in the arena now.
+    threads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ModuleArena {
+    pub fn new() -> std::io::Result<Self> {
+        let (mut base, mut end) = (0usize, 0usize);
+        if !leap_allocator_module_arena_new(&mut base, &mut end) {
+            return Err(std::io::Error::other("reserving a module arena"));
+        }
+        Ok(Self { base, end, threads: Default::default() })
+    }
+
+    /// The calling thread allocates from this arena and works for its module until the guard is dropped.
+    pub fn enter(&self) -> ModuleArenaGuard {
+        self.threads.fetch_add(1, Ordering::AcqRel);
+        leap_allocator_module_arena_enter(self.base, self.end);
+        MODULE_ARENA.with(|a| a.set((self.base, self.end)));
+        ModuleArenaGuard { threads: self.threads.clone(), _thread: std::marker::PhantomData }
+    }
+
+    /// Bytes the arena handed out so far, freed ones included.
+    pub fn used(&self) -> usize { leap_allocator_module_arena_used(self.base) }
+
+    /// Whether `ptr` lies in this arena.
+    pub fn contains(&self, ptr: *const u8) -> bool { (ptr as usize).wrapping_sub(self.base) < self.end - self.base }
+}
+
+impl Drop for ModuleArena {
+    fn drop(&mut self) {
+        assert_eq!(self.threads.load(Ordering::Acquire), 0, "a module arena dropped while a thread allocates from it");
+        leap_allocator_module_arena_destroy(self.base, self.end);
+    }
+}
+
+/// A thread's stay in a module arena ([`ModuleArena::enter`]).
+pub struct ModuleArenaGuard {
+    threads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    _thread: std::marker::PhantomData<*mut ()>,
+}
+
+impl Drop for ModuleArenaGuard {
+    fn drop(&mut self) {
+        leap_allocator_module_arena_leave();
+        MODULE_ARENA.with(|a| a.set((0, 0)));
+        self.threads.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// The `MADV_DONTFORK` user-slice span of the zygote's private heap: never mapped by any forked lane.
 pub fn private_arena() -> (usize, usize) {
@@ -266,7 +339,7 @@ pub fn static_tls_bytes() -> usize {
 /// Whether allocations on the current thread are currently routed to the zygote's publish arena.
 #[inline(always)]
 pub fn in_publish_mode() -> bool {
-    ZYGOTE_ROUTING.load(Ordering::Relaxed) && leap_allocator_in_publish()
+    zygote_routing() && leap_allocator_in_publish()
 }
 
 /// Bytes consumed so far in the append-only publish arena.
@@ -411,21 +484,24 @@ pub fn pub_sealed() -> usize {
 /// Whether this process is a frozen zygote routing allocations through `priv_arena`/`pub_arena`.
 #[inline(always)]
 pub fn zygote_routing() -> bool {
-    ZYGOTE_ROUTING.load(Ordering::Relaxed)
+    ZYGOTE_ROUTING.load(Ordering::Relaxed) && !in_module_thread()
 }
 
 /// Whether this process is a forked lane routing allocations through its own post-fork `lane_arena`.
 #[inline(always)]
 pub fn in_forked_lane() -> bool {
-    IN_FORKED_LANE.load(Ordering::Acquire)
+    IN_FORKED_LANE.load(Ordering::Acquire) || in_module_thread()
 }
 
-/// Fast-path check whether `ptr` belongs to the forked lane's post-fork `lane_arena`.
+/// Fast-path check whether `ptr` belongs to the forked lane's post-fork `lane_arena`, or to the current module thread's
+/// arena.
 #[inline(always)]
 pub fn is_lane_ptr(ptr: *const u8) -> bool {
     let base = LANE_BASE.load(Ordering::Relaxed);
     let size = LANE_SIZE.load(Ordering::Relaxed);
-    base != 0 && (ptr as usize).wrapping_sub(base) < size
+    if base != 0 { return (ptr as usize).wrapping_sub(base) < size; }
+    let (base, end) = MODULE_ARENA.with(|a| a.get());
+    base != 0 && (ptr as usize).wrapping_sub(base) < end - base
 }
 
 /// Fast-path check whether `ptr` belongs to the `MADV_DONTFORK` zygote-private arena.
@@ -846,5 +922,33 @@ mod tests {
         assert!(raw.contains("\"owner\":\"restore_consts\""), "missing restore_consts owner: {raw}");
         assert!(raw.contains("\"owner\":\"restore_records\""), "missing restore_records owner: {raw}");
         assert!(raw.contains("\"owner\":\"compile_module\""), "missing compile_module owner: {raw}");
+    }
+
+    #[test]
+    fn a_module_thread_allocates_from_its_arena_which_unmaps_whole() {
+        let arena = ModuleArena::new().unwrap();
+        let (inside, outside) = std::thread::scope(|scope| scope.spawn(|| {
+            let outside = Box::new(7u64);
+            let _in = arena.enter();
+            assert!(in_module_thread() && !zygote_routing());
+            let small = vec![1u8; 100];
+            let large = vec![2u8; 1 << 20];
+            let c = unsafe { libc::malloc(64) } as *const u8;
+            let inside = arena.contains(small.as_ptr()) && arena.contains(large.as_ptr()) && arena.contains(c);
+            unsafe { libc::free(c as *mut libc::c_void) };
+            drop((small, large));
+            // A pointer from before the thread entered the arena is not the module's to free: it is left alone.
+            let outside_in = arena.contains(&*outside as *const u64 as *const u8);
+            std::mem::forget(outside);
+            (inside, outside_in)
+        }).join().unwrap());
+        assert!(inside && !outside);
+        assert!(!in_module_thread());
+        assert!(arena.used() > 1 << 20);
+        let base = arena.base;
+        drop(arena);
+        let mapped = std::fs::read_to_string("/proc/self/maps").unwrap().lines()
+            .any(|l| usize::from_str_radix(l.split('-').next().unwrap(), 16).unwrap() == base);
+        assert!(!mapped, "the module arena is unmapped");
     }
 }

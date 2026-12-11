@@ -113,6 +113,13 @@ static uintptr_t pub_end = 0;
 // Previous mode is saved in each Rust `ZygoteHeapGuard(u8)` on the call stack (unlimited nesting).
 static _Thread_local uint8_t tls_mode = 0;
 
+// A module thread's arena, in a build process that builds modules on threads: everything the thread allocates comes
+// from it, and it is unmapped whole at the module's end. Zero on every other thread. A module thread frees only into
+// its own arena: a pointer of the base or the publish arena is not its to free, and one of another module's arena it
+// leaves to that arena's unmapping.
+static _Thread_local uintptr_t tls_arena_base = 0;
+static _Thread_local uintptr_t tls_arena_end = 0;
+
 static bool slab_arena_init(const size_t* sizes, size_t nsizes, bool dontfork,
                             uintptr_t* out_base, uintptr_t* out_end) {
     for (size_t i = 0; i < nsizes; i++) {
@@ -691,7 +698,7 @@ uintptr_t leap_allocator_private_start(void) { return priv_base; }
 uintptr_t leap_allocator_private_end(void) { return priv_end; }
 
 void leap_allocator_set_zygote_default_private(void) {
-    if (priv_base != 0) tls_mode = 1;
+    if (priv_base != 0 && tls_arena_base == 0) tls_mode = 1;
 }
 
 void leap_allocator_set_zygote_default_shared(void) {
@@ -700,13 +707,13 @@ void leap_allocator_set_zygote_default_shared(void) {
 
 uint8_t leap_allocator_swap_private(void) {
     uint8_t prev = tls_mode;
-    if (priv_base != 0) tls_mode = 1;
+    if (priv_base != 0 && tls_arena_base == 0) tls_mode = 1;
     return prev;
 }
 
 uint8_t leap_allocator_swap_shared(void) {
     uint8_t prev = tls_mode;
-    if (pub_base != 0) tls_mode = 2;
+    if (pub_base != 0 && tls_arena_base == 0) tls_mode = 2;
     return prev;
 }
 
@@ -758,6 +765,54 @@ void leap_allocator_join_fresh_heap(void) {
     // In a forked lane, all threads already route through `WatchedMiMalloc` -> `lane_arena`.
 }
 
+// A module's arena: reserved, not committed.
+bool leap_allocator_module_arena_new(uintptr_t* out_base, uintptr_t* out_end) {
+    static const size_t sizes[] = {
+        8ULL * 1024 * 1024 * 1024,
+        4ULL * 1024 * 1024 * 1024,
+        2ULL * 1024 * 1024 * 1024,
+    };
+    return slab_arena_init(sizes, sizeof(sizes) / sizeof(sizes[0]), false, out_base, out_end);
+}
+
+// The calling thread allocates from the module arena `[base, end)` until it leaves it.
+void leap_allocator_module_arena_enter(uintptr_t base, uintptr_t end) {
+    if (tls_arena_base != 0) {
+        fprintf(stderr, "leap: a thread enters a module arena while in one\n");
+        abort();
+    }
+    tls_arena_base = base;
+    tls_arena_end = end;
+    tls_mode = 0;
+}
+
+void leap_allocator_module_arena_leave(void) {
+    tls_arena_base = 0;
+    tls_arena_end = 0;
+}
+
+// Unmap a module arena no thread is in any more.
+void leap_allocator_module_arena_destroy(uintptr_t base, uintptr_t end) {
+    if (munmap((void*)base, end - base) != 0) {
+        fprintf(stderr, "leap: unmapping a module arena failed\n");
+        abort();
+    }
+}
+
+uintptr_t leap_allocator_module_arena_base(void) { return tls_arena_base; }
+
+size_t leap_allocator_module_arena_used(uintptr_t base) {
+    return ((SlabState*)base)->cursor - base;
+}
+
+// A module thread freeing what is not its own: a pointer of the publisher's private arena is a stale one.
+static void module_free_foreign(uintptr_t a) {
+    if (priv_base != 0 && a >= priv_base && a < priv_end) {
+        fprintf(stderr, "leap: a module thread frees the publisher's private %p\n", (void*)a);
+        abort();
+    }
+}
+
 static size_t slab_usable_size(uintptr_t base, uintptr_t end, uintptr_t addr) {
     if (base == 0 || addr < base + SLAB_STATE_BYTES || addr >= end) return 0;
     SlabState* st = (SlabState*)base;
@@ -780,6 +835,7 @@ void leap_allocator_collect_default_heap(bool force) {
 // forked lane so glibc (`setenv`, `pthread_create`, `fopen`, `dlopen`) and C FFI code write zero
 // bytes to inherited mimalloc arenas, `_mi_page_map`, or `[heap]`.
 void* malloc(size_t size) {
+    if (tls_arena_base != 0) return slab_alloc(tls_arena_base, tls_arena_end, "module", size, 16);
     if (lane_base != 0) return slab_alloc(lane_base, lane_end, "lane", size, 16);
     if (priv_base != 0) {
         if (tls_mode == 2 && pub_base != 0) return leap_allocator_pub_alloc(size, 16);
@@ -791,6 +847,7 @@ void* malloc(size_t size) {
 void* calloc(size_t nmemb, size_t size) {
     if (nmemb != 0 && size > SIZE_MAX / nmemb) return NULL;
     size_t total = nmemb * size;
+    if (tls_arena_base != 0) return slab_zalloc(tls_arena_base, tls_arena_end, "module", total, 16);
     if (lane_base != 0) return slab_zalloc(lane_base, lane_end, "lane", total, 16);
     if (priv_base != 0) {
         if (tls_mode == 2 && pub_base != 0) {
@@ -806,6 +863,11 @@ void* calloc(size_t nmemb, size_t size) {
 void free(void* ptr) {
     if (ptr == NULL) return;
     uintptr_t a = (uintptr_t)ptr;
+    if (tls_arena_base != 0) {
+        if (a >= tls_arena_base && a < tls_arena_end) slab_free(tls_arena_base, tls_arena_end, a);
+        else module_free_foreign(a);
+        return;
+    }
     if (lane_base != 0) {
         if (a >= lane_base && a < lane_end) slab_free(lane_base, lane_end, a);
         return;
@@ -825,6 +887,9 @@ void cfree(void* ptr) {
 size_t malloc_usable_size(void* ptr) {
     if (ptr == NULL) return 0;
     uintptr_t a = (uintptr_t)ptr;
+    if (tls_arena_base != 0 && a >= tls_arena_base && a < tls_arena_end) {
+        return slab_usable_size(tls_arena_base, tls_arena_end, a);
+    }
     if (lane_base != 0 && a >= lane_base && a < lane_end) {
         return slab_usable_size(lane_base, lane_end, a);
     }
@@ -843,6 +908,12 @@ void* realloc(void* ptr, size_t new_size) {
     if (new_size == 0) {
         free(ptr);
         return NULL;
+    }
+    if (tls_arena_base != 0) {
+        size_t old_size = malloc_usable_size(ptr);
+        uintptr_t a = (uintptr_t)ptr;
+        if (!(a >= tls_arena_base && a < tls_arena_end)) module_free_foreign(a);
+        return slab_realloc(tls_arena_base, tls_arena_end, "module", ptr, old_size, new_size, 16);
     }
     if (lane_base != 0) {
         size_t old_size = malloc_usable_size(ptr);
@@ -873,6 +944,10 @@ void* reallocarray(void* ptr, size_t nmemb, size_t size) {
 
 int posix_memalign(void** memptr, size_t alignment, size_t size) {
     if (alignment < sizeof(void*) || (alignment & (alignment - 1)) != 0) return EINVAL;
+    if (tls_arena_base != 0) {
+        *memptr = slab_alloc(tls_arena_base, tls_arena_end, "module", size, alignment);
+        return 0;
+    }
     if (lane_base != 0) {
         *memptr = slab_alloc(lane_base, lane_end, "lane", size, alignment);
         return 0;
@@ -890,6 +965,7 @@ int posix_memalign(void** memptr, size_t alignment, size_t size) {
 
 void* aligned_alloc(size_t alignment, size_t size) {
     if (alignment == 0 || (alignment & (alignment - 1)) != 0) return NULL;
+    if (tls_arena_base != 0) return slab_alloc(tls_arena_base, tls_arena_end, "module", size, alignment);
     if (lane_base != 0) return slab_alloc(lane_base, lane_end, "lane", size, alignment);
     if (priv_base != 0) {
         if (tls_mode == 2 && pub_base != 0) return leap_allocator_pub_alloc(size, alignment);
