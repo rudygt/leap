@@ -1801,6 +1801,39 @@ impl Exts {
         let old_pr = self.persistent_registry.take();
         let old_rt = std::mem::take(&mut self.record_takers);
         let old_pen = std::mem::take(&mut self.persistent_ext_names);
+        let old_extra_owners = std::mem::take(&mut self.extra_owners);
+        let old_eval_scoped = std::mem::take(&mut self.eval_scoped);
+        let old_resolved_ir = std::mem::take(&mut self.resolved_ir);
+        let old_ir_sources = self.ir_sources.take();
+        let old_server_images = std::mem::take(&mut self.server_images);
+        let old_imported_order = self.imported_order.take();
+        let old_scoped_descrs = self.scoped_descrs.take();
+        let old_imp_cmap = self.imported_constant_map.take();
+        let old_imp_c2m = self.imported_const2modidx.take();
+        let old_erb = std::mem::take(&mut self.ext_record_buckets);
+        let old_decoded = self.decoded.take();
+        let old_rec_entries = std::mem::take(&mut self.record_entries);
+        let old_checked_env = self.checked_env.take();
+        let old_nca = self.name_cache_anchor.take();
+        let old_riu = std::mem::take(&mut self.resolved_ir_unknown);
+        if !in_zygote {
+            std::mem::forget((
+                self.zygote_parser_decode.take(),
+                std::mem::take(&mut self.warmed_parser_images),
+                std::mem::take(&mut self.warmed_keyed_images),
+            ));
+            if leap_sys::allocator::is_old_priv_ptr(self.ir_regions.as_ptr() as *const u8) {
+                std::mem::forget(std::mem::take(&mut self.ir_regions));
+            }
+            if leap_sys::allocator::is_old_priv_ptr(self.is_build_image.as_ptr() as *const u8) {
+                std::mem::forget(std::mem::take(&mut self.is_build_image));
+            }
+        }
+        std::mem::forget((
+            old_extra_owners, old_eval_scoped, old_resolved_ir, old_ir_sources, old_server_images,
+            old_imported_order, old_scoped_descrs, old_imp_cmap, old_imp_c2m, old_erb, old_decoded,
+            old_rec_entries, old_checked_env, old_nca, old_riu,
+        ));
         drop(priv_guard);
         std::mem::forget(old_nri_key);
         let fresh_versions = self.versions.clone();
@@ -5806,6 +5839,7 @@ pub fn warm_imported_image_caches<C: Core>(rt: &mut Rt<H<C>>) {
     use crate::modules::IrPhases;
     module_indices(rt);
     ensure_is_artifact_module(rt);
+    ensure_ir_regions(rt);
     let n_im = rt.host.im.modules().len();
     for i in 0..n_im {
         let im_name = rt.host.im.module_name(i);
@@ -6057,16 +6091,8 @@ pub(super) fn module_data_is_module<C: Core>(rt: &mut Rt<H<C>>, o: Ref<'_>) -> u
     rt.host.exts.module_data_views[k].root.scalar_field::<u8>(5, 0) as u64
 }
 
-/// The image whose IR declares `n` (a Lean name, borrowed), an auxiliary declaration of the compiler, when it is not
-/// a build module: the first in the images' order, as the runtime's directory of imported functions keeps a name's
-/// first declaration. The directory and the declaration's address answer it, so that no image's IR is read for it.
-fn extra_owner<C: Core>(rt: &mut Rt<H<C>>, n: Ref<'_>) -> Option<usize> {
-    if let Some(&i) = rt.host.exts.extra_owners.get(&lean_rt::name::AnyNameRef(n)) { return Some(i); }
-    let n_name = n.downcast::<lean::Name>().ok()?;
-    let id = rt.find_name(n_name)? as usize;
-    let fun = &rt.fns[id];
-    let (name, declaration) = (fun.name, fun.head.as_ref()?.source_addr());
-    if rt.host.exts.ir_regions.is_empty() {
+fn ensure_ir_regions<C: Core>(rt: &mut Rt<H<C>>) {
+    if rt.host.exts.ir_regions.is_empty() && !rt.host.im.modules().is_empty() {
         let n_im = rt.host.im.modules().len();
         let mut regions: Vec<_> = rt.host.im.modules().iter().enumerate()
             .flat_map(|(i, m)| [Some(m.ir), m.ir_sig].into_iter().flatten().map(move |r| (r.begin, r.begin + r.size, i)))
@@ -6077,6 +6103,18 @@ fn extra_owner<C: Core>(rt: &mut Rt<H<C>>, n: Ref<'_>) -> Option<usize> {
             .map(|i| super::is_build_module(&rt.host.im.module_name(i).to_string()))
             .collect();
     }
+}
+
+/// The image whose IR declares `n` (a Lean name, borrowed), an auxiliary declaration of the compiler, when it is not
+/// a build module: the first in the images' order, as the runtime's directory of imported functions keeps a name's
+/// first declaration. The directory and the declaration's address answer it, so that no image's IR is read for it.
+fn extra_owner<C: Core>(rt: &mut Rt<H<C>>, n: Ref<'_>) -> Option<usize> {
+    if let Some(&i) = rt.host.exts.extra_owners.get(&lean_rt::name::AnyNameRef(n)) { return Some(i); }
+    let n_name = n.downcast::<lean::Name>().ok()?;
+    let id = rt.find_name(n_name)? as usize;
+    let fun = &rt.fns[id];
+    let (name, declaration) = (fun.name, fun.head.as_ref()?.source_addr());
+    ensure_ir_regions(rt);
     let regions = &rt.host.exts.ir_regions;
     let &(_, end, i) = regions.get(regions.partition_point(|r| r.0 <= declaration).checked_sub(1)?)?;
     if declaration >= end || rt.host.exts.is_build_image.get(i).copied().unwrap_or(false) { return None; }
