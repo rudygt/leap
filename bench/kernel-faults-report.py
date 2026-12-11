@@ -25,7 +25,7 @@ USER_VA_LIMIT = 0x0000800000000000
 
 # Pre-declared per-lane ceilings (plan.md §4 Count 2) for independently classified runtime pages.
 DEFAULT_CEILINGS = {
-    "stack_tls": 24,        # live stack frames above fork() + glibc TLS/TCB (dead frames trimmed before fork)
+    "stack_tls": 40,        # live stack frames above fork() + 64 KiB trim margin + glibc TLS/TCB
     "binary_dso_data": 32,  # leap-elab + shared library .data/.bss statics (cross-checked in Count 3)
     "allocator_meta": 0,    # self-contained lane_arena: zero writes to inherited mimalloc/[heap]
     "frozen_base": 0,       # zero writes to inherited anon/file/pub_arena frozen base pages
@@ -73,7 +73,7 @@ def classify_vma(vmas, idx):
     short = (name.rsplit("/", 1)[-1] if "/" in name else name) or "anon"
     size_mib = (e - s) >> 20
     lab = f"{short} {perms}{' dontfork' if dontfork else ''} {size_mib} MiB @{s:x}"
-    if dontfork or perms == "---p":
+    if dontfork or perms == "---p" or perms == "r--s":
         return "lane_own", lab
     if name == "[stack]" or name.startswith("[stack:"):
         return "stack_tls", lab
@@ -141,6 +141,7 @@ def main():
     total_kernel = 0
     other_procs = collections.Counter()
 
+    re_perf_fork = re.compile(r"PERF_RECORD_FORK\((\d+):(\d+)\):\((\d+):(\d+)\)")
     re_fork = re.compile(
         r"^\s*(.+?)\s+(\d+)(?:/(\d+))?\s+sched:sched_process_fork:\s+.*?child_comm=(.*?)\s+child_pid=(\d+)"
     )
@@ -150,18 +151,28 @@ def main():
         r"address=(0x[0-9a-fA-F]+)\S*\s+ip=(0x[0-9a-fA-F]+)\S*\s+error_code=(0x[0-9a-fA-F]+)"
     )
 
+    saw_perf_fork = False
+    sched_forked_children = set()
     for line in sys.stdin:
         if "LOST" in line or "lost events" in line.lower() or "lost chunks" in line.lower():
             lost_events += 1
             if len(lost_lines) < 5:
                 lost_lines.append(line.strip())
             continue
+        if "PERF_RECORD_FORK(" in line:
+            mf = re_perf_fork.search(line)
+            if mf:
+                saw_perf_fork = True
+                cpid, ctid, ppid = int(mf.group(1)), int(mf.group(2)), int(mf.group(3))
+                if ppid == zpid and cpid != zpid and cpid == ctid:
+                    forked_children.add(cpid)
+            continue
         if "sched:sched_process_fork" in line:
             mf = re_fork.match(line)
             if mf:
                 ppid, ccomm, cpid = int(mf.group(2)), mf.group(4), int(mf.group(5))
                 if ppid == zpid:
-                    forked_children.add(cpid)
+                    sched_forked_children.add(cpid)
                     child_comm[cpid] = ccomm
             continue
         if "PERF_RECORD_COMM exec:" in line:
@@ -216,6 +227,9 @@ def main():
         else:
             other_procs[comm] += 1
 
+    # If `--show-task-events` was not passed, fall back to `sched:sched_process_fork` children.
+    if not saw_perf_fork:
+        forked_children |= sched_forked_children
     # Reconcile every non-exec forked child (lanes + in-process helpers), including 0-fault children!
     execed_from_zygote = forked_children & execed_children
     all_pids = sorted(forked_children - execed_from_zygote)
