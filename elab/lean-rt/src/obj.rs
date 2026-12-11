@@ -2928,7 +2928,7 @@ thread_local! {
 
 /// Register a mapped compacted region `[begin, begin + size)` as persistent/immutable.
 pub fn register_immutable_range(begin: usize, size: usize) {
-    if size == 0 { return; }
+    if size == 0 || leap_sys::allocator::in_module_thread() { return; }
     let end = begin.saturating_add(size);
     let mut ranges = IMMUTABLE_RANGES.write().expect("immutable ranges lock");
     let pos = ranges.partition_point(|r| r.0 < begin);
@@ -2958,7 +2958,7 @@ pub fn register_immutable_range(begin: usize, size: usize) {
 
 /// Remove a previously registered compacted region range (used by tests that explicitly `munmap` regions).
 pub fn unregister_immutable_range(begin: usize, size: usize) {
-    if size == 0 { return; }
+    if size == 0 || leap_sys::allocator::in_module_thread() { return; }
     let end = begin.saturating_add(size);
     let mut ranges = IMMUTABLE_RANGES.write().expect("immutable ranges lock");
     if let Some(pos) = ranges.iter().position(|&r| r == (begin, end)) {

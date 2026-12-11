@@ -795,6 +795,7 @@ fn intern_artifact(hash: crate::artifact::Hash) -> u32 {
     if let Some(id) = t.get_id(&hash) {
         return id;
     }
+    let _host = leap_sys::allocator::enter_process_heap();
     let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
     t.ensure_epoch();
     let id = u32::try_from(t.len()).expect("artifact table overflow");

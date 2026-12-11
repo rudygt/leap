@@ -85,6 +85,7 @@ unsafe extern "C" {
     safe fn leap_allocator_module_arena_enter(base: usize, end: usize);
     safe fn leap_allocator_module_arena_leave();
     safe fn leap_allocator_module_arena_destroy(base: usize, end: usize);
+    safe fn leap_allocator_module_arena_base() -> usize;
     safe fn leap_allocator_module_arena_used(base: usize) -> usize;
     safe fn mi_collect(force: bool);
     safe fn leap_allocator_collect_default_heap(force: bool);
@@ -242,6 +243,33 @@ impl Drop for ModuleArenaGuard {
         leap_allocator_module_arena_leave();
         MODULE_ARENA.with(|a| a.set((0, 0)));
         self.threads.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Temporarily allocate from the process heap rather than the calling thread's module arena, for mutations of
+/// process-wide tables whose buffers must outlive any single module.
+pub struct ProcessHeapGuard {
+    arena: Option<(usize, usize)>,
+    _thread: std::marker::PhantomData<*mut ()>,
+}
+
+/// Pause routing to the calling thread's module arena until the returned guard is dropped; nestable.
+/// [`in_module_thread`] stays true while held so publisher routing stays off.
+pub fn enter_process_heap() -> ProcessHeapGuard {
+    let arena = MODULE_ARENA.with(|a| a.get());
+    if arena.0 != 0 && leap_allocator_module_arena_base() != 0 {
+        leap_allocator_module_arena_leave();
+        ProcessHeapGuard { arena: Some(arena), _thread: std::marker::PhantomData }
+    } else {
+        ProcessHeapGuard { arena: None, _thread: std::marker::PhantomData }
+    }
+}
+
+impl Drop for ProcessHeapGuard {
+    fn drop(&mut self) {
+        if let Some((base, end)) = self.arena {
+            leap_allocator_module_arena_enter(base, end);
+        }
     }
 }
 

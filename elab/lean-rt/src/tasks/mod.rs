@@ -126,6 +126,7 @@ impl Tasks {
         let mut tasks = Self::default();
         tasks.id = NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed);
         assert!(tasks.id < usize::MAX / 4, "runtime identity exhausted");
+        let _host = leap_sys::allocator::enter_process_heap();
         RUNTIMES.lock().unwrap().insert(tasks.id, std::process::id());
         tasks
     }
@@ -435,6 +436,7 @@ fn process_shared_completions<H: Host>(rt: &mut Rt<H>, force: bool) -> R<bool> {
 
 impl Drop for Tasks {
     fn drop(&mut self) {
+        let _host = leap_sys::allocator::enter_process_heap();
         RUNTIMES.lock().unwrap().remove(&self.id);
     }
 }

@@ -1245,7 +1245,10 @@ pub(super) fn build_modules(l: ModuleLoop<'_>) -> Option<i32> {
         super::census::append(&path, &cx.e.m, &cx.ps, "lane", m);
     }
     if recovery::in_lane() {
-        // `_exit` closes the lane's kernel session socket and the zygote cancels it immediately: skip the synchronous `Quit` RPC.
+        if leap_sys::allocator::in_module_thread() {
+            drop(cx.e.m.kernel.take());
+        }
+        // `_exit` closes a forked lane's kernel session socket and the zygote cancels it immediately: skip the synchronous `Quit` RPC.
         std::mem::forget(cx);
     } else if !profiling {
         // The process ends here and the OS reclaims its memory: only shut its kernel worker down rather than walk

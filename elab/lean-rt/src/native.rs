@@ -137,6 +137,7 @@ static MODULES: std::sync::Mutex<rustc_hash::FxHashMap<usize, u64>> =
     std::sync::Mutex::new(rustc_hash::FxHashMap::with_hasher(rustc_hash::FxBuildHasher));
 
 fn module_index(d: LoadedDesc) -> u64 {
+    let _host = leap_sys::allocator::enter_process_heap();
     let mut modules = MODULES.lock().unwrap();
     let next = modules.len();
     *modules.entry(d.addr()).or_insert_with(|| {
