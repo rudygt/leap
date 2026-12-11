@@ -359,21 +359,29 @@ fn a_build_module_s_declarations_reach_only_its_importers() {
     // A lane takes the ready module that heads the most source: `L` and `I` before the others.
     let padded = |source: &str, n: usize| format!("{source}\n/-{}-/\n", " ".repeat(n));
     let (l, i) = (padded(include_str!("../fixtures/build_ir_owner_learner.lean"), 1 << 12), padded(include_str!("../fixtures/build_ir_owner_importer.lean"), 1 << 12));
-    let project = fixture_of_closures(&[
+    let mut files = vec![
         ("CompPoly.Data.Bytes.Bias", include_str!("../fixtures/build_ir_owner_a.lean")),
         ("CompPoly.Data.Classes.LawfulBEq", &l),
         ("CompPoly.Fields.BLS12_377", &i),
         ("CompPoly.Multivariate.Bytes", include_str!("../fixtures/build_ir_owner_own.lean")),
         ("CompPoly.Fields.BN254", include_str!("../fixtures/build_ir_owner_absent.lean")),
-        // The pinned root imports the modules named here: its stand-in imports none.
-        ("CompPoly", ""),
-    ]);
+    ];
+    // The zygote packs IR in a build of 16 modules or more (`is_multi_module_build`): empty ones make up the number.
+    let fillers = ["CompPoly.Fields.BLS12_381", "CompPoly.Fields.BabyBear.InterpolateCoset", "CompPoly.Fields.Binary.AdditiveNTT.AdditiveNTT",
+        "CompPoly.Fields.Binary.AdditiveNTT.CosetBridge", "CompPoly.Fields.Binary.Aes.Bytes", "CompPoly.Fields.Binary.Aes.Ghash",
+        "CompPoly.Fields.Binary.BF64", "CompPoly.Fields.Binary.BF64.Bytes", "CompPoly.Fields.Binary.Tower.Basic", "CompPoly.Fields.Goldilocks",
+        "CompPoly.Fields.Mersenne31"];
+    files.extend(fillers.iter().map(|&m| (m, "")));
+    // The pinned root imports the modules named here: its stand-in imports none.
+    files.push(("CompPoly", ""));
+    let project = fixture_of_closures(&files);
     let out = project.0.join("out");
-    let result = build_targets(&project, &out, &["CompPoly.Fields.BLS12_377", "CompPoly.Multivariate.Bytes", "CompPoly.Fields.BN254"],
-        &[("LEAP_PROFILE_BUILD", "1".into())]);
+    let mut targets = vec!["CompPoly.Fields.BLS12_377", "CompPoly.Multivariate.Bytes", "CompPoly.Fields.BN254"];
+    targets.extend(fillers);
+    let result = build_targets(&project, &out, &targets, &[("LEAP_PROFILE_BUILD", "1".into())]);
     let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
     assert!(result.status.success(), "fixture build aborted: {stderr}");
-    assert_eq!(statuses(&out, &stderr).len(), 5, "{stderr}");
+    assert_eq!(statuses(&out, &stderr).len(), 16, "{stderr}");
     let mapped: usize = stderr.lines().filter_map(|l| l.strip_suffix(" IR sections mapped")?.rsplit(' ').next()?.parse::<usize>().ok()).sum();
     assert!(mapped > 0, "the zygote packed no build module's IR\n{stderr}");
     // `L` maps `A`'s IR itself, and `I` inherits it from the zygote's pack.
