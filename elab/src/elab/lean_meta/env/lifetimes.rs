@@ -831,14 +831,15 @@ pub(in crate::elab::lean_meta) fn warm_module_parser_decodes<C: Core>(
                         Obj::scalar(0),
                     ]);
                     if let Ok(out) = out && let Ok(beta) = est_value_obj(rt, out, "zygote parser decode") {
-                        beta.borrow().lasting();
-                        if let Ok(published) = realize::imported_state(rt, beta.borrow(), Ref::scalar(0)) {
-                            let published = if leap_sys::allocator::zygote_routing() {
-                                lean_rt::obj::copy_priv_to_shared(published.borrow())
-                                    .expect("publish cached parser decode to pub_arena")
-                            } else {
-                                published
-                            };
+                        let published = if leap_sys::allocator::zygote_routing() {
+                            realize::retain_private_cell_value(rt, beta.borrow())
+                                .ok()
+                                .and_then(|v| lean_rt::obj::copy_priv_to_shared(v.borrow()))
+                        } else {
+                            beta.borrow().lasting();
+                            realize::imported_state(rt, beta.borrow(), Ref::scalar(0)).ok()
+                        };
+                        if let Some(published) = published {
                             published.borrow().lasting();
                             rt.host.exts.cached_parser_decodes.insert(key, State::from(published));
                         }
@@ -847,13 +848,6 @@ pub(in crate::elab::lean_meta) fn warm_module_parser_decodes<C: Core>(
             }
         }
         if pstate_changed && let Some((_, ref mut saved, _, _)) = rt.host.exts.zygote_parser_decode {
-            let pstate = if leap_sys::allocator::zygote_routing() {
-                lean_rt::obj::copy_priv_to_shared(pstate.ref_handle())
-                    .map(State::from)
-                    .unwrap_or(pstate)
-            } else {
-                pstate
-            };
             *saved = pstate;
         }
         let _ = warm_module_keyed_decodes(rt, id)?;
@@ -961,14 +955,15 @@ fn warm_module_keyed_decodes<C: Core>(rt: &mut Rt<H<C>>, id: ModuleId) -> R<bool
                     Obj::scalar(0),
                 ]);
                 if let Ok(out) = out && let Ok(beta) = est_value_obj(rt, out, "zygote module keyed decode") {
-                    beta.borrow().lasting();
-                    if let Ok(published) = realize::imported_state(rt, beta.borrow(), Ref::scalar(0)) {
-                        let published = if leap_sys::allocator::zygote_routing() {
-                            lean_rt::obj::copy_priv_to_shared(published.borrow())
-                                .expect("publish cached keyed decode to pub_arena")
-                        } else {
-                            published
-                        };
+                    let published = if leap_sys::allocator::zygote_routing() {
+                        realize::retain_private_cell_value(rt, beta.borrow())
+                            .ok()
+                            .and_then(|v| lean_rt::obj::copy_priv_to_shared(v.borrow()))
+                    } else {
+                        beta.borrow().lasting();
+                        realize::imported_state(rt, beta.borrow(), Ref::scalar(0)).ok()
+                    };
+                    if let Some(published) = published {
                         published.borrow().lasting();
                         rt.host.exts.cached_keyed_decodes.insert(key, State::from(published));
                         warmed = true;

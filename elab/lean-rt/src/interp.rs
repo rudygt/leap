@@ -1082,6 +1082,9 @@ pub trait Host: Sized {
     /// taken from it, which may since have been freed (a scalar when there is neither). A host reads `previous` only
     /// once it has certified it itself: its address alone vouches for nothing.
     fn retain_cell_value(_: &mut Rt<Self>, value: Ref<'_>, _previous: usize) -> R<Obj> { Ok(value.to_owned()) }
+    /// Convert local handles in `value` to lasting handles without indexing `value` into the host's
+    /// published-object set (used in zygote mode before copying a private-arena constant into `pub_arena`).
+    fn retain_private_cell_value(_: &mut Rt<Self>, value: Ref<'_>) -> R<Obj> { Ok(value.to_owned()) }
     /// Whether an already-persistent global constant is pure-immutable (no Promise, unstable Task, or host version handle).
     fn check_global_constant(_: &mut Rt<Self>, _value: Ref<'_>) -> bool { true }
     fn ext_tag(rt: &mut Rt<Self>, o: Ref<'_>) -> R<usize>;
@@ -3406,6 +3409,11 @@ impl<H: Host> Rt<H> {
         }
         let routing = leap_sys::allocator::zygote_routing();
         let use_priv = routing && !self.inits.contains_key(&f);
+        let pub_before = if routing && !use_priv && leap_sys::allocator::pub_trace() {
+            leap_sys::allocator::pub_used()
+        } else {
+            0
+        };
         let impure_before = crate::obj::impure_epoch();
         let mut v = {
             let _mode = if use_priv {
@@ -3437,18 +3445,45 @@ impl<H: Host> Rt<H> {
                 self.enter(f, code, &[])?
             }
         };
+        if routing && !use_priv && leap_sys::allocator::pub_trace() {
+            let delta = leap_sys::allocator::pub_used().saturating_sub(pub_before);
+            if delta >= 64 * 1024 {
+                eprintln!(
+                    "[pub-init-const] {} +{:.1} KiB",
+                    self.fns[f as usize].name.to_string(),
+                    delta as f64 / 1024.0,
+                );
+            }
+        }
         let ret_obj = self.fns[f as usize].head.as_ref().unwrap().ret.is_obj();
         let mut shared = false;
         if ret_obj && v != 0 && v & 1 == 0 {
             // SAFETY: the constant's non-scalar object value, owned until marked persistent below.
             let obj = unsafe { Obj::from_word(v) };
-            let obj = if routing && !obj.borrow().is_persistent() {
+            let mut need_retain = true;
+            let obj = if routing && use_priv && !obj.borrow().is_persistent() {
+                // Promote local `Expr`/`Level` handles to lasting handles in `pub_arena` before copying
+                // the remaining `priv_arena` graph, without indexing `priv_arena` nodes in `published`.
+                let obj = if self.host.can_hold_local_handles() {
+                    let _priv = leap_sys::allocator::enter_zygote_private();
+                    H::retain_private_cell_value(self, obj.borrow())?
+                } else {
+                    obj
+                };
                 match crate::obj::copy_priv_to_shared(obj.borrow()) {
                     Some(copied) => {
                         drop(obj);
+                        need_retain = false;
                         copied
                     }
                     None => {
+                        if leap_sys::allocator::pub_trace() {
+                            eprintln!(
+                                "[pub-const-fallback] {} (tag={})",
+                                self.fns[f as usize].name.to_string(),
+                                obj.borrow().tag(),
+                            );
+                        }
                         drop(obj);
                         let _shared = leap_sys::allocator::enter_zygote_shared();
                         let raw = if let Some(n) = self.fns[f as usize].native && !self.trace {
@@ -3465,7 +3500,7 @@ impl<H: Host> Rt<H> {
                 obj
             };
             let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
-            let obj = if self.host.can_hold_local_handles() && !obj.borrow().is_persistent() {
+            let obj = if need_retain && self.host.can_hold_local_handles() && !obj.borrow().is_persistent() {
                 H::retain_cell_value(self, obj.borrow(), bx(0) as usize)?
             } else {
                 obj

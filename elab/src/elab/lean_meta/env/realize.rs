@@ -318,6 +318,19 @@ pub(in crate::elab::lean_meta) fn retain_cell_value<C: Core>(rt: &mut Rt<H<C>>, 
     r
 }
 
+/// Like [`retain_cell_value`], but does not index `value` into `Objects::published`. Used in zygote mode
+/// before copying a private-arena result into `pub_arena`, so `priv_arena` nodes never enter `published`.
+pub(in crate::elab::lean_meta) fn retain_private_cell_value<C: Core>(rt: &mut Rt<H<C>>, value: Ref<'_>) -> R<Obj> {
+    if rt.host.exts.realizations.invocation == BOOTSTRAP_CONTEXT {
+        debug_assert!(!rt.host.has_elab());
+        return Ok(value.to_owned());
+    }
+    let mut objects = std::mem::take(&mut rt.host.exts.realizations.objects);
+    let r = objects.copy_immutable(rt, value).map(|(v, _)| v);
+    rt.host.exts.realizations.objects = objects;
+    r
+}
+
 /// `o` (borrowed) made lasting with its immutable compound values published, so that later values sharing them
 /// convert only what they add.
 pub(in crate::elab::lean_meta) fn published<C: Core, T: lean_rt::verified::Shape>(rt: &mut Rt<H<C>>, o: Ref<'_, T>) -> R<Obj<T>> {

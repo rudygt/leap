@@ -941,6 +941,8 @@ impl Objects {
                                 !st.ex.has_fvar(Expr(id)) && !st.ex.has_any_mvar(Expr(id))
                             } else { !st.lv.has_mvar(Level(id)) };
                             if closed {
+                                let _shared = leap_sys::allocator::zygote_routing()
+                                    .then(leap_sys::allocator::enter_zygote_shared);
                                 // Publication owns a persistent handle. The live handle keeps its slot and projected fields.
                                 let output = if kind == K_EXPR {
                                     let e = st.persist(Expr(id)).expect("a closed expression");
@@ -1084,20 +1086,22 @@ impl Objects {
                 if compound && unchanged && shell.is_none() {
                     if stable {
                         let rc = o.ref_count();
-                        if rc == 0 {
-                            self.persistent.insert(key);
-                            if node.tracked { values.remove(&key); }
-                        } else if PUBLISH {
-                            let shared = rc > 1 || rc < 0;
-                            if o.same(root) || shared {
-                                self.published.retain(o);
+                        if !leap_sys::allocator::is_priv_ptr(key as *const u8) {
+                            if rc == 0 {
+                                self.persistent.insert(key);
+                                if node.tracked { values.remove(&key); }
+                            } else if PUBLISH {
+                                let shared = rc > 1 || rc < 0;
+                                if o.same(root) || shared {
+                                    self.published.retain(o);
+                                    if node.tracked { values.remove(&key); }
+                                }
+                            } else {
+                                let owned = o.to_owned();
+                                let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                                self.stable.insert(key, (owned.clone(), owned));
                                 if node.tracked { values.remove(&key); }
                             }
-                        } else {
-                            let owned = o.to_owned();
-                            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
-                            self.stable.insert(key, (owned.clone(), owned));
-                            if node.tracked { values.remove(&key); }
                         }
                     } else {
                         values.insert(key, Out::UnchangedUnstable);
@@ -1181,16 +1185,18 @@ impl Objects {
                 };
                 let rc = o.ref_count();
                 let out = output.borrow();
-                if stable && o.same(out) && rc == 0 {
-                    self.persistent.insert(key);
-                } else if stable && PUBLISH && compound {
-                    let shared = if o.same(out) { rc > 2 || rc < 0 } else { rc > 1 || rc < 0 };
-                    if o.same(root) || shared {
-                        self.published.retain(out);
+                if !leap_sys::allocator::is_priv_ptr(out.addr() as *const u8) {
+                    if stable && o.same(out) && rc == 0 {
+                        self.persistent.insert(key);
+                    } else if stable && PUBLISH && compound {
+                        let shared = if o.same(out) { rc > 2 || rc < 0 } else { rc > 1 || rc < 0 };
+                        if o.same(root) || shared {
+                            self.published.retain(out);
+                        }
+                    } else if stable && !leap_sys::allocator::is_priv_ptr(key as *const u8) {
+                        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                        self.stable.insert(key, (o.to_owned(), output.clone()));
                     }
-                } else if stable {
-                    let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
-                    self.stable.insert(key, (o.to_owned(), output.clone()));
                 }
                 values.insert(key, if stable { Out::DoneStable(output) } else { Out::DoneUnstable(output) });
             }

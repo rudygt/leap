@@ -79,7 +79,7 @@ pub(super) mod compiler;
 mod epochs;
 pub(super) mod lifetimes;
 mod maps;
-pub(super) use realize::{K_MODULES, cell_context, check_global_constant, owned as retain_value, published as publish_value, retain_cell_value};
+pub(super) use realize::{K_MODULES, cell_context, check_global_constant, owned as retain_value, published as publish_value, retain_cell_value, retain_private_cell_value};
 
 pub(super) use async_consts::{K_ASYNC_CONSTS, view_field as async_consts_field};
 
@@ -1611,7 +1611,9 @@ impl Exts {
             freeze_root(&entry.0, visited);
         }
         for v in self.cached_parser_decodes.values() { freeze_root(v, visited); }
-        if let Some((_, a, b, c)) = &self.zygote_parser_decode {
+        if !leap_sys::allocator::zygote_routing()
+            && let Some((_, a, b, c)) = &self.zygote_parser_decode
+        {
             freeze_root(a, visited);
             freeze_root(b, visited);
             freeze_root(c, visited);
@@ -1681,7 +1683,9 @@ impl Exts {
     pub fn freeze_incremental(&mut self, visited: &mut rustc_hash::FxHashSet<usize>) {
         use lean_rt::obj::{freeze_ref, freeze_root};
         self.realizations.objects_mut().freeze_incremental(visited);
-        if let Some((_, a, b, c)) = &self.zygote_parser_decode {
+        if !leap_sys::allocator::zygote_routing()
+            && let Some((_, a, b, c)) = &self.zygote_parser_decode
+        {
             freeze_root(a, visited);
             freeze_root(b, visited);
             freeze_root(c, visited);

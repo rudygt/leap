@@ -2133,6 +2133,7 @@ impl Exprs {
         if i >= PERSIST_BASE || (i as usize) < self.checkpoint.1 {
             return i;
         }
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         let v = self.bignats[i as usize].clone();
         self.bignats.persist(v)
     }
@@ -2140,6 +2141,7 @@ impl Exprs {
         if i >= PERSIST_BASE || (i as usize) < self.checkpoint.2 {
             return i;
         }
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         let v = self.strs[i as usize].clone();
         self.strs.persist(v)
     }
@@ -2147,6 +2149,7 @@ impl Exprs {
         if kv.0 >= PERSIST_BASE || (kv.0 as usize) < self.checkpoint.3 {
             return kv;
         }
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         let v = self.kvs[kv.0 as usize].clone();
         KV(self.kvs.persist(v))
     }
