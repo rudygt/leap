@@ -66,17 +66,19 @@ impl NameSet {
         }
     }
 
-    /// Freeze any unfrozen zygote handles in place (O(1), 0 bytes allocated) so subsequent
-    /// clones copy only `&'static` pointers instead of deep-copying bitpages.
+    /// Freeze any unfrozen handles in place so subsequent clones and forked lanes copy only
+    /// `&'static` pointers (never touching nested `Rc` refcounts even when `self.dir` is a
+    /// non-unique `Shared::Live`).
     pub fn freeze_for_share(&mut self) {
-        if let Some(chunks) = self.dir.unique_mut() {
-            for chunk in chunks.iter_mut().flatten() {
-                if !chunk.is_frozen() {
-                    chunk.freeze_with(PageChunk::freeze_open);
+        if !self.dir.is_frozen() {
+            self.dir.freeze_with(|chunks| {
+                for chunk in chunks.iter_mut().flatten() {
+                    if !chunk.is_frozen() {
+                        chunk.freeze_with(PageChunk::freeze_open);
+                    }
                 }
-            }
+            });
         }
-        self.dir.freeze();
         if let Some(ov) = &mut self.overflow {
             ov.layer_for_publish_values(Shared::freeze);
         }
@@ -322,5 +324,34 @@ mod tests {
         for (k, v) in old.iter() {
             assert_eq!(to_old.get(k).map(|x| &**x), Some(&**v));
         }
+    }
+
+    #[test]
+    fn clone_freeze_for_share_fork_insert_freezes_nested_live_chunks() {
+        // Non-unique Shared::Live directory with nested Live chunks/pages (M1a pre-fork scenario):
+        // clone -> freeze_for_share -> simulated lane layer_for_lane -> insert must leave no Live
+        // chunk or page reachable inside the frozen set so thawing the directory in a lane cannot
+        // increment an inherited Rc count.
+        let mut live: NameSet = [Name(1), Name(5000), Name(300_000)].into_iter().collect();
+        let kept_live_clone = live.clone();
+        live.freeze_for_share();
+        assert!(live.dir.is_frozen());
+        for chunk in live.dir.iter().flatten() {
+            assert!(chunk.is_frozen(), "nested PageChunk remained Live after freeze_for_share");
+            for page in chunk.0.iter().flatten() {
+                assert!(page.is_frozen(), "nested BitPage remained Live after freeze_for_share");
+            }
+        }
+        // Simulate forked lane: layer_for_lane and insert into a different page (forcing directory thaw).
+        let mut lane = live.clone();
+        lane.layer_for_lane();
+        lane.insert(Name(600_000));
+        assert!(lane.contains(&Name(1)));
+        assert!(lane.contains(&Name(300_000)));
+        assert!(lane.contains(&Name(600_000)));
+        assert!(!live.contains(&Name(600_000)));
+        assert!(!kept_live_clone.contains(&Name(600_000)));
+        // Inherited chunk in `lane` stayed Frozen (never incremented a Live Rc).
+        assert!(lane.dir[0].as_ref().unwrap().is_frozen());
     }
 }

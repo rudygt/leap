@@ -1117,7 +1117,7 @@ impl<'a> Zygote<'a> {
             if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 && pending.path.exists() {
                 {
                     let _shared = leap_sys::allocator::enter_zygote_shared();
-                    let _ow = leap_sys::allocator::zygote_routing().then(|| leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_INFO_LOAD));
+                    let _ow = leap_sys::allocator::zygote_routing().then(|| leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_INFO_PREPARE));
                     self.cx.e.m.info.finish_async_restage_simp(&pending.path);
                 }
                 self.fork_dirty = true;
@@ -1147,7 +1147,7 @@ impl<'a> Zygote<'a> {
             if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 && pending.path.exists() {
                 {
                     let _shared = leap_sys::allocator::enter_zygote_shared();
-                    let _ow = leap_sys::allocator::zygote_routing().then(|| leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_INFO_LOAD));
+                    let _ow = leap_sys::allocator::zygote_routing().then(|| leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_INFO_PREPARE));
                     self.cx.e.m.info.finish_async_restage_inst(&pending.path);
                     self.cx.e.m.initialize_instance_view();
                     self.cx.e.reset();

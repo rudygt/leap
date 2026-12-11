@@ -435,7 +435,7 @@ impl TrieRead for FlatTrie<'_> {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Trie {
-    nodes: FrozenVec<Shared<Node>>,
+    nodes: FrozenVec<Node>,
     /// A replay's contiguous read index, updated with the persistent tree on edits.
     #[serde(skip)]
     reads: Option<Shared<Vec<Node>>>,
@@ -528,7 +528,7 @@ pub fn parse_key(names: &mut Names, big_lits: &mut FxHashMap<num_bigint::BigUint
 
 impl Trie {
     pub fn freeze(&mut self) {
-        self.nodes.freeze_values(|n| n.freeze_with(Node::freeze));
+        self.nodes.freeze_values(Node::freeze);
         if let Some(reads) = &mut self.reads {
             reads.freeze_with(|v| {
                 for n in v.iter_mut() { n.freeze(); }
@@ -537,7 +537,8 @@ impl Trie {
     }
 
     pub fn freeze_incremental(&mut self) {
-        self.nodes.freeze_open_with(|n| n.freeze_with(Node::freeze_incremental));
+        self.nodes.freeze_open_with(Node::freeze_incremental);
+        self.nodes.layer_for_lane();
     }
 
     pub fn layer_for_lane(&mut self) {
@@ -549,14 +550,14 @@ impl Trie {
 
     pub fn new() -> Trie {
         let mut nodes = FrozenVec::default();
-        nodes.push_back_nested(Shared::from(Node::default()));
+        nodes.push_back(Node::default());
         Trie { nodes, reads: None }
     }
     /// Materialize node-number reads for declaration replay, which reuses one module view for many queries.
     /// File builds keep the shared pages so entering a module costs only its additions.
     pub fn prepare_reads(&mut self) {
         if self.reads.is_none() {
-            self.reads = Some(Shared::from(self.nodes.iter().map(|node| (**node).clone()).collect::<Vec<_>>()));
+            self.reads = Some(Shared::from(self.nodes.iter().cloned().collect::<Vec<_>>()));
         }
     }
     #[inline]
@@ -585,7 +586,7 @@ impl Trie {
         let node = Node::default();
         self.own_reads();
         if let Some(reads) = &mut self.reads { reads.unique_mut().expect("owned read index").push(node.clone()); }
-        self.nodes.push_back_nested(Shared::from(node));
+        self.nodes.push_back(node);
         n
     }
     pub fn insert(&mut self, keys: &[Key], v: u32) {

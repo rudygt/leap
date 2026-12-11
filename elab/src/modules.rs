@@ -1803,14 +1803,15 @@ impl Modules {
         self.by_module.layer_for_publish_values(|v| v.layer_for_lane());
         self.names.freeze();
         self.by_name.freeze();
-        if let Some(v) = self.imports.unique_mut() {
-            for imp in v.iter_mut() {
-                if !imp.is_frozen() {
-                    imp.freeze();
+        if !self.imports.is_frozen() {
+            self.imports.freeze_with(|v| {
+                for imp in v.iter_mut() {
+                    if !imp.is_frozen() {
+                        imp.freeze();
+                    }
                 }
-            }
+            });
         }
-        self.imports.freeze();
         self.is_module.freeze();
         self.of_const.layer_for_lane();
         self.form.layer_for_lane();
