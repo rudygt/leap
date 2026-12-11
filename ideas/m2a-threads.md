@@ -174,3 +174,9 @@ Fork watches show none of this: not the pointer's absence, not `Send`/`Sync`, no
 - a queued dispatch cancelled before it starts;
 - a module's ordinary teardown;
 - a module whose initialization fails part way.
+
+**What a fork gave a lane that the constructors must now give a module** (Fable):
+- *Addresses.* A fork keeps every structure at its address. A module's structures are new values, so the constructors build every pointer between them for their new location: the peer and mutual slots (`leap_sys::lent::PeerSlot<Elab>`, re-seated at a lane's setup, `build/driver.rs:696`), the back-pointers between the runtime and its host, and anything self-referential. No pointer into the publisher's structures or its stack survives into the module's, except into sealed backing through the lease.
+- *Inline state.* A fork gave the lane its own copy of each `RefCell` flag, lock word and thread-affine value. A constructor creates them fresh. A lock or atomic over data shared with the publisher is listed and justified, never duplicated.
+- *Release at the end.* A lane's exit closed what it opened, and made the finalizers of external Lean objects irrelevant. A module thread's end does neither. The module keeps an explicit list of what it opens and releases it at its end: file descriptors, its own mappings, child processes, the kernel session's socket, external objects with finalizers. The slice checks that the build process's open descriptors, mappings and children stay flat over the build.
+- *Private-heap pointers.* In every build, not only debug ones, a conservative scan of the record's own bytes aborts on any word inside the publisher's private range. A stale private pointer faults in a lane today; under threads it would read live publisher data silently. The typed walk stays for debug builds.
