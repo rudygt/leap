@@ -1,64 +1,101 @@
 # M2a: one elaborator process — the thread model and the pool
 
-Design for review (Fable, Astra) before the build-out, stacked on the M1 head `speed-arch-zygote-wip` at `a26221a2e2`. Plan §4: one elaborator process, a thread per module over the frozen base mapped read-only, a build-wide pool at core count, the kernel in its own process; the zygote, the checkpoint round trip and the inline restages go; artifacts are written in the background; a supervisor restarts the build process from written artifacts after a crash. Pass: artifact hashes equal between 1 and 8 threads on three consecutive full builds, M1's checks, kernel time under 4%.
+Design, revised after Astra's review, before the build-out. It stacks on the M1 branch `speed-arch-zygote-wip`; the branch merges it in as it moves, and the stacking claim names the accepted M1 head when there is one. Plan §4: one elaborator process, a thread per module over the frozen base mapped read-only, a build-wide pool at core count, the kernel in its own process; the zygote, the checkpoint round trip and the inline restages go; artifacts are written in the background; a supervisor restarts the build process from written artifacts after a crash. Pass: artifact hashes equal between 1 and 8 threads on three consecutive full builds, M1's checks, kernel time under 4%.
 
 ## 1. Processes
 
-- **Supervisor**: today's `leap build` parent. It runs the build process and, when that dies, starts it again resuming from the artifact store and status rows, as `LEAP_BUILD_CHECKPOINTS` resumes today (`withdraw_stale`, `checkpoint.rs:1760`). A module in flight at two consecutive crashes is built alone in a single-module process (today's lane path, `driver.rs:696-769`, kept for that) and the build process skips it (plan risk 4).
+- **Supervisor**: today's `leap build` parent. It runs the build process and, when that dies, starts it again from the durably committed artifacts and status rows (§5), as `LEAP_BUILD_CHECKPOINTS` resumes today (`withdraw_stale`, `checkpoint.rs:1760`). A module in flight at two consecutive crashes is built alone in a single-module process (today's lane path, `driver.rs:696-769`, kept for that) and the build process skips it (plan risk 4).
 - **Build process**: one address space with
-  - the *publisher* thread: today's zygote loop (`recovery::fork_lanes`, `recovery.rs:470`) minus the fork: claim and priority (`Zygote::claim`, `Lane::best`), install, absorb, publication, memory admission (`admits_another`);
-  - *module threads*: a fixed set of `cores` threads, each running one module at a time;
-  - the *background writer*: writes artifacts and status rows off the module's critical path.
-- **Kernel process**: as today. A module's session is a thread in the kernel process opened from the latest frozen snapshot (`BuildKernel::fork_async`, `worker.rs:562`) with its catch-up imports (`kernel_lane_extra`, `driver.rs:745-757`); a module thread connects to it as a lane does.
+  - the *publisher* thread: today's zygote loop (`recovery::fork_lanes`, `recovery.rs:470`) without the fork: claim and priority (`Zygote::claim`, `Lane::best`), install, absorb, publication, admission;
+  - *module threads*: in the first slice a fresh thread per module, under a cap of `cores` concurrent ones (§3);
+  - the *background writer*, later (§5).
+- **Kernel process**: as today. A module's session is a thread in the kernel process opened from the latest frozen snapshot (`BuildKernel::fork_async`, `worker.rs:562`); the module thread connects to it as a lane does.
 
-## 2. Generations, snapshots and readers
+## 2. Generations, dispatch and readers
 
-- **Generation**: a sealed publish epoch. At each dispatch the publisher seals, as it does before a fork today without the fork (`seal_zygote_for_fork`, `recovery.rs:367`: `obj::seal_for_fork`, `allocator::seal_publish_for_fork`), and the module thread's view is taken at that generation. M1's copy-on-epoch writes (`Shared::deref_mut`, `shared.rs:416`; the interners' `ensure_epoch`; `pub_layers` promotion in `LaneMap`/`LayeredMap`/`FrozenMap`) then keep every later publisher write off storage reachable at a sealed generation. Under threads this is the reader's only protection, so M1's count 1 (zero publisher writes to published bytes) becomes a correctness condition, not a memory one.
-- **A module's view**: today a lane rewrites the handle shells of its forked copy in place (`driver.rs:713-727`: `cx.e`, `cx.e.m`, `info`, `xcache`, `env`, `modules`, `export`, `ps` with its rebox, tokens, hygiene, `stx_tmpl`, `lean_meta`, `artifacts`, `held`, `renamed`). Each of those 14 gets `fn view(&self) -> Self`: a new value whose published parts are copies of the sealed handles (addresses, no counts written) and whose private delta starts empty. `LaneMap::layer_for_lane`'s assertion becomes the view's precondition: the source is sealed.
-- **Reader protection**: a module thread registers its generation in a reader table at dispatch and leaves at its end, a parked thread included. Retirement records storage superseded at generation g with g. Reclamation (`allocator::pub_release_pages`, or reuse) runs for that storage only once every registered reader's generation is newer than g. `pub_release_pages` cannot be used as it is: `MADV_DONTNEED` plus `PROT_NONE` in one address space faults any reader still there, which the reader table rules out. Until reclamation is built, M1's `mem::forget` stands and nothing is reclaimed. The slice runs that way.
-- **Read-only base**: the debug mode maps sealed publish chunks `PROT_READ` for every thread, the publisher included, so any write to a sealed generation faults with its stack. It replaces the per-lane write watch, and the nightly keeps it (plan risk 2).
+- **Roles**: every thread has a role, publisher or module, set at its entry and read by the C allocator, the Rust allocation routing and `Shared`, worker threads included. Today a thread in `tls_mode` 0 still sends C `malloc` to the publisher's private slab whenever `priv_base` is set (`allocator.c:747-753`), `join_fresh_heap` sets mode 1 (`:719`), and `Shared::deref_mut` chooses between publisher and reader behaviour by the process-wide `ZYGOTE_MODE` (`shared.rs:5,419`). Under threads it is the thread's role: only the publisher writes the publish arena or copies on epoch; a module thread allocates from its own heap and never from the publisher's slabs.
+- **Generation**: a sealed publish epoch, sealed at each dispatch (`seal_zygote_for_fork`, `recovery.rs:367`, without the fork). M1's copy-on-epoch writes (`Shared::deref_mut`; the interners' `ensure_epoch`; `pub_layers` promotion) keep every later publisher write off storage reachable at a sealed generation, so M1's count 1 (zero publisher writes to published bytes) is a correctness condition under threads. Batching dispatches into one seal is valid only for identical published state, and is not in the first slice.
+- **Dispatch record**: built by the publisher, which registers and pins its generation before queueing it. It holds what a fork carries today (`checkpoint.rs:1698-1740`, `driver.rs:698-745`):
+  - the roots;
+  - the generation's visible imports;
+  - the kernel session and its catch-up list;
+  - the module's identity.
+
+  Nothing of the old per-lane process setup is repeated: `set_env_var`, the stderr `dup2` and `IN_LANE` (`recovery.rs:549-569`) would change every sibling. A module's log and outputs are its record's.
+- **Snapshot and shells**: the record's snapshot is a typed, sealed value that crosses threads (`Send`): the addresses of the sealed parts of the 14 structures a lane rewrites after its fork today (`driver.rs:713-727`). Those are `cx.e`, `cx.e.m`, `info`, `xcache`, `env`, `modules`, `export`, `ps` with its rebox, tokens, hygiene, `stx_tmpl`, `lean_meta`, `artifacts`, `held` and `renamed`.
+
+  The snapshot holds only `&'static` sealed data and no `Rc`. The module thread builds its own shells from it, on its own thread, with empty private deltas and counted handles of its own. Because `Shared<T>` has `Live(Rc<T>)`, a publisher-side `view(&self) -> Self` would guarantee nothing, so there is none.
+- **Reclamation**: none in the first slice; M1's `mem::forget` stands. When it comes, a reader watermark is necessary and not sufficient, since generation g+1 can still reference a chunk allocated in g:
+  - Storage is retired only as whole storage that no publisher root, current root or future root can reach.
+  - It is then reclaimed only once every pin older than its retirement is released.
+  - Everything that keeps an address holds the pin of its generation or owns its data: queued jobs, parked workers, callbacks, pending writes and results, identity caches. `Identity::Frozen` compares addresses and assumes one is never reused (`shared.rs:388-401`).
+  - `pub_release_pages` (`MADV_DONTNEED` plus `PROT_NONE`) cannot be applied to storage any reader may still reach in one address space.
+  - Its test is a queued reader pinned at g, plus a newer snapshot that keeps one child of g's layer.
+- **Read-only debug mode**: every sealed published byte is mapped `PROT_READ` for every thread, the publisher included. That covers both the publish arena and the storage published before it existed: the runtime roots frozen before `allocator::freeze_base` (`checkpoint.rs:785-807`). Mutable tails sit on pages apart from published bytes, or are checked at the writer. The nightly keeps the mode (plan risk 2).
 
 ## 3. Module threads
 
-- **Runtime**: one `Rt` per module thread, made as M2c's compiler worker makes one (`Meta::from_initialized_images`, `lean_meta/compiler_worker.rs`): it shares the images, the initialized constants and the imports directory, and has its own stacks and extension tables. The thread's small-object allocator is its own (`obj::FREE`, `allocator::join_fresh_heap`). Lean tasks stay fibers on the module's thread (`lean-rt/src/tasks/mod.rs`).
-- **Overlay for the base's mutable cells**: `LANE_OVERLAY` (`obj.rs:372`), a process-wide `OnceLock` set by `after_fork`, becomes a field of the module's runtime, reached through the runtime pointer and shared by the module's blocking workers. Admission changes from `rc == 0` to cells inside the frozen base's ranges (risk 12): a cell a module thread made and made persistent is its own.
-- **Thread-locals** (`ideas/m1-statics-tls.md`): the 72 module-local entries are per thread already when a thread runs one module at a time, and are reset at a module's start. The build configuration and published caches that reach lanes only through the main thread's TLS today (`IMPORTS`, `RECORDS`, `TOOLCHAIN`, `REGION_HEADERS`, `TOKENS`, `QUOT`, …) become process-wide values, set before the first dispatch and immutable after it, or published layers where the publisher adds to them. The fork-only statics retire.
-- **Allocator routing**: module threads allocate from the ordinary heap (`tls_mode` 0). Only the publisher allocates in the publish arena. The private arena's `MADV_DONTFORK` and the lane arena go with the forks.
+- **One thread per module** in the first slice, fresh, under the cap. A reused thread would have to show the same task and thread-local teardown as a new one, including after a failed module followed by another. A failure ends its module's thread and its scope, not the process.
+- **Runtime**: one `Rt` per module thread, bootstrapped as M2c's compiler worker is (`Meta::from_initialized_images`, `lean_meta/compiler_worker.rs`). That bootstrap shares only the imported directory's prefix (`interp.rs:1892-1905,1927`). The module's runtime also needs, at its record's generation:
+  - the built modules' declarations;
+  - their registration order;
+  - the learned functions;
+  - the per-runtime identifiers.
+
+  Each comes from the snapshot or is rebuilt from it in the same order a lane sees today. Spelling this out per item is the first piece of work, before any thread runs a module.
+- **Overlay for the base's mutable cells**: `LANE_OVERLAY` (`obj.rs:372`), a process-wide `OnceLock` set by `after_fork`, becomes the module's. It is reached through the module context, which native and interpreted access share, and the module's blocking workers use it too. Admission follows published ownership for the module's snapshot:
+  - That includes the heap objects made persistent before the arena existed and the `ConstShared` cells (`interp.rs:1927-1944`).
+  - Neither a publish-arena range nor `rc == 0` alone decides it.
+  - A cell a module made and made persistent is the module's own.
+  - The raw handles held as overlay values are released when the module drains (`obj.rs:430-442`).
+
+  Tests:
+  - the initialized Batteries `ST.Ref` the compiler-worker test shares (`env/compiler.rs:619-636`) and an inherited thunk, with their addresses and owners verified;
+  - two concurrent modules see independent changes;
+  - a module's worker sees its owner's change;
+  - a module-created persistent cell stays local.
+- **Thread-locals** (`ideas/m1-statics-tls.md`): the module-local entries are fresh in a fresh thread. Configuration fixed before the first dispatch (`IMPORTS`, `TOOLCHAIN`, `REGION_HEADERS`, …) becomes process-wide and immutable. What the publisher adds to (`RECORDS`, `TOKENS`, …) becomes published layers in the snapshot. Not everything moves: hygiene's `QUOT` holds a fresh macro scope and an `Rc<Cell<u64>>` and is reset on a lane's entry today (`hygiene.rs:36-66`), so it stays module-local and starts from the snapshot. The fork-only statics retire.
 
 ## 4. The pool
 
-- One build-wide pool of `cores` tokens. A running module thread holds one. A blocking worker (`tasks/blocking.rs:170`) takes one or runs inline on its module thread when none is free, so a module can always progress. M2c's compiler workers draw from the same pool later.
-- Scheduling is today's: the publisher picks the next module by `Lane::best` priority among ready ones and hands it to an idle module thread when memory admits it (`admits_another`).
+- `cores` permits for CPU work: a running module thread holds one. M2c's compiler workers draw from it later.
+- Blocking I/O takes no permit, and the event loop's progress never waits for one. Running a blocking job inline for lack of a permit could deadlock: at one permit a pipe read can wait for a sibling fiber on the same thread to write (`blocking.rs:162-180`; `io.rs:40,931` cover stream I/O and process waits).
+- Blocking jobs are scoped per module, where `ACTIVE_BLOCKING_WORKERS` and the detached workers are process-wide today. A module's end, cancellation or unwind drains its own.
+- Tested at one permit and with every permit held.
+- Admission: the publisher picks by `Lane::best` among ready modules. Today's 1.5 GiB (`recovery.rs:885-898`) is an initial cap on the count, not a reservation per dispatch (`admits_another`, `checkpoint.rs:1804-1818`). The threads' estimate stays provisional until measured, and counts queued result bytes and retired generations. The writer is never starved of the memory to drain.
 
 ## 5. A module's end
 
-- **Handoff, not round trip**: today a lane serializes the module to the store and the zygote reads it back whole (`Zygote::install`, `checkpoint.rs:935`, through `restore_artifact_with_trust`), with learned functions and parser reports in files (`absorb_learned`, `absorb_parser_reports`). Under threads the module thread passes an owned result to the publisher: the artifact's sections in memory plus learned functions and parser reports. The publisher installs from those bytes with the same restore code, so a thread-built module enters the base as a lane-built one does, and the background writer writes the same bytes to the store.
+- **Install from the module's own bytes**: the module thread writes its artifact as a lane does, and the publisher installs it with the unchanged restore (`Zygote::install`, `checkpoint.rs:935`, `restore_artifact_with_trust`). Learned functions and parser reports go through the same files. A thread-built module enters the base as a lane-built one does.
 - **Lean objects** entering the base are made persistent by the publisher after the module's thread has ended, so the freeze walk meets no live concurrent count (`freeze_persistent`, `obj.rs:3171`).
-- Later, once hashes hold: installing from the module's own structures instead of decoding its bytes.
+- **Later, the background writer**, with two states kept apart:
+  - *ready* for import in this process: the publisher may install from the owned bytes;
+  - *durably committed* for a restart: the status row is written only after the complete artifact and the kernel's acceptance.
+
+  A retry is idempotent, the writer is joined and drained before the build ends, and its errors surface as the module's.
 
 ## 6. Restages
 
-- Simp and instance restages stop forking helpers (`restage_simp`, `restage_inst`). The publisher merges the overlay layers into a new published layer between dispatches.
+- No process forks a helper once module threads run: `fork` requires a quiescent process (`recovery.rs:396-405`). Simp and instance restages (`restage_simp`, `restage_inst`, from install at `checkpoint.rs:1034-1035,1241-1264`) fork today. Under threads the publisher merges the overlay layers into a new published layer between dispatches; until that merge exists, the deltas stay unmerged.
 - The kernel restage stays inside the kernel process, triggered by its replay volume as today (`restage_kernel`, `poll_restages`).
 
 ## 7. The first slice
 
-1. `LEAP_BUILD_THREADS=N`. The publisher is today's zygote loop, and dispatch replaces the fork closure. The 14 views, the overlay per runtime and the shared configuration are in. The disk round trip stays, with install unchanged, to bound the change. Nothing is reclaimed.
-2. On CompPoly (466 modules), then the ContDiff.Basic closure (2,059 modules), both from source:
-   - artifact hashes equal to the lanes build's, and between 1 and 8 threads;
-   - the read-only-base debug mode clean;
-   - wall, peak memory and kernel share recorded.
-3. Then, each with the same checks:
-   - the in-memory handoff and background writer;
+1. **Runtime bootstrap.** Spell out, item by item, how the record's generation reaches a module runtime: declarations, registration order, learned functions, identifiers. Test it on one module against a lane-built one.
+2. **`LEAP_BUILD_THREADS=N`.**
+   - The publisher is today's zygote loop, with dispatch records in place of forks.
+   - In: thread roles; the sealed snapshot with module-side shells; the module overlay with ownership admission; shared configuration with module-local `QUOT`; a fresh thread per module under the cap; per-module blocking jobs.
+   - Unchanged: the disk round trip and the install.
+   - Simp and instance restages are off with their deltas unmerged, so nothing forks after the first module thread starts. Nothing is reclaimed.
+3. **Checks**, on CompPoly (466 modules), then the ContDiff.Basic closure (2,059 modules), from source:
+   - Between lanes and threads, and between 1 and 8 threads: artifact hashes, ordered messages, per-declaration heartbeats, and acceptance by leap's own kernel.
+   - The read-only debug mode clean.
+   - The overlay and blocking tests above.
+   - A run that crosses a restage threshold, a saturated pool, and a cancelled module.
+   - Wall, peak memory and kernel share recorded.
+4. **Then**, each with the same checks:
+   - the background writer and in-memory install;
    - the supervisor;
-   - pool tokens for blocking workers;
    - restages by layer merge;
-   - reclamation behind the reader table;
+   - reclamation behind pins with its test;
    - full Mathlib three times.
-
-## 8. For review
-
-- **Seal per dispatch.** It costs a sealed tail per dispatch (memory rule 3), as a fork does. The alternative is to seal per batch of dispatches.
-- **Overlay admission.** Admitting cells by base range is stricter than `rc == 0`. Does any cell a lane writes today lie outside the base and still need the overlay?
-- **Restore path.** Is decoding the module's own bytes an acceptable first install, as the one path that is known to give lane-equal artifacts?
-- **Memory admission.** The pool's admission keeps today's rule (1 GiB margin, `LANE_MEMORY` 1.5 GiB) until threads' own memory is measured.
