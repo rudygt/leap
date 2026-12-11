@@ -2418,7 +2418,7 @@ impl<C: Core> Meta<C> {
                 if fs[..build_entries].contains(f) {
                     continue;
                 }
-            } else if visible.as_ref().is_some_and(|v| !v.get(module).is_some_and(|&public| public || *exported)) {
+            } else if visible.as_ref().is_some_and(|v| !v.get(*module).is_some_and(|public| public || *exported)) {
                 continue;
             }
             fs.push(*f);

@@ -186,7 +186,7 @@ pub(super) struct View {
     initial: Shared<rustc_hash::FxHashSet<usize>>,
     replay_local: Shared<rustc_hash::FxHashSet<usize>>,
     record_module: Option<(Name, String)>,
-    visible: Option<crate::shared::Shared<FxHashMap<usize, bool>>>,
+    visible: Option<crate::shared::Shared<ImageView>>,
     module_error: Option<String>,
     project: crate::shared::Shared<Vec<(ModuleId, bool)>>,
     carried: Shared<rustc_hash::FxHashSet<usize>>,
@@ -258,7 +258,7 @@ impl View {
     }
     /// Whether the current extension states (`swap_extensions`) are this view's, captured and not changed since.
     pub(super) fn extensions_current(&self, exts: &Exts) -> bool {
-        let same = |a: &Option<Shared<FxHashMap<usize, bool>>>, b: &Option<Shared<FxHashMap<usize, bool>>>| match (a, b) {
+        let same = |a: &Option<Shared<ImageView>>, b: &Option<Shared<ImageView>>| match (a, b) {
             (Some(a), Some(b)) => Shared::ptr_eq(a, b),
             (a, b) => a.is_none() && b.is_none(),
         };
@@ -275,7 +275,7 @@ impl View {
     }
     /// Whether the current view is this one, captured and not changed since.
     pub(super) fn is_current(&self, exts: &Exts) -> bool {
-        let same = |a: &Option<Shared<FxHashMap<usize, bool>>>, b: &Option<Shared<FxHashMap<usize, bool>>>| match (a, b) {
+        let same = |a: &Option<Shared<ImageView>>, b: &Option<Shared<ImageView>>| match (a, b) {
             (Some(a), Some(b)) => Shared::ptr_eq(a, b),
             (a, b) => a.is_none() && b.is_none(),
         };
@@ -662,7 +662,11 @@ fn freeze_kernel<C: Core>(rt: &mut Rt<H<C>>, kenv: Ref<'_>, template: State) -> 
 /// the constants epoch of `env`: the registry holds it weakly, so the caller keeps it until an environment does.
 fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: bool, template: State) -> R<CtxRef> {
     let keep_in_pub = crate::shared::in_zygote_mode() && leap_sys::allocator::zygote_routing();
-    ensure_import_layers(rt);
+    // A lane reuses its view's import layers for the contexts it freezes. The zygote freezes contexts of every module
+    // it installs, whose views its lanes rarely enter: their layers are made when an extension state is first read.
+    if !crate::shared::in_zygote_mode() {
+        ensure_import_layers(rt);
+    }
     let module = rt.elab().module;
     let native = {
         let _shared = keep_in_pub.then(leap_sys::allocator::enter_zygote_shared);
@@ -714,8 +718,8 @@ fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: boo
             let mut changed_visible = false;
             if let Some(image) = is_image {
                 if let Some(visible) = &mut view.visible {
-                    if visible.contains_key(&image) {
-                        visible.remove(&image);
+                    if visible.contains(image) {
+                        visible.remove(image);
                         changed_visible = true;
                     }
                 }

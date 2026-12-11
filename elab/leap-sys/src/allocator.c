@@ -14,6 +14,7 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <unwind.h>
 
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
@@ -24,6 +25,7 @@
 #endif
 
 extern void leap_ww_retire_range(uintptr_t start, size_t len);
+void* leap_allocator_pub_alloc(size_t size, size_t align);
 
 void leap_configure_build_allocator(void) {
     mi_option_set(mi_option_purge_delay, 1);
@@ -87,6 +89,9 @@ typedef struct {
     CensusRelRange* census_rel;
     size_t census_rel_count;
     size_t census_rel_cap;
+    // Diagnostic allocation-site sampling of the publish arena (`LEAP_PUB_SAMPLE=<bytes>`).
+    size_t sample_every;
+    size_t sample_acc;
     uint8_t chunk_tag[SLAB_MAX_CHUNKS];
 } SlabState;
 
@@ -368,6 +373,13 @@ void leap_allocator_prepare_publish_arena(void) {
             st->pub_epoch_start = lo;
             st->pub_collapsed = lo;
             st->publish_epoch = 0;
+            const char* sample = getenv("LEAP_PUB_SAMPLE");
+            if (sample != NULL) {
+                st->sample_every = (size_t)strtoull(sample, NULL, 10);
+                char line[64];
+                int n = snprintf(line, sizeof line, "[pub-sample-anchor] %lx\n", (unsigned long)(uintptr_t)&leap_allocator_pub_alloc);
+                (void)!write(2, line, (size_t)n);
+            }
             if (getenv("LEAP_PUB_CENSUS") != NULL) {
                 const size_t cap = 32ULL * 1024 * 1024;
                 void* log_mem = mmap(NULL, cap * sizeof(CensusAlloc), PROT_READ | PROT_WRITE,
@@ -391,6 +403,48 @@ void leap_allocator_prepare_publish_arena(void) {
         }
         return;
     }
+}
+
+typedef struct {
+    char* out;
+    size_t len;
+    size_t cap;
+    int depth;
+} PubSampleWalk;
+
+static void pub_sample_hex(PubSampleWalk* w, uintptr_t v) {
+    char tmp[17];
+    int n = 0;
+    do { tmp[n++] = "0123456789abcdef"[v & 15]; v >>= 4; } while (v != 0);
+    if (w->len + (size_t)n + 1 >= w->cap) return;
+    w->out[w->len++] = ' ';
+    while (n > 0) w->out[w->len++] = tmp[--n];
+}
+
+static _Unwind_Reason_Code pub_sample_frame(struct _Unwind_Context* ctx, void* arg) {
+    PubSampleWalk* w = (PubSampleWalk*)arg;
+    if (w->depth++ >= 40) return _URC_END_OF_STACK;
+    pub_sample_hex(w, (uintptr_t)_Unwind_GetIP(ctx));
+    return _URC_NO_REASON;
+}
+
+// One stderr line per `sample_every` bytes published: the owner, the bytes it stands for and the return addresses.
+static void pub_sample(SlabState* st, size_t size) {
+    st->sample_acc += size;
+    if (st->sample_acc < st->sample_every) return;
+    size_t bytes = st->sample_acc;
+    st->sample_acc = 0;
+    char line[1024];
+    PubSampleWalk w = { line, 0, sizeof line, 0 };
+    const char* head = "[pub-sample]";
+    while (*head) line[w.len++] = *head++;
+    pub_sample_hex(&w, st->pub_owner);
+    pub_sample_hex(&w, bytes);
+    line[w.len++] = ' ';
+    line[w.len++] = '|';
+    _Unwind_Backtrace(pub_sample_frame, &w);
+    line[w.len++] = '\n';
+    (void)!write(2, line, w.len);
 }
 
 void* leap_allocator_pub_alloc(size_t size, size_t align) {
@@ -436,6 +490,9 @@ void* leap_allocator_pub_alloc(size_t size, size_t align) {
     }
     st->pub_cursor = next;
     st->pub_payload_bytes += size;
+    if (__builtin_expect(st->sample_every != 0, 0)) {
+        pub_sample(st, size);
+    }
     if (__builtin_expect(st->census_enabled, 0)) {
         if (st->census_count < st->census_cap) {
             CensusAlloc* e = &st->census_log[st->census_count++];

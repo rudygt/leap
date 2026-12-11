@@ -458,7 +458,7 @@ pub(in crate::elab::lean_meta) fn warm_image_parser_decodes<C: Core>(rt: &mut Rt
     let visible = rt.host.exts.visible.clone();
     let mut todo: Vec<(usize, bool)> = Vec::new();
     for &m in table.present() {
-        let Some(priv_vis) = visible.as_ref().and_then(|v| v.get(&m).copied()) else {
+        let Some(priv_vis) = visible.as_ref().and_then(|v| v.get(m)) else {
             continue;
         };
         for &private in if priv_vis { &[false, true][..] } else { &[false][..] } {
@@ -560,7 +560,7 @@ fn warm_image_keyed_decodes<C: Core>(rt: &mut Rt<H<C>>) -> R<()> {
         let table = image_entry_table(rt, &ext_name)?;
         let mut todo: Vec<(usize, bool)> = Vec::new();
         for &m in table.present() {
-            let Some(priv_vis) = visible.as_ref().and_then(|v| v.get(&m).copied()) else {
+            let Some(priv_vis) = visible.as_ref().and_then(|v| v.get(m)) else {
                 continue;
             };
             for &private in if priv_vis { &[false, true][..] } else { &[false][..] } {
