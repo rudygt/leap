@@ -65,8 +65,8 @@ mod proof_runtime;
 mod compile_job;
 pub(crate) use compile_job::{Done as CompileDone, FatalCompileError, Job as CompileJob, LoggedCompileError,
     WorkerTransport as CompileWorkerTransport,
-    after_command_messages as compile_after_command_messages, at_command as compile_at_command, flush as compile_flush,
-    note_command_meta as compile_note_command, report as compile_report, set_worker as set_compile_worker,
+    after_command_messages as compile_after_command_messages, at_command as compile_at_command, flush as compile_flush, flush_into_command_messages as compile_flush_mid_command,
+    note_command_meta as compile_note_command, note_handler as compile_note_handler, report as compile_report, set_worker as set_compile_worker,
     set_worker_known_fns as set_compile_worker_known_fns, take_fatal_error as compile_take_fatal_error,
     take_logged_errors as compile_take_logged_errors};
 pub(in crate::elab) use compile_job::enter_discarded_environment as compile_enter_discarded;
@@ -642,8 +642,10 @@ impl<C: Core> Host for MetaHost<C> {
             if !isolated && rt.host.in_frontend_linters == 0 {
                 compile_job::on_heartbeat_read(rt);
             }
+            rt.elab().m.io_set_heartbeats(n);
+        } else {
+            lean_rt::obj::set_heartbeats(n);
         }
-        Self::set_heartbeats(rt, n);
     }
     fn task_begin(rt: &mut Rt<Self>, isolated: bool) {
         if !rt.host.has_elab() {
@@ -914,7 +916,11 @@ fn shift_records_log(records: &mut Records, shifts: &[(usize, usize)]) {
                 }
             }
             log.last_by_bucket = buckets;
-            log.key = RecordKey { count: log.entries.len(), revision: rev.max(log.last) };
+            let fresh_rev = next_record_revision().max(rev).max(log.last);
+            if fresh_rev > RECORD_REVISION.get() {
+                RECORD_REVISION.set(fresh_rev);
+            }
+            log.key = RecordKey { count: log.entries.len(), revision: fresh_rev };
         }
     }
 }
@@ -989,21 +995,32 @@ pub(in crate::elab) fn restore_environment<C: Core>(saved: &EnvironmentCheckpoin
             touched_modules.insert(module);
         }
     }
-    if !touched_modules.is_empty() {
-        let rev = RECORD_REVISION.get();
-        for module in touched_modules {
-            if let Some(log) = restored_records.get_mut(&module) {
-                let next_rev = rev.max(log.last);
-                if next_rev > rev {
-                    RECORD_REVISION.set(next_rev);
+    // Issue a strictly fresh RecordKey revision for every module whose log changed on restore (worker records
+    // reinserted, speculative records removed, or restoring a different same-length saved log) so `pinned_catch_ups`
+    // can never collide across restores without an intervening append.
+    RECORDS.with(|r| {
+        let current = r.borrow();
+        for (module, log) in restored_records.iter_mut() {
+            let changed = touched_modules.contains(module)
+                || current.get(module).is_none_or(|cur| {
+                    cur.entries.len() != log.entries.len()
+                        || cur.entries.iter().zip(log.entries.iter()).any(|(a, b)| {
+                            a.id != b.id || !std::rc::Rc::ptr_eq(a, b)
+                        })
+                });
+            if changed {
+                let fresh_rev = next_record_revision().max(log.last);
+                if fresh_rev > RECORD_REVISION.get() {
+                    RECORD_REVISION.set(fresh_rev);
                 }
-                log.key = RecordKey { count: log.entries.len(), revision: next_rev };
+                log.key = RecordKey { count: log.entries.len(), revision: fresh_rev };
             }
         }
-    }
+    });
     RECORDS.with(|r| r.replace(restored_records));
     let Some(m) = &mut entered else { return };
     env::restore_checkpoint(&mut m.rt.host.exts, shifted_saved_view.as_ref());
+    env::clear_pinned_catch_ups(&mut m.rt.host.exts);
     if let Some(first) = removed.iter().map(|l| l.id as usize).min() {
         env::rewind_versions(&mut m.rt.host.exts, first);
     }
@@ -1278,6 +1295,34 @@ pub fn drop_records(module: &str) {
 
 pub(in crate::elab::lean_meta) fn clear_record_shifts() {
     RECORD_SHIFTS.with(|s| s.borrow_mut().clear());
+}
+
+pub(in crate::elab::lean_meta) fn record_shift_len() -> usize {
+    RECORD_SHIFTS.with(|s| s.borrow().len())
+}
+
+pub(in crate::elab::lean_meta) fn record_shifts_since(since: usize) -> Vec<(usize, usize)> {
+    RECORD_SHIFTS.with(|s| {
+        let s = s.borrow();
+        if since < s.len() { s[since..].to_vec() } else { Vec::new() }
+    })
+}
+
+pub(in crate::elab::lean_meta) fn shift_record_id_since(mut id: usize, since: usize) -> usize {
+    if id == usize::MAX {
+        return id;
+    }
+    RECORD_SHIFTS.with(|s| {
+        let s = s.borrow();
+        if since < s.len() {
+            for &(from_id, shift) in &s[since..] {
+                if id >= from_id {
+                    id += shift;
+                }
+            }
+        }
+    });
+    id
 }
 
 #[cfg(test)]

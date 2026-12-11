@@ -1085,6 +1085,19 @@ pub struct Heartbeats {
     /// what is left of them below a heartbeat.
     units: u64,
     remainder: u64,
+    /// Set by `io_set_heartbeats` during an offloaded compile job so explicit `IO.setNumHeartbeats` resets inside a
+    /// custom compiler pass propagate back to the command thread instead of being lost in a saturating delta.
+    io_set_in_compile: bool,
+}
+
+/// Heartbeat outcome returned by a compiler worker job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompileHeartbeats {
+    /// Normal compile without an explicit `IO.setNumHeartbeats`: exact net work in beats + thousandths remainder.
+    Delta { beats: u64, remainder: u64 },
+    /// A custom compiler pass explicitly called `IO.setNumHeartbeats` during the job: final worker counter and
+    /// thousandths remainder after the reset and any subsequent work in the job.
+    Reset { end: u64, remainder: u64 },
 }
 
 /// Where the count stood when import work began ([`Meta::import_work_begin`]).
@@ -3743,7 +3756,7 @@ impl Meta {
             mvars_to_abstract: Vec::new(),
             cfg: self.cfg,
             opts: self.opts,
-            hb: Heartbeats { core_init: self.hb.core_init, synth_init: self.hb.synth_init, timeout: None, units: crate::units::cost(), remainder: 0 },
+            hb: Heartbeats { core_init: self.hb.core_init, synth_init: self.hb.synth_init, timeout: None, units: crate::units::cost(), remainder: 0, io_set_in_compile: false },
             defeq_depth: self.defeq_depth,
             recursion_depth: self.recursion_depth,
             track: self.track,

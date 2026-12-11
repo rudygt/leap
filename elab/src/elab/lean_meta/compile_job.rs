@@ -137,6 +137,7 @@ pub(crate) struct LoggedCompileError {
     pub(crate) line: usize,
     pub(crate) kind: Option<String>,
     pub(crate) errors: Vec<String>,
+    pub(crate) in_handler: bool,
 }
 
 /// A fatal worker/commit failure with the source position of the job that failed, preserved so the driver can pick
@@ -147,6 +148,7 @@ pub(crate) struct FatalCompileError {
     pub(crate) line: usize,
     pub(crate) kind: Option<String>,
     pub(crate) reason: String,
+    pub(crate) in_handler: bool,
 }
 
 /// A compile the command thread sends.
@@ -171,6 +173,7 @@ pub(crate) struct Job {
     suppress_elab_errors: bool,
     /// Heartbeats already spent by this command before compilation, and its `maxHeartbeats * 1000` limit.
     hb_now: u64,
+    hb_rem: u64,
     hb_core_init: u64,
     hb_max: u64,
     /// When true, compute post-commit structural digests of every changed extension state and its export entries.
@@ -191,8 +194,8 @@ pub(crate) struct Done {
     messages: Vec<WireMessage>,
     /// Non-message errors from `take_command_messages` (e.g. snapshot task failures).
     extra_errors: Vec<String>,
-    /// Deterministic heartbeats spent compiling on the worker.
-    heartbeats: u64,
+    /// Deterministic heartbeat outcome of compiling on the worker (net delta or explicit pass reset).
+    heartbeats: crate::meta::CompileHeartbeats,
     /// Optional `(ext_index, blake3_digest)` of each changed extension's post-state and ordered export entries.
     post_digests: Vec<(usize, [u8; 32])>,
     /// The worker's time for the job, installing the module's additions included.
@@ -226,9 +229,11 @@ struct Pending {
     message_slot: Option<usize>,
     has_inlines: bool,
     has_impls: bool,
+    hb_from: (u64, u64),
     command: usize,
     cmd_line: usize,
     cmd_kind: Option<String>,
+    in_handler: bool,
     row: usize,
 }
 
@@ -245,6 +250,7 @@ struct Taken {
     command: usize,
     cmd_line: usize,
     cmd_kind: Option<String>,
+    in_handler: bool,
 }
 
 /// A job's timing: its names; capture, wait and commit seconds; the worker's seconds; and from sending to commit.
@@ -337,6 +343,7 @@ struct Queue {
     command: usize,
     cmd_line: usize,
     cmd_kind: Option<String>,
+    in_handler: bool,
     rows: Vec<Row>,
     /// Records or messages taken after their command.
     late: usize,
@@ -371,23 +378,32 @@ pub(crate) fn note_command_meta(command: usize, line: usize, kind: Option<&str>)
         q.command = command;
         q.cmd_line = line;
         q.cmd_kind = kind.map(str::to_owned);
+        q.in_handler = false;
     });
 }
 
+/// Record whether the current sub-command in `todo` is a deriving handler's generated command.
+pub(crate) fn note_handler(in_handler: bool) {
+    QUEUE.with(|q| q.borrow_mut().in_handler = in_handler);
+}
+
 /// Called right after command `command`'s own `command_logged_errors()` finishes: stamp the serial line position in
-/// `e.module_messages` where any pending or taken compile jobs from `command` must splice their messages.
-pub(crate) fn after_command_messages<C: Core>(e: &Elab<C>, command: usize) {
+/// `e.module_messages` where any pending or taken compile jobs from `command` must splice their messages, and stamp
+/// whether the finalizing command was a deriving handler's command (matching serial's `last_handler` classification).
+pub(crate) fn after_command_messages<C: Core>(e: &Elab<C>, command: usize, in_handler: bool) {
     let slot = e.module_messages.len();
     QUEUE.with(|q| {
         let mut q = q.borrow_mut();
         for p in q.pending.iter_mut() {
             if p.command == command && p.message_slot.is_none() {
                 p.message_slot = Some(slot);
+                p.in_handler |= in_handler;
             }
         }
         for t in q.taken.iter_mut() {
             if t.command == command && t.message_slot.is_none() {
                 t.message_slot = Some(slot);
+                t.in_handler |= in_handler;
             }
         }
     });
@@ -527,7 +543,7 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
     let t0 = Instant::now();
     // Reserve a dedicated stride-aligned revision slot for this job so consecutive jobs never contend for one gap.
     let from_rev = super::alloc_compile_record_slot();
-    let (hb_now, hb_core_init, hb_max) = e.m.compile_heartbeat_budget();
+    let (hb_now, hb_rem, hb_core_init, hb_max) = e.m.compile_heartbeat_budget();
     let verify_states = std::env::var_os("LEAP_VERIFY_COMPILE_COMMIT").is_some();
     let capture_hb_mark = e.m.import_work_begin();
     let capture_res = (|| -> R<_> {
@@ -733,6 +749,7 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
         reference: BranchSyntax::capture(e.get_ref(), st, &e.file_text),
         suppress_elab_errors: e.suppress_elab_errors,
         hb_now,
+        hb_rem,
         hb_core_init,
         hb_max,
         verify_states,
@@ -747,11 +764,13 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
         let command = q.command;
         let cmd_line = q.cmd_line;
         let cmd_kind = q.cmd_kind.clone();
+        let in_handler = q.in_handler;
         let row = q.rows.len();
         q.rows.push(Row { names: label.join(","), command, capture: t0.elapsed().as_secs_f64(), sent: Some(Instant::now()), ..Row::default() });
         q.pending.push_back(Pending {
             reply, from, from_rev, from_scope_len, reads: FxHashSet::default(),
-            record_slot, message_slot: None, has_inlines, has_impls, command, cmd_line, cmd_kind, row,
+            record_slot, message_slot: None, has_inlines, has_impls, hb_from: (hb_now, hb_rem),
+            command, cmd_line, cmd_kind, in_handler, row,
         });
     });
     // A Lean-hosted command (such as `#guard_msgs in def ...`) inspects `st.messages` before returning to the driver.
@@ -866,6 +885,7 @@ fn commit_states<C: Core>(rt: &mut Rt<MetaHost<C>>, wait: bool) -> lean_rt::inte
                         line: p.cmd_line,
                         kind: p.cmd_kind.clone(),
                         reason: reason.to_owned(),
+                        in_handler: p.in_handler,
                     });
                 }
             });
@@ -1054,7 +1074,7 @@ fn commit_staged<C: Core>(
         if let Some(mark) = hb_mark.take() {
             elab.m.import_work_end(mark);
         }
-        elab.m.charge_compile_heartbeats(done.heartbeats, p.command == current_command);
+        elab.m.charge_compile_heartbeats(done.heartbeats, p.hb_from, p.command == current_command);
     }
     Ok(Taken {
         records: prepared_records,
@@ -1068,6 +1088,7 @@ fn commit_staged<C: Core>(
         command: p.command,
         cmd_line: p.cmd_line,
         cmd_kind: p.cmd_kind.clone(),
+        in_handler: p.in_handler,
     })
 }
 
@@ -1110,7 +1131,7 @@ pub(crate) fn flush(e: &mut Elab<NativeMeta>) -> R<()> {
 
 /// Like [`flush`], delivering any messages belonging to the currently active command directly into `e.messages`
 /// (used inside Lean-hosted commands like `#guard_msgs`).
-fn flush_into_command_messages(e: &mut Elab<NativeMeta>) -> R<()> {
+pub(crate) fn flush_into_command_messages(e: &mut Elab<NativeMeta>) -> R<()> {
     let deferred = check_deferred_error();
     let commit_res = if deferred.is_ok() && QUEUE.with(|q| !q.borrow().pending.is_empty()) {
         let mut meta = Meta::enter(e).ok_or_else(|| crate::meta::Ex::error("a compile without the meta layer"))?;
@@ -1223,6 +1244,7 @@ fn take_with_mode(e: &mut Elab<NativeMeta>, into_command_messages: bool) -> R<()
         let t_cmd = t.command;
         let cmd_line = t.cmd_line;
         let cmd_kind = t.cmd_kind.take();
+        let in_handler = t.in_handler;
         if t_cmd != command && !(records.is_empty() && console.is_empty() && messages.is_empty() && extra_errors.is_empty()) {
             QUEUE.with(|q| q.borrow_mut().late += 1);
         }
@@ -1305,6 +1327,7 @@ fn take_with_mode(e: &mut Elab<NativeMeta>, into_command_messages: bool) -> R<()
                         line: cmd_line,
                         kind: cmd_kind,
                         errors: errs,
+                        in_handler,
                     });
                 });
             }
@@ -1382,7 +1405,7 @@ impl Elab<NativeMeta> {
         QUEUE.with(|q| {
             q.borrow_mut().poisoned_reads = job.poisoned_exts.into_iter().collect();
         });
-        let hb_base = self.m.enter_compile_heartbeats(job.hb_now, job.hb_core_init, job.hb_max);
+        let hb_base = self.m.enter_compile_heartbeats(job.hb_now, job.hb_rem, job.hb_core_init, job.hb_max);
         let (records, carried) = saved_options.with(|| {
             env::carried_during(|| self.with_exporting(false, |me| me.lean_meta_compile_records(&groups, &inlines, &impls, false)))
         });
@@ -1515,31 +1538,74 @@ mod tests {
 
     #[test]
     fn prior_command_compile_heartbeats_do_not_penalize_later_command() {
+        use crate::meta::CompileHeartbeats;
         let original = lean_rt::obj::heartbeats();
         let mut el = elab();
         el.m.begin_heartbeats();
         let start = el.m.heartbeats();
-        el.m.charge_compile_heartbeats(50_000, false);
+        el.m.charge_compile_heartbeats(CompileHeartbeats::Delta { beats: 50_000, remainder: 0 }, (start, 0), false);
         assert_eq!(el.m.heartbeats(), start + 50_000);
         assert_eq!(el.m.hb_core_init(), start + 50_000);
-        let (now1, init1, _) = el.m.compile_heartbeat_budget();
-        assert_eq!(now1, start + 50_000);
-        assert_eq!(init1, start + 50_000);
-        assert_eq!(now1 - init1, 0);
+        let (now1, rem1, init1, _) = el.m.compile_heartbeat_budget();
+        assert_eq!((now1, rem1, init1), (start + 50_000, 0, start + 50_000));
 
-        el.m.charge_compile_heartbeats(7_500, true);
+        el.m.charge_compile_heartbeats(CompileHeartbeats::Delta { beats: 7_500, remainder: 0 }, (now1, rem1), true);
         assert_eq!(el.m.heartbeats(), start + 57_500);
         assert_eq!(el.m.hb_core_init(), start + 50_000);
-        let (now2, init2, _) = el.m.compile_heartbeat_budget();
-        assert_eq!(now2, start + 57_500);
-        assert_eq!(init2, start + 50_000);
+        let (now2, rem2, init2, _) = el.m.compile_heartbeat_budget();
+        assert_eq!((now2, rem2, init2), (start + 57_500, 0, start + 50_000));
         assert_eq!(now2 - init2, 7_500);
 
-        // Downward seeding on the worker must set the exact command-thread counter rather than clamping to worker_now.
-        let base = el.m.enter_compile_heartbeats(1_000, 900, 10_000);
-        assert_eq!(base, 1_000);
-        assert_eq!(el.m.heartbeats(), 1_000);
-        assert_eq!(el.m.hb_core_init(), 900);
+        // Fractional-unit carry across worker entry/leave/charge + tight maxHeartbeats boundary:
+        // Command has 700/1000 remainder; worker adds 500/1000 -> must carry into +1 beat with 200/1000 left,
+        // crossing a tight maxHeartbeats=1 (1000 beats) budget identically to serial!
+        el.m.set_heartbeats(10_000);
+        el.m.begin_heartbeats();
+        el.m.opts.max_heartbeats = 1; // 1000 beats budget
+        el.m.charge_compile_heartbeats(CompileHeartbeats::Delta { beats: 999, remainder: 700 }, (10_000, 0), true);
+        assert_eq!(el.m.heartbeats(), 10_999);
+        assert_eq!(el.m.hb_remainder(), 700);
+        assert!(!el.m.over_heartbeats_for_test(), "999.7 <= 1000 must still pass");
+        let (b_now, b_rem, b_init, b_max) = el.m.compile_heartbeat_budget();
+        assert_eq!((b_now, b_rem, b_init, b_max), (10_999, 700, 10_000, 1_000));
+        // Simulate worker on its own thread starting with exact remainder 700, doing 1 beat + 500/1000 -> 11_001.2 > 11_000!
+        let delta = std::thread::spawn(move || {
+            let mut worker_el = elab();
+            worker_el.m.opts.max_heartbeats = 1;
+            let wbase = worker_el.m.enter_compile_heartbeats(b_now, b_rem, b_init, b_max);
+            assert_eq!(worker_el.m.hb_remainder(), 700);
+            lean_rt::obj::add_heartbeats(1); // 11_000.7
+            worker_el.m.set_hb_remainder_for_test(200); // simulate +500/1000 rolling 700+500 = +1 beat, rem 200
+            lean_rt::obj::add_heartbeats(1); // 11_001.2
+            assert!(worker_el.m.over_heartbeats_for_test(), "1001.2 > 1000 must time out on worker");
+            worker_el.m.leave_compile_heartbeats(wbase)
+        }).join().unwrap();
+        assert_eq!(delta, CompileHeartbeats::Delta { beats: 1, remainder: 500 });
+        // Charging (1, 500) back onto command thread (10_999, 700) must land at exact (11_001, 200) and time out!
+        el.m.charge_compile_heartbeats(delta, (b_now, b_rem), true);
+        assert_eq!(el.m.heartbeats(), 11_001);
+        assert_eq!(el.m.hb_remainder(), 200);
+        assert!(el.m.over_heartbeats_for_test(), "charged 1001.2 > 1000 must time out on parent");
+
+        // Downward IO.setNumHeartbeats inside a custom pass must propagate back to the command thread as Reset.
+        let reset_charge = std::thread::spawn(|| {
+            let mut w2 = elab();
+            let wbase2 = w2.m.enter_compile_heartbeats(50_000_000, 400, 50_000_000, 200_000);
+            w2.m.io_set_heartbeats(42_000);
+            lean_rt::obj::add_heartbeats(150);
+            w2.m.leave_compile_heartbeats(wbase2)
+        }).join().unwrap();
+        assert_eq!(reset_charge, CompileHeartbeats::Reset { end: 42_150, remainder: 0 });
+        // Command thread started at 50_000_000.400, then spent 30 beats in the next command before flushing:
+        el.m.set_heartbeats(50_000_000);
+        el.m.set_hb_remainder_for_test(400);
+        let from_reset = (50_000_000, 400);
+        el.m.begin_heartbeats();
+        lean_rt::obj::add_heartbeats(30); // next command's own work before flush
+        el.m.charge_compile_heartbeats(reset_charge, from_reset, false);
+        assert_eq!(el.m.heartbeats(), 42_180, "downward reset + next command's 30 beats must land at 42_180");
+        assert_eq!(el.m.heartbeats() - el.m.hb_core_init(), 30, "next command's own spent budget stays 30");
+
         lean_rt::obj::set_heartbeats(original);
     }
 
@@ -1666,9 +1732,11 @@ mod tests {
                         message_slot: None,
                         has_inlines: false,
                         has_impls: false,
+                        hb_from: (0, 0),
                         command: 0,
                         cmd_line: 1,
                         cmd_kind: None,
+                        in_handler: false,
                         row: 0,
                     }
                 };
@@ -1701,7 +1769,7 @@ mod tests {
                     console: Vec::new(),
                     messages: Vec::new(),
                     extra_errors: Vec::new(),
-                    heartbeats: 12_345,
+                    heartbeats: crate::meta::CompileHeartbeats::Delta { beats: 12_345, remainder: 0 },
                     post_digests: Vec::new(),
                     seconds: 0.0,
                 };
@@ -1721,7 +1789,7 @@ mod tests {
                     console: Vec::new(),
                     messages: Vec::new(),
                     extra_errors: Vec::new(),
-                    heartbeats: 12_345,
+                    heartbeats: crate::meta::CompileHeartbeats::Delta { beats: 12_345, remainder: 0 },
                     post_digests: Vec::new(),
                     seconds: 0.0,
                 };
@@ -1741,7 +1809,7 @@ mod tests {
                     console: Vec::new(),
                     messages: Vec::new(),
                     extra_errors: Vec::new(),
-                    heartbeats: 54_321,
+                    heartbeats: crate::meta::CompileHeartbeats::Delta { beats: 54_321, remainder: 0 },
                     post_digests: vec![(ext0, [0xAA; 32])],
                     seconds: 0.0,
                 };
@@ -1762,7 +1830,7 @@ mod tests {
                     console: Vec::new(),
                     messages: Vec::new(),
                     extra_errors: Vec::new(),
-                    heartbeats: 9_999,
+                    heartbeats: crate::meta::CompileHeartbeats::Delta { beats: 9_999, remainder: 0 },
                     post_digests: Vec::new(),
                     seconds: 0.0,
                 };
@@ -1909,7 +1977,7 @@ mod tests {
                         text: "earlier compile error on job 1".into(),
                     }],
                     extra_errors: Vec::new(),
-                    heartbeats: 0,
+                    heartbeats: crate::meta::CompileHeartbeats::Delta { beats: 0, remainder: 0 },
                     post_digests: Vec::new(),
                     seconds: 0.0,
                 })).unwrap();
@@ -1928,9 +1996,11 @@ mod tests {
                         message_slot: None,
                         has_inlines: false,
                         has_impls: false,
+                        hb_from: (0, 0),
                         command: 3,
                         cmd_line: 12,
                         cmd_kind: Some("Lean.Parser.Command.declaration".into()),
+                        in_handler: false,
                         row: 0,
                     });
                     q.pending.push_back(Pending {
@@ -1943,9 +2013,11 @@ mod tests {
                         message_slot: None,
                         has_inlines: false,
                         has_impls: false,
+                        hb_from: (0, 0),
                         command: 5,
                         cmd_line: 24,
                         cmd_kind: Some("Lean.Parser.Command.declaration".into()),
+                        in_handler: false,
                         row: 1,
                     });
                 });
@@ -1964,6 +2036,98 @@ mod tests {
             assert_eq!(fatal.line, 24);
             assert_eq!(fatal.kind.as_deref(), Some("Lean.Parser.Command.declaration"));
             assert!(fatal.reason.contains("worker fatal failure on job 2"));
+        }).unwrap().join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
+    fn overflow_shift_rewinds_live_runtime_version_and_issues_fresh_record_key() {
+        use crate::record::{Record, Tag, MODULE_LAYER};
+        std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| {
+            super::super::set_imports(&["Lean".into()]);
+            let mut el = elab();
+            let mod_name = el.m.st_ref().names.display(el.module).to_string();
+            super::super::drop_records(&mod_name);
+            set_worker(None);
+            let stride = 4usize;
+
+            // 1. Live runtime version sync + overflow shift + no duplicate replay + real restore_environment rollback.
+            let (v_obj, v, ext_idx, initial_state) = {
+                let mut meta = Meta::enter(&mut el).expect("meta image");
+                env::test_make_record_taking_version(&mut meta.rt).expect("live version")
+            };
+            let cp_before_spec = super::super::environment_checkpoint::<NativeMeta>();
+            // Log a speculative Tag::Namespace record AFTER reserved worker slot 4 (ceiling 8), at ID 13.
+            let spec_rec = (Record::Tag(Tag::Namespace, el.m.st().names.of("SpecNs")), MODULE_LAYER);
+            let (spec_ins, _) = super::super::splice_records_after_with_stride(mod_name.clone(), 12, &[spec_rec], stride);
+            assert_eq!(spec_ins.len(), 1);
+            let spec_old_id = spec_ins[0].id as usize;
+            assert_eq!(spec_old_id, 13);
+
+            // Sync live version `v`: takes record 13, mutates version's namespacesExt state, pushes VersionUndo{through:13}.
+            let (synced_state, earliest1, undo1) = {
+                let mut meta = Meta::enter(&mut el).expect("meta image");
+                env::test_sync_version_and_state(&mut meta.rt, v, ext_idx).expect("first sync")
+            };
+            assert_ne!(synced_state, initial_state, "sync_version must apply speculative record 13");
+            assert_eq!(earliest1, 13);
+            assert_eq!(undo1, Some(13));
+
+            // Overflow worker slot 4 (ceiling 8) with 10 records -> shifts record 13 by +shift (to 21)!
+            let batch1: Vec<_> = (0..10).map(|j| {
+                (Record::Tag(Tag::Namespace, el.m.st().names.of(&format!("WorkerNs_{j}"))), MODULE_LAYER)
+            }).collect();
+            let (ins1, sh1) = super::super::splice_records_after_with_stride(mod_name.clone(), 4, &batch1, stride);
+            let (old_ceil, shift) = sh1.expect("overflow must shift speculative record");
+            assert_eq!(old_ceil, 8);
+            assert_eq!(shift, 8);
+            QUEUE.with(|q| {
+                let mut q = q.borrow_mut();
+                for e in &ins1 { q.worker_record_ids.insert(e.id); }
+            });
+            {
+                let mut meta = Meta::enter(&mut el).expect("meta image");
+                env::shift_applied_after(&mut meta.rt, old_ceil, shift);
+            }
+
+            // Re-syncing `v` after the shift MUST NOT replay the moved speculative record at 21!
+            let (synced_again, earliest2, undo2) = {
+                let mut meta = Meta::enter(&mut el).expect("meta image");
+                env::test_sync_version_and_state(&mut meta.rt, v, ext_idx).expect("second sync")
+            };
+            assert_eq!(synced_again, synced_state, "moved speculative record at 21 must not replay twice");
+            assert_eq!(earliest2, 21, "version_records must track shifted revision 21");
+            assert_eq!(undo2, Some(21), "VersionUndo.through must track shifted revision 21");
+
+            // Roll back via real `restore_environment(&cp_before_spec, true)`:
+            // must remove shifted speculative record 21, keep worker records 5..14, AND rewind `v` back to initial_state!
+            super::super::restore_environment::<NativeMeta>(&cp_before_spec, true);
+            {
+                let meta = Meta::enter(&mut el).expect("meta image");
+                let restored_state = env::test_version_state(&meta.rt.host.exts, v, ext_idx);
+                assert_eq!(restored_state, initial_state, "restore_environment must rewind shifted speculative record on live version");
+            }
+            drop(v_obj);
+
+            // 2. Restoring two different same-length saved logs without an intervening append must yield distinct RecordKeys!
+            super::super::drop_records(&mod_name);
+            let rec_a = (Record::Tag(Tag::Namespace, el.m.st().names.of("SameLenA")), MODULE_LAYER);
+            let _ = super::super::splice_records_after_with_stride(mod_name.clone(), 0, &[rec_a], stride);
+            let cp_a = super::super::environment_checkpoint::<NativeMeta>();
+
+            super::super::drop_records(&mod_name);
+            let rec_b = (Record::Tag(Tag::Namespace, el.m.st().names.of("SameLenB")), MODULE_LAYER);
+            let _ = super::super::splice_records_after_with_stride(mod_name.clone(), 0, &[rec_b], stride);
+            let cp_b = super::super::environment_checkpoint::<NativeMeta>();
+
+            super::super::restore_environment::<NativeMeta>(&cp_a, true);
+            let key_a = super::super::record_log_key(&mod_name);
+            super::super::restore_environment::<NativeMeta>(&cp_b, true);
+            let key_b = super::super::record_log_key(&mod_name);
+            assert_eq!(key_a.0, 1);
+            assert_eq!(key_b.0, 1);
+            assert_ne!(key_a, key_b, "restoring two different same-length logs must issue distinct RecordKeys");
+            super::super::drop_records(&mod_name);
         }).unwrap().join().unwrap();
     }
 }

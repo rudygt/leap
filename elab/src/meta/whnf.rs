@@ -2047,13 +2047,29 @@ impl Meta {
         lean_rt::obj::heartbeats()
     }
 
-    /// `IO.setNumHeartbeats`: replace the counter and advance the native work-unit bookmark past any work prior to
-    /// the reset so unflushed units cannot leak past it.
+    /// Replace the counter and advance the native work-unit bookmark past any work prior to the reset so unflushed
+    /// units cannot leak past it (internal fiber restore).
     pub fn set_heartbeats(&mut self, n: u64) {
         lean_rt::obj::set_heartbeats(n);
         self.hb.units = crate::units::cost();
         self.hb.remainder = 0;
     }
+
+    /// Explicit `IO.setNumHeartbeats` from Lean code: replaces the counter and records that a reset occurred so an
+    /// offloaded compile job propagates the reset back to the command thread.
+    pub fn io_set_heartbeats(&mut self, n: u64) {
+        self.hb.io_set_in_compile = true;
+        self.set_heartbeats(n);
+    }
+
+    #[cfg(test)]
+    pub fn hb_remainder(&self) -> u64 { self.hb.remainder }
+
+    #[cfg(test)]
+    pub fn set_hb_remainder_for_test(&mut self, r: u64) { self.hb.remainder = r; }
+
+    #[cfg(test)]
+    pub fn over_heartbeats_for_test(&mut self) -> bool { self.over_heartbeats() }
 
     /// Import work begins: work Lean's import does before any command runs, which leap does when a command first
     /// needs it. What it spends (the meta layer's allocations and native units) belongs
@@ -2089,40 +2105,87 @@ impl Meta {
         self.hb = saved;
     }
 
-    /// The running command's heartbeats already spent and its `maxHeartbeats * 1000` limit, for an offloaded compile.
-    pub fn compile_heartbeat_budget(&mut self) -> (u64, u64, u64) {
+    /// The running command's exact `(now, remainder, core_init, max)` heartbeat state for an offloaded compile.
+    pub fn compile_heartbeat_budget(&mut self) -> (u64, u64, u64, u64) {
         let now = self.heartbeats();
         let max = self.opts.max_heartbeats.saturating_mul(1000);
-        (now, self.hb.core_init, max)
+        (now, self.hb.remainder, self.hb.core_init, max)
     }
 
-    /// Enter a compiler worker job's heartbeat budget with the command thread's exact absolute counter `now`, budget
-    /// origin `core_init`, and `max` heartbeats. Returns `now` as the baseline to subtract once the compile ends.
-    pub fn enter_compile_heartbeats(&mut self, now: u64, core_init: u64, max: u64) -> u64 {
-        self.set_heartbeats(now);
+    /// Enter a compiler worker job's heartbeat budget with the command thread's exact absolute counter `now`,
+    /// thousandths `remainder`, budget origin `core_init`, and `max` heartbeats. Returns `(now, remainder)` as the
+    /// baseline to diff against once the compile ends.
+    pub fn enter_compile_heartbeats(&mut self, now: u64, remainder: u64, core_init: u64, max: u64) -> (u64, u64) {
+        lean_rt::obj::set_heartbeats(now);
+        self.hb.units = crate::units::cost();
+        self.hb.remainder = remainder;
+        self.hb.io_set_in_compile = false;
         crate::core::Core::replace_core_budget(self, (core_init, max));
         self.hb.timeout = None;
-        now
+        (now, remainder)
     }
 
-    /// Deterministic heartbeats spent on the compiler worker since `base`.
-    pub fn leave_compile_heartbeats(&mut self, base: u64) -> u64 {
-        self.heartbeats().saturating_sub(base)
-    }
-
-    /// Charge `delta` accepted heartbeats from an offloaded compile onto the command thread. When the job belonged
-    /// to an earlier command (`!same_command`), advance the current command's budget origin alongside the counter so
-    /// the later command is not penalized for an earlier command's compile.
-    pub fn charge_compile_heartbeats(&mut self, delta: u64, same_command: bool) {
-        if delta == 0 {
-            return;
+    /// Deterministic heartbeat outcome of a compiler worker job started at `base = (now, remainder)`.
+    pub fn leave_compile_heartbeats(&mut self, base: (u64, u64)) -> super::CompileHeartbeats {
+        let end = self.heartbeats();
+        let rem = self.hb.remainder;
+        if std::mem::take(&mut self.hb.io_set_in_compile) {
+            super::CompileHeartbeats::Reset { end, remainder: rem }
+        } else {
+            let start_milli = (base.0 as u128) * 1000 + (base.1 as u128);
+            let end_milli = (end as u128) * 1000 + (rem as u128);
+            let diff = end_milli.saturating_sub(start_milli);
+            super::CompileHeartbeats::Delta {
+                beats: (diff / 1000) as u64,
+                remainder: (diff % 1000) as u64,
+            }
         }
-        let now = self.heartbeats();
-        self.set_heartbeats(now.saturating_add(delta));
-        if !same_command {
-            self.hb.core_init = self.hb.core_init.saturating_add(delta);
-            if let Some(synth) = &mut self.hb.synth_init {
-                *synth = synth.saturating_add(delta);
+    }
+
+    /// Apply an accepted offloaded compile's heartbeat outcome onto the command thread without losing the thousandths
+    /// remainder, and propagate explicit `IO.setNumHeartbeats` resets from custom compiler passes. When the job
+    /// belonged to an earlier command (`!same_command`), preserve the current command's own spent budget.
+    pub fn charge_compile_heartbeats(
+        &mut self,
+        charge: super::CompileHeartbeats,
+        from: (u64, u64),
+        same_command: bool,
+    ) {
+        let cur_now = self.heartbeats();
+        let cur_rem = self.hb.remainder;
+        match charge {
+            super::CompileHeartbeats::Delta { beats, remainder } => {
+                let total_rem = cur_rem + remainder;
+                let add_beats = beats.saturating_add(total_rem / 1000);
+                self.hb.remainder = total_rem % 1000;
+                if add_beats != 0 {
+                    lean_rt::obj::add_heartbeats(add_beats);
+                    if !same_command {
+                        self.hb.core_init = self.hb.core_init.saturating_add(add_beats);
+                        if let Some(synth) = &mut self.hb.synth_init {
+                            *synth = synth.saturating_add(add_beats);
+                        }
+                    }
+                }
+            }
+            super::CompileHeartbeats::Reset { end, remainder } => {
+                let from_milli = (from.0 as u128) * 1000 + (from.1 as u128);
+                let cur_milli = (cur_now as u128) * 1000 + (cur_rem as u128);
+                let cmd_since = cur_milli.saturating_sub(from_milli);
+                let next_milli = (end as u128) * 1000 + (remainder as u128) + cmd_since;
+                let next_now = (next_milli / 1000) as u64;
+                let next_rem = (next_milli % 1000) as u64;
+                lean_rt::obj::set_heartbeats(next_now);
+                self.hb.units = crate::units::cost();
+                self.hb.remainder = next_rem;
+                if !same_command {
+                    let cmd_spent_core = cur_now.saturating_sub(self.hb.core_init);
+                    self.hb.core_init = next_now.saturating_sub(cmd_spent_core);
+                    if let Some(synth) = &mut self.hb.synth_init {
+                        let cmd_spent_synth = cur_now.saturating_sub(*synth);
+                        *synth = next_now.saturating_sub(cmd_spent_synth);
+                    }
+                }
             }
         }
     }

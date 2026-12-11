@@ -311,6 +311,7 @@ pub trait Core: 'static {
     /// `IO.getNumHeartbeats`, `IO.setNumHeartbeats`, and the start of a command's heartbeat budget.
     fn heartbeats(&mut self) -> u64;
     fn set_heartbeats(&mut self, n: u64);
+    fn io_set_heartbeats(&mut self, n: u64) { self.set_heartbeats(n); }
     fn begin_heartbeats(&mut self);
     /// The heartbeat count the command's budget starts from.
     fn hb_core_init(&self) -> u64;
@@ -1386,6 +1387,9 @@ impl Core for Meta {
     }
     fn set_heartbeats(&mut self, n: u64) {
         Meta::set_heartbeats(self, n)
+    }
+    fn io_set_heartbeats(&mut self, n: u64) {
+        Meta::io_set_heartbeats(self, n)
     }
     fn begin_heartbeats(&mut self) {
         Meta::begin_heartbeats(self)

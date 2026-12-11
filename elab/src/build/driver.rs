@@ -1950,37 +1950,47 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
     let profiling = std::env::var_os("LEAP_PROFILE_BUILD").is_some();
     // Lean's frontend logs a command's parse and elaboration errors and goes on with the next command; a module whose
     // messages have errors fails, at its first.
-    let mut first_error: Option<(usize, Status)> = None;
-    let record_error = |first_error: &mut Option<(usize, Status)>, cmd: usize, status: Status| {
-        if first_error.as_ref().is_none_or(|(prev, _)| cmd < *prev) {
-            *first_error = Some((cmd, status));
+    let mut first_error: Option<(usize, Status, bool)> = None;
+    let finalize_error = |(_, mut status, in_handler): (usize, Status, bool)| -> Status {
+        if in_handler && let Status::Failed { reason, .. } = &mut status {
+            reason.push_str(" (in a deriving handler's command)");
+        }
+        status
+    };
+    let record_error_ctx = |first_error: &mut Option<(usize, Status, bool)>, cmd: usize, status: Status, in_handler: bool| {
+        if first_error.as_ref().is_none_or(|(prev, _, _)| cmd < *prev) {
+            *first_error = Some((cmd, status, in_handler));
         }
     };
-    let take_compile_errors = |first_error: &mut Option<(usize, Status)>| {
+    let record_error = |first_error: &mut Option<(usize, Status, bool)>, cmd: usize, status: Status| {
+        record_error_ctx(first_error, cmd, status, false);
+    };
+    let take_compile_errors = |first_error: &mut Option<(usize, Status, bool)>| {
         for ce in crate::elab::lean_meta::compile_take_logged_errors() {
             match first_error {
-                Some((prev, Status::Failed { stage: "elaborate", reason, .. })) if ce.command == *prev => {
+                Some((prev, Status::Failed { stage: "elaborate", reason, .. }, ih)) if ce.command == *prev => {
                     if !ce.errors.is_empty() {
                         if !reason.is_empty() {
                             reason.push('\n');
                         }
                         reason.push_str(&ce.errors.join("\n"));
                     }
+                    *ih |= ce.in_handler;
                 }
-                _ if first_error.as_ref().is_none_or(|(prev, _)| ce.command < *prev) => {
+                _ if first_error.as_ref().is_none_or(|(prev, _, _)| ce.command < *prev) => {
                     *first_error = Some((ce.command, Status::Failed {
                         stage: "elaborate",
                         command: Some(ce.command),
                         line: Some(ce.line),
                         kind: ce.kind,
                         reason: ce.errors.join("\n"),
-                    }));
+                    }, ce.in_handler));
                 }
                 _ => {}
             }
         }
     };
-    let fail = |e: &mut crate::elab::Elab<crate::meta::Meta>, first_error: &mut Option<(usize, Status)>, fallback: Status| -> Status {
+    let fail = |e: &mut crate::elab::Elab<crate::meta::Meta>, first_error: &mut Option<(usize, Status, bool)>, fallback: Status| -> Status {
         let flush_err = crate::elab::lean_meta::compile_flush(e).err();
         take_compile_errors(first_error);
         let (fallback_cmd, fallback_line, fallback_kind) = match &fallback {
@@ -1988,13 +1998,13 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
             _ => (usize::MAX, None, None),
         };
         if let Some(fatal) = crate::elab::lean_meta::compile_take_fatal_error() {
-            record_error(first_error, fatal.command, Status::Failed {
+            record_error_ctx(first_error, fatal.command, Status::Failed {
                 stage: "elaborate",
                 command: Some(fatal.command),
                 line: Some(fatal.line),
                 kind: fatal.kind,
                 reason: format!("a compile on the module's worker: {}", fatal.reason),
-            });
+            }, fatal.in_handler);
         } else if let Some(x) = flush_err {
             let reason = message(e, x);
             record_error(first_error, fallback_cmd, Status::Failed {
@@ -2006,7 +2016,7 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
             });
         }
         record_error(first_error, fallback_cmd, fallback);
-        first_error.take().map(|(_, s)| s).expect("recorded failure")
+        finalize_error(first_error.take().expect("recorded failure"))
     };
     for k in 0.. {
         crate::elab::PROBE_COMMAND.store(k, std::sync::atomic::Ordering::Relaxed);
@@ -2088,6 +2098,8 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
         let cmd = crate::elab::command::HandlerCommand::Elaborate(stx.clone());
         let mut todo = std::collections::VecDeque::from([(cmd, fe.file.src.clone(), None::<crate::elab::command::HandlerScope>)]);
         while let Some((cmd, text, hscope)) = todo.pop_front() {
+            let in_handler = !std::rc::Rc::ptr_eq(&text, &fe.file.src);
+            crate::elab::lean_meta::compile_note_handler(in_handler);
             if profiling { profile_command(m, cmd_line, k, Boundary::Begin, &mut e.m); }
             let meta0 = meta_instructions();
             let workers0 = (crate::instr::background(), crate::instr::tools());
@@ -2112,7 +2124,13 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
             } else { r };
             stages.elaborated(i0, meta0, workers0);
             // The last handler's command ends after its linters and the snapshot tasks its messages wait for.
-            if profiling && !(todo.is_empty() && e.effects.commands.is_empty()) { profile_command(m, cmd_line, k, Boundary::End, &mut e.m); }
+            if profiling && !(todo.is_empty() && e.effects.commands.is_empty()) {
+                if let Err(x) = crate::elab::lean_meta::compile_flush_mid_command(e) {
+                    let reason = message(e, x);
+                    return fail(e, &mut first_error, Status::Failed { stage: "elaborate", command: Some(k), line: Some(cmd_line), kind, reason });
+                }
+                profile_command(m, cmd_line, k, Boundary::End, &mut e.m);
+            }
             // `withLoggingExceptions`: the command's exception is logged, an interrupt silently, and the next command
             // elaborates.
             if let Err(x) = r.or_else(|x| match x.into_caught() {
@@ -2142,17 +2160,13 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
                 let linted = e.lean_meta_frontend_linters(&top_ref);
                 if linted.is_ok() {
                     errors = e.command_logged_errors();
-                    crate::elab::lean_meta::compile_after_command_messages(e, k);
+                    crate::elab::lean_meta::compile_after_command_messages(e, k, in_handler);
                 }
                 stages.elaborated(i0, meta0, workers0);
                 if profiling {
                     if let Err(x) = crate::elab::lean_meta::compile_flush(e) {
                         if !errors.is_empty() {
-                            let mut reason = errors.join("\n");
-                            if !std::rc::Rc::ptr_eq(&text, &fe.file.src) {
-                                reason = format!("{reason} (in a deriving handler's command)");
-                            }
-                            record_error(&mut first_error, k, Status::Failed { stage: "elaborate", command: Some(k), line: Some(cmd_line), kind: kind.clone(), reason });
+                            record_error_ctx(&mut first_error, k, Status::Failed { stage: "elaborate", command: Some(k), line: Some(cmd_line), kind: kind.clone(), reason: errors.join("\n") }, in_handler);
                         }
                         let reason = message(e, x);
                         return fail(e, &mut first_error, Status::Failed { stage: "elaborate", command: Some(k), line: Some(cmd_line), kind, reason });
@@ -2162,32 +2176,29 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
                             errors.extend(ce.errors.iter().cloned());
                         } else {
                             match &mut first_error {
-                                Some((prev, Status::Failed { stage: "elaborate", reason, .. })) if ce.command == *prev => {
+                                Some((prev, Status::Failed { stage: "elaborate", reason, .. }, ih)) if ce.command == *prev => {
                                     if !ce.errors.is_empty() {
                                         if !reason.is_empty() {
                                             reason.push('\n');
                                         }
                                         reason.push_str(&ce.errors.join("\n"));
                                     }
+                                    *ih |= ce.in_handler;
                                 }
-                                _ => record_error(&mut first_error, ce.command, Status::Failed {
+                                _ => record_error_ctx(&mut first_error, ce.command, Status::Failed {
                                     stage: "elaborate",
                                     command: Some(ce.command),
                                     line: Some(ce.line),
                                     kind: ce.kind,
                                     reason: ce.errors.join("\n"),
-                                }),
+                                }, ce.in_handler),
                             }
                         }
                     }
                     profile_command(m, cmd_line, k, Boundary::Last(&errors), &mut e.m);
                 }
                 if !errors.is_empty() {
-                    let mut reason = errors.join("\n");
-                    if !std::rc::Rc::ptr_eq(&text, &fe.file.src) {
-                        reason = format!("{reason} (in a deriving handler's command)");
-                    }
-                    record_error(&mut first_error, k, Status::Failed { stage: "elaborate", command: Some(k), line: Some(cmd_line), kind: kind.clone(), reason });
+                    record_error_ctx(&mut first_error, k, Status::Failed { stage: "elaborate", command: Some(k), line: Some(cmd_line), kind: kind.clone(), reason: errors.join("\n") }, in_handler);
                     errors.clear();
                 }
                 if let Err(x) = linted {
@@ -2196,11 +2207,7 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
                 }
             }
             if !errors.is_empty() {
-                let mut reason = errors.join("\n");
-                if !std::rc::Rc::ptr_eq(&text, &fe.file.src) {
-                    reason = format!("{reason} (in a deriving handler's command)");
-                }
-                record_error(&mut first_error, k, Status::Failed { stage: "elaborate", command: Some(k), line: Some(cmd_line), kind: kind.clone(), reason });
+                record_error_ctx(&mut first_error, k, Status::Failed { stage: "elaborate", command: Some(k), line: Some(cmd_line), kind: kind.clone(), reason: errors.join("\n") }, in_handler);
             }
             if let Err(x) = e.add_no_index_records() {
                 let reason = message(e, x);
@@ -2269,8 +2276,8 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
     if let Err(x) = end {
         let reason = message(e, x); return fail(e, &mut first_error, Status::Failed { stage: "elaborate", command: None, line: None, kind: None, reason });
     }
-    if let Some((_, failed)) = first_error {
-        return failed;
+    if let Some(failed) = first_error {
+        return finalize_error(failed);
     }
     let mut entries = std::mem::take(&mut e.module_records);
     let own: rustc_hash::FxHashSet<crate::name::Name> = consts.iter().map(|c| c.name).collect();

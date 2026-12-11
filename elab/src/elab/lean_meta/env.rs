@@ -566,6 +566,21 @@ impl Marks {
     /// The revision extension `i`'s state holds the module's records through.
     fn of(&self, i: usize) -> usize { self.behind.as_ref().and_then(|b| b.get(&i).copied()).unwrap_or(self.all) }
     fn is_behind(&self, i: usize) -> bool { self.behind.as_ref().is_some_and(|b| b.contains_key(&i)) }
+    fn shift_after(&mut self, from_id: usize, shift: usize) {
+        if self.all >= from_id && self.all != usize::MAX {
+            self.all += shift;
+        }
+        if let Some(behind) = &mut self.behind {
+            if behind.values().any(|&v| v >= from_id && v != usize::MAX) {
+                for v in std::rc::Rc::make_mut(behind).values_mut() {
+                    if *v >= from_id && *v != usize::MAX {
+                        *v += shift;
+                    }
+                }
+            }
+        }
+        self.earliest = self.behind.as_ref().map_or(self.all, |b| b.values().copied().fold(self.all, usize::min));
+    }
 }
 
 /// A version's marks, and the states it replaced, before it took the module's records through revision `through`.
@@ -1613,6 +1628,7 @@ pub fn lsp_snapshot_environment<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<S
         applied: rt.host.exts.applied.clone(),
         scope_log: rt.host.exts.scope_log.len(),
         scope_seen: rt.host.exts.scope_seen.clone(),
+        shift_len: super::record_shift_len(),
     };
     let (caught_up, marks) = caught_up_pins(rt, &pinned)?;
     let extensions = rt.host.exts.push_marked_version(caught_up, 0, marks);
@@ -1864,6 +1880,7 @@ struct PinnedStates {
     applied: Shared<realize::Applied>,
     scope_log: usize,
     scope_seen: Shared<FxHashMap<usize, usize>>,
+    shift_len: usize,
 }
 
 struct DiagnosticEnvironment {
@@ -1878,7 +1895,7 @@ pub(super) fn capture_diagnostic_environment<C: Core>(rt: &mut Rt<H<C>>, module:
     let exts = &rt.host.exts;
     let base = (exts_version(Env::of(env.ref_handle()).map(|e| e.exts())?)? == 0 && !exts.base.is_empty())
         .then(|| PinnedStates { states: exts.base.clone(), applied: exts.applied.clone(), scope_log: exts.scope_log.len(),
-            scope_seen: exts.scope_seen.clone() });
+            scope_seen: exts.scope_seen.clone(), shift_len: super::record_shift_len() });
     Ok(DiagnosticEnvironmentInput { env, base })
 }
 
@@ -1913,7 +1930,10 @@ fn caught_up_pins<C: Core>(rt: &mut Rt<H<C>>, pinned: &PinnedStates) -> R<(Exten
     // The states that had not taken the module's latest records, through the last they had.
     let last = super::last_record(&module);
     let mut marks: FxHashMap<usize, usize> = pinned.applied.iter()
-        .filter(|&(i, &(_, taken))| taken < last && pinned.states.contains_key(i)).map(|(&i, &(_, taken))| (i, taken)).collect();
+        .filter_map(|(&i, &(_, taken))| {
+            let taken = super::shift_record_id_since(taken, pinned.shift_len);
+            (taken < last && pinned.states.contains_key(&i)).then_some((i, taken))
+        }).collect();
     for i in behind {
         let Some(from) = rt.host.exts.base.get(&i).cloned() else { continue };
         let exts = &rt.host.exts;
@@ -3516,13 +3536,14 @@ pub struct ForwardedStart {
     scope_log: usize,
     scope_seen: Shared<FxHashMap<usize, usize>>,
     layered_bases: Shared<FxHashMap<usize, (State, usize, usize)>>,
+    shift_len: usize,
 }
 
 pub fn forwarded_start<C: Core>(rt: &Rt<H<C>>) -> ForwardedStart {
     let exts = &rt.host.exts;
     ForwardedStart { base: exts.base.clone(), applied: exts.applied.clone(), carried: exts.carried.clone(),
         scope_log: exts.scope_log.len(), scope_seen: exts.scope_seen.clone(),
-        layered_bases: exts.layered_bases.clone() }
+        layered_bases: exts.layered_bases.clone(), shift_len: super::record_shift_len() }
 }
 
 /// How many commands Lean code elaborated natively in the running Lean commands.
@@ -3539,7 +3560,15 @@ pub fn end_forwarded<C: Core>(rt: &mut Rt<H<C>>, mark: usize, env: Env<'_>) {
     let exts = &mut rt.host.exts;
     let ended: Vec<Forwarded> = exts.forwarded.drain(mark..).collect();
     if let Some(f) = ended.into_iter().find(|f| !exts.sees_epoch(seen, f.epoch)) {
-        let start = f.start;
+        let mut start = f.start;
+        for (from_id, shift) in super::record_shifts_since(start.shift_len) {
+            for (_, taken) in start.applied.values_mut() {
+                if *taken >= from_id { *taken += shift; }
+            }
+            for (_, taken, _) in start.layered_bases.values_mut() {
+                if *taken >= from_id { *taken += shift; }
+            }
+        }
         exts.base = start.base;
         exts.applied = start.applied;
         exts.carried = start.carried;
@@ -3549,6 +3578,7 @@ pub fn end_forwarded<C: Core>(rt: &mut Rt<H<C>>, mark: usize, env: Env<'_>) {
         exts.scope_seen = start.scope_seen;
         // A state saved before a layer the command's work took up has that work's scope changes and records.
         exts.layered_bases = start.layered_bases;
+        exts.pinned_catch_ups.clear();
         exts.envs.clear();
     }
 }
@@ -14102,20 +14132,79 @@ pub(in crate::elab::lean_meta) fn has_custom_compiler_passes<C: Core>(rt: &mut R
 
 /// Shift any `exts.applied` record revisions at or above `from_id` by `+shift` after `RECORDS` suffix renumbering.
 pub(in crate::elab::lean_meta) fn shift_applied_after<C: Core>(rt: &mut Rt<H<C>>, from_id: usize, shift: usize) {
-    for (_, taken) in rt.host.exts.applied.values_mut() {
+    let exts = &mut rt.host.exts;
+    for (_, taken) in exts.applied.values_mut() {
         if *taken >= from_id {
             *taken += shift;
         }
     }
-    for (_, taken, _) in rt.host.exts.layered_bases.values_mut() {
+    for (_, taken, _) in exts.layered_bases.values_mut() {
         if *taken >= from_id {
             *taken += shift;
         }
     }
+    for marks in exts.version_records.iter_mut() {
+        marks.shift_after(from_id, shift);
+    }
+    for undo in exts.version_undo.iter_mut() {
+        undo.marks.shift_after(from_id, shift);
+        if undo.through >= from_id && undo.through != usize::MAX {
+            undo.through += shift;
+        }
+    }
+    for f in exts.forwarded.iter_mut() {
+        for (_, taken) in f.start.applied.values_mut() {
+            if *taken >= from_id {
+                *taken += shift;
+            }
+        }
+        for (_, taken, _) in f.start.layered_bases.values_mut() {
+            if *taken >= from_id {
+                *taken += shift;
+            }
+        }
+        f.start.shift_len = super::record_shift_len();
+    }
+    exts.pinned_catch_ups.clear();
+}
+
+/// Drop cached `pinned_catch_ups` after an environment checkpoint restore.
+pub(in crate::elab::lean_meta) fn clear_pinned_catch_ups(exts: &mut Exts) {
+    exts.pinned_catch_ups.clear();
 }
 
 /// Shift any `applied` / `layered_bases` record revisions at or above `from_id` inside a saved `Checkpoint` so live
 /// checkpoints stay aligned across `RECORDS` suffix renumbering.
 pub(in crate::elab::lean_meta) fn shift_checkpoint_applied(cp: &mut Checkpoint, from_id: usize, shift: usize) {
     cp.0.shift_applied_after(from_id, shift);
+}
+
+#[cfg(test)]
+pub(in crate::elab::lean_meta) fn test_make_record_taking_version<C: Core>(rt: &mut Rt<H<C>>) -> R<(Obj, usize, usize, State)> {
+    // Pick `Lean.namespacesExt` (which takes `Tag::Namespace` records) and pin it inside a live runtime version.
+    let ext_idx = (0..1024).find(|&i| {
+        matches!(record_taker(rt, i), Ok(Some((_, name))) if &*name == "Lean.namespacesExt" || name.ends_with(".Lean.namespacesExt"))
+    }).ok_or_else(|| Trap("Lean.namespacesExt not found as a record taker".into()))?;
+    let (p, _) = record_taker(rt, ext_idx)?.expect("record taker");
+    let state = state(rt, p.ref_handle().field(0), 0)?;
+    let mut states = ExtensionStates::default();
+    states.insert(ext_idx, state.clone());
+    let scope = rt.host.exts.realizations.active();
+    let v_obj = rt.host.exts.push_version(states, scope);
+    let v = exts_version(v_obj.borrow())?;
+    Ok((v_obj, v, ext_idx, state))
+}
+
+#[cfg(test)]
+pub(in crate::elab::lean_meta) fn test_sync_version_and_state<C: Core>(rt: &mut Rt<H<C>>, v: usize, ext_idx: usize) -> R<(State, usize, Option<usize>)> {
+    sync_version(rt, v)?;
+    let st = rt.host.exts.versions[v - 1][&ext_idx].clone();
+    let earliest = rt.host.exts.version_records[v - 1].earliest;
+    let last_undo_through = rt.host.exts.version_undo.last().map(|u| u.through);
+    Ok((st, earliest, last_undo_through))
+}
+
+#[cfg(test)]
+pub(in crate::elab::lean_meta) fn test_version_state(exts: &Exts, v: usize, ext_idx: usize) -> State {
+    exts.versions[v - 1][&ext_idx].clone()
 }
