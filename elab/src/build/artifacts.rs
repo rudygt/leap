@@ -6,6 +6,7 @@ use crate::artifact::{DirectImport, Hash, Header, Import, Manifest, Origin};
 use crate::kernel::worker::{BootstrapSections, NativeModule, SectionAt, WireName, wire_name};
 use std::path::PathBuf;
 
+#[derive(Clone)]
 pub(super) struct Artifacts {
     /// The store the build's artifacts are named by hash in.
     pub(super) dir: PathBuf,

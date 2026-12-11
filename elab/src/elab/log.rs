@@ -64,7 +64,7 @@ pub(super) struct ModuleMessages {
 
 impl ModuleMessages {
     /// Add `line`, continuing a line the module printed without ending it.
-    fn push(&mut self, line: String) {
+    pub(super) fn push(&mut self, line: String) {
         match self.lines.last_mut() {
             Some(last) if self.open => last.push_str(&line),
             _ => self.lines.push(line),

@@ -255,6 +255,8 @@ fn restore_artifact_with_trust(
         }
     }
     let t1 = crate::instr::count_with_workers();
+    // A compiler worker's store has no kernel: the command thread's checks the module's constants.
+    if meta.kernel.is_some() {
     // The kernel installs the module from its section, as the lane that built it committed it.
     let (offset, len, kernel_hash) = artifact.place(Section::Kernel).unwrap_or_else(|e| panic!("{module}: {e}"));
     let at = crate::kernel::worker::SectionAt { path: artifact.path.clone(), offset: offset as u64, len: len as u64, hash: kernel_hash };
@@ -280,6 +282,7 @@ fn restore_artifact_with_trust(
         meta.root_kernels.sources.partial_axioms = cx.artifacts.partial_axioms().to_vec();
     }
     cx.artifacts.set_kernel(k, kernel_hash);
+    }
     let meta = &mut cx.e.m;
     meta.kernel_pending.clear();
     let t2 = crate::instr::count_with_workers();

@@ -528,7 +528,7 @@ pub(in crate::elab) use lean_rt::obj::Root as State;
 
 /// Extension roots owned by the module environment. A realization retains the same
 /// persistent map. Replacing one entry leaves the other roots and all older views shared.
-type ExtensionStates = im::HashMap<usize, State, rustc_hash::FxBuildHasher>;
+pub(in crate::elab::lean_meta) type ExtensionStates = im::HashMap<usize, State, rustc_hash::FxBuildHasher>;
 
 /// Identity of the lazily built extension states visible in an environment: changes whenever any
 /// extension state is lazily materialized, updated by records or scopes, mutated in its version
@@ -973,6 +973,8 @@ fn constants_data(o: Ref<'_>) -> usize {
 /// modifying them in this declaration (persistent maps from extension index to state).
 #[derive(Default)]
 pub struct Exts {
+    /// Each extension Lean code set or modified a state of, by index: a compile's on another runtime names these.
+    modified_extensions: FxHashMap<usize, Obj>,
     is_build_image: Vec<bool>,
     ir_decl_map_cache: Option<(State, lean_rt::name::NameSet)>,
     compiler_entries: compiler::Entries,
@@ -11352,6 +11354,7 @@ lean_rt::prim! {
 /// `modifyStateImpl` of `ext` (borrowed) on `exts` with `f` (both consumed).
 fn modify_state<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>, exts: Obj, f: Obj) -> R<Obj> {
     let _meter = super::meters::enter(super::meters::Kind::Environment);
+    note_modified(rt, ext);
     let v = exts_version(exts.borrow())?;
     sync_version(rt, v)?;
     // `Array.modify` transfers a unique array's element into the callback. Removing the map entry
@@ -11373,6 +11376,7 @@ lean_rt::prim! {
             return rt.fallback_fn((Erased, ext, exts, s));
         }
         let _meter = super::meters::enter(super::meters::Kind::Environment);
+        note_modified(rt, ext);
         set_owned_version(rt, exts, ext, s)
     }
 }
@@ -13672,4 +13676,56 @@ pub(super) fn handle_scalar<C: Core>(rt: &mut Rt<H<C>>, o: Ref<'_>, k: usize) ->
         K_MODULE_DATA => Some(module_data_is_module(rt, o)),
         _ => None,
     }
+}
+
+/// The module's live extension states (`Exts::base`), by extension index: what a compile on another runtime changes
+/// ([`super::compile_job`]).
+pub(in crate::elab::lean_meta) fn live_states<C: Core>(rt: &Rt<H<C>>) -> ExtensionStates {
+    rt.host.exts.base.clone()
+}
+
+/// Extension `ext`'s (borrowed) state among the live states `live`, else its imported one.
+pub(in crate::elab::lean_meta) fn current_state<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>, live: &ExtensionStates) -> R<State> {
+    match live.get(&ext_idx(ext)) {
+        Some(s) => Ok(s.clone()),
+        None => import_state(rt, ext),
+    }
+}
+
+/// Make `state` extension `index`'s live state, as a command's environment publishes it.
+pub(in crate::elab::lean_meta) fn install_live_state<C: Core>(rt: &mut Rt<H<C>>, index: usize, state: State) -> R<()> {
+    install_state(rt, index, state, "compile commit").map(drop)
+}
+
+/// Note `ext` (borrowed) among the extensions Lean code set or modified a state of.
+fn note_modified<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>) {
+    rt.host.exts.modified_extensions.entry(ext_idx(ext)).or_insert_with(|| ext.to_owned());
+}
+
+/// The compiler's extensions that are not persistent, by their declarations: compiled code may write their states
+/// without the host's `modifyStateImpl`.
+const COMPILER_EXTENSIONS: &[&str] = &[
+    "Lean.closedTermCacheExt", "Lean.Compiler.LCNF.impureExt", "Lean.Compiler.LCNF.declOrderExt",
+    "Lean.Compiler.LCNF.publicDeclsExt", "Lean.Compiler.LCNF.simpleGroundDeclExt", "Lean.Compiler.LCNF.auxDeclCacheExt",
+    "Lean.Compiler.LCNF.baseTypeExt", "_private.Lean.Compiler.LCNF.PhaseExt.0.Lean.Compiler.LCNF.baseTransparentDeclsExt",
+    "_private.Lean.Compiler.LCNF.PhaseExt.0.Lean.Compiler.LCNF.monoTransparentDeclsExt",
+    "_private.Lean.Compiler.LCNF.PhaseExt.0.Lean.Compiler.LCNF.impureTransparentDeclsExt",
+];
+
+/// The extension of index `i`: one Lean code set or modified a state of on this runtime, or one of the compiler's,
+/// with its declaration's name when it is that.
+pub(in crate::elab::lean_meta) fn modified_extension<C: Core>(rt: &mut Rt<H<C>>, i: usize) -> R<Option<(Obj, &'static str)>> {
+    if let Some(ext) = rt.host.exts.modified_extensions.get(&i) {
+        return Ok(Some((ext.clone(), "")));
+    }
+    for &n in COMPILER_EXTENSIONS {
+        let Some(f) = rt.find_str(n) else { continue };
+        let o = rt.call_values(f, Vec::new())?;
+        // A `CacheExtension` holds its `EnvExtension` first; an `EnvExtension`'s first field is its index.
+        let ext = if o.borrow().field(0).is_scalar() { o } else { o.borrow().field(0).to_owned() };
+        if ext_idx(ext.borrow()) == i {
+            return Ok(Some((ext, n)));
+        }
+    }
+    Ok(None)
 }

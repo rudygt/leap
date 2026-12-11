@@ -379,7 +379,8 @@ fn build_with(
     eprintln!("dependency snapshot prepared: {:.3} G instructions", (crate::instr::count_with_workers() - dependency_start) as f64 / 1e9);
     let i0 = crate::instr::raw();
     phase = i0;
-    let mut m = crate::load_with_artifacts(snap.to_str().expect("a path in UTF-8"), &set.dir.join("artifacts"));
+    let set_artifacts = set.dir.join("artifacts");
+    let mut m = crate::load_with_artifacts(snap.to_str().expect("a path in UTF-8"), &set_artifacts);
     startup_phase("native environment", &mut phase);
     // The set's modules' renames, agreed across them once ([`visible_renames`]): every module of the build sees its set.
     let set_renames: FxHashMap<u32, Vec<(Name, Name)>> = super::deps::renames(&set_data, &mut m.st.names).into_iter().enumerate()
@@ -918,7 +919,28 @@ fn build_with(
                 // Messages Lean code logged outside a module's commands are not the module's.
                 drop(cx.e.take_module_messages());
                 if cache.is_some() { crate::elab::lean_meta::record_file_reads(&mut cx.e); }
+                if std::env::var("LEAP_COMPILE_WORKER").is_ok_and(|ms| ms.split(',').any(|w| w == m)) {
+                    let text = std::fs::read(&layout.files[k]).map(|b| crlf_to_lf(decode_lossy_utf8(&b))).expect("the module's source");
+                    super::compile_worker::Seed {
+                        snap: snap.clone(), set_artifacts: set_artifacts.clone(), store: cx.artifacts.dir.clone(),
+                        names: layout.names.clone(), imports: layout.imports.clone(), module_flags: layout.module.clone(),
+                        deps: layout.deps, artifacts: cx.artifacts.clone(), k, file: layout.files[k].clone(), text,
+                        settings: settings.as_deref().map(|raw| raw.get().to_owned()),
+                    }.plan();
+                }
                 let s = module(&mut cx, &layout.files[k], m, k, layout.stock[k], start, settings.as_deref().map(|raw| raw.get()), &mut stages);
+                if let Some((started, worker)) = super::compile_worker::Seed::take() {
+                    crate::elab::lean_meta::set_compile_worker(None);
+                    let module_wall = started.elapsed().as_secs_f64();
+                    match worker.join().expect("the compiler worker") {
+                        Ok(r) => {
+                            let phases: Vec<String> = r.phases.iter().map(|(n, s, i)| format!("{n}={s:.3}s/{:.3}G", *i as f64 / 1e9)).collect();
+                            eprintln!("COMPILE_WORKER module={m} module_wall={module_wall:.3}s restored={} anon={}->{}MiB file={}->{}MiB jobs={:?} {}",
+                                r.restored, r.resident_before.0 >> 20, r.resident.0 >> 20, r.resident_before.1 >> 20, r.resident.1 >> 20, r.jobs, phases.join(" "));
+                        }
+                        Err(e) => eprintln!("COMPILE_WORKER module={m} failed: {e}"),
+                    }
+                }
                 let reads = if cache.is_some() { crate::elab::lean_meta::take_file_reads(&mut cx.e) } else { Vec::new() };
                 cx.e.leave_local_simp_scope(0);
                 // The module's messages (`M.messages`, `line:column: severity: text`), as Lean's build prints them.
@@ -1171,7 +1193,7 @@ fn startup_phase(name: &str, start: &mut u64) {
 }
 
 /// This process's resident anonymous and file-backed memory, in bytes (`/proc/self/status`).
-fn resident() -> (u64, u64) {
+pub(super) fn resident() -> (u64, u64) {
     let status = std::fs::read_to_string("/proc/self/status").expect("/proc/self/status");
     let field = |key: &str| status.lines().find_map(|l| l.strip_prefix(key))
         .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok()).expect("a resident set field") << 10;
@@ -1779,6 +1801,19 @@ pub(super) struct Cx {
     pub(super) artifacts: super::artifacts::Artifacts,
 }
 
+impl Cx {
+    /// A compiler worker's context ([`super::compile_worker`]): an elaborator over its own store and the build's
+    /// artifacts, with no parser, no reference and no kernel.
+    pub(super) fn compiler(mut e: crate::elab::Elab<crate::meta::Meta>, artifacts: super::artifacts::Artifacts,
+        set_renamed: FxHashMap<Name, Name>, set_renamed_stock: FxHashSet<Name>) -> Cx {
+        let ps = crate::parse::parsers::Parsers::empty(&mut e.m.st.names);
+        Cx { e, ps: Lent::new(ps), parser_boot: None, export: crate::parse::state::Export::default(), unloaded: None,
+            reference: None, set_renamed, set_renamed_stock,
+            renamed: FxHashMap::default(), stock_ir_heads: FxHashMap::default(), stock_oleans: FxHashMap::default(),
+            stock_auxiliaries: FxHashMap::default(), out: std::env::temp_dir(), artifacts }
+    }
+}
+
 /// Module `k`'s module key in the user's cache over the toolchain's set of key `base`: its source and its Lake settings
 /// `settings`.
 pub(super) fn module_cache_key(layout: &Layout, base: &crate::artifact::Hash, k: usize, settings: &str) -> crate::artifact::Hash {
@@ -1907,6 +1942,7 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
     if let Err(x) = e.lean_meta_header_checks(&header.to_syntax()) {
         return Status::Failed { stage: "import", command: None, line: None, kind: None, reason: message(e, x) };
     }
+    super::compile_worker::Seed::start_planned(e);
     let (mut consts, mut parser_entries) = (Vec::new(), Vec::new());
     let aliases = cx.ps.alias_info.clone();
     let profiling = std::env::var_os("LEAP_PROFILE_BUILD").is_some();
@@ -1914,6 +1950,8 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
     // messages have errors fails, at its first.
     let mut first_error: Option<Status> = None;
     for k in 0.. {
+        crate::elab::PROBE_COMMAND.store(k, std::sync::atomic::Ordering::Relaxed);
+        if std::env::var_os("LEAP_PROBE_COMPILE").is_some() { eprintln!("CMD_PROBE module={m} k={k} at={}", crate::instr::raw()); }
         let i0 = crate::instr::raw();
         let start = fe.file.pos as usize;
         // The parser reads the scope's `doc.verso` options.
@@ -1940,6 +1978,11 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
         if first_error.is_none() && !errors.is_empty() {
             let line = text[..start].matches('\n').count() + 1;
             first_error = Some(Status::Failed { stage: "parse", command: Some(k), line: Some(line), kind: None, reason: errors.join("\n") });
+        }
+        if std::env::var_os("LEAP_PROBE_COMPILE").is_some() {
+            let s = stx.to_syntax();
+            let inner = if s.nargs() > 1 { s.arg(1).kind() } else { s.kind() };
+            eprintln!("CMD_KIND module={m} k={k} kind={} inner={}", e.m.st.names.display(s.kind()), e.m.st.names.display(inner));
         }
         if Frontend::is_eoi(&cx.ps, &stx) {
             e.enter_top_level_command(&stx, &fe.file.src);

@@ -243,6 +243,15 @@ impl BranchModuleDelta {
     /// Install the selected module additions in a worker opened on the same imported snapshot.
     pub(super) fn install(self, e: &mut Elab<crate::meta::Meta>) -> Result<(), String> {
         assert_eq!(e.m.env.len(), e.m.env.imported_len(), "proof worker needs a fresh module view");
+        self.install_module(e)
+    }
+
+    /// Install the selected module additions in an elaborator over the same imports, the build's imported modules
+    /// among them (a compiler worker's), whose current module has none of its own yet.
+    pub(super) fn install_module(self, e: &mut Elab<crate::meta::Meta>) -> Result<(), String> {
+        let modules = e.m.modules.as_ref().expect("a module's elaborator");
+        let current = modules.current.expect("the module entered");
+        assert!(modules.constants(current).next().is_none(), "the module's own constants are installed once");
         assert!(e.m.aux.is_empty() && e.module_records.is_empty(), "proof worker needs a fresh declaration view");
         let module_count = self.module_count;
         let (constants, records, native_lists, recursion) = self.replay(&mut e.m.st)?;

@@ -62,8 +62,10 @@ mod overlay;
 pub mod parser;
 mod phm;
 mod proof_runtime;
+mod compile_job;
+pub(crate) use compile_job::{Done as CompileDone, Job as CompileJob, set_worker as set_compile_worker};
 mod proof_graph;
-pub(super) use proof_runtime::ProofRuntime;
+pub(crate) use proof_runtime::ProofRuntime;
 mod postponed;
 pub mod precompiled;
 mod records;
@@ -678,6 +680,9 @@ impl<C: Core> Host for MetaHost<C> {
             let ir = decl.downcast::<lean_rt::views::IrDecl>().map_err(Trap)?;
             rt.add_ir_decl(ir);
             rt.refuse_signature_errors();
+            if found && std::env::var_os("LEAP_PROBE_COMPILE").is_some() {
+                eprintln!("USE_PROBE module={} cmd={} fn={}", { let m = rt.elab().module; rt.elab().m.st_ref().names.display(m) }, super::PROBE_COMMAND.load(std::sync::atomic::Ordering::Relaxed), rt.fns[f as usize].name.to_string());
+            }
             if found {
                 rt.host.exts.resolved_ir.insert(f, decl.addr());
             }
@@ -4301,6 +4306,41 @@ pub fn set_build_imports(names: &[String], startup: Vec<String>, build_modules: 
     DEPENDENCY_IMAGES.with(|d| *d.borrow_mut() = dependencies.into_iter().collect());
 }
 
+/// The build's configuration a thread's meta layer reads from its thread-locals ([`set_build_imports`], the syntax kinds
+/// with a `[term_elab]`): the command thread's, for another thread of the build's process to read the same.
+pub(crate) struct BuildConfig {
+    imports: Option<Vec<String>>,
+    startup_roots: Option<Vec<String>>,
+    running_program: bool,
+    build_modules: rustc_hash::FxHashSet<String>,
+    dependency_images: FxHashMap<String, DependencyImage>,
+    term_elab_kinds: rustc_hash::FxHashSet<String>,
+}
+
+impl BuildConfig {
+    /// This thread's configuration.
+    pub(crate) fn capture() -> Self {
+        BuildConfig {
+            imports: IMPORTS.with(|i| i.borrow().clone()),
+            startup_roots: STARTUP_ROOTS.with(|r| r.borrow().clone()),
+            running_program: RUNNING_PROGRAM.with(std::cell::Cell::get),
+            build_modules: BUILD_MODULES.with(|b| b.borrow().clone()),
+            dependency_images: DEPENDENCY_IMAGES.with(|d| d.borrow().clone()),
+            term_elab_kinds: TERM_ELAB_KINDS.with(|k| k.borrow().clone()),
+        }
+    }
+
+    /// Make this thread's configuration the captured one.
+    pub(crate) fn install(self) {
+        IMPORTS.with(|i| *i.borrow_mut() = self.imports);
+        STARTUP_ROOTS.with(|r| *r.borrow_mut() = self.startup_roots);
+        RUNNING_PROGRAM.with(|r| r.set(self.running_program));
+        BUILD_MODULES.with(|b| *b.borrow_mut() = self.build_modules);
+        DEPENDENCY_IMAGES.with(|d| *d.borrow_mut() = self.dependency_images);
+        TERM_ELAB_KINDS.with(|k| *k.borrow_mut() = self.term_elab_kinds);
+    }
+}
+
 /// The image of `module`, a module the build's dependency set built, made from its artifact: each `.olean` part a
 /// `ModuleData` of the module's imports and the entries its artifact holds for that part, its constants the native
 /// environment's, which the `ModuleData` Lean code gets for it makes on first access (`env::artifact_module_data`). Its IR is the artifact's, but for the modules of stock's toolchain, whose IR is the runtime's own
@@ -4998,6 +5038,33 @@ impl<C: Core> Elab<C> {
         });
         let after = run_instructions::<C>();
         let elapsed = crate::instr::raw() - start;
+        if std::env::var_os("LEAP_PROBE_COMPILE").is_some() {
+            let cmd = super::PROBE_COMMAND.load(std::sync::atomic::Ordering::Relaxed);
+            let names: Vec<Name> = groups.iter().flat_map(|g| g.names.iter().copied()).collect();
+            let mut used = rustc_hash::FxHashSet::default();
+            for &n in &names {
+                let Some(c) = self.m.find(n).cloned() else { continue };
+                let Some(v) = self.m.const_value(&c) else { continue };
+                let st = self.m.st_ref();
+                let mut todo = vec![v];
+                let mut seen = rustc_hash::FxHashSet::default();
+                while let Some(x) = todo.pop() {
+                    if !seen.insert(x) { continue; }
+                    match st.get(x) {
+                        crate::expr::E::Const(k, _) => { used.insert(k); }
+                        crate::expr::E::App(f, a) => { todo.push(f); todo.push(a); }
+                        crate::expr::E::Lam(_, _, t, b) | crate::expr::E::Pi(_, _, t, b) => { todo.push(t); todo.push(b); }
+                        crate::expr::E::Let(_, t, v, b, _) => { todo.push(t); todo.push(v); todo.push(b); }
+                        crate::expr::E::MData(_, y) | crate::expr::E::Proj(_, _, y) => todo.push(y),
+                        _ => {}
+                    }
+                }
+            }
+            let st = self.m.st_ref();
+            let show = |v: &[Name]| v.iter().map(|&n| st.names.display(n)).collect::<Vec<_>>().join(",");
+            let used: Vec<Name> = used.into_iter().collect();
+            eprintln!("COMPILE_PROBE module={} cmd={cmd} instr={elapsed} names={} uses={}", st.names.display(self.module), show(&names), show(&used));
+        }
         let mut compile = COMPILE_INSTRUCTIONS.get();
         compile.total += elapsed;
         for i in 0..2 { compile.runs[i] += after[i].saturating_sub(before[i]); }
@@ -5006,8 +5073,18 @@ impl<C: Core> Elab<C> {
     }
 
     fn lean_meta_compile_go(&mut self, groups: &[super::CompileGroup], inlines: &[(Name, u8, bool)], impls: &[(Name, Name)], recovering: bool) -> R<()> {
-        if (groups.is_empty() && inlines.is_empty() && impls.is_empty()) || !file_build() {
+        if compile_job::on_worker(self, groups, inlines, impls, recovering)? {
             return Ok(());
+        }
+        let recs = self.lean_meta_compile_records(groups, inlines, impls, recovering)?;
+        self.take_records(recs)
+    }
+
+    /// Lean's `compileDecls` on `groups` with the marks `inlines` and `impls`, on this runtime: the records of the
+    /// command it runs, the environment it leaves carried in this runtime's states.
+    fn lean_meta_compile_records(&mut self, groups: &[super::CompileGroup], inlines: &[(Name, u8, bool)], impls: &[(Name, Name)], recovering: bool) -> R<Vec<LeanRecord>> {
+        if (groups.is_empty() && inlines.is_empty() && impls.is_empty()) || !file_build() {
+            return Ok(Vec::new());
         }
         let Some(mut meta) = Meta::enter(self) else { return err("compileDecls without the meta layer") };
         let (inlines, impls, arr) = compile_arguments(&mut meta.rt, groups, inlines, impls);
@@ -5018,10 +5095,31 @@ impl<C: Core> Elab<C> {
         };
         let fixed = vec![inlines.erase(), impls.erase(), arr.erase()];
         let cmd = partial(&meta.rt, f, fixed);
+        let probe = std::env::var_os("LEAP_PROBE_COMPILE_EXTS").is_some();
+        let module_n = meta.rt.elab().module;
+        let before = if probe { env::environment(&mut meta.rt, module_n).ok() } else { None };
+        super::PROBE_COMPILING.store(true, std::sync::atomic::Ordering::Relaxed);
         let r = meta.run_lean_command(Obj::<lean_rt::views::Syntax>::missing(), |rt, spec| lean_rt::calls::run_command(rt, spec, cmd, Obj::<lean_rt::views::Syntax>::missing(), lean_rt::typed::Erased));
+        super::PROBE_COMPILING.store(false, std::sync::atomic::Ordering::Relaxed);
+        if let Some(env0) = before {
+            let rt = &mut meta.rt;
+            let changed = (|| -> lean_rt::interp::R<Vec<String>> {
+                let names = env::extension_names(rt)?;
+                let env1 = env::environment(rt, module_n)?;
+                let indices: Vec<usize> = names.keys().copied().collect();
+                let differing = env::differing_extension_states(rt, env0.ref_handle(), env::Env::of(env1.ref_handle())?, &indices)?;
+                let mut out: Vec<String> = differing.iter().map(|i| names.get(i).cloned().unwrap_or_default()).collect();
+                out.sort();
+                Ok(out)
+            })();
+            match changed {
+                Ok(c) => eprintln!("COMPILE_EXTS {}", c.join(",")),
+                Err(lean_rt::interp::Trap(t)) => eprintln!("COMPILE_EXTS failed: {t}"),
+            }
+        }
         drop(meta);
         match r {
-            Ok(Some(recs)) => self.take_records(recs),
+            Ok(Some(recs)) => Ok(recs),
             Ok(None) => err("compileDecls: unsupported syntax"),
             Err(m) => err(m),
         }
