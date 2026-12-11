@@ -930,6 +930,7 @@ fn build_with(
                 }
                 let s = module(&mut cx, &layout.files[k], m, k, layout.stock[k], start, settings.as_deref().map(|raw| raw.get()), &mut stages);
                 if let Some((started, worker)) = super::compile_worker::Seed::take() {
+                    for line in crate::elab::lean_meta::compile_report() { eprintln!("COMPILE_JOB module={m} {line}"); }
                     crate::elab::lean_meta::set_compile_worker(None);
                     let module_wall = started.elapsed().as_secs_f64();
                     match worker.join().expect("the compiler worker") {
@@ -1951,6 +1952,9 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
     let mut first_error: Option<Status> = None;
     for k in 0.. {
         crate::elab::PROBE_COMMAND.store(k, std::sync::atomic::Ordering::Relaxed);
+        if let Err(x) = crate::elab::lean_meta::compile_at_command(e, k) {
+            return Status::Failed { stage: "elaborate", command: Some(k), line: None, kind: None, reason: message(e, x) };
+        }
         if std::env::var_os("LEAP_PROBE_COMPILE").is_some() { eprintln!("CMD_PROBE module={m} k={k} at={}", crate::instr::raw()); }
         let i0 = crate::instr::raw();
         let start = fe.file.pos as usize;
@@ -1985,6 +1989,9 @@ fn module(cx: &mut Cx, file: &Path, m: &str, k: usize, stock: usize, start: usiz
             eprintln!("CMD_KIND module={m} k={k} kind={} inner={}", e.m.st.names.display(s.kind()), e.m.st.names.display(inner));
         }
         if Frontend::is_eoi(&cx.ps, &stx) {
+            if let Err(x) = crate::elab::lean_meta::compile_flush(e) {
+                return Status::Failed { stage: "elaborate", command: Some(k), line: None, kind: None, reason: message(e, x) };
+            }
             e.enter_top_level_command(&stx, &fe.file.src);
             let eoi = stx.to_syntax();
             let meta0 = meta_instructions();

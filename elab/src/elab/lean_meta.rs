@@ -63,7 +63,8 @@ pub mod parser;
 mod phm;
 mod proof_runtime;
 mod compile_job;
-pub(crate) use compile_job::{Done as CompileDone, Job as CompileJob, set_worker as set_compile_worker};
+pub(crate) use compile_job::{Done as CompileDone, Job as CompileJob, at_command as compile_at_command, flush as compile_flush,
+    report as compile_report, set_worker as set_compile_worker};
 mod proof_graph;
 pub(crate) use proof_runtime::ProofRuntime;
 mod postponed;

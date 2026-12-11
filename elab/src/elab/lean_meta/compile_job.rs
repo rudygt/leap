@@ -1,17 +1,25 @@
-//! A compile job on a module's compiler worker ([`crate::build::compile_worker`]), which has an elaborator and a store
-//! of its own. The command thread sends the job, with the module up to it when the worker has none of it yet; the
-//! worker compiles as the command thread would; its effects come back as the Lean objects of the extension states the
-//! compile changed, before and after, transported between the runtimes ([`BranchLeanGraph`]), and the command thread
-//! replays each change onto its own state with the extension's `replay?`, as `realizeConst` replays a realization's.
-use super::{LeanRecord, Meta, env, proof_graph::BranchLeanGraph};
+//! A module's compiles on its compiler worker ([`crate::build::compile_worker`]), which has an elaborator and a store
+//! of its own. Once a compile of the module goes to the worker, every later one does, in order, so the worker's
+//! compiler states are the ones the command thread's serial compiles would have made. A job carries the module's
+//! additions since the last one; the worker returns the extension states its compile changed, transported between the
+//! runtimes ([`BranchLeanGraph`]), with its records and messages.
+//!
+//! The command thread goes on without waiting. It commits a job, replacing each changed state with the job's, once it
+//! is done at a command's start, at the module's end, and before it reads a state some job changed. A commit checks
+//! that each state it replaces is the one the job compiled from, and that the command thread read none of them while
+//! the job was out. The first job is waited for, to learn which states the module's compiles change.
+use super::{LeanRecord, Meta, MetaHost, env, lend::Lend, proof_graph::BranchLeanGraph};
 use crate::core::Core;
-use crate::elab::branch_result::BranchModuleDelta;
+use crate::elab::branch_result::{BranchModuleDelta, ModuleMark};
 use crate::elab::{CompileErrors, CompileGroup, Elab};
 use crate::meta::Meta as NativeMeta;
 use crate::name::{Name, Names, Part};
 use crate::syntax::Syntax;
-use lean_rt::interp::Trap;
+use lean_rt::interp::{Rt, Trap};
 use lean_rt::obj::Obj;
+use rustc_hash::FxHashSet;
+use std::collections::VecDeque;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;
 
 type R<T> = Result<T, crate::meta::Ex>;
@@ -39,7 +47,8 @@ fn unwire(names: &mut Names, w: &[Component]) -> Name {
 
 /// A compile the command thread sends.
 pub(crate) struct Job {
-    delta: Option<BranchModuleDelta>,
+    /// The module's additions the worker does not have, as a whole module for the first job.
+    delta: (bool, BranchModuleDelta),
     groups: Vec<(Vec<Vec<Component>>, CompileErrors)>,
     inlines: Vec<(Vec<Component>, u8, bool)>,
     impls: Vec<(Vec<Component>, Vec<Component>)>,
@@ -48,91 +57,328 @@ pub(crate) struct Job {
 /// A compile's effects, as the worker returns them.
 pub(crate) struct Done {
     graph: BranchLeanGraph,
-    /// The extensions whose states the compile changed, by index: each extension and its states before and after are
-    /// the graph's first roots, in threes.
+    /// The extensions whose live states the compile changed, by index; their states after it are the graph's first
+    /// roots.
     changed: Vec<usize>,
     /// The records of the compile's command; their entries are the graph's remaining roots.
     records: Vec<String>,
     messages: Vec<String>,
-    /// The worker's time for the job, installing the module included.
-    pub(crate) seconds: f64,
+    /// The worker's time for the job, installing the module's additions included.
+    seconds: f64,
 }
 
-type Worker = Box<dyn FnMut(Job) -> Result<Done, String>>;
+/// A worker: send it a job, receive the job's effects when it is done.
+pub(crate) type Worker = Box<dyn FnMut(Job) -> Receiver<Result<Done, String>>>;
+
+/// A job sent and not committed.
+struct Pending {
+    reply: Receiver<Result<Done, String>>,
+    /// The live states it compiled from: the command thread's when it was sent, with the jobs' before it.
+    from: env::ExtensionStates,
+    /// The extensions the command thread read while the job was out.
+    reads: FxHashSet<usize>,
+    command: usize,
+    row: usize,
+}
+
+/// A committed job's records and messages, which the command thread takes outside the runtime.
+struct Taken {
+    records: Vec<LeanRecord>,
+    messages: Vec<String>,
+    command: usize,
+}
+
+/// A job's timing: its names; capture, wait and commit seconds; the worker's seconds; and from sending to commit.
+#[derive(Default)]
+struct Row {
+    names: String,
+    command: usize,
+    capture: f64,
+    wait: f64,
+    commit: f64,
+    worker: f64,
+    sent: Option<Instant>,
+    out: f64,
+    records: usize,
+    messages: usize,
+}
+
+#[derive(Default)]
+struct Queue {
+    worker: Option<Worker>,
+    /// Whether a job went to the worker: every later compile goes there too.
+    started: bool,
+    /// The command thread compiled after the worker had: the rest of the module's compiles stay on the command thread.
+    stopped: bool,
+    mark: ModuleMark,
+    /// The marks the command thread applied before the first job, which that job applies again.
+    marks: (Vec<(Name, u8, bool)>, Vec<(Name, Name)>),
+    pending: VecDeque<Pending>,
+    taken: Vec<Taken>,
+    /// The extensions some job changed: reading one waits for the jobs out.
+    changed: FxHashSet<usize>,
+    /// The live states after the last commit.
+    committed: Option<env::ExtensionStates>,
+    command: usize,
+    rows: Vec<Row>,
+    /// Records or messages taken after their command.
+    late: usize,
+    /// A commit is replacing states: its reads are its own.
+    committing: bool,
+}
 
 thread_local! {
-    /// The module's compiler worker, while it takes jobs.
-    static WORKER: std::cell::RefCell<Option<Worker>> = const { std::cell::RefCell::new(None) };
-    /// Whether the worker has the module up to its last job.
-    static SENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The marks the command thread applied before the worker's first job, which that job applies again.
-    static MARKS: std::cell::RefCell<(Vec<(Name, u8, bool)>, Vec<(Name, Name)>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    static QUEUE: std::cell::RefCell<Queue> = std::cell::RefCell::new(Queue::default());
 }
 
 /// Give the module's compiles to `worker` (`None`: no worker).
 pub(crate) fn set_worker(worker: Option<Worker>) {
-    WORKER.with(|w| *w.borrow_mut() = worker);
-    SENT.with(|s| s.set(false));
-    MARKS.with(|m| *m.borrow_mut() = Default::default());
+    QUEUE.with(|q| *q.borrow_mut() = Queue { worker, ..Queue::default() });
 }
 
-/// Compile `groups` on the module's worker when it has one and this compile is its first: the worker has the module's
-/// exact prefix only then. Whether the worker compiled them.
+fn meta_err(Trap(t): Trap) -> crate::meta::Ex {
+    crate::meta::Ex::error(format!("a compile on the module's worker: {t}"))
+}
+
+/// Compile `groups` on the module's worker when the module's compiles go there. Whether they went.
 pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlines: &[(Name, u8, bool)], impls: &[(Name, Name)],
     recovering: bool) -> R<bool> {
-    if recovering || groups.iter().any(|g| g.realized_for.is_some()) || SENT.with(|s| s.get())
-        || !WORKER.with(|w| w.borrow().is_some()) {
+    let (has_worker, started, stopped) = QUEUE.with(|q| { let q = q.borrow(); (q.worker.is_some(), q.started, q.stopped) });
+    if !has_worker || stopped {
         return Ok(false);
     }
     let Some(e) = (e as &mut dyn std::any::Any).downcast_mut::<Elab<NativeMeta>>() else { return Ok(false) };
-    // A batch of marks alone stays on the command thread; the first job applies them again.
-    if groups.is_empty() {
-        MARKS.with(|m| {
-            let mut m = m.borrow_mut();
-            m.0.extend_from_slice(inlines);
-            m.1.extend_from_slice(impls);
+    // A compile the worker cannot take runs here, after the worker's, and the worker's states are no longer the
+    // command thread's.
+    if recovering || groups.iter().any(|g| g.realized_for.is_some()) {
+        if started {
+            flush(e)?;
+            QUEUE.with(|q| q.borrow_mut().stopped = true);
+        }
+        return Ok(false);
+    }
+    // Before the first job, a batch of marks alone stays here; the first job applies them again.
+    if groups.is_empty() && !started {
+        QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            q.marks.0.extend_from_slice(inlines);
+            q.marks.1.extend_from_slice(impls);
         });
         return Ok(false);
     }
-    let (mut all_inlines, mut all_impls) = MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    let t0 = Instant::now();
+    let from = {
+        let meta = Meta::enter(e).ok_or_else(|| crate::meta::Ex::error("a compile without the meta layer"))?;
+        env::live_states(&meta.rt)
+    };
+    // The command thread changed a state a job had changed, with no job out: it compiled on its own.
+    let diverged = QUEUE.with(|q| {
+        let q = q.borrow();
+        q.pending.is_empty() && q.committed.as_ref().is_some_and(|c| q.changed.iter().any(|i| c.get(i) != from.get(i)))
+    });
+    if diverged {
+        eprintln!("COMPILE_JOB module={} stopped: the command thread changed the compiler's states", e.m.st_ref().names.display(e.module));
+        QUEUE.with(|q| q.borrow_mut().stopped = true);
+        return Ok(false);
+    }
+    let (mut all_inlines, mut all_impls) = QUEUE.with(|q| std::mem::take(&mut q.borrow_mut().marks));
     all_inlines.extend_from_slice(inlines);
     all_impls.extend_from_slice(impls);
-    let t0 = Instant::now();
-    let job = e.compile_job(groups, &all_inlines, &all_impls);
-    let captured = t0.elapsed().as_secs_f64();
-    SENT.with(|s| s.set(true));
-    let t1 = Instant::now();
-    let done = WORKER.with(|w| (w.borrow_mut().as_mut().expect("the module's compiler worker"))(job))
-        .map_err(|m| crate::meta::Ex::error(format!("compile on the worker: {m}")))?;
-    let waited = t1.elapsed().as_secs_f64();
-    let t2 = Instant::now();
-    let worker_seconds = done.seconds;
-    e.commit_compile_job(done)?;
-    let committed = t2.elapsed().as_secs_f64();
-    let names: Vec<String> = groups.iter().flat_map(|g| g.names.iter().map(|&n| e.m.st_ref().names.display(n))).collect();
-    eprintln!("COMPILE_JOB module={} names={} capture={captured:.3}s wait={waited:.3}s worker={worker_seconds:.3}s commit={committed:.3}s",
-        e.m.st_ref().names.display(e.module), names.join(","));
+    let (first, delta) = QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        let first = !q.started;
+        q.started = true;
+        let delta = if first {
+            q.mark = ModuleMark::at(e);
+            BranchModuleDelta::at_signature(e)
+        } else {
+            BranchModuleDelta::since(e, &mut q.mark)
+        };
+        (first, delta)
+    });
+    let names = &e.m.st_ref().names;
+    let job = Job {
+        delta: (first, delta),
+        groups: groups.iter().map(|g| (g.names.iter().map(|&n| wire(names, n)).collect(), g.errors)).collect(),
+        inlines: all_inlines.iter().map(|&(n, k, attr)| (wire(names, n), k, attr)).collect(),
+        impls: all_impls.iter().map(|&(n, i)| (wire(names, n), wire(names, i))).collect(),
+    };
+    let label: Vec<String> = groups.iter().flat_map(|g| g.names.iter().map(|&n| names.display(n))).collect();
+    QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        let reply = (q.worker.as_mut().expect("the module's compiler worker"))(job);
+        let command = q.command;
+        let row = q.rows.len();
+        q.rows.push(Row { names: label.join(","), command, capture: t0.elapsed().as_secs_f64(), sent: Some(Instant::now()), ..Row::default() });
+        q.pending.push_back(Pending { reply, from, reads: FxHashSet::default(), command, row });
+    });
+    if first {
+        flush(e)?;
+    }
     Ok(true)
 }
 
-impl Elab<NativeMeta> {
-    /// The job compiling `groups` with the marks `inlines` and `impls`, with the module up to here.
-    fn compile_job(&self, groups: &[CompileGroup], inlines: &[(Name, u8, bool)], impls: &[(Name, Name)]) -> Job {
-        let names = &self.m.st_ref().names;
-        Job {
-            delta: Some(BranchModuleDelta::at_signature(self)),
-            groups: groups.iter().map(|g| (g.names.iter().map(|&n| wire(names, n)).collect(), g.errors)).collect(),
-            inlines: inlines.iter().map(|&(n, k, attr)| (wire(names, n), k, attr)).collect(),
-            impls: impls.iter().map(|&(n, i)| (wire(names, n), wire(names, i))).collect(),
+/// Whether reading extension `index`'s state waits for the jobs out: some job changed it. A read that does not is
+/// noted for their commits' check.
+pub(in crate::elab::lean_meta) fn reading(index: usize) -> bool {
+    QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        if q.pending.is_empty() || q.committing {
+            return false;
+        }
+        if q.changed.contains(&index) {
+            return true;
+        }
+        for p in q.pending.iter_mut() {
+            p.reads.insert(index);
+        }
+        false
+    })
+}
+
+/// Before the command thread reads or sets extension `index`'s state: commit the jobs out if the read waits for them
+/// ([`reading`]).
+pub(in crate::elab::lean_meta) fn on_read<C: Core>(rt: &mut Rt<MetaHost<C>>, index: usize) -> lean_rt::interp::R<()> {
+    if reading(index) { commit_states(rt, true) } else { Ok(()) }
+}
+
+/// Commit the jobs out, in order, inside the running runtime: all of them, waiting for each (`wait`), or those done.
+/// Their records and messages wait for [`take`].
+fn commit_states<C: Core>(rt: &mut Rt<MetaHost<C>>, wait: bool) -> lean_rt::interp::R<()> {
+    loop {
+        let waited = Instant::now();
+        let received = QUEUE.with(|q| {
+            let q = q.borrow();
+            let Some(p) = q.pending.front() else { return None };
+            Some(if wait { p.reply.recv().map_err(|_| TryRecvError::Disconnected) } else { p.reply.try_recv() })
+        });
+        let done = match received {
+            None | Some(Err(TryRecvError::Empty)) => return Ok(()),
+            Some(Err(TryRecvError::Disconnected)) => return Err(Trap("the compiler worker stopped".into())),
+            Some(Ok(done)) => done.map_err(Trap)?,
+        };
+        let wait_seconds = waited.elapsed().as_secs_f64();
+        let p = QUEUE.with(|q| q.borrow_mut().pending.pop_front().expect("the job received"));
+        let t = Instant::now();
+        let (records, messages) = (done.records.len(), done.messages.len());
+        let worker = done.seconds;
+        QUEUE.with(|q| q.borrow_mut().committing = true);
+        let taken = commit(rt, done, &p);
+        QUEUE.with(|q| q.borrow_mut().committing = false);
+        let taken = taken?;
+        let commit_seconds = t.elapsed().as_secs_f64();
+        let live = env::live_states(rt);
+        QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            q.taken.push(taken);
+            let row = &mut q.rows[p.row];
+            row.wait = wait_seconds;
+            row.commit = commit_seconds;
+            row.worker = worker;
+            row.out = row.sent.map_or(0.0, |s| s.elapsed().as_secs_f64());
+            row.records = records;
+            row.messages = messages;
+            q.committed = Some(live);
+        });
+    }
+}
+
+/// Replace each state job `p` changed with the job's, having checked that the command thread's is still the one the
+/// job compiled from and that the command thread did not read it while the job was out; the job's records are checked
+/// before any state is replaced. Later jobs out compiled from the replacements.
+fn commit<C: Core>(rt: &mut Rt<MetaHost<C>>, done: Done, p: &Pending) -> lean_rt::interp::R<Taken> {
+    let live = env::live_states(rt);
+    for &i in &done.changed {
+        if live.get(&i) != p.from.get(&i) {
+            return Err(Trap(format!("extension {i}'s state changed on the command thread while a worker compiled from it")));
+        }
+        if p.reads.contains(&i) {
+            return Err(Trap(format!("the command thread read extension {i}'s state while a worker's compile changed it")));
         }
     }
+    let objs = done.graph.replay(rt, &Default::default());
+    let (states, entries) = objs.split_at(done.changed.len());
+    let mut records = Vec::with_capacity(done.records.len());
+    for (record, entries) in done.records.into_iter().zip(entries) {
+        crate::record::Record::from_json(&mut rt.elab().m.st().names, &crate::json::J::parse(&record))
+            .map_err(|e| Trap(format!("a worker's record {record}: {e}")))?;
+        records.push(LeanRecord { record, entries: entries.clone().downcast().map_err(Trap)? });
+    }
+    for (&i, state) in done.changed.iter().zip(states) {
+        let state: env::State = state.clone().into();
+        env::install_live_state(rt, i, state.clone())?;
+        QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            q.changed.insert(i);
+            for later in q.pending.iter_mut() {
+                later.from.insert(i, state.clone());
+            }
+        });
+    }
+    Ok(Taken { records, messages: done.messages, command: p.command })
+}
 
-    /// Run `job` on this worker's elaborator: install the module it carries, compile, and take the extension states
-    /// the compile changed, the records of its command and its messages.
+/// At command `k`'s start: commit the jobs done and take their records and messages.
+pub(crate) fn at_command(e: &mut Elab<NativeMeta>, k: usize) -> R<()> {
+    let pending = QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        q.command = k;
+        !q.pending.is_empty()
+    });
+    if pending {
+        let mut meta = Meta::enter(e).ok_or_else(|| crate::meta::Ex::error("a compile without the meta layer"))?;
+        commit_states(&mut meta.rt, false).map_err(meta_err)?;
+    }
+    take(e)
+}
+
+/// Commit every job out, waiting for each, and take their records and messages.
+pub(crate) fn flush(e: &mut Elab<NativeMeta>) -> R<()> {
+    if QUEUE.with(|q| !q.borrow().pending.is_empty()) {
+        let mut meta = Meta::enter(e).ok_or_else(|| crate::meta::Ex::error("a compile without the meta layer"))?;
+        commit_states(&mut meta.rt, true).map_err(meta_err)?;
+    }
+    take(e)
+}
+
+/// Take the committed jobs' records and messages, in their order.
+fn take(e: &mut Elab<NativeMeta>) -> R<()> {
+    let (taken, command) = QUEUE.with(|q| { let mut q = q.borrow_mut(); (std::mem::take(&mut q.taken), q.command) });
+    for t in taken {
+        if t.command != command && !(t.records.is_empty() && t.messages.is_empty()) {
+            QUEUE.with(|q| q.borrow_mut().late += 1);
+        }
+        e.take_records(t.records)?;
+        for line in t.messages {
+            e.module_messages.push(line);
+        }
+    }
+    Ok(())
+}
+
+/// The module's jobs, one line each, and a summary line.
+pub(crate) fn report() -> Vec<String> {
+    QUEUE.with(|q| {
+        let q = q.borrow();
+        let mut lines: Vec<String> = q.rows.iter().map(|r| format!(
+            "cmd={} names={} capture={:.4} wait={:.4} commit={:.4} worker={:.4} out={:.4} records={} messages={}",
+            r.command, r.names, r.capture, r.wait, r.commit, r.worker, r.out, r.records, r.messages)).collect();
+        let sum = |f: fn(&Row) -> f64| q.rows.iter().map(f).sum::<f64>();
+        lines.push(format!("jobs={} capture={:.3} wait={:.3} commit={:.3} worker={:.3} late={} stopped={} changed={:?}",
+            q.rows.len(), sum(|r| r.capture), sum(|r| r.wait), sum(|r| r.commit), sum(|r| r.worker), q.late, q.stopped,
+            { let mut c: Vec<_> = q.changed.iter().copied().collect(); c.sort(); c }));
+        lines
+    })
+}
+
+impl Elab<NativeMeta> {
+    /// Run `job` on this worker's elaborator: install the module's additions it carries, compile, and take the
+    /// extension states the compile changed, the records of its command and its messages.
     pub(crate) fn run_compile_job(&mut self, job: Job) -> Result<Done, String> {
         let t0 = Instant::now();
-        if let Some(delta) = job.delta {
-            delta.install_module(self)?;
+        match job.delta {
+            (true, delta) => delta.install_module(self)?,
+            (false, delta) => delta.install_more(self)?,
         }
         let st = &mut self.m.st;
         let groups: Vec<CompileGroup> = job.groups.iter().map(|(names, errors)| CompileGroup {
@@ -144,73 +390,54 @@ impl Elab<NativeMeta> {
         let inlines: Vec<(Name, u8, bool)> = job.inlines.iter().map(|(n, k, attr)| (unwire(&mut st.names, n), *k, *attr)).collect();
         let impls: Vec<(Name, Name)> = job.impls.iter().map(|(n, i)| (unwire(&mut st.names, n), unwire(&mut st.names, i))).collect();
         let before = {
-            let meta = Meta::enter(self).ok_or("the worker's meta layer")?;
-            env::live_states(&meta.rt)
+            let mut meta = Meta::enter(self).ok_or("the worker's meta layer")?;
+            env::caught_up_states(&mut meta.rt).map_err(|Trap(t)| t)?
         };
-        let records = self.with_exporting(false, |me| me.lean_meta_compile_records(&groups, &inlines, &impls, false))
-            .map_err(|e| format!("{e:?}"))?;
-        drop(self.command_logged_errors());
+        let (records, carried) = env::carried_during(|| self.with_exporting(false, |me| me.lean_meta_compile_records(&groups, &inlines, &impls, false)));
+        let records = records.map_err(|e| format!("{e:?}"))?;
+        let errors = self.command_logged_errors();
         let messages = self.take_module_messages();
+        if !errors.is_empty() {
+            return Err(format!("the compile logged errors: {}", errors.join("; ")));
+        }
         let mut meta = Meta::enter(self).ok_or("the worker's meta layer")?;
         let rt = &mut meta.rt;
-        let after = env::live_states(rt);
+        let after = env::caught_up_states(rt).map_err(|Trap(t)| t)?;
+        if let Some(i) = before.keys().find(|i| !after.contains_key(i)) {
+            return Err(format!("the compile removed extension {i}'s state"));
+        }
         let mut changed = Vec::new();
         let mut roots: Vec<Obj> = Vec::new();
+        // The states Lean code changed; the others the host built or cached as it read them.
         for (&i, s1) in after.iter() {
-            if before.get(&i).is_some_and(|s0| s0 == s1) {
-                continue;
+            if carried.contains(&i) && before.get(&i) != Some(s1) {
+                changed.push(i);
+                roots.push(s1.ref_handle().to_owned());
             }
-            let Some((ext, declared)) = env::modified_extension(rt, i).map_err(|Trap(t)| t)? else {
-                return Err(format!("the compile changed extension {i}'s state without modifying it"));
-            };
-            if !declared.is_empty() {
-                eprintln!("COMPILE_JOB extension {i} changed without modifyStateImpl: {declared}");
-            }
-            if ext.borrow().field(3).is_scalar() {
-                return Err(format!("the compile changed extension {i}, which has no replay?"));
-            }
-            let s0 = env::current_state(rt, ext.borrow(), &before).map_err(|Trap(t)| t)?;
-            changed.push(i);
-            roots.push(ext);
-            roots.push(s0.ref_handle().to_owned());
-            roots.push(s1.ref_handle().to_owned());
         }
         let mut texts = Vec::with_capacity(records.len());
         for r in records {
             roots.push(r.entries.erase());
             texts.push(r.record);
         }
+        // A closure of a function this runtime added means nothing in the command thread's.
+        let local: FxHashSet<u32> = (rt.imported_function_count() as u32..rt.fns.len() as u32).collect();
         let refs: Vec<_> = roots.iter().map(Obj::borrow).collect();
-        let graph = BranchLeanGraph::capture(rt, &refs, &Default::default())?;
+        let graph = match BranchLeanGraph::capture(rt, &refs, &local) {
+            Ok(graph) => graph,
+            Err(e) => {
+                let names = env::extension_names(rt).map_err(|Trap(t)| t)?;
+                let mut refused = Vec::new();
+                for (k, r) in refs.iter().enumerate() {
+                    if let Err(why) = BranchLeanGraph::capture(rt, std::slice::from_ref(r), &local) {
+                        let what = changed.get(k).map_or_else(|| format!("record {}", k - changed.len()),
+                            |i| format!("extension {i} {}", names.get(i).map_or("?", String::as_str)));
+                        refused.push(format!("{what}: {why}"));
+                    }
+                }
+                return Err(format!("{e} ({})", refused.join("; ")));
+            }
+        };
         Ok(Done { graph, changed, records: texts, messages, seconds: t0.elapsed().as_secs_f64() })
-    }
-
-    /// Take up a worker's compile: replay each changed extension's change onto this runtime's state, then the compile's
-    /// records and messages, as if this runtime had compiled.
-    fn commit_compile_job(&mut self, done: Done) -> R<()> {
-        let err = |Trap(t): Trap| crate::meta::Ex::error(format!("committing a worker's compile: {t}"));
-        let mut meta = Meta::enter(self).ok_or_else(|| crate::meta::Ex::error("a compile without the meta layer"))?;
-        let rt = &mut meta.rt;
-        let objs = done.graph.replay(rt, &Default::default());
-        let live = env::live_states(rt);
-        for (k, &i) in done.changed.iter().enumerate() {
-            let (ext, s0, s1) = (&objs[3 * k], &objs[3 * k + 1], &objs[3 * k + 2]);
-            let replay = ext.borrow().field(3).field(0).to_owned();
-            let current = env::current_state(rt, ext.borrow(), &live).map_err(err)?;
-            let new = rt.apply_objs(replay, [s0.clone(), s1.clone(), Obj::scalar(0), current.ref_handle().to_owned()])
-                .map_err(err)?;
-            env::install_live_state(rt, i, new.into()).map_err(err)?;
-        }
-        let first_entry = 3 * done.changed.len();
-        let mut records = Vec::with_capacity(done.records.len());
-        for (record, entries) in done.records.into_iter().zip(&objs[first_entry..]) {
-            records.push(LeanRecord { record, entries: entries.clone().downcast().map_err(|t| err(Trap(t)))? });
-        }
-        drop(meta);
-        self.take_records(records)?;
-        for line in done.messages {
-            self.module_messages.push(line);
-        }
-        Ok(())
     }
 }

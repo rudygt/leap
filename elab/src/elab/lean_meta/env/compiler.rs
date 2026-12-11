@@ -263,6 +263,7 @@ fn lookup_ext<C: Core>(
     if !checked_env.engine() { return Ok(None); }
     let kind = 5 + sig as u8 + if simple_local { 2 } else { 0 };
     let env_ext = ext.field(0);
+    super::super::compile_job::on_read(rt, super::ext_idx(env_ext))?;
     // Imported entries belong to the base of the environment and are ready even when its checked
     // branch has work pending.
     let ei = ext_idx(env_ext);

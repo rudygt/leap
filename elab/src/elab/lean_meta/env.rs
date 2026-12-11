@@ -973,8 +973,6 @@ fn constants_data(o: Ref<'_>) -> usize {
 /// modifying them in this declaration (persistent maps from extension index to state).
 #[derive(Default)]
 pub struct Exts {
-    /// Each extension Lean code set or modified a state of, by index: a compile's on another runtime names these.
-    modified_extensions: FxHashMap<usize, Obj>,
     is_build_image: Vec<bool>,
     ir_decl_map_cache: Option<(State, lean_rt::name::NameSet)>,
     compiler_entries: compiler::Entries,
@@ -7325,6 +7323,7 @@ fn state<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>, version: usize) -> R<State> {
 /// [`state`], with whether the version holds a state of its own for the extension (a frozen version holds all of its
 /// context's) rather than the module's.
 fn state_of<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>, version: usize) -> R<(State, bool)> {
+    super::compile_job::on_read(rt, ext_idx(ext))?;
     let _meter = super::meters::enter(super::meters::Kind::ExtensionBuild);
     if !rt.host.exts.checked_views.is_empty() && let Some(&viewed) = rt.host.exts.checked_views.get(&version) {
         let i = ext_idx(ext);
@@ -8510,6 +8509,7 @@ pub fn carry<C: Core>(rt: &mut Rt<H<C>>, env: Env<'_>, idxs: &[usize]) -> R<()> 
     }
     for &i in idxs {
         let s = rt.host.exts.versions[v - 1][&i].clone();
+        CARRIED.with(|c| if let Some(c) = c.borrow_mut().as_mut() { c.insert(i); });
         install_state(rt, i, s, "carry")?;
         // The carried state has already taken the journal through this version's mark.
         let through = rt.host.exts.version_records[v - 1].of(i);
@@ -10364,6 +10364,7 @@ pub(crate) fn own_extension_version<C: Core>(rt: &mut Rt<H<C>>, objects: &mut su
 
 /// A new version of the states `exts` with extension `ext`'s state `s` (owned).
 fn set_version<C: Core>(rt: &mut Rt<H<C>>, exts: Ref<'_>, ext: Ref<'_>, s: Obj) -> R<Obj> {
+    super::compile_job::on_read(rt, ext_idx(ext))?;
     let mode = ext.field(2);
     if !mode.is_scalar() || mode.unbox() == 0 { rt.host.exts.checked_extensions.insert(ext_idx(ext)); }
     let v = exts_version(exts)?;
@@ -10376,6 +10377,7 @@ fn set_version<C: Core>(rt: &mut Rt<H<C>>, exts: Ref<'_>, ext: Ref<'_>, s: Obj) 
 
 /// Set an owned extension array, reusing a unique version as Lean's `Array.set` does.
 fn set_owned_version<C: Core>(rt: &mut Rt<H<C>>, exts: Obj, ext: Ref<'_>, s: Obj) -> R<Obj> {
+    super::compile_job::on_read(rt, ext_idx(ext))?;
     let v = exts_version(exts.borrow())?;
     if v != 0 && v & (1 << 63) == 0 && exts.is_exclusive() {
         let mode = ext.field(2);
@@ -10605,6 +10607,8 @@ fn with_env_state_fast<C: Core, T>(
     f: impl FnOnce(Ref<'_>) -> T,
 ) -> Option<T> {
     let i = ext_idx(ext_base);
+    // A read that waits for the compiler worker's jobs takes the slow path.
+    if super::compile_job::reading(i) { return None; }
     {
         let exts = &rt.host.exts;
         while v != 0 && !exts.checked_views.is_empty() {
@@ -11354,7 +11358,6 @@ lean_rt::prim! {
 /// `modifyStateImpl` of `ext` (borrowed) on `exts` with `f` (both consumed).
 fn modify_state<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>, exts: Obj, f: Obj) -> R<Obj> {
     let _meter = super::meters::enter(super::meters::Kind::Environment);
-    note_modified(rt, ext);
     let v = exts_version(exts.borrow())?;
     sync_version(rt, v)?;
     // `Array.modify` transfers a unique array's element into the callback. Removing the map entry
@@ -11376,7 +11379,6 @@ lean_rt::prim! {
             return rt.fallback_fn((Erased, ext, exts, s));
         }
         let _meter = super::meters::enter(super::meters::Kind::Environment);
-        note_modified(rt, ext);
         set_owned_version(rt, exts, ext, s)
     }
 }
@@ -11855,7 +11857,7 @@ pub fn run_initializers<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<Result<()
 }
 
 /// The names of the registered persistent extensions by extension index.
-pub(super) fn extension_names<C: Core>(rt: &mut Rt<H<C>>) -> R<FxHashMap<usize, String>> {
+pub(in crate::elab::lean_meta) fn extension_names<C: Core>(rt: &mut Rt<H<C>>) -> R<FxHashMap<usize, String>> {
     let r = lean_rt::calls::pexts_ref(rt)?;
     let exts = r.borrow().get_owned().erase();
     let exts = exts.borrow();
@@ -13684,12 +13686,29 @@ pub(in crate::elab::lean_meta) fn live_states<C: Core>(rt: &Rt<H<C>>) -> Extensi
     rt.host.exts.base.clone()
 }
 
-/// Extension `ext`'s (borrowed) state among the live states `live`, else its imported one.
-pub(in crate::elab::lean_meta) fn current_state<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>, live: &ExtensionStates) -> R<State> {
-    match live.get(&ext_idx(ext)) {
-        Some(s) => Ok(s.clone()),
-        None => import_state(rt, ext),
+thread_local! {
+    /// While a compiler worker compiles: the extensions whose states Lean code's environments carried into the module's.
+    static CARRIED: std::cell::RefCell<Option<rustc_hash::FxHashSet<usize>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f`, with the extensions whose states Lean code's environments carried into the module's meanwhile: those Lean
+/// code changed, apart from the records they take.
+pub(in crate::elab::lean_meta) fn carried_during<T>(f: impl FnOnce() -> T) -> (T, rustc_hash::FxHashSet<usize>) {
+    let outer = CARRIED.with(|c| c.borrow_mut().replace(Default::default()));
+    let r = f();
+    let carried = CARRIED.with(|c| std::mem::replace(&mut *c.borrow_mut(), outer)).unwrap_or_default();
+    (r, carried)
+}
+
+/// The live states with the module's records each takes caught up, as a proof signature captures them.
+pub(in crate::elab::lean_meta) fn caught_up_states<C: Core>(rt: &mut Rt<H<C>>) -> R<ExtensionStates> {
+    let carried: Vec<usize> = rt.host.exts.carried.iter().copied().collect();
+    for i in carried {
+        let Some(s) = rt.host.exts.base.get(&i).cloned() else { continue };
+        let s = if pending_records(rt, i) { catch_up(rt, i, s)? } else { s };
+        scope_catch_up(rt, i, s)?;
     }
+    Ok(rt.host.exts.base.clone())
 }
 
 /// Make `state` extension `index`'s live state, as a command's environment publishes it.
@@ -13697,35 +13716,3 @@ pub(in crate::elab::lean_meta) fn install_live_state<C: Core>(rt: &mut Rt<H<C>>,
     install_state(rt, index, state, "compile commit").map(drop)
 }
 
-/// Note `ext` (borrowed) among the extensions Lean code set or modified a state of.
-fn note_modified<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>) {
-    rt.host.exts.modified_extensions.entry(ext_idx(ext)).or_insert_with(|| ext.to_owned());
-}
-
-/// The compiler's extensions that are not persistent, by their declarations: compiled code may write their states
-/// without the host's `modifyStateImpl`.
-const COMPILER_EXTENSIONS: &[&str] = &[
-    "Lean.closedTermCacheExt", "Lean.Compiler.LCNF.impureExt", "Lean.Compiler.LCNF.declOrderExt",
-    "Lean.Compiler.LCNF.publicDeclsExt", "Lean.Compiler.LCNF.simpleGroundDeclExt", "Lean.Compiler.LCNF.auxDeclCacheExt",
-    "Lean.Compiler.LCNF.baseTypeExt", "_private.Lean.Compiler.LCNF.PhaseExt.0.Lean.Compiler.LCNF.baseTransparentDeclsExt",
-    "_private.Lean.Compiler.LCNF.PhaseExt.0.Lean.Compiler.LCNF.monoTransparentDeclsExt",
-    "_private.Lean.Compiler.LCNF.PhaseExt.0.Lean.Compiler.LCNF.impureTransparentDeclsExt",
-];
-
-/// The extension of index `i`: one Lean code set or modified a state of on this runtime, or one of the compiler's,
-/// with its declaration's name when it is that.
-pub(in crate::elab::lean_meta) fn modified_extension<C: Core>(rt: &mut Rt<H<C>>, i: usize) -> R<Option<(Obj, &'static str)>> {
-    if let Some(ext) = rt.host.exts.modified_extensions.get(&i) {
-        return Ok(Some((ext.clone(), "")));
-    }
-    for &n in COMPILER_EXTENSIONS {
-        let Some(f) = rt.find_str(n) else { continue };
-        let o = rt.call_values(f, Vec::new())?;
-        // A `CacheExtension` holds its `EnvExtension` first; an `EnvExtension`'s first field is its index.
-        let ext = if o.borrow().field(0).is_scalar() { o } else { o.borrow().field(0).to_owned() };
-        if ext_idx(ext.borrow()) == i {
-            return Ok(Some((ext, n)));
-        }
-    }
-    Ok(None)
-}

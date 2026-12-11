@@ -143,6 +143,31 @@ pub(super) struct BranchModuleDelta {
     recursion: serde_json::Value,
 }
 
+/// How much of the module a compiler worker has been sent ([`BranchModuleDelta::since`]).
+#[derive(Default)]
+pub(super) struct ModuleMark {
+    constants: usize,
+    module_records: usize,
+    command_records: usize,
+    matchers: usize,
+    aux_lemmas: usize,
+    eqn_owners: rustc_hash::FxHashSet<Name>,
+}
+
+impl ModuleMark {
+    /// What `e` has now.
+    pub(super) fn at(e: &Elab<crate::meta::Meta>) -> Self {
+        ModuleMark {
+            constants: e.m.env().len(),
+            module_records: e.module_records.len(),
+            command_records: e.effects.entries.visible_tagged().count(),
+            matchers: e.module_matchers.len(),
+            aux_lemmas: e.module_aux_lemmas.len(),
+            eqn_owners: e.eqn_thm_owner.keys().copied().collect(),
+        }
+    }
+}
+
 /// Module-local entries that Lean extension records do not reconstruct in the native elaborator.
 pub(super) struct BranchNativeLists {
     terms: BranchTerms,
@@ -184,8 +209,14 @@ impl BranchNativeLists {
     }
 
     fn install(self, e: &mut Elab<crate::meta::Meta>) {
-        use super::matcher::ModuleMatcherKind;
         assert!(e.module_matchers.is_empty() && e.module_aux_lemmas.is_empty(), "proof worker needs fresh module lists");
+        assert!(e.eqn_thm_owner.is_empty(), "proof worker needs fresh equation owners");
+        self.append(e);
+    }
+
+    /// Add these lists' entries after those `e` has.
+    fn append(self, e: &mut Elab<crate::meta::Meta>) {
+        use super::matcher::ModuleMatcherKind;
         let roots = self.terms.replay(&mut e.m.st);
         let mut names = roots.names.into_iter();
         let mut keys = roots.exprs.into_iter();
@@ -205,7 +236,6 @@ impl BranchNativeLists {
                 name: names.next().expect("auxiliary lemma name"), private, defeq,
             });
         }
-        assert!(e.eqn_thm_owner.is_empty(), "proof worker needs fresh equation owners");
         for _ in 0..self.eqn_owners {
             let theorem = names.next().expect("equation theorem name");
             let owner = names.next().expect("equation owner name");
@@ -238,6 +268,54 @@ impl BranchModuleDelta {
             &e.module_matchers, &e.module_aux_lemmas, &e.eqn_thm_owner);
         delta.recursion = e.recursion_json(m.env().imported_len());
         delta
+    }
+
+    /// The module additions since `mark`, which this moves past them: a compiler worker's job after its first. Records
+    /// are the module's and then the current command's, those of a command the worker saw while it ran counted once.
+    pub(super) fn since(e: &Elab<crate::meta::Meta>, mark: &mut ModuleMark) -> Self {
+        let m = &e.m;
+        let modules = m.modules.as_ref().expect("a compile job outside a module");
+        let current = modules.current.expect("a compile job outside a module");
+        let constants = modules.constants(current)
+            .filter(|&i| i >= mark.constants.max(m.env().imported_len()) && i < m.env().len())
+            .filter_map(|i| {
+                let c = m.env().at(m.st_ref(), i);
+                (m.branch_installation(c.name) == Some(i as u32) && m.sees_name_in_view(c.name))
+                    .then(|| (c.clone(), modules.exported_form(current, i).expect("module constant export")))
+            })
+            .collect::<Vec<_>>();
+        // The command whose entries the last job carried has ended when the module's records grew: they are among the
+        // new module records, already sent.
+        let module_from = if e.module_records.len() > mark.module_records { mark.module_records + mark.command_records } else { mark.module_records };
+        let command: Vec<_> = e.effects.entries.visible_tagged().map(|(layer, record)| (layer, record.clone())).collect();
+        let command_from = if e.module_records.len() > mark.module_records { 0 } else { mark.command_records };
+        let records = e.module_records.get(module_from..).unwrap_or_default().iter()
+            .map(|record| (crate::record::MODULE_LAYER, record.clone()))
+            .chain(command.get(command_from..).unwrap_or_default().iter().cloned())
+            .collect::<Vec<_>>();
+        let owners: im::HashMap<Name, Name> = e.eqn_thm_owner.iter().filter(|(t, _)| !mark.eqn_owners.contains(*t))
+            .map(|(&t, &o)| (t, o)).collect();
+        let mut delta = Self::capture_with_aux(&m.st, &constants, &[], &records,
+            &e.module_matchers[mark.matchers.min(e.module_matchers.len())..],
+            &e.module_aux_lemmas[mark.aux_lemmas.min(e.module_aux_lemmas.len())..], &owners);
+        delta.recursion = e.recursion_json(m.env().imported_len());
+        *mark = ModuleMark::at(e);
+        delta
+    }
+
+    /// Install module additions after those a compiler worker has (`since`).
+    pub(super) fn install_more(self, e: &mut Elab<crate::meta::Meta>) -> Result<(), String> {
+        let (constants, records, native_lists, recursion) = self.replay(&mut e.m.st)?;
+        for (constant, export) in constants {
+            e.m.add_const(constant, export);
+        }
+        for (_, record) in records {
+            e.m.add_entry(&record);
+            e.module_records.push(record);
+        }
+        native_lists.append(e);
+        e.restore_recursion(&recursion);
+        Ok(())
     }
 
     /// Install the selected module additions in a worker opened on the same imported snapshot.

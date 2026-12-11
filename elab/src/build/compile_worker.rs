@@ -13,6 +13,9 @@ thread_local! {
     static RUNNING: std::cell::RefCell<Option<(Instant, std::thread::JoinHandle<Result<Report, String>>)>> = const { std::cell::RefCell::new(None) };
 }
 
+/// A job, with where its result goes.
+type Request = (crate::elab::lean_meta::CompileJob, std::sync::mpsc::Sender<Result<crate::elab::lean_meta::CompileDone, String>>);
+
 /// What a lane knows of its module when it starts the module's worker.
 pub(super) struct Seed {
     pub(super) snap: PathBuf,
@@ -61,21 +64,21 @@ impl Seed {
         let runtime = ProofRuntime::capture(e).expect("the command thread's Lean runtime");
         let started = Instant::now();
         let before = super::driver::resident();
-        let (jobs, requests) = std::sync::mpsc::channel::<crate::elab::lean_meta::CompileJob>();
-        let (results, replies) = std::sync::mpsc::channel::<Result<crate::elab::lean_meta::CompileDone, String>>();
+        let (jobs, requests) = std::sync::mpsc::channel::<Request>();
         let worker = std::thread::Builder::new().name("Lean compile".into()).stack_size(crate::stack::STACK_BYTES)
-            .spawn(move || self.serve(runtime, requests, results).map(|mut report| { report.resident_before = before; report }))
+            .spawn(move || self.serve(runtime, requests).map(|mut report| { report.resident_before = before; report }))
             .expect("start a compiler worker");
         crate::elab::lean_meta::set_compile_worker(Some(Box::new(move |job| {
-            jobs.send(job).map_err(|_| "the compiler worker stopped".to_string())?;
-            replies.recv().map_err(|_| "the compiler worker stopped".to_string())?
+            let (result, reply) = std::sync::mpsc::channel();
+            // A worker that stopped drops the request: its reply is the receiver's disconnection.
+            let _ = jobs.send((job, result));
+            reply
         })));
         RUNNING.with(|r| *r.borrow_mut() = Some((started, worker)));
     }
 
     /// Open the worker's environment, then compile the jobs sent until the module ends.
-    fn serve(self, runtime: ProofRuntime, requests: std::sync::mpsc::Receiver<crate::elab::lean_meta::CompileJob>,
-        results: std::sync::mpsc::Sender<Result<crate::elab::lean_meta::CompileDone, String>>) -> Result<Report, String> {
+    fn serve(self, runtime: ProofRuntime, requests: std::sync::mpsc::Receiver<Request>) -> Result<Report, String> {
         let at = (Instant::now(), crate::instr::raw());
         let installed = runtime.install();
         let install = (at.0.elapsed().as_secs_f64(), crate::instr::raw() - at.1);
@@ -84,17 +87,17 @@ impl Seed {
             Ok(opened) => opened,
             Err(e) => {
                 // The command thread's first job learns why.
-                for _ in requests { let _ = results.send(Err(e.clone())); }
+                for (_, result) in requests { let _ = result.send(Err(e.clone())); }
                 return Err(e);
             }
         };
         report.runtime = install;
         report.phases.insert(0, ("runtime", install.0, install.1));
-        for job in requests {
+        for (job, result) in requests {
             let t = Instant::now();
             let done = cx.e.run_compile_job(job);
             report.jobs.push(t.elapsed().as_secs_f64());
-            if results.send(done).is_err() { break; }
+            if result.send(done).is_err() { break; }
         }
         report.resident = super::driver::resident();
         drop(cx);
