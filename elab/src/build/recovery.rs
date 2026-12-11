@@ -495,12 +495,13 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
     let mut lane_externs_len = vec![usize::MAX; lanes.count];
     let zygote_watch_log = lanes.root.join("write-watch-zygote.jsonl");
     leap_sys::write_watch::log_header(&zygote_watch_log);
-    let mut lane_forks: u64 = 0;
+    let lane_forks = std::cell::Cell::new(0u64);
     // In the lane: its index; in the parent: none, with the lane running.
-    let mut fork = |i: usize, module: usize, kernel: Option<(String, crate::kernel::worker::EndpointId)>, failures: &Failures,
+    let fork = |i: usize, module: usize, kernel: Option<(String, crate::kernel::worker::EndpointId)>, failures: &Failures,
                 dirty: &mut bool, externs_stale: bool, oom_before: Option<u64>,
                 running: &mut rustc_hash::FxHashMap<libc::pid_t, LaneProcess>, watch: &mut Watch| -> Option<usize> {
-        lane_forks += 1;
+        let cur_forks = lane_forks.get() + 1;
+        lane_forks.set(cur_forks);
         let attempt_id = if leap_sys::write_watch::enabled() {
             leap_sys::write_watch::next_attempt_id()
         } else {
@@ -577,8 +578,8 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                 zygote_after_fork_parent();
                 drop(done_write);
                 running.insert(pid, LaneProcess { lane: i, pidfd, done: Some(done_read) });
-                if lane_forks > 0 && lane_forks % 1000 == 0 {
-                    log_zygote_memory(lane_forks);
+                if cur_forks > 0 && cur_forks % 1000 == 0 {
+                    log_zygote_memory(cur_forks);
                 }
                 None
             }
@@ -613,7 +614,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
         .unwrap_or_else(|| std::collections::VecDeque::from([1000usize, 2000, 2800]));
     let mut pub_census_draining = false;
     if let Some(ref cp) = pub_census_path {
-        leap_sys::allocator::pub_census_run(cp, "pre_fork", zygote.installed_count() as u64, lane_forks, &[], true);
+        leap_sys::allocator::pub_census_run(cp, "pre_fork", zygote.installed_count() as u64, lane_forks.get(), &[], true);
     }
     loop {
         // Between processes: take what the ended lanes learned, reap any exiting lanes that finished, and fork a lane
@@ -650,7 +651,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                     && !running.is_empty()
                 {
                     let pids: Vec<i32> = running.keys().chain(leaving.keys()).copied().collect();
-                    leap_sys::allocator::pub_census_run(cp, "active_lanes", zygote.installed_count() as u64, lane_forks, &pids, false);
+                    leap_sys::allocator::pub_census_run(cp, "active_lanes", zygote.installed_count() as u64, lane_forks.get(), &pids, false);
                     pub_census_draining = true;
                 }
             }
@@ -689,7 +690,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                     // Wait for in-flight restage helper before running the drained census.
                 } else {
                     if let Some(ref cp) = pub_census_path {
-                        leap_sys::allocator::pub_census_run(cp, "post_drain", zygote.installed_count() as u64, lane_forks, &[], true);
+                        leap_sys::allocator::pub_census_run(cp, "post_drain", zygote.installed_count() as u64, lane_forks.get(), &[], true);
                     }
                     pub_census_targets.pop_front();
                     pub_census_draining = false;
@@ -697,10 +698,10 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                 }
             } else {
                 if let Some(ref cp) = pub_census_path {
-                    leap_sys::allocator::pub_census_run(cp, "end", zygote.installed_count() as u64, lane_forks, &[], true);
+                    leap_sys::allocator::pub_census_run(cp, "end", zygote.installed_count() as u64, lane_forks.get(), &[], true);
                 }
-                if lane_forks > 0 {
-                    log_zygote_memory(lane_forks);
+                if lane_forks.get() > 0 {
+                    log_zygote_memory(lane_forks.get());
                 }
                 if leap_sys::write_watch::mode().watch_zygote() {
                     leap_sys::write_watch::finish_and_append_jsonl(&zygote_watch_log, "zygote", "zygote", "normal");
