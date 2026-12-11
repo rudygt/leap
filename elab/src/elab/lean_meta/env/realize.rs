@@ -746,6 +746,7 @@ fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: boo
                         view.order.retain(|(m, _)| *m != cid);
                         changed_order = true;
                     }
+                    rt.host.exts.retire_imported_order();
                     rt.host.exts.imported_order = Some((cid, src_order, view.order.clone()));
                 }
             }

@@ -336,6 +336,14 @@ struct IrOwners {
     epoch: u64,
 }
 
+/// Retire a published list of modules a view replaces.
+fn retire_module_list(table: &crate::shared::Shared<Vec<(ModuleId, bool)>>) {
+    if let Some(t) = table.frozen_ref() {
+        crate::shared::retire_published_slice(t.as_slice(), false);
+        crate::shared::retire_published(t as *const Vec<(ModuleId, bool)>, false);
+    }
+}
+
 /// An `IrOwners` value that hides an older layer's owners of the name.
 const IR_OWNER_REMOVED: u32 = u32::MAX;
 
@@ -370,11 +378,11 @@ impl IrOwners {
             return;
         }
         let _shared = leap_sys::allocator::enter_zygote_shared();
-        let sealed = std::mem::take(&mut self.own);
+        let sealed: &'static FxHashMap<u128, u32> = Box::leak(Box::new(std::mem::take(&mut self.own)));
         let mut layers = self.pub_own.clone();
         if layers.last().is_some_and(|top| top.len() <= sealed.len()) {
             let mut total = sealed.len();
-            let mut merged_away = Vec::new();
+            let mut merged_away = vec![sealed];
             while let Some(&top) = layers.last()
                 && top.len() <= total
             {
@@ -383,18 +391,21 @@ impl IrOwners {
                 merged_away.push(top);
             }
             let mut merged = FxHashMap::with_capacity_and_hasher(total, Default::default());
-            merged.extend(sealed.iter().map(|(&k, &v)| (k, v)));
-            for top in merged_away {
-                for (&k, &v) in top {
+            for layer in &merged_away {
+                for (&k, &v) in *layer {
                     merged.entry(k).or_insert(v);
                 }
             }
-            std::mem::forget(sealed);
             layers.push(Box::leak(Box::new(merged)));
+            for layer in merged_away {
+                crate::shared::retire_published(layer as *const FxHashMap<u128, u32>, false);
+            }
         } else {
-            layers.push(Box::leak(Box::new(sealed)));
+            layers.push(sealed);
         }
-        std::mem::forget(std::mem::replace(&mut self.pub_own, layers));
+        let old = std::mem::replace(&mut self.pub_own, layers);
+        crate::shared::retire_published_slice(&old, false);
+        std::mem::forget(old);
     }
 
     fn layer_for_lane(&mut self) {
@@ -1731,6 +1742,25 @@ impl Exts {
         self.added_at.map.freeze();
         self.added_at.log.freeze();
         self.epochs.freeze_for_fork();
+    }
+
+    /// Retire the current view's published order, project and visibility tables, which the next view replaces.
+    fn retire_view_tables(&self) {
+        retire_module_list(&self.order);
+        retire_module_list(&self.project);
+        self.retire_imported_order();
+        if let Some(v) = self.visible.as_ref().and_then(|v| v.frozen_ref()) {
+            crate::shared::retire_published_slice(v.bits.as_slice(), false);
+            crate::shared::retire_published(v as *const ImageView, false);
+        }
+    }
+
+    /// Retire the cached imported order (`imported_order`), which the next one replaces.
+    pub(super) fn retire_imported_order(&self) {
+        if let Some((_, a, b)) = &self.imported_order {
+            retire_module_list(a);
+            retire_module_list(b);
+        }
     }
 
     /// A new binding's identity ([`Binding::id`]), distinct within the process.
@@ -8986,6 +9016,7 @@ pub fn on_zygote_restore<C: Core>(rt: &mut Rt<H<C>>, module: &str, warmed_parser
         rt.host.exts.compiler_entries.clear_module_cache();
         rt.host.exts.compiler_entries_mod = None;
         rt.host.exts.main_module = None;
+        rt.host.exts.retire_view_tables();
         rt.host.exts.order = Default::default();
         rt.host.exts.imported_order = None;
         rt.host.exts.visible = None;
@@ -9054,6 +9085,7 @@ fn enter_module_resolved<C: Core>(
             table.freeze();
             table
         }
+        rt.host.exts.retire_view_tables();
         rt.host.exts.module_error = missing;
         rt.host.exts.main_module = compact_order.last().map(|&(m, _)| m);
         rt.host.exts.order = published(compact_order.clone());
