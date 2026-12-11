@@ -82,6 +82,7 @@ typedef struct {
 
 typedef struct {
     pthread_mutex_t lock;
+    uint8_t multi_threaded;
     uintptr_t cursor;
     uint32_t small_avail[SLAB_NUM_SMALL];
     uint32_t large_free_idx[SLAB_NUM_LARGE];
@@ -193,6 +194,17 @@ static bool slab_arena_init(const size_t* sizes, size_t nsizes, bool dontfork,
     return false;
 }
 
+static inline uint32_t slab_small_class(size_t req, size_t align) {
+    if (req <= 16) return 0;
+    uint32_t msb = 63u - (uint32_t)__builtin_clzll((unsigned long long)(req - 1));
+    uint32_t k = msb - 4u;
+    uint32_t c = (req <= (24ULL << k)) ? (2u * k + 1u) : (2u * k + 2u);
+    if ((c & 1u) != 0 && (SLAB_SMALL_SIZES[c] & (align - 1)) != 0) {
+        c++;
+    }
+    return c;
+}
+
 static void* slab_alloc(uintptr_t base, uintptr_t end, const char* name, size_t size, size_t align) {
     if (base == 0) {
         fprintf(stderr, "leap: %s arena not initialized\n", name);
@@ -207,14 +219,11 @@ static void* slab_alloc(uintptr_t base, uintptr_t end, const char* name, size_t 
     size_t req = size > align ? size : align;
 
     SlabState* st = (SlabState*)base;
-    pthread_mutex_lock(&st->lock);
+    bool locked = __builtin_expect(st->multi_threaded != 0, 0);
+    if (locked) pthread_mutex_lock(&st->lock);
 
     if (req <= 16384 && align <= 16384) {
-        uint32_t c = 0;
-        while (c < SLAB_NUM_SMALL &&
-               (SLAB_SMALL_SIZES[c] < req || (SLAB_SMALL_SIZES[c] & (align - 1)) != 0)) {
-            c++;
-        }
+        uint32_t c = slab_small_class(req, align);
         if (c < SLAB_NUM_SMALL) {
             size_t bsize = SLAB_SMALL_SIZES[c];
             uint32_t idx = st->small_avail[c];
@@ -235,7 +244,7 @@ static void* slab_alloc(uintptr_t base, uintptr_t end, const char* name, size_t 
                 if (m->free_div8 == SLAB_OFF_NONE && ((size_t)m->bump_div8 << 3) + bsize > SLAB_CHUNK_BYTES) {
                     slab_unlink_avail(st, c, idx);
                 }
-                pthread_mutex_unlock(&st->lock);
+                if (locked) pthread_mutex_unlock(&st->lock);
                 return p;
             }
             uintptr_t slab_addr;
@@ -246,7 +255,7 @@ static void* slab_alloc(uintptr_t base, uintptr_t end, const char* name, size_t 
                 slab_addr = base + ((uintptr_t)idx << 16);
             } else {
                 if (st->cursor + SLAB_CHUNK_BYTES > end) {
-                    pthread_mutex_unlock(&st->lock);
+                    if (locked) pthread_mutex_unlock(&st->lock);
                     fprintf(stderr, "leap: %s arena exhausted (small alloc %zu, used %zu MiB)\n",
                             name, size, (size_t)((st->cursor - base) >> 20));
                     abort();
@@ -266,7 +275,7 @@ static void* slab_alloc(uintptr_t base, uintptr_t end, const char* name, size_t 
             if (bsize * 2 <= SLAB_CHUNK_BYTES) {
                 slab_link_avail(st, c, idx);
             }
-            pthread_mutex_unlock(&st->lock);
+            if (locked) pthread_mutex_unlock(&st->lock);
             return (void*)slab_addr;
         }
     }
@@ -280,7 +289,7 @@ static void* slab_alloc(uintptr_t base, uintptr_t end, const char* name, size_t 
         bucket++;
     }
     if (cap_chunks < chunks) {
-        pthread_mutex_unlock(&st->lock);
+        if (locked) pthread_mutex_unlock(&st->lock);
         fprintf(stderr, "leap: %s alloc exceeds maximum block size (%zu)\n", name, size);
         abort();
     }
@@ -298,7 +307,7 @@ static void* slab_alloc(uintptr_t base, uintptr_t end, const char* name, size_t 
             aligned = (aligned + amask) & ~amask;
         }
         if (aligned + total > end || aligned + total < aligned) {
-            pthread_mutex_unlock(&st->lock);
+            if (locked) pthread_mutex_unlock(&st->lock);
             fprintf(stderr, "leap: %s arena exhausted (large alloc %zu, align %zu, used %zu MiB)\n",
                     name, size, align, (size_t)((st->cursor - base) >> 20));
             abort();
@@ -308,7 +317,7 @@ static void* slab_alloc(uintptr_t base, uintptr_t end, const char* name, size_t 
     }
     size_t idx = (slab_addr - base) >> 16;
     st->chunk_tag[idx] = (uint8_t)(SLAB_LARGE_TAG + bucket);
-    pthread_mutex_unlock(&st->lock);
+    if (locked) pthread_mutex_unlock(&st->lock);
     return (void*)slab_addr;
 }
 
@@ -324,12 +333,13 @@ static void slab_free(uintptr_t base, uintptr_t end, uintptr_t addr) {
     if (base == 0 || addr < base + SLAB_STATE_BYTES || addr >= end) return;
     SlabState* st = (SlabState*)base;
     uint32_t idx = (uint32_t)((addr - base) >> 16);
-    pthread_mutex_lock(&st->lock);
+    bool locked = __builtin_expect(st->multi_threaded != 0, 0);
+    if (locked) pthread_mutex_lock(&st->lock);
     uint8_t tag = st->chunk_tag[idx];
     if (tag < SLAB_NUM_SMALL) {
         SmallChunkMeta* m = &st->chunk_meta[idx];
         if (m->live == 0) {
-            pthread_mutex_unlock(&st->lock);
+            if (locked) pthread_mutex_unlock(&st->lock);
             return;
         }
         uintptr_t slab_addr = base + ((uintptr_t)idx << 16);
@@ -364,7 +374,7 @@ static void slab_free(uintptr_t base, uintptr_t end, uintptr_t addr) {
         st->chunk_meta[idx].next_idx = st->large_free_idx[bucket];
         st->large_free_idx[bucket] = idx;
     }
-    pthread_mutex_unlock(&st->lock);
+    if (locked) pthread_mutex_unlock(&st->lock);
 }
 
 static void* slab_realloc(uintptr_t base, uintptr_t end, const char* name,
@@ -919,9 +929,12 @@ void leap_allocator_after_fork(void) {
 
 void leap_allocator_join_fresh_heap(void) {
     if (priv_base != 0) {
+        __atomic_store_n(&((SlabState*)priv_base)->multi_threaded, 1, __ATOMIC_RELEASE);
         tls_mode = 1;
     }
-    // In a forked lane, all threads already route through `WatchedMiMalloc` -> `lane_arena`.
+    if (lane_base != 0) {
+        __atomic_store_n(&((SlabState*)lane_base)->multi_threaded, 1, __ATOMIC_RELEASE);
+    }
 }
 
 static size_t slab_usable_size(uintptr_t base, uintptr_t end, uintptr_t addr) {
@@ -1157,6 +1170,12 @@ static void* leap_raw_thread_start(void* p) {
 // guard pages in a pre-freeze global `GUARD_PAGE_RANGES` Vec in `[anon:mimalloc]`).
 // Returns a non-zero handle on success (pthread_t when joinable, 1 when detached), or 0 on error.
 uintptr_t leap_allocator_spawn_raw_thread(void (*entry)(uintptr_t), uintptr_t arg, size_t stack_size, bool detached) {
+    if (priv_base != 0) {
+        __atomic_store_n(&((SlabState*)priv_base)->multi_threaded, 1, __ATOMIC_RELEASE);
+    }
+    if (lane_base != 0) {
+        __atomic_store_n(&((SlabState*)lane_base)->multi_threaded, 1, __ATOMIC_RELEASE);
+    }
     leap_raw_thread_args_t* p = (leap_raw_thread_args_t*)malloc(sizeof(*p));
     if (!p) return 0;
     p->entry = entry;
