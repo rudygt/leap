@@ -217,6 +217,9 @@ pub struct PubRegionStats {
     pub views_used: usize,
     pub views_released: usize,
     pub bulk_pins: usize,
+    pub priv_small_live: usize,
+    pub priv_small_chunks_bytes: usize,
+    pub priv_large_bytes: usize,
 }
 
 /// Snapshot of per-region publish cursor, live-byte, and released-byte counters.

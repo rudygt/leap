@@ -643,19 +643,21 @@ void leap_allocator_prepare_publish_arena(void) {
             (void)munmap((void*)hi, (rlo + req) - hi);
         }
         // Partition the single reservation into 6 contiguous sub-regions:
-        //   1/2  `pub_dense` (2 MiB THP, immortal)
-        //   1/8  `pub_ded`, 1/8 `pub_eph` (4 KiB `MADV_NOHUGEPAGE`, per-alloc / per-page reclaim)
+        //   1/4  `pub_dense` (2 MiB THP, immortal)
+        //   3/8  `pub_ded` (2 MiB THP, per-alloc dedicated-page reclaim for hot lookup tables)
+        //   1/8  `pub_eph` (4 KiB `MADV_NOHUGEPAGE`, per-4KiB-page live-counted reclaim)
         //   1/16 `pub_simp`, 1/16 `pub_inst`, 1/8 `pub_views` (2 MiB THP, bulk 2 MiB prefix reclaim).
-        size_t dense_size = (sizes[i] / 2ULL) & ~mask;
+        size_t dense_size = (sizes[i] / 4ULL) & ~mask;
+        size_t ded_size = ((sizes[i] * 3ULL) / 8ULL) & ~mask;
         size_t eighth = (sizes[i] / 8ULL) & ~mask;
         size_t sixteenth = (sizes[i] / 16ULL) & ~mask;
         uintptr_t ded_lo = lo + dense_size;
-        uintptr_t eph_lo = ded_lo + eighth;
+        uintptr_t eph_lo = ded_lo + ded_size;
         uintptr_t simp_lo = eph_lo + eighth;
         uintptr_t inst_lo = simp_lo + sixteenth;
         uintptr_t views_lo = inst_lo + sixteenth;
-        (void)madvise((void*)lo, dense_size, MADV_HUGEPAGE);
-        (void)madvise((void*)ded_lo, (size_t)(simp_lo - ded_lo), MADV_NOHUGEPAGE);
+        (void)madvise((void*)lo, (size_t)(eph_lo - lo), MADV_HUGEPAGE);
+        (void)madvise((void*)eph_lo, (size_t)(simp_lo - eph_lo), MADV_NOHUGEPAGE);
         (void)madvise((void*)simp_lo, (size_t)(hi - simp_lo), MADV_HUGEPAGE);
         pub_base = lo;
         pub_ded_base = ded_lo;
@@ -696,9 +698,12 @@ void leap_allocator_prepare_publish_arena(void) {
             st->pub_views_released_to = views_lo;
             st->eph_pending_from_pg = 0;
             st->eph_prot_none_pg = 0;
-            // Eagerly reserve `MADV_DONTFORK` ephemeral tracking tables before any `pub_eph`
+            // Eagerly reserve `MADV_DONTFORK` dedicated and ephemeral tracking tables before any
             // pointer can be issued, so no live allocation can ever be omitted from the ledger.
             {
+                const size_t dcap = 2ULL * 1024 * 1024;
+                void* dmem = mmap(NULL, dcap * sizeof(PubDedAlloc), PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
                 const size_t ecap = 4ULL * 1024 * 1024;
                 size_t pg_cap = (size_t)((simp_lo - eph_lo) >> 12);
                 void* emem = mmap(NULL, ecap * sizeof(PubEphAlloc), PROT_READ | PROT_WRITE,
@@ -707,13 +712,16 @@ void leap_allocator_prepare_publish_arena(void) {
                                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
                 void* erel = mmap(NULL, pg_cap * sizeof(uint8_t), PROT_READ | PROT_WRITE,
                                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-                if (emem == MAP_FAILED || elive == MAP_FAILED || erel == MAP_FAILED ||
+                if (dmem == MAP_FAILED || emem == MAP_FAILED || elive == MAP_FAILED || erel == MAP_FAILED ||
+                    madvise(dmem, dcap * sizeof(PubDedAlloc), MADV_DONTFORK) != 0 ||
                     madvise(emem, ecap * sizeof(PubEphAlloc), MADV_DONTFORK) != 0 ||
                     madvise(elive, pg_cap * sizeof(uint16_t), MADV_DONTFORK) != 0 ||
                     madvise(erel, pg_cap * sizeof(uint8_t), MADV_DONTFORK) != 0) {
-                    fprintf(stderr, "leap: failed to initialize ephemeral publish metadata\n");
+                    fprintf(stderr, "leap: failed to initialize publish reclamation metadata\n");
                     abort();
                 }
+                st->ded_allocs = (PubDedAlloc*)dmem;
+                st->ded_cap = dcap;
                 st->eph_allocs = (PubEphAlloc*)emem;
                 st->eph_cap = ecap;
                 st->eph_page_live = (uint16_t*)elive;
@@ -960,7 +968,7 @@ void* leap_allocator_pub_alloc(size_t size, size_t align) {
             abort();
         }
         if (next > st->pub_ded_committed) {
-            const uintptr_t chunk = 64ULL * 1024;
+            const uintptr_t chunk = 2ULL * 1024 * 1024;
             uintptr_t target = (next + chunk - 1) & ~(chunk - 1);
             if (target > pub_eph_base) target = pub_eph_base;
             if (mprotect((void*)st->pub_ded_committed, target - st->pub_ded_committed, PROT_READ | PROT_WRITE) != 0) {
@@ -1168,13 +1176,13 @@ static void leap_trim_unused_stack(SlabState* st) {
 }
 
 static void seal_sub_4k(uintptr_t* cursor, uintptr_t* committed, uintptr_t* sealed, uintptr_t limit) {
+    (void)committed;
     if (*cursor != *sealed) {
         uintptr_t aligned = (*cursor + 4095ULL) & ~4095ULL;
         if (aligned > limit) aligned = limit;
-        if (*committed > aligned) {
-            (void)mprotect((void*)aligned, *committed - aligned, PROT_NONE);
-            *committed = aligned;
-        }
+        // Keep `[aligned, *committed)` writable (untouched pages have 0 RSS, and `write_watch`
+        // excludes `[sealed, limit)` via `leap_allocator_pub_unsealed_tails`), avoiding per-fork
+        // `mprotect` VMA splitting and preserving native 2 MiB THP faulting on first touch.
         *cursor = aligned;
         *sealed = aligned;
     }
@@ -1199,10 +1207,6 @@ void leap_allocator_seal_publish_for_fork(void) {
         uintptr_t aligned = (st->pub_cursor + 4095ULL) & ~4095ULL;
         if (aligned > pub_ded_base) aligned = pub_ded_base;
         st->pub_seal_slack_bytes += (aligned - st->pub_cursor);
-        if (st->pub_committed > aligned) {
-            (void)mprotect((void*)aligned, st->pub_committed - aligned, PROT_NONE);
-            st->pub_committed = aligned;
-        }
         st->pub_cursor = aligned;
         st->pub_sealed = aligned;
         // Every 2 MiB chunk the seal completes in the dense region becomes a huge page, so that a
@@ -1373,6 +1377,9 @@ typedef struct {
     size_t views_used;
     size_t views_released;
     size_t bulk_pins;
+    size_t priv_small_live;
+    size_t priv_small_chunks_bytes;
+    size_t priv_large_bytes;
 } PubRegionStats;
 
 void leap_allocator_pub_region_stats(PubRegionStats* out) {
@@ -1393,6 +1400,22 @@ void leap_allocator_pub_region_stats(PubRegionStats* out) {
     out->views_used = st->pub_views_cursor - pub_views_base;
     out->views_released = st->pub_views_released_bytes;
     out->bulk_pins = st->pub_bulk_pins;
+    size_t start_idx = SLAB_STATE_BYTES >> 16;
+    size_t end_idx = (st->cursor - priv_base) >> 16;
+    for (size_t idx = start_idx; idx < end_idx; ) {
+        uint8_t tag = st->chunk_tag[idx];
+        if (tag < SLAB_NUM_SMALL) {
+            out->priv_small_chunks_bytes += SLAB_CHUNK_BYTES;
+            out->priv_small_live += (size_t)st->chunk_meta[idx].live * SLAB_SMALL_SIZES[tag];
+            idx++;
+        } else if (tag >= SLAB_LARGE_TAG && tag < SLAB_LARGE_TAG + SLAB_NUM_LARGE) {
+            size_t chunks = 1ULL << (tag - SLAB_LARGE_TAG);
+            out->priv_large_bytes += chunks << 16;
+            idx += chunks;
+        } else {
+            idx++;
+        }
+    }
 }
 
 size_t leap_allocator_priv_used(void) {
