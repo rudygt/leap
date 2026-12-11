@@ -4,42 +4,263 @@ use crate::shared::{FrozenMap, Shared};
 
 const PAGE_BITS: u32 = 12;
 const WORDS: usize = (1 << PAGE_BITS) / 64;
+const CHUNK_SHIFT: u32 = 6;
+const CHUNK_LEN: usize = 1 << CHUNK_SHIFT;
+const CHUNK_MASK: usize = CHUNK_LEN - 1;
+/// Dense 2-level directory covers pages `0..4096` (up to 16,777,216 interned names) with zero hashing.
+const DENSE_PAGE_LIMIT: u32 = 4096;
 
-#[derive(Clone, Default, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+type BitPage = [u64; WORDS];
+const NONE_PAGE: Option<Shared<BitPage>> = None;
+
+#[derive(Clone, PartialEq, Eq)]
+struct PageChunk([Option<Shared<BitPage>>; CHUNK_LEN]);
+
+impl Default for PageChunk {
+    #[inline]
+    fn default() -> Self {
+        Self([NONE_PAGE; CHUNK_LEN])
+    }
+}
+
+impl PageChunk {
+    fn freeze(&mut self) {
+        for slot in &mut self.0 {
+            if let Some(page) = slot {
+                page.freeze();
+            }
+        }
+    }
+
+    fn freeze_open(&mut self) {
+        for slot in &mut self.0 {
+            if let Some(page) = slot {
+                if !page.is_frozen() {
+                    page.freeze();
+                }
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.iter().all(|s| s.is_none())
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct NameSet {
-    pages: FrozenMap<u32, Shared<Vec<u64>>>,
+    dir: Shared<Vec<Option<Shared<PageChunk>>>>,
+    overflow: Option<Box<FrozenMap<u32, Shared<BitPage>>>>,
 }
 
 impl NameSet {
+    /// Flatten and freeze all backing chunks and pages before `fork()` in `freeze_base()`.
     pub fn freeze(&mut self) {
-        self.pages.freeze_values(|page| page.freeze());
+        self.dir.freeze_with(|chunks| {
+            for chunk in chunks.iter_mut().flatten() {
+                chunk.freeze_with(PageChunk::freeze);
+            }
+        });
+        if let Some(ov) = &mut self.overflow {
+            ov.freeze_values(Shared::freeze);
+        }
+    }
+
+    /// Freeze any unfrozen zygote handles in place (O(1), 0 bytes allocated) so subsequent
+    /// clones copy only `&'static` pointers instead of deep-copying bitpages.
+    pub fn freeze_for_share(&mut self) {
+        if let Some(chunks) = self.dir.unique_mut() {
+            for chunk in chunks.iter_mut().flatten() {
+                if !chunk.is_frozen() {
+                    chunk.freeze_with(PageChunk::freeze_open);
+                }
+            }
+        }
+        self.dir.freeze();
+        if let Some(ov) = &mut self.overflow {
+            ov.layer_for_publish_values(Shared::freeze);
+        }
     }
 
     pub fn layer_for_lane(&mut self) {
-        self.pages.layer_for_lane();
+        self.dir.freeze_in_lane();
+        if let Some(ov) = &mut self.overflow {
+            ov.layer_for_lane();
+        }
+    }
+
+    #[inline]
+    fn get_page(&self, page_idx: u32) -> Option<&Shared<BitPage>> {
+        if page_idx < DENSE_PAGE_LIMIT {
+            let ci = (page_idx >> CHUNK_SHIFT) as usize;
+            let si = (page_idx as usize) & CHUNK_MASK;
+            self.dir.get(ci)?.as_ref()?.0[si].as_ref()
+        } else {
+            self.overflow.as_deref()?.get(&page_idx)
+        }
     }
 
     #[inline]
     pub fn contains(&self, name: &Name) -> bool {
         let bit = name.0 & ((1 << PAGE_BITS) - 1);
-        self.pages.get(&(name.0 >> PAGE_BITS)).is_some_and(|page| page[bit as usize / 64] & (1 << (bit % 64)) != 0)
+        self.get_page(name.0 >> PAGE_BITS)
+            .is_some_and(|page| page[bit as usize / 64] & (1 << (bit % 64)) != 0)
     }
 
     pub fn insert(&mut self, name: Name) -> bool {
-        if self.contains(&name) { return false; }
+        if self.contains(&name) {
+            return false;
+        }
+        let page_idx = name.0 >> PAGE_BITS;
         let bit = name.0 & ((1 << PAGE_BITS) - 1);
-        let page = self.pages.entry_or_insert_with(name.0 >> PAGE_BITS, || Shared::from(vec![0; WORDS]));
-        page[bit as usize / 64] |= 1 << (bit % 64);
+        let word = bit as usize / 64;
+        let mask = 1u64 << (bit % 64);
+        if page_idx < DENSE_PAGE_LIMIT {
+            let ci = (page_idx >> CHUNK_SHIFT) as usize;
+            let si = (page_idx as usize) & CHUNK_MASK;
+            let dir = &mut *self.dir;
+            if ci >= dir.len() {
+                dir.resize_with(ci + 1, || None);
+            }
+            let chunk = dir[ci].get_or_insert_with(|| Shared::from(PageChunk::default()));
+            let page = chunk.0[si].get_or_insert_with(|| Shared::from([0u64; WORDS]));
+            page[word] |= mask;
+        } else {
+            let ov = self.overflow.get_or_insert_with(|| Box::new(FrozenMap::default()));
+            let page = ov.entry_or_insert_with(page_idx, || Shared::from([0u64; WORDS]));
+            page[word] |= mask;
+        }
         true
     }
 
-    pub fn clear(&mut self) { self.pages.clear(); }
+    pub fn clear(&mut self) {
+        self.dir = Shared::default();
+        self.overflow = None;
+    }
+
+    fn iter_pages(&self) -> impl Iterator<Item = (u32, &BitPage)> {
+        let dense = self.dir.iter().enumerate().flat_map(|(ci, chunk)| {
+            chunk.iter().flat_map(move |c| {
+                c.0.iter().enumerate().filter_map(move |(si, slot)| {
+                    slot.as_ref().map(|p| (((ci << CHUNK_SHIFT) | si) as u32, &**p))
+                })
+            })
+        });
+        let ov = self.overflow.iter().flat_map(|m| m.iter().map(|(&k, v)| (k, &**v)));
+        dense.chain(ov)
+    }
+
+    fn page_count(&self) -> usize {
+        let dense: usize = self
+            .dir
+            .iter()
+            .flatten()
+            .map(|c| c.0.iter().filter(|s| s.is_some()).count())
+            .sum();
+        let ov = self.overflow.as_ref().map_or(0, |m| m.len());
+        dense + ov
+    }
+
+    fn insert_page(&mut self, page_idx: u32, page: Shared<BitPage>) {
+        if page_idx < DENSE_PAGE_LIMIT {
+            let ci = (page_idx >> CHUNK_SHIFT) as usize;
+            let si = (page_idx as usize) & CHUNK_MASK;
+            let dir = &mut *self.dir;
+            if ci >= dir.len() {
+                dir.resize_with(ci + 1, || None);
+            }
+            let chunk = dir[ci].get_or_insert_with(|| Shared::from(PageChunk::default()));
+            chunk.0[si] = Some(page);
+        } else {
+            let ov = self.overflow.get_or_insert_with(|| Box::new(FrozenMap::default()));
+            ov.insert(page_idx, page);
+        }
+    }
+}
+
+impl PartialEq for NameSet {
+    fn eq(&self, other: &Self) -> bool {
+        if self.page_count() != other.page_count() {
+            return false;
+        }
+        self.iter_pages().all(|(idx, p)| other.get_page(idx).is_some_and(|op| **op == *p))
+    }
+}
+impl Eq for NameSet {}
+
+impl std::fmt::Debug for NameSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut map = f.debug_map();
+        for (idx, p) in self.iter_pages() {
+            map.entry(&idx, &&p[..]);
+        }
+        map.finish()
+    }
+}
+
+/// Wire-compatible serializer matching the previous `struct NameSet { pages: FrozenMap<u32, Shared<Vec<u64>>> }`.
+impl serde::Serialize for NameSet {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeStruct};
+        struct PagesRef<'a>(&'a NameSet);
+        impl serde::Serialize for PagesRef<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map = serializer.serialize_map(Some(self.0.page_count()))?;
+                for (k, v) in self.0.iter_pages() {
+                    map.serialize_entry(&k, &v[..])?;
+                }
+                map.end()
+            }
+        }
+        let mut st = serializer.serialize_struct("NameSet", 1)?;
+        st.serialize_field("pages", &PagesRef(self))?;
+        st.end()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for NameSet {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PagesWire(NameSet);
+        impl<'de> serde::Deserialize<'de> for PagesWire {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct Vst;
+                impl<'de> serde::de::Visitor<'de> for Vst {
+                    type Value = NameSet;
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("a map of bitpages")
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+                        let mut set = NameSet::default();
+                        while let Some((idx, words)) = access.next_entry::<u32, Vec<u64>>()? {
+                            let mut page = [0u64; WORDS];
+                            let n = words.len().min(WORDS);
+                            page[..n].copy_from_slice(&words[..n]);
+                            set.insert_page(idx, Shared::immutable(page));
+                        }
+                        if crate::shared::in_zygote_mode() && leap_sys::allocator::in_publish_mode() {
+                            set.freeze_for_share();
+                        }
+                        Ok(set)
+                    }
+                }
+                deserializer.deserialize_map(Vst).map(PagesWire)
+            }
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename = "NameSet")]
+        struct NameSetWire {
+            pages: PagesWire,
+        }
+        Ok(NameSetWire::deserialize(deserializer)?.pages.0)
+    }
 }
 
 impl FromIterator<Name> for NameSet {
     fn from_iter<T: IntoIterator<Item = Name>>(names: T) -> Self {
         let mut set = Self::default();
-        for name in names { set.insert(name); }
+        for name in names {
+            set.insert(name);
+        }
         set
     }
 }
@@ -52,10 +273,10 @@ mod tests {
     fn pages_isolate_environment_branches_and_round_trip() {
         let mut current: NameSet = [Name(0), Name(63), Name(64), Name(4095), Name(u32::MAX)].into_iter().collect();
         let mut saved = current.clone();
-        let shared = current.pages.get(&0).unwrap().clone();
-        assert!(Shared::ptr_eq(&shared, saved.pages.get(&0).unwrap()));
+        let shared = current.get_page(0).unwrap().clone();
+        assert!(Shared::ptr_eq(&shared, saved.get_page(0).unwrap()));
         assert!(!current.insert(Name(63)));
-        assert!(Shared::ptr_eq(&shared, current.pages.get(&0).unwrap()));
+        assert!(Shared::ptr_eq(&shared, current.get_page(0).unwrap()));
         current.insert(Name(65));
         saved.insert(Name(4096));
         for value in [0, 63, 64, 4095, u32::MAX] {
@@ -69,8 +290,37 @@ mod tests {
         for value in [0, 63, 64, 65, 4095, 4096, u32::MAX] {
             assert_eq!(restored.contains(&Name(value)), saved.contains(&Name(value)));
         }
+        assert_eq!(restored, saved);
         current.clear();
         assert!(!current.contains(&Name(0)));
         assert!(saved.contains(&Name(0)));
+    }
+
+    #[test]
+    fn freeze_for_share_shares_pages_across_clones_and_isolates_mutations() {
+        let mut a: NameSet = [Name(1), Name(5000), Name(300_000), Name(u32::MAX)].into_iter().collect();
+        a.freeze_for_share();
+        let mut b = a.clone();
+        assert!(Shared::ptr_eq(a.get_page(0).unwrap(), b.get_page(0).unwrap()));
+        assert!(Shared::ptr_eq(a.get_page(300_000 >> PAGE_BITS).unwrap(), b.get_page(300_000 >> PAGE_BITS).unwrap()));
+        b.insert(Name(2));
+        assert!(b.contains(&Name(2)));
+        assert!(!a.contains(&Name(2)));
+        // Unmodified pages remain pointer-shared.
+        assert!(Shared::ptr_eq(a.get_page(300_000 >> PAGE_BITS).unwrap(), b.get_page(300_000 >> PAGE_BITS).unwrap()));
+        // Verify bincode wire compatibility with old `FrozenMap<u32, Shared<Vec<u64>>>` layout.
+        let mut old: FrozenMap<u32, Shared<Vec<u64>>> = FrozenMap::default();
+        for (k, v) in a.iter_pages() {
+            old.insert(k, Shared::from(v.to_vec()));
+        }
+        let old_bytes = bincode::serialize(&old).unwrap();
+        let new_bytes = bincode::serialize(&a).unwrap();
+        let from_old: NameSet = bincode::deserialize(&old_bytes).unwrap();
+        assert_eq!(from_old, a);
+        let to_old: FrozenMap<u32, Shared<Vec<u64>>> = bincode::deserialize(&new_bytes).unwrap();
+        assert_eq!(to_old.len(), old.len());
+        for (k, v) in old.iter() {
+            assert_eq!(to_old.get(k).map(|x| &**x), Some(&**v));
+        }
     }
 }

@@ -1301,6 +1301,10 @@ impl Info {
     /// constructed. The memo belongs to the run, rather than to any saved environment.
     pub(crate) fn clone_module_view(&mut self, names: &Names, modules: &crate::modules::Modules,
         visible: &crate::modules::ModuleSet, instances: usize) -> Self {
+        if crate::shared::in_zygote_mode() && leap_sys::allocator::zygote_routing() {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            self.freeze_for_share();
+        }
         let views = std::mem::take(&mut self.views);
         let simp_delta = self.simp_restage_delta.take();
         let inst_delta = self.inst_restage_delta.take();
