@@ -1368,6 +1368,59 @@ impl Exts {
         &self.mapped_build_regions
     }
 
+    fn install_pending_ir(&mut self, id: ModuleId, pending: PendingModuleIr) {
+        // Clear any previously indexed or pending IR entries for `module` (e.g., replaced by a stand-in) and defer mapping.
+        let had_old = self.pending_module_ir.remove_own(&id).is_some()
+            | self.module_ir_entries.remove_own(&id).is_some()
+            | self.pending_module_ir_unknown.remove(&id);
+        if had_old {
+            self.resolved_ir_unknown.remove(&id);
+            self.ir_owners.remove_module(id);
+            self.build_ir_cache.clear();
+            self.owners_revision += 1;
+        }
+        if pending.exts.as_ref().is_some_and(Vec::is_empty) {
+            self.module_ir_entries.insert(id, Box::new([]));
+        } else {
+            let exts = pending.exts.map(|list| {
+                list.iter().map(|e| self.ext_names.intern(e)).collect::<Vec<_>>().into_boxed_slice()
+            });
+            match pending.decls {
+                Some(decls) => {
+                    if !decls.is_empty() {
+                        for name in &decls {
+                            self.ir_owners.insert(name, id);
+                        }
+                        self.owners_revision += 1;
+                    }
+                }
+                None => {
+                    self.pending_module_ir_unknown.insert(id);
+                }
+            }
+            self.pending_module_ir.insert(id, StoredPendingIr {
+                path: pending.path,
+                offset: pending.offset,
+                len: pending.len,
+                hash: pending.hash,
+                immutable: pending.immutable,
+                exts,
+            });
+        }
+    }
+
+    /// The pending IR section of build module `module` a lane reported mapping, for the zygote's pack: the one pending
+    /// here, by its id, when it is that section (`hash`, which a replaced module's report no longer matches), unmapped,
+    /// not marked mutable, and its declarations listed.
+    fn reported_ir(&self, module: &str, hash: &[u8; 32]) -> Option<(ModuleId, StoredPendingIr)> {
+        let &id = self.module_names.ids.get(module)?;
+        if self.module_ir_entries.get(&id).is_some() || self.pending_module_ir_unknown.contains(&id) {
+            return None;
+        }
+        let pending = self.pending_module_ir.get(&id).filter(|p| p.hash == *hash && p.immutable != Some(false))?;
+        Some((id, pending.clone()))
+    }
+
     /// The build modules' IR sections this process mapped itself ([`ensure_module_ir_by_id`]), by name and content hash.
     pub(super) fn lane_mapped_ir(&self) -> &[(String, [u8; 32])] {
         &self.lane_mapped_ir
@@ -9432,14 +9485,7 @@ fn install_module_ir<C: Core>(rt: &mut Rt<H<C>>, id: ModuleId, region: lean_rt::
 /// forked next inherit it mapped. A section the pack declines stays each lane's own. Nothing is bound by name: each lane
 /// still resolves every declaration in its own module's environment ([`build_ir_owner`]).
 pub fn map_reported_ir<C: Core>(rt: &mut Rt<H<C>>, module: &str, hash: &[u8; 32]) -> bool {
-    let Some(&id) = rt.host.exts.module_names.ids.get(module) else { return false };
-    if rt.host.exts.module_ir_entries.get(&id).is_some() || rt.host.exts.pending_module_ir_unknown.contains(&id) {
-        return false;
-    }
-    let Some(pending) = rt.host.exts.pending_module_ir.get(&id).filter(|p| p.hash == *hash && p.immutable != Some(false)).cloned()
-    else {
-        return false;
-    };
+    let Some((id, pending)) = rt.host.exts.reported_ir(module, hash) else { return false };
     let start = rt.categories.is_some().then(crate::instr::raw);
     let file = std::fs::File::open(&pending.path)
         .unwrap_or_else(|e| panic!("{}: {}: {e}", rt.host.exts.module_name(id), pending.path.display()));
@@ -9683,48 +9729,7 @@ pub fn install_pending_module_entries<C: Core>(
     rt.host.exts.build_has_regular_init.insert(id, true);
     install_pending_cold(rt, id, pending_cold, has_cold_split);
     if let Some(pending) = pending_ir {
-        install_pending_ir(rt, id, pending);
-    }
-}
-
-fn install_pending_ir<C: Core>(rt: &mut Rt<H<C>>, id: ModuleId, pending: PendingModuleIr) {
-    // Clear any previously indexed or pending IR entries for `module` (e.g., replaced by a stand-in) and defer mapping.
-    let had_old = rt.host.exts.pending_module_ir.remove_own(&id).is_some()
-        | rt.host.exts.module_ir_entries.remove_own(&id).is_some()
-        | rt.host.exts.pending_module_ir_unknown.remove(&id);
-    if had_old {
-        rt.host.exts.resolved_ir_unknown.remove(&id);
-        rt.host.exts.ir_owners.remove_module(id);
-        rt.host.exts.build_ir_cache.clear();
-        rt.host.exts.owners_revision += 1;
-    }
-    if pending.exts.as_ref().is_some_and(Vec::is_empty) {
-        rt.host.exts.module_ir_entries.insert(id, Box::new([]));
-    } else {
-        let exts = pending.exts.map(|list| {
-            list.iter().map(|e| rt.host.exts.ext_names.intern(e)).collect::<Vec<_>>().into_boxed_slice()
-        });
-        match pending.decls {
-            Some(decls) => {
-                if !decls.is_empty() {
-                    for name in &decls {
-                        rt.host.exts.ir_owners.insert(name, id);
-                    }
-                    rt.host.exts.owners_revision += 1;
-                }
-            }
-            None => {
-                rt.host.exts.pending_module_ir_unknown.insert(id);
-            }
-        }
-        rt.host.exts.pending_module_ir.insert(id, StoredPendingIr {
-            path: pending.path,
-            offset: pending.offset,
-            len: pending.len,
-            hash: pending.hash,
-            immutable: pending.immutable,
-            exts,
-        });
+        rt.host.exts.install_pending_ir(id, pending);
     }
 }
 
@@ -9743,7 +9748,7 @@ fn index_module_entries<C: Core>(
     install_pending_cold(rt, id, pending_cold, has_cold_split);
     let init_in_ir = if let Some(pending) = pending_ir {
         let has_ir_init = pending.exts.as_ref().is_none_or(|exts| exts.iter().any(|e| e == "Lean.regularInitAttr"));
-        install_pending_ir(rt, id, pending);
+        rt.host.exts.install_pending_ir(id, pending);
         has_ir_init
     } else if root.num_objs() >= 4 {
         let part = compact_entries(&mut rt.host.exts.ext_names, root.field(3));
@@ -13552,6 +13557,30 @@ mod import_tests {
         assert_eq!(owners.zygote.len(), 2);
         assert_eq!(owners.zygote_multi.len(), 1);
         assert_eq!(owners.zygote_multi[0], vec![ModuleId(3), ModuleId(4)]);
+    }
+
+    /// A lane's report of a section its module no longer has (replaced since, as by a stand-in) maps nothing, and the
+    /// replacement stays pending until a report of its own; a section marked mutable, or without its declarations
+    /// listed, is never the pack's.
+    #[test]
+    fn a_report_of_a_replaced_section_maps_nothing() {
+        let mut exts = Exts::default();
+        let id = exts.intern_module("A");
+        let pending = |h: u8| PendingModuleIr {
+            path: "/A.ir".into(), offset: 0, len: 64, hash: [h; 32], immutable: Some(true), exts: None, decls: Some(vec!["A.f".into()]),
+        };
+        exts.install_pending_ir(id, pending(1));
+        assert_eq!(exts.reported_ir("A", &[1; 32]).map(|(i, p)| (i, p.hash)), Some((id, [1; 32])));
+        exts.install_pending_ir(id, pending(2));
+        assert!(exts.reported_ir("A", &[1; 32]).is_none());
+        assert_eq!(exts.pending_module_ir.get(&id).map(|p| p.hash), Some([2; 32]));
+        assert_eq!(exts.ir_owners.get(ir_name_key_str("A.f")).unwrap().as_slice(), &[id]);
+        assert_eq!(exts.reported_ir("A", &[2; 32]).map(|(i, p)| (i, p.hash)), Some((id, [2; 32])));
+        exts.install_pending_ir(id, PendingModuleIr { immutable: Some(false), ..pending(3) });
+        assert!(exts.reported_ir("A", &[3; 32]).is_none());
+        exts.install_pending_ir(id, PendingModuleIr { decls: None, ..pending(4) });
+        assert!(exts.reported_ir("A", &[4; 32]).is_none());
+        assert!(exts.reported_ir("B", &[4; 32]).is_none());
     }
 
     #[test]
