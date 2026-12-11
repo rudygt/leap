@@ -5467,6 +5467,9 @@ impl<C: Core> Elab<C> {
     }
 
     fn lean_meta_compile_go(&mut self, groups: &[super::CompileGroup], inlines: &[(Name, u8, bool)], impls: &[(Name, Name)], recovering: bool) -> R<()> {
+        if (groups.is_empty() && inlines.is_empty() && impls.is_empty()) || !file_build() {
+            return Ok(());
+        }
         if compile_job::on_worker(self, groups, inlines, impls, recovering)? {
             return Ok(());
         }

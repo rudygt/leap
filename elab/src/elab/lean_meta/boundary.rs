@@ -978,7 +978,7 @@ pub(super) fn check_system_of<C: Core>(
         None => limit.to_machine::<u64>().unwrap_or(0),
     };
     if max != 0 {
-        if rt.host.has_elab() && super::compile_job::has_same_command_pending() {
+        if rt.host.has_elab() && super::compile_job::should_flush_heartbeat_check() {
             super::compile_job::on_heartbeat_read(rt);
         }
         let now = if rt.host.has_elab() { rt.elab().m.heartbeats() } else { lean_rt::obj::heartbeats() };

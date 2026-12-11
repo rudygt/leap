@@ -136,7 +136,7 @@ pub(super) struct BranchElaborated {
 /// Published constants and extension records that a worker applies in module order.
 pub(super) struct BranchModuleDelta {
     constants: Vec<u8>,
-    module_count: usize,
+    is_aux: Vec<bool>,
     exports: Vec<Exported>,
     records: Vec<(RecordLayer, serde_json::Value)>,
     native_lists: BranchNativeLists,
@@ -372,18 +372,18 @@ impl BranchModuleDelta {
 
     /// Install the selected module additions in an elaborator over the same imports, the build's imported modules
     /// among them (a compiler worker's), whose current module has none of its own yet.
-    pub(super) fn install_module(self, e: &mut Elab<crate::meta::Meta>) -> Result<(), String> {
+    pub(super) fn install_module(mut self, e: &mut Elab<crate::meta::Meta>) -> Result<(), String> {
         let modules = e.m.modules.as_ref().expect("a module's elaborator");
         let current = modules.current.expect("the module entered");
         assert!(modules.constants(current).next().is_none(), "the module's own constants are installed once");
         assert!(e.m.aux.is_empty() && e.module_records.is_empty(), "proof worker needs a fresh declaration view");
-        let module_count = self.module_count;
+        let is_aux = std::mem::take(&mut self.is_aux);
         let (constants, records, native_lists, recursion) = self.replay(&mut e.m.st)?;
-        for (i, (constant, export)) in constants.into_iter().enumerate() {
-            if i < module_count {
-                e.m.add_const(constant, export);
-            } else {
+        for ((constant, export), aux) in constants.into_iter().zip(is_aux) {
+            if aux {
                 e.m.aux.push(constant, export);
+            } else {
+                e.m.add_const(constant, export);
             }
         }
         // The worker starts at this environment. Its preceding layers cannot be selected by the proof, so their
@@ -423,14 +423,30 @@ impl BranchModuleDelta {
         aux_lemmas: &[super::AuxLemma],
         eqn_thm_owner: &im::HashMap<Name, Name>,
     ) -> Self {
-        let wire = crate::build::write::Writer::transport(
-            st,
-            &constants.iter().chain(aux).map(|(c, _)| c).collect::<Vec<_>>(),
-        );
+        let mut by_name: rustc_hash::FxHashMap<Name, (Exported, bool)> = rustc_hash::FxHashMap::default();
+        let mut refs: Vec<&crate::env::Const> = Vec::with_capacity(constants.len() + aux.len());
+        for (c, export) in constants {
+            if by_name.insert(c.name, (*export, false)).is_none() {
+                refs.push(c);
+            }
+        }
+        for (c, export) in aux {
+            if by_name.insert(c.name, (*export, true)).is_none() {
+                refs.push(c);
+            }
+        }
+        let (wire, ordered) = crate::build::write::Writer::transport_ordered(st, &refs);
+        let mut exports = Vec::with_capacity(ordered.len());
+        let mut is_aux = Vec::with_capacity(ordered.len());
+        for c in ordered {
+            let (export, aux_flag) = by_name[&c.name];
+            exports.push(export);
+            is_aux.push(aux_flag);
+        }
         Self {
             constants: wire,
-            module_count: constants.len(),
-            exports: constants.iter().chain(aux).map(|(_, export)| *export).collect(),
+            is_aux,
+            exports,
             records: records
                 .iter()
                 .map(|(layer, record)| (*layer, record.to_json(&st.names)))

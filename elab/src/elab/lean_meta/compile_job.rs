@@ -176,8 +176,16 @@ pub(crate) struct Job {
     hb_rem: u64,
     hb_core_init: u64,
     hb_max: u64,
+    /// Command index and whether the worker should reset its cumulative same-command heartbeat accumulator.
+    command: usize,
+    reset_same_cmd_hb: bool,
     /// When true, compute post-commit structural digests of every changed extension state and its export entries.
     verify_states: bool,
+}
+
+fn profiling_build() -> bool {
+    static PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PROF.get_or_init(|| std::env::var_os("LEAP_PROFILE_BUILD").is_some())
 }
 
 /// A compile's effects, as the worker returns them.
@@ -342,6 +350,9 @@ struct Queue {
     /// boundary (`at_command` / `flush` / `on_heartbeat_set`), so a later command's live Lean `Core.Context` never
     /// sees a mid-command counter jump.
     deferred_prior_hb: Vec<(crate::meta::CompileHeartbeats, (u64, u64))>,
+    /// Whether the next same-command job must reset the worker's same-command heartbeat accumulator (true at
+    /// command start and after any mid-command fold into `e.m`).
+    same_cmd_hb_reset: bool,
     command: usize,
     cmd_line: usize,
     cmd_kind: Option<String>,
@@ -355,6 +366,9 @@ struct Queue {
 
 thread_local! {
     static QUEUE: std::cell::RefCell<Queue> = std::cell::RefCell::new(Queue::default());
+    /// Worker-side cumulative `(command, extra_beats, extra_rem)` for consecutive compile batches of one command
+    /// that were dispatched without flushing between them.
+    static WORKER_SAME_CMD_HB: std::cell::Cell<(usize, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 
 /// Give the module's compiles to `worker` (`None`: no worker).
@@ -504,12 +518,11 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
         return Ok(false);
     }
     let Some(e) = (e as &mut dyn std::any::Any).downcast_mut::<Elab<NativeMeta>>() else { return Ok(false) };
-    // A compile the worker cannot take runs here, after the worker's, and the worker's states are no longer the
-    // command thread's.
+    // A compile the worker cannot take (`recovering` or `realized_for`) runs inline on the command thread after
+    // flushing pending jobs; `ext_deltas` and `BranchModuleDelta` keep the worker in sync for subsequent jobs.
     if recovering || groups.iter().any(|g| g.realized_for.is_some()) {
         if started {
             flush_into_command_messages(e)?;
-            QUEUE.with(|q| q.borrow_mut().stopped = true);
         }
         return Ok(false);
     }
@@ -539,7 +552,9 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
     }
     let custom_pending = (has_custom_passes || QUEUE.with(|q| q.borrow().read_wait_all))
         && QUEUE.with(|q| !q.borrow().pending.is_empty());
-    if same_cmd_pending || custom_pending {
+    let (hb_now, hb_rem, hb_core_init, hb_max) = e.m.compile_heartbeat_budget();
+    let near_budget = hb_max > 0 && hb_now.saturating_sub(hb_core_init).saturating_mul(2) >= hb_max;
+    if custom_pending || (same_cmd_pending && (profiling_build() || near_budget)) {
         flush_into_command_messages(e)?;
     }
     let t0 = Instant::now();
@@ -692,6 +707,9 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
             let mut q = q.borrow_mut();
             for (i, s) in pairs {
                 q.poisoned_exts.remove(&i);
+                if let Some(c) = q.committed.as_mut() {
+                    c.insert(i, s.clone());
+                }
                 q.worker_ext_states.insert(i, s);
             }
         });
@@ -754,6 +772,13 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
         hb_rem,
         hb_core_init,
         hb_max,
+        command: QUEUE.with(|q| q.borrow().command),
+        reset_same_cmd_hb: QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            let r = q.same_cmd_hb_reset;
+            q.same_cmd_hb_reset = false;
+            r
+        }),
         verify_states,
     };
     let has_inlines = !all_inlines.is_empty();
@@ -848,25 +873,33 @@ pub(in crate::elab::lean_meta) fn on_read<C: Core>(rt: &mut Rt<MetaHost<C>>, ind
     }
 }
 
-/// Whether any pending offloaded compile job belongs to the currently running command.
-pub(in crate::elab::lean_meta) fn has_same_command_pending() -> bool {
+/// Whether `Core.checkSystem` should flush pending compiles before checking `maxHeartbeats`.
+/// Only needed when profiling or when a custom compiler pass is active; standard compiles enforce cumulative
+/// same-command `maxHeartbeats` on the worker itself and fold deterministically at command boundaries.
+pub(in crate::elab::lean_meta) fn should_flush_heartbeat_check() -> bool {
     QUEUE.with(|q| {
         let q = q.borrow();
-        !q.committing && q.pending.iter().any(|p| p.command == q.command)
+        !q.committing
+            && !q.pending.is_empty()
+            && (q.read_wait_all || (profiling_build() && q.pending.iter().any(|p| p.command == q.command)))
     })
 }
 
 fn drain_deferred_prior_hb(m: &mut NativeMeta) {
-    let charges = QUEUE.with(|q| std::mem::take(&mut q.borrow_mut().deferred_prior_hb));
+    let charges = QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        q.same_cmd_hb_reset = true;
+        std::mem::take(&mut q.deferred_prior_hb)
+    });
     for (charge, from) in charges {
         m.charge_compile_heartbeats(charge, from, false);
     }
 }
 
 /// Before Lean code reads `IO.getNumHeartbeats`: flush only when a custom compiler pass is active (`read_wait_all`)
-/// or a pending job belongs to the running command itself. Prior-command standard compiles do not block the next
-/// command's `Command.liftCoreM` / `withCurrHeartbeats` / `SynthInstance.main` reads; their heartbeats are enforced
-/// on the worker against their own originating command's budget and folded at top-level command boundaries.
+/// or profiling is enabled with a same-command pending compile. Standard compiles enforce cumulative same-command
+/// `maxHeartbeats` on the worker and fold deterministically at top-level command boundaries (`at_command` / `flush`
+/// / `on_heartbeat_set`), avoiding timing races and eliminating same-command pipeline stalls.
 pub(in crate::elab::lean_meta) fn on_heartbeat_read<C: Core>(rt: &mut Rt<MetaHost<C>>) {
     if env::in_swapped_env(rt) || rt.host.in_frontend_linters > 0 || !rt.host.tasks.is_empty() {
         return;
@@ -875,7 +908,7 @@ pub(in crate::elab::lean_meta) fn on_heartbeat_read<C: Core>(rt: &mut Rt<MetaHos
         let q = q.borrow();
         !q.pending.is_empty()
             && !q.committing
-            && (q.read_wait_all || q.pending.iter().any(|p| p.command == q.command))
+            && (q.read_wait_all || (profiling_build() && q.pending.iter().any(|p| p.command == q.command)))
     });
     if !should_wait {
         return;
@@ -1249,8 +1282,9 @@ fn commit_staged<C: Core>(
             elab.m.import_work_end(mark);
         }
         let same_cmd = p.command == current_command;
-        if same_cmd || QUEUE.with(|q| q.borrow().read_wait_all) {
+        if (same_cmd && profiling_build()) || QUEUE.with(|q| q.borrow().read_wait_all) {
             elab.m.charge_compile_heartbeats(done.heartbeats, p.hb_from, same_cmd);
+            QUEUE.with(|q| q.borrow_mut().same_cmd_hb_reset = true);
         } else {
             QUEUE.with(|q| q.borrow_mut().deferred_prior_hb.push((done.heartbeats, p.hb_from)));
         }
@@ -1275,6 +1309,7 @@ pub(crate) fn at_command(e: &mut Elab<NativeMeta>, k: usize) -> R<()> {
     let pending = QUEUE.with(|q| {
         let mut q = q.borrow_mut();
         q.command = k;
+        q.same_cmd_hb_reset = true;
         deferred.is_ok() && !q.pending.is_empty()
     });
     let commit_res = if pending {
@@ -1544,11 +1579,35 @@ impl Elab<NativeMeta> {
         QUEUE.with(|q| {
             q.borrow_mut().poisoned_reads = job.poisoned_exts.into_iter().collect();
         });
-        let hb_base = self.m.enter_compile_heartbeats(job.hb_now, job.hb_rem, job.hb_core_init, job.hb_max);
+        let (extra_beats, extra_rem) = WORKER_SAME_CMD_HB.with(|c| {
+            let (last_cmd, eb, er) = c.get();
+            if !job.reset_same_cmd_hb && last_cmd == job.command {
+                (eb, er)
+            } else {
+                c.set((job.command, 0, 0));
+                (0, 0)
+            }
+        });
+        let total_rem = job.hb_rem + extra_rem;
+        let eff_now = job.hb_now.saturating_add(extra_beats).saturating_add(total_rem / 1000);
+        let eff_rem = total_rem % 1000;
+        let hb_base = self.m.enter_compile_heartbeats(eff_now, eff_rem, job.hb_core_init, job.hb_max);
         let (records, carried) = saved_options.with(|| {
             env::carried_during(|| self.with_exporting(false, |me| me.lean_meta_compile_records(&groups, &inlines, &impls, false)))
         });
         let heartbeats = self.m.leave_compile_heartbeats(hb_base);
+        WORKER_SAME_CMD_HB.with(|c| {
+            let (_, eb, er) = c.get();
+            match heartbeats {
+                crate::meta::CompileHeartbeats::Delta { beats, remainder } => {
+                    let rem = er + remainder;
+                    c.set((job.command, eb.saturating_add(beats).saturating_add(rem / 1000), rem % 1000));
+                }
+                _ => {
+                    c.set((job.command, 0, 0));
+                }
+            }
+        });
         QUEUE.with(|q| q.borrow_mut().poisoned_reads.clear());
         self.scope.options = prev_options;
         self.command_pos = prev_cmd_pos;
