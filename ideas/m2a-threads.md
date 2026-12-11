@@ -116,6 +116,7 @@ Design, revised after Astra's and Fable's reviews, before the build-out. It stac
    - A ThreadSanitizer build on a small closure, if the toolchain allows it. The read-only base sees only writes to published bytes, not races in statics, DSO data, or the state a module shares with its blocking workers.
    - The read-only debug mode clean.
    - The overlay and blocking tests above.
+   - Each module's release at its end: file descriptors, its own mappings, child processes, the kernel session's socket, finalizable external objects. The build process's open descriptors, mappings and children stay flat over the whole build.
    - A run that crosses a restage threshold, a saturated pool, and a cancelled module.
    - Recorded: wall, peak memory, kernel share, `from_initialized_images` per module, and `PROCESS_MULTITHREADED`'s cost per module.
 4. **Then**, each with the same checks:
