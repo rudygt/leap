@@ -1027,7 +1027,7 @@ impl<'a> SimpSetView<'a> {
         if i < n {
             return self.flat.expect("a mapped theorem").keys(i);
         }
-        self.added.expect("an added theorem").thms[(i - n) as usize].thm.keys.clone()
+        (*self.added.expect("an added theorem").thms[(i - n) as usize].thm.keys).clone()
     }
     /// The mapped set's tree of pre or post theorems.
     pub fn trie(&self, post: bool) -> Option<crate::meta::discr::FlatTrie<'a>> {
@@ -2029,11 +2029,10 @@ impl View {
         self.red.freeze();
         self.default_instances.freeze();
         self.custom_eliminators.freeze();
-        self.ext_theorems.freeze_values(|v| {
-            for (e, _) in v.iter_mut() {
-                e.keys.freeze();
-            }
-        });
+        for (e, _) in self.ext_theorems.iter_mut() {
+            e.keys.freeze();
+        }
+        self.ext_theorems.freeze();
         self.congr_thms.freeze();
         self.refl_lemmas.freeze();
         self.monotone_lemmas.freeze();
@@ -2442,11 +2441,10 @@ impl Info {
         self.coes.freeze();
         self.aliases.freeze();
         self.custom_eliminators.freeze();
-        self.ext_theorems.freeze_values(|v| {
-            for (e, _) in v.iter_mut() {
-                e.keys.freeze();
-            }
-        });
+        for (e, _) in self.ext_theorems.iter_mut() {
+            e.keys.freeze();
+        }
+        self.ext_theorems.freeze();
         self.congr_thms.freeze();
         self.refl_lemmas.freeze();
         self.monotone_lemmas.freeze();
