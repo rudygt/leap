@@ -676,6 +676,7 @@ impl<C: Core> Host for MetaHost<C> {
                 d.borrow().field(0).to_owned().persist()
             };
             let ir = decl.downcast::<lean_rt::views::IrDecl>().map_err(Trap)?;
+            rt.host.exts.build_ir_use.last_in_build = rt.host.exts.in_build_ir(decl.addr());
             rt.add_ir_decl(ir);
             rt.refuse_signature_errors();
             if found {
@@ -683,7 +684,20 @@ impl<C: Core> Host for MetaHost<C> {
             }
             Ok(true)
         };
-        if rt.host.has_elab() { env::import_work(rt, work) } else { work(rt) }
+        let start = rt.categories.is_some().then(crate::instr::raw);
+        rt.host.exts.build_ir_use.last_in_build = false;
+        let r = if rt.host.has_elab() { env::import_work(rt, work) } else { work(rt) };
+        if let Some(start) = start {
+            let d = crate::instr::raw() - start;
+            let u = &mut rt.host.exts.build_ir_use;
+            u.resolves += 1;
+            u.resolve_instructions += d;
+            if u.last_in_build {
+                u.build_resolves += 1;
+                u.build_resolve_instructions += d;
+            }
+        }
+        r
     }
     #[inline(always)]
     fn ext_tag(rt: &mut Rt<Self>, o: Ref<'_>) -> lean_rt::interp::R<usize> {
@@ -3032,18 +3046,18 @@ fn in_ranges(ranges: &[(usize, usize)], a: usize) -> bool {
 }
 
 thread_local! {
-    /// How many images and mapped build regions this lane's process inherited from its zygote ([`note_inherited_images`]):
-    /// a declaration in one of them is the zygote's object at the same address.
-    static INHERITED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// How many images this lane's process inherited from its zygote ([`note_inherited_images`]): a declaration in one
+    /// of them is the zygote's object at the same address.
+    static INHERITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Number of entries in `rt.externs_reached` inherited from the zygote at fork time (`externs_reached` is append-only).
     static INHERITED_EXTERNS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
 
-/// The ranges of the first `images` images' IR and the first `regions` mapped build regions, sorted: where an inherited
-/// declaration lies.
-fn inherited_ranges(images: &[lean_rt::images::Module], regions: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let mut ranges: Vec<(usize, usize)> = images.iter().map(|m| (m.ir.begin, m.ir.begin + m.ir.size))
-        .chain(regions.iter().map(|&(begin, size)| (begin, begin + size))).collect();
+/// The ranges of the inherited images' IR, sorted: where a declaration the zygote may bind by name lies. A build module's
+/// IR is never among them, even one the zygote mapped: which build module declares a name depends on the importing
+/// module, so each lane resolves those itself.
+fn inherited_ranges(images: &[lean_rt::images::Module]) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<(usize, usize)> = images.iter().map(|m| (m.ir.begin, m.ir.begin + m.ir.size)).collect();
     ranges.sort_unstable();
     ranges
 }
@@ -3056,8 +3070,7 @@ fn inherited_address(ranges: &[(usize, usize)], address: usize) -> usize {
 
 #[test]
 fn a_heap_declaration_goes_out_as_zero_and_an_image_declaration_keeps_its_address() {
-    let ranges = inherited_ranges(&[], &[(0x7f00b0000000, 0x400000), (0x7f00a0000000, 0x21000)]);
-    assert_eq!(ranges, vec![(0x7f00a0000000, 0x7f00a0021000), (0x7f00b0000000, 0x7f00b0400000)]);
+    let ranges = vec![(0x7f00a0000000, 0x7f00a0021000), (0x7f00b0000000, 0x7f00b0400000)];
     assert_eq!(inherited_address(&ranges, 0x7f00b0001230), 0x7f00b0001230);
     assert_eq!(inherited_address(&ranges, 0x7f00a0020ff8), 0x7f00a0020ff8);
     // Past a range's end, and the heap below the images.
@@ -3128,38 +3141,45 @@ pub fn save_learned(dir: &std::path::Path, module: &str) {
     let Some(meta) = Meta::<crate::meta::Meta>::enter_alone() else { return };
     let raw_learned = meta.rt.learned();
     let slots = meta.rt.learned_slots();
-    if raw_learned.is_empty() && slots.is_empty() { return; }
-    // Only a declaration in an image or build region present at the fork is the zygote's object at the same address.
-    let (images, regions) = INHERITED.get();
-    let region_bounds: Vec<(usize, usize)> = meta.rt.host.exts.mapped_build_regions()[..regions].iter().map(|r| (r.begin, r.size)).collect();
-    let ranges = inherited_ranges(&meta.rt.host.im.modules()[..images], &region_bounds);
-    let learned: Vec<_> = raw_learned.into_iter().map(|(n, a, c)| (n, inherited_address(&ranges, a), c)).collect();
-    let bytes = bincode::serialize(&(learned, slots)).expect("encode what a process learned");
+    let ir_modules = meta.rt.host.exts.lane_mapped_ir().to_vec();
+    if raw_learned.is_empty() && slots.is_empty() && ir_modules.is_empty() { return; }
+    let ranges = inherited_ranges(&meta.rt.host.im.modules()[..INHERITED.get()]);
+    let functions: Vec<_> = raw_learned.into_iter().map(|(n, a, c)| (n, inherited_address(&ranges, a), c)).collect();
+    let bytes = bincode::serialize(&Learned { functions, slots, ir_modules }).expect("encode what a process learned");
     std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
     let path = dir.join(format!("{module}.bin"));
     let tmp = dir.join(format!("{module}.tmp"));
     std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &path)).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
 }
 
-/// What a forked process learned ([`save_learned`]): its functions, and the slots of native code it resolved.
-pub type Learned = (Vec<lean_rt::learned::Learned>, Vec<(usize, u32)>);
-
-/// Take what the processes forked from this one learned (their [`save_learned`] rows): the declarations, prepared code
-/// and resolved slots the processes forked next inherit. Returns the declarations added, the functions prepared and the
-/// slots resolved. An address a process kept is in an image or build region present at its fork
-/// ([`note_inherited_images`]), which is mapped here at the same address: the zygote never unmaps either, as images and
-/// build regions are only released with `MADV_DONTNEED`.
-pub fn absorb_learned<C: Core>(e: &mut Elab<C>, learned: &[lean_rt::learned::Learned], slots: &[(usize, u32)]) -> (usize, usize, usize) {
-    let Some(mut meta) = Meta::enter(e) else { return (0, 0, 0) };
-    let (added, prepared) = meta.rt.absorb(learned);
-    (added, prepared, meta.rt.absorb_slots(slots))
+/// What a forked process learned ([`save_learned`]).
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+pub struct Learned {
+    /// Its functions.
+    pub functions: Vec<lean_rt::learned::Learned>,
+    /// The slots of native code it resolved.
+    pub slots: Vec<(usize, u32)>,
+    /// The build modules' IR sections it mapped, by module name and content hash.
+    pub ir_modules: Vec<(String, [u8; 32])>,
 }
 
-/// Count the images and mapped build regions a lane's process inherited from its zygote, for [`save_learned`]: its first
-/// step after the fork, before it maps any of its own. Both only grow, so the first ones are the inherited ones.
+/// Take what the processes forked from this one learned (their [`save_learned`] rows): the declarations, prepared code
+/// and resolved slots the processes forked next inherit. Returns the declarations added, the functions prepared, the
+/// slots resolved and the IR sections mapped. An address a process kept is in an image present at its fork ([`note_inherited_images`]), which is
+/// mapped here at the same address: the zygote never unmaps one, as images are only released with `MADV_DONTNEED`. The
+/// build modules' IR sections the processes mapped for themselves it maps into its pack ([`env::map_reported_ir`]).
+pub fn absorb_learned<C: Core>(e: &mut Elab<C>, learned: &[lean_rt::learned::Learned], slots: &[(usize, u32)], ir_modules: &[(String, [u8; 32])]) -> (usize, usize, usize, usize) {
+    let Some(mut meta) = Meta::enter(e) else { return (0, 0, 0, 0) };
+    let mapped = ir_modules.iter().filter(|(module, hash)| env::map_reported_ir(&mut meta.rt, module, hash)).count();
+    let (added, prepared) = meta.rt.absorb(learned);
+    (added, prepared, meta.rt.absorb_slots(slots), mapped)
+}
+
+/// Count the images a lane's process inherited from its zygote, for [`save_learned`]: its first step after the fork,
+/// before it maps any of its own. They only grow, so the first ones are the inherited ones.
 pub fn note_inherited_images() {
     let Some(meta) = Meta::<crate::meta::Meta>::enter_alone() else { return };
-    INHERITED.set((meta.rt.host.im.modules().len(), meta.rt.host.exts.mapped_build_regions().len()));
+    INHERITED.set(meta.rt.host.im.modules().len());
     if INHERITED_EXTERNS.get() == usize::MAX - 1 {
         INHERITED_EXTERNS.set(usize::MAX);
     } else {

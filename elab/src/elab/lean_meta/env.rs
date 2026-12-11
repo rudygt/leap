@@ -969,6 +969,22 @@ fn constants_data(o: Ref<'_>) -> usize {
     o.external::<Constants>().map_or(0, |c| c.get().epoch_scope)
 }
 
+/// A process's use of the build modules' IR: the sections it mapped, and the declarations the interpreter resolved, those
+/// in a build module's IR apart, each with the instructions it took.
+#[derive(Default, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildIrUse {
+    pub sections: u64,
+    pub section_instructions: u64,
+    pub resolves: u64,
+    pub resolve_instructions: u64,
+    pub build_resolves: u64,
+    pub build_resolve_instructions: u64,
+    /// Whether the declaration the current resolution added lies in a build module's IR.
+    #[serde(skip)]
+    pub last_in_build: bool,
+}
+
 /// Extension states: those of the environment (built once, shared), and the versions Lean code made by
 /// modifying them in this declaration (persistent maps from extension index to state).
 #[derive(Default)]
@@ -1016,6 +1032,13 @@ pub struct Exts {
     ir_owners: IrOwners,
     /// On-demand cache of IR declarations requested by `build_ir_decl` (only decls actually queried by the interpreter).
     build_ir_cache: NameMap<Ref<'static>>,
+    /// The build modules' IR sections this process mapped itself, by module name and content hash: a lane reports them
+    /// for its zygote to map into its pack ([`map_reported_ir`]) before the next fork.
+    lane_mapped_ir: Vec<(String, [u8; 32])>,
+    /// The address ranges of the build modules' IR sections mapped in this process, its zygote's and its own.
+    build_ir_ranges: Vec<(usize, usize)>,
+    /// This process's use of the build modules' IR, counted under `LEAP_PROFILE_BUILD`.
+    pub(super) build_ir_use: BuildIrUse,
     /// Changes of `ir_owners` and of the modules' headers, which `lean_module_idx` answers from.
     owners_revision: usize,
     /// `lean_module_idx`'s answers by native name, with the module, view and owners revision they hold for.
@@ -1344,6 +1367,16 @@ impl Exts {
         &self.mapped_build_regions
     }
 
+    /// The build modules' IR sections this process mapped itself ([`ensure_module_ir_by_id`]), by name and content hash.
+    pub(super) fn lane_mapped_ir(&self) -> &[(String, [u8; 32])] {
+        &self.lane_mapped_ir
+    }
+
+    /// Whether address `a` lies in a build module's IR section mapped in this process.
+    pub(super) fn in_build_ir(&self, a: usize) -> bool {
+        self.build_ir_ranges.iter().any(|&(b, e)| b <= a && a < e)
+    }
+
     pub fn layer_for_lane(&mut self) {
         self.lane_mode = true;
         std::mem::forget(self.project_ext_index.take());
@@ -1390,7 +1423,7 @@ impl Exts {
             "orderedEntries": self.ordered_entries.len(), "irStates": self.ir_states.len(),
             "entrySources": self.entry_sources.len(),
             "buildIRModules": self.module_ir_entries.len(), "buildIRDecls": self.build_ir_cache.len(),
-            "irOwners": self.ir_owners.len(), "buildData": self.build_data.len(),
+            "irOwners": self.ir_owners.len(), "buildData": self.build_data.len(), "buildIrUse": self.build_ir_use,
             "lazySimpTries": self.lazy_tries.counts().0, "lazySimpTriesBuilt": self.lazy_tries.counts().1})
     }
     /// Retain the immutable dependency folds, and the project folds the build plans a later reader for
@@ -9344,6 +9377,7 @@ pub(super) fn ensure_module_ir_by_id<C: Core>(rt: &mut Rt<H<C>>, id: ModuleId) {
         return;
     }
     let Some(pending) = rt.host.exts.pending_module_ir.get(&id).cloned() else { return };
+    let start = rt.categories.is_some().then(crate::instr::raw);
     let file = std::fs::File::open(&pending.path)
         .unwrap_or_else(|e| panic!("{}: {}: {e}", rt.host.exts.module_name(id), pending.path.display()));
     let (region, immutable) = if !rt.host.exts.lane_mode
@@ -9357,6 +9391,11 @@ pub(super) fn ensure_module_ir_by_id<C: Core>(rt: &mut Rt<H<C>>, id: ModuleId) {
         let immutable = pending.immutable.unwrap_or_else(|| !lean_rt::region::holds_mutable_cells(&region));
         (region, immutable)
     };
+    rt.host.exts.build_ir_ranges.push((region.begin, region.begin + region.size));
+    if rt.host.exts.lane_mode {
+        let name = rt.host.exts.module_name(id).to_string();
+        rt.host.exts.lane_mapped_ir.push((name, pending.hash));
+    }
     if immutable {
         rt.host.hs.register_export(region);
         if !rt.host.exts.lane_mode && region.begin == region.base {
@@ -9370,6 +9409,25 @@ pub(super) fn ensure_module_ir_by_id<C: Core>(rt: &mut Rt<H<C>>, id: ModuleId) {
         index_ir_decls_owners(rt, id, &part);
     }
     rt.host.exts.module_ir_entries.insert(id, part);
+    if let Some(start) = start {
+        let u = &mut rt.host.exts.build_ir_use;
+        u.sections += 1;
+        u.section_instructions += crate::instr::raw() - start;
+    }
+}
+
+/// Map build module `module`'s IR section, which a lane mapped for itself, into this zygote's pack, when this process
+/// has the same section (`hash`) pending: the lanes forked next inherit it mapped. Nothing is bound by name: each lane
+/// still resolves every declaration in its own module's environment ([`build_ir_owner`]).
+pub fn map_reported_ir<C: Core>(rt: &mut Rt<H<C>>, module: &str, hash: &[u8; 32]) -> bool {
+    let Some(&id) = rt.host.exts.module_names.ids.get(module) else { return false };
+    if rt.host.exts.module_ir_entries.get(&id).is_some()
+        || rt.host.exts.pending_module_ir.get(&id).is_none_or(|p| p.hash != *hash)
+    {
+        return false;
+    }
+    ensure_module_ir_by_id(rt, id);
+    true
 }
 
 /// Fallback for legacy artifacts without `ModuleData.ir_decls`: map pending unknown modules until `key` is found.

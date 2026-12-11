@@ -1041,14 +1041,15 @@ impl<'a> Zygote<'a> {
     /// next inherit their declarations and prepared code instead of each resolving and preparing them again.
     fn absorb_learned(&mut self, files: &[PathBuf]) {
         let mut modules = Vec::new();
-        let (mut learned, mut slots) = (Vec::new(), Vec::new());
+        let (mut learned, mut slots, mut ir_modules) = (Vec::new(), Vec::new(), Vec::new());
         for path in files {
             let Some(m) = path.file_stem().and_then(|s| s.to_str()).filter(|_| path.extension().is_some_and(|x| x == "bin")) else { continue };
             if self.learned.contains(m) { continue; }
             let bytes = fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            let (rows, resolved): crate::elab::lean_meta::Learned = bincode::deserialize(&bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            learned.extend(rows);
-            slots.extend(resolved);
+            let l: crate::elab::lean_meta::Learned = bincode::deserialize(&bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            learned.extend(l.functions);
+            slots.extend(l.slots);
+            ir_modules.extend(l.ir_modules);
             self.learned.insert(m.to_string());
             modules.push(m.to_string());
         }
@@ -1069,20 +1070,20 @@ impl<'a> Zygote<'a> {
             };
             fresh_learned.push((name, addr, eff_computed));
         }
-        let (added, prepared, resolved) = crate::elab::lean_meta::absorb_learned(&mut self.cx.e, &fresh_learned, &slots);
+        let (added, prepared, resolved, mapped) = crate::elab::lean_meta::absorb_learned(&mut self.cx.e, &fresh_learned, &slots, &ir_modules);
         self.prepared_since_ir_release += prepared;
         if self.prepared_since_ir_release >= 64 {
             self.prepared_since_ir_release = 0;
             crate::elab::lean_meta::release_ir_pages(&mut self.cx.e);
         }
-        if added > 0 || prepared > 0 || resolved > 0 {
+        if added > 0 || prepared > 0 || resolved > 0 || mapped > 0 {
             if let Some(trace) = &mut self.trace {
                 let unit = serde_json::json!({"unit": format!("learned-{}", self.learned.len()), "module": null, "stage": "restore",
                     "instructions": crate::instr::count_with_workers() - start.0, "cycles": crate::instr::cycles_with_workers() - start.1,
                     "after": modules.iter().map(|m| format!("{m}/write")).collect::<Vec<_>>(), "resource": "zygote"});
                 std::io::Write::write_all(trace, format!("{unit}\n").as_bytes()).expect("write the zygote's trace");
             }
-            eprintln!("[learned] {} modules' processes: {added} declarations, {prepared} functions prepared, {resolved} slots resolved", modules.len());
+            eprintln!("[learned] {} modules' processes: {added} declarations, {prepared} functions prepared, {resolved} slots resolved, {mapped} IR sections mapped", modules.len());
         }
     }
 
