@@ -13687,6 +13687,13 @@ pub(super) fn handle_scalar<C: Core>(rt: &mut Rt<H<C>>, o: Ref<'_>, k: usize) ->
 
 /// The module's live extension states (`Exts::base`), by extension index: what a compile on another runtime changes
 /// ([`super::compile_job`]).
+/// Whether `rt` is currently inside a temporarily swapped-out environment view (an isolated realization scope or
+/// `LiveEnvironment::with`): `rt.host.exts` and `RECORDS` belong to that temporary view and will be swapped back
+/// on exit, so module compile commits must not write into them.
+pub(in crate::elab::lean_meta) fn in_swapped_env<C: Core>(rt: &Rt<H<C>>) -> bool {
+    rt.host.exts.realizations.active() != 0 || rt.host.swapped_env_depth > 0
+}
+
 pub(in crate::elab::lean_meta) fn live_states<C: Core>(rt: &Rt<H<C>>) -> ExtensionStates {
     rt.host.exts.base.clone()
 }
@@ -13718,21 +13725,38 @@ pub(in crate::elab::lean_meta) fn caught_up_states<C: Core>(rt: &mut Rt<H<C>>) -
 
 /// The persistent compiler output extensions registered in `rt`, plus the optional indices of `inlineAttrs` and
 /// `implementedByAttr` (which a compile job only modifies when it carries `inlines` or `impls` marks).
-pub(in crate::elab::lean_meta) fn compiler_extension_indices<C: Core>(rt: &mut Rt<H<C>>) -> R<(Vec<usize>, Option<usize>, Option<usize>)> {
+pub(in crate::elab::lean_meta) fn compiler_extension_indices<C: Core>(rt: &mut Rt<H<C>>) -> R<(Vec<usize>, Vec<usize>, Option<usize>, Option<usize>)> {
     let names = extension_names(rt)?;
     let mut output = Vec::new();
+    let mut inputs = Vec::new();
     let mut inline_ext = None;
     let mut impl_ext = None;
     for (i, n) in names {
         if n == "Lean.Compiler.inlineAttrs" || n == "inline" {
             inline_ext = Some(i);
+            inputs.push(i);
         } else if n == "Lean.implementedByAttr" || n == "implemented_by" {
             impl_ext = Some(i);
+            inputs.push(i);
         } else if n.starts_with("Lean.Compiler.LCNF.") || n.starts_with("Lean.IR.") {
             output.push(i);
+            inputs.push(i);
+        } else if n.starts_with("Lean.Compiler.")
+            || matches!(
+                n.as_str(),
+                "Lean.externAttr" | "extern" | "Lean.exportAttr" | "export"
+                | "Lean.initFn" | "init" | "builtin_init"
+                | "Lean.reducibleStatus" | "Lean.metaExt" | "meta"
+                | "Lean.auxRecExt" | "Lean.noConfusionExt" | "Lean.Meta.Match.Extension"
+                | "Lean.noncomputableExt" | "noncomputable" | "Lean.protectedExt"
+            )
+            || n.contains("specialize") || n.contains("csimp") || n.contains("neverExtract")
+            || n.contains("never_extract") || n.contains("extern") || n.contains("export")
+        {
+            inputs.push(i);
         }
     }
-    Ok((output, inline_ext, impl_ext))
+    Ok((output, inputs, inline_ext, impl_ext))
 }
 
 /// The module's scope operations so far (`Exts::scope_log`).
@@ -13987,4 +14011,100 @@ fn hash_lean_obj<C: Core>(rt: &mut Rt<H<C>>, root: Ref<'_>, hasher: &mut blake3:
 #[cfg(test)]
 pub(in crate::elab::lean_meta) fn carried_snapshot<C: Core>(rt: &Rt<H<C>>) -> FxHashSet<usize> {
     (*rt.host.exts.carried).clone()
+}
+
+/// Stage the fallible retention of a record's Lean entries before mutating any journal or live state.
+pub(in crate::elab::lean_meta) fn prepare_record_entries<C: Core>(
+    rt: &mut Rt<H<C>>,
+    entries: Obj<lean_rt::view::Array<Any>>,
+) -> R<State> {
+    Ok(State::from(realize::owned(rt, entries.borrow().erase())?))
+}
+
+/// Infallibly attach previously staged record entries to a logged journal entry.
+pub(in crate::elab::lean_meta) fn apply_prepared_record_entries(record: &super::Logged, lasting: State) {
+    assert!(record.lean_entries.set(lasting).is_ok(), "a journal entry owns one Lean payload");
+}
+
+/// Saved per-extension live state entries, used to roll back a tentative publish cleanly if post-commit
+/// verification fails.
+pub(in crate::elab::lean_meta) struct LiveStateRollback {
+    entries: Vec<(usize, Option<State>, bool, bool, Option<usize>, Option<(State, usize)>)>,
+}
+
+pub(in crate::elab::lean_meta) fn snapshot_live_states<C: Core>(rt: &Rt<H<C>>, indices: &[usize]) -> LiveStateRollback {
+    let entries = indices.iter().map(|&i| (
+        i,
+        rt.host.exts.base.get(&i).cloned(),
+        rt.host.exts.carried.contains(&i),
+        rt.host.exts.initial.contains(&i),
+        rt.host.exts.scope_seen.get(&i).copied(),
+        rt.host.exts.applied.get(&i).cloned(),
+    )).collect();
+    LiveStateRollback { entries }
+}
+
+pub(in crate::elab::lean_meta) fn restore_live_states<C: Core>(rt: &mut Rt<H<C>>, rb: LiveStateRollback) {
+    for (i, base, was_carried, was_initial, scope_seen, applied) in rb.entries {
+        match base {
+            Some(s) => { rt.host.exts.base.insert(i, s); }
+            None => { rt.host.exts.base.remove(&i); }
+        }
+        if was_carried {
+            rt.host.exts.carried.insert(i);
+        } else {
+            rt.host.exts.carried.remove(&i);
+        }
+        if was_initial {
+            rt.host.exts.initial.insert(i);
+        } else {
+            rt.host.exts.initial.remove(&i);
+        }
+        match scope_seen {
+            Some(n) => { rt.host.exts.scope_seen.insert(i, n); }
+            None => { rt.host.exts.scope_seen.remove(&i); }
+        }
+        match applied {
+            Some(a) => { rt.host.exts.applied.insert(i, a); }
+            None => { rt.host.exts.applied.remove(&i); }
+        }
+    }
+}
+
+/// All live extension states carried on `rt` (both persistent and non-persistent `EnvExtension`s modified by Lean
+/// code in this module), in deterministic index order.
+pub(in crate::elab::lean_meta) fn carried_states<C: Core>(rt: &Rt<H<C>>) -> Vec<(usize, State)> {
+    let mut out: Vec<(usize, State)> = rt.host.exts.carried.iter()
+        .filter_map(|&i| rt.host.exts.base.get(&i).map(|s| (i, s.clone())))
+        .collect();
+    out.sort_unstable_by_key(|(i, _)| *i);
+    out
+}
+
+/// Whether the current module or any of its imports registered a custom LCNF compiler pass (`@[cpass]` via
+/// `Lean.Compiler.LCNF.passManagerExt`).
+pub(in crate::elab::lean_meta) fn has_custom_compiler_passes<C: Core>(rt: &mut Rt<H<C>>) -> R<bool> {
+    const NAME: &str = "Lean.Compiler.LCNF.passManagerExt";
+    let names = extension_names(rt)?;
+    if let Some((&i, _)) = names.iter().find(|(_, n)| n.as_str() == NAME)
+        && rt.host.exts.carried.contains(&i)
+    {
+        return Ok(true);
+    }
+    if super::file_build() && has_project_entries(rt, NAME) {
+        return Ok(true);
+    }
+    if !image_entry_table(rt, NAME)?.1.is_empty() {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Shift any `exts.applied` record revisions at or above `from_id` by `+shift` after `RECORDS` suffix renumbering.
+pub(in crate::elab::lean_meta) fn shift_applied_after<C: Core>(rt: &mut Rt<H<C>>, from_id: usize, shift: usize) {
+    for (_, taken) in rt.host.exts.applied.values_mut() {
+        if *taken >= from_id {
+            *taken += shift;
+        }
+    }
 }

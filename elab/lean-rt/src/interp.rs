@@ -78,12 +78,22 @@ enum Entry<H: Host> {
 
 /// Imported constant values after their initializers have run in the owner runtime.
 /// Object values are persistent or shared with a permanent reference in the owner runtime.
+enum OwnedNamePart {
+    Str(String),
+    Num(u64),
+}
+
 pub struct InitializedConstants {
     imported: usize,
     directory_key: Option<blake3::Hash>,
     values: Vec<(u32, usize, InitializedValue)>,
+    /// Names of post-import functions already registered at capture (e.g. imported project build modules), in exact
+    /// `fun_id` order so closures inside global extension descriptors and initialized constants resolve identically.
+    local_fn_names: Vec<Vec<OwnedNamePart>>,
+    local_values: Vec<(String, InitializedValue)>,
 }
 
+#[derive(Clone, Copy)]
 enum InitializedValue {
     Persistent(u64),
     Shared(u64),
@@ -693,8 +703,10 @@ pub trait Host: Sized {
     fn constant_init_begin(_: &mut Rt<Self>) {}
     /// Constant initialization ends: restore the heartbeat state saved by [`Host::constant_init_begin`].
     fn constant_init_end(_: &mut Rt<Self>) {}
-    /// Current heartbeat count, flushing any host-side work units (`IO.getNumHeartbeats`).
+    /// Current heartbeat count, flushing any host-side work units.
     fn heartbeats(_: &mut Rt<Self>) -> u64 { crate::obj::heartbeats() }
+    /// Observable `IO.getNumHeartbeats` read from Lean code.
+    fn io_get_num_heartbeats(rt: &mut Rt<Self>) -> u64 { Self::heartbeats(rt) }
     /// Set the heartbeat count and synchronize any host-side work-unit bookmark (`IO.setNumHeartbeats`).
     fn set_heartbeats(_: &mut Rt<Self>, n: u64) { crate::obj::set_heartbeats(n); }
     /// The `IO` result `r` a primitive returns to Lean code, as the host has it: the host may make it an error the
@@ -963,11 +975,14 @@ pub struct Rt<H: Host> {
     /// The key of the function directory the imports were numbered by, when they come from or go to the directory
     /// cache: runs under the same key number every imported function alike.
     pub(crate) directory_key: Option<blake3::Hash>,
+    /// Initialized build-module constants inherited from the owner runtime (e.g. `initialize ext` from a project
+    /// import), applied by name when a worker resolves those declarations so it reuses the owner's descriptors.
+    inherited_local_consts: FxHashMap<String, InitializedValue>,
 }
 
 impl<H: Host> Rt<H> {
     pub fn new(host: H) -> Self {
-        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Vec::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None }
+        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: Vec::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None, inherited_local_consts: FxHashMap::default() }
     }
 
     /// Replace the temporary cold-load name hash map with a compact imported `FunctionIndex` and trim slack.
@@ -1064,10 +1079,12 @@ impl<H: Host> Rt<H> {
         self.fns.install_shared(shared);
     }
 
-    /// Take the imported constants' process-wide initialized values for another runtime.
+    /// Take the imported and build-module constants' process-wide initialized values for another runtime.
     pub fn initialized_constants(&self) -> InitializedConstants {
         let imported = self.fns.imported_len();
-        let values = self.entry[..imported].iter().enumerate().filter_map(|(id, entry)| {
+        let mut values = Vec::new();
+        let mut local_values = Vec::new();
+        for (id, entry) in self.entry.iter().enumerate() {
             let value = match *entry {
                 Entry::Const(value) => {
                     let head = self.fns[id].head.as_ref().expect("an initialized constant's declaration");
@@ -1082,14 +1099,24 @@ impl<H: Host> Rt<H> {
                     assert!(unsafe { Ref::from_word(value) }.is_mt(), "a shared initialized constant must be thread-safe");
                     InitializedValue::Shared(value)
                 }
-                _ => return None,
+                _ => continue,
             };
-            Some((id as u32, self.fns[id].name.addr(), value))
+            if id < imported {
+                values.push((id as u32, self.fns[id].name.addr(), value));
+            } else {
+                local_values.push((self.name_of(id as u32), value));
+            }
+        }
+        let local_fn_names: Vec<Vec<OwnedNamePart>> = (imported..self.fns.len()).map(|id| {
+            crate::name::name_components(self.fns[id].name).into_iter().map(|c| match c {
+                crate::name::Comp::Str(s) => OwnedNamePart::Str(s.to_owned()),
+                crate::name::Comp::Num(k) => OwnedNamePart::Num(k),
+            }).collect()
         }).collect();
-        InitializedConstants { imported, directory_key: self.directory_key.clone(), values }
+        InitializedConstants { imported, directory_key: self.directory_key.clone(), values, local_fn_names, local_values }
     }
 
-    /// Reuse initialized import values after verifying that the imported functions have the same IDs.
+    /// Reuse initialized import and build-module values after verifying that the imported functions have the same IDs.
     pub fn install_initialized_constants(&mut self, initialized: InitializedConstants) {
         assert_eq!(self.fns.imported_len(), initialized.imported, "compiler imports differ");
         assert_eq!(self.directory_key, initialized.directory_key, "compiler function directory differs");
@@ -1099,6 +1126,19 @@ impl<H: Host> Rt<H> {
                 InitializedValue::Persistent(value) => Entry::Const(value),
                 InitializedValue::Shared(value) => Entry::ConstShared(value),
             };
+        }
+        for parts in initialized.local_fn_names {
+            let mut n = crate::name::anonymous().to_owned();
+            for part in parts {
+                n = match part {
+                    OwnedNamePart::Str(s) => crate::name::mk_str(n, &s),
+                    OwnedNamePart::Num(k) => crate::name::mk_num(n, k),
+                };
+            }
+            let _ = self.fun_id_of(n.borrow());
+        }
+        for (name, value) in initialized.local_values {
+            self.inherited_local_consts.insert(name, value);
         }
         self.init_order.clear();
         self.init_origins.clear();
@@ -2224,6 +2264,7 @@ impl<H: Host> Rt<H> {
     /// Whether nullary declaration `f` holds its value: its initializer or body ran.
     pub fn has_value(&self, f: u32) -> bool {
         matches!(self.entry[f as usize], Entry::Const(_) | Entry::ConstShared(_))
+            || (!self.inherited_local_consts.is_empty() && self.inherited_local_consts.contains_key(&self.name_of(f)))
     }
 
     /// Run the initializer of `f`, a declaration whose module's initialization waited for an import: its value is its
@@ -2283,6 +2324,15 @@ impl<H: Host> Rt<H> {
 
     /// [`Rt::constant`], with the `IO.Error` its initializer threw, owned, as `Err`.
     fn initialized_constant(&mut self, f: u32) -> R<Result<u64, Obj>> {
+        if matches!(self.entry[f as usize], Entry::Slow) && !self.inherited_local_consts.is_empty() {
+            let name = self.name_of(f);
+            if let Some(&val) = self.inherited_local_consts.get(&name) {
+                self.entry[f as usize] = match val {
+                    InitializedValue::Persistent(v) => Entry::Const(v),
+                    InitializedValue::Shared(v) => Entry::ConstShared(v),
+                };
+            }
+        }
         match self.entry[f as usize] {
             Entry::Const(v) => return Ok(Ok(v)),
             Entry::ConstShared(v) => {

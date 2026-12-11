@@ -312,6 +312,8 @@ pub struct MetaHost<C: Core> {
     /// The commands Lean code is running, nested (a Lean elaborator's `elabCommand` of a command another Lean
     /// elaborator runs): `applied_parser_effects` stays until the outermost one has taken up its environment.
     lean_commands: u32,
+    in_frontend_linters: u32,
+    swapped_env_depth: u32,
     forwarding_parser_entries: bool,
     /// Lake's module settings and raw import options, keyed by the resolved configuration.
     file_setup: Option<(String, Obj<lean_rt::views::LeapLakeSetup>)>,
@@ -618,6 +620,17 @@ impl<C: Core> Host for MetaHost<C> {
     fn heartbeats(rt: &mut Rt<Self>) -> u64 {
         if rt.host.has_elab() { rt.elab().m.heartbeats() } else { lean_rt::obj::heartbeats() }
     }
+    fn io_get_num_heartbeats(rt: &mut Rt<Self>) -> u64 {
+        if rt.host.has_elab() {
+            // Isolated tasks (`enter_task_heartbeats`, e.g. async linters) run on their own 0-based heartbeat counter
+            // and must neither block on nor charge the command thread's compile worker into the task counter.
+            let isolated = rt.host.tasks.iter().any(|t| t.as_ref().is_some_and(|(_, _, _, hb)| hb.is_some()));
+            if !isolated && rt.host.in_frontend_linters == 0 {
+                compile_job::on_heartbeat_read(rt);
+            }
+        }
+        Self::heartbeats(rt)
+    }
     fn set_heartbeats(rt: &mut Rt<Self>, n: u64) {
         if rt.host.has_elab() { rt.elab().m.set_heartbeats(n); } else { lean_rt::obj::set_heartbeats(n); }
     }
@@ -813,7 +826,9 @@ impl LiveEnvironment {
         let mut view = self.view.clone();
         env::swap_checkpoint_extensions(&mut rt.host.exts, &mut view);
         let records = RECORDS.with(|r| r.replace(self.records.clone()));
+        rt.host.swapped_env_depth += 1;
         let out = f(rt);
+        rt.host.swapped_env_depth -= 1;
         RECORDS.with(|r| r.replace(records));
         env::swap_checkpoint_extensions(&mut rt.host.exts, &mut view);
         out
@@ -829,7 +844,8 @@ pub(in crate::elab) fn environment_checkpoint<C: Core>() -> EnvironmentCheckpoin
         });
         Some((env::checkpoint(&mut m.rt.host.exts), core_env))
     };
-    EnvironmentCheckpoint { records: RECORDS.with(|r| r.borrow().clone()), runtime, compile_commit_epoch: compile_job::commit_epoch() }
+    let compile_commit_epoch = if runtime.is_some() { compile_job::commit_epoch() } else { 0 };
+    EnvironmentCheckpoint { records: RECORDS.with(|r| r.borrow().clone()), runtime, compile_commit_epoch }
 }
 
 /// Go back to `saved`. Unless `native_changed` (the native constants or metadata went back to earlier ones),
@@ -860,22 +876,51 @@ pub(in crate::elab) fn restore_environment<C: Core>(saved: &EnvironmentCheckpoin
         };
         if current { return; }
     }
-    // The records logged since the checkpoint leave the log: those after the latest one it kept, of each module.
-    let removed: Vec<std::rc::Rc<Logged>> = RECORDS.with(|r| {
+    // The records logged since the checkpoint leave the log: those after the latest one it kept, of each module,
+    // excluding records spliced in by committed compiler worker jobs from earlier commands.
+    let (removed, worker_kept): (Vec<std::rc::Rc<Logged>>, Vec<(String, std::rc::Rc<Logged>)>) = RECORDS.with(|r| {
         let current = r.borrow();
-        current.iter().flat_map(|(module, log)| {
-            let kept = saved.records.get(module).and_then(|l| l.entries.last()).map_or(0, |l| l.id);
-            log.entries.iter().rev().take_while(move |l| l.id > kept).cloned()
-        }).collect()
+        let mut removed = Vec::new();
+        let mut worker_kept = Vec::new();
+        for (module, log) in current.iter() {
+            let saved_log = saved.records.get(module);
+            let kept = saved_log.and_then(|l| l.entries.last()).map_or(0, |l| l.id);
+            for l in log.entries.iter().rev().take_while(|l| l.id > kept) {
+                if compile_job::is_worker_record_id(l.id) {
+                    worker_kept.push((module.clone(), l.clone()));
+                } else {
+                    removed.push(l.clone());
+                }
+            }
+            // Worker records spliced into an earlier gap (id <= kept) after the checkpoint also survive rollback.
+            for l in log.entries.iter().take_while(|l| l.id <= kept) {
+                if compile_job::is_worker_record_id(l.id)
+                    && saved_log.is_none_or(|sl| sl.entries.binary_search_by_key(&l.id, |e| e.id).is_err())
+                {
+                    worker_kept.push((module.clone(), l.clone()));
+                }
+            }
+        }
+        (removed, worker_kept)
     });
-    RECORDS.with(|r| r.replace(saved.records.clone()));
+    let mut restored_records = saved.records.clone();
+    for (module, entry) in worker_kept {
+        let log = restored_records.entry(module).or_default();
+        let pos = log.entries.binary_search_by_key(&entry.id, |e| e.id).unwrap_or_else(|i| i);
+        if log.entries.get(pos).is_none_or(|e| e.id != entry.id) {
+            log.last = log.last.max(entry.id as usize);
+            log.note_record(&entry.record, entry.id as usize);
+            log.entries.insert(pos, entry);
+        }
+    }
+    RECORDS.with(|r| r.replace(restored_records));
     let Some(m) = &mut entered else { return };
     env::restore_checkpoint(&mut m.rt.host.exts, saved.runtime.as_ref().map(|(view, _)| view));
-    compile_job::reinstall_committed_since(&mut m.rt, saved.compile_commit_epoch);
     if let Some(first) = removed.iter().map(|l| l.id as usize).min() {
         env::rewind_versions(&mut m.rt.host.exts, first);
     }
     env::retire_rolled_back(&mut m.rt.host.exts, removed);
+    compile_job::reinstall_committed_since(&mut m.rt, saved.compile_commit_epoch);
     if let Some((_, Some((addr, env)))) = &saved.runtime
         && let Some(cell) = m.rt.host.core_state()
         && cell.borrow().addr() == *addr
@@ -953,7 +998,7 @@ pub fn log_record(module: impl FnOnce() -> String, r: &crate::record::Record, la
 
 /// Stride between command-thread record revisions, leaving sub-slots for late compiler-worker records to splice
 /// in exact serial order while keeping `RecordLog::entries` strictly sorted by `id`.
-const RECORD_REV_STRIDE: usize = 1 << 16;
+const RECORD_REV_STRIDE: usize = 1 << 20;
 
 fn next_record_revision() -> usize {
     let rev = (RECORD_REVISION.get() & !(RECORD_REV_STRIDE - 1)) + RECORD_REV_STRIDE;
@@ -961,34 +1006,104 @@ fn next_record_revision() -> usize {
     rev
 }
 
-/// Splice a worker-produced record into `module`'s log in the sub-slot immediately after `after_rev`, preserving
-/// exact serial order and strict `id` ordering.
-fn splice_record_after(module: String, after_rev: usize, rec: &crate::record::Record, layer: crate::record::RecordLayer) -> std::rc::Rc<Logged> {
-    let base = after_rev & !(RECORD_REV_STRIDE - 1);
-    let ceiling = base + RECORD_REV_STRIDE;
+/// Reserve a dedicated stride-aligned revision slot for an offloaded compile job so consecutive jobs never contend
+/// for the same insertion gap.
+fn alloc_compile_record_slot() -> usize {
+    next_record_revision()
+}
+
+/// Splice a batch of worker-produced records into `module`'s log in the slot starting at `after_rev`, preserving
+/// exact source order and strict `id` monotonicity even if the batch exceeds the stride gap (by shifting suffix IDs
+/// forward rather than appending out of order). Returns `(inserted_entries, shifted)` where `shifted` is
+/// `Some((old_ceiling, shift))` if suffix IDs at or above `old_ceiling` were shifted by `+shift`.
+fn splice_records_after_with_stride(
+    module: String,
+    after_rev: usize,
+    batch: &[(crate::record::Record, crate::record::RecordLayer)],
+    stride: usize,
+) -> (Vec<std::rc::Rc<Logged>>, Option<(usize, usize)>) {
+    if batch.is_empty() {
+        return (Vec::new(), None);
+    }
+    let base = (after_rev / stride) * stride;
+    let ceiling = base + stride;
     RECORDS.with(|r| {
         let mut records = r.borrow_mut();
         let log = records.entry(module).or_default();
         let pos = match log.entries.binary_search_by(|l| (l.id as usize).cmp(&ceiling)) { Ok(k) | Err(k) => k };
         let prev_id = if pos > 0 { log.entries[pos - 1].id as usize } else { base };
-        let id = prev_id.max(base) + 1;
-        let (pos, id) = if id < ceiling {
-            (pos, id)
-        } else {
-            (log.entries.len(), next_record_revision())
-        };
-        if id > RECORD_REVISION.get() {
-            RECORD_REVISION.set(id);
+        let start_id = prev_id.max(base) + 1;
+        let end_id = start_id + batch.len();
+        let mut shifted = None;
+        if pos < log.entries.len() && end_id > ceiling {
+            let extra_strides = ((end_id - ceiling) + stride - 1) / stride;
+            let shift = extra_strides * stride;
+            let mut next_entries = im::Vector::new();
+            for (idx, l) in log.entries.iter().enumerate() {
+                if idx < pos {
+                    next_entries.push_back(l.clone());
+                } else {
+                    let moved = std::rc::Rc::new(Logged {
+                        id: l.id + shift as u64,
+                        record: l.record.clone(),
+                        layer: l.layer,
+                        epoch: l.epoch,
+                        lean_entries: l.lean_entries.clone(),
+                    });
+                    next_entries.push_back(moved);
+                }
+            }
+            log.entries = next_entries;
+            RECORD_REVISION.set(RECORD_REVISION.get() + shift);
+            shifted = Some((ceiling, shift));
         }
-        let entry = std::rc::Rc::new(Logged {
-            id: id as u64, record: rec.clone(), layer, epoch: LOG_EPOCH.get(), lean_entries: Default::default(),
-        });
-        log.entries.insert(pos, entry.clone());
-        log.last = log.last.max(id);
+        let mut inserted = Vec::with_capacity(batch.len());
+        for (offset, (rec, layer)) in batch.iter().enumerate() {
+            let id = start_id + offset;
+            if id > RECORD_REVISION.get() {
+                RECORD_REVISION.set(id);
+            }
+            let entry = std::rc::Rc::new(Logged {
+                id: id as u64,
+                record: rec.clone(),
+                layer: *layer,
+                epoch: LOG_EPOCH.get(),
+                lean_entries: Default::default(),
+            });
+            log.entries.insert(pos + offset, entry.clone());
+            inserted.push(entry);
+        }
+        if shifted.is_some() {
+            log.last = log.entries.last().map_or(0, |l| l.id as usize);
+            let mut buckets = [0; records::RECORD_BUCKET_COUNT];
+            for l in &log.entries {
+                let mut m = records::record_bucket_mask(&l.record);
+                let id = l.id as usize;
+                while m != 0 {
+                    let b = m.trailing_zeros() as usize;
+                    if id > buckets[b] { buckets[b] = id; }
+                    m &= m - 1;
+                }
+            }
+            log.last_by_bucket = buckets;
+        } else {
+            let max_id = start_id + batch.len() - 1;
+            log.last = log.last.max(max_id);
+            for (offset, (rec, _)) in batch.iter().enumerate() {
+                log.note_record(rec, start_id + offset);
+            }
+        }
         log.key = RecordKey { count: log.entries.len(), revision: RECORD_REVISION.get() };
-        log.note_record(rec, id);
-        entry
+        (inserted, shifted)
     })
+}
+
+fn splice_records_after(
+    module: String,
+    after_rev: usize,
+    batch: &[(crate::record::Record, crate::record::RecordLayer)],
+) -> (Vec<std::rc::Rc<Logged>>, Option<(usize, usize)>) {
+    splice_records_after_with_stride(module, after_rev, batch, RECORD_REV_STRIDE)
 }
 
 /// Log record `rec` of `module`, taken in `layer`.
@@ -2057,6 +2172,8 @@ fn load_rt<C: Core>(images: Images, shared: Option<lean_rt::interp::SharedImport
         forwarded_parser_entries: Vec::new(),
         applied_parser_effects: Vec::new(),
         lean_commands: 0,
+        in_frontend_linters: 0,
+        swapped_env_depth: 0,
         forwarding_parser_entries: false,
         file_setup: None,
         options_memo: FxHashMap::default(),
@@ -5286,7 +5403,9 @@ impl<C: Core> Elab<C> {
             kept_trees = trees;
             let stx = syntax::to_lean_owned(&mut meta.rt.host, stx);
             let outer = meta.rt.elab().begin_lint_realized();
+            meta.rt.host.in_frontend_linters += 1;
             let r = meta.run_lean_command(stx.clone(), |rt, spec| lean_rt::calls::run_frontend_linters(rt, spec, stx, array, lean_rt::typed::Erased));
+            meta.rt.host.in_frontend_linters -= 1;
             meta.rt.elab().end_lint_realized(outer);
             if let Some((converted_at, converted_time)) = converted_timing {
                 meta.rt.host.linter_instructions[1] += crate::instr::count() - converted_at;
@@ -5695,11 +5814,8 @@ impl<C: Core> Elab<C> {
         self.take_records_at(recs, None, None).map(|_| ())
     }
 
-    /// Take Lean-produced records; when `module_slot` is `Some(slot)` and `slot <= self.module_records.len()`,
-    /// splice non-namespace records directly into `self.module_records` at `slot` and (when `after_rev` is `Some`)
-    /// into `RECORDS` in the sub-slot after `after_rev`, preserving exact serial order. Returns `(spliced, logged_ids)`.
-    fn take_records_at(&mut self, recs: Vec<LeanRecord>, module_slot: Option<usize>, after_rev: Option<usize>) -> R<(usize, Vec<u64>)> {
-        let mut spliced = 0usize;
+    /// Take Lean-produced records synchronously on this elaborator.
+    fn take_records_at(&mut self, recs: Vec<LeanRecord>, _module_slot: Option<usize>, _after_rev: Option<usize>) -> R<(usize, Vec<u64>)> {
         let mut logged_ids = Vec::new();
         for r in recs {
             let rec = crate::record::Record::from_json(&mut self.m.st().names, &crate::json::J::parse(&r.record))
@@ -5707,49 +5823,82 @@ impl<C: Core> Elab<C> {
             match rec {
                 crate::record::Record::Tag(crate::record::Tag::Namespace, n) => self.register_namespace(n)?,
                 rec => {
-                    let logged = if let Some(slot) = module_slot && slot + spliced <= self.module_records.len() {
-                        let logged = (file_build() && !r.entries.borrow().is_empty()).then(|| {
-                            let mod_name = self.m.st_ref().names.display(self.module).to_string();
-                            match after_rev {
-                                Some(rev) => splice_record_after(mod_name, rev, &rec, crate::record::MODULE_LAYER),
-                                None => push_record(mod_name, &rec, crate::record::MODULE_LAYER),
-                            }
-                        });
-                        self.m.add_held_entry(&rec);
-                        if !self.in_example {
-                            self.module_records.insert(slot + spliced, rec);
-                            spliced += 1;
-                        }
-                        logged
-                    } else if let Some(rev) = after_rev {
-                        let logged = (file_build() && !r.entries.borrow().is_empty()).then(|| {
-                            let mod_name = self.m.st_ref().names.display(self.module).to_string();
-                            splice_record_after(mod_name, rev, &rec, self.effects.entries.layer)
-                        });
-                        self.m.add_held_entry(&rec);
-                        if !self.in_example {
-                            self.effects.entries.push(rec);
-                        }
-                        logged
-                    } else {
-                        self.take_lean_record(rec, &r.entries)
-                    };
-                    if let Some(logged) = logged {
+                    if let Some(logged) = self.take_lean_record(rec, &r.entries) {
                         logged_ids.push(logged.id);
-                        let bucket_mask = records::record_bucket_mask(&logged.record);
                         // Retaining the entries' terms reads this elaborator's store.
                         let mut meta = Meta::enter(self).expect("records come from the meta layer");
                         let cached = env::retain_record_entries(&mut meta.rt, &logged, r.entries);
-                        if after_rev.is_some() {
-                            env::invalidate_behind_spliced(&mut meta.rt, logged.id as usize, bucket_mask);
-                        }
                         drop(meta);
                         cached.map_err(|Trap(t)| crate::meta::Ex::error(format!("meta layer: {t}")))?;
                     }
                 }
             }
         }
-        Ok((spliced, logged_ids))
+        Ok((0, logged_ids))
+    }
+
+    /// Infallibly publish already-validated and already-retained worker records into `module_records`, native held
+    /// entries, and `RECORDS` at `after_rev`, preserving exact source order even across stride overflow.
+    /// Returns `(spliced, logged_ids, shifted)`.
+    fn take_prepared_records_at(
+        &mut self,
+        recs: Vec<(crate::record::Record, Option<env::State>)>,
+        module_slot: Option<usize>,
+        after_rev: usize,
+    ) -> (usize, Vec<u64>, Option<(usize, usize)>) {
+        let mut spliced = 0usize;
+        let mut to_log: Vec<(crate::record::Record, crate::record::RecordLayer)> = Vec::new();
+        let mut to_attach: Vec<env::State> = Vec::new();
+        for (rec, lasting) in recs {
+            match rec {
+                crate::record::Record::Tag(crate::record::Tag::Namespace, n) => {
+                    let _ = self.register_namespace(n);
+                }
+                rec => {
+                    let layer = if let Some(slot) = module_slot && slot + spliced <= self.module_records.len() {
+                        self.m.add_held_entry(&rec);
+                        if !self.in_example {
+                            self.module_records.insert(slot + spliced, rec.clone());
+                            spliced += 1;
+                        }
+                        crate::record::MODULE_LAYER
+                    } else {
+                        self.m.add_held_entry(&rec);
+                        if !self.in_example {
+                            self.effects.entries.push(rec.clone());
+                        }
+                        self.effects.entries.layer
+                    };
+                    if let Some(lasting) = lasting {
+                        to_log.push((rec, layer));
+                        to_attach.push(lasting);
+                    }
+                }
+            }
+        }
+        if to_log.is_empty() {
+            return (spliced, Vec::new(), None);
+        }
+        let mod_name = self.m.st_ref().names.display(self.module).to_string();
+        let (inserted, shifted) = splice_records_after(mod_name, after_rev, &to_log);
+        let mut logged_ids = Vec::with_capacity(inserted.len());
+        let mut invalidate_mask = 0u64;
+        let mut min_id = usize::MAX;
+        for (logged, lasting) in inserted.into_iter().zip(to_attach) {
+            env::apply_prepared_record_entries(&logged, lasting);
+            logged_ids.push(logged.id);
+            invalidate_mask |= records::record_bucket_mask(&logged.record);
+            min_id = min_id.min(logged.id as usize);
+        }
+        if let Some(mut meta) = Meta::enter(self) {
+            if let Some((old_ceiling, shift)) = shifted {
+                env::shift_applied_after(&mut meta.rt, old_ceiling, shift);
+            }
+            if min_id != usize::MAX {
+                env::invalidate_behind_spliced(&mut meta.rt, min_id, invalidate_mask);
+            }
+        }
+        (spliced, logged_ids, shifted)
     }
 
     /// Take up record `r` of Lean code with its `RecordEntry`s `entries`: in force natively, and logged for the module

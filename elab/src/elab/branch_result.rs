@@ -338,7 +338,8 @@ impl BranchModuleDelta {
             }
             e.m.add_const(constant, export);
         }
-        for (_, record) in records {
+        for (layer, record) in records {
+            let outer = e.m.enter_record_layer(layer);
             match &record {
                 crate::record::Record::GrindEmatch { .. }
                 | crate::record::Record::Simproc { .. }
@@ -347,6 +348,7 @@ impl BranchModuleDelta {
                 }
                 _ => e.m.add_entry(&record),
             }
+            e.m.leave_record_layer(outer);
             e.module_records.push(record);
         }
         native_lists.append(e);
@@ -378,7 +380,8 @@ impl BranchModuleDelta {
         }
         // The worker starts at this environment. Its preceding layers cannot be selected by the proof, so their
         // visible records form its module baseline; the proof's own records take fresh layers after this point.
-        for (_, record) in records {
+        for (layer, record) in records {
+            let outer = e.m.enter_record_layer(layer);
             match &record {
                 crate::record::Record::GrindEmatch { .. }
                 | crate::record::Record::Simproc { .. }
@@ -387,6 +390,7 @@ impl BranchModuleDelta {
                 }
                 _ => e.m.add_entry(&record),
             }
+            e.m.leave_record_layer(outer);
             e.module_records.push(record);
         }
         native_lists.install(e);

@@ -2105,6 +2105,7 @@ impl Meta {
             self.set_heartbeats(base);
         }
         crate::core::Core::replace_core_budget(self, (base - spent, max));
+        self.hb.timeout = None;
         base
     }
 
