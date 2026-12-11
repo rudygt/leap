@@ -147,3 +147,31 @@ What a lane does with each field today (`Rt::layer_for_lane`, `reseat_scratch_fo
 | `trace`, `trace_frames`, `check_ownership`, `profile`, `meter`, `categories`, `initializing` | inherited | copied from the configuration |
 | `directory_key` | inherited | copied |
 | `host` | `lean_meta::layer_for_lane` | Appendix B, to follow |
+
+## Appendix B. The host and the store under a view
+
+`lean_meta::layer_for_lane` (`lean_meta.rs:3252`) is today's list:
+- **Layered tables, frozen with a delta after:** the Meta store's names, levels and terms (`st.names`, `st.lv`, `st.ex`); the runtime (Appendix A); and the host's `parsing`, `names`, `native_names`, `sync`, `hs` and `exts`.
+- **Scratch replaced fresh:** about 40 host fields (`reseat_meta_host_scratch`: name memos, caches, eval environments, tasks, realizations, …).
+- **Thread-locals:** `TERM_ELAB_KINDS` copied, `TERM_ELAB_KIND_CACHE` reset, and the rebox (`rebox_for_lane`).
+
+A module at g does the same on its own copy of the shells (Appendix C).
+
+## Appendix C. The first slice's mechanism: copy the sealed shells, then layer as a lane does
+
+A lane is the fork's copy of the zygote's shells followed by today's `layer_for_lane` calls (`driver.rs:713-727`). The first slice keeps exactly that sequence and replaces only the copy:
+1. At dispatch the publisher, quiescent, seals as before a fork.
+2. It copies the 14 sealed shells bit for bit into a dispatch record that the module thread owns. Nothing is cloned and nothing is dropped, so no count is written.
+3. The module thread runs the same `layer_for_lane` sequence on its copy and goes on as a lane.
+4. Inherited containers are forgotten, never dropped, as in a lane.
+
+**Why it is sound, as the conditions M1 already checks:**
+- A lane never reads the publisher's private heap: the old private range is `PROT_NONE` in a lane (`allocator::after_fork`).
+- After a seal, no reachable shell holds a counted handle (`Shared::Live`, an `Rc` in a published structure). M1's rule is that counted handles exist only in the writer's current epoch before the seal that shares them.
+- The publisher never writes published bytes (count 1).
+
+**Checks before relying on it:**
+- In debug builds the record's constructor walks the 14 shells and asserts no `Live` handle and no pointer into the private heap.
+- The read-only base makes any later write to what the copy references fault.
+
+**The typed `Send` record with leased borrows (§2) wraps this copy.** It differs from the borrow-only interface in one respect: the shells are copied, not reconstructed. A shell field that turns out to need reconstruction (one whose layer function dereferences publisher-private data) moves to the borrow form when found. This keeps the first slice on M1's tested lane path rather than on new constructors for every structure.
