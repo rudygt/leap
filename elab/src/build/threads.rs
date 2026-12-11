@@ -47,6 +47,7 @@ pub(super) struct Dispatch {
     pub(super) work: PathBuf,
     pub(super) out: PathBuf,
     pub(super) checkpoints: PathBuf,
+    pub(super) sealed_pub_end: usize,
     pub(super) sealed: Snapshot<Sealed>,
 }
 
@@ -81,23 +82,34 @@ fn adopt<T: Clone>(value: T) -> T {
     own
 }
 
-/// Build the dispatched module on the calling thread, which works for it (its arena and overlay entered).
-/// Unmaps file mappings opened by a module thread once its runtime and build context have dropped, including on unwind.
-struct ModuleReleaseGuard;
+/// Releases a module thread's blocking workers, TLS caches, overlay handles, and file mappings in reverse
+/// dependency order once its runtime and build context have dropped, including on unwind.
+struct ModuleReleaseGuard<'a> {
+    workers: &'a lean_rt::tasks::ModuleWorkers,
+    overlay: &'a lean_rt::obj::ModuleOverlay,
+}
 
-impl Drop for ModuleReleaseGuard {
+impl Drop for ModuleReleaseGuard<'_> {
     fn drop(&mut self) {
+        self.workers.drain();
         crate::elab::lean_meta::clear_module_tls();
+        self.overlay.drain();
         crate::env::clear_module_mapped_tls();
         lean_rt::region::unmap_module_regions();
     }
 }
 
-pub(super) fn run(d: Dispatch, shared: &ModuleShared<'_>) {
-    let Dispatch { lane, lanes, module, kernel, work, out, checkpoints, sealed } = d;
+/// Build the dispatched module on the calling thread, which works for it (its arena, workers and overlay entered).
+pub(super) fn run(
+    d: Dispatch,
+    shared: &ModuleShared<'_>,
+    workers: &lean_rt::tasks::ModuleWorkers,
+    overlay: &lean_rt::obj::ModuleOverlay,
+) {
+    let Dispatch { lane, lanes, module, kernel, work, out, checkpoints, sealed_pub_end: _, sealed } = d;
     let (kernel, work, out, checkpoints) = (kernel.map(adopt), adopt(work), adopt(out), adopt(checkpoints));
     sealed.enter(|s| {
-        let _release = ModuleReleaseGuard;
+        let _release = ModuleReleaseGuard { workers, overlay };
         crate::parse::tokens::TokenStr::enter_module(&s.tokens);
         crate::elab::hygiene::enter_module(&s.hygiene);
         crate::elab::stx_tmpl::enter_module(&s.stx_tmpl);
@@ -167,9 +179,11 @@ pub(super) fn spawn<'scope, 'env>(scope: &'scope std::thread::Scope<'scope, 'env
         .spawn_scoped(scope, move || {
             {
                 let _arena = in_arena.enter();
-                let overlay = lean_rt::obj::ModuleOverlay::new();
+                let overlay = std::sync::Arc::new(lean_rt::obj::ModuleOverlay::new_at(d.sealed_pub_end));
+                let workers = std::sync::Arc::new(lean_rt::tasks::ModuleWorkers::new(in_arena.clone(), overlay.clone()));
+                let _workers = workers.enter();
                 let _overlay = overlay.enter();
-                run(d, shared);
+                run(d, shared, &workers, &overlay);
             }
             std::io::Write::write_all(&mut done_write, b"1").expect("tell the publisher a module is done");
         })

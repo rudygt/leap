@@ -136,7 +136,7 @@ pub fn thunk_force<H: Host>(rt: &mut Rt<H>, t: Ref<'_>) -> R<Obj> {
 
 #[cold]
 fn force_shared_thunk<H: Host>(rt: &mut Rt<H>, thunk: Ref<'_>) -> R<Obj> {
-    if crate::obj::in_forked_lane() && thunk.is_persistent() {
+    if crate::obj::overlay_admits(thunk) {
         if let Some(v) = thunk.thunk_value_owned() { return Ok(v); }
         if let Some(function) = thunk.thunk_closure_owned() {
             match crate::obj::lane_thunk_begin(thunk.addr()) {

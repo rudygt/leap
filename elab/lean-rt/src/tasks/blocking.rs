@@ -25,16 +25,67 @@ pub fn quiesce_blocking_workers() {
     }
 }
 
-struct ActiveWorkerGuard;
+/// Per-module blocking worker scope: blocking jobs spawned by a module thread enter its arena and overlay,
+/// and the module drains its own workers on exit, cancellation, or unwind without blocking sibling modules.
+pub struct ModuleWorkers {
+    arena: Arc<leap_sys::allocator::ModuleArena>,
+    overlay: Arc<crate::obj::ModuleOverlay>,
+    active: AtomicUsize,
+}
+
+impl ModuleWorkers {
+    pub fn new(arena: Arc<leap_sys::allocator::ModuleArena>, overlay: Arc<crate::obj::ModuleOverlay>) -> Self {
+        Self { arena, overlay, active: AtomicUsize::new(0) }
+    }
+
+    /// Bind the calling thread's blocking jobs to this module's scope until the guard drops.
+    pub fn enter(self: &Arc<Self>) -> ModuleWorkersGuard {
+        let prev = MODULE_WORKERS.with(|m| m.borrow_mut().replace(Arc::clone(self)));
+        assert!(prev.is_none(), "a thread enters a module worker scope while in one");
+        ModuleWorkersGuard
+    }
+
+    /// Wait until all blocking workers spawned for this module have finished and dropped their captures.
+    pub fn drain(&self) {
+        while self.active.load(Ordering::Acquire) != 0 {
+            std::thread::yield_now();
+        }
+    }
+
+    /// Number of blocking workers currently executing for this module.
+    pub fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+}
+
+/// A thread's stay in a [`ModuleWorkers`] scope.
+pub struct ModuleWorkersGuard;
+
+impl Drop for ModuleWorkersGuard {
+    fn drop(&mut self) {
+        MODULE_WORKERS.with(|m| *m.borrow_mut() = None);
+    }
+}
+
+struct ActiveWorkerGuard {
+    module: Option<Arc<ModuleWorkers>>,
+}
+
 impl Drop for ActiveWorkerGuard {
     fn drop(&mut self) {
-        ACTIVE_BLOCKING_WORKERS.fetch_sub(1, Ordering::Release);
+        if let Some(m) = &self.module {
+            m.active.fetch_sub(1, Ordering::Release);
+        } else {
+            ACTIVE_BLOCKING_WORKERS.fetch_sub(1, Ordering::Release);
+        }
     }
 }
 
 thread_local! {
     /// Completion flags owned by pending libuv async handles on this thread, keyed by handle address.
     static PENDING_WORK: RefCell<FxHashMap<usize, Rc<Cell<bool>>>> = RefCell::new(FxHashMap::default());
+    /// The module worker scope of the current module thread, if any.
+    static MODULE_WORKERS: RefCell<Option<Arc<ModuleWorkers>>> = const { RefCell::new(None) };
 }
 
 enum Outcome<T> {
@@ -179,18 +230,39 @@ pub fn blocking<H: Host, T: Send + 'static>(rt: &mut Rt<H>, f: impl FnOnce() -> 
     }
     let (mut sender, receiver) = background_work::<T>()?;
     crate::obj::note_multithreaded();
-    ACTIVE_BLOCKING_WORKERS.fetch_add(1, Ordering::AcqRel);
-    let run = move || {
-        let _guard = ActiveWorkerGuard;
-        sender.send(Outcome::Finished(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))));
-    };
-    let res = if leap_sys::allocator::in_forked_lane() {
-        leap_sys::allocator::spawn_raw_thread_detached(0, run)
+    let module_scope = MODULE_WORKERS.with(|m| m.borrow().clone());
+    if let Some(m) = &module_scope {
+        m.active.fetch_add(1, Ordering::AcqRel);
     } else {
+        ACTIVE_BLOCKING_WORKERS.fetch_add(1, Ordering::AcqRel);
+    }
+    let res = if let Some(m) = module_scope.clone() {
+        let run = move || {
+            let _guard = ActiveWorkerGuard { module: Some(Arc::clone(&m)) };
+            let _arena = m.arena.enter();
+            let _overlay = m.overlay.enter();
+            let _workers = m.enter();
+            sender.send(Outcome::Finished(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))));
+        };
+        let _host = leap_sys::allocator::enter_process_heap();
         std::thread::Builder::new().spawn(run).map(|_| ())
+    } else {
+        let run = move || {
+            let _guard = ActiveWorkerGuard { module: None };
+            sender.send(Outcome::Finished(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))));
+        };
+        if leap_sys::allocator::in_forked_lane() {
+            leap_sys::allocator::spawn_raw_thread_detached(0, run)
+        } else {
+            std::thread::Builder::new().spawn(run).map(|_| ())
+        }
     };
     if let Err(error) = res {
-        ACTIVE_BLOCKING_WORKERS.fetch_sub(1, Ordering::Release);
+        if let Some(m) = &module_scope {
+            m.active.fetch_sub(1, Ordering::Release);
+        } else {
+            ACTIVE_BLOCKING_WORKERS.fetch_sub(1, Ordering::Release);
+        }
         return trap(format!("starting blocking I/O worker: {error}"));
     }
     receiver.wait(rt)

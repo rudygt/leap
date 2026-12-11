@@ -345,6 +345,9 @@ fn with_free<T>(k: impl FnOnce(&mut Free) -> T) -> T {
 /// pages (even after spawning blocking I/O worker threads) nor write to `.bss` during phases 1–3.
 /// Only persistent (`rc == 0`, process-lifetime) cells are admitted, eliminating address-reuse ABA.
 struct LaneOverlay {
+    /// Upper bound of the publish arena sealed for this overlay (`usize::MAX` for forked lanes,
+    /// `pub_sealed()` at dispatch for a module thread).
+    sealed_pub_end: usize,
     multithreaded: std::sync::atomic::AtomicBool,
     refs_nonempty: std::sync::atomic::AtomicBool,
     thunks_nonempty: std::sync::atomic::AtomicBool,
@@ -357,7 +360,12 @@ struct LaneOverlay {
 
 impl LaneOverlay {
     fn new() -> Self {
+        Self::new_at(usize::MAX)
+    }
+
+    fn new_at(sealed_pub_end: usize) -> Self {
         Self {
+            sealed_pub_end,
             multithreaded: std::sync::atomic::AtomicBool::new(false),
             refs_nonempty: std::sync::atomic::AtomicBool::new(false),
             thunks_nonempty: std::sync::atomic::AtomicBool::new(false),
@@ -366,6 +374,29 @@ impl LaneOverlay {
             thunks: std::sync::Mutex::new(rustc_hash::FxHashMap::default()),
             thunks_cv: std::sync::Condvar::new(),
         }
+    }
+
+    /// Whether `r` is admitted to this overlay by range kind:
+    /// - never a cell in the current lane/module's own arena (even if marked persistent);
+    /// - never a cell in the publisher's private arena;
+    /// - in `pub_arena`: only persistent cells sealed at or below `sealed_pub_end`;
+    /// - in a registered immutable range (including thunks in mapped images);
+    /// - otherwise, a persistent (`rc == 0`) cell in the pre-freeze heap.
+    #[inline]
+    fn admits(&self, r: Ref<'_>) -> bool {
+        let a = r.addr();
+        if leap_sys::allocator::is_lane_ptr(a as *const u8)
+            || leap_sys::allocator::is_priv_ptr(a as *const u8)
+        {
+            return false;
+        }
+        if leap_sys::allocator::is_pub_ptr(a as *const u8) {
+            return a < self.sealed_pub_end && r.is_persistent();
+        }
+        if SpanLookup::new().is_immutable(a) {
+            return true;
+        }
+        r.is_persistent()
     }
 }
 
@@ -392,6 +423,17 @@ fn lane_overlay() -> Option<&'static LaneOverlay> {
 }
 
 #[inline]
+fn lane_overlay_for(r: Ref<'_>) -> Option<&'static LaneOverlay> {
+    let overlay = lane_overlay()?;
+    overlay.admits(r).then_some(overlay)
+}
+
+#[inline]
+pub(crate) fn overlay_admits(r: Ref<'_>) -> bool {
+    lane_overlay_for(r).is_some()
+}
+
+#[inline]
 pub(crate) fn in_forked_lane() -> bool {
     lane_overlay().is_some()
 }
@@ -402,7 +444,13 @@ pub struct ModuleOverlay(LaneOverlay);
 
 impl ModuleOverlay {
     pub fn new() -> Self {
-        let overlay = LaneOverlay::new();
+        Self::new_at(leap_sys::allocator::pub_sealed())
+    }
+
+    /// A module overlay admitting published cells sealed below `sealed_pub_end`, registered immutable
+    /// ranges, and persistent cells in the pre-freeze heap.
+    pub fn new_at(sealed_pub_end: usize) -> Self {
+        let overlay = LaneOverlay::new_at(sealed_pub_end);
         // Other threads of the process run alongside from the start.
         overlay.multithreaded.store(true, Ordering::Relaxed);
         PROCESS_MULTITHREADED.store(true, Ordering::Release);
@@ -414,6 +462,38 @@ impl ModuleOverlay {
         let prev = MODULE_OVERLAY.with(|m| m.replace(&self.0));
         assert!(prev.is_null(), "a thread enters a module overlay while in one");
         ModuleOverlayGuard(std::marker::PhantomData)
+    }
+
+    /// Release every raw Lean handle held as an overlay value (including finalizers of external objects).
+    pub fn drain(&self) {
+        let mut released = Vec::new();
+        {
+            let mut refs = self.0.refs.lock().expect("lane ref overlay lock");
+            for (_, val) in refs.drain() {
+                if let Some(raw) = val {
+                    released.push(raw);
+                }
+            }
+            self.0.refs_nonempty.store(false, Ordering::Release);
+        }
+        {
+            let mut thunks = self.0.thunks.lock().expect("lane thunk overlay lock");
+            for (_, val) in thunks.drain() {
+                if let Some(raw) = val {
+                    released.push(raw);
+                }
+            }
+            self.0.thunks_nonempty.store(false, Ordering::Release);
+        }
+        for raw in released {
+            release_obj(ptr::with_exposed_provenance_mut(raw));
+        }
+    }
+}
+
+impl Drop for ModuleOverlay {
+    fn drop(&mut self) {
+        self.drain();
     }
 }
 
@@ -5264,8 +5344,7 @@ impl<'a> Ref<'a> {
     fn read_shared_ref_cell(self, take: bool) -> Obj {
         mark_impure();
         let payload = self.cell_val_atomic();
-        if self.is_persistent() {
-            if let Some(overlay) = lane_overlay() {
+        if let Some(overlay) = lane_overlay_for(self) {
                 if !take
                     && !overlay.multithreaded.load(Ordering::Acquire)
                     && !overlay.refs_nonempty.load(Ordering::Relaxed)
@@ -5298,17 +5377,16 @@ impl<'a> Ref<'a> {
                         }
                         return Obj(value, std::marker::PhantomData);
                     }
-                }
             }
-            if !take
-                && leap_sys::allocator::zygote_routing()
-                && !PROCESS_MULTITHREADED.load(Ordering::Acquire)
-            {
-                let value = payload.load(Ordering::Acquire);
-                assert!(!value.is_null(), "an empty reference");
-                inc_n(value, 1);
-                return Obj(value, std::marker::PhantomData);
-            }
+        } else if self.is_persistent()
+            && !take
+            && leap_sys::allocator::zygote_routing()
+            && !PROCESS_MULTITHREADED.load(Ordering::Acquire)
+        {
+            let value = payload.load(Ordering::Acquire);
+            assert!(!value.is_null(), "an empty reference");
+            inc_n(value, 1);
+            return Obj(value, std::marker::PhantomData);
         }
         if !take {
             let v = payload.load(Ordering::Acquire);
@@ -5334,9 +5412,7 @@ impl<'a> Ref<'a> {
     /// Store `value` into an empty shared `REF` cell after `take`.
     pub fn put_shared_ref(self, value: Obj) {
         assert!(matches!(self.object_kind(), ObjKind::Ref), "a reference cell");
-        if self.is_persistent()
-            && let Some(overlay) = lane_overlay()
-        {
+        if let Some(overlay) = lane_overlay_for(self) {
             let addr = self.addr();
             let mut map = overlay.refs.lock().expect("lane ref overlay lock");
             if overlay.multithreaded.load(Ordering::Acquire) {
@@ -5355,9 +5431,7 @@ impl<'a> Ref<'a> {
     pub fn swap_shared_ref(self, value: Obj) -> Obj {
         mark_impure();
         assert!(matches!(self.object_kind(), ObjKind::Ref), "a reference cell");
-        if self.is_persistent()
-            && let Some(overlay) = lane_overlay()
-        {
+        if let Some(overlay) = lane_overlay_for(self) {
             let addr = self.addr();
             let mut map = overlay.refs.lock().expect("lane ref overlay lock");
             if overlay.multithreaded.load(Ordering::Acquire) {
@@ -5438,9 +5512,7 @@ impl<'a> Ref<'a> {
     #[inline(always)]
     pub fn cell_value_addr(self) -> usize {
         assert!(matches!(self.object_kind(), ObjKind::Ref | ObjKind::Thunk), "a cell");
-        if self.is_persistent()
-            && let Some(overlay) = lane_overlay()
-        {
+        if let Some(overlay) = lane_overlay_for(self) {
             let addr = self.addr();
             if matches!(self.object_kind(), ObjKind::Ref) {
                 if overlay.refs_nonempty.load(Ordering::Acquire) || overlay.multithreaded.load(Ordering::Acquire) {
@@ -5462,8 +5534,7 @@ impl<'a> Ref<'a> {
     #[inline(always)]
     pub fn read_scalar_cell(self) -> usize {
         assert!(matches!(self.object_kind(), ObjKind::Ref), "a sync cell");
-        if self.is_persistent()
-            && let Some(overlay) = lane_overlay()
+        if let Some(overlay) = lane_overlay_for(self)
             && (overlay.refs_nonempty.load(Ordering::Acquire) || overlay.multithreaded.load(Ordering::Acquire))
         {
             let map = overlay.refs.lock().expect("lane ref overlay lock");
@@ -5477,9 +5548,7 @@ impl<'a> Ref<'a> {
     #[inline(always)]
     pub fn write_scalar_cell(self, value: usize) {
         assert!(matches!(self.object_kind(), ObjKind::Ref), "a sync cell");
-        if self.is_persistent()
-            && let Some(overlay) = lane_overlay()
-        {
+        if let Some(overlay) = lane_overlay_for(self) {
             let mut map = overlay.refs.lock().expect("lane ref overlay lock");
             map.insert(self.addr(), Some(bx(value) as usize));
             overlay.refs_nonempty.store(true, Ordering::Release);
@@ -5496,9 +5565,7 @@ impl<'a> Ref<'a> {
     }
     pub fn thunk_value_owned(self) -> Option<Obj> {
         assert!(matches!(self.object_kind(), ObjKind::Thunk), "a thunk");
-        if self.is_persistent()
-            && let Some(overlay) = lane_overlay()
-        {
+        if let Some(overlay) = lane_overlay_for(self) {
             let v = self.thunk_value_raw();
             if !v.is_null() {
                 return Some(Ref(v, std::marker::PhantomData).to_owned());
