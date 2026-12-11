@@ -182,16 +182,16 @@ impl Jit {
         })
     }
 
-    /// Weigh a call of `f`, whose program has `ops` operations (zygote mode): its operations so far, up to `threshold`.
+    /// Weigh `ops` operations the interpreter ran in `f` (zygote mode): its operations so far, up to `threshold`.
     #[inline(always)]
-    pub(crate) fn weigh(&mut self, f: u32, ops: usize) {
+    pub(crate) fn weigh(&mut self, f: u32, ops: u64) {
         let idx = f as usize;
         if idx >= self.weights.len() {
             self.weights.resize(idx + 1, 0);
         }
         let w = &mut self.weights[idx];
         if *w != u64::MAX {
-            *w += ops as u64;
+            *w += ops;
             if *w >= self.threshold as u64 {
                 *w = u64::MAX;
             }
@@ -2167,7 +2167,6 @@ impl<H: Host> Rt<H> {
         let has_filter = {
             let jit = self.jit.as_mut()?;
             if jit.zygote {
-                jit.weigh(f, prog.ops.len());
                 return None;
             }
             if !jit.tick(f) {
@@ -2351,7 +2350,7 @@ mod bench_tests {
             /* 24 */ Op::TailSelf { a: 0, n: 2 },
         ];
         Prog {
-            ops,
+            f: 0, ops,
             args: vec![0, 12, 1, 13],
             tables: vec![4, 3, NONE, 13, 16, NONE, 19, 16, NONE],
             np: 2,
@@ -2373,7 +2372,7 @@ mod bench_tests {
             /* 8 */ Op::Ret { y: 5 },
         ];
         Prog {
-            ops,
+            f: 0, ops,
             args: vec![1, 2],
             tables: vec![1, 3, NONE],
             np: 1,
@@ -2400,7 +2399,7 @@ mod bench_tests {
             /* 13 */ Op::Ret { y: 5 },
         ];
         Prog {
-            ops,
+            f: 0, ops,
             args: vec![0, 4],
             tables: vec![1, 3, NONE, 8, 6, NONE, 12, 10, NONE],
             np: 2,
@@ -2426,7 +2425,7 @@ mod bench_tests {
             /* 12 */ Op::Ret { y: 5 },
         ];
         Prog {
-            ops,
+            f: 0, ops,
             args: vec![3, 4, 1, 2],
             tables: vec![1, 7, NONE],
             np: 1,

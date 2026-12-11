@@ -2592,16 +2592,16 @@ impl<H: Host> Rt<H> {
     fn run(&mut self, mut p: &'static Prog, mut fp: *mut u64) -> R<u64> {
         let mut depth = 0usize;
         let (mut ops, mut args, mut tables) = (p.ops.as_ptr(), p.args.as_ptr(), p.tables.as_ptr());
-        // Operations run per program, for `op-stats` builds: added up at each switch of program.
-        #[cfg(feature = "op-stats")]
+        // Operations run in the current program, added up at each switch of program: for the zygote's compiler, which
+        // weighs functions by them (`LEAP_JIT=zygote`), and in `op-stats` builds.
+        let weigh = self.jit.as_ref().is_some_and(|j| j.zygote);
         let mut ran: u64 = 0;
         macro_rules! op_stats_flush {
             () => {{
+                if weigh && let Some(jit) = self.jit.as_mut() { jit.weigh(p.f, ran); }
                 #[cfg(feature = "op-stats")]
-                {
-                    crate::op_stats::add(p as *const Prog as usize, ran);
-                    ran = 0;
-                }
+                crate::op_stats::add(p as *const Prog as usize, ran);
+                ran = 0;
             }};
         }
         // Sampling charges inline primitives to their caller, as it does inlined IR bodies.
@@ -2760,8 +2760,7 @@ impl<H: Host> Rt<H> {
             let op = unsafe { &*pc };
             // SAFETY: advancing past the fetched `Op` stays within or at the end of `p.ops`.
             pc = unsafe { pc.add(1) };
-            #[cfg(feature = "op-stats")]
-            { ran += 1; }
+            ran += 1;
             match *op {
                 Op::Tail { f: g, a, n, .. } => {
                     #[cfg(not(feature = "rc-check"))]
@@ -3613,7 +3612,7 @@ mod tests {
             Op::Ret { y } => y + 1,
             _ => 0,
         }).max().unwrap_or(0).max(np).max(2);
-        let p = Box::leak(Box::new(Prog { ops, args, tables: Vec::new(), nvars, np, erased: false }));
+        let p = Box::leak(Box::new(Prog { f: 0, ops, args, tables: Vec::new(), nvars, np, erased: false }));
         rt.fns[f as usize].head = Some(DeclHead::new(rt.fns[f as usize].name, (0..np).map(|x| Param { x, borrow: true, ty: Ty::U64 }).collect(), Ty::U64, None).into());
         rt.fns[f as usize].kind = Kind::Ir;
         rt.fns[f as usize].code = Some(p);
@@ -4689,7 +4688,7 @@ mod tests {
                 let mut rt = Rt::new(TestHost);
                 rt.trace = trace;
                 let target = ir(&mut rt, "captured_tail_target", 2, vec![], vec![]);
-                let p = Box::leak(Box::new(Prog { ops: vec![Op::Ret { y: 0 }], args: vec![], tables: vec![], nvars: 8, np: 2, erased: false }));
+                let p = Box::leak(Box::new(Prog { f: 0, ops: vec![Op::Ret { y: 0 }], args: vec![], tables: vec![], nvars: 8, np: 2, erased: false }));
                 rt.fns[target as usize].code = Some(p);
                 rt.entry[target as usize] = Entry::Ir(p);
                 let tail = ir(&mut rt, "captured_tail_apply", 2, vec![], vec![]);
@@ -4746,7 +4745,7 @@ mod tests {
             let subtract = named(&mut rt, "Nat.sub");
             let f = named(&mut rt, "tail_closure_loop");
             ir(&mut rt, "tail_closure_loop", 2, vec![], vec![]);
-            let mut program = Prog { ops: vec![
+            let mut program = Prog { f: 0, ops: vec![
                 Op::Case { y: 1, t: 0, len: 1 },
                 Op::Val { x: 2, v: bx(1) as u64 },
                 Op::Bi2 { x: 1, bi: Bi::NatSub, y: 1, z: 2, n: 2, f: subtract },
@@ -4804,7 +4803,7 @@ mod tests {
                     for param in &mut caller_head.params { param.ty = Ty::Object; param.borrow = false; }
                     let op = if tail { Op::TailAp { x: count + 1, c: 0, a: 0, n: count } }
                         else { Op::Ap { x: count + 1, c: 0, a: 0, n: count } };
-                    let code = Box::leak(Box::new(Prog { ops: vec![op, Op::Ret { y: count + 1 }], args: (1..=count).collect(), tables: vec![], nvars: count + 2, np: count + 1, erased: false }));
+                    let code = Box::leak(Box::new(Prog { f: 0, ops: vec![op, Op::Ret { y: count + 1 }], args: (1..=count).collect(), tables: vec![], nvars: count + 2, np: count + 1, erased: false }));
                     rt.fns[caller as usize].code = Some(code);
                     rt.entry[caller as usize] = Entry::Ir(code);
                     for _ in 0..2 {
@@ -4847,7 +4846,7 @@ mod tests {
                     param.borrow = false;
                 }
                 let p = Box::leak(Box::new(Prog {
-                    ops: vec![Op::Pap { x: n + 1, f: target, a: 0, n }, Op::Ret { y: n + 1 }],
+                    f: 0, ops: vec![Op::Pap { x: n + 1, f: target, a: 0, n }, Op::Ret { y: n + 1 }],
                     args: (0..n).collect(), tables: vec![], nvars: n + 2, np: n + 1, erased: false,
                 }));
                 rt.fns[caller as usize].code = Some(p);
@@ -4900,7 +4899,7 @@ mod tests {
                 Op::Ret { y: 0 },
             ], vec![0]);
             let old = rt.fns[f as usize].code.unwrap();
-            let mut program = Prog { tables: vec![], ops: old.ops.clone(), args: old.args.clone(), nvars: old.nvars, np: old.np, erased: old.erased };
+            let mut program = Prog { f: 0, tables: vec![], ops: old.ops.clone(), args: old.args.clone(), nvars: old.nvars, np: old.np, erased: old.erased };
             program.tables = vec![5, 1];
             let p = Box::leak(Box::new(program));
             rt.fns[f as usize].code = Some(p);
@@ -4937,7 +4936,7 @@ mod tests {
             Op::Ret { y: 6 },
         ], vec![0, 1, 2]);
         let old = rt.fns[b as usize].code.unwrap();
-        let p = Box::leak(Box::new(Prog { nvars: 7, erased: true, ops: old.ops.clone(), args: old.args.clone(), tables: vec![], np: 3 }));
+        let p = Box::leak(Box::new(Prog { f: 0, nvars: 7, erased: true, ops: old.ops.clone(), args: old.args.clone(), tables: vec![], np: 3 }));
         rt.fns[b as usize].code = Some(p);
         rt.entry[b as usize] = Entry::Ir(p);
         let a = ir(&mut rt, "tail_owned_a", 1, vec![
@@ -4946,7 +4945,7 @@ mod tests {
             Op::Ret { y: 0 },
         ], vec![1, 0, 2]);
         let old = rt.fns[a as usize].code.unwrap();
-        let p = Box::leak(Box::new(Prog { erased: true, ops: old.ops.clone(), args: old.args.clone(), tables: vec![], nvars: 3, np: 1 }));
+        let p = Box::leak(Box::new(Prog { f: 0, erased: true, ops: old.ops.clone(), args: old.args.clone(), tables: vec![], nvars: 3, np: 1 }));
         rt.fns[a as usize].code = Some(p);
         rt.entry[a as usize] = Entry::Ir(p);
         let root = ir(&mut rt, "tail_owned_root", 1, vec![

@@ -582,6 +582,8 @@ pub enum Op {
 
 /// A flattened function body.
 pub struct Prog {
+    /// The function whose code it is.
+    pub f: u32,
     pub ops: Vec<Op>,
     pub args: Vec<u32>,
     /// Operation indices into `ops` for case alternatives; [`NONE`] denotes a missing alternative.
@@ -939,7 +941,7 @@ fn sequential_moves(mut pending: Vec<(u32, u32)>, temporary: u32) -> Vec<(u32, u
 pub fn flatten(f: u32, mut code: Code, bi: &dyn Fn(u32) -> Option<Bi>) -> Prog {
     renumber(&mut code);
     let code = &code;
-    let mut fl = Fl { f, bi, code, p: Prog { ops: Vec::new(), args: Vec::new(), tables: Vec::new(), nvars: code.nvars + 2, np: code.params.len() as u32, erased: false }, tables: Vec::new(), jp_at: vec![NONE; code.jps.len()] };
+    let mut fl = Fl { f, bi, code, p: Prog { f, ops: Vec::new(), args: Vec::new(), tables: Vec::new(), nvars: code.nvars + 2, np: code.params.len() as u32, erased: false }, tables: Vec::new(), jp_at: vec![NONE; code.jps.len()] };
     fl.block(&code.body);
     fl.p.tables = fl.tables;
     fl.p
