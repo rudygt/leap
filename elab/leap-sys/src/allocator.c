@@ -32,7 +32,7 @@ void leap_configure_build_allocator(void) {
 }
 
 // Self-contained 64 KiB-chunk slab allocator shared by:
-//   - `priv_arena`: zygote-private `MADV_DONTFORK` arena (4 GiB)
+//   - `priv_arena`: zygote-private `MADV_DONTFORK` arena (8 GiB)
 //   - `lane_arena`: fresh post-fork arena created in every forked lane (8 GiB)
 // All metadata (lock, cursors, freelists, and 1-byte-per-64-KiB chunk tag table) lives inside the
 // arena's own header pages so neither the zygote nor any forked lane ever writes to inherited
@@ -301,7 +301,6 @@ void leap_allocator_prepare_private_heap(void) {
         8ULL * 1024 * 1024 * 1024,
         4ULL * 1024 * 1024 * 1024,
         2ULL * 1024 * 1024 * 1024,
-        1ULL * 1024 * 1024 * 1024,
     };
     (void)slab_arena_init(sizes, sizeof(sizes) / sizeof(sizes[0]), true, &priv_base, &priv_end);
 }
@@ -345,11 +344,9 @@ uintptr_t leap_allocator_lane_end(void) { return lane_end; }
 // between forks. Completed 2 MiB chunks are collapsed into huge pages before any lane maps them.
 void leap_allocator_prepare_publish_arena(void) {
     static const size_t sizes[] = {
+        32ULL * 1024 * 1024 * 1024,
         16ULL * 1024 * 1024 * 1024,
         8ULL * 1024 * 1024 * 1024,
-        4ULL * 1024 * 1024 * 1024,
-        2ULL * 1024 * 1024 * 1024,
-        1ULL * 1024 * 1024 * 1024,
     };
     const uintptr_t align = 2ULL * 1024 * 1024;
     const uintptr_t mask = align - 1ULL;

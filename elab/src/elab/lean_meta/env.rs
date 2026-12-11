@@ -323,18 +323,21 @@ impl IrOwnerSlice<'_> {
 }
 
 /// Compact map from 128-bit BLAKE3 hash of dotted IR declaration name to owning build module(s).
-/// Frozen read-only in forked lanes so lanes neither CoW inherited zygote pages nor duplicate IR names.
+/// Frozen read-only in forked lanes so lanes neither CoW inherited zygote pages nor duplicate IR names. The zygote's
+/// additions since the last fork are `own`, sealed into `pub_own` at the next epoch's first write; lists of several
+/// owners are never changed once made, an update appends a new list and points the name at it.
 #[derive(Default)]
 struct IrOwners {
     base: FxHashMap<u128, u32>,
     pub_own: Vec<&'static FxHashMap<u128, u32>>,
     zygote: FxHashMap<u128, u32>,
     own: FxHashMap<u128, u32>,
-    base_multi: Vec<Vec<ModuleId>>,
-    zygote_multi: Vec<Vec<ModuleId>>,
-    multi: Vec<Vec<ModuleId>>,
+    multi: crate::shared::AppendVec<Box<[ModuleId]>>,
     epoch: u64,
 }
+
+/// An `IrOwners` value that hides an older layer's owners of the name.
+const IR_OWNER_REMOVED: u32 = u32::MAX;
 
 impl IrOwners {
     fn len(&self) -> usize {
@@ -346,65 +349,58 @@ impl IrOwners {
     }
 
     fn freeze_base(&mut self) {
-        assert!(self.base.is_empty() && self.zygote.is_empty() && self.base_multi.is_empty() && self.zygote_multi.is_empty(), "base already frozen");
+        assert!(self.base.is_empty() && self.zygote.is_empty() && self.pub_own.is_empty(), "base already frozen");
         self.base = std::mem::take(&mut self.own);
-        self.base_multi = std::mem::take(&mut self.multi);
+        self.multi.freeze();
         self.epoch = leap_sys::allocator::publish_epoch();
     }
 
+    /// At a new epoch's first write, the zygote seals the previous epochs' additions into a published layer, merging
+    /// the layers no larger than it by rebuilding.
     fn ensure_epoch(&mut self) {
-        if leap_sys::allocator::zygote_routing() {
-            let cur = leap_sys::allocator::publish_epoch();
-            if self.epoch < cur {
-                let _shared = leap_sys::allocator::enter_zygote_shared();
-                if self.own.len() >= 512 {
-                    let old_own = std::mem::take(&mut self.own);
-                    let mut fresh_layers = self.pub_own.clone();
-                    if fresh_layers.last().is_some_and(|top| top.len() <= old_own.len()) {
-                        let mut to_merge = Vec::new();
-                        let mut total = old_own.len();
-                        while let Some(&top) = fresh_layers.last()
-                            && top.len() <= total
-                        {
-                            fresh_layers.pop();
-                            total += top.len();
-                            to_merge.push(top);
-                        }
-                        let mut merged = FxHashMap::with_capacity_and_hasher(total, Default::default());
-                        for (&k, &v) in &old_own {
-                            merged.insert(k, v);
-                        }
-                        for top in to_merge {
-                            for (&k, &v) in top {
-                                merged.entry(k).or_insert(v);
-                            }
-                        }
-                        std::mem::forget(old_own);
-                        fresh_layers.push(Box::leak(Box::new(merged)));
-                    } else {
-                        fresh_layers.push(Box::leak(Box::new(old_own)));
-                    }
-                    let old_layers = std::mem::replace(&mut self.pub_own, fresh_layers);
-                    std::mem::forget(old_layers);
-                } else if self.own.capacity() > 0 {
-                    let fresh = self.own.clone();
-                    let old = std::mem::replace(&mut self.own, fresh);
-                    std::mem::forget(old);
-                }
-                if self.multi.capacity() > 0 {
-                    let fresh = self.multi.clone();
-                    let old = std::mem::replace(&mut self.multi, fresh);
-                    std::mem::forget(old);
-                }
-                self.epoch = cur;
-            }
+        if !leap_sys::allocator::zygote_routing() {
+            return;
         }
+        let cur = leap_sys::allocator::publish_epoch();
+        if self.epoch == cur {
+            return;
+        }
+        self.epoch = cur;
+        if self.own.is_empty() {
+            return;
+        }
+        let _shared = leap_sys::allocator::enter_zygote_shared();
+        let sealed = std::mem::take(&mut self.own);
+        let mut layers = self.pub_own.clone();
+        if layers.last().is_some_and(|top| top.len() <= sealed.len()) {
+            let mut total = sealed.len();
+            let mut merged_away = Vec::new();
+            while let Some(&top) = layers.last()
+                && top.len() <= total
+            {
+                layers.pop();
+                total += top.len();
+                merged_away.push(top);
+            }
+            let mut merged = FxHashMap::with_capacity_and_hasher(total, Default::default());
+            merged.extend(sealed.iter().map(|(&k, &v)| (k, v)));
+            for top in merged_away {
+                for (&k, &v) in top {
+                    merged.entry(k).or_insert(v);
+                }
+            }
+            std::mem::forget(sealed);
+            layers.push(Box::leak(Box::new(merged)));
+        } else {
+            layers.push(Box::leak(Box::new(sealed)));
+        }
+        std::mem::forget(std::mem::replace(&mut self.pub_own, layers));
     }
 
     fn layer_for_lane(&mut self) {
-        assert!(self.zygote.is_empty() && self.zygote_multi.is_empty(), "a lane forked from a lane");
+        assert!(self.zygote.is_empty(), "a lane forked from a lane");
         self.zygote = std::mem::take(&mut self.own);
-        self.zygote_multi = std::mem::take(&mut self.multi);
+        self.multi.layer_for_lane();
         self.epoch = 0;
     }
 
@@ -413,26 +409,17 @@ impl IrOwners {
         if v < IR_OWNER_MULTI_TAG {
             IrOwnerSlice::One([ModuleId(v)])
         } else {
-            let idx = (v & !IR_OWNER_MULTI_TAG) as usize;
-            let blen = self.base_multi.len();
-            if idx < blen {
-                IrOwnerSlice::Many(&self.base_multi[idx])
-            } else if idx - blen < self.zygote_multi.len() {
-                IrOwnerSlice::Many(&self.zygote_multi[idx - blen])
-            } else {
-                IrOwnerSlice::Many(&self.multi[idx - blen - self.zygote_multi.len()])
-            }
+            IrOwnerSlice::Many(self.multi.get((v & !IR_OWNER_MULTI_TAG) as usize).expect("an IR owner list"))
         }
     }
 
     #[inline]
     fn get_raw(&self, key: u128) -> Option<u32> {
-        if let Some(&v) = self.own.get(&key) { return Some(v); }
-        if let Some(&v) = self.zygote.get(&key) { return Some(v); }
-        for layer in self.pub_own.iter().rev() {
-            if let Some(&v) = layer.get(&key) { return Some(v); }
-        }
-        self.base.get(&key).copied()
+        let v = self.own.get(&key).or_else(|| self.zygote.get(&key))
+            .or_else(|| self.pub_own.iter().rev().find_map(|layer| layer.get(&key)))
+            .or_else(|| self.base.get(&key))
+            .copied()?;
+        (v != IR_OWNER_REMOVED).then_some(v)
     }
 
     #[inline]
@@ -440,68 +427,63 @@ impl IrOwners {
         self.get_raw(key).map(|v| self.decode(v))
     }
 
+    /// Point `key` at a new list of owners `owners` (two or more).
+    fn set_list(&mut self, key: u128, owners: Box<[ModuleId]>) {
+        let idx = u32::try_from(self.multi.len()).expect("ir_owner multi index");
+        assert!(idx < IR_OWNER_MULTI_TAG - 1, "ir_owner multi index");
+        self.multi.push(owners);
+        self.own.insert(key, IR_OWNER_MULTI_TAG | idx);
+    }
+
     fn insert(&mut self, name: &str, id: ModuleId) {
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         self.ensure_epoch();
         let key = ir_name_key_str(name);
-        let existing = self.get_raw(key);
-        let frozen_len = self.base_multi.len() + self.zygote_multi.len();
-        match existing {
+        match self.get_raw(key) {
             None => {
                 self.own.insert(key, id.0);
             }
             Some(v) if v == id.0 => {}
-            Some(v) if v < IR_OWNER_MULTI_TAG => {
-                let idx = frozen_len + self.multi.len();
-                self.multi.push(vec![ModuleId(v), id]);
-                self.own.insert(key, IR_OWNER_MULTI_TAG | u32::try_from(idx).expect("ir_owner multi index"));
-            }
+            Some(v) if v < IR_OWNER_MULTI_TAG => self.set_list(key, Box::new([ModuleId(v), id])),
             Some(v) => {
-                let idx = (v & !IR_OWNER_MULTI_TAG) as usize;
-                if idx < frozen_len {
-                    let existing_slice = if idx < self.base_multi.len() {
-                        &self.base_multi[idx]
-                    } else {
-                        &self.zygote_multi[idx - self.base_multi.len()]
-                    };
-                    if !existing_slice.contains(&id) {
-                        let mut cloned = existing_slice.clone();
-                        cloned.push(id);
-                        let new_idx = frozen_len + self.multi.len();
-                        self.multi.push(cloned);
-                        self.own.insert(key, IR_OWNER_MULTI_TAG | u32::try_from(new_idx).expect("ir_owner multi index"));
-                    }
-                } else {
-                    let list = &mut self.multi[idx - frozen_len];
-                    if !list.contains(&id) {
-                        list.push(id);
-                    }
+                let list = self.decode(v).as_slice();
+                if !list.contains(&id) {
+                    let owners = list.iter().copied().chain([id]).collect();
+                    self.set_list(key, owners);
                 }
             }
         }
     }
 
-    /// Remove `id` from all entries in the mutable (zygote/pre-fork) layer when a stand-in replaces a module.
+    /// Remove `id` from every name's owners when a stand-in replaces a module: a name it owned alone is hidden, a list
+    /// it is in is replaced by one without it.
     fn remove_module(&mut self, id: ModuleId) {
         assert!(self.zygote.is_empty(), "removing module IR owners in a forked lane");
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         self.ensure_epoch();
-        let blen = self.base_multi.len();
-        let multi = &mut self.multi;
-        self.own.retain(|_, v| {
-            if *v < IR_OWNER_MULTI_TAG {
-                *v != id.0
-            } else {
-                let idx = (*v & !IR_OWNER_MULTI_TAG) as usize;
-                if idx < blen {
-                    true
-                } else {
-                    let list = &mut multi[idx - blen];
-                    list.retain(|&m| m != id);
-                    !list.is_empty()
+        let mut changed: Vec<(u128, Option<Box<[ModuleId]>>)> = Vec::new();
+        let mut seen = FxHashSet::default();
+        let layers = std::iter::once(&self.own).chain(self.pub_own.iter().rev().copied()).chain(std::iter::once(&self.base));
+        for layer in layers {
+            for (&key, &v) in layer {
+                if !seen.insert(key) || v == IR_OWNER_REMOVED {
+                    continue;
+                }
+                let owners = self.decode(v);
+                let owners = owners.as_slice();
+                if owners.contains(&id) {
+                    let kept: Box<[ModuleId]> = owners.iter().copied().filter(|&m| m != id).collect();
+                    changed.push((key, (!kept.is_empty()).then_some(kept)));
                 }
             }
-        });
+        }
+        for (key, kept) in changed {
+            match kept {
+                None => { self.own.insert(key, IR_OWNER_REMOVED); }
+                Some(kept) if kept.len() == 1 => { self.own.insert(key, kept[0].0); }
+                Some(kept) => self.set_list(key, kept),
+            }
+        }
     }
 }
 
@@ -14267,8 +14249,7 @@ mod import_tests {
         assert_eq!(owners.get(k_c).unwrap().as_slice(), &[ModuleId(7)]);
         // Zygote layer stayed completely untouched.
         assert_eq!(owners.zygote.len(), 2);
-        assert_eq!(owners.zygote_multi.len(), 1);
-        assert_eq!(owners.zygote_multi[0], vec![ModuleId(3), ModuleId(4)]);
+        assert_eq!(owners.decode(owners.zygote[&k_b]).as_slice(), &[ModuleId(3), ModuleId(4)]);
     }
 
     #[test]
