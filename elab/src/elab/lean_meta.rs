@@ -3167,7 +3167,13 @@ pub fn save_learned(dir: &std::path::Path, module: &str) {
     jit_ranges.extend(env::zygote_pack_bounds());
     jit_ranges.extend(meta.rt.host.exts.mapped_build_regions()[..INHERITED_REGIONS.get()].iter().map(|r| (r.begin, r.begin + r.size)));
     jit_ranges.sort_unstable();
-    let jit_hot: Vec<_> = meta.rt.jit_hot().into_iter().filter(|(a, _, _)| in_ranges(&jit_ranges, *a)).collect();
+    let all_hot = meta.rt.jit_hot();
+    let jit_hot: Vec<_> = all_hot.iter().filter(|(a, _, _)| in_ranges(&jit_ranges, *a)).cloned().collect();
+    if !all_hot.is_empty() {
+        let kept: u64 = jit_hot.iter().map(|r| r.2).sum();
+        let all: u64 = all_hot.iter().map(|r| r.2).sum();
+        eprintln!("[jit] {module}: {} weighed functions, {} with an inherited declaration ({kept} of {all} operations)", all_hot.len(), jit_hot.len());
+    }
     let bytes = bincode::serialize(&Learned { functions, slots, ir_modules, jit_hot }).expect("encode what a process learned");
     std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
     let path = dir.join(format!("{module}.bin"));
