@@ -327,16 +327,29 @@ fn fixture(files: &[(&str, &str)]) -> Project {
 /// pinned project's module of their name) and the others stock's compile of their source.
 fn fixture_on_stock(files: &[(&str, &str)], on_stock: &[&str]) -> Project {
     let project = Project::temporary(pinned_project(files[0].0));
+    write_fixtures(&project, files, on_stock);
+    for (i, &(name, _)) in files.iter().enumerate() {
+        if !on_stock.contains(&name) { stock_reference(&project, files, on_stock, i); }
+    }
+    project
+}
+
+/// A project of the fixture modules `files`, in import order, on the dependencies' pinned data, with no stock compile to
+/// compare with: for modules no one environment holds together, as two that declare one name.
+fn fixture_unchecked(files: &[(&str, &str)]) -> Project {
+    let project = Project::temporary(pinned_project(files[0].0));
+    write_fixtures(&project, files, &[]);
+    project
+}
+
+/// Write the fixture modules `files` into `project` and stage its inputs, modules `on_stock` on stock's real version.
+fn write_fixtures(project: &Project, files: &[(&str, &str)], on_stock: &[&str]) {
     for &(name, source) in files {
         let path = project.0.join(name.replace('.', "/")).with_extension("lean");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, source).unwrap();
     }
-    stage_inputs(&project, files, on_stock);
-    for (i, &(name, _)) in files.iter().enumerate() {
-        if !on_stock.contains(&name) { stock_reference(&project, files, on_stock, i); }
-    }
-    project
+    stage_inputs(project, files, on_stock);
 }
 
 /// Build `project` into `out` with the environment variables `vars`; its standard error.
