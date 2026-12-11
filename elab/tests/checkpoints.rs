@@ -295,7 +295,7 @@ fn stock_reference_of(project: &Project, files: &[(&str, &str)], modules: &[(&st
             the test with LEAP_FIXTURE_STOCK_REQUESTS=FILE, then bench/file-build/fixture-stock.py FILE {}",
             dir.parent().unwrap().display());
     }
-    for (m, _) in &modules {
+    for (m, _) in modules {
         if let Ok(messages) = std::fs::read_to_string(dir.join(format!("{m}.rejected"))) {
             panic!("stock Lean rejects the fixture {m}: a fixture holds stock's behaviour; fix it to stock's, or make it \
                 a test that expects the failure. Stock's messages:\n{messages}");
@@ -353,7 +353,7 @@ fn fixture_of_closures(files: &[(&str, &str)]) -> Project {
         for j in (0..i).rev() {
             closure[j] = (j + 1..=i).any(|k| closure[k] && imports[k].iter().any(|m| m == files[j].0));
         }
-        let modules: Vec<(&str, &str)> = files[..=i].iter().zip(&closure).filter(|(_, &c)| c).map(|(&f, _)| f).collect();
+        let modules: Vec<(&str, &str)> = files[..=i].iter().zip(&closure).filter(|(_, c)| **c).map(|(f, _)| *f).collect();
         stock_reference_of(&project, files, &modules, i);
     }
     project
