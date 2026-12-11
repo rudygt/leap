@@ -98,8 +98,6 @@ pub(crate) struct Jit {
     /// compile; the zygote sums their reports and compiles a function once, between forks, for the processes forked
     /// after ([`Rt::absorb_jit_hot`]).
     pub(crate) zygote: bool,
-    /// Per declaration address, the operations this runtime ran in the function bound to it (zygote mode).
-    weights: FxHashMap<usize, u64>,
     /// The zygote's sums of its processes' reports, by declaration address.
     hot: FxHashMap<usize, u64>,
     /// Compiled code of declarations of the build's modules, by declaration address: a process binds it when its own
@@ -191,17 +189,11 @@ impl Jit {
             total_code_bytes: 0,
             compile_times_us: Vec::new(),
             zygote: false,
-            weights: FxHashMap::default(),
             hot: FxHashMap::default(),
             by_decl: FxHashMap::default(),
         })
     }
 
-    /// Weigh `ops` operations the interpreter ran in the function bound to the declaration at `decl` (zygote mode).
-    #[inline(always)]
-    pub(crate) fn weigh(&mut self, decl: usize, ops: u64) {
-        *self.weights.entry(decl).or_insert(0) += ops;
-    }
 
     /// Increment call count for `f`; returns `true` on the exact call that crosses `threshold`.
     #[inline(always)]
@@ -332,18 +324,24 @@ impl Jit {
 
 impl Drop for Jit {
     fn drop(&mut self) {
-        // A runtime of another thread ends: what it weighed is the process's.
-        if !self.weights.is_empty() {
-            let mut all = PROCESS_WEIGHTS.lock().unwrap_or_else(|e| e.into_inner());
-            let all = all.get_or_insert_with(Default::default);
-            for (&d, &w) in &self.weights { *all.entry(d).or_insert(0) += w; }
-        }
         self.report();
     }
 }
 
-/// What the process's runtimes that ended weighed, by declaration address (zygote mode).
-static PROCESS_WEIGHTS: std::sync::Mutex<Option<FxHashMap<usize, u64>>> = std::sync::Mutex::new(None);
+/// The programs the interpreter ran in while the zygote's compiler weighs functions (`LEAP_JIT=zygote`), each once: in
+/// every runtime of the process, each program keeping its own count ([`Prog::ran`]).
+static WEIGHED: std::sync::Mutex<Vec<&'static Prog>> = std::sync::Mutex::new(Vec::new());
+
+/// `ops` more operations the interpreter ran in program `p` (zygote mode).
+#[inline(always)]
+pub(crate) fn weigh(p: &'static Prog, ops: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let r = p.ran.load(Relaxed);
+    if r == 0 && ops != 0 {
+        WEIGHED.lock().unwrap_or_else(|e| e.into_inner()).push(p);
+    }
+    p.ran.store(r + ops, Relaxed);
+}
 
 /// Cached Cranelift call signatures for helper callbacks.
 struct Sigs {
@@ -2057,20 +2055,23 @@ impl<'a, 'b, F: Fn(u32) -> CalleeInfo> LowerCtx<'a, 'b, F> {
 }
 
 impl<H: Host> Rt<H> {
-    /// What this process weighed (zygote mode), this runtime's and the ended runtimes' of its other threads: each
-    /// declaration whose function ran at least a hundredth of the threshold, by address, with its operations.
+    /// What this process weighed (zygote mode), in every runtime: each declaration whose functions ran at least a
+    /// hundredth of the threshold, by address, with its operations.
     pub fn jit_hot(&self) -> Vec<(usize, u64)> {
         let Some(jit) = self.jit.as_ref().filter(|j| j.zygote) else { return Vec::new() };
         let t = jit.threshold as u64;
-        let mut all = PROCESS_WEIGHTS.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
-        for (&d, &w) in &jit.weights { *all.entry(d).or_insert(0) += w; }
+        let mut all: FxHashMap<usize, u64> = FxHashMap::default();
+        for p in WEIGHED.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if p.decl != 0 { *all.entry(p.decl).or_insert(0) += p.ran.load(std::sync::atomic::Ordering::Relaxed); }
+        }
         all.into_iter().filter(|&(_, w)| w * 100 >= t).collect()
     }
 
     /// Forget what was weighed so far (zygote mode): a forked process starts its own account.
     pub fn jit_forget_weights(&mut self) {
-        if let Some(jit) = self.jit.as_mut() { jit.weights.clear(); }
-        *PROCESS_WEIGHTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut weighed = WEIGHED.lock().unwrap_or_else(|e| e.into_inner());
+        for p in weighed.iter() { p.ran.store(0, std::sync::atomic::Ordering::Relaxed); }
+        weighed.clear();
     }
 
     /// Take what processes forked from this one weighed ([`Rt::jit_hot`]; addresses they inherited from this one), and
@@ -2367,7 +2368,7 @@ mod bench_tests {
             /* 24 */ Op::TailSelf { a: 0, n: 2 },
         ];
         Prog {
-            f: 0, ops,
+            f: 0, decl: 0, ran: Default::default(), ops,
             args: vec![0, 12, 1, 13],
             tables: vec![4, 3, NONE, 13, 16, NONE, 19, 16, NONE],
             np: 2,
@@ -2389,7 +2390,7 @@ mod bench_tests {
             /* 8 */ Op::Ret { y: 5 },
         ];
         Prog {
-            f: 0, ops,
+            f: 0, decl: 0, ran: Default::default(), ops,
             args: vec![1, 2],
             tables: vec![1, 3, NONE],
             np: 1,
@@ -2416,7 +2417,7 @@ mod bench_tests {
             /* 13 */ Op::Ret { y: 5 },
         ];
         Prog {
-            f: 0, ops,
+            f: 0, decl: 0, ran: Default::default(), ops,
             args: vec![0, 4],
             tables: vec![1, 3, NONE, 8, 6, NONE, 12, 10, NONE],
             np: 2,
@@ -2442,7 +2443,7 @@ mod bench_tests {
             /* 12 */ Op::Ret { y: 5 },
         ];
         Prog {
-            f: 0, ops,
+            f: 0, decl: 0, ran: Default::default(), ops,
             args: vec![3, 4, 1, 2],
             tables: vec![1, 7, NONE],
             np: 1,

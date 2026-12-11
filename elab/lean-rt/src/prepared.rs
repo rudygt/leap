@@ -371,7 +371,7 @@ impl<H: Host> Rt<H> {
             }
         }
         self.prepared.as_mut().unwrap().hits += 1;
-        Some(Prog { f, ops, args: e.args, tables: e.tables, nvars: e.nvars, np: e.np, erased: e.erased })
+        Some(Prog { f, decl: 0, ran: Default::default(), ops, args: e.args, tables: e.tables, nvars: e.nvars, np: e.np, erased: e.erased })
     }
 
     /// The function id of callee `k` of image `i`'s file, resolved on first use.
