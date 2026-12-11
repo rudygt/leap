@@ -455,20 +455,23 @@ pub struct Fun<H: Host> {
     pub host: bool,
     /// Whether evaluating this constant in a build zygote failed (so lanes and later absorbs skip retrying it).
     pub(crate) const_failed: bool,
+    /// Process-global dense index of the module owning `native`'s table (fits in existing struct padding).
+    pub(crate) native_module: u16,
     /// Its native code, when loaded ([`Rt::load_native`]).
     pub native: Option<crate::native::NativeFn>,
 }
 
 impl<H: Host> Fun<H> {
     pub(crate) fn new(name: Ref<'static, crate::views::Name>, head: Option<Head>, kind: Kind<H>, host: bool) -> Self {
-        Self { name, head, kind, code: None, host, const_failed: false, native: None }
+        Self { name, head, kind, code: None, host, const_failed: false, native_module: 0, native: None }
     }
 }
 
 impl<H: Host> Clone for Fun<H> {
     fn clone(&self) -> Self {
         Self { name: self.name, head: self.head.clone(),
-            kind: self.kind.clone(), code: self.code, host: self.host, const_failed: self.const_failed, native: self.native }
+            kind: self.kind.clone(), code: self.code, host: self.host, const_failed: self.const_failed,
+            native_module: self.native_module, native: self.native }
     }
 }
 
@@ -565,14 +568,17 @@ impl<H: Host> Functions<H> {
     /// the directory itself: loading a library's code then changes no function, and its processes' forks share one
     /// dense array instead of a copy of each function. A shared directory's function takes it as a change of this
     /// runtime's.
-    fn set_native(&mut self, id: usize, n: crate::native::NativeFn) {
+    fn set_native(&mut self, id: usize, n: crate::native::NativeFn, module: u16) {
         if id < self.imported_len() && !self.is_changed(id)
             && let Some(imported) = std::sync::Arc::get_mut(&mut self.imported)
         {
             imported.fns[id].native = Some(n);
+            imported.fns[id].native_module = module;
             return;
         }
-        self[id].native = Some(n);
+        let fun = &mut self[id];
+        fun.native = Some(n);
+        fun.native_module = module;
     }
 
     /// Give function `id` compiled bytecode `c`, writing directly into the imported directory when unshared so the
@@ -984,7 +990,7 @@ pub struct Rt<H: Host> {
     /// Native code, once loaded.
     pub(crate) native: Option<Box<crate::native::State>>,
     /// Compiled native code for host-overridden functions and `_redArg` expansions, used by [`Rt::call_ir`].
-    pub(crate) fallback_native: FxHashMap<u32, crate::native::NativeFn>,
+    pub(crate) fallback_native: FxHashMap<u32, (crate::native::NativeFn, u16)>,
     /// Prepared code kept across runs ([`Rt::open_prepared`]).
     pub(crate) prepared: Option<Box<crate::prepared::Store>>,
     /// The value last taken from each converted cell (an escaped or shared one, `ST.Ref.take`), unowned, by the cell's
@@ -1435,11 +1441,11 @@ impl<H: Host> Rt<H> {
     }
 
     /// Run `f` from native code `n` (compiled from its declaration), which takes parameters or not.
-    pub(crate) fn set_native(&mut self, f: u32, n: crate::native::NativeFn, params: bool) {
+    pub(crate) fn set_native(&mut self, f: u32, n: crate::native::NativeFn, module: u16, params: bool) {
         let fun = &self.fns[f as usize];
         // A function the host replaces is reached through its replacement, never its compiled body.
         assert!(matches!(fun.kind, Kind::Ir) && !fun.host, "native code for {}, which the host replaces", fun.name.to_string());
-        self.fns.set_native(f as usize, n);
+        self.fns.set_native(f as usize, n, module);
         if params {
             self.entry[f as usize] = Entry::Native(n);
         }
@@ -1447,8 +1453,8 @@ impl<H: Host> Rt<H> {
 
     /// Record compiled native code `n` for `f`'s original Lean IR when `f` is replaced by a host override
     /// or `_redArg` expansion, so [`Rt::call_ir`] / [`Rt::fallback`] runs native code instead of interpreting.
-    pub(crate) fn set_fallback_native(&mut self, f: u32, n: crate::native::NativeFn) {
-        self.fallback_native.insert(f, n);
+    pub(crate) fn set_fallback_native(&mut self, f: u32, n: crate::native::NativeFn, module: u16) {
+        self.fallback_native.insert(f, (n, module));
     }
 
     /// Call `f` from native code, as the interpreter's `invoke` calls a primitive whose entry is resolved.
@@ -2211,7 +2217,8 @@ impl<H: Host> Rt<H> {
                     return self.constant(f);
                 }
                 if let Some(n) = fun.native && !self.trace {
-                    return self.call_native(n, args);
+                    let mi = fun.native_module;
+                    return self.call_native(n, mi, args);
                 }
                 if self.trace {
                     eprintln!("[ir] {} {:x?}", fun.name.to_string(), args);
@@ -2233,12 +2240,12 @@ impl<H: Host> Rt<H> {
         let metered = self.meter_switch(1);
         let outer = self.frames.is_empty();
         if outer && let Some(p) = &mut self.profile { p.reset(); }
-        let r = if let Some(&n) = self.fallback_native.get(&f)
+        let r = if let Some(&(n, mi)) = self.fallback_native.get(&f)
             && !self.trace
             && !self.check_ownership
             && self.fns[f as usize].head.as_ref().is_some_and(|h| h.params.len() == args.len())
         {
-            self.call_native(n, args)
+            self.call_native(n, mi, args)
         } else {
             let code = self.code(f);
             self.enter(f, code, args)
@@ -2395,7 +2402,8 @@ impl<H: Host> Rt<H> {
             let ret = &self.fns[f as usize].head.as_ref().unwrap().ret;
             if ret.is_obj() { a.into_raw() as u64 } else { unbox_scalar_ref(ret, a.borrow()) }
         } else if let Some(n) = self.fns[f as usize].native && !self.trace {
-            self.call_native(n, &[])?
+            let mi = self.fns[f as usize].native_module;
+            self.call_native(n, mi, &[])?
         } else {
             let code = self.code(f);
             self.enter(f, code, &[])?
@@ -2473,8 +2481,9 @@ impl<H: Host> Rt<H> {
                 };
             }
             Entry::Native(n) if !self.trace => {
+                let mi = self.fns[g as usize].native_module;
                 // SAFETY: every index in `a` lies within `fp`.
-                return unsafe { with_vals(fp, a, |vs| self.call_native(n, vs)) };
+                return unsafe { with_vals(fp, a, |vs| self.call_native(n, mi, vs)) };
             }
             _ => {}
         }
@@ -3135,7 +3144,10 @@ impl<H: Host> Rt<H> {
                     }
                     return result;
                 }
-                Entry::Native(n) => return self.call_native(n, args),
+                Entry::Native(n) => {
+                    let mi = self.fns[f as usize].native_module;
+                    return self.call_native(n, mi, args);
+                }
                 _ => {}
             }
         }

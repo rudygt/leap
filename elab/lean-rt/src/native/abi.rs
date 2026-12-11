@@ -582,6 +582,8 @@ pub(super) unsafe extern "C" fn n_apply<H: Host>(ctx: *mut NativeCtx, c: Obj, ar
                 c.take_closure_captures(&mut buf[..fixed]);
             }
             buf[fixed..arity].copy_from_slice(a);
+            let mi = rt.fns[fun as usize].native_module;
+            rt.ensure_module_table(mi);
             return (nf.adapter)(ctx, nf.direct, buf.as_ptr());
         }
         let r = rt.apply_words(c, a).map(|v| v.into_raw() as u64);
@@ -627,11 +629,15 @@ pub(super) unsafe extern "C" fn n_first<H: Host>(ctx: *mut NativeCtx, slot: *mut
         (rt, f)
     };
     let fun = &rt.fns[f as usize];
+    let native = fun.native.map(|n| (n, fun.native_module));
     if matches!(fun.kind, Kind::Prim(..)) {
         if fun.head.as_ref().is_some_and(|h| h.ext.is_some()) {
             rt.externs_reached.insert(f);
         }
         rt.mark_prim_slot(slot as usize);
+    } else if let Some((n, mi)) = native {
+        rt.ensure_module_table(mi);
+        rt.patch_slot_direct(slot as usize, n.direct());
     }
     f as u64
 }
@@ -742,7 +748,8 @@ impl<H: Host> Rt<H> {
     /// runtime through `ctx.rt`, which holds a pointer derived from this call's `&mut self` while it runs and the outer
     /// native call's again once it returns: the callbacks of native code always use the innermost live reference.
     #[inline]
-    pub(crate) fn call_native(&mut self, n: NativeFn, args: &[u64]) -> Result<u64, Trap> {
+    pub(crate) fn call_native(&mut self, n: NativeFn, module: u16, args: &[u64]) -> Result<u64, Trap> {
+        self.ensure_module_table(module);
         let context = H::cell_context(self) as *const usize;
         // Derive `ctx` before `me` so borrowing `self.native` does not invalidate `me` under Stacked Borrows;
         // `State.ctx` is an `Rc<NativeCtx>` with `Cell` fields, so callbacks re-entering `&mut Rt<H>` do not retag it.
