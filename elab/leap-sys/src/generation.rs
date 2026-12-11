@@ -77,9 +77,9 @@ pub struct Snapshot<T: ?Sized + 'static> {
 
 // SAFETY: the state is sealed at the lease's generation: no thread writes it or what it reaches after the seal, so a
 // thread reading it races with no writer, and the lease keeps its storage while the snapshot lives.
-unsafe impl<T: ?Sized + 'static> Send for Snapshot<T> {}
+unsafe impl<T: ?Sized + Sync + 'static> Send for Snapshot<T> {}
 // SAFETY: as for `Send`: the snapshot only hands out shared borrows of state no thread writes.
-unsafe impl<T: ?Sized + 'static> Sync for Snapshot<T> {}
+unsafe impl<T: ?Sized + Sync + 'static> Sync for Snapshot<T> {}
 
 impl<T: ?Sized + 'static> Snapshot<T> {
     /// # Safety
@@ -112,6 +112,90 @@ impl<T: ?Sized + 'static> Snapshot<T> {
 pub fn sealed_ref<T>(cell: &'static std::cell::RefCell<T>) -> &'static T {
     // SAFETY: a sealed cell is never borrowed mutably again, so no `&mut T` exists while this reference lives.
     unsafe { cell.try_borrow_unguarded() }.expect("a sealed RefCell borrowed mutably at the seal")
+}
+
+/// The publisher: the one thread of a build process that writes the state the module threads read. From each seal on it
+/// writes nothing the sealed generation reaches; its next write copies on the new epoch (M1's write discipline, which
+/// the zygote write watch checks), and nothing is reclaimed while a lease on the generation lives. That discipline is
+/// what makes the shells it snapshots readable from other threads.
+pub struct Publisher {
+    generations: Arc<Generations>,
+    _thread: std::marker::PhantomData<*mut ()>,
+}
+
+/// A read-only copy of a publisher's shell ([`Publisher::snapshot`]), or its sealed shell itself
+/// ([`Publisher::sealed`]): bytes no thread writes or frees.
+pub struct Shell<T: 'static>(*const T);
+
+// SAFETY: a shell points to bytes no thread writes or frees. Its readers, the module threads' views, read it as a forked
+// lane reads what it inherited: they neither borrow its cells nor take its counted references, so that a shell of a
+// type that is not `Sync` is read alike from every thread.
+unsafe impl<T: 'static> Send for Shell<T> {}
+// SAFETY: as for `Send`.
+unsafe impl<T: 'static> Sync for Shell<T> {}
+
+impl<T: 'static> Clone for Shell<T> {
+    fn clone(&self) -> Self { *self }
+}
+
+impl<T: 'static> Copy for Shell<T> {}
+
+impl<T: 'static> Shell<T> {
+    /// The shell. What it reaches stays as the generation sealed it while a lease on the generation lives, which the
+    /// reader holds by reaching the shell through a [`Snapshot`] it entered.
+    pub fn get(self) -> &'static T {
+        // SAFETY: a shell's bytes are leaked or sealed, never written nor freed.
+        unsafe { &*self.0 }
+    }
+}
+
+impl Publisher {
+    pub fn new() -> Self {
+        Self { generations: Generations::new(), _thread: std::marker::PhantomData }
+    }
+
+    pub fn generations(&self) -> &Arc<Generations> {
+        &self.generations
+    }
+
+    /// A read-only copy of `shell`'s bytes, never dropped, for the threads dispatched at the next seal: the shell of
+    /// state the publisher keeps writing in place (its stack's build context), whose sealed parts the copy reaches.
+    /// Taken right before the seal; the module threads read only the parts a lane would.
+    pub fn snapshot<T: 'static>(&self, shell: &T) -> Shell<T> {
+        let _published = crate::allocator::enter_zygote_shared();
+        let copy: Box<std::mem::MaybeUninit<T>> = Box::new(std::mem::MaybeUninit::uninit());
+        let copy = Box::leak(copy);
+        // SAFETY: a byte copy into storage of `T`'s layout that is never dropped: the copy owns nothing, and the
+        // original keeps owning what both reach.
+        unsafe { std::ptr::copy_nonoverlapping(shell as *const T, copy.as_mut_ptr(), 1) };
+        Shell(copy.as_ptr())
+    }
+
+    /// A shell the publisher already holds sealed at a stable address (one it moves to a fresh one on its next epoch,
+    /// as the meta layer's runtime).
+    pub fn sealed<T: 'static>(&self, shell: &T) -> Shell<T> {
+        Shell(shell)
+    }
+
+    /// A module's dispatch over what the publisher sealed last: `sealed`, with a lease on its generation. Called after
+    /// the seal that follows the snapshots `sealed` holds.
+    pub fn dispatch<S: 'static>(&self, sealed: S) -> Snapshot<S> {
+        let lease = self.generations.lease(crate::allocator::publish_epoch());
+        let _published = crate::allocator::enter_zygote_shared();
+        Snapshot { sealed: Box::leak(Box::new(sealed)), lease }
+    }
+}
+
+impl<T: ?Sized + 'static> Snapshot<T> {
+    /// Run `f` over the sealed state while the snapshot's lease lives: what `f` makes of it (a module's structures,
+    /// over the sealed layers they borrow) does not outlive it.
+    pub fn enter<R>(self, f: impl FnOnce(&'static T) -> R) -> R {
+        // SAFETY: `new`'s or `Publisher::dispatch`'s contract keeps the state alive and unwritten while the lease lives,
+        // which is until `f` returns.
+        let r = f(unsafe { &*self.sealed });
+        drop(self);
+        r
+    }
 }
 
 #[cfg(test)]
