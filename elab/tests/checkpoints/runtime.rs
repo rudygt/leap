@@ -456,7 +456,9 @@ def main (args : List String) : IO UInt32 := do
 #[ignore = "a measurement: per-command heartbeats in each tier"]
 fn heartbeats_per_command_in_each_tier() {
     let module = std::env::var("LEAP_TEST_TIER_MODULE").unwrap_or_else(|_| "CompPoly.Bivariate.Bytes".into());
-    let project = fixture_on_stock(&[(module.as_str(), "")], &[module.as_str()]);
+    let path = scratch().join("projects/CompPoly").join(module.replace('.', "/")).with_extension("lean");
+    let source = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let project = fixture_on_stock(&[(module.as_str(), source.as_str())], &[module.as_str()]);
     let beats = |name: &str, vars: &[(&str, PathBuf)]| -> std::collections::BTreeMap<String, u64> {
         let out = project.0.join(name);
         let mut all = vec![("LEAP_PROFILE_BUILD", PathBuf::from("1"))];
