@@ -71,7 +71,6 @@ typedef struct {
     uintptr_t pub_cursor;
     uintptr_t pub_committed;
     uintptr_t pub_sealed;
-    uintptr_t pub_epoch_start;
     uintptr_t pub_collapsed;
     uint64_t publish_epoch;
     size_t pub_payload_bytes;
@@ -376,7 +375,6 @@ void leap_allocator_prepare_publish_arena(void) {
             st->pub_cursor = lo;
             st->pub_committed = lo;
             st->pub_sealed = lo;
-            st->pub_epoch_start = lo;
             st->pub_collapsed = lo;
             st->publish_epoch = 0;
             const char* sample = getenv("LEAP_PUB_SAMPLE");
@@ -634,17 +632,15 @@ void leap_allocator_seal_publish_for_fork(void) {
     }
     st->pub_cursor = aligned;
     st->pub_sealed = aligned;
-    // Only collapse 2 MiB chunks allocated wholly within the current epoch (never mapped by live lanes).
+    // Every 2 MiB chunk the seal completes becomes a huge page, so that a fork copies one page-table entry for it rather
+    // than 512 (fork time grows with the arena's mapped pages otherwise). Lanes forked before keep the chunk's 4 KiB
+    // pages until they exit; a chunk the collapse refuses (one with released pages) stays as it is.
     const uintptr_t huge = 2ULL * 1024 * 1024;
-    uintptr_t collapse_from = (st->pub_epoch_start + huge - 1ULL) & ~(huge - 1ULL);
-    if (collapse_from < st->pub_collapsed) collapse_from = st->pub_collapsed;
     uintptr_t collapse_to = st->pub_sealed & ~(huge - 1ULL);
-    if (collapse_to > collapse_from) {
-        if (madvise((void*)collapse_from, collapse_to - collapse_from, MADV_COLLAPSE) == 0) {
-            st->pub_collapsed = collapse_to;
-        }
+    for (uintptr_t chunk = st->pub_collapsed; chunk < collapse_to; chunk += huge) {
+        (void)madvise((void*)chunk, huge, MADV_COLLAPSE);
     }
-    st->pub_epoch_start = st->pub_sealed;
+    if (collapse_to > st->pub_collapsed) st->pub_collapsed = collapse_to;
 }
 
 uint64_t leap_allocator_publish_epoch(void) {
