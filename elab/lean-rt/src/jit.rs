@@ -67,6 +67,8 @@ fn dispatch_table() -> &'static mut [usize] {
         let p = libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0);
         assert!(p != libc::MAP_FAILED, "reserving the JIT's dispatch table");
+        // With transparent huge pages always on, one entry would fault in a whole 2 MiB page around it.
+        libc::madvise(p, bytes, libc::MADV_NOHUGEPAGE);
         std::slice::from_raw_parts_mut(p as *mut usize, JIT_TABLE_LEN)
     }
 }
