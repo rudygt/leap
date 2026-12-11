@@ -7872,5 +7872,9 @@ pub(crate) fn install_module_runtime(sealed: &'static SealedRuntime) -> lend::Wo
     TERM_ELAB_KINDS.with(|m| *m.borrow_mut() = sealed.term_elab_kinds.clone());
     let rt = &sealed.shell.get().rt;
     let meta = Meta { rt: Rt::view_at(rt, MetaHost::view(&rt.host)) };
-    lend::install_worker_runtime(Box::new(meta))
+    let lifetime = lend::install_worker_runtime(Box::new(meta));
+    if let Some(meta) = Meta::<crate::meta::Meta>::enter_alone() {
+        meta.rt.install_segv_handler();
+    }
+    lifetime
 }

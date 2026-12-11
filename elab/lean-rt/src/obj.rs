@@ -1996,7 +1996,7 @@ pub(crate) fn misuse(what: &str, o: O) -> ! {
         (ObjKind::Array, _, Some(n)) => format!("an array of {n} elements"),
         (k, _, _) => format!("{k:?}"),
     };
-    panic!("{what} of {found}{}", if !r.is_scalar() && r.is_shared() { ", shared" } else { "" });
+    panic!("{what} of {found}{}; Lean frames: {}", if !r.is_scalar() && r.is_shared() { ", shared" } else { "" }, crate::segv::frames());
 }
 
 impl<T> Obj<T> {

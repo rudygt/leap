@@ -475,7 +475,12 @@ pub(crate) fn in_lane() -> bool {
 /// ([`super::threads`]), and returns once every module is built.
 pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_mem: bool, zygote: &mut super::checkpoint::Zygote,
                          threads: Option<Threads<'_>>) -> Fork {
-    std::thread::scope(|scope| fork_lanes_in(scope, lanes, out, startup, track_mem, zygote, threads))
+    match threads {
+        // The module threads' scope: a forked lane leaves it on its own stack, whose scope data the zygote allocated
+        // where a lane cannot reach.
+        Some(threads) => std::thread::scope(|scope| fork_lanes_in(Some(scope), lanes, out, startup, track_mem, zygote, Some(threads))),
+        None => fork_lanes_in(None, lanes, out, startup, track_mem, zygote, None),
+    }
 }
 
 /// What the publisher builds modules on threads with: itself, and what every module shares.
@@ -484,7 +489,7 @@ pub(super) struct Threads<'a> {
     pub(super) shared: &'a super::driver::ModuleShared<'a>,
 }
 
-fn fork_lanes_in<'scope, 'env>(scope: &'scope std::thread::Scope<'scope, 'env>, lanes: &Lanes, out: &Path, startup: (u64, u64),
+fn fork_lanes_in<'scope, 'env>(scope: Option<&'scope std::thread::Scope<'scope, 'env>>, lanes: &Lanes, out: &Path, startup: (u64, u64),
                                track_mem: bool, zygote: &mut super::checkpoint::Zygote, threads: Option<Threads<'env>>) -> Fork {
     // The module threads running, when the build builds modules on threads.
     let mut module_threads: Vec<super::threads::ModuleThread<'scope>> = Vec::new();
@@ -712,7 +717,7 @@ fn fork_lanes_in<'scope, 'env>(scope: &'scope std::thread::Scope<'scope, 'env>, 
                         checkpoints: lanes.checkpoints.clone(),
                         sealed: threads.publisher.dispatch(sealed),
                     };
-                    module_threads.push(super::threads::spawn(scope, dispatch, threads.shared));
+                    module_threads.push(super::threads::spawn(scope.expect("the module threads' scope"), dispatch, threads.shared));
                     zygote.clear_kernel_lane_extra();
                     continue;
                 }
