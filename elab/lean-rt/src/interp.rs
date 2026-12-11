@@ -3472,6 +3472,11 @@ impl<H: Host> Rt<H> {
             v = obj.into_raw() as u64;
         }
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        assert!(
+            !routing || !ret_obj || v == 0 || (v & 1) != 0 || !leap_sys::allocator::is_priv_ptr(v as *const u8),
+            "compute_constant({}) stored priv_arena object {v:#x} (use_priv={use_priv})",
+            self.fns[f as usize].name.to_string(),
+        );
         self.entry.set(f as usize, if shared { Entry::ConstShared(v) } else { Entry::Const(v) });
         self.learn_constant(f);
         Ok(Ok(v))
@@ -4357,7 +4362,10 @@ impl<H: Host> Rt<H> {
                     }
                     Entry::Const(w) | Entry::ConstShared(w) => {
                         if w != 0 && (w & 1) == 0 {
-                            check_ptr(w as usize, "Entry::Const")?;
+                            let addr = w as usize;
+                            if addr >= lo && addr < hi {
+                                return Err((addr, format!("Entry::Const({})", self.fns[id].name.to_string())));
+                            }
                         }
                     }
                     _ => {}

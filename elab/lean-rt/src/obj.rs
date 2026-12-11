@@ -888,7 +888,10 @@ pub(crate) fn raw_alloc(sz: usize) -> O {
 /// Allocate a cache object from bump-allocated process-lifetime storage.
 fn permanent_alloc(sz: usize) -> O {
     debug_assert!(sz > 0);
-    if sz > SMALL { return big_alloc(sz); }
+    if sz > SMALL {
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        return big_alloc(sz);
+    }
     with_free(|f| {
         let p = &mut f.permanent;
         let bytes = align8(sz);
