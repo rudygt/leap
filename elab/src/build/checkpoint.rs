@@ -1492,7 +1492,7 @@ impl<'a> Zygote<'a> {
                 eprintln!("[pub-arena] absorb_learned(prep={prepared}, slots={resolved}) +{:.2} MiB", (p1 - p0) as f64 / (1024.0 * 1024.0));
             }
         }
-        if added > 0 || prepared > 0 || resolved > 0 {
+        if added > 0 || prepared > 0 || resolved > 0 || !fresh_learned.is_empty() {
             self.fork_dirty = true;
         }
         self.prepared_since_ir_release += prepared;
