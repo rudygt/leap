@@ -35,6 +35,28 @@ pub const K_DEAD: usize = 99;
 /// A handle's external kind word: its kind (`K_EXPR`, `K_LEVEL`) in byte 0, the handle table that made it
 /// ([`Handles::owner`]) in byte 1, its Lean constructor tag in byte 2, and its store id in the high half, so that
 /// any thread reads its kind, tag, and store id without touching the handle table.
+/// A handle table id of its own for a module thread's table: the publisher's is 0, and ids wrap around past 255.
+fn next_owner() -> u8 {
+    static NEXT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+    loop {
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if id != 0 { return id; }
+    }
+}
+
+/// A sealed lane entry for a module's table: its object and fields are persistent at the seal, so the copy's
+/// references count nothing.
+fn sealed_entry(entry: &ExternalEntry) -> ExternalEntry {
+    let object = entry.object();
+    assert!(object.is_persistent(), "a counted handle at the seal");
+    for i in 0..lean_rt::native::EXTERNAL_FIELD_COUNT {
+        if let Some(f) = entry.field_of(object, i) {
+            assert!(f.is_scalar() || f.is_persistent(), "a counted handle field at the seal");
+        }
+    }
+    entry.clone_for_lane()
+}
+
 fn handle_word(kind: usize, owner: u8, tag: u8, id: u32) -> usize {
     kind | (owner as usize) << 8 | (tag as usize) << 16 | (id as usize) << 32
 }
@@ -246,6 +268,9 @@ pub struct Handles {
     /// releasing them.
     slots: crate::shared::FrozenVec<Slot>,
     entries: Vec<Option<ExternalEntry>>,
+    /// A module thread's: the publisher's entries as sealed, under `entries`, read in place and copied into
+    /// `lane_entries` on write.
+    base_entries: &'static [Option<ExternalEntry>],
     lane_mode: bool,
     zygote_epoch: u64,
     pub_entries: Vec<&'static FxHashMap<usize, Option<ExternalEntry>>>,
@@ -382,8 +407,10 @@ impl Handles {
     }
 
     /// The sealed lasting handles as layers, with no handle or variable of a declaration.
+    /// The publisher's base entries are the module's `base_entries`; the module's handles carry an owner of its own.
     #[allow(dead_code)]
     pub(super) fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.base_entries.is_empty(), "a module's handles over another's");
         assert!(sealed.local.is_empty() && sealed.local_lv.is_empty() && sealed.local_slots.is_empty() && sealed.local_entries.is_empty(),
             "a declaration's handles at the seal");
         assert!(sealed.conv.is_empty() && sealed.conv_held.is_empty() && sealed.alpha_shared.is_empty(), "a declaration's conversions at the seal");
@@ -395,8 +422,7 @@ impl Handles {
         assert!(sealed.term_mvars.is_empty() && sealed.level_seen.is_none() && sealed.scoped_aliases.is_none()
             && sealed.named_levels.log.is_empty() && sealed.named_levels.seen.is_empty(), "a declaration's term caches at the seal");
         Self {
-            // TODO(m2a-view): one handle table per thread needs an owner of its own; the lane keeps the publisher's.
-            owner: sealed.owner,
+            owner: next_owner(),
             retained_lmvars: sealed.retained_lmvars.clone(),
             durable: persistent::Persistent::view(&sealed.durable),
             local_durable: Default::default(),
@@ -418,13 +444,12 @@ impl Handles {
             conv_reclaimed: sealed.conv_reclaimed,
             alpha_shared: FxHashMap::default(),
             slots: crate::shared::FrozenVec::view(&sealed.slots),
-            // TODO(m2a-view): the publisher's base entries, which a lane reads in place and copies on write
-            // (`entry`, `entry_mut`), cannot be copied; this needs a borrowed `&'static [Option<ExternalEntry>]`.
             entries: Vec::new(),
+            base_entries: &sealed.entries,
             lane_mode: true,
             zygote_epoch: sealed.zygote_epoch,
             pub_entries: sealed.pub_entries.clone(),
-            lane_entries: sealed.lane_entries.iter().map(|(&k, v)| (k, v.as_ref().map(ExternalEntry::clone_for_lane))).collect(),
+            lane_entries: sealed.lane_entries.iter().map(|(&k, v)| (k, v.as_ref().map(sealed_entry))).collect(),
             frozen_entries: sealed.frozen_entries,
             free_lasting_slots: Vec::new(),
             retired: Vec::new(),
@@ -959,7 +984,7 @@ impl Handles {
         } else if self.lane_mode {
             self.lane_entries.get(&d)
                 .or_else(|| self.pub_entries.iter().rev().find_map(|m| m.get(&d)))
-                .unwrap_or_else(|| &self.entries[d])
+                .unwrap_or_else(|| self.entries.get(d).unwrap_or_else(|| &self.base_entries[d]))
         } else {
             &self.entries[d]
         };
@@ -972,11 +997,13 @@ impl Handles {
         if self.lane_mode {
             self.ensure_zygote_epoch();
             let entries = &self.entries;
+            let base_entries = self.base_entries;
             let pub_entries = &self.pub_entries;
             return self.lane_entries.entry(d)
                 .or_insert_with(|| {
                     pub_entries.iter().rev().find_map(|m| m.get(&d))
                         .or_else(|| entries.get(d))
+                        .or_else(|| base_entries.get(d))
                         .and_then(|e| e.as_ref().map(ExternalEntry::clone_for_lane))
                 })
                 .as_mut()
