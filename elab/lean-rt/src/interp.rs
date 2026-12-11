@@ -2598,7 +2598,12 @@ impl<H: Host> Rt<H> {
         let mut ran: u64 = 0;
         macro_rules! op_stats_flush {
             () => {{
-                if weigh && let Some(jit) = self.jit.as_mut() { jit.weigh(p.f, ran); }
+                if weigh
+                    && let Some(h) = &self.fns[p.f as usize].head
+                {
+                    let d = h.source_addr();
+                    if let Some(jit) = self.jit.as_mut() { jit.weigh(d, ran); }
+                }
                 #[cfg(feature = "op-stats")]
                 crate::op_stats::add(p as *const Prog as usize, ran);
                 ran = 0;

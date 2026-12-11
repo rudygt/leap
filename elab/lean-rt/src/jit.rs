@@ -83,8 +83,8 @@ pub(crate) struct Jit {
     /// compile; the zygote sums their reports and compiles a function once, between forks, for the processes forked
     /// after ([`Rt::absorb_jit_hot`]).
     pub(crate) zygote: bool,
-    /// Per function, the operations this process ran in it so far, `u64::MAX` once past `threshold` (zygote mode).
-    weights: Vec<u64>,
+    /// Per declaration address, the operations this runtime ran in the function bound to it (zygote mode).
+    weights: FxHashMap<usize, u64>,
     /// The zygote's sums of its processes' reports, by declaration address.
     hot: FxHashMap<usize, u64>,
     /// Compiled code of declarations of the build's modules, by declaration address: a process binds it when its own
@@ -176,26 +176,16 @@ impl Jit {
             total_code_bytes: 0,
             compile_times_us: Vec::new(),
             zygote: false,
-            weights: Vec::new(),
+            weights: FxHashMap::default(),
             hot: FxHashMap::default(),
             by_decl: FxHashMap::default(),
         })
     }
 
-    /// Weigh `ops` operations the interpreter ran in `f` (zygote mode): its operations so far, up to `threshold`.
+    /// Weigh `ops` operations the interpreter ran in the function bound to the declaration at `decl` (zygote mode).
     #[inline(always)]
-    pub(crate) fn weigh(&mut self, f: u32, ops: u64) {
-        let idx = f as usize;
-        if idx >= self.weights.len() {
-            self.weights.resize(idx + 1, 0);
-        }
-        let w = &mut self.weights[idx];
-        if *w != u64::MAX {
-            *w += ops;
-            if *w >= self.threshold as u64 {
-                *w = u64::MAX;
-            }
-        }
+    pub(crate) fn weigh(&mut self, decl: usize, ops: u64) {
+        *self.weights.entry(decl).or_insert(0) += ops;
     }
 
     /// Increment call count for `f`; returns `true` on the exact call that crosses `threshold`.
@@ -326,9 +316,18 @@ impl Jit {
 
 impl Drop for Jit {
     fn drop(&mut self) {
+        // A runtime of another thread ends: what it weighed is the process's.
+        if !self.weights.is_empty() {
+            let mut all = PROCESS_WEIGHTS.lock().unwrap_or_else(|e| e.into_inner());
+            let all = all.get_or_insert_with(Default::default);
+            for (&d, &w) in &self.weights { *all.entry(d).or_insert(0) += w; }
+        }
         self.report();
     }
 }
+
+/// What the process's runtimes that ended weighed, by declaration address (zygote mode).
+static PROCESS_WEIGHTS: std::sync::Mutex<Option<FxHashMap<usize, u64>>> = std::sync::Mutex::new(None);
 
 /// Cached Cranelift call signatures for helper callbacks.
 struct Sigs {
@@ -2042,20 +2041,20 @@ impl<'a, 'b, F: Fn(u32) -> CalleeInfo> LowerCtx<'a, 'b, F> {
 }
 
 impl<H: Host> Rt<H> {
-    /// What this process weighed (zygote mode): each function it ran with at least a hundredth of the threshold, by the
-    /// address of its declaration, its encoded name and its operations (capped at the threshold).
-    pub fn jit_hot(&self) -> Vec<(usize, Vec<u8>, u64)> {
+    /// What this process weighed (zygote mode), this runtime's and the ended runtimes' of its other threads: each
+    /// declaration whose function ran at least a hundredth of the threshold, by address, with its operations.
+    pub fn jit_hot(&self) -> Vec<(usize, u64)> {
         let Some(jit) = self.jit.as_ref().filter(|j| j.zygote) else { return Vec::new() };
         let t = jit.threshold as u64;
-        let mut out = Vec::new();
-        for (f, &w) in jit.weights.iter().enumerate() {
-            let w = if w == u64::MAX { t } else { w };
-            if w * 100 < t { continue; }
-            if let Some(h) = &self.fns[f].head {
-                out.push((h.source_addr(), crate::native::encode_name(self.fns[f].name), w));
-            }
-        }
-        out
+        let mut all = PROCESS_WEIGHTS.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+        for (&d, &w) in &jit.weights { *all.entry(d).or_insert(0) += w; }
+        all.into_iter().filter(|&(_, w)| w * 100 >= t).collect()
+    }
+
+    /// Forget what was weighed so far (zygote mode): a forked process starts its own account.
+    pub fn jit_forget_weights(&mut self) {
+        if let Some(jit) = self.jit.as_mut() { jit.weights.clear(); }
+        *PROCESS_WEIGHTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Take what processes forked from this one weighed ([`Rt::jit_hot`]; addresses they inherited from this one), and
@@ -2063,27 +2062,27 @@ impl<H: Host> Rt<H> {
     /// declaration (an image's) runs its code from now on in every process forked after; one it has not bound (a build
     /// module's) keeps its code by the declaration, which a process binds when its own resolution adds that declaration.
     /// Returns the declarations compiled and the instructions it took.
-    pub fn absorb_jit_hot(&mut self, rows: &[(usize, Vec<u8>, u64)], clock: fn() -> u64) -> (usize, u64) {
+    pub fn absorb_jit_hot(&mut self, rows: &[(usize, u64)], clock: fn() -> u64) -> (usize, u64) {
         let Some(jit) = self.jit.as_mut().filter(|j| j.zygote) else { return (0, 0) };
         let t = jit.threshold as u64;
         let mut due = Vec::new();
-        for (addr, name, w) in rows {
+        for (addr, w) in rows {
             let sum = jit.hot.entry(*addr).or_insert(0);
             if *sum < t && *sum + w >= t {
-                due.push((*addr, name.clone()));
+                due.push(*addr);
             }
             *sum = sum.saturating_add(*w);
         }
         let start = clock();
         let mut compiled = 0;
-        for (addr, name) in due {
-            if self.jit_compile_decl(addr, &name) { compiled += 1; }
+        for addr in due {
+            if self.jit_compile_decl(addr) { compiled += 1; }
         }
         (compiled, clock() - start)
     }
 
-    /// Compile the declaration at `addr` (encoded name `name`): see [`Rt::absorb_jit_hot`].
-    fn jit_compile_decl(&mut self, addr: usize, name: &[u8]) -> bool {
+    /// Compile the declaration at `addr`: see [`Rt::absorb_jit_hot`].
+    fn jit_compile_decl(&mut self, addr: usize) -> bool {
         // SAFETY: a forked process reports only declarations in images or this process's pack, mapped here at the
         // same address for the process lifetime.
         let Ok(decl) = unsafe { crate::obj::Ref::from_word(addr as u64) }.downcast::<crate::views::IrDecl>() else { return false };
@@ -2091,7 +2090,6 @@ impl<H: Host> Rt<H> {
             crate::views::IrDeclView::Fdecl(x) => x.f(),
             crate::views::IrDeclView::Extern(_) => return false,
         };
-        if !crate::native::encoded_is(name, decl_name) { return false; }
         let f = self.fun_id_of(decl_name);
         let fun = &self.fns[f as usize];
         if fun.host || !matches!(fun.kind, crate::interp::Kind::Ir) || fun.native.is_some() { return false; }

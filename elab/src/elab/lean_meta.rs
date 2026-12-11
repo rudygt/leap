@@ -3168,10 +3168,10 @@ pub fn save_learned(dir: &std::path::Path, module: &str) {
     jit_ranges.extend(meta.rt.host.exts.mapped_build_regions()[..INHERITED_REGIONS.get()].iter().map(|r| (r.begin, r.begin + r.size)));
     jit_ranges.sort_unstable();
     let all_hot = meta.rt.jit_hot();
-    let jit_hot: Vec<_> = all_hot.iter().filter(|(a, _, _)| in_ranges(&jit_ranges, *a)).cloned().collect();
+    let jit_hot: Vec<_> = all_hot.iter().filter(|(a, _)| in_ranges(&jit_ranges, *a)).cloned().collect();
     if !all_hot.is_empty() {
-        let kept: u64 = jit_hot.iter().map(|r| r.2).sum();
-        let all: u64 = all_hot.iter().map(|r| r.2).sum();
+        let kept: u64 = jit_hot.iter().map(|r| r.1).sum();
+        let all: u64 = all_hot.iter().map(|r| r.1).sum();
         eprintln!("[jit] {module}: {} weighed functions, {} with an inherited declaration ({kept} of {all} operations)", all_hot.len(), jit_hot.len());
     }
     let bytes = bincode::serialize(&Learned { functions, slots, ir_modules, jit_hot }).expect("encode what a process learned");
@@ -3190,8 +3190,8 @@ pub struct Learned {
     pub slots: Vec<(usize, u32)>,
     /// The build modules' IR sections it mapped, by module name and content hash.
     pub ir_modules: Vec<(String, [u8; 32])>,
-    /// The functions it weighed for the zygote's compiler: declaration address, encoded name, operations.
-    pub jit_hot: Vec<(usize, Vec<u8>, u64)>,
+    /// The functions it weighed for the zygote's compiler: declaration address and operations.
+    pub jit_hot: Vec<(usize, u64)>,
 }
 
 /// Take what the processes forked from this one learned (their [`save_learned`] rows): the declarations, prepared code
@@ -3222,12 +3222,13 @@ pub struct Absorbed {
 /// Count the images a lane's process inherited from its zygote, for [`save_learned`]: its first step after the fork,
 /// before it maps any of its own. They only grow, so the first ones are the inherited ones.
 pub fn note_inherited_images() {
-    let Some(meta) = Meta::<crate::meta::Meta>::enter_alone() else { return };
+    let Some(mut meta) = Meta::<crate::meta::Meta>::enter_alone() else { return };
     INHERITED.set(meta.rt.host.im.modules().len());
     INHERITED_REGIONS.set(meta.rt.host.exts.mapped_build_regions().len());
     LANE_START.set(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64);
     // What the zygote ran is not this process's.
     drop(meta.rt.op_stats());
+    meta.rt.jit_forget_weights();
     if INHERITED_EXTERNS.get() == usize::MAX - 1 {
         INHERITED_EXTERNS.set(usize::MAX);
     } else {
