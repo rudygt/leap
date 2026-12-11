@@ -318,7 +318,6 @@ pub const PUB_OWNER_COMPILE_MODULE: u8 = 8;
 pub const PUB_OWNER_INFO_PREPARE: u8 = 9;
 pub const PUB_OWNER_ABSORB_LEARNED: u8 = 10;
 pub const PUB_OWNER_FORK_SEAL: u8 = 11;
-pub const PUB_OWNER_INFO_LOAD: u8 = 12;
 
 /// Allocation-mechanism flags OR'd into the high byte of the census owner tag.
 pub const PUB_KIND_THAW: u8 = 0x01;
