@@ -95,6 +95,7 @@ unsafe extern "C" {
     safe fn leap_allocator_module_arena_enter(base: usize, end: usize);
     safe fn leap_allocator_module_arena_set_mt(base: usize);
     safe fn leap_allocator_module_arena_leave();
+    safe fn leap_allocator_module_arena_reset(base: usize, end: usize);
     safe fn leap_allocator_module_arena_destroy(base: usize, end: usize);
     safe fn leap_allocator_module_arena_used(base: usize) -> usize;
     safe fn leap_allocator_proc_heap_enter() -> bool;
@@ -234,6 +235,20 @@ pub struct ModuleArena {
     mappings: std::sync::Arc<std::sync::Mutex<Vec<(usize, usize)>>>,
 }
 
+const MAX_POOLED_MODULE_ARENAS: usize = 16;
+
+static MODULE_ARENA_POOL: std::sync::Mutex<Vec<ModuleArena>> = std::sync::Mutex::new(Vec::new());
+
+/// Unmap every pooled [`ModuleArena`] (called at build end so process mappings stay flat).
+pub fn drain_module_arena_pool() {
+    let drained = {
+        let _host = enter_process_heap();
+        let mut pool = MODULE_ARENA_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *pool)
+    };
+    drop(drained);
+}
+
 impl ModuleArena {
     pub fn new() -> std::io::Result<Self> {
         let (mut base, mut end) = (0usize, 0usize);
@@ -242,6 +257,45 @@ impl ModuleArena {
         }
         let _host = enter_process_heap();
         Ok(Self { base, end, threads: Default::default(), mappings: Default::default() })
+    }
+
+    /// Acquire a clean module arena, reusing a reset arena from the pool when available to avoid
+    /// per-module 4 GiB `mmap`/`munmap` TLB shootdowns.
+    pub fn acquire() -> std::io::Result<Self> {
+        let pooled = {
+            let _host = enter_process_heap();
+            MODULE_ARENA_POOL.lock().unwrap_or_else(|e| e.into_inner()).pop()
+        };
+        match pooled {
+            Some(arena) => Ok(arena),
+            None => Self::new(),
+        }
+    }
+
+    /// Recycle a finished module's arena after its thread has been joined. Unmaps any module file
+    /// mappings, resets the slab metadata while keeping a 16 MiB warm prefix, and returns the arena
+    /// to the pool (or unmaps it if the pool is full or another reference remains).
+    pub fn recycle(arena: std::sync::Arc<Self>) {
+        let Ok(mut arena) = std::sync::Arc::try_unwrap(arena) else {
+            return;
+        };
+        assert_eq!(arena.threads.load(Ordering::Acquire), 0, "a module arena recycled while a thread allocates from it");
+        arena.unmap_recorded_mappings();
+        leap_allocator_module_arena_reset(arena.base, arena.end);
+        let _host = enter_process_heap();
+        let mut pool = MODULE_ARENA_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < MAX_POOLED_MODULE_ARENAS {
+            pool.push(arena);
+        }
+    }
+
+    fn unmap_recorded_mappings(&mut self) {
+        let mappings = std::mem::take(&mut *self.mappings.lock().expect("module mappings"));
+        for (begin, size) in mappings {
+            // SAFETY: every `(begin, size)` was recorded by a thread of this module via `record_module_mapping`
+            // and is unmapped once here after all threads of the module have exited and run TLS destructors.
+            unsafe { libc::munmap(begin as *mut libc::c_void, size); }
+        }
     }
 
     /// Switch this module arena to locked multi-threaded mode before a second thread enters it.
@@ -301,12 +355,7 @@ impl ModuleArena {
 impl Drop for ModuleArena {
     fn drop(&mut self) {
         assert_eq!(self.threads.load(Ordering::Acquire), 0, "a module arena dropped while a thread allocates from it");
-        let mappings = std::mem::take(&mut *self.mappings.lock().expect("module mappings"));
-        for (begin, size) in mappings {
-            // SAFETY: every `(begin, size)` was recorded by a thread of this module via `record_module_mapping`
-            // and is unmapped once here after all threads of the module have exited and run TLS destructors.
-            unsafe { libc::munmap(begin as *mut libc::c_void, size); }
-        }
+        self.unmap_recorded_mappings();
         leap_allocator_module_arena_destroy(self.base, self.end);
     }
 }
@@ -1441,5 +1490,32 @@ mod tests {
         };
         let status = crate::process::wait_status(crate::process::wait(zpid).expect("reap eph test"));
         assert!(status.success(), "eph-bulk-reclaim child failed: {status:?}");
+    }
+
+    #[test]
+    fn module_arena_recycle_resets_and_reuses_address() {
+        let a1 = std::sync::Arc::new(ModuleArena::acquire().expect("acquire arena 1"));
+        let base1 = a1.base;
+        let initial_used = a1.used();
+        std::thread::scope(|s| s.spawn(|| {
+            let _in = a1.enter();
+            let v: Vec<u64> = (0..10_000).collect();
+            assert!(a1.contains(v.as_ptr() as *const u8));
+            assert_eq!(v[9999], 9999);
+            drop(v);
+        }).join().unwrap());
+        assert!(a1.used() > initial_used);
+        ModuleArena::recycle(a1);
+        let a2 = std::sync::Arc::new(ModuleArena::acquire().expect("acquire arena 2"));
+        assert_eq!(a2.base, base1, "recycled arena should be reused without remapping");
+        assert_eq!(a2.used(), initial_used, "recycled arena cursor should be reset to header end");
+        std::thread::scope(|s| s.spawn(|| {
+            let _in = a2.enter();
+            let v: Vec<u64> = (0..4_000).collect();
+            assert!(a2.contains(v.as_ptr() as *const u8));
+            assert_eq!(v[3999], 3999);
+        }).join().unwrap());
+        ModuleArena::recycle(a2);
+        drain_module_arena_pool();
     }
 }

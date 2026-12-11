@@ -41,6 +41,7 @@ pub struct Export {
     /// The builtin state as `ParseExport.lean` writes it: Lean's builtin initializers and stock's tables.
     pub builtin: Value,
     pub modules: FxHashMap<String, Module>,
+    sealed_modules: Option<&'static FxHashMap<String, Module>>,
     lane_mode: bool,
     lane_modules: crate::shared::LaneMap<String, Option<Module>>,
     graph: ImportGraph,
@@ -51,6 +52,8 @@ pub struct Export {
 struct ImportGraph {
     index: FxHashMap<String, usize>,
     nodes: Vec<ImportNode>,
+    sealed_index: Option<&'static FxHashMap<String, usize>>,
+    sealed_nodes: Option<&'static [ImportNode]>,
     lane_mode: bool,
     lane_index: crate::shared::LaneMap<String, usize>,
     lane_nodes: crate::shared::AppendVec<ImportNode>,
@@ -81,8 +84,10 @@ impl ImportGraph {
 
     fn view(sealed: &'static Self) -> Self {
         Self {
-            index: sealed.index.clone(),
-            nodes: sealed.nodes.clone(),
+            index: FxHashMap::default(),
+            nodes: Vec::new(),
+            sealed_index: Some(sealed.sealed_index.unwrap_or(&sealed.index)),
+            sealed_nodes: Some(sealed.sealed_nodes.unwrap_or(sealed.nodes.as_slice())),
             lane_mode: true,
             lane_index: crate::shared::LaneMap::view(&sealed.lane_index),
             lane_nodes: crate::shared::AppendVec::view(&sealed.lane_nodes),
@@ -91,8 +96,18 @@ impl ImportGraph {
     }
 
     #[inline]
+    fn base_index(&self) -> &FxHashMap<String, usize> {
+        self.sealed_index.unwrap_or(&self.index)
+    }
+
+    #[inline]
+    fn base_nodes(&self) -> &[ImportNode] {
+        self.sealed_nodes.unwrap_or(self.nodes.as_slice())
+    }
+
+    #[inline]
     fn len(&self) -> usize {
-        self.nodes.len() + self.lane_nodes.len()
+        self.base_nodes().len() + self.lane_nodes.len()
     }
 
     #[inline]
@@ -102,12 +117,13 @@ impl ImportGraph {
         {
             return Some(i);
         }
-        self.index.get(name).copied()
+        self.base_index().get(name).copied()
     }
 
     #[inline]
     fn node(&self, i: usize) -> &ImportNode {
-        let base = self.nodes.len();
+        let base_nodes = self.base_nodes();
+        let base = base_nodes.len();
         if i >= base {
             return &self.lane_nodes[i - base];
         }
@@ -116,16 +132,16 @@ impl ImportGraph {
         {
             return ov;
         }
-        &self.nodes[i]
+        &base_nodes[i]
     }
 
     fn node_mut(&mut self, i: usize) -> &mut ImportNode {
-        let base = self.nodes.len();
+        let base = self.base_nodes().len();
         if i >= base {
             return self.lane_nodes.get_mut(i - base).expect("lane node");
         }
         if self.lane_mode {
-            let base_node = &self.nodes[i];
+            let base_node = &self.sealed_nodes.unwrap_or(self.nodes.as_slice())[i];
             return self.lane_overrides.entry_or_insert_with(i, || base_node.clone());
         }
         &mut self.nodes[i]
@@ -211,7 +227,7 @@ impl Export {
     pub fn from_modules(builtin: Value, modules: FxHashMap<String, Module>) -> Self {
         let mut graph = ImportGraph::default();
         for (name, module) in &modules { graph.set(name, module); }
-        Self { builtin, modules, lane_mode: false, lane_modules: crate::shared::LaneMap::default(), graph }
+        Self { builtin, modules, sealed_modules: None, lane_mode: false, lane_modules: crate::shared::LaneMap::default(), graph }
     }
     pub fn layer_for_lane(&mut self) {
         if self.lane_mode {
@@ -225,8 +241,9 @@ impl Export {
     #[allow(dead_code)]
     pub(crate) fn view(sealed: &'static Self) -> Self {
         Self {
-            builtin: sealed.builtin.clone(),
-            modules: sealed.modules.clone(),
+            builtin: Value::Null,
+            modules: FxHashMap::default(),
+            sealed_modules: Some(sealed.sealed_modules.unwrap_or(&sealed.modules)),
             lane_mode: true,
             lane_modules: crate::shared::LaneMap::view(&sealed.lane_modules),
             graph: ImportGraph::view(&sealed.graph),
@@ -239,7 +256,7 @@ impl Export {
         {
             return entry.as_ref();
         }
-        self.modules.get(name)
+        self.sealed_modules.unwrap_or(&self.modules).get(name)
     }
     pub fn load(path: &str, names: &mut Names) -> Export {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
@@ -279,7 +296,7 @@ impl Export {
                     opt?
                 }
                 None => {
-                    if !self.modules.contains_key(name) {
+                    if !self.sealed_modules.unwrap_or(&self.modules).contains_key(name) {
                         return None;
                     }
                     self.lane_modules.insert(name.to_owned(), None);

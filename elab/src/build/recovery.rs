@@ -734,6 +734,11 @@ fn fork_lanes_in<'scope, 'env>(scope: Option<&'scope std::thread::Scope<'scope, 
                         sealed: threads.publisher.dispatch(sealed),
                     };
                     module_threads.push(super::threads::spawn(scope.expect("the module threads' scope"), dispatch, threads.shared));
+                    let cur_dispatches = lane_forks.get() + 1;
+                    lane_forks.set(cur_dispatches);
+                    if cur_dispatches % 1000 == 0 {
+                        log_zygote_memory(cur_dispatches);
+                    }
                     zygote.clear_kernel_lane_extra();
                     continue;
                 }
@@ -763,6 +768,11 @@ fn fork_lanes_in<'scope, 'env>(scope: Option<&'scope std::thread::Scope<'scope, 
                     continue;
                 }
             } else {
+                if threads.is_some() {
+                    leap_sys::allocator::drain_module_arena_pool();
+                    leap_sys::mmap::drain_map_allocation_pool();
+                    leap_sys::allocator::pub_drain_reclaimable();
+                }
                 if let Some(ref cp) = pub_census_path {
                     leap_sys::allocator::pub_census_run(cp, "end", zygote.installed_count() as u64, lane_forks.get(), &[], true);
                 }
@@ -852,7 +862,7 @@ fn fork_lanes_in<'scope, 'env>(scope: Option<&'scope std::thread::Scope<'scope, 
                 std::panic::resume_unwind(panic);
             }
             drop(thread.done);
-            drop(thread.arena);
+            leap_sys::allocator::ModuleArena::recycle(thread.arena);
             zygote.lane_ended(thread.lane);
             zygote.lane_free(thread.lane);
             std::mem::take(&mut watch[thread.lane]).kill_kernel();

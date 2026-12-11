@@ -205,7 +205,7 @@ pub(super) fn spawn<'scope, 'env>(scope: &'scope std::thread::Scope<'scope, 'env
     -> ModuleThread<'scope>
 {
     let lane = d.lane;
-    let arena = std::sync::Arc::new(leap_sys::allocator::ModuleArena::new().expect("a module arena"));
+    let arena = std::sync::Arc::new(leap_sys::allocator::ModuleArena::acquire().expect("a module arena"));
     let (done, mut done_write) = std::io::pipe().expect("a module thread's pipe");
     let in_arena = arena.clone();
     let handle = std::thread::Builder::new()

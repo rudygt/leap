@@ -11,10 +11,65 @@ use std::sync::{Arc, Once};
 /// The default capacity of a [`MapVec`].
 pub const MAPVEC_CAP: usize = 1 << 30;
 
+const MAX_POOLED_MAPS_PER_BUCKET: usize = 32;
+const MAX_POOLED_MAPS_TOTAL: usize = 256;
+const MAP_POOL_WARM_BYTES: usize = 4 * 1024 * 1024;
+const SLAB_POOL_WARM_BYTES: usize = 2 * 1024 * 1024;
+
+struct MapAllocPool {
+    buckets: Vec<((usize, usize), Vec<usize>)>,
+    total: usize,
+}
+
+static MAP_ALLOC_POOL: std::sync::Mutex<MapAllocPool> = std::sync::Mutex::new(MapAllocPool {
+    buckets: Vec::new(),
+    total: 0,
+});
+
+fn reserve_raw_bytes(bytes: usize) -> *mut libc::c_void {
+    // SAFETY: an anonymous private mapping, owned by the allocation; pages are committed when written.
+    let p = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            bytes,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            -1,
+            0,
+        )
+    };
+    assert!(p != libc::MAP_FAILED, "reserving a mapped array");
+    p
+}
+
+fn unmap_raw_bytes(ptr: *mut libc::c_void, bytes: usize) {
+    // SAFETY: `ptr` was allocated by `libc::mmap` with length `bytes` and is uniquely owned here.
+    unsafe {
+        libc::munmap(ptr, bytes);
+    }
+}
+
+/// Unmap every pooled anonymous [`MapAllocation`] (called at build end so process mappings stay flat).
+pub fn drain_map_allocation_pool() {
+    let drained = {
+        let _host = crate::allocator::enter_process_heap();
+        let mut pool = MAP_ALLOC_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.total = 0;
+        std::mem::take(&mut pool.buckets)
+    };
+    for ((bytes, _tag), ptrs) in drained {
+        for ptr in ptrs {
+            unmap_raw_bytes(ptr as *mut libc::c_void, bytes);
+        }
+    }
+}
+
 struct MapAllocation<T: Copy> {
     ptr: *mut T,
     bytes: usize,
     file: Option<memmap2::Mmap>,
+    pooled: bool,
+    pool_tag: usize,
 }
 
 // SAFETY: owning a reservation confers no access. An array or slab writes its own cells,
@@ -25,10 +80,33 @@ unsafe impl<T: Copy + Sync> Sync for MapAllocation<T> {}
 impl<T: Copy> Drop for MapAllocation<T> {
     fn drop(&mut self) {
         if self.bytes > 0 {
-            // SAFETY: `self.ptr` was allocated by `libc::mmap` with length `self.bytes` and is uniquely owned here.
-            unsafe {
-                libc::munmap(self.ptr.cast(), self.bytes);
+            if self.pooled && self.file.is_none() {
+                let mut returned = false;
+                {
+                    let _host = crate::allocator::enter_process_heap();
+                    let mut pool = MAP_ALLOC_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                    if pool.total < MAX_POOLED_MAPS_TOTAL {
+                        let key = (self.bytes, self.pool_tag);
+                        if let Some((_, v)) = pool.buckets.iter_mut().find(|(k, _)| *k == key) {
+                            if v.len() < MAX_POOLED_MAPS_PER_BUCKET {
+                                v.push(self.ptr as usize);
+                                pool.total += 1;
+                                returned = true;
+                            }
+                        } else {
+                            let mut v = Vec::with_capacity(8);
+                            v.push(self.ptr as usize);
+                            pool.buckets.push((key, v));
+                            pool.total += 1;
+                            returned = true;
+                        }
+                    }
+                }
+                if returned {
+                    return;
+                }
             }
+            unmap_raw_bytes(self.ptr.cast(), self.bytes);
         }
     }
 }
@@ -36,19 +114,28 @@ impl<T: Copy> Drop for MapAllocation<T> {
 impl<T: Copy> MapAllocation<T> {
     fn reserve(cap: usize) -> Arc<Self> {
         let bytes = cap.checked_mul(size_of::<T>()).expect("mapped array size");
-        // SAFETY: an anonymous private mapping, owned by the allocation; pages are committed when written.
-        let p = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                bytes,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-                -1,
-                0,
-            )
+        let p = reserve_raw_bytes(bytes);
+        Arc::new(Self { ptr: p.cast(), bytes, file: None, pooled: false, pool_tag: 0 })
+    }
+
+    fn reserve_pooled(cap: usize, pool_tag: usize) -> Arc<Self> {
+        let min_bytes = cap.checked_mul(size_of::<T>()).expect("mapped array size").max(4096);
+        let bytes = min_bytes.next_power_of_two();
+        let key = (bytes, pool_tag);
+        let popped = {
+            let _host = crate::allocator::enter_process_heap();
+            let mut pool = MAP_ALLOC_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let hit = pool.buckets.iter_mut().find(|(k, _)| *k == key).and_then(|(_, v)| v.pop());
+            if hit.is_some() {
+                pool.total -= 1;
+            }
+            hit
         };
-        assert!(p != libc::MAP_FAILED, "reserving a mapped array");
-        Arc::new(Self { ptr: p.cast(), bytes, file: None })
+        let p = match popped {
+            Some(addr) => addr as *mut libc::c_void,
+            None => reserve_raw_bytes(bytes),
+        };
+        Arc::new(Self { ptr: p.cast(), bytes, file: None, pooled: true, pool_tag })
     }
 
     fn map_file(&self, file: &File, cap: usize) -> usize
@@ -140,7 +227,7 @@ pub struct MapPrefix<T: Copy> {
 
 impl<T: Copy> MapPrefix<T> {
     pub fn from_static(xs: &'static [T]) -> Self {
-        let mapping = Arc::new(MapAllocation { ptr: xs.as_ptr().cast_mut(), bytes: 0, file: None });
+        let mapping = Arc::new(MapAllocation { ptr: xs.as_ptr().cast_mut(), bytes: 0, file: None, pooled: false, pool_tag: 0 });
         Self { mapping, len: xs.len() }
     }
 
@@ -152,7 +239,7 @@ impl<T: Copy> MapPrefix<T> {
         let len = prefix.unwrap_or(slice.len());
         assert!(len <= slice.len(), "snapshot slice prefix {len} exceeds {}", slice.len());
         let ptr = slice.as_ptr().cast_mut();
-        let mapping = Arc::new(MapAllocation { ptr, bytes: 0, file: Some(image) });
+        let mapping = Arc::new(MapAllocation { ptr, bytes: 0, file: Some(image), pooled: false, pool_tag: 0 });
         Self { mapping, len }
     }
 
@@ -529,7 +616,7 @@ impl<T: Copy + 'static, const CAP: usize> MapVec<T, CAP> {
     pub fn view(sealed: &'static Self) -> Self {
         assert!(sealed.zygote.is_none() && sealed.sealed_pub.is_none(), "a view of a lane's array");
         let len = sealed.len.get();
-        let own = MapAllocation::reserve(CAP.saturating_sub(len).max(1));
+        let own = MapAllocation::reserve_pooled(CAP.saturating_sub(len).max(1), 0);
         let ptr = own.ptr;
         let sealed_chunks = crate::generation::sealed_ref(&sealed.pub_chunks);
         // The `Arc` clones below write the mappings' counts: atomic, to become `&'static` borrows with the read-only base.
@@ -790,6 +877,18 @@ impl<T: Copy + 'static, const CAP: usize> MapVec<T, CAP> {
     }
 }
 
+impl<T: Copy + 'static, const CAP: usize> Drop for MapVec<T, CAP> {
+    fn drop(&mut self) {
+        if self.mapping.pooled {
+            let own_len = self.len.get().saturating_sub(self.zygote_len);
+            let written_bytes = own_len.saturating_mul(size_of::<T>());
+            if written_bytes > MAP_POOL_WARM_BYTES {
+                self.mapping.release_pages(MAP_POOL_WARM_BYTES, written_bytes);
+            }
+        }
+    }
+}
+
 impl<T: Copy + 'static, const CAP: usize> Default for MapVec<T, CAP> {
     fn default() -> Self {
         let mapping = MapAllocation::reserve(CAP);
@@ -862,6 +961,23 @@ impl<T: Copy + 'static, const LOCAL_CAP: usize> PersistedSlab<T, LOCAL_CAP> {
     #[inline(always)]
     pub fn as_slice(&self) -> &[T] {
         self.mapping.slice(LOCAL_CAP, self.len)
+    }
+}
+
+impl<T: Copy + 'static, const LOCAL_CAP: usize> Drop for Slab<T, LOCAL_CAP> {
+    fn drop(&mut self) {
+        if self.mapping.pooled {
+            let local_bytes = self.len.saturating_mul(size_of::<T>());
+            if local_bytes > SLAB_POOL_WARM_BYTES {
+                self.mapping.release_pages(SLAB_POOL_WARM_BYTES, local_bytes);
+            }
+            let own_plen = self.plen.get().saturating_sub(self.zygote_plen);
+            let pers_bytes = own_plen.saturating_mul(size_of::<T>());
+            if pers_bytes > SLAB_POOL_WARM_BYTES {
+                let pers_off = LOCAL_CAP.saturating_mul(size_of::<T>());
+                self.mapping.release_pages(pers_off + SLAB_POOL_WARM_BYTES, pers_off + pers_bytes);
+            }
+        }
     }
 }
 
@@ -959,7 +1075,10 @@ impl<T: Copy + 'static, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         assert!(sealed.zygote_mapping.is_none() && sealed.sealed_pub.is_none(), "a view of a lane's slab");
         let plen = sealed.plen.get();
         let own_pcap = sealed.persistent_capacity.saturating_sub(plen).max(1);
-        let mapping = MapAllocation::reserve(LOCAL_CAP.checked_add(own_pcap).expect("slab view capacity overflow"));
+        let mapping = MapAllocation::reserve_pooled(
+            LOCAL_CAP.checked_add(own_pcap).expect("slab view capacity overflow"),
+            LOCAL_CAP.checked_mul(size_of::<T>()).expect("slab local byte offset"),
+        );
         let ptr = mapping.ptr;
         if sealed.len > 0 {
             // A zygote's local entries are in its private heap: those of the checkpoint are in the base mapping.

@@ -7,6 +7,8 @@ use rustc_hash::FxHashMap;
 pub(super) struct SealedMap<K: 'static, V: 'static> {
     /// What the zygote held at `freeze_base`.
     base: FxHashMap<K, V>,
+    /// In a module thread view, read-only borrow of the publisher's frozen `base`.
+    sealed_base: Option<&'static FxHashMap<K, V>>,
     /// At most 3 inline published tiers, largest-first: `[big, mid, small]`.
     pub_big: Option<&'static FxHashMap<K, V>>,
     pub_mid: Option<&'static FxHashMap<K, V>>,
@@ -15,6 +17,8 @@ pub(super) struct SealedMap<K: 'static, V: 'static> {
     shadowed: bool,
     /// In a forked lane, the zygote's additions not yet sealed when it forked.
     zygote: FxHashMap<K, V>,
+    /// In a module thread view, read-only borrow of the publisher's `own` at dispatch.
+    sealed_zygote: Option<&'static FxHashMap<K, V>>,
     /// The additions since the last seal (the zygote's) or since the fork (a lane's).
     own: FxHashMap<K, V>,
     epoch: u64,
@@ -24,11 +28,13 @@ impl<K: 'static, V: 'static> Default for SealedMap<K, V> {
     fn default() -> Self {
         Self {
             base: FxHashMap::default(),
+            sealed_base: None,
             pub_big: None,
             pub_mid: None,
             pub_small: None,
             shadowed: false,
             zygote: FxHashMap::default(),
+            sealed_zygote: None,
             own: FxHashMap::default(),
             epoch: 0,
         }
@@ -72,20 +78,32 @@ impl<K: Copy + Eq + std::hash::Hash + 'static, V: Copy + 'static> SealedMap<K, V
         self.layers_newest_first().all(FxHashMap::is_empty)
     }
 
+    #[inline(always)]
+    fn base_ref(&self) -> &FxHashMap<K, V> {
+        self.sealed_base.unwrap_or(&self.base)
+    }
+
+    #[inline(always)]
+    fn zygote_ref(&self) -> &FxHashMap<K, V> {
+        self.sealed_zygote.unwrap_or(&self.zygote)
+    }
+
     /// The layers, the newest first: a key's value is its value in the first layer that has it.
     pub(super) fn layers_newest_first(&self) -> impl Iterator<Item = &FxHashMap<K, V>> {
-        [&self.own, &self.zygote]
+        [&self.own, self.zygote_ref()]
             .into_iter()
             .chain(self.pub_small.into_iter())
             .chain(self.pub_mid.into_iter())
             .chain(self.pub_big.into_iter())
-            .chain([&self.base])
+            .chain([self.base_ref()])
     }
 
     #[inline(always)]
     pub(super) fn get(&self, key: &K) -> Option<V> {
+        let base = self.base_ref();
+        let zygote = self.zygote_ref();
         if !self.shadowed {
-            if !self.base.is_empty() && let Some(&v) = self.base.get(key) {
+            if !base.is_empty() && let Some(&v) = base.get(key) {
                 return Some(v);
             }
             if let Some(m) = self.pub_big && let Some(&v) = m.get(key) {
@@ -97,7 +115,7 @@ impl<K: Copy + Eq + std::hash::Hash + 'static, V: Copy + 'static> SealedMap<K, V
             if let Some(m) = self.pub_small && let Some(&v) = m.get(key) {
                 return Some(v);
             }
-            if !self.zygote.is_empty() && let Some(&v) = self.zygote.get(key) {
+            if !zygote.is_empty() && let Some(&v) = zygote.get(key) {
                 return Some(v);
             }
             if !self.own.is_empty() {
@@ -108,7 +126,7 @@ impl<K: Copy + Eq + std::hash::Hash + 'static, V: Copy + 'static> SealedMap<K, V
         if !self.own.is_empty() && let Some(&v) = self.own.get(key) {
             return Some(v);
         }
-        if !self.zygote.is_empty() && let Some(&v) = self.zygote.get(key) {
+        if !zygote.is_empty() && let Some(&v) = zygote.get(key) {
             return Some(v);
         }
         if let Some(m) = self.pub_small && let Some(&v) = m.get(key) {
@@ -120,17 +138,19 @@ impl<K: Copy + Eq + std::hash::Hash + 'static, V: Copy + 'static> SealedMap<K, V
         if let Some(m) = self.pub_big && let Some(&v) = m.get(key) {
             return Some(v);
         }
-        self.base.get(key).copied()
+        base.get(key).copied()
     }
 
     pub(super) fn insert(&mut self, key: K, value: V) {
         self.seal_epoch();
+        let base = self.base_ref();
+        let zygote = self.zygote_ref();
         if !self.shadowed
-            && ((!self.base.is_empty() && self.base.contains_key(&key))
+            && ((!base.is_empty() && base.contains_key(&key))
                 || self.pub_big.is_some_and(|m| m.contains_key(&key))
                 || self.pub_mid.is_some_and(|m| m.contains_key(&key))
                 || self.pub_small.is_some_and(|m| m.contains_key(&key))
-                || (!self.zygote.is_empty() && self.zygote.contains_key(&key)))
+                || (!zygote.is_empty() && zygote.contains_key(&key)))
         {
             self.shadowed = true;
         }
@@ -159,14 +179,16 @@ impl<K: Copy + Eq + std::hash::Hash + 'static, V: Copy + 'static> SealedMap<K, V
     /// The sealed map's tiers, with its additions since its last seal as this map's inherited ones.
     #[allow(dead_code)]
     pub(super) fn view(sealed: &'static Self) -> Self {
-        assert!(sealed.zygote.is_empty(), "a module's map over another's");
+        assert!(sealed.zygote.is_empty() && sealed.sealed_zygote.is_none(), "a module's map over another's");
         Self {
-            base: sealed.base.clone(),
+            base: FxHashMap::default(),
+            sealed_base: Some(sealed.sealed_base.unwrap_or(&sealed.base)),
             pub_big: sealed.pub_big,
             pub_mid: sealed.pub_mid,
             pub_small: sealed.pub_small,
             shadowed: sealed.shadowed,
-            zygote: sealed.own.clone(),
+            zygote: FxHashMap::default(),
+            sealed_zygote: (!sealed.own.is_empty()).then_some(&sealed.own),
             own: FxHashMap::default(),
             epoch: 0,
         }

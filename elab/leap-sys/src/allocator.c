@@ -1297,7 +1297,7 @@ static void seal_sub_4k(uintptr_t* cursor, uintptr_t* committed, uintptr_t* seal
     if (*cursor != *sealed) {
         uintptr_t aligned = (*cursor + 4095ULL) & ~4095ULL;
         if (aligned > limit) aligned = limit;
-        if (*committed > aligned) {
+        if (!pub_pages_held && *committed > aligned) {
             (void)mprotect((void*)aligned, *committed - aligned, PROT_NONE);
             *committed = aligned;
         }
@@ -1320,9 +1320,9 @@ static void pub_drain_reclaimable(SlabState* st, bool force) {
     if (st == NULL || pub_base == 0) return;
     uint64_t oldest = pub_shared_addr_space ? pub_load_oldest_reader_epoch() : UINT64_MAX;
     // In threaded mode, batch reclamation to avoid cross-CPU TLB shootdown IPIs on every dispatch
-    // for tiny 4 KiB retirements; still drain whenever quiescent, >= 8 MiB pending, or every 16 seals.
+    // for tiny 4 KiB retirements; still drain whenever quiescent, >= 16 MiB pending, or every 32 seals.
     if (pub_shared_addr_space && !force && oldest != UINT64_MAX
-        && st->pending_reclaim_bytes < (8ULL << 20) && (st->publish_epoch & 15ULL) != 0) {
+        && st->pending_reclaim_bytes < (16ULL << 20) && (st->publish_epoch & 31ULL) != 0) {
         return;
     }
     // 1. Drain deferred `pub_ded` ranges whose retire_epoch < oldest.
@@ -1381,13 +1381,15 @@ static void pub_drain_reclaimable(SlabState* st, bool force) {
             new_pn++;
         }
         if (new_pn > st->eph_prot_none_pg) {
-            uintptr_t lo = pub_eph_base + ((uintptr_t)st->eph_prot_none_pg << 12);
-            size_t len = (new_pn - st->eph_prot_none_pg) << 12;
-            leap_ww_retire_range(lo, len);
-            if (mprotect((void*)lo, len, PROT_NONE) != 0) {
-                fprintf(stderr, "leap: pub_eph mprotect(PROT_NONE, 0x%zx, %zu) failed: %s\n",
-                        (size_t)lo, len, strerror(errno));
-                abort();
+            if (!pub_pages_held || st->debug_ret_prot_none) {
+                uintptr_t lo = pub_eph_base + ((uintptr_t)st->eph_prot_none_pg << 12);
+                size_t len = (new_pn - st->eph_prot_none_pg) << 12;
+                leap_ww_retire_range(lo, len);
+                if (mprotect((void*)lo, len, PROT_NONE) != 0) {
+                    fprintf(stderr, "leap: pub_eph mprotect(PROT_NONE, 0x%zx, %zu) failed: %s\n",
+                            (size_t)lo, len, strerror(errno));
+                    abort();
+                }
             }
             st->eph_prot_none_pg = new_pn;
         }
@@ -1400,11 +1402,13 @@ static void pub_drain_reclaimable(SlabState* st, bool force) {
             if (!pub_shared_addr_space || b.retire_epoch < oldest) {
                 size_t len = (size_t)(b.hi - b.lo);
                 pub_release_pages_raw(b.lo, len);
-                leap_ww_retire_range(b.lo, len);
-                if (mprotect((void*)b.lo, len, PROT_NONE) != 0) {
-                    fprintf(stderr, "leap: pub bulk mprotect(PROT_NONE, 0x%zx, %zu) failed: %s\n",
-                            (size_t)b.lo, len, strerror(errno));
-                    abort();
+                if (!pub_pages_held || st->debug_ret_prot_none) {
+                    leap_ww_retire_range(b.lo, len);
+                    if (mprotect((void*)b.lo, len, PROT_NONE) != 0) {
+                        fprintf(stderr, "leap: pub bulk mprotect(PROT_NONE, 0x%zx, %zu) failed: %s\n",
+                                (size_t)b.lo, len, strerror(errno));
+                        abort();
+                    }
                 }
                 uintptr_t* rel = b.kind == 0 ? &st->pub_simp_released_to
                     : (b.kind == 1 ? &st->pub_inst_released_to : &st->pub_views_released_to);
@@ -1437,7 +1441,7 @@ void leap_allocator_seal_publish_for_fork(void) {
         uintptr_t aligned = (st->pub_cursor + 4095ULL) & ~4095ULL;
         if (aligned > pub_ded_base) aligned = pub_ded_base;
         st->pub_seal_slack_bytes += (aligned - st->pub_cursor);
-        if (st->pub_committed > aligned) {
+        if (!pub_pages_held && st->pub_committed > aligned) {
             (void)mprotect((void*)aligned, st->pub_committed - aligned, PROT_NONE);
             st->pub_committed = aligned;
         }
@@ -1488,11 +1492,13 @@ static void pub_release_bulk_sub(
     size_t len = (size_t)(aligned - lo);
     if (pub_can_release_epoch(st->publish_epoch)) {
         pub_release_pages_raw(lo, len);
-        leap_ww_retire_range(lo, len);
-        if (mprotect((void*)lo, len, PROT_NONE) != 0) {
-            fprintf(stderr, "leap: pub bulk mprotect(PROT_NONE, 0x%zx, %zu) failed: %s\n",
-                    (size_t)lo, len, strerror(errno));
-            abort();
+        if (!pub_pages_held || st->debug_ret_prot_none) {
+            leap_ww_retire_range(lo, len);
+            if (mprotect((void*)lo, len, PROT_NONE) != 0) {
+                fprintf(stderr, "leap: pub bulk mprotect(PROT_NONE, 0x%zx, %zu) failed: %s\n",
+                        (size_t)lo, len, strerror(errno));
+                abort();
+            }
         }
         *released_to = aligned;
         *queued_to = aligned;
@@ -1862,6 +1868,32 @@ void leap_allocator_module_arena_set_mt(uintptr_t base) {
 void leap_allocator_module_arena_leave(void) {
     tls_arena_base = 0;
     tls_arena_end = 0;
+}
+
+// Reset a module arena no thread is in any more for reuse by the next module:
+// keeps a 16 MiB warm data prefix to avoid `mmap`/`munmap` TLB shootdowns and minor page faults,
+// and releases any excess pages beyond 16 MiB via `MADV_DONTNEED`.
+void leap_allocator_module_arena_reset(uintptr_t base, uintptr_t end) {
+    SlabState* st = (SlabState*)base;
+    uintptr_t old_cursor = st->cursor;
+    uintptr_t data_start = base + SLAB_STATE_BYTES;
+    size_t end_idx = old_cursor > data_start
+        ? (size_t)(((old_cursor - base) + SLAB_CHUNK_MASK) >> 16)
+        : 48u;
+    if (end_idx > SLAB_MAX_CHUNKS) end_idx = SLAB_MAX_CHUNKS;
+    pthread_mutex_destroy(&st->lock);
+    memset(st, 0, offsetof(SlabState, chunk_tag));
+    if (end_idx > 48u) {
+        memset(&st->chunk_tag[48], 0, end_idx - 48u);
+        memset(&st->chunk_meta[48], 0, (end_idx - 48u) * sizeof(SmallChunkMeta));
+    }
+    pthread_mutex_init(&st->lock, NULL);
+    st->cursor = data_start;
+    uintptr_t warm_end = data_start + (16ULL << 20);
+    if (old_cursor > warm_end) {
+        uintptr_t hi = old_cursor > end ? end : old_cursor;
+        (void)madvise((void*)warm_end, hi - warm_end, MADV_DONTNEED);
+    }
 }
 
 // Unmap a module arena no thread is in any more.
