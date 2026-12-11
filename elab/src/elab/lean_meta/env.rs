@@ -1719,6 +1719,7 @@ impl Exts {
         };
         std::mem::forget((old_imp_states, old_find_memo));
         self.imported_consts.freeze_base();
+        self.retired_forms.freeze_base();
         self.ir_owners.freeze_base();
         self.imported_modules.freeze_base();
         self.build_data.freeze_base();
@@ -1753,6 +1754,7 @@ impl Exts {
         let old_find_memo = std::mem::take(&mut self.find_memo);
         std::mem::forget((old_imp_states, old_find_memo));
         self.imported_consts.layer_for_lane();
+        self.retired_forms.layer_for_lane();
         self.ir_owners.layer_for_lane();
         self.imported_modules.layer_for_lane();
         self.build_data.layer_for_lane();
