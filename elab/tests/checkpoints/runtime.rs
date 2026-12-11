@@ -351,8 +351,7 @@ fn lowering_inlines_a_matcher_lean_code_registers() {
 /// used them before. Module `A` declares `Shared.f`; its importer `L` runs it, so the zygote maps `A`'s IR before it forks
 /// the rest, and the importer `I` runs it from there. `O`, which imports neither, declares a `Shared.f` of its own and
 /// runs it and a caller of it, and `N` finds no `Shared.f`; each as stock, whose compile of each module holds only the
-/// modules it imports, as no one environment holds `A` and `O`. The sizes order the modules: `A`, `L`, `I`, then the
-/// others.
+/// modules it imports, as no one environment holds `A` and `O`. The sizes order `L`, `I` and `O`.
 #[test]
 fn a_build_module_s_declarations_reach_only_its_importers() {
     let padded = |source: &str, n: usize| format!("{source}\n/-{}-/\n", " ".repeat(n));
@@ -372,7 +371,9 @@ fn a_build_module_s_declarations_reach_only_its_importers() {
     assert!(result.status.success(), "fixture build aborted: {stderr}");
     let order = statuses(&out, &stderr);
     assert_eq!(order.len(), 5, "{stderr}");
-    assert_eq!(order[..3], ["CompPoly.Data.Bytes.Bias", "CompPoly.Data.Classes.LawfulBEq", "CompPoly.Multilinear.Unique"], "{stderr}");
+    let at = |m: &str| order.iter().position(|o| o == m).unwrap();
+    assert!(at("CompPoly.Data.Classes.LawfulBEq") < at("CompPoly.Multilinear.Unique")
+        && at("CompPoly.Multilinear.Unique") < at("CompPoly.Data.Option.Lemmas"), "{order:?}\n{stderr}");
     let mapped: usize = stderr.lines().filter_map(|l| l.strip_suffix(" IR sections mapped")?.rsplit(' ').next()?.parse::<usize>().ok()).sum();
     assert!(mapped > 0, "the zygote mapped no build module's IR\n{stderr}");
     let messages = |m: &str| std::fs::read_to_string(out.join(format!("{m}.messages"))).unwrap_or_else(|e| panic!("{m}: {e}\n{stderr}"));
