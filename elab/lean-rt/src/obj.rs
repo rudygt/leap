@@ -3419,9 +3419,13 @@ unsafe fn destroy(mut o: O) {
                     if size > 0 && size <= SMALL {
                         #[cfg(not(any(feature = "rc-check", feature = "heap-check")))]
                         {
-                            let c = (size + 7) >> 3;
-                            *(o as *mut *mut u8) = free.heads[c];
-                            free.heads[c] = o as *mut u8;
+                            let routing = leap_sys::allocator::zygote_routing();
+                            if !routing || leap_sys::allocator::is_priv_ptr(o as *const u8) {
+                                let c = (size + 7) >> 3;
+                                let heads = if routing { &mut free.priv_heads } else { &mut free.heads };
+                                *(o as *mut *mut u8) = heads[c];
+                                heads[c] = o as *mut u8;
+                            }
                             if !next.is_null() {
                                 o = next;
                                 continue;

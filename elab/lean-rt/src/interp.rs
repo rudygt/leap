@@ -3435,18 +3435,13 @@ impl<H: Host> Rt<H> {
         if ret_obj && v != 0 && v & 1 == 0 {
             // SAFETY: the constant's non-scalar object value, owned until marked persistent below.
             let obj = unsafe { Obj::from_word(v) };
-            let v0_priv = leap_sys::allocator::is_priv_ptr(obj.borrow().addr() as *const u8);
-            let v0_tag = obj.borrow().tag();
-            let mut copy_ok = None;
-            let obj = if routing && v0_priv {
+            let obj = if routing && leap_sys::allocator::is_priv_ptr(obj.borrow().addr() as *const u8) {
                 match crate::obj::copy_priv_to_shared(obj.borrow()) {
                     Some(copied) => {
-                        copy_ok = Some(true);
                         drop(obj);
                         copied
                     }
                     None => {
-                        copy_ok = Some(false);
                         drop(obj);
                         let _shared = leap_sys::allocator::enter_zygote_shared();
                         let raw = if let Some(n) = self.fns[f as usize].native && !self.trace {
@@ -3462,22 +3457,12 @@ impl<H: Host> Rt<H> {
             } else {
                 obj
             };
-            let v1_priv = leap_sys::allocator::is_priv_ptr(obj.borrow().addr() as *const u8);
-            let v1_tag = obj.borrow().tag();
             let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             let obj = if self.host.can_hold_local_handles() && !obj.borrow().is_persistent() {
                 H::retain_cell_value(self, obj.borrow(), bx(0) as usize)?
             } else {
                 obj
             };
-            let v2_priv = leap_sys::allocator::is_priv_ptr(obj.borrow().addr() as *const u8);
-            assert!(
-                !routing || !v2_priv,
-                "compute_constant({}) stored priv_arena object {:#x} (use_priv={use_priv}, v0_priv={v0_priv}, v0_tag={v0_tag}, copy_ok={copy_ok:?}, v1_priv={v1_priv}, v1_tag={v1_tag}, v2_priv={v2_priv}, mode={})",
-                self.fns[f as usize].name.to_string(),
-                obj.borrow().addr(),
-                leap_sys::allocator::in_publish_mode(),
-            );
             obj.mark_persistent();
             let touched_impure = crate::obj::impure_epoch() != impure_before;
             if touched_impure && !crate::obj::global_has_impure() && !H::check_global_constant(self, obj.borrow()) {
