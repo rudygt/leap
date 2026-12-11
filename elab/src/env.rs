@@ -1569,9 +1569,12 @@ pub struct Env {
     /// The constant of each name id, `u32::MAX` for names without one: the snapshot's, mapped, then those
     /// [`Env::push`] adds.
     index: MapVec<u32>,
-    /// Post-base 4 KiB-chunked name->constant index in the zygote (`n >= zygote_index_base`), copy-on-epoch.
-    zygote_index: crate::shared::Shared<Vec<Option<crate::shared::Shared<Box<[u32; 1024]>>>>>,
+    /// Post-base 4 KiB-chunked name->constant index in the zygote (`n >= zygote_index_base`): a chunk written in an epoch
+    /// is copied once in it and frozen at the next fork (`zygote_index_dirty`), the directory only appended to.
+    zygote_index: crate::shared::AppendVec<Option<crate::shared::Shared<Box<[u32; 1024]>>>>,
     zygote_index_base: usize,
+    /// The zygote's index chunks written since the last fork, in its private heap.
+    zygote_index_dirty: Vec<usize>,
     index_base: Arc<IndexBase>,
     /// The functions defined by well-founded recursion, outside the constant index.
     pub wf: crate::shared::Shared<rustc_hash::FxHashMap<Name, WfEqnInfo>>,
@@ -1627,7 +1630,7 @@ impl Env {
         }
         let index_base = Arc::new(IndexBase::Constants(consts.len()));
         Env { imported: Arc::default(), consts: consts.into_iter().collect(), mapped: Default::default(), frozen_mapped: 0, index,
-            zygote_index: Default::default(), zygote_index_base: usize::MAX, index_base,
+            zygote_index: Default::default(), zygote_index_base: usize::MAX, zygote_index_dirty: Vec::new(), index_base,
             wf: Default::default(), structural: Default::default(), wf_lazy: Default::default(),
             structural_lazy: Default::default(), lane_decoded: None, lane_memos: None, lane_wf: None, lane_structural: None,
             lane_index_overrides: Default::default(),
@@ -1648,11 +1651,7 @@ impl Env {
         self.structural.freeze();
         self.wf_lazy.freeze();
         self.structural_lazy.freeze();
-        if let Some(vec) = self.zygote_index.unique_mut() {
-            for slot in vec.iter_mut().flatten() {
-                slot.freeze();
-            }
-        }
+        self.freeze_index_chunks();
         self.zygote_index.freeze();
         self.lane_index_overrides.freeze();
         self.repeated.freeze_values(|v| v.freeze());
@@ -1670,18 +1669,26 @@ impl Env {
             self.mapped[i].freeze();
         }
         self.frozen_mapped = self.mapped.len();
-        if !self.zygote_index.is_frozen() {
-            self.zygote_index.freeze_with(|vec| {
-                for slot in vec.iter_mut().flatten() {
-                    if !slot.is_frozen() {
-                        slot.freeze();
-                    }
-                }
-            });
-        }
+        self.freeze_index_chunks();
         self.lane_index_overrides.layer_for_lane();
         self.repeated.layer_for_publish_values(|v| v.layer_for_lane());
         self.kernel_only.layer_for_lane();
+    }
+
+    /// Freeze the index chunks the zygote wrote since the last fork.
+    fn freeze_index_chunks(&mut self) {
+        let dirty = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            std::mem::take(&mut self.zygote_index_dirty)
+        };
+        for c in dirty {
+            if let Some(Some(chunk)) = self.zygote_index.get(c)
+                && !chunk.is_frozen()
+                && let Some(Some(chunk)) = self.zygote_index.get_mut(c)
+            {
+                chunk.freeze();
+            }
+        }
     }
 
     #[inline]
@@ -1712,10 +1719,15 @@ impl Env {
             } else {
                 let off = n - self.zygote_index_base;
                 let c = off >> 10;
-                if c >= self.zygote_index.len() {
-                    self.zygote_index.resize_with(c + 1, || None);
+                while self.zygote_index.len() <= c {
+                    self.zygote_index.push(None);
                 }
-                let chunk = self.zygote_index[c].get_or_insert_with(|| crate::shared::Shared::from(Box::new([u32::MAX; 1024])));
+                let slot = self.zygote_index.get_mut(c).expect("an index chunk slot");
+                if slot.as_ref().is_none_or(|chunk| chunk.is_frozen()) {
+                    let _priv = leap_sys::allocator::enter_zygote_private();
+                    self.zygote_index_dirty.push(c);
+                }
+                let chunk = slot.get_or_insert_with(|| crate::shared::Shared::from(Box::new([u32::MAX; 1024])));
                 chunk[off & 1023] = value;
             }
             return;
@@ -1754,7 +1766,8 @@ impl Env {
         self.kernel_only.layer_for_lane();
         let fresh_idx_ov = self.lane_index_overrides.clone();
         let old_idx_ov = std::mem::replace(&mut self.lane_index_overrides, fresh_idx_ov);
-        self.zygote_index.freeze_in_lane();
+        self.zygote_index.layer_for_lane();
+        std::mem::forget(std::mem::take(&mut self.zygote_index_dirty));
         self.lane_index_overrides.freeze_in_lane();
         let (old_lw, old_ld, old_lm, old_lwf, old_lst) = {
             let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
@@ -2874,7 +2887,7 @@ pub fn load_in(dir: &Path, artifacts_dir: Option<&Path>) -> (Store, Env, u64) {
         (Arc::new(ImportedConstants::read(const_records(dir))), Default::default(), Default::default(), Default::default())
     };
     let env = Env { imported, consts: LocalConstants::default(),
-        mapped, frozen_mapped: 0, index, zygote_index: Default::default(), zygote_index_base: usize::MAX,
+        mapped, frozen_mapped: 0, index, zygote_index: Default::default(), zygote_index_base: usize::MAX, zygote_index_dirty: Vec::new(),
         index_base: Arc::new(IndexBase::File(index_file)), wf: read_wf(dir).expect("wf.bin").into(),
         structural: read_structural(dir).expect("structural.bin").into(), wf_lazy,
         structural_lazy, lane_decoded: None, lane_memos: None, lane_wf: None, lane_structural: None, lane_index_overrides: Default::default(), revisions: MapVec::default(),
