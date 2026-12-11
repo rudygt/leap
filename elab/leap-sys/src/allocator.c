@@ -368,6 +368,9 @@ void leap_allocator_prepare_publish_arena(void) {
         if (rlo + req > hi) {
             (void)munmap((void*)hi, (rlo + req) - hi);
         }
+        // Huge pages: a fork copies one page-table entry per 2 MiB of the arena rather than 512, so fork time does not
+        // grow with what the zygote has published.
+        (void)madvise((void*)lo, sizes[i], MADV_HUGEPAGE);
         pub_base = lo;
         pub_end = hi;
         if (priv_base != 0) {
@@ -480,7 +483,8 @@ void* leap_allocator_pub_alloc(size_t size, size_t align) {
         abort();
     }
     if (next > st->pub_committed) {
-        const uintptr_t chunk = 64ULL * 1024;
+        // Committed in whole huge pages, which first touch then maps as such.
+        const uintptr_t chunk = 2ULL * 1024 * 1024;
         uintptr_t target = (next + chunk - 1) & ~(chunk - 1);
         if (target > pub_end) target = pub_end;
         if (mprotect((void*)st->pub_committed, target - st->pub_committed, PROT_READ | PROT_WRITE) != 0) {
