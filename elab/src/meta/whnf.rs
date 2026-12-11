@@ -2089,6 +2089,47 @@ impl Meta {
         self.hb = saved;
     }
 
+    /// The running command's heartbeats already spent and its `maxHeartbeats * 1000` limit, for an offloaded compile.
+    pub fn compile_heartbeat_budget(&mut self) -> (u64, u64) {
+        let spent = self.heartbeats().saturating_sub(self.hb.core_init);
+        let max = self.opts.max_heartbeats.saturating_mul(1000);
+        (spent, max)
+    }
+
+    /// Enter a compiler worker job's heartbeat budget: the command already spent `spent` of `max`. Returns the
+    /// worker's baseline count to subtract once the compile ends.
+    pub fn enter_compile_heartbeats(&mut self, spent: u64, max: u64) -> u64 {
+        let now = self.heartbeats();
+        let base = now.max(spent);
+        if base > now {
+            self.set_heartbeats(base);
+        }
+        crate::core::Core::replace_core_budget(self, (base - spent, max));
+        base
+    }
+
+    /// Deterministic heartbeats spent on the compiler worker since `base`.
+    pub fn leave_compile_heartbeats(&mut self, base: u64) -> u64 {
+        self.heartbeats().saturating_sub(base)
+    }
+
+    /// Charge `delta` accepted heartbeats from an offloaded compile onto the command thread. When the job belonged
+    /// to an earlier command (`!same_command`), advance the current command's budget origin alongside the counter so
+    /// the later command is not penalized for an earlier command's compile.
+    pub fn charge_compile_heartbeats(&mut self, delta: u64, same_command: bool) {
+        if delta == 0 {
+            return;
+        }
+        let now = self.heartbeats();
+        self.set_heartbeats(now.saturating_add(delta));
+        if !same_command {
+            self.hb.core_init = self.hb.core_init.saturating_add(delta);
+            if let Some(synth) = &mut self.hb.synth_init {
+                *synth = synth.saturating_add(delta);
+            }
+        }
+    }
+
     /// Whether a heartbeat budget is spent, recording which.
     /// `checkMaxHeartbeats`: the core budget, which nested checks (`checkSystem` in whnf, isDefEq, …) read.
     fn over_heartbeats(&mut self) -> bool {

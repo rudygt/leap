@@ -170,6 +170,8 @@ impl Seed {
         phase("imports", &mut phases);
         let name = super::driver::enter_module(&mut cx, &self.names[self.k]);
         cx.e.new_file(name, self.module_flags[self.k]);
+        cx.e.file_text = std::rc::Rc::from(self.text.as_str());
+        cx.e.file_lines = crate::parse::engine::line_starts(&self.text);
         let file = self.file.to_string_lossy().into_owned();
         crate::elab::lean_meta::begin_module(&mut cx.e, &file, &self.text, self.settings.as_deref())?;
         phase("module", &mut phases);

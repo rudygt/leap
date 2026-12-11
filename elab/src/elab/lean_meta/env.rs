@@ -13811,3 +13811,180 @@ pub(in crate::elab::lean_meta) fn invalidate_behind_spliced<C: Core>(rt: &mut Rt
     }
 }
 
+
+/// Structural BLAKE3 digest of a persistent extension's live state and its ordered export entries
+/// (`[exported, server, private]`), with native `Expr`/`Level` handles normalized via [`BranchTerms`].
+/// Used to verify exact post-commit equality between the compiler worker and the command thread.
+pub(in crate::elab::lean_meta) fn extension_post_digest<C: Core>(rt: &mut Rt<H<C>>, index: usize) -> R<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(index as u64).to_le_bytes());
+    let live = rt.host.exts.base.get(&index).cloned();
+    match live {
+        None => { hasher.update(&[0u8]); }
+        Some(s) => {
+            hasher.update(&[1u8]);
+            hash_lean_obj(rt, s.ref_handle(), &mut hasher)?;
+        }
+    }
+    let module = rt.elab().module;
+    let env_root = environment(rt, module)?;
+    let r = lean_rt::calls::pexts_ref(rt)?;
+    let pexts = r.borrow().get_owned().erase();
+    let mut found = None;
+    {
+        let pexts_ref = pexts.borrow();
+        for k in 0..pexts_ref.array_size() {
+            let p = pexts_ref.array_get(k);
+            if ext_idx(p.field(0)) == index {
+                found = Some(p.downcast::<lean::PersistentEnvExtension<Any, Any, Any>>().map_err(Trap)?.to_owned());
+                break;
+            }
+        }
+    }
+    if let Some(ext) = found {
+        hasher.update(&[2u8]);
+        let out = lean_rt::calls::export_entries_unsafe(rt, env_root.ref_handle().to_owned(), ext)?;
+        let out_ref = out.borrow();
+        for lvl in 0..3 {
+            hasher.update(&[lvl as u8]);
+            hash_lean_obj(rt, out_ref.field(lvl), &mut hasher)?;
+        }
+    } else {
+        hasher.update(&[3u8]);
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
+fn hash_lean_obj<C: Core>(rt: &mut Rt<H<C>>, root: Ref<'_>, hasher: &mut blake3::Hasher) -> R<()> {
+    if root.is_scalar() {
+        hasher.update(&[0x01]);
+        hasher.update(&(root.unbox() as u64).to_le_bytes());
+        return Ok(());
+    }
+    let mut memo: FxHashMap<usize, [u8; 32]> = FxHashMap::default();
+    let mut visiting: Vec<(Ref<'_>, bool)> = vec![(root, false)];
+    while let Some((o, ready)) = visiting.pop() {
+        if o.is_scalar() || memo.contains_key(&o.addr()) {
+            continue;
+        }
+        if !ready {
+            visiting.push((o, true));
+            match o.object_kind() {
+                lean_rt::obj::ObjKind::Ctor(_)
+                | lean_rt::obj::ObjKind::Array
+                | lean_rt::obj::ObjKind::Closure => {
+                    for child in o.children().rev() {
+                        if !child.is_scalar() && !memo.contains_key(&child.addr()) {
+                            visiting.push((child, false));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let mut sub = blake3::Hasher::new();
+        match o.object_kind() {
+            lean_rt::obj::ObjKind::Scalar => unreachable!(),
+            lean_rt::obj::ObjKind::Ctor(tag) => {
+                sub.update(&[0x10, tag]);
+                sub.update(&(o.num_objs() as u64).to_le_bytes());
+                let sc = o.scalars();
+                sub.update(&(sc.len() as u64).to_le_bytes());
+                sub.update(sc);
+                for child in o.children() {
+                    if child.is_scalar() {
+                        sub.update(&[0x01]);
+                        sub.update(&(child.unbox() as u64).to_le_bytes());
+                    } else {
+                        sub.update(&[0x02]);
+                        sub.update(memo.get(&child.addr()).expect("hashed child"));
+                    }
+                }
+            }
+            lean_rt::obj::ObjKind::Array => {
+                sub.update(&[0x11]);
+                sub.update(&(o.array_size() as u64).to_le_bytes());
+                for child in o.children() {
+                    if child.is_scalar() {
+                        sub.update(&[0x01]);
+                        sub.update(&(child.unbox() as u64).to_le_bytes());
+                    } else {
+                        sub.update(&[0x02]);
+                        sub.update(memo.get(&child.addr()).expect("hashed child"));
+                    }
+                }
+            }
+            lean_rt::obj::ObjKind::String => {
+                sub.update(&[0x12]);
+                let b = o.bytes();
+                sub.update(&(b.len() as u64).to_le_bytes());
+                sub.update(b);
+            }
+            lean_rt::obj::ObjKind::ScalarArray => {
+                sub.update(&[0x13]);
+                let (esz, b) = o.scalar_array();
+                sub.update(&(esz as u64).to_le_bytes());
+                sub.update(&(b.len() as u64).to_le_bytes());
+                sub.update(b);
+            }
+            lean_rt::obj::ObjKind::BigNum => {
+                sub.update(&[0x14]);
+                let s = o.big_number().map_or_else(String::new, |n| n.to_string());
+                sub.update(&(s.len() as u64).to_le_bytes());
+                sub.update(s.as_bytes());
+            }
+            lean_rt::obj::ObjKind::Closure => {
+                sub.update(&[0x15]);
+                let c = o.closure().expect("closure");
+                sub.update(&(c.fun_id() as u64).to_le_bytes());
+                sub.update(&(c.arity() as u64).to_le_bytes());
+                for child in o.children() {
+                    if child.is_scalar() {
+                        sub.update(&[0x01]);
+                        sub.update(&(child.unbox() as u64).to_le_bytes());
+                    } else {
+                        sub.update(&[0x02]);
+                        sub.update(memo.get(&child.addr()).expect("hashed child"));
+                    }
+                }
+            }
+            lean_rt::obj::ObjKind::External => {
+                sub.update(&[0x16]);
+                let handle_kind = o.external_word().map(|(k, _)| k & 0xff).unwrap_or(0);
+                sub.update(&(handle_kind as u64).to_le_bytes());
+                if handle_kind == super::handles::K_EXPR || handle_kind == super::handles::K_LEVEL {
+                    let (_, id) = super::handles::handle_id(o)?;
+                    let roots = if handle_kind == super::handles::K_LEVEL {
+                        crate::branch_terms::TermRoots { names: Vec::new(), levels: vec![crate::level::Level(id)], exprs: Vec::new() }
+                    } else {
+                        crate::branch_terms::TermRoots { names: Vec::new(), levels: Vec::new(), exprs: vec![crate::expr::Expr(id)] }
+                    };
+                    let packet = crate::branch_terms::BranchTerms::capture(rt.elab().m.st_ref(), &roots);
+                    let dbg = format!("{packet:?}");
+                    sub.update(&(dbg.len() as u64).to_le_bytes());
+                    sub.update(dbg.as_bytes());
+                } else {
+                    sub.update(&(o.addr() as u64).to_le_bytes());
+                }
+            }
+            other => {
+                sub.update(&[0x1f]);
+                let dbg = format!("{other:?}");
+                sub.update(dbg.as_bytes());
+            }
+        }
+        let digest = *sub.finalize().as_bytes();
+        memo.insert(o.addr(), digest);
+    }
+    if !root.is_scalar() {
+        hasher.update(&[0x02]);
+        hasher.update(memo.get(&root.addr()).expect("hashed root"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(in crate::elab::lean_meta) fn carried_snapshot<C: Core>(rt: &Rt<H<C>>) -> FxHashSet<usize> {
+    (*rt.host.exts.carried).clone()
+}
