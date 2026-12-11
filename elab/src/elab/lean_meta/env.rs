@@ -803,10 +803,12 @@ struct Binding {
     module: Name,
     epoch: usize,
     /// A new branch can reuse an installation that already belongs to another branch.
-    previous: Option<std::rc::Rc<Binding>>,
+    previous: Option<Box<Binding>>,
     /// Whether discarding the installation's last binding retracts the declaration.
     owns_installation: bool,
-    retired: std::rc::Rc<std::cell::OnceCell<[Option<State>; 2]>>,
+    /// The installation's identity among the bindings, which its copies share: the forms its constant kept when the
+    /// installation left are `Exts::retired_forms`'s under it.
+    id: u64,
     /// The installation's position in the native constant index, when it has one: a branch that adds a constant of a
     /// name another branch's binding has makes an installation of its own, chained to that binding (`previous`).
     installation: Option<u32>,
@@ -815,13 +817,13 @@ struct Binding {
 type Bindings = crate::shared::FrozenMap<u32, Binding>;
 
 impl Binding {
-    fn new(module: Name, epoch: usize, installation: Option<u32>) -> Self {
-        Self { module, epoch, previous: None, owns_installation: true, retired: Default::default(), installation }
+    fn new(module: Name, epoch: usize, installation: Option<u32>, id: u64) -> Self {
+        Self { module, epoch, previous: None, owns_installation: true, id, installation }
     }
 
     /// A binding at `epoch` of `installation`, which replaces this binding's in the environments that see it.
-    fn superseded(&self, epoch: usize, owns_installation: bool, installation: Option<u32>) -> Self {
-        Self { epoch, previous: Some(std::rc::Rc::new(self.clone())), owns_installation, retired: Default::default(), installation, ..self.clone() }
+    fn superseded(&self, epoch: usize, owns_installation: bool, installation: Option<u32>, id: u64) -> Self {
+        Self { epoch, previous: Some(Box::new(self.clone())), owns_installation, id, installation, ..self.clone() }
     }
 
     /// The newest of this binding and those it supersedes that environments at `seen` see.
@@ -834,7 +836,7 @@ impl Binding {
     }
 
     fn on_branch(&self, epoch: usize) -> Self {
-        Self { epoch, previous: Some(std::rc::Rc::new(self.clone())), ..self.clone() }
+        Self { epoch, previous: Some(Box::new(self.clone())), ..self.clone() }
     }
 
     fn before(&self, epoch: usize) -> Option<&Self> {
@@ -1291,6 +1293,11 @@ pub struct Exts {
     forwarded_exts: Option<State>,
     /// The epoch at which Lean code, or a command it elaborated natively, added each constant.
     added_at: BoundConstants,
+    /// The forms the constants of left installations kept, by binding ([`Binding::id`]): environments that hold the
+    /// binding keep its constant.
+    retired_forms: crate::shared::LaneMap<u64, [Option<State>; 2]>,
+    /// The last binding identity given ([`Exts::next_binding_id`]).
+    last_binding_id: u64,
     /// The highest constants epoch the environments of the Lean frames that finished during the running native call
     /// ended at (`Out.env`): what Lean code the native elaborator ran for its Lean caller added and kept. Each
     /// native callback and each Lean command counts afresh, and restoring an extension view brings back the view's.
@@ -1689,6 +1696,12 @@ impl Exts {
         self.added_at.map.freeze();
         self.added_at.log.freeze();
         self.epochs.freeze_for_fork();
+    }
+
+    /// A new binding's identity ([`Binding::id`]), distinct within the process.
+    fn next_binding_id(&mut self) -> u64 {
+        self.last_binding_id += 1;
+        self.last_binding_id
     }
 
     pub fn freeze_base(&mut self) {
@@ -2531,8 +2544,8 @@ fn diagnostic_auxiliary_environment<C: Core>(
                 Some(State::from(retain_value(rt, raw.ref_handle())?))
             }
         };
-        let binding = Binding::new(module, epoch, None);
-        assert!(binding.retired.set([Some(private), public]).is_ok());
+        let binding = Binding::new(module, epoch, None, rt.host.exts.next_binding_id());
+        rt.host.exts.retired_forms.insert(binding.id, [Some(private), public]);
         bindings.insert(c.name.0, binding);
     }
     let consts = constants_object_with_extra(&rt.host.exts, constants.epoch_scope, &bindings, constants.extra.clone());
@@ -3438,14 +3451,15 @@ impl Exts {
     fn enter_constants_epoch_with_ownership(&mut self, module: Name, parent: usize, names: impl IntoIterator<Item = (Name, bool, Option<u32>)>) -> usize {
         let epoch = self.epochs.enter(parent);
         for (n, owns_installation, installation) in names {
+            let id = self.next_binding_id();
             let binding = match self.added_at.get(&n.0) {
                 Some(b) if b.epoch == epoch || self.sees_epoch(parent, b.epoch) => continue,
                 // A forwarded command can publish a declaration already installed by a nested frame. Both branches
                 // refer to that installation until it is retracted.
                 Some(b) if b.installation == installation => b.on_branch(epoch),
                 // A constant of a name another branch bound: its own installation, that branch's staying for it.
-                Some(b) => b.superseded(epoch, owns_installation, installation),
-                None => Binding { owns_installation, ..Binding::new(module, epoch, installation) },
+                Some(b) => b.superseded(epoch, owns_installation, installation, id),
+                None => Binding { owns_installation, ..Binding::new(module, epoch, installation, id) },
             };
             self.added_at.insert(n.0, binding, epoch);
         }
@@ -3828,14 +3842,14 @@ pub fn supersede_bindings<C: Core>(rt: &mut Rt<H<C>>, names: &[Name]) -> R<()> {
 
 /// The installation of `n`, whose binding `binding` left: the environments that hold the binding keep its constant.
 fn retire_binding<C: Core>(rt: &mut Rt<H<C>>, n: Name, binding: &Binding) -> R<()> {
-    if std::rc::Rc::strong_count(&binding.retired) > 1 && binding.retired.get().is_none() {
+    if !rt.host.exts.retired_forms.contains_key(&binding.id) {
         let [private, public] = match binding.installation {
             Some(i) => retain_installed_constant(rt, i as usize),
             None => [constant_info(&mut rt.host, n), public_constant(&mut rt.host, n)],
         };
         if let Some(ci) = &private { super::handles::make_lasting(&mut rt.host, ci.ref_handle(), Ref::scalar(0))?; }
         if let Some(ci) = &public { super::handles::make_lasting(&mut rt.host, ci.ref_handle(), private.as_ref().map_or(Ref::scalar(0), State::ref_handle))?; }
-        let _ = binding.retired.set([private, public]);
+        rt.host.exts.retired_forms.insert(binding.id, [private, public]);
     }
     rt.host.exts.public_axioms.remove(&n.0);
     rt.host.exts.consts.remove(&n.0);
@@ -4299,7 +4313,7 @@ fn has_retired_constant<C: Core>(rt: &Rt<H<C>>, consts: Ref<'_>, n: Name, public
     let seen = realize::epoch(map.epoch_scope);
     if !map.bindings.ptr_eq(&rt.host.exts.added_at)
         && let Some(binding) = map.bindings.get(&n.0).and_then(|b| b.seen_by(&rt.host.exts.epochs, seen))
-        && let Some(forms) = binding.retired.get()
+        && let Some(forms) = rt.host.exts.retired_forms.get(&binding.id)
     {
         let m = &rt.host.elab_ref().m;
         if m.is_hidden(n) && m.find_kernel(n).is_none() { return Some(false); }
@@ -4321,7 +4335,7 @@ fn retired_constant<C: Core>(rt: &mut Rt<H<C>>, consts: Ref<'_>, n: Name, public
     let seen = realize::epoch(map.epoch_scope);
     if !map.bindings.ptr_eq(&rt.host.exts.added_at)
         && let Some(binding) = map.bindings.get(&n.0).and_then(|b| b.seen_by(&rt.host.exts.epochs, seen))
-        && let Some(forms) = binding.retired.get()
+        && let Some(forms) = rt.host.exts.retired_forms.get(&binding.id).cloned()
     {
         let m = &rt.elab().m;
         if m.is_hidden(n) && m.find_kernel(n).is_none() { return Some(None); }
@@ -13268,7 +13282,7 @@ mod import_tests {
         assert_eq!(memo.get(name_ref, &bindings, true, g), None);
         // A constants map with other bindings.
         let mut bound = bindings.clone();
-        bound.insert(x.0, Binding::new(x, 1, None));
+        bound.insert(x.0, Binding::new(x, 1, None, 1));
         assert_eq!(memo.get(name_ref, &bound, false, g), None);
         // Other bindings in force, and back to the entry's: the entry stays stale.
         let g1 = stamp(&mut memo, &m, &bound);

@@ -1516,7 +1516,7 @@ mod tests {
     fn captured_views_share_history_and_leave_derived_caches_with_the_caller() {
         let mut exts = Exts::default();
         for _ in 0..7 { exts.enter_constants_epoch(Name(2), exts.newest_epoch(), &[]); }
-        exts.added_at.insert(10, Binding::new(Name(2), 3, None), 7);
+        exts.added_at.insert(10, Binding::new(Name(2), 3, None, 1), 7);
         exts.envs.insert(1, State::from(Obj::scalar(11)));
         exts.consts.insert(2, (super::ConstVersion { kind: 2, ty: crate::expr::Expr(0), value: None }, State::from(Obj::scalar(12))));
         let found = Obj::<lean_rt::views::Name>::of_str("found");
@@ -1550,8 +1550,8 @@ mod tests {
         exts.base.insert(4, State::from(Obj::scalar(14)));
         assert!(again.base.is_empty());
         assert!(!again.is_current(&exts));
-        exts.added_at.insert(10, Binding::new(Name(2), 8, None), 8);
-        exts.added_at.insert(20, Binding::new(Name(2), 9, None), 9);
+        exts.added_at.insert(10, Binding::new(Name(2), 8, None, 1), 8);
+        exts.added_at.insert(20, Binding::new(Name(2), 9, None, 2), 9);
         assert_eq!(captured.added_at.get(&10).map(|b| b.epoch), Some(3));
         assert!(!captured.added_at.contains_key(&20));
         exts.forget_terms();
