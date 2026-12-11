@@ -40,6 +40,12 @@ pub struct Root {
 }
 
 impl RootKernels {
+    /// The sealed kernel sources, viewed; no import root or waiting kernel of the publisher's.
+    #[allow(dead_code)]
+    pub(crate) fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.roots.is_empty() && sealed.waiting.is_empty(), "import roots at the seal");
+        Self { sources: crate::kernel::worker::KernelSources::view(&sealed.sources), roots: Default::default(), waiting: Default::default() }
+    }
     /// Import root `root`, new: a kernel an earlier root of its index had (one a rollback forgot) is closed.
     pub fn add_root(&mut self, root: u32, r: Root) {
         self.waiting.remove(&Some(root));

@@ -2024,6 +2024,11 @@ impl Exprs {
         let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
         self.reseat_caches_for_layer();
     }
+    /// Panics: the sealed term tables a lane reads sit behind `RefCell`s, which a module thread may not borrow.
+    #[allow(dead_code)]
+    pub(crate) fn view(_sealed: &'static Self) -> Self {
+        unimplemented!("a view of the sealed term tables")
+    }
     pub(crate) fn layer_for_lane(&mut self) {
         assert!(self.zygote_index.is_none(), "a lane forked from a lane");
         self.nodes.layer_for_lane();

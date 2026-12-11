@@ -1851,7 +1851,7 @@ impl Modules {
     }
     /// A module thread's modules over the publisher's as sealed, with closure caches of its own.
     #[allow(dead_code)]
-    pub(crate) fn view(sealed: &'static Self) -> Self {
+    pub(crate) fn view_sealed(sealed: &'static Self) -> Self {
         use crate::shared::{AppendVec, FrozenMap, Shared};
         Self {
             current: sealed.current,

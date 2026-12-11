@@ -380,6 +380,11 @@ impl LevelStore {
         }
     }
 
+    /// Panics: the sealed level tables a lane reads sit behind `RefCell`s, which a module thread may not borrow.
+    #[allow(dead_code)]
+    pub(crate) fn view(_sealed: &'static Self) -> Self {
+        unimplemented!("a view of the sealed level tables")
+    }
     /// Freeze inherited level mappings and clone scratch tables in a forked lane.
     pub(crate) fn layer_for_lane(&mut self) {
         self.nodes.layer_for_lane();

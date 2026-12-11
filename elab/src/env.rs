@@ -291,6 +291,20 @@ impl Store {
         let r = self.fvar_root(x);
         xs.iter().rposition(|&y| self.fvar_root(y) == r)
     }
+    /// The sealed names, levels and terms, viewed; fresh traversal caches.
+    #[allow(dead_code)]
+    pub(crate) fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.fvar_alias.is_empty() && sealed.aliased_roots.is_empty(), "free variable aliases at the seal");
+        Store {
+            names: Names::view(&sealed.names),
+            lv: LevelStore::view(&sealed.lv),
+            ex: Exprs::view(&sealed.ex),
+            pool: Default::default(),
+            fvar_alias: Default::default(),
+            aliased_roots: Default::default(),
+            fvar_alias_ver: sealed.fvar_alias_ver,
+        }
+    }
     /// A store with no names, levels or terms beyond the ones every store has.
     pub fn empty() -> Store {
         let ex = crate::expr::Exprs::new(crate::expr::Base::default(), Vec::new(), Vec::new(), Vec::new());
