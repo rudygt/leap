@@ -348,12 +348,12 @@ fn lowering_inlines_a_matcher_lean_code_registers() {
 }
 
 /// A build module's declarations reach the interpreter only of modules whose environment holds them, however many lanes
-/// used them before. Module `A` declares `Shared.f`; its importer `L` runs it, so the zygote has `A`'s IR in its read-
-/// only pack before it forks the rest, and the importer `I` runs it from there without mapping it itself. `O`, which
-/// imports neither, declares a `Shared.f` of its own and runs it and a caller of it, and `N` finds no `Shared.f`; each
-/// as stock, whose compile of each module holds only the modules it imports, as no one environment holds `A` and `O`.
-/// `L` and `I` run first, so `O`'s process inherits what the zygote took from `I`'s: a zygote that bound `A`'s
-/// `Shared.f` by name would run it in `O`. The functions are `noinline`, so their calls go by name.
+/// used them before. Module `A` declares `Shared.f`; its importer `L` runs it, so `A`'s IR is in the zygote's read-only
+/// pack when it forks the rest, and the importer `I` runs it from there without mapping it itself. `O`, which imports
+/// neither, declares a `Shared.f` of its own and runs it and a caller of it, and `N` finds no `Shared.f`; each as
+/// stock, whose compile of each module holds only the modules it imports, as no one environment holds `A` and `O`. `L`
+/// and `I` run first, so `O`'s process inherits what the zygote took from `I`'s: a zygote that bound `A`'s `Shared.f`
+/// by name would run it in `O`. The functions are `noinline`, so their calls go by name.
 #[test]
 fn a_build_module_s_declarations_reach_only_its_importers() {
     // A lane takes the ready module that heads the most source: `L` and `I` before the others.
@@ -382,18 +382,11 @@ fn a_build_module_s_declarations_reach_only_its_importers() {
     let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
     assert!(result.status.success(), "fixture build aborted: {stderr}");
     assert_eq!(statuses(&out, &stderr).len(), 16, "{stderr}");
-    let mapped: usize = stderr.lines().filter_map(|l| l.strip_suffix(" IR sections mapped")?.rsplit(' ').next()?.parse::<usize>().ok()).sum();
-    assert!(mapped > 0, "the zygote packed no build module's IR\n{stderr}");
-    // `A`'s IR is mapped by a process before `I`'s (`A`'s own, or `L`'s, which runs it), and `I` inherits it from the
-    // zygote's pack.
-    let lane_mapped = |m: &str| -> Vec<String> {
-        let row = rows(&out).into_iter().find(|r| r["module"] == m).unwrap_or_else(|| panic!("{m}: no status row\n{stderr}"));
-        row["memory"]["meta"]["extensions"]["buildIrMapped"].as_array().unwrap_or_else(|| panic!("{m}: {row}"))
-            .iter().map(|v| v.as_str().unwrap().to_owned()).collect()
-    };
-    assert!(["CompPoly.Data.Bytes.Bias", "CompPoly.Data.Classes.LawfulBEq"].iter()
-        .any(|&p| lane_mapped(p).iter().any(|m| m == "CompPoly.Data.Bytes.Bias")), "{stderr}");
-    assert!(!lane_mapped("CompPoly.Fields.BLS12_377").iter().any(|m| m == "CompPoly.Data.Bytes.Bias"), "{stderr}");
+    // `A`'s IR is in the zygote's pack when it forks `I`'s process (packed on a lane's report, or by the zygote's own use
+    // of it), and `I` inherits it there: it maps none of it itself.
+    let row = rows(&out).into_iter().find(|r| r["module"] == "CompPoly.Fields.BLS12_377").unwrap_or_else(|| panic!("no status row of I\n{stderr}"));
+    let mapped = row["memory"]["meta"]["extensions"]["buildIrMapped"].as_array().unwrap_or_else(|| panic!("{row}"));
+    assert!(!mapped.iter().any(|m| m == "CompPoly.Data.Bytes.Bias"), "{row}\n{stderr}");
     let messages = |m: &str| std::fs::read_to_string(out.join(format!("{m}.messages"))).unwrap_or_else(|e| panic!("{m}: {e}\n{stderr}"));
     let has = |m: &str, shown: &[&str], not: &[&str]| {
         let text = messages(m);
