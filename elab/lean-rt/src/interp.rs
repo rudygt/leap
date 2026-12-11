@@ -190,8 +190,8 @@ pub(crate) struct Stack {
     from_priv: bool,
 }
 
-const INTERP_STACK_WARM_WORDS: usize = (2 << 20) / 8;
-const MAX_POOLED_INTERP_STACKS: usize = 32;
+const INTERP_STACK_WARM_WORDS: usize = (256 << 10) / 8;
+const MAX_POOLED_INTERP_STACKS: usize = 16;
 
 static INTERP_STACK_POOL: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
 

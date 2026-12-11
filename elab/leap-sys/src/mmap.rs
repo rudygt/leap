@@ -11,10 +11,10 @@ use std::sync::{Arc, Once};
 /// The default capacity of a [`MapVec`].
 pub const MAPVEC_CAP: usize = 1 << 30;
 
-const MAX_POOLED_MAPS_PER_BUCKET: usize = 128;
-const MAX_POOLED_MAPS_TOTAL: usize = 512;
-const MAP_POOL_WARM_BYTES: usize = 4 * 1024 * 1024;
-const SLAB_POOL_WARM_BYTES: usize = 2 * 1024 * 1024;
+const MAX_POOLED_MAPS_PER_BUCKET: usize = 64;
+const MAX_POOLED_MAPS_TOTAL: usize = 256;
+const MAP_POOL_WARM_BYTES: usize = 512 * 1024;
+const SLAB_POOL_WARM_BYTES: usize = 512 * 1024;
 
 struct MapAllocPool {
     buckets: Vec<((usize, usize), Vec<usize>)>,

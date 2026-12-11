@@ -10,8 +10,8 @@ pub const STACK_BYTES: usize = 1 << 30;
 /// The inaccessible pages below a stack, which turn an overflow into a fault rather than a write past it.
 const GUARD_BYTES: usize = 1 << 16;
 
-const FIBER_WARM_BYTES: usize = 2 << 20;
-const MAX_POOLED_FIBER_STACKS: usize = 32;
+const FIBER_WARM_BYTES: usize = 256 << 10;
+const MAX_POOLED_FIBER_STACKS: usize = 16;
 
 static FIBER_STACK_POOL: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 

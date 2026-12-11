@@ -253,6 +253,32 @@ pub fn map_section(path: &std::path::Path, file: &File, offset: usize, size: usi
 
 /// Like [`map_section`], skipping the header `pread` when `cached` supplies validated header metadata
 /// for `content` and the mapping lands at its preferred base address.
+static SHARED_REGIONS: std::sync::OnceLock<std::sync::RwLock<rustc_hash::FxHashMap<[u8; 32], Region>>> =
+    std::sync::OnceLock::new();
+
+// SAFETY: `Region` holds a read-only compacted region address range (`begin..begin+size`) and immutable
+// persistent Lean objects (`rc == 0`); once mapped and relocated it is never mutated and may be read
+// concurrently by all module threads until `drain_shared_regions` after all module threads join.
+unsafe impl Send for Region {}
+unsafe impl Sync for Region {}
+
+/// Unmap all module-shared compacted regions cached by [`map_section_cached`] (called at build end after
+/// every module thread has joined).
+pub fn drain_shared_regions() {
+    if let Some(table) = SHARED_REGIONS.get() {
+        let drained = {
+            let _host = leap_sys::allocator::enter_process_heap();
+            std::mem::take(&mut *table.write().unwrap_or_else(|e| e.into_inner()))
+        };
+        for (_, r) in drained {
+            crate::obj::unregister_immutable_range(r.begin, r.size);
+            // SAFETY: `r.begin..r.begin+r.size` was mapped by `map_file_range_slice` for `SHARED_REGIONS`
+            // and is unmapped once here after all module threads have exited.
+            unsafe { libc::munmap(r.begin as *mut libc::c_void, r.size); }
+        }
+    }
+}
+
 pub fn map_section_cached(
     path: &std::path::Path, file: &File, offset: usize, size: usize, content: &[u8; 32],
     cached: Option<CachedHeader>,
@@ -261,6 +287,33 @@ pub fn map_section_cached(
     hash.update(content);
     hash.update(&0u64.to_le_bytes());
     let fingerprint = *hash.finalize().as_bytes();
+    if leap_sys::allocator::in_module_thread() {
+        let table = SHARED_REGIONS.get_or_init(|| {
+            let _host = leap_sys::allocator::enter_process_heap();
+            std::sync::RwLock::new(rustc_hash::FxHashMap::default())
+        });
+        if let Some(&r) = table.read().unwrap_or_else(|e| e.into_inner()).get(&fingerprint) {
+            return Ok(r);
+        }
+        // Serialize the first mapping of `fingerprint` so two module threads never collide on `MAP_FIXED_NOREPLACE`.
+        let mut guard = table.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(&r) = guard.get(&fingerprint) {
+            return Ok(r);
+        }
+        let r = if let Some(hdr) = cached
+            && size >= HEADER + 8
+            && hdr.base != 0
+            && hdr.base % 4096 == 0
+            && let Some(root) = decode_ptr(&Region { base: hdr.base, begin: hdr.base, size, root: std::ptr::null_mut(), fingerprint }, hdr.root_rel)
+        {
+            map_region_bytes_opts(path, file, offset, size, hdr.base, root, fingerprint, &[], false)?
+        } else {
+            map_file_opts(path, file, offset, size, fingerprint, &[], false)?
+        };
+        let _host = leap_sys::allocator::enter_process_heap();
+        guard.insert(fingerprint, r);
+        return Ok(r);
+    }
     if let Some(hdr) = cached
         && size >= HEADER + 8
         && hdr.base != 0
@@ -276,7 +329,7 @@ pub fn map_section_cached(
 
 
 
-fn map_file_range_slice(f: &File, offset: usize, size: usize, base: usize, readonly_shared: bool) -> Result<(usize, &'static [u8]), Error> {
+fn map_file_range_slice(f: &File, offset: usize, size: usize, base: usize, readonly_shared: bool, record_in_module: bool) -> Result<(usize, &'static [u8]), Error> {
     let fd = f.as_raw_fd();
     let prot = if readonly_shared { libc::PROT_READ } else { libc::PROT_READ | libc::PROT_WRITE };
     let flags = if readonly_shared { libc::MAP_SHARED } else { libc::MAP_PRIVATE };
@@ -308,7 +361,7 @@ fn map_file_range_slice(f: &File, offset: usize, size: usize, base: usize, reado
             libc::munmap(begin, size);
             return Err(e.into());
         }
-        if leap_sys::allocator::in_module_thread() {
+        if record_in_module && leap_sys::allocator::in_module_thread() {
             leap_sys::allocator::record_module_mapping(begin as usize, size);
         }
         (begin as usize, std::slice::from_raw_parts(begin as *const u8, size))
@@ -317,7 +370,7 @@ fn map_file_range_slice(f: &File, offset: usize, size: usize, base: usize, reado
 }
 
 fn map_file_range(f: &File, offset: usize, size: usize, base: usize, readonly_shared: bool) -> Result<usize, Error> {
-    map_file_range_slice(f, offset, size, base, readonly_shared).map(|(b, _)| b)
+    map_file_range_slice(f, offset, size, base, readonly_shared, true).map(|(b, _)| b)
 }
 
 /// Map `[offset, offset + len)` of immutable file `f` read-only on a module thread, unmapped when its `ModuleArena` drops.
@@ -326,7 +379,7 @@ pub fn map_module_slice(f: &File, offset: usize, len: usize) -> std::io::Result<
     let prefix = offset % page;
     let map_off = offset - prefix;
     let map_len = len.checked_add(prefix).ok_or_else(|| std::io::Error::other("mapping length overflow"))?;
-    let (_, slice) = map_file_range_slice(f, map_off, map_len, 0, true).map_err(|e| match e {
+    let (_, slice) = map_file_range_slice(f, map_off, map_len, 0, true, true).map_err(|e| match e {
         Error::Io(io) => io,
         Error::Format(s) => std::io::Error::other(s),
     })?;
@@ -337,7 +390,15 @@ fn map_region_bytes(
     path: &std::path::Path, f: &File, offset: usize, size: usize,
     base: usize, unrelocated_root: O, fingerprint: [u8; 32], deps: &[Region],
 ) -> Result<Region, Error> {
-    let begin = map_file_range(f, offset, size, base, false)?;
+    map_region_bytes_opts(path, f, offset, size, base, unrelocated_root, fingerprint, deps, true)
+}
+
+fn map_region_bytes_opts(
+    path: &std::path::Path, f: &File, offset: usize, size: usize,
+    base: usize, unrelocated_root: O, fingerprint: [u8; 32], deps: &[Region],
+    record_in_module: bool,
+) -> Result<Region, Error> {
+    let (begin, _) = map_file_range_slice(f, offset, size, base, false, record_in_module)?;
     let mut r = Region { base, begin, size, root: std::ptr::null_mut(), fingerprint };
     if begin == base && deps.iter().all(|d| d.begin == d.base) {
         // The root word follows the header. Using the header/cached root leaves unused
@@ -530,6 +591,10 @@ pub fn release_arena_slice(bytes: &[u8]) {
 }
 
 fn map_file(path: &std::path::Path, f: &File, offset: usize, size: usize, fingerprint: [u8; 32], deps: &[Region]) -> Result<Region, Error> {
+    map_file_opts(path, f, offset, size, fingerprint, deps, true)
+}
+
+fn map_file_opts(path: &std::path::Path, f: &File, offset: usize, size: usize, fingerprint: [u8; 32], deps: &[Region], record_in_module: bool) -> Result<Region, Error> {
     if size < HEADER + 8 {
         return Err(Error::Format(format!("{}: too short", path.display())));
     }
@@ -544,7 +609,7 @@ fn map_file(path: &std::path::Path, f: &File, offset: usize, size: usize, finger
     }
     let base = usize::from_le_bytes(hdr[80..88].try_into().unwrap());
     let root = std::ptr::with_exposed_provenance_mut(usize::from_le_bytes(hdr[HEADER..].try_into().unwrap()));
-    map_region_bytes(path, f, offset, size, base, root, fingerprint, deps)
+    map_region_bytes_opts(path, f, offset, size, base, root, fingerprint, deps, record_in_module)
 }
 
 /// Identity of the open file supplying a mapping and the regions its pointers may reference.

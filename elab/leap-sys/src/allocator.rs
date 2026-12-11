@@ -194,6 +194,10 @@ thread_local! {
     /// The module arena the current thread allocates from ([`ModuleArena::enter`]): `(base, end)`, or zeros on a thread
     /// that works for no module.
     static MODULE_ARENA: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// True only on the publisher thread while routing through `priv_arena`/`pub_arena` (`freeze_base`..`after_fork`).
+    static TLS_ZYGOTE_ROUTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// True in a forked lane or inside a module thread's arena (`after_fork` or `ModuleArena::enter`).
+    static TLS_IN_LANE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// File mappings opened by threads working for the current module, unmapped in [`ModuleArena::drop`].
     static MODULE_MAPPINGS: std::cell::RefCell<Option<std::sync::Arc<std::sync::Mutex<Vec<(usize, usize)>>>>> =
         const { std::cell::RefCell::new(None) };
@@ -238,7 +242,7 @@ pub struct ModuleArena {
     mappings: std::sync::Arc<std::sync::Mutex<Vec<(usize, usize)>>>,
 }
 
-const MAX_POOLED_MODULE_ARENAS: usize = 16;
+const MAX_POOLED_MODULE_ARENAS: usize = 10;
 
 static MODULE_ARENA_POOL: std::sync::Mutex<Vec<ModuleArena>> = std::sync::Mutex::new(Vec::new());
 
@@ -317,6 +321,7 @@ impl ModuleArena {
         };
         leap_allocator_module_arena_enter(self.base, self.end);
         MODULE_ARENA.with(|a| a.set((self.base, self.end)));
+        TLS_IN_LANE.with(|l| l.set(true));
         MODULE_MAPPINGS.with(|m| {
             let prev = m.borrow_mut().replace(mappings);
             assert!(prev.is_none(), "a thread enters a module arena while in one");
@@ -390,6 +395,7 @@ impl Drop for ModuleArenaGuard {
             *m.borrow_mut() = None;
         });
         MODULE_ARENA.with(|a| a.set((0, 0)));
+        TLS_IN_LANE.with(|l| l.set(IN_FORKED_LANE.load(Ordering::Relaxed)));
         leap_allocator_module_arena_leave();
         self.threads.fetch_sub(1, Ordering::AcqRel);
     }
@@ -504,6 +510,7 @@ pub fn after_fork() {
     OLD_PRIV_BASE.store(old_lo, Ordering::Release);
     OLD_PRIV_END.store(old_lo.saturating_add(old_sz), Ordering::Release);
     ZYGOTE_ROUTING.store(false, Ordering::Relaxed);
+    TLS_ZYGOTE_ROUTING.with(|z| z.set(false));
     leap_allocator_after_fork();
     let llo = leap_allocator_lane_start();
     let lhi = leap_allocator_lane_end();
@@ -511,6 +518,7 @@ pub fn after_fork() {
     LANE_BASE.store(llo, Ordering::Release);
     LANE_SIZE.store(lhi - llo, Ordering::Release);
     IN_FORKED_LANE.store(true, Ordering::Release);
+    TLS_IN_LANE.with(|l| l.set(true));
 }
 
 /// In the zygote, once, on the thread that forks its lanes, before the first fork: what it allocated so far is the
@@ -530,6 +538,7 @@ pub fn freeze_base() {
     PUB_BASE.store(pub_lo, Ordering::Release);
     PUB_SIZE.store(pub_sz, Ordering::Release);
     ZYGOTE_ROUTING.store(true, Ordering::Release);
+    TLS_ZYGOTE_ROUTING.with(|z| z.set(true));
 }
 
 /// Seal the publish arena's current tail page before `fork()` so future publishes allocate on fresh pages.
@@ -701,13 +710,13 @@ pub fn pub_sealed() -> usize {
 /// Whether this process is a frozen zygote routing allocations through `priv_arena`/`pub_arena`.
 #[inline(always)]
 pub fn zygote_routing() -> bool {
-    ZYGOTE_ROUTING.load(Ordering::Relaxed) && !in_module_thread()
+    TLS_ZYGOTE_ROUTING.with(|z| z.get())
 }
 
 /// Whether this process is a forked lane routing allocations through its own post-fork `lane_arena`.
 #[inline(always)]
 pub fn in_forked_lane() -> bool {
-    IN_FORKED_LANE.load(Ordering::Acquire) || in_module_thread()
+    TLS_IN_LANE.with(|l| l.get()) || IN_FORKED_LANE.load(Ordering::Relaxed)
 }
 
 /// Fast-path check whether `ptr` belongs to the forked lane's post-fork `lane_arena`, or to the current module thread's

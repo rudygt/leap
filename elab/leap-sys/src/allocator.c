@@ -1938,7 +1938,7 @@ void leap_allocator_module_arena_reset(uintptr_t base, uintptr_t end) {
     }
     pthread_mutex_init(&st->lock, NULL);
     st->cursor = data_start;
-    uintptr_t warm_end = data_start + (16ULL << 20);
+    uintptr_t warm_end = data_start + (4ULL << 20);
     if (old_cursor > warm_end) {
         uintptr_t hi = old_cursor > end ? end : old_cursor;
         (void)madvise((void*)warm_end, hi - warm_end, MADV_DONTNEED);
@@ -2072,18 +2072,20 @@ void* calloc(size_t nmemb, size_t size) {
 void free(void* ptr) {
     if (__builtin_expect(ptr == NULL, 0)) return;
     uintptr_t a = (uintptr_t)ptr;
-    if (__builtin_expect(proc_base != 0 && a >= proc_base && a < proc_end, 0)) {
-        slab_free(proc_base, proc_end, a);
-        return;
-    }
     uintptr_t mb = tls_arena_base;
     if (__builtin_expect(mb != 0, 0)) {
         if (__builtin_expect(a >= mb + SLAB_STATE_BYTES && a < tls_arena_end, 1)) {
             if (__builtin_expect(slab_free_small_fast(mb, a), 1)) return;
             slab_free(mb, tls_arena_end, a);
+        } else if (proc_base != 0 && a >= proc_base && a < proc_end) {
+            slab_free(proc_base, proc_end, a);
         } else {
             module_free_foreign(a);
         }
+        return;
+    }
+    if (__builtin_expect(proc_base != 0 && a >= proc_base && a < proc_end, 0)) {
+        slab_free(proc_base, proc_end, a);
         return;
     }
     uintptr_t lb = lane_base;

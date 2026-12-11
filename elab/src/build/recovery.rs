@@ -777,6 +777,7 @@ fn fork_lanes_in<'scope, 'env>(scope: Option<&'scope std::thread::Scope<'scope, 
                     leap_sys::mmap::drain_shared_file_slices();
                     crate::env::drain_shared_const_layouts();
                     lean_rt::drain_stack_pools();
+                    lean_rt::region::drain_shared_regions();
                     leap_sys::allocator::pub_drain_reclaimable();
                 }
                 if let Some(ref cp) = pub_census_path {
