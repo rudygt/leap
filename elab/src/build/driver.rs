@@ -742,7 +742,7 @@ fn build_with(
                 Ok(mut kernel) => {
                     let extra = std::mem::take(&mut cx.e.m.kernel_lane_extra);
                     for &(ref native, ref at, from_cache) in &extra {
-                        let res = if from_cache {
+                        let res = if *from_cache {
                             kernel.import_cached_section(native.clone(), at.clone())
                         } else {
                             kernel.import_section(native.clone(), at.clone())
