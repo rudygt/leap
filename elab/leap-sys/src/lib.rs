@@ -3,6 +3,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod allocator;
+pub mod generation;
 pub mod fs;
 pub mod lent;
 pub mod libm;
