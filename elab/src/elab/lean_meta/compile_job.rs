@@ -239,13 +239,10 @@ struct Pending {
 
 /// A committed job's already-validated and already-retained records and messages, taken infallibly outside the runtime.
 struct Taken {
-    records: Vec<(crate::record::Record, Option<env::State>)>,
+    had_records: bool,
     console: Vec<String>,
     messages: Vec<WireMessage>,
     extra_errors: Vec<String>,
-    changed: Vec<usize>,
-    from_rev: usize,
-    record_slot: usize,
     message_slot: Option<usize>,
     command: usize,
     cmd_line: usize,
@@ -1019,6 +1016,39 @@ fn commit_staged<C: Core>(
         };
         prepared_records.push((rec, lasting));
     }
+    // Plan record logging and stage live-version reconciliation BEFORE mutating `RECORDS`, `Exts`, `Queue`,
+    // `Elab`, or heartbeats. Any trap here leaves zero published partial state and surfaces as an error.
+    let current_command = QUEUE.with(|q| q.borrow().command);
+    let splice_slot = (p.command != current_command || rt.elab().effects.entries.visible_tagged().next().is_none())
+        .then_some(p.record_slot);
+    let (to_log, to_attach) = rt.elab().plan_prepared_records_log(&prepared_records, splice_slot);
+    let mut invalidate_mask = 0u64;
+    for (rec, _) in &to_log {
+        invalidate_mask |= super::records::record_bucket_mask(rec);
+    }
+    if invalidate_mask != 0 {
+        for &read_idx in &p.reads {
+            if let Some(bucket) = env::record_taker_bucket(rt, read_idx)?
+                && (invalidate_mask & (1u64 << bucket)) != 0
+            {
+                return Err(Trap(format!(
+                    "the command thread read or modified record-taking extension {read_idx} while a worker's compile logged a record for it"
+                )));
+            }
+        }
+    }
+    let mod_name = if !to_log.is_empty() {
+        { let elab = rt.elab(); Some(elab.m.st_ref().names.display(elab.module).to_string()) }
+    } else {
+        None
+    };
+    let staged_spliced = if let Some(ref mod_name) = mod_name {
+        let (preview_ins, preview_shifted, preview_all) =
+            super::preview_splice_records_after(mod_name, p.from_rev, &to_log, &to_attach);
+        Some(env::prepare_spliced_records(rt, &preview_ins, preview_shifted, &preview_all, invalidate_mask)?)
+    } else {
+        None
+    };
     // Stage all fallible state preparations before publishing any state.
     let mut prepared = Vec::with_capacity(done.changed.len());
     for (&i, state) in done.changed.iter().zip(states) {
@@ -1026,7 +1056,7 @@ fn commit_staged<C: Core>(
         prepared.push(env::prepare_live_state(rt, i, state)?);
     }
     // If post-commit digest verification is requested, tentatively publish against a full rollback snapshot and
-    // verify EVERY digest BEFORE mutating queue state or charging heartbeats.
+    // verify EVERY digest BEFORE mutating queue state, records, or heartbeats.
     let mut already_published = false;
     if !done.post_digests.is_empty() {
         let rollback = env::snapshot_live_states(rt, &done.changed);
@@ -1050,7 +1080,30 @@ fn commit_staged<C: Core>(
         }
         already_published = true;
     }
-    // Publish infallibly: everything fallible above succeeded.
+    // Publish infallibly: everything fallible above (including live-version splice reconciliation) succeeded.
+    let had_records = !prepared_records.is_empty();
+    let spliced = if had_records {
+        rt.elab().publish_prepared_records_into_elab(prepared_records, splice_slot)
+    } else {
+        0
+    };
+    let mut logged_ids = Vec::new();
+    let mut max_logged = None;
+    let mut shifted_res = None;
+    if let (Some(mod_name), Some(staged)) = (mod_name, staged_spliced) {
+        let (inserted, shifted) = super::splice_records_after(mod_name, p.from_rev, &to_log);
+        logged_ids.reserve(inserted.len());
+        for (logged, lasting) in inserted.into_iter().zip(to_attach) {
+            env::apply_prepared_record_entries(&logged, lasting);
+            logged_ids.push(logged.id);
+        }
+        max_logged = logged_ids.iter().copied().max().map(|id| id as usize);
+        if let Some((old_ceiling, shift)) = shifted {
+            env::shift_applied_after(rt, old_ceiling, shift);
+            shifted_res = Some((old_ceiling, shift));
+        }
+        env::commit_spliced_records(rt, staged);
+    }
     let current_command = QUEUE.with(|q| {
         let mut q = q.borrow_mut();
         q.replayed.extend(new_memo);
@@ -1077,8 +1130,43 @@ fn commit_staged<C: Core>(
                 from_scope_len: p.from_scope_len,
             });
         }
+        if let Some((old_ceiling, shift)) = shifted_res {
+            if q.record_rev_mark >= old_ceiling {
+                q.record_rev_mark += shift;
+            }
+            let shifted_ids: FxHashSet<u64> = q.worker_record_ids.iter().map(|&id| {
+                if id as usize >= old_ceiling { id + shift as u64 } else { id }
+            }).collect();
+            q.worker_record_ids = shifted_ids;
+            for later in q.pending.iter_mut() {
+                if later.from_rev >= old_ceiling {
+                    later.from_rev += shift;
+                }
+            }
+            for cs in q.committed_states.values_mut() {
+                if cs.from_rev >= old_ceiling {
+                    cs.from_rev += shift;
+                }
+            }
+        }
+        if !logged_ids.is_empty() {
+            q.worker_record_ids.extend(logged_ids);
+        }
+        if spliced > 0 {
+            q.mark.note_worker_records(p.record_slot, spliced);
+            for later in q.pending.iter_mut() {
+                if later.record_slot >= p.record_slot {
+                    later.record_slot += spliced;
+                }
+            }
+        }
         q.command
     });
+    if let Some(new_rev) = max_logged {
+        for &ext in &done.changed {
+            env::advance_applied_if_at(rt, ext, p.from_rev, new_rev);
+        }
+    }
     if let Some(elab) = (rt.elab() as &mut dyn std::any::Any).downcast_mut::<Elab<NativeMeta>>() {
         if let Some(mark) = hb_mark.take() {
             elab.m.import_work_end(mark);
@@ -1086,13 +1174,10 @@ fn commit_staged<C: Core>(
         elab.m.charge_compile_heartbeats(done.heartbeats, p.hb_from, p.command == current_command);
     }
     Ok(Taken {
-        records: prepared_records,
+        had_records,
         console: done.console,
         messages: done.messages,
         extra_errors: done.extra_errors,
-        changed: done.changed,
-        from_rev: p.from_rev,
-        record_slot: p.record_slot,
         message_slot: p.message_slot,
         command: p.command,
         cmd_line: p.cmd_line,
@@ -1155,7 +1240,8 @@ pub(crate) fn flush_into_command_messages(e: &mut Elab<NativeMeta>) -> R<()> {
 }
 
 /// Shift tracked record revisions at or above `old_ceiling` by `+shift` after `RECORDS` suffix renumbering.
-fn shift_queue_revisions(old_ceiling: usize, shift: usize, remaining_taken: &mut [Taken]) {
+#[cfg(test)]
+fn shift_queue_revisions(old_ceiling: usize, shift: usize, _remaining_taken: &mut [Taken]) {
     QUEUE.with(|q| {
         let mut q = q.borrow_mut();
         if q.record_rev_mark >= old_ceiling {
@@ -1176,11 +1262,6 @@ fn shift_queue_revisions(old_ceiling: usize, shift: usize, remaining_taken: &mut
             }
         }
     });
-    for later in remaining_taken {
-        if later.from_rev >= old_ceiling {
-            later.from_rev += shift;
-        }
-    }
 }
 
 /// Take the committed jobs' prepared records and messages, in their order.
@@ -1242,52 +1323,17 @@ fn take_with_mode(e: &mut Elab<NativeMeta>, into_command_messages: bool) -> R<()
     let mut i = 0;
     while i < taken.len() {
         let t = &mut taken[i];
-        let records = std::mem::take(&mut t.records);
+        let had_records = t.had_records;
         let console = std::mem::take(&mut t.console);
         let messages = std::mem::take(&mut t.messages);
         let extra_errors = std::mem::take(&mut t.extra_errors);
-        let changed = std::mem::take(&mut t.changed);
-        let from_rev = t.from_rev;
-        let record_slot = t.record_slot;
         let message_slot = t.message_slot;
         let t_cmd = t.command;
         let cmd_line = t.cmd_line;
         let cmd_kind = t.cmd_kind.take();
         let in_handler = t.in_handler;
-        if t_cmd != command && !(records.is_empty() && console.is_empty() && messages.is_empty() && extra_errors.is_empty()) {
+        if t_cmd != command && !(!had_records && console.is_empty() && messages.is_empty() && extra_errors.is_empty()) {
             QUEUE.with(|q| q.borrow_mut().late += 1);
-        }
-        let splice_slot = (t_cmd != command || e.effects.entries.visible_tagged().next().is_none()).then_some(record_slot);
-        let (spliced, logged_ids, shifted) = e.take_prepared_records_at(records, splice_slot, from_rev);
-        if let Some((old_ceiling, shift)) = shifted {
-            shift_queue_revisions(old_ceiling, shift, &mut taken[i + 1..]);
-        }
-        let max_logged = logged_ids.iter().copied().max().map(|id| id as usize);
-        if !logged_ids.is_empty() {
-            QUEUE.with(|q| q.borrow_mut().worker_record_ids.extend(logged_ids));
-        }
-        if spliced > 0 {
-            QUEUE.with(|q| {
-                let mut q = q.borrow_mut();
-                q.mark.note_worker_records(record_slot, spliced);
-                for p in q.pending.iter_mut() {
-                    if p.record_slot >= record_slot {
-                        p.record_slot += spliced;
-                    }
-                }
-            });
-            for later in &mut taken[i + 1..] {
-                if later.record_slot >= record_slot {
-                    later.record_slot += spliced;
-                }
-            }
-        }
-        if let Some(new_rev) = max_logged {
-            if let Some(mut meta) = Meta::enter(e) {
-                for &ext in &changed {
-                    env::advance_applied_if_at(&mut meta.rt, ext, from_rev, new_rev);
-                }
-            }
         }
         if into_command_messages && t_cmd == command && message_slot.is_none() {
             for line in console {
@@ -2193,22 +2239,28 @@ mod tests {
                 let wrk_batch: Vec<_> = worker_names.iter()
                     .map(|n| (Record::Tag(Tag::Protected, el.m.st().names.of(n)), MODULE_LAYER))
                     .collect();
-                let (ins, shifted) = super::super::splice_records_after_with_stride(mod_name.clone(), slot, &wrk_batch, stride);
-                assert_eq!(shifted.is_some(), expect_overflow, "{label}: unexpected shift state {shifted:?}");
-                let mut logged_ids = Vec::with_capacity(ins.len());
+                let (prev_ins, prev_shifted, prev_all) =
+                    super::super::preview_splice_records_after_with_stride(&mod_name, slot, &wrk_batch, &[], stride);
+                assert_eq!(prev_shifted.is_some(), expect_overflow, "{label}: unexpected shift state {prev_shifted:?}");
                 let mut mask = 0u64;
-                for e in &ins {
-                    logged_ids.push(e.id);
+                for e in &prev_ins {
                     mask |= super::super::records::record_bucket_mask(&e.record);
                 }
+                let staged = {
+                    let mut meta = Meta::enter(&mut el).expect("meta image");
+                    env::prepare_spliced_records(&mut meta.rt, &prev_ins, prev_shifted, &prev_all, mask)
+                        .expect("prepare_spliced_records")
+                };
+                let (ins, shifted) = super::super::splice_records_after_with_stride(mod_name.clone(), slot, &wrk_batch, stride);
+                assert_eq!(shifted, prev_shifted);
+                let logged_ids: Vec<u64> = ins.iter().map(|e| e.id).collect();
                 QUEUE.with(|q| q.borrow_mut().worker_record_ids.extend(&logged_ids));
                 {
                     let mut meta = Meta::enter(&mut el).expect("meta image");
                     if let Some((old_ceil, shift)) = shifted {
                         env::shift_applied_after(&mut meta.rt, old_ceil, shift);
                     }
-                    env::apply_spliced_records(&mut meta.rt, &mod_name, &logged_ids, mask)
-                        .expect("apply_spliced_records");
+                    env::commit_spliced_records(&mut meta.rt, staged);
                 }
 
                 // Before rollback: re-sync `v_wrk` -> MUST match serial oracle (all worker namespaces + SpecNs, each once)!
@@ -2255,6 +2307,329 @@ mod tests {
             assert_eq!(key_a.0, 1);
             assert_eq!(key_b.0, 1);
             assert_ne!(key_a, key_b, "restoring two different same-length logs must issue distinct RecordKeys");
+            super::super::drop_records(&mod_name);
+        }).unwrap().join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
+    fn splice_reconciliation_failure_after_first_version_leaves_no_partial_state_and_surfaces_error() {
+        use crate::record::{Record, Tag, MODULE_LAYER};
+        std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| {
+            super::super::set_imports(&["Lean".into()]);
+            let mut el = elab();
+            let mod_name = el.m.st_ref().names.display(el.module).to_string();
+            super::super::drop_records(&mod_name);
+            set_worker(None);
+            let _ = Meta::enter(&mut el).expect("meta image");
+
+            // Reserve worker slot `slot`, advance revision past it, and create TWO live versions `v1` and `v2`
+            // holding `Lean.protectedExt`. Both consume a later speculative `Tag::Protected` record `SpecFail`.
+            let slot = super::super::alloc_compile_record_slot();
+            let dummy_pre = (Record::Tag(Tag::Namespace, el.m.st().names.of("PreFail")), MODULE_LAYER);
+            let _ = super::super::splice_records_after(mod_name.clone(), super::super::alloc_compile_record_slot(), &[dummy_pre]);
+
+            let (v1_obj, v1, ext_idx, _) = {
+                let mut meta = Meta::enter(&mut el).expect("meta image");
+                env::test_make_record_taking_version(&mut meta.rt).expect("v1")
+            };
+            let (v2_obj, v2, ext_idx2, _) = {
+                let mut meta = Meta::enter(&mut el).expect("meta image");
+                env::test_make_record_taking_version(&mut meta.rt).expect("v2")
+            };
+            assert_eq!(ext_idx, ext_idx2);
+
+            let spec_rec = (Record::Tag(Tag::Protected, el.m.st().names.of("SpecFail")), MODULE_LAYER);
+            let _ = super::super::splice_records_after(mod_name.clone(), super::super::alloc_compile_record_slot(), &[spec_rec]);
+            {
+                let mut meta = Meta::enter(&mut el).expect("meta image");
+                env::test_sync_version_and_state(&mut meta.rt, v1, ext_idx).expect("sync v1");
+                env::test_sync_version_and_state(&mut meta.rt, v2, ext_idx).expect("sync v2");
+            }
+
+            // Build a real `Done` carrying a changed extension state + a `Tag::Protected` worker record with real
+            // retained Lean `RecordEntry`s, and inject a failure on version #2 (after version #1 succeeds!).
+            let worker_rec = Record::Tag(Tag::Protected, el.m.st().names.of("WorkerFail"));
+            let worker_rec_json = worker_rec.to_json(&el.m.st_ref().names);
+            let (done_graph, changed_ext, live_from, hb_before) = {
+                let mut meta = Meta::enter(&mut el).expect("meta image");
+                let rt = &mut meta.rt;
+                // Touch a second extension (`Lean.namespacesExt`) so `exts.base` has a live non-protected ext to include in `done.changed`.
+                let (tmp_obj, _) = env::test_derive_version_other_ext(rt, v1_obj.borrow()).expect("touch namespacesExt");
+                drop(tmp_obj);
+                let changed_ext = rt.host.exts.base.keys().copied().find(|&i| i != ext_idx).expect("another ext");
+                let changed_state = rt.host.exts.base[&changed_ext].ref_handle().to_owned();
+                let entries_obj = env::test_encode_record_entries(rt, &worker_rec).expect("encode record");
+                let graph = BranchLeanGraph::capture(rt, &[changed_state.borrow(), entries_obj.borrow()], &FxHashSet::default())
+                    .expect("capture graph");
+                let live_from = env::live_states(rt);
+                let hb_before = rt.elab().m.heartbeats();
+                (graph, changed_ext, live_from, hb_before)
+            };
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Ok(Done {
+                graph: done_graph,
+                changed: vec![changed_ext],
+                records: vec![worker_rec_json.to_string()],
+                console: Vec::new(),
+                messages: Vec::new(),
+                extra_errors: Vec::new(),
+                heartbeats: crate::meta::CompileHeartbeats::Delta { beats: 777, remainder: 0 },
+                post_digests: Vec::new(),
+                seconds: 0.001,
+            })).unwrap();
+
+            // Snapshot EVERY observable structure before calling the normal `commit_states` intake path.
+            let (v1_before, v2_before, base_before, applied_len_before) = {
+                let meta = Meta::enter(&mut el).expect("meta image");
+                (
+                    env::test_version_snapshot(&meta.rt.host.exts, v1, ext_idx),
+                    env::test_version_snapshot(&meta.rt.host.exts, v2, ext_idx),
+                    meta.rt.host.exts.base.get(&ext_idx).cloned(),
+                    meta.rt.host.exts.applied.len(),
+                )
+            };
+            let recs_before = super::super::records_after(&mod_name, 0).len();
+            let rev_before = super::super::record_revision();
+            let shifts_before = super::super::record_shift_len();
+            let mod_recs_before = el.module_records.len();
+
+            QUEUE.with(|q| {
+                let mut q = q.borrow_mut();
+                q.command = 2;
+                q.rows.push(Row::default());
+                q.pending.push_back(Pending {
+                    reply: rx,
+                    from: live_from,
+                    from_rev: slot,
+                    from_scope_len: 0,
+                    record_slot: 0,
+                    message_slot: None,
+                    command: 1,
+                    cmd_line: 1,
+                    cmd_kind: Some("def".into()),
+                    in_handler: false,
+                    hb_from: (hb_before, 0),
+                    has_inlines: false,
+                    has_impls: false,
+                    row: 0,
+                    reads: FxHashSet::default(),
+                });
+            });
+
+            // Arm failpoint on version #2 so version #1 succeeds in staging and version #2 traps!
+            env::set_test_fail_spliced_version(Some(2));
+            let res = {
+                let mut meta = Meta::enter(&mut el).expect("meta image");
+                commit_states(&mut meta.rt, true)
+            };
+            env::set_test_fail_spliced_version(None);
+
+            // 1. Error must surface cleanly (never silently dropped) and record `fatal_error`.
+            let err = res.expect_err("failure on second version must surface from commit_states");
+            assert!(err.0.contains("injected splice reconciliation trap"), "unexpected error: {}", err.0);
+            QUEUE.with(|q| {
+                let q = q.borrow();
+                assert!(q.fatal_error.is_some(), "fatal_error must be recorded");
+                assert_eq!(q.commit_epoch, 0, "commit_epoch must not advance");
+                assert!(q.replayed.is_empty(), "replayed memo must not mutate");
+                assert!(q.worker_record_ids.is_empty(), "worker_record_ids must not mutate");
+                assert!(q.committed_states.is_empty(), "committed_states must not mutate");
+            });
+
+            // 2. Neither v1 (first version!) nor v2 nor caches/RECORDS/heartbeats may have partial state.
+            let (v1_after, v2_after, base_after, applied_len_after) = {
+                let meta = Meta::enter(&mut el).expect("meta image");
+                (
+                    env::test_version_snapshot(&meta.rt.host.exts, v1, ext_idx),
+                    env::test_version_snapshot(&meta.rt.host.exts, v2, ext_idx),
+                    meta.rt.host.exts.base.get(&ext_idx).cloned(),
+                    meta.rt.host.exts.applied.len(),
+                )
+            };
+            assert_eq!(v1_after, v1_before, "first version must NOT be rewound or replaced on second-version failure");
+            assert_eq!(v2_after, v2_before, "second version must remain unmodified");
+            assert_eq!(base_after, base_before, "module base cache must NOT be invalidated");
+            assert_eq!(applied_len_after, applied_len_before, "applied cache must NOT be invalidated");
+            assert_eq!(super::super::records_after(&mod_name, 0).len(), recs_before, "RECORDS must NOT mutate");
+            assert_eq!(super::super::record_revision(), rev_before, "RECORD_REVISION must NOT mutate");
+            assert_eq!(super::super::record_shift_len(), shifts_before, "RECORD_SHIFTS must NOT mutate");
+            assert_eq!(el.module_records.len(), mod_recs_before, "module_records must NOT mutate");
+            assert_eq!(el.m.heartbeats(), hb_before, "heartbeats must NOT be charged on failed commit");
+
+            drop(v1_obj);
+            drop(v2_obj);
+            set_worker(None);
+            super::super::drop_records(&mod_name);
+        }).unwrap().join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires LEAP_LEAN_PATH with the matching LeapMeta image"]
+    fn derived_version_after_later_same_bucket_record_matches_serial_oracle() {
+        use crate::record::{Record, Tag, MODULE_LAYER};
+        std::thread::Builder::new().stack_size(crate::stack::STACK_BYTES).spawn(|| {
+            super::super::set_imports(&["Lean".into()]);
+            let mut el = elab();
+            let mod_name = el.m.st_ref().names.display(el.module).to_string();
+            let stride = 4usize;
+            super::super::drop_records(&mod_name);
+            let _ = Meta::enter(&mut el).expect("meta image");
+            let cp_clean = super::super::environment_checkpoint::<NativeMeta>();
+
+            for &(label, worker_count, expect_overflow) in &[("derived_ordinary", 2usize, false), ("derived_overflow", 10usize, true)] {
+                let local_name = format!("LocalOnly_{label}");
+                let worker_names: Vec<String> = (0..worker_count).map(|j| format!("Worker_{label}_{j}")).collect();
+                let spec1_name = format!("Spec1_{label}");
+                let spec2_name = format!("Spec2_{label}");
+
+                // --- Serial oracle ---
+                // 1. Parent version created with distinct version-local entry `LocalOnly` (not in `base` or `RECORDS`).
+                // 2. Worker records materialize BEFORE `Spec1`, then `Spec1` is logged and synced into parent.
+                // 3. Child version is derived AFTER `Spec1` via real `set_version` on a different extension, inheriting
+                //    parent's distinct state `[Spec1, Worker_last, ..., Worker_0, LocalOnly]` with NO child undo for `Spec1`.
+                // 4. Checkpoint `cp_ser` is taken; `Spec2` is logged and synced into child; then rolled back.
+                super::super::restore_environment::<NativeMeta>(&cp_clean, true);
+                super::super::drop_records(&mod_name);
+                set_worker(None);
+                let (v_par_ser_obj, v_par_ser, ext_idx) = {
+                    let mut meta = Meta::enter(&mut el).expect("meta image");
+                    env::test_make_local_protected_version(&mut meta.rt, &local_name).expect("serial local parent")
+                };
+                let ser_slot = ((super::super::record_revision() / stride) + 2) * stride;
+                let ser_wrk: Vec<_> = worker_names.iter()
+                    .map(|n| (Record::Tag(Tag::Protected, el.m.st().names.of(n)), MODULE_LAYER))
+                    .collect();
+                let _ = super::super::splice_records_after_with_stride(mod_name.clone(), ser_slot, &ser_wrk, stride);
+                let ser_s1_slot = ((super::super::record_revision() / stride) + 2) * stride;
+                let _ = super::super::splice_records_after_with_stride(
+                    mod_name.clone(),
+                    ser_s1_slot,
+                    &[(Record::Tag(Tag::Protected, el.m.st().names.of(&spec1_name)), MODULE_LAYER)],
+                    stride,
+                );
+                let (v_child_ser_obj, v_child_ser) = {
+                    let mut meta = Meta::enter(&mut el).expect("meta image");
+                    env::test_sync_version_and_state(&mut meta.rt, v_par_ser, ext_idx).expect("serial sync parent");
+                    env::test_derive_version_other_ext(&mut meta.rt, v_par_ser_obj.borrow()).expect("serial derive child")
+                };
+                let cp_ser = super::super::environment_checkpoint::<NativeMeta>();
+                let ser_s2_slot = ((super::super::record_revision() / stride) + 2) * stride;
+                let _ = super::super::splice_records_after_with_stride(
+                    mod_name.clone(),
+                    ser_s2_slot,
+                    &[(Record::Tag(Tag::Protected, el.m.st().names.of(&spec2_name)), MODULE_LAYER)],
+                    stride,
+                );
+                let (ser_before_state, _, _) = {
+                    let mut meta = Meta::enter(&mut el).expect("meta image");
+                    env::test_sync_version_and_state(&mut meta.rt, v_child_ser, ext_idx).expect("serial child before")
+                };
+                let ser_before = env::test_simple_ext_name_entries(&ser_before_state);
+                assert_eq!(ser_before.first().map(String::as_str), Some(spec2_name.as_str()));
+                assert_eq!(ser_before.get(1).map(String::as_str), Some(spec1_name.as_str()));
+                assert_eq!(ser_before.last().map(String::as_str), Some(local_name.as_str()));
+
+                super::super::restore_environment::<NativeMeta>(&cp_ser, true);
+                let (ser_after_state, _, _) = {
+                    let mut meta = Meta::enter(&mut el).expect("meta image");
+                    env::test_sync_version_and_state(&mut meta.rt, v_child_ser, ext_idx).expect("serial child after")
+                };
+                let ser_after = env::test_simple_ext_name_entries(&ser_after_state);
+                assert_eq!(ser_after.first().map(String::as_str), Some(spec1_name.as_str()));
+                assert_eq!(ser_after.last().map(String::as_str), Some(local_name.as_str()));
+                drop(v_child_ser_obj);
+                drop(v_par_ser_obj);
+
+                // --- Worker path ---
+                // 1. Parent version created with distinct version-local entry `LocalOnly` BEFORE worker slot.
+                // 2. Worker slot `slot` is reserved (empty gap); `Spec1` is logged AFTER `ceiling` and synced into parent.
+                // 3. Child version is derived AFTER `Spec1` via real `set_version` (distinct from `old_base`, NO child undo
+                //    for `Spec1`, watermark >= `Spec1`!).
+                // 4. Checkpoint `cp_wrk` is taken; `Spec2` is logged and synced into child.
+                // 5. Worker splices `worker_names` at `slot` (BEFORE `Spec1` and `Spec2`!).
+                super::super::restore_environment::<NativeMeta>(&cp_clean, true);
+                super::super::drop_records(&mod_name);
+                set_worker(None);
+                let (v_par_wrk_obj, v_par_wrk, ext_idx_w) = {
+                    let mut meta = Meta::enter(&mut el).expect("meta image");
+                    env::test_make_local_protected_version(&mut meta.rt, &local_name).expect("worker local parent")
+                };
+                assert_eq!(ext_idx_w, ext_idx);
+                let slot = ((super::super::record_revision() / stride) + 2) * stride;
+                let ceiling = slot + stride;
+                let _ = super::super::splice_records_after_with_stride(
+                    mod_name.clone(),
+                    ceiling,
+                    &[(Record::Tag(Tag::Protected, el.m.st().names.of(&spec1_name)), MODULE_LAYER)],
+                    stride,
+                );
+                let (v_child_wrk_obj, v_child_wrk) = {
+                    let mut meta = Meta::enter(&mut el).expect("meta image");
+                    env::test_sync_version_and_state(&mut meta.rt, v_par_wrk, ext_idx).expect("worker sync parent Spec1");
+                    env::test_derive_version_other_ext(&mut meta.rt, v_par_wrk_obj.borrow()).expect("worker derive child")
+                };
+                let cp_wrk = super::super::environment_checkpoint::<NativeMeta>();
+                let _ = super::super::splice_records_after_with_stride(
+                    mod_name.clone(),
+                    ceiling + stride,
+                    &[(Record::Tag(Tag::Protected, el.m.st().names.of(&spec2_name)), MODULE_LAYER)],
+                    stride,
+                );
+                {
+                    let mut meta = Meta::enter(&mut el).expect("meta image");
+                    env::test_sync_version_and_state(&mut meta.rt, v_child_wrk, ext_idx).expect("worker child sync Spec2");
+                }
+
+                // Now worker splices `worker_names` at `slot` (BEFORE `Spec1` and `Spec2`)!
+                let wrk_batch: Vec<_> = worker_names.iter()
+                    .map(|n| (Record::Tag(Tag::Protected, el.m.st().names.of(n)), MODULE_LAYER))
+                    .collect();
+                let (prev_ins, prev_shifted, prev_all) =
+                    super::super::preview_splice_records_after_with_stride(&mod_name, slot, &wrk_batch, &[], stride);
+                assert_eq!(prev_shifted.is_some(), expect_overflow, "{label}: unexpected shift {prev_shifted:?}");
+                let mut mask = 0u64;
+                for e in &prev_ins {
+                    mask |= super::super::records::record_bucket_mask(&e.record);
+                }
+                let staged = {
+                    let mut meta = Meta::enter(&mut el).expect("meta image");
+                    env::prepare_spliced_records(&mut meta.rt, &prev_ins, prev_shifted, &prev_all, mask)
+                        .expect("prepare_spliced_records")
+                };
+                let (ins, shifted) = super::super::splice_records_after_with_stride(mod_name.clone(), slot, &wrk_batch, stride);
+                assert_eq!(shifted, prev_shifted);
+                let logged_ids: Vec<u64> = ins.iter().map(|e| e.id).collect();
+                QUEUE.with(|q| q.borrow_mut().worker_record_ids.extend(&logged_ids));
+                {
+                    let mut meta = Meta::enter(&mut el).expect("meta image");
+                    if let Some((old_ceil, shift)) = shifted {
+                        env::shift_applied_after(&mut meta.rt, old_ceil, shift);
+                    }
+                    env::commit_spliced_records(&mut meta.rt, staged);
+                }
+
+                // Before rollback: child version MUST match serial oracle exact order & multiplicity!
+                let (wrk_before_state, _, _) = {
+                    let mut meta = Meta::enter(&mut el).expect("meta image");
+                    env::test_sync_version_and_state(&mut meta.rt, v_child_wrk, ext_idx).expect("worker child before")
+                };
+                let wrk_before = env::test_simple_ext_name_entries(&wrk_before_state);
+                assert_eq!(wrk_before, ser_before, "{label}: before rollback, derived child must match serial oracle");
+
+                // After rollback of `Spec2`: child version MUST preserve `LocalOnly`, all worker records, and `Spec1` in exact serial order!
+                super::super::restore_environment::<NativeMeta>(&cp_wrk, true);
+                let (wrk_after_state, _, _) = {
+                    let mut meta = Meta::enter(&mut el).expect("meta image");
+                    env::test_sync_version_and_state(&mut meta.rt, v_child_wrk, ext_idx).expect("worker child after")
+                };
+                let wrk_after = env::test_simple_ext_name_entries(&wrk_after_state);
+                assert_eq!(wrk_after, ser_after, "{label}: after rollback, derived child must match serial oracle");
+
+                drop(v_child_wrk_obj);
+                drop(v_par_wrk_obj);
+            }
             super::super::drop_records(&mod_name);
         }).unwrap().join().unwrap();
     }

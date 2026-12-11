@@ -1221,6 +1221,80 @@ fn splice_records_after_with_stride(
     })
 }
 
+/// Pure read-only preview of [`splice_records_after_with_stride`]: computes the exact post-splice `inserted`
+/// entries (with `attach` bound onto the fresh preview `Rc<Logged>`s), optional `(old_ceiling, shift)`, and full
+/// sorted module log without mutating `RECORDS`, `RECORD_REVISION`, or `RECORD_SHIFTS`.
+fn preview_splice_records_after_with_stride(
+    module: &str,
+    after_rev: usize,
+    batch: &[(crate::record::Record, crate::record::RecordLayer)],
+    attach: &[env::State],
+    stride: usize,
+) -> (Vec<std::rc::Rc<Logged>>, Option<(usize, usize)>, im::Vector<std::rc::Rc<Logged>>) {
+    let base = (after_rev / stride) * stride;
+    let ceiling = base + stride;
+    RECORDS.with(|r| {
+        let records = r.borrow();
+        let mut entries = records.get(module).map(|l| l.entries.clone()).unwrap_or_default();
+        if batch.is_empty() {
+            return (Vec::new(), None, entries);
+        }
+        let pos = match entries.binary_search_by(|l| (l.id as usize).cmp(&ceiling)) { Ok(k) | Err(k) => k };
+        let prev_id = if pos > 0 { entries[pos - 1].id as usize } else { base };
+        let start_id = prev_id.max(base) + 1;
+        let end_id = start_id + batch.len();
+        let mut shifted = None;
+        if end_id > ceiling {
+            let extra_strides = ((end_id - ceiling) + stride - 1) / stride;
+            let shift = extra_strides * stride;
+            if pos < entries.len() {
+                let mut next_entries = im::Vector::new();
+                for (idx, l) in entries.iter().enumerate() {
+                    if idx < pos {
+                        next_entries.push_back(l.clone());
+                    } else {
+                        next_entries.push_back(std::rc::Rc::new(Logged {
+                            id: l.id + shift as u64,
+                            record: l.record.clone(),
+                            layer: l.layer,
+                            epoch: l.epoch,
+                            lean_entries: l.lean_entries.clone(),
+                        }));
+                    }
+                }
+                entries = next_entries;
+            }
+            shifted = Some((ceiling, shift));
+        }
+        let mut inserted = Vec::with_capacity(batch.len());
+        for (offset, (rec, layer)) in batch.iter().enumerate() {
+            let id = start_id + offset;
+            let entry = std::rc::Rc::new(Logged {
+                id: id as u64,
+                record: rec.clone(),
+                layer: *layer,
+                epoch: LOG_EPOCH.get(),
+                lean_entries: Default::default(),
+            });
+            if let Some(lasting) = attach.get(offset) {
+                env::apply_prepared_record_entries(&entry, lasting.clone());
+            }
+            entries.insert(pos + offset, entry.clone());
+            inserted.push(entry);
+        }
+        (inserted, shifted, entries)
+    })
+}
+
+fn preview_splice_records_after(
+    module: &str,
+    after_rev: usize,
+    batch: &[(crate::record::Record, crate::record::RecordLayer)],
+    attach: &[env::State],
+) -> (Vec<std::rc::Rc<Logged>>, Option<(usize, usize)>, im::Vector<std::rc::Rc<Logged>>) {
+    preview_splice_records_after_with_stride(module, after_rev, batch, attach, RECORD_REV_STRIDE)
+}
+
 fn splice_records_after(
     module: String,
     after_rev: usize,
@@ -5998,74 +6072,66 @@ impl<C: Core> Elab<C> {
         Ok((0, logged_ids))
     }
 
-    /// Infallibly publish already-validated and already-retained worker records into `module_records`, native held
-    /// entries, and `RECORDS` at `after_rev`, preserving exact source order even across stride overflow.
-    /// Returns `(spliced, logged_ids, shifted)`.
-    fn take_prepared_records_at(
+    /// Pure read-only planning of which prepared worker records will be logged into `RECORDS` and at which layer,
+    /// without mutating `module_records`, `effects.entries`, or native held entries.
+    fn plan_prepared_records_log(
+        &self,
+        recs: &[(crate::record::Record, Option<env::State>)],
+        module_slot: Option<usize>,
+    ) -> (Vec<(crate::record::Record, crate::record::RecordLayer)>, Vec<env::State>) {
+        let mut spliced = 0usize;
+        let mut to_log = Vec::new();
+        let mut to_attach = Vec::new();
+        for (rec, lasting) in recs {
+            if matches!(rec, crate::record::Record::Tag(crate::record::Tag::Namespace, _)) {
+                continue;
+            }
+            let layer = if let Some(slot) = module_slot && slot + spliced <= self.module_records.len() + spliced {
+                if !self.in_example {
+                    spliced += 1;
+                }
+                crate::record::MODULE_LAYER
+            } else {
+                self.effects.entries.layer
+            };
+            if let Some(lasting) = lasting {
+                to_log.push((rec.clone(), layer));
+                to_attach.push(lasting.clone());
+            }
+        }
+        (to_log, to_attach)
+    }
+
+    /// Infallibly publish already-staged worker records into `module_records`, `effects.entries`, `file_namespaces`,
+    /// and native held entries. Returns the number of records inserted into `module_records`.
+    fn publish_prepared_records_into_elab(
         &mut self,
         recs: Vec<(crate::record::Record, Option<env::State>)>,
         module_slot: Option<usize>,
-        after_rev: usize,
-    ) -> (usize, Vec<u64>, Option<(usize, usize)>) {
+    ) -> usize {
         let mut spliced = 0usize;
-        let mut to_log: Vec<(crate::record::Record, crate::record::RecordLayer)> = Vec::new();
-        let mut to_attach: Vec<env::State> = Vec::new();
-        for (rec, lasting) in recs {
+        for (rec, _) in recs {
             match rec {
                 crate::record::Record::Tag(crate::record::Tag::Namespace, n) => {
                     let _ = self.register_namespace(n);
                 }
                 rec => {
-                    let layer = if let Some(slot) = module_slot && slot + spliced <= self.module_records.len() {
+                    if let Some(slot) = module_slot && slot + spliced <= self.module_records.len() {
                         self.m.add_held_entry(&rec);
                         if !self.in_example {
-                            self.module_records.insert(slot + spliced, rec.clone());
+                            self.module_records.insert(slot + spliced, rec);
                             spliced += 1;
                         }
-                        crate::record::MODULE_LAYER
                     } else {
                         self.m.add_held_entry(&rec);
                         if !self.in_example {
-                            self.effects.entries.push(rec.clone());
+                            self.effects.entries.push(rec);
                         }
-                        self.effects.entries.layer
-                    };
-                    if let Some(lasting) = lasting {
-                        to_log.push((rec, layer));
-                        to_attach.push(lasting);
                     }
                 }
             }
         }
-        if to_log.is_empty() {
-            return (spliced, Vec::new(), None);
-        }
-        let mod_name = self.m.st_ref().names.display(self.module).to_string();
-        let (inserted, shifted) = splice_records_after(mod_name.clone(), after_rev, &to_log);
-        let mut logged_ids = Vec::with_capacity(inserted.len());
-        let mut invalidate_mask = 0u64;
-        for (logged, lasting) in inserted.into_iter().zip(to_attach) {
-            env::apply_prepared_record_entries(&logged, lasting);
-            logged_ids.push(logged.id);
-            invalidate_mask |= records::record_bucket_mask(&logged.record);
-        }
-        if let Some(mut meta) = Meta::enter(self) {
-            if let Some((old_ceiling, shift)) = shifted {
-                env::shift_applied_after(&mut meta.rt, old_ceiling, shift);
-            }
-            if !logged_ids.is_empty() {
-                let mark = (meta.rt.elab() as &mut dyn std::any::Any)
-                    .downcast_mut::<Elab<crate::meta::Meta>>()
-                    .map(|elab| elab.m.import_work_begin());
-                let _ = env::apply_spliced_records(&mut meta.rt, &mod_name, &logged_ids, invalidate_mask);
-                if let Some(mark) = mark
-                    && let Some(elab) = (meta.rt.elab() as &mut dyn std::any::Any).downcast_mut::<Elab<crate::meta::Meta>>()
-                {
-                    elab.m.import_work_end(mark);
-                }
-            }
-        }
-        (spliced, logged_ids, shifted)
+        spliced
     }
 
     /// Take up record `r` of Lean code with its `RecordEntry`s `entries`: in force natively, and logged for the module
