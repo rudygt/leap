@@ -92,6 +92,7 @@ unsafe extern "C" {
     safe fn leap_allocator_set_zygote_default_shared();
     safe fn leap_allocator_swap_private() -> u8;
     safe fn leap_allocator_swap_shared() -> u8;
+    safe fn leap_allocator_swap_dedicated_pages() -> u8;
     safe fn leap_allocator_restore_mode(prev: u8);
     safe fn leap_allocator_spawn_raw_thread(entry: extern "C" fn(usize), arg: usize, stack_size: usize, detached: bool) -> usize;
     safe fn leap_allocator_join_raw_thread(handle: usize);
@@ -491,6 +492,14 @@ pub fn enter_zygote_shared() -> ZygoteHeapGuard {
     ZygoteHeapGuard(leap_allocator_swap_shared(), std::marker::PhantomData)
 }
 
+/// Like [`enter_zygote_shared`], placing allocations of at least 4 KiB on dedicated whole pages so
+/// [`retire_published_generation`] with `dedicated_pages = true` can release them back to the OS
+/// once the exclusive zygote owner replaces the generation.
+#[inline]
+pub fn enter_zygote_dedicated_pages() -> ZygoteHeapGuard {
+    ZygoteHeapGuard(leap_allocator_swap_dedicated_pages(), std::marker::PhantomData)
+}
+
 /// At the start of a thread of a forked child or of a zygote with a frozen base, before the thread allocates: it
 /// allocates from the heap the process's forking thread does ([`after_fork`], [`freeze_base`]). In any other process
 /// it changes nothing.
@@ -846,5 +855,99 @@ mod tests {
         assert!(raw.contains("\"owner\":\"restore_consts\""), "missing restore_consts owner: {raw}");
         assert!(raw.contains("\"owner\":\"restore_records\""), "missing restore_records owner: {raw}");
         assert!(raw.contains("\"owner\":\"compile_module\""), "missing compile_module owner: {raw}");
+    }
+
+    #[test]
+    fn priv_small_slab_reclaims_empty_chunks_and_recycles() {
+        if run_in_single_thread_subproc("allocator::tests::priv_small_slab_reclaims_empty_chunks_and_recycles") {
+            return;
+        }
+        let zpid = match crate::process::fork_child_pidfd("priv-slab-reclaim").expect("fork slab test") {
+            Some((pid, _pidfd)) => pid,
+            None => {
+                freeze_base();
+                set_zygote_default_private();
+                // Round-trip every small size class + realloc.
+                let mut check: Vec<Vec<u8>> = Vec::new();
+                for &sz in &[16usize, 24, 32, 48, 64, 96, 128, 256, 512, 1024, 4096, 8192, 16384, 70000] {
+                    let mut v = vec![(sz & 0xFF) as u8; sz];
+                    v.push(0xAB);
+                    check.push(v);
+                }
+                for (i, &sz) in [16usize, 24, 32, 48, 64, 96, 128, 256, 512, 1024, 4096, 8192, 16384, 70000].iter().enumerate() {
+                    assert_eq!(check[i].len(), sz + 1);
+                    assert_eq!(check[i][0], (sz & 0xFF) as u8);
+                    assert_eq!(check[i][sz], 0xAB);
+                }
+                drop(check);
+                // Burst 1: allocate ~8 MiB of 64-byte boxes, then drop all of them.
+                {
+                    let mut boxes: Vec<Box<[u64; 8]>> = Vec::with_capacity(131072);
+                    for i in 0u64..131072 {
+                        boxes.push(Box::new([i; 8]));
+                    }
+                    assert_eq!(boxes[12345][0], 12345);
+                }
+                let used_after_burst1 = priv_used_bytes();
+                // Burst 2: allocate ~8 MiB of 256-byte boxes — must reuse recycled 64 KiB chunks
+                // from burst 1 rather than growing `priv_used_bytes()` by another 8 MiB.
+                {
+                    let mut boxes: Vec<Box<[u64; 32]>> = Vec::with_capacity(32768);
+                    for i in 0u64..32768 {
+                        boxes.push(Box::new([i; 32]));
+                    }
+                    assert_eq!(boxes[20000][31], 20000);
+                }
+                let used_after_burst2 = priv_used_bytes();
+                assert!(
+                    used_after_burst2 <= used_after_burst1 + 2 * 1024 * 1024,
+                    "small-slab chunks were not recycled: burst1={} MiB, burst2={} MiB",
+                    used_after_burst1 >> 20,
+                    used_after_burst2 >> 20,
+                );
+                crate::process::exit_now(0);
+            }
+        };
+        let status = crate::process::wait_status(crate::process::wait(zpid).expect("reap slab test"));
+        assert!(status.success(), "priv-slab-reclaim child failed: {status:?}");
+    }
+
+    #[test]
+    fn dedicated_pages_guard_reclaims_interior_retired_generation() {
+        if run_in_single_thread_subproc("allocator::tests::dedicated_pages_guard_reclaims_interior_retired_generation") {
+            return;
+        }
+        let zpid = match crate::process::fork_child_pidfd("ded-pages-retire").expect("fork ded test") {
+            Some((pid, _pidfd)) => pid,
+            None => {
+                freeze_base();
+                set_zygote_default_private();
+                let (interior_ptr, map_bytes) = {
+                    let _ded = enter_zygote_dedicated_pages();
+                    let mut m: std::collections::HashMap<u64, u64> = std::collections::HashMap::with_capacity(1024);
+                    for i in 0u64..1024 {
+                        m.insert(i, i * 3);
+                    }
+                    let ptr = m.iter().next().map_or(0, |(k, _)| k as *const u64 as usize);
+                    let bytes = m.capacity() * std::mem::size_of::<(u64, u64)>();
+                    std::mem::forget(m);
+                    (ptr, bytes)
+                };
+                assert_ne!(interior_ptr, 0);
+                let rel_before = pub_released_bytes();
+                retire_published_generation(interior_ptr, map_bytes, true);
+                let rel_after = pub_released_bytes();
+                assert!(
+                    rel_after >= rel_before + 16384,
+                    "expected dedicated-page HashMap release >= 16 KiB, got before={rel_before} after={rel_after}"
+                );
+                // Second retire of the same pointer must be an idempotent no-op (no double-release).
+                retire_published_generation(interior_ptr, map_bytes, true);
+                assert_eq!(pub_released_bytes(), rel_after);
+                crate::process::exit_now(0);
+            }
+        };
+        let status = crate::process::wait_status(crate::process::wait(zpid).expect("reap ded test"));
+        assert!(status.success(), "ded-pages-retire child failed: {status:?}");
     }
 }
