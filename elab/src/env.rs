@@ -649,7 +649,8 @@ struct ArtifactTable {
     chunks_epoch: u64,
     tail: Vec<crate::artifact::Hash>,
     base_by_hash: Option<&'static rustc_hash::FxHashMap<crate::artifact::Hash, u32>>,
-    pub_by_hash: Vec<&'static rustc_hash::FxHashMap<crate::artifact::Hash, u32>>,
+    /// Three inline published tiers (`[0]=big`, `[1]=mid`, `[2]=small`), capping lookups at 3 probes.
+    pub_by_hash: [Option<&'static rustc_hash::FxHashMap<crate::artifact::Hash, u32>>; 3],
     by_hash: rustc_hash::FxHashMap<crate::artifact::Hash, u32>,
     epoch: u64,
 }
@@ -680,7 +681,7 @@ impl ArtifactTable {
         if let Some(&id) = self.by_hash.get(hash) {
             return Some(id);
         }
-        for layer in self.pub_by_hash.iter().rev() {
+        for layer in self.pub_by_hash.into_iter().flatten() {
             if let Some(&id) = layer.get(hash) {
                 return Some(id);
             }
@@ -689,71 +690,98 @@ impl ArtifactTable {
     }
 
     fn ensure_epoch(&mut self) {
+        const SMALL_CAP: usize = 64;
+        #[inline]
+        fn mid_cap(big_len: usize) -> usize {
+            512usize.max(big_len.isqrt().saturating_mul(4))
+        }
+        fn retire_map(m: &'static rustc_hash::FxHashMap<crate::artifact::Hash, u32>) {
+            if let Some((k, _)) = m.iter().next() {
+                crate::shared::retire_published_generation(
+                    k as *const crate::artifact::Hash as usize,
+                    m.capacity() * std::mem::size_of::<(crate::artifact::Hash, u32)>(),
+                    true,
+                );
+            }
+            crate::shared::retire_published_generation(
+                m as *const rustc_hash::FxHashMap<crate::artifact::Hash, u32> as usize,
+                std::mem::size_of::<rustc_hash::FxHashMap<crate::artifact::Hash, u32>>(),
+                true,
+            );
+        }
         if leap_sys::allocator::zygote_routing() {
-            let _shared = leap_sys::allocator::enter_zygote_shared();
             let cur = leap_sys::allocator::publish_epoch();
             if self.epoch < cur {
                 if self.tail.capacity() > 0 {
-                    let fresh = self.tail.clone();
+                    let fresh = {
+                        let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                        self.tail.clone()
+                    };
                     let old = std::mem::replace(&mut self.tail, fresh);
+                    crate::shared::retire_published_slice(&old, true);
                     std::mem::forget(old);
                 }
                 if !self.by_hash.is_empty() {
                     let old_m = std::mem::take(&mut self.by_hash);
-                    let mut fresh_layers = self.pub_by_hash.clone();
-                    if fresh_layers.last().is_some_and(|top| top.len() <= old_m.len()) {
-                        let mut to_merge = {
-                            let _priv = leap_sys::allocator::enter_zygote_private();
-                            Vec::new()
+                    let [big, mid, small] = self.pub_by_hash;
+                    let s_total = old_m.len() + small.map_or(0, rustc_hash::FxHashMap::len);
+                    if small.is_none() && old_m.len() <= SMALL_CAP {
+                        let boxed: &'static rustc_hash::FxHashMap<crate::artifact::Hash, u32> = {
+                            let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                            Box::leak(Box::new(old_m))
                         };
-                        let mut total = old_m.len();
-                        while let Some(&top) = fresh_layers.last()
-                            && top.len() <= total
-                        {
-                            fresh_layers.pop();
-                            total += top.len();
-                            let _priv = leap_sys::allocator::enter_zygote_private();
-                            to_merge.push(top);
-                        }
+                        self.pub_by_hash[2] = Some(boxed);
+                    } else {
+                        let (target_tier, total, merge_mid, merge_big) = if s_total <= SMALL_CAP {
+                            (2usize, s_total, false, false)
+                        } else {
+                            let m_total = s_total + mid.map_or(0, rustc_hash::FxHashMap::len);
+                            if m_total <= mid_cap(big.map_or(0, rustc_hash::FxHashMap::len)) {
+                                (1usize, m_total, true, false)
+                            } else {
+                                (0usize, m_total + big.map_or(0, rustc_hash::FxHashMap::len), true, true)
+                            }
+                        };
                         let mut merged = {
                             let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
                             rustc_hash::FxHashMap::with_capacity_and_hasher(total, Default::default())
                         };
-                        for (&k, &v) in &old_m {
-                            merged.insert(k, v);
+                        if merge_big && let Some(t) = big {
+                            for (&k, &v) in t { merged.insert(k, v); }
                         }
-                        for &top in &to_merge {
-                            for (&k, &v) in top {
-                                merged.entry(k).or_insert(v);
-                            }
+                        if merge_mid && let Some(t) = mid {
+                            for (&k, &v) in t { merged.insert(k, v); }
                         }
+                        if let Some(t) = small {
+                            for (&k, &v) in t { merged.insert(k, v); }
+                        }
+                        for (&k, &v) in &old_m { merged.insert(k, v); }
                         let old_m_ptr = old_m.iter().next().map_or(0, |(k, _)| k as *const crate::artifact::Hash as usize);
                         let old_m_bytes = old_m.capacity() * std::mem::size_of::<(crate::artifact::Hash, u32)>();
                         std::mem::forget(old_m);
-                        fresh_layers.push(Box::leak(Box::new(merged)));
+                        let boxed: &'static rustc_hash::FxHashMap<crate::artifact::Hash, u32> = {
+                            let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                            Box::leak(Box::new(merged))
+                        };
+                        match target_tier {
+                            2 => self.pub_by_hash[2] = Some(boxed),
+                            1 => {
+                                self.pub_by_hash[1] = Some(boxed);
+                                self.pub_by_hash[2] = None;
+                            }
+                            _ => {
+                                self.pub_by_hash[0] = Some(boxed);
+                                self.pub_by_hash[1] = None;
+                                self.pub_by_hash[2] = None;
+                            }
+                        }
                         if old_m_ptr != 0 {
                             crate::shared::retire_published_generation(old_m_ptr, old_m_bytes, true);
                         }
-                        for top in to_merge {
-                            let top_ptr = top.iter().next().map_or(
-                                top as *const rustc_hash::FxHashMap<crate::artifact::Hash, u32> as usize,
-                                |(k, _)| k as *const crate::artifact::Hash as usize,
-                            );
-                            crate::shared::retire_published_generation(
-                                top_ptr,
-                                std::mem::size_of::<rustc_hash::FxHashMap<crate::artifact::Hash, u32>>()
-                                    + top.capacity() * std::mem::size_of::<(crate::artifact::Hash, u32)>(),
-                                true,
-                            );
-                        }
-                    } else {
-                        fresh_layers.push(Box::leak(Box::new(old_m)));
+                        if let Some(t) = small { retire_map(t); }
+                        if merge_mid && let Some(t) = mid { retire_map(t); }
+                        if merge_big && let Some(t) = big { retire_map(t); }
                     }
-                    let old_layers = std::mem::replace(&mut self.pub_by_hash, fresh_layers);
-                    let old_layers_ptr = old_layers.as_ptr() as usize;
-                    let old_layers_bytes = old_layers.capacity() * std::mem::size_of::<&'static rustc_hash::FxHashMap<crate::artifact::Hash, u32>>();
-                    std::mem::forget(old_layers);
-                    crate::shared::retire_published_generation(old_layers_ptr, old_layers_bytes, false);
                 } else if self.by_hash.capacity() > 0 {
                     let old = std::mem::take(&mut self.by_hash);
                     std::mem::forget(old);
@@ -772,7 +800,7 @@ fn artifact_table() -> &'static std::sync::Mutex<ArtifactTable> {
         chunks_epoch: 0,
         tail: Vec::new(),
         base_by_hash: None,
-        pub_by_hash: Vec::new(),
+        pub_by_hash: [None; 3],
         by_hash: Default::default(),
         epoch: 0,
     }))
@@ -786,24 +814,45 @@ fn intern_artifact(hash: crate::artifact::Hash) -> u32 {
     let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
     t.ensure_epoch();
     let id = u32::try_from(t.len()).expect("artifact table overflow");
-    t.tail.push(hash);
+    {
+        let _eph = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_ephemeral);
+        t.tail.push(hash);
+    }
     if t.tail.len() == ARTIFACT_TABLE_CHUNK {
         let full = std::mem::take(&mut t.tail);
+        let frozen_chunk: &'static [crate::artifact::Hash] = if leap_sys::allocator::zygote_routing() {
+            let copied = {
+                let _dense = leap_sys::allocator::enter_zygote_dense();
+                full.as_slice().to_vec().into_boxed_slice()
+            };
+            crate::shared::retire_published_slice(&full, true);
+            std::mem::forget(full);
+            Box::leak(copied)
+        } else {
+            Box::leak(full.into_boxed_slice())
+        };
         if leap_sys::allocator::zygote_routing() {
             let cur = leap_sys::allocator::publish_epoch();
             if t.chunks_epoch < cur {
                 if t.chunks.capacity() > 0 {
-                    let fresh = t.chunks.clone();
+                    let fresh = {
+                        let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                        t.chunks.clone()
+                    };
                     let old = std::mem::replace(&mut t.chunks, fresh);
-                    crate::shared::retire_published_slice(&old, false);
+                    crate::shared::retire_published_slice(&old, true);
                     std::mem::forget(old);
                 }
                 t.chunks_epoch = cur;
             }
         }
-        t.chunks.push(Box::leak(full.into_boxed_slice()));
+        let _eph = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_ephemeral);
+        t.chunks.push(frozen_chunk);
     }
-    t.by_hash.insert(hash, id);
+    {
+        let _ded = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dedicated_pages);
+        t.by_hash.insert(hash, id);
+    }
     id
 }
 
@@ -824,10 +873,10 @@ pub(crate) fn reseat_artifact_table() {
     }
     t.base_hashes = if flat.is_empty() { None } else { Some(Box::leak(flat.into_boxed_slice())) };
     t.base_by_hash = if flat_map.is_empty() { None } else { Some(Box::leak(Box::new(flat_map))) };
+    t.pub_by_hash = [None; 3];
     let old = (
         std::mem::take(&mut t.chunks),
         std::mem::take(&mut t.tail),
-        std::mem::take(&mut t.pub_by_hash),
         std::mem::take(&mut t.by_hash),
     );
     std::mem::forget(old);
@@ -838,12 +887,10 @@ pub(crate) fn layer_artifact_table_for_lane() {
     let mut t = artifact_table().lock().expect("artifact table");
     let fresh_chunks = t.chunks.clone();
     let fresh_tail = t.tail.clone();
-    let fresh_pub = t.pub_by_hash.clone();
     let fresh_map = t.by_hash.clone();
     let old = (
         std::mem::replace(&mut t.chunks, fresh_chunks),
         std::mem::replace(&mut t.tail, fresh_tail),
-        std::mem::replace(&mut t.pub_by_hash, fresh_pub),
         std::mem::replace(&mut t.by_hash, fresh_map),
     );
     std::mem::forget(old);

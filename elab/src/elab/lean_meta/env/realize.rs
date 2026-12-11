@@ -233,6 +233,7 @@ impl View {
     /// The current view, its derived lookups left out: they start empty in an isolated realization or a
     /// restored view, and the caller keeps its warmed caches.
     pub(super) fn capture(exts: &Exts) -> Self {
+        exts.mark_view_tables_captured();
         Self {
             base: exts.base.clone(), envs: Default::default(), current_epoch: exts.current_epoch, frames_epoch: exts.frames_epoch, forwarded_prefix: exts.forwarded_prefix, forwarded_exts: exts.forwarded_exts.clone(), added_at: exts.added_at.snapshot(),
             consts: Default::default(), dependency_layer: exts.dependency_layer, layers_ready: exts.layers_ready,
@@ -251,6 +252,7 @@ impl View {
     /// constants are its own, its epoch and bindings, and a constant it saw that left the engine since is a retired
     /// form of its binding. Swapping again goes back.
     pub(super) fn swap_extensions(&mut self, exts: &mut Exts) {
+        exts.mark_view_tables_captured();
         macro_rules! fields { ($($f:ident),* $(,)?) => { $(std::mem::swap(&mut self.$f, &mut exts.$f);)* } }
         fields!(base, envs, forwarded_exts, dependency_layer, layers_ready, main_module, order, scoped_dependency_layer,
             scoped_entries_layer, scope_log, scope_seen, initial, replay_local, record_module, visible, module_error, project,
@@ -787,12 +789,17 @@ fn register_context<C: Core>(rt: &mut Rt<H<C>>, context: impl FnOnce(ContextSlot
     // The zygote, its base frozen, keeps what it makes for its lanes: a kept context is never counted again.
     if crate::shared::in_zygote_mode() && leap_sys::allocator::zygote_routing() {
         debug_assert!(scopes.contexts.is_empty(), "a zygote context counted after the base froze");
+        // A kept context clones `Info` (simp_data, inst_trie, project_views) and `Exts` view tables
+        // into `'static` storage; pin current bulk prefixes and mark view tables captured so no
+        // subsequent reclamation can free anything referenced by this kept context.
+        leap_sys::allocator::pub_pin_bulk_regions();
         let id = base + 1;
         let kept: &'static Context = {
             let _shared = leap_sys::allocator::enter_zygote_shared();
             Box::leak(Box::new(context(ContextSlot { id, expired: None })))
         };
         scopes.kept.insert(id, kept);
+        rt.host.exts.mark_view_tables_captured();
         return CtxRef::Kept(kept);
     }
     let id = scopes.free_contexts.pop().unwrap_or(base + scopes.contexts.len() + 1);

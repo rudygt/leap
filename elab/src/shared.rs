@@ -22,7 +22,7 @@ pub fn in_zygote_mode() -> bool {
 #[derive(Debug)]
 pub enum Shared<T: 'static> {
     Live(Rc<T>),
-    Zygote(Box<T>, u64),
+    Zygote(Box<T>, u32),
     Frozen(&'static T),
     #[doc(hidden)]
     Moved,
@@ -70,7 +70,7 @@ impl<T: Clone + 'static> Clone for Shared<T> {
                     let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
                     let _kind = leap_sys::allocator::zygote_routing().then(|| leap_sys::allocator::enter_pub_kind(leap_sys::allocator::PUB_KIND_CLONE));
                     let p0 = if leap_sys::allocator::pub_trace() { leap_sys::allocator::pub_used_bytes() } else { 0 };
-                    let out = Self::Zygote(Box::new((**b).clone()), leap_sys::allocator::publish_epoch());
+                    let out = Self::Zygote(Box::new((**b).clone()), leap_sys::allocator::publish_epoch() as u32);
                     if leap_sys::allocator::pub_trace() {
                         let p1 = leap_sys::allocator::pub_used_bytes();
                         if p1 > p0 + 16 * 1024 {
@@ -216,7 +216,7 @@ impl<T: Default + 'static> Default for Shared<T> {
 impl<T: 'static> From<T> for Shared<T> {
     fn from(value: T) -> Self {
         if in_zygote_mode() {
-            Self::Zygote(Box::new(value), leap_sys::allocator::publish_epoch())
+            Self::Zygote(Box::new(value), leap_sys::allocator::publish_epoch() as u32)
         } else {
             Self::Live(Rc::new(value))
         }
@@ -344,7 +344,7 @@ impl<T: 'static> Shared<T> {
                 self.freeze();
             }
             Self::Zygote(b, ep) => {
-                if leap_sys::allocator::zygote_routing() && *ep < leap_sys::allocator::publish_epoch() {
+                if leap_sys::allocator::zygote_routing() && (*ep as u64) < leap_sys::allocator::publish_epoch() {
                     self.freeze();
                 } else {
                     f(b);
@@ -359,7 +359,7 @@ impl<T: 'static> Shared<T> {
     /// Return a mutable reference only if this is a uniquely owned handle (never clones or mutates `Frozen`).
     #[inline]
     pub fn is_stale_zygote(&self) -> bool {
-        matches!(self, Self::Zygote(_, ep) if leap_sys::allocator::zygote_routing() && *ep < leap_sys::allocator::publish_epoch())
+        matches!(self, Self::Zygote(_, ep) if leap_sys::allocator::zygote_routing() && (*ep as u64) < leap_sys::allocator::publish_epoch())
     }
 
     #[inline]
@@ -375,7 +375,7 @@ impl<T: 'static> Shared<T> {
         match self {
             Self::Live(rc) => Rc::get_mut(rc),
             Self::Zygote(b, ep) => {
-                if leap_sys::allocator::zygote_routing() && *ep < leap_sys::allocator::publish_epoch() {
+                if leap_sys::allocator::zygote_routing() && (*ep as u64) < leap_sys::allocator::publish_epoch() {
                     None
                 } else {
                     Some(&mut **b)
@@ -423,7 +423,7 @@ impl<T: Clone + 'static> DerefMut for Shared<T> {
             *self = if in_zygote_mode() {
                 let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
                 let _kind = leap_sys::allocator::zygote_routing().then(|| leap_sys::allocator::enter_pub_kind(leap_sys::allocator::PUB_KIND_THAW));
-                let p0 = leap_sys::allocator::pub_used_bytes();
+                let p0 = if leap_sys::allocator::pub_trace() { leap_sys::allocator::pub_used_bytes() } else { 0 };
                 let b = Box::new((*r).clone());
                 if leap_sys::allocator::pub_trace() {
                     let p1 = leap_sys::allocator::pub_used_bytes();
@@ -432,7 +432,7 @@ impl<T: Clone + 'static> DerefMut for Shared<T> {
                     }
                 }
                 retire_published(old_ptr, false);
-                Self::Zygote(b, leap_sys::allocator::publish_epoch())
+                Self::Zygote(b, leap_sys::allocator::publish_epoch() as u32)
             } else {
                 Self::Live(Rc::new((*r).clone()))
             };
@@ -442,10 +442,10 @@ impl<T: Clone + 'static> DerefMut for Shared<T> {
             Self::Zygote(b, ep) => {
                 if leap_sys::allocator::zygote_routing() {
                     let cur = leap_sys::allocator::publish_epoch();
-                    if *ep < cur {
+                    if (*ep as u64) < cur {
                         let _shared = leap_sys::allocator::enter_zygote_shared();
                         let _kind = leap_sys::allocator::enter_pub_kind(leap_sys::allocator::PUB_KIND_EPOCH);
-                        let p0 = leap_sys::allocator::pub_used_bytes();
+                        let p0 = if leap_sys::allocator::pub_trace() { leap_sys::allocator::pub_used_bytes() } else { 0 };
                         let fresh = Box::new((**b).clone());
                         if leap_sys::allocator::pub_trace() {
                             let p1 = leap_sys::allocator::pub_used_bytes();
@@ -456,8 +456,8 @@ impl<T: Clone + 'static> DerefMut for Shared<T> {
                         let old = std::mem::replace(b, fresh);
                         let old_ptr = &*old as *const T;
                         std::mem::forget(old);
-                        retire_published(old_ptr, false);
-                        *ep = cur;
+                        retire_published(old_ptr, true);
+                        *ep = cur as u32;
                     }
                 }
                 &mut **b
@@ -596,20 +596,25 @@ impl<U: Clone + 'static> ChunkDir<U> {
         }
     }
     fn freeze_open_with(&mut self, mut f: impl FnMut(&mut U)) {
-        if let Some(blocks) = self.blocks.unique_mut() {
-            for b in blocks.iter_mut() {
-                if let Some(items) = b.unique_mut() {
-                    for u in items.iter_mut() {
-                        f(u);
+        if !self.blocks.is_frozen() {
+            self.blocks.freeze_with(|blocks| {
+                for b in blocks.iter_mut() {
+                    if !b.is_frozen() {
+                        b.freeze_with(|items| {
+                            for u in items.iter_mut() {
+                                f(u);
+                            }
+                        });
                     }
-                    b.freeze();
                 }
-            }
+            });
         }
-        if let Some(tail) = self.tail.unique_mut() {
-            for u in tail.iter_mut() {
-                f(u);
-            }
+        if !self.tail.is_frozen() {
+            self.tail.freeze_with(|tail| {
+                for u in tail.iter_mut() {
+                    f(u);
+                }
+            });
         }
     }
     fn pop(&mut self) -> Option<U> {
@@ -793,18 +798,28 @@ impl<T: Clone + 'static> AppendVec<T> {
     }
     /// Freeze only chunks and tail entries created or edited in the current publish epoch.
     pub fn freeze_open_with(&mut self, mut f: impl FnMut(&mut T)) {
-        self.chunks.freeze_open_with(|ch| {
-            if let Some(items) = ch.unique_mut() {
-                for v in items.iter_mut() {
+        if !self.base.is_frozen() {
+            self.base.freeze_with(|base| {
+                for v in base.iter_mut() {
                     f(v);
                 }
-                ch.freeze();
+            });
+        }
+        self.chunks.freeze_open_with(|ch| {
+            if !ch.is_frozen() {
+                ch.freeze_with(|items| {
+                    for v in items.iter_mut() {
+                        f(v);
+                    }
+                });
             }
         });
-        if let Some(tail) = self.tail.unique_mut() {
-            for v in tail.iter_mut() {
-                f(v);
-            }
+        if !self.tail.is_frozen() {
+            self.tail.freeze_with(|tail| {
+                for v in tail.iter_mut() {
+                    f(v);
+                }
+            });
         }
     }
     pub fn iter(&self) -> impl Iterator<Item = &T> {
@@ -931,25 +946,72 @@ impl<V: 'static> LaneVal<V> {
 
 pub struct LaneMap<K: 'static, V: 'static> {
     base: rustc_hash::FxHashMap<K, LaneVal<V>>,
-    pub_layers: Vec<&'static rustc_hash::FxHashMap<K, LaneVal<V>>>,
+    /// At most 3 inline published tiers, largest-first: `[big, mid, small]`, eliminating `Vec`
+    /// indirection and capping lookup depth at `<= 3` published probes forever.
+    pub_big: Option<&'static rustc_hash::FxHashMap<K, LaneVal<V>>>,
+    pub_mid: Option<&'static rustc_hash::FxHashMap<K, LaneVal<V>>>,
+    pub_small: Option<&'static rustc_hash::FxHashMap<K, LaneVal<V>>>,
     zygote: rustc_hash::FxHashMap<K, LaneVal<V>>,
     own: rustc_hash::FxHashMap<K, LaneVal<V>>,
     own_epoch: u64,
     /// True once a newer layer has inserted/removed a key that also exists in an older layer, so `get` must
-    /// check newest-to-oldest (`own` -> `zygote` -> `pub_layers` -> `base`). Otherwise `base` is checked first.
+    /// check newest-to-oldest (`own` -> `zygote` -> `pub_small` -> `pub_mid` -> `pub_big` -> `base`).
     shadowed: bool,
 }
 
 impl<K: 'static, V: 'static> Default for LaneMap<K, V> {
     fn default() -> Self {
-        Self { base: Default::default(), pub_layers: Vec::new(), zygote: Default::default(), own: Default::default(), own_epoch: 0, shadowed: false }
+        Self {
+            base: Default::default(),
+            pub_big: None,
+            pub_mid: None,
+            pub_small: None,
+            zygote: Default::default(),
+            own: Default::default(),
+            own_epoch: 0,
+            shadowed: false,
+        }
     }
+}
+
+#[inline]
+fn retire_lane_tier<K, V>(layer: &'static rustc_hash::FxHashMap<K, LaneVal<V>>) {
+    let ptr = layer.iter().next().map_or(
+        layer as *const rustc_hash::FxHashMap<K, LaneVal<V>> as usize,
+        |(k, _)| k as *const K as usize,
+    );
+    retire_published_generation(
+        ptr,
+        std::mem::size_of::<rustc_hash::FxHashMap<K, LaneVal<V>>>()
+            + layer.capacity() * std::mem::size_of::<(K, LaneVal<V>)>(),
+        true,
+    );
+    retire_published(layer as *const rustc_hash::FxHashMap<K, LaneVal<V>>, true);
+}
+
+fn rebuild_lane_tier<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static>(
+    newest_first: &[&rustc_hash::FxHashMap<K, LaneVal<V>>],
+) -> &'static rustc_hash::FxHashMap<K, LaneVal<V>> {
+    let total: usize = newest_first.iter().map(|m| m.len()).sum();
+    let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+    let mut merged = rustc_hash::FxHashMap::with_capacity_and_hasher(total, Default::default());
+    for layer in newest_first {
+        for (k, v) in *layer {
+            merged.entry(k.clone()).or_insert_with(|| v.clone_frozen());
+        }
+    }
+    Box::leak(Box::new(merged))
 }
 
 impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static> LaneMap<K, V> {
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.base.is_empty() && self.pub_layers.is_empty() && self.zygote.is_empty() && self.own.is_empty()
+        self.base.is_empty()
+            && self.pub_big.is_none()
+            && self.pub_mid.is_none()
+            && self.pub_small.is_none()
+            && self.zygote.is_empty()
+            && self.own.is_empty()
     }
     #[inline]
     pub fn contains_key<Q: Eq + std::hash::Hash + ?Sized>(&self, key: &Q) -> bool
@@ -958,7 +1020,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static> LaneMap<K, V
     {
         self.get(key).is_some()
     }
-    #[inline]
+    #[inline(always)]
     pub fn get<Q: Eq + std::hash::Hash + ?Sized>(&self, key: &Q) -> Option<&V>
     where
         K: std::borrow::Borrow<Q>,
@@ -967,10 +1029,14 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static> LaneMap<K, V
             if !self.base.is_empty() && let Some(v) = self.base.get(key) {
                 return v.as_opt_ref();
             }
-            for layer in self.pub_layers.iter() {
-                if let Some(v) = layer.get(key) {
-                    return v.as_opt_ref();
-                }
+            if let Some(m) = self.pub_big && let Some(v) = m.get(key) {
+                return v.as_opt_ref();
+            }
+            if let Some(m) = self.pub_mid && let Some(v) = m.get(key) {
+                return v.as_opt_ref();
+            }
+            if let Some(m) = self.pub_small && let Some(v) = m.get(key) {
+                return v.as_opt_ref();
             }
             if !self.zygote.is_empty() && let Some(v) = self.zygote.get(key) {
                 return v.as_opt_ref();
@@ -986,78 +1052,91 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static> LaneMap<K, V
         if !self.zygote.is_empty() && let Some(v) = self.zygote.get(key) {
             return v.as_opt_ref();
         }
-        for layer in self.pub_layers.iter().rev() {
-            if let Some(v) = layer.get(key) {
-                return v.as_opt_ref();
-            }
+        if let Some(m) = self.pub_small && let Some(v) = m.get(key) {
+            return v.as_opt_ref();
+        }
+        if let Some(m) = self.pub_mid && let Some(v) = m.get(key) {
+            return v.as_opt_ref();
+        }
+        if let Some(m) = self.pub_big && let Some(v) = m.get(key) {
+            return v.as_opt_ref();
         }
         self.base.get(key).and_then(LaneVal::as_opt_ref)
+    }
+    #[inline]
+    fn pub_newest_opt<Q: Eq + std::hash::Hash + ?Sized>(&self, key: &Q) -> Option<&LaneVal<V>>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        if let Some(m) = self.pub_small && let Some(v) = m.get(key) {
+            return Some(v);
+        }
+        if let Some(m) = self.pub_mid && let Some(v) = m.get(key) {
+            return Some(v);
+        }
+        if let Some(m) = self.pub_big && let Some(v) = m.get(key) {
+            return Some(v);
+        }
+        None
     }
     fn ensure_own_epoch(&mut self) {
         if leap_sys::allocator::zygote_routing() {
             let cur = leap_sys::allocator::publish_epoch();
             if self.own_epoch < cur {
                 if !self.own.is_empty() {
-                    let _shared = leap_sys::allocator::enter_zygote_shared();
                     let old_own = std::mem::take(&mut self.own);
-                    let mut fresh_layers = self.pub_layers.clone();
-                    if fresh_layers.last().is_some_and(|top| top.len() <= old_own.len().saturating_mul(3)) {
-                        let mut to_merge = {
-                            let _priv = leap_sys::allocator::enter_zygote_private();
-                            Vec::new()
-                        };
-                        let mut total = old_own.len();
-                        while let Some(&top) = fresh_layers.last()
-                            && top.len() <= total.saturating_mul(3)
-                        {
-                            fresh_layers.pop();
-                            total += top.len();
-                            let _priv = leap_sys::allocator::enter_zygote_private();
-                            to_merge.push(top);
-                        }
-                        let mut merged = {
-                            let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
-                            rustc_hash::FxHashMap::with_capacity_and_hasher(total, Default::default())
-                        };
-                        for (k, v) in &old_own {
-                            merged.insert(k.clone(), v.clone_frozen());
-                        }
-                        for &top in &to_merge {
-                            for (k, v) in top {
-                                merged.entry(k.clone()).or_insert_with(|| v.clone_frozen());
-                            }
-                        }
-                        let old_own_ptr = old_own.iter().next().map_or(0, |(k, _)| k as *const K as usize);
-                        let old_own_cap = old_own.capacity();
-                        std::mem::forget(old_own);
-                        fresh_layers.push(Box::leak(Box::new(merged)));
-                        if old_own_ptr != 0 {
-                            retire_published_generation(
-                                old_own_ptr,
-                                old_own_cap * std::mem::size_of::<(K, LaneVal<V>)>(),
-                                true,
-                            );
-                        }
-                        for top in to_merge {
-                            let top_ptr = top.iter().next().map_or(
-                                top as *const rustc_hash::FxHashMap<K, LaneVal<V>> as usize,
-                                |(k, _)| k as *const K as usize,
-                            );
-                            retire_published_generation(
-                                top_ptr,
-                                std::mem::size_of::<rustc_hash::FxHashMap<K, LaneVal<V>>>()
-                                    + top.capacity() * std::mem::size_of::<(K, LaneVal<V>)>(),
-                                true,
-                            );
+                    let old_own_ref: &'static rustc_hash::FxHashMap<K, LaneVal<V>> = {
+                        let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+                        Box::leak(Box::new(old_own))
+                    };
+                    const SMALL_CAP: usize = 64;
+                    let big_len = self.pub_big.map_or(0, rustc_hash::FxHashMap::len);
+                    let mid_cap = 512usize.max((big_len.isqrt()) * 4);
+                    let small_total = self.pub_small.map_or(0, rustc_hash::FxHashMap::len) + old_own_ref.len();
+                    if small_total < SMALL_CAP {
+                        if let Some(prev_s) = self.pub_small {
+                            self.pub_small = Some(rebuild_lane_tier(&[old_own_ref, prev_s]));
+                            retire_lane_tier(old_own_ref);
+                            retire_lane_tier(prev_s);
+                        } else {
+                            self.pub_small = Some(old_own_ref);
                         }
                     } else {
-                        fresh_layers.push(Box::leak(Box::new(old_own)));
+                        let mid_total = self.pub_mid.map_or(0, rustc_hash::FxHashMap::len) + small_total;
+                        if mid_total < mid_cap {
+                            let prev_s = self.pub_small.take();
+                            let prev_m = self.pub_mid.take();
+                            let merged = match (prev_s, prev_m) {
+                                (Some(s), Some(m)) => rebuild_lane_tier(&[old_own_ref, s, m]),
+                                (Some(s), None) => rebuild_lane_tier(&[old_own_ref, s]),
+                                (None, Some(m)) => rebuild_lane_tier(&[old_own_ref, m]),
+                                (None, None) => old_own_ref,
+                            };
+                            self.pub_mid = Some(merged);
+                            if !std::ptr::eq(merged, old_own_ref) {
+                                retire_lane_tier(old_own_ref);
+                            }
+                            if let Some(s) = prev_s { retire_lane_tier(s); }
+                            if let Some(m) = prev_m { retire_lane_tier(m); }
+                        } else {
+                            let prev_s = self.pub_small.take();
+                            let prev_m = self.pub_mid.take();
+                            let prev_b = self.pub_big.take();
+                            let mut src = [&*old_own_ref; 4];
+                            let mut n = 1usize;
+                            if let Some(s) = prev_s { src[n] = s; n += 1; }
+                            if let Some(m) = prev_m { src[n] = m; n += 1; }
+                            if let Some(b) = prev_b { src[n] = b; n += 1; }
+                            let merged = if n == 1 { old_own_ref } else { rebuild_lane_tier(&src[..n]) };
+                            self.pub_big = Some(merged);
+                            if !std::ptr::eq(merged, old_own_ref) {
+                                retire_lane_tier(old_own_ref);
+                            }
+                            if let Some(s) = prev_s { retire_lane_tier(s); }
+                            if let Some(m) = prev_m { retire_lane_tier(m); }
+                            if let Some(b) = prev_b { retire_lane_tier(b); }
+                        }
                     }
-                    let old_layers = std::mem::replace(&mut self.pub_layers, fresh_layers);
-                    let old_layers_ptr = old_layers.as_ptr() as usize;
-                    let old_layers_bytes = old_layers.capacity() * std::mem::size_of::<&'static rustc_hash::FxHashMap<K, LaneVal<V>>>();
-                    std::mem::forget(old_layers);
-                    retire_published_generation(old_layers_ptr, old_layers_bytes, false);
                 } else if self.own.capacity() > 0 {
                     let old = std::mem::take(&mut self.own);
                     std::mem::forget(old);
@@ -1067,13 +1146,15 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static> LaneMap<K, V
         }
     }
     pub fn insert(&mut self, key: K, value: V) {
-        // A new epoch's first write moves the lane's own entries into a published layer: the shadowing test then sees
+        // A new epoch's first write moves the lane's own entries into a published tier: the shadowing test then sees
         // the key where it is.
         self.ensure_own_epoch();
         if !self.shadowed
             && ((!self.base.is_empty() && self.base.contains_key(&key))
                 || (!self.zygote.is_empty() && self.zygote.contains_key(&key))
-                || self.pub_layers.iter().any(|l| l.contains_key(&key)))
+                || self.pub_big.is_some_and(|l| l.contains_key(&key))
+                || self.pub_mid.is_some_and(|l| l.contains_key(&key))
+                || self.pub_small.is_some_and(|l| l.contains_key(&key)))
         {
             self.shadowed = true;
         }
@@ -1082,7 +1163,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static> LaneMap<K, V
             let val = if std::mem::size_of::<V>() <= 32 && !std::mem::needs_drop::<V>() {
                 LaneVal::Inline(value)
             } else {
-                let _shared = leap_sys::allocator::enter_zygote_shared();
+                let _dense = leap_sys::allocator::enter_zygote_dense();
                 LaneVal::Frozen(Box::leak(Box::new(value)))
             };
             self.own.insert(key, val);
@@ -1091,14 +1172,19 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static> LaneMap<K, V
         }
     }
     pub fn remove_own(&mut self, key: &K) -> Option<()> {
+        let in_own_pre = !self.own.is_empty() && self.own.get(key).is_some_and(|v| v.as_opt_ref().is_some());
+        let in_pub_pre = self.pub_newest_opt(key).is_some_and(|v| v.as_opt_ref().is_some());
+        if !in_own_pre && !in_pub_pre {
+            return None;
+        }
         self.ensure_own_epoch();
-        let in_pub = self.pub_layers.iter().rev().find_map(|l| l.get(key)).is_some_and(|v| v.as_opt_ref().is_some());
-        let in_own = self.own.get(key).is_some_and(|v| v.as_opt_ref().is_some());
+        let in_pub = self.pub_newest_opt(key).is_some_and(|v| v.as_opt_ref().is_some());
+        let in_own = !self.own.is_empty() && self.own.get(key).is_some_and(|v| v.as_opt_ref().is_some());
         if !in_own && !in_pub {
             return None;
         }
         if in_pub {
-            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+            let _ded = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dedicated_pages);
             self.shadowed = true;
             self.own.insert(key.clone(), LaneVal::Removed);
             return Some(());
@@ -1106,17 +1192,26 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static> LaneMap<K, V
         self.own.remove(key).map(|_| ())
     }
     pub fn len(&self) -> usize {
-        self.base.len() + self.pub_layers.iter().map(|l| l.len()).sum::<usize>() + self.zygote.len() + self.own.len()
+        self.base.len()
+            + self.pub_big.map_or(0, rustc_hash::FxHashMap::len)
+            + self.pub_mid.map_or(0, rustc_hash::FxHashMap::len)
+            + self.pub_small.map_or(0, rustc_hash::FxHashMap::len)
+            + self.zygote.len()
+            + self.own.len()
     }
     pub fn keys(&self) -> impl Iterator<Item = &K> {
         self.base.keys()
-            .chain(self.pub_layers.iter().flat_map(|l| l.keys()))
+            .chain(self.pub_big.into_iter().flat_map(|l| l.keys()))
+            .chain(self.pub_mid.into_iter().flat_map(|l| l.keys()))
+            .chain(self.pub_small.into_iter().flat_map(|l| l.keys()))
             .chain(self.zygote.keys())
             .chain(self.own.keys())
     }
     pub fn values(&self) -> impl Iterator<Item = &V> {
         self.base.values()
-            .chain(self.pub_layers.iter().flat_map(|l| l.values()))
+            .chain(self.pub_big.into_iter().flat_map(|l| l.values()))
+            .chain(self.pub_mid.into_iter().flat_map(|l| l.values()))
+            .chain(self.pub_small.into_iter().flat_map(|l| l.values()))
             .chain(self.zygote.values())
             .chain(self.own.values())
             .filter_map(LaneVal::as_opt_ref)
@@ -1125,7 +1220,9 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static> LaneMap<K, V
         let mut out: Vec<(&K, &V)> = Vec::new();
         if !self.shadowed {
             for (k, v) in self.base.iter()
-                .chain(self.pub_layers.iter().flat_map(|l| l.iter()))
+                .chain(self.pub_big.into_iter().flat_map(|l| l.iter()))
+                .chain(self.pub_mid.into_iter().flat_map(|l| l.iter()))
+                .chain(self.pub_small.into_iter().flat_map(|l| l.iter()))
                 .chain(self.zygote.iter())
                 .chain(self.own.iter())
             {
@@ -1137,7 +1234,9 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static> LaneMap<K, V
             let mut seen: rustc_hash::FxHashSet<&K> = Default::default();
             for (k, v) in self.own.iter()
                 .chain(self.zygote.iter())
-                .chain(self.pub_layers.iter().rev().flat_map(|l| l.iter()))
+                .chain(self.pub_small.into_iter().flat_map(|l| l.iter()))
+                .chain(self.pub_mid.into_iter().flat_map(|l| l.iter()))
+                .chain(self.pub_big.into_iter().flat_map(|l| l.iter()))
                 .chain(self.base.iter())
             {
                 if seen.insert(k) && let Some(val) = v.as_opt_ref() {
@@ -1590,21 +1689,36 @@ impl<'de, K: Clone + Eq + std::hash::Hash + serde::Deserialize<'de> + 'static, V
 }
 
 const NAME_BIT_CHUNK_WORDS: usize = 64;
-const NAME_BIT_CHUNK_SHIFT: usize = 12; // 64 * 64 = 4096 names per 512-byte chunk
-static EMPTY_NAME_BIT_CHUNK: [u64; NAME_BIT_CHUNK_WORDS] = [0u64; NAME_BIT_CHUNK_WORDS];
+const NAME_BIT_CHUNK_SHIFT: usize = 12; // 64 * 64 = 4096 names per 512-byte leaf chunk
+const NAME_BIT_MID_SHIFT: usize = 4; // 16 leaf chunks (65536 names) per 256-byte mid node
+const NAME_BIT_MID_LEN: usize = 1 << NAME_BIT_MID_SHIFT;
+const NAME_BIT_MID_MASK: usize = NAME_BIT_MID_LEN - 1;
+const NAME_BIT_ROOT_LEN: usize = 64; // 64 mid nodes = 4,194,304 names in one inline 1 KiB box
 
-/// Chunked copy-on-write bitset over [`Name`] indices: setting a bit in a new publish epoch copies
-/// only one 512-byte chunk plus the small chunk-pointer directory (~1–2 KiB), rather than cloning
-/// a flat 75–400 KiB `Vec<u64>` every epoch.
 #[derive(Clone)]
-struct NameBits {
-    chunks: Shared<Vec<Shared<[u64; NAME_BIT_CHUNK_WORDS]>>>,
+struct NameBitMid([Option<Shared<[u64; NAME_BIT_CHUNK_WORDS]>>; NAME_BIT_MID_LEN]);
+
+impl Default for NameBitMid {
+    fn default() -> Self {
+        Self([const { None }; NAME_BIT_MID_LEN])
+    }
 }
 
-impl Default for NameBits {
+#[derive(Clone)]
+struct NameBitRoot([Option<Shared<NameBitMid>>; NAME_BIT_ROOT_LEN]);
+
+impl Default for NameBitRoot {
     fn default() -> Self {
-        Self { chunks: Shared::from(Vec::new()) }
+        Self([const { None }; NAME_BIT_ROOT_LEN])
     }
+}
+
+/// Two-level 16-way copy-on-write bitset over [`Name`] indices: every level (`NameBitRoot`,
+/// `NameBitMid`, `[u64; 64]`) is a single inline `Box` allocation (zero inner `Vec` buffer).
+#[derive(Clone, Default)]
+struct NameBits {
+    root: Option<Shared<NameBitRoot>>,
+    overflow: Option<Shared<Vec<Option<Shared<NameBitMid>>>>>,
 }
 
 impl NameBits {
@@ -1619,34 +1733,94 @@ impl NameBits {
             let chunk = raw[c].get_or_insert([0u64; NAME_BIT_CHUNK_WORDS]);
             chunk[(idx >> 6) & (NAME_BIT_CHUNK_WORDS - 1)] |= 1u64 << (idx & 63);
         }
-        let chunks: Vec<Shared<[u64; NAME_BIT_CHUNK_WORDS]>> = raw
-            .into_iter()
-            .map(|opt| match opt {
-                Some(arr) => Shared::from(arr),
-                None => Shared::Frozen(&EMPTY_NAME_BIT_CHUNK),
-            })
-            .collect();
-        Self { chunks: Shared::from(chunks) }
+        let n_mids = raw.len().div_ceil(NAME_BIT_MID_LEN);
+        if n_mids == 0 {
+            return Self::default();
+        }
+        let mut root_arr = [const { None }; NAME_BIT_ROOT_LEN];
+        let mut ov_vec: Vec<Option<Shared<NameBitMid>>> = Vec::new();
+        for d in 0..n_mids {
+            let base = d << NAME_BIT_MID_SHIFT;
+            let end = (base + NAME_BIT_MID_LEN).min(raw.len());
+            let mid = if raw[base..end].iter().all(|o| o.is_none()) {
+                None
+            } else {
+                let mut arr = [const { None }; NAME_BIT_MID_LEN];
+                for m in 0..(end - base) {
+                    if let Some(leaf) = raw[base + m].take() {
+                        arr[m] = Some(Shared::from(leaf));
+                    }
+                }
+                Some(Shared::from(NameBitMid(arr)))
+            };
+            if d < NAME_BIT_ROOT_LEN {
+                root_arr[d] = mid;
+            } else {
+                ov_vec.push(mid);
+            }
+        }
+        let overflow = if ov_vec.is_empty() { None } else { Some(Shared::from(ov_vec)) };
+        Self { root: Some(Shared::from(NameBitRoot(root_arr))), overflow }
+    }
+
+    fn freeze_mid(mid: &mut Shared<NameBitMid>) {
+        if !mid.is_frozen() {
+            mid.freeze_with(|m| {
+                for c in m.0.iter_mut().flatten() {
+                    if !c.is_frozen() {
+                        c.freeze();
+                    }
+                }
+            });
+        }
     }
 
     fn freeze_for_fork(&mut self) {
-        self.chunks.freeze_with(|chunks| {
-            for c in chunks.iter_mut() {
-                c.freeze();
-            }
-        });
+        if let Some(root) = &mut self.root {
+            root.freeze_with(|r| {
+                for mid in r.0.iter_mut().flatten() {
+                    Self::freeze_mid(mid);
+                }
+            });
+        }
+        if let Some(ov) = &mut self.overflow {
+            ov.freeze_with(|mids| {
+                for mid in mids.iter_mut().flatten() {
+                    Self::freeze_mid(mid);
+                }
+            });
+        }
     }
 
     fn freeze_for_lane(&mut self) {
-        self.chunks.freeze_in_lane();
+        if let Some(root) = &mut self.root {
+            root.freeze_in_lane();
+        }
+        if let Some(ov) = &mut self.overflow {
+            ov.freeze_in_lane();
+        }
     }
 
     #[inline(always)]
     fn has(&self, n: crate::name::Name) -> bool {
         let idx = n.0 as usize;
         let c = idx >> NAME_BIT_CHUNK_SHIFT;
-        c < self.chunks.len()
-            && (self.chunks[c][(idx >> 6) & (NAME_BIT_CHUNK_WORDS - 1)] & (1u64 << (idx & 63))) != 0
+        let d = c >> NAME_BIT_MID_SHIFT;
+        let m = c & NAME_BIT_MID_MASK;
+        let w = (idx >> 6) & (NAME_BIT_CHUNK_WORDS - 1);
+        let bit = 1u64 << (idx & 63);
+        let mid = if d < NAME_BIT_ROOT_LEN {
+            let Some(root) = &self.root else { return false };
+            let Some(mid) = &root.0[d] else { return false };
+            mid
+        } else if let Some(ov) = &self.overflow {
+            let Some(Some(mid)) = ov.get(d - NAME_BIT_ROOT_LEN) else { return false };
+            mid
+        } else {
+            return false;
+        };
+        let Some(leaf) = &mid.0[m] else { return false };
+        (leaf[w] & bit) != 0
     }
 
     #[inline]
@@ -1657,17 +1831,23 @@ impl NameBits {
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         let idx = n.0 as usize;
         let c = idx >> NAME_BIT_CHUNK_SHIFT;
+        let d = c >> NAME_BIT_MID_SHIFT;
+        let m = c & NAME_BIT_MID_MASK;
         let w = (idx >> 6) & (NAME_BIT_CHUNK_WORDS - 1);
         let bit = 1u64 << (idx & 63);
-        let chunks: &mut Vec<Shared<[u64; NAME_BIT_CHUNK_WORDS]>> = &mut self.chunks;
-        if c >= chunks.len() {
-            chunks.resize_with(c + 1, || Shared::Frozen(&EMPTY_NAME_BIT_CHUNK));
-        }
-        let chunk = &mut chunks[c];
-        chunk[w] |= bit;
-        if in_zygote_mode() {
-            chunk.freeze();
-        }
+        let mid = if d < NAME_BIT_ROOT_LEN {
+            let root = self.root.get_or_insert_with(|| Shared::from(NameBitRoot::default()));
+            root.0[d].get_or_insert_with(|| Shared::from(NameBitMid::default()))
+        } else {
+            let od = d - NAME_BIT_ROOT_LEN;
+            let ov = self.overflow.get_or_insert_with(|| Shared::from(Vec::new()));
+            if od >= ov.len() {
+                ov.resize_with(od + 1, || None);
+            }
+            ov[od].get_or_insert_with(|| Shared::from(NameBitMid::default()))
+        };
+        let leaf = mid.0[m].get_or_insert_with(|| Shared::from([0u64; NAME_BIT_CHUNK_WORDS]));
+        leaf[w] |= bit;
     }
 }
 
@@ -1854,12 +2034,17 @@ mod tests {
             frozen.remove(&1);
             set.remove(&1);
             plain.remove(&1);
-            // A 1-entry `own` map must seal into `pub_layers` rather than recopying on every epoch.
-            assert!(!lane.pub_layers.is_empty(), "LaneMap must seal non-empty own at n={n}");
-            assert!(!lane_drop.pub_layers.is_empty(), "LaneMap<String> must seal non-empty own at n={n}");
+            // At n=1, key 1 is absent so `remove_own(&1)` is a no-op; for n>1 it must seal `own` without recopying.
+            if n > 1 {
+                assert!(lane.pub_big.is_some() || lane.pub_mid.is_some() || lane.pub_small.is_some(), "LaneMap must seal non-empty own at n={n}");
+                assert!(lane_drop.pub_big.is_some() || lane_drop.pub_mid.is_some() || lane_drop.pub_small.is_some(), "LaneMap<String> must seal non-empty own at n={n}");
+            }
             fork();
             lane.insert(0, 100);
             lane_drop.insert(0, "v100".to_string());
+            // A 1-entry `own` map must seal into a published tier on the first real write in a new epoch.
+            assert!(lane.pub_big.is_some() || lane.pub_mid.is_some() || lane.pub_small.is_some(), "LaneMap must seal non-empty own at n={n}");
+            assert!(lane_drop.pub_big.is_some() || lane_drop.pub_mid.is_some() || lane_drop.pub_small.is_some(), "LaneMap<String> must seal non-empty own at n={n}");
             layered.insert(0, 100);
             frozen.insert(0, 100);
             plain.insert(0, 100);
@@ -3194,17 +3379,20 @@ impl<T: Clone + 'static> SparseOv<T> {
     }
 
     fn freeze_open_with(&mut self, mut f: impl FnMut(&mut T)) {
-        if let Some(open) = self.open.unique_mut() {
-            for ch in open.values_mut() {
-                if let Some(slots) = ch.unique_mut() {
-                    for slot in slots.iter_mut() {
-                        if let Some(v) = slot.as_mut() {
-                            f(v);
-                        }
+        if !self.open.is_frozen() {
+            self.open.freeze_with(|open| {
+                for ch in open.values_mut() {
+                    if !ch.is_frozen() {
+                        ch.freeze_with(|slots| {
+                            for slot in slots.iter_mut() {
+                                if let Some(v) = slot.as_mut() {
+                                    f(v);
+                                }
+                            }
+                        });
                     }
-                    ch.freeze();
                 }
-            }
+            });
         }
     }
 
@@ -3546,5 +3734,39 @@ impl<T: 'static> FrozenRc<T> {
             let leaked: &'static Rc<T> = Box::leak(Box::new(rc));
             *self = Self::Frozen(&**leaked);
         }
+    }
+}
+
+#[cfg(test)]
+mod size_and_bits_tests {
+    use super::*;
+    use crate::name::Name;
+
+    #[test]
+    fn shared_handle_is_16_bytes() {
+        assert_eq!(std::mem::size_of::<Shared<usize>>(), 16);
+        assert_eq!(std::mem::size_of::<Option<Shared<usize>>>(), 16);
+    }
+
+    #[test]
+    fn name_bitmap_two_level_bits_isolate_clones_and_freeze() {
+        let mut base = rustc_hash::FxHashMap::default();
+        base.insert(Name(0), 10u32);
+        base.insert(Name(100_000), 20u32);
+        let mut map = NameBitMap::from(base);
+        map.freeze_for_fork();
+        let mut lane = map.clone();
+        lane.freeze_for_lane();
+        lane.insert(Name(1), 11);
+        lane.insert(Name(2), 12);
+        lane.insert(Name(500_000), 50);
+        assert_eq!(lane.get(&Name(0)), Some(&10));
+        assert_eq!(lane.get(&Name(1)), Some(&11));
+        assert_eq!(lane.get(&Name(2)), Some(&12));
+        assert_eq!(lane.get(&Name(100_000)), Some(&20));
+        assert_eq!(lane.get(&Name(500_000)), Some(&50));
+        assert_eq!(lane.get(&Name(3)), None);
+        assert_eq!(map.get(&Name(1)), None);
+        assert_eq!(map.get(&Name(500_000)), None);
     }
 }

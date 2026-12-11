@@ -190,6 +190,7 @@ struct PubChunks<T: Copy> {
     /// Contiguous allocations for slices larger than `chunk_len`, keyed by `(start - base_len, data)`
     /// in ascending offset order.
     oversized: Vec<(usize, Box<[T]>)>,
+    oversized_epoch: u64,
     chunk_len: usize,
     epoch: u64,
     active: bool,
@@ -201,6 +202,7 @@ impl<T: Copy> Default for PubChunks<T> {
             root: Vec::new(),
             chunk_count: 0,
             oversized: Vec::new(),
+            oversized_epoch: 0,
             chunk_len: 0,
             epoch: 0,
             active: false,
@@ -210,14 +212,17 @@ impl<T: Copy> Default for PubChunks<T> {
 
 fn clone_vec_retiring_old<E>(v: &mut Vec<E>, min_cap: usize) {
     let cap = v.len().max(min_cap);
-    let mut fresh = Vec::with_capacity(cap);
+    let mut fresh = {
+        let _eph = crate::allocator::zygote_routing().then(crate::allocator::enter_zygote_ephemeral);
+        Vec::with_capacity(cap)
+    };
     let mut old = std::mem::take(v);
     let old_ptr = old.as_ptr() as usize;
     let old_bytes = old.capacity() * std::mem::size_of::<E>();
     fresh.extend(old.drain(..));
     std::mem::forget(old);
     if old_bytes > 0 {
-        crate::allocator::retire_published_generation(old_ptr, old_bytes, false);
+        crate::allocator::retire_published_generation(old_ptr, old_bytes, true);
     }
     *v = fresh;
 }
@@ -303,10 +308,6 @@ impl<T: Copy> PubChunks<T> {
                 std::mem::forget(old_ch);
                 crate::allocator::retire_published_generation(old_ptr, old_bytes, false);
             }
-        }
-        if self.oversized.capacity() > 0 {
-            let cap = self.oversized.len() + 1;
-            clone_vec_retiring_old(&mut self.oversized, cap);
         }
         self.epoch = cur;
     }
@@ -509,7 +510,13 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         }
         if xs.len() > clen {
             let buf: Box<[T]> = xs.to_vec().into_boxed_slice();
-            if pc.oversized.len() == pc.oversized.capacity() {
+            if pc.oversized_epoch < cur {
+                if pc.oversized.capacity() > 0 {
+                    let cap = pc.oversized.len() + 1;
+                    clone_vec_retiring_old(&mut pc.oversized, cap);
+                }
+                pc.oversized_epoch = cur;
+            } else if pc.oversized.len() == pc.oversized.capacity() {
                 let next_cap = (pc.oversized.len() * 2).max(4);
                 clone_vec_retiring_old(&mut pc.oversized, next_cap);
             }
@@ -1073,13 +1080,14 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
     }
 }
 
-const ZYGOTE_STR_CHUNK_SHIFT: usize = 8;
+const ZYGOTE_STR_CHUNK_SHIFT: usize = 6;
 const ZYGOTE_STR_CHUNK_LEN: usize = 1 << ZYGOTE_STR_CHUNK_SHIFT;
 const ZYGOTE_STR_CHUNK_MASK: usize = ZYGOTE_STR_CHUNK_LEN - 1;
 
 #[derive(Default)]
 struct ZygoteStrs {
     chunks: Vec<&'static [&'static str]>,
+    chunks_epoch: u64,
     tail: Vec<&'static str>,
 }
 
@@ -1101,34 +1109,66 @@ impl ZygoteStrs {
 
     fn ensure_epoch(&mut self) {
         if self.tail.capacity() > 0 {
-            let fresh = self.tail.clone();
+            let mut fresh = {
+                let _eph = crate::allocator::enter_zygote_ephemeral();
+                Vec::with_capacity(ZYGOTE_STR_CHUNK_LEN)
+            };
+            fresh.extend_from_slice(&self.tail);
             let old = std::mem::replace(&mut self.tail, fresh);
             let old_ptr = old.as_ptr() as usize;
             let old_bytes = old.capacity() * std::mem::size_of::<&'static str>();
-            std::mem::forget(old);
-            crate::allocator::retire_published_generation(old_ptr, old_bytes, false);
-        }
-        if self.chunks.capacity() > 0 {
-            let use_ded = self.chunks.len() * std::mem::size_of::<&'static [&'static str]>() >= 4096;
-            let fresh = if use_ded {
-                let _ded = crate::allocator::enter_zygote_dedicated_pages();
-                self.chunks.clone()
-            } else {
-                self.chunks.clone()
-            };
-            let old = std::mem::replace(&mut self.chunks, fresh);
-            let old_ptr = old.as_ptr() as usize;
-            let old_bytes = old.capacity() * std::mem::size_of::<&'static [&'static str]>();
             std::mem::forget(old);
             crate::allocator::retire_published_generation(old_ptr, old_bytes, true);
         }
     }
 
     #[inline]
-    fn push(&mut self, s: &'static str) {
+    fn push(&mut self, s: &'static str, cur_epoch: u64) {
+        if self.tail.capacity() == 0 {
+            let _eph = crate::allocator::enter_zygote_ephemeral();
+            self.tail = Vec::with_capacity(ZYGOTE_STR_CHUNK_LEN);
+        }
         self.tail.push(s);
         if self.tail.len() == ZYGOTE_STR_CHUNK_LEN {
-            let full: &'static [&'static str] = Box::leak(std::mem::take(&mut self.tail).into_boxed_slice());
+            let old_tail = std::mem::take(&mut self.tail);
+            let full: &'static [&'static str] = {
+                let _dense = crate::allocator::enter_zygote_dense();
+                let mut v = Vec::with_capacity(ZYGOTE_STR_CHUNK_LEN);
+                v.extend_from_slice(&old_tail);
+                Box::leak(v.into_boxed_slice())
+            };
+            let old_tail_ptr = old_tail.as_ptr() as usize;
+            let old_tail_bytes = old_tail.capacity() * std::mem::size_of::<&'static str>();
+            std::mem::forget(old_tail);
+            crate::allocator::retire_published_generation(old_tail_ptr, old_tail_bytes, true);
+            if self.chunks_epoch < cur_epoch {
+                if self.chunks.capacity() > 0 {
+                    let cap = self.chunks.len() + 1;
+                    let mut fresh = {
+                        let _ded = crate::allocator::enter_zygote_dedicated_pages();
+                        Vec::with_capacity(cap)
+                    };
+                    fresh.extend_from_slice(&self.chunks);
+                    let old = std::mem::replace(&mut self.chunks, fresh);
+                    let old_ptr = old.as_ptr() as usize;
+                    let old_bytes = old.capacity() * std::mem::size_of::<&'static [&'static str]>();
+                    std::mem::forget(old);
+                    crate::allocator::retire_published_generation(old_ptr, old_bytes, true);
+                }
+                self.chunks_epoch = cur_epoch;
+            } else if self.chunks.len() == self.chunks.capacity() {
+                let cap = (self.chunks.len() * 2).max(4);
+                let mut fresh = {
+                    let _ded = crate::allocator::enter_zygote_dedicated_pages();
+                    Vec::with_capacity(cap)
+                };
+                fresh.extend_from_slice(&self.chunks);
+                let old = std::mem::replace(&mut self.chunks, fresh);
+                let old_ptr = old.as_ptr() as usize;
+                let old_bytes = old.capacity() * std::mem::size_of::<&'static [&'static str]>();
+                std::mem::forget(old);
+                crate::allocator::retire_published_generation(old_ptr, old_bytes, true);
+            }
             self.chunks.push(full);
         }
     }
@@ -1273,7 +1313,7 @@ impl StrTable {
                 }
                 let id = (self.zygote_base + v.len()) as u32;
                 let leaked: &'static str = Box::leak(Box::<str>::from(s));
-                v.push(leaked);
+                v.push(leaked, cur);
                 return id;
             }
             let mut v = self.lane_strs.borrow_mut();

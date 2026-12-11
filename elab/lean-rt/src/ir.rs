@@ -515,8 +515,8 @@ const LANE_HEAD_FAST_SLOTS: usize = 256;
 thread_local! {
     static ZYGOTE_FROZEN_HEADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ZYGOTE_HEAD_CACHE_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static ZYGOTE_HEAD_PUB_LAYERS: std::cell::RefCell<Vec<&'static rustc_hash::FxHashMap<usize, &'static DeclHead>>> =
-        std::cell::RefCell::new(Vec::new());
+    static ZYGOTE_HEAD_PUB_LAYERS: [std::cell::Cell<Option<&'static rustc_hash::FxHashMap<usize, &'static DeclHead>>>; 3] =
+        const { [const { std::cell::Cell::new(None) }; 3] };
     static ZYGOTE_HEAD_CACHE: std::cell::RefCell<rustc_hash::FxHashMap<usize, &'static DeclHead>> =
         std::cell::RefCell::new(rustc_hash::FxHashMap::default());
     static LANE_FROZEN_HEADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -529,7 +529,7 @@ thread_local! {
 /// Freeze inherited `Head` `OnceLock`s in the zygote or a forked lane so lazy signature decodes go
 /// into a side cache instead of writing into frozen base or inherited zygote pages.
 pub(crate) fn touch_lane_head_cache() {
-    ZYGOTE_HEAD_PUB_LAYERS.with(|c| { let _ = c.borrow().len(); });
+    ZYGOTE_HEAD_PUB_LAYERS.with(|c| { let _ = c[0].get(); });
     ZYGOTE_HEAD_CACHE.with(|c| { let _ = c.borrow().len(); });
     LANE_HEAD_CACHE.with(|c| { let _ = c.borrow().len(); });
 }
@@ -574,7 +574,11 @@ impl std::ops::Deref for Head {
             }) {
                 return h;
             }
-            if let Some(h) = ZYGOTE_HEAD_PUB_LAYERS.with(|layers| layers.borrow().iter().find_map(|l| l.get(&key).copied()))
+            if let Some(h) = ZYGOTE_HEAD_PUB_LAYERS.with(|layers| {
+                layers[0].get().and_then(|l| l.get(&key).copied())
+                    .or_else(|| layers[1].get().and_then(|l| l.get(&key).copied()))
+                    .or_else(|| layers[2].get().and_then(|l| l.get(&key).copied()))
+            })
                 .or_else(|| ZYGOTE_HEAD_CACHE.with(|cache| {
                     let c = cache.borrow();
                     if c.is_empty() { None } else { c.get(&key).copied() }
@@ -596,57 +600,102 @@ impl std::ops::Deref for Head {
             });
         }
         if ZYGOTE_FROZEN_HEADS.get() && let Some((key, src)) = frozen_key {
+            const SMALL_CAP: usize = 64;
+            #[inline]
+            fn mid_cap(big_len: usize) -> usize {
+                512usize.max(big_len.isqrt().saturating_mul(4))
+            }
+            fn retire_head_map(m: &'static rustc_hash::FxHashMap<usize, &'static DeclHead>) {
+                if let Some((k, _)) = m.iter().next() {
+                    leap_sys::allocator::retire_published_generation(
+                        k as *const usize as usize,
+                        m.capacity() * std::mem::size_of::<(usize, &'static DeclHead)>(),
+                        true,
+                    );
+                }
+                leap_sys::allocator::retire_published_generation(
+                    m as *const rustc_hash::FxHashMap<usize, &'static DeclHead> as usize,
+                    std::mem::size_of::<rustc_hash::FxHashMap<usize, &'static DeclHead>>(),
+                    true,
+                );
+            }
             return ZYGOTE_HEAD_CACHE.with(|cache| {
                 if let Some(&h) = cache.borrow().get(&key) {
                     return h;
                 }
-                if let Some(h) = ZYGOTE_HEAD_PUB_LAYERS.with(|layers| layers.borrow().iter().find_map(|l| l.get(&key).copied())) {
+                if let Some(h) = ZYGOTE_HEAD_PUB_LAYERS.with(|layers| {
+                    layers[0].get().and_then(|l| l.get(&key).copied())
+                        .or_else(|| layers[1].get().and_then(|l| l.get(&key).copied()))
+                        .or_else(|| layers[2].get().and_then(|l| l.get(&key).copied()))
+                }) {
                     return h;
                 }
                 if let Some(d) = src { crate::learned::note_decoded(d); }
-                let _shared = leap_sys::allocator::enter_zygote_shared();
-                let leaked: &'static DeclHead = Box::leak(Box::new(self.decode_uncached()));
+                let leaked: &'static DeclHead = {
+                    let _dense = leap_sys::allocator::enter_zygote_dense();
+                    Box::leak(Box::new(self.decode_uncached()))
+                };
+                let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
                 let epoch = leap_sys::allocator::publish_epoch();
                 if leap_sys::allocator::in_publish_mode() && ZYGOTE_HEAD_CACHE_EPOCH.with(|e| e.get()) < epoch {
                     let mut map = cache.borrow_mut();
                     if !map.is_empty() {
                         let old_map = std::mem::take(&mut *map);
                         ZYGOTE_HEAD_PUB_LAYERS.with(|layers| {
-                            let mut layers = layers.borrow_mut();
-                            let mut fresh_layers = layers.clone();
-                            if fresh_layers.last().is_some_and(|top| top.len() <= old_map.len().saturating_mul(3)) {
-                                let mut to_merge: Vec<&'static rustc_hash::FxHashMap<usize, &'static DeclHead>> = {
-                                    let _priv = leap_sys::allocator::enter_zygote_private();
-                                    Vec::new()
+                            let big = layers[0].get();
+                            let mid = layers[1].get();
+                            let small = layers[2].get();
+                            let s_total = old_map.len() + small.map_or(0, rustc_hash::FxHashMap::len);
+                            if small.is_none() && old_map.len() <= SMALL_CAP {
+                                let boxed: &'static rustc_hash::FxHashMap<usize, &'static DeclHead> = {
+                                    let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                                    Box::leak(Box::new(old_map))
                                 };
-                                let mut total = old_map.len();
-                                while let Some(&top) = fresh_layers.last()
-                                    && top.len() <= total.saturating_mul(3)
-                                {
-                                    fresh_layers.pop();
-                                    total += top.len();
-                                    let _priv = leap_sys::allocator::enter_zygote_private();
-                                    to_merge.push(top);
-                                }
-                                let use_ded = total >= 128;
-                                let mut merged = if use_ded {
+                                layers[2].set(Some(boxed));
+                            } else {
+                                let (target_tier, total, merge_mid, merge_big) = if s_total <= SMALL_CAP {
+                                    (2usize, s_total, false, false)
+                                } else {
+                                    let m_total = s_total + mid.map_or(0, rustc_hash::FxHashMap::len);
+                                    if m_total <= mid_cap(big.map_or(0, rustc_hash::FxHashMap::len)) {
+                                        (1usize, m_total, true, false)
+                                    } else {
+                                        (0usize, m_total + big.map_or(0, rustc_hash::FxHashMap::len), true, true)
+                                    }
+                                };
+                                let mut merged = {
                                     let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
                                     rustc_hash::FxHashMap::with_capacity_and_hasher(total, Default::default())
-                                } else {
-                                    rustc_hash::FxHashMap::with_capacity_and_hasher(total, Default::default())
                                 };
-                                for (&k, &v) in &old_map {
-                                    merged.insert(k, v);
+                                if merge_big && let Some(t) = big {
+                                    for (&k, &v) in t { merged.insert(k, v); }
                                 }
-                                for &top in &to_merge {
-                                    for (&k, &v) in top {
-                                        merged.entry(k).or_insert(v);
-                                    }
+                                if merge_mid && let Some(t) = mid {
+                                    for (&k, &v) in t { merged.insert(k, v); }
                                 }
+                                if let Some(t) = small {
+                                    for (&k, &v) in t { merged.insert(k, v); }
+                                }
+                                for (&k, &v) in &old_map { merged.insert(k, v); }
                                 let old_map_ptr = old_map.iter().next().map_or(0, |(k, _)| k as *const usize as usize);
                                 let old_map_cap = old_map.capacity();
                                 std::mem::forget(old_map);
-                                fresh_layers.push(Box::leak(Box::new(merged)));
+                                let boxed: &'static rustc_hash::FxHashMap<usize, &'static DeclHead> = {
+                                    let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                                    Box::leak(Box::new(merged))
+                                };
+                                match target_tier {
+                                    2 => layers[2].set(Some(boxed)),
+                                    1 => {
+                                        layers[1].set(Some(boxed));
+                                        layers[2].set(None);
+                                    }
+                                    _ => {
+                                        layers[0].set(Some(boxed));
+                                        layers[1].set(None);
+                                        layers[2].set(None);
+                                    }
+                                }
                                 if old_map_ptr != 0 {
                                     leap_sys::allocator::retire_published_generation(
                                         old_map_ptr,
@@ -654,27 +703,9 @@ impl std::ops::Deref for Head {
                                         true,
                                     );
                                 }
-                                for top in to_merge {
-                                    let top_ptr = top.iter().next().map_or(
-                                        top as *const rustc_hash::FxHashMap<usize, &'static DeclHead> as usize,
-                                        |(k, _)| k as *const usize as usize,
-                                    );
-                                    leap_sys::allocator::retire_published_generation(
-                                        top_ptr,
-                                        std::mem::size_of::<rustc_hash::FxHashMap<usize, &'static DeclHead>>()
-                                            + top.capacity() * std::mem::size_of::<(usize, &'static DeclHead)>(),
-                                        true,
-                                    );
-                                }
-                            } else {
-                                fresh_layers.push(Box::leak(Box::new(old_map)));
-                            }
-                            let old_layers = std::mem::replace(&mut *layers, fresh_layers);
-                            let old_layers_ptr = old_layers.as_ptr() as usize;
-                            let old_layers_bytes = old_layers.capacity() * std::mem::size_of::<&'static rustc_hash::FxHashMap<usize, &'static DeclHead>>();
-                            std::mem::forget(old_layers);
-                            if old_layers_bytes > 0 {
-                                leap_sys::allocator::retire_published_generation(old_layers_ptr, old_layers_bytes, false);
+                                if let Some(t) = small { retire_head_map(t); }
+                                if merge_mid && let Some(t) = mid { retire_head_map(t); }
+                                if merge_big && let Some(t) = big { retire_head_map(t); }
                             }
                         });
                     } else if map.capacity() > 0 {

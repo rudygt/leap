@@ -2218,7 +2218,7 @@ impl Views {
     }
 
     fn alloc_layer(&mut self, view: View) -> usize {
-        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        let _dense = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dense);
         let mut shared = crate::shared::Shared::from(view);
         if leap_sys::allocator::zygote_routing() {
             shared.freeze_with(View::freeze_for_publish);
@@ -2231,6 +2231,43 @@ impl Views {
             let slot = self.layers.len();
             self.layers.push_back(Some(shared));
             slot
+        }
+    }
+
+    fn alloc_project_layer(&mut self, view: View) -> usize {
+        let shared = {
+            let _views = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_views);
+            let mut shared = crate::shared::Shared::from(view);
+            if leap_sys::allocator::zygote_routing() {
+                shared.freeze_with(View::freeze_for_publish);
+            }
+            shared
+        };
+        let _dense = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dense);
+        if let Some(slot) = self.free_layers.pop() {
+            debug_assert!(self.layers[slot].is_none());
+            self.layers[slot] = Some(shared);
+            slot
+        } else {
+            let slot = self.layers.len();
+            self.layers.push_back(Some(shared));
+            slot
+        }
+    }
+
+    fn clear_project_views(&mut self) {
+        let entries: Vec<(u128, usize)> = {
+            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            self.project_views.iter().map(|(&prefix, &(slot, _))| (prefix, slot)).collect()
+        };
+        let _dense = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dense);
+        for (prefix, slot) in entries {
+            self.project_views.remove(&prefix);
+            self.retire_layer(slot);
+        }
+        if leap_sys::allocator::zygote_routing() {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            self.project_view_ticks.0.clear();
         }
     }
 
@@ -2494,6 +2531,7 @@ impl Info {
         self.big_lits.freeze();
         self.simp_sets.freeze();
         if !self.simp_data.is_frozen() {
+            let _simp = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_simp);
             self.simp_data.freeze_with(|m| {
                 for s in m.values_mut() {
                     if !s.is_frozen() {
@@ -2509,7 +2547,10 @@ impl Info {
         self.added.layer_for_lane();
         self.namespace_links.layer_for_lane();
         self.source_order.layer_for_lane();
-        self.inst_trie.freeze_incremental();
+        {
+            let _inst = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_inst);
+            self.inst_trie.freeze_incremental();
+        }
         self.inst_view.bits.freeze();
         self.inst_private.1.freeze();
         self.scoped_instances.layer_for_publish_values(|v| v.layer_for_lane());
@@ -2693,14 +2734,20 @@ impl Info {
         assert!(self.saved_simp.is_empty(), "finish_async_restage_simp inside an open local simp scope");
         self.forget_entered_simp();
         let stamp = self.simp_sets.stamp;
-        let old_sets = std::mem::replace(&mut self.simp_sets, SimpSets::default().into());
-        let old_data = std::mem::take(&mut self.simp_data);
+        let old_sets = {
+            let _dense = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dense);
+            std::mem::replace(&mut self.simp_sets, SimpSets::default().into())
+        };
+        let old_data = {
+            let _dense = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dense);
+            std::mem::take(&mut self.simp_data)
+        };
         let mut mapped: crate::shared::Shared<SimpSets> = {
-            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+            let _dense = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dense);
             SimpSets::map(path, stamp).into()
         };
         if crate::shared::in_zygote_mode() {
-            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+            let _dense = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dense);
             mapped.freeze();
             if leap_sys::allocator::zygote_routing() {
                 if let Some(r) = old_sets.frozen_ref() {
@@ -2712,10 +2759,12 @@ impl Info {
                     }
                 }
                 std::mem::forget((old_sets, old_data));
+                // Bulk-reclaim all previously allocated `pub_simp` pages (`MADV_DONTNEED` + `PROT_NONE`).
+                leap_sys::allocator::pub_release_simp();
             }
         }
         self.simp_sets = mapped;
-        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        let _simp = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_simp);
         let delta = self.simp_restage_delta.take().unwrap_or_default();
         for item in &delta {
             match item {
@@ -2723,7 +2772,7 @@ impl Info {
                     let simp_sets = self.simp_sets.clone();
                     let flat = simp_sets.get(set);
                     // `delta` entries were cloned under `enter_zygote_private` (`MADV_DONTFORK`), so re-clone
-                    // into `pub_arena` before storing in published `simp_data`.
+                    // into `pub_simp` before storing in published `simp_data`.
                     let pub_thm = SimpThm {
                         keys: crate::shared::Shared::immutable((*thm.keys).clone()),
                         ..thm.clone()
@@ -2764,12 +2813,21 @@ impl Info {
         self.inst_trie.write_restage(path)
     }
 
-    /// Map the finished `inst-N.bin`, clear the overlay, and replay any instance inserts that arrived meanwhile.
+    /// Map the finished `inst-N.bin`, clear the overlay, bulk-reclaim `pub_inst`, and replay delta.
+    /// Caller must clear any external clones of `self.inst_trie` (e.g. `Meta::clear_zygote_inst_trie_refs`)
+    /// before calling this so no zygote root references old `pub_inst` pages.
     pub fn finish_async_restage_inst(&mut self, path: &std::path::Path) {
-        self.inst_trie.install_restaged(path);
+        {
+            let _dense = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dense);
+            self.inst_trie.install_restaged(path);
+        }
+        leap_sys::allocator::pub_release_inst();
         let delta = self.inst_restage_delta.take().unwrap_or_default();
-        for (keys, idx) in delta {
-            self.inst_trie.insert(&keys, idx);
+        if !delta.is_empty() {
+            let _inst = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_inst);
+            for (keys, idx) in delta {
+                self.inst_trie.insert(&keys, idx);
+            }
         }
     }
 
@@ -2864,6 +2922,17 @@ impl Info {
         views.index(self);
         if !self.in_lane {
             views.advance(module);
+            // When `project_views` fills in the zygote, clear all cached project checkpoints and
+            // bulk-reclaim `pub_views` while `self.view == None` (restoring `self`'s transient view
+            // fields to base `layers[0]` in `pub_dense` first so zero zygote roots remain into `pub_views`).
+            if leap_sys::allocator::zygote_routing()
+                && views.project_views.len() >= MAX_PROJECT_VIEWS
+                && let Some(Some(base0)) = views.layers.get(0)
+            {
+                self.restore_view(base0);
+                views.clear_project_views();
+                leap_sys::allocator::pub_release_views();
+            }
         }
         self.views = views;
     }
@@ -3226,23 +3295,35 @@ impl Info {
         self.restore_view(base);
         if pending.is_empty() { return; }
         // Short suffixes are cheaper to replay than to keep as persistent maps and tries.
-        const ENTRIES_PER_CHECKPOINT: usize = 256;
+        // In zygote mode, wider checkpoints avoid churning intermediate View / NameSet / FrozenMap
+        // copies into `pub_views` while keeping lane suffix replay trivial.
+        let entries_per_checkpoint: usize = if leap_sys::allocator::zygote_routing() { 1024 } else { 256 };
         let mut entries = 0;
         for (m, step_prefix) in pending {
             let (added, instances) = views.get_source(m).expect("indexed source");
-            if views.disk.is_some() { self.red.import_source(&views.red, views.source_position(m)); }
-            self.apply_view_source(names, modules, visible, m, added, instances, views.disk.is_some());
+            {
+                let _views = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_views);
+                if views.disk.is_some() { self.red.import_source(&views.red, views.source_position(m)); }
+                self.apply_view_source(names, modules, visible, m, added, instances, views.disk.is_some());
+            }
             entries += added.len() + instances.len();
-            if !planned || entries >= ENTRIES_PER_CHECKPOINT {
-                let slot = views.alloc_layer(self.capture_view());
+            if !planned || entries >= entries_per_checkpoint {
+                let captured = {
+                    let _views = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_views);
+                    self.capture_view()
+                };
+                let slot = views.alloc_project_layer(captured);
                 views.project_tick += 1;
+                let _dense = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dense);
                 if let Some((old, _)) = views.project_views.insert(step_prefix, (slot, views.project_tick)) {
                     views.retire_layer(old);
                 }
                 entries = 0;
             }
         }
-        if views.project_views.len() > MAX_PROJECT_VIEWS {
+        // In zygote mode, `project_views` resets and bulk-reclaims `pub_views` in `prepare_for_restore`
+        // when `self.view == None`, so the active project suffix returned by `extend_view` stays live.
+        if !leap_sys::allocator::zygote_routing() && views.project_views.len() > MAX_PROJECT_VIEWS {
             views.evict_project_views(MAX_PROJECT_VIEWS / 2);
         }
     }

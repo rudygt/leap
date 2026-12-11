@@ -967,6 +967,7 @@ impl InstTrie {
         MappedFlatTrie::save(self.base.as_ref().map(MappedFlatTrie::flat), &self.added, path, 0, 0)?;
         let old_base = self.base.take();
         let old_added = std::mem::replace(&mut self.added, Trie::new());
+        let old_overridden = std::mem::take(&mut self.overridden);
         let mut mapped = {
             let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             MappedFlatTrie::map(path, 0, 0)
@@ -984,7 +985,7 @@ impl InstTrie {
                     false,
                 );
             }
-            std::mem::forget((old_base, old_added));
+            std::mem::forget((old_base, old_added, old_overridden));
         }
         self.base = Some(mapped);
         Ok(flushed)
@@ -1007,6 +1008,7 @@ impl InstTrie {
     pub fn install_restaged(&mut self, path: &std::path::Path) {
         let old_base = self.base.take();
         let old_added = std::mem::replace(&mut self.added, Trie::new());
+        let old_overridden = std::mem::take(&mut self.overridden);
         let mut mapped = {
             let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             MappedFlatTrie::map(path, 0, 0)
@@ -1024,7 +1026,7 @@ impl InstTrie {
                     false,
                 );
             }
-            std::mem::forget((old_base, old_added));
+            std::mem::forget((old_base, old_added, old_overridden));
         }
         self.base = Some(mapped);
     }

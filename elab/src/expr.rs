@@ -2315,6 +2315,11 @@ impl ZygoteRun {
     fn retire_pages(&self) {
         crate::shared::retire_published_slice(&self.slots, true);
         crate::shared::retire_published_slice(&self.bits, true);
+        crate::shared::retire_published_generation(
+            self as *const ZygoteRun as usize,
+            std::mem::size_of::<ZygoteRun>(),
+            true,
+        );
     }
 }
 
@@ -2328,11 +2333,11 @@ struct PersistedIndex {
     /// a single-module lane rarely closes a run, so it avoids allocating and faulting an 8 MiB filter array.
     bits: Box<[u64]>,
     closed: Vec<crate::shared::Shared<Run>>,
-    /// Bentley-Saxe merged closed zygote runs in `pub_arena` (strictly decreasing sizes, at most `O(log N)` runs).
-    zygote_runs: Vec<&'static ZygoteRun>,
-    /// Parallel `(persisted_id, hash)` entry lists in `priv_arena` for O(N log N) merges without re-hashing;
-    /// forgotten in forked lanes.
-    priv_run_entries: Vec<Vec<(u32, u32)>>,
+    /// Three inline published tiers (`[0]=big`, `[1]=mid`, `[2]=small`), capping closed-run probes at 3 with no `Vec`.
+    zygote_runs: [Option<&'static ZygoteRun>; 3],
+    has_zygote_runs: bool,
+    /// Parallel `(persisted_id, hash)` entry lists in `priv_arena` for merges without re-hashing; forgotten in lanes.
+    priv_run_entries: [Vec<(u32, u32)>; 3],
     open: Run,
     open_hashes: Vec<u32>,
     epoch: u64,
@@ -2341,6 +2346,7 @@ struct PersistedIndex {
 impl PersistedIndex {
     fn new(from: usize) -> PersistedIndex {
         let open = if leap_sys::allocator::zygote_routing() {
+            let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
             Run::new_zygote_open(from)
         } else {
             Run::new(from, OPEN_MIN_BITS)
@@ -2348,14 +2354,20 @@ impl PersistedIndex {
         PersistedIndex {
             bits: Box::default(),
             closed: Vec::new(),
-            zygote_runs: Vec::new(),
-            priv_run_entries: Vec::new(),
+            zygote_runs: [None; 3],
+            has_zygote_runs: false,
+            priv_run_entries: [Vec::new(), Vec::new(), Vec::new()],
             open,
             open_hashes: Vec::new(),
             epoch: leap_sys::allocator::publish_epoch(),
         }
     }
     fn close_open_run_zygote(&mut self, next_from: usize) {
+        const SMALL_CAP: usize = 4096;
+        #[inline]
+        fn mid_cap(big_len: usize) -> usize {
+            32768usize.max(big_len.isqrt().saturating_mul(64))
+        }
         let from = self.open.from as u32;
         let mut merged_entries: Vec<(u32, u32)> = {
             let _priv = leap_sys::allocator::enter_zygote_private();
@@ -2366,7 +2378,10 @@ impl PersistedIndex {
             self.open_hashes.clear();
             v
         };
-        let next_run = Run::new_zygote_open(next_from);
+        let next_run = {
+            let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+            Run::new_zygote_open(next_from)
+        };
         let old_open = std::mem::replace(&mut self.open, next_run);
         crate::shared::retire_published_slice(&old_open.table.slots, true);
         crate::shared::retire_published_slice(&old_open.bits, true);
@@ -2374,30 +2389,61 @@ impl PersistedIndex {
         if merged_entries.is_empty() {
             return;
         }
-        let mut fresh_runs = self.zygote_runs.clone();
-        while let Some(&top) = fresh_runs.last()
-            && top.len <= merged_entries.len().saturating_mul(3)
-        {
-            fresh_runs.pop();
-            let old_entries = {
-                let _priv = leap_sys::allocator::enter_zygote_private();
-                self.priv_run_entries.pop().expect("parallel priv_run_entries")
-            };
-            {
-                let _priv = leap_sys::allocator::enter_zygote_private();
-                merged_entries.extend_from_slice(&old_entries);
+        let [big, mid, small] = self.zygote_runs;
+        let s_total = merged_entries.len() + small.map_or(0, |r| r.len);
+        let (target_tier, merge_small, merge_mid, merge_big) = if small.is_none() && merged_entries.len() <= SMALL_CAP {
+            (2usize, false, false, false)
+        } else if s_total <= SMALL_CAP {
+            (2usize, true, false, false)
+        } else {
+            let m_total = s_total + mid.map_or(0, |r| r.len);
+            if m_total <= mid_cap(big.map_or(0, |r| r.len)) {
+                (1usize, true, true, false)
+            } else {
+                (0usize, true, true, true)
             }
-            top.retire_pages();
-        }
-        let built: &'static ZygoteRun = Box::leak(Box::new(ZygoteRun::build(&merged_entries)));
-        fresh_runs.push(built);
+        };
         {
             let _priv = leap_sys::allocator::enter_zygote_private();
-            self.priv_run_entries.push(merged_entries);
+            if merge_small && !self.priv_run_entries[2].is_empty() {
+                let e = std::mem::take(&mut self.priv_run_entries[2]);
+                merged_entries.extend_from_slice(&e);
+            }
+            if merge_mid && !self.priv_run_entries[1].is_empty() {
+                let e = std::mem::take(&mut self.priv_run_entries[1]);
+                merged_entries.extend_from_slice(&e);
+            }
+            if merge_big && !self.priv_run_entries[0].is_empty() {
+                let e = std::mem::take(&mut self.priv_run_entries[0]);
+                merged_entries.extend_from_slice(&e);
+            }
         }
-        let old_runs = std::mem::replace(&mut self.zygote_runs, fresh_runs);
-        crate::shared::retire_published_slice(&old_runs, false);
-        std::mem::forget(old_runs);
+        let run = ZygoteRun::build(&merged_entries);
+        let built: &'static ZygoteRun = {
+            let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+            Box::leak(Box::new(run))
+        };
+        match target_tier {
+            2 => {
+                self.zygote_runs[2] = Some(built);
+                self.priv_run_entries[2] = merged_entries;
+            }
+            1 => {
+                self.zygote_runs[1] = Some(built);
+                self.zygote_runs[2] = None;
+                self.priv_run_entries[1] = merged_entries;
+            }
+            _ => {
+                self.zygote_runs[0] = Some(built);
+                self.zygote_runs[1] = None;
+                self.zygote_runs[2] = None;
+                self.priv_run_entries[0] = merged_entries;
+            }
+        }
+        self.has_zygote_runs = true;
+        if merge_small && let Some(r) = small { r.retire_pages(); }
+        if merge_mid && let Some(r) = mid { r.retire_pages(); }
+        if merge_big && let Some(r) = big { r.retire_pages(); }
     }
     fn ensure_epoch_for_insert(
         &mut self,
@@ -2413,40 +2459,38 @@ impl PersistedIndex {
         if self.epoch >= cur {
             return slot;
         }
-        let _shared = leap_sys::allocator::enter_zygote_shared();
+        let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
         if self.open.table.len > 0 {
             self.close_open_run_zygote(nodes.plen());
         } else {
             let next_run = Run::new_zygote_open(self.open.from);
             let old_open = std::mem::replace(&mut self.open, next_run);
+            crate::shared::retire_published_slice(&old_open.table.slots, true);
+            crate::shared::retire_published_slice(&old_open.bits, true);
             std::mem::forget(old_open);
             self.open_hashes.clear();
         }
         self.epoch = cur;
         self.open.table.home(h)
     }
-    #[inline]
+    #[inline(always)]
     fn find_zygote_closed(&self, h: u32, n: &Node, nodes: &Slab<StoredNode>) -> Option<u32> {
-        for &run in self.zygote_runs.iter() {
-            if let Some(i) = run.find(h, n, nodes) {
-                return Some(i);
-            }
-        }
+        if let Some(r) = self.zygote_runs[0] && let Some(i) = r.find(h, n, nodes) { return Some(i); }
+        if let Some(r) = self.zygote_runs[1] && let Some(i) = r.find(h, n, nodes) { return Some(i); }
+        if let Some(r) = self.zygote_runs[2] && let Some(i) = r.find(h, n, nodes) { return Some(i); }
         None
     }
-    #[inline]
+    #[inline(always)]
     fn find_zygote_closed_app(&self, h: u32, f: u32, a: u32, nodes: &Slab<StoredNode>) -> Option<u32> {
-        for &run in self.zygote_runs.iter() {
-            if let Some(i) = run.find_app(h, f, a, nodes) {
-                return Some(i);
-            }
-        }
+        if let Some(r) = self.zygote_runs[0] && let Some(i) = r.find_app(h, f, a, nodes) { return Some(i); }
+        if let Some(r) = self.zygote_runs[1] && let Some(i) = r.find_app(h, f, a, nodes) { return Some(i); }
+        if let Some(r) = self.zygote_runs[2] && let Some(i) = r.find_app(h, f, a, nodes) { return Some(i); }
         None
     }
     /// The position in the persistent segment of a term of this index equal to `n` (hash `h`).
     #[inline]
     fn find(&self, h: u32, n: &Node, nodes: &Slab<StoredNode>) -> Option<u32> {
-        if !self.zygote_runs.is_empty()
+        if self.has_zygote_runs
             && let Some(i) = self.find_zygote_closed(h, n, nodes)
         {
             return Some(i);
@@ -2460,7 +2504,7 @@ impl PersistedIndex {
     }
     #[inline]
     fn find_app(&self, h: u32, f: u32, a: u32, nodes: &Slab<StoredNode>) -> Option<u32> {
-        if !self.zygote_runs.is_empty()
+        if self.has_zygote_runs
             && let Some(i) = self.find_zygote_closed_app(h, f, a, nodes)
         {
             return Some(i);
@@ -2483,7 +2527,7 @@ impl PersistedIndex {
     /// takes it.
     #[inline]
     fn find_or_slot(&self, h: u32, n: &Node, nodes: &Slab<StoredNode>) -> Result<u32, usize> {
-        if !self.zygote_runs.is_empty()
+        if self.has_zygote_runs
             && let Some(i) = self.find_zygote_closed(h, n, nodes)
         {
             return Ok(i);
@@ -2498,7 +2542,7 @@ impl PersistedIndex {
     }
     #[inline]
     fn find_or_slot_app(&self, h: u32, f: u32, a: u32, nodes: &Slab<StoredNode>) -> Result<u32, usize> {
-        if !self.zygote_runs.is_empty()
+        if self.has_zygote_runs
             && let Some(i) = self.find_zygote_closed_app(h, f, a, nodes)
         {
             return Ok(i);
@@ -2519,17 +2563,27 @@ impl PersistedIndex {
             let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
             self.open_hashes.push(h);
         }
-        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        let routing = leap_sys::allocator::zygote_routing();
+        let _ded = routing.then(leap_sys::allocator::enter_zygote_dedicated_pages);
         self.open.table.insert(slot, h, idx - from as u32, self.open_hashes.iter().enumerate().map(|(i, &hh)| (i as u32, hh)));
         self.open.note(h);
         let filter_bits = 32 - self.open.shift;
         if self.open.table.len * 16 > 1 << filter_bits && filter_bits < OPEN_BITS {
-            let mut grown = Run::new(from, (filter_bits + 2).min(OPEN_BITS));
-            for &hh in &self.open_hashes { grown.note(hh); }
-            self.open.bits = grown.bits;
-            self.open.shift = grown.shift;
+            let next_bits = (filter_bits + 2).min(OPEN_BITS);
+            let next_shift = 32 - next_bits;
+            let mut next_filter = vec![0u64; (1usize << next_bits) / 64].into_boxed_slice();
+            for &hh in &self.open_hashes {
+                let b = (hh >> next_shift) as usize;
+                next_filter[b >> 6] |= 1u64 << (b & 63);
+            }
+            let old_bits = std::mem::replace(&mut self.open.bits, next_filter);
+            if routing {
+                crate::shared::retire_published_slice(&old_bits, true);
+                std::mem::forget(old_bits);
+            }
+            self.open.shift = next_shift;
         }
-        if leap_sys::allocator::zygote_routing() {
+        if routing {
             if self.open.table.len >= 1024 {
                 self.close_open_run_zygote(nodes.plen());
             }

@@ -49,6 +49,15 @@ impl Meta {
         self.local.base = registered;
     }
 
+    /// Detach `Meta`'s own `inst_trie` / `local.imports` clones before `finish_async_restage_inst`
+    /// bulk-reclaims `pub_inst`, so zero zygote roots remain into the released `pub_inst` prefix.
+    pub(crate) fn clear_zygote_inst_trie_refs(&mut self) {
+        let _dense = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dense);
+        let old_trie = std::mem::take(&mut self.inst_trie);
+        let old_imports = std::mem::take(&mut self.local.imports);
+        std::mem::forget((old_trie, old_imports));
+    }
+
     pub(crate) fn initialize_instance_view(&mut self) {
         self.local = LocalInsts::imported(&self.info);
         self.inst_trie = self.info.inst_trie.clone();

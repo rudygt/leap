@@ -159,6 +159,7 @@ impl Info {
     /// entry reaches the states down to its delimiting scope. Save a set only when a local entry
     /// first changes it at that depth; imported flat sets remain mapped throughout.
     fn update_simp_set<T: Clone>(&mut self, name: Name, depth: Option<usize>, entry: T, mut apply: impl FnMut(&mut SimpSet, T)) {
+        let _simp = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_simp);
         self.forget_entered_simp();
         if let Some(d) = depth {
             let start = self.saved_simp.partition_point(|s| s.depth < d);
@@ -400,7 +401,10 @@ impl Info {
                 let keys = keys(names, &mut self.big_lits, ks);
                 let store_keys = e.scope.is_some() || store_unscoped_keys;
                 if e.scope.is_none() {
-                    self.inst_trie.insert(&keys, idx);
+                    {
+                        let _inst = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_inst);
+                        self.inst_trie.insert(&keys, idx);
+                    }
                     if let Some(delta) = &mut self.inst_restage_delta {
                         let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
                         delta.push((keys.clone().into_boxed_slice(), idx));

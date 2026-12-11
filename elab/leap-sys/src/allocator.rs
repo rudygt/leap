@@ -66,15 +66,21 @@ unsafe extern "C" {
         do_reachability: bool,
     );
     safe fn leap_allocator_pub_base() -> usize;
+    #[cfg(test)]
     safe fn leap_allocator_pub_ded_base() -> usize;
     safe fn leap_allocator_pub_size() -> usize;
     safe fn leap_allocator_pub_used() -> usize;
     safe fn leap_allocator_pub_payload() -> usize;
     safe fn leap_allocator_pub_seal_slack() -> usize;
     safe fn leap_allocator_pub_released() -> usize;
+    safe fn leap_allocator_pub_region_stats(out: *mut PubRegionStats);
     safe fn leap_allocator_priv_used() -> usize;
     safe fn leap_allocator_pub_sealed() -> usize;
-    safe fn leap_allocator_pub_ded_sealed() -> usize;
+    pub(crate) safe fn leap_allocator_pub_unsealed_tails(out_lo: *mut usize, out_hi: *mut usize, max: usize) -> usize;
+    safe fn leap_allocator_pub_release_simp();
+    safe fn leap_allocator_pub_release_inst();
+    safe fn leap_allocator_pub_release_views();
+    safe fn leap_allocator_pub_pin_bulk_regions();
     safe fn leap_allocator_lane_start() -> usize;
     safe fn leap_allocator_lane_end() -> usize;
     safe fn leap_allocator_in_publish() -> bool;
@@ -95,7 +101,14 @@ unsafe extern "C" {
     safe fn leap_allocator_set_zygote_default_shared();
     safe fn leap_allocator_swap_private() -> u8;
     safe fn leap_allocator_swap_shared() -> u8;
+    safe fn leap_allocator_swap_dense() -> u8;
     safe fn leap_allocator_swap_dedicated_pages() -> u8;
+    safe fn leap_allocator_swap_ephemeral() -> u8;
+    safe fn leap_allocator_swap_simp() -> u8;
+    safe fn leap_allocator_swap_inst() -> u8;
+    safe fn leap_allocator_swap_views() -> u8;
+    safe fn leap_allocator_set_shared_addr_space(on: bool);
+    safe fn leap_allocator_set_oldest_reader_epoch(epoch: u64);
     safe fn leap_allocator_restore_mode(prev: u8);
     safe fn leap_allocator_spawn_raw_thread(entry: extern "C" fn(usize), arg: usize, stack_size: usize, detached: bool) -> usize;
     safe fn leap_allocator_join_raw_thread(handle: usize);
@@ -184,16 +197,29 @@ pub fn publish_arena_bounds() -> (usize, usize, usize) {
     (base, sealed, end)
 }
 
-/// Unsealed tail ranges `((dense_sealed, ded_base), (ded_sealed, pub_end))` excluded from
-/// write-watch protection while the sealed dense and dedicated prefixes stay `PROT_READ`.
-pub fn publish_arena_unsealed_tails() -> ((usize, usize), (usize, usize)) {
-    let base = leap_allocator_pub_base();
-    if base == 0 {
-        return ((0, 0), (0, 0));
-    }
-    let ded_base = leap_allocator_pub_ded_base();
-    let end = base.saturating_add(leap_allocator_pub_size());
-    ((leap_allocator_pub_sealed(), ded_base), (leap_allocator_pub_ded_sealed(), end))
+/// Per-region cursor, live-byte, and released-byte counters across the six publish sub-regions.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PubRegionStats {
+    pub dense_used: usize,
+    pub ded_used: usize,
+    pub ded_released: usize,
+    pub eph_used: usize,
+    pub eph_live: usize,
+    pub eph_released: usize,
+    pub simp_used: usize,
+    pub simp_released: usize,
+    pub inst_used: usize,
+    pub inst_released: usize,
+    pub views_used: usize,
+    pub views_released: usize,
+}
+
+/// Snapshot of per-region publish cursor, live-byte, and released-byte counters.
+pub fn pub_region_stats() -> PubRegionStats {
+    let mut out = PubRegionStats::default();
+    leap_allocator_pub_region_stats(&mut out);
+    out
 }
 
 /// Whether this process is a zygote that froze its base ([`freeze_base`]).
@@ -501,18 +527,94 @@ pub fn enter_zygote_private() -> ZygoteHeapGuard {
     ZygoteHeapGuard(leap_allocator_swap_private(), std::marker::PhantomData)
 }
 
-/// Route allocations on the current thread to the zygote's append-only publish arena until dropped.
+/// Route allocations on the current thread to the zygote's publish arena (inheriting any active
+/// scoped reclaimable sub-region `pub_eph`/`pub_simp`/`pub_inst`/`pub_views`) until dropped.
 #[inline]
 pub fn enter_zygote_shared() -> ZygoteHeapGuard {
     ZygoteHeapGuard(leap_allocator_swap_shared(), std::marker::PhantomData)
 }
 
-/// Like [`enter_zygote_shared`], placing allocations of at least 4 KiB on dedicated whole pages so
+/// Force allocations on the current thread to the immortal 2 MiB THP `pub_dense` sub-region even
+/// when nested inside a scoped reclaimable sub-region (`pub_simp` / `pub_inst` / `pub_views`).
+#[inline]
+pub fn enter_zygote_dense() -> ZygoteHeapGuard {
+    ZygoteHeapGuard(leap_allocator_swap_dense(), std::marker::PhantomData)
+}
+
+/// Enable or disable shared-address-space epoch gating (M2a) for published-memory reclamation.
+pub fn set_shared_addr_space(on: bool) {
+    leap_allocator_set_shared_addr_space(on);
+}
+
+/// Advance the oldest live reader epoch for M2a shared-address-space reclamation.
+pub fn set_oldest_reader_epoch(epoch: u64) {
+    leap_allocator_set_oldest_reader_epoch(epoch);
+}
+
+/// Like [`enter_zygote_shared`], placing allocations of at least 4 KiB on dedicated whole pages
+/// and smaller allocations in the per-page live-counted ephemeral publish region, so
 /// [`retire_published_generation`] with `dedicated_pages = true` can release them back to the OS
 /// once the exclusive zygote owner replaces the generation.
 #[inline]
 pub fn enter_zygote_dedicated_pages() -> ZygoteHeapGuard {
     ZygoteHeapGuard(leap_allocator_swap_dedicated_pages(), std::marker::PhantomData)
+}
+
+/// Route allocations on the current thread to the per-4KiB-page live-counted ephemeral publish
+/// region (`pub_eph`) until dropped.
+#[inline]
+pub fn enter_zygote_ephemeral() -> ZygoteHeapGuard {
+    ZygoteHeapGuard(leap_allocator_swap_ephemeral(), std::marker::PhantomData)
+}
+
+/// Route `Info::simp_data` allocations to the bulk-reclaimable `pub_simp` region until dropped.
+#[inline]
+pub fn enter_zygote_simp() -> ZygoteHeapGuard {
+    ZygoteHeapGuard(leap_allocator_swap_simp(), std::marker::PhantomData)
+}
+
+/// Route `Info::inst_trie` overlay allocations to the bulk-reclaimable `pub_inst` region until dropped.
+#[inline]
+pub fn enter_zygote_inst() -> ZygoteHeapGuard {
+    ZygoteHeapGuard(leap_allocator_swap_inst(), std::marker::PhantomData)
+}
+
+/// Route `Views::project_views` checkpoint allocations to the bulk-reclaimable `pub_views` region until dropped.
+#[inline]
+pub fn enter_zygote_views() -> ZygoteHeapGuard {
+    ZygoteHeapGuard(leap_allocator_swap_views(), std::marker::PhantomData)
+}
+
+/// Bulk-reclaim all previously allocated `pub_simp` pages (`MADV_DONTNEED` + `PROT_NONE`) after
+/// `finish_async_restage_simp` replaces `Info::simp_data` with a flat mapped `simp-N.bin`.
+pub fn pub_release_simp() {
+    if zygote_routing() {
+        leap_allocator_pub_release_simp();
+    }
+}
+
+/// Bulk-reclaim all previously allocated `pub_inst` pages (`MADV_DONTNEED` + `PROT_NONE`) after
+/// `finish_async_restage_inst` replaces `Info::inst_trie` with a flat mapped `inst-N.bin`.
+pub fn pub_release_inst() {
+    if zygote_routing() {
+        leap_allocator_pub_release_inst();
+    }
+}
+
+/// Bulk-reclaim all previously allocated `pub_views` pages (`MADV_DONTNEED` + `PROT_NONE`) after
+/// `Views::project_views` clears its cached project checkpoints.
+pub fn pub_release_views() {
+    if zygote_routing() {
+        leap_allocator_pub_release_views();
+    }
+}
+
+/// Pin current prefixes of `pub_simp`, `pub_inst`, and `pub_views` when a kept zygote context
+/// (`CtxRef::Kept`) captures `Info` for the process lifetime.
+pub fn pub_pin_bulk_regions() {
+    if zygote_routing() {
+        leap_allocator_pub_pin_bulk_regions();
+    }
 }
 
 /// At the start of a thread of a forked child or of a zygote with a frozen base, before the thread allocates: it
@@ -988,5 +1090,82 @@ mod tests {
         };
         let status = crate::process::wait_status(crate::process::wait(zpid).expect("reap ded test"));
         assert!(status.success(), "ded-pages-retire child failed: {status:?}");
+    }
+
+    #[test]
+    fn ephemeral_and_bulk_regions_reclaim_pin_and_respect_shared_gate() {
+        if run_in_single_thread_subproc("allocator::tests::ephemeral_and_bulk_regions_reclaim_pin_and_respect_shared_gate") {
+            return;
+        }
+        let zpid = match crate::process::fork_child_pidfd("eph-bulk-reclaim").expect("fork eph test") {
+            Some((pid, _pidfd)) => pid,
+            None => {
+                freeze_base();
+                set_zygote_default_private();
+                // 1. Two small allocations sharing one 4 KiB page in `pub_eph`: retiring only the
+                //    first leaves the page live; retiring both + seal releases the page.
+                let (p1, p2) = {
+                    let _eph = enter_zygote_ephemeral();
+                    let b1 = Box::new([0x1111_2222_3333_4444u64; 8]);
+                    let b2 = Box::new([0x5555_6666_7777_8888u64; 8]);
+                    let a1 = &*b1 as *const [u64; 8] as usize;
+                    let a2 = &*b2 as *const [u64; 8] as usize;
+                    std::mem::forget((b1, b2));
+                    (a1, a2)
+                };
+                assert_eq!(p1 >> 12, p2 >> 12, "two 64-byte eph allocs should share one 4 KiB page");
+                seal_publish_for_fork();
+                let rel0 = pub_released_bytes();
+                retire_published_generation(p1, 64, true);
+                assert_eq!(pub_released_bytes(), rel0, "page must stay live while second alloc is active");
+                assert_eq!(leap_allocator_test_read_u64(p2), 0x5555_6666_7777_8888u64);
+                retire_published_generation(p2, 64, true);
+                assert!(pub_released_bytes() >= rel0 + 4096, "page must release once live count hits 0");
+
+                // 2. Bulk `pub_simp`: alloc A, pin (simulating CtxRef::Kept), alloc B, release ->
+                //    A stays readable while B (>= 2 MiB) is released.
+                let pa = {
+                    let _simp = enter_zygote_simp();
+                    let _inner = enter_zygote_shared(); // must inherit pub_simp!
+                    let b = Box::new([0xAAAA_BBBB_CCCC_DDDDu64; 8]);
+                    let a = &*b as *const [u64; 8] as usize;
+                    std::mem::forget(b);
+                    a
+                };
+                pub_pin_bulk_regions();
+                let (p_small, pb) = {
+                    let _simp = enter_zygote_simp();
+                    let s = Box::new([0x1111u64; 8]);
+                    let ps = &*s as *const [u64; 8] as usize;
+                    // Cross past the pinned 2 MiB unit so bulk release has a full unpinned 2 MiB unit.
+                    let big = vec![0x9999_8888_7777_6666u64; 300_000].into_boxed_slice();
+                    let pb = big.as_ptr() as usize;
+                    std::mem::forget((s, big));
+                    (ps, pb)
+                };
+                assert!(p_small < pa + 4096, "pin must not waste cursor space before next alloc");
+                let rel1 = pub_released_bytes();
+                // Shared-address-space gate with oldest reader at 0 suppresses release.
+                set_shared_addr_space(true);
+                set_oldest_reader_epoch(0);
+                pub_release_simp();
+                assert_eq!(pub_released_bytes(), rel1, "shared-address-space gate must hold release");
+                assert_eq!(leap_allocator_test_read_u64(pb), 0x9999_8888_7777_6666u64);
+                // Opening gate releases unpinned 2 MiB units while keeping pinned A intact.
+                set_shared_addr_space(false);
+                pub_release_simp();
+                assert!(pub_released_bytes() >= rel1 + (2 << 20), "bulk release must reclaim unpinned 2 MiB unit");
+                assert_eq!(leap_allocator_test_read_u64(pa), 0xAAAA_BBBB_CCCC_DDDDu64);
+
+                // 3. Unsealed tails cover all 6 sub-regions and exclude retired/sealed prefixes.
+                let mut tlo = [0usize; 8];
+                let mut thi = [0usize; 8];
+                let tn = leap_allocator_pub_unsealed_tails(tlo.as_mut_ptr(), thi.as_mut_ptr(), tlo.len());
+                assert_eq!(tn, 6, "expected 6 publish sub-region unsealed tails");
+                crate::process::exit_now(0);
+            }
+        };
+        let status = crate::process::wait_status(crate::process::wait(zpid).expect("reap eph test"));
+        assert!(status.success(), "eph-bulk-reclaim child failed: {status:?}");
     }
 }

@@ -103,7 +103,8 @@ impl Drop for Objects {
 #[derive(Default)]
 struct Published {
     base_nodes: FxHashSet<Root>,
-    pub_nodes: Vec<&'static FxHashSet<Root>>,
+    /// Three inline published tiers (`[0]=big`, `[1]=mid`, `[2]=small`), capping probes at 3 with no `Vec` indirection.
+    pub_nodes: [Option<&'static FxHashSet<Root>>; 3],
     zygote_nodes: FxHashSet<Root>,
     nodes: FxHashSet<Root>,
     nodes_epoch: u64,
@@ -149,45 +150,82 @@ impl Published {
 
     #[inline]
     fn ensure_nodes_epoch(&mut self) {
+        const SMALL_CAP: usize = 128;
+        #[inline]
+        fn mid_cap(big_len: usize) -> usize {
+            1024usize.max(big_len.isqrt().saturating_mul(8))
+        }
+        fn retire_nodes_set(s: &'static FxHashSet<Root>) {
+            if let Some(r) = s.iter().next() {
+                crate::shared::retire_published_generation(
+                    r as *const Root as usize,
+                    s.capacity() * std::mem::size_of::<Root>(),
+                    true,
+                );
+            }
+            crate::shared::retire_published_generation(
+                s as *const FxHashSet<Root> as usize,
+                std::mem::size_of::<FxHashSet<Root>>(),
+                true,
+            );
+        }
         if leap_sys::allocator::zygote_routing() {
             let cur = leap_sys::allocator::publish_epoch();
             if self.nodes_epoch < cur {
                 if !self.nodes.is_empty() {
-                    let _shared = leap_sys::allocator::enter_zygote_shared();
                     let old_nodes = std::mem::take(&mut self.nodes);
-                    let mut fresh_layers = self.pub_nodes.clone();
-                    if fresh_layers.last().is_some_and(|top| top.len() <= old_nodes.len().saturating_mul(3)) {
-                        let mut to_merge = {
-                            let _priv = leap_sys::allocator::enter_zygote_private();
-                            Vec::new()
+                    let [big, mid, small] = self.pub_nodes;
+                    let s_total = old_nodes.len() + small.map_or(0, FxHashSet::len);
+                    if small.is_none() && old_nodes.len() <= SMALL_CAP {
+                        let boxed: &'static FxHashSet<Root> = {
+                            let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                            Box::leak(Box::new(old_nodes))
                         };
-                        let mut total = old_nodes.len();
-                        while let Some(&top) = fresh_layers.last()
-                            && top.len() <= total.saturating_mul(3)
-                        {
-                            fresh_layers.pop();
-                            total += top.len();
-                            let _priv = leap_sys::allocator::enter_zygote_private();
-                            to_merge.push(top);
-                        }
-                        let mut merged = if total >= 256 {
+                        self.pub_nodes[2] = Some(boxed);
+                    } else {
+                        let (target_tier, total, merge_mid, merge_big) = if s_total <= SMALL_CAP {
+                            (2usize, s_total, false, false)
+                        } else {
+                            let m_total = s_total + mid.map_or(0, FxHashSet::len);
+                            if m_total <= mid_cap(big.map_or(0, FxHashSet::len)) {
+                                (1usize, m_total, true, false)
+                            } else {
+                                (0usize, m_total + big.map_or(0, FxHashSet::len), true, true)
+                            }
+                        };
+                        let mut merged = {
                             let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
                             FxHashSet::with_capacity_and_hasher(total, Default::default())
-                        } else {
-                            FxHashSet::with_capacity_and_hasher(total, Default::default())
                         };
-                        for r in &old_nodes {
-                            merged.insert(r.clone());
+                        if merge_big && let Some(t) = big {
+                            for r in t { merged.insert(r.clone()); }
                         }
-                        for &top in &to_merge {
-                            for r in top {
-                                merged.insert(r.clone());
-                            }
+                        if merge_mid && let Some(t) = mid {
+                            for r in t { merged.insert(r.clone()); }
                         }
+                        if let Some(t) = small {
+                            for r in t { merged.insert(r.clone()); }
+                        }
+                        for r in &old_nodes { merged.insert(r.clone()); }
                         let old_ptr = old_nodes.iter().next().map_or(0, |r| r as *const Root as usize);
                         let old_cap = old_nodes.capacity();
                         std::mem::forget(old_nodes);
-                        fresh_layers.push(Box::leak(Box::new(merged)));
+                        let boxed: &'static FxHashSet<Root> = {
+                            let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                            Box::leak(Box::new(merged))
+                        };
+                        match target_tier {
+                            2 => self.pub_nodes[2] = Some(boxed),
+                            1 => {
+                                self.pub_nodes[1] = Some(boxed);
+                                self.pub_nodes[2] = None;
+                            }
+                            _ => {
+                                self.pub_nodes[0] = Some(boxed);
+                                self.pub_nodes[1] = None;
+                                self.pub_nodes[2] = None;
+                            }
+                        }
                         if old_ptr != 0 {
                             crate::shared::retire_published_generation(
                                 old_ptr,
@@ -195,27 +233,9 @@ impl Published {
                                 true,
                             );
                         }
-                        for top in to_merge {
-                            let top_ptr = top.iter().next().map_or(
-                                top as *const FxHashSet<Root> as usize,
-                                |r| r as *const Root as usize,
-                            );
-                            crate::shared::retire_published_generation(
-                                top_ptr,
-                                std::mem::size_of::<FxHashSet<Root>>()
-                                    + top.capacity() * std::mem::size_of::<Root>(),
-                                true,
-                            );
-                        }
-                    } else {
-                        fresh_layers.push(Box::leak(Box::new(old_nodes)));
-                    }
-                    let old_layers = std::mem::replace(&mut self.pub_nodes, fresh_layers);
-                    let old_layers_ptr = old_layers.as_ptr() as usize;
-                    let old_layers_bytes = old_layers.capacity() * std::mem::size_of::<&'static FxHashSet<Root>>();
-                    std::mem::forget(old_layers);
-                    if old_layers_bytes > 0 {
-                        crate::shared::retire_published_generation(old_layers_ptr, old_layers_bytes, false);
+                        if let Some(t) = small { retire_nodes_set(t); }
+                        if merge_mid && let Some(t) = mid { retire_nodes_set(t); }
+                        if merge_big && let Some(t) = big { retire_nodes_set(t); }
                     }
                 } else if self.nodes.capacity() > 0 {
                     let old = std::mem::take(&mut self.nodes);
@@ -238,7 +258,9 @@ impl Published {
     fn contains_id(&self, id: ObjId) -> bool {
         (!self.nodes.is_empty() && self.nodes.contains(&id))
             || (!self.base_nodes.is_empty() && self.base_nodes.contains(&id))
-            || self.pub_nodes.iter().any(|l| l.contains(&id))
+            || self.pub_nodes[0].is_some_and(|l| l.contains(&id))
+            || self.pub_nodes[1].is_some_and(|l| l.contains(&id))
+            || self.pub_nodes[2].is_some_and(|l| l.contains(&id))
             || (!self.zygote_nodes.is_empty() && self.zygote_nodes.contains(&id))
     }
 
@@ -252,7 +274,9 @@ impl Published {
         let id = ObjId::from_addr(addr)?;
         self.nodes.get(&id)
             .or_else(|| self.zygote_nodes.get(&id))
-            .or_else(|| self.pub_nodes.iter().rev().find_map(|l| l.get(&id)))
+            .or_else(|| self.pub_nodes[0].and_then(|l| l.get(&id)))
+            .or_else(|| self.pub_nodes[1].and_then(|l| l.get(&id)))
+            .or_else(|| self.pub_nodes[2].and_then(|l| l.get(&id)))
             .or_else(|| self.base_nodes.get(&id))
             .map(|r| r.clone().into_obj())
     }
@@ -262,9 +286,10 @@ impl Published {
         if leap_sys::allocator::zygote_routing() && leap_sys::allocator::is_priv_ptr(o.addr() as *const u8) {
             return;
         }
-        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        let root = Root::of(o);
+        let _ded = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dedicated_pages);
         self.ensure_nodes_epoch();
-        self.nodes.insert(Root::of(o));
+        self.nodes.insert(root);
     }
 
     #[inline]

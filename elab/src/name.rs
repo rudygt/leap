@@ -92,8 +92,8 @@ pub struct Names {
     /// In a lane, the names after the base the zygote had when it forked the lane: read, never written, so the lane
     /// does not copy the zygote's pages of the table ([`Names::layer_for_lane`]).
     base_map: HashTable<Name>,
-    pub_maps: std::cell::RefCell<Vec<&'static HashTable<Name>>>,
-    lane_pub_maps: Box<[&'static HashTable<Name>]>,
+    /// Three inline published tiers (`[0]=big`, `[1]=mid`, `[2]=small`), read directly without `RefCell` or `Vec` indirection.
+    pub_maps: [std::cell::Cell<Option<&'static HashTable<Name>>>; 3],
     zygote_map: HashTable<Name>,
     /// Every symbol: UTF-8 string table backed by mapped byte and offset arrays.
     syms: StrTable,
@@ -101,8 +101,8 @@ pub struct Names {
     str_map: std::cell::RefCell<HashTable<u32>>,
     /// Frozen base symbols after any snapshot base, read only.
     base_str_map: HashTable<u32>,
-    pub_str_maps: std::cell::RefCell<Vec<&'static HashTable<u32>>>,
-    lane_pub_str_maps: Box<[&'static HashTable<u32>]>,
+    /// Three inline published symbol tiers (`[0]=big`, `[1]=mid`, `[2]=small`), read directly without `RefCell` or `Vec` indirection.
+    pub_str_maps: [std::cell::Cell<Option<&'static HashTable<u32>>>; 3],
     /// In a lane, the zygote's symbols after the base, read only.
     zygote_str_map: HashTable<u32>,
     /// The names `of` made, by their dotted strings, layered for lanes.
@@ -178,45 +178,74 @@ impl Names {
         self.lean_hashes_epoch.set(ep);
     }
     fn ensure_zygote_epoch(&self) {
+        const SMALL_CAP: usize = 128;
+        #[inline]
+        fn mid_cap(big_len: usize) -> usize {
+            1024usize.max(big_len.isqrt().saturating_mul(8))
+        }
+        fn retire_name_table(t: &'static HashTable<Name>) {
+            if let Some(first) = t.iter().next() {
+                crate::shared::retire_published_generation(
+                    first as *const Name as usize,
+                    t.allocation_size(),
+                    true,
+                );
+            }
+            crate::shared::retire_published_generation(
+                t as *const HashTable<Name> as usize,
+                std::mem::size_of::<HashTable<Name>>(),
+                true,
+            );
+        }
+        fn retire_str_table(t: &'static HashTable<u32>) {
+            if let Some(first) = t.iter().next() {
+                crate::shared::retire_published_generation(
+                    first as *const u32 as usize,
+                    t.allocation_size(),
+                    true,
+                );
+            }
+            crate::shared::retire_published_generation(
+                t as *const HashTable<u32> as usize,
+                std::mem::size_of::<HashTable<u32>>(),
+                true,
+            );
+        }
         if leap_sys::allocator::zygote_routing() {
             let cur = leap_sys::allocator::publish_epoch();
             if self.zygote_epoch.get() < cur {
-                let _shared = leap_sys::allocator::enter_zygote_shared();
                 {
                     let mut m = self.map.borrow_mut();
                     if !m.is_empty() {
                         let old_m = std::mem::take(&mut *m);
-                        let mut layers = self.pub_maps.borrow_mut();
-                        let mut fresh_layers = layers.clone();
                         let nodes = &self.nodes;
-                        if fresh_layers.last().is_some_and(|top| top.len() <= old_m.len() * 3) {
-                            let mut to_merge = {
-                                let _priv = leap_sys::allocator::enter_zygote_private();
-                                Vec::new()
+                        let big = self.pub_maps[0].get();
+                        let mid = self.pub_maps[1].get();
+                        let small = self.pub_maps[2].get();
+                        let s_total = old_m.len() + small.map_or(0, HashTable::len);
+                        if small.is_none() && old_m.len() <= SMALL_CAP {
+                            let boxed: &'static HashTable<Name> = {
+                                let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                                Box::leak(Box::new(old_m))
                             };
-                            let mut total = old_m.len();
-                            while let Some(&top) = fresh_layers.last()
-                                && top.len() <= total * 3
-                            {
-                                fresh_layers.pop();
-                                total += top.len();
-                                let _priv = leap_sys::allocator::enter_zygote_private();
-                                to_merge.push(top);
-                            }
+                            self.pub_maps[2].set(Some(boxed));
+                        } else {
+                            let (target_tier, total, merge_mid, merge_big) = if s_total <= SMALL_CAP {
+                                (2usize, s_total, false, false)
+                            } else {
+                                let m_total = s_total + mid.map_or(0, HashTable::len);
+                                if m_total <= mid_cap(big.map_or(0, HashTable::len)) {
+                                    (1usize, m_total, true, false)
+                                } else {
+                                    (0usize, m_total + big.map_or(0, HashTable::len), true, true)
+                                }
+                            };
                             let mut merged = {
                                 let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
                                 hashbrown::HashTable::with_capacity(total)
                             };
-                            for &id in old_m.iter() {
-                                let node = nodes[id.0 as usize];
-                                let h = part_hash(Name(node.pre), node.part());
-                                merged.insert_unique(h, id, |x| {
-                                    let xn = nodes[x.0 as usize];
-                                    part_hash(Name(xn.pre), xn.part())
-                                });
-                            }
-                            for &top in &to_merge {
-                                for &id in top.iter() {
+                            let mut insert_all = |src: &HashTable<Name>| {
+                                for &id in src.iter() {
                                     let node = nodes[id.0 as usize];
                                     let h = part_hash(Name(node.pre), node.part());
                                     merged.insert_unique(h, id, |x| {
@@ -224,33 +253,37 @@ impl Names {
                                         part_hash(Name(xn.pre), xn.part())
                                     });
                                 }
-                            }
+                            };
+                            if merge_big && let Some(t) = big { insert_all(t); }
+                            if merge_mid && let Some(t) = mid { insert_all(t); }
+                            if let Some(t) = small { insert_all(t); }
+                            insert_all(&old_m);
                             let old_m_ptr = old_m.iter().next().map_or(0, |k| k as *const Name as usize);
                             let old_m_bytes = old_m.allocation_size();
                             std::mem::forget(old_m);
-                            fresh_layers.push(Box::leak(Box::new(merged)));
+                            let boxed: &'static HashTable<Name> = {
+                                let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                                Box::leak(Box::new(merged))
+                            };
+                            match target_tier {
+                                2 => self.pub_maps[2].set(Some(boxed)),
+                                1 => {
+                                    self.pub_maps[1].set(Some(boxed));
+                                    self.pub_maps[2].set(None);
+                                }
+                                _ => {
+                                    self.pub_maps[0].set(Some(boxed));
+                                    self.pub_maps[1].set(None);
+                                    self.pub_maps[2].set(None);
+                                }
+                            }
                             if old_m_ptr != 0 {
                                 crate::shared::retire_published_generation(old_m_ptr, old_m_bytes, true);
                             }
-                            for top in to_merge {
-                                let top_ptr = top.iter().next().map_or(
-                                    top as *const hashbrown::HashTable<Name> as usize,
-                                    |k| k as *const Name as usize,
-                                );
-                                crate::shared::retire_published_generation(
-                                    top_ptr,
-                                    std::mem::size_of::<hashbrown::HashTable<Name>>() + top.allocation_size(),
-                                    true,
-                                );
-                            }
-                        } else {
-                            fresh_layers.push(Box::leak(Box::new(old_m)));
+                            if let Some(t) = small { retire_name_table(t); }
+                            if merge_mid && let Some(t) = mid { retire_name_table(t); }
+                            if merge_big && let Some(t) = big { retire_name_table(t); }
                         }
-                        let old_layers = std::mem::replace(&mut *layers, fresh_layers);
-                        let old_layers_ptr = old_layers.as_ptr() as usize;
-                        let old_layers_bytes = old_layers.capacity() * std::mem::size_of::<&'static hashbrown::HashTable<Name>>();
-                        std::mem::forget(old_layers);
-                        crate::shared::retire_published_generation(old_layers_ptr, old_layers_bytes, false);
                     } else if m.capacity() > 0 {
                         let old = std::mem::take(&mut *m);
                         std::mem::forget(old);
@@ -260,63 +293,68 @@ impl Names {
                     let mut m = self.str_map.borrow_mut();
                     if !m.is_empty() {
                         let old_m = std::mem::take(&mut *m);
-                        let mut layers = self.pub_str_maps.borrow_mut();
-                        let mut fresh_layers = layers.clone();
                         let syms = &self.syms;
-                        if fresh_layers.last().is_some_and(|top| top.len() <= old_m.len() * 3) {
-                            let mut to_merge = {
-                                let _priv = leap_sys::allocator::enter_zygote_private();
-                                Vec::new()
+                        let big = self.pub_str_maps[0].get();
+                        let mid = self.pub_str_maps[1].get();
+                        let small = self.pub_str_maps[2].get();
+                        let s_total = old_m.len() + small.map_or(0, HashTable::len);
+                        if small.is_none() && old_m.len() <= SMALL_CAP {
+                            let boxed: &'static HashTable<u32> = {
+                                let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                                Box::leak(Box::new(old_m))
                             };
-                            let mut total = old_m.len();
-                            while let Some(&top) = fresh_layers.last()
-                                && top.len() <= total * 3
-                            {
-                                fresh_layers.pop();
-                                total += top.len();
-                                let _priv = leap_sys::allocator::enter_zygote_private();
-                                to_merge.push(top);
-                            }
+                            self.pub_str_maps[2].set(Some(boxed));
+                        } else {
+                            let (target_tier, total, merge_mid, merge_big) = if s_total <= SMALL_CAP {
+                                (2usize, s_total, false, false)
+                            } else {
+                                let m_total = s_total + mid.map_or(0, HashTable::len);
+                                if m_total <= mid_cap(big.map_or(0, HashTable::len)) {
+                                    (1usize, m_total, true, false)
+                                } else {
+                                    (0usize, m_total + big.map_or(0, HashTable::len), true, true)
+                                }
+                            };
                             let mut merged = {
                                 let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
                                 hashbrown::HashTable::with_capacity(total)
                             };
-                            for &id in old_m.iter() {
-                                let h = rustc_hash::FxBuildHasher.hash_one(syms.get(id));
-                                merged.insert_unique(h, id, |&x| rustc_hash::FxBuildHasher.hash_one(syms.get(x)));
-                            }
-                            for &top in &to_merge {
-                                for &id in top.iter() {
+                            let mut insert_all = |src: &HashTable<u32>| {
+                                for &id in src.iter() {
                                     let h = rustc_hash::FxBuildHasher.hash_one(syms.get(id));
                                     merged.insert_unique(h, id, |&x| rustc_hash::FxBuildHasher.hash_one(syms.get(x)));
                                 }
-                            }
+                            };
+                            if merge_big && let Some(t) = big { insert_all(t); }
+                            if merge_mid && let Some(t) = mid { insert_all(t); }
+                            if let Some(t) = small { insert_all(t); }
+                            insert_all(&old_m);
                             let old_m_ptr = old_m.iter().next().map_or(0, |k| k as *const u32 as usize);
                             let old_m_bytes = old_m.allocation_size();
                             std::mem::forget(old_m);
-                            fresh_layers.push(Box::leak(Box::new(merged)));
+                            let boxed: &'static HashTable<u32> = {
+                                let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                                Box::leak(Box::new(merged))
+                            };
+                            match target_tier {
+                                2 => self.pub_str_maps[2].set(Some(boxed)),
+                                1 => {
+                                    self.pub_str_maps[1].set(Some(boxed));
+                                    self.pub_str_maps[2].set(None);
+                                }
+                                _ => {
+                                    self.pub_str_maps[0].set(Some(boxed));
+                                    self.pub_str_maps[1].set(None);
+                                    self.pub_str_maps[2].set(None);
+                                }
+                            }
                             if old_m_ptr != 0 {
                                 crate::shared::retire_published_generation(old_m_ptr, old_m_bytes, true);
                             }
-                            for top in to_merge {
-                                let top_ptr = top.iter().next().map_or(
-                                    top as *const hashbrown::HashTable<u32> as usize,
-                                    |k| k as *const u32 as usize,
-                                );
-                                crate::shared::retire_published_generation(
-                                    top_ptr,
-                                    std::mem::size_of::<hashbrown::HashTable<u32>>() + top.allocation_size(),
-                                    true,
-                                );
-                            }
-                        } else {
-                            fresh_layers.push(Box::leak(Box::new(old_m)));
+                            if let Some(t) = small { retire_str_table(t); }
+                            if merge_mid && let Some(t) = mid { retire_str_table(t); }
+                            if merge_big && let Some(t) = big { retire_str_table(t); }
                         }
-                        let old_layers = std::mem::replace(&mut *layers, fresh_layers);
-                        let old_layers_ptr = old_layers.as_ptr() as usize;
-                        let old_layers_bytes = old_layers.capacity() * std::mem::size_of::<&'static hashbrown::HashTable<u32>>();
-                        std::mem::forget(old_layers);
-                        crate::shared::retire_published_generation(old_layers_ptr, old_layers_bytes, false);
                     } else if m.capacity() > 0 {
                         let old = std::mem::take(&mut *m);
                         std::mem::forget(old);
@@ -333,8 +371,6 @@ impl Names {
         self.syms.layer_for_lane();
         self.zygote_map = std::mem::take(self.map.get_mut());
         self.zygote_str_map = std::mem::take(self.str_map.get_mut());
-        self.lane_pub_maps = self.pub_maps.get_mut().as_slice().into();
-        self.lane_pub_str_maps = self.pub_str_maps.get_mut().as_slice().into();
         self.of_map.layer_for_lane();
         self.zygote_lean_hashes = std::mem::take(self.lean_hashes.get_mut());
     }
@@ -364,7 +400,7 @@ impl Names {
         if let Some(&h) = self.base_lean_hashes.get(&n) { return h; }
         if let Some(&h) = self.zygote_lean_hashes.get(&n) { return h; }
         if let Some(&h) = self.lean_hashes.borrow().get(&n) { return h; }
-        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        let _ded = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dedicated_pages);
         if leap_sys::allocator::zygote_routing() {
             let cur = leap_sys::allocator::publish_epoch();
             if self.lean_hashes_epoch.get() < cur {
@@ -375,7 +411,7 @@ impl Names {
                     let old = std::mem::take(&mut *m);
                     std::mem::forget(old);
                     if old_ptr != 0 {
-                        crate::shared::retire_published_generation(old_ptr, old_bytes, false);
+                        crate::shared::retire_published_generation(old_ptr, old_bytes, true);
                     }
                 }
                 self.lean_hashes_epoch.set(cur);
@@ -423,14 +459,8 @@ impl Names {
         if let Some(id) = self.base_sym(s) { return Some(id); }
         let hash = rustc_hash::FxBuildHasher.hash_one(s);
         if !self.base_str_map.is_empty() && let Some(&id) = self.base_str_map.find(hash, |&id| self.sym_str(id) == s) { return Some(id); }
-        if !self.lane_pub_str_maps.is_empty() {
-            for &layer in &self.lane_pub_str_maps {
-                if let Some(&id) = layer.find(hash, |&id| self.sym_str(id) == s) { return Some(id); }
-            }
-        } else {
-            for layer in self.pub_str_maps.borrow().iter() {
-                if let Some(&id) = layer.find(hash, |&id| self.sym_str(id) == s) { return Some(id); }
-            }
+        for slot in &self.pub_str_maps {
+            if let Some(layer) = slot.get() && let Some(&id) = layer.find(hash, |&id| self.sym_str(id) == s) { return Some(id); }
         }
         if !self.zygote_str_map.is_empty() && let Some(&id) = self.zygote_str_map.find(hash, |&id| self.sym_str(id) == s) { return Some(id); }
         self.str_map.borrow().find(hash, |&id| self.sym_str(id) == s).copied()
@@ -439,45 +469,39 @@ impl Names {
         if let Some(id) = self.base_sym(s) { return id; }
         let hash = rustc_hash::FxBuildHasher.hash_one(s);
         if !self.base_str_map.is_empty() && let Some(&id) = self.base_str_map.find(hash, |&id| self.sym_str(id) == s) { return id; }
-        if !self.lane_pub_str_maps.is_empty() {
-            for &layer in &self.lane_pub_str_maps {
-                if let Some(&id) = layer.find(hash, |&id| self.syms.get(id) == s) { return id; }
-            }
-        } else {
-            for layer in self.pub_str_maps.get_mut().iter() {
-                if let Some(&id) = layer.find(hash, |&id| self.syms.get(id) == s) { return id; }
-            }
+        for slot in &self.pub_str_maps {
+            if let Some(layer) = slot.get() && let Some(&id) = layer.find(hash, |&id| self.syms.get(id) == s) { return id; }
         }
         if !self.zygote_str_map.is_empty() && let Some(&id) = self.zygote_str_map.find(hash, |&id| self.sym_str(id) == s) { return id; }
         if let Some(&id) = self.str_map.get_mut().find(hash, |&id| self.syms.get(id) == s) { return id; }
-        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        let _ded = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dedicated_pages);
         self.ensure_zygote_epoch();
         let syms = &self.syms;
         let entry = self.str_map.get_mut().entry(hash,
             |&id| syms.get(id) == s, |&id| rustc_hash::FxBuildHasher.hash_one(syms.get(id)));
-        *entry.or_insert_with(|| syms.push(s)).get()
+        *entry.or_insert_with(|| {
+            let _dense = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dense);
+            syms.push(s)
+        }).get()
     }
     pub(crate) fn sym_shared(&self, s: &str) -> u32 {
         if let Some(id) = self.base_sym(s) { return id; }
         let hash = rustc_hash::FxBuildHasher.hash_one(s);
         if !self.base_str_map.is_empty() && let Some(&id) = self.base_str_map.find(hash, |&id| self.sym_str(id) == s) { return id; }
-        if !self.lane_pub_str_maps.is_empty() {
-            for &layer in &self.lane_pub_str_maps {
-                if let Some(&id) = layer.find(hash, |&id| self.syms.get(id) == s) { return id; }
-            }
-        } else {
-            for layer in self.pub_str_maps.borrow().iter() {
-                if let Some(&id) = layer.find(hash, |&id| self.syms.get(id) == s) { return id; }
-            }
+        for slot in &self.pub_str_maps {
+            if let Some(layer) = slot.get() && let Some(&id) = layer.find(hash, |&id| self.syms.get(id) == s) { return id; }
         }
         if !self.zygote_str_map.is_empty() && let Some(&id) = self.zygote_str_map.find(hash, |&id| self.sym_str(id) == s) { return id; }
         if let Some(&id) = self.str_map.borrow().find(hash, |&id| self.syms.get(id) == s) { return id; }
-        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        let _ded = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dedicated_pages);
         self.ensure_zygote_epoch();
         let mut str_map = self.str_map.borrow_mut();
         let entry = str_map.entry(hash,
             |&id| self.syms.get(id) == s, |&id| rustc_hash::FxBuildHasher.hash_one(self.syms.get(id)));
-        *entry.or_insert_with(|| self.syms.push(s)).get()
+        *entry.or_insert_with(|| {
+            let _dense = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dense);
+            self.syms.push(s)
+        }).get()
     }
     pub fn sym_str(&self, i: u32) -> &str {
         self.syms.get(i)
@@ -486,18 +510,12 @@ impl Names {
         let hash = part_hash(pre, p);
         if let Some(n) = self.base_find(pre, p, hash) { return n; }
         if !self.base_map.is_empty() && let Some(&n) = self.base_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
-        if !self.lane_pub_maps.is_empty() {
-            for &layer in &self.lane_pub_maps {
-                if let Some(&n) = layer.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
-            }
-        } else {
-            for layer in self.pub_maps.get_mut().iter() {
-                if let Some(&n) = layer.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
-            }
+        for slot in &self.pub_maps {
+            if let Some(layer) = slot.get() && let Some(&n) = layer.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
         }
         if !self.zygote_map.is_empty() && let Some(&n) = self.zygote_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
         if let Some(&n) = self.map.get_mut().find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
-        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        let _ded = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dedicated_pages);
         self.ensure_zygote_epoch();
         let nodes = &self.nodes;
         let depth = &self.depth;
@@ -506,6 +524,7 @@ impl Names {
             part_hash(Name(node.pre), node.part())
         });
         *entry.or_insert_with(|| {
+            let _dense = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dense);
             let name = Name(nodes.len() as u32);
             let (num, val) = match p {
                 Part::Str(s) => (0, s as u64),
@@ -520,18 +539,12 @@ impl Names {
         let hash = part_hash(pre, p);
         if let Some(n) = self.base_find(pre, p, hash) { return n; }
         if !self.base_map.is_empty() && let Some(&n) = self.base_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
-        if !self.lane_pub_maps.is_empty() {
-            for &layer in &self.lane_pub_maps {
-                if let Some(&n) = layer.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
-            }
-        } else {
-            for layer in self.pub_maps.borrow().iter() {
-                if let Some(&n) = layer.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
-            }
+        for slot in &self.pub_maps {
+            if let Some(layer) = slot.get() && let Some(&n) = layer.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
         }
         if !self.zygote_map.is_empty() && let Some(&n) = self.zygote_map.find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
         if let Some(&n) = self.map.borrow().find(hash, |id| self.nodes[id.0 as usize].matches(pre, p)) { return n; }
-        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        let _ded = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dedicated_pages);
         self.ensure_zygote_epoch();
         let mut map = self.map.borrow_mut();
         let entry = map.entry(hash, |id| self.nodes[id.0 as usize].matches(pre, p), |id| {
@@ -539,6 +552,7 @@ impl Names {
             part_hash(Name(node.pre), node.part())
         });
         *entry.or_insert_with(|| {
+            let _dense = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dense);
             let name = Name(self.nodes.len() as u32);
             let (num, val) = match p {
                 Part::Str(s) => (0, s as u64),
@@ -563,14 +577,8 @@ impl Names {
         let matches = |id: &Name| self.nodes[id.0 as usize].matches(pre, p);
         if let Some(n) = self.base_find(pre, p, hash) { return Some(n); }
         if !self.base_map.is_empty() && let Some(&n) = self.base_map.find(hash, matches) { return Some(n); }
-        if !self.lane_pub_maps.is_empty() {
-            for &layer in &self.lane_pub_maps {
-                if let Some(&n) = layer.find(hash, matches) { return Some(n); }
-            }
-        } else {
-            for layer in self.pub_maps.borrow().iter() {
-                if let Some(&n) = layer.find(hash, matches) { return Some(n); }
-            }
+        for slot in &self.pub_maps {
+            if let Some(layer) = slot.get() && let Some(&n) = layer.find(hash, matches) { return Some(n); }
         }
         if !self.zygote_map.is_empty() && let Some(&n) = self.zygote_map.find(hash, matches) { return Some(n); }
         self.map.borrow().find(hash, matches).copied()
@@ -580,14 +588,8 @@ impl Names {
             let hash = rustc_hash::FxBuildHasher.hash_one(s);
             let matches = |&id: &u32| self.sym_str(id) == s;
             if !self.base_str_map.is_empty() && let Some(&id) = self.base_str_map.find(hash, matches) { return Some(id); }
-            if !self.lane_pub_str_maps.is_empty() {
-                for &layer in &self.lane_pub_str_maps {
-                    if let Some(&id) = layer.find(hash, matches) { return Some(id); }
-                }
-            } else {
-                for layer in self.pub_str_maps.borrow().iter() {
-                    if let Some(&id) = layer.find(hash, matches) { return Some(id); }
-                }
+            for slot in &self.pub_str_maps {
+                if let Some(layer) = slot.get() && let Some(&id) = layer.find(hash, matches) { return Some(id); }
             }
             if !self.zygote_str_map.is_empty() && let Some(&id) = self.zygote_str_map.find(hash, matches) { return Some(id); }
             self.str_map.borrow().find(hash, matches).copied()
