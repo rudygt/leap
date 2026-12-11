@@ -373,7 +373,9 @@ void leap_allocator_prepare_publish_arena(void) {
         pub_end = hi;
         if (priv_base != 0) {
             SlabState* st = (SlabState*)priv_base;
-            st->pub_cursor = lo;
+            // Experiment: the arena's allocations start 192 bytes later, so every published address moves by that
+            // much while sharing stays the same.
+            st->pub_cursor = lo + 192;
             st->pub_committed = lo;
             st->pub_sealed = lo;
             st->pub_epoch_start = lo;
