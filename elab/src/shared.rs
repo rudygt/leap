@@ -1787,8 +1787,8 @@ mod tests {
             layered.remove(&2);
             frozen.remove(&2);
             set.remove(&2);
-            plain.remove(&2);
             plain.insert(n, n);
+            plain.remove(&2);
             for i in 0..=n {
                 let want = plain.get(&i);
                 assert_eq!(lane.get(&i), want, "LaneMap, {n} entries, key {i}");
