@@ -501,6 +501,29 @@ impl<T: Copy + 'static, const CAP: usize> MapVec<T, CAP> {
         self.published.set(self.published.get().max(frozen_len));
     }
 
+    /// A read-only shallow view of a frozen base `MapVec` that is never mutated again (e.g. `StrTable`'s
+    /// frozen base `bytes`/`ends` after `zygote_active` is set). Avoids reserving a fresh virtual mapping
+    /// and keeps `as_slice()` working in O(1).
+    pub fn view_frozen_base(sealed: &'static Self) -> Self {
+        assert_eq!(sealed.zygote_len, 0, "view_frozen_base on a layered MapVec");
+        assert!(sealed.base.is_none() && !sealed.pub_chunks_active, "view_frozen_base on a pub-chunked MapVec");
+        let len = sealed.len.get();
+        Self {
+            base: None, base_ptr: std::ptr::null(), base_len: 0,
+            zygote: None, zygote_ptr: std::ptr::null(), zygote_len: 0,
+            pub_chunks: Default::default(), sealed_pub: None,
+            pub_chunks_active: false,
+            pub_chunk_shift: 0,
+            pub_chunk_mask: 0,
+            lane_pub_chunks: Box::default(),
+            lane_pub_oversized: Box::default(),
+            mapping: sealed.mapping.clone(),
+            ptr: sealed.ptr,
+            len: Cell::new(len),
+            published: Cell::new(len),
+        }
+    }
+
     /// A module thread's array over `sealed`'s values as sealed: those read through `sealed`'s mappings, or in a
     /// pub-chunked `sealed` (a frozen zygote's) through its chunk table as sealed; appends in a mapping of its own.
     pub fn view(sealed: &'static Self) -> Self {
@@ -1384,8 +1407,8 @@ impl StrTable {
             (0, None, Box::default(), Box::default())
         };
         Self {
-            bytes: MapVec::view(&sealed.bytes),
-            ends: MapVec::view(&sealed.ends),
+            bytes: if sealed.zygote_active { MapVec::view_frozen_base(&sealed.bytes) } else { MapVec::view(&sealed.bytes) },
+            ends: if sealed.zygote_active { MapVec::view_frozen_base(&sealed.ends) } else { MapVec::view(&sealed.ends) },
             zygote_active: sealed.zygote_active,
             zygote_base: sealed.zygote_base,
             zygote_strs: Default::default(),

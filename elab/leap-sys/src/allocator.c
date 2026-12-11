@@ -85,6 +85,19 @@ typedef struct {
 } PubEphAlloc;
 
 typedef struct {
+    uintptr_t start;
+    size_t len;
+    uint64_t retire_epoch;
+} PubPendingDed;
+
+typedef struct {
+    uintptr_t lo;
+    uintptr_t hi;
+    uint64_t retire_epoch;
+    uint8_t kind; // 0 = simp, 1 = inst, 2 = views
+} PubPendingBulk;
+
+typedef struct {
     uint32_t off_div8;  // (ptr - pub_base) >> 3
     uint32_t size;      // requested payload size
     uint16_t owner;     // low 8 bits: owner id (0..15), high 8 bits: kind flags (1=thaw, 2=epoch, 4=clone, 8=pages)
@@ -132,18 +145,21 @@ typedef struct {
     uintptr_t pub_simp_collapsed;
     uintptr_t pub_simp_pinned_to;
     uintptr_t pub_simp_released_to;
+    uintptr_t pub_simp_queued_to;
     uintptr_t pub_inst_cursor;
     uintptr_t pub_inst_committed;
     uintptr_t pub_inst_sealed;
     uintptr_t pub_inst_collapsed;
     uintptr_t pub_inst_pinned_to;
     uintptr_t pub_inst_released_to;
+    uintptr_t pub_inst_queued_to;
     uintptr_t pub_views_cursor;
     uintptr_t pub_views_committed;
     uintptr_t pub_views_sealed;
     uintptr_t pub_views_collapsed;
     uintptr_t pub_views_pinned_to;
     uintptr_t pub_views_released_to;
+    uintptr_t pub_views_queued_to;
     uint64_t publish_epoch;
     uint8_t debug_ret_prot_none;
     size_t pub_payload_bytes;
@@ -167,9 +183,17 @@ typedef struct {
     size_t eph_cap;
     uint16_t* eph_page_live;
     uint8_t* eph_page_released;
+    uint64_t* eph_page_retire_epoch;
     size_t eph_page_cap;
     size_t eph_pending_from_pg;
     size_t eph_prot_none_pg;
+    // Deferred epoch-gated reclamation queues for shared-address-space mode (M2a).
+    PubPendingDed* pending_ded;
+    size_t pending_ded_count;
+    size_t pending_ded_cap;
+    PubPendingBulk pending_bulk[64];
+    size_t pending_bulk_count;
+    size_t pending_reclaim_bytes;
     uintptr_t stack_lo;
     uintptr_t stack_hi;
     // Diagnostic zygote byte census (`LEAP_PUB_CENSUS`), allocated MADV_DONTFORK only when enabled.
@@ -206,11 +230,16 @@ static uintptr_t pub_end = 0;
 // Under forks (`pub_shared_addr_space == 0`), parent-only release is always safe because forked
 // lanes keep their own CoW page-table mappings until exit. Under M2a (`pub_shared_addr_space == 1`),
 // release waits until `retire_epoch < pub_oldest_reader_epoch`.
+static bool pub_pages_held = false;
 static uint8_t pub_shared_addr_space = 0;
 static uint64_t pub_oldest_reader_epoch = UINT64_MAX;
 
+static inline uint64_t pub_load_oldest_reader_epoch(void) {
+    return __atomic_load_n(&pub_oldest_reader_epoch, __ATOMIC_ACQUIRE);
+}
+
 static inline bool pub_can_release_epoch(uint64_t retire_epoch) {
-    return !pub_shared_addr_space || retire_epoch < pub_oldest_reader_epoch;
+    return !pub_shared_addr_space || retire_epoch < pub_load_oldest_reader_epoch();
 }
 
 // Thread-local allocation routing mode inside a frozen zygote:
@@ -469,7 +498,13 @@ static void slab_free(uintptr_t base, uintptr_t end, uintptr_t addr) {
                 if (st->warm_64k_n < 4) {
                     st->warm_64k[st->warm_64k_n++] = idx;
                 } else {
-                    (void)madvise((void*)slab_addr, SLAB_CHUNK_BYTES, MADV_DONTNEED);
+                    // In a multi-threaded build process, `MADV_DONTNEED` triggers cross-CPU TLB shootdown
+                    // IPIs (`kvm_flush_tlb_multi`) on every active thread. A module arena unmaps whole at
+                    // module end, and recycled 64 KiB chunks are immediately reused on the next allocation.
+                    bool skip_madv = (base == tls_arena_base) || (base == proc_base) || (base == priv_base && pub_pages_held);
+                    if (!skip_madv) {
+                        (void)madvise((void*)slab_addr, SLAB_CHUNK_BYTES, MADV_DONTNEED);
+                    }
                     m->next_idx = st->large_free_idx[0];
                     st->large_free_idx[0] = idx;
                 }
@@ -492,7 +527,13 @@ static void slab_free(uintptr_t base, uintptr_t end, uintptr_t addr) {
         } else if (bucket == 1 && st->warm_128k_n < 2) {
             st->warm_128k[st->warm_128k_n++] = idx;
         } else {
-            (void)madvise((void*)slab_addr, total, MADV_DONTNEED);
+            // Avoid cross-CPU TLB shootdown IPIs on transient medium frees in a threaded build process;
+            // still advise truly huge buffers (>= 4 MiB in module arenas, >= 1 MiB in publisher priv).
+            bool skip_madv = (base == tls_arena_base && bucket < 6)
+                || ((base == proc_base || (base == priv_base && pub_pages_held)) && bucket < 4);
+            if (!skip_madv) {
+                (void)madvise((void*)slab_addr, total, MADV_DONTNEED);
+            }
             st->chunk_meta[idx].next_idx = st->large_free_idx[bucket];
             st->large_free_idx[bucket] = idx;
         }
@@ -536,7 +577,9 @@ void leap_allocator_prepare_private_heap(void) {
         2ULL * 1024 * 1024 * 1024,
         1ULL * 1024 * 1024 * 1024,
     };
-    (void)slab_arena_init(sizes, sizeof(sizes) / sizeof(sizes[0]), true, &priv_base, &priv_end);
+    if (slab_arena_init(sizes, sizeof(sizes) / sizeof(sizes[0]), true, &priv_base, &priv_end) && pub_pages_held) {
+        ((SlabState*)priv_base)->multi_threaded = 1;
+    }
 }
 
 void* leap_allocator_priv_alloc(size_t size, size_t align) {
@@ -697,18 +740,21 @@ void leap_allocator_prepare_publish_arena(void) {
             st->pub_simp_collapsed = simp_lo;
             st->pub_simp_pinned_to = simp_lo;
             st->pub_simp_released_to = simp_lo;
+            st->pub_simp_queued_to = simp_lo;
             st->pub_inst_cursor = inst_lo;
             st->pub_inst_committed = inst_lo;
             st->pub_inst_sealed = inst_lo;
             st->pub_inst_collapsed = inst_lo;
             st->pub_inst_pinned_to = inst_lo;
             st->pub_inst_released_to = inst_lo;
+            st->pub_inst_queued_to = inst_lo;
             st->pub_views_cursor = views_lo;
             st->pub_views_committed = views_lo;
             st->pub_views_sealed = views_lo;
             st->pub_views_collapsed = views_lo;
             st->pub_views_pinned_to = views_lo;
             st->pub_views_released_to = views_lo;
+            st->pub_views_queued_to = views_lo;
             st->eph_pending_from_pg = 0;
             st->eph_prot_none_pg = 0;
             // Eagerly reserve `MADV_DONTFORK` ephemeral tracking tables before any `pub_eph`
@@ -870,10 +916,36 @@ static void pub_record_ephemeral(SlabState* st, uintptr_t start, size_t size) {
 
 void leap_allocator_pub_release_pages(uintptr_t addr, size_t size);
 
+static void pub_ensure_deferred_meta(SlabState* st) {
+    if (st == NULL) return;
+    if (st->eph_page_retire_epoch == NULL && st->eph_page_cap > 0) {
+        void* ep = mmap(NULL, st->eph_page_cap * sizeof(uint64_t), PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (ep == MAP_FAILED || madvise(ep, st->eph_page_cap * sizeof(uint64_t), MADV_DONTFORK) != 0) {
+            fprintf(stderr, "leap: failed to initialize eph_page_retire_epoch\n");
+            abort();
+        }
+        st->eph_page_retire_epoch = (uint64_t*)ep;
+    }
+    if (st->pending_ded == NULL) {
+        size_t cap = 65536;
+        void* pd = mmap(NULL, cap * sizeof(PubPendingDed), PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (pd == MAP_FAILED || madvise(pd, cap * sizeof(PubPendingDed), MADV_DONTFORK) != 0) {
+            fprintf(stderr, "leap: failed to initialize pending_ded\n");
+            abort();
+        }
+        st->pending_ded = (PubPendingDed*)pd;
+        st->pending_ded_cap = cap;
+    }
+}
+
+static void pub_release_pages_raw(uintptr_t addr, size_t size);
+
 static void pub_eph_retire(SlabState* st, uintptr_t addr) {
-    if (!pub_can_release_epoch(st->publish_epoch)) return;
     if (st->eph_allocs == NULL || st->eph_count == 0) return;
     if (addr < pub_eph_base || addr >= pub_simp_base) return;
+    if (pub_shared_addr_space) pub_ensure_deferred_meta(st);
     size_t lo = 0, hi = st->eph_count;
     while (lo < hi) {
         size_t mid = lo + ((hi - lo) >> 1);
@@ -893,13 +965,21 @@ static void pub_eph_retire(SlabState* st, uintptr_t addr) {
         if (cur == 0xFFFFu) continue;
         if (cur > 0) cur--;
         st->eph_page_live[pg] = cur;
+        if (st->eph_page_retire_epoch != NULL && st->publish_epoch > st->eph_page_retire_epoch[pg]) {
+            st->eph_page_retire_epoch[pg] = st->publish_epoch;
+        }
         if (cur == 0 && !st->eph_page_released[pg]) {
             uintptr_t paddr = pub_eph_base + ((uintptr_t)pg << 12);
-            if (paddr + 4096ULL <= st->pub_eph_sealed) {
+            if (!pub_shared_addr_space && paddr + 4096ULL <= st->pub_eph_sealed) {
                 st->eph_page_released[pg] = 1;
-                leap_allocator_pub_release_pages(paddr, 4096ULL);
-            } else if (pg < st->eph_pending_from_pg) {
-                st->eph_pending_from_pg = pg;
+                pub_release_pages_raw(paddr, 4096ULL);
+            } else {
+                if (pg < st->eph_pending_from_pg) {
+                    st->eph_pending_from_pg = pg;
+                }
+                if (pub_shared_addr_space) {
+                    st->pending_reclaim_bytes += 4096ULL;
+                }
             }
         }
     }
@@ -1073,24 +1153,23 @@ void* leap_allocator_pub_alloc_pages(size_t size) {
     return p;
 }
 
-// Set once a publisher dispatches modules to threads ([`leap_allocator_hold_published_pages`]): a module thread in this
-// address space may still read a page the publisher no longer reaches, so no page is released until retired generations drain.
-static bool pub_pages_held = false;
 
 void leap_allocator_hold_published_pages(void) {
     pub_pages_held = true;
     pub_shared_addr_space = 1;
-    pub_oldest_reader_epoch = 0;
+    __atomic_store_n(&pub_oldest_reader_epoch, UINT64_MAX, __ATOMIC_RELEASE);
+    if (priv_base != 0) {
+        // Module threads allocate/free in `priv_base` during thread startup/teardown outside
+        // `ModuleArena::enter`, concurrently with the publisher. Keep `priv_base`'s lock armed.
+        ((SlabState*)priv_base)->multi_threaded = 1;
+        pub_ensure_deferred_meta((SlabState*)priv_base);
+    }
 }
 bool leap_allocator_threads_mode(void) { return pub_pages_held; }
 
-// Memory rule 1: release unreachable whole dedicated pages in the dedicated-page publish region
-// back to the OS via `MADV_DONTNEED`. Does NOT call `mprotect(PROT_NONE)` or split write-watch
-// ranges by default, keeping the region a single VMA and single write-watch range (no `max_map_count`
-// or `WW_MAX_RANGES` growth, and `MADV_DONTNEED` works on `PROT_READ` pages without THP collapse).
-// Existing forked lanes retain their own page-table mappings of the old physical pages until exit.
-void leap_allocator_pub_release_pages(uintptr_t addr, size_t size) {
-    if (size == 0 || pub_pages_held) return;
+// Internal physical-page release after the caller has verified the epoch gate.
+static void pub_release_pages_raw(uintptr_t addr, size_t size) {
+    if (size == 0) return;
     if (pub_base == 0 || priv_base == 0) {
         fprintf(stderr, "leap: pub_release_pages called before publish arena init\n");
         abort();
@@ -1130,27 +1209,48 @@ void leap_allocator_pub_release_pages(uintptr_t addr, size_t size) {
     }
 }
 
+// Memory rule 1: release unreachable whole dedicated pages in the dedicated-page publish region
+// back to the OS via `MADV_DONTNEED`. Does NOT call `mprotect(PROT_NONE)` or split write-watch
+// ranges by default, keeping the region a single VMA and single write-watch range (no `max_map_count`
+// or `WW_MAX_RANGES` growth, and `MADV_DONTNEED` works on `PROT_READ` pages without THP collapse).
+// Existing forked lanes retain their own page-table mappings of the old physical pages until exit.
+void leap_allocator_pub_release_pages(uintptr_t addr, size_t size) {
+    if (size == 0 || pub_pages_held) return;
+    pub_release_pages_raw(addr, size);
+}
+
 // Final M1 generation-retirement hook (plan.md §4): called at every place a superseded published
 // generation is replaced and removed from current lookup. Preserves backing storage for any older
 // snapshot or live reader (forked lane in M1, active reader thread in M2a). When `dedicated_pages`
 // is true for a page-aligned range exclusively owned by the retired generation and unreachable from
-// all zygote roots, immediately releases the physical pages back to the OS in the zygote.
+// all zygote roots, immediately releases the physical pages back to the OS in fork mode, or queues
+// them for epoch-gated reclamation once every active reader thread is strictly newer than `publish_epoch`.
 void leap_allocator_retire_published(uintptr_t addr, size_t size, bool dedicated_pages) {
     if (size == 0 || pub_base == 0 || priv_base == 0) return;
     if (addr < pub_base || addr >= pub_end) return;
     SlabState* st = (SlabState*)priv_base;
     st->pub_retired_generations++;
     st->pub_retired_bytes += size;
-    if (dedicated_pages && pub_can_release_epoch(st->publish_epoch)) {
-        if (addr >= pub_ded_base && addr < pub_eph_base) {
-            PubDedAlloc* e = pub_find_dedicated(st, addr);
-            if (e != NULL && !e->released) {
-                e->released = 1;
-                leap_allocator_pub_release_pages(e->start, e->page_len);
+    if (!dedicated_pages) return;
+    if (addr >= pub_ded_base && addr < pub_eph_base) {
+        PubDedAlloc* e = pub_find_dedicated(st, addr);
+        if (e != NULL && !e->released) {
+            e->released = 1;
+            if (!pub_shared_addr_space) {
+                pub_release_pages_raw(e->start, e->page_len);
+            } else {
+                pub_ensure_deferred_meta(st);
+                if (st->pending_ded_count < st->pending_ded_cap) {
+                    st->pending_ded[st->pending_ded_count].start = e->start;
+                    st->pending_ded[st->pending_ded_count].len = e->page_len;
+                    st->pending_ded[st->pending_ded_count].retire_epoch = st->publish_epoch;
+                    st->pending_ded_count++;
+                    st->pending_reclaim_bytes += e->page_len;
+                }
             }
-        } else if (addr >= pub_eph_base && addr < pub_simp_base) {
-            pub_eph_retire(st, addr);
         }
+    } else if (addr >= pub_eph_base && addr < pub_simp_base) {
+        pub_eph_retire(st, addr);
     }
 }
 
@@ -1216,10 +1316,122 @@ static void seal_sub_huge(uintptr_t* cursor, uintptr_t* committed, uintptr_t* se
     if (collapse_to > *collapsed) *collapsed = collapse_to;
 }
 
+static void pub_drain_reclaimable(SlabState* st, bool force) {
+    if (st == NULL || pub_base == 0) return;
+    uint64_t oldest = pub_shared_addr_space ? pub_load_oldest_reader_epoch() : UINT64_MAX;
+    // In threaded mode, batch reclamation to avoid cross-CPU TLB shootdown IPIs on every dispatch
+    // for tiny 4 KiB retirements; still drain whenever quiescent, >= 8 MiB pending, or every 16 seals.
+    if (pub_shared_addr_space && !force && oldest != UINT64_MAX
+        && st->pending_reclaim_bytes < (8ULL << 20) && (st->publish_epoch & 15ULL) != 0) {
+        return;
+    }
+    // 1. Drain deferred `pub_ded` ranges whose retire_epoch < oldest.
+    if (st->pending_ded != NULL && st->pending_ded_count > 0) {
+        size_t keep = 0;
+        for (size_t i = 0; i < st->pending_ded_count; i++) {
+            PubPendingDed d = st->pending_ded[i];
+            if (!pub_shared_addr_space || d.retire_epoch < oldest) {
+                pub_release_pages_raw(d.start, d.len);
+                if (st->pending_reclaim_bytes >= d.len) st->pending_reclaim_bytes -= d.len;
+                else st->pending_reclaim_bytes = 0;
+            } else {
+                st->pending_ded[keep++] = d;
+            }
+        }
+        st->pending_ded_count = keep;
+    }
+    // 2. Drain sealed `pub_eph` pages with live == 0 and retire_epoch < oldest.
+    if (st->eph_page_live != NULL && st->eph_page_released != NULL) {
+        size_t sealed_pgs = (size_t)((st->pub_eph_sealed - pub_eph_base) >> 12);
+        if (sealed_pgs > st->eph_page_cap) sealed_pgs = st->eph_page_cap;
+        size_t next_pending = sealed_pgs;
+        size_t run_start = 0;
+        bool in_run = false;
+        for (size_t pg = st->eph_pending_from_pg; pg < sealed_pgs; pg++) {
+            if (st->eph_page_live[pg] == 0 && !st->eph_page_released[pg]) {
+                uint64_t rep = st->eph_page_retire_epoch != NULL ? st->eph_page_retire_epoch[pg] : 0;
+                if (!pub_shared_addr_space || rep < oldest) {
+                    st->eph_page_released[pg] = 1;
+                    if (!in_run) { run_start = pg; in_run = true; }
+                    if (st->pending_reclaim_bytes >= 4096ULL) st->pending_reclaim_bytes -= 4096ULL;
+                    else st->pending_reclaim_bytes = 0;
+                } else {
+                    if (in_run) {
+                        pub_release_pages_raw(pub_eph_base + ((uintptr_t)run_start << 12),
+                                              (pg - run_start) << 12);
+                        in_run = false;
+                    }
+                    if (pg < next_pending) next_pending = pg;
+                }
+            } else if (in_run) {
+                pub_release_pages_raw(pub_eph_base + ((uintptr_t)run_start << 12),
+                                      (pg - run_start) << 12);
+                in_run = false;
+            }
+        }
+        if (in_run) {
+            pub_release_pages_raw(pub_eph_base + ((uintptr_t)run_start << 12),
+                                  (sealed_pgs - run_start) << 12);
+        }
+        st->eph_pending_from_pg = next_pending;
+        // Promote contiguous leading all-released prefix of `pub_eph` to `PROT_NONE` as one VMA
+        // (zero VMA splitting, stale pointers SIGSEGV in zygote and future readers).
+        size_t new_pn = st->eph_prot_none_pg;
+        while (new_pn < sealed_pgs && st->eph_page_released[new_pn]) {
+            new_pn++;
+        }
+        if (new_pn > st->eph_prot_none_pg) {
+            uintptr_t lo = pub_eph_base + ((uintptr_t)st->eph_prot_none_pg << 12);
+            size_t len = (new_pn - st->eph_prot_none_pg) << 12;
+            leap_ww_retire_range(lo, len);
+            if (mprotect((void*)lo, len, PROT_NONE) != 0) {
+                fprintf(stderr, "leap: pub_eph mprotect(PROT_NONE, 0x%zx, %zu) failed: %s\n",
+                        (size_t)lo, len, strerror(errno));
+                abort();
+            }
+            st->eph_prot_none_pg = new_pn;
+        }
+    }
+    // 3. Drain deferred bulk 2 MiB ranges (`pub_simp`, `pub_inst`, `pub_views`).
+    if (st->pending_bulk_count > 0) {
+        size_t keep = 0;
+        for (size_t i = 0; i < st->pending_bulk_count; i++) {
+            PubPendingBulk b = st->pending_bulk[i];
+            if (!pub_shared_addr_space || b.retire_epoch < oldest) {
+                size_t len = (size_t)(b.hi - b.lo);
+                pub_release_pages_raw(b.lo, len);
+                leap_ww_retire_range(b.lo, len);
+                if (mprotect((void*)b.lo, len, PROT_NONE) != 0) {
+                    fprintf(stderr, "leap: pub bulk mprotect(PROT_NONE, 0x%zx, %zu) failed: %s\n",
+                            (size_t)b.lo, len, strerror(errno));
+                    abort();
+                }
+                uintptr_t* rel = b.kind == 0 ? &st->pub_simp_released_to
+                    : (b.kind == 1 ? &st->pub_inst_released_to : &st->pub_views_released_to);
+                if (b.hi > *rel) *rel = b.hi;
+                if (st->pending_reclaim_bytes >= len) st->pending_reclaim_bytes -= len;
+                else st->pending_reclaim_bytes = 0;
+            } else {
+                st->pending_bulk[keep++] = b;
+            }
+        }
+        st->pending_bulk_count = keep;
+    }
+}
+
+void leap_allocator_pub_drain_reclaimable(void) {
+    if (priv_base == 0 || pub_base == 0) return;
+    pub_drain_reclaimable((SlabState*)priv_base, true);
+}
+
 void leap_allocator_seal_publish_for_fork(void) {
     if (pub_base == 0 || priv_base == 0) return;
     SlabState* st = (SlabState*)priv_base;
-    leap_trim_unused_stack(st);
+    // Module threads have their own stacks; trimming the publisher's stack in threads mode only
+    // fires cross-CPU TLB shootdown IPIs on every dispatch.
+    if (!pub_pages_held) {
+        leap_trim_unused_stack(st);
+    }
     st->publish_epoch++;
     if (st->pub_cursor != st->pub_sealed) {
         uintptr_t aligned = (st->pub_cursor + 4095ULL) & ~4095ULL;
@@ -1243,99 +1455,80 @@ void leap_allocator_seal_publish_for_fork(void) {
     }
     seal_sub_4k(&st->pub_ded_cursor, &st->pub_ded_committed, &st->pub_ded_sealed, pub_eph_base);
     seal_sub_4k(&st->pub_eph_cursor, &st->pub_eph_committed, &st->pub_eph_sealed, pub_simp_base);
-    if (pub_can_release_epoch(st->publish_epoch) && st->eph_page_live != NULL && st->eph_page_released != NULL) {
-        size_t sealed_pgs = (size_t)((st->pub_eph_sealed - pub_eph_base) >> 12);
-        if (sealed_pgs > st->eph_page_cap) sealed_pgs = st->eph_page_cap;
-        size_t run_start = 0;
-        bool in_run = false;
-        for (size_t pg = st->eph_pending_from_pg; pg < sealed_pgs; pg++) {
-            if (st->eph_page_live[pg] == 0 && !st->eph_page_released[pg]) {
-                st->eph_page_released[pg] = 1;
-                if (!in_run) { run_start = pg; in_run = true; }
-            } else if (in_run) {
-                leap_allocator_pub_release_pages(pub_eph_base + ((uintptr_t)run_start << 12),
-                                                 (pg - run_start) << 12);
-                in_run = false;
-            }
-        }
-        if (in_run) {
-            leap_allocator_pub_release_pages(pub_eph_base + ((uintptr_t)run_start << 12),
-                                             (sealed_pgs - run_start) << 12);
-        }
-        st->eph_pending_from_pg = sealed_pgs;
-        // Promote contiguous leading all-released prefix of `pub_eph` to `PROT_NONE` as one VMA
-        // (zero VMA splitting, stale pointers SIGSEGV in zygote and future lanes).
-        size_t new_pn = st->eph_prot_none_pg;
-        while (new_pn < sealed_pgs && st->eph_page_released[new_pn]) {
-            new_pn++;
-        }
-        if (new_pn > st->eph_prot_none_pg) {
-            uintptr_t lo = pub_eph_base + ((uintptr_t)st->eph_prot_none_pg << 12);
-            size_t len = (new_pn - st->eph_prot_none_pg) << 12;
-            leap_ww_retire_range(lo, len);
-            if (mprotect((void*)lo, len, PROT_NONE) != 0) {
-                fprintf(stderr, "leap: pub_eph mprotect(PROT_NONE, 0x%zx, %zu) failed: %s\n",
-                        (size_t)lo, len, strerror(errno));
-                abort();
-            }
-            st->eph_prot_none_pg = new_pn;
-        }
-    }
     seal_sub_huge(&st->pub_simp_cursor, &st->pub_simp_committed, &st->pub_simp_sealed, &st->pub_simp_collapsed, pub_inst_base);
     seal_sub_huge(&st->pub_inst_cursor, &st->pub_inst_committed, &st->pub_inst_sealed, &st->pub_inst_collapsed, pub_views_base);
     seal_sub_huge(&st->pub_views_cursor, &st->pub_views_committed, &st->pub_views_sealed, &st->pub_views_collapsed, pub_end);
+    pub_drain_reclaimable(st, false);
 }
 
 // Bulk release for 2 MiB-aligned huge-page sub-regions (`pub_simp`, `pub_inst`, `pub_views`):
-// advances the cursor to the next 2 MiB boundary and releases `[released_to, aligned_2m)` in
-// whole 2 MiB units (`MADV_DONTNEED` + `PROT_NONE`), keeping fork PTE overhead minimal and
-// preventing huge-page splitting.
+// advances the cursor to the next 2 MiB boundary and releases `[lo, aligned_2m)` in whole 2 MiB
+// units (`MADV_DONTNEED` + `PROT_NONE`) immediately in fork mode, or queues it for deferred
+// epoch-gated release in shared-address-space mode (M2a).
 static void pub_release_bulk_sub(
     SlabState* st, uintptr_t* cursor, uintptr_t* committed, uintptr_t* sealed,
-    uintptr_t* collapsed, uintptr_t* pinned_to, uintptr_t* released_to, uintptr_t limit
+    uintptr_t* collapsed, uintptr_t* pinned_to, uintptr_t* released_to, uintptr_t* queued_to,
+    uintptr_t limit, uint8_t kind
 ) {
-    if (!pub_can_release_epoch(st->publish_epoch)) return;
+    if (!pub_shared_addr_space && st->pending_bulk_count > 0) {
+        pub_drain_reclaimable(st, true);
+    }
     const uintptr_t huge = 2ULL * 1024 * 1024;
     uintptr_t pin_2m = (*pinned_to + huge - 1ULL) & ~(huge - 1ULL);
     if (pin_2m > limit) pin_2m = limit;
     uintptr_t lo = *released_to > pin_2m ? *released_to : pin_2m;
+    if (*queued_to > lo) lo = *queued_to;
     uintptr_t aligned = (*cursor + huge - 1ULL) & ~(huge - 1ULL);
     if (aligned > limit) aligned = limit;
     if (aligned <= lo) return;
     *cursor = aligned;
     if (*committed < aligned) *committed = aligned;
-    size_t len = (size_t)(aligned - lo);
-    leap_allocator_pub_release_pages(lo, len);
-    leap_ww_retire_range(lo, len);
-    if (mprotect((void*)lo, len, PROT_NONE) != 0) {
-        fprintf(stderr, "leap: pub bulk mprotect(PROT_NONE, 0x%zx, %zu) failed: %s\n",
-                (size_t)lo, len, strerror(errno));
-        abort();
-    }
-    *released_to = aligned;
     if (*sealed < aligned) *sealed = aligned;
     if (*collapsed < aligned) *collapsed = aligned;
+    size_t len = (size_t)(aligned - lo);
+    if (pub_can_release_epoch(st->publish_epoch)) {
+        pub_release_pages_raw(lo, len);
+        leap_ww_retire_range(lo, len);
+        if (mprotect((void*)lo, len, PROT_NONE) != 0) {
+            fprintf(stderr, "leap: pub bulk mprotect(PROT_NONE, 0x%zx, %zu) failed: %s\n",
+                    (size_t)lo, len, strerror(errno));
+            abort();
+        }
+        *released_to = aligned;
+        *queued_to = aligned;
+    } else if (st->pending_bulk_count < 64) {
+        st->pending_bulk[st->pending_bulk_count].lo = lo;
+        st->pending_bulk[st->pending_bulk_count].hi = aligned;
+        st->pending_bulk[st->pending_bulk_count].retire_epoch = st->publish_epoch;
+        st->pending_bulk[st->pending_bulk_count].kind = kind;
+        st->pending_bulk_count++;
+        st->pending_reclaim_bytes += len;
+        *queued_to = aligned;
+    }
 }
 
 void leap_allocator_pub_release_simp(void) {
     if (priv_base == 0 || pub_simp_base == 0) return;
     SlabState* st = (SlabState*)priv_base;
     pub_release_bulk_sub(st, &st->pub_simp_cursor, &st->pub_simp_committed, &st->pub_simp_sealed,
-                         &st->pub_simp_collapsed, &st->pub_simp_pinned_to, &st->pub_simp_released_to, pub_inst_base);
+                         &st->pub_simp_collapsed, &st->pub_simp_pinned_to, &st->pub_simp_released_to,
+                         &st->pub_simp_queued_to, pub_inst_base, 0);
 }
 
 void leap_allocator_pub_release_inst(void) {
     if (priv_base == 0 || pub_inst_base == 0) return;
     SlabState* st = (SlabState*)priv_base;
     pub_release_bulk_sub(st, &st->pub_inst_cursor, &st->pub_inst_committed, &st->pub_inst_sealed,
-                         &st->pub_inst_collapsed, &st->pub_inst_pinned_to, &st->pub_inst_released_to, pub_views_base);
+                         &st->pub_inst_collapsed, &st->pub_inst_pinned_to, &st->pub_inst_released_to,
+                         &st->pub_inst_queued_to, pub_views_base, 1);
 }
 
 void leap_allocator_pub_release_views(void) {
     if (priv_base == 0 || pub_views_base == 0) return;
     SlabState* st = (SlabState*)priv_base;
     pub_release_bulk_sub(st, &st->pub_views_cursor, &st->pub_views_committed, &st->pub_views_sealed,
-                         &st->pub_views_collapsed, &st->pub_views_pinned_to, &st->pub_views_released_to, pub_end);
+                         &st->pub_views_collapsed, &st->pub_views_pinned_to, &st->pub_views_released_to,
+                         &st->pub_views_queued_to, pub_end, 2);
 }
 
 // Pin current prefixes of bulk-reclaimable sub-regions (`pub_simp`, `pub_inst`, `pub_views`) when
@@ -1485,6 +1678,18 @@ size_t leap_allocator_dontfork_meta_ranges(uintptr_t* out_lo, uintptr_t* out_hi,
         out_hi[n] = lo + st->eph_page_cap * sizeof(uint8_t);
         n++;
     }
+    if (st->eph_page_retire_epoch != NULL && st->eph_page_cap > 0 && n < max) {
+        uintptr_t lo = (uintptr_t)st->eph_page_retire_epoch;
+        out_lo[n] = lo;
+        out_hi[n] = lo + st->eph_page_cap * sizeof(uint64_t);
+        n++;
+    }
+    if (st->pending_ded != NULL && st->pending_ded_cap > 0 && n < max) {
+        uintptr_t lo = (uintptr_t)st->pending_ded;
+        out_lo[n] = lo;
+        out_hi[n] = lo + st->pending_ded_cap * sizeof(PubPendingDed);
+        n++;
+    }
     if (st->census_log != NULL && st->census_cap > 0 && n < max) {
         uintptr_t lo = (uintptr_t)st->census_log;
         out_lo[n] = lo;
@@ -1561,10 +1766,13 @@ uint8_t leap_allocator_swap_views(void) {
 
 void leap_allocator_set_shared_addr_space(bool on) {
     pub_shared_addr_space = on ? 1 : 0;
+    if (on && priv_base != 0) {
+        pub_ensure_deferred_meta((SlabState*)priv_base);
+    }
 }
 
 void leap_allocator_set_oldest_reader_epoch(uint64_t epoch) {
-    pub_oldest_reader_epoch = epoch;
+    __atomic_store_n(&pub_oldest_reader_epoch, epoch, __ATOMIC_RELEASE);
 }
 
 void leap_allocator_restore_mode(uint8_t prev) {

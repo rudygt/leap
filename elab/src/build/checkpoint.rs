@@ -1046,9 +1046,14 @@ impl<'a> Zygote<'a> {
                 self.cx.e.m.st.ex.release_file_pages();
             }
             self.restage_kernel(remaining);
-            if remaining > 1 && super::threads::threads().is_none() {
-                restaged_heap |= self.restage_simp();
-                restaged_heap |= self.restage_inst();
+            if remaining > 1 {
+                if super::threads::threads().is_none() {
+                    restaged_heap |= self.restage_simp();
+                    restaged_heap |= self.restage_inst();
+                } else {
+                    restaged_heap |= self.restage_simp_sync();
+                    restaged_heap |= self.restage_inst_sync();
+                }
             }
         }
         if self.info_dirty {
@@ -1203,31 +1208,81 @@ impl<'a> Zygote<'a> {
         ]
     }
 
-    /// Synchronous initial `inst_trie` restage before the first lane fork.
-    fn restage_inst_sync(&mut self) -> bool {
-        let added = self.cx.e.m.info.added_inst_trie_nodes();
-        if added < inst_restage_threshold() { return false; }
-        self.inst_restages += 1;
-        let path = self.root.join(format!("inst-{}.bin", self.inst_restages));
+    /// Synchronous `simp_sets` restage for threaded builds (no `fork()` helper).
+    fn restage_simp_sync(&mut self) -> bool {
+        let added = self.cx.e.m.info.added_simp_thms();
+        if added < simp_restage_threshold() { return false; }
+        self.simp_restages += 1;
+        let number = self.simp_restages;
+        let path = {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            self.root.join(format!("simp-{number}.bin"))
+        };
         let start = (crate::instr::count_with_workers(), crate::instr::cycles_with_workers());
-        match self.cx.e.m.info.restage_inst(&path) {
-            Ok(flushed) => {
-                self.cx.e.m.initialize_instance_view();
-                self.cx.e.reset();
-                crate::elab::return_freed_memory();
-                if let Some(old) = self.last_inst_file.replace(path) {
+        match self.cx.e.m.info.write_restage_simp(&path) {
+            Ok(flushed) if flushed > 0 => {
+                {
+                    let _shared = leap_sys::allocator::enter_zygote_shared();
+                    let _ow = leap_sys::allocator::zygote_routing().then(|| leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_INFO_PREPARE));
+                    self.cx.e.m.info.finish_async_restage_simp(&path);
+                }
+                self.fork_dirty = true;
+                if let Some(old) = self.last_simp_file.replace(path) {
                     let _ = fs::remove_file(old);
                 }
                 if let Some(trace) = &mut self.trace {
-                    let unit = serde_json::json!({"unit": format!("inst-restage-{}", self.inst_restages), "module": null, "stage": "restore",
+                    let unit = serde_json::json!({"unit": format!("simp-restage-{number}"), "module": null, "stage": "restore",
                         "instructions": crate::instr::count_with_workers() - start.0, "cycles": crate::instr::cycles_with_workers() - start.1,
                         "after": [], "resource": "zygote"});
                     std::io::Write::write_all(trace, format!("{unit}\n").as_bytes()).expect("write the zygote's trace");
                 }
-                eprintln!("inst restage {}: flushed {} overlay instance-trie nodes to flat file", self.inst_restages, flushed);
+                eprintln!("simp restage {number}: flushed {flushed} added simp theorems to flat file");
                 true
             }
-            Err(e) => { eprintln!("inst restage {} skipped: {e}", self.inst_restages); false }
+            Ok(_) => false,
+            Err(e) => { eprintln!("simp restage {number} skipped: {e}"); false }
+        }
+    }
+
+    /// Synchronous `inst_trie` restage (initial before first dispatch, or in threaded builds without `fork()`).
+    fn restage_inst_sync(&mut self) -> bool {
+        let added = self.cx.e.m.info.added_inst_trie_nodes();
+        if added < inst_restage_threshold() { return false; }
+        self.inst_restages += 1;
+        let number = self.inst_restages;
+        let path = {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            self.root.join(format!("inst-{number}.bin"))
+        };
+        let start = (crate::instr::count_with_workers(), crate::instr::cycles_with_workers());
+        match self.cx.e.m.info.write_restage_inst(&path) {
+            Ok(flushed) if flushed > 0 => {
+                {
+                    let _shared = leap_sys::allocator::enter_zygote_shared();
+                    let _ow = leap_sys::allocator::zygote_routing().then(|| leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_INFO_PREPARE));
+                    self.cx.e.m.clear_zygote_inst_trie_refs();
+                    self.cx.e.m.info.finish_async_restage_inst(&path);
+                    self.cx.e.m.initialize_instance_view();
+                    self.cx.e.reset();
+                }
+                self.fork_dirty = true;
+                if !leap_sys::allocator::threads_mode() {
+                    crate::elab::return_freed_memory();
+                }
+                if let Some(old) = self.last_inst_file.replace(path) {
+                    let _ = fs::remove_file(old);
+                }
+                if let Some(trace) = &mut self.trace {
+                    let unit = serde_json::json!({"unit": format!("inst-restage-{number}"), "module": null, "stage": "restore",
+                        "instructions": crate::instr::count_with_workers() - start.0, "cycles": crate::instr::cycles_with_workers() - start.1,
+                        "after": [], "resource": "zygote"});
+                    std::io::Write::write_all(trace, format!("{unit}\n").as_bytes()).expect("write the zygote's trace");
+                }
+                eprintln!("inst restage {number}: flushed {flushed} overlay instance-trie nodes to flat file");
+                true
+            }
+            Ok(_) => false,
+            Err(e) => { eprintln!("inst restage {number} skipped: {e}"); false }
         }
     }
 

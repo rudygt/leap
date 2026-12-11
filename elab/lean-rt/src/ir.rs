@@ -648,7 +648,6 @@ fn push_head_layer(old_map: rustc_hash::FxHashMap<usize, &'static DeclHead>) {
 }
 
 /// The publisher's frozen signature caches as sealed at a generation, for module threads to read.
-#[derive(Clone, Copy)]
 pub struct SealedHeads {
     layers: [Option<leap_sys::generation::Shell<rustc_hash::FxHashMap<usize, &'static DeclHead>>>; 3],
 }
@@ -684,7 +683,7 @@ pub fn enter_module_heads(sealed: &'static SealedHeads) {
     ZYGOTE_HEAD_PUB_LAYERS.with(|l| {
         for i in 0..3 {
             assert!(l[i].get().is_none(), "a module thread's head layers before entering its module");
-            l[i].set(sealed.layers[i].map(|s| s.get()));
+            l[i].set(sealed.layers[i].as_ref().map(|s| s.get()));
         }
     });
     LANE_HEAD_CACHE.with(|c| {

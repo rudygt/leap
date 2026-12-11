@@ -7903,7 +7903,6 @@ mod region_header_cache_tests {
 
 /// The publisher's runtime, sealed: the shell it moves to a fresh page on its next epoch ([`rebox_for_epoch`]), for the
 /// module threads dispatched now; with the term elaborator kinds of the publisher's thread.
-#[derive(Clone, Copy)]
 pub(crate) struct SealedRuntime {
     shell: leap_sys::generation::Shell<Meta<crate::meta::Meta>>,
     heads: lean_rt::ir::SealedHeads,

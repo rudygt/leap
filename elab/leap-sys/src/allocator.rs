@@ -80,6 +80,7 @@ unsafe extern "C" {
     safe fn leap_allocator_pub_release_simp();
     safe fn leap_allocator_pub_release_inst();
     safe fn leap_allocator_pub_release_views();
+    safe fn leap_allocator_pub_drain_reclaimable();
     safe fn leap_allocator_pub_pin_bulk_regions();
     safe fn leap_allocator_lane_start() -> usize;
     safe fn leap_allocator_lane_end() -> usize;
@@ -808,6 +809,14 @@ pub fn pub_release_views() {
     }
 }
 
+/// Drain any deferred epoch-gated published retirements whose retire epoch is strictly older than
+/// the oldest active reader epoch.
+pub fn pub_drain_reclaimable() {
+    if zygote_routing() {
+        leap_allocator_pub_drain_reclaimable();
+    }
+}
+
 /// Pin current prefixes of `pub_simp`, `pub_inst`, and `pub_views` when a kept zygote context
 /// (`CtxRef::Kept`) captures `Info` for the process lifetime.
 pub fn pub_pin_bulk_regions() {
@@ -1385,6 +1394,42 @@ mod tests {
                 pub_release_simp();
                 assert!(pub_released_bytes() >= rel1 + (2 << 20), "bulk release must reclaim unpinned 2 MiB unit");
                 assert_eq!(leap_allocator_test_read_u64(pa), 0xAAAA_BBBB_CCCC_DDDDu64);
+
+                // 2b. Deferred epoch-gated reclamation under shared_addr_space = true:
+                //     retire a pub_ded and pub_eph allocation while a reader holds the current epoch,
+                //     verify they stay resident, then advance oldest_reader_epoch past the retire epoch
+                //     and verify pub_drain_reclaimable releases both.
+                set_shared_addr_space(true);
+                let pin_ep = publish_epoch();
+                set_oldest_reader_epoch(pin_ep);
+                let p_ded = {
+                    let _ded = enter_zygote_dedicated_pages();
+                    let v = vec![0x7777_6666_5555_4444u64; 1024].into_boxed_slice();
+                    let a = v.as_ptr() as usize;
+                    std::mem::forget(v);
+                    a
+                };
+                let p_eph = {
+                    let _eph = enter_zygote_ephemeral();
+                    let b = Box::new([0x3333_2222_1111_0000u64; 8]);
+                    let a = &*b as *const [u64; 8] as usize;
+                    std::mem::forget(b);
+                    a
+                };
+                seal_publish_for_fork();
+                let rel_before = pub_released_bytes();
+                let retire_ep = publish_epoch();
+                set_oldest_reader_epoch(retire_ep);
+                retire_published_generation(p_ded, 8192, true);
+                retire_published_generation(p_eph, 64, true);
+                pub_drain_reclaimable();
+                assert_eq!(pub_released_bytes(), rel_before, "deferred retire must wait while reader holds retire_ep");
+                assert_eq!(leap_allocator_test_read_u64(p_ded), 0x7777_6666_5555_4444u64);
+                assert_eq!(leap_allocator_test_read_u64(p_eph), 0x3333_2222_1111_0000u64);
+                set_oldest_reader_epoch(retire_ep + 1);
+                pub_drain_reclaimable();
+                assert!(pub_released_bytes() >= rel_before + 8192 + 4096, "advancing oldest reader epoch must release deferred ded + eph");
+                set_shared_addr_space(false);
 
                 // 3. Unsealed tails cover all 6 sub-regions and exclude retired/sealed prefixes.
                 let mut tlo = [0usize; 8];

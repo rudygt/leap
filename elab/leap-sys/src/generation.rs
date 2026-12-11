@@ -19,7 +19,13 @@ impl Generations {
     /// A lease on the generation of publish epoch `epoch`.
     pub fn lease(self: &Arc<Self>, epoch: u64) -> Lease {
         let _heap = crate::allocator::enter_process_heap();
-        *self.leased.lock().expect("generation leases").entry(epoch).or_default() += 1;
+        let mut leased = self.leased.lock().expect("generation leases");
+        *leased.entry(epoch).or_default() += 1;
+        let oldest = leased.keys().next().copied().unwrap_or(u64::MAX);
+        drop(leased);
+        if crate::allocator::threads_mode() {
+            crate::allocator::set_oldest_reader_epoch(oldest);
+        }
         Lease { epoch, generations: self.clone() }
     }
 
@@ -61,6 +67,11 @@ impl Drop for Lease {
         if *count == 0 {
             leased.remove(&self.epoch);
         }
+        let oldest = leased.keys().next().copied().unwrap_or(u64::MAX);
+        drop(leased);
+        if crate::allocator::threads_mode() {
+            crate::allocator::set_oldest_reader_epoch(oldest);
+        }
     }
 }
 
@@ -74,7 +85,20 @@ impl Drop for Lease {
 /// ```
 pub struct Snapshot<T: ?Sized + 'static> {
     sealed: *const T,
+    /// True when `sealed` is a process-heap `Box<T>` created by `Publisher::dispatch` that must be freed on drop.
+    owned: bool,
     lease: Lease,
+}
+
+impl<T: ?Sized + 'static> Drop for Snapshot<T> {
+    fn drop(&mut self) {
+        if self.owned {
+            let _heap = crate::allocator::enter_process_heap();
+            // SAFETY: `Publisher::dispatch` allocated `self.sealed` via `Box::into_raw(Box::new(sealed))`
+            // in the process heap, and `Snapshot::enter` / `Snapshot::view` ensure no borrow outlives `self`.
+            drop(unsafe { Box::from_raw(self.sealed as *mut T) });
+        }
+    }
 }
 
 // SAFETY: the state is sealed at the lease's generation: no thread writes it or what it reaches after the seal, so a
@@ -88,7 +112,7 @@ impl<T: ?Sized + 'static> Snapshot<T> {
     /// `sealed` was sealed at `lease`'s generation: from the seal on, nothing writes it or what it reaches, and its
     /// storage is reclaimed only once no lease on the generation remains.
     pub unsafe fn new(lease: Lease, sealed: &T) -> Self {
-        Self { sealed, lease }
+        Self { sealed, owned: false, lease }
     }
 
     /// A borrow of the state, for as long as the snapshot lives:
@@ -126,28 +150,37 @@ pub struct Publisher {
 }
 
 /// A read-only copy of a publisher's shell ([`Publisher::snapshot`]), or its sealed shell itself
-/// ([`Publisher::sealed`]): bytes no thread writes or frees.
-pub struct Shell<T: 'static>(*const T);
+/// ([`Publisher::sealed`]): bytes no thread writes while the enclosing [`Snapshot`] lives.
+pub struct Shell<T: 'static> {
+    ptr: *const T,
+    /// True when `ptr` is a process-heap `Box<MaybeUninit<T>>` allocated by `Publisher::snapshot`;
+    /// dropping frees only the raw byte buffer (without running `T::drop`).
+    owned: bool,
+}
 
-// SAFETY: a shell points to bytes no thread writes or frees. Its readers, the module threads' views, read it as a forked
-// lane reads what it inherited: they neither borrow its cells nor take its counted references, so that a shell of a
-// type that is not `Sync` is read alike from every thread.
+// SAFETY: a shell points to bytes no thread writes while the enclosing `Snapshot` lives. Its readers, the module
+// threads' views, read it as a forked lane reads what it inherited: they neither borrow its cells nor take its
+// counted references, so that a shell of a type that is not `Sync` is read alike from every thread.
 unsafe impl<T: 'static> Send for Shell<T> {}
 // SAFETY: as for `Send`.
 unsafe impl<T: 'static> Sync for Shell<T> {}
 
-impl<T: 'static> Clone for Shell<T> {
-    fn clone(&self) -> Self { *self }
+impl<T: 'static> Drop for Shell<T> {
+    fn drop(&mut self) {
+        if self.owned {
+            let _heap = crate::allocator::enter_process_heap();
+            // SAFETY: `Publisher::snapshot` allocated `self.ptr` as `Box<MaybeUninit<T>>` in the process heap;
+            // freeing it as `MaybeUninit<T>` reclaims the copy's bytes without running `T::drop`.
+            drop(unsafe { Box::from_raw(self.ptr as *mut std::mem::MaybeUninit<T>) });
+        }
+    }
 }
 
-impl<T: 'static> Copy for Shell<T> {}
-
 impl<T: 'static> Shell<T> {
-    /// The shell. What it reaches stays as the generation sealed it while a lease on the generation lives, which the
-    /// reader holds by reaching the shell through a [`Snapshot`] it entered.
-    pub fn get(self) -> &'static T {
-        // SAFETY: a shell's bytes are leaked or sealed, never written nor freed.
-        unsafe { &*self.0 }
+    /// The shell. What it reaches stays as the generation sealed it while the enclosing [`Snapshot`] (and its lease) lives.
+    pub fn get(&self) -> &'static T {
+        // SAFETY: the shell's bytes stay alive and unwritten while the enclosing `Snapshot::enter` runs.
+        unsafe { &*self.ptr }
     }
 }
 
@@ -161,31 +194,29 @@ impl Publisher {
         &self.generations
     }
 
-    /// A read-only copy of `shell`'s bytes, never dropped, for the threads dispatched at the next seal: the shell of
-    /// state the publisher keeps writing in place (its stack's build context), whose sealed parts the copy reaches.
-    /// Taken right before the seal; the module threads read only the parts a lane would.
+    /// A read-only copy of `shell`'s bytes for the module dispatched at the next seal, allocated in the process
+    /// heap and reclaimed (without running `T::drop`) when that module's [`Snapshot`] drops.
     pub fn snapshot<T: 'static>(&self, shell: &T) -> Shell<T> {
-        let _published = crate::allocator::enter_zygote_shared();
-        let copy: Box<std::mem::MaybeUninit<T>> = Box::new(std::mem::MaybeUninit::uninit());
-        let copy = Box::leak(copy);
-        // SAFETY: a byte copy into storage of `T`'s layout that is never dropped: the copy owns nothing, and the
-        // original keeps owning what both reach.
-        unsafe { std::ptr::copy_nonoverlapping(shell as *const T, copy.as_mut_ptr(), 1) };
-        Shell(copy.as_ptr())
+        let _heap = crate::allocator::enter_process_heap();
+        let copy = Box::into_raw(Box::new(std::mem::MaybeUninit::<T>::uninit()));
+        // SAFETY: a byte copy into `MaybeUninit<T>` storage that is never dropped as `T`: the copy owns nothing,
+        // the original keeps owning what both reach, and `Shell::drop` reclaims only the raw buffer after the module ends.
+        unsafe { std::ptr::copy_nonoverlapping(shell as *const T, (*copy).as_mut_ptr(), 1) };
+        Shell { ptr: copy as *const T, owned: true }
     }
 
     /// A shell the publisher already holds sealed at a stable address (one it moves to a fresh one on its next epoch,
     /// as the meta layer's runtime).
     pub fn sealed<T: 'static>(&self, shell: &T) -> Shell<T> {
-        Shell(shell)
+        Shell { ptr: shell, owned: false }
     }
 
     /// A module's dispatch over what the publisher sealed last: `sealed`, with a lease on its generation. Called after
     /// the seal that follows the snapshots `sealed` holds.
     pub fn dispatch<S: 'static>(&self, sealed: S) -> Snapshot<S> {
         let lease = self.generations.lease(crate::allocator::publish_epoch());
-        let _published = crate::allocator::enter_zygote_shared();
-        Snapshot { sealed: Box::leak(Box::new(sealed)), lease }
+        let _heap = crate::allocator::enter_process_heap();
+        Snapshot { sealed: Box::into_raw(Box::new(sealed)), owned: true, lease }
     }
 }
 

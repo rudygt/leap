@@ -460,8 +460,9 @@ impl ModuleOverlay {
     /// ranges, and persistent cells in the pre-freeze heap.
     pub fn new_at(sealed_pub_end: usize) -> Self {
         let overlay = LaneOverlay::new_at(sealed_pub_end);
-        // Other threads of the process run alongside from the start.
-        overlay.multithreaded.store(true, Ordering::Relaxed);
+        // Other modules run on other threads, but this module's own overlay is single-threaded
+        // until it spawns a blocking worker (which calls `note_multithreaded()` and marks existing
+        // overlay values MT before spawning). Keep `PROCESS_MULTITHREADED` set for global safety.
         PROCESS_MULTITHREADED.store(true, Ordering::Release);
         Self(overlay)
     }
