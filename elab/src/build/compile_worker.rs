@@ -2,6 +2,7 @@
 //! build's dependency snapshot and the module's imported build modules, which compiles the module's definitions off the
 //! command thread. It shares the process's initialized Lean runtime ([`ProofRuntime`]) and nothing of the command
 //! thread's native state: what it needs of the module arrives as packets.
+#![forbid(unsafe_code)]
 use super::artifacts::Artifacts;
 use super::driver::Cx;
 use crate::elab::lean_meta::ProofRuntime;

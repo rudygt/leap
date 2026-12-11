@@ -933,13 +933,14 @@ fn build_with(
                     for line in crate::elab::lean_meta::compile_report() { eprintln!("COMPILE_JOB module={m} {line}"); }
                     crate::elab::lean_meta::set_compile_worker(None);
                     let module_wall = started.elapsed().as_secs_f64();
-                    match worker.join().expect("the compiler worker") {
-                        Ok(r) => {
+                    match worker.join() {
+                        Ok(Ok(r)) => {
                             let phases: Vec<String> = r.phases.iter().map(|(n, s, i)| format!("{n}={s:.3}s/{:.3}G", *i as f64 / 1e9)).collect();
                             eprintln!("COMPILE_WORKER module={m} module_wall={module_wall:.3}s restored={} anon={}->{}MiB file={}->{}MiB jobs={:?} {}",
                                 r.restored, r.resident_before.0 >> 20, r.resident.0 >> 20, r.resident_before.1 >> 20, r.resident.1 >> 20, r.jobs, phases.join(" "));
                         }
-                        Err(e) => eprintln!("COMPILE_WORKER module={m} failed: {e}"),
+                        Ok(Err(e)) => eprintln!("COMPILE_WORKER module={m} failed: {e}"),
+                        Err(_) => eprintln!("COMPILE_WORKER module={m} panicked"),
                     }
                 }
                 let reads = if cache.is_some() { crate::elab::lean_meta::take_file_reads(&mut cx.e) } else { Vec::new() };

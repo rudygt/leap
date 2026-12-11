@@ -166,6 +166,24 @@ impl ModuleMark {
             eqn_owners: e.eqn_thm_owner.keys().copied().collect(),
         }
     }
+
+    /// Serial position in `e.module_records` where records produced at this point belong.
+    pub(super) fn record_slot(e: &Elab<crate::meta::Meta>) -> usize {
+        e.module_records.len() + e.effects.entries.visible_tagged().count()
+    }
+
+    /// Account for `count` worker-produced records spliced into `e.module_records` at `slot`, so `since` does not
+    /// re-send them to the worker.
+    pub(super) fn note_worker_records(&mut self, slot: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if slot <= self.module_records {
+            self.module_records += count;
+        } else if slot <= self.module_records + self.command_records {
+            self.command_records += count;
+        }
+    }
 }
 
 /// Module-local entries that Lean extension records do not reconstruct in the native elaborator.
@@ -270,34 +288,42 @@ impl BranchModuleDelta {
         delta
     }
 
-    /// The module additions since `mark`, which this moves past them: a compiler worker's job after its first. Records
-    /// are the module's and then the current command's, those of a command the worker saw while it ran counted once.
-    pub(super) fn since(e: &Elab<crate::meta::Meta>, mark: &mut ModuleMark) -> Self {
+    /// Capture a compiler worker's module delta (`first` = whole module so far; `!first` = additions since `mark`),
+    /// using the authoritative `RECORDS` journal slice `records` (which includes `new_entries` and `aux_restore`
+    /// records logged before `publish_pending_entries` runs after `lean_meta_compile`).
+    pub(super) fn for_compile(
+        e: &Elab<crate::meta::Meta>,
+        first: bool,
+        mark: &mut ModuleMark,
+        records: &[(RecordLayer, Record)],
+    ) -> Self {
         let m = &e.m;
         let modules = m.modules.as_ref().expect("a compile job outside a module");
         let current = modules.current.expect("a compile job outside a module");
+        let from_const = if first { m.env().imported_len() } else { mark.constants.max(m.env().imported_len()) };
         let constants = modules.constants(current)
-            .filter(|&i| i >= mark.constants.max(m.env().imported_len()) && i < m.env().len())
+            .filter(|&i| i >= from_const && i < m.env().len())
             .filter_map(|i| {
                 let c = m.env().at(m.st_ref(), i);
                 (m.branch_installation(c.name) == Some(i as u32) && m.sees_name_in_view(c.name))
                     .then(|| (c.clone(), modules.exported_form(current, i).expect("module constant export")))
             })
             .collect::<Vec<_>>();
-        // The command whose entries the last job carried has ended when the module's records grew: they are among the
-        // new module records, already sent.
-        let module_from = if e.module_records.len() > mark.module_records { mark.module_records + mark.command_records } else { mark.module_records };
-        let command: Vec<_> = e.effects.entries.visible_tagged().map(|(layer, record)| (layer, record.clone())).collect();
-        let command_from = if e.module_records.len() > mark.module_records { 0 } else { mark.command_records };
-        let records = e.module_records.get(module_from..).unwrap_or_default().iter()
-            .map(|record| (crate::record::MODULE_LAYER, record.clone()))
-            .chain(command.get(command_from..).unwrap_or_default().iter().cloned())
-            .collect::<Vec<_>>();
-        let owners: im::HashMap<Name, Name> = e.eqn_thm_owner.iter().filter(|(t, _)| !mark.eqn_owners.contains(*t))
-            .map(|(&t, &o)| (t, o)).collect();
-        let mut delta = Self::capture_with_aux(&m.st, &constants, &[], &records,
-            &e.module_matchers[mark.matchers.min(e.module_matchers.len())..],
-            &e.module_aux_lemmas[mark.aux_lemmas.min(e.module_aux_lemmas.len())..], &owners);
+        let aux: Vec<_> = if first {
+            m.aux.entries().map(|(c, export)| (c.clone(), export)).collect()
+        } else {
+            Vec::new()
+        };
+        let mut delta = if first {
+            Self::capture_with_aux(&m.st, &constants, &aux, records,
+                &e.module_matchers, &e.module_aux_lemmas, &e.eqn_thm_owner)
+        } else {
+            let owners: im::HashMap<Name, Name> = e.eqn_thm_owner.iter().filter(|(t, _)| !mark.eqn_owners.contains(*t))
+                .map(|(&t, &o)| (t, o)).collect();
+            Self::capture_with_aux(&m.st, &constants, &aux, records,
+                &e.module_matchers[mark.matchers.min(e.module_matchers.len())..],
+                &e.module_aux_lemmas[mark.aux_lemmas.min(e.module_aux_lemmas.len())..], &owners)
+        };
         delta.recursion = e.recursion_json(m.env().imported_len());
         *mark = ModuleMark::at(e);
         delta
@@ -307,10 +333,20 @@ impl BranchModuleDelta {
     pub(super) fn install_more(self, e: &mut Elab<crate::meta::Meta>) -> Result<(), String> {
         let (constants, records, native_lists, recursion) = self.replay(&mut e.m.st)?;
         for (constant, export) in constants {
+            if e.m.env().index_of(constant.name).is_some() && e.m.sees_name(constant.name) {
+                return Err(format!("compile worker already has constant {}", e.m.st_ref().names.display(constant.name)));
+            }
             e.m.add_const(constant, export);
         }
         for (_, record) in records {
-            e.m.add_entry(&record);
+            match &record {
+                crate::record::Record::GrindEmatch { .. }
+                | crate::record::Record::Simproc { .. }
+                | crate::record::Record::Tag(crate::record::Tag::PartialFixpoint | crate::record::Tag::WfRec, _) => {
+                    e.m.add_held_entry(&record);
+                }
+                _ => e.m.add_entry(&record),
+            }
             e.module_records.push(record);
         }
         native_lists.append(e);
@@ -343,7 +379,14 @@ impl BranchModuleDelta {
         // The worker starts at this environment. Its preceding layers cannot be selected by the proof, so their
         // visible records form its module baseline; the proof's own records take fresh layers after this point.
         for (_, record) in records {
-            e.m.add_entry(&record);
+            match &record {
+                crate::record::Record::GrindEmatch { .. }
+                | crate::record::Record::Simproc { .. }
+                | crate::record::Record::Tag(crate::record::Tag::PartialFixpoint | crate::record::Tag::WfRec, _) => {
+                    e.m.add_held_entry(&record);
+                }
+                _ => e.m.add_entry(&record),
+            }
             e.module_records.push(record);
         }
         native_lists.install(e);

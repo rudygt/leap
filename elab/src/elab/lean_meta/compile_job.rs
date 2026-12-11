@@ -5,10 +5,12 @@
 //! runtimes ([`BranchLeanGraph`]), with its records and messages.
 //!
 //! The command thread goes on without waiting. It commits a job, replacing each changed state with the job's, once it
-//! is done at a command's start, at the module's end, and before it reads a state some job changed. A commit checks
-//! that each state it replaces is the one the job compiled from, and that the command thread read none of them while
-//! the job was out. The first job is waited for, to learn which states the module's compiles change.
-use super::{LeanRecord, Meta, MetaHost, env, lend::Lend, proof_graph::BranchLeanGraph};
+//! is done at a command's start, at the module's end, before a discarded environment branch, and before it reads a
+//! compiler state or any state some job changed. A commit stages all validation and state preparation before mutating
+//! any live state, checks that each state it replaces is the one the job compiled from, and checks that the command
+//! thread read none of them while the job was out.
+#![forbid(unsafe_code)]
+use super::{LeanRecord, Meta, MetaHost, env, lend::Lend, options, proof_graph::BranchLeanGraph};
 use crate::core::Core;
 use crate::elab::branch_result::{BranchModuleDelta, ModuleMark};
 use crate::elab::{CompileErrors, CompileGroup, Elab};
@@ -17,7 +19,7 @@ use crate::name::{Name, Names, Part};
 use crate::syntax::Syntax;
 use lean_rt::interp::{Rt, Trap};
 use lean_rt::obj::Obj;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;
@@ -45,10 +47,40 @@ fn unwire(names: &mut Names, w: &[Component]) -> Name {
     })
 }
 
+/// A scope operation transported across stores.
+enum WireScopeOp {
+    Push,
+    Pop,
+    Activate(Vec<Component>),
+    DelimitsLocal(usize),
+}
+
+fn wire_scope_op(names: &Names, op: &env::ScopeOp) -> WireScopeOp {
+    match op {
+        env::ScopeOp::Push => WireScopeOp::Push,
+        env::ScopeOp::Pop => WireScopeOp::Pop,
+        env::ScopeOp::Activate(n) => WireScopeOp::Activate(wire(names, *n)),
+        env::ScopeOp::DelimitsLocal(d) => WireScopeOp::DelimitsLocal(*d),
+    }
+}
+
+fn unwire_scope_op(names: &mut Names, op: &WireScopeOp) -> env::ScopeOp {
+    match op {
+        WireScopeOp::Push => env::ScopeOp::Push,
+        WireScopeOp::Pop => env::ScopeOp::Pop,
+        WireScopeOp::Activate(w) => env::ScopeOp::Activate(unwire(names, w)),
+        WireScopeOp::DelimitsLocal(d) => env::ScopeOp::DelimitsLocal(*d),
+    }
+}
+
 /// A compile the command thread sends.
 pub(crate) struct Job {
     /// The module's additions the worker does not have, as a whole module for the first job.
     delta: (bool, BranchModuleDelta),
+    /// Incremental scope operations on the module since the previous job.
+    scope_ops: Vec<WireScopeOp>,
+    /// The command scope's options at this compile.
+    options: options::BranchScopeOptions,
     groups: Vec<(Vec<Vec<Component>>, CompileErrors)>,
     inlines: Vec<(Vec<Component>, u8, bool)>,
     impls: Vec<(Vec<Component>, Vec<Component>)>,
@@ -75,8 +107,13 @@ struct Pending {
     reply: Receiver<Result<Done, String>>,
     /// The live states it compiled from: the command thread's when it was sent, with the jobs' before it.
     from: env::ExtensionStates,
+    /// The command thread's record revision and scope log length when the job was captured.
+    from_rev: usize,
+    from_scope_len: usize,
     /// The extensions the command thread read while the job was out.
     reads: FxHashSet<usize>,
+    /// Serial record index in `e.module_records` where this job's records belong.
+    record_slot: usize,
     command: usize,
     row: usize,
 }
@@ -85,6 +122,9 @@ struct Pending {
 struct Taken {
     records: Vec<LeanRecord>,
     messages: Vec<String>,
+    changed: Vec<usize>,
+    from_rev: usize,
+    record_slot: usize,
     command: usize,
 }
 
@@ -103,22 +143,48 @@ struct Row {
     messages: usize,
 }
 
+/// The last worker-committed state for an extension, used to re-apply already-accepted prior-command
+/// compile commits if term elaboration backtracks across a commit via `restore_environment`.
+struct CommittedState {
+    epoch: u64,
+    prepared: env::PreparedLiveState,
+    from_rev: usize,
+    from_scope_len: usize,
+}
+
 #[derive(Default)]
 struct Queue {
     worker: Option<Worker>,
     /// Whether a job went to the worker: every later compile goes there too.
     started: bool,
-    /// The command thread compiled after the worker had: the rest of the module's compiles stay on the command thread.
+    /// The command thread compiled after the worker had, or a worker/commit error occurred: the rest of the module's
+    /// compiles stay on the command thread.
     stopped: bool,
+    /// Nesting depth inside `with_discarded_environment` (e.g. `example`): compiles run inline on the command thread
+    /// and are discarded at exit, leaving the worker in sync.
+    discarded_depth: usize,
     mark: ModuleMark,
+    /// Latest `RECORDS` revision sent to the worker.
+    record_rev_mark: usize,
+    /// `RECORDS` entry IDs produced by the worker and applied on the command thread (never echoed back).
+    worker_record_ids: FxHashSet<u64>,
+    /// How many entries of `rt.host.exts.scope_log` have been sent to the worker.
+    scope_mark: usize,
     /// The marks the command thread applied before the first job, which that job applies again.
     marks: (Vec<(Name, u8, bool)>, Vec<(Name, Name)>),
     pending: VecDeque<Pending>,
     taken: Vec<Taken>,
-    /// The extensions some job changed: reading one waits for the jobs out.
+    /// Extensions whose read or write on the command thread waits for pending worker jobs (pre-seeded with Lean's
+    /// compiler extensions and `extraModUses`, plus any dynamically observed in `done.changed`).
+    read_wait: FxHashSet<usize>,
+    /// Extensions that at least one committed worker job actually changed: checked for command-thread divergence.
     changed: FxHashSet<usize>,
     /// The live states after the last commit.
     committed: Option<env::ExtensionStates>,
+    /// Monotonic epoch incremented on each committed job.
+    commit_epoch: u64,
+    /// Latest committed state per extension index, for re-applying after `restore_environment`.
+    committed_states: FxHashMap<usize, CommittedState>,
     command: usize,
     rows: Vec<Row>,
     /// Records or messages taken after their command.
@@ -136,6 +202,64 @@ pub(crate) fn set_worker(worker: Option<Worker>) {
     QUEUE.with(|q| *q.borrow_mut() = Queue { worker, ..Queue::default() });
 }
 
+/// Current monotonic compile-commit epoch, recorded by `EnvironmentCheckpoint`.
+pub(super) fn commit_epoch() -> u64 {
+    QUEUE.with(|q| q.borrow().commit_epoch)
+}
+
+/// Re-apply any prior-command compile states committed after `since_epoch` following a backtracking
+/// `restore_environment` (never while inside a discarded environment branch).
+pub(super) fn reinstall_committed_since<C: Core>(rt: &mut Rt<MetaHost<C>>, since_epoch: u64) {
+    QUEUE.with(|q| {
+        let q = q.borrow();
+        if q.discarded_depth > 0 || q.commit_epoch == since_epoch {
+            return;
+        }
+        for cs in q.committed_states.values() {
+            if cs.epoch > since_epoch {
+                env::publish_live_state(rt, &cs.prepared, cs.from_rev, cs.from_scope_len);
+            }
+        }
+    });
+}
+
+/// RAII guard for `with_discarded_environment`.
+pub(in crate::elab) struct DiscardedGuard {
+    active: bool,
+}
+
+impl Drop for DiscardedGuard {
+    fn drop(&mut self) {
+        if self.active {
+            QUEUE.with(|q| {
+                let mut q = q.borrow_mut();
+                q.discarded_depth = q.discarded_depth.saturating_sub(1);
+            });
+        }
+    }
+}
+
+/// Before entering `with_discarded_environment` (e.g. `example`): flush pending worker jobs so the checkpoint
+/// captures all prior commands' committed states, then mark the branch discarded so its compiles run inline and
+/// leave the worker untouched.
+pub(in crate::elab) fn enter_discarded_environment<C: Core>(e: &mut Elab<C>) -> R<DiscardedGuard> {
+    let active = QUEUE.with(|q| {
+        let q = q.borrow();
+        q.worker.is_some() && !q.stopped
+    });
+    if !active {
+        return Ok(DiscardedGuard { active: false });
+    }
+    let outer = QUEUE.with(|q| q.borrow().discarded_depth);
+    if outer == 0
+        && let Some(e) = (e as &mut dyn std::any::Any).downcast_mut::<Elab<NativeMeta>>()
+    {
+        flush(e)?;
+    }
+    QUEUE.with(|q| q.borrow_mut().discarded_depth += 1);
+    Ok(DiscardedGuard { active: true })
+}
+
 fn meta_err(Trap(t): Trap) -> crate::meta::Ex {
     crate::meta::Ex::error(format!("a compile on the module's worker: {t}"))
 }
@@ -143,8 +267,11 @@ fn meta_err(Trap(t): Trap) -> crate::meta::Ex {
 /// Compile `groups` on the module's worker when the module's compiles go there. Whether they went.
 pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlines: &[(Name, u8, bool)], impls: &[(Name, Name)],
     recovering: bool) -> R<bool> {
-    let (has_worker, started, stopped) = QUEUE.with(|q| { let q = q.borrow(); (q.worker.is_some(), q.started, q.stopped) });
-    if !has_worker || stopped {
+    let (has_worker, started, stopped, discarded) = QUEUE.with(|q| {
+        let q = q.borrow();
+        (q.worker.is_some(), q.started, q.stopped, q.discarded_depth > 0)
+    });
+    if !has_worker || stopped || discarded {
         return Ok(false);
     }
     let Some(e) = (e as &mut dyn std::any::Any).downcast_mut::<Elab<NativeMeta>>() else { return Ok(false) };
@@ -167,10 +294,28 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
         return Ok(false);
     }
     let t0 = Instant::now();
-    let from = {
-        let meta = Meta::enter(e).ok_or_else(|| crate::meta::Ex::error("a compile without the meta layer"))?;
-        env::live_states(&meta.rt)
+    let from_rev = super::record_revision();
+    let (from, from_scope_len, scope_ops, options, seed_changed) = {
+        let mut meta = Meta::enter(e).ok_or_else(|| crate::meta::Ex::error("a compile without the meta layer"))?;
+        let need_seed = QUEUE.with(|q| q.borrow().read_wait.is_empty());
+        let seed_changed = if need_seed {
+            Some(env::compiler_extension_indices(&mut meta.rt).map_err(meta_err)?)
+        } else {
+            None
+        };
+        let from = env::live_states(&meta.rt);
+        let scope_mark = QUEUE.with(|q| q.borrow().scope_mark);
+        let full_scope = env::scope_log(&meta.rt);
+        let from_scope_len = full_scope.len();
+        let names = &meta.rt.elab().m.st_ref().names;
+        let scope_ops: Vec<WireScopeOp> = full_scope.get(scope_mark..).unwrap_or_default().iter()
+            .map(|op| wire_scope_op(names, op)).collect();
+        let options = options::BranchScopeOptions::capture(&mut meta.rt).map_err(meta_err)?;
+        (from, from_scope_len, scope_ops, options, seed_changed)
     };
+    if let Some(indices) = seed_changed {
+        QUEUE.with(|q| q.borrow_mut().read_wait.extend(indices));
+    }
     // The command thread changed a state a job had changed, with no job out: it compiled on its own.
     let diverged = QUEUE.with(|q| {
         let q = q.borrow();
@@ -184,49 +329,57 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
     let (mut all_inlines, mut all_impls) = QUEUE.with(|q| std::mem::take(&mut q.borrow_mut().marks));
     all_inlines.extend_from_slice(inlines);
     all_impls.extend_from_slice(impls);
+    let mod_name = e.m.st_ref().names.display(e.module).to_string();
     let (first, delta) = QUEUE.with(|q| {
         let mut q = q.borrow_mut();
         let first = !q.started;
         q.started = true;
-        let delta = if first {
-            q.mark = ModuleMark::at(e);
-            BranchModuleDelta::at_signature(e)
-        } else {
-            BranchModuleDelta::since(e, &mut q.mark)
-        };
+        q.scope_mark = from_scope_len;
+        let prev_rev = if first { 0 } else { q.record_rev_mark };
+        let logged = super::records_after(&mod_name, prev_rev);
+        let mut records = Vec::with_capacity(logged.len());
+        let mut next_rev = prev_rev;
+        for l in logged {
+            next_rev = next_rev.max(l.id as usize);
+            if !q.worker_record_ids.contains(&l.id) {
+                records.push((l.layer, l.record.clone()));
+            }
+        }
+        q.record_rev_mark = next_rev;
+        let delta = BranchModuleDelta::for_compile(e, first, &mut q.mark, &records);
         (first, delta)
     });
     let names = &e.m.st_ref().names;
     let job = Job {
         delta: (first, delta),
+        scope_ops,
+        options,
         groups: groups.iter().map(|g| (g.names.iter().map(|&n| wire(names, n)).collect(), g.errors)).collect(),
         inlines: all_inlines.iter().map(|&(n, k, attr)| (wire(names, n), k, attr)).collect(),
         impls: all_impls.iter().map(|&(n, i)| (wire(names, n), wire(names, i))).collect(),
     };
     let label: Vec<String> = groups.iter().flat_map(|g| g.names.iter().map(|&n| names.display(n))).collect();
+    let record_slot = ModuleMark::record_slot(e);
     QUEUE.with(|q| {
         let mut q = q.borrow_mut();
         let reply = (q.worker.as_mut().expect("the module's compiler worker"))(job);
         let command = q.command;
         let row = q.rows.len();
         q.rows.push(Row { names: label.join(","), command, capture: t0.elapsed().as_secs_f64(), sent: Some(Instant::now()), ..Row::default() });
-        q.pending.push_back(Pending { reply, from, reads: FxHashSet::default(), command, row });
+        q.pending.push_back(Pending { reply, from, from_rev, from_scope_len, reads: FxHashSet::default(), record_slot, command, row });
     });
-    if first {
-        flush(e)?;
-    }
     Ok(true)
 }
 
-/// Whether reading extension `index`'s state waits for the jobs out: some job changed it. A read that does not is
-/// noted for their commits' check.
+/// Whether reading extension `index`'s state waits for the jobs out: it is a compiler extension or some job changed it.
+/// A read that does not is noted for their commits' check.
 pub(in crate::elab::lean_meta) fn reading(index: usize) -> bool {
     QUEUE.with(|q| {
         let mut q = q.borrow_mut();
         if q.pending.is_empty() || q.committing {
             return false;
         }
-        if q.changed.contains(&index) {
+        if q.read_wait.contains(&index) {
             return true;
         }
         for p in q.pending.iter_mut() {
@@ -242,6 +395,16 @@ pub(in crate::elab::lean_meta) fn on_read<C: Core>(rt: &mut Rt<MetaHost<C>>, ind
     if reading(index) { commit_states(rt, true) } else { Ok(()) }
 }
 
+/// Stop the queue and drop any remaining pending jobs after a fatal worker or commit failure so subsequent commands
+/// do not re-read a dead channel.
+fn abort_queue() {
+    QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        q.stopped = true;
+        q.pending.clear();
+    });
+}
+
 /// Commit the jobs out, in order, inside the running runtime: all of them, waiting for each (`wait`), or those done.
 /// Their records and messages wait for [`take`].
 fn commit_states<C: Core>(rt: &mut Rt<MetaHost<C>>, wait: bool) -> lean_rt::interp::R<()> {
@@ -252,20 +415,37 @@ fn commit_states<C: Core>(rt: &mut Rt<MetaHost<C>>, wait: bool) -> lean_rt::inte
             let Some(p) = q.pending.front() else { return None };
             Some(if wait { p.reply.recv().map_err(|_| TryRecvError::Disconnected) } else { p.reply.try_recv() })
         });
-        let done = match received {
+        let (p, done) = match received {
             None | Some(Err(TryRecvError::Empty)) => return Ok(()),
-            Some(Err(TryRecvError::Disconnected)) => return Err(Trap("the compiler worker stopped".into())),
-            Some(Ok(done)) => done.map_err(Trap)?,
+            Some(Err(TryRecvError::Disconnected)) => {
+                abort_queue();
+                return Err(Trap("the compiler worker stopped".into()));
+            }
+            Some(Ok(res)) => {
+                let p = QUEUE.with(|q| q.borrow_mut().pending.pop_front().expect("the job received"));
+                match res {
+                    Ok(done) => (p, done),
+                    Err(e) => {
+                        abort_queue();
+                        return Err(Trap(e));
+                    }
+                }
+            }
         };
         let wait_seconds = waited.elapsed().as_secs_f64();
-        let p = QUEUE.with(|q| q.borrow_mut().pending.pop_front().expect("the job received"));
         let t = Instant::now();
         let (records, messages) = (done.records.len(), done.messages.len());
         let worker = done.seconds;
         QUEUE.with(|q| q.borrow_mut().committing = true);
         let taken = commit(rt, done, &p);
         QUEUE.with(|q| q.borrow_mut().committing = false);
-        let taken = taken?;
+        let taken = match taken {
+            Ok(taken) => taken,
+            Err(e) => {
+                abort_queue();
+                return Err(e);
+            }
+        };
         let commit_seconds = t.elapsed().as_secs_f64();
         let live = env::live_states(rt);
         QUEUE.with(|q| {
@@ -284,8 +464,9 @@ fn commit_states<C: Core>(rt: &mut Rt<MetaHost<C>>, wait: bool) -> lean_rt::inte
 }
 
 /// Replace each state job `p` changed with the job's, having checked that the command thread's is still the one the
-/// job compiled from and that the command thread did not read it while the job was out; the job's records are checked
-/// before any state is replaced. Later jobs out compiled from the replacements.
+/// job compiled from and that the command thread did not read it while the job was out; all records and state
+/// preparations are staged and validated before any live state is replaced (atomic commit / rollback on failure).
+/// Later jobs out compiled from the replacements.
 fn commit<C: Core>(rt: &mut Rt<MetaHost<C>>, done: Done, p: &Pending) -> lean_rt::interp::R<Taken> {
     let live = env::live_states(rt);
     for &i in &done.changed {
@@ -300,22 +481,40 @@ fn commit<C: Core>(rt: &mut Rt<MetaHost<C>>, done: Done, p: &Pending) -> lean_rt
     let (states, entries) = objs.split_at(done.changed.len());
     let mut records = Vec::with_capacity(done.records.len());
     for (record, entries) in done.records.into_iter().zip(entries) {
+
         crate::record::Record::from_json(&mut rt.elab().m.st().names, &crate::json::J::parse(&record))
             .map_err(|e| Trap(format!("a worker's record {record}: {e}")))?;
         records.push(LeanRecord { record, entries: entries.clone().downcast().map_err(Trap)? });
     }
+    // Stage all fallible state preparations before publishing any state.
+    let mut prepared = Vec::with_capacity(done.changed.len());
     for (&i, state) in done.changed.iter().zip(states) {
         let state: env::State = state.clone().into();
-        env::install_live_state(rt, i, state.clone())?;
-        QUEUE.with(|q| {
-            let mut q = q.borrow_mut();
+        prepared.push(env::prepare_live_state(rt, i, state)?);
+    }
+    // Publish infallibly.
+    QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        q.commit_epoch += 1;
+        let epoch = q.commit_epoch;
+        for prep in prepared {
+            let i = prep.index;
+            let state = prep.state.clone();
+            env::publish_live_state(rt, &prep, p.from_rev, p.from_scope_len);
+            q.read_wait.insert(i);
             q.changed.insert(i);
             for later in q.pending.iter_mut() {
                 later.from.insert(i, state.clone());
             }
-        });
-    }
-    Ok(Taken { records, messages: done.messages, command: p.command })
+            q.committed_states.insert(i, CommittedState {
+                epoch,
+                prepared: prep,
+                from_rev: p.from_rev,
+                from_scope_len: p.from_scope_len,
+            });
+        }
+    });
+    Ok(Taken { records, messages: done.messages, changed: done.changed, from_rev: p.from_rev, record_slot: p.record_slot, command: p.command })
 }
 
 /// At command `k`'s start: commit the jobs done and take their records and messages.
@@ -343,15 +542,52 @@ pub(crate) fn flush(e: &mut Elab<NativeMeta>) -> R<()> {
 
 /// Take the committed jobs' records and messages, in their order.
 fn take(e: &mut Elab<NativeMeta>) -> R<()> {
-    let (taken, command) = QUEUE.with(|q| { let mut q = q.borrow_mut(); (std::mem::take(&mut q.taken), q.command) });
-    for t in taken {
-        if t.command != command && !(t.records.is_empty() && t.messages.is_empty()) {
+    let (mut taken, command) = QUEUE.with(|q| { let mut q = q.borrow_mut(); (std::mem::take(&mut q.taken), q.command) });
+    let mut i = 0;
+    while i < taken.len() {
+        let t = &mut taken[i];
+        let records = std::mem::take(&mut t.records);
+        let messages = std::mem::take(&mut t.messages);
+        let changed = std::mem::take(&mut t.changed);
+        let from_rev = t.from_rev;
+        let record_slot = t.record_slot;
+        let t_cmd = t.command;
+        if t_cmd != command && !(records.is_empty() && messages.is_empty()) {
             QUEUE.with(|q| q.borrow_mut().late += 1);
         }
-        e.take_records(t.records)?;
-        for line in t.messages {
+        let splice_slot = (t_cmd != command || e.effects.entries.visible_tagged().next().is_none()).then_some(record_slot);
+        let (spliced, logged_ids) = e.take_records_at(records, splice_slot, Some(from_rev))?;
+        let max_logged = logged_ids.iter().copied().max().map(|id| id as usize);
+        if !logged_ids.is_empty() {
+            QUEUE.with(|q| q.borrow_mut().worker_record_ids.extend(logged_ids));
+        }
+        if spliced > 0 {
+            QUEUE.with(|q| {
+                let mut q = q.borrow_mut();
+                q.mark.note_worker_records(record_slot, spliced);
+                for p in q.pending.iter_mut() {
+                    if p.record_slot >= record_slot {
+                        p.record_slot += spliced;
+                    }
+                }
+            });
+            for later in &mut taken[i + 1..] {
+                if later.record_slot >= record_slot {
+                    later.record_slot += spliced;
+                }
+            }
+        }
+        if let Some(new_rev) = max_logged {
+            if let Some(mut meta) = Meta::enter(e) {
+                for &ext in &changed {
+                    env::advance_applied_if_at(&mut meta.rt, ext, from_rev, new_rev);
+                }
+            }
+        }
+        for line in messages {
             e.module_messages.push(line);
         }
+        i += 1;
     }
     Ok(())
 }
@@ -380,6 +616,13 @@ impl Elab<NativeMeta> {
             (true, delta) => delta.install_module(self)?,
             (false, delta) => delta.install_more(self)?,
         }
+        if !job.scope_ops.is_empty() {
+            let ops: Vec<env::ScopeOp> = job.scope_ops.iter().map(|op| unwire_scope_op(&mut self.m.st.names, op)).collect();
+            let mut meta = Meta::enter(self).ok_or("the worker's meta layer")?;
+            for op in ops {
+                env::scope_op(&mut meta.rt, op);
+            }
+        }
         let st = &mut self.m.st;
         let groups: Vec<CompileGroup> = job.groups.iter().map(|(names, errors)| CompileGroup {
             names: names.iter().map(|n| unwire(&mut st.names, n)).collect(),
@@ -393,12 +636,26 @@ impl Elab<NativeMeta> {
             let mut meta = Meta::enter(self).ok_or("the worker's meta layer")?;
             env::caught_up_states(&mut meta.rt).map_err(|Trap(t)| t)?
         };
-        let (records, carried) = env::carried_during(|| self.with_exporting(false, |me| me.lean_meta_compile_records(&groups, &inlines, &impls, false)));
+        let (scope_options, saved_options) = job.options.install();
+        let prev_options = std::mem::replace(&mut self.scope.options, scope_options);
+        let (records, carried) = saved_options.with(|| {
+            env::carried_during(|| self.with_exporting(false, |me| me.lean_meta_compile_records(&groups, &inlines, &impls, false)))
+        });
+        self.scope.options = prev_options;
         let records = records.map_err(|e| format!("{e:?}"))?;
         let errors = self.command_logged_errors();
         let messages = self.take_module_messages();
         if !errors.is_empty() {
             return Err(format!("the compile logged errors: {}", errors.join("; ")));
+        }
+        let mut texts = Vec::with_capacity(records.len());
+        let mut record_roots: Vec<Obj> = Vec::with_capacity(records.len());
+        for r in &records {
+            record_roots.push(r.entries.clone().erase());
+            texts.push(r.record.clone());
+        }
+        if !records.is_empty() {
+            self.take_records(records).map_err(|e| format!("{e:?}"))?;
         }
         let mut meta = Meta::enter(self).ok_or("the worker's meta layer")?;
         let rt = &mut meta.rt;
@@ -415,11 +672,7 @@ impl Elab<NativeMeta> {
                 roots.push(s1.ref_handle().to_owned());
             }
         }
-        let mut texts = Vec::with_capacity(records.len());
-        for r in records {
-            roots.push(r.entries.erase());
-            texts.push(r.record);
-        }
+        roots.extend(record_roots);
         // A closure of a function this runtime added means nothing in the command thread's.
         let local: FxHashSet<u32> = (rt.imported_function_count() as u32..rt.fns.len() as u32).collect();
         let refs: Vec<_> = roots.iter().map(Obj::borrow).collect();

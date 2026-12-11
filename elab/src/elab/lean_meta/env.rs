@@ -6861,6 +6861,7 @@ pub(super) fn built_state_snapshot<C: Core>(rt: &Rt<H<C>>, i: usize, env: Ref<'_
     if v != 0 && let Some(s) = realize::version_state(rt, v, i) {
         return Ok(Some(s.addr()));
     }
+    if super::compile_job::reading(i) { return Ok(None); }
     Ok(exts.base.get(&i).map(State::addr))
 }
 
@@ -6875,6 +6876,7 @@ pub(super) fn same_ext_states<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, stamp: &
         return Ok(false);
     }
     for &(i, expected) in watched {
+        super::compile_job::on_read(rt, i)?;
         if built_state_snapshot(rt, i, env)? != expected {
             return Ok(false);
         }
@@ -6918,6 +6920,7 @@ pub(super) fn built_persistent_state_view<C: Core>(rt: &mut Rt<H<C>>, ext: Ref, 
 fn built_state_active<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>, env: Env<'_>) -> R<Option<State>> {
     let v = exts_version(env.exts())?;
     let i = ext_idx(ext);
+    super::compile_job::on_read(rt, i)?;
     if let Some(s) = realize::version_state(rt, v, i)
     {
         return Ok(Some(s));
@@ -10255,6 +10258,7 @@ fn single_module_server_entries<C: Core>(
 /// were merely read (never written via `carry` / records / version state) still count as unmodified.
 fn may_have_modified_ext_state<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>, version: usize) -> R<bool> {
     let i = ext_idx(ext);
+    super::compile_job::on_read(rt, i)?;
     if !rt.host.exts.checked_views.is_empty()
         || !rt.host.exts.frozen_lsp_versions.is_empty()
         || pending_records(rt, i)
@@ -11568,6 +11572,7 @@ fn pext_idx_by_name<C: Core>(rt: &mut Rt<H<C>>, target: &str) -> R<Option<usize>
 }
 
 fn ordinary_ext_state<C: Core>(rt: &mut Rt<H<C>>, env_obj: Ref<'_>, idx: usize) -> R<Option<Option<State>>> {
+    super::compile_job::on_read(rt, idx)?;
     let env = Env::resolve(rt, env_obj)?;
     let exts = env.exts();
     if lean_states(exts) || (!rt.host.exts.retired.is_empty() && rt.host.exts.applied.contains_key(&idx)) {
@@ -13711,8 +13716,107 @@ pub(in crate::elab::lean_meta) fn caught_up_states<C: Core>(rt: &mut Rt<H<C>>) -
     Ok(rt.host.exts.base.clone())
 }
 
-/// Make `state` extension `index`'s live state, as a command's environment publishes it.
-pub(in crate::elab::lean_meta) fn install_live_state<C: Core>(rt: &mut Rt<H<C>>, index: usize, state: State) -> R<()> {
-    install_state(rt, index, state, "compile commit").map(drop)
+/// The persistent compiler extensions registered in `rt`, by index: pre-seeds the compiler worker's read barrier.
+pub(in crate::elab::lean_meta) fn compiler_extension_indices<C: Core>(rt: &mut Rt<H<C>>) -> R<Vec<usize>> {
+    let names = extension_names(rt)?;
+    Ok(names.into_iter().filter_map(|(i, n)| {
+        let is_compiler = n.starts_with("Lean.Compiler.")
+            || n.starts_with("Lean.IR.")
+            || matches!(
+                n.as_str(),
+                "implemented_by"
+                    | "Lean.implementedByAttr"
+                    | "inline"
+                    | "specialize"
+                    | "extern"
+                    | "Lean.externAttr"
+                    | "export"
+                    | "Lean.exportAttr"
+                    | "tagged_return"
+                    | "unbox"
+                    | "never_extract"
+                    | "csimp"
+                    | "Lean.CSimp.ext"
+                    | "Lean.extraModUses"
+                    | "Lean.indirectModUseExt"
+            );
+        is_compiler.then_some(i)
+    }).collect())
+}
+
+/// The module's scope operations so far (`Exts::scope_log`).
+pub(in crate::elab::lean_meta) fn scope_log<C: Core>(rt: &Rt<H<C>>) -> Vec<ScopeOp> {
+    rt.host.exts.scope_log.as_slice().to_vec()
+}
+
+/// A live extension state prepared for atomic publication on the command thread.
+pub(in crate::elab::lean_meta) struct PreparedLiveState {
+    pub index: usize,
+    pub state: State,
+    taker: Option<State>,
+}
+
+/// Stage all fallible work needed to publish `input` as extension `index`'s live state without mutating `Exts`.
+pub(in crate::elab::lean_meta) fn prepare_live_state<C: Core>(rt: &mut Rt<H<C>>, index: usize, input: State) -> R<PreparedLiveState> {
+    let state = if rt.host.exts.base.get(&index).is_some_and(|s| *s == input) {
+        input
+    } else {
+        let prior = rt.host.exts.base.get(&index).cloned();
+        let previous = prior.as_ref().map_or(Ref::scalar(0), |s| s.ref_handle());
+        let state = super::meters::publication(index, "compile commit", || realize::updated_state(rt, input.ref_handle(), previous),
+            |r| r.as_ref().is_ok_and(|(o, _)| o.borrow().same(input.ref_handle())))?.0;
+        State::from(state)
+    };
+    let taker = record_taker(rt, index)?.map(|(p, _)| p);
+    Ok(PreparedLiveState { index, state, taker })
+}
+
+/// Infallibly publish a prepared live state into `Exts` (including `carried`, `scope_seen`, and `applied`).
+pub(in crate::elab::lean_meta) fn publish_live_state<C: Core>(
+    rt: &mut Rt<H<C>>,
+    prepared: &PreparedLiveState,
+    from_rev: usize,
+    from_scope_len: usize,
+) {
+    let i = prepared.index;
+    rt.host.exts.base.insert(i, prepared.state.clone());
+    rt.host.exts.carried.insert(i);
+    rt.host.exts.initial.remove(&i);
+    rt.host.exts.scope_seen.insert(i, from_scope_len);
+    if let Some(p) = &prepared.taker {
+        rt.host.exts.applied.insert(i, (p.clone(), from_rev));
+    }
+}
+
+/// Advance extension `index`'s applied record revision from `expected_rev` to `new_rev` when its own records are taken.
+pub(in crate::elab::lean_meta) fn advance_applied_if_at<C: Core>(rt: &mut Rt<H<C>>, index: usize, expected_rev: usize, new_rev: usize) {
+    if let Some((_, taken)) = rt.host.exts.applied.get_mut(&index) && *taken == expected_rev {
+        *taken = new_rev;
+    }
+}
+
+/// If a worker-produced record was spliced into `RECORDS` at `spliced_id` after a non-carried decoded extension
+/// matching `bucket_mask` had already caught up past `spliced_id`, drop that extension's cached state so its next
+/// read rebuilds from `RECORDS` in exact serial order.
+pub(in crate::elab::lean_meta) fn invalidate_behind_spliced<C: Core>(rt: &mut Rt<H<C>>, spliced_id: usize, bucket_mask: u64) {
+    let stale: Vec<usize> = rt.host.exts.applied.iter()
+        .filter(|(i, (_, taken))| *taken >= spliced_id && !rt.host.exts.carried.contains(i))
+        .map(|(&i, _)| i)
+        .collect();
+    for i in stale {
+        let bucket = match rt.host.exts.ext_record_buckets.get(&i).copied() {
+            Some(b) => b,
+            None => {
+                let p = rt.host.exts.applied[&i].0.clone();
+                ext_record_bucket_for(rt, i, p.ref_handle())
+            }
+        };
+        if (bucket_mask & (1u64 << bucket)) != 0 {
+            rt.host.exts.base.remove(&i);
+            rt.host.exts.applied.remove(&i);
+            rt.host.exts.scope_seen.remove(&i);
+            rt.host.exts.layered_bases.remove(&i);
+        }
+    }
 }
 
