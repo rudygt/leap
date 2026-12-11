@@ -258,7 +258,7 @@ fn compare_sequential(
         let native_name = meta.modules.as_ref().expect("artifact modules").name(k as u32);
         meta.enter_module(native_name);
         let visible = meta.modules.as_ref().expect("artifact modules").visible(k as u32);
-        let known: Vec<_> = imported_renames(base, &renamed, |owner| visible.contains(owner)).into_iter().collect();
+        let known: Vec<_> = imported_renames(base, renamed.iter(), |owner| visible.contains(owner)).into_iter().collect();
         let (row, _, matched_local) = compare_one(
             meta, set, k, export, records_dir, stock_index, stock_visibility, &stock_parsers[pos], &known, importer,
         );
@@ -379,7 +379,7 @@ fn compare_parallel(
                 local_renamed.insert(owner, interned);
             }
 
-            let known: Vec<_> = imported_renames(&base, &local_renamed, |owner| visible.contains(owner)).into_iter().collect();
+            let known: Vec<_> = imported_renames(&base, local_renamed.iter(), |owner| visible.contains(owner)).into_iter().collect();
             let (row, matched_json, matched_local) = compare_one(
                 &mut meta, set, k, export, records_dir, stock_index, stock_visibility, &stock_parsers[pos], &known, importer,
             );
