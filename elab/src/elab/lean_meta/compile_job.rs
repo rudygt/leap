@@ -1074,8 +1074,10 @@ fn commit_staged<C: Core>(
             if let Some(bucket) = env::record_taker_bucket(rt, read_idx)?
                 && (invalidate_mask & (1u64 << bucket)) != 0
             {
+                let ext_name = env::extension_names(rt).ok().and_then(|ns| ns.into_iter().find(|(i, _)| *i == read_idx).map(|(_, n)| n));
                 return Err(Trap(format!(
-                    "the command thread read or modified record-taking extension {read_idx} while a worker's compile logged a record for it"
+                    "the command thread read or modified record-taking extension {read_idx} ({}, bucket={bucket}) while a worker's compile logged a record for it",
+                    ext_name.as_deref().unwrap_or("?")
                 )));
             }
         }

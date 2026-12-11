@@ -322,9 +322,7 @@ fn load_from(dir: &std::path::Path, artifacts_dir: Option<&std::path::Path>, ful
     let data_names = st.names.len() as u32;
     let mut m = meta::Meta::new(st, env, info);
     m.data_names = data_names;
-    if full_info {
-        m.initialize_instance_view();
-    }
+    m.initialize_instance_view();
     m.st.set_checkpoint();
     m
 }

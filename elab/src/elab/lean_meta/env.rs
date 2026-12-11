@@ -13879,26 +13879,35 @@ pub(in crate::elab::lean_meta) fn compiler_extension_indices<C: Core>(rt: &mut R
     let mut inline_ext = None;
     let mut impl_ext = None;
     for (i, n) in names {
-        if n == "Lean.Compiler.inlineAttrs" || n == "inline" {
+        let tail = n.rsplit_once(".0.").map_or(n.as_str(), |(_, t)| t);
+        if tail == "Lean.Compiler.inlineAttrs" || tail == "inline" {
             inline_ext = Some(i);
             inputs.push(i);
-        } else if n == "Lean.implementedByAttr" || n == "implemented_by" {
+        } else if tail == "Lean.implementedByAttr" || tail == "implemented_by" {
             impl_ext = Some(i);
             inputs.push(i);
-        } else if n.starts_with("Lean.Compiler.LCNF.") || n.starts_with("Lean.IR.") {
+        } else if tail.starts_with("Lean.Compiler.LCNF.")
+            || tail.starts_with("Lean.IR.")
+            || matches!(
+                tail,
+                "Lean.extraModUses" | "Lean.indirectModUseExt"
+                | "Lean.noncomputableExt" | "noncomputable"
+                | "Lean.metaExt" | "meta"
+            )
+        {
             output.push(i);
             inputs.push(i);
-        } else if n.starts_with("Lean.Compiler.")
+        } else if tail.starts_with("Lean.Compiler.")
             || matches!(
-                n.as_str(),
+                tail,
                 "Lean.externAttr" | "extern" | "Lean.exportAttr" | "export"
                 | "Lean.initFn" | "init" | "builtin_init"
-                | "Lean.reducibleStatus" | "Lean.metaExt" | "meta"
+                | "Lean.reducibleStatus"
                 | "Lean.auxRecExt" | "Lean.noConfusionExt" | "Lean.Meta.Match.Extension"
-                | "Lean.noncomputableExt" | "noncomputable" | "Lean.protectedExt"
+                | "Lean.protectedExt"
             )
-            || n.contains("specialize") || n.contains("csimp") || n.contains("neverExtract")
-            || n.contains("never_extract") || n.contains("extern") || n.contains("export")
+            || tail.contains("specialize") || tail.contains("csimp") || tail.contains("neverExtract")
+            || tail.contains("never_extract") || tail.contains("extern") || tail.contains("export")
         {
             inputs.push(i);
         }

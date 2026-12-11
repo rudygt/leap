@@ -154,6 +154,8 @@ impl Seed {
             modules.add_module(name, &imports, self.module_flags[k]);
         }
         m.modules = Some(modules);
+        m.info.cache_views(&self.snap);
+        m.info.plan_views(m.modules.as_ref().expect("the build's modules"), std::iter::once(self.k as u32));
         m.modules.as_mut().expect("the build's modules").clear_closures();
         phase("module views", &mut phases);
         let mut e = crate::elab::Elab::new(m);

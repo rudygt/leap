@@ -9,12 +9,19 @@ use lean_rt::interp::Rt;
 use lean_rt::obj::{Obj, ObjKind, Ref};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+/// Maximum depth from a captured root at which newly transported impure nodes and pure boundary roots are
+/// retained in the cross-job incremental memo (`known_impure`, `known_pure`, and receiver `replayed`).
+/// Covers persistent map/array spines (`PHashMap` depth <= 7, `RBNode` depth <= 20) and every top-level compiled
+/// declaration entry so later jobs stop at the entry boundary without retaining millions of deep interior AST nodes.
+const REMEMBER_DEPTH: u16 = 20;
+
 /// A source graph held alive while its native term handles are remapped into a worker store.
 pub(super) struct BranchLeanGraph {
     roots: SendObjs,
     image_roots: FxHashSet<usize>,
     shared_roots: FxHashSet<usize>,
     prior_roots: FxHashSet<usize>,
+    remember_roots: Vec<usize>,
     handles: Vec<(usize, bool)>,
     terms: BranchTerms,
     imported_functions: usize,
@@ -53,15 +60,16 @@ impl BranchLeanGraph {
     ) -> Result<Self, String> {
         let mut seen = FxHashSet::default();
         let mut impure = FxHashSet::default();
+        let mut shallow = FxHashSet::default();
         let mut image_roots = FxHashSet::default();
         let mut shared_roots = FxHashSet::default();
         let mut prior_roots = FxHashSet::default();
         let mut new_pure_boundaries: Vec<usize> = Vec::new();
-        let mut pending: Vec<(Ref<'a>, bool)> = roots.iter().map(|&o| (o, false)).collect();
+        let mut pending: Vec<(Ref<'a>, bool, u16)> = roots.iter().map(|&o| (o, false, 0)).collect();
         let mut handles = Vec::new();
         let mut refusals = FxHashSet::default();
         let mut terms = TermRoots { names: Vec::new(), levels: Vec::new(), exprs: Vec::new() };
-        while let Some((o, ready)) = pending.pop() {
+        while let Some((o, ready, depth)) = pending.pop() {
             if o.is_scalar() { continue; }
             let kind = o.object_kind();
             if ready {
@@ -71,15 +79,16 @@ impl BranchLeanGraph {
                 ) || o.children().any(|child| !child.is_scalar() && impure.contains(&child.addr()));
                 if is_impure {
                     impure.insert(o.addr());
-                    // Mark every direct pure child as a zero-copy boundary so `remap` stops here on the first job
-                    // and `known_pure` records only boundary roots rather than millions of interior pure AST nodes.
+                    // Mark every direct pure child as a zero-copy boundary so `remap` stops here on the first job,
+                    // and record shallow boundaries into `known_pure` so later jobs stop without storing deep AST nodes.
                     if matches!(kind, ObjKind::Ctor(_) | ObjKind::Array | ObjKind::Closure) {
+                        let keep_pure = known.is_some() && depth < REMEMBER_DEPTH;
                         for child in o.children() {
                             if !child.is_scalar() {
                                 let ca = child.addr();
                                 if !impure.contains(&ca) && !image_roots.contains(&ca) {
                                     objects.handoff_remember_pure(child);
-                                    if shared_roots.insert(ca) {
+                                    if shared_roots.insert(ca) && keep_pure {
                                         new_pure_boundaries.push(ca);
                                     }
                                 }
@@ -109,8 +118,12 @@ impl BranchLeanGraph {
                 impure.insert(o.addr());
                 continue;
             }
+            if known.is_some() && depth <= REMEMBER_DEPTH {
+                shallow.insert(o.addr());
+            }
             if !seen.insert(o.addr()) { continue; }
-            pending.push((o, true));
+            pending.push((o, true, depth));
+            let next_depth = depth.saturating_add(1);
             match kind {
                 ObjKind::Ctor(_) | ObjKind::Array | ObjKind::Closure => {
                     if let Some(closure) = o.closure() {
@@ -122,7 +135,7 @@ impl BranchLeanGraph {
                             refusals.insert("module-local cached constant".to_string());
                         }
                     }
-                    pending.extend(o.children().rev().map(|field| (field, false)));
+                    pending.extend(o.children().rev().map(|field| (field, false, next_depth)));
                 }
                 ObjKind::External => {
                     let kind = handle_kind.expect("an external object's kind");
@@ -158,8 +171,14 @@ impl BranchLeanGraph {
                 }
             }
         }
-        // Release the full `seen` table before `SendObjs` walks so peak transient hash-set RAM stays minimal.
+        let remember_roots: Vec<usize> = if known.is_some() {
+            shallow.into_iter().filter(|a| impure.contains(a) && !prior_roots.contains(a)).collect()
+        } else {
+            Vec::new()
+        };
+        // Release full walk tables before `SendObjs` walks so peak transient hash-set RAM stays minimal.
         drop(seen);
+        drop(impure);
         let terms = BranchTerms::capture(rt.elab().m.st_ref(), &terms);
         let owned: Vec<Obj> = roots.iter().map(|&o| o.to_owned()).collect();
         let roots = match known.as_ref() {
@@ -169,10 +188,10 @@ impl BranchLeanGraph {
             None => SendObjs::try_new(owned, &rt.host.im).map_err(str::to_string)?,
         };
         if let Some((ki, kp)) = known {
-            ki.extend(impure.into_iter().filter(|a| !prior_roots.contains(a)));
+            ki.extend(remember_roots.iter().copied());
             kp.extend(new_pure_boundaries);
         }
-        Ok(Self { roots, image_roots, shared_roots, prior_roots, handles, terms, imported_functions: rt.imported_function_count() })
+        Ok(Self { roots, image_roots, shared_roots, prior_roots, remember_roots, handles, terms, imported_functions: rt.imported_function_count() })
     }
 
     /// The caller owns the returned values. Every source handle is replaced before they enter a worker state map.
@@ -202,7 +221,10 @@ impl BranchLeanGraph {
         let mut memo = FxHashMap::default();
         let out = self.roots.as_slice().iter().map(|root| remap(root.borrow(), &self.image_roots, &self.shared_roots,
             &self.prior_roots, prior_memo, &replacements, function_ids, self.imported_functions, &mut memo)).collect();
-        (out, memo)
+        let remembered = self.remember_roots.into_iter()
+            .map(|addr| (addr, memo.remove(&addr).expect("remembered impure node in memo")))
+            .collect();
+        (out, remembered)
     }
 }
 
