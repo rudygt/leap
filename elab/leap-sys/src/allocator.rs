@@ -859,6 +859,9 @@ mod tests {
 
     #[test]
     fn priv_small_slab_reclaims_empty_chunks_and_recycles() {
+        if run_in_single_thread_subproc("allocator::tests::priv_small_slab_reclaims_empty_chunks_and_recycles") {
+            return;
+        }
         let zpid = match crate::process::fork_child_pidfd("priv-slab-reclaim").expect("fork slab test") {
             Some((pid, _pidfd)) => pid,
             None => {
@@ -911,6 +914,9 @@ mod tests {
 
     #[test]
     fn dedicated_pages_guard_reclaims_interior_retired_generation() {
+        if run_in_single_thread_subproc("allocator::tests::dedicated_pages_guard_reclaims_interior_retired_generation") {
+            return;
+        }
         let zpid = match crate::process::fork_child_pidfd("ded-pages-retire").expect("fork ded test") {
             Some((pid, _pidfd)) => pid,
             None => {
