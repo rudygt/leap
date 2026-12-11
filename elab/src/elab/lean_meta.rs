@@ -3360,6 +3360,128 @@ fn reseat_meta_host_scratch<C: Core>(host: &mut MetaHost<C>, in_zygote: bool) {
         std::mem::forget((old_pnm, old_nm, old_ir, old_bfc, old_ie, old_iek, old_ic, old_df, old_ci, old_fm, old_gs, old_ov, old_su));
 }
 
+/// A Lean object of the sealed host, persistent there, so that its copy counts nothing.
+fn sealed_obj<T>(o: &Obj<T>) -> Obj<T> {
+    let r = o.borrow();
+    assert!(r.is_scalar() || r.is_persistent(), "a counted object at the seal");
+    o.clone()
+}
+
+impl<C: Core> MetaHost<C> {
+    /// A module's host over the publisher's as sealed at a generation, as a lane's is after [`layer_for_lane`], with no
+    /// elaborator lent yet.
+    #[allow(dead_code)]
+    pub(crate) fn view(sealed: &'static MetaHost<C>) -> MetaHost<C> {
+        assert!(sealed.simp_runs.is_empty(), "a native simp run at the seal");
+        MetaHost {
+            elab: lend::ElabSlot::empty(),
+            console_to_process: sealed.console_to_process,
+            names: crate::shared::LaneMap::view(&sealed.names),
+            native_names: crate::shared::LaneMap::view(&sealed.native_names),
+            persistent_name_memo: vec![(0, crate::name::Name::ANON); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
+            name_memo: vec![(0, crate::name::Name::ANON); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
+            ident_raws: vec![(0, None); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
+            source: sealed_obj(&sealed.source),
+            diagnostic_file: None,
+            term_fns: sealed.term_fns.clone(),
+            info_epoch: sealed.info_epoch,
+            info_empty_mctx: sealed.info_empty_mctx.as_ref().map(sealed_obj),
+            info_body_name: sealed.info_body_name.as_ref().map(sealed_obj),
+            info_elab_ext_indices: sealed.info_elab_ext_indices,
+            info_elaborators_key: None,
+            info_elaborators: FxHashMap::default(),
+            boxed_fn_cache: FxHashMap::default(),
+            info_conv: None,
+            frozen_mctxs: Default::default(),
+            info_projection: None,
+            info_history: Default::default(),
+            completion_index: sealed.completion_index.clone(),
+            deprecated_args: FxHashMap::default(),
+            info_lasting_exprs: FxHashMap::default(),
+            linter_instructions: sealed.linter_instructions,
+            linter_time: sealed.linter_time,
+            macros: sealed.macros.clone(),
+            macro_extension: sealed.macro_extension.as_ref().map(env::sealed_state),
+            macro_state: sealed.macro_state.as_ref().map(env::sealed_state),
+            do_builtins: sealed.do_builtins.as_ref().map(sealed_obj),
+            core_macro_kinds: sealed.core_macro_kinds.clone(),
+            tactics: sealed.tactics.clone(),
+            commands: sealed.commands.clone(),
+            terms: sealed.terms.clone(),
+            core_modules: sealed.core_modules.clone(),
+            core_tactics: Vec::new(),
+            core_depth: sealed.core_depth,
+            hs: handles::Handles::view(&sealed.hs),
+            sync: state::Sync::view(&sealed.sync),
+            fns: sealed.fns,
+            exts: env::Exts::view(&sealed.exts),
+            // A cache stamped with the extension states it was made from; its stamp holds the publisher's counted references.
+            reducibility: boundary::Reducibility::default(),
+            smart_unfolding_cache: None,
+            option_diff_cache: None,
+            simp_reducible_cfg_cache: None,
+            simp_method_const_cache: FxHashMap::default(),
+            postponed_cache: None,
+            simp_bases_cache: None,
+            simp_closest_cache: FxHashMap::default(),
+            simproc_bases_cache: None,
+            runs: sealed.runs,
+            run_lmvar_counts: Vec::new(),
+            im: sealed.im.clone(),
+            simp_counts: sealed.simp_counts.clone(),
+            simp_runs: Vec::new(),
+            simprocs_cache: Default::default(),
+            simp_congr_cache: None,
+            simp_state_caches: None,
+            grind_simprocs: grind::Simprocs::default(),
+            sync_instr: sealed.sync_instr,
+            core_state: std::rc::Rc::new(std::cell::RefCell::new(None)),
+            overlays: Default::default(),
+            realizing: Vec::new(),
+            command: sealed.command,
+            command_aux: sealed.command_aux,
+            record_exts: sealed.record_exts.clone(),
+            adds_native: sealed.adds_native.clone(),
+            tasks: Vec::new(),
+            const_inits: Vec::new(),
+            realization_snapshots: FxHashMap::default(),
+            eval_envs: Vec::new(),
+            eval_envs_held: Vec::new(),
+            term_states: boundary::TermStates::view(&sealed.term_states),
+            // A memo of the latest expansion's macro stack, which holds counted references.
+            macro_stacks: Default::default(),
+            unfold_failure: sealed.unfold_failure.clone(),
+            fresh_marks: Vec::new(),
+            message_scope: None,
+            formatting_message: sealed.formatting_message,
+            thrown_environment: None,
+            forward_depth: sealed.forward_depth,
+            forwarded_parser_entries: Vec::new(),
+            applied_parser_effects: sealed.applied_parser_effects.clone(),
+            lean_commands: sealed.lean_commands,
+            forwarding_parser_entries: sealed.forwarding_parser_entries,
+            file_setup: sealed.file_setup.clone(),
+            options_memo: FxHashMap::default(),
+            native_lib: sealed.native_lib.clone(),
+            native_stale: sealed.native_stale.clone(),
+            pending_inits: sealed.pending_inits.clone(),
+            imported_regular_inits: sealed.imported_regular_inits.clone(),
+            imported_regular_inits_ready: sealed.imported_regular_inits_ready,
+            imported_fns_len: sealed.imported_fns_len,
+            pending_at_start: sealed.pending_at_start,
+            frame_options: Vec::new(),
+            keyed_configs: FxHashMap::default(),
+            section_vars: None,
+            outer_scopes: None,
+            scope_frame: None,
+            macro_methods: sealed_obj(&sealed.macro_methods),
+            expanded_macro_decls: Vec::new(),
+            parsing: parser::Parsing::view(&sealed.parsing),
+            lean_parsers: crate::shared::AppendVec::view(&sealed.lean_parsers),
+        }
+    }
+}
+
 
 pub fn begin_learning() {
     if let Some(mut meta) = Meta::<crate::meta::Meta>::enter_alone() { meta.rt.begin_learning(); }

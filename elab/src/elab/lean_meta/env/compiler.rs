@@ -112,6 +112,36 @@ impl Entries {
         std::mem::forget((old_arrays, old_by_mod, old_memo));
     }
 
+    /// The entries as sealed. The stamped caches start empty: their stamps hold the publisher's identities.
+    #[allow(dead_code)]
+    pub(super) fn view(sealed: &'static Self) -> Self {
+        Self {
+            by_array: crate::shared::LaneMap::view(&sealed.by_array),
+            mod_key: None,
+            arrays: Vec::new(),
+            by_mod: FxHashMap::default(),
+            imported_memo: CompilerMemo::default(),
+            base_ext: sealed.base_ext,
+            mono_ext: sealed.mono_ext,
+            spec_ext: sealed.spec_ext,
+            impure_sig_ext: sealed.impure_sig_ext,
+            ir_decl_map_ext: sealed.ir_decl_map_ext,
+            instance_pext: sealed.instance_pext,
+            trivial_struct_ext: sealed.trivial_struct_ext,
+            mono_type_ext: sealed.mono_type_ext,
+            // TODO(m2a-view): inherited by a lane; the stamps hold `Identity`s (a `Live` one an `rc::Weak`) and the
+            // cache `Obj`s, so these memo caches start empty here and refill on the first miss.
+            simp_decl_cache_key: None,
+            simp_decl_cache_stamp: None,
+            simp_decl_cache: hashbrown::HashTable::new(),
+            to_lcnf_flags_key: None,
+            to_lcnf_flags_stamp: None,
+            to_lcnf_flags_cache: FxHashMap::default(),
+            impl_by_cases_on_cache: sealed.impl_by_cases_on_cache.clone(),
+            csimp_ext: sealed.csimp_ext,
+        }
+    }
+
     pub(super) fn clear_module_cache(&mut self) {
         self.mod_key = None;
         self.arrays.clear();

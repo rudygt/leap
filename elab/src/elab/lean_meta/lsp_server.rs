@@ -191,6 +191,7 @@ pub(crate) fn collect_module_refs<C: Core>(rt: &mut Rt<H<C>>, doc: Ref<'_>) -> R
 /// Indexed once per worker on its first completion request, and again when the file's imports change, so qualified
 /// (`Nat.add_`) and dot (`n.su`) queries do O(1) prefix lookups instead of scanning all constants and calling `whnf`
 /// on every header declaration in interpreted Lean.
+#[derive(Clone)]
 pub(super) struct CompletionIndex {
     imports_end: usize,
     by_prefix: FxHashMap<Name, Vec<Name>>,

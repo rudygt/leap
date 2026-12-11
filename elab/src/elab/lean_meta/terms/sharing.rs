@@ -16,6 +16,7 @@ const INSERT: &str = "Std.DHashMap.Internal.Raw₀.insert._at_._private.Lean.Met
 const FIND: &str = "Std.DHashMap.Internal.Raw₀.Const.get?._at_._private.Lean.Meta.Sym.AlphaShareCommon.0.Lean.Meta.Sym.go.spec_1._redArg";
 const SET_INSERT: &str = "Lean.PersistentHashMap.insert._at_._private.Lean.Meta.Sym.AlphaShareCommon.0.Lean.Meta.Sym.save.spec_2._redArg";
 
+#[derive(Clone)]
 pub(super) struct Functions {
     hash: Fun<(E<'static>,), u64>,
     dummy: Fun<(), Obj<lean::Expr>>,

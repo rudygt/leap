@@ -61,6 +61,13 @@ impl<K: Copy + Eq + std::hash::Hash + 'static, V: Copy + 'static> SealedMap<K, V
         self.epoch = 0;
     }
 
+    /// The sealed map's layers, with its additions since its last seal as this map's inherited ones.
+    #[allow(dead_code)]
+    pub(super) fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.zygote.is_empty(), "a module's map over another's");
+        Self { base: sealed.base.clone(), layers: sealed.layers.clone(), zygote: sealed.own.clone(), own: FxHashMap::default(), epoch: 0 }
+    }
+
     /// At a new epoch's first write, the zygote seals the previous epochs' additions into a published layer, merging
     /// the layers no larger than it by rebuilding and retiring the merged ones.
     fn seal_epoch(&mut self) {

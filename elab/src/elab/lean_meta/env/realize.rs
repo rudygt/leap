@@ -445,6 +445,41 @@ impl Scopes {
         ));
     }
 
+    /// The realization scopes as sealed: the publisher's open contexts become this one's inherited ones.
+    #[allow(dead_code)]
+    pub(super) fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.zygote_contexts.is_empty(), "a module's realizations over another's");
+        // TODO(m2a-view): a lane inherits `base_contexts` and takes `contexts` as `zygote_contexts`, `Weak`s whose
+        // counts are the publisher's. Here they are dead `Weak`s at the same slots, so slot numbers stay the
+        // publisher's but no context of the publisher's is reachable through them.
+        let dead = |slots: &Vec<Weak<Context>>| slots.iter().map(|_| Weak::new()).collect();
+        Self {
+            base_contexts: dead(&sealed.base_contexts),
+            zygote_contexts: dead(&sealed.contexts),
+            kept: crate::shared::LaneMap::view(&sealed.kept),
+            contexts: Vec::new(),
+            free_contexts: Vec::new(),
+            expired: Default::default(),
+            retired: Default::default(),
+            imported: FxHashMap::default(),
+            // TODO(m2a-view): a lane inherits every import root; a `Counted` one is an `Rc` of the publisher's and is
+            // left out here, so its program imports again.
+            import_roots: sealed.import_roots.iter().filter_map(|(k, c)| match c {
+                CtxRef::Kept(c) => Some((k.clone(), CtxRef::Kept(c))),
+                CtxRef::Counted(_) => None,
+            }).collect(),
+            declared: FxHashMap::default(),
+            active: sealed.active,
+            invocation: sealed.invocation,
+            next_invocation: sealed.next_invocation,
+            objects: super::super::handles::Objects::view(&sealed.objects),
+            native_options: sealed.native_options.as_ref()
+                .map(|o| NativeOptions { source: super::sealed_state(&o.source), value: o.value }),
+            lookups: FxHashMap::default(),
+            queries: FxHashMap::default(),
+        }
+    }
+
     pub(super) fn objects_mut(&mut self) -> &mut super::super::handles::Objects { &mut self.objects }
     pub(super) fn retained_contexts(&self) -> usize {
         self.base_contexts.iter().chain(&self.zygote_contexts).chain(&self.contexts).filter(|c| c.strong_count() > 0).count()

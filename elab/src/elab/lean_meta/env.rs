@@ -1536,6 +1536,302 @@ pub struct Exts {
     live_epochs: std::rc::Rc<std::cell::RefCell<FxHashMap<usize, usize>>>,
 }
 
+// Views of sealed values: a module thread's extension states over the publisher's as sealed at a generation
+// (`crate::shared`'s views).
+
+/// Extension state `s` of a sealed value, which is persistent there: its clone writes no count.
+pub(super) fn sealed_state(s: &State) -> State {
+    let r = s.ref_handle();
+    assert!(r.is_scalar() || r.is_persistent(), "a counted extension state at the seal");
+    s.clone()
+}
+
+fn sealed_states<K: Clone + Eq + std::hash::Hash>(states: &FxHashMap<K, State>) -> FxHashMap<K, State> {
+    states.iter().map(|(k, s)| (k.clone(), sealed_state(s))).collect()
+}
+
+impl ModuleNames {
+    fn view(sealed: &'static Self) -> Self {
+        Self {
+            ids: crate::shared::LaneMap::view(&sealed.ids),
+            names: crate::shared::AppendVec::view(&sealed.names),
+            images: crate::shared::AppendVec::view(&sealed.images),
+        }
+    }
+}
+
+impl ExtNames {
+    /// The sealed names, with the publisher's names since its base as this one's inherited ones.
+    fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.zygote_names.is_empty(), "a module's extension names over another's");
+        Self {
+            base_ids: sealed.base_ids.clone(),
+            base_names: sealed.base_names.clone(),
+            zygote_ids: sealed.ids.clone(),
+            zygote_names: sealed.names.clone(),
+            ids: FxHashMap::default(),
+            names: Vec::new(),
+            epoch: 0,
+        }
+    }
+}
+
+impl IrOwners {
+    fn view(sealed: &'static Self) -> Self {
+        Self { owners: sealed::SealedMap::view(&sealed.owners), multi: crate::shared::AppendVec::view(&sealed.multi) }
+    }
+}
+
+impl ImportLayers {
+    fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.lane_nodes.is_empty() && sealed.lane_project.is_empty(), "a lane's import layers at the seal");
+        Self {
+            edges: sealed::SealedMap::view(&sealed.edges),
+            nodes: sealed.nodes.clone(),
+            project: sealed.project.clone(),
+            base_frozen: sealed.base_frozen,
+            zygote_nodes: crate::shared::AppendVec::view(&sealed.zygote_nodes),
+            zygote_project: crate::shared::AppendVec::view(&sealed.zygote_project),
+            frozen: sealed.frozen,
+            lane_nodes: Vec::new(),
+            lane_project: Vec::new(),
+        }
+    }
+}
+
+impl ScopedImports {
+    /// A copy of the sealed accumulator, whose states are persistent there.
+    fn view(sealed: &Self) -> Self {
+        Self {
+            descr: sealed_state(&sealed.descr),
+            template: sealed_state(&sealed.template),
+            insert: sealed.insert,
+            pure_closures: sealed.pure_closures,
+            states: sealed.states.iter().map(|(&k, (a, b))| (k, (sealed_state(a), sealed_state(b)))).collect(),
+            simp_inv1: sealed.simp_inv1.clone(),
+            finalized: sealed_states(&sealed.finalized),
+            published_layer: sealed.published_layer,
+            lifetime: sealed.lifetime.clone(),
+        }
+    }
+}
+
+impl Marks {
+    /// A copy that shares no count with `self`.
+    fn view(&self) -> Self {
+        Self { all: self.all, earliest: self.earliest, behind: self.behind.as_ref().map(|b| std::rc::Rc::new((**b).clone())) }
+    }
+}
+
+impl Exts {
+    /// The extension states of a module over the publisher's as sealed, as a forked lane's are after
+    /// [`Exts::layer_for_lane`].
+    #[allow(dead_code)]
+    pub(super) fn view(sealed: &'static Self) -> Self {
+        assert!(!sealed.lane_mode, "a module's extension states over another's");
+        assert!(
+            sealed.lane_source_map_states.is_empty() && sealed.lane_dependency_states.is_empty()
+                && sealed.lane_scoped_states.is_empty() && sealed.lane_simp_inv1.is_empty()
+                && sealed.lane_scoped_finalized.is_empty() && sealed.lane_published_layer.is_empty()
+                && sealed.lane_entry_keys.is_empty() && sealed.lane_entry_key_ids.is_empty()
+                && sealed.lane_entry_sources.is_empty() && sealed.lane_invalidated_deps.is_empty()
+                && sealed.lane_project_entry_keys.is_empty() && sealed.lane_lazy_values.is_empty(),
+            "a lane's import caches at the seal"
+        );
+        Self {
+            // TODO(m2a-view): a lane drops these two only when the zygote allocated them privately; here they are
+            // copied, as the publisher writes neither after the seal.
+            is_build_image: sealed.is_build_image.clone(),
+            ir_regions: sealed.ir_regions.clone(),
+            ir_decl_map_cache: None,
+            compiler_entries: compiler::Entries::view(&sealed.compiler_entries),
+            persistent_registry: None,
+            base: Default::default(),
+            realizations: realize::Scopes::view(&sealed.realizations),
+            import_roots: sealed.import_roots,
+            eval_scopes: sealed.eval_scopes,
+            eval_scoped: Default::default(),
+            resolved_ir: Default::default(),
+            frozen_lsp_versions: sealed.frozen_lsp_versions.clone(),
+            version_scopes: sealed.version_scopes.clone(),
+            version_records: sealed.version_records.iter().map(Marks::view).collect(),
+            record_takers: Default::default(),
+            dead_versions: Default::default(),
+            retired_objects: Default::default(),
+            headers: Default::default(),
+            imported_modules: crate::shared::LaneMap::view(&sealed.imported_modules),
+            build_data: crate::shared::LaneMap::view(&sealed.build_data),
+            extra_owners: Default::default(),
+            ir_owners: IrOwners::view(&sealed.ir_owners),
+            build_ir_cache: Default::default(),
+            owners_revision: sealed.owners_revision,
+            module_idx_memo: None,
+            ir_states: Default::default(),
+            ir_sources: None,
+            server_states: Default::default(),
+            server_images: Default::default(),
+            ordered_entries: Default::default(),
+            // TODO(m2a-view): inherited by a lane; a `LastingArray` holds counted references, so this cache of the
+            // empty entry table starts empty here and `OrderedEntries::empty_in_view` makes it again.
+            empty_import_entries: None,
+            versions: sealed.versions.clone(),
+            free_versions: Default::default(),
+            empty_version: Default::default(),
+            checked_extensions: sealed.checked_extensions.clone(),
+            checked_views: Default::default(),
+            import_states: Default::default(),
+            import_built: None,
+            envs: Default::default(),
+            diagnostic_env: None,
+            scope_log: Default::default(),
+            scope_seen: Default::default(),
+            pinned_catch_ups: Default::default(),
+            version_undo: Default::default(),
+            epochs: epochs::EpochTree::view(&sealed.epochs),
+            current_epoch: sealed.current_epoch,
+            forwarded_prefix: sealed.forwarded_prefix,
+            forwarded_exts: sealed.forwarded_exts.as_ref().map(sealed_state),
+            added_at: BoundConstants {
+                map: crate::shared::FrozenMap::view(&sealed.added_at.map),
+                log: crate::shared::AppendVec::view(&sealed.added_at.log),
+                seen_by: sealed.added_at.seen_by,
+                ..Default::default()
+            },
+            retired_forms: crate::shared::LaneMap::view(&sealed.retired_forms),
+            last_binding_id: sealed.last_binding_id,
+            frames_epoch: sealed.frames_epoch,
+            consts: Default::default(),
+            realized_view: None,
+            find_memo: Default::default(),
+            imported_consts: crate::shared::LaneMap::view(&sealed.imported_consts),
+            preliminary_consts: Default::default(),
+            public_axioms: Default::default(),
+            module_indices: sealed.module_indices.clone(),
+            module_names: ModuleNames::view(&sealed.module_names),
+            imports: ImportLayers::view(&sealed.imports),
+            import_plan: sealed.import_plan.clone(),
+            // TODO(m2a-view): inherited by a lane; the shared paths hold `Obj`s and `Identity`s with no checked copy,
+            // so a module that shares paths starts with none of the publisher's.
+            imported_paths: sealed.imported_paths.as_ref().map(|_| Default::default()),
+            dependency_layer: sealed.dependency_layer,
+            layers_ready: sealed.layers_ready,
+            main_module: sealed.main_module,
+            order: sealed.order.clone(),
+            imported_order: None,
+            scoped_dependency_layer: sealed.scoped_dependency_layer,
+            scoped_entries_layer: sealed.scoped_entries_layer,
+            scoped_imports: sealed.scoped_imports.iter().map(|(&k, s)| (k, ScopedImports::view(s))).collect(),
+            scoped_descrs: None,
+            dependency_states: sealed_states(&sealed.dependency_states),
+            source_map_states: sealed_states(&sealed.source_map_states),
+            lane_source_map_states: Default::default(),
+            lane_mode: true,
+            lane_ignore_zygote_deps: sealed.lane_ignore_zygote_deps,
+            lane_invalidated_deps: Default::default(),
+            lane_dependency_states: Default::default(),
+            lane_scoped_states: Default::default(),
+            lane_simp_inv1: Default::default(),
+            lane_scoped_finalized: Default::default(),
+            lane_published_layer: Default::default(),
+            lane_entry_keys: Default::default(),
+            lane_entry_key_ids: Default::default(),
+            lane_entry_sources: Vec::new(),
+            lane_project_entry_keys: Default::default(),
+            imported_states: Default::default(),
+            module_constant_map: None,
+            imported_constant_map: None,
+            imported_const2modidx: None,
+            async_views: Vec::new(),
+            async_cache: Default::default(),
+            entry_keys: sealed.entry_keys.clone(),
+            entry_key_ids: sealed.entry_key_ids.clone(),
+            entry_sources: sealed.entry_sources.clone(),
+            project_entry_keys: sealed.project_entry_keys.clone(),
+            class_extension: sealed.class_extension,
+            congr_kinds_ext: sealed.congr_kinds_ext,
+            persistent_ext_names: Default::default(),
+            image_entry_tables: sealed.image_entry_tables.clone(),
+            module_data_views: crate::shared::FrozenVec::view(&sealed.module_data_views),
+            module_data_objects: sealed.module_data_objects.clone(),
+            lazy_values: sealed.lazy_values,
+            lazy_type_handles: Default::default(),
+            lane_lazy_values: Default::default(),
+            lazy_tries: super::simp::trie::lazy::LazyTries::view(&sealed.lazy_tries),
+            library_search: None,
+            initial: Default::default(),
+            replay_local: Default::default(),
+            excluded: sealed.excluded,
+            record_module: sealed.record_module.clone(),
+            visible: sealed.visible.clone(),
+            module_error: sealed.module_error.clone(),
+            project: sealed.project.clone(),
+            carried: Default::default(),
+            forwarded: Vec::new(),
+            ext_names: ExtNames::view(&sealed.ext_names),
+            module_entries: crate::shared::LaneMap::view(&sealed.module_entries),
+            pending_module_entries: crate::shared::LaneMap::view(&sealed.pending_module_entries),
+            build_has_regular_init: crate::shared::LaneMap::view(&sealed.build_has_regular_init),
+            entries_revision: sealed.entries_revision,
+            project_ext_index: None,
+            cached_parser_decodes: crate::shared::LaneMap::view(&sealed.cached_parser_decodes),
+            zygote_parser_decode: None,
+            warmed_parser_images: Default::default(),
+            unwarmable_parser_images: sealed.unwarmable_parser_images.clone(),
+            empty_import_states: crate::shared::LaneMap::view(&sealed.empty_import_states),
+            parser_ext_idx: sealed.parser_ext_idx,
+            ir_decl_map_ext_idx: sealed.ir_decl_map_ext_idx,
+            regular_init_ext_idx: sealed.regular_init_ext_idx,
+            not_regular_init_key: None,
+            not_regular_init: Default::default(),
+            ext_record_buckets: Default::default(),
+            decl_entries_mod: None,
+            decl_entries_cache: Default::default(),
+            compiler_entries_mod: None,
+            compiler_entries_cache: Default::default(),
+            simple_scoped_decode: sealed.simple_scoped_decode,
+            keyed_decls_decode_fn: sealed.keyed_decls_decode_fn,
+            keyed_decls_add_fn: sealed.keyed_decls_add_fn,
+            cached_keyed_decodes: crate::shared::LaneMap::view(&sealed.cached_keyed_decodes),
+            warmed_keyed_images: Default::default(),
+            unwarmable_keyed_images: sealed.unwarmable_keyed_images.clone(),
+            simp_add_fn: sealed.simp_add_fn,
+            inst_add_fn: sealed.inst_add_fn,
+            unmodified_export_empty: sealed.unmodified_export_empty.clone(),
+            warmed_unmodified_pexts: sealed.warmed_unmodified_pexts,
+            is_artifact_module: sealed.is_artifact_module.clone(),
+            name_cache_anchor: None,
+            name_cache_len: sealed.name_cache_len,
+            image_by_name: crate::shared::LaneMap::view(&sealed.image_by_name),
+            module_id_by_name: crate::shared::LaneMap::view(&sealed.module_id_by_name),
+            module_cold_entries: crate::shared::LaneMap::view(&sealed.module_cold_entries),
+            pending_module_cold_entries: crate::shared::LaneMap::view(&sealed.pending_module_cold_entries),
+            module_ir_entries: crate::shared::LaneMap::view(&sealed.module_ir_entries),
+            pending_module_ir: crate::shared::LaneMap::view(&sealed.pending_module_ir),
+            pending_module_ir_unknown: sealed.pending_module_ir_unknown.clone(),
+            resolved_ir_unknown: Default::default(),
+            mapped_build_regions: crate::shared::AppendVec::view(&sealed.mapped_build_regions),
+            module_entries_content: crate::shared::LaneMap::view(&sealed.module_entries_content),
+            entries_layer: sealed.entries_layer,
+            decoded: None,
+            record_entries: Default::default(),
+            registries: Default::default(),
+            applied: Default::default(),
+            found: Default::default(),
+            checked_env: None,
+            record_layers: Default::default(),
+            last_record_layer: sealed.last_record_layer,
+            settled_record_layer: sealed.settled_record_layer,
+            layered_bases: Default::default(),
+            retired: Vec::new(),
+            retired_revision: sealed.retired_revision,
+            retired_views: Default::default(),
+            discarded: Default::default(),
+            live_epochs: Default::default(),
+        }
+    }
+}
+
+
 impl Exts {
     fn intern_module(&mut self, name: &str) -> ModuleId {
         if let Some(&id) = self.module_names.ids.get(name) { return id; }

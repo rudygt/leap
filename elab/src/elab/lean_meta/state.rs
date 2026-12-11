@@ -732,6 +732,13 @@ impl<C: Core> Sync<C> {
         std::mem::forget(old);
     }
 
+    /// The sealed context's counters, with no synchronized context of the publisher's declarations.
+    #[allow(dead_code)]
+    pub fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.runs.is_empty(), "a native simp run at the seal");
+        Sync { seq: sealed.seq, depth: sealed.depth, ..Sync::new(sealed.f) }
+    }
+
     /// Forget everything of the declaration.
     pub fn end_declaration(&mut self) {
         debug_assert!(self.runs.is_empty(), "a native simp run's callback context outlives its run");

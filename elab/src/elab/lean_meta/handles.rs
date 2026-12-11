@@ -381,6 +381,81 @@ impl Handles {
         self.reseat_for_layer();
     }
 
+    /// The sealed lasting handles as layers, with no handle or variable of a declaration.
+    #[allow(dead_code)]
+    pub(super) fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.local.is_empty() && sealed.local_lv.is_empty() && sealed.local_slots.is_empty() && sealed.local_entries.is_empty(),
+            "a declaration's handles at the seal");
+        assert!(sealed.conv.is_empty() && sealed.conv_held.is_empty() && sealed.alpha_shared.is_empty(), "a declaration's conversions at the seal");
+        assert!(sealed.fvar_name.is_empty() && sealed.fvar_of.is_empty() && sealed.fvar_alts.is_empty() && sealed.fvar_decl.is_empty()
+            && sealed.mvar_name.is_empty() && sealed.lmvar_name.is_empty(), "a declaration's variable names at the seal");
+        let names = &sealed.metavariable_names;
+        assert!(names.exprs.is_empty() && names.levels.is_empty() && names.retired_exprs.is_empty() && names.retired_levels.is_empty()
+            && names.history.len() == 0, "a declaration's metavariable names at the seal");
+        assert!(sealed.term_mvars.is_empty() && sealed.level_seen.is_none() && sealed.scoped_aliases.is_none()
+            && sealed.named_levels.log.is_empty() && sealed.named_levels.seen.is_empty(), "a declaration's term caches at the seal");
+        Self {
+            // TODO(m2a-view): one handle table per thread needs an owner of its own; the lane keeps the publisher's.
+            owner: sealed.owner,
+            retained_lmvars: sealed.retained_lmvars.clone(),
+            durable: persistent::Persistent::view(&sealed.durable),
+            local_durable: Default::default(),
+            images: images::ImageRanges::view(&sealed.images),
+            applications: FxHashMap::default(),
+            lasting: crate::shared::FrozenMap::view(&sealed.lasting),
+            local: FxHashMap::default(),
+            term_front: TermFront::default(),
+            lasting_lv: crate::shared::FrozenMap::view(&sealed.lasting_lv),
+            local_lv: FxHashMap::default(),
+            lists: crate::shared::FrozenMap::view(&sealed.lists),
+            lits: crate::shared::FrozenMap::view(&sealed.lits),
+            expr_data_cache: sealed.expr_data_cache.clone(),
+            level_data_cache: sealed.level_data_cache.clone(),
+            name_hash_cache: sealed.name_hash_cache.clone(),
+            conv: FxHashMap::default(),
+            conv_held: Vec::new(),
+            conv_collected: sealed.conv_collected,
+            conv_reclaimed: sealed.conv_reclaimed,
+            alpha_shared: FxHashMap::default(),
+            slots: crate::shared::FrozenVec::view(&sealed.slots),
+            // TODO(m2a-view): the publisher's base entries, which a lane reads in place and copies on write
+            // (`entry`, `entry_mut`), cannot be copied; this needs a borrowed `&'static [Option<ExternalEntry>]`.
+            entries: Vec::new(),
+            lane_mode: true,
+            zygote_epoch: sealed.zygote_epoch,
+            pub_entries: sealed.pub_entries.clone(),
+            lane_entries: sealed.lane_entries.iter().map(|(&k, v)| (k, v.as_ref().map(ExternalEntry::clone_for_lane))).collect(),
+            frozen_entries: sealed.frozen_entries,
+            free_lasting_slots: Vec::new(),
+            retired: Vec::new(),
+            retired_live: sealed.retired_live,
+            local_slots: Vec::new(),
+            local_entries: Vec::new(),
+            free_slots: Vec::new(),
+            until_collection: sealed.until_collection,
+            generated_names: sealed.generated_names.clone(),
+            generated_prefixes: sealed.generated_prefixes,
+            fvar_name: FxHashMap::default(),
+            fvar_of: NameMap::default(),
+            known_only: sealed.known_only,
+            fvar_alts: NameMap::default(),
+            alts_generation: sealed.alts_generation,
+            fvar_decl: FxHashMap::default(),
+            mvar_name: FxHashMap::default(),
+            metavariable_names: MetavariableNames::default(),
+            rebound_names: sealed.rebound_names,
+            term_mvars: FxHashMap::default(),
+            level_seen: None,
+            scoped_aliases: None,
+            lean_assigned_values: sealed.lean_assigned_values,
+            lmvar_name: FxHashMap::default(),
+            named_levels: NamedLevels::default(),
+            expr_ctor: sealed.expr_ctor,
+            level_ctor: sealed.level_ctor,
+            level_data_fn: sealed.level_data_fn,
+        }
+    }
+
     fn reseat_for_layer(&mut self) {
         let old_ld = std::mem::take(&mut self.local_durable);
         let old_apps = std::mem::take(&mut self.applications);
