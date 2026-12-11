@@ -1,6 +1,5 @@
 //! Mimalloc tuning, a heap of its own for each tier of a lanes build, and page collection.
 
-<<<<<<< HEAD
 extern crate libmimalloc_sys;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,11 +41,7 @@ pub(crate) struct WwSummary {
     pub(crate) rearm_overflow: bool,
 }
 
-// SAFETY: these functions are defined by `allocator.c`, `write_watch.c`, and `libmimalloc-sys`.
-=======
-// SAFETY: `leap_configure_build_allocator`, `leap_allocator_after_fork`, `mi_collect`, `leap_profile_after_fork`
-// and `leap_profile_flush` take no pointers and are defined by `allocator.c`, `libmimalloc-sys` and `profile.c`.
->>>>>>> origin/main
+// SAFETY: these functions are defined by `allocator.c`, `write_watch.c`, `profile.c`, and `libmimalloc-sys`.
 unsafe extern "C" {
     safe fn leap_configure_build_allocator();
     safe fn leap_allocator_prepare_private_heap();
