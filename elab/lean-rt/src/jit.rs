@@ -2092,8 +2092,11 @@ impl<H: Host> Rt<H> {
         };
         let f = self.fun_id_of(decl_name);
         let fun = &self.fns[f as usize];
-        if fun.host || !matches!(fun.kind, crate::interp::Kind::Ir) || fun.native.is_some() { return false; }
         let bound = fun.head.as_ref().is_some_and(|h| h.source_addr() == addr);
+        // A declaration this runtime has not bound is a function of no kind here yet (`Missing`) until a process's
+        // resolution adds it; any other kind (a primitive, a host replacement) runs in place of its IR.
+        let runs_ir = if bound { matches!(fun.kind, crate::interp::Kind::Ir) } else { matches!(fun.kind, crate::interp::Kind::Missing | crate::interp::Kind::Ir) };
+        if fun.host || !runs_ir || fun.native.is_some() { return false; }
         let prog: &'static Prog = if bound { self.code_for_jit(f) } else { self.prog_of_decl(f, decl) };
         if prog.np == 0 { return false; }
         if self.native.is_none() {
