@@ -640,7 +640,7 @@ impl<C: Core> Host for MetaHost<C> {
         if rt.host.has_elab() {
             let isolated = rt.host.tasks.iter().any(|t| t.as_ref().is_some_and(|(_, _, _, hb)| hb.is_some()));
             if !isolated && rt.host.in_frontend_linters == 0 {
-                compile_job::on_heartbeat_read(rt);
+                compile_job::on_heartbeat_set(rt);
             }
             rt.elab().m.io_set_heartbeats(n);
         } else {

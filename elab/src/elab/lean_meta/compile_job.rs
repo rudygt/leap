@@ -206,7 +206,8 @@ pub(crate) struct Done {
 /// and avoids re-walking unchanged subgraphs on later jobs.
 #[derive(Default)]
 pub(crate) struct WorkerTransport {
-    known_addrs: FxHashSet<usize>,
+    known_impure: FxHashSet<usize>,
+    known_pure: FxHashSet<usize>,
     pinned_roots: Vec<Obj>,
 }
 
@@ -335,8 +336,12 @@ struct Queue {
     commit_epoch: u64,
     /// Latest committed state per extension index, for re-applying after `restore_environment`.
     committed_states: FxHashMap<usize, CommittedState>,
-    /// Incremental replay memo: maps previously transported worker object addresses to their command-thread `Obj`s.
+    /// Incremental replay memo: maps previously transported impure worker object addresses to their command-thread `Obj`s.
     replayed: FxHashMap<usize, Obj>,
+    /// Prior-command worker heartbeat charges deferred from mid-command commits until the next top-level command
+    /// boundary (`at_command` / `flush` / `on_heartbeat_set`), so a later command's live Lean `Core.Context` never
+    /// sees a mid-command counter jump.
+    deferred_prior_hb: Vec<(crate::meta::CompileHeartbeats, (u64, u64))>,
     command: usize,
     cmd_line: usize,
     cmd_kind: Option<String>,
@@ -834,16 +839,26 @@ pub(in crate::elab::lean_meta) fn has_same_command_pending() -> bool {
     })
 }
 
-/// Before Lean code reads `IO.getNumHeartbeats` or snapshots `Leap.initHeartbeats` into an immutable `Core.Context`:
-/// commit pending worker jobs so the observed counter and `Core.Context.initHeartbeats` agree regardless of when
-/// background compiles finish.
+fn drain_deferred_prior_hb(m: &mut NativeMeta) {
+    let charges = QUEUE.with(|q| std::mem::take(&mut q.borrow_mut().deferred_prior_hb));
+    for (charge, from) in charges {
+        m.charge_compile_heartbeats(charge, from, false);
+    }
+}
+
+/// Before Lean code reads `IO.getNumHeartbeats`: flush only when a custom compiler pass is active (`read_wait_all`)
+/// or a pending job belongs to the running command itself. Prior-command standard compiles do not block the next
+/// command's `Command.liftCoreM` / `withCurrHeartbeats` / `SynthInstance.main` reads; their heartbeats are enforced
+/// on the worker against their own originating command's budget and folded at top-level command boundaries.
 pub(in crate::elab::lean_meta) fn on_heartbeat_read<C: Core>(rt: &mut Rt<MetaHost<C>>) {
     if env::in_swapped_env(rt) || rt.host.in_frontend_linters > 0 || !rt.host.tasks.is_empty() {
         return;
     }
     let should_wait = QUEUE.with(|q| {
         let q = q.borrow();
-        !q.pending.is_empty() && !q.committing
+        !q.pending.is_empty()
+            && !q.committing
+            && (q.read_wait_all || q.pending.iter().any(|p| p.command == q.command))
     });
     if !should_wait {
         return;
@@ -859,6 +874,34 @@ pub(in crate::elab::lean_meta) fn on_heartbeat_read<C: Core>(rt: &mut Rt<MetaHos
             q.deferred_error = Some(t);
         }
     });
+}
+
+/// Before Lean code explicitly resets the counter via `IO.setNumHeartbeats`: commit all pending worker jobs and
+/// drain any deferred prior-command charges so they do not apply after the explicit reset.
+pub(in crate::elab::lean_meta) fn on_heartbeat_set<C: Core>(rt: &mut Rt<MetaHost<C>>) {
+    if env::in_swapped_env(rt) || rt.host.in_frontend_linters > 0 || !rt.host.tasks.is_empty() {
+        return;
+    }
+    let should_wait = QUEUE.with(|q| {
+        let q = q.borrow();
+        !q.pending.is_empty() && !q.committing
+    });
+    if should_wait {
+        let t0 = Instant::now();
+        let r = commit_states(rt, true);
+        let dt = t0.elapsed().as_secs_f64();
+        QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            q.hb_waits.0 += 1;
+            q.hb_waits.1 += dt;
+            if let Err(Trap(t)) = r && q.deferred_error.is_none() {
+                q.deferred_error = Some(t);
+            }
+        });
+    }
+    if let Some(elab) = (rt.elab() as &mut dyn std::any::Any).downcast_mut::<Elab<NativeMeta>>() {
+        drain_deferred_prior_hb(&mut elab.m);
+    }
 }
 
 /// Stop the queue and drop any remaining pending jobs after a fatal worker or commit failure so subsequent commands
@@ -1171,7 +1214,12 @@ fn commit_staged<C: Core>(
         if let Some(mark) = hb_mark.take() {
             elab.m.import_work_end(mark);
         }
-        elab.m.charge_compile_heartbeats(done.heartbeats, p.hb_from, p.command == current_command);
+        let same_cmd = p.command == current_command;
+        if same_cmd || QUEUE.with(|q| q.borrow().read_wait_all) {
+            elab.m.charge_compile_heartbeats(done.heartbeats, p.hb_from, same_cmd);
+        } else {
+            QUEUE.with(|q| q.borrow_mut().deferred_prior_hb.push((done.heartbeats, p.hb_from)));
+        }
     }
     Ok(Taken {
         had_records,
@@ -1201,6 +1249,7 @@ pub(crate) fn at_command(e: &mut Elab<NativeMeta>, k: usize) -> R<()> {
     } else {
         Ok(())
     };
+    drain_deferred_prior_hb(&mut e.m);
     let taken_res = take_with_mode(e, false);
     deferred?;
     commit_res?;
@@ -1217,6 +1266,7 @@ pub(crate) fn flush(e: &mut Elab<NativeMeta>) -> R<()> {
     } else {
         Ok(())
     };
+    drain_deferred_prior_hb(&mut e.m);
     let taken_res = take_with_mode(e, false);
     deferred?;
     commit_res?;
@@ -1509,7 +1559,7 @@ impl Elab<NativeMeta> {
         // A closure of a function this runtime added means nothing in the command thread's.
         let local: FxHashSet<u32> = (rt.imported_function_count() as u32..rt.fns.len() as u32).collect();
         let refs: Vec<_> = roots.iter().map(Obj::borrow).collect();
-        let graph = match BranchLeanGraph::capture_incremental(rt, &refs, &local, &mut transport.known_addrs) {
+        let graph = match BranchLeanGraph::capture_incremental(rt, &refs, &local, &mut transport.known_impure, &mut transport.known_pure) {
             Ok(graph) => graph,
             Err(e) => {
                 let names = env::extension_names(rt).map_err(|Trap(t)| t)?;
@@ -1778,7 +1828,8 @@ mod tests {
             layer.rt.with_test_elab(&mut el, |rt| {
                 let local_fid = rt.imported_function_count() as u32;
                 let local = FxHashSet::from_iter([local_fid]);
-                let mut known = FxHashSet::default();
+                let mut known_impure = FxHashSet::default();
+                let mut known_pure = FxHashSet::default();
 
                 // Case 1: post-import closure without an Expr capture.
                 let plain = Obj::closure_of(local_fid, 2, vec![Obj::scalar(7)]);
@@ -1786,8 +1837,8 @@ mod tests {
                     .err()
                     .expect("plain post-import closure must be refused");
                 assert!(err_plain.contains("closure"), "unexpected error: {err_plain}");
-                assert!(BranchLeanGraph::capture_incremental(rt, &[plain.borrow()], &local, &mut known).is_err());
-                assert!(known.is_empty(), "failed incremental capture must not record known addresses");
+                assert!(BranchLeanGraph::capture_incremental(rt, &[plain.borrow()], &local, &mut known_impure, &mut known_pure).is_err());
+                assert!(known_impure.is_empty() && known_pure.is_empty(), "failed incremental capture must not record known addresses");
 
                 // Case 2: post-import closure capturing a runtime Expr handle.
                 let prop = rt.elab().m.st().prop();
@@ -1797,8 +1848,8 @@ mod tests {
                     .err()
                     .expect("Expr-capturing post-import closure must be refused");
                 assert!(err_expr.contains("closure"), "unexpected error: {err_expr}");
-                assert!(BranchLeanGraph::capture_incremental(rt, &[with_expr.borrow()], &local, &mut known).is_err());
-                assert!(known.is_empty(), "failed incremental capture must not record known addresses");
+                assert!(BranchLeanGraph::capture_incremental(rt, &[with_expr.borrow()], &local, &mut known_impure, &mut known_pure).is_err());
+                assert!(known_impure.is_empty() && known_pure.is_empty(), "failed incremental capture must not record known addresses");
             });
         }).unwrap().join().unwrap();
     }

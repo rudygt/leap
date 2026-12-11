@@ -134,7 +134,7 @@ impl Seed {
             phases.push((name, (now.0 - at.0).as_secs_f64(), now.1 - at.1));
             at = now;
         };
-        let mut m = crate::load_with_artifacts(self.snap.to_str().ok_or("a snapshot path in UTF-8")?, &self.set_artifacts);
+        let mut m = crate::load_for_compile_worker(self.snap.to_str().ok_or("a snapshot path in UTF-8")?, &self.set_artifacts);
         phase("native environment", &mut phases);
         // The set's renames, interned before the module views as the build interns them: the views' cache names the
         // names that follow them.
@@ -154,8 +154,6 @@ impl Seed {
             modules.add_module(name, &imports, self.module_flags[k]);
         }
         m.modules = Some(modules);
-        m.info.cache_views(&self.snap);
-        m.info.plan_views(m.modules.as_ref().expect("the build's modules"), std::iter::once(self.k as u32));
         m.modules.as_mut().expect("the build's modules").clear_closures();
         phase("module views", &mut phases);
         let mut e = crate::elab::Elab::new(m);

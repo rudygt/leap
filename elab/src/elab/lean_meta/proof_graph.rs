@@ -28,21 +28,35 @@ impl BranchLeanGraph {
         super::env::with_proof_objects(rt, |rt, objects| Self::capture_indexed(rt, objects, roots, refused_functions, None))
     }
 
-    /// Capture `roots` incrementally for a persistent worker: any node whose address is already in `known_addrs`
-    /// (kept alive by the worker's pinned prior roots and already replayed on the receiver) stops the walk at the
-    /// boundary. On success, all newly visited addresses are added to `known_addrs`.
-    pub(super) fn capture_incremental<C: Core>(rt: &mut Rt<MetaHost<C>>, roots: &[Ref<'_>], refused_functions: &FxHashSet<u32>,
-        known_addrs: &mut FxHashSet<usize>) -> Result<Self, String> {
-        super::env::with_proof_objects(rt, |rt, objects| Self::capture_indexed(rt, objects, roots, refused_functions, Some(known_addrs)))
+    /// Capture `roots` incrementally for a persistent worker:
+    /// - `known_impure` holds previously transported impure nodes (already in the receiver's `replayed` memo).
+    /// - `known_pure` holds previously transported pure boundary roots (zero handles, already MT-marked & pinned),
+    ///   which both `capture` and `remap` share directly by pointer without storing interior pure AST nodes.
+    pub(super) fn capture_incremental<C: Core>(
+        rt: &mut Rt<MetaHost<C>>,
+        roots: &[Ref<'_>],
+        refused_functions: &FxHashSet<u32>,
+        known_impure: &mut FxHashSet<usize>,
+        known_pure: &mut FxHashSet<usize>,
+    ) -> Result<Self, String> {
+        super::env::with_proof_objects(rt, |rt, objects| {
+            Self::capture_indexed(rt, objects, roots, refused_functions, Some((known_impure, known_pure)))
+        })
     }
 
-    fn capture_indexed<'a, C: Core>(rt: &mut Rt<MetaHost<C>>, objects: &mut handles::Objects,
-        roots: &[Ref<'a>], refused_functions: &FxHashSet<u32>, known_addrs: Option<&mut FxHashSet<usize>>) -> Result<Self, String> {
+    fn capture_indexed<'a, C: Core>(
+        rt: &mut Rt<MetaHost<C>>,
+        objects: &mut handles::Objects,
+        roots: &[Ref<'a>],
+        refused_functions: &FxHashSet<u32>,
+        known: Option<(&mut FxHashSet<usize>, &mut FxHashSet<usize>)>,
+    ) -> Result<Self, String> {
         let mut seen = FxHashSet::default();
         let mut impure = FxHashSet::default();
         let mut image_roots = FxHashSet::default();
         let mut shared_roots = FxHashSet::default();
         let mut prior_roots = FxHashSet::default();
+        let mut new_pure_boundaries: Vec<usize> = Vec::new();
         let mut pending: Vec<(Ref<'a>, bool)> = roots.iter().map(|&o| (o, false)).collect();
         let mut handles = Vec::new();
         let mut refusals = FxHashSet::default();
@@ -51,14 +65,27 @@ impl BranchLeanGraph {
             if o.is_scalar() { continue; }
             let kind = o.object_kind();
             if ready {
-                if matches!(kind, ObjKind::Closure | ObjKind::External | ObjKind::Ref | ObjKind::Thunk | ObjKind::Task | ObjKind::Promise) {
+                let is_impure = matches!(
+                    kind,
+                    ObjKind::Closure | ObjKind::External | ObjKind::Ref | ObjKind::Thunk | ObjKind::Task | ObjKind::Promise
+                ) || o.children().any(|child| !child.is_scalar() && impure.contains(&child.addr()));
+                if is_impure {
                     impure.insert(o.addr());
-                    continue;
-                }
-                if o.children().any(|child| impure.contains(&child.addr())) {
-                    impure.insert(o.addr());
-                } else {
-                    objects.handoff_remember_pure(o);
+                    // Mark every direct pure child as a zero-copy boundary so `remap` stops here on the first job
+                    // and `known_pure` records only boundary roots rather than millions of interior pure AST nodes.
+                    if matches!(kind, ObjKind::Ctor(_) | ObjKind::Array | ObjKind::Closure) {
+                        for child in o.children() {
+                            if !child.is_scalar() {
+                                let ca = child.addr();
+                                if !impure.contains(&ca) && !image_roots.contains(&ca) {
+                                    objects.handoff_remember_pure(child);
+                                    if shared_roots.insert(ca) {
+                                        new_pure_boundaries.push(ca);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -71,11 +98,13 @@ impl BranchLeanGraph {
                 image_roots.insert(o.addr());
                 continue;
             }
-            if objects.handoff_is_pure(o) {
+            if objects.handoff_is_pure(o)
+                || known.as_ref().is_some_and(|(_, kp)| kp.contains(&o.addr()))
+            {
                 shared_roots.insert(o.addr());
                 continue;
             }
-            if known_addrs.as_deref().is_some_and(|known| known.contains(&o.addr())) {
+            if known.as_ref().is_some_and(|(ki, _)| ki.contains(&o.addr())) {
                 prior_roots.insert(o.addr());
                 impure.insert(o.addr());
                 continue;
@@ -118,14 +147,30 @@ impl BranchLeanGraph {
             reasons.sort();
             return Err(reasons.join(", "));
         }
+        for &r in roots {
+            if !r.is_scalar() {
+                let ra = r.addr();
+                if !impure.contains(&ra) && !image_roots.contains(&ra) {
+                    objects.handoff_remember_pure(r);
+                    if shared_roots.insert(ra) {
+                        new_pure_boundaries.push(ra);
+                    }
+                }
+            }
+        }
+        // Release the full `seen` table before `SendObjs` walks so peak transient hash-set RAM stays minimal.
+        drop(seen);
         let terms = BranchTerms::capture(rt.elab().m.st_ref(), &terms);
         let owned: Vec<Obj> = roots.iter().map(|&o| o.to_owned()).collect();
-        let roots = match known_addrs.as_deref() {
-            Some(known) => SendObjs::try_new_incremental(owned, &rt.host.im, known).map_err(str::to_string)?,
+        let roots = match known.as_ref() {
+            Some((ki, kp)) => SendObjs::try_new_incremental_with(owned, &rt.host.im, |addr| {
+                ki.contains(&addr) || kp.contains(&addr)
+            }).map_err(str::to_string)?,
             None => SendObjs::try_new(owned, &rt.host.im).map_err(str::to_string)?,
         };
-        if let Some(known) = known_addrs {
-            known.extend(seen);
+        if let Some((ki, kp)) = known {
+            ki.extend(impure.into_iter().filter(|a| !prior_roots.contains(a)));
+            kp.extend(new_pure_boundaries);
         }
         Ok(Self { roots, image_roots, shared_roots, prior_roots, handles, terms, imported_functions: rt.imported_function_count() })
     }

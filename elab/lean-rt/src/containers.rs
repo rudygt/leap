@@ -573,7 +573,7 @@ unsafe impl Send for SendObjs {}
 impl SendObjs {
     /// Verify `roots` are safe to move to another thread, mark every reachable object multi-threaded, and wrap them.
     pub fn try_new(roots: Vec<Obj>, images: &crate::images::Images) -> Result<Self, &'static str> {
-        Self::try_new_with_certified(roots, images, None)
+        Self::try_new_with_certified(roots, images, |_| false)
     }
 
     /// Like `try_new`, skipping subgraphs rooted at addresses in `certified` that were already validated, marked
@@ -583,13 +583,21 @@ impl SendObjs {
         images: &crate::images::Images,
         certified: &rustc_hash::FxHashSet<usize>,
     ) -> Result<Self, &'static str> {
-        Self::try_new_with_certified(roots, images, Some(certified))
+        Self::try_new_with_certified(roots, images, |addr| certified.contains(&addr))
+    }
+
+    pub fn try_new_incremental_with(
+        roots: Vec<Obj>,
+        images: &crate::images::Images,
+        certified: impl Fn(usize) -> bool,
+    ) -> Result<Self, &'static str> {
+        Self::try_new_with_certified(roots, images, certified)
     }
 
     fn try_new_with_certified(
         roots: Vec<Obj>,
         images: &crate::images::Images,
-        certified: Option<&rustc_hash::FxHashSet<usize>>,
+        certified: impl Fn(usize) -> bool,
     ) -> Result<Self, &'static str> {
         let mut ranges = Vec::new();
         images.mapped_ranges(&mut ranges);
@@ -608,7 +616,7 @@ impl SendObjs {
             if o.is_persistent() && in_image(addr) {
                 continue;
             }
-            if certified.is_some_and(|c| c.contains(&addr)) {
+            if certified(addr) {
                 continue;
             }
             if !seen.insert(addr) {
