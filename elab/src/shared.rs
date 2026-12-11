@@ -84,6 +84,7 @@ impl SharedStr {
 
     pub fn freeze(&mut self) {
         if let Self::Live(r) = self {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             let leaked: &'static str = Box::leak(Box::<str>::from(&**r));
             *self = Self::Frozen(leaked);
         }
@@ -616,6 +617,7 @@ impl<T: Clone + 'static> Default for AppendVec<T> {
 
 impl<T: Clone + 'static> From<Vec<T>> for AppendVec<T> {
     fn from(base: Vec<T>) -> Self {
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         Self { base: base.into(), chunks: ChunkDir::default(), tail: Vec::new().into() }
     }
 }
@@ -692,6 +694,7 @@ impl<T: Clone + 'static> AppendVec<T> {
 
     #[inline]
     pub fn push(&mut self, value: T) {
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         self.tail.push(value);
         if self.tail.len() == APPEND_CHUNK_LEN {
             let mut full = std::mem::take(&mut self.tail);
@@ -705,6 +708,7 @@ impl<T: Clone + 'static> AppendVec<T> {
     /// nested `Shared` elements inside each chunk at the end of the publish epoch.
     #[inline]
     pub fn push_nested(&mut self, value: T) {
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         self.tail.push(value);
         if self.tail.len() == APPEND_CHUNK_LEN {
             let full = std::mem::take(&mut self.tail);
@@ -1237,6 +1241,7 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
                 return old;
             }
             if in_zygote_mode() {
+                let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
                 let old = self.get_inherited(&key).cloned();
                 self.len += usize::from(old.is_none());
                 self.zyg_mut().insert(key, Some(value));
@@ -1258,6 +1263,7 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
                 return old;
             }
             if in_zygote_mode() {
+                let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
                 let old = self.get_inherited(key)?.clone();
                 // A new epoch's first write publishes the zygote's layer: the key is then in a lower one.
                 self.zyg_mut();
@@ -2035,6 +2041,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
     fn absorb_overlay_for_zygote(&mut self) {
         if let Some(ov) = self.overlay.take() {
             if !ov.is_empty() {
+                let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
                 let z = self.zyg_mut();
                 for (k, v) in ov.iter() {
                     z.insert(k.clone(), v.clone());
@@ -2047,6 +2054,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
     #[inline]
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         if in_zygote_mode() {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             self.absorb_overlay_for_zygote();
             let old = self.get_inherited(&key).cloned();
             self.zyg_mut().insert(key, Some(value));
@@ -2068,6 +2076,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
         Q: ToOwned<Owned = K>,
     {
         if in_zygote_mode() {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             self.absorb_overlay_for_zygote();
             let old = self.get_inherited(key)?.clone();
             // A new epoch's first write publishes the zygote's layer: the key is then in a lower one.
@@ -2115,6 +2124,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
         Q: ?Sized + std::hash::Hash + Eq,
     {
         if in_zygote_mode() {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             self.absorb_overlay_for_zygote();
             self.promote_stale_zygote();
             let seeded = if self.zygote.as_ref().is_some_and(|z| z.contains_key(key)) {
@@ -2151,6 +2161,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
     #[inline]
     pub fn entry_or_insert_with(&mut self, key: K, f: impl FnOnce() -> V) -> &mut V {
         if in_zygote_mode() {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             self.absorb_overlay_for_zygote();
             self.promote_stale_zygote();
             let mut f = Some(f);
@@ -2513,6 +2524,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, S: std::hash::BuildHasher + Defa
     fn absorb_overlay_for_zygote(&mut self) {
         if let Some(ov) = self.overlay.take() {
             if !ov.is_empty() {
+                let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
                 let z = self.zyg_mut();
                 for (k, &v) in ov.iter() {
                     z.insert(k.clone(), v);
@@ -2526,6 +2538,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, S: std::hash::BuildHasher + Defa
     pub fn insert(&mut self, key: K) -> bool {
         if self.contains(&key) { return false; }
         if in_zygote_mode() {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             self.absorb_overlay_for_zygote();
             self.zyg_mut().insert(key, true);
         } else {
@@ -2542,6 +2555,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, S: std::hash::BuildHasher + Defa
     {
         if !self.contains(key) { return false; }
         if in_zygote_mode() {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             self.absorb_overlay_for_zygote();
             // A new epoch's first write publishes the zygote's layer: the key is then in a lower one.
             self.zyg_mut();
@@ -2710,6 +2724,7 @@ impl<T: Clone + 'static> Clone for SparseOv<T> {
 impl<T: Clone + 'static> Default for SparseOv<T> {
     #[inline]
     fn default() -> Self {
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         Self {
             dirs: &[],
             open: Shared::from(rustc_hash::FxHashMap::default()),
@@ -2915,6 +2930,7 @@ impl<T: Clone + 'static> FrozenVec<T> {
     fn absorb_overlay_for_zygote(&mut self) {
         if let Some(ov) = self.overlay.take() {
             if !ov.is_empty() {
+                let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
                 let bl = self.base_len();
                 let tail_end = bl + self.zygote_tail.as_ref().map_or(0, AppendVec::len);
                 if self.len > tail_end {
@@ -2941,6 +2957,7 @@ impl<T: Clone + 'static> FrozenVec<T> {
     pub fn push_back(&mut self, value: T) {
         let i = self.len;
         if in_zygote_mode() {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             self.absorb_overlay_for_zygote();
             let bl = self.base_len();
             let tail = self.zygote_tail.get_or_insert_with(AppendVec::default);
@@ -2956,6 +2973,7 @@ impl<T: Clone + 'static> FrozenVec<T> {
     pub fn push_back_nested(&mut self, value: T) {
         let i = self.len;
         if in_zygote_mode() {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             self.absorb_overlay_for_zygote();
             let bl = self.base_len();
             let tail = self.zygote_tail.get_or_insert_with(AppendVec::default);
@@ -2981,6 +2999,7 @@ impl<T: Clone + 'static> FrozenVec<T> {
     pub fn get_mut(&mut self, i: usize) -> Option<&mut T> {
         if i >= self.len { return None; }
         if in_zygote_mode() {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             self.absorb_overlay_for_zygote();
             let bl = self.base_len();
             if i >= bl {

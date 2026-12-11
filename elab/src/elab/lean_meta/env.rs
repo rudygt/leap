@@ -164,11 +164,11 @@ impl ExtNames {
         if let Some(&id) = self.base_ids.get(name).or_else(|| self.zygote_ids.get(name)).or_else(|| self.ids.get(name)) {
             return id;
         }
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         if leap_sys::allocator::zygote_routing() {
             let cur = leap_sys::allocator::publish_epoch();
             if self.epoch < cur {
                 if self.ids.capacity() > 0 || self.names.capacity() > 0 {
-                    let _shared = leap_sys::allocator::enter_zygote_shared();
                     let fresh_ids = if self.ids.is_empty() { FxHashMap::default() } else { self.ids.clone() };
                     let fresh_names = if self.names.is_empty() { Vec::new() } else { self.names.clone() };
                     let old = (
@@ -403,6 +403,7 @@ impl IrOwners {
     }
 
     fn insert(&mut self, name: &str, id: ModuleId) {
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         self.ensure_epoch();
         let key = ir_name_key_str(name);
         let existing = self.get_raw(key);
@@ -445,6 +446,7 @@ impl IrOwners {
     /// Remove `id` from all entries in the mutable (zygote/pre-fork) layer when a stand-in replaces a module.
     fn remove_module(&mut self, id: ModuleId) {
         assert!(self.zygote.is_empty(), "removing module IR owners in a forked lane");
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         self.ensure_epoch();
         let blen = self.base_multi.len();
         let multi = &mut self.multi;
@@ -579,7 +581,15 @@ fn compact_entries(ext_names: &mut ExtNames, raw: Ref<'static>) -> ModuleEntryPa
     entries.sort_by_key(|&(ext_id, _)| ext_id);
     entries.dedup_by_key(|&mut (ext_id, _)| ext_id);
     entries.retain(|&(_, arr)| non_empty_array(arr));
-    entries.into_boxed_slice()
+    if entries.is_empty() {
+        return Box::new([]);
+    }
+    if leap_sys::allocator::zygote_routing() {
+        let _shared = leap_sys::allocator::enter_zygote_shared();
+        entries.as_slice().to_vec().into_boxed_slice()
+    } else {
+        entries.into_boxed_slice()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -9843,17 +9853,26 @@ fn install_pending_cold<C: Core>(
         if pending.exts.as_ref().is_some_and(Vec::is_empty) {
             rt.host.exts.module_cold_entries.insert(id, [Box::new([]), Box::new([]), Box::new([])]);
         } else {
-            let exts = pending.exts.map(|list| {
-                list.iter().map(|e| rt.host.exts.ext_names.intern(e)).collect::<Vec<_>>().into_boxed_slice()
-            });
-            rt.host.exts.pending_module_cold_entries.insert(id, StoredPendingIr {
-                path: pending.path,
-                offset: pending.offset,
-                len: pending.len,
-                hash: pending.hash,
-                immutable: pending.immutable,
-                exts,
-            });
+            let stored = {
+                let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+                let exts = pending.exts.map(|list| {
+                    list.iter().map(|e| rt.host.exts.ext_names.intern(e)).collect::<Vec<_>>().into_boxed_slice()
+                });
+                let path = if leap_sys::allocator::zygote_routing() {
+                    std::path::PathBuf::from(pending.path.as_os_str())
+                } else {
+                    pending.path
+                };
+                StoredPendingIr {
+                    path,
+                    offset: pending.offset,
+                    len: pending.len,
+                    hash: pending.hash,
+                    immutable: pending.immutable,
+                    exts,
+                }
+            };
+            rt.host.exts.pending_module_cold_entries.insert(id, stored);
         }
     } else if has_cold_split {
         // Artifact uses the cold-entries split and has zero cold entries: mark empty so cold queries never map `Section::Entries`.
@@ -9874,6 +9893,15 @@ pub fn install_pending_module_entries<C: Core>(
     super::drop_records(module);
     forget_record_entries(rt);
     rt.host.exts.module_entries.remove_own(&id);
+    let pending_entries = if leap_sys::allocator::zygote_routing() {
+        let _shared = leap_sys::allocator::enter_zygote_shared();
+        PendingModuleEntries {
+            path: std::path::PathBuf::from(pending_entries.path.as_os_str()),
+            ..pending_entries
+        }
+    } else {
+        pending_entries
+    };
     rt.host.exts.pending_module_entries.insert(id, pending_entries);
     rt.host.exts.build_has_regular_init.insert(id, true);
     install_pending_cold(rt, id, pending_cold, has_cold_split);
@@ -9896,9 +9924,18 @@ fn install_pending_ir<C: Core>(rt: &mut Rt<H<C>>, id: ModuleId, pending: Pending
     if pending.exts.as_ref().is_some_and(Vec::is_empty) {
         rt.host.exts.module_ir_entries.insert(id, Box::new([]));
     } else {
-        let exts = pending.exts.map(|list| {
-            list.iter().map(|e| rt.host.exts.ext_names.intern(e)).collect::<Vec<_>>().into_boxed_slice()
-        });
+        let (exts, path) = {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+            let exts = pending.exts.map(|list| {
+                list.iter().map(|e| rt.host.exts.ext_names.intern(e)).collect::<Vec<_>>().into_boxed_slice()
+            });
+            let path = if leap_sys::allocator::zygote_routing() {
+                std::path::PathBuf::from(pending.path.as_os_str())
+            } else {
+                pending.path
+            };
+            (exts, path)
+        };
         match pending.decls {
             Some(decls) => {
                 if !decls.is_empty() {
@@ -9909,11 +9946,12 @@ fn install_pending_ir<C: Core>(rt: &mut Rt<H<C>>, id: ModuleId, pending: Pending
                 }
             }
             None => {
+                let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
                 rt.host.exts.pending_module_ir_unknown.insert(id);
             }
         }
         rt.host.exts.pending_module_ir.insert(id, StoredPendingIr {
-            path: pending.path,
+            path,
             offset: pending.offset,
             len: pending.len,
             hash: pending.hash,
@@ -9976,6 +10014,7 @@ fn prepopulate_build_header_entries<C: Core>(rt: &mut Rt<H<C>>, module: &str, id
     rt.host.exts.image_by_name.insert(native, None);
     rt.host.exts.module_id_by_name.insert(native, id);
     let Some(is_module) = rt.elab().m.module_is_module(native) else { return };
+    let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
     let lean_name = super::syntax::lean_name_owned(&mut rt.host, native);
     for import_all in [false, true] {
         // Common effective import flags: `exported = true`, `meta = false`, `phases = IrPhases::All`, `has_data = true`.
@@ -9989,7 +10028,6 @@ fn prepopulate_build_header_entries<C: Core>(rt: &mut Rt<H<C>>, module: &str, id
         }
     }
     if !super::precompiled::is_precompiled(module) {
-        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         let empty = || empty_array().to_owned();
         for private in [false, true] {
             if rt.host.exts.build_data.get(&(native.0, private)).is_none() {
