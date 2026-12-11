@@ -84,6 +84,10 @@ impl NameSet {
         }
     }
 
+    pub(crate) fn view(sealed: &'static Self) -> Self {
+        Self { dir: Shared::view(&sealed.dir), overflow: sealed.overflow.as_deref().map(|o| Box::new(FrozenMap::view(o))) }
+    }
+
     pub fn layer_for_lane(&mut self) {
         self.dir.freeze_in_lane();
         if let Some(ov) = &mut self.overflow {

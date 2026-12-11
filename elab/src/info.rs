@@ -152,6 +152,20 @@ impl Clone for Reducibility {
 }
 
 impl Reducibility {
+    /// A module thread's statuses over the publisher's as sealed, with an empty lookup memo.
+    pub(crate) fn view(sealed: &'static Self) -> Self {
+        use crate::shared::Shared;
+        Self {
+            entries: SharedMap::view(&sealed.entries),
+            imported: Shared::view(&sealed.imported),
+            sources: Shared::view(&sealed.sources),
+            extra: crate::shared::AppendVec::view(&sealed.extra),
+            scope: Shared::view(&sealed.scope),
+            overrides: SharedMap::view(&sealed.overrides),
+            memo: red_memo(),
+            version: sealed.version,
+        }
+    }
     pub fn freeze(&mut self) {
         self.entries.freeze();
         self.imported.freeze_with(RedIndex::freeze);
@@ -334,6 +348,9 @@ pub(crate) struct InstanceView {
 }
 
 impl InstanceView {
+    pub(crate) fn view(sealed: &'static Self) -> Self {
+        Self { len: sealed.len, bits: crate::shared::Shared::view(&sealed.bits) }
+    }
     fn contains(&self, index: u32) -> bool {
         let i = index as usize;
         i >= self.len || self.bits[i / 64] & (1 << (i % 64)) != 0
@@ -1726,6 +1743,9 @@ pub struct UnificationHints {
 }
 
 impl UnificationHints {
+    pub(crate) fn view(sealed: &'static Self) -> Self {
+        Self { entries: crate::shared::AppendVec::view(&sealed.entries), version: sealed.version }
+    }
     fn freeze(&mut self) {
         self.entries.freeze();
     }
@@ -2512,6 +2532,76 @@ impl Info {
             }
         }
         self.freeze_for_share();
+    }
+
+    /// A module thread's data over the publisher's as sealed (the lane's `layer_for_lane`), made on the module's
+    /// thread. Named apart from [`Info::view`], which makes the maps of what a declaration sees.
+    #[allow(dead_code)]
+    pub(crate) fn view_sealed(sealed: &'static Self) -> Self {
+        use crate::shared::{AppendVec, LayeredMap, LayeredSet, NameBitMap, NameBitSet, Shared};
+        use crate::name::NameSet;
+        Self {
+            view: sealed.view,
+            big_lits: Shared::view(&sealed.big_lits),
+            simp_sets: Shared::view(&sealed.simp_sets),
+            simp_data: Shared::view(&sealed.simp_data),
+            saved_simp: Shared::view(&sealed.saved_simp),
+            simp_entries: Default::default(),
+            simp_restage_delta: None,
+            inst_restage_delta: None,
+            simprocs: AppendVec::view(&sealed.simprocs),
+            red: Reducibility::view(&sealed.red),
+            instances: AppendVec::view(&sealed.instances),
+            instance_records: sealed.instance_records,
+            default_instance_records: sealed.default_instance_records,
+            inst_keys: LayeredMap::view(&sealed.inst_keys),
+            added: AppendVec::view(&sealed.added),
+            namespace_heads: LayeredMap::view(&sealed.namespace_heads),
+            namespace_links: AppendVec::view(&sealed.namespace_links),
+            namespace_indexed: sealed.namespace_indexed,
+            source_order: AppendVec::view(&sealed.source_order),
+            inst_trie: crate::meta::discr::InstTrie::view(&sealed.inst_trie),
+            inst_view: InstanceView::view(&sealed.inst_view),
+            inst_private: (sealed.inst_private.0, Shared::view(&sealed.inst_private.1)),
+            scoped_instances: SharedMap::view(&sealed.scoped_instances),
+            default_instances: SharedMap::view(&sealed.default_instances),
+            classes: NameBitMap::view(&sealed.classes),
+            structures: LayeredMap::view(&sealed.structures),
+            aux_parent_projections: LayeredMap::view(&sealed.aux_parent_projections),
+            projections: NameBitMap::view(&sealed.projections),
+            matchers: NameBitMap::view(&sealed.matchers),
+            sparse_cases_on: LayeredMap::view(&sealed.sparse_cases_on),
+            congr_kinds: LayeredMap::view(&sealed.congr_kinds),
+            aux_recursors: NameBitSet::view(&sealed.aux_recursors),
+            match_patterns: NameSet::view(&sealed.match_patterns),
+            no_confusion: LayeredSet::view(&sealed.no_confusion),
+            elab_as_elim: LayeredSet::view(&sealed.elab_as_elim),
+            elab_without_expected_type: LayeredSet::view(&sealed.elab_without_expected_type),
+            coes: SharedMap::view(&sealed.coes),
+            coe_decls: LayeredSet::view(&sealed.coe_decls),
+            aliases: SharedMap::view(&sealed.aliases),
+            protected: LayeredSet::view(&sealed.protected),
+            namespaces: NameSet::view(&sealed.namespaces),
+            recursive: NameSet::view(&sealed.recursive),
+            structural_rec: LayeredMap::view(&sealed.structural_rec),
+            extra_mod_uses: LayeredMap::view(&sealed.extra_mod_uses),
+            indirect_mod_uses: LayeredMap::view(&sealed.indirect_mod_uses),
+            custom_eliminators: SharedMap::view(&sealed.custom_eliminators),
+            entry_rank: Default::default(),
+            ext_theorems: AppendVec::view(&sealed.ext_theorems),
+            refl_lemmas: AppendVec::view(&sealed.refl_lemmas),
+            monotone_lemmas: AppendVec::view(&sealed.monotone_lemmas),
+            unification_hints: UnificationHints::view(&sealed.unification_hints),
+            congr_thms: SharedMap::view(&sealed.congr_thms),
+            no_index_keys: LayeredMap::view(&sealed.no_index_keys),
+            defeq: LayeredSet::view(&sealed.defeq),
+            backward_defeq: LayeredSet::view(&sealed.backward_defeq),
+            eqns: SharedMap::view(&sealed.eqns),
+            wf_rec: LayeredSet::view(&sealed.wf_rec),
+            partial_fixpoint: LayeredSet::view(&sealed.partial_fixpoint),
+            views: Shared::view(&sealed.views),
+            in_lane: true,
+        }
     }
 
     pub fn layer_for_lane(&mut self) {
