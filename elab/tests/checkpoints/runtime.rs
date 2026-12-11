@@ -362,6 +362,8 @@ fn a_build_module_s_declarations_reach_only_its_importers() {
         ("CompPoly.Multilinear.Unique", &i),
         ("CompPoly.Data.Option.Lemmas", include_str!("../fixtures/build_ir_owner_own.lean")),
         ("CompPoly.Bivariate.Bytes", include_str!("../fixtures/build_ir_owner_absent.lean")),
+        // The pinned root imports the modules named here: its stand-in imports none.
+        ("CompPoly", ""),
     ]);
     let out = project.0.join("out");
     let result = build_targets(&project, &out, &["CompPoly.Multilinear.Unique", "CompPoly.Data.Option.Lemmas", "CompPoly.Bivariate.Bytes"], &[]);
