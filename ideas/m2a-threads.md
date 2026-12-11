@@ -124,3 +124,26 @@ Design, revised after Astra's and Fable's reviews, before the build-out. It stac
    - restages by layer merge;
    - reclamation behind pins with its test;
    - full Mathlib three times.
+
+## Appendix A. The runtime's tables under a view (`lean-rt` `Rt`, `interp.rs:1756`)
+
+What a lane does with each field today (`Rt::layer_for_lane`, `reseat_scratch_for_layer`, `interp.rs:2656-2700`), and what a module runtime built as a view at generation g does instead. "Sealed" means the publisher seals the field's open part at the seal (as `freeze_for_fork` seals `entry.zygote_static`, `fns.zygote_changed_bits`, `fns.zygote_code`, `fns.zygote_const_failed` and `fns`'s changes, `interp.rs:2580-2598`) and the view borrows it.
+
+| field | a lane today | a module runtime at g |
+| --- | --- | --- |
+| `fns` | `fns.layer_for_lane`: inherited layers frozen, own changes after | sealed layers borrowed, own delta |
+| `entry` | `entry.layer_for_lane` | sealed layers borrowed, own delta |
+| `native` | `layer_native_for_lane` | sealed slot tables borrowed, own delta; installation per runtime (§3) |
+| `prepared` | `clone_for_lane` | sealed store borrowed, own delta |
+| `by_name`, `inherited_by_name` | own names moved to inherited (`inherit_names`) | the publisher's names as of g, sealed into `pub_by_name`; own `by_name` empty |
+| `base_by_name`, `pub_by_name`, `imported_names` | inherited | borrowed |
+| `prims`, `overrides`, `specialized`, `registered_suffixes` | inherited (filled at startup) | borrowed, read-only after startup |
+| `inits`, `uninitialized`, `reduced_original`, `exported_original`, `calls` | copied | copied from the sealed values at g |
+| `init_order`, `init_origins`, `frames`, `trapped_frames`, `externs_reached`, `signature_errors`, `taken`, `inline_bodies`, `primitive_builtins` | reset | fresh |
+| `stack` | fresh if empty | fresh |
+| `tasks`, `background_tasks`, `io` | the zygote's, continued | fresh, with the module runtime's own id |
+| `learning` | started by `begin_learning` when saving | per runtime, as a lane's |
+| `fallback_native` | inherited | fresh, filled on use |
+| `trace`, `trace_frames`, `check_ownership`, `profile`, `meter`, `categories`, `initializing` | inherited | copied from the configuration |
+| `directory_key` | inherited | copied |
+| `host` | `lean_meta::layer_for_lane` | Appendix B, to follow |
