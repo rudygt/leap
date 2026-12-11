@@ -446,10 +446,13 @@ fn log_zygote_memory(forks: u64) {
         }
     }
     let pub_mib = leap_sys::allocator::pub_used_bytes() as f64 / (1024.0 * 1024.0);
+    let pub_payload_mib = leap_sys::allocator::pub_payload_bytes() as f64 / (1024.0 * 1024.0);
+    let pub_slack_mib = leap_sys::allocator::pub_seal_slack_bytes() as f64 / (1024.0 * 1024.0);
+    let pub_rel_mib = leap_sys::allocator::pub_released_bytes() as f64 / (1024.0 * 1024.0);
     let priv_mib = leap_sys::allocator::priv_used_bytes() as f64 / (1024.0 * 1024.0);
     let (cpu_user, cpu_sys) = self_cpu_seconds();
     eprintln!(
-        "[zygote-mem] forks={forks} rss_mib={:.2} anon_mib={:.2} pub_mib={pub_mib:.2} priv_mib={priv_mib:.2} cpu_user_s={cpu_user:.3} cpu_sys_s={cpu_sys:.3} cpu_total_s={:.3}",
+        "[zygote-mem] forks={forks} rss_mib={:.2} anon_mib={:.2} pub_mib={pub_mib:.2} pub_payload_mib={pub_payload_mib:.2} pub_slack_mib={pub_slack_mib:.2} pub_released_mib={pub_rel_mib:.2} priv_mib={priv_mib:.2} cpu_user_s={cpu_user:.3} cpu_sys_s={cpu_sys:.3} cpu_total_s={:.3}",
         rss_kib as f64 / 1024.0,
         anon_kib as f64 / 1024.0,
         cpu_user + cpu_sys,
@@ -492,13 +495,15 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
     let mut lane_externs_len = vec![usize::MAX; lanes.count];
     let zygote_watch_log = lanes.root.join("write-watch-zygote.jsonl");
     leap_sys::write_watch::log_header(&zygote_watch_log);
-    let mut next_attempt_id: u64 = 1;
     // In the lane: its index; in the parent: none, with the lane running.
     let mut fork = |i: usize, module: usize, kernel: Option<(String, crate::kernel::worker::EndpointId)>, failures: &Failures,
                 dirty: &mut bool, externs_stale: bool, oom_before: Option<u64>,
                 running: &mut rustc_hash::FxHashMap<libc::pid_t, LaneProcess>, watch: &mut Watch| -> Option<usize> {
-        let attempt_id = next_attempt_id;
-        next_attempt_id += 1;
+        let attempt_id = if leap_sys::write_watch::enabled() {
+            leap_sys::write_watch::next_attempt_id()
+        } else {
+            0
+        };
         let work = &works[i];
         if *dirty {
             for f in ["active.json", "panic.txt"] { remove_if_present(&work.join(f)).expect("clear a lane's position"); }

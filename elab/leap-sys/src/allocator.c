@@ -23,6 +23,8 @@
 #define MADV_COLLAPSE 25
 #endif
 
+extern void leap_ww_retire_range(uintptr_t start, size_t len);
+
 void leap_configure_build_allocator(void) {
     mi_option_set(mi_option_purge_delay, 1);
 }
@@ -58,6 +60,9 @@ typedef struct {
     uintptr_t pub_epoch_start;
     uintptr_t pub_collapsed;
     uint64_t publish_epoch;
+    size_t pub_payload_bytes;
+    size_t pub_seal_slack_bytes;
+    size_t pub_released_bytes;
     uint8_t chunk_tag[SLAB_MAX_CHUNKS];
 } SlabState;
 
@@ -353,7 +358,19 @@ void* leap_allocator_pub_alloc(size_t size, size_t align) {
     if (align < 8) align = 8;
     if (size == 0) size = 1;
     uintptr_t mask = align - 1;
-    uintptr_t p = (st->pub_cursor + mask) & ~mask;
+    uintptr_t p;
+    bool store_hdr = align < 4096ULL;
+    if (store_hdr) {
+        // Store exact allocation size immediately before `p` so `malloc_usable_size`/`realloc`
+        // work for `pub_arena` allocations under `std::alloc::System`, while ensuring `(p & 4095) != 0`
+        // and `p - sizeof(size_t) >= st->pub_cursor >= st->pub_sealed` (never touching a sealed page).
+        p = (st->pub_cursor + sizeof(size_t) + mask) & ~mask;
+        if ((p & 4095ULL) == 0) {
+            p += (align > sizeof(size_t) ? align : 16ULL);
+        }
+    } else {
+        p = (st->pub_cursor + mask) & ~mask;
+    }
     uintptr_t next = p + size;
     if (next < p || next > pub_end) {
         fprintf(stderr, "leap: zygote publish arena exhausted (used %zu MiB, req %zu)\n",
@@ -370,8 +387,49 @@ void* leap_allocator_pub_alloc(size_t size, size_t align) {
         }
         st->pub_committed = target;
     }
+    if (store_hdr) {
+        ((size_t*)p)[-1] = size;
+    }
     st->pub_cursor = next;
+    st->pub_payload_bytes += size;
     return (void*)p;
+}
+
+// Memory rule 1: allocate dedicated whole 4 KiB pages inside `pub_arena` that can later be
+// released with `leap_allocator_pub_release_pages` once unreachable from every zygote root.
+void* leap_allocator_pub_alloc_pages(size_t size) {
+    if (size == 0) size = 4096;
+    size_t page_len = (size + 4095ULL) & ~4095ULL;
+    return leap_allocator_pub_alloc(page_len, 4096ULL);
+}
+
+// Memory rule 1: release unreachable whole dedicated pages in `pub_arena` back to the OS via
+// `MADV_DONTNEED` + `PROT_NONE`, retiring them from write-watch tracking first. Existing forked
+// lanes retain their own page-table mappings of the old physical pages until they exit.
+void leap_allocator_pub_release_pages(uintptr_t addr, size_t size) {
+    if (size == 0) return;
+    if (pub_base == 0 || priv_base == 0) {
+        fprintf(stderr, "leap: pub_release_pages called before publish arena init\n");
+        abort();
+    }
+    size_t page_len = (size + 4095ULL) & ~4095ULL;
+    if ((addr & 4095ULL) != 0 || addr < pub_base || addr + page_len < addr || addr + page_len > pub_end) {
+        fprintf(stderr, "leap: pub_release_pages invalid range 0x%zx..0x%zx (pub 0x%zx..0x%zx)\n",
+                (size_t)addr, (size_t)(addr + page_len), (size_t)pub_base, (size_t)pub_end);
+        abort();
+    }
+    leap_ww_retire_range(addr, page_len);
+    if (madvise((void*)addr, page_len, MADV_DONTNEED) != 0) {
+        fprintf(stderr, "leap: pub_release_pages madvise(MADV_DONTNEED, 0x%zx, %zu) failed: %s\n",
+                (size_t)addr, page_len, strerror(errno));
+        abort();
+    }
+    if (mprotect((void*)addr, page_len, PROT_NONE) != 0) {
+        fprintf(stderr, "leap: pub_release_pages mprotect(PROT_NONE, 0x%zx, %zu) failed: %s\n",
+                (size_t)addr, page_len, strerror(errno));
+        abort();
+    }
+    ((SlabState*)priv_base)->pub_released_bytes += page_len;
 }
 
 void leap_allocator_seal_publish_for_fork(void) {
@@ -381,6 +439,7 @@ void leap_allocator_seal_publish_for_fork(void) {
     if (st->pub_cursor == st->pub_sealed) return;
     uintptr_t aligned = (st->pub_cursor + 4095ULL) & ~4095ULL;
     if (aligned > pub_end) aligned = pub_end;
+    st->pub_seal_slack_bytes += (aligned - st->pub_cursor);
     if (st->pub_committed > aligned) {
         (void)mprotect((void*)aligned, st->pub_committed - aligned, PROT_NONE);
         st->pub_committed = aligned;
@@ -411,6 +470,21 @@ size_t leap_allocator_pub_size(void) { return pub_end - pub_base; }
 size_t leap_allocator_pub_used(void) {
     if (priv_base == 0 || pub_base == 0) return 0;
     return ((SlabState*)priv_base)->pub_cursor - pub_base;
+}
+
+size_t leap_allocator_pub_payload(void) {
+    if (priv_base == 0 || pub_base == 0) return 0;
+    return ((SlabState*)priv_base)->pub_payload_bytes;
+}
+
+size_t leap_allocator_pub_seal_slack(void) {
+    if (priv_base == 0 || pub_base == 0) return 0;
+    return ((SlabState*)priv_base)->pub_seal_slack_bytes;
+}
+
+size_t leap_allocator_pub_released(void) {
+    if (priv_base == 0 || pub_base == 0) return 0;
+    return ((SlabState*)priv_base)->pub_released_bytes;
 }
 
 size_t leap_allocator_priv_used(void) {
@@ -569,7 +643,10 @@ size_t malloc_usable_size(void* ptr) {
     if (priv_base != 0 && a >= priv_base && a < priv_end) {
         return slab_usable_size(priv_base, priv_end, a);
     }
-    if (pub_base != 0 && a >= pub_base && a < pub_end) return 0;
+    if (pub_base != 0 && a >= pub_base && a < pub_end) {
+        if ((a & 4095ULL) == 0) return 0;
+        return ((const size_t*)a)[-1];
+    }
     return mi_usable_size(ptr);
 }
 
@@ -589,6 +666,8 @@ void* realloc(void* ptr, size_t new_size) {
             void* out = leap_allocator_pub_alloc(new_size, 16);
             size_t copy = old_size < new_size ? old_size : new_size;
             if (copy > 0) memcpy(out, ptr, copy);
+            uintptr_t a = (uintptr_t)ptr;
+            if (a >= priv_base && a < priv_end) slab_free(priv_base, priv_end, a);
             return out;
         }
         return slab_realloc(priv_base, priv_end, "zygote private", ptr, old_size, new_size, 16);
@@ -757,4 +836,12 @@ uintptr_t leap_allocator_spawn_raw_thread(void (*entry)(uintptr_t), uintptr_t ar
 void leap_allocator_join_raw_thread(uintptr_t handle) {
     if (handle == 0) return;
     (void)pthread_join((pthread_t)handle, NULL);
+}
+
+void leap_allocator_test_write_u64(uintptr_t addr, uint64_t val) {
+    *(volatile uint64_t*)addr = val;
+}
+
+uint64_t leap_allocator_test_read_u64(uintptr_t addr) {
+    return *(const volatile uint64_t*)addr;
 }

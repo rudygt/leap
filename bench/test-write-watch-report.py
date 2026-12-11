@@ -125,7 +125,28 @@ def main():
     r = run_report([header(), dispatch(1, "Foo"), lane_report(1, "Foo", coverage_lost=True), zygote_report()])
     assert r.returncode == 2, f"coverageLost must fail with 2, got {r.returncode}"
 
-    print("test-write-watch-report.py: all 10 cases passed")
+    # 11. Unexpected EFAULT invalidates coverage (exit 2).
+    ef = lane_report(1, "Foo")
+    ef["unexpectedEfaults"] = 1
+    r = run_report([header(), dispatch(1, "Foo"), ef, zygote_report()])
+    assert r.returncode == 2, f"unexpectedEfaults must fail with 2, got {r.returncode}"
+
+    # 12. Helper forks reconcile with dispatch IDs; missing helper report fails with 2.
+    helper_ok = lane_report(2, "helper:simp-restage-1")
+    helper_ok["role"] = "helper"
+    r = run_report(
+        [header(), dispatch(1, "Foo"), dispatch(2, "helper:simp-restage-1"), lane_report(1, "Foo"), helper_ok, zygote_report()],
+        extra=["--zero", "--zero-non-dso"],
+        expected_modules=[{"module": "Foo", "status": "built"}],
+    )
+    assert r.returncode == 0, f"helper reconciliation failed: {r.returncode}\n{r.stdout}\n{r.stderr}"
+    r = run_report(
+        [header(), dispatch(1, "Foo"), dispatch(2, "helper:simp-restage-1"), lane_report(1, "Foo"), zygote_report()],
+        extra=["--zero"],
+    )
+    assert r.returncode == 2, f"missing helper report must fail with 2, got {r.returncode}"
+
+    print("test-write-watch-report.py: all 12 cases passed")
 
 
 if __name__ == "__main__":

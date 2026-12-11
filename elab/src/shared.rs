@@ -391,9 +391,11 @@ impl<T: Clone + 'static> DerefMut for Shared<T> {
                 let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
                 let p0 = leap_sys::allocator::pub_used_bytes();
                 let b = Box::new((*r).clone());
-                let p1 = leap_sys::allocator::pub_used_bytes();
-                if p1 > p0 + 512 * 1024 {
-                    eprintln!("[pub-shared-thaw] {} +{:.2} MiB", std::any::type_name::<T>(), (p1 - p0) as f64 / (1024.0 * 1024.0));
+                if leap_sys::allocator::pub_trace() {
+                    let p1 = leap_sys::allocator::pub_used_bytes();
+                    if p1 > p0 + 512 * 1024 {
+                        eprintln!("[pub-shared-thaw] {} +{:.2} MiB", std::any::type_name::<T>(), (p1 - p0) as f64 / (1024.0 * 1024.0));
+                    }
                 }
                 Self::Zygote(b, leap_sys::allocator::publish_epoch())
             } else {
@@ -409,9 +411,11 @@ impl<T: Clone + 'static> DerefMut for Shared<T> {
                         let _shared = leap_sys::allocator::enter_zygote_shared();
                         let p0 = leap_sys::allocator::pub_used_bytes();
                         let fresh = Box::new((**b).clone());
-                        let p1 = leap_sys::allocator::pub_used_bytes();
-                        if p1 > p0 + 128 * 1024 {
-                            eprintln!("[pub-shared-epoch] {} +{:.2} MiB", std::any::type_name::<T>(), (p1 - p0) as f64 / (1024.0 * 1024.0));
+                        if leap_sys::allocator::pub_trace() {
+                            let p1 = leap_sys::allocator::pub_used_bytes();
+                            if p1 > p0 + 128 * 1024 {
+                                eprintln!("[pub-shared-epoch] {} +{:.2} MiB", std::any::type_name::<T>(), (p1 - p0) as f64 / (1024.0 * 1024.0));
+                            }
                         }
                         let old = std::mem::replace(b, fresh);
                         std::mem::forget(old);

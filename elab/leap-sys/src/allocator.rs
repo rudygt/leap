@@ -2,30 +2,62 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-// SAFETY: these take no pointers and are defined by `allocator.c` and `libmimalloc-sys`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct WwRange {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) kind: u8,
+    pub(crate) _pad: [u8; 7],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct WwFaultEntry {
+    pub(crate) page: usize,
+    pub(crate) offset_in_page: u16,
+    pub(crate) kind: u8,
+    pub(crate) nframes: u8,
+    pub(crate) phase: u8,
+    pub(crate) _pad: [u8; 3],
+    pub(crate) frames: [usize; 14],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WwSummary {
+    pub(crate) attempt_id: u64,
+    pub(crate) base_addr: usize,
+    pub(crate) text_start: usize,
+    pub(crate) text_end: usize,
+    pub(crate) nranges: usize,
+    pub(crate) watched_bytes: usize,
+    pub(crate) total_faults: usize,
+    pub(crate) recorded: usize,
+    pub(crate) overflow_unprotects: usize,
+    pub(crate) unexpected_efaults: usize,
+    pub(crate) rearm_overflow: bool,
+}
+
+// SAFETY: these functions are defined by `allocator.c`, `write_watch.c`, and `libmimalloc-sys`.
 unsafe extern "C" {
     safe fn leap_configure_build_allocator();
     safe fn leap_allocator_prepare_private_heap();
     safe fn leap_allocator_prepare_publish_arena();
     safe fn leap_allocator_seal_publish_for_fork();
     safe fn leap_allocator_publish_epoch() -> u64;
-    safe fn leap_allocator_pub_alloc(size: usize, align: usize) -> *mut u8;
+    safe fn leap_allocator_pub_alloc_pages(size: usize) -> *mut u8;
+    safe fn leap_allocator_pub_release_pages(addr: usize, size: usize);
     safe fn leap_allocator_pub_base() -> usize;
     safe fn leap_allocator_pub_size() -> usize;
     safe fn leap_allocator_pub_used() -> usize;
+    safe fn leap_allocator_pub_payload() -> usize;
+    safe fn leap_allocator_pub_seal_slack() -> usize;
+    safe fn leap_allocator_pub_released() -> usize;
     safe fn leap_allocator_priv_used() -> usize;
     safe fn leap_allocator_pub_sealed() -> usize;
-    safe fn leap_allocator_priv_alloc(size: usize, align: usize) -> *mut u8;
-    safe fn leap_allocator_priv_zalloc(size: usize, align: usize) -> *mut u8;
-    safe fn leap_allocator_priv_free(addr: usize);
-    safe fn leap_allocator_priv_realloc(ptr: *mut u8, old_size: usize, new_size: usize, align: usize) -> *mut u8;
-    safe fn leap_allocator_lane_alloc(size: usize, align: usize) -> *mut u8;
-    safe fn leap_allocator_lane_zalloc(size: usize, align: usize) -> *mut u8;
-    safe fn leap_allocator_lane_free(addr: usize);
-    safe fn leap_allocator_lane_realloc(ptr: *mut u8, old_size: usize, new_size: usize, align: usize) -> *mut u8;
     safe fn leap_allocator_lane_start() -> usize;
     safe fn leap_allocator_lane_end() -> usize;
-    safe fn leap_allocator_mode() -> u8;
     safe fn leap_allocator_in_publish() -> bool;
     safe fn leap_allocator_before_fork();
     safe fn leap_allocator_after_fork_parent();
@@ -46,6 +78,36 @@ unsafe extern "C" {
     safe fn leap_allocator_restore_mode(prev: u8);
     safe fn leap_allocator_spawn_raw_thread(entry: extern "C" fn(usize), arg: usize, stack_size: usize, detached: bool) -> usize;
     safe fn leap_allocator_join_raw_thread(handle: usize);
+    pub(crate) safe fn leap_ww_register_current_thread();
+    pub(crate) safe fn leap_ww_init_state(text_start: usize, text_end: usize);
+    pub(crate) safe fn leap_ww_next_attempt_id() -> u64;
+    pub(crate) safe fn leap_ww_collect_thread_exclusions(out_lo: *mut usize, out_hi: *mut usize, max: usize) -> usize;
+    pub(crate) safe fn leap_ww_is_active() -> bool;
+    pub(crate) safe fn leap_ww_nranges() -> usize;
+    pub(crate) safe fn leap_ww_base_nranges() -> usize;
+    pub(crate) safe fn leap_ww_claim_logged_init() -> bool;
+    pub(crate) safe fn leap_ww_copy_ranges(out: *mut WwRange, max: usize) -> usize;
+    pub(crate) safe fn leap_ww_set_base_ranges(ranges: *const WwRange, count: usize, watched_bytes: usize);
+    pub(crate) safe fn leap_ww_rearm_zygote_dirty();
+    pub(crate) safe fn leap_ww_arm_zygote_base_if_inactive();
+    pub(crate) safe fn leap_ww_install_ranges_and_arm(
+        merged: *const WwRange, merged_count: usize, watched_bytes: usize,
+        cur_pub_sealed: usize, watch_zygote: bool, use_base: bool,
+        newly_found: *const WwRange, newly_count: usize,
+    );
+    pub(crate) safe fn leap_ww_on_fork_child_early();
+    pub(crate) safe fn leap_ww_in_child_reset(attempt_id: u64, watch_lane: bool);
+    pub(crate) safe fn leap_ww_arm_lane();
+    pub(crate) safe fn leap_ww_arm_zygote(use_base: bool);
+    pub(crate) safe fn leap_ww_disarm();
+    pub(crate) safe fn leap_ww_set_phase(phase: u8);
+    pub(crate) safe fn leap_ww_note_unexpected_efault();
+    pub(crate) safe fn leap_ww_handle_segv(addr: usize, context: *const libc::c_void) -> bool;
+    pub(crate) safe fn leap_ww_finish_snapshot(out: *mut WwSummary) -> bool;
+    pub(crate) safe fn leap_ww_get_entry(idx: usize, out: *mut WwFaultEntry) -> bool;
+    pub(crate) safe fn leap_ww_format_dladdr(ip: usize, buf: *mut u8, cap: usize) -> usize;
+    safe fn leap_allocator_test_write_u64(addr: usize, val: u64);
+    safe fn leap_allocator_test_read_u64(addr: usize) -> u64;
 }
 
 static BASE_FROZEN: AtomicBool = AtomicBool::new(false);
@@ -177,6 +239,38 @@ pub fn pub_used_bytes() -> usize {
     leap_allocator_pub_used()
 }
 
+/// Requested payload bytes allocated in the publish arena (excluding alignment/header/seal slack).
+pub fn pub_payload_bytes() -> usize {
+    leap_allocator_pub_payload()
+}
+
+/// Cumulative bytes abandoned to 4 KiB page sealing before forks in the publish arena.
+pub fn pub_seal_slack_bytes() -> usize {
+    leap_allocator_pub_seal_slack()
+}
+
+/// Cumulative dedicated publish-arena bytes released via `MADV_DONTNEED` + `PROT_NONE`.
+pub fn pub_released_bytes() -> usize {
+    leap_allocator_pub_released()
+}
+
+/// Whether `LEAP_PUB_TRACE` diagnostic logging is enabled (cached once before `freeze_base()`).
+pub fn pub_trace() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("LEAP_PUB_TRACE").is_some())
+}
+
+/// Allocate dedicated whole 4 KiB pages in `pub_arena` that can later be released with [`pub_release_pages`].
+pub fn pub_alloc_pages(size: usize) -> *mut u8 {
+    leap_allocator_pub_alloc_pages(size)
+}
+
+/// Release unreachable dedicated whole pages in `pub_arena` (`MADV_DONTNEED` + `PROT_NONE`), retiring
+/// them from write-watch tracking first. Existing forked lanes retain their own mappings.
+pub fn pub_release_pages(ptr: *const u8, size: usize) {
+    leap_allocator_pub_release_pages(ptr as usize, size);
+}
+
 /// High-water address of the publish arena sealed before the last `fork()` (pages below are read-only).
 #[inline(always)]
 pub fn pub_sealed() -> usize {
@@ -187,12 +281,6 @@ pub fn pub_sealed() -> usize {
 #[inline(always)]
 pub fn zygote_routing() -> bool {
     ZYGOTE_ROUTING.load(Ordering::Relaxed)
-}
-
-/// Current thread's zygote allocation mode (`0` = mimalloc, `1` = `priv_arena`, `2` = `pub_arena`).
-#[inline(always)]
-pub(crate) fn alloc_mode() -> u8 {
-    leap_allocator_mode()
 }
 
 /// Whether this process is a forked lane routing allocations through its own post-fork `lane_arena`.
@@ -237,55 +325,6 @@ pub fn is_pub_ptr(ptr: *const u8) -> bool {
     let base = PUB_BASE.load(Ordering::Relaxed);
     let size = PUB_SIZE.load(Ordering::Relaxed);
     base != 0 && (ptr as usize).wrapping_sub(base) < size
-}
-
-/// Allocate from the `MADV_DONTFORK` zygote-private arena.
-#[inline]
-pub(crate) fn priv_alloc(size: usize, align: usize) -> *mut u8 {
-    leap_allocator_priv_alloc(size, align)
-}
-
-/// Zeroed allocate from the `MADV_DONTFORK` zygote-private arena.
-#[inline]
-pub(crate) fn priv_zalloc(size: usize, align: usize) -> *mut u8 {
-    leap_allocator_priv_zalloc(size, align)
-}
-
-/// Free a block previously allocated from the `MADV_DONTFORK` zygote-private arena.
-#[inline]
-pub(crate) fn priv_free(ptr: *mut u8) {
-    leap_allocator_priv_free(ptr as usize);
-}
-
-#[inline]
-pub(crate) fn priv_realloc(ptr: *mut u8, old_size: usize, new_size: usize, align: usize) -> *mut u8 {
-    leap_allocator_priv_realloc(ptr, old_size, new_size, align)
-}
-
-#[inline]
-pub(crate) fn lane_alloc(size: usize, align: usize) -> *mut u8 {
-    leap_allocator_lane_alloc(size, align)
-}
-
-#[inline]
-pub(crate) fn lane_zalloc(size: usize, align: usize) -> *mut u8 {
-    leap_allocator_lane_zalloc(size, align)
-}
-
-#[inline]
-pub(crate) fn lane_free(ptr: *mut u8) {
-    leap_allocator_lane_free(ptr as usize);
-}
-
-#[inline]
-pub(crate) fn lane_realloc(ptr: *mut u8, old_size: usize, new_size: usize, align: usize) -> *mut u8 {
-    leap_allocator_lane_realloc(ptr, old_size, new_size, align)
-}
-
-/// Allocate from the append-only publish arena (returns null if full or uninitialized).
-#[inline]
-pub(crate) fn pub_alloc(size: usize, align: usize) -> *mut u8 {
-    leap_allocator_pub_alloc(size, align)
 }
 
 /// Switch the zygote's default heap to its `MADV_DONTFORK` private heap (for supervisor state and scratch).
@@ -456,4 +495,137 @@ pub fn spawn_raw_thread_detached(stack_size: usize, f: impl FnOnce() + Send + 's
         return Err(std::io::Error::other("pthread_create failed"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn smaps_perms_and_rss_kib(addr: usize) -> Option<(String, usize)> {
+        let smaps = std::fs::read_to_string("/proc/self/smaps").ok()?;
+        let mut matched: Option<String> = None;
+        for line in smaps.lines() {
+            if let Some((range, rest)) = line.split_once(' ') {
+                if let Some((a, b)) = range.split_once('-') {
+                    if let (Ok(lo), Ok(hi)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)) {
+                        if addr >= lo && addr < hi {
+                            let perms = rest.split_whitespace().next().unwrap_or("").to_string();
+                            matched = Some(perms);
+                            continue;
+                        } else if matched.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(ref perms) = matched {
+                if let Some(rest) = line.strip_prefix("Rss:") {
+                    let rss = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    return Some((perms.clone(), rss));
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn pub_release_pages_preserves_parked_lane_and_publishes_replacement() {
+        // Isolate `freeze_base()` in a forked child so other tests in this process stay untouched.
+        let zpid = match crate::process::fork_child_pidfd("mem-rule1-zygote").expect("fork zygote") {
+            Some((pid, _pidfd)) => pid,
+            None => {
+                freeze_base();
+                set_zygote_default_private();
+                let gen1 = pub_alloc_pages(8192) as usize;
+                assert_ne!(gen1, 0);
+                assert_eq!(gen1 & 4095, 0);
+                let g1_a = 0x1111_2222_3333_4444u64;
+                let g1_b = 0x5555_6666_7777_8888u64;
+                leap_allocator_test_write_u64(gen1, g1_a);
+                leap_allocator_test_write_u64(gen1 + 4096, g1_b);
+                seal_publish_for_fork();
+
+                let (mut ready_r, mut ready_w) = std::io::pipe().expect("ready pipe");
+                let (mut go_r, mut go_w) = std::io::pipe().expect("go pipe");
+                let (mut res1_r, mut res1_w) = std::io::pipe().expect("res1 pipe");
+
+                let lane1 = match crate::process::fork_child_pidfd("mem-rule1-lane1").expect("fork lane1") {
+                    Some((pid, _fd)) => pid,
+                    None => {
+                        after_fork();
+                        drop(ready_r);
+                        drop(go_w);
+                        drop(res1_r);
+                        ready_w.write_all(&[1]).expect("signal ready");
+                        let mut b = [0u8; 1];
+                        go_r.read_exact(&mut b).expect("wait go");
+                        let a = leap_allocator_test_read_u64(gen1);
+                        let c = leap_allocator_test_read_u64(gen1 + 4096);
+                        res1_w.write_all(&a.to_ne_bytes()).expect("write a");
+                        res1_w.write_all(&c.to_ne_bytes()).expect("write b");
+                        crate::process::exit_now(0);
+                    }
+                };
+                drop(ready_w);
+                drop(go_r);
+                drop(res1_w);
+
+                // Wait until lane 1 is forked and parked with gen1 mapped.
+                let mut b = [0u8; 1];
+                ready_r.read_exact(&mut b).expect("lane1 ready");
+
+                // Publish gen2 and release unreachable gen1 pages via MADV_DONTNEED + PROT_NONE.
+                let gen2 = pub_alloc_pages(8192) as usize;
+                let g2_a = 0xAAAA_BBBB_CCCC_DDDDu64;
+                let g2_b = 0xEEEE_FFFF_0123_4567u64;
+                leap_allocator_test_write_u64(gen2, g2_a);
+                leap_allocator_test_write_u64(gen2 + 4096, g2_b);
+                pub_release_pages(gen1 as *const u8, 8192);
+                assert!(pub_released_bytes() >= 8192);
+
+                let (perms, rss_kib) = smaps_perms_and_rss_kib(gen1).expect("gen1 smaps");
+                assert_eq!(perms, "---p", "released gen1 must be PROT_NONE in zygote");
+                assert_eq!(rss_kib, 0, "released gen1 must have 0 KiB RSS in zygote");
+
+                seal_publish_for_fork();
+
+                // Fork lane 2: must see gen2 intact and gen1 PROT_NONE.
+                let (mut res2_r, mut res2_w) = std::io::pipe().expect("res2 pipe");
+                let lane2 = match crate::process::fork_child_pidfd("mem-rule1-lane2").expect("fork lane2") {
+                    Some((pid, _fd)) => pid,
+                    None => {
+                        after_fork();
+                        drop(res2_r);
+                        let (p, _) = smaps_perms_and_rss_kib(gen1).expect("lane2 gen1 smaps");
+                        assert_eq!(p, "---p", "new lane must inherit released gen1 as PROT_NONE");
+                        let a = leap_allocator_test_read_u64(gen2);
+                        let c = leap_allocator_test_read_u64(gen2 + 4096);
+                        res2_w.write_all(&a.to_ne_bytes()).expect("write g2a");
+                        res2_w.write_all(&c.to_ne_bytes()).expect("write g2b");
+                        crate::process::exit_now(0);
+                    }
+                };
+                drop(res2_w);
+                let mut buf2 = [0u8; 16];
+                res2_r.read_exact(&mut buf2).expect("read lane2");
+                assert_eq!(u64::from_ne_bytes(buf2[..8].try_into().unwrap()), g2_a);
+                assert_eq!(u64::from_ne_bytes(buf2[8..16].try_into().unwrap()), g2_b);
+
+                // Wake parked lane 1: its old generation must still be readable and intact.
+                go_w.write_all(&[1]).expect("wake lane1");
+                let mut buf1 = [0u8; 16];
+                res1_r.read_exact(&mut buf1).expect("read lane1");
+                assert_eq!(u64::from_ne_bytes(buf1[..8].try_into().unwrap()), g1_a);
+                assert_eq!(u64::from_ne_bytes(buf1[8..16].try_into().unwrap()), g1_b);
+
+                let s1 = crate::process::wait_status(crate::process::wait(lane1).expect("reap lane1"));
+                let s2 = crate::process::wait_status(crate::process::wait(lane2).expect("reap lane2"));
+                assert!(s1.success() && s2.success());
+                crate::process::exit_now(0);
+            }
+        };
+        let status = crate::process::wait_status(crate::process::wait(zpid).expect("reap zygote"));
+        assert!(status.success(), "mem-rule1-zygote failed: {status:?}");
+    }
 }

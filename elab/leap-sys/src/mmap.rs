@@ -438,7 +438,7 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         if count == 0 || !crate::allocator::zygote_routing() {
             return;
         }
-        let mut pc = self.pub_chunks.borrow_mut();
+        let pc = self.pub_chunks.borrow_mut();
         if !pc.active {
             return;
         }

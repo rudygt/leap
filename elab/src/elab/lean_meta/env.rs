@@ -1797,6 +1797,10 @@ impl Exts {
         let old_dead_versions = std::mem::replace(&mut self.dead_versions, std::rc::Rc::new(std::cell::RefCell::new(Vec::new())));
         let old_empty_version = std::mem::replace(&mut self.empty_version, ExtensionStates::default());
         let old_headers = std::mem::take(&mut self.headers);
+        let old_registries = std::mem::take(&mut self.registries);
+        let old_pr = self.persistent_registry.take();
+        let old_rt = std::mem::take(&mut self.record_takers);
+        let old_pen = std::mem::take(&mut self.persistent_ext_names);
         drop(priv_guard);
         std::mem::forget(old_nri_key);
         let fresh_versions = self.versions.clone();
@@ -1808,10 +1812,6 @@ impl Exts {
         let fresh_mdo = self.module_data_objects.clone();
         let old_mdo = std::mem::replace(&mut self.module_data_objects, fresh_mdo);
         std::mem::forget((old_iet, old_si, old_mdo));
-        let fresh_registries = self.registries.clone();
-        let old_registries = std::mem::replace(&mut self.registries, fresh_registries);
-        let fresh_pr = self.persistent_registry.clone();
-        let old_pr = std::mem::replace(&mut self.persistent_registry, fresh_pr);
         let fresh_vscopes = self.version_scopes.clone();
         let old_vscopes = std::mem::replace(&mut self.version_scopes, fresh_vscopes);
         let fresh_vrecords = self.version_records.clone();
@@ -1842,10 +1842,6 @@ impl Exts {
         self.epochs.layer_for_lane();
         let old_rl = std::mem::take(&mut self.record_layers);
         let old_lb = std::mem::take(&mut self.layered_bases);
-        let fresh_rt = self.record_takers.clone();
-        let old_rt = std::mem::replace(&mut self.record_takers, fresh_rt);
-        let fresh_pen = self.persistent_ext_names.clone();
-        let old_pen = std::mem::replace(&mut self.persistent_ext_names, fresh_pen);
         let fresh_upi = self.unwarmable_parser_images.clone();
         let old_upi = std::mem::replace(&mut self.unwarmable_parser_images, fresh_upi);
         let fresh_uki = self.unwarmable_keyed_images.clone();

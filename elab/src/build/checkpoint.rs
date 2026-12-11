@@ -349,7 +349,7 @@ fn restore_artifact_with_trust(
         crate::elab::lean_meta::warm_restored_module_caches(&mut cx.e, module);
         crate::elab::lean_meta::on_zygote_restore(&cx.e, module, warmed || entered_meta);
     }
-    if is_zygote {
+    if is_zygote && leap_sys::allocator::pub_trace() {
         let pa6 = leap_sys::allocator::pub_used_bytes();
         let mb = |a: usize, b: usize| (b.saturating_sub(a)) as f64 / (1024.0 * 1024.0);
         eprintln!("[pub-restore] {module}: enter={:.2} entries={:.2} consts={:.2} kern={:.2} rec={:.2} warm={:.2} MiB",
@@ -806,8 +806,10 @@ impl<'a> Zygote<'a> {
             crate::elab::lean_meta::layer_for_zygote(&mut cx.e);
             cx.artifacts.freeze_for_fork();
             cx.renamed.freeze_base();
-            let p1 = leap_sys::allocator::pub_used_bytes();
-            eprintln!("[pub-arena] freeze_base +{:.2} MiB (total {:.2} MiB)", (p1 - p0) as f64 / (1024.0 * 1024.0), p1 as f64 / (1024.0 * 1024.0));
+            if leap_sys::allocator::pub_trace() {
+                let p1 = leap_sys::allocator::pub_used_bytes();
+                eprintln!("[pub-arena] freeze_base +{:.2} MiB (total {:.2} MiB)", (p1 - p0) as f64 / (1024.0 * 1024.0), p1 as f64 / (1024.0 * 1024.0));
+            }
         }
     }
 
@@ -948,9 +950,11 @@ impl<'a> Zygote<'a> {
                 crate::elab::lean_meta::rebox_for_epoch::<crate::meta::Meta>();
                 self.stripe.install_checked(self.cx, self.layout, k, &row, self.held, self.needs_verify[k], cache_store)
             };
-            let p1 = leap_sys::allocator::pub_used_bytes();
-            if p1 > p0 + 64 * 1024 {
-                eprintln!("[pub-arena] install({}) +{:.2} MiB", self.layout.names[k], (p1 - p0) as f64 / (1024.0 * 1024.0));
+            if leap_sys::allocator::pub_trace() {
+                let p1 = leap_sys::allocator::pub_used_bytes();
+                if p1 > p0 + 64 * 1024 {
+                    eprintln!("[pub-arena] install({}) +{:.2} MiB", self.layout.names[k], (p1 - p0) as f64 / (1024.0 * 1024.0));
+                }
             }
             if install == Install::Stale {
                 self.stripe.unpublish(k);
@@ -967,9 +971,11 @@ impl<'a> Zygote<'a> {
                     let boot = self.cx.parser_boot.as_deref().map(|(ex, env)| (ex, env));
                     let mut src = crate::parse::parsers::Src::new(&mut self.cx.e, boot);
                     self.ps_dirty |= self.cx.ps.compile_module(&mut src, &self.cx.export, m);
-                    let p1 = leap_sys::allocator::pub_used_bytes();
-                    if p1 > p0 + 64 * 1024 {
-                        eprintln!("[pub-arena] compile_module({m}) +{:.2} MiB", (p1 - p0) as f64 / (1024.0 * 1024.0));
+                    if leap_sys::allocator::pub_trace() {
+                        let p1 = leap_sys::allocator::pub_used_bytes();
+                        if p1 > p0 + 64 * 1024 {
+                            eprintln!("[pub-arena] compile_module({m}) +{:.2} MiB", (p1 - p0) as f64 / (1024.0 * 1024.0));
+                        }
                     }
                 }
                 if let Some(trace) = &mut self.trace {
@@ -1199,18 +1205,47 @@ impl<'a> Zygote<'a> {
             self.cx.e.m.info.begin_async_restage_simp();
         }
         self.freeze_for_fork();
+        let watch_on = leap_sys::write_watch::enabled();
+        let attempt_id = if watch_on { leap_sys::write_watch::next_attempt_id() } else { 0 };
+        let mut watch_log_buf = [0u8; 4096];
+        let mut watch_log_len = 0usize;
+        let mut label_buf = [0u8; 64];
+        let mut label_len = 0usize;
+        if watch_on {
+            use std::os::unix::ffi::OsStrExt;
+            let wlog = self.root.join("write-watch-zygote.jsonl");
+            let lb = format!("helper:simp-restage-{number}");
+            leap_sys::write_watch::log_dispatch(&wlog, attempt_id, 0, &lb);
+            let wb = wlog.as_os_str().as_bytes();
+            assert!(wb.len() <= watch_log_buf.len(), "watch log path exceeds stack buffer");
+            watch_log_buf[..wb.len()].copy_from_slice(wb);
+            watch_log_len = wb.len();
+            assert!(lb.len() <= label_buf.len(), "helper label exceeds stack buffer");
+            label_buf[..lb.len()].copy_from_slice(lb.as_bytes());
+            label_len = lb.len();
+        }
         leap_sys::allocator::before_fork();
         // The helper maps what the zygote made so far, as a lane does: the zygote seals it as for a lane's fork.
         super::recovery::seal_zygote_for_fork();
         match leap_sys::process::fork_child_pidfd("simp-restage") {
             Ok(None) => {
-                leap_sys::write_watch::disarm();
+                leap_sys::write_watch::in_child_reset(attempt_id);
+                leap_sys::write_watch::arm_lane();
                 crate::kernel::worker::allocator_after_fork();
+                crate::shared::set_zygote_mode(false);
                 crate::build::recovery::yield_to_zygote();
+                leap_sys::write_watch::set_phase(1);
                 let code = match self.cx.e.m.info.write_restage_simp(&path) {
                     Ok(_) => 0,
                     Err(e) => { eprintln!("simp restage {number} helper failed: {e}"); 1 }
                 };
+                leap_sys::write_watch::set_phase(2);
+                if watch_on && leap_sys::write_watch::mode().watch_lane() {
+                    use std::os::unix::ffi::OsStrExt;
+                    let wlog = std::path::Path::new(std::ffi::OsStr::from_bytes(&watch_log_buf[..watch_log_len]));
+                    let lb = std::str::from_utf8(&label_buf[..label_len]).unwrap_or("helper:simp-restage");
+                    leap_sys::write_watch::finish_and_append_jsonl(wlog, "helper", lb, if code == 0 { "normal" } else { "error" });
+                }
                 leap_sys::process::exit_now(code);
             }
             Ok(Some((pid, pidfd))) => {
@@ -1244,18 +1279,47 @@ impl<'a> Zygote<'a> {
             self.cx.e.m.info.begin_async_restage_inst();
         }
         self.freeze_for_fork();
+        let watch_on = leap_sys::write_watch::enabled();
+        let attempt_id = if watch_on { leap_sys::write_watch::next_attempt_id() } else { 0 };
+        let mut watch_log_buf = [0u8; 4096];
+        let mut watch_log_len = 0usize;
+        let mut label_buf = [0u8; 64];
+        let mut label_len = 0usize;
+        if watch_on {
+            use std::os::unix::ffi::OsStrExt;
+            let wlog = self.root.join("write-watch-zygote.jsonl");
+            let lb = format!("helper:inst-restage-{number}");
+            leap_sys::write_watch::log_dispatch(&wlog, attempt_id, 0, &lb);
+            let wb = wlog.as_os_str().as_bytes();
+            assert!(wb.len() <= watch_log_buf.len(), "watch log path exceeds stack buffer");
+            watch_log_buf[..wb.len()].copy_from_slice(wb);
+            watch_log_len = wb.len();
+            assert!(lb.len() <= label_buf.len(), "helper label exceeds stack buffer");
+            label_buf[..lb.len()].copy_from_slice(lb.as_bytes());
+            label_len = lb.len();
+        }
         leap_sys::allocator::before_fork();
         // The helper maps what the zygote made so far, as a lane does: the zygote seals it as for a lane's fork.
         super::recovery::seal_zygote_for_fork();
         match leap_sys::process::fork_child_pidfd("inst-restage") {
             Ok(None) => {
-                leap_sys::write_watch::disarm();
+                leap_sys::write_watch::in_child_reset(attempt_id);
+                leap_sys::write_watch::arm_lane();
                 crate::kernel::worker::allocator_after_fork();
+                crate::shared::set_zygote_mode(false);
                 crate::build::recovery::yield_to_zygote();
+                leap_sys::write_watch::set_phase(1);
                 let code = match self.cx.e.m.info.write_restage_inst(&path) {
                     Ok(_) => 0,
                     Err(e) => { eprintln!("inst restage {number} helper failed: {e}"); 1 }
                 };
+                leap_sys::write_watch::set_phase(2);
+                if watch_on && leap_sys::write_watch::mode().watch_lane() {
+                    use std::os::unix::ffi::OsStrExt;
+                    let wlog = std::path::Path::new(std::ffi::OsStr::from_bytes(&watch_log_buf[..watch_log_len]));
+                    let lb = std::str::from_utf8(&label_buf[..label_len]).unwrap_or("helper:inst-restage");
+                    leap_sys::write_watch::finish_and_append_jsonl(wlog, "helper", lb, if code == 0 { "normal" } else { "error" });
+                }
                 leap_sys::process::exit_now(code);
             }
             Ok(Some((pid, pidfd))) => {
@@ -1363,9 +1427,11 @@ impl<'a> Zygote<'a> {
             crate::elab::lean_meta::rebox_for_epoch::<crate::meta::Meta>();
             crate::elab::lean_meta::absorb_learned(&mut self.cx.e, &fresh_learned, &slots)
         };
-        let p1 = leap_sys::allocator::pub_used_bytes();
-        if p1 > p0 + 64 * 1024 {
-            eprintln!("[pub-arena] absorb_learned(prep={prepared}, slots={resolved}) +{:.2} MiB", (p1 - p0) as f64 / (1024.0 * 1024.0));
+        if leap_sys::allocator::pub_trace() {
+            let p1 = leap_sys::allocator::pub_used_bytes();
+            if p1 > p0 + 64 * 1024 {
+                eprintln!("[pub-arena] absorb_learned(prep={prepared}, slots={resolved}) +{:.2} MiB", (p1 - p0) as f64 / (1024.0 * 1024.0));
+            }
         }
         if added > 0 || prepared > 0 || resolved > 0 {
             self.fork_dirty = true;

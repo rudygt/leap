@@ -142,6 +142,7 @@ def main(argv):
     coverage_lost_reports = [
         r for r in (lanes + zygotes)
         if r.get('coverageLost') or r.get('overflowUnprotects', 0) > 0
+        or r.get('unexpectedEfaults', 0) > 0
         or r.get('faultsDropped', 0) > 0 or r.get('rearmOverflow')
         or r.get('totalFaults', 0) > r.get('recorded', 0)
     ]

@@ -32,8 +32,9 @@ mod syntax;
 mod term;
 mod units;
 
-#[global_allocator]
-static GLOBAL: leap_sys::write_watch::WatchedMiMalloc = leap_sys::write_watch::WatchedMiMalloc;
+// Allocations route through `std::alloc::System` to `leap-sys/src/allocator.c`'s C allocator
+// overrides (mimalloc before `freeze_base()`, `priv_arena`/`pub_arena` in a frozen zygote, and
+// `lane_arena` in forked lanes).
 
 fn main() {
     leap_sys::write_watch::register_current_thread();

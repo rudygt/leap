@@ -1407,8 +1407,10 @@ impl KernelBufReader {
     fn read_checked(inner: &mut dyn Read, buf: &mut [u8]) -> std::io::Result<usize> {
         match inner.read(buf) {
             Err(e) if e.raw_os_error() == Some(libc::EFAULT) && leap_sys::write_watch::enabled() => {
-                // Linux syscalls return EFAULT on PROT_READ pages instead of raising SIGSEGV; touch each
-                // page in userspace so write-watch records the shared-page write and unprotects it.
+                // Linux syscalls return EFAULT on PROT_READ pages instead of raising SIGSEGV; mark
+                // the run inconclusive for unexpected EFAULT and touch each page so write-watch
+                // records the shared-page write and unprotects it.
+                leap_sys::write_watch::note_unexpected_efault();
                 for off in (0..buf.len()).step_by(4096) {
                     buf[off] = 0;
                 }

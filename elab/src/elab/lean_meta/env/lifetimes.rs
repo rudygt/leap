@@ -775,84 +775,103 @@ pub(in crate::elab::lean_meta) fn warm_module_parser_decodes<C: Core>(
         }
         return Ok(true);
     }
-    let module_name = rt.elab().module;
-    let env = environment(rt, module_name)?;
-    let opts = super::super::options::header(rt)?;
-    let ctx = State::from(Obj::ctor(0, [env.into_obj(), opts.erase()], 0));
-    ensure_zygote_parser_decode(rt, &ctx)?;
-    let Some((_, mut pstate, decode_fn, add_fn)) = rt.host.exts.zygote_parser_decode.clone() else {
-        return Ok(false);
+    let saved_versions = if leap_sys::allocator::zygote_routing() {
+        let v = rt.host.exts.versions.clone();
+        let vs = rt.host.exts.version_scopes.clone();
+        let vr = rt.host.exts.version_records.clone();
+        Some((
+            std::mem::replace(&mut rt.host.exts.versions, v),
+            std::mem::replace(&mut rt.host.exts.version_scopes, vs),
+            std::mem::replace(&mut rt.host.exts.version_records, vr),
+        ))
+    } else {
+        None
     };
-    let mut pstate_changed = false;
-    for arr_s in arrays {
-        let arr_ref = arr_s.ref_handle();
-        for k in 0..arr_ref.array_size() {
-            let entry = arr_ref.array_get(k);
-            let global = entry.obj_tag() == 0;
-            let alpha = entry.field(if global { 0 } else { 1 });
-            let alpha_tag = alpha.obj_tag();
-            if alpha_tag == 2 {
-                // `OLeanEntry.category`: update `pstate.categories` so subsequent parsers see this category.
-                let out = rt.apply_obj(decode_fn.clone().into_obj(), [
-                    pstate.clone().into_obj(),
-                    alpha.to_owned(),
-                    ctx.clone().into_obj(),
-                    Obj::scalar(0),
-                ]);
-                if let Ok(out) = out && let Ok(beta) = est_value_obj(rt, out, "zygote parser category") {
-                    if let Ok(next) = rt.apply_obj::<Obj>(add_fn.clone().into_obj(), [pstate.clone().into_obj(), beta]) {
-                        pstate = State::from(next);
-                        pstate_changed = true;
+    let module_name = rt.elab().module;
+    let res: R<bool> = (|| {
+        let env = environment(rt, module_name)?;
+        let opts = super::super::options::header(rt)?;
+        let ctx = State::from(Obj::ctor(0, [env.into_obj(), opts.erase()], 0));
+        ensure_zygote_parser_decode(rt, &ctx)?;
+        let Some((_, mut pstate, decode_fn, add_fn)) = rt.host.exts.zygote_parser_decode.clone() else {
+            return Ok(false);
+        };
+        let mut pstate_changed = false;
+        for arr_s in arrays {
+            let arr_ref = arr_s.ref_handle();
+            for k in 0..arr_ref.array_size() {
+                let entry = arr_ref.array_get(k);
+                let global = entry.obj_tag() == 0;
+                let alpha = entry.field(if global { 0 } else { 1 });
+                let alpha_tag = alpha.obj_tag();
+                if alpha_tag == 2 {
+                    // `OLeanEntry.category`: update `pstate.categories` so subsequent parsers see this category.
+                    let out = rt.apply_obj(decode_fn.clone().into_obj(), [
+                        pstate.clone().into_obj(),
+                        alpha.to_owned(),
+                        ctx.clone().into_obj(),
+                        Obj::scalar(0),
+                    ]);
+                    if let Ok(out) = out && let Ok(beta) = est_value_obj(rt, out, "zygote parser category") {
+                        if let Ok(next) = rt.apply_obj::<Obj>(add_fn.clone().into_obj(), [pstate.clone().into_obj(), beta]) {
+                            pstate = State::from(next);
+                            pstate_changed = true;
+                        }
                     }
-                }
-            } else if alpha_tag == 3 {
-                // `OLeanEntry.parser`: decode once and cache persistent/published result by immutable entry address.
-                let key = alpha.addr();
-                if rt.host.exts.cached_parser_decodes.contains_key(&key) {
-                    continue;
-                }
-                let out = rt.apply_obj(decode_fn.clone().into_obj(), [
-                    pstate.clone().into_obj(),
-                    alpha.to_owned(),
-                    ctx.clone().into_obj(),
-                    Obj::scalar(0),
-                ]);
-                if let Ok(out) = out && let Ok(beta) = est_value_obj(rt, out, "zygote parser decode") {
-                    beta.borrow().lasting();
-                    if let Ok(published) = realize::imported_state(rt, beta.borrow(), Ref::scalar(0)) {
-                        let published = if leap_sys::allocator::zygote_routing() {
-                            lean_rt::obj::copy_priv_to_shared(published.borrow())
-                                .expect("publish cached parser decode to pub_arena")
-                        } else {
-                            published
-                        };
-                        published.borrow().lasting();
-                        rt.host.exts.cached_parser_decodes.insert(key, State::from(published));
+                } else if alpha_tag == 3 {
+                    // `OLeanEntry.parser`: decode once and cache persistent/published result by immutable entry address.
+                    let key = alpha.addr();
+                    if rt.host.exts.cached_parser_decodes.contains_key(&key) {
+                        continue;
+                    }
+                    let out = rt.apply_obj(decode_fn.clone().into_obj(), [
+                        pstate.clone().into_obj(),
+                        alpha.to_owned(),
+                        ctx.clone().into_obj(),
+                        Obj::scalar(0),
+                    ]);
+                    if let Ok(out) = out && let Ok(beta) = est_value_obj(rt, out, "zygote parser decode") {
+                        beta.borrow().lasting();
+                        if let Ok(published) = realize::imported_state(rt, beta.borrow(), Ref::scalar(0)) {
+                            let published = if leap_sys::allocator::zygote_routing() {
+                                lean_rt::obj::copy_priv_to_shared(published.borrow())
+                                    .expect("publish cached parser decode to pub_arena")
+                            } else {
+                                published
+                            };
+                            published.borrow().lasting();
+                            rt.host.exts.cached_parser_decodes.insert(key, State::from(published));
+                        }
                     }
                 }
             }
         }
-    }
-    if pstate_changed && let Some((_, ref mut saved, _, _)) = rt.host.exts.zygote_parser_decode {
-        let pstate = if leap_sys::allocator::zygote_routing() {
-            lean_rt::obj::copy_priv_to_shared(pstate.ref_handle())
-                .map(State::from)
-                .unwrap_or(pstate)
-        } else {
-            pstate
-        };
-        *saved = pstate;
-    }
-    let _ = warm_module_keyed_decodes(rt, id)?;
-    // Leave no restored module's environment or header cached in the zygote across forks.
-    if leap_sys::allocator::zygote_routing() {
-        let _priv = leap_sys::allocator::enter_zygote_private();
+        if pstate_changed && let Some((_, ref mut saved, _, _)) = rt.host.exts.zygote_parser_decode {
+            let pstate = if leap_sys::allocator::zygote_routing() {
+                lean_rt::obj::copy_priv_to_shared(pstate.ref_handle())
+                    .map(State::from)
+                    .unwrap_or(pstate)
+            } else {
+                pstate
+            };
+            *saved = pstate;
+        }
+        let _ = warm_module_keyed_decodes(rt, id)?;
+        Ok(true)
+    })();
+    // Leave no restored module's environment, header, or private version tables cached across forks.
+    if let Some((orig_v, orig_vs, orig_vr)) = saved_versions {
         rt.host.exts.envs.clear();
         rt.host.exts.headers.clear();
         rt.host.exts.imported_states.clear();
         rt.host.exts.ordered_entries.clear();
         forget_states(rt);
-        return Ok(true);
+        rt.host.exts.versions = orig_v;
+        rt.host.exts.version_scopes = orig_vs;
+        rt.host.exts.version_records = orig_vr;
+        rt.host.exts.free_versions.clear();
+        rt.host.exts.dead_versions.borrow_mut().clear();
+        return res;
     }
     rt.host.exts.envs.clear();
     rt.host.exts.headers.clear();
@@ -860,7 +879,7 @@ pub(in crate::elab::lean_meta) fn warm_module_parser_decodes<C: Core>(
     rt.host.exts.ordered_entries.clear();
     forget_states(rt);
     rt.host.hs.collect_lasting();
-    Ok(true)
+    res
 }
 
 /// Pre-decode `Lean.KeyedDeclsAttribute` entries exported by a restored build module when its `module_entries`
