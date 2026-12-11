@@ -13716,32 +13716,23 @@ pub(in crate::elab::lean_meta) fn caught_up_states<C: Core>(rt: &mut Rt<H<C>>) -
     Ok(rt.host.exts.base.clone())
 }
 
-/// The persistent compiler extensions registered in `rt`, by index: pre-seeds the compiler worker's read barrier.
-pub(in crate::elab::lean_meta) fn compiler_extension_indices<C: Core>(rt: &mut Rt<H<C>>) -> R<Vec<usize>> {
+/// The persistent compiler output extensions registered in `rt`, plus the optional indices of `inlineAttrs` and
+/// `implementedByAttr` (which a compile job only modifies when it carries `inlines` or `impls` marks).
+pub(in crate::elab::lean_meta) fn compiler_extension_indices<C: Core>(rt: &mut Rt<H<C>>) -> R<(Vec<usize>, Option<usize>, Option<usize>)> {
     let names = extension_names(rt)?;
-    Ok(names.into_iter().filter_map(|(i, n)| {
-        let is_compiler = n.starts_with("Lean.Compiler.")
-            || n.starts_with("Lean.IR.")
-            || matches!(
-                n.as_str(),
-                "implemented_by"
-                    | "Lean.implementedByAttr"
-                    | "inline"
-                    | "specialize"
-                    | "extern"
-                    | "Lean.externAttr"
-                    | "export"
-                    | "Lean.exportAttr"
-                    | "tagged_return"
-                    | "unbox"
-                    | "never_extract"
-                    | "csimp"
-                    | "Lean.CSimp.ext"
-                    | "Lean.extraModUses"
-                    | "Lean.indirectModUseExt"
-            );
-        is_compiler.then_some(i)
-    }).collect())
+    let mut output = Vec::new();
+    let mut inline_ext = None;
+    let mut impl_ext = None;
+    for (i, n) in names {
+        if n == "Lean.Compiler.inlineAttrs" || n == "inline" {
+            inline_ext = Some(i);
+        } else if n == "Lean.implementedByAttr" || n == "implemented_by" {
+            impl_ext = Some(i);
+        } else if n.starts_with("Lean.Compiler.LCNF.") || n.starts_with("Lean.IR.") {
+            output.push(i);
+        }
+    }
+    Ok((output, inline_ext, impl_ext))
 }
 
 /// The module's scope operations so far (`Exts::scope_log`).

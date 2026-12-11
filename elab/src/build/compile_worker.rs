@@ -94,13 +94,15 @@ impl Seed {
         };
         report.runtime = install;
         report.phases.insert(0, ("runtime", install.0, install.1));
+        let mut transport = crate::elab::lean_meta::CompileWorkerTransport::default();
         for (job, result) in requests {
             let t = Instant::now();
-            let done = cx.e.run_compile_job(job);
+            let done = cx.e.run_compile_job(job, &mut transport);
             report.jobs.push(t.elapsed().as_secs_f64());
             if result.send(done).is_err() { break; }
         }
         report.resident = super::driver::resident();
+        drop(transport);
         drop(cx);
         drop(lifetime);
         Ok(report)

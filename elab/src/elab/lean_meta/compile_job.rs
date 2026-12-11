@@ -99,6 +99,14 @@ pub(crate) struct Done {
     seconds: f64,
 }
 
+/// Persistent per-module worker transport memo: pins previously sent roots so their addresses cannot be reused
+/// and avoids re-walking unchanged subgraphs on later jobs.
+#[derive(Default)]
+pub(crate) struct WorkerTransport {
+    known_addrs: FxHashSet<usize>,
+    pinned_roots: Vec<Obj>,
+}
+
 /// A worker: send it a job, receive the job's effects when it is done.
 pub(crate) type Worker = Box<dyn FnMut(Job) -> Receiver<Result<Done, String>>>;
 
@@ -114,6 +122,8 @@ struct Pending {
     reads: FxHashSet<usize>,
     /// Serial record index in `e.module_records` where this job's records belong.
     record_slot: usize,
+    has_inlines: bool,
+    has_impls: bool,
     command: usize,
     row: usize,
 }
@@ -175,16 +185,23 @@ struct Queue {
     pending: VecDeque<Pending>,
     taken: Vec<Taken>,
     /// Extensions whose read or write on the command thread waits for pending worker jobs (pre-seeded with Lean's
-    /// compiler extensions and `extraModUses`, plus any dynamically observed in `done.changed`).
+    /// LCNF/IR output extensions, plus any dynamically observed in `done.changed` other than `inline_ext`/`impl_ext`).
     read_wait: FxHashSet<usize>,
+    /// `inlineAttrs` and `implementedByAttr` indices: only waited on when a pending job carries `inlines` / `impls`.
+    inline_ext: Option<usize>,
+    impl_ext: Option<usize>,
     /// Extensions that at least one committed worker job actually changed: checked for command-thread divergence.
     changed: FxHashSet<usize>,
+    /// Diagnostic: per-extension wait count and wait seconds triggered by `on_read`.
+    wait_by_ext: FxHashMap<usize, (usize, f64)>,
     /// The live states after the last commit.
     committed: Option<env::ExtensionStates>,
     /// Monotonic epoch incremented on each committed job.
     commit_epoch: u64,
     /// Latest committed state per extension index, for re-applying after `restore_environment`.
     committed_states: FxHashMap<usize, CommittedState>,
+    /// Incremental replay memo: maps previously transported worker object addresses to their command-thread `Obj`s.
+    replayed: FxHashMap<usize, Obj>,
     command: usize,
     rows: Vec<Row>,
     /// Records or messages taken after their command.
@@ -313,8 +330,13 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
         let options = options::BranchScopeOptions::capture(&mut meta.rt).map_err(meta_err)?;
         (from, from_scope_len, scope_ops, options, seed_changed)
     };
-    if let Some(indices) = seed_changed {
-        QUEUE.with(|q| q.borrow_mut().read_wait.extend(indices));
+    if let Some((indices, inline_ext, impl_ext)) = seed_changed {
+        QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            q.read_wait.extend(indices);
+            q.inline_ext = inline_ext;
+            q.impl_ext = impl_ext;
+        });
     }
     // The command thread changed a state a job had changed, with no job out: it compiled on its own.
     let diverged = QUEUE.with(|q| {
@@ -358,6 +380,8 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
         inlines: all_inlines.iter().map(|&(n, k, attr)| (wire(names, n), k, attr)).collect(),
         impls: all_impls.iter().map(|&(n, i)| (wire(names, n), wire(names, i))).collect(),
     };
+    let has_inlines = !all_inlines.is_empty();
+    let has_impls = !all_impls.is_empty();
     let label: Vec<String> = groups.iter().flat_map(|g| g.names.iter().map(|&n| names.display(n))).collect();
     let record_slot = ModuleMark::record_slot(e);
     QUEUE.with(|q| {
@@ -366,7 +390,7 @@ pub(super) fn on_worker<C: Core>(e: &mut Elab<C>, groups: &[CompileGroup], inlin
         let command = q.command;
         let row = q.rows.len();
         q.rows.push(Row { names: label.join(","), command, capture: t0.elapsed().as_secs_f64(), sent: Some(Instant::now()), ..Row::default() });
-        q.pending.push_back(Pending { reply, from, from_rev, from_scope_len, reads: FxHashSet::default(), record_slot, command, row });
+        q.pending.push_back(Pending { reply, from, from_rev, from_scope_len, reads: FxHashSet::default(), record_slot, has_inlines, has_impls, command, row });
     });
     Ok(true)
 }
@@ -379,7 +403,10 @@ pub(in crate::elab::lean_meta) fn reading(index: usize) -> bool {
         if q.pending.is_empty() || q.committing {
             return false;
         }
-        if q.read_wait.contains(&index) {
+        if q.read_wait.contains(&index)
+            || (q.inline_ext == Some(index) && q.pending.iter().any(|p| p.has_inlines))
+            || (q.impl_ext == Some(index) && q.pending.iter().any(|p| p.has_impls))
+        {
             return true;
         }
         for p in q.pending.iter_mut() {
@@ -392,7 +419,20 @@ pub(in crate::elab::lean_meta) fn reading(index: usize) -> bool {
 /// Before the command thread reads or sets extension `index`'s state: commit the jobs out if the read waits for them
 /// ([`reading`]).
 pub(in crate::elab::lean_meta) fn on_read<C: Core>(rt: &mut Rt<MetaHost<C>>, index: usize) -> lean_rt::interp::R<()> {
-    if reading(index) { commit_states(rt, true) } else { Ok(()) }
+    if reading(index) {
+        let t0 = Instant::now();
+        let r = commit_states(rt, true);
+        let dt = t0.elapsed().as_secs_f64();
+        QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            let entry = q.wait_by_ext.entry(index).or_insert((0, 0.0));
+            entry.0 += 1;
+            entry.1 += dt;
+        });
+        r
+    } else {
+        Ok(())
+    }
 }
 
 /// Stop the queue and drop any remaining pending jobs after a fatal worker or commit failure so subsequent commands
@@ -477,11 +517,13 @@ fn commit<C: Core>(rt: &mut Rt<MetaHost<C>>, done: Done, p: &Pending) -> lean_rt
             return Err(Trap(format!("the command thread read extension {i}'s state while a worker's compile changed it")));
         }
     }
-    let objs = done.graph.replay(rt, &Default::default());
+    let (objs, new_memo) = QUEUE.with(|q| {
+        let q = q.borrow();
+        done.graph.replay_incremental(rt, &Default::default(), &q.replayed)
+    });
     let (states, entries) = objs.split_at(done.changed.len());
     let mut records = Vec::with_capacity(done.records.len());
     for (record, entries) in done.records.into_iter().zip(entries) {
-
         crate::record::Record::from_json(&mut rt.elab().m.st().names, &crate::json::J::parse(&record))
             .map_err(|e| Trap(format!("a worker's record {record}: {e}")))?;
         records.push(LeanRecord { record, entries: entries.clone().downcast().map_err(Trap)? });
@@ -495,13 +537,16 @@ fn commit<C: Core>(rt: &mut Rt<MetaHost<C>>, done: Done, p: &Pending) -> lean_rt
     // Publish infallibly.
     QUEUE.with(|q| {
         let mut q = q.borrow_mut();
+        q.replayed.extend(new_memo);
         q.commit_epoch += 1;
         let epoch = q.commit_epoch;
         for prep in prepared {
             let i = prep.index;
             let state = prep.state.clone();
             env::publish_live_state(rt, &prep, p.from_rev, p.from_scope_len);
-            q.read_wait.insert(i);
+            if q.inline_ext != Some(i) && q.impl_ext != Some(i) {
+                q.read_wait.insert(i);
+            }
             q.changed.insert(i);
             for later in q.pending.iter_mut() {
                 later.from.insert(i, state.clone());
@@ -600,9 +645,12 @@ pub(crate) fn report() -> Vec<String> {
             "cmd={} names={} capture={:.4} wait={:.4} commit={:.4} worker={:.4} out={:.4} records={} messages={}",
             r.command, r.names, r.capture, r.wait, r.commit, r.worker, r.out, r.records, r.messages)).collect();
         let sum = |f: fn(&Row) -> f64| q.rows.iter().map(f).sum::<f64>();
-        lines.push(format!("jobs={} capture={:.3} wait={:.3} commit={:.3} worker={:.3} late={} stopped={} changed={:?}",
+        let mut waits: Vec<_> = q.wait_by_ext.iter().map(|(&i, &(n, s))| (s, i, n)).collect();
+        waits.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let waits_s: Vec<String> = waits.into_iter().take(6).map(|(s, i, n)| format!("{i}:{n}x/{s:.3}s")).collect();
+        lines.push(format!("jobs={} capture={:.3} wait={:.3} commit={:.3} worker={:.3} late={} stopped={} waits=[{}] changed={:?}",
             q.rows.len(), sum(|r| r.capture), sum(|r| r.wait), sum(|r| r.commit), sum(|r| r.worker), q.late, q.stopped,
-            { let mut c: Vec<_> = q.changed.iter().copied().collect(); c.sort(); c }));
+            waits_s.join(","), { let mut c: Vec<_> = q.changed.iter().copied().collect(); c.sort(); c }));
         lines
     })
 }
@@ -610,7 +658,7 @@ pub(crate) fn report() -> Vec<String> {
 impl Elab<NativeMeta> {
     /// Run `job` on this worker's elaborator: install the module's additions it carries, compile, and take the
     /// extension states the compile changed, the records of its command and its messages.
-    pub(crate) fn run_compile_job(&mut self, job: Job) -> Result<Done, String> {
+    pub(crate) fn run_compile_job(&mut self, job: Job, transport: &mut WorkerTransport) -> Result<Done, String> {
         let t0 = Instant::now();
         match job.delta {
             (true, delta) => delta.install_module(self)?,
@@ -676,7 +724,7 @@ impl Elab<NativeMeta> {
         // A closure of a function this runtime added means nothing in the command thread's.
         let local: FxHashSet<u32> = (rt.imported_function_count() as u32..rt.fns.len() as u32).collect();
         let refs: Vec<_> = roots.iter().map(Obj::borrow).collect();
-        let graph = match BranchLeanGraph::capture(rt, &refs, &local) {
+        let graph = match BranchLeanGraph::capture_incremental(rt, &refs, &local, &mut transport.known_addrs) {
             Ok(graph) => graph,
             Err(e) => {
                 let names = env::extension_names(rt).map_err(|Trap(t)| t)?;
@@ -691,6 +739,8 @@ impl Elab<NativeMeta> {
                 return Err(format!("{e} ({})", refused.join("; ")));
             }
         };
+        drop(refs);
+        transport.pinned_roots.extend(roots);
         Ok(Done { graph, changed, records: texts, messages, seconds: t0.elapsed().as_secs_f64() })
     }
 }

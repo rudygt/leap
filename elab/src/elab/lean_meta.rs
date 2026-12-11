@@ -63,8 +63,8 @@ pub mod parser;
 mod phm;
 mod proof_runtime;
 mod compile_job;
-pub(crate) use compile_job::{Done as CompileDone, Job as CompileJob, at_command as compile_at_command, flush as compile_flush,
-    report as compile_report, set_worker as set_compile_worker};
+pub(crate) use compile_job::{Done as CompileDone, Job as CompileJob, WorkerTransport as CompileWorkerTransport,
+    at_command as compile_at_command, flush as compile_flush, report as compile_report, set_worker as set_compile_worker};
 pub(in crate::elab) use compile_job::enter_discarded_environment as compile_enter_discarded;
 mod proof_graph;
 pub(crate) use proof_runtime::ProofRuntime;

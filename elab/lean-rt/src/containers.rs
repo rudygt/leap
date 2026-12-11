@@ -573,6 +573,24 @@ unsafe impl Send for SendObjs {}
 impl SendObjs {
     /// Verify `roots` are safe to move to another thread, mark every reachable object multi-threaded, and wrap them.
     pub fn try_new(roots: Vec<Obj>, images: &crate::images::Images) -> Result<Self, &'static str> {
+        Self::try_new_with_certified(roots, images, None)
+    }
+
+    /// Like `try_new`, skipping subgraphs rooted at addresses in `certified` that were already validated, marked
+    /// multi-threaded, and kept alive by the caller.
+    pub fn try_new_incremental(
+        roots: Vec<Obj>,
+        images: &crate::images::Images,
+        certified: &rustc_hash::FxHashSet<usize>,
+    ) -> Result<Self, &'static str> {
+        Self::try_new_with_certified(roots, images, Some(certified))
+    }
+
+    fn try_new_with_certified(
+        roots: Vec<Obj>,
+        images: &crate::images::Images,
+        certified: Option<&rustc_hash::FxHashSet<usize>>,
+    ) -> Result<Self, &'static str> {
         let mut ranges = Vec::new();
         images.mapped_ranges(&mut ranges);
         ranges.sort_unstable();
@@ -588,6 +606,9 @@ impl SendObjs {
             }
             let addr = o.addr();
             if o.is_persistent() && in_image(addr) {
+                continue;
+            }
+            if certified.is_some_and(|c| c.contains(&addr)) {
                 continue;
             }
             if !seen.insert(addr) {
