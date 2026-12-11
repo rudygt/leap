@@ -17,6 +17,7 @@ const GRIND: &str = "_private.Lean.Meta.Tactic.Grind.MarkNestedSubsingletons.0.L
 const INFER: &str = "_private.Lean.Meta.InferType.0.Lean.Meta";
 
 /// `getConstInfo` as `classifyResultType` specializes it, which exists only in its IR.
+#[derive(Clone)]
 pub(super) struct Functions {
     const_info: MetaFn<(Obj<lean::Name>,), lean::ConstantInfo>,
 }

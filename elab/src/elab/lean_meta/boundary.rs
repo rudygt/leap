@@ -149,6 +149,12 @@ pub(super) struct TermStates {
 }
 
 impl TermStates {
+    /// No term state is running at the seal: a module's start with none.
+    pub(super) fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.roots.is_empty() && sealed.own.is_empty() && sealed.synthesis_scopes.is_empty(), "a term state at the seal");
+        Self { current: sealed.current, ..Self::default() }
+    }
+
     /// The roots' mark before a `runTerm` or `runTactic`, for `end_term_state_roots` after it.
     pub fn roots(&self) -> usize {
         self.roots.len()

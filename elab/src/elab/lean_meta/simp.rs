@@ -145,7 +145,7 @@ pub struct LeanSimproc {
 }
 
 /// Why `mainCore` calls ran from IR, and how many ran on the native simp.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Counts {
     /// Calls and instructions (those of callbacks included), and the instructions mapping took.
     pub native: (u64, u64),

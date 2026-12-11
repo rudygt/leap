@@ -63,6 +63,11 @@ impl EpochTree {
         std::mem::forget(old);
     }
 
+    #[allow(dead_code)]
+    pub(super) fn view(sealed: &'static Self) -> Self {
+        Self { by_epoch: sealed.by_epoch.clone(), frozen_len: sealed.frozen_len, module_start: sealed.module_start }
+    }
+
     fn segment(&self, epoch: usize) -> &Shared<Segment> {
         &self.by_epoch[epoch]
     }

@@ -18,6 +18,7 @@ type VisitArgs<'a> = (Obj, Obj, bool, bool, bool, Obj<lean::Expr>, Ref<'a, Cache
 
 /// The visitor's Lean helpers: its component name, its body (the cache miss: the steps, binders and children) and
 /// its cache insertion.
+#[derive(Clone)]
 pub(super) struct Visit {
     component: Fun<(), Obj<Str>>,
     body: Fun<(Obj<Str>, Obj, Obj<lean::Expr>, Obj, bool, bool, bool, Ref<'static, Cache>, Ref<'static, lean::MetaContext>, Ref<'static, StRef<lean::MetaState>>, Ref<'static, lean::CoreContext>, Ref<'static, StRef<lean::CoreState>>, Erased), Obj<IoResult<lean::Expr>>>,

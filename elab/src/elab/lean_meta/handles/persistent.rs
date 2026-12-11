@@ -50,6 +50,16 @@ impl Persistent {
         self.miss1.set(usize::MAX);
     }
 
+    /// The sealed pages, oldest first, as this table's published layers.
+    pub(super) fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.zygote_pages.is_empty(), "a module's table over another's");
+        let mut pub_pages = Vec::with_capacity(sealed.pub_pages.len() + 2);
+        if !sealed.base_pages.is_empty() { pub_pages.push(&sealed.base_pages); }
+        pub_pages.extend(sealed.pub_pages.iter().copied());
+        if !sealed.pages.is_empty() { pub_pages.push(&sealed.pages); }
+        Self { pub_pages, len: sealed.len, ..Self::default() }
+    }
+
     #[inline(always)]
     pub(super) fn contains(&self, address: usize) -> bool {
         debug_assert_eq!(address & 7, 0);

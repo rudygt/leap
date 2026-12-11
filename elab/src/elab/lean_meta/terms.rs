@@ -82,6 +82,7 @@ pub(super) enum FindPred {
 }
 
 /// The Lean functions the term primitives call, resolved and checked against their declarations at load.
+#[derive(Clone)]
 pub(super) struct Fns {
     transform_visit: transform::Visit,
     sharing: sharing::Functions,

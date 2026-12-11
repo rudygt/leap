@@ -147,6 +147,16 @@ impl Published {
         self.live_after_sweep = 0;
     }
 
+    /// The sealed nodes, oldest first, as this index's published layers.
+    fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.zygote_nodes.is_empty(), "a module's index over another's");
+        let mut pub_nodes = Vec::with_capacity(sealed.pub_nodes.len() + 2);
+        if !sealed.base_nodes.is_empty() { pub_nodes.push(&sealed.base_nodes); }
+        pub_nodes.extend(sealed.pub_nodes.iter().copied());
+        if !sealed.nodes.is_empty() { pub_nodes.push(&sealed.nodes); }
+        Self { pub_nodes, ..Self::default() }
+    }
+
     #[inline]
     fn ensure_nodes_epoch(&mut self) {
         if leap_sys::allocator::zygote_routing() {
@@ -683,6 +693,18 @@ impl Objects {
         let old_owned_states = std::mem::take(&mut self.owned_states);
         let old_handoff = std::mem::take(&mut self.handoff_pure);
         std::mem::forget((old_stable, old_versions, old_owned_versions, old_owned_states, old_handoff));
+    }
+
+    pub(crate) fn view(sealed: &'static Self) -> Self {
+        Self {
+            stable: FxHashMap::default(),
+            persistent: super::persistent::Persistent::view(&sealed.persistent),
+            published: Published::view(&sealed.published),
+            handoff_pure: FxHashSet::default(),
+            versions: Default::default(),
+            owned_versions: FxHashMap::default(),
+            owned_states: Default::default(),
+        }
     }
 
     pub(crate) fn end_declaration(&mut self) {

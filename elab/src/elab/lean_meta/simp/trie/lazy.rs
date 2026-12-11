@@ -122,6 +122,13 @@ impl LazyTries {
         std::mem::forget((old_s, old_i, old_bs, old_bi));
     }
 
+    #[allow(dead_code)]
+    pub(in crate::elab::lean_meta) fn view(sealed: &'static Self) -> Self {
+        assert!(!sealed.lane_mode, "a module's tries over another's");
+        Self { open_simp: Vec::new(), open_inst: Vec::new(), folding: sealed.folding, made: sealed.made, forced: sealed.forced,
+            check: sealed.check, lane_mode: true, lane_built_simp: Default::default(), lane_built_inst: Default::default() }
+    }
+
     /// Lazy subtrees made and built.
     pub(in crate::elab::lean_meta) fn counts(&self) -> (usize, usize) { (self.made, self.forced) }
 

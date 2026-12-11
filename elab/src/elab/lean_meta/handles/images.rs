@@ -21,6 +21,17 @@ impl ImageRanges {
         std::mem::forget((old_exports, old_ranges));
         self.epoch = leap_sys::allocator::publish_epoch();
     }
+
+    pub(super) fn view(sealed: &'static Self) -> Self {
+        Self {
+            generation: sealed.generation,
+            exports: sealed.exports.clone(),
+            ranges: sealed.ranges.clone(),
+            epoch: leap_sys::allocator::publish_epoch(),
+            hit: sealed.hit,
+            miss: sealed.miss,
+        }
+    }
     fn ensure_exports_epoch(&mut self) {
         if leap_sys::allocator::zygote_routing() {
             let cur = leap_sys::allocator::publish_epoch();

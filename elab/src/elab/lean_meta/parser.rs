@@ -63,6 +63,13 @@ impl<C: Core + 'static> Parsing<C> {
         let old_aliases = self.aliases.take();
         std::mem::forget((old_native, old_ctxs, old_tokens, old_aliases));
     }
+
+    /// No parsing call runs at the seal: a module's start with none.
+    #[allow(dead_code)]
+    pub(super) fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.ctxs.is_empty(), "a parsing call at the seal");
+        Self::default()
+    }
 }
 
 lean_rt::prim! {

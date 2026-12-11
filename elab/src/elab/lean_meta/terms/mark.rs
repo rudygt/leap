@@ -33,6 +33,7 @@ impl<'a> Context<'a> {
 
 /// `markNestedSubsingletons`' closed terms its visitor applies to a nested proof's and a decidable's type, which
 /// exist only in its IR.
+#[derive(Clone)]
 pub(super) struct Constants {
     proof: Fun<(), Obj<lean::Expr>>,
     decidable: Fun<(), Obj<lean::Expr>>,

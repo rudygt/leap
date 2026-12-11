@@ -4,7 +4,7 @@ use super::*;
 use rustc_hash::FxHashSet;
 
 /// Import-layer IDs are dense within a chain; disjoint chains need not allocate one another's key slots.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct LayerKeys {
     pages: Vec<Option<Box<[u32; 256]>>>,
 }
@@ -23,7 +23,7 @@ impl LayerKeys {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ImportPlan {
     modules: FxHashMap<String, usize>,
     current: usize,
