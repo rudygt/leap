@@ -314,11 +314,11 @@ fn load_from(dir: &std::path::Path, artifacts_dir: Option<&std::path::Path>, ful
             set.reserve_imported();
         }
         info.classes.reserve_imported();
-        info.structures.reserve_imported();
-        info.projections.reserve_imported();
         info.structural_rec.reserve_imported();
         info.no_index_keys.reserve_imported();
     }
+    info.structures.reserve_imported();
+    info.projections.reserve_imported();
     let data_names = st.names.len() as u32;
     let mut m = meta::Meta::new(st, env, info);
     m.data_names = data_names;

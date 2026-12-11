@@ -184,6 +184,14 @@ impl ModuleMark {
             self.command_records += count;
         }
     }
+
+    pub(super) fn note_removed_record(&mut self, slot: usize) {
+        if slot < self.module_records {
+            self.module_records -= 1;
+        } else if slot < self.module_records + self.command_records {
+            self.command_records -= 1;
+        }
+    }
 }
 
 /// Module-local entries that Lean extension records do not reconstruct in the native elaborator.

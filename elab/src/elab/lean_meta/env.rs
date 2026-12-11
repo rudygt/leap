@@ -13890,8 +13890,7 @@ pub(in crate::elab::lean_meta) fn compiler_extension_indices<C: Core>(rt: &mut R
             || tail.starts_with("Lean.IR.")
             || matches!(
                 tail,
-                "Lean.extraModUses" | "Lean.indirectModUseExt"
-                | "Lean.noncomputableExt" | "noncomputable"
+                "Lean.noncomputableExt" | "noncomputable"
                 | "Lean.metaExt" | "meta"
             )
         {
@@ -13903,6 +13902,7 @@ pub(in crate::elab::lean_meta) fn compiler_extension_indices<C: Core>(rt: &mut R
                 "Lean.externAttr" | "extern" | "Lean.exportAttr" | "export"
                 | "Lean.initFn" | "init" | "builtin_init"
                 | "Lean.reducibleStatus"
+                | "Lean.extraModUses" | "Lean.indirectModUseExt"
                 | "Lean.auxRecExt" | "Lean.noConfusionExt" | "Lean.Meta.Match.Extension"
                 | "Lean.protectedExt"
             )

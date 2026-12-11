@@ -6108,8 +6108,9 @@ impl<C: Core> Elab<C> {
         &mut self,
         recs: Vec<(crate::record::Record, Option<env::State>)>,
         module_slot: Option<usize>,
-    ) -> usize {
+    ) -> (usize, Vec<usize>) {
         let mut spliced = 0usize;
+        let mut removed_dups = Vec::new();
         for (rec, _) in recs {
             match rec {
                 crate::record::Record::Tag(crate::record::Tag::Namespace, n) => {
@@ -6131,7 +6132,20 @@ impl<C: Core> Elab<C> {
                 }
             }
         }
-        spliced
+        if let Some(slot) = module_slot && spliced > 0 && !self.in_example {
+            let tail_start = slot + spliced;
+            for i in slot..tail_start {
+                if matches!(self.module_records[i], crate::record::Record::ExtraModUse { .. }) {
+                    let needle = self.module_records[i].clone();
+                    if let Some(rel) = self.module_records[tail_start..].iter().position(|r| *r == needle) {
+                        let dup = tail_start + rel;
+                        self.module_records.remove(dup);
+                        removed_dups.push(dup);
+                    }
+                }
+            }
+        }
+        (spliced, removed_dups)
     }
 
     /// Take up record `r` of Lean code with its `RecordEntry`s `entries`: in force natively, and logged for the module
@@ -7121,6 +7135,12 @@ impl<C: Core> Elab<C> {
     /// `hint`, the declaration that needs the module) and added.
     pub(in crate::elab) fn record_extra_mod_use_core(&mut self, module: crate::name::Name, exported: bool, meta: bool, hint: Option<crate::name::Name>) -> R<()> {
         use traces::Part;
+        if self.trace_enabled("extraModUses")? {
+            if let Some(mut m) = Meta::enter(self) {
+                compile_job::flush_for_extra_mod_uses(&mut m.rt)
+                    .map_err(|Trap(t)| crate::meta::Ex::error(format!("meta layer: {t}")))?;
+            }
+        }
         if self.has_extra_mod_use(module, exported, meta)? {
             return Ok(());
         }
@@ -7177,7 +7197,9 @@ impl<C: Core> Elab<C> {
         }
         let mut meta = Meta::enter(self).expect("a file's extra module uses have a Lean extension state");
         let rt = &mut meta.rt;
-        extra_mod_uses_environment(rt).and_then(|env| extra_mod_uses_in(rt, env))
+        compile_job::flush_for_extra_mod_uses(rt)
+            .and_then(|()| extra_mod_uses_environment(rt))
+            .and_then(|env| extra_mod_uses_in(rt, env))
             .map_err(|Trap(t)| crate::meta::Ex::error(format!("meta layer: {t}")))
     }
 
@@ -7188,10 +7210,13 @@ impl<C: Core> Elab<C> {
         }
         let mut meta = Meta::enter(self).expect("a file's extra module uses have a Lean extension state");
         let rt = &mut meta.rt;
-        extra_mod_uses_environment(rt).and_then(|env| {
-            let out = lean_rt::calls::extra_mod_uses_in_sync(rt, env.into_obj())?;
-            Ok(extra_mod_use_triples(rt, out.borrow()))
-        }).map_err(|Trap(t)| crate::meta::Ex::error(format!("meta layer: {t}")))
+        compile_job::flush_for_extra_mod_uses(rt)
+            .and_then(|()| extra_mod_uses_environment(rt))
+            .and_then(|env| {
+                let out = lean_rt::calls::extra_mod_uses_in_sync(rt, env.into_obj())?;
+                Ok(extra_mod_use_triples(rt, out.borrow()))
+            })
+            .map_err(|Trap(t)| crate::meta::Ex::error(format!("meta layer: {t}")))
     }
 
     /// Lean's `recordIndirectModUse kind decl`: attribute `kind` the module gave `decl` of another module, recorded once.

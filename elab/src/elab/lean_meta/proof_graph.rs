@@ -13,7 +13,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 /// retained in the cross-job incremental memo (`known_impure`, `known_pure`, and receiver `replayed`).
 /// Covers persistent map/array spines (`PHashMap` depth <= 7, `RBNode` depth <= 20) and every top-level compiled
 /// declaration entry so later jobs stop at the entry boundary without retaining millions of deep interior AST nodes.
-const REMEMBER_DEPTH: u16 = 20;
+const REMEMBER_DEPTH: u16 = 16;
 
 /// A source graph held alive while its native term handles are remapped into a worker store.
 pub(super) struct BranchLeanGraph {
@@ -64,7 +64,7 @@ impl BranchLeanGraph {
         let mut image_roots = FxHashSet::default();
         let mut shared_roots = FxHashSet::default();
         let mut prior_roots = FxHashSet::default();
-        let mut new_pure_boundaries: Vec<usize> = Vec::new();
+
         let mut pending: Vec<(Ref<'a>, bool, u16)> = roots.iter().map(|&o| (o, false, 0)).collect();
         let mut handles = Vec::new();
         let mut refusals = FxHashSet::default();
@@ -79,18 +79,14 @@ impl BranchLeanGraph {
                 ) || o.children().any(|child| !child.is_scalar() && impure.contains(&child.addr()));
                 if is_impure {
                     impure.insert(o.addr());
-                    // Mark every direct pure child as a zero-copy boundary so `remap` stops here on the first job,
-                    // and record shallow boundaries into `known_pure` so later jobs stop without storing deep AST nodes.
+                    // Mark every direct pure child as a zero-copy boundary so `remap` stops here on the first job.
                     if matches!(kind, ObjKind::Ctor(_) | ObjKind::Array | ObjKind::Closure) {
-                        let keep_pure = known.is_some() && depth < REMEMBER_DEPTH;
                         for child in o.children() {
                             if !child.is_scalar() {
                                 let ca = child.addr();
                                 if !impure.contains(&ca) && !image_roots.contains(&ca) {
                                     objects.handoff_remember_pure(child);
-                                    if shared_roots.insert(ca) && keep_pure {
-                                        new_pure_boundaries.push(ca);
-                                    }
+                                    shared_roots.insert(ca);
                                 }
                             }
                         }
@@ -165,17 +161,23 @@ impl BranchLeanGraph {
                 let ra = r.addr();
                 if !impure.contains(&ra) && !image_roots.contains(&ra) {
                     objects.handoff_remember_pure(r);
-                    if shared_roots.insert(ra) {
-                        new_pure_boundaries.push(ra);
-                    }
+                    shared_roots.insert(ra);
                 }
             }
         }
-        let remember_roots: Vec<usize> = if known.is_some() {
-            shallow.into_iter().filter(|a| impure.contains(a) && !prior_roots.contains(a)).collect()
-        } else {
-            Vec::new()
-        };
+        let mut remember_roots: Vec<usize> = Vec::new();
+        let mut remember_pure: Vec<usize> = Vec::new();
+        if known.is_some() {
+            for a in shallow {
+                if impure.contains(&a) {
+                    if !prior_roots.contains(&a) {
+                        remember_roots.push(a);
+                    }
+                } else if !image_roots.contains(&a) {
+                    remember_pure.push(a);
+                }
+            }
+        }
         // Release full walk tables before `SendObjs` walks so peak transient hash-set RAM stays minimal.
         drop(seen);
         drop(impure);
@@ -189,7 +191,7 @@ impl BranchLeanGraph {
         };
         if let Some((ki, kp)) = known {
             ki.extend(remember_roots.iter().copied());
-            kp.extend(new_pure_boundaries);
+            kp.extend(remember_pure);
         }
         Ok(Self { roots, image_roots, shared_roots, prior_roots, remember_roots, handles, terms, imported_functions: rt.imported_function_count() })
     }

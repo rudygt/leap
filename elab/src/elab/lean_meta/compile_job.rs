@@ -805,6 +805,23 @@ pub(in crate::elab::lean_meta) fn reading(index: usize) -> bool {
     })
 }
 
+/// Commit pending compile jobs before an explicit reader of `Lean.extraModUses` (export, `wf` scope snapshot, or
+/// `trace.extraModUses`) so it observes every worker-recorded dependency.
+pub(in crate::elab::lean_meta) fn flush_for_extra_mod_uses<C: Core>(rt: &mut Rt<MetaHost<C>>) -> lean_rt::interp::R<()> {
+    if env::in_swapped_env(rt) {
+        return Ok(());
+    }
+    let should_wait = QUEUE.with(|q| {
+        let q = q.borrow();
+        !q.pending.is_empty() && !q.committing
+    });
+    if should_wait {
+        commit_states(rt, true)
+    } else {
+        Ok(())
+    }
+}
+
 /// Before the command thread reads or sets extension `index`'s state: commit the jobs out if the read waits for them
 /// ([`reading`]).
 pub(in crate::elab::lean_meta) fn on_read<C: Core>(rt: &mut Rt<MetaHost<C>>, index: usize) -> lean_rt::interp::R<()> {
@@ -1070,10 +1087,17 @@ fn commit_staged<C: Core>(
         invalidate_mask |= super::records::record_bucket_mask(rec);
     }
     if invalidate_mask != 0 {
+        let wait_all = QUEUE.with(|q| q.borrow().read_wait_all);
         for &read_idx in &p.reads {
             if let Some(bucket) = env::record_taker_bucket(rt, read_idx)?
                 && (invalidate_mask & (1u64 << bucket)) != 0
             {
+                // `Lean.extraModUses` (bucket 13) is a monotonic set: speculative `has_extra_mod_use` /
+                // `recordExtraModUse` calls on the command thread do not block pending compiles when tracing is off,
+                // real readers flush explicitly, and `prepare_spliced_records` reconciles all live versions in order.
+                if bucket == 13 && !wait_all {
+                    continue;
+                }
                 let ext_name = env::extension_names(rt).ok().and_then(|ns| ns.into_iter().find(|(i, _)| *i == read_idx).map(|(_, n)| n));
                 return Err(Trap(format!(
                     "the command thread read or modified record-taking extension {read_idx} ({}, bucket={bucket}) while a worker's compile logged a record for it",
@@ -1127,10 +1151,10 @@ fn commit_staged<C: Core>(
     }
     // Publish infallibly: everything fallible above (including live-version splice reconciliation) succeeded.
     let had_records = !prepared_records.is_empty();
-    let spliced = if had_records {
+    let (spliced, removed_dups) = if had_records {
         rt.elab().publish_prepared_records_into_elab(prepared_records, splice_slot)
     } else {
-        0
+        (0, Vec::new())
     };
     let mut logged_ids = Vec::new();
     let mut max_logged = None;
@@ -1202,6 +1226,14 @@ fn commit_staged<C: Core>(
             for later in q.pending.iter_mut() {
                 if later.record_slot >= p.record_slot {
                     later.record_slot += spliced;
+                }
+            }
+        }
+        for dup_idx in removed_dups {
+            q.mark.note_removed_record(dup_idx);
+            for later in q.pending.iter_mut() {
+                if later.record_slot > dup_idx {
+                    later.record_slot -= 1;
                 }
             }
         }
