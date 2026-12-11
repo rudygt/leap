@@ -481,8 +481,30 @@ impl<T: 'static, A> FromIterator<A> for Shared<T> where T: FromIterator<A> {
     fn from_iter<I: IntoIterator<Item = A>>(iter: I) -> Self { T::from_iter(iter).into() }
 }
 
+impl<T: Clone + 'static> Shared<Vec<T>> {
+    /// Push `value` onto a `Shared<Vec<T>>`, avoiding the double-allocation (`Vec::clone` at exact
+    /// `len` followed immediately by a capacity-doubling realloc) when cloning across publish epochs.
+    #[inline]
+    pub fn push_pub(&mut self, value: T, max_cap: usize) {
+        if in_zygote_mode()
+            && leap_sys::allocator::zygote_routing()
+            && (self.is_stale_zygote() || self.is_frozen())
+        {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            let cur_len = self.len();
+            let next_cap = (cur_len + 1).next_power_of_two().min(max_cap).max(cur_len + 1);
+            let mut v = Vec::with_capacity(next_cap);
+            v.extend_from_slice(self.as_slice());
+            v.push(value);
+            *self = Shared::from(v);
+            return;
+        }
+        self.push(value);
+    }
+}
+
 #[cfg(test)]
-const APPEND_CHUNK_SHIFT: usize = 6;
+const APPEND_CHUNK_SHIFT: usize = 4;
 #[cfg(test)]
 const APPEND_CHUNK_LEN: usize = 1 << APPEND_CHUNK_SHIFT;
 const APPEND_DIR_SHIFT: usize = 6;
@@ -491,16 +513,14 @@ const APPEND_DIR_MASK: usize = APPEND_DIR_LEN - 1;
 
 /// Choose chunk shift based on `size_of::<T>()` so large elements (such as `discr::Node`, ~72-88 B)
 /// use small 8-element chunks (~640 B instead of 5 KiB) to slash epoch-boundary CoW amplification,
-/// while small elements (`u32`, `Name`, etc.) stay compact at 64 elements per chunk.
+/// while small elements (`u32`, `Name`, etc.) use 16-element chunks (4× less tail-clone churn).
 #[inline(always)]
 const fn chunk_shift_for<T>() -> usize {
     let sz = std::mem::size_of::<T>();
     if sz >= 48 {
         3
-    } else if sz >= 24 {
-        4
     } else {
-        6
+        4
     }
 }
 
@@ -578,21 +598,21 @@ impl<U: Clone + 'static> ChunkDir<U> {
     }
     #[inline]
     fn push(&mut self, val: U) {
-        self.tail.push(val);
+        self.tail.push_pub(val, APPEND_DIR_LEN);
         if self.tail.len() == APPEND_DIR_LEN {
             let mut full = std::mem::take(&mut self.tail);
             if in_zygote_mode() {
                 full.freeze();
             }
-            self.blocks.push(full);
+            self.blocks.push_pub(full, usize::MAX);
         }
     }
     #[inline]
     fn push_nested(&mut self, val: U) {
-        self.tail.push(val);
+        self.tail.push_pub(val, APPEND_DIR_LEN);
         if self.tail.len() == APPEND_DIR_LEN {
             let full = std::mem::take(&mut self.tail);
-            self.blocks.push(full);
+            self.blocks.push_pub(full, usize::MAX);
         }
     }
     fn freeze_open_with(&mut self, mut f: impl FnMut(&mut U)) {
@@ -763,11 +783,11 @@ impl<T: Clone + 'static> AppendVec<T> {
     pub fn push(&mut self, value: T) {
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         if self.tail.is_empty() && in_zygote_mode() {
-            let mut v = Vec::with_capacity(Self::CHUNK_LEN);
+            let mut v = Vec::with_capacity(4.min(Self::CHUNK_LEN));
             v.push(value);
             self.tail = Shared::from(v);
         } else {
-            self.tail.push(value);
+            self.tail.push_pub(value, Self::CHUNK_LEN);
         }
         self.len += 1;
         if self.tail.len() == Self::CHUNK_LEN {
@@ -784,11 +804,11 @@ impl<T: Clone + 'static> AppendVec<T> {
     pub fn push_nested(&mut self, value: T) {
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         if self.tail.is_empty() && in_zygote_mode() {
-            let mut v = Vec::with_capacity(Self::CHUNK_LEN);
+            let mut v = Vec::with_capacity(4.min(Self::CHUNK_LEN));
             v.push(value);
             self.tail = Shared::from(v);
         } else {
-            self.tail.push(value);
+            self.tail.push_pub(value, Self::CHUNK_LEN);
         }
         self.len += 1;
         if self.tail.len() == Self::CHUNK_LEN {
@@ -3425,32 +3445,44 @@ impl<T: Clone + 'static> SparseOv<T> {
                 let _shared = leap_sys::allocator::enter_zygote_shared();
                 std::mem::replace(&mut self.open, Shared::from(rustc_hash::FxHashMap::default()))
             };
+            let old_open_ref: &'static rustc_hash::FxHashMap<usize, Shared<Box<[Option<T>]>>> = match old_open {
+                Shared::Frozen(r) => r,
+                Shared::Zygote(b, _) => Box::leak(b),
+                Shared::Live(rc) => {
+                    let _shared = leap_sys::allocator::enter_zygote_shared();
+                    Box::leak(Box::new((*rc).clone()))
+                }
+                Shared::Moved => unreachable!(),
+            };
             let mut max_dir = self.dirs.len();
             let mut by_dir: rustc_hash::FxHashMap<usize, Vec<(usize, Shared<Box<[Option<T>]>>)>> = {
                 let _priv = leap_sys::allocator::enter_zygote_private();
                 Default::default()
             };
-            for (&c, ch) in old_open.iter() {
+            for (&c, ch) in old_open_ref.iter() {
                 let d = c >> 6;
                 if d + 1 > max_dir {
                     max_dir = d + 1;
                 }
-                let mut frozen_ch = {
-                    let _shared = leap_sys::allocator::enter_zygote_shared();
-                    let mut h = ch.clone();
-                    h.freeze();
-                    h
+                let frozen_ch = match ch {
+                    Shared::Frozen(r) => Shared::Frozen(*r),
+                    Shared::Zygote(b, _) => Shared::Frozen(&**b),
+                    Shared::Live(_) => {
+                        let _shared = leap_sys::allocator::enter_zygote_shared();
+                        let mut h = ch.clone();
+                        h.freeze();
+                        h
+                    }
+                    Shared::Moved => unreachable!(),
                 };
-                let _ = &mut frozen_ch;
                 let _priv = leap_sys::allocator::enter_zygote_private();
                 by_dir.entry(d).or_default().push((c & 63, frozen_ch));
             }
-            if let Some(map_ref) = old_open.frozen_ref() {
-                let ptr = map_ref.iter().next().map_or(0, |(k, _)| k as *const usize as usize);
-                let bytes = map_ref.capacity() * std::mem::size_of::<(usize, Shared<Box<[Option<T>]>>)>();
-                retire_published_generation(ptr, bytes, true);
+            {
+                let ptr = old_open_ref.iter().next().map_or(0, |(k, _)| k as *const usize as usize);
+                let bytes = old_open_ref.capacity() * std::mem::size_of::<(usize, Shared<Box<[Option<T>]>>)>();
+                retire_published_generation(ptr, bytes, false);
             }
-            std::mem::forget(old_open);
             let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
             let old_dirs = self.dirs;
             let mut new_dirs: Vec<Option<&'static [Option<Shared<Box<[Option<T>]>>>]>> =

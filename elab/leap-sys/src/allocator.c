@@ -186,6 +186,7 @@ typedef struct {
     // Diagnostic allocation-site sampling of the publish arena (`LEAP_PUB_SAMPLE=<bytes>`).
     size_t sample_every;
     size_t sample_acc;
+    uint8_t sample_dense_only;
     uint8_t chunk_tag[SLAB_MAX_CHUNKS];
     SmallChunkMeta chunk_meta[SLAB_MAX_CHUNKS];
 } SlabState;
@@ -733,6 +734,7 @@ void leap_allocator_prepare_publish_arena(void) {
             const char* sample = getenv("LEAP_PUB_SAMPLE");
             if (sample != NULL) {
                 st->sample_every = (size_t)strtoull(sample, NULL, 10);
+                st->sample_dense_only = getenv("LEAP_PUB_SAMPLE_DENSE") != NULL ? 1 : 0;
                 char line[64];
                 int n = snprintf(line, sizeof line, "[pub-sample-anchor] %lx\n", (unsigned long)(uintptr_t)&leap_allocator_pub_alloc);
                 (void)!write(2, line, (size_t)n);
@@ -1033,7 +1035,8 @@ void* leap_allocator_pub_alloc(size_t size, size_t align) {
     if (ded_page_len != 0) {
         pub_record_dedicated(st, ded_start, ded_page_len);
     }
-    if (__builtin_expect(st->sample_every != 0, 0)) {
+    if (__builtin_expect(st->sample_every != 0, 0)
+        && (!st->sample_dense_only || (!use_ded && !use_eph && tls_mode == 2))) {
         pub_sample(st, size);
     }
     if (__builtin_expect(st->census_enabled, 0)) {

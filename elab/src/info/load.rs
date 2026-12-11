@@ -317,7 +317,7 @@ impl Info {
     /// fields (every forked lane rebuilds its view from `self.added` via `views.sources`).
     pub fn add_record_for_restore(&mut self, names: &mut Names, r: &Record, module: u32) -> bool {
         let instances = self.instances.len();
-        self.apply_record(names, r, module, None, true);
+        self.apply_record(names, r, module, None, false);
         self.instances.len() > instances
     }
     fn record(&mut self, names: &mut Names, v: &J, module: u32) {
@@ -357,14 +357,23 @@ impl Info {
             }
             Record::SimpThm { set, thm, proof, inv, keys: ks, priority, post, perm, rfl, scope, .. } => {
                 let (Some(origin), Some(proof)) = (*thm, *proof) else { return };
-                let thm = SimpThm {
-                    origin, inv: *inv, proof, prio: *priority, post: *post, perm: *perm, rfl: *rfl, scope: *scope,
-                    keys: crate::shared::Shared::immutable(keys(names, &mut self.big_lits, ks)), module,
+                let parsed_keys = {
+                    let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                    keys(names, &mut self.big_lits, ks)
                 };
                 if local_depth.is_none() && let Some(delta) = &mut self.simp_restage_delta {
                     let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
-                    delta.push(SimpDelta::Thm(*set, thm.clone()));
+                    let delta_thm = SimpThm {
+                        origin, inv: *inv, proof, prio: *priority, post: *post, perm: *perm, rfl: *rfl, scope: *scope,
+                        keys: crate::shared::Shared::from(parsed_keys.clone()), module,
+                    };
+                    delta.push(SimpDelta::Thm(*set, delta_thm));
                 }
+                let _simp = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_simp);
+                let thm = SimpThm {
+                    origin, inv: *inv, proof, prio: *priority, post: *post, perm: *perm, rfl: *rfl, scope: *scope,
+                    keys: crate::shared::Shared::immutable(parsed_keys.clone()), module,
+                };
                 let simp_sets = self.simp_sets.clone();
                 let flat = simp_sets.get(set);
                 self.update_simp_set(*set, local_depth, thm, |s, thm| s.add_thm(flat, thm));
@@ -384,6 +393,7 @@ impl Info {
                     let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
                     delta.push(SimpDelta::UnfoldThms(*set, *unfold, thms.clone(), module));
                 }
+                let _simp = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_simp);
                 self.update_simp_set(*set, local_depth, (thms.clone(), module), |s, entry| {
                     s.unfold_thms.entry_or_default(*unfold).push(entry);
                 });
