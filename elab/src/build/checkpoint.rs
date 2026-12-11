@@ -504,10 +504,6 @@ impl Held {
     }
 
     /// In the zygote, once, before the first fork: what the lanes inherit is frozen, and a later write copies.
-    pub(super) fn installed_count(&self) -> usize { self.installed_count }
-
-    pub(super) fn has_restage_in_flight(&self) -> bool { self.any_restage_in_flight() }
-
     pub(super) fn freeze_for_fork(&mut self) {
         let _ow = leap_sys::allocator::zygote_routing().then(|| leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_FORK_SEAL));
         self.flags.freeze_with(|chunks| {
