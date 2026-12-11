@@ -116,17 +116,18 @@ case $side in
     revision=$(git -C "$repo" rev-parse HEAD)
     toolchain=leanprover--lean4---v$(sed 's/.*:v//' "$project/lean-toolchain")
     set_dir=$shared/deps/leap/$(python3 -B "$repo/bench/remote/leapmeta-key.py" dir "$revision")
-    mkdir -p "$work/bin" "$work/home/.cache/leap/toolchains" "$work/elan/toolchains/$toolchain" "$work/tmp"
-    ln -s "$set_dir" "$work/home/.cache/leap/toolchains/$toolchain"
+    leap_home=${LEAP_KEEP_HOME:-$work/home}
+    mkdir -p "$work/bin" "$leap_home/.cache/leap/toolchains" "$work/elan/toolchains/$toolchain" "$work/tmp"
+    ln -sfn "$set_dir" "$leap_home/.cache/leap/toolchains/$toolchain"
     cp "$repo/elab/target/measure/leap-elab" "$repo/elab/target/measure/leap-launch" "$work/bin/"
     ln -s leap-elab "$work/bin/leap"
-    HOME="$work/home" LEAP_TOOLCHAIN="$set_dir" "$repo/elab/native.sh" "$work/bin/leap-elab" > "$out/native.log" 2>&1
+    HOME="$leap_home" LEAP_TOOLCHAIN="$set_dir" "$repo/elab/native.sh" "$work/bin/leap-elab" > "$out/native.log" 2>&1
     # The helper programs a release bundles beside its binary (release/build.sh's `bundle-programs`), built with a home of
     # their own, so that the build reads them as a user's first build does and its cache starts empty.
     mkdir -p "$work/bundle-home"
     HOME="$work/bundle-home" LEAP_TOOLCHAIN="$set_dir" "$work/bin/leap-elab" bundle-programs "$work/programs" > "$out/bundle.log" 2>&1
     build=(env -u LEAN_PATH -u LEAP_LEAN_PATH -u LEAN_SRC_PATH -u LEAN_SYSROOT -u LEAP_TOOLCHAIN -u LEAP_BUILD_CACHE
-      -u LAKE_OVERRIDE_LEAN -u LEAP_PROFILE_BUILD HOME="$work/home" RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo" ELAN_HOME="$work/elan"
+      -u LAKE_OVERRIDE_LEAN -u LEAP_PROFILE_BUILD HOME="$leap_home" RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo" ELAN_HOME="$work/elan"
       ELAN= LAKE_NO_CACHE=1 LAKE_ARTIFACT_CACHE=false LAKE_CACHE_DIR= TMPDIR="$work/tmp"
       PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin" "$work/bin/leap" build -j 8)
     ;;
