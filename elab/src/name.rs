@@ -91,25 +91,54 @@ pub struct Names {
     map: std::cell::RefCell<HashTable<Name>>,
     /// In a lane, the names after the base the zygote had when it forked the lane: read, never written, so the lane
     /// does not copy the zygote's pages of the table ([`Names::layer_for_lane`]).
-    base_map: HashTable<Name>,
+    base_map: Layer<HashTable<Name>>,
     pub_maps: std::cell::RefCell<Vec<&'static HashTable<Name>>>,
-    zygote_map: HashTable<Name>,
+    zygote_map: Layer<HashTable<Name>>,
     /// Every symbol: UTF-8 string table backed by mapped byte and offset arrays.
     syms: StrTable,
     /// Symbols after the base, and in a lane those after the zygote's (`zygote_str_map`).
     str_map: std::cell::RefCell<HashTable<u32>>,
     /// Frozen base symbols after any snapshot base, read only.
-    base_str_map: HashTable<u32>,
+    base_str_map: Layer<HashTable<u32>>,
     pub_str_maps: std::cell::RefCell<Vec<&'static HashTable<u32>>>,
     /// In a lane, the zygote's symbols after the base, read only.
-    zygote_str_map: HashTable<u32>,
+    zygote_str_map: Layer<HashTable<u32>>,
     /// The names `of` made, by their dotted strings, layered for lanes.
     of_map: crate::shared::LaneMap<Box<str>, Name>,
     /// Lean computed hashes for the immutable names whose hash has been read (layered for base + lanes).
-    base_lean_hashes: FxHashMap<Name, u64>,
-    zygote_lean_hashes: FxHashMap<Name, u64>,
+    base_lean_hashes: Layer<FxHashMap<Name, u64>>,
+    zygote_lean_hashes: Layer<FxHashMap<Name, u64>>,
     lean_hashes: std::cell::RefCell<FxHashMap<Name, u64>>,
     zygote_epoch: std::cell::Cell<u64>,
+}
+
+/// A read-only table layer: a table frozen for good, or none.
+struct Layer<T: 'static>(Option<&'static T>);
+
+impl<T: 'static> Default for Layer<T> {
+    fn default() -> Self { Self(None) }
+}
+
+impl<T: 'static> Clone for Layer<T> {
+    fn clone(&self) -> Self { *self }
+}
+
+impl<T: 'static> Copy for Layer<T> {}
+
+impl<T: 'static> Layer<T> {
+    /// `t`, frozen for good.
+    fn freeze(t: T) -> Self { Self(Some(Box::leak(Box::new(t)))) }
+}
+
+impl<V: 'static> Layer<HashTable<V>> {
+    #[inline]
+    fn find(&self, hash: u64, eq: impl FnMut(&V) -> bool) -> Option<&'static V> { self.0.and_then(|t| t.find(hash, eq)) }
+    fn is_empty(&self) -> bool { self.0.is_none_or(HashTable::is_empty) }
+}
+
+impl Layer<FxHashMap<Name, u64>> {
+    #[inline]
+    fn get(&self, n: &Name) -> Option<&'static u64> { self.0.and_then(|t| t.get(n)) }
 }
 
 fn part_hash(pre: Name, p: Part) -> u64 {
@@ -166,10 +195,10 @@ impl Names {
         self.nodes.layer_for_lane();
         self.depth.layer_for_lane();
         self.syms.layer_for_lane();
-        self.base_map = std::mem::take(self.map.get_mut());
-        self.base_str_map = std::mem::take(self.str_map.get_mut());
+        self.base_map = Layer::freeze(std::mem::take(self.map.get_mut()));
+        self.base_str_map = Layer::freeze(std::mem::take(self.str_map.get_mut()));
         self.of_map.freeze_base();
-        self.base_lean_hashes = std::mem::take(self.lean_hashes.get_mut());
+        self.base_lean_hashes = Layer::freeze(std::mem::take(self.lean_hashes.get_mut()));
         self.zygote_epoch.set(leap_sys::allocator::publish_epoch());
     }
     fn ensure_zygote_epoch(&self) {
@@ -330,20 +359,40 @@ impl Names {
             }
         }
     }
-    /// Panics: the sealed name tables a lane reads sit behind `RefCell`s, which a module thread may not borrow.
+    /// A module thread's names over the publisher's as sealed: its open tables become the view's read-only layers,
+    /// as a lane's `layer_for_lane` makes them, under fresh ones of its own.
     #[allow(dead_code)]
-    pub(crate) fn view(_sealed: &'static Self) -> Self {
-        unimplemented!("a view of the sealed name tables")
+    pub(crate) fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.zygote_map.is_empty() && sealed.zygote_str_map.is_empty(), "a view of a lane's names");
+        Names {
+            base: Base { ..sealed.base },
+            nodes: MapVec::view(&sealed.nodes),
+            depth: MapVec::view(&sealed.depth),
+            map: Default::default(),
+            base_map: sealed.base_map,
+            pub_maps: std::cell::RefCell::new(leap_sys::generation::sealed_ref(&sealed.pub_maps).clone()),
+            zygote_map: Layer(Some(leap_sys::generation::sealed_ref(&sealed.map))),
+            syms: StrTable::view(&sealed.syms),
+            str_map: Default::default(),
+            base_str_map: sealed.base_str_map,
+            pub_str_maps: std::cell::RefCell::new(leap_sys::generation::sealed_ref(&sealed.pub_str_maps).clone()),
+            zygote_str_map: Layer(Some(leap_sys::generation::sealed_ref(&sealed.str_map))),
+            of_map: crate::shared::LaneMap::view(&sealed.of_map),
+            base_lean_hashes: sealed.base_lean_hashes,
+            zygote_lean_hashes: Layer(Some(leap_sys::generation::sealed_ref(&sealed.lean_hashes))),
+            lean_hashes: Default::default(),
+            zygote_epoch: std::cell::Cell::new(sealed.zygote_epoch.get()),
+        }
     }
     pub(crate) fn layer_for_lane(&mut self) {
         assert!(self.zygote_map.is_empty() && self.zygote_str_map.is_empty(), "a lane forked from a lane");
         self.nodes.layer_for_lane();
         self.depth.layer_for_lane();
         self.syms.layer_for_lane();
-        self.zygote_map = std::mem::take(self.map.get_mut());
-        self.zygote_str_map = std::mem::take(self.str_map.get_mut());
+        self.zygote_map = Layer::freeze(std::mem::take(self.map.get_mut()));
+        self.zygote_str_map = Layer::freeze(std::mem::take(self.str_map.get_mut()));
         self.of_map.layer_for_lane();
-        self.zygote_lean_hashes = std::mem::take(self.lean_hashes.get_mut());
+        self.zygote_lean_hashes = Layer::freeze(std::mem::take(self.lean_hashes.get_mut()));
     }
     pub(crate) fn publish(&self) -> PublishedNames {
         PublishedNames {
