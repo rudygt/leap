@@ -16,7 +16,7 @@ pub fn set_zygote_mode(on: bool) {
 
 #[inline(always)]
 pub fn in_zygote_mode() -> bool {
-    ZYGOTE_MODE.load(Ordering::Relaxed)
+    ZYGOTE_MODE.load(Ordering::Relaxed) && !leap_sys::allocator::in_module_thread()
 }
 
 #[derive(Debug)]
