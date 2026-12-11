@@ -978,6 +978,9 @@ pub(super) fn check_system_of<C: Core>(
         None => limit.to_machine::<u64>().unwrap_or(0),
     };
     if max != 0 {
+        if rt.host.has_elab() && super::compile_job::has_same_command_pending() {
+            super::compile_job::on_heartbeat_read(rt);
+        }
         let now = if rt.host.has_elab() { rt.elab().m.heartbeats() } else { lean_rt::obj::heartbeats() };
         let init_val = match init.small() {
             Some(v) => v as u64,
@@ -3929,6 +3932,7 @@ lean_rt::prim! {
 lean_rt::prim! {
     /// `Leap.initHeartbeats : BaseIO Nat`: the heartbeat count the running command's budget starts from.
     fn init_heartbeats[C: Core](rt: H<C>) for lean_rt::overrides::LeapInitHeartbeats => (_w) -> Obj<Nat> {
+        super::compile_job::on_heartbeat_read(rt);
         Ok(Obj::<Nat>::of_u64(rt.elab().m.hb_core_init()))
     }
 }

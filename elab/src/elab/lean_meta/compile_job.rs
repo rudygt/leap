@@ -829,8 +829,17 @@ pub(in crate::elab::lean_meta) fn on_read<C: Core>(rt: &mut Rt<MetaHost<C>>, ind
     }
 }
 
-/// Before Lean code reads `IO.getNumHeartbeats`: commit pending worker jobs so the observed counter includes all
-/// preceding compiles' accepted heartbeats.
+/// Whether any pending offloaded compile job belongs to the currently running command.
+pub(in crate::elab::lean_meta) fn has_same_command_pending() -> bool {
+    QUEUE.with(|q| {
+        let q = q.borrow();
+        !q.committing && q.pending.iter().any(|p| p.command == q.command)
+    })
+}
+
+/// Before Lean code reads `IO.getNumHeartbeats` or snapshots `Leap.initHeartbeats` into an immutable `Core.Context`:
+/// commit pending worker jobs so the observed counter and `Core.Context.initHeartbeats` agree regardless of when
+/// background compiles finish.
 pub(in crate::elab::lean_meta) fn on_heartbeat_read<C: Core>(rt: &mut Rt<MetaHost<C>>) {
     if env::in_swapped_env(rt) {
         return;
