@@ -14,7 +14,7 @@ import sys
 
 OWNERS = {0: 'none', 1: 'freeze_base', 2: 'restore:enter', 3: 'restore:entries', 4: 'restore:consts', 5: 'restore:kernel',
           6: 'restore:records', 7: 'restore:warm', 8: 'compile_module', 9: 'info_prepare', 10: 'absorb_learned',
-          11: 'fork_seal'}
+          11: 'fork_seal', 12: 'info_load'}
 SKIP = re.compile(r'^(leap_allocator_|pub_sample|malloc|calloc|realloc|posix_memalign|aligned_alloc|_Unwind|__rust_|__rdl_|'
                   r'alloc::|core::|std::|hashbrown::|<alloc::|<core::|<std::|<hashbrown::|im::|<im::|smallvec::|<smallvec::|'
                   r'leap_elab::shared::|<leap_elab::shared::|lean_rt::obj::alloc|leap_sys::)')
