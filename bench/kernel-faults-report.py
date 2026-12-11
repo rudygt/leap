@@ -138,7 +138,9 @@ def main():
     total_kernel = 0
     other_procs = collections.Counter()
 
-    re_fork = re.compile(r"parent_pid=(\d+)\s+child_comm=(.*?)\s+child_pid=(\d+)")
+    re_fork = re.compile(
+        r"^\s*(.+?)\s+(\d+)(?:/(\d+))?\s+sched:sched_process_fork:\s+.*?child_comm=(.*?)\s+child_pid=(\d+)"
+    )
     re_pf = re.compile(
         r"^\s*(.+?)\s+(\d+)(?:/(\d+))?\s+.*?(exceptions:page_fault_(?:user|kernel)):\s+.*?"
         r"address=(0x[0-9a-fA-F]+)\S*\s+ip=(0x[0-9a-fA-F]+)\S*\s+error_code=(0x[0-9a-fA-F]+)"
@@ -151,9 +153,9 @@ def main():
                 lost_lines.append(line.strip())
             continue
         if "sched:sched_process_fork" in line:
-            mf = re_fork.search(line)
+            mf = re_fork.match(line)
             if mf:
-                ppid, ccomm, cpid = int(mf.group(1)), mf.group(2), int(mf.group(3))
+                ppid, ccomm, cpid = int(mf.group(2)), mf.group(4), int(mf.group(5))
                 if ppid == zpid:
                     forked_children.add(cpid)
                     child_comm[cpid] = ccomm
