@@ -351,29 +351,28 @@ fn lowering_inlines_a_matcher_lean_code_registers() {
 /// used them before. Module `A` declares `Shared.f`; its importer `L` runs it, so the zygote maps `A`'s IR before it forks
 /// the rest, and the importer `I` runs it from there. `O`, which imports neither, declares a `Shared.f` of its own and
 /// runs it and a caller of it, and `N` finds no `Shared.f`; each as stock, whose compile of each module holds only the
-/// modules it imports, as no one environment holds `A` and `O`. The sizes order `L`, `I` and `O`.
+/// modules it imports, as no one environment holds `A` and `O`. One lane builds them in the pinned layout's order, `O`
+/// after `I`.
 #[test]
 fn a_build_module_s_declarations_reach_only_its_importers() {
-    let padded = |source: &str, n: usize| format!("{source}\n/-{}-/\n", " ".repeat(n));
-    let (l, i) = (padded(include_str!("../fixtures/build_ir_owner_learner.lean"), 1 << 16), padded(include_str!("../fixtures/build_ir_owner_importer.lean"), 1 << 15));
     let project = fixture_of_closures(&[
         ("CompPoly.Data.Bytes.Bias", include_str!("../fixtures/build_ir_owner_a.lean")),
-        ("CompPoly.Data.Classes.LawfulBEq", &l),
-        ("CompPoly.Multilinear.Unique", &i),
-        ("CompPoly.Data.Option.Lemmas", include_str!("../fixtures/build_ir_owner_own.lean")),
+        ("CompPoly.Data.Classes.LawfulBEq", include_str!("../fixtures/build_ir_owner_learner.lean")),
+        ("CompPoly.Multilinear.Unique", include_str!("../fixtures/build_ir_owner_importer.lean")),
+        ("CompPoly.Multivariate.Bytes", include_str!("../fixtures/build_ir_owner_own.lean")),
         ("CompPoly.Bivariate.Bytes", include_str!("../fixtures/build_ir_owner_absent.lean")),
         // The pinned root imports the modules named here: its stand-in imports none.
         ("CompPoly", ""),
     ]);
     let out = project.0.join("out");
-    let result = build_targets(&project, &out, &["CompPoly.Multilinear.Unique", "CompPoly.Data.Option.Lemmas", "CompPoly.Bivariate.Bytes"], &[]);
+    let result = build_targets(&project, &out, &["CompPoly.Multilinear.Unique", "CompPoly.Multivariate.Bytes", "CompPoly.Bivariate.Bytes"], &[]);
     let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
     assert!(result.status.success(), "fixture build aborted: {stderr}");
     let order = statuses(&out, &stderr);
     assert_eq!(order.len(), 5, "{stderr}");
     let at = |m: &str| order.iter().position(|o| o == m).unwrap();
     assert!(at("CompPoly.Data.Classes.LawfulBEq") < at("CompPoly.Multilinear.Unique")
-        && at("CompPoly.Multilinear.Unique") < at("CompPoly.Data.Option.Lemmas"), "{order:?}\n{stderr}");
+        && at("CompPoly.Multilinear.Unique") < at("CompPoly.Multivariate.Bytes"), "{order:?}\n{stderr}");
     let mapped: usize = stderr.lines().filter_map(|l| l.strip_suffix(" IR sections mapped")?.rsplit(' ').next()?.parse::<usize>().ok()).sum();
     assert!(mapped > 0, "the zygote mapped no build module's IR\n{stderr}");
     let messages = |m: &str| std::fs::read_to_string(out.join(format!("{m}.messages"))).unwrap_or_else(|e| panic!("{m}: {e}\n{stderr}"));
@@ -384,6 +383,6 @@ fn a_build_module_s_declarations_reach_only_its_importers() {
     };
     has("CompPoly.Data.Classes.LawfulBEq", &["3008"], &[]);
     has("CompPoly.Multilinear.Unique", &["4007", "4008"], &["4011", "4012"]);
-    has("CompPoly.Data.Option.Lemmas", &["4011", "4012"], &["4007", "4008"]);
+    has("CompPoly.Multivariate.Bytes", &["4011", "4012"], &["4007", "4008"]);
     has("CompPoly.Bivariate.Bytes", &["Shared.f"], &["4007", "4011"]);
 }
