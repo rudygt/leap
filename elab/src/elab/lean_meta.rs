@@ -3154,10 +3154,15 @@ pub fn save_learned(dir: &std::path::Path, module: &str) {
         let path = std::path::Path::new(&dir).join(format!("{module}.json"));
         std::fs::write(&path, row.to_string()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     }
-    if raw_learned.is_empty() && slots.is_empty() && ir_modules.is_empty() { return; }
+    if raw_learned.is_empty() && slots.is_empty() && ir_modules.is_empty() && meta.rt.jit_hot().is_empty() { return; }
     let ranges = inherited_ranges(&meta.rt.host.im.modules()[..INHERITED.get()]);
     let functions: Vec<_> = raw_learned.into_iter().map(|(n, a, c)| (n, inherited_address(&ranges, a), c)).collect();
-    let bytes = bincode::serialize(&Learned { functions, slots, ir_modules }).expect("encode what a process learned");
+    // The functions weighed for the zygote's compiler: declarations in an image or the zygote's pack, both inherited.
+    let mut jit_ranges = ranges.clone();
+    jit_ranges.extend(env::zygote_pack_bounds());
+    jit_ranges.sort_unstable();
+    let jit_hot: Vec<_> = meta.rt.jit_hot().into_iter().filter(|(a, _, _)| in_ranges(&jit_ranges, *a)).collect();
+    let bytes = bincode::serialize(&Learned { functions, slots, ir_modules, jit_hot }).expect("encode what a process learned");
     std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
     let path = dir.join(format!("{module}.bin"));
     let tmp = dir.join(format!("{module}.tmp"));
@@ -3173,18 +3178,33 @@ pub struct Learned {
     pub slots: Vec<(usize, u32)>,
     /// The build modules' IR sections it mapped, by module name and content hash.
     pub ir_modules: Vec<(String, [u8; 32])>,
+    /// The functions it weighed for the zygote's compiler: declaration address, encoded name, operations.
+    pub jit_hot: Vec<(usize, Vec<u8>, u64)>,
 }
 
 /// Take what the processes forked from this one learned (their [`save_learned`] rows): the declarations, prepared code
-/// and resolved slots the processes forked next inherit. Returns the declarations added, the functions prepared, the
-/// slots resolved and the IR sections mapped. An address a process kept is in an image present at its fork ([`note_inherited_images`]), which is
+/// and resolved slots the processes forked next inherit, and the functions they weighed past the threshold compiled. An address a process kept is in an image present at its fork ([`note_inherited_images`]), which is
 /// mapped here at the same address: the zygote never unmaps one, as images are only released with `MADV_DONTNEED`. The
 /// build modules' IR sections the processes mapped for themselves it maps into its pack ([`env::map_reported_ir`]).
-pub fn absorb_learned<C: Core>(e: &mut Elab<C>, learned: &[lean_rt::learned::Learned], slots: &[(usize, u32)], ir_modules: &[(String, [u8; 32])]) -> (usize, usize, usize, usize) {
-    let Some(mut meta) = Meta::enter(e) else { return (0, 0, 0, 0) };
-    let mapped = ir_modules.iter().filter(|(module, hash)| env::map_reported_ir(&mut meta.rt, module, hash)).count();
-    let (added, prepared) = meta.rt.absorb(learned);
-    (added, prepared, meta.rt.absorb_slots(slots), mapped)
+pub fn absorb_learned<C: Core>(e: &mut Elab<C>, learned: &Learned) -> Absorbed {
+    let Some(mut meta) = Meta::enter(e) else { return Absorbed::default() };
+    let mapped = learned.ir_modules.iter().filter(|(module, hash)| env::map_reported_ir(&mut meta.rt, module, hash)).count();
+    let (added, prepared) = meta.rt.absorb(&learned.functions);
+    let resolved = meta.rt.absorb_slots(&learned.slots);
+    let (compiled, compile_instructions) = meta.rt.absorb_jit_hot(&learned.jit_hot, crate::instr::raw);
+    Absorbed { added, prepared, resolved, mapped, compiled, compile_instructions }
+}
+
+/// What [`absorb_learned`] took: declarations added, functions prepared, slots resolved, IR sections mapped, and
+/// functions compiled with the instructions their compiling took.
+#[derive(Default)]
+pub struct Absorbed {
+    pub added: usize,
+    pub prepared: usize,
+    pub resolved: usize,
+    pub mapped: usize,
+    pub compiled: usize,
+    pub compile_instructions: u64,
 }
 
 /// Count the images a lane's process inherited from its zygote, for [`save_learned`]: its first step after the fork,

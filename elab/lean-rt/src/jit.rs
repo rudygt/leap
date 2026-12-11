@@ -79,6 +79,17 @@ pub(crate) struct Jit {
     total_compile_ns: u64,
     total_code_bytes: usize,
     compile_times_us: Vec<(String, u64, usize)>,
+    /// Compiling in a build's zygote (`LEAP_JIT=zygote`): its forked processes weigh the functions they run and never
+    /// compile; the zygote sums their reports and compiles a function once, between forks, for the processes forked
+    /// after ([`Rt::absorb_jit_hot`]).
+    pub(crate) zygote: bool,
+    /// Per function, the operations this process ran in it so far, `u64::MAX` once past `threshold` (zygote mode).
+    weights: Vec<u64>,
+    /// The zygote's sums of its processes' reports, by declaration address.
+    hot: FxHashMap<usize, u64>,
+    /// Compiled code of declarations of the build's modules, by declaration address: a process binds it when its own
+    /// resolution adds that declaration ([`Rt::jit_bind`]), never by name.
+    by_decl: FxHashMap<usize, (NativeFn, usize)>,
 }
 
 impl Jit {
@@ -88,6 +99,7 @@ impl Jit {
         if mode.is_empty() || mode == "0" || mode.eq_ignore_ascii_case("off") || mode.eq_ignore_ascii_case("false") {
             return None;
         }
+        let zygote = mode == "zygote";
         let opt_level = match mode {
             "fast" => "fast",
             "none" => "none",
@@ -98,7 +110,7 @@ impl Jit {
         let threshold = std::env::var("LEAP_JIT_THRESHOLD")
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(64)
+            .unwrap_or(if zygote { 100_000 } else { 64 })
             .max(1);
         let filter = std::env::var("LEAP_JIT_FILTER").ok().filter(|s| !s.is_empty());
         let stats = std::env::var("LEAP_JIT_STATS").ok().is_some_and(|v| v != "0" && !v.is_empty());
@@ -106,7 +118,9 @@ impl Jit {
             .ok()
             .and_then(|s| s.parse::<u8>().ok())
             .unwrap_or(1);
-        Some(Self::new_with_compact::<H>(&opt_level, threshold, filter, stats, compact))
+        let mut jit = Self::new_with_compact::<H>(&opt_level, threshold, filter, stats, compact);
+        jit.zygote = zygote;
+        Some(jit)
     }
 
     pub(crate) fn new_with<H: Host>(opt_level: &str, threshold: u32, filter: Option<String>, stats: bool) -> Box<Self> {
@@ -161,7 +175,27 @@ impl Jit {
             total_compile_ns: 0,
             total_code_bytes: 0,
             compile_times_us: Vec::new(),
+            zygote: false,
+            weights: Vec::new(),
+            hot: FxHashMap::default(),
+            by_decl: FxHashMap::default(),
         })
+    }
+
+    /// Weigh a call of `f`, whose program has `ops` operations (zygote mode): its operations so far, up to `threshold`.
+    #[inline(always)]
+    pub(crate) fn weigh(&mut self, f: u32, ops: usize) {
+        let idx = f as usize;
+        if idx >= self.weights.len() {
+            self.weights.resize(idx + 1, 0);
+        }
+        let w = &mut self.weights[idx];
+        if *w != u64::MAX {
+            *w += ops as u64;
+            if *w >= self.threshold as u64 {
+                *w = u64::MAX;
+            }
+        }
     }
 
     /// Increment call count for `f`; returns `true` on the exact call that crosses `threshold`.
@@ -2008,6 +2042,118 @@ impl<'a, 'b, F: Fn(u32) -> CalleeInfo> LowerCtx<'a, 'b, F> {
 }
 
 impl<H: Host> Rt<H> {
+    /// What this process weighed (zygote mode): each function it ran with at least a hundredth of the threshold, by the
+    /// address of its declaration, its encoded name and its operations (capped at the threshold).
+    pub fn jit_hot(&self) -> Vec<(usize, Vec<u8>, u64)> {
+        let Some(jit) = self.jit.as_ref().filter(|j| j.zygote) else { return Vec::new() };
+        let t = jit.threshold as u64;
+        let mut out = Vec::new();
+        for (f, &w) in jit.weights.iter().enumerate() {
+            let w = if w == u64::MAX { t } else { w };
+            if w * 100 < t { continue; }
+            if let Some(h) = &self.fns[f].head {
+                out.push((h.source_addr(), crate::native::encode_name(self.fns[f].name), w));
+            }
+        }
+        out
+    }
+
+    /// Take what processes forked from this one weighed ([`Rt::jit_hot`]; addresses they inherited from this one), and
+    /// compile each declaration whose sum reaches the threshold, once. A function this runtime has bound to that
+    /// declaration (an image's) runs its code from now on in every process forked after; one it has not bound (a build
+    /// module's) keeps its code by the declaration, which a process binds when its own resolution adds that declaration.
+    /// Returns the declarations compiled and the instructions it took.
+    pub fn absorb_jit_hot(&mut self, rows: &[(usize, Vec<u8>, u64)], clock: fn() -> u64) -> (usize, u64) {
+        let Some(jit) = self.jit.as_mut().filter(|j| j.zygote) else { return (0, 0) };
+        let t = jit.threshold as u64;
+        let mut due = Vec::new();
+        for (addr, name, w) in rows {
+            let sum = jit.hot.entry(*addr).or_insert(0);
+            if *sum < t && *sum + w >= t {
+                due.push((*addr, name.clone()));
+            }
+            *sum = sum.saturating_add(*w);
+        }
+        let start = clock();
+        let mut compiled = 0;
+        for (addr, name) in due {
+            if self.jit_compile_decl(addr, &name) { compiled += 1; }
+        }
+        (compiled, clock() - start)
+    }
+
+    /// Compile the declaration at `addr` (encoded name `name`): see [`Rt::absorb_jit_hot`].
+    fn jit_compile_decl(&mut self, addr: usize, name: &[u8]) -> bool {
+        // SAFETY: a forked process reports only declarations in images or this process's pack, mapped here at the
+        // same address for the process lifetime.
+        let Ok(decl) = unsafe { Ref::from_word(addr as u64) }.downcast::<crate::views::IrDecl>() else { return false };
+        let decl_name = match decl.view() {
+            crate::views::IrDeclView::Fdecl(x) => x.f(),
+            crate::views::IrDeclView::Extern(_) => return false,
+        };
+        if !crate::native::encoded_is(name, decl_name) { return false; }
+        let f = self.fun_id_of(decl_name);
+        let fun = &self.fns[f as usize];
+        if fun.host || !matches!(fun.kind, crate::interp::Kind::Ir) || fun.native.is_some() { return false; }
+        let bound = fun.head.as_ref().is_some_and(|h| h.source_addr() == addr);
+        let prog: &'static Prog = if bound { self.code_for_jit(f) } else { self.prog_of_decl(f, decl) };
+        if prog.np == 0 { return false; }
+        if self.native.is_none() {
+            self.native = Some(crate::native::State::new::<H>());
+        }
+        let label = self.name_of(f);
+        let mut jit = self.jit.take().expect("zygote JIT");
+        let snapshot: FxHashMap<u32, usize> = jit.compiled.clone();
+        let res = jit.compile_prog(f, &label, prog, |g| {
+            if let Some(&ptr) = snapshot.get(&g) {
+                return CalleeInfo::JitDirect(ptr);
+            }
+            match self.entry.get(g as usize).copied() {
+                Some(crate::interp::Entry::Native(nf)) => {
+                    let (d, a) = nf.parts();
+                    CalleeInfo::NativeDirect(d as usize, a as *const () as usize)
+                }
+                Some(crate::interp::Entry::Const(v)) => CalleeInfo::Const(v),
+                Some(crate::interp::Entry::ConstShared(v)) => CalleeInfo::ConstShared(v),
+                _ => CalleeInfo::Slow,
+            }
+        });
+        let ok = match res {
+            Ok(nfn) => {
+                if bound {
+                    self.fns[f as usize].native = Some(nfn);
+                    self.entry[f as usize] = crate::interp::Entry::Native(nfn);
+                } else {
+                    // Reached by no name here: callers' code and the dispatch table find it only through a process's
+                    // own binding.
+                    let direct = jit.compiled.remove(&f).expect("compiled code");
+                    if (f as usize) < jit.jit_table.len() { jit.jit_table[f as usize] = 0; }
+                    jit.by_decl.insert(addr, (nfn, direct));
+                }
+                true
+            }
+            Err(e) => {
+                eprintln!("[jit] compile failed for {label}: {e}");
+                false
+            }
+        };
+        self.jit = Some(jit);
+        ok
+    }
+
+    /// Run `f` (just bound to declaration `addr` by this process's resolution) from the code the zygote compiled for
+    /// that declaration, if any.
+    pub(crate) fn jit_bind(&mut self, f: u32, addr: usize) {
+        let Some(jit) = self.jit.as_mut() else { return };
+        let Some(&(nfn, direct)) = jit.by_decl.get(&addr) else { return };
+        let fun = &self.fns[f as usize];
+        if fun.host || !matches!(fun.kind, crate::interp::Kind::Ir) || fun.native.is_some() { return; }
+        if (f as usize) < jit.jit_table.len() { jit.jit_table[f as usize] = direct; }
+        jit.compiled.insert(f, direct);
+        self.fns[f as usize].native = Some(nfn);
+        self.entry[f as usize] = crate::interp::Entry::Native(nfn);
+    }
+
     pub fn report_jit(&self) {
         if let Some(jit) = &self.jit {
             jit.report();
@@ -2020,6 +2166,10 @@ impl<H: Host> Rt<H> {
     pub(crate) fn maybe_jit_compile(&mut self, f: u32, prog: &'static Prog) -> Option<NativeFn> {
         let has_filter = {
             let jit = self.jit.as_mut()?;
+            if jit.zygote {
+                jit.weigh(f, prog.ops.len());
+                return None;
+            }
             if !jit.tick(f) {
                 return None;
             }

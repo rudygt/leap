@@ -1347,6 +1347,7 @@ impl<H: Host> Rt<H> {
             self.signature_errors.push(format!("primitive {}: {e}", name.to_string()));
         }
         self.native_for_added(id, d.addr());
+        if self.jit.is_some() { self.jit_bind(id, d.addr()); }
         self.learn_decl(id, d.addr());
     }
 
@@ -1622,6 +1623,23 @@ impl<H: Host> Rt<H> {
 
     /// Prepare `f`'s code now ([`crate::learned`]).
     pub(crate) fn code_of(&mut self, f: u32) { self.code(f); }
+
+    /// `f`'s code, for the zygote's compiler ([`crate::jit`]).
+    pub(crate) fn code_for_jit(&mut self, f: u32) -> &'static Prog { self.code(f) }
+
+    /// The code of declaration `decl` of function `f`, which this runtime has not bound to it: decoded as [`Rt::code`]
+    /// decodes `f`'s, its callees named, nothing inlined (an inlined callee would be this runtime's binding of its name,
+    /// which a process's own resolution may not share).
+    pub(crate) fn prog_of_decl(&mut self, f: u32, decl: Ref<'_, crate::views::IrDecl>) -> &'static Prog {
+        struct Res<'a, H: Host>(&'a mut Rt<H>);
+        impl<H: Host> Resolve for Res<'_, H> {
+            fn fun(&mut self, name: Ref<'_, crate::views::Name>) -> u32 { self.0.fun_id_of(name) }
+        }
+        let head = if decl.erase().is_persistent() { Head::from_image(decl.lasting()) } else { Head::new(decl.to_owned()) };
+        let tree = decode_code(&head, &mut Res(self));
+        let bi = |g: u32| self.builtin(g);
+        Box::leak(Box::new(flatten(f, tree, &bi)))
+    }
 
     fn code(&mut self, f: u32) -> &'static Prog {
         if let Some(c) = self.fns[f as usize].code {

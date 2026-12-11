@@ -711,7 +711,8 @@ impl LspBase {
             let key = crate::artifact::hex(&self.base_key);
             let persisted = lean_meta::load_persisted_learned(&key);
             if !persisted.is_empty() {
-                let (_, prepared, _, _) = lean_meta::absorb_learned(&mut cx.e, &persisted, &[], &[]);
+                let learned = lean_meta::Learned { functions: persisted, ..Default::default() };
+                let prepared = lean_meta::absorb_learned(&mut cx.e, &learned).prepared;
                 if prepared > 0 {
                     lsp_phase("template: absorbed persisted learned");
                 }
@@ -775,7 +776,7 @@ impl LspBase {
     /// the build's zygote takes its lanes': the workers forked next inherit it instead of each preparing its own.
     pub(crate) fn absorb_learned(&mut self) {
         let Ok(files) = std::fs::read_dir(self.learned_dir()) else { return };
-        let (mut learned, mut slots, mut ir_modules) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut learned, mut slots, mut ir_modules, mut jit_hot) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for file in files.flatten() {
             let path = file.path();
             if path.extension().is_none_or(|x| x != "bin") { continue; }
@@ -785,14 +786,16 @@ impl LspBase {
             learned.extend(l.functions);
             slots.extend(l.slots);
             ir_modules.extend(l.ir_modules);
+            jit_hot.extend(l.jit_hot);
         }
-        if learned.is_empty() && slots.is_empty() && ir_modules.is_empty() { return; }
+        if learned.is_empty() && slots.is_empty() && ir_modules.is_empty() && jit_hot.is_empty() { return; }
         let persisted: Vec<(Vec<u8>, bool)> = learned.iter().map(|(n, _, c)| (n.clone(), *c)).collect();
-        let (_, prepared, _, _) = lean_meta::absorb_learned(&mut self.cx.e, &learned, &slots, &ir_modules);
+        let all = lean_meta::Learned { functions: learned, slots, ir_modules, jit_hot };
+        let prepared = lean_meta::absorb_learned(&mut self.cx.e, &all).prepared;
         if !persisted.is_empty() {
             lean_meta::merge_persisted_learned(&crate::artifact::hex(&self.base_key), &persisted);
         }
-        drop((learned, slots, persisted));
+        drop((all, persisted));
         if prepared > 0 {
             lean_meta::release_ir_pages(&mut self.cx.e);
         }

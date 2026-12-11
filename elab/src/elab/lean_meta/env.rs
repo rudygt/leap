@@ -9430,6 +9430,11 @@ pub(super) fn zygote_pack_used_range() -> Option<lean_rt::region::RegionRange> {
     })
 }
 
+/// The bounds of the zygote's read-only pack populated so far: in a lane, what it inherited at its fork.
+pub(super) fn zygote_pack_bounds() -> Option<(usize, usize)> {
+    zygote_pack_used_range().map(|r| (ZYGOTE_PACK_BASE, ZYGOTE_PACK_BASE + r.size()))
+}
+
 /// Map module `id`'s deferred `Section::Ir` if it has not been mapped yet, without mutating inherited zygote maps.
 pub(super) fn ensure_module_ir_by_id<C: Core>(rt: &mut Rt<H<C>>, id: ModuleId) {
     if rt.host.exts.module_ir_entries.get(&id).is_some() {
