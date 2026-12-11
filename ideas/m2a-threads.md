@@ -23,15 +23,18 @@ Design, revised after Astra's and Fable's reviews, before the build-out. It stac
   - the publisher's mutable cells as of g: extension registries and the other base cells the publisher keeps writing for later modules, as the versions sealed at g. Per M1's count 1 those writes are already copies on epoch, so the record carries the addresses current at the seal.
 
   Nothing of the old per-lane process setup is repeated: `set_env_var`, the stderr `dup2` and `IN_LANE` (`recovery.rs:549-569`) would change every sibling. A module's log and outputs are its record's.
-- **Snapshot and shells**: the record's snapshot is a typed, sealed value that crosses threads (`Send`): the addresses of the sealed parts of the 14 structures a lane rewrites after its fork today (`driver.rs:713-727`). Those are `cx.e`, `cx.e.m`, `info`, `xcache`, `env`, `modules`, `export`, `ps` with its rebox, tokens, hygiene, `stx_tmpl`, `lean_meta`, `artifacts`, `held` and `renamed`.
-
-  The snapshot holds only `&'static` sealed data and no `Rc`. The module thread builds its own shells from it, on its own thread, with empty private deltas and counted handles of its own. Because `Shared<T>` has `Live(Rc<T>)`, a publisher-side `view(&self) -> Self` would guarantee nothing, so there is none.
-- **Reclamation**: none in the first slice; M1's `mem::forget` stands. When it comes, a reader watermark is necessary and not sufficient, since generation g+1 can still reference a chunk allocated in g:
-  - Storage is retired only as whole storage that no publisher root, current root or future root can reach.
-  - It is then reclaimed only once every pin older than its retirement is released.
-  - Everything that keeps an address holds the pin of its generation or owns its data: queued jobs, parked workers, callbacks, pending writes and results, identity caches. `Identity::Frozen` compares addresses and assumes one is never reused (`shared.rs:388-401`).
-  - `pub_release_pages` (`MADV_DONTNEED` plus `PROT_NONE`) cannot be applied to storage any reader may still reach in one address space.
-  - Its test is a queued reader pinned at g, plus a newer snapshot that keeps one child of g's layer.
+- **Snapshot, lease and views**: the record is a typed value that crosses threads, and it owns the lease on its generation. Its contents are the sealed parts of the 14 structures a lane rewrites after its fork today (`driver.rs:713-727`: `cx.e`, `cx.e.m`, `info`, `xcache`, `env`, `modules`, `export`, `ps` with its rebox, tokens, hygiene, `stx_tmpl`, `lean_meta`, `artifacts`, `held`, `renamed`).
+  - Readers borrow from the record (`view(&self) -> View<'_>`), never as `&'static`. A reference copied into a longer-lived cache cannot then outlive the pin.
+  - The module thread builds its shells from those borrows, on its own thread, with empty private deltas and counted handles of its own. No `Rc` crosses: `Shared<T>`'s `Live(Rc<T>)` makes a publisher-side `view(&self) -> Self` no guarantee.
+  - Every asynchronous consumer (queued jobs, blocking workers, pending results) owns a lease of its own.
+  - `Shared::Frozen(&'static T)` (`shared.rs:21-24`) and the address-only `Identity::Frozen` (`:388-401`) get the same boundary.
+  - The compiler checks `Send` and `Sync` on the shared representation as it is, and a compile-fail test shows that a view cannot escape its lease.
+  - In the first slice all storage is still allocated behind this interface, and nothing is reclaimed.
+- **Reclamation**: none in the first slice. M1's retirement call (`retire_published_generation(addr, len, dedicated_pages)`, `leap-sys/src/allocator.rs`; at every replacement of a generation, `9d3a9c4808`) only counts retired storage there. Its C side, `leap_allocator_retire_published`, is where M2a defers reclamation. When reclamation comes:
+  - Storage is retired whole, once no publisher, current or future root can reach it. A reader watermark is necessary and not sufficient, since generation g+1 can still reference a chunk of g.
+  - The retirement records the last generation that can see the storage, inclusive. The storage is reclaimed only once no lease at or below that generation remains.
+  - `pub_release_pages` (`MADV_DONTNEED` plus `PROT_NONE`) never applies to storage a live lease may reach in one address space.
+  - Tested by a queued reader leasing g while a newer snapshot keeps one child of g's layer, and by the compile-fail check above.
 - **Read-only base, in every build**: every byte of the frozen base is mapped `PROT_READ` for every thread, the publisher included, in ordinary builds as well, so that a stray write (user `@[extern]` code, a runtime bug) faults in its module instead of reaching the other modules (plan §3, §4). The base is:
   - the pre-freeze heap, including the runtime roots frozen before `allocator::freeze_base` (`checkpoint.rs:785-807`);
   - the mapped arrays;
