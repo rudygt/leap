@@ -3146,9 +3146,6 @@ pub fn save_learned(dir: &std::path::Path, module: &str) {
     let raw_learned = meta.rt.learned();
     let slots = meta.rt.learned_slots();
     let ir_modules = meta.rt.host.exts.lane_mapped_ir().to_vec();
-    if raw_learned.is_empty() && slots.is_empty() && ir_modules.is_empty() { return; }
-    let ranges = inherited_ranges(&meta.rt.host.im.modules()[..INHERITED.get()]);
-    let functions: Vec<_> = raw_learned.into_iter().map(|(n, a, c)| (n, inherited_address(&ranges, a), c)).collect();
     if let Some(dir) = std::env::var_os("LEAP_OP_STATS_DIR")
         && let Some(ops) = meta.rt.op_stats()
     {
@@ -3157,6 +3154,9 @@ pub fn save_learned(dir: &std::path::Path, module: &str) {
         let path = std::path::Path::new(&dir).join(format!("{module}.json"));
         std::fs::write(&path, row.to_string()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     }
+    if raw_learned.is_empty() && slots.is_empty() && ir_modules.is_empty() { return; }
+    let ranges = inherited_ranges(&meta.rt.host.im.modules()[..INHERITED.get()]);
+    let functions: Vec<_> = raw_learned.into_iter().map(|(n, a, c)| (n, inherited_address(&ranges, a), c)).collect();
     let bytes = bincode::serialize(&Learned { functions, slots, ir_modules }).expect("encode what a process learned");
     std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
     let path = dir.join(format!("{module}.bin"));

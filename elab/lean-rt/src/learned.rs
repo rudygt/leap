@@ -109,13 +109,17 @@ impl<H: Host> Rt<H> {
         {
             let ran: rustc_hash::FxHashMap<usize, u64> = crate::op_stats::take().into_iter().collect();
             let mut out = Vec::new();
+            let mut matched = 0;
             for f in 0..self.fns.len() {
                 if let Some(c) = self.fns[f].code
                     && let Some(&n) = ran.get(&(c as *const crate::prog::Prog as usize))
                 {
                     out.push((self.fns[f].name.to_string(), n, c.ops.len()));
+                    matched += n;
                 }
             }
+            // Programs of no function of this runtime (another runtime's, or replaced code): one row, unnamed.
+            out.push(("<unmatched>".to_string(), ran.values().sum::<u64>() - matched, 0));
             Some(out)
         }
         #[cfg(not(feature = "op-stats"))]
