@@ -1210,6 +1210,7 @@ impl ConstantPrefix {
         let mut fresh_tail: Vec<OnceLock<ConstChunk>> = self.tail.iter().map(|cell| {
             let next = OnceLock::new();
             if let Some(chunk) = cell.get() {
+                // A live chunk's clone is an atomic count write on the publisher's allocation, to become a &'static borrow with the read-only base.
                 let _ = next.set(chunk.clone());
             }
             next
@@ -1809,6 +1810,7 @@ impl Env {
         let mut lane_index_overrides = sealed.lane_index_overrides.clone();
         lane_index_overrides.freeze_in_lane();
         Env {
+            // An atomic count write on the publisher's allocation, to become a &'static borrow with the read-only base.
             imported: Arc::clone(&sealed.imported),
             consts: LocalConstants::view(&sealed.consts),
             mapped: crate::shared::AppendVec::view(&sealed.mapped),
@@ -1816,6 +1818,7 @@ impl Env {
             index: MapVec::view(&sealed.index),
             zygote_index: crate::shared::Shared::view(&sealed.zygote_index),
             zygote_index_base: sealed.zygote_index_base,
+            // An atomic count write on the publisher's allocation, to become a &'static borrow with the read-only base.
             index_base: Arc::clone(&sealed.index_base),
             wf: crate::shared::Shared::view(&sealed.wf),
             structural: crate::shared::Shared::view(&sealed.structural),
