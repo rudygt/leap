@@ -18,6 +18,11 @@ serde = { version = "1", features = ["derive"] }
 bincode = "1.3"
 hashbrown = { version = "0.17", default-features = false, features = ["raw-entry"] }
 smallvec = "1"
+cranelift-codegen = "0.138"
+cranelift-frontend = "0.138"
+cranelift-jit = "0.138"
+cranelift-module = "0.138"
+cranelift-native = "0.138"
 
 [features]
 # Freed objects keep their memory with a poisoned header, and reference counting, field reads, `case` and borrowed

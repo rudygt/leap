@@ -7,6 +7,7 @@ pub mod externs;
 pub mod interp;
 pub mod load;
 pub mod ir;
+pub mod jit;
 pub mod name;
 pub mod native;
 pub mod learned;

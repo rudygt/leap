@@ -92,7 +92,7 @@ pub(crate) fn supervise(args: &[String]) -> i32 {
     let targets = super::targets(&rest[1..]);
     let (set, layout) = inputs.layout();
     let (lanes, modules) = lanes::plan(&layout, &targets);
-    if modules > 1 || std::env::var_os("LEAP_BUILD_CHECKPOINTS").is_some() {
+    if lanes > 0 && (modules > 1 || std::env::var_os("LEAP_BUILD_CHECKPOINTS").is_some()) {
         lanes::run(inputs, targets, set, layout, out, lanes)
     } else {
         drop((set, layout));
