@@ -2051,10 +2051,10 @@ impl View {
         self.refl_lemmas.layer_for_lane();
         self.monotone_lemmas.layer_for_lane();
         self.unification_hints.layer_for_lane();
-        self.match_patterns.layer_for_lane();
+        self.match_patterns.freeze_for_share();
         self.coes.layer_for_lane();
         self.aliases.layer_for_lane();
-        self.namespaces.layer_for_lane();
+        self.namespaces.freeze_for_share();
         self.eqns.layer_for_lane();
         self.scoped_instances.layer_for_publish_values(|v| v.layer_for_lane());
     }
@@ -2088,20 +2088,18 @@ impl IndexRuns {
 struct Views {
     added: usize,
     instances: usize,
-    /// Each source's indices among the entries modules added and among the instances.
-    /// Split into frozen base + Bentley-Saxe publish layers + small active map so epoch clones stay O(1).
-    base_sources_map: crate::shared::Shared<FxHashMap<u32, (IndexRuns, IndexRuns)>>,
-    pub_sources: Vec<&'static FxHashMap<u32, (IndexRuns, IndexRuns)>>,
-    sources: FxHashMap<u32, (IndexRuns, IndexRuns)>,
-    base_source_positions: crate::shared::Shared<FxHashMap<u32, u32>>,
-    pub_source_positions: Vec<&'static FxHashMap<u32, u32>>,
-    source_positions: FxHashMap<u32, u32>,
+    /// Each source's indices among the entries modules added and among the instances, indexed densely by `module: u32`.
+    sources: crate::shared::FrozenVec<Option<(IndexRuns, IndexRuns)>>,
+    always_source: crate::shared::Shared<Option<(IndexRuns, IndexRuns)>>,
+    /// Position in `Info::source_order` indexed densely by `module: u32` (`u32::MAX` = absent).
+    source_positions: crate::shared::FrozenVec<u32>,
+    always_source_pos: Option<u32>,
     source_positions_len: usize,
     red: crate::shared::Shared<RedIndex>,
-    layers: Vec<Option<crate::shared::Shared<View>>>,
-    free_layers: Vec<usize>,
+    layers: crate::shared::FrozenVec<Option<crate::shared::Shared<View>>>,
+    free_layers: crate::shared::Shared<Vec<usize>>,
     base_sources: usize,
-    bases: FxHashMap<u64, usize>,
+    bases: crate::shared::FrozenMap<u64, usize>,
     checkpoints: crate::shared::Shared<FxHashSet<u64>>,
     readers: crate::shared::Shared<FxHashMap<u32, usize>>,
     /// The materialized checkpoints of each distinct dependency import chain and its last reader.
@@ -2109,7 +2107,7 @@ struct Views {
     /// Whether `plan_views` configured a build plan (so project checkpoints materialize sparsely).
     planned: bool,
     /// Materialized project layers by 128-bit import-prefix hash, with last-use tick for bounded LRU eviction.
-    project_views: FxHashMap<u128, (usize, u64)>,
+    project_views: crate::shared::FrozenMap<u128, (usize, u64)>,
     project_tick: u64,
     reader: usize,
     disk: Option<std::path::PathBuf>,
@@ -2121,11 +2119,11 @@ const MAX_PROJECT_VIEWS: usize = 256;
 impl Views {
     #[inline]
     fn get_source(&self, m: u32) -> Option<&(IndexRuns, IndexRuns)> {
-        if let Some(v) = self.sources.get(&m) { return Some(v); }
-        for layer in self.pub_sources.iter().rev() {
-            if let Some(v) = layer.get(&m) { return Some(v); }
+        if m == ALWAYS {
+            self.always_source.as_ref()
+        } else {
+            self.sources.get(m as usize)?.as_ref()
         }
-        self.base_sources_map.get(&m)
     }
 
     #[inline]
@@ -2135,52 +2133,65 @@ impl Views {
 
     #[inline]
     fn source_mut(&mut self, m: u32) -> &mut (IndexRuns, IndexRuns) {
-        if !self.sources.contains_key(&m)
-            && let Some(prev) = self.pub_sources.iter().rev().find_map(|l| l.get(&m))
-                .or_else(|| self.base_sources_map.get(&m))
-                .cloned()
-        {
-            self.sources.insert(m, prev);
+        if m == ALWAYS {
+            self.always_source.get_or_insert_with(Default::default)
+        } else {
+            let idx = m as usize;
+            while self.sources.len() <= idx {
+                self.sources.push_back(None);
+            }
+            self.sources[idx].get_or_insert_with(Default::default)
         }
-        self.sources.entry(m).or_default()
     }
 
     #[inline]
     fn source_position(&self, m: u32) -> u32 {
-        if let Some(&p) = self.source_positions.get(&m) { return p; }
-        for layer in self.pub_source_positions.iter().rev() {
-            if let Some(&p) = layer.get(&m) { return p; }
+        if m == ALWAYS {
+            self.always_source_pos.expect("indexed ALWAYS source position")
+        } else {
+            let p = self.source_positions[m as usize];
+            debug_assert_ne!(p, u32::MAX, "unindexed source position for module {m}");
+            p
         }
-        self.base_source_positions[&m]
     }
 
     fn freeze(&mut self) {
-        if !self.sources.is_empty() {
-            let src = std::mem::take(&mut self.sources);
-            if self.base_sources_map.is_empty() {
-                self.base_sources_map = crate::shared::Shared::from(src);
-            } else {
-                self.base_sources_map.extend(src);
+        self.sources.freeze();
+        self.always_source.freeze();
+        self.source_positions.freeze();
+        self.layers.freeze_values(|slot| {
+            if let Some(layer) = slot {
+                layer.freeze_with(View::freeze);
             }
-        }
-        self.base_sources_map.freeze();
-        if !self.source_positions.is_empty() {
-            let sp = std::mem::take(&mut self.source_positions);
-            if self.base_source_positions.is_empty() {
-                self.base_source_positions = crate::shared::Shared::from(sp);
-            } else {
-                self.base_source_positions.extend(sp);
-            }
-        }
-        self.base_source_positions.freeze();
+        });
+        self.free_layers.freeze();
+        self.bases.freeze();
+        self.project_views.freeze();
         self.red.freeze_with(RedIndex::freeze);
         self.checkpoints.freeze();
         self.readers.freeze();
         self.dependency_chains.freeze();
         self.disk_keys.freeze();
-        for layer in self.layers.iter_mut().flatten() {
-            layer.freeze_with(View::freeze);
-        }
+    }
+
+    fn freeze_for_share(&mut self) {
+        self.sources.layer_for_lane();
+        self.always_source.freeze();
+        self.source_positions.layer_for_lane();
+        self.layers.freeze_open_with(|slot| {
+            if let Some(layer) = slot && !layer.is_frozen() {
+                layer.freeze_with(View::freeze_for_publish);
+            }
+        });
+        self.layers.layer_for_lane();
+        self.free_layers.freeze();
+        self.bases.layer_for_lane();
+        self.project_views.layer_for_lane();
+        self.red.freeze_with(RedIndex::layer_for_lane);
+        self.checkpoints.freeze();
+        self.readers.freeze();
+        self.dependency_chains.freeze();
+        self.disk_keys.freeze();
     }
 
     fn alloc_layer(&mut self, view: View) -> usize {
@@ -2195,7 +2206,7 @@ impl Views {
             slot
         } else {
             let slot = self.layers.len();
-            self.layers.push(Some(shared));
+            self.layers.push_back(Some(shared));
             slot
         }
     }
@@ -2247,66 +2258,16 @@ impl Views {
     }
 
     fn index(&mut self, info: &Info) {
-        if leap_sys::allocator::zygote_routing() {
-            if self.sources.len() >= 256 {
-                let _shared = leap_sys::allocator::enter_zygote_shared();
-                let old_src = std::mem::take(&mut self.sources);
-                if self.pub_sources.last().is_some_and(|top| top.len() <= old_src.len()) {
-                    let mut to_merge = Vec::new();
-                    let mut total = old_src.len();
-                    while let Some(&top) = self.pub_sources.last()
-                        && top.len() <= total
-                    {
-                        self.pub_sources.pop();
-                        total += top.len();
-                        to_merge.push(top);
-                    }
-                    let mut merged = FxHashMap::with_capacity_and_hasher(total, Default::default());
-                    for (&k, v) in &old_src {
-                        merged.insert(k, v.clone());
-                    }
-                    for top in to_merge {
-                        for (&k, v) in top {
-                            merged.entry(k).or_insert_with(|| v.clone());
-                        }
-                    }
-                    std::mem::forget(old_src);
-                    self.pub_sources.push(Box::leak(Box::new(merged)));
-                } else {
-                    self.pub_sources.push(Box::leak(Box::new(old_src)));
-                }
-            }
-            if self.source_positions.len() >= 256 {
-                let _shared = leap_sys::allocator::enter_zygote_shared();
-                let old_sp = std::mem::take(&mut self.source_positions);
-                if self.pub_source_positions.last().is_some_and(|top| top.len() <= old_sp.len()) {
-                    let mut to_merge = Vec::new();
-                    let mut total = old_sp.len();
-                    while let Some(&top) = self.pub_source_positions.last()
-                        && top.len() <= total
-                    {
-                        self.pub_source_positions.pop();
-                        total += top.len();
-                        to_merge.push(top);
-                    }
-                    let mut merged = FxHashMap::with_capacity_and_hasher(total, Default::default());
-                    for (&k, &v) in &old_sp {
-                        merged.insert(k, v);
-                    }
-                    for top in to_merge {
-                        for (&k, &v) in top {
-                            merged.entry(k).or_insert(v);
-                        }
-                    }
-                    std::mem::forget(old_sp);
-                    self.pub_source_positions.push(Box::leak(Box::new(merged)));
-                } else {
-                    self.pub_source_positions.push(Box::leak(Box::new(old_sp)));
-                }
-            }
-        }
         for (i, &module) in info.source_order.iter().enumerate().skip(self.source_positions_len) {
-            self.source_positions.insert(module, i as u32);
+            if module == ALWAYS {
+                self.always_source_pos = Some(i as u32);
+            } else {
+                let idx = module as usize;
+                while self.source_positions.len() <= idx {
+                    self.source_positions.push_back(u32::MAX);
+                }
+                self.source_positions[idx] = i as u32;
+            }
             self.source_positions_len = i + 1;
         }
         let mut red_changed = false;
@@ -2477,6 +2438,45 @@ impl Info {
         std::mem::forget((old_simp, old_rank));
     }
 
+    /// Freeze all `Shared::Zygote` handles on `Info` in place (O(1), 0 bytes) so subsequent
+    /// clones (e.g. `clone_module_view`, `capture_view`, `lean_meta::warm`/`eval`) copy only pointers.
+    pub fn freeze_for_share(&mut self) {
+        self.big_lits.freeze();
+        self.simp_sets.freeze();
+        if let Some(m) = self.simp_data.unique_mut() {
+            for s in m.values_mut() {
+                if !s.is_frozen() {
+                    s.freeze_with(SimpSet::layer_for_publish);
+                }
+            }
+        }
+        self.simp_data.freeze_in_lane();
+        self.saved_simp.freeze();
+        self.simprocs.freeze();
+        self.red.layer_for_lane();
+        self.instances.layer_for_lane();
+        self.added.layer_for_lane();
+        self.namespace_links.layer_for_lane();
+        self.source_order.layer_for_lane();
+        self.inst_trie.freeze_incremental();
+        self.inst_view.bits.freeze();
+        self.inst_private.1.freeze();
+        self.scoped_instances.layer_for_publish_values(|v| v.layer_for_lane());
+        self.default_instances.layer_for_lane();
+        self.coes.layer_for_lane();
+        self.aliases.layer_for_lane();
+        self.custom_eliminators.layer_for_lane();
+        self.ext_theorems.layer_for_lane();
+        self.congr_thms.layer_for_lane();
+        self.refl_lemmas.layer_for_lane();
+        self.monotone_lemmas.layer_for_lane();
+        self.unification_hints.layer_for_lane();
+        self.match_patterns.freeze_for_share();
+        self.namespaces.freeze_for_share();
+        self.recursive.freeze_for_share();
+        self.eqns.layer_for_lane();
+    }
+
     pub fn freeze_incremental(&mut self) {
         self.index_namespaces();
         if self.views.added < self.added.len() || self.views.instances < self.instance_records {
@@ -2488,10 +2488,7 @@ impl Info {
             !leap_sys::allocator::is_priv_ptr(&*self.views as *const Views as *const u8),
             "Info::views points into priv_arena"
         );
-        assert!(
-            !leap_sys::allocator::is_priv_ptr(self.views.layers.as_ptr() as *const u8),
-            "Info::views.layers points into priv_arena"
-        );
+        self.views.freeze_with(Views::freeze_for_share);
         for (idx, layer) in self.views.layers.iter().enumerate() {
             if let Some(l) = layer {
                 assert!(
@@ -2500,15 +2497,7 @@ impl Info {
                 );
             }
         }
-        if let Some(m) = self.simp_data.unique_mut() {
-            for s in m.values_mut() {
-                if !s.is_frozen() {
-                    s.freeze_with(SimpSet::layer_for_publish);
-                }
-            }
-        }
-        self.simp_data.freeze_in_lane();
-        self.inst_trie.freeze_incremental();
+        self.freeze_for_share();
     }
 
     pub fn layer_for_lane(&mut self) {
@@ -2729,7 +2718,23 @@ impl Info {
             live_views, self.views.layers.len(), self.views.project_views.len(), self.views.bases.len(),
         )
     }
-    fn capture_view(&self) -> View {
+    fn capture_view(&mut self) -> View {
+        if crate::shared::in_zygote_mode() && leap_sys::allocator::zygote_routing() && leap_sys::allocator::in_publish_mode() {
+            self.red.layer_for_lane();
+            self.default_instances.layer_for_lane();
+            self.custom_eliminators.layer_for_lane();
+            self.ext_theorems.layer_for_lane();
+            self.congr_thms.layer_for_lane();
+            self.refl_lemmas.layer_for_lane();
+            self.monotone_lemmas.layer_for_lane();
+            self.unification_hints.layer_for_lane();
+            self.match_patterns.freeze_for_share();
+            self.coes.layer_for_lane();
+            self.aliases.layer_for_lane();
+            self.namespaces.freeze_for_share();
+            self.eqns.layer_for_lane();
+            self.scoped_instances.layer_for_publish_values(|v| v.layer_for_lane());
+        }
         View {
             red: self.red.clone(),
             default_instances: self.default_instances.clone(),
@@ -2930,8 +2935,8 @@ impl Info {
             } else if let Some(Some(base)) = views.layers.get(layer) {
                 if !base.is_frozen() {
                     eprintln!(
-                        "[BUG-VIEW] layer={layer}/{} views={:p} layers={:p}",
-                        views.layers.len(), &*views as *const Views, views.layers.as_ptr(),
+                        "[BUG-VIEW] layer={layer}/{} views={:p}",
+                        views.layers.len(), &*views as *const Views,
                     );
                 }
                 self.restore_view(base);
@@ -2991,23 +2996,12 @@ impl Info {
                 }
             }
         };
-        for (&m, (_, instances)) in &self.views.sources {
-            apply_insts(m, instances, &mut bits);
+        if let Some((_, instances)) = self.views.always_source.as_ref() {
+            apply_insts(ALWAYS, instances, &mut bits);
         }
-        for (idx, layer) in self.views.pub_sources.iter().enumerate().rev() {
-            for (&m, (_, instances)) in *layer {
-                if !self.views.sources.contains_key(&m)
-                    && !self.views.pub_sources[idx + 1..].iter().any(|newer| newer.contains_key(&m))
-                {
-                    apply_insts(m, instances, &mut bits);
-                }
-            }
-        }
-        for (&m, (_, instances)) in self.views.base_sources_map.iter() {
-            if !self.views.sources.contains_key(&m)
-                && !self.views.pub_sources.iter().any(|l| l.contains_key(&m))
-            {
-                apply_insts(m, instances, &mut bits);
+        for (m, slot) in self.views.sources.iter().enumerate() {
+            if let Some((_, instances)) = slot {
+                apply_insts(m as u32, instances, &mut bits);
             }
         }
         // Any trailing local candidates beyond `self.views.instances` (rare after `clear_local_instance_suffix`).

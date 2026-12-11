@@ -1593,6 +1593,9 @@ impl Env {
             }
         }
         self.zygote_index.freeze();
+        self.lane_index_overrides.layer_for_lane();
+        self.repeated.layer_for_publish_values(|v| v.layer_for_lane());
+        self.kernel_only.layer_for_lane();
     }
 
     #[inline]

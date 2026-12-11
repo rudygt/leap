@@ -756,6 +756,7 @@ impl<'a> Zygote<'a> {
             self.ps_dirty = false;
         }
         self.cx.e.m.info.freeze_incremental();
+        self.cx.e.m.modules.freeze_incremental();
         self.cx.e.m.env.freeze_incremental();
         crate::elab::lean_meta::freeze_incremental(&mut self.cx.e);
         lean_rt::obj::freeze_tls_for_fork();
@@ -1454,6 +1455,13 @@ impl<'a> Zygote<'a> {
         }
         let p0 = leap_sys::allocator::pub_used_bytes();
         let (added, prepared, resolved) = {
+            if leap_sys::allocator::zygote_routing() {
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                let _ow = leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_FORK_SEAL);
+                self.cx.e.m.info.freeze_for_share();
+                self.cx.e.m.modules.freeze_incremental();
+                self.cx.e.m.env.freeze_incremental();
+            }
             let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
             let _ow = leap_sys::allocator::zygote_routing().then(|| leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_ABSORB_LEARNED));
             crate::elab::lean_meta::rebox_for_epoch::<crate::meta::Meta>();

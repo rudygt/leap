@@ -716,7 +716,11 @@ pub struct Functions<H: Host> {
     zygote_changed_bits: ChunkedOverlay<u64>,
     zygote_code: ChunkedOverlay<&'static Prog>,
     zygote_const_failed: ChunkedOverlay<bool>,
-    pub_changed: Vec<std::mem::ManuallyDrop<Box<FxHashMap<u32, Box<Fun<H>>>>>>,
+    /// Flat 2-level index + append-only sealed slabs for post-freeze zygote function changes (no Bentley-Saxe merges).
+    zygote_changed_idx: ChunkedOverlay<(u32, u32)>,
+    zygote_changed_blocks: Vec<std::mem::ManuallyDrop<Box<[std::mem::ManuallyDrop<Box<[Fun<H>]>>]>>>,
+    zygote_changed_tail: Vec<std::mem::ManuallyDrop<Box<[Fun<H>]>>>,
+    zygote_changed_tail_epoch: u64,
     zygote_changed: FxHashMap<u32, Box<Fun<H>>>,
     changed: FxHashMap<u32, Box<Fun<H>>>,
     pub_added: Vec<std::mem::ManuallyDrop<Box<[Fun<H>]>>>,
@@ -732,7 +736,9 @@ impl<H: Host> Functions<H> {
     fn new() -> Self { Self { imported: std::sync::Arc::new(ImportedFunctions { fns: Box::default(), shared_heads: Vec::new() }),
         changed_bits: Box::default(), zygote_changed_bits: ChunkedOverlay::empty(),
         zygote_code: ChunkedOverlay::empty(), zygote_const_failed: ChunkedOverlay::empty(),
-        pub_changed: Vec::new(), zygote_changed: FxHashMap::default(), changed: FxHashMap::default(),
+        zygote_changed_idx: ChunkedOverlay::empty(), zygote_changed_blocks: Vec::new(),
+        zygote_changed_tail: Vec::new(), zygote_changed_tail_epoch: 0,
+        zygote_changed: FxHashMap::default(), changed: FxHashMap::default(),
         pub_added: Vec::new(), pub_added_len: 0, zygote_added: Vec::new(), added: Vec::new(),
         added_epoch: 0, changed_epoch: 0, lane_frozen: false } }
 
@@ -741,6 +747,7 @@ impl<H: Host> Functions<H> {
         let cur = leap_sys::allocator::publish_epoch();
         self.added_epoch = cur;
         self.changed_epoch = cur;
+        self.zygote_changed_tail_epoch = cur;
         // Leave `changed_bits` frozen; post-freeze zygote changes record bits in `zygote_changed_bits`.
         let fresh_changed = self.changed.clone();
         let old_changed = std::mem::replace(&mut self.changed, fresh_changed);
@@ -754,6 +761,7 @@ impl<H: Host> Functions<H> {
         self.zygote_changed_bits.forget_private_in_lane();
         self.zygote_code.forget_private_in_lane();
         self.zygote_const_failed.forget_private_in_lane();
+        self.zygote_changed_idx.forget_private_in_lane();
         let fresh_bits = self.changed_bits.clone();
         let old_bits = std::mem::replace(&mut self.changed_bits, fresh_bits);
         std::mem::forget(old_bits);
@@ -782,51 +790,70 @@ impl<H: Host> Functions<H> {
         }
     }
 
+    /// Flush all modified functions in `self.changed` into an immutable flat slab indexed by `zygote_changed_idx`.
+    fn flush_changed_to_dir(&mut self) {
+        if !(self.lane_frozen && leap_sys::allocator::zygote_routing()) || self.changed.is_empty() {
+            return;
+        }
+        let cur = leap_sys::allocator::publish_epoch();
+        let drained = {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            std::mem::take(&mut self.changed)
+        };
+        let _shared = leap_sys::allocator::enter_zygote_shared();
+        let mut ids = {
+            let _priv = leap_sys::allocator::enter_zygote_private();
+            Vec::with_capacity(drained.len())
+        };
+        let mut slab = Vec::with_capacity(drained.len());
+        for (id32, mut fun_box) in drained {
+            if fun_box.head.as_ref().is_some_and(Head::needs_freeze_for_fork) {
+                fun_box.head.as_mut().unwrap().freeze_for_fork();
+            }
+            let _priv_ids = {
+                let _priv = leap_sys::allocator::enter_zygote_private();
+                ids.push(id32);
+            };
+            let _ = _priv_ids;
+            slab.push(*fun_box);
+        }
+        let sealed = std::mem::ManuallyDrop::new(slab.into_boxed_slice());
+        if self.zygote_changed_tail.len() == 64 {
+            let old_tail = std::mem::take(&mut self.zygote_changed_tail);
+            let sealed_block = std::mem::ManuallyDrop::new(old_tail.into_boxed_slice());
+            let old_blocks = std::mem::take(&mut self.zygote_changed_blocks);
+            let mut fresh_blocks = Vec::with_capacity(old_blocks.len() + 1);
+            fresh_blocks.extend(old_blocks);
+            fresh_blocks.push(sealed_block);
+            self.zygote_changed_blocks = fresh_blocks;
+            self.zygote_changed_tail_epoch = cur;
+        } else if self.zygote_changed_tail_epoch < cur && !self.zygote_changed_tail.is_empty() {
+            let old_tail = std::mem::take(&mut self.zygote_changed_tail);
+            let mut fresh_tail = Vec::with_capacity(old_tail.len() + 1);
+            fresh_tail.extend(old_tail);
+            self.zygote_changed_tail = fresh_tail;
+            self.zygote_changed_tail_epoch = cur;
+        }
+        let slab_idx = ((self.zygote_changed_blocks.len() << 6) + self.zygote_changed_tail.len()) as u32;
+        self.zygote_changed_tail.push(sealed);
+        self.zygote_changed_tail_epoch = cur;
+        for (item_idx, id32) in ids.into_iter().enumerate() {
+            self.zygote_changed_idx.set(id32 as usize, Some((slab_idx, item_idx as u32)));
+        }
+        self.changed_epoch = cur;
+    }
+
+    fn seal_changed_for_fork(&mut self) {
+        self.flush_changed_to_dir();
+        self.zygote_changed_idx.seal_open();
+        let _ = self.zygote_changed_idx.drain_dirty();
+    }
+
     fn ensure_changed_epoch(&mut self) {
         if self.lane_frozen && leap_sys::allocator::zygote_routing() {
             let cur = leap_sys::allocator::publish_epoch();
             if self.changed_epoch < cur {
-                if self.changed.len() >= 64 {
-                    let _shared = leap_sys::allocator::enter_zygote_shared();
-                    let old_changed = std::mem::take(&mut self.changed);
-                    let old_layers = std::mem::take(&mut self.pub_changed);
-                    let mut fresh_layers = Vec::with_capacity(old_layers.len() + 1);
-                    fresh_layers.extend(old_layers);
-                    if fresh_layers.last().is_some_and(|top| top.len() <= old_changed.len()) {
-                        let mut to_merge = {
-                            let _priv = leap_sys::allocator::enter_zygote_private();
-                            Vec::new()
-                        };
-                        let mut total = old_changed.len();
-                        while let Some(top) = fresh_layers.last()
-                            && top.len() <= total
-                        {
-                            let top = fresh_layers.pop().unwrap();
-                            total += top.len();
-                            let _priv = leap_sys::allocator::enter_zygote_private();
-                            to_merge.push(top);
-                        }
-                        let mut merged = FxHashMap::with_capacity_and_hasher(total, Default::default());
-                        for (&k, v) in &old_changed {
-                            merged.insert(k, v.clone());
-                        }
-                        for top in &to_merge {
-                            for (&k, v) in top.iter() {
-                                merged.entry(k).or_insert_with(|| v.clone());
-                            }
-                        }
-                        std::mem::forget(old_changed);
-                        fresh_layers.push(std::mem::ManuallyDrop::new(Box::new(merged)));
-                    } else {
-                        fresh_layers.push(std::mem::ManuallyDrop::new(Box::new(old_changed)));
-                    }
-                    self.pub_changed = fresh_layers;
-                } else if self.changed.capacity() > 0 {
-                    let _shared = leap_sys::allocator::enter_zygote_shared();
-                    let fresh_changed = self.changed.clone();
-                    let old_changed = std::mem::replace(&mut self.changed, fresh_changed);
-                    std::mem::forget(old_changed);
-                }
+                self.flush_changed_to_dir();
                 self.changed_epoch = cur;
             }
         }
@@ -898,6 +925,19 @@ impl<H: Host> Functions<H> {
     }
 
     #[inline]
+    fn get_changed_dir(&self, id32: u32) -> Option<&Fun<H>> {
+        let (slab_idx, item_idx) = self.zygote_changed_idx.get(id32 as usize)?;
+        let blk = (slab_idx >> 6) as usize;
+        let off = (slab_idx & 63) as usize;
+        let slab: &[Fun<H>] = if blk < self.zygote_changed_blocks.len() {
+            &self.zygote_changed_blocks[blk][off]
+        } else {
+            &self.zygote_changed_tail[off]
+        };
+        Some(&slab[item_idx as usize])
+    }
+
+    #[inline]
     fn get_changed(&self, id32: u32) -> Option<&Fun<H>> {
         if let Some(f) = self.changed.get(&id32) {
             return Some(f.as_ref());
@@ -905,12 +945,7 @@ impl<H: Host> Functions<H> {
         if let Some(f) = self.zygote_changed.get(&id32) {
             return Some(f.as_ref());
         }
-        for layer in self.pub_changed.iter().rev() {
-            if let Some(f) = layer.get(&id32) {
-                return Some(f.as_ref());
-            }
-        }
-        None
+        self.get_changed_dir(id32)
     }
 
     /// Give function `id` native code `n`. An imported function of a directory no other runtime shares yet takes it in
@@ -1036,10 +1071,16 @@ impl<H: Host> std::ops::IndexMut<usize> for Functions<H> {
                 self.changed_bits[word] |= bit;
             }
             if !self.changed.contains_key(&id32) {
-                let seed = self.zygote_changed.get(&id32)
-                    .or_else(|| self.pub_changed.iter().rev().find_map(|l| l.get(&id32)))
-                    .map_or_else(|| self.imported.fns[id].clone(), |f| (**f).clone());
-                self.changed.insert(id32, Box::new(seed));
+                let seed = self.zygote_changed.get(&id32).map(|f| f.as_ref())
+                    .or_else(|| self.get_changed_dir(id32))
+                    .map_or_else(|| self.imported.fns[id].clone(), |f| f.clone());
+                let boxed = Box::new(seed);
+                if self.lane_frozen && leap_sys::allocator::zygote_routing() {
+                    let _priv = leap_sys::allocator::enter_zygote_private();
+                    self.changed.insert(id32, boxed);
+                } else {
+                    self.changed.insert(id32, boxed);
+                }
             }
             self.changed.get_mut(&id32).expect("just inserted").as_mut()
         } else {
@@ -1048,10 +1089,16 @@ impl<H: Host> std::ops::IndexMut<usize> for Functions<H> {
             if off < pa {
                 self.ensure_changed_epoch();
                 if !self.changed.contains_key(&id32) {
-                    let seed = self.zygote_changed.get(&id32)
-                        .or_else(|| self.pub_changed.iter().rev().find_map(|l| l.get(&id32)))
-                        .map_or_else(|| self.pub_added[off >> 6][off & 63].clone(), |f| (**f).clone());
-                    self.changed.insert(id32, Box::new(seed));
+                    let seed = self.zygote_changed.get(&id32).map(|f| f.as_ref())
+                        .or_else(|| self.get_changed_dir(id32))
+                        .map_or_else(|| self.pub_added[off >> 6][off & 63].clone(), |f| f.clone());
+                    let boxed = Box::new(seed);
+                    if self.lane_frozen && leap_sys::allocator::zygote_routing() {
+                        let _priv = leap_sys::allocator::enter_zygote_private();
+                        self.changed.insert(id32, boxed);
+                    } else {
+                        self.changed.insert(id32, boxed);
+                    }
                 }
                 self.changed.get_mut(&id32).expect("just inserted").as_mut()
             } else {
@@ -1060,10 +1107,16 @@ impl<H: Host> std::ops::IndexMut<usize> for Functions<H> {
                 if off2 < za {
                     self.ensure_changed_epoch();
                     if !self.changed.contains_key(&id32) {
-                        let seed = self.zygote_changed.get(&id32)
-                            .or_else(|| self.pub_changed.iter().rev().find_map(|l| l.get(&id32)))
-                            .map_or_else(|| self.zygote_added[off2].clone(), |f| (**f).clone());
-                        self.changed.insert(id32, Box::new(seed));
+                        let seed = self.zygote_changed.get(&id32).map(|f| f.as_ref())
+                            .or_else(|| self.get_changed_dir(id32))
+                            .map_or_else(|| self.zygote_added[off2].clone(), |f| f.clone());
+                        let boxed = Box::new(seed);
+                        if self.lane_frozen && leap_sys::allocator::zygote_routing() {
+                            let _priv = leap_sys::allocator::enter_zygote_private();
+                            self.changed.insert(id32, boxed);
+                        } else {
+                            self.changed.insert(id32, boxed);
+                        }
                     }
                     self.changed.get_mut(&id32).expect("just inserted").as_mut()
                 } else {
@@ -2469,6 +2522,7 @@ impl<H: Host> Rt<H> {
         self.fns.zygote_changed_bits.seal_open();
         self.fns.zygote_code.seal_open();
         self.fns.zygote_const_failed.seal_open();
+        self.fns.seal_changed_for_fork();
         let _ = self.fns.zygote_changed_bits.drain_dirty();
         let _ = self.fns.zygote_code.drain_dirty();
         let _ = self.fns.zygote_const_failed.drain_dirty();
