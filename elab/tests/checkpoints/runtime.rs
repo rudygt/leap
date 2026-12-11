@@ -346,3 +346,33 @@ fn compiler_types_follow_the_saved_environment() {
 fn lowering_inlines_a_matcher_lean_code_registers() {
     check_project(&[("CompPoly", include_str!("../fixtures/compiler_lean_matcher.lean"))]);
 }
+
+/// A build module's declarations reach the interpreter only of modules whose environment holds them, however many lanes
+/// used them before. Module `A` declares `Shared.f`; its importer `L` runs it, so the zygote maps `A`'s IR before it forks
+/// the rest, and the importer `I` runs it from there. `O`, which imports neither, declares a `Shared.f` of its own and
+/// runs it and a caller of it, and `N` finds no `Shared.f`; each as stock. The sizes order the modules: `A`, `L`, `I`,
+/// then the others.
+#[test]
+fn a_build_module_s_declarations_reach_only_its_importers() {
+    let padded = |source: &str, n: usize| format!("{source}\n/-{}-/\n", " ".repeat(n));
+    let (l, i) = (padded(include_str!("../fixtures/build_ir_owner_learner.lean"), 1 << 16), padded(include_str!("../fixtures/build_ir_owner_importer.lean"), 1 << 15));
+    let project = fixture(&[
+        ("CompPoly.Data.Bytes.Bias", include_str!("../fixtures/build_ir_owner_a.lean")),
+        ("CompPoly.Data.Classes.LawfulBEq", &l),
+        ("CompPoly.Multilinear.Unique", &i),
+        ("CompPoly.Data.Option.Lemmas", include_str!("../fixtures/build_ir_owner_own.lean")),
+        ("CompPoly.Bivariate.Bytes", include_str!("../fixtures/build_ir_owner_absent.lean")),
+    ]);
+    let out = project.0.join("out");
+    let result = build_targets(&project, &out, &["CompPoly.Multilinear.Unique", "CompPoly.Data.Option.Lemmas", "CompPoly.Bivariate.Bytes"], &[]);
+    let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+    assert!(result.status.success(), "fixture build aborted: {stderr}");
+    let mut built = statuses(&out, &stderr);
+    built.sort();
+    assert_eq!(built, ["CompPoly.Bivariate.Bytes", "CompPoly.Data.Bytes.Bias", "CompPoly.Data.Classes.LawfulBEq", "CompPoly.Data.Option.Lemmas",
+        "CompPoly.Multilinear.Unique"], "{stderr}");
+    let mapped: usize = stderr.lines().filter_map(|l| l.strip_suffix(" IR sections mapped")?.rsplit(' ').next()?.parse().ok()).sum();
+    assert!(mapped > 0, "the zygote mapped no build module's IR\n{stderr}");
+    let order: Vec<String> = rows(&out).iter().map(|r| r["module"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(order[..3], ["CompPoly.Data.Bytes.Bias", "CompPoly.Data.Classes.LawfulBEq", "CompPoly.Multilinear.Unique"], "{stderr}");
+}

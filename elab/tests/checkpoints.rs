@@ -349,6 +349,11 @@ fn run_build(project: &Project, out: &std::path::Path, target: &str, vars: &[(&s
 
 /// The build of `target` in `project` into `out`, with the environment `vars`, however it ends.
 fn build(project: &Project, out: &std::path::Path, target: &str, vars: &[(&str, PathBuf)]) -> std::process::Output {
+    build_targets(project, out, &[target], vars)
+}
+
+/// The build of `targets` in `project` into `out`, with the environment `vars`, however it ends.
+fn build_targets(project: &Project, out: &std::path::Path, targets: &[&str], vars: &[(&str, PathBuf)]) -> std::process::Output {
     let scratch = scratch();
     let dependencies = scratch.join(format!("verif-elab/{}-env", project.1));
     let lean_path = std::fs::read_to_string(dependencies.join("lean-path.txt"))
@@ -363,7 +368,7 @@ fn build(project: &Project, out: &std::path::Path, target: &str, vars: &[(&str, 
         .arg(project.0.join("meta"))
         .arg(project.0.join("parse.jsonl"))
         .arg(out)
-        .arg(target)
+        .args(targets)
         .env("LEAP_LEAN_PATH", format!("{}:{}", lean_path.trim(), meta.display()))
         .env("LEAP_BUILD_CACHE", run_cache())
         // One lane, unless the test asks for lanes.
