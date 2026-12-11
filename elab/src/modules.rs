@@ -141,6 +141,122 @@ mod tests {
     }
 
     #[test]
+    fn deferred_imported_view_matches_eager_and_preserves_host_views() {
+        use crate::{info::Info, meta::Meta};
+        let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Info::default());
+        let class = m.st.names.of("Class");
+        let inst0 = m.st.names.of("inst0");
+        let sibling_inst = m.st.names.of("siblingInst");
+        let local_inst = m.st.names.of("localInst");
+        let red0 = m.st.names.of("red0");
+        let red1 = m.st.names.of("red1");
+        let sort = m.st.prop();
+        let ty = m.st.cnst(class, &[]);
+        for (name, ty) in [
+            (class, sort), (inst0, ty), (sibling_inst, ty), (local_inst, ty), (red0, sort), (red1, sort),
+        ] {
+            m.env.push(Const { name, lparams: vec![], ty, kind: Kind::Axiom, unsafe_: false });
+        }
+        let mut modules = Modules {
+            current: None, closures: Default::default(), headers: Default::default(), server: Default::default(),
+            by_module: Default::default(), names: vec![].into(), by_name: FxHashMap::default().into(),
+            imports: vec![].into(), is_module: vec![].into(), of_const: vec![].into(), form: vec![].into(),
+            axioms: FxHashMap::default().into(), adopted: FxHashMap::default().into(),
+            adopted_bits: Vec::new().into(), state_gen: next_module_id(),
+        };
+        let dep = modules.add_module(m.st.names.of("Dep"), &[], true);
+        let cur = m.st.names.of("Cur");
+        let _cur_id = modules.add_module(cur, &[(dep, true, false, false)], true);
+        let sibling = m.st.names.of("Sibling");
+        let sibling_id = modules.add_module(sibling, &[(dep, true, false, false)], true);
+        let both = m.st.names.of("Both");
+        let _both_id = modules.add_module(both, &[(dep, true, false, false), (sibling_id, true, false, false)], true);
+        for (i, c) in m.env.since(&m.st, 0).enumerate() {
+            modules.push_const(dep, i, c, Exported::AsIs);
+        }
+        m.info.classes.insert(class, Default::default());
+        let r_inst0 = crate::record::Record::from_value(
+            &mut m.st.names,
+            &serde_json::json!({"instance": ["inst0"], "class": ["Class"], "priority": 1000, "synthOrder": [], "scope": null, "keys": ["const:Class:0"]}),
+        ).expect("inst0 record");
+        let r_red0 = crate::record::Record::from_value(
+            &mut m.st.names,
+            &serde_json::json!({"reducibility": ["red0"], "status": "reducible", "scope": null}),
+        ).expect("red0 record");
+        m.info.add_record(&mut m.st.names, &r_inst0, dep);
+        m.info.add_record(&mut m.st.names, &r_red0, dep);
+        m.modules = Some(modules);
+        m.enter_module(cur);
+
+        // Capture both eager and deferred imported environments at N = 1 instance.
+        let eager = m.realization_environment(true);
+        let deferred = m.realization_environment_deferred_for_test();
+
+        // Append a sibling instance of the same class and a source record after capture,
+        // then advance the host view to `Both` (seeing both `Dep` and `Sibling`).
+        let r_sib = crate::record::Record::from_value(
+            &mut m.st.names,
+            &serde_json::json!({"instance": ["siblingInst"], "class": ["Class"], "priority": 1000, "synthOrder": [], "scope": null, "keys": ["const:Class:0"]}),
+        ).expect("sibling record");
+        let r_red1 = crate::record::Record::from_value(
+            &mut m.st.names,
+            &serde_json::json!({"reducibility": ["red1"], "status": "reducible", "scope": null}),
+        ).expect("red1 record");
+        m.info.add_record(&mut m.st.names, &r_sib, sibling_id);
+        m.info.add_record(&mut m.st.names, &r_red1, sibling_id);
+        m.enter_module(both);
+
+        let cand_names = |meta: &mut Meta| -> Vec<Name> {
+            meta.get_instances(ty).unwrap().into_iter().map(|c| match c.val {
+                crate::meta::synth::CandVal::Const(n, _) => n,
+                crate::meta::synth::CandVal::FVar(_) => panic!("unexpected fvar candidate"),
+            }).collect()
+        };
+
+        let host_counts_before = (m.info.views_source_counts(dep), m.info.views_source_counts(sibling_id));
+        let host_cands_before = cand_names(&mut m);
+        assert_eq!(host_cands_before.len(), 2);
+        assert!(host_cands_before.contains(&inst0) && host_cands_before.contains(&sibling_inst));
+
+        // Expected candidates & order from eager snapshot (including after adding a local instance).
+        let (eager_cands, eager_with_local, eager_red0, eager_red1) = {
+            let mut inner = m.fork_realization(&eager);
+            let c0 = cand_names(&mut inner);
+            let has_red0 = inner.info.red.get(&red0).copied();
+            let has_red1 = inner.info.red.get(&red1).copied();
+            inner.set_scope(&[], &[(local_inst, 1000)], &[]);
+            let c1 = cand_names(&mut inner);
+            m.restore_realization(inner);
+            (c0, c1, has_red0, has_red1)
+        };
+        assert_eq!(eager_cands, vec![inst0]);
+        assert_eq!(eager_with_local.len(), 2);
+        assert!(eager_with_local.contains(&inst0) && eager_with_local.contains(&local_inst));
+        assert!(eager_red0.is_some() && eager_red1.is_none());
+
+        // Enter the older deferred context TWICE: must match eager candidates, never expose
+        // `siblingInst` or collide with a local instance, and never corrupt `host.views`.
+        for round in 0..2 {
+            let mut inner = m.fork_realization(&deferred);
+            let c0 = cand_names(&mut inner);
+            assert_eq!(c0, eager_cands, "round {round} base candidates");
+            assert_eq!(inner.info.red.get(&red0).copied(), eager_red0, "round {round} red0");
+            assert_eq!(inner.info.red.get(&red1).copied(), eager_red1, "round {round} red1");
+            inner.set_scope(&[], &[(local_inst, 1000)], &[]);
+            let c1 = cand_names(&mut inner);
+            assert_eq!(c1, eager_with_local, "round {round} with local instance");
+            m.restore_realization(inner);
+        }
+
+        // Re-query the host view and assert per-source counts and candidates are unchanged (no duplicate suffix).
+        m.enter_module(both);
+        let host_counts_after = (m.info.views_source_counts(dep), m.info.views_source_counts(sibling_id));
+        let host_cands_after = cand_names(&mut m);
+        assert_eq!(host_counts_after, host_counts_before, "host.views per-source counts must not duplicate suffix");
+        assert_eq!(host_cands_after, host_cands_before, "host candidates must match after entering deferred view");
+    }
+
+    #[test]
     fn axiom_exports_share_dependencies_and_isolate_realization_branches() {
         let constant = |i| Const { name: Name(i), lparams: vec![Name(10)], ty: crate::expr::Expr(i),
             kind: Kind::Axiom, unsafe_: false };

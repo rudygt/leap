@@ -352,6 +352,20 @@ impl Meta {
     }
 
     pub fn realization_environment(&mut self, imported: bool) -> Environment {
+        let deferred_imported = imported
+            && crate::shared::in_zygote_mode()
+            && leap_sys::allocator::zygote_routing()
+            && self.modules.is_some()
+            && self.visible.is_some();
+        self.realization_environment_inner(imported, deferred_imported)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn realization_environment_deferred_for_test(&mut self) -> Environment {
+        self.realization_environment_inner(true, true)
+    }
+
+    fn realization_environment_inner(&mut self, imported: bool, deferred_imported: bool) -> Environment {
         self.env.wf.publish();
         self.env.structural.publish();
         let (mut visible, mut loaded) = (self.visible.clone(), self.loaded.clone());
@@ -371,11 +385,7 @@ impl Meta {
             self.env.structural.freeze();
         }
         let aux = if imported { super::aux::Snapshot::default() } else { self.aux.snapshot(&mut self.st) };
-        let deferred_imported = imported
-            && crate::shared::in_zygote_mode()
-            && leap_sys::allocator::zygote_routing()
-            && self.modules.is_some()
-            && visible.is_some();
+        let deferred_imported = deferred_imported && self.modules.is_some() && visible.is_some();
         let (info, trie, local) = if deferred_imported {
             let info = self.info.clone_deferred_imported_view(self.local.base);
             let mut local = super::localinst::LocalInsts::default();
@@ -531,6 +541,9 @@ impl Meta {
         inner.environment_limit = env.constants;
         inner.xcache = env.xcache.environment();
         inner.xcands = env.xcands.environment(env.info.instances.len());
+        if env.deferred_imported {
+            inner.prepare_instance_lparams();
+        }
         inner.local = local;
         inner
     }

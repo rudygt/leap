@@ -1404,8 +1404,8 @@ impl Info {
     }
 
     /// Reconstruct the 14 materialized view fields and `inst_view` of a deferred imported snapshot
-    /// on demand from `host`'s view memo (called from `Meta::fork_realization` if a lane or
-    /// initializer actually enters a kept imported context).
+    /// on demand without mutating `host.views` against an older prefix, and align `instances` with
+    /// `host.inst_trie` while hiding any host-only suffix entries (`captured..host.instances.len()`).
     pub(crate) fn materialize_deferred_view(
         &mut self,
         host: &mut Info,
@@ -1413,12 +1413,23 @@ impl Info {
         modules: &crate::modules::Modules,
         visible: &crate::modules::ModuleSet,
     ) {
-        let mut views = std::mem::take(&mut host.views);
-        if leap_sys::allocator::zygote_routing() && !leap_sys::allocator::in_publish_mode() {
-            if views.added < host.added.len() || views.instances < host.instance_records {
-                let _shared = leap_sys::allocator::enter_zygote_shared();
-                views.index(host);
-            }
+        // Always index `host.views` against `host` itself, never against an older snapshot.
+        if host.views.added < host.added.len() || host.views.instances < host.instance_records {
+            let _shared = (leap_sys::allocator::zygote_routing() && !leap_sys::allocator::in_publish_mode())
+                .then(leap_sys::allocator::enter_zygote_shared);
+            let mut views = std::mem::take(&mut host.views);
+            views.index(host);
+            host.views = views;
+        }
+        let host_inst_len = host.instances.len();
+        let host_inst_records = host.instance_records;
+        if self.added.len() == host.added.len()
+            && self.instance_records == host_inst_records
+            && self.instances.len() == host_inst_len
+        {
+            // Exact same generation as `host`: borrow `host.views` read-only via `module_view_in_lane`
+            // without mutating `host.views` or retiring any cached layers.
+            let views = std::mem::take(&mut host.views);
             let was_in_lane = self.in_lane;
             self.in_lane = true;
             self.views = views;
@@ -1427,12 +1438,27 @@ impl Info {
             self.in_lane = was_in_lane;
             return;
         }
+        // Snapshot is an older prefix of `host`: build its view strictly from its own captured
+        // prefix on a fresh temporary `Views` (leaving `host.views` untouched), then align
+        // `instances` with `host.inst_trie` while marking host-only suffix indices hidden (`0`) in
+        // `inst_view` so `InstanceView::contains` rejects them and new local instances start at
+        // `host_inst_len` without colliding with `host.inst_trie`.
         let was_in_lane = self.in_lane;
-        self.in_lane = host.in_lane;
-        self.views = views;
+        self.in_lane = true;
+        self.views = Default::default();
         self.module_view(names, modules, visible);
-        host.views = std::mem::take(&mut self.views);
+        self.views = Default::default();
         self.in_lane = was_in_lane;
+        if host_inst_len > self.instances.len() {
+            self.inst_view.extend_hidden_to(host_inst_len);
+            self.instances = host.instances.clone();
+            self.instance_records = host_inst_records;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn views_source_counts(&self, module: u32) -> (usize, usize) {
+        self.views.get_source(module).map_or((0, 0), |(a, i)| (a.len(), i.len()))
     }
 
     /// A declaration-time import view shares immutable metadata and borrows the module-view memo while it is

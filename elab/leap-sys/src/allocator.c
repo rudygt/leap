@@ -183,10 +183,12 @@ typedef struct {
     CensusRelRange* census_rel;
     size_t census_rel_count;
     size_t census_rel_cap;
-    // Diagnostic allocation-site sampling of the publish arena (`LEAP_PUB_SAMPLE=<bytes>`).
+    // Diagnostic allocation-site sampling (`LEAP_PUB_SAMPLE=<bytes>`):
+    //   sample_mode 0 = all pub_arena, 1 = pub_dense only (`LEAP_PUB_SAMPLE_DENSE=1`),
+    //   2 = priv_arena large allocations (`LEAP_PUB_SAMPLE_PRIV_LARGE=1`).
     size_t sample_every;
     size_t sample_acc;
-    uint8_t sample_dense_only;
+    uint8_t sample_mode;
     uint8_t chunk_tag[SLAB_MAX_CHUNKS];
     SmallChunkMeta chunk_meta[SLAB_MAX_CHUNKS];
 } SlabState;
@@ -294,6 +296,8 @@ static inline uint32_t slab_small_class(size_t req, size_t align) {
     }
     return c;
 }
+
+static void pub_sample(SlabState* st, size_t size);
 
 static void* slab_alloc(uintptr_t base, uintptr_t end, const char* name, size_t size, size_t align) {
     if (base == 0) {
@@ -417,6 +421,9 @@ static void* slab_alloc(uintptr_t base, uintptr_t end, const char* name, size_t 
     size_t idx = (slab_addr - base) >> 16;
     st->chunk_tag[idx] = (uint8_t)(SLAB_LARGE_TAG + bucket);
     if (locked) pthread_mutex_unlock(&st->lock);
+    if (__builtin_expect(base == priv_base && st->sample_every != 0 && st->sample_mode == 2, 0)) {
+        pub_sample(st, cap_chunks << 16);
+    }
     return (void*)slab_addr;
 }
 
@@ -645,7 +652,7 @@ void leap_allocator_prepare_publish_arena(void) {
         }
         // Partition the single reservation into 6 contiguous sub-regions:
         //   1/4  `pub_dense` (2 MiB THP, immortal)
-        //   3/8  `pub_ded` (2 MiB THP, per-alloc dedicated-page reclaim for hot lookup tables)
+        //   3/8  `pub_ded` (4 KiB `MADV_NOHUGEPAGE`, per-alloc dedicated-page reclaim for replaceable tables)
         //   1/8  `pub_eph` (4 KiB `MADV_NOHUGEPAGE`, per-4KiB-page live-counted reclaim)
         //   1/16 `pub_simp`, 1/16 `pub_inst`, 1/8 `pub_views` (2 MiB THP, bulk 2 MiB prefix reclaim).
         size_t dense_size = (sizes[i] / 4ULL) & ~mask;
@@ -657,8 +664,8 @@ void leap_allocator_prepare_publish_arena(void) {
         uintptr_t simp_lo = eph_lo + eighth;
         uintptr_t inst_lo = simp_lo + sixteenth;
         uintptr_t views_lo = inst_lo + sixteenth;
-        (void)madvise((void*)lo, (size_t)(eph_lo - lo), MADV_HUGEPAGE);
-        (void)madvise((void*)eph_lo, (size_t)(simp_lo - eph_lo), MADV_NOHUGEPAGE);
+        (void)madvise((void*)lo, (size_t)(ded_lo - lo), MADV_HUGEPAGE);
+        (void)madvise((void*)ded_lo, (size_t)(simp_lo - ded_lo), MADV_NOHUGEPAGE);
         (void)madvise((void*)simp_lo, (size_t)(hi - simp_lo), MADV_HUGEPAGE);
         pub_base = lo;
         pub_ded_base = ded_lo;
@@ -734,7 +741,13 @@ void leap_allocator_prepare_publish_arena(void) {
             const char* sample = getenv("LEAP_PUB_SAMPLE");
             if (sample != NULL) {
                 st->sample_every = (size_t)strtoull(sample, NULL, 10);
-                st->sample_dense_only = getenv("LEAP_PUB_SAMPLE_DENSE") != NULL ? 1 : 0;
+                if (getenv("LEAP_PUB_SAMPLE_PRIV_LARGE") != NULL) {
+                    st->sample_mode = 2;
+                } else if (getenv("LEAP_PUB_SAMPLE_DENSE") != NULL) {
+                    st->sample_mode = 1;
+                } else {
+                    st->sample_mode = 0;
+                }
                 char line[64];
                 int n = snprintf(line, sizeof line, "[pub-sample-anchor] %lx\n", (unsigned long)(uintptr_t)&leap_allocator_pub_alloc);
                 (void)!write(2, line, (size_t)n);
@@ -789,10 +802,13 @@ static _Unwind_Reason_Code pub_sample_frame(struct _Unwind_Context* ctx, void* a
 
 // One stderr line per `sample_every` bytes published: the owner, the bytes it stands for and the return addresses.
 static void pub_sample(SlabState* st, size_t size) {
+    static __thread uint8_t in_sample = 0;
+    if (in_sample) return;
     st->sample_acc += size;
     if (st->sample_acc < st->sample_every) return;
     size_t bytes = st->sample_acc;
     st->sample_acc = 0;
+    in_sample = 1;
     char line[1024];
     PubSampleWalk w = { line, 0, sizeof line, 0 };
     const char* head = "[pub-sample]";
@@ -804,6 +820,7 @@ static void pub_sample(SlabState* st, size_t size) {
     _Unwind_Backtrace(pub_sample_frame, &w);
     line[w.len++] = '\n';
     (void)!write(2, line, w.len);
+    in_sample = 0;
 }
 
 static void pub_record_dedicated(SlabState* st, uintptr_t start, size_t page_len) {
@@ -970,7 +987,7 @@ void* leap_allocator_pub_alloc(size_t size, size_t align) {
             abort();
         }
         if (next > st->pub_ded_committed) {
-            const uintptr_t chunk = 2ULL * 1024 * 1024;
+            const uintptr_t chunk = 256ULL * 1024;
             uintptr_t target = (next + chunk - 1) & ~(chunk - 1);
             if (target > pub_eph_base) target = pub_eph_base;
             if (mprotect((void*)st->pub_ded_committed, target - st->pub_ded_committed, PROT_READ | PROT_WRITE) != 0) {
@@ -1036,7 +1053,7 @@ void* leap_allocator_pub_alloc(size_t size, size_t align) {
         pub_record_dedicated(st, ded_start, ded_page_len);
     }
     if (__builtin_expect(st->sample_every != 0, 0)
-        && (!st->sample_dense_only || (!use_ded && !use_eph && tls_mode == 2))) {
+        && (st->sample_mode == 0 || (st->sample_mode == 1 && !use_ded && !use_eph && tls_mode == 2))) {
         pub_sample(st, size);
     }
     if (__builtin_expect(st->census_enabled, 0)) {
