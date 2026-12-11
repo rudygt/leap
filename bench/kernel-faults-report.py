@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """M1 Count 2: bound ordinary-build kernel write faults (`exceptions:page_fault_user` + `exceptions:page_fault_kernel`).
 
-Reads `perf script --show-lost-events -F comm,pid,tid,event,trace` on stdin from an ordinary
+Reads `perf script --show-lost-events --show-task-events -F comm,pid,tid,event,trace` on stdin from an ordinary
 (unwatched) build recorded with:
   perf record -a -m 4096 \\
     -e exceptions:page_fault_user --filter 'error_code == 7' \\
@@ -25,7 +25,7 @@ USER_VA_LIMIT = 0x0000800000000000
 
 # Pre-declared per-lane ceilings (plan.md §4 Count 2) for independently classified runtime pages.
 DEFAULT_CEILINGS = {
-    "stack_tls": 80,        # stack::run 1 GiB pthread stack + glibc TLS/TCB pages (guard-page verified)
+    "stack_tls": 24,        # live stack frames above fork() + glibc TLS/TCB (dead frames trimmed before fork)
     "binary_dso_data": 32,  # leap-elab + shared library .data/.bss statics (cross-checked in Count 3)
     "allocator_meta": 0,    # self-contained lane_arena: zero writes to inherited mimalloc/[heap]
     "frozen_base": 0,       # zero writes to inherited anon/file/pub_arena frozen base pages
@@ -144,7 +144,7 @@ def main():
     re_fork = re.compile(
         r"^\s*(.+?)\s+(\d+)(?:/(\d+))?\s+sched:sched_process_fork:\s+.*?child_comm=(.*?)\s+child_pid=(\d+)"
     )
-    re_exec = re.compile(r"^\s*(.+?)\s+(\d+)(?:/(\d+))?\s+sched:sched_process_exec:")
+    re_exec = re.compile(r"PERF_RECORD_COMM\s+exec:\s+\S+:(\d+)/(\d+)")
     re_pf = re.compile(
         r"^\s*(.+?)\s+(\d+)(?:/(\d+))?\s+.*?(exceptions:page_fault_(?:user|kernel)):\s+.*?"
         r"address=(0x[0-9a-fA-F]+)\S*\s+ip=(0x[0-9a-fA-F]+)\S*\s+error_code=(0x[0-9a-fA-F]+)"
@@ -164,12 +164,11 @@ def main():
                     forked_children.add(cpid)
                     child_comm[cpid] = ccomm
             continue
-        if "sched:sched_process_exec" in line:
-            me = re_exec.match(line)
+        if "PERF_RECORD_COMM exec:" in line:
+            me = re_exec.search(line)
             if me:
-                epid = int(me.group(2))
-                if epid in forked_children:
-                    execed_children.add(epid)
+                epid = int(me.group(1))
+                execed_children.add(epid)
             continue
         mp = re_pf.match(line)
         if not mp:
@@ -218,7 +217,8 @@ def main():
             other_procs[comm] += 1
 
     # Reconcile every non-exec forked child (lanes + in-process helpers), including 0-fault children!
-    all_pids = sorted(forked_children - execed_children)
+    execed_from_zygote = forked_children & execed_children
+    all_pids = sorted(forked_children - execed_from_zygote)
     inherited_totals = []
     class_max = collections.Counter()
     class_sum = collections.Counter()
@@ -246,7 +246,7 @@ def main():
 
     print(f"=== M1 Count 2: Ordinary-Build Kernel Write Faults (zpid={zpid}) ===")
     print(f"Events: page_fault_user={total_user}, page_fault_kernel(user-va)={total_kernel}, lost={lost_events}")
-    print(f"Forked children reconciled: {len(all_pids)} (0-fault={zero_fault_children})"
+    print(f"Forked children reconciled: {len(all_pids)} (execed_helpers={len(execed_from_zygote)}, 0-fault={zero_fault_children})"
           + (f", expected_built={expected_built}" if expected_built is not None else ""))
 
     if inherited_vals:

@@ -63,6 +63,8 @@ typedef struct {
     size_t pub_payload_bytes;
     size_t pub_seal_slack_bytes;
     size_t pub_released_bytes;
+    uintptr_t stack_lo;
+    uintptr_t stack_hi;
     uint8_t chunk_tag[SLAB_MAX_CHUNKS];
 } SlabState;
 
@@ -473,9 +475,39 @@ void leap_allocator_pub_release_pages(uintptr_t addr, size_t size) {
     ((SlabState*)priv_base)->pub_released_bytes += page_len;
 }
 
+// Unmap dead zygote stack frames below the current stack pointer before `fork()` so forked lanes
+// do not take CoW faults on pages dirtied by earlier `restore_artifact` / `compute_constant` calls.
+static void leap_trim_unused_stack(SlabState* st) {
+    volatile char anchor = 0;
+    uintptr_t sp = (uintptr_t)&anchor;
+    if (st->stack_lo == 0 || sp < st->stack_lo || sp >= st->stack_hi) {
+        pthread_attr_t attr;
+        if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+            void* addr = NULL;
+            size_t sz = 0;
+            if (pthread_attr_getstack(&attr, &addr, &sz) == 0 && addr != NULL && sz >= (1ULL << 20)) {
+                st->stack_lo = (uintptr_t)addr;
+                st->stack_hi = st->stack_lo + sz;
+            }
+            pthread_attr_destroy(&attr);
+        }
+    }
+    if (st->stack_lo != 0 && sp > st->stack_lo + 65536ULL) {
+        uintptr_t hi = (sp - 65536ULL) & ~4095ULL;
+        uintptr_t lo = st->stack_lo;
+        if (hi > lo + (16ULL << 20)) {
+            lo = hi - (16ULL << 20);
+        }
+        if (hi > lo) {
+            (void)madvise((void*)lo, hi - lo, MADV_DONTNEED);
+        }
+    }
+}
+
 void leap_allocator_seal_publish_for_fork(void) {
     if (pub_base == 0 || priv_base == 0) return;
     SlabState* st = (SlabState*)priv_base;
+    leap_trim_unused_stack(st);
     st->publish_epoch++;
     if (st->pub_cursor == st->pub_sealed) return;
     uintptr_t aligned = (st->pub_cursor + 4095ULL) & ~4095ULL;
