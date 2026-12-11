@@ -122,6 +122,13 @@ static _Thread_local uintptr_t tls_arena_end = 0;
 static _Thread_local uintptr_t tls_last_arena_base = 0;
 static _Thread_local uintptr_t tls_last_arena_end = 0;
 
+// Dedicated process-shared slab arena for tables and `dlopen` shared across publisher and module threads,
+// kept strictly separate from the publisher-private `priv_arena`.
+static uintptr_t proc_base = 0;
+static uintptr_t proc_end = 0;
+static pthread_mutex_t proc_init_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local uint32_t tls_proc_heap_depth = 0;
+
 static bool slab_arena_init(const size_t* sizes, size_t nsizes, bool dontfork,
                             uintptr_t* out_base, uintptr_t* out_end) {
     for (size_t i = 0; i < nsizes; i++) {
@@ -809,6 +816,35 @@ void leap_allocator_module_arena_destroy(uintptr_t base, uintptr_t end) {
     }
 }
 
+static void ensure_proc_arena(void) {
+    if (__atomic_load_n(&proc_base, __ATOMIC_ACQUIRE) != 0) return;
+    pthread_mutex_lock(&proc_init_lock);
+    if (proc_base == 0) {
+        static const size_t sizes[] = {
+            2ULL * 1024 * 1024 * 1024,
+            1ULL * 1024 * 1024 * 1024,
+            512ULL * 1024 * 1024,
+        };
+        uintptr_t lo = 0, hi = 0;
+        if (!slab_arena_init(sizes, sizeof(sizes) / sizeof(sizes[0]), false, &lo, &hi)) {
+            fprintf(stderr, "leap: failed to initialize process-shared arena\n");
+            abort();
+        }
+        __atomic_store_n(&proc_end, hi, __ATOMIC_RELEASE);
+        __atomic_store_n(&proc_base, lo, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&proc_init_lock);
+}
+
+void leap_allocator_proc_heap_enter(void) {
+    if (priv_base != 0) ensure_proc_arena();
+    tls_proc_heap_depth++;
+}
+
+void leap_allocator_proc_heap_leave(void) {
+    if (tls_proc_heap_depth > 0) tls_proc_heap_depth--;
+}
+
 uintptr_t leap_allocator_module_arena_base(void) { return tls_arena_base; }
 
 size_t leap_allocator_module_arena_used(uintptr_t base) {
@@ -847,6 +883,7 @@ void leap_allocator_collect_default_heap(bool force) {
 // forked lane so glibc (`setenv`, `pthread_create`, `fopen`, `dlopen`) and C FFI code write zero
 // bytes to inherited mimalloc arenas, `_mi_page_map`, or `[heap]`.
 void* malloc(size_t size) {
+    if (tls_proc_heap_depth > 0) return proc_base != 0 ? slab_alloc(proc_base, proc_end, "process", size, 16) : mi_malloc(size);
     if (tls_arena_base != 0) return slab_alloc(tls_arena_base, tls_arena_end, "module", size, 16);
     if (lane_base != 0) return slab_alloc(lane_base, lane_end, "lane", size, 16);
     if (priv_base != 0) {
@@ -859,6 +896,7 @@ void* malloc(size_t size) {
 void* calloc(size_t nmemb, size_t size) {
     if (nmemb != 0 && size > SIZE_MAX / nmemb) return NULL;
     size_t total = nmemb * size;
+    if (tls_proc_heap_depth > 0) return proc_base != 0 ? slab_zalloc(proc_base, proc_end, "process", total, 16) : mi_calloc(nmemb, size);
     if (tls_arena_base != 0) return slab_zalloc(tls_arena_base, tls_arena_end, "module", total, 16);
     if (lane_base != 0) return slab_zalloc(lane_base, lane_end, "lane", total, 16);
     if (priv_base != 0) {
@@ -875,6 +913,10 @@ void* calloc(size_t nmemb, size_t size) {
 void free(void* ptr) {
     if (ptr == NULL) return;
     uintptr_t a = (uintptr_t)ptr;
+    if (proc_base != 0 && a >= proc_base && a < proc_end) {
+        slab_free(proc_base, proc_end, a);
+        return;
+    }
     if (tls_arena_base != 0) {
         if (a >= tls_arena_base && a < tls_arena_end) slab_free(tls_arena_base, tls_arena_end, a);
         else module_free_foreign(a);
@@ -900,6 +942,9 @@ void cfree(void* ptr) {
 size_t malloc_usable_size(void* ptr) {
     if (ptr == NULL) return 0;
     uintptr_t a = (uintptr_t)ptr;
+    if (proc_base != 0 && a >= proc_base && a < proc_end) {
+        return slab_usable_size(proc_base, proc_end, a);
+    }
     if (tls_arena_base != 0 && a >= tls_arena_base && a < tls_arena_end) {
         return slab_usable_size(tls_arena_base, tls_arena_end, a);
     }
@@ -922,10 +967,17 @@ void* realloc(void* ptr, size_t new_size) {
         free(ptr);
         return NULL;
     }
+    if (tls_proc_heap_depth > 0) {
+        if (proc_base != 0) {
+            size_t old_size = malloc_usable_size(ptr);
+            return slab_realloc(proc_base, proc_end, "process", ptr, old_size, new_size, 16);
+        }
+        return mi_realloc(ptr, new_size);
+    }
     if (tls_arena_base != 0) {
         size_t old_size = malloc_usable_size(ptr);
         uintptr_t a = (uintptr_t)ptr;
-        if (!(a >= tls_arena_base && a < tls_arena_end)) module_free_foreign(a);
+        if (!(a >= tls_arena_base && a < tls_arena_end) && !(proc_base != 0 && a >= proc_base && a < proc_end)) module_free_foreign(a);
         return slab_realloc(tls_arena_base, tls_arena_end, "module", ptr, old_size, new_size, 16);
     }
     if (lane_base != 0) {
@@ -957,6 +1009,13 @@ void* reallocarray(void* ptr, size_t nmemb, size_t size) {
 
 int posix_memalign(void** memptr, size_t alignment, size_t size) {
     if (alignment < sizeof(void*) || (alignment & (alignment - 1)) != 0) return EINVAL;
+    if (tls_proc_heap_depth > 0) {
+        if (proc_base != 0) {
+            *memptr = slab_alloc(proc_base, proc_end, "process", size, alignment);
+            return 0;
+        }
+        return mi_posix_memalign(memptr, alignment, size);
+    }
     if (tls_arena_base != 0) {
         *memptr = slab_alloc(tls_arena_base, tls_arena_end, "module", size, alignment);
         return 0;
@@ -978,6 +1037,7 @@ int posix_memalign(void** memptr, size_t alignment, size_t size) {
 
 void* aligned_alloc(size_t alignment, size_t size) {
     if (alignment == 0 || (alignment & (alignment - 1)) != 0) return NULL;
+    if (tls_proc_heap_depth > 0) return proc_base != 0 ? slab_alloc(proc_base, proc_end, "process", size, alignment) : mi_aligned_alloc(alignment, size);
     if (tls_arena_base != 0) return slab_alloc(tls_arena_base, tls_arena_end, "module", size, alignment);
     if (lane_base != 0) return slab_alloc(lane_base, lane_end, "lane", size, alignment);
     if (priv_base != 0) {

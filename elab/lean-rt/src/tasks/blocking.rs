@@ -31,11 +31,13 @@ pub struct ModuleWorkers {
     arena: Arc<leap_sys::allocator::ModuleArena>,
     overlay: Arc<crate::obj::ModuleOverlay>,
     active: AtomicUsize,
+    handles: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 impl ModuleWorkers {
     pub fn new(arena: Arc<leap_sys::allocator::ModuleArena>, overlay: Arc<crate::obj::ModuleOverlay>) -> Self {
-        Self { arena, overlay, active: AtomicUsize::new(0) }
+        let _host = leap_sys::allocator::enter_process_heap();
+        Self { arena, overlay, active: AtomicUsize::new(0), handles: Mutex::new(Vec::new()) }
     }
 
     /// Bind the calling thread's blocking jobs to this module's scope until the guard drops.
@@ -45,11 +47,22 @@ impl ModuleWorkers {
         ModuleWorkersGuard
     }
 
-    /// Wait until all blocking workers spawned for this module have finished and dropped their captures.
+    /// Join every blocking worker thread spawned for this module, ensuring all captures and thread-local
+    /// destructors have completed before the module's overlay or arena tears down.
     pub fn drain(&self) {
-        while self.active.load(Ordering::Acquire) != 0 {
-            std::thread::yield_now();
+        loop {
+            let batch: Vec<_> = {
+                let _host = leap_sys::allocator::enter_process_heap();
+                std::mem::take(&mut *self.handles.lock().expect("module worker handles"))
+            };
+            if batch.is_empty() {
+                break;
+            }
+            for handle in batch {
+                let _ = handle.join();
+            }
         }
+        debug_assert_eq!(self.active.load(Ordering::Acquire), 0);
     }
 
     /// Number of blocking workers currently executing for this module.
@@ -237,6 +250,7 @@ pub fn blocking<H: Host, T: Send + 'static>(rt: &mut Rt<H>, f: impl FnOnce() -> 
         ACTIVE_BLOCKING_WORKERS.fetch_add(1, Ordering::AcqRel);
     }
     let res = if let Some(m) = module_scope.clone() {
+        let m_for_handle = Arc::clone(&m);
         let run = move || {
             let _guard = ActiveWorkerGuard { module: Some(Arc::clone(&m)) };
             let _arena = m.arena.enter();
@@ -245,7 +259,9 @@ pub fn blocking<H: Host, T: Send + 'static>(rt: &mut Rt<H>, f: impl FnOnce() -> 
             sender.send(Outcome::Finished(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))));
         };
         let _host = leap_sys::allocator::enter_process_heap();
-        std::thread::Builder::new().spawn(run).map(|_| ())
+        std::thread::Builder::new().spawn(run).map(|handle| {
+            m_for_handle.handles.lock().expect("module worker handles").push(handle);
+        })
     } else {
         let run = move || {
             let _guard = ActiveWorkerGuard { module: None };

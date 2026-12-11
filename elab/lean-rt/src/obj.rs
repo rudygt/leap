@@ -376,27 +376,33 @@ impl LaneOverlay {
         }
     }
 
-    /// Whether `r` is admitted to this overlay by range kind:
-    /// - never a cell in the current lane/module's own arena (even if marked persistent);
-    /// - never a cell in the publisher's private arena;
-    /// - in `pub_arena`: only persistent cells sealed at or below `sealed_pub_end`;
-    /// - in a registered immutable range (including thunks in mapped images);
-    /// - otherwise, a persistent (`rc == 0`) cell in the pre-freeze heap.
+    /// Whether persistent cell `r` (`r.is_persistent()`) is admitted to this overlay by range kind:
+    /// - a cell in the current lane/module's own arena stays local (`false`), even if marked persistent;
+    /// - a cell in the publisher-private arena or in `pub_arena` above `sealed_pub_end` is unreachable
+    ///   and aborts rather than silently writing publisher memory in place;
+    /// - cells in sealed `pub_arena` (`< sealed_pub_end`), registered immutable ranges, pre-freeze heap,
+    ///   and `proc_arena` are admitted (`true`).
     #[inline]
     fn admits(&self, r: Ref<'_>) -> bool {
         let a = r.addr();
-        if leap_sys::allocator::is_lane_ptr(a as *const u8)
-            || leap_sys::allocator::is_priv_ptr(a as *const u8)
-        {
+        if leap_sys::allocator::is_lane_ptr(a as *const u8) {
             return false;
         }
+        if leap_sys::allocator::is_priv_ptr(a as *const u8) {
+            eprintln!("leap: module thread accessed persistent cell in publisher-private arena at {a:#x}");
+            std::process::abort();
+        }
         if leap_sys::allocator::is_pub_ptr(a as *const u8) {
-            return a < self.sealed_pub_end && r.is_persistent();
+            if a < self.sealed_pub_end {
+                return true;
+            }
+            eprintln!(
+                "leap: module thread accessed published cell at {a:#x} above sealed watermark {:#x}",
+                self.sealed_pub_end
+            );
+            std::process::abort();
         }
-        if SpanLookup::new().is_immutable(a) {
-            return true;
-        }
-        r.is_persistent()
+        true
     }
 }
 
@@ -424,6 +430,9 @@ fn lane_overlay() -> Option<&'static LaneOverlay> {
 
 #[inline]
 fn lane_overlay_for(r: Ref<'_>) -> Option<&'static LaneOverlay> {
+    if !r.is_persistent() {
+        return None;
+    }
     let overlay = lane_overlay()?;
     overlay.admits(r).then_some(overlay)
 }

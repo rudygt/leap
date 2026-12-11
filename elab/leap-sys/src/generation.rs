@@ -183,7 +183,6 @@ impl Publisher {
     /// A module's dispatch over what the publisher sealed last: `sealed`, with a lease on its generation. Called after
     /// the seal that follows the snapshots `sealed` holds.
     pub fn dispatch<S: 'static>(&self, sealed: S) -> Snapshot<S> {
-        crate::allocator::check_no_private_words(&sealed);
         let lease = self.generations.lease(crate::allocator::publish_epoch());
         let _published = crate::allocator::enter_zygote_shared();
         Snapshot { sealed: Box::leak(Box::new(sealed)), lease }

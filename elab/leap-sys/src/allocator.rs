@@ -85,9 +85,10 @@ unsafe extern "C" {
     safe fn leap_allocator_module_arena_enter(base: usize, end: usize);
     safe fn leap_allocator_module_arena_leave();
     safe fn leap_allocator_module_arena_destroy(base: usize, end: usize);
-    safe fn leap_allocator_module_arena_base() -> usize;
     safe fn leap_allocator_module_arena_used(base: usize) -> usize;
-    safe fn leap_allocator_check_no_private_words(ptr: *const u8, len: usize);
+    safe fn leap_allocator_proc_heap_enter();
+    safe fn leap_allocator_proc_heap_leave();
+    unsafe fn leap_allocator_check_no_private_words(ptr: *const u8, len: usize);
     safe fn mi_collect(force: bool);
     safe fn leap_allocator_collect_default_heap(force: bool);
     safe fn leap_allocator_getdents64(fd: libc::c_int, buf: *mut u8, len: usize) -> isize;
@@ -169,6 +170,9 @@ thread_local! {
     /// The module arena the current thread allocates from ([`ModuleArena::enter`]): `(base, end)`, or zeros on a thread
     /// that works for no module.
     static MODULE_ARENA: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// File mappings opened by threads working for the current module, unmapped in [`ModuleArena::drop`].
+    static MODULE_MAPPINGS: std::cell::RefCell<Option<std::sync::Arc<std::sync::Mutex<Vec<(usize, usize)>>>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Whether the current thread works for a module of a build that builds modules on threads ([`ModuleArena::enter`]).
@@ -180,6 +184,7 @@ pub fn in_module_thread() -> bool {
 }
 
 /// A module thread freeing the publisher's private `addr`: a stale pointer, reported with the stack that freed it.
+// SAFETY: symbol name is unique to `leap-sys` and matches the `extern` declaration in `allocator.c:816`.
 #[unsafe(no_mangle)]
 extern "C" fn leap_allocator_module_free_foreign_report(addr: usize) {
     eprintln!("leap: a module thread frees the publisher's private {addr:#x}\n{}", std::backtrace::Backtrace::force_capture());
@@ -200,6 +205,8 @@ pub struct ModuleArena {
     end: usize,
     /// The threads in the arena now.
     threads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// File mappings opened by threads working for this module, unmapped after all threads join.
+    mappings: std::sync::Arc<std::sync::Mutex<Vec<(usize, usize)>>>,
 }
 
 impl ModuleArena {
@@ -208,14 +215,23 @@ impl ModuleArena {
         if !leap_allocator_module_arena_new(&mut base, &mut end) {
             return Err(std::io::Error::other("reserving a module arena"));
         }
-        Ok(Self { base, end, threads: Default::default() })
+        let _host = enter_process_heap();
+        Ok(Self { base, end, threads: Default::default(), mappings: Default::default() })
     }
 
     /// The calling thread allocates from this arena and works for its module until the guard is dropped.
     pub fn enter(&self) -> ModuleArenaGuard {
         self.threads.fetch_add(1, Ordering::AcqRel);
+        let mappings = {
+            let _host = enter_process_heap();
+            self.mappings.clone()
+        };
         leap_allocator_module_arena_enter(self.base, self.end);
         MODULE_ARENA.with(|a| a.set((self.base, self.end)));
+        MODULE_MAPPINGS.with(|m| {
+            let prev = m.borrow_mut().replace(mappings);
+            assert!(prev.is_none(), "a thread enters a module arena while in one");
+        });
         ModuleArenaGuard { threads: self.threads.clone(), _thread: std::marker::PhantomData }
     }
 
@@ -253,8 +269,28 @@ impl ModuleArena {
 impl Drop for ModuleArena {
     fn drop(&mut self) {
         assert_eq!(self.threads.load(Ordering::Acquire), 0, "a module arena dropped while a thread allocates from it");
+        let mappings = std::mem::take(&mut *self.mappings.lock().expect("module mappings"));
+        for (begin, size) in mappings {
+            // SAFETY: every `(begin, size)` was recorded by a thread of this module via `record_module_mapping`
+            // and is unmapped once here after all threads of the module have exited and run TLS destructors.
+            unsafe { libc::munmap(begin as *mut libc::c_void, size); }
+        }
         leap_allocator_module_arena_destroy(self.base, self.end);
     }
+}
+
+/// Record a file mapping `(begin, size)` created on a thread of the current module so [`ModuleArena::drop`]
+/// unmaps it once every thread of the module has exited and run its thread-local destructors.
+///
+/// # Safety
+/// `(begin, size)` must be a live mapping owned exclusively by this module and unmapped nowhere else.
+pub unsafe fn record_module_mapping(begin: usize, size: usize) {
+    let _host = enter_process_heap();
+    MODULE_MAPPINGS.with(|m| {
+        if let Some(list) = m.borrow().as_ref() {
+            list.lock().expect("module mappings").push((begin, size));
+        }
+    });
 }
 
 /// A thread's stay in a module arena ([`ModuleArena::enter`]).
@@ -265,43 +301,39 @@ pub struct ModuleArenaGuard {
 
 impl Drop for ModuleArenaGuard {
     fn drop(&mut self) {
-        leap_allocator_module_arena_leave();
+        MODULE_MAPPINGS.with(|m| {
+            let _host = enter_process_heap();
+            *m.borrow_mut() = None;
+        });
         MODULE_ARENA.with(|a| a.set((0, 0)));
+        leap_allocator_module_arena_leave();
         self.threads.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-/// Temporarily allocate from the process heap rather than the calling thread's module arena, for mutations of
-/// process-wide tables whose buffers must outlive any single module.
+/// Temporarily route allocations to the dedicated process-shared slab (`proc_arena`, separate from the
+/// publisher-private `priv_arena`) while mutating process-global tables or calling `dlopen`.
+/// `in_module_thread()` stays unchanged while held; nestable.
 pub struct ProcessHeapGuard {
-    arena: Option<(usize, usize)>,
     _thread: std::marker::PhantomData<*mut ()>,
 }
 
-/// Pause routing to the calling thread's module arena until the returned guard is dropped; nestable.
-/// [`in_module_thread`] stays true while held so publisher routing stays off.
 pub fn enter_process_heap() -> ProcessHeapGuard {
-    let arena = MODULE_ARENA.with(|a| a.get());
-    if arena.0 != 0 && leap_allocator_module_arena_base() != 0 {
-        leap_allocator_module_arena_leave();
-        ProcessHeapGuard { arena: Some(arena), _thread: std::marker::PhantomData }
-    } else {
-        ProcessHeapGuard { arena: None, _thread: std::marker::PhantomData }
-    }
+    leap_allocator_proc_heap_enter();
+    ProcessHeapGuard { _thread: std::marker::PhantomData }
 }
 
 impl Drop for ProcessHeapGuard {
     fn drop(&mut self) {
-        if let Some((base, end)) = self.arena {
-            leap_allocator_module_arena_enter(base, end);
-        }
+        leap_allocator_proc_heap_leave();
     }
 }
 
-/// Conservative scan of `value`'s own bytes in every build: aborts if any aligned word falls inside the
+/// Conservative scan of initialized words in `words` in every build: aborts if any word falls inside the
 /// publisher's private arena `[priv_base, priv_end)`.
-pub fn check_no_private_words<T>(value: &T) {
-    leap_allocator_check_no_private_words(value as *const T as *const u8, std::mem::size_of::<T>());
+pub fn check_no_private_words(words: &[usize]) {
+    // SAFETY: `words` is a valid aligned slice of `words.len() * size_of::<usize>()` initialized bytes.
+    unsafe { leap_allocator_check_no_private_words(words.as_ptr() as *const u8, std::mem::size_of_val(words)) };
 }
 
 /// The `MADV_DONTFORK` user-slice span of the zygote's private heap: never mapped by any forked lane.
@@ -1007,8 +1039,10 @@ mod tests {
             assert!(in_module_thread() && !zygote_routing());
             let small = vec![1u8; 100];
             let large = vec![2u8; 1 << 20];
+            // SAFETY: allocates 64 bytes from this thread's active module arena via the C allocator override.
             let c = unsafe { libc::malloc(64) } as *const u8;
             let inside = arena.contains(small.as_ptr()) && arena.contains(large.as_ptr()) && arena.contains(c);
+            // SAFETY: `c` was returned by `libc::malloc(64)` above and is freed once while still in the same arena.
             unsafe { libc::free(c as *mut libc::c_void) };
             drop((small, large));
             // A pointer from before the thread entered the arena is not the module's to free: it is left alone.

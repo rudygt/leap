@@ -95,7 +95,6 @@ impl Drop for ModuleReleaseGuard<'_> {
         crate::elab::lean_meta::clear_module_tls();
         self.overlay.drain();
         crate::env::clear_module_mapped_tls();
-        lean_rt::region::unmap_module_regions();
     }
 }
 

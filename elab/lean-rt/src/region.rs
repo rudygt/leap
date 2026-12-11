@@ -274,25 +274,7 @@ pub fn map_section_cached(
     map_file(path, file, offset, size, fingerprint, &[])
 }
 
-thread_local! {
-    /// File mappings opened on a module thread (`in_module_thread()`), unmapped at module end.
-    static MODULE_MAPPINGS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
 
-fn munmap_raw(begin: usize, size: usize) {
-    // SAFETY: `(begin, size)` is a mapping created by `map_file_range_slice` that is no longer referenced.
-    unsafe { libc::munmap(begin as *mut libc::c_void, size); }
-}
-
-/// Unmap every file mapping opened by the calling module thread. Called at module end after the module's runtime and
-/// build context have been dropped.
-pub fn unmap_module_regions() {
-    MODULE_MAPPINGS.with(|m| {
-        for (begin, size) in m.borrow_mut().drain(..) {
-            munmap_raw(begin, size);
-        }
-    });
-}
 
 fn map_file_range_slice(f: &File, offset: usize, size: usize, base: usize, readonly_shared: bool) -> Result<(usize, &'static [u8]), Error> {
     let fd = f.as_raw_fd();
@@ -326,11 +308,11 @@ fn map_file_range_slice(f: &File, offset: usize, size: usize, base: usize, reado
             libc::munmap(begin, size);
             return Err(e.into());
         }
+        if leap_sys::allocator::in_module_thread() {
+            leap_sys::allocator::record_module_mapping(begin as usize, size);
+        }
         (begin as usize, std::slice::from_raw_parts(begin as *const u8, size))
     };
-    if leap_sys::allocator::in_module_thread() {
-        MODULE_MAPPINGS.with(|m| m.borrow_mut().push((begin, size)));
-    }
     Ok((begin, slice))
 }
 
@@ -338,7 +320,7 @@ fn map_file_range(f: &File, offset: usize, size: usize, base: usize, readonly_sh
     map_file_range_slice(f, offset, size, base, readonly_shared).map(|(b, _)| b)
 }
 
-/// Map `[offset, offset + len)` of immutable file `f` read-only on a module thread, tracked for [`unmap_module_regions`].
+/// Map `[offset, offset + len)` of immutable file `f` read-only on a module thread, unmapped when its `ModuleArena` drops.
 pub fn map_module_slice(f: &File, offset: usize, len: usize) -> std::io::Result<&'static [u8]> {
     let page = 4096usize;
     let prefix = offset % page;
@@ -1518,7 +1500,8 @@ mod tests {
 
     fn unmap(r: Region) {
         crate::obj::unregister_immutable_range(r.begin, r.size);
-        munmap_raw(r.begin, r.size);
+        // SAFETY: test-owned mapping unmapped once after unregistering.
+        unsafe { libc::munmap(r.begin as *mut libc::c_void, r.size); }
     }
 
     #[test]
