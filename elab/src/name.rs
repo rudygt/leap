@@ -110,6 +110,7 @@ pub struct Names {
     zygote_lean_hashes: FxHashMap<Name, u64>,
     lean_hashes: std::cell::RefCell<FxHashMap<Name, u64>>,
     zygote_epoch: std::cell::Cell<u64>,
+    lean_hashes_epoch: std::cell::Cell<u64>,
 }
 
 fn part_hash(pre: Name, p: Part) -> u64 {
@@ -170,7 +171,9 @@ impl Names {
         self.base_str_map = std::mem::take(self.str_map.get_mut());
         self.of_map.freeze_base();
         self.base_lean_hashes = std::mem::take(self.lean_hashes.get_mut());
-        self.zygote_epoch.set(leap_sys::allocator::publish_epoch());
+        let ep = leap_sys::allocator::publish_epoch();
+        self.zygote_epoch.set(ep);
+        self.lean_hashes_epoch.set(ep);
     }
     fn ensure_zygote_epoch(&self) {
         if leap_sys::allocator::zygote_routing() {
@@ -179,7 +182,7 @@ impl Names {
                 let _shared = leap_sys::allocator::enter_zygote_shared();
                 {
                     let mut m = self.map.borrow_mut();
-                    if m.len() >= 128 {
+                    if !m.is_empty() {
                         let old_m = std::mem::take(&mut *m);
                         let mut layers = self.pub_maps.borrow_mut();
                         let mut fresh_layers = layers.clone();
@@ -240,19 +243,13 @@ impl Names {
                         std::mem::forget(old_layers);
                         crate::shared::retire_published_generation(old_layers_ptr, old_layers_bytes, false);
                     } else if m.capacity() > 0 {
-                        let fresh = m.clone();
-                        let old = std::mem::replace(&mut *m, fresh);
-                        let old_ptr = old.iter().next().map_or(0, |k| k as *const Name as usize);
-                        let old_bytes = old.allocation_size();
+                        let old = std::mem::take(&mut *m);
                         std::mem::forget(old);
-                        if old_ptr != 0 {
-                            crate::shared::retire_published_generation(old_ptr, old_bytes, false);
-                        }
                     }
                 }
                 {
                     let mut m = self.str_map.borrow_mut();
-                    if m.len() >= 128 {
+                    if !m.is_empty() {
                         let old_m = std::mem::take(&mut *m);
                         let mut layers = self.pub_str_maps.borrow_mut();
                         let mut fresh_layers = layers.clone();
@@ -305,24 +302,7 @@ impl Names {
                         std::mem::forget(old_layers);
                         crate::shared::retire_published_generation(old_layers_ptr, old_layers_bytes, false);
                     } else if m.capacity() > 0 {
-                        let fresh = m.clone();
-                        let old = std::mem::replace(&mut *m, fresh);
-                        let old_ptr = old.iter().next().map_or(0, |k| k as *const u32 as usize);
-                        let old_bytes = old.allocation_size();
-                        std::mem::forget(old);
-                        if old_ptr != 0 {
-                            crate::shared::retire_published_generation(old_ptr, old_bytes, false);
-                        }
-                    }
-                }
-                {
-                    let mut m = self.lean_hashes.borrow_mut();
-                    if m.len() >= 2048 {
                         let old = std::mem::take(&mut *m);
-                        std::mem::forget(old);
-                    } else if m.capacity() > 0 {
-                        let fresh = m.clone();
-                        let old = std::mem::replace(&mut *m, fresh);
                         std::mem::forget(old);
                     }
                 }
@@ -367,7 +347,22 @@ impl Names {
         if let Some(&h) = self.zygote_lean_hashes.get(&n) { return h; }
         if let Some(&h) = self.lean_hashes.borrow().get(&n) { return h; }
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
-        self.ensure_zygote_epoch();
+        if leap_sys::allocator::zygote_routing() {
+            let cur = leap_sys::allocator::publish_epoch();
+            if self.lean_hashes_epoch.get() < cur {
+                let mut m = self.lean_hashes.borrow_mut();
+                if m.capacity() > 0 {
+                    let old_ptr = m.iter().next().map_or(0, |(k, _)| k as *const Name as usize);
+                    let old_bytes = m.capacity() * std::mem::size_of::<(Name, u64)>();
+                    let old = std::mem::take(&mut *m);
+                    std::mem::forget(old);
+                    if old_ptr != 0 {
+                        crate::shared::retire_published_generation(old_ptr, old_bytes, false);
+                    }
+                }
+                self.lean_hashes_epoch.set(cur);
+            }
+        }
         compute(self, &mut self.lean_hashes.borrow_mut(), n)
     }
     /// The base's symbol `s`.

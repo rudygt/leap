@@ -358,7 +358,7 @@ impl Info {
                 let (Some(origin), Some(proof)) = (*thm, *proof) else { return };
                 let thm = SimpThm {
                     origin, inv: *inv, proof, prio: *priority, post: *post, perm: *perm, rfl: *rfl, scope: *scope,
-                    keys: keys(names, &mut self.big_lits, ks), module,
+                    keys: crate::shared::Shared::immutable(keys(names, &mut self.big_lits, ks)), module,
                 };
                 if local_depth.is_none() && let Some(delta) = &mut self.simp_restage_delta {
                     let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
@@ -461,7 +461,7 @@ impl Info {
                 }
             }
             Record::Ext { name, priority, keys: ks, scope } => {
-                let keys = keys(names, &mut self.big_lits, ks);
+                let keys = crate::shared::Shared::immutable(keys(names, &mut self.big_lits, ks));
                 self.added.push((module, Added::Ext(Box::new(ExtEntry { name: *name, prio: *priority, keys, scope: *scope }))));
             }
             Record::Congr { name, fun, hyps, priority, scope } => {
@@ -536,7 +536,7 @@ impl Info {
 
 impl SimpSet {
     pub(crate) fn freeze(&mut self) {
-        self.thms.freeze();
+        self.thms.freeze_values(|s| s.thm.keys.freeze());
         self.pre.freeze();
         self.post.freeze();
         self.chains.freeze();
@@ -667,7 +667,7 @@ mod tests {
 
     fn thm(keys: Vec<Key>, post: bool, prio: u32) -> SimpThm {
         SimpThm { origin: Name(1), proof: Name(2), inv: false, prio, post, perm: false,
-            rfl: false, scope: None, keys, module: 0 }
+            rfl: false, scope: None, keys: crate::shared::Shared::immutable(keys), module: 0 }
     }
 
     /// The priorities at the post tree's leaf at `keys` in insertion order (across both mapped and added tries).
@@ -935,7 +935,7 @@ mod tests {
         let keys_a = vec![Key::Const(Name(10), 1), Key::Star];
         let keys_b = vec![Key::Const(Name(11), 0)];
         let mk = |origin, proof, inv, prio, post, keys: Vec<Key>, module| SimpThm {
-            origin: Name(origin), inv, proof: Name(proof), prio, post, perm: false, rfl: false, scope: None, keys, module,
+            origin: Name(origin), inv, proof: Name(proof), prio, post, perm: false, rfl: false, scope: None, keys: crate::shared::Shared::immutable(keys), module,
         };
         let add = |info: &mut Info, t: SimpThm| {
             let simp_sets = info.simp_sets.clone();
@@ -1147,7 +1147,7 @@ mod tests {
 
         let (set_flat_only, set_merged, set_added_only) = (Name(3), Name(7), Name(11));
         let mk = |origin, proof, inv, prio, post, keys: Vec<Key>, module| SimpThm {
-            origin: Name(origin), inv, proof: Name(proof), prio, post, perm: false, rfl: false, scope: None, keys, module,
+            origin: Name(origin), inv, proof: Name(proof), prio, post, perm: false, rfl: false, scope: None, keys: crate::shared::Shared::immutable(keys), module,
         };
         let mut info = Info::default();
         let add = |info: &mut Info, set: Name, t: SimpThm| {

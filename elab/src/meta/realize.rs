@@ -170,7 +170,8 @@ impl Meta {
     fn kernel_imported_sections(&self) -> Vec<(crate::kernel::worker::NativeModule, crate::kernel::worker::SectionAt)> {
         let modules = self.modules.as_ref().expect("the build's modules");
         let sources = &self.root_kernels.sources;
-        sources.imported.iter().map(|(module, at)| {
+        sources.imported.iter().map(|entry| {
+            let (module, at) = &**entry;
             let partial_axioms = crate::build::artifacts::module_partial_axioms(&sources.partial_axioms, modules, module.index);
             (crate::kernel::worker::NativeModule { partial_axioms, ..module.clone() }, at.clone())
         }).collect()

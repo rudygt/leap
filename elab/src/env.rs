@@ -702,17 +702,21 @@ impl ArtifactTable {
                     let old = std::mem::replace(&mut self.chunks, fresh);
                     std::mem::forget(old);
                 }
-                if self.by_hash.len() >= 32 {
+                if !self.by_hash.is_empty() {
                     let old_m = std::mem::take(&mut self.by_hash);
                     let mut fresh_layers = self.pub_by_hash.clone();
                     if fresh_layers.last().is_some_and(|top| top.len() <= old_m.len()) {
-                        let mut to_merge = Vec::new();
+                        let mut to_merge = {
+                            let _priv = leap_sys::allocator::enter_zygote_private();
+                            Vec::new()
+                        };
                         let mut total = old_m.len();
                         while let Some(&top) = fresh_layers.last()
                             && top.len() <= total
                         {
                             fresh_layers.pop();
                             total += top.len();
+                            let _priv = leap_sys::allocator::enter_zygote_private();
                             to_merge.push(top);
                         }
                         let mut merged = rustc_hash::FxHashMap::with_capacity_and_hasher(total, Default::default());
@@ -748,14 +752,8 @@ impl ArtifactTable {
                     std::mem::forget(old_layers);
                     crate::shared::retire_published_generation(old_layers_ptr, old_layers_bytes, false);
                 } else if self.by_hash.capacity() > 0 {
-                    let fresh = self.by_hash.clone();
-                    let old = std::mem::replace(&mut self.by_hash, fresh);
-                    let old_ptr = old.iter().next().map_or(0, |(k, _)| k as *const crate::artifact::Hash as usize);
-                    let old_bytes = old.capacity() * std::mem::size_of::<(crate::artifact::Hash, u32)>();
+                    let old = std::mem::take(&mut self.by_hash);
                     std::mem::forget(old);
-                    if old_ptr != 0 {
-                        crate::shared::retire_published_generation(old_ptr, old_bytes, false);
-                    }
                 }
                 self.epoch = cur;
             }

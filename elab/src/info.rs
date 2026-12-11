@@ -511,7 +511,7 @@ pub struct SimpThm {
     pub rfl: bool,
     pub scope: Option<Name>,
     /// The discrimination tree path of the left side.
-    pub keys: Vec<crate::meta::discr::Key>,
+    pub keys: crate::shared::Shared<Vec<crate::meta::discr::Key>>,
     /// The module that added it.
     pub module: u32,
 }
@@ -1928,7 +1928,7 @@ pub struct CongrThm {
 pub struct ExtEntry {
     pub name: Name,
     pub prio: u32,
-    pub keys: Vec<crate::meta::discr::Key>,
+    pub keys: crate::shared::Shared<Vec<crate::meta::discr::Key>>,
     pub scope: Option<Name>,
 }
 
@@ -2029,7 +2029,11 @@ impl View {
         self.red.freeze();
         self.default_instances.freeze();
         self.custom_eliminators.freeze();
-        self.ext_theorems.freeze();
+        self.ext_theorems.freeze_values(|v| {
+            for (e, _) in v.iter_mut() {
+                e.keys.freeze();
+            }
+        });
         self.congr_thms.freeze();
         self.refl_lemmas.freeze();
         self.monotone_lemmas.freeze();
@@ -2392,6 +2396,11 @@ impl Info {
         });
         self.saved_simp.freeze();
         self.simprocs.freeze();
+        for (_, a) in self.added.iter_mut() {
+            if let Added::Ext(e) = a {
+                e.keys.freeze();
+            }
+        }
         self.added.freeze();
         self.namespace_links.freeze();
         self.source_order.freeze();
@@ -2433,7 +2442,11 @@ impl Info {
         self.coes.freeze();
         self.aliases.freeze();
         self.custom_eliminators.freeze();
-        self.ext_theorems.freeze();
+        self.ext_theorems.freeze_values(|v| {
+            for (e, _) in v.iter_mut() {
+                e.keys.freeze();
+            }
+        });
         self.congr_thms.freeze();
         self.refl_lemmas.freeze();
         self.monotone_lemmas.freeze();
@@ -2687,7 +2700,10 @@ impl Info {
                     let flat = simp_sets.get(set);
                     // `delta` entries were cloned under `enter_zygote_private` (`MADV_DONTFORK`), so re-clone
                     // into `pub_arena` before storing in published `simp_data`.
-                    let pub_thm = thm.clone();
+                    let pub_thm = SimpThm {
+                        keys: crate::shared::Shared::immutable((*thm.keys).clone()),
+                        ..thm.clone()
+                    };
                     assert!(
                         !leap_sys::allocator::is_priv_ptr(pub_thm.keys.as_ptr() as *const u8),
                         "finish_async_restage_simp: SimpThm.keys points into priv_arena"

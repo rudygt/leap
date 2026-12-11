@@ -2,13 +2,13 @@
 use super::Name;
 use crate::shared::{FrozenMap, Shared};
 
-const PAGE_BITS: u32 = 12;
+const PAGE_BITS: u32 = 10;
 const WORDS: usize = (1 << PAGE_BITS) / 64;
 const CHUNK_SHIFT: u32 = 6;
 const CHUNK_LEN: usize = 1 << CHUNK_SHIFT;
 const CHUNK_MASK: usize = CHUNK_LEN - 1;
-/// Dense 2-level directory covers pages `0..4096` (up to 16,777,216 interned names) with zero hashing.
-const DENSE_PAGE_LIMIT: u32 = 4096;
+/// Dense 2-level directory covers pages `0..16384` (up to 16,777,216 interned names) with zero hashing.
+const DENSE_PAGE_LIMIT: u32 = 16384;
 
 type BitPage = [u64; WORDS];
 const NONE_PAGE: Option<Shared<BitPage>> = None;

@@ -666,6 +666,9 @@ impl<T: Clone + 'static> AppendVec<T> {
         self.tail.freeze();
     }
     pub fn layer_for_lane(&mut self) where T: 'static {
+        if in_zygote_mode() {
+            self.chunks.freeze_open_with(Shared::freeze);
+        }
         self.base.freeze_in_lane();
         self.chunks.layer_for_lane();
         self.tail.freeze_in_lane();
@@ -856,6 +859,8 @@ impl<'de, T: Clone + serde::Deserialize<'de> + 'static> serde::Deserialize<'de> 
 /// nor forked lanes dirty inherited pages when inserting entries.
 enum LaneVal<V: 'static> {
     Owned(V),
+    /// Small non-`Drop` value stored inline in published layers without per-entry boxing.
+    Inline(V),
     Frozen(&'static V),
     Removed,
 }
@@ -864,17 +869,21 @@ impl<V: 'static> LaneVal<V> {
     #[inline]
     fn as_opt_ref(&self) -> Option<&V> {
         match self {
-            Self::Owned(v) => Some(v),
+            Self::Owned(v) | Self::Inline(v) => Some(v),
             Self::Frozen(r) => Some(r),
             Self::Removed => None,
         }
     }
     #[inline]
-    fn clone_frozen(&self) -> Self {
+    fn clone_frozen(&self) -> Self
+    where
+        V: Clone,
+    {
         match self {
+            Self::Inline(v) => Self::Inline(v.clone()),
             Self::Frozen(r) => Self::Frozen(*r),
             Self::Removed => Self::Removed,
-            Self::Owned(_) => unreachable!("all publish-mode LaneMap entries are Frozen or Removed"),
+            Self::Owned(_) => unreachable!("all publish-mode LaneMap entries are Inline, Frozen, or Removed"),
         }
     }
 }
@@ -896,7 +905,7 @@ impl<K: 'static, V: 'static> Default for LaneMap<K, V> {
     }
 }
 
-impl<K: Eq + std::hash::Hash + Clone + 'static, V: 'static> LaneMap<K, V> {
+impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static> LaneMap<K, V> {
     #[inline]
     pub fn contains_key<Q: Eq + std::hash::Hash + ?Sized>(&self, key: &Q) -> bool
     where
@@ -943,7 +952,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: 'static> LaneMap<K, V> {
         if leap_sys::allocator::zygote_routing() {
             let cur = leap_sys::allocator::publish_epoch();
             if self.own_epoch < cur {
-                if self.own.len() >= 64 {
+                if !self.own.is_empty() {
                     let _shared = leap_sys::allocator::enter_zygote_shared();
                     let old_own = std::mem::take(&mut self.own);
                     let mut fresh_layers = self.pub_layers.clone();
@@ -998,17 +1007,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: 'static> LaneMap<K, V> {
                     std::mem::forget(old_layers);
                     retire_published_generation(old_layers_ptr, old_layers_bytes, false);
                 } else if self.own.capacity() > 0 {
-                    let _shared = leap_sys::allocator::enter_zygote_shared();
-                    let fresh = if self.own.is_empty() {
-                        rustc_hash::FxHashMap::default()
-                    } else {
-                        let mut m = rustc_hash::FxHashMap::with_capacity_and_hasher(self.own.len() + 4, Default::default());
-                        for (k, v) in &self.own {
-                            m.insert(k.clone(), v.clone_frozen());
-                        }
-                        m
-                    };
-                    let old = std::mem::replace(&mut self.own, fresh);
+                    let old = std::mem::take(&mut self.own);
                     std::mem::forget(old);
                 }
                 self.own_epoch = cur;
@@ -1028,7 +1027,12 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: 'static> LaneMap<K, V> {
         }
         if leap_sys::allocator::zygote_routing() {
             let _shared = leap_sys::allocator::enter_zygote_shared();
-            self.own.insert(key, LaneVal::Frozen(Box::leak(Box::new(value))));
+            let val = if std::mem::size_of::<V>() <= 32 && !std::mem::needs_drop::<V>() {
+                LaneVal::Inline(value)
+            } else {
+                LaneVal::Frozen(Box::leak(Box::new(value)))
+            };
+            self.own.insert(key, val);
         } else {
             self.own.insert(key, LaneVal::Owned(value));
         }
@@ -1093,13 +1097,13 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: 'static> LaneMap<K, V> {
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
         self.base.values_mut().chain(self.zygote.values_mut()).chain(self.own.values_mut()).filter_map(|v| match v {
             LaneVal::Owned(x) => Some(x),
-            LaneVal::Frozen(_) | LaneVal::Removed => None,
+            LaneVal::Inline(_) | LaneVal::Frozen(_) | LaneVal::Removed => None,
         })
     }
     pub fn own_values_mut(&mut self) -> impl Iterator<Item = &mut V> {
         self.own.values_mut().filter_map(|v| match v {
             LaneVal::Owned(x) => Some(x),
-            LaneVal::Frozen(_) | LaneVal::Removed => None,
+            LaneVal::Inline(_) | LaneVal::Frozen(_) | LaneVal::Removed => None,
         })
     }
     /// In the zygote after freezing the dependency base: the entries so far become the immutable base layer.
@@ -1223,7 +1227,7 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
         if leap_sys::allocator::zygote_routing()
             && let Some(z) = &self.zygote
             && (z.is_stale_zygote() || z.is_frozen())
-            && z.len() >= 64
+            && !z.is_empty()
         {
             let _shared = leap_sys::allocator::enter_zygote_shared();
             let old_ref: &'static rustc_hash::FxHashMap<K, Option<V>> = match self.zygote.take().unwrap() {
@@ -1742,15 +1746,17 @@ mod tests {
         leap_sys::allocator::freeze_base();
         set_zygote_mode(true);
         let _publish = leap_sys::allocator::enter_zygote_shared();
-        for n in [63u32, 64, 65] {
+        for n in [1u32, 2, 3, 63, 64, 65] {
             let fork = leap_sys::allocator::seal_publish_for_fork;
             let mut lane = LaneMap::<u32, u32>::default();
+            let mut lane_drop = LaneMap::<u32, String>::default();
             let mut layered = LayeredMap::<u32, u32>::default();
             let mut frozen = FrozenMap::<u32, u32>::default();
             let mut set = FrozenSet::<u32>::default();
             let mut plain = HashMap::new();
             for i in 0..n {
                 lane.insert(i, i);
+                lane_drop.insert(i, format!("v{i}"));
                 layered.insert(i, i);
                 frozen.insert(i, i);
                 set.insert(i);
@@ -1759,18 +1765,25 @@ mod tests {
             // Each map's first write after a fork: a removal, then a replacement.
             fork();
             lane.remove_own(&1);
+            lane_drop.remove_own(&1);
             layered.remove(&1);
             frozen.remove(&1);
             set.remove(&1);
             plain.remove(&1);
+            // A 1-entry `own` map must seal into `pub_layers` rather than recopying on every epoch.
+            assert!(!lane.pub_layers.is_empty(), "LaneMap must seal non-empty own at n={n}");
+            assert!(!lane_drop.pub_layers.is_empty(), "LaneMap<String> must seal non-empty own at n={n}");
             fork();
             lane.insert(0, 100);
+            lane_drop.insert(0, "v100".to_string());
             layered.insert(0, 100);
             frozen.insert(0, 100);
             plain.insert(0, 100);
             fork();
             lane.insert(n, n);
+            lane_drop.insert(n, format!("v{n}"));
             lane.remove_own(&2);
+            lane_drop.remove_own(&2);
             layered.remove(&2);
             frozen.remove(&2);
             set.remove(&2);
@@ -1779,6 +1792,7 @@ mod tests {
             for i in 0..=n {
                 let want = plain.get(&i);
                 assert_eq!(lane.get(&i), want, "LaneMap, {n} entries, key {i}");
+                assert_eq!(lane_drop.get(&i).map(String::as_str), want.map(|v| format!("v{v}")).as_deref(), "LaneMap<String>, {n} entries, key {i}");
                 if i < n {
                     assert_eq!(layered.get(&i), want, "LayeredMap, {n} entries, key {i}");
                     assert_eq!(frozen.get(&i), want, "FrozenMap, {n} entries, key {i}");
@@ -1786,6 +1800,18 @@ mod tests {
                 }
             }
         }
+        // `AppendVec::layer_for_lane` must freeze inner open chunks so editing chunk 0 in a new epoch
+        // does not re-clone an untouched sibling chunk.
+        let mut av = AppendVec::<u32>::default();
+        for i in 0..(APPEND_CHUNK_LEN * 2) as u32 {
+            av.push(i);
+        }
+        av.layer_for_lane();
+        leap_sys::allocator::seal_publish_for_fork();
+        let chunk1_ptr = av.get(APPEND_CHUNK_LEN).unwrap() as *const u32 as usize;
+        av[0] = 999;
+        assert_eq!(av[0], 999);
+        assert_eq!(av.get(APPEND_CHUNK_LEN).unwrap() as *const u32 as usize, chunk1_ptr);
         // Fable 2.4 regression: mutating a stale Shared::Zygote OUTSIDE in_publish_mode() (under
         // private mode) must still copy onto pub_arena rather than mutating the sealed box in place.
         let mut s = Shared::from(vec![1u32, 2, 3]);
@@ -2047,7 +2073,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
         if leap_sys::allocator::zygote_routing()
             && let Some(z) = &self.zygote
             && (z.is_stale_zygote() || z.is_frozen())
-            && z.len() >= 64
+            && !z.is_empty()
         {
             let _shared = leap_sys::allocator::enter_zygote_shared();
             let old_ref: &'static std::collections::HashMap<K, Option<V>, S> = match self.zygote.take().unwrap() {
@@ -2568,7 +2594,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, S: std::hash::BuildHasher + Defa
         if leap_sys::allocator::zygote_routing()
             && let Some(z) = &self.zygote
             && (z.is_stale_zygote() || z.is_frozen())
-            && z.len() >= 64
+            && !z.is_empty()
         {
             let _shared = leap_sys::allocator::enter_zygote_shared();
             let old_ref: &'static std::collections::HashMap<K, bool, S> = match self.zygote.take().unwrap() {
@@ -2928,20 +2954,31 @@ impl<T: Clone + 'static> SparseOv<T> {
             }
             std::mem::forget(old_open);
             let _shared = leap_sys::allocator::enter_zygote_shared();
+            let old_dirs = self.dirs;
             let mut new_dirs: Vec<Option<&'static [Option<&'static [Option<T>]>]>> = Vec::with_capacity(max_dir);
-            new_dirs.extend_from_slice(self.dirs);
+            new_dirs.extend_from_slice(old_dirs);
             new_dirs.resize(max_dir, None);
             for (d, updates) in by_dir {
-                let mut dir_slots: Vec<Option<&'static [Option<T>]>> = match new_dirs[d] {
+                let old_dir = new_dirs[d];
+                let mut dir_slots: Vec<Option<&'static [Option<T>]>> = match old_dir {
                     Some(prev) => prev.to_vec(),
                     None => vec![None; 64],
                 };
                 for (slot, chunk) in updates {
+                    if let Some(prev_ch) = dir_slots[slot] {
+                        retire_published_slice(prev_ch, false);
+                    }
                     dir_slots[slot] = Some(chunk);
                 }
                 new_dirs[d] = Some(Box::leak(dir_slots.into_boxed_slice()));
+                if let Some(prev) = old_dir {
+                    retire_published_slice(prev, false);
+                }
             }
             self.dirs = Box::leak(new_dirs.into_boxed_slice());
+            if !old_dirs.is_empty() {
+                retire_published_slice(old_dirs, false);
+            }
         }
         self.epoch = cur;
     }

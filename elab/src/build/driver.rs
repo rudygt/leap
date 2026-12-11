@@ -3358,7 +3358,7 @@ fn store_artifact_opt(cx: &mut Cx, k: usize, origin: crate::artifact::Origin, co
     let at = crate::kernel::worker::SectionAt { path: artifact.path.clone(), offset: offset as u64, len: len as u64, hash: kernel_hash };
     let native = cx.artifacts.native(k, cx.e.m.modules.as_ref().expect("the build's modules"));
     let sources = &mut cx.e.m.root_kernels.sources;
-    sources.imported.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at));
+    sources.imported.push(crate::shared::Shared::immutable((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at)));
     sources.partial_axioms = cx.artifacts.partial_axioms().clone();
     Ok(Some(artifact))
 }

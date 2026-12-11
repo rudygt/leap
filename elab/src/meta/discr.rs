@@ -550,7 +550,7 @@ impl Trie {
 
     pub fn new() -> Trie {
         let mut nodes = FrozenVec::default();
-        nodes.push_back(Node::default());
+        nodes.push_back_nested(Node::default());
         Trie { nodes, reads: None }
     }
     /// Materialize node-number reads for declaration replay, which reuses one module view for many queries.
@@ -586,7 +586,7 @@ impl Trie {
         let node = Node::default();
         self.own_reads();
         if let Some(reads) = &mut self.reads { reads.unique_mut().expect("owned read index").push(node.clone()); }
-        self.nodes.push_back(node);
+        self.nodes.push_back_nested(node);
         n
     }
     pub fn insert(&mut self, keys: &[Key], v: u32) {

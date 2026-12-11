@@ -58,6 +58,15 @@ impl EvalEnv {
     }
 
     #[inline]
+    pub fn extend_from_slice(&mut self, xs: &[Th]) {
+        if xs.is_empty() {
+            return;
+        }
+        let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+        self.make_mut().extend_from_slice(xs);
+    }
+
+    #[inline]
     pub fn into_inner(self) -> Vec<Th> {
         let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
         match self {
@@ -672,18 +681,18 @@ impl<'a, 'b> Eval<'a, 'b> {
                         lam = body;
                         pos += 1;
                     }
-                    env.make_mut().extend_from_slice(&args[start..pos]);
+                    env.extend_from_slice(&args[start..pos]);
                     f = self.eval(&env, lam)?;
                 }
                 V::App(h, mut cur) => match h {
                     Head::Ctor(_) => {
-                        cur.make_mut().extend_from_slice(&args[pos..]);
+                        cur.extend_from_slice(&args[pos..]);
                         return Ok(V::App(h, cur));
                     }
                     Head::Prim(p, arity) => {
                         let need = (arity as usize).saturating_sub(cur.len());
                         let take = need.min(args.len() - pos);
-                        cur.make_mut().extend_from_slice(&args[pos..pos + take]);
+                        cur.extend_from_slice(&args[pos..pos + take]);
                         pos += take;
                         if cur.len() == arity as usize {
                             let vec = cur.into_inner();
@@ -695,7 +704,7 @@ impl<'a, 'b> Eval<'a, 'b> {
                     Head::Partial(imp, k) => {
                         let need = (k as usize).saturating_sub(cur.len());
                         let take = need.min(args.len() - pos);
-                        cur.make_mut().extend_from_slice(&args[pos..pos + take]);
+                        cur.extend_from_slice(&args[pos..pos + take]);
                         pos += take;
                         if cur.len() == k as usize {
                             let value = self.src.env_get(imp).and_then(|c| c.ready_value()).ok_or("partial def without a value")?;
@@ -707,7 +716,10 @@ impl<'a, 'b> Eval<'a, 'b> {
                     }
                     Head::Rec(r) => {
                         let mut vec = cur.into_inner();
-                        vec.extend_from_slice(&args[pos..]);
+                        {
+                            let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+                            vec.extend_from_slice(&args[pos..]);
+                        }
                         return self.recursor(r, vec);
                     }
                 },

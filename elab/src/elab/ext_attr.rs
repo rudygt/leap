@@ -80,7 +80,7 @@ impl<C: Core> Elab<C> {
             }
         }
         if kind == AttrKind::Local {
-            self.scope.local_ext.push(crate::info::ExtEntry { name: decl, prio, keys, scope: None }, layer);
+            self.scope.local_ext.push(crate::info::ExtEntry { name: decl, prio, keys: crate::shared::Shared::immutable(keys), scope: None }, layer);
             self.lean_meta_local_entry(&rec, "Leap.addLocalExtEntry")?;
         } else {
             self.pend_entry(rec);

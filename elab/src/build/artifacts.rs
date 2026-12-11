@@ -30,7 +30,7 @@ pub(super) struct Artifacts {
     partial_axioms: crate::shared::AppendVec<(u32, WireName)>,
 }
 
-const ARTIFACT_CHUNK: usize = 128;
+const ARTIFACT_CHUNK: usize = 32;
 
 fn make_chunks<T: Clone + 'static>(n: usize, init: T) -> crate::shared::Shared<Vec<crate::shared::Shared<Vec<T>>>> {
     let mut chunks = Vec::with_capacity(n.div_ceil(ARTIFACT_CHUNK));

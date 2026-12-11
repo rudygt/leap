@@ -138,7 +138,7 @@ pub struct KernelSources {
     pub registered: crate::shared::Shared<Vec<(u32, String)>>,
     /// Each without its partial axioms, which grow with the build: an import root computes those of the sections it
     /// takes (`Core::import_root`).
-    pub imported: crate::shared::AppendVec<(NativeModule, SectionAt)>,
+    pub imported: crate::shared::AppendVec<crate::shared::Shared<(NativeModule, SectionAt)>>,
     /// The partial definitions the build's modules export as axioms, by module (`Artifacts::partial_axioms`).
     pub partial_axioms: crate::shared::AppendVec<(u32, WireName)>,
     /// Append-only kernel-written trust journal shared across kernel restarts and isolated workers in this build.
@@ -149,6 +149,7 @@ impl KernelSources {
     pub(crate) fn freeze_for_fork(&mut self) {
         self.image.freeze();
         self.registered.freeze();
+        self.imported.freeze_open_with(crate::shared::Shared::freeze);
         self.imported.freeze();
         self.partial_axioms.freeze();
         self.trust_log.freeze();
@@ -168,13 +169,13 @@ impl KernelSources {
         let n = self.imported.len();
         let mut taken = vec![false; n];
         for i in (0..n).rev() {
-            let (module, _) = &self.imported[i];
+            let (module, _) = &*self.imported[i];
             if wanted.contains(&module.index) {
                 taken[i] = true;
                 wanted.extend(module.imports.iter().map(|&(index, _)| index));
             }
         }
-        self.imported.iter().zip(taken).filter_map(|(m, t)| t.then_some(m)).collect()
+        self.imported.iter().zip(taken).filter_map(|(m, t)| t.then_some(&**m)).collect()
     }
 }
 
