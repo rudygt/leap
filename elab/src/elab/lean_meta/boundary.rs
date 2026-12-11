@@ -3932,7 +3932,6 @@ lean_rt::prim! {
 lean_rt::prim! {
     /// `Leap.initHeartbeats : BaseIO Nat`: the heartbeat count the running command's budget starts from.
     fn init_heartbeats[C: Core](rt: H<C>) for lean_rt::overrides::LeapInitHeartbeats => (_w) -> Obj<Nat> {
-        super::compile_job::on_heartbeat_read(rt);
         Ok(Obj::<Nat>::of_u64(rt.elab().m.hb_core_init()))
     }
 }

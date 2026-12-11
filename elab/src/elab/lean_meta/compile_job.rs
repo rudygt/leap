@@ -838,7 +838,7 @@ pub(in crate::elab::lean_meta) fn has_same_command_pending() -> bool {
 /// commit pending worker jobs so the observed counter and `Core.Context.initHeartbeats` agree regardless of when
 /// background compiles finish.
 pub(in crate::elab::lean_meta) fn on_heartbeat_read<C: Core>(rt: &mut Rt<MetaHost<C>>) {
-    if env::in_swapped_env(rt) {
+    if env::in_swapped_env(rt) || rt.host.in_frontend_linters > 0 || !rt.host.tasks.is_empty() {
         return;
     }
     let should_wait = QUEUE.with(|q| {
