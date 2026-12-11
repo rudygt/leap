@@ -1535,6 +1535,14 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
         self.shadowed = false;
     }
 
+    pub fn freeze_for_share(&mut self) {
+        if let Some(z) = &mut self.zygote {
+            if !z.is_frozen() {
+                z.freeze();
+            }
+        }
+    }
+
     pub fn freeze_for_lane(&mut self) {
         self.frozen = true;
         if let Some(z) = &mut self.zygote {
@@ -1753,6 +1761,7 @@ impl<K: Clone + Eq + std::hash::Hash + 'static> From<rustc_hash::FxHashSet<K>> f
 impl<K: Clone + Eq + std::hash::Hash + 'static> LayeredSet<K> {
     /// Freeze the zygote's entries for a forked lane: inserts go into the lane's own layer.
     pub fn freeze_for_fork(&mut self) { self.0.freeze_for_fork(); }
+    pub fn freeze_for_share(&mut self) { self.0.freeze_for_share(); }
     pub fn freeze_for_lane(&mut self) { self.0.freeze_for_lane(); }
     /// Identity of this set's current state (pointer-stable without ABA while the underlying tables live).
     pub fn identity(&self) -> LayeredSetIdentity<K> {
@@ -1944,6 +1953,88 @@ impl NameBits {
         }
     }
 
+    fn freeze_for_share(&mut self) {
+        if let Some(root) = &mut self.root {
+            if !root.is_frozen() {
+                root.freeze_with(|r| {
+                    for mid in r.0.iter_mut().flatten() {
+                        Self::freeze_mid(mid);
+                    }
+                });
+            }
+        }
+        if let Some(ov) = &mut self.overflow {
+            if !ov.is_frozen() {
+                ov.freeze_with(|mids| {
+                    for mid in mids.iter_mut().flatten() {
+                        Self::freeze_mid(mid);
+                    }
+                });
+            }
+        }
+    }
+
+    /// Freeze a stale `Shared::Zygote(Box<T>, old_epoch)` in place without writing to any sealed
+    /// page or deep-cloning its siblings: leaks the box into `Shared::Frozen(&'static T)` so a
+    /// subsequent `DerefMut` clones only frozen handles, never nested `Shared::Zygote` subtrees.
+    fn freeze_stale_root_for_clone(&mut self) {
+        if let Some(root) = &mut self.root
+            && root.is_stale_zygote()
+        {
+            let old = std::mem::replace(root, Shared::Moved);
+            let r: &'static NameBitRoot = match old {
+                Shared::Zygote(b, _) => Box::leak(b),
+                other => { *root = other; return; }
+            };
+            let mut next = [const { None }; NAME_BIT_ROOT_LEN];
+            for (dst, src) in next.iter_mut().zip(r.0.iter()) {
+                *dst = src.as_ref().map(|m| match m {
+                    Shared::Frozen(mr) => Shared::Frozen(*mr),
+                    Shared::Zygote(mb, _) => Shared::Frozen(&**mb),
+                    other => other.clone(),
+                });
+            }
+            *root = Shared::from(NameBitRoot(next));
+        }
+        if let Some(ov) = &mut self.overflow
+            && ov.is_stale_zygote()
+        {
+            let old = std::mem::replace(ov, Shared::Moved);
+            let r: &'static Vec<Option<Shared<NameBitMid>>> = match old {
+                Shared::Zygote(b, _) => Box::leak(b),
+                other => { *ov = other; return; }
+            };
+            let mut next = Vec::with_capacity(r.len());
+            for src in r.iter() {
+                next.push(src.as_ref().map(|m| match m {
+                    Shared::Frozen(mr) => Shared::Frozen(*mr),
+                    Shared::Zygote(mb, _) => Shared::Frozen(&**mb),
+                    other => other.clone(),
+                }));
+            }
+            *ov = Shared::from(next);
+        }
+    }
+
+    fn freeze_stale_mid_for_clone(mid: &mut Shared<NameBitMid>) {
+        if mid.is_stale_zygote() {
+            let old = std::mem::replace(mid, Shared::Moved);
+            let r: &'static NameBitMid = match old {
+                Shared::Zygote(b, _) => Box::leak(b),
+                other => { *mid = other; return; }
+            };
+            let mut next = [const { None }; NAME_BIT_MID_LEN];
+            for (dst, src) in next.iter_mut().zip(r.0.iter()) {
+                *dst = src.as_ref().map(|c| match c {
+                    Shared::Frozen(cr) => Shared::Frozen(*cr),
+                    Shared::Zygote(cb, _) => Shared::Frozen(&**cb),
+                    other => other.clone(),
+                });
+            }
+            *mid = Shared::from(NameBitMid(next));
+        }
+    }
+
     fn freeze_for_lane(&mut self) {
         if let Some(root) = &mut self.root {
             root.freeze_in_lane();
@@ -1981,6 +2072,9 @@ impl NameBits {
             return;
         }
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        if in_zygote_mode() && leap_sys::allocator::zygote_routing() {
+            self.freeze_stale_root_for_clone();
+        }
         let idx = n.0 as usize;
         let c = idx >> NAME_BIT_CHUNK_SHIFT;
         let d = c >> NAME_BIT_MID_SHIFT;
@@ -1998,6 +2092,9 @@ impl NameBits {
             }
             ov[od].get_or_insert_with(|| Shared::from(NameBitMid::default()))
         };
+        if in_zygote_mode() && leap_sys::allocator::zygote_routing() {
+            Self::freeze_stale_mid_for_clone(mid);
+        }
         let leaf = mid.0[m].get_or_insert_with(|| Shared::from([0u64; NAME_BIT_CHUNK_WORDS]));
         leaf[w] |= bit;
     }
@@ -2030,6 +2127,10 @@ impl<V: Clone + 'static> NameBitMap<V> {
     pub fn freeze_for_fork(&mut self) {
         self.map.freeze_for_fork();
         self.bits.freeze_for_fork();
+    }
+    pub fn freeze_for_share(&mut self) {
+        self.map.freeze_for_share();
+        self.bits.freeze_for_share();
     }
     pub fn freeze_for_lane(&mut self) { self.map.freeze_for_lane(); self.bits.freeze_for_lane(); }
     #[inline(always)]
@@ -2092,6 +2193,10 @@ impl NameBitSet {
     pub fn freeze_for_fork(&mut self) {
         self.set.freeze_for_fork();
         self.bits.freeze_for_fork();
+    }
+    pub fn freeze_for_share(&mut self) {
+        self.set.freeze_for_share();
+        self.bits.freeze_for_share();
     }
     pub fn freeze_for_lane(&mut self) { self.set.freeze_for_lane(); self.bits.freeze_for_lane(); }
     pub fn identity(&self) -> LayeredSetIdentity<crate::name::Name> { self.set.identity() }

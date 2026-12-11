@@ -2578,6 +2578,29 @@ impl Info {
         self.namespaces.freeze_for_share();
         self.recursive.freeze_for_share();
         self.eqns.layer_for_lane();
+        self.namespace_heads.freeze_for_share();
+        self.classes.freeze_for_share();
+        self.structures.freeze_for_share();
+        self.aux_parent_projections.freeze_for_share();
+        self.projections.freeze_for_share();
+        self.matchers.freeze_for_share();
+        self.inst_keys.freeze_for_share();
+        self.sparse_cases_on.freeze_for_share();
+        self.congr_kinds.freeze_for_share();
+        self.structural_rec.freeze_for_share();
+        self.no_index_keys.freeze_for_share();
+        self.extra_mod_uses.freeze_for_share();
+        self.indirect_mod_uses.freeze_for_share();
+        self.aux_recursors.freeze_for_share();
+        self.no_confusion.freeze_for_share();
+        self.elab_as_elim.freeze_for_share();
+        self.elab_without_expected_type.freeze_for_share();
+        self.coe_decls.freeze_for_share();
+        self.protected.freeze_for_share();
+        self.defeq.freeze_for_share();
+        self.backward_defeq.freeze_for_share();
+        self.wf_rec.freeze_for_share();
+        self.partial_fixpoint.freeze_for_share();
     }
 
     pub fn freeze_incremental(&mut self) {

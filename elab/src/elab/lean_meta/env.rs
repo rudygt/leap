@@ -1183,6 +1183,8 @@ pub struct Exts {
     ir_decl_map_cache: Option<(State, lean_rt::name::NameSet)>,
     compiler_entries: compiler::Entries,
     persistent_registry: Option<PersistentRegistry>,
+    /// Root addresses last frozen by `freeze_incremental` (skips re-walking unchanged persistent Lean graphs on every fork).
+    frozen_roots: [usize; 6],
     pub base: ExtensionStates,
     realizations: realize::Scopes,
     /// The import roots running programs' `importModules` made (`import_modules`), which number the next one's name.
@@ -1672,12 +1674,19 @@ impl Exts {
             freeze_root(b, visited);
             freeze_root(c, visited);
         }
-        if let Some(v) = &self.forwarded_exts { freeze_root(v, visited); }
-        if let Some((_, _, _, v)) = &self.module_constant_map { freeze_root(v, visited); }
-        if let Some((_, v)) = &self.imported_constant_map { freeze_root(v, visited); }
-        if let Some((_, v)) = &self.imported_const2modidx { freeze_root(v, visited); }
-        if let Some(ea) = &self.empty_import_entries { freeze_ref(ea.array(), visited); }
-        if let Some(pr) = &self.persistent_registry { freeze_root(&pr.input, visited); }
+        let mut freeze_cached = |slot: usize, r: Ref<'_>| {
+            let addr = r.addr();
+            if addr != 0 && self.frozen_roots[slot] != addr {
+                freeze_ref(r, visited);
+                self.frozen_roots[slot] = addr;
+            }
+        };
+        if let Some(v) = &self.forwarded_exts { freeze_cached(0, v.ref_handle()); }
+        if let Some((_, _, _, v)) = &self.module_constant_map { freeze_cached(1, v.ref_handle()); }
+        if let Some((_, v)) = &self.imported_constant_map { freeze_cached(2, v.ref_handle()); }
+        if let Some((_, v)) = &self.imported_const2modidx { freeze_cached(3, v.ref_handle()); }
+        if let Some(ea) = &self.empty_import_entries { freeze_cached(4, ea.array()); }
+        if let Some(pr) = &self.persistent_registry { freeze_cached(5, pr.input.ref_handle()); }
         self.order.freeze();
         self.project.freeze();
         if let Some(v) = &mut self.visible { v.freeze(); }
@@ -2247,16 +2256,25 @@ pub fn environment<C: Core>(rt: &mut Rt<H<C>>, module: Name) -> R<State> {
     let is_module = header.borrow().scalar_field::<u8>(8, 4) != 0;
     let env = State::from(new_environment(rt, consts, exts, header)?);
     let initial = at_import_level(rt, module, is_module, env)?;
-    if leap_sys::allocator::zygote_routing() {
+    let mut env_visited = if leap_sys::allocator::zygote_routing() {
         let _priv = leap_sys::allocator::enter_zygote_private();
-        lean_rt::obj::freeze_root(&initial, &mut Default::default());
-    }
+        let mut v = rustc_hash::FxHashSet::default();
+        for &a in &rt.host.exts.frozen_roots {
+            if a != 0 {
+                v.insert(a);
+            }
+        }
+        lean_rt::obj::freeze_root(&initial, &mut v);
+        Some(v)
+    } else {
+        None
+    };
     rt.host.exts.envs.insert(module.0, initial.clone());
     let env = State::from(realize::initialize(rt, module, initial.ref_handle())?);
     let env = sync_const_gen(rt, env);
-    if leap_sys::allocator::zygote_routing() {
+    if let Some(mut v) = env_visited.take() {
         let _priv = leap_sys::allocator::enter_zygote_private();
-        lean_rt::obj::freeze_root(&env, &mut Default::default());
+        lean_rt::obj::freeze_root(&env, &mut v);
     }
     rt.host.exts.envs.insert(module.0, env.clone());
     Ok(env)

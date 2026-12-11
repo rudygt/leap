@@ -1690,6 +1690,22 @@ void* calloc(size_t nmemb, size_t size) {
     return mi_calloc(nmemb, size);
 }
 
+// Retire a `pub_eph` or `pub_ded` buffer freed by `free`/`realloc` ONLY when it was allocated in
+// the current unsealed epoch (`>= sealed`). Sealed pages from earlier epochs and all `pub_dense`
+// allocations are untouched so `'static` aliases can never suffer UAF, while same-epoch `HashMap`/
+// `Vec` growth reallocations no longer leak ghost `eph_page_live` counts or unretired `pub_ded` pages.
+static inline void pub_retire_unsealed(SlabState* st, uintptr_t a) {
+    if (a >= st->pub_eph_sealed && a < pub_simp_base) {
+        pub_eph_retire(st, a);
+    } else if (a >= st->pub_ded_sealed && a < pub_eph_base && pub_can_release_epoch(st->publish_epoch)) {
+        PubDedAlloc* e = pub_find_dedicated(st, a);
+        if (e != NULL && !e->released) {
+            e->released = 1;
+            leap_allocator_pub_release_pages(e->start, e->page_len);
+        }
+    }
+}
+
 void free(void* ptr) {
     if (__builtin_expect(ptr == NULL, 0)) return;
     uintptr_t a = (uintptr_t)ptr;
@@ -1704,6 +1720,8 @@ void free(void* ptr) {
     if (priv_base != 0) {
         if (a >= priv_base && a < priv_end) {
             slab_free(priv_base, priv_end, a);
+        } else if (pub_base != 0) {
+            pub_retire_unsealed((SlabState*)priv_base, a);
         }
         return;
     }
@@ -1770,6 +1788,8 @@ void* realloc(void* ptr, size_t new_size) {
             uintptr_t a = (uintptr_t)ptr;
             if (a >= priv_base && a < priv_end) {
                 slab_free(priv_base, priv_end, a);
+            } else {
+                pub_retire_unsealed((SlabState*)priv_base, a);
             }
             return out;
         }
