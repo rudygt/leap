@@ -232,4 +232,173 @@ mod tests {
         assert_eq!(sum, 6);
         assert_eq!(generations.leases(), 0, "the snapshot's lease ends with it");
     }
+
+    #[test]
+    fn cancelled_dispatch_releases_its_lease_while_publisher_and_reader_run() {
+        use std::sync::{Barrier, atomic::{AtomicBool, Ordering}};
+
+        let generations = Generations::new();
+        let sealed_g1: &'static [u64] = Box::leak(vec![10, 20, 30].into_boxed_slice());
+        // SAFETY: leaked slice, never written after creation.
+        let reader_snap = unsafe { Snapshot::new(generations.lease(1), sealed_g1) };
+        // SAFETY: leaked slice, never written after creation.
+        let cancelled_snap = unsafe { Snapshot::new(generations.lease(2), sealed_g1) };
+        assert_eq!(generations.leases(), 2);
+
+        let started = Arc::new(Barrier::new(2));
+        let proceed = Arc::new(Barrier::new(2));
+        let stop_pub = Arc::new(AtomicBool::new(false));
+
+        let r_started = started.clone();
+        let r_proceed = proceed.clone();
+        let reader = std::thread::spawn(move || {
+            reader_snap.enter(|slice| {
+                r_started.wait();
+                r_proceed.wait();
+                slice.iter().sum::<u64>()
+            })
+        });
+
+        let p_gens = generations.clone();
+        let p_stop = stop_pub.clone();
+        let publisher = std::thread::spawn(move || {
+            let mut epoch = 3u64;
+            while !p_stop.load(Ordering::Acquire) {
+                let lease = p_gens.lease(epoch);
+                epoch += 1;
+                drop(lease);
+                std::thread::yield_now();
+            }
+        });
+
+        started.wait();
+        // Cancel the queued dispatch before any module thread enters it.
+        drop(cancelled_snap);
+        assert_eq!(generations.oldest_leased(), Some(1), "reader's lease on generation 1 stays pinned");
+        proceed.wait();
+        assert_eq!(reader.join().unwrap(), 60);
+        stop_pub.store(true, Ordering::Release);
+        publisher.join().unwrap();
+        assert_eq!(generations.leases(), 0, "no leases remain after reader and cancelled dispatch end");
+    }
+
+    #[test]
+    fn ordinary_module_teardown_releases_arena_and_lease_while_publisher_and_reader_run() {
+        use std::sync::{Barrier, atomic::{AtomicBool, Ordering}};
+
+        let generations = Generations::new();
+        let sealed: &'static [u64] = Box::leak(vec![7, 8, 9].into_boxed_slice());
+        // SAFETY: leaked slice, never written after creation.
+        let reader_snap = unsafe { Snapshot::new(generations.lease(1), sealed) };
+        // SAFETY: leaked slice, never written after creation.
+        let module_snap = unsafe { Snapshot::new(generations.lease(2), sealed) };
+
+        let started = Arc::new(Barrier::new(2));
+        let proceed = Arc::new(Barrier::new(2));
+        let stop_pub = Arc::new(AtomicBool::new(false));
+
+        let r_started = started.clone();
+        let r_proceed = proceed.clone();
+        let reader = std::thread::spawn(move || {
+            reader_snap.enter(|slice| {
+                r_started.wait();
+                r_proceed.wait();
+                slice.iter().sum::<u64>()
+            })
+        });
+
+        let p_gens = generations.clone();
+        let p_stop = stop_pub.clone();
+        let publisher = std::thread::spawn(move || {
+            let mut epoch = 3u64;
+            while !p_stop.load(Ordering::Acquire) {
+                let lease = p_gens.lease(epoch);
+                epoch += 1;
+                drop(lease);
+                std::thread::yield_now();
+            }
+        });
+
+        started.wait();
+        let arena = Arc::new(crate::allocator::ModuleArena::new().expect("module arena"));
+        let mod_arena = arena.clone();
+        let module = std::thread::spawn(move || {
+            let _in = mod_arena.enter();
+            module_snap.enter(|slice| {
+                let mut local: Vec<u64> = slice.to_vec();
+                local.push(100);
+                assert!(mod_arena.contains(local.as_ptr() as *const u8));
+                local.iter().sum::<u64>()
+            })
+        });
+        assert_eq!(module.join().unwrap(), 124);
+        drop(arena);
+        assert_eq!(generations.oldest_leased(), Some(1), "reader's lease stays pinned after module teardown");
+        proceed.wait();
+        assert_eq!(reader.join().unwrap(), 24);
+        stop_pub.store(true, Ordering::Release);
+        publisher.join().unwrap();
+        assert_eq!(generations.leases(), 0);
+    }
+
+    #[test]
+    fn partial_init_unwind_releases_arena_and_lease_while_publisher_and_reader_run() {
+        use std::sync::{Barrier, atomic::{AtomicBool, Ordering}};
+
+        let generations = Generations::new();
+        let sealed: &'static [u64] = Box::leak(vec![3, 4, 5].into_boxed_slice());
+        // SAFETY: leaked slice, never written after creation.
+        let reader_snap = unsafe { Snapshot::new(generations.lease(1), sealed) };
+        // SAFETY: leaked slice, never written after creation.
+        let failing_snap = unsafe { Snapshot::new(generations.lease(2), sealed) };
+
+        let started = Arc::new(Barrier::new(2));
+        let proceed = Arc::new(Barrier::new(2));
+        let stop_pub = Arc::new(AtomicBool::new(false));
+
+        let r_started = started.clone();
+        let r_proceed = proceed.clone();
+        let reader = std::thread::spawn(move || {
+            reader_snap.enter(|slice| {
+                r_started.wait();
+                r_proceed.wait();
+                slice.iter().sum::<u64>()
+            })
+        });
+
+        let p_gens = generations.clone();
+        let p_stop = stop_pub.clone();
+        let publisher = std::thread::spawn(move || {
+            let mut epoch = 3u64;
+            while !p_stop.load(Ordering::Acquire) {
+                let lease = p_gens.lease(epoch);
+                epoch += 1;
+                drop(lease);
+                std::thread::yield_now();
+            }
+        });
+
+        started.wait();
+        let arena = Arc::new(crate::allocator::ModuleArena::new().expect("module arena"));
+        let mod_arena = arena.clone();
+        let failing = std::thread::spawn(move || {
+            mod_arena.run_catching(|| {
+                failing_snap.enter(|slice| {
+                    let scratch: Vec<u64> = slice.to_vec();
+                    assert!(mod_arena.contains(scratch.as_ptr() as *const u8));
+                    std::panic::resume_unwind(Box::new("simulated partial-initialization failure"));
+                });
+            })
+        });
+        let err = failing.join().unwrap().expect_err("partial-init thread unwound as expected");
+        assert!(err.contains("simulated partial-initialization failure"), "unexpected panic: {err}");
+        // Both the module arena's thread guard and the snapshot's lease must have unwound cleanly.
+        drop(arena);
+        assert_eq!(generations.oldest_leased(), Some(1), "failing module released generation 2 while reader kept 1");
+        proceed.wait();
+        assert_eq!(reader.join().unwrap(), 12);
+        stop_pub.store(true, Ordering::Release);
+        publisher.join().unwrap();
+        assert_eq!(generations.leases(), 0);
+    }
 }

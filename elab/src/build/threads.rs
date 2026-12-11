@@ -177,15 +177,17 @@ pub(super) fn spawn<'scope, 'env>(scope: &'scope std::thread::Scope<'scope, 'env
         .name(format!("module {}", d.module))
         .stack_size(crate::stack::STACK_BYTES)
         .spawn_scoped(scope, move || {
-            {
-                let _arena = in_arena.enter();
+            let res = in_arena.run_catching(|| {
                 let overlay = std::sync::Arc::new(lean_rt::obj::ModuleOverlay::new_at(d.sealed_pub_end));
                 let workers = std::sync::Arc::new(lean_rt::tasks::ModuleWorkers::new(in_arena.clone(), overlay.clone()));
                 let _workers = workers.enter();
                 let _overlay = overlay.enter();
                 run(d, shared, &workers, &overlay);
-            }
+            });
             std::io::Write::write_all(&mut done_write, b"1").expect("tell the publisher a module is done");
+            if let Err(msg) = res {
+                panic!("{msg}");
+            }
         })
         .expect("start a module thread");
     ModuleThread { lane, handle, done, arena }

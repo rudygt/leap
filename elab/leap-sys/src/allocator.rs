@@ -219,6 +219,30 @@ impl ModuleArena {
         ModuleArenaGuard { threads: self.threads.clone(), _thread: std::marker::PhantomData }
     }
 
+    /// Run `f` inside this arena, catching any unwind before leaving the arena so libunwind's
+    /// exception object and panic payload are freed into this arena rather than across threads.
+    /// Any caught panic message is copied onto the process heap before returning `Err`.
+    pub fn run_catching<R>(&self, f: impl FnOnce() -> R) -> Result<R, String> {
+        let _in = self.enter();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(v) => Ok(v),
+            Err(payload) => {
+                let msg = {
+                    let _host = enter_process_heap();
+                    if let Some(s) = payload.downcast_ref::<&str>() {
+                        (*s).to_string()
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        String::from("module thread panicked")
+                    }
+                };
+                drop(payload);
+                Err(msg)
+            }
+        }
+    }
+
     /// Bytes the arena handed out so far, freed ones included.
     pub fn used(&self) -> usize { leap_allocator_module_arena_used(self.base) }
 

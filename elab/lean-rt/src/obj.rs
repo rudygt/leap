@@ -6249,6 +6249,116 @@ mod lane_overlay_tests {
         assert_eq!(unbx(cell.borrow().cell_val_atomic().load(Ordering::Acquire)), 0);
     }
 
+    /// A persistent cell a module created inside its own arena stays local rather than entering the overlay.
+    #[test]
+    fn module_created_persistent_cell_stays_local_not_in_overlay() {
+        let arena = Arc::new(leap_sys::allocator::ModuleArena::new().expect("module arena"));
+        let in_arena = arena.clone();
+        std::thread::spawn(move || {
+            let _arena = in_arena.enter();
+            let overlay = ModuleOverlay::new_at(usize::MAX);
+            let _overlay = overlay.enter();
+            let local_cell = alloc_cell(REF, Some(Obj::scalar(0)), Some(Obj::scalar(0)), 0, false);
+            assert!(in_arena.contains(local_cell.borrow().addr() as *const u8));
+            local_cell.mark_persistent();
+            assert!(!overlay_admits(local_cell.borrow()), "module-owned persistent cell must stay local");
+            local_cell.borrow().write_scalar_cell(99);
+            assert_eq!(local_cell.borrow().read_scalar_cell(), 99);
+            assert_eq!(
+                unbx(local_cell.borrow().cell_val_atomic().load(Ordering::Acquire)),
+                99,
+                "local persistent cell writes directly to its own slot"
+            );
+        }).join().unwrap();
+        drop(arena);
+    }
+
+    /// Draining a module overlay releases raw Lean handles stored in it, and two concurrent modules
+    /// force an inherited persistent thunk independently without mutating the underlying thunk cell.
+    #[test]
+    fn module_overlay_drains_handles_and_isolates_inherited_thunks() {
+        let ref_cell = alloc_cell(REF, Some(Obj::scalar(0)), Some(Obj::scalar(0)), 0, false);
+        ref_cell.mark_persistent();
+        let ref_addr = ref_cell.borrow().addr();
+
+        let payload = Obj::ctor(0, [], 8);
+        payload.mark_mt();
+        let overlay = ModuleOverlay::new_at(usize::MAX);
+        {
+            let _in = overlay.enter();
+            let r = Ref::<'_, Any>(ptr::with_exposed_provenance_mut(ref_addr), std::marker::PhantomData);
+            let old = r.swap_shared_ref(payload.clone());
+            assert_eq!(old.borrow().unbox(), 0);
+            assert_eq!(payload.borrow().ref_count(), -2, "overlay holds one reference to stored object");
+        }
+        overlay.drain();
+        assert_eq!(payload.borrow().ref_count(), -1, "drain released the overlay's reference");
+        assert_eq!(unbx(ref_cell.borrow().cell_val_atomic().load(Ordering::Acquire)), 0);
+
+        // Two concurrent modules force the same inherited persistent thunk independently.
+        let thunk = alloc_cell(THUNK, None, Some(Obj::scalar(0)), 0, false);
+        thunk.mark_persistent();
+        let thunk_addr = thunk.borrow().addr();
+        let barrier = Arc::new(Barrier::new(2));
+        let handles: Vec<_> = [111usize, 222].into_iter().map(|v| {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                let overlay = ModuleOverlay::new_at(usize::MAX);
+                let _in = overlay.enter();
+                let r = Ref::<'_, Any>(ptr::with_exposed_provenance_mut(thunk_addr), std::marker::PhantomData);
+                assert!(overlay_admits(r));
+                assert!(r.thunk_value_owned().is_none());
+                let token = match lane_thunk_begin(thunk_addr) {
+                    Err(tok) => tok,
+                    Ok(_) => panic!("each module has its own thunk overlay"),
+                };
+                let _ = token.finish(Obj::scalar(v));
+                barrier.wait();
+                r.thunk_value_owned().expect("forced in module overlay").borrow().unbox()
+            })
+        }).collect();
+        let vals: Vec<usize> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(vals, vec![111, 222]);
+        assert!(thunk.borrow().thunk_value_raw().is_null(), "underlying persistent thunk cell stays unmutated");
+    }
+
+    /// A module's worker sharing its overlay sees its owner's writes to a persistent cell.
+    #[test]
+    fn module_worker_sees_owners_overlay_change() {
+        let cell = alloc_cell(REF, Some(Obj::scalar(0)), Some(Obj::scalar(0)), 0, false);
+        cell.mark_persistent();
+        let addr = cell.borrow().addr();
+        let arena = Arc::new(leap_sys::allocator::ModuleArena::new().expect("module arena"));
+        let owner_arena = arena.clone();
+        let seen = std::thread::spawn(move || {
+            let _a = owner_arena.enter();
+            let overlay = Arc::new(ModuleOverlay::new_at(usize::MAX));
+            let workers = Arc::new(crate::tasks::ModuleWorkers::new(owner_arena.clone(), overlay.clone()));
+            let _o = overlay.enter();
+            let _w = workers.enter();
+            let r = Ref::<'_, Any>(ptr::with_exposed_provenance_mut(addr), std::marker::PhantomData);
+            r.write_scalar_cell(77);
+            let w_arena = owner_arena.clone();
+            let w_overlay = overlay.clone();
+            let worker = {
+                let _host = leap_sys::allocator::enter_process_heap();
+                std::thread::spawn(move || {
+                    let _wa = w_arena.enter();
+                    let _wo = w_overlay.enter();
+                    let wr = Ref::<'_, Any>(ptr::with_exposed_provenance_mut(addr), std::marker::PhantomData);
+                    wr.read_scalar_cell()
+                })
+            };
+            let v = worker.join().unwrap();
+            workers.drain();
+            overlay.drain();
+            v
+        }).join().unwrap();
+        assert_eq!(seen, 77, "worker must see its owner module's overlay write");
+        assert_eq!(unbx(cell.borrow().cell_val_atomic().load(Ordering::Acquire)), 0);
+        drop(arena);
+    }
+
     #[test]
     fn check_graph_outside_range_detects_nested_obj_and_external_payload() {
         let leaf = Obj::ctor(0, [], 8);

@@ -119,6 +119,8 @@ static _Thread_local uint8_t tls_mode = 0;
 // leaves to that arena's unmapping.
 static _Thread_local uintptr_t tls_arena_base = 0;
 static _Thread_local uintptr_t tls_arena_end = 0;
+static _Thread_local uintptr_t tls_last_arena_base = 0;
+static _Thread_local uintptr_t tls_last_arena_end = 0;
 
 static bool slab_arena_init(const size_t* sizes, size_t nsizes, bool dontfork,
                             uintptr_t* out_base, uintptr_t* out_end) {
@@ -789,6 +791,8 @@ void leap_allocator_module_arena_enter(uintptr_t base, uintptr_t end) {
     }
     tls_arena_base = base;
     tls_arena_end = end;
+    tls_last_arena_base = base;
+    tls_last_arena_end = end;
     tls_mode = 0;
 }
 
@@ -884,6 +888,7 @@ void free(void* ptr) {
         if (a >= priv_base && a < priv_end) slab_free(priv_base, priv_end, a);
         return;
     }
+    if (tls_last_arena_base != 0 && a >= tls_last_arena_base && a < tls_last_arena_end) return;
     if (pub_base != 0 && a >= pub_base && a < pub_end) return;
     mi_free(ptr);
 }
