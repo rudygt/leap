@@ -169,12 +169,24 @@ impl<T: Copy> MapPrefix<T> {
     }
 }
 
+const PUB_L2_BITS: usize = 5;
+const PUB_L2_LEN: usize = 1 << PUB_L2_BITS; // 32 chunks per L2 block
+const PUB_L2_MASK: usize = PUB_L2_LEN - 1;
+const PUB_L1_BITS: usize = 5;
+const PUB_L1_LEN: usize = 1 << PUB_L1_BITS; // 32 L2 blocks per L1 block (= 1,024 chunks)
+const PUB_L1_MASK: usize = PUB_L1_LEN - 1;
+
+type PubChunkEntry<T> = (Box<[std::mem::MaybeUninit<T>]>, u32);
+type PubL2<T> = Vec<PubChunkEntry<T>>;
+type PubL1<T> = Vec<PubL2<T>>;
+
 struct PubChunks<T: Copy> {
-    /// Page-sized chunks in `pub_arena` holding post-base zygote entries (`base_len..zygote_len`).
-    chunks: Vec<Box<[std::mem::MaybeUninit<T>]>>,
-    /// Number of initialized elements in each chunk (at most `chunk_len`), so aligned epoch padding
-    /// in a chunk is never exposed as initialized `&[T]`.
-    used: Vec<usize>,
+    /// 3-level persistent chunk tree (`root[ci >> 10][(ci >> 5) & 31][ci & 31]`) holding post-base
+    /// zygote entries in `pub_arena`. Each epoch transition copies only the path to the tail
+    /// (O(1) bytes instead of O(chunk_count)) and retires every replaced generation.
+    root: Vec<PubL1<T>>,
+    /// Total number of allocated chunks across `root`.
+    chunk_count: usize,
     /// Contiguous allocations for slices larger than `chunk_len`, keyed by `(start - base_len, data)`
     /// in ascending offset order.
     oversized: Vec<(usize, Box<[T]>)>,
@@ -186,13 +198,129 @@ struct PubChunks<T: Copy> {
 impl<T: Copy> Default for PubChunks<T> {
     fn default() -> Self {
         Self {
-            chunks: Vec::new(),
-            used: Vec::new(),
+            root: Vec::new(),
+            chunk_count: 0,
             oversized: Vec::new(),
             chunk_len: 0,
             epoch: 0,
             active: false,
         }
+    }
+}
+
+fn clone_vec_retiring_old<E>(v: &mut Vec<E>, min_cap: usize) {
+    let cap = v.len().max(min_cap);
+    let mut fresh = Vec::with_capacity(cap);
+    let mut old = std::mem::take(v);
+    let old_ptr = old.as_ptr() as usize;
+    let old_bytes = old.capacity() * std::mem::size_of::<E>();
+    fresh.extend(old.drain(..));
+    std::mem::forget(old);
+    if old_bytes > 0 {
+        crate::allocator::retire_published_generation(old_ptr, old_bytes, false);
+    }
+    *v = fresh;
+}
+
+impl<T: Copy> PubChunks<T> {
+    #[inline(always)]
+    fn chunk_get(&self, ci: usize) -> Option<(&[std::mem::MaybeUninit<T>], usize)> {
+        let l0 = ci >> (PUB_L1_BITS + PUB_L2_BITS);
+        let l1 = (ci >> PUB_L2_BITS) & PUB_L1_MASK;
+        let l2 = ci & PUB_L2_MASK;
+        self.root.get(l0)?.get(l1)?.get(l2).map(|(b, u)| (&**b, *u as usize))
+    }
+
+    fn advance_epoch(&mut self, cur: u64, target_ci: usize, copy_tail_rem: usize) {
+        if self.epoch >= cur {
+            return;
+        }
+        let clen = self.chunk_len;
+        if self.root.capacity() > 0 {
+            let cap = self.root.len() + 1;
+            clone_vec_retiring_old(&mut self.root, cap);
+            let last_l0 = self.root.len().saturating_sub(1);
+            if let Some(l1_vec) = self.root.get_mut(last_l0) {
+                let cap1 = (l1_vec.len() + 1).min(PUB_L1_LEN);
+                clone_vec_retiring_old(l1_vec, cap1);
+                let last_l1 = l1_vec.len().saturating_sub(1);
+                if let Some(l2_vec) = l1_vec.get_mut(last_l1) {
+                    let cap2 = (l2_vec.len() + 1).min(PUB_L2_LEN);
+                    clone_vec_retiring_old(l2_vec, cap2);
+                }
+            }
+            if copy_tail_rem > 0 && target_ci < self.chunk_count {
+                let t0 = target_ci >> (PUB_L1_BITS + PUB_L2_BITS);
+                let t1 = (target_ci >> PUB_L2_BITS) & PUB_L1_MASK;
+                let t2 = target_ci & PUB_L2_MASK;
+                if t0 != last_l0 {
+                    let cap1 = self.root[t0].len();
+                    clone_vec_retiring_old(&mut self.root[t0], cap1);
+                }
+                let t1_is_cloned_last = t0 == last_l0 && t1 + 1 == self.root[t0].len();
+                if !t1_is_cloned_last {
+                    let cap2 = self.root[t0][t1].len();
+                    clone_vec_retiring_old(&mut self.root[t0][t1], cap2);
+                }
+                let entry = &mut self.root[t0][t1][t2];
+                let keep = (entry.1 as usize).max(copy_tail_rem).min(clen);
+                let mut copy: Box<[std::mem::MaybeUninit<T>]> = vec![std::mem::MaybeUninit::uninit(); clen].into_boxed_slice();
+                copy[..keep].copy_from_slice(&entry.0[..keep]);
+                let old_ch = std::mem::replace(&mut entry.0, copy);
+                let old_ptr = old_ch.as_ptr() as usize;
+                let old_bytes = old_ch.len() * std::mem::size_of::<T>();
+                std::mem::forget(old_ch);
+                crate::allocator::retire_published_generation(old_ptr, old_bytes, false);
+            }
+        }
+        if self.oversized.capacity() > 0 {
+            let cap = self.oversized.len() + 1;
+            clone_vec_retiring_old(&mut self.oversized, cap);
+        }
+        self.epoch = cur;
+    }
+
+    fn push_chunk(&mut self) {
+        let need_l0 = match self.root.last() {
+            None => true,
+            Some(l1) => l1.len() == PUB_L1_LEN && l1.last().is_some_and(|l2| l2.len() == PUB_L2_LEN),
+        };
+        if need_l0 {
+            if self.root.len() == self.root.capacity() {
+                let next_cap = (self.root.len() * 2).max(4);
+                clone_vec_retiring_old(&mut self.root, next_cap);
+            }
+            self.root.push(Vec::with_capacity(4));
+        }
+        let l1 = self.root.last_mut().unwrap();
+        let need_l1 = l1.last().is_none_or(|l2| l2.len() == PUB_L2_LEN);
+        if need_l1 {
+            if l1.len() == l1.capacity() {
+                let next_cap = (l1.len() * 2).max(4).min(PUB_L1_LEN);
+                clone_vec_retiring_old(l1, next_cap);
+            }
+            l1.push(Vec::with_capacity(4));
+        }
+        let l2 = l1.last_mut().unwrap();
+        if l2.len() == l2.capacity() {
+            let next_cap = (l2.len() * 2).max(4).min(PUB_L2_LEN);
+            clone_vec_retiring_old(l2, next_cap);
+        }
+        l2.push((vec![std::mem::MaybeUninit::uninit(); self.chunk_len].into_boxed_slice(), 0));
+        self.chunk_count += 1;
+    }
+
+    #[inline]
+    fn write_elem(&mut self, ci: usize, co: usize, x: T) {
+        while self.chunk_count <= ci {
+            self.push_chunk();
+        }
+        let l0 = ci >> (PUB_L1_BITS + PUB_L2_BITS);
+        let l1 = (ci >> PUB_L2_BITS) & PUB_L1_MASK;
+        let l2 = ci & PUB_L2_MASK;
+        let entry = &mut self.root[l0][l1][l2];
+        entry.0[co].write(x);
+        entry.1 = entry.1.max((co + 1) as u32);
     }
 }
 
@@ -249,7 +377,7 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         if self.base.is_none() {
             if crate::allocator::zygote_routing() {
                 let mut pc = self.pub_chunks.borrow_mut();
-                pc.chunk_len = (4096 / std::mem::size_of::<T>().max(1)).max(1);
+                pc.chunk_len = (1024 / std::mem::size_of::<T>().max(1)).max(1);
                 pc.epoch = crate::allocator::publish_epoch();
                 pc.active = true;
                 self.base_ptr = self.mapping.ptr;
@@ -321,48 +449,14 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         let used = start - self.base_len;
         if pc.epoch < cur {
             let target_ci = used / clen;
-            let rem = used % clen;
-            if pc.chunks.capacity() > 0 {
-                let mut fresh: Vec<Box<[std::mem::MaybeUninit<T>]>> = Vec::with_capacity(pc.chunks.len() + 1);
-                let mut old_chunks = std::mem::take(&mut pc.chunks);
-                for (idx, ch) in old_chunks.drain(..).enumerate() {
-                    if idx == target_ci && rem > 0 && xs.len() <= clen {
-                        let keep = pc.used.get(idx).copied().unwrap_or(rem).max(rem);
-                        let mut copy: Box<[std::mem::MaybeUninit<T>]> = vec![std::mem::MaybeUninit::uninit(); clen].into_boxed_slice();
-                        copy[..keep].copy_from_slice(&ch[..keep]);
-                        fresh.push(copy);
-                        std::mem::forget(ch);
-                    } else {
-                        fresh.push(ch);
-                    }
-                }
-                std::mem::forget(old_chunks);
-                pc.chunks = fresh;
-            }
-            if pc.used.capacity() > 0 {
-                let mut fresh_used = Vec::with_capacity(pc.used.len() + 1);
-                let old_used = std::mem::take(&mut pc.used);
-                fresh_used.extend_from_slice(&old_used);
-                std::mem::forget(old_used);
-                pc.used = fresh_used;
-            }
-            if pc.oversized.capacity() > 0 {
-                let mut fresh_over = Vec::with_capacity(pc.oversized.len() + 1);
-                let mut old_over = std::mem::take(&mut pc.oversized);
-                fresh_over.extend(old_over.drain(..));
-                std::mem::forget(old_over);
-                pc.oversized = fresh_over;
-            }
-            pc.epoch = cur;
+            let rem = if xs.len() <= clen { used % clen } else { 0 };
+            pc.advance_epoch(cur, target_ci, rem);
         }
         if xs.len() > clen {
             let buf: Box<[T]> = xs.to_vec().into_boxed_slice();
             if pc.oversized.len() == pc.oversized.capacity() {
-                let mut grown = Vec::with_capacity((pc.oversized.len() * 2).max(4));
-                let mut old = std::mem::take(&mut pc.oversized);
-                grown.extend(old.drain(..));
-                std::mem::forget(old);
-                pc.oversized = grown;
+                let next_cap = (pc.oversized.len() * 2).max(4);
+                clone_vec_retiring_old(&mut pc.oversized, next_cap);
             }
             pc.oversized.push((used, buf));
             return;
@@ -371,26 +465,7 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
             let idx = used + k;
             let ci = idx / clen;
             let co = idx % clen;
-            while pc.chunks.len() <= ci {
-                if pc.chunks.len() == pc.chunks.capacity() {
-                    let mut grown = Vec::with_capacity((pc.chunks.len() * 2).max(4));
-                    let mut old = std::mem::take(&mut pc.chunks);
-                    grown.extend(old.drain(..));
-                    std::mem::forget(old);
-                    pc.chunks = grown;
-                }
-                if pc.used.len() == pc.used.capacity() {
-                    let mut grown = Vec::with_capacity((pc.used.len() * 2).max(4));
-                    let old = std::mem::take(&mut pc.used);
-                    grown.extend_from_slice(&old);
-                    std::mem::forget(old);
-                    pc.used = grown;
-                }
-                pc.chunks.push(vec![std::mem::MaybeUninit::uninit(); clen].into_boxed_slice());
-                pc.used.push(0);
-            }
-            pc.chunks[ci][co].write(x);
-            pc.used[ci] = pc.used[ci].max(co + 1);
+            pc.write_elem(ci, co, x);
         }
     }
 
@@ -481,19 +556,22 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
                         let ci = s / pc.chunk_len;
                         let co = s % pc.chunk_len;
                         assert_eq!((e - 1) / pc.chunk_len, ci, "MapVec::slice_range crosses pub_chunk boundary ({start}..{end})");
-                        (pc.chunks[ci].as_ptr().cast::<T>(), co)
+                        let (ch, _) = pc.chunk_get(ci).expect("MapVec pub chunk missing");
+                        (ch.as_ptr().cast::<T>(), co)
                     }
                 } else {
                     let ci = s / pc.chunk_len;
                     let co = s % pc.chunk_len;
                     assert_eq!((e - 1) / pc.chunk_len, ci, "MapVec::slice_range crosses pub_chunk boundary ({start}..{end})");
-                    (pc.chunks[ci].as_ptr().cast::<T>(), co)
+                    let (ch, _) = pc.chunk_get(ci).expect("MapVec pub chunk missing");
+                    (ch.as_ptr().cast::<T>(), co)
                 }
             } else {
                 let ci = s / pc.chunk_len;
                 let co = s % pc.chunk_len;
                 assert_eq!((e - 1) / pc.chunk_len, ci, "MapVec::slice_range crosses pub_chunk boundary ({start}..{end})");
-                (pc.chunks[ci].as_ptr().cast::<T>(), co)
+                let (ch, _) = pc.chunk_get(ci).expect("MapVec pub chunk missing");
+                (ch.as_ptr().cast::<T>(), co)
             }
         } else if end <= self.zygote_len {
             assert!(start >= self.base_len, "slice crosses MapVec base boundary ({start}..{end}, base={})", self.base_len);
@@ -793,13 +871,15 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
                 let idx = from - self.base_plen;
                 let ci = idx >> 10;
                 let co = idx & 1023;
-                let init_end = pp.used.get(ci).copied().unwrap_or(0);
+                let Some((ch, init_end)) = pp.chunk_get(ci) else {
+                    return &[];
+                };
                 let chunk_end = (ci << 10) + init_end;
                 let end = (self.zygote_plen - self.base_plen).min(chunk_end);
                 if idx >= end {
                     return &[];
                 }
-                (pp.chunks[ci].as_ptr().cast::<T>(), co, end - idx)
+                (ch.as_ptr().cast::<T>(), co, end - idx)
             } else {
                 (self.zygote_ptr, LOCAL_CAP + (from - self.base_plen), self.zygote_plen - from)
             }
@@ -808,13 +888,15 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
             let idx = from - self.base_plen;
             let ci = idx >> 10;
             let co = idx & 1023;
-            let init_end = pp.used.get(ci).copied().unwrap_or(0);
+            let Some((ch, init_end)) = pp.chunk_get(ci) else {
+                return &[];
+            };
             let chunk_end = (ci << 10) + init_end;
             let end = (plen - self.base_plen).min(chunk_end);
             if idx >= end {
                 return &[];
             }
-            (pp.chunks[ci].as_ptr().cast::<T>(), co, end - idx)
+            (ch.as_ptr().cast::<T>(), co, end - idx)
         } else {
             (self.ptr as *const T, LOCAL_CAP + (from - self.zygote_plen), plen - from)
         };
@@ -851,56 +933,12 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         let mut pp = self.pub_persisted.borrow_mut();
         let clen = pp.chunk_len;
         let idx = p - self.base_plen;
-        if pp.epoch < cur {
-            if pp.chunks.capacity() > 0 {
-                let mut fresh: Vec<Box<[std::mem::MaybeUninit<T>]>> = Vec::with_capacity(pp.chunks.len() + 1);
-                let n = pp.chunks.len();
-                let rem = idx % clen;
-                let mut old_chunks = std::mem::take(&mut pp.chunks);
-                for (i, ch) in old_chunks.drain(..).enumerate() {
-                    if i + 1 == n && rem > 0 {
-                        let mut copy: Box<[std::mem::MaybeUninit<T>]> = vec![std::mem::MaybeUninit::uninit(); clen].into_boxed_slice();
-                        copy[..rem].copy_from_slice(&ch[..rem]);
-                        fresh.push(copy);
-                        std::mem::forget(ch);
-                    } else {
-                        fresh.push(ch);
-                    }
-                }
-                std::mem::forget(old_chunks);
-                pp.chunks = fresh;
-            }
-            if pp.used.capacity() > 0 {
-                let mut fresh_used = Vec::with_capacity(pp.used.len() + 1);
-                let old_used = std::mem::take(&mut pp.used);
-                fresh_used.extend_from_slice(&old_used);
-                std::mem::forget(old_used);
-                pp.used = fresh_used;
-            }
-            pp.epoch = cur;
-        }
         let ci = idx / clen;
         let co = idx % clen;
-        while pp.chunks.len() <= ci {
-            if pp.chunks.len() == pp.chunks.capacity() {
-                let mut grown = Vec::with_capacity((pp.chunks.len() * 2).max(4));
-                let mut old = std::mem::take(&mut pp.chunks);
-                grown.extend(old.drain(..));
-                std::mem::forget(old);
-                pp.chunks = grown;
-            }
-            if pp.used.len() == pp.used.capacity() {
-                let mut grown = Vec::with_capacity((pp.used.len() * 2).max(4));
-                let old = std::mem::take(&mut pp.used);
-                grown.extend_from_slice(&old);
-                std::mem::forget(old);
-                pp.used = grown;
-            }
-            pp.chunks.push(vec![std::mem::MaybeUninit::uninit(); clen].into_boxed_slice());
-            pp.used.push(0);
+        if pp.epoch < cur {
+            pp.advance_epoch(cur, ci, co);
         }
-        pp.chunks[ci][co].write(x);
-        pp.used[ci] = pp.used[ci].max(co + 1);
+        pp.write_elem(ci, co, x);
     }
 
     /// Append `x` to the persistent segment through `&self`. Sound because the slab is a fixed
@@ -949,12 +987,18 @@ impl ZygoteStrs {
         if self.tail.capacity() > 0 {
             let fresh = self.tail.clone();
             let old = std::mem::replace(&mut self.tail, fresh);
+            let old_ptr = old.as_ptr() as usize;
+            let old_bytes = old.capacity() * std::mem::size_of::<&'static str>();
             std::mem::forget(old);
+            crate::allocator::retire_published_generation(old_ptr, old_bytes, false);
         }
         if self.chunks.capacity() > 0 {
             let fresh = self.chunks.clone();
             let old = std::mem::replace(&mut self.chunks, fresh);
+            let old_ptr = old.as_ptr() as usize;
+            let old_bytes = old.capacity() * std::mem::size_of::<&'static [&'static str]>();
             std::mem::forget(old);
+            crate::allocator::retire_published_generation(old_ptr, old_bytes, false);
         }
     }
 
@@ -1328,5 +1372,33 @@ mod tests {
         assert_eq!(slab.persisted_from(1), &[101, 102]);
         assert_eq!(slab.persisted_from(3), &[]);
         assert_eq!(slab.persisted_from(1024), &[200, 201]);
+    }
+
+    #[test]
+    fn pub_chunks_three_level_tree_spans_multiple_l0_and_epochs() {
+        let mut mv = MapVec::<u32>::default();
+        mv.extend_from_slice(&[1, 2]);
+        {
+            let mut pc = mv.pub_chunks.borrow_mut();
+            pc.chunk_len = 4; // small chunk so 4,500 elems cross 1,125 chunks (> 1 L0 block of 1,024 chunks)
+            pc.active = true;
+            mv.base_ptr = mv.mapping.ptr;
+            mv.base = Some(mv.mapping.clone());
+            mv.base_len = 2;
+            mv.zygote_len = 2;
+        }
+        let mut expected = vec![1u32, 2u32];
+        for epoch in 1u64..=1500 {
+            let s = mv.len();
+            let batch = [(epoch as u32) * 10 + 1, (epoch as u32) * 10 + 2, (epoch as u32) * 10 + 3];
+            mv.write_pub_with_epoch(s, &batch, epoch);
+            mv.len.set(s + batch.len());
+            expected.extend_from_slice(&batch);
+        }
+        mv.zygote_len = mv.len();
+        assert_eq!(mv.len(), expected.len());
+        for (i, &want) in expected.iter().enumerate() {
+            assert_eq!(*mv.get(i).unwrap(), want, "mismatch at index {i}");
+        }
     }
 }

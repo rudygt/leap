@@ -77,6 +77,8 @@ typedef struct {
     size_t pub_payload_bytes;
     size_t pub_seal_slack_bytes;
     size_t pub_released_bytes;
+    size_t pub_retired_generations;
+    size_t pub_retired_bytes;
     uintptr_t stack_lo;
     uintptr_t stack_hi;
     // Diagnostic zygote byte census (`LEAP_PUB_CENSUS`), allocated MADV_DONTFORK only when enabled.
@@ -301,6 +303,7 @@ void leap_allocator_prepare_private_heap(void) {
         8ULL * 1024 * 1024 * 1024,
         4ULL * 1024 * 1024 * 1024,
         2ULL * 1024 * 1024 * 1024,
+        1ULL * 1024 * 1024 * 1024,
     };
     (void)slab_arena_init(sizes, sizeof(sizes) / sizeof(sizes[0]), true, &priv_base, &priv_end);
 }
@@ -347,6 +350,9 @@ void leap_allocator_prepare_publish_arena(void) {
         32ULL * 1024 * 1024 * 1024,
         16ULL * 1024 * 1024 * 1024,
         8ULL * 1024 * 1024 * 1024,
+        4ULL * 1024 * 1024 * 1024,
+        2ULL * 1024 * 1024 * 1024,
+        1ULL * 1024 * 1024 * 1024,
     };
     const uintptr_t align = 2ULL * 1024 * 1024;
     const uintptr_t mask = align - 1ULL;
@@ -553,6 +559,35 @@ void leap_allocator_pub_release_pages(uintptr_t addr, size_t size) {
         st->census_rel[st->census_rel_count].end = addr + page_len;
         st->census_rel_count++;
     }
+}
+
+// Final M1 generation-retirement hook (plan.md §4): called at every place a superseded published
+// generation is replaced and removed from current lookup. Preserves backing storage for any older
+// snapshot or live reader (forked lane in M1, active reader thread in M2a). When `dedicated_pages`
+// is true for a page-aligned range exclusively owned by the retired generation and unreachable from
+// all zygote roots, immediately releases the physical pages back to the OS in the zygote.
+void leap_allocator_retire_published(uintptr_t addr, size_t size, bool dedicated_pages) {
+    if (size == 0 || pub_base == 0 || priv_base == 0) return;
+    if (addr < pub_base || addr >= pub_end) return;
+    SlabState* st = (SlabState*)priv_base;
+    st->pub_retired_generations++;
+    st->pub_retired_bytes += size;
+    if (dedicated_pages && (addr & 4095ULL) == 0) {
+        size_t page_len = (size + 4095ULL) & ~4095ULL;
+        if (addr + page_len >= addr && addr + page_len <= pub_end) {
+            leap_allocator_pub_release_pages(addr, page_len);
+        }
+    }
+}
+
+size_t leap_allocator_pub_retired_generations(void) {
+    if (priv_base == 0) return 0;
+    return ((SlabState*)priv_base)->pub_retired_generations;
+}
+
+size_t leap_allocator_pub_retired_bytes(void) {
+    if (priv_base == 0) return 0;
+    return ((SlabState*)priv_base)->pub_retired_bytes;
 }
 
 // Unmap dead zygote stack frames below the current stack pointer before `fork()` so forked lanes

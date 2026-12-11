@@ -50,6 +50,9 @@ unsafe extern "C" {
     safe fn leap_allocator_publish_epoch() -> u64;
     safe fn leap_allocator_pub_alloc_pages(size: usize) -> *mut u8;
     safe fn leap_allocator_pub_release_pages(addr: usize, size: usize);
+    safe fn leap_allocator_retire_published(addr: usize, size: usize, dedicated_pages: bool);
+    safe fn leap_allocator_pub_retired_generations() -> usize;
+    safe fn leap_allocator_pub_retired_bytes() -> usize;
     safe fn leap_allocator_pub_swap_owner(owner: u8) -> u16;
     safe fn leap_allocator_pub_or_kind(kind_flag: u8) -> u16;
     safe fn leap_allocator_pub_restore_owner(prev: u16);
@@ -301,6 +304,39 @@ pub fn pub_alloc_pages(size: usize) -> *mut u8 {
 /// them from write-watch tracking first. Existing forked lanes retain their own mappings.
 pub fn pub_release_pages(ptr: *const u8, size: usize) {
     leap_allocator_pub_release_pages(ptr as usize, size);
+}
+
+/// Retire a superseded published generation (`addr`, `len` bytes) after removing it from current
+/// lookup (plan.md §4). Preserves storage reachable by older snapshots and live readers; when
+/// `dedicated_pages` is true for a page-aligned exclusive range unreachable from all zygote roots,
+/// immediately releases its physical pages back to the OS.
+#[inline(always)]
+pub fn retire_published_generation(addr: usize, len: usize, dedicated_pages: bool) {
+    if zygote_routing() && len > 0 {
+        leap_allocator_retire_published(addr, len, dedicated_pages);
+    }
+}
+
+/// Convenience wrapper for retiring a superseded published value `T`.
+#[inline(always)]
+pub fn retire_published<T>(ptr: *const T, dedicated_pages: bool) {
+    retire_published_generation(ptr as usize, std::mem::size_of::<T>(), dedicated_pages);
+}
+
+/// Convenience wrapper for retiring a superseded published slice `&[T]`.
+#[inline(always)]
+pub fn retire_published_slice<T>(slice: &[T], dedicated_pages: bool) {
+    retire_published_generation(slice.as_ptr() as usize, std::mem::size_of_val(slice), dedicated_pages);
+}
+
+/// Number of superseded published generations retired so far in this zygote.
+pub fn pub_retired_generations() -> usize {
+    leap_allocator_pub_retired_generations()
+}
+
+/// Cumulative bytes of superseded published generations retired so far in this zygote.
+pub fn pub_retired_bytes() -> usize {
+    leap_allocator_pub_retired_bytes()
 }
 
 /// Owner scope IDs for `LEAP_PUB_CENSUS` attribution (`0 = unknown` is tracked explicitly).

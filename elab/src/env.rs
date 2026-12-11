@@ -719,22 +719,43 @@ impl ArtifactTable {
                         for (&k, &v) in &old_m {
                             merged.insert(k, v);
                         }
-                        for top in to_merge {
+                        for &top in &to_merge {
                             for (&k, &v) in top {
                                 merged.entry(k).or_insert(v);
                             }
                         }
+                        let old_m_ptr = old_m.iter().next().map_or(0, |(k, _)| k as *const crate::artifact::Hash as usize);
+                        let old_m_bytes = old_m.capacity() * std::mem::size_of::<(crate::artifact::Hash, u32)>();
                         std::mem::forget(old_m);
                         fresh_layers.push(Box::leak(Box::new(merged)));
+                        if old_m_ptr != 0 {
+                            crate::shared::retire_published_generation(old_m_ptr, old_m_bytes, false);
+                        }
+                        for top in to_merge {
+                            crate::shared::retire_published_generation(
+                                top as *const rustc_hash::FxHashMap<crate::artifact::Hash, u32> as usize,
+                                std::mem::size_of::<rustc_hash::FxHashMap<crate::artifact::Hash, u32>>()
+                                    + top.capacity() * std::mem::size_of::<(crate::artifact::Hash, u32)>(),
+                                false,
+                            );
+                        }
                     } else {
                         fresh_layers.push(Box::leak(Box::new(old_m)));
                     }
                     let old_layers = std::mem::replace(&mut self.pub_by_hash, fresh_layers);
+                    let old_layers_ptr = old_layers.as_ptr() as usize;
+                    let old_layers_bytes = old_layers.capacity() * std::mem::size_of::<&'static rustc_hash::FxHashMap<crate::artifact::Hash, u32>>();
                     std::mem::forget(old_layers);
+                    crate::shared::retire_published_generation(old_layers_ptr, old_layers_bytes, false);
                 } else if self.by_hash.capacity() > 0 {
                     let fresh = self.by_hash.clone();
                     let old = std::mem::replace(&mut self.by_hash, fresh);
+                    let old_ptr = old.iter().next().map_or(0, |(k, _)| k as *const crate::artifact::Hash as usize);
+                    let old_bytes = old.capacity() * std::mem::size_of::<(crate::artifact::Hash, u32)>();
                     std::mem::forget(old);
+                    if old_ptr != 0 {
+                        crate::shared::retire_published_generation(old_ptr, old_bytes, false);
+                    }
                 }
                 self.epoch = cur;
             }

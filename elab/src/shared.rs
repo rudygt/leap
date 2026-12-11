@@ -2,6 +2,8 @@
 use std::{ops::{Deref, DerefMut}, rc::Rc};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub use leap_sys::allocator::{retire_published, retire_published_generation, retire_published_slice};
+
 static ZYGOTE_MODE: AtomicBool = AtomicBool::new(false);
 
 /// Mark whether the current process is the post-base zygote (between `Zygote::freeze_base` and
@@ -417,6 +419,7 @@ impl<T: Clone + 'static> DerefMut for Shared<T> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut T {
         if let Self::Frozen(r) = self {
+            let old_ptr = *r as *const T;
             *self = if in_zygote_mode() {
                 let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
                 let _kind = leap_sys::allocator::zygote_routing().then(|| leap_sys::allocator::enter_pub_kind(leap_sys::allocator::PUB_KIND_THAW));
@@ -428,6 +431,7 @@ impl<T: Clone + 'static> DerefMut for Shared<T> {
                         eprintln!("[pub-shared-thaw] {} +{:.2} MiB", std::any::type_name::<T>(), (p1 - p0) as f64 / (1024.0 * 1024.0));
                     }
                 }
+                retire_published(old_ptr, false);
                 Self::Zygote(b, leap_sys::allocator::publish_epoch())
             } else {
                 Self::Live(Rc::new((*r).clone()))
@@ -450,7 +454,9 @@ impl<T: Clone + 'static> DerefMut for Shared<T> {
                             }
                         }
                         let old = std::mem::replace(b, fresh);
+                        let old_ptr = &*old as *const T;
                         std::mem::forget(old);
+                        retire_published(old_ptr, false);
                         *ep = cur;
                     }
                 }
@@ -942,31 +948,55 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: 'static> LaneMap<K, V> {
                     let old_own = std::mem::take(&mut self.own);
                     let mut fresh_layers = self.pub_layers.clone();
                     if fresh_layers.last().is_some_and(|top| top.len() <= old_own.len()) {
-                        let mut to_merge = Vec::new();
+                        let mut to_merge = {
+                            let _priv = leap_sys::allocator::enter_zygote_private();
+                            Vec::new()
+                        };
                         let mut total = old_own.len();
                         while let Some(&top) = fresh_layers.last()
                             && top.len() <= total
                         {
                             fresh_layers.pop();
                             total += top.len();
+                            let _priv = leap_sys::allocator::enter_zygote_private();
                             to_merge.push(top);
                         }
                         let mut merged = rustc_hash::FxHashMap::with_capacity_and_hasher(total, Default::default());
                         for (k, v) in &old_own {
                             merged.insert(k.clone(), v.clone_frozen());
                         }
-                        for top in to_merge {
+                        for &top in &to_merge {
                             for (k, v) in top {
                                 merged.entry(k.clone()).or_insert_with(|| v.clone_frozen());
                             }
                         }
+                        let old_own_ptr = old_own.iter().next().map_or(0, |(k, _)| k as *const K as usize);
+                        let old_own_cap = old_own.capacity();
                         std::mem::forget(old_own);
                         fresh_layers.push(Box::leak(Box::new(merged)));
+                        if old_own_ptr != 0 {
+                            retire_published_generation(
+                                old_own_ptr,
+                                old_own_cap * std::mem::size_of::<(K, LaneVal<V>)>(),
+                                false,
+                            );
+                        }
+                        for top in to_merge {
+                            retire_published_generation(
+                                top as *const rustc_hash::FxHashMap<K, LaneVal<V>> as usize,
+                                std::mem::size_of::<rustc_hash::FxHashMap<K, LaneVal<V>>>()
+                                    + top.capacity() * std::mem::size_of::<(K, LaneVal<V>)>(),
+                                false,
+                            );
+                        }
                     } else {
                         fresh_layers.push(Box::leak(Box::new(old_own)));
                     }
                     let old_layers = std::mem::replace(&mut self.pub_layers, fresh_layers);
+                    let old_layers_ptr = old_layers.as_ptr() as usize;
+                    let old_layers_bytes = old_layers.capacity() * std::mem::size_of::<&'static rustc_hash::FxHashMap<K, LaneVal<V>>>();
                     std::mem::forget(old_layers);
+                    retire_published_generation(old_layers_ptr, old_layers_bytes, false);
                 } else if self.own.capacity() > 0 {
                     let _shared = leap_sys::allocator::enter_zygote_shared();
                     let fresh = if self.own.is_empty() {
@@ -1221,12 +1251,26 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
                 for (k, v) in old_ref.iter() {
                     merged.insert(k.clone(), v.clone());
                 }
-                for top in to_merge {
+                for &top in &to_merge {
                     for (k, v) in top.iter() {
                         merged.entry(k.clone()).or_insert_with(|| v.clone());
                     }
                 }
                 layers.push(Box::leak(Box::new(merged)));
+                retire_published_generation(
+                    old_ref as *const rustc_hash::FxHashMap<K, Option<V>> as usize,
+                    std::mem::size_of::<rustc_hash::FxHashMap<K, Option<V>>>()
+                        + old_ref.capacity() * std::mem::size_of::<(K, Option<V>)>(),
+                    false,
+                );
+                for top in to_merge {
+                    retire_published_generation(
+                        top as *const rustc_hash::FxHashMap<K, Option<V>> as usize,
+                        std::mem::size_of::<rustc_hash::FxHashMap<K, Option<V>>>()
+                            + top.capacity() * std::mem::size_of::<(K, Option<V>)>(),
+                        false,
+                    );
+                }
             } else {
                 layers.push(old_ref);
             }
@@ -2031,12 +2075,26 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
                 for (k, v) in old_ref.iter() {
                     merged.insert(k.clone(), v.clone());
                 }
-                for top in to_merge {
+                for &top in &to_merge {
                     for (k, v) in top.iter() {
                         merged.entry(k.clone()).or_insert_with(|| v.clone());
                     }
                 }
                 layers.push(Box::leak(Box::new(merged)));
+                retire_published_generation(
+                    old_ref as *const std::collections::HashMap<K, Option<V>, S> as usize,
+                    std::mem::size_of::<std::collections::HashMap<K, Option<V>, S>>()
+                        + old_ref.capacity() * std::mem::size_of::<(K, Option<V>)>(),
+                    false,
+                );
+                for top in to_merge {
+                    retire_published_generation(
+                        top as *const std::collections::HashMap<K, Option<V>, S> as usize,
+                        std::mem::size_of::<std::collections::HashMap<K, Option<V>, S>>()
+                            + top.capacity() * std::mem::size_of::<(K, Option<V>)>(),
+                        false,
+                    );
+                }
             } else {
                 layers.push(old_ref);
             }

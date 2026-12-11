@@ -179,19 +179,23 @@ impl Names {
                 let _shared = leap_sys::allocator::enter_zygote_shared();
                 {
                     let mut m = self.map.borrow_mut();
-                    if m.len() >= 1024 {
+                    if m.len() >= 128 {
                         let old_m = std::mem::take(&mut *m);
                         let mut layers = self.pub_maps.borrow_mut();
                         let mut fresh_layers = layers.clone();
                         let nodes = &self.nodes;
                         if fresh_layers.last().is_some_and(|top| top.len() <= old_m.len()) {
-                            let mut to_merge = Vec::new();
+                            let mut to_merge = {
+                                let _priv = leap_sys::allocator::enter_zygote_private();
+                                Vec::new()
+                            };
                             let mut total = old_m.len();
                             while let Some(&top) = fresh_layers.last()
                                 && top.len() <= total
                             {
                                 fresh_layers.pop();
                                 total += top.len();
+                                let _priv = leap_sys::allocator::enter_zygote_private();
                                 to_merge.push(top);
                             }
                             let mut merged = hashbrown::HashTable::with_capacity(total);
@@ -203,7 +207,7 @@ impl Names {
                                     part_hash(Name(xn.pre), xn.part())
                                 });
                             }
-                            for top in to_merge {
+                            for &top in &to_merge {
                                 for &id in top.iter() {
                                     let node = nodes[id.0 as usize];
                                     let h = part_hash(Name(node.pre), node.part());
@@ -213,34 +217,58 @@ impl Names {
                                     });
                                 }
                             }
+                            let old_m_ptr = old_m.iter().next().map_or(0, |k| k as *const Name as usize);
+                            let old_m_bytes = old_m.allocation_size();
                             std::mem::forget(old_m);
                             fresh_layers.push(Box::leak(Box::new(merged)));
+                            if old_m_ptr != 0 {
+                                crate::shared::retire_published_generation(old_m_ptr, old_m_bytes, false);
+                            }
+                            for top in to_merge {
+                                crate::shared::retire_published_generation(
+                                    top as *const hashbrown::HashTable<Name> as usize,
+                                    std::mem::size_of::<hashbrown::HashTable<Name>>() + top.allocation_size(),
+                                    false,
+                                );
+                            }
                         } else {
                             fresh_layers.push(Box::leak(Box::new(old_m)));
                         }
                         let old_layers = std::mem::replace(&mut *layers, fresh_layers);
+                        let old_layers_ptr = old_layers.as_ptr() as usize;
+                        let old_layers_bytes = old_layers.capacity() * std::mem::size_of::<&'static hashbrown::HashTable<Name>>();
                         std::mem::forget(old_layers);
+                        crate::shared::retire_published_generation(old_layers_ptr, old_layers_bytes, false);
                     } else if m.capacity() > 0 {
                         let fresh = m.clone();
                         let old = std::mem::replace(&mut *m, fresh);
+                        let old_ptr = old.iter().next().map_or(0, |k| k as *const Name as usize);
+                        let old_bytes = old.allocation_size();
                         std::mem::forget(old);
+                        if old_ptr != 0 {
+                            crate::shared::retire_published_generation(old_ptr, old_bytes, false);
+                        }
                     }
                 }
                 {
                     let mut m = self.str_map.borrow_mut();
-                    if m.len() >= 1024 {
+                    if m.len() >= 128 {
                         let old_m = std::mem::take(&mut *m);
                         let mut layers = self.pub_str_maps.borrow_mut();
                         let mut fresh_layers = layers.clone();
                         let syms = &self.syms;
                         if fresh_layers.last().is_some_and(|top| top.len() <= old_m.len()) {
-                            let mut to_merge = Vec::new();
+                            let mut to_merge = {
+                                let _priv = leap_sys::allocator::enter_zygote_private();
+                                Vec::new()
+                            };
                             let mut total = old_m.len();
                             while let Some(&top) = fresh_layers.last()
                                 && top.len() <= total
                             {
                                 fresh_layers.pop();
                                 total += top.len();
+                                let _priv = leap_sys::allocator::enter_zygote_private();
                                 to_merge.push(top);
                             }
                             let mut merged = hashbrown::HashTable::with_capacity(total);
@@ -248,23 +276,43 @@ impl Names {
                                 let h = rustc_hash::FxBuildHasher.hash_one(syms.get(id));
                                 merged.insert_unique(h, id, |&x| rustc_hash::FxBuildHasher.hash_one(syms.get(x)));
                             }
-                            for top in to_merge {
+                            for &top in &to_merge {
                                 for &id in top.iter() {
                                     let h = rustc_hash::FxBuildHasher.hash_one(syms.get(id));
                                     merged.insert_unique(h, id, |&x| rustc_hash::FxBuildHasher.hash_one(syms.get(x)));
                                 }
                             }
+                            let old_m_ptr = old_m.iter().next().map_or(0, |k| k as *const u32 as usize);
+                            let old_m_bytes = old_m.allocation_size();
                             std::mem::forget(old_m);
                             fresh_layers.push(Box::leak(Box::new(merged)));
+                            if old_m_ptr != 0 {
+                                crate::shared::retire_published_generation(old_m_ptr, old_m_bytes, false);
+                            }
+                            for top in to_merge {
+                                crate::shared::retire_published_generation(
+                                    top as *const hashbrown::HashTable<u32> as usize,
+                                    std::mem::size_of::<hashbrown::HashTable<u32>>() + top.allocation_size(),
+                                    false,
+                                );
+                            }
                         } else {
                             fresh_layers.push(Box::leak(Box::new(old_m)));
                         }
                         let old_layers = std::mem::replace(&mut *layers, fresh_layers);
+                        let old_layers_ptr = old_layers.as_ptr() as usize;
+                        let old_layers_bytes = old_layers.capacity() * std::mem::size_of::<&'static hashbrown::HashTable<u32>>();
                         std::mem::forget(old_layers);
+                        crate::shared::retire_published_generation(old_layers_ptr, old_layers_bytes, false);
                     } else if m.capacity() > 0 {
                         let fresh = m.clone();
                         let old = std::mem::replace(&mut *m, fresh);
+                        let old_ptr = old.iter().next().map_or(0, |k| k as *const u32 as usize);
+                        let old_bytes = old.allocation_size();
                         std::mem::forget(old);
+                        if old_ptr != 0 {
+                            crate::shared::retire_published_generation(old_ptr, old_bytes, false);
+                        }
                     }
                 }
                 {

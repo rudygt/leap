@@ -446,7 +446,8 @@ impl IrOwners {
             Some(v) if v == id.0 => {}
             Some(v) if v < IR_OWNER_MULTI_TAG => self.set_list(key, Box::new([ModuleId(v), id])),
             Some(v) => {
-                let list = self.decode(v).as_slice();
+                let decoded = self.decode(v);
+                let list = decoded.as_slice();
                 if !list.contains(&id) {
                     let owners = list.iter().copied().chain([id]).collect();
                     self.set_list(key, owners);
