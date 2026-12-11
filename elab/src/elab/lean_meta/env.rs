@@ -2644,11 +2644,14 @@ fn imported_module_cached<C: Core>(
         Src::Image(i) => rt.host.im.module_name(i as usize).to_owned().erase(),
         Src::Build(n, _) => super::syntax::lean_name_owned(&mut rt.host, n).erase(),
     };
-    let import = import_obj(name, import_all, exported, meta);
-    let mut e = Obj::ctor(0, [import], 2);
-    e.set_scalar_field::<u8>(1, 0, phases as u8);
-    e.set_scalar_field::<u8>(1, 1, has_data as u8);
-    let e = e.persist();
+    let e = {
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        let import = import_obj(name, import_all, exported, meta);
+        let mut e = Obj::ctor(0, [import], 2);
+        e.set_scalar_field::<u8>(1, 0, phases as u8);
+        e.set_scalar_field::<u8>(1, 1, has_data as u8);
+        e.persist()
+    };
     rt.host.exts.imported_modules.insert((native, flags), e);
     e
 }
@@ -2771,11 +2774,14 @@ fn build_module_data<C: Core>(rt: &mut Rt<H<C>>, m: Name, private: bool) -> R<St
         return Ok(d.clone());
     }
     let is_module = rt.elab().m.module_is_module(m).expect("a build module's isModule flag");
-    let empty = || empty_array().to_owned();
-    // `ModuleData`: imports, constNames, constants, extraConstNames, entries (all materialized lazily); isModule.
-    let mut root = Obj::ctor(0, [empty(), empty(), empty(), empty(), empty()], 1);
-    root.set_scalar_field::<u8>(5, 0, is_module as u8);
-    let d = State::of(module_data_external(rt, ModuleDataSource::Build(m), private, root.persist()));
+    let d = {
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        let empty = || empty_array().to_owned();
+        // `ModuleData`: imports, constNames, constants, extraConstNames, entries (all materialized lazily); isModule.
+        let mut root = Obj::ctor(0, [empty(), empty(), empty(), empty(), empty()], 1);
+        root.set_scalar_field::<u8>(5, 0, is_module as u8);
+        State::of(module_data_external(rt, ModuleDataSource::Build(m), private, root.persist()))
+    };
     rt.host.exts.build_data.insert((m.0, private), d.clone());
     // A module Lake precompiles runs from its native code in its importers; skip loading Section::Ir otherwise.
     let text = rt.elab().m.st_ref().names.display(m);
@@ -3093,6 +3099,7 @@ fn indexed_info<C: Core>(h: &mut H<C>, i: usize, axiom: bool) -> State {
         }
         None => {
             let c = h.elab_ref().m.materialize(Resolved::Indexed { i, axiom }).clone();
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             encode_constant_info(h, &c)
         }
     };
@@ -7959,12 +7966,24 @@ fn scoped_state<C: Core>(rt: &mut Rt<H<C>>, p: Ref<'_>, descr: Ref<'_>, ctx: Ref
                 if !in_lane && is_keyed_decode && realize::is_certified(rt, alpha) {
                     decoded.borrow().lasting();
                     if let Ok(published) = realize::imported_state(rt, decoded.borrow(), Ref::scalar(0)) {
-                        published.borrow().lasting();
-                        rt.host.exts.cached_keyed_decodes.insert((i, alpha.addr()), State::from(published.clone()));
-                        if pure {
-                            epoch = lean_rt::obj::impure_epoch();
+                        let copied = if leap_sys::allocator::zygote_routing() {
+                            lean_rt::obj::copy_priv_to_shared(published.borrow())
+                        } else {
+                            Some(published.clone())
+                        };
+                        if let Some(published) = copied {
+                            published.borrow().lasting();
+                            rt.host.exts.cached_keyed_decodes.insert((i, alpha.addr()), State::from(published.clone()));
+                            if pure {
+                                epoch = lean_rt::obj::impure_epoch();
+                            }
+                            published
+                        } else {
+                            if pure {
+                                epoch = lean_rt::obj::impure_epoch();
+                            }
+                            published
                         }
-                        published
                     } else {
                         if pure {
                             if !realize::is_immutable_graph(rt, decoded.borrow()) {
@@ -8202,7 +8221,19 @@ fn build_state<C: Core>(rt: &mut Rt<H<C>>, ext: Ref<'_>) -> R<ImportState> {
             let add = p.ref_handle().field(2).to_owned();
             let empty = Persistent::empty_array().get().to_owned();
             let out = rt.apply_obj(add, [empty, ctx, Obj::scalar(0)])?;
-            let st = State::from(est_value_obj(rt, out, &format!("the state of {name}"))?);
+            let st_obj = est_value_obj(rt, out, &format!("the state of {name}"))?;
+            let st_obj = if leap_sys::allocator::zygote_routing() {
+                match lean_rt::obj::copy_priv_to_shared(st_obj.borrow()) {
+                    Some(copied) => copied,
+                    None => {
+                        let st = State::from(st_obj);
+                        return Ok(ImportState { entries: Some(State::of(empty_array())), payload: st, scoped_layer: None, previous: None, pure: false });
+                    }
+                }
+            } else {
+                st_obj
+            };
+            let st = State::from(st_obj);
             if !rt.host.exts.lane_mode && !crate::build::recovery::in_lane() {
                 st.ref_handle().lasting();
             }
@@ -9942,6 +9973,7 @@ fn prepopulate_build_header_entries<C: Core>(rt: &mut Rt<H<C>>, module: &str, id
         }
     }
     if !super::precompiled::is_precompiled(module) {
+        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
         let empty = || empty_array().to_owned();
         for private in [false, true] {
             if rt.host.exts.build_data.get(&(native.0, private)).is_none() {

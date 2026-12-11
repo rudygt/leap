@@ -3435,7 +3435,7 @@ impl<H: Host> Rt<H> {
         if ret_obj && v != 0 && v & 1 == 0 {
             // SAFETY: the constant's non-scalar object value, owned until marked persistent below.
             let obj = unsafe { Obj::from_word(v) };
-            let obj = if routing && leap_sys::allocator::is_priv_ptr(obj.borrow().addr() as *const u8) {
+            let obj = if routing && !obj.borrow().is_persistent() {
                 match crate::obj::copy_priv_to_shared(obj.borrow()) {
                     Some(copied) => {
                         drop(obj);
@@ -3463,6 +3463,21 @@ impl<H: Host> Rt<H> {
             } else {
                 obj
             };
+            if routing {
+                let (plo, phi) = leap_sys::allocator::private_arena();
+                if plo < phi {
+                    let mut visited = {
+                        let _priv = leap_sys::allocator::enter_zygote_private();
+                        rustc_hash::FxHashSet::default()
+                    };
+                    if let Err((bad, label)) = crate::obj::check_graph_outside_range(&[obj.borrow()], plo, phi, &mut visited) {
+                        panic!(
+                            "compute_constant({}) reachable {label} {bad:#x} in priv_arena [{plo:#x}, {phi:#x}) (use_priv={use_priv})",
+                            self.fns[f as usize].name.to_string(),
+                        );
+                    }
+                }
+            }
             obj.mark_persistent();
             let touched_impure = crate::obj::impure_epoch() != impure_before;
             if touched_impure && !crate::obj::global_has_impure() && !H::check_global_constant(self, obj.borrow()) {

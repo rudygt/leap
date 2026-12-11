@@ -5772,24 +5772,36 @@ impl ExternalEntry {
 /// private arena into `pub_arena`, preserving DAG sharing via `memo`. Returns `None` if `r`
 /// contains an object tag whose payload cannot be safely cloned into `pub_arena`.
 pub fn copy_priv_to_shared(r: Ref<'_>) -> Option<Obj> {
-    if r.is_scalar() || !leap_sys::allocator::is_priv_ptr(r.addr() as *const u8) {
+    if r.is_scalar() || r.is_persistent() {
+        return Some(r.to_owned());
+    }
+    let mut imm = SpanLookup::new();
+    if imm.is_immutable(r.addr()) {
         return Some(r.to_owned());
     }
     let mut memo = {
         let _priv = leap_sys::allocator::enter_zygote_private();
         rustc_hash::FxHashMap::default()
     };
-    copy_priv_to_shared_rec(r, &mut memo)
+    copy_priv_to_shared_rec(r, &mut memo, &mut imm)
 }
 
-fn copy_priv_to_shared_rec(r: Ref<'_>, memo: &mut rustc_hash::FxHashMap<usize, Obj>) -> Option<Obj> {
-    if r.is_scalar() || !leap_sys::allocator::is_priv_ptr(r.addr() as *const u8) {
+fn copy_priv_to_shared_rec(
+    r: Ref<'_>,
+    memo: &mut rustc_hash::FxHashMap<usize, Obj>,
+    imm: &mut SpanLookup<'_>,
+) -> Option<Obj> {
+    if r.is_scalar() || r.is_persistent() {
         return Some(r.to_owned());
     }
     let addr = r.addr();
+    if addr == 0 || imm.is_immutable(addr) {
+        return Some(r.to_owned());
+    }
     if let Some(existing) = memo.get(&addr) {
         return Some(existing.clone());
     }
+    let in_priv = leap_sys::allocator::is_priv_ptr(addr as *const u8);
     let copied = match r.tag() {
         t if t <= MAX_CTOR_TAG => {
             let n = r.num_objs();
@@ -5797,16 +5809,26 @@ fn copy_priv_to_shared_rec(r: Ref<'_>, memo: &mut rustc_hash::FxHashMap<usize, O
                 let _priv = leap_sys::allocator::enter_zygote_private();
                 Vec::with_capacity(n)
             };
+            let mut changed = in_priv;
             for i in 0..n {
-                fields.push(copy_priv_to_shared_rec(r.field(i), memo)?);
+                let child = r.field(i);
+                let c = copy_priv_to_shared_rec(child, memo, imm)?;
+                if c.borrow().addr() != child.addr() {
+                    changed = true;
+                }
+                fields.push(c);
             }
-            let scalars = r.scalars();
-            let _shared = leap_sys::allocator::enter_zygote_shared();
-            let mut o = Obj::ctor_of(t, fields.into_iter(), scalars.len());
-            for (i, &b) in scalars.iter().enumerate() {
-                o.set_scalar_field(n, i, b);
+            if !changed {
+                r.to_owned()
+            } else {
+                let scalars = r.scalars();
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                let mut o = Obj::ctor_of(t, fields.into_iter(), scalars.len());
+                for (i, &b) in scalars.iter().enumerate() {
+                    o.set_scalar_field(n, i, b);
+                }
+                o
             }
-            o
         }
         ARRAY => {
             let n = r.array_size();
@@ -5814,16 +5836,30 @@ fn copy_priv_to_shared_rec(r: Ref<'_>, memo: &mut rustc_hash::FxHashMap<usize, O
                 let _priv = leap_sys::allocator::enter_zygote_private();
                 Vec::with_capacity(n)
             };
+            let mut changed = in_priv;
             for i in 0..n {
-                items.push(copy_priv_to_shared_rec(r.array_get(i), memo)?);
+                let child = r.array_get(i);
+                let c = copy_priv_to_shared_rec(child, memo, imm)?;
+                if c.borrow().addr() != child.addr() {
+                    changed = true;
+                }
+                items.push(c);
             }
-            let _shared = leap_sys::allocator::enter_zygote_shared();
-            Obj::array(items.into_iter())
+            if !changed {
+                r.to_owned()
+            } else {
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                Obj::array(items.into_iter())
+            }
         }
         STRING => {
-            let s = std::str::from_utf8(r.bytes()).ok()?;
-            let _shared = leap_sys::allocator::enter_zygote_shared();
-            Obj::string(s)
+            if !in_priv {
+                r.to_owned()
+            } else {
+                let s = std::str::from_utf8(r.bytes()).ok()?;
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                Obj::string(s)
+            }
         }
         CLOSURE => {
             let (fun, arity, args) = r.closure_args()?;
@@ -5831,11 +5867,20 @@ fn copy_priv_to_shared_rec(r: Ref<'_>, memo: &mut rustc_hash::FxHashMap<usize, O
                 let _priv = leap_sys::allocator::enter_zygote_private();
                 Vec::with_capacity(args.len())
             };
+            let mut changed = in_priv;
             for &a in args {
-                fixed.push(copy_priv_to_shared_rec(a, memo)?);
+                let c = copy_priv_to_shared_rec(a, memo, imm)?;
+                if c.borrow().addr() != a.addr() {
+                    changed = true;
+                }
+                fixed.push(c);
             }
-            let _shared = leap_sys::allocator::enter_zygote_shared();
-            Obj::closure_of(fun, arity, fixed)
+            if !changed {
+                r.to_owned()
+            } else {
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                Obj::closure_of(fun, arity, fixed)
+            }
         }
         MPZ => {
             let n = r.big_number()?;
@@ -5843,35 +5888,48 @@ fn copy_priv_to_shared_rec(r: Ref<'_>, memo: &mut rustc_hash::FxHashMap<usize, O
             Obj::big_int(n)
         }
         SCALAR_ARRAY => {
-            let (esize, bytes) = r.scalar_array();
-            let _shared = leap_sys::allocator::enter_zygote_shared();
-            match esize {
-                1 => Obj::<crate::containers::ScalarArray<u8>>::of_slice(bytes).erase(),
-                8 => {
-                    let vals: Vec<f64> = {
-                        let _priv = leap_sys::allocator::enter_zygote_private();
-                        bytes.chunks_exact(8)
-                            .map(|c| f64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
-                            .collect()
-                    };
-                    Obj::<crate::containers::ScalarArray<f64>>::of_slice(&vals).erase()
+            if !in_priv {
+                r.to_owned()
+            } else {
+                let (esize, bytes) = r.scalar_array();
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                match esize {
+                    1 => Obj::<crate::containers::ScalarArray<u8>>::of_slice(bytes).erase(),
+                    8 => {
+                        let vals: Vec<f64> = {
+                            let _priv = leap_sys::allocator::enter_zygote_private();
+                            bytes.chunks_exact(8)
+                                .map(|c| f64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                                .collect()
+                        };
+                        Obj::<crate::containers::ScalarArray<f64>>::of_slice(&vals).erase()
+                    }
+                    _ => return None,
                 }
-                _ => return None,
             }
         }
         THUNK => {
             if let Some(val_r) = r.thunk_value_ref() {
-                let val = copy_priv_to_shared_rec(val_r, memo)?;
-                let _shared = leap_sys::allocator::enter_zygote_shared();
-                Obj::new_cell_in(THUNK, val, Obj::scalar(0), 0)
+                let val = copy_priv_to_shared_rec(val_r, memo, imm)?;
+                if !in_priv && val.borrow().addr() == val_r.addr() {
+                    r.to_owned()
+                } else {
+                    let _shared = leap_sys::allocator::enter_zygote_shared();
+                    Obj::new_cell_in(THUNK, val, Obj::scalar(0), 0)
+                }
             } else {
                 let fun_raw = r.cell_fun_atomic().load(Ordering::Acquire);
                 if fun_raw.is_null() {
                     return None;
                 }
-                let fun = copy_priv_to_shared_rec(Ref(fun_raw, std::marker::PhantomData), memo)?;
-                let _shared = leap_sys::allocator::enter_zygote_shared();
-                Obj::new_cell_in(THUNK, Obj::scalar(0), fun, 0)
+                let fun_r = Ref(fun_raw, std::marker::PhantomData);
+                let fun = copy_priv_to_shared_rec(fun_r, memo, imm)?;
+                if !in_priv && fun.borrow().addr() == fun_r.addr() {
+                    r.to_owned()
+                } else {
+                    let _shared = leap_sys::allocator::enter_zygote_shared();
+                    Obj::new_cell_in(THUNK, Obj::scalar(0), fun, 0)
+                }
             }
         }
         REF => {
@@ -5879,22 +5937,43 @@ fn copy_priv_to_shared_rec(r: Ref<'_>, memo: &mut rustc_hash::FxHashMap<usize, O
             let val = if val_raw.is_null() {
                 Obj::scalar(0)
             } else {
-                copy_priv_to_shared_rec(Ref(val_raw, std::marker::PhantomData), memo)?
+                copy_priv_to_shared_rec(Ref(val_raw, std::marker::PhantomData), memo, imm)?
             };
-            let _shared = leap_sys::allocator::enter_zygote_shared();
-            Obj::new_cell_in(REF, val, Obj::scalar(0), 0)
+            if !in_priv && (val_raw.is_null() || val.borrow().addr() == val_raw as usize) {
+                r.to_owned()
+            } else {
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                Obj::new_cell_in(REF, val, Obj::scalar(0), 0)
+            }
         }
         EXTERNAL => {
             let h = r.header()?;
-            if h.other != 0 {
-                return None;
+            if !in_priv {
+                if let Some((_, data)) = r.external_word()
+                    && leap_sys::allocator::is_priv_ptr(data as *const u8)
+                {
+                    return None;
+                }
+                for i in 0..4 {
+                    if let Some(f) = r.external_field(i) {
+                        let c = copy_priv_to_shared_rec(f, memo, imm)?;
+                        if c.borrow().addr() != f.addr() {
+                            return None;
+                        }
+                    }
+                }
+                r.to_owned()
+            } else {
+                if h.other != 0 {
+                    return None;
+                }
+                let (kind, data) = r.external_word()?;
+                if leap_sys::allocator::is_priv_ptr(data as *const u8) {
+                    return None;
+                }
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                Obj::external_word(kind, data)
             }
-            let (kind, data) = r.external_word()?;
-            if leap_sys::allocator::is_priv_ptr(data as *const u8) {
-                return None;
-            }
-            let _shared = leap_sys::allocator::enter_zygote_shared();
-            Obj::external_word(kind, data)
         }
         _ => return None,
     };
