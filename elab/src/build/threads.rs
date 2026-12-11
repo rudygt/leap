@@ -24,6 +24,7 @@ pub(super) struct Sealed {
 
 /// The publisher's side of a dispatch, right before the seal that makes what it captures part of the generation.
 pub(super) fn capture(publisher: &Publisher, cx: &mut Cx, held: &Held) -> Sealed {
+    let _shared = leap_sys::allocator::enter_zygote_shared();
     let runtime = crate::elab::lean_meta::seal_runtime(publisher, &mut cx.e);
     Sealed {
         cx: publisher.snapshot(&*cx),
