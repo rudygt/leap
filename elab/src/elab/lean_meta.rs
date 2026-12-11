@@ -917,6 +917,25 @@ thread_local! {
     /// `TERM_ELAB_KINDS`'s answers by kind, until the set changes.
     static TERM_ELAB_KIND_CACHE: std::cell::RefCell<rustc_hash::FxHashMap<crate::name::Name, bool>> = std::cell::RefCell::new(Default::default());
     static TERM_ELAB_KINDS_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Publisher's last published `TERM_ELAB_KINDS` snapshot, reused while `(epoch, len)` is unchanged.
+    static SEALED_TERM_ELAB_CACHE: std::cell::Cell<Option<(u64, usize, &'static rustc_hash::FxHashSet<String>)>> =
+        const { std::cell::Cell::new(None) };
+    /// Read-only sealed `TERM_ELAB_KINDS` inherited by a module thread (checked before local additions).
+    static MODULE_TERM_ELAB_KINDS: std::cell::Cell<Option<&'static rustc_hash::FxHashSet<String>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Build-constant configuration published once into the process-shared heap for all module threads.
+static SEALED_BUILD_CONFIG: std::sync::OnceLock<BuildConfig> = std::sync::OnceLock::new();
+
+#[inline]
+fn has_term_elab_kind(kind: &str) -> bool {
+    if let Some(sealed) = MODULE_TERM_ELAB_KINDS.get()
+        && sealed.contains(kind)
+    {
+        return true;
+    }
+    TERM_ELAB_KINDS.with(|t| t.borrow().contains(kind))
 }
 
 /// Note a record of the current module's: a `[term_elab]` entry's syntax kind, whose elaborators run before the
@@ -928,7 +947,7 @@ pub fn note_record(names: &crate::name::Names, r: &crate::record::Record) {
             let k = crate::record::name_json(names, *name);
             k.as_array().expect("a name").iter().map(|c| c.as_str().map_or_else(|| c.to_string(), |s| s.to_string())).collect::<Vec<_>>().join(".")
         };
-        let already = TERM_ELAB_KINDS.with(|t| t.borrow().contains(&kind));
+        let already = has_term_elab_kind(&kind);
         if !already {
             let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             if leap_sys::allocator::in_publish_mode() {
@@ -4646,10 +4665,21 @@ pub fn set_running_program() {
 /// Whether this process runs a program (`--run-main`): its Lean code runs outside any native frame.
 /// Whether this process is running a multi-module build large enough to amortize packed read-only VMA arenas.
 pub(crate) fn is_multi_module_build() -> bool {
-    !running_program() && BUILD_MODULES.with(|b| b.borrow().len() >= 16)
+    if running_program() { return false; }
+    if leap_sys::allocator::in_module_thread()
+        && let Some(cfg) = SEALED_BUILD_CONFIG.get()
+    {
+        return cfg.build_modules.len() >= 16;
+    }
+    BUILD_MODULES.with(|b| b.borrow().len() >= 16)
 }
 
 pub(super) fn running_program() -> bool {
+    if leap_sys::allocator::in_module_thread()
+        && let Some(cfg) = SEALED_BUILD_CONFIG.get()
+    {
+        return cfg.running_program;
+    }
     RUNNING_PROGRAM.get()
 }
 
@@ -4689,7 +4719,14 @@ fn artifact_image(module: &str) -> Option<lean_rt::images::Provided> {
     let built = toolchain.as_ref().and_then(|t| t.get(module).cloned());
     let complete = toolchain.as_ref().is_some_and(|t| t.contains_key("LeapMeta"));
     let is_leap_meta = module == "LeapMeta" || module.starts_with("LeapMeta.");
-    let d = match (DEPENDENCY_IMAGES.with(|d| d.borrow().get(module).cloned()), built) {
+    let dep = if leap_sys::allocator::in_module_thread()
+        && let Some(cfg) = SEALED_BUILD_CONFIG.get()
+    {
+        cfg.dependency_images.get(module).cloned()
+    } else {
+        DEPENDENCY_IMAGES.with(|d| d.borrow().get(module).cloned())
+    };
+    let d = match (dep, built) {
         (_, Some(t)) if is_leap_meta => t,
         (Some(d), Some(t)) if d.hash != t.hash => panic!("{module}: the dependency set's build ({}) is not the toolchain's ({})",
             crate::artifact::hex(&d.hash), crate::artifact::hex(&t.hash)),
@@ -4867,7 +4904,13 @@ fn runtime_search_path() -> Option<String> {
 /// type. A pair that differs stays unaliased (a call of the stock name is a missing function), and the load says so.
 fn alias_stock_names<C: Core>(rt: &mut Rt<MetaHost<C>>, path: &str) {
     if toolchain_set().is_none_or(|set| set.contains_key("LeapMeta")) { return; }
-    let pairs = TOOLCHAIN_RENAMES.with(|r| r.borrow().clone());
+    let pairs = if leap_sys::allocator::in_module_thread()
+        && let Some(cfg) = SEALED_BUILD_CONFIG.get()
+    {
+        cfg.toolchain_renames.clone()
+    } else {
+        TOOLCHAIN_RENAMES.with(|r| r.borrow().clone())
+    };
     if pairs.is_empty() { return; }
     let stock = path.split(':').find(|d| std::path::Path::new(d).join("Init.olean").exists())
         .unwrap_or_else(|| panic!("LEAP_LEAN_PATH {path} has no stock toolchain, whose IR checks the renamed names' calling conventions"));
@@ -4910,7 +4953,13 @@ fn alias_stock_names<C: Core>(rt: &mut Rt<MetaHost<C>>, path: &str) {
 /// Whether `module`'s image takes its IR from its artifact ([`artifact_image`]).
 /// Whether `module`'s image is made from an artifact of our own build ([`artifact_image`]).
 pub(self) fn artifact_module(module: &str) -> bool {
-    toolchain_set().is_some_and(|t| t.contains_key(module)) || DEPENDENCY_IMAGES.with(|d| d.borrow().contains_key(module))
+    if toolchain_set().is_some_and(|t| t.contains_key(module)) { return true; }
+    if leap_sys::allocator::in_module_thread()
+        && let Some(cfg) = SEALED_BUILD_CONFIG.get()
+    {
+        return cfg.dependency_images.contains_key(module);
+    }
+    DEPENDENCY_IMAGES.with(|d| d.borrow().contains_key(module))
 }
 
 pub(self) fn artifact_ir(module: &str) -> bool {
@@ -4921,6 +4970,11 @@ pub(self) fn artifact_ir(module: &str) -> bool {
 fn artifact_ir_hash(module: &str) -> Option<[u8; 32]> {
     if let Some(hash) = toolchain_set().and_then(|t| t.get(module).map(|d| d.hash)) { return Some(hash); }
     if toolchain_module(module) { return None; }
+    if leap_sys::allocator::in_module_thread()
+        && let Some(cfg) = SEALED_BUILD_CONFIG.get()
+    {
+        return cfg.dependency_images.get(module).map(|d| d.hash);
+    }
     DEPENDENCY_IMAGES.with(|d| d.borrow().get(module).map(|d| d.hash))
 }
 
@@ -4930,6 +4984,11 @@ pub fn add_build_module(name: &str) {
 }
 
 pub(self) fn is_build_module(name: &str) -> bool {
+    if leap_sys::allocator::in_module_thread()
+        && let Some(cfg) = SEALED_BUILD_CONFIG.get()
+    {
+        return cfg.build_modules.contains(name);
+    }
     BUILD_MODULES.with(|b| b.borrow().contains(name))
 }
 
@@ -4961,6 +5020,11 @@ pub fn in_file_build() -> bool {
     file_build()
 }
 fn file_build() -> bool {
+    if leap_sys::allocator::in_module_thread()
+        && let Some(cfg) = SEALED_BUILD_CONFIG.get()
+    {
+        return cfg.imports.is_some();
+    }
     IMPORTS.with(|i| i.borrow().is_some())
 }
 
@@ -7596,7 +7660,7 @@ impl<C: Core> Elab<C> {
             Some(b) => b,
             None => {
                 let kind = self.m.st_ref().names.display(k);
-                let b = TERM_ELAB_KINDS.with(|t| t.borrow().contains(&kind));
+                let b = has_term_elab_kind(&kind);
                 TERM_ELAB_KIND_CACHE.with(|c| c.borrow_mut().insert(k, b));
                 b
             }
@@ -7809,16 +7873,16 @@ mod region_header_cache_tests {
 
 /// The publisher's runtime, sealed: the shell it moves to a fresh page on its next epoch ([`rebox_for_epoch`]), for the
 /// module threads dispatched now; with the term elaborator kinds of the publisher's thread.
+#[derive(Clone, Copy)]
 pub(crate) struct SealedRuntime {
     shell: leap_sys::generation::Shell<Meta<crate::meta::Meta>>,
     heads: lean_rt::ir::SealedHeads,
-    term_elab_kinds: rustc_hash::FxHashSet<String>,
+    term_elab_kinds: &'static rustc_hash::FxHashSet<String>,
     record_revision: usize,
     log_epoch: usize,
-    config: BuildConfig,
 }
 
-/// The file build's configuration the publisher's thread holds in its thread-locals, which a module thread takes.
+/// The file build's constant configuration published once into the process-shared heap for module threads.
 struct BuildConfig {
     imports: Option<Vec<String>>,
     startup_roots: Option<Vec<String>>,
@@ -7826,11 +7890,11 @@ struct BuildConfig {
     build_modules: rustc_hash::FxHashSet<String>,
     toolchain_renames: Vec<(String, serde_json::Value, serde_json::Value)>,
     dependency_images: FxHashMap<String, DependencyImage>,
-    precompiled: (rustc_hash::FxHashSet<String>, FxHashMap<String, std::path::PathBuf>),
 }
 
 impl BuildConfig {
     fn of_thread() -> Self {
+        let _host = leap_sys::allocator::enter_process_heap();
         BuildConfig {
             imports: IMPORTS.with(|v| v.borrow().clone()),
             startup_roots: STARTUP_ROOTS.with(|v| v.borrow().clone()),
@@ -7838,23 +7902,30 @@ impl BuildConfig {
             build_modules: BUILD_MODULES.with(|v| v.borrow().clone()),
             toolchain_renames: TOOLCHAIN_RENAMES.with(|v| v.borrow().clone()),
             dependency_images: DEPENDENCY_IMAGES.with(|v| v.borrow().clone()),
-            precompiled: precompiled::config(),
         }
-    }
-
-    fn install(&self) {
-        IMPORTS.with(|v| *v.borrow_mut() = self.imports.clone());
-        STARTUP_ROOTS.with(|v| *v.borrow_mut() = self.startup_roots.clone());
-        RUNNING_PROGRAM.with(|v| v.set(self.running_program));
-        BUILD_MODULES.with(|v| *v.borrow_mut() = self.build_modules.clone());
-        TOOLCHAIN_RENAMES.with(|v| *v.borrow_mut() = self.toolchain_renames.clone());
-        DEPENDENCY_IMAGES.with(|v| *v.borrow_mut() = self.dependency_images.clone());
-        precompiled::set_precompiled(self.precompiled.0.iter().cloned());
-        precompiled::set_natives(self.precompiled.1.iter().map(|(m, f)| (m.clone(), f.clone())));
     }
 }
 
+fn seal_term_elab_kinds() -> &'static rustc_hash::FxHashSet<String> {
+    let epoch = TERM_ELAB_KINDS_EPOCH.get();
+    TERM_ELAB_KINDS.with(|m| {
+        let set = m.borrow();
+        let len = set.len();
+        if let Some((e, l, cached)) = SEALED_TERM_ELAB_CACHE.get()
+            && e == epoch
+            && l == len
+        {
+            return cached;
+        }
+        let published: &'static rustc_hash::FxHashSet<String> = Box::leak(Box::new(set.clone()));
+        SEALED_TERM_ELAB_CACHE.set(Some((epoch, len, published)));
+        published
+    })
+}
+
 pub(crate) fn seal_runtime(publisher: &leap_sys::generation::Publisher, e: &mut Elab<crate::meta::Meta>) -> SealedRuntime {
+    SEALED_BUILD_CONFIG.get_or_init(BuildConfig::of_thread);
+    precompiled::seal_config_once();
     let meta = Meta::<crate::meta::Meta>::enter(e).expect("the publisher's meta layer");
     RECORDS.with(|r| {
         for (m, log) in r.borrow().iter() {
@@ -7864,27 +7935,30 @@ pub(crate) fn seal_runtime(publisher: &leap_sys::generation::Publisher, e: &mut 
     SealedRuntime {
         shell: publisher.sealed(&*meta),
         heads: lean_rt::ir::seal_heads(publisher),
-        term_elab_kinds: TERM_ELAB_KINDS.with(|m| m.borrow().clone()),
+        term_elab_kinds: seal_term_elab_kinds(),
         record_revision: RECORD_REVISION.get(),
         log_epoch: LOG_EPOCH.get(),
-        config: BuildConfig::of_thread(),
     }
 }
 
-/// The calling module thread's runtime over the publisher's sealed one, installed for the thread until the lifetime is
-/// dropped; as a lane's after `layer_for_lane`.
-/// Release Lean objects held in thread-local caches before a module thread unmaps its `.oleap` slices.
+/// Release Lean objects held in thread-local caches before a module thread tears down.
 pub(crate) fn clear_module_tls() {
     lcnf::clear_module_tls();
     options::clear_module_tls();
 }
 
+/// The calling module thread's runtime over the publisher's sealed one, installed for the thread until the lifetime is
+/// dropped; as a lane's after `layer_for_lane`.
 pub(crate) fn install_module_runtime(sealed: &'static SealedRuntime) -> lend::WorkerRuntimeLifetime {
     lean_rt::ir::enter_module_heads(&sealed.heads);
-    sealed.config.install();
+    if let Some(cfg) = SEALED_BUILD_CONFIG.get() {
+        IMPORTS.with(|v| *v.borrow_mut() = cfg.imports.clone());
+        STARTUP_ROOTS.with(|v| *v.borrow_mut() = cfg.startup_roots.clone());
+    }
+    options::init_module_tls();
     RECORD_REVISION.set(sealed.record_revision);
     LOG_EPOCH.set(sealed.log_epoch);
-    TERM_ELAB_KINDS.with(|m| *m.borrow_mut() = sealed.term_elab_kinds.clone());
+    MODULE_TERM_ELAB_KINDS.set(Some(sealed.term_elab_kinds));
     let rt = &sealed.shell.get().rt;
     let meta = Meta { rt: Rt::view_at(rt, MetaHost::view(&rt.host)) };
     let lifetime = lend::install_worker_runtime(Box::new(meta));

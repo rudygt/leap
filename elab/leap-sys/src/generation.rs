@@ -205,6 +205,12 @@ impl<T: ?Sized + 'static> Snapshot<T> {
 mod tests {
     use super::*;
 
+    fn leaked_snapshot(generations: &Arc<Generations>, epoch: u64, values: &[u64]) -> Snapshot<[u64]> {
+        let sealed: &'static [u64] = Box::leak(values.to_vec().into_boxed_slice());
+        // SAFETY: `sealed` is a leaked immutable slice never written or freed after creation.
+        unsafe { Snapshot::new(generations.lease(epoch), sealed) }
+    }
+
     #[test]
     fn leases_pin_their_generation_until_the_last_is_dropped() {
         let generations = Generations::new();
@@ -224,9 +230,7 @@ mod tests {
     #[test]
     fn a_snapshot_crosses_threads_with_its_lease() {
         let generations = Generations::new();
-        let sealed: &'static [u64] = Box::leak(vec![1, 2, 3].into_boxed_slice());
-        // SAFETY: a leaked slice, written by no one.
-        let snapshot = unsafe { Snapshot::new(generations.lease(1), sealed) };
+        let snapshot = leaked_snapshot(&generations, 1, &[1, 2, 3]);
         let sum = std::thread::spawn(move || snapshot.view().iter().sum::<u64>()).join().unwrap();
         assert_eq!(sum, 6);
         assert_eq!(generations.leases(), 0, "the snapshot's lease ends with it");
@@ -237,11 +241,8 @@ mod tests {
         use std::sync::{Barrier, atomic::{AtomicBool, Ordering}};
 
         let generations = Generations::new();
-        let sealed_g1: &'static [u64] = Box::leak(vec![10, 20, 30].into_boxed_slice());
-        // SAFETY: leaked slice, never written after creation.
-        let reader_snap = unsafe { Snapshot::new(generations.lease(1), sealed_g1) };
-        // SAFETY: leaked slice, never written after creation.
-        let cancelled_snap = unsafe { Snapshot::new(generations.lease(2), sealed_g1) };
+        let reader_snap = leaked_snapshot(&generations, 1, &[10, 20, 30]);
+        let cancelled_snap = leaked_snapshot(&generations, 2, &[10, 20, 30]);
         assert_eq!(generations.leases(), 2);
 
         let started = Arc::new(Barrier::new(2));
@@ -286,11 +287,8 @@ mod tests {
         use std::sync::{Barrier, atomic::{AtomicBool, Ordering}};
 
         let generations = Generations::new();
-        let sealed: &'static [u64] = Box::leak(vec![7, 8, 9].into_boxed_slice());
-        // SAFETY: leaked slice, never written after creation.
-        let reader_snap = unsafe { Snapshot::new(generations.lease(1), sealed) };
-        // SAFETY: leaked slice, never written after creation.
-        let module_snap = unsafe { Snapshot::new(generations.lease(2), sealed) };
+        let reader_snap = leaked_snapshot(&generations, 1, &[7, 8, 9]);
+        let module_snap = leaked_snapshot(&generations, 2, &[7, 8, 9]);
 
         let started = Arc::new(Barrier::new(2));
         let proceed = Arc::new(Barrier::new(2));
@@ -345,11 +343,8 @@ mod tests {
         use std::sync::{Barrier, atomic::{AtomicBool, Ordering}};
 
         let generations = Generations::new();
-        let sealed: &'static [u64] = Box::leak(vec![3, 4, 5].into_boxed_slice());
-        // SAFETY: leaked slice, never written after creation.
-        let reader_snap = unsafe { Snapshot::new(generations.lease(1), sealed) };
-        // SAFETY: leaked slice, never written after creation.
-        let failing_snap = unsafe { Snapshot::new(generations.lease(2), sealed) };
+        let reader_snap = leaked_snapshot(&generations, 1, &[3, 4, 5]);
+        let failing_snap = leaked_snapshot(&generations, 2, &[3, 4, 5]);
 
         let started = Arc::new(Barrier::new(2));
         let proceed = Arc::new(Barrier::new(2));

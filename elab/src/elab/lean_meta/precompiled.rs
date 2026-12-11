@@ -28,13 +28,16 @@ thread_local! {
 /// completion rather than seeing an incomplete load, and allocated on the process heap.
 static NATIVES_LOADED: std::sync::OnceLock<std::sync::Mutex<FxHashSet<std::path::PathBuf>>> = std::sync::OnceLock::new();
 
-/// The shared library of the link inputs of each module's library (`moreLinkObjs`, `moreLinkLibs`, `extern_lib`s), which
-/// its native code links as Lake links them into the library's shared library: loaded, its symbols global, before the
-/// module's code.
-/// The modules Lake precompiles and their native files, as this thread has them: what a module thread takes from the
-/// publisher's.
-pub(crate) fn config() -> (FxHashSet<String>, rustc_hash::FxHashMap<String, std::path::PathBuf>) {
-    (PRECOMPILED.with(|p| p.borrow().clone()), NATIVES.with(|n| n.borrow().clone()))
+/// Build-constant precompiled module and link-input tables published once for module threads.
+static SEALED_CONFIG: std::sync::OnceLock<(FxHashSet<String>, rustc_hash::FxHashMap<String, std::path::PathBuf>)> =
+    std::sync::OnceLock::new();
+
+/// Publish the build's precompiled module and link-input tables once into the process-shared heap.
+pub(crate) fn seal_config_once() {
+    SEALED_CONFIG.get_or_init(|| {
+        let _host = leap_sys::allocator::enter_process_heap();
+        (PRECOMPILED.with(|p| p.borrow().clone()), NATIVES.with(|n| n.borrow().clone()))
+    });
 }
 
 pub fn set_natives(files: impl IntoIterator<Item = (String, std::path::PathBuf)>) {
@@ -46,7 +49,14 @@ pub fn set_natives(files: impl IntoIterator<Item = (String, std::path::PathBuf)>
 /// `@[export]` functions of the library's modules (lean-cvc5's `except_ok_u16`), which each module's exports library
 /// defines, and the library loads with its first precompiled module, possibly before the module that declares one.
 fn load_natives(module: &str) {
-    let Some(file) = NATIVES.with(|n| n.borrow().get(module).cloned()) else { return };
+    let file = if leap_sys::allocator::in_module_thread()
+        && let Some((_, natives)) = SEALED_CONFIG.get()
+    {
+        natives.get(module).cloned()
+    } else {
+        NATIVES.with(|n| n.borrow().get(module).cloned())
+    };
+    let Some(file) = file else { return };
     let _host = leap_sys::allocator::enter_process_heap();
     let mu = NATIVES_LOADED.get_or_init(|| std::sync::Mutex::new(FxHashSet::default()));
     let mut loaded = mu.lock().expect("loaded native libraries");
@@ -67,13 +77,18 @@ pub fn set_precompiled(modules: impl IntoIterator<Item = String>) {
 
 /// Whether Lake precompiles build module `module`.
 pub(super) fn is_precompiled(module: &str) -> bool {
+    if leap_sys::allocator::in_module_thread()
+        && let Some((pre, _)) = SEALED_CONFIG.get()
+    {
+        return pre.contains(module);
+    }
     PRECOMPILED.with(|p| p.borrow().contains(module))
 }
 
 /// Give the runtime the native code of build module `module`, of IR declarations `decls` (an array, borrowed), when
 /// Lake precompiles it.
 pub(super) fn load<C: Core>(rt: &mut Rt<MetaHost<C>>, module: &str, name: Ref<'_, Name>, decls: Ref<'_, Array<Any>>, exports: &[(Ref<'_, Name>, String)], content: [u8; 32]) {
-    if PRECOMPILED.with(|p| p.borrow().contains(module)) { install(rt, module, name, decls, exports, content); }
+    if is_precompiled(module) { install(rt, module, name, decls, exports, content); }
 }
 
 /// The `@[export]` declarations of a module's IR entries `entries` (`Lean.exportAttr`'s, borrowed), with their symbols.

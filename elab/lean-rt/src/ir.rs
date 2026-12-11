@@ -546,17 +546,42 @@ pub(crate) fn freeze_heads_for_lane() {
     });
 }
 
-/// The publisher's frozen signature caches as sealed at a generation, for module threads to read.
-pub struct SealedHeads {
-    layers: Vec<leap_sys::generation::Shell<rustc_hash::FxHashMap<usize, &'static DeclHead>>>,
-    tail: Vec<(usize, leap_sys::generation::Shell<DeclHead>)>,
+thread_local! {
+    /// Cached slice of sealed head layers on the publisher thread, reused across dispatches when unchanged.
+    static SEALED_HEADS_CACHE: std::cell::Cell<Option<(usize, &'static [leap_sys::generation::Shell<rustc_hash::FxHashMap<usize, &'static DeclHead>>])>> =
+        const { std::cell::Cell::new(None) };
 }
 
-/// Capture the publisher's frozen signature caches right before a seal.
+/// The publisher's frozen signature caches as sealed at a generation, for module threads to read.
+#[derive(Clone, Copy)]
+pub struct SealedHeads {
+    layers: &'static [leap_sys::generation::Shell<rustc_hash::FxHashMap<usize, &'static DeclHead>>],
+}
+
+/// Capture the publisher's frozen signature caches right before a seal, promoting any new tail into an
+/// immutable published layer once and reusing the layer slice while unchanged.
 pub fn seal_heads(publisher: &leap_sys::generation::Publisher) -> SealedHeads {
-    let layers = ZYGOTE_HEAD_PUB_LAYERS.with(|l| l.borrow().iter().map(|&m| publisher.sealed(m)).collect());
-    let tail = ZYGOTE_HEAD_CACHE.with(|c| c.borrow().iter().map(|(&k, &v)| (k, publisher.sealed(v))).collect());
-    SealedHeads { layers, tail }
+    ZYGOTE_HEAD_CACHE.with(|c| {
+        let mut tail = c.borrow_mut();
+        if !tail.is_empty() {
+            let promoted: &'static rustc_hash::FxHashMap<usize, &'static DeclHead> =
+                Box::leak(Box::new(std::mem::take(&mut *tail)));
+            ZYGOTE_HEAD_PUB_LAYERS.with(|l| l.borrow_mut().push(promoted));
+        }
+    });
+    ZYGOTE_HEAD_PUB_LAYERS.with(|l| {
+        let layers = l.borrow();
+        let len = layers.len();
+        if let Some((cached_len, cached)) = SEALED_HEADS_CACHE.get()
+            && cached_len == len
+        {
+            return SealedHeads { layers: cached };
+        }
+        let published: &'static [leap_sys::generation::Shell<rustc_hash::FxHashMap<usize, &'static DeclHead>>] =
+            Box::leak(layers.iter().map(|&m| publisher.sealed(m)).collect::<Vec<_>>().into_boxed_slice());
+        SEALED_HEADS_CACHE.set(Some((len, published)));
+        SealedHeads { layers: published }
+    })
 }
 
 /// Enter a module thread over `sealed`, freezing inherited `Head` `OnceLock`s so lazy signature decodes go into
@@ -567,11 +592,6 @@ pub fn enter_module_heads(sealed: &'static SealedHeads) {
         let mut v = l.borrow_mut();
         assert!(v.is_empty(), "a module thread's head layers before entering its module");
         v.extend(sealed.layers.iter().map(|s| s.get()));
-    });
-    ZYGOTE_HEAD_CACHE.with(|c| {
-        let mut m = c.borrow_mut();
-        assert!(m.is_empty(), "a module thread's head cache before entering its module");
-        m.extend(sealed.tail.iter().map(|&(k, s)| (k, s.get())));
     });
     LANE_HEAD_CACHE.with(|c| {
         assert!(c.borrow().is_empty(), "a module thread's lane head cache before entering its module");

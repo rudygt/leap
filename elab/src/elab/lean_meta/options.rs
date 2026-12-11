@@ -22,7 +22,14 @@ thread_local! {
     static IGNORE_BORROW_ANNOTATION: Obj<lean::Name> = Obj::<lean::Name>::str(Obj::<lean::Name>::of_str("compiler"), Obj::string_of("ignoreBorrowAnnotation"));
 }
 
-/// Release the thread-local inherited options snapshot before a module thread unmaps its `.oleap` slices.
+/// Initialize thread-local option name constants before module elaboration so their allocation
+/// does not charge heartbeats to the first command that reads them (matching forked lanes).
+pub(super) fn init_module_tls() {
+    SMART_UNFOLDING.with(|_| {});
+    IGNORE_BORROW_ANNOTATION.with(|_| {});
+}
+
+/// Release the thread-local inherited options snapshot before a module thread tears down.
 pub(super) fn clear_module_tls() {
     INHERITED.with(|i| *i.borrow_mut() = None);
 }

@@ -11,10 +11,21 @@ pub struct TokenStr(&'static str);
 thread_local! {
     static TOKENS: std::cell::RefCell<rustc_hash::FxHashSet<&'static str>> = Default::default();
     static TOKENS_PRIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Publisher's last sealed token table, reused across dispatches while `TOKENS.len()` is unchanged.
+    static SEALED_CACHE: std::cell::Cell<Option<(usize, &'static rustc_hash::FxHashSet<&'static str>)>> =
+        const { std::cell::Cell::new(None) };
+    /// Read-only sealed token table inherited by a module thread (no per-module clone).
+    static MODULE_SEALED: std::cell::Cell<Option<&'static rustc_hash::FxHashSet<&'static str>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 impl TokenStr {
     pub fn new(s: &str) -> TokenStr {
+        if let Some(sealed) = MODULE_SEALED.get()
+            && let Some(&t) = sealed.get(s)
+        {
+            return TokenStr(t);
+        }
         TOKENS.with_borrow_mut(|set| match set.get(s) {
             Some(&t) => TokenStr(t),
             None => {
@@ -51,24 +62,33 @@ impl TokenStr {
         });
     }
 
-    /// The tokens interned on the publisher's thread at the seal.
+    /// The tokens interned on the publisher's thread at the seal, reused while unchanged.
     #[allow(dead_code)]
     pub(crate) fn seal() -> SealedTokens {
-        TOKENS.with_borrow(|set| SealedTokens(set.iter().copied().collect()))
+        TOKENS.with_borrow(|set| {
+            let len = set.len();
+            if let Some((cached_len, cached)) = SEALED_CACHE.get()
+                && cached_len == len
+            {
+                return SealedTokens(cached);
+            }
+            let published: &'static rustc_hash::FxHashSet<&'static str> = Box::leak(Box::new(set.clone()));
+            SEALED_CACHE.set(Some((len, published)));
+            SealedTokens(published)
+        })
     }
 
-    /// The module thread's tokens: those interned at the seal, as a lane's after its `layer_for_lane`.
+    /// The module thread's tokens: borrows the publisher's sealed table with a fresh local delta.
     #[allow(dead_code)]
     pub(crate) fn enter_module(sealed: &SealedTokens) {
-        TOKENS.with_borrow_mut(|set| {
-            assert!(set.is_empty(), "a module thread's tokens before it enters its module");
-            set.extend(sealed.0.iter().copied());
-        });
+        assert!(MODULE_SEALED.get().is_none(), "a module thread's tokens before it enters its module");
+        MODULE_SEALED.set(Some(sealed.0));
     }
 }
 
-/// The texts of the tokens a thread interned, which are never freed.
-pub(crate) struct SealedTokens(Vec<&'static str>);
+/// The read-only sealed token table published for module threads.
+#[derive(Clone, Copy)]
+pub(crate) struct SealedTokens(&'static rustc_hash::FxHashSet<&'static str>);
 
 impl std::ops::Deref for TokenStr {
     type Target = str;
