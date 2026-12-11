@@ -445,13 +445,13 @@ fn forwarding_an_installation_keeps_the_inner_snapshot_and_reuse_gets_a_new_bind
     let outer_epoch = exts.enter_constants_epoch(Name(2), 0, &[(name, None)]);
     let outer = State::from(constants_object(&exts, outer_epoch, &exts.added_at));
     let outer_binding = exts.added_at.remove(name.0).unwrap();
-    assert!(std::rc::Rc::ptr_eq(&inner_binding.retired, &outer_binding.retired));
+    assert!(inner_binding.id == outer_binding.id);
     let reused = exts.enter_constants_epoch(Name(2), 0, &[(name, None)]);
     assert!(exts.hidden_at(root.ref_handle(), name));
     assert!(!exts.hidden_at(inner.ref_handle(), name));
     assert!(!exts.hidden_at(outer.ref_handle(), name));
     assert!(!exts.sees_epoch(reused, outer_epoch));
-    assert!(!std::rc::Rc::ptr_eq(&inner_binding.retired, &exts.added_at[&name.0].retired));
+    assert!(inner_binding.id != exts.added_at[&name.0].id);
 }
 
 /// A realization an earlier module of the process bound on a branch its last environment does not see (an asynchronous
@@ -533,7 +533,7 @@ fn retracting_unseen_bindings_matches_a_full_scan() {
             exts.retract_unseen(epoch0, seen, restored, module, &|_| false);
             for (n, b) in before.iter().filter(|(n, _)| !unseen.contains(n)) {
                 let now = &exts.added_at[n];
-                assert!(now.epoch == b.epoch && std::rc::Rc::ptr_eq(&now.retired, &b.retired));
+                assert!(now.epoch == b.epoch && now.id == b.id);
             }
             assert!(exts.added_at.iter().all(|(_, b)| b.epoch <= epoch0 || exts.sees_epoch(seen, b.epoch)));
         } else {
