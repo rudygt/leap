@@ -816,20 +816,14 @@ struct Binding {
 
 type Bindings = crate::shared::FrozenMap<u32, Binding>;
 
-/// A new binding's identity ([`Binding::id`]): distinct within the process.
-fn next_binding_id() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
 impl Binding {
-    fn new(module: Name, epoch: usize, installation: Option<u32>) -> Self {
-        Self { module, epoch, previous: None, owns_installation: true, id: next_binding_id(), installation }
+    fn new(module: Name, epoch: usize, installation: Option<u32>, id: u64) -> Self {
+        Self { module, epoch, previous: None, owns_installation: true, id, installation }
     }
 
     /// A binding at `epoch` of `installation`, which replaces this binding's in the environments that see it.
-    fn superseded(&self, epoch: usize, owns_installation: bool, installation: Option<u32>) -> Self {
-        Self { epoch, previous: Some(Box::new(self.clone())), owns_installation, id: next_binding_id(), installation, ..self.clone() }
+    fn superseded(&self, epoch: usize, owns_installation: bool, installation: Option<u32>, id: u64) -> Self {
+        Self { epoch, previous: Some(Box::new(self.clone())), owns_installation, id, installation, ..self.clone() }
     }
 
     /// The newest of this binding and those it supersedes that environments at `seen` see.
@@ -1302,6 +1296,8 @@ pub struct Exts {
     /// The forms the constants of left installations kept, by binding ([`Binding::id`]): environments that hold the
     /// binding keep its constant.
     retired_forms: crate::shared::LaneMap<u64, [Option<State>; 2]>,
+    /// The last binding identity given ([`Exts::next_binding_id`]).
+    last_binding_id: u64,
     /// The highest constants epoch the environments of the Lean frames that finished during the running native call
     /// ended at (`Out.env`): what Lean code the native elaborator ran for its Lean caller added and kept. Each
     /// native callback and each Lean command counts afresh, and restoring an extension view brings back the view's.
@@ -1700,6 +1696,12 @@ impl Exts {
         self.added_at.map.freeze();
         self.added_at.log.freeze();
         self.epochs.freeze_for_fork();
+    }
+
+    /// A new binding's identity ([`Binding::id`]), distinct within the process.
+    fn next_binding_id(&mut self) -> u64 {
+        self.last_binding_id += 1;
+        self.last_binding_id
     }
 
     pub fn freeze_base(&mut self) {
@@ -2513,7 +2515,7 @@ fn diagnostic_auxiliary_environment<C: Core>(
                 Some(State::from(retain_value(rt, raw.ref_handle())?))
             }
         };
-        let binding = Binding::new(module, epoch, None);
+        let binding = Binding::new(module, epoch, None, rt.host.exts.next_binding_id());
         rt.host.exts.retired_forms.insert(binding.id, [Some(private), public]);
         bindings.insert(c.name.0, binding);
     }
@@ -3413,14 +3415,15 @@ impl Exts {
     fn enter_constants_epoch_with_ownership(&mut self, module: Name, parent: usize, names: impl IntoIterator<Item = (Name, bool, Option<u32>)>) -> usize {
         let epoch = self.epochs.enter(parent);
         for (n, owns_installation, installation) in names {
+            let id = self.next_binding_id();
             let binding = match self.added_at.get(&n.0) {
                 Some(b) if b.epoch == epoch || self.sees_epoch(parent, b.epoch) => continue,
                 // A forwarded command can publish a declaration already installed by a nested frame. Both branches
                 // refer to that installation until it is retracted.
                 Some(b) if b.installation == installation => b.on_branch(epoch),
                 // A constant of a name another branch bound: its own installation, that branch's staying for it.
-                Some(b) => b.superseded(epoch, owns_installation, installation),
-                None => Binding { owns_installation, ..Binding::new(module, epoch, installation) },
+                Some(b) => b.superseded(epoch, owns_installation, installation, id),
+                None => Binding { owns_installation, ..Binding::new(module, epoch, installation, id) },
             };
             self.added_at.insert(n.0, binding, epoch);
         }
@@ -13211,7 +13214,7 @@ mod import_tests {
         assert_eq!(memo.get(name_ref, &bindings, true, g), None);
         // A constants map with other bindings.
         let mut bound = bindings.clone();
-        bound.insert(x.0, Binding::new(x, 1, None));
+        bound.insert(x.0, Binding::new(x, 1, None, 1));
         assert_eq!(memo.get(name_ref, &bound, false, g), None);
         // Other bindings in force, and back to the entry's: the entry stays stale.
         let g1 = stamp(&mut memo, &m, &bound);
