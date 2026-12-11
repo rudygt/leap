@@ -751,6 +751,10 @@ void leap_allocator_after_fork(void) {
         fprintf(stderr, "leap: failed to initialize post-fork lane arena\n");
         abort();
     }
+    // Experiment: one block of every small size taken first, so the lane's allocations sit one slot later.
+    for (size_t size = 16; size <= 4096; size += 16) {
+        (void)slab_alloc(lane_base, lane_end, "lane", size, 16);
+    }
 }
 
 void leap_allocator_join_fresh_heap(void) {
