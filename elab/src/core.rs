@@ -772,7 +772,7 @@ impl Core for Meta {
         }
         if let Some((_, sections)) = &*self.root_kernels.sources.image
             && let Some(&(i, ..)) = imports.iter().find(|&&(i, ..)| {
-                !sections.iter().any(|&(k, _)| k == i) && !self.root_kernels.sources.imported.iter().any(|(m, _)| m.index == i)
+                !sections.iter().any(|&(k, _)| k == i) && !self.root_kernels.sources.imported.iter().any(|e| e.0.index == i)
             })
         {
             return Err(ImportRootError::NotLoaded(modules.name(i)));

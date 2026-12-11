@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 use super::*;
 
+#[derive(Clone)]
 struct Index {
     /// Held so that its address stays the cache's key.
     array: State,

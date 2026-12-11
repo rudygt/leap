@@ -6,12 +6,12 @@ use super::*;
 impl<T: Copy + 'static> ChunkedOverlay<T> {
     /// The overlay as sealed: every directory and chunk is frozen at a seal ([`ChunkedOverlay::seal_open`]).
     fn view(&self) -> Self {
-        assert!(self.open_leaves.is_empty() && self.open_dirs.is_empty(), "an overlay with open chunks at the seal");
-        let root = self.root.iter().map(|slot| slot.as_ref().map(|dir| match dir {
-            OverlayDir::Frozen(r) => OverlayDir::Frozen(*r),
-            OverlayDir::Open(_) => panic!("an open overlay directory at the seal"),
+        assert!(self.open_leaves.is_empty(), "an overlay with open chunks at the seal");
+        let root = self.root.iter().map(|slot| slot.as_ref().map(|chunk| match chunk {
+            OverlayChunk::Frozen(r) => OverlayChunk::Frozen(*r),
+            OverlayChunk::Open(_) => panic!("an open overlay chunk at the seal"),
         })).collect();
-        Self { root, root_epoch: 0, open_leaves: Vec::new(), open_dirs: Vec::new(), dirty_ids: Vec::new(), non_empty: self.non_empty }
+        Self { root, root_epoch: 0, open_leaves: Vec::new(), dirty_ids: Vec::new(), non_empty: self.non_empty }
     }
 }
 
@@ -56,7 +56,8 @@ impl<H: Host> EntryTable<H> {
             frozen_pub_own: sealed.frozen_pub_own,
             zygote_own: &sealed.own,
             zygote_static: sealed.zygote_static.view(),
-            pub_overrides: sealed.pub_overrides.clone(),
+            pub_overrides: sealed.pub_overrides,
+            has_pub_overrides: sealed.has_pub_overrides,
             zygote_overrides: &sealed.overrides,
             zygote_overridden_non_slow: sealed.overridden_non_slow,
             own: Vec::new(),
@@ -78,22 +79,17 @@ impl<H: Host> Rt<H> {
     /// A module's runtime over `sealed`, the publisher's runtime as sealed at a generation (reached through a snapshot
     /// the module's thread entered, which holds the lease), with host `host`.
     pub fn view_at(sealed: &'static Rt<H>, host: H) -> Self {
-        // The publisher's name tables, oldest first: their lookup order ([`Rt::find_name`]) is this runtime's layers'.
-        let mut pub_by_name = Vec::with_capacity(sealed.pub_by_name.len() + 3);
-        if !sealed.base_by_name.is_empty() { pub_by_name.push(&sealed.base_by_name); }
-        pub_by_name.extend(sealed.pub_by_name.iter().copied());
-        for own in [&sealed.inherited_by_name, &sealed.by_name] {
-            if !own.is_empty() { pub_by_name.push(own); }
-        }
+        assert!(sealed.inherited_by_name.is_empty(), "a module's runtime over another's");
         Rt {
             fns: Functions::view(&sealed.fns),
             signature_errors: Vec::new(),
             calls: sealed.calls.clone(),
             by_name: Default::default(),
             by_name_epoch: 0,
-            pub_by_name,
+            pub_by_name: sealed.pub_by_name,
             base_by_name: Default::default(),
-            inherited_by_name: Default::default(),
+            sealed_base_by_name: (!sealed.base_by_name.is_empty()).then_some(&sealed.base_by_name),
+            inherited_by_name: sealed.by_name.clone(),
             imported_names: sealed.imported_names.clone(),
             registered_suffixes: sealed.registered_suffixes.clone(),
             prims: sealed.prims.clone(),

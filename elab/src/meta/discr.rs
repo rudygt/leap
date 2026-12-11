@@ -554,7 +554,7 @@ impl Trie {
 
     pub fn new() -> Trie {
         let mut nodes = FrozenVec::default();
-        nodes.push_back(Node::default());
+        nodes.push_back_nested(Node::default());
         Trie { nodes, reads: None }
     }
     /// Materialize node-number reads for declaration replay, which reuses one module view for many queries.
@@ -590,7 +590,7 @@ impl Trie {
         let node = Node::default();
         self.own_reads();
         if let Some(reads) = &mut self.reads { reads.unique_mut().expect("owned read index").push(node.clone()); }
-        self.nodes.push_back(node);
+        self.nodes.push_back_nested(node);
         n
     }
     pub fn insert(&mut self, keys: &[Key], v: u32) {
@@ -996,6 +996,7 @@ impl InstTrie {
         MappedFlatTrie::save(self.base.as_ref().map(MappedFlatTrie::flat), &self.added, path, 0, 0)?;
         let old_base = self.base.take();
         let old_added = std::mem::replace(&mut self.added, Trie::new());
+        let old_overridden = std::mem::take(&mut self.overridden);
         let mut mapped = {
             let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             MappedFlatTrie::map(path, 0, 0)
@@ -1013,7 +1014,7 @@ impl InstTrie {
                     false,
                 );
             }
-            std::mem::forget((old_base, old_added));
+            std::mem::forget((old_base, old_added, old_overridden));
         }
         self.base = Some(mapped);
         Ok(flushed)
@@ -1036,6 +1037,7 @@ impl InstTrie {
     pub fn install_restaged(&mut self, path: &std::path::Path) {
         let old_base = self.base.take();
         let old_added = std::mem::replace(&mut self.added, Trie::new());
+        let old_overridden = std::mem::take(&mut self.overridden);
         let mut mapped = {
             let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
             MappedFlatTrie::map(path, 0, 0)
@@ -1053,7 +1055,7 @@ impl InstTrie {
                     false,
                 );
             }
-            std::mem::forget((old_base, old_added));
+            std::mem::forget((old_base, old_added, old_overridden));
         }
         self.base = Some(mapped);
     }

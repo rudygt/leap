@@ -333,10 +333,10 @@ struct IrOwners {
 }
 
 /// Retire a published list of modules a view replaces.
-fn retire_module_list(table: &crate::shared::Shared<Vec<(ModuleId, bool)>>) {
+fn retire_module_list(table: &crate::shared::Shared<Vec<(ModuleId, bool)>>, release: bool) {
     if let Some(t) = table.frozen_ref() {
-        crate::shared::retire_published_slice(t.as_slice(), false);
-        crate::shared::retire_published(t as *const Vec<(ModuleId, bool)>, false);
+        crate::shared::retire_published_slice(t.as_slice(), release);
+        crate::shared::retire_published(t as *const Vec<(ModuleId, bool)>, release);
     }
 }
 
@@ -1280,6 +1280,10 @@ pub struct Exts {
     forwarded_exts: Option<State>,
     /// The epoch at which Lean code, or a command it elaborated natively, added each constant.
     added_at: BoundConstants,
+    /// Exact frozen-table pointer addresses created by `enter_module_resolved` (`[order, project, visible]`)
+    /// that have not been captured by any `realize::View` or `CtxRef::Kept`; cleared on capture/swap so
+    /// `retire_view_tables` only releases generations guaranteed uniquely owned by `Exts`.
+    owned_view_table_ptrs: [std::cell::Cell<usize>; 3],
     /// The forms the constants of left installations kept, by binding ([`Binding::id`]): environments that hold the
     /// binding keep its constant.
     retired_forms: crate::shared::LaneMap<u64, [Option<State>; 2]>,
@@ -1647,6 +1651,7 @@ impl Exts {
             compiler_entries: compiler::Entries::view(&sealed.compiler_entries),
             persistent_registry: None,
             base: Default::default(),
+            owned_view_table_ptrs: Default::default(),
             realizations: realize::Scopes::view(&sealed.realizations),
             import_roots: sealed.import_roots,
             eval_scopes: sealed.eval_scopes,
@@ -1986,22 +1991,39 @@ impl Exts {
         self.epochs.freeze_for_fork();
     }
 
+    pub(super) fn mark_view_tables_captured(&self) {
+        if leap_sys::allocator::zygote_routing() {
+            for c in &self.owned_view_table_ptrs {
+                c.set(0);
+            }
+        }
+    }
+
     /// Retire the current view's published order, project and visibility tables, which the next view replaces.
     fn retire_view_tables(&self) {
-        retire_module_list(&self.order);
-        retire_module_list(&self.project);
+        if !leap_sys::allocator::zygote_routing() {
+            return;
+        }
+        let ord_owned = self.owned_view_table_ptrs[0].replace(0);
+        let proj_owned = self.owned_view_table_ptrs[1].replace(0);
+        let vis_owned = self.owned_view_table_ptrs[2].replace(0);
+        let ord_rel = self.order.frozen_ref().is_some_and(|t| ord_owned != 0 && (t as *const _ as usize) == ord_owned);
+        let proj_rel = self.project.frozen_ref().is_some_and(|t| proj_owned != 0 && (t as *const _ as usize) == proj_owned);
+        retire_module_list(&self.order, ord_rel);
+        retire_module_list(&self.project, proj_rel);
         self.retire_imported_order();
         if let Some(v) = self.visible.as_ref().and_then(|v| v.frozen_ref()) {
-            crate::shared::retire_published_slice(v.bits.as_slice(), false);
-            crate::shared::retire_published(v as *const ImageView, false);
+            let vis_rel = vis_owned != 0 && (v as *const ImageView as usize) == vis_owned;
+            crate::shared::retire_published_slice(v.bits.as_slice(), vis_rel);
+            crate::shared::retire_published(v as *const ImageView, vis_rel);
         }
     }
 
     /// Retire the cached imported order (`imported_order`), which the next one replaces.
     pub(super) fn retire_imported_order(&self) {
         if let Some((_, a, b)) = &self.imported_order {
-            retire_module_list(a);
-            retire_module_list(b);
+            retire_module_list(a, false);
+            retire_module_list(b, false);
         }
     }
 
@@ -6907,31 +6929,40 @@ fn ensure_import_layers<C: Core>(rt: &mut Rt<H<C>>) {
     rt.host.exts.dependency_layer = layer;
     rt.host.exts.layers_ready = true;
     // The build's modules the current one imports, by the entries each exported when it ended.
-    let mut layer = rt.host.exts.dependency_layer;
-    for (module, private) in imported_project(rt) {
-        layer = rt.host.exts.imports.extend(layer, ImportSource::Entries(module, private));
+    let current = rt.host.exts.main_module;
+    {
+        let exts = &mut rt.host.exts;
+        let mut layer = exts.dependency_layer;
+        for &(module, private) in exts.project.iter() {
+            if Some(module) != current {
+                layer = exts.imports.extend(layer, ImportSource::Entries(module, private));
+            }
+        }
+        exts.entries_layer = layer;
     }
-    rt.host.exts.entries_layer = layer;
     // Without a module view every image is imported, in the images' order.
     if rt.host.exts.order.is_empty() {
         (rt.host.exts.scoped_dependency_layer, rt.host.exts.scoped_entries_layer) =
             (rt.host.exts.dependency_layer, rt.host.exts.entries_layer);
         return;
     }
-    let current = rt.host.exts.main_module;
     let (mut dependency, mut entries) = (0, 0);
-    for (module, private) in rt.host.exts.order.clone().iter().copied() {
-        let ls = &mut rt.host.exts.imports;
-        if let Some(&i) = rt.host.exts.module_names.images[module.0 as usize].as_ref() {
-            let source = ImportSource::Image(i, private);
-            let d = dependency;
-            dependency = ls.extend(d, source);
-            entries = if entries == d { dependency } else { ls.extend(entries, source) };
-            continue;
+    {
+        let exts = &mut rt.host.exts;
+        for &(module, private) in exts.order.iter() {
+            if let Some(&i) = exts.module_names.images[module.0 as usize].as_ref() {
+                let source = ImportSource::Image(i, private);
+                let d = dependency;
+                dependency = exts.imports.extend(d, source);
+                entries = if entries == d { dependency } else { exts.imports.extend(entries, source) };
+                continue;
+            }
+            if Some(module) != current {
+                entries = exts.imports.extend(entries, ImportSource::Entries(module, private));
+            }
         }
-        if Some(&module) != current.as_ref() { entries = rt.host.exts.imports.extend(entries, ImportSource::Entries(module, private)); }
+        (exts.scoped_dependency_layer, exts.scoped_entries_layer) = (dependency, entries);
     }
-    (rt.host.exts.scoped_dependency_layer, rt.host.exts.scoped_entries_layer) = (dependency, entries);
 }
 
 /// The entries build module `module` exports to extension `name` at the private level or the exported one
@@ -7070,12 +7101,6 @@ fn module_entries<C: Core>(rt: &mut Rt<H<C>>, module: ModuleId, private: bool, n
     module_entries_fast(rt, module, private, name, is_cold, &mut ext_id)
 }
 
-/// The build modules of the view the current module imports, in the view's order, with whether it sees their
-/// private parts.
-fn imported_project<C: Core>(rt: &Rt<H<C>>) -> Vec<(ModuleId, bool)> {
-    let current = rt.host.exts.main_module;
-    rt.host.exts.project.iter().filter(|(m, _)| Some(m) != current.as_ref()).cloned().collect()
-}
 lean_rt::prim! {
     /// `false`: kernel diagnostics are off.
     fn kernel_diag[C: Core](rt: H<C>, _env: Ref) -> u8 {
@@ -9252,19 +9277,23 @@ pub fn on_zygote_restore<C: Core>(rt: &mut Rt<H<C>>, module: &str, warmed_parser
                 std::mem::take(&mut rt.host.exts.server_states),
                 std::mem::take(&mut rt.host.exts.ordered_entries),
             );
-            std::mem::forget(old);
+            // All 17 per-module scratch containers were detached from frozen base in `freeze_base()`
+            // and allocate exclusively in `priv_arena`; drop them so `priv_arena` slabs reclaim cleanly.
+            drop(old);
         }
         let _shared = leap_sys::allocator::enter_zygote_shared();
         rt.host.exts.decl_entries_mod = None;
         rt.host.exts.compiler_entries.clear_module_cache();
         rt.host.exts.compiler_entries_mod = None;
         rt.host.exts.main_module = None;
+        rt.host.exts.module_idx_memo = None;
+        rt.host.exts.project_ext_index = None;
+        rt.host.exts.import_built = None;
         rt.host.exts.retire_view_tables();
         rt.host.exts.order = Default::default();
         rt.host.exts.imported_order = None;
         rt.host.exts.visible = None;
         rt.host.exts.project = Default::default();
-        rt.host.exts.project_ext_index = None;
         rt.host.exts.layers_ready = false;
         rt.host.exts.owners_revision += 1;
         if super::file_build() {
@@ -9318,24 +9347,38 @@ fn enter_module_resolved<C: Core>(
                 std::mem::take(&mut rt.host.exts.server_states),
                 std::mem::take(&mut rt.host.exts.ordered_entries),
             );
-            std::mem::forget(old);
+            // All 17 per-module scratch containers were detached from frozen base in `freeze_base()`
+            // and allocate exclusively in `priv_arena`; drop them so `priv_arena` slabs reclaim cleanly.
+            drop(old);
         }
         let _shared = leap_sys::allocator::enter_zygote_shared();
-        // The view's tables are published once, at their length, and frozen: the views and contexts that capture them
-        // hold their addresses.
+        // The view's tables are published once in `pub_ded`/`pub_eph` and frozen; if no kept
+        // realization context captures them before replacement, `retire_view_tables` reclaims them.
         fn published<T: 'static>(table: T) -> crate::shared::Shared<T> {
             let mut table = crate::shared::Shared::from(table);
             table.freeze();
             table
         }
+        rt.host.exts.module_idx_memo = None;
+        rt.host.exts.project_ext_index = None;
+        rt.host.exts.import_built = None;
         rt.host.exts.retire_view_tables();
         rt.host.exts.module_error = missing;
         rt.host.exts.main_module = compact_order.last().map(|&(m, _)| m);
-        rt.host.exts.order = published(compact_order.clone());
+        let (ord, vis, proj) = {
+            let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+            (published(compact_order.clone()), published(visible.clone()), published(project.clone()))
+        };
+        let ord_ptr = ord.frozen_ref().map_or(0, |r| r as *const _ as usize);
+        let proj_ptr = proj.frozen_ref().map_or(0, |r| r as *const _ as usize);
+        let vis_ptr = vis.frozen_ref().map_or(0, |r| r as *const _ as usize);
+        rt.host.exts.order = ord;
         rt.host.exts.imported_order = None;
-        rt.host.exts.visible = Some(published(visible.clone()));
-        rt.host.exts.project = published(project.clone());
-        rt.host.exts.project_ext_index = None;
+        rt.host.exts.visible = Some(vis);
+        rt.host.exts.project = proj;
+        rt.host.exts.owned_view_table_ptrs[0].set(ord_ptr);
+        rt.host.exts.owned_view_table_ptrs[1].set(proj_ptr);
+        rt.host.exts.owned_view_table_ptrs[2].set(vis_ptr);
         rt.host.exts.layers_ready = false;
         rt.host.exts.owners_revision += 1;
         rt.host.exts.decl_entries_mod = None;

@@ -581,7 +581,9 @@ fn build_with(
             .map(|k| (k as u32, layout.names[k].clone()))
             .collect();
         kernel.register_modules(&mods).expect("register the build's modules");
-        cx.e.m.root_kernels.sources.registered.extend(mods);
+        for entry in mods {
+            cx.e.m.root_kernels.sources.registered.push(entry);
+        }
     }
     // Restore any split-off program suffix modules over the cached base snapshot.
     for (idx, (dep_mod, _)) in program_extra.iter().enumerate() {
@@ -1908,7 +1910,7 @@ impl<T> Lent<T> {
         if leap_sys::allocator::zygote_routing() {
             let cur = leap_sys::allocator::publish_epoch();
             if self.epoch < cur {
-                let _shared = leap_sys::allocator::enter_zygote_shared();
+                let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
                 self.rebox_for_lane();
             }
         }
@@ -3471,7 +3473,7 @@ fn store_artifact_opt(cx: &mut Cx, k: usize, origin: crate::artifact::Origin, co
     let at = crate::kernel::worker::SectionAt { path: artifact.path.clone(), offset: offset as u64, len: len as u64, hash: kernel_hash };
     let native = cx.artifacts.native(k, cx.e.m.modules.as_ref().expect("the build's modules"));
     let sources = &mut cx.e.m.root_kernels.sources;
-    sources.imported.push((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at));
+    sources.imported.push(crate::shared::Shared::immutable((crate::kernel::worker::NativeModule { partial_axioms: Vec::new(), ..native }, at)));
     sources.partial_axioms = cx.artifacts.partial_axioms().clone();
     Ok(Some(artifact))
 }

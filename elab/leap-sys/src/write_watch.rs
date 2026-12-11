@@ -238,12 +238,24 @@ fn collect_excluded_intervals() -> Vec<(usize, usize)> {
     if priv_hi > priv_lo {
         ex.push((priv_lo, priv_hi));
     }
-    // Exclude only the unsealed tail of `pub_arena` (`[pub_sealed, pub_end)`). The sealed prefix
-    // `[pub_base, pub_sealed)` and ALL base mimalloc arenas + `_mi_page_map` stay watched (`PROT_READ`),
+    let mut meta_lo = [0usize; 8];
+    let mut meta_hi = [0usize; 8];
+    let meta_n = allocator::leap_allocator_dontfork_meta_ranges(meta_lo.as_mut_ptr(), meta_hi.as_mut_ptr(), meta_lo.len());
+    for i in 0..meta_n {
+        if meta_hi[i] > meta_lo[i] {
+            ex.push((meta_lo[i], meta_hi[i]));
+        }
+    }
+    // Exclude only the unsealed tails of all publish sub-regions (`dense`, `ded`, `eph`, `simp`,
+    // `inst`, `views`). All sealed prefixes and base mimalloc arenas stay watched (`PROT_READ`),
     // because forked lanes allocate exclusively from their own post-fork `lane_arena`.
-    let (pub_base, pub_sealed, pub_end) = allocator::publish_arena_bounds();
-    if pub_base != 0 && pub_end > pub_sealed {
-        ex.push((pub_sealed, pub_end));
+    let mut tail_lo = [0usize; 8];
+    let mut tail_hi = [0usize; 8];
+    let tail_n = allocator::leap_allocator_pub_unsealed_tails(tail_lo.as_mut_ptr(), tail_hi.as_mut_ptr(), tail_lo.len());
+    for i in 0..tail_n {
+        if tail_hi[i] > tail_lo[i] {
+            ex.push((tail_lo[i], tail_hi[i]));
+        }
     }
     merge_intervals(ex)
 }

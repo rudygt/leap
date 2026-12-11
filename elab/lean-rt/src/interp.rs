@@ -536,63 +536,35 @@ impl StaticEntry {
     }
 }
 
+const OVERLAY_CHUNK_SHIFT: usize = 8;
+const OVERLAY_CHUNK_LEN: usize = 1 << OVERLAY_CHUNK_SHIFT;
+const OVERLAY_CHUNK_MASK: usize = OVERLAY_CHUNK_LEN - 1;
+
 enum OverlayChunk<T: Copy + 'static> {
-    Frozen(&'static [Option<T>; 64]),
-    Open(Box<[Option<T>; 64]>),
+    Frozen(&'static [Option<T>; OVERLAY_CHUNK_LEN]),
+    Open(Box<[Option<T>; OVERLAY_CHUNK_LEN]>),
 }
 
 impl<T: Copy + 'static> OverlayChunk<T> {
     #[inline(always)]
-    fn as_slice(&self) -> &[Option<T>; 64] {
+    fn as_slice(&self) -> &[Option<T>; OVERLAY_CHUNK_LEN] {
         match self {
             Self::Frozen(r) => r,
             Self::Open(b) => b,
         }
     }
-
-    fn clone_frozen(&self) -> Self {
-        match self {
-            Self::Frozen(r) => Self::Frozen(*r),
-            Self::Open(b) => Self::Open(b.clone()),
-        }
-    }
 }
 
-enum OverlayDir<T: Copy + 'static> {
-    Frozen(&'static [Option<OverlayChunk<T>>; 64]),
-    Open(Box<[Option<OverlayChunk<T>>; 64]>),
-}
-
-impl<T: Copy + 'static> OverlayDir<T> {
-    #[inline(always)]
-    fn as_slice(&self) -> &[Option<OverlayChunk<T>>; 64] {
-        match self {
-            Self::Frozen(r) => r,
-            Self::Open(b) => b,
-        }
-    }
-
-    fn clone_frozen(&self) -> Self {
-        match self {
-            Self::Frozen(r) => Self::Frozen(*r),
-            Self::Open(b) => Self::Open(Box::new(std::array::from_fn(|i| b[i].as_ref().map(OverlayChunk::clone_frozen)))),
-        }
-    }
-}
-
-/// Two-level radix copy-on-epoch overlay table (`64 × 64 = 4096` entries per directory, zero `unsafe`).
+/// Flat 1-level radix copy-on-epoch overlay table (`256` entries per leaf, zero `unsafe`).
 ///
-/// Before each `fork()`, [`seal_open`] leaks the `Open` leaves and directories modified in that epoch to
-/// `'static` (`Frozen`) inside the append-only publish arena. In the next epoch, mutating any entry copies
-/// only the tiny root (~2 KiB for 500k functions), the touched 64-slot directory (~1 KiB), and the single
-/// 64-entry leaf (~512 B) into fresh publish-arena pages, never writing to pages mapped by live lanes.
+/// Allocated in `pub_ded`/`pub_eph` (`enter_zygote_dedicated_pages`), so superseded roots and
+/// leaves are reclaimed immediately once unreferenced by the zygote. Lookups take at most two
+/// indexed loads (`root[id >> 8]` -> `leaf[id & 255]`).
 struct ChunkedOverlay<T: Copy + 'static> {
-    root: Box<[Option<OverlayDir<T>>]>,
+    root: Box<[Option<OverlayChunk<T>>]>,
     root_epoch: u64,
-    /// `(dir_idx, leaf_idx)` pairs currently `OverlayChunk::Open` (allocated in `zygote_private`).
-    open_leaves: Vec<(usize, usize)>,
-    /// `dir_idx` values currently `OverlayDir::Open` (allocated in `zygote_private`).
-    open_dirs: Vec<usize>,
+    /// Leaf indices currently `OverlayChunk::Open` (allocated in `zygote_private`).
+    open_leaves: Vec<usize>,
     /// Element indices written since the last `drain_dirty` (allocated in `zygote_private`).
     dirty_ids: Vec<usize>,
     non_empty: bool,
@@ -604,7 +576,6 @@ impl<T: Copy + 'static> ChunkedOverlay<T> {
             root: Box::default(),
             root_epoch: 0,
             open_leaves: Vec::new(),
-            open_dirs: Vec::new(),
             dirty_ids: Vec::new(),
             non_empty: false,
         }
@@ -613,55 +584,67 @@ impl<T: Copy + 'static> ChunkedOverlay<T> {
     #[inline(always)]
     fn get(&self, id: usize) -> Option<T> {
         if !self.non_empty { return None; }
-        let dir = self.root.get(id >> 12)?.as_ref()?;
-        let chunk = dir.as_slice()[(id >> 6) & 63].as_ref()?;
-        chunk.as_slice()[id & 63]
+        let chunk = self.root.get(id >> OVERLAY_CHUNK_SHIFT)?.as_ref()?;
+        chunk.as_slice()[id & OVERLAY_CHUNK_MASK]
+    }
+
+    fn for_each(&self, mut f: impl FnMut(usize, T)) {
+        if !self.non_empty { return; }
+        for (c, chunk_opt) in self.root.iter().enumerate() {
+            let Some(chunk) = chunk_opt.as_ref() else { continue };
+            let base = c << OVERLAY_CHUNK_SHIFT;
+            for (i, slot) in chunk.as_slice().iter().enumerate() {
+                if let Some(v) = *slot {
+                    f(base | i, v);
+                }
+            }
+        }
     }
 
     fn seal_open(&mut self) {
-        if self.open_leaves.is_empty() && self.open_dirs.is_empty() { return; }
-        let (leaves, dirs) = {
+        if self.open_leaves.is_empty() { return; }
+        let leaves = {
             let _priv = leap_sys::allocator::enter_zygote_private();
-            (std::mem::take(&mut self.open_leaves), std::mem::take(&mut self.open_dirs))
+            std::mem::take(&mut self.open_leaves)
         };
         let cur = leap_sys::allocator::publish_epoch();
         if leap_sys::allocator::zygote_routing() && self.root_epoch < cur {
-            // `self.root` was already published in an earlier epoch; re-seal into a fresh root once
-            // so its `Open` entries don't stay `Open` and get deep-cloned on every future epoch.
-            let _shared = leap_sys::allocator::enter_zygote_shared();
-            let next: Vec<Option<OverlayDir<T>>> = self.root.iter().map(|slot| {
-                slot.as_ref().map(|d| match d {
-                    OverlayDir::Frozen(r) => OverlayDir::Frozen(*r),
-                    OverlayDir::Open(b) => {
-                        let frozen_chunks: Box<[Option<OverlayChunk<T>>; 64]> = Box::new(std::array::from_fn(|i| {
-                            b[i].as_ref().map(|c| match c {
-                                OverlayChunk::Frozen(r) => OverlayChunk::Frozen(*r),
-                                OverlayChunk::Open(cb) => OverlayChunk::Frozen(Box::leak(cb.clone())),
-                            })
-                        }));
-                        OverlayDir::Frozen(Box::leak(frozen_chunks))
+            let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+            let mut to_retire = {
+                let _priv = leap_sys::allocator::enter_zygote_private();
+                Vec::new()
+            };
+            let next: Vec<Option<OverlayChunk<T>>> = self.root.iter().map(|slot| {
+                slot.as_ref().map(|c| match c {
+                    OverlayChunk::Frozen(r) => OverlayChunk::Frozen(*r),
+                    OverlayChunk::Open(cb) => {
+                        {
+                            let _priv = leap_sys::allocator::enter_zygote_private();
+                            to_retire.push((cb.as_ptr() as usize, std::mem::size_of::<[Option<T>; OVERLAY_CHUNK_LEN]>()));
+                        }
+                        OverlayChunk::Frozen(Box::leak(cb.clone()))
                     }
                 })
             }).collect();
             let old = std::mem::replace(&mut self.root, next.into_boxed_slice());
+            let old_ptr = old.as_ptr() as usize;
+            let old_bytes = std::mem::size_of_val(&*old);
             std::mem::forget(old);
+            if old_bytes > 0 {
+                leap_sys::allocator::retire_published_generation(old_ptr, old_bytes, true);
+            }
+            for (p, sz) in to_retire {
+                leap_sys::allocator::retire_published_generation(p, sz, true);
+            }
             self.root_epoch = cur;
             return;
         }
-        for (d, l) in leaves {
-            if let Some(Some(OverlayDir::Open(dir))) = self.root.get_mut(d)
-                && matches!(dir[l], Some(OverlayChunk::Open(_)))
+        for c in leaves {
+            if let Some(slot) = self.root.get_mut(c)
+                && matches!(slot, Some(OverlayChunk::Open(_)))
             {
-                let Some(OverlayChunk::Open(b)) = dir[l].take() else { unreachable!() };
-                dir[l] = Some(OverlayChunk::Frozen(Box::leak(b)));
-            }
-        }
-        for d in dirs {
-            if let Some(slot) = self.root.get_mut(d)
-                && matches!(slot, Some(OverlayDir::Open(_)))
-            {
-                let Some(OverlayDir::Open(b)) = slot.take() else { unreachable!() };
-                *slot = Some(OverlayDir::Frozen(Box::leak(b)));
+                let Some(OverlayChunk::Open(b)) = slot.take() else { unreachable!() };
+                *slot = Some(OverlayChunk::Frozen(Box::leak(b)));
             }
         }
     }
@@ -673,92 +656,87 @@ impl<T: Copy + 'static> ChunkedOverlay<T> {
 
     fn forget_private_in_lane(&mut self) {
         std::mem::forget(std::mem::take(&mut self.open_leaves));
-        std::mem::forget(std::mem::take(&mut self.open_dirs));
         std::mem::forget(std::mem::take(&mut self.dirty_ids));
     }
 
     fn set(&mut self, id: usize, val: Option<T>) {
-        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
-        let d = id >> 12;
-        let l = (id >> 6) & 63;
+        let routing = leap_sys::allocator::zygote_routing();
+        let _ded = routing.then(leap_sys::allocator::enter_zygote_dedicated_pages);
+        let c = id >> OVERLAY_CHUNK_SHIFT;
         let epoch = leap_sys::allocator::publish_epoch();
-        let same_epoch_grow = d >= self.root.len()
-            && !(leap_sys::allocator::zygote_routing() && self.root_epoch < epoch);
-        let need_new_root = d >= self.root.len()
-            || (leap_sys::allocator::zygote_routing() && self.root_epoch < epoch);
+        let same_epoch_grow = c >= self.root.len() && !(routing && self.root_epoch < epoch);
+        let need_new_root = c >= self.root.len() || (routing && self.root_epoch < epoch);
         if need_new_root {
-            let new_len = if d >= self.root.len() { (d + 1).next_power_of_two().max(16) } else { self.root.len() };
+            let new_len = if c >= self.root.len() { (c + 1).next_power_of_two().max(16) } else { self.root.len() };
             let mut next = Vec::with_capacity(new_len);
+            let mut to_retire = {
+                let _priv = routing.then(leap_sys::allocator::enter_zygote_private);
+                Vec::new()
+            };
             if same_epoch_grow {
                 let old_root = std::mem::take(&mut self.root);
+                let old_ptr = old_root.as_ptr() as usize;
+                let old_bytes = std::mem::size_of_val(&*old_root);
                 next.extend(old_root.into_vec());
+                if routing && old_bytes > 0 {
+                    leap_sys::allocator::retire_published_generation(old_ptr, old_bytes, true);
+                }
             } else {
                 for slot in self.root.iter() {
-                    next.push(slot.as_ref().map(|dir| match dir {
-                        OverlayDir::Frozen(r) => OverlayDir::Frozen(*r),
-                        OverlayDir::Open(b) => {
-                            let frozen_chunks: Box<[Option<OverlayChunk<T>>; 64]> = Box::new(std::array::from_fn(|i| {
-                                b[i].as_ref().map(|c| match c {
-                                    OverlayChunk::Frozen(r) => OverlayChunk::Frozen(*r),
-                                    OverlayChunk::Open(cb) => OverlayChunk::Frozen(Box::leak(cb.clone())),
-                                })
-                            }));
-                            OverlayDir::Frozen(Box::leak(frozen_chunks))
+                    next.push(slot.as_ref().map(|chunk| match chunk {
+                        OverlayChunk::Frozen(r) => OverlayChunk::Frozen(*r),
+                        OverlayChunk::Open(cb) => {
+                            if routing {
+                                let _priv = leap_sys::allocator::enter_zygote_private();
+                                to_retire.push((cb.as_ptr() as usize, std::mem::size_of::<[Option<T>; OVERLAY_CHUNK_LEN]>()));
+                            }
+                            OverlayChunk::Frozen(Box::leak(cb.clone()))
                         }
                     }));
+                }
+                if routing {
+                    let _priv = leap_sys::allocator::enter_zygote_private();
+                    self.open_leaves.clear();
                 }
             }
             next.resize_with(new_len, || None);
             let old = std::mem::replace(&mut self.root, next.into_boxed_slice());
-            if !same_epoch_grow && leap_sys::allocator::zygote_routing() {
+            if !same_epoch_grow && routing {
                 let old_ptr = old.as_ptr() as usize;
                 let old_bytes = std::mem::size_of_val(&*old);
                 std::mem::forget(old);
-                leap_sys::allocator::retire_published_generation(old_ptr, old_bytes, false);
+                if old_bytes > 0 {
+                    leap_sys::allocator::retire_published_generation(old_ptr, old_bytes, true);
+                }
+                for (p, sz) in to_retire {
+                    leap_sys::allocator::retire_published_generation(p, sz, true);
+                }
             }
             self.root_epoch = epoch;
         }
-        if !matches!(self.root[d], Some(OverlayDir::Open(_))) {
-            let mut retired_dir = None;
-            let fresh: Box<[Option<OverlayChunk<T>>; 64]> = match &self.root[d] {
-                Some(OverlayDir::Frozen(r)) => {
-                    retired_dir = Some(*r as *const [Option<OverlayChunk<T>>; 64]);
-                    Box::new(std::array::from_fn(|i| r[i].as_ref().map(OverlayChunk::clone_frozen)))
-                }
-                Some(OverlayDir::Open(_)) => unreachable!(),
-                None => Box::new(std::array::from_fn(|_| None)),
-            };
-            self.root[d] = Some(OverlayDir::Open(fresh));
-            if let Some(p) = retired_dir {
-                leap_sys::allocator::retire_published(p, false);
-            }
-            let _priv = leap_sys::allocator::enter_zygote_private();
-            self.open_dirs.push(d);
-        }
-        let Some(OverlayDir::Open(dir)) = &mut self.root[d] else { unreachable!() };
-        if !matches!(dir[l], Some(OverlayChunk::Open(_))) {
+        if !matches!(self.root[c], Some(OverlayChunk::Open(_))) {
             let mut retired_chunk = None;
-            let fresh = match &dir[l] {
+            let fresh = match &self.root[c] {
                 Some(OverlayChunk::Frozen(r)) => {
-                    retired_chunk = Some(*r as *const [Option<T>; 64]);
+                    retired_chunk = Some(*r as *const [Option<T>; OVERLAY_CHUNK_LEN]);
                     Box::new(**r)
                 }
                 Some(OverlayChunk::Open(_)) => unreachable!(),
-                None => Box::new([None; 64]),
+                None => Box::new([None; OVERLAY_CHUNK_LEN]),
             };
-            dir[l] = Some(OverlayChunk::Open(fresh));
+            self.root[c] = Some(OverlayChunk::Open(fresh));
             if let Some(p) = retired_chunk {
-                leap_sys::allocator::retire_published(p, false);
+                leap_sys::allocator::retire_published(p, true);
             }
-            let _priv = leap_sys::allocator::enter_zygote_private();
-            self.open_leaves.push((d, l));
+            let _priv = routing.then(leap_sys::allocator::enter_zygote_private);
+            self.open_leaves.push(c);
         }
-        if let Some(OverlayChunk::Open(b)) = &mut dir[l] {
-            b[id & 63] = val;
+        if let Some(OverlayChunk::Open(b)) = &mut self.root[c] {
+            b[id & OVERLAY_CHUNK_MASK] = val;
         }
         if val.is_some() {
             self.non_empty = true;
-            let _priv = leap_sys::allocator::enter_zygote_private();
+            let _priv = routing.then(leap_sys::allocator::enter_zygote_private);
             self.dirty_ids.push(id);
         }
     }
@@ -820,7 +798,18 @@ impl<H: Host> Functions<H> {
         self.zygote_code.forget_private_in_lane();
         self.zygote_const_failed.forget_private_in_lane();
         self.zygote_changed_idx.forget_private_in_lane();
-        let fresh_bits = self.changed_bits.clone();
+        let words = self.len().div_ceil(64).max(self.changed_bits.len());
+        let mut fresh_bits = vec![0u64; words].into_boxed_slice();
+        fresh_bits[..self.changed_bits.len()].copy_from_slice(&self.changed_bits);
+        if self.zygote_changed_bits.non_empty {
+            self.zygote_changed_bits.for_each(|w, val| {
+                if w < fresh_bits.len() {
+                    fresh_bits[w] |= val;
+                }
+            });
+            let old_zcb = std::mem::replace(&mut self.zygote_changed_bits, ChunkedOverlay::empty());
+            std::mem::forget(old_zcb);
+        }
         let old_bits = std::mem::replace(&mut self.changed_bits, fresh_bits);
         std::mem::forget(old_bits);
         if !self.changed.is_empty() {
@@ -838,10 +827,17 @@ impl<H: Host> Functions<H> {
             let cur = leap_sys::allocator::publish_epoch();
             if self.added_epoch < cur {
                 if self.added.capacity() > 0 {
-                    let _shared = leap_sys::allocator::enter_zygote_shared();
-                    let fresh_added = self.added.clone();
+                    let fresh_added = {
+                        let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+                        self.added.clone()
+                    };
                     let old_added = std::mem::replace(&mut self.added, fresh_added);
+                    let old_ptr = old_added.as_ptr() as usize;
+                    let old_bytes = old_added.capacity() * std::mem::size_of::<Fun<H>>();
                     std::mem::forget(old_added);
+                    if old_bytes > 0 {
+                        leap_sys::allocator::retire_published_generation(old_ptr, old_bytes, true);
+                    }
                 }
                 self.added_epoch = cur;
             }
@@ -858,7 +854,7 @@ impl<H: Host> Functions<H> {
             let _priv = leap_sys::allocator::enter_zygote_private();
             std::mem::take(&mut self.changed)
         };
-        let _shared = leap_sys::allocator::enter_zygote_shared();
+        let _dense = leap_sys::allocator::enter_zygote_dense();
         let mut ids = {
             let _priv = leap_sys::allocator::enter_zygote_private();
             Vec::with_capacity(drained.len())
@@ -868,32 +864,63 @@ impl<H: Host> Functions<H> {
             if fun_box.head.as_ref().is_some_and(Head::needs_freeze_for_fork) {
                 fun_box.head.as_mut().unwrap().freeze_for_fork();
             }
-            let _priv_ids = {
+            {
                 let _priv = leap_sys::allocator::enter_zygote_private();
                 ids.push(id32);
-            };
-            let _ = _priv_ids;
+            }
             slab.push(*fun_box);
         }
         let sealed: &'static [Fun<H>] = Box::leak(slab.into_boxed_slice());
         if self.zygote_changed_tail.len() == 64 {
-            let old_tail = std::mem::take(&mut self.zygote_changed_tail);
-            let sealed_block: &'static [&'static [Fun<H>]] = Box::leak(old_tail.into_boxed_slice());
-            let old_blocks = std::mem::take(&mut self.zygote_changed_blocks);
-            let mut fresh_blocks = Vec::with_capacity(old_blocks.len() + 1);
-            fresh_blocks.extend(old_blocks);
+            let mut old_tail = std::mem::take(&mut self.zygote_changed_tail);
+            let old_tail_ptr = old_tail.as_ptr() as usize;
+            let old_tail_bytes = old_tail.capacity() * std::mem::size_of::<&'static [Fun<H>]>();
+            let sealed_block: &'static [&'static [Fun<H>]] = {
+                let mut v = Vec::with_capacity(old_tail.len());
+                v.extend(old_tail.drain(..));
+                std::mem::forget(old_tail);
+                if old_tail_bytes > 0 {
+                    leap_sys::allocator::retire_published_generation(old_tail_ptr, old_tail_bytes, true);
+                }
+                Box::leak(v.into_boxed_slice())
+            };
+            let mut old_blocks = std::mem::take(&mut self.zygote_changed_blocks);
+            let old_ptr = old_blocks.as_ptr() as usize;
+            let old_bytes = old_blocks.capacity() * std::mem::size_of::<&'static [&'static [Fun<H>]]>();
+            let next_cap = old_blocks.len() + 1;
+            let mut fresh_blocks = {
+                let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+                Vec::with_capacity(next_cap)
+            };
+            fresh_blocks.extend(old_blocks.drain(..));
+            std::mem::forget(old_blocks);
+            if old_bytes > 0 {
+                leap_sys::allocator::retire_published_generation(old_ptr, old_bytes, true);
+            }
             fresh_blocks.push(sealed_block);
             self.zygote_changed_blocks = fresh_blocks;
             self.zygote_changed_tail_epoch = cur;
         } else if self.zygote_changed_tail_epoch < cur && !self.zygote_changed_tail.is_empty() {
-            let old_tail = std::mem::take(&mut self.zygote_changed_tail);
-            let mut fresh_tail = Vec::with_capacity(old_tail.len() + 1);
-            fresh_tail.extend(old_tail);
+            let mut old_tail = std::mem::take(&mut self.zygote_changed_tail);
+            let old_ptr = old_tail.as_ptr() as usize;
+            let old_bytes = old_tail.capacity() * std::mem::size_of::<std::mem::ManuallyDrop<Box<[Fun<H>]>>>();
+            let mut fresh_tail = {
+                let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+                Vec::with_capacity(old_tail.len() + 1)
+            };
+            fresh_tail.extend(old_tail.drain(..));
+            std::mem::forget(old_tail);
+            if old_bytes > 0 {
+                leap_sys::allocator::retire_published_generation(old_ptr, old_bytes, true);
+            }
             self.zygote_changed_tail = fresh_tail;
             self.zygote_changed_tail_epoch = cur;
         }
         let slab_idx = ((self.zygote_changed_blocks.len() << 6) + self.zygote_changed_tail.len()) as u32;
-        self.zygote_changed_tail.push(sealed);
+        {
+            let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+            self.zygote_changed_tail.push(sealed);
+        }
         self.zygote_changed_tail_epoch = cur;
         for (item_idx, id32) in ids.into_iter().enumerate() {
             self.zygote_changed_idx.set(id32 as usize, Some((slab_idx, item_idx as u32)));
@@ -918,23 +945,45 @@ impl<H: Host> Functions<H> {
     }
 
     pub(crate) fn push_added(&mut self, fun: Fun<H>) {
-        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        let routing = leap_sys::allocator::zygote_routing();
         self.ensure_added_epoch();
-        if self.lane_frozen && leap_sys::allocator::zygote_routing() && self.added.len() == 64 {
+        if self.lane_frozen && routing && self.added.len() == 64 {
             let mut full = std::mem::take(&mut self.added);
-            for fun in &mut full {
-                if fun.head.as_ref().is_some_and(Head::needs_freeze_for_fork) {
-                    fun.head.as_mut().unwrap().freeze_for_fork();
+            let full_ptr = full.as_ptr() as usize;
+            let full_bytes = full.capacity() * std::mem::size_of::<Fun<H>>();
+            let sealed = {
+                let _dense = leap_sys::allocator::enter_zygote_dense();
+                let mut dense_chunk = Vec::with_capacity(full.len());
+                for mut fun in full.drain(..) {
+                    if fun.head.as_ref().is_some_and(Head::needs_freeze_for_fork) {
+                        fun.head.as_mut().unwrap().freeze_for_fork();
+                    }
+                    dense_chunk.push(fun);
                 }
+                std::mem::forget(full);
+                if full_bytes > 0 {
+                    leap_sys::allocator::retire_published_generation(full_ptr, full_bytes, true);
+                }
+                Box::leak(dense_chunk.into_boxed_slice())
+            };
+            let mut old_pub = std::mem::take(&mut self.pub_added);
+            let old_ptr = old_pub.as_ptr() as usize;
+            let old_bytes = old_pub.capacity() * std::mem::size_of::<&'static [Fun<H>]>();
+            let next_cap = old_pub.len() + 1;
+            let mut fresh_pub = {
+                let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+                Vec::with_capacity(next_cap)
+            };
+            fresh_pub.extend(old_pub.drain(..));
+            std::mem::forget(old_pub);
+            if old_bytes > 0 {
+                leap_sys::allocator::retire_published_generation(old_ptr, old_bytes, true);
             }
-            let sealed: &'static [Fun<H>] = Box::leak(full.into_boxed_slice());
-            let old_pub = std::mem::take(&mut self.pub_added);
-            let mut fresh_pub = Vec::with_capacity(old_pub.len() + 1);
-            fresh_pub.extend(old_pub);
             fresh_pub.push(sealed);
             self.pub_added = fresh_pub;
             self.pub_added_len += 64;
         }
+        let _ded = routing.then(leap_sys::allocator::enter_zygote_dedicated_pages);
         self.added.push(fun);
     }
 
@@ -978,8 +1027,27 @@ impl<H: Host> Functions<H> {
     fn is_changed(&self, id: usize) -> bool {
         let word = id >> 6;
         let mask = 1u64 << (id & 63);
-        ((!self.changed.is_empty() || !self.zygote_changed.is_empty()) && (self.changed_bits[word] & mask) != 0)
+        self.changed_bits.get(word).is_some_and(|&w| (w & mask) != 0)
             || (self.zygote_changed_bits.non_empty && (self.zygote_changed_bits.get(word).unwrap_or(0) & mask) != 0)
+    }
+
+    #[inline]
+    fn mark_changed_bit(&mut self, id: usize) {
+        let word = id >> 6;
+        let bit = 1u64 << (id & 63);
+        if self.lane_frozen && leap_sys::allocator::zygote_routing() {
+            let cur_w = self.zygote_changed_bits.get(word).unwrap_or(0);
+            if cur_w & bit == 0 {
+                self.zygote_changed_bits.set(word, Some(cur_w | bit));
+            }
+        } else {
+            if word >= self.changed_bits.len() {
+                let mut v = self.changed_bits.to_vec();
+                v.resize(word + 1, 0);
+                self.changed_bits = v.into_boxed_slice();
+            }
+            self.changed_bits[word] |= bit;
+        }
     }
 
     #[inline]
@@ -997,10 +1065,10 @@ impl<H: Host> Functions<H> {
 
     #[inline]
     fn get_changed(&self, id32: u32) -> Option<&Fun<H>> {
-        if let Some(f) = self.changed.get(&id32) {
+        if !self.changed.is_empty() && let Some(f) = self.changed.get(&id32) {
             return Some(f.as_ref());
         }
-        if let Some(f) = self.zygote_changed.get(&id32) {
+        if !self.zygote_changed.is_empty() && let Some(f) = self.zygote_changed.get(&id32) {
             return Some(f.as_ref());
         }
         self.get_changed_dir(id32)
@@ -1088,19 +1156,19 @@ impl<H: Host> std::ops::Index<usize> for Functions<H> {
             let off = id - n;
             let pa = self.pub_added_len;
             if off < pa {
-                if let Some(f) = self.get_changed(id as u32) {
-                    f
-                } else {
+                if !self.is_changed(id) {
                     &self.pub_added[off >> 6][off & 63]
+                } else {
+                    self.get_changed(id as u32).expect("changed function entry")
                 }
             } else {
                 let off2 = off - pa;
                 let za = self.zygote_added.len();
                 if off2 < za {
-                    if let Some(f) = self.get_changed(id as u32) {
-                        f
-                    } else {
+                    if !self.is_changed(id) {
                         &self.zygote_added[off2]
+                    } else {
+                        self.get_changed(id as u32).expect("changed function entry")
                     }
                 } else {
                     &self.added[off2 - za]
@@ -1118,16 +1186,7 @@ impl<H: Host> std::ops::IndexMut<usize> for Functions<H> {
         let id32 = id as u32;
         if id < n {
             self.ensure_changed_epoch();
-            let word = id >> 6;
-            let bit = 1u64 << (id & 63);
-            if self.lane_frozen && leap_sys::allocator::zygote_routing() {
-                let cur_w = self.zygote_changed_bits.get(word).unwrap_or(0);
-                if cur_w & bit == 0 {
-                    self.zygote_changed_bits.set(word, Some(cur_w | bit));
-                }
-            } else {
-                self.changed_bits[word] |= bit;
-            }
+            self.mark_changed_bit(id);
             if !self.changed.contains_key(&id32) {
                 let seed = self.zygote_changed.get(&id32).map(|f| f.as_ref())
                     .or_else(|| self.get_changed_dir(id32))
@@ -1146,6 +1205,7 @@ impl<H: Host> std::ops::IndexMut<usize> for Functions<H> {
             let pa = self.pub_added_len;
             if off < pa {
                 self.ensure_changed_epoch();
+                self.mark_changed_bit(id);
                 if !self.changed.contains_key(&id32) {
                     let seed = self.zygote_changed.get(&id32).map(|f| f.as_ref())
                         .or_else(|| self.get_changed_dir(id32))
@@ -1164,6 +1224,7 @@ impl<H: Host> std::ops::IndexMut<usize> for Functions<H> {
                 let za = self.zygote_added.len();
                 if off2 < za {
                     self.ensure_changed_epoch();
+                    self.mark_changed_bit(id);
                     if !self.changed.contains_key(&id32) {
                         let seed = self.zygote_changed.get(&id32).map(|f| f.as_ref())
                             .or_else(|| self.get_changed_dir(id32))
@@ -1462,7 +1523,9 @@ struct EntryTable<H: Host> {
     frozen_pub_own: usize,
     zygote_own: &'static [Entry<H>],
     zygote_static: ChunkedOverlay<StaticEntry>,
-    pub_overrides: Vec<&'static FxHashMap<u32, Entry<H>>>,
+    /// Three inline published override tiers (`[0]=big`, `[1]=mid`, `[2]=small`), newest tier checked first.
+    pub_overrides: [Option<&'static FxHashMap<u32, Entry<H>>>; 3],
+    has_pub_overrides: bool,
     zygote_overrides: &'static FxHashMap<u32, Entry<H>>,
     zygote_overridden_non_slow: bool,
     own: Vec<Entry<H>>,
@@ -1481,7 +1544,8 @@ impl<H: Host> EntryTable<H> {
             frozen_pub_own: 0,
             zygote_own: &[],
             zygote_static: ChunkedOverlay::empty(),
-            pub_overrides: Vec::new(),
+            pub_overrides: [None; 3],
+            has_pub_overrides: false,
             zygote_overrides: Box::leak(Box::default()),
             zygote_overridden_non_slow: false,
             own: Vec::new(),
@@ -1498,58 +1562,109 @@ impl<H: Host> EntryTable<H> {
             let cur = leap_sys::allocator::publish_epoch();
             if self.own_epoch < cur {
                 if self.own.capacity() > 0 {
-                    let _shared = leap_sys::allocator::enter_zygote_shared();
-                    let fresh = self.own.clone();
+                    let fresh = {
+                        let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                        self.own.clone()
+                    };
                     let old = std::mem::replace(&mut self.own, fresh);
+                    let old_ptr = old.as_ptr() as usize;
+                    let old_bytes = old.capacity() * std::mem::size_of::<Entry<H>>();
                     std::mem::forget(old);
+                    if old_bytes > 0 {
+                        leap_sys::allocator::retire_published_generation(old_ptr, old_bytes, true);
+                    }
                 }
                 self.own_epoch = cur;
             }
         }
     }
     fn ensure_overrides_epoch(&mut self) {
+        const SMALL_CAP: usize = 64;
+        #[inline]
+        fn mid_cap(big_len: usize) -> usize {
+            512usize.max(big_len.isqrt().saturating_mul(4))
+        }
+        fn retire_ov_map<H: Host>(m: &'static FxHashMap<u32, Entry<H>>) {
+            if let Some((k, _)) = m.iter().next() {
+                leap_sys::allocator::retire_published_generation(
+                    k as *const u32 as usize,
+                    m.capacity() * std::mem::size_of::<(u32, Entry<H>)>(),
+                    true,
+                );
+            }
+            let box_ptr: *const FxHashMap<u32, Entry<H>> = m;
+            leap_sys::allocator::retire_published_generation(
+                box_ptr as usize,
+                std::mem::size_of::<FxHashMap<u32, Entry<H>>>(),
+                true,
+            );
+        }
         if leap_sys::allocator::zygote_routing() {
             let cur = leap_sys::allocator::publish_epoch();
             if self.overrides_epoch < cur {
-                if self.overrides.len() >= 64 {
-                    let _shared = leap_sys::allocator::enter_zygote_shared();
+                if !self.overrides.is_empty() {
                     let old_ov = std::mem::take(&mut self.overrides);
-                    let old_layers = std::mem::take(&mut self.pub_overrides);
-                    let mut fresh_layers = Vec::with_capacity(old_layers.len() + 1);
-                    fresh_layers.extend(old_layers);
-                    if fresh_layers.last().is_some_and(|top| top.len() <= old_ov.len()) {
-                        let mut to_merge = {
-                            let _priv = leap_sys::allocator::enter_zygote_private();
-                            Vec::new()
+                    let small_len = self.pub_overrides[2].as_ref().map_or(0, |m| m.len());
+                    let mid_len = self.pub_overrides[1].as_ref().map_or(0, |m| m.len());
+                    let big_len = self.pub_overrides[0].as_ref().map_or(0, |m| m.len());
+                    let s_total = old_ov.len() + small_len;
+                    if self.pub_overrides[2].is_none() && old_ov.len() <= SMALL_CAP {
+                        let boxed: &'static FxHashMap<u32, Entry<H>> = {
+                            let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                            Box::leak(Box::new(old_ov))
                         };
-                        let mut total = old_ov.len();
-                        while let Some(top) = fresh_layers.last()
-                            && top.len() <= total
-                        {
-                            let top = fresh_layers.pop().unwrap();
-                            total += top.len();
-                            let _priv = leap_sys::allocator::enter_zygote_private();
-                            to_merge.push(top);
-                        }
-                        let mut merged = FxHashMap::with_capacity_and_hasher(total, Default::default());
-                        for (&k, &v) in &old_ov {
-                            merged.insert(k, v);
-                        }
-                        for top in &to_merge {
-                            for (&k, &v) in top.iter() {
-                                merged.entry(k).or_insert(v);
-                            }
-                        }
-                        std::mem::forget(old_ov);
-                        fresh_layers.push(Box::leak(Box::new(merged)));
+                        self.pub_overrides[2] = Some(boxed);
                     } else {
-                        fresh_layers.push(Box::leak(Box::new(old_ov)));
+                        let (target_tier, total, merge_mid, merge_big) = if s_total <= SMALL_CAP {
+                            (2usize, s_total, false, false)
+                        } else {
+                            let m_total = s_total + mid_len;
+                            if m_total <= mid_cap(big_len) {
+                                (1usize, m_total, true, false)
+                            } else {
+                                (0usize, m_total + big_len, true, true)
+                            }
+                        };
+                        let small = self.pub_overrides[2].take();
+                        let mid = if merge_mid { self.pub_overrides[1].take() } else { None };
+                        let big = if merge_big { self.pub_overrides[0].take() } else { None };
+                        let mut merged = {
+                            let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+                            FxHashMap::with_capacity_and_hasher(total, Default::default())
+                        };
+                        // Insert newest-first with `or_insert` so newer overrides win.
+                        for (&k, &v) in &old_ov { merged.insert(k, v); }
+                        if let Some(t) = &small {
+                            for (&k, &v) in t.iter() { merged.entry(k).or_insert(v); }
+                        }
+                        if let Some(t) = &mid {
+                            for (&k, &v) in t.iter() { merged.entry(k).or_insert(v); }
+                        }
+                        if let Some(t) = &big {
+                            for (&k, &v) in t.iter() { merged.entry(k).or_insert(v); }
+                        }
+                        let old_ptr = old_ov.iter().next().map_or(0, |(k, _)| k as *const u32 as usize);
+                        let old_cap = old_ov.capacity();
+                        std::mem::forget(old_ov);
+                        let boxed = {
+                            let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                            Box::leak(Box::new(merged))
+                        };
+                        self.pub_overrides[target_tier] = Some(boxed);
+                        if old_ptr != 0 {
+                            leap_sys::allocator::retire_published_generation(
+                                old_ptr,
+                                old_cap * std::mem::size_of::<(u32, Entry<H>)>(),
+                                true,
+                            );
+                        }
+                        if let Some(t) = small { retire_ov_map(t); }
+                        if let Some(t) = mid { retire_ov_map(t); }
+                        if let Some(t) = big { retire_ov_map(t); }
                     }
-                    self.pub_overrides = fresh_layers;
+                    self.has_pub_overrides = true;
                 } else if self.overrides.capacity() > 0 {
-                    let _shared = leap_sys::allocator::enter_zygote_shared();
-                    let fresh = self.overrides.clone();
-                    let old = std::mem::replace(&mut self.overrides, fresh);
+                    let old = std::mem::take(&mut self.overrides);
                     std::mem::forget(old);
                 }
                 self.overrides_epoch = cur;
@@ -1557,18 +1672,38 @@ impl<H: Host> EntryTable<H> {
         }
     }
     fn push(&mut self, e: Entry<H>) {
-        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        let routing = leap_sys::allocator::zygote_routing();
         self.ensure_own_epoch();
-        if !self.base.is_empty() && leap_sys::allocator::zygote_routing() && self.own.len() == 64 {
+        if !self.base.is_empty() && routing && self.own.len() == 64 {
             let full = std::mem::take(&mut self.own);
-            let sealed: &'static [Entry<H>] = Box::leak(full.into_boxed_slice());
-            let old_pub = std::mem::take(&mut self.pub_own);
-            let mut fresh_pub = Vec::with_capacity(old_pub.len() + 1);
-            fresh_pub.extend(old_pub);
+            let full_ptr = full.as_ptr() as usize;
+            let full_bytes = full.capacity() * std::mem::size_of::<Entry<H>>();
+            let sealed: &'static [Entry<H>] = {
+                let _dense = leap_sys::allocator::enter_zygote_dense();
+                let dense_chunk = full.as_slice().to_vec().into_boxed_slice();
+                std::mem::forget(full);
+                if full_bytes > 0 {
+                    leap_sys::allocator::retire_published_generation(full_ptr, full_bytes, true);
+                }
+                Box::leak(dense_chunk)
+            };
+            let mut old_pub = std::mem::take(&mut self.pub_own);
+            let old_ptr = old_pub.as_ptr() as usize;
+            let old_bytes = old_pub.capacity() * std::mem::size_of::<&'static [Entry<H>]>();
+            let mut fresh_pub = {
+                let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+                Vec::with_capacity(old_pub.len() + 1)
+            };
+            fresh_pub.extend(old_pub.drain(..));
+            std::mem::forget(old_pub);
+            if old_bytes > 0 {
+                leap_sys::allocator::retire_published_generation(old_ptr, old_bytes, true);
+            }
             fresh_pub.push(sealed);
             self.pub_own = fresh_pub;
             self.pub_own_len += 64;
         }
+        let _eph = routing.then(leap_sys::allocator::enter_zygote_ephemeral);
         self.own.push(e);
     }
     fn resize_slow(&mut self, len: usize) {
@@ -1600,19 +1735,23 @@ impl<H: Host> EntryTable<H> {
         }
     }
     #[inline(always)]
+    fn get_published_override(&self, id32: u32) -> Option<&Entry<H>> {
+        if !self.zygote_overrides.is_empty() && let Some(ov) = self.zygote_overrides.get(&id32) {
+            return Some(ov);
+        }
+        if self.has_pub_overrides {
+            if let Some(l) = &self.pub_overrides[2] && let Some(ov) = l.get(&id32) { return Some(ov); }
+            if let Some(l) = &self.pub_overrides[1] && let Some(ov) = l.get(&id32) { return Some(ov); }
+            if let Some(l) = &self.pub_overrides[0] && let Some(ov) = l.get(&id32) { return Some(ov); }
+        }
+        None
+    }
+    #[inline(always)]
     fn get_override(&self, id32: u32) -> Option<&Entry<H>> {
         if !self.overrides.is_empty() && let Some(ov) = self.overrides.get(&id32) {
             return Some(ov);
         }
-        if !self.zygote_overrides.is_empty() && let Some(ov) = self.zygote_overrides.get(&id32) {
-            return Some(ov);
-        }
-        for layer in self.pub_overrides.iter().rev() {
-            if let Some(ov) = layer.get(&id32) {
-                return Some(ov);
-            }
-        }
-        None
+        self.get_published_override(id32)
     }
     #[inline(always)]
     fn get_copy_opt(&self, id: usize) -> Option<Entry<H>> {
@@ -1623,51 +1762,46 @@ impl<H: Host> EntryTable<H> {
         }
     }
     #[inline(always)]
+    fn resolve_override_copy(&self, id: usize, id32: u32, fallback: Entry<H>) -> Entry<H> {
+        if !self.overrides.is_empty() && let Some(&ov) = self.overrides.get(&id32) {
+            return ov;
+        }
+        if let Some(se) = self.zygote_static.get(id) {
+            return se.into_entry();
+        }
+        if let Some(&ov) = self.get_published_override(id32) {
+            return ov;
+        }
+        fallback
+    }
+    #[inline(always)]
     fn get_copy(&self, id: usize) -> Entry<H> {
         let b = self.base.len();
         let id32 = id as u32;
         if id < b {
             let e = self.base[id];
             if matches!(e, Entry::Slow) || self.overridden_non_slow || self.zygote_overridden_non_slow {
-                if !self.overrides.is_empty() && let Some(&ov) = self.overrides.get(&id32) {
-                    return ov;
-                }
-                if let Some(se) = self.zygote_static.get(id) {
-                    return se.into_entry();
-                }
-                if let Some(&ov) = self.get_override(id32) {
-                    return ov;
-                }
+                return self.resolve_override_copy(id, id32, e);
             }
             e
         } else {
             let off = id - b;
             let po = self.pub_own_len;
             if off < po {
-                if !self.overrides.is_empty() && let Some(&ov) = self.overrides.get(&id32) {
-                    return ov;
+                let e = self.pub_own[off >> 6][off & 63];
+                if matches!(e, Entry::Slow) || self.overridden_non_slow || self.zygote_overridden_non_slow {
+                    return self.resolve_override_copy(id, id32, e);
                 }
-                if let Some(se) = self.zygote_static.get(id) {
-                    return se.into_entry();
-                }
-                if let Some(&ov) = self.get_override(id32) {
-                    return ov;
-                }
-                self.pub_own[off >> 6][off & 63]
+                e
             } else {
                 let off2 = off - po;
                 let z = self.zygote_own.len();
                 if off2 < z {
-                    if !self.overrides.is_empty() && let Some(&ov) = self.overrides.get(&id32) {
-                        return ov;
+                    let e = self.zygote_own[off2];
+                    if matches!(e, Entry::Slow) || self.overridden_non_slow || self.zygote_overridden_non_slow {
+                        return self.resolve_override_copy(id, id32, e);
                     }
-                    if let Some(se) = self.zygote_static.get(id) {
-                        return se.into_entry();
-                    }
-                    if let Some(&ov) = self.get_override(id32) {
-                        return ov;
-                    }
-                    self.zygote_own[off2]
+                    e
                 } else {
                     self.own[off2 - z]
                 }
@@ -1676,36 +1810,45 @@ impl<H: Host> EntryTable<H> {
     }
     #[inline]
     fn set(&mut self, id: usize, val: Entry<H>) {
-        let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+        let routing = leap_sys::allocator::zygote_routing();
         let b = self.base.len();
         if id < b {
             if !matches!(self.base[id], Entry::Slow) {
                 self.overridden_non_slow = true;
             }
-            if leap_sys::allocator::zygote_routing() && let Some(se) = StaticEntry::from_entry(val) {
+            if routing && let Some(se) = StaticEntry::from_entry(val) {
                 self.zygote_static.set(id, Some(se));
                 return;
             }
+            let _ded = routing.then(leap_sys::allocator::enter_zygote_dedicated_pages);
             self.ensure_overrides_epoch();
             self.overrides.insert(id as u32, val);
         } else {
             let off = id - b;
             let po = self.pub_own_len;
             if off < po {
-                if leap_sys::allocator::zygote_routing() && let Some(se) = StaticEntry::from_entry(val) {
+                if !matches!(self.pub_own[off >> 6][off & 63], Entry::Slow) {
+                    self.overridden_non_slow = true;
+                }
+                if routing && let Some(se) = StaticEntry::from_entry(val) {
                     self.zygote_static.set(id, Some(se));
                     return;
                 }
+                let _ded = routing.then(leap_sys::allocator::enter_zygote_dedicated_pages);
                 self.ensure_overrides_epoch();
                 self.overrides.insert(id as u32, val);
             } else {
                 let off2 = off - po;
                 let z = self.zygote_own.len();
                 if off2 < z {
-                    if leap_sys::allocator::zygote_routing() && let Some(se) = StaticEntry::from_entry(val) {
+                    if !matches!(self.zygote_own[off2], Entry::Slow) {
+                        self.overridden_non_slow = true;
+                    }
+                    if routing && let Some(se) = StaticEntry::from_entry(val) {
                         self.zygote_static.set(id, Some(se));
                         return;
                     }
+                    let _ded = routing.then(leap_sys::allocator::enter_zygote_dedicated_pages);
                     self.ensure_overrides_epoch();
                     self.overrides.insert(id as u32, val);
                 } else {
@@ -1735,18 +1878,24 @@ impl<H: Host> std::ops::Index<usize> for EntryTable<H> {
             let off = id - b;
             let po = self.pub_own_len;
             if off < po {
-                if let Some(ov) = self.get_override(id32) {
-                    return ov;
+                let e = &self.pub_own[off >> 6][off & 63];
+                if matches!(e, Entry::Slow) || self.overridden_non_slow || self.zygote_overridden_non_slow {
+                    if let Some(ov) = self.get_override(id32) {
+                        return ov;
+                    }
                 }
-                &self.pub_own[off >> 6][off & 63]
+                e
             } else {
                 let off2 = off - po;
                 let z = self.zygote_own.len();
                 if off2 < z {
-                    if let Some(ov) = self.get_override(id32) {
-                        return ov;
+                    let e = &self.zygote_own[off2];
+                    if matches!(e, Entry::Slow) || self.overridden_non_slow || self.zygote_overridden_non_slow {
+                        if let Some(ov) = self.get_override(id32) {
+                            return ov;
+                        }
                     }
-                    &self.zygote_own[off2]
+                    e
                 } else {
                     &self.own[off2 - z]
                 }
@@ -1763,9 +1912,11 @@ pub struct Rt<H: Host> {
     pub(crate) calls: Vec<u32>,
     by_name: NameMap<u32>,
     by_name_epoch: u64,
-    pub_by_name: Vec<&'static NameMap<u32>>,
+    /// Three inline published name-index tiers (`[0]=big`, `[1]=mid`, `[2]=small`), newest tier checked first.
+    pub_by_name: [Option<&'static NameMap<u32>>; 3],
     /// The names registered before `layer_for_zygote` (frozen base), read here and never written.
     base_by_name: NameMap<u32>,
+    sealed_base_by_name: Option<&'static NameMap<u32>>,
     /// The names the process this one was forked from registered ([`Rt::begin_learning`]), read here and never written:
     /// a forked lane registers into `by_name`, a table of its own, so that it copies none of the inherited table's
     /// pages.
@@ -1845,7 +1996,7 @@ pub struct Rt<H: Host> {
 
 impl<H: Host> Rt<H> {
     pub fn new(host: H) -> Self {
-        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), by_name_epoch: 0, pub_by_name: Vec::new(), base_by_name: Default::default(), inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: EntryTable::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None }
+        Rt { registered_suffixes: Default::default(), fns: Functions::new(), signature_errors: Vec::new(), calls: Vec::new(), imported_names: Default::default(), by_name: Default::default(), by_name_epoch: 0, pub_by_name: [None; 3], base_by_name: Default::default(), sealed_base_by_name: None, inherited_by_name: Default::default(), prims: ByText(FxHashMap::default()), overrides: ByText(FxHashMap::default()), specialized: ByText(FxHashMap::default()), reduced_original: FxHashMap::default(), exported_original: FxHashMap::default(), inits: FxHashMap::default(), uninitialized: FxHashMap::default(), stack: Stack::new(), entry: EntryTable::new(), host, externs_reached: Default::default(), trace: false, check_ownership: false, trace_frames: false, profile: None, meter: None, categories: None, inline_bodies: FxHashMap::default(), primitive_builtins: Default::default(), frames: Vec::new(), trapped_frames: Vec::new(), initializing: 0, init_order: Vec::new(), init_origins: Vec::new(), io: Default::default(), tasks: crate::tasks::Tasks::new(), background_tasks: Vec::new(), native: None, fallback_native: FxHashMap::default(), prepared: None, taken: Default::default(), learning: None, directory_key: None }
     }
 
     /// Replace the temporary cold-load name hash map with a compact imported `FunctionIndex` and trim slack.
@@ -2353,50 +2504,103 @@ impl<H: Host> Rt<H> {
         let (kind, host) = self.registered_kind(name);
         self.install_head(name, None, kind, host);
         if leap_sys::allocator::zygote_routing() {
+            const SMALL_CAP: usize = 128;
+            #[inline]
+            fn mid_cap(big_len: usize) -> usize {
+                1024usize.max(big_len.isqrt().saturating_mul(8))
+            }
+            fn retire_name_map(m: &'static NameMap<u32>) {
+                if let Some((k, _)) = m.iter().next() {
+                    leap_sys::allocator::retire_published_generation(
+                        k as *const NameKey as usize,
+                        m.capacity() * std::mem::size_of::<(NameKey, u32)>(),
+                        true,
+                    );
+                }
+                leap_sys::allocator::retire_published_generation(
+                    m as *const NameMap<u32> as usize,
+                    std::mem::size_of::<NameMap<u32>>(),
+                    true,
+                );
+            }
             let cur = leap_sys::allocator::publish_epoch();
             if self.by_name_epoch < cur {
-                if self.by_name.len() >= 64 {
+                if !self.by_name.is_empty() {
                     let old = std::mem::take(&mut self.by_name);
-                    let mut fresh_layers = self.pub_by_name.clone();
-                    if fresh_layers.last().is_some_and(|top| top.len() <= old.len()) {
-                        let mut to_merge = {
-                            let _priv = leap_sys::allocator::enter_zygote_private();
-                            Vec::new()
+                    let [big, mid, small] = self.pub_by_name;
+                    let s_total = old.len() + small.map_or(0, NameMap::len);
+                    if small.is_none() && old.len() <= SMALL_CAP {
+                        let boxed: &'static NameMap<u32> = {
+                            let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                            Box::leak(Box::new(old))
                         };
-                        let mut total = old.len();
-                        while let Some(&top) = fresh_layers.last()
-                            && top.len() <= total
-                        {
-                            fresh_layers.pop();
-                            total += top.len();
-                            let _priv = leap_sys::allocator::enter_zygote_private();
-                            to_merge.push(top);
+                        self.pub_by_name[2] = Some(boxed);
+                    } else {
+                        let (target_tier, total, merge_mid, merge_big) = if s_total <= SMALL_CAP {
+                            (2usize, s_total, false, false)
+                        } else {
+                            let m_total = s_total + mid.map_or(0, NameMap::len);
+                            if m_total <= mid_cap(big.map_or(0, NameMap::len)) {
+                                (1usize, m_total, true, false)
+                            } else {
+                                (0usize, m_total + big.map_or(0, NameMap::len), true, true)
+                            }
+                        };
+                        let mut merged: NameMap<u32> = {
+                            let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+                            hashbrown::HashMap::with_capacity_and_hasher(total, Default::default())
+                        };
+                        for (k, &v) in &old { merged.insert(k.clone(), v); }
+                        if let Some(t) = small {
+                            for (k, &v) in t { merged.entry(k.clone()).or_insert(v); }
                         }
-                        let mut merged: NameMap<u32> = hashbrown::HashMap::with_capacity_and_hasher(total, Default::default());
-                        for (k, &v) in &old {
-                            merged.insert(k.clone(), v);
+                        if merge_mid && let Some(t) = mid {
+                            for (k, &v) in t { merged.entry(k.clone()).or_insert(v); }
                         }
-                        for top in to_merge {
-                            for (k, &v) in top {
-                                merged.entry(k.clone()).or_insert(v);
+                        if merge_big && let Some(t) = big {
+                            for (k, &v) in t { merged.entry(k.clone()).or_insert(v); }
+                        }
+                        let old_ptr = old.iter().next().map_or(0, |(k, _)| k as *const NameKey as usize);
+                        let old_cap = old.capacity();
+                        std::mem::forget(old);
+                        let boxed: &'static NameMap<u32> = {
+                            let _eph = leap_sys::allocator::enter_zygote_ephemeral();
+                            Box::leak(Box::new(merged))
+                        };
+                        match target_tier {
+                            2 => self.pub_by_name[2] = Some(boxed),
+                            1 => {
+                                self.pub_by_name[1] = Some(boxed);
+                                self.pub_by_name[2] = None;
+                            }
+                            _ => {
+                                self.pub_by_name[0] = Some(boxed);
+                                self.pub_by_name[1] = None;
+                                self.pub_by_name[2] = None;
                             }
                         }
-                        std::mem::forget(old);
-                        fresh_layers.push(Box::leak(Box::new(merged)));
-                    } else {
-                        fresh_layers.push(Box::leak(Box::new(old)));
+                        if old_ptr != 0 {
+                            leap_sys::allocator::retire_published_generation(
+                                old_ptr,
+                                old_cap * std::mem::size_of::<(NameKey, u32)>(),
+                                true,
+                            );
+                        }
+                        if let Some(t) = small { retire_name_map(t); }
+                        if merge_mid && let Some(t) = mid { retire_name_map(t); }
+                        if merge_big && let Some(t) = big { retire_name_map(t); }
                     }
-                    let old_layers = std::mem::replace(&mut self.pub_by_name, fresh_layers);
-                    std::mem::forget(old_layers);
-                } else {
-                    let fresh = self.by_name.clone();
-                    let old = std::mem::replace(&mut self.by_name, fresh);
+                } else if self.by_name.capacity() > 0 {
+                    let old = std::mem::take(&mut self.by_name);
                     std::mem::forget(old);
                 }
                 self.by_name_epoch = cur;
             }
         }
-        self.by_name.insert(NameKey::of(name), i);
+        {
+            let _ded = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_dedicated_pages);
+            self.by_name.insert(NameKey::of(name), i);
+        }
         i
     }
 
@@ -2721,10 +2925,13 @@ impl<H: Host> Rt<H> {
         {
             return Some(id);
         }
-        for layer in self.pub_by_name.iter().rev() {
-            if let Some(&id) = layer.get(&NameRef(name)) {
-                return Some(id);
-            }
+        if let Some(layer) = self.pub_by_name[2] && let Some(&id) = layer.get(&NameRef(name)) { return Some(id); }
+        if let Some(layer) = self.pub_by_name[1] && let Some(&id) = layer.get(&NameRef(name)) { return Some(id); }
+        if let Some(layer) = self.pub_by_name[0] && let Some(&id) = layer.get(&NameRef(name)) { return Some(id); }
+        if let Some(base) = self.sealed_base_by_name
+            && let Some(&id) = base.get(&NameRef(name))
+        {
+            return Some(id);
         }
         if !self.base_by_name.is_empty()
             && let Some(&id) = self.base_by_name.get(&NameRef(name))
@@ -2746,10 +2953,25 @@ impl<H: Host> Rt<H> {
         {
             return Some(id);
         }
-        for layer in self.pub_by_name.iter().rev() {
-            if let Some((_, &id)) = layer.raw_entry().from_hash(hash, |key| matches(key.name())) {
-                return Some(id);
-            }
+        if let Some(layer) = self.pub_by_name[2]
+            && let Some((_, &id)) = layer.raw_entry().from_hash(hash, |key| matches(key.name()))
+        {
+            return Some(id);
+        }
+        if let Some(layer) = self.pub_by_name[1]
+            && let Some((_, &id)) = layer.raw_entry().from_hash(hash, |key| matches(key.name()))
+        {
+            return Some(id);
+        }
+        if let Some(layer) = self.pub_by_name[0]
+            && let Some((_, &id)) = layer.raw_entry().from_hash(hash, |key| matches(key.name()))
+        {
+            return Some(id);
+        }
+        if let Some(base) = self.sealed_base_by_name
+            && let Some((_, &id)) = base.raw_entry().from_hash(hash, |key| matches(key.name()))
+        {
+            return Some(id);
         }
         if !self.base_by_name.is_empty()
             && let Some((_, &id)) = self.base_by_name.raw_entry().from_hash(hash, |key| matches(key.name()))

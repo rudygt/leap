@@ -511,7 +511,7 @@ mod tests {
             crate::info::ExtEntry {
                 name: var,
                 prio: 0,
-                keys: Vec::new(),
+                keys: crate::shared::Shared::immutable(Vec::new()),
                 scope: None,
             },
             crate::record::MODULE_LAYER,

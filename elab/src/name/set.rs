@@ -2,28 +2,33 @@
 use super::Name;
 use crate::shared::{FrozenMap, Shared};
 
-const PAGE_BITS: u32 = 12;
+const PAGE_BITS: u32 = 10;
 const WORDS: usize = (1 << PAGE_BITS) / 64;
-const CHUNK_SHIFT: u32 = 6;
-const CHUNK_LEN: usize = 1 << CHUNK_SHIFT;
-const CHUNK_MASK: usize = CHUNK_LEN - 1;
-/// Dense 2-level directory covers pages `0..4096` (up to 16,777,216 interned names) with zero hashing.
-const DENSE_PAGE_LIMIT: u32 = 4096;
+const LEAF_SHIFT: u32 = 4;
+const LEAF_LEN: usize = 1 << LEAF_SHIFT;
+const LEAF_MASK: usize = LEAF_LEN - 1;
+const MID_SHIFT: u32 = 4;
+const MID_LEN: usize = 1 << MID_SHIFT;
+const MID_MASK: usize = MID_LEN - 1;
+const DIR_SHIFT: u32 = LEAF_SHIFT + MID_SHIFT; // 256 pages = 262,144 names per root slot
+/// Dense 2-level 16-way directory covers pages `0..16384` (up to 16,777,216 interned names) with zero hashing.
+const DENSE_PAGE_LIMIT: u32 = 16384;
 
 type BitPage = [u64; WORDS];
 const NONE_PAGE: Option<Shared<BitPage>> = None;
+const NONE_LEAF: Option<Shared<LeafChunk>> = None;
 
 #[derive(Clone, PartialEq, Eq)]
-struct PageChunk([Option<Shared<BitPage>>; CHUNK_LEN]);
+struct LeafChunk([Option<Shared<BitPage>>; LEAF_LEN]);
 
-impl Default for PageChunk {
+impl Default for LeafChunk {
     #[inline]
     fn default() -> Self {
-        Self([NONE_PAGE; CHUNK_LEN])
+        Self([NONE_PAGE; LEAF_LEN])
     }
 }
 
-impl PageChunk {
+impl LeafChunk {
     fn freeze(&mut self) {
         for slot in &mut self.0 {
             if let Some(page) = slot {
@@ -41,24 +46,50 @@ impl PageChunk {
             }
         }
     }
+}
 
-    fn is_empty(&self) -> bool {
-        self.0.iter().all(|s| s.is_none())
+#[derive(Clone, PartialEq, Eq)]
+struct MidChunk([Option<Shared<LeafChunk>>; MID_LEN]);
+
+impl Default for MidChunk {
+    #[inline]
+    fn default() -> Self {
+        Self([NONE_LEAF; MID_LEN])
+    }
+}
+
+impl MidChunk {
+    fn freeze(&mut self) {
+        for slot in &mut self.0 {
+            if let Some(leaf) = slot {
+                leaf.freeze_with(LeafChunk::freeze);
+            }
+        }
+    }
+
+    fn freeze_open(&mut self) {
+        for slot in &mut self.0 {
+            if let Some(leaf) = slot {
+                if !leaf.is_frozen() {
+                    leaf.freeze_with(LeafChunk::freeze_open);
+                }
+            }
+        }
     }
 }
 
 #[derive(Clone, Default)]
 pub struct NameSet {
-    dir: Shared<Vec<Option<Shared<PageChunk>>>>,
+    dir: Shared<Vec<Option<Shared<MidChunk>>>>,
     overflow: Option<Box<FrozenMap<u32, Shared<BitPage>>>>,
 }
 
 impl NameSet {
     /// Flatten and freeze all backing chunks and pages before `fork()` in `freeze_base()`.
     pub fn freeze(&mut self) {
-        self.dir.freeze_with(|chunks| {
-            for chunk in chunks.iter_mut().flatten() {
-                chunk.freeze_with(PageChunk::freeze);
+        self.dir.freeze_with(|mids| {
+            for mid in mids.iter_mut().flatten() {
+                mid.freeze_with(MidChunk::freeze);
             }
         });
         if let Some(ov) = &mut self.overflow {
@@ -71,10 +102,10 @@ impl NameSet {
     /// non-unique `Shared::Live`).
     pub fn freeze_for_share(&mut self) {
         if !self.dir.is_frozen() {
-            self.dir.freeze_with(|chunks| {
-                for chunk in chunks.iter_mut().flatten() {
-                    if !chunk.is_frozen() {
-                        chunk.freeze_with(PageChunk::freeze_open);
+            self.dir.freeze_with(|mids| {
+                for mid in mids.iter_mut().flatten() {
+                    if !mid.is_frozen() {
+                        mid.freeze_with(MidChunk::freeze_open);
                     }
                 }
             });
@@ -98,9 +129,10 @@ impl NameSet {
     #[inline]
     fn get_page(&self, page_idx: u32) -> Option<&Shared<BitPage>> {
         if page_idx < DENSE_PAGE_LIMIT {
-            let ci = (page_idx >> CHUNK_SHIFT) as usize;
-            let si = (page_idx as usize) & CHUNK_MASK;
-            self.dir.get(ci)?.as_ref()?.0[si].as_ref()
+            let di = (page_idx >> DIR_SHIFT) as usize;
+            let mi = ((page_idx >> LEAF_SHIFT) as usize) & MID_MASK;
+            let li = (page_idx as usize) & LEAF_MASK;
+            self.dir.get(di)?.as_ref()?.0[mi].as_ref()?.0[li].as_ref()
         } else {
             self.overflow.as_deref()?.get(&page_idx)
         }
@@ -122,14 +154,16 @@ impl NameSet {
         let word = bit as usize / 64;
         let mask = 1u64 << (bit % 64);
         if page_idx < DENSE_PAGE_LIMIT {
-            let ci = (page_idx >> CHUNK_SHIFT) as usize;
-            let si = (page_idx as usize) & CHUNK_MASK;
+            let di = (page_idx >> DIR_SHIFT) as usize;
+            let mi = ((page_idx >> LEAF_SHIFT) as usize) & MID_MASK;
+            let li = (page_idx as usize) & LEAF_MASK;
             let dir = &mut *self.dir;
-            if ci >= dir.len() {
-                dir.resize_with(ci + 1, || None);
+            if di >= dir.len() {
+                dir.resize_with(di + 1, || None);
             }
-            let chunk = dir[ci].get_or_insert_with(|| Shared::from(PageChunk::default()));
-            let page = chunk.0[si].get_or_insert_with(|| Shared::from([0u64; WORDS]));
+            let mid = dir[di].get_or_insert_with(|| Shared::from(MidChunk::default()));
+            let leaf = mid.0[mi].get_or_insert_with(|| Shared::from(LeafChunk::default()));
+            let page = leaf.0[li].get_or_insert_with(|| Shared::from([0u64; WORDS]));
             page[word] |= mask;
         } else {
             let ov = self.overflow.get_or_insert_with(|| Box::new(FrozenMap::default()));
@@ -145,10 +179,16 @@ impl NameSet {
     }
 
     fn iter_pages(&self) -> impl Iterator<Item = (u32, &BitPage)> {
-        let dense = self.dir.iter().enumerate().flat_map(|(ci, chunk)| {
-            chunk.iter().flat_map(move |c| {
-                c.0.iter().enumerate().filter_map(move |(si, slot)| {
-                    slot.as_ref().map(|p| (((ci << CHUNK_SHIFT) | si) as u32, &**p))
+        let dense = self.dir.iter().enumerate().flat_map(|(di, mid)| {
+            mid.iter().flat_map(move |m| {
+                m.0.iter().enumerate().flat_map(move |(mi, leaf)| {
+                    leaf.iter().flat_map(move |l| {
+                        l.0.iter().enumerate().filter_map(move |(li, slot)| {
+                            slot.as_ref().map(|p| {
+                                (((di << DIR_SHIFT) | (mi << LEAF_SHIFT) | li) as u32, &**p)
+                            })
+                        })
+                    })
                 })
             })
         });
@@ -161,7 +201,8 @@ impl NameSet {
             .dir
             .iter()
             .flatten()
-            .map(|c| c.0.iter().filter(|s| s.is_some()).count())
+            .flat_map(|m| m.0.iter().flatten())
+            .map(|l| l.0.iter().filter(|s| s.is_some()).count())
             .sum();
         let ov = self.overflow.as_ref().map_or(0, |m| m.len());
         dense + ov
@@ -169,14 +210,16 @@ impl NameSet {
 
     fn insert_page(&mut self, page_idx: u32, page: Shared<BitPage>) {
         if page_idx < DENSE_PAGE_LIMIT {
-            let ci = (page_idx >> CHUNK_SHIFT) as usize;
-            let si = (page_idx as usize) & CHUNK_MASK;
+            let di = (page_idx >> DIR_SHIFT) as usize;
+            let mi = ((page_idx >> LEAF_SHIFT) as usize) & MID_MASK;
+            let li = (page_idx as usize) & LEAF_MASK;
             let dir = &mut *self.dir;
-            if ci >= dir.len() {
-                dir.resize_with(ci + 1, || None);
+            if di >= dir.len() {
+                dir.resize_with(di + 1, || None);
             }
-            let chunk = dir[ci].get_or_insert_with(|| Shared::from(PageChunk::default()));
-            chunk.0[si] = Some(page);
+            let mid = dir[di].get_or_insert_with(|| Shared::from(MidChunk::default()));
+            let leaf = mid.0[mi].get_or_insert_with(|| Shared::from(LeafChunk::default()));
+            leaf.0[li] = Some(page);
         } else {
             let ov = self.overflow.get_or_insert_with(|| Box::new(FrozenMap::default()));
             ov.insert(page_idx, page);
@@ -340,10 +383,13 @@ mod tests {
         let kept_live_clone = live.clone();
         live.freeze_for_share();
         assert!(live.dir.is_frozen());
-        for chunk in live.dir.iter().flatten() {
-            assert!(chunk.is_frozen(), "nested PageChunk remained Live after freeze_for_share");
-            for page in chunk.0.iter().flatten() {
-                assert!(page.is_frozen(), "nested BitPage remained Live after freeze_for_share");
+        for mid in live.dir.iter().flatten() {
+            assert!(mid.is_frozen(), "nested MidChunk remained Live after freeze_for_share");
+            for leaf in mid.0.iter().flatten() {
+                assert!(leaf.is_frozen(), "nested LeafChunk remained Live after freeze_for_share");
+                for page in leaf.0.iter().flatten() {
+                    assert!(page.is_frozen(), "nested BitPage remained Live after freeze_for_share");
+                }
             }
         }
         // Simulate forked lane: layer_for_lane and insert into a different page (forcing directory thaw).

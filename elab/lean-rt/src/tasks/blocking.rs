@@ -250,6 +250,7 @@ pub fn blocking<H: Host, T: Send + 'static>(rt: &mut Rt<H>, f: impl FnOnce() -> 
         ACTIVE_BLOCKING_WORKERS.fetch_add(1, Ordering::AcqRel);
     }
     let res = if let Some(m) = module_scope.clone() {
+        m.arena.mark_multithreaded();
         let m_for_handle = Arc::clone(&m);
         let run = move || {
             let _guard = ActiveWorkerGuard { module: Some(Arc::clone(&m)) };

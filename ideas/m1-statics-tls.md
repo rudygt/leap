@@ -87,7 +87,8 @@ These entries work under `fork()` only because `fork()` duplicates the main thre
 | `elab/leap-sys/src/allocator.c:74` | `c-static` | `static uintptr_t priv_end = 0` | zygote prepare_private_heap / lane after_fork | retired in M2a | **frozen base** | Zygote MADV_DONTFORK private arena end (cleared in lane) |
 | `elab/leap-sys/src/allocator.c:75` | `c-static` | `static uintptr_t lane_base = 0` | lane after_fork | retired in M2a | **frozen base** | Post-fork self-contained lane slab arena base |
 | `elab/leap-sys/src/allocator.c:76` | `c-static` | `static uintptr_t lane_end = 0` | lane after_fork | retired in M2a | **frozen base** | Post-fork self-contained lane slab arena end |
-| `elab/leap-sys/src/allocator.c:77` | `c-static` | `static uintptr_t pub_base = 0` | zygote prepare_publish_arena | frozen after freeze_base | **frozen base** | Zygote append-only publish arena base |
+| `elab/leap-sys/src/allocator.c:129` | `c-static` | `static uintptr_t pub_base = 0` | zygote prepare_publish_arena | frozen after freeze_base | **frozen base** | Zygote append-only publish arena base |
+| `elab/leap-sys/src/allocator.c:130` | `c-static` | `static uintptr_t pub_ded_base = 0` | zygote prepare_publish_arena | frozen after freeze_base | **frozen base** | Zygote dedicated-page publish sub-region base |
 | `elab/leap-sys/src/allocator.c:78` | `c-static` | `static uintptr_t pub_end = 0` | zygote prepare_publish_arena | frozen after freeze_base | **frozen base** | Zygote append-only publish arena end |
 | `elab/leap-sys/src/allocator.c:85` | `c-tls` | `static _Thread_local uint8_t tls_mode = 0` | zygote mode guards (enter_zygote_private/shared) | 0 (default) | **module-local state** | Thread-local allocator mode selector (0=default, 1=priv, 2=pub) |
 | `elab/leap-sys/src/allocator.rs:131` | `static` | `BASE_FROZEN` | zygote freeze_base (once) | shared AtomicBool (true after freeze) | **frozen base** | Marks base frozen; lanes route to post-fork `lane_arena` |

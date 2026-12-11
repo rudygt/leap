@@ -149,6 +149,8 @@ pub struct MetaHost<C: Core> {
     /// Native names as Lean objects (persistent), and the native names of persistent Lean names by address.
     names: crate::shared::LaneMap<u32, Ref<'static, lean_rt::views::Name>>,
     native_names: crate::shared::LaneMap<usize, crate::name::Name>,
+    /// Direct-mapped cache in front of `names`, avoiding layered map lookups for hot native->Lean name conversions.
+    lean_name_memo: Box<[(u32, Option<Ref<'static, lean_rt::views::Name>>)]>,
     /// The native names of the latest Lean names converted (`syntax::native_name`): persistent ones by address, others
     /// by Lean's cached hash.
     persistent_name_memo: Box<[(usize, crate::name::Name)]>,
@@ -1998,6 +2000,7 @@ fn load_rt<C: Core>(images: Images, shared: Option<lean_rt::interp::SharedImport
         console_to_process: false,
         names: Default::default(),
         native_names: Default::default(),
+        lean_name_memo: vec![(0, None); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
         persistent_name_memo: vec![(0, crate::name::Name::ANON); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
         name_memo: vec![(0, crate::name::Name::ANON); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
         ident_raws: vec![(0, None); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
@@ -3313,6 +3316,10 @@ pub fn layer_for_lane<C: Core>(e: &mut Elab<C>) {
 
 fn reseat_meta_host_scratch<C: Core>(host: &mut MetaHost<C>, in_zygote: bool) {
         let priv_guard = if in_zygote { Some(leap_sys::allocator::enter_zygote_private()) } else { None };
+        let old_lnm = std::mem::replace(
+            &mut host.lean_name_memo,
+            vec![(0, None); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
+        );
         let old_pnm = std::mem::replace(
             &mut host.persistent_name_memo,
             vec![(0, crate::name::Name::ANON); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
@@ -3393,7 +3400,7 @@ fn reseat_meta_host_scratch<C: Core>(host: &mut MetaHost<C>, in_zygote: bool) {
             old_sv, old_os, old_sf, old_ms, old_te, old_fo, old_kc, old_om,
         ));
         std::mem::forget((old_pi, old_iri, old_fs, old_macros, old_tactics, old_cmds, old_terms, old_cmk));
-        std::mem::forget((old_pnm, old_nm, old_ir, old_bfc, old_ie, old_iek, old_ic, old_df, old_ci, old_fm, old_gs, old_ov, old_su));
+        std::mem::forget((old_lnm, old_pnm, old_nm, old_ir, old_bfc, old_ie, old_iek, old_ic, old_df, old_ci, old_fm, old_gs, old_ov, old_su));
 }
 
 /// A Lean object of the sealed host, persistent there, so that its copy counts nothing.
@@ -3416,6 +3423,7 @@ impl<C: Core> MetaHost<C> {
             native_names: crate::shared::LaneMap::view(&sealed.native_names),
             persistent_name_memo: vec![(0, crate::name::Name::ANON); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
             name_memo: vec![(0, crate::name::Name::ANON); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
+            lean_name_memo: vec![(0, None); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
             ident_raws: vec![(0, None); 1 << syntax::NAME_MEMO_BITS].into_boxed_slice(),
             source: sealed_obj(&sealed.source),
             diagnostic_file: None,

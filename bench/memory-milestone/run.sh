@@ -129,6 +129,7 @@ case $side in
     build=(env -u LEAN_PATH -u LEAP_LEAN_PATH -u LEAN_SRC_PATH -u LEAN_SYSROOT -u LEAP_TOOLCHAIN -u LEAP_BUILD_CACHE
       -u LAKE_OVERRIDE_LEAN -u LEAP_PROFILE_BUILD HOME="$leap_home" RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo" ELAN_HOME="$work/elan"
       ELAN= LAKE_NO_CACHE=1 LAKE_ARTIFACT_CACHE=false LAKE_CACHE_DIR= TMPDIR="$work/tmp"
+      ${LEAP_PROFILE_BUILD:+LEAP_PROFILE_BUILD=$LEAP_PROFILE_BUILD}
       PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin" "$work/bin/leap" build -j 8)
     ;;
   stock)
@@ -174,6 +175,26 @@ XDG_RUNTIME_DIR=/run/user/$(id -u) PEAK=$out/peak PSS=$out/pss.json SAMPLER=$rep
 wall=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["wallSeconds"])' "$out/window.json")
 [ ! -s "$project/.lake/leap/build/progress.jsonl" ] || cp "$project/.lake/leap/build/progress.jsonl" "$out/progress.jsonl"
 [ ! -s "$project/.lake/leap/build.log" ] || cp "$project/.lake/leap/build.log" "$out/build.log"
+# Every module's messages, the project's and the dependency set's, as one JSON line each in module order; under
+# LEAP_PROFILE_BUILD, every command's heartbeats (bench/heartbeats/leap-rows.py).
+if [ "$side" = leap ]; then
+  python3 -B - "$out/messages.jsonl" "$project/.lake" "$leap_home/.cache/leap" <<'MESSAGES'
+import json, sys
+from pathlib import Path
+rows = {}
+for root in sys.argv[2:]:
+    for f in Path(root).rglob('*.messages'):
+        rows.setdefault(f.name[:-len('.messages')], f.read_text(errors='replace'))
+with open(sys.argv[1], 'w') as out:
+    for module in sorted(rows):
+        out.write(json.dumps({'module': module, 'messages': rows[module]}) + '\n')
+MESSAGES
+  if [ -n "${LEAP_PROFILE_BUILD:-}" ]; then
+    for state in "$project/.lake/leap" "$leap_home/.cache/leap"; do
+      python3 -B "$repo/bench/heartbeats/leap-rows.py" "$state"
+    done | sort -u > "$out/heartbeats.tsv"
+  fi
+fi
 # A write-watch build's reports (LEAP_WRITE_WATCH: a line per lane process and one for the zygote), reconciled by
 # bench/write-watch-report.py as the single source of truth.
 find "$project/.lake" -name 'write-watch*.jsonl' -type f -printf '%i %p\n' | sort -u -k1,1 | cut -d' ' -f2- |

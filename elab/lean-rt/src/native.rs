@@ -824,7 +824,9 @@ impl<H: Host> Rt<H> {
     }
 
     /// The mutable table slice, word index, and canonical base slot address of the slot at `slot`.
-    fn slot_table_mut(&mut self, slot: usize) -> (&mut [u64], usize, usize) {
+    /// `release_old` may only be true when called at top level (outside any active JIT frame that
+    /// could still hold the previous `NativeCtx` or slot table pointer).
+    fn slot_table_mut(&mut self, slot: usize, release_old: bool) -> (&mut [u64], usize, usize) {
         self.ensure_native_epoch();
         let st = self.native.as_mut().expect("native state");
         let (at, m_idx) = Self::find_slot_module(st, slot);
@@ -853,8 +855,10 @@ impl<H: Host> Rt<H> {
                 if in_pub && st.maps_epoch < epoch {
                     // Copy `tables`, `ctx`, `lane_tables`, and `lane_by_table` into fresh publish-arena pages
                     // once per epoch so live lanes' inherited tables and maps are never mutated.
-                    let new_tables: std::rc::Rc<[std::cell::Cell<*mut u64>]> =
-                        st.tables.iter().map(|c| std::cell::Cell::new(c.get())).collect();
+                    let new_tables: std::rc::Rc<[std::cell::Cell<*mut u64>]> = {
+                        let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+                        st.tables.iter().map(|c| std::cell::Cell::new(c.get())).collect()
+                    };
                     let old_ctx = &*st.ctx;
                     let new_ctx = std::rc::Rc::new(NativeCtx {
                         trapped: std::cell::Cell::new(old_ctx.trapped.get()),
@@ -887,24 +891,34 @@ impl<H: Host> Rt<H> {
                     });
                     let old_tables = std::mem::replace(&mut st.tables, new_tables);
                     let old_ctx_rc = std::mem::replace(&mut st.ctx, new_ctx);
-                    let fresh_lt: rustc_hash::FxHashMap<usize, SlotBuf> =
-                        st.lane_tables.iter().map(|(&k, v)| (k, v.clone_frozen())).collect();
+                    let fresh_lt: rustc_hash::FxHashMap<usize, SlotBuf> = {
+                        let _ded = leap_sys::allocator::enter_zygote_dedicated_pages();
+                        st.lane_tables.iter().map(|(&k, v)| (k, v.clone_frozen())).collect()
+                    };
                     let old_lt = std::mem::replace(&mut st.lane_tables, fresh_lt);
                     let fresh_lbt = st.lane_by_table.clone();
                     let old_lbt = std::mem::replace(&mut st.lane_by_table, fresh_lbt);
-                    leap_sys::allocator::retire_published_slice(&old_tables, false);
+                    let old_lt_ptr = old_lt.iter().next().map_or(0, |(k, _)| k as *const usize as usize);
+                    let old_lt_bytes = old_lt.capacity() * std::mem::size_of::<(usize, SlotBuf)>();
+                    leap_sys::allocator::retire_published_slice(&old_tables, release_old);
                     leap_sys::allocator::retire_published(&*old_ctx_rc as *const NativeCtx, false);
+                    if old_lt_ptr != 0 {
+                        leap_sys::allocator::retire_published_generation(old_lt_ptr, old_lt_bytes, release_old);
+                    }
                     std::mem::forget((old_tables, old_ctx_rc, old_lt, old_lbt));
                     st.maps_epoch = epoch;
                 }
-                let mut cloned: Box<[u64]> = st.current_table(m_idx).into();
+                let mut cloned: Box<[u64]> = {
+                    let _ded = in_pub.then(leap_sys::allocator::enter_zygote_dedicated_pages);
+                    st.current_table(m_idx).into()
+                };
                 let ptr = cloned.as_mut_ptr();
                 st.tables[mod_index].set(ptr);
                 st.lane_by_table.insert(ptr as usize, m_idx);
                 if let Some(old_t) = st.lane_tables.insert(m_idx, SlotBuf::Open(cloned)) && in_pub {
                     match &old_t {
-                        SlotBuf::Open(b) => leap_sys::allocator::retire_published_slice(b, false),
-                        SlotBuf::Frozen(s) => leap_sys::allocator::retire_published_slice(s, false),
+                        SlotBuf::Open(b) => leap_sys::allocator::retire_published_slice(b, release_old),
+                        SlotBuf::Frozen(s) => leap_sys::allocator::retire_published_slice(s, release_old),
                     }
                     std::mem::forget(old_t);
                 }
@@ -948,7 +962,7 @@ impl<H: Host> Rt<H> {
             return f;
         }
         let native = self.fns[f as usize].native;
-        let (table, i, zygote_slot) = self.slot_table_mut(slot);
+        let (table, i, zygote_slot) = self.slot_table_mut(slot, false);
         table[i + 1] = f as u64 + 1;
         if let Some(n) = native {
             table[i] = n.direct();
@@ -990,7 +1004,7 @@ impl<H: Host> Rt<H> {
     /// Cache the constant value `v` of the slot at `slot`'s function.
     pub(crate) fn cache_constant(&mut self, slot: usize, v: u64) {
         if leap_sys::allocator::zygote_routing() { return; }
-        let (table, i, _) = self.slot_table_mut(slot);
+        let (table, i, _) = self.slot_table_mut(slot, false);
         table[i + 2] = v;
         table[i + 3] = 1;
     }
@@ -999,7 +1013,7 @@ impl<H: Host> Rt<H> {
     pub(crate) fn cache_pap_arity(&mut self, slot: usize, arity: usize) {
         if leap_sys::allocator::zygote_routing() { return; }
         if arity > 0 && arity <= 0xffff {
-            let (table, i, _) = self.slot_table_mut(slot);
+            let (table, i, _) = self.slot_table_mut(slot, false);
             if ((table[i + 1] >> 32) & 0xffff) == 0 {
                 table[i + 1] |= (arity as u64) << 32;
             }
@@ -1009,7 +1023,7 @@ impl<H: Host> Rt<H> {
     /// Mark the slot at `slot` as having run its stub once, and optionally as calling a primitive ([`PRIM_BIT`]).
     pub(crate) fn mark_slot_ran(&mut self, slot: usize, is_prim: bool) {
         if leap_sys::allocator::zygote_routing() { return; }
-        let (table, i, _) = self.slot_table_mut(slot);
+        let (table, i, _) = self.slot_table_mut(slot, false);
         table[i + 3] = 1;
         if is_prim {
             table[i + 1] |= PRIM_BIT;
@@ -1183,7 +1197,7 @@ impl<H: Host> Rt<H> {
             for (_, batch) in to_flush {
                 for (slot_addr, w) in batch {
                     let native = self.fns[w as usize - 1].native;
-                    let (table, i, _) = self.slot_table_mut(slot_addr);
+                    let (table, i, _) = self.slot_table_mut(slot_addr, true);
                     if table[i + 1] != 0 { continue; }
                     table[i + 1] = w as u64;
                     if let Some(n) = native {
@@ -1216,7 +1230,7 @@ impl<H: Host> Rt<H> {
             if offset % (8 * SLOT_WORDS) != 0 || k >= nslots { continue; }
             if self.native.as_ref().unwrap().current_table(m_idx)[SLOT_WORDS * k + 1] != 0 { continue; }
             let native = self.fns[w as usize - 1].native;
-            let (table, i, _) = self.slot_table_mut(slot_addr);
+            let (table, i, _) = self.slot_table_mut(slot_addr, true);
             table[i + 1] = w as u64;
             if let Some(n) = native {
                 table[i] = n.direct();

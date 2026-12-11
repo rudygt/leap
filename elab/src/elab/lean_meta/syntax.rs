@@ -44,7 +44,13 @@ pub(super) fn lean_name_ref<C: Core>(h: &mut MetaHost<C>, n: Name) -> Ref<'stati
     if n.is_anon() {
         return anonymous();
     }
+    let slot = (n.0.wrapping_mul(0x9e37_79b9) >> (32 - NAME_MEMO_BITS)) as usize;
+    let (mk, mv) = h.lean_name_memo[slot];
+    if mk == n.0 && let Some(o) = mv {
+        return o;
+    }
     if let Some(&o) = h.names.get(&n.0) {
+        h.lean_name_memo[slot] = (n.0, Some(o));
         return o;
     }
     let names = &h.elab_held().m.st_ref().names;
@@ -59,6 +65,7 @@ pub(super) fn lean_name_ref<C: Core>(h: &mut MetaHost<C>, n: Name) -> Ref<'stati
         Err(k) => cached_name_num(p, k as usize),
     };
     h.names.insert(n.0, o);
+    h.lean_name_memo[slot] = (n.0, Some(o));
     o
 }
 

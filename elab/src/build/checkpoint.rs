@@ -307,7 +307,7 @@ fn restore_artifact_with_trust(
         let _priv = leap_sys::allocator::enter_zygote_private();
         meta.kernel_replayed.push((native_for_kernel, at.clone(), from_user_cache, None));
     }
-    meta.root_kernels.sources.imported.push((cx.artifacts.native_without_axioms(k), at));
+    meta.root_kernels.sources.imported.push(crate::shared::Shared::immutable((cx.artifacts.native_without_axioms(k), at)));
     let pa = cx.artifacts.partial_axioms();
     if meta.root_kernels.sources.partial_axioms.len() == prev_partial_axioms {
         for i in prev_partial_axioms..pa.len() {
@@ -772,6 +772,7 @@ impl<'a> Zygote<'a> {
         self.cx.e.m.env.freeze_incremental();
         self.cx.e.m.xcands.freeze_incremental();
         self.cx.e.m.xcache.freeze_incremental();
+        self.cx.e.m.root_kernels.sources.imported.layer_for_lane();
         self.cx.artifacts.freeze_for_fork();
         crate::elab::lean_meta::freeze_incremental(&mut self.cx.e);
         lean_rt::obj::freeze_tls_for_fork();
@@ -1165,6 +1166,7 @@ impl<'a> Zygote<'a> {
                 {
                     let _shared = leap_sys::allocator::enter_zygote_shared();
                     let _ow = leap_sys::allocator::zygote_routing().then(|| leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_INFO_PREPARE));
+                    self.cx.e.m.clear_zygote_inst_trie_refs();
                     self.cx.e.m.info.finish_async_restage_inst(&pending.path);
                     self.cx.e.m.initialize_instance_view();
                     self.cx.e.reset();

@@ -1857,7 +1857,17 @@ fn native_name_hash<C: Core>(h: &mut MetaHost<C>, n: crate::name::Name) -> u64 {
     if let Some(&hash) = h.hs.name_hash_cache.get(&n) {
         return hash;
     }
-    if let Some(&o) = h.names.get(&n.0) {
+    let slot = (n.0.wrapping_mul(0x9e37_79b9) >> (32 - super::syntax::NAME_MEMO_BITS)) as usize;
+    let (mk, mv) = h.lean_name_memo[slot];
+    let lean_o = if mk == n.0 && mv.is_some() {
+        mv
+    } else if let Some(&o) = h.names.get(&n.0) {
+        h.lean_name_memo[slot] = (n.0, Some(o));
+        Some(o)
+    } else {
+        None
+    };
+    if let Some(o) = lean_o {
         let hash = o.hash();
         if h.hs.name_hash_cache.len() >= 16384 {
             h.hs.name_hash_cache.clear();
@@ -1873,7 +1883,17 @@ fn native_name_hash<C: Core>(h: &mut MetaHost<C>, n: crate::name::Name) -> u64 {
             hash = cached;
             break;
         }
-        if let Some(&o) = h.names.get(&cur.0) {
+        let cslot = (cur.0.wrapping_mul(0x9e37_79b9) >> (32 - super::syntax::NAME_MEMO_BITS)) as usize;
+        let (cmk, cmv) = h.lean_name_memo[cslot];
+        let cur_o = if cmk == cur.0 && cmv.is_some() {
+            cmv
+        } else if let Some(&o) = h.names.get(&cur.0) {
+            h.lean_name_memo[cslot] = (cur.0, Some(o));
+            Some(o)
+        } else {
+            None
+        };
+        if let Some(o) = cur_o {
             hash = o.hash();
             break;
         }
