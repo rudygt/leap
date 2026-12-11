@@ -398,3 +398,48 @@ fn a_build_module_s_declarations_reach_only_its_importers() {
     has("CompPoly.Multivariate.Bytes", &["4011", "4012"], &["4007", "4008"]);
     has("CompPoly.Fields.BN254", &["Shared.f"], &["4007", "4011"]);
 }
+
+/// The depth at which a non-tail recursion overflows, in the interpreter and in compiled code (`LEAP_JIT`, compiling
+/// on the first call): both end as stock does ("Stack overflow detected"), at depths each tier's frames set. Reports
+/// the deepest recursion each tier completes, found by bisection, for the JIT's depth account.
+#[test]
+#[ignore = "a measurement: bisects the overflow depth of each tier"]
+fn deep_recursion_overflow_depth_in_each_tier() {
+    let source = r#"def deep : Nat → Nat
+  | 0 => 0
+  | n+1 => deep n + 1
+
+def main (args : List String) : IO UInt32 := do
+  IO.print (deep args.head!.toNat!)
+  return 0
+"#;
+    let project = fixture(&[("AeneasMeta", source)]);
+    let scratch = scratch();
+    let dependencies = scratch.join(format!("verif-elab/{}-env", project.1));
+    let lean_path = std::fs::read_to_string(dependencies.join("lean-path.txt")).expect("file-build test data");
+    let meta = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lean-meta/.lake/build/lib/lean");
+    let completes = |depth: u64, jit: bool| -> bool {
+        let out = project.0.join(format!("out-{depth}-{jit}"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_leap-elab"));
+        command.arg("build").arg(&project.0).arg(scratch.join(format!("deps/{}", project.1))).arg(project.0.join("export"))
+            .arg(project.0.join("meta")).arg(project.0.join("parse.jsonl")).arg(&out).arg("AeneasMeta")
+            .arg("--run-main").arg(depth.to_string())
+            .env("LEAP_LEAN_PATH", format!("{}:{}", lean_path.trim(), meta.display()))
+            .env("LEAP_BUILD_CACHE", run_cache())
+            .env("LEAP_BUILD_LANES", "1");
+        if jit { command.env("LEAP_JIT", "speed").env("LEAP_JIT_THRESHOLD", "1"); }
+        let output = run_fixture_command(&mut command);
+        let run = std::fs::read_to_string(out.join("AeneasMeta.run")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&out);
+        output.status.success() && run == depth.to_string()
+    };
+    for jit in [false, true] {
+        let (mut lo, mut hi) = (1u64 << 10, 1u64 << 28);
+        assert!(completes(lo, jit), "depth {lo} fails (jit {jit})");
+        while hi - lo > lo / 64 {
+            let mid = lo + (hi - lo) / 2;
+            if completes(mid, jit) { lo = mid } else { hi = mid }
+        }
+        eprintln!("DEPTH jit={jit}: completes {lo}, overflows by {hi}");
+    }
+}
