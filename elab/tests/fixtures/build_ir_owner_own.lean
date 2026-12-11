@@ -1,6 +1,6 @@
 namespace Shared
 
-def f (n : Nat) : Nat := n * 1000 + 11
+@[noinline] def f (n : Nat) : Nat := n * 1000 + 11
 
 end Shared
 
