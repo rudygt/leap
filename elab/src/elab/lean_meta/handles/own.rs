@@ -1089,20 +1089,18 @@ impl Objects {
                         if !leap_sys::allocator::is_priv_ptr(key as *const u8) {
                             if rc == 0 {
                                 self.persistent.insert(key);
-                                if node.tracked { values.remove(&key); }
                             } else if PUBLISH {
                                 let shared = rc > 1 || rc < 0;
                                 if o.same(root) || shared {
                                     self.published.retain(o);
-                                    if node.tracked { values.remove(&key); }
                                 }
                             } else {
                                 let owned = o.to_owned();
                                 let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
                                 self.stable.insert(key, (owned.clone(), owned));
-                                if node.tracked { values.remove(&key); }
                             }
                         }
+                        if node.tracked { values.remove(&key); }
                     } else {
                         values.insert(key, Out::UnchangedUnstable);
                     }

@@ -74,6 +74,8 @@ impl ImportGraph {
         } else {
             self.lane_mode = true;
             self.lane_index.freeze_base();
+            self.lane_nodes.freeze();
+            self.lane_overrides.freeze();
         }
     }
 
@@ -121,11 +123,13 @@ impl ImportGraph {
     fn intern(&mut self, name: &str) -> usize {
         if let Some(i) = self.index_of(name) { return i; }
         let i = self.len();
-        let node = ImportNode { name: name.into(), imports: Vec::new(), empty_dependency: false };
         if self.lane_mode {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+            let node = ImportNode { name: name.into(), imports: Vec::new(), empty_dependency: false };
             self.lane_nodes.push(node);
             self.lane_index.insert(name.into(), i);
         } else {
+            let node = ImportNode { name: name.into(), imports: Vec::new(), empty_dependency: false };
             self.nodes.push(node);
             self.index.insert(name.into(), i);
         }
@@ -133,6 +137,7 @@ impl ImportGraph {
     }
 
     fn set(&mut self, name: &str, module: &Module) {
+        let _shared = (self.lane_mode && leap_sys::allocator::zygote_routing()).then(leap_sys::allocator::enter_zygote_shared);
         let i = self.intern(name);
         let imports = module.imports.iter().map(|edge| Import {
             module: self.intern(&edge.module), exported: edge.exported, all: edge.all,

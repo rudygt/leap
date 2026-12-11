@@ -836,7 +836,9 @@ impl Parsers {
         if let Some(r) = self.decl_get(&decl) {
             return Ok(r);
         }
-        self.read_cats.extend(cats.iter().copied());
+        if !self.in_zygote || self.lane_mode {
+            self.read_cats.extend(cats.iter().copied());
+        }
         let (in_boot, cty, val) = match src.env_get(decl) {
             Some(c) => (false, c.ty, c.ready_value()),
             None => match src.boot().and_then(|(_, benv)| benv.get_eager(decl)) {
