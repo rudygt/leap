@@ -105,6 +105,44 @@ impl OLeanLevel {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) struct ModuleId(u32);
 
+/// The artifact images an import view sees, two bits an image index: whether it is visible, and whether the view
+/// sees its private part. No trailing word is zero, so equal views are equal values.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub(crate) struct ImageView {
+    bits: Vec<u64>,
+}
+
+impl ImageView {
+    /// Whether image `image` is visible, and then whether its private part is.
+    #[inline]
+    pub(crate) fn get(&self, image: usize) -> Option<bool> {
+        let word = self.bits.get(image / 32)? >> (image % 32 * 2);
+        (word & 1 != 0).then_some(word & 2 != 0)
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, image: usize) -> bool {
+        self.get(image).is_some()
+    }
+
+    pub(crate) fn insert(&mut self, image: usize, private: bool) {
+        let (word, shift) = (image / 32, image % 32 * 2);
+        if self.bits.len() <= word {
+            self.bits.resize(word + 1, 0);
+        }
+        self.bits[word] = self.bits[word] & !(3 << shift) | (1 | (private as u64) << 1) << shift;
+    }
+
+    pub(crate) fn remove(&mut self, image: usize) {
+        if let Some(word) = self.bits.get_mut(image / 32) {
+            *word &= !(3 << (image % 32 * 2));
+        }
+        while self.bits.last() == Some(&0) {
+            self.bits.pop();
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ModuleNames {
     pub(super) ids: crate::shared::LaneMap<crate::shared::SharedStr, ModuleId>,
@@ -1411,7 +1449,7 @@ pub struct Exts {
     /// The modules (image indices) whose entries Lean code sees, each with whether it sees the private ones (its
     /// `.olean.private` part) rather than the exported ones (its `.olean`); all when the declarations do not see their
     /// modules' environments.
-    pub visible: Option<crate::shared::Shared<FxHashMap<usize, bool>>>,
+    pub visible: Option<crate::shared::Shared<ImageView>>,
     /// Why the current module's view is incomplete (a module outside the meta layer's imports, in a run that is no
     /// file build): Lean code does not run in it.
     pub module_error: Option<String>,
@@ -6583,7 +6621,7 @@ fn image_entry_table<C: Core>(rt: &mut Rt<H<C>>, name: &str) -> R<ImageEntryTabl
 fn visible_image_entries<C: Core>(rt: &Rt<H<C>>, module: usize, table: &ImageEntryTable) -> Option<Persistent> {
     let private = match &rt.host.exts.visible {
         None => true,
-        Some(v) => *v.get(&module)?,
+        Some(v) => v.get(module)?,
     };
     table.get(module, private)
 }
@@ -6606,7 +6644,7 @@ fn ensure_import_layers<C: Core>(rt: &mut Rt<H<C>>) {
     let mut layer = 0;
     for i in 0..rt.host.im.modules().len() {
         let private = match &rt.host.exts.visible {
-            Some(v) => match v.get(&i) { Some(&p) => p, None => continue },
+            Some(v) => match v.get(i) { Some(p) => p, None => continue },
             None => true,
         };
         layer = rt.host.exts.imports.extend(layer, ImportSource::Image(i, private));
@@ -7989,7 +8027,7 @@ struct ImportView {
     module: Name,
     project: crate::shared::Shared<Vec<(ModuleId, bool)>>,
     order: crate::shared::Shared<Vec<(ModuleId, bool)>>,
-    visible: Option<crate::shared::Shared<FxHashMap<usize, bool>>>,
+    visible: Option<crate::shared::Shared<ImageView>>,
     main_module: Option<ModuleId>,
     layers: [usize; 4],
 }
@@ -8876,7 +8914,7 @@ pub fn enter_module_names<C: Core>(
     {
         rt.host.exts.name_cache_anchor = Some((first, names.display(first)));
     }
-    let mut visible = FxHashMap::with_capacity_and_hasher(view.len(), Default::default());
+    let mut visible = ImageView::default();
     let mut project = Vec::new();
     let mut missing = None;
     for &(n, private) in view {
@@ -8992,7 +9030,7 @@ pub fn enter_module<C: Core>(rt: &mut Rt<H<C>>, view: &[(String, bool)], order: 
 
 fn enter_module_resolved<C: Core>(
     rt: &mut Rt<H<C>>,
-    visible: FxHashMap<usize, bool>,
+    visible: ImageView,
     project: Vec<(ModuleId, bool)>,
     missing: Option<String>,
     compact_order: Vec<(ModuleId, bool)>,
@@ -9027,12 +9065,19 @@ fn enter_module_resolved<C: Core>(
             std::mem::forget(old);
         }
         let _shared = leap_sys::allocator::enter_zygote_shared();
+        // The view's tables are published once, at their length, and frozen: the views and contexts that capture them
+        // hold their addresses.
+        fn published<T: 'static>(table: T) -> crate::shared::Shared<T> {
+            let mut table = crate::shared::Shared::from(table);
+            table.freeze();
+            table
+        }
         rt.host.exts.module_error = missing;
         rt.host.exts.main_module = compact_order.last().map(|&(m, _)| m);
-        rt.host.exts.order = compact_order.into();
+        rt.host.exts.order = published(compact_order.clone());
         rt.host.exts.imported_order = None;
-        rt.host.exts.visible = Some(visible.into());
-        rt.host.exts.project = project.into();
+        rt.host.exts.visible = Some(published(visible.clone()));
+        rt.host.exts.project = published(project.clone());
         rt.host.exts.project_ext_index = None;
         rt.host.exts.layers_ready = false;
         rt.host.exts.owners_revision += 1;
@@ -9120,9 +9165,9 @@ fn enter_module_resolved<C: Core>(
 /// A module view (`Meta::module_view`) as the extension states take it: the images it sees, by index, each with
 /// whether it sees the private part; the build's modules it sees; and, outside file builds, the error for a module
 /// that is neither.
-fn view_modules<C: Core>(rt: &mut Rt<H<C>>, view: &[(String, bool)]) -> (FxHashMap<usize, bool>, Vec<(ModuleId, bool)>, Option<String>) {
+fn view_modules<C: Core>(rt: &mut Rt<H<C>>, view: &[(String, bool)]) -> (ImageView, Vec<(ModuleId, bool)>, Option<String>) {
     module_indices(rt);
-    let mut visible = FxHashMap::default();
+    let mut visible = ImageView::default();
     let mut missing = None;
     let mut project = Vec::new();
     for (n, private) in view {

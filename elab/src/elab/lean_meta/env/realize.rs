@@ -186,7 +186,7 @@ pub(super) struct View {
     initial: Shared<rustc_hash::FxHashSet<usize>>,
     replay_local: Shared<rustc_hash::FxHashSet<usize>>,
     record_module: Option<(Name, String)>,
-    visible: Option<crate::shared::Shared<FxHashMap<usize, bool>>>,
+    visible: Option<crate::shared::Shared<ImageView>>,
     module_error: Option<String>,
     project: crate::shared::Shared<Vec<(ModuleId, bool)>>,
     carried: Shared<rustc_hash::FxHashSet<usize>>,
@@ -258,7 +258,7 @@ impl View {
     }
     /// Whether the current extension states (`swap_extensions`) are this view's, captured and not changed since.
     pub(super) fn extensions_current(&self, exts: &Exts) -> bool {
-        let same = |a: &Option<Shared<FxHashMap<usize, bool>>>, b: &Option<Shared<FxHashMap<usize, bool>>>| match (a, b) {
+        let same = |a: &Option<Shared<ImageView>>, b: &Option<Shared<ImageView>>| match (a, b) {
             (Some(a), Some(b)) => Shared::ptr_eq(a, b),
             (a, b) => a.is_none() && b.is_none(),
         };
@@ -275,7 +275,7 @@ impl View {
     }
     /// Whether the current view is this one, captured and not changed since.
     pub(super) fn is_current(&self, exts: &Exts) -> bool {
-        let same = |a: &Option<Shared<FxHashMap<usize, bool>>>, b: &Option<Shared<FxHashMap<usize, bool>>>| match (a, b) {
+        let same = |a: &Option<Shared<ImageView>>, b: &Option<Shared<ImageView>>| match (a, b) {
             (Some(a), Some(b)) => Shared::ptr_eq(a, b),
             (a, b) => a.is_none() && b.is_none(),
         };
@@ -714,8 +714,8 @@ fn freeze_context<C: Core>(rt: &mut Rt<H<C>>, env: super::Env<'_>, imported: boo
             let mut changed_visible = false;
             if let Some(image) = is_image {
                 if let Some(visible) = &mut view.visible {
-                    if visible.contains_key(&image) {
-                        visible.remove(&image);
+                    if visible.contains(image) {
+                        visible.remove(image);
                         changed_visible = true;
                     }
                 }
