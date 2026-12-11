@@ -583,6 +583,14 @@ impl<T, const BASE: usize> ChunkedArena<T, BASE> {
         self.len.set(idx + 1);
         idx
     }
+    /// A copy of `sealed`'s values, in chunks of its own.
+    fn view(sealed: &'static Self) -> Self where T: Clone {
+        let arena = Self::new();
+        for i in 0..sealed.len() {
+            arena.push_shared(sealed.get(i).clone());
+        }
+        arena
+    }
     pub(crate) fn layer_for_lane(&mut self) where T: Clone {
         let len = self.len.get();
         if len == 0 { return; }
@@ -666,6 +674,16 @@ impl<T: 'static> PersistedPool<T> {
         }
         self.arena.push_shared(val)
     }
+    /// A module thread's pool over `sealed`'s persisted values: the zygote's published ones read through its items as
+    /// sealed, the others copied.
+    fn view(sealed: &'static Self) -> Self
+    where
+        T: Clone,
+    {
+        let pub_items = sealed.pub_items.as_ref().map(leap_sys::mmap::MapVec::view);
+        let zygote_plen = pub_items.as_ref().map_or(sealed.zygote_plen, |mv| sealed.pub_base + mv.len());
+        Self { arena: ChunkedArena::view(&sealed.arena), pub_items, pub_base: sealed.pub_base, zygote_plen }
+    }
     fn layer_for_lane(&mut self)
     where
         T: Clone,
@@ -699,6 +717,14 @@ pub struct Pool<T: 'static> {
 }
 
 impl<T: 'static> Pool<T> {
+    fn view(sealed: &'static Self) -> Self where T: Clone {
+        Pool {
+            local: sealed.local.clone(),
+            persisted: PersistedPool::view(&sealed.persisted),
+            index: std::cell::RefCell::new(None),
+            persists_new: sealed.persists_new,
+        }
+    }
     pub(crate) fn layer_for_lane(&mut self) where T: Clone {
         if self.local.capacity() > 0 {
             let fresh = self.local.clone();
@@ -838,6 +864,15 @@ impl SharedBaseNodes {
     }
 }
 
+impl SharedBaseNodes {
+    fn view(sealed: &'static Self) -> Self {
+        match sealed {
+            Self::Live(a) => Self::Frozen(a),
+            Self::Frozen(b) => Self::Frozen(b),
+        }
+    }
+}
+
 impl std::ops::Deref for SharedBaseNodes {
     type Target = BaseNodes;
     #[inline(always)]
@@ -916,8 +951,8 @@ pub struct Exprs {
     pindex: std::cell::RefCell<PersistedIndex>,
     /// In a lane, the index of the terms the zygote had persisted when it forked the lane: read, never written, so
     /// the lane does not copy its pages ([`Exprs::layer_for_lane`]).
-    base_index: Option<PersistedIndex>,
-    zygote_index: Option<PersistedIndex>,
+    base_index: Option<&'static PersistedIndex>,
+    zygote_index: Option<&'static PersistedIndex>,
     /// Direct-mapped inline-key cache in front of both tables for non-`App` nodes: zero `StoredNode`/`BaseNodes`
     /// reads on hit. Starts at `1 << FRONT_MIN_BITS` entries (8 KiB) and grows fourfold up to `1 << FRONT_BITS` (256 KiB).
     bvar_cache: [u32; 64],
@@ -2020,14 +2055,58 @@ impl Exprs {
         let mut base = std::mem::replace(self.pindex.get_mut(), own);
         std::mem::forget(std::mem::take(&mut base.open_hashes));
         std::mem::forget(base.priv_tail_bits.take());
-        self.base_index = Some(base);
+        self.base_index = Some(Box::leak(Box::new(base)));
         let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
         self.reseat_caches_for_layer();
     }
-    /// Panics: the sealed term tables a lane reads sit behind `RefCell`s, which a module thread may not borrow.
+    /// A module thread's terms over the publisher's as sealed: the slabs and pools viewed, the publisher's open
+    /// persisted index its read-only layer as a lane's `layer_for_lane` makes it, fresh caches.
     #[allow(dead_code)]
-    pub(crate) fn view(_sealed: &'static Self) -> Self {
-        unimplemented!("a view of the sealed term tables")
+    pub(crate) fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.zygote_index.is_none(), "a view of a lane's terms");
+        let nodes = Slab::view(&sealed.nodes);
+        let pindex = PersistedIndex::new(nodes.plen());
+        let mut e = Exprs {
+            base_nodes: SharedBaseNodes::view(&sealed.base_nodes),
+            base_info: sealed.base_info,
+            base_properties: sealed.base_properties,
+            base_table: sealed.base_table,
+            base_id_mask: sealed.base_id_mask,
+            nodes,
+            properties: Slab::view(&sealed.properties),
+            // The caches `reseat_caches_for_layer` makes, empty until then.
+            local: LocalTable { slots: Vec::new(), len: 0, mask: 0, bits: 0 },
+            local_hashes: Vec::new(),
+            app_table: Box::default(),
+            app_table_shift: 0,
+            app_table_len: 0,
+            app_table_gen: 0,
+            app_table_exact: true,
+            pindex: std::cell::RefCell::new(pindex),
+            base_index: sealed.base_index,
+            zygote_index: Some(leap_sys::generation::sealed_ref(&sealed.pindex)),
+            bvar_cache: sealed.bvar_cache,
+            front: Box::default(),
+            front_shift: 0,
+            front_misses: 0,
+            front_gen: 0,
+            inst1: Box::default(),
+            inst1_shift: 0,
+            inst1_puts: 0,
+            inst1_gen: 0,
+            bignats: Pool::view(&sealed.bignats),
+            strs: Pool::view(&sealed.strs),
+            kvs: Pool::view(&sealed.kvs),
+            base_len: sealed.base_len,
+            base_limits: sealed.base_limits,
+            checkpoint: sealed.checkpoint,
+            owned: Vec::new(),
+            owned_words: Vec::new(),
+            closed_persisted: sealed.closed_persisted,
+            local_has_closed: sealed.local_has_closed,
+        };
+        e.reseat_caches_for_layer();
+        e
     }
     pub(crate) fn layer_for_lane(&mut self) {
         assert!(self.zygote_index.is_none(), "a lane forked from a lane");
@@ -2040,7 +2119,7 @@ impl Exprs {
         let mut zygote = std::mem::replace(self.pindex.get_mut(), own);
         std::mem::forget(std::mem::take(&mut zygote.open_hashes));
         std::mem::forget(zygote.priv_tail_bits.take());
-        self.zygote_index = Some(zygote);
+        self.zygote_index = Some(Box::leak(Box::new(zygote)));
         self.reseat_caches_for_layer();
     }
     fn reseat_caches_for_layer(&mut self) {

@@ -208,6 +208,33 @@ impl<T: Copy> Default for PubChunks<T> {
     }
 }
 
+/// The chunk table a reader reads: its own, or the publisher's as sealed (a view's).
+enum PubRead<'a, T: Copy + 'static> {
+    Own(std::cell::Ref<'a, PubChunks<T>>),
+    Sealed(&'static PubChunks<T>),
+}
+
+impl<T: Copy + 'static> std::ops::Deref for PubRead<'_, T> {
+    type Target = PubChunks<T>;
+    #[inline(always)]
+    fn deref(&self) -> &PubChunks<T> {
+        match self {
+            Self::Own(r) => r,
+            Self::Sealed(s) => s,
+        }
+    }
+}
+
+#[inline(always)]
+fn pub_read<'a, T: Copy + 'static>(
+    own: &'a std::cell::RefCell<PubChunks<T>>, sealed: Option<&'static PubChunks<T>>,
+) -> PubRead<'a, T> {
+    match sealed {
+        Some(s) => PubRead::Sealed(s),
+        None => PubRead::Own(own.borrow()),
+    }
+}
+
 fn clone_vec_retiring_old<E>(v: &mut Vec<E>, min_cap: usize) {
     let cap = v.len().max(min_cap);
     let mut fresh = Vec::with_capacity(cap);
@@ -326,7 +353,7 @@ impl<T: Copy> PubChunks<T> {
 
 /// A growable array of plain values in one reserved mapping, starting with a snapshot file's values mapped
 /// copy-on-write: the file is not copied, and appending never moves the values.
-pub struct MapVec<T: Copy, const CAP: usize = MAPVEC_CAP> {
+pub struct MapVec<T: Copy + 'static, const CAP: usize = MAPVEC_CAP> {
     base: Option<Arc<MapAllocation<T>>>,
     base_ptr: *const T,
     base_len: usize,
@@ -337,6 +364,8 @@ pub struct MapVec<T: Copy, const CAP: usize = MAPVEC_CAP> {
     /// Post-base zygote entries stored in 4 KiB `pub_arena` chunks so zygote appends never write to
     /// `PROT_READ` `mmap` VMAs mapped by live lanes.
     pub_chunks: std::cell::RefCell<PubChunks<T>>,
+    /// In a view, the publisher's chunk table as sealed, read in place of `pub_chunks`.
+    sealed_pub: Option<&'static PubChunks<T>>,
     mapping: Arc<MapAllocation<T>>,
     ptr: *mut T,
     len: Cell<usize>,
@@ -344,7 +373,7 @@ pub struct MapVec<T: Copy, const CAP: usize = MAPVEC_CAP> {
     published: Cell<usize>,
 }
 
-impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
+impl<T: Copy + 'static, const CAP: usize> MapVec<T, CAP> {
     /// The values of the file at `path`, then room for more.
     pub fn of_file(path: &Path) -> Self
     where
@@ -364,7 +393,7 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         Self {
             base: None, base_ptr: std::ptr::null(), base_len: 0,
             zygote: None, zygote_ptr: std::ptr::null(), zygote_len: 0,
-            pub_chunks: Default::default(),
+            pub_chunks: Default::default(), sealed_pub: None,
             mapping, ptr, len: Cell::new(len), published: Cell::new(0),
         }
     }
@@ -418,25 +447,27 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         self.published.set(self.published.get().max(frozen_len));
     }
 
-    /// A module thread's array over `sealed`'s values as sealed: those read through `sealed`'s mappings, appends
-    /// in a mapping of its own. Panics on a pub-chunked `sealed` (a frozen zygote's), whose chunk table is the
-    /// publisher's `RefCell`.
+    /// A module thread's array over `sealed`'s values as sealed: those read through `sealed`'s mappings, or in a
+    /// pub-chunked `sealed` (a frozen zygote's) through its chunk table as sealed; appends in a mapping of its own.
     pub fn view(sealed: &'static Self) -> Self {
-        assert!(sealed.zygote.is_none(), "a view of a lane's array");
-        assert!(
-            !sealed.base.as_ref().is_some_and(|b| Arc::ptr_eq(b, &sealed.mapping)),
-            "a pub-chunked array at the seal"
-        );
+        assert!(sealed.zygote.is_none() && sealed.sealed_pub.is_none(), "a view of a lane's array");
         let len = sealed.len.get();
         let own = MapAllocation::reserve(CAP.saturating_sub(len).max(1));
         let ptr = own.ptr;
-        let (base, base_ptr, base_len, zygote, zygote_ptr) = match &sealed.base {
-            None => (Some(sealed.mapping.clone()), sealed.ptr as *const T, len, None, std::ptr::null()),
-            Some(b) => (Some(b.clone()), sealed.base_ptr, sealed.base_len, Some(sealed.mapping.clone()), sealed.ptr as *const T),
+        let sealed_chunks = crate::generation::sealed_ref(&sealed.pub_chunks);
+        // The `Arc` clones below write the mappings' counts: atomic, to become `&'static` borrows with the read-only base.
+        let (base, base_ptr, base_len, zygote, zygote_ptr, sealed_pub) = if sealed_chunks.active {
+            let b = sealed.base.as_ref().expect("a pub-chunked array's base");
+            (Some(b.clone()), sealed.base_ptr, sealed.base_len, None, std::ptr::null(), Some(sealed_chunks))
+        } else {
+            match &sealed.base {
+                None => (Some(sealed.mapping.clone()), sealed.ptr as *const T, len, None, std::ptr::null(), None),
+                Some(b) => (Some(b.clone()), sealed.base_ptr, sealed.base_len, Some(sealed.mapping.clone()), sealed.ptr as *const T, None),
+            }
         };
         Self {
             base, base_ptr, base_len, zygote, zygote_ptr, zygote_len: len,
-            pub_chunks: Default::default(),
+            pub_chunks: Default::default(), sealed_pub,
             mapping: own, ptr, len: Cell::new(len), published: Cell::new(sealed.published.get().max(len)),
         }
     }
@@ -563,9 +594,9 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
         }
         let (ptr, off) = if end <= self.base_len {
             (self.base_ptr, start)
-        } else if self.pub_chunks.borrow().active && (crate::allocator::zygote_routing() || end <= self.zygote_len) {
+        } else if pub_read(&self.pub_chunks, self.sealed_pub).active && (crate::allocator::zygote_routing() || end <= self.zygote_len) {
             assert!(start >= self.base_len, "slice crosses MapVec base boundary ({start}..{end}, base={})", self.base_len);
-            let pc = self.pub_chunks.borrow();
+            let pc = pub_read(&self.pub_chunks, self.sealed_pub);
             let s = start - self.base_len;
             let e = end - self.base_len;
             if !pc.oversized.is_empty() {
@@ -633,20 +664,20 @@ impl<T: Copy, const CAP: usize> MapVec<T, CAP> {
     }
 }
 
-impl<T: Copy, const CAP: usize> Default for MapVec<T, CAP> {
+impl<T: Copy + 'static, const CAP: usize> Default for MapVec<T, CAP> {
     fn default() -> Self {
         let mapping = MapAllocation::reserve(CAP);
         let ptr = mapping.ptr;
         Self {
             base: None, base_ptr: std::ptr::null(), base_len: 0,
             zygote: None, zygote_ptr: std::ptr::null(), zygote_len: 0,
-            pub_chunks: Default::default(),
+            pub_chunks: Default::default(), sealed_pub: None,
             mapping, ptr, len: Cell::new(0), published: Cell::new(0),
         }
     }
 }
 
-impl<T: Copy, const CAP: usize> std::ops::Index<usize> for MapVec<T, CAP> {
+impl<T: Copy + 'static, const CAP: usize> std::ops::Index<usize> for MapVec<T, CAP> {
     type Output = T;
     #[inline(always)]
     fn index(&self, i: usize) -> &T {
@@ -657,7 +688,7 @@ impl<T: Copy, const CAP: usize> std::ops::Index<usize> for MapVec<T, CAP> {
 /// A two-segment reserved mapping: a local segment at `0..LOCAL_CAP` that can be truncated and
 /// reclaimed, and an append-only persistent segment starting at `LOCAL_CAP`, so one index space
 /// covers both.
-pub struct Slab<T: Copy, const LOCAL_CAP: usize> {
+pub struct Slab<T: Copy + 'static, const LOCAL_CAP: usize> {
     base_mapping: Option<Arc<MapAllocation<T>>>,
     base_ptr: *const T,
     base_plen: usize,
@@ -679,6 +710,8 @@ pub struct Slab<T: Copy, const LOCAL_CAP: usize> {
     priv_local: Option<Vec<T>>,
     /// Post-base persisted entries in the zygote (`pub_arena` chunks of 1024, zero writes to sealed pages).
     pub_persisted: std::cell::RefCell<PubChunks<T>>,
+    /// In a view, the publisher's persisted chunks as sealed, read in place of `pub_persisted`.
+    sealed_pub: Option<&'static PubChunks<T>>,
     pub_persisted_active: bool,
 }
 
@@ -688,14 +721,14 @@ pub struct PersistedSlab<T: Copy, const LOCAL_CAP: usize> {
     len: usize,
 }
 
-impl<T: Copy, const LOCAL_CAP: usize> PersistedSlab<T, LOCAL_CAP> {
+impl<T: Copy + 'static, const LOCAL_CAP: usize> PersistedSlab<T, LOCAL_CAP> {
     #[inline(always)]
     pub fn as_slice(&self) -> &[T] {
         self.mapping.slice(LOCAL_CAP, self.len)
     }
 }
 
-impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
+impl<T: Copy + 'static, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
     pub fn new(persistent_capacity: usize) -> Self {
         let cap = LOCAL_CAP.checked_add(persistent_capacity).expect("slab capacity overflow");
         let mapping = MapAllocation::reserve(cap);
@@ -707,6 +740,7 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
             base_local_len: 0,
             priv_local: None,
             pub_persisted: Default::default(),
+            sealed_pub: None,
             pub_persisted_active: false,
         }
     }
@@ -778,6 +812,42 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         }
         self.ptr = fresh_ptr;
         self.truncated = 0;
+    }
+
+    /// A module thread's slab over `sealed`'s persisted entries as sealed (through its mappings, or its persisted
+    /// chunks as sealed in a frozen zygote's), with a copy of its local entries and a mapping of its own.
+    pub fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.zygote_mapping.is_none() && sealed.sealed_pub.is_none(), "a view of a lane's slab");
+        let plen = sealed.plen.get();
+        let own_pcap = sealed.persistent_capacity.saturating_sub(plen).max(1);
+        let mapping = MapAllocation::reserve(LOCAL_CAP.checked_add(own_pcap).expect("slab view capacity overflow"));
+        let ptr = mapping.ptr;
+        if sealed.len > 0 {
+            // A zygote's local entries are in its private heap: those of the checkpoint are in the base mapping.
+            let local = if sealed.priv_local.is_some() {
+                assert!(sealed.len <= sealed.base_local_len, "unrewound zygote local slab entries at the seal");
+                sealed.base_mapping.as_ref().expect("base slab mapping").slice(0, sealed.len)
+            } else {
+                sealed.mapping.slice(0, sealed.len)
+            };
+            mapping.write_slice(0, local);
+        }
+        // The `Arc` clones below write the mappings' counts: atomic, to become `&'static` borrows with the read-only base.
+        let (base_mapping, base_ptr, base_plen, zygote_mapping, zygote_ptr, sealed_pub) = if sealed.pub_persisted_active {
+            let chunks = crate::generation::sealed_ref(&sealed.pub_persisted);
+            (sealed.base_mapping.clone(), sealed.base_ptr, sealed.base_plen, None, std::ptr::null(), Some(chunks))
+        } else {
+            match &sealed.base_mapping {
+                None => (Some(sealed.mapping.clone()), sealed.mapping.ptr as *const T, plen, None, std::ptr::null(), None),
+                Some(b) => (Some(b.clone()), sealed.base_ptr, sealed.base_plen, Some(sealed.mapping.clone()), sealed.ptr as *const T, None),
+            }
+        };
+        Self {
+            base_mapping, base_ptr, base_plen, zygote_mapping, zygote_ptr, zygote_plen: plen,
+            mapping, ptr, len: sealed.len, plen: Cell::new(plen), persistent_capacity: sealed.persistent_capacity,
+            truncated: 0, base_local_len: sealed.base_local_len, priv_local: None,
+            pub_persisted: Default::default(), sealed_pub, pub_persisted_active: sealed.pub_persisted_active,
+        }
     }
 
     #[inline(always)]
@@ -890,7 +960,7 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
             (self.base_ptr, LOCAL_CAP + from, self.base_plen - from)
         } else if from < self.zygote_plen {
             if self.pub_persisted_active {
-                let pp = self.pub_persisted.borrow();
+                let pp = pub_read(&self.pub_persisted, self.sealed_pub);
                 let idx = from - self.base_plen;
                 let ci = idx >> 10;
                 let co = idx & 1023;
@@ -907,7 +977,7 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
                 (self.zygote_ptr, LOCAL_CAP + (from - self.base_plen), self.zygote_plen - from)
             }
         } else if self.pub_persisted_active && crate::allocator::zygote_routing() {
-            let pp = self.pub_persisted.borrow();
+            let pp = pub_read(&self.pub_persisted, self.sealed_pub);
             let idx = from - self.base_plen;
             let ci = idx >> 10;
             let co = idx & 1023;
@@ -1046,6 +1116,8 @@ pub struct StrTable {
     zygote_epoch: Cell<u64>,
     lane_base: usize,
     lane_strs: std::cell::RefCell<Vec<&'static str>>,
+    /// In a view, the publisher's strings after `zygote_base` as sealed, read in place of `zygote_strs`.
+    sealed_strs: Option<&'static ZygoteStrs>,
 }
 
 /// A read-only published snapshot of a [`StrTable`].
@@ -1084,7 +1156,7 @@ impl StrTable {
             bytes, ends,
             zygote_active: false, zygote_base: 0,
             zygote_strs: Default::default(), zygote_epoch: Cell::new(0),
-            lane_base: 0, lane_strs: Default::default(),
+            lane_base: 0, lane_strs: Default::default(), sealed_strs: None,
         }
     }
 
@@ -1123,6 +1195,30 @@ impl StrTable {
         self.ends.layer_for_lane();
     }
 
+    /// A module thread's table over `sealed`'s strings as sealed, adding strings of its own.
+    pub fn view(sealed: &'static Self) -> Self {
+        assert_eq!(sealed.lane_base, 0, "a view of a lane's string table");
+        let (lane_base, sealed_strs) = if sealed.zygote_active {
+            let z = crate::generation::sealed_ref(&sealed.zygote_strs);
+            let lane_base = sealed.zygote_base + z.len();
+            assert!(lane_base > 0, "a view of an empty zygote string table");
+            (lane_base, Some(z))
+        } else {
+            (0, None)
+        };
+        Self {
+            bytes: MapVec::view(&sealed.bytes),
+            ends: MapVec::view(&sealed.ends),
+            zygote_active: sealed.zygote_active,
+            zygote_base: sealed.zygote_base,
+            zygote_strs: Default::default(),
+            zygote_epoch: Cell::new(sealed.zygote_epoch.get()),
+            lane_base,
+            lane_strs: Default::default(),
+            sealed_strs,
+        }
+    }
+
     #[inline(always)]
     pub fn get(&self, id: u32) -> &str {
         let i = id as usize;
@@ -1130,7 +1226,10 @@ impl StrTable {
             if self.lane_base > 0 && i >= self.lane_base {
                 return self.lane_strs.borrow()[i - self.lane_base];
             }
-            return self.zygote_strs.borrow().get(i - self.zygote_base);
+            return match self.sealed_strs {
+                Some(z) => z.get(i - self.zygote_base),
+                None => self.zygote_strs.borrow().get(i - self.zygote_base),
+            };
         }
         let start = if id == 0 { 0 } else { self.ends[i - 1] } as usize;
         let end = self.ends[i] as usize;

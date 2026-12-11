@@ -380,10 +380,34 @@ impl LevelStore {
         }
     }
 
-    /// Panics: the sealed level tables a lane reads sit behind `RefCell`s, which a module thread may not borrow.
+    /// A module thread's levels over the publisher's as sealed: the arrays viewed, the interning tables copied as a
+    /// lane copies them, fresh front caches.
     #[allow(dead_code)]
-    pub(crate) fn view(_sealed: &'static Self) -> Self {
-        unimplemented!("a view of the sealed level tables")
+    pub(crate) fn view(sealed: &'static Self) -> Self {
+        let cur = leap_sys::allocator::publish_epoch();
+        LevelStore {
+            nodes: LevelVec::view(&sealed.nodes),
+            flags: LevelVec::view(&sealed.flags),
+            map: std::cell::RefCell::new(leap_sys::generation::sealed_ref(&sealed.map).clone()),
+            front: vec![LevelFront::default(); 1 << LEVEL_FRONT_BITS].into_boxed_slice(),
+            front_epoch: std::cell::Cell::new(1),
+            lists: LevelVec::view(&sealed.lists),
+            list_data: LevelVec::view(&sealed.list_data),
+            list_flags: LevelVec::view(&sealed.list_flags),
+            list_map: std::cell::RefCell::new(leap_sys::generation::sealed_ref(&sealed.list_map).clone()),
+            list_front: vec![LevelListFront::default(); 1 << LEVEL_LIST_FRONT_BITS].into_boxed_slice(),
+            list_front_epoch: std::cell::Cell::new(1),
+            base: sealed.base,
+            pnodes: LevelVec::view(&sealed.pnodes),
+            pflags: LevelVec::view(&sealed.pflags),
+            plists: LevelVec::view(&sealed.plists),
+            plist_data: LevelVec::view(&sealed.plist_data),
+            plist_flags: LevelVec::view(&sealed.plist_flags),
+            closed_persisted: sealed.closed_persisted,
+            local_has_closed: sealed.local_has_closed,
+            map_epoch: std::cell::Cell::new(cur),
+            list_map_epoch: std::cell::Cell::new(cur),
+        }
     }
     /// Freeze inherited level mappings and clone scratch tables in a forked lane.
     pub(crate) fn layer_for_lane(&mut self) {
