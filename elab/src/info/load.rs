@@ -1292,25 +1292,29 @@ impl Info {
     /// constructed. The memo belongs to the run, rather than to any saved environment.
     pub(crate) fn clone_module_view(&mut self, names: &Names, modules: &crate::modules::Modules,
         visible: &crate::modules::ModuleSet, instances: usize) -> Self {
+        let views = std::mem::take(&mut self.views);
+        let simp_delta = self.simp_restage_delta.take();
+        let inst_delta = self.inst_restage_delta.take();
         let mut info = self.clone();
+        self.simp_restage_delta = simp_delta;
+        self.inst_restage_delta = inst_delta;
         let keep = instances.max(info.instance_records);
         if info.instances.len() > keep { info.instances.truncate(keep); }
         if leap_sys::allocator::zygote_routing() && !leap_sys::allocator::in_publish_mode() {
-            if self.views.added < self.added.len() || self.views.instances < self.instance_records {
+            let mut views = views;
+            if views.added < self.added.len() || views.instances < self.instance_records {
                 let _shared = leap_sys::allocator::enter_zygote_shared();
-                let mut views = std::mem::take(&mut self.views);
                 views.index(self);
-                self.views = views;
             }
             let was_in_lane = info.in_lane;
             info.in_lane = true;
-            info.views = std::mem::take(&mut self.views);
+            info.views = views;
             info.module_view(names, modules, visible);
             self.views = std::mem::take(&mut info.views);
             info.in_lane = was_in_lane;
             return info;
         }
-        info.views = std::mem::take(&mut self.views);
+        info.views = views;
         info.module_view(names, modules, visible);
         self.views = std::mem::take(&mut info.views);
         info

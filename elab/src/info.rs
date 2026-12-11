@@ -111,7 +111,7 @@ struct RedExtra {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Reducibility {
     entries: SharedMap<Name, Option<Red>>,
-    imported: RedIndex,
+    imported: crate::shared::Shared<RedIndex>,
     sources: crate::shared::Shared<Vec<u64>>,
     extra: crate::shared::AppendVec<RedExtra>,
     #[serde(skip)]
@@ -137,7 +137,7 @@ fn red_memo() -> std::cell::OnceCell<Box<[std::cell::Cell<Option<(Name, Red)>>; 
 
 impl Default for Reducibility {
     fn default() -> Self {
-        Self { entries: SharedMap::default(), imported: RedIndex::default(), sources: Default::default(),
+        Self { entries: SharedMap::default(), imported: Default::default(), sources: Default::default(),
             extra: Default::default(), scope: Default::default(), overrides: SharedMap::default(),
             memo: red_memo(), version: red_version() }
     }
@@ -154,7 +154,7 @@ impl Clone for Reducibility {
 impl Reducibility {
     pub fn freeze(&mut self) {
         self.entries.freeze();
-        self.imported.freeze();
+        self.imported.freeze_with(RedIndex::freeze);
         self.sources.freeze();
         self.extra.freeze();
         self.scope.freeze();
@@ -162,14 +162,15 @@ impl Reducibility {
     }
     pub fn layer_for_lane(&mut self) {
         self.entries.layer_for_lane();
-        self.imported.layer_for_lane();
+        self.imported.freeze_in_lane();
         self.sources.freeze_in_lane();
         self.extra.layer_for_lane();
         self.scope.freeze_in_lane();
         self.overrides.layer_for_lane();
     }
     pub fn same_view(&self, other: &Self) -> bool {
-        self.entries.ptr_eq(&other.entries) && self.imported.ptr_eq(&other.imported)
+        self.entries.ptr_eq(&other.entries)
+            && (crate::shared::Shared::ptr_eq(&self.imported, &other.imported) || self.imported.ptr_eq(&other.imported))
             && crate::shared::Shared::ptr_eq(&self.sources, &other.sources)
             && self.overrides.ptr_eq(&other.overrides)
     }
@@ -289,7 +290,7 @@ impl Reducibility {
     }
     pub fn clear(&mut self) {
         self.entries.clear();
-        self.imported.clear();
+        self.imported = Default::default();
         self.sources = Default::default();
         self.extra.clear();
         self.scope = Default::default();
@@ -297,15 +298,17 @@ impl Reducibility {
         self.memo.take();
         self.changed();
     }
-    fn import_source(&mut self, index: &RedIndex, source: u32) {
-        self.imported = index.clone();
+    fn import_source(&mut self, index: &crate::shared::Shared<RedIndex>, source: u32) {
+        if !crate::shared::Shared::ptr_eq(&self.imported, index) {
+            self.imported = index.clone();
+        }
         let word = source as usize / 64;
         if self.sources.len() <= word { self.sources.resize(word + 1, 0); }
         self.sources[word] |= 1 << (source % 64);
         self.memo.take();
         self.changed();
     }
-    fn set_imported(&mut self, index: RedIndex) {
+    fn set_imported(&mut self, index: crate::shared::Shared<RedIndex>) {
         self.imported = index;
         self.memo.take();
         self.changed();
@@ -2299,13 +2302,23 @@ impl Views {
             self.source_positions.insert(module, i as u32);
             self.source_positions_len = i + 1;
         }
+        let mut red_changed = false;
         for i in self.added..info.added.len() {
             let (module, entry) = &info.added[i];
             self.source_mut(*module).0.push(i);
             if self.disk.is_some() && let Added::Red(name, value) = entry {
+                let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
                 let source = self.source_position(*module);
                 self.red.insert_source(*name, source, *value);
+                red_changed = true;
             }
+        }
+        if crate::shared::in_zygote_mode()
+            && leap_sys::allocator::zygote_routing()
+            && (red_changed || !self.red.is_frozen())
+        {
+            let _shared = leap_sys::allocator::enter_zygote_shared();
+            self.red.freeze_with(RedIndex::layer_for_lane);
         }
         // The scope appends local candidates after the registrations that carry import keys.
         for i in self.instances..info.instance_records {
@@ -2788,7 +2801,7 @@ impl Info {
             };
             let mut view: View = bincode::deserialize(&bytes).expect("dependency view");
             // Dependency entries are immutable; every resident view can share their source index.
-            view.red.set_imported((*views.red).clone());
+            view.red.set_imported(views.red.clone());
             layer = views.alloc_layer(view);
             views.bases.insert(key, layer);
             prefix = count;
@@ -2811,7 +2824,7 @@ impl Info {
                     {
                         let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
                         let mut saved = (**views.layers[layer].as_ref().expect("live import view")).clone();
-                        saved.red.set_imported(RedIndex::default());
+                        saved.red.set_imported(Default::default());
                         let bytes = bincode::serialize(&saved).expect("serialize dependency view");
                         crate::env::replace(&disk.join(format!("{key:016x}.bin")), &bytes).expect("save dependency view");
                     }
@@ -2872,7 +2885,7 @@ impl Info {
                 let path = views.disk.as_ref().expect("dependency view cache").join(format!("{key:016x}.bin"));
                 let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
                 let mut view: View = bincode::deserialize(&bytes).expect("dependency view");
-                view.red.set_imported((*views.red).clone());
+                view.red.set_imported(views.red.clone());
                 self.restore_view(&view);
                 prefix = count;
             } else if let Some(Some(base)) = views.layers.get(layer) {
@@ -3245,7 +3258,7 @@ mod tests {
     #[test]
     fn imported_reducibility_views_share_entries_and_isolate_overrides() {
         let n = Name(1);
-        let mut index = RedIndex::default();
+        let mut index = crate::shared::Shared::from(RedIndex::default());
         index.insert_source(n, 0, Red::Reducible);
         index.insert_source(n, 65, Red::Irreducible);
         let mut base = Reducibility::default();
@@ -3255,6 +3268,7 @@ mod tests {
         branch.import_source(&index, 65);
         assert_eq!(branch.lookup(n), Red::Irreducible);
         assert_eq!(base.lookup(n), Red::Reducible);
+        assert!(crate::shared::Shared::ptr_eq(&base.imported, &branch.imported));
         assert!(base.imported.ptr_eq(&branch.imported));
         assert!(base.entries.is_empty() && branch.entries.is_empty());
         assert_eq!(branch.remove(&n), Some(Red::Irreducible));

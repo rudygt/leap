@@ -741,8 +741,8 @@ fn build_with(
             match crate::kernel::worker::BuildKernel::connect(&name) {
                 Ok(mut kernel) => {
                     let extra = std::mem::take(&mut cx.e.m.kernel_lane_extra);
-                    for (native, at, from_cache) in &extra {
-                        let res = if *from_cache {
+                    for &(ref native, ref at, from_cache) in &extra {
+                        let res = if from_cache {
                             kernel.import_cached_section(native.clone(), at.clone())
                         } else {
                             kernel.import_section(native.clone(), at.clone())
