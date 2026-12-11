@@ -541,6 +541,10 @@ impl Trie {
         self.nodes.layer_for_lane();
     }
 
+    pub(crate) fn view(sealed: &'static Self) -> Self {
+        Self { nodes: FrozenVec::view(&sealed.nodes), reads: sealed.reads.as_ref().map(Shared::view) }
+    }
+
     pub fn layer_for_lane(&mut self) {
         self.nodes.layer_for_lane();
         if let Some(reads) = &mut self.reads {
@@ -760,6 +764,13 @@ impl TrieBacking {
             *self = Self::Frozen(&leaked[..]);
         }
     }
+    fn view(sealed: &'static Self) -> Self {
+        match sealed {
+            Self::Frozen(s) => Self::Frozen(s),
+            Self::Live(_) => panic!("a live instance tree mapping at the seal"),
+            Self::Moved => unreachable!("TrieBacking::Moved"),
+        }
+    }
     fn freeze_in_lane(&mut self) {
         if matches!(self, Self::Live(_)) {
             let Self::Live(m) = std::mem::replace(self, Self::Moved) else { unreachable!() };
@@ -780,6 +791,16 @@ struct MappedFlatTrie {
 }
 
 impl MappedFlatTrie {
+    fn view(sealed: &'static Self) -> Self {
+        Self {
+            nodes: sealed.nodes.clone(),
+            vals: sealed.vals.clone(),
+            kids: sealed.kids.clone(),
+            table: sealed.table.clone(),
+            node_count: sealed.node_count,
+            backing: TrieBacking::view(&sealed.backing),
+        }
+    }
     #[inline]
     fn flat(&self) -> FlatTrie<'_> {
         let data: &[u8] = self.backing.as_bytes();
@@ -865,6 +886,14 @@ impl InstTrie {
         }
         self.added.freeze();
         self.overridden.freeze();
+    }
+
+    pub(crate) fn view(sealed: &'static Self) -> Self {
+        Self {
+            base: sealed.base.as_ref().map(MappedFlatTrie::view),
+            added: Trie::view(&sealed.added),
+            overridden: FrozenSet::view(&sealed.overridden),
+        }
     }
 
     pub fn layer_for_lane(&mut self) {

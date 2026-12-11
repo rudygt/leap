@@ -291,6 +291,20 @@ impl Store {
         let r = self.fvar_root(x);
         xs.iter().rposition(|&y| self.fvar_root(y) == r)
     }
+    /// The sealed names, levels and terms, viewed; fresh traversal caches.
+    #[allow(dead_code)]
+    pub(crate) fn view(sealed: &'static Self) -> Self {
+        assert!(sealed.fvar_alias.is_empty() && sealed.aliased_roots.is_empty(), "free variable aliases at the seal");
+        Store {
+            names: Names::view(&sealed.names),
+            lv: LevelStore::view(&sealed.lv),
+            ex: Exprs::view(&sealed.ex),
+            pool: Default::default(),
+            fvar_alias: Default::default(),
+            aliased_roots: Default::default(),
+            fvar_alias_ver: sealed.fvar_alias_ver,
+        }
+    }
     /// A store with no names, levels or terms beyond the ones every store has.
     pub fn empty() -> Store {
         let ex = crate::expr::Exprs::new(crate::expr::Base::default(), Vec::new(), Vec::new(), Vec::new());
@@ -1186,8 +1200,13 @@ impl ConstantPrefix {
         }
     }
     fn layer_for_lane(&mut self) {
-        let fresh_blocks = self.blocks.clone();
-        let old_blocks = std::mem::replace(&mut self.blocks, fresh_blocks);
+        let fresh = self.lane_copy();
+        std::mem::forget(std::mem::replace(self, fresh));
+    }
+    /// A prefix of its own over this one's constants: the blocks and chunks shared, the last partial chunk copied.
+    fn lane_copy(&self) -> Self {
+        let blocks = self.blocks.clone();
+        let mut frozen_tail = self.frozen_tail;
         let mut fresh_tail: Vec<OnceLock<ConstChunk>> = self.tail.iter().map(|cell| {
             let next = OnceLock::new();
             if let Some(chunk) = cell.get() {
@@ -1200,7 +1219,7 @@ impl ConstantPrefix {
             let last_chunk = self.len / CONSTANT_CHUNK;
             let blk = last_chunk >> CONSTANT_BLOCK_SHIFT;
             let off = last_chunk & CONSTANT_BLOCK_MASK;
-            if blk == self.blocks.len() && let Some(old_chunk) = fresh_tail[off].get() {
+            if blk == blocks.len() && let Some(old_chunk) = fresh_tail[off].get() {
                 let new_chunk: Arc<[OnceLock<Box<Const>>]> = (0..CONSTANT_CHUNK).map(|i| {
                     let slot = OnceLock::new();
                     if i < rem && let Some(c) = old_chunk[i].get() {
@@ -1209,11 +1228,10 @@ impl ConstantPrefix {
                     slot
                 }).collect::<Vec<_>>().into();
                 fresh_tail[off] = OnceLock::from(ConstChunk::Live(new_chunk));
-                self.frozen_tail = self.frozen_tail.min(off);
+                frozen_tail = frozen_tail.min(off);
             }
         }
-        let old_tail = std::mem::replace(&mut self.tail, Arc::new(fresh_tail));
-        std::mem::forget((old_blocks, old_tail));
+        Self { blocks, tail: Arc::new(fresh_tail), len: self.len, frozen_tail }
     }
 }
 
@@ -1280,6 +1298,15 @@ impl LocalConstants {
         self.meta.layer_for_lane();
         self.wide_lparams.layer_for_lane();
         self.epoch = leap_sys::allocator::publish_epoch();
+    }
+
+    fn view(sealed: &'static Self) -> Self {
+        Self {
+            prefix: sealed.prefix.lane_copy(),
+            meta: crate::shared::AppendVec::view(&sealed.meta),
+            wide_lparams: crate::shared::FrozenMap::view(&sealed.wide_lparams),
+            epoch: leap_sys::allocator::publish_epoch(),
+        }
     }
 
     fn ensure_epoch(&mut self) {
@@ -1773,6 +1800,38 @@ impl Env {
         self.wf_lazy.layer_for_lane();
         self.structural_lazy.layer_for_lane();
         std::mem::forget((old_idx_ov, old_lw, old_ld, old_lm, old_lwf, old_lst));
+    }
+
+    /// A module thread's environment over the publisher's as sealed. The thread-local mapped-section tables and the
+    /// artifact table `layer_for_lane` also resets are not part of it.
+    #[allow(dead_code)]
+    pub(crate) fn view(sealed: &'static Self) -> Self {
+        let mut lane_index_overrides = sealed.lane_index_overrides.clone();
+        lane_index_overrides.freeze_in_lane();
+        Env {
+            imported: Arc::clone(&sealed.imported),
+            consts: LocalConstants::view(&sealed.consts),
+            mapped: crate::shared::AppendVec::view(&sealed.mapped),
+            frozen_mapped: sealed.frozen_mapped,
+            index: MapVec::view(&sealed.index),
+            zygote_index: crate::shared::Shared::view(&sealed.zygote_index),
+            zygote_index_base: sealed.zygote_index_base,
+            index_base: Arc::clone(&sealed.index_base),
+            wf: crate::shared::Shared::view(&sealed.wf),
+            structural: crate::shared::Shared::view(&sealed.structural),
+            wf_lazy: crate::shared::FrozenMap::view(&sealed.wf_lazy),
+            structural_lazy: crate::shared::FrozenMap::view(&sealed.structural_lazy),
+            lane_decoded: Some(LaneSlotCache::with_len(sealed.len())),
+            lane_memos: Some(Default::default()),
+            lane_wf: Some(LaneCache::new()),
+            lane_structural: Some(LaneCache::new()),
+            lane_index_overrides,
+            revisions: MapVec::view(&sealed.revisions),
+            revision: sealed.revision,
+            last_walk: None,
+            repeated: crate::shared::FrozenMap::view(&sealed.repeated),
+            kernel_only: crate::shared::FrozenSet::view(&sealed.kernel_only),
+        }
     }
 
     pub(crate) fn add_mapped_module(&mut self, module: MappedModule) -> u32 {

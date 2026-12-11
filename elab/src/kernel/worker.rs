@@ -154,6 +154,17 @@ impl KernelSources {
         self.trust_log.freeze();
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn view(sealed: &'static Self) -> Self {
+        Self {
+            image: crate::shared::Shared::view(&sealed.image),
+            registered: crate::shared::Shared::view(&sealed.registered),
+            imported: crate::shared::AppendVec::view(&sealed.imported),
+            partial_axioms: crate::shared::AppendVec::view(&sealed.partial_axioms),
+            trust_log: crate::shared::Shared::view(&sealed.trust_log),
+        }
+    }
+
     pub(crate) fn layer_for_lane(&mut self) {
         self.image.freeze_in_lane();
         self.registered.freeze_in_lane();

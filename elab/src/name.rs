@@ -330,6 +330,11 @@ impl Names {
             }
         }
     }
+    /// Panics: the sealed name tables a lane reads sit behind `RefCell`s, which a module thread may not borrow.
+    #[allow(dead_code)]
+    pub(crate) fn view(_sealed: &'static Self) -> Self {
+        unimplemented!("a view of the sealed name tables")
+    }
     pub(crate) fn layer_for_lane(&mut self) {
         assert!(self.zygote_map.is_empty() && self.zygote_str_map.is_empty(), "a lane forked from a lane");
         self.nodes.layer_for_lane();

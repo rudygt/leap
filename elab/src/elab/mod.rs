@@ -778,6 +778,76 @@ pub struct Elab<C: Core> {
 }
 
 
+impl Elab<crate::meta::Meta> {
+    /// A module thread's elaborator over the publisher's as sealed: the layered equation tables viewed, the
+    /// containers fresh (empty at the seal), the scalars copied.
+    #[allow(dead_code)]
+    pub(crate) fn view(sealed: &'static Self) -> Self {
+        let mut e = Self::with_kinds(crate::meta::Meta::view(&sealed.m), sealed.k.clone());
+        e.rec_eqn_infos = crate::shared::FrozenMap::view(&sealed.rec_eqn_infos);
+        e.pf_eqn_infos = crate::shared::FrozenMap::view(&sealed.pf_eqn_infos);
+        e.fun_ind_infos = sealed.fun_ind_infos.clone();
+        e.project_options = sealed.project_options.clone();
+        e.reset_generation = sealed.reset_generation;
+        e.commands_running = sealed.commands_running;
+        e.trace_floor = sealed.trace_floor;
+        e.command_pos = sealed.command_pos;
+        e.scope_generation = sealed.scope_generation;
+        e.parser_scopes = sealed.parser_scopes;
+        e.in_file = sealed.in_file;
+        e.decl_short = sealed.decl_short;
+        e.suppress_tactic_hygiene = sealed.suppress_tactic_hygiene;
+        e.command_aux_name_idx = sealed.command_aux_name_idx;
+        e.command_scope = sealed.command_scope;
+        e.deriving_quot_scope = sealed.deriving_quot_scope;
+        e.target_height = sealed.target_height;
+        e.next_param_idx = sealed.next_param_idx;
+        e.may_postpone = sealed.may_postpone;
+        e.err_to_sorry = sealed.err_to_sorry;
+        e.check_deprecated = sealed.check_deprecated;
+        e.tactic_recover = sealed.tactic_recover;
+        e.tactic_lctx = sealed.tactic_lctx;
+        e.heed_elab_as_elim = sealed.heed_elab_as_elim;
+        e.simp_red = sealed.simp_red;
+        e.simp_last_unify_failed = sealed.simp_last_unify_failed;
+        e.run_tactics = sealed.run_tactics;
+        e.realizing_async = sealed.realizing_async;
+        e.trace_simp = sealed.trace_simp;
+        e.trace_omega = sealed.trace_omega;
+        e.module = sealed.module;
+        e.trace = sealed.trace;
+        e.depth = sealed.depth;
+        e.discarding_errors = sealed.discarding_errors;
+        e.info_readers = sealed.info_readers;
+        e.fixed_elab_base = sealed.fixed_elab_base;
+        e.do_action_base = sealed.do_action_base;
+        e.quotation_scopes = sealed.quotation_scopes;
+        e.native_tactic_unhandled = sealed.native_tactic_unhandled;
+        e.macro_seq = sealed.macro_seq;
+        e.app_builder_fresh = sealed.app_builder_fresh;
+        e.decl_name = sealed.decl_name;
+        e.aux_name_base = sealed.aux_name_base;
+        e.aux_name_idx = sealed.aux_name_idx;
+        e.decl_attrs = sealed.decl_attrs;
+        e.async_linted = sealed.async_linted;
+        e.realization_owners_generation = sealed.realization_owners_generation;
+        e.async_branch = sealed.async_branch;
+        e.async_proof = sealed.async_proof;
+        e.command_heartbeats = sealed.command_heartbeats;
+        e.in_example = sealed.in_example;
+        e.command_records = sealed.command_records;
+        e.command_exporting = sealed.command_exporting;
+        e.module_file = sealed.module_file;
+        e.in_pattern = sealed.in_pattern;
+        e.holes_as_synthetic_opaque = sealed.holes_as_synthetic_opaque;
+        e.ignore_tc_failures = sealed.ignore_tc_failures;
+        e.save_rec_app_syntax = sealed.save_rec_app_syntax;
+        e.suppress_elab_errors = sealed.suppress_elab_errors;
+        e.tac_incremental = sealed.tac_incremental;
+        e
+    }
+}
+
 impl<C: Core> Elab<C> {
     pub fn freeze_for_fork(&mut self) {
         self.rec_eqn_infos.freeze_values(|v| v.freeze());
