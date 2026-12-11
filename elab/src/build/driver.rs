@@ -770,6 +770,73 @@ fn build_with(
     } else if *startup_only {
         return Some(0);
     } else { out };
+    build_modules(ModuleLoop {
+        inputs,
+        app: &app,
+        base: &base,
+        cache: &cache,
+        cx,
+        held: &mut held,
+        kernel_setup,
+        lane,
+        layout: &layout,
+        leap_only,
+        olean_only,
+        memory,
+        only,
+        order: &order,
+        out,
+        top_out,
+        recovery,
+        run_main,
+        save_lane_learning,
+        set_hashes: &set_hashes,
+        settings: &settings,
+        startup,
+        startup_cycles,
+        stock_deps: &stock_deps,
+        stripe,
+        toolchain,
+        watch_guard,
+    })
+}
+
+/// What the module loop of a build process (a sequential build, or a lane's process) works with: the build's inputs
+/// and layout, its state, and the process's own outputs and counters.
+struct ModuleLoop<'a> {
+    inputs: &'a super::Inputs,
+    app: &'a App,
+    base: &'a crate::artifact::Hash,
+    cache: &'a Option<super::user_cache::UserCache>,
+    cx: Cx,
+    held: &'a mut super::checkpoint::Held,
+    kernel_setup: u64,
+    lane: Option<super::checkpoint::Lane>,
+    layout: &'a Layout,
+    leap_only: bool,
+    olean_only: bool,
+    memory: Option<super::memory::Tracker>,
+    only: &'a [String],
+    order: &'a Vec<usize>,
+    out: &'a Path,
+    top_out: &'a Path,
+    recovery: Recovery,
+    run_main: Option<&'a [String]>,
+    save_lane_learning: bool,
+    set_hashes: &'a Vec<crate::artifact::Hash>,
+    settings: &'a std::collections::HashMap<String, Box<serde_json::value::RawValue>>,
+    startup: u64,
+    startup_cycles: u64,
+    stock_deps: &'a FxHashSet<String>,
+    stripe: Option<Stripe>,
+    toolchain: bool,
+    watch_guard: Option<leap_sys::write_watch::LaneReportGuard>,
+}
+
+/// Build the modules this process has to (a lane's module, or every selected one), write their status, and release
+/// the build's state.
+fn build_modules(l: ModuleLoop<'_>) -> Option<i32> {
+    let ModuleLoop { inputs, app, base, cache, mut cx, mut held, mut kernel_setup, mut lane, layout, leap_only, olean_only, mut memory, only, order, out, top_out, mut recovery, run_main, save_lane_learning, set_hashes, settings, startup, startup_cycles, stock_deps, mut stripe, toolchain, mut watch_guard } = l;
     // Each line one write, so a build that aborts leaves whole lines.
     let mut status = std::fs::File::options().create(true).write(true).append(stripe.is_some()).truncate(stripe.is_none())
         .open(out.join("status.jsonl")).expect("status.jsonl");
@@ -1183,6 +1250,7 @@ fn build_with(
     if recovery::in_lane() { recovery::end_lane(recovery::NEXT_MODULE); }
     None
 }
+
 
 fn compare_ir(
     e: &mut crate::elab::Elab<crate::meta::Meta>, module: &str, known: &[(Name, Name)],
