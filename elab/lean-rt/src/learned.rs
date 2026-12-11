@@ -102,6 +102,26 @@ impl<H: Host> Rt<H> {
         out
     }
 
+    /// The operations the interpreter ran per function on this thread since the last call, with the number of operations
+    /// in its program, in `op-stats` builds; none in others.
+    pub fn op_stats(&self) -> Option<Vec<(String, u64, usize)>> {
+        #[cfg(feature = "op-stats")]
+        {
+            let ran: rustc_hash::FxHashMap<usize, u64> = crate::op_stats::take().into_iter().collect();
+            let mut out = Vec::new();
+            for f in 0..self.fns.len() {
+                if let Some(c) = self.fns[f].code
+                    && let Some(&n) = ran.get(&(c as *const crate::prog::Prog as usize))
+                {
+                    out.push((self.fns[f].name.to_string(), n, c.ops.len()));
+                }
+            }
+            Some(out)
+        }
+        #[cfg(not(feature = "op-stats"))]
+        None
+    }
+
     /// A function whose code [`Rt::absorb`] prepares: one run from its IR declaration.
     fn preparable(&self, f: u32) -> bool {
         let fun = &self.fns[f as usize];

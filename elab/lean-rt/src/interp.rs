@@ -2574,6 +2574,18 @@ impl<H: Host> Rt<H> {
     fn run(&mut self, mut p: &'static Prog, mut fp: *mut u64) -> R<u64> {
         let mut depth = 0usize;
         let (mut ops, mut args, mut tables) = (p.ops.as_ptr(), p.args.as_ptr(), p.tables.as_ptr());
+        // Operations run per program, for `op-stats` builds: added up at each switch of program.
+        #[cfg(feature = "op-stats")]
+        let mut ran: u64 = 0;
+        macro_rules! op_stats_flush {
+            () => {{
+                #[cfg(feature = "op-stats")]
+                {
+                    crate::op_stats::add(p as *const Prog as usize, ran);
+                    ran = 0;
+                }
+            }};
+        }
         // Sampling charges inline primitives to their caller, as it does inlined IR bodies.
         let inline = !self.trace;
         // Argument list `n` from `a` of the side array.
@@ -2642,7 +2654,7 @@ impl<H: Host> Rt<H> {
         macro_rules! return_value {
             ($value:expr) => {{
                 let v = $value;
-                if depth == 0 { return Ok(v); }
+                if depth == 0 { op_stats_flush!(); return Ok(v); }
                 depth -= 1;
                 // SAFETY: every non-root frame in this loop has `RET` saved return words immediately below `fp`.
                 let (r, q, cfp, next, x) = unsafe {
@@ -2651,6 +2663,7 @@ impl<H: Host> Rt<H> {
                 };
                 self.stack.pop(r);
                 self.frames.pop();
+                op_stats_flush!();
                 (p, fp) = (q, cfp);
                 (ops, args, tables) = (p.ops.as_ptr(), p.args.as_ptr(), p.tables.as_ptr());
                 pc = next;
@@ -2701,6 +2714,7 @@ impl<H: Host> Rt<H> {
                                 }
                                 depth += 1;
                             }
+                            op_stats_flush!();
                             (p, fp) = (q, nfp);
                             (ops, args, tables) = (p.ops.as_ptr(), p.args.as_ptr(), p.tables.as_ptr());
                             pc = ops;
@@ -2728,6 +2742,8 @@ impl<H: Host> Rt<H> {
             let op = unsafe { &*pc };
             // SAFETY: advancing past the fetched `Op` stays within or at the end of `p.ops`.
             pc = unsafe { pc.add(1) };
+            #[cfg(feature = "op-stats")]
+            { ran += 1; }
             match *op {
                 Op::Tail { f: g, a, n, .. } => {
                     #[cfg(not(feature = "rc-check"))]
@@ -2744,6 +2760,7 @@ impl<H: Host> Rt<H> {
                             Ok::<_, Trap>(nfp)
                         }) }?;
                         *self.frames.last_mut().expect("IR tail caller") = g;
+                        op_stats_flush!();
                         (p, fp) = (q, nfp);
                         (ops, args, tables) = (p.ops.as_ptr(), p.args.as_ptr(), p.tables.as_ptr());
                         pc = ops;
@@ -2772,6 +2789,7 @@ impl<H: Host> Rt<H> {
                             *r.add(3) = x as u64;
                         }
                         depth += 1;
+                        op_stats_flush!();
                         (p, fp) = (q, nfp);
                         (ops, args, tables) = (p.ops.as_ptr(), p.args.as_ptr(), p.tables.as_ptr());
                         pc = ops;

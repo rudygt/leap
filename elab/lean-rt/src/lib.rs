@@ -8,6 +8,8 @@ pub mod interp;
 pub mod load;
 pub mod ir;
 pub mod jit;
+#[cfg(feature = "op-stats")]
+pub mod op_stats;
 pub mod name;
 pub mod native;
 pub mod learned;

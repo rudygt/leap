@@ -3053,6 +3053,8 @@ thread_local! {
     static INHERITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Number of entries in `rt.externs_reached` inherited from the zygote at fork time (`externs_reached` is append-only).
     static INHERITED_EXTERNS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    /// When this lane's process started, in milliseconds since the epoch ([`note_inherited_images`]).
+    static LANE_START: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The ranges of the inherited images' IR, sorted: where a declaration the zygote may bind by name lies. A build module's
@@ -3147,6 +3149,14 @@ pub fn save_learned(dir: &std::path::Path, module: &str) {
     if raw_learned.is_empty() && slots.is_empty() && ir_modules.is_empty() { return; }
     let ranges = inherited_ranges(&meta.rt.host.im.modules()[..INHERITED.get()]);
     let functions: Vec<_> = raw_learned.into_iter().map(|(n, a, c)| (n, inherited_address(&ranges, a), c)).collect();
+    if let Some(dir) = std::env::var_os("LEAP_OP_STATS_DIR")
+        && let Some(ops) = meta.rt.op_stats()
+    {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let row = serde_json::json!({"module": module, "start": LANE_START.get(), "end": now, "functions": ops});
+        let path = std::path::Path::new(&dir).join(format!("{module}.json"));
+        std::fs::write(&path, row.to_string()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    }
     let bytes = bincode::serialize(&Learned { functions, slots, ir_modules }).expect("encode what a process learned");
     std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
     let path = dir.join(format!("{module}.bin"));
@@ -3182,6 +3192,9 @@ pub fn absorb_learned<C: Core>(e: &mut Elab<C>, learned: &[lean_rt::learned::Lea
 pub fn note_inherited_images() {
     let Some(meta) = Meta::<crate::meta::Meta>::enter_alone() else { return };
     INHERITED.set(meta.rt.host.im.modules().len());
+    LANE_START.set(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64);
+    // What the zygote ran is not this process's.
+    drop(meta.rt.op_stats());
     if INHERITED_EXTERNS.get() == usize::MAX - 1 {
         INHERITED_EXTERNS.set(usize::MAX);
     } else {
