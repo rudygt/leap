@@ -186,7 +186,7 @@ fn zygote_leaves_constants_no_process_computed() {
     let project = fixture(&[
         ("CompPoly.Data.Bytes.Bias", include_str!("../fixtures/uncomputed_constant_a.lean")),
         ("CompPoly.Data.Classes.LawfulBEq", include_str!("../fixtures/uncomputed_constant_b.lean")),
-        ("CompPoly.Multilinear.TransformEquiv", include_str!("../fixtures/uncomputed_constant_c.lean")),
+        ("CompPoly.Multilinear.Unique", include_str!("../fixtures/uncomputed_constant_c.lean")),
         ("CompPoly", include_str!("../fixtures/uncomputed_constant_root.lean")),
     ]);
     let out = project.0.join("out");
@@ -298,7 +298,7 @@ fn a_lane_build_s_prepared_code_reaches_the_store() {
     let project = fixture(&[
         ("CompPoly.Data.Bytes.Bias", include_str!("../fixtures/uncomputed_constant_a.lean")),
         ("CompPoly.Data.Classes.LawfulBEq", include_str!("../fixtures/uncomputed_constant_b.lean")),
-        ("CompPoly.Multilinear.TransformEquiv", include_str!("../fixtures/uncomputed_constant_c.lean")),
+        ("CompPoly.Multilinear.Unique", include_str!("../fixtures/uncomputed_constant_c.lean")),
         ("CompPoly", include_str!("../fixtures/uncomputed_constant_root.lean")),
     ]);
     let (out, home) = (project.0.join("out"), project.0.join("home"));
@@ -335,4 +335,14 @@ fn a_typeclass_loop_stops_at_its_budget_in_bounded_memory() {
     let row = rows(&out).into_iter().find(|r| r["module"] == module).unwrap_or_else(|| panic!("no status row\n{stderr}"));
     let peak = row["memory"]["peakPrivate"].as_u64().unwrap_or_else(|| panic!("no peak memory: {row}"));
     assert!(peak < 1 << 30, "peak private memory {peak} bytes\n{row}");
+}
+
+#[test]
+fn compiler_types_follow_the_saved_environment() {
+    check_project(&[("CompPoly", include_str!("../fixtures/compiler_base_type_restore.lean"))]);
+}
+
+#[test]
+fn lowering_inlines_a_matcher_lean_code_registers() {
+    check_project(&[("CompPoly", include_str!("../fixtures/compiler_lean_matcher.lean"))]);
 }

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Lean 4.36.0 toolchain support alongside Lean 4.35.0: `leap` picks each project's toolchain from `lean-toolchain` and installs it on first use.
+- Prebuilt dependency cache for Mathlib `v4.36.0` (`fc4f59e577`) and its dependencies; stock `.olean` reuse converts Lean 4.36.0 builds.
+- Full Lean 4.36.0 runtime and C ABI support, including in-process CaDiCaL for `bv_decide`, `Float`/`Float32` min/max, `ByteArray` comparison, and updated `Std.Internal.UV` primitives.
+- Cross-declaration type-class instance cache persistence matching Lean 4.36.0.
+
 ## 4.35-0.6
 
 - Releases are numbered `<Lean version>-0.<n>` (e.g. `4.35-0.6`), with a version-free `leap` front and `leap toolchain` subcommands that select and install each project's Lean version under `~/.leap/toolchains/VERSION`. Users upgrading from `v0.1.5` should re-run `install.sh` once for the new tag scheme.

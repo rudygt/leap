@@ -17,6 +17,8 @@ Your own stream (from the orchestrator) says which of these you're driving. Spee
 - Fix a class of bug by design (types, data structures, invariants), not with runtime checks or guards.
 - Design for speed and memory up front: no copied environments or extension states, no eager work Lean does lazily, no per-command work Lean skips.
 - Shared scripts and tooling (`bench/remote`, `bench/gate`, the lanes) have no owner: when one slows or blocks your work, fix it yourself.
+- Write code into files with the edit tool or a quoted heredoc (`<<'EOF'`); code passed through an unquoted heredoc, an interpolated string or backticks is run by the shell, which drops text from the source and creates stray files (`->x` is a redirect).
+- No flaky tests: a test that fails and then passes unchanged is fixed or removed by its area's owner before their next item.
 - Decide implementation questions yourself. Work autonomously through your stream; while a long job runs, work on the next thing.
 - Don't do evidence work: no certificates, status narratives, run reports or bookkeeping files. Docs are evergreen: what the system is and how to run it, no history and no commit hashes.
 
@@ -53,7 +55,7 @@ For work that needs a pool VM (large A/Bs, the lanes), submit it: `~/code/leap/b
 
 ## Host
 
-The host is shared: in your own shell it's for editing, git and light scripts. Never run `cargo build`, `leap-elab`, `lean` or `lake` on it. Compare instruction counts only within one CPU model. Kill only PIDs you started, never by name. Shared files under `~/code/leap-scratch` are replaced by atomic rename, never rewritten in place; regenerations run under `bench/remote/shared-write`. Read projects from the pinned copies (`~/code/leap-scratch/projects/…`, `~/code/leap-scratch/aeneas-lib`). All Boat VMs together cost at most $65 a day.
+The host is shared: in your own shell it's for editing, git and light scripts. Never run `cargo build`, `leap-elab`, `lean` or `lake` on it. Compare instruction counts only within one CPU model. Kill only PIDs you started, never by name. Shared files under `~/code/leap-scratch` are replaced by atomic rename, never rewritten in place; regenerations run under `bench/remote/shared-write`. Read projects from the pinned copies (`~/code/leap-scratch/projects/…`, `~/code/leap-scratch/aeneas-lib`). All Boat VMs together cost at most $80 a day.
 
 ## Messages
 

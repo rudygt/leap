@@ -86,9 +86,6 @@ impl MatcherCache {
 #[derive(Clone, Default)]
 pub(crate) struct ShapeKeys<const ALPHA: bool> {
     expr_keys: FxHashMap<Expr, Expr>,
-    /// Fast memo used when the store's closed terms have unique IDs: maps `Expr.0` -> `(canonical, has_special)`.
-    unique_keys: super::memo::IdMemo<(Expr, bool)>,
-    unique_fvar_alias_ver: u64,
     /// Canonical children identify a term even if it was copied to persistent storage.
     expr_nodes: FxHashMap<Node, Expr>,
     level_keys: FxHashMap<Level, Level>,
@@ -102,8 +99,6 @@ pub(crate) struct ShapeKeys<const ALPHA: bool> {
 impl<const ALPHA: bool> ShapeKeys<ALPHA> {
     pub(crate) fn clear(&mut self) {
         self.expr_keys.clear();
-        self.unique_keys.clear();
-        self.unique_fvar_alias_ver = 0;
         self.expr_nodes.clear();
         self.level_keys.clear();
         self.level_nodes.clear();
@@ -115,119 +110,25 @@ impl<const ALPHA: bool> ShapeKeys<ALPHA> {
 
     /// Choose the first current representative of each structural shape. The store may
     /// promote a closed term to persistent storage while this cache is live.
-    #[inline]
     pub(crate) fn key(&mut self, st: &Store, e: Expr) -> Expr {
-        if st.ex.is_unique() && st.lv.is_unique() && self.expr_keys.is_empty() {
-            if !ALPHA {
-                return e;
-            }
-            if st.fvar_alias_ver != self.unique_fvar_alias_ver {
-                self.unique_keys.clear();
-                self.unique_fvar_alias_ver = st.fvar_alias_ver;
-            }
-            return self.key_alpha_unique(st, e).0;
-        }
-        self.key_slow(st, e)
-    }
-
-    fn key_alpha_unique(&mut self, st: &Store, e: Expr) -> (Expr, bool) {
-        if let Some(hit) = self.unique_keys.get(e.0 as u64) {
-            return hit;
-        }
-        let res = match st.get(e) {
-            E::BVar(_) | E::MVar(_) | E::Const(..) | E::Sort(_) | E::Nat(_) | E::BigNat(_) | E::Str(_) => {
-                return (e, false);
-            }
-            E::FVar(x) => {
-                if st.fvar_alias.is_empty() {
-                    return (e, false);
-                }
-                let root = st.fvar_root(x);
-                if root == x {
-                    if let Some(&prev) = self.expr_nodes.get(&Node::of(E::FVar(root))) {
-                        (prev, true)
-                    } else {
-                        return (e, false);
-                    }
-                } else if let Some(root_expr) = st.ex.find_fvar(root) {
-                    let key = *self.expr_nodes.entry(Node::of(E::FVar(root))).or_insert(root_expr);
-                    (key, true)
-                } else {
-                    let key = *self.expr_nodes.entry(Node::of(E::FVar(root))).or_insert(e);
-                    (key, true)
-                }
-            }
-            E::App(f, a) => {
-                let (f2, sf) = self.key_alpha_unique(st, f);
-                let (a2, sa) = self.key_alpha_unique(st, a);
-                if !sf && !sa {
-                    (e, false)
-                } else {
-                    let key = *self.expr_nodes.entry(Node::of(E::App(f2, a2))).or_insert(e);
-                    (key, true)
-                }
-            }
-            E::Proj(name, index, arg) => {
-                let (arg2, sarg) = self.key_alpha_unique(st, arg);
-                if !sarg {
-                    (e, false)
-                } else {
-                    let key = *self.expr_nodes.entry(Node::of(E::Proj(name, index, arg2))).or_insert(e);
-                    (key, true)
-                }
-            }
-            E::MData(kv, arg) => {
-                let (arg2, sarg) = self.key_alpha_unique(st, arg);
-                if !sarg {
-                    (e, false)
-                } else {
-                    let key = *self.expr_nodes.entry(Node::of(E::MData(kv, arg2))).or_insert(e);
-                    (key, true)
-                }
-            }
-            E::Lam(_, _, t, b) => {
-                let (t2, _) = self.key_alpha_unique(st, t);
-                let (b2, _) = self.key_alpha_unique(st, b);
-                let key = *self.expr_nodes.entry(Node::of(E::Lam(Name::ANON, BI::Default, t2, b2))).or_insert(e);
-                (key, true)
-            }
-            E::Pi(_, _, t, b) => {
-                let (t2, _) = self.key_alpha_unique(st, t);
-                let (b2, _) = self.key_alpha_unique(st, b);
-                let key = *self.expr_nodes.entry(Node::of(E::Pi(Name::ANON, BI::Default, t2, b2))).or_insert(e);
-                (key, true)
-            }
-            E::Let(_, t, v, b, nd) => {
-                let (t2, _) = self.key_alpha_unique(st, t);
-                let (v2, _) = self.key_alpha_unique(st, v);
-                let (b2, _) = self.key_alpha_unique(st, b);
-                let key = *self.expr_nodes.entry(Node::of(E::Let(Name::ANON, t2, v2, b2, nd))).or_insert(e);
-                (key, true)
-            }
-        };
-        self.unique_keys.put(e.0 as u64, res);
-        res
-    }
-
-    fn key_slow(&mut self, st: &Store, e: Expr) -> Expr {
         if let Some(&key) = self.expr_keys.get(&e) { return key; }
         let shape = match st.get(e) {
-            E::App(f, a) => E::App(self.key_slow(st, f), self.key_slow(st, a)),
+            E::App(f, a) => E::App(self.key(st, f), self.key(st, a)),
             E::Lam(name, bi, t, b) => {
                 let (name, bi) = if ALPHA { (Name::ANON, BI::Default) } else { (name, bi) };
-                E::Lam(name, bi, self.key_slow(st, t), self.key_slow(st, b))
+                E::Lam(name, bi, self.key(st, t), self.key(st, b))
             }
             E::Pi(name, bi, t, b) => {
                 let (name, bi) = if ALPHA { (Name::ANON, BI::Default) } else { (name, bi) };
-                E::Pi(name, bi, self.key_slow(st, t), self.key_slow(st, b))
+                E::Pi(name, bi, self.key(st, t), self.key(st, b))
             }
             E::Let(name, t, v, b, nd) => {
                 let name = if ALPHA { Name::ANON } else { name };
-                E::Let(name, self.key_slow(st, t), self.key_slow(st, v), self.key_slow(st, b), nd)
+                E::Let(name, self.key(st, t), self.key(st, v), self.key(st, b), nd)
             }
             E::Proj(name, index, arg) => {
                 let index = self.proj_index_key(st, index);
-                E::Proj(name, index, self.key_slow(st, arg))
+                E::Proj(name, index, self.key(st, arg))
             }
             E::Const(name, levels) => {
                 E::Const(name, self.level_list_key(st, levels))
@@ -237,7 +138,7 @@ impl<const ALPHA: bool> ShapeKeys<ALPHA> {
             E::Str(id) => E::Str(self.str_key(st, id)),
             E::MData(kv, arg) => {
                 let kv = self.kv_key(st, kv);
-                E::MData(kv, self.key_slow(st, arg))
+                E::MData(kv, self.key(st, arg))
             }
             // Lean's synthesis caches key a local by its FVarId, which every declaration for it shares.
             E::FVar(x) if ALPHA => E::FVar(st.fvar_root(x)),

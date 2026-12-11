@@ -91,6 +91,7 @@ impl BranchContext {
         let fvars = m
             .fvars
             .iter()
+            .skip(1)
             .map(|d| FreeVar {
                 name: roots.name(d.name),
                 ty: roots.expr(d.ty),
@@ -205,26 +206,27 @@ impl BranchContext {
         let names = &roots.names;
         let exprs = &roots.exprs;
         let levels = &roots.levels;
-        m.fvars = self
-            .fvars
-            .into_iter()
-            .map(|d| FVarDecl {
-                name: names[d.name as usize],
-                ty: exprs[d.ty as usize],
-                val: d.val.map(|i| exprs[i as usize]),
-                bi: d.bi,
-                nondep: d.nondep,
-                home: d.home,
-                inst: d.inst,
-                kind: match d.kind {
-                    FreeVarKind::Default => LocalKind::Default,
-                    FreeVarKind::ImplDetail => LocalKind::ImplDetail,
-                    FreeVarKind::AuxDecl(name) => {
-                        LocalKind::AuxDecl(name.map(|i| names[i as usize]))
-                    }
-                },
-            })
-            .collect();
+        m.fvars.truncate(1);
+        m.fvars.extend(
+            self.fvars
+                .into_iter()
+                .map(|d| FVarDecl {
+                    name: names[d.name as usize],
+                    ty: exprs[d.ty as usize],
+                    val: d.val.map(|i| exprs[i as usize]),
+                    bi: d.bi,
+                    nondep: d.nondep,
+                    home: d.home,
+                    inst: d.inst,
+                    kind: match d.kind {
+                        FreeVarKind::Default => LocalKind::Default,
+                        FreeVarKind::ImplDetail => LocalKind::ImplDetail,
+                        FreeVarKind::AuxDecl(name) => {
+                            LocalKind::AuxDecl(name.map(|i| names[i as usize]))
+                        }
+                    },
+                }),
+        );
         m.ctx_nodes = self
             .ctx_nodes
             .into_iter()

@@ -268,9 +268,10 @@ impl<C: Core> Elab<C> {
         let n = self.mk_aux_decl_name(kind);
         use super::super::decl::{AuxDecl, AuxKind};
         use crate::modules::Exported;
-        let exporting = self.replace_exporting(false);
+        // `Environment.hasUnsafe`: the lookups of the declaration's view (`setExporting false`).
+        let saved_view = self.m.enter_view(false);
         let unsafe_ = self.mentions_unsafe(ty) || self.mentions_unsafe(value);
-        self.set_exporting(exporting);
+        self.m.leave_view(saved_view);
         let aux_kind = match (unsafe_, kind) {
             (true, _) => AuxKind::Def(crate::env::Hints::Opaque),
             (false, "_simp") => AuxKind::ExposedThm,

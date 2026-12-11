@@ -347,14 +347,14 @@ impl Store {
         true
     }
 
-    fn mdata_eqv(&self, a: KV, b: KV) -> bool {
-        let subset = |a, b| self.kv_entries(a).iter().all(|(key, v)| {
-            self.kv_get(b, *key).is_some_and(|w| match (v, w) {
-                (KVal::Syntax(s), KVal::Syntax(t)) => s.equiv(t),
-                _ => v == w,
-            })
-        });
-        a == b || subset(a, b) && subset(b, a)
+    /// Stock's `mdata_data(a) == mdata_data(b)` (`expr_eq_fn`): the entries pairwise in order, syntax values by
+    /// `Syntax.structEq`.
+    pub(crate) fn mdata_eqv(&self, a: KV, b: KV) -> bool {
+        let (x, y) = (self.kv_entries(a), self.kv_entries(b));
+        a == b || x.len() == y.len() && x.iter().zip(y).all(|((k, v), (l, w))| k == l && match (v, w) {
+            (KVal::Syntax(s), KVal::Syntax(t)) => s.equiv(t),
+            _ => v == w,
+        })
     }
 
     pub fn is_app(&self, e: Expr) -> bool {
@@ -1192,6 +1192,23 @@ mod tests {
         let renamed = st.lam(Name::ANON, BI::Implicit, ty, body);
         assert!(st.expr_eqv(renamed, persisted));
         assert!(!st.expr_equal(renamed, persisted, true));
+    }
+
+    /// Metadata compares as stock's `expr_eq_fn` compares it: the entries pairwise in order, values included.
+    #[test]
+    fn metadata_equality_compares_entries_in_order() {
+        let mut st = store();
+        let (pos, app) = (st.names.of("_recAppPos"), st.names.of("_recApp"));
+        let value = st.ex.strs.intern("body".into());
+        let body = st.mk(E::Str(value));
+        let at = |st: &mut Store, entries: &[(Name, KVal)]| { let kv = st.kv(entries); st.mdata(kv, body) };
+        let first = at(&mut st, &[(pos, KVal::Nat(BigUint::from(17u32))), (app, KVal::Bool(true))]);
+        let same = at(&mut st, &[(pos, KVal::Nat(BigUint::from(17u32))), (app, KVal::Bool(true))]);
+        let moved = at(&mut st, &[(pos, KVal::Nat(BigUint::from(20u32))), (app, KVal::Bool(true))]);
+        let swapped = at(&mut st, &[(app, KVal::Bool(true)), (pos, KVal::Nat(BigUint::from(17u32)))]);
+        assert!(st.expr_eqv(first, same));
+        assert!(!st.expr_eqv(first, moved));
+        assert!(!st.expr_eqv(first, swapped));
     }
 
     /// A binder's own variable is not loose: `fun g => g` has none, `fun g => #1` has `#0` outside it.

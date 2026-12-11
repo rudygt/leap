@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # deps-lane.sh TREE OUT PART...: build the dependency board of parts PART... (toolchain, core, lean, small, mathlib,
-# mathlib-all, compstark-deps) for checkout TREE, resuming incomplete parts in OUT. The parts chain through dependency
+# mathlib-all, compstark-deps, strata-deps, veil-deps) for checkout TREE, resuming incomplete parts in OUT. The parts chain through dependency
 # sets: toolchain stands in Lean core (Init, Std, Lean, Lake), stock's, over none, as Lake builds projects over the
 # toolchain's prebuilt modules; small and mathlib-all build over toolchain's set, mathlib over our own complete Lean core,
-# the artifact toolchain set the revision reads (deps/leap/DIR), and compstark-deps (CompStark's own packages) over
-# mathlib's. core (Init and Std, over none) and lean (Lean and Lake, over core's set) build our own Lean core, and leap
+# the artifact toolchain set the revision reads (deps/leap/DIR), compstark-deps (CompStark's own packages) over
+# mathlib's, and strata-deps and veil-deps (Strata's and Veil's own packages, no Mathlib among them) over that toolchain
+# set, each after stock's build of the project on its VM (bench/stock-deps.sh), which stock's export of it reads. core (Init and Std, over none) and lean (Lean and Lake, over core's set) build our own Lean core, and leap
 # the artifact toolchain set over it (deps-part.sh), which the run's later parts build on and which is published as the
 # revision's deps/leap/DIR together with the sets over it (deps-publish.sh). A part takes its input part's set from this run when the run
 # has that part, and the published one (deps-lib.sh's `part`) otherwise. Each complete part's set (OUT/PART/set) comes
@@ -51,6 +52,8 @@ for p in "${parts[@]}"; do
     mathlib) part mathlib leap REMOTE_TYPE=xlarge REMOTE_PRIORITY=1 "REMOTE_DEPS_CHECKPOINT=$out/checkpoints/mathlib" & ;;
     mathlib-all) part mathlib-all toolchain REMOTE_TYPE=xlarge "REMOTE_DEPS_CHECKPOINT=$out/checkpoints/mathlib-all" & ;;
     compstark-deps) part compstark-deps mathlib REMOTE_TYPE=xlarge & ;;
+    strata-deps) part strata-deps leap REMOTE_TYPE=xlarge & ;;
+    veil-deps) part veil-deps leap REMOTE_TYPE=xlarge & ;;
     *) echo "deps-lane.sh: no part $p" >&2; exit 2 ;;
   esac
 done
@@ -76,12 +79,14 @@ python3 -B "$board" "$out"
   -E PATH="$PATH" -E HOME="$HOME" python3 -I -B "$REMOTE_DIR/mathlib-check-lane.py" deps "$out" || true
 # Only sets of the format main's head writes, checked under the write lock: a run whose revision a format landing has
 # overtaken publishes none (its sets would replace that landing's).
+target_ref=origin/main
+[ "$SHARED" = "$HOME/code/leap-scratch" ] || target_ref=origin/next
 ! deps_stale || (cd "$tree" && "$REMOTE_DIR/shared-write" bash -c 'cd "$HOME/code/leap" && git fetch -q origin
-  if [ "$(python3 -B "$1/artifact-format.py" key "$2")" != "$(python3 -B "$1/artifact-format.py" key origin/main)" ]; then
-    echo "deps-lane.sh: main writes another artifact format than ${2:0:12}; not publishing the run sets" >&2
+  if [ "$(python3 -B "$1/artifact-format.py" key "$2")" != "$(python3 -B "$1/artifact-format.py" key "$4")" ]; then
+    echo "deps-lane.sh: $4 writes another artifact format than ${2:0:12}; not publishing the run sets" >&2
     exit 0
   fi
-  exec "$1/deps-publish.sh" "$3"' _ "$REMOTE_DIR" "$(git -C "$tree" rev-parse HEAD)" "$out")
+  exec "$1/deps-publish.sh" "$3"' _ "$REMOTE_DIR" "$(git -C "$tree" rev-parse HEAD)" "$out" "$target_ref")
 # A project's set deps-publish.sh refused fails the run, its sets otherwise published.
 [ ! -s "$out/refused.txt" ] || { echo "deps-lane.sh: sets not published, their projects' builds would have no usable artifact for:" >&2; cat "$out/refused.txt" >&2; exit 1; }
 if [ "$(wc -l < "$out/complete.txt")" -ne "${#parts[@]}" ]; then

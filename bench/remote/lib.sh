@@ -108,7 +108,7 @@ of_roots() {
 # copy has it. A series that has not got a project yet (a new Lean version's) leaves the VM without it.
 of_series() {
   local series
-  read -r _ series _ < "$R/shared/$1" 2> /dev/null || series=
+  read -r _ series _ 2> /dev/null < "$R/shared/$1" || series=
   while read -r p; do
     [ -n "$p" ] || continue
     case $p in
@@ -212,6 +212,31 @@ vm_up() {
   [ -z "$missing" ] || { say "$id is not ready after setup: $(echo $missing)"; return 1; }
 }
 
+# vm_new TYPE NAME TTL: a new VM of TYPE named NAME, forked from the saved snapshot leap-vm-large and living TTL seconds,
+# once it runs with its disk local and its ssh_config written; prints its id. Says why when it does not come up within
+# an hour (and deletes it).
+vm_new() {
+  local r id
+  r=$(timeout 600 boat new --from leap-vm-large --type "$1" --ttl "$3" --name "$2" --json 2>&1 | grep -E '"event":"(created|error)"' | head -1)
+  id=$(jq -r '.id // empty' <<< "$r" 2>/dev/null)
+  [ -n "$id" ] || { say "creating VM $2 failed: $r"; return 1; }
+  vm_wait_disk "$id" || { bo delete "$id" --yes > /dev/null || true; return 1; }
+  echo "$id"
+}
+
+# vm_wait_disk ID: wait, up to an hour, until VM ID answers ssh with its disk local (a new or resumed VM downloads it).
+vm_wait_disk() {
+  local _
+  for _ in $(seq 180); do
+    if vm_ssh_config "$1" > /dev/null 2>&1 && [ "$(vm_ssh_for 30 "$1" 'stat -f -c %T /home/agent' 2>/dev/null)" = ext2/ext3 ]; then
+      return 0
+    fi
+    sleep 20
+  done
+  say "$1 did not come up with its disk within an hour"
+  return 1
+}
+
 # vm_prune_worktrees ID: remove VM ID's checkouts whose path no longer exists on the host (nothing runs in them again,
 # and their builds take most of a disk): the worktrees of its clone, which remote-run makes at the callers' paths, and
 # the directories under ~/kp-wt. The validation's own checkout on the VM (~/validate/tree) has no host path and stays.
@@ -223,7 +248,8 @@ vm_prune_worktrees() {
   checkouts=$(vm_ssh "$id" 'git -C /home/agent/code/leap worktree list --porcelain | sed -n "s/^worktree //p"
       ls -d /home/agent/kp-wt/*/ 2> /dev/null | sed "s|/\$||"') || { say "$id: could not list its checkouts"; return 1; }
   for p in $checkouts; do
-    case $p in /home/agent/code/leap | /home/agent/validate/tree | /home/agent/land) ;; /home/agent/?* | /tmp/?*) [ -e "$p" ] || gone+=("$p") ;; esac
+    # The lanes' trees (/home/agent/validate/: validation's, the probes' and their bases') exist on VMs alone.
+    case $p in /home/agent/code/leap | /home/agent/validate/* | /home/agent/land) ;; /home/agent/?* | /tmp/?*) [ -e "$p" ] || gone+=("$p") ;; esac
   done
   [ "${#gone[@]}" = 0 ] || vm_ssh "$id" "rm -rf -- $(printf '%q ' "${gone[@]}") && git -C /home/agent/code/leap worktree prune" ||
     { say "$id: could not remove its checkouts of deleted worktrees"; return 1; }
@@ -375,7 +401,7 @@ lease_up() {
 # pins the machine's host key under ~/.ssh/ascii_sandbox_known_hosts; the config uses the file holding the key the
 # machine presents.
 vm_ssh_config() {
-  local id=$1 info endpoint host port key file
+  local id=$1 info endpoint host port key file tmp
   local ok=
   for _ in $(seq 5); do timeout 60 boat ssh "$id" true && { ok=1; break; }; sleep 5; done
   [ -n "$ok" ] || { say "$id: boat ssh failed 5 times"; return 1; }
@@ -385,7 +411,9 @@ vm_ssh_config() {
   key=$(ssh-keyscan -T 10 -t ed25519 -p "$port" "$host" 2>/dev/null | awk '{print $2, $3}' | head -1)
   file=$(grep -lF "$key" "$HOME"/.ssh/ascii_sandbox_known_hosts/* | head -1)
   [ -n "$key" ] && [ -n "$file" ] || { say "no pinned host key for $id"; return 1; }
-  cat > "$R/ssh/$id.tmp" <<EOF
+  # A temporary file of its own: several callers (disk-watch, unit-watch, remote-run, land) write one VM's at once.
+  tmp=$(mktemp "$R/ssh/$id.tmp.XXXXXX")
+  cat > "$tmp" <<EOF
 Host $id
   HostName $host
   Port $port
@@ -402,7 +430,7 @@ Host $id
   ControlPath $R/ssh/%n.ctl
   ControlPersist 300
 EOF
-  mv "$R/ssh/$id.tmp" "$R/ssh/$id"
+  mv "$tmp" "$R/ssh/$id"
 }
 
 # host_key_changed STDERR_FILE: whether ssh failed because the VM's machine changed (a resume onto another machine).
@@ -444,6 +472,14 @@ vm_ssh_for() {
   [ "$status" != 124 ] || say "$id: step timed out after $t s: ${1:0:80}"
   return "$status"
 }
+# vm_ssh_stream ID ARGS...: vm_ssh on a connection of its own, not the shared master: one connection carries about
+# 40 MB/s, so a bulk stream (an archive piped in or out) takes its own.
+vm_ssh_stream() {
+  local id=$1
+  shift
+  ssh -F "$R/ssh/$id" -o ControlMaster=no -o ControlPath=none "$id" "$@"
+}
+
 # vm_rsync ID ARGS...: rsync over the VM's ssh connection; owners and groups are the VM user's.
 vm_rsync() {
   local err status=0
@@ -683,6 +719,21 @@ writer_waiting() {
   return 1
 }
 
+# stateless_reap: delete each ephemeral VM of the CI and the nightlies (stateless-run.sh's, named leap-ci-…-PID and
+# leap-nightly-…-PID, and stateless-base.sh's leap-ci-base-build-PID) whose creator, process PID on this host running
+# that script, is gone, and tell infra.
+stateless_reap() {
+  local id name pid
+  bo list | jq -r '.sandboxes[] | select(.name | test("^leap-(ci|nightly)-.*-[0-9]+$")) | "\(.id) \(.name)"' |
+    while read -r id name; do
+      pid=${name##*-}
+      grep -qsE 'stateless-(run|base)\.sh' "/proc/$pid/cmdline" && continue
+      bo delete "$id" --yes > /dev/null || continue
+      thread_event "$(cat "$R/kernel-audit/infra")" "reaped-$id" "$(jq -nc --arg vm "$id" --arg name "$name" \
+        '{event: "reaped an ephemeral VM whose creator is gone", vm: $vm, name: $name}')"
+    done
+}
+
 # lease_key_release: give up the VM's lock for the lease's checkout (lease's LEASE_KEY_FD), if it holds one.
 lease_key_release() {
   [ -z "${LEASE_KEY_FD:-}" ] || exec {LEASE_KEY_FD}>&-
@@ -807,15 +858,7 @@ lease() {
     waiter=$R/waiters/$role.$$
     echo "$(date +%s) ${REMOTE_JOB:-} $([ -z "${REMOTE_JOB:-}" ] || python3 -B "$REMOTE_DIR/expected-run.py" "$REMOTE_JOB")" > "$waiter"
   fi
-  local held_until
   while :; do
-    # A role held to save spend ($R/held/ROLE: the epoch until which its leases wait; the infra agent writes it).
-    held_until=$(cat "$R/held/$role" 2>/dev/null || echo 0)
-    if [ "$(date +%s)" -lt "$held_until" ]; then
-      lease_wait "a $role VM" "the pool's $role VMs are held until $(date -u -d "@$held_until" '+%H:%M') UTC to save spend" $(pool "$role")
-      sleep 60
-      continue
-    fi
     if [ -z "$mark" ] && [ $((SECONDS - since)) -ge 3600 ]; then
       say "waited an hour for a $role VM; leasing as a priority job"
       mkdir -p "$R/priority"
@@ -970,7 +1013,12 @@ vm_tree() {
   vm_ssh "$id" bash -s -- "$tree" "$ref" "$target" "$sha" <<'SH'
 set -euo pipefail
 tree=$1 ref=$2 target=$3 sha=$4
-[ -e "$tree/.git" ] || git -C /home/agent/code/leap worktree add -q --detach "$tree" "$ref"
+# A directory at TREE that is no worktree any more (its .git gone, a disk trim's or a lost VM's leftover) is made again.
+if [ ! -e "$tree/.git" ]; then
+  rm -rf "$tree"
+  git -C /home/agent/code/leap worktree prune
+  git -C /home/agent/code/leap worktree add -q --detach "$tree" "$ref"
+fi
 git -C "$tree" checkout -q --detach -f "$ref"
 git -C "$tree" clean -fdq
 head=$(git -C "$tree" rev-parse HEAD)
@@ -1297,6 +1345,14 @@ shared_prepare() {
     shared_discard; rm -f "$copied"
     return 1
   done
+  # Every path the CI's and nightlies' stateless shards read without a placeholder (bench/gate/inputs.txt) is in it.
+  local missing
+  missing=$(cd "$GENERATIONS/$new.tmp" && "$REMOTE_DIR/../gate/inputs.sh" --static | while read -r p; do [ -e "$p" ] || echo "$p"; done)
+  if [ -n "$missing" ]; then
+    say "generation $new lacks what the stateless shards read (bench/gate/inputs.txt): $(echo $missing); it is not published"
+    shared_discard; rm -f "$copied"
+    return 1
+  fi
   find "$GENERATIONS/$new.tmp" -type f -perm /222 -exec chmod a-w {} + || { shared_discard; return 1; }
 }
 
@@ -1324,10 +1380,6 @@ shared_commit() {
     echo "$new" > "$SR/shared-generation.tmp" && mv "$SR/shared-generation.tmp" "$SR/shared-generation" || { exec {fd}>&-; return 1; }
   exec {fd}>&-
   shared_gc
-  # Pre-pack the stateless CI shard archives for this generation in the background.
-  if [ -x "$HOME/code/leap/bench/gate/stateless-archives.sh" ]; then
-    ( "$HOME/code/leap/bench/gate/stateless-archives.sh" "$SHARED_REV" "$new" >/dev/null 2>&1 & )
-  fi
 }
 
 # budget_warn: when the compute credit left is below BUDGET_WARN, one line to stderr and to $R/budget-warning (written

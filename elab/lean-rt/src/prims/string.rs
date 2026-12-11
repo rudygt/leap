@@ -285,12 +285,6 @@ crate::prim! {
         Ok(x[l..l + n] == y[r..r + n])
     }
 }
-crate::prim! {
-    /// `String.toList` consumes the string.
-    pub(crate) fn s_data(rt, s: Obj<Str>) -> Obj<List<Any>> {
-        Ok(Obj::list_of(s.borrow().as_str().chars().map(|c| Obj::scalar(c as usize)).collect::<Vec<_>>().into_iter()))
-    }
-}
 /// The string of the characters `l` lists, which it consumes.
 fn string_of_list(l: Obj<List<Any>>) -> Obj<Str> {
     let v: String = l.borrow().iter().map(|c| char_of(c.unbox() as u32)).collect();
@@ -307,11 +301,6 @@ crate::prim! {
 crate::prim! {
     pub(crate) fn s_of_usize(rt, n: usize) -> Obj<Str> {
         Ok(Obj::string_of(&n.to_string()))
-    }
-}
-crate::prim! {
-    pub(crate) fn s_to_utf8(rt, s: Ref<Str>) -> Obj<ByteArray> {
-        Ok(Obj::of_slice(s.bytes()))
     }
 }
 crate::prim! {
@@ -493,6 +482,22 @@ crate::prim! {
     /// `ByteArray.beq (a b : @& ByteArray)` and `ByteArray.decEq`.
     pub(crate) fn ba_eq(rt, a: Ref<ByteArray>, b: Ref<ByteArray>) -> bool {
         Ok(a.as_slice() == b.as_slice())
+    }
+}
+crate::prim! {
+    /// `ByteArray.compare (a b : @& ByteArray) : Ordering`.
+    pub(crate) fn ba_compare(rt, a: Ref<ByteArray>, b: Ref<ByteArray>) -> u8 {
+        Ok(match a.as_slice().cmp(b.as_slice()) {
+            std::cmp::Ordering::Less => 0,
+            std::cmp::Ordering::Equal => 1,
+            std::cmp::Ordering::Greater => 2,
+        })
+    }
+}
+crate::prim! {
+    /// `ByteArray.decidableLT (a b : @& ByteArray) : Decidable (a < b)`.
+    pub(crate) fn ba_dec_lt(rt, a: Ref<ByteArray>, b: Ref<ByteArray>) -> bool {
+        Ok(a.as_slice() < b.as_slice())
     }
 }
 /// A `ByteSlice`'s bytes: fields `byteArray`, `start` and `stop`.

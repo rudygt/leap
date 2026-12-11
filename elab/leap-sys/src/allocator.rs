@@ -1,5 +1,6 @@
 //! Mimalloc tuning, a heap of its own for each tier of a lanes build, and page collection.
 
+<<<<<<< HEAD
 extern crate libmimalloc_sys;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,6 +43,10 @@ pub(crate) struct WwSummary {
 }
 
 // SAFETY: these functions are defined by `allocator.c`, `write_watch.c`, and `libmimalloc-sys`.
+=======
+// SAFETY: `leap_configure_build_allocator`, `leap_allocator_after_fork`, `mi_collect`, `leap_profile_after_fork`
+// and `leap_profile_flush` take no pointers and are defined by `allocator.c`, `libmimalloc-sys` and `profile.c`.
+>>>>>>> origin/main
 unsafe extern "C" {
     safe fn leap_configure_build_allocator();
     safe fn leap_allocator_prepare_private_heap();
@@ -80,6 +85,8 @@ unsafe extern "C" {
     safe fn leap_allocator_restore_mode(prev: u8);
     safe fn leap_allocator_spawn_raw_thread(entry: extern "C" fn(usize), arg: usize, stack_size: usize, detached: bool) -> usize;
     safe fn leap_allocator_join_raw_thread(handle: usize);
+    safe fn leap_profile_after_fork();
+    safe fn leap_profile_flush();
     pub(crate) safe fn leap_ww_register_current_thread();
     pub(crate) safe fn leap_ww_init_state(text_start: usize, text_end: usize);
     pub(crate) safe fn leap_ww_next_attempt_id() -> u64;
@@ -112,6 +119,18 @@ unsafe extern "C" {
     safe fn leap_allocator_test_write_u64(addr: usize, val: u64);
     #[cfg(test)]
     safe fn leap_allocator_test_read_u64(addr: usize) -> u64;
+}
+
+/// In a build instrumented for profile-guided optimisation, start a forked child's own profile counts; nothing
+/// otherwise (`profile.c`).
+pub fn profile_after_fork() {
+    leap_profile_after_fork();
+}
+
+/// In a build instrumented for profile-guided optimisation, write this process's profile counts now (before an exit
+/// that runs no exit handlers); nothing otherwise (`profile.c`).
+pub fn profile_flush() {
+    leap_profile_flush();
 }
 
 static BASE_FROZEN: AtomicBool = AtomicBool::new(false);

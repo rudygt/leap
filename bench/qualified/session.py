@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""session.py OUT A B: a qualified speed session (plan §9.1) on this VM, which is exclusive to it: arms A and B, each
+`stock` or a leap checkout whose measured build (elab/target/measure) is made, compared in balanced rounds (AB, BA, ...)
+on both yardsticks: the verification suite's five full builds (validation's files-P build for a leap arm, stock-wall.py's
+build of the same modules for stock), from cold and then from warm page cache, and the Mathlib user path (a cold build of
+all of Mathlib as a fresh project's dependency, memory-milestone/run.sh user). Each build gets fresh outputs and its
+cache state, and its window (bench/window.py: wall time from exec to exit, user and kernel instructions and cycles of
+its processes, CPU busy and idle time, disk reads). Four rounds first; then balanced blocks of two more, for the units
+whose arms' two fastest builds are not within 5% (score.py), up to eight. OUT/session.json: the machine (topology, CPU),
+the inputs (revisions, toolchains, shared generation, project manifests and module lists) and every build, kept whether
+it succeeded or not; OUT/score.json and OUT/score.md (score.py) after each block."""
+import hashlib, json, os, platform, shutil, subprocess, sys, time
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+repo = here.parent.parent
+out, arms = Path(sys.argv[1]), sys.argv[2:4]
+S = Path.home() / 'code/leap-scratch'
+PROJECTS = ['aeneas', 'comppoly', 'compstark', 'strata', 'veil']
+FIRST, BLOCK, MOST = 4, 2, 8
+out.mkdir(parents=True, exist_ok=True)
+sys.path.insert(0, str(here))
+import score
+
+
+def run(*args, **kw):
+    return subprocess.run([str(a) for a in args], **kw)
+
+
+def text(*args, cwd=None):
+    return subprocess.run([str(a) for a in args], capture_output=True, text=True, cwd=cwd).stdout.strip()
+
+
+def build_leap(tree):
+    """The arm's measured build, by its own recipe (TREE/bench/measure-build.sh: a candidate's build may differ from
+    main's), where validate-part.sh runs the elaborator (target/release)."""
+    log = out / f'build-{Path(tree).name}.log'
+    script = '''set -e
+"$1/bench/measure-build.sh" "$1" "$1/elab/target"
+cd "$1/elab"
+mkdir -p target/release
+cp -a target/measure/leap-elab target/measure/native target/release/
+[ ! -e target/measure/leap-launch ] || cp -a target/measure/leap-launch target/release/'''
+    with open(log, 'w') as f:
+        if run('bash', '-c', script, '_', tree, stdout=f, stderr=subprocess.STDOUT).returncode != 0:
+            sys.exit(f'session: the measured build of {tree} failed ({log})')
+
+
+def manifest():
+    def sha(p):
+        return hashlib.sha256(Path(p).read_bytes()).hexdigest() if Path(p).exists() else None
+    checkouts = {'aeneas': S / 'aeneas-lib/backends/lean', 'comppoly': S / 'projects/CompPoly',
+                 'compstark': S / 'projects/CompStark', 'strata': S / 'projects/Strata', 'veil': S / 'projects/veil'}
+    return {
+        'arms': {a: a if a == 'stock' else {'tree': a, 'revision': text('git', '-C', a, 'rev-parse', 'HEAD'),
+                                            'toolchain': Path(a, 'elab/lean-meta/lean-toolchain').read_text().strip()}
+                 for a in arms},
+        'projects': {p: {'lakeManifest': sha(c / 'lake-manifest.json'), 'toolchain': (c / 'lean-toolchain').read_text().strip(),
+                         'modules': sha(S / f'baseline-run/out/{p}/files.txt')} for p, c in checkouts.items()},
+        'mathlib': text('git', '-C', S / 'ml-check', 'rev-parse', 'HEAD'),
+    }
+
+
+def machine():
+    return {'cpu': text(repo / 'bench/cpu-id.sh'), 'kernel': platform.release(), 'nproc': os.cpu_count(),
+            'lscpu': json.loads(text('lscpu', '-J') or '{}'),
+            'topology': text('lscpu', '-p=CPU,CORE,SOCKET,NODE,CACHE')}
+
+
+def suite(arm, p, d):
+    """One arm's cold and then warm build of project P into D: [(cache, record)]."""
+    d.mkdir(parents=True)
+    if arm == 'stock':
+        r = run('python3', '-B', repo / 'bench/stock-wall.py', p, d / 'stock-wall.json', 1,
+                stdout=open(d / 'stock.log', 'w'), stderr=subprocess.STDOUT)
+        if r.returncode != 0 or not (d / 'stock-wall.json').exists():
+            return [(c, {'ok': False, 'why': f'stock-wall.py exited {r.returncode}'}) for c in ('cold', 'warm')]
+        w = json.loads((d / 'stock-wall.json').read_text())
+        return [('cold', {'ok': w['windows'][0]['exit'] == 0, 'window': w['windows'][0]}),
+                ('warm', {'ok': w['warmWindow']['exit'] == 0, 'window': w['warmWindow']})]
+    r = run(Path(arm) / 'bench/validate-part.sh', arm, d, f'files-{p}', env=dict(os.environ, LEAP_BUILD_LANES='8'),
+            stdout=open(d / 'part.log', 'w'), stderr=subprocess.STDOUT)
+    wall = d / f'files/{p}/wall.json'
+    if not wall.exists():
+        return [(c, {'ok': False, 'why': f'validate-part.sh exited {r.returncode}, no wall.json'}) for c in ('cold', 'warm')]
+    w = json.loads(wall.read_text())
+    expected = len((S / f'baseline-run/out/{p}/files.txt').read_text().split())
+    status = d / f'files/{p}/status.jsonl'
+    rows = [json.loads(l) for l in status.read_text().splitlines()] if status.exists() else []
+    built = sum(1 for x in rows if x.get('ok', True))
+    memory = d / f'files/{p}/memory.json'
+    peak = json.loads(memory.read_text()).get('peakCgroup') if memory.exists() else None
+    cold = {'ok': w['window']['exit'] == 0 and len(rows) == expected, 'modules': len(rows), 'expected': expected,
+            'built': built, 'peakCgroup': peak, 'window': w['window']}
+    warm = {'ok': bool(w['warmWindow']) and w['warmWindow']['exit'] == 0, 'window': w['warmWindow']}
+    return [('cold', cold), ('warm', warm)]
+
+
+def mathlib(arm, d):
+    """One arm's cold build of all of Mathlib as a fresh project's dependency into D."""
+    tree = Path(next(a for a in arms if a != 'stock') if arm == 'stock' else arm)
+    side = 'stock' if arm == 'stock' else 'leap'
+    r = run(tree / 'bench/memory-milestone/run.sh', side, 'user', d, cwd=tree, stdout=open(f'{d}.log', 'w'), stderr=subprocess.STDOUT)
+    res = d / 'result.json'
+    if not res.exists():
+        return {'ok': False, 'why': f'run.sh exited {r.returncode}'}
+    x = json.loads(res.read_text())
+    return {'ok': x['exit'] == 0, 'peakCgroup': x['peakCgroup'], 'peakPss': x['peakPss'], 'window': x['window'],
+            'calibrationSeconds': x['calibrationSeconds'], 'stealPercent': x['stealPercent']}
+
+
+def prune(d):
+    """Of a build's output directory D, its records: the files directly in it and in files/P/."""
+    for x in d.iterdir():
+        if x.is_dir() and x.name != 'files':
+            shutil.rmtree(x, ignore_errors=True)
+    for proj in (d / 'files').glob('*/'):
+        for x in proj.iterdir():
+            if x.is_dir():
+                shutil.rmtree(x, ignore_errors=True)
+
+
+def save(state):
+    tmp = out / 'session.json.tmp'
+    tmp.write_text(json.dumps(state, indent=1) + '\n')
+    tmp.replace(out / 'session.json')
+
+
+def main():
+    for a in arms:
+        if a != 'stock':
+            build_leap(a)
+    for p in ('strata', 'veil'):
+        run('bash', repo / 'bench/stock-deps.sh', p, stdout=open(out / f'stock-deps-{p}.log', 'w'), stderr=subprocess.STDOUT, check=True)
+    state = {'arms': arms, 'machine': machine(), 'inputs': manifest(), 'started': time.time(), 'builds': []}
+    units = [('suite', p) for p in PROJECTS] + [('mathlib', 'mathlib')]
+    todo, rounds = set(units), 0
+    while todo and rounds < MOST:
+        for _ in range(FIRST if rounds == 0 else BLOCK):
+            rounds += 1
+            order = arms if rounds % 2 else arms[::-1]
+            for kind, p in units:
+                if (kind, p) not in todo:
+                    continue
+                for pos, arm in enumerate(order):
+                    name = f'r{rounds}-{p}-{"a" if arm == arms[0] else "b"}'
+                    started = time.time()
+                    if kind == 'suite':
+                        for cache, rec in suite(arm, p, out / 'builds' / name):
+                            state['builds'].append({'round': rounds, 'unit': p, 'cache': cache, 'arm': arm, 'position': pos,
+                                                    'started': started, 'dir': f'builds/{name}', **rec})
+                    else:
+                        rec = mathlib(arm, out / 'builds' / name)
+                        state['builds'].append({'round': rounds, 'unit': 'mathlib', 'cache': 'cold', 'arm': arm, 'position': pos,
+                                                'started': started, 'dir': f'builds/{name}', **rec})
+                    save(state)
+                    # Each build's outputs are fresh: what it wrote goes before the next one, but for its records (the
+                    # files at the top of its output directories: statuses, memory, wall times, logs).
+                    prune(out / 'builds' / name)
+        result = score.score(state)
+        (out / 'score.json').write_text(json.dumps(result, indent=1) + '\n')
+        (out / 'score.md').write_text(score.markdown(result))
+        todo = {(k, p) for k, p in units if any(not u['converged'] for u in result['units'] if u['unit'] == p)}
+    state['ended'] = time.time()
+    state['rounds'] = rounds
+    save(state)
+
+
+main()

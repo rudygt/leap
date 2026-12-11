@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""bisect.py OUT: the commits that made the items of a validation's newly-failing.txt fail.
+"""validate-bisect.py OUT: the commits that made the items of a validation's newly-failing.txt fail.
 
 OUT is a validate.sh output with newly-failing.txt and previous (validate-board.sh). The candidates are all commits
 after the previous run's revision up to OUT's, landing merges and the branch commits they bring in alike. Both
 endpoints are probed first, on the shared data the probes read: an item is bisected when it fails at OUT's revision
 and passes at the previous one; one that fails at both fails through the data (or another input that changed), not a
 commit. Each round runs probe.sh at SPLIT commits per group of items, chosen so that their ancestries split the group's
-candidates evenly, all at once on the workers' VMs, with only the parts the items need (a project's file build restricted to the item modules, a paired full-project build for peak PSS,
+candidates evenly, all at once, each on an ephemeral VM of its own (probe.sh), with only the parts the items need (a project's file build restricted to the item modules, a paired full-project build for peak PSS,
 the rc-check part, the fixture suite's item tests); a failure narrows an item's candidates to the probed commit's ancestry and a pass removes that
 ancestry, as git bisect does, until one commit is left: the first one the item fails at (a merge when only the two
 sides together fail). Writes OUT/culprits.txt (each culprit with the branch it landed from, the landing merge it came
@@ -42,7 +42,8 @@ prior_performance = previous / 'performance'
 head = (out / 'revision').read_text().strip()
 commits = git('rev-list', '--first-parent', '--reverse', f'{prev}..{head}').split()
 # No round starts after this; the ranges still open are reported unresolved. The time a round's probes wait for their
-# worker VMs does not count: each round moves the deadline by its longest wait (lease()'s "waited N s" in a probe's vm.log).
+# VMs to be made and seeded does not count: each round moves the deadline by its longest wait ("waited N s" in a probe's
+# vm.log).
 deadline = time.time() + 90 * 60
 
 
@@ -180,15 +181,22 @@ def slowed(commit, item):
 def probe(commit, group, slot):
     """The items of group that fail at commit, and whether commit built, from a probe in round position SLOT."""
     d = out / 'bisect' / commit[:12]
-    r = subprocess.run([str(here / 'probe.sh'), commit, str(d), *spec(group)], capture_output=True, text=True,
-                       env=dict(os.environ, PROBE_SLOT=str(slot)))
     performance = {i for i in group if i.split(' ', 1)[0] in PERFORMANCE_ITEMS}
+    # A probe that failed for another reason than the commit (exit 3: it does not build; 4: another export format) failed
+    # through the runner: it runs once more, and then its items are unknown at that commit, as for a lost part.
+    for attempt in (1, 2):
+        r = subprocess.run([str(here / 'probe.sh'), commit, str(d), *spec(group)], capture_output=True, text=True,
+                           env=dict(os.environ, PROBE_SLOT=str(slot)))
+        if r.returncode in (0, 3, 4):
+            break
+        print(f'probe.sh {commit[:12]} failed (exit {r.returncode}, attempt {attempt}): {r.stderr[-1500:]}', file=sys.stderr, flush=True)
+    else:
+        runner_failed.add(commit)
+        return set(), True, set(group)
     if r.returncode in (3, 4):
         if r.returncode == 4:
             refused.add(commit)
         return set(group) - performance, False, performance
-    if r.returncode != 0:
-        raise RuntimeError(f'probe.sh {commit[:12]} failed: {r.stderr[-2000:]}')
     ok = passes(d)[0]
     # A part whose run lost its connection or timed out (probe.sh's lost-parts.txt) observed nothing: its items are
     # unknown, not failing.
@@ -208,6 +216,7 @@ def probe(commit, group, slot):
 
 known = {}  # commit: ({item: True for failure, False for pass, None without a measurement}, whether it built)
 refused = set()  # commits whose exporter writes another format than the probed generation has (probe.sh's exit 4)
+runner_failed = set()  # commits whose probe failed twice through the runner: their items are unknown there
 
 
 def run_round(jobs):
@@ -291,6 +300,10 @@ def bisect(candidates, group):
                 found.setdefault(next(iter(cands)), []).extend(g)
             elif cands:
                 states.append((cands, sorted(g)))
+            else:
+                # No candidate is left: the probes contradict each other (a failure at a commit whose ancestry passes
+                # at another), as a noisy measurement's do.
+                inconsistent.extend(g)
     for cands, g in states:
         # Unfinished: the landing on main that brought all the candidates in stands for them, when there is one.
         landings = {next(m for m in commits if c in ancestry.get(m, ())) for c in cands}
@@ -318,6 +331,8 @@ def branch(c):
 # unresolved, unbuildable: (candidate commits, items) left open; inside: landings that stand for the candidates
 # their unfinished bisection still had.
 culprits, unreproduced, noise, broken, via, own_merge, unresolved, unbuildable, inside = {}, [], [], set(), {}, set(), [], [], set()
+# inconsistent: items whose probes contradict each other, so that no candidate is left.
+inconsistent = []
 data, prev_broken = [], False
 if (newer := passing_again()):
     stopped = f'{newer} shows the items passing again'
@@ -386,6 +401,8 @@ if data:
 if prev_broken:
     why = 'its exporter writes another export format than the probed generation has' if prev in refused else 'it did not build in a focused run'
     lines.append(f'the previous run\'s revision {prev[:12]} was not probed ({why}): the culprits are not checked against it')
+if runner_failed:
+    lines.append(f'probes that failed twice through the runner (their items unknown there): {", ".join(c[:12] for c in sorted(runner_failed))}')
 def listed(cands):
     return ', '.join(c[:12] for c in cands[:6]) + (f' and {len(cands) - 6} more' if len(cands) > 6 else '')
 
@@ -396,6 +413,10 @@ for cands, g in unbuildable:
 for cands, g in unresolved:
     lines.append(f'unresolved among {listed(cands)}:')
     lines += [f'  {i}' for i in g]
+if inconsistent:
+    lines.append('the probes contradict each other (no candidate commit is left), as a noisy measurement\'s do, not bisected:')
+    lines += [f'  {i}' for i in sorted(inconsistent)]
+    print(f'{len(inconsistent)} newly failing items of {out.name} have contradicting probes')
 if stopped:
     lines.append(f'the bisection stopped early: {stopped}')
     print(f'the bisection of {out.name} stopped early: {stopped}')

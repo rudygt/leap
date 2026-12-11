@@ -2418,13 +2418,14 @@ impl Meta {
     }
 
     fn proj_delta(&mut self, t: Expr, s: Expr, i: u32) -> R<bool> {
-        let mut t = self.whnf_core_defeq(t)?;
-        let mut s = self.whnf_core_defeq(s)?;
+        let mut t = if self.opts.diagnostics { self.whnf_core(t)? } else { self.whnf_core_defeq(t)? };
+        let mut s = if self.opts.diagnostics { self.whnf_core(s)? } else { self.whnf_core_defeq(s)? };
         if self.quick(t, s)? == LB::True {
             return Ok(true);
         }
         loop {
-            if let (E::Proj(m1, j1, _), E::Proj(m2, j2, _)) = (self.st.get(t), self.st.get(s))
+            if !self.opts.diagnostics
+                && let (E::Proj(m1, j1, _), E::Proj(m2, j2, _)) = (self.st.get(t), self.st.get(s))
                 && m1 == m2
                 && self.st.ex.proj_index_eq(j1, j2)
                 && self.checkpoint_defeq(true, |me| me.defeq(t, s))?

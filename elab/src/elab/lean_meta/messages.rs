@@ -567,7 +567,14 @@ impl<C: Core> Elab<C> {
         let Some(mut meta) = Meta::enter(self) else { return Ok(()) };
         let rt = &mut meta.rt;
         let reported = (|| {
-            let messages = lean_rt::calls::snapshot_messages(rt, tasks.0, Erased)?;
+            // SnapshotTree.runAndReport returns messages. The Core environments used to produce them
+            // belong to the tasks, including when a native callback runs while forcing a snapshot.
+            let module = rt.elab().module;
+            let caller = env::environment(rt, module)?;
+            let before = rt.host.exts.newest_epoch();
+            let messages = lean_rt::calls::snapshot_messages(rt, tasks.0, Erased);
+            forget_unseen(rt, before, caller.ref_handle()).map_err(Trap)?;
+            let messages = messages?;
             if messages.borrow().len() == 0 { return Ok(()); }
             let mut log = current(rt)?;
             for message in messages.borrow().iter() {

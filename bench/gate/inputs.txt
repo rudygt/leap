@@ -1,0 +1,46 @@
+# What a stateless shard reads of the shared data (~/code/leap-scratch, paths relative to it), one line per path:
+# PROFILE PATH. inputs.sh expands it: stateless-archives.sh packs the archives of the core-tests and projects profiles
+# from it, stateless-run.sh streams the other profiles' paths from it and checks on the VM, before the shard's command,
+# that every path of its profiles is there; publishing a generation checks that it has every path without a placeholder.
+# Placeholders: {lmkey} the revision's artifact toolchain set, {root} a mathlib workspace's checkout, {ref} its stock
+# reference. Profiles mathlib-ref (a workspace with a reference of its own) and mathlib-shared (one on CompPoly's Mathlib
+# pin) add to mathlib.
+core-tests projects/lean4-core
+core-tests deps/ours
+core-tests deps/lean
+core-tests deps/leap/{lmkey}
+core-tests lean4-src/src/Init/Prelude.lean
+core-tests lean4-src/tests
+core-tests lean4-src/doc/examples
+core-tests lean-tests/inputs
+core-tests verif-elab/comppoly-env/lean-path.txt
+core-tests baseline-run/out
+projects deps/leap/{lmkey}
+projects deps/comppoly
+projects deps/compstark
+projects deps/aeneas
+projects verif-elab/comppoly-env
+projects verif-elab/compstark-env
+projects verif-elab/aeneas-env
+projects parse/stock/comppoly/export.jsonl
+projects parse/stock/compstark/export.jsonl
+projects parse/stock/aeneas/export.jsonl
+projects projects/CompPoly
+projects projects/CompStark
+projects aeneas-lib/backends/lean
+checks fixture-stock
+checks ml-check
+checks deps/leap/{lmkey}
+mathlib {root}
+mathlib projects/CompPoly/.lake/packages
+mathlib verif-elab/comppoly-env/lean-path.txt
+mathlib deps/leap/{lmkey}
+mathlib-ref verif-elab/{ref}-env
+mathlib-ref parse/stock/{ref}/export.jsonl
+mathlib-shared term-elab/mathlib-modules
+mathlib-shared term-elab/meta
+milestone ml-check
+milestone projects/CompPoly/.lake/packages
+milestone deps/leap/{lmkey}
+snap-rebuild verif-elab/comppoly-env/modules
+snap-rebuild verif-elab/comppoly-env/meta

@@ -48,20 +48,26 @@ pub fn path(export: &Path) -> PathBuf {
 /// Encode `input` into a fresh temporary file beside `destination`, synced to disk and not yet renamed into place.
 fn write_staged(destination: &Path, input: &Input, bootstrap: &[u8], source: (u64, u64)) -> io::Result<Staged> {
     let (staged, file) = Staged::create(destination)?;
-    let writer = encode(input, bootstrap, source, BufWriter::with_capacity(1 << 22, file))?;
-    let file = match writer.into_inner() {
-        Ok(file) => file,
-        Err(error) => return Err(error.into_error()),
+    let file = match encode(input, bootstrap, source, BufWriter::with_capacity(1 << 22, file)) {
+        Ok(writer) => match writer.into_inner() {
+            Ok(file) => file,
+            Err(error) => return Err(staged.discard(error.into_error())),
+        },
+        Err(error) => return Err(staged.discard(error)),
     };
-    file.sync_all()?;
+    if let Err(error) = file.sync_all() {
+        return Err(staged.discard(error));
+    }
     Ok(staged)
 }
 
-/// The temporary file of a base being written, removed unless it was renamed into place: on an error and on a panic
-/// inside the encoder alike.
+/// The temporary file of a base being written: renamed into place when the write succeeds, and on every error after
+/// its creation an attempt removes it (`discard`), its result ignored. Any unwinding with the stage unsettled drops it,
+/// which attempts the same removal.
 struct Staged {
     path: PathBuf,
-    renamed: bool,
+    /// Renamed into place or discarded.
+    settled: bool,
 }
 
 impl Staged {
@@ -71,20 +77,29 @@ impl Staged {
         temp.push(format!(".{}.tmp", std::process::id()));
         let path = PathBuf::from(temp);
         let file = OpenOptions::new().write(true).create_new(true).open(&path)?;
-        Ok((Staged { path, renamed: false }, file))
+        Ok((Staged { path, settled: false }, file))
     }
 
-    /// Rename the temporary file into place at `destination`.
+    /// Rename the temporary file into place at `destination`, removing it if that fails.
     fn rename(mut self, destination: &Path) -> io::Result<()> {
-        fs::rename(&self.path, destination)?;
-        self.renamed = true;
+        if let Err(error) = fs::rename(&self.path, destination) {
+            return Err(self.discard(error));
+        }
+        self.settled = true;
         Ok(())
+    }
+
+    /// Attempt to remove the temporary file after `error`, which is returned whatever the removal gives.
+    fn discard(mut self, error: io::Error) -> io::Error {
+        let _ = fs::remove_file(&self.path);
+        self.settled = true;
+        error
     }
 }
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if !self.renamed {
+        if !self.settled {
             let _ = fs::remove_file(&self.path);
         }
     }

@@ -256,7 +256,7 @@ impl<'a, 'b> Parenthesizer<'a, 'b> {
                     Ok(())
                 })
             }
-            P::SymbolNoAntiquot(sym) | P::NonReservedSymbolNoAntiquot(sym, _) => {
+            P::SymbolNoAntiquot(sym) | P::NonReservedSymbolNoAntiquot(sym, _) | P::DocCommentOpen(sym) => {
                 if self.is_token(&sym) { self.visit_token() } else { Err(Fail::Backtrack) }
             }
             P::UnicodeSymbolNoAntiquot(pair) => {

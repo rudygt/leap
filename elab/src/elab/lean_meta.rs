@@ -20,6 +20,12 @@ mod externs;
 mod fun_ind;
 mod reserved;
 mod lcnf;
+mod lcnf_impure;
+mod lcnf_mono;
+mod lcnf_simp;
+mod lcnf_specialize;
+mod lcnf_to_lcnf;
+mod lcnf_types;
 mod config;
 mod grind;
 mod discr_tree;
@@ -138,7 +144,6 @@ const IGNORED_EXTENSIONS: &[&str] = &["Lean.docStringExt", "Batteries.Tactic.Ali
 /// The interpreter's host: the elaborator it runs on behalf of.
 pub struct MetaHost<C: Core> {
     elab: lend::ElabSlot<C>,
-    stage0: bool,
     /// Frontend output written directly to the process, such as the profiler's listening address.
     console_to_process: bool,
     /// Native names as Lean objects (persistent), and the native names of persistent Lean names by address.
@@ -210,7 +215,7 @@ pub struct MetaHost<C: Core> {
     reducibility: boundary::Reducibility,
     smart_unfolding_cache: Option<(Obj<lean_rt::views::Options>, bool)>,
     option_diff_cache: Option<(Obj<lean_rt::views::Options>, Obj<lean_rt::views::Options>, std::rc::Rc<[(String, String)]>)>,
-    simp_reducible_cfg_cache: Option<(Obj<lean_rt::views::MetaConfigWithKey>, Obj<lean_rt::views::MetaConfigWithKey>)>,
+    simp_reducible_cfg_cache: Option<(Obj<lean_rt::views::MetaConfigWithKey>, u8, Obj<lean_rt::views::MetaConfigWithKey>)>,
     simp_method_const_cache: FxHashMap<u32, lean_rt::interp::SimpMethodConst>,
     postponed_cache: Option<(Obj, Vec<crate::meta::Postponed>)>,
     simp_bases_cache: Option<(Obj, Obj, env::BuiltStateStamp, Vec<(usize, Option<usize>)>, std::rc::Rc<Vec<(Obj<lean_rt::views::Name>, Obj<lean_rt::views::MetaSimpTheorems>)>>)>,
@@ -297,6 +302,11 @@ pub struct MetaHost<C: Core> {
     /// The parser entries the commands Lean code has the engine elaborate registered (`ParserExtension` entries with
     /// their scopes, owned), which Lean code's command state takes up when the command returns.
     forwarded_parser_entries: Vec<Obj<ForwardedParserEntry>>,
+    applied_parser_effects: Vec<(crate::parse::state::Entry, crate::parse::module::Kind)>,
+    /// The commands Lean code is running, nested (a Lean elaborator's `elabCommand` of a command another Lean
+    /// elaborator runs): `applied_parser_effects` stays until the outermost one has taken up its environment.
+    lean_commands: u32,
+    forwarding_parser_entries: bool,
     /// Lake's module settings and raw import options, keyed by the resolved configuration.
     file_setup: Option<(String, Obj<lean_rt::views::LeapLakeSetup>)>,
     /// The options of the project and a source scope's options (`options::memoized`), owned.
@@ -534,7 +544,6 @@ impl<C: Core> TaskContext<C> {
 }
 
 impl<C: Core> Host for MetaHost<C> {
-    fn is_stage0(&self) -> bool { self.stage0 }
     fn can_hold_local_handles(&self) -> bool { self.has_elab() }
     fn cell_context(rt: &Rt<Self>) -> &usize { env::cell_context(rt) }
     /// Printed output goes into the message lines of the module elaborating.
@@ -886,8 +895,6 @@ thread_local! {
     static STARTUP_ROOTS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
     /// Whether this process runs a program (`--run-main`).
     static RUNNING_PROGRAM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The bootstrap compiler's runtime stage for a build of the toolchain.
-    static STAGE0: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The file build's own modules, excluded from stock image extension entries even when loaded by `LeapMeta`.
     static BUILD_MODULES: std::cell::RefCell<rustc_hash::FxHashSet<String>> = std::cell::RefCell::new(Default::default());
     /// The toolchain our stack built ([`toolchain_set`]), once read.
@@ -1039,7 +1046,7 @@ pub fn drop_records(module: &str) {
 /// Take up what Lean code changed in the extensions of the environment it ran in, from `env0_root` to `env1` (borrowed):
 /// the records of the extensions the engine takes up as records, its own from now on (`newRecords`, which reads the
 /// entries `env0_root` had), and the states of the others, carried as the module's (`env::carry`).
-fn take_up_environment<C: Core>(rt: &mut Rt<MetaHost<C>>, env0_root: &env::State, env1: Ref<'_>) -> Result<Vec<LeanRecord>, String> {
+fn take_up_environment<C: Core>(rt: &mut Rt<MetaHost<C>>, env0_root: &env::State, env1: Ref<'_>, harvest_parser: Option<(usize, usize)>) -> Result<Vec<LeanRecord>, String> {
     let checked = env::Env::of(env1).map_err(|lean_rt::interp::Trap(t)| t)?;
     let env1_held = env::State::of(env1);
     let tr = |Trap(t)| format!("meta layer: {t}");
@@ -1121,6 +1128,38 @@ fn take_up_environment<C: Core>(rt: &mut Rt<MetaHost<C>>, env0_root: &env::State
             scope.instance_scope.push(InstanceScopeEvent {
                 after, action: InstanceScopeAction::View(std::rc::Rc::new(change)),
             }, crate::record::MODULE_LAYER);
+        }
+    }
+    if let Some((parser_before, applied_before)) = harvest_parser {
+        // The entries the command's nested native commands applied, which every command enclosing it finds again in
+        // its own environment: kept for those, and gone with the outermost.
+        let applied = rt.host.applied_parser_effects[applied_before..].to_vec();
+        if rt.host.lean_commands == 0 {
+            rt.host.applied_parser_effects.clear();
+        }
+        if !rt.host.forwarding_parser_entries
+            && let Some(&(_, _, parser_idx)) = rest.iter().find(|(n, _, _)| n == "Lean.Parser.parserExtension")
+        {
+            let mut added = env::added_parser_entries(rt, env0_root.ref_handle(), checked, parser_idx).map_err(tr)?;
+            // `Frontend::register` expands an `Entry::Parser` into its tokens and kinds; omit those already emitted alongside one.
+            if added.iter().any(|(e, _)| matches!(e, crate::parse::state::Entry::Parser { .. })) {
+                added.retain(|(e, _)| !matches!(e, crate::parse::state::Entry::Token(_) | crate::parse::state::Entry::Kind(_)));
+            }
+            for (pe, pk) in applied {
+                added.retain(|(ae, ak)| *ae != pe || *ak != pk);
+            }
+            let e = rt.elab();
+            for effect in e.effects.parser.get(parser_before..).unwrap_or_default() {
+                if let super::command::ParserEffect::Register(pe, pk, _) = effect {
+                    added.retain(|(ae, ak)| ae != pe || ak != pk);
+                }
+            }
+            if !added.is_empty() {
+                let layer = e.m.local_entry_layer();
+                for (entry, kind) in added {
+                    e.effects.parser.push(super::command::ParserEffect::Register(entry, kind, layer));
+                }
+            }
         }
     }
     // So does a local simp attribute: its entries are the native elaborator's local ones of the current scope.
@@ -1589,7 +1628,12 @@ fn prefault_artifact_headers(roots: &[String]) {
         let mut out = Vec::new();
         while let Some(name) = stack.pop() {
             if !seen.insert(name.clone()) { continue; }
-            let d = deps.get(&name).or_else(|| toolchain.as_ref().and_then(|t| t.get(&name)));
+            let is_leap_meta = name == "LeapMeta" || name.starts_with("LeapMeta.");
+            let d = if is_leap_meta {
+                toolchain.as_ref().and_then(|t| t.get(&name)).or_else(|| deps.get(&name))
+            } else {
+                deps.get(&name).or_else(|| toolchain.as_ref().and_then(|t| t.get(&name)))
+            };
             let Some(d) = d else { continue };
             for imp in &d.header.direct {
                 if !seen.contains(&imp.module) {
@@ -1915,7 +1959,6 @@ fn load_images(path: &str, mut names: Vec<String>) -> Images {
 fn load_rt<C: Core>(images: Images, shared: Option<lean_rt::interp::SharedImports<MetaHost<C>>>) -> (Rt<MetaHost<C>>, Images) {
     let host = MetaHost {
         elab: lend::ElabSlot::empty(),
-        stage0: STAGE0.get(),
         console_to_process: false,
         names: Default::default(),
         native_names: Default::default(),
@@ -1996,6 +2039,9 @@ fn load_rt<C: Core>(images: Images, shared: Option<lean_rt::interp::SharedImport
         thrown_environment: None,
         forward_depth: 0,
         forwarded_parser_entries: Vec::new(),
+        applied_parser_effects: Vec::new(),
+        lean_commands: 0,
+        forwarding_parser_entries: false,
         file_setup: None,
         options_memo: FxHashMap::default(),
         native_lib: None,
@@ -2613,6 +2659,7 @@ impl<C: Core> Meta<C> {
         let module_n = rt.elab().module;
         let env0_root = env::environment(rt, module_n).map_err(tr)?;
         let epoch0 = rt.host.exts.newest_epoch();
+        let xcache_stored0 = rt.elab().m.engine().xcache_stored();
         let forwarded0 = env::forwarded_mark(rt);
         // A command starts in an empty local context. If it does not run a native declaration that
         // resets the arena, restore the caller's context and metavariable baseline afterward.
@@ -2625,10 +2672,14 @@ impl<C: Core> Meta<C> {
         let spec = frame::spec(rt, frame::FrameIn { lctx: crate::meta::Ctx(0), roots: &[], ref_stx, command: true }).map_err(tr)?;
         rt.host.command = true;
         let queued = rt.elab().aux_decls.len();
+        let parser_before = rt.elab().effects.parser.len();
+        let applied_before = rt.host.applied_parser_effects.len();
         let aux = std::mem::replace(&mut rt.host.command_aux, queued);
         let frames0 = std::mem::take(&mut rt.host.exts.frames_epoch);
         let parent_scope_frame = rt.host.scope_frame.replace(scopes::CommandFrame::default());
+        rt.host.lean_commands += 1;
         let r = run(rt, spec);
+        rt.host.lean_commands -= 1;
         let scope_frame = std::mem::replace(&mut rt.host.scope_frame, parent_scope_frame).unwrap();
         rt.host.exts.frames_epoch = frames0;
         rt.host.command_aux = aux;
@@ -2645,7 +2696,9 @@ impl<C: Core> Meta<C> {
         // drops what it restored away (`withoutModifyingEnv`).
         let drop = |rt: &mut Rt<MetaHost<C>>, env: Ref<'_>| -> Result<(), String> {
             env::end_forwarded(rt, forwarded0, env::Env::of(env).map_err(|lean_rt::interp::Trap(t)| t)?);
-            forget_unseen(rt, epoch0, env)?;
+            if forget_unseen(rt, epoch0, env)? {
+                rt.elab().m.engine().xcache_keep_stored_by(xcache_stored0);
+            }
             // The local entries the scope stack holds now are the engine's: those its Lean frames' environments
             // brought in force for them are gone with the frames.
             let e = rt.elab();
@@ -2653,6 +2706,7 @@ impl<C: Core> Meta<C> {
             Ok(())
         };
         let failed = |rt: &mut Rt<MetaHost<C>>, scope_frame: scopes::CommandFrame, error: String| -> Result<Option<Vec<LeanRecord>>, String> {
+            rt.host.applied_parser_effects.truncate(applied_before);
             scope_frame.restore(rt.elab());
             drop(rt, env0_root.ref_handle())?;
             Err(error)
@@ -2671,6 +2725,7 @@ impl<C: Core> Meta<C> {
             }
         };
         let Some(t) = out.borrow().get() else {
+            rt.host.applied_parser_effects.truncate(applied_before);
             scope_frame.restore(rt.elab());
             drop(rt, env0_root.ref_handle())?;
             return Ok(None);
@@ -2702,7 +2757,7 @@ impl<C: Core> Meta<C> {
         drop(rt, env1)?;
         let completed = env::State::from(env::completed_environment(rt, env0_root.ref_handle(), env::Env::of(env1).map_err(|lean_rt::interp::Trap(t)| t)?).map_err(tr)?);
         crate::elab::hygiene::advance_next_scope(next as u64);
-        take_up_environment(rt, &env0_root, completed.ref_handle()).map(Some)
+        take_up_environment(rt, &env0_root, completed.ref_handle(), Some((parser_before, applied_before))).map(Some)
     }
 
     /// Run the term elaborator `f` on `stx` (consumed) with the expected type `expected`, in the engine's local
@@ -2981,7 +3036,8 @@ pub fn partial_fixpoint_eqn_info<C: Core>(
         fun_types.push(ty);
         values.push(val);
     }
-    Some(EqnInfo { decl_names, non_rec, perms, types, fun_types, values, lparams })
+    let fix_eq = info.fix_eq().get().map(|n| syntax::native_name_ref(&mut rt.host, n));
+    Some(EqnInfo { decl_names, non_rec, perms, types, fun_types, values, lparams, fix_eq })
 }
 
 /// The planned target and scoped layer through which a zygote folds each hot scoped extension's imported state for its
@@ -3470,9 +3526,10 @@ fn interpreted_report<C: Core>(rt: &Rt<MetaHost<C>>) {
 /// does not see: Lean code went back to an environment before them (`withoutModifyingEnv`, as `#eval` does with its
 /// `_eval`), so they leave the module with their auxiliary declarations, and the records go with their layers
 /// (`layers`), as with the environment that had them.
-pub(super) fn forget_unseen<C: Core>(rt: &mut Rt<MetaHost<C>>, epoch0: usize, env: Ref<'_>) -> Result<(), String> {
-    forget_unseen_constants(rt, epoch0, env)?;
-    layers::select_environment(rt, env::Env::of(env).map_err(|lean_rt::interp::Trap(t)| t)?.epoch(), layers::Selection::After(epoch0))
+pub(super) fn forget_unseen<C: Core>(rt: &mut Rt<MetaHost<C>>, epoch0: usize, env: Ref<'_>) -> Result<bool, String> {
+    let rolled_back = forget_unseen_constants(rt, epoch0, env)?;
+    layers::select_environment(rt, env::Env::of(env).map_err(|lean_rt::interp::Trap(t)| t)?.epoch(), layers::Selection::After(epoch0))?;
+    Ok(rolled_back)
 }
 
 /// Native work for Lean code whose Core state reference is `state` (borrowed) begins: the engine sees the module's
@@ -3507,8 +3564,9 @@ pub(super) fn supersede_hidden<C: Core>(rt: &mut Rt<MetaHost<C>>, names: &[Name]
 }
 
 /// `forget_unseen`'s constants, with their auxiliary declarations.
-pub(super) fn forget_unseen_constants<C: Core>(rt: &mut Rt<MetaHost<C>>, epoch0: usize, env: Ref<'_>) -> Result<(), String> {
+pub(super) fn forget_unseen_constants<C: Core>(rt: &mut Rt<MetaHost<C>>, epoch0: usize, env: Ref<'_>) -> Result<bool, String> {
     let mut dropped = env::dropped_constants(rt, epoch0, env::Env::of(env).map_err(|lean_rt::interp::Trap(t)| t)?).map_err(|Trap(t)| t)?;
+    let rolled_back = !dropped.gone.is_empty() || !dropped.held.is_empty() || !dropped.superseded.is_empty();
     // A realization lives in the context of the constant it was realized for (`realizeConst`'s `forConst`): those of
     // the constants that leave go with them, held or not, as Lean's environment drops them together.
     let left = rt.elab().realizations_leaving_with(&dropped.gone);
@@ -3529,7 +3587,8 @@ pub(super) fn forget_unseen_constants<C: Core>(rt: &mut Rt<MetaHost<C>>, epoch0:
             consts.remove(last);
         }
     }
-    forget_dropped(rt, dropped.gone)
+    forget_dropped(rt, dropped.gone)?;
+    Ok(rolled_back)
 }
 
 /// Constants `dropped`, whose bindings left, leave the engine with their auxiliary declarations.
@@ -4490,10 +4549,9 @@ fn initialized_at_start(im: &lean_rt::images::Images, roots: Option<&[String]>) 
     seen
 }
 
-pub fn set_build_imports(names: &[String], startup: Vec<String>, build_modules: &[String], dependencies: Vec<(String, DependencyImage)>, stage0: bool) {
+pub fn set_build_imports(names: &[String], startup: Vec<String>, build_modules: &[String], dependencies: Vec<(String, DependencyImage)>) {
     IMPORTS.with(|i| *i.borrow_mut() = Some(names.to_vec()));
     STARTUP_ROOTS.with(|r| *r.borrow_mut() = Some(startup));
-    STAGE0.set(stage0);
     BUILD_MODULES.with(|b| *b.borrow_mut() = build_modules.iter().cloned().collect());
     DEPENDENCY_IMAGES.with(|d| *d.borrow_mut() = dependencies.into_iter().collect());
 }
@@ -4507,7 +4565,9 @@ fn artifact_image(module: &str) -> Option<lean_rt::images::Provided> {
     let toolchain = toolchain_set();
     let built = toolchain.as_ref().and_then(|t| t.get(module).cloned());
     let complete = toolchain.as_ref().is_some_and(|t| t.contains_key("LeapMeta"));
+    let is_leap_meta = module == "LeapMeta" || module.starts_with("LeapMeta.");
     let d = match (DEPENDENCY_IMAGES.with(|d| d.borrow().get(module).cloned()), built) {
+        (_, Some(t)) if is_leap_meta => t,
         (Some(d), Some(t)) if d.hash != t.hash => panic!("{module}: the dependency set's build ({}) is not the toolchain's ({})",
             crate::artifact::hex(&d.hash), crate::artifact::hex(&t.hash)),
         (Some(d), _) | (None, Some(d)) => d,
@@ -5577,6 +5637,15 @@ impl<C: Core> Elab<C> {
     /// Fold scoped extension `ext_name`'s imported state through `layer` in the zygote, in the view of the current module
     /// ([`env::lifetimes::warm_scoped_prefix`]). A warm-up that fails leaves the prefix to the lanes' own folds, which
     /// meet its error where stock does.
+    /// Every scoped extension's import setup, made once in the zygote for its lanes
+    /// ([`env::lifetimes::warm_scoped_setups`]).
+    pub(crate) fn lean_meta_warm_scoped_setups(&mut self) {
+        let Some(mut meta) = Meta::enter(self) else { return };
+        let r = env::lifetimes::warm_scoped_setups(&mut meta.rt);
+        drop(meta);
+        if let Err(Trap(t)) = r { eprintln!("the lanes' scoped extension setups: {t}"); }
+    }
+
     pub(crate) fn lean_meta_warm_scoped_prefix(&mut self, ext_name: &str, layer: usize) {
         let Some(mut meta) = Meta::enter(self) else { return };
         let r = env::lifetimes::warm_scoped_prefix(&mut meta.rt, ext_name, layer);
@@ -5637,7 +5706,9 @@ impl<C: Core> Elab<C> {
         }
         let arr = Obj::array_of(arr.into_iter());
         let cmd = partial(&meta.rt, meta.rt.host.fns.parser_entries_command, vec![arr.erase()]);
+        let prev_fwd = std::mem::replace(&mut meta.rt.host.forwarding_parser_entries, true);
         let r = meta.run_lean_command(Obj::<lean_rt::views::Syntax>::missing(), |rt, spec| lean_rt::calls::run_command(rt, spec, cmd, Obj::<lean_rt::views::Syntax>::missing(), lean_rt::typed::Erased));
+        meta.rt.host.forwarding_parser_entries = prev_fwd;
         drop(meta);
         match r {
             Ok(Some(recs)) => self.take_records(recs),
@@ -6933,6 +7004,9 @@ impl<C: Core> Elab<C> {
         if let Some((declared, scope)) = self.declaration_options.get(&decl).cloned() {
             *self.m.opts_mut() = declared;
             self.scope.options = scope;
+        } else if self.is_imported_const(decl) {
+            *self.m.opts_mut() = self.m.project_opts();
+            self.scope.options = Default::default();
         }
         self.set_eqn_options(entries);
         let result = f(self);
@@ -7370,6 +7444,8 @@ impl<C: Core> Elab<C> {
                 "Lean.Parser.Term.precheckedQuot" => Some("Lean.Elab.Term.Quotation.elabPrecheckedQuot"),
                 "Lean.Parser.Term.leading_parser" => Some("Lean.Elab.Term.elabLeadingParserMacro"),
                 "Lean.Parser.Term.trailing_parser" => Some("Lean.Elab.Term.elabTrailingParserMacro"),
+                "Lean.Parser.Term.contractEPosts" => Some("Lean.Elab.Tactic.Do.elabContractEPosts"),
+                "Lean.Html.Syntax.html%" => Some("Lean.Elab.Html._aux_Lean_Data_Html_Elab___elabRules_Lean_Html_Syntax_html%_1"),
                 _ => None,
             };
             builtin.and_then(|name| meta.rt.find_str(name)).into_iter().collect()
@@ -7429,10 +7505,14 @@ impl<C: Core> Elab<C> {
         let kind = self.m.st_ref().names.display(stx.kind());
         if kind == "choice" {
             // Lean's `evalChoice`: the first alternative that does not reject its syntax as unsupported.
-            for alt in stx.args().to_vec() {
+            for (i, alt) in stx.args().to_vec().into_iter().enumerate() {
                 let r = self.backtracking(goals, |e, g| e.eval_tactic(&alt, g));
                 match &r {
                     Err(ex) if ex.error_msg().and_then(|m| m.formatted()).is_some_and(|m| m.starts_with("unsupported syntax")) => continue,
+                    Ok(()) => {
+                        self.push_info_leaf(super::info_tree::Info::ChoiceResolution { stx: stx.clone(), chosen_alt_idx: i });
+                        return Some(r);
+                    }
                     _ => return Some(r),
                 }
             }

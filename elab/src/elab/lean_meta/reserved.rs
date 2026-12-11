@@ -95,6 +95,10 @@ lean_rt::prim! {
         let name = native_name_ref(&mut rt.host, lname.borrow());
         let core_env = super::boundary::state_env(csref);
         let checked_env = super::env::Env::of(core_env.borrow())?;
+        if !super::env::elaborates_natively(rt, checked_env) {
+            drop(core_env);
+            return rt.fallback_fn((lname, cctx, csref, w));
+        }
         if let Some(made) = rt.elab().realization_of(name) && super::env::hidden(rt, checked_env, name) {
             drop(core_env);
             super::layers::prepare_caller(rt, csref)?;
@@ -134,14 +138,17 @@ fn publish_congr_kinds<C: Core>(rt: &mut Rt<MetaHost<C>>, csref: CoreRef<'_>, na
 /// Whether a native unfolding query of `name` runs natively in the calling environment, including the declarations
 /// that the pointwise and constant equations realize on this branch.
 fn unfolds_natively<C: Core>(rt: &mut Rt<MetaHost<C>>, name: Name, csref: CoreRef<'_>) -> bool {
-    rt.elab().m.find(name).is_some() && !csref.with_value(rt, |st| super::env::hidden(rt, super::env::Env::lean(st.env()), name))
+    csref.with_value(rt, |st| {
+        let env = super::env::Env::lean(st.env());
+        super::env::elaborates_natively(rt, env) && !super::env::hidden(rt, env, name)
+    }) && rt.elab().m.find(name).is_some()
 }
 
 /// Whether the engine answers an equation query of `name` in the caller's environment.
 fn eqns_natively<C: Core>(rt: &mut Rt<MetaHost<C>>, name: Name, csref: CoreRef<'_>) -> bool {
     super::file_build() && csref.with_value(rt, |st| {
         let env = super::env::Env::lean(st.env());
-        env.engine() && !super::env::hidden(rt, env, name)
+        super::env::elaborates_natively(rt, env) && !super::env::hidden(rt, env, name)
     })
 }
 
@@ -198,7 +205,7 @@ lean_rt::prim! {
 /// (`eqnsExt`'s `mapInv`, the engine's registry), in an environment the engine's `getEqnsFor?` serves; `None` there
 /// for Lean's own reading.
 fn eqn_thm_owner<C: Core>(rt: &mut Rt<MetaHost<C>>, thm: Ref<'_, LName>, csref: CoreRef<'_>) -> Option<Option<Name>> {
-    if !super::file_build() || !csref.with_value(rt, |st| super::env::Env::lean(st.env()).engine()) {
+    if !super::file_build() || !csref.with_value(rt, |st| super::env::elaborates_natively(rt, super::env::Env::lean(st.env()))) {
         return None;
     }
     let thm = native_name_ref(&mut rt.host, thm);

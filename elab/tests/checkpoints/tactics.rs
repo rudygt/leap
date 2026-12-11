@@ -596,3 +596,10 @@ fn norm_cast_configuration_reaches_its_simp_passes() {
 fn cases_after_convert_replaces_a_local() {
     check_project(&[("CompPoly", include_str!("../fixtures/convert_replaced_local_cases.lean"))]);
 }
+
+/// Ground character and finite-index operations reduce before cbv requests equations.
+/// The fixture still realizes the equation of the definition it unfolds.
+#[test]
+fn cbv_ground_projections_match_stock_equation_metadata() {
+    check_project(&[("AeneasMeta", include_str!("../fixtures/cbv_ground_projections.lean"))]);
+}

@@ -3,7 +3,7 @@
 use super::*;
 use lean_rt::views::MetaConfig;
 
-fn key_in(c: Ref<MetaConfig>) -> u64 {
+pub(super) fn key_in(c: Ref<MetaConfig>) -> u64 {
     // Config's twenty fields, in declaration order.
     const SHIFTS: [u8; 20] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 17, 16, 12, 13, 19, 14, 15, 22, 21, 23];
     let values = [

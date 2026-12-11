@@ -458,7 +458,15 @@ fn enter_caller_view<'a, C: Core>(rt: &mut Rt<H<C>>, m: MetaRefs<'a>, exported: 
                 el.module_file = module_file;
                 el
             });
+            // Lean passes the predicate the configuration in force, whose transparency the engine changes as Lean's
+            // `withTransparency` does (an instance projection reduced at `.instances` under `.reducible`).
+            let transparency = crate::core::Core::transparency(&*engine).lean_code();
             std::mem::swap(el.m.engine(), engine);
+            let cfg = if cfg.borrow().transparency() == transparency { cfg.clone() } else {
+                let mut c = cfg.clone().into_mut();
+                c.set_transparency(transparency);
+                c.into_obj()
+            };
             let r = {
                 let mut meta = super::Meta::enter(&mut el).expect("a loaded meta layer");
                 let rt = &mut meta.rt;
@@ -484,7 +492,7 @@ fn enter_caller_view<'a, C: Core>(rt: &mut Rt<H<C>>, m: MetaRefs<'a>, exported: 
     let view = engine.enter_view(exported);
     let config = engine.enter_meta_config(key, zeta_set, univ_approx, in_tc, track, can_unfold);
     let pending = engine.replace_postponed_levels(pending);
-    let diagnostics = m.cctx.diag();
+    let diagnostics = super::options::core_diag(m.cctx);
     let outer_diagnostics = std::mem::replace(&mut engine.opts_mut().diagnostics, diagnostics);
     let reduction = diagnostics.then(|| std::mem::take(engine.reduction_diagnostics()));
     let su = super::options::smart_unfolding_cached(rt, m.cctx);
@@ -604,7 +612,7 @@ pub(super) fn leave_from<C: Core>(rt: &mut Rt<H<C>>, old: EnteredMeta<'_>, roots
 }
 
 /// Advance the name generator of the Core state `cs_ref` (borrowed) by `drawn` names (`Leap.advanceNGen`).
-fn advance_ngen<C: Core>(rt: &mut Rt<H<C>>, csref: Ref<'_, StRef<lean::CoreState>>, drawn: u64) -> R<()> {
+pub(super) fn advance_ngen<C: Core>(rt: &mut Rt<H<C>>, csref: Ref<'_, StRef<lean::CoreState>>, drawn: u64) -> R<()> {
     if drawn == 0 {
         return Ok(());
     }
@@ -819,7 +827,7 @@ fn whnf_head<'a, C: Core>(rt: &mut Rt<H<C>>, term: Ref<'a, lean::Expr>) -> R<(bo
 /// Fast path for `whnf` when the head is guaranteed not to reduce at transparency `mode`, avoiding
 /// `m.enter` / `sync_context` / `to_expr` / `leave` while still enforcing recursion depth and heartbeats.
 fn whnf_unchanged<C: Core>(rt: &mut Rt<H<C>>, term: Ref<'_, lean::Expr>, m: MetaRefs<'_>, mode: u8) -> R<Option<Obj<IoResult<lean::Expr>>>> {
-    if m.cctx.diag()
+    if super::options::core_diag(m.cctx)
         || m.ctx.custom_can_unfold_predicate().get().is_some()
         || m.ctx.keyed_config().config().can_unfold_predicate_config() != 0
     {
@@ -1139,7 +1147,7 @@ fn head_const_name<C: Core>(rt: &mut Rt<H<C>>, e: Ref<'_, lean::Expr>) -> R<Opti
 fn whnf_core_unchanged<C: Core>(rt: &mut Rt<H<C>>, e: Ref<'_, lean::Expr>, m: MetaRefs<'_>) -> R<bool> {
     match e.view(rt)? {
         ExprView::Sort(_) | ExprView::Lam(_) | ExprView::ForallE(_) | ExprView::Lit(_) | ExprView::Const(_) => Ok(true),
-        ExprView::App(_) if !m.cctx.diag() => {
+        ExprView::App(_) if !super::options::core_diag(m.cctx) => {
             let Some(name) = head_const_name(rt, e)? else { return Ok(false) };
             let info = { let core = m.csref.get_owned(); super::env::lookup_constant_info(rt, core.borrow().env(), name.borrow())? };
             let Some(info) = info else { return Ok(false) };
@@ -1164,7 +1172,7 @@ fn whnf_core_unchanged<C: Core>(rt: &mut Rt<H<C>>, e: Ref<'_, lean::Expr>, m: Me
 pub(super) fn discr_step_unchanged<C: Core>(rt: &mut Rt<H<C>>, e: Ref<'_, lean::Expr>, m: super::metam::MetaArgs<'_>) -> R<bool> {
     match e.view(rt)? {
         ExprView::Sort(_) | ExprView::Lam(_) | ExprView::ForallE(_) | ExprView::Lit(_) => Ok(true),
-        ExprView::Const(_) | ExprView::App(_) if !m.core_ctx.diag() => {
+        ExprView::Const(_) | ExprView::App(_) if !super::options::core_diag(m.core_ctx) => {
             if m.ctx.custom_can_unfold_predicate().get().is_some()
                 || m.ctx.keyed_config().config().can_unfold_predicate_config() != 0
             {
@@ -1871,7 +1879,7 @@ fn frame_options_of<C: Core>(rt: &mut Rt<H<C>>, opts: Ref<'_, lean::Options>, tr
 }
 
 /// `Leap.keptKeyedConfig key`: `Leap.keyedConfigOf`, kept for each key.
-fn keyed_config_of<C: Core>(rt: &mut Rt<H<C>>, key: u64) -> R<Obj<lean::MetaConfigWithKey>> {
+pub(super) fn keyed_config_of<C: Core>(rt: &mut Rt<H<C>>, key: u64) -> R<Obj<lean::MetaConfigWithKey>> {
     if let Some(v) = rt.host.keyed_configs.get(&key) {
         return Ok(v.clone());
     }
@@ -2630,9 +2638,13 @@ pub(super) fn native_msg<C: Core>(rt: &mut Rt<H<C>>, m: &crate::meta::msg_data::
         MsgData::InlineExprTrailing(e) => Obj::ctor(19, [expr(&mut rt.host, *e)], 0),
         MsgData::Level(l) => Obj::ctor(20, [super::handles::level(&mut rt.host, *l).erase()], 0),
         MsgData::ExprList(es) => Obj::ctor(21, [Obj::array(es.iter().map(|&e| expr(&mut rt.host, e)))], 0),
-        MsgData::ExprDiff { before, lhs, between, rhs } => Obj::ctor(22, [
-            Obj::string(before), expr(&mut rt.host, *lhs), Obj::string(between), expr(&mut rt.host, *rhs),
-        ], 0),
+        MsgData::ExprDiff { before, lhs, between, rhs, disable_smart_unfolding } => {
+            let mut message = Obj::ctor(22, [
+                Obj::string(before), expr(&mut rt.host, *lhs), Obj::string(between), expr(&mut rt.host, *rhs),
+            ], 1);
+            message.set_scalar_field::<u8>(4, 0, u8::from(*disable_smart_unfolding));
+            message
+        }
         MsgData::LevelList(ls) => Obj::ctor(23, [Obj::array(ls.iter().map(|&l| super::handles::level(&mut rt.host, l).erase()))], 0),
         MsgData::UniverseConstraint { entry, stuck, .. } => {
             let mut message = Obj::ctor(24, [super::postponed::encode_entry(rt, entry, None)?.erase()], 1);
@@ -2852,6 +2864,8 @@ fn forwarded_command<C: Core>(rt: &mut Rt<H<C>>, syntax: Ref<'_, lean::Syntax>, 
                     outer_namespaces.append(&mut el.new_namespaces);
                     el.new_namespaces = outer_namespaces;
                     el.command_exporting = outer;
+                    // The elaborator's own flag before the forwarded command (in a public scope its view comes back
+                    // with it), not a mirror of a Lean environment's.
                     el.set_exporting(exporting);
                     if let Err(ex) = r? {
                         if ex.is_error() && let Some(report) = el.m.take_kernel_report() {
@@ -2880,8 +2894,9 @@ fn forwarded_command<C: Core>(rt: &mut Rt<H<C>>, syntax: Ref<'_, lean::Syntax>, 
         let effects = e.effects.parser.split_off(parser0);
         let out = frontend.apply(rt.elab(), effects);
         rt.elab().parser_frontend = Some(frontend);
-        if let Err(x) = out {
-            return trap(format!("the parser state of a command Lean code elaborates: {x}"));
+        match out {
+            Ok(registered) => rt.host.applied_parser_effects.extend(registered),
+            Err(x) => return trap(format!("the parser state of a command Lean code elaborates: {x}")),
         }
     }
     // The command's info trees are the Lean caller's (`elabCommand`'s `withInfoTreeContext` adds them to its state).
@@ -3451,6 +3466,8 @@ fn mk_aux_theorem_of<C: Core>(rt: &mut Rt<H<C>>, ty: Ref<'_, lean::Expr>, value:
     let (r, before) = entered_try!(rt, old, for_core_state(rt, m.csref, |rt| {
         let e = rt.elab();
         let before = e.aux_decls.len();
+        // The caller's flag, which `mkAuxLemma` reads (`isExporting`) for its cache key and the lemma's visibility; its
+        // one constant lookup, `hasUnsafe`, runs with exporting off (`mk_aux_lemma_kind`).
         let exporting = e.replace_exporting(exporting);
         let base = e.aux_name_base;
         let r = e.mk_aux_theorem_kind(ty, value, zeta, &kind, base, cache);

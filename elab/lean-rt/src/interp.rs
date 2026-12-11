@@ -879,8 +879,15 @@ impl<H: Host> Functions<H> {
     pub fn len(&self) -> usize { self.imported.fns.len() + self.pub_added_len + self.zygote_added.len() + self.added.len() }
     /// The imported functions are the first this many.
     pub(crate) fn imported_len(&self) -> usize { self.imported.fns.len() }
+    /// The name of function `id` of the imported directory. While the rest of the imports load over a restored prefix
+    /// directory, before [`Functions::finish_imports`], the directory's functions are still added ones.
     #[inline(always)]
-    pub(crate) fn imported_name(&self, id: usize) -> Ref<'static, crate::views::Name> { self.imported.fns[id].name }
+    pub(crate) fn imported_name(&self, id: usize) -> Ref<'static, crate::views::Name> {
+        match self.imported.fns.get(id) {
+            Some(fun) => fun.name,
+            None => self.added[id - self.imported.fns.len()].name,
+        }
+    }
 
     #[inline(always)]
     fn is_changed(&self, id: usize) -> bool {
@@ -1070,8 +1077,6 @@ impl<H: Host> std::ops::IndexMut<usize> for Functions<H> {
 
 /// What the interpreter asks of its host: the meaning of external objects (store handles).
 pub trait Host: Sized {
-    /// Whether this runtime is building the toolchain from its bootstrap parsers.
-    fn is_stage0(&self) -> bool { false }
     /// Whether values returned by host primitives can contain handles local to the current elaboration.
     fn can_hold_local_handles(&self) -> bool;
     /// Native context in which newly allocated mutable cells may retain external handles: where the host keeps it, so
@@ -2284,12 +2289,7 @@ impl<H: Host> Rt<H> {
     /// The address of the C function an `extern` declaration `f` names, when a loaded native library defines it.
     fn foreign_address(&self, f: u32) -> Option<usize> {
         let ext = self.fns[f as usize].head.as_ref()?.ext.clone()?;
-        ext.iter().find_map(|sym| {
-            let sym = std::ffi::CString::new(sym.as_str()).ok()?;
-            // SAFETY: `sym` is a valid NUL-terminated C string passed to `dlsym(RTLD_DEFAULT, ...)`.
-            let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, sym.as_ptr()) };
-            (!p.is_null()).then_some(p as usize)
-        })
+        ext.iter().find_map(|sym| crate::capi::symbol_address(sym))
     }
 
     /// Call the C function at `p` that `extern` declaration `f` names, as stock's `emitSimpleExternalCall` does: with
@@ -5245,6 +5245,25 @@ mod tests {
             let selected = rt.override_of(n.borrow(), h, &prefixes).map(|(f, _)| f(&mut rt, &[]).unwrap());
             assert_eq!(selected, expected);
         }
+    }
+
+    #[test]
+    fn a_restored_prefix_directory_finds_its_names_while_the_rest_of_the_imports_load() {
+        use crate::views::Name;
+        // The state a prefix restore leaves: the directory's functions installed and its name index set, the imports
+        // not finished, more declarations still to register.
+        let names = ["Prefix.first", "Prefix.second"].map(|s| Obj::<Name>::of_str(s).persist());
+        let mut rt = Rt::new(TestHost);
+        rt.install_imports(names.iter().map(|&n| Fun::new(n, None, Kind::Ir, false)).collect());
+        rt.imported_names = crate::load::FunctionIndex::new_prefix(&rt.fns, names.len());
+        assert_eq!(rt.find_name(names[1]), Some(1));
+        let third = Obj::<Name>::of_str("Prefix.third").persist();
+        let id = rt.fun_id_of(third);
+        assert_eq!(id, 2);
+        assert_eq!(rt.find_name(names[0]), Some(0));
+        rt.fns.finish_imports();
+        assert_eq!(rt.find_name(names[1]), Some(1));
+        assert_eq!(rt.find_name(third), Some(2));
     }
 
     #[test]

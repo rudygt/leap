@@ -377,6 +377,25 @@ mod tests {
             super::super::super::set_imports(&["Lean".into()]);
             let mut layer = super::super::super::Meta::<Native>::load().expect("meta image");
             let mut elab = crate::elab::Elab::new(Native::new(crate::env::Store::empty(), crate::env::Env::new(Vec::new()), crate::info::Info::default()));
+            // The projected field has type ClassTest.C in all three environments.
+            let field = elab.m.st.names.of("ClassTest.C");
+            let field_ctor = elab.m.st.names.of("ClassTest.C.mk");
+            let owner = elab.m.st.names.of("ClassTest.Box");
+            let owner_ctor = elab.m.st.names.of("ClassTest.Box.mk");
+            let field_ty = elab.m.st.cnst(field, &[]);
+            let owner_ty = elab.m.st.cnst(owner, &[]);
+            let one = elab.m.st.lv.mk(crate::level::LNode::Succ(crate::level::LevelStore::ZERO));
+            let type_ = elab.m.st.sort(one);
+            let owner_ctor_ty = elab.m.st.pi(Name::ANON, crate::expr::BI::Default, field_ty, owner_ty);
+            for (induct, ctor, ctor_ty, nfields) in [
+                (field, field_ctor, field_ty, 0), (owner, owner_ctor, owner_ctor_ty, 1),
+            ] {
+                let kind = Kind::Induct { nparams: 0, nindices: 0, all: vec![induct], ctors: vec![ctor],
+                    is_rec: false, reflexive: false, nnested: 0 };
+                elab.m.add_const(crate::env::Const { name: induct, ty: type_, lparams: vec![], unsafe_: false, kind }, crate::modules::Exported::AsIs);
+                let kind = Kind::Ctor { induct, cidx: 0, nparams: 0, nfields };
+                elab.m.add_const(crate::env::Const { name: ctor, ty: ctor_ty, lparams: vec![], unsafe_: false, kind }, crate::modules::Exported::AsIs);
+            }
             layer.rt.with_test_elab(&mut elab, |rt| {
                 let initial = super::super::environment(rt, Name::ANON).unwrap().into_obj();
                 let extension = rt.find_str("Lean.classExtension").unwrap();
@@ -408,6 +427,19 @@ mod tests {
                     env.set(0, Obj::ctor(0, [kernel.clone(), kernel], 0));
                     env.set(2, checked);
                     branches.push(env);
+                }
+                let owner_ty = crate::elab::lean_meta::boundary::lean_expr(&mut rt.host, owner_ty);
+                use crate::elab::lean_meta::metam::{CoreArgs, testing::{core_context, core_state}};
+                crate::elab::lean_meta::state::record_base(rt).unwrap();
+                let cctx = core_context(rt, 1000);
+                for (source, expected) in [(&initial, false), (&branches[0], true), (&initial, false)] {
+                    let checked = Env::resolve(rt, source.borrow()).unwrap();
+                    let state = core_state(rt, source.clone());
+                    let core = CoreArgs { ctx: cctx.borrow(), state: state.borrow() };
+                    let actual = crate::elab::lean_meta::lcnf_types::proj_field_is_class(
+                        rt, checked, core, owner_ty.borrow(), 0, false,
+                    ).unwrap();
+                    assert_eq!(actual, Some(expected), "projection after changing the class extension");
                 }
                 let names = [name, Obj::<lean::Name>::of_str("Inhabited").erase(), Obj::<lean::Name>::of_str("ClassTest.absent").erase()];
                 for (query, returns_obj) in [

@@ -474,7 +474,9 @@ impl<C: Core> Elab<C> {
             self.note_aux_registration(AuxRestore::Matcher(name, prev));
         }
         if let Some(r) = red {
+            let red_before = self.m.info().red.version();
             let prev = self.m.info_mut().red.insert(name, r);
+            self.m.note_aux_reducibility(name, red_before);
             self.note_aux_registration(AuxRestore::Red(name, prev));
         }
     }
@@ -568,7 +570,9 @@ impl<C: Core> Elab<C> {
         // run in the environment after import (`importRealizationCtx?`), which exports nothing: their auxiliary
         // declarations are private to the realizing module, and two modules that realize them independently do not
         // both declare one public name.
-        let exporting = self.replace_exporting(self.realization_exporting(owner, key));
+        let real_exp = self.realization_exporting(owner, key);
+        let exporting = self.replace_exporting(real_exp);
+        let view = (!real_exp).then(|| self.m.enter_view(false)).flatten();
         // The realization's additions to the module-local caches (`matcherExt`, `sparseCasesOnCacheExt`,
         // `auxLemmasExt`: `asyncMode := .local`) stay in its environment branch.
         let (matchers, aux_lemmas) = (self.module_matchers.len(), self.module_aux_lemmas.len());
@@ -589,6 +593,7 @@ impl<C: Core> Elab<C> {
         }
         self.truncate_module_lists(self.aux_decls.len(), aux_lemmas, matchers);
         self.suppress_tactic_hygiene = suppressed;
+        self.m.leave_view(view);
         self.set_exporting(exporting);
         if fresh {
             self.note_realized(key);

@@ -159,7 +159,7 @@ pub fn header_imports(names: &Names, header: &Stx) -> Vec<Import> {
 
 /// How an entry a command adds is in force (Lean's `AttributeKind`): everywhere after it, in the
 /// namespace's scope, or until the end of the current section or namespace.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Global,
     Scoped(Name),
@@ -259,7 +259,6 @@ impl Frontend {
         let cats = self.scope().cats.keys().copied().collect();
         let mut entries = Vec::new();
         match e {
-            Entry::Kind(_) => return Ok(entries),
             Entry::Parser { decl, .. } => {
                 let (_, p) = ps.parser_of_decl(src, &cats, *decl)?;
                 let info = ps.g.info(p);

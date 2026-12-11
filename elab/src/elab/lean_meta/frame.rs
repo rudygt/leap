@@ -273,7 +273,7 @@ pub(super) fn finish_environment<C: Core>(rt: &mut Rt<H<C>>, env0: &super::env::
     super::env::frame_ended(rt, super::env::Env::of(env)?)?;
     // Drop constants removed by `withoutModifyingEnv` before a later kernel request can publish them.
     if rt.host.exts.newest_epoch() != epoch0 {
-        super::forget_unseen(rt, epoch0, env).map_err(lean_rt::interp::Trap)?;
+        let _ = super::forget_unseen(rt, epoch0, env).map_err(lean_rt::interp::Trap)?;
         let caller = rt.host.core_state().map(|state| state.borrow().with_value(rt, |s| s.env().to_owned()));
         let caller = caller.as_ref().map_or(env, Obj::borrow);
         let checked = super::env::Env::of(caller)?;
@@ -283,7 +283,7 @@ pub(super) fn finish_environment<C: Core>(rt: &mut Rt<H<C>>, env0: &super::env::
         }
     }
     if super::file_build() && rt.host.realizing.is_empty() && !env0.ref_handle().same(env) {
-        let recs = super::take_up_environment(rt, env0, env).map_err(lean_rt::interp::Trap)?;
+        let recs = super::take_up_environment(rt, env0, env, None).map_err(lean_rt::interp::Trap)?;
         rt.elab().take_records(recs).map_err(|x| lean_rt::interp::Trap(format!("{x:?}")))?;
     }
     Ok(())

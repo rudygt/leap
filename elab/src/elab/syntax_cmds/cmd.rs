@@ -75,10 +75,14 @@ fn private_to_user<H: Host>(h: &mut H, n: Name) -> Name {
 
 /// A definition as stock adds it: no universe parameters, regular hints one above the largest height of the
 /// regular definitions its value mentions.
-fn def<H: Host>(h: &mut H, name: Name, ty: &str, value: Expr) -> Const {
-    let hints = h.regular_hints(value);
+fn def<H: Host>(h: &mut H, name: Name, ty: &str, value: Expr, attrs: &Stx) -> (Const, crate::modules::Exported) {
     let ty = Mk(h).c(ty);
-    Const { name, lparams: Vec::new(), ty, kind: CKind::Def { value, hints, all: crate::env::Block::Alone, partial: false }, unsafe_: false }
+    let probe = Const { name, lparams: Vec::new(), ty, kind: CKind::Def { value, hints: crate::env::Hints::Opaque, all: crate::env::Block::Alone, partial: false }, unsafe_: false };
+    let exported = h.decl_export(&probe, attrs);
+    let outer = h.set_exporting(exported == crate::modules::Exported::AsIs);
+    let hints = h.regular_hints(value);
+    h.set_exporting(outer);
+    (Const { kind: CKind::Def { value, hints, all: crate::env::Block::Alone, partial: false }, ..probe }, exported)
 }
 
 /// `isAtomLikeSyntax`.
@@ -251,8 +255,7 @@ fn elab_syntax_exporting<H: Host>(h: &mut H, c: &SyntaxCmd, out: &mut Out) -> R<
         }
         None => (mk.app("Lean.ParserDescr.node", &[k, p, val]), "Lean.ParserDescr"),
     };
-    let cst = def(h, decl, ty, value);
-    let exported = h.decl_export(&cst, &c.attrs);
+    let (cst, exported) = def(h, decl, ty, value, &c.attrs);
     out.add_meta_def(h, cst, exported);
     out.decorate(h, decl, &c.doc, &c.attrs);
     // The parser attribute's `addSyntaxNodeKind` of the parser's kinds, global whatever the attribute's kind.
@@ -291,8 +294,7 @@ fn elab_syntax_abbrev_exporting<H: Host>(h: &mut H, stx: &Stx, out: &mut Out) ->
     let mut mk = Mk(h);
     let (s, k) = (mk.str(&text), mk.name(node_kind));
     let value = mk.app("Lean.ParserDescr.nodeWithAntiquot", &[s, k, val]);
-    let c = def(h, decl, "Lean.ParserDescr", value);
-    let exported = h.decl_export(&c, &Stx::Missing);
+    let (c, exported) = def(h, decl, "Lean.ParserDescr", value, &Stx::Missing);
     out.add_meta_def(h, c, exported);
     out.decorate(h, decl, &arg(stx, 0), &Stx::Missing);
     Ok(())
@@ -342,15 +344,13 @@ pub fn elab_declare_syntax_cat<H: Host>(h: &mut H, stx: &Stx, out: &mut Out) -> 
         let seq = mk.app("Lean.ParserDescr.binary", &[andthen, sym, inner]);
         let node = mk.app("Lean.ParserDescr.node", &[nk, mp, seq]);
         let value = mk.app("Lean.ParserDescr.node", &[qk, mp, node]);
-        let c = def(h, decl, "Lean.ParserDescr", value);
-        let exported = h.decl_export(&c, &Stx::Missing);
+        let (c, exported) = def(h, decl, "Lean.ParserDescr", value, &Stx::Missing);
         out.add_meta_def(h, c, exported);
         let term = h.st().names.str(Name::ANON, "term");
         out.parser.push((Entry::Parser { cat: term, decl, prio: 1000 }, Kind::Global));
     }
     let value = Mk(h).c("Lean.Parser.Category.mk");
-    let c = def(h, cat_decl, "Lean.Parser.Category", value);
-    let exported = h.decl_export(&c, &Stx::Missing);
+    let (c, exported) = def(h, cat_decl, "Lean.Parser.Category", value, &Stx::Missing);
     out.add_meta_def(h, c, exported);
     out.decorate(h, cat_decl, &arg(stx, 0), &Stx::Missing);
     Ok(())

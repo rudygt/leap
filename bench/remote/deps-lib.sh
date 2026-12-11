@@ -104,9 +104,9 @@ part() {
 
 # deps_sets: the published sets, one NAME PART line each: deps/NAME is part PART's set (core's for our builds of Lean
 # and Lake; toolchain's, stock's Lean core, for the builds over Lean core alone, such as the Lean test suite's; mathlib's
-# for CompPoly and Aeneas; compstark-deps's for CompStark; lean's, our own build of Lean core with its IR, for the
+# for CompPoly and Aeneas; compstark-deps's for CompStark; strata-deps's and veil-deps's for Strata and Veil; lean's, our own build of Lean core with its IR, for the
 # toolchain built by leap).
-deps_sets() { printf '%s\n' 'core core' 'lean toolchain' 'comppoly mathlib' 'aeneas mathlib' 'compstark compstark-deps' 'ours lean'; }
+deps_sets() { printf '%s\n' 'core core' 'lean toolchain' 'comppoly mathlib' 'aeneas mathlib' 'compstark compstark-deps' 'strata strata-deps' 'veil veil-deps' 'ours lean'; }
 
 # deps_stale: whether the set of any part the run completed differs from the published one in format or modules, or
 # the run's toolchain set (part leap) from its revision's published one in its core-key, which the run's sets, the same

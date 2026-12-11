@@ -190,12 +190,6 @@ impl LevelStore {
         self.list_front_epoch.set(self.list_front_epoch.get() + 1);
     }
 
-    /// Whether closed levels and lists have a single canonical ID.
-    #[inline(always)]
-    pub(crate) fn is_unique(&self) -> bool {
-        self.closed_persisted && !self.local_has_closed
-    }
-
     #[inline]
     pub fn mk(&mut self, n: LNode) -> Level {
         let h = Self::hash_lnode(n);
@@ -216,9 +210,6 @@ impl LevelStore {
         let get_node = |id: Level| if id.0 < PERSIST_BASE { nodes[id.0 as usize] } else { pnodes[(id.0 - PERSIST_BASE) as usize] };
         if let Some(&l) = self.map.get_mut().find(h, |&id| get_node(id) == n) {
             return l;
-        }
-        if !self.closed_persisted && self.node_flags(n) & HAS_MVAR == 0 {
-            self.local_has_closed = true;
         }
         if self.closed_persisted && self.node_flags(n) & HAS_MVAR == 0 {
             return self.intern_persisted_shared(n).expect("persistent level segment full");
@@ -810,15 +801,11 @@ impl LevelStore {
     }
     pub fn checkpoint(&mut self) {
         self.base = (self.nodes.len(), self.lists.len(), self.list_data.len());
-        self.local_has_closed = false;
     }
     /// From now on, a level without metavariables and a list of lasting levels are made in the persistent segment, so
     /// that none has a copy of the declaration's: a declaration's term and a persisted one never name the same level
     /// by two ids.
     pub fn persist_closed(&mut self) {
-        if self.nodes.len() > self.base.0 || self.lists.len() > self.base.1.max(1) {
-            self.local_has_closed = true;
-        }
         self.closed_persisted = true;
     }
     /// Forget levels and lists made since the checkpoint.
@@ -852,7 +839,6 @@ impl LevelStore {
             self.list_data.truncate(d);
             self.invalidate_list_front();
         }
-        self.local_has_closed = false;
     }
 
     // Normalization, after Lean's `Level.normalize`.

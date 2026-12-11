@@ -124,6 +124,8 @@ a { color: var(--ink); }
 const PROJECTS = [['aeneas', 'Aeneas'], ['comppoly', 'CompPoly'], ['compstark', 'CompStark']];
 const PALETTE = ['--s1', '--s2', '--s3', '--s4'];
 const PS = PROJECTS.map(([key, name], i) => ({ key, name, color: PALETTE[i] }));
+// The verification suite: speed's second headline beside Mathlib, by wall time of the projects' own modules.
+const SUITE = [...PROJECTS, ['strata', 'Strata'], ['veil', 'Veil']].map(([key, name], i) => ({ key, name, color: `--s${i + 1}` }));
 const DAY = 864e5;
 const NS = 'http://www.w3.org/2000/svg';
 let DATA, RANGE = 0;
@@ -425,6 +427,12 @@ function series() {
   const spanOf = (r, k) => r.files[k] && r.files[k].span && r.files[k].stockSpan / r.files[k].span;
   const wallOf = (r, k) => { const w = r.files[k] && r.files[k].wall; return w && w.ours && w.stock ? w.stock / w.ours : null; };
   const wallNote = (r, k) => (r.files[k] && r.files[k].wall && r.files[k].wall.machine) || '';
+  const warmOf = (r, k) => { const w = r.files[k] && r.files[k].wall; return w && w.oursWarm && w.stockWarm ? w.stockWarm / w.oursWarm : null; };
+  // The suite's headline: the geometric mean over its five projects, for the validations that measured all five.
+  const suiteRatio = get => DATA.validate.map(r => {
+    const xs = SUITE.map(s => get(r, s.key));
+    return xs.every(x => x != null && isFinite(x)) ? { ...at(r), v: geomean(xs), per: xs } : null;
+  }).filter(Boolean);
   const memOf = (r, k) => r.files[k] && r.files[k].peakAnon && r.files[k].stockPeakAnon && r.files[k].peakAnon / r.files[k].stockPeakAnon;
   // The memory milestone (bench/memory-milestone/run.sh): leap's cold all-Mathlib build against stock's on the same VM type
   // (the wall time against stock's on the same chip only).
@@ -443,8 +451,8 @@ function series() {
     const leap = ps.reduce((a, x) => a + x.leap, 0), stock = ps.reduce((a, x) => a + x.stock, 0);
     return stock ? { ...at(r), r, v: leap / stock, over: ps.reduce((a, x) => a + x.over, 0), commands: ps.reduce((a, x) => a + x.commands, 0) } : null;
   }).filter(Boolean);
-  return { e2e, projects, core, mathlib, span: ratio(DATA.validate, spanOf), wall: ratio(DATA.validate, wallOf), memory: ratio(DATA.validate, memOf),
-    spanOf, wallOf, wallNote, memOf, milestone: ms, msAll, msAnon: mk('anon'), msPss: mk('pss'), msWall: mk('wall'), hb };
+  return { e2e, projects, core, mathlib, span: ratio(DATA.validate, spanOf), suite: suiteRatio(wallOf), suiteWarm: suiteRatio(warmOf),
+    memory: ratio(DATA.validate, memOf), spanOf, wallOf, warmOf, wallNote, memOf, milestone: ms, msAll, msAnon: mk('anon'), msPss: mk('pss'), msWall: mk('wall'), hb };
 }
 
 function render() {
@@ -455,7 +463,15 @@ function render() {
   ratioKpi('Mathlib as a project\'s dependency, total Pss at the peak, leap ÷ stock', S.msPss, '#milestone');
   ratioKpi('Mathlib as a project\'s dependency, wall time, leap ÷ stock', S.msWall, '#milestone');
   ratioKpi('Projects, speed vs stock (8-core span)', S.span, '#speed');
-  ratioKpi('Projects, speed vs stock (wall time)', S.wall, '#speed');
+  // The qualified headline (balanced rounds on one exclusive VM, raw walls, the arms' fast estimates), from its
+  // conclusive sessions only; validation's single builds are indicative.
+  const QH = (DATA.qualified || []).filter(r => r.mode === 'headline' && r.conclusive);
+  const qPoints = get => QH.map(r => ({ t: Date.parse(r.time), v: get(r) }));
+  ratioKpi('Verification suite from cold, qualified, stock ÷ leap', qPoints(r => r.suite.cold.fast), '#qualified');
+  ratioKpi('Verification suite warm, qualified, stock ÷ leap', qPoints(r => r.suite.warm.fast), '#qualified');
+  ratioKpi('Mathlib as a project\'s dependency, wall time, qualified, stock ÷ leap', qPoints(r => r.mathlib.fast), '#qualified');
+  ratioKpi('Verification suite from cold, indicative (validation, single build), stock ÷ leap', S.suite, '#speed');
+  ratioKpi('Verification suite warm, indicative (validation, single build), stock ÷ leap', S.suiteWarm, '#speed');
   ratioKpi('Projects, peak RAM, leap ÷ stock', S.memory, '#memory');
   ratioKpi('Heartbeats, leap ÷ stock (all joined commands)', S.hb, '#heartbeats');
 
@@ -546,9 +562,27 @@ function render() {
   c = card(sp, '8-core span, stock ÷ leap', 'Simulated makespan of a full project build on 8 cores, stock\'s over leap\'s; higher is faster.');
   lineChart(c, DATA.validate.map(r => ({ ...at(r), values: Object.fromEntries(PS.map(s => [s.key, S.spanOf(r, s.key) || null])) })), PS,
     { ...ratio, steps: stepsOf('span', PS.map(s => s.key)) });
-  c = card(sp, 'Wall time on 8 CPUs, stock ÷ leap', 'Full project builds, stock\'s time over leap\'s on the same CPU and VM type; higher is faster.');
-  lineChart(c, DATA.validate.map(r => ({ ...at(r), values: Object.fromEntries(PS.map(s => [s.key, S.wallOf(r, s.key) || null])),
-    note: Object.fromEntries(PS.map(s => [s.key, S.wallNote(r, s.key)])) })), PS, { ...ratio, steps: stepsOf('wall', PS.map(s => s.key)) });
+  // Qualified sessions: every session, conclusive or not, newest first.
+  c = card(sp, 'Qualified sessions: stock ÷ leap and milestone A/Bs', 'Balanced rounds (AB, BA, …) of the suite (cold and warm) and of Mathlib as a project\'s dependency on one exclusive VM, the raw walls (bench/qualified). fast: the ratio of the arms\' means of their two fastest builds (within 5% of each other: converged); median: the median of the rounds\' paired ratios. The suite\'s are the geometric means over its five projects. A session not every unit of which converged is inconclusive, and the headline above keeps the last conclusive one.', true);
+  c.id = 'qualified';
+  const qt = el('table', { class: 'table' }, c), qh = el('tr', {}, el('thead', {}, qt));
+  for (const h of ['session', 'arms', 'rounds', 'suite cold fast / median', 'suite warm fast / median', 'Mathlib fast / median', 'conclusive', 'cost']) el('th', {}, qh, h);
+  const qb = el('tbody', {}, qt);
+  for (const r of [...(DATA.qualified || [])].reverse()) {
+    const tr = el('tr', {}, qb), two = x => x ? `${times(x.fast)} / ${times(x.median)}` : '–';
+    el('td', {}, tr, fmtTime(Date.parse(r.time)));
+    el('td', {}, tr, r.mode === 'headline' ? `stock ÷ ${r.main.slice(0, 9)}` : `${r.main.slice(0, 9)} ÷ ${r.candidate.slice(0, 9)}`);
+    el('td', {}, tr, String(r.rounds));
+    el('td', {}, tr, two(r.suite.cold)); el('td', {}, tr, two(r.suite.warm)); el('td', {}, tr, two(r.mathlib));
+    el('td', {}, tr, r.conclusive ? 'yes' : 'no');
+    el('td', {}, tr, r.dollars == null ? '–' : `$${fmt(r.dollars, 2)}`);
+  }
+  c = card(sp, 'Verification suite, wall time from cold on 8 CPUs, stock ÷ leap: indicative', 'Validation\'s single builds of each main head: each project\'s own modules built over their built dependencies, from a dropped page cache, the build alone timed, against stock\'s cached time on the same CPU and VM type; higher is faster. Indicative only: single builds on a VM can be off by a third (the qualified sessions above are the measure).');
+  lineChart(c, DATA.validate.map(r => ({ ...at(r), values: Object.fromEntries(SUITE.map(s => [s.key, S.wallOf(r, s.key) || null])),
+    note: Object.fromEntries(SUITE.map(s => [s.key, S.wallNote(r, s.key)])) })), SUITE, { ...ratio, steps: stepsOf('wall', SUITE.map(s => s.key)) });
+  c = card(sp, 'Verification suite, wall time warm on 8 CPUs, stock ÷ leap: indicative', 'The same single builds again from the page cache the first left; higher is faster.');
+  lineChart(c, DATA.validate.map(r => ({ ...at(r), values: Object.fromEntries(SUITE.map(s => [s.key, S.warmOf(r, s.key) || null])),
+    note: Object.fromEntries(SUITE.map(s => [s.key, S.wallNote(r, s.key)])) })), SUITE, ratio);
 
   more(sp, '8-core span in instructions and cycles', d => {
     // One chart per measure, the projects as lines: leap's span solid, stock's dashed in the project's color.
@@ -695,7 +729,7 @@ function render() {
     const note = r.hours < 24 ? { total: `${fmt(r.hours, 1)} h so far` } : {};
     return { t: Date.parse(r.day + 'T12:00:00Z'), title: r.day + ' UTC', values: { worker, pool, kernel, total: r.total }, note };
   });
-  lineChart(c, spendRows, spendSeries, { min: 0, ref: { value: 65, label: '$65 cap' }, value: dollars,
+  lineChart(c, spendRows, spendSeries, { min: 0, ref: { value: 80, label: '$80 cap' }, value: dollars,
     tick: v => '$' + fmt(v), label: 'Daily Boat spend by group' });
 }
 

@@ -277,15 +277,21 @@ impl Meta {
     /// `synthInstance?`: an instance of the class `ty`, if one is found.
     pub fn synth_instance(&mut self, ty: Expr) -> R<Option<Expr>> {
         self.sync_reducibility();
-        let old_cfg = self.cfg;
-        let old_t = self.transparency;
-        self.cfg.stuck_ex = true;
-        self.cfg.fo_approx = true;
-        self.cfg.ctx_approx = true;
-        self.cfg.const_approx = false;
-        self.cfg.univ_approx = false;
-        self.cfg.in_tc = true;
-        self.transparency = T::Instances;
+        let eta_saved = (!self.eta_struct).then(|| self.enter_eta_struct(true));
+        let zeta_saved = (!self.zeta_delta).then(|| {
+            let set = self.zeta_delta_set.clone();
+            self.enter_zeta_delta(true, set)
+        });
+        let old_cfg = std::mem::replace(&mut self.cfg, super::defeq::Cfg {
+            stuck_ex: true,
+            fo_approx: true,
+            ctx_approx: true,
+            const_approx: false,
+            univ_approx: false,
+            in_tc: true,
+            ..Default::default()
+        });
+        let old_t = std::mem::replace(&mut self.transparency, T::Instances);
         let i0 = if self.trace_tc_stats { crate::instr::count() } else { 0 };
         let r = self.trace_action(Class::Synth, |me| me.synth_core(ty), |me, result| {
             (me.instantiate_mvars(ty).into(), matches!(result, Ok(Some(_))))
@@ -296,6 +302,8 @@ impl Meta {
         }
         self.cfg = old_cfg;
         self.transparency = old_t;
+        if let Some(s) = zeta_saved { self.exit_zeta_delta(s); }
+        if let Some(s) = eta_saved { self.exit_eta_struct(s); }
         r
     }
 
@@ -351,15 +359,17 @@ impl Meta {
                 }
             }
         }
-        // Lean's declaration-local cache alone determines whether the search appears in a trace. A scope on fresh
-        // caches (zeta tracking, a `zetaDeltaSet`) answers for itself alone.
-        let xk = if self.opts.trace_meta.any_enabled() || self.opts.trace_profiler || self.cache_settings().is_none() {
+        // An answer stands for a search under the same trace classes (the key has them), as stock's persistent tier
+        // serves its entries while tracing. A scope on fresh caches (zeta tracking, a `zetaDeltaSet`) answers for itself
+        // alone.
+        let xk = if self.opts.trace_profiler || self.cache_settings().is_none() {
             None
         } else {
-            self.xkey(key_ty, own_insts.as_deref().unwrap_or(&key.1))
+            self.xkey(key_ty, own_insts.as_deref().unwrap_or(&key.1), !self.st.ex.has_any_mvar(ty))
         };
         if let Some(k) = &xk
             && let Some(c) = self.xcache_get(k)
+            && self.answer_levels_in_goal(&c, ty)
         {
             self.synth.cache.insert(key, c.clone());
             let plain = matches!(&c, Some(a) if a.num_mvars == 0 && a.lparams.is_empty());
@@ -440,7 +450,7 @@ impl Meta {
             }
             if let Some(k) = xk
                 && !searched_hidden
-                && !nested
+                && (k.alpha || !nested)
             {
                 self.xcache_put_sized(k, &v, summary.size, sc_classes);
             }
@@ -448,6 +458,61 @@ impl Meta {
         }
         self.trace_leaf(Class::Synth, |_| crate::md!["result ", trace_result(result)]);
         Ok(result)
+    }
+
+    /// Whether an answer's universe parameters all occur in its goal (or stand for the answer's own universes). A
+    /// search may fix a universe metavariable of its goal (`allowLevelAssignments`) to a parameter of its context: the
+    /// answer then holds for that context alone, not for a goal of the same shape with a universe metavariable there.
+    fn answer_levels_in_goal(&mut self, answer: &Option<Cached>, goal: Expr) -> bool {
+        let Some(c) = answer else { return true };
+        if !self.st.ex.has_lparam(c.expr) {
+            return true;
+        }
+        let goal = self.instantiate_mvars(goal);
+        let (mut in_goal, mut in_answer) = (Vec::new(), Vec::new());
+        self.level_params_into(goal, &mut in_goal);
+        self.level_params_into(c.expr, &mut in_answer);
+        in_answer.iter().all(|n| in_goal.contains(n) || c.lparams.contains(n))
+    }
+
+    /// The universe parameters `e` mentions, each once, into `out`.
+    fn level_params_into(&self, e: Expr, out: &mut Vec<Name>) {
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut todo = vec![e];
+        while let Some(e) = todo.pop() {
+            if !self.st.ex.has_lparam(e) || !seen.insert(e) {
+                continue;
+            }
+            match self.st.get(e) {
+                E::Sort(l) => self.level_params_of(l, out),
+                E::Const(_, us) => {
+                    for &l in self.st.lv.list_get(us) {
+                        self.level_params_of(l, out);
+                    }
+                }
+                E::App(f, a) => todo.extend([f, a]),
+                E::Lam(_, _, t, b) | E::Pi(_, _, t, b) => todo.extend([t, b]),
+                E::Let(_, t, v, b, _) => todo.extend([t, v, b]),
+                E::Proj(_, _, x) | E::MData(_, x) => todo.push(x),
+                _ => {}
+            }
+        }
+    }
+
+    fn level_params_of(&self, l: Level, out: &mut Vec<Name>) {
+        match self.st.lv.get(l) {
+            crate::level::LNode::Param(n) => {
+                if !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+            crate::level::LNode::Succ(a) => self.level_params_of(a, out),
+            crate::level::LNode::Max(a, b) | crate::level::LNode::IMax(a, b) => {
+                self.level_params_of(a, out);
+                self.level_params_of(b, out);
+            }
+            _ => {}
+        }
     }
 
     fn trace_cached(&mut self, ty: Expr, answer: Option<Cached>) -> R<Option<Expr>> {
@@ -1152,7 +1217,7 @@ impl Meta {
         Ex::error(self.message_from_parts(vec![MsgData::Text("failed to synthesize".into()), MsgData::Indent(ty), MsgData::Text(tail)]))
     }
 
-    fn expr_has_binder(&mut self, e: Expr) -> bool {
+    pub(super) fn expr_has_binder(&mut self, e: Expr) -> bool {
         if let Some(&b) = self.synth.has_binder.get(&e) {
             return b;
         }
@@ -1545,7 +1610,7 @@ impl Meta {
                 }
             } else {
                 if !self.expr_has_binder(mt) {
-                    let xk = self.xkey(mt, own_insts.as_deref().unwrap_or(&skey.1));
+                    let xk = self.xkey(mt, own_insts.as_deref().unwrap_or(&skey.1), false);
                     let mut xcache_present = false;
                     if let Some(k) = &xk
                         && let Some((xc, xc_classes)) = self.xcache_get_sized(k)
@@ -2180,6 +2245,25 @@ impl Meta {
 mod tests {
     use super::*;
     use crate::env::{Env, Store};
+
+    /// An answer found where a search fixed its goal's universe metavariable to a parameter answers a goal with that
+    /// parameter, not one of the same shape with a fresh universe metavariable (Mathlib's `Ordinal.isClosedBelow_iff`:
+    /// `Set.instMembership.{u+1} Ordinal.{u}` for `Membership _ (Set Ordinal.{?u})` gave the theorem universe `u`).
+    #[test]
+    fn cached_answer_universes_occur_in_the_goal() {
+        let mut m = Meta::new(Store::empty(), Env::new(Vec::new()), Default::default());
+        let (class, instance) = (m.n("Class"), m.n("instance"));
+        let name = m.n("u");
+        let u = m.st.lv.param(name);
+        let answer = Some(Cached { expr: m.st.cnst(instance, &[u]), num_mvars: 0, lparams: Vec::new() });
+        let fresh = m.new_lmvar();
+        let open = m.st.cnst(class, &[fresh]);
+        assert!(!m.answer_levels_in_goal(&answer, open));
+        let fixed = m.st.cnst(class, &[u]);
+        assert!(m.answer_levels_in_goal(&answer, fixed));
+        let ground = Some(Cached { expr: m.st.cnst(instance, &[]), num_mvars: 0, lparams: Vec::new() });
+        assert!(m.answer_levels_in_goal(&ground, open));
+    }
 
     #[test]
     fn synthesis_key_survives_persisting_the_type() {

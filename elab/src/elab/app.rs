@@ -80,6 +80,7 @@ pub(crate) struct CommandElabSnapshot {
     realized_by: rustc_hash::FxHashMap<Name, super::Realization>,
     realized_consts: rustc_hash::FxHashSet<Name>,
     realizations_enabled: rustc_hash::FxHashMap<Name, usize>,
+    realization_env_len: rustc_hash::FxHashMap<Name, usize>,
     held_realizations: rustc_hash::FxHashMap<Name, super::HeldRealization>,
     realized_for: rustc_hash::FxHashMap<Name, Vec<(Option<usize>, super::RealizationOwner)>>,
     realization_owners_generation: u64,
@@ -106,6 +107,7 @@ pub struct ElabSaved<C: Core> {
     level_names: usize,
     next_param_idx: u32,
     let_recs: usize,
+    info_assignment: super::info_tree::InfoAssignment,
 }
 
 /// Lean's environment in the elaboration state: the constants, Lean code's environment, the auxiliary declarations,
@@ -146,9 +148,11 @@ pub(super) struct ElabBranch<S> {
     messages: super::log::MessageLog,
     mvar_errors: super::mvar_errors::MVarErrors,
     env: std::rc::Rc<EnvForward>,
+    info_assignment: super::info_tree::InfoAssignment,
+    info_trees: Vec<super::info_tree::Tree>,
 }
 
-type AppResults<S> = Vec<(R<Expr>, Option<ElabBranch<S>>)>;
+type AppResults<S> = Vec<(R<Expr>, Option<ElabBranch<S>>, Vec<(Syntax, usize)>)>;
 
 /// The elaboration state of the running Lean task that its native calls keep while Lean code they called runs: its
 /// term state, the messages, snapshot tasks, info trees and traces its calls recorded and the settings its frames
@@ -243,6 +247,7 @@ impl<C: Core> Elab<C> {
             level_names: self.level_names.len(),
             next_param_idx: self.next_param_idx,
             let_recs: self.let_recs_to_lift.len(),
+            info_assignment: self.info.assignment.clone(),
         }
     }
     pub fn restore_elab(&mut self, s: &ElabSaved<C>) {
@@ -404,14 +409,23 @@ impl<C: Core> Elab<C> {
         self.effects.entries.truncate(s.effects.1);
         self.effects.parser.truncate(s.effects.2);
         self.effects.commands.truncate(s.effects.3);
+        let mut undone = Vec::new();
         while self.realized_undo.len() > s.realized {
             let (n, branch, asynchronous) = self.realized_undo.pop().expect("a realization mark past the checkpoint");
             if branch { self.branch_realized.insert(n); } else { self.branch_realized.remove(&n); }
             if asynchronous { self.async_realized.insert(n); } else { self.async_realized.remove(&n); }
-            self.dropped_realized.insert(n);
+            undone.push(n);
         }
         let aux = self.m.aux_len();
         let native_restored = self.m.restore_environment(&s.environment);
+        // A realization the restore took back with its constant is realized again by the next request. One whose
+        // constant the engine keeps (an asynchronous proof's, made in its realization context) stays memoized, as
+        // Lean's realization context outlives the environment's restore: the next request replays it.
+        for n in undone {
+            if self.m.find(n).is_none() {
+                self.dropped_realized.insert(n);
+            }
+        }
         if native_restored {
             self.simp_const_thms.clear();
             self.simp_const_thms_decl.clear();
@@ -449,6 +463,7 @@ impl<C: Core> Elab<C> {
             realized_by: self.realized_by.clone(),
             realized_consts: self.realized_consts.clone(),
             realizations_enabled: self.realizations_enabled.clone(),
+            realization_env_len: self.realization_env_len.clone(),
             held_realizations: self.held_realizations.clone(),
             realized_for: self.realized_for.clone(),
             realization_owners_generation: self.realization_owners_generation,
@@ -488,6 +503,7 @@ impl<C: Core> Elab<C> {
         self.realized_by = s.realized_by.clone();
         self.realized_consts = s.realized_consts.clone();
         self.realizations_enabled = s.realizations_enabled.clone();
+        self.realization_env_len = s.realization_env_len.clone();
         self.held_realizations = s.held_realizations.clone();
         self.realized_for = s.realized_for.clone();
         self.realization_owners_generation = s.realization_owners_generation.max(self.realization_owners_generation + 1);
@@ -609,17 +625,34 @@ impl<C: Core> Elab<C> {
         let base = self.save_elab();
         let mut results: AppResults<C::Snap> = Vec::new();
         self.elab_app_fn(f, Vec::new(), &named, &args, expected, false, ellipsis, false, &base, &mut results)?;
+        let commit = |me: &mut Self, s: ElabBranch<C::Snap>, choices: Vec<(Syntax, usize)>, ok: bool| {
+            me.goto_elab(&base, &s);
+            me.info.assignment = s.info_assignment;
+            if me.info.enabled {
+                me.info.trees.extend(s.info_trees);
+            }
+            if ok {
+                for (stx, chosen_alt_idx) in choices {
+                    me.push_info_leaf(super::info_tree::Info::ChoiceResolution { stx, chosen_alt_idx });
+                }
+            }
+        };
         if results.len() == 1 {
-            let (r, snap) = results.pop().unwrap();
+            let (r, snap, choices) = results.pop().unwrap();
+            let ok = r.is_ok();
             if let Some(s) = snap {
-                self.goto_elab(&base, &s);
+                commit(self, s, choices, ok);
+            } else if ok {
+                for (stx, chosen_alt_idx) in choices {
+                    self.push_info_leaf(super::info_tree::Info::ChoiceResolution { stx, chosen_alt_idx });
+                }
             }
             return r;
         }
         let ok: Vec<usize> = (0..results.len()).filter(|&i| results[i].0.is_ok()).collect();
         if ok.len() == 1 {
-            let (r, snap) = results.swap_remove(ok[0]);
-            self.goto_elab(&base, snap.as_ref().unwrap());
+            let (r, snap, choices) = results.swap_remove(ok[0]);
+            commit(self, snap.unwrap(), choices, true);
             return r;
         }
         if ok.len() > 1 {
@@ -633,18 +666,21 @@ impl<C: Core> Elab<C> {
                 }
                 let snap = results[i].1.as_ref().unwrap().clone();
                 self.goto_elab(&base, &snap);
+                let record = self.info.enabled;
+                if record { self.push_info_frame(); }
                 let fine = self.synthesize(Postpone::Yes).is_ok() && {
                     let e2 = self.m.instantiate_mvars(e);
                     !(matches!(self.m.st().get(e2), E::MVar(m) if matches!(self.synth.get(&m), Some(SynthKind::Coe { .. }))))
                 };
+                if record { self.pop_info_frame(); }
                 if fine {
                     good.push(i);
                 }
             }
             self.restore_elab(&base);
             if good.len() == 1 {
-                let (r, snap) = results.swap_remove(good[0]);
-                self.goto_elab(&base, snap.as_ref().unwrap());
+                let (r, snap, choices) = results.swap_remove(good[0]);
+                commit(self, snap.unwrap(), choices, true);
                 return r;
             }
             let mut fully = Vec::new();
@@ -652,32 +688,73 @@ impl<C: Core> Elab<C> {
                 for &i in &ok {
                     let snap = results[i].1.as_ref().unwrap().clone();
                     self.goto_elab(&base, &snap);
-                    if self.synthesize(Postpone::No).is_ok() {
+                    let record = self.info.enabled;
+                    if record { self.push_info_frame(); }
+                    let solved = self.synthesize(Postpone::No).is_ok();
+                    if record { self.pop_info_frame(); }
+                    if solved {
                         fully.push(i);
                     }
                 }
             }
             self.restore_elab(&base);
             if fully.len() == 1 {
-                let (r, snap) = results.swap_remove(fully[0]);
-                self.goto_elab(&base, snap.as_ref().unwrap());
+                let (r, snap, choices) = results.swap_remove(fully[0]);
+                commit(self, snap.unwrap(), choices, true);
                 return r;
             }
             let interpretations = if fully.is_empty() { &ok } else { &fully };
             let mut messages = Vec::with_capacity(interpretations.len());
+            let mut choice_children = Vec::new();
             for &i in interpretations {
-                let (result, branch) = &results[i];
-                self.goto_elab(&base, branch.as_ref().unwrap());
+                let (result, branch, _) = &results[i];
+                let branch = branch.as_ref().unwrap();
+                self.goto_elab(&base, branch);
                 let expr = *result.as_ref().unwrap();
                 let ty = self.m.infer(expr);
                 let message = ty.map(|ty| self.msg(crate::md![expr, " : ", ty]));
+                if self.info.enabled && !branch.info_trees.is_empty() {
+                    let trees: Vec<_> = branch.info_trees.iter().cloned().filter(|t| !matches!(t, super::info_tree::Tree::Node(super::info_tree::Info::ChoiceResolution { .. }, _))).collect();
+                    if !trees.is_empty() {
+                        let partial = super::info_tree::Tree::Node(
+                            super::info_tree::Info::PartialTerm {
+                                elaborator: super::info_tree::Elaborator::Anonymous,
+                                stx: self.get_ref().clone(),
+                                lctx: self.m.lctx(),
+                                expected,
+                            },
+                            trees,
+                        );
+                        choice_children.push(super::info_tree::Tree::Context(super::info_tree::Context::Command, Box::new(partial)));
+                    }
+                }
                 self.restore_elab(&base);
                 messages.push(message?);
+            }
+            if self.info.enabled {
+                let stx = self.get_ref().clone();
+                self.push_info_tree(super::info_tree::Tree::Node(
+                    super::info_tree::Info::Choice { elaborator: super::info_tree::Elaborator::Anonymous, stx },
+                    choice_children,
+                ));
             }
             return self.with_ref(f, |me| Err(Ex::error(me.app_ambiguity(&messages))));
         }
         self.restore_elab(&base);
-        let errors = results.into_iter().filter_map(|(r, _)| r.err());
+        if self.info.enabled {
+            let mut choice_children = Vec::new();
+            for (_, branch, _) in &results {
+                if let Some(tree) = branch.as_ref().and_then(|b| b.info_trees.first()).cloned() {
+                    choice_children.push(super::info_tree::Tree::Context(super::info_tree::Context::Command, Box::new(tree)));
+                }
+            }
+            let stx = f.clone();
+            self.push_info_tree(super::info_tree::Tree::Node(
+                super::info_tree::Info::Choice { elaborator: super::info_tree::Elaborator::Anonymous, stx },
+                choice_children,
+            ));
+        }
+        let errors = results.into_iter().filter_map(|(r, _, _)| r.err());
         self.with_ref(f, |me| me.throw_nested_errors("overloaded", errors))
     }
 
@@ -761,6 +838,8 @@ impl<C: Core> Elab<C> {
             next_param_idx: self.next_param_idx,
             messages: self.messages.clone(),
             mvar_errors: self.mvar_errors.clone(),
+            info_assignment: self.info.assignment.clone(),
+            info_trees: Vec::new(),
         }
     }
 
@@ -790,23 +869,33 @@ impl<C: Core> Elab<C> {
     ) -> R<()> {
         if !overloaded {
             let r = f(self);
-            results.push((r, None));
+            results.push((r, None, Vec::new()));
             return Ok(());
         }
         self.restore_elab(base);
+        self.info.assignment = base.info_assignment.clone();
+        let record_info = self.info.enabled;
+        if record_info {
+            self.push_info_frame();
+        }
         // Lean's `observing` only saves ordinary errors. Internal exceptions are handled by
         // the enclosing elaborator, which retries the whole application for auto-bound locals.
-        let r = match self.without_err_to_sorry(f) {
+        let raw = self.without_err_to_sorry(f);
+        let info_trees = if record_info { self.pop_info_frame() } else { Vec::new() };
+        let r = match raw {
             Err(ex) if ex.is_postpone() => {
                 self.restore_elab(base);
+                self.info.assignment = base.info_assignment.clone();
                 return Err(ex);
             }
             Err(ex) if !ex.is_error() => return Err(ex),
             r => r,
         };
-        let snap = self.elab_branch(base);
-        results.push((r, Some(snap)));
+        let mut snap = self.elab_branch(base);
+        snap.info_trees = info_trees;
+        results.push((r, Some(snap), Vec::new()));
         self.restore_elab(base);
+        self.info.assignment = base.info_assignment.clone();
         Ok(())
     }
 
@@ -828,8 +917,12 @@ impl<C: Core> Elab<C> {
         if k == self.k.choice {
             // Without `errToSorry`: each alternative's failure is its own result.
             return self.without_err_to_sorry(|me| {
-                for alt in f.args() {
+                for (chosen_alt_idx, alt) in f.args().iter().enumerate() {
+                    let start = results.len();
                     me.elab_app_fn(alt, lvals.clone(), named, args, expected, explicit, ellipsis, true, base, results)?;
+                    for (_, _, choices) in &mut results[start..] {
+                        choices.push((f.clone(), chosen_alt_idx));
+                    }
                 }
                 Ok(())
             });
@@ -927,12 +1020,12 @@ impl<C: Core> Elab<C> {
                     Err(ex) if ex.is_auto_bound() => return Err(ex),
                     result => result,
                 };
-                results.push((result, None));
+                results.push((result, None, Vec::new()));
                 return Ok(());
             }
             Ok(c) => c,
             Err(e) => {
-                results.push((Err(e), None));
+                results.push((Err(e), None, Vec::new()));
                 return Ok(());
             }
         };
@@ -985,7 +1078,7 @@ impl<C: Core> Elab<C> {
             Ok(candidates) => candidates,
             Err(e) if e.is_postpone() => return Err(e),
             Err(e) => {
-                results.push((Err(e), None));
+                results.push((Err(e), None, Vec::new()));
                 return Ok(());
             }
         };

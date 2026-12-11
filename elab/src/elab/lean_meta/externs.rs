@@ -148,7 +148,8 @@ mod tests {
         assert!(wrong.is_empty(), "rows that differ from Lean's declarations:\n{}", wrong.join("\n"));
         let implemented: FxHashSet<&str> = rows.iter().map(|r| r.1).collect();
         let mut missing: Vec<&str> = externs.iter()
-            .filter(|(n, syms)| !implemented.contains(n.as_str()) && !syms.iter().any(|s| exported.contains(s)))
+            .filter(|(n, syms)| !implemented.contains(n.as_str())
+                && !syms.iter().any(|s| exported.contains(s) || lean_rt::capi::symbol_address(s).is_some()))
             .map(|(n, _)| n.as_str()).collect();
         missing.sort();
         let listed: Vec<&str> = include_str!("externs_missing.txt").lines().collect();

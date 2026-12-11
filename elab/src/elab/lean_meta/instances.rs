@@ -23,7 +23,7 @@ fn top_instances<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>) -> R<Option<Obj<PhmNo
     let extension = calls::instance_extension(rt)?;
     let persistent = extension.borrow().ext().erase().downcast::<lean::PersistentEnvExtension<Any, Any, Any>>().map_err(lean_rt::interp::Trap)?;
     let mode = persistent.to_env_extension().async_mode();
-    let state = calls::pext_get_state(rt, Obj::scalar(0), persistent, env.to_owned(), mode, Obj::<lean::Name>::anonymous_impl())?;
+    let state = calls::pext_get_state(rt, Obj::scalar(0), persistent, env.to_owned(), mode, Obj::<lean::Name>::anonymous_impl(), false)?;
     let stack = state.borrow().field(0);
     if stack.is_scalar() { return Ok(None); }
     let map = stack.field(0).field(0).field(1).downcast::<PhmNode<Any, Any>>().map_err(lean_rt::interp::Trap)?;
@@ -132,7 +132,7 @@ mod tests {
                 let mode = persistent.field(0).field(2);
                 let persistent_ref = persistent.downcast::<lean::PersistentEnvExtension<Any, Any, Any>>().unwrap();
                 let state = calls::pext_get_state(rt, Obj::scalar(0), persistent_ref, env.clone(), mode,
-                    Obj::<lean::Name>::anonymous_impl()).unwrap();
+                    Obj::<lean::Name>::anonymous_impl(), false).unwrap();
                 let instance = Obj::scalar(0);
                 let empty = calls::phm_empty(rt, Erased, Erased, instance.borrow(), instance.borrow()).unwrap()
                     .erase().downcast::<lean::PersistentHashMap<Any, Any>>().unwrap();
@@ -150,7 +150,8 @@ mod tests {
                     }
                     let mut payload = state.borrow().copy_ctor();
                     payload.set(0, stack);
-                    rt.call_values(set_state, vec![Value::Obj(persistent.to_owned()), Value::Obj(env.clone()), Value::Obj(payload)]).unwrap()
+                    // `log := .missing`, `setState`'s default.
+                    rt.call_values(set_state, vec![Value::Obj(persistent.to_owned()), Value::Obj(env.clone()), Value::Obj(payload), Value::Obj(Obj::scalar(0))]).unwrap()
                 };
                 for (top, top0) in [(&empty, &empty), (&below, &below), (&top, &below), (&below, &top), (&top, &independent)] {
                     for depth in 0..=3 {

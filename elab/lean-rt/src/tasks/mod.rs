@@ -539,6 +539,7 @@ fn advance<H: Host>(rt: &mut Rt<H>, task: Ref<'_>) -> R<()> {
             if kind & (START | IO) == IO { rt.apply_obj(f, [argument, Obj::scalar(0)]) } else { rt.apply_obj(f, [argument]) }
         })?
     };
+    flush_dropped_promises(rt)?;
     if kind & BIND == 0 {
         return complete(rt, task, result);
     }
@@ -627,6 +628,14 @@ fn run_dependents<H: Host>(rt: &mut Rt<H>, task: Ref<'_>) -> R<()> {
         }
     }
     error.map_or(Ok(()), Err)
+}
+
+/// Dispatch dependents of promises dropped on this fiber, when not inside a libuv callback.
+pub(crate) fn flush_dropped_promises<H: Host>(rt: &mut Rt<H>) -> R<()> {
+    if crate::prims::uv::inside_run() {
+        return Ok(());
+    }
+    run_dropped_promises(rt)
 }
 
 fn run_dropped_promises<H: Host>(rt: &mut Rt<H>) -> R<()> {

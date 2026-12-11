@@ -17,7 +17,5 @@ example : True := by
   let i : N W := ⟨(0 : Nat)⟩
   have : ∀ x : W, @k W i x = x := by
     intro x
-    fail_if_success simp only [k_eq]
-    have : M W := inferInstance
-    rfl
+    simp only [k_eq]
   trivial

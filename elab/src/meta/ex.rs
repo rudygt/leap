@@ -446,6 +446,9 @@ pub fn none_on_error<T>(r: R<Option<T>>) -> R<Option<T>> {
 mod tests {
     use super::*;
 
+    // Both counter reads drain the process-wide totals.
+    static COUNTERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn limit() -> Runtime {
         Runtime::limit(RuntimeLimit::Heartbeats, "(deterministic) timeout")
     }
@@ -477,6 +480,7 @@ mod tests {
 
     #[test]
     fn a_swallowed_runtime_exception_fails_a_test_and_is_raised_again() {
+        let _guard = COUNTERS.lock().unwrap();
         take_swallowed();
         assert!(std::panic::catch_unwind(|| drop(limit().raise())).is_err());
         assert_eq!(take_swallowed(), 1);
@@ -495,6 +499,7 @@ mod tests {
 
     #[test]
     fn a_deferred_runtime_exception_is_raised_at_the_next_check_and_not_a_swallow() {
+        let _guard = COUNTERS.lock().unwrap();
         take_swallowed();
         take_deferred();
         limit().defer();

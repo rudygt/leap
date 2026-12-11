@@ -11,7 +11,7 @@ Description=leap dependency validation, mathlib and compstark-deps parts (with m
 
 [Service]
 Type=exec
-ExecStart=/bin/bash /home/agent/code/leap/bench/remote/deps-run.sh core lean leap mathlib compstark-deps
+ExecStart=/bin/bash /home/agent/code/leap/bench/remote/deps-run.sh core lean leap mathlib compstark-deps strata-deps veil-deps
 Environment=PATH=/home/agent/.local/bin:/home/agent/.ascii/bin:/home/agent/.elan/bin:/home/agent/.cargo/bin:/usr/local/bin:/usr/bin:/bin
 Environment=HOME=/home/agent
 RuntimeMaxSec=23h

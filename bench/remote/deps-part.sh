@@ -3,7 +3,7 @@
 # (its working directory): bench/file-build/dependencies.py's build of PART (toolchain: Lean core, stock's, stood in;
 # core: Lean's Init and Std; lean: Lean core's Lean and Lake on them; leap: the artifact toolchain set over lean's
 # (leap-seed.sh: LeapMeta over our own Lean core); small: the eight packages below Mathlib; mathlib:
-# the Mathlib modules the three projects import; mathlib-all: all of Mathlib; compstark-deps: CompStark's own packages)
+# the Mathlib modules the three projects import; mathlib-all: all of Mathlib; compstark-deps, strata-deps, veil-deps: those projects' own packages)
 # over the dependency set DEPS (every part but toolchain and core), in a directory of its own on the slot, of which OUT/PART gets the log, summary.json, the build's status.jsonl, each package's
 # packages/P/status.jsonl, the plan's expected-modules.txt and owners.json, and, when the part is complete, its
 # dependency set (set: DEPS with the part's modules). Over a set made from our own Lean core, the build runs on that
@@ -21,6 +21,8 @@ case $part in
   mathlib) args=(mathlib) ;;
   mathlib-all) args=(mathlib Mathlib) ;;
   compstark-deps) args=(compstark-deps) ;;
+  strata-deps) args=(strata-deps) ;;
+  veil-deps) args=(veil-deps) ;;
   *) echo "deps-part.sh: unknown part $part" >&2; exit 2 ;;
 esac
 w=/tmp/deps-$part
@@ -52,6 +54,9 @@ if [ "$part" = leap ]; then
   exit $status
 fi
 status=0
+# Strata's and Veil's stock builds, which their stock environment reads, are this VM's own (bench/stock-deps.sh).
+case $part in strata-deps|veil-deps) bash bench/stock-deps.sh "${part%-deps}" > "$out/$part/stock-deps.log" 2>&1 ||
+  { echo "deps-part.sh: stock's build of ${part%-deps} failed ($out/$part/stock-deps.log)" >&2; exit 1; } ;; esac
 [ -z "$deps" ] || args+=(--deps "$deps")
 [ -z "$bootstrap" ] || args+=(--parser-bootstrap "$bootstrap")
 if [ -n "$toolchain" ]; then

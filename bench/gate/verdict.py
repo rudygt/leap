@@ -11,7 +11,7 @@ A failing verdict ends with the commands that run exactly its failing items agai
 verdict.py --rerun OUT PART [ITEM...]: the same judgement of rerun.sh's results in OUT, for PART alone; exit status 0
 when they pass."""
 import shlex
-import json, sys
+import json, statistics, subprocess, sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -118,18 +118,29 @@ def checkpoints(out, failures):
 
 
 def unit(out, failures):
-    """The unit tests (unit-tests.sh's OUT/unit/result.jsonl): every test binary reached libtest's summary, and every
-    test in it passed."""
+    """The unit tests (unit-tests.sh's OUT/unit/result.jsonl): each crate's cargo ran test binaries and failed only
+    through failing tests, every test binary reached libtest's summary, and every test in it passed."""
     path = out / 'unit/result.jsonl'
     rows = [json.loads(l) for l in path.read_text().splitlines()] if path.is_file() else []
-    if not rows:
-        failures.append(('unit', '', 'no test binary ran (see unit/unit.log)'))
+    crates = [r for r in rows if 'exit' in r]
+    if not crates:
+        failures.append(('unit', '', 'no crate ran (see unit/)'))
+    for c in crates:
+        name = c['crate'].rsplit('/', 1)[-1]
+        failing = any(r['failedTests'] or not r['completed'] for r in rows if r.get('crate') == c['crate'] and 'binary' in r)
+        if c['binaries'] == 0:
+            failures.append(('unit', c['crate'], f"ran no test binary, cargo exited {c['exit']} (see unit/unit-{name}.log)"))
+        elif c['exit'] != 0 and not failing:
+            failures.append(('unit', c['crate'], f"cargo exited {c['exit']} with no failing test (see unit/unit-{name}.log)"))
     for r in rows:
+        if 'binary' not in r:
+            continue
+        log = f"unit/unit-{r['crate'].rsplit('/', 1)[-1]}.log"
         if not r['completed']:
             failures.append(('unit', r['binary'], f"exited after {r['passed']} passing tests without its test summary: "
-                             f"{first_line(r['detail']) or 'no exit status'} (see unit/unit.log)"))
+                             f"{first_line(r['detail']) or 'no exit status'} (see {log})"))
         for t in r['failedTests']:
-            failures.append(('unit', t, f"failed in {r['binary']} (see unit/unit.log)"))
+            failures.append(('unit', t, f"failed in {r['binary']} (see {log})"))
 
 
 def ignored(out, failures):
@@ -208,7 +219,9 @@ MEASUREMENTS = {'memory-milestone', 'memory-milestone-user', 'heartbeat-lanes'}
 # increase over the previous night's that fails the nightly, in percent: the peak's anonymous memory and the process
 # tree's Pss at it by 5%, the cold build's wall time by 10%, in units of the VM's speed at the time (run.sh's
 # calibrationSeconds, their mean): a slower VM or a busier host is not a slower build. A wall time is judged only
-# against a night that has a calibration too.
+# against a night that has a calibration too, and every measure only against a night on the same Mathlib pin and Lean
+# version (a cutover's first night has none). Above all, the peak's anonymous memory and the Pss at it are at most
+# stock's for the same pin, Lean version and shape (the median of stock's runs, memory-milestone/stock/PIN-LEAN[-user]).
 MILESTONE = ('memory-milestone', 'memory-milestone-user')
 MILESTONE_LIMITS = {'peakCgroup': ('anon', 5), 'peakPss': ('pss', 5), 'wallSeconds': ('wall', 10)}
 
@@ -233,21 +246,47 @@ def milestone_regressions(before, after):
     return found
 
 
-def previous_milestone(out, name):
-    """(directory, result) of the newest nightly before OUT (beside it, by name) whose milestone shard NAME passed."""
+def lean_version(revision):
+    """The Lean version leap's REVISION targets (elab/lean-meta/lean-toolchain)."""
+    toolchain = subprocess.run(['git', '-C', str(Path(__file__).resolve().parents[2]), 'show', f'{revision}:elab/lean-meta/lean-toolchain'],
+                               capture_output=True, text=True).stdout.strip()
+    return toolchain.removeprefix('leanprover/lean4:v')
+
+
+def previous_milestone(out, name, result):
+    """(directory, result) of the newest nightly before OUT (beside it, by name) whose milestone shard NAME passed on
+    RESULT's Mathlib pin and Lean version."""
+    lean = lean_version(result['revision'])
     for d in sorted((d for d in out.parent.iterdir() if d.name < out.name), reverse=True):
         r = json.loads((d / name / 'result.json').read_text()) if (d / name / 'result.json').is_file() else None
-        if r and r.get('exit') == 0:
+        if r and r.get('exit') == 0 and r.get('mathlib') == result['mathlib'] and lean_version(r['revision']) == lean:
             return d, r
     return None
 
 
+def stock_milestone(result):
+    """{measure: (stock's median, runs)} of stock's runs for RESULT's Mathlib pin, Lean version and shape."""
+    suffix = '' if result['shape'] == 'root' else f'-{result["shape"]}'
+    d = Path.home() / f'code/leap-scratch/memory-milestone/stock/{result["mathlib"][:12]}-{lean_version(result["revision"])}{suffix}'
+    runs = [json.loads(p.read_text()) for p in d.glob('*/result.json')]
+    runs = [r for r in runs if r.get('exit') == 0]
+    return {k: (statistics.median(r[k] for r in runs), len(runs)) for k in ('peakCgroup', 'peakPss')} if runs else {}
+
+
 def milestone(out, name, failures):
-    """The memory milestone's shard NAME against the previous night's: each measure beyond its limit fails the nightly."""
+    """The memory milestone's shard NAME: its peak memory at most stock's (a hard gate), and against the previous
+    night's on the same pin and Lean version, each measure beyond its limit fails the nightly."""
     path = out / name / 'result.json'
     result = json.loads(path.read_text()) if path.is_file() else None
-    previous = previous_milestone(out, name)
-    if not result or result.get('exit') != 0 or not previous:
+    if not result or result.get('exit') != 0:
+        return
+    for key, (median, n) in stock_milestone(result).items():
+        if result.get(key) and result[key] > median:
+            label = MILESTONE_LIMITS[key][0]
+            failures.append((name, f'{label} over stock', f'{label} {result[key] / 2**30:.2f} GiB, over stock\'s '
+                             f'{median / 2**30:.2f} GiB (median of {n} runs on the same pin and Lean version)'))
+    previous = previous_milestone(out, name, result)
+    if not previous:
         return
     for label, text in milestone_regressions(previous[1], result).items():
         failures.append((name, label, f'{text} against {previous[0].name}'))
@@ -295,6 +334,24 @@ def rerun(out, part, items):
     sys.exit(0 if not failures else 1)
 
 
+# A shard's phases that fail through the runner (stateless-run.sh's meta-NAME.json phase), not through the candidate:
+# its VM, the checkout's sync, the data pull, the native link, a connection dropped under the command, the copy-back.
+RUNNER_PHASES = {'vm', 'sync', 'data', 'native', 'command-connection', 'copy-back'}
+# The verdict's parts each shard's results make: a shard that failed through the runner takes its parts' failures along.
+SHARD_PARTS = {'core-tests': {'core', 'tests', 'unit'}, 'checks': {'stock-olean', 'checkpoints', 'lsp'}}
+
+
+def runner_shards(out, shards):
+    """{shard name: phase} of the shards that failed in a runner phase."""
+    failed = {}
+    for name, status, *_ in shards:
+        meta = out / f'meta-{name}.json'
+        phase = json.loads(meta.read_text()).get('phase') if meta.is_file() else None
+        if status != '0' and phase in RUNNER_PHASES:
+            failed[name] = phase
+    return failed
+
+
 def main():
     if sys.argv[1] == '--rerun':
         rerun(Path(sys.argv[2]), sys.argv[3], sys.argv[4:])
@@ -317,9 +374,11 @@ def main():
     # The measurement shards (the memory milestone's builds, the heartbeat report's one-lane build) are reported, not
     # judged: one that did not finish is named in the verdict without failing it.
     measured = [(name, status) for name, status, *_ in shards if name in MEASUREMENTS and status != '0']
+    runner = runner_shards(out, shards)
     for name, status, *_ in shards:
         if status != '0' and name not in MEASUREMENTS:
-            failures.append((name, '', f'the shard exited {status} (see {name}.log)'))
+            why = f' in its {runner[name]} step, through the runner' if name in runner else ''
+            failures.append((name, '', f'the shard exited {status}{why} (see {name}.log)'))
         if name.startswith('mathlib'):
             cold(out, name, failures)
         if name in MILESTONE:
@@ -336,11 +395,15 @@ def main():
         stock_olean(out, failures)
         checkpoints(out, failures)
         lsp(out, failures)
+    runner_parts = set(runner) | {p for n in runner for p in SHARD_PARTS.get(n, ())}
+    kind = lambda part: 'runner' if part in runner_parts or part == 'gate' else 'candidate'
     verdict = {'pass': not failures, 'revision': (out / 'revision').read_text().strip(),
-               'failures': [{'part': p, 'item': i, 'first': f} for p, i, f in failures]}
+               'failures': [{'part': p, 'item': i, 'first': f, 'class': kind(p)} for p, i, f in failures]}
     (out / 'verdict.json').write_text(json.dumps(verdict, indent=1) + '\n')
-    lines = [f"gate {'PASSES' if not failures else 'FAILS'} at {verdict['revision'][:12]}: {len(failures)} failures"]
-    lines += [f'  {p} {i}: {f}' for p, i, f in failures]
+    through = sum(kind(p) == 'runner' for p, *_ in failures)
+    lines = [f"gate {'PASSES' if not failures else 'FAILS'} at {verdict['revision'][:12]}: {len(failures)} failures"
+             + (f', {through} of them through the runner (not the candidate; infra is told)' if through else '')]
+    lines += [f"  {'runner: ' if kind(p) == 'runner' else ''}{p} {i}: {f}" for p, i, f in failures]
     lines += [f'measurement {name} exited {status} (see {name}.log); not part of the verdict' for name, status in measured]
     commands = reruns(failures)
     if commands:
@@ -348,7 +411,8 @@ def main():
         lines += [f'  {c}' for c in commands]
     (out / 'verdict.txt').write_text('\n'.join(lines) + '\n')
     print('\n'.join(lines[:60]))
-    sys.exit(0 if not failures else 1)
+    # 0: passes; 1: the candidate fails; 3: only the runner failed.
+    sys.exit(0 if not failures else 1 if through < len(failures) else 3)
 
 
 if __name__ == '__main__':

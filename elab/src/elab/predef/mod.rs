@@ -295,6 +295,14 @@ impl<C: Core> Elab<C> {
                 };
                 if result.is_some() { out = result; }
             }
+            // Each clique enables its realizations before the next clique in the block elaborates
+            // (`addPreDefinitions` runs cliques in order), so later cliques can realize constants
+            // (such as `congr_simp`) for earlier cliques.
+            for action in &group.realizations {
+                if let Enable(name) = *action {
+                    self.enable_realization_context(name);
+                }
+            }
             group.compile_end = self.compile_queue.len();
             groups.push(group);
         }
@@ -592,7 +600,9 @@ impl<C: Core> Elab<C> {
                     "reducible" | "semireducible" | "instance_reducible" | "implicit_reducible")
             });
             if p.kind != DeclKind::Theorem && !overridden {
+                let red_before = self.m.info().red.version();
                 let prev = self.m.info_mut().red.insert(p.name, crate::info::Red::Irreducible);
+                self.m.note_aux_reducibility(p.name, red_before);
                 self.note_aux_registration(super::decl::AuxRestore::Red(p.name, prev));
             }
         }

@@ -26,8 +26,8 @@ echo "$sha" > "$out/revision"
 # listed in OUT/incomplete.txt, and its partial results never reach OUT.
 # The parts, longest first: the lanes take them from one queue as their VMs come free (next_part), so that the long ones
 # start early and no lane idles while another has parts left.
-order=(selfhost fixtures rc-check perf-compstark rc-check-interp files-compstark files-comppoly perf-comppoly files-aeneas
-  perf-aeneas heap-check interp leap-build)
+order=(selfhost fixtures rc-check files-strata perf-compstark rc-check-interp files-compstark files-comppoly perf-comppoly
+  files-aeneas files-veil perf-aeneas heap-check interp leap-build)
 lanes=(0 1)
 perf_tree=/home/agent/validate/performance
 # The parts' lane counts are lib.sh's part_lanes.
@@ -51,7 +51,7 @@ up() {
   native_objects_get "$id" >> "$out/vm-$id.log" 2>&1 || return 1
   vm_ssh "$id" "touch /home/agent/validate/.native-marker" || return 1
   # The parts script and its memory sampler are the lane's, so any commit can be validated.
-  vm_rsync "$id" "$repo/bench/validate-part.sh" "$repo/bench/validate-builds.sh" "$repo/bench/project-set.sh" "$repo/bench/leap-toolchain.sh" "$repo/bench/cgroup-anon-peak.py" "$repo/bench/stock-wall.py" "$repo/bench/cpu-id.sh" "$id:/home/agent/validate/" || return 1
+  vm_rsync "$id" "$repo/bench/validate-part.sh" "$repo/bench/validate-builds.sh" "$repo/bench/project-set.sh" "$repo/bench/leap-toolchain.sh" "$repo/bench/cgroup-anon-peak.py" "$repo/bench/stock-wall.py" "$repo/bench/window.py" "$repo/bench/cpu-id.sh" "$repo/bench/stock-deps.sh" "$id:/home/agent/validate/" || return 1
 }
 
 # Stock's wall time for a full build of each project, the baseline of the files parts' wall times, changes only with
@@ -59,7 +59,8 @@ up() {
 # (cpu-id.sh) and VM type (a files part with STOCK_WALL=1, on the VM it runs on) and kept in $stock_store/MACHINE/P.json.
 stock_store=$HOME/code/leap-scratch/stock-wall
 declare -A stock_project=([comppoly]=$HOME/code/leap-scratch/projects/CompPoly [compstark]=$HOME/code/leap-scratch/projects/CompStark
-  [aeneas]=$HOME/code/leap-scratch/aeneas-lib/backends/lean)
+  [aeneas]=$HOME/code/leap-scratch/aeneas-lib/backends/lean [strata]=$HOME/code/leap-scratch/projects/Strata
+  [veil]=$HOME/code/leap-scratch/projects/veil)
 stock_key() { cat "${stock_project[$1]}/lean-toolchain" "${stock_project[$1]}/lake-manifest.json" "$repo/bench/stock-wall.py" | sha256sum | cut -c1-16; }
 # machine ID: VM ID's CPU (cpu-id.sh) and type, as a directory name.
 machine() {
@@ -116,14 +117,14 @@ lane() {
   if [ "$i" = 0 ]; then
     touch "$products/building"
     # The build's target shapes the binary's instructions; its processor does not.
-    echo "target $(grep -o 'target-cpu=[a-z0-9-]*' "$repo/bench/remote/validate-build.sh" | head -1)" >> "$out/cpus.txt"
+    echo "target $(grep -o 'target-cpu=[a-z0-9-]*' "$repo/bench/measure-build.sh" | head -1)" >> "$out/cpus.txt"
     # Lean code runs from native code (leap-elab's default), which shapes the instructions too.
     echo "native on" >> "$out/cpus.txt"
     echo "performance-suite $perf_suite" >> "$out/cpus.txt"
     # One build, the measured one (the measure profile, without profile-guided passes), for every part: the binary the
     # performance parts measure is the one the others run.
     status=0
-    vm_ssh_for 2400 "$id" "bash -s -- $tree" < "$repo/bench/remote/validate-build.sh" > "$out/build.log" 2>&1 || status=$?
+    vm_ssh_for 2400 "$id" "bash -s -- $tree $tree/elab/target/performance" < "$repo/bench/measure-build.sh" > "$out/build.log" 2>&1 || status=$?
     # The build's own end, which its steps' lines do not show when the connection or the time limit ended it.
     case $status in 124) why=" (timed out)" ;; 255) why=" (the connection to $id was lost)" ;; *) why= ;; esac
     echo "build: exit $status$why" >> "$out/build.log"
@@ -306,6 +307,8 @@ run_part() {
   # past 30 is stuck, and holding the run for it delays every result.
   [ "$part" != fixtures ] || limit=5400
   [ "$part" != selfhost ] || limit=1800
+  # Strata's and Veil's parts build stock's project first on a VM that lacks it, and Strata's stock reference is long.
+  case $part in files-strata|files-veil) limit=5400 ;; esac
   lanes=$(part_lanes "$part")
   if [[ $part = files-* ]] && m=$(machine "$id") &&
     [ "$(jq -r .key "$stock_store/$m/${part#files-}.json" 2>/dev/null)" != "$(stock_key "${part#files-}")" ]; then

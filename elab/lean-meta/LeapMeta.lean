@@ -671,7 +671,7 @@ inductive NativeMsg where
   | inlineExprTrailing (e : Expr)
   | level (l : Level)
   | exprList (es : Array Expr)
-  | exprDiff (before : String) (lhs : Expr) (between : String) (rhs : Expr)
+  | exprDiff (before : String) (lhs : Expr) (between : String) (rhs : Expr) (disableSmartUnfolding : Bool)
   | levelList (ls : Array Level)
   | universeConstraint (entry : Meta.PostponedEntry) (stuck : Bool)
 
@@ -713,9 +713,13 @@ partial def NativeMsg.toMessageData : NativeMsg → MetaM MessageData
   | .inlineExprTrailing e => pure (Lean.inlineExprTrailing e)
   | .level l => pure (.ofLevel l)
   | .exprList es => pure (Lean.toMessageData es.toList)
-  | .exprDiff before lhs between rhs =>
-    pure <| MessageData.ofLazyM (es := #[lhs, rhs]) do
-      let (lhs, rhs) ← addPPExplicitToExposeDiff lhs rhs
+  | .exprDiff before lhs between rhs disableSmartUnfolding => do
+    let config ← getConfig
+    pure <| MessageData.ofLazyM (es := #[lhs, rhs]) <| withConfig (fun _ => config) do
+      let (lhs, rhs) ← if disableSmartUnfolding then
+        withOptions (smartUnfolding.set · false) <| addPPExplicitToExposeDiff lhs rhs
+      else
+        addPPExplicitToExposeDiff lhs rhs
       return m!"{before}{indentExpr lhs}{between}{indentExpr rhs}"
   | .levelList ls => pure (Lean.toMessageData ls.toList)
   | .universeConstraint entry stuck =>
@@ -1075,7 +1079,6 @@ def FrameSpec.coreContext (s : FrameSpec) : IO Core.Context := do
     fileName, fileMap, options := fo.options, currNamespace := s.currNamespace, openDecls := s.openDecls,
     maxRecDepth := s.maxRecDepth?.getD fo.maxRecDepth, currRecDepth := s.recDepth, ref := s.ref, maxHeartbeats := fo.maxHeartbeats,
     initHeartbeats, quotContext := s.mainModule, currMacroScope := s.currMacroScope,
-    diag := diagnostics.get fo.options,
     suppressElabErrors := ← suppressElabErrors }
   return ctx
 
@@ -1526,7 +1529,7 @@ def throwApplyUnification (subject : Nat) (hasConclusion : Bool) (goal term type
     | 0 => none
     | 1 => some m!"`{term}`"
     | _ => some m!"'{.ofConstName term.constName!}'"
-  Lean.Meta.throwApplyError goal.mvarId! type (if hasConclusion then some conclusion else none) target term?
+  Lean.Meta.throwApplyError goal.mvarId! type (if hasConclusion then some conclusion else none) target term? false
 
 def throwReflAssigned (goal : Expr) : MetaM Unit := goal.mvarId!.checkNotAssigned `refl
 
@@ -1540,8 +1543,9 @@ def throwRflExpectedRelation (goal : Expr) : MetaM Unit :=
   throwTacticEx `rfl goal.mvarId! <| m!"Expected the goal to be a binary relation"
     ++ MessageData.hint' m!"Reflexivity tactics can only be used on goals of the form `x ~ x` or `R x x`"
 
-def throwRflMismatch (goal lhs rhs : Expr) : MetaM Unit :=
-  throwTacticEx `rfl goal.mvarId! <| MessageData.ofLazyM (es := #[lhs, rhs]) do
+def throwRflMismatch (goal lhs rhs : Expr) : MetaM Unit := do
+  let config ← getConfig
+  throwTacticEx `rfl goal.mvarId! <| MessageData.ofLazyM (es := #[lhs, rhs]) <| withConfig (fun _ => config) do
     let (lhs, rhs) ← addPPExplicitToExposeDiff lhs rhs
     return m!"The left-hand side{indentExpr lhs}\nis not definitionally equal to the right-hand side{indentExpr rhs}"
 
@@ -2264,7 +2268,6 @@ def FrameSpec.command (s : FrameSpec) : IO (Command.Context × Command.State) :=
     messages := ← currentMessages
     snapshotTasks := ← currentSnapshotTasks
     prevLinterStates := ← frontendLinterStates.get
-    codeQualityEntryTasks := ← frontendCodeQualityEntryTasks.get
     scopes := mkScope s.scopeHeader opts s.currNamespace s.openDecls s.levelNames s.varDecls s.varUIds s.includedVars s.omittedVars
       s.isNoncomputableSection s.isPublic s.isMetaSection s.expose :: s.outerScopes
     nextMacroScope := s.nextMacroScope, ngen := { namePrefix := s.namePrefix, idx := s.ngenIdx }, auxDeclNGen := ← auxDeclNGen }
@@ -2308,7 +2311,6 @@ def runCommand (s : FrameSpec) (cmd : Command.CommandElab) (stx : Syntax) :
     commitMessages initial st.messages
     commitSnapshotTasks initialTasks st.snapshotTasks
     frontendLinterStates.set st.prevLinterStates
-    frontendCodeQualityEntryTasks.set st.codeQualityEntryTasks
     -- The scopes the command leaves, when it changed them (`modifyScope`, scope commands it ran).
     let scopes := if sameScopes st.scopes scopes0 then none else some st.scopes
     return some (st.env, st.nextMacroScope, st.infoState.trees.toArray.map (·.substitute st.infoState.assignment), scopes)
@@ -2353,8 +2355,11 @@ private unsafe def instanceLeafChanges (keys : Array DiscrTree.Key)
   if let (some before, some after) := (before, after) then
     if ptrAddrUnsafe before == ptrAddrUnsafe after then return changes
   let empty : DiscrTree.Trie InstanceEntry := .node #[] #[]
-  let .node oldValues oldChildren := before.getD empty
-  let .node values children := after.getD empty
+  let unpack : DiscrTree.Trie InstanceEntry → Array InstanceEntry × Array (DiscrTree.Key × DiscrTree.Trie InstanceEntry)
+    | .node vs cs => (vs, cs)
+    | .chain k c => (#[], #[(k, c)])
+  let (oldValues, oldChildren) := unpack (before.getD empty)
+  let (values, children) := unpack (after.getD empty)
   let mut changes := changes
   if (!oldValues.isEmpty || !values.isEmpty) && ptrAddrUnsafe oldValues != ptrAddrUnsafe values then
     changes := changes.push (keys.map keyToString, values.filterMap fun entry => do
@@ -2510,31 +2515,15 @@ def attributeUseError (env : Environment) (name : Name) : Option String := Id.ru
 def attributeApplicationTime (env : Environment) (n : Name) : IO AttributeApplicationTime :=
   return (getAttributeImpl env n).toOption.map (·.applicationTime) |>.getD .afterTypeChecking
 
-/-- Apply pending scope operations to a scoped extension's stack in one environment update. -/
+/-- Apply pending scope operations to a scoped extension's stack, preserving 4.36 scope-change and write-log tracking. -/
 def scopeOps (env : Environment) (ext : ScopedEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState)
     (ops : Array (Nat × Name × Nat)) : Environment :=
-  ext.ext.modifyState (asyncMode := .local) env fun s =>
-    let stateStack := ops.foldl (init := s.stateStack) fun stack (op, ns, depth) =>
-      match stack with
-      | [] => []
-      | top :: rest =>
-        match op with
-        | 0 => { top with delimitsLocal := true } :: stack
-        | 1 => if rest.isEmpty then stack else rest
-        | 2 =>
-          if top.activeScopes.contains ns then stack
-          else
-            let state := match s.scopedEntries.map.find? ns with
-              | some entries => entries.foldl ext.descr.addEntry top.state
-              | none => top.state
-            { top with state, activeScopes := top.activeScopes.insert ns } :: rest
-        | _ => nonDelimiting depth stack
-    { s with stateStack }
-where
-  nonDelimiting : Nat → List (ScopedEnvExtension.State EnvExtensionState) → List (ScopedEnvExtension.State EnvExtensionState)
-    | 0, stack => stack
-    | _, [] => []
-    | n + 1, top :: rest => { top with delimitsLocal := false } :: nonDelimiting n rest
+  ops.foldl (init := env) fun env (op, ns, depth) =>
+    match op with
+    | 0 => ext.pushScope env
+    | 1 => ext.popScope env
+    | 2 => ext.activateScoped env ns
+    | _ => ext.setDelimitsLocal env depth
 
 /-- Parser-category membership in the environment of a pre-parsed declaration. -/
 def parserCategoryContains (env : Environment) (category kind : Name) : Bool :=
@@ -3132,7 +3121,7 @@ predefinition), its clique, packed non-recursive definition, fixed parameters an
 partial, 1 coinductive, 2 inductive), used by its equations and (co)induction principles. -/
 unsafe def partialFixpointEntries (n : Name) (levelParams : Array Name) (type value : Expr) (declNames : Array Name)
     (declNameNonRec : Name) (kinds : Array Nat) (numFixed : Nat) (perms : Array FixedParamPerm)
-    (revDeps : Array (Array (Array Nat))) : IO (Array RecordEntry) := do
+    (revDeps : Array (Array (Array Nat))) (fixEq? : Option Name) : IO (Array RecordEntry) := do
   let kind : Nat → PartialFixpointType
     | 0 => .partialFixpoint
     | 1 => .coinductiveFixpoint
@@ -3143,6 +3132,7 @@ unsafe def partialFixpointEntries (n : Name) (levelParams : Array Name) (type va
     type, value, declNames, declNameNonRec
     fixedParamPerms := { numFixed, perms, revDeps }
     fixpointType := kinds.map kind
+    fixEq?
   }
   return #[recordEntry PartialFixpoint.eqnInfoExt.name (n, info)]
 
@@ -3700,6 +3690,7 @@ unsafe def unificationHintScopeViews (env₀ env : Environment) : Array (Nat × 
 partial def simpTrieValues (names₀ : PHashSet Origin) (t : DiscrTree.Trie SimpTheorem) (out : Array SimpTheorem) :
     Array SimpTheorem :=
   match t with
+  | .chain _ c => simpTrieValues names₀ c out
   | .node vs cs =>
     let out := vs.foldl (fun out v => if names₀.contains v.origin then out else out.push v) out
     cs.foldl (fun out (_, c) => simpTrieValues names₀ c out) out
@@ -3708,13 +3699,16 @@ partial def simpTrieValues (names₀ : PHashSet Origin) (t : DiscrTree.Trie Simp
 unsafe def simpTrieAdded (names₀ : PHashSet Origin) (t₀ t : DiscrTree.Trie SimpTheorem) (out : Array SimpTheorem) :
     Array SimpTheorem :=
   if ptrAddrUnsafe t₀ == ptrAddrUnsafe t then out else
-  match t₀, t with
-  | .node _ cs₀, .node vs cs =>
-    let out := vs.foldl (fun out v => if names₀.contains v.origin then out else out.push v) out
-    cs.foldl (init := out) fun out (k, c) =>
-      match cs₀.binSearch (k, default) (fun a b => a.1 < b.1) with
-      | some (_, c₀) => simpTrieAdded names₀ c₀ c out
-      | none => simpTrieValues names₀ c out
+  let unpack : DiscrTree.Trie SimpTheorem → Array SimpTheorem × Array (DiscrTree.Key × DiscrTree.Trie SimpTheorem)
+    | .node vs cs => (vs, cs)
+    | .chain k c => (#[], #[(k, c)])
+  let (_, cs₀) := unpack t₀
+  let (vs, cs) := unpack t
+  let out := vs.foldl (fun out v => if names₀.contains v.origin then out else out.push v) out
+  cs.foldl (init := out) fun out (k, c) =>
+    match cs₀.binSearch (k, default) (fun a b => a.1 < b.1) with
+    | some (_, c₀) => simpTrieAdded names₀ c₀ c out
+    | none => simpTrieValues names₀ c out
 
 /-- `simpTrieValues names₀` of each root trie of `n`, the root node of a discrimination tree whose earlier version has
 root tries `root₀` (sharing `n₀`'s nodes), visiting only the nodes `n` does not share with `n₀`, in `foldlM`'s order. -/
@@ -4516,6 +4510,9 @@ def coeExpansionInfo (stx : Syntax) (decls : Array Name) : Elab.Info :=
 def unusedSimpArgsInfo (stx : Syntax) (mask : Array Bool) : Elab.Info :=
   .ofCustomInfo { stx, value := .mk ({ mask } : Tactic.UnusedSimpArgsInfo) }
 
+def choiceResolutionInfo (stx : Syntax) (chosenAltIdx : Nat) : Elab.Info :=
+  .ofChoiceResolutionInfo { stx, chosenAltIdx }
+
 /-- The command context of a native elaboration's trees, in the build's file. -/
 def commandCtx (env : Environment) (mctx : MetavarContext) (options : Options) (currNamespace : Name)
     (openDecls : List OpenDecl) (namePrefix : Name) : IO Elab.PartialContextInfo := do
@@ -4613,7 +4610,7 @@ def freezeInfo (m : Option MetavarContext) : Elab.Info → Elab.Info
   | .ofDelabTermInfo i => .ofDelabTermInfo { i with
       toTermInfo := freezeTermInfo m i.toTermInfo, mkDocString? := freezeObject i.mkDocString? }
   | i@(.ofCommandInfo _) | i@(.ofOptionInfo _) | i@(.ofErrorNameInfo _) | i@(.ofFieldRedeclInfo _)
-  | i@(.ofChoiceInfo _) | i@(.ofDocInfo _) | i@(.ofDocElabInfo _) => i
+  | i@(.ofChoiceInfo _) | i@(.ofChoiceResolutionInfo _) | i@(.ofDocInfo _) | i@(.ofDocElabInfo _) => i
 
 def freezePartialContext (m : Option MetavarContext) : Elab.PartialContextInfo → Elab.PartialContextInfo
   | .commandCtx c => .commandCtx { c with mctx := frozenMCtx c.mctx }
@@ -4663,14 +4660,18 @@ def runFrontendLinters (s : FrameSpec) (stx : Syntax) (trees : Array InfoTree) :
     -- The guard elaborator runs its own top-level command and collects its linter messages.
     let linted ← if (stx.find? (·.isOfKind ``Lean.guardMsgsCmd)).isSome then pure linted else do
       try
-        Command.runLintersAsync stx (← frontendLintCommands.get)
+        Command.runLintersAsync stx
         Command.runStatefulLintersAsync stx
+        if Parser.isTerminalCommand stx then
+          Command.runModuleLintersAsync (← frontendLintCommands.get)
         getInfoState
       finally
         modifyInfoState fun _ => old
-    -- `runFrontend`: once the last command's linters ran, the entries they captured go into the module's environment.
+    -- `runFrontend`: accumulate per-command capture tasks without leaking them into the next command's state,
+    -- then merge them into the module's environment at end of file.
+    frontendCodeQualityEntryTasks.modify (· ++ (← get).codeQualityEntryTasks)
     if Parser.isTerminalCommand stx then
-      for task in (← get).codeQualityEntryTasks do
+      for task in ← frontendCodeQualityEntryTasks.get do
         modifyEnv fun env => Linter.codeQualityLogExt.modifyState env (· ++ task.get)
     -- `Language.Lean`'s report of the command's info tree under `trace.Elab.info`, after its messages, once the
     -- linters' trees are in it.
@@ -4813,18 +4814,27 @@ private def usesExpr (acc : Uses) : IR.Expr → Uses
   | .reset _ x | .proj _ x | .uproj _ x | .sproj _ _ x | .box _ x | .unbox x | .isShared x => useVar acc x
   | .lit _ => acc
 
-/-- The variables used outside ownership instructions, in first-use order. -/
-private partial def usesBody (acc : Uses) : FnBody → Uses
-  | .vdecl _ _ e b => usesBody (usesExpr acc e) b
-  | .jdecl _ _ v b => usesBody (usesBody acc v) b
-  | .set x _ y b => usesBody (useArg (useVar acc x) y) b
-  | .setTag x _ b => usesBody (useVar acc x) b
-  | .inc _ _ _ _ b | .dec _ _ _ _ b | .del _ b => usesBody acc b
-  | .uset x _ y b | .sset x _ _ y _ b => usesBody (useVar (useVar acc x) y) b
+private abbrev RcOnlySlots := Std.HashMap JoinPointId (Array Bool)
+
+/-- The variables used outside ownership instructions (and outside ownership-only join-point
+argument slots listed in `rcOnly`), in first-use order. -/
+private partial def usesBody (acc : Uses) (b : FnBody) (rcOnly : RcOnlySlots := {}) : Uses :=
+  match b with
+  | .vdecl _ _ e b => usesBody (usesExpr acc e) b rcOnly
+  | .jdecl _ _ v b => usesBody (usesBody acc v rcOnly) b rcOnly
+  | .set x _ y b => usesBody (useArg (useVar acc x) y) b rcOnly
+  | .setTag x _ b => usesBody (useVar acc x) b rcOnly
+  | .inc _ _ _ _ b | .dec _ _ _ _ b | .del _ b => usesBody acc b rcOnly
+  | .uset x _ y b | .sset x _ _ y _ b => usesBody (useVar (useVar acc x) y) b rcOnly
   | .case _ x _ cs => cs.foldl (init := useVar acc x) fun acc c => match c with
-    | .ctor _ b | .default b => usesBody acc b
+    | .ctor _ b | .default b => usesBody acc b rcOnly
   | .ret a => useArg acc a
-  | .jmp _ ys => ys.foldl useArg acc
+  | .jmp j ys =>
+    match rcOnly[j]? with
+    | some mask =>
+      (Array.range ys.size).foldl (init := acc) fun acc i =>
+        if mask.getD i false then acc else useArg acc ys[i]!
+    | none => ys.foldl useArg acc
   | .unreachable => acc
 
 private inductive OwnershipKind where
@@ -4859,21 +4869,25 @@ where
 section
 attribute [local instance] lexOrd
 
-private def paramOrder (xs : Array Param) (v : FnBody) : Array Nat :=
-  let uses := usesBody {} v
+private def paramOrder (rcOnly : RcOnlySlots) (xs : Array Param) (v : FnBody) : Array Nat × Array Bool :=
+  let uses := usesBody {} v rcOnly
   let indices := Array.range xs.size
-  if xs.all (fun p => uses.contains p.x.idx) then
-    indices.qsort fun i j => uses[xs[i]!.x.idx]! < uses[xs[j]!.x.idx]!
-  else
-    let rcParams : Std.HashSet Nat := xs.foldl (init := {}) fun acc p =>
-      if uses.contains p.x.idx then acc else acc.insert p.x.idx
-    let refs := ((rcUses rcParams.contains v).run (0, {})).2.2
-    let used := indices.filter fun i => uses.contains xs[i]!.x.idx || refs.contains xs[i]!.x.idx
-    let keys := xs.map fun p =>
-      match uses[p.x.idx]? with
-      | some first => (first, 0, false, [])
-      | none => (uses.size, p.ty.ctorIdx, p.borrow, refs[p.x.idx]?.getD [])
-    used.qsort fun i j => compare keys[i]! keys[j]! == .lt
+  let order :=
+    if xs.all (fun p => uses.contains p.x.idx) then
+      indices.qsort fun i j => uses[xs[i]!.x.idx]! < uses[xs[j]!.x.idx]!
+    else
+      let rawUses := if rcOnly.isEmpty then uses else usesBody {} v {}
+      let rcParams : Std.HashSet Nat := xs.foldl (init := {}) fun acc p =>
+        if uses.contains p.x.idx then acc else acc.insert p.x.idx
+      let refs := ((rcUses rcParams.contains v).run (0, {})).2.2
+      let used := indices.filter fun i => rawUses.contains xs[i]!.x.idx || refs.contains xs[i]!.x.idx
+      let keys := xs.map fun p =>
+        match uses[p.x.idx]? with
+        | some first => (first, 0, false, [])
+        | none => (uses.size, p.ty.ctorIdx, p.borrow, refs[p.x.idx]?.getD [])
+      used.qsort fun i j => compare keys[i]! keys[j]! == .lt
+  let mask := order.map fun i => !uses.contains xs[i]!.x.idx
+  (order, mask)
 
 end
 
@@ -4970,34 +4984,36 @@ private def normalizeJumpPreparation (ops : Array JumpPreparation) (before after
   return result ++ (orderJumpInputs before after casts).map JumpPreparation.cast
 
 /-- Apply the chosen order to a join point's parameters and all the jumps in its scope. -/
-private partial def canonBody (orderFor : JoinPointId → Array Param → FnBody → Option (Array Nat))
-    (perms : Std.HashMap JoinPointId (Array Nat)) : FnBody → FnBody
+private partial def canonBody (orderFor : RcOnlySlots → JoinPointId → Array Param → FnBody → Option (Array Nat × Array Bool))
+    (perms : Std.HashMap JoinPointId (Array Nat)) (rcOnly : RcOnlySlots := {}) : FnBody → FnBody
   | .jdecl j xs v b =>
-    let v := canonBody orderFor perms v
-    match orderFor j xs v with
-    | some order => .jdecl j (order.map (xs[·]!)) v (canonBody orderFor (perms.insert j order) b)
-    | none => .jdecl j xs v (canonBody orderFor perms b)
+    let v := canonBody orderFor perms rcOnly v
+    match orderFor rcOnly j xs v with
+    | some (order, mask) =>
+      let rcOnly' := if mask.any id then rcOnly.insert j mask else rcOnly
+      .jdecl j (order.map (xs[·]!)) v (canonBody orderFor (perms.insert j order) rcOnly' b)
+    | none => .jdecl j xs v (canonBody orderFor perms rcOnly b)
   | .jmp j ys => match perms[j]? with
     | some order => .jmp j (order.map (ys[·]!))
     | none => .jmp j ys
   | b@(.vdecl _ _ (.unbox _) _) =>
     let (ops, rest) := takeJumpPreparation b
-    let tail := canonBody orderFor perms rest
+    let tail := canonBody orderFor perms rcOnly rest
     let ops := match rest, tail with
       | .jmp _ before, .jmp _ after => normalizeJumpPreparation ops before after
       | _, _ => ops
     ops.foldr JumpPreparation.attach tail
-  | .vdecl x t e b => .vdecl x t e (canonBody orderFor perms b)
-  | .set x i y b => .set x i y (canonBody orderFor perms b)
-  | .setTag x i b => .setTag x i (canonBody orderFor perms b)
-  | .uset x i y b => .uset x i y (canonBody orderFor perms b)
-  | .sset x i o y t b => .sset x i o y t (canonBody orderFor perms b)
-  | .inc x n c p b => .inc x n c p (canonBody orderFor perms b)
-  | .dec x n c p b => .dec x n c p (canonBody orderFor perms b)
-  | .del x b => .del x (canonBody orderFor perms b)
+  | .vdecl x t e b => .vdecl x t e (canonBody orderFor perms rcOnly b)
+  | .set x i y b => .set x i y (canonBody orderFor perms rcOnly b)
+  | .setTag x i b => .setTag x i (canonBody orderFor perms rcOnly b)
+  | .uset x i y b => .uset x i y (canonBody orderFor perms rcOnly b)
+  | .sset x i o y t b => .sset x i o y t (canonBody orderFor perms rcOnly b)
+  | .inc x n c p b => .inc x n c p (canonBody orderFor perms rcOnly b)
+  | .dec x n c p b => .dec x n c p (canonBody orderFor perms rcOnly b)
+  | .del x b => .del x (canonBody orderFor perms rcOnly b)
   | .case tid x t cs => .case tid x t (cs.map fun c => match c with
-    | .ctor i b => .ctor i (canonBody orderFor perms b)
-    | .default b => .default (canonBody orderFor perms b))
+    | .ctor i b => .ctor i (canonBody orderFor perms rcOnly b)
+    | .default b => .default (canonBody orderFor perms rcOnly b))
   | b => b
 
 private structure JoinTies where
@@ -5006,12 +5022,13 @@ private structure JoinTies where
   jumps : Array (Array Arg) := #[]
 
 /-- Contiguous ownership-only slots tied by `paramOrder`. -/
-private def tiedParams (xs : Array Param) (v : FnBody) : Array (Nat × Nat) := Id.run do
-  if xs.size < 2 then return #[]
-  let uses := usesBody {} v
+private def tiedParams (rcOnly : RcOnlySlots) (xs : Array Param) (v : FnBody) : Array (Nat × Nat) × Array Bool := Id.run do
+  let uses := usesBody {} v rcOnly
+  let mask := xs.map fun p => !uses.contains p.x.idx
+  if xs.size < 2 then return (#[], mask)
   let tracked : Std.HashSet Nat := xs.foldl (init := {}) fun acc p =>
     if uses.contains p.x.idx then acc else acc.insert p.x.idx
-  if tracked.size < 2 then return #[]
+  if tracked.size < 2 then return (#[], mask)
   let refs := ((rcUses tracked.contains v).run (0, {})).2.2
   let mut groups := #[]
   let mut start := 0
@@ -5022,18 +5039,19 @@ private def tiedParams (xs : Array Param) (v : FnBody) : Array (Nat × Nat) := I
         p.ty != q.ty || p.borrow != q.borrow || refs[p.x.idx]? != refs[q.x.idx]? then
       if stop > start + 1 then groups := groups.push (start, stop)
       start := stop
-  return groups
+  return (groups, mask)
 
-private partial def collectJoinTies (b : FnBody) : StateM (Std.HashMap JoinPointId JoinTies) Unit := do
+private partial def collectJoinTies (b : FnBody) (rcOnly : RcOnlySlots := {}) : StateM (Std.HashMap JoinPointId JoinTies) Unit := do
   match b with
   | .jdecl j xs v b =>
-    let groups := tiedParams xs v
+    let (groups, mask) := tiedParams rcOnly xs v
     unless groups.isEmpty do modify (·.insert j { size := xs.size, groups })
-    collectJoinTies v
-    collectJoinTies b
+    collectJoinTies v rcOnly
+    let rcOnly' := if mask.any id then rcOnly.insert j mask else rcOnly
+    collectJoinTies b rcOnly'
   | .jmp j ys => modify (·.modify j fun t => { t with jumps := t.jumps.push ys })
-  | .case _ _ _ alts => alts.forM fun a => collectJoinTies a.body
-  | b => unless b.isTerminal do collectJoinTies b.body
+  | .case _ _ _ alts => alts.forM fun a => collectJoinTies a.body rcOnly
+  | b => unless b.isTerminal do collectJoinTies b.body rcOnly
 
 private def argOrder : Arg → Nat
   | .erased => 0
@@ -5056,6 +5074,80 @@ private def JoinTies.order (ties : JoinTies) : Array Nat := Id.run do
       order := order.set! (start + i) ordered[i]!
   return order
 
+/-- Normalize IR `VarId` and `JoinPointId` namespaces separately so a join-point index never
+shadows a parameter or local variable of the same numeric index. -/
+private abbrev NormM := ReaderT (Std.HashMap Nat Nat × Std.HashMap Nat Nat) (StateM Nat)
+
+private def normFresh : NormM Nat :=
+  modifyGet fun n => (n, n + 1)
+
+private def normVar (x : VarId) : NormM VarId := do
+  return ⟨(← read).1.getD x.idx x.idx⟩
+
+private def normJP (j : JoinPointId) : NormM JoinPointId := do
+  return ⟨(← read).2.getD j.idx j.idx⟩
+
+private def normArg : Arg → NormM Arg
+  | .var x => return .var (← normVar x)
+  | .erased => return .erased
+
+private def normArgs (as : Array Arg) : NormM (Array Arg) :=
+  as.mapM normArg
+
+private def normExpr : IR.Expr → NormM IR.Expr
+  | .ctor i ys => return .ctor i (← normArgs ys)
+  | .reset n x => return .reset n (← normVar x)
+  | .reuse x i u ys => return .reuse (← normVar x) i u (← normArgs ys)
+  | .proj i x => return .proj i (← normVar x)
+  | .uproj i x => return .uproj i (← normVar x)
+  | .sproj n o x => return .sproj n o (← normVar x)
+  | .fap c ys => return .fap c (← normArgs ys)
+  | .pap c ys => return .pap c (← normArgs ys)
+  | .ap x ys => return .ap (← normVar x) (← normArgs ys)
+  | .box t x => return .box t (← normVar x)
+  | .unbox x => return .unbox (← normVar x)
+  | .isShared x => return .isShared (← normVar x)
+  | e@(.lit _) => return e
+
+private def withNormParams (ps : Array Param) (k : Array Param → NormM α) : NormM α := do
+  let (vm, jm) ← read
+  let mut vm := vm
+  let mut ps' := Array.mkEmpty ps.size
+  for p in ps do
+    let n ← normFresh
+    vm := vm.insert p.x.idx n
+    ps' := ps'.push { p with x := ⟨n⟩ }
+  withReader (fun _ => (vm, jm)) (k ps')
+
+private partial def normFnBody : FnBody → NormM FnBody
+  | .vdecl x t v b => do
+    let v ← normExpr v
+    let n ← normFresh
+    let b ← withReader (fun (vm, jm) => (vm.insert x.idx n, jm)) (normFnBody b)
+    return .vdecl ⟨n⟩ t v b
+  | .jdecl j ys v b => do
+    let (ys, v) ← withNormParams ys fun ys => return (ys, ← normFnBody v)
+    let n ← normFresh
+    let b ← withReader (fun (vm, jm) => (vm, jm.insert j.idx n)) (normFnBody b)
+    return .jdecl ⟨n⟩ ys v b
+  | .set x i y b => return .set (← normVar x) i (← normArg y) (← normFnBody b)
+  | .uset x i y b => return .uset (← normVar x) i (← normVar y) (← normFnBody b)
+  | .sset x i o y t b => return .sset (← normVar x) i o (← normVar y) t (← normFnBody b)
+  | .setTag x i b => return .setTag (← normVar x) i (← normFnBody b)
+  | .inc x n c p b => return .inc (← normVar x) n c p (← normFnBody b)
+  | .dec x n c p b => return .dec (← normVar x) n c p (← normFnBody b)
+  | .del x b => return .del (← normVar x) (← normFnBody b)
+  | .case tid x t cs => return .case tid (← normVar x) t (← cs.mapM fun c => c.modifyBodyM normFnBody)
+  | .jmp j ys => return .jmp (← normJP j) (← normArgs ys)
+  | .ret x => return .ret (← normArg x)
+  | .unreachable => return .unreachable
+
+private def normalizeDeclIds : IR.Decl → IR.Decl
+  | .fdecl f xs ty b info =>
+    let (xs', b') := ((withNormParams xs fun xs' => return (xs', ← normFnBody b)).run ({}, {})).run' 1
+    .fdecl f xs' ty b' info
+  | d => d
+
 private def orderTiedJoins (d : IR.Decl) : IR.Decl :=
   match d with
   | .fdecl f xs ty b info =>
@@ -5064,7 +5156,7 @@ private def orderTiedJoins (d : IR.Decl) : IR.Decl :=
       let order := t.order
       if order == Array.range t.size then acc else acc.insert j order
     if orders.isEmpty then d
-    else (IR.Decl.fdecl f xs ty (canonBody (fun j _ _ => orders[j]?) {} b) info).normalizeIds
+    else normalizeDeclIds (.fdecl f xs ty (canonBody (fun _ j _ _ => orders[j]?.map (·, #[])) {} {} b) info)
   | _ => d
 
 private def ownershipRun (increment : Bool) (ops : Array (Nat × Nat × FnBody)) :
@@ -5097,8 +5189,8 @@ private def canonParams (params : Array Param) : Array Param :=
 private def normalizeArgumentSchedule (d : IR.Decl) : IR.Decl :=
   match d with
   | .fdecl f xs ty b info =>
-    let b := canonBody (fun _ xs v => some (paramOrder xs v)) {} b
-    let normalized := (IR.Decl.fdecl f xs ty b info).normalizeIds
+    let b := canonBody (fun rcOnly _ xs v => some (paramOrder rcOnly xs v)) {} {} b
+    let normalized := normalizeDeclIds (IR.Decl.fdecl f xs ty b info)
     match orderTiedJoins normalized with
     | .fdecl f xs ty b info => .fdecl f (canonParams xs) ty (normalizeOwnershipRuns b) info
     | d => d

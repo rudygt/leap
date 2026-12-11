@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# bench/qualified/run.sh headline | milestone REV: one qualified speed session (session.py, plan §9.1) on an ephemeral
+# xlarge VM of its own, made from the saved snapshot, seeded with the current generation of the shared data and deleted
+# at the end: headline compares stock with this checkout's revision (the shared checkout's: main's head), milestone that
+# revision with REV, each a checkout of its own here (worktrees, the same paths on the VM). Its record goes to ~/code/leap-scratch/qualified/NAME
+# (MODE-MMDD-HHMM-SHORT): session.json, score.json, score.md, the builds' logs, and host.json (the VM, the generation, the
+# revisions, the session's VM time and cost). A conclusive headline (score.py: every unit converged) becomes
+# qualified/headline, the latest qualified one.
+# One compound command, read in full before it runs: the shared checkout fast-forwards under a session of hours.
+{
+set -euo pipefail
+source "$(dirname "$(readlink -f "$0")")/../remote/lib.sh"
+mode=$1
+main=$(git -C "$REMOTE_DIR/../.." rev-parse HEAD)
+case $mode in
+  headline) [ $# = 1 ] || { echo "usage: run.sh headline | milestone REV" >&2; exit 2; } ;;
+  milestone) candidate=$(git -C "$HOME/code/leap" rev-parse --verify "$2^{commit}") ;;
+  *) echo "usage: run.sh headline | milestone REV" >&2; exit 2 ;;
+esac
+name=$mode-$(date +%m%d-%H%M)-${main:0:9}
+record=$HOME/code/leap-scratch/qualified/$name
+mkdir -p "$record"
+trees=()
+id=
+cleanup() {
+  [ -z "$id" ] || {
+    bo usage "$id" > "$record/usage.json" 2> /dev/null || true
+    bo delete "$id" --yes > /dev/null || say "deleting $id failed"
+  }
+  for t in "${trees[@]}"; do git -C "$HOME/code/leap" worktree remove --force "$t" 2> /dev/null || true; done
+  shared_unpin
+}
+trap cleanup EXIT
+tree() {
+  local t
+  t=$(mktemp -d "$HOME/code/leap-qualified-$1.XXXXXX")
+  git -C "$HOME/code/leap" worktree add -q --detach "$t" "$2"
+  trees+=("$t")
+  echo "$t"
+}
+a=$(tree main "$main")
+shared_pin
+id=$(vm_new xlarge "leap-qualified-$name" 86400)
+sync_shared "$id" "$SHARED_PINNED"
+if [ "$mode" = headline ]; then
+  arms=(stock "$a")
+else
+  b=$(tree candidate "$candidate")
+  vm_tree "$id" "$HOME/code/leap" "$candidate" "$b" /home/agent/.cache/cargo-target/qualified-candidate
+  arms=("$a" "$b")
+fi
+jq -n --arg vm "$id" --arg mode "$mode" --arg main "$main" --arg candidate "${candidate:-}" --argjson generation "$SHARED_PINNED" \
+  --arg started "$(date -Is)" '{vm: $vm, mode: $mode, main: $main, candidate: $candidate, generation: $generation, started: $started}' > "$record/host.json"
+out=/home/agent/scratch/qualified-$name
+(cd "$a" && REMOTE_VM=$id REMOTE_BUILD=measure REMOTE_SHARED_GENERATION=$SHARED_PINNED \
+  "$REMOTE_DIR/remote-run" python3 -B bench/qualified/session.py "$out" "${arms[@]}") > "$record/remote-run.log" 2>&1 || true
+[ ! -d "$out" ] || { cp -a "$out/." "$record/"; rm -rf "$out"; }
+[ -s "$record/score.json" ] || { say "session $name left no score (remote-run.log)"; exit 1; }
+if [ "$mode" = headline ] && jq -e '.suite.cold.conclusive and .suite.warm.conclusive and ([.units[] | select(.unit == "mathlib") | .converged] | all)' "$record/score.json" > /dev/null; then
+  ln -sfn "$name" "$HOME/code/leap-scratch/qualified/headline"
+fi
+cat "$record/score.md"
+exit
+}

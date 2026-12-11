@@ -67,6 +67,13 @@ case ${1:-} in
       printf '%s\n' "$ref_sha" > "$J/sha"
       git -C "$top" rev-parse --path-format=absolute --git-common-dir > "$J/repo"
       : > "$J/changed"; : > "$J/deleted"
+    elif [ -n "${REMOTE_COMMIT:-}" ]; then
+      # A commit's job (REMOTE_COMMIT) runs that commit of the shared checkout's repository, as remote-run inline does:
+      # nothing of the caller's checkout.
+      git -C "$HOME/code/leap" rev-parse --verify "$REMOTE_COMMIT^{commit}" > "$J/sha" ||
+        { echo "remote-run submit: REMOTE_COMMIT $REMOTE_COMMIT is no commit of ~/code/leap's repository (fetch it there first)" >&2; rm -rf "$J"; exit 2; }
+      git -C "$HOME/code/leap" rev-parse --path-format=absolute --git-common-dir > "$J/repo"
+      : > "$J/changed"; : > "$J/deleted"
     else
       git -C "$top" rev-parse HEAD > "$J/sha"
       git -C "$top" rev-parse --path-format=absolute --git-common-dir > "$J/repo"

@@ -269,6 +269,9 @@ pub trait Core: 'static {
     fn set_instance_scope(&mut self, scope: &crate::info::InstanceScope);
     fn set_unification_hint_scope(&mut self, hints: &crate::info::UnificationHintScopes);
     fn set_reducibility_scope(&mut self, scope: &crate::info::RedScope);
+    fn note_aux_reducibility(&mut self, name: Name, red_before: u64);
+    fn stash_xcache(&mut self) -> crate::meta::xcache::XCache;
+    fn restore_xcache(&mut self, xcache: crate::meta::xcache::XCache);
 
     /// Bring into force what the environment of Lean code calling the engine has beyond the module's: the simp
     /// records `simp`, `defeq`/`backward_defeq` tags `defeq_tags`, the other records `other`, and the scoped extension
@@ -734,6 +737,7 @@ pub enum EntriesSaved {
     Full {
         entries: crate::meta::localinst::EntriesSnapshot,
         hints: Option<std::rc::Rc<crate::meta::unification_hint::Overlay>>,
+        xcache: Option<crate::meta::xcache::XCache>,
     },
     SimpOnly,
 }
@@ -1135,7 +1139,6 @@ impl Core for Meta {
     }
     fn meta_env_modified(&mut self) {
         self.environment_generation += 1;
-        self.synth.change_view(("modifyEnv", self.environment_generation));
     }
     fn log_entry(&mut self, r: &crate::record::Record) -> crate::record::RecordLayer {
         Meta::log_entry(self, r)
@@ -1181,10 +1184,18 @@ impl Core for Meta {
     }
     fn set_unification_hint_scope(&mut self, hints: &crate::info::UnificationHintScopes) {
         if self.unification_hint_scope != *hints {
+            let entries = &self.info.unification_hints.entries;
+            let keep = |e: &&crate::info::UnificationHintScope| match &e.action {
+                crate::info::UnificationHintAction::Open(ns) => entries.iter().any(|h| h.scope == Some(*ns)),
+                crate::info::UnificationHintAction::View(_) => true,
+            };
+            let same = self.unification_hint_scope.iter().filter(keep).eq(hints.iter().filter(keep));
             self.promote_simp_only();
             self.unification_hint_scope.clone_from(hints);
-            self.environment_generation += 1;
-            self.unification_hints_changed();
+            if !same {
+                self.environment_generation += 1;
+                self.unification_hints_changed();
+            }
         }
     }
     fn set_reducibility_scope(&mut self, scope: &crate::info::RedScope) {
@@ -1192,6 +1203,21 @@ impl Core for Meta {
             self.promote_simp_only();
             self.reducibility_view_changed();
         }
+    }
+    fn note_aux_reducibility(&mut self, name: Name, red_before: u64) {
+        if self.xcache.red_version == red_before {
+            let cut = self.env.index_of(name).unwrap_or_else(|| self.env.len());
+            self.xcache.keep_older_than(cut);
+            self.xcache.red_version = self.info.red.version();
+        }
+    }
+    fn stash_xcache(&mut self) -> crate::meta::xcache::XCache {
+        let env = self.xcache.environment();
+        std::mem::replace(&mut self.xcache, env)
+    }
+    fn restore_xcache(&mut self, mut xcache: crate::meta::xcache::XCache) {
+        xcache.red_version = self.info.red.version();
+        self.xcache = xcache;
     }
     fn enter_entries(&mut self, simp: &std::rc::Rc<[crate::record::Record]>, defeq_tags: &std::rc::Rc<[(bool, Name)]>,
         other: &[crate::record::Record],
@@ -1207,8 +1233,10 @@ impl Core for Meta {
                 && reducibility.iter().any(|&(name, status)| self.info.red.get(&name).copied() != Some(status));
             let saved_red = red_changes.then(|| (self.info.red.clone(), self.synth.view));
             let saved_hints = hints.is_some().then(|| self.hint_overlay.clone());
+            let saved_xcache = (hints.is_some() || !reducibility.is_empty())
+                .then(|| { let env = self.xcache.environment(); std::mem::replace(&mut self.xcache, env) });
             self.simp_only_overlay = Some(crate::meta::localinst::SimpOnlyOverlay::Saved(
-                crate::meta::localinst::LightSaved { simp: saved_simp, red: saved_red, hints: saved_hints },
+                crate::meta::localinst::LightSaved { simp: saved_simp, red: saved_red, hints: saved_hints, xcache: saved_xcache },
             ));
             self.overlay_entries.push(Vec::new());
             if has_simp {
@@ -1227,7 +1255,14 @@ impl Core for Meta {
             return EntriesSaved::SimpOnly;
         }
         self.promote_simp_only();
-        let saved = EntriesSaved::Full { entries: self.save_entries(), hints: self.hint_overlay.clone() };
+        let isolates_xcache = instances.is_some() || hints.is_some() || !reducibility.is_empty()
+            || other.iter().any(|r| matches!(r,
+                crate::record::Record::Instance { .. }
+                | crate::record::Record::Reducibility { .. }
+                | crate::record::Record::UnificationHint { .. }));
+        let saved_xcache = isolates_xcache
+            .then(|| { let env = self.xcache.environment(); std::mem::replace(&mut self.xcache, env) });
+        let saved = EntriesSaved::Full { entries: self.save_entries(), hints: self.hint_overlay.clone(), xcache: saved_xcache };
         self.overlay_entries.push(Vec::new());
         // The caller's records are its environment's, in force for the native run only.
         self.apply_entered_records(simp, defeq_tags, other);
@@ -1256,7 +1291,7 @@ impl Core for Meta {
         )
     }
     fn exit_entries(&mut self, saved: EntriesSaved) {
-        let (entries, hints) = match saved {
+        let (entries, hints, xcache) = match saved {
             EntriesSaved::SimpOnly => match self.simp_only_overlay.take().expect("exit_entries SimpOnly without enter_entries") {
                 crate::meta::localinst::SimpOnlyOverlay::Saved(saved) => {
                     let added = self.overlay_entries.pop().expect("exit_entries without enter_entries");
@@ -1273,16 +1308,24 @@ impl Core for Meta {
                         self.reducibility_view_changed();
                         self.synth.view = saved_view;
                     }
+                    if let Some(mut xc) = saved.xcache {
+                        xc.red_version = self.info.red.version();
+                        self.xcache = xc;
+                    }
                     return;
                 }
-                crate::meta::localinst::SimpOnlyOverlay::Promoted(entries, hints) => (entries, hints),
+                crate::meta::localinst::SimpOnlyOverlay::Promoted(entries, hints, xcache) => (entries, hints, xcache),
             },
-            EntriesSaved::Full { entries, hints } => (entries, hints),
+            EntriesSaved::Full { entries, hints, xcache } => (entries, hints, xcache),
         };
         let added = self.overlay_entries.pop().expect("exit_entries without enter_entries");
-        let hidden = self.close_entry_journal(self.overlay_entries.len());
+        let (hidden, journal_xcache) = self.close_entry_journal(self.overlay_entries.len());
         self.restore_entries(entries);
         self.restore_hint_overlay(hints);
+        if let Some(mut xc) = xcache.or(journal_xcache) {
+            xc.red_version = self.info.red.version();
+            self.xcache = xc;
+        }
         // The caller's entries go; what the native run added stays, also for an enclosing overlay.
         for (layer, r) in &added {
             self.take_overlay_entry(*layer, r, hidden.sees(*layer));
@@ -1768,14 +1811,7 @@ impl Core for Meta {
         self.transparency = t;
     }
     fn meta_config_key(&self) -> u64 {
-        let t = match self.transparency {
-            Transparency::All => 0,
-            Transparency::Default => 1,
-            Transparency::Reducible => 2,
-            Transparency::Instances => 3,
-            Transparency::None => 4,
-            Transparency::Implicit => 5,
-        };
+        let t = self.transparency.lean_code() as u64;
         let c = &self.cfg;
         let b = |x: bool, i: u32| (x as u64) << i;
         let eta = if !self.eta_struct { 2 } else if c.eta_not_classes { 1 } else { 0 };

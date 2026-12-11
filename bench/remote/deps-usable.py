@@ -6,8 +6,8 @@ import closure), and is checked when OUT has PART complete (OUT/PART.done, its s
 modules its export lists (DependencySet::within) from their artifacts only when the stack built them (an artifact
 header's origin Built; a stand-in's stock declarations are left out), unless the complete artifact toolchain set the
 set names (its `toolchain` file) has them, all built. A module the export lists that neither set has is missing unless
-it is the project's own (its source in the project's checkout, as bench/validate-part.sh's file builds read it)."""
-import os, sys
+it is the project's own (its source in the project's checkout, or under a library's srcDir of its lakefile.toml)."""
+import os, sys, tomllib
 from pathlib import Path
 
 SCRATCH = Path(os.environ.get('SHARED', Path.home() / 'code/leap-scratch'))
@@ -17,7 +17,14 @@ MAGIC = b'leapmod\0'
 ORIGIN_AT = 24
 ORIGINS = {0: 'built', 1: 'stand-in', 2: 'bootstrap'}
 CHECKOUTS = {'comppoly': SCRATCH / 'projects/CompPoly', 'compstark': SCRATCH / 'projects/CompStark',
-             'aeneas': SCRATCH / 'aeneas-lib/backends/lean'}
+             'aeneas': SCRATCH / 'aeneas-lib/backends/lean', 'strata': SCRATCH / 'projects/Strata', 'veil': SCRATCH / 'projects/veil'}
+
+
+def source_dirs(checkout):
+    """The directories the project's own modules' sources are under: the checkout, and its lakefile.toml's srcDirs."""
+    toml = checkout / 'lakefile.toml'
+    libs = tomllib.loads(toml.read_text()).get('lean_lib', []) if toml.is_file() else []
+    return [checkout] + [checkout / lib['srcDir'] for lib in libs if 'srcDir' in lib]
 
 
 def names(set_dir):
@@ -42,8 +49,9 @@ def main():
         else:
             toolchain = set()
         in_set = set(names(set_dir))
+        dirs = source_dirs(CHECKOUTS[project])
         for module in sorted(listed - in_set - toolchain):
-            if not (CHECKOUTS[project] / (module.replace('.', '/') + '.lean')).is_file():
+            if not any((d / (module.replace('.', '/') + '.lean')).is_file() for d in dirs):
                 unusable.append(f'{project} {module} missing')
         for entry in (set_dir / 'modules.txt').read_text().splitlines():
             module, hash_ = entry.split(' ')

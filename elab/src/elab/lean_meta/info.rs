@@ -608,7 +608,7 @@ impl Conv {
     }
 
     fn info<C: Core>(&mut self, rt: &mut Rt<H<C>>, i: &Info, roots: TacticRoots) -> R<Obj<lean::Info>> {
-        use lean_rt::calls::{async_body_info, coe_expansion_info, unused_simp_args_info};
+        use lean_rt::calls::{async_body_info, choice_resolution_info, coe_expansion_info, unused_simp_args_info};
         let name = |rt: &mut Rt<H<C>>, n: crate::name::Name| syntax::lean_name_owned(&mut rt.host, n);
         let out = match i {
             Info::Term { elaborator, stx, lctx, expected, expr, is_binder, displayable } => {
@@ -741,6 +741,15 @@ impl Conv {
                 let stx = self.syntax(rt, stx);
                 let mask = Obj::array_of(mask.iter().map(|&b| Obj::scalar(b as usize)).collect::<Vec<_>>().into_iter());
                 unused_simp_args_info(rt, stx, mask)?
+            }
+            Info::Choice { elaborator, stx } => {
+                let el = self.elaborator(rt, *elaborator)?;
+                let stx = self.syntax(rt, stx);
+                Obj::<lean::Info>::of_choice_info(Obj::<lean::ElabInfo>::new(el, stx))
+            }
+            Info::ChoiceResolution { stx, chosen_alt_idx } => {
+                let stx = self.syntax(rt, stx);
+                choice_resolution_info(rt, stx, Obj::<lean_rt::view::Nat>::of_u64(*chosen_alt_idx as u64))?
             }
         };
         Ok(out)
@@ -1872,7 +1881,7 @@ fn freeze_info_in<C: Core>(rt: &mut Rt<H<C>>, mctx: Option<Ref<'_, MetavarContex
             }
         }
         IV::OfCommandInfo(_) | IV::OfOptionInfo(_) | IV::OfErrorNameInfo(_) | IV::OfFieldRedeclInfo(_)
-        | IV::OfChoiceInfo(_) | IV::OfDocInfo(_) | IV::OfDocElabInfo(_) => Ok(info.to_owned()),
+        | IV::OfChoiceInfo(_) | IV::OfChoiceResolutionInfo(_) | IV::OfDocInfo(_) | IV::OfDocElabInfo(_) => Ok(info.to_owned()),
     }
 }
 

@@ -1077,6 +1077,14 @@ fn dispatch(args: &[String], as_lake: bool) -> i32 {
                         "--version" | "-v" | "--help" | "-h" | "--print-prefix" | "--print-libdir" | "--server" | "--worker" | "--run"
                     )
                 });
+                if let [run, file, rest @ ..] = prog_args
+                    && run == "--run"
+                {
+                    let ws_set = workspace.join(".lake/leap/set");
+                    let ws_ok = std::fs::read_to_string(ws_set.join("format"))
+                        .is_ok_and(|f| f.trim() == crate::artifact::hex(&crate::artifact::toolchain()));
+                    return run_lean_script(ws_ok.then_some(ws_set.as_path()), file, rest);
+                }
                 if is_shim_flag || prog_args.is_empty() {
                     return lean_main(prog_args);
                 }
@@ -4531,6 +4539,17 @@ fn cxx_runtime(objects: &[PathBuf]) -> Vec<&'static str> {
 /// - `lean --worker [ARGS...]`: LSP file worker
 /// - `lean --run FILE [ARG…]`: builds and runs FILE over the base set (for Lake target helpers)
 /// - `lean FILE`: elaborates FILE via leap
+fn run_lean_script(workspace_set: Option<&Path>, file: &str, rest: &[String]) -> i32 {
+    let source = std::fs::read_to_string(file).unwrap_or_else(|e| fail(&format!("{file}: {e}")));
+    let module = Path::new(file).file_stem().and_then(|s| s.to_str()).unwrap_or_else(|| fail(&format!("{file}: not a Lean file"))).to_string();
+    let toolchain = toolchain_set();
+    use_toolchain(&toolchain);
+    let base = workspace_set.unwrap_or(&toolchain);
+    let set = program_set(base, "lean-run", &module, &source, &[]);
+    let leap = std::env::current_exe().expect("this executable");
+    run_main_live(&set, &module, rest, &leap, &std::env::current_dir().expect("the current directory"), &[])
+}
+
 pub fn lean_main(args: &[String]) -> i32 {
     if let Some(pos) = args.iter().position(|a| a == "--server") {
         let mut rest = Vec::with_capacity(args.len() - 1);
@@ -4547,13 +4566,7 @@ pub fn lean_main(args: &[String]) -> i32 {
     if let [run, file, rest @ ..] = args
         && run == "--run"
     {
-        let source = std::fs::read_to_string(file).unwrap_or_else(|e| fail(&format!("{file}: {e}")));
-        let module = Path::new(file).file_stem().and_then(|s| s.to_str()).unwrap_or_else(|| fail(&format!("{file}: not a Lean file"))).to_string();
-        let base = toolchain_set();
-        use_toolchain(&base);
-        let set = program_set(&base, "lean-run", &module, &source, &[]);
-        let leap = std::env::current_exe().expect("this executable");
-        return run_main_live(&set, &module, rest, &leap, &std::env::current_dir().expect("the current directory"), &[]);
+        return run_lean_script(None, file, rest);
     }
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         print_lean_shim_help();

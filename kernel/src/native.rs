@@ -230,7 +230,7 @@ fn spelling(env: &Environment, mut n: Name) -> String {
         match &keys[n as usize] {
             NameKey::Root => break,
             NameKey::Str(p, s) => {
-                parts.push((false, s.to_string()));
+                parts.push((false, String::from(s.as_ref())));
                 n = *p;
             }
             NameKey::Num(p, k) => {

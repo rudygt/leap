@@ -302,7 +302,7 @@ impl<'a, 'p> Renaming<'a, 'p> {
             if m == b {
                 return true;
             }
-            if scope_key(names, m) != scope_key(names, b) {
+            if scope_key(names, m) != scope_key(names, b) && !same_hyg_base_different_ctx(names, m, b) {
                 return false;
             }
             return match self.binders_inv.get(&b) {
@@ -314,7 +314,15 @@ impl<'a, 'p> Renaming<'a, 'p> {
                 }
             };
         }
-        if self.binders_inv.contains_key(&b) {
+        if let Some(&x) = self.binders_inv.get(&b) {
+            // Stock's persistent instance cache can reuse an instance carrying an earlier declaration's quotation
+            // context hash while ours carries the current declaration's: two hygienic binders of stock's with the same
+            // base name and different quotation-context hashes may pair with one of ours.
+            if same_hyg_base_different_ctx(names, x, a) {
+                self.binders.insert(a, b);
+                self.trail.push(Undo::BinderMap(a));
+                return true;
+            }
             return false;
         }
         self.binders.insert(a, b);
@@ -356,8 +364,8 @@ impl<'a, 'p> Renaming<'a, 'p> {
     fn terms_in(&mut self, a: Expr, b: Expr, root: Option<(Name, Root)>) -> bool {
         let body = root.filter(|_| self.env.is_some());
         let mut visits: Vec<Visit> = Vec::new();
-        let mut todo = vec![(a, b, usize::MAX, None)];
-        while let Some((a, b, parent, step)) = todo.pop() {
+        let mut todo = vec![(a, b, usize::MAX, None, false)];
+        while let Some((a, b, parent, step, in_arg)) = todo.pop() {
             if !self.seen.insert((a, b)) {
                 continue;
             }
@@ -376,32 +384,33 @@ impl<'a, 'p> Renaming<'a, 'p> {
                 (E::Sort(u), E::Sort(v)) => self.level(u, v),
                 (E::Const(n, us), E::Const(m, vs)) => self.name(n, m) && self.levels(us, vs),
                 (E::App(f, x), E::App(g, y)) => {
-                    todo.extend([(f, g, at, Some(Step::Function)), (x, y, at, Some(Step::Argument))]);
+                    todo.extend([(f, g, at, Some(Step::Function), in_arg), (x, y, at, Some(Step::Argument), true)]);
                     true
                 }
                 (E::Lam(n, i, t, e), E::Lam(m, j, s, f)) | (E::Pi(n, i, t, e), E::Pi(m, j, s, f)) => {
-                    todo.extend([(t, s, at, Some(Step::Domain)), (e, f, at, Some(Step::Body))]);
-                    i == j && self.binder(n, m)
+                    todo.extend([(t, s, at, Some(Step::Domain), in_arg), (e, f, at, Some(Step::Body), in_arg)]);
+                    let const_in_arg = in_arg && !has_loose_bvar(ex, e, 0) && !has_loose_bvar(ex, f, 0);
+                    i == j && (const_in_arg || self.binder(n, m))
                 }
                 // Stock's exports write every `let` as dependent (`have`s included): the flag is not compared.
                 (E::Let(n, t, v, e, _), E::Let(m, s, w, f, _)) => {
-                    todo.extend([(t, s, at, Some(Step::LetType)), (v, w, at, Some(Step::LetValue)), (e, f, at, Some(Step::LetBody))]);
+                    todo.extend([(t, s, at, Some(Step::LetType), in_arg), (v, w, at, Some(Step::LetValue), in_arg), (e, f, at, Some(Step::LetBody), in_arg)]);
                     self.binder(n, m)
                 }
                 (E::Nat(x), E::Nat(y)) => x == y,
                 (E::BigNat(i), E::BigNat(j)) => ex.bignats[i as usize] == ex.bignats[j as usize],
                 (E::Str(i), E::Str(j)) => ex.strs[i as usize] == ex.strs[j as usize],
                 (E::Proj(n, i, e), E::Proj(m, j, f)) => {
-                    todo.push((e, f, at, Some(Step::Projected)));
+                    todo.push((e, f, at, Some(Step::Projected), in_arg));
                     ex.proj_index_eq(i, j) && self.name(n, m)
                 }
                 // Up to metadata, as the kernel compares (stock's exports keep only `@&` annotations).
                 (E::MData(_, e), _) => {
-                    todo.push((e, b, at, None));
+                    todo.push((e, b, at, None, in_arg));
                     true
                 }
                 (_, E::MData(_, f)) => {
-                    todo.push((a, f, at, Some(Step::Annotated)));
+                    todo.push((a, f, at, Some(Step::Annotated), in_arg));
                     true
                 }
                 _ => false,
@@ -1094,6 +1103,41 @@ fn scope_key(names: &crate::name::Names, n: Name) -> Option<String> {
     Some(s[..i + 5].to_string())
 }
 
+/// Whether `e` mentions loose bound variable `idx`.
+fn has_loose_bvar(ex: &crate::expr::Exprs, e: Expr, idx: u32) -> bool {
+    let mut stack = vec![(e, idx)];
+    let mut seen = FxHashSet::default();
+    while let Some((x, k)) = stack.pop() {
+        if !seen.insert((x, k)) {
+            continue;
+        }
+        match ex.get(x) {
+            E::BVar(i) => if i == k { return true; }
+            E::App(f, a) => { stack.push((f, k)); stack.push((a, k)); }
+            E::Lam(_, _, t, b) | E::Pi(_, _, t, b) => { stack.push((t, k)); stack.push((b, k + 1)); }
+            E::Let(_, t, v, b, _) => { stack.push((t, k)); stack.push((v, k)); stack.push((b, k + 1)); }
+            E::MData(_, b) | E::Proj(_, _, b) => stack.push((b, k)),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether two macro-scoped names share their user-visible base name but come from different quotation contexts
+/// (`base._@.<mod>.<hash>._hygCtx.…` with different `<mod>.<hash>`).
+fn same_hyg_base_different_ctx(names: &crate::name::Names, a: Name, b: Name) -> bool {
+    let split = |n: Name| -> Option<(String, String)> {
+        let s = names.display(n).to_string();
+        let (base, rest) = s.split_once("._@.")?;
+        let (ctx, _) = rest.split_once("._hygCtx.")?;
+        Some((base.to_string(), ctx.to_string()))
+    };
+    match (split(a), split(b)) {
+        (Some((b1, c1)), Some((b2, c2))) => b1 == b2 && c1 != c2,
+        _ => false,
+    }
+}
+
 /// Whether record `v` mentions a name of `names` (as canonical name arrays).
 fn mentions(v: &serde_json::Value, names: &FxHashSet<String>) -> bool {
     use serde_json::Value;
@@ -1767,6 +1811,11 @@ mod diagnostic_tests {
         let [p, s, q, r, other] = [p, s, q, r, other].map(|n| st.lam(n, crate::expr::BI::Default, prop, body));
         let [shared, distinct, split, collapsed, foreign] = [(p, p), (p, s), (q, r), (q, q), (q, other)].map(|(f, a)| st.app(f, a));
         let t = st.names.of("t");
+        let c1 = st.names.of("x._@.Mod.111._hygCtx._hyg.19");
+        let c2 = st.names.of("x._@.Mod.222._hygCtx._hyg.19");
+        let c1_other = st.names.of("x._@.Mod.111._hygCtx._hyg.20");
+        let [l1, l2, l1_other] = [c1, c2, c1_other].map(|n| st.lam(n, crate::expr::BI::Default, prop, body));
+        let [ctx_same, ctx_diff, ctx_one] = [(l1, l2), (l1, l1_other), (l1, l1)].map(|(f, a)| st.app(f, a));
         let axiom = |ty| Const { name: t, lparams: vec![], ty, kind: Kind::Axiom, unsafe_: false };
         let differs = |stock, ours| declarations(&st, &[axiom(stock)], &[axiom(ours)], &[], None).first_difference(&st.names);
         // One of stock's, ours split by their last macro scope: the same.
@@ -1774,6 +1823,10 @@ mod diagnostic_tests {
         // Two of stock's as one of ours, or ours of another name: different.
         assert!(differs(distinct, collapsed).is_some());
         assert!(differs(shared, foreign).is_some());
+        // Two of stock's from different quotation contexts (e.g., persistent instance cache reuse across
+        // declarations) with the same base name may pair with one of ours.
+        assert_eq!(differs(ctx_same, ctx_one), None);
+        assert!(differs(ctx_diff, ctx_one).is_some());
     }
 
     /// An environment in which the argument of a value's root application is a proof, with the heights of the

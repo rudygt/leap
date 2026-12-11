@@ -510,7 +510,7 @@ impl LspBase {
             lean_meta::precompiled::set_precompiled(precompiled);
         }
 
-        let kernel_worker = crate::kernel::worker::BuildKernel::start();
+        let kernel_worker = crate::kernel::worker::BuildKernel::start_with_trusted_store(&set_dir.join("artifacts"));
 
         // Use the user's shared content-addressed snapshot cache (`~/.cache/leap/snapshots`, unless
         // `LEAP_BUILD_CACHE` overrides it) so `lake serve` reuses the dependency snapshot and kernel
@@ -587,7 +587,7 @@ impl LspBase {
 
         // The server's own module initializes at startup with stock `lean`'s, outside the file's import closure.
         let startup = lean_meta::STOCK_STARTUP_ROOTS.iter().map(|r| r.to_string()).chain(["LeapServer".to_string()]).collect();
-        lean_meta::set_build_imports(&roots, startup, &build_modules, images, false);
+        lean_meta::set_build_imports(&roots, startup, &build_modules, images);
 
         let mut m = crate::load_with_artifacts(snap.to_str().expect("UTF-8 snap path"), &base.dir.join("artifacts"));
         lsp_phase("open: load snapshot");

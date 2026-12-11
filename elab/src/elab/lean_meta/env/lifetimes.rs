@@ -315,6 +315,35 @@ pub(in crate::elab::lean_meta) fn warm_scoped_prefix<C: Core>(rt: &mut Rt<H<C>>,
     Ok(())
 }
 
+/// Every scoped extension's import setup ([`ensure_scoped_imports`]: its initial state from `mkInitial`), made once in
+/// the zygote and published for the lanes to share: a lane would otherwise make it again for each module it builds.
+/// An extension whose setup fails here is left to the lanes.
+pub(in crate::elab::lean_meta) fn warm_scoped_setups<C: Core>(rt: &mut Rt<H<C>>) -> R<()> {
+    ensure_scoped_descrs(rt)?;
+    let mut exts: Vec<usize> = rt.host.exts.scoped_descrs.as_ref().expect("scoped descriptors").keys().copied().collect();
+    exts.sort_unstable();
+    for i in exts {
+        if rt.host.exts.scoped_imports.contains_key(&i) {
+            continue;
+        }
+        let Some(p) = persistent_ext(rt, i)? else { continue };
+        let Some(descr) = scoped_descr(rt, i)? else { continue };
+        if let Err(Trap(t)) = ensure_scoped_imports(rt, i, p.ref_handle(), descr.ref_handle()) {
+            eprintln!("the lanes' setup of scoped extension {}: {t}", name_text(p.ref_handle().field(1)));
+            continue;
+        }
+        let imports = &rt.host.exts.scoped_imports[&i];
+        let roots: Vec<State> = std::iter::once(imports.template.clone())
+            .chain(imports.states.values().flat_map(|(s, scoped)| [s.clone(), scoped.clone()]))
+            .collect();
+        for o in &roots { o.ref_handle().lasting(); }
+        for o in roots {
+            drop(realize::imported_state(rt, o.ref_handle(), Ref::scalar(0))?);
+        }
+    }
+    Ok(())
+}
+
 /// Fold hot `source_map` extensions over the current dependency-image layer once in the zygote so lanes inherit
 /// their published base state instead of re-folding all dependency images per lane.
 pub(in crate::elab::lean_meta) fn warm_source_map_base<C: Core>(rt: &mut Rt<H<C>>) -> R<()> {

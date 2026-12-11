@@ -158,8 +158,8 @@ pub struct Scope {
 /// The file build's parser state while a command runs (`Elab::parser_frontend`). It is given the elaborator, whose
 /// parser view it refreshes.
 pub trait ParserFrontend<C: crate::core::Core> {
-    /// Apply `effects` to the parser state at once.
-    fn apply(&mut self, e: &mut Elab<C>, effects: Vec<command::ParserEffect>) -> Result<(), String>;
+    /// Apply `effects` to the parser state at once, returning every expanded `(entry, scope)` registered.
+    fn apply(&mut self, e: &mut Elab<C>, effects: Vec<command::ParserEffect>) -> Result<Vec<(crate::parse::state::Entry, crate::parse::module::Kind)>, String>;
     /// Apply the parser registrations and scopes of the selected environment.
     fn select_layers(&mut self, e: &mut Elab<C>, visibility: &dyn Fn(RecordLayer) -> Option<bool>) -> Result<(), String>;
     /// Recover the concrete frontend after the command finishes.
@@ -719,6 +719,8 @@ pub struct Elab<C: Core> {
     /// and Lean code give them one, each with its place in the order they got one: only these, and imported constants,
     /// have constants realized for them.
     pub(in crate::elab) realizations_enabled: rustc_hash::FxHashMap<Name, usize>,
+    pub(in crate::elab) realization_env_len: rustc_hash::FxHashMap<Name, usize>,
+    pub(in crate::elab) realizing_env_len: Vec<usize>,
     /// The module's entries of the realizations its environment does not hold: made on a branch Lean code left, they
     /// stay memoized and return to the module when a request replays them into its environment.
     pub(in crate::elab) held_realizations: rustc_hash::FxHashMap<Name, HeldRealization>,
@@ -1094,6 +1096,8 @@ impl<C: Core> Elab<C> {
             proof_branches: Default::default(),
             realized_consts: Default::default(),
             realizations_enabled: Default::default(),
+            realization_env_len: Default::default(),
+            realizing_env_len: Default::default(),
             held_realizations: Default::default(),
             realized_for: Default::default(),
             realization_owners_generation: 0,
@@ -1191,25 +1195,29 @@ impl<C: Core> Elab<C> {
 
     /// Swap an auxiliary declaration's cached registration with its saved value.
     fn exchange_aux(&mut self, r: &mut decl::AuxRestore) {
-        let info = self.m.info_mut();
         match r {
             decl::AuxRestore::Matcher(n, value) => {
+                let info = self.m.info_mut();
                 *value = match value.take() {
                     Some(value) => info.matchers.insert(*n, value),
                     None => info.matchers.remove(n),
                 };
             }
             decl::AuxRestore::Sparse(n, value) => {
+                let info = self.m.info_mut();
                 *value = match value.take() {
                     Some(value) => info.sparse_cases_on.insert(*n, value),
                     None => info.sparse_cases_on.remove(n),
                 };
             }
             decl::AuxRestore::Red(n, value) => {
+                let n = *n;
+                let prev = self.m.info().red.version();
                 *value = match value.take() {
-                    Some(value) => info.red.insert(*n, value),
-                    None => info.red.remove(n),
+                    Some(value) => self.m.info_mut().red.insert(n, value),
+                    None => self.m.info_mut().red.remove(&n),
                 };
+                self.m.note_aux_reducibility(n, prev);
             }
         }
     }

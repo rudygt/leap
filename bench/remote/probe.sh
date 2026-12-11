@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# probe.sh SHA OUT PART[:MODULE,...]...: a focused run of commit SHA on a worker VM,
-# for bisect.py: SHA's elaborator (the measure profile's build, fat LTO, for the one target, -Ctarget-cpu=x86-64-v3, as
+# probe.sh SHA OUT PART[:MODULE,...]...: a focused run of commit SHA on an ephemeral VM of the bisection's,
+# for validate-bisect.py: SHA's elaborator (the measure profile's build, fat LTO, for the one target, -Ctarget-cpu=x86-64-v3, as
 # validation builds it: no profile-guided passes) and meta-layer image, then each
 # validate-part.sh PART (a file build restricted to the MODULEs given, the fixture suite to the tests given). OUT gets the parts' results in validate.sh's
 # layout (passes.py reads them) and build.log, and OUT/lost-parts.txt the parts whose run lost its connection or timed
@@ -38,12 +38,23 @@ shared_format_check "$sha" 2> "$out/vm.log" || exit 4
 if [ -n "$performance_base" ] && ! shared_format_check "$performance_base" 2>> "$out/vm.log"; then
   performance_base=
 fi
-# A bisection's probes run several at once, on the workers' VMs, ahead of waiting jobs (a regression on main): the
-# validation VMs are mostly the next validation's. Each position in a round (PROBE_SLOT) has a lease key of its own,
-# whose home VM keeps the probes' builds, caches and kernel bases warm from round to round.
-REMOTE_PRIORITY=1 lease_up worker-xl "probe-${PROBE_SLOT:?}" >> "$out/vm.log" 2>&1
-id=$LEASED
-trap 'vm_release "$id"; shared_unpin' EXIT
+# A bisection's probes run several at once, each position in a round (PROBE_SLOT) on an ephemeral xlarge VM of its own
+# (its id in PROBE_VMS/SLOT), so that no pool VM is held from the workers: made from the saved snapshot by the slot's
+# first probe and seeded with the pinned generation, it keeps the probes' builds, caches and kernel bases warm from
+# round to round, and the bisection deletes it when it ends (lane.sh). Its six hours of life are the bisection's.
+vmfile=${PROBE_VMS:?}/${PROBE_SLOT:?}
+id=$(cat "$vmfile" 2> /dev/null || true)
+if [ -z "$id" ] || ! vm_state "$id" > /dev/null 2>&1; then
+  made=$SECONDS
+  id=$(vm_new xlarge "leap-probe-$(basename "$(dirname "$(dirname "$out")")")-$PROBE_SLOT" 21600 2>> "$out/vm.log") || exit 1
+  sync_shared "$id" "$SHARED_PINNED" >> "$out/vm.log" 2>&1 || { bo delete "$id" --yes > /dev/null || true; exit 1; }
+  echo "$id" > "$vmfile"
+  say "waited $((SECONDS - made)) s for a probe VM" 2>> "$out/vm.log"
+fi
+exec {LEASE_FD}>> "$R/lock/$id"
+flock "$LEASE_FD"
+LEASE_SLOT=0
+vm_up "$id" worker-xl >> "$out/vm.log" 2>&1 || exit 1
 tree=/home/agent/validate/probe vout=/home/agent/validate/probe-out
 partsh=/home/agent/validate/validate-part.sh
 vm_tree "$id" "$repo" "$sha" "$tree" /home/agent/.cache/cargo-target/probe
@@ -52,7 +63,7 @@ native_objects_get "$id" >> "$out/vm.log" 2>&1
 vm_ssh "$id" "touch /home/agent/validate/.native-marker-probe"
 echo "shared data generation $SHARED_PINNED" >> "$out/vm.log"
 # The part script with the files it runs beside it, as validation's (validate.sh): the memory sampler, the stock wall.
-vm_rsync "$id" "$repo/bench/validate-part.sh" "$repo/bench/validate-builds.sh" "$repo/bench/project-set.sh" "$repo/bench/leap-toolchain.sh" "$repo/bench/cgroup-anon-peak.py" "$repo/bench/stock-wall.py" "$repo/bench/cpu-id.sh" "$id:/home/agent/validate/"
+vm_rsync "$id" "$repo/bench/validate-part.sh" "$repo/bench/validate-builds.sh" "$repo/bench/project-set.sh" "$repo/bench/leap-toolchain.sh" "$repo/bench/cgroup-anon-peak.py" "$repo/bench/stock-wall.py" "$repo/bench/window.py" "$repo/bench/cpu-id.sh" "$repo/bench/stock-deps.sh" "$id:/home/agent/validate/"
 vm_ssh "$id" "rm -rf $vout && mkdir -p $vout"
 # run_on SECONDS ARG...: the script on stdin with ARGs on the VM, given at most SECONDS.
 run_on() {
@@ -60,20 +71,14 @@ run_on() {
   shift
   vm_ssh_for "$t" "$id" bash -s -- "$@"
 }
+# build TREE: the measured build (bench/measure-build.sh, this checkout's, whatever the probed commit's), where
+# validate-part.sh runs the elaborator (target/release), as validation's part VMs have it. A probe whose build failed
+# is a commit the bisection cannot judge.
 build() {
-  run_on 2400 "$1" <<'EOF'
-[ ! -e /home/agent/.remote-env ] || . /home/agent/.remote-env
-export RUSTFLAGS=-Ctarget-cpu=x86-64-v3
-# The measured build, where validate-part.sh runs the elaborator (target/release), as validation's part VMs have it.
-# Each step says when it fails, with its status: a probe whose build failed is a commit the bisection cannot judge.
-step() { "$@" || { s=$?; echo "probe build: \`$*\` failed with status $s"; exit 1; }; }
-cd "$1/elab" || { echo "probe build: no tree at $1/elab"; exit 1; }
-step cargo build --profile measure -q
-(cd lean-meta && step lake build -q) || exit 1
-[ ! -e native.sh ] || step ./native.sh target/measure/leap-elab
-step mkdir -p target/release
-step cp -a target/measure/leap-elab target/measure/native target/release/
-[ ! -e target/measure/leap-launch ] || step cp -a target/measure/leap-launch target/release/
+  run_on 2400 "$1" "$1/elab/target" < "$repo/bench/measure-build.sh" &&
+    run_on 60 "$1" <<'EOF'
+cd "$1/elab" && mkdir -p target/release && cp -a target/measure/leap-elab target/measure/native target/release/ &&
+  { [ ! -e target/measure/leap-launch ] || cp -a target/measure/leap-launch target/release/; }
 EOF
 }
 build "$tree" > "$out/build.log" 2>&1 || exit 3

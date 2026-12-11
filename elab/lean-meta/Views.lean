@@ -185,6 +185,7 @@ def ctorOf (known : Known) (tps : Array Nat) (ctor : Name) : MetaM VCtor := do
       | .usize i => fields := fields.push (.usize name lean i)
       | .scalar sz off _ => fields := fields.push (.scalar name lean (scalarType sz decl.type) off)
       | .erased | .void => pure ()
+      | .spilled _ _ _ => throwError "spilled field {name} in {ctor} is not supported by leap-views"
     let variant := match ctor with
       | .str _ s => camel (snake s)
       | _ => "Ctor"
@@ -353,7 +354,8 @@ def emitType (known : Known) (e : VEntry) : MetaM (String × Array VCtor) := do
     let n := match c.name with | .str _ s => fieldName (.str .anonymous s) 0 | _ => "ctor"
     out := out ++ builder c (builderName c n)
   out := out ++ "}\n\n"
-  unless e.hosted || enumeration || ctors.any (fun c => c.runtime != c.name) do
+  -- Multi-constructor hosted types keep `into_mut` because `obj_tag` rejects externals and `unshared_obj` checks `is_ctor`.
+  unless enumeration || ctors.any (fun c => c.runtime != c.name) do
     let tl := String.intercalate ", " ts
     out := out ++ s!"/// A `{e.name}`, owned and exclusive, by its constructor.\npub enum {m}Mut{tparams} \{\n"
     for c in ctors do

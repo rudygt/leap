@@ -228,30 +228,52 @@ fn trie_added<'a, T>(old: Option<Ref<'a, DiscrTrie<T>>>, new: Ref<'a, DiscrTrie<
     if old.is_some_and(|o| o.same(new)) {
         return;
     }
-    let (vs, cs) = new.try_node_fields().expect("a concrete trie node");
-    let (ovs, ocs) = match old {
-        Some(o) => {
-            let (v, c) = o.try_node_fields().expect("a concrete trie node");
-            (Some(v), Some(c))
+    match new.try_concrete().expect("a concrete trie node") {
+        lean_rt::containers::ConcreteDiscrTrie::Chain { key: nkey, child: nchild } => {
+            let nk = TreeKey(nkey);
+            let old_child = old.and_then(|o| match o.try_concrete().expect("a concrete trie node") {
+                lean_rt::containers::ConcreteDiscrTrie::Chain { key: okey, child: ochild } => (TreeKey(okey) == nk).then_some(ochild),
+                lean_rt::containers::ConcreteDiscrTrie::Node { children: ocs, .. } => ocs.iter().find(|c| TreeKey(c.fst()) == nk).map(|c| c.snd()),
+            });
+            trie_added(old_child, nchild, out);
         }
-        None => (None, None),
-    };
-    if !ovs.is_some_and(|o| o.same(vs)) {
-        for v in vs.iter() {
-            if !ovs.is_some_and(|ovs| ovs.iter().any(|w| w.same(v))) {
-                out.push(v);
+        lean_rt::containers::ConcreteDiscrTrie::Node { vs, children: cs } => {
+            let ovs = old.and_then(|o| match o.try_concrete().expect("a concrete trie node") {
+                lean_rt::containers::ConcreteDiscrTrie::Node { vs, .. } => Some(vs),
+                lean_rt::containers::ConcreteDiscrTrie::Chain { .. } => None,
+            });
+            if !ovs.is_some_and(|o| o.same(vs)) {
+                for v in vs.iter() {
+                    if !ovs.is_some_and(|ovs| ovs.iter().any(|w| w.same(v))) {
+                        out.push(v);
+                    }
+                }
+            }
+            if cs.is_empty() { return; }
+            match old.map(|o| o.try_concrete().expect("a concrete trie node")) {
+                Some(lean_rt::containers::ConcreteDiscrTrie::Chain { key: okey, child: ochild }) => {
+                    let ok = TreeKey(okey);
+                    for c in cs.iter() {
+                        let oc_match = (TreeKey(c.fst()) == ok).then_some(ochild);
+                        trie_added(oc_match, c.snd(), out);
+                    }
+                }
+                Some(lean_rt::containers::ConcreteDiscrTrie::Node { children: ocs, .. }) => {
+                    let mut old_children = FxHashMap::default();
+                    for child in ocs.iter() {
+                        old_children.entry(TreeKey(child.fst())).or_insert(child.snd());
+                    }
+                    for c in cs.iter() {
+                        trie_added(old_children.get(&TreeKey(c.fst())).copied(), c.snd(), out);
+                    }
+                }
+                None => {
+                    for c in cs.iter() {
+                        trie_added(None, c.snd(), out);
+                    }
+                }
             }
         }
-    }
-    if cs.is_empty() { return; }
-    let mut old_children = FxHashMap::default();
-    if let Some(ocs) = ocs {
-        for child in ocs.iter() {
-            old_children.entry(TreeKey(child.fst())).or_insert(child.snd());
-        }
-    }
-    for c in cs.iter() {
-        trie_added(old_children.get(&TreeKey(c.fst())).copied(), c.snd(), out);
     }
 }
 
@@ -1047,9 +1069,13 @@ fn trie_entries<'a, T>(root: Ref<'a, DiscrTree<T>>, out: &mut Vec<Ref<'a, T>>) {
     phm_all(root, &mut ts);
     let mut stack: Vec<Ref<'a, DiscrTrie<T>>> = ts.into_iter().map(|(_, t)| t).collect();
     while let Some(t) = stack.pop() {
-        let (vs, children) = t.try_node_fields().expect("a concrete trie node");
-        out.extend(vs.iter());
-        stack.extend(children.iter().map(|c| c.snd()));
+        match t.try_concrete().expect("a concrete trie node") {
+            lean_rt::containers::ConcreteDiscrTrie::Chain { child, .. } => stack.push(child),
+            lean_rt::containers::ConcreteDiscrTrie::Node { vs, children } => {
+                out.extend(vs.iter());
+                stack.extend(children.iter().map(|c| c.snd()));
+            }
+        }
     }
 }
 
@@ -1101,21 +1127,48 @@ fn main_core_in<C: Core>(rt: &mut Rt<H<C>>, args: &MainCore<'_>) -> R<MainOut> {
     let cfg = SimpCfg { max_discharge_depth: context.max_discharge_depth(), ..read_config(context.config()) };
     // The context shared by the callbacks: `Simp.State` for them is a fresh reference to `s`.
     let sref = rt.new_ref(args.s.clone());
-    // The callbacks run as `SimpM.run`'s `withSimpContext` runs them: at reducible transparency.
+    // The callbacks run as `SimpM.run`'s `withSimpContext` runs them: at reducible transparency,
+    // with `ctx.config.etaStruct` and `withTrackingZetaDeltaSet ctx.zetaDeltaSet`.
     let meta_ctx = {
         let kc = meta_ctx.keyed_config();
-        let cfg = if let Some((orig, red)) = &rt.host.simp_reducible_cfg_cache && orig.borrow().addr() == kc.addr() {
-            red.clone()
+        let cur = kc.config();
+        let new_kc = if cur.transparency() == 2 && cur.eta_struct() == cfg.eta_struct {
+            None
+        } else if let Some((orig, eta, red)) = &rt.host.simp_reducible_cfg_cache
+            && orig.borrow().addr() == kc.addr()
+            && *eta == cfg.eta_struct
+        {
+            Some(red.clone())
         } else {
-            let built = lean_rt::calls::config_set_transparency(rt, 2, kc.to_owned())?;
-            rt.host.simp_reducible_cfg_cache = Some((kc.to_owned(), built.clone()));
-            built
+            let mut c = cur.to_owned().into_mut();
+            c.set_transparency(2);
+            c.set_eta_struct(cfg.eta_struct);
+            let c = c.into_obj();
+            let key = super::config::key_in(c.borrow());
+            let mut built = kc.to_owned().into_mut();
+            built.set_config(c);
+            built.set_key(key);
+            let built = built.into_obj();
+            rt.host.simp_reducible_cfg_cache = Some((kc.to_owned(), cfg.eta_struct, built.clone()));
+            Some(built)
         };
-        if cfg.borrow().addr() == kc.addr() {
+        let zd = context.zeta_delta_set();
+        let zd_empty = zd.is_scalar();
+        let track_changed = meta_ctx.track_zeta_delta() != !zd_empty;
+        let zd_changed = !zd_empty && !meta_ctx.zeta_delta_set().same(zd);
+        if new_kc.is_none() && !track_changed && !zd_changed {
             meta_ctx.to_owned()
         } else {
             let mut m = meta_ctx.to_owned().into_mut();
-            m.set_keyed_config(cfg);
+            if let Some(kc) = new_kc {
+                m.set_keyed_config(kc);
+            }
+            if track_changed {
+                m.set_track_zeta_delta(!zd_empty);
+            }
+            if zd_changed {
+                m.set_zeta_delta_set(zd.to_owned());
+            }
             m.into_obj()
         }
     };
@@ -2246,7 +2299,7 @@ mod tests {
         Obj::<lean::DiscrKey>::const_(Obj::of_str(name), Obj::small(0))
     }
     fn trie(values: &[usize], children: Vec<Obj<lean_rt::view::Prod<lean::DiscrKey, DiscrTrie<Nat>>>>) -> Obj<DiscrTrie<Nat>> {
-        Obj::<DiscrTrie<Nat>>::new(Obj::array_of(values.iter().map(|&v| Obj::small(v))), Obj::array_of(children.into_iter()))
+        Obj::<DiscrTrie<Nat>>::node(Obj::array_of(values.iter().map(|&v| Obj::small(v))), Obj::array_of(children.into_iter()))
     }
     fn child(key: Obj<lean::DiscrKey>, trie: Obj<DiscrTrie<Nat>>) -> Obj<lean_rt::view::Prod<lean::DiscrKey, DiscrTrie<Nat>>> {
         Obj::pair(key, trie)

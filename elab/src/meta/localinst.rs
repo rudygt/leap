@@ -67,14 +67,18 @@ impl Meta {
         // A scope that differs only in opening namespaces without scoped instances (a declaration's own namespace)
         // has the same instance index: the namespaces change, and the caches across declarations stay.
         let same_index = self.instance_index_events(scope) == self.instance_index_events(&self.local.scope);
-        self.local.scope.clone_from(scope);
+        let prev_scope = std::mem::replace(&mut self.local.scope, scope.clone());
         if same_index {
             self.active_ns = scope_namespaces(scope);
             self.environment_generation += 1;
             self.synth.clear_scope_caches();
             return;
         }
-        self.rebuild_instance_view();
+        // Lean's activation of a namespace's scoped instances, and its end with the scope, change the instance extension
+        // and so drop the persistent instance cache; a local instance or an erasure (`classical`) does not.
+        let kept = |e: &&InstanceScopeEvent| matches!(e.action, InstanceScopeAction::View(_) | InstanceScopeAction::Open(_));
+        let keep_xcache = scope.iter().filter(kept).eq(prev_scope.iter().filter(kept));
+        self.rebuild_instance_view_inner(keep_xcache);
         self.synth.change_view(&**scope);
     }
 
@@ -128,12 +132,18 @@ impl Meta {
         }
     }
 
-    fn invalidate_instance_scope(&mut self) {
+    fn invalidate_instance_scope_inner(&mut self, clear_xcache: bool) {
         self.environment_generation += 1;
         self.entries_changed();
         self.synth.clear_scope_caches();
-        self.xcache.clear_answers();
+        if clear_xcache {
+            self.xcache.clear_answers();
+        }
         self.xcands.clear();
+    }
+
+    fn invalidate_instance_scope(&mut self) {
+        self.invalidate_instance_scope_inner(true);
     }
 
     pub(super) fn index_instance_registration(&mut self, index: u32) {
@@ -156,7 +166,11 @@ impl Meta {
     }
 
     pub(super) fn rebuild_instance_view(&mut self) {
-        self.invalidate_instance_scope();
+        self.rebuild_instance_view_inner(false);
+    }
+
+    fn rebuild_instance_view_inner(&mut self, keep_xcache: bool) {
+        self.invalidate_instance_scope_inner(!keep_xcache);
         self.clear_local_instance_suffix();
         self.local_insts.clear();
         self.erased_insts.clear();
@@ -253,7 +267,7 @@ impl Meta {
                 }
                 InstanceScopeAction::Open(_) => {}
                 InstanceScopeAction::Local(name, priority) => {
-                    self.invalidate_instance_scope();
+                    self.invalidate_instance_scope_inner(!keep_xcache);
                     self.local_insts.push((*name, *priority));
                     self.push_local_instance_entry(*name, *priority);
                 }
@@ -266,7 +280,7 @@ impl Meta {
         for index in pending {
             self.apply_instance_registration(index, &mut scoped);
         }
-        self.invalidate_instance_scope();
+        self.invalidate_instance_scope_inner(!keep_xcache);
     }
 
     fn apply_instance_view_change(&mut self, change: &InstanceViewChange) {
@@ -620,6 +634,52 @@ mod tests {
         m.restore_entries(saved);
         assert_eq!(m.instance_lparams(last), Some(0));
     }
+
+    #[test]
+    fn local_instance_scope_keeps_xcache_and_distinguishes_order() {
+        let (mut m, ty, class) = test_class();
+        let scoped = m.n("scoped");
+        let local = m.n("localInst");
+        let ns = m.n("Scoped");
+        register(&mut m, class, scoped, 1000, Some(ns));
+        m.env.push(Const { name: local, lparams: vec![], ty, kind: Kind::Axiom, unsafe_: false });
+        m.initialize_instance_view();
+        let scoped_expr = m.st.cnst(scoped, &[]);
+        let local_expr = m.st.cnst(local, &[]);
+
+        // Seed xcache in empty scope, push and pop a Local instance (as `classical` does), and verify xcache survives.
+        let k_empty = m.xkey(ty, &[], true).unwrap();
+        m.xcache_put(k_empty, &Some(crate::meta::synth::Cached { expr: scoped_expr, num_mvars: 0, lparams: vec![] }));
+        let before = m.local.scope.clone();
+        let with_local = Rc::new(vec![InstanceScopeEvent {
+            after: m.info.instance_record_count(),
+            action: InstanceScopeAction::Local(local, 10),
+        }]);
+        m.set_instance_scope(&with_local);
+        let k_local = m.xkey(ty, &[], true).unwrap();
+        assert!(m.xcache_get(&k_local).is_none());
+        m.xcache_put(k_local, &Some(crate::meta::synth::Cached { expr: local_expr, num_mvars: 0, lparams: vec![] }));
+        m.set_instance_scope(&before);
+        let k_after = m.xkey(ty, &[], true).unwrap();
+        assert_eq!(m.xcache_get(&k_after).flatten().unwrap().expr, scoped_expr);
+
+        // `[Open(ns), Local(local, 1000)]` and `[Local(local, 1000), Open(ns)]` differ in priority tie-break order.
+        let after = m.info.instance_record_count();
+        let open_then_local = Rc::new(vec![
+            InstanceScopeEvent { after, action: InstanceScopeAction::Open(ns) },
+            InstanceScopeEvent { after, action: InstanceScopeAction::Local(local, 1000) },
+        ]);
+        let local_then_open = Rc::new(vec![
+            InstanceScopeEvent { after, action: InstanceScopeAction::Local(local, 1000) },
+            InstanceScopeEvent { after, action: InstanceScopeAction::Open(ns) },
+        ]);
+        m.set_instance_scope(&open_then_local);
+        let k_ol = m.xkey(ty, &[], true).unwrap();
+        m.xcache_put(k_ol, &Some(crate::meta::synth::Cached { expr: local_expr, num_mvars: 0, lparams: vec![] }));
+        m.set_instance_scope(&local_then_open);
+        let k_lo = m.xkey(ty, &[], true).unwrap();
+        assert!(m.xcache_get(&k_lo).is_none());
+    }
 }
 
 /// Pre-overlay state for a lightweight overlay that only touches simp/defeq, reducibility, and/or unification hints.
@@ -627,13 +687,14 @@ pub(crate) struct LightSaved {
     pub(crate) simp: Option<crate::info::SimpSaved>,
     pub(crate) red: Option<(crate::info::Reducibility, u64)>,
     pub(crate) hints: Option<Option<Rc<super::unification_hint::Overlay>>>,
+    pub(crate) xcache: Option<super::xcache::XCache>,
 }
 
 /// State of an active top-level lightweight overlay: saved deltas until a non-overlay mutation promotes it to a
 /// full pre-overlay snapshot.
 pub(crate) enum SimpOnlyOverlay {
     Saved(LightSaved),
-    Promoted(EntriesSnapshot, Option<Rc<super::unification_hint::Overlay>>),
+    Promoted(EntriesSnapshot, Option<Rc<super::unification_hint::Overlay>>, Option<super::xcache::XCache>),
 }
 
 /// The engine's environment entries `Meta::save_entries` saved: its records' effects on `Info` and the instance
@@ -685,7 +746,7 @@ impl Meta {
         if let Some(hints) = &mut saved.hints {
             std::mem::swap(&mut self.hint_overlay, hints);
         }
-        self.simp_only_overlay = Some(SimpOnlyOverlay::Promoted(full, hints));
+        self.simp_only_overlay = Some(SimpOnlyOverlay::Promoted(full, hints, saved.xcache));
     }
 
     /// Save the environment's entries, before records that last only until `restore_entries`.
@@ -704,11 +765,15 @@ impl Meta {
 
     /// Go back to the entries `save_entries` saved, its local instances in force again.
     pub fn restore_entries(&mut self, saved: EntriesSnapshot) {
-        let inst_unchanged = self.synth.view == saved.view
-            && self.info.red.version() == saved.info.red.version()
+        let xcache_unchanged = self.info.red.version() == saved.info.red.version()
             && self.info.instances.len() == saved.info.instances.len()
-            && self.info.added_len() == saved.info.added_len()
+            && self.info.default_instance_record_count() == saved.info.default_instance_record_count()
+            && self.info.unification_hints.version() == saved.info.unification_hints.version()
             && self.info.classes.len() == saved.info.classes.len()
+            && self.local.scope.iter().filter(|e| matches!(e.action, InstanceScopeAction::View(_)))
+                .eq(saved.local.scope.iter().filter(|e| matches!(e.action, InstanceScopeAction::View(_))));
+        let inst_unchanged = xcache_unchanged
+            && self.synth.view == saved.view
             && self.local.base == saved.local.base
             && self.local.local_count == saved.local.local_count
             && crate::shared::Shared::ptr_eq(&self.local.scope, &saved.local.scope)
@@ -726,7 +791,7 @@ impl Meta {
         if !inst_unchanged {
             self.truncate_instance_lparams(self.local.base);
             self.prepare_instance_indexes();
-            self.invalidate_instance_scope();
+            self.invalidate_instance_scope_inner(!xcache_unchanged);
         } else {
             self.prepare_instance_lparams();
             if gen_changed {

@@ -3415,45 +3415,67 @@ impl Ranges for Shared<'_> {
 
 /// The next range of schedule positions worker `worker_id` checks: a chunk from the front of its own queue, else the
 /// back half (at most `STEAL_MAX`) of the fullest other queue, the first of equals; `None` once every queue is empty.
+/// Each queue's guard is released through `page_cache::unlock` as soon as it is read or written back, so no two are held
+/// at once.
 fn claim_range(
     queues: &[std::sync::Mutex<(usize, usize)>],
     worker_id: usize,
 ) -> Option<(usize, usize)> {
-    {
-        let mut own = queues[worker_id].lock().unwrap();
-        if own.0 < own.1 {
-            let take = (own.1 - own.0).min(LOCAL_CHUNK);
-            let s = own.0;
-            own.0 += take;
-            return Some((s, s + take));
-        }
+    use crate::storage::page_cache::unlock;
+    use std::sync::PoisonError;
+    let mut own = queues[worker_id].lock().unwrap_or_else(PoisonError::into_inner);
+    if own.0 < own.1 {
+        let take = (own.1 - own.0).min(LOCAL_CHUNK);
+        let s = own.0;
+        own.0 += take;
+        unlock(own);
+        return Some((s, s + take));
     }
-    let mut best_idx = 0usize;
-    let mut best_rem = 0usize;
-    let mut idx = 0usize;
-    while idx < queues.len() {
-        if idx != worker_id {
-            let guard = queues[idx].lock().unwrap();
-            let rem = guard.1 - guard.0;
-            if rem > best_rem {
-                best_idx = idx;
-                best_rem = rem;
-            }
-        }
-        idx += 1;
-    }
+    unlock(own);
+    let (best_idx, best_rem) = fullest(queues, worker_id, 0, 0, 0);
     if best_rem == 0 {
         return None;
     }
-    let mut q = queues[best_idx].lock().unwrap();
+    let mut q = queues[best_idx].lock().unwrap_or_else(PoisonError::into_inner);
     let rem = q.1 - q.0;
     if rem == 0 {
+        unlock(q);
         return None;
     }
     let steal = (rem / 2).clamp(1, STEAL_MAX).min(rem);
     let e = q.1;
     q.1 -= steal;
+    unlock(q);
     Some((e - steal, e))
+}
+
+/// The first of the fullest queues from `idx` on other than `worker_id`'s, against the fullest `(best_idx, best_rem)`
+/// before `idx`: `(best_idx, best_rem)` when none is fuller. Each queue is read through `remaining`.
+fn fullest(
+    queues: &[std::sync::Mutex<(usize, usize)>],
+    worker_id: usize,
+    idx: usize,
+    best_idx: usize,
+    best_rem: usize,
+) -> (usize, usize) {
+    if idx >= queues.len() {
+        return (best_idx, best_rem);
+    }
+    if idx != worker_id {
+        let rem = remaining(queues, idx);
+        if rem > best_rem {
+            return fullest(queues, worker_id, idx + 1, idx, rem);
+        }
+    }
+    fullest(queues, worker_id, idx + 1, best_idx, best_rem)
+}
+
+/// The positions left in queue `idx`, read under its guard, which is released through `page_cache::unlock`.
+fn remaining(queues: &[std::sync::Mutex<(usize, usize)>], idx: usize) -> usize {
+    let guard = queues[idx].lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let rem = guard.1 - guard.0;
+    crate::storage::page_cache::unlock(guard);
+    rem
 }
 
 /// Check the ranges `ranges` gives until none is left, recording in `progress.at` the original index of each range's

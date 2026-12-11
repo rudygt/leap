@@ -439,13 +439,6 @@ impl Meta {
         if rebuild {
             self.clear_local_instance_suffix();
         }
-        // A dependency new to the module's `extraModUses` is Lean's `modifyEnv` in `MetaM`, which drops the
-        // `synthInstance` cache.
-        if let crate::record::Record::ExtraModUse { module: dep, exported, meta } = *r
-            && !self.info.extra_mod_uses.contains_key(&(module, dep, exported, meta))
-        {
-            self.synth.change_view(("extraModUses", dep, exported, meta));
-        }
         let red_before = self.info.red.version();
         let first = self.info.instances.len();
         let added_inst = if self.restore_view_only && self.info.has_disk_views() {
@@ -522,6 +515,7 @@ impl Meta {
 
     pub(crate) fn reducibility_view_changed(&mut self) {
         self.xcache.clear_answers();
+        self.xcache.red_version = self.info.red.version();
         self.xcands.clear();
         self.synth.clear_scope_caches();
         self.synth.change_view(self.info.red.version());
@@ -604,6 +598,7 @@ impl Meta {
         self.import_revision = Some((self.env.revision(), self.env.len()));
         self.loaded = Some(modules.loaded(m));
         if !self.restore_view_only && self.visible.as_ref() == Some(&visible) {
+            self.xcache.red_version = self.info.red.version();
             return;
         }
         self.restore_view_only = false;
@@ -615,6 +610,7 @@ impl Meta {
         self.import_all_modules = modules.view(&visible).into_iter()
             .filter_map(|(n, _)| (n != module && visible.private(modules.index(n).expect("visible module"))).then_some(n)).collect();
         self.info.module_view_with_rank(&self.st.names, modules, &visible, Some(&self.import_rank), true);
+        self.xcache.red_version = self.info.red.version();
         self.environment_generation += 1;
         self.visible_constants = Some(visible.clone());
         self.visible = Some(visible);
@@ -654,6 +650,7 @@ impl Meta {
         } else {
             self.info.module_view_with_rank(&self.st.names, modules, &visible, None, false);
         }
+        self.xcache.red_version = self.info.red.version();
         self.environment_generation += 1;
         self.visible_constants = Some(visible.clone());
         self.visible = Some(visible);

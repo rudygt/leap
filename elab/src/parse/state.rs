@@ -10,7 +10,7 @@ use std::rc::Rc;
 /// A parser-extension entry (Lean's `ParserExtension.OLeanEntry`): the parser of a
 /// `Parser`, `TrailingParser`, `ParserDescr` or `TrailingParserDescr` declaration is read from the
 /// environment.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Entry {
     Token(crate::parse::tokens::TokenStr),
     /// A syntax node kind (`isValidSyntaxNodeKind`).

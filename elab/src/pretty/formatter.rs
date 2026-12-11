@@ -292,7 +292,7 @@ impl<'a, 'b> Formatter<'a, 'b> {
             P::SepByIndent { p: q, psep, .. } => self.sep_by_indent(q, psep),
             // `leadingNode` has no formatter of its own; `trailingNode`'s is its unfolding's (`trailingNodeAux`).
             P::LeadingNode { inner, .. } | P::TrailingNode { inner, .. } => self.run(inner),
-            P::SymbolNoAntiquot(sym) | P::NonReservedSymbolNoAntiquot(sym, _) => {
+            P::SymbolNoAntiquot(sym) | P::NonReservedSymbolNoAntiquot(sym, _) | P::DocCommentOpen(sym) => {
                 let written = self.g().symbol_get(p).map_or_else(|| sym.to_string(), |w| w.sym.to_string());
                 self.symbol(&sym, &written)
             }

@@ -5,10 +5,13 @@ and today's also into the dashboard's site (current/spend.{md,json}). Each VM's 
 usage` over the day). Its role is the pool's (pool.tsv), the worker it belongs to (remote/vms.tsv), kernel (named leap-kernel-* or seeded for
 the kernel, remote/kernel-seed-ID.log) or other. A pool VM's idle hours are its billed hours without a slot leased
 (leases.log); another VM's, those its busy samples (busy.log, every five minutes) found it idle, each sample standing
-for the time to the next one, ten minutes at most. The VMs counted are those Boat lists, those an earlier run saw (spend/vms.tsv) and those
-leased that day. A deleted VM's usage often can't be read: a finished day's 'unread' group is Boat's wallet total
-for the day minus the VMs counted."""
+for the time to the next one, ten minutes at most. The VMs counted are those Boat lists, the persistent ones an earlier run saw
+(spend/vms.tsv) and those leased that day, read from Boat 8 at a time; the CI's and nightlies' ephemeral VMs, once deleted, from
+the usage stateless-run.sh recorded when it deleted each (remote/stateless/usage.tsv, by the day of deletion). A deleted
+VM's usage often can't be read: a finished day's 'unread' group is Boat's wallet total for the day minus the VMs
+counted."""
 import datetime, json, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HOME = Path.home()
@@ -94,26 +97,43 @@ if (OUT / 'vms.tsv').exists():
     for line in (OUT / 'vms.tsv').read_text().splitlines():
         vm, typ, name = line.split('\t')
         seen[vm] = (typ, name)
+ephemeral = set()
 if (R / 'stateless/vms.tsv').exists():
     for line in (R / 'stateless/vms.tsv').read_text().splitlines():
         parts = line.split('\t')
         if len(parts) >= 3 and parts[0].startswith('bx_'):
-            seen[parts[0]] = (parts[1], parts[2])
+            ephemeral.add(parts[0])
+alive = set()
 for s in boat('list')['sandboxes']:
     seen[s['id']] = (s['type'], s.get('name') or '')
-(OUT / 'vms.tsv').write_text(''.join(f'{vm}\t{t}\t{n}\n' for vm, (t, n) in sorted(seen.items())))
+    alive.add(s['id'])
+# Ephemeral VMs are read from Boat only while they run; deleted ones come from their recorded usage (below).
+seen = {vm: v for vm, v in seen.items() if vm not in ephemeral or vm in alive}
+(OUT / 'vms.tsv').write_text(''.join(f'{vm}\t{t}\t{n}\n' for vm, (t, n) in sorted(seen.items()) if vm not in ephemeral))
 for line in (R / 'leases.log').read_text().splitlines():
     f = line.split()
     if len(f) >= 3 and f[2].startswith('bx_') and start.timestamp() <= int(f[0]) < end.timestamp():
         seen.setdefault(f[2], ('', ''))
 
-rows = []
-for vm, (typ, name) in seen.items():
+def usage(vm):
     try:
-        u = boat('usage', vm, '--since', start.isoformat(), '--until', end.isoformat())
+        return vm, boat('usage', vm, '--since', start.isoformat(), '--until', end.isoformat())
     except subprocess.CalledProcessError:
-        continue
-    if u['dollars'] == 0:
+        return vm, None
+
+
+rows = []
+recorded = R / 'stateless/usage.tsv'
+for line in recorded.read_text().splitlines() if recorded.exists() else ():
+    d, vm, name, secs, dollars = line.split('\t')
+    if d == day.isoformat() and vm not in alive and float(dollars) > 0:
+        rows.append({'vm': vm, 'type': 'xlarge', 'role': role(vm, name), 'hours': round(int(secs) / 3600, 2),
+                     'dollars': round(float(dollars), 2), 'idleHours': None})
+with ThreadPoolExecutor(max_workers=8) as ex:
+    used = list(ex.map(usage, seen))
+for vm, u in used:
+    typ, name = seen[vm]
+    if u is None or u['dollars'] == 0:
         continue
     hours = u['seconds'] / u['billingMultiplier'] / 3600
     r = role(vm, name)

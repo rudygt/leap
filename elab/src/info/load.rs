@@ -288,6 +288,9 @@ impl Info {
     pub(crate) fn instance_record_count(&self) -> usize {
         self.instance_records
     }
+    pub(crate) fn default_instance_record_count(&self) -> usize {
+        self.default_instance_records
+    }
 
     /// The discrimination tree keys of the `i`-th instance (stored for scoped and live-module registrations).
     pub fn inst_keys(&self, i: usize) -> &[crate::meta::discr::Key] {
@@ -410,6 +413,7 @@ impl Info {
                 }
             }
             Record::DefaultInstance { name, class, priority } => {
+                self.default_instance_records += 1;
                 self.added.push((module, Added::DefaultInstance { class: *class, inst: *name, prio: *priority }));
             }
             Record::Class { name, out_params, out_level_params } => {
@@ -1209,6 +1213,7 @@ impl Clone for Info {
             red: self.red.clone(),
             instances: self.instances.clone(),
             instance_records: self.instance_records,
+            default_instance_records: self.default_instance_records,
             inst_keys: self.inst_keys.clone(),
             added: self.added.clone(),
             namespace_heads: self.namespace_heads.clone(),

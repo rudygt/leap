@@ -199,73 +199,72 @@ impl<T: Copy + Default> Table<T> {
     }
 }
 
-/// Fixed-size direct-mapped cache with O(1) epoch clearing.
-/// Allocated lazily on first insertion so empty stores use zero heap memory.
-#[derive(Clone, Copy)]
-struct LossySlot<T: Copy> {
-    key: u64,
-    epoch: u32,
-    value: T,
-}
-
+/// Direct-mapped cache of `u32` values with O(1) epoch clearing, of up to `2^BITS` slots. It is allocated on first
+/// insertion, so that empty stores use no heap memory, at `2^FIRST_BITS` slots, and grows fourfold, dropping its
+/// entries, whenever half as many insertions as it has slots were made at its size: short-lived stores stay small.
+/// A slot is its key and its epoch and value packed (`epoch << 32 | value`); an all-zero slot is empty, as epoch 0
+/// is never current.
 #[derive(Clone)]
-pub(crate) struct Lossy<T: Copy, const BITS: u32> {
-    slots: Vec<LossySlot<T>>,
+pub(crate) struct Lossy<const BITS: u32> {
+    slots: Vec<[u64; 2]>,
+    /// `64 - log2(slots.len())`: the shift that maps a key's hash to a slot.
+    shift: u32,
+    /// Insertions at the current size, counted while it can still grow (at most half its slots).
+    inserted: usize,
     epoch: u32,
 }
 
-impl<T: Copy + Default, const BITS: u32> Default for Lossy<T, BITS> {
+const FIRST_BITS: u32 = 10;
+
+impl<const BITS: u32> Default for Lossy<BITS> {
     fn default() -> Self {
         Self {
             slots: Vec::new(),
+            shift: 64,
+            inserted: 0,
             epoch: 1,
         }
     }
 }
 
-impl<T: Copy + Default, const BITS: u32> Lossy<T, BITS> {
+impl<const BITS: u32> Lossy<BITS> {
     #[inline(always)]
-    fn idx(key: u64) -> usize {
-        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - BITS)) as usize
+    fn idx(&self, key: u64) -> usize {
+        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize
     }
 
     #[inline(always)]
-    pub(crate) fn get(&self, key: u64) -> Option<T> {
+    pub(crate) fn get(&self, key: u64) -> Option<u32> {
         if self.slots.is_empty() {
             return None;
         }
-        let slot = self.slots[Self::idx(key)];
-        if slot.epoch == self.epoch && slot.key == key {
-            Some(slot.value)
+        let [slot_key, packed] = self.slots[self.idx(key)];
+        if (packed >> 32) as u32 == self.epoch && slot_key == key {
+            Some(packed as u32)
         } else {
             None
         }
     }
 
     #[inline(always)]
-    pub(crate) fn insert(&mut self, key: u64, value: T) {
-        if self.slots.is_empty() {
-            self.alloc();
+    pub(crate) fn insert(&mut self, key: u64, value: u32) {
+        if self.slots.len() < 1 << BITS {
+            if self.inserted >= self.slots.len() / 2 {
+                self.grow();
+            }
+            self.inserted += 1;
         }
-        let i = Self::idx(key);
-        self.slots[i] = LossySlot {
-            key,
-            epoch: self.epoch,
-            value,
-        };
+        let i = self.idx(key);
+        self.slots[i] = [key, (u64::from(self.epoch) << 32) | u64::from(value)];
     }
 
     #[cold]
     #[inline(never)]
-    fn alloc(&mut self) {
-        self.slots = vec![
-            LossySlot {
-                key: 0,
-                epoch: 0,
-                value: T::default(),
-            };
-            1usize << BITS
-        ];
+    fn grow(&mut self) {
+        let bits = if self.slots.is_empty() { FIRST_BITS.min(BITS) } else { (64 - self.shift + 2).min(BITS) };
+        self.slots = vec![[0; 2]; 1usize << bits];
+        self.shift = 64 - bits;
+        self.inserted = 0;
     }
 
     #[inline]
@@ -276,22 +275,14 @@ impl<T: Copy + Default, const BITS: u32> Lossy<T, BITS> {
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             for slot in &mut self.slots {
-                slot.epoch = 0;
+                slot[1] &= u64::from(u32::MAX);
             }
             self.epoch = 1;
         }
     }
 
     pub(crate) fn size(&self) -> usize {
-        self.slots.capacity() * std::mem::size_of::<LossySlot<T>>()
-    }
-
-    #[cfg(any(debug_assertions, test))]
-    pub(crate) fn all_entries(&self, valid: impl Fn(u32, u32, T) -> bool) -> bool {
-        let epoch = self.epoch;
-        self.slots.iter().all(|slot| {
-            slot.epoch != epoch || valid((slot.key >> 32) as u32, slot.key as u32, slot.value)
-        })
+        self.slots.capacity() * std::mem::size_of::<[u64; 2]>()
     }
 }
 
@@ -325,5 +316,32 @@ mod tests {
         assert_eq!(t.get(1), None);
         t.insert(1, 42);
         assert_eq!(t.get(u64::MAX), None);
+    }
+
+    #[test]
+    fn lossy_answers_only_what_was_inserted_and_grows_to_its_bound() {
+        let mut c = Lossy::<12>::default();
+        assert_eq!((c.get(7), c.size()), (None, 0));
+        c.insert(7, 70);
+        assert_eq!((c.get(7), c.size()), (Some(70), 16 << FIRST_BITS));
+        let mut x: u64 = 1;
+        for _ in 0..20_000 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            c.insert(x, x as u32 ^ 0x5555);
+            assert_eq!(c.get(x), Some(x as u32 ^ 0x5555));
+        }
+        assert_eq!(c.size(), 16 << 12);
+        let mut hits = 0;
+        let mut y: u64 = 1;
+        for _ in 0..20_000 {
+            y = y.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            if let Some(v) = c.get(y) {
+                assert_eq!(v, y as u32 ^ 0x5555);
+                hits += 1;
+            }
+        }
+        assert!(hits > 1000);
+        c.clear();
+        assert_eq!(c.get(x), None);
     }
 }

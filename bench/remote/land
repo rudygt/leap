@@ -56,17 +56,23 @@ git show origin/main:bench/remote/land | cmp -s - "$(readlink -f "$0")" ||
 branch=${1#origin/}
 candidate=$(git rev-parse --verify -q "refs/remotes/origin/$branch^{commit}") ||
   { echo "land: origin has no branch $branch: push it from your VM first (git push origin $branch)" >&2; exit 2; }
-# The shared-data series the candidate reads (lib.sh's shared_series, by its Lean version): its working copy, whose
-# data land reads and regenerates, and in a subshell (series) its generations' functions.
-series() { source "$remote/lib.sh" && shared_series "$HOME/code/leap" "$candidate"; }
+# The shared-data series the landing reads (lib.sh's shared_series, by the Lean version of its merge with the target,
+# at series_rev): its working copy, whose data land reads and regenerates, and in a subshell (series) its generations'
+# functions.
+series() { source "$remote/lib.sh" && shared_series "$HOME/code/leap" "$series_rev"; }
 # The branch the candidate lands on: next (the next Lean version's port) when its elab/lean-meta/lean-toolchain is
-# origin/next's and not origin/main's, main otherwise.
+# origin/next's and not origin/main's, main otherwise. Branch next itself lands on main: that is a Lean version's
+# cutover.
 toolchain() { git show "$1:elab/lean-meta/lean-toolchain"; }
 target=main
-if git rev-parse -q --verify origin/next > /dev/null && [ "$(toolchain "$candidate")" = "$(toolchain origin/next)" ] &&
-    [ "$(toolchain "$candidate")" != "$(toolchain origin/main)" ]; then
+if [ "$branch" != next ] && git rev-parse -q --verify origin/next > /dev/null &&
+    [ "$(toolchain "$candidate")" = "$(toolchain origin/next)" ] && [ "$(toolchain "$candidate")" != "$(toolchain origin/main)" ]; then
   target=next
 fi
+# The merge takes the target's Lean version unless the candidate changed it since their merge base: a branch cut before
+# a cutover reads the target's series.
+series_rev=$candidate
+[ "$(toolchain "$candidate")" != "$(toolchain "$(git merge-base "origin/$target" "$candidate")")" ] || series_rev=$(git rev-parse "origin/$target")
 shared=$(series && echo "$SHARED")
 # One landing of a branch at a time, named as files can be.
 name=$(printf '%s' "$branch" | tr -c 'A-Za-z0-9._-' '_')
@@ -155,7 +161,15 @@ guard() {
     return
   fi
   echo "land: the CI on ${head:0:10}, into $dir (its progress below)" >&2
-  "$HOME/code/leap/bench/gate/gate.sh" "$head" "$dir" ||
+  local gate=0
+  "$HOME/code/leap/bench/gate/gate.sh" "$head" "$dir" || gate=$?
+  if [ "$gate" = 3 ]; then
+    (source "$remote/lib.sh" && thread_event "$(cat "$R/kernel-audit/infra")" "ci-runner-$(basename "$dir")" \
+      "$(jq -nc --arg dir "$dir" --arg branch "$branch" '{event: "the CI failed through the runner", dir: $dir, branch: $branch}')") || true
+    echo "land: the CI failed through the runner, not through your change (its verdict in $dir/verdict.txt; infra is told): land again" >&2
+    exit 1
+  fi
+  [ "$gate" = 0 ] ||
     { echo "land: the CI failed (above; its verdict in $dir/verdict.txt): run its failing items on your VM with the commands it ends with, then land again" >&2; exit 1; }
 }
 # sets SHA: the dependency sets made with SHA's elaborator (deps-sets.sh) into $staged, on the pool (the mathlib parts
@@ -218,7 +232,7 @@ enter() { local now; now=$(date +%s); timings+=("$step=$((now - step_since))"); 
 regenerated= published= late= pushed=
 # kill_tree PID: stop process PID and its descendants (a staging's remote-runs, which stop their jobs on the VMs).
 kill_tree() { local c; for c in $(ps -o pid= --ppid "$1"); do kill_tree "$c"; done; kill "$1" 2> /dev/null || true; }
-trap 'status=$?; rm -f "$err"; [ -z "${staging:-}" ] || kill_tree "$staging"; timings+=("$step=$(( $(date +%s) - step_since ))"); if [ -n "$regenerated" ] && [ -z "$published" ]; then if [ -n "$pushed" ]; then echo "land: main has the push, but its shared data generation is not published (above): publish it with (source bench/remote/lib.sh && shared_series ~/code/leap ${candidate:0:12} && shared_commit \"land ${head:0:12}\")" >&2; else echo "land: putting the shared data back to its published generation" >&2; (series && shared_restore && shared_discard); fi; fi
+trap 'status=$?; rm -f "$err"; [ -z "${staging:-}" ] || kill_tree "$staging"; timings+=("$step=$(( $(date +%s) - step_since ))"); if [ -n "$regenerated" ] && [ -z "$published" ]; then if [ -n "$pushed" ]; then echo "land: main has the push, but its shared data generation is not published (above): publish it with (source bench/remote/lib.sh && shared_series ~/code/leap ${series_rev:0:12} && shared_commit \"land ${head:0:12}\")" >&2; else echo "land: putting the shared data back to its published generation" >&2; (series && shared_restore && shared_discard); fi; fi
   jq -nc --argjson start "$started" --argjson end "$(date +%s)" --argjson status "$status" --arg candidate "$candidate" \
     --arg branch "$branch" --arg vm "$REMOTE_VM" --arg landed "$landed" --arg step "$step" --arg ci "$ci" --arg timings "${timings[*]}" \
     "{start: \$start, end: \$end, status: \$status, candidate: \$candidate, branch: \$branch, vm: \$vm, landed: \$landed, step: \$step, ci: \$ci, steps: (\$timings | split(\" \") | map(select(length > 0) | split(\"=\")) | reduce .[] as \$t ({}; .[\$t[0]] += (\$t[1] | tonumber)))}" \
@@ -392,7 +406,7 @@ if [ -n "$late" ]; then
 fi
 published=1
 [ -z "$regenerated" ] || exec 6>&-
-echo "land: ${landed:0:12} is on main" >&2
+echo "land: ${landed:0:12} is on $target" >&2
 exec 7>&-
 rm -rf "$stage"
 exit

@@ -34,9 +34,8 @@ pub(in crate::elab::lean_meta) struct LazyValue {
     /// Compact process-wide id of that section's artifact hash: another runtime finds its mapped module by this.
     artifact_id: u32,
     kind: u8,
-    /// `(owner_id, persisted_ref)`: `0` for a runtime-independent genuine `Expr` (values), or the creating
-    /// runtime's `tasks.owner_id()` for a persistent lasting `K_EXPR` handle (types).
-    built: std::sync::OnceLock<(usize, Persistent)>,
+    /// The runtime-independent expression graph of an observed value.
+    built: std::sync::OnceLock<Persistent>,
 }
 
 impl ExternalKind for LazyValue {
@@ -132,8 +131,7 @@ fn decode<C: Core>(h: &mut H<C>, l: &LazyValue) -> Expr {
     e
 }
 
-/// `o`, or for a lazy value root Lean's own persistent `Expr`, or for a lazy constant-type root a persistent lasting
-/// `K_EXPR` handle owned by this runtime (kept alive by the root so `collect_lasting` never sweeps its slot).
+/// Resolve a lazy value to its shared expression graph, or a lazy type to the lasting handle of this runtime.
 #[inline(always)]
 pub(in crate::elab::lean_meta) fn resolve<'a, C: Core>(rt: &mut Rt<H<C>>, o: Ref<'a>) -> R<Ref<'a>> {
     match o.external::<LazyValue>() {
@@ -145,48 +143,17 @@ pub(in crate::elab::lean_meta) fn resolve<'a, C: Core>(rt: &mut Rt<H<C>>, o: Ref
 #[inline(never)]
 fn built<'a, C: Core>(rt: &mut Rt<H<C>>, addr: usize, l: &'a LazyValue) -> R<Ref<'a>> {
     if l.kind == TYPE as u8 {
-        let owner = rt.tasks.owner_id();
-        if let Some(&(cached_owner, b)) = l.built.get() {
-            if cached_owner == owner {
-                return Ok(b.get());
-            }
-            if let Some(&b) = rt.host.exts.foreign_lazy_types.get(&addr) {
-                return Ok(b);
-            }
-            return super::env::import_work(rt, |rt| {
-                let e = decode(&mut rt.host, l);
-                let b = handles::term(&mut rt.host, e).erase().persist();
-                rt.host.exts.foreign_lazy_types.insert(addr, b);
-                Ok(b)
-            });
-        }
-        if rt.host.exts.in_lane_mode() {
-            if let Some(&b) = rt.host.exts.foreign_lazy_types.get(&addr) {
-                return Ok(b);
-            }
-            return super::env::import_work(rt, |rt| {
-                let e = decode(&mut rt.host, l);
-                let b = handles::term(&mut rt.host, e).erase().persist();
-                rt.host.exts.foreign_lazy_types.insert(addr, b);
-                Ok(b)
-            });
+        if let Some(&handle) = rt.host.exts.lazy_type_handles.get(&addr) {
+            return Ok(handle);
         }
         return super::env::import_work(rt, |rt| {
             let e = decode(&mut rt.host, l);
-            let mut handle = Some(handles::term(&mut rt.host, e).erase());
-            let &(cached_owner, b) = l.built.get_or_init(|| {
-                let persisted = handle.take().expect("a handle").persist();
-                (owner, Persistent::of(persisted).expect("persistent handle"))
-            });
-            if cached_owner == owner {
-                return Ok(b.get());
-            }
-            let b = handle.take().unwrap_or_else(|| handles::term(&mut rt.host, e).erase()).persist();
-            rt.host.exts.foreign_lazy_types.insert(addr, b);
-            Ok(b)
+            let handle = handles::term(&mut rt.host, e).erase().persist();
+            rt.host.exts.lazy_type_handles.insert(addr, handle);
+            Ok(handle)
         });
     }
-    if let Some(&(_, b)) = l.built.get() {
+    if let Some(&b) = l.built.get() {
         return Ok(b.get());
     }
     if rt.host.exts.in_lane_mode() {
@@ -207,9 +174,9 @@ fn built<'a, C: Core>(rt: &mut Rt<H<C>>, addr: usize, l: &'a LazyValue) -> R<Ref
         let mut graph = Some(genuine(rt, e)?);
         // Only the initialization that wins makes its graph persistent: another thread's graph of the same value, built
         // meanwhile, stays owned and is dropped here.
-        let &(_, b) = l.built.get_or_init(|| {
+        let b = l.built.get_or_init(|| {
             let persisted = graph.take().expect("a graph").persist();
-            (0, Persistent::of(persisted).expect("persistent graph"))
+            Persistent::of(persisted).expect("persistent graph")
         });
         if graph.is_none() {
             rt.host.exts.lazy_values.built[l.kind as usize] += 1;
@@ -391,11 +358,14 @@ mod tests {
                 assert_eq!(rt.host.exts.lazy_values.decoded[TYPE], 0);
 
                 // Inspect root1 through every handle path; root2 stays untouched.
+                let e1 = handles::expr_handle(&mut rt.host, root1.borrow()).unwrap().expect("decoded type");
+                let handle1 = handles::term(&mut rt.host, e1);
+                // Publishing a task can mark the handle shared before Lean first inspects the lazy type.
+                handle1.mark_mt();
+                assert!(resolve(rt, root1.borrow()).unwrap().same(handle1.borrow().erase()));
                 assert_eq!(handles::case_tag(rt, root1.borrow()).unwrap(), handles::tags::FORALL);
                 assert_eq!(rt.host.exts.lazy_values.decoded[TYPE], 1);
                 assert_eq!(rt.host.exts.lazy_values.built[TYPE], 0, "lazy type must not build genuine Lean Expr");
-                let e1 = handles::expr_handle(&mut rt.host, root1.borrow()).unwrap().expect("decoded type");
-                let handle1 = handles::term(&mut rt.host, e1);
                 assert_eq!(handles::expr_flags(rt, root1.borrow()).unwrap(), handles::expr_flags(rt, handle1.borrow().erase()).unwrap());
                 assert_eq!(handles::expr_range(rt, root1.borrow()).unwrap(), handles::expr_range(rt, handle1.borrow().erase()).unwrap());
                 assert_eq!(handles::sproj(rt, root1.borrow(), 3, 8).unwrap(), handles::sproj(rt, handle1.borrow().erase(), 3, 8).unwrap());
@@ -403,7 +373,7 @@ mod tests {
                 let dom_lazy = handles::proj(rt, root1.borrow(), 1).unwrap().to_owned();
                 let dom_handle = handles::proj(rt, handle1.borrow().erase(), 1).unwrap().to_owned();
                 assert_eq!(handles::to_expr(&mut rt.host, dom_lazy.borrow()).unwrap(), handles::to_expr(&mut rt.host, dom_handle.borrow()).unwrap());
-                // The TYPE root keeps its persistent lasting handle alive across `collect_lasting`.
+                // The runtime keeps the resolved handle alive across `collect_lasting`.
                 drop(handle1);
                 rt.host.hs.collect_lasting();
                 let dom_after_gc = handles::proj(rt, root1.borrow(), 1).unwrap().to_owned();

@@ -286,7 +286,7 @@ structure JoinedOK (H : HistoryCut) (Q : List SubmittedRecord) (j : JoinedJob) :
 
 ```
 
-Here `viewPhysicalSignature d := ⟨d.name, d.params.val, d.ty⟩`, in the field order of `SignatureView`. In `dependencies`, retain the result of `dep_ok` on each submitted root before insertion; it includes the body of a theorem or opaque job even when the row hides the body. `JoinedOK.validated` is taken from the same worker's returned validation bind. Project `name` then, using `validate_kind_of_name` and the equality of the dispatch and capture name cells. The physical typing certificate alone has no name-exclusion conclusion.
+Here `viewPhysicalSignature d := ⟨d.name, d.params.val, d.ty⟩`, in the field order of `SignatureView`. In `dependencies`, retain the result of `dep_ok` on each submitted root before insertion; it includes the body of a theorem or opaque job even when the row hides the body. At the Rust pin `55f09f3508`, `JoinedOK.validated` is taken from the same worker's returned validation bind; the current kernel's worker does not validate (`check.rs:18-50`), and there `name` comes from `JobOf.name`. Project `name` then, using `validate_kind_of_name` and the equality of the dispatch and capture name cells. The physical typing certificate alone has no name-exclusion conclusion.
 
 ```lean
 /-- The returned dispatch that created the pending batch, kept as the call itself. -/
@@ -708,7 +708,7 @@ Then `footIn`. Proof: show by induction on `CFootprint Wp g K n` that a physical
 
 ## Reserved names of constant records (`ConstNameOK`)
 
-`ConstNameOK` follows from the job's successful check, which begins with `builtins::validate` (`check_validated_ok`, `layered/Layered/Check/ParseSoundness.lean:497`).
+`ConstNameOK` is established at declare: `Input::install` validates the signature (`validate_signature`, `builtins::validate`) before it inserts the row and queues the job (`parse.rs:1817-1827`), and the flush's check does not validate again (`check.rs:18-50`). In the session proof `JobOf.name` carries the resulting fact about the captured record to `JoinedOK.name`. In the stateful proof `RepJobsModel` and `Model.Inv` recover the same exclusion from the job's model row (`stateful-layer-rep.md` §4).
 
 **Lemma (`validate_kind_of_name`).** If `builtins.validate t env ctx d = ok (.Ok (), t')` and the text of `d.name` is `nm`: (i) if `nm ∈ quotientNames` (`layered/Layered/Builtins/Validate.lean:25-27`) then `d.kind = .Quot _`; (ii) if `nm` is one of `Eq`, `Nat`, `Nat.zero`, `Nat.succ`, `Bool`, `Bool.false`, `Bool.true` then `d.kind` is an `Inductive` or a `Constructor`. Proof: unfold `builtins.validate` as in `validate_reserved_safe` (Validate.lean:83-140) down to the test on the shape. (i) A quotient name has no reserved shape (`reserved_shape` is a chain of string comparisons, none a quotient name), so the `else` branch at `builtins.rs:77-83` is taken, which returns `Ok` only for `Kind::Quot`. (ii) For these seven names `reserved_shape` returns an `Inductive` or `Constructor` shape (`builtins.rs:163-184`; by the comparison chain, as in `reserved_shape_axiom_name`, `layered/Layered/Check/InstallFrame.lean:345`), and the match at `builtins.rs:88-116` returns an error unless the kind is the shape's.
 

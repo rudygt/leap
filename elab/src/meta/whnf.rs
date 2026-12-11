@@ -995,7 +995,7 @@ impl Meta {
         prefix: usize,
         nalts: usize,
     ) -> R<Option<Result<(usize, crate::term::Args, bool), Option<Expr>>>> {
-        if self.opts.diagnostics || self.cfg.no_beta {
+        if self.opts.diagnostics || self.cfg.no_beta || self.cfg.no_iota {
             return Ok(None);
         }
         let (raw_val, ps) = {
@@ -1827,9 +1827,22 @@ impl Meta {
         }
         Ok(r)
     }
-    /// `whnfImp`'s step: explicit-substitution WHNF closure evaluation.
+    /// `whnfImp`'s step: explicit-substitution WHNF closure evaluation (or step-by-step under diagnostics
+    /// so intermediate unfolded terms populate and hit `diagnostic_whnf`).
     fn whnf_steps(&mut self, e: Expr) -> R<Expr> {
-        let (e1, kind) = self.eval_whnf_to_expr(e)?;
+        let (e1, kind, tail) = if self.opts.diagnostics {
+            let e1 = self.whnf_core(e)?;
+            if let Some(v) = self.reduce_nat(e1)? {
+                (v, super::eval::WhnfKind::Nat, false)
+            } else if let Some(e2) = self.unfold_definition(e1)? {
+                (e2, super::eval::WhnfKind::Unfolded(1), true)
+            } else {
+                (e1, super::eval::WhnfKind::Core, false)
+            }
+        } else {
+            let (e1, kind) = self.eval_whnf_to_expr(e)?;
+            (e1, kind, false)
+        };
         match kind {
             super::eval::WhnfKind::Nat => {
                 crate::units::unit(crate::units::Path::Whnf);
@@ -1839,7 +1852,7 @@ impl Meta {
                 for _ in 0..n {
                     crate::units::unit(crate::units::Path::Whnf);
                 }
-                Ok(e1)
+                if tail { self.whnf(e1) } else { Ok(e1) }
             }
             super::eval::WhnfKind::Core => {
                 if e1 != e {

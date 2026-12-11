@@ -159,11 +159,23 @@ pub(super) fn run_completed<H: Host>(rt: &mut Rt<H>) -> bool {
     ran
 }
 
+fn has_concurrent_work<H: Host>(rt: &Rt<H>) -> bool {
+    rt.tasks.sched.fibers.iter().flatten().count() > 1
+        || rt.tasks.ready.iter().any(|q| !q.is_empty())
+        || !rt.tasks.event_completions.is_empty()
+        || !rt.tasks.dependents.is_empty()
+        || !rt.background_tasks.is_empty()
+        || leap_sys::uv::loop_alive()
+}
+
 /// Run a blocking call while the event loop and other tasks can make progress.
 pub fn blocking<H: Host, T: Send + 'static>(rt: &mut Rt<H>, f: impl FnOnce() -> T + Send + 'static) -> R<T> {
     let fiber = running(rt);
     if rt.tasks.sched.fibers[fiber].as_ref().unwrap().io_request.is_some() {
         return trap("a synchronous callback started a second blocking I/O request");
+    }
+    if !has_concurrent_work(rt) {
+        return Ok(f());
     }
     let (mut sender, receiver) = background_work::<T>()?;
     crate::obj::note_multithreaded();

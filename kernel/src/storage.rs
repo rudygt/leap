@@ -176,7 +176,7 @@ impl<T> Base<T> {
     }
     /// Lookup in the frozen sequence followed by an arena's private suffix.
     /// Subtracting with wrap lets out-of-range packed-prefix indices miss the
-    /// suffix bounds check before the cold lookup; a well-formed arena cannot
+    /// suffix bounds check before the packed lookup; a well-formed arena cannot
     /// span that wrap.
     #[inline(always)]
     pub(crate) fn get_with_tail<'a>(&'a self, i: usize, tail: &'a [T]) -> Option<&'a T>
@@ -187,7 +187,8 @@ impl<T> Base<T> {
         if let Some(value) = tail.get(i.wrapping_sub(self.len)) { return Some(value); }
         self.get_packed(i)
     }
-    #[cold]
+    /// A read past the in-memory values: on a base loaded from an image, the path of most reads.
+    #[inline]
     fn get_packed(&self, i: usize) -> Option<&T>
     where
         T: PageRecord,

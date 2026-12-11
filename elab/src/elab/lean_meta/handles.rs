@@ -1443,8 +1443,12 @@ pub fn case_tag<C: Core>(rt: &mut Rt<MetaHost<C>>, o: Ref) -> R<usize> {
         return trap("use of an engine term from an earlier declaration");
     }
     match k {
-        // `ModuleData`'s one constructor, and a lazy simp trie's.
-        super::env::K_MODULE_DATA | super::simp::trie::lazy::K_LAZY_TRIE | super::simp::trie::lazy::K_LAZY_INST_TRIE => Ok(0),
+        // `ModuleData`'s one constructor.
+        super::env::K_MODULE_DATA => Ok(0),
+        // `DiscrTree.Trie` has two constructors (`chain` = 0, `node` = 1).
+        super::simp::trie::lazy::K_LAZY_TRIE | super::simp::trie::lazy::K_LAZY_INST_TRIE => {
+            super::simp::trie::lazy::tag(rt, o)
+        }
         _ => trap(format!("case on an external object of kind {k}")),
     }
 }
@@ -1732,6 +1736,15 @@ pub fn expr_data<C: Core>(rt: &mut Rt<MetaHost<C>>, o: Ref) -> R<u64> {
         return Ok(v);
     }
     expr_data_slow(rt, o)
+}
+
+/// Hash a native expression with the same hash used by Lean's Expr hash maps.
+pub(super) fn native_expr_hash<C: Core>(rt: &mut Rt<MetaHost<C>>, e: Expr) -> R<u32> {
+    if let Some(data) = expr_data_native(&mut rt.host, e)? {
+        return Ok(data as u32);
+    }
+    let obj = super::boundary::lean_expr(&mut rt.host, e);
+    Ok(expr_data(rt, obj.borrow().erase())? as u32)
 }
 
 /// Lean's `Name.hash` computed directly from the native `Names` store without allocating a Lean `Name`.
@@ -2633,7 +2646,7 @@ fn to_expr_go<C: Core>(h: &mut MetaHost<C>, o: Ref) -> R<Expr> {
 }
 
 /// A Lean `KVMap` (a list of `(Name × DataValue)` pairs) as the store's.
-fn kv_of<C: Core>(h: &mut MetaHost<C>, mut l: Ref) -> R<KV> {
+pub(super) fn kv_of<C: Core>(h: &mut MetaHost<C>, mut l: Ref) -> R<KV> {
     let mut es = Vec::new();
     while !l.is_scalar() {
         let p = l.field(0);

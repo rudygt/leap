@@ -36,22 +36,71 @@ impl<C: Core> Elab<C> {
         self.enable_realization_context(c);
     }
 
+    /// [`Self::enable_realizations`] for Lean code's `enableRealizationsForConst`, whose environment has `c` at
+    /// `status`: a status the code set is the engine's only once the code returns.
+    pub(in crate::elab) fn enable_lean_realizations(&mut self, c: Name, status: crate::info::Red) {
+        let red = &self.m.info().red;
+        if red.get(&c).copied().unwrap_or(crate::info::Red::Semireducible) == status {
+            return self.enable_realizations(c);
+        }
+        let mut red = red.clone();
+        red.insert(c, status);
+        self.equation_views.enable(c, &red);
+        self.enable_realization_context(c);
+    }
+
     /// Record that `c` has a realization context from now on, after those given before.
     pub(in crate::elab) fn enable_realization_context(&mut self, c: Name) {
         let next = self.realizations_enabled.len();
         self.realizations_enabled.entry(c).or_insert(next);
+        if self.m.env().index_of(c).is_some() {
+            let env_len = self.m.env().len();
+            self.realization_env_len.entry(c).or_insert(env_len);
+        }
+    }
+
+    /// Whether `n` was declared after the active `realizeConst` owner's realization context was enabled, so it is
+    /// hidden from the realization environment.
+    pub(in crate::elab) fn hidden_by_realization(&self, n: Name) -> bool {
+        let Some(&for_const) = self.realizing.last() else { return false };
+        let Some(&start_len) = self.realizing_env_len.last() else { return false };
+        if self.is_imported_const(n)
+            || self.realized_consts.contains(&n)
+            || self.branch_realized.contains(&n)
+            || self.async_realized.contains(&n)
+        {
+            return false;
+        }
+        let Some(idx) = self.m.env().index_of(n) else { return false };
+        if idx >= start_len {
+            return false;
+        }
+        let snap_len = if self.is_imported_const(for_const) {
+            self.m.env().imported_len()
+        } else if let Some(&len) = self.realization_env_len.get(&for_const) {
+            len.max(self.m.env().index_of(for_const).map_or(0, |i| i + 1))
+        } else {
+            return false;
+        };
+        idx >= snap_len
     }
 
     /// Whether `n` is a constant of an imported module: of another module of the build, or of the dependencies'
     /// snapshot.
-    fn is_imported_const(&self, n: Name) -> bool {
+    pub(in crate::elab) fn is_imported_const(&self, n: Name) -> bool {
         self.m.module_of(n).is_some() || self.m.env().index_of(n).is_some_and(|i| i < self.m.env().imported_len())
     }
 
-    pub(super) fn check_realization_owner(&self, owner: Name) -> R<()> {
+    pub(super) fn check_realization_owner(&self, owner: Name, const_name: Option<Name>) -> R<()> {
         if self.can_realize_for(owner) { return Ok(()); }
-        let name = self.m.st_ref().names.display(owner);
-        err(format!("trying to realize `Lean.ConstantInfo` value but `enableRealizationsForConst` must be called for '{name}' first"))
+        let owner = self.m.st_ref().names.display(owner);
+        match const_name {
+            Some(c) => {
+                let c = self.m.st_ref().names.display(c);
+                err(format!("trying to realize `{c}` but `enableRealizationsForConst` must be called for `{owner}` first"))
+            }
+            None => err(format!("trying to realize `Lean.ConstantInfo` value but `enableRealizationsForConst` must be called for `{owner}` first")),
+        }
     }
 
     /// A constant realized on demand: in a file build a constant of the module (one an imported module realized too
@@ -65,7 +114,7 @@ impl<C: Core> Elab<C> {
 
     /// Add a realization whose name may also be reserved by a Lean predicate.
     pub(in crate::elab) fn add_realized_const_with_reservation(&mut self, for_const: Name, c: Const, lean_reserved: bool) -> R<()> {
-        self.check_realization_owner(for_const)?;
+        self.check_realization_owner(for_const, Some(c.name))?;
         let name = c.name;
         self.note_realized(name);
         if !self.in_file {

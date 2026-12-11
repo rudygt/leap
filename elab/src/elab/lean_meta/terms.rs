@@ -15,7 +15,7 @@ use lean_rt::view::{List, Nat, Opt};
 use lean_rt::views::{self as lean, DataValueView, ExprView, LevelView, LiteralView};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-mod levels;
+pub(super) mod levels;
 pub(super) mod constructors;
 pub(super) mod queries;
 mod sharing;
@@ -168,7 +168,7 @@ fn known_expr<C: Core>(h: &mut MetaHost<C>, e: E) -> R<Option<crate::expr::Expr>
 pub(super) fn has_fvar<C: Core>(rt: &mut Rt<H<C>>, o: E) -> R<bool> {
     Ok((expr_flags(rt, o)? >> 40) & 1 == 1)
 }
-fn has_mvar<C: Core>(rt: &mut Rt<H<C>>, o: E) -> R<bool> {
+pub(super) fn has_mvar<C: Core>(rt: &mut Rt<H<C>>, o: E) -> R<bool> {
     Ok((expr_flags(rt, o)? >> 41) & 1 == 1)
 }
 
@@ -625,7 +625,7 @@ pub fn level_eq<C: Core>(rt: &mut Rt<H<C>>, a: Ref<lean::Level>, b: Ref<lean::Le
         _ => unreachable!("levels of one constructor"),
     }
 }
-fn levels_eq<C: Core>(rt: &mut Rt<H<C>>, mut a: Ref<List<lean::Level>>, mut b: Ref<List<lean::Level>>) -> R<bool> {
+pub(super) fn levels_eq<C: Core>(rt: &mut Rt<H<C>>, mut a: Ref<List<lean::Level>>, mut b: Ref<List<lean::Level>>) -> R<bool> {
     loop {
         match (a.uncons(), b.uncons()) {
             (None, None) => return Ok(true),
@@ -642,6 +642,17 @@ fn levels_eq<C: Core>(rt: &mut Rt<H<C>>, mut a: Ref<List<lean::Level>>, mut b: R
 
 fn name_eq(x: Ref<lean::Name>, y: Ref<lean::Name>) -> bool {
     lean_rt::name::eq(x, y)
+}
+
+/// Stock's `mdata_data(a) == mdata_data(b)` on Lean's metadata maps, as the store compares its own
+/// ([`crate::env::Store::mdata_eqv`]).
+fn kvmap_eq<C: Core>(rt: &mut Rt<H<C>>, a: Ref<lean::KVMap>, b: Ref<lean::KVMap>) -> R<bool> {
+    if a.same(b) {
+        return Ok(true);
+    }
+    let ka = super::handles::kv_of(&mut rt.host, a.erase())?;
+    let kb = super::handles::kv_of(&mut rt.host, b.erase())?;
+    Ok(rt.elab().m.st_ref().mdata_eqv(ka, kb))
 }
 
 /// Structural equality of terms on Lean objects: `Expr.equal` with `binders`, `Expr.eqv` (binder names and
@@ -803,6 +814,10 @@ pub fn eq<'a, 'b, C: Core>(rt: &mut Rt<H<C>>, a: E<'a>, b: E<'b>, binders: bool)
                     continue;
                 }
                 (ExprView::Mdata(x), ExprView::Mdata(y)) => {
+                    let (da, db) = (x.data(rt)?, y.data(rt)?);
+                    if !kvmap_eq(rt, da, db)? {
+                        return Ok(false);
+                    }
                     let (ba, bb) = (x.expr(rt)?, y.expr(rt)?);
                     if !ba.same(bb) { todo.push((ba, bb)); }
                     continue;
@@ -924,7 +939,13 @@ pub fn eq<'a, 'b, C: Core>(rt: &mut Rt<H<C>>, a: E<'a>, b: E<'b>, binders: bool)
                 }
                 todo.extend([(x.type_(rt)?, y.type_(rt)?), (x.value(rt)?, y.value(rt)?), (x.body(rt)?, y.body(rt)?)]);
             }
-            (ExprView::Mdata(x), ExprView::Mdata(y)) => todo.push((x.expr(rt)?, y.expr(rt)?)),
+            (ExprView::Mdata(x), ExprView::Mdata(y)) => {
+                let (da, db) = (x.data(rt)?, y.data(rt)?);
+                if !kvmap_eq(rt, da, db)? {
+                    return Ok(false);
+                }
+                todo.push((x.expr(rt)?, y.expr(rt)?));
+            }
             (ExprView::Proj(x), ExprView::Proj(y)) => {
                 if !name_eq(x.type_name(rt)?, y.type_name(rt)?) || !x.idx(rt)?.eq(y.idx(rt)?) {
                     return Ok(false);
@@ -1131,7 +1152,12 @@ pub(super) fn eq_native_lean<'b, C: Core>(rt: &mut Rt<H<C>>, ea: crate::expr::Ex
                 };
                 if !ok { return Ok(false); }
             }
-            (NE::MData(_, body), ExprView::Mdata(v)) => {
+            (NE::MData(kv, body), ExprView::Mdata(v)) => {
+                let data = v.data(rt)?;
+                let lean_kv = super::handles::kv_of(&mut rt.host, data.erase())?;
+                if !rt.elab().m.st_ref().mdata_eqv(kv, lean_kv) {
+                    return Ok(false);
+                }
                 todo.push((body, v.expr(rt)?));
             }
             (NE::Proj(s, idx, body), ExprView::Proj(v)) => {
@@ -2263,6 +2289,26 @@ fn beta<C: Core>(rt: &mut Rt<H<C>>, f: E, args: &[E]) -> R<Obj<lean::Expr>> {
     }
     let r = instantiate(rt, body, 0, &args[..k], true)?;
     apply(rt, r, &args[k..])
+}
+
+/// Lean's `Expr.headBeta`: peel leading `App`s and beta-reduce leading `Lam`s iteratively.
+pub(super) fn head_beta<C: Core>(rt: &mut Rt<H<C>>, mut e: Obj<lean::Expr>) -> R<Obj<lean::Expr>> {
+    loop {
+        let mut cur = e.borrow();
+        let mut rev_args: smallvec::SmallVec<[Obj<lean::Expr>; 4]> = smallvec::SmallVec::new();
+        while let ExprView::App(a) = cur.view(rt)? {
+            rev_args.push(a.arg(rt)?.to_owned());
+            cur = a.fn_(rt)?;
+        }
+        if rev_args.is_empty() || !matches!(cur.view(rt)?, ExprView::Lam(_)) {
+            return Ok(e);
+        }
+        rev_args.reverse();
+        let refs: smallvec::SmallVec<[E; 4]> = rev_args.iter().map(Obj::borrow).collect();
+        let reduced = beta(rt, cur, &refs)?;
+        drop(refs);
+        e = reduced;
+    }
 }
 
 /// Running a host replacement and the Lean code it replaces on the same arguments.

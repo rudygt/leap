@@ -6,12 +6,37 @@ use std::rc::Rc;
 
 /// The engine's entries before the first record a Lean environment layer took at overlay depth `depth`, and every
 /// change to them at that depth since, with its layer.
-#[derive(Clone)]
 pub struct EntryJournal {
     depth: usize,
     base: Rc<super::localinst::EntriesSnapshot>,
     takes: im::Vector<(RecordLayer, Take)>,
     hidden: RecordLayerMask,
+    /// Outer `xcache` stashed when a non-module Lean layer first alters instances, reducibility or unification hints,
+    /// restored if `select_record_layers` or `exit_entries` hides every such layer (e.g. `withoutModifyingEnv`).
+    base_xcache: Option<super::xcache::XCache>,
+    base_xcache_dirty: bool,
+}
+
+impl Clone for EntryJournal {
+    fn clone(&self) -> Self {
+        Self {
+            depth: self.depth,
+            base: self.base.clone(),
+            takes: self.takes.clone(),
+            hidden: self.hidden.clone(),
+            base_xcache: None,
+            base_xcache_dirty: self.base_xcache_dirty,
+        }
+    }
+}
+
+fn take_affects_synth(t: &Take) -> bool {
+    matches!(t, Take::Entry(
+        Record::Instance { .. }
+        | Record::DefaultInstance { .. }
+        | Record::Reducibility { .. }
+        | Record::UnificationHint { .. }
+    ))
 }
 
 /// A change to the engine's entries: a record (`add_held_entry`), a local simp record down to the scope at a depth
@@ -73,7 +98,37 @@ impl Meta {
             }
             if !journaled {
                 let base = Rc::new(self.save_entries());
-                self.entry_journals.push(EntryJournal { depth, base, takes: im::Vector::new(), hidden: RecordLayerMask::default() });
+                self.entry_journals.push(EntryJournal {
+                    depth, base, takes: im::Vector::new(), hidden: RecordLayerMask::default(),
+                    base_xcache: None, base_xcache_dirty: false,
+                });
+            }
+        }
+        if visible && take_affects_synth(&t) && (journaled || layer != MODULE_LAYER) {
+            if layer == MODULE_LAYER {
+                let journal = self.entry_journals.last_mut().expect("the overlay depth's journal");
+                journal.base_xcache = None;
+                journal.base_xcache_dirty = true;
+            } else {
+                let stash = {
+                    let journal = self.entry_journals.last().expect("the overlay depth's journal");
+                    journal.base_xcache.is_none() && !journal.base_xcache_dirty
+                };
+                if stash {
+                    // A status change of a constant leaves in force the answers found before the constant existed, as
+                    // Lean's declaration change log does (`checkDeclChangeLog`); other changes start the layer afresh.
+                    let env = match &t {
+                        Take::Entry(Record::Reducibility { name, .. }) => {
+                            let cut = self.env.index_of(*name).unwrap_or_else(|| self.env.len());
+                            let mut kept = self.xcache.clone();
+                            kept.keep_older_than(cut);
+                            kept
+                        }
+                        _ => self.xcache.environment(),
+                    };
+                    let prev = std::mem::replace(&mut self.xcache, env);
+                    self.entry_journals.last_mut().expect("the overlay depth's journal").base_xcache = Some(prev);
+                }
             }
         }
         let changed = visible && self.apply_take(&t);
@@ -114,11 +169,12 @@ impl Meta {
     }
 
     /// End the innermost overlay's journal and return the view for its records that go to the parent.
-    pub(crate) fn close_entry_journal(&mut self, depth: usize) -> RecordLayerMask {
+    pub(crate) fn close_entry_journal(&mut self, depth: usize) -> (RecordLayerMask, Option<super::xcache::XCache>) {
         if self.entry_journals.last().is_some_and(|j| j.depth > depth) {
-            return self.entry_journals.pop().expect("an overlay journal").hidden;
+            let j = self.entry_journals.pop().expect("an overlay journal");
+            return (j.hidden, j.base_xcache);
         }
-        RecordLayerMask::default()
+        (RecordLayerMask::default(), None)
     }
 
     /// Restore the native registrations of the layers the selected environment sees.
@@ -132,17 +188,37 @@ impl Meta {
         let Some(journal) = self.entry_journals.last_mut().filter(|j| j.depth == depth && changed(j)) else {
             return false;
         };
+        let prev_hidden = journal.hidden.clone();
         for &(layer, _) in &journal.takes {
             if let Some(selected) = visibility(layer) { journal.hidden.set(layer, selected); }
         }
         let (base, takes, hidden) = (journal.base.clone(), journal.takes.clone(), journal.hidden.clone());
+        let synth_changed = takes.iter().any(|(layer, t)| {
+            prev_hidden.sees(*layer) != hidden.sees(*layer) && take_affects_synth(t)
+        });
+        let visible_affects_synth = takes.iter().any(|(layer, t)| hidden.sees(*layer) && take_affects_synth(t));
+        let restored_xcache = if !synth_changed {
+            let env = self.xcache.environment();
+            Some(std::mem::replace(&mut self.xcache, env))
+        } else if !visible_affects_synth {
+            journal.base_xcache.take()
+        } else {
+            None
+        };
         let scope = self.local.scope.clone();
+        let hints_before = self.info.unification_hints.version();
         self.restore_entries((*base).clone());
         for (layer, t) in &takes {
             if hidden.sees(*layer) { self.apply_take(t); }
         }
         self.set_instance_scope(&scope);
-        self.unification_hints_changed();
+        if self.info.unification_hints.version() != hints_before {
+            self.unification_hints_changed();
+        }
+        if let Some(mut xc) = restored_xcache {
+            xc.red_version = self.info.red.version();
+            self.xcache = xc;
+        }
         self.environment_generation += 1;
         true
     }

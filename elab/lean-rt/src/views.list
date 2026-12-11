@@ -219,6 +219,7 @@ Lean.Elab.ElabInfo as ElabInfo
 Lean.Elab.CommandContextInfo as CommandContextInfo
 Lean.Widget.WidgetInstance as WidgetInstance
 Lean.Compiler.LCNF.Arg as LcnfArg
+Lean.Compiler.LCNF.LitValue as LcnfLitValue
 Lean.Compiler.LCNF.LetValue as LcnfLetValue
 Lean.Compiler.LCNF.Param as LcnfParam
 Lean.Compiler.LCNF.LetDecl as LcnfLetDecl
@@ -245,3 +246,9 @@ Lean.Compiler.LCNF.Simp.Config as LcnfSimpConfig
 Lean.Compiler.LCNF.Simp.Context as LcnfSimpContext
 Lean.Compiler.LCNF.Simp.InlineCandidateInfo as LcnfInlineCandidateInfo
 Lean.Compiler.LCNF.CtorInfo as LcnfCtorInfo
+Lean.Compiler.LCNF.TrivialStructureInfo as LcnfTrivialStructureInfo
+Lean.Compiler.LCNF.CtorFieldInfo as LcnfCtorFieldInfo
+Lean.Compiler.LCNF.CtorLayout as LcnfCtorLayout
+Lean.Compiler.LCNF.SpecParamInfo as LcnfSpecParamInfo
+Lean.Compiler.LCNF.SpecEntry as LcnfSpecEntry
+Lean.Compiler.LCNF.CacheAuxDeclResult as LcnfCacheAuxDeclResult

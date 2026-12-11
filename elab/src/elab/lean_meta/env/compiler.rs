@@ -67,9 +67,30 @@ pub(super) struct Entries {
     imported_memo: CompilerMemo,
     base_ext: Option<Ref<'static>>,
     mono_ext: Option<Ref<'static>>,
+    spec_ext: Option<Ref<'static>>,
     impure_sig_ext: Option<Ref<'static>>,
     ir_decl_map_ext: Option<Ref<'static>>,
     pub(super) instance_pext: Option<Ref<'static>>,
+    trivial_struct_ext: Option<Ref<'static>>,
+    mono_type_ext: Option<Ref<'static>>,
+    simp_decl_cache_key: Option<(Name, usize, usize, usize, usize, bool, u8, u64)>,
+    simp_decl_cache_stamp: Option<super::BuiltStateStamp>,
+    simp_decl_cache: hashbrown::HashTable<(Obj<lean::Name>, SimpDeclCacheEntry)>,
+    to_lcnf_flags_key: Option<(Name, usize, usize, usize, usize, bool)>,
+    to_lcnf_flags_stamp: Option<super::BuiltStateStamp>,
+    to_lcnf_flags_cache: FxHashMap<Name, u8>,
+    impl_by_cases_on_cache: FxHashMap<Name, bool>,
+    pub(super) csimp_ext: Option<Ref<'static>>,
+}
+
+#[derive(Clone)]
+pub(in crate::elab::lean_meta) enum SimpDeclCacheEntry {
+    None,
+    Code {
+        decl: Obj<lean::LcnfDecl>,
+        is_if_reduce: bool,
+        should_inline_normal: bool,
+    },
 }
 
 impl Entries {
@@ -96,6 +117,83 @@ impl Entries {
         self.arrays.clear();
         self.by_mod.clear();
         self.imported_memo.clear();
+        if self.simp_decl_cache.capacity() > 256 {
+            self.simp_decl_cache = hashbrown::HashTable::new();
+        } else {
+            self.simp_decl_cache.clear();
+        }
+        self.simp_decl_cache_key = None;
+        self.simp_decl_cache_stamp = None;
+        crate::shared::clear_map(&mut self.to_lcnf_flags_cache);
+        crate::shared::clear_map(&mut self.impl_by_cases_on_cache);
+        self.to_lcnf_flags_key = None;
+        self.to_lcnf_flags_stamp = None;
+    }
+
+    pub(super) fn simp_decl_cache_matches(
+        &self,
+        key: (Name, usize, usize, usize, usize, bool, u8, u64),
+    ) -> Option<Option<&super::BuiltStateStamp>> {
+        (self.simp_decl_cache_key == Some(key)).then_some(self.simp_decl_cache_stamp.as_ref())
+    }
+
+    pub(super) fn simp_decl_cache_reset(
+        &mut self,
+        key: (Name, usize, usize, usize, usize, bool, u8, u64),
+        stamp: Option<super::BuiltStateStamp>,
+    ) {
+        self.simp_decl_cache.clear();
+        self.simp_decl_cache_key = Some(key);
+        self.simp_decl_cache_stamp = stamp;
+    }
+
+    pub(super) fn simp_decl_cache_get(&self, name: Ref<'_, lean::Name>) -> Option<&SimpDeclCacheEntry> {
+        let h = name.hash();
+        self.simp_decl_cache
+            .find(h, |(k, _)| k.borrow().same(name) || lean_rt::name::eq(k.borrow(), name))
+            .map(|(_, v)| v)
+    }
+
+    pub(super) fn simp_decl_cache_insert(&mut self, name: Obj<lean::Name>, entry: SimpDeclCacheEntry) {
+        let h = name.borrow().hash();
+        if let Some((_, v)) = self.simp_decl_cache.find_mut(h, |(k, _)| {
+            k.borrow().same(name.borrow()) || lean_rt::name::eq(k.borrow(), name.borrow())
+        }) {
+            *v = entry;
+            return;
+        }
+        self.simp_decl_cache.insert_unique(h, (name, entry), |(k, _)| k.borrow().hash());
+    }
+
+    pub(super) fn to_lcnf_flags_matches(&self, key: (Name, usize, usize, usize, usize, bool)) -> Option<Option<&super::BuiltStateStamp>> {
+        (self.to_lcnf_flags_key == Some(key)).then_some(self.to_lcnf_flags_stamp.as_ref())
+    }
+
+    pub(super) fn to_lcnf_flags_reset(
+        &mut self,
+        key: (Name, usize, usize, usize, usize, bool),
+        stamp: Option<super::BuiltStateStamp>,
+    ) {
+        self.to_lcnf_flags_cache.clear();
+        self.impl_by_cases_on_cache.clear();
+        self.to_lcnf_flags_key = Some(key);
+        self.to_lcnf_flags_stamp = stamp;
+    }
+
+    pub(super) fn impl_by_cases_on_get(&self, name: Name) -> Option<bool> {
+        self.impl_by_cases_on_cache.get(&name).copied()
+    }
+
+    pub(super) fn impl_by_cases_on_insert(&mut self, name: Name, v: bool) {
+        self.impl_by_cases_on_cache.insert(name, v);
+    }
+
+    pub(super) fn to_lcnf_flags_get(&self, name: Name) -> Option<u8> {
+        self.to_lcnf_flags_cache.get(&name).copied()
+    }
+
+    pub(super) fn to_lcnf_flags_insert(&mut self, name: Name, flags: u8) {
+        self.to_lcnf_flags_cache.insert(name, flags);
     }
 
     fn intern_array(&mut self, arr: Ref<'_>) -> u32 {
@@ -404,6 +502,27 @@ pub(in crate::elab::lean_meta) fn lookup_ir_decl_in_env<C: Core>(
     }
 }
 
+pub(in crate::elab::lean_meta) fn lookup_spec_entry_in_env<C: Core>(
+    rt: &mut Rt<H<C>>,
+    env: Ref<'_>,
+    name: Ref<'_, lean::Name>,
+) -> R<Option<Obj<lean_rt::view::Opt<lean::LcnfSpecEntry>>>> {
+    let ext = cached_ext(rt, |e| &mut e.spec_ext, "Lean.Compiler.LCNF.specExtension")?;
+    match lookup_ext(rt, env, ext, name.erase(), true, true)? {
+        Some(o) => Ok(Some(o.downcast().map_err(Trap)?)),
+        None => Ok(None),
+    }
+}
+
+lean_rt::prim! {
+    fn lcnf_get_spec_entry_core[C: Core](rt: H<C>) for lean_rt::overrides::LcnfGetSpecEntryCore => (env, name) -> Obj<lean_rt::view::Opt<lean::LcnfSpecEntry>> {
+        if let Some(opt) = lookup_spec_entry_in_env(rt, env.borrow(), name.borrow())? {
+            return Ok(opt);
+        }
+        rt.fallback_fn((env, name))
+    }
+}
+
 fn lookup_core_ext<C: Core, T: lean_rt::verified::Shape>(
     rt: &mut Rt<H<C>>,
     name: Ref<'_, lean::Name>,
@@ -598,23 +717,24 @@ mod tests {
                     let init = super::super::super::fun(rt, &format!("Lean.Compiler.LCNF.{ext_name}"));
                     let ext = rt.call_values(init, Vec::new()).unwrap();
                     let envext = ext.borrow().field(0);
-                    let ir = { let module = rt.elab().module; ir_state(rt, module, envext).unwrap() };
                     let exts_ref = super::Env::of(env.borrow()).unwrap().exts();
                     let exported = state(rt, envext, exts_version(exts_ref).unwrap()).unwrap();
+                    // Each import's IR and exported entries as the lookups read them (the states of these extensions
+                    // hold no imported entries in a file build).
+                    let module = rt.elab().module;
                     let mut names: Vec<(Obj, Option<Obj>)> = Vec::new();
-                    for s in [ir.ref_handle(), exported.ref_handle()] {
-                        let modules = s.field(0);
-                        for (i, (src, _)) in sources.iter().enumerate() {
-                            let Src::Image(image) = src else { continue };
-                            let entries = modules.array_get(i);
+                    for (i, (src, _)) in sources.iter().enumerate() {
+                        let Src::Image(image) = src else { continue };
+                        let Some((ir_entries, exported_entries)) = single_module_imported_entries(rt, module, envext, i).unwrap() else { continue };
+                        for entries in [ir_entries, exported_entries].into_iter().flatten() {
                             if entries.array_size() == 0 { continue; }
                             let entry = entries.array_get(0);
                             let signature = if sig { entry } else { entry.field(0) };
                             let name = signature.field(0);
                             rt.host.exts.extra_owners.insert(NameKey::from_any(name), *image as usize);
                             names.push((name.to_owned(), Some(entry.to_owned())));
-                            if names.len() >= 40 { break; }
                         }
+                        if names.len() >= 40 { break; }
                     }
                     assert!(!names.is_empty(), "{ext_name}");
                     let local = Obj::<lean::Name>::of_str("CompilerLookup.local").erase();
@@ -691,7 +811,7 @@ lean_rt::prim! {
 
 /// `hasNeverExtractAttribute` of `env` and `name` (both borrowed) checks the name, then its prefixes while the name
 /// is internal. The first internal component bounds that walk, including its parent as the last candidate.
-fn has_never_extract<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, mut name: Ref<'_>) -> R<bool> {
+pub(in crate::elab::lean_meta) fn has_never_extract<C: Core>(rt: &mut Rt<H<C>>, env: Ref<'_>, mut name: Ref<'_>) -> R<bool> {
     let mut stop = name;
     let mut prefix = name;
     while !prefix.is_scalar() {
@@ -749,4 +869,17 @@ pub(super) fn register<C: Core>(rt: &mut Rt<H<C>>) {
     rt.over_sig(get_impure_sig::<C>());
     rt.over_sig(get_impure_sig_red_arg::<C>());
     rt.over_sig(ir_find_env_decl::<C>());
+    rt.over_sig(lcnf_get_spec_entry_core::<C>());
+}
+
+pub(in crate::elab::lean_meta) fn trivial_struct_ext<C: Core>(rt: &mut Rt<H<C>>) -> R<Ref<'static>> {
+    cached_ext(
+        rt,
+        |e| &mut e.trivial_struct_ext,
+        "_private.Lean.Compiler.LCNF.MonoTypes.0.Lean.Compiler.LCNF.trivialStructureInfoExt",
+    )
+}
+
+pub(in crate::elab::lean_meta) fn mono_type_ext<C: Core>(rt: &mut Rt<H<C>>) -> R<Ref<'static>> {
+    cached_ext(rt, |e| &mut e.mono_type_ext, "Lean.Compiler.LCNF.monoTypeExt")
 }

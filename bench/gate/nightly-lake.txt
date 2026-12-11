@@ -2,4 +2,4 @@ veil projects/veil Veil
 duper projects/Duper duper
 mathfin projects/formal-mathfin MathFin MathFinExamples MathFinTest MathFinFrontier Challenge Palomar.FTAP.Challenge Palomar.MartingaleRepresentation.Challenge
 kernel-aeneas projects/kernel-aeneas/kernel/verification/aeneas/lean Kernel Proof Proof.Audit.Axioms Proof.Audit.Modules
-strata projects/Strata Strata CoreSyntaxGen StrataToCBMC laurelJavaGen laurelGoGen strataLaurel laurelToCBMC
+strata projects/Strata Strata CoreSyntaxGen

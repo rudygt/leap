@@ -125,7 +125,7 @@ impl<C: Core> Elab<C> {
     }
 
     pub(super) fn congr_simp_generic_head(&mut self, c: Name) -> Option<(Expr, Vec<Name>)> {
-        let params = self.m.env_get(c)?.lparams.clone();
+        let params = self.m.find(c)?.lparams.clone();
         let us: Vec<Level> = params.iter().map(|&p| self.m.st().lv.param(p)).collect();
         Some((self.m.st().cnst(c, &us), params))
     }

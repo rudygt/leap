@@ -724,10 +724,16 @@ fn until_nul(buf: &[c_char]) -> Vec<u8> {
 /// A text libuv writes into a buffer of `capacity` bytes, or its error.
 fn buffered(f: unsafe extern "C" fn(*mut c_char, *mut size_t) -> c_int, capacity: usize) -> Result<Vec<u8>, i32> {
     let mut buf = vec![0 as c_char; capacity];
-    let mut size = buf.len();
-    // SAFETY: a buffer of `size` bytes, which libuv writes a NUL-terminated text into.
-    let r = unsafe { f(buf.as_mut_ptr(), &mut size) };
-    if r < 0 { Err(r) } else { Ok(until_nul(&buf)) }
+    loop {
+        let mut size = buf.len();
+        // SAFETY: a buffer of `size` bytes, which libuv writes a NUL-terminated text into.
+        let r = unsafe { f(buf.as_mut_ptr(), &mut size) };
+        if r == -libc::ENOBUFS && size > buf.len() {
+            buf.resize(size, 0);
+            continue;
+        }
+        return if r < 0 { Err(r) } else { Ok(until_nul(&buf)) };
+    }
 }
 fn io_err(e: std::io::Error) -> i32 {
     -e.raw_os_error().unwrap_or(libc::EINVAL)

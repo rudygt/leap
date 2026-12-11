@@ -19,6 +19,7 @@ thread_local! {
     // How many scope snapshots Lean's commands gave back (`ScopeOptions::forwarded`).
     static SNAPSHOTS: Cell<u64> = const { Cell::new(0) };
     static SMART_UNFOLDING: Obj<lean::Name> = Obj::<lean::Name>::of_str("smartUnfolding");
+    static IGNORE_BORROW_ANNOTATION: Obj<lean::Name> = Obj::<lean::Name>::str(Obj::<lean::Name>::of_str("compiler"), Obj::string_of("ignoreBorrowAnnotation"));
 }
 
 pub(super) fn freeze_tls_for_fork(visited: &mut rustc_hash::FxHashSet<usize>) {
@@ -32,19 +33,29 @@ fn inherited() -> Option<(Obj<lean::Options>, usize, u64)> {
     INHERITED.with_borrow(|i| i.clone())
 }
 
-/// The direct reader matters for commands such as `#reduce` that set this option via `withTheReader`.
-pub(super) fn smart_unfolding(core: Ref<'_, lean::CoreContext>) -> bool {
-    SMART_UNFOLDING.with(|key| bool_in(core.to_cold().options(), key.borrow(), true))
+/// `Lean.OptionFlags` bits (see `Lean.OptionFlags.ofOptions` in `Lean/CoreM.lean`).
+pub(super) const OPT_FLAG_SMART_UNFOLDING: u16 = 0x080;
+pub(super) const OPT_FLAG_DIAG: u16 = 0x200;
+/// `OptionFlags.ofOptions {}`: bits 0..=7 default `true`; `throwOnStuckAfterApp` (0x100) and `diag` (0x200) default `false`.
+pub(super) const OPT_FLAGS_DEFAULT: u16 = 0x0ff;
+
+/// `Core.Context.optionFlags.diag`.
+#[inline(always)]
+pub(super) fn core_diag(core: Ref<'_, lean::CoreContext>) -> bool {
+    (core.option_flags() & OPT_FLAG_DIAG) != 0
 }
 
-pub(super) fn smart_unfolding_cached<C: Core>(rt: &mut Rt<MetaHost<C>>, core: Ref<'_, lean::CoreContext>) -> bool {
-    let opts = core.to_cold().options();
-    if let Some((cached, val)) = &rt.host.smart_unfolding_cache && cached.borrow().same(opts) {
-        return *val;
-    }
-    let val = SMART_UNFOLDING.with(|key| bool_in(opts, key.borrow(), true));
-    rt.host.smart_unfolding_cache = Some((opts.to_owned(), val));
-    val
+pub(super) fn ignore_borrow_annotation(core: Ref<'_, lean::CoreContext>) -> bool {
+    IGNORE_BORROW_ANNOTATION.with(|key| bool_in(core.to_cold().options(), key.borrow(), false))
+}
+
+/// `Core.Context.optionFlags.smartUnfolding`.
+pub(super) fn smart_unfolding(core: Ref<'_, lean::CoreContext>) -> bool {
+    (core.option_flags() & OPT_FLAG_SMART_UNFOLDING) != 0
+}
+
+pub(super) fn smart_unfolding_cached<C: Core>(_rt: &mut Rt<MetaHost<C>>, core: Ref<'_, lean::CoreContext>) -> bool {
+    (core.option_flags() & OPT_FLAG_SMART_UNFOLDING) != 0
 }
 
 /// The Lean option reader inherited by a native term and the extent of its source option scope.
@@ -491,6 +502,8 @@ pub(super) fn with_core_rt<C: Core, T>(rt: &mut Rt<MetaHost<C>>, ctx: Ref<'_, le
     let left = match layer { Some(layer) => super::layers::leave_into(rt, layer, csref), None => Ok(()) };
     rt.host.exts.frames_epoch = outer_frames;
     let messages = scope.map(|s| super::messages::leave(rt, s)).transpose();
+    // The elaborator's own flag as it was before the Lean code ran (not a mirror of a Lean environment's): in a public
+    // scope `set_exporting` puts the matching view back with it.
     rt.elab().set_exporting(exporting);
     let ngen = super::boundary::decl_ngen_to_core(rt, csref);
     let scope = ngen.and_then(|()| super::frame::give_macro_scope(rt, csref));

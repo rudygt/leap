@@ -4,7 +4,8 @@
 # compare, while changes to validate-part.sh's other parts leave the history of peak memory and span comparable.
 # It reads validate-part.sh's tree, s, image, bin and out.
 
-declare -A checkout=([comppoly]=$s/projects/CompPoly [compstark]=$s/projects/CompStark [aeneas]=$s/aeneas-lib/backends/lean)
+declare -A checkout=([comppoly]=$s/projects/CompPoly [compstark]=$s/projects/CompStark [aeneas]=$s/aeneas-lib/backends/lean
+  [strata]=$s/projects/Strata [veil]=$s/projects/veil)
 # file_build BIN P DIR [MODULE...]: BIN's file build of project P into DIR, its log in DIR.log, on CPUs 0-7 (the 8-core
 # build the span models, whatever the VM's size). The build runs in a
 # cgroup of its own (a scope of the user's systemd), from cold caches (dropped just before: the part is its VM's only
@@ -31,11 +32,17 @@ file_build() {
     { echo "build failed: no dependency set of $p over this checkout's Lean core" >> "$d.log"; return 0; }
   LEAP_TOOLCHAIN=$s/deps/leap/$name "$src/elab/native.sh" "$bin" > "$d.native.log" 2>&1 ||
     { { echo "build failed: the native library did not build from deps/leap/$name"; cat "$d.native.log"; } > "$d.log"; return 0; }
-  { sync && echo 3 | sudo -n tee /proc/sys/vm/drop_caches > /dev/null; } ||
+  # The modules Lake precompiles are compiled to native code in the build that first imports them, as stock's build
+  # compiles their shared libraries; a library kept from an earlier build on this VM would spare the build that work.
+  rm -rf "$HOME/.cache/leap/native/precompiled"
+  # WARM=1: the page cache as the previous build left it; otherwise dropped, as stock's cold build starts.
+  [ -n "${WARM:-}" ] || { sync && echo 3 | sudo -n tee /proc/sys/vm/drop_caches > /dev/null; } ||
     { echo "build failed: the page cache could not be dropped" > "$d.log"; return 0; }
+  # The build's window alone ($d.window.json, bench/window.py: its wall time, counters, CPU time and disk reads): from
+  # here, as stock-wall.py's starts after its cache drop.
   PEAK=$d.peak SAMPLER=$(dirname "$0")/cgroup-anon-peak.py XDG_RUNTIME_DIR=/run/user/$(id -u) \
     LEAP_TOOLCHAIN=$s/deps/leap/$name LEAP_LEAN_PATH="$(cat "$s/verif-elab/$p-env/lean-path.txt"):$image" \
-    taskset -c 0-7 /usr/bin/systemd-run --user --scope -q --collect -p MemoryAccounting=yes bash -c \
+    python3 -B "$(dirname "$0")/window.py" "$d.window.json" taskset -c 0-7 /usr/bin/systemd-run --user --scope -q --collect -p MemoryAccounting=yes bash -c \
     'python3 -B "$SAMPLER" "/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup)/memory.stat" "$PEAK" & sampler=$!
      "$@"; status=$?; kill $sampler; wait $sampler; exit $status' _ \
     "$bin" build "${checkout[$p]}" "$deps" "$s/verif-elab/$p-env/modules" "$s/verif-elab/$p-env/meta" "$s/parse/stock/$p/export.jsonl" \
@@ -52,6 +59,9 @@ files_part() {
   local p=$1
   shift
   mkdir -p "$out/files"
+  # Strata's and Veil's stock builds, which their stock environment and stock-wall.py read, are this VM's own (unmeasured).
+  case $p in strata|veil) bash "$(dirname "$0")/stock-deps.sh" "$p" > "$out/files/$p.stock-deps.log" 2>&1 ||
+    { echo "build failed: stock's build of $p failed (files/$p.stock-deps.log)" > "$out/files/$p.log"; return 0; } ;; esac
   # The measured build's startup alone first makes the VM-local caches the build reads (the kernel base, the
   # dependency snapshot, the startup's indexes of the images): a VM without one would otherwise make it inside the
   # measurement, in memory (some 3 GB more peak anonymous memory on CompStark) and instructions.
@@ -59,17 +69,22 @@ files_part() {
   trap 'rm -rf "$warm"' EXIT
   file_build "$bin" "$p" "$warm/$p" --startup-only "$@"
   dest=$out/files/$p
-  start=$(date +%s%N)
+  # The measured build from a dropped page cache (cold: wall.json's wall and window), then the same build again from
+  # the page cache it left (warm: warm and warmWindow), each timed alone (file_build's $d.window.json).
   file_build "$bin" "$p" "$dest" "$@"
-  wall=$(( $(date +%s%N) - start ))
+  WARM=1 file_build "$bin" "$p" "$warm/$p-warm" "$@"
   if [ -d "$dest" ]; then
-    python3 - "$dest/wall.json" "$wall" "$(find "$dest/lanes" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' 2>/dev/null | wc -l)" \
-      "$("$(dirname "$0")/cpu-id.sh")" <<'PY'
-import json, sys
-path, wall, lanes, cpu = sys.argv[1:]
-json.dump({'wall': int(wall) / 1e9, 'lanes': int(lanes), 'cpu': cpu}, open(path, 'w'))
+    python3 - "$dest/wall.json" "$dest.window.json" "$warm/$p-warm.window.json" \
+      "$(find "$dest/lanes" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' 2>/dev/null | wc -l)" "$("$(dirname "$0")/cpu-id.sh")" <<'PY'
+import json, os, sys
+path, cold, warm, lanes, cpu = sys.argv[1:]
+cold = json.load(open(cold))
+warm = json.load(open(warm)) if os.path.exists(warm) else None
+json.dump({'wall': cold['wallSeconds'], 'warm': warm and warm['wallSeconds'], 'lanes': int(lanes), 'cpu': cpu,
+           'window': cold, 'warmWindow': warm}, open(path, 'w'))
 PY
   fi
+  rm -f "$dest.window.json"
   [ "${STOCK_WALL:-}" != 1 ] || python3 -B "$(dirname "$0")/stock-wall.py" "$p" "$out/files/$p.stock-wall.json" > "$out/files/$p.stock-wall.log" 2>&1 || true
 }
 

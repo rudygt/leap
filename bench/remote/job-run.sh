@@ -6,9 +6,10 @@
 set -uo pipefail
 J=$1
 id=${J##*/}
-# The caller's environment, as it was at submit.
+# The caller's environment, as it was at submit, but git's: a job submitted from inside a git operation (a hook, a
+# `git bisect run` step) would otherwise run every git command of the job, and Lake's, against that repository.
 while IFS= read -r -d '' kv; do
-  case ${kv%%=*} in PWD|OLDPWD|SHLVL|_|INVOCATION_ID|JOURNAL_STREAM|SYSTEMD_EXEC_PID) continue ;; esac
+  case ${kv%%=*} in PWD|OLDPWD|SHLVL|_|INVOCATION_ID|JOURNAL_STREAM|SYSTEMD_EXEC_PID|GIT_*) continue ;; esac
   export "$kv" 2> /dev/null || true
 done < "$J/env"
 # A caller's temporary directory may not outlive it (an agent harness's, removed on its restart).
@@ -41,10 +42,12 @@ before=$(cat "$J/state")
 echo "$state" > "$J/state"
 # The event, to the submitting thread. Its stderrTail: the last 15 lines of the job's stderr (remote-run's last lines say
 # the VM's peak memory and disk), after, for a failed job, its first error (a compiler's `error[...]:` or `error:`) and
-# up to 29 lines after it, which a build's warnings would push out of the last lines.
-tail=$(tail -n 15 "$J/err")
+# up to 29 lines after it, which a build's warnings would push out of the last lines. Each line is cut to 2000 bytes
+# (lines): the excerpt is one argument, which Linux caps at 128 KiB.
+lines() { LC_ALL=C awk '{ if (length($0) > 2000) print substr($0, 1, 2000) " … (" length($0) " bytes)"; else print }'; }
+tail=$(tail -n 15 "$J/err" | lines)
 if [ "$status" != 0 ] && first=$(grep -n -m1 -E '^error(\[[A-Z0-9]+\])?:' "$J/err" | cut -d: -f1) && [ -n "$first" ]; then
-  tail="$(sed -n "${first},$((first + 29))p" "$J/err")
+  tail="$(sed -n "${first},$((first + 29))p" "$J/err" | lines)
 ...
 $tail"
 fi
@@ -54,6 +57,6 @@ verdict=$(sed -n 's/^land: the CI failed (above; its verdict in \(.*\/verdict.tx
 job_event "$J" "$id" "$(jq -n --arg job "$id" --arg state "$state" --arg before "$before" --arg exit "$status" \
   --arg command "$(tr '\0' ' ' < "$J/argv")" --arg cwd "$cwd" --arg dir "$J" \
   --arg tail "$tail" --arg kind "$kind" --arg verdict "$([ -z "$verdict" ] || head -c 6000 "$verdict")" \
-  --arg landed "$(sed -n 's/^land: \([0-9a-f]*\) is on main$/\1/p' "$J/err" | tail -1)" \
+  --arg landed "$(sed -n 's/^land: \([0-9a-f]*\) is on \(main\|next\)$/\1/p' "$J/err" | tail -1)" \
   '{job: $job, kind: $kind, state: $state, exit: ($exit | tonumber), reachedState: $before, command: $command,
     directory: $cwd, jobDirectory: $dir, landed: $landed, stderrTail: $tail} + (if $verdict == "" then {} else {ciVerdict: $verdict} end)')"

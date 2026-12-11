@@ -222,8 +222,9 @@ fn one_lane_trace_orders_modules_by_imports() {
 }
 
 /// Two sibling modules declare the same constant, as Lean lets modules outside each other's import closures do (and
-/// as realized constructions often are). A worker that built one restores the other from a checkpoint: the restored
-/// module keeps its own copy, which its kernel view sees, rather than taking up its sibling's, which it does not import.
+/// as realized constructions often are). Each lane builds one (`LEAP_TEST_LANE_BARRIER`), and the zygote restores both
+/// for their importer: each restored module keeps its own copy, which its kernel view sees, rather than taking up its
+/// sibling's, which it does not import.
 #[test]
 fn restored_module_keeps_its_own_copy_of_a_sibling_constant() {
     let project = fixture(&[
@@ -231,23 +232,18 @@ fn restored_module_keeps_its_own_copy_of_a_sibling_constant() {
         ("CompPoly.Data.Classes.LawfulBEq", include_str!("../fixtures/checkpoint_duplicate_b.lean")),
         ("CompPoly", include_str!("../fixtures/checkpoint_duplicate_importer.lean")),
     ]);
-    let checkpoints = project.0.join("checkpoints");
-    std::fs::create_dir(&checkpoints).unwrap();
-    // Lane 1 builds LawfulBEq alone; lane 0 then builds Bias and the root, restoring LawfulBEq.
-    let first = project.0.join("out1");
-    let stderr = run_build(&project, &first, "CompPoly.Data.Classes.LawfulBEq", &[("LEAP_BUILD_STRIPE", "1/2".into()), ("LEAP_BUILD_CHECKPOINTS", checkpoints.clone())]);
-    assert_eq!(statuses(&first, &stderr), ["CompPoly.Data.Classes.LawfulBEq"]);
-    let second = project.0.join("out0");
-    let stderr = run_build(&project, &second, "CompPoly", &[("LEAP_BUILD_STRIPE", "0/2".into()), ("LEAP_BUILD_CHECKPOINTS", checkpoints)]);
+    let out = project.0.join("out");
+    let barrier = project.0.join("barrier");
+    std::fs::create_dir(&barrier).unwrap();
+    let stderr = run_build(&project, &out, "CompPoly", &[("LEAP_BUILD_LANES", "2".into()), ("LEAP_TEST_LANE_BARRIER", barrier)]);
     assert!(!stderr.contains("checkpoint restore"), "{stderr}");
-    assert_eq!(statuses(&second, &stderr), ["CompPoly.Data.Bytes.Bias", "CompPoly"], "LawfulBEq is restored, not elaborated");
-    let units = trace(&second);
-    assert_eq!(units[0]["perModule"], true);
-    let restores: Vec<_> = units.iter().filter(|u| u["stage"] == "restore").collect();
-    assert_eq!(restores.len(), 1, "{units:?}");
-    assert_eq!(restores[0]["module"], "CompPoly.Data.Classes.LawfulBEq");
-    assert!(restores[0]["instructions"].as_u64().unwrap() > 0);
-    assert!(units.iter().filter(|u| u["stage"] != "restore").all(|u| u["resource"].is_null()), "{units:?}");
+    let mut built = statuses(&out, &stderr);
+    built.sort();
+    assert_eq!(built, ["CompPoly", "CompPoly.Data.Bytes.Bias", "CompPoly.Data.Classes.LawfulBEq"]);
+    let units = trace(&out);
+    let mut restores: Vec<&str> = units.iter().filter_map(|u| u["unit"].as_str()).filter(|n| n.ends_with("/restore")).collect();
+    restores.sort();
+    assert_eq!(restores, ["CompPoly.Data.Bytes.Bias/restore", "CompPoly.Data.Classes.LawfulBEq/restore"], "{units:?}");
 }
 
 /// The stand-in tests stand stock's `CompPoly.Data.Classes.LawfulBEq` in: it imports only `Mathlib.Init`, which the
@@ -312,6 +308,15 @@ fn module_sees_only_its_imports_notations() {
     let project = check_project(&[("CompPoly", include_str!("../fixtures/lean_only_notation.lean"))]);
     let messages = std::fs::read_to_string(project.0.join("out/CompPoly.messages")).unwrap();
     assert_eq!(messages, include_str!("../fixtures/lean_only_notation.messages"));
+}
+
+/// A scoped syntax declared through nested Lean elaborators' `elabCommand` is registered once: its notation is not
+/// ambiguous in its namespace or where that is opened.
+#[test]
+fn scoped_syntax_from_nested_lean_commands_is_registered_once() {
+    let project = check_project(&[("CompPoly", include_str!("../fixtures/scoped_syntax_nested_lean_commands.lean"))]);
+    let messages = std::fs::read_to_string(project.0.join("out/CompPoly.messages")).unwrap();
+    assert_eq!(messages, include_str!("../fixtures/scoped_syntax_nested_lean_commands.messages"));
 }
 
 /// An import's initializer supplies the aliases used by native syntax elaboration and parsing.

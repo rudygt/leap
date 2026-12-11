@@ -43,8 +43,14 @@ export SCRATCH=$S
 # cannot read).
 gen=$(source "$lib" && shared_series "$HOME/code/leap" "$sha" && REMOTE_SHARED_GENERATION=$(shared_newest_for "$sha") && shared_pin > /dev/null &&
   echo "$SHARED_PINNED")
-# Ensure pre-packed archives exist before shards launch.
-"$here/stateless-archives.sh" "$sha" "$gen" > "$out/archives.log" 2>&1
+# The shards' archives, packed once before they start. A failure here is the runner's: the run ends with a verdict that
+# says so and exit status 3 (verdict.py's: the runner failed, not the candidate).
+if ! "$here/stateless-archives.sh" "$sha" "$gen" > "$out/archives.log" 2>&1; then
+  jq -n --arg rev "$sha" --arg first "$(tail -n 3 "$out/archives.log" | tr '\n' ' ')" \
+    '{pass: false, revision: $rev, failures: [{part: "gate", item: "archives", first: $first, class: "runner"}]}' > "$out/verdict.json"
+  printf 'gate FAILS at %s: 1 failures, 1 of them through the runner (not the candidate; infra is told)\n  runner: gate archives: the shards\x27 archives did not pack (see archives.log)\n' "${sha:0:12}" | tee "$out/verdict.txt"
+  exit 3
+fi
 # The nightly's lists, every module and test, in place of select.py's: each project's own
 # modules (those its stock export lists with a source in its checkout), Init, Std, Lean and Lake, and
 # every test stock passes.
@@ -69,7 +75,10 @@ for _ in $(seq "$MAX_PARALLEL"); do printf '\n' >&"$semfd"; done
 shard() {
   local name=$1 profile=$2 build_mode=$3
   shift 3
-  local envs=(--env "LEAP_PROFILE_BUILD=1")
+  # The project shards' leap builds run under LEAP_PROFILE_BUILD for the heartbeat report: its meter slows a build about
+  # twofold, so their wall times are not leap's, and no other shard runs under it.
+  local envs=()
+  case $name in mathlib-* | heartbeat-lanes) envs=(--env "LEAP_PROFILE_BUILD=1") ;; esac
   while [ "${1:-}" = "--env" ]; do envs+=(--env "$2"); shift 2; done
   read -r -u "$semfd"
   local t=$SECONDS status=0
