@@ -147,25 +147,24 @@ fn module_index(d: LoadedDesc) -> u64 {
     })
 }
 
-/// A loaded module: its descriptor, where its IR image is mapped, its lazily materialized table (allocated on the
-/// first native call into the module, so native code still reads `ctx.tables[mi]` without a check), and its library
-/// and position in the library's index.
+/// A loaded module: its descriptor, where its IR image is mapped, its table (made when the module loads, so native code
+/// reads it without a check), and its library and position in the library's index.
 struct Module {
     desc: LoadedDesc,
     begin: usize,
-    table: Option<Box<[u64]>>,
+    table: Box<[u64]>,
     library: usize,
     position: usize,
 }
 
-/// Process-global cache of deserialized `.slots-*` files so worker runtimes share the read-only resolved-slot
+/// A loaded library and the callees of its slots that earlier runs under the same function directory resolved to
+/// imported functions (`Rt::directory_key`), by module position: each slot's function plus one, 0 for none. A module's
+/// table starts with them resolved, so that a run looks up only the slots no earlier run used.
+/// Process-global cache of deserialized  files so worker runtimes share the read-only resolved-slot
 /// directory with the command thread instead of re-reading and duplicating ~15 MiB per worker.
 static RESOLVED_CACHE: std::sync::Mutex<rustc_hash::FxHashMap<std::path::PathBuf, std::sync::Arc<Vec<Box<[u32]>>>>> =
     std::sync::Mutex::new(rustc_hash::FxHashMap::with_hasher(rustc_hash::FxBuildHasher));
 
-/// A loaded library and the callees of its slots that earlier runs under the same function directory resolved to
-/// imported functions (`Rt::directory_key`), by module position: each slot's function plus one, 0 for none. A module's
-/// table starts with them resolved, so that a run looks up only the slots no earlier run used.
 struct Library {
     path: std::path::PathBuf,
     /// The number of slots of each of its modules, by position.
@@ -217,9 +216,9 @@ pub struct State {
     pub trap: Option<Trap>,
     /// Native code of declarations the runtime has not added yet (a build module's, added on their first call), by
     /// the declaration's address: installed when `Rt::add_decl` adds it.
-    pending: rustc_hash::FxHashMap<usize, (NativeFn, u16, bool)>,
+    pending: rustc_hash::FxHashMap<usize, (NativeFn, bool)>,
     /// The native code of a module compiled from its declarations whose function has no declaration yet, by function.
-    pending_named: rustc_hash::FxHashMap<u32, (NativeFn, u16, bool)>,
+    pending_named: rustc_hash::FxHashMap<u32, (NativeFn, bool)>,
     /// The functions that run from IR, by the address of their declaration: a library's function is found from the
     /// declaration compiled, without reading the image. Seeded from the runtime's functions when the first library
     /// loads, then kept by `Rt::add_decl`; a function leaves it when it gets native code.
@@ -314,22 +313,15 @@ pub struct Loaded {
 
 /// The table of a module of descriptor `d` mapped at `begin`, its slots starting at their stubs or at the callees an
 /// earlier run under the same function directory resolved them to (`resolved`).
-fn make_table<H: Host>(rt: &Rt<H>, mi: u16, d: LoadedDesc, begin: usize, resolved: Option<&[u32]>) -> Box<[u64]> {
+fn make_table<H: Host>(rt: &Rt<H>, d: LoadedDesc, begin: usize, resolved: Option<&[u32]>) -> Box<[u64]> {
     let ns = d.nslots();
-    let st = rt.native.as_ref().expect("native state");
     let mut table = vec![0u64; SLOT_WORDS * ns + d.lits().len()].into_boxed_slice();
     for k in 0..ns {
         let stub = d.slot_stub(k);
         table[SLOT_WORDS * k] = stub;
-        // Resolved as on its first use: link directly only when the callee's module table is already materialized
-        // (or is this module itself); otherwise leave the stub so `n_first` materializes the callee's table once.
+        // Resolved as on its first use, which still marks a primitive's slot (`n_first`) when it reaches the stub.
         if let Some(&w) = resolved.and_then(|r| r.get(k)) && w != 0 {
-            let fun = &rt.fns[w as usize - 1];
-            if let Some(n) = fun.native
-                && (fun.native_module == mi || !st.tables[fun.native_module as usize].get().is_null())
-            {
-                table[SLOT_WORDS * k] = n.direct();
-            }
+            table[SLOT_WORDS * k] = rt.fns[w as usize - 1].native.map_or(stub, NativeFn::direct);
             table[SLOT_WORDS * k + 1] = w as u64;
         }
     }
@@ -381,8 +373,6 @@ impl<H: Host> Rt<H> {
             .map(|key| read_resolved_cached(&resolved_path(lib, key), &nslots))
             .unwrap_or_default();
         self.native.as_mut().unwrap().libraries.push(Library { path: lib.to_path_buf(), nslots, resolved });
-        // Worker runtimes created from `SharedImports` already carry `.native` on every imported function; track
-        // those declaration addresses transiently so we do not duplicate 100k+ entries into `st.pending`.
         let already_native: rustc_hash::FxHashSet<usize> = if self.fns.iter().any(|fun| fun.native.is_some()) {
             self.fns.iter()
                 .filter(|fun| fun.native.is_some())
@@ -395,7 +385,6 @@ impl<H: Host> Rt<H> {
         for (d, im, position) in found {
             self.check_prims(d, &mut checked_prims)?;
             let mi = module_index(d);
-            let mi16 = mi as u16;
             for fd in d.funs() {
                 let n = fd.native();
                 let Some(im) = &im else {
@@ -403,12 +392,12 @@ impl<H: Host> Rt<H> {
                     let f = self.fun_id_encoded(fd.name().expect("a function's name"));
                     let fun = &self.fns[f as usize];
                     if fun.head.is_some() && matches!(fun.kind, Kind::Ir) && !fun.host {
-                        self.set_native(f, n, mi16, fd.nparams > 0);
+                        self.set_native(f, n, fd.nparams > 0);
                         loaded.functions += 1;
                     } else if fun.head.is_some() && (fun.host || matches!(fun.kind, Kind::Expand(_))) {
-                        self.set_fallback_native(f, n, mi16);
+                        self.set_fallback_native(f, n);
                     } else {
-                        self.native.as_mut().unwrap().pending_named.insert(f, (n, mi16, fd.nparams > 0));
+                        self.native.as_mut().unwrap().pending_named.insert(f, (n, fd.nparams > 0));
                     }
                     continue;
                 };
@@ -418,21 +407,26 @@ impl<H: Host> Rt<H> {
                     Some(f) if self.fns[f as usize].head.as_ref().is_some_and(|h| h.source_addr() == decl) => {
                         let fun = &self.fns[f as usize];
                         if matches!(fun.kind, Kind::Ir) && !fun.host {
-                            self.set_native(f, n, mi16, fd.nparams > 0);
+                            self.set_native(f, n, fd.nparams > 0);
                             loaded.functions += 1;
                         } else if fun.host || matches!(fun.kind, Kind::Expand(_)) {
-                            self.set_fallback_native(f, n, mi16);
+                            self.set_fallback_native(f, n);
                         }
                     }
                     _ if already_native.contains(&decl) => {}
-                    _ => { self.native.as_mut().unwrap().pending.insert(decl, (n, mi16, fd.nparams > 0)); }
+                    _ => { self.native.as_mut().unwrap().pending.insert(decl, (n, fd.nparams > 0)); }
                 }
             }
             if !self.native.as_ref().unwrap().by_index.contains_key(&mi) {
                 let begin = im.as_ref().map_or(0, |im| im.begin);
+                let st = self.native.as_ref().unwrap();
+                let resolved = st.libraries[library].resolved.get(position).filter(|r| !r.is_empty()).map(|r| &r[..]);
+                let mut table = make_table(self, d, begin, resolved);
                 let st = self.native.as_mut().unwrap();
+                st.tables[mi as usize].set(table.as_mut_ptr());
+                st.by_table.insert(table.as_ptr() as usize, st.modules.len());
                 st.by_index.insert(mi, st.modules.len());
-                st.modules.push(Module { desc: d, begin, table: None, library, position });
+                st.modules.push(Module { desc: d, begin, table, library, position });
             }
             loaded.modules += 1;
         }
@@ -452,8 +446,8 @@ impl<H: Host> Rt<H> {
         let Some(st) = self.native.as_mut() else { return };
         let fun = &self.fns[f as usize];
         if fun.host || matches!(fun.kind, Kind::Expand(_)) {
-            if let Some((n, mi, _)) = st.pending_named.remove(&f).or_else(|| st.pending.remove(&d_addr)) {
-                self.set_fallback_native(f, n, mi);
+            if let Some((n, _)) = st.pending_named.remove(&f).or_else(|| st.pending.remove(&d_addr)) {
+                self.set_fallback_native(f, n);
             } else {
                 st.by_decl.insert(d_addr, f);
             }
@@ -462,16 +456,16 @@ impl<H: Host> Rt<H> {
         if !matches!(fun.kind, Kind::Ir) {
             return;
         }
-        if let Some((n, mi, params)) = st.pending_named.remove(&f) {
-            self.set_native(f, n, mi, params);
+        if let Some((n, params)) = st.pending_named.remove(&f) {
+            self.set_native(f, n, params);
             return;
         }
-        let Some((n, mi, params)) = st.pending.remove(&d_addr) else {
+        let Some((n, params)) = st.pending.remove(&d_addr) else {
             st.by_decl.insert(d_addr, f);
             return;
         };
         // Slots resolved to `f` before keep calling it through their stubs, which reach its native code too.
-        self.set_native(f, n, mi, params);
+        self.set_native(f, n, params);
     }
 
     /// The functions with an IR declaration that the runtime does not run from it (primitives, host replacements,
@@ -506,49 +500,13 @@ impl<H: Host> Rt<H> {
     }
 
 
-    /// Ensure module `mi`'s native slot/literal table is allocated and registered in `ctx.tables[mi]`.
-    #[inline(always)]
-    pub(crate) fn ensure_module_table(&mut self, mi: u16) {
-        if let Some(st) = self.native.as_ref() && !st.tables[mi as usize].get().is_null() {
-            return;
-        }
-        self.materialize_module_table(mi);
-    }
-
-    #[cold]
-    fn materialize_module_table(&mut self, mi: u16) {
-        let (m_idx, d, begin, library, position) = {
-            let st = self.native.as_ref().expect("native state");
-            if !st.tables[mi as usize].get().is_null() {
-                return;
-            }
-            let &m_idx = st.by_index.get(&(mi as u64)).expect("loaded native module");
-            let m = &st.modules[m_idx];
-            (m_idx, m.desc, m.begin, m.library, m.position)
-        };
-        let resolved_arc = self.native.as_ref().expect("native state").libraries[library].resolved.clone();
-        let resolved = resolved_arc.get(position).filter(|r| !r.is_empty()).map(|r| &r[..]);
-        let mut table = make_table(self, mi, d, begin, resolved);
-        let st = self.native.as_mut().expect("native state");
-        st.tables[mi as usize].set(table.as_mut_ptr());
-        st.by_table.insert(table.as_ptr() as usize, m_idx);
-        st.modules[m_idx].table = Some(table);
-    }
-
-    /// Patch the already-resolved slot at `slot` to jump directly to `direct`.
-    pub(crate) fn patch_slot_direct(&mut self, slot: usize, direct: u64) {
-        let (table, i) = self.slot_at(slot);
-        table[i] = direct;
-    }
-
-    /// The table slice and word index of the slot at `slot`.
-    fn slot_at(&mut self, slot: usize) -> (&mut [u64], usize) {
+    /// The module and slot of the table word at `slot`.
+    fn slot_at(&mut self, slot: usize) -> (&mut Module, usize) {
         let st = self.native.as_mut().expect("native state");
         let (&at, &m) = st.by_table.range(..=slot).next_back().expect("a slot of a module's table");
         let offset = slot - at;
-        let table = st.modules[m].table.as_deref_mut().expect("materialized module table");
-        debug_assert!(offset % (8 * SLOT_WORDS) == 0 && offset < 8 * table.len());
-        (table, offset / 8)
+        debug_assert!(offset % (8 * SLOT_WORDS) == 0 && offset < 8 * st.modules[m].table.len());
+        (&mut st.modules[m], offset / 8)
     }
 
     /// Resolve the slot at `slot` on its first use from its callee's `name`: the callee is registered if new, and the
@@ -573,15 +531,11 @@ impl<H: Host> Rt<H> {
                     .unwrap_or_else(|| self.fun_id_of(decode_name(encoded)))
             }
         };
-        let fun = &self.fns[f as usize];
-        let native = fun.native.map(|n| (n, fun.native_module));
-        if let Some((_, mi)) = native {
-            self.ensure_module_table(mi);
-        }
-        let (table, i) = self.slot_at(slot);
-        table[i + 1] = f as u64 + 1;
-        if let Some((n, _)) = native {
-            table[i] = n.direct();
+        let native = self.fns[f as usize].native;
+        let (m, i) = self.slot_at(slot);
+        m.table[i + 1] = f as u64 + 1;
+        if let Some(n) = native {
+            m.table[i] = n.direct();
         }
         self.native.as_mut().expect("native state").newly_resolved.push((slot, f + 1));
         f
@@ -617,25 +571,25 @@ impl<H: Host> Rt<H> {
 
     /// Cache the constant value `v` of the slot at `slot`'s function.
     pub(crate) fn cache_constant(&mut self, slot: usize, v: u64) {
-        let (table, i) = self.slot_at(slot);
-        table[i + 2] = v;
-        table[i + 3] = 1;
+        let (m, i) = self.slot_at(slot);
+        m.table[i + 2] = v;
+        m.table[i + 3] = 1;
     }
 
     /// Cache the callee's arity in bits 32..47 of `slot[1]` for inline `Pap`.
     pub(crate) fn cache_pap_arity(&mut self, slot: usize, arity: usize) {
         if arity > 0 && arity <= 0xffff {
-            let (table, i) = self.slot_at(slot);
-            if ((table[i + 1] >> 32) & 0xffff) == 0 {
-                table[i + 1] |= (arity as u64) << 32;
+            let (m, i) = self.slot_at(slot);
+            if ((m.table[i + 1] >> 32) & 0xffff) == 0 {
+                m.table[i + 1] |= (arity as u64) << 32;
             }
         }
     }
 
     /// Mark the slot at `slot` as calling a primitive ([`PRIM_BIT`]).
     pub(crate) fn mark_prim_slot(&mut self, slot: usize) {
-        let (table, i) = self.slot_at(slot);
-        table[i + 1] |= PRIM_BIT;
+        let (m, i) = self.slot_at(slot);
+        m.table[i + 1] |= PRIM_BIT;
     }
 
     /// Check each distinct name and inline rule once per library load. Installing native code
@@ -770,15 +724,11 @@ impl<H: Host> Rt<H> {
             let offset = slot_addr - at;
             let k = offset / (8 * SLOT_WORDS);
             if offset % (8 * SLOT_WORDS) != 0 || k >= nslots { continue; }
-            let fun = &self.fns[w as usize - 1];
-            let direct = fun.native
-                .filter(|_| !st.tables[fun.native_module as usize].get().is_null())
-                .map(NativeFn::direct);
-            let Some(table) = st.modules[m_idx].table.as_deref_mut() else { continue };
-            if table[SLOT_WORDS * k + 1] != 0 { continue; }
-            table[SLOT_WORDS * k + 1] = w as u64;
-            if let Some(d_ptr) = direct {
-                table[SLOT_WORDS * k] = d_ptr;
+            let m = &mut st.modules[m_idx];
+            if m.table[SLOT_WORDS * k + 1] != 0 { continue; }
+            m.table[SLOT_WORDS * k + 1] = w as u64;
+            if let Some(n) = self.fns[w as usize - 1].native {
+                m.table[SLOT_WORDS * k] = n.direct();
             }
             st.newly_resolved.push((slot_addr, w));
             resolved += 1;
@@ -786,21 +736,15 @@ impl<H: Host> Rt<H> {
         resolved
     }
 
-    /// Point every resolved slot of materialized module tables at its callee's native code (if that callee's
-    /// module table is materialized), or at the slot's stub.
+    /// Point every resolved slot at its callee's native code, or at the slot's stub.
     pub(crate) fn link_native(&mut self) {
         let Some(st) = self.native.as_mut() else { return };
-        let tables = &st.tables;
         for m in &mut st.modules {
-            let Some(table) = m.table.as_deref_mut() else { continue };
-            let d = m.desc;
+            let (d, table) = (m.desc, &mut m.table);
             for k in 0..d.nslots() {
                 let w = table[SLOT_WORDS * k + 1] & 0xffff_ffff;
                 if w == 0 { continue; }
-                let fun = &self.fns[w as usize - 1];
-                table[SLOT_WORDS * k] = fun.native
-                    .filter(|_| !tables[fun.native_module as usize].get().is_null())
-                    .map_or(d.slot_stub(k), NativeFn::direct);
+                table[SLOT_WORDS * k] = self.fns[w as usize - 1].native.map_or(d.slot_stub(k), NativeFn::direct);
             }
         }
     }
