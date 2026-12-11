@@ -349,7 +349,7 @@ fn lowering_inlines_a_matcher_lean_code_registers() {
 
 /// A build module's declarations reach the interpreter only of modules whose environment holds them, however many lanes
 /// used them before. Module `A` declares `Shared.f`; its importer `L` runs it, so the zygote maps `A`'s IR before it
-/// forks the rest into its read-only pack, and the importer `I` runs it from there, mapping none of its own. `O`, which
+/// forks the rest into its read-only pack, and the importer `I` runs it from there without mapping it itself. `O`, which
 /// imports neither, declares a `Shared.f` of its own and runs it and a caller of it, and `N` finds no `Shared.f`; each
 /// as stock, whose compile of each module holds only the modules it imports, as no one environment holds `A` and `O`.
 /// `L` and `I` run first, so `O`'s process inherits what the zygote took from `I`'s: a zygote that bound `A`'s
