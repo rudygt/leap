@@ -5,7 +5,7 @@ use rustc_hash::FxHashMap;
 
 use std::cell::Cell;
 
-const WORD_CACHE_LEN: usize = 32;
+const WORD_CACHE_LEN: usize = 256;
 
 pub(super) struct Persistent {
     base_pages: FxHashMap<usize, [u64; 8]>,

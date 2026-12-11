@@ -1320,8 +1320,8 @@ pub struct Modules {
     is_module: crate::shared::AppendVec<bool>,
     /// The module of each constant, in the environment's order.
     of_const: crate::shared::AppendVec<u32>,
-    /// Constants by owning module, in environment order, shared across realization branches.
-    by_module: crate::shared::FrozenMap<u32, crate::shared::AppendVec<u32>>,
+    /// Constants by owning module, in environment order, densely indexed by module id and shared across realization branches.
+    by_module: crate::shared::AppendVec<Option<crate::shared::Shared<Vec<u32>>>>,
     form: crate::shared::AppendVec<Exported>,
     /// The axiom form of the constants exported as axioms.
     axioms: Axioms,
@@ -1457,15 +1457,20 @@ impl Modules {
         let by_module = Self::index_constants(of_const.iter().copied());
         Modules { current: None, closures: Default::default(), headers: Default::default(), server: Default::default(), names: module_names.into(), by_name, imports: imports.into(), is_module: is_module.into(), of_const: of_const.into(), by_module, form: form.into(), axioms: Axioms::from_indices(deferred_axioms), adopted_bits: build_adopted_bits(&adopted), adopted: adopted.into(), state_gen: next_module_id() }
     }
-    fn index_constants(owners: impl Iterator<Item = u32>) -> crate::shared::FrozenMap<u32, crate::shared::AppendVec<u32>> {
-        let mut by_module = FxHashMap::<u32, Vec<u32>>::default();
+    fn index_constants(owners: impl Iterator<Item = u32>) -> crate::shared::AppendVec<Option<crate::shared::Shared<Vec<u32>>>> {
+        let mut by_module: Vec<Option<Vec<u32>>> = Vec::new();
         for (i, m) in owners.enumerate() {
-            if m != crate::info::ALWAYS { by_module.entry(m).or_default().push(i as u32); }
+            if m == crate::info::ALWAYS { continue; }
+            let idx = m as usize;
+            if by_module.len() <= idx {
+                by_module.resize_with(idx + 1, || None);
+            }
+            by_module[idx].get_or_insert_with(Vec::new).push(i as u32);
         }
-        by_module.into_iter().map(|(m, indices)| (m, indices.into())).collect()
+        by_module.into_iter().map(|opt| opt.map(crate::shared::Shared::from)).collect::<Vec<_>>().into()
     }
     pub(crate) fn constants(&self, m: u32) -> impl Iterator<Item = usize> + '_ {
-        self.by_module.get(&m).into_iter().flat_map(|indices| indices.iter().map(|&i| i as usize))
+        self.by_module.get(m as usize).and_then(Option::as_ref).into_iter().flat_map(|indices| indices.iter().map(|&i| i as usize))
     }
     /// The constants module `m` holds, as its `.olean` lists them: those it installed, then in index order those it
     /// adopted, an identical constant another module added that its own realization took up.
@@ -1520,11 +1525,30 @@ impl Modules {
     pub(crate) fn seen_stamp(&self) -> u64 {
         (self.state_gen << 24) ^ u64::from(self.current.unwrap_or(u32::MAX))
     }
+    pub(crate) fn reserve_module_consts(&mut self, m: u32, count: usize) {
+        if count == 0 { return; }
+        let idx = m as usize;
+        while self.by_module.len() <= idx {
+            self.by_module.push(None);
+        }
+        if self.by_module[idx].is_none() {
+            self.by_module[idx] = Some(crate::shared::Shared::from(Vec::with_capacity(count)));
+        }
+    }
+    fn push_by_module(&mut self, m: u32, i: u32) {
+        let idx = m as usize;
+        while self.by_module.len() <= idx {
+            self.by_module.push(None);
+        }
+        self.by_module[idx]
+            .get_or_insert_with(|| crate::shared::Shared::from(Vec::new()))
+            .push_pub(i, usize::MAX);
+    }
     pub fn push_const(&mut self, m: u32, i: usize, _c: &Const, export: Exported) {
         assert!(i >= self.of_const.len(), "constants noted out of order");
         self.reserve_constants(i);
         self.of_const.push(m);
-        self.by_module.entry_or_default(m).push(i as u32);
+        self.push_by_module(m, i as u32);
         self.form.push(export);
         self.state_gen = next_module_id();
     }
@@ -1534,7 +1558,7 @@ impl Modules {
         assert!(i >= self.of_const.len(), "constants noted out of order");
         self.reserve_constants(i);
         self.of_const.push(m);
-        self.by_module.entry_or_default(m).push(i as u32);
+        self.push_by_module(m, i as u32);
         self.form.push(export);
         self.state_gen = next_module_id();
     }
@@ -1544,11 +1568,9 @@ impl Modules {
         let m = self.of_const[old];
         let export = *self.form.get(old).expect("a noted constant");
         self.push_const(m, i, c, export);
-        let mut kept = crate::shared::AppendVec::default();
-        for &j in self.by_module[&m].iter().filter(|&&j| j as usize != old) {
-            kept.push(j);
-        }
-        self.by_module.insert(m, kept);
+        let kept: Vec<u32> = self.by_module.get(m as usize).and_then(Option::as_ref)
+            .into_iter().flat_map(|v| v.iter().copied()).filter(|&j| j as usize != old).collect();
+        self.by_module[m as usize] = Some(crate::shared::Shared::from(kept));
     }
     /// Slots allocated on other environment branches have no declaration in this branch.
     pub(crate) fn reserve_constants(&mut self, len: usize) {
@@ -1900,7 +1922,12 @@ impl Modules {
     /// Freeze persistent module maps and vectors in the zygote before `fork()`.
     pub fn freeze_for_fork(&mut self) {
         self.server.freeze();
-        self.by_module.freeze_values(|v| v.freeze());
+        self.by_module.freeze_open_with(|slot| {
+            if let Some(v) = slot {
+                v.freeze();
+            }
+        });
+        self.by_module.freeze();
         self.names.freeze();
         self.by_name.freeze();
         self.imports.freeze_open_with(|imp| imp.freeze());
@@ -1917,7 +1944,12 @@ impl Modules {
     /// subsequent clones and forked lanes copy only `&'static` pointers.
     pub fn freeze_incremental(&mut self) {
         self.server.layer_for_lane();
-        self.by_module.layer_for_publish_values(|v| v.layer_for_lane());
+        self.by_module.freeze_open_with(|slot| {
+            if let Some(v) = slot && !v.is_frozen() {
+                v.freeze();
+            }
+        });
+        self.by_module.layer_for_lane();
         self.names.layer_for_lane();
         self.by_name.layer_for_lane();
         self.imports.freeze_open_with(|imp| {

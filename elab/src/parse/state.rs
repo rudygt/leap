@@ -59,8 +59,8 @@ struct ImportGraph {
 
 #[derive(Clone)]
 struct ImportNode {
-    name: String,
-    imports: Vec<Import<usize>>,
+    name: crate::shared::SharedStr,
+    imports: crate::shared::Shared<Vec<Import<usize>>>,
     /// An immutable dependency whose import fold is the identity.
     empty_dependency: bool,
 }
@@ -73,9 +73,14 @@ impl ImportGraph {
             self.lane_overrides.layer_for_lane();
         } else {
             self.lane_mode = true;
+            for node in &mut self.nodes {
+                node.name.freeze();
+                node.imports.freeze();
+            }
             self.lane_index.freeze_base();
             self.lane_nodes.freeze();
             self.lane_overrides.freeze();
+            self.lane_overrides.enable_reclaim();
         }
     }
 
@@ -125,11 +130,23 @@ impl ImportGraph {
         let i = self.len();
         if self.lane_mode {
             let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
-            let node = ImportNode { name: name.into(), imports: Vec::new(), empty_dependency: false };
+            let mut s = crate::shared::SharedStr::from(name);
+            if leap_sys::allocator::zygote_routing() {
+                s.freeze();
+            }
+            let node = ImportNode {
+                name: s,
+                imports: crate::shared::Shared::immutable(Vec::new()),
+                empty_dependency: false,
+            };
             self.lane_nodes.push(node);
             self.lane_index.insert(name.into(), i);
         } else {
-            let node = ImportNode { name: name.into(), imports: Vec::new(), empty_dependency: false };
+            let node = ImportNode {
+                name: name.into(),
+                imports: crate::shared::Shared::from(Vec::new()),
+                empty_dependency: false,
+            };
             self.nodes.push(node);
             self.index.insert(name.into(), i);
         }
@@ -139,9 +156,14 @@ impl ImportGraph {
     fn set(&mut self, name: &str, module: &Module) {
         let _shared = (self.lane_mode && leap_sys::allocator::zygote_routing()).then(leap_sys::allocator::enter_zygote_shared);
         let i = self.intern(name);
-        let imports = module.imports.iter().map(|edge| Import {
+        let imports: Vec<Import<usize>> = module.imports.iter().map(|edge| Import {
             module: self.intern(&edge.module), exported: edge.exported, all: edge.all,
         }).collect();
+        let imports = if self.lane_mode && leap_sys::allocator::zygote_routing() {
+            crate::shared::Shared::immutable(imports)
+        } else {
+            crate::shared::Shared::from(imports)
+        };
         let n = self.node_mut(i);
         n.imports = imports;
         n.empty_dependency = false;
@@ -270,7 +292,7 @@ impl Export {
         };
         if let Some(idx) = self.graph.index_of(name) {
             let node = self.graph.node_mut(idx);
-            node.imports.clear();
+            node.imports = crate::shared::Shared::from(Vec::new());
             node.empty_dependency = false;
         }
         Some(module)

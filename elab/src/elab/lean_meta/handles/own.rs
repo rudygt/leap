@@ -108,6 +108,10 @@ struct Published {
     zygote_nodes: FxHashSet<Root>,
     nodes: FxHashSet<Root>,
     nodes_epoch: u64,
+    /// True once every node in `base_nodes`/`pub_nodes`/`zygote_nodes` is persistent (`rc == 0`) and
+    /// recorded in `Persistent`: callers check `Persistent::contains` first, so `contains_id` skips
+    /// probing the inherited sets completely.
+    inherited_all_persistent: bool,
     live_after_sweep: usize,
     path: SmallPath,
     open: Vec<bool>,
@@ -173,6 +177,9 @@ impl Published {
             let cur = leap_sys::allocator::publish_epoch();
             if self.nodes_epoch < cur {
                 if !self.nodes.is_empty() {
+                    if self.inherited_all_persistent && self.nodes.iter().any(|r| r.ref_handle().ref_count() != 0) {
+                        self.inherited_all_persistent = false;
+                    }
                     let old_nodes = std::mem::take(&mut self.nodes);
                     let [big, mid, small] = self.pub_nodes;
                     let s_total = old_nodes.len() + small.map_or(0, FxHashSet::len);
@@ -258,6 +265,9 @@ impl Published {
     fn contains_id(&self, id: ObjId) -> bool {
         if !self.nodes.is_empty() && self.nodes.contains(&id) {
             return true;
+        }
+        if self.inherited_all_persistent {
+            return false;
         }
         // Post-fork lane allocations can never reside in pre-fork base/pub/zygote sets.
         if leap_sys::allocator::is_lane_ptr(id.addr() as *const u8) {
@@ -728,16 +738,35 @@ impl Objects {
         if root.is_scalar() || root.ref_count() != 0 {
             return;
         }
+        let root_addr = root.addr();
+        if leap_sys::allocator::is_priv_ptr(root_addr as *const u8) {
+            return;
+        }
+        // Always record the published root itself even if it was already persistent before `freeze_root`
+        // ran (and thus absent from `frozen`), then walk only newly-frozen children so we never traverse
+        // into immutable `.olean` image DAGs.
+        if !persistent.insert(root_addr) {
+            return;
+        }
+        let lean_rt::obj::GraphNode::Compound(root_fields) = root.graph_node() else {
+            return;
+        };
+        if root_fields.is_empty() {
+            return;
+        }
         let mut todo: Vec<Ref<'_>> = {
             let _priv = leap_sys::allocator::enter_zygote_private();
-            vec![root]
+            let mut v = Vec::new();
+            for &f in root_fields {
+                if !f.is_scalar() && f.ref_count() == 0 && frozen.contains(&f.addr()) {
+                    v.push(f);
+                }
+            }
+            v
         };
         while let Some(o) = todo.pop() {
-            if o.is_scalar() || o.ref_count() != 0 {
-                continue;
-            }
             let addr = o.addr();
-            if !frozen.contains(&addr) || leap_sys::allocator::is_priv_ptr(addr as *const u8) {
+            if leap_sys::allocator::is_priv_ptr(addr as *const u8) {
                 continue;
             }
             if let lean_rt::obj::GraphNode::Compound(fields) = o.graph_node() {
@@ -747,7 +776,7 @@ impl Objects {
                 if persistent.insert(addr) {
                     let _priv = leap_sys::allocator::enter_zygote_private();
                     for &f in fields {
-                        if !f.is_scalar() && f.ref_count() == 0 {
+                        if !f.is_scalar() && f.ref_count() == 0 && frozen.contains(&f.addr()) {
                             todo.push(f);
                         }
                     }
@@ -761,6 +790,7 @@ impl Objects {
             lean_rt::obj::freeze_root(r, visited);
             Self::record_persistent_graph(&mut self.persistent, r.ref_handle(), visited);
         }
+        self.published.inherited_all_persistent = true;
     }
 
     pub(crate) fn freeze_incremental(&mut self, visited: &mut rustc_hash::FxHashSet<usize>) {
@@ -768,6 +798,7 @@ impl Objects {
             lean_rt::obj::freeze_root(r, visited);
             Self::record_persistent_graph(&mut self.persistent, r.ref_handle(), visited);
         }
+        self.published.inherited_all_persistent = true;
     }
 
     pub(crate) fn freeze_base(&mut self) {

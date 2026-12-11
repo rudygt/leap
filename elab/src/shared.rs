@@ -1480,6 +1480,10 @@ impl<K: Clone + Eq + std::hash::Hash + 'static, V: Clone + 'static> LayeredMap<K
     pub fn enable_reclaim(&mut self) {
         self.reclaimable = true;
     }
+    /// Permanently disable reclamation (e.g. if a non-deferred zygote clone is taken).
+    pub fn disable_reclaim(&mut self) {
+        self.reclaimable = false;
+    }
 
     /// The structure census's entries: the base's (a lane's inherited) and the changes' (a lane's own); and the bytes
     /// of an entry of each.
@@ -1760,6 +1764,8 @@ impl<K: Clone + Eq + std::hash::Hash + 'static> From<rustc_hash::FxHashSet<K>> f
 
 impl<K: Clone + Eq + std::hash::Hash + 'static> LayeredSet<K> {
     /// Freeze the zygote's entries for a forked lane: inserts go into the lane's own layer.
+    pub fn enable_reclaim(&mut self) { self.0.enable_reclaim(); }
+    pub fn disable_reclaim(&mut self) { self.0.disable_reclaim(); }
     pub fn freeze_for_fork(&mut self) { self.0.freeze_for_fork(); }
     pub fn freeze_for_share(&mut self) { self.0.freeze_for_share(); }
     pub fn freeze_for_lane(&mut self) { self.0.freeze_for_lane(); }
@@ -2123,6 +2129,8 @@ impl<V: Clone + 'static> From<rustc_hash::FxHashMap<crate::name::Name, V>> for N
 
 impl<V: Clone + 'static> NameBitMap<V> {
     pub fn census_layers(&self) -> ([usize; 2], [usize; 2]) { self.map.census_layers() }
+    pub fn enable_reclaim(&mut self) { self.map.enable_reclaim(); }
+    pub fn disable_reclaim(&mut self) { self.map.disable_reclaim(); }
     pub fn reserve_imported(&mut self) { self.map.reserve_imported(); }
     pub fn freeze_for_fork(&mut self) {
         self.map.freeze_for_fork();
@@ -2190,6 +2198,8 @@ impl From<rustc_hash::FxHashSet<crate::name::Name>> for NameBitSet {
 }
 
 impl NameBitSet {
+    pub fn enable_reclaim(&mut self) { self.set.enable_reclaim(); }
+    pub fn disable_reclaim(&mut self) { self.set.disable_reclaim(); }
     pub fn freeze_for_fork(&mut self) {
         self.set.freeze_for_fork();
         self.bits.freeze_for_fork();
@@ -2573,6 +2583,10 @@ impl<K: Eq + std::hash::Hash + Clone + 'static, V: Clone + 'static, S: std::hash
     /// Mark this map as uniquely owned in the zygote so superseded tiers are reclaimed via `pub_ded`.
     pub fn enable_reclaim(&mut self) {
         self.reclaimable = true;
+    }
+    /// Permanently disable reclamation (e.g. if a non-deferred zygote clone is taken).
+    pub fn disable_reclaim(&mut self) {
+        self.reclaimable = false;
     }
 
     #[inline]

@@ -392,6 +392,9 @@ impl Meta {
             local.base = info.instances.len();
             (info, super::discr::InstTrie::default(), local)
         } else {
+            if crate::shared::in_zygote_mode() {
+                self.info.disable_reclaim();
+            }
             let mut info = if imported && let (Some(modules), Some(visible)) = (&self.modules, &visible) {
                 self.info.clone_module_view(&self.st.names, modules, visible, self.local.base)
             } else {
@@ -445,6 +448,9 @@ impl Meta {
         let import_all_modules = modules.view(&visible).into_iter()
             .filter_map(|(n, _)| (n != root && visible.private(modules.index(n).expect("visible module"))).then_some(n)).collect();
         let rank = modules.import_rank(r).into();
+        if crate::shared::in_zygote_mode() {
+            self.info.disable_reclaim();
+        }
         let mut info = self.info.clone_module_view(&self.st.names, modules, &visible, self.local.base);
         info.instances.truncate(self.local.base);
         let mut local = super::localinst::LocalInsts::imported(&info);
@@ -478,11 +484,35 @@ impl Meta {
         let empty_env = self.realization_envs.pop().unwrap_or_else(|| Env::new(Vec::new()));
         let memos = self.realization_memos.pop();
         let (info, trie, local) = if env.deferred_imported {
+            if crate::shared::in_zygote_mode() {
+                self.info.disable_reclaim();
+            }
             let mut info = env.info.clone_for_realization();
             info.big_lits = self.info.big_lits.clone();
             info.simp_sets = self.info.simp_sets.clone();
             info.simp_data = self.info.simp_data.clone();
             info.inst_trie = self.info.inst_trie.clone();
+            info.classes = self.info.classes.clone();
+            info.structures = self.info.structures.clone();
+            info.aux_parent_projections = self.info.aux_parent_projections.clone();
+            info.projections = self.info.projections.clone();
+            info.matchers = self.info.matchers.clone();
+            info.sparse_cases_on = self.info.sparse_cases_on.clone();
+            info.congr_kinds = self.info.congr_kinds.clone();
+            info.aux_recursors = self.info.aux_recursors.clone();
+            info.no_confusion = self.info.no_confusion.clone();
+            info.elab_as_elim = self.info.elab_as_elim.clone();
+            info.elab_without_expected_type = self.info.elab_without_expected_type.clone();
+            info.coe_decls = self.info.coe_decls.clone();
+            info.protected = self.info.protected.clone();
+            info.structural_rec = self.info.structural_rec.clone();
+            info.extra_mod_uses = self.info.extra_mod_uses.clone();
+            info.indirect_mod_uses = self.info.indirect_mod_uses.clone();
+            info.no_index_keys = self.info.no_index_keys.clone();
+            info.defeq = self.info.defeq.clone();
+            info.backward_defeq = self.info.backward_defeq.clone();
+            info.wf_rec = self.info.wf_rec.clone();
+            info.partial_fixpoint = self.info.partial_fixpoint.clone();
             if let (Some(modules), Some(visible)) = (&env.modules, &env.visible) {
                 info.materialize_deferred_view(&mut self.info, &self.st.names, modules, visible);
             }
