@@ -238,6 +238,14 @@ fn collect_excluded_intervals() -> Vec<(usize, usize)> {
     if priv_hi > priv_lo {
         ex.push((priv_lo, priv_hi));
     }
+    let mut meta_lo = [0usize; 8];
+    let mut meta_hi = [0usize; 8];
+    let meta_n = allocator::leap_allocator_dontfork_meta_ranges(meta_lo.as_mut_ptr(), meta_hi.as_mut_ptr(), meta_lo.len());
+    for i in 0..meta_n {
+        if meta_hi[i] > meta_lo[i] {
+            ex.push((meta_lo[i], meta_hi[i]));
+        }
+    }
     // Exclude only the unsealed tails of the dense (`[pub_sealed, pub_ded_base)`) and dedicated-page
     // (`[pub_ded_sealed, pub_end)`) publish sub-regions. Both sealed prefixes and ALL base mimalloc
     // arenas + `_mi_page_map` stay watched (`PROT_READ`), because forked lanes allocate exclusively

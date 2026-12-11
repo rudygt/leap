@@ -2404,7 +2404,7 @@ impl PersistedIndex {
         slot: usize,
         h: u32,
         nodes: &Slab<StoredNode>,
-        properties: &Slab<u32>,
+        _properties: &Slab<u32>,
     ) -> usize {
         if !leap_sys::allocator::zygote_routing() {
             return slot;
@@ -2415,8 +2415,6 @@ impl PersistedIndex {
         }
         let _shared = leap_sys::allocator::enter_zygote_shared();
         if self.open.table.len > 0 {
-            nodes.align_persisted(1024);
-            properties.align_persisted(1024);
             self.close_open_run_zygote(nodes.plen());
         } else {
             let next_run = Run::new_zygote_open(self.open.from);

@@ -1009,6 +1009,34 @@ bool leap_allocator_in_publish(void) { return tls_mode == 2 || tls_mode == 3; }
 uintptr_t leap_allocator_private_start(void) { return priv_base; }
 uintptr_t leap_allocator_private_end(void) { return priv_end; }
 
+// Return any auxiliary `MADV_DONTFORK` metadata mappings owned by the allocator (`ded_allocs`,
+// `census_log`, `census_rel`) so `write_watch` excludes them before arming `PROT_READ` across
+// `fork()` (unmapped in forked children -> `mprotect` would fail with `ENOMEM`).
+size_t leap_allocator_dontfork_meta_ranges(uintptr_t* out_lo, uintptr_t* out_hi, size_t max) {
+    if (priv_base == 0 || out_lo == NULL || out_hi == NULL || max == 0) return 0;
+    SlabState* st = (SlabState*)priv_base;
+    size_t n = 0;
+    if (st->ded_allocs != NULL && st->ded_cap > 0 && n < max) {
+        uintptr_t lo = (uintptr_t)st->ded_allocs;
+        out_lo[n] = lo;
+        out_hi[n] = lo + st->ded_cap * sizeof(PubDedAlloc);
+        n++;
+    }
+    if (st->census_log != NULL && st->census_cap > 0 && n < max) {
+        uintptr_t lo = (uintptr_t)st->census_log;
+        out_lo[n] = lo;
+        out_hi[n] = lo + st->census_cap * sizeof(CensusAlloc);
+        n++;
+    }
+    if (st->census_rel != NULL && st->census_rel_cap > 0 && n < max) {
+        uintptr_t lo = (uintptr_t)st->census_rel;
+        out_lo[n] = lo;
+        out_hi[n] = lo + st->census_rel_cap * sizeof(CensusRelRange);
+        n++;
+    }
+    return n;
+}
+
 void leap_allocator_set_zygote_default_private(void) {
     if (priv_base != 0) tls_mode = 1;
 }

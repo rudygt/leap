@@ -759,13 +759,10 @@ impl Objects {
     pub(crate) fn end_declaration(&mut self) {
         if leap_sys::allocator::zygote_routing() {
             let _priv = leap_sys::allocator::enter_zygote_private();
-            let old = (
-                std::mem::take(&mut self.owned_states),
-                std::mem::take(&mut self.owned_versions),
-                std::mem::take(&mut self.stable),
-            );
-            std::mem::forget(old);
+            self.owned_states.clear();
+            self.owned_versions.clear();
             self.clear_memo();
+            crate::shared::clear_map(&mut self.stable);
             return;
         }
         self.owned_states.clear();
@@ -787,7 +784,7 @@ impl Objects {
         self.end_declaration();
         if leap_sys::allocator::zygote_routing() {
             let _priv = leap_sys::allocator::enter_zygote_private();
-            std::mem::forget(std::mem::take(&mut self.handoff_pure));
+            self.handoff_pure.clear();
             return;
         }
         self.handoff_pure.clear();

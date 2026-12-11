@@ -8956,7 +8956,9 @@ pub fn on_zygote_restore<C: Core>(rt: &mut Rt<H<C>>, module: &str, warmed_parser
                 std::mem::take(&mut rt.host.exts.server_states),
                 std::mem::take(&mut rt.host.exts.ordered_entries),
             );
-            std::mem::forget(old);
+            // All 17 per-module scratch containers were detached from frozen base in `freeze_base()`
+            // and allocate exclusively in `priv_arena`; drop them so `priv_arena` slabs reclaim cleanly.
+            drop(old);
         }
         let _shared = leap_sys::allocator::enter_zygote_shared();
         rt.host.exts.decl_entries_mod = None;
@@ -9022,7 +9024,9 @@ fn enter_module_resolved<C: Core>(
                 std::mem::take(&mut rt.host.exts.server_states),
                 std::mem::take(&mut rt.host.exts.ordered_entries),
             );
-            std::mem::forget(old);
+            // All 17 per-module scratch containers were detached from frozen base in `freeze_base()`
+            // and allocate exclusively in `priv_arena`; drop them so `priv_arena` slabs reclaim cleanly.
+            drop(old);
         }
         let _shared = leap_sys::allocator::enter_zygote_shared();
         // The view's tables are published once, at their length, and frozen: the views and contexts that capture them

@@ -727,6 +727,10 @@ impl<T: Copy, const CAP: usize> std::ops::Index<usize> for MapVec<T, CAP> {
     }
 }
 
+const SLAB_PUB_CHUNK_SHIFT: usize = 7;
+const SLAB_PUB_CHUNK_LEN: usize = 1 << SLAB_PUB_CHUNK_SHIFT; // 128 elems (~2 KiB for StoredNode, 512 B for u32)
+const SLAB_PUB_CHUNK_MASK: usize = SLAB_PUB_CHUNK_LEN - 1;
+
 /// A two-segment reserved mapping: a local segment at `0..LOCAL_CAP` that can be truncated and
 /// reclaimed, and an append-only persistent segment starting at `LOCAL_CAP`, so one index space
 /// covers both.
@@ -830,7 +834,7 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         if self.base_mapping.is_none() {
             if routing {
                 let mut pp = self.pub_persisted.borrow_mut();
-                pp.chunk_len = 1024;
+                pp.chunk_len = SLAB_PUB_CHUNK_LEN;
                 pp.epoch = crate::allocator::publish_epoch();
                 pp.active = true;
                 drop(pp);
@@ -968,12 +972,12 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         } else if from < self.zygote_plen {
             if !self.lane_pub_chunks.is_empty() {
                 let idx = from - self.base_plen;
-                let ci = idx >> 10;
-                let co = idx & 1023;
+                let ci = idx >> SLAB_PUB_CHUNK_SHIFT;
+                let co = idx & SLAB_PUB_CHUNK_MASK;
                 let Some(&(ch_ptr, init_end)) = self.lane_pub_chunks.get(ci) else {
                     return &[];
                 };
-                let chunk_end = (ci << 10) + init_end as usize;
+                let chunk_end = (ci << SLAB_PUB_CHUNK_SHIFT) + init_end as usize;
                 let end = (self.zygote_plen - self.base_plen).min(chunk_end);
                 if idx >= end {
                     return &[];
@@ -982,12 +986,12 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
             } else if self.pub_persisted_active {
                 let pp = self.pub_persisted.borrow();
                 let idx = from - self.base_plen;
-                let ci = idx >> 10;
-                let co = idx & 1023;
+                let ci = idx >> SLAB_PUB_CHUNK_SHIFT;
+                let co = idx & SLAB_PUB_CHUNK_MASK;
                 let Some((ch, init_end)) = pp.chunk_get(ci) else {
                     return &[];
                 };
-                let chunk_end = (ci << 10) + init_end;
+                let chunk_end = (ci << SLAB_PUB_CHUNK_SHIFT) + init_end;
                 let end = (self.zygote_plen - self.base_plen).min(chunk_end);
                 if idx >= end {
                     return &[];
@@ -999,12 +1003,12 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         } else if self.pub_persisted_active && crate::allocator::zygote_routing() {
             let pp = self.pub_persisted.borrow();
             let idx = from - self.base_plen;
-            let ci = idx >> 10;
-            let co = idx & 1023;
+            let ci = idx >> SLAB_PUB_CHUNK_SHIFT;
+            let co = idx & SLAB_PUB_CHUNK_MASK;
             let Some((ch, init_end)) = pp.chunk_get(ci) else {
                 return &[];
             };
-            let chunk_end = (ci << 10) + init_end;
+            let chunk_end = (ci << SLAB_PUB_CHUNK_SHIFT) + init_end;
             let end = (plen - self.base_plen).min(chunk_end);
             if idx >= end {
                 return &[];
@@ -1045,8 +1049,8 @@ impl<T: Copy, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
         let cur = crate::allocator::publish_epoch();
         let mut pp = self.pub_persisted.borrow_mut();
         let idx = p - self.base_plen;
-        let ci = idx >> 10;
-        let co = idx & 1023;
+        let ci = idx >> SLAB_PUB_CHUNK_SHIFT;
+        let co = idx & SLAB_PUB_CHUNK_MASK;
         if pp.epoch < cur {
             pp.advance_epoch(cur, ci, co);
         }
@@ -1495,24 +1499,24 @@ mod tests {
         assert_eq!(mv.slice_range(s1 + 500, s1 + 505), &big[500..505]);
         assert_eq!(mv.slice_range(s2, s2 + 2), &[99, 100]);
 
-        // Test Finding #10: Slab::persisted_from exposes only initialized elements, not 1,024-aligned padding.
+        // Test Finding #10: Slab::persisted_from exposes only initialized elements, not chunk-aligned padding.
         const LOCAL_CAP: usize = 64;
         let mut slab = Slab::<u64, LOCAL_CAP>::new(4096);
         {
             let mut pp = slab.pub_persisted.borrow_mut();
-            pp.chunk_len = 1024;
+            pp.chunk_len = SLAB_PUB_CHUNK_LEN;
             pp.active = true;
         }
         slab.pub_persisted_active = true;
         slab.base_plen = 0;
-        // Write 3 entries in chunk 0, then align to 1024, then write 2 entries in chunk 1.
+        // Write 3 entries in chunk 0, then align to SLAB_PUB_CHUNK_LEN, then write 2 entries in chunk 1.
         for i in 0..3u64 {
             let p = slab.plen.get();
             slab.persist_pub(p, 100 + i);
             slab.plen.set(p + 1);
         }
-        slab.align_persisted(1024);
-        assert_eq!(slab.plen(), 1024);
+        slab.align_persisted(SLAB_PUB_CHUNK_LEN);
+        assert_eq!(slab.plen(), SLAB_PUB_CHUNK_LEN);
         for i in 0..2u64 {
             let p = slab.plen.get();
             slab.persist_pub(p, 200 + i);
@@ -1522,7 +1526,7 @@ mod tests {
         assert_eq!(slab.persisted_from(0), &[100, 101, 102]);
         assert_eq!(slab.persisted_from(1), &[101, 102]);
         assert_eq!(slab.persisted_from(3), &[]);
-        assert_eq!(slab.persisted_from(1024), &[200, 201]);
+        assert_eq!(slab.persisted_from(SLAB_PUB_CHUNK_LEN), &[200, 201]);
         // Also exercise lane-flattened pub_persisted lookup.
         slab.base_mapping = Some(slab.mapping.clone());
         slab.layer_for_lane();
@@ -1530,7 +1534,7 @@ mod tests {
         assert_eq!(slab.persisted_from(0), &[100, 101, 102]);
         assert_eq!(slab.persisted_from(1), &[101, 102]);
         assert_eq!(slab.persisted_from(3), &[]);
-        assert_eq!(slab.persisted_from(1024), &[200, 201]);
+        assert_eq!(slab.persisted_from(SLAB_PUB_CHUNK_LEN), &[200, 201]);
     }
 
     #[test]

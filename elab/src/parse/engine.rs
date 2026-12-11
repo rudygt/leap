@@ -800,10 +800,14 @@ impl Graph {
             Many(Pid),
             SepBy(Pid, Pid, bool),
         }
+        static EPS_INFO: PInfo = PInfo { first: First::Epsilon, tokens: Vec::new(), kinds: Vec::new() };
+        static UNKNOWN_INFO: PInfo = PInfo { first: First::Unknown, tokens: Vec::new(), kinds: Vec::new() };
+        let eps_shared = || Shared::Frozen(&EPS_INFO);
+        let unknown_shared = || Shared::Frozen(&UNKNOWN_INFO);
         let rec = match self.node(id) {
             P::Hole(n) => panic!("parser info of {n:?} while it is being defined"),
             P::Lean(_, _, i) | P::Mk(_, i) => return Shared::immutable((**i).clone()),
-            P::Pp(_) => return Shared::immutable(PInfo::eps()),
+            P::Pp(_) => return eps_shared(),
             P::PpWrap(_, q) | P::SepByIndent { inner: q, .. } | P::LeadingNode { inner: q, .. } | P::TrailingNode { inner: q, .. } => Recurse::Forward(*q),
             P::Node(n, q) | P::TrailingNodeAux(n, q) => Recurse::Node(*n, *q),
             P::Alias(q) | P::Atomic(q) | P::Lookahead(q) | P::Many1NoAntiquot(q) | P::TokenWithAntiquot(q) | P::WithPosition(q) | P::WithPositionAfterLinebreak(q) | P::AddQuotDepth(_, q) | P::SuppressInsideQuot(q) | P::WithoutPosition(q) | P::WithForbidden(_, q) | P::WithoutForbidden(q) | P::WithCache(_, q) | P::WithResetCache(q) | P::SetExpected(_, q) | P::Recover(q, _) | P::WithForbiddens(_, q) | P::WithoutVerso(q) | P::WithSetOption(q, _) | P::WithOpen(q, _) => Recurse::Forward(*q),
@@ -812,7 +816,7 @@ impl Graph {
             P::OptionalNoAntiquot(q) => Recurse::Optional(*q),
             P::ManyNoAntiquot(q) | P::Many1Unbox(q) => Recurse::Many(*q),
             P::SepByNoAntiquot { p, sep, one, .. } => Recurse::SepBy(*p, *sep, *one),
-            P::Error(_) | P::CheckPrec(_) | P::CheckLhsPrec(_) | P::SetLhsPrec(_) | P::CheckWsBefore(_) | P::CheckNoWsBefore(_) | P::CheckLinebreakBefore(_) | P::CheckColGe(_) | P::Skip => return Shared::immutable(PInfo::eps()),
+            P::Error(_) | P::CheckPrec(_) | P::CheckLhsPrec(_) | P::SetLhsPrec(_) | P::CheckWsBefore(_) | P::CheckNoWsBefore(_) | P::CheckLinebreakBefore(_) | P::CheckColGe(_) | P::Skip => return eps_shared(),
             // `nodeInfo hygieneInfoKind epsilonInfo`.
             P::HygieneInfoNoAntiquot(k) => return Shared::immutable(PInfo::eps().node(*k)),
             P::SymbolNoAntiquot(s) | P::DocCommentOpen(s) => return Shared::immutable(PInfo::new(First::Tokens(vec![*s]), vec![*s])),
@@ -828,7 +832,7 @@ impl Graph {
             P::HexnumNoAntiquot => return Shared::immutable(PInfo::atomic("hexnum")),
             P::IdentNoAntiquot | P::IdentEq(_) => return Shared::immutable(PInfo::atomic("ident")),
             P::FieldIdxFn => return Shared::immutable(PInfo::atomic("fieldIdx")),
-            P::WithoutInfo(_) | P::RawIdentNoAntiquot | P::ErrorAtSavedPos(..) | P::NotFollowedBy(..) | P::CheckColEq(_) | P::CheckColGt(_) | P::CheckLineEq(_) | P::CheckNoImmediateColon | P::Eoi | P::Category(..) | P::PushNone | P::CommentBody | P::Unsupported(_) | P::TakeUntil(_) | P::TakeWhile(_) | P::Ch(..) | P::Raw(..) | P::FinishCommentBlock(..) | P::CheckStackTop(..) | P::InterpolatedStr(_) | P::ParserOfStack(..) => return Shared::immutable(PInfo::unknown()),
+            P::WithoutInfo(_) | P::RawIdentNoAntiquot | P::ErrorAtSavedPos(..) | P::NotFollowedBy(..) | P::CheckColEq(_) | P::CheckColGt(_) | P::CheckLineEq(_) | P::CheckNoImmediateColon | P::Eoi | P::Category(..) | P::PushNone | P::CommentBody | P::Unsupported(_) | P::TakeUntil(_) | P::TakeWhile(_) | P::Ch(..) | P::Raw(..) | P::FinishCommentBlock(..) | P::CheckStackTop(..) | P::InterpolatedStr(_) | P::ParserOfStack(..) => return unknown_shared(),
         };
         let info = match rec {
             Recurse::Forward(q) => return self.info(q),

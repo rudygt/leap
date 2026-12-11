@@ -90,6 +90,7 @@ unsafe extern "C" {
     safe fn leap_allocator_static_tls_bytes() -> usize;
     safe fn leap_allocator_private_start() -> usize;
     safe fn leap_allocator_private_end() -> usize;
+    pub(crate) safe fn leap_allocator_dontfork_meta_ranges(out_lo: *mut usize, out_hi: *mut usize, max: usize) -> usize;
     safe fn leap_allocator_set_zygote_default_private();
     safe fn leap_allocator_set_zygote_default_shared();
     safe fn leap_allocator_swap_private() -> u8;

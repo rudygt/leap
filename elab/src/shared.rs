@@ -757,7 +757,13 @@ impl<T: Clone + 'static> AppendVec<T> {
     #[inline]
     pub fn push(&mut self, value: T) {
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
-        self.tail.push(value);
+        if self.tail.is_empty() && in_zygote_mode() {
+            let mut v = Vec::with_capacity(Self::CHUNK_LEN);
+            v.push(value);
+            self.tail = Shared::from(v);
+        } else {
+            self.tail.push(value);
+        }
         self.len += 1;
         if self.tail.len() == Self::CHUNK_LEN {
             let mut full = std::mem::take(&mut self.tail);
@@ -772,7 +778,13 @@ impl<T: Clone + 'static> AppendVec<T> {
     #[inline]
     pub fn push_nested(&mut self, value: T) {
         let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
-        self.tail.push(value);
+        if self.tail.is_empty() && in_zygote_mode() {
+            let mut v = Vec::with_capacity(Self::CHUNK_LEN);
+            v.push(value);
+            self.tail = Shared::from(v);
+        } else {
+            self.tail.push(value);
+        }
         self.len += 1;
         if self.tail.len() == Self::CHUNK_LEN {
             let full = std::mem::take(&mut self.tail);
