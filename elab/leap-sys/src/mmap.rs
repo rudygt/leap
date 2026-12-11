@@ -11,8 +11,8 @@ use std::sync::{Arc, Once};
 /// The default capacity of a [`MapVec`].
 pub const MAPVEC_CAP: usize = 1 << 30;
 
-const MAX_POOLED_MAPS_PER_BUCKET: usize = 32;
-const MAX_POOLED_MAPS_TOTAL: usize = 256;
+const MAX_POOLED_MAPS_PER_BUCKET: usize = 128;
+const MAX_POOLED_MAPS_TOTAL: usize = 512;
 const MAP_POOL_WARM_BYTES: usize = 4 * 1024 * 1024;
 const SLAB_POOL_WARM_BYTES: usize = 2 * 1024 * 1024;
 
@@ -164,8 +164,7 @@ impl<T: Copy> MapAllocation<T> {
 
     #[inline(always)]
     fn slice(&self, start: usize, len: usize) -> &[T] {
-        // SAFETY: callers only request initialized prefixes within `self`'s reservation or mapped file.
-        unsafe { std::slice::from_raw_parts(self.ptr.add(start), len) }
+        raw_slice_at(self.ptr, start, len)
     }
 
     #[inline(always)]
@@ -199,6 +198,12 @@ pub fn map_immutable(file: &File) -> io::Result<memmap2::Mmap> {
     unsafe { memmap2::Mmap::map(file) }
 }
 
+#[inline(always)]
+fn raw_slice_at<'a, T>(ptr: *const T, start: usize, len: usize) -> &'a [T] {
+    // SAFETY: callers guarantee `ptr.add(start)..ptr.add(start + len)` is valid, initialized, and immutable for `'a`.
+    unsafe { std::slice::from_raw_parts(ptr.add(start), len) }
+}
+
 /// Map a byte range of an immutable file read-only, page-aligning the mapping offset and returning `(mmap, prefix)`
 /// where `&mmap[prefix..prefix + len]` is the requested slice.
 pub fn map_immutable_range(file: &File, offset: usize, len: usize, page: usize) -> io::Result<(memmap2::Mmap, usize)> {
@@ -207,6 +212,47 @@ pub fn map_immutable_range(file: &File, offset: usize, len: usize, page: usize) 
     // SAFETY: callers only pass immutable files replaced atomically by rename, never mutated in place.
     let mmap = unsafe { memmap2::MmapOptions::new().offset(aligned as u64).len(prefix + len).map(file)? };
     Ok((mmap, prefix))
+}
+
+struct SharedFileSlice {
+    _mmap: memmap2::Mmap,
+    slice: &'static [u8],
+}
+
+type SharedFileKey = ([u8; 32], usize, usize);
+static SHARED_FILE_SLICES: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<SharedFileKey, SharedFileSlice>>> =
+    std::sync::OnceLock::new();
+
+/// Map `[offset, offset + len)` of an immutable file once across the whole process (for threaded builds),
+/// reusing the read-only `MADV_RANDOM` mapping across all module threads until [`drain_shared_file_slices`].
+pub fn map_shared_file_slice(key: SharedFileKey, path: &Path, offset: usize, len: usize, page: usize) -> io::Result<&'static [u8]> {
+    let table = SHARED_FILE_SLICES.get_or_init(|| {
+        let _host = crate::allocator::enter_process_heap();
+        std::sync::RwLock::new(std::collections::HashMap::new())
+    });
+    if let Some(entry) = table.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Ok(entry.slice);
+    }
+    let file = File::open(path)?;
+    let (mmap, prefix) = map_immutable_range(&file, offset, len, page)?;
+    let _ = mmap.advise(memmap2::Advice::Random);
+    let ptr = mmap.as_ptr();
+    let slice: &'static [u8] = raw_slice_at(ptr, prefix, len);
+    let _host = crate::allocator::enter_process_heap();
+    let mut guard = table.write().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.entry(key).or_insert(SharedFileSlice { _mmap: mmap, slice });
+    Ok(entry.slice)
+}
+
+/// Unmap every cached shared file slice (called at build end after all module threads have joined).
+pub fn drain_shared_file_slices() {
+    if let Some(table) = SHARED_FILE_SLICES.get() {
+        let drained = {
+            let _host = crate::allocator::enter_process_heap();
+            std::mem::take(&mut *table.write().unwrap_or_else(|e| e.into_inner()))
+        };
+        drop(drained);
+    }
 }
 
 /// Release clean pages of an immutable read-only file mapping back to the OS (`MADV_DONTNEED`),
@@ -891,7 +937,11 @@ impl<T: Copy + 'static, const CAP: usize> Drop for MapVec<T, CAP> {
 
 impl<T: Copy + 'static, const CAP: usize> Default for MapVec<T, CAP> {
     fn default() -> Self {
-        let mapping = MapAllocation::reserve(CAP);
+        let mapping = if crate::allocator::in_module_thread() {
+            MapAllocation::reserve_pooled(CAP, 0)
+        } else {
+            MapAllocation::reserve(CAP)
+        };
         let ptr = mapping.ptr;
         Self {
             base: None, base_ptr: std::ptr::null(), base_len: 0,
@@ -984,7 +1034,14 @@ impl<T: Copy + 'static, const LOCAL_CAP: usize> Drop for Slab<T, LOCAL_CAP> {
 impl<T: Copy + 'static, const LOCAL_CAP: usize> Slab<T, LOCAL_CAP> {
     pub fn new(persistent_capacity: usize) -> Self {
         let cap = LOCAL_CAP.checked_add(persistent_capacity).expect("slab capacity overflow");
-        let mapping = MapAllocation::reserve(cap);
+        let mapping = if crate::allocator::in_module_thread() {
+            MapAllocation::reserve_pooled(
+                cap,
+                LOCAL_CAP.checked_mul(size_of::<T>()).expect("slab local byte offset"),
+            )
+        } else {
+            MapAllocation::reserve(cap)
+        };
         let ptr = mapping.ptr;
         Self {
             base_mapping: None, base_ptr: std::ptr::null(), base_plen: 0,

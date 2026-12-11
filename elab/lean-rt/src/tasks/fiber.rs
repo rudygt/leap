@@ -10,6 +10,31 @@ pub const STACK_BYTES: usize = 1 << 30;
 /// The inaccessible pages below a stack, which turn an overflow into a fault rather than a write past it.
 const GUARD_BYTES: usize = 1 << 16;
 
+const FIBER_WARM_BYTES: usize = 2 << 20;
+const MAX_POOLED_FIBER_STACKS: usize = 32;
+
+static FIBER_STACK_POOL: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+fn unmap_fiber_stack(base: *mut u8) {
+    unsafe { libc::munmap(base as *mut libc::c_void, STACK_BYTES + GUARD_BYTES) };
+}
+
+fn trim_fiber_stack(base: *mut u8, len: usize) {
+    unsafe { libc::madvise(base.add(GUARD_BYTES) as *mut libc::c_void, len, libc::MADV_DONTNEED) };
+}
+
+/// Unmap every pooled fiber stack (called at build end so process mappings stay flat).
+pub fn drain_fiber_stack_pool() {
+    let drained = {
+        let _host = leap_sys::allocator::enter_process_heap();
+        let mut pool = FIBER_STACK_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *pool)
+    };
+    for base in drained {
+        unmap_fiber_stack(base as *mut u8);
+    }
+}
+
 /// A reserved stack (`STACK_BYTES`, committed as it is touched) with a guard below it.
 pub struct Stack {
     base: *mut u8,
@@ -17,6 +42,15 @@ pub struct Stack {
 
 impl Stack {
     pub fn new() -> Stack {
+        if leap_sys::allocator::in_module_thread() {
+            let popped = {
+                let _host = leap_sys::allocator::enter_process_heap();
+                FIBER_STACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).pop()
+            };
+            if let Some(base) = popped {
+                return Stack { base: base as *mut u8 };
+            }
+        }
         let size = STACK_BYTES + GUARD_BYTES;
         let base = unsafe {
             libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0)
@@ -34,14 +68,36 @@ impl Stack {
         (self.base as usize, self.base as usize + GUARD_BYTES)
     }
     /// Give the pages a finished fiber touched back to the system, keeping the reservation.
+    /// In threaded builds, intra-module fiber reuse skips the per-fiber `MADV_DONTNEED` TLB shootdown;
+    /// excess pages beyond the 2 MiB warm top are released once when the stack returns to the pool.
     pub fn release(&self) {
-        unsafe { libc::madvise(self.base.add(GUARD_BYTES) as *mut libc::c_void, STACK_BYTES, libc::MADV_DONTNEED) };
+        if leap_sys::allocator::in_module_thread() {
+            return;
+        }
+        trim_fiber_stack(self.base, STACK_BYTES);
     }
 }
 
 impl Drop for Stack {
     fn drop(&mut self) {
-        unsafe { libc::munmap(self.base as *mut libc::c_void, STACK_BYTES + GUARD_BYTES) };
+        if leap_sys::allocator::in_module_thread() {
+            // Trim only pages below the 2 MiB warm top; if the fiber stayed within 2 MiB,
+            // Linux finds zero PTEs in this range and issues zero TLB shootdowns.
+            trim_fiber_stack(self.base, STACK_BYTES - FIBER_WARM_BYTES);
+            let mut returned = false;
+            {
+                let _host = leap_sys::allocator::enter_process_heap();
+                let mut pool = FIBER_STACK_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                if pool.len() < MAX_POOLED_FIBER_STACKS {
+                    pool.push(self.base as usize);
+                    returned = true;
+                }
+            }
+            if returned {
+                return;
+            }
+        }
+        unmap_fiber_stack(self.base);
     }
 }
 

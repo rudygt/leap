@@ -15,6 +15,7 @@
 //! While its action runs, or while its promise is unresolved, the action field holds `Unit`. A pending task waiting on another is one of its dependents ([`Tasks::dependents`]); resolving a task
 //! runs its `sync` dependents at once and queues the others, as stock's `resolve` does.
 pub(crate) mod fiber;
+pub use fiber::drain_fiber_stack_pool;
 mod sync;
 mod blocking;
 

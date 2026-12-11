@@ -932,11 +932,22 @@ pub fn touch_tls() {
     LANE_MAPPED_LAYOUTS.with(|_| {});
 }
 
+static THREADS_SHARED_LAYOUTS: OnceLock<std::sync::RwLock<rustc_hash::FxHashMap<([u8; 32], usize, usize), crate::build::const_section::ConstSectionLayout>>> =
+    OnceLock::new();
+
 /// Drop module-thread mapped-section tables before unmapping the module's file mappings.
 pub(crate) fn clear_module_mapped_tls() {
     LANE_MAPPED_SLICES.with(|m| m.borrow_mut().clear());
     LANE_MAPPED_LAYOUTS.with(|m| m.borrow_mut().clear());
     LANE_MAPPED_FROZEN.with(|f| f.set(false));
+}
+
+/// Clear shared constant-section layout cache at build end in threaded mode.
+pub(crate) fn drain_shared_const_layouts() {
+    if let Some(table) = THREADS_SHARED_LAYOUTS.get() {
+        let _host = leap_sys::allocator::enter_process_heap();
+        table.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 }
 
 pub struct MappedModule {
@@ -989,8 +1000,14 @@ impl MappedModule {
                         let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
                         let mut m = m.borrow_mut();
                         *m.entry(key).or_insert_with(|| {
-                            let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("open lazy dependency artifact {}: {e}", path.display()));
-                            let mapped = map_const_slice(&file, *offset, *len).unwrap_or_else(|e| panic!("map lazy dependency artifact {}: {e}", path.display()));
+                            let mapped = if leap_sys::allocator::in_module_thread() {
+                                let bytes = leap_sys::mmap::map_shared_file_slice((self.artifact, *offset, *len), path, *offset, *len, 4096)
+                                    .unwrap_or_else(|e| panic!("map lazy dependency artifact {}: {e}", path.display()));
+                                MappedSlice::Arena(bytes)
+                            } else {
+                                let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("open lazy dependency artifact {}: {e}", path.display()));
+                                map_const_slice(&file, *offset, *len).unwrap_or_else(|e| panic!("map lazy dependency artifact {}: {e}", path.display()))
+                            };
                             Box::leak(Box::new(mapped))
                         })
                     });
@@ -1025,6 +1042,22 @@ impl MappedModule {
             LANE_MAPPED_LAYOUTS.with(|m| {
                 let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
                 *m.borrow_mut().entry(key).or_insert_with(|| {
+                    if leap_sys::allocator::in_module_thread() {
+                        if let MappedBacking::Deferred { offset, len, .. } = &self.backing {
+                            let skey = (self.artifact, *offset, *len);
+                            let table = THREADS_SHARED_LAYOUTS.get_or_init(|| {
+                                let _host = leap_sys::allocator::enter_process_heap();
+                                std::sync::RwLock::new(rustc_hash::FxHashMap::default())
+                            });
+                            if let Some(&cached) = table.read().unwrap_or_else(|e| e.into_inner()).get(&skey) {
+                                return cached;
+                            }
+                            let parsed = crate::build::const_section::ConstSectionLayout::parse(data).expect("mapped constants section");
+                            let _host = leap_sys::allocator::enter_process_heap();
+                            table.write().unwrap_or_else(|e| e.into_inner()).insert(skey, parsed);
+                            return parsed;
+                        }
+                    }
                     crate::build::const_section::ConstSectionLayout::parse(data).expect("mapped constants section")
                 })
             })

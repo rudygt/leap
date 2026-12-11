@@ -32,3 +32,9 @@ pub mod verified;
 pub fn ensure_segv_handler() {
     segv::install(std::ptr::null(), |_| String::new());
 }
+
+/// Unmap pooled interpreter and fiber stacks (called at build end in threaded mode).
+pub fn drain_stack_pools() {
+    interp::drain_interp_stack_pool();
+    tasks::drain_fiber_stack_pool();
+}

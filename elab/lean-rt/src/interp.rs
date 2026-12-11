@@ -183,15 +183,47 @@ unsafe fn val(fp: *mut u64, a: u32) -> u64 {
 /// has one ([`crate::tasks`]).
 pub(crate) struct Stack {
     base: *mut u64,
-    /// Words in use, and reserved.
+    /// Words in use, high-water words touched since last trim, and reserved.
     top: usize,
+    high_water: usize,
     cap: usize,
     from_priv: bool,
+}
+
+const INTERP_STACK_WARM_WORDS: usize = (2 << 20) / 8;
+const MAX_POOLED_INTERP_STACKS: usize = 32;
+
+static INTERP_STACK_POOL: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+fn unmap_interp_stack(base: *mut u64, cap: usize) {
+    // SAFETY: `base..base + cap * 8` was mapped by `Stack::new` and is unmapped once here.
+    unsafe { libc::munmap(base as *mut libc::c_void, cap * 8) };
+}
+
+/// Unmap every pooled interpreter stack (called at build end so process mappings stay flat).
+pub fn drain_interp_stack_pool() {
+    let drained = {
+        let _host = leap_sys::allocator::enter_process_heap();
+        let mut pool = INTERP_STACK_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *pool)
+    };
+    for (base, cap) in drained {
+        unmap_interp_stack(base as *mut u64, cap);
+    }
 }
 
 impl Stack {
     pub(crate) fn new() -> Stack {
         let cap = if cfg!(miri) { 1usize << 16 } else { 1usize << 27 };
+        if !cfg!(miri) && leap_sys::allocator::in_module_thread() {
+            let popped = {
+                let _host = leap_sys::allocator::enter_process_heap();
+                INTERP_STACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).pop()
+            };
+            if let Some((base, pcap)) = popped {
+                return Stack { base: base as *mut u64, top: 0, high_water: 0, cap: pcap, from_priv: false };
+            }
+        }
         let flags = if cfg!(miri) {
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS
         } else {
@@ -200,7 +232,7 @@ impl Stack {
         // SAFETY: anonymous private mapping of `cap * 8` bytes; checked against `MAP_FAILED` below.
         let base = unsafe { libc::mmap(std::ptr::null_mut(), cap * 8, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0) };
         assert!(base != libc::MAP_FAILED, "reserving the interpreter's stack");
-        Stack { base: base as *mut u64, top: 0, cap, from_priv: false }
+        Stack { base: base as *mut u64, top: 0, high_water: 0, cap, from_priv: false }
     }
     /// A stack in the zygote's `MADV_DONTFORK` private arena (never mapped or watched across `fork()`).
     pub(crate) fn new_private() -> Stack {
@@ -209,19 +241,34 @@ impl Stack {
         let mut v = vec![0u64; cap].into_boxed_slice();
         let base = v.as_mut_ptr();
         std::mem::forget(v);
-        Stack { base, top: 0, cap, from_priv: true }
+        Stack { base, top: 0, high_water: 0, cap, from_priv: true }
     }
     /// A stack with no room, the place of one a fiber took.
     pub(crate) fn none() -> Stack {
-        Stack { base: std::ptr::null_mut(), top: 0, cap: 0, from_priv: false }
+        Stack { base: std::ptr::null_mut(), top: 0, high_water: 0, cap: 0, from_priv: false }
     }
-    /// Release the frames and the pages they touched, keeping the reservation.
+    /// Release the frames and any pages touched beyond the warm 2 MiB prefix, keeping the reservation.
     pub(crate) fn release(&mut self) {
+        let hw = self.high_water.max(self.top);
         self.top = 0;
-        if !self.base.is_null() && !self.from_priv {
+        self.high_water = 0;
+        if !self.base.is_null() && !self.from_priv && hw > INTERP_STACK_WARM_WORDS {
             #[cfg(not(miri))]
-            // SAFETY: `self.base..self.base + self.cap * 8` is our exclusive `mmap` reservation with no live frames (`top == 0`).
-            unsafe { libc::madvise(self.base as *mut libc::c_void, self.cap * 8, libc::MADV_DONTNEED) };
+            {
+                let start = INTERP_STACK_WARM_WORDS;
+                let end = hw.min(self.cap);
+                let len = ((end - start) * 8 + 4095) & !4095;
+                let max_len = (self.cap - start) * 8;
+                // SAFETY: `self.base.add(start)` is page-aligned within our exclusive `mmap` reservation,
+                // `len.min(max_len)` lies within the reservation, and no live frames remain (`top == 0`).
+                unsafe {
+                    libc::madvise(
+                        self.base.add(start) as *mut libc::c_void,
+                        len.min(max_len),
+                        libc::MADV_DONTNEED,
+                    )
+                };
+            }
         }
     }
     /// A frame of `n` variables.
@@ -233,6 +280,9 @@ impl Stack {
         // SAFETY: `self.top + n <= self.cap` within the `mmap` reservation at `self.base`.
         let fp = unsafe { self.base.add(self.top) };
         self.top += n as usize;
+        if self.top > self.high_water {
+            self.high_water = self.top;
+        }
         Ok(fp)
     }
     /// A frame for body `p` after `extra` words, its erased-argument variable set.
@@ -257,8 +307,22 @@ impl Stack {
 impl Drop for Stack {
     fn drop(&mut self) {
         if !self.base.is_null() && !self.from_priv {
-            // SAFETY: `self.base..self.base + self.cap * 8` was mapped by `Stack::new` and is unmapped once on drop.
-            unsafe { libc::munmap(self.base as *mut libc::c_void, self.cap * 8) };
+            if !cfg!(miri) && leap_sys::allocator::in_module_thread() {
+                self.release();
+                let mut returned = false;
+                {
+                    let _host = leap_sys::allocator::enter_process_heap();
+                    let mut pool = INTERP_STACK_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                    if pool.len() < MAX_POOLED_INTERP_STACKS {
+                        pool.push((self.base as usize, self.cap));
+                        returned = true;
+                    }
+                }
+                if returned {
+                    return;
+                }
+            }
+            unmap_interp_stack(self.base, self.cap);
         }
     }
 }
