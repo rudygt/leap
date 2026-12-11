@@ -195,13 +195,17 @@ fn restore_artifact_with_trust(
     let section = |s| artifact.section(s).unwrap_or_else(|e| panic!("{module}: {e}"));
     let t0 = crate::instr::count_with_workers();
     let pa0 = leap_sys::allocator::pub_used_bytes();
-    if !super::recovery::in_lane() {
-        super::driver::enter_module_restore(cx, module);
-    } else {
-        super::driver::enter_module(cx, module);
+    {
+        let _ow = is_zygote.then(|| leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_RESTORE_ENTER));
+        if !super::recovery::in_lane() {
+            super::driver::enter_module_restore(cx, module);
+        } else {
+            super::driver::enter_module(cx, module);
+        }
     }
     let pa1 = leap_sys::allocator::pub_used_bytes();
     if load_entries {
+        let _ow = is_zygote.then(|| leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_RESTORE_ENTRIES));
         crate::elab::lean_meta::install_module_entries(
             &mut cx.e, module, &artifact, output.entries_immutable,
             output.cold_entries_immutable, output.cold_entries_exts,
@@ -209,6 +213,7 @@ fn restore_artifact_with_trust(
         ).expect("read module entries");
     }
     let pa2 = leap_sys::allocator::pub_used_bytes();
+    let _ow_consts = is_zygote.then(|| leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_RESTORE_CONSTS));
     let meta = &mut cx.e.m;
     let index = meta.modules.as_ref().expect("the build's modules").current.expect("the module entered");
     let (const_off, const_len, _) = artifact.place(Section::Constants).unwrap_or_else(|e| panic!("{module}: {e}"));
@@ -268,6 +273,8 @@ fn restore_artifact_with_trust(
         }
     }
     let pa3 = leap_sys::allocator::pub_used_bytes();
+    drop(_ow_consts);
+    let _ow_kern = is_zygote.then(|| leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_RESTORE_KERNEL));
     let t1 = crate::instr::count_with_workers();
     // The kernel installs the module from its section, as the lane that built it committed it.
     let (offset, len, kernel_hash) = artifact.place(Section::Kernel).unwrap_or_else(|e| panic!("{module}: {e}"));
@@ -306,6 +313,8 @@ fn restore_artifact_with_trust(
     let meta = &mut cx.e.m;
     meta.kernel_pending.clear();
     let pa4 = leap_sys::allocator::pub_used_bytes();
+    drop(_ow_kern);
+    let _ow_rec = is_zygote.then(|| leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_RESTORE_RECORDS));
     let t2 = crate::instr::count_with_workers();
     cx.e.restore_recursion(&output.recursion);
     let meta = &mut cx.e.m;
@@ -317,6 +326,8 @@ fn restore_artifact_with_trust(
         m.install_entry(record);
     }).expect("checkpoint records");
     let pa5 = leap_sys::allocator::pub_used_bytes();
+    drop(_ow_rec);
+    let _ow_warm = is_zygote.then(|| leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_RESTORE_WARM));
     crate::elab::lean_meta::drop_records(module);
     meta.entries_changed();
     let entries: Vec<_> = output.parser.as_array().expect("parser entries").iter()
@@ -493,7 +504,12 @@ impl Held {
     }
 
     /// In the zygote, once, before the first fork: what the lanes inherit is frozen, and a later write copies.
+    pub(super) fn installed_count(&self) -> usize { self.installed_count }
+
+    pub(super) fn has_restage_in_flight(&self) -> bool { self.any_restage_in_flight() }
+
     pub(super) fn freeze_for_fork(&mut self) {
+        let _ow = leap_sys::allocator::zygote_routing().then(|| leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_FORK_SEAL));
         self.flags.freeze_with(|chunks| {
             for c in chunks.iter_mut() {
                 c.freeze();
@@ -728,7 +744,12 @@ impl<'a> Zygote<'a> {
 
     /// Build shared image entry tables before forking multiple lanes, then release clean dependency
     /// `Section::Ir`, `Section::Entries`, and `Section::Constants` pages so only pages lanes actually touch stay mapped.
+    pub(super) fn installed_count(&self) -> usize { self.installed_count }
+
+    pub(super) fn has_restage_in_flight(&self) -> bool { self.any_restage_in_flight() }
+
     pub(super) fn freeze_for_fork(&mut self) {
+        let _ow = leap_sys::allocator::zygote_routing().then(|| leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_FORK_SEAL));
         if !self.fork_dirty {
             return;
         }
@@ -794,6 +815,7 @@ impl<'a> Zygote<'a> {
         {
             let p0 = leap_sys::allocator::pub_used_bytes();
             let _shared = leap_sys::allocator::enter_zygote_shared();
+            let _ow = leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_FREEZE_BASE);
             cx.e.layer_for_zygote();
             cx.e.m.layer_for_zygote();
             cx.e.m.info.freeze_base();
@@ -973,6 +995,7 @@ impl<'a> Zygote<'a> {
                 {
                     let p0 = leap_sys::allocator::pub_used_bytes();
                     let _shared = leap_sys::allocator::enter_zygote_shared();
+                    let _ow = leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_COMPILE_MODULE);
                     self.cx.ps.ensure_epoch();
                     let boot = self.cx.parser_boot.as_deref().map(|(ex, env)| (ex, env));
                     let mut src = crate::parse::parsers::Src::new(&mut self.cx.e, boot);
@@ -1015,6 +1038,7 @@ impl<'a> Zygote<'a> {
         }
         if self.info_dirty {
             let _shared = leap_sys::allocator::enter_zygote_shared();
+            let _ow = leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_INFO_PREPARE);
             self.cx.e.m.info.prepare_for_fork(&self.cx.e.m.st.names);
             self.info_dirty = false;
         }
@@ -1431,6 +1455,7 @@ impl<'a> Zygote<'a> {
         let p0 = leap_sys::allocator::pub_used_bytes();
         let (added, prepared, resolved) = {
             let _priv = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_private);
+            let _ow = leap_sys::allocator::zygote_routing().then(|| leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_ABSORB_LEARNED));
             crate::elab::lean_meta::rebox_for_epoch::<crate::meta::Meta>();
             crate::elab::lean_meta::absorb_learned(&mut self.cx.e, &fresh_learned, &slots)
         };
@@ -1597,6 +1622,7 @@ impl<'a> Zygote<'a> {
         }
         if self.info_dirty {
             let _shared = leap_sys::allocator::enter_zygote_shared();
+            let _ow = leap_sys::allocator::enter_pub_owner(leap_sys::allocator::PUB_OWNER_INFO_PREPARE);
             self.cx.e.m.info.prepare_for_fork(&self.cx.e.m.st.names);
             self.info_dirty = false;
         }

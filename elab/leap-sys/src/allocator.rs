@@ -50,6 +50,18 @@ unsafe extern "C" {
     safe fn leap_allocator_publish_epoch() -> u64;
     safe fn leap_allocator_pub_alloc_pages(size: usize) -> *mut u8;
     safe fn leap_allocator_pub_release_pages(addr: usize, size: usize);
+    safe fn leap_allocator_pub_swap_owner(owner: u8) -> u16;
+    safe fn leap_allocator_pub_or_kind(kind_flag: u8) -> u16;
+    safe fn leap_allocator_pub_restore_owner(prev: u16);
+    safe fn leap_allocator_pub_census_run(
+        out_path: *const libc::c_char,
+        phase: *const libc::c_char,
+        installed: u64,
+        forks: u64,
+        active_pids: *const i32,
+        n_active_pids: usize,
+        do_reachability: bool,
+    );
     safe fn leap_allocator_pub_base() -> usize;
     safe fn leap_allocator_pub_size() -> usize;
     safe fn leap_allocator_pub_used() -> usize;
@@ -110,6 +122,8 @@ unsafe extern "C" {
     pub(crate) safe fn leap_ww_finish_snapshot(out: *mut WwSummary) -> bool;
     pub(crate) safe fn leap_ww_get_entry(idx: usize, out: *mut WwFaultEntry) -> bool;
     pub(crate) safe fn leap_ww_format_dladdr(ip: usize, buf: *mut u8, cap: usize) -> usize;
+    #[cfg(test)]
+    safe fn leap_allocator_pub_alloc(size: usize, align: usize) -> *mut u8;
     #[cfg(test)]
     safe fn leap_allocator_test_write_u64(addr: usize, val: u64);
     #[cfg(test)]
@@ -287,6 +301,69 @@ pub fn pub_alloc_pages(size: usize) -> *mut u8 {
 /// them from write-watch tracking first. Existing forked lanes retain their own mappings.
 pub fn pub_release_pages(ptr: *const u8, size: usize) {
     leap_allocator_pub_release_pages(ptr as usize, size);
+}
+
+/// Owner scope IDs for `LEAP_PUB_CENSUS` attribution (`0 = unknown` is tracked explicitly).
+pub const PUB_OWNER_FREEZE_BASE: u8 = 1;
+pub const PUB_OWNER_RESTORE_ENTER: u8 = 2;
+pub const PUB_OWNER_RESTORE_ENTRIES: u8 = 3;
+pub const PUB_OWNER_RESTORE_CONSTS: u8 = 4;
+pub const PUB_OWNER_RESTORE_KERNEL: u8 = 5;
+pub const PUB_OWNER_RESTORE_RECORDS: u8 = 6;
+pub const PUB_OWNER_RESTORE_WARM: u8 = 7;
+pub const PUB_OWNER_COMPILE_MODULE: u8 = 8;
+pub const PUB_OWNER_INFO_PREPARE: u8 = 9;
+pub const PUB_OWNER_ABSORB_LEARNED: u8 = 10;
+pub const PUB_OWNER_FORK_SEAL: u8 = 11;
+
+/// Allocation-mechanism flags OR'd into the high byte of the census owner tag.
+pub const PUB_KIND_THAW: u8 = 0x01;
+pub const PUB_KIND_EPOCH: u8 = 0x02;
+pub const PUB_KIND_CLONE: u8 = 0x04;
+
+/// RAII guard restoring the previous `pub_arena` census owner/kind tag on drop.
+pub struct PubOwnerGuard(u16);
+
+impl Drop for PubOwnerGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        leap_allocator_pub_restore_owner(self.0);
+    }
+}
+
+/// Tag `pub_arena` allocations in the current dynamic scope with subsystem `owner`.
+#[inline(always)]
+pub fn enter_pub_owner(owner: u8) -> PubOwnerGuard {
+    PubOwnerGuard(leap_allocator_pub_swap_owner(owner))
+}
+
+/// Tag `pub_arena` allocations in the current dynamic scope with allocation-kind bit `flag`.
+#[inline(always)]
+pub fn enter_pub_kind(flag: u8) -> PubOwnerGuard {
+    PubOwnerGuard(leap_allocator_pub_or_kind(flag))
+}
+
+/// Run the zygote byte census (`LEAP_PUB_CENSUS`, plan.md §4) and append one JSON record to `out_path`.
+pub fn pub_census_run(
+    out_path: &std::path::Path,
+    phase: &str,
+    installed: u64,
+    forks: u64,
+    active_pids: &[i32],
+    do_reachability: bool,
+) {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_out) = std::ffi::CString::new(out_path.as_os_str().as_bytes()) else { return };
+    let Ok(c_phase) = std::ffi::CString::new(phase) else { return };
+    leap_allocator_pub_census_run(
+        c_out.as_ptr(),
+        c_phase.as_ptr(),
+        installed,
+        forks,
+        active_pids.as_ptr(),
+        active_pids.len(),
+        do_reachability,
+    );
 }
 
 /// High-water address of the publish arena sealed before the last `fork()` (pages below are read-only).
@@ -645,5 +722,73 @@ mod tests {
         };
         let status = crate::process::wait_status(crate::process::wait(zpid).expect("reap zygote"));
         assert!(status.success(), "mem-rule1-zygote failed: {status:?}");
+    }
+
+    #[test]
+    fn pub_census_tracks_live_mixed_and_dead_pages() {
+        #[inline(never)]
+        fn alloc_dead_and_released() {
+            {
+                let _ow = enter_pub_owner(PUB_OWNER_RESTORE_RECORDS);
+                let p = pub_alloc_pages(4096) as usize;
+                leap_allocator_test_write_u64(p, 0x3333_4444);
+            }
+            {
+                let _ow = enter_pub_owner(PUB_OWNER_INFO_PREPARE);
+                let p = pub_alloc_pages(4096);
+                leap_allocator_test_write_u64(p as usize, 0x5555_6666);
+                pub_release_pages(p, 4096);
+            }
+        }
+        #[inline(never)]
+        fn alloc_mixed() -> usize {
+            let _sh = enter_zygote_shared();
+            let _ow = enter_pub_owner(PUB_OWNER_COMPILE_MODULE);
+            let p = leap_allocator_pub_alloc(64, 8) as usize;
+            leap_allocator_test_write_u64(p, 0x7777_8888);
+            let dead_small = leap_allocator_pub_alloc(128, 8) as usize;
+            leap_allocator_test_write_u64(dead_small, 0x9999_aaaa);
+            p
+        }
+        #[inline(never)]
+        fn scrub_stack() {
+            let buf = [0u64; 1024];
+            std::hint::black_box(&buf);
+        }
+        let out_path = std::env::temp_dir().join(format!("leap-pub-census-test-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&out_path);
+        let zpid = match crate::process::fork_child_pidfd("pub-census-test").expect("fork census test") {
+            Some((pid, _pidfd)) => pid,
+            None => {
+                crate::process::set_env_var("LEAP_PUB_CENSUS", &out_path);
+                freeze_base();
+                set_zygote_default_private();
+                let live_page = {
+                    let _ow = enter_pub_owner(PUB_OWNER_RESTORE_CONSTS);
+                    let p = pub_alloc_pages(4096) as usize;
+                    leap_allocator_test_write_u64(p, 0x1111_2222);
+                    p
+                };
+                alloc_dead_and_released();
+                let live_small = alloc_mixed();
+                scrub_stack();
+                seal_publish_for_fork();
+                pub_census_run(&out_path, "test_sample", 42, 7, &[], true);
+                std::hint::black_box((live_page, live_small));
+                crate::process::exit_now(0);
+            }
+        };
+        let status = crate::process::wait_status(crate::process::wait(zpid).expect("reap census test"));
+        assert!(status.success(), "pub-census-test child failed: {status:?}");
+        let raw = std::fs::read_to_string(&out_path).expect("read census jsonl");
+        let _ = std::fs::remove_file(&out_path);
+        assert!(raw.contains("\"phase\":\"test_sample\""), "missing phase: {raw}");
+        assert!(raw.contains("\"liveOnly\":1"), "expected 1 live-only page: {raw}");
+        assert!(raw.contains("\"mixed\":1"), "expected 1 mixed page: {raw}");
+        assert!(raw.contains("\"deadWhole\":1"), "expected 1 dead-whole page: {raw}");
+        assert!(raw.contains("\"released\":1"), "expected 1 released page: {raw}");
+        assert!(raw.contains("\"owner\":\"restore_consts\""), "missing restore_consts owner: {raw}");
+        assert!(raw.contains("\"owner\":\"restore_records\""), "missing restore_records owner: {raw}");
+        assert!(raw.contains("\"owner\":\"compile_module\""), "missing compile_module owner: {raw}");
     }
 }

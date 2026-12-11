@@ -49,6 +49,7 @@ impl<T: Clone + 'static> Clone for Shared<T> {
             Self::Live(rc) => {
                 if leap_sys::allocator::zygote_routing() {
                     let _shared = leap_sys::allocator::enter_zygote_shared();
+                    let _kind = leap_sys::allocator::enter_pub_kind(leap_sys::allocator::PUB_KIND_CLONE);
                     let p0 = if leap_sys::allocator::pub_trace() { leap_sys::allocator::pub_used_bytes() } else { 0 };
                     let out = Self::Frozen(Box::leak(Box::new((**rc).clone())));
                     if leap_sys::allocator::pub_trace() {
@@ -65,6 +66,7 @@ impl<T: Clone + 'static> Clone for Shared<T> {
             Self::Zygote(b, _) => {
                 if in_zygote_mode() {
                     let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+                    let _kind = leap_sys::allocator::zygote_routing().then(|| leap_sys::allocator::enter_pub_kind(leap_sys::allocator::PUB_KIND_CLONE));
                     let p0 = if leap_sys::allocator::pub_trace() { leap_sys::allocator::pub_used_bytes() } else { 0 };
                     let out = Self::Zygote(Box::new((**b).clone()), leap_sys::allocator::publish_epoch());
                     if leap_sys::allocator::pub_trace() {
@@ -406,6 +408,7 @@ impl<T: Clone + 'static> DerefMut for Shared<T> {
         if let Self::Frozen(r) = self {
             *self = if in_zygote_mode() {
                 let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+                let _kind = leap_sys::allocator::zygote_routing().then(|| leap_sys::allocator::enter_pub_kind(leap_sys::allocator::PUB_KIND_THAW));
                 let p0 = leap_sys::allocator::pub_used_bytes();
                 let b = Box::new((*r).clone());
                 if leap_sys::allocator::pub_trace() {
@@ -426,6 +429,7 @@ impl<T: Clone + 'static> DerefMut for Shared<T> {
                     let cur = leap_sys::allocator::publish_epoch();
                     if *ep < cur {
                         let _shared = leap_sys::allocator::enter_zygote_shared();
+                        let _kind = leap_sys::allocator::enter_pub_kind(leap_sys::allocator::PUB_KIND_EPOCH);
                         let p0 = leap_sys::allocator::pub_used_bytes();
                         let fresh = Box::new((**b).clone());
                         if leap_sys::allocator::pub_trace() {

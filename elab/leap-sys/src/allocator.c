@@ -49,6 +49,18 @@ static const size_t SLAB_SMALL_SIZES[SLAB_NUM_SMALL] = {
 };
 
 typedef struct {
+    uint32_t off_div8;  // (ptr - pub_base) >> 3
+    uint32_t size;      // requested payload size
+    uint16_t owner;     // low 8 bits: owner id (0..15), high 8 bits: kind flags (1=thaw, 2=epoch, 4=clone, 8=pages)
+    uint16_t epoch;     // publish_epoch & 0xFFFF
+} CensusAlloc;
+
+typedef struct {
+    uintptr_t start;
+    uintptr_t end;
+} CensusRelRange;
+
+typedef struct {
     pthread_mutex_t lock;
     uintptr_t cursor;
     void* small_free[SLAB_NUM_SMALL];
@@ -65,6 +77,16 @@ typedef struct {
     size_t pub_released_bytes;
     uintptr_t stack_lo;
     uintptr_t stack_hi;
+    // Diagnostic zygote byte census (`LEAP_PUB_CENSUS`), allocated MADV_DONTFORK only when enabled.
+    uint16_t pub_owner;
+    uint8_t census_enabled;
+    uint8_t census_overflow;
+    CensusAlloc* census_log;
+    size_t census_count;
+    size_t census_cap;
+    CensusRelRange* census_rel;
+    size_t census_rel_count;
+    size_t census_rel_cap;
     uint8_t chunk_tag[SLAB_MAX_CHUNKS];
 } SlabState;
 
@@ -346,6 +368,26 @@ void leap_allocator_prepare_publish_arena(void) {
             st->pub_epoch_start = lo;
             st->pub_collapsed = lo;
             st->publish_epoch = 0;
+            if (getenv("LEAP_PUB_CENSUS") != NULL) {
+                const size_t cap = 32ULL * 1024 * 1024;
+                void* log_mem = mmap(NULL, cap * sizeof(CensusAlloc), PROT_READ | PROT_WRITE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+                const size_t rcap = 65536;
+                void* rel_mem = mmap(NULL, rcap * sizeof(CensusRelRange), PROT_READ | PROT_WRITE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+                if (log_mem != MAP_FAILED && rel_mem != MAP_FAILED) {
+                    (void)madvise(log_mem, cap * sizeof(CensusAlloc), MADV_DONTFORK);
+                    (void)madvise(rel_mem, rcap * sizeof(CensusRelRange), MADV_DONTFORK);
+                    st->census_enabled = 1;
+                    st->census_log = (CensusAlloc*)log_mem;
+                    st->census_cap = cap;
+                    st->census_rel = (CensusRelRange*)rel_mem;
+                    st->census_rel_cap = rcap;
+                } else {
+                    if (log_mem != MAP_FAILED) (void)munmap(log_mem, cap * sizeof(CensusAlloc));
+                    if (rel_mem != MAP_FAILED) (void)munmap(rel_mem, rcap * sizeof(CensusRelRange));
+                }
+            }
         }
         return;
     }
@@ -394,6 +436,17 @@ void* leap_allocator_pub_alloc(size_t size, size_t align) {
     }
     st->pub_cursor = next;
     st->pub_payload_bytes += size;
+    if (__builtin_expect(st->census_enabled, 0)) {
+        if (st->census_count < st->census_cap) {
+            CensusAlloc* e = &st->census_log[st->census_count++];
+            e->off_div8 = (uint32_t)((p - pub_base) >> 3);
+            e->size = (uint32_t)(size > UINT32_MAX ? UINT32_MAX : size);
+            e->owner = st->pub_owner;
+            e->epoch = (uint16_t)(st->publish_epoch & 0xFFFFu);
+        } else {
+            st->census_overflow = 1;
+        }
+    }
     return (void*)p;
 }
 
@@ -402,7 +455,12 @@ void* leap_allocator_pub_alloc(size_t size, size_t align) {
 void* leap_allocator_pub_alloc_pages(size_t size) {
     if (size == 0) size = 4096;
     size_t page_len = (size + 4095ULL) & ~4095ULL;
-    return leap_allocator_pub_alloc(page_len, 4096ULL);
+    SlabState* st = priv_base ? (SlabState*)priv_base : NULL;
+    uint16_t prev = st ? st->pub_owner : 0;
+    if (st) st->pub_owner = (uint16_t)(prev | 0x0800u);
+    void* p = leap_allocator_pub_alloc(page_len, 4096ULL);
+    if (st) st->pub_owner = prev;
+    return p;
 }
 
 // Memory rule 1: release unreachable whole dedicated pages in `pub_arena` back to the OS via
@@ -431,7 +489,13 @@ void leap_allocator_pub_release_pages(uintptr_t addr, size_t size) {
                 (size_t)addr, page_len, strerror(errno));
         abort();
     }
-    ((SlabState*)priv_base)->pub_released_bytes += page_len;
+    SlabState* st = (SlabState*)priv_base;
+    st->pub_released_bytes += page_len;
+    if (st->census_enabled && st->census_rel_count < st->census_rel_cap) {
+        st->census_rel[st->census_rel_count].start = addr;
+        st->census_rel[st->census_rel_count].end = addr + page_len;
+        st->census_rel_count++;
+    }
 }
 
 // Unmap dead zygote stack frames below the current stack pointer before `fork()` so forked lanes
@@ -876,4 +940,644 @@ void leap_allocator_test_write_u64(uintptr_t addr, uint64_t val) {
 
 uint64_t leap_allocator_test_read_u64(uintptr_t addr) {
     return *(const volatile uint64_t*)addr;
+}
+
+// ---------------------------------------------------------------------------
+// Zygote byte census (`LEAP_PUB_CENSUS`, plan.md §4):
+// Accounts for publish-arena address space vs resident pages, root reachability,
+// live/mixed/dead whole 4 KiB pages, per-owner attribution, active-lane retention,
+// and cgroup reconciliation. Zero overhead when `LEAP_PUB_CENSUS` is unset.
+// ---------------------------------------------------------------------------
+
+uint16_t leap_allocator_pub_swap_owner(uint8_t owner) {
+    if (priv_base == 0) return 0;
+    SlabState* st = (SlabState*)priv_base;
+    uint16_t prev = st->pub_owner;
+    st->pub_owner = (uint16_t)((prev & 0xFF00u) | (uint16_t)owner);
+    return prev;
+}
+
+uint16_t leap_allocator_pub_or_kind(uint8_t kind_flag) {
+    if (priv_base == 0) return 0;
+    SlabState* st = (SlabState*)priv_base;
+    uint16_t prev = st->pub_owner;
+    st->pub_owner = (uint16_t)(prev | ((uint16_t)kind_flag << 8));
+    return prev;
+}
+
+void leap_allocator_pub_restore_owner(uint16_t prev) {
+    if (priv_base == 0) return;
+    ((SlabState*)priv_base)->pub_owner = prev;
+}
+
+static size_t census_mincore_bytes(uintptr_t start, uintptr_t end) {
+    if (end <= start) return 0;
+    uintptr_t lo = start & ~4095ULL;
+    uintptr_t hi = (end + 4095ULL) & ~4095ULL;
+    unsigned char vec[1024];
+    size_t res = 0;
+    for (uintptr_t p = lo; p < hi; p += 1024ULL * 4096ULL) {
+        size_t chunk = (hi - p) > (1024ULL * 4096ULL) ? (1024ULL * 4096ULL) : (hi - p);
+        size_t npg = chunk >> 12;
+        if (mincore((void*)p, chunk, vec) == 0) {
+            for (size_t i = 0; i < npg; i++) {
+                if (vec[i] & 1u) res += 4096ULL;
+            }
+        }
+    }
+    return res;
+}
+
+typedef struct {
+    uint64_t rss;
+    uint64_t pss;
+    uint64_t anon;
+    uint64_t priv_dirty;
+    uint64_t shared_clean;
+    uint64_t shared_dirty;
+} SmapsRollup;
+
+static bool read_smaps_rollup(const char* path, SmapsRollup* out) {
+    memset(out, 0, sizeof(*out));
+    FILE* f = fopen(path, "r");
+    if (!f) return false;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long long v = 0;
+        if (sscanf(line, "Rss: %llu kB", &v) == 1) out->rss = v * 1024ULL;
+        else if (sscanf(line, "Pss: %llu kB", &v) == 1) out->pss = v * 1024ULL;
+        else if (sscanf(line, "Anonymous: %llu kB", &v) == 1) out->anon = v * 1024ULL;
+        else if (sscanf(line, "Private_Dirty: %llu kB", &v) == 1) out->priv_dirty = v * 1024ULL;
+        else if (sscanf(line, "Shared_Clean: %llu kB", &v) == 1) out->shared_clean = v * 1024ULL;
+        else if (sscanf(line, "Shared_Dirty: %llu kB", &v) == 1) out->shared_dirty = v * 1024ULL;
+    }
+    fclose(f);
+    return true;
+}
+
+typedef struct {
+    uint64_t anon;
+    uint64_t file;
+    uint64_t shmem;
+    uint64_t kernel;
+    uint64_t slab;
+} CgroupStat;
+
+static bool read_cgroup_stat(CgroupStat* out) {
+    memset(out, 0, sizeof(*out));
+    FILE* cf = fopen("/proc/self/cgroup", "r");
+    if (!cf) return false;
+    char line[512];
+    char rel[512] = "";
+    while (fgets(line, sizeof(line), cf)) {
+        char* p = strchr(line, ':');
+        if (!p) continue;
+        p = strchr(p + 1, ':');
+        if (!p) continue;
+        p++;
+        size_t len = strlen(p);
+        while (len > 0 && (p[len - 1] == '\n' || p[len - 1] == '\r')) p[--len] = '\0';
+        snprintf(rel, sizeof(rel), "%s", p);
+        break;
+    }
+    fclose(cf);
+    if (rel[0] == '\0') return false;
+    char path[640];
+    snprintf(path, sizeof(path), "/sys/fs/cgroup%s/memory.stat", rel);
+    FILE* f = fopen(path, "r");
+    if (!f) return false;
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long long v = 0;
+        if (sscanf(line, "anon %llu", &v) == 1) out->anon = v;
+        else if (sscanf(line, "file %llu", &v) == 1) out->file = v;
+        else if (sscanf(line, "shmem %llu", &v) == 1) out->shmem = v;
+        else if (sscanf(line, "kernel %llu", &v) == 1) out->kernel = v;
+        else if (sscanf(line, "slab %llu", &v) == 1) out->slab = v;
+    }
+    fclose(f);
+    return true;
+}
+
+static int64_t census_find_alloc(const CensusAlloc* arr, size_t n, uintptr_t addr) {
+    if (n == 0 || addr < pub_base) return -1;
+    uint64_t off_div8 = (uint64_t)(addr - pub_base) >> 3;
+    if (off_div8 > UINT32_MAX) return -1;
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + ((hi - lo) >> 1);
+        if ((uint64_t)arr[mid].off_div8 <= off_div8) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == 0) return -1;
+    size_t idx = lo - 1;
+    uintptr_t p = pub_base + ((uintptr_t)arr[idx].off_div8 << 3);
+    if (addr >= p && addr < p + (uintptr_t)arr[idx].size) {
+        return (int64_t)idx;
+    }
+    return -1;
+}
+
+static void census_scan_range(uintptr_t lo, uintptr_t hi, uintptr_t pub_cur,
+                              const CensusAlloc* arr, size_t n,
+                              const uint8_t* pg_rel, size_t n_pages,
+                              uint8_t* live, uint32_t* queue, size_t* qtail,
+                              uint8_t mark_val, uint64_t* scanned_res_bytes, uint64_t* hits) {
+    if (hi <= lo) return;
+    uintptr_t p_lo = lo & ~4095ULL;
+    uintptr_t p_hi = (hi + 4095ULL) & ~4095ULL;
+    unsigned char vec[1024];
+    for (uintptr_t base = p_lo; base < p_hi; base += 1024ULL * 4096ULL) {
+        size_t chunk = (p_hi - base) > (1024ULL * 4096ULL) ? (1024ULL * 4096ULL) : (p_hi - base);
+        size_t npg = chunk >> 12;
+        if (mincore((void*)base, chunk, vec) != 0) continue;
+        for (size_t i = 0; i < npg; i++) {
+            if (!(vec[i] & 1u)) continue;
+            uintptr_t pg_start = base + (i << 12);
+            uintptr_t pg_end = pg_start + 4096ULL;
+            if (pg_start < lo) pg_start = lo;
+            if (pg_end > hi) pg_end = hi;
+            uintptr_t w = (pg_start + 7ULL) & ~7ULL;
+            uintptr_t w_end = pg_end & ~7ULL;
+            if (w_end > w) *scanned_res_bytes += (uint64_t)(w_end - w);
+            for (; w < w_end; w += 8) {
+                uintptr_t val = *(const uintptr_t*)w;
+                if (val >= pub_base && val < pub_cur) {
+                    int64_t idx = census_find_alloc(arr, n, val);
+                    if (idx >= 0 && live[idx] == 0) {
+                        size_t apg = ((uintptr_t)arr[idx].off_div8 << 3) >> 12;
+                        if (apg < n_pages && pg_rel[apg]) continue;
+                        live[idx] = mark_val;
+                        queue[(*qtail)++] = (uint32_t)idx;
+                        (*hits)++;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void leap_allocator_pub_census_run(
+    const char* out_path,
+    const char* phase,
+    uint64_t installed,
+    uint64_t forks,
+    const int32_t* active_pids,
+    size_t n_active_pids,
+    bool do_reachability
+) {
+    if (out_path == NULL || pub_base == 0 || priv_base == 0) return;
+    uint8_t saved_mode = tls_mode;
+    tls_mode = 1; // Keep all diagnostic stdio/scratch off pub_arena.
+    SlabState* st = (SlabState*)priv_base;
+
+    uintptr_t pub_cur = st->pub_cursor;
+    uintptr_t pub_com = st->pub_committed;
+    size_t cursor_bytes = (size_t)(pub_cur - pub_base);
+    size_t committed_bytes = (size_t)(pub_com - pub_base);
+    size_t payload_bytes = st->pub_payload_bytes;
+    size_t seal_slack_bytes = st->pub_seal_slack_bytes;
+    size_t hdr_align_bytes = cursor_bytes > (payload_bytes + seal_slack_bytes)
+                                 ? (cursor_bytes - payload_bytes - seal_slack_bytes)
+                                 : 0;
+    size_t released_bytes = st->pub_released_bytes;
+    size_t pub_res_bytes = census_mincore_bytes(pub_base, pub_com);
+    size_t priv_cur_bytes = (size_t)(st->cursor - priv_base);
+    size_t priv_res_bytes = census_mincore_bytes(priv_base, st->cursor);
+    size_t census_diag_res = 0;
+    if (st->census_log) {
+        census_diag_res += census_mincore_bytes((uintptr_t)st->census_log,
+            (uintptr_t)st->census_log + st->census_count * sizeof(CensusAlloc));
+    }
+    if (st->census_rel) {
+        census_diag_res += census_mincore_bytes((uintptr_t)st->census_rel,
+            (uintptr_t)st->census_rel + st->census_rel_count * sizeof(CensusRelRange));
+    }
+
+    SmapsRollup zroll;
+    read_smaps_rollup("/proc/self/smaps_rollup", &zroll);
+    CgroupStat cg;
+    read_cgroup_stat(&cg);
+
+    // Group zygote /proc/self/smaps by mapping category.
+    // 0=pub, 1=priv, 2=census_diag, 3=base_anon, 4=dso_data, 5=stacks, 6=file_mapped, 7=other
+    uint64_t cat_rss[8] = {0}, cat_pss[8] = {0}, cat_anon[8] = {0};
+    uintptr_t log_lo = (uintptr_t)st->census_log;
+    uintptr_t log_hi = log_lo + (st->census_log ? st->census_cap * sizeof(CensusAlloc) : 0);
+    uintptr_t rel_lo = (uintptr_t)st->census_rel;
+    uintptr_t rel_hi = rel_lo + (st->census_rel ? st->census_rel_cap * sizeof(CensusRelRange) : 0);
+    {
+        FILE* sf = fopen("/proc/self/smaps", "r");
+        if (sf) {
+            char line[512];
+            int cat = 7;
+            while (fgets(line, sizeof(line), sf)) {
+                unsigned long long a = 0, b = 0;
+                char perms[8] = "";
+                char pathbuf[256] = "";
+                int matched = sscanf(line, "%llx-%llx %7s %*s %*s %*s %255[^\n]", &a, &b, perms, pathbuf);
+                if (matched >= 3 && strchr(line, '-') && line[0] != ' ' && line[0] != '\t' &&
+                    ((line[0] >= '0' && line[0] <= '9') || (line[0] >= 'a' && line[0] <= 'f'))) {
+                    uintptr_t lo = (uintptr_t)a, hi = (uintptr_t)b;
+                    char* name = pathbuf;
+                    while (*name == ' ' || *name == '\t') name++;
+                    if (lo >= pub_base && hi <= pub_end) cat = 0;
+                    else if (lo >= priv_base && hi <= priv_end) cat = 1;
+                    else if ((log_lo && lo >= log_lo && hi <= log_hi) || (rel_lo && lo >= rel_lo && hi <= rel_hi)) cat = 2;
+                    else if (strncmp(name, "[stack", 6) == 0 || (st->stack_lo && lo == st->stack_lo && hi == st->stack_hi)) cat = 5;
+                    else if (name[0] == '\0' || strcmp(name, "[heap]") == 0 || strstr(name, "mimalloc") != NULL) cat = 3;
+                    else if (strchr(perms, 'w') && (strstr(name, "leap-elab") || strstr(name, ".so") || strstr(name, "ld-linux"))) cat = 4;
+                    else if (name[0] == '/') cat = 6;
+                    else cat = 7;
+                    continue;
+                }
+                unsigned long long v = 0;
+                if (sscanf(line, "Rss: %llu kB", &v) == 1) cat_rss[cat] += v * 1024ULL;
+                else if (sscanf(line, "Pss: %llu kB", &v) == 1) cat_pss[cat] += v * 1024ULL;
+                else if (sscanf(line, "Anonymous: %llu kB", &v) == 1) cat_anon[cat] += v * 1024ULL;
+            }
+            fclose(sf);
+        }
+    }
+
+    // Active lanes smaps_rollup + retired pub_arena ranges held by lanes.
+    size_t live_lanes = 0;
+    uint64_t l_rss = 0, l_pss = 0, l_anon = 0, l_pd = 0, l_sc = 0, l_sd = 0, l_ret_rss = 0, l_ret_pss = 0;
+    for (size_t i = 0; i < n_active_pids; i++) {
+        char pbuf[128];
+        SmapsRollup lr;
+        snprintf(pbuf, sizeof(pbuf), "/proc/%d/smaps_rollup", active_pids[i]);
+        if (!read_smaps_rollup(pbuf, &lr)) continue;
+        live_lanes++;
+        l_rss += lr.rss; l_pss += lr.pss; l_anon += lr.anon;
+        l_pd += lr.priv_dirty; l_sc += lr.shared_clean; l_sd += lr.shared_dirty;
+        if (st->census_rel_count > 0 && st->census_rel) {
+            snprintf(pbuf, sizeof(pbuf), "/proc/%d/smaps", active_pids[i]);
+            FILE* lf = fopen(pbuf, "r");
+            if (lf) {
+                char line[512];
+                bool in_ret = false;
+                while (fgets(line, sizeof(line), lf)) {
+                    unsigned long long a = 0, b = 0;
+                    if (sscanf(line, "%llx-%llx ", &a, &b) == 2 && strchr(line, '-')) {
+                        in_ret = false;
+                        uintptr_t lo = (uintptr_t)a, hi = (uintptr_t)b;
+                        if (lo < pub_end && hi > pub_base) {
+                            for (size_t r = 0; r < st->census_rel_count; r++) {
+                                if (lo < st->census_rel[r].end && hi > st->census_rel[r].start) {
+                                    in_ret = true;
+                                    break;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if (!in_ret) continue;
+                    unsigned long long v = 0;
+                    if (sscanf(line, "Rss: %llu kB", &v) == 1) l_ret_rss += v * 1024ULL;
+                    else if (sscanf(line, "Pss: %llu kB", &v) == 1) l_ret_pss += v * 1024ULL;
+                }
+                fclose(lf);
+            }
+        }
+    }
+
+    // Optional reachability + 4 KiB page classification + per-owner census.
+    bool did_reach = false;
+    uint64_t root_regions = 0, root_res_bytes = 0, root_hits = 0, priv_hits = 0;
+    uint64_t live_allocs = 0, live_bytes = 0, priv_only_allocs = 0, priv_only_bytes = 0;
+    uint64_t dead_allocs = 0, dead_bytes = 0;
+    uint64_t n_pages = (cursor_bytes + 4095ULL) >> 12;
+    uint64_t pg_cnt_live_only = 0, pg_cnt_mixed = 0, pg_cnt_dead_whole = 0, pg_cnt_slack_only = 0, pg_cnt_released = 0;
+    uint64_t pg_res_live_only = 0, pg_res_mixed = 0, pg_res_dead_whole = 0, pg_res_slack_only = 0;
+    uint64_t mixed_live_bytes = 0, mixed_dead_bytes = 0, dead_whole_bytes = 0;
+
+    // Per (owner 0..15, kind_bucket 0..4: 0=direct, 1=thaw, 2=epoch, 3=clone, 4=pages)
+    enum { MAX_OWNERS = 16, MAX_KINDS = 5 };
+    uint64_t ow_allocs[MAX_OWNERS][MAX_KINDS];
+    uint64_t ow_live[MAX_OWNERS][MAX_KINDS];
+    uint64_t ow_priv[MAX_OWNERS][MAX_KINDS];
+    uint64_t ow_dead[MAX_OWNERS][MAX_KINDS];
+    uint64_t ow_dead_whole[MAX_OWNERS][MAX_KINDS];
+    uint64_t ow_dead_mixed[MAX_OWNERS][MAX_KINDS];
+    memset(ow_allocs, 0, sizeof(ow_allocs));
+    memset(ow_live, 0, sizeof(ow_live));
+    memset(ow_priv, 0, sizeof(ow_priv));
+    memset(ow_dead, 0, sizeof(ow_dead));
+    memset(ow_dead_whole, 0, sizeof(ow_dead_whole));
+    memset(ow_dead_mixed, 0, sizeof(ow_dead_mixed));
+
+    if (do_reachability && st->census_enabled && st->census_log && n_pages > 0) {
+        leap_trim_unused_stack(st);
+        volatile char sp_anchor = 0;
+        uintptr_t cur_sp = (uintptr_t)&sp_anchor;
+        size_t n = st->census_count;
+        size_t live_sz = n > 0 ? n : 1;
+        size_t q_sz = (n > 0 ? n : 1) * sizeof(uint32_t);
+        size_t pg_u16_sz = (size_t)n_pages * sizeof(uint16_t);
+        size_t pg_u8_sz = (size_t)n_pages;
+
+        uint8_t* live = (uint8_t*)mmap(NULL, live_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        uint32_t* queue = (uint32_t*)mmap(NULL, q_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        uint16_t* pg_live = (uint16_t*)mmap(NULL, pg_u16_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        uint16_t* pg_dead = (uint16_t*)mmap(NULL, pg_u16_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        uint8_t* pg_rel = (uint8_t*)mmap(NULL, pg_u8_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        uint8_t* pg_res = (uint8_t*)mmap(NULL, pg_u8_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+        if (live != MAP_FAILED && queue != MAP_FAILED && pg_live != MAP_FAILED &&
+            pg_dead != MAP_FAILED && pg_rel != MAP_FAILED && pg_res != MAP_FAILED) {
+            did_reach = true;
+            // Mark released pages.
+            for (size_t r = 0; r < st->census_rel_count; r++) {
+                uintptr_t rs = st->census_rel[r].start;
+                uintptr_t re = st->census_rel[r].end;
+                if (rs < pub_base) rs = pub_base;
+                if (re > pub_cur) re = pub_cur;
+                for (uintptr_t p = rs; p < re; p += 4096ULL) {
+                    size_t pg = (size_t)((p - pub_base) >> 12);
+                    if (pg < n_pages) pg_rel[pg] = 1;
+                }
+            }
+            // Capture per-page residency on [pub_base, pub_cur).
+            for (size_t pg = 0; pg < n_pages; pg += 1024) {
+                size_t cnt = (n_pages - pg) > 1024 ? 1024 : (n_pages - pg);
+                uintptr_t addr = pub_base + (pg << 12);
+                if (addr < pub_com) {
+                    size_t max_pg = (size_t)((pub_com - addr) >> 12);
+                    if (cnt > max_pg) cnt = max_pg;
+                    if (cnt > 0) (void)mincore((void*)addr, cnt << 12, pg_res + pg);
+                }
+            }
+
+            // Phase 1: Scan all lane-visible readable mappings in /proc/self/maps.
+            size_t qhead = 0, qtail = 0;
+            uintptr_t tmp_lo[6] = {
+                (uintptr_t)live, (uintptr_t)queue, (uintptr_t)pg_live,
+                (uintptr_t)pg_dead, (uintptr_t)pg_rel, (uintptr_t)pg_res
+            };
+            uintptr_t tmp_hi[6] = {
+                (uintptr_t)live + live_sz, (uintptr_t)queue + q_sz, (uintptr_t)pg_live + pg_u16_sz,
+                (uintptr_t)pg_dead + pg_u16_sz, (uintptr_t)pg_rel + pg_u8_sz, (uintptr_t)pg_res + pg_u8_sz
+            };
+            FILE* mf = fopen("/proc/self/maps", "r");
+            if (mf) {
+                char line[512];
+                while (fgets(line, sizeof(line), mf)) {
+                    unsigned long long a = 0, b = 0;
+                    char perms[8] = "";
+                    char pathbuf[256] = "";
+                    int matched = sscanf(line, "%llx-%llx %7s %*s %*s %*s %255[^\n]", &a, &b, perms, pathbuf);
+                    if (matched < 3 || perms[0] != 'r') continue;
+                    uintptr_t lo = (uintptr_t)a, hi = (uintptr_t)b;
+                    char* name = pathbuf;
+                    while (*name == ' ' || *name == '\t') name++;
+                    // Exclude pub_arena, priv_arena, census logs, scratch mmaps, code, and RO file-backed mappings.
+                    if (lo < pub_end && hi > pub_base) continue;
+                    if (lo < priv_end && hi > priv_base) continue;
+                    if (log_lo && lo < log_hi && hi > log_lo) continue;
+                    if (rel_lo && lo < rel_hi && hi > rel_lo) continue;
+                    bool is_tmp = false;
+                    for (int t = 0; t < 6; t++) {
+                        if (lo < tmp_hi[t] && hi > tmp_lo[t]) { is_tmp = true; break; }
+                    }
+                    if (is_tmp) continue;
+                    if (perms[2] == 'x') continue;
+                    if (perms[1] != 'w' && name[0] == '/') continue;
+                    if (strcmp(name, "[vvar]") == 0 || strcmp(name, "[vdso]") == 0 || strcmp(name, "[vsyscall]") == 0) continue;
+                    if (cur_sp >= lo && cur_sp < hi) lo = cur_sp;
+                    root_regions++;
+                    census_scan_range(lo, hi, pub_cur, st->census_log, n, pg_rel, n_pages,
+                                      live, queue, &qtail, 1, &root_res_bytes, &root_hits);
+                }
+                fclose(mf);
+            }
+
+            // Phase 2: BFS transitive closure through pub_arena allocations.
+            while (qhead < qtail) {
+                uint32_t idx = queue[qhead++];
+                uintptr_t p = pub_base + ((uintptr_t)st->census_log[idx].off_div8 << 3);
+                size_t sz = (size_t)st->census_log[idx].size;
+                uintptr_t w = (p + 7ULL) & ~7ULL;
+                uintptr_t w_end = (p + sz) & ~7ULL;
+                for (; w < w_end; w += 8) {
+                    size_t wpg = (size_t)((w - pub_base) >> 12);
+                    if (wpg >= n_pages || pg_rel[wpg]) continue;
+                    uintptr_t val = *(const uintptr_t*)w;
+                    if (val >= pub_base && val < pub_cur) {
+                        int64_t child = census_find_alloc(st->census_log, n, val);
+                        if (child >= 0 && live[child] == 0) {
+                            size_t cpg = ((uintptr_t)st->census_log[child].off_div8 << 3) >> 12;
+                            if (cpg < n_pages && pg_rel[cpg]) continue;
+                            live[child] = 1;
+                            queue[qtail++] = (uint32_t)child;
+                        }
+                    }
+                }
+            }
+
+            // Phase 3: Cross-check priv_arena roots for pub_arena allocations reachable ONLY from priv_arena.
+            size_t pqhead = qtail;
+            uint64_t priv_scanned = 0;
+            census_scan_range(priv_base + SLAB_STATE_BYTES, st->cursor, pub_cur, st->census_log, n,
+                              pg_rel, n_pages, live, queue, &qtail, 2, &priv_scanned, &priv_hits);
+            while (pqhead < qtail) {
+                uint32_t idx = queue[pqhead++];
+                uintptr_t p = pub_base + ((uintptr_t)st->census_log[idx].off_div8 << 3);
+                size_t sz = (size_t)st->census_log[idx].size;
+                uintptr_t w = (p + 7ULL) & ~7ULL;
+                uintptr_t w_end = (p + sz) & ~7ULL;
+                for (; w < w_end; w += 8) {
+                    size_t wpg = (size_t)((w - pub_base) >> 12);
+                    if (wpg >= n_pages || pg_rel[wpg]) continue;
+                    uintptr_t val = *(const uintptr_t*)w;
+                    if (val >= pub_base && val < pub_cur) {
+                        int64_t child = census_find_alloc(st->census_log, n, val);
+                        if (child >= 0 && live[child] == 0) {
+                            size_t cpg = ((uintptr_t)st->census_log[child].off_div8 << 3) >> 12;
+                            if (cpg < n_pages && pg_rel[cpg]) continue;
+                            live[child] = 2;
+                            queue[qtail++] = (uint32_t)child;
+                        }
+                    }
+                }
+            }
+
+            // Phase 4: Accumulate per-page live/dead byte overlaps.
+            for (size_t i = 0; i < n; i++) {
+                uintptr_t p = pub_base + ((uintptr_t)st->census_log[i].off_div8 << 3);
+                size_t sz = (size_t)st->census_log[i].size;
+                uint8_t lv = live[i];
+                if (lv == 1) { live_allocs++; live_bytes += sz; }
+                else if (lv == 2) { priv_only_allocs++; priv_only_bytes += sz; }
+                else { dead_allocs++; dead_bytes += sz; }
+                uintptr_t end_p = p + sz;
+                size_t first_pg = (size_t)((p - pub_base) >> 12);
+                size_t last_pg = (size_t)(((end_p - 1) - pub_base) >> 12);
+                for (size_t pg = first_pg; pg <= last_pg && pg < n_pages; pg++) {
+                    uintptr_t ps = pub_base + (pg << 12);
+                    uintptr_t pe = ps + 4096ULL;
+                    uintptr_t ol = p > ps ? p : ps;
+                    uintptr_t oh = end_p < pe ? end_p : pe;
+                    uint16_t ob = (uint16_t)(oh - ol);
+                    if (lv == 1) {
+                        uint32_t sum = (uint32_t)pg_live[pg] + ob;
+                        pg_live[pg] = sum > 4096u ? 4096u : (uint16_t)sum;
+                    } else {
+                        uint32_t sum = (uint32_t)pg_dead[pg] + ob;
+                        pg_dead[pg] = sum > 4096u ? 4096u : (uint16_t)sum;
+                    }
+                }
+            }
+
+            // Classify every 4 KiB page.
+            for (size_t pg = 0; pg < n_pages; pg++) {
+                bool res = (pg_res[pg] & 1u) != 0;
+                if (pg_rel[pg]) {
+                    pg_cnt_released++;
+                } else if (pg_live[pg] > 0 && pg_dead[pg] == 0) {
+                    pg_cnt_live_only++;
+                    if (res) pg_res_live_only++;
+                } else if (pg_live[pg] > 0 && pg_dead[pg] > 0) {
+                    pg_cnt_mixed++;
+                    if (res) pg_res_mixed++;
+                    mixed_live_bytes += pg_live[pg];
+                    mixed_dead_bytes += pg_dead[pg];
+                } else if (pg_live[pg] == 0 && pg_dead[pg] > 0) {
+                    pg_cnt_dead_whole++;
+                    if (res) pg_res_dead_whole++;
+                    dead_whole_bytes += pg_dead[pg];
+                } else {
+                    pg_cnt_slack_only++;
+                    if (res) pg_res_slack_only++;
+                }
+            }
+
+            // Per-(owner, kind) attribution including dead-on-dead-whole-pages vs dead-on-mixed-pages.
+            for (size_t i = 0; i < n; i++) {
+                uint16_t ow_raw = st->census_log[i].owner;
+                unsigned ow = (unsigned)(ow_raw & 0xFFu);
+                if (ow >= MAX_OWNERS) ow = 0;
+                unsigned kf = (unsigned)(ow_raw >> 8);
+                unsigned kb = 0;
+                if (kf & 0x08u) kb = 4;
+                else if (kf & 0x02u) kb = 2;
+                else if (kf & 0x04u) kb = 3;
+                else if (kf & 0x01u) kb = 1;
+                uintptr_t p = pub_base + ((uintptr_t)st->census_log[i].off_div8 << 3);
+                size_t sz = (size_t)st->census_log[i].size;
+                uint8_t lv = live[i];
+                ow_allocs[ow][kb]++;
+                if (lv == 1) {
+                    ow_live[ow][kb] += sz;
+                } else {
+                    if (lv == 2) ow_priv[ow][kb] += sz;
+                    else ow_dead[ow][kb] += sz;
+                    uintptr_t end_p = p + sz;
+                    size_t first_pg = (size_t)((p - pub_base) >> 12);
+                    size_t last_pg = (size_t)(((end_p - 1) - pub_base) >> 12);
+                    for (size_t pg = first_pg; pg <= last_pg && pg < n_pages; pg++) {
+                        uintptr_t ps = pub_base + (pg << 12);
+                        uintptr_t pe = ps + 4096ULL;
+                        uintptr_t ol = p > ps ? p : ps;
+                        uintptr_t oh = end_p < pe ? end_p : pe;
+                        uint64_t ob = (uint64_t)(oh - ol);
+                        if (pg_live[pg] == 0) ow_dead_whole[ow][kb] += ob;
+                        else ow_dead_mixed[ow][kb] += ob;
+                    }
+                }
+            }
+        }
+        if (live != MAP_FAILED) (void)munmap(live, live_sz);
+        if (queue != MAP_FAILED) (void)munmap(queue, q_sz);
+        if (pg_live != MAP_FAILED) (void)munmap(pg_live, pg_u16_sz);
+        if (pg_dead != MAP_FAILED) (void)munmap(pg_dead, pg_u16_sz);
+        if (pg_rel != MAP_FAILED) (void)munmap(pg_rel, pg_u8_sz);
+        if (pg_res != MAP_FAILED) (void)munmap(pg_res, pg_u8_sz);
+    }
+
+    static const char* const OWNER_NAMES[16] = {
+        "unknown", "freeze_base", "restore_enter", "restore_entries",
+        "restore_consts", "restore_kernel", "restore_records", "restore_warm",
+        "compile_module", "info_prepare", "absorb_learned", "fork_seal",
+        "owner12", "owner13", "owner14", "owner15"
+    };
+    static const char* const KIND_NAMES[5] = {
+        "direct", "shared_thaw", "shared_epoch", "shared_clone", "pages"
+    };
+
+    FILE* out = fopen(out_path, "a");
+    if (out) {
+        fprintf(out,
+            "{\"phase\":\"%s\",\"installed\":%llu,\"forks\":%llu,\"epoch\":%llu,"
+            "\"pub\":{\"cursor\":%zu,\"committed\":%zu,\"payload\":%zu,\"hdrAlignWaste\":%zu,"
+            "\"sealSlack\":%zu,\"released\":%zu,\"resident\":%zu,\"allocs\":%zu,\"overflow\":%s},"
+            "\"priv\":{\"cursor\":%zu,\"resident\":%zu},\"censusDiagResident\":%zu,"
+            "\"zygoteRollup\":{\"rss\":%llu,\"pss\":%llu,\"anon\":%llu,\"privDirty\":%llu,\"sharedClean\":%llu,\"sharedDirty\":%llu},"
+            "\"cgroup\":{\"anon\":%llu,\"file\":%llu,\"shmem\":%llu,\"kernel\":%llu,\"slab\":%llu},"
+            "\"smapsAnon\":{\"pub\":%llu,\"priv\":%llu,\"censusDiag\":%llu,\"baseAnon\":%llu,\"dsoData\":%llu,\"stacks\":%llu,\"fileMapped\":%llu,\"other\":%llu},"
+            "\"smapsRss\":{\"pub\":%llu,\"priv\":%llu,\"censusDiag\":%llu,\"baseAnon\":%llu,\"dsoData\":%llu,\"stacks\":%llu,\"fileMapped\":%llu,\"other\":%llu},"
+            "\"activeLanes\":{\"count\":%zu,\"rss\":%llu,\"pss\":%llu,\"anon\":%llu,\"privDirty\":%llu,\"sharedClean\":%llu,\"sharedDirty\":%llu,\"retiredRss\":%llu,\"retiredPss\":%llu}",
+            phase ? phase : "",
+            (unsigned long long)installed, (unsigned long long)forks, (unsigned long long)st->publish_epoch,
+            cursor_bytes, committed_bytes, payload_bytes, hdr_align_bytes,
+            seal_slack_bytes, released_bytes, pub_res_bytes, st->census_count,
+            st->census_overflow ? "true" : "false",
+            priv_cur_bytes, priv_res_bytes, census_diag_res,
+            (unsigned long long)zroll.rss, (unsigned long long)zroll.pss, (unsigned long long)zroll.anon,
+            (unsigned long long)zroll.priv_dirty, (unsigned long long)zroll.shared_clean, (unsigned long long)zroll.shared_dirty,
+            (unsigned long long)cg.anon, (unsigned long long)cg.file, (unsigned long long)cg.shmem,
+            (unsigned long long)cg.kernel, (unsigned long long)cg.slab,
+            (unsigned long long)cat_anon[0], (unsigned long long)cat_anon[1], (unsigned long long)cat_anon[2],
+            (unsigned long long)cat_anon[3], (unsigned long long)cat_anon[4], (unsigned long long)cat_anon[5],
+            (unsigned long long)cat_anon[6], (unsigned long long)cat_anon[7],
+            (unsigned long long)cat_rss[0], (unsigned long long)cat_rss[1], (unsigned long long)cat_rss[2],
+            (unsigned long long)cat_rss[3], (unsigned long long)cat_rss[4], (unsigned long long)cat_rss[5],
+            (unsigned long long)cat_rss[6], (unsigned long long)cat_rss[7],
+            live_lanes, (unsigned long long)l_rss, (unsigned long long)l_pss, (unsigned long long)l_anon,
+            (unsigned long long)l_pd, (unsigned long long)l_sc, (unsigned long long)l_sd,
+            (unsigned long long)l_ret_rss, (unsigned long long)l_ret_pss);
+        if (did_reach) {
+            fprintf(out,
+                ",\"reachability\":{\"rootRegions\":%llu,\"rootResidentBytes\":%llu,\"rootHits\":%llu,\"privHits\":%llu,"
+                "\"liveAllocs\":%llu,\"liveBytes\":%llu,\"privOnlyAllocs\":%llu,\"privOnlyBytes\":%llu,"
+                "\"deadAllocs\":%llu,\"deadBytes\":%llu,"
+                "\"pages\":{\"total\":%llu,\"liveOnly\":%llu,\"liveOnlyRes\":%llu,\"mixed\":%llu,\"mixedRes\":%llu,"
+                "\"mixedLiveBytes\":%llu,\"mixedDeadBytes\":%llu,\"deadWhole\":%llu,\"deadWholeRes\":%llu,"
+                "\"deadWholeBytes\":%llu,\"slackOnly\":%llu,\"slackOnlyRes\":%llu,\"released\":%llu},"
+                "\"byOwner\":[",
+                (unsigned long long)root_regions, (unsigned long long)root_res_bytes,
+                (unsigned long long)root_hits, (unsigned long long)priv_hits,
+                (unsigned long long)live_allocs, (unsigned long long)live_bytes,
+                (unsigned long long)priv_only_allocs, (unsigned long long)priv_only_bytes,
+                (unsigned long long)dead_allocs, (unsigned long long)dead_bytes,
+                (unsigned long long)n_pages, (unsigned long long)pg_cnt_live_only, (unsigned long long)pg_res_live_only,
+                (unsigned long long)pg_cnt_mixed, (unsigned long long)pg_res_mixed,
+                (unsigned long long)mixed_live_bytes, (unsigned long long)mixed_dead_bytes,
+                (unsigned long long)pg_cnt_dead_whole, (unsigned long long)pg_res_dead_whole,
+                (unsigned long long)dead_whole_bytes, (unsigned long long)pg_cnt_slack_only,
+                (unsigned long long)pg_res_slack_only, (unsigned long long)pg_cnt_released);
+            bool first = true;
+            for (unsigned ow = 0; ow < 16; ow++) {
+                for (unsigned kb = 0; kb < 5; kb++) {
+                    if (ow_allocs[ow][kb] == 0) continue;
+                    fprintf(out, "%s{\"owner\":\"%s\",\"kind\":\"%s\",\"allocs\":%llu,\"live\":%llu,\"privOnly\":%llu,\"dead\":%llu,\"deadOnDeadPages\":%llu,\"deadOnMixedPages\":%llu}",
+                        first ? "" : ",",
+                        OWNER_NAMES[ow], KIND_NAMES[kb],
+                        (unsigned long long)ow_allocs[ow][kb],
+                        (unsigned long long)ow_live[ow][kb],
+                        (unsigned long long)ow_priv[ow][kb],
+                        (unsigned long long)ow_dead[ow][kb],
+                        (unsigned long long)ow_dead_whole[ow][kb],
+                        (unsigned long long)ow_dead_mixed[ow][kb]);
+                    first = false;
+                }
+            }
+            fprintf(out, "]}");
+        }
+        fprintf(out, "}\n");
+        fclose(out);
+    }
+    tls_mode = saved_mode;
 }

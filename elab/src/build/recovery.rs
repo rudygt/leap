@@ -606,6 +606,15 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
     let mut next_sample = std::time::Instant::now();
     let mut next_watch = next_sample + WATCH_INTERVAL;
     let (census, mut installs) = (super::census::file(), 0usize);
+    let pub_census_path: Option<PathBuf> = std::env::var_os("LEAP_PUB_CENSUS").map(PathBuf::from);
+    let mut pub_census_targets: std::collections::VecDeque<usize> = std::env::var("LEAP_PUB_CENSUS_AT")
+        .ok()
+        .map(|s| s.split(',').filter_map(|t| t.trim().parse::<usize>().ok()).collect())
+        .unwrap_or_else(|| std::collections::VecDeque::from([1000usize, 2000, 2800]));
+    let mut pub_census_draining = false;
+    if let Some(ref cp) = pub_census_path {
+        leap_sys::allocator::pub_census_run(cp, "pre_fork", zygote.installed_count() as u64, lane_forks, &[], true);
+    }
     loop {
         // Between processes: take what the ended lanes learned, reap any exiting lanes that finished, and fork a lane
         // for each ready module the memory admits whose imports are installed; then install what the lanes published,
@@ -634,7 +643,18 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                 reap_leaving(&mut leaving, &mut idle);
             }
             leap_sys::write_watch::set_phase(3);
-            while let Some(&i) = idle.first() {
+            if let Some(ref cp) = pub_census_path {
+                if !pub_census_draining
+                    && let Some(&target) = pub_census_targets.front()
+                    && zygote.installed_count() >= target
+                    && !running.is_empty()
+                {
+                    let pids: Vec<i32> = running.keys().chain(leaving.keys()).copied().collect();
+                    leap_sys::allocator::pub_census_run(cp, "active_lanes", zygote.installed_count() as u64, lane_forks, &pids, false);
+                    pub_census_draining = true;
+                }
+            }
+            while !pub_census_draining && let Some(&i) = idle.first() {
                 if !super::checkpoint::admits_another(running.len()) {
                     if !held_back { eprintln!("the build holds lanes back: memory is short"); }
                     held_back = true;
@@ -652,7 +672,7 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
                 zygote.freeze_for_fork();
                 if let Some(i) = fork(i, zygote.module_of(i), kernel, &failures[i], &mut lane_dirty[i], externs_stale, oom, &mut running, &mut watch[i]) {
                     // The lane keeps the supervisor's state as it inherited it: a drop would free into pages it shares.
-                    std::mem::forget((recorder, works, failures, running, leaving, watch, codes, idle, lane_dirty, lane_externs_len, census, zygote_watch_log));
+                    std::mem::forget((recorder, works, failures, running, leaving, watch, codes, idle, lane_dirty, lane_externs_len, census, pub_census_path, pub_census_targets, zygote_watch_log));
                     return Fork::Lane(i, save_learning);
                 }
                 zygote.clear_kernel_lane_extra();
@@ -664,18 +684,34 @@ pub(super) fn fork_lanes(lanes: &Lanes, out: &Path, startup: (u64, u64), track_m
         // Every lane between processes with none ready, or ended for good: what is left unpublished, no lane can build.
         // The processes that said they are done are reaped first.
         if running.is_empty() && leaving.is_empty() {
-            if lane_forks > 0 {
-                log_zygote_memory(lane_forks);
+            if pub_census_draining {
+                if zygote.has_restage_in_flight() {
+                    // Wait for in-flight restage helper before running the drained census.
+                } else {
+                    if let Some(ref cp) = pub_census_path {
+                        leap_sys::allocator::pub_census_run(cp, "post_drain", zygote.installed_count() as u64, lane_forks, &[], true);
+                    }
+                    pub_census_targets.pop_front();
+                    pub_census_draining = false;
+                    continue;
+                }
+            } else {
+                if let Some(ref cp) = pub_census_path {
+                    leap_sys::allocator::pub_census_run(cp, "end", zygote.installed_count() as u64, lane_forks, &[], true);
+                }
+                if lane_forks > 0 {
+                    log_zygote_memory(lane_forks);
+                }
+                if leap_sys::write_watch::mode().watch_zygote() {
+                    leap_sys::write_watch::finish_and_append_jsonl(&zygote_watch_log, "zygote", "zygote", "normal");
+                }
+                zygote.emit_progress();
+                assert!(idle.is_empty() || zygote.done(), "no lane running and no module ready while some are unpublished");
+                for i in idle { codes[i].get_or_insert(0); }
+                zygote.report_restores();
+                if let Some(recorder) = &recorder { recorder.save(None); }
+                return Fork::Parent(codes.into_iter().flatten().find(|&c| c != 0).unwrap_or(0));
             }
-            if leap_sys::write_watch::mode().watch_zygote() {
-                leap_sys::write_watch::finish_and_append_jsonl(&zygote_watch_log, "zygote", "zygote", "normal");
-            }
-            zygote.emit_progress();
-            assert!(idle.is_empty() || zygote.done(), "no lane running and no module ready while some are unpublished");
-            for i in idle { codes[i].get_or_insert(0); }
-            zygote.report_restores();
-            if let Some(recorder) = &recorder { recorder.save(None); }
-            return Fork::Parent(codes.into_iter().flatten().find(|&c| c != 0).unwrap_or(0));
         }
         let now = std::time::Instant::now();
         if let Some(recorder) = &mut recorder && now >= next_sample {
