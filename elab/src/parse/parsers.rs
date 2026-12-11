@@ -163,6 +163,18 @@ struct ParsersZygoteLayer {
     bases: LaneMap<Vec<String>, Scope>,
 }
 
+impl ParsersZygoteLayer {
+    #[allow(dead_code)]
+    fn view(sealed: &'static Self) -> Self {
+        Self {
+            decls: LaneMap::view(&sealed.decls),
+            modules: LaneMap::view(&sealed.modules),
+            aliases: LaneMap::view(&sealed.aliases),
+            bases: LaneMap::view(&sealed.bases),
+        }
+    }
+}
+
 #[derive(Default)]
 struct ParsersLayer {
     decls: FxHashMap<Name, Option<(bool, Pid)>>,

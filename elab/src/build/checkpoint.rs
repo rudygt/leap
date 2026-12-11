@@ -517,6 +517,11 @@ impl Held {
     pub(super) fn layer_for_lane(&mut self) {
         self.flags.freeze_in_lane();
     }
+
+    #[allow(dead_code)]
+    pub(super) fn view(sealed: &'static Self) -> Self {
+        Self { flags: crate::shared::Shared::view(&sealed.flags), chunk: sealed.chunk, len: sealed.len }
+    }
 }
 
 /// The lanes' parent, between the processes it forks for the lanes' modules: it installs each published module that a

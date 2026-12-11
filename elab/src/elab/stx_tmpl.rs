@@ -39,6 +39,20 @@ pub fn layer_for_lane() {
     });
 }
 
+/// What a module thread takes of the parsed templates at the seal: nothing, as a lane parses its own.
+pub(crate) struct Sealed;
+
+#[allow(dead_code)]
+pub(crate) fn seal() -> Sealed {
+    Sealed
+}
+
+/// The module thread's parsed templates: none, as a lane's after its `layer_for_lane`.
+#[allow(dead_code)]
+pub(crate) fn enter_module(_: &Sealed) {
+    PARSED.with_borrow_mut(|m| m.clear());
+}
+
 fn parse(src: &str) -> T {
     let mut chars = src.chars().peekable();
     let t = parse_tree(&mut chars);

@@ -561,6 +561,13 @@ impl Memo {
     }
 }
 
+impl Memo {
+    #[allow(dead_code)]
+    pub(super) fn view(sealed: &'static Self) -> Self {
+        Self { consts: crate::shared::LaneMap::view(&sealed.consts), builtins: crate::shared::FrozenRc::view(&sealed.builtins) }
+    }
+}
+
 impl<'a, 'b> Eval<'a, 'b> {
     pub fn new(src: &'a mut Src<'b>, g: &'a mut Graph, k: &'a Kinds, memo: &'a mut Memo) -> Eval<'a, 'b> {
         let builtins = memo.builtins.get_or_init(|| Builtins::new(src.names_mut()));

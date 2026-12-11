@@ -1118,6 +1118,19 @@ pub enum Scoped {
 }
 
 impl Scope {
+    #[allow(dead_code)]
+    pub(crate) fn view(sealed: &'static Self) -> Self {
+        Self {
+            tokens: TokenTable::view(&sealed.tokens),
+            cats: crate::shared::FrozenMap::view(&sealed.cats),
+            scoped: crate::shared::FrozenMap::view(&sealed.scoped),
+            active: sealed.active.clone(),
+            kinds: crate::name::NameSet::view(&sealed.kinds),
+        }
+    }
+}
+
+impl Scope {
     pub fn freeze(&mut self) {
         self.tokens.freeze();
         self.cats.freeze_values(|c| c.freeze_with(Category::freeze));

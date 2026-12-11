@@ -105,6 +105,23 @@ impl Artifacts {
         self.partial_axioms.layer_for_lane();
     }
 
+    #[allow(dead_code)]
+    pub(super) fn view(sealed: &'static Self) -> Self {
+        Self {
+            dir: sealed.dir.clone(),
+            base: sealed.base,
+            names: sealed.names.clone(),
+            deps: sealed.deps,
+            toolchain: sealed.toolchain,
+            dep_artifacts: sealed.dep_artifacts.clone(),
+            direct: sealed.direct.clone(),
+            rank: sealed.rank.clone(),
+            present: crate::shared::Shared::view(&sealed.present),
+            kernel: crate::shared::Shared::view(&sealed.kernel),
+            partial_axioms: crate::shared::AppendVec::view(&sealed.partial_axioms),
+        }
+    }
+
     /// Module `k` is in the environment, from the artifact `hash` of origin `origin`.
     pub(super) fn set(&mut self, k: usize, hash: Hash, origin: Origin) {
         let chunk = &mut self.present[k / ARTIFACT_CHUNK];

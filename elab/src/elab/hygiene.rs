@@ -60,6 +60,20 @@ pub(crate) fn touch_tls() {
     QUOT.with(|q| { let _ = q.borrow().next; });
 }
 
+/// What a module thread takes of the quotation context at the seal: nothing, as a lane starts from a fresh one.
+pub(crate) struct Sealed;
+
+#[allow(dead_code)]
+pub(crate) fn seal() -> Sealed {
+    Sealed
+}
+
+/// The module thread's quotation context: a fresh one, as a lane's after its `layer_for_lane`.
+#[allow(dead_code)]
+pub(crate) fn enter_module(_: &Sealed) {
+    QUOT.set(Quot::default());
+}
+
 pub(crate) fn layer_for_lane() {
     QUOT.with(|q| {
         let old = q.replace(Quot::default());
