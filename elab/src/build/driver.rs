@@ -770,33 +770,36 @@ fn build_with(
     } else if *startup_only {
         return Some(0);
     } else { out };
-    build_modules(ModuleLoop {
+    let module_shared = ModuleShared {
         inputs,
         app: &app,
         base: &base,
         cache: &cache,
+        layout: &layout,
+        leap_only,
+        olean_only,
+        only,
+        order: &order,
+        run_main,
+        set_hashes: &set_hashes,
+        settings: &settings,
+        stock_deps: &stock_deps,
+        toolchain,
+        top_out,
+    };
+    build_modules(ModuleLoop {
+        shared: &module_shared,
         cx,
         held: &mut held,
         kernel_setup,
         lane,
-        layout: &layout,
-        leap_only,
-        olean_only,
         memory,
-        only,
-        order: &order,
         out,
-        top_out,
         recovery,
-        run_main,
         save_lane_learning,
-        set_hashes: &set_hashes,
-        settings: &settings,
         startup,
         startup_cycles,
-        stock_deps: &stock_deps,
         stripe,
-        toolchain,
         watch_guard,
     })
 }
@@ -804,39 +807,45 @@ fn build_with(
 /// What the module loop of a build process (a sequential build, or a lane's process) works with: the build's inputs
 /// and layout, its state, and the process's own outputs and counters.
 struct ModuleLoop<'a> {
-    inputs: &'a super::Inputs,
-    app: &'a App,
-    base: &'a crate::artifact::Hash,
-    cache: &'a Option<super::user_cache::UserCache>,
+    shared: &'a ModuleShared<'a>,
     cx: Cx,
     held: &'a mut super::checkpoint::Held,
     kernel_setup: u64,
     lane: Option<super::checkpoint::Lane>,
-    layout: &'a Layout,
-    leap_only: bool,
-    olean_only: bool,
     memory: Option<super::memory::Tracker>,
-    only: &'a [String],
-    order: &'a Vec<usize>,
     out: &'a Path,
-    top_out: &'a Path,
     recovery: Recovery,
-    run_main: Option<&'a [String]>,
     save_lane_learning: bool,
-    set_hashes: &'a Vec<crate::artifact::Hash>,
-    settings: &'a std::collections::HashMap<String, Box<serde_json::value::RawValue>>,
     startup: u64,
     startup_cycles: u64,
-    stock_deps: &'a FxHashSet<String>,
     stripe: Option<Stripe>,
-    toolchain: bool,
     watch_guard: Option<leap_sys::write_watch::LaneReportGuard>,
+}
+
+/// What every module of a build works with, whichever process or thread builds it: the build's inputs and layout.
+pub(super) struct ModuleShared<'a> {
+    pub(super) inputs: &'a super::Inputs,
+    pub(super) app: &'a App,
+    pub(super) base: &'a crate::artifact::Hash,
+    pub(super) cache: &'a Option<super::user_cache::UserCache>,
+    pub(super) layout: &'a Layout,
+    pub(super) leap_only: bool,
+    pub(super) olean_only: bool,
+    pub(super) only: &'a [String],
+    pub(super) order: &'a Vec<usize>,
+    pub(super) run_main: Option<&'a [String]>,
+    pub(super) set_hashes: &'a Vec<crate::artifact::Hash>,
+    pub(super) settings: &'a std::collections::HashMap<String, Box<serde_json::value::RawValue>>,
+    pub(super) stock_deps: &'a FxHashSet<String>,
+    pub(super) toolchain: bool,
+    pub(super) top_out: &'a Path,
 }
 
 /// Build the modules this process has to (a lane's module, or every selected one), write their status, and release
 /// the build's state.
 fn build_modules(l: ModuleLoop<'_>) -> Option<i32> {
-    let ModuleLoop { inputs, app, base, cache, mut cx, mut held, mut kernel_setup, mut lane, layout, leap_only, olean_only, mut memory, only, order, out, top_out, mut recovery, run_main, save_lane_learning, set_hashes, settings, startup, startup_cycles, stock_deps, mut stripe, toolchain, mut watch_guard } = l;
+    let ModuleLoop { shared, mut cx, mut held, mut kernel_setup, mut lane, mut memory, out, mut recovery, save_lane_learning, startup, startup_cycles, mut stripe, mut watch_guard } = l;
+    let ModuleShared { inputs, app, base, cache, layout, leap_only, olean_only, only, order, run_main, set_hashes, settings, stock_deps, toolchain, top_out } = *shared;
     // Each line one write, so a build that aborts leaves whole lines.
     let mut status = std::fs::File::options().create(true).write(true).append(stripe.is_some()).truncate(stripe.is_none())
         .open(out.join("status.jsonl")).expect("status.jsonl");
