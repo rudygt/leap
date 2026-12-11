@@ -155,6 +155,7 @@ typedef struct {
     size_t pub_simp_released_bytes;
     size_t pub_inst_released_bytes;
     size_t pub_views_released_bytes;
+    size_t pub_bulk_pins;
     size_t pub_retired_generations;
     size_t pub_retired_bytes;
     // Dedicated-page publish allocations (sorted by `start`), MADV_DONTFORK.
@@ -852,7 +853,7 @@ static void pub_record_ephemeral(SlabState* st, uintptr_t start, size_t size) {
     }
 }
 
-void leap_allocator_pub_release_pages(uintptr_t addr, size_t size);
+static void leap_allocator_pub_release_pages(uintptr_t addr, size_t size);
 
 static void pub_eph_retire(SlabState* st, uintptr_t addr) {
     if (!pub_can_release_epoch(st->publish_epoch)) return;
@@ -1062,7 +1063,7 @@ void* leap_allocator_pub_alloc_pages(size_t size) {
 // ranges by default, keeping the region a single VMA and single write-watch range (no `max_map_count`
 // or `WW_MAX_RANGES` growth, and `MADV_DONTNEED` works on `PROT_READ` pages without THP collapse).
 // Existing forked lanes retain their own page-table mappings of the old physical pages until exit.
-void leap_allocator_pub_release_pages(uintptr_t addr, size_t size) {
+static void leap_allocator_pub_release_pages(uintptr_t addr, size_t size) {
     if (size == 0) return;
     if (pub_base == 0 || priv_base == 0) {
         fprintf(stderr, "leap: pub_release_pages called before publish arena init\n");
@@ -1317,6 +1318,7 @@ void leap_allocator_pub_release_views(void) {
 void leap_allocator_pub_pin_bulk_regions(void) {
     if (priv_base == 0 || pub_simp_base == 0) return;
     SlabState* st = (SlabState*)priv_base;
+    st->pub_bulk_pins++;
     if (st->pub_simp_cursor > st->pub_simp_pinned_to) st->pub_simp_pinned_to = st->pub_simp_cursor;
     if (st->pub_inst_cursor > st->pub_inst_pinned_to) st->pub_inst_pinned_to = st->pub_inst_cursor;
     if (st->pub_views_cursor > st->pub_views_pinned_to) st->pub_views_pinned_to = st->pub_views_cursor;
@@ -1370,6 +1372,7 @@ typedef struct {
     size_t inst_released;
     size_t views_used;
     size_t views_released;
+    size_t bulk_pins;
 } PubRegionStats;
 
 void leap_allocator_pub_region_stats(PubRegionStats* out) {
@@ -1389,6 +1392,7 @@ void leap_allocator_pub_region_stats(PubRegionStats* out) {
     out->inst_released = st->pub_inst_released_bytes;
     out->views_used = st->pub_views_cursor - pub_views_base;
     out->views_released = st->pub_views_released_bytes;
+    out->bulk_pins = st->pub_bulk_pins;
 }
 
 size_t leap_allocator_priv_used(void) {

@@ -79,23 +79,26 @@ impl Persistent {
         let word_idx = word_key & 7;
         let mut found_page = false;
         let mut combined = 0u64;
-        if !self.base_pages.is_empty() && let Some(page) = self.base_pages.get(&page_key) {
-            combined |= page[word_idx];
-            found_page = true;
-        }
-        for layer in self.pub_pages.into_iter().flatten() {
-            if let Some(page) = layer.get(&page_key) {
-                combined |= page[word_idx];
-                found_page = true;
-            }
-        }
-        if !self.zygote_pages.is_empty() && let Some(page) = self.zygote_pages.get(&page_key) {
-            combined |= page[word_idx];
-            found_page = true;
-        }
         if !self.pages.is_empty() && let Some(page) = self.pages.get(&page_key) {
             combined |= page[word_idx];
             found_page = true;
+        }
+        // Post-fork lane allocations can never appear in pre-fork base/pub/zygote page maps.
+        if !leap_sys::allocator::is_lane_ptr(address as *const u8) {
+            if !self.base_pages.is_empty() && let Some(page) = self.base_pages.get(&page_key) {
+                combined |= page[word_idx];
+                found_page = true;
+            }
+            for layer in self.pub_pages.into_iter().flatten() {
+                if let Some(page) = layer.get(&page_key) {
+                    combined |= page[word_idx];
+                    found_page = true;
+                }
+            }
+            if !self.zygote_pages.is_empty() && let Some(page) = self.zygote_pages.get(&page_key) {
+                combined |= page[word_idx];
+                found_page = true;
+            }
         }
         if found_page {
             self.word_cache[slot].set((word_key, combined));
@@ -121,23 +124,25 @@ impl Persistent {
         }
         let page_key = address >> 12;
         let word_idx = word_key & 7;
-        if !self.base_pages.is_empty()
-            && let Some(page) = self.base_pages.get(&page_key)
-            && page[word_idx] & mask != 0
-        {
-            return false;
-        }
-        if !self.zygote_pages.is_empty()
-            && let Some(page) = self.zygote_pages.get(&page_key)
-            && page[word_idx] & mask != 0
-        {
-            return false;
-        }
-        for layer in self.pub_pages.into_iter().flatten() {
-            if let Some(page) = layer.get(&page_key)
+        if !leap_sys::allocator::is_lane_ptr(address as *const u8) {
+            if !self.base_pages.is_empty()
+                && let Some(page) = self.base_pages.get(&page_key)
                 && page[word_idx] & mask != 0
             {
                 return false;
+            }
+            if !self.zygote_pages.is_empty()
+                && let Some(page) = self.zygote_pages.get(&page_key)
+                && page[word_idx] & mask != 0
+            {
+                return false;
+            }
+            for layer in self.pub_pages.into_iter().flatten() {
+                if let Some(page) = layer.get(&page_key)
+                    && page[word_idx] & mask != 0
+                {
+                    return false;
+                }
             }
         }
         const SMALL_CAP: usize = 64;

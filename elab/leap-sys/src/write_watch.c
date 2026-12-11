@@ -631,3 +631,34 @@ size_t leap_ww_format_dladdr(uintptr_t ip, char* buf, size_t cap) {
     if (n <= 0) return 0;
     return (size_t)n >= cap ? cap - 1 : (size_t)n;
 }
+
+size_t leap_ww_total_faults(void) {
+    WatchState* st = __atomic_load_n(&ww_state_ptr, __ATOMIC_ACQUIRE);
+    if (st == NULL) return 0;
+    return __atomic_load_n(&st->total_faults, __ATOMIC_ACQUIRE);
+}
+
+static void ww_test_segv_handler(int sig, siginfo_t* info, void* ctx) {
+    uintptr_t addr = info != NULL ? (uintptr_t)info->si_addr : 0;
+    if (leap_ww_handle_segv(addr, ctx)) {
+        return;
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_DFL;
+    sigemptyset(&sa.sa_mask);
+    sigaction(sig, &sa, NULL);
+    raise(sig);
+}
+
+void leap_ww_install_test_segv_handler(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = ww_test_segv_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGSEGV, &sa, NULL) != 0) {
+        fprintf(stderr, "write_watch: sigaction(SIGSEGV) failed: %s\n", strerror(errno));
+        abort();
+    }
+}

@@ -49,7 +49,6 @@ unsafe extern "C" {
     safe fn leap_allocator_seal_publish_for_fork();
     safe fn leap_allocator_publish_epoch() -> u64;
     safe fn leap_allocator_pub_alloc_pages(size: usize) -> *mut u8;
-    safe fn leap_allocator_pub_release_pages(addr: usize, size: usize);
     safe fn leap_allocator_retire_published(addr: usize, size: usize, dedicated_pages: bool);
     safe fn leap_allocator_pub_retired_generations() -> usize;
     safe fn leap_allocator_pub_retired_bytes() -> usize;
@@ -143,11 +142,15 @@ unsafe extern "C" {
     pub(crate) safe fn leap_ww_get_entry(idx: usize, out: *mut WwFaultEntry) -> bool;
     pub(crate) safe fn leap_ww_format_dladdr(ip: usize, buf: *mut u8, cap: usize) -> usize;
     #[cfg(test)]
-    safe fn leap_allocator_pub_alloc(size: usize, align: usize) -> *mut u8;
+    pub(crate) safe fn leap_ww_total_faults() -> usize;
     #[cfg(test)]
-    safe fn leap_allocator_test_write_u64(addr: usize, val: u64);
+    pub(crate) safe fn leap_ww_install_test_segv_handler();
     #[cfg(test)]
-    safe fn leap_allocator_test_read_u64(addr: usize) -> u64;
+    pub(crate) safe fn leap_allocator_pub_alloc(size: usize, align: usize) -> *mut u8;
+    #[cfg(test)]
+    pub(crate) safe fn leap_allocator_test_write_u64(addr: usize, val: u64);
+    #[cfg(test)]
+    pub(crate) safe fn leap_allocator_test_read_u64(addr: usize) -> u64;
 }
 
 /// In a build instrumented for profile-guided optimisation, start a forked child's own profile counts; nothing
@@ -213,6 +216,7 @@ pub struct PubRegionStats {
     pub inst_released: usize,
     pub views_used: usize,
     pub views_released: usize,
+    pub bulk_pins: usize,
 }
 
 /// Snapshot of per-region publish cursor, live-byte, and released-byte counters.
@@ -337,15 +341,10 @@ pub fn pub_trace() -> bool {
     *TRACE.get_or_init(|| std::env::var_os("LEAP_PUB_TRACE").is_some())
 }
 
-/// Allocate dedicated whole 4 KiB pages in `pub_arena` that can later be released with [`pub_release_pages`].
+/// Allocate dedicated whole 4 KiB pages in `pub_arena` that can later be retired with
+/// [`retire_published_generation`] (`dedicated_pages = true`).
 pub fn pub_alloc_pages(size: usize) -> *mut u8 {
     leap_allocator_pub_alloc_pages(size)
-}
-
-/// Release unreachable dedicated whole pages in `pub_arena` (`MADV_DONTNEED` + `PROT_NONE`), retiring
-/// them from write-watch tracking first. Existing forked lanes retain their own mappings.
-pub fn pub_release_pages(ptr: *const u8, size: usize) {
-    leap_allocator_pub_release_pages(ptr as usize, size);
 }
 
 /// Retire a superseded published generation (`addr`, `len` bytes) after removing it from current
@@ -809,6 +808,7 @@ mod tests {
         let zpid = match crate::process::fork_child_pidfd("mem-rule1-zygote").expect("fork zygote") {
             Some((pid, _pidfd)) => pid,
             None => {
+                crate::process::set_env_var("LEAP_DEBUG_RET_PROT_NONE", "1");
                 freeze_base();
                 set_zygote_default_private();
                 let gen1 = pub_alloc_pages(8192) as usize;
@@ -855,7 +855,7 @@ mod tests {
                 let g2_b = 0xEEEE_FFFF_0123_4567u64;
                 leap_allocator_test_write_u64(gen2, g2_a);
                 leap_allocator_test_write_u64(gen2 + 4096, g2_b);
-                pub_release_pages(gen1 as *const u8, 8192);
+                retire_published_generation(gen1, 8192, true);
                 assert!(pub_released_bytes() >= 8192);
 
                 let (perms, rss_kib) = smaps_perms_and_rss_kib(gen1).expect("gen1 smaps");
@@ -919,7 +919,7 @@ mod tests {
                 let _ow = enter_pub_owner(PUB_OWNER_INFO_PREPARE);
                 let p = pub_alloc_pages(4096);
                 leap_allocator_test_write_u64(p as usize, 0x5555_6666);
-                pub_release_pages(p, 4096);
+                retire_published_generation(p as usize, 4096, true);
             }
         }
         #[inline(never)]
@@ -982,6 +982,7 @@ mod tests {
         let zpid = match crate::process::fork_child_pidfd("priv-slab-reclaim").expect("fork slab test") {
             Some((pid, _pidfd)) => pid,
             None => {
+                crate::process::set_env_var("LEAP_DEBUG_RET_PROT_NONE", "1");
                 freeze_base();
                 set_zygote_default_private();
                 // Round-trip every small size class + realloc.
@@ -1037,6 +1038,7 @@ mod tests {
         let zpid = match crate::process::fork_child_pidfd("ded-pages-retire").expect("fork ded test") {
             Some((pid, _pidfd)) => pid,
             None => {
+                crate::process::set_env_var("LEAP_DEBUG_RET_PROT_NONE", "1");
                 freeze_base();
                 set_zygote_default_private();
                 let (interior_ptr, map_bytes) = {
@@ -1100,6 +1102,7 @@ mod tests {
         let zpid = match crate::process::fork_child_pidfd("eph-bulk-reclaim").expect("fork eph test") {
             Some((pid, _pidfd)) => pid,
             None => {
+                crate::process::set_env_var("LEAP_DEBUG_RET_PROT_NONE", "1");
                 freeze_base();
                 set_zygote_default_private();
                 // 1. Two small allocations sharing one 4 KiB page in `pub_eph`: retiring only the
@@ -1144,18 +1147,30 @@ mod tests {
                     (ps, pb)
                 };
                 assert!(p_small < pa + 4096, "pin must not waste cursor space before next alloc");
+                // Shared-address-space gate with oldest reader at 0 suppresses release across
+                // bulk, dedicated-page, and ephemeral retire paths.
+                let ded_held = pub_alloc_pages(4096) as usize;
+                leap_allocator_test_write_u64(ded_held, 0x1234_5678_9ABC_DEF0u64);
+                seal_publish_for_fork();
+                let cur_epoch = publish_epoch();
                 let rel1 = pub_released_bytes();
-                // Shared-address-space gate with oldest reader at 0 suppresses release.
                 set_shared_addr_space(true);
-                set_oldest_reader_epoch(0);
+                set_oldest_reader_epoch(cur_epoch);
                 pub_release_simp();
+                retire_published_generation(ded_held, 4096, true);
                 assert_eq!(pub_released_bytes(), rel1, "shared-address-space gate must hold release");
                 assert_eq!(leap_allocator_test_read_u64(pb), 0x9999_8888_7777_6666u64);
-                // Opening gate releases unpinned 2 MiB units while keeping pinned A intact.
-                set_shared_addr_space(false);
+                assert_eq!(leap_allocator_test_read_u64(ded_held), 0x1234_5678_9ABC_DEF0u64);
+                // Advancing the oldest live reader past `cur_epoch` WITH shared-address-space mode
+                // still enabled allows both bulk and dedicated-page reclamation while keeping pinned A intact.
+                set_oldest_reader_epoch(cur_epoch + 1);
                 pub_release_simp();
-                assert!(pub_released_bytes() >= rel1 + (2 << 20), "bulk release must reclaim unpinned 2 MiB unit");
+                retire_published_generation(ded_held, 4096, true);
+                assert!(pub_released_bytes() >= rel1 + (2 << 20) + 4096,
+                    "advancing oldest reader with shared-addr-space on must release bulk + ded");
                 assert_eq!(leap_allocator_test_read_u64(pa), 0xAAAA_BBBB_CCCC_DDDDu64);
+                assert_eq!(pub_region_stats().bulk_pins, 1);
+                set_shared_addr_space(false);
 
                 // 3. Unsealed tails cover all 6 sub-regions and exclude retired/sealed prefixes.
                 let mut tlo = [0usize; 8];

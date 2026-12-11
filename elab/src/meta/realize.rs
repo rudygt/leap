@@ -110,9 +110,20 @@ pub struct Environment {
     hint_overlay: Option<std::rc::Rc<super::unification_hint::Overlay>>,
     local_instances: Vec<(Name, u32)>,
     erased: Vec<Name>,
+    /// True for zygote-frozen `imported` contexts whose `simp_sets`/`simp_data`, `inst_trie`, and
+    /// 14 materialized view fields are omitted so `CtxRef::Kept` holds zero references into the
+    /// bulk-reclaimable `pub_simp`/`pub_inst`/`pub_views` regions and reconstructs them lazily in
+    /// `fork_realization`.
+    deferred_imported: bool,
 }
 
 impl Environment {
+    /// Whether this environment omits bulk-reclaimable `pub_simp`/`pub_inst`/`pub_views` state
+    /// and materializes it lazily on `fork_realization`.
+    pub fn is_deferred_imported(&self) -> bool {
+        self.deferred_imported
+    }
+
     /// Before the first fork: the equation tables frozen, so that a realization forked from this environment later
     /// copies a reference rather than counting one on a page lanes map.
     pub fn freeze_tables(&mut self) {
@@ -360,18 +371,31 @@ impl Meta {
             self.env.structural.freeze();
         }
         let aux = if imported { super::aux::Snapshot::default() } else { self.aux.snapshot(&mut self.st) };
-        let mut info = if imported && let (Some(modules), Some(visible)) = (&self.modules, &visible) {
-            self.info.clone_module_view(&self.st.names, modules, visible, self.local.base)
-        } else {
-            self.info.clone()
-        };
-        let (trie, local) = if imported {
-            info.instances.truncate(self.local.base);
-            let mut local = super::localinst::LocalInsts::imported(&info);
+        let deferred_imported = imported
+            && crate::shared::in_zygote_mode()
+            && leap_sys::allocator::zygote_routing()
+            && self.modules.is_some()
+            && visible.is_some();
+        let (info, trie, local) = if deferred_imported {
+            let info = self.info.clone_deferred_imported_view(self.local.base);
+            let mut local = super::localinst::LocalInsts::default();
             local.base = info.instances.len();
-            (info.inst_trie.clone(), local)
+            (info, super::discr::InstTrie::default(), local)
         } else {
-            (self.inst_trie.clone(), self.local.environment())
+            let mut info = if imported && let (Some(modules), Some(visible)) = (&self.modules, &visible) {
+                self.info.clone_module_view(&self.st.names, modules, visible, self.local.base)
+            } else {
+                self.info.clone()
+            };
+            let (trie, local) = if imported {
+                info.instances.truncate(self.local.base);
+                let mut local = super::localinst::LocalInsts::imported(&info);
+                local.base = info.instances.len();
+                (info.inst_trie.clone(), local)
+            } else {
+                (self.inst_trie.clone(), self.local.environment())
+            };
+            (info, trie, local)
         };
         let xcands = self.xcands.environment(info.instances.len());
         // The environment after import has the constant index as the imports left it.
@@ -394,6 +418,7 @@ impl Meta {
             hint_overlay: if imported { None } else { self.hint_overlay.clone() },
             local_instances: if imported { Vec::new() } else { self.local_insts.clone() },
             erased: if imported { Vec::new() } else { self.erased_insts.clone() },
+            deferred_imported,
         }
     }
 
@@ -428,6 +453,7 @@ impl Meta {
             hidden: Vec::new(), hidden_instances: Default::default(), import_all_modules,
             aux: super::aux::Snapshot::default(), opts: self.project_opts, active: Vec::new(),
             unification_hint_scope: Default::default(), hint_overlay: None, local_instances: Vec::new(), erased: Vec::new(),
+            deferred_imported: false,
         }
     }
 
@@ -441,7 +467,23 @@ impl Meta {
         let empty = self.realization_stores.pop().unwrap_or_else(Store::empty);
         let empty_env = self.realization_envs.pop().unwrap_or_else(|| Env::new(Vec::new()));
         let memos = self.realization_memos.pop();
-        let mut inner = Meta::with_known_memos(empty, empty_env, env.info.clone(), self.k.clone(), memos, false);
+        let (info, trie, local) = if env.deferred_imported {
+            let mut info = env.info.clone_for_realization();
+            info.big_lits = self.info.big_lits.clone();
+            info.simp_sets = self.info.simp_sets.clone();
+            info.simp_data = self.info.simp_data.clone();
+            info.inst_trie = self.info.inst_trie.clone();
+            if let (Some(modules), Some(visible)) = (&env.modules, &env.visible) {
+                info.materialize_deferred_view(&mut self.info, &self.st.names, modules, visible);
+            }
+            let mut local = super::localinst::LocalInsts::imported(&info);
+            local.base = info.instances.len();
+            let trie = info.inst_trie.clone();
+            (info, trie, local)
+        } else {
+            (env.info.clone_for_realization(), env.trie.clone(), env.local.environment())
+        };
+        let mut inner = Meta::with_known_memos(empty, empty_env, info, self.k.clone(), memos, false);
         Self::swap_realization_data(self, &mut inner);
         // An import root's environment checks with the root's kernel, the others with the module's.
         let (from, to) = (inner.root_kernels.key(self.modules.as_ref()), inner.root_kernels.key(env.modules.as_ref()));
@@ -478,7 +520,7 @@ impl Meta {
         inner.data_names = self.data_names;
         inner.modules = env.modules.clone();
         inner.import_rank = env.rank.clone();
-        inner.inst_trie = env.trie.clone();
+        inner.inst_trie = trie;
         let walk = inner.env.enter(env.revision);
         let wf = std::mem::replace(&mut inner.env.wf, env.wf.clone());
         let structural = std::mem::replace(&mut inner.env.structural, env.structural.clone());
@@ -489,7 +531,7 @@ impl Meta {
         inner.environment_limit = env.constants;
         inner.xcache = env.xcache.environment();
         inner.xcands = env.xcands.environment(env.info.instances.len());
-        inner.local = env.local.environment();
+        inner.local = local;
         inner
     }
 

@@ -1210,7 +1210,11 @@ impl Clone for Info {
             simp_sets: self.simp_sets.clone(),
             simp_data: self.simp_data.clone(),
             saved_simp: self.saved_simp.clone(),
-            simp_entries: self.simp_entries.clone(),
+            simp_entries: if !self.in_lane && leap_sys::allocator::in_forked_lane() {
+                Default::default()
+            } else {
+                self.simp_entries.clone()
+            },
             simp_restage_delta: None,
             inst_restage_delta: None,
             simprocs: self.simprocs.clone(),
@@ -1301,6 +1305,126 @@ impl Clone for SimprocEntry {
 }
 
 impl Info {
+    /// Lightweight zygote-frozen imported `Info` snapshot for `CtxRef::Kept`: omits bulk-reclaimable
+    /// `simp_sets`/`simp_data` (`pub_simp`), `inst_trie` (`pub_inst`), and the 14 materialized view
+    /// fields (`pub_views`), which `Meta::fork_realization` reconstructs on demand from the active
+    /// `Meta`'s superset `Info` if a lane ever enters this context.
+    pub(crate) fn clone_deferred_imported_view(&mut self, instances: usize) -> Self {
+        if crate::shared::in_zygote_mode() && !self.in_lane {
+            let _shared = leap_sys::allocator::zygote_routing().then(leap_sys::allocator::enter_zygote_shared);
+            self.big_lits.freeze();
+            self.simprocs.layer_for_lane();
+            self.instances.layer_for_lane();
+            self.added.layer_for_lane();
+            self.namespace_links.layer_for_lane();
+            self.source_order.layer_for_lane();
+            self.inst_private.1.freeze();
+            self.recursive.freeze_for_share();
+        }
+        let mut info = Self {
+            view: None,
+            big_lits: self.big_lits.clone(),
+            simp_sets: Default::default(),
+            simp_data: Default::default(),
+            saved_simp: Default::default(),
+            simp_entries: Default::default(),
+            simp_restage_delta: None,
+            inst_restage_delta: None,
+            simprocs: self.simprocs.clone(),
+            red: Default::default(),
+            instances: self.instances.clone(),
+            instance_records: self.instance_records,
+            default_instance_records: self.default_instance_records,
+            inst_keys: self.inst_keys.clone(),
+            added: self.added.clone(),
+            namespace_heads: self.namespace_heads.clone(),
+            namespace_links: self.namespace_links.clone(),
+            namespace_indexed: self.namespace_indexed,
+            source_order: self.source_order.clone(),
+            inst_trie: Default::default(),
+            inst_view: Default::default(),
+            inst_private: self.inst_private.clone(),
+            scoped_instances: Default::default(),
+            default_instances: Default::default(),
+            classes: self.classes.clone(),
+            structures: self.structures.clone(),
+            aux_parent_projections: self.aux_parent_projections.clone(),
+            projections: self.projections.clone(),
+            matchers: self.matchers.clone(),
+            sparse_cases_on: self.sparse_cases_on.clone(),
+            congr_kinds: self.congr_kinds.clone(),
+            aux_recursors: self.aux_recursors.clone(),
+            match_patterns: Default::default(),
+            no_confusion: self.no_confusion.clone(),
+            elab_as_elim: self.elab_as_elim.clone(),
+            elab_without_expected_type: self.elab_without_expected_type.clone(),
+            coes: Default::default(),
+            coe_decls: self.coe_decls.clone(),
+            aliases: Default::default(),
+            protected: self.protected.clone(),
+            namespaces: Default::default(),
+            recursive: self.recursive.clone(),
+            structural_rec: self.structural_rec.clone(),
+            extra_mod_uses: self.extra_mod_uses.clone(),
+            indirect_mod_uses: self.indirect_mod_uses.clone(),
+            custom_eliminators: Default::default(),
+            entry_rank: Default::default(),
+            ext_theorems: Default::default(),
+            refl_lemmas: Default::default(),
+            monotone_lemmas: Default::default(),
+            unification_hints: Default::default(),
+            congr_thms: Default::default(),
+            no_index_keys: self.no_index_keys.clone(),
+            defeq: self.defeq.clone(),
+            backward_defeq: self.backward_defeq.clone(),
+            eqns: Default::default(),
+            wf_rec: self.wf_rec.clone(),
+            partial_fixpoint: self.partial_fixpoint.clone(),
+            views: Default::default(),
+            in_lane: false,
+        };
+        info.instances.truncate(instances);
+        info.instance_records = info.instance_records.min(info.instances.len());
+        info
+    }
+
+    /// Clones `self` for `fork_realization` in a lane without touching inherited `simp_entries` Rc.
+    pub(crate) fn clone_for_realization(&self) -> Self {
+        self.clone()
+    }
+
+    /// Reconstruct the 14 materialized view fields and `inst_view` of a deferred imported snapshot
+    /// on demand from `host`'s view memo (called from `Meta::fork_realization` if a lane or
+    /// initializer actually enters a kept imported context).
+    pub(crate) fn materialize_deferred_view(
+        &mut self,
+        host: &mut Info,
+        names: &Names,
+        modules: &crate::modules::Modules,
+        visible: &crate::modules::ModuleSet,
+    ) {
+        let mut views = std::mem::take(&mut host.views);
+        if leap_sys::allocator::zygote_routing() && !leap_sys::allocator::in_publish_mode() {
+            if views.added < host.added.len() || views.instances < host.instance_records {
+                let _shared = leap_sys::allocator::enter_zygote_shared();
+                views.index(host);
+            }
+            let was_in_lane = self.in_lane;
+            self.in_lane = true;
+            self.views = views;
+            self.module_view(names, modules, visible);
+            host.views = std::mem::take(&mut self.views);
+            self.in_lane = was_in_lane;
+            return;
+        }
+        let was_in_lane = self.in_lane;
+        self.in_lane = host.in_lane;
+        self.views = views;
+        self.module_view(names, modules, visible);
+        host.views = std::mem::take(&mut self.views);
+        self.in_lane = was_in_lane;
+    }
+
     /// A declaration-time import view shares immutable metadata and borrows the module-view memo while it is
     /// constructed. The memo belongs to the run, rather than to any saved environment.
     pub(crate) fn clone_module_view(&mut self, names: &Names, modules: &crate::modules::Modules,
